@@ -3,7 +3,6 @@
 import type { RefObject } from "react";
 import { useRef } from "react";
 import {
-  DIARY_LABELS,
   PRODUCTION_LABELS,
   SPEECH_LABELS,
   THINKING_LABELS,
@@ -34,6 +33,7 @@ import {
 import { useAdminSession, useAdminValue, type Operation } from "../admin-session";
 import { AudioGenerationPanel } from "./audio-generation-panel";
 import { ProductionSceneInspector } from "./production-scenes";
+import { isDiaryRoomMoment } from "./studio-chapters";
 import { StudioCutRules, recipeSummary } from "./studio-cut-rules";
 import { studioLayerOpen, studioSaveChord, studioShortcutProps } from "./studio-shortcuts";
 import styles from "./workspace.module.css";
@@ -81,6 +81,7 @@ export interface StudioInspectorProps {
   refreshing: boolean;
   onRefreshTags: () => Promise<void>;
   onWatchCut: () => void;
+  onOpenDiaryCuration?: () => void;
   /* Visuals */
   contextSceneId: string | null | undefined;
   onRefreshPublishedVisuals: () => Promise<void>;
@@ -126,6 +127,7 @@ export function StudioInspector({
   refreshing,
   onRefreshTags,
   onWatchCut,
+  onOpenDiaryCuration,
   contextSceneId,
   onRefreshPublishedVisuals,
   onOpenRecovery,
@@ -215,6 +217,7 @@ export function StudioInspector({
             onChange={onRecipeChange}
             kinds={availableKinds}
             availableScopes={availableScopes}
+            onOpenDiaryCuration={onOpenDiaryCuration}
           />
           {selectionError && (
             <p role="alert" className={styles.warning}>
@@ -368,9 +371,7 @@ function BeatInspectorBody({
       ? THINKING_LABELS
       : moment.kind === "speech"
         ? SPEECH_LABELS
-        : moment.kind === "diary"
-          ? DIARY_LABELS
-          : [];
+        : [];
   const dirty =
     draft.rows.length !== Object.keys(annotation.tags).length ||
     draft.rows.some(([key, value]) => annotation.tags[key] !== value);
@@ -463,8 +464,14 @@ function BeatInspectorBody({
         {/* Beat Header + 1-click Include/Exclude */}
         <div className={styles.beatInspectHead}>
           <div className={styles.propertyTitle}>
-            <span className={styles.kind} data-kind={moment.kind}>
-              {moment.kind === "diary" ? "Diary" : moment.kind}
+            <span className={styles.kind} data-kind={isDiaryRoomMoment(moment, cue) && moment.kind !== "thinking" ? "diary" : moment.kind}>
+              {isDiaryRoomMoment(moment, cue)
+                ? moment.kind === "thinking"
+                  ? "Diary · Thought"
+                  : moment.kind === "scene"
+                    ? "Diary · Question"
+                    : "Diary · Answer"
+                : moment.kind}
             </span>
             {moment.chapter && <span className={styles.chapterPill}>{moment.chapter.label}</span>}
             <h3>{speaker}</h3>

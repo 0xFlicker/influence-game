@@ -54,7 +54,7 @@ export type InfluenceProductionPresentation =
   | { kind: Exclude<InfluenceProductionPresentationKind, "format_selected" | "two_names_mingle_complete" | "format_roll_call" | "endgame_ballot" | "empower_ballot" | "ballot_tally">; actorId?: string };
 
 export type ProductionMomentPart =
-  | { kind: "speech" | "diary" | "scene" | "opening" | "bridge" | "tally" | "outcome" | "result" | "protect" | "investigate" | "snipe" | "hunt" | "pack_vote" }
+  | { kind: "speech" | "scene" | "opening" | "bridge" | "tally" | "outcome" | "result" | "protect" | "investigate" | "snipe" | "hunt" | "pack_vote" }
   | { kind: "night-speech"; action: "protect" | "investigate" | "snipe" }
   | { kind: "thinking"; actorId?: string }
   | { kind: "ballot"; voterId: string; purpose: "day" | "pack" | "empower" | "eliminate" | "winner"; juryTiebreaker: boolean; revote: boolean }
@@ -67,7 +67,7 @@ interface OrderedProductionSource { order: ProductionSourceOrder; chapter?: Prod
 export type ProductionSource =
   | (OrderedProductionSource & {
       kind: "influence-transcript"; transcriptId: string;
-      presentation: "speech" | "diary" | "scene" | "ballot";
+      presentation: "speech" | "scene" | "ballot";
       ballot?: { voterId: string; purpose: "empower" | "eliminate" | "winner" };
       actorId?: string; thinking?: string | null; defaultThinking?: boolean;
       retrospectiveSource?: { eventSequence: number; ordinal: number };
@@ -93,7 +93,7 @@ export type ProductionSource =
   | (OrderedProductionSource & { kind: "opening"; gameKind: ProductionGameKind })
   | (OrderedProductionSource & { kind: "influence-bridge"; following: Exclude<ProductionSourceReference, { kind: "influence-bridge" }>; followingPart: ProductionMomentPart });
 
-export const PRODUCTION_MOMENT_KINDS = ["thinking", "speech", "diary", "ballot", "tally", "scene", "action", "outcome", "result", "opening", "bridge"] as const;
+export const PRODUCTION_MOMENT_KINDS = ["thinking", "speech", "ballot", "tally", "scene", "action", "outcome", "result", "opening", "bridge"] as const;
 export type ProductionMomentKind = typeof PRODUCTION_MOMENT_KINDS[number];
 export interface ProductionMoment {
   id: string;
@@ -197,7 +197,7 @@ function partValue(part: ProductionMomentPart): unknown[] {
     case "thinking":
       if (part.actorId !== undefined) { nonempty(part.actorId, "thinking actor ID"); return [part.kind, part.actorId]; }
       return [part.kind];
-    case "speech": case "diary": case "scene": case "opening": case "bridge": case "tally": case "outcome": case "result": case "protect": case "investigate": case "snipe": case "hunt": case "pack_vote": return [part.kind];
+    case "speech": case "scene": case "opening": case "bridge": case "tally": case "outcome": case "result": case "protect": case "investigate": case "snipe": case "hunt": case "pack_vote": return [part.kind];
     default: throw new Error("Unsupported production semantic part");
   }
 }
@@ -270,9 +270,6 @@ export function assembleProductionCatalog(input: {
         if (source.presentation === "ballot") {
           if (!source.ballot) throw new Error("Transcript ballot requires structured provenance");
           emit({ kind: "ballot", ...source.ballot, juryTiebreaker: false, revote: false }, "ballot", 1, true, source.ballot.voterId);
-        } else if (source.presentation === "diary") {
-          if (source.ballot) throw new Error("Ambiguous transcript ballot presentation");
-          emit({ kind: "diary" }, "diary", 1, false, source.actorId);
         } else if (source.presentation === "speech" || source.presentation === "scene") {
           if (source.ballot) throw new Error("Ambiguous transcript ballot presentation");
           emit({ kind: source.presentation }, source.presentation, 1, true, source.actorId);
@@ -363,7 +360,6 @@ export const PRODUCTION_LABELS = {smart: "Smart", fourth_wall: "4th wall", mista
 export type ProductionLabel = keyof typeof PRODUCTION_LABELS;
 export const THINKING_LABELS: readonly ProductionLabel[] = ["smart", "fourth_wall", "mistake"];
 export const SPEECH_LABELS: readonly ProductionLabel[] = ["smart", "mistake", "aggressive"];
-export const DIARY_LABELS: readonly ProductionLabel[] = ["smart", "fourth_wall", "mistake", "aggressive"];
 export function productionLabelKey(label: ProductionLabel): string {return `label.${label}`;}
 export type ProductionKindPolicy = {mode: "all"} | {mode: "none"} | {mode: "any"; labels: readonly ProductionLabel[]};
 export type ProductionRecipe = {

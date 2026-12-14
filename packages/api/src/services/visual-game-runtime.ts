@@ -1,4 +1,5 @@
 import { prepareCommittedHuddleScene } from "./visual-huddle-boundary.js";
+import { prepareCommittedDiaryScenes } from "./visual-diary-boundary.js";
 import { applyPublishedVisualScene } from "./visual-scene-store.js";
 import { hasCompleteVisualHeads } from "@influence/engine/visual-mode";
 import { eq } from "drizzle-orm";
@@ -34,6 +35,7 @@ export function createVisualGameRuntime(db: DrizzleDB, gameId: string, ownerEpoc
         const assets = await prepareVisualGameAssets(db, gameId, guard);
         readContext = createVisualTurnContextReader(db, { gameId, ownerEpoch, requireVisuals, frozenCast: assets.cast });
         if (requireVisuals && (assets.cast.some((member) => member.portraitFallback === true) || Object.keys(assets.backgrounds).length < Object.keys(VISUAL_ROOMS).length)) throw new Error("Required character references or room backgrounds are unavailable");
+        await prepareCommittedDiaryScenes(db, { snapshot, frozenCast: assets.cast, backgrounds: assets.backgrounds, requireVisuals });
         if (execution.cursor.kind === "huddle_conversation") {
           const huddleScene = await prepareCommittedHuddleScene(db, { snapshot, frozenCast: assets.cast, backgrounds: assets.backgrounds, requireVisuals });
           readContext = createVisualTurnContextReader(db, { gameId, ownerEpoch, requireVisuals, frozenCast: assets.cast, huddleScene });

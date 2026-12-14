@@ -40,6 +40,18 @@ test("accepted format narration preserves the full walkthrough and links to late
     expect("joinsPreviousResult" in cues[1]!).toBe(pick === announcement);
   }
 });
+test("format selection House announcement moves before walkthrough instructions and merges into the Empowered selection beat", async () => {
+  const {compileFormatPresentationPrefix} = await import("../app/games/[slug]/components/format-presentation-model");
+  const {formatWalkthroughFixture} = await import("../scripts/format-walkthrough-fixture");
+  const {source, decisions} = formatWalkthroughFixture("even_votes_clear", "resolved");
+  const compiled = compileFormatPresentationPrefix({gameId:"g",gameKernel:"format",roster:source.game.players,decisions});
+  const choice = compiled.cues.find(cue => cue.kind === "format_selected" && cue.stage === "choice_legible" && !cue.repeatPick)!;
+  const walkthrough = compiled.cues.find(cue => cue.kind === "format_selected" && cue.stage === "rules_reveal" && cue.canonicalSequence === choice.canonicalSequence)!;
+  const speech = {...house,phase:choice.phase,round:choice.round};
+  const cues = withResultPresentation([choice,walkthrough,speech], scenes("results-mc-v1",choice.canonicalSequence));
+  expect(cues.map(c => c.key)).toEqual([choice.key, speech.key, walkthrough.key]);
+  expect(cues[1]).toMatchObject({houseResultCue:{key:choice.key,stage:"choice_legible"},joinsPreviousResult:true});
+});
 test("missing, future, or ambiguous associations never borrow a result",()=>{
   for(const input of [[result,house],[result,{...result,key:"duplicate"},house]]) {
     const cues=withResultPresentation(input,scenes("historical",input.length===2?20:10));

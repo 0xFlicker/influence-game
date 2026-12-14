@@ -28,6 +28,10 @@ import {
   resolveVisualImageModelId,
 } from "@influence/engine/visual-mode";
 import { publicErrorInfo } from "../services/public-library-summaries.js";
+import {
+  applyDiaryHighlightPublicationToTranscriptRows,
+  readLatestDiaryHighlightPublication,
+} from "../services/diary-highlight-publications.js";
 /**
  * Game REST API routes.
  *
@@ -1735,12 +1739,13 @@ async function readPublicInfluenceTranscriptEntries(
 ) {
   const gameId = game.id;
   const { limit, offset = 0 } = pagination;
-  const [players, audioReady] = await Promise.all([
+  const [players, audioReady, latestDiaryPublication] = await Promise.all([
     readDb
       .select()
       .from(schema.gamePlayers)
       .where(eq(schema.gamePlayers.gameId, gameId)),
     audioReadySequence(readDb, gameId, game.config),
+    readLatestDiaryHighlightPublication(readDb, gameId),
   ]);
 
   const playerNameMap = new Map<string, string>();
@@ -1768,7 +1773,13 @@ async function readPublicInfluenceTranscriptEntries(
       )),
     ))
     .orderBy(asc(schema.transcripts.timestamp), asc(schema.transcripts.id));
-  const rows = await (limit === undefined ? query : query.limit(limit).offset(offset));
+  const rawRows = await (limit === undefined || latestDiaryPublication ? query : query.limit(limit).offset(offset));
+  const overlaidRows = latestDiaryPublication
+    ? applyDiaryHighlightPublicationToTranscriptRows(rawRows, latestDiaryPublication, playerNameMap)
+    : rawRows;
+  const rows = limit !== undefined && latestDiaryPublication
+    ? overlaidRows.slice(offset, offset + limit)
+    : overlaidRows;
 
   const parseJsonOrNull = (value: string | null): Record<string, unknown> | null => {
     if (!value) return null;
@@ -1793,6 +1804,7 @@ async function readPublicInfluenceTranscriptEntries(
       entrySequence: row.entrySequence ?? undefined,
       dialogueKind: row.dialogueKind,
       allianceIntroduction: row.safeContext?.allianceIntroduction,
+      ...(row.safeContext?.diaryHighlight && { diaryHighlight: row.safeContext.diaryHighlight }),
       allianceSession: allianceSessionPresentation(row.safeContext, acceptedEvents, row.firstDurableEventSequence ?? undefined),
       firstDurableEventSequence: row.firstDurableEventSequence,
       speakerPlayerId: row.safeContext?.anonymous ? null : row.speakerPlayerId,

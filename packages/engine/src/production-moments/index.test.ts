@@ -187,24 +187,20 @@ describe("stable ProductionMoment catalog", () => {
     expect(publicWindow.moments.every(m => Object.keys(m).includes("cursor"))).toBe(true);
   });
 
-  test("diary moments default to excluded while explicit diary policies select them cleanly", () => {
+  test("diary room highlight beats use canonical scene/speech/thinking parts and filter cleanly by chapter scope", () => {
+    const r2Diary: ProductionMomentChapter = { unit: "round", index: 2, phase: "DIARY_ROOM", label: "Round 2 · Diary Room" };
     const catalog = influence([
-      transcript({ transcriptId: "lobby-1", order: order(1), thinking: "Public thought", defaultThinking: true }),
-      transcript({ transcriptId: "diary-1", order: order(2), presentation: "diary", actorId: "a", thinking: "Diary thought", defaultThinking: false }),
-      transcript({ transcriptId: "diary-2", order: order(3), presentation: "diary", actorId: "b", thinking: null, defaultThinking: false }),
+      transcript({ transcriptId: "lobby-1", order: order(1), thinking: "Public thought", defaultThinking: true, chapter: { unit: "round", index: 1, phase: "LOBBY", label: "Round 1 · Lobby" } }),
+      transcript({ transcriptId: "diary-q1", order: order(2), presentation: "scene", actorId: undefined, thinking: null, chapter: r2Diary }),
+      transcript({ transcriptId: "diary-a1", order: order(3), presentation: "speech", actorId: "a", thinking: "Diary thought", defaultThinking: true, chapter: r2Diary }),
     ]);
-    const diaryMoments = catalog.moments.filter(m => m.kind === "diary");
-    expect(diaryMoments).toHaveLength(2);
-    expect(diaryMoments.every(m => m.defaultIncluded === false)).toBe(true);
-    expect(catalog.moments.find(m => m.source.kind === "influence-transcript" && m.source.transcriptId === "diary-1" && m.kind === "thinking")?.defaultIncluded).toBe(false);
-    // Full cuts and recipes omitting diary keep historical output untouched.
-    expect(selectProductionMoments(catalog, { mode: "full", thinking: true }).some(m => m.kind === "diary")).toBe(false);
-    expect(selectProductionMoments(catalog, { mode: "recipe", thinking: true, base: "full", policies: {} }).some(m => m.kind === "diary")).toBe(false);
-    expect(selectProductionMoments(catalog, { mode: "recipe", thinking: true, base: "empty", policies: {} }).some(m => m.kind === "diary")).toBe(false);
-    // Explicit diary policies select all or label-matched diary moments.
-    expect(selectProductionMoments(catalog, { mode: "recipe", thinking: false, base: "empty", policies: { diary: { mode: "all" } } }).map(m => m.id)).toEqual(diaryMoments.map(m => m.id));
-    const tags = { [diaryMoments[0]!.id]: { "label.smart": "true" } };
-    expect(selectProductionMoments(catalog, { mode: "recipe", thinking: false, base: "empty", policies: { diary: { mode: "any", labels: ["smart"] } } }, tags).map(m => m.id)).toEqual([diaryMoments[0]!.id]);
+    const diaryMoments = catalog.moments.filter(m => m.chapter?.phase === "DIARY_ROOM");
+    expect(diaryMoments).toHaveLength(3);
+    expect(selectProductionMoments(catalog, { mode: "recipe", thinking: false, base: "full", policies: {}, scopes: [{ unit: "round", index: 2, phase: "DIARY_ROOM" }] }).map(m => m.id))
+      .toEqual(diaryMoments.filter(m => m.kind !== "thinking").map(m => m.id));
+    const tags = { [diaryMoments[2]!.id]: { "label.smart": "true" } };
+    expect(selectProductionMoments(catalog, { mode: "recipe", thinking: false, base: "empty", policies: { speech: { mode: "any", labels: ["smart"] } }, scopes: [{ unit: "round", index: 2, phase: "DIARY_ROOM" }] }, tags).map(m => m.id))
+      .toEqual([diaryMoments[2]!.id]);
   });
 
   test("compositional and subtractive recipes enforce scopes, excludeLabels, includeIds, excludeIds, and thinking gate", () => {
@@ -217,14 +213,14 @@ describe("stable ProductionMoment catalog", () => {
       transcript({ transcriptId: "r1", order: order(1), chapter: r1Lobby, thinking: "R1 thought", defaultThinking: true }),
       transcript({ transcriptId: "r3-m1", order: order(2), chapter: r3Room1, thinking: "R3 room thought", defaultThinking: true }),
       transcript({ transcriptId: "r3-h1", order: order(3), chapter: r3Huddle, thinking: null }),
-      transcript({ transcriptId: "r3-d1", order: order(4), presentation: "diary", chapter: r3Diary, thinking: null, defaultThinking: false }),
+      transcript({ transcriptId: "r3-d1", order: order(4), presentation: "speech", chapter: r3Diary, thinking: null }),
     ]);
     const opening = catalog.moments.find(m => m.kind === "opening")!;
     const r1Speech = catalog.moments.find(m => m.source.kind === "influence-transcript" && m.source.transcriptId === "r1" && m.kind === "speech")!;
     const r3Thought = catalog.moments.find(m => m.source.kind === "influence-transcript" && m.source.transcriptId === "r3-m1" && m.kind === "thinking")!;
     const r3RoomSpeech = catalog.moments.find(m => m.source.kind === "influence-transcript" && m.source.transcriptId === "r3-m1" && m.kind === "speech")!;
     const r3HuddleSpeech = catalog.moments.find(m => m.source.kind === "influence-transcript" && m.source.transcriptId === "r3-h1" && m.kind === "speech")!;
-    const r3DiaryMoment = catalog.moments.find(m => m.kind === "diary")!;
+    const r3DiaryMoment = catalog.moments.find(m => m.chapter?.phase === "DIARY_ROOM")!;
     expect(matchesProductionChapterScope(r3HuddleSpeech.chapter, { unit: "round", index: 3, phase: "FORMAT_MINGLE" })).toBe(true);
     expect(matchesProductionChapterScope(r3HuddleSpeech.chapter, { unit: "round", index: 3, phase: "FORMAT_MINGLE", huddleSessionId: "hud-ae" })).toBe(true);
     expect(matchesProductionChapterScope(r3RoomSpeech.chapter, { unit: "round", index: 3, phase: "FORMAT_MINGLE", roomId: "1" })).toBe(true);
@@ -235,14 +231,14 @@ describe("stable ProductionMoment catalog", () => {
       [r3RoomSpeech.id]: { "label.mistake": "true" },
       [r3HuddleSpeech.id]: { "label.smart": "true" },
     };
-    // (a) R3 scope + diary policy, minus excludeLabels ["mistake"] -> r3Thought, r3HuddleSpeech, r3DiaryMoment.
+    // (a) R3 scope, minus excludeLabels ["mistake"] -> r3Thought, r3HuddleSpeech, r3DiaryMoment.
     // (b) Union includeIds: [opening, r3RoomSpeech (rescued from excludeLabels!), r1Speech (outside scope!)]
     // (c) Subtract excludeIds: [r3HuddleSpeech, r1Speech (excludeIds beats includeIds!)]
     const recipe = decodeProductionSelection({
       mode: "recipe",
       thinking: true,
       base: "full",
-      policies: { diary: { mode: "all" } },
+      policies: {},
       scopes: [{ unit: "round", index: 3 }],
       excludeLabels: ["mistake"],
       includeIds: [opening.id, r3RoomSpeech.id, r1Speech.id],

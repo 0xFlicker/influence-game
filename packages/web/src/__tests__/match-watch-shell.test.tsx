@@ -136,12 +136,9 @@ describe("MatchWatchShell", () => {
     expect(html).toContain('href="/profile/arden-voss"');
     expect(html).toContain("Owner: <!-- -->Arden Voss");
     expect(html).toContain('aria-label="View Arden Voss&#x27;s public profile"');
-    expect(sharedShellSource).toContain('href="/get-mcp"');
-    expect(sharedShellSource).toContain("Cross-examine this game with your AI.");
-    expect(sharedShellSource).toContain("Analyze this game");
-    expect(sharedShellSource.indexOf("<McpBanner />")).toBeLessThan(
-      sharedShellSource.indexOf("{cast}"),
-    );
+    expect(sharedShellSource).not.toContain('href="/get-mcp"');
+    expect(sharedShellSource).not.toContain("Cross-examine");
+    expect(sharedShellSource).not.toContain("<McpBanner");
   });
 
   it("keeps portrait previews separate from cast inspection and historical identity", () => {
@@ -197,7 +194,7 @@ describe("MatchWatchShell", () => {
     expect(html).toContain('data-influence-opening="house"');
     expect(html).toContain("Skip intro");
     expect(html).toContain("Cast &amp; Status");
-    expect(html).toContain('aria-label="Cast selection"');
+    expect(html).not.toContain('aria-label="Cast selection"');
     expect(html).toContain('data-testid="match-watch-count-alive"');
     expect(html).toContain('data-testid="match-watch-count-out"');
     expect(html).not.toContain("Strategy Lens");
@@ -337,8 +334,8 @@ describe("MatchWatchShell", () => {
     expect(textHtml).not.toContain("Lyra gathers pressure with social warmth.");
     expect(html).not.toContain("Durable Projection");
     expect(html).toContain("Mingle is live.");
-    expect(textHtml).toContain("Cross-examine this game with your AI.");
-    expect(html).toContain('href="/get-mcp"');
+    expect(textHtml).not.toContain("Cross-examine");
+    expect(html).not.toContain('href="/get-mcp"');
     expect(html).toContain("Thinking");
     expect(html).toContain("Strategy");
     expect(html).toContain("Alliance");
@@ -652,6 +649,167 @@ describe("MatchWatchShell", () => {
     expect(entries[0]?.answerText).toBe("Atlas gave me a real receipt.");
     expect(entries[1]?.questionText).toBe("Atlas, who do you trust?");
     expect(entries[1]?.answerText).toBe("I trust Lyra for now.");
+  });
+
+  it("filters inspector diary entries to the selected player and threads UUID-backed Q&A exchanges cleanly", () => {
+    const players = game().players;
+    const messages: TranscriptEntry[] = [
+      entry({
+        id: 100,
+        round: 1,
+        phase: "DIARY_ROOM",
+        scope: "system",
+        fromPlayerId: null,
+        fromPlayerName: null,
+        toPlayerIds: null,
+        text: "--- Diary Room (after FORMAT_RESOLVE) ---",
+        timestamp: 100,
+      }),
+      entry({
+        id: 101,
+        round: 1,
+        phase: "DIARY_ROOM",
+        scope: "diary",
+        fromPlayerId: "House -> Atlas",
+        fromPlayerName: null,
+        speakerPlayerId: null,
+        toPlayerIds: ["p1"],
+        text: "Atlas, who ran that vote?",
+        timestamp: 110,
+      }),
+      entry({
+        id: 102,
+        round: 1,
+        phase: "DIARY_ROOM",
+        scope: "diary",
+        fromPlayerId: "House -> Lyra",
+        fromPlayerName: null,
+        speakerPlayerId: null,
+        toPlayerIds: ["p2"],
+        text: "Lyra, did you see that coming?",
+        timestamp: 115,
+      }),
+      // Presentation/WS shape: answer uses UUID as fromPlayerId and speakerPlayerId, null fromPlayerName
+      entry({
+        id: 103,
+        round: 1,
+        phase: "DIARY_ROOM",
+        scope: "diary",
+        fromPlayerId: "p1",
+        fromPlayerName: null,
+        speakerPlayerId: "p1",
+        toPlayerIds: null,
+        text: "I let Lyra think she did.",
+        timestamp: 120,
+      }),
+      entry({
+        id: 104,
+        round: 1,
+        phase: "DIARY_ROOM",
+        scope: "diary",
+        fromPlayerId: "House -> Atlas",
+        fromPlayerName: null,
+        speakerPlayerId: null,
+        toPlayerIds: ["p1"],
+        text: "Follow-up: what happens if she compares notes?",
+        timestamp: 125,
+      }),
+      entry({
+        id: 105,
+        round: 1,
+        phase: "DIARY_ROOM",
+        scope: "diary",
+        fromPlayerId: "p2",
+        fromPlayerName: null,
+        speakerPlayerId: "p2",
+        toPlayerIds: null,
+        text: "Not at all, Atlas blindsided me.",
+        timestamp: 130,
+      }),
+      entry({
+        id: 106,
+        round: 1,
+        phase: "DIARY_ROOM",
+        scope: "diary",
+        fromPlayerId: "p1",
+        fromPlayerName: null,
+        speakerPlayerId: "p1",
+        toPlayerIds: null,
+        text: "Then I cut her before council.",
+        timestamp: 135,
+      }),
+      entry({
+        id: 107,
+        round: 2,
+        phase: "DIARY_ROOM",
+        scope: "diary",
+        fromPlayerId: "House -> Atlas",
+        fromPlayerName: null,
+        speakerPlayerId: null,
+        toPlayerIds: ["p1"],
+        text: "Atlas, still confident in Round 2?",
+        timestamp: 300,
+      }),
+      entry({
+        id: 108,
+        round: 2,
+        phase: "DIARY_ROOM",
+        scope: "diary",
+        fromPlayerId: "p1",
+        fromPlayerName: null,
+        speakerPlayerId: "p1",
+        toPlayerIds: null,
+        text: "More than ever.",
+        timestamp: 310,
+      }),
+    ];
+
+    const atlasOnly = buildDiaryArchiveEntries(messages, {
+      players,
+      selectedPlayerId: "p1",
+    });
+    expect(atlasOnly).toHaveLength(2);
+    expect(atlasOnly.every((session) => session.playerId === "p1" && session.playerName === "Atlas")).toBe(true);
+    // Newest session first (Round 2 above Round 1)
+    expect(atlasOnly.map((session) => session.round)).toEqual([2, 1]);
+    expect(atlasOnly[0]?.exchanges).toEqual([
+      {
+        id: "diary-pair-107-108",
+        questionText: "Atlas, still confident in Round 2?",
+        answerText: "More than ever.",
+        timestamp: 310,
+      },
+    ]);
+    // Inside Round 1 session, Q1->A1 comes before follow-up Q2->A2
+    expect(atlasOnly[1]?.exchanges).toEqual([
+      {
+        id: "diary-pair-101-103",
+        questionText: "Atlas, who ran that vote?",
+        answerText: "I let Lyra think she did.",
+        timestamp: 120,
+      },
+      {
+        id: "diary-pair-104-106",
+        questionText: "Follow-up: what happens if she compares notes?",
+        answerText: "Then I cut her before council.",
+        timestamp: 135,
+      },
+    ]);
+
+    const lyraOnly = buildDiaryArchiveEntries(messages, {
+      players,
+      selectedPlayerId: "p2",
+    });
+    expect(lyraOnly).toHaveLength(1);
+    expect(lyraOnly[0]?.playerName).toBe("Lyra");
+    expect(lyraOnly[0]?.exchanges).toEqual([
+      {
+        id: "diary-pair-102-105",
+        questionText: "Lyra, did you see that coming?",
+        answerText: "Not at all, Atlas blindsided me.",
+        timestamp: 130,
+      },
+    ]);
   });
 
   it("keeps diary-room transcript entries out of replay theater scenes", () => {

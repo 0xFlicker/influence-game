@@ -260,6 +260,7 @@ describe("AWS hardening — Edge auth, role isolation, WebSockets, render auth &
     process.env.HOUSE_RUNTIME_PLATFORM = "aws-lambda";
     process.env.INFLUENCE_API_ROLE = "gateway";
     try {
+      let extendedCalls = 0;
       const sqsRoutes = createLambdaSqsEventRoutes(createZeroQueryDbTrap());
       const res = await sqsRoutes.fetch(
         new Request("http://localhost/api/internal/lambda-sqs-events", {
@@ -267,9 +268,10 @@ describe("AWS hardening — Edge auth, role isolation, WebSockets, render auth &
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ Records: [] }),
         }),
-        { clientAddress: "127.0.0.1" },
+        { clientAddress: "127.0.0.1", allowLongAsyncJob: () => { extendedCalls++; } },
       );
       expect(res.status).toBe(403);
+      expect(extendedCalls).toBe(0);
 
       delete process.env.INFLUENCE_API_ROLE;
       const explicitOptionRoutes = createLambdaSqsEventRoutes(createZeroQueryDbTrap(), {
@@ -281,20 +283,36 @@ describe("AWS hardening — Edge auth, role isolation, WebSockets, render auth &
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ Records: [] }),
         }),
-        { clientAddress: "127.0.0.1" },
+        { clientAddress: "127.0.0.1", allowLongAsyncJob: () => { extendedCalls++; } },
       );
       expect(explicitOptionRes.status).toBe(403);
+      expect(extendedCalls).toBe(0);
 
       const standaloneRoutes = createLambdaSqsEventRoutes(createZeroQueryDbTrap());
+      const externalRes = await standaloneRoutes.fetch(
+        new Request("http://localhost/api/internal/lambda-sqs-events", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-forwarded-for": "203.0.113.10",
+          },
+          body: JSON.stringify({ Records: [] }),
+        }),
+        { clientAddress: "127.0.0.1", allowLongAsyncJob: () => { extendedCalls++; } },
+      );
+      expect(externalRes.status).toBe(403);
+      expect(extendedCalls).toBe(0);
+
       const standaloneRes = await standaloneRoutes.fetch(
         new Request("http://localhost/api/internal/lambda-sqs-events", {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ Records: [] }),
         }),
-        { clientAddress: "127.0.0.1" },
+        { clientAddress: "127.0.0.1", allowLongAsyncJob: () => { extendedCalls++; } },
       );
       expect(standaloneRes.status).toBe(200);
+      expect(extendedCalls).toBe(1);
     } finally {
       if (prevPlatform === undefined) delete process.env.HOUSE_RUNTIME_PLATFORM;
       else process.env.HOUSE_RUNTIME_PLATFORM = prevPlatform;

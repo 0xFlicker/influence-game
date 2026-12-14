@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Phase } from "@influence/engine";
 import { assembleProductionCatalog } from "@influence/engine/production-moments";
 import { buildInfluenceProductionSources } from "@influence/engine/production-moments/influence-source";
 import { stableProductionJson, type ProductionExportDescriptor } from "@influence/engine/production-moments/export";
@@ -274,15 +275,29 @@ test("prepareSelectedReplay plumbs and clamps descriptor.settings.range and orde
   }
 });
 
-test("buildExportCues exposes deterministic diary range boundaries", () => {
+test("buildExportCues exposes deterministic Diary Room highlight boundaries", () => {
   const cues = buildExportCues({
     kind: "influence",
-    projectionVersion: 11,
+    projectionVersion: 12,
     game: { id: "g", slug: "g", status: "completed", gameKernel: "classic", players: [{ id: "a", name: "Ada", persona: "", status: "alive", shielded: false }] },
     frames: [],
-    messages: [{ id: 1, gameId: "g", round: 1, phase: "DIARY_ROOM", scope: "diary", speakerPlayerId: "a", fromPlayerId: "a", fromPlayerName: "Ada", toPlayerIds: null, text: "Solo diary line.", timestamp: 1 }],
+    messages: [{
+      id: 1,
+      gameId: "g",
+      round: 1,
+      phase: "DIARY_ROOM",
+      scope: "system",
+      dialogueKind: "system_announcement",
+      speakerPlayerId: "a",
+      fromPlayerId: "a",
+      fromPlayerName: "Ada",
+      toPlayerIds: null,
+      text: "Solo diary line.",
+      timestamp: 1,
+      diaryHighlight: { highlightId: "diary:1:LOBBY:a:1", role: "answer", playerId: "a", precedingPhase: Phase.LOBBY, exchangeIndex: 1 },
+    }],
     thoughts: {},
     visual: { enabled: false, status: null, portraits: {}, scenes: [] },
   });
-  expect(cues.some((c) => c.timing.kind === "diary")).toBe(true);
+  expect(cues.some((c) => c.picture.kind === "influence" && c.picture.beat?.kind === "diary-highlight")).toBe(true);
 });

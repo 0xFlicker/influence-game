@@ -23,11 +23,18 @@ import {schema,type DrizzleDB} from "../db/index.js";
 import {getPermissionsForUser} from "../db/rbac.js";
 import {requireAuth,type AuthEnv} from "../middleware/auth.js";
 import {AnnotationConflict,BulkAnnotationConflict,BulkAnnotationRaceError,bulkPatchMomentAnnotations,decodeAnnotationReplacement,readMomentAnnotations,replaceMomentAnnotation} from "../services/production-annotations.js";
-import {decodeInfluenceProductionSnapshot,readInfluenceProductionSource,InfluenceProductionSourceError} from "../services/influence-production-source.js";
+import {decodeInfluenceProductionSnapshot,invalidateInfluenceProductionSnapshotCache,readInfluenceProductionSource,InfluenceProductionSourceError} from "../services/influence-production-source.js";
 import {decodeWerewolfProductionSnapshot,readWerewolfProductionSource,readWerewolfProductionMedia,readWerewolfProductionCharacter} from "../services/werewolf-production-source.js";
 import {readProductionScenes,readProductionScene} from "../services/production-scenes.js";
 import {readProductionRecovery} from "../services/production-recovery.js";
 import {parseProductionTasksQuery,ProductionTasksInputError,readProductionTasks} from "../services/production-tasks.js";
+import {
+  DiaryHighlightCurationError,
+  DiaryHighlightRevisionConflict,
+  publishDiaryHighlightRevision,
+  readDiaryHighlightCurationState,
+  runHouseDiaryHighlightBackfill,
+} from "../services/diary-highlight-publications.js";
 import {ReplayVisualError} from "../services/visual-replay-production.js";
 import {WerewolfGameError} from "../services/werewolf-games.js";
 
@@ -49,6 +56,12 @@ function position(value:string|undefined):number|undefined {
   if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) throw new StudioInputError("Invalid source page position");
   return Number(value);
 }
+function bodyPosition(value:unknown):number|undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) throw new StudioInputError("Invalid source page position");
+  return value;
+}
+const SOURCE_FIELDS = ["audience","thinking","snapshot","fromCursor","limit","afterSequence","offset","catalogOffset","thoughtOffset","visualOffset","refreshPublished"] as const;
 function options(body:Record<string,unknown>):{audience:"public"|"mystery"|"omniscient";thinking:boolean} {
   const audience = body.audience;
   if (audience !== "public" && audience !== "mystery" && audience !== "omniscient") throw new StudioInputError("Invalid source audience");
@@ -79,6 +92,8 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
     if(error instanceof HouseInspectionError)return c.json({error:error.message},error.code==='not_accessible'?404:400);
     if (error instanceof AudioTrackConflict || error instanceof LiveAudioBlocked) return c.json({error:error.message},409);
     if (error instanceof BulkAnnotationConflict) return c.json(error.response,409);
+    if (error instanceof DiaryHighlightRevisionConflict) return c.json({error:error.message,code:error.code,current:error.current},409);
+    if (error instanceof DiaryHighlightCurationError) return c.json({error:error.message,code:error.code},error.status);
     if (error instanceof AnnotationConflict) return c.json({error:error.message,current:error.current},409);
     if (error instanceof WerewolfGameError) return c.json({error:error.message},error.status);
     if (error instanceof ReplayVisualError) return c.json({error:error.message,code:error.code},error.status);
@@ -166,24 +181,49 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
     if (Object.keys(c.req.query()).some(key => !["offset","limit"].includes(key))) throw new StudioInputError("Unsupported recovery query");
     return c.json(await readProductionRecovery(db,c.req.param("id"),position(c.req.query("offset")),position(c.req.query("limit"))));
   });
+  async function readSourcePage(id:string,params:{
+    audience:unknown;thinking:boolean;snapshot:unknown;refreshPublished:boolean;
+    fromCursor?:number;limit?:number;afterSequence?:number;offset?:number;catalogOffset?:number;thoughtOffset?:number;visualOffset?:number;
+  }) {
+    const game = await kind(db,id);
+    if (game.gameKind === "werewolf") {
+      if (params.audience !== "mystery" && params.audience !== "omniscient") throw new StudioInputError("Invalid Werewolf audience");
+      const page = await readWerewolfProductionSource(db,game.id,{audience:params.audience,thinking:params.thinking,
+        snapshot:params.snapshot === undefined ? undefined : decodeWerewolfProductionSnapshot(params.snapshot),
+        fromCursor:params.fromCursor,limit:params.limit,refreshVisuals:params.refreshPublished});
+      return {...page,annotations:await readMomentAnnotations(db,page.catalog)};
+    }
+    if (params.audience !== "public") throw new StudioInputError("Influence uses its public audience");
+    const page = await readInfluenceProductionSource(db,game.id,{
+      snapshot:params.snapshot === undefined ? undefined : decodeInfluenceProductionSnapshot(params.snapshot),
+      afterSequence:params.afterSequence,offset:params.offset,catalogOffset:params.catalogOffset,thoughtOffset:params.thoughtOffset,
+      visualOffset:params.visualOffset,limit:params.limit,refreshVisuals:params.refreshPublished});
+    return {...page,annotations:await readMomentAnnotations(db,page.catalog)};
+  }
   app.get(`${root}/source`,async c => {
     const query = c.req.query();
-    fields(query,["audience","thinking","snapshot","fromCursor","limit","afterSequence","offset","catalogOffset","thoughtOffset","visualOffset","refreshPublished"]);
+    fields(query,SOURCE_FIELDS);
     if (query.thinking !== "on" && query.thinking !== "off") throw new StudioInputError("thinking must be on or off");
     if (query.refreshPublished !== undefined && query.refreshPublished !== "true") throw new StudioInputError("Invalid publication refresh");
-    const game = await kind(db,c.req.param("id")),snapshot = parseSnapshot(query.snapshot);
-    if (game.gameKind === "werewolf") {
-      if (query.audience !== "mystery" && query.audience !== "omniscient") throw new StudioInputError("Invalid Werewolf audience");
-      const page = await readWerewolfProductionSource(db,game.id,{audience:query.audience,thinking:query.thinking === "on",
-        snapshot:snapshot === undefined ? undefined : decodeWerewolfProductionSnapshot(snapshot),fromCursor:position(query.fromCursor),limit:position(query.limit),refreshVisuals:query.refreshPublished === "true"});
-      return c.json({...page,annotations:await readMomentAnnotations(db,page.catalog)});
-    }
-    if (query.audience !== "public") throw new StudioInputError("Influence uses its public audience");
-    const page = await readInfluenceProductionSource(db,game.id,{snapshot:snapshot === undefined ? undefined : decodeInfluenceProductionSnapshot(snapshot),
-      afterSequence:position(query.afterSequence),offset:position(query.offset),catalogOffset:position(query.catalogOffset),thoughtOffset:position(query.thoughtOffset),
-      visualOffset:position(query.visualOffset),
-      limit:position(query.limit),refreshVisuals:query.refreshPublished === "true"});
-    return c.json({...page,annotations:await readMomentAnnotations(db,page.catalog)});
+    return c.json(await readSourcePage(c.req.param("id"),{
+      audience:query.audience,thinking:query.thinking === "on",snapshot:parseSnapshot(query.snapshot),
+      refreshPublished:query.refreshPublished === "true",fromCursor:position(query.fromCursor),limit:position(query.limit),
+      afterSequence:position(query.afterSequence),offset:position(query.offset),catalogOffset:position(query.catalogOffset),
+      thoughtOffset:position(query.thoughtOffset),visualOffset:position(query.visualOffset),
+    }));
+  });
+  app.post(`${root}/source`,async c => {
+    let body:Record<string,unknown>;
+    try {body = object(await c.req.json());} catch {throw new StudioInputError("Invalid source request JSON");}
+    fields(body,SOURCE_FIELDS);
+    const access = options(body);
+    if (body.refreshPublished !== undefined && typeof body.refreshPublished !== "boolean") throw new StudioInputError("Invalid publication refresh");
+    return c.json(await readSourcePage(c.req.param("id"),{
+      audience:access.audience,thinking:access.thinking,snapshot:body.snapshot,
+      refreshPublished:body.refreshPublished === true,fromCursor:bodyPosition(body.fromCursor),limit:bodyPosition(body.limit),
+      afterSequence:bodyPosition(body.afterSequence),offset:bodyPosition(body.offset),catalogOffset:bodyPosition(body.catalogOffset),
+      thoughtOffset:bodyPosition(body.thoughtOffset),visualOffset:bodyPosition(body.visualOffset),
+    }));
   });
   app.get(`${root}/source/media/:asset`,async c => {
     const snapshot = decodeWerewolfProductionSnapshot(parseSnapshot(c.req.query("snapshot")));
@@ -303,6 +343,44 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
       fireAndForgetAsyncJob("render_dispatch", view.id);
       return view;
     }),202);
+  });
+  app.get(`${root}/diary-highlights`, async c => {
+    const game = await kind(db, c.req.param("id"));
+    if (game.gameKind !== "influence") throw new StudioInputError("Diary Room curation is only available for Influence games");
+    return c.json(await readDiaryHighlightCurationState(db, game.id));
+  });
+  app.post(`${root}/diary-highlights`, async c => {
+    const game = await kind(db, c.req.param("id"));
+    if (game.gameKind !== "influence") throw new StudioInputError("Diary Room curation is only available for Influence games");
+    let body: Record<string, unknown>;
+    try { body = object(await c.req.json()); } catch { throw new StudioInputError("Invalid Diary Room curation JSON"); }
+    fields(body, ["expectedRevision", "exchangeKeys"]);
+    if (typeof body.expectedRevision !== "number" || !Array.isArray(body.exchangeKeys) || body.exchangeKeys.some(k => typeof k !== "string")) {
+      throw new StudioInputError("expectedRevision and exchangeKeys are required");
+    }
+    const published = await publishDiaryHighlightRevision(db, game.id, c.get("user").id, {
+      expectedRevision: body.expectedRevision,
+      source: "producer",
+      exchangeKeys: body.exchangeKeys as string[],
+    });
+    invalidateInfluenceProductionSnapshotCache(game.id);
+    return c.json(published);
+  });
+  app.post(`${root}/diary-highlights/backfill`, async c => {
+    const game = await kind(db, c.req.param("id"));
+    if (game.gameKind !== "influence") throw new StudioInputError("Diary Room backfill is only available for Influence games");
+    let body: Record<string, unknown>;
+    try { body = object(await c.req.json()); } catch { throw new StudioInputError("Invalid Diary Room backfill JSON"); }
+    fields(body, ["expectedRevision", "publish"]);
+    if (typeof body.expectedRevision !== "number" || (body.publish !== undefined && typeof body.publish !== "boolean")) {
+      throw new StudioInputError("expectedRevision and optional boolean publish are required");
+    }
+    const result = await runHouseDiaryHighlightBackfill(db, game.id, c.get("user").id, {
+      expectedRevision: body.expectedRevision,
+      publish: body.publish === true,
+    });
+    if (body.publish === true) invalidateInfluenceProductionSnapshotCache(game.id);
+    return c.json(result);
   });
   app.get(`${root}/scenes`,async c => {
     fields(c.req.query(),["offset","limit","audience"]);

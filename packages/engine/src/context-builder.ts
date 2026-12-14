@@ -860,7 +860,8 @@ export class ContextBuilder {
     return this.logger.transcript
       .filter((entry) =>
         (entry.scope === "public" || entry.scope === "system")
-        && entry.dialogueKind !== "house_summary",
+        && entry.dialogueKind !== "house_summary"
+        && !entry.dialogueContext?.diaryHighlight,
       )
       .map((entry) => ({
         round: entry.round,

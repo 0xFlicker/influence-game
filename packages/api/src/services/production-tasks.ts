@@ -310,6 +310,7 @@ export async function readProductionTasks(
             mode: tracks.mode,
             geminiDeliveryMode: tracks.geminiDeliveryMode,
             geminiBatchState: tracks.geminiBatchState,
+            retryAfterAt: tracks.retryAfterAt,
             status: tracks.status,
             active: tracks.active,
             budgetUsd: tracks.budgetUsd,
@@ -337,14 +338,15 @@ export async function readProductionTasks(
       ]);
 
       const trackIds = rows.map(row => row.id);
-      const clipCountsByTrack = new Map<string, { total: number; ready: number; failed: number }>();
+      const clipCountsByTrack = new Map<string, { total: number; ready: number; generating: number; failed: number }>();
       if (trackIds.length > 0) {
         const aggRows = await db
           .select({
             trackId: clips.trackId,
             total: sql<number>`count(*)::int`,
-            ready: sql<number>`count(*) FILTER (WHERE ${clips.status} = 'ready')::int`,
-            failed: sql<number>`count(*) FILTER (WHERE ${clips.status} = 'failed')::int`,
+            ready: sql<number>`count(*) FILTER (WHERE ${clips.activeVersionId} IS NOT NULL OR ${clips.status} = 'ready')::int`,
+            generating: sql<number>`count(*) FILTER (WHERE ${clips.activeVersionId} IS NULL AND ${clips.status} = 'generating')::int`,
+            failed: sql<number>`count(*) FILTER (WHERE ${clips.activeVersionId} IS NULL AND ${clips.status} = 'failed')::int`,
           })
           .from(clips)
           .where(inArray(clips.trackId, trackIds))
@@ -353,18 +355,22 @@ export async function readProductionTasks(
           clipCountsByTrack.set(agg.trackId, {
             total: agg.total,
             ready: agg.ready,
+            generating: agg.generating,
             failed: agg.failed,
           });
         }
       }
 
       const items: StudioTaskItem[] = rows.map(row => {
-        const clipStats = clipCountsByTrack.get(row.id) ?? { total: 0, ready: 0, failed: 0 };
+        const clipStats = clipCountsByTrack.get(row.id) ?? { total: 0, ready: 0, generating: 0, failed: 0 };
         const batchState = row.geminiBatchState?.state;
         const waitingBatch = row.status === "running"
           && row.geminiDeliveryMode === "batch"
           && typeof batchState === "string"
           && !["JOB_STATE_SUCCEEDED", "JOB_STATE_FAILED", "JOB_STATE_CANCELLED"].includes(batchState);
+        const retryBackoffActive = row.status === "queued"
+          && row.retryAfterAt instanceof Date
+          && row.retryAfterAt.getTime() > Date.now();
         const status: StudioTaskStatus = row.status === "ready"
           ? "succeeded"
           : row.status === "failed"
@@ -375,15 +381,23 @@ export async function readProductionTasks(
                 ? "waiting_external"
                 : "running";
         const pct = clipStats.total > 0
-          ? Math.min(100, Math.round((clipStats.ready / clipStats.total) * 100))
+          ? clipStats.ready >= clipStats.total
+            ? 100
+            : Math.min(99, Math.floor((clipStats.ready / clipStats.total) * 100))
           : row.status === "ready"
             ? 100
             : 0;
         const step = batchState
           ? nonEmptyBounded(batchState, 256)
-          : clipStats.total > 0
-            ? `${clipStats.ready}/${clipStats.total} clips`
-            : row.status;
+          : retryBackoffActive && clipStats.total > 0
+            ? `rate-limit backoff · ${clipStats.ready}/${clipStats.total} clips`
+            : retryBackoffActive
+              ? "rate-limit backoff"
+              : clipStats.total > 0 && clipStats.generating > 0 && row.status === "running"
+                ? `${clipStats.ready}/${clipStats.total} clips (${clipStats.generating} generating)`
+                : clipStats.total > 0
+                  ? `${clipStats.ready}/${clipStats.total} clips`
+                  : row.status;
         const failure = nonEmptyBounded(row.error, 2000)
           ?? (row.status === "failed" && clipStats.failed > 0 ? `${clipStats.failed} clip(s) failed` : null);
         return {

@@ -8,6 +8,7 @@ type Layout = {viewport: {width: number; height: number}; page: {width: number; 
 export type StudioOpsDialog =
   | "Presentation & Source"
   | "Export & Cloud Render"
+  | "Diary Room"
   | "Episode Copy"
   | "Trailer & Poster"
   | "House Cuts"

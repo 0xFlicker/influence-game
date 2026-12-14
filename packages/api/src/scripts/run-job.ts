@@ -1,6 +1,7 @@
 /**
  * Standalone ECS Fargate background job entrypoint (`dist/run-job.js`) for
- * long-running jobs such as `owner_learning_review` (OpenAI Flex processing)
+ * long-running jobs such as `owner_learning_review` (OpenAI Flex processing),
+ * `audio_track` (multi-clip TTS backfill/ingestion), and Puzzler library builds
  * that can exceed AWS Lambda's 15-minute execution ceiling.
  */
 import { and, inArray, isNull } from "drizzle-orm";
@@ -157,6 +158,18 @@ export async function runFargateJobWorker(
         await dispatchPuzzlerJob(envelope.kind, envelope.targetId, 10, true);
         return { kind: envelope.kind, targetId: envelope.targetId, status: "interrupted", followUpScheduled: true, followUpDelaySeconds: 10 };
       }
+      if (abortController.signal.aborted && envelope.kind === "audio_track") {
+        const followUpScheduled = await enqueueAsyncJobIfConfigured("audio_track", envelope.targetId, {
+          delaySeconds: 10,
+        });
+        return {
+          kind: envelope.kind,
+          targetId: envelope.targetId,
+          status: "interrupted",
+          followUpScheduled,
+          followUpDelaySeconds: followUpScheduled ? 10 : null,
+        };
+      }
       if (abortController.signal.aborted && envelope.kind === "owner_learning_review") {
         const followUp = dbReady
           ? await scheduleRemainingOwnerLearningWorkIfNeeded(db, envelope.targetId, true)
@@ -186,6 +199,9 @@ export async function runFargateJobWorker(
         throw jobError;
       }
       if (isPuzzlerLibraryJob(envelope.kind)) await dispatchPuzzlerJob(envelope.kind, envelope.targetId, 10, true);
+      if (envelope.kind === "audio_track") {
+        await enqueueAsyncJobIfConfigured("audio_track", envelope.targetId, { delaySeconds: 10 });
+      }
       outcome = {
         kind: envelope.kind,
         targetId: envelope.targetId,

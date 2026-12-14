@@ -328,11 +328,11 @@ test("aggregates all 6 background tables purely via indexed SQL with zero S3 rea
   // Ensure mirrored gameA trailer was NOT duplicated from game_postgame_media
   const gameATrailers = allBody.tasks.filter(t => t.gameId === gameA && t.kind === "render_trailer");
   expect(gameATrailers).toHaveLength(1);
-  // Verify audio clip progress aggregation (2/3 ready = 67%, waiting_external)
+  // Verify audio clip progress aggregation (2/3 ready = 66% floor-capped at 99% per #537, waiting_external)
   const audioTask = allBody.tasks.find(t => t.id === `audio:${runningTrack!.id}`);
   expect(audioTask).toMatchObject({
     status: "waiting_external",
-    progress: { completed: 2, total: 3, pct: 67, step: "JOB_STATE_RUNNING" },
+    progress: { completed: 2, total: 3, pct: 66, step: "JOB_STATE_RUNNING" },
     budgetUsd: 2.5,
   });
   // Verify preparing render job

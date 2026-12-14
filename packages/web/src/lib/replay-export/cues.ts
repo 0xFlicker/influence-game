@@ -1,4 +1,3 @@
-import { isInfluenceProductionDiaryDialogue } from "@influence/engine/production-moments/influence-source";
 import {werewolfOpening, type WerewolfOpeningCue} from "../../components/games/werewolf/werewolf-opening";
 import {
   werewolfCues,
@@ -39,17 +38,9 @@ import {
 } from "../../app/games/[slug]/components/vote-ledger-model";
 import type { VisualPresentationBeat } from "../../app/games/[slug]/components/visual-presentation";
 import type {
-  ClassicPresentationCue,
   FormatPresentationRosterPlayer,
   PresentationCue,
 } from "../../app/games/[slug]/components/types";
-import {
-  diaryPresentationBeat,
-  diaryPresentationContextLabel,
-  diaryPresentationDurationMs,
-  diarySpeechBoundaries,
-} from "../../components/watch/diary-presentation";
-import { influenceOpening } from "../../app/games/[slug]/components/influence-opening";
 import type { AcceptedVisualScene } from "@influence/engine/visual-mode";
 import type { MusicSection } from "../../components/watch/watch-music";
 import { compileSafetyBounceLobbyLookup } from "../../app/games/[slug]/components/safety-bounce-scene-model";
@@ -72,7 +63,7 @@ export type ExportPicture =
       backgroundUrl?: string;
       /** Reserve the response's ledger geometry without including its votes. */
       ballotFraming?: boolean;
-      /** Preserve Diary Room solo confessional framing on isolated thoughts. */
+      /** Match the centered Standard-mode Diary Room character geometry during Thinking. */
       diaryFraming?: boolean;
       chain?: import("../../app/games/[slug]/components/safety-chain").SafetyChainThinkingBeat;
       room?: {number: number | null; label?: string; backgroundUrl?: string; floorPerspective?: boolean; paginateLargeCast?: true; players: Extract<VisualPresentationBeat, {kind:"portrait-room"}>["participants"]};
@@ -201,13 +192,7 @@ export function buildExportCues(source: ReplaySource, options: {werewolfCatalogV
     throw new Error(
       `Incomplete format presentation: ${JSON.stringify(compilation.diagnostic)}`,
     );
-  const includeDiary = source.projectionVersion === undefined || source.projectionVersion >= 11;
-  const diaryMessages = includeDiary
-    ? [...messages]
-        .filter(isInfluenceProductionDiaryDialogue)
-        .sort((a, b) => a.timestamp - b.timestamp || a.id - b.id)
-    : [];
-  const composed = composeInfluencePresentation(game.id,
+  const cues = composeInfluencePresentation(game.id,
       [
         ...(game.gameKernel === "format"
           ? mergeFormatAndSocialCues(compilation.cues, classic, scenes)
@@ -222,9 +207,6 @@ export function buildExportCues(source: ReplaySource, options: {werewolfCatalogV
       compactEmpower: true,
       resultsPresentation: source.projectionVersion === undefined || source.projectionVersion >= 6},
   );
-  const cues = composed.length === 0 && diaryMessages.length > 0
-    ? influenceOpening(game.id, game.players)
-    : composed;
   const frameForSequence = compileReplayFrameLookup(frames);
   const lobbyMessages = compileSafetyBounceLobbyLookup(classic, scenes);
   const winners = compileRevealedWinnerCues(cues);
@@ -302,7 +284,9 @@ export function buildExportCues(source: ReplaySource, options: {werewolfCatalogV
         }),
         ...(message?.scope === "huddle" && message.allianceSession && {huddleSessionId:message.allianceSession.sessionId}),
       },
-      label: `Round ${cue.round} · ${message?.allianceIntroduction?.allianceName ?? message?.allianceSession?.allianceName ?? (cue.phase === "FORMAT_MINGLE" ? "Mingle" : cue.phase)}`,
+      label: message?.diaryHighlight
+        ? `Round ${cue.round} · Diary Room · ${game.players.find(player => player.id === message.diaryHighlight!.playerId)?.name ?? "Player"} (${message.diaryHighlight.role === "question" ? "Question" : "Answer"})`
+        : `Round ${cue.round} · ${message?.allianceIntroduction?.allianceName ?? message?.allianceSession?.allianceName ?? (cue.phase === "FORMAT_MINGLE" ? "Mingle" : cue.phase)}`,
       speech:
         message?.dialogueKind === "house_summary"
           ? {
@@ -323,105 +307,5 @@ export function buildExportCues(source: ReplaySource, options: {werewolfCatalogV
       music: influenceMusic(game.id, winners[index] ?? cue, message),
     });
   }
-  if (!diaryMessages.length) return result;
-  const framesByRound = new Map<number, typeof frames>();
-  for (const frame of frames) {
-    const roundFrames = framesByRound.get(frame.round) ?? [];
-    roundFrames.push(frame);
-    framesByRound.set(frame.round, roundFrames);
-  }
-  const diaryCues: ExportCue[] = diaryMessages.map((message) => {
-    const roundFrames = framesByRound.get(message.round) ?? [];
-    let fallbackSequence: number | null = null;
-    for (let i = roundFrames.length - 1; i >= 0; i -= 1) {
-      if (roundFrames[i]!.timestamp <= message.timestamp) {
-        fallbackSequence = roundFrames[i]!.sequence;
-        break;
-      }
-    }
-    const canonicalSequence = message.firstDurableEventSequence ?? fallbackSequence;
-    const state = frameForSequence(canonicalSequence);
-    const playersById = new Map(state?.players.map(player => [player.id, player]));
-    const messageIndex = messages.indexOf(message);
-    const classicExits = game.gameKernel !== "format" && !state && messageIndex >= 0
-      ? classicEliminatedPlayerIds(messages.slice(0, messageIndex + 1), game.players)
-      : new Set<string>();
-    const activePlayers = game.players.map((player) => ({
-      ...player,
-      status: playersById.get(player.id)?.status ?? (classicExits.has(player.id) ? "eliminated" as const : "alive" as const),
-      shielded: playersById.get(player.id)?.shielded ?? false,
-    }));
-    const baseDurationMs = diaryPresentationDurationMs(message);
-    const cueKey = `diary:${message.id}:done`;
-    const presented = diaryPresentationBeat({ message, cueKey, players: activePlayers, visual });
-    const diaryCue: ClassicPresentationCue = {
-      source: "classic",
-      liveCatchUp: message.liveCatchUp,
-      key: cueKey,
-      canonicalSequence,
-      round: message.round,
-      phase: message.phase,
-      kind: "classic_transcript",
-      stage: "done",
-      baseDurationMs,
-      compactEmpower: true,
-      ...(source.projectionVersion === undefined || source.projectionVersion >= 6 ? { resultsPresentation: true as const } : {}),
-      ...(presented.isHousePrompt ? {} : { speechPresentation: "solo" as const }),
-      sceneIndex: -1,
-      messageIndex: -1,
-    };
-    return {
-      timing: {
-        key: diaryCue.key,
-        baseDurationMs,
-        kind: "diary",
-        speech: diarySpeechBoundaries(message, baseDurationMs),
-        thinking: null,
-      },
-      picture: {
-        kind: "influence",
-        cue: diaryCue,
-        rooms: presented.rooms,
-        beat: presented.beat,
-        roster,
-        ledger: null,
-      },
-      source: {
-        kind: "influence",
-        eventSequence: diaryCue.canonicalSequence,
-        transcriptId: message.id,
-        ...(message.entrySequence !== undefined && { transcriptSequence: message.entrySequence }),
-      },
-      label: diaryPresentationContextLabel(message.round),
-      speech: {
-        messageId: String(message.id),
-        speakerId: presented.speakerId,
-        speaker: presented.speakerName,
-        text: message.text,
-      },
-      music: influenceMusic(game.id, diaryCue, message),
-    };
-  });
-  const openingCues = result.filter(cue => cue.picture.kind === "influence-opening");
-  const storyCues = result.filter(cue => cue.picture.kind !== "influence-opening");
-  const merged: ExportCue[] = [...openingCues];
-  let storyIndex = 0;
-  let diaryIndex = 0;
-  while (storyIndex < storyCues.length && diaryIndex < diaryCues.length) {
-    const storyItem = storyCues[storyIndex]!;
-    const diaryItem = diaryCues[diaryIndex]!;
-    const order = storyItem.picture.kind === "influence" && diaryItem.picture.kind === "influence"
-      ? comparePresentationCues(storyItem.picture.cue, diaryItem.picture.cue)
-      : -1;
-    if (order <= 0) {
-      merged.push(storyItem);
-      storyIndex += 1;
-    } else {
-      merged.push(diaryItem);
-      diaryIndex += 1;
-    }
-  }
-  while (storyIndex < storyCues.length) merged.push(storyCues[storyIndex++]!);
-  while (diaryIndex < diaryCues.length) merged.push(diaryCues[diaryIndex++]!);
-  return merged;
+  return result;
 }

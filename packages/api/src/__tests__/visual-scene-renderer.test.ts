@@ -296,19 +296,19 @@ test("an aborted scene cannot reserve a paid request", async () => {
   expect(await loadPayloads(db.select().from(schema.visualRenderAttempts))).toHaveLength(0);
 });
 
-test("asset preparation freezes portraits, generates references and all eight backgrounds once", async () => {
+test("asset preparation freezes portraits, generates references and all nine backgrounds once", async () => {
   const { prepareVisualGameAssets } = await import("../services/visual-game-assets.js");
   await db.insert(schema.gamePlayers).values({ id: "p0", gameId: "game", agentConfig: "{}", persona: JSON.stringify({ name: "Arden", personaKey: "honest", performanceInstructions: "Measured delivery" }) });
   const first = await prepareVisualGameAssets(db, "game", async () => {});
   expect(first.cast).toHaveLength(1);
   expect(first.cast[0]?.performanceInstructions).toBe("Measured delivery");
-  expect(Object.keys(first.backgrounds)).toHaveLength(8);
+  expect(Object.keys(first.backgrounds)).toHaveLength(9);
   expect(Object.keys(first.portraits)).toEqual(["p0"]);
-  expect(imageCalls).toBe(9);
+  expect(imageCalls).toBe(10);
   await db.update(schema.gamePlayers).set({ persona: JSON.stringify({ name: "Changed" }) }).where(eq(schema.gamePlayers.id, "p0"));
   const resumed = await prepareVisualGameAssets(db, "game", async () => {});
   expect(resumed.cast).toEqual(first.cast);
-  expect(imageCalls).toBe(9);
+  expect(imageCalls).toBe(10);
 });
 
 test("resuming interrupted pre-cutover asset preparation preserves an existing unpinned OpenAI reservation", async () => {
@@ -389,8 +389,8 @@ test("resuming interrupted pre-cutover asset preparation preserves an existing u
   const resumed = await prepareVisualGameAssets(db, "game", async () => {});
   expect(resumed.status).toBe("ready");
   expect(resumed.cast).toHaveLength(1);
-  // Only the 8 unreserved room backgrounds should dispatch; p0 reuses the paid OpenAI reservation.
-  expect(imageCalls).toBe(8);
+  // Only the 9 unreserved room backgrounds should dispatch; p0 reuses the paid OpenAI reservation.
+  expect(imageCalls).toBe(9);
   expect(await readVisualArtifact(db, "game", resumed.cast[0]!.referenceArtifactId)).toEqual(savedReferenceBytes);
 });
 

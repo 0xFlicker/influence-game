@@ -62,3 +62,48 @@ test("API credentials do not follow an asset redirect to another origin", async 
     target.stop(true);
   }
 });
+
+test("fetchReplay sends POST JSON bodies to the API origin and refuses redirects on POST", async () => {
+  const received: Array<{ method: string; contentType: string | null; authorization: string | null; body: unknown }> = [];
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(request) {
+      if (new URL(request.url).pathname === "/redirect") return Response.redirect(new URL("/source", request.url), 302);
+      received.push({
+        method: request.method,
+        contentType: request.headers.get("content-type"),
+        authorization: request.headers.get("authorization"),
+        body: await request.json(),
+      });
+      return Response.json({ ok: true });
+    },
+  });
+  try {
+    const response = await fetchReplay(
+      new URL("/source", server.url),
+      server.url,
+      "post-token",
+      AbortSignal.timeout(5000),
+      fetch,
+      { method: "POST", body: { audience: "public", thinking: true, limit: 256 } },
+    );
+    expect(await response.json()).toEqual({ ok: true });
+    expect(received).toEqual([{
+      method: "POST",
+      contentType: "application/json",
+      authorization: "Bearer post-token",
+      body: { audience: "public", thinking: true, limit: 256 },
+    }]);
+    await expect(fetchReplay(
+      new URL("/redirect", server.url),
+      server.url,
+      "post-token",
+      AbortSignal.timeout(5000),
+      fetch,
+      { method: "POST", body: { audience: "public", thinking: true } },
+    )).rejects.toThrow("Replay POST redirected");
+  } finally {
+    server.stop(true);
+  }
+});

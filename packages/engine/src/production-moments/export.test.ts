@@ -9,7 +9,7 @@ test("frozen full, tagged, IDs and recipe descriptors retain the exact hashed pa
     {mode:"tagged",thinking:true,predicate:{tone:"sharp",cut:"youtube"},includeOpening:false,includeResult:true},
     {mode:"ids",thinking:true,ids:["moment-B","moment-A"]},
     {mode:"recipe",thinking:true,base:"full",policies:{speech:{mode:"none"},thinking:{mode:"any",labels:["fourth_wall","smart"]}}},
-    {mode:"recipe",thinking:true,base:"full",policies:{diary:{mode:"all"}},scopes:[{unit:"round",index:3,phase:"FORMAT_MINGLE",roomId:"2"}],includeIds:["moment-A"],excludeIds:["moment-B"],excludeLabels:["mistake"]},
+    {mode:"recipe",thinking:true,base:"full",policies:{speech:{mode:"all"}},scopes:[{unit:"round",index:3,phase:"FORMAT_MINGLE",roomId:"2"}],includeIds:["moment-A"],excludeIds:["moment-B"],excludeLabels:["mistake"]},
   ];
   for (const selection of selections) {
     const payload: Omit<ProductionExportDescriptor,"hash"> = {

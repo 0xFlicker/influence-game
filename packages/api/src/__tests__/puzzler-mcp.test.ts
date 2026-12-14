@@ -16,6 +16,8 @@ import { parsePortablePackage } from "../services/competitions/portable-package"
 import { competitionRepositoryRoot, compileAndInstall } from "../services/competitions/portable-jobs";
 import { storeJson, storePayload } from "../services/payload-storage";
 import { loadPackageAdmission } from "../services/puzzler/package-runtime";
+import { claimPuzzler } from "../services/puzzler/journal";
+import { interruptPuzzlerMatch } from "../services/puzzler/failure";
 import { createRecordedGame } from "./puzzler-presenter-fixture";
 import { grantTestAuthority } from "./rbac-fixtures";
 import { setupTestDB } from "./test-utils";
@@ -218,7 +220,20 @@ test("MCP qualification creates no games, then freezes the operator's cast and o
   await denied("read_puzzler_results",recording);
   await denied("release_competition_version",recording);
   expect(await call("run_puzzler_match",recording)).toEqual({status:"running"});
-  expect(await call("list_puzzler_recordings",ref)).toMatchObject({matches:[{...match,status:"running",canRelease:false,resultsUrl:null}]});
+  expect(await call("list_puzzler_recordings",ref)).toMatchObject({matches:[{...match,status:"running",head:0,failure:null,failureCount:0,canRelease:false,resultsUrl:null}]});
+  const epoch = await claimPuzzler(db, record!.gameId, { processId: "mcp-diag-worker" });
+  await interruptPuzzlerMatch(db, record!.gameId, epoch, new Error("Initialize exploded"), "failure", { stage: "initialize" });
+  await denied("read_puzzler_diagnostics", recording, guest);
+  expect(await call("list_puzzler_recordings", ref)).toMatchObject({
+    matches: [{ ...match, status: "interrupted", head: 0, failureCount: 1, failure: expect.stringContaining("Execution interrupted") }],
+  });
+  expect(await call("read_puzzler_diagnostics", recording)).toMatchObject({
+    status: "interrupted",
+    gameStatus: "suspended",
+    head: 0,
+    failures: [{ sourceHead: 0, reason: "failure", stage: "initialize", errorName: "Error", errorMessage: "Initialize exploded", evidenceUnavailable: false }],
+    runOwners: [{ status: "closed", processId: "mcp-diag-worker", lastPersistedEventSequence: 0 }],
+  });
   expect(attempted).toHaveLength(0);
 });
 

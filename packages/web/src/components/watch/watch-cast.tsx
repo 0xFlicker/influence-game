@@ -2,44 +2,6 @@
 import type {ReactNode} from "react";
 export interface WatchCastCard { id:string; name:string; isSelected:boolean; statusLabel:string; statusClass:string; portrait:ReactNode; smallPortrait:ReactNode; tags?:ReactNode; owner?:ReactNode }
 export interface WatchCastModel {players:WatchCastCard[]; counts:{totalPlayers:number}; phaseLabel:string}
-export function MobileContextPanel({
-  model,
-  onSelectPlayer,
-}: {
-  model: WatchCastModel;
-  onSelectPlayer: (playerId: string) => void;
-}) {
-  return (
-    <section className="flex shrink-0 flex-col rounded-md border border-white/10 bg-black/45 px-2 py-1.5 shadow-panel backdrop-blur-glass xl:hidden">
-      <div className="flex items-center gap-1.5 overflow-x-auto" aria-label="Cast selection">
-        <span className="shrink-0 text-[8px] font-semibold uppercase tracking-[0.16em] text-white/40">
-          Cast
-        </span>
-        {model.players.map((card) => (
-          <div
-            key={card.id}
-            className={`flex shrink-0 items-center gap-0.5 rounded-md border pl-0.5 pr-1.5 ${
-              card.isSelected
-                ? "border-phase/40 bg-phase/[0.12]"
-                : "border-white/10 bg-white/[0.03]"
-            }`}
-          >
-            {card.smallPortrait}
-            <button
-              type="button"
-              aria-label={`Inspect ${card.name}`}
-              aria-pressed={card.isSelected}
-              onClick={() => onSelectPlayer(card.id)}
-              className="max-w-16 truncate py-1 text-left text-[10px] font-medium text-white/85 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-phase/70"
-            >
-              {card.name}
-            </button>
-          </div>
-        ))}
-      </div>
-    </section>
-  );
-}
 
 export function CastRail({
   model,

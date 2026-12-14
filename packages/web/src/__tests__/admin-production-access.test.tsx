@@ -46,12 +46,16 @@ test("cached Producer capabilities cannot retain editorial or Werewolf recovery 
   let metadataReads = 0;
   globalThis.fetch = Object.assign(async (input: string | URL | Request) => {
     const url = String(input), id = url.includes("/wolf") ? "wolf" : "influence";
-    if (url.includes("/source?")) return new Promise<Response>(() => {});
+    if (url.endsWith("/source") || url.includes("/source?")) return new Promise<Response>(() => {});
     if (url.includes("/api/admin/production/tasks")) return Response.json({ tasks: [], summary: { active: 0, failed: 0, needsReconciliation: 0, succeeded: 0 }, stalePins: { visualsBehind: false, audioBehind: false } });
     if (url.includes("/recovery?")) return Response.json({ gameId: id, status: "suspended", recovery: null, formJob: null, unresolvedForm: false, attempts: [], nextOffset: null });
     if (url === "/api/admin/games/influence/visual") return Response.json({ gameId: id, gameStatus: "completed", policy: "best_effort", assets: null, pause: null,
       scenes: [], media: { versions: [], jobs: [], publications: [], requests: [] }, metrics: [], events: [], contextFailures: [],
       accounting: { knownCostMicrousd: 0, unpricedAttempts: 0, uncertainAttempts: 0, attempts: [] } });
+    if (url.includes("/running-influence")) {
+      return Response.json({ id: "running-influence", slug: "running-influence", gameKind: "influence", status: "in_progress", title: null,
+        hidden: false, playerCount: 6, needsAttention: false, capabilities: { editorial: false, visualRead: true, episodeEdit: false, trailerRead: false, trailerRender: false, influenceRecovery: false } });
+    }
     metadataReads++;
     return Response.json({ id, slug: id, gameKind: id === "wolf" ? "werewolf" : "influence", status: "completed", title: null,
       hidden: false, playerCount: 6, needsAttention: false, capabilities: { editorial: true, visualRead: true, episodeEdit: true, trailerRead: true, trailerRender: true, influenceRecovery: false } });
@@ -77,6 +81,8 @@ test("cached Producer capabilities cannot retain editorial or Werewolf recovery 
   expect(view.queryByText("Loading the complete accepted source prefix and media metadata…")).toBeNull();
   expect(view.queryByRole("button", { name: "House Cuts" })).toBeNull();
   expect(view.queryByRole("navigation", { name: "Publishing & Ops" })).toBeNull();
+  expect(view.getByText(/Studio editing requires the producer role\./)).toBeTruthy();
+  expect(view.getByText(/Use the game production tools available to your current permissions\./)).toBeTruthy();
   roles = []; view.rerender(ui("wolf"));
   expect(session.get(privateDraft)).toBeUndefined(); expect(session.get(`${privateDraft}:conflict`)).toBeUndefined(); expect(session.get(`${privateDraft}:error`)).toBeUndefined();
   expect(view.queryByText("Loading the complete accepted source prefix and media metadata…")).toBeNull();
@@ -112,7 +118,31 @@ test("cached Producer capabilities cannot retain editorial or Werewolf recovery 
   permissions=["view_admin","manage_postgame_media"];view.rerender(pausedUi());
   expect(view.queryByRole("button",{name:"Correct images"})).toBeNull();
   expect(view.queryByRole("button",{name:"Regenerate scene"})).toBeNull();
-  expect(view.queryByRole("button",{name:"Record reconciliation"})).toBeNull();
-  expect(view.getByRole("heading",{name:"Paused room"})).toBeTruthy();
+  expect(view.queryByRole("button", { name: "Record reconciliation" })).toBeNull();
+  expect(view.getByRole("heading", { name: "Paused room" })).toBeTruthy();
+  // Producer viewing a running game sees completion/visual-recovery guidance rather than a permissions error.
+  globalThis.fetch = Object.assign(async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.includes("/running-influence")) {
+      return Response.json({ id: "running-influence", slug: "running-influence", gameKind: "influence", status: "in_progress", title: null,
+        hidden: false, playerCount: 6, needsAttention: false, capabilities: { editorial: false, visualRead: true, episodeEdit: false, trailerRead: false, trailerRender: false, influenceRecovery: false } });
+    }
+    if (url.includes("/diary-highlights")) return Response.json({ gameId: "influence", slug: "influence", status: "completed", revision: 0, source: "original", publishedAt: null, publishedBy: null, totalExchanges: 0, liveCount: 0, exchanges: [] });
+    if (url.endsWith("/source") || url.includes("/source?")) return new Promise<Response>(() => {});
+    if (url.includes("/api/admin/production/tasks")) return Response.json({ tasks: [], summary: { active: 0, failed: 0, needsReconciliation: 0, succeeded: 0 }, stalePins: { visualsBehind: false, audioBehind: false } });
+    return Response.json({ id: "influence", slug: "influence", gameKind: "influence", status: "completed", title: null,
+      hidden: false, playerCount: 6, needsAttention: false, capabilities: { editorial: true, visualRead: true, episodeEdit: true, trailerRead: true, trailerRender: true, influenceRecovery: false } });
+  }, { preconnect: originalFetch.preconnect }) as typeof fetch;
+  roles = ["producer"];
+  permissions = ["view_admin", "start_game", "manage_postgame_media"];
+  view.rerender(ui("running-influence"));
+  await waitFor(() => expect(view.getByText(/The Studio editing deck unlocks once this game completes or pauses for visual recovery\./)).toBeTruthy());
+  expect(view.queryByText(/Studio editing requires the producer role/)).toBeNull();
+  // Completed Influence game exposes Diary Room curation in the Neon Studio Deck header & Ops drawer.
+  client.clear();
+  view.rerender(ui("influence"));
+  await waitFor(() => expect(view.getByRole("button", { name: "Diary Room" })).toBeTruthy());
+  fireEvent.click(view.getByRole("button", { name: "Diary Room" }));
+  await waitFor(() => expect(view.getByRole("dialog", { name: "Diary Room" })).toBeTruthy());
   client.clear();
 });

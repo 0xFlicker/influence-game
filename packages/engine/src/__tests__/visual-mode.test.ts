@@ -22,7 +22,7 @@ const anchor: VisualPlayerAnchor = { playerId: "a", label: 1, confidence: "clear
 
 describe("visual scenes", () => {
   it("has stable five-room Mingle identities and no implicit default room", () => {
-    expect(Object.keys(VISUAL_ROOMS)).toHaveLength(8);
+    expect(Object.keys(VISUAL_ROOMS)).toHaveLength(9);
     expect(mingleVisualRoom(4)).toBe("mingle-4");
     expect(mingleVisualRoom(5)).toBe("mingle-5");
     expect(visualRoomForPhase(Phase.FORMAT_MINGLE, 5)).toBe("mingle-5");

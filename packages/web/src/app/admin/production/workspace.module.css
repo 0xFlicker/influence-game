@@ -2494,6 +2494,36 @@
   font-variant-numeric: tabular-nums;
 }
 
+.audioProgress {
+  width: 100%;
+  max-width: 340px;
+  height: 6px;
+  border: 0;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgb(var(--border-active));
+  appearance: none;
+}
+
+.audioProgress::-webkit-progress-bar {
+  background: rgb(var(--border-active));
+  border-radius: 999px;
+}
+
+.audioProgress::-webkit-progress-value {
+  background: rgb(var(--accent-rgb));
+  border-radius: 999px;
+}
+
+.audioProgress::-moz-progress-bar {
+  background: rgb(var(--accent-rgb));
+  border-radius: 999px;
+}
+
+.audioProgressDetail {
+  font-variant-numeric: tabular-nums;
+}
+
 .settingsGrid {
   display: grid;
   grid-template-columns: 1fr 1fr;

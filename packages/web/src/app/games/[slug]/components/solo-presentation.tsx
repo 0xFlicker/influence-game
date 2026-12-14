@@ -76,9 +76,10 @@ export function SoloPresentation({ beat, elapsedMs, readingElapsedMs = elapsedMs
   const thought = useSceneThinking();
   const geometry = layoutSoloPresentation(size.width, size.height, loaded.source === source ? loaded.width : 0,
     loaded.source === source ? loaded.height : 0, Boolean(fullBody), controlsInset, 440, player.headRectangle, reserveSpeechSpace, compactSideBySide, topInset);
-  const headRect = validHeadRectangle(player.headRectangle) ? player.headRectangle : {x:.4, y:.04, width:.2, height:.16};
+  const headRect = validHeadRectangle(player.headRectangle) ? player.headRectangle : {x:.38, y:.05, width:.24, height:.16};
+  const topBound = Math.max(0, topInset);
   const stageAvailable = Math.max(0, size.height - controlsInset);
-  const available = Math.max(0, stageAvailable - topInset);
+  const available = Math.max(0, stageAvailable - topBound);
   const face = fullBody ? headRect : {x:.24,y:.12,width:.52,height:.52};
   const focus = thinkingFocus(size.width, stageAvailable, {left:geometry.image.left + geometry.image.width * face.x,
     top:geometry.image.top + geometry.image.height * face.y, width:geometry.image.width * face.width, height:geometry.image.height * face.height},
@@ -93,31 +94,39 @@ export function SoloPresentation({ beat, elapsedMs, readingElapsedMs = elapsedMs
     undefined, headerParts);
   const fittedSpeechWidth = speechFit.typography?.width ?? speechBox.width;
   const fittedSpeechHeight = speechFit.typography?.height ?? speechBox.height;
+  const bubbleTop = geometry.beside && fullBody
+    ? Math.max(topBound + 12, Math.min(stageAvailable - 12 - fittedSpeechHeight, geometry.headCenterY - Math.min(44, fittedSpeechHeight * .35)))
+    : geometry.above
+      ? Math.max(topBound + 8, speechBox.top + (speechBox.height - fittedSpeechHeight))
+      : speechBox.top;
   const bubble = {...speechBox, width:fittedSpeechWidth, height:fittedSpeechHeight,
     left:speechBox.left + (geometry.beside ? 0 : (speechBox.width - fittedSpeechWidth) / 2),
-    top:geometry.above ? speechBox.top + (speechBox.height - fittedSpeechHeight) : speechBox.top};
-  const tailLeft = Math.max(16, Math.min(bubble.width - 16, geometry.bubble.left + geometry.tailLeft - bubble.left));
+    top:bubbleTop};
+  const tailLeft = Math.max(16, Math.min(bubble.width - 16, geometry.headCenterX - bubble.left));
+  const tailTop = Math.max(16, Math.min(bubble.height - 16, geometry.headCenterY - bubble.top));
   return <section ref={frame} aria-label={`${beat.purpose}: ${player.name}`} data-solo-image={fullBody ? "full-body" : "portrait"}
     className="relative min-h-0 w-full flex-1 overflow-hidden bg-black">
-    <div data-thinking-camera className="absolute inset-0" style={focus.mediaStyle}>
-    <RoomBackdrop source={backgroundUrl ?? DEFAULT_ROOM_BACKDROP} />
-    {/* eslint-disable-next-line @next/next/no-img-element -- frozen game image, with a static portrait only when full-body art is unavailable */}
-    <img data-solo-portrait key={source} src={source} alt={player.name}
-      onLoad={event => {
-        setLoaded({ source, width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight });
-        onImageReady?.(source);
-      }}
-      onError={event => void characterImageError(event, () => {
-        if (source === resolveAgentAvatarUrl(null, player.persona, player.name, player.personaKey)) {setMissing(source);return;}
-        setFailedImages(previous => new Set(previous).add(source));
-        onImageReady?.(null);
-      }, () => setMissing(source))}
-      className={`absolute max-w-none ${fullBody ? `object-contain ${backdropStyles.featheredBody}` : "rounded-full object-cover shadow-2xl ring-1 ring-white/30"}`} style={{ ...geometry.image, opacity: imageOpacity ?? (continuousImage ? 1 : portraitOpacity) }} />
+    <div data-thinking-camera className="absolute inset-0" style={focus.backgroundStyle}>
+      <RoomBackdrop source={backgroundUrl ?? DEFAULT_ROOM_BACKDROP} />
+      <div data-thinking-foreground className="absolute inset-0" style={focus.relativeForegroundStyle}>
+        {/* eslint-disable-next-line @next/next/no-img-element -- frozen game image, with a static portrait only when full-body art is unavailable */}
+        <img data-solo-portrait data-head-x={face.x} data-head-y={face.y} data-head-width={face.width} data-head-height={face.height} key={source} src={source} alt={player.name}
+          onLoad={event => {
+            setLoaded({ source, width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight });
+            onImageReady?.(source);
+          }}
+          onError={event => void characterImageError(event, () => {
+            if (source === resolveAgentAvatarUrl(null, player.persona, player.name, player.personaKey)) {setMissing(source);return;}
+            setFailedImages(previous => new Set(previous).add(source));
+            onImageReady?.(null);
+          }, () => setMissing(source))}
+          className={`absolute max-w-none ${fullBody ? `object-contain ${backdropStyles.featheredBody}` : "rounded-full object-cover shadow-2xl ring-1 ring-white/30"}`} style={{ ...geometry.image, opacity: imageOpacity ?? (continuousImage ? 1 : portraitOpacity) }} />
+      </div>
     </div>
     {!thought && !hideSpeech && motion.speechOpacity > 0 && <SpeechBubble wrapSpeaker={compactSideBySide} speaker={player.name} formalLabel={speech.formalLabel} caption={beat.caption ?? beat.purpose} roleLabel={beat.roleLabel} itemLabels={player.items}
       text={speech.text} box={bubble} opacity={motion.speechOpacity} typography={speechFit.typography} padding={speechFit.padding} headerStyle={speechFit.headerStyle} staticSpeech={staticSpeech}
       elapsedMs={speechPresentation === "scene" ? readingElapsedMs - SCENE_SPEECH_START_MS : soloPresentationMotion(speech.text, readingElapsedMs).speechElapsedMs}
-      tail={{side:geometry.beside ? "left" : geometry.above ? "bottom" : "top",style:geometry.beside ? {top:Math.min(bubble.height - 16,fullBody ? geometry.tailTop : bubble.height / 2) - 8} : {left:tailLeft - 8}}}/>}
+      tail={{side:geometry.beside ? "left" : geometry.above ? "bottom" : "top",style:geometry.beside ? {top:(fullBody ? tailTop : bubble.height / 2) - 8} : {left:tailLeft - 8}}}/>}
     <ThinkingFocusOverlay frame={frame} layout={focus} />
   </section>;
 }

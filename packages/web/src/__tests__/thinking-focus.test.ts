@@ -49,3 +49,32 @@ test("composed short rooms keep a readable thought beside the head without chang
  expect(compact.box.top + compact.box.height).toBeLessThanOrEqual(208);
  expect(thinkingFocus(390,700,face,1,false,false,"left",true)).toEqual(thinkingFocus(390,700,face,1,false,false,"left"));
 });
+
+test("layered thinking zoom pins all four background edges (zero letterboxing) while foreground scales with 3D parallax", () => {
+ for (const [width, height] of [[3440, 1440], [1920, 1080], [1280, 720], [390, 700], [640, 250]]) {
+  // Top-near full-body head (the exact geometry that previously pulled the top edge down into a black bar).
+  const face = { left: width! * 0.44, top: height! * 0.05, width: width! * 0.09, height: height! * 0.14 };
+  for (const progress of [0, 0.25, 0.5, 0.75, 1]) {
+   const layered = thinkingFocus(width!, height!, face, progress, false, false, "left", false, true);
+   const bg = layered.backgroundTransform;
+   const fg = layered.foregroundTransform;
+   // Background NEVER exposes a black edge on top, bottom, left, or right.
+   expect(bg.x).toBeLessThanOrEqual(0.001);
+   expect(bg.y).toBeLessThanOrEqual(0.001);
+   expect(bg.x + width! * bg.scale).toBeGreaterThanOrEqual(width! - 0.001);
+   expect(bg.y + height! * bg.scale).toBeGreaterThanOrEqual(height! - 0.001);
+   if (progress > 0) {
+    // 3D depth separation: foreground zooms closer and faster than the distant room backdrop.
+    expect(fg.scale).toBeGreaterThan(bg.scale);
+    // Background still moves gently so the room feels alive rather than frozen.
+    expect(bg.scale).toBeGreaterThan(1);
+   }
+   // Single-layer baked scenes (layered = false) also strictly clamp all four edges.
+   const baked = thinkingFocus(width!, height!, face, progress, false, false, "left", false, false);
+   expect(baked.foregroundTransform.x).toBeLessThanOrEqual(0.001);
+   expect(baked.foregroundTransform.y).toBeLessThanOrEqual(0.001);
+   expect(baked.foregroundTransform.x + width! * baked.foregroundTransform.scale).toBeGreaterThanOrEqual(width! - 0.001);
+   expect(baked.foregroundTransform.y + height! * baked.foregroundTransform.scale).toBeGreaterThanOrEqual(height! - 0.001);
+  }
+ }
+});

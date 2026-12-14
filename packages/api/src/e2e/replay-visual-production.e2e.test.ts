@@ -107,7 +107,7 @@ beforeAll(async () => {
     // requests can cross the retained harness boundary, including accidental clicks.
     app.post("/__studio-review/finish", c => {finishReview?.(); return c.json({closed: true});});
     app.use("*", async (c, next) => {
-      if (!["GET", "HEAD"].includes(c.req.method) && !/^\/api\/admin\/production\/games\/[^/]+\/(?:moments\/[^/]+\/annotation|selection|validate)$/.test(c.req.path))
+      if (!["GET", "HEAD"].includes(c.req.method) && !/^\/api\/admin\/production\/games\/[^/]+\/(?:source|moments\/[^/]+\/annotation|selection|validate)$/.test(c.req.path))
         return c.json({error: "This local operator review allows tags and selected exports. Repair, publication and resume are verified by the isolated browser tests; production writes are disabled here."}, 400);
       await next();
     });
@@ -265,12 +265,23 @@ test("Studio Publishing & Ops drawer keeps one dialog, section navigation and dr
   for (const fixture of [studioFixture.influence,studioFixture.werewolf]) {
     const page = await createAuthenticatedPage(browser,studioFixture.producer.token,`${webUrl}/admin/production/games/${fixture.id}`);
     let writes=0;
-    page.on('request',request=>{if (['POST','PATCH','DELETE'].includes(request.method()) && new URL(request.url()).pathname.startsWith('/api/admin/')) writes++;});
+    page.on('request',request=>{
+      const pathname = new URL(request.url()).pathname;
+      const isReadOnlySourcePost = request.method() === 'POST' && /^\/api\/admin\/production\/games\/[^/]+\/source$/.test(pathname);
+      if (['POST','PATCH','DELETE'].includes(request.method()) && pathname.startsWith('/api/admin/') && !isReadOnlySourcePost) writes++;
+    });
     try {
       await page.setViewport({width:1440,height:920}); await page.waitForSelector('[data-composition-frame]'); await captureStudioFrame(page,100);
       await clickStudioButton(page,'Publishing & Ops'); await page.waitForSelector('dialog[open] nav[aria-label="Publishing & Ops"]');
       const dialog = (await page.$('dialog[open]'))!;
-      const sections = ['Export & Cloud Render','Episode Copy','Trailer & Poster','House Cuts','Visual Recovery','Keyboard Shortcuts','Presentation & Source'];
+      const sections = [
+        'Export & Cloud Render',
+        ...(fixture === studioFixture.influence ? ['Diary Room'] : []),
+        'Episode Copy','Trailer & Poster','House Cuts','Visual Recovery','Keyboard Shortcuts','Presentation & Source',
+      ];
+      if (fixture === studioFixture.werewolf) {
+        expect(await page.$$eval('nav[aria-label="Publishing & Ops"] button', nodes => nodes.some(node => node.textContent?.trim() === 'Diary Room'))).toBe(false);
+      }
       for (const section of sections) {
         await clickStudioButton(page,section,'nav[aria-label="Publishing & Ops"]');
         expect(await page.evaluate(node=>node===node.ownerDocument.querySelector('dialog[open]'),dialog)).toBe(true);
@@ -1110,7 +1121,8 @@ test("Actual studio samples canonical source, keeps fresh-mount drafts, freezes 
     const refreshGate = new Promise<void>(accept=>{releaseRefresh=accept;});
     let requestTimer:ReturnType<typeof setTimeout>|undefined;
     const refreshRequested = new Promise<void>((accept,reject)=>{sawRefresh=accept;requestTimer=setTimeout(()=>reject(new Error("Explicit visual refresh did not reach the local request boundary")),5000);});
-    const isRefresh = (request:HTTPRequest) => request.url().includes("/source?") && request.url().includes("refreshPublished=true");
+    const isRefresh = (request:HTTPRequest) => new URL(request.url()).pathname.endsWith("/source")
+      && (request.method() === "POST" ? JSON.parse(request.postData() ?? "{}").refreshPublished === true : request.url().includes("refreshPublished=true"));
     const delayRefresh = async (request:HTTPRequest) => {
       if(isRefresh(request)) {sawRefresh();await refreshGate;}
       await request.continue();
@@ -1254,7 +1266,11 @@ test("Cached selected-cut replacement reports the newly mounted Player's paused 
     const refreshRequested = new Promise<void>((accept,reject) => {sawRefresh=accept;requestTimer=setTimeout(() => reject(new Error("Saved-tag refresh did not reach the local request boundary")), 5000);});
     delayRefresh = async request => {
       const url = new URL(request.url());
-      if (url.pathname.endsWith("/source") && url.searchParams.has("snapshot") && !url.searchParams.has("refreshPublished")) {sawRefresh();await refreshGate;}
+      const postBody = request.method() === "POST" ? JSON.parse(request.postData() ?? "{}") as Record<string, unknown> : null;
+      const isTagRefresh = request.method() === "POST"
+        ? Boolean(postBody?.snapshot) && postBody?.refreshPublished !== true
+        : url.searchParams.has("snapshot") && !url.searchParams.has("refreshPublished");
+      if (url.pathname.endsWith("/source") && isTagRefresh) {sawRefresh();await refreshGate;}
       await request.continue();
     };
     await page.setRequestInterception(true); page.on("request", delayRefresh);
@@ -1295,11 +1311,14 @@ test("Studio keeps newer saved tags over a slow refresh and retries the exact un
   const selectionBodies: string[] = [];
   const intercept = async (request: HTTPRequest) => {
     const url = new URL(request.url());
-    if (!heldRefresh && url.pathname.endsWith("/source") && url.searchParams.has("snapshot")) {
+    const hasSnapshot = request.method() === "POST"
+      ? Boolean((JSON.parse(request.postData() ?? "{}") as Record<string, unknown>).snapshot)
+      : url.searchParams.has("snapshot");
+    if (!heldRefresh && url.pathname.endsWith("/source") && hasSnapshot) {
       heldRefresh=true;
       // Capture the actual API read before the subsequent annotation write,
       // then delay delivery to the browser at the local transport boundary.
-      const response = await fetch(request.url(), {headers:request.headers()});
+      const response = await fetch(request.url(), {method:request.method(),headers:request.headers(),...(request.method() === "POST" ? {body:request.postData()} : {})});
       const body = await response.text(); sawRefresh(); await refreshGate;
       await request.respond({status:response.status,contentType:"application/json",body});
     } else if (url.pathname.endsWith("/selection") && request.method()==="POST") {
@@ -1354,7 +1373,7 @@ test("Omniscient thinking visibility keeps the source pin and freezes independen
   const page = await createAuthenticatedPage(browser, studioFixture.producer.token, `${webUrl}/admin/production`);
   const sourceRequests: string[] = [];
   const sourceResponses: HTTPResponse[] = [];
-  const isSource = (request: HTTPRequest) => request.method() === "GET" && new URL(request.url()).pathname === `/api/admin/production/games/${id}/source`;
+  const isSource = (request: HTTPRequest) => (request.method() === "GET" || request.method() === "POST") && new URL(request.url()).pathname === `/api/admin/production/games/${id}/source`;
   const observeSource = (request: HTTPRequest) => {if (isSource(request)) sourceRequests.push(request.url());};
   const observeResponse = (response: HTTPResponse) => {if (isSource(response.request())) sourceResponses.push(response);};
   page.on("request", observeSource); page.on("response",observeResponse);
@@ -1486,7 +1505,7 @@ test("Non-producer Sysop is denied private Studio editing while reaching Influen
   const sourceGate = new Promise<void>(resolve => { releaseSource = resolve; });
   let sourceStarted!: () => void;
   const sourceRequested = new Promise<void>(resolve => { sourceStarted = resolve; });
-  const isSource = (request: HTTPRequest) => request.url().includes(`/production/games/${gameId}/source?`);
+  const isSource = (request: HTTPRequest) => new URL(request.url()).pathname === `/api/admin/production/games/${gameId}/source`;
   const holdSource = async (request: HTTPRequest) => {
     if (isSource(request)) { sourceStarted(); await sourceGate; }
     if (!request.isInterceptResolutionHandled()) await request.continue();

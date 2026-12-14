@@ -84,13 +84,13 @@ function makeCatalog(): ProductionCatalog {
       id: "m-r2-diary",
       sourceKey: "s3",
       source: { kind: "influence-transcript", transcriptId: "t2" },
-      part: { kind: "diary" },
-      kind: "diary",
+      part: { kind: "speech" },
+      kind: "speech",
       order: { anchor: 2, offset: 0 },
       semanticOrder: 0,
       actorId: "p2",
       chapter: { unit: "round", index: 2, phase: "DIARY_ROOM", label: "Round 2 · Diary Room" },
-      defaultIncluded: false,
+      defaultIncluded: true,
     },
     {
       id: "m-r2-speech",
@@ -206,27 +206,30 @@ describe("Phase 1 Unified Neon Studio Deck", () => {
       "m-r2-diary": { "label.smart": "true" },
     };
 
-    // Start from initial recipe
+    // Start from initial recipe (curated Diary Room answer is speech with DIARY_ROOM chapter)
     let recipe = initialRecipe(true);
     expect(selectProductionMoments(catalog, recipe, annotations).map((m) => m.id)).toEqual([
       "m-r1-speech",
+      "m-r2-diary",
       "m-r2-speech",
     ]);
 
     // Scope to Round 2
     recipe = toggleRecipeChapterScope(recipe, { unit: "round", index: 2 });
-    expect(selectProductionMoments(catalog, recipe, annotations).map((m) => m.id)).toEqual(["m-r2-speech"]);
-    expect(recipeSummary(recipe)).toContain("1 chapter scoped");
-
-    // Enable Diary matching "smart"
-    recipe = { ...recipe, policies: { ...recipe.policies, diary: { mode: "any", labels: ["smart"] } } };
     expect(selectProductionMoments(catalog, recipe, annotations).map((m) => m.id)).toEqual([
       "m-r2-diary",
       "m-r2-speech",
     ]);
+    expect(recipeSummary(recipe)).toContain("1 chapter scoped");
+
+    // Scope specifically to Round 2 Diary Room
+    recipe = toggleRecipeChapterScope(initialRecipe(true), { unit: "round", index: 2, phase: "DIARY_ROOM" });
+    expect(selectProductionMoments(catalog, recipe, annotations).map((m) => m.id)).toEqual([
+      "m-r2-diary",
+    ]);
 
     // Clear scope, test subtractive excludeLabels ("mistake" removes m-r1-speech)
-    recipe = toggleRecipeChapterScope(recipe, { unit: "round", index: 2 });
+    recipe = toggleRecipeChapterScope(recipe, { unit: "round", index: 2, phase: "DIARY_ROOM" });
     recipe = toggleRecipeExcludeLabel(recipe, "mistake");
     expect(selectProductionMoments(catalog, recipe, annotations).map((m) => m.id)).toEqual([
       "m-r2-diary",
@@ -249,7 +252,7 @@ describe("Phase 1 Unified Neon Studio Deck", () => {
     expect(recipe.includeIds).toEqual(["m-r1-speech"]);
 
     // Hard privacy gate: thinking: false rejects including thinking beats via bulk inclusion
-    const noThinking: ProductionRecipe = { ...initialRecipe(false) };
+    const noThinking: ProductionRecipe = { ...initialRecipe(false), base: "empty", policies: { speech: { mode: "none" } } };
     const afterBulk = applyBulkRecipeInclusion(noThinking, catalog, annotations, ["m-r1-think", "m-r2-diary"], true);
     expect(afterBulk.includeIds).toEqual(["m-r2-diary"]);
 
@@ -262,7 +265,7 @@ describe("Phase 1 Unified Neon Studio Deck", () => {
     expect(tree[1]!.leaves).toHaveLength(2);
   });
 
-  test("StudioCutRules renders Diary Room, Exclude by label, Chapter scope chips, and Per-beat overrides", () => {
+  test("StudioCutRules renders Diary Room curation trigger, Exclude by label, Chapter scope chips, and Per-beat overrides", () => {
     let latest: ProductionRecipe = {
       ...initialRecipe(true),
       scopes: [{ unit: "round", index: 2, phase: "MINGLE" }],
@@ -270,15 +273,19 @@ describe("Phase 1 Unified Neon Studio Deck", () => {
       includeIds: ["m-r2-diary"],
       excludeIds: ["m-r1-speech"],
     };
+    let diaryOpened = 0;
     const view = render(
       <StudioCutRules
         recipe={latest}
         onChange={(next) => { latest = next; }}
-        kinds={["thinking", "speech", "diary", "opening", "result"]}
+        kinds={["thinking", "speech", "scene", "opening", "result"]}
         availableScopes={[{ scope: { unit: "round", index: 2, phase: "MINGLE" }, label: "Round 2 · Mingle" }]}
+        onOpenDiaryCuration={() => { diaryOpened++; }}
       />,
     );
-    expect(view.getByText("Diary Room")).toBeTruthy();
+    expect(view.getByText("Diary Room highlights")).toBeTruthy();
+    fireEvent.click(view.getByRole("button", { name: "Open Diary Room curation" }));
+    expect(diaryOpened).toBe(1);
     expect(view.getByText("Round 2 · Mingle")).toBeTruthy();
     expect(view.getByText("+1 pinned")).toBeTruthy();
     expect(view.getByText("−1 excluded")).toBeTruthy();
@@ -362,8 +369,8 @@ describe("Phase 1 Unified Neon Studio Deck", () => {
       id: `beat-${idx}`,
       sourceKey: `sk-${idx}`,
       source: { kind: "influence-transcript", transcriptId: `tr-${idx}` },
-      part: { kind: idx % 5 === 0 ? "diary" : "speech" },
-      kind: idx % 5 === 0 ? "diary" : "speech",
+      part: { kind: "speech" },
+      kind: "speech",
       order: { anchor: idx + 1, offset: 0 },
       semanticOrder: 0,
       actorId: `p${(idx % 4) + 1}`,

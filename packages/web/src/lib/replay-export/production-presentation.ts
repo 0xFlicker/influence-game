@@ -15,12 +15,11 @@ export async function bindInfluenceProductionPresentation(input:{
   const {source,catalog} = input;
   if (catalog.gameId !== source.game.id || catalog.gameKind !== "influence" || catalog.audience !== "public")
     throw new Error("Production catalog does not match its authorized source");
-  const includeDiary = source.projectionVersion === undefined || source.projectionVersion >= 11;
-  const includeChapters = source.projectionVersion === undefined || source.projectionVersion >= 11;
+  const includeChapters = source.projectionVersion === undefined || source.projectionVersion >= 12;
   const sources = buildInfluenceProductionSources({gameId:source.game.id,gameKernel:source.game.gameKernel ?? "classic",
     transcripts:source.messages,frames:source.frames,thoughts:input.thoughts,attachDecisionSpeech:source.projectionVersion !== 3,attachTwoNamesSpeech:source.projectionVersion === undefined || source.projectionVersion >= 5,
     keepRepeatedWalkthroughs:source.projectionVersion !== undefined && source.projectionVersion < 9,
-    includeDiary,includeChapters});
+    includeChapters});
   const expected = assembleProductionCatalog({gameId:source.game.id,gameKind:"influence",audience:"public",sources});
   const validated = resolveProductionMomentIds(expected,catalog.moments.map(moment => moment.id));
   if (validated.length !== expected.moments.length || validated.some((moment,index) => moment.id !== catalog.moments[index]?.id))

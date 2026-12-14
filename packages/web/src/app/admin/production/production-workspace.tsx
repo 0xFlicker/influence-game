@@ -1,5 +1,6 @@
 "use client";
 
+import { DiaryCurationPanel } from "./diary-curation-panel";
 import { isOrdinaryGameKind } from "@influence/engine/game-availability";
 import type { PublishedAudioTrack } from "@influence/engine/audio-track";
 import type { ProductionExportDescriptor } from "@influence/engine/production-moments/export";
@@ -50,6 +51,7 @@ import {
   type ProductionLibraryGame,
 } from "@/lib/production-studio";
 import { submitBulkMomentAnnotations } from "@/lib/production-studio-tasks";
+import { usePublicMediaDelivery } from "@/lib/public-media-delivery-context";
 import type { CachedAsset } from "@/lib/replay-export/assets";
 import { compilePresentation } from "@/lib/replay-export/presentation";
 import { parseTimingProfile } from "@/lib/replay-export/timing";
@@ -367,8 +369,14 @@ function GameWorkspace({ game, review }: { game: ProductionLibraryGame; review?:
               <p role="alert">
                 Production access changed. Private editing data has been cleared. Refresh to check current permissions.
               </p>
+            ) : !producer ? (
+              <p>
+                Studio editing requires the producer role. Use the game production tools available to your current permissions.
+              </p>
             ) : (
-              <p>Use the game production tools available to your current permissions.</p>
+              <p>
+                The Studio editing deck unlocks once this game completes or pauses for visual recovery. Use the game production tools above in the meantime.
+              </p>
             )}
           </div>
         </>
@@ -429,7 +437,7 @@ function MomentWorkspace({
   const router = useRouter();
   const session = useAdminSession();
   const client = useQueryClient();
-
+  const publicDelivery = usePublicMediaDelivery();
   const sourceThinking = review?.thinking ?? audience !== "mystery";
   const root = productionGameRoot(game.id);
   const scope = `${root}/source?audience=${audience}&thinking=${sourceThinking ? "on" : "off"}`;
@@ -547,9 +555,18 @@ function MomentWorkspace({
       setNotice(`Keyboard preference lasts for this workspace only: ${message(error)}`);
     }
   }
-
   useEffect(() => () => { importRequest.current?.abort(); cloudAbortRef.current?.abort(); }, []);
   useEffect(() => () => { if (speechImport) disposeBrowserSpeech(speechImport.value); }, [speechImport]);
+
+  const readSource = useCallback(
+    <T,>(url: string, signal: AbortSignal, init?: { method?: "GET" | "POST"; body?: unknown }) =>
+      init?.method === "POST"
+        ? session.read<T>(url, signal, () =>
+            apiFetch<T>(url, { method: "POST", signal, cache: "no-store", body: JSON.stringify(init.body) }),
+          )
+        : session.read<T>(url, signal),
+    [session],
+  );
 
   const query = useQuery({
     queryKey: ["admin", session.scope, scope],
@@ -558,7 +575,7 @@ function MomentWorkspace({
     retry: false,
     refetchOnWindowFocus: false,
     queryFn: ({ signal }) =>
-      loadProductionStudioSource((url, abort) => session.read(url, abort), {
+      loadProductionStudioSource(readSource, {
         gameId: game.id,
         gameKind: game.gameKind,
         audience,
@@ -792,7 +809,7 @@ function MomentWorkspace({
       cache = { assets: new Map(), urls: new Map() };
       assetCaches.current.set(hash, cache);
     }
-    const windowKey = `${hash}:${view}:${view === "cut" ? selectedKey : "all"}:${audioPublication.dataUpdatedAt}:${speechImport?.id ?? "pub"}`;
+    const windowKey = `${hash}:${view}:${view === "cut" ? selectedKey : "all"}:${audioPublication.dataUpdatedAt}:${speechImport?.id ?? "pub"}:${JSON.stringify(publicDelivery ?? null)}`;
     const previous = lastPrefetchRef.current;
     if (previous && previous.key === windowKey && Math.abs(playheadCueIndex - previous.cueIndex) < 4) {
       return;
@@ -815,6 +832,7 @@ function MomentWorkspace({
               read: (url, abort) => session.readMedia(url, abort),
               urls: cache.urls,
             },
+            publicDelivery,
             radius: 12,
             concurrency: 6,
             includeMusic: true,
@@ -901,6 +919,7 @@ function MomentWorkspace({
     speechImport,
     previewAudioMeta,
     session,
+    publicDelivery,
     compiledResult.missingAudioError,
   ]);
 
@@ -939,7 +958,6 @@ function MomentWorkspace({
         : null,
     [loaded, all, assets, settings, game.id, game.slug, game.gameKind, audience, thinking, sourceThinking, view, stableAudioRev],
   );
-
   const visibleMoments = useMemo(() => loaded?.catalog.moments ?? [], [loaded]);
   const inspected =
     visibleMoments.find((moment) => moment.id === (following ? activeId : pinnedId)) ??
@@ -957,7 +975,9 @@ function MomentWorkspace({
       ? contextPicture.scene?.id
       : contextPicture?.kind === "influence" && contextPicture.beat?.kind === "scene"
         ? contextPicture.beat.sceneId
-        : null;
+        : contextPicture?.kind === "influence" && contextPicture.beat?.kind === "diary-highlight"
+          ? contextPicture.beat.scene?.id ?? null
+          : null;
 
   const visiblePresentation = useMemo(() => {
     const visible = new Set(
@@ -1372,7 +1392,7 @@ function MomentWorkspace({
     setRefreshing(true);
     setNotice(null);
     try {
-      const result = await loadProductionStudioSource((url, signal) => session.read(url, signal), {
+      const result = await loadProductionStudioSource(readSource, {
         gameId: game.id,
         gameKind: game.gameKind,
         audience,
@@ -1387,6 +1407,34 @@ function MomentWorkspace({
         await audioPublication.refetch();
         await taskQueue.refetch();
         setNotice("Studio visuals and audio pins refreshed at the same accepted source boundary.");
+      }
+    } catch (error) {
+      if (alive.current) setNotice(message(error));
+    } finally {
+      if (alive.current) setRefreshing(false);
+    }
+  }
+
+  async function reloadCanonicalSource(reason: string) {
+    preview.current?.pauseAndRetainAnchor();
+    setRefreshing(true);
+    setNotice(null);
+    try {
+      const result = await loadProductionStudioSource(readSource, {
+        gameId: game.id,
+        gameKind: game.gameKind,
+        audience,
+        thinking: sourceThinking,
+        signal: AbortSignal.timeout(120_000),
+      });
+      if (alive.current) {
+        lastPrefetchRef.current = null;
+        setRefreshed({ scope, source: result });
+        setCutConflict(false);
+        setCutNeedsReview(true);
+        await audioPublication.refetch();
+        await taskQueue.refetch();
+        setNotice(reason);
       }
     } catch (error) {
       if (alive.current) setNotice(message(error));
@@ -1411,7 +1459,6 @@ function MomentWorkspace({
       ...(cleanRange ? { range: cleanRange } : {}),
     };
   }
-
   async function freeze(retryExact = false) {
     if (!retryExact && (!loaded || !selectedIds.length || selectionError || cutConflict || cutNeedsReview || reviewPending || !base)) {
       return;
@@ -1592,7 +1639,7 @@ function MomentWorkspace({
     setRefreshing(true);
     setNotice(null);
     try {
-      const result = await loadProductionStudioSource((url, signal) => session.read(url, signal), {
+      const result = await loadProductionStudioSource(readSource, {
         gameId: game.id,
         gameKind: game.gameKind,
         audience,
@@ -1641,12 +1688,31 @@ function MomentWorkspace({
       if (!request.signal.aborted && alive.current) setImporting(false);
     }
   }
-
   const taskSummary = taskQueue.data?.summary ?? { active: 0, failed: 0, needsReconciliation: 0, succeeded: 0 };
   const taskIssues = taskSummary.failed + taskSummary.needsReconciliation;
   const hasStalePins = Boolean(
     taskQueue.data?.stalePins.visualsBehind || taskQueue.data?.stalePins.audioBehind,
   );
+
+  const diaryPanel =
+    game.gameKind === "influence" ? (
+      <DiaryCurationPanel
+        gameId={game.id}
+        gameStatus={game.status}
+        loadedSource={loaded ?? null}
+        selectedCutMomentIds={stableSelectedIds}
+        onSeekMoment={(momentId) => {
+          if (view === "cut" && !stableSelectedIds.includes(momentId)) changeView("source");
+          seekMoment(momentId);
+          setOpsSection(null);
+        }}
+        onPublished={(next) =>
+          reloadCanonicalSource(
+            `Published Diary Room Rev ${next.revision} (${next.liveCount} live). Reloaded canonical Studio source.`,
+          )
+        }
+      />
+    ) : null;
 
   const header = (
     <header className={styles.commandBar}>
@@ -1678,6 +1744,14 @@ function MomentWorkspace({
       </div>
       <div className={styles.commands}>
         <div className={styles.commandCreditSlot} data-studio-credit-slot />
+        {game.gameKind === "influence" && (
+          <button
+            type="button"
+            onClick={() => openOps("diary")}
+          >
+            Diary Room
+          </button>
+        )}
         <button
           type="button"
           className={styles.taskTriggerBtn}
@@ -1818,6 +1892,7 @@ function MomentWorkspace({
         changeView("cut");
         setCutNeedsReview(false);
       }}
+      onOpenDiaryCuration={game.gameKind === "influence" ? () => openOps("diary") : undefined}
       contextSceneId={contextSceneId}
       onRefreshPublishedVisuals={refreshPublished}
       onOpenRecovery={() => openOps("recovery")}
@@ -2066,6 +2141,7 @@ function MomentWorkspace({
         exportCommand={exportCommand}
         onDownloadSelection={freeze}
         onOrderCloudRender={orderCloud}
+        diaryPanel={diaryPanel}
         gamePanels={gameContent}
         notice={notice}
       />

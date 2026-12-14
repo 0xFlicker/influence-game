@@ -107,7 +107,9 @@ export async function renderVisualCandidate(db: DrizzleDB, scene: StoredVisualSc
     });
     const room = VISUAL_ROOMS[plan.roomId];
     const direction = plan.direction ?? options.renderContext;
-    const common = `${direction?.style ?? VISUAL_HOUSE_STYLE}\nSetting: ${direction?.roomName ?? room.name}.\n${plan.direction ? `Staging direction: ${plan.direction.roomDirection}\n` : ""}One continuous room photographed from one camera, with consistent perspective and lighting. Preserve the room's architecture and each character's face, hair, outfit and overall proportions. Stage a natural unposed conversation scene, not a posed group photo. In conversations, characters look at and react to each other rather than the camera. Allow natural head turns, side profiles, leaning and gestures. Keep every entire head visible, separated, in frame and recognizable from the references. Do not require eye contact with the camera. No extra people, reflections of people, repeated furniture, panels, borders, labels or text.`;
+    const common = plan.roomId === "diary"
+      ? `${direction?.style ?? VISUAL_HOUSE_STYLE}\nSetting: ${direction?.roomName ?? room.name}.\n${plan.direction ? `Staging direction: ${plan.direction.roomDirection}\n` : ""}Quiet private Diary Room confessional shot photographed from one eye-level camera. Preserve the small velvet-curtained room architecture, the centered confessional armchair, and the contestant's exact face, hair, outfit, and proportions from the reference. Render the contestant seated naturally in the diary room chair facing toward the camera as if speaking candidly to an offscreen producer. Keep their entire head clearly visible and well-framed with comfortable headroom. No interviewer, no microphone, no extra people, no reflections of people, no labels or text.`
+      : `${direction?.style ?? VISUAL_HOUSE_STYLE}\nSetting: ${direction?.roomName ?? room.name}.\n${plan.direction ? `Staging direction: ${plan.direction.roomDirection}\n` : ""}One continuous room photographed from one camera, with consistent perspective and lighting. Preserve the room's architecture and each character's face, hair, outfit and overall proportions. Stage a natural unposed conversation scene, not a posed group photo. In conversations, characters look at and react to each other rather than the camera. Allow natural head turns, side profiles, leaning and gestures. Keep every entire head visible, separated, in frame and recognizable from the references. Do not require eye contact with the camera. No extra people, reflections of people, repeated furniture, panels, borders, labels or text.`;
     const ids = references.map(r => r.member.id);
     // Both automatic and producer-requested stitching reuse immutable verified views.
     const harmonize = async (sourcePanels: StoredVisualShot[]) => {
@@ -183,7 +185,9 @@ export async function renderVisualCandidate(db: DrizzleDB, scene: StoredVisualSc
         await options.onStep?.(`section:${index + 1}`);
         const framing = crop
           ? `This is view ${index + 1} of ${groups.length}: the first image is ONLY this distinct region cropped from a wide room. Keep its camera, crop framing, architecture, and furniture fixed, especially where lines and objects meet neighboring views at the crop edges. Do not reconstruct the entire room or add furniture from other regions. Stage contestants naturally with headroom and keep them clear of the joins where possible. Place their head centers from image left to right in the exact order of the contestant list below.`
-          : "Show the whole conversation in one wide view.";
+          : plan.roomId === "diary"
+            ? "Frame the contestant comfortably seated in the centered Diary Room armchair looking toward the camera."
+            : "Show the whole conversation in one wide view.";
         const rendered = await renderImage({ gameId, sceneId: scene.id, repairJobId: options.jobId,
           operationKey: `${renderKey}:room-crop:v1:${index}`, reuseOperationKey: reuse(`room-crop:v1:${index}`), signal, beforeDispatch,
           allowFallback: options.jobId ? true : scene.renderRevision === 0,

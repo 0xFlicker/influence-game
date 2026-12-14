@@ -8,40 +8,19 @@ export interface WatchHeaderModel {
  matchTitle: string; roundLabel: string; connectionLabel: string;
  counts: { alivePlayers: number; eliminatedPlayers: number };
 }
-export function WatchShell({mode, header, cast, mobileCast, theater, inspector, footer, embedded, contained}: {
- contained?: boolean; embedded?: boolean; mode: string; header: ReactNode; cast: ReactNode; mobileCast: ReactNode;
+export function WatchShell({mode, header, cast, theater, inspector, footer, embedded, contained}: {
+ contained?: boolean; embedded?: boolean; mode: string; header: ReactNode; cast: ReactNode;
  theater: ReactNode; inspector: ReactNode; footer?: ReactNode;
 }) {
  if (embedded) return <div className={`${contained ? "relative h-full" : "fixed inset-0"} flex min-h-0 flex-col overflow-hidden bg-black`} data-watch-mode="embed">{theater}</div>;
  return <main className="fixed inset-0 z-30 flex min-h-0 flex-col overflow-hidden influence-shell" style={{backgroundColor: "#08080b"}} data-testid="match-watch-shell" data-watch-mode={mode}>
   <div className="pointer-events-none absolute inset-0 influence-phase-atmosphere" />
   <div className="pointer-events-none absolute inset-0 influence-phase-vignette" />
-  {header}<McpBanner />
+  {header}
   <div className="relative flex min-h-0 flex-1 flex-col gap-1.5 overflow-hidden px-2 pb-2 pt-1.5 lg:gap-3 lg:px-3 lg:pb-3 lg:pt-2 xl:grid xl:grid-cols-[18rem_minmax(0,1fr)_22rem]">
-   {cast}<div data-watch-mobile-cast className="contents">{mobileCast}</div>{theater}{inspector}
+   {cast}{theater}{inspector}
   </div>{footer}
  </main>;
-}
-function McpBanner() {
-  return (
-    <Link
-      href="/get-mcp"
-      className="relative mx-2 mt-1.5 flex h-8 shrink-0 items-center justify-between gap-2 overflow-hidden rounded-md border border-cyan-200/35 bg-cyan-300/[0.09] px-2.5 text-cyan-50 shadow-[0_0_28px_rgba(103,232,249,0.08)] transition-colors hover:border-cyan-100/65 hover:bg-cyan-300/[0.16] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-100 lg:mx-3 lg:h-auto lg:gap-4 lg:px-3 lg:py-2.5"
-    >
-      <span className="pointer-events-none absolute inset-y-0 left-0 w-0.5 bg-cyan-200 lg:w-1" />
-      <span className="min-w-0 pl-1 lg:pl-1.5">
-        <span className="hidden text-[9px] font-semibold uppercase tracking-[0.16em] text-cyan-100/65 lg:block">Game challenge</span>
-        <span className="block truncate text-[11px] font-semibold tracking-tight text-cyan-50 lg:text-sm">
-          <span className="lg:hidden">Cross-examine with AI</span>
-          <span className="hidden lg:inline">Don&apos;t just watch. Cross-examine this game with your AI.</span>
-        </span>
-      </span>
-      <span className="shrink-0 whitespace-nowrap text-[9px] font-bold uppercase tracking-[0.14em] text-cyan-100">
-        <span className="lg:hidden" aria-hidden="true">→</span>
-        <span className="hidden lg:inline">Analyze this game <span aria-hidden="true">→</span></span>
-      </span>
-    </Link>
-  );
 }
 
 export function ShellHeader({

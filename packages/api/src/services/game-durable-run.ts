@@ -152,7 +152,7 @@ export interface DurableRunFinaleIntegrity {
 }
 
 export type DurableRunExecutionCursorSummary =
-  | { kind: "huddle_conversation" | "alliance_introductions" | "lobby_conversation" }
+  | { kind: "huddle_conversation" | "alliance_introductions" | "diary_highlights" | "lobby_conversation" }
   | { kind: "safety_bounce"; coordinate: "safety_bounce"; stage: "draw" | "pointer" | "resolve" }
   | { kind: "retrospective"; coordinate: "initialize" | "statement" | "complete" }
   | { kind: "phase_enter"; coordinate: string }
@@ -655,6 +655,7 @@ function summarizeExecutionCursor(
       };
     case "huddle_conversation":
     case "alliance_introductions":
+    case "diary_highlights":
     case "lobby_conversation":
       return { kind: cursor.kind };
     case "mingle":

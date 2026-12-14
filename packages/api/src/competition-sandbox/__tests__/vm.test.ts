@@ -31,6 +31,12 @@ test("guest time, heap and pending work are bounded and exceptions stay in the V
     await expect(evaluatePlugin("", script, null, 20)).rejects.toThrow(SandboxPackageError);
   }
   await expect(evaluatePlugin("", "throw Error('hidden guest text')")).rejects.not.toThrow("hidden guest text");
+  const guestFailure = await evaluatePlugin("", "throw Error('hidden guest text')").catch(error => error);
+  expect(guestFailure).toBeInstanceOf(SandboxPackageError);
+  expect((guestFailure as SandboxPackageError).privateDiagnostics).toMatchObject({
+    kind: "promise_rejected",
+    guestError: expect.stringContaining("hidden guest text"),
+  });
   expect(await evaluatePlugin("", "return 'next'")).toBe('"next"');
 });
 
@@ -93,6 +99,13 @@ test("build and execute SDK 3 modules without a daemon, validating contracts and
     await expect(run(1)).rejects.toThrow("Invalid runtime request");
     await expect(run("invalid")).rejects.toMatchObject({ code: "invalid_action", message: "Action is not legal in this decision" });
     await expect(run("broken")).rejects.toThrow(SandboxPackageError);
+    const broken = await run("broken").catch(error => error);
+    expect(broken).toBeInstanceOf(SandboxPackageError);
+    expect((broken as SandboxPackageError).privateDiagnostics).toMatchObject({
+      operation: "initialize",
+      role: "rules",
+      contractError: expect.any(String),
+    });
     await writeFile(join(directory, manifest.entries.rules), "changed");
     await expect(run(input)).rejects.toThrow("integrity failure");
   } finally {

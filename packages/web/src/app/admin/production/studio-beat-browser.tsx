@@ -35,6 +35,7 @@ import type { PresentationMoment } from "@/lib/replay-export/presentation";
 import {
   buildChapterTree,
   chapterScopeKey,
+  isDiaryRoomMoment,
   isScopeActive,
   scopeFromChapter,
 } from "./studio-chapters";
@@ -58,7 +59,7 @@ const ROW_HEIGHT = 76;
 const OVERSCAN = 8;
 const FALLBACK_VIEWPORT_HEIGHT = 640;
 
-function matchesKindFilter(moment: ProductionMoment, filter: BeatKindFilter): boolean {
+function matchesKindFilter(moment: ProductionMoment, filter: BeatKindFilter, cue?: ExportCue): boolean {
   switch (filter) {
     case "all":
       return true;
@@ -67,7 +68,7 @@ function matchesKindFilter(moment: ProductionMoment, filter: BeatKindFilter): bo
     case "speech":
       return moment.kind === "speech";
     case "diary":
-      return moment.kind === "diary";
+      return isDiaryRoomMoment(moment, cue);
     case "action":
       return ["ballot", "action", "tally", "scene", "opening", "bridge"].includes(moment.kind);
     case "result":
@@ -223,20 +224,21 @@ export function StudioBeatBrowser({
       result: 0,
     };
     for (const moment of browsable) {
+      const cue = presentationById.get(moment.id)?.segments[0];
+      if (isDiaryRoomMoment(moment, cue)) counts.diary++;
       if (moment.kind === "thinking") counts.thinking++;
       else if (moment.kind === "speech") counts.speech++;
-      else if (moment.kind === "diary") counts.diary++;
       else if (moment.kind === "result" || moment.kind === "outcome") counts.result++;
       else counts.action++;
     }
     return counts;
-  }, [browsable]);
+  }, [browsable, presentationById]);
 
   const searchLower = search.trim().toLowerCase();
   const listed = useMemo(() => {
     return browsable.filter((moment) => {
-      if (!matchesKindFilter(moment, kindFilter)) return false;
       const cue = presentationById.get(moment.id)?.segments[0];
+      if (!matchesKindFilter(moment, kindFilter, cue)) return false;
       const speaker = cueSpeakerName(cue) ?? "";
       if (speakerFilter !== "all" && speaker !== speakerFilter) return false;
       const tags = annotations[moment.id];
@@ -582,8 +584,14 @@ export function StudioBeatBrowser({
                     >
                       <span className={styles.momentCopy}>
                         <span className={styles.momentMetaLine}>
-                          <span className={styles.kind} data-kind={moment.kind}>
-                            {moment.kind === "diary" ? "Diary" : moment.kind}
+                          <span className={styles.kind} data-kind={isDiaryRoomMoment(moment, cue) && moment.kind !== "thinking" ? "diary" : moment.kind}>
+                            {isDiaryRoomMoment(moment, cue)
+                              ? moment.kind === "thinking"
+                                ? "Diary · Thought"
+                                : moment.kind === "scene"
+                                  ? "Diary · Question"
+                                  : "Diary · Answer"
+                              : moment.kind}
                             {moment.purpose === "retrospective" ? " · Retro" : ""}
                           </span>
                           <strong>{speaker}</strong>

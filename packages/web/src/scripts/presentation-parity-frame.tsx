@@ -124,7 +124,8 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
         const box = name.getBoundingClientRect();
         if (box.width > 0 && (name.scrollWidth > name.clientWidth + 1 || name.scrollHeight > (name.hasAttribute("data-wrapped-speaker") ? name.clientHeight + 1 : 21))) throw new Error("Item speaker name does not fit its reserved header");
       }
-      const hunter = document.querySelector<HTMLElement>('[data-night-role="snipe"], [data-night-elimination]');
+      const activeRoot: ParentNode = document.querySelector<HTMLElement>("[data-stage-dissolve-incoming]") ?? document;
+      const hunter = activeRoot.querySelector<HTMLElement>('[data-night-role="snipe"], [data-night-elimination]');
       if (hunter) {
         const bounds = hunter.getBoundingClientRect();
         for (const label of hunter.querySelectorAll<HTMLElement>("h2, figcaption")) {
@@ -133,8 +134,8 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
         }
         for(const portrait of hunter.querySelectorAll("img")) if(portrait.getBoundingClientRect().height < 24) throw new Error("Hunter portrait has no readable space");
       }
-      const room = document.querySelector<HTMLElement>("[data-paginated-portrait-room]");
-      const winner = document.querySelector<HTMLElement>("[data-winner-scene]");
+      const room = activeRoot.querySelector<HTMLElement>("[data-paginated-portrait-room]");
+      const winner = activeRoot.querySelector<HTMLElement>("[data-winner-scene]");
       const winnerRecapPage = winner?.closest("[data-house-result]")?.querySelector<HTMLElement>("[data-house-message] [data-speech-page-copy]");
       const winnerHeadings = Array.from(winner?.querySelectorAll("[data-winner-page] h3, [data-visible=true] h3") ?? []);
       const winnerGallery = winner?.querySelector<HTMLElement>("[data-visible]");
@@ -199,13 +200,53 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
           if (portrait.getBoundingClientRect().height < 48) throw new Error("Wolf transformation portrait has too little space");
         }
       }
-      const itemPlayers=Array.from(document.querySelectorAll<HTMLElement>("[data-composed-item-player]")).map(node=>node.dataset.composedItemPlayer!);
-      if(expectedItemPlayers && JSON.stringify([...itemPlayers].sort()) !== JSON.stringify([...expectedItemPlayers].sort()))throw new Error(`Audience-safe item badges differ: ${JSON.stringify({itemPlayers,expectedItemPlayers})}`);
-      for(const item of document.querySelectorAll<HTMLElement>("[data-composed-item-player]")) {
+      const itemPlayers=Array.from(activeRoot.querySelectorAll<HTMLElement>("[data-composed-item-player]")).map(node=>node.dataset.composedItemPlayer!);
+      const panoramicRoom=activeRoot.querySelector<HTMLElement>('[data-panoramic-room="true"]');
+      if(expectedItemPlayers) {
+        const expectedVisible = panoramicRoom
+          ? expectedItemPlayers.filter(id => {
+              const node = panoramicRoom.querySelector<HTMLElement>(`[data-room-player="${id}"]`);
+              if (!node) return false;
+              const r = node.getBoundingClientRect();
+              const cx = r.left + r.width / 2;
+              return cx >= 0 && cx <= window.innerWidth;
+            })
+          : expectedItemPlayers;
+        if(JSON.stringify([...itemPlayers].sort()) !== JSON.stringify([...expectedVisible].sort()))throw new Error(`Audience-safe item badges differ: ${JSON.stringify({itemPlayers,expectedItemPlayers:expectedVisible})}`);
+      }
+      for(const item of activeRoot.querySelectorAll<HTMLElement>("[data-composed-item-player]")) {
         const rect=item.getBoundingClientRect();
         if(rect.left < 0 || rect.top < 0 || rect.right > window.innerWidth+1 || rect.bottom > window.innerHeight+1)throw new Error("Held-item badge leaves the player picture");
       }
-      const fitted=document.querySelector<HTMLElement>('[data-fit-cast="true"]:not([data-thinking-shot])');
+      if(panoramicRoom && !activeRoot.querySelector("[data-thinking-shot]")) {
+        const stage=panoramicRoom.getBoundingClientRect(), bubble=panoramicRoom.querySelector<HTMLElement>("[data-speech-bubble]");
+        const backdrop=panoramicRoom.querySelector<HTMLElement>("[data-room-backdrop]");
+        if(!backdrop || backdrop.getBoundingClientRect().bottom < stage.bottom - 1)
+          throw new Error(`Panoramic room backdrop leaves a black bar: ${JSON.stringify({stage, backdrop:backdrop?.getBoundingClientRect()})}`);
+        const speaker=panoramicRoom.querySelector<HTMLImageElement>('[data-room-player][data-active-speaker="true"]');
+        if(speaker) {
+          const rect=speaker.getBoundingClientRect();
+          const minRealisticHeight=(stage.height-controlsInset)*.42;
+          if(rect.height < minRealisticHeight)
+            throw new Error(`Panoramic speaker is too small relative to the room: ${speaker.alt} (${rect.height}px < ${minRealisticHeight}px)`);
+          if(rect.bottom>stage.bottom-controlsInset+1)
+            throw new Error(`Active panoramic speaker overlaps transport inset: ${speaker.alt} ${JSON.stringify({rect,stage,controlsInset})}`);
+          const headX=Number(speaker.dataset.headX ?? .4),headY=Number(speaker.dataset.headY ?? .04),headWidth=Number(speaker.dataset.headWidth ?? .2),headHeight=Number(speaker.dataset.headHeight ?? .16);
+          const head={left:rect.left+rect.width*headX,right:rect.left+rect.width*(headX+headWidth),top:rect.top+rect.height*headY,bottom:rect.top+rect.height*(headY+headHeight)};
+          const caption=bubble?.getBoundingClientRect();
+          if(bubble && Number(getComputedStyle(bubble).opacity)>.1) {
+            // Once the 450ms camera pan has settled and speech is shown, the speaker must be fully inside the viewport.
+            if(rect.left<stage.left-1 || rect.top<stage.top-1 || rect.right>stage.right+1)
+              throw new Error(`Active panoramic speaker leaves the visible stage: ${speaker.alt} ${JSON.stringify({rect,stage,controlsInset})}`);
+            if(caption && head.left<caption.right && head.right>caption.left && head.top<caption.bottom && head.bottom>caption.top)
+              throw new Error(`Panoramic speech bubble obscures speaker head: ${speaker.alt}`);
+            const caret=panoramicRoom.querySelector<HTMLElement>("[data-speech-caret]")?.getBoundingClientRect();
+            if(!caret || caret.right<head.left-24 || caret.left>head.right+24 || caret.bottom<head.top-24 || caret.top>head.bottom+24)
+              throw new Error(`Panoramic speech caret misses speaker head: ${speaker.alt}`);
+          }
+        }
+      }
+      const fitted=activeRoot.querySelector<HTMLElement>('[data-fit-cast="true"]:not([data-thinking-shot])');
       if(fitted) {
         const stage=fitted.getBoundingClientRect(), bubble=fitted.querySelector<HTMLElement>("[data-speech-bubble]");
         for(const image of fitted.querySelectorAll<HTMLImageElement>("[data-room-player]")) {
@@ -221,11 +262,11 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
           }
         }
       }
-      if(controlsInset)for(const node of document.querySelectorAll<HTMLElement>("[data-room-player], [data-room-player-name], [data-speech-bubble]")) {
+      if(controlsInset)for(const node of activeRoot.querySelectorAll<HTMLElement>("[data-room-player], [data-room-player-name], [data-speech-bubble]")) {
         if(node.getBoundingClientRect().bottom>window.innerHeight-controlsInset+1)throw new Error("Required room content overlaps transport controls");
       }
-      const nameNodes=Array.from(document.querySelectorAll<HTMLElement>("[data-room-player-name]"));
-      if(!document.querySelector("[data-thinking-shot]"))for(const [index,name] of nameNodes.entries()) {
+      const nameNodes=Array.from(activeRoot.querySelectorAll<HTMLElement>("[data-room-player-name]"));
+      if(!activeRoot.querySelector("[data-thinking-shot]"))for(const [index,name] of nameNodes.entries()) {
         const rect=name.getBoundingClientRect();
         if(rect.left<0 || rect.top<0 || rect.right>window.innerWidth+1 || rect.bottom>window.innerHeight+1)throw new Error("Participant name leaves the picture");
         for(const other of nameNodes.slice(index+1)) {
@@ -233,8 +274,8 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
           if(rect.left<next.right-1 && rect.right>next.left+1 && rect.top<next.bottom-1 && rect.bottom>next.top+1)throw new Error("Participant names overlap");
         }
       }
-      const houseResult = document.querySelector<HTMLElement>("[data-house-result]:has([data-compact-empower])");
-      const resultPlayers = document.querySelectorAll<HTMLElement>("[data-compact-empower] [data-empower-total]");
+      const houseResult = activeRoot.querySelector<HTMLElement>("[data-house-result]:has([data-compact-empower])");
+      const resultPlayers = activeRoot.querySelectorAll<HTMLElement>("[data-compact-empower] [data-empower-total]");
       const resultCopy = houseResult?.querySelector<HTMLElement>("[data-house-message] [data-speech-page-copy]");
       if (houseResult) {
         const room = houseResult.querySelector<HTMLElement>("[data-room-backdrop]");
@@ -253,9 +294,16 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
           if (rect.left < bounds.left || rect.right > bounds.right + 1 || rect.top < bounds.top || rect.bottom > bounds.bottom + 1)
             throw new Error(`Empower label leaves the player's space at frame ${frame}: ${label.textContent} ${JSON.stringify({rect,bounds})}`);
         }
+        const fullBodyImg = player.querySelector<HTMLImageElement>("[data-empower-fullbody] img");
+        if (fullBodyImg && fullBodyImg.getBoundingClientRect().height > 0 && houseResult) {
+          const imgRect = fullBodyImg.getBoundingClientRect();
+          const resultRect = houseResult.getBoundingClientRect();
+          if (imgRect.bottom < resultRect.bottom - controlsInset - 12)
+            throw new Error(`Empowered player is not standing on the floor: ${JSON.stringify({imgBottom: imgRect.bottom, floorBottom: resultRect.bottom - controlsInset})}`);
+        }
       }
-      const voteStage = document.querySelector<HTMLElement>("[data-vote-presentation]");
-      if (voteStage && !document.querySelector("[data-in-scene-thinking], [data-thinking-vignette]")) {
+      const voteStage = activeRoot.querySelector<HTMLElement>("[data-vote-presentation]");
+      if (voteStage && !activeRoot.querySelector("[data-in-scene-thinking], [data-thinking-vignette]")) {
         const ledger = voteStage.querySelector<HTMLElement>("[data-vote-ledger]")?.parentElement?.parentElement;
         const portrait = voteStage.querySelector<HTMLElement>('[data-solo-image="full-body"] [data-solo-portrait]');
         if (ledger && portrait && Number(getComputedStyle(portrait).opacity) > .1) {
@@ -266,8 +314,8 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
             throw new Error(`Voting player is not standing on the floor: ${JSON.stringify({stageRect, portraitRect})}`);
         }
       }
-      const soloStage = document.querySelector<HTMLElement>('[data-solo-image="full-body"]');
-      if (soloStage && !document.querySelector("[data-in-scene-thinking], [data-thinking-vignette]")) {
+      const soloStage = activeRoot.querySelector<HTMLElement>('[data-solo-image="full-body"]');
+      if (soloStage && !activeRoot.querySelector("[data-in-scene-thinking], [data-thinking-vignette]")) {
         const portrait = soloStage.querySelector<HTMLElement>("[data-solo-portrait]");
         const bubble = soloStage.querySelector<HTMLElement>("[data-speech-bubble]");
         const stageRect = soloStage.getBoundingClientRect();
@@ -277,9 +325,29 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
             throw new Error(`Solo full-body player is not standing on the floor: ${JSON.stringify({stageRect, portraitRect})}`);
           if (bubble && Number(getComputedStyle(bubble).opacity) > .1 && stageRect.width < 480 && stageRect.height - controlsInset >= 320) {
             const bubbleRect = bubble.getBoundingClientRect();
-            if (bubbleRect.bottom > portraitRect.top + 1)
+            if (bubble.dataset.diaryHouseQuestion === "true") {
+              if (bubbleRect.top < portraitRect.top + portraitRect.height * 0.25)
+                throw new Error(`Narrow diary House question overlaps contestant head: ${JSON.stringify({bubbleRect, portraitRect})}`);
+            } else if (bubbleRect.bottom > portraitRect.top + 1)
               throw new Error(`Narrow solo speech bubble must sit above the player's head: ${JSON.stringify({bubbleRect, portraitRect})}`);
           }
+          if (bubble && Number(getComputedStyle(bubble).opacity) > .1 && !soloStage.closest("[data-format-menu-stage]") && bubble.dataset.diaryHouseQuestion !== "true" && stageRect.width >= 540) {
+            const headX = Number(portrait.dataset.headX ?? .38), headY = Number(portrait.dataset.headY ?? .05), headWidth = Number(portrait.dataset.headWidth ?? .24), headHeight = Number(portrait.dataset.headHeight ?? .16);
+            const head = { left: portraitRect.left + portraitRect.width * headX, right: portraitRect.left + portraitRect.width * (headX + headWidth), top: portraitRect.top + portraitRect.height * headY, bottom: portraitRect.top + portraitRect.height * (headY + headHeight) };
+            const caret = soloStage.querySelector<HTMLElement>("[data-speech-tail], [data-speech-caret]")?.getBoundingClientRect();
+            if (!caret || caret.left > head.right + 28 || caret.right < head.left - 28 || caret.bottom < head.top - 28 || caret.top > head.bottom + 28)
+              throw new Error(`Solo speech caret misses the speaker's head: ${JSON.stringify({head, caret})}`);
+          }
+        }
+      }
+      const thinkingCamera = activeRoot.querySelector<HTMLElement>("[data-thinking-camera]");
+      if (thinkingCamera && activeRoot.querySelector("[data-in-scene-thinking], [data-thinking-vignette]")) {
+        const backdrop = thinkingCamera.querySelector<HTMLElement>("[data-room-backdrop]");
+        const stage = (thinkingCamera.closest<HTMLElement>("[data-influence-stage], [data-werewolf-stage]") ?? thinkingCamera.parentElement)?.getBoundingClientRect();
+        if (backdrop && stage) {
+          const rect = backdrop.getBoundingClientRect();
+          if (rect.top > stage.top + 1 || rect.left > stage.left + 1 || rect.right < stage.right - 1 || rect.bottom < stage.bottom - 1)
+            throw new Error(`Thinking camera background letterboxed the stage: ${JSON.stringify({stage, backdrop: rect})}`);
         }
       }
       setResult(JSON.stringify({geometry:Array.from(document.querySelectorAll<HTMLElement>("[data-solo-image], [data-solo-portrait], [data-night-hunt], [data-doctor-save]")).map(node=>({tag:node.tagName,rect:node.getBoundingClientRect().toJSON()})),frame,formatOverlay:!!pill,roomLabel:!!label,castPage:room?.dataset.castPage,
@@ -292,8 +360,8 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
         namePage:namePage?.dataset.speechPage,speechPage:speechPage?.dataset.speechPage,
         wolfForms:transformation ? Array.from(transformation.querySelectorAll<HTMLElement>("[data-wolf-form]")).map(node=>node.dataset.wolfForm) : null,
         visibleCopy:speechPage?.textContent,formalLabel:speechPage ? formalLabel?.textContent : undefined,
-        speechPages:Array.from(document.querySelectorAll<HTMLElement>("[data-speech-page]")).map(page=>({page:page.dataset.speechPage,text:page.textContent})),
-        castMembers:Array.from(document.querySelectorAll<HTMLElement>("[data-room-player]")).map(member=>member.dataset.roomPlayer),
+        speechPages:Array.from(activeRoot.querySelectorAll<HTMLElement>("[data-speech-page]")).map(page=>({page:page.dataset.speechPage,text:page.textContent})),
+        castMembers:Array.from(activeRoot.querySelectorAll<HTMLElement>("[data-room-player]")).map(member=>member.dataset.roomPlayer),
         winnerMembers:Array.from(document.querySelectorAll<HTMLElement>("[data-winner-player]")).map(member=>member.dataset.winnerPlayer),
         winnerLayout:winner?.dataset.winnerLayout,winnerHeadings:winnerHeadings.map(heading=>heading.textContent),
         winnerGallery:winnerGallery && {height:winnerGallery.offsetHeight,availableHeight:winnerGallery.parentElement?.clientHeight},
@@ -359,14 +427,15 @@ function ViewerFrame({manifest,reference:singleReference,references,controlsInse
         <PortraitRoom beat={thoughtRoom} backgroundUrl={werewolfBackdrop(picture.cue)} floorPerspective hideSpeech elapsedMs={sample.elapsedMs-lead} readingElapsedMs={sample.elapsedMs-lead} reducedMotion={manifest.reducedMotion} controlsInset={0} />
       </SceneThinkingProvider></div>
     </> : picture.kind === "werewolf-opening" ? <WerewolfOpeningFrame cue={picture.cue} elapsedMs={sample.elapsedMs} reduced={manifest.reducedMotion} /> : picture.kind === "werewolf" ? <SceneThinkingProvider thought={thought}><WerewolfWatchStage cue={picture.cue} scene={picture.scene} elapsed={sample.elapsedMs}
-      previousCue={previousPicture?.kind === "werewolf" && !previousPicture.scene ? previousPicture.cue : undefined}
+      previousCue={previousPicture?.kind === "werewolf" ? previousPicture.cue : undefined}
+      previousScene={previousPicture?.kind === "werewolf" ? previousPicture.scene : null}
       nextCue={nextPicture?.kind === "werewolf" && !nextPicture.scene ? nextPicture.cue : undefined}
       reduced={manifest.reducedMotion} director={{manualAdvance:()=>{},setReady:()=>{},getSnapshot:()=>({...director.getSnapshot(),isPlaying:true}),getSpeechElapsedBaseMs:()=>sample.elapsedMs}}
       holding={false} contextLabel={reference.label} /></SceneThinkingProvider> : picture.kind === "influence" && picture.beat ? <>
       <div className="z-20 shrink-0 truncate border-b border-white/10 bg-black/80 px-4 py-2 text-xs text-white/60">{reference.label}</div>
       <div data-influence-stage className="relative isolate flex min-h-0 flex-1 flex-col overflow-hidden"><SceneThinkingProvider thought={thought}>
         {reference.activeFormatId && <ActiveFormatOverlay formatId={reference.activeFormatId} onOpen={() => {}} />}
-        <VisualPresentationFrame previousSpeakerId={reference.previousRoomSpeakerId !== undefined ? reference.previousRoomSpeakerId : previousPortraitRoomSpeaker(picture.beat, previousPicture?.kind === "influence" ? previousPicture.beat ?? null : null)} beat={picture.beat} rooms={picture.rooms} elapsedMs={sample.elapsedMs} reducedMotion={manifest.reducedMotion} fullscreen controlsInset={controlsInset} roster={picture.roster} voteLedger={picture.ledger ?? undefined} houseLogoUrl={staticFile("logo.png")}/>
+        <VisualPresentationFrame previousSpeakerId={reference.previousRoomSpeakerId !== undefined ? reference.previousRoomSpeakerId : picture.beat.kind === "diary-highlight" ? (previousPicture?.kind === "influence" && previousPicture.beat?.kind === "diary-highlight" && previousPicture.beat.player.id === picture.beat.player.id ? picture.beat.player.id : previousPicture?.kind === "thinking" && previousPicture.actor.id === picture.beat.player.id ? picture.beat.player.id : null) : previousPortraitRoomSpeaker(picture.beat, previousPicture?.kind === "influence" ? previousPicture.beat ?? null : null)} previousBeat={previousPicture?.kind === "influence" ? previousPicture.beat ?? null : null} previousRooms={previousPicture?.kind === "influence" ? previousPicture.rooms : []} previousVoteLedger={previousPicture?.kind === "influence" ? previousPicture.ledger ?? null : null} beat={picture.beat} rooms={picture.rooms} elapsedMs={sample.elapsedMs} reducedMotion={manifest.reducedMotion} fullscreen controlsInset={controlsInset} roster={picture.roster} voteLedger={picture.ledger ?? undefined} houseLogoUrl={staticFile("logo.png")}/>
       </SceneThinkingProvider></div>
     </> : null}
     <FormatAudit key={frame} expectedCircular={manifest.game.slug.startsWith("composed-lobby-fallback")} controlsInset={controlsInset} expectedItemPlayers={manifest.game.slug.startsWith("composed-hunter-held-") && picture.kind==="werewolf" ? picture.cue.moment.snapshot.players.filter(player=>player.alive && player.items?.length).map(player=>player.id) : undefined} expectedFormat={reference.activeFormatId} expectedPaged={picture.kind === "influence" && picture.beat?.kind === "portrait-room" && picture.beat.paginateLargeCast === true && picture.beat.participants.length > 4 && (manifest.width < 600 || manifest.height < 374 || picture.beat.participants.length > 8)} />
@@ -402,7 +471,7 @@ function StudioFrame({manifest,view}:ParityProps & {view:"source"|"cut"}) {
         const content=document.querySelector<HTMLElement>(`[data-composition-frame="${expectedCompositionFrame}"]`);
         // Hidden portrait fallbacks are lazy in the browser and have no pixels
         // to contribute while the full-body art is visible.
-        if(content && Array.from(content.querySelectorAll("img")).filter(image=>image.getClientRects().length).every(image=>image.complete && image.naturalWidth>0)) {
+        if(content && !content.querySelector("[data-scene-loading]") && Array.from(content.querySelectorAll("img")).filter(image=>image.getClientRects().length).every(image=>image.complete && image.naturalWidth>0)) {
           await document.fonts.ready;
           await new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve())));
           if(document.body.textContent?.includes("OMITTED NEIGHBOR MUST NOT APPEAR")) throw new Error("Studio exposed an omitted neighboring speech");

@@ -12,6 +12,7 @@ import styles from "./workspace.module.css";
 
 export type OpsSection =
   | "presentation"
+  | "diary"
   | "export"
   | "episode"
   | "trailer"
@@ -21,6 +22,7 @@ export type OpsSection =
 
 export const OPS_SECTION_TITLES: Readonly<Record<OpsSection, string>> = {
   presentation: "Presentation & Source",
+  diary: "Diary Room",
   export: "Export & Cloud Render",
   episode: "Episode Copy",
   trailer: "Trailer & Poster",
@@ -31,6 +33,7 @@ export const OPS_SECTION_TITLES: Readonly<Record<OpsSection, string>> = {
 
 const OPS_ORDER: readonly OpsSection[] = [
   "presentation",
+  "diary",
   "export",
   "episode",
   "trailer",
@@ -88,6 +91,7 @@ export interface StudioOpsDrawerProps {
   onDownloadSelection: (retryExact?: boolean) => Promise<void>;
   onOrderCloudRender: (retryExact?: boolean) => Promise<void>;
   /* Embedded game panels */
+  diaryPanel?: ReactNode;
   gamePanels: Partial<Record<"episode" | "trailer" | "cuts" | "recovery", ReactNode>>;
   notice: string | null;
 }
@@ -126,6 +130,7 @@ export function StudioOpsDrawer({
   exportCommand,
   onDownloadSelection,
   onOrderCloudRender,
+  diaryPanel,
   gamePanels,
   notice,
 }: StudioOpsDrawerProps) {
@@ -152,6 +157,9 @@ export function StudioOpsDrawer({
   if (!section) return null;
 
   const availableSections = OPS_ORDER.filter((key) => {
+    if (key === "diary") {
+      return game.gameKind === "influence" && Boolean(diaryPanel);
+    }
     if (key === "episode" || key === "trailer" || key === "cuts" || key === "recovery") {
       return Boolean(gamePanels[key]);
     }
@@ -348,6 +356,12 @@ export function StudioOpsDrawer({
                 </button>
               </div>
             </>
+          )}
+
+          {section === "diary" && game.gameKind === "influence" && (
+            <div className={styles.embeddedOpsPanel}>
+              {diaryPanel ?? <p>Diary Room curation requires the producer role.</p>}
+            </div>
           )}
 
           {section === "export" && (

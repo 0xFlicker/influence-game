@@ -38,6 +38,7 @@ import { audioGain, placeAudioClip } from "../../lib/replay-export/audio";
 import { samplePresentationEntrances } from "../../app/games/[slug]/components/presentation-entrances";
 import type { ExportCue } from "../../lib/replay-export/cues";
 import { VisualSceneView } from "../../app/games/[slug]/components/visual-scene-view";
+import { StandardDiaryThinkingStage } from "../../app/games/[slug]/components/diary-room-stage";
 import { SoloPresentation } from "../../app/games/[slug]/components/solo-presentation";
 import { PortraitRoom } from "../../app/games/[slug]/components/portrait-room";
 import {voteLedgerInset} from "../../app/games/[slug]/components/vote-presentation-timing";
@@ -51,7 +52,9 @@ function sceneFor(cue?: ExportCue) {
   const beat = picture.kind === "influence" ? picture.beat : null;
   return beat?.kind === "scene"
     ? ((picture.kind === "influence" ? picture.rooms : []).find((room) => room.id === beat.sceneId) ?? null)
-    : null;
+    : beat?.kind === "diary-highlight"
+      ? beat.scene ?? null
+      : null;
 }
 function isPrivateProductionMediaUrl(url: string): boolean {
   if (!url || url.startsWith("blob:") || url.startsWith("data:") || url.startsWith("assets/")) return false;
@@ -109,7 +112,7 @@ function substitutePreviewUrls<T>(value: T, lookup: ReadonlyMap<string, string>)
 
 function hasUnresolvedPrivateMedia(value: unknown, key = "", parent = ""): boolean {
   if (typeof value === "string") {
-    if ((/url$|^src$/i.test(key) || /wolfForms|portraits|fullBodyReferences/.test(parent)) && isPrivateProductionMediaUrl(value)) {
+    if ((/url$|^src$/i.test(key) || /wolfForms|portraits|fullBodies|fullBodyReferences/.test(parent)) && isPrivateProductionMediaUrl(value)) {
       return true;
     }
     return false;
@@ -264,7 +267,7 @@ export function ReplayFrame({
               {cue.activeFormatId && <ActiveFormatOverlay formatId={cue.activeFormatId} />}
               {picture.kind === "influence" && picture.cue.resultsPresentation && !(picture.beat ? presentationBeatOwnsBackdrop(picture.beat) : picture.cue.source === "format" ? formatPresentationOwnsBackdrop(picture.cue, false) : false) && <div className="absolute inset-0 -z-10"><RoomBackdrop source={resultRoom(picture.cue.phase)} resilient /></div>}
               {!pendingPrivateMedia && (picture.kind === "influence-opening" ? <InfluenceOpeningFrame {...picture} elapsedMs={sample.elapsedMs} reduced={data.reducedMotion} video={renderOpeningVideo} /> : picture.kind === "thinking" ? <ThinkingFrame picture={picture} elapsedMs={sample.elapsedMs} reduced={data.reducedMotion} /> : picture.kind === "werewolf-opening" ? <WerewolfOpeningFrame cue={picture.cue} elapsedMs={sample.elapsedMs} reduced={data.reducedMotion} video={renderOpeningVideo} /> : picture.kind === "werewolf" ? (
-                <WerewolfHouseLayout cue={picture.cue} elapsed={sample.elapsedMs} narration={houseWindow} logoUrl={staticFile("logo.png")}>
+                <WerewolfHouseLayout cue={picture.cue} previousCue={previous?.picture.kind === "werewolf" ? previous.picture.cue : undefined} previousScene={previous?.picture.kind === "werewolf" ? previous.picture.scene : null} elapsed={sample.elapsedMs} reduced={data.reducedMotion} narration={houseWindow} logoUrl={staticFile("logo.png")}>
                 <WerewolfContentFrame
                   compactResults
                   hideHouseCaption
@@ -283,6 +286,9 @@ export function ReplayFrame({
                   hideHouseNarration={Boolean(houseAudio)}
                   beat={picture.beat}
                   rooms={picture.rooms}
+                  previousBeat={previous?.picture.kind === "influence" ? previous.picture.beat ?? null : null}
+                  previousRooms={previous?.picture.kind === "influence" ? previous.picture.rooms : []}
+                  previousVoteLedger={previous?.picture.kind === "influence" ? previous.picture.ledger ?? null : null}
                   elapsedMs={sample.elapsedMs}
                   reducedMotion={data.reducedMotion}
                   fullscreen
@@ -301,7 +307,7 @@ export function ReplayFrame({
                   />
                 </FitPresentation>
               ) : null)}
-              {picture.kind !== "werewolf" && !(picture.kind === "influence" && (picture.beat?.kind === "alliance-introduction" || picture.cue.compactEmpower && hasInlineHouseMessage(picture.beat))) && <HouseNarration readable={picture.kind === "influence" && picture.cue.resultsPresentation} text={cue.speech?.text ?? ""} window={houseWindow} logoUrl={staticFile("logo.png")} />}
+              {picture.kind !== "werewolf" && !(picture.kind === "influence" && (picture.beat?.kind === "alliance-introduction" || picture.beat?.kind === "diary-highlight" || picture.cue.compactEmpower && hasInlineHouseMessage(picture.beat))) && <HouseNarration readable={picture.kind === "influence" && picture.cue.resultsPresentation} text={cue.speech?.text ?? ""} window={houseWindow} logoUrl={staticFile("logo.png")} />}
             </div>
           </div>
         </SampledStageProvider>
@@ -377,7 +383,8 @@ function ThinkingFrame({picture, elapsedMs: sourceElapsedMs, reduced}: {
     rooms={[picture.scene]} focusActor={actor} elapsedMs={elapsedMs} reducedMotion={reduced} />;
   if (picture.scene) return <VisualSceneView scene={picture.scene} speech={null}
     focusPlayerId={actor.id} focusActor={actor} elapsedMs={elapsedMs} reducedMotion={reduced} controlsInset={0} fitShortThought={Boolean(transformation)} />;
-  return <div ref={soloStage} className="relative flex min-h-0 flex-1 flex-col"><SoloPresentation beat={{kind:"portrait", purpose:picture.diaryFraming ? "Diary" : "Conversation", player:actor,
+  if (picture.diaryFraming) return <StandardDiaryThinkingStage actor={actor} elapsedMs={elapsedMs} reducedMotion={reduced} controlsInset={0} />;
+  return <div ref={soloStage} className="relative flex min-h-0 flex-1 flex-col"><SoloPresentation beat={{kind:"portrait", purpose:"Conversation", player:actor,
     roleLabel:picture.roleLabel, speech:{id:actor.id, playerId:actor.id, speaker:actor.name, text:""}}}
     backgroundUrl={picture.backgroundUrl} reserveSpeechSpace
     hideSpeech elapsedMs={elapsedMs} imageOpacity={1} reducedMotion={reduced} controlsInset={0} topInset={picture.ballotFraming ? voteLedgerInset(soloHeight) : 0} /></div>;
@@ -393,8 +400,9 @@ function PreviewFrameReady({frame, stage, content, pendingPrivateMedia = false}:
       return () => {waiting.unblock();};
     }
     const currentPictures = Array.from(stage.current?.querySelectorAll("img") ?? []);
-    // Ready frames are sampled immediately. A readiness wait must not throttle normal playback.
-    if (document.fonts.status === "loaded" && currentPictures.every(image => image.complete && image.naturalWidth > 0)) return;
+    // Ready frames are sampled immediately. A readiness wait must not throttle normal playback,
+    // but a scene still settling its preload dimensions (`data-scene-loading`) must complete first.
+    if (document.fonts.status === "loaded" && !stage.current?.querySelector("[data-scene-loading]") && currentPictures.every(image => image.complete && image.naturalWidth > 0)) return;
     const waiting = delayPlayback();
     let active = true;
     void (async () => {

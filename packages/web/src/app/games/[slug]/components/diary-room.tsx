@@ -14,11 +14,74 @@ export function diaryPlayerName(fromPlayerId: string): string {
   return fromPlayerId.replace(/^House -> /, "").replace(/ \(juror\)$/, "");
 }
 
+export interface ResolvedDiaryIdentity {
+  role: "question" | "answer";
+  playerId: string | null;
+  playerName: string;
+  isJuror: boolean;
+}
+
 /**
- * Groups diary entries into Q&A pairs by matching "House -> X" questions
- * with "X" answers. Handles parallel interleaving from Promise.all.
+ * Resolve canonical player identity for a `scope: "diary"` transcript entry.
+ * Handles both live/presentation entries (where answers carry UUID `fromPlayerId` /
+ * `speakerPlayerId` while questions carry `"House -> Name"` + `toPlayerIds`) and
+ * historical name-valued transcript entries.
  */
-export function groupMessages(messages: TranscriptEntry[]): GroupedMessage[] {
+export function resolveDiaryEntryIdentity(
+  msg: TranscriptEntry,
+  players: readonly Pick<GamePlayer, "id" | "name">[] = [],
+): ResolvedDiaryIdentity | null {
+  if (msg.scope !== "diary") return null;
+  if (
+    msg.fromPlayerId === "House" ||
+    (msg.fromPlayerId === null && !msg.speakerPlayerId && !(msg.toPlayerIds && msg.toPlayerIds.length > 0))
+  ) {
+    return null;
+  }
+
+  const isQuestion = Boolean(
+    msg.fromPlayerId?.startsWith("House ->") ||
+    (msg.fromPlayerId === null && !msg.speakerPlayerId && msg.toPlayerIds && msg.toPlayerIds.length === 1),
+  );
+  const isJuror = Boolean(msg.fromPlayerId?.includes("(juror)"));
+
+  if (isQuestion) {
+    const recipientId = msg.toPlayerIds?.[0] ?? null;
+    const byId = recipientId ? players.find((p) => p.id === recipientId) : undefined;
+    const rawName = msg.fromPlayerId ? diaryPlayerName(msg.fromPlayerId) : null;
+    const byName = !byId && rawName ? players.find((p) => p.name === rawName) : undefined;
+    const player = byId ?? byName;
+    const playerId = player?.id ?? recipientId;
+    const playerName = player?.name ?? rawName ?? "Unknown";
+    return { role: "question", playerId, playerName, isJuror };
+  }
+
+  const candidateId = msg.speakerPlayerId ?? msg.fromPlayerId ?? null;
+  const byId = candidateId ? players.find((p) => p.id === candidateId) : undefined;
+  const strippedFrom = msg.fromPlayerId ? diaryPlayerName(msg.fromPlayerId) : null;
+  const byName = !byId && strippedFrom ? players.find((p) => p.name === strippedFrom) : undefined;
+  const byFromName = !byId && !byName && msg.fromPlayerName
+    ? players.find((p) => p.name === msg.fromPlayerName)
+    : undefined;
+  const player = byId ?? byName ?? byFromName;
+  const playerId = player?.id ?? msg.speakerPlayerId ?? null;
+  const playerName = player?.name ?? msg.fromPlayerName ?? strippedFrom ?? "Unknown";
+  return { role: "answer", playerId, playerName, isJuror };
+}
+
+function diaryIdentityMatchKey(identity: ResolvedDiaryIdentity): string {
+  return identity.playerId ? `id:${identity.playerId}` : `name:${identity.playerName}`;
+}
+
+/**
+ * Groups diary entries into Q&A pairs by matching House questions with
+ * player answers using canonical player IDs (with name fallback for legacy rows).
+ * Handles parallel interleaving from Promise.all.
+ */
+export function groupMessages(
+  messages: TranscriptEntry[],
+  players: readonly Pick<GamePlayer, "id" | "name">[] = [],
+): GroupedMessage[] {
   const result: GroupedMessage[] = [];
   let i = 0;
 
@@ -38,27 +101,32 @@ export function groupMessages(messages: TranscriptEntry[]): GroupedMessage[] {
       i++;
     }
 
-    // Filter out House close messages (from "House" without "-> PlayerName")
-    const filtered = batch.filter((e) => e.fromPlayerId !== "House");
-    const questions = filtered.filter((e) => e.fromPlayerId?.startsWith("House ->"));
-    const answers = filtered.filter((e) => !e.fromPlayerId?.startsWith("House ->"));
-    const usedAnswerIds = new Set<number>();
-
-    for (const q of questions) {
-      const targetName = q.fromPlayerId ? diaryPlayerName(q.fromPlayerId) : null;
-      const match = targetName
-        ? answers.find(
-            (a) => !usedAnswerIds.has(a.id) && diaryPlayerName(a.fromPlayerId ?? "") === targetName,
-          )
-        : undefined;
-
-      if (match) usedAnswerIds.add(match.id);
-      result.push({ kind: "diary_pair", question: q, answer: match ?? null, id: q.id });
+    const questions: Array<{ entry: TranscriptEntry; identity: ResolvedDiaryIdentity; key: string }> = [];
+    const answers: Array<{ entry: TranscriptEntry; identity: ResolvedDiaryIdentity; key: string }> = [];
+    for (const entry of batch) {
+      const identity = resolveDiaryEntryIdentity(entry, players);
+      if (!identity) continue;
+      const item = { entry, identity, key: diaryIdentityMatchKey(identity) };
+      if (identity.role === "question") questions.push(item);
+      else answers.push(item);
     }
 
-    for (const a of answers) {
-      if (!usedAnswerIds.has(a.id)) {
-        result.push({ kind: "diary_orphan_answer", answer: a });
+    const usedAnswerIndices = new Set<number>();
+
+    for (const q of questions) {
+      const matchIndex = answers.findIndex(
+        (a, idx) =>
+          !usedAnswerIndices.has(idx) &&
+          (a.key === q.key || (a.identity.playerName !== "Unknown" && a.identity.playerName === q.identity.playerName)),
+      );
+      const match = matchIndex >= 0 ? answers[matchIndex]!.entry : null;
+      if (matchIndex >= 0) usedAnswerIndices.add(matchIndex);
+      result.push({ kind: "diary_pair", question: q.entry, answer: match, id: q.entry.id });
+    }
+
+    for (let idx = 0; idx < answers.length; idx++) {
+      if (!usedAnswerIndices.has(idx)) {
+        result.push({ kind: "diary_orphan_answer", answer: answers[idx]!.entry });
       }
     }
   }
@@ -77,9 +145,11 @@ export function DiaryQACard({
 }) {
   const [open, setOpen] = useState(true);
 
-  const targetName = question.fromPlayerId ? diaryPlayerName(question.fromPlayerId) : null;
-  const player = targetName ? players.find((p) => p.name === targetName) : null;
-  const isJuror = question.fromPlayerId?.includes("(juror)") ?? false;
+  const identity = resolveDiaryEntryIdentity(question, players);
+  const targetName = identity?.playerName ?? (question.fromPlayerId ? diaryPlayerName(question.fromPlayerId) : null);
+  const player = (identity?.playerId ? players.find((p) => p.id === identity.playerId) : null)
+    ?? (targetName ? players.find((p) => p.name === targetName) : null);
+  const isJuror = identity?.isJuror ?? (question.fromPlayerId?.includes("(juror)") ?? false);
 
   return (
     <div className="border border-purple-900/40 bg-purple-950/20 rounded-lg overflow-hidden text-xs">
@@ -143,10 +213,11 @@ export function DiaryEntryCard({
   players: GamePlayer[];
 }) {
   const [open, setOpen] = useState(true);
-  const playerName = entry.fromPlayerId
-    ? entry.fromPlayerId.replace(/ \(juror\)$/, "")
-    : "Unknown";
-  const player = players.find((p) => p.name === playerName);
+  const identity = resolveDiaryEntryIdentity(entry, players);
+  const playerName = identity?.playerName
+    ?? (entry.fromPlayerId ? entry.fromPlayerId.replace(/ \(juror\)$/, "") : "Unknown");
+  const player = (identity?.playerId ? players.find((p) => p.id === identity.playerId) : null)
+    ?? players.find((p) => p.name === playerName);
   const roundLabel = `Round ${entry.round}`;
 
   return (
@@ -194,7 +265,7 @@ export function DiaryRoomPanel({
   isReplay?: boolean;
 }) {
   const diaryMessages = messages.filter((m) => m.scope === "diary");
-  const grouped = groupMessages(diaryMessages);
+  const grouped = groupMessages(diaryMessages, players);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -263,26 +334,26 @@ export function buildDiaryRooms(
   const roomMap = new Map<string, DiaryRoomData>();
 
   for (const msg of diaryMsgs) {
-    // Skip House close messages (from "House" without "-> PlayerName")
-    if (msg.fromPlayerId === "House") continue;
-    const isQuestion = msg.fromPlayerId?.startsWith("House ->");
-    const playerName = msg.fromPlayerId ? diaryPlayerName(msg.fromPlayerId) : null;
-    if (!playerName) continue;
+    const identity = resolveDiaryEntryIdentity(msg, players);
+    if (!identity) continue;
+    const key = diaryIdentityMatchKey(identity);
 
-    if (!roomMap.has(playerName)) {
-      roomMap.set(playerName, {
-        playerName,
-        player: players.find((p) => p.name === playerName),
+    if (!roomMap.has(key)) {
+      const player = (identity.playerId ? players.find((p) => p.id === identity.playerId) : undefined)
+        ?? players.find((p) => p.name === identity.playerName);
+      roomMap.set(key, {
+        playerName: identity.playerName,
+        player,
         entries: [],
       });
     }
 
-    const room = roomMap.get(playerName)!;
-    if (isQuestion) {
+    const room = roomMap.get(key)!;
+    if (identity.role === "question") {
       room.entries.push({ question: msg, answer: null });
     } else {
-      // Match answer to last unanswered question
-      const unanswered = room.entries.findLast((e) => e.answer === null);
+      // Match answer to first unanswered question (FIFO chronological threading)
+      const unanswered = room.entries.find((e) => e.answer === null);
       if (unanswered) {
         unanswered.answer = msg;
       } else {

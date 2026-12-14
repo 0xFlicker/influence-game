@@ -5,9 +5,11 @@ import type { CachedAsset } from "./replay-export/assets";
 import type { ExportCue } from "./replay-export/cues";
 import { recordingIdentity } from "./replay-export/generated-audio";
 import { resolveApiUrl, type GameStatus } from "./api";
+import { resolvePublicMediaUrl, type PublicMediaDelivery } from "./public-media-delivery";
 import { bindInfluenceProductionPresentation, bindWerewolfProductionPresentation } from "./replay-export/production-presentation";
 import type { PresentationMoment } from "./replay-export/presentation";
 import { loadProductionReplaySource, type ProductionSnapshot, type ProductionAnnotation, type ProductionSourceInput } from "./replay-export/production-source";
+import type { ReadReplayJsonInit } from "./replay-export/source";
 export type { ProductionSnapshot } from "./replay-export/production-source";
 export type MomentAnnotation = ProductionAnnotation;
 
@@ -90,6 +92,8 @@ export interface PreparePreviewMediaWindowOptions {
   includeMusic?: boolean;
   /** Only resolve private authenticated blobs and music tracks, skipping public image DOM probes. */
   privateOnly?: boolean;
+  /** Optional public media delivery config for resolving legacy public media URLs. */
+  publicDelivery?: PublicMediaDelivery | null;
   /** Optional probe override (defaults to browser Image/HTMLMediaElement metadata probe). */
   probe?: (url: string, type: "image" | "audio" | "video", signal: AbortSignal) => Promise<Pick<CachedAsset, "width" | "height" | "durationMs">>;
   onProgress?: (progress: PreviewMediaProgress) => void;
@@ -194,18 +198,19 @@ function prioritizedWindowIndices(length: number, activeIndex: number, radius: n
 function collectMediaUrls(
   value: unknown,
   media: Map<string, "image" | "audio" | "video">,
+  publicDelivery?: PublicMediaDelivery | null,
   key = "",
   parent = "",
 ): unknown {
-  if (typeof value === "string" && (/url$|^src$/i.test(key) || /wolfForms|portraits|fullBodyReferences/.test(parent)) && /^(https?:\/\/|\/)/.test(value)) {
-    const url = value.startsWith("/api/") ? resolveApiUrl(value) : value;
+  if (typeof value === "string" && (/url$|^src$/i.test(key) || /wolfForms|portraits|fullBodies|fullBodyReferences/.test(parent)) && /^(https?:\/\/|\/)/.test(value)) {
+    const url = value.startsWith("/api/") ? resolveApiUrl(value) : resolvePublicMediaUrl(value, publicDelivery);
     const type = /music|effect/i.test(key) || key === "src" && parent === "music" ? "audio" : /video/i.test(key) ? "video" : "image";
     if (!media.has(url)) media.set(url, type);
     return url;
   }
-  if (Array.isArray(value)) return value.map(child => collectMediaUrls(child, media, key, parent));
+  if (Array.isArray(value)) return value.map(child => collectMediaUrls(child, media, publicDelivery, key, parent));
   if (value && typeof value === "object") {
-    return Object.fromEntries(Object.entries(value).map(([name, child]) => [name, collectMediaUrls(child, media, name, key)]));
+    return Object.fromEntries(Object.entries(value).map(([name, child]) => [name, collectMediaUrls(child, media, publicDelivery, name, key)]));
   }
   return value;
 }
@@ -281,8 +286,8 @@ function snapshotCacheAssets(cache: PreviewMediaCache): Record<string, CachedAss
 }
 
 /** Canonical paging and moment binding are shared with the exporter. */
-export async function loadProductionStudioSource(read: <T>(url: string, signal: AbortSignal) => Promise<T>, input: ProductionSourceInput & {signal: AbortSignal}): Promise<LoadedProductionSource> {
-  const loaded = await loadProductionReplaySource(url => read(url, input.signal), input);
+export async function loadProductionStudioSource(read: <T>(url: string, signal: AbortSignal, init?: ReadReplayJsonInit) => Promise<T>, input: ProductionSourceInput & {signal: AbortSignal}): Promise<LoadedProductionSource> {
+  const loaded = await loadProductionReplaySource((url, init) => read(url, input.signal, init), input);
   input.signal.throwIfAborted();
   const presentation = loaded.source.kind === "werewolf"
     ? await bindWerewolfProductionPresentation({source: loaded.source, catalog: loaded.catalog, provenance: loaded.provenance, thoughts: loaded.thoughts})
@@ -424,7 +429,7 @@ export async function preparePreviewMediaWindow(
   activeCueIndex: number,
   options: PreparePreviewMediaWindowOptions,
 ): Promise<PreparePreviewMediaWindowResult> {
-  const { signal, cache, privateMedia, radius = DEFAULT_PREVIEW_WINDOW_RADIUS, concurrency = DEFAULT_PREVIEW_CONCURRENCY, includeMusic = true, privateOnly = false, probe, onProgress } = options;
+  const { signal, cache, privateMedia, publicDelivery, radius = DEFAULT_PREVIEW_WINDOW_RADIUS, concurrency = DEFAULT_PREVIEW_CONCURRENCY, includeMusic = true, privateOnly = false, probe, onProgress } = options;
   signal.throwIfAborted();
   if (!cues.length) {
     return {
@@ -440,11 +445,11 @@ export async function preparePreviewMediaWindow(
   const { windowStart, windowEnd, order } = prioritizedWindowIndices(cues.length, activeCueIndex, radius);
   const media = new Map<string, "image" | "audio" | "video">();
   for (const index of order) {
-    collectMediaUrls(cues[index], media);
+    collectMediaUrls(cues[index], media, publicDelivery);
   }
   if (includeMusic) {
     for (const src of collectStaticAudioUrls(cues)) {
-      const url = src.startsWith("/api/") ? resolveApiUrl(src) : src;
+      const url = src.startsWith("/api/") ? resolveApiUrl(src) : resolvePublicMediaUrl(src, publicDelivery);
       if (!media.has(url)) media.set(url, "audio");
     }
   }
@@ -603,13 +608,13 @@ export async function prefetchPreviewAudioWindow(
 /** Preparation is browser-owned metadata only. Playback remains in Remotion. */
 export async function prepareProductionAssets(cues: readonly ExportCue[], signal: AbortSignal, cache = new Map<string, CachedAsset>(), privateMedia?: {
   read: (url: string, signal: AbortSignal) => Promise<Blob>; urls: Map<string, string>;
-}, options?: { concurrency?: number }): Promise<{cues: ExportCue[]; assets: Record<string, CachedAsset>}> {
+}, publicDelivery?: PublicMediaDelivery | null, options?: { concurrency?: number }): Promise<{cues: ExportCue[]; assets: Record<string, CachedAsset>}> {
   const media = new Map<string, "image" | "audio" | "video">();
-  let prepared = collectMediaUrls(cues, media) as ExportCue[];
+  let prepared = collectMediaUrls(cues, media, publicDelivery) as ExportCue[];
   // Recordings have a semantic asset reference rather than a URL-named field.
   for (const cue of prepared) if (cue.timing.recording) {
     const recording = cue.timing.recording;
-    const url = recording.assetId.startsWith("/api/") ? resolveApiUrl(recording.assetId) : recording.assetId;
+    const url = recording.assetId.startsWith("/api/") ? resolveApiUrl(recording.assetId) : resolvePublicMediaUrl(recording.assetId, publicDelivery);
     recording.assetId = url;
     if (!media.has(url)) media.set(url, "audio");
   }

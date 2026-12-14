@@ -145,9 +145,10 @@ export function SafetyChain({beat, elapsedMs, reducedMotion = false, currentStat
     : reveal && cue?.kind === "safety_bounce_pointer" ? `${name(cue.actorId)} picks ${name(cue.targetId)} · ${cue.classification === "safe" ? "Safe" : "Vulnerable"}`
       : `${name(actorId)} chooses someone ${before.safePlayerIds.includes(actorId) ? "Vulnerable" : "Safe"}`;
   return <section aria-label="Safety Bounce" data-safety-chain data-chain-count={after.pointers.length} data-accepted-target={cue?.kind === "safety_bounce_pointer" ? cue.targetId : undefined} data-format-cue={cue?.kind} className="relative min-h-0 flex-1 overflow-hidden text-white">
-    <div data-thinking-camera className="absolute inset-0" style={focus.mediaStyle}>
+    <div data-thinking-camera className="absolute inset-0" style={focus.backgroundStyle}>
     <RoomBackdrop source={INFLUENCE_ROOMS.council} />
     <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/10 to-black/40" />
+    <div data-thinking-foreground className="absolute inset-0" style={focus.relativeForegroundStyle}>
     <div ref={frame} className="absolute inset-x-0 top-0" style={{bottom:controlsInset}}>
     <header className="absolute inset-x-2 top-3 z-20 text-center" style={{opacity:speechCoversHeader ? Math.max(0, 1 - motion.speechOpacity) : 1}}><p className="text-xs uppercase tracking-[.2em] text-amber-100"><span>Safety Bounce</span> · Round {beat.kind === "safety-chain-thinking" ? beat.round : beat.cue.round}</p><h2 className="mt-1 text-lg font-semibold sm:text-2xl" aria-live="polite">{title}</h2></header>
     <div className="absolute bottom-0 left-[2%] h-[22%] w-[46%] rounded-t-2xl border border-emerald-300/40 bg-emerald-950/65"><p className="pt-1 text-center text-xs font-semibold uppercase tracking-widest text-emerald-200">Safe · {board.safePlayerIds.length}</p></div>
@@ -167,6 +168,7 @@ export function SafetyChain({beat, elapsedMs, reducedMotion = false, currentStat
       box={bubble} opacity={motion.speechOpacity} typography={speechFit.typography} padding={speechFit.padding} headerStyle={speechFit.headerStyle} elapsedMs={motion.speechElapsedMs}
       tail={{side:beside ? "top" : "bottom",style:{left:Math.max(16,Math.min(bubble.width - 24,face.left + face.width / 2 - bubble.left))}}}/>}
     {board.benchPlayerIds.length === 0 && <p className="absolute inset-x-2 top-[68%] text-center text-sm text-white/85">The pools are set.</p>}
+    </div>
     </div>
     </div>
     <ThinkingFocusOverlay frame={frame} layout={focus}/>

@@ -469,4 +469,193 @@ describe("provider call journal length-repair, availability budget, and resume w
     expect((JSON.parse(afterSecondResume!.config) as { providerResume?: { fallbackBudgetResetAt?: string } })
       .providerResume?.fallbackBudgetResetAt).toBe(firstResetAt);
   });
+
+  test("preserves remaining context attempts and length repair after in-flight cancellation, while blocking bonus retries after exhaustion", async () => {
+    const db = await setupTestDB();
+    const actorId = randomUUID();
+    await db.insert(schema.users).values({ id: actorId, displayName: "Length repair edge fixture" });
+    const gameId = randomUUID();
+    const ownerEpoch1 = randomUUID();
+    const now = new Date().toISOString();
+    await db.insert(schema.games).values({
+      id: gameId,
+      slug: `resume-length-edge-${gameId.slice(0, 8)}`,
+      gameKind: "influence",
+      config: JSON.stringify({
+        modelRouting: {
+          version: 1,
+          defaultManifest: [{ catalogId: "openai:gpt-6-luna", reasoningPolicy: "action-policy" }],
+          houseManifest: [{ catalogId: "openai:gpt-6-luna", reasoningPolicy: "action-policy" }],
+          excludedCatalogIds: [],
+          overrides: {},
+        },
+      }),
+      status: "in_progress",
+      trackType: "custom",
+      minPlayers: 4,
+      maxPlayers: 4,
+      createdById: actorId,
+      startedAt: now,
+    });
+    await db.insert(schema.gameRunOwners).values({
+      id: randomUUID(),
+      gameId,
+      ownerEpoch: ownerEpoch1,
+      status: "active",
+      expiresAt: "2099-01-01T00:00:00.000Z",
+    });
+
+    const sourceHash = `sha256:${"b".repeat(64)}`;
+    const preparedRequest = {
+      transport: "openai.responses" as const,
+      providerProfileId: "openai" as const,
+      catalogId: "openai:gpt-6-luna",
+      model: "gpt-6-luna",
+      body: { model: "gpt-6-luna", input: "test" },
+    };
+    const makeCoord = (ownerEpoch: string, callSlot: number): ProviderLogicalCallCoordinate => ({
+      gameId,
+      ownerEpoch,
+      actor: { name: "The House", role: "house" },
+      action: "house-summary-author",
+      phase: Phase.PLEA,
+      round: 9,
+      semantic: {
+        version: 1,
+        kind: "phase_call",
+        phase: Phase.PLEA,
+        round: 9,
+        canonicalEventSequence: 0,
+        callSlot,
+      },
+    });
+
+    // Case 1: In-flight cancellation (exhausted on shutting-down owner) still leaves remaining
+    // context attempts for a replacement owner AND allows one length-repair retry when scheduled.
+    const hooks1 = createApiProviderExecutionHooks(db, { gameId, ownerEpoch: ownerEpoch1 });
+    const coord1 = makeCoord(ownerEpoch1, 1901);
+    const ord1 = await hooks1.onAllocateAttemptOrdinal!(coord1);
+    const intent1 = {
+      coordinate: coord1,
+      context: { sourceHash, revision: 0, maxAttempts: 2 },
+      attemptOrdinal: ord1,
+      attemptId: randomUUID(),
+      preparedRequest,
+      startedAt: new Date(Date.now() - 4_000).toISOString(),
+    };
+    await hooks1.onReserve!(intent1);
+    await hooks1.onTerminal!({
+      ...intent1,
+      completedAt: new Date(Date.now() - 3_500).toISOString(),
+      latencyMs: 500,
+      outcome: { kind: "cancellation", message: "Process shutdown", retryable: false },
+      disposition: "exhausted",
+    });
+
+    await db.update(schema.gameRunOwners).set({ status: "closed" }).where(eq(schema.gameRunOwners.ownerEpoch, ownerEpoch1));
+    const ownerEpoch2 = randomUUID();
+    await db.insert(schema.gameRunOwners).values({
+      id: randomUUID(),
+      gameId,
+      ownerEpoch: ownerEpoch2,
+      status: "active",
+      expiresAt: "2099-01-01T00:00:00.000Z",
+    });
+    const hooks2 = createApiProviderExecutionHooks(db, { gameId, ownerEpoch: ownerEpoch2 });
+    const coord2 = makeCoord(ownerEpoch2, 1901);
+    const ord2 = await hooks2.onAllocateAttemptOrdinal!(coord2);
+    const intent2 = {
+      coordinate: coord2,
+      context: { sourceHash, revision: 0, maxAttempts: 2 },
+      attemptOrdinal: ord2,
+      attemptId: randomUUID(),
+      preparedRequest,
+      startedAt: new Date(Date.now() - 3_000).toISOString(),
+    };
+    await hooks2.onReserve!(intent2);
+    await hooks2.onTerminal!({
+      ...intent2,
+      completedAt: new Date(Date.now() - 2_500).toISOString(),
+      latencyMs: 500,
+      outcome: { kind: "malformed_output", message: "too long", retryable: true },
+      disposition: "retry_scheduled",
+    });
+
+    // Attempt 3: length-repair turn IS allowed after the scheduled malformed_output retry.
+    const ord3 = await hooks2.onAllocateAttemptOrdinal!(coord2);
+    const intent3 = {
+      coordinate: coord2,
+      context: { sourceHash, revision: 0, maxAttempts: 2, maxLengthRepairAttempts: 1 },
+      attemptOrdinal: ord3,
+      attemptId: randomUUID(),
+      preparedRequest,
+      startedAt: new Date(Date.now() - 2_000).toISOString(),
+    };
+    await hooks2.onReserve!(intent3);
+    await hooks2.onTerminal!({
+      ...intent3,
+      completedAt: new Date(Date.now() - 1_500).toISOString(),
+      latencyMs: 500,
+      outcome: { kind: "malformed_output", message: "still too long", retryable: true },
+      disposition: "exhausted",
+    });
+
+    // Attempt 4: blocked because limit + maxLengthRepairAttempts (2 + 1) is exhausted.
+    const ord4 = await hooks2.onAllocateAttemptOrdinal!(coord2);
+    await expect(hooks2.onReserve!({
+      coordinate: coord2,
+      context: { sourceHash, revision: 0, maxAttempts: 2, maxLengthRepairAttempts: 1 },
+      attemptOrdinal: ord4,
+      attemptId: randomUUID(),
+      preparedRequest,
+      startedAt: new Date(Date.now() - 1_000).toISOString(),
+    })).rejects.toBeInstanceOf(ProviderJournalEntryExhaustedError);
+
+    // Case 2: If attempt 1 was retry_scheduled and attempt 2 exhausted without scheduling a repair,
+    // attempt 3 must NOT receive a spurious length-repair bonus beyond maxAttempts.
+    const coord3 = makeCoord(ownerEpoch2, 1902);
+    const a1 = await hooks2.onAllocateAttemptOrdinal!(coord3);
+    const i1 = {
+      coordinate: coord3,
+      context: { sourceHash, revision: 0, maxAttempts: 2 },
+      attemptOrdinal: a1,
+      attemptId: randomUUID(),
+      preparedRequest,
+      startedAt: new Date(Date.now() - 900).toISOString(),
+    };
+    await hooks2.onReserve!(i1);
+    await hooks2.onTerminal!({
+      ...i1,
+      completedAt: new Date(Date.now() - 800).toISOString(),
+      latencyMs: 100,
+      outcome: { kind: "malformed_output", message: "bad json", retryable: true },
+      disposition: "retry_scheduled",
+    });
+    const a2 = await hooks2.onAllocateAttemptOrdinal!(coord3);
+    const i2 = {
+      coordinate: coord3,
+      context: { sourceHash, revision: 0, maxAttempts: 2 },
+      attemptOrdinal: a2,
+      attemptId: randomUUID(),
+      preparedRequest,
+      startedAt: new Date(Date.now() - 700).toISOString(),
+    };
+    await hooks2.onReserve!(i2);
+    await hooks2.onTerminal!({
+      ...i2,
+      completedAt: new Date(Date.now() - 600).toISOString(),
+      latencyMs: 100,
+      outcome: { kind: "malformed_output", message: "bad json again", retryable: true },
+      disposition: "exhausted",
+    });
+    const a3 = await hooks2.onAllocateAttemptOrdinal!(coord3);
+    await expect(hooks2.onReserve!({
+      coordinate: coord3,
+      context: { sourceHash, revision: 0, maxAttempts: 2, maxLengthRepairAttempts: 1 },
+      attemptOrdinal: a3,
+      attemptId: randomUUID(),
+      preparedRequest,
+      startedAt: new Date(Date.now() - 500).toISOString(),
+    })).rejects.toBeInstanceOf(ProviderJournalEntryExhaustedError);
+  });
 });

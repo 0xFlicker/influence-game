@@ -142,99 +142,130 @@ async function seedInfluenceWithDiary(id = "overhaul-influence") {
   await appendGameEvents(db, { gameId, ownerEpoch, events });
   await insertRetrospectiveTranscriptFixture(db, events);
 
-  const [speech1, speech2, diaryPrompt, diaryReply, diaryClose] = await db.insert(schema.transcripts).values([
+  const [speech1, speech2, diaryQuestion, diaryAnswer, rawDiary] = await db.insert(schema.transcripts).values([
     { gameId, round: 1, phase: Phase.LOBBY, scope: "public", fromPlayerId: "atlas", speakerPlayerId: "atlas", text: "Public lobby opening.", thinking: "Atlas lobby thought.", timestamp: 1 },
     { gameId, round: 1, phase: Phase.LOBBY, scope: "public", fromPlayerId: "echo", speakerPlayerId: "echo", text: "Echo lobby reply.", thinking: "Echo lobby thought.", timestamp: 2 },
-    { gameId, round: 1, phase: Phase.DIARY_ROOM, scope: "diary", fromPlayerId: "House -> Atlas", speakerPlayerId: null, toPlayerIds: '["atlas"]', text: "Atlas, who do you trust?", thinking: null, timestamp: 3 },
-    { gameId, round: 1, phase: Phase.DIARY_ROOM, scope: "diary", fromPlayerId: "atlas", speakerPlayerId: "atlas", text: "Honestly, Mira is playing both sides.", thinking: "Keep this hidden from Echo.", timestamp: 4 },
-    { gameId, round: 1, phase: Phase.DIARY_ROOM, scope: "diary", fromPlayerId: "House", speakerPlayerId: null, toPlayerIds: null, text: "---", thinking: null, timestamp: 5 },
+    {
+      gameId,
+      round: 1,
+      phase: Phase.DIARY_ROOM,
+      scope: "system",
+      dialogueKind: "system_announcement",
+      fromPlayerId: null,
+      speakerPlayerId: null,
+      toPlayerIds: null,
+      text: "Atlas, who do you trust?",
+      thinking: null,
+      timestamp: 3,
+      safeContext: {
+        version: 1,
+        diaryHighlight: { highlightId: "diary:1:LOBBY:atlas:1", role: "question" as const, playerId: "atlas", precedingPhase: Phase.LOBBY, exchangeIndex: 1 },
+      },
+    },
+    {
+      gameId,
+      round: 1,
+      phase: Phase.DIARY_ROOM,
+      scope: "system",
+      dialogueKind: "system_announcement",
+      fromPlayerId: "atlas",
+      speakerPlayerId: "atlas",
+      toPlayerIds: null,
+      text: "Honestly, Mira is playing both sides.",
+      thinking: "Keep this hidden from Echo.",
+      timestamp: 4,
+      safeContext: {
+        version: 1,
+        diaryHighlight: { highlightId: "diary:1:LOBBY:atlas:1", role: "answer" as const, playerId: "atlas", precedingPhase: Phase.LOBBY, exchangeIndex: 1 },
+      },
+    },
+    { gameId, round: 1, phase: Phase.DIARY_ROOM, scope: "diary", fromPlayerId: "echo", speakerPlayerId: "echo", toPlayerIds: null, text: "Unaired private diary entry.", thinking: null, timestamp: 5 },
   ]).returning();
 
-  return { gameId, speech1: speech1!, speech2: speech2!, diaryPrompt: diaryPrompt!, diaryReply: diaryReply!, diaryClose: diaryClose! };
+  return { gameId, speech1: speech1!, speech2: speech2!, diaryQuestion: diaryQuestion!, diaryAnswer: diaryAnswer!, rawDiary: rawDiary! };
 }
 
-test("strict producer-only RBAC rejects sysop-only DB users on Studio, renders, and editorial tools", async () => {
+test("strict producer-only RBAC rejects sysop-only DB users on Studio, Diary curation, renders, and editorial tools", async () => {
   const { gameId } = await seedInfluenceWithDiary("rbac-influence");
   expect((await app.request(`/api/admin/production/games/${gameId}/source?audience=public&thinking=on`, { headers: { Authorization: `Bearer ${sysopToken}` } })).status).toBe(403);
+  expect((await app.request(`/api/admin/production/games/${gameId}/diary-highlights`, { headers: { Authorization: `Bearer ${sysopToken}` } })).status).toBe(403);
+  expect((await app.request(`/api/admin/production/games/${gameId}/diary-highlights/backfill`, { method: "POST", headers: { Authorization: `Bearer ${sysopToken}`, "Content-Type": "application/json" }, body: "{}" })).status).toBe(403);
   expect((await app.request(`/api/admin/production/games/${gameId}/annotations/bulk`, { method: "POST", headers: { Authorization: `Bearer ${sysopToken}`, "Content-Type": "application/json" }, body: "{}" })).status).toBe(403);
   expect((await app.request("/api/admin/renders/jobs", { headers: { Authorization: `Bearer ${sysopToken}` } })).status).toBe(403);
   expect((await productionEditorial(db, "overhaul-sysop", "read_production_moments", { gameIdOrSlug: gameId, audience: "public", thinking: true })).status).toBe("unavailable");
 
   expect((await app.request(`/api/admin/production/games/${gameId}/source?audience=public&thinking=on`, { headers: { Authorization: `Bearer ${producerToken}` } })).status).toBe(200);
+  expect((await app.request(`/api/admin/production/games/${gameId}/diary-highlights`, { headers: { Authorization: `Bearer ${producerToken}` } })).status).toBe(200);
   expect((await app.request("/api/admin/renders/jobs", { headers: { Authorization: `Bearer ${producerToken}` } })).status).toBe(200);
 });
 
-test("Influence v11 includes Diary Room + Chapters while v10 pinned hashes stay byte-identical, and audio/content resolve diary", async () => {
-  const { gameId, diaryPrompt, diaryReply, diaryClose } = await seedInfluenceWithDiary("diary-v11");
+test("Influence v12 adds Chapters on top of #531 Diary Room highlights while v11 pinned hashes stay byte-identical, and audio/content resolve curated diary beats", async () => {
+  const { gameId, diaryQuestion, diaryAnswer, rawDiary } = await seedInfluenceWithDiary("diary-v12");
 
-  const v11 = await buildInfluenceProductionSourceSnapshot(db, gameId);
-  expect(v11.snapshot.projectionVersion).toBe(11);
-  expect(v11.catalog.moments.every(m => m.chapter !== undefined)).toBe(true);
+  const v12 = await buildInfluenceProductionSourceSnapshot(db, gameId);
+  expect(v12.snapshot.projectionVersion).toBe(12);
+  expect(v12.catalog.moments.every(m => m.chapter !== undefined)).toBe(true);
 
-  const diaryMoments = v11.catalog.moments.filter(m => m.kind === "diary");
-  expect(diaryMoments).toHaveLength(2);
-  expect(diaryMoments.every(m => m.defaultIncluded === false)).toBe(true);
-
-  const promptMoment = diaryMoments.find(m => m.source.kind === "influence-transcript" && m.source.transcriptId === String(diaryPrompt.id))!;
-  const replyMoment = diaryMoments.find(m => m.source.kind === "influence-transcript" && m.source.transcriptId === String(diaryReply.id))!;
-  const replyThought = v11.catalog.moments.find(m => m.kind === "thinking" && m.source.kind === "influence-transcript" && m.source.transcriptId === String(diaryReply.id))!;
+  const promptMoment = v12.catalog.moments.find(m => m.source.kind === "influence-transcript" && m.source.transcriptId === String(diaryQuestion.id))!;
+  const replyMoment = v12.catalog.moments.find(m => m.source.kind === "influence-transcript" && m.source.transcriptId === String(diaryAnswer.id) && m.kind === "speech")!;
+  const replyThought = v12.catalog.moments.find(m => m.kind === "thinking" && m.source.kind === "influence-transcript" && m.source.transcriptId === String(diaryAnswer.id))!;
+  expect(promptMoment).toMatchObject({ kind: "scene", defaultIncluded: true });
   expect(promptMoment.actorId).toBeUndefined();
   expect(promptMoment.chapter).toMatchObject({ unit: "round", index: 1, phase: "DIARY_ROOM" });
-  expect(replyMoment.actorId).toBe("atlas");
-  expect(replyThought.defaultIncluded).toBe(false);
-  // Bare "House" separator is excluded
-  expect(v11.catalog.moments.some(m => m.source.kind === "influence-transcript" && m.source.transcriptId === String(diaryClose.id))).toBe(false);
+  expect(replyMoment).toMatchObject({ kind: "speech", actorId: "atlas", defaultIncluded: true });
+  expect(replyThought).toMatchObject({ kind: "thinking", actorId: "atlas", defaultIncluded: true });
+  // Raw unaired scope="diary" row is excluded
+  expect(v12.catalog.moments.some(m => m.source.kind === "influence-transcript" && m.source.transcriptId === String(rawDiary.id))).toBe(false);
 
-  // productionMomentContent resolves diary prompt, contestant diary reply, and diary thinking
-  expect(productionMomentContent(v11, promptMoment)).toEqual({ text: "Atlas, who do you trust?", actorName: null, speakerId: null });
-  expect(productionMomentContent(v11, replyMoment)).toEqual({ text: "Honestly, Mira is playing both sides.", actorName: "Atlas", speakerId: "atlas" });
-  expect(productionMomentContent(v11, replyThought)).toEqual({ text: "Keep this hidden from Echo.", actorName: "Atlas", speakerId: "atlas" });
+  // productionMomentContent resolves curated diary question, contestant diary answer, and diary thinking
+  expect(productionMomentContent(v12, promptMoment)).toEqual({ text: "Atlas, who do you trust?", actorName: null, speakerId: null });
+  expect(productionMomentContent(v12, replyMoment)).toEqual({ text: "Honestly, Mira is playing both sides.", actorName: "Atlas", speakerId: "atlas" });
+  expect(productionMomentContent(v12, replyThought)).toEqual({ text: "Keep this hidden from Echo.", actorName: "Atlas", speakerId: "atlas" });
 
-  // readAudioSource emits lines for diary prompt (House voice), contestant diary reply, and diary thinking
+  // readAudioSource emits lines for curated diary question (House voice), contestant diary answer, and diary thinking
   const audioSource = await readAudioSource(db, gameId);
   expect(audioSource.lines.find(l => l.momentId === promptMoment.id)).toMatchObject({ speakerId: null, context: "speech", text: "Atlas, who do you trust?" });
   expect(audioSource.lines.find(l => l.momentId === replyMoment.id)).toMatchObject({ speakerId: "atlas", context: "speech", text: "Honestly, Mira is playing both sides." });
   expect(audioSource.lines.find(l => l.momentId === replyThought.id)).toMatchObject({ speakerId: "atlas", context: "thinking", text: "Keep this hidden from Echo." });
 
-  // Historical v10 snapshot for the exact same DB state omits diary moments AND chapter metadata with byte-identical hash!
-  const v10Sources = buildInfluenceProductionSources({
+  // Historical v11 snapshot for the exact same DB state keeps #531 Diary Room highlights while omitting chapter metadata with byte-identical hash!
+  const v11Sources = buildInfluenceProductionSources({
     gameId,
-    gameKernel: v11.game.gameKernel,
-    transcripts: v11.messages,
-    frames: v11.frames,
-    thoughts: v11.acceptedThoughts,
+    gameKernel: v12.game.gameKernel,
+    transcripts: v12.messages,
+    frames: v12.frames,
+    thoughts: v12.acceptedThoughts,
     attachDecisionSpeech: true,
     attachTwoNamesSpeech: true,
     keepRepeatedWalkthroughs: false,
     includeChapters: false,
-    includeDiary: false,
   });
-  const v10Catalog = assembleProductionCatalog({
+  const v11Catalog = assembleProductionCatalog({
     gameId,
     gameKind: "influence",
     audience: "public",
-    sources: v10Sources,
+    sources: v11Sources,
   });
-  const { gameKind, audience, throughEventSequence, throughTurnSequence, transcriptPrefix, acceptedCutoff, publicationCutoff, mediaReferences } = v11.snapshot;
-  const acceptedBoundary = { gameId, gameKind, audience, projectionVersion: 10 as const, throughEventSequence, throughTurnSequence, transcriptPrefix, acceptedCutoff };
+  const { gameKind, audience, throughEventSequence, throughTurnSequence, transcriptPrefix, acceptedCutoff, publicationCutoff, mediaReferences } = v12.snapshot;
+  const acceptedBoundary = { gameId, gameKind, audience, projectionVersion: 11 as const, throughEventSequence, throughTurnSequence, transcriptPrefix, acceptedCutoff };
   const acceptedSourceHash = sha256StableJson({
     acceptedBoundary,
-    game: { ...v11.game, status: undefined },
-    messages: v11.messages,
-    frames: v11.frames,
-    acceptedThoughts: v11.acceptedThoughts,
-    catalog: v10Catalog,
+    game: { ...v12.game, status: undefined },
+    messages: v12.messages,
+    frames: v12.frames,
+    acceptedThoughts: v12.acceptedThoughts,
+    catalog: v11Catalog,
   });
   const { fullBodies: _fb, fullBodyHeads: _fh, ...mediaFacts } = mediaReferences;
-  const { fullBodies: _vfb, fullBodyHeads: _vfh, ...visualFacts } = v11.visual;
+  const { fullBodies: _vfb, fullBodyHeads: _vfh, ...visualFacts } = v12.visual;
   void _fb; void _fh; void _vfb; void _vfh;
   const boundary = { ...acceptedBoundary, acceptedSourceHash, publicationCutoff, mediaReferences };
-  const v10Snapshot = { ...boundary, sourceHash: sha256StableJson({ boundary: { ...boundary, mediaReferences: mediaFacts }, visual: visualFacts }) };
+  const v11Snapshot = { ...boundary, sourceHash: sha256StableJson({ boundary: { ...boundary, mediaReferences: mediaFacts }, visual: visualFacts }) };
 
-  const reopenedV10 = await buildInfluenceProductionSourceSnapshot(db, gameId, { snapshot: v10Snapshot });
-  expect(reopenedV10.snapshot).toEqual(v10Snapshot);
-  expect(reopenedV10.catalog.moments.some(m => m.kind === "diary")).toBe(false);
-  expect(reopenedV10.catalog.moments.every(m => m.chapter === undefined)).toBe(true);
+  const reopenedV11 = await buildInfluenceProductionSourceSnapshot(db, gameId, { snapshot: v11Snapshot });
+  expect(reopenedV11.snapshot).toEqual(v11Snapshot);
+  expect(reopenedV11.catalog.moments.map(m => m.id)).toEqual(v12.catalog.moments.map(m => m.id));
+  expect(reopenedV11.catalog.moments.every(m => m.chapter === undefined)).toBe(true);
 });
 
 test("bulk annotations endpoint patches multiple moments in one transaction, uses cached snapshot, and rolls back atomically on conflict", async () => {
@@ -492,14 +523,14 @@ test("Werewolf v2 chapters + v1 hash immutability, cached per-image media/charac
 }, 30_000);
 
 test("async durable render_prepare admits in preparing state via SQS, transitions via HouseJobWorker, handles cancel/fail/retry/preemption, and MCP accepts range & recipe extensions", async () => {
-  const { gameId, speech1, diaryReply } = await seedInfluenceWithDiary("async-render-prepare");
+  const { gameId, speech1, diaryAnswer } = await seedInfluenceWithDiary("async-render-prepare");
 
   const sourceRes = await app.request(`/api/admin/production/games/${gameId}/source?audience=public&thinking=on&limit=256`, {
     headers: { Authorization: `Bearer ${producerToken}` },
   });
   const sourcePage = await sourceRes.json() as Awaited<ReturnType<typeof readInfluenceProductionSource>>;
   const speechMoment = sourcePage.catalog.moments.find(m => m.source.kind === "influence-transcript" && m.source.transcriptId === String(speech1.id) && m.kind === "speech")!;
-  const diaryMoment = sourcePage.catalog.moments.find(m => m.source.kind === "influence-transcript" && m.source.transcriptId === String(diaryReply.id) && m.kind === "diary")!;
+  const diaryMoment = sourcePage.catalog.moments.find(m => m.source.kind === "influence-transcript" && m.source.transcriptId === String(diaryAnswer.id) && m.kind === "speech")!;
 
   // 1. MCP preview_production_cut accepts scopes, includeIds, excludeIds, excludeLabels
   const cutPreview = await productionEditorial(db, "overhaul-producer", "preview_production_cut", {

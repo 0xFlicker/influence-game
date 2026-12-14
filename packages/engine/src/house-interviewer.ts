@@ -3,6 +3,12 @@ import { reasoningOutputTokenFloor } from "./reasoning-output-budget";
 import { ContextSpans } from "./context-adaptation";
 import { ALLIANCE_INTRODUCTION_INSTRUCTIONS, allianceIntroductionArtifact,
   type AllianceIntroductionContext, type AllianceIntroductionResult } from "./alliance-introductions";
+import {
+  DIARY_HIGHLIGHT_SELECTION_INSTRUCTIONS,
+  diaryHighlightsArtifact,
+  type DiaryHighlightSelectionContext,
+  type DiaryHighlightSelectionResult,
+} from "./diary-highlights";
 /**
  * Influence Game - House Interviewer
  *
@@ -258,6 +264,8 @@ export interface IHouseInterviewer {
   planAllianceHuddles(context: HouseAllianceHuddleScheduleContext): Promise<HouseAllianceHuddleScheduleResult>;
   /** Viewer-only teasers authored after the social window, before its next decision. */
   generateAllianceIntroductions(context: AllianceIntroductionContext): Promise<AllianceIntroductionResult | null>;
+  /** Discerning showrunner selection of 0–2 Diary Room Q&A exchanges to air to viewers. */
+  selectDiaryHighlights?(context: DiaryHighlightSelectionContext): Promise<DiaryHighlightSelectionResult | null>;
   /** Author viewer copy and optionally replace the private House notebook. */
   generateHouseSummary(context: HouseNarrativeTurnContext): Promise<HouseSummaryAttemptResult>;
   /** Generate richer House-authored producer copy without feeding it back into game state. */
@@ -1648,6 +1656,74 @@ Respond with JSON only.`;
     }
   }
 
+  async selectDiaryHighlights(
+    context: DiaryHighlightSelectionContext,
+  ): Promise<DiaryHighlightSelectionResult | null> {
+    if (context.maxSelections <= 0 || context.candidates.length === 0) {
+      return { selected: [] };
+    }
+    this.contextSpans.clear();
+    const artifact = diaryHighlightsArtifact(
+      context.candidates.map((candidate) => candidate.exchangeId),
+      context.maxSelections,
+    );
+    const messages: Array<{ role: "system" | "user"; content: string }> = [
+      { role: "system", content: withInfluenceGamePromptContext(DIARY_HIGHLIGHT_SELECTION_INSTRUCTIONS) },
+      {
+        role: "user",
+        content: JSON.stringify({
+          round: context.round,
+          precedingPhase: context.precedingPhase,
+          alivePlayerCount: context.alivePlayerCount,
+          maxSelections: context.maxSelections,
+          players: context.players,
+          candidates: context.candidates.map((candidate) => ({
+            exchangeId: candidate.exchangeId,
+            playerId: candidate.playerId,
+            playerName: candidate.playerName,
+            isJuror: candidate.isJuror,
+            exchangeIndex: candidate.exchangeIndex,
+            question: this.contextSpans.add(candidate.question),
+            answer: this.contextSpans.add(candidate.answer),
+            ...(candidate.thinking ? { thinking: this.contextSpans.add(candidate.thinking) } : {}),
+          })),
+          priorSelectedHighlights: this.contextSpans.json(context.priorSelectedHighlights),
+        }),
+      },
+    ];
+    try {
+      const { value, response } = await this.callHouseJsonSchema({
+        action: "house-diary-highlights",
+        artifactAction: artifact.action,
+        source: "House/diary-highlights",
+        round: context.round,
+        phase: Phase.DIARY_ROOM,
+        messages,
+        schemaName: artifact.name,
+        schema: artifact.schema,
+        decoder: {
+          decodeProvider: (raw) => artifact.decodeProviderPayload(raw),
+          decodeAccepted: (raw) => artifact.decodeAcceptedValue(raw),
+        },
+        maxTokens: 1600,
+        temperature: 0.4,
+      });
+      if (response) {
+        await this.emitPrivateDecisionTrace({
+          context: this.privateTraceContext("house-diary-highlights", context.round, Phase.DIARY_ROOM),
+          messages,
+          response,
+          output: value,
+        });
+      }
+      return value;
+    } catch (error) {
+      // Editorial curation is optional. Provider evidence and retries have already been retained.
+      if (!(error instanceof ProviderUnavailableError)) throw error;
+      return null;
+    }
+  }
+
   async generateHouseSummary(context: HouseNarrativeTurnContext): Promise<HouseSummaryAttemptResult> {
     this.contextSpans.clear();
     const narration = context.narrationContext;
@@ -2116,6 +2192,23 @@ export class TemplateHouseInterviewer implements IHouseInterviewer {
   async generateAllianceIntroductions(context: AllianceIntroductionContext): Promise<AllianceIntroductionResult> {
     return { introductions: context.meetings.map(meeting => ({ sessionId: meeting.sessionId,
       text: `${meeting.allianceName} comes together with a decision ahead and promises to weigh.` })) };
+  }
+
+  async selectDiaryHighlights(
+    context: DiaryHighlightSelectionContext,
+  ): Promise<DiaryHighlightSelectionResult> {
+    if (context.maxSelections <= 0 || context.candidates.length === 0) {
+      return { selected: [] };
+    }
+    const pick = context.candidates[0]!;
+    return {
+      selected: [
+        {
+          exchangeId: pick.exchangeId,
+          reason: `Template House selected ${pick.playerName}'s diary confessional.`,
+        },
+      ],
+    };
   }
 
   async generateHouseSummary(context: HouseNarrativeTurnContext): Promise<HouseSummaryAttemptResult> {

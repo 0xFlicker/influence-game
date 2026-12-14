@@ -1,6 +1,5 @@
 "use client";
 import {
-  DIARY_LABELS,
   PRODUCTION_LABELS,
   SPEECH_LABELS,
   THINKING_LABELS,
@@ -83,11 +82,13 @@ export function StudioCutRules({
   onChange,
   kinds,
   availableScopes,
+  onOpenDiaryCuration,
 }: {
   recipe: ProductionRecipe;
   onChange: (next: ProductionRecipe) => void;
   kinds: readonly ProductionMomentKind[];
   availableScopes?: readonly { scope: ProductionChapterScope; label: string }[];
+  onOpenDiaryCuration?: () => void;
 }) {
   function policy(kind: ProductionMomentKind, next: ProductionKindPolicy | undefined) {
     const policies = { ...recipe.policies };
@@ -96,10 +97,7 @@ export function StudioCutRules({
     onChange(sanitizeRecipe({ ...recipe, policies }));
   }
 
-  const hasDiary = kinds.includes("diary") || Boolean(recipe.policies.diary);
-  const editorialKinds: readonly ("thinking" | "speech" | "diary")[] = hasDiary
-    ? (["thinking", "speech", "diary"] as const)
-    : (["thinking", "speech"] as const);
+  const editorialKinds: readonly ("thinking" | "speech")[] = ["thinking", "speech"] as const;
 
   return (
     <div className={styles.cutRulesStack}>
@@ -144,13 +142,12 @@ export function StudioCutRules({
         )}
       </fieldset>
 
-      {/* Editorial kind policies (Thinking, Speech, Diary) */}
+      {/* Editorial kind policies (Thinking, Speech) */}
       {editorialKinds.map((kind) => {
         const current = recipe.policies[kind];
-        const mode = current?.mode ?? (kind === "diary" ? "none" : recipe.base === "full" ? "all" : "none");
-        const title = kind === "thinking" ? "Thinking" : kind === "speech" ? "Speech" : "Diary Room";
-        const kindLabels =
-          kind === "thinking" ? THINKING_LABELS : kind === "speech" ? SPEECH_LABELS : DIARY_LABELS;
+        const mode = current?.mode ?? (recipe.base === "full" ? "all" : "none");
+        const title = kind === "thinking" ? "Thinking" : "Speech";
+        const kindLabels = kind === "thinking" ? THINKING_LABELS : SPEECH_LABELS;
         return (
           <fieldset key={kind} className={styles.ruleGroup}>
             <legend>{title}</legend>
@@ -293,11 +290,25 @@ export function StudioCutRules({
         </div>
       </fieldset>
 
+      {onOpenDiaryCuration && (
+        <fieldset className={styles.ruleGroup}>
+          <legend>Diary Room highlights</legend>
+          <p className={styles.ruleHint}>
+            Published Diary Room Q&amp;A beats follow speech, scene, and chapter rules. Curate which exchanges are live in the Diary Room panel.
+          </p>
+          <div className={styles.actions}>
+            <button type="button" onClick={onOpenDiaryCuration}>
+              Open Diary Room curation
+            </button>
+          </div>
+        </fieldset>
+      )}
+
       <details className={styles.metadata}>
         <summary>Other game moments</summary>
         <div className={styles.settingsGrid}>
           {kinds
-            .filter((kind) => !["thinking", "speech", "diary", "opening", "result"].includes(kind))
+            .filter((kind) => !["thinking", "speech", "opening", "result"].includes(kind))
             .map((kind) => (
               <StudioSelect
                 key={kind}

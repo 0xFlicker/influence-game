@@ -293,3 +293,78 @@ test("new alliance narration at an already-ready event head waits for its own au
   expect(after).toHaveLength(prior.length + 1);
   for (const clip of prior) expect(after.find(row => row.id === clip.id)?.activeVersionId).toBe(clip.activeVersionId);
 }, 30_000);
+
+test("previewAudioTrack reports per-clip status counts across queued, partial-failure, interrupted, and ready tracks", async () => {
+  const { previewAudioTrack, retryAudioTrack } = await import("../services/audio-tracks.js");
+  const track = await fixture();
+
+  const initialPreview = await previewAudioTrack(db, track.gameId);
+  const totalClips = initialPreview.source.lines.length;
+  expect(totalClips).toBeGreaterThanOrEqual(2);
+  expect(initialPreview.existing).toHaveLength(1);
+  expect(initialPreview.existing[0]).toMatchObject({
+    id: track.id,
+    status: "queued",
+    clipCounts: {
+      total: totalClips,
+      ready: 0,
+      pending: totalClips,
+      generating: 0,
+      failed: 0,
+    },
+  });
+
+  // Complete first clip and fail second clip -> ready: 1, failed: 1
+  let callIndex = 0;
+  await runAudioTrack(db, async (recipe) => {
+    callIndex++;
+    if (callIndex === 1) return success(recipe);
+    throw new AudioProviderFailure("fixture failure", false, {});
+  }, undefined, track.id);
+
+  const failedPreview = await previewAudioTrack(db, track.gameId);
+  expect(failedPreview.existing[0]).toMatchObject({
+    id: track.id,
+    status: "failed",
+    clipCounts: {
+      total: totalClips,
+      ready: 1,
+      failed: 1,
+      generating: 0,
+      pending: totalClips - 2,
+    },
+  });
+
+  // Simulate an interrupted mid-clip worker crash (clip left in generating without activeVersionId)
+  const clipRows = await db.select().from(schema.gameAudioClips).where(eq(schema.gameAudioClips.trackId, track.id));
+  const missingClip = clipRows.find((clip) => clip.activeVersionId === null)!;
+  await db.update(schema.gameAudioClips).set({ status: "generating" }).where(eq(schema.gameAudioClips.id, missingClip.id));
+
+  const interruptedPreview = await previewAudioTrack(db, track.gameId);
+  expect(interruptedPreview.existing[0]).toMatchObject({
+    id: track.id,
+    status: "failed",
+    clipCounts: {
+      total: totalClips,
+      ready: 1,
+      failed: 0,
+      generating: 1,
+      pending: totalClips - 2,
+    },
+  });
+
+  await retryAudioTrack(db, track.gameId, track.id);
+  await runAudioTrack(db, success, undefined, track.id);
+  const readyPreview = await previewAudioTrack(db, track.gameId);
+  expect(readyPreview.existing[0]).toMatchObject({
+    id: track.id,
+    status: "ready",
+    clipCounts: {
+      total: totalClips,
+      ready: totalClips,
+      pending: 0,
+      generating: 0,
+      failed: 0,
+    },
+  });
+});
