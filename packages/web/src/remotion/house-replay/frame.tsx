@@ -380,6 +380,7 @@ export function ReplayFrame({
               layout="none"
             >
               <Audio
+                key={preview ? audioSrc : undefined}
                 src={audioSrc}
                 startFrom={placement.sourceOffsetFrames}
                 volume={

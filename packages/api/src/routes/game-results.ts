@@ -14,6 +14,13 @@ import { getPermissionsForUser } from "../db/rbac.js";
 import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
 import { assertCutRecoveryInput, backfillHouseCuts, readCutDiagnostics, recoverHouseCuts } from "../services/house-cut-recovery.js";
 import {
+  CreditAccountPausedError,
+  CreditMeteringInputError,
+  extractStudioSessionId,
+  InsufficientCreditsError,
+  STUDIO_SESSION_ID_HEADER,
+} from "../services/credit-metering.js";
+import {
   buildAndWriteCompletedGameViewProjection,
   isCacheableCompletedGameResults,
   isCacheableCompletedPostgameMediaStatus,
@@ -72,7 +79,8 @@ export function createGameResultsRoutes(db: DrizzleDB, options: GameResultsRoute
       if (!roles.includes("producer")) return c.json({ error: "Producer role required" }, 403);
       let input: unknown;
       try { input = await c.req.json(); } catch { throw new HouseInspectionError("invalid_input", "A JSON backfill body is required"); }
-      const result = await backfillHouseCuts(db, c.req.param("id"), input, c.get("user").id);
+      const studioSessionId = extractStudioSessionId(c.req.header(STUDIO_SESSION_ID_HEADER));
+      const result = await backfillHouseCuts(db, c.req.param("id"), input, c.get("user").id, { studioSessionId });
       await refreshPublicProjectionsBestEffort(db, {
         kind: "game_changed",
         gameId: c.req.param("id"),
@@ -80,6 +88,9 @@ export function createGameResultsRoutes(db: DrizzleDB, options: GameResultsRoute
       });
       return c.json(result);
     } catch (error) {
+      if (error instanceof InsufficientCreditsError) return c.json({ error: error.message, availableMillicredits: error.availableMillicredits, requiredMillicredits: error.requiredMillicredits }, 402);
+      if (error instanceof CreditAccountPausedError) return c.json({ error: error.message }, 403);
+      if (error instanceof CreditMeteringInputError) return c.json({ error: error.message }, 400);
       if (error instanceof HouseInspectionError) return c.json({ error: error.message }, error.code === "not_accessible" ? 403 : error.code === "invalid_input" ? 400 : 409);
       throw error;
     }
@@ -104,7 +115,8 @@ export function createGameResultsRoutes(db: DrizzleDB, options: GameResultsRoute
       let input: unknown;
       try { input = await c.req.json(); } catch { throw new HouseInspectionError("invalid_input", "A JSON recovery body is required"); }
       assertCutRecoveryInput(input);
-      const result = await recoverHouseCuts(db, c.req.param("id"), input, c.get("user").id);
+      const studioSessionId = extractStudioSessionId(c.req.header(STUDIO_SESSION_ID_HEADER));
+      const result = await recoverHouseCuts(db, c.req.param("id"), input, c.get("user").id, { studioSessionId });
       await refreshPublicProjectionsBestEffort(db, {
         kind: "game_changed",
         gameId: c.req.param("id"),
@@ -112,6 +124,9 @@ export function createGameResultsRoutes(db: DrizzleDB, options: GameResultsRoute
       });
       return c.json(result);
     } catch (error) {
+      if (error instanceof InsufficientCreditsError) return c.json({ error: error.message, availableMillicredits: error.availableMillicredits, requiredMillicredits: error.requiredMillicredits }, 402);
+      if (error instanceof CreditAccountPausedError) return c.json({ error: error.message }, 403);
+      if (error instanceof CreditMeteringInputError) return c.json({ error: error.message }, 400);
       if (error instanceof HouseInspectionError) return c.json({ error: error.message }, error.code === "not_accessible" ? 403 : error.code === "invalid_input" ? 400 : 409);
       throw error;
     }

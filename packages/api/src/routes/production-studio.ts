@@ -10,7 +10,18 @@ import {completeProductionSource as completeSource, ProductionEditorialInputErro
 import {resumeLiveAudio,LiveAudioBlocked} from "../services/audio-live.js";
 import {readAudioPublication, readPublishedAudioBytes} from "../services/audio-publication.js";
 import {audioBytesResponse} from "./audio.js";
-import { previewAudioTrack, queueAudioBackfill, retryAudioTrack, AudioTrackConflict } from "../services/audio-tracks.js";
+import { previewAudioTrack, queueAudioBackfill, queueSparseAudioGenerate, retryAudioTrack, AudioTrackConflict } from "../services/audio-tracks.js";
+import {
+  activateAudioClipTake,
+  enqueueAudioClipRetake,
+  readAudioClipTakes,
+} from "../services/audio-clip-retake.js";
+import {
+  enqueueBatchVisuals,
+  enqueueStudioMedia,
+  planStudioMedia,
+  StudioMediaPlanConflictError,
+} from "../services/production-media-planner.js";
 import { isGeminiAudioDeliveryMode, type GeminiAudioDeliveryMode } from "../services/audio-provider.js";
 import {Hono} from "hono";
 import {createMiddleware} from "hono/factory";
@@ -18,10 +29,29 @@ import {ordinaryGameFilter} from "../services/game-visibility";
 import {and,eq,or} from "drizzle-orm";
 import {resolveProductionMomentIds,type ProductionCatalog} from "@influence/engine/production-moments";
 import {decodeProductionExport} from "@influence/engine/production-moments/export";
-import {decodeBulkMomentAnnotationRequest,type BulkMomentAnnotationRequest,type MomentAnnotationRecord} from "@influence/engine/production-studio-contracts";
+import {
+  decodeAudioClipActivateRequest,
+  decodeAudioClipRetakeRequest,
+  decodeBatchVisualEnqueueRequest,
+  decodeBulkMomentAnnotationRequest,
+  decodeSparseAudioGenerateRequest,
+  decodeStudioMediaEnqueueRequest,
+  decodeStudioMediaPlanRequest,
+  type BulkMomentAnnotationRequest,
+  type MomentAnnotationRecord,
+} from "@influence/engine/production-studio-contracts";
+import {isValidStudioSessionId} from "@influence/engine/credit-metering";
 import {schema,type DrizzleDB} from "../db/index.js";
 import {getPermissionsForUser} from "../db/rbac.js";
 import {requireAuth,type AuthEnv} from "../middleware/auth.js";
+import {
+  CreditAccountPausedError,
+  CreditMeteringInputError,
+  extractStudioSessionId,
+  InsufficientCreditsError,
+  readStudioSessionSpend,
+  STUDIO_SESSION_ID_HEADER,
+} from "../services/credit-metering.js";
 import {AnnotationConflict,BulkAnnotationConflict,BulkAnnotationRaceError,bulkPatchMomentAnnotations,decodeAnnotationReplacement,readMomentAnnotations,replaceMomentAnnotation} from "../services/production-annotations.js";
 import {decodeInfluenceProductionSnapshot,invalidateInfluenceProductionSnapshotCache,readInfluenceProductionSource,InfluenceProductionSourceError} from "../services/influence-production-source.js";
 import {decodeWerewolfProductionSnapshot,readWerewolfProductionSource,readWerewolfProductionMedia,readWerewolfProductionCharacter} from "../services/werewolf-production-source.js";
@@ -90,19 +120,36 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
   app.onError((error,c) => {
     if(error instanceof RenderJobError)return c.json({error:error.message},error.status);
     if(error instanceof HouseInspectionError)return c.json({error:error.message},error.code==='not_accessible'?404:400);
-    if (error instanceof AudioTrackConflict || error instanceof LiveAudioBlocked) return c.json({error:error.message},409);
+    if (error instanceof AudioTrackConflict || error instanceof LiveAudioBlocked || error instanceof StudioMediaPlanConflictError) return c.json({error:error.message},409);
     if (error instanceof BulkAnnotationConflict) return c.json(error.response,409);
     if (error instanceof DiaryHighlightRevisionConflict) return c.json({error:error.message,code:error.code,current:error.current},409);
     if (error instanceof DiaryHighlightCurationError) return c.json({error:error.message,code:error.code},error.status);
     if (error instanceof AnnotationConflict) return c.json({error:error.message,current:error.current},409);
+    if (error instanceof InsufficientCreditsError) return c.json({error:error.message,availableMillicredits:error.availableMillicredits,requiredMillicredits:error.requiredMillicredits},402);
+    if (error instanceof CreditAccountPausedError) return c.json({error:error.message},403);
+    if (error instanceof CreditMeteringInputError) return c.json({error:error.message},400);
     if (error instanceof WerewolfGameError) return c.json({error:error.message},error.status);
     if (error instanceof ReplayVisualError) return c.json({error:error.message,code:error.code},error.status);
     if (error instanceof ProductionEditorialInputError || error instanceof ProductionTasksInputError || error instanceof StudioInputError || error instanceof InfluenceProductionSourceError) return c.json({error:error.message},400);
     console.error("[production-studio]",error);
     return c.json({error:"Production request failed. Refresh to check saved state."},500);
   });
+  app.get("/api/admin/production/session-spend", async c => {
+    fields(c.req.query(), ["sessionId"]);
+    const rawSessionId = c.req.query("sessionId") ?? c.req.header(STUDIO_SESSION_ID_HEADER);
+    if (!isValidStudioSessionId(rawSessionId)) {
+      throw new CreditMeteringInputError("Valid sessionId UUID is required");
+    }
+    return c.json(await readStudioSessionSpend(db, c.get("user").id, rawSessionId));
+  });
   app.get("/api/admin/production/tasks", async c => {
-    return c.json(await readProductionTasks(db, parseProductionTasksQuery(c.req.query())));
+    const studioSessionId = extractStudioSessionId(c.req.header(STUDIO_SESSION_ID_HEADER));
+    const query = parseProductionTasksQuery(c.req.query());
+    const [tasksResponse, sessionSpend] = await Promise.all([
+      readProductionTasks(db, query),
+      studioSessionId ? readStudioSessionSpend(db, c.get("user").id, studioSessionId) : Promise.resolve(undefined),
+    ]);
+    return c.json(sessionSpend ? { ...tasksResponse, sessionSpend } : tasksResponse);
   });
   // This Studio API reads Influence and Werewolf sources.
   app.use(`${root}/*`, async (c, next) => {
@@ -114,6 +161,82 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
     const body=object(await c.req.json());fields(body,["audience","thinking","snapshot","recipe","music","volume"]);
     const result=await productionEditorial(db,c.get("user").id,"preview_production_cut",{...body,gameIdOrSlug:c.req.param("id"),limit:1});
     return c.json(result,result.status === "ok" ? 200:400);
+  });
+  app.post(`${root}/media/plan`, async c => {
+    let rawBody: unknown;
+    try { rawBody = await c.req.json(); } catch { throw new StudioInputError("Invalid media plan JSON"); }
+    let request;
+    try { request = decodeStudioMediaPlanRequest(rawBody); }
+    catch (error) { throw new StudioInputError(error instanceof Error ? error.message : "Invalid media plan request"); }
+    return c.json(await planStudioMedia(db, c.req.param("id"), request));
+  });
+  app.post(`${root}/media/enqueue`, async c => {
+    const studioSessionId = extractStudioSessionId(c.req.header(STUDIO_SESSION_ID_HEADER));
+    let rawBody: unknown;
+    try { rawBody = await c.req.json(); } catch { throw new StudioInputError("Invalid media enqueue JSON"); }
+    let request;
+    try { request = decodeStudioMediaEnqueueRequest(rawBody); }
+    catch (error) { throw new StudioInputError(error instanceof Error ? error.message : "Invalid media enqueue request"); }
+    c.env?.allowAudioPreparation?.();
+    return c.json(await enqueueStudioMedia(db, c.req.param("id"), c.get("user").id, request, { studioSessionId }), 202);
+  });
+  app.post(`${root}/visual/batch`, async c => {
+    const studioSessionId = extractStudioSessionId(c.req.header(STUDIO_SESSION_ID_HEADER));
+    let rawBody: unknown;
+    try { rawBody = await c.req.json(); } catch { throw new StudioInputError("Invalid batch visual JSON"); }
+    let request;
+    try { request = decodeBatchVisualEnqueueRequest(rawBody); }
+    catch (error) { throw new StudioInputError(error instanceof Error ? error.message : "Invalid batch visual request"); }
+    return c.json(await enqueueBatchVisuals(db, c.req.param("id"), c.get("user").id, request, { studioSessionId }), 202);
+  });
+  app.post(`${root}/audio/generate`, async c => {
+    const studioSessionId = extractStudioSessionId(c.req.header(STUDIO_SESSION_ID_HEADER));
+    let rawBody: unknown;
+    try { rawBody = await c.req.json(); } catch { throw new StudioInputError("Invalid audio generate JSON"); }
+    let request;
+    try { request = decodeSparseAudioGenerateRequest(rawBody); }
+    catch (error) { throw new StudioInputError(error instanceof Error ? error.message : "Invalid audio generate request"); }
+    const game = await kind(db, c.req.param("id"));
+    c.env?.allowAudioPreparation?.();
+    const generated = await queueSparseAudioGenerate(db, game.id, c.get("user").id, {
+      requestId: request.requestId,
+      coverage: request.coverage,
+      momentIds: request.momentIds,
+      geminiDeliveryMode: request.geminiDeliveryMode,
+      studioSessionId,
+    });
+    if (studioSessionId) {
+      const sessionSpend = await readStudioSessionSpend(db, c.get("user").id, studioSessionId);
+      return c.json({ ...generated, sessionSpend }, 202);
+    }
+    return c.json(generated, 202);
+  });
+  app.get(`${root}/audio/clips/:momentId/takes`, async c => {
+    return c.json(await readAudioClipTakes(db, c.req.param("id"), c.req.param("momentId")));
+  });
+  app.post(`${root}/audio/clips/retake`, async c => {
+    const studioSessionId = extractStudioSessionId(c.req.header(STUDIO_SESSION_ID_HEADER));
+    let rawBody: unknown;
+    try { rawBody = await c.req.json(); } catch { throw new StudioInputError("Invalid audio retake JSON"); }
+    let request;
+    try { request = decodeAudioClipRetakeRequest(rawBody); }
+    catch (error) { throw new StudioInputError(error instanceof Error ? error.message : "Invalid audio retake request"); }
+    c.env?.allowAudioPreparation?.();
+    return c.json(await enqueueAudioClipRetake(db, c.req.param("id"), c.get("user").id, request, { studioSessionId }), 202);
+  });
+  app.post(`${root}/audio/clips/:momentId/activate`, async c => {
+    const studioSessionId = extractStudioSessionId(c.req.header(STUDIO_SESSION_ID_HEADER));
+    let rawBody: unknown;
+    try { rawBody = await c.req.json(); } catch { throw new StudioInputError("Invalid audio activate JSON"); }
+    let request;
+    try { request = decodeAudioClipActivateRequest(rawBody); }
+    catch (error) { throw new StudioInputError(error instanceof Error ? error.message : "Invalid audio activate request"); }
+    return c.json(
+      await activateAudioClipTake(db, c.req.param("id"), c.req.param("momentId"), request, {
+        operatorId: c.get("user").id,
+        studioSessionId,
+      }),
+    );
   });
   app.get(`${root}/audio/manifest`, async c => {
     const access=options({audience:c.req.query("audience"),thinking:c.req.query("thinking")==="on"});
@@ -144,6 +267,7 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
       estimatesByMode:preview.estimatesByMode, tracks:preview.existing,resumeOwnerEpoch:preview.resumeOwnerEpoch});
   });
   app.post(`${root}/audio`, async c => {
+    const studioSessionId = extractStudioSessionId(c.req.header(STUDIO_SESSION_ID_HEADER));
     const body = object(await c.req.json()); fields(body,["previewHash","geminiDeliveryMode"]);
     if (typeof body.previewHash !== "string") throw new StudioInputError("Review the audio preview before generating");
     let geminiDeliveryMode: GeminiAudioDeliveryMode | undefined;
@@ -153,7 +277,7 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
     }
     const game = await kind(db,c.req.param("id"));
     c.env?.allowAudioPreparation?.();
-    return c.json({trackId:await queueAudioBackfill(db,game.id,c.get("user").id,body.previewHash,{geminiDeliveryMode})},202);
+    return c.json({trackId:await queueAudioBackfill(db,game.id,c.get("user").id,body.previewHash,{geminiDeliveryMode,studioSessionId})},202);
   });
   app.post(`${root}/audio/resume`,async c => {
     const body=object(await c.req.json());fields(body,["ownerEpoch"]);
@@ -305,10 +429,16 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
     return c.json({valid:true,hash:descriptor.hash,momentIds:descriptor.momentIds});
   });
   app.post(`${root}/render-orders`,async c=> {
+    const studioSessionId = extractStudioSessionId(c.req.header(STUDIO_SESSION_ID_HEADER));
     const body=object(await c.req.json());fields(body,["descriptor","requestKey","files"]);
     if(typeof body.requestKey!=="string"||body.files!==undefined&&!Array.isArray(body.files))throw new StudioInputError("Invalid render order");
-    return c.json(await orderProductionRender(db,c.get("user").id,c.req.param("id"),{descriptor:body.descriptor,requestKey:body.requestKey,
-      files:((body.files??[]) as unknown[]).map(renderFile)},config),202);
+    const view = await orderProductionRender(db,c.get("user").id,c.req.param("id"),{descriptor:body.descriptor,requestKey:body.requestKey,
+      files:((body.files??[]) as unknown[]).map(renderFile)},{...config,studioSessionId});
+    if (studioSessionId) {
+      const sessionSpend = await readStudioSessionSpend(db, c.get("user").id, studioSessionId);
+      return c.json({ ...view, sessionSpend }, 202);
+    }
+    return c.json(view,202);
   });
   app.post(`${root}/renders`,async c=> {
     const execution=config.execution??renderExecutionConfig();

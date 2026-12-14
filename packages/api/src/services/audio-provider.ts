@@ -1,7 +1,10 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { compileGeminiAudioDelivery } from "@influence/engine/audio-delivery";
+import {
+  buildGeminiInteractionsSpeechPart,
+  compileGeminiAudioDelivery,
+} from "@influence/engine/audio-delivery";
 import { GOOGLE_TTS_MODEL, type VoiceAssignment, type VoiceProvider } from "@influence/engine/voice-catalog";
 import type { AudioClipRecipe, AudioSourceLine } from "./audio-source.js";
 
@@ -317,12 +320,11 @@ export const generateGeminiAudio: AudioProvider = async (recipe, signal, options
   const fetchImpl = options?.fetchImpl ?? fetch;
   const serviceTier: GeminiAudioServiceTier = options?.geminiServiceTier ?? "flex";
   const model = recipe.voice.model ?? GOOGLE_TTS_MODEL;
-  const compiled = compileGeminiAudioDelivery(recipe.synthesisText, recipe.context);
-  const contentPart: Record<string, unknown> = {
-    type: "text",
-    text: compiled.text,
-    ...(compiled.style ? { annotations: [{ type: "speech_metadata", style: compiled.style }] } : {}),
-  };
+  const compiledSource = recipe.direction?.vocalCuesText
+    ? (recipe.formalSpeechText ?? recipe.text)
+    : recipe.synthesisText;
+  const compiled = compileGeminiAudioDelivery(compiledSource, recipe.context, recipe.direction);
+  const contentPart = buildGeminiInteractionsSpeechPart(compiled);
   const request: Record<string, unknown> = {
     model,
     ...(serviceTier === "flex" ? { service_tier: "flex" } : {}),

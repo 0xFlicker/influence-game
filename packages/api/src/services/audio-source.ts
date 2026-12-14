@@ -3,7 +3,13 @@ import {productionMomentContent} from "./production-moment-content.js";
 import { providerAcceptedDecisionId } from "@influence/engine";
 import {werewolfHouseSpeech, werewolfNightHouseSpeech} from "@influence/engine/werewolf/house-speech";
 import { and, eq, isNotNull, lte, or, sql } from "drizzle-orm";
-import { compileAudioDelivery, type AudioDeliveryContext } from "@influence/engine/audio-delivery";
+import {
+  buildAudioClipRecipe,
+  compileAudioDelivery,
+  type AudioClipDirection,
+  type AudioDeliveryContext,
+  type NormalizedAudioClipDirection,
+} from "@influence/engine/audio-delivery";
 import type { VoiceAssignment } from "@influence/engine/voice-catalog";
 import type { ProductionAudience } from "@influence/engine/production-moments";
 import { schema, type DrizzleDB } from "../db/index.js";
@@ -39,9 +45,14 @@ export interface AudioClipRecipe extends AudioSourceLine {
   codec: "mp3";
   sampleRate: 44100;
   bitRate: 192000;
+  direction?: NormalizedAudioClipDirection;
 }
-export function audioRecipe(line: AudioSourceLine, voice: VoiceAssignment): AudioClipRecipe {
-  return { ...line, version: 1, voice, codec: "mp3", sampleRate: 44100, bitRate: 192000 };
+export function audioRecipe(
+  line: AudioSourceLine,
+  voice: VoiceAssignment,
+  direction?: AudioClipDirection,
+): AudioClipRecipe {
+  return buildAudioClipRecipe(line, voice, direction);
 }
 export function audioSourceHash(line: AudioSourceLine) {
   return sha256StableJson({ momentId: line.momentId, text: line.text, speakerId: line.speakerId });

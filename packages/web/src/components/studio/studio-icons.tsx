@@ -490,3 +490,51 @@ export function StageFocusIcon(props: StudioIconProps) {
     </Icon>
   );
 }
+
+export function SparklesIcon(props: StudioIconProps) {
+  return (
+    <Icon {...props}>
+      <path d="m10 3.2 1.5 4.3 4.3 1.5-4.3 1.5L10 14.8l-1.5-4.3L4.2 9l4.3-1.5L10 3.2Z" />
+      <path d="M15.4 13.6v2.6" />
+      <path d="M14.1 14.9h2.6" />
+    </Icon>
+  );
+}
+
+export function StopIcon(props: StudioIconProps) {
+  return (
+    <Icon {...props}>
+      <rect x="5.2" y="5.2" width="9.6" height="9.6" rx="1.4" fill="currentColor" stroke="none" />
+    </Icon>
+  );
+}
+
+export function LockIcon(props: StudioIconProps) {
+  return (
+    <Icon {...props}>
+      <rect x="4.8" y="9" width="10.4" height="7" rx="1.5" />
+      <path d="M7.2 9V6.8a2.8 2.8 0 0 1 5.6 0V9" />
+    </Icon>
+  );
+}
+
+export function MicIcon(props: StudioIconProps) {
+  return (
+    <Icon {...props}>
+      <rect x="7.4" y="3.5" width="5.2" height="8" rx="2.6" />
+      <path d="M5 9.8a5 5 0 0 0 10 0" />
+      <path d="M10 14.8v2.2" />
+      <path d="M7.4 17h5.2" />
+    </Icon>
+  );
+}
+
+export function CoinsIcon(props: StudioIconProps) {
+  return (
+    <Icon {...props}>
+      <ellipse cx="10" cy="6.2" rx="5.5" ry="2.2" />
+      <path d="M4.5 6.2v3.6c0 1.2 2.5 2.2 5.5 2.2s5.5-1 5.5-2.2V6.2" />
+      <path d="M4.5 9.8v3.6c0 1.2 2.5 2.2 5.5 2.2s5.5-1 5.5-2.2V9.8" />
+    </Icon>
+  );
+}

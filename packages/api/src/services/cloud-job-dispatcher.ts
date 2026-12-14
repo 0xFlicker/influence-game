@@ -36,6 +36,7 @@ export type AsyncJobKind =
   | "character_cutout_dispatch"
   | "visual_repair"
   | "audio_track"
+  | "audio_clip_retake"
   | "agent_screening"
   | "championship_artwork"
   | "account_deletion"

@@ -2,7 +2,7 @@ import {and,asc,eq,inArray,sql} from "drizzle-orm";
 import {renderExecutionConfig,type RenderExecution} from "@influence/engine/render-execution-config";
 import {schema,type DrizzleDB} from "../db";
 import {signedRenderWake} from "./postgame-media-execution";
-import {createRenderJob,ordinaryRenderFilter,verifyPendingRenders,failAssignedTrailer} from "./render-jobs";
+import {computeRenderJobAttemptCostMicrousd,createRenderJob,finalizeRenderJobHold,ordinaryRenderFilter,verifyPendingRenders,failAssignedTrailer} from "./render-jobs";
 import {ordinaryGameFilter} from "./game-visibility";
 
 export async function reconcileBatchTrailers(db:DrizzleDB,execution:RenderExecution=renderExecutionConfig()) {
@@ -34,13 +34,41 @@ export async function reconcileBatchTrailers(db:DrizzleDB,execution:RenderExecut
 export async function dispatchRenderJobs(db:DrizzleDB) {
   // Public publication is the trailer's completion authority, even if the
   // worker/bridge loses its response or a newer rerender has already started.
-  await db.update(schema.renderJobs).set({state:"succeeded",failure:null,progress:100,leaseExpiresAt:null,updatedAt:new Date().toISOString()})
+  const now = new Date();
+  const autoSucceeded = await db.update(schema.renderJobs).set({state:"succeeded",failure:null,progress:100,leaseExpiresAt:null,finishedAt:now,updatedAt:now.toISOString()})
     .where(sql`${schema.renderJobs.workload}='trailer' AND ${schema.renderJobs.state} IN ('rendering','uploading','failed') AND EXISTS (
       SELECT 1 FROM game_postgame_media m WHERE m.game_id=${schema.renderJobs.gameId}
       AND m.current_ready_render_version=${schema.renderJobs.sourceRenderVersion}
-      AND m.current_ready_artifact_metadata IS NOT NULL)`);
-  const expired=await db.update(schema.renderJobs).set({state:"failed",failure:"worker_lease_expired",leaseExpiresAt:null,updatedAt:new Date().toISOString()})
-    .where(sql`state IN ('rendering','uploading') AND lease_expires_at <= ${new Date().toISOString()}`).returning();
+      AND m.current_ready_artifact_metadata IS NOT NULL)`).returning();
+  for (const row of autoSucceeded) {
+    const attemptCost = computeRenderJobAttemptCostMicrousd(row, now);
+    await db.transaction(async tx => {
+      await tx.update(schema.renderJobs).set({ costMicrousd: (row.costMicrousd ?? 0) + attemptCost }).where(eq(schema.renderJobs.id, row.id));
+      await finalizeRenderJobHold(tx, row, "succeeded", now);
+    });
+  }
+  const expired = await db.transaction(async tx => {
+    const candidates = await tx.select().from(schema.renderJobs)
+      .where(sql`state IN ('rendering','uploading') AND lease_expires_at <= ${now.toISOString()}`)
+      .for("update");
+    const updatedRows: Array<typeof schema.renderJobs.$inferSelect> = [];
+    for (const row of candidates) {
+      const attemptCost = computeRenderJobAttemptCostMicrousd(row, now);
+      const [updated] = await tx.update(schema.renderJobs).set({
+        state: "failed",
+        failure: "worker_lease_expired",
+        leaseExpiresAt: null,
+        finishedAt: now,
+        costMicrousd: (row.costMicrousd ?? 0) + attemptCost,
+        updatedAt: now.toISOString(),
+      }).where(eq(schema.renderJobs.id, row.id)).returning();
+      if (updated) {
+        await finalizeRenderJobHold(tx, row, "failed", now);
+        updatedRows.push(updated);
+      }
+    }
+    return updatedRows;
+  });
   for(const row of expired)await failAssignedTrailer(db,row);
   const interruptedFailures=await db.select({job:schema.renderJobs}).from(schema.renderJobs).innerJoin(schema.gamePostgameMedia,
     and(eq(schema.gamePostgameMedia.gameId,schema.renderJobs.gameId),eq(schema.gamePostgameMedia.renderVersion,schema.renderJobs.sourceRenderVersion)))
@@ -63,9 +91,14 @@ export async function dispatchRenderJobs(db:DrizzleDB) {
     }
     const receipt=await response.json() as {state?:string;batchId?:string;executionStatus?:string};
     if(receipt.state!=="submitted"||typeof receipt.batchId!=="string"||!/^[a-f0-9-]{36}$/.test(receipt.batchId))throw new Error("Invalid Batch submission receipt");
-    const updated=await db.update(schema.renderJobs).set({batchId:receipt.batchId,updatedAt:new Date().toISOString(),
-      ...(["FAILED","SUCCEEDED"].includes(receipt.executionStatus??"")?{state:"failed",failure:"worker_exited_before_claim"}:{})})
+    const exitedBeforeClaim = ["FAILED","SUCCEEDED"].includes(receipt.executionStatus??"");
+    const updateAt = new Date();
+    const updated=await db.update(schema.renderJobs).set({batchId:receipt.batchId,updatedAt:updateAt.toISOString(),
+      ...(exitedBeforeClaim?{state:"failed",failure:"worker_exited_before_claim",finishedAt:updateAt,costMicrousd:job.costMicrousd ?? 0}:{})})
       .where(and(eq(schema.renderJobs.id,job.id),eq(schema.renderJobs.executionId,job.executionId),eq(schema.renderJobs.state,"queued"))).returning();
-    for(const row of updated)if(row.state==="failed")await failAssignedTrailer(db,row);
+    for(const row of updated)if(row.state==="failed") {
+      await finalizeRenderJobHold(db, row, "failed", updateAt);
+      await failAssignedTrailer(db,row);
+    }
   }
 }

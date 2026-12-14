@@ -14,7 +14,10 @@ import {
   type ProductionRecipe,
   type ProductionTags,
 } from "@influence/engine/production-moments";
-import type { StudioTaskItem } from "@influence/engine/production-studio-contracts";
+import type {
+  AudioClipRetakeResponse,
+  StudioTaskItem,
+} from "@influence/engine/production-studio-contracts";
 import { ApiError } from "@/lib/api";
 import {
   productionGameRoot,
@@ -22,19 +25,27 @@ import {
   type MomentAnnotation,
   type ProductionLibraryGame,
 } from "@/lib/production-studio";
+import { recordingIdentity } from "@/lib/replay-export/generated-audio";
+import type { PresentationMoment } from "@/lib/replay-export/presentation";
 import type { BrowserSpeechImport } from "@/lib/replay-export/speech-browser";
 import {
   AudioIcon,
   ExcludeIcon,
   ImageIcon,
   IncludeIcon,
+  MicIcon,
   RefreshIcon,
   ScissorsIcon,
+  SparklesIcon,
   TagIcon,
 } from "@/components/studio/studio-icons";
 import { useAdminSession, useAdminValue, type Operation } from "../admin-session";
 import { AudioGenerationPanel } from "./audio-generation-panel";
 import { ProductionSceneInspector, type CursorSceneContext } from "./production-scenes";
+import {
+  StudioAudioRetakeCard,
+  type ActivatedAudioTakePayload,
+} from "./studio-audio-retake-card";
 import { isDiaryRoomMoment } from "./studio-chapters";
 import { StudioCutRules, recipeSummary } from "./studio-cut-rules";
 import { studioLayerOpen, studioSaveChord, studioShortcutProps } from "./studio-shortcuts";
@@ -91,7 +102,7 @@ export interface StudioInspectorProps {
   pinnedSceneRequest?: { ref: string; seq: number } | null;
   onRefreshPublishedVisuals: () => Promise<void>;
   onOpenRecovery: () => void;
-  /* Audio */
+  /* Audio & Phase 2 Media */
   audioStatusLabel: string;
   audioError: string | null;
   onReloadAudio: () => void;
@@ -99,6 +110,13 @@ export interface StudioInspectorProps {
   speechImport: { id: string; value: BrowserSpeechImport } | null;
   onImportRecordings: (files: File[]) => Promise<void>;
   onRemoveLocalRecordings: () => void;
+  selectedMomentIds?: readonly string[];
+  presentationById?: ReadonlyMap<string, PresentationMoment>;
+  chapterMomentIds?: readonly string[];
+  onOpenMediaPlanner?: (momentIds: readonly string[], label?: string) => void;
+  onPausePreview?: () => void;
+  onActivatedAudioTake?: (payload: ActivatedAudioTakePayload) => Promise<void> | void;
+  onRetakeQueued?: (response: AudioClipRetakeResponse) => void;
 }
 
 export function StudioInspector({
@@ -146,12 +164,20 @@ export function StudioInspector({
   speechImport,
   onImportRecordings,
   onRemoveLocalRecordings,
+  selectedMomentIds,
+  presentationById,
+  chapterMomentIds,
+  onOpenMediaPlanner,
+  onPausePreview,
+  onActivatedAudioTake,
+  onRetakeQueued,
 }: StudioInspectorProps) {
   const root = productionGameRoot(game.id);
   const inspectedCue = inspected
-    ? loaded.presentation.find((item) => item.id === inspected.id)?.segments[0]
+    ? (presentationById?.get(inspected.id) ?? loaded.presentation.find((item) => item.id === inspected.id))?.segments[0]
     : undefined;
   const hasRecording = Boolean(inspectedCue?.timing.recording);
+  const isSpeakable = Boolean(inspectedCue && recordingIdentity(inspectedCue));
 
   return (
     <aside
@@ -209,6 +235,9 @@ export function StudioInspector({
           hasScene={Boolean(contextSceneId)}
           hasRoomSceneCandidate={Boolean(cursorSceneContext?.roomId)}
           hasRecording={hasRecording}
+          isSpeakable={isSpeakable}
+          chapterMomentIds={chapterMomentIds}
+          onOpenMediaPlanner={onOpenMediaPlanner}
           audioStatusLabel={audioStatusLabel}
           onOpenVisualTab={() => onTabChange("visual")}
           onOpenAudioTab={() => onTabChange("audio")}
@@ -283,6 +312,16 @@ export function StudioInspector({
 
       {tab === "audio" && (
         <div className={styles.propertiesBody}>
+          <StudioAudioRetakeCard
+            gameId={game.id}
+            moment={inspected}
+            momentCue={inspectedCue}
+            selectedMomentIds={selectedMomentIds}
+            presentationById={presentationById}
+            onPausePreview={onPausePreview ?? (() => {})}
+            onActivatedTake={onActivatedAudioTake ?? (() => {})}
+            onRetakeQueued={onRetakeQueued}
+          />
           <AudioGenerationPanel root={root} />
           <div className={styles.actions}>
             <button type="button" onClick={onReloadAudio}>
@@ -342,6 +381,9 @@ function BeatInspectorBody({
   hasScene,
   hasRoomSceneCandidate,
   hasRecording,
+  isSpeakable,
+  chapterMomentIds,
+  onOpenMediaPlanner,
   audioStatusLabel,
   onOpenVisualTab,
   onOpenAudioTab,
@@ -361,6 +403,9 @@ function BeatInspectorBody({
   hasScene: boolean;
   hasRoomSceneCandidate: boolean;
   hasRecording: boolean;
+  isSpeakable: boolean;
+  chapterMomentIds?: readonly string[];
+  onOpenMediaPlanner?: (momentIds: readonly string[], label?: string) => void;
   audioStatusLabel: string;
   onOpenVisualTab: () => void;
   onOpenAudioTab: () => void;
@@ -547,6 +592,31 @@ function BeatInspectorBody({
 
         {/* Inline Context Cards for Scene Visual & Audio Clip */}
         <div className={styles.contextCards}>
+          {onOpenMediaPlanner && ((!hasScene && hasRoomSceneCandidate) || (isSpeakable && !hasRecording)) && (
+            <div className={styles.beatMediaQuickActions}>
+              <button
+                type="button"
+                className={styles.primarySmall}
+                onClick={() => onOpenMediaPlanner([moment.id], `Current beat (${speaker})`)}
+              >
+                <SparklesIcon size={12} /> Generate Visuals + Audio
+              </button>
+              {chapterMomentIds && chapterMomentIds.length > 1 && moment.chapter && (
+                <button
+                  type="button"
+                  className={styles.subtleButton}
+                  onClick={() =>
+                    onOpenMediaPlanner(
+                      chapterMomentIds,
+                      `${moment.chapter!.label} (${chapterMomentIds.length} beats)`,
+                    )
+                  }
+                >
+                  Chapter ({chapterMomentIds.length})
+                </button>
+              )}
+            </div>
+          )}
           <button type="button" className={styles.contextCard} onClick={onOpenVisualTab}>
             <ImageIcon size={14} />
             <div>
@@ -569,6 +639,20 @@ function BeatInspectorBody({
             </div>
             <span className={styles.contextCardCta}>Manage →</span>
           </button>
+          {isSpeakable && (
+            <button
+              type="button"
+              className={styles.contextCard}
+              onClick={onOpenAudioTab}
+            >
+              <MicIcon size={14} />
+              <div>
+                <strong>Voice direction &amp; retakes</strong>
+                <span>Mood presets, inline vocal cues, and A/B takes</span>
+              </div>
+              <span className={styles.contextCardCta}>Voice direction &amp; retakes →</span>
+            </button>
+          )}
         </div>
 
         <p className={styles.provenance}>

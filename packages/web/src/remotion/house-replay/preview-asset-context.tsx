@@ -81,6 +81,28 @@ export class PreviewAssetStore {
     return true;
   }
 
+  /**
+   * Evict specific asset URLs (and any path aliases) so activated replacement media
+   * hot-swaps cleanly without remounting the Remotion Player.
+   */
+  evict(keys: readonly string[]): boolean {
+    if (keys.length === 0) return false;
+    const targets = new Set(keys.filter(Boolean));
+    if (targets.size === 0) return false;
+    let next: Record<string, CachedAsset> | null = null;
+    for (const [key, asset] of Object.entries(this.assets)) {
+      if (targets.has(key) || targets.has(asset.path)) {
+        if (!next) next = { ...this.assets };
+        delete next[key];
+      }
+    }
+    if (!next) return false;
+    this.assets = next;
+    this.snapshot = { version: this.snapshot.version + 1, assets: this.assets };
+    for (const listener of this.listeners) listener();
+    return true;
+  }
+
   reset(initial?: Readonly<Record<string, CachedAsset>>): void {
     this.assets = initial ? { ...initial } : {};
     this.snapshot = { version: this.snapshot.version + 1, assets: this.assets };

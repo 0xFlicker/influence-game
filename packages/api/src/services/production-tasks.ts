@@ -1,4 +1,5 @@
 import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { microusdToMillicredits } from "@influence/engine/credit-metering";
 import { isActiveRenderJobState } from "@influence/engine/render-job";
 import {
   isActiveStudioTaskStatus,
@@ -123,6 +124,26 @@ function nonNegativeFinite(value: number | null | undefined): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
+function taskCostFields(
+  costMicrousd: number | null | undefined,
+  options: { unpriced?: boolean } = {},
+): Pick<StudioTaskItem, "costUsd" | "costMicrousd" | "billedMillicredits" | "unpriced"> {
+  if (typeof costMicrousd === "number" && Number.isSafeInteger(costMicrousd) && costMicrousd >= 0) {
+    return {
+      costUsd: costMicrousd / 1_000_000,
+      costMicrousd,
+      billedMillicredits: microusdToMillicredits(costMicrousd),
+      unpriced: options.unpriced === true,
+    };
+  }
+  return {
+    costUsd: null,
+    costMicrousd: null,
+    billedMillicredits: null,
+    unpriced: options.unpriced === true,
+  };
+}
+
 function matchesStatusFilter(status: StudioTaskStatus, filter: ProductionTasksStatusFilter): boolean {
   if (filter === "all") return true;
   if (filter === "active") return isActiveStudioTaskStatus(status);
@@ -197,7 +218,7 @@ function formatVisualSceneTaskLabel(input: {
 }
 
 /**
- * Pure indexed SQL task queue across all 6 Studio background-work tables.
+ * Pure indexed SQL task queue across all 7 Studio background-work tables.
  * NEVER reads `payloadColumn` S3 objects.
  */
 export async function readProductionTasks(
@@ -237,6 +258,7 @@ export async function readProductionTasks(
     houseCutResult,
     episodeResult,
     trailerMediaResult,
+    audioRetakeResult,
     stalePins,
   ] = await Promise.all([
     // 1. render_jobs (studio-export & trailer)
@@ -272,6 +294,7 @@ export async function readProductionTasks(
             state: rj.state,
             progress: rj.progress,
             failure: rj.failure,
+            costMicrousd: rj.costMicrousd,
             createdAt: rj.createdAt,
             updatedAt: rj.updatedAt,
             gameSlug: games.slug,
@@ -315,7 +338,7 @@ export async function readProductionTasks(
             pct,
             step: nonEmptyBounded(row.state, 256),
           },
-          costUsd: null,
+          ...taskCostFields(row.costMicrousd, { unpriced: row.costMicrousd === null && row.state === "succeeded" }),
           budgetUsd: null,
           failure: nonEmptyBounded(row.failure, 2000),
           retryable: row.workload === "studio-export" && (row.state === "failed" || row.state === "cancelled"),
@@ -342,6 +365,7 @@ export async function readProductionTasks(
 
       const tracks = schema.gameAudioTracks;
       const clips = schema.gameAudioClips;
+      const audioAttempts = schema.gameAudioAttempts;
       const baseWhere = and(
         ordinaryGameFilter(),
         resolvedGameId ? eq(tracks.gameId, resolvedGameId) : undefined,
@@ -360,6 +384,7 @@ export async function readProductionTasks(
             id: tracks.id,
             gameId: tracks.gameId,
             mode: tracks.mode,
+            coverage: tracks.coverage,
             geminiDeliveryMode: tracks.geminiDeliveryMode,
             geminiBatchState: tracks.geminiBatchState,
             retryAfterAt: tracks.retryAfterAt,
@@ -391,24 +416,45 @@ export async function readProductionTasks(
 
       const trackIds = rows.map(row => row.id);
       const clipCountsByTrack = new Map<string, { total: number; ready: number; generating: number; failed: number }>();
+      const attemptCostByTrack = new Map<string, { costMicrousd: number | null; unpriced: boolean }>();
       if (trackIds.length > 0) {
-        const aggRows = await db
-          .select({
-            trackId: clips.trackId,
-            total: sql<number>`count(*)::int`,
-            ready: sql<number>`count(*) FILTER (WHERE ${clips.activeVersionId} IS NOT NULL OR ${clips.status} = 'ready')::int`,
-            generating: sql<number>`count(*) FILTER (WHERE ${clips.activeVersionId} IS NULL AND ${clips.status} = 'generating')::int`,
-            failed: sql<number>`count(*) FILTER (WHERE ${clips.activeVersionId} IS NULL AND ${clips.status} = 'failed')::int`,
-          })
-          .from(clips)
-          .where(inArray(clips.trackId, trackIds))
-          .groupBy(clips.trackId);
+        const [aggRows, costRows] = await Promise.all([
+          db
+            .select({
+              trackId: clips.trackId,
+              total: sql<number>`count(*)::int`,
+              ready: sql<number>`count(*) FILTER (WHERE ${clips.activeVersionId} IS NOT NULL OR ${clips.status} = 'ready')::int`,
+              generating: sql<number>`count(*) FILTER (WHERE ${clips.activeVersionId} IS NULL AND ${clips.status} = 'generating')::int`,
+              failed: sql<number>`count(*) FILTER (WHERE ${clips.activeVersionId} IS NULL AND ${clips.status} = 'failed')::int`,
+            })
+            .from(clips)
+            .where(inArray(clips.trackId, trackIds))
+            .groupBy(clips.trackId),
+          db
+            .select({
+              trackId: clips.trackId,
+              totalCost: sql<string | null>`SUM(${audioAttempts.costMicrousd})::bigint`,
+              pricedCount: sql<number>`COUNT(${audioAttempts.costMicrousd})::int`,
+              attemptCount: sql<number>`COUNT(*)::int`,
+            })
+            .from(audioAttempts)
+            .innerJoin(clips, eq(clips.id, audioAttempts.clipId))
+            .where(inArray(clips.trackId, trackIds))
+            .groupBy(clips.trackId),
+        ]);
         for (const agg of aggRows) {
           clipCountsByTrack.set(agg.trackId, {
             total: agg.total,
             ready: agg.ready,
             generating: agg.generating,
             failed: agg.failed,
+          });
+        }
+        for (const cost of costRows) {
+          const hasPriced = cost.pricedCount > 0;
+          attemptCostByTrack.set(cost.trackId, {
+            costMicrousd: hasPriced ? Number(cost.totalCost ?? 0) : null,
+            unpriced: cost.attemptCount > 0 && cost.pricedCount < cost.attemptCount,
           });
         }
       }
@@ -452,6 +498,7 @@ export async function readProductionTasks(
                   : row.status;
         const failure = nonEmptyBounded(row.error, 2000)
           ?? (row.status === "failed" && clipStats.failed > 0 ? `${clipStats.failed} clip(s) failed` : null);
+        const trackCost = attemptCostByTrack.get(row.id);
         return {
           id: `audio:${row.id}`,
           kind: "audio_track",
@@ -461,7 +508,7 @@ export async function readProductionTasks(
           status,
           target: {
             trackId: row.id,
-            label: `${row.mode === "live" ? "Live" : "Backfill"} Audio (${row.geminiDeliveryMode})`,
+            label: `${row.coverage === "partial" ? "Selective" : row.mode === "live" ? "Live" : "Backfill"} Audio (${row.geminiDeliveryMode})`,
           },
           progress: {
             completed: clipStats.ready,
@@ -469,7 +516,7 @@ export async function readProductionTasks(
             pct,
             step,
           },
-          costUsd: null,
+          ...taskCostFields(trackCost?.costMicrousd ?? null, { unpriced: trackCost?.unpriced ?? false }),
           budgetUsd: nonNegativeFinite(row.budgetUsd),
           failure,
           retryable: row.status === "failed" && (row.mode === "backfill" || row.active),
@@ -553,6 +600,7 @@ export async function readProductionTasks(
             status: vrj.status,
             step: vrj.step,
             failure: vrj.failure,
+            costMicrousd: vrj.costMicrousd,
             createdAt: vrj.createdAt,
             startedAt: vrj.startedAt,
             finishedAt: vrj.finishedAt,
@@ -670,7 +718,9 @@ export async function readProductionTasks(
             pct,
             step,
           },
-          costUsd: null,
+          ...taskCostFields(row.costMicrousd, {
+            unpriced: row.costMicrousd === null && row.status === "ready" && row.mode !== "review",
+          }),
           budgetUsd: null,
           failure: nonEmptyBounded(row.failure, 2000),
           retryable: row.status === "failed",
@@ -762,6 +812,7 @@ export async function readProductionTasks(
             audience: hcj.audience,
             status: hcj.status,
             failure: hcj.failure,
+            costMicrousd: hcj.costMicrousd,
             createdAt: hcj.createdAt,
             updatedAt: hcj.updatedAt,
             gameSlug: games.slug,
@@ -804,7 +855,9 @@ export async function readProductionTasks(
             pct: row.status === "ready" ? 100 : row.status === "running" ? 50 : 0,
             step: row.status,
           },
-          costUsd: null,
+          ...taskCostFields(row.costMicrousd, {
+            unpriced: row.costMicrousd === null && row.status === "ready",
+          }),
           budgetUsd: 1,
           failure: nonEmptyBounded(row.failure, 2000),
           retryable: row.status === "failed",
@@ -1028,6 +1081,115 @@ export async function readProductionTasks(
       };
     })(),
 
+    // 7. audio_clip_retake_jobs (pure indexed SQL; ZERO payloadColumn reads)
+    (async (): Promise<{ items: StudioTaskItem[]; summary: StudioTaskQueueSummary }> => {
+      if (!wantsKind("audio_clip_retake")) return { items: [], summary: emptySummary() };
+
+      const retakes = schema.audioClipRetakeJobs;
+      const baseWhere = and(
+        ordinaryGameFilter(),
+        resolvedGameId ? eq(retakes.gameId, resolvedGameId) : undefined,
+      );
+      const activeExpr = sql`${retakes.status} IN ('queued','running')`;
+      const statusWhere = query.status === "all"
+        ? undefined
+        : query.status === "active"
+          ? activeExpr
+          : eq(retakes.status, "failed");
+      const rankExpr = sql<number>`CASE WHEN ${activeExpr} THEN 0 WHEN ${retakes.status} = 'failed' THEN 1 ELSE 2 END`;
+
+      const [rows, [counts]] = await Promise.all([
+        db
+          .select({
+            id: retakes.id,
+            gameId: retakes.gameId,
+            trackId: retakes.trackId,
+            status: retakes.status,
+            momentCount: retakes.momentCount,
+            primaryMomentId: retakes.primaryMomentId,
+            completedCount: retakes.completedCount,
+            failedCount: retakes.failedCount,
+            provider: retakes.provider,
+            serviceTier: retakes.serviceTier,
+            costMicrousd: retakes.costMicrousd,
+            failure: retakes.failure,
+            createdAt: retakes.createdAt,
+            updatedAt: retakes.updatedAt,
+            finishedAt: retakes.finishedAt,
+            gameSlug: games.slug,
+            gameTitle: episodes.title,
+          })
+          .from(retakes)
+          .innerJoin(games, eq(games.id, retakes.gameId))
+          .leftJoin(episodes, eq(episodes.gameId, games.id))
+          .where(and(baseWhere, statusWhere))
+          .orderBy(rankExpr, desc(retakes.updatedAt), desc(retakes.id))
+          .limit(fetchLimit),
+        db
+          .select({
+            active: sql<number>`count(*) FILTER (WHERE ${activeExpr})::int`,
+            failed: sql<number>`count(*) FILTER (WHERE ${retakes.status} = 'failed')::int`,
+            succeeded: sql<number>`count(*) FILTER (WHERE ${retakes.status} = 'ready')::int`,
+          })
+          .from(retakes)
+          .innerJoin(games, eq(games.id, retakes.gameId))
+          .where(baseWhere),
+      ]);
+
+      const items: StudioTaskItem[] = rows.map(row => {
+        const status: StudioTaskStatus = row.status === "ready" ? "succeeded" : row.status;
+        const pct = row.status === "ready"
+          ? 100
+          : row.momentCount > 0
+            ? Math.min(99, Math.floor((row.completedCount / row.momentCount) * 100))
+            : 0;
+        const clipNoun = row.momentCount === 1 ? "clip" : "clips";
+        const providerTag = row.provider ? ` · ${row.provider}` : "";
+        const step = `${row.completedCount}/${row.momentCount} ${clipNoun}`;
+        const updatedIso = toIsoTimestamp(row.finishedAt ?? row.updatedAt, nowIso);
+        return {
+          id: `audio_retake:${row.id}`,
+          kind: "audio_clip_retake",
+          gameId: row.gameId,
+          gameSlug: row.gameSlug,
+          gameTitle: nonEmptyBounded(row.gameTitle, 300),
+          status,
+          target: {
+            jobId: row.id,
+            ...(row.trackId ? { trackId: row.trackId } : {}),
+            ...(row.primaryMomentId ? { momentId: row.primaryMomentId } : {}),
+            label: `Voice Retake (${row.momentCount} ${clipNoun}${providerTag})`,
+          },
+          progress: {
+            completed: row.completedCount,
+            total: row.momentCount,
+            pct,
+            step,
+          },
+          ...taskCostFields(row.costMicrousd, {
+            unpriced: row.costMicrousd === null && row.status === "ready",
+          }),
+          budgetUsd: null,
+          failure: nonEmptyBounded(row.failure, 2000),
+          retryable: false,
+          cancellable: false,
+          createdAt: toIsoTimestamp(row.createdAt, nowIso),
+          updatedAt: updatedIso,
+          ...(row.status === "ready" ? { latestPublicationCutoff: updatedIso } : {}),
+        };
+      });
+
+      return {
+        items,
+        summary: {
+          active: counts?.active ?? 0,
+          failed: counts?.failed ?? 0,
+          needsReconciliation: 0,
+          succeeded: counts?.succeeded ?? 0,
+        },
+      };
+    })(),
+
     // Stale pins check (only when scoped to a single game)
     (async (): Promise<StudioStalePins> => {
       if (!resolvedGameId) {
@@ -1074,7 +1236,7 @@ export async function readProductionTasks(
   ]);
 
   const summary = emptySummary();
-  for (const part of [renderResult, audioResult, visualResult, houseCutResult, episodeResult, trailerMediaResult]) {
+  for (const part of [renderResult, audioResult, visualResult, houseCutResult, episodeResult, trailerMediaResult, audioRetakeResult]) {
     addSummary(summary, part.summary);
   }
 
@@ -1085,6 +1247,7 @@ export async function readProductionTasks(
     ...houseCutResult.items,
     ...episodeResult.items,
     ...trailerMediaResult.items,
+    ...audioRetakeResult.items,
   ].filter(item => matchesStatusFilter(item.status, query.status));
 
   combined.sort((a, b) =>

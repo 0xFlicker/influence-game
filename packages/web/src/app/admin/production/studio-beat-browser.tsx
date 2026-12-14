@@ -28,6 +28,7 @@ import {
   IncludeIcon,
   RecenterIcon,
   SearchIcon,
+  SparklesIcon,
   TagIcon,
 } from "@/components/studio/studio-icons";
 import type { ExportCue } from "@/lib/replay-export/cues";
@@ -122,6 +123,7 @@ export interface StudioBeatBrowserProps {
   onScopeToChapters: (scopes: readonly ProductionChapterScope[]) => void;
   onBulkInclusion: (ids: readonly string[], include: boolean) => void;
   onBulkTag: (ids: readonly string[], label: ProductionLabel) => Promise<void>;
+  onOpenMediaPlanner?: (ids: readonly string[], label?: string) => void;
   onChangeView: (next: "source" | "cut") => void;
   onOpenAudienceSettings: () => void;
 }
@@ -157,6 +159,7 @@ export function StudioBeatBrowser({
   onScopeToChapters,
   onBulkInclusion,
   onBulkTag,
+  onOpenMediaPlanner,
   onChangeView,
   onOpenAudienceSettings,
 }: StudioBeatBrowserProps) {
@@ -762,6 +765,22 @@ export function StudioBeatBrowser({
             </div>
           </div>
           <div className={styles.bulkBarActions}>
+            {onOpenMediaPlanner && (
+              <button
+                type="button"
+                className={styles.bulkGenerateBtn}
+                title="Plan and generate Visuals + Audio for selected beats"
+                disabled={bulkBusy}
+                onClick={() => {
+                  onOpenMediaPlanner(
+                    checkedList,
+                    `${checkedList.length} selected ${checkedList.length === 1 ? "beat" : "beats"}`,
+                  );
+                }}
+              >
+                <SparklesIcon size={13} /> Generate Media
+              </button>
+            )}
             <button
               type="button"
               className={styles.bulkIncludeBtn}

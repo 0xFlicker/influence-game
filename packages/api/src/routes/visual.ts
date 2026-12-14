@@ -5,6 +5,13 @@ import { readVisualReviewSources } from "../services/visual-shot-review.js";
 import { validHeadRectangle, type HeadRectangle } from "@influence/engine/character-portrait";
 import { readViewerMedia } from "../services/visual-media-viewer.js";
 import { controlVisualMedia } from "../services/visual-media-repair.js";
+import {
+  CreditAccountPausedError,
+  CreditMeteringInputError,
+  extractStudioSessionId,
+  InsufficientCreditsError,
+  STUDIO_SESSION_ID_HEADER,
+} from "../services/credit-metering.js";
 import { decodeVisualMediaControl } from "../services/visual-media-control.js";
 import { prepareVisualRepair, prepareVisualAssetRepair } from "../services/visual-repair.js";
 import { isVisualFallbackImageModelId, isVisualFallbackTrigger } from "@influence/engine/visual-mode";
@@ -242,8 +249,21 @@ export function createVisualRoutes(db: DrizzleDB, options: VisualRoutesOptions =
     try { value = await c.req.json(); } catch { return invalid("Invalid JSON"); }
     const control = decodeVisualMediaControl(value);
     if (!control) return invalid("Invalid media control fields");
-    const receipt = await controlVisualMedia(db, c.req.param("id"), c.get("user").id, control);
-    return c.json({ ...receipt, ...(!receipt.accepted && { error: receipt.message }) }, receipt.accepted ? 200 : 409);
+    let studioSessionId: string | undefined;
+    try {
+      studioSessionId = extractStudioSessionId(c.req.header(STUDIO_SESSION_ID_HEADER));
+    } catch (error) {
+      if (error instanceof CreditMeteringInputError) return c.json({ error: error.message }, 400);
+      throw error;
+    }
+    try {
+      const receipt = await controlVisualMedia(db, c.req.param("id"), c.get("user").id, control, { studioSessionId });
+      return c.json({ ...receipt, ...(!receipt.accepted && { error: receipt.message }) }, receipt.accepted ? 200 : 409);
+    } catch (error) {
+      if (error instanceof InsufficientCreditsError) return c.json({ error: error.message, availableMillicredits: error.availableMillicredits, requiredMillicredits: error.requiredMillicredits }, 402);
+      if (error instanceof CreditAccountPausedError) return c.json({ error: error.message }, 403);
+      throw error;
+    }
   });
   app.post("/api/admin/games/:id/visual/attempts/:attempt/reconcile", requireAuth(db), requirePermission("start_game"), async (c) => {
     const [attempt] = await db.select({ id: schema.visualRenderAttempts.id }).from(schema.visualRenderAttempts)

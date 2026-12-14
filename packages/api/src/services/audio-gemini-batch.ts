@@ -1,4 +1,7 @@
-import { compileGeminiAudioDelivery } from "@influence/engine/audio-delivery";
+import {
+  buildGeminiBatchSpeechPart,
+  compileGeminiAudioDelivery,
+} from "@influence/engine/audio-delivery";
 import { GOOGLE_TTS_MODEL } from "@influence/engine/voice-catalog";
 import type { AudioClipRecipe } from "./audio-source.js";
 import { AudioProviderFailure, parseRetryAfterMs } from "./audio-provider.js";
@@ -49,11 +52,11 @@ export function buildGeminiBatchJsonlLine(clipId: string, recipe: AudioClipRecip
   if (recipe.voice.provider !== "google") {
     throw new Error("Gemini batch line requires a Google voice assignment");
   }
-  const compiled = compileGeminiAudioDelivery(recipe.synthesisText, recipe.context);
-  const part: Record<string, unknown> = {
-    text: compiled.text,
-    ...(compiled.style ? { speechMetadata: { style: compiled.style } } : {}),
-  };
+  const compiledSource = recipe.direction?.vocalCuesText
+    ? (recipe.formalSpeechText ?? recipe.text)
+    : recipe.synthesisText;
+  const compiled = compileGeminiAudioDelivery(compiledSource, recipe.context, recipe.direction);
+  const part = buildGeminiBatchSpeechPart(compiled);
   return {
     key: clipId,
     request: {

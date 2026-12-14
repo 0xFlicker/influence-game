@@ -1,4 +1,5 @@
 import type { QueryClient } from "@tanstack/react-query";
+import { formatCredits } from "@influence/engine/credit-metering";
 import {
   decodeBulkMomentAnnotationRequest,
   decodeBulkMomentAnnotationResponse,
@@ -12,6 +13,7 @@ import {
   type StudioTaskStatus,
 } from "@influence/engine/production-studio-contracts";
 import { productionGameRoot } from "./production-studio";
+import { updateStudioSessionSpend } from "./studio-session";
 
 export const STUDIO_TASKS_POLL_MS = 4000;
 
@@ -79,7 +81,11 @@ export async function fetchStudioTasks(
 ): Promise<StudioTaskQueueResponse> {
   const url = buildStudioTasksUrl(params);
   const payload = await read<unknown>(url, signal);
-  return decodeStudioTaskQueueResponse(payload);
+  const decoded = decodeStudioTaskQueueResponse(payload);
+  if (decoded.sessionSpend) {
+    updateStudioSessionSpend(decoded.sessionSpend);
+  }
+  return decoded;
 }
 
 export async function submitBulkMomentAnnotations(
@@ -144,7 +150,7 @@ export function formatStudioTaskProgress(task: StudioTaskItem): string {
   const { completed, total, pct, step } = task.progress;
   const parts: string[] = [];
   if (total !== null && total > 0) {
-    const unit = task.kind === "audio_track" ? "clips" : "steps";
+    const unit = task.kind === "audio_track" || task.kind === "audio_clip_retake" ? "clips" : "steps";
     parts.push(`${completed}/${total} ${unit}`);
   }
   if (pct !== null) {
@@ -161,4 +167,16 @@ export function formatStudioTaskCost(costUsd: number | null, budgetUsd: number |
   if (costUsd !== null && budgetUsd !== null) return `$${costUsd.toFixed(3)} / $${budgetUsd.toFixed(2)}`;
   if (costUsd !== null) return `$${costUsd.toFixed(3)}`;
   return `Budget $${budgetUsd!.toFixed(2)}`;
+}
+
+export function formatStudioTaskCreditBadge(
+  task: Pick<StudioTaskItem, "billedMillicredits" | "unpriced">,
+): { label: string; unpriced: boolean } | null {
+  if (task.unpriced === true) {
+    return { label: "Unpriced", unpriced: true };
+  }
+  if (typeof task.billedMillicredits === "number" && Number.isFinite(task.billedMillicredits)) {
+    return { label: formatCredits(task.billedMillicredits), unpriced: false };
+  }
+  return null;
 }

@@ -34,6 +34,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   BULK_ANNOTATION_MAX_MOMENTS,
   decodeBulkMomentAnnotationResponse,
+  type AudioClipRetakeResponse,
+  type StudioMediaEnqueueResponse,
 } from "@influence/engine/production-studio-contracts";
 import { ApiError, apiFetch, resolveApiUrl } from "@/lib/api";
 import { usePermissions } from "@/hooks/use-permissions";
@@ -90,7 +92,9 @@ import { StudioBeatBrowser } from "./studio-beat-browser";
 import {
   applyBulkRecipeInclusion,
   buildChapterTree,
+  chapterScopeKey,
   sanitizeRecipe,
+  scopeFromChapter,
   setRecipeChapterScopes,
   toggleRecipeBeatInclusion,
   toggleRecipeChapterScope,
@@ -112,9 +116,12 @@ import {
   type StudioHistoryState,
   type StudioTagChange,
 } from "./studio-history";
+import type { ActivatedAudioTakePayload } from "./studio-audio-retake-card";
 import { StudioInspector, type InspectorTab } from "./studio-inspector";
+import { StudioMediaPlannerModal } from "./studio-media-planner-modal";
 import { OPS_SECTION_TITLES, StudioOpsDrawer, type OpsSection } from "./studio-ops-drawer";
 import { StudioSelect } from "./studio-select";
+import { StudioSessionSpendPill } from "./studio-session-spend";
 import {
   allowsStudioShortcut,
   isStudioTextEntryTarget,
@@ -525,6 +532,7 @@ function MomentWorkspace({
   const [taskDrawerOpen, setTaskDrawerOpen] = useState(false);
   const [navigationOpen, setNavigationOpen] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("beat");
+  const [mediaPlanner, setMediaPlanner] = useState<{ momentIds: readonly string[]; label?: string } | null>(null);
 
   const [search, setSearch] = useState("");
   const [mobilePanel, setMobilePanel] = useState("moments");
@@ -1034,10 +1042,9 @@ function MomentWorkspace({
     previewAssetStore,
   ]);
 
-  // Stable base.revision & base.assets: does NOT churn on tag toggles or sliding-window prefetch hydration!
-  const stableAudioRev =
-    speechImport?.id ??
-    (audioPublication.data ? `${audioPublication.data.id}:${audioPublication.data.clips.length}` : "no-recordings");
+  // Stable base.revision & base.assets: does NOT churn on tag toggles, sliding-window prefetch hydration,
+  // or activating a replacement audio take (so <Player key={playerKey}> stays mounted in place).
+  const stableAudioRev = speechImport?.id ?? "published";
   const base = useMemo<ReplayManifest | null>(
     () =>
       loaded && all && compileAssets
@@ -1079,6 +1086,17 @@ function MomentWorkspace({
     () => new Map(loaded?.presentation.map((moment) => [moment.id, moment]) ?? []),
     [loaded],
   );
+  const attachedPresentationById = useMemo(
+    () => new Map((attachedPresentation ?? loaded?.presentation ?? []).map((moment) => [moment.id, moment])),
+    [attachedPresentation, loaded],
+  );
+  const inspectedChapterMomentIds = useMemo(() => {
+    if (!inspected?.chapter) return [];
+    const targetKey = chapterScopeKey(scopeFromChapter(inspected.chapter));
+    return visibleMoments
+      .filter((moment) => moment.chapter && chapterScopeKey(scopeFromChapter(moment.chapter)) === targetKey)
+      .map((moment) => moment.id);
+  }, [inspected, visibleMoments]);
 
   const inspectedCue = inspected ? presentationById.get(inspected.id)?.segments[0] : undefined;
   const cursorSceneContext = useMemo(
@@ -1791,6 +1809,70 @@ function MomentWorkspace({
     setNotice(null);
   }
 
+  function openMediaPlanner(momentIds: readonly string[], label?: string) {
+    if (!momentIds.length) return;
+    preview.current?.pauseAndRetainAnchor();
+    setMediaPlanner({ momentIds: Array.from(new Set(momentIds)), label });
+  }
+
+  function handleMediaPlannerEnqueued(result: StudioMediaEnqueueResponse) {
+    setMediaPlanner(null);
+    setTaskDrawerOpen(true);
+    const parts: string[] = [];
+    if (result.queuedVisualJobs.length > 0) {
+      parts.push(
+        `${result.queuedVisualJobs.length} visual ${result.queuedVisualJobs.length === 1 ? "scene" : "scenes"}`,
+      );
+    }
+    if (result.audioQueuedClipCount > 0) {
+      parts.push(
+        `${result.audioQueuedClipCount} voice ${result.audioQueuedClipCount === 1 ? "clip" : "clips"}${result.audioCoverage ? ` (${result.audioCoverage})` : ""}`,
+      );
+    }
+    const skippedNote =
+      result.skippedVisualScenes.length > 0
+        ? ` (${result.skippedVisualScenes.length} skipped)`
+        : "";
+    setNotice(
+      parts.length > 0
+        ? `Queued ${parts.join(" and ")}${skippedNote}. Tracking live in Task Queue.`
+        : `Media generation processed${skippedNote}. Check Task Queue for status.`,
+    );
+  }
+
+  async function handleActivatedAudioTake(payload: ActivatedAudioTakePayload) {
+    preview.current?.pauseAndRetainAnchor();
+    const hash = loaded?.snapshot.sourceHash;
+    const urlsToEvict = [payload.previousAudioUrl, payload.audioUrl].filter(
+      (value): value is string => Boolean(value),
+    );
+    if (hash && urlsToEvict.length > 0) {
+      const cache = assetCaches.current.get(hash);
+      if (cache) {
+        for (const url of urlsToEvict) {
+          const existingBlob = cache.urls.get(url);
+          if (existingBlob) {
+            URL.revokeObjectURL(existingBlob);
+            cache.urls.delete(url);
+          }
+          cache.assets.delete(url);
+        }
+      }
+    }
+    previewAssetStore.evict(urlsToEvict);
+    lastPrefetchRef.current = null;
+    await audioPublication.refetch();
+    if (alive.current) {
+      setNotice("Activated replacement audio take in preview without resetting playback.");
+    }
+  }
+
+  function handleRetakeQueued(response: AudioClipRetakeResponse) {
+    setNotice(
+      `Queued audio retake for ${response.momentIds.length} ${response.momentIds.length === 1 ? "clip" : "clips"}. Tracking live in Task Queue.`,
+    );
+  }
+
   function openOps(section: OpsSection) {
     preview.current?.pauseAndRetainAnchor();
     setOpsSection(section);
@@ -2203,8 +2285,10 @@ function MomentWorkspace({
           </button>
         </div>
       </div>
+      <div className={styles.commandCreditSlot} data-studio-credit-slot>
+        <StudioSessionSpendPill enabled={!blocked} />
+      </div>
       <div className={styles.commands}>
-        <div className={styles.commandCreditSlot} data-studio-credit-slot />
         {game.gameKind === "influence" && (
           <button
             type="button"
@@ -2302,6 +2386,7 @@ function MomentWorkspace({
       }
       onBulkInclusion={bulkInclusion}
       onBulkTag={handleBulkTag}
+      onOpenMediaPlanner={openMediaPlanner}
       onChangeView={changeView}
       onOpenAudienceSettings={() => openOps("presentation")}
     />
@@ -2391,6 +2476,13 @@ function MomentWorkspace({
       speechImport={speechImport}
       onImportRecordings={importRecordings}
       onRemoveLocalRecordings={() => edit(() => setSpeechImport(null))}
+      selectedMomentIds={effectiveSelectedIds}
+      presentationById={attachedPresentationById}
+      chapterMomentIds={inspectedChapterMomentIds}
+      onOpenMediaPlanner={openMediaPlanner}
+      onPausePreview={() => preview.current?.pauseAndRetainAnchor()}
+      onActivatedAudioTake={handleActivatedAudioTake}
+      onRetakeQueued={handleRetakeQueued}
     />
   ) : (
     <aside className={styles.properties} aria-label="Moment properties" />
@@ -2592,6 +2684,20 @@ function MomentWorkspace({
           }
           setTaskDrawerOpen(false);
         }}
+        onJumpToAudioBeat={(momentId) => {
+          if (momentId) {
+            if (view === "cut" && !includedSet.has(momentId)) {
+              changeView("source");
+            }
+            setPinnedId(momentId);
+            setFollowing(false);
+            seekMoment(momentId, "content");
+          }
+          setInspectorTab("audio");
+          setRightCollapsed(false);
+          setMobilePanel("properties");
+          setTaskDrawerOpen(false);
+        }}
         onJumpToHouseCuts={() => {
           setTaskDrawerOpen(false);
           openOps("cuts");
@@ -2665,6 +2771,19 @@ function MomentWorkspace({
         gamePanels={gameContent}
         notice={notice}
       />
+
+      {mediaPlanner && (
+        <StudioMediaPlannerModal
+          open
+          gameId={game.id}
+          audience={audience}
+          thinking={sourceThinking}
+          momentIds={mediaPlanner.momentIds}
+          selectionLabel={mediaPlanner.label}
+          onClose={() => setMediaPlanner(null)}
+          onEnqueued={handleMediaPlannerEnqueued}
+        />
+      )}
 
       {navigationOpen && (
         <StudioDialog title="The House navigation" onClose={() => setNavigationOpen(false)}>

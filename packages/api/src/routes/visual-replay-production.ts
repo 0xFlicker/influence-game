@@ -16,6 +16,13 @@ import { decodeVisualMediaControl } from "../services/visual-media-control.js";
 import { canDiscoverProduction, parseProductionLibraryQuery, ProductionLibraryInputError, readProductionLibrary } from "../services/production-library.js";
 import { readReplayVisualProduction, renderMissingReplayScene, ReplayVisualError } from "../services/visual-replay-production.js";
 import { reconcileVisualAttempt } from "../services/visual-render-journal.js";
+import {
+  CreditAccountPausedError,
+  CreditMeteringInputError,
+  extractStudioSessionId,
+  InsufficientCreditsError,
+  STUDIO_SESSION_ID_HEADER,
+} from "../services/credit-metering.js";
 
 /** Paid replay production requires a current Producer role, including on reads. */
 export function createVisualReplayProductionRoutes(db: DrizzleDB) {
@@ -30,6 +37,9 @@ export function createVisualReplayProductionRoutes(db: DrizzleDB) {
     await next();
   });
   app.onError((error, c) => {
+    if (error instanceof InsufficientCreditsError) return c.json({ error: error.message, availableMillicredits: error.availableMillicredits, requiredMillicredits: error.requiredMillicredits }, 402);
+    if (error instanceof CreditAccountPausedError) return c.json({ error: error.message }, 403);
+    if (error instanceof CreditMeteringInputError) return c.json({ error: error.message }, 400);
     if (error instanceof ReplayVisualError) return c.json({ error: error.message, code: error.code }, error.status);
     if (error instanceof ProductionLibraryInputError) return c.json({ error: error.message }, 400);
     console.error("[replay-production]", error);
@@ -53,6 +63,10 @@ export function createVisualReplayProductionRoutes(db: DrizzleDB) {
   // Discovery is deliberately separate; every existing detail or paid command remains producer-only.
   app.use(`${root}/*`, producer);
   app.use(`${root}/games/:id/visual/*`, async (c, next) => {
+    if (c.req.path.endsWith("/visual/batch")) {
+      await next();
+      return;
+    }
     const [game] = await db.select({ id: schema.games.id }).from(schema.games)
       .where(and(ordinaryGameFilter(), eq(schema.games.id, c.req.param("id")!)));
     if (!game) return c.json({ error: "Production game not found" }, 404);
@@ -102,7 +116,8 @@ export function createVisualReplayProductionRoutes(db: DrizzleDB) {
       || !("key" in b) || typeof b.key !== "string" || !("previewHash" in b) || typeof b.previewHash !== "string"
       || !("requestId" in b) || typeof b.requestId !== "string" || !b.requestId.trim() || b.requestId.length > 200
       || (b.imageModel !== undefined && !isVisualImageModelId(b.imageModel))) return c.json({ error: "Scene key, preview hash and request ID are required" }, 400);
-    const receipt = await renderMissingReplayScene(db, c.req.param("id"), c.get("user").id, { key: b.key, previewHash: b.previewHash, requestId: b.requestId, ...(b.imageModel ? { imageModel: b.imageModel } : {}) });
+    const studioSessionId = extractStudioSessionId(c.req.header(STUDIO_SESSION_ID_HEADER));
+    const receipt = await renderMissingReplayScene(db, c.req.param("id"), c.get("user").id, { key: b.key, previewHash: b.previewHash, requestId: b.requestId, ...(b.imageModel ? { imageModel: b.imageModel } : {}) }, { studioSessionId });
     return c.json({ ...receipt, ...(!receipt.accepted && { error: receipt.message }) }, receipt.accepted ? 200 : 409);
   });
   app.post(`${root}/games/:id/visual/media`, async c => {
@@ -113,7 +128,8 @@ export function createVisualReplayProductionRoutes(db: DrizzleDB) {
     const [game] = await db.select({ status: schema.games.status }).from(schema.games).where(eq(schema.games.id, c.req.param("id")));
     if (!game) return c.json({ error: "Game not found" }, 404);
     if (game.status !== "completed" && !await readWerewolfVisualPause(db, c.req.param("id"))) return c.json({ error: "Replay image production requires a completed game" }, 409);
-    const receipt = await controlVisualMedia(db, c.req.param("id"), c.get("user").id, control);
+    const studioSessionId = extractStudioSessionId(c.req.header(STUDIO_SESSION_ID_HEADER));
+    const receipt = await controlVisualMedia(db, c.req.param("id"), c.get("user").id, control, { studioSessionId });
     return c.json({ ...receipt, ...(!receipt.accepted && { error: receipt.message }) }, receipt.accepted ? 200 : 409);
   });
   app.get(`${root}/games/:id/visual/scenes/:scene/review`, async c => {

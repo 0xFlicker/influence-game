@@ -2,7 +2,7 @@ import { operationalError } from "@influence/engine/operational-errors";
 import { Hydrated, loadPayloads } from "./payload-storage.js";
 import { resolveCharacterVariants } from "./visual-character-variants.js";
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, desc, eq, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { assertVisualAnchors, assertVisualShot } from "@influence/engine/visual-mode";
 import { annotateVisualScene } from "./visual-scene-localization.js";
@@ -11,6 +11,46 @@ import { readGameVisualImageModel } from "./visual-policy.js";
 import { renderVisualCandidate } from "./visual-scene-renderer.js";
 import { mediaAttempts, VISUAL_LOCALIZATION_VERSION } from "./visual-media-repair.js";
 import type { VisualBoundaryGuard } from "./visual-execution-boundary.js";
+import { rollupVisualRepairJobCost } from "./visual-render-journal.js";
+import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
+import {
+  markActiveCreditHoldUncertainForTarget,
+  releaseActiveCreditHoldForTarget,
+  settleActiveCreditHoldForTarget,
+  type CreditMeteringTx,
+} from "./credit-metering.js";
+
+async function finalizeVisualRepairJobMetering(
+  tx: CreditMeteringTx,
+  jobId: string,
+  outcome: "ready" | "failed" | "needs_reconciliation",
+): Promise<void> {
+  const rollup = await rollupVisualRepairJobCost(tx, jobId);
+  if (outcome === "needs_reconciliation") {
+    await markActiveCreditHoldUncertainForTarget(tx, "visual_scene", jobId);
+    return;
+  }
+  if (outcome === "failed") {
+    if (rollup.attemptCount === 0 || (rollup.pricedCount === rollup.attemptCount && (rollup.costMicrousd ?? 0) === 0)) {
+      await releaseActiveCreditHoldForTarget(tx, "visual_scene", jobId);
+      return;
+    }
+    await settleActiveCreditHoldForTarget(tx, {
+      operationKind: "visual_scene",
+      targetId: jobId,
+      providerCostMicrousd: rollup.costMicrousd,
+      pricingSource: "visual-render-journal",
+    });
+    return;
+  }
+  const providerCostMicrousd = rollup.attemptCount === 0 ? 0 : rollup.costMicrousd;
+  await settleActiveCreditHoldForTarget(tx, {
+    operationKind: "visual_scene",
+    targetId: jobId,
+    providerCostMicrousd,
+    pricingSource: "visual-render-journal",
+  });
+}
 const jobs = schema.visualRepairJobs;
 const now = () => new Date().toISOString();
 const expiry = () => new Date(Date.now() + 60_000).toISOString();
@@ -51,6 +91,7 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
       await db.transaction(async tx => {
         await formGuard(tx);
         await tx.update(jobs).set({ status: "ready", step: "wolf form ready", finishedAt: now(), leaseUntil: null, owner: null }).where(eq(jobs.id, job.id));
+        await finalizeVisualRepairJobMetering(tx, job.id, "ready");
       });
       return;
     }
@@ -61,7 +102,9 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
     const [source] = job.sourceVersionId ? await db.select().from(schema.visualMediaVersions).where(and(eq(schema.visualMediaVersions.id, job.sourceVersionId), eq(schema.visualMediaVersions.gameId, job.gameId), eq(schema.visualMediaVersions.sceneId, job.sceneId))) : [];
     if ((job.mode === "harmonize" || job.sourceVersionId) && (!source?.shots || source.shots.mode === "portraits" || source.shots.groups.length < 2)) throw new Error("Saved harmonization panels are unavailable");
     const onStep = async (step: string) => { await db.transaction(async tx => { await guard(tx); await tx.update(jobs).set({ step, status: step.startsWith("verifying") ? "verifying" : "rendering" }).where(eq(jobs.id, job.id)); }); };
+    signal.throwIfAborted();
     const plan = source ? job.plan : await resolveVariants(db, job.gameId, job.plan, { signal, guard, sceneId, jobId: job.id, onStep, imageModel });
+    signal.throwIfAborted();
     const scene: StoredVisualScene = { ...original, plan, status: "preparing", candidateArtifactId: job.sourceImageId, repairMode: job.sourceImageId ? "verify" : "regenerate" };
     const result = await render(db, scene, signal, guard, { jobId: job.id, renderContext: job.renderContext, operationPrefix: `media:${job.id}`, reusePrefix: job.reusePrefix ?? undefined,
       sourcePanels: source?.shots?.groups,
@@ -76,19 +119,81 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
     if (result.shots) for (const shot of [...result.shots.groups, ...(result.shots.overview ? [result.shots.overview] : [])]) assertVisualShot(shot, ids);
     if (result.localization.anchors.length) assertVisualAnchors(result.localization.anchors, ids);
     const annotatedArtifactId = await storeVisualArtifact(db, job.gameId, await annotateVisualScene(await readVisualArtifact(db, job.gameId, result.imageArtifactId), result.localization.anchors));
-    await db.transaction(async tx => {
+    const autoPublishedAudience = await db.transaction(async tx => {
+      if (job.autoPublishVerified) {
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('visual-media'), hashtext(${job.gameId}))`);
+      }
       await guard(tx);
+      const completedAt = now();
       await tx.insert(schema.visualMediaVersions).values({ id: job.id, jobId: job.id, gameId: job.gameId, sceneId, version: job.version,
-        plan, imageArtifactId: result.imageArtifactId, annotatedArtifactId, localization: result.localization, shots: result.shots, verificationVersion: VISUAL_LOCALIZATION_VERSION, createdAt: now() });
-      await tx.update(jobs).set({ status: "ready", step: "ready for review", finishedAt: now(), leaseUntil: null, owner: null }).where(eq(jobs.id, job.id));
+        plan, imageArtifactId: result.imageArtifactId, annotatedArtifactId, localization: result.localization, shots: result.shots, verificationVersion: VISUAL_LOCALIZATION_VERSION, createdAt: completedAt });
+      let publishedAudience: "public" | "private" | null = null;
+      if (job.autoPublishVerified) {
+        const [gameRow] = await tx.select({ gameKind: schema.games.gameKind }).from(schema.games).where(eq(schema.games.id, job.gameId));
+        // Obey existing publication policy: Influence always publishes public; Werewolf publishes
+        // village scenes public and pack/hunt (non-village) scenes private.
+        publishedAudience = gameRow?.gameKind === "werewolf"
+          ? (plan.direction?.purpose === "werewolf-village" ? "public" : "private")
+          : "public";
+        const [lastPub] = await tx
+          .select({ revision: schema.visualMediaPublications.revision })
+          .from(schema.visualMediaPublications)
+          .where(eq(schema.visualMediaPublications.sceneId, sceneId))
+          .orderBy(desc(schema.visualMediaPublications.revision))
+          .limit(1);
+        await tx.insert(schema.visualMediaPublications).values({
+          id: randomUUID(),
+          gameId: job.gameId,
+          audience: publishedAudience,
+          sceneId,
+          versionId: job.id,
+          revision: (lastPub?.revision ?? 0) + 1,
+          operatorId: job.operatorId,
+          createdAt: completedAt,
+        });
+      }
+      await tx.update(jobs).set({
+        status: "ready",
+        step: publishedAudience === "public"
+          ? "ready and auto-published"
+          : publishedAudience === "private"
+            ? "ready and auto-published (private)"
+            : "ready for review",
+        finishedAt: completedAt,
+        leaseUntil: null,
+        owner: null,
+      }).where(eq(jobs.id, job.id));
+      await finalizeVisualRepairJobMetering(tx, job.id, "ready");
+      return publishedAudience;
     });
+    if (autoPublishedAudience === "public") {
+      await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: job.gameId });
+    }
   } catch (error) {
     const attempts = await mediaAttempts(db, `media:${job.id}`, job.gameId);
+    const preDispatchAbort = signal.aborted && attempts.length === 0;
     const uncertain = attempts.some(({ attempt: a }) => !a.reconciliation && (!a.receipt || a.receipt.chargeUncertain));
     console.error("[worker-error]", operationalError("visual-media-worker", "media_job_failed", "Visual media preparation failed.", error, { job_id: job.id }));
     // Losing ownership never allows an old worker to overwrite its successor.
-    await db.update(jobs).set({ status: uncertain ? "needs_reconciliation" : "failed", failure: error instanceof Error ? error.message : "Repair failed", finishedAt: now(), owner: null, leaseUntil: null })
-      .where(and(eq(jobs.id, job.id), eq(jobs.owner, job.owner!)));
+    const nextStatus = uncertain ? "needs_reconciliation" : "failed";
+    await db.transaction(async tx => {
+      const [updated] = await tx.update(jobs).set({
+        status: nextStatus,
+        failure: error instanceof Error ? error.message : preDispatchAbort ? "Visual repair aborted before dispatch" : "Repair failed",
+        finishedAt: now(),
+        owner: null,
+        leaseUntil: null,
+      })
+        .where(and(eq(jobs.id, job.id), eq(jobs.owner, job.owner!)))
+        .returning({ id: jobs.id });
+      if (updated) {
+        if (preDispatchAbort) {
+          await releaseActiveCreditHoldForTarget(tx, "visual_scene", job.id);
+        } else {
+          await finalizeVisualRepairJobMetering(tx, job.id, nextStatus);
+        }
+      }
+    });
   }
 }
 

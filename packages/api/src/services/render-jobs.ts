@@ -1,5 +1,6 @@
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { createHash, createHmac, randomBytes } from "node:crypto";
+import { computeRenderCostMicrousd } from "@influence/engine/credit-metering";
 import { decodeRenderInput, type RenderInput } from "@influence/engine/render-job";
 import { stableProductionJson } from "@influence/engine/production-moments/export";
 import {renderExecutionConfig,isLocalRenderExecution,studioRenderEnabled,renderWorkerDigest,type RenderExecution} from "@influence/engine/render-execution-config";
@@ -12,7 +13,68 @@ import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js
 import { postgameMediaPublicArtifactLocations, postgameMediaPublicStorageIdentity } from "./postgame-media-uploads.js";
 import { configuredAsyncJobsQueueUrl, fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 import { ordinaryGameFilter } from "./game-visibility.js";
+import {
+  estimateRenderOrderQuote,
+  findActiveCreditHoldForTarget,
+  releaseActiveCreditHoldForTarget,
+  renderJobHoldKey,
+  reserveCreditHold,
+  settleActiveCreditHoldForTarget,
+  type CreditMeteringDb,
+} from "./credit-metering.js";
 type JobDB=Pick<DrizzleDB,"select"|"insert"|"update">;
+
+const RENDER_PRICING_SOURCE = "aws-fargate-s3-2026-12";
+
+export function renderJobOperationKind(workload: "trailer" | "studio-export") {
+  return workload === "trailer" ? ("render_trailer" as const) : ("render_export" as const);
+}
+
+export function computeRenderJobAttemptCostMicrousd(
+  row: Pick<typeof schema.renderJobs.$inferSelect, "claimedAt" | "outputBytes">,
+  finishedAt: Date,
+): number {
+  if (!row.claimedAt) return 0;
+  const wallSeconds = Math.max(0, (finishedAt.getTime() - row.claimedAt.getTime()) / 1_000);
+  const egressBytes = typeof row.outputBytes === "number" && Number.isFinite(row.outputBytes) && row.outputBytes > 0
+    ? row.outputBytes
+    : 0;
+  return computeRenderCostMicrousd({ wallSeconds, egressBytes });
+}
+
+export async function finalizeRenderJobHold(
+  dbOrTx: CreditMeteringDb,
+  row: Pick<typeof schema.renderJobs.$inferSelect, "id" | "workload" | "claimedAt" | "outputBytes">,
+  outcome: "succeeded" | "failed" | "cancelled",
+  finishedAt: Date,
+): Promise<number> {
+  const opKind = renderJobOperationKind(row.workload);
+  if (!row.claimedAt) {
+    await releaseActiveCreditHoldForTarget(dbOrTx, opKind, row.id);
+    return 0;
+  }
+  const attemptCostMicrousd = computeRenderJobAttemptCostMicrousd(row, finishedAt);
+  if (outcome === "succeeded") {
+    await settleActiveCreditHoldForTarget(dbOrTx, {
+      operationKind: opKind,
+      targetId: row.id,
+      providerCostMicrousd: attemptCostMicrousd,
+      pricingSource: RENDER_PRICING_SOURCE,
+    });
+  } else {
+    const activeHold = await findActiveCreditHoldForTarget(dbOrTx, opKind, row.id);
+    if (activeHold) {
+      await settleActiveCreditHoldForTarget(dbOrTx, {
+        operationKind: opKind,
+        targetId: row.id,
+        providerCostMicrousd: attemptCostMicrousd,
+        pricingSource: RENDER_PRICING_SOURCE,
+        maxBilledMillicredits: activeHold.heldMillicredits,
+      });
+    }
+  }
+  return attemptCostMicrousd;
+}
 
 export class RenderJobError extends Error {
   constructor(message:string,readonly status:400|404|409=409) {super(message);}
@@ -123,8 +185,9 @@ export async function queueRenderJob(db:DrizzleDB,id:string) {
 export async function claimRenderJob(db:DrizzleDB,id:string,workerId:string,rendererDigest:string,executionId:string) {
   if(!/^[A-Za-z0-9._:-]{1,200}$/.test(workerId)) throw new RenderJobError("Invalid worker identity",400);
   const token=randomBytes(32).toString("hex");
+  const claimedAt=new Date();
   const [row]=await db.update(schema.renderJobs).set({state:"rendering",workerId,leaseHash:hash(token),leaseExpiresAt:leaseEnd(),
-    attempt:sql`${schema.renderJobs.attempt}+1`,updatedAt:time()}).where(and(eq(schema.renderJobs.id,id),ordinaryRenderFilter(db),
+    claimedAt,attempt:sql`${schema.renderJobs.attempt}+1`,updatedAt:claimedAt.toISOString()}).where(and(eq(schema.renderJobs.id,id),ordinaryRenderFilter(db),
     eq(schema.renderJobs.state,"queued"),eq(schema.renderJobs.executionId,executionId),eq(schema.renderJobs.rendererDigest,rendererDigest))).returning();
   if(!row) throw new RenderJobError("Execution is not claimable");
   if(!row.input) throw new RenderJobError("Render input is not prepared");
@@ -173,15 +236,43 @@ export async function verifyPendingRenderById(db:DrizzleDB,id:string) {
   const pending=and(eq(schema.renderJobs.id,job.id),eq(schema.renderJobs.state,"verifying"),eq(schema.renderJobs.executionId,job.executionId),eq(schema.renderJobs.leaseHash,job.leaseHash!));
   try {await verifyRenderObject(job.outputKey,{byteLength:job.outputBytes,sha256:job.outputHash});}
   catch(error) {
-    if(error instanceof RenderObjectIntegrityError)await db.update(schema.renderJobs).set({state:"failed",failure:"output_integrity",leaseExpiresAt:null,updatedAt:time()})
-      .where(pending);
+    if(error instanceof RenderObjectIntegrityError) {
+      await db.transaction(async tx => {
+        const finishedAt = new Date();
+        const attemptCost = computeRenderJobAttemptCostMicrousd(job, finishedAt);
+        const [updated] = await tx.update(schema.renderJobs).set({
+          state: "failed",
+          failure: "output_integrity",
+          leaseExpiresAt: null,
+          finishedAt,
+          costMicrousd: (job.costMicrousd ?? 0) + attemptCost,
+          updatedAt: finishedAt.toISOString(),
+        }).where(pending).returning();
+        if (updated) {
+          await finalizeRenderJobHold(tx, job, "failed", finishedAt);
+        }
+      });
+    }
     return; // transport failures retain durable verification intent
   }
   // Accepted finalization transfers ownership to the durable verifier. Worker
   // exit/lease expiry cannot discard uploaded output; cancel/retry still fence
   // completion through the current execution, state and lease identity.
-  await db.update(schema.renderJobs).set({state:"succeeded",progress:100,leaseExpiresAt:null,updatedAt:time()})
-    .where(pending);
+  await db.transaction(async tx => {
+    const finishedAt = new Date();
+    const attemptCost = computeRenderJobAttemptCostMicrousd(job, finishedAt);
+    const [updated] = await tx.update(schema.renderJobs).set({
+      state: "succeeded",
+      progress: 100,
+      leaseExpiresAt: null,
+      finishedAt,
+      costMicrousd: (job.costMicrousd ?? 0) + attemptCost,
+      updatedAt: finishedAt.toISOString(),
+    }).where(pending).returning();
+    if (updated) {
+      await finalizeRenderJobHold(tx, job, "succeeded", finishedAt);
+    }
+  });
 }
 export async function verifyPendingRenders(db:DrizzleDB) {
   const jobs=await db.select({id:schema.renderJobs.id}).from(schema.renderJobs).where(eq(schema.renderJobs.state,"verifying")).limit(2);
@@ -192,19 +283,30 @@ export async function cancelRenderJob(db:DrizzleDB,id:string) {
   await db.transaction(async tx=> {
     const [row]=await tx.select().from(schema.renderJobs).where(and(eq(schema.renderJobs.id,id),ordinaryRenderFilter(tx))).for("update");
     if(!row||["succeeded","failed","cancelled"].includes(row.state))return;
+    const finishedAt = new Date();
+    const attemptCost = computeRenderJobAttemptCostMicrousd(row, finishedAt);
     if(row.workload==="trailer") {
       if(row.sourceRenderVersion===null)throw new RenderJobError("Trailer source identity is unavailable");
       const [media]=await tx.select().from(schema.gamePostgameMedia).where(eq(schema.gamePostgameMedia.gameId,row.gameId)).for("update");
       if(media?.renderVersion===row.sourceRenderVersion && media.status==="ready") {
-        await tx.update(schema.renderJobs).set({state:"succeeded",progress:100,leaseExpiresAt:null,updatedAt:time()}).where(eq(schema.renderJobs.id,id));return;
+        await tx.update(schema.renderJobs).set({
+          state:"succeeded",progress:100,leaseExpiresAt:null,finishedAt,
+          costMicrousd:(row.costMicrousd ?? 0) + attemptCost,updatedAt:finishedAt.toISOString(),
+        }).where(eq(schema.renderJobs.id,id));
+        await finalizeRenderJobHold(tx, row, "succeeded", finishedAt);
+        return;
       }
       if(media?.renderVersion===row.sourceRenderVersion) {
         await tx.update(schema.gamePostgameMedia).set({status:"failed",failureCategory:"cancelled",failureMessage:"Render cancelled by producer",
-          leaseTokenHash:null,leaseExpiresAt:null,workerIdHash:null,updatedAt:time()}).where(eq(schema.gamePostgameMedia.gameId,row.gameId));
+          leaseTokenHash:null,leaseExpiresAt:null,workerIdHash:null,updatedAt:finishedAt.toISOString()}).where(eq(schema.gamePostgameMedia.gameId,row.gameId));
         invalidatedGameId = row.gameId;
       }
     }
-    await tx.update(schema.renderJobs).set({state:"cancelled",leaseExpiresAt:null,updatedAt:time()}).where(eq(schema.renderJobs.id,id));
+    await tx.update(schema.renderJobs).set({
+      state:"cancelled",leaseExpiresAt:null,finishedAt,
+      costMicrousd:(row.costMicrousd ?? 0) + attemptCost,updatedAt:finishedAt.toISOString(),
+    }).where(eq(schema.renderJobs.id,id));
+    await finalizeRenderJobHold(tx, row, "cancelled", finishedAt);
   });
   if (invalidatedGameId) {
     await refreshPublicProjectionsBestEffort(db, {
@@ -216,7 +318,27 @@ export async function cancelRenderJob(db:DrizzleDB,id:string) {
   return renderJobView(await renderJob(db,id));
 }
 export async function failRenderJob(db:DrizzleDB,id:string,token:string) {
-  const rows=await db.update(schema.renderJobs).set({state:"failed",failure:"worker_failed",leaseExpiresAt:null,updatedAt:time()}).where(active(id,token)).returning();
+  const rows = await db.transaction(async tx => {
+    const matching = await tx.select().from(schema.renderJobs).where(active(id, token)).for("update");
+    const updatedRows: Array<typeof schema.renderJobs.$inferSelect> = [];
+    const finishedAt = new Date();
+    for (const row of matching) {
+      const attemptCost = computeRenderJobAttemptCostMicrousd(row, finishedAt);
+      const [updated] = await tx.update(schema.renderJobs).set({
+        state: "failed",
+        failure: "worker_failed",
+        leaseExpiresAt: null,
+        finishedAt,
+        costMicrousd: (row.costMicrousd ?? 0) + attemptCost,
+        updatedAt: finishedAt.toISOString(),
+      }).where(eq(schema.renderJobs.id, row.id)).returning();
+      if (updated) {
+        await finalizeRenderJobHold(tx, row, "failed", finishedAt);
+        updatedRows.push(updated);
+      }
+    }
+    return updatedRows;
+  });
   for(const row of rows)await failAssignedTrailer(db,row);
 }
 export async function failAssignedTrailer(db:DrizzleDB,row:typeof schema.renderJobs.$inferSelect) {
@@ -241,15 +363,36 @@ export async function retryRenderJob(db:DrizzleDB,id:string,executionId:string,e
   if(row.executionId!==executionId)return renderJobView(row);
   if(!studioRenderEnabled(execution))throw new RenderJobError("Cloud exports are not selected for this environment");
   if(row.rendererDigest!==renderWorkerDigest(execution))throw new RenderJobError("Pinned renderer is unavailable; prepare a new export");
+  const reserveRetryHold = async (retried: typeof schema.renderJobs.$inferSelect) => {
+    if (!retried.requestedBy) return;
+    const [priorHold] = await db
+      .select({ studioSessionId: schema.creditHolds.studioSessionId })
+      .from(schema.creditHolds)
+      .where(and(eq(schema.creditHolds.operationKind, "render_export"), eq(schema.creditHolds.targetId, retried.id)))
+      .orderBy(desc(schema.creditHolds.createdAt))
+      .limit(1);
+    const quote = estimateRenderOrderQuote({ workload: "studio-export" });
+    await reserveCreditHold(db, {
+      idempotencyKey: renderJobHoldKey(retried.id, retried.executionId),
+      userId: retried.requestedBy,
+      studioSessionId: priorHold?.studioSessionId ?? null,
+      gameId: retried.gameId,
+      operationKind: "render_export",
+      targetId: retried.id,
+      holdMillicredits: quote.maxHoldMillicredits,
+      isProducer: true,
+    });
+  };
   if(!row.input) {
     if(!row.prepareInput)throw new RenderJobError("Frozen input files are unavailable; prepare a new render order");
     const [retried]=await db.update(schema.renderJobs).set({state:"preparing",executionId:crypto.randomUUID(),batchId:null,workerId:null,
-      leaseHash:null,leaseExpiresAt:null,progress:0,failure:null,outputKey:null,outputHash:null,outputBytes:null,receipt:null,updatedAt:time()})
+      leaseHash:null,leaseExpiresAt:null,claimedAt:null,finishedAt:null,progress:0,failure:null,outputKey:null,outputHash:null,outputBytes:null,receipt:null,updatedAt:time()})
       .where(and(eq(schema.renderJobs.id,id),eq(schema.renderJobs.executionId,executionId),sql`${schema.renderJobs.state} IN ('failed','cancelled')`)).returning();
     if(!retried) {
       const current=await renderJob(db,id);if(current.executionId!==executionId)return renderJobView(current);
       throw new RenderJobError("Only failed or cancelled exports can be retried");
     }
+    await reserveRetryHold(retried);
     if(configuredAsyncJobsQueueUrl()) {
       fireAndForgetAsyncJob("render_prepare",retried.id);
       return renderJobView(retried);
@@ -263,12 +406,13 @@ export async function retryRenderJob(db:DrizzleDB,id:string,executionId:string,e
     for(const file of input.files)await verifyRenderObject(inputKey(id,file.path),file);
   }catch {throw new RenderJobError("Frozen input files are unavailable; prepare a new render order");}
   const [retried]=await db.update(schema.renderJobs).set({state:"queued",executionId:crypto.randomUUID(),batchId:null,workerId:null,
-    leaseHash:null,leaseExpiresAt:null,progress:0,failure:null,outputKey:null,outputHash:null,outputBytes:null,receipt:null,updatedAt:time()})
+    leaseHash:null,leaseExpiresAt:null,claimedAt:null,finishedAt:null,progress:0,failure:null,outputKey:null,outputHash:null,outputBytes:null,receipt:null,updatedAt:time()})
     .where(and(eq(schema.renderJobs.id,id),eq(schema.renderJobs.executionId,executionId),sql`${schema.renderJobs.state} IN ('failed','cancelled')`)).returning();
   if(!retried) {
     const current=await renderJob(db,id);if(current.executionId!==executionId)return renderJobView(current);
     throw new RenderJobError("Only failed or cancelled exports can be retried");
   }
+  await reserveRetryHold(retried);
   fireAndForgetAsyncJob("render_dispatch",retried.id);
   return renderJobView(retried);
 }

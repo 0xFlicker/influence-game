@@ -13,6 +13,7 @@ import { reconcileScreenedAgents } from "./agent-screening-publication.js";
 import { claimAgentScreening, executeAgentScreening } from "./agent-screening-worker.js";
 import { processAgentVisualUpdate } from "./agent-visual-updates.js";
 import { runAudioTrack } from "./audio-tracks.js";
+import { runAudioClipRetakeJob } from "./audio-clip-retake.js";
 import {
   createGeminiBatchClient,
   nextBatchPollDelaySeconds,
@@ -88,6 +89,7 @@ const VALID_JOB_KINDS = new Set<AsyncJobKind>([
   "character_cutout_dispatch",
   "visual_repair",
   "audio_track",
+  "audio_clip_retake",
   "agent_screening",
   "championship_artwork",
   "account_deletion",
@@ -913,6 +915,58 @@ export async function executeAsyncJob(
         kind: envelope.kind,
         targetId: envelope.targetId,
         status: claimed ? "processed" : "idle",
+      };
+    }
+
+    case "audio_clip_retake": {
+      const targetJobId = UUID_RE.test(envelope.targetId) ? envelope.targetId : undefined;
+      const outcome = await runAudioClipRetakeJob(db, {
+        onlyJobId: targetJobId,
+        signal,
+      });
+      if (outcome === "interrupted" || outcome === "requeued") {
+        return {
+          kind: envelope.kind,
+          targetId: envelope.targetId,
+          status: outcome,
+        };
+      }
+      const [remaining] = await db
+        .select({ id: schema.audioClipRetakeJobs.id })
+        .from(schema.audioClipRetakeJobs)
+        .where(
+          sql`${schema.audioClipRetakeJobs.status} = 'queued' OR (${schema.audioClipRetakeJobs.status} = 'running' AND (${schema.audioClipRetakeJobs.leaseUntil} IS NULL OR ${schema.audioClipRetakeJobs.leaseUntil} <= now()))`,
+        )
+        .orderBy(asc(schema.audioClipRetakeJobs.createdAt), asc(schema.audioClipRetakeJobs.id))
+        .limit(1);
+      if (remaining) {
+        await enqueueAsyncJobIfConfigured("audio_clip_retake", remaining.id, {
+          delaySeconds: outcome === "processed" ? 1 : 2,
+        });
+      } else {
+        const [activeLease] = await db
+          .select({
+            id: schema.audioClipRetakeJobs.id,
+            leaseUntil: schema.audioClipRetakeJobs.leaseUntil,
+          })
+          .from(schema.audioClipRetakeJobs)
+          .where(
+            and(
+              eq(schema.audioClipRetakeJobs.status, "running"),
+              sql`${schema.audioClipRetakeJobs.leaseUntil} IS NOT NULL AND ${schema.audioClipRetakeJobs.leaseUntil} > now()`,
+            ),
+          )
+          .orderBy(asc(schema.audioClipRetakeJobs.leaseUntil))
+          .limit(1);
+        if (activeLease) {
+          const delaySeconds = leaseFollowUpDelaySeconds(activeLease.leaseUntil) ?? 2;
+          await enqueueAsyncJobIfConfigured("audio_clip_retake", activeLease.id, { delaySeconds });
+        }
+      }
+      return {
+        kind: envelope.kind,
+        targetId: envelope.targetId,
+        status: outcome,
       };
     }
 

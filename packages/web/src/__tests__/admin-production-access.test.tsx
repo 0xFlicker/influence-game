@@ -47,6 +47,10 @@ test("cached Producer capabilities cannot retain editorial or Werewolf recovery 
   globalThis.fetch = Object.assign(async (input: string | URL | Request) => {
     const url = String(input), id = url.includes("/wolf") ? "wolf" : "influence";
     if (url.endsWith("/source") || url.includes("/source?")) return new Promise<Response>(() => {});
+    if (url.includes("/api/admin/production/session-spend")) {
+      const sessionId = new URL(url, "http://localhost").searchParams.get("sessionId") ?? "11111111-1111-4111-8111-111111111111";
+      return Response.json({ sessionId, heldMillicredits: 0, settledMillicredits: 0, providerCostMicrousd: 0, activeHolds: 0, unpricedCount: 0, uncertainCount: 0, byKind: {} });
+    }
     if (url.includes("/api/admin/production/tasks")) return Response.json({ tasks: [], summary: { active: 0, failed: 0, needsReconciliation: 0, succeeded: 0 }, stalePins: { visualsBehind: false, audioBehind: false } });
     if (url.includes("/recovery?")) return Response.json({ gameId: id, status: "suspended", recovery: null, formJob: null, unresolvedForm: false, attempts: [], nextOffset: null });
     if (url === "/api/admin/games/influence/visual") return Response.json({ gameId: id, gameStatus: "completed", policy: "best_effort", assets: null, pause: null,
@@ -129,6 +133,10 @@ test("cached Producer capabilities cannot retain editorial or Werewolf recovery 
     }
     if (url.includes("/diary-highlights")) return Response.json({ gameId: "influence", slug: "influence", status: "completed", revision: 0, source: "original", publishedAt: null, publishedBy: null, totalExchanges: 0, liveCount: 0, exchanges: [] });
     if (url.endsWith("/source") || url.includes("/source?")) return new Promise<Response>(() => {});
+    if (url.includes("/api/admin/production/session-spend")) {
+      const sessionId = new URL(url, "http://localhost").searchParams.get("sessionId") ?? "11111111-1111-4111-8111-111111111111";
+      return Response.json({ sessionId, heldMillicredits: 0, settledMillicredits: 0, providerCostMicrousd: 0, activeHolds: 0, unpricedCount: 0, uncertainCount: 0, byKind: {} });
+    }
     if (url.includes("/api/admin/production/tasks")) return Response.json({ tasks: [], summary: { active: 0, failed: 0, needsReconciliation: 0, succeeded: 0 }, stalePins: { visualsBehind: false, audioBehind: false } });
     return Response.json({ id: "influence", slug: "influence", gameKind: "influence", status: "completed", title: null,
       hidden: false, playerCount: 6, needsAttention: false, capabilities: { editorial: true, visualRead: true, episodeEdit: true, trailerRead: true, trailerRender: true, influenceRecovery: false } });
@@ -138,11 +146,19 @@ test("cached Producer capabilities cannot retain editorial or Werewolf recovery 
   view.rerender(ui("running-influence"));
   await waitFor(() => expect(view.getByText(/The Studio editing deck unlocks once this game completes or pauses for visual recovery\./)).toBeTruthy());
   expect(view.queryByText(/Studio editing requires the producer role/)).toBeNull();
-  // Completed Influence game exposes Diary Room curation in the Neon Studio Deck header & Ops drawer.
+  // Completed Influence game exposes Diary Room curation & dedicated credit slot in the Neon Studio Deck header.
   client.clear();
   view.rerender(ui("influence"));
   await waitFor(() => expect(view.getByRole("button", { name: "Diary Room" })).toBeTruthy());
+  const creditSlot = view.container.querySelector("[data-studio-credit-slot]");
+  expect(creditSlot?.parentElement?.tagName).toBe("HEADER");
+  expect(creditSlot?.querySelector("[data-studio-session-spend-pill]")).toBeTruthy();
   fireEvent.click(view.getByRole("button", { name: "Diary Room" }));
   await waitFor(() => expect(view.getByRole("dialog", { name: "Diary Room" })).toBeTruthy());
-  client.clear();
+  await act(async () => {
+    view.unmount();
+    await client.cancelQueries();
+    client.clear();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
 });

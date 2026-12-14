@@ -14,6 +14,7 @@ import {
   buildStudioTasksUrl,
   fetchStudioTasks,
   formatStudioTaskCost,
+  formatStudioTaskCreditBadge,
   formatStudioTaskProgress,
   studioTaskTone,
   studioTasksRefetchInterval,
@@ -21,10 +22,16 @@ import {
 } from "@/lib/production-studio-tasks";
 import {
   AlertIcon,
+  AudioIcon,
   CheckIcon,
   CloseIcon,
   DownloadIcon,
+  ExportIcon,
+  ImageIcon,
+  MicIcon,
   RefreshIcon,
+  ScissorsIcon,
+  TagIcon,
   TasksIcon,
 } from "@/components/studio/studio-icons";
 import { useAdminSession } from "../admin-session";
@@ -58,7 +65,26 @@ export interface StudioTaskDrawerProps {
   onRefreshPins: () => Promise<void>;
   onClose: () => void;
   onJumpToVisual?: (sceneKey?: string) => void;
+  onJumpToAudioBeat?: (momentId?: string) => void;
   onJumpToHouseCuts?: () => void;
+}
+
+function TaskKindIcon({ kind }: { kind: StudioTaskItem["kind"] }) {
+  switch (kind) {
+    case "audio_clip_retake":
+      return <MicIcon size={12} />;
+    case "audio_track":
+      return <AudioIcon size={12} />;
+    case "visual_scene":
+      return <ImageIcon size={12} />;
+    case "render_export":
+    case "render_trailer":
+      return <ExportIcon size={12} />;
+    case "house_cut":
+      return <ScissorsIcon size={12} />;
+    case "episode_name":
+      return <TagIcon size={12} />;
+  }
 }
 
 export function StudioTaskDrawer({
@@ -72,6 +98,7 @@ export function StudioTaskDrawer({
   onRefreshPins,
   onClose,
   onJumpToVisual,
+  onJumpToAudioBeat,
   onJumpToHouseCuts,
 }: StudioTaskDrawerProps) {
   const session = useAdminSession();
@@ -266,34 +293,52 @@ export function StudioTaskDrawer({
           filtered.map((task) => {
             const tone = studioTaskTone(task.status);
             const progressLabel = formatStudioTaskProgress(task);
+            const creditBadge = formatStudioTaskCreditBadge(task);
             const costLabel = formatStudioTaskCost(task.costUsd, task.budgetUsd);
             const busy = actionBusyId === task.id;
             const isRender = task.kind === "render_export" || task.kind === "render_trailer";
             const visualJumpable = task.kind === "visual_scene" && Boolean(onJumpToVisual);
+            const retakeJumpable = task.kind === "audio_clip_retake" && Boolean(onJumpToAudioBeat);
+            const cardClickable = visualJumpable || retakeJumpable;
             return (
               <article
                 key={task.id}
                 className={styles.taskCard}
                 data-tone={tone}
+                data-task-kind={task.kind}
                 data-task-id={task.id}
-                data-clickable={visualJumpable || undefined}
+                data-clickable={cardClickable || undefined}
                 onClick={
-                  visualJumpable
+                  cardClickable
                     ? (event) => {
                         if (event.target instanceof Element && event.target.closest("button,a")) return;
-                        onJumpToVisual?.(task.target.sceneKey);
+                        if (visualJumpable) onJumpToVisual?.(task.target.sceneKey);
+                        else if (retakeJumpable) onJumpToAudioBeat?.(task.target.momentId);
                       }
                     : undefined
                 }
               >
                 <div className={styles.taskCardHead}>
                   <div>
-                    <span className={styles.taskKind}>{STUDIO_TASK_KIND_LABELS[task.kind]}</span>
+                    <span className={styles.taskKind} data-kind={task.kind}>
+                      <TaskKindIcon kind={task.kind} />
+                      <span>{STUDIO_TASK_KIND_LABELS[task.kind]}</span>
+                    </span>
                     {task.target.label && <strong className={styles.taskTarget}>{task.target.label}</strong>}
                   </div>
-                  <span className={styles.taskStatusBadge} data-tone={tone}>
-                    {STUDIO_TASK_STATUS_LABELS[task.status]}
-                  </span>
+                  <div className={styles.taskHeadBadges}>
+                    {creditBadge && (
+                      <span
+                        className={creditBadge.unpriced ? styles.unpricedBadge : styles.taskCreditBadge}
+                        data-studio-task-credit-badge
+                      >
+                        {creditBadge.label}
+                      </span>
+                    )}
+                    <span className={styles.taskStatusBadge} data-tone={tone}>
+                      {STUDIO_TASK_STATUS_LABELS[task.status]}
+                    </span>
+                  </div>
                 </div>
 
                 {(progressLabel || task.progress.pct !== null) && (
@@ -366,6 +411,15 @@ export function StudioTaskDrawer({
                         onClick={() => onJumpToVisual(task.target.sceneKey)}
                       >
                         Inspect scene
+                      </button>
+                    )}
+                    {task.kind === "audio_clip_retake" && onJumpToAudioBeat && (
+                      <button
+                        type="button"
+                        className={styles.subtleButton}
+                        onClick={() => onJumpToAudioBeat(task.target.momentId)}
+                      >
+                        Open beat audio
                       </button>
                     )}
                     {task.kind === "house_cut" && onJumpToHouseCuts && (

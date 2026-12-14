@@ -38,6 +38,7 @@
     "./production-moments/influence-source": "./src/production-moments/influence-source.ts",
     "./production-moments/werewolf-source": "./src/production-moments/werewolf-source.ts",
     "./production-studio-contracts": "./src/production-studio-contracts.ts",
+    "./credit-metering": "./src/credit-metering.ts",
     "./werewolf": "./src/werewolf/index.ts",
     "./werewolf/strategy": "./src/werewolf/strategy.ts",
     "./werewolf/types": "./src/werewolf/types.ts",

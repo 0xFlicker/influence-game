@@ -1499,6 +1499,13 @@
       "when": 1797120000001,
       "tag": "0213_render_jobs_preparing",
       "breakpoints": true
+    },
+    {
+      "idx": 214,
+      "version": "7",
+      "when": 1797120000002,
+      "tag": "0214_studio_metering_and_media",
+      "breakpoints": true
     }
   ]
 }

@@ -13,6 +13,12 @@ import {InfluenceProductionSourceError} from "./influence-production-source.js";
 import {WerewolfGameError} from "./werewolf-games.js";
 import {configuredAsyncJobsQueueUrl,fireAndForgetAsyncJob} from "./cloud-job-dispatcher.js";
 import {createPreparingRenderJob,ordinaryRenderFilter,queueRenderJob,renderJob,renderJobView,RenderJobError} from "./render-jobs.js";
+import {
+  estimateRenderOrderQuote,
+  releaseActiveCreditHoldForTarget,
+  renderJobHoldKey,
+  reserveCreditHold,
+} from "./credit-metering.js";
 
 export const renderOrderHash=(value:unknown)=>createHash("sha256").update(stableProductionJson(value)).digest("hex");
 export async function findProductionRenderOrder(db:DrizzleDB,userId:string,requestKey:string,requestHash:string) {
@@ -65,13 +71,26 @@ export async function prepareRenderOrderJob(
     return { outcome: "idle" };
   }
   const failJob = async (failure: string): Promise<RenderPrepareOutcome> => {
-    await db.update(schema.renderJobs)
-      .set({ state: "failed", failure, updatedAt: new Date().toISOString() })
-      .where(and(
-        eq(schema.renderJobs.id, row.id),
-        eq(schema.renderJobs.executionId, row.executionId),
-        eq(schema.renderJobs.state, "preparing"),
-      ));
+    await db.transaction(async tx => {
+      const finishedAt = new Date();
+      const [updated] = await tx.update(schema.renderJobs)
+        .set({
+          state: "failed",
+          failure,
+          finishedAt,
+          costMicrousd: row.costMicrousd ?? 0,
+          updatedAt: finishedAt.toISOString(),
+        })
+        .where(and(
+          eq(schema.renderJobs.id, row.id),
+          eq(schema.renderJobs.executionId, row.executionId),
+          eq(schema.renderJobs.state, "preparing"),
+        ))
+        .returning({ id: schema.renderJobs.id });
+      if (updated) {
+        await releaseActiveCreditHoldForTarget(tx, "render_export", row.id);
+      }
+    });
     return { outcome: "failed", failure };
   };
   try {
@@ -142,7 +161,7 @@ export async function prepareRenderOrderJob(
  * configured).
  */
 export async function orderProductionRender(db:DrizzleDB,userId:string,gameId:string,args:{descriptor:unknown;requestKey:string;files?:RenderFile[]},
-  options:{execution?:RenderExecution;requestHash?:string}={}) {
+  options:{execution?:RenderExecution;requestHash?:string;studioSessionId?:string}={}) {
   if(!(await getPermissionsForUser(db,userId)).roles.includes("producer"))throw new RenderJobError("Current producer access required",404);
   let descriptor: ProductionExportDescriptor;
   try { descriptor = decodeProductionExport(args.descriptor); }
@@ -173,12 +192,26 @@ export async function orderProductionRender(db:DrizzleDB,userId:string,gameId:st
   const files=args.files ?? [],imports=descriptor.recordings.filter(r=>!r.versionId);
   const hashes=new Set(imports.map(r=>r.sha256));
   if(files.length!==hashes.size||files.some(f=>f.path!==`assets/${f.sha256}`||!hashes.has(f.sha256)))throw new RenderJobError("Upload files must match the selected imported recordings",400);
-  const job=await createPreparingRenderJob(db,{
-    gameId,
-    userId,
-    requestKey:args.requestKey,
-    rendererDigest:digest,
-    prepareInput:{version:1,descriptor,files,requestHash},
+  const quote = estimateRenderOrderQuote({ momentCount: descriptor.momentIds.length, workload: "studio-export" });
+  const job = await db.transaction(async tx => {
+    const created = await createPreparingRenderJob(tx,{
+      gameId,
+      userId,
+      requestKey:args.requestKey,
+      rendererDigest:digest,
+      prepareInput:{version:1,descriptor,files,requestHash},
+    });
+    await reserveCreditHold(tx, {
+      idempotencyKey: renderJobHoldKey(created.id, created.executionId),
+      userId,
+      studioSessionId: options.studioSessionId ?? null,
+      gameId,
+      operationKind: "render_export",
+      targetId: created.id,
+      holdMillicredits: quote.maxHoldMillicredits,
+      isProducer: true,
+    });
+    return created;
   });
   if(configuredAsyncJobsQueueUrl()) {
     fireAndForgetAsyncJob("render_prepare", job.id);

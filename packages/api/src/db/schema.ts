@@ -2870,6 +2870,9 @@ export const renderJobs = pgTable("render_jobs", {
   outputKey: text("output_key"),
   outputHash: text("output_hash"),
   outputBytes: bigint("output_bytes", {mode:"number"}),
+  claimedAt: timestamp("claimed_at", { withTimezone: true }),
+  finishedAt: timestamp("finished_at", { withTimezone: true }),
+  costMicrousd: bigint("cost_microusd", { mode: "number" }),
   createdAt: text("created_at").notNull().default(sql`now()::text`),
   updatedAt: text("updated_at").notNull().default(sql`now()::text`),
 }, t => [unique("render_jobs_request_idx").on(t.requestedBy,t.requestKey).nullsNotDistinct(),
@@ -2879,6 +2882,7 @@ export const renderJobs = pgTable("render_jobs", {
   check("render_jobs_workload_check",sql`${t.workload} IN ('trailer','studio-export')`),
   check("render_jobs_state_check",sql`${t.state} IN ('preparing','uploading_inputs','queued','rendering','uploading','verifying','succeeded','failed','cancelled')`),
   check("render_jobs_input_state_check",sql`(${t.state} IN ('preparing','failed','cancelled') OR ${t.input} IS NOT NULL) AND (${t.state} <> 'preparing' OR ${t.prepareInput} IS NOT NULL)`),
+  check("render_jobs_cost_microusd_check", sql`${t.costMicrousd} IS NULL OR ${t.costMicrousd} >= 0`),
 ]);
 
 export const gamePostgameMedia = pgTable("game_postgame_media", {
@@ -4370,9 +4374,11 @@ export const visualRepairJobs = pgTable("visual_repair_jobs", {
   status: text("status").notNull().$type<"queued" | "rendering" | "verifying" | "ready" | "failed" | "needs_reconciliation">(),
   step: text("step").notNull().default("queued"), failure: text("failure"),
   owner: text("owner"), leaseUntil: text("lease_until"), fallbackUsed: boolean("fallback_used").notNull().default(false),
+  costMicrousd: bigint("cost_microusd", { mode: "number" }),
+  autoPublishVerified: boolean("auto_publish_verified").notNull().default(false),
   createdAt: text("created_at").notNull(), startedAt: text("started_at"), finishedAt: text("finished_at"),
 }, (t) => [
-  ...payloadChecks("visual_repair_jobs", { renderContext: [t.renderContext, "json-gzip"] }),check("visual_repair_jobs_mode_check",sql`${t.mode} IN ('regenerate','harmonize','verify','continue','review','forms')`), check("visual_repair_job_target", sql`(${t.mode} = 'forms' AND ${t.sceneId} IS NULL) OR (${t.mode} <> 'forms' AND ${t.sceneId} IS NOT NULL)`), unique("visual_repair_version_unique").on(t.sceneId, t.version),
+  ...payloadChecks("visual_repair_jobs", { renderContext: [t.renderContext, "json-gzip"] }),check("visual_repair_jobs_mode_check",sql`${t.mode} IN ('regenerate','harmonize','verify','continue','review','forms')`), check("visual_repair_job_target", sql`(${t.mode} = 'forms' AND ${t.sceneId} IS NULL) OR (${t.mode} <> 'forms' AND ${t.sceneId} IS NOT NULL)`), check("visual_repair_jobs_cost_microusd_check", sql`${t.costMicrousd} IS NULL OR ${t.costMicrousd} >= 0`), unique("visual_repair_version_unique").on(t.sceneId, t.version),
   uniqueIndex("visual_repair_active_unique").on(t.sceneId).where(sql`${t.status} IN ('queued','rendering','verifying')`)]);
 
 export const visualMediaVersions = pgTable("visual_media_versions", {
@@ -4571,12 +4577,15 @@ export const houseCutJobs = pgTable("house_cut_jobs", {
   publication: payloadColumn("publication_object", "json-gzip").$type<StoredPayload<import("@influence/engine/house-cuts/publication").HouseCutsPublication>>(),
   leaseToken: uuid("lease_token"), leaseUntil: timestamp("lease_until", { withTimezone: true }),
   failure: text("failure"),
+  requestedBy: text("requested_by"),
+  costMicrousd: bigint("cost_microusd", { mode: "number" }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 }, t => [
   ...payloadChecks("house_cut_jobs", { source: [t.source, "json-gzip"], journal: [t.journal, "json-gzip"], publication: [t.publication, "json-gzip"] }),unique("house_cut_game_audience").on(t.gameId, t.audience),
   check("house_cut_audience", sql`${t.audience} IN ('public','mystery','omniscient')`),
-  check("house_cut_status", sql`${t.status} IN ('queued','running','ready','failed')`)]);
+  check("house_cut_status", sql`${t.status} IN ('queued','running','ready','failed')`),
+  check("house_cut_jobs_cost_microusd_check", sql`${t.costMicrousd} IS NULL OR ${t.costMicrousd} >= 0`)]);
 
 /** Optional immutable derivatives; never game execution authority. */
 export const characterCutouts = pgTable("character_cutouts", {
@@ -4634,6 +4643,7 @@ export const gameAudioTracks = pgTable("game_audio_tracks", {
   id: uuid("id").primaryKey().defaultRandom(),
   gameId: text("game_id").notNull().references(() => games.id, { onDelete: "cascade" }),
   mode: text("mode").notNull().$type<"live" | "backfill">(),
+  coverage: text("coverage").notNull().default("full").$type<"full" | "partial">(),
   geminiDeliveryMode: text("gemini_delivery_mode").notNull().default("flex").$type<import("../services/audio-provider.js").GeminiAudioDeliveryMode>(),
   geminiBatchState: jsonb("gemini_batch_state").$type<import("../services/audio-gemini-batch.js").GeminiAudioBatchState | null>(),
   status: text("status").notNull().default("queued").$type<"queued" | "running" | "failed" | "ready">(),
@@ -4658,6 +4668,7 @@ export const gameAudioTracks = pgTable("game_audio_tracks", {
   check("audio_tracks_budget",sql`${table.budgetUsd} >= 0 and ${table.budgetUsd} < 'Infinity'::float8`),
   check("audio_tracks_characters",sql`${table.reservedCharacters} >= 0`),
   check("audio_tracks_mode", sql`${table.mode} in ('live','backfill')`),
+  check("audio_tracks_coverage_check", sql`${table.coverage} IN ('full', 'partial')`),
   check("audio_tracks_gemini_delivery_mode", sql`${table.geminiDeliveryMode} in ('flex','flex_fallback','standard','batch')`),
   check("audio_tracks_status", sql`${table.status} in ('queued','running','failed','ready')`),
   ...payloadChecks("game_audio_tracks", { voices: [table.voices, "json-gzip"], manifest: [table.manifest, "json-gzip"] }),
@@ -4705,14 +4716,19 @@ export const gameAudioVersions = pgTable("game_audio_versions", {
   id: uuid("id").primaryKey().defaultRandom(),
   clipId: uuid("clip_id").notNull().references(():AnyPgColumn => gameAudioClips.id, { onDelete: "cascade" }),
   recipeHash: text("recipe_hash").notNull(),
+  recipe: payloadColumn("recipe_object", "json-gzip").$type<StoredPayload<import("../services/audio-source.js").AudioClipRecipe & { direction?: import("@influence/engine/audio-delivery").NormalizedAudioClipDirection }>>(),
+  directionMeta: jsonb("direction_meta").$type<import("@influence/engine/production-studio-contracts").AudioClipTakeDirectionMeta | null>(),
+  costMicrousd: bigint("cost_microusd", { mode: "number" }),
+  unpriced: boolean("unpriced").notNull().default(false),
   audio: payloadColumn("audio_object", "binary").notNull().$type<StoredPayload<Buffer>>(),
   durationMs: doublePrecision("duration_ms").notNull(),
   contentType: text("content_type").notNull().default("audio/mpeg"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 }, table => [
-  ...payloadChecks("game_audio_versions", { audio: [table.audio, "binary"] }),
+  ...payloadChecks("game_audio_versions", { audio: [table.audio, "binary"], recipe: [table.recipe, "json-gzip"] }),
   unique("audio_versions_clip_id").on(table.clipId,table.id),
   check("audio_versions_duration", sql`${table.durationMs} > 0 and ${table.durationMs} < 'Infinity'::float8`),
+  check("game_audio_versions_cost_microusd_check", sql`${table.costMicrousd} IS NULL OR ${table.costMicrousd} >= 0`),
 ]);
 
 export const gameAudioAttempts = pgTable("game_audio_attempts", {
@@ -4721,6 +4737,9 @@ export const gameAudioAttempts = pgTable("game_audio_attempts", {
   leaseId: uuid("lease_id").notNull(),
   status: text("status").notNull().$type<"dispatched" | "failed" | "succeeded">(),
   billableCharacters: integer("billable_characters").notNull(),
+  costMicrousd: bigint("cost_microusd", { mode: "number" }),
+  provider: text("provider"),
+  serviceTier: text("service_tier"),
   evidence: payloadColumn("evidence_object", "json-gzip").$type<StoredPayload<Record<string, unknown>>>(),
   responseAudio:payloadColumn("response_audio_object","binary").$type<StoredPayload<Buffer>>(),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
@@ -4728,6 +4747,7 @@ export const gameAudioAttempts = pgTable("game_audio_attempts", {
   ...payloadChecks("game_audio_attempts", { evidence: [table.evidence, "json-gzip"], responseAudio:[table.responseAudio,"binary"] }),
   check("audio_attempts_characters",sql`${table.billableCharacters} >= 0`),
   check("audio_attempts_status", sql`${table.status} in ('dispatched','failed','succeeded')`),
+  check("game_audio_attempts_cost_microusd_check", sql`${table.costMicrousd} IS NULL OR ${table.costMicrousd} >= 0`),
 ]);
 
 /** Competition membership is independent of games.seasonId and its rating semantics. */
@@ -5070,6 +5090,119 @@ export const gameDiaryHighlightPublications = pgTable("game_diary_highlight_publ
   index("game_diary_highlight_publications_game_created_idx").on(table.gameId, table.createdAt),
   check("game_diary_highlight_publications_revision_positive_check", sql`${table.revision} > 0`),
   check("game_diary_highlight_publications_source_check", sql`${table.source} IN ('producer', 'house_backfill')`),
+]);
+
+export const audioClipRetakeJobs = pgTable("audio_clip_retake_jobs", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  gameId: text("game_id").notNull().references(() => games.id, { onDelete: "cascade" }),
+  trackId: uuid("track_id").references(() => gameAudioTracks.id, { onDelete: "set null" }),
+  operatorId: text("operator_id").notNull(),
+  requestId: text("request_id").notNull(),
+  studioSessionId: uuid("studio_session_id"),
+  status: text("status").notNull().default("queued").$type<"queued" | "running" | "ready" | "failed">(),
+  momentCount: integer("moment_count").notNull(),
+  primaryMomentId: text("primary_moment_id"),
+  completedCount: integer("completed_count").notNull().default(0),
+  failedCount: integer("failed_count").notNull().default(0),
+  provider: text("provider"),
+  serviceTier: text("service_tier"),
+  autoActivate: boolean("auto_activate").notNull().default(true),
+  requestPayload: payloadColumn("request_payload_object", "json-gzip").$type<StoredPayload<Record<string, unknown>>>(),
+  costMicrousd: bigint("cost_microusd", { mode: "number" }),
+  failure: text("failure"),
+  leaseUntil: timestamp("lease_until", { withTimezone: true }),
+  owner: text("owner"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  finishedAt: timestamp("finished_at", { withTimezone: true }),
+}, (table) => [
+  unique("audio_clip_retake_jobs_request_unique").on(table.gameId, table.operatorId, table.requestId),
+  index("audio_clip_retake_jobs_game_status_idx").on(table.gameId, table.status, table.updatedAt),
+  index("audio_clip_retake_jobs_status_lease_idx").on(table.status, table.leaseUntil),
+  check("audio_clip_retake_jobs_status_check", sql`${table.status} IN ('queued', 'running', 'ready', 'failed')`),
+  check("audio_clip_retake_jobs_moment_count_check", sql`${table.momentCount} > 0`),
+  check("audio_clip_retake_jobs_completed_count_check", sql`${table.completedCount} >= 0`),
+  check("audio_clip_retake_jobs_failed_count_check", sql`${table.failedCount} >= 0`),
+  check("audio_clip_retake_jobs_cost_microusd_check", sql`${table.costMicrousd} IS NULL OR ${table.costMicrousd} >= 0`),
+  ...payloadChecks("audio_clip_retake_jobs", { requestPayload: [table.requestPayload, "json-gzip"] }),
+]);
+
+export const creditAccounts = pgTable("credit_accounts", {
+  userId: text("user_id").primaryKey(),
+  tier: text("tier").notNull().default("free").$type<import("@influence/engine/credit-metering").CreditTier>(),
+  billingMode: text("billing_mode").notNull().default("credit_enforced").$type<import("@influence/engine/credit-metering").CreditBillingMode>(),
+  purchasedMillicredits: bigint("purchased_millicredits", { mode: "number" }).notNull().default(0),
+  grantMillicredits: bigint("grant_millicredits", { mode: "number" }).notNull().default(0),
+  heldMillicredits: bigint("held_millicredits", { mode: "number" }).notNull().default(0),
+  monthlyAllowanceMillicredits: bigint("monthly_allowance_millicredits", { mode: "number" }).notNull().default(0),
+  periodStart: timestamp("period_start", { withTimezone: true }).notNull().defaultNow(),
+  stripeCustomerId: text("stripe_customer_id"),
+  paused: boolean("paused").notNull().default(false),
+  version: integer("version").notNull().default(0),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  check("credit_accounts_tier_check", sql`${table.tier} IN ('free', 'pro_viewer', 'producer')`),
+  check("credit_accounts_billing_mode_check", sql`${table.billingMode} IN ('credit_enforced', 'admin_metered', 'exempt')`),
+  check("credit_accounts_purchased_check", sql`${table.purchasedMillicredits} >= 0`),
+  check("credit_accounts_grant_check", sql`${table.grantMillicredits} >= 0`),
+  check("credit_accounts_held_check", sql`${table.heldMillicredits} >= 0`),
+  check("credit_accounts_monthly_allowance_check", sql`${table.monthlyAllowanceMillicredits} >= 0`),
+  check("credit_accounts_version_check", sql`${table.version} >= 0`),
+]);
+
+export const creditHolds = pgTable("credit_holds", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  idempotencyKey: text("idempotency_key").notNull().unique(),
+  userId: text("user_id").notNull(),
+  studioSessionId: uuid("studio_session_id"),
+  gameId: text("game_id").references(() => games.id, { onDelete: "set null" }),
+  operationKind: text("operation_kind").notNull().$type<import("@influence/engine/credit-metering").CreditOperationKind>(),
+  targetId: text("target_id").notNull(),
+  heldMillicredits: bigint("held_millicredits", { mode: "number" }).notNull(),
+  state: text("state").notNull().$type<import("@influence/engine/credit-metering").CreditHoldState>(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  settledAt: timestamp("settled_at", { withTimezone: true }),
+}, (table) => [
+  index("credit_holds_user_session_state_idx").on(table.userId, table.studioSessionId, table.state),
+  index("credit_holds_operation_target_idx").on(table.operationKind, table.targetId),
+  check(
+    "credit_holds_operation_kind_check",
+    sql`${table.operationKind} IN ('visual_scene', 'audio_track', 'audio_clip_retake', 'render_export', 'render_trailer', 'house_cut', 'episode_name', 'studio_copilot')`,
+  ),
+  check("credit_holds_held_millicredits_check", sql`${table.heldMillicredits} >= 0`),
+  check("credit_holds_state_check", sql`${table.state} IN ('held', 'captured', 'released', 'uncertain')`),
+]);
+
+export const creditLedgerEntries = pgTable("credit_ledger_entries", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  userId: text("user_id").notNull(),
+  studioSessionId: uuid("studio_session_id"),
+  holdId: uuid("hold_id").references(() => creditHolds.id, { onDelete: "restrict" }),
+  gameId: text("game_id").references(() => games.id, { onDelete: "set null" }),
+  operationKind: text("operation_kind").notNull().$type<import("@influence/engine/credit-metering").CreditOperationKind>(),
+  targetId: text("target_id").notNull(),
+  entryType: text("entry_type").notNull().$type<import("@influence/engine/credit-metering").CreditLedgerEntryType>(),
+  providerCostMicrousd: bigint("provider_cost_microusd", { mode: "number" }),
+  billedMillicredits: bigint("billed_millicredits", { mode: "number" }).notNull(),
+  unpriced: boolean("unpriced").notNull().default(false),
+  pricingSource: text("pricing_source").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  index("credit_ledger_entries_user_session_created_idx").on(table.userId, table.studioSessionId, table.createdAt),
+  index("credit_ledger_entries_operation_target_idx").on(table.operationKind, table.targetId),
+  uniqueIndex("credit_ledger_entries_hold_settlement_unique")
+    .on(table.holdId)
+    .where(sql`${table.holdId} IS NOT NULL AND ${table.entryType} IN ('debit', 'admin_telemetry')`),
+  check(
+    "credit_ledger_entries_operation_kind_check",
+    sql`${table.operationKind} IN ('visual_scene', 'audio_track', 'audio_clip_retake', 'render_export', 'render_trailer', 'house_cut', 'episode_name', 'studio_copilot')`,
+  ),
+  check(
+    "credit_ledger_entries_entry_type_check",
+    sql`${table.entryType} IN ('purchase', 'grant', 'debit', 'refund', 'adjustment', 'admin_telemetry')`,
+  ),
+  check("credit_ledger_entries_provider_cost_check", sql`${table.providerCostMicrousd} IS NULL OR ${table.providerCostMicrousd} >= 0`),
 ]);
 
 export * from "./puzzler-schema";

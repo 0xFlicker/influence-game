@@ -346,6 +346,18 @@ export const ProductionPreview = forwardRef<ProductionPreviewHandle, ProductionP
     paintPlayheadDom(initialFrame);
   }, [initialFrame, playerKey, paintPlayheadDom]);
 
+  // Preserve the retained semantic anchor in place when compiled audio/duration hot-swaps
+  // without changing playerKey (so activating a replacement audio take never remounts <Player>).
+  const prevCompiledForAnchorRef = useRef(compiled);
+  useLayoutEffect(() => {
+    if (prevCompiledForAnchorRef.current === compiled) return;
+    prevCompiledForAnchorRef.current = compiled;
+    if (!playingRef.current && duration > 0 && player.current) {
+      player.current.seekTo(initialFrame);
+      paintPlayheadDom(initialFrame);
+    }
+  }, [compiled, initialFrame, duration, paintPlayheadDom]);
+
   useLayoutEffect(() => {
     const stage = container.current;
     if (!stage) return;

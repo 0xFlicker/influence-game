@@ -1,8 +1,12 @@
+import { createHash } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import {
-  AUDIO_INLINE_TAGS, AUDIO_WRAPPING_TAGS, audioDeliveryGuidance,
-  compileAudioDelivery, compileGeminiAudioDelivery, normalizeAudioDelivery, normalizeAudioPayload, type AudioDeliveryContext,
+  AUDIO_INLINE_TAGS, AUDIO_WRAPPING_TAGS, VOCAL_CUE_TOKENS, VOICE_DIRECTION_MAX_STYLE_CHARS, VOICE_DIRECTION_PRESETS,
+  audioDeliveryGuidance, buildAudioClipRecipe, buildGeminiBatchSpeechPart, buildGeminiInteractionsSpeechPart,
+  compileAudioDelivery, compileGeminiAudioDelivery, decodeAudioClipDirection, normalizeAudioDelivery,
+  normalizeAudioPayload, validateAudioClipDirection, type AudioDeliveryContext, type AudioSourceLineContract,
 } from "../audio-delivery";
+import { assignPlayerVoice, HOUSE_VOICE } from "../voice-catalog";
 
 describe("audio delivery normalization", () => {
   test("separates clean dialogue from delivery without rewriting words or whitespace", () => {
@@ -243,5 +247,182 @@ describe("Gemini audio delivery compiler", () => {
     const empty = compileGeminiAudioDelivery("  ", "thinking");
     expect(empty.style).toBeNull();
     expect(empty.text).toBe("  ");
+  });
+});
+
+describe("Audio clip direction & canonical text lock", () => {
+  const acceptedText = "I trust Ada. Do you?";
+
+  test("exports bounded presets and cue tokens aligned with existing audio-delivery vocabulary", () => {
+    expect(VOICE_DIRECTION_MAX_STYLE_CHARS).toBe(280);
+    expect(VOICE_DIRECTION_PRESETS.length).toBeGreaterThanOrEqual(6);
+    for (const preset of VOICE_DIRECTION_PRESETS) {
+      expect(preset.style.length).toBeGreaterThan(0);
+      expect(preset.style.length).toBeLessThanOrEqual(VOICE_DIRECTION_MAX_STYLE_CHARS);
+      expect(validateAudioClipDirection({ style: preset.style }, acceptedText)).toEqual({ style: preset.style });
+    }
+    expect(VOCAL_CUE_TOKENS.length).toBeGreaterThan(0);
+    for (const cue of VOCAL_CUE_TOKENS) {
+      if (cue.kind === "inline") {
+        expect((AUDIO_INLINE_TAGS as readonly string[]).includes(cue.xaiTag)).toBe(true);
+        expect(cue.geminiToken).toBe(cue.token);
+        const withCue = `I trust Ada. ${cue.token} Do you?`;
+        expect(validateAudioClipDirection({ vocalCuesText: withCue }, acceptedText)).toEqual({
+          vocalCuesText: withCue,
+        });
+      } else {
+        expect((AUDIO_WRAPPING_TAGS as readonly string[]).includes(cue.xaiTag)).toBe(true);
+        const wrapped = `<${cue.xaiTag}>I trust Ada.</${cue.xaiTag}> Do you?`;
+        expect(validateAudioClipDirection({ vocalCuesText: wrapped }, acceptedText)).toEqual({
+          vocalCuesText: wrapped,
+        });
+      }
+    }
+  });
+
+  test("returns undefined when direction is omitted or all fields are empty/whitespace", () => {
+    expect(validateAudioClipDirection(undefined, acceptedText)).toBeUndefined();
+    expect(validateAudioClipDirection({}, acceptedText)).toBeUndefined();
+    expect(validateAudioClipDirection({ style: "   ", vocalCuesText: "  " }, acceptedText)).toBeUndefined();
+    expect(decodeAudioClipDirection({ style: "", vocalCuesText: "  " })).toBeUndefined();
+  });
+
+  test("rejects control chars, oversized styles, invalid voices, unsupported tags, and any altered words", () => {
+    // Control chars and length cap in style
+    expect(() => validateAudioClipDirection({ style: "heated\nline" }, acceptedText)).toThrow(/control/i);
+    expect(() => validateAudioClipDirection({ style: "heated\u0000" }, acceptedText)).toThrow(/control/i);
+    expect(() => validateAudioClipDirection({ style: "a".repeat(VOICE_DIRECTION_MAX_STYLE_CHARS + 1) }, acceptedText)).toThrow("280");
+    expect(validateAudioClipDirection({ style: "a".repeat(VOICE_DIRECTION_MAX_STYLE_CHARS) }, acceptedText)?.style).toHaveLength(280);
+
+    // Invalid voiceId
+    expect(() => decodeAudioClipDirection({ voiceId: "not-a-voice" })).toThrow(/Unknown stock voice/i);
+    expect(decodeAudioClipDirection({ voiceId: "google-kore" })).toEqual({ voiceId: "google-kore" });
+
+    // Unknown/extra fields
+    expect(() => decodeAudioClipDirection({ extra: "nope" })).toThrow(/Invalid audio clip direction field/i);
+
+    // Disallowed control chars in vocalCuesText
+    expect(() => validateAudioClipDirection({ vocalCuesText: "I trust Ada.\u0007 Do you?" }, acceptedText)).toThrow(/control/i);
+
+    // Unsupported or malformed tags in vocalCuesText
+    for (const badTag of [
+      "I trust Ada. <angry> Do you?",
+      "I trust Ada. <gasp> Do you?",
+      "I trust Ada. <SIGH> Do you?",
+      "<whisper>I trust Ada. Do you?",
+      "<whisper></whisper>I trust Ada. Do you?",
+      "I trust Ada. <short pause attr='1'> Do you?",
+      "I trust Ada. [unknown-cue] Do you?",
+    ]) {
+      expect(() => validateAudioClipDirection({ vocalCuesText: badTag }, acceptedText)).toThrow();
+    }
+
+    // Immutable canonical words lock: reject added, deleted, reordered, re-cased, or punctuation-edited words
+    for (const mutated of [
+      "I really trust Ada. Do you?",
+      "I trust Ada.",
+      "I trust Bob. Do you?",
+      "i trust ada. do you?",
+      "I trust Ada! Do you?",
+      "I trust Ada. Do you? <sigh> Really?",
+      "<sigh>",
+    ]) {
+      expect(() => validateAudioClipDirection({ vocalCuesText: mutated }, acceptedText)).toThrow(/exact accepted words/i);
+    }
+  });
+
+  test("compiles Gemini speech_metadata.style / Batch speechMetadata.style and xAI XML tags from direction", () => {
+    const direction = {
+      style: "heated, confrontational, rising tension",
+      vocalCuesText: "<sigh> I trust <whisper>Ada.</whisper> <short pause> Do you?",
+    };
+
+    const gemini = compileGeminiAudioDelivery(acceptedText, "speech", direction);
+    expect(gemini.text).toBe("<sigh> I trust Ada. <short pause> Do you?");
+    expect(gemini.text).not.toContain("<whisper>");
+    expect(gemini.style).toBe("heated, confrontational, rising tension; whispering");
+
+    expect(buildGeminiInteractionsSpeechPart(gemini)).toEqual({
+      type: "text",
+      text: "<sigh> I trust Ada. <short pause> Do you?",
+      annotations: [{ type: "speech_metadata", style: "heated, confrontational, rising tension; whispering" }],
+    });
+    expect(buildGeminiBatchSpeechPart(gemini)).toEqual({
+      text: "<sigh> I trust Ada. <short pause> Do you?",
+      speechMetadata: { style: "heated, confrontational, rising tension; whispering" },
+    });
+
+    // Composes with context styles without dropping producer direction
+    const geminiThinking = compileGeminiAudioDelivery(acceptedText, "thinking", {
+      style: "paranoid, racing thoughts",
+      vocalCuesText: "I trust Ada. <long pause> Do you?",
+    });
+    expect(geminiThinking.text).toBe("I trust Ada. <long pause> Do you?");
+    expect(geminiThinking.style).toBe("paranoid, racing thoughts; quiet internal monologue, slightly higher pitch");
+
+    // Neutral speech without direction omits speech_metadata / speechMetadata cleanly
+    const neutral = compileGeminiAudioDelivery(acceptedText, "speech");
+    expect(buildGeminiInteractionsSpeechPart(neutral)).toEqual({ type: "text", text: acceptedText });
+    expect(buildGeminiBatchSpeechPart(neutral)).toEqual({ text: acceptedText });
+
+    // xAI compilation maps Gemini inline cues to xAI bracket tags and preserves wrappers + outer envelope
+    const xaiSpeech = compileAudioDelivery(acceptedText, "speech", direction);
+    expect(xaiSpeech.synthesisText).toBe("[sigh] I trust <whisper>Ada.</whisper> [pause] Do you?");
+
+    const xaiThinking = compileAudioDelivery(acceptedText, "thinking", {
+      vocalCuesText: "I trust Ada. <long pause> Do you? <chuckle>",
+    });
+    expect(xaiThinking.synthesisText).toBe("<higher-pitch>I trust Ada. [long-pause] Do you? [chuckle]</higher-pitch>");
+  });
+
+  test("preserves 100% byte-identical default delivery output and recipeHash when direction is omitted or empty", () => {
+    const hashJson = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+    const line: AudioSourceLineContract = {
+      momentId: "pm1:round-1:speech-1",
+      speakerId: "player-1",
+      text: "Stay quiet. Trust no one.",
+      synthesisText: compileAudioDelivery("<whisper>[sigh] Stay quiet.[pause] Trust no one.</whisper>", "night-speech").synthesisText,
+      context: "night-speech",
+      eventSequence: 12,
+      audiences: ["public"],
+    };
+    const voice = assignPlayerVoice("agent-1", "female", "google-kore");
+
+    const legacyRecipe = {
+      ...line,
+      version: 1 as const,
+      voice,
+      codec: "mp3" as const,
+      sampleRate: 44100 as const,
+      bitRate: 192000 as const,
+    };
+    const builtDefault = buildAudioClipRecipe(line, voice);
+    const builtEmptyDir = buildAudioClipRecipe(line, voice, { style: "   ", vocalCuesText: "  " });
+
+    expect(Object.keys(builtDefault)).toEqual(Object.keys(legacyRecipe));
+    expect("direction" in builtDefault).toBe(false);
+    expect(JSON.stringify(builtDefault)).toBe(JSON.stringify(legacyRecipe));
+    expect(hashJson(builtDefault)).toBe(hashJson(legacyRecipe));
+    expect(hashJson(builtEmptyDir)).toBe(hashJson(legacyRecipe));
+
+    // Delivery outputs with omitted vs empty direction are identical
+    expect(compileAudioDelivery(line.synthesisText, line.context, {})).toEqual(
+      compileAudioDelivery(line.synthesisText, line.context),
+    );
+    expect(compileGeminiAudioDelivery(line.synthesisText, line.context, { style: "  " })).toEqual(
+      compileGeminiAudioDelivery(line.synthesisText, line.context),
+    );
+
+    // Non-empty direction produces a distinct recipeHash and compiles directed synthesisText
+    const directed = buildAudioClipRecipe(line, HOUSE_VOICE, {
+      style: "dry, flat, deadpan",
+      vocalCuesText: "Stay quiet. <long pause> Trust no one.",
+    });
+    expect(directed.direction).toEqual({
+      style: "dry, flat, deadpan",
+      vocalCuesText: "Stay quiet. <long pause> Trust no one.",
+    });
+    expect(directed.synthesisText).toBe("<soft>Stay quiet. [long-pause] Trust no one.</soft>");
+    expect(hashJson(directed)).not.toBe(hashJson(legacyRecipe));
   });
 });
