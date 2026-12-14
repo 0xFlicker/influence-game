@@ -348,6 +348,83 @@ export async function runAudioTrack(
     const providerStoppedErrors = new Map<"xai" | "google", string>();
     const consecutiveProviderFailures: Record<"xai" | "google", number> = { xai: 0, google: 0 };
 
+    if (isBackfill) {
+      const failedSyncClips = syncQueue.filter(({ clip }) => clip.status === "failed");
+      if (failedSyncClips.length > 0) {
+        const providerByMomentId = new Map<string, "xai" | "google">();
+        const [manifest, voices] = await Promise.all([
+          track.manifest ? readJson(track.manifest) : Promise.resolve(null),
+          readJson(track.voices),
+        ]);
+        for (const line of manifest?.lines ?? []) {
+          const voice = voices[line.speakerId ?? "house"];
+          if (voice) providerByMomentId.set(line.momentId, voice.provider);
+        }
+        const [readyRows, failedAttemptRows] = await Promise.all([
+          db
+            .select({
+              id: clips.id,
+              momentId: clips.momentId,
+              recipe: clips.recipe,
+              succeededAt: sql<string>`to_char(${versions.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+            })
+            .from(clips)
+            .innerJoin(versions, eq(clips.activeVersionId, versions.id))
+            .where(eq(clips.trackId, track.id)),
+          db
+            .select({
+              clipId: schema.gameAudioAttempts.clipId,
+              lastAttemptAt: sql<string | null>`to_char(max(${schema.gameAudioAttempts.createdAt}) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+            })
+            .from(schema.gameAudioAttempts)
+            .where(inArray(schema.gameAudioAttempts.clipId, failedSyncClips.map(({ clip }) => clip.id)))
+            .groupBy(schema.gameAudioAttempts.clipId),
+        ]);
+        const missingProviderReadyRows = readyRows.filter(row => !providerByMomentId.has(row.momentId));
+        if (missingProviderReadyRows.length > 0) {
+          const fallbackRecipes = await mapPayloadBatch(missingProviderReadyRows, row => readJson(row.recipe));
+          for (let i = 0; i < missingProviderReadyRows.length; i++) {
+            providerByMomentId.set(missingProviderReadyRows[i]!.momentId, fallbackRecipes[i]!.voice.provider);
+          }
+        }
+        const lastSuccessByProvider: Record<"xai" | "google", { at: string; clipId: string } | null> = {
+          xai: null,
+          google: null,
+        };
+        for (const row of readyRows) {
+          const rowProvider = providerByMomentId.get(row.momentId);
+          if (!rowProvider) continue;
+          const prev = lastSuccessByProvider[rowProvider];
+          if (!prev || row.succeededAt > prev.at || (row.succeededAt === prev.at && row.id > prev.clipId)) {
+            lastSuccessByProvider[rowProvider] = { at: row.succeededAt, clipId: row.id };
+          }
+        }
+        const lastAttemptAtByClipId = new Map(
+          failedAttemptRows.flatMap(row => (row.lastAttemptAt ? [[row.clipId, row.lastAttemptAt] as const] : [])),
+        );
+        for (const { clip, recipe } of failedSyncClips) {
+          const clipProvider = recipe.voice.provider;
+          const lastSuccess = lastSuccessByProvider[clipProvider];
+          const lastAttemptAt = lastAttemptAtByClipId.get(clip.id) ?? null;
+          const failedAfterLastSuccess =
+            !lastSuccess
+            || (lastAttemptAt !== null
+              ? (lastAttemptAt > lastSuccess.at || (lastAttemptAt === lastSuccess.at && clip.id > lastSuccess.clipId))
+              : clip.id > lastSuccess.clipId);
+          if (!failedAfterLastSuccess) continue;
+          const clipErr = clip.error ?? "Audio generation failed";
+          consecutiveProviderFailures[clipProvider] += 1;
+          if (
+            consecutiveProviderFailures[clipProvider] >= MAX_CONSECUTIVE_PROVIDER_FAILURES
+            || clip.rateLimitRetries >= maxRateLimitRetries
+            || /\((?:401|403)\)|_API_KEY is unavailable/.test(clipErr)
+          ) {
+            providerStoppedErrors.set(clipProvider, clipErr);
+          }
+        }
+      }
+    }
+
     for (const { clip, recipe } of syncQueue) {
       const clipProvider = recipe.voice.provider;
       if (isBackfill && clip.status === "failed") {
