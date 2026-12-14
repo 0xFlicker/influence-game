@@ -201,8 +201,17 @@ describe("Stage cross-dissolves and unified Empowered format selection", () => {
     expect(handoffHtml).toContain('visibility:hidden');
 
     // Verify all 3 beats render the unified full-size FormatMenuStage (never the tiny avatar ResultStage bar)
-    const menuHtml = renderToString(<VisualPresentationFrame beat={menuBeat} rooms={[]} elapsedMs={600} reducedMotion />);
+    // and retain the inline HouseMessage even when House voice audio sets hideHouseNarration=true.
+    const menuHtml = renderToString(<VisualPresentationFrame beat={menuBeat} rooms={[]} elapsedMs={600} reducedMotion hideHouseNarration />);
     const speechHtml = renderToString(<VisualPresentationFrame beat={pickVisual.beat} rooms={[]} elapsedMs={1200} reducedMotion />);
+    const selectedHouseBeat: VisualPresentationBeat = {
+      kind: "house-result",
+      text: "Safety Bounce is locked in for this round.",
+      result: selectedBeat,
+    };
+    const selectedWithAudioHtml = renderToString(
+      <VisualPresentationFrame beat={selectedHouseBeat} rooms={[]} elapsedMs={600} reducedMotion hideHouseNarration />,
+    );
     const selectedHtml = renderToString(
       <FormatPresentation
         cue={selectedBeat.cue}
@@ -214,6 +223,9 @@ describe("Stage cross-dissolves and unified Empowered format selection", () => {
     expect(menuHtml).toContain("data-format-menu-stage");
     expect(menuHtml).toContain("data-house-message");
     expect(menuHtml).not.toContain("data-house-result");
+    expect(selectedWithAudioHtml).toContain("data-format-menu-stage");
+    expect(selectedWithAudioHtml).toContain("data-house-message");
+    expect(selectedWithAudioHtml).toContain("Safety Bounce is locked in for this round.");
     expect(speechHtml).toContain("data-format-menu-stage");
     expect(speechHtml).toContain("data-speech-bubble");
     expect(speechHtml).toContain("Format choice");

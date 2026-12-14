@@ -201,7 +201,7 @@ export function VisualPresentationFrame({ beat: sourceBeat, rooms: sourceRooms, 
     const unifiedFormat = naturalHouseMessages && beat.result.kind === "format-result" && isUnifiedFormatSelectionCue(beat.result.cue, currentStateEntry) ? beat.result : null;
     if (unifiedFormat) {
       content = <FormatPresentation cue={unifiedFormat.cue} roster={unifiedFormat.roster} currentStateEntry={currentStateEntry} controlsInset={fullscreen ? controlsInset : 0} onReadyChange={onSceneReadyChange} handoff={empowerHandoff}
-        houseMessage={hideHouseNarration ? null : {text: beat.text, elapsedMs: readingElapsedMs, logoUrl: houseLogoUrl}} />;
+        houseMessage={{text: beat.text, elapsedMs: readingElapsedMs, logoUrl: houseLogoUrl}} />;
     } else {
       const groundedResult = naturalHouseMessages && beat.result.kind === "format-result" && isGroundedFormatResult(beat.result.cue) ? beat.result : null;
       const result = groundedResult
