@@ -3,6 +3,11 @@ import { championshipGameRoster } from "./championship-game-roster.js";
 import { providerRetryPending } from "./provider-game-retry.js";
 import {freezeLiveVoices} from "./audio-voices.js";
 import { sealRosterModelRouting, GameModelRoutingError } from "./game-model-routing.js";
+import {
+  FrontierSeatBillingError,
+  parseCustomHostBilling,
+  reserveCustomGameHostCreditsInTransaction,
+} from "./frontier-seat-billing.js";
 import { queueEpisodeCopy } from "./episode-presentation.js";
 import { releaseWerewolfOwner } from "./werewolf-games.js";
 import { and, eq, sql } from "drizzle-orm";
@@ -102,10 +107,11 @@ export type GameOwnerClaimResult =
   | {
     ok: false;
     error: string;
-    statusCode: 400 | 404 | 409 | 503;
+    statusCode: 400 | 402 | 403 | 404 | 409 | 503;
     code?:
       | RosterFreezeErrorCode
       | "stale_owner"
+      | "insufficient_credits"
       | "deployment_admission_closed"
       | "deployment_admission_unavailable"
       | "provider_admission_closed"
@@ -716,9 +722,17 @@ async function transitionWaitingGameToInProgress(
       });
       const seats = await tx.select().from(schema.gamePlayers).where(eq(schema.gamePlayers.gameId, gameId));
       const competitionRoster = await championshipGameRoster(tx, gameId);
+      const parsedGameConfig = JSON.parse(game.config) as Record<string, unknown>;
+      const customHostBilling = parseCustomHostBilling(parsedGameConfig);
+      if (customHostBilling) {
+        await reserveCustomGameHostCreditsInTransaction(tx, {
+          gameId,
+          billing: customHostBilling,
+        });
+      }
       const sealedConfig = competitionRoster
         ? { ...competitionRoster.execution.influence, modelRouting: competitionRoster.modelRouting }
-        : await sealRosterModelRouting(tx, JSON.parse(game.config), seats, undefined, {
+        : await sealRosterModelRouting(tx, parsedGameConfig, seats, undefined, {
             gameId,
             gameKind: "influence",
             playerCount: seats.length,
@@ -768,6 +782,15 @@ async function transitionWaitingGameToInProgress(
     });
     return claim;
   } catch (error) {
+    if (error instanceof FrontierSeatBillingError) {
+      return {
+        ok: false,
+        error: error.message,
+        statusCode: error.status,
+        code: error.status === 402 ? "insufficient_credits" : undefined,
+        retryable: false,
+      };
+    }
     if (error instanceof GameModelRoutingError) return { ok: false, error: error.message, statusCode: 400, code: "rated_roster_invalid", retryable: false };
     const freezeError = toRosterFreezeError(error);
     if (error instanceof GameOwnerTransitionError) {

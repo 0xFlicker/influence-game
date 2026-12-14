@@ -1,5 +1,5 @@
 import { describe, expect, setSystemTime, test } from "bun:test";
-import { actorProviderManifest, assertCurrentGameModelRouting, assertModelEntitlement, computeEarlyExitRebateCredits, contestantManifest, FREE_MODEL_CATALOG_IDS, FRONTIER_MODEL_CATALOG_IDS, gameModelPolicy, modelPricingTier, normalizeGameModelRouting, normalizeModelPreference, PRO_INCLUDED_MODEL_CATALOG_IDS, quoteFrontierSeatCredits, sealGameModelRouting } from "../game-model-routing";
+import { actorProviderManifest, assertCurrentGameModelRouting, assertModelEntitlement, computeEarlyExitRebateCredits, contestantManifest, CUSTOM_GAME_RECOVERY_GRACE_HOURS, FREE_MODEL_CATALOG_IDS, FRONTIER_MODEL_CATALOG_IDS, gameModelPolicy, modelPricingTier, normalizeGameModelRouting, normalizeModelPreference, PRO_INCLUDED_MODEL_CATALOG_IDS, quoteCustomGameHostCredits, quoteFrontierSeatCredits, sealGameModelRouting } from "../game-model-routing";
 import { estimateCost } from "../token-tracker";
 import { estimateRouteCost, modelRateCard } from "../model-route-metadata";
 import { previewModelRoster } from "../mixed-model-simulate";
@@ -230,4 +230,14 @@ test("3-tier model pricing classifies Free, Pro Included, Frontier, and Operator
   expect(computeEarlyExitRebateCredits(75)).toBe(37);
   expect(computeEarlyExitRebateCredits(100)).toBe(50);
   expect(computeEarlyExitRebateCredits(0)).toBe(0);
+
+  // Self-serve custom game hosting quotes (player-count scaled)
+  expect(CUSTOM_GAME_RECOVERY_GRACE_HOURS).toBe(24);
+  expect(quoteCustomGameHostCredits({ gameKind: "influence", playerCount: 6 })).toBe(150);
+  expect(quoteCustomGameHostCredits({ gameKind: "influence", playerCount: 8 })).toBe(200);
+  expect(quoteCustomGameHostCredits({ gameKind: "influence", playerCount: 10 })).toBe(250);
+  expect(quoteCustomGameHostCredits({ gameKind: "influence", playerCount: 12 })).toBe(325);
+  expect(quoteCustomGameHostCredits({ gameKind: "werewolf", playerCount: 6 })).toBe(100);
+  expect(quoteCustomGameHostCredits({ gameKind: "werewolf", playerCount: 7 })).toBe(115);
+  expect(quoteCustomGameHostCredits({ gameKind: "werewolf", playerCount: 8 })).toBe(130);
 });

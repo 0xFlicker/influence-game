@@ -37,7 +37,7 @@ import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js
 
 type Tx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 export class WerewolfGameError extends Error {
-  constructor(message: string, public readonly status: 400 | 403 | 404 | 409 | 503 = 409) { super(message); }
+  constructor(message: string, public readonly status: 400 | 402 | 403 | 404 | 409 | 503 = 409) { super(message); }
 }
 
 export async function readWerewolfEvents(db: Pick<DrizzleDB, "select">, gameId: string): Promise<WerewolfEvent[]> {

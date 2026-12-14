@@ -158,3 +158,110 @@ export async function openBillingPortal(): Promise<{ url: string }> {
     body: JSON.stringify({}),
   });
 }
+
+export interface CustomGameQuote {
+  gameKind: "influence" | "werewolf";
+  playerCount: number;
+  quotedCredits: number;
+  operatorExempt: boolean;
+  recoveryGraceHours: number;
+  wallet: {
+    totalCredits: number;
+    monthlyBalance: number;
+    purchasedGrant: number;
+  };
+  canAfford: boolean;
+}
+
+export interface CustomGameHostStatus {
+  isHost: boolean;
+  gameId: string;
+  gameKind: string;
+  status: string;
+  quotedCredits: number;
+  operatorExempt: boolean;
+  canFill: boolean;
+  canStart: boolean;
+  canCancel: boolean;
+  availableCredits: number;
+  canAfford: boolean;
+  playerCount: number;
+  currentPlayers: number;
+  recoveryGraceHours: number;
+}
+
+export interface CreateCustomGameParams {
+  gameKind: "influence" | "werewolf";
+  visibility: "public" | "unlisted";
+  playerCount?: number;
+  preset?: "one_wolf" | "two_wolves";
+  setup?: {
+    playerCount: 6 | 7 | 8;
+    wolves: 1 | 2;
+    seer: boolean;
+    doctor: boolean;
+    hunter?: boolean;
+  };
+}
+
+export interface CreatedCustomGame {
+  id: string;
+  slug: string;
+  gameKind: "influence" | "werewolf";
+  playerCount: number;
+  quotedCredits: number;
+  operatorExempt: boolean;
+  recoveryGraceHours: number;
+  status: "waiting";
+}
+
+export async function getCustomGameQuote(
+  gameKind: "influence" | "werewolf",
+  playerCount: number,
+  signal?: AbortSignal,
+): Promise<CustomGameQuote> {
+  return apiFetch<CustomGameQuote>(
+    `/api/custom-games/quote?gameKind=${encodeURIComponent(gameKind)}&playerCount=${encodeURIComponent(String(playerCount))}`,
+    { signal },
+  );
+}
+
+export async function createCustomGame(
+  params: CreateCustomGameParams,
+): Promise<CreatedCustomGame> {
+  return apiFetch<CreatedCustomGame>("/api/custom-games", {
+    method: "POST",
+    body: JSON.stringify(params),
+  });
+}
+
+export async function getCustomGameHostStatus(
+  gameIdOrSlug: string,
+  signal?: AbortSignal,
+): Promise<CustomGameHostStatus> {
+  return apiFetch<CustomGameHostStatus>(
+    `/api/custom-games/${encodeURIComponent(gameIdOrSlug)}/host-status`,
+    { signal },
+  );
+}
+
+export async function fillCustomGame(gameIdOrSlug: string): Promise<unknown> {
+  return apiFetch(
+    `/api/custom-games/${encodeURIComponent(gameIdOrSlug)}/fill`,
+    { method: "POST" },
+  );
+}
+
+export async function startCustomGame(gameIdOrSlug: string): Promise<unknown> {
+  return apiFetch(
+    `/api/custom-games/${encodeURIComponent(gameIdOrSlug)}/start`,
+    { method: "POST" },
+  );
+}
+
+export async function cancelCustomGame(gameIdOrSlug: string): Promise<unknown> {
+  return apiFetch(
+    `/api/custom-games/${encodeURIComponent(gameIdOrSlug)}/cancel`,
+    { method: "POST" },
+  );
+}

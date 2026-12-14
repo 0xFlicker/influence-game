@@ -16,6 +16,7 @@ import { gameDisplayName } from "@/lib/game-identity";
 import { playerProfileHref } from "@/lib/player-profile-links";
 import { getPersonaLabel } from "@/lib/personas";
 import { CastingHero } from "@/components/casting/casting-hero";
+import { CustomGameHostControls } from "@/components/billing/custom-game-host-controls";
 
 export function GamePreShow({ game, onGameUpdated }: {
   game: GameDetail;
@@ -119,6 +120,13 @@ export function GamePreShow({ game, onGameUpdated }: {
         chooseLabel={inCast ? "Add another agent" : "Join with an agent"} rulesHref="/rules">
         {inCast && <p className="pre-show-notice" role="status">Your agent is in. Stay for the opening move.</p>}
         <PreGameControls game={game} onGameUpdated={onGameUpdated} />
+        <CustomGameHostControls
+          gameId={game.id}
+          slug={game.slug}
+          onUpdated={async () => {
+            await refreshRef.current?.(true);
+          }}
+        />
       </CastingHero>
 
       <CastingRoster eyebrow="The competitors" description={game.players.length ? "Select a portrait to take a closer look." : "Every rivalry starts with an introduction."}

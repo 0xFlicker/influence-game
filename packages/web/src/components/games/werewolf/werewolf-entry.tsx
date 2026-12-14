@@ -22,6 +22,7 @@ import {
 } from "@/lib/episode-media";
 import { gameHref, gameReplayHref, gameResultsHref, gameHighlightsHref } from "@/lib/game-links";
 import { CastingHero } from "@/components/casting/casting-hero";
+import { CustomGameHostControls } from "@/components/billing/custom-game-host-controls";
 import { AgentSelector } from "@/components/casting/agent-selector";
 import { useAgentAvatarUrl } from "@/components/agent-avatar";
 import { useAuth } from "@/hooks/use-auth";
@@ -196,6 +197,11 @@ export function WerewolfWaitingGame({ game, refresh, refreshError }: { game: Wer
       {canStart && <div className="mt-5"><button disabled={busy || openSeats > 0} className="pre-show-join" onClick={() => void act(() => startWerewolfLobby(game.id))}>{busy ? "Updating…" : "Start Werewolf"}</button><p className="pre-show-notice">{openSeats ? "Fill all seats before starting." : "The village is ready."} Roles and strategies freeze at the start.</p></div>}
       {hasPermission("fill_game") && openSeats > 0 && <button disabled={busy} className="pre-show-join mt-4" onClick={() => void act(() => fillWerewolfLobby(game.id))}>Fill AI</button>}
       {hasPermission("stop_game") && <button className="mt-4 text-sm text-red-300" disabled={busy} onClick={() => void act(() => stopWerewolf(game.id))}>Cancel game</button>}
+      <CustomGameHostControls
+        gameId={game.id}
+        slug={game.slug}
+        onUpdated={refresh}
+      />
       {error && <p role="alert" className="pre-show-notice">{error}</p>}
     </CastingHero>
     <CastingRoster eyebrow="The village" description="Select a portrait to take a closer look. Roles are assigned when the game starts."

@@ -25,9 +25,15 @@ import { checkGameStartAdmissionInTransaction } from "./deployment-admission.js"
 import { readPublishedWerewolfCharacters, readWerewolfCastingPlayers } from "./werewolf-cast.js";
 import { hasEligibleAgentContent, hasFullBodyAgentArt } from "./agent-content-eligibility.js";
 import { createWerewolfHousePlayers, freezeWerewolfRoster, WerewolfGameError } from "./werewolf-games.js";
+import {
+  FrontierSeatBillingError,
+  parseCustomHostBilling,
+  reserveCustomGameHostCreditsInTransaction,
+  type CustomHostBillingMetadata,
+} from "./frontier-seat-billing.js";
 
 type Tx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
-export async function createWerewolfLobby(db: DrizzleDB, userId: string, input: { visibility?: unknown; preset: WerewolfPreset; providerManifest?: unknown; modelRouting?: unknown; maxDays?: number; setup?: WerewolfSetup; personaPool?: unknown; fillStrategy?: unknown; audioMode?: boolean; visualMode?: boolean; visualFailurePolicy?: unknown; visualImageModel?: unknown; visualFallbackImageModel?: unknown; visualFallbackTrigger?: unknown }) {
+export async function createWerewolfLobby(db: DrizzleDB, userId: string, input: { visibility?: unknown; preset: WerewolfPreset; providerManifest?: unknown; modelRouting?: unknown; maxDays?: number; setup?: WerewolfSetup; personaPool?: unknown; fillStrategy?: unknown; audioMode?: boolean; visualMode?: boolean; visualFailurePolicy?: unknown; visualImageModel?: unknown; visualFallbackImageModel?: unknown; visualFallbackTrigger?: unknown; customHostBilling?: CustomHostBillingMetadata }) {
   let visibility;
   try { visibility = parseGameVisibility(input.visibility); } catch { throw new WerewolfGameError("Game visibility must be public or unlisted", 400); }
   if (!enabledGameKinds().includes("werewolf")) throw new WerewolfGameError("Werewolf creation is unavailable.", 403);
@@ -54,7 +60,7 @@ export async function createWerewolfLobby(db: DrizzleDB, userId: string, input: 
   const slug = await generateUniqueSlug(async candidate => (await db.select({ id: schema.games.id }).from(schema.games).where(eq(schema.games.slug, candidate))).length > 0);
   const count = rules.setup?.playerCount ?? WEREWOLF_PRESETS[input.preset].players;
   await db.insert(schema.games).values({ id, slug, gameKind: "werewolf", gameKernel: null, createdById: userId, status: "waiting", trackType: "custom", minPlayers: count, maxPlayers: count,
-    config: JSON.stringify({ houseNarrationVersion: 1, preset: input.preset, setup: rules.setup, ...casting, audioMode: input.audioMode ?? false, visualMode: input.visualMode ?? false, visualFailurePolicy: input.visualFailurePolicy ?? "best_effort", ...(visualImageModel ? { visualImageModel } : {}), ...(visualFallbackImageModel ? { visualFallbackImageModel } : {}), ...(visualFallbackTrigger ? { visualFallbackTrigger } : {}), maxDays: rules.maxDays, rulesVersion: rules.rulesVersion, discussionPolicy: rules.discussionPolicy, modelRouting, serviceTier: "flex", visibility }) });
+    config: JSON.stringify({ houseNarrationVersion: 1, preset: input.preset, setup: rules.setup, ...casting, audioMode: input.audioMode ?? false, visualMode: input.visualMode ?? false, visualFailurePolicy: input.visualFailurePolicy ?? "best_effort", ...(visualImageModel ? { visualImageModel } : {}), ...(visualFallbackImageModel ? { visualFallbackImageModel } : {}), ...(visualFallbackTrigger ? { visualFallbackTrigger } : {}), ...(input.customHostBilling ? { customHostBilling: input.customHostBilling } : {}), maxDays: rules.maxDays, rulesVersion: rules.rulesVersion, discussionPolicy: rules.discussionPolicy, modelRouting, serviceTier: "flex", visibility }) });
   return { id, slug };
 }
 
@@ -128,6 +134,20 @@ export async function startWerewolfLobby(db: DrizzleDB, id: string) {
     const seats = await tx.select().from(schema.werewolfLobbySeats).where(eq(schema.werewolfLobbySeats.gameId, game.id)).orderBy(asc(schema.werewolfLobbySeats.joinedAt), asc(schema.werewolfLobbySeats.id));
     if (seats.length !== game.maxPlayers) throw new WerewolfGameError("Fill all seats before starting the game.");
     const players = await freezeWerewolfRoster(tx, seats, game.maxPlayers, normalizeWerewolfCasting(config));
+    const customHostBilling = parseCustomHostBilling(config);
+    if (customHostBilling) {
+      try {
+        await reserveCustomGameHostCreditsInTransaction(tx, {
+          gameId: game.id,
+          billing: customHostBilling,
+        });
+      } catch (error) {
+        if (error instanceof FrontierSeatBillingError) {
+          throw new WerewolfGameError(error.message, error.status);
+        }
+        throw error;
+      }
+    }
     const sealedConfig = await sealRosterModelRouting(tx, config, seats, false, {
       gameId: game.id,
       gameKind: "werewolf",

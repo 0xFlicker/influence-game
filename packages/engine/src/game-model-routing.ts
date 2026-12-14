@@ -135,6 +135,47 @@ export function computeEarlyExitRebateCredits(reservedCredits: number): number {
   return Math.floor(reservedCredits / 2);
 }
 
+/** Hours a suspended game's credits remain locked for operator recovery before automatic refund eligibility. */
+export const CUSTOM_GAME_RECOVERY_GRACE_HOURS = 24 as const;
+
+/**
+ * Fixed upfront House Credits quote to host a text-only custom game, scaled by
+ * game kind and player count.
+ *
+ * - Influence: 6p = 150 cr, 8p = 200 cr, 10p = 250 cr, 12p = 325 cr.
+ * - Werewolf:  6p = 100 cr, 7p = 115 cr, 8p = 130 cr (scales cleanly if >8p added later).
+ */
+export function quoteCustomGameHostCredits(input: {
+  gameKind: "influence" | "werewolf";
+  playerCount: number;
+}): number {
+  const count = Number.isFinite(input.playerCount)
+    ? Math.max(6, Math.round(input.playerCount))
+    : input.gameKind === "werewolf"
+      ? 8
+      : 10;
+
+  if (input.gameKind === "werewolf") {
+    if (count <= 6) return 100;
+    if (count === 7) return 115;
+    if (count === 8) return 130;
+    if (count === 9) return 150;
+    if (count === 10) return 165;
+    if (count === 11) return 185;
+    if (count === 12) return 210;
+    return 210 + (count - 12) * 20;
+  }
+
+  if (count <= 6) return 150;
+  if (count === 7) return 175;
+  if (count === 8) return 200;
+  if (count === 9) return 225;
+  if (count === 10) return 250;
+  if (count === 11) return 285;
+  if (count === 12) return 325;
+  return 325 + (count - 12) * 35;
+}
+
 function normalizeEntitlementAccess(access: boolean | ModelEntitlementAccess): Required<ModelEntitlementAccess> {
   if (typeof access === "boolean") {
     return {

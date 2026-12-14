@@ -8,6 +8,7 @@ import { inspectReleaseMigrationFiles } from "../db/migrate.js";
 import { createSessionToken } from "../middleware/auth.js";
 import { createBillingRoutes } from "../routes/billing.js";
 import { createAgentProfileRoutes } from "../routes/agent-profiles.js";
+import { createCustomGameRoutes } from "../routes/custom-games.js";
 import { seedRBAC } from "../db/rbac-seed.js";
 import {
   createOwnedAgentProfile,
@@ -35,8 +36,11 @@ import {
   sealRosterModelRouting,
 } from "../services/game-model-routing.js";
 import {
+  reclaimExpiredSuspendedGameCredits,
   refundFrontierSeatsOnGameCancelled,
+  reserveCustomGameHostCreditsInTransaction,
   settleFrontierSeatsOnGameCompleted,
+  transferGameCreditReservationsOnRetry,
 } from "../services/frontier-seat-billing.js";
 import { gameModelPolicy } from "@influence/engine/game-model-routing";
 import { setupTestDB } from "./test-utils.js";
@@ -1440,5 +1444,393 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
       totalRefundedCredits: 45,
     });
     expect((await readHouseCreditWallet(db, freeUser.id)).totalCredits).toBe(152);
+  });
+
+  test("supports self-serve custom game hosting, reserves at start, enforces 24h suspended recovery lock, transfers reservations on retry, and refunds after expiry or operator release", async () => {
+    await seedRBAC(db);
+    const hostUser = await seedUser("custom-host");
+    const otherUser = await seedUser("custom-other");
+    const adminUser = await seedUser("custom-admin");
+
+    const [sysopRole] = await db
+      .select({ id: schema.roles.id })
+      .from(schema.roles)
+      .where(eq(schema.roles.name, "sysop"));
+    await db.insert(schema.userRoles).values({
+      userId: adminUser.id,
+      roleId: sysopRole!.id,
+      grantedBy: "test",
+    });
+
+    const customApp = createCustomGameRoutes(db);
+
+    // 1. Quote works for ordinary user and reports insufficient credits when broke
+    const quoteRes = await customApp.request(
+      "/api/custom-games/quote?gameKind=influence&playerCount=6",
+      { headers: { Authorization: `Bearer ${hostUser.token}` } },
+    );
+    expect(quoteRes.status).toBe(200);
+    expect(await quoteRes.json()).toMatchObject({
+      gameKind: "influence",
+      playerCount: 6,
+      quotedCredits: 150,
+      operatorExempt: false,
+      recoveryGraceHours: 24,
+      canAfford: false,
+    });
+
+    // Broke user cannot create a custom lobby (402)
+    const brokeCreate = await customApp.request("/api/custom-games", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${hostUser.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        gameKind: "influence",
+        playerCount: 6,
+        visibility: "unlisted",
+      }),
+    });
+    expect(brokeCreate.status).toBe(402);
+
+    // Fund hostUser with standalone purchased credits (no subscription required!)
+    await db.transaction(async (tx) => {
+      await grantPurchasedCredits(tx, {
+        ledgerId: "custom-host-seed-pack",
+        userId: hostUser.id,
+        credits: 500,
+        description: "Starter pack",
+      });
+    });
+
+    // Visual/Audio modes are rejected for self-serve custom games in Slice 1C
+    const visualCreate = await customApp.request("/api/custom-games", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${hostUser.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        gameKind: "influence",
+        playerCount: 6,
+        visibility: "unlisted",
+        visualMode: true,
+      }),
+    });
+    expect(visualCreate.status).toBe(403);
+
+    // 2. Create waiting 6p Influence custom lobby (0 credits debited until start!)
+    const createdRes = await customApp.request("/api/custom-games", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${hostUser.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        gameKind: "influence",
+        playerCount: 6,
+        visibility: "unlisted",
+      }),
+    });
+    expect(createdRes.status).toBe(201);
+    const created = (await createdRes.json()) as {
+      id: string;
+      slug: string;
+      quotedCredits: number;
+      status: string;
+    };
+    expect(created.quotedCredits).toBe(150);
+    expect(created.status).toBe("waiting");
+    // Balance untouched while waiting
+    expect((await readHouseCreditWallet(db, hostUser.id)).totalCredits).toBe(500);
+
+    // Other user is NOT host and gets 403 on fill/cancel
+    const otherStatus = await customApp.request(
+      `/api/custom-games/${created.id}/host-status`,
+      { headers: { Authorization: `Bearer ${otherUser.token}` } },
+    );
+    expect(await otherStatus.json()).toMatchObject({ isHost: false, canFill: false, canStart: false });
+    expect(
+      (
+        await customApp.request(`/api/custom-games/${created.id}/fill`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${otherUser.token}` },
+        })
+      ).status,
+    ).toBe(403);
+
+    // Host fills waiting lobby with House Cast, then cancels while waiting -> 0 cr spent
+    const fillRes = await customApp.request(`/api/custom-games/${created.id}/fill`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${hostUser.token}` },
+    });
+    expect(fillRes.status).toBe(200);
+    expect(await fillRes.json()).toMatchObject({ filled: 6, totalPlayers: 6 });
+
+    const cancelWaitingRes = await customApp.request(
+      `/api/custom-games/${created.id}/cancel`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${hostUser.token}` },
+      },
+    );
+    expect(cancelWaitingRes.status).toBe(200);
+    expect((await readHouseCreditWallet(db, hostUser.id)).totalCredits).toBe(500);
+
+    // 3. Create Werewolf 8p custom lobby (130 cr), fill, and start -> reserves 130 cr!
+    const wwCreateRes = await customApp.request("/api/custom-games", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${hostUser.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        gameKind: "werewolf",
+        preset: "two_wolves",
+        visibility: "unlisted",
+        setup: { playerCount: 8, wolves: 2, seer: true, doctor: true, hunter: false },
+      }),
+    });
+    expect(wwCreateRes.status).toBe(201);
+    const wwCreated = (await wwCreateRes.json()) as { id: string; quotedCredits: number };
+    expect(wwCreated.quotedCredits).toBe(130);
+
+    expect(
+      (
+        await customApp.request(`/api/custom-games/${wwCreated.id}/fill`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${hostUser.token}` },
+        })
+      ).status,
+    ).toBe(200);
+
+    const wwStartRes = await customApp.request(`/api/custom-games/${wwCreated.id}/start`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${hostUser.token}` },
+    });
+    expect(wwStartRes.status).toBe(200);
+    expect((await readHouseCreditWallet(db, hostUser.id)).totalCredits).toBe(370);
+
+    // Host cannot self-cancel a started game (409)
+    expect(
+      (
+        await customApp.request(`/api/custom-games/${wwCreated.id}/cancel`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${hostUser.token}` },
+        })
+      ).status,
+    ).toBe(409);
+
+    // 4. 24-hour Operator Recovery Window on suspended game:
+    // Suspend wwCreated at T0; sweep at T0+23h keeps credits locked; sweep at T0+25h refunds 100%!
+    const suspendedAt = new Date("2026-12-14T10:00:00.000Z");
+    await db
+      .update(schema.games)
+      .set({ status: "suspended" })
+      .where(eq(schema.games.id, wwCreated.id));
+    await db.insert(schema.gameRunOwners).values({
+      id: randomUUID(),
+      gameId: wwCreated.id,
+      ownerEpoch: `epoch-${wwCreated.id}`,
+      processId: "test-worker",
+      status: "revoked",
+      revokedAt: suspendedAt.toISOString(),
+      expiresAt: suspendedAt.toISOString(),
+    });
+
+    const beforeGrace = await reclaimExpiredSuspendedGameCredits(db, {
+      gracePeriodHours: 24,
+      now: new Date("2026-12-15T09:00:00.000Z"), // 23h later
+    });
+    expect(beforeGrace.reclaimedGames).toHaveLength(0);
+    expect(beforeGrace.skippedWithinGraceCount).toBe(1);
+    expect((await readHouseCreditWallet(db, hostUser.id)).totalCredits).toBe(370);
+
+    const afterGrace = await reclaimExpiredSuspendedGameCredits(db, {
+      gracePeriodHours: 24,
+      now: new Date("2026-12-15T11:00:00.000Z"), // 25h later
+    });
+    expect(afterGrace.reclaimedGames).toHaveLength(1);
+    expect(afterGrace.totalRefundedCredits).toBe(130);
+    expect((await readHouseCreditWallet(db, hostUser.id)).totalCredits).toBe(500);
+
+    // 5. Operator retry transfers open host + Frontier reservations to replacement game
+    // without refunding early; completing the replacement settles both cleanly!
+    const failedGameId = randomUUID();
+    const retryGameId = randomUUID();
+    await db.insert(schema.games).values([
+      {
+        id: failedGameId,
+        slug: `retry-orig-${failedGameId.slice(0, 8)}`,
+        gameKind: "influence",
+        trackType: "custom",
+        status: "suspended",
+        minPlayers: 6,
+        maxPlayers: 6,
+        createdById: hostUser.id,
+        config: JSON.stringify({}),
+      },
+      {
+        id: retryGameId,
+        slug: `retry-next-${retryGameId.slice(0, 8)}`,
+        gameKind: "influence",
+        trackType: "custom",
+        status: "in_progress",
+        minPlayers: 6,
+        maxPlayers: 6,
+        createdById: hostUser.id,
+        config: JSON.stringify({}),
+      },
+    ]);
+
+    const hostAgent = await createOwnedAgentProfile(db, { userId: hostUser.id }, {
+      name: "Retry Frontier Agent",
+      personality: "Persistent",
+    });
+    await db.transaction(async (tx) => {
+      await reserveCustomGameHostCreditsInTransaction(tx, {
+        gameId: failedGameId,
+        billing: {
+          version: 1,
+          hostUserId: hostUser.id,
+          gameKind: "influence",
+          playerCount: 6,
+          quotedCredits: 150,
+          operatorExempt: false,
+        },
+      });
+      await sealRosterModelRouting(
+        tx,
+        { modelRouting: gameModelPolicy({}) },
+        [
+          { id: "orig-seat-1", agentProfileId: hostAgent.profile.id, modelPreference: { catalogId: "anthropic:claude-opus-5-5" } },
+          ...Array.from({ length: 5 }, (_, i) => ({ id: `orig-bot-${i}`, agentProfileId: null, modelPreference: "default" as const })),
+        ],
+        false,
+        {
+          gameId: failedGameId,
+          gameKind: "influence",
+          playerCount: 6,
+          fallbackUnfundedSeats: false,
+        },
+      );
+    });
+    // 500 - 150 (host) - 45 (6p Opus seat) = 305
+    expect((await readHouseCreditWallet(db, hostUser.id)).totalCredits).toBe(305);
+
+    const seatMap = new Map<string, string>([["orig-seat-1", `${retryGameId}:orig-seat-1`]]);
+    const transferred = await db.transaction(async (tx) =>
+      transferGameCreditReservationsOnRetry(tx, {
+        originalGameId: failedGameId,
+        replacementGameId: retryGameId,
+        seatIdMap: seatMap,
+      }),
+    );
+    expect(transferred.transferredCount).toBe(2);
+    // Still 305 (no premature refund!)
+    expect((await readHouseCreditWallet(db, hostUser.id)).totalCredits).toBe(305);
+
+    // Replacement game completes with Round-1 elimination on remapped seat ->
+    // host settles 150 cr full, Frontier seat gets 50% Early-Exit Rebate (22 cr)!
+    const retryEpoch = `epoch-${retryGameId}`;
+    await db.insert(schema.gameRunOwners).values({
+      id: randomUUID(),
+      gameId: retryGameId,
+      ownerEpoch: retryEpoch,
+      processId: "test-worker",
+      status: "active",
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    await db.insert(schema.gameEvents).values({
+      gameId: retryGameId,
+      sequence: 1,
+      eventType: "player.eliminated",
+      eventHash: `hash-${retryGameId}-1`,
+      ownerEpoch: retryEpoch,
+      visibility: "public",
+      envelope: {
+        gameId: retryGameId,
+        sequence: 1,
+        payloadVersion: 1,
+        type: "player.eliminated",
+        round: 1,
+        phase: "VOTE",
+        timestamp: Date.now(),
+        payload: { playerId: `${retryGameId}:orig-seat-1`, eliminatedRound: 1 },
+      },
+    });
+
+    const settledRetry = await db.transaction(async (tx) =>
+      settleFrontierSeatsOnGameCompleted(tx, {
+        gameId: retryGameId,
+        gameKind: "influence",
+      }),
+    );
+    expect(settledRetry).toEqual({
+      settledCount: 2,
+      rebatedCount: 1,
+      totalRebatedCredits: 22,
+    });
+    expect((await readHouseCreditWallet(db, hostUser.id)).totalCredits).toBe(327);
+
+    // 6. Operator explicit immediate credit release endpoint works without waiting 24h
+    const releaseGameId = randomUUID();
+    await db.insert(schema.games).values({
+      id: releaseGameId,
+      slug: `release-${releaseGameId.slice(0, 8)}`,
+      gameKind: "influence",
+      trackType: "custom",
+      status: "suspended",
+      minPlayers: 6,
+      maxPlayers: 6,
+      createdById: hostUser.id,
+      config: JSON.stringify({}),
+    });
+    await db.transaction(async (tx) => {
+      await reserveCustomGameHostCreditsInTransaction(tx, {
+        gameId: releaseGameId,
+        billing: {
+          version: 1,
+          hostUserId: hostUser.id,
+          gameKind: "influence",
+          playerCount: 6,
+          quotedCredits: 150,
+          operatorExempt: false,
+        },
+      });
+    });
+    expect((await readHouseCreditWallet(db, hostUser.id)).totalCredits).toBe(177);
+
+    // Non-admin blocked (403)
+    expect(
+      (
+        await customApp.request(`/api/admin/games/${releaseGameId}/release-credits`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${hostUser.token}` },
+        })
+      ).status,
+    ).toBe(403);
+
+    // Admin releases immediately -> 100% refund
+    const releaseRes = await customApp.request(
+      `/api/admin/games/${releaseGameId}/release-credits`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${adminUser.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ reason: "provider_outage_refund" }),
+      },
+    );
+    expect(releaseRes.status).toBe(200);
+    expect(await releaseRes.json()).toMatchObject({
+      gameId: releaseGameId,
+      status: "cancelled",
+      refundedCount: 1,
+      totalRefundedCredits: 150,
+    });
+    expect((await readHouseCreditWallet(db, hostUser.id)).totalCredits).toBe(327);
   });
 });

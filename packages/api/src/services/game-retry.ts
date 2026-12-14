@@ -10,7 +10,10 @@ import { getPersistedGameProjection } from "./game-projection-read-model.js";
 import { readWerewolfEvents } from "./werewolf-games.js";
 import { enqueueDiscordAnnouncement } from "./discord-announcement-jobs.js";
 import { purgeGameMemoryIndex } from "./game-memory-index.js";
-import { refundFrontierSeatsOnGameCancelled } from "./frontier-seat-billing.js";
+import {
+  refundFrontierSeatsOnGameCancelled,
+  transferGameCreditReservationsOnRetry,
+} from "./frontier-seat-billing.js";
 import { currentCaptureVersionFields, initialGameTranscriptStateValues } from "./transcript-capture.js";
 import { requestGameStart } from "./game-ownership.js";
 import { ordinaryGameFilter } from "./game-visibility.js";
@@ -67,10 +70,10 @@ export async function retryFailedGame(db: DrizzleDB, originalGameId: string, act
     await tx.update(schema.gameRunOwners).set({ status: "revoked", revokedAt: now, kernelHealth: "suspended", failureReason: sql`COALESCE(${schema.gameRunOwners.failureReason}, 'admin_retry')` })
       .where(and(eq(schema.gameRunOwners.gameId, old.id), eq(schema.gameRunOwners.status, "active")));
     await tx.update(schema.games).set({ status: "cancelled", hiddenAt: old.hiddenAt ?? now, endedAt: old.endedAt ?? now }).where(eq(schema.games.id, old.id));
-    await refundFrontierSeatsOnGameCancelled(tx, { gameId: old.id, reason: "game_retry" });
     await purgeGameMemoryIndex(tx, old.id);
     let replacementGameId: string;
     if (match) {
+      await refundFrontierSeatsOnGameCancelled(tx, { gameId: old.id, reason: "game_retry" });
       if (match.status === "completed") throw new ChampionshipError("Scored matches require result correction", 409);
       await tx.update(schema.championshipMatches).set({ gameId: null, status: "scheduled" }).where(eq(schema.championshipMatches.id, match.id));
       await tx.insert(schema.championshipMatchAttempts).values({ gameId: old.id, matchId: match.id, seatPrefix: match.id }).onConflictDoNothing();
@@ -113,6 +116,11 @@ export async function retryFailedGame(db: DrizzleDB, originalGameId: string, act
             houseCharacter: player.agentProfileId ? null : houseCharacter };
         }));
       } else await tx.insert(schema.gameTranscriptStates).values(initialGameTranscriptStateValues(replacementGameId));
+      await transferGameCreditReservationsOnRetry(tx, {
+        originalGameId: old.id,
+        replacementGameId,
+        seatIdMap: ids,
+      });
       await queueEpisodeCopy(tx, replacementGameId);
     }
     const [record] = await tx.insert(schema.gameRetries).values({ originalGameId, replacementGameId, actorId, createdAt: now }).returning();

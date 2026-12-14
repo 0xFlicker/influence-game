@@ -225,6 +225,12 @@ export function BillingContent() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3 shrink-0">
+          <Link
+            href="/games/new"
+            className="influence-button-primary min-h-11 inline-flex items-center whitespace-nowrap px-4 py-2 rounded-lg text-sm font-medium"
+          >
+            Host Custom Game
+          </Link>
           {summary.hasBillingCustomer && summary.stripeConfigured && (
             <button
               type="button"
