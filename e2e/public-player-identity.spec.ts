@@ -224,8 +224,12 @@ test.describe("local public player identity", () => {
         await expect(preShow.getByRole("button", { name: "Join with an agent" })).toHaveCount(0);
 
         game = { ...game, status: "in_progress", currentRound: 1, currentPhase: "LOBBY" };
+        // The first /games/[slug]/replay navigation can include a cold dev-server compile.
+        await expect(page).toHaveURL(`${servers.webUrl}/games/preshow-fixture/replay`, { timeout: 30_000 });
         await expect(page.getByTestId("match-watch-shell")).toBeVisible({ timeout: 12_000 });
         await expect(preShow).toHaveCount(0);
+        await expect(page.getByTestId("house-cta-dock")).toHaveCount(0);
+        await expect(page.getByTestId("house-cta-dock-clearance")).toHaveCount(0);
       } finally { await page.unrouteAll({ behavior: "wait" }); await context.close(); }
     }
   });

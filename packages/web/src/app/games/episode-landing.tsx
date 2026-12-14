@@ -5,7 +5,8 @@ import { GameEntryError, GameEntryLoading } from "@/components/games/game-entry-
 import { HouseShareButton } from "@/components/house-share-button";
 import Link from "next/link";
 import dynamic from "next/dynamic";
-import { useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   getEpisodePreview,
   getGame,
@@ -27,13 +28,40 @@ import { GamePreShow, gamePreShowJoinState } from "./[slug]/components/game-pre-
 
 const GameViewer = dynamic(() => import("./[slug]/game-viewer").then(module => module.GameViewer), { loading: () => <GameEntryLoading /> });
 
+export function shouldTransitionLobbyToReplay(game: Pick<GameDetail, "status" | "visualPaused">): boolean {
+  return (
+    game.status === "in_progress"
+    || game.status === "completed"
+    || (game.status === "suspended" && Boolean(game.visualPaused))
+  );
+}
+
 function InfluenceLobby({ initialGame }: { initialGame: GameDetail }) {
-  const [game, setGame] = useState(initialGame);
+  const router = useRouter();
+  const [lobbyUpdate, setLobbyUpdate] = useState<{ base: GameDetail; value: GameDetail } | null>(null);
   const { account } = useAuth();
-  useEffect(() => { setGame(initialGame); }, [initialGame]);
+  const transitionedSlugRef = useRef<string | null>(null);
+  const game = lobbyUpdate?.base === initialGame ? lobbyUpdate.value : initialGame;
+  const handleGameUpdated = useCallback(
+    (next: GameDetail) => setLobbyUpdate({ base: initialGame, value: next }),
+    [initialGame],
+  );
+
+  const enterReplay = shouldTransitionLobbyToReplay(game);
+  useEffect(() => {
+    if (!enterReplay) {
+      transitionedSlugRef.current = null;
+      return;
+    }
+    if (transitionedSlugRef.current === game.slug) return;
+    transitionedSlugRef.current = game.slug;
+    router.replace(gameReplayHref(game.slug));
+  }, [enterReplay, game.slug, router]);
+
+  if (enterReplay) return <GameEntryLoading />;
   if (game.status !== "waiting") return <GameViewer gameId={game.slug} initialGame={game} />;
   return <GameSiteEntry createAgentHref={gamePreShowJoinState(game, account).createHref}>
-    <GamePreShow game={game} onGameUpdated={setGame} />
+    <GamePreShow game={game} onGameUpdated={handleGameUpdated} />
   </GameSiteEntry>;
 }
 
