@@ -247,6 +247,10 @@ describe("Stage cross-dissolves and unified Empowered format selection", () => {
     expect(midHtml).toContain("data-stage-dissolve");
     expect(midHtml).toContain("data-stage-dissolve-outgoing");
     expect(midHtml).toContain("data-stage-dissolve-incoming");
+    // Outgoing layer must establish its own z-0 stacking context so high-z children (e.g. z-20 HouseMessage)
+    // can never paint above the z-10 incoming stage during a cross-dissolve.
+    expect(midHtml).toMatch(/data-stage-dissolve-outgoing[^>]*class="[^"]*z-0[^"]*isolate/);
+    expect(midHtml).toMatch(/data-stage-dissolve-incoming[^>]*class="[^"]*z-10[^"]*isolate/);
     // Outgoing portrait stays settled underneath while outgoing speech stays gone (never resurrects).
     expect(midHtml).toContain('alt="Lyra"');
     expect(midHtml).toContain('alt="Rex"');

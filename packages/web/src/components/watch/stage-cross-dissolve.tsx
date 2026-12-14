@@ -19,14 +19,14 @@ export function StageCrossDissolve({
   const dissolving = progress < 1 && Boolean(outgoing);
   return (
     <div
-      className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
+      className="relative isolate flex min-h-0 flex-1 flex-col overflow-hidden"
       data-stage-dissolve={dissolving ? "" : undefined}
     >
       {dissolving && (
         <div
           data-stage-dissolve-outgoing
           aria-hidden="true"
-          className="pointer-events-none absolute inset-0 flex min-h-0 flex-col overflow-hidden"
+          className="pointer-events-none absolute inset-0 z-0 isolate flex min-h-0 flex-col overflow-hidden"
           style={{ opacity: 1 }}
         >
           {outgoing}
@@ -34,7 +34,7 @@ export function StageCrossDissolve({
       )}
       <div
         data-stage-dissolve-incoming={dissolving ? "" : undefined}
-        className="relative z-10 flex min-h-0 flex-1 flex-col overflow-hidden"
+        className="relative z-10 isolate flex min-h-0 flex-1 flex-col overflow-hidden"
         style={dissolving ? { opacity: progress } : undefined}
       >
         {incoming}
