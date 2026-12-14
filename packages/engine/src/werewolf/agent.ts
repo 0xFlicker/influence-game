@@ -696,7 +696,7 @@ You are ${selfPlayer.name} (player id: ${shortId(selfPlayer.id)}). Speak and cho
 - Assigned faction: ${observation.self.faction}
 ${observation.self.personality ? `- Personality: ${observation.self.personality}` : ""}
 ${observation.self.backstory ? `- Backstory: ${observation.self.backstory}` : ""}
-${observation.self.strategy ? `- Werewolf strategy notes: ${observation.self.strategy}` : ""}`,
+${observation.self.strategy ? `- Werewolf strategy notes: ${observation.self.strategy}` : ""}${observation.self.crossGameMemory ? `\n\n${observation.self.crossGameMemory}` : ""}`,
       `## Role & Strategic Coaching
 ${roleCoaching}`,
     ].join("\n\n");

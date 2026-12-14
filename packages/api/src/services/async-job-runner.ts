@@ -78,6 +78,11 @@ import {
 } from "./public-read-projections.js";
 import { pruneSignupCredentials } from "./signup-admission.js";
 import { claimVisualMediaJob, executeVisualMediaJob } from "./visual-media-worker.js";
+import {
+  claimAgentMemoryCompactionJob,
+  createOpenAIAgentMemoryCompactionProvider,
+  runClaimedAgentMemoryCompactionJob,
+} from "./agent-memory.js";
 
 const VALID_JOB_KINDS = new Set<AsyncJobKind>([
   ...puzzlerLibraryJobKinds,
@@ -103,6 +108,7 @@ const VALID_JOB_KINDS = new Set<AsyncJobKind>([
   "wakeup_outbox_recovery",
   "public_projection_refresh",
   "web_push_delivery",
+  "agent_memory_compaction",
 ]);
 
 export interface AsyncJobEnvelope {
@@ -1435,6 +1441,29 @@ export async function executeAsyncJob(
         kind: envelope.kind,
         targetId: envelope.targetId,
         status: "processed",
+      };
+    }
+
+    case "agent_memory_compaction": {
+      const apiKey = process.env.OPENAI_API_KEY?.trim();
+      if (!apiKey) {
+        return { kind: envelope.kind, targetId: envelope.targetId, status: "disabled_or_unconfigured" };
+      }
+      const claim = await claimAgentMemoryCompactionJob(db, {
+        targetJobId: envelope.targetId,
+      });
+      if (!claim) {
+        return { kind: envelope.kind, targetId: envelope.targetId, status: "idle" };
+      }
+      const provider = createOpenAIAgentMemoryCompactionProvider({ apiKey });
+      const outcome = await runClaimedAgentMemoryCompactionJob(db, claim, {
+        provider,
+        signal,
+      });
+      return {
+        kind: envelope.kind,
+        targetId: envelope.targetId,
+        status: outcome.status,
       };
     }
 

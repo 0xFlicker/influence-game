@@ -51,7 +51,8 @@ export type AsyncJobKind =
   | "discord_announcement"
   | "wakeup_outbox_recovery"
   | "public_projection_refresh"
-  | "web_push_delivery";
+  | "web_push_delivery"
+  | "agent_memory_compaction";
 
 export interface CloudJobTransport {
   send(input: Omit<SendSqsMessageInput, "fetchFn" | "resolveCredentials">): Promise<{ messageId: string }>;

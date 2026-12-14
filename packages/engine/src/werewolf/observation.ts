@@ -130,7 +130,7 @@ export interface WerewolfObservation {
     players: Array<{ id: string; name: string; gender?: import("../types").AgentGender | null; alive: boolean; alignment?: WerewolfFaction }>;
   };
   turnReminder: WerewolfTurnReminder | null;
-  self: { id: string; role: WerewolfRole; faction: WerewolfFaction; personality: string; backstory: string; strategy: string };
+  self: { id: string; role: WerewolfRole; faction: WerewolfFaction; personality: string; backstory: string; strategy: string; crossGameMemory?: string };
   packIds: string[];
   packDiscussion: Array<{ day: number; actorId: string; text: string | null; cue: string | null }>;
   packAttacks: Array<{ day: number; targetId: string | null }>;
@@ -197,7 +197,15 @@ export function observeWerewolf(state: WerewolfState, actorId: string): Werewolf
       }),
     },
     turnReminder: werewolfTurnReminder(state, actorId),
-    self: { id: actorId, role, faction: role === "werewolf" ? "wolves" : "village", personality: player.personality, backstory: player.backstory, strategy: player.strategy },
+    self: {
+      id: actorId,
+      role,
+      faction: role === "werewolf" ? "wolves" : "village",
+      personality: player.personality,
+      backstory: player.backstory,
+      strategy: player.strategy,
+      ...(player.crossGameMemory ? { crossGameMemory: player.crossGameMemory } : {}),
+    },
     packIds: role === "werewolf" ? state.players.filter((p) => state.roles[p.id] === "werewolf").map((p) => p.id) : [],
     packDiscussion: role === "werewolf" ? state.history.flatMap((entry) => entry.kind === "speech" && entry.audience === "pack"
       ? [{ day: entry.day, actorId: entry.actorId, text: entry.text, cue: entry.cue }] : []) : [],

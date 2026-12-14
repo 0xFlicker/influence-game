@@ -19,6 +19,8 @@ export interface WerewolfPlayer {
   personality: string;
   backstory: string;
   strategy: string;
+  /** Frozen cross-game memory notebook block for entitled agents with memory enabled. Absent in historical records. */
+  crossGameMemory?: string;
   avatarUrl: string | null;
   /** Immutable bundled art URL for House characters, frozen at game start. */
   fullBodyReferenceUrl?: string | null;

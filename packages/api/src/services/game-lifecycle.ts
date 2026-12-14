@@ -837,6 +837,7 @@ async function startGameWithOwner(
     const agentCfg = JSON.parse(player.agentConfig) as {
       model?: string;
       temperature?: number;
+      crossGameMemory?: string;
     };
 
     const personality = resolvePersonality(
@@ -860,6 +861,8 @@ async function startGameWithOwner(
         reasoningPolicy: resolvedModelSelection.reasoningPolicy,
         ...(player.agentProfileId && persona.personality && { personalityPrompt: persona.personality }),
         ...(player.agentProfileId && persona.strategyHints && { strategyInstructions: persona.strategyHints }),
+        ...(player.agentProfileId && typeof agentCfg.crossGameMemory === "string" && agentCfg.crossGameMemory.trim()
+          && { crossGameMemory: agentCfg.crossGameMemory }),
         ...(agentCfg.temperature !== undefined && { temperature: agentCfg.temperature }),
         ...(privateTraceSink && { privateTraceSink }),
         ...(providerExecutionHooks && { providerExecutionHooks }),

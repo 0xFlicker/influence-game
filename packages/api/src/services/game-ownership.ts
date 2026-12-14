@@ -8,6 +8,7 @@ import {
   parseCustomHostBilling,
   reserveCustomGameHostCreditsInTransaction,
 } from "./frontier-seat-billing.js";
+import { buildFrozenCrossGameMemoryBySeat } from "./agent-memory.js";
 import { queueEpisodeCopy } from "./episode-presentation.js";
 import { releaseWerewolfOwner } from "./werewolf-games.js";
 import { and, eq, sql } from "drizzle-orm";
@@ -746,9 +747,21 @@ async function transitionWaitingGameToInProgress(
               }
             },
           });
+      const frozenCrossGameMemoryBySeat = await buildFrozenCrossGameMemoryBySeat(tx, {
+        gameKind: "influence",
+        seats,
+      });
       for (const seat of seats) {
-        const { model: _oldModel, ...settings } = JSON.parse(seat.agentConfig);
-        await tx.update(schema.gamePlayers).set({ agentConfig: JSON.stringify(settings) }).where(eq(schema.gamePlayers.id, seat.id));
+        const { model: _oldModel, crossGameMemory: _oldMemory, ...settings } = JSON.parse(seat.agentConfig);
+        const crossGameMemory = frozenCrossGameMemoryBySeat.get(seat.id);
+        await tx
+          .update(schema.gamePlayers)
+          .set({
+            agentConfig: JSON.stringify(
+              crossGameMemory ? { ...settings, crossGameMemory } : settings,
+            ),
+          })
+          .where(eq(schema.gamePlayers.id, seat.id));
       }
       const updated = await tx.update(schema.games)
         .set({

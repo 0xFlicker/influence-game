@@ -782,6 +782,7 @@ export const agentProfiles = pgTable("agent_profiles", {
   latestContentRevisionId: text("latest_content_revision_id").references((): AnyPgColumn => agentContentRevisions.id, { onDelete: "restrict" }),
   moderationVersion: integer("moderation_version").notNull().default(0),
   moderationRequired: boolean("moderation_required").notNull().default(false),
+  memoryEnabled: boolean("memory_enabled").notNull().default(false),
   archivedAt: text("archived_at"),
   gamesPlayed: integer("games_played").notNull().default(0),
   gamesWon: integer("games_won").notNull().default(0),
@@ -5066,3 +5067,4 @@ export const gameDiaryHighlightPublications = pgTable("game_diary_highlight_publ
 export * from "./puzzler-schema";
 export * from "./puzzler-package-jobs";
 export * from "./billing-schema";
+export * from "./agent-memory-schema";

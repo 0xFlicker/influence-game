@@ -48,6 +48,7 @@
     "./visual-speech": "./src/visual-speech.ts",
     "./alliance-huddle-outcome": "./src/alliance-huddle-outcome.ts",
     "./agent-profile-contract": "./src/agent-profile-contract.ts",
+    "./agent-memory-contract": "./src/agent-memory-contract.ts",
     "./agent-creation-traits": "./src/agent-creation-traits.ts",
     "./agent-creation-assistant": "./src/agent-creation-assistant.ts",
     "./empower-revote-rules": "./src/empower-revote-rules.ts",

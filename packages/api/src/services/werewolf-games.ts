@@ -5,6 +5,10 @@ import { houseFullBodyUrl, housePortraitUrl } from "@influence/engine/house-char
 import { audioReadySequence } from "./audio-frontier.js";
 import { creationModelRouting, sealRosterModelRouting } from "./game-model-routing.js";
 import { settleFrontierSeatsOnGameCompleted } from "./frontier-seat-billing.js";
+import {
+  buildFrozenCrossGameMemoryBySeat,
+  enqueueAgentMemoryCompactionsInTransaction,
+} from "./agent-memory.js";
 import { readJson, loadPayloads } from "./payload-storage.js";
 import type { WerewolfHouseCharacter } from "../db/werewolf-schema.js";
 import { queueEpisodeCopy } from "./episode-presentation.js";
@@ -99,6 +103,10 @@ export async function freezeWerewolfRoster(tx: Tx, seats: Array<{ id: string; ag
   const profiles = seats.length ? await tx.select().from(schema.agentProfiles)
     .where(inArray(schema.agentProfiles.id, seats.flatMap(seat => seat.agentProfileId ? [seat.agentProfileId] : []))).orderBy(asc(schema.agentProfiles.id)).for("update") : [];
   if (profiles.length !== seats.filter(seat => seat.agentProfileId).length) throw new WerewolfGameError("A cast member is no longer available. Remove them before starting.");
+  const frozenCrossGameMemoryBySeat = await buildFrozenCrossGameMemoryBySeat(tx, {
+    gameKind: "werewolf",
+    seats,
+  });
   const players: WerewolfPlayer[] = [];
   for (const seat of seats) {
     if (seat.houseCharacter) continue;
@@ -107,9 +115,12 @@ export async function freezeWerewolfRoster(tx: Tx, seats: Array<{ id: string; ag
     const [revision] = profile.contentRevisionId ? await loadPayloads(tx.select().from(schema.agentContentRevisions).where(eq(schema.agentContentRevisions.id, profile.contentRevisionId))) : [];
     if (profile.contentRevisionId && !revision) throw new Error("Missing approved character revision");
     const character = revision ? decodeContentSnapshot(revision.snapshot, profile) : profile;
+    const crossGameMemory = frozenCrossGameMemoryBySeat.get(seat.id);
     players.push({ id: seat.id, agentProfileId: profile.id, contentRevisionId: profile.contentRevisionId,
       name: character.name, gender: character.gender, personality: character.personality, backstory: character.backstory ?? "",
-      strategy: resolveWerewolfStrategy(character.werewolfStrategyStyle, character.personaKey), avatarUrl: character.avatarUrl, personaKey: character.personaKey });
+      strategy: resolveWerewolfStrategy(character.werewolfStrategyStyle, character.personaKey),
+      ...(crossGameMemory ? { crossGameMemory } : {}),
+      avatarUrl: character.avatarUrl, personaKey: character.personaKey });
   }
   const houseSeats = seats.filter(seat => seat.houseCharacter);
   try {
@@ -305,6 +316,7 @@ export function createWerewolfStore(db: DrizzleDB, gameId: string, ownerEpoch: s
       if (werewolfExecutionFinished(next) && !deferCompletion) {
         await tx.update(schema.games).set({ status: "completed", endedAt: new Date().toISOString() }).where(eq(schema.games.id, gameId));
         await settleFrontierSeatsOnGameCompleted(tx, { gameId, gameKind: "werewolf" });
+        await enqueueAgentMemoryCompactionsInTransaction(tx, { gameId, gameKind: "werewolf" });
         await purgeGameMemoryIndex(tx, gameId);
         await enqueueDiscordAnnouncement(tx, gameId, "finish");
         const notificationHook = await enqueueWerewolfCompletionNotificationsInTransaction(tx, {
@@ -344,6 +356,7 @@ export async function completeWerewolfAudioGame(db:DrizzleDB,gameId:string,owner
     await tx.update(schema.gameRunOwners).set({status:"closed",closedAt:now}).where(eq(schema.gameRunOwners.id,owner.id));
     await tx.update(schema.games).set({status:"completed",endedAt:now}).where(eq(schema.games.id,gameId));
     await settleFrontierSeatsOnGameCompleted(tx, { gameId, gameKind: "werewolf" });
+    await enqueueAgentMemoryCompactionsInTransaction(tx, { gameId, gameKind: "werewolf" });
     await purgeGameMemoryIndex(tx,gameId);
     await enqueueDiscordAnnouncement(tx, gameId, "finish");
     const notificationHook = await enqueueWerewolfCompletionNotificationsInTransaction(tx, {
