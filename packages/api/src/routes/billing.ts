@@ -7,6 +7,7 @@ import {
   grantPurchasedCredits,
   HouseCreditsError,
 } from "../services/house-credits.js";
+import { reclaimExpiredSuspendedGameCredits } from "../services/frontier-seat-billing.js";
 import {
   BillingError,
   createBillingCheckout,
@@ -160,6 +161,7 @@ export function createBillingRoutes(
   app.get("/api/billing/wallet", async (c) => {
     const config = getConfig();
     const user = c.get("user");
+    await reclaimExpiredSuspendedGameCredits(db, { userId: user.id });
     const summary = await readUserBillingSummary(db, user.id, config);
     return c.json(summary);
   });

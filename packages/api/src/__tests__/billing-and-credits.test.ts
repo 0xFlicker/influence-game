@@ -9,6 +9,7 @@ import { createSessionToken } from "../middleware/auth.js";
 import { createBillingRoutes } from "../routes/billing.js";
 import { createAgentProfileRoutes } from "../routes/agent-profiles.js";
 import { createCustomGameRoutes } from "../routes/custom-games.js";
+import { createLambdaSqsEventRoutes } from "../routes/lambda-sqs-events.js";
 import { seedRBAC } from "../db/rbac-seed.js";
 import {
   createOwnedAgentProfile,
@@ -1832,5 +1833,104 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
       totalRefundedCredits: 150,
     });
     expect((await readHouseCreditWallet(db, hostUser.id)).totalCredits).toBe(327);
+
+    // 7. Serverless EventBridge trigger (/api/internal/lambda-sqs-events with house.suspended-credit-reclaim)
+    // reclaims expired (>= 24h) suspended games while keeping recent (< 24h) suspended games locked!
+    const oldSuspendedId = randomUUID();
+    const recentSuspendedId = randomUUID();
+    const expiredAt = new Date(Date.now() - 25 * 3_600_000).toISOString();
+    const recentAt = new Date(Date.now() - 2 * 3_600_000).toISOString();
+    await db.insert(schema.games).values([
+      {
+        id: oldSuspendedId,
+        slug: `lambda-exp-${oldSuspendedId.slice(0, 8)}`,
+        gameKind: "influence",
+        trackType: "custom",
+        status: "suspended",
+        minPlayers: 6,
+        maxPlayers: 6,
+        createdById: hostUser.id,
+        config: JSON.stringify({}),
+      },
+      {
+        id: recentSuspendedId,
+        slug: `lambda-rec-${recentSuspendedId.slice(0, 8)}`,
+        gameKind: "influence",
+        trackType: "custom",
+        status: "suspended",
+        minPlayers: 6,
+        maxPlayers: 6,
+        createdById: hostUser.id,
+        config: JSON.stringify({}),
+      },
+    ]);
+    await db.insert(schema.gameRunOwners).values([
+      {
+        id: randomUUID(),
+        gameId: oldSuspendedId,
+        ownerEpoch: `epoch-${oldSuspendedId}`,
+        processId: "test-worker",
+        status: "revoked",
+        revokedAt: expiredAt,
+        expiresAt: expiredAt,
+      },
+      {
+        id: randomUUID(),
+        gameId: recentSuspendedId,
+        ownerEpoch: `epoch-${recentSuspendedId}`,
+        processId: "test-worker",
+        status: "revoked",
+        revokedAt: recentAt,
+        expiresAt: recentAt,
+      },
+    ]);
+    await db.transaction(async (tx) => {
+      await reserveCustomGameHostCreditsInTransaction(tx, {
+        gameId: oldSuspendedId,
+        billing: {
+          version: 1,
+          hostUserId: hostUser.id,
+          gameKind: "influence",
+          playerCount: 6,
+          quotedCredits: 150,
+          operatorExempt: false,
+        },
+      });
+      await reserveCustomGameHostCreditsInTransaction(tx, {
+        gameId: recentSuspendedId,
+        billing: {
+          version: 1,
+          hostUserId: hostUser.id,
+          gameKind: "influence",
+          playerCount: 6,
+          quotedCredits: 150,
+          operatorExempt: false,
+        },
+      });
+    });
+    // 327 - 300 = 27
+    expect((await readHouseCreditWallet(db, hostUser.id)).totalCredits).toBe(27);
+
+    const prevPlatform = process.env.HOUSE_RUNTIME_PLATFORM;
+    process.env.HOUSE_RUNTIME_PLATFORM = "aws-lambda";
+    try {
+      const lambdaApp = createLambdaSqsEventRoutes(db, { apiRuntimeRole: "job-worker" });
+      const lambdaRes = await lambdaApp.request("/api/internal/lambda-sqs-events", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source: "house.suspended-credit-reclaim" }),
+      });
+      expect(lambdaRes.status).toBe(200);
+      expect(await lambdaRes.json()).toMatchObject({
+        ok: true,
+        skippedWithinGraceCount: 1,
+        totalRefundedCredits: 150,
+      });
+    } finally {
+      if (prevPlatform === undefined) delete process.env.HOUSE_RUNTIME_PLATFORM;
+      else process.env.HOUSE_RUNTIME_PLATFORM = prevPlatform;
+    }
+    // Expired 150 cr refunded -> 177; recent 150 cr still locked!
+    expect((await readHouseCreditWallet(db, hostUser.id)).totalCredits).toBe(177);
   });
 });

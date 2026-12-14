@@ -623,6 +623,7 @@ export interface ReclaimSuspendedGameCreditsResult {
 export async function reclaimExpiredSuspendedGameCredits(
   db: DrizzleDB,
   options: {
+    userId?: string;
     gracePeriodHours?: number;
     now?: Date;
   } = {},
@@ -646,6 +647,9 @@ export async function reclaimExpiredSuspendedGameCredits(
           FRONTIER_SEAT_RESERVATION_REASON,
           CUSTOM_GAME_HOST_RESERVATION_REASON,
         ]),
+        ...(options.userId
+          ? [eq(schema.creditReservations.userId, options.userId)]
+          : []),
       ),
     );
 

@@ -6,6 +6,7 @@ import {
   drainCloudWakeupOutbox,
   flushPendingCloudDispatches,
 } from "../services/cloud-job-dispatcher.js";
+import { reclaimExpiredSuspendedGameCredits } from "../services/frontier-seat-billing.js";
 import {
   readApiRuntimeRole,
   type ApiRuntimeRole,
@@ -195,6 +196,11 @@ export function createLambdaSqsEventRoutes(
         );
       }
       return c.json({ ok: true, ...outbox });
+    }
+
+    if (payload.source === "house.suspended-credit-reclaim") {
+      const reclaimed = await reclaimExpiredSuspendedGameCredits(db);
+      return c.json({ ok: true, ...reclaimed });
     }
 
     const records = Array.isArray(payload.Records) ? payload.Records : [];
