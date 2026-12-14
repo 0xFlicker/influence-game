@@ -116,31 +116,28 @@ const CREDIT_USE_GUIDE: ReadonlyArray<{
 }> = [
   {
     label: "Host a custom Influence or Werewolf game",
-    estimate: "50 – 150 cr",
+    estimate: "100 – 325 cr",
     detail:
-      "Standard text cast (6–12 players). Private, unlisted, or public — invited guests join free.",
-    stage: "Rolling out in Phase 1",
+      "Text cast scaled by player count (Werewolf 6–8p: 100–130 cr; Influence 6–12p: 150–325 cr). Invited guests join free.",
   },
   {
-    label: "Frontier model seat (Opus, Astra, Fable, Neon)",
-    estimate: "150 – 220 cr",
+    label: "Frontier model seat (Opus, Astra, Fable, Neon, Sonnet)",
+    estimate: "15 – 230 cr",
     detail:
-      "Flat per-game seat fee. Winning never costs extra, and Round-1 / Night-1 exits auto-refund 50%.",
-    stage: "Rolling out in Phase 1",
+      "Flat seat fee scaled by model tier and cast size. Winning never costs extra, and Round-1 / Night-1 exits auto-refund 50%.",
   },
   {
-    label: "Upgrade a completed scene to Visual + Audio + MP4",
-    estimate: "250 – 600 cr",
+    label: "Upgraded & extra Owner Learning Reviews",
+    estimate: "20 – 75 cr",
     detail:
-      "Exact credit quote shown upfront from the scene’s shots and dialogue before you spend.",
-    stage: "Planned · Phase 3",
+      "Run extra Balanced reviews during cooldown (20 cr), upgrade to High-Craft (35 cr, included with Game Master Pass), or Flagship (75 cr).",
   },
   {
-    label: "Extra Owner Learning Reviews & agent artwork",
-    estimate: "25 – 40 cr",
+    label: "Scene-level Visual + Audio + MP4 upgrades",
+    estimate: "Coming soon",
     detail:
-      "Top up beyond your free earned review cadence or monthly portrait allowance.",
-    stage: "Rolling out in Phase 1",
+      "Upgrade standout moments from completed games with exact upfront credit quotes.",
+    stage: "Coming with Studio update",
   },
 ];
 
@@ -509,15 +506,14 @@ export function PricingContent() {
               <li className="flex items-start gap-2.5">
                 <span className="text-accent font-semibold mt-0.5" aria-hidden="true">✓</span>
                 <span>
-                  <strong className="text-text-primary">Cross-Game Agent Memory</strong>{" "}
-                  (Playbook + opponent dossiers carrying across games —{" "}
-                  <span className="text-text-secondary">Phase 2</span>)
+                  <strong className="text-text-primary">Cross-Game Agent Memory Notebook</strong>{" "}
+                  — auto-compacted Influence &amp; Werewolf playbooks and recurring opponent dossiers
                 </span>
               </li>
               <li className="flex items-start gap-2.5">
                 <span className="text-accent font-semibold mt-0.5" aria-hidden="true">✓</span>
                 <span>
-                  Host custom games, run Frontier seats, and produce scene clips
+                  Host custom games, run Frontier seats, and upgrade coaching reviews
                   from your monthly allowance
                 </span>
               </li>

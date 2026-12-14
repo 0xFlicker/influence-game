@@ -148,7 +148,7 @@ export function DashboardContent() {
           )}
         </p>
       </div>
-      <div className="flex flex-wrap gap-3">{hasPermission("create_game") && <Link href="/games/new" className={styles.settingsButton}>＋ Create game</Link>}<button type="button" className={styles.settingsButton} onClick={() => setSettingsOpen(true)}>⚙ &nbsp; Settings</button></div>
+      <div className="flex flex-wrap gap-3">{(authenticated || hasPermission("create_game")) && <Link href="/games/new" className={styles.settingsButton}>＋ Create game</Link>}<Link href="/billing" className={styles.settingsButton}>Billing &amp; Credits</Link><button type="button" className={styles.settingsButton} onClick={() => setSettingsOpen(true)}>⚙ &nbsp; Settings</button></div>
     </header>
     <div className={styles.review}><HouseNextActionSlot onOpenSettings={openSettings} /></div>
     <div className={styles.columns}>

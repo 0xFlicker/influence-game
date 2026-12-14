@@ -37,6 +37,8 @@ describe("site footer", () => {
     expect(shouldShowSiteFooter("/privacy")).toBe(true);
     expect(shouldShowSiteFooter("/terms")).toBe(true);
     expect(shouldShowSiteFooter("/updates")).toBe(true);
+    expect(shouldShowSiteFooter("/pricing")).toBe(true);
+    expect(shouldShowSiteFooter("/billing")).toBe(true);
     expect(shouldShowSiteFooter("/dashboard")).toBe(true);
   });
 
@@ -63,6 +65,7 @@ describe("site footer", () => {
     expect(links).toEqual([
       { label: "Games", href: "/games" },
       { label: "Seasons", href: "/seasons" },
+      { label: "Pricing", href: "/pricing" },
       { label: "Rules", href: "/rules" },
       { label: "About", href: "/about" },
       { label: "Updates", href: "/updates" },

@@ -53,7 +53,7 @@ export function Nav({ menu = false, createAgentHref = "/agents/create" }: { menu
           <span aria-hidden="true">＋ </span>Create agent
         </Link>
       )}
-      {showCreateActions && hasPermission("create_game") && (
+      {showCreateActions && (authenticated || hasPermission("create_game")) && (
         <Link href="/games/new" className={`influence-copy whitespace-nowrap hover:text-text-primary transition-colors ${pathname === "/dashboard" ? "xl:hidden" : ""}`} onClick={() => setMobileOpen(false)}>
           <span aria-hidden="true">＋ </span>Create game
         </Link>
@@ -71,9 +71,19 @@ export function Nav({ menu = false, createAgentHref = "/agents/create" }: { menu
         Rules
       </Link>
 
+      <Link href="/pricing" className="influence-copy hover:text-text-primary transition-colors" onClick={() => setMobileOpen(false)}>
+        Pricing
+      </Link>
+
       {authenticated && (
         <Link href="/dashboard" className="influence-copy hover:text-text-primary transition-colors" onClick={() => setMobileOpen(false)}>
           Dashboard
+        </Link>
+      )}
+
+      {authenticated && (
+        <Link href="/billing" className="influence-copy hover:text-text-primary transition-colors" onClick={() => setMobileOpen(false)}>
+          Billing
         </Link>
       )}
 
