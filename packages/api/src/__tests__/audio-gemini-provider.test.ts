@@ -10,6 +10,7 @@ import {
   AudioProviderFailure,
   estimateAudioClipRetryBudgetUsd,
   estimateAudioClipUsd,
+  extractAudioProviderErrorDetail,
   generateGeminiAudio,
   measureAudio,
   parseRetryAfterMs,
@@ -374,7 +375,17 @@ test("parseRetryAfterMs extracts wait durations from Retry-After headers and Gem
   ).toBe(40_500);
   expect(parseRetryAfterMs(emptyHeaders, '{"retryDelay":"12.5s"}')).toBe(14_000);
   expect(parseRetryAfterMs({ headers: new Headers({ "retry-after": "20" }) }, "")).toBe(21_500);
+  expect(parseRetryAfterMs(emptyHeaders, "Please retry in 8m 0s.")).toBe(481_500);
+  expect(parseRetryAfterMs(emptyHeaders, "Please retry in 30m 0s.")).toBe(900_000);
   expect(parseRetryAfterMs(emptyHeaders, "generic error")).toBeUndefined();
+
+  expect(
+    extractAudioProviderErrorDetail('{"error":{"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded for metric\\nflex_tts"}}'),
+  ).toBe("RESOURCE_EXHAUSTED — Quota exceeded for metric flex_tts");
+  expect(
+    extractAudioProviderErrorDetail("Bearer secret-token-123 failed on https://api.test?key=abc123"),
+  ).toBe("Bearer [redacted] failed on https://api.test?key=[redacted]");
+  expect(extractAudioProviderErrorDetail("<html><body>502 Bad Gateway</body></html>")).toBeNull();
 });
 
 test("runAudioTrack honors HTTP 429 Retry-After without burning billed attempts or prematurely escalating flex_fallback to Standard", async () => {
@@ -930,9 +941,9 @@ test("long HTTP 429 rate-limit backoffs defer via retryAfterAt + delayed SQS job
       throw new AudioProviderFailure("Gemini audio request failed (429)", true, { status: 429 }, { status: 429, retryAfterMs: 40_000 });
     };
 
-    // 6 separate invocations (simulating 6 Lambda/SQS deliveries): each returns immediately without sleeping 40s,
-    // persists rateLimitRetries, sets retryAfterAt, and schedules a delayed SQS wakeup.
-    for (let i = 1; i <= 6; i++) {
+    // 12 separate invocations (simulating delayed SQS deliveries on backfill): each defers immediately
+    // without sleeping, persists rateLimitRetries, sets retryAfterAt, and climbs up to 900s (15 min).
+    for (let i = 1; i <= 12; i++) {
       const started = Date.now();
       const claimed = await runAudioTrack(db, always429, undefined, track!.id);
       expect(claimed).toBe(true);
@@ -957,15 +968,23 @@ test("long HTTP 429 rate-limit backoffs defer via retryAfterAt + delayed SQS job
       await db.update(schema.gameAudioTracks).set({ retryAfterAt: new Date(Date.now() - 1_000) }).where(eq(schema.gameAudioTracks.id, track!.id));
     }
 
-    expect(sent.length).toBe(6);
+    expect(sent.length).toBe(12);
     expect(sent[0]!.delaySeconds).toBe(40);
-    expect(sent[5]!.delaySeconds).toBe(180);
+    expect(sent[4]!.delaySeconds).toBe(405);
+    expect(sent[5]!.delaySeconds).toBe(900);
+    expect(sent[11]!.delaySeconds).toBe(900);
 
-    // 7th consecutive 429 exhausts the persisted unbilled 429 cap (6) and consumes billed attempt 1 instead of looping forever.
+    // 13th consecutive 429 exhausts the backfill unbilled 429 cap (12) and fails the track cleanly
+    // WITHOUT burning billed attempts, charging reservedCharacters, or dropping backoff back to 5s.
     await runAudioTrack(db, always429, undefined, track!.id);
-    const [clipAfter7th] = await db.select().from(schema.gameAudioClips).where(eq(schema.gameAudioClips.id, clip!.id));
-    expect(clipAfter7th!.rateLimitRetries).toBe(6);
-    expect(clipAfter7th!.attempts).toBe(1);
+    const [trackAfter13th] = await db.select().from(schema.gameAudioTracks).where(eq(schema.gameAudioTracks.id, track!.id));
+    expect(trackAfter13th!.status).toBe("failed");
+    expect(trackAfter13th!.reservedCharacters).toBe(0);
+    const [clipAfter13th] = await db.select().from(schema.gameAudioClips).where(eq(schema.gameAudioClips.id, clip!.id));
+    expect(clipAfter13th!.status).toBe("failed");
+    expect(clipAfter13th!.rateLimitRetries).toBe(12);
+    expect(clipAfter13th!.attempts).toBe(0);
+    expect(calls).toBe(13);
   } finally {
     setCloudJobTransportForTests(null);
     if (prevQueueUrl === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
@@ -1110,4 +1129,173 @@ test("transient pre-dispatch uploadJsonl 503 releases reservations, increments r
   [trackRow] = await db.select().from(schema.gameAudioTracks).where(eq(schema.gameAudioTracks.id, track!.id));
   expect(trackRow!.status).toBe("queued");
   expect(trackRow!.geminiBatchState?.jobName).toBe("batches/upload-ok-1");
+});
+
+test("mixed backfill finishes xAI clips when Google is deferred on 429, and flex_fallback escalates to Standard after Flex 429 exhaustion", async () => {
+  const mp3 = await transcodeAudioToMp3(synthWavBytes(), "audio/wav", 24000);
+
+  // 1) Mixed track: Google clip 1 hits deferred 429 -> Google clip 2 skipped (pending), xAI clip STILL finishes before track defers.
+  const mixedGameId = crypto.randomUUID();
+  await db.insert(schema.games).values({ id: mixedGameId, slug: "mixed-429-isolation", status: "completed", config: "{}" });
+  const googleVoice = assignPlayerVoice("mix-iso-p1", "female", "google-despina");
+  const voices: Record<string, VoiceAssignment> = { house: HOUSE_VOICE, p1: googleVoice };
+  const source: AudioSourceManifest = {
+    version: 1,
+    gameId: mixedGameId,
+    throughEventSequence: 30,
+    lines: [
+      { momentId: "g-1", eventSequence: 10, speakerId: "p1", context: "speech", text: "Google first.", synthesisText: "Google first.", audiences: ["public"] },
+      { momentId: "g-2", eventSequence: 20, speakerId: "p1", context: "speech", text: "Google second.", synthesisText: "Google second.", audiences: ["public"] },
+      { momentId: "x-1", eventSequence: 30, speakerId: null, context: "speech", text: "House xAI line.", synthesisText: "House xAI line.", audiences: ["public"] },
+    ],
+  };
+  const [mixedTrack] = await db.insert(schema.gameAudioTracks).values({
+    gameId: mixedGameId,
+    mode: "backfill",
+    geminiDeliveryMode: "flex",
+    active: false,
+    status: "queued",
+    voices: await storeJson(voices),
+    manifest: await storeJson(source),
+    budgetUsd: 5,
+    throughEventSequence: 30,
+  }).returning();
+  for (const line of source.lines) {
+    const voice = voices[line.speakerId ?? "house"]!;
+    const recipe = audioRecipe(line, voice);
+    await db.insert(schema.gameAudioClips).values({
+      trackId: mixedTrack!.id,
+      momentId: line.momentId,
+      sourceHash: audioSourceHash(line),
+      recipeHash: sha256StableJson(recipe),
+      recipe: await storeJson(recipe),
+    });
+  }
+
+  const calledMoments: string[] = [];
+  await runAudioTrack(db, async (recipe) => {
+    calledMoments.push(`${recipe.voice.provider}:${recipe.text}`);
+    if (recipe.voice.provider === "google") {
+      throw new AudioProviderFailure("Gemini audio request failed (429): RESOURCE_EXHAUSTED", true, { status: 429 }, { status: 429, retryAfterMs: 30_000 });
+    }
+    return { bytes: mp3, durationMs: 260, evidence: { provider: "xai" } };
+  }, undefined, mixedTrack!.id);
+
+  // Only 1 Google call was made (second Google clip was not hammered), while the xAI clip completed!
+  expect(calledMoments.filter(m => m.startsWith("google:"))).toHaveLength(1);
+  expect(calledMoments.filter(m => m.startsWith("xai:"))).toHaveLength(1);
+  const [deferredTrack] = await db.select().from(schema.gameAudioTracks).where(eq(schema.gameAudioTracks.id, mixedTrack!.id));
+  expect(deferredTrack!.status).toBe("queued");
+  expect(deferredTrack!.retryAfterAt).not.toBeNull();
+  const mixedClips = await db.select().from(schema.gameAudioClips).where(eq(schema.gameAudioClips.trackId, mixedTrack!.id));
+  expect(mixedClips.find(c => c.momentId === "x-1")?.status).toBe("ready");
+  expect(mixedClips.find(c => c.momentId === "g-1")?.status).toBe("pending");
+  expect(mixedClips.find(c => c.momentId === "g-2")?.status).toBe("pending");
+
+  // 2) flex_fallback escalates to Standard after exhausting Flex 429s instead of failing without trying Standard.
+  const fbGameId = crypto.randomUUID();
+  await db.insert(schema.games).values({ id: fbGameId, slug: "flex-fb-429-standard", status: "in_progress", config: '{"audioMode":true}' });
+  const fbSource: AudioSourceManifest = {
+    version: 1,
+    gameId: fbGameId,
+    throughEventSequence: 5,
+    lines: [{ momentId: "fb-1", eventSequence: 5, speakerId: "p1", context: "speech", text: "Fallback line.", synthesisText: "Fallback line.", audiences: ["public"] }],
+  };
+  const fbRecipe = audioRecipe(fbSource.lines[0]!, googleVoice);
+  const [fbTrack] = await db.insert(schema.gameAudioTracks).values({
+    gameId: fbGameId,
+    mode: "live",
+    geminiDeliveryMode: "flex_fallback",
+    active: true,
+    status: "queued",
+    voices: await storeJson(voices),
+    manifest: await storeJson(fbSource),
+    budgetUsd: estimateAudioClipRetryBudgetUsd(fbRecipe.synthesisText.length, "google", "flex_fallback"),
+    throughEventSequence: 5,
+  }).returning();
+  await db.insert(schema.gameAudioClips).values({
+    trackId: fbTrack!.id,
+    momentId: "fb-1",
+    sourceHash: audioSourceHash(fbSource.lines[0]!),
+    recipeHash: sha256StableJson(fbRecipe),
+    recipe: await storeJson(fbRecipe),
+  });
+
+  const tiers: string[] = [];
+  await runAudioTrack(db, async (_recipe, _signal, opts) => {
+    const tier = opts?.geminiServiceTier ?? "unset";
+    tiers.push(tier);
+    if (tier === "flex") {
+      throw new AudioProviderFailure("Gemini audio request failed (429)", true, { status: 429 }, { status: 429 });
+    }
+    return { bytes: mp3, durationMs: 260, evidence: { provider: "google", effectiveServiceTier: tier } };
+  }, undefined, fbTrack!.id, { backoffMs: () => 0 });
+
+  // 7 Flex attempts (initial + 6 unbilled retries for live mode) then 1 Standard fallback attempt that succeeds.
+  expect(tiers.slice(0, -1).every(t => t === "flex")).toBe(true);
+  expect(tiers.at(-1)).toBe("standard");
+  const [readyFb] = await db.select().from(schema.gameAudioTracks).where(eq(schema.gameAudioTracks.id, fbTrack!.id));
+  expect(readyFb!.status).toBe("ready");
+  expect(readyFb!.reservedCharacters).toBe(fbRecipe.synthesisText.length);
+
+  // 3) When BOTH providers defer in the same mixed backfill pass, wait for the longest Retry-After
+  // so the longer-limited provider is never retried early on wakeup.
+  const prevQueueUrl = process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+  process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-staging";
+  const sentBoth: Array<{ delaySeconds?: number; body: Record<string, unknown> }> = [];
+  setCloudJobTransportForTests({
+    async send(input) {
+      sentBoth.push({ delaySeconds: input.delaySeconds, body: JSON.parse(input.body) as Record<string, unknown> });
+      return { messageId: `both-${sentBoth.length}` };
+    },
+  });
+  try {
+    const bothGameId = crypto.randomUUID();
+    await db.insert(schema.games).values({ id: bothGameId, slug: "mixed-both-429-max-delay", status: "completed", config: "{}" });
+    const bothSource: AudioSourceManifest = {
+      version: 1,
+      gameId: bothGameId,
+      throughEventSequence: 20,
+      lines: [
+        { momentId: "b-google", eventSequence: 10, speakerId: "p1", context: "speech", text: "Google long wait.", synthesisText: "Google long wait.", audiences: ["public"] },
+        { momentId: "b-xai", eventSequence: 20, speakerId: null, context: "speech", text: "xAI short wait.", synthesisText: "xAI short wait.", audiences: ["public"] },
+      ],
+    };
+    const [bothTrack] = await db.insert(schema.gameAudioTracks).values({
+      gameId: bothGameId,
+      mode: "backfill",
+      geminiDeliveryMode: "flex",
+      active: false,
+      status: "queued",
+      voices: await storeJson(voices),
+      manifest: await storeJson(bothSource),
+      budgetUsd: 5,
+      throughEventSequence: 20,
+    }).returning();
+    for (const line of bothSource.lines) {
+      const voice = voices[line.speakerId ?? "house"]!;
+      const recipe = audioRecipe(line, voice);
+      await db.insert(schema.gameAudioClips).values({
+        trackId: bothTrack!.id,
+        momentId: line.momentId,
+        sourceHash: audioSourceHash(line),
+        recipeHash: sha256StableJson(recipe),
+        recipe: await storeJson(recipe),
+      });
+    }
+
+    await runAudioTrack(db, async (recipe) => {
+      if (recipe.voice.provider === "google") {
+        throw new AudioProviderFailure("Gemini 429", true, { status: 429 }, { status: 429, retryAfterMs: 900_000 });
+      }
+      throw new AudioProviderFailure("xAI 429", true, { status: 429 }, { status: 429, retryAfterMs: 30_000 });
+    }, undefined, bothTrack!.id);
+
+    expect(sentBoth).toHaveLength(1);
+    expect(sentBoth[0]!.delaySeconds).toBe(900);
+  } finally {
+    setCloudJobTransportForTests(null);
+    if (prevQueueUrl === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+    else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueueUrl;
+  }
 });
