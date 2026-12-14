@@ -1947,6 +1947,44 @@
           }
         ]
       }
+    },
+    "gpt-6.3-astra": {
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
+      "checkedAt": "2026-12-13",
+      "aliases": [],
+      "capabilities": {
+        "supportsImageInput": true,
+        "supportsReasoningEffort": true,
+        "supportsToolReasoningEffort": false,
+        "usesMaxCompletionTokens": true,
+        "supportsTemperature": false,
+        "supportsOpenAIResponses": true,
+        "supportsPromptCacheRetention": true,
+        "supportsStructuredOutput": true,
+        "supportsTools": true
+      },
+      "allowedReasoningEfforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "contextTokens": 1050000,
+      "outputTokens": 128000,
+      "pricing": {
+        "inputPer1M": 8,
+        "outputPer1M": 40,
+        "cachedInputPer1M": 0.4,
+        "cacheWriteInputPer1M": 10,
+        "tiers": [
+          {
+            "minPromptTokens": 272001,
+            "inputPer1M": 16,
+            "outputPer1M": 60.0,
+            "cachedInputPer1M": 0.8,
+            "cacheWriteInputPer1M": 20
+          }
+        ]
+      }
     }
   }
 }

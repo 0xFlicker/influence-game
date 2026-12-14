@@ -88,11 +88,14 @@ In theater and fullscreen, playback controls fade after three seconds of
 inactivity even when paused. Mouse movement, a first tap or keyboard focus
 brings them back; that first tap does not advance the picture. Controls remain
 visible while hovered or keyboard-focused. This player chrome is not encoded.
-Crowded Influence Mingle and huddle rooms keep the speaker in view while the
-other attendees appear in timed, shared-clock pages. Their speech and thinking
-holds allow time for every cast page; long room names and captions use measured
-pagination, and recorded voice retains its original audio duration. Werewolf uses its own room
-presentation and is not routed through this Influence-specific treatment.
+Crowded portrait-only Influence Mingle and huddle rooms keep the speaker in view
+while the other attendees appear in timed, shared-clock pages; composed full-body
+rooms render the whole cast on the 16:9 stage without cast-page holds. Recorded
+speech and thinking end when their audio ends in both composed and portrait-only
+rooms (multi-page captions and legacy portrait cast pages pace across the
+recording duration), while unrecorded portrait-only Mingle and huddle rooms retain
+time for every cast page. Werewolf uses its own room presentation and is not
+routed through this Influence-specific treatment.
 
 An Influence huddle thought opens on the alliance room before the thought text
 or recording starts. Studio retains that entrance in thought-only cuts, even

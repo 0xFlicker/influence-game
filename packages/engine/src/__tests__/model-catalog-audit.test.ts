@@ -183,3 +183,64 @@ test("published cached-token discounts are retained instead of charging the unca
   expect(modelRateCard("openai:gpt-4.1-mini")?.rates.cachedInputPer1M).toBe(.1);
   expect(modelRateCard("openai:o4-mini", "flex")?.rates.cachedInputPer1M).toBe(.1375);
 });
+
+test("GPT-6.3 Astra has documented Responses capabilities, Standard rates, and 272K long-context tier", () => {
+  const id = "openai:gpt-6.3-astra";
+  const entry = MODEL_CATALOG.find(model => model.id === id);
+  expect(entry).toMatchObject({
+    evaluationStatus: "evaluation-candidate",
+    capabilityEvidence: "documented",
+    allowedReasoningEfforts: ["low", "medium", "high"],
+    capabilities: {
+      supportsImageInput: true,
+      supportsReasoningEffort: true,
+      supportsToolReasoningEffort: false,
+      usesMaxCompletionTokens: true,
+      supportsTemperature: false,
+      supportsOpenAIResponses: true,
+      supportsPromptCacheRetention: true,
+      supportsStructuredOutput: true,
+      supportsTools: true,
+      supportsFlexProcessing: false,
+    },
+    metadata: {
+      documented: {
+        source: "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
+        checkedAt: "2026-12-13",
+        contextTokens: 1_050_000,
+        outputTokens: 128_000,
+        retired: false,
+      },
+    },
+  });
+  expect(normalizeProviderManifest([{ catalogId: id }])[0]?.catalogId).toBe(id);
+
+  const card = modelRateCard(id)!;
+  expect(card).toMatchObject({
+    version: "2026-12-13",
+    catalogId: id,
+    serviceTier: "default",
+    rates: {
+      inputPer1M: 8,
+      cachedInputPer1M: 0.4,
+      cacheWriteInputPer1M: 10,
+      outputPer1M: 40,
+      tiers: [{
+        minPromptTokens: 272_001,
+        inputPer1M: 16,
+        cachedInputPer1M: 0.8,
+        cacheWriteInputPer1M: 20,
+        outputPer1M: 60,
+      }],
+    },
+  });
+  expect(modelRateCard(id, "flex")).toBeNull();
+  expect(modelRateCard(id, "priority")).toBeNull();
+  expect(modelRateCard("custom-openai-compatible:gpt-6.3-astra")).toBeNull();
+
+  const usage = { cachedTokens: 10_000, completionTokens: 10_000, reasoningTokens: 0 };
+  // 262K uncached ($2.096) + 10K cached ($0.004) + 10K output ($0.40) = $2.50 at Standard rates.
+  expect(estimateRouteCost({ ...usage, promptTokens: 272_000 }, card)).toBeCloseTo(2.5, 10);
+  // One more input token bills the entire request at long-context rates ($4.192016 + $0.008 + $0.60).
+  expect(estimateRouteCost({ ...usage, promptTokens: 272_001 }, card)).toBeCloseTo(4.800016, 10);
+});

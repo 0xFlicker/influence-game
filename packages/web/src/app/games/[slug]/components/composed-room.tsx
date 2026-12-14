@@ -8,7 +8,7 @@ import {useSceneThinking} from "@/components/watch/watch-thinking";
 import {TimedSpeech} from "./timed-speech";
 import {VisualSceneView, type SceneComposition} from "./visual-scene-view";
 import type {PortraitRoom} from "./portrait-room";
-import {roomSpeechDurationMs} from "./portrait-room-pagination";
+import {sceneSpeechDurationMs} from "./scene-speech-timing";
 import {DEFAULT_ROOM_BACKDROP} from "./stage-backdrop";
 
 type RoomProps = Parameters<typeof PortraitRoom>[0];
@@ -100,7 +100,8 @@ export function composeRoomCast(players: readonly Player[], images: Record<strin
 }
 
 /** A DOM composite uses the exact Visual Mode camera, thought focus and speech renderer. */
-export function ComposedRoom({beat, backgroundUrl = DEFAULT_ROOM_BACKDROP, onImageReady, onReadyChange, hideSpeech, paginateLargeCast, previousSpeakerId = null, ...props}: RoomProps) {
+export function ComposedRoom({beat, backgroundUrl = DEFAULT_ROOM_BACKDROP, onImageReady, onReadyChange, hideSpeech, paginateLargeCast: _paginateLargeCast, previousSpeakerId = null, ...props}: RoomProps) {
+  void _paginateLargeCast;
   const sampled = useSampledStage();
   const thought = useSceneThinking();
   const [missing,setMissing] = useState<string|null>(null);
@@ -113,7 +114,7 @@ export function ComposedRoom({beat, backgroundUrl = DEFAULT_ROOM_BACKDROP, onIma
   if (missing && (missing===backgroundUrl || beat.participants.some(player => player.fullBodyReferenceUrl === missing))) throw new Error(`Frozen room image is missing: ${missing}`);
   const images = {...loaded,...sampled?.images};
   const actor = beat.participants.find(player => player.id === beat.speech.playerId);
-  const duration=roomSpeechDurationMs(beat.speech.text,beat.participants.length,Boolean(paginateLargeCast));
+  const duration=sceneSpeechDurationMs(beat.speech.text);
   const visible = beat.participants;
   const composition: SceneComposition = {
     ...composeRoomCast(visible, images),

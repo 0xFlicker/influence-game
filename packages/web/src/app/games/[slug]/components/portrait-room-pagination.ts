@@ -21,8 +21,3 @@ export function portraitRoomPage(elapsedMs: number, durationMs: number, count: n
   const pages = portraitRoomPageCount(count);
   return Math.min(pages - 1, Math.max(0, Math.floor(Math.max(0, elapsedMs - 650) / Math.max(1, durationMs - 1050) * pages)));
 }
-
-export function roomSpeechDurationMs(text:string,count:number,paginateLargeCast:boolean):number {
-  return paginateLargeCast && count>4 ? portraitRoomDurationMs(text,count)
-    : count>8 ? portraitRoomDurationMs(text,count) : sceneSpeechDurationMs(text);
-}
