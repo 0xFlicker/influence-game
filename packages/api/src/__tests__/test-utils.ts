@@ -105,6 +105,7 @@ export async function setupTestDB(): Promise<DrizzleDB> {
     {id:'free',name:'Free',policy:{text:100,image:25,renewal:'none',textBurst:5,imageDaily:5,textConcurrency:1,imageConcurrency:1}},
     {id:'faf',name:'Friends and Family',policy:{text:100,image:25,renewal:'monthly',textBurst:5,imageDaily:5,textConcurrency:1,imageConcurrency:1}},
   ]);
+  await db.insert(schema.billingCatalogItems).values([...schema.DEFAULT_SANDBOX_BILLING_CATALOG_ITEMS]);
   return db;
 }
 

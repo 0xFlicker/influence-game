@@ -1,7 +1,7 @@
 {
   "name": "@influence/api",
   "version": "0.8.1",
-  "description": "Influence game HTTP API \u2014 Bun + Hono server",
+  "description": "Influence game HTTP API — Bun + Hono server",
   "type": "module",
   "main": "src/index.ts",
   "scripts": {
@@ -28,7 +28,8 @@
     "storage:cutover": "bun run src/scripts/migrate-storage-payloads.ts cutover",
     "voices:prepare-samples": "bun run src/scripts/prepare-voice-samples.ts",
     "cutouts:backfill": "bun run src/scripts/backfill-character-cutouts.ts",
-    "traces:purge": "bun run src/scripts/purge-private-traces.ts"
+    "traces:purge": "bun run src/scripts/purge-private-traces.ts",
+    "billing:sync-catalog": "DRIZZLE_MIGRATIONS_DIR=./drizzle bun run src/scripts/sync-billing-catalog.ts"
   },
   "dependencies": {
     "@aws-sdk/client-batch": "3.1078.0",
@@ -55,6 +56,7 @@
     "postgres": "^3.4.8",
     "quickjs-emscripten-core": "0.32.0",
     "sharp": "0.34.5",
+    "stripe": "^23.2.0",
     "viem": "^2.47.5"
   },
   "devDependencies": {

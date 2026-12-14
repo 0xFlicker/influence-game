@@ -1,0 +1,896 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import path from "node:path";
+import Stripe from "stripe";
+import { eq } from "drizzle-orm";
+import { schema, type DrizzleDB } from "../db/index.js";
+import { inspectReleaseMigrationFiles } from "../db/migrate.js";
+import { createSessionToken } from "../middleware/auth.js";
+import { createBillingRoutes } from "../routes/billing.js";
+import { recordCurrentLegalAcceptance } from "../services/legal-acceptance.js";
+import {
+  expireMonthlyAllowanceOnCancellation,
+  grantPurchasedCredits,
+  grantSubscriptionMonthlyCredits,
+  HouseCreditsError,
+  readHouseCreditWallet,
+  refundHouseCredits,
+  reserveHouseCredits,
+  settleHouseCredits,
+} from "../services/house-credits.js";
+import {
+  STRIPE_INTEGRATION_IDENTIFIER,
+  syncBillingCatalogFromStripe,
+  type StripeBillingClient,
+} from "../services/stripe-billing.js";
+import { setupTestDB } from "./test-utils.js";
+
+const TEST_WEBHOOK_SECRET = "whsec_test_phase0_billing_secret_1234567890";
+const TEST_JWT_SECRET = "phase0-billing-test-jwt-secret-at-least-32-chars";
+
+function createMockStripeClient() {
+  const realStripe = new Stripe("sk_test_mock_only_never_network", {
+    apiVersion: "2026-11-18.endive",
+  });
+
+  let customerSeq = 0;
+  let sessionSeq = 0;
+  const createdCheckoutCalls: Array<{
+    params: Stripe.Checkout.SessionCreateParams;
+    options?: Stripe.RequestOptions;
+  }> = [];
+  const portalCalls: Stripe.BillingPortal.SessionCreateParams[] = [];
+  const sessionsById = new Map<string, Stripe.Checkout.Session>();
+  const subscriptionsById = new Map<string, Stripe.Subscription>();
+  const invoicesById = new Map<string, Stripe.Invoice>();
+  let activeProducts: Stripe.Product[] = [];
+
+  const client: StripeBillingClient = {
+    async createCustomer(params) {
+      customerSeq += 1;
+      const id = `cus_test_${customerSeq}`;
+      return {
+        id,
+        object: "customer",
+        email: params.email ?? null,
+        name: params.name ?? null,
+        metadata: (params.metadata ?? {}) as Stripe.Metadata,
+      } as Stripe.Customer;
+    },
+
+    async createCheckoutSession(params, options) {
+      createdCheckoutCalls.push({ params, options });
+      sessionSeq += 1;
+      const id = `cs_test_${sessionSeq}`;
+      const priceId = params.line_items?.[0]?.price ?? "";
+      const unitAmount =
+        priceId === "price_1UlxCX2QlHmoCOWyE7gexo0W"
+          ? 1900
+          : priceId === "price_1UlxCZ2QlHmoCOWyATYMSGR6"
+            ? 500
+            : priceId === "price_1UlxCa2QlHmoCOWy3bs3GW01"
+              ? 1000
+              : priceId === "price_1UlxCb2QlHmoCOWy2AeNkIgh"
+                ? 2500
+                : 5000;
+      const session = {
+        id,
+        object: "checkout.session",
+        mode: params.mode ?? "payment",
+        status: "open",
+        payment_status: "unpaid",
+        url: `https://checkout.stripe.com/c/pay/${id}`,
+        customer: typeof params.customer === "string" ? params.customer : null,
+        client_reference_id: params.client_reference_id ?? null,
+        amount_subtotal: unitAmount,
+        amount_total: unitAmount,
+        currency: "usd",
+        payment_intent: params.mode === "payment" ? `pi_test_${sessionSeq}` : null,
+        subscription: null,
+        metadata: (params.metadata ?? {}) as Stripe.Metadata,
+        livemode: false,
+      } as unknown as Stripe.Checkout.Session;
+      sessionsById.set(id, session);
+      return session;
+    },
+
+    async retrieveCheckoutSession(sessionId) {
+      const session = sessionsById.get(sessionId);
+      if (!session) throw new Error(`Mock Checkout Session ${sessionId} not found`);
+      return session;
+    },
+
+    async createPortalSession(params) {
+      portalCalls.push(params);
+      return {
+        id: `bps_test_${portalCalls.length}`,
+        object: "billing_portal.session",
+        url: `https://billing.stripe.com/p/session/test_${portalCalls.length}`,
+      } as Stripe.BillingPortal.Session;
+    },
+
+    async retrieveSubscription(subscriptionId) {
+      const sub = subscriptionsById.get(subscriptionId);
+      if (!sub) throw new Error(`Mock Subscription ${subscriptionId} not found`);
+      return sub;
+    },
+
+    async retrieveInvoice(invoiceId) {
+      const inv = invoicesById.get(invoiceId);
+      if (!inv) throw new Error(`Mock Invoice ${invoiceId} not found`);
+      return inv;
+    },
+
+    async listActiveProductsWithPrices() {
+      return activeProducts;
+    },
+
+    async constructWebhookEvent(rawBody, signature, webhookSecret) {
+      return realStripe.webhooks.constructEventAsync(
+        rawBody,
+        signature,
+        webhookSecret,
+      );
+    },
+  };
+
+  async function signWebhook(event: Record<string, unknown>) {
+    const payload = JSON.stringify(event);
+    const signature = await realStripe.webhooks.generateTestHeaderStringAsync({
+      payload,
+      secret: TEST_WEBHOOK_SECRET,
+    });
+    return { payload, signature };
+  }
+
+  return {
+    client,
+    createdCheckoutCalls,
+    portalCalls,
+    sessionsById,
+    subscriptionsById,
+    invoicesById,
+    setActiveProducts(products: Stripe.Product[]) {
+      activeProducts = products;
+    },
+    signWebhook,
+  };
+}
+
+describe("Phase 0 billing migration policy", () => {
+  test("0212_stripe_billing_and_credits.sql passes additive release migration checks", () => {
+    const migration = path.resolve(
+      import.meta.dir,
+      "../../drizzle/0212_stripe_billing_and_credits.sql",
+    );
+    expect(inspectReleaseMigrationFiles([migration])).toEqual([]);
+  });
+});
+
+describe("Unified House Credits ledger & Stripe Managed Payments billing", () => {
+  let db: DrizzleDB;
+  let mock: ReturnType<typeof createMockStripeClient>;
+  let app: ReturnType<typeof createBillingRoutes>;
+  let previousJwtSecret: string | undefined;
+
+  beforeEach(async () => {
+    previousJwtSecret = process.env.JWT_SECRET;
+    process.env.JWT_SECRET = TEST_JWT_SECRET;
+    db = await setupTestDB();
+    mock = createMockStripeClient();
+    app = createBillingRoutes(db, {
+      stripeClient: mock.client,
+      resolveConfig: () => ({
+        configured: true,
+        webhookConfigured: true,
+        secretKey: "sk_test_mock",
+        webhookSecret: TEST_WEBHOOK_SECRET,
+        mode: "test",
+      }),
+      resolveWebBaseUrl: () => "http://localhost:3001",
+    });
+  });
+
+  afterEach(() => {
+    if (previousJwtSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = previousJwtSecret;
+  });
+
+  async function seedUser(label: string) {
+    const id = `${label}-${randomUUID()}`;
+    await db.insert(schema.users).values({
+      id,
+      displayName: `Player ${label}`,
+      publicId: randomUUID(),
+    });
+    await recordCurrentLegalAcceptance(
+      db,
+      id,
+      "account_creation",
+      "a".repeat(40),
+    );
+    const token = await createSessionToken(id);
+    return { id, token };
+  }
+
+  test("burns monthly allowance first, applies 2x rollover cap, handles Early-Exit Rebate, 100% refunds, and preserves purchased credits on cancel", async () => {
+    const user = await seedUser("ledger");
+
+    // 1. First monthly grant: 1,900 cr (cap 3,800)
+    await db.transaction((tx) =>
+      grantSubscriptionMonthlyCredits(tx, {
+        ledgerId: "inv_1",
+        userId: user.id,
+        monthlyGrant: 1900,
+        rolloverCapMultiplier: 2,
+        description: "Month 1 grant",
+      }),
+    );
+    // Duplicate invoice grant is idempotent
+    await db.transaction((tx) =>
+      grantSubscriptionMonthlyCredits(tx, {
+        ledgerId: "inv_1",
+        userId: user.id,
+        monthlyGrant: 1900,
+        rolloverCapMultiplier: 2,
+        description: "Month 1 grant duplicate",
+      }),
+    );
+
+    // 2. Second & third renewals hit the 2x rollover cap (3,800)
+    await db.transaction((tx) =>
+      grantSubscriptionMonthlyCredits(tx, {
+        ledgerId: "inv_2",
+        userId: user.id,
+        monthlyGrant: 1900,
+        rolloverCapMultiplier: 2,
+        description: "Month 2 grant",
+      }),
+    );
+    await db.transaction((tx) =>
+      grantSubscriptionMonthlyCredits(tx, {
+        ledgerId: "inv_3",
+        userId: user.id,
+        monthlyGrant: 1900,
+        rolloverCapMultiplier: 2,
+        description: "Month 3 grant (capped)",
+      }),
+    );
+
+    // 3. Add 500 non-expiring purchased credits
+    await db.transaction((tx) =>
+      grantPurchasedCredits(tx, {
+        ledgerId: "pack_1",
+        userId: user.id,
+        credits: 500,
+        description: "Starter pack",
+      }),
+    );
+
+    let wallet = await readHouseCreditWallet(db, user.id);
+    expect(wallet.monthlyBalance).toBe(3800);
+    expect(wallet.purchasedGrant).toBe(500);
+    expect(wallet.totalCredits).toBe(4300);
+
+    // 4. Reserve 4,000 credits -> drains all 3,800 monthly first, then 200 purchased
+    const res1 = await db.transaction((tx) =>
+      reserveHouseCredits(tx, {
+        reservationId: "game-host:big-episode",
+        userId: user.id,
+        amount: 4000,
+        reason: "custom_game_host",
+      }),
+    );
+    expect(res1.reservation.monthlyDebited).toBe(3800);
+    expect(res1.reservation.purchasedDebited).toBe(200);
+
+    // Same reservationId is idempotent; different amount throws 409 conflict
+    const res1Again = await db.transaction((tx) =>
+      reserveHouseCredits(tx, {
+        reservationId: "game-host:big-episode",
+        userId: user.id,
+        amount: 4000,
+        reason: "custom_game_host",
+      }),
+    );
+    expect(res1Again.created).toBe(false);
+    await expect(
+      db.transaction((tx) =>
+        reserveHouseCredits(tx, {
+          reservationId: "game-host:big-episode",
+          userId: user.id,
+          amount: 100,
+          reason: "custom_game_host",
+        }),
+      ),
+    ).rejects.toThrow(HouseCreditsError);
+
+    // 5. Failed game -> 100% refund back to exact buckets
+    await db.transaction((tx) =>
+      refundHouseCredits(tx, {
+        reservationId: "game-host:big-episode",
+        userId: user.id,
+        description: "Game failed mid-run",
+      }),
+    );
+    wallet = await readHouseCreditWallet(db, user.id);
+    expect(wallet.monthlyBalance).toBe(3800);
+    expect(wallet.purchasedGrant).toBe(500);
+
+    // 6. Frontier seat (220 cr) + 50% Round-1 Early-Exit Rebate (110 cr)
+    await db.transaction((tx) =>
+      reserveHouseCredits(tx, {
+        reservationId: "frontier-seat:g1",
+        userId: user.id,
+        amount: 220,
+        reason: "frontier_seat",
+      }),
+    );
+    await db.transaction((tx) =>
+      settleHouseCredits(tx, {
+        reservationId: "frontier-seat:g1",
+        userId: user.id,
+        rebateCredits: 110,
+      }),
+    );
+    wallet = await readHouseCreditWallet(db, user.id);
+    expect(wallet.monthlyBalance).toBe(3800 - 220 + 110);
+    expect(wallet.purchasedGrant).toBe(500);
+
+    // 7. Subscription cancellation expires monthlyBalance to 0 but keeps purchasedGrant spendable!
+    await db.transaction((tx) =>
+      expireMonthlyAllowanceOnCancellation(tx, {
+        ledgerId: "cancel_sub_1",
+        userId: user.id,
+        description: "Sub ended",
+      }),
+    );
+    wallet = await readHouseCreditWallet(db, user.id);
+    expect(wallet.monthlyBalance).toBe(0);
+    expect(wallet.monthlyAllowanceCap).toBe(0);
+    expect(wallet.purchasedGrant).toBe(500);
+
+    // Can still reserve purchased credits with no active subscription
+    const postCancelReserve = await db.transaction((tx) =>
+      reserveHouseCredits(tx, {
+        reservationId: "custom-game:after-cancel",
+        userId: user.id,
+        amount: 150,
+        reason: "custom_game_host",
+      }),
+    );
+    expect(postCancelReserve.reservation.monthlyDebited).toBe(0);
+    expect(postCancelReserve.reservation.purchasedDebited).toBe(150);
+  });
+
+  test("creates Managed Payments Credit Pack checkout with idempotency, fulfills on paid webhook, ignores duplicates & stale webhooks, and handles async payments", async () => {
+    const user = await seedUser("packs");
+
+    // 1. Create credit pack checkout session
+    const res1 = await app.request("/api/billing/checkout/credit-pack", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${user.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        catalogKey: "credit_pack_1000",
+        idempotencyKey: "client-key-pack-1",
+      }),
+    });
+    expect(res1.status).toBe(200);
+    const body1 = (await res1.json()) as {
+      operationId: string;
+      sessionId: string;
+      url: string;
+      reused: boolean;
+    };
+    expect(body1.reused).toBe(false);
+    expect(mock.createdCheckoutCalls).toHaveLength(1);
+
+    // Verify Stripe Managed Payments & blueprint parameters (no payment_method_types!)
+    const stripeCall = mock.createdCheckoutCalls[0]!;
+    expect(stripeCall.params.mode).toBe("payment");
+    expect(stripeCall.params.ui_mode).toBe("hosted_page");
+    expect(stripeCall.params.origin_context).toBe("web");
+    expect(stripeCall.params.integration_identifier).toBe(
+      STRIPE_INTEGRATION_IDENTIFIER,
+    );
+    expect(stripeCall.params.managed_payments).toEqual({ enabled: true });
+    expect("payment_method_types" in stripeCall.params).toBe(false);
+    expect(stripeCall.options?.idempotencyKey).toBe(
+      `the-house:checkout:${body1.operationId}`,
+    );
+
+    // 2. Retry with identical idempotency key returns original session without calling Stripe again
+    const resRetry = await app.request("/api/billing/checkout/credit-pack", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${user.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        catalogKey: "credit_pack_1000",
+        idempotencyKey: "client-key-pack-1",
+      }),
+    });
+    expect(resRetry.status).toBe(200);
+    const bodyRetry = (await resRetry.json()) as {
+      sessionId: string;
+      reused: boolean;
+    };
+    expect(bodyRetry.reused).toBe(true);
+    expect(bodyRetry.sessionId).toBe(body1.sessionId);
+    expect(mock.createdCheckoutCalls).toHaveLength(1);
+
+    // Reusing idempotencyKey for a different pack -> 409 conflict
+    const resConflict = await app.request("/api/billing/checkout/credit-pack", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${user.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        catalogKey: "credit_pack_500",
+        idempotencyKey: "client-key-pack-1",
+      }),
+    });
+    expect(resConflict.status).toBe(409);
+
+    // 3. Delayed payment: checkout.session.completed arrives while payment_status is still "unpaid"
+    const storedSession = mock.sessionsById.get(body1.sessionId)!;
+    mock.sessionsById.set(body1.sessionId, {
+      ...storedSession,
+      status: "complete",
+      payment_status: "unpaid",
+    });
+
+    const unpaidSigned = await mock.signWebhook({
+      id: "evt_pack_unpaid",
+      object: "event",
+      type: "checkout.session.completed",
+      livemode: false,
+      data: { object: { id: body1.sessionId, object: "checkout.session" } },
+    });
+    const unpaidRes = await app.request("/api/webhooks/stripe", {
+      method: "POST",
+      headers: { "stripe-signature": unpaidSigned.signature },
+      body: unpaidSigned.payload,
+    });
+    expect(unpaidRes.status).toBe(200);
+
+    // Still 0 credits while unpaid (processing)!
+    let wallet = await readHouseCreditWallet(db, user.id);
+    expect(wallet.purchasedGrant).toBe(0);
+
+    // 4. Async payment fails -> marks failed, still 0 credits
+    const failedSigned = await mock.signWebhook({
+      id: "evt_pack_failed",
+      object: "event",
+      type: "checkout.session.async_payment_failed",
+      livemode: false,
+      data: { object: { id: body1.sessionId, object: "checkout.session" } },
+    });
+    expect(
+      (
+        await app.request("/api/webhooks/stripe", {
+          method: "POST",
+          headers: { "stripe-signature": failedSigned.signature },
+          body: failedSigned.payload,
+        })
+      ).status,
+    ).toBe(200);
+    wallet = await readHouseCreditWallet(db, user.id);
+    expect(wallet.purchasedGrant).toBe(0);
+
+    // 5. Async payment succeeds (confirmed paid on fresh retrieve) -> recovers failed -> completed and grants 1,000 cr
+    mock.sessionsById.set(body1.sessionId, {
+      ...storedSession,
+      status: "complete",
+      payment_status: "paid",
+    });
+    const paidSigned = await mock.signWebhook({
+      id: "evt_pack_paid",
+      object: "event",
+      type: "checkout.session.async_payment_succeeded",
+      livemode: false,
+      data: { object: { id: body1.sessionId, object: "checkout.session" } },
+    });
+    const paidRes = await app.request("/api/webhooks/stripe", {
+      method: "POST",
+      headers: { "stripe-signature": paidSigned.signature },
+      body: paidSigned.payload,
+    });
+    expect(paidRes.status).toBe(200);
+
+    wallet = await readHouseCreditWallet(db, user.id);
+    expect(wallet.purchasedGrant).toBe(1000);
+
+    // 6. Duplicate webhook does not double-grant
+    const dupRes = await app.request("/api/webhooks/stripe", {
+      method: "POST",
+      headers: { "stripe-signature": paidSigned.signature },
+      body: paidSigned.payload,
+    });
+    expect(dupRes.status).toBe(200);
+    const dupJson = (await dupRes.json()) as { duplicate: boolean };
+    expect(dupJson.duplicate).toBe(true);
+    wallet = await readHouseCreditWallet(db, user.id);
+    expect(wallet.purchasedGrant).toBe(1000);
+
+    // 7. Older/stale non-final webhook after completion cannot downgrade completed operation
+    const staleSigned = await mock.signWebhook({
+      id: "evt_pack_stale_expired",
+      object: "event",
+      type: "checkout.session.expired",
+      livemode: false,
+      data: { object: { id: body1.sessionId, object: "checkout.session" } },
+    });
+    mock.sessionsById.set(body1.sessionId, {
+      ...storedSession,
+      status: "expired",
+      payment_status: "unpaid",
+    });
+    expect(
+      (
+        await app.request("/api/webhooks/stripe", {
+          method: "POST",
+          headers: { "stripe-signature": staleSigned.signature },
+          body: staleSigned.payload,
+        })
+      ).status,
+    ).toBe(200);
+    const [opRow] = await db
+      .select()
+      .from(schema.billingCheckoutOperations)
+      .where(eq(schema.billingCheckoutOperations.id, body1.operationId));
+    expect(opRow?.status).toBe("completed");
+  });
+
+  test("returns 503 when a House webhook arrives before the local checkout save completes, and rejects bad signatures / mode mismatches", async () => {
+    // Unknown operation belonging to The House -> 503 so Stripe retries
+    const orphanSessionId = "cs_test_raced_ahead";
+    mock.sessionsById.set(orphanSessionId, {
+      id: orphanSessionId,
+      object: "checkout.session",
+      mode: "payment",
+      status: "complete",
+      payment_status: "paid",
+      metadata: { app: "the-house", operationId: "op-not-yet-saved" },
+      livemode: false,
+    } as unknown as Stripe.Checkout.Session);
+
+    const racedSigned = await mock.signWebhook({
+      id: "evt_raced_ahead",
+      object: "event",
+      type: "checkout.session.completed",
+      livemode: false,
+      data: { object: { id: orphanSessionId, object: "checkout.session" } },
+    });
+    const racedRes = await app.request("/api/webhooks/stripe", {
+      method: "POST",
+      headers: { "stripe-signature": racedSigned.signature },
+      body: racedSigned.payload,
+    });
+    expect(racedRes.status).toBe(503);
+
+    // Event was NOT recorded processed so retry will succeed once committed
+    const [evtRow] = await db
+      .select()
+      .from(schema.billingWebhookEvents)
+      .where(eq(schema.billingWebhookEvents.stripeEventId, "evt_raced_ahead"));
+    expect(evtRow).toBeUndefined();
+
+    // Bad signature -> 400
+    const badSigRes = await app.request("/api/webhooks/stripe", {
+      method: "POST",
+      headers: { "stripe-signature": "t=123,v1=invalid" },
+      body: racedSigned.payload,
+    });
+    expect(badSigRes.status).toBe(400);
+
+    // Livemode event hitting test-mode server -> 400
+    const liveEventSigned = await mock.signWebhook({
+      id: "evt_live_mismatch",
+      object: "event",
+      type: "checkout.session.completed",
+      livemode: true,
+      data: { object: { id: orphanSessionId, object: "checkout.session" } },
+    });
+    const mismatchRes = await app.request("/api/webhooks/stripe", {
+      method: "POST",
+      headers: { "stripe-signature": liveEventSigned.signature },
+      body: liveEventSigned.payload,
+    });
+    expect(mismatchRes.status).toBe(400);
+  });
+
+  test("manages Game Master subscription lifecycle, invoice.paid 2x rollover, cancel_at detection, Customer Portal, and expiration", async () => {
+    const user = await seedUser("sub");
+
+    // 1. Start subscription checkout
+    const subCheckout = await app.request(
+      "/api/billing/checkout/subscription",
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${user.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ idempotencyKey: "sub-start-1" }),
+      },
+    );
+    expect(subCheckout.status).toBe(200);
+    const { sessionId } = (await subCheckout.json()) as { sessionId: string };
+    const createdSession = mock.sessionsById.get(sessionId)!;
+    const stripeCustomerId = createdSession.customer as string;
+    const subId = "sub_test_gm_1";
+
+    const baseSubscription = {
+      id: subId,
+      object: "subscription",
+      customer: stripeCustomerId,
+      status: "active",
+      cancel_at: null,
+      cancel_at_period_end: false,
+      canceled_at: null,
+      metadata: { userId: user.id, planId: "game_master" },
+      items: {
+        data: [
+          {
+            current_period_start: 1_797_100_000,
+            current_period_end: 1_799_700_000,
+            price: {
+              id: "price_1UlxCX2QlHmoCOWyE7gexo0W",
+              product: "prod_VnYJVwKOeCdaJN",
+            },
+          },
+        ],
+      },
+    } as unknown as Stripe.Subscription;
+
+    mock.subscriptionsById.set(subId, baseSubscription);
+    mock.sessionsById.set(sessionId, {
+      ...createdSession,
+      status: "complete",
+      payment_status: "paid",
+      subscription: subId,
+    });
+
+    // 2. Initial invoice.paid grants 1,900 monthly credits
+    mock.invoicesById.set("in_test_1", {
+      id: "in_test_1",
+      object: "invoice",
+      status: "paid",
+      parent: {
+        type: "subscription_details",
+        subscription_details: { subscription: subId },
+      },
+      lines: { data: [] },
+    } as unknown as Stripe.Invoice);
+
+    const inv1Signed = await mock.signWebhook({
+      id: "evt_inv_1",
+      object: "event",
+      type: "invoice.paid",
+      livemode: false,
+      data: { object: { id: "in_test_1", object: "invoice" } },
+    });
+    expect(
+      (
+        await app.request("/api/webhooks/stripe", {
+          method: "POST",
+          headers: { "stripe-signature": inv1Signed.signature },
+          body: inv1Signed.payload,
+        })
+      ).status,
+    ).toBe(200);
+
+    // Duplicate subscription checkout now blocked with 409 while active
+    const dupSubRes = await app.request("/api/billing/checkout/subscription", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${user.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ idempotencyKey: "sub-start-2" }),
+    });
+    expect(dupSubRes.status).toBe(409);
+
+    // 3. Customer Portal opens cleanly
+    const portalRes = await app.request("/api/billing/portal", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${user.token}` },
+    });
+    expect(portalRes.status).toBe(200);
+    const portalJson = (await portalRes.json()) as { url: string };
+    expect(portalJson.url).toContain("billing.stripe.com");
+
+    // 4. Flexible billing mode scheduled cancel (`cancel_at !== null`)
+    mock.subscriptionsById.set(subId, {
+      ...baseSubscription,
+      cancel_at: 1_799_700_000,
+      cancel_at_period_end: false,
+    } as unknown as Stripe.Subscription);
+    const updSigned = await mock.signWebhook({
+      id: "evt_sub_cancel_scheduled",
+      object: "event",
+      type: "customer.subscription.updated",
+      livemode: false,
+      data: { object: { id: subId, object: "subscription" } },
+    });
+    expect(
+      (
+        await app.request("/api/webhooks/stripe", {
+          method: "POST",
+          headers: { "stripe-signature": updSigned.signature },
+          body: updSigned.payload,
+        })
+      ).status,
+    ).toBe(200);
+
+    const walletRes1 = await app.request("/api/billing/wallet", {
+      headers: { Authorization: `Bearer ${user.token}` },
+    });
+    expect(walletRes1.status).toBe(200);
+    const summary1 = (await walletRes1.json()) as {
+      entitlements: { gameMasterActive: boolean };
+      subscription: { cancelAtPeriodEnd: boolean; cancelAt: string | null };
+      wallet: { monthlyBalance: number; monthlyAllowanceCap: number };
+    };
+    expect(summary1.entitlements.gameMasterActive).toBe(true);
+    expect(summary1.subscription.cancelAtPeriodEnd).toBe(true);
+    expect(summary1.subscription.cancelAt).not.toBeNull();
+    expect(summary1.wallet.monthlyBalance).toBe(1900);
+    expect(summary1.wallet.monthlyAllowanceCap).toBe(3800);
+
+    // 5. Add purchased credits, then subscription terminates -> monthly expires, purchased stays!
+    await db.transaction((tx) =>
+      grantPurchasedCredits(tx, {
+        ledgerId: "pack_before_cancel",
+        userId: user.id,
+        credits: 500,
+        description: "Bought before cancel",
+      }),
+    );
+
+    mock.subscriptionsById.set(subId, {
+      ...baseSubscription,
+      status: "canceled",
+      canceled_at: 1_799_700_001,
+    } as unknown as Stripe.Subscription);
+    const delSigned = await mock.signWebhook({
+      id: "evt_sub_deleted",
+      object: "event",
+      type: "customer.subscription.deleted",
+      livemode: false,
+      data: { object: { id: subId, object: "subscription" } },
+    });
+    expect(
+      (
+        await app.request("/api/webhooks/stripe", {
+          method: "POST",
+          headers: { "stripe-signature": delSigned.signature },
+          body: delSigned.payload,
+        })
+      ).status,
+    ).toBe(200);
+
+    const walletRes2 = await app.request("/api/billing/wallet", {
+      headers: { Authorization: `Bearer ${user.token}` },
+    });
+    const summary2 = (await walletRes2.json()) as {
+      entitlements: { gameMasterActive: boolean };
+      wallet: { monthlyBalance: number; purchasedGrant: number };
+    };
+    expect(summary2.entitlements.gameMasterActive).toBe(false);
+    expect(summary2.wallet.monthlyBalance).toBe(0);
+    expect(summary2.wallet.purchasedGrant).toBe(500);
+  });
+
+  test("syncs environment-specific Stripe products per stripe_mode, grandfathers rotated prices, and isolates test vs live rows", async () => {
+    // 1. Sync a live-mode catalog without touching seeded test-mode rows
+    mock.setActiveProducts([
+      {
+        id: "prod_live_gm",
+        object: "product",
+        active: true,
+        livemode: true,
+        name: "The House — Game Master Pass",
+        description: "Live monthly pass",
+        metadata: {
+          app: "the-house",
+          catalog_key: "game_master_monthly",
+          kind: "subscription",
+          plan_id: "game_master",
+          credits: "1900",
+          rollover_cap_multiplier: "2",
+          sort_order: "10",
+        },
+        default_price: {
+          id: "price_live_gm_v1",
+          object: "price",
+          active: true,
+          unit_amount: 1900,
+          currency: "usd",
+          recurring: { interval: "month" },
+        },
+      } as unknown as Stripe.Product,
+      {
+        id: "prod_unrelated_app",
+        object: "product",
+        active: true,
+        livemode: true,
+        name: "Unrelated Product",
+        description: "Ignored",
+        metadata: { app: "other-app" },
+        default_price: {
+          id: "price_other",
+          object: "price",
+          active: true,
+          unit_amount: 9900,
+          currency: "usd",
+          recurring: null,
+        },
+      } as unknown as Stripe.Product,
+    ]);
+
+    const firstLiveSync = await syncBillingCatalogFromStripe(db, mock.client, "live");
+    expect(firstLiveSync.syncedCount).toBe(1);
+    expect(firstLiveSync.items).toHaveLength(1);
+    expect(firstLiveSync.items[0]?.stripePriceId).toBe("price_live_gm_v1");
+
+    // Seeded test-mode rows remain completely untouched
+    const testRows = await db
+      .select()
+      .from(schema.billingCatalogItems)
+      .where(eq(schema.billingCatalogItems.stripeMode, "test"));
+    expect(testRows.length).toBe(5);
+    expect(testRows.every((row) => row.activeForCheckout)).toBe(true);
+
+    // 2. Rotate live price ($19 -> $24): old price stays in DB as inactive (grandfathered), new price becomes active
+    mock.setActiveProducts([
+      {
+        id: "prod_live_gm",
+        object: "product",
+        active: true,
+        livemode: true,
+        name: "The House — Game Master Pass",
+        description: "Live monthly pass v2",
+        metadata: {
+          app: "the-house",
+          catalog_key: "game_master_monthly",
+          kind: "subscription",
+          plan_id: "game_master",
+          credits: "2400",
+          rollover_cap_multiplier: "2",
+          sort_order: "10",
+        },
+        default_price: {
+          id: "price_live_gm_v2",
+          object: "price",
+          active: true,
+          unit_amount: 2400,
+          currency: "usd",
+          recurring: { interval: "month" },
+        },
+      } as unknown as Stripe.Product,
+    ]);
+
+    const secondLiveSync = await syncBillingCatalogFromStripe(db, mock.client, "live");
+    expect(secondLiveSync.syncedCount).toBe(1);
+    expect(secondLiveSync.deactivatedCount).toBe(1);
+    expect(secondLiveSync.items).toHaveLength(1);
+    expect(secondLiveSync.items[0]?.stripePriceId).toBe("price_live_gm_v2");
+
+    // Old grandfathered price row still exists for renewal webhooks with activeForCheckout = false
+    const allLiveRows = await db
+      .select()
+      .from(schema.billingCatalogItems)
+      .where(eq(schema.billingCatalogItems.stripeMode, "live"));
+    expect(allLiveRows).toHaveLength(2);
+    const oldRow = allLiveRows.find((r) => r.stripePriceId === "price_live_gm_v1");
+    expect(oldRow?.activeForCheckout).toBe(false);
+    expect(oldRow?.creditsGranted).toBe(1900);
+  });
+});

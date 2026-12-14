@@ -497,6 +497,15 @@ export function ProfileContent({ onAuthAction }: { onAuthAction?: () => void } =
       <ProfileAwards profile={profile} />
       <NotificationsSettingsSection />
       <section className="influence-panel space-y-3 rounded-xl p-6">
+        <h2 className="influence-section-title">House Credits &amp; Billing</h2>
+        <p className="influence-copy">
+          Manage your Game Master Pass, standalone Credit Packs, and credit history.
+        </p>
+        <Link className="influence-link inline-block py-2" href="/billing">
+          Open House Credits &amp; Billing
+        </Link>
+      </section>
+      <section className="influence-panel space-y-3 rounded-xl p-6">
         <h2 className="influence-section-title">Discord</h2>
         <p className="influence-copy">Connect your Discord account and manage your House server roles.</p>
         <Link className="influence-link inline-block py-2" href="/discord/verify">Manage Discord connection</Link>

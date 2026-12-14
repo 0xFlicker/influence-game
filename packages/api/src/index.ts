@@ -47,6 +47,7 @@ import { createGameEntryRoutes } from "./routes/game-entries.js";
 import { createWerewolfRoutes } from "./routes/werewolf.js";
 import { createGameAssetRoutes } from "./routes/game-assets.js";
 import { createAccountInferenceRoutes } from "./routes/account-inference.js";
+import { createBillingRoutes } from "./routes/billing.js";
 import { createModerationRoutes } from "./routes/moderation.js";
 import { startEpisodeWorker } from "./services/episode-presentation.js";
 import { startVisualMediaWorker } from "./services/visual-media-worker.js";
@@ -860,6 +861,7 @@ app.route("/",createProductionStudioRoutes(db));
 app.route("/",createRenderJobRoutes(db));
 app.route("/", createModerationRoutes(db));
 app.route("/", createAccountInferenceRoutes(db));
+app.route("/", createBillingRoutes(db));
 
 const ownerLearningRoutes = createOwnerLearningRoutes(db);
 app.route("/", ownerLearningRoutes);
