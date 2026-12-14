@@ -67,6 +67,7 @@ import {
   type PublicProjectionStore,
 } from "./public-read-projections.js";
 import {
+  buildAndWritePublicNonCompletedGameViewToStore,
   isCacheableCompletedEpisodePreview,
   isCacheableCompletedGameResults,
   isCacheableCompletedPostgameMediaStatus,
@@ -1120,154 +1121,222 @@ export async function warmTargetedCompletedGameViews(
 
 /**
  * Warms the dedicated `games/public-entries/*` S3 projections (entry metadata,
- * UUID pointer, and opening-cast card portraits) for an idle public non-completed
- * game (`status === "waiting" | "cancelled"`).
+ * UUID pointer, page view (`werewolf-lobby` or `detail`), and opening-cast card
+ * portraits) for an idle public non-completed game (`status === "waiting" | "cancelled"`).
  */
 export async function warmIdlePublicNonCompletedGameProjections(
   db: DrizzleDB,
   game: WarmableGameRow,
-  options: { store: PublicProjectionStore; preloadedCast?: PreloadedEpisodeCast },
-): Promise<{ entryWritten: boolean; cardPortraitMapWritten: boolean }> {
+  options: {
+    store: PublicProjectionStore;
+    preloadedCast?: PreloadedEpisodeCast;
+    skipEntryWrite?: boolean;
+    skipCardPortraits?: boolean;
+    bestEffort?: boolean;
+  },
+): Promise<{ entryWritten: boolean; viewWritten: boolean; cardPortraitMapWritten: boolean }> {
   const { store } = options;
   if (store.backend === "disabled" || !isCacheableIdlePublicNonCompletedGame(game)) {
-    return { entryWritten: false, cardPortraitMapWritten: false };
+    return { entryWritten: false, viewWritten: false, cardPortraitMapWritten: false };
   }
 
-  const entryWritten = await withGameProjectionLock(db, game.id, async (tx) => {
-    const entry = await buildPublicGameEntryMetadata(tx, game.id);
-    if (!entry || !entry.isIdlePublicNonCompleted) return false;
-    return writePublicNonCompletedGameEntryToStore(store, entry.snapshot, entry.gameRow);
-  });
-
-  const gameCast = options.preloadedCast ?? ((await readEpisodeCast(db, [game])).get(game.id) ?? []);
-  const openingCast = gameCast.slice(0, 4);
-  let cardPortraitMapWritten = false;
-  if (openingCast.length > 0) {
-    const openingCastById = new Map(openingCast.map((member) => [member.id, member]));
-    const openingIds = openingCast.map((member) => member.id);
-    const [originalSeatRows, originalArtSigById] = await Promise.all([
-      game.gameKind === "influence"
-        ? db
-            .select({ id: schema.gamePlayers.id, persona: schema.gamePlayers.persona })
-            .from(schema.gamePlayers)
-            .where(
-              and(
-                eq(schema.gamePlayers.gameId, game.id),
-                inArray(schema.gamePlayers.id, openingIds),
-              ),
-            )
-        : Promise.resolve([]),
-      readGameCardCutoutSourceSignatures(db, game, openingIds),
-    ]);
-    const originalSeatPersonaById = new Map(originalSeatRows.map((row) => [row.id, row.persona]));
-
-    const existingEnvelope = await readPublicNonCompletedCardPortraitsFromStore<
-      Record<string, StoredPayload<Buffer> | null>
-    >(store, game.slug);
-    const existingPayload = existingEnvelope?.payload ?? {};
-    const nextEntries: Record<string, StoredPayload<Buffer> | null> = {};
-    for (const member of openingCast) {
-      for (const kind of ["portrait", "cutout"] as const) {
-        const portraitKey = `${kind}:${member.id}`;
-        if (Object.hasOwn(existingPayload, portraitKey)) continue;
-        try {
-          const png = await renderGameCardPortraitPng(db, game, member, kind);
-          nextEntries[portraitKey] = png ? await storeImage(png) : null;
-        } catch {
-          // Transient asset read error: leave uncached instead of pinning a false 404.
-        }
-      }
+  const runStep = async (label: string, fn: () => Promise<void>) => {
+    if (!options.bestEffort) {
+      await fn();
+      return;
     }
-    if (Object.keys(nextEntries).length > 0) {
-      cardPortraitMapWritten = await mergePublicNonCompletedCardPortraitsToStore<StoredPayload<Buffer> | null>(
+    try {
+      await fn();
+    } catch (error) {
+      console.warn(
+        `[public-projections] Best-effort idle warm step "${label}" failed for ${game.slug}:`,
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  };
+
+  let entryWritten = false;
+  if (!options.skipEntryWrite) {
+    await runStep("entry", async () => {
+      entryWritten = await withGameProjectionLock(db, game.id, async (tx) => {
+        const entry = await buildPublicGameEntryMetadata(tx, game.id);
+        if (!entry || !entry.isIdlePublicNonCompleted) return false;
+        return writePublicNonCompletedGameEntryToStore(store, entry.snapshot, entry.gameRow);
+      });
+    });
+  }
+
+  let viewWritten = false;
+  if (game.gameKind === "werewolf") {
+    await runStep("werewolf-lobby", async () => {
+      await buildAndWritePublicNonCompletedGameViewToStore(
         db,
         store,
         game,
-        async (existing, tx) => {
-          const [freshGame] = await tx
-            .select({
-              id: schema.games.id,
-              slug: schema.games.slug,
-              seasonId: schema.games.seasonId,
-              gameKind: schema.games.gameKind,
-              status: schema.games.status,
-            })
-            .from(schema.games)
-            .where(eq(schema.games.id, game.id))
-            .limit(1);
-          if (!freshGame || freshGame.status !== game.status) {
-            return null;
-          }
-          let changed = false;
-          const merged: Record<string, StoredPayload<Buffer> | null> = { ...existing };
-          const freshCast = ((await readEpisodeCast(tx, [freshGame])).get(game.id) ?? []).slice(0, 4);
-          const freshCastById = new Map(freshCast.map((member) => [member.id, member]));
-          const hasCutoutEntry = Object.keys(nextEntries).some((key) => key.startsWith("cutout:"));
-          const [freshSeatRows, freshArtSigById] = hasCutoutEntry
-            ? await Promise.all([
-                game.gameKind === "influence"
-                  ? tx
-                      .select({ id: schema.gamePlayers.id, persona: schema.gamePlayers.persona })
-                      .from(schema.gamePlayers)
-                      .where(
-                        and(
-                          eq(schema.gamePlayers.gameId, game.id),
-                          inArray(schema.gamePlayers.id, openingIds),
-                        ),
-                      )
-                  : Promise.resolve([]),
-                readGameCardCutoutSourceSignatures(tx, freshGame, openingIds),
-              ])
-            : [[], new Map<string, string>()];
-          const freshSeatPersonaById = new Map(freshSeatRows.map((row) => [row.id, row.persona]));
+        "werewolf-lobby",
+        async (readDb, freshGame) => {
+          const lobby = await readWerewolfLobby(readDb, freshGame.id);
+          const shouldCache =
+            !lobby.episode
+            || (lobby.episode.status !== "queued" && lobby.episode.status !== "generating");
+          return { payload: lobby, shouldCache };
+        },
+        {
+          onWritten: () => {
+            viewWritten = true;
+          },
+        },
+      );
+    });
+  } else if (game.gameKind === "influence") {
+    await runStep("detail", async () => {
+      await buildAndWritePublicNonCompletedGameViewToStore(
+        db,
+        store,
+        game,
+        "detail",
+        (readDb, freshGame) => buildInfluenceGameDetailProjection(readDb, freshGame),
+        {
+          onWritten: () => {
+            viewWritten = true;
+          },
+        },
+      );
+    });
+  }
 
-          for (const [key, value] of Object.entries(nextEntries)) {
-            if (Object.hasOwn(merged, key)) {
-              if (merged[key] !== null || value === null) continue;
+  let cardPortraitMapWritten = false;
+  if (!options.skipCardPortraits) {
+    await runStep("card-portraits", async () => {
+      const gameCast = options.preloadedCast ?? ((await readEpisodeCast(db, [game])).get(game.id) ?? []);
+      const openingCast = gameCast.slice(0, 4);
+      if (openingCast.length === 0) return;
+      const openingCastById = new Map(openingCast.map((member) => [member.id, member]));
+      const openingIds = openingCast.map((member) => member.id);
+      const [originalSeatRows, originalArtSigById] = await Promise.all([
+        game.gameKind === "influence"
+          ? db
+              .select({ id: schema.gamePlayers.id, persona: schema.gamePlayers.persona })
+              .from(schema.gamePlayers)
+              .where(
+                and(
+                  eq(schema.gamePlayers.gameId, game.id),
+                  inArray(schema.gamePlayers.id, openingIds),
+                ),
+              )
+          : Promise.resolve([]),
+        readGameCardCutoutSourceSignatures(db, game, openingIds),
+      ]);
+      const originalSeatPersonaById = new Map(originalSeatRows.map((row) => [row.id, row.persona]));
+
+      const existingEnvelope = await readPublicNonCompletedCardPortraitsFromStore<
+        Record<string, StoredPayload<Buffer> | null>
+      >(store, game.slug);
+      const existingPayload = existingEnvelope?.payload ?? {};
+      const nextEntries: Record<string, StoredPayload<Buffer> | null> = {};
+      for (const member of openingCast) {
+        for (const kind of ["portrait", "cutout"] as const) {
+          const portraitKey = `${kind}:${member.id}`;
+          if (Object.hasOwn(existingPayload, portraitKey)) continue;
+          try {
+            const png = await renderGameCardPortraitPng(db, game, member, kind);
+            nextEntries[portraitKey] = png ? await storeImage(png) : null;
+          } catch {
+            // Transient asset read error: leave uncached instead of pinning a false 404.
+          }
+        }
+      }
+      if (Object.keys(nextEntries).length > 0) {
+        cardPortraitMapWritten = await mergePublicNonCompletedCardPortraitsToStore<StoredPayload<Buffer> | null>(
+          db,
+          store,
+          game,
+          async (existing, tx) => {
+            const [freshGame] = await tx
+              .select({
+                id: schema.games.id,
+                slug: schema.games.slug,
+                seasonId: schema.games.seasonId,
+                gameKind: schema.games.gameKind,
+                status: schema.games.status,
+              })
+              .from(schema.games)
+              .where(eq(schema.games.id, game.id))
+              .limit(1);
+            if (!freshGame || freshGame.status !== game.status) {
+              return null;
             }
-            const sep = key.indexOf(":");
-            const kind = key.slice(0, sep) as "portrait" | "cutout";
-            const memberId = key.slice(sep + 1);
-            const originalMember = openingCastById.get(memberId);
-            const freshMember = freshCastById.get(memberId);
-            if (
-              !originalMember
-              || !freshMember
-              || freshMember.name !== originalMember.name
-              || freshMember.avatarUrl !== originalMember.avatarUrl
-              || freshMember.personaKey !== originalMember.personaKey
-            ) {
-              continue;
-            }
-            if (kind === "cutout") {
-              const originalSig = originalArtSigById.get(memberId);
-              const freshSig = freshArtSigById.get(memberId);
-              if (originalSig === undefined || freshSig !== originalSig) {
+            let changed = false;
+            const merged: Record<string, StoredPayload<Buffer> | null> = { ...existing };
+            const freshCast = ((await readEpisodeCast(tx, [freshGame])).get(game.id) ?? []).slice(0, 4);
+            const freshCastById = new Map(freshCast.map((member) => [member.id, member]));
+            const hasCutoutEntry = Object.keys(nextEntries).some((key) => key.startsWith("cutout:"));
+            const [freshSeatRows, freshArtSigById] = hasCutoutEntry
+              ? await Promise.all([
+                  game.gameKind === "influence"
+                    ? tx
+                        .select({ id: schema.gamePlayers.id, persona: schema.gamePlayers.persona })
+                        .from(schema.gamePlayers)
+                        .where(
+                          and(
+                            eq(schema.gamePlayers.gameId, game.id),
+                            inArray(schema.gamePlayers.id, openingIds),
+                          ),
+                        )
+                    : Promise.resolve([]),
+                  readGameCardCutoutSourceSignatures(tx, freshGame, openingIds),
+                ])
+              : [[], new Map<string, string>()];
+            const freshSeatPersonaById = new Map(freshSeatRows.map((row) => [row.id, row.persona]));
+
+            for (const [key, value] of Object.entries(nextEntries)) {
+              if (Object.hasOwn(merged, key)) {
+                if (merged[key] !== null || value === null) continue;
+              }
+              const sep = key.indexOf(":");
+              const kind = key.slice(0, sep) as "portrait" | "cutout";
+              const memberId = key.slice(sep + 1);
+              const originalMember = openingCastById.get(memberId);
+              const freshMember = freshCastById.get(memberId);
+              if (
+                !originalMember
+                || !freshMember
+                || freshMember.name !== originalMember.name
+                || freshMember.avatarUrl !== originalMember.avatarUrl
+                || freshMember.personaKey !== originalMember.personaKey
+              ) {
                 continue;
               }
-              if (game.gameKind === "influence") {
-                const originalPersona = originalSeatPersonaById.get(memberId);
-                const freshPersona = freshSeatPersonaById.get(memberId);
-                if (originalPersona === undefined || freshPersona !== originalPersona) {
+              if (kind === "cutout") {
+                const originalSig = originalArtSigById.get(memberId);
+                const freshSig = freshArtSigById.get(memberId);
+                if (originalSig === undefined || freshSig !== originalSig) {
+                  continue;
+                }
+                if (game.gameKind === "influence") {
+                  const originalPersona = originalSeatPersonaById.get(memberId);
+                  const freshPersona = freshSeatPersonaById.get(memberId);
+                  if (originalPersona === undefined || freshPersona !== originalPersona) {
+                    continue;
+                  }
+                }
+              }
+              if (value === null) {
+                try {
+                  if (await renderGameCardPortraitPng(tx, game, freshMember, kind)) continue;
+                } catch {
                   continue;
                 }
               }
+              merged[key] = value;
+              changed = true;
             }
-            if (value === null) {
-              try {
-                if (await renderGameCardPortraitPng(tx, game, freshMember, kind)) continue;
-              } catch {
-                continue;
-              }
-            }
-            merged[key] = value;
-            changed = true;
-          }
-          return changed ? merged : null;
-        },
-      );
-    }
+            return changed ? merged : null;
+          },
+        );
+      }
+    });
   }
 
-  return { entryWritten, cardPortraitMapWritten };
+  return { entryWritten, viewWritten, cardPortraitMapWritten };
 }

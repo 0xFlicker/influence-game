@@ -106,6 +106,7 @@ export interface BackfillPublicProjectionsSummary {
     restricted: number;
     idlePublicExamined: number;
     idlePublicEntriesWritten: number;
+    idlePublicViewsWritten: number;
     idlePublicCardPortraitMaps: number;
     failed: number;
   };
@@ -138,6 +139,7 @@ export async function runBackfillPublicProjections(
       restricted: 0,
       idlePublicExamined: 0,
       idlePublicEntriesWritten: 0,
+      idlePublicViewsWritten: 0,
       idlePublicCardPortraitMaps: 0,
       failed: 0,
     },
@@ -226,6 +228,7 @@ export async function runBackfillPublicProjections(
             preloadedCast: idleCastByGame.get(game.id),
           });
           if (warmed.entryWritten) summary.games.idlePublicEntriesWritten += 1;
+          if (warmed.viewWritten) summary.games.idlePublicViewsWritten += 1;
           if (warmed.cardPortraitMapWritten) summary.games.idlePublicCardPortraitMaps += 1;
         } catch (error) {
           summary.games.failed += 1;
