@@ -874,8 +874,12 @@ export async function executeAsyncJob(
         : runtime === "fargate" && targetTrackId
           ? targetTrackId
           : undefined;
+      const fargateDeferOptions = runtime === "fargate"
+        ? { deferBackoffThresholdMs: 65_000 }
+        : {};
       const runOptions = expectedBatchJobName
         ? {
+            ...fargateDeferOptions,
             batchClient: options.geminiBatchClient,
             expectedBatchJobName,
             prefetchedBatchStatus,
@@ -883,11 +887,15 @@ export async function executeAsyncJob(
           }
         : runtime === "fargate" && onlyTrackId
           ? {
+              ...fargateDeferOptions,
               ...(options.geminiBatchClient ? { batchClient: options.geminiBatchClient } : {}),
               ignoreBatchPollSchedule: true,
             }
-          : options.geminiBatchClient
-            ? { batchClient: options.geminiBatchClient }
+          : options.geminiBatchClient || runtime === "fargate"
+            ? {
+                ...fargateDeferOptions,
+                ...(options.geminiBatchClient ? { batchClient: options.geminiBatchClient } : {}),
+              }
             : undefined;
 
       const claimed = await runAudioTrack(

@@ -2,7 +2,7 @@ import { reserveLocalTaskAudio } from "@influence/engine";
 import { GOOGLE_TTS_MODEL } from "@influence/engine/voice-catalog";
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
-import { readAudioSource, audioRecipe, audioSourceHash, type AudioClipRecipe } from "./audio-source.js";
+import { readAudioSource, audioRecipe, audioSourceHash } from "./audio-source.js";
 import { previewGameVoices, persistGameVoiceDefaults } from "./audio-voices.js";
 import { mapPayloadBatch, readJson, storeJson, storeBinary, readPayload } from "./payload-storage.js";
 import { sha256StableJson } from "./stable-hash.js";
@@ -190,9 +190,9 @@ export async function retryAudioTrack(
         ? options.geminiDeliveryMode
         : track.geminiDeliveryMode;
     const missing = await tx.select().from(clips).where(and(eq(clips.trackId, trackId), sql`${clips.activeVersionId} IS NULL`));
+    const missingRecipes = await mapPayloadBatch(missing, clip => readJson(clip.recipe));
     let missingBudgetUsd = 0;
-    for (const clip of missing) {
-      const recipe = await readJson(clip.recipe);
+    for (const recipe of missingRecipes) {
       const chars = audioCharacters(recipe.synthesisText);
       missingBudgetUsd += estimateAudioClipRetryBudgetUsd(chars, recipe.voice.provider, nextDeliveryMode);
     }
@@ -241,13 +241,20 @@ class RequeueDelayedAudioTrack extends Error {
 
 function defaultBackoffMs(attempt: number, provider: "xai" | "google", retryAfterMs?: number): number {
   const base = provider === "google"
-    ? Math.min(180_000, 5_000 * 3 ** attempt)
-    : Math.min(60_000, 1_000 * 2 ** attempt);
-  return Math.min(300_000, Math.max(base, retryAfterMs ?? 0));
+    ? Math.min(900_000, 5_000 * 3 ** attempt)
+    : Math.min(300_000, 1_000 * 2 ** attempt);
+  return Math.min(900_000, Math.max(base, retryAfterMs ?? 0));
 }
 
-const MAX_RATE_LIMIT_RETRIES_PER_CLIP = 6;
+const MAX_LIVE_RATE_LIMIT_RETRIES_PER_CLIP = 6;
+const MAX_BACKFILL_RATE_LIMIT_RETRIES_PER_CLIP = 12;
+const MAX_CONSECUTIVE_PROVIDER_FAILURES = 5;
 const DEFAULT_DEFER_BACKOFF_THRESHOLD_MS = 10_000;
+
+function isProviderAuthOrConfigFailure(error: unknown): boolean {
+  if (!(error instanceof AudioProviderFailure)) return false;
+  return error.status === 401 || error.status === 403 || /_API_KEY is unavailable/.test(error.message);
+}
 
 /** One fenced track, durable dispatch intent, three bounded attempts per clip.
  * SIGTERM preemptions re-queue automatically while bounded attempts (3) and
@@ -311,14 +318,17 @@ export async function runAudioTrack(
 
   try {
     const pending = await db.select().from(clips).where(and(eq(clips.trackId, track.id), sql`${clips.activeVersionId} IS NULL`)).orderBy(asc(clips.id));
-    const loadedPending: { clip: typeof pending[number]; recipe: AudioClipRecipe }[] = [];
-    for (const clip of pending) {
+    const loadedPending = await mapPayloadBatch(pending, async clip => {
       const recipe = await readJson(clip.recipe);
       if (sha256StableJson(recipe) !== clip.recipeHash) throw new Error("Audio recipe integrity mismatch");
-      loadedPending.push({ clip, recipe });
-    }
+      return { clip, recipe };
+    });
 
-    const useGeminiBatch = track.mode === "backfill" && track.geminiDeliveryMode === "batch";
+    const isBackfill = track.mode === "backfill";
+    const maxRateLimitRetries = isBackfill
+      ? MAX_BACKFILL_RATE_LIMIT_RETRIES_PER_CLIP
+      : MAX_LIVE_RATE_LIMIT_RETRIES_PER_CLIP;
+    const useGeminiBatch = isBackfill && track.geminiDeliveryMode === "batch";
     const syncQueue = useGeminiBatch
       ? loadedPending.filter(({ recipe }) => recipe.voice.provider !== "google")
       : loadedPending;
@@ -326,15 +336,34 @@ export async function runAudioTrack(
       ? loadedPending.filter(({ recipe }) => recipe.voice.provider === "google")
       : [];
 
+    for (const { clip } of syncQueue) {
+      if (clip.status === "generating") {
+        throw new Error("Prior audio dispatch has an unknown outcome. Inspect and explicitly retry.");
+      }
+    }
+
+    const clipFailures: string[] = [];
+    const deferredProviderDelays = new Map<"xai" | "google", number>();
+    const providerStoppedErrors = new Map<"xai" | "google", string>();
+    const consecutiveProviderFailures: Record<"xai" | "google", number> = { xai: 0, google: 0 };
+
     for (const { clip, recipe } of syncQueue) {
-      if (clip.status === "generating") throw new Error("Prior audio dispatch has an unknown outcome. Inspect and explicitly retry.");
+      const clipProvider = recipe.voice.provider;
+      if (isBackfill && clip.status === "failed") {
+        clipFailures.push(clip.error ?? "Audio generation failed");
+        continue;
+      }
+      if (isBackfill && (deferredProviderDelays.has(clipProvider) || providerStoppedErrors.has(clipProvider))) {
+        continue;
+      }
       const characters = audioCharacters(recipe.synthesisText);
       let succeeded = false;
+      let handledNonFatalFailure = false;
       let attempt = clip.attempts;
       let rateLimitRetries = clip.rateLimitRetries;
       while (attempt < 3) {
         if (signal?.aborted) throw new RequeueAbortedAudioTrack(signal.reason);
-        const geminiTier = recipe.voice.provider === "google"
+        const geminiTier = clipProvider === "google"
           ? resolveGeminiAttemptTier(track.geminiDeliveryMode, attempt)
           : undefined;
         const requestEvidence = await storeJson({
@@ -347,7 +376,7 @@ export async function runAudioTrack(
           await fence(tx);
           const [budget] = await tx.select().from(tracks).where(eq(tracks.id, track.id));
           const minSpendAfter = estimateAudioClipUsd(budget!.reservedCharacters, "xai")
-            + estimateAudioClipUsd(characters, recipe.voice.provider, geminiTier === "standard" ? "standard" : "flex");
+            + estimateAudioClipUsd(characters, clipProvider, geminiTier === "standard" ? "standard" : "flex");
           if (minSpendAfter > budget!.budgetUsd + 1e-8) throw new Error("Audio spending allowance exhausted");
           await tx.update(tracks).set({ reservedCharacters: sql`${tracks.reservedCharacters} + ${characters}`, leaseExpiresAt: new Date(Date.now() + 300_000), updatedAt: new Date() }).where(guard);
           await tx.update(clips).set({ status: "generating", attempts: attempt + 1 }).where(eq(clips.id, clip.id));
@@ -360,7 +389,7 @@ export async function runAudioTrack(
         try {
           signal?.throwIfAborted();
           await reserveLocalTaskAudio(attemptId, recipe.synthesisText, track.gameId, {
-            provider: recipe.voice.provider,
+            provider: clipProvider,
             serviceTier: geminiTier,
           });
           signal?.throwIfAborted();
@@ -400,20 +429,33 @@ export async function runAudioTrack(
             throw new RequeueAbortedAudioTrack(error);
           }
           const evidence = await storeJson(error instanceof AudioProviderFailure ? error.evidence : { failure: error instanceof Error ? error.message : "Audio generation failed" });
-          const isUnbilledRateLimit =
+          const isRateLimit429 =
             error instanceof AudioProviderFailure
             && error.retryable
-            && error.status === 429
-            && rateLimitRetries < MAX_RATE_LIMIT_RETRIES_PER_CLIP;
-          const canRetry = isUnbilledRateLimit || (error instanceof AudioProviderFailure && error.retryable && attempt < 2);
+            && error.status === 429;
+          const canRetryRateLimit = isRateLimit429 && rateLimitRetries < maxRateLimitRetries;
+          const canFallbackFlex429ToStandard =
+            isRateLimit429
+            && !canRetryRateLimit
+            && clipProvider === "google"
+            && track.geminiDeliveryMode === "flex_fallback"
+            && geminiTier === "flex"
+            && attempt < 2;
+          const canRetryOther =
+            !isRateLimit429
+            && error instanceof AudioProviderFailure
+            && error.retryable
+            && attempt < 2;
+          const canRetry = canRetryRateLimit || canFallbackFlex429ToStandard || canRetryOther;
+          const errMessage = error instanceof Error ? error.message : "Audio generation failed";
           await db.transaction(async tx => {
             await fence(tx, true);
             await tx.update(schema.gameAudioAttempts).set({
               status: "failed",
-              ...(isUnbilledRateLimit ? { billableCharacters: 0 } : {}),
+              ...(isRateLimit429 ? { billableCharacters: 0 } : {}),
               evidence,
             }).where(eq(schema.gameAudioAttempts.id, attemptId));
-            if (isUnbilledRateLimit) {
+            if (isRateLimit429) {
               await tx.update(tracks).set({
                 reservedCharacters: sql`GREATEST(0, ${tracks.reservedCharacters} - ${characters})`,
                 updatedAt: new Date(),
@@ -421,20 +463,49 @@ export async function runAudioTrack(
             }
             await tx.update(clips).set({
               status: canRetry ? "pending" : "failed",
-              ...(isUnbilledRateLimit ? { attempts: attempt, rateLimitRetries: rateLimitRetries + 1 } : {}),
-              error: error instanceof Error ? error.message : "Audio generation failed",
+              ...(canRetryRateLimit
+                ? { attempts: attempt, rateLimitRetries: rateLimitRetries + 1 }
+                : canFallbackFlex429ToStandard
+                  ? { attempts: 2, rateLimitRetries: 0 }
+                  : isRateLimit429
+                    ? { attempts: attempt }
+                    : {}),
+              error: errMessage,
             }).where(eq(clips.id, clip.id));
           });
-          if (!canRetry) throw error;
+          if (!canRetry) {
+            if (!isBackfill) throw error;
+            clipFailures.push(errMessage);
+            if (isRateLimit429 || isProviderAuthOrConfigFailure(error)) {
+              providerStoppedErrors.set(clipProvider, errMessage);
+            } else {
+              consecutiveProviderFailures[clipProvider] += 1;
+              if (consecutiveProviderFailures[clipProvider] >= MAX_CONSECUTIVE_PROVIDER_FAILURES) {
+                providerStoppedErrors.set(clipProvider, errMessage);
+              }
+            }
+            handledNonFatalFailure = true;
+            break;
+          }
+          if (canFallbackFlex429ToStandard) {
+            attempt = 2;
+            rateLimitRetries = 0;
+            continue;
+          }
           const retryAfterMs = error instanceof AudioProviderFailure ? error.retryAfterMs : undefined;
-          const delayMs = backoffFor(isUnbilledRateLimit ? rateLimitRetries : attempt, recipe.voice.provider, retryAfterMs);
-          if (isUnbilledRateLimit) {
+          const delayMs = backoffFor(canRetryRateLimit ? rateLimitRetries : attempt, clipProvider, retryAfterMs);
+          if (canRetryRateLimit) {
             rateLimitRetries++;
           } else {
             attempt++;
           }
           if (delayMs >= deferBackoffThresholdMs) {
             const delaySeconds = Math.max(1, Math.min(900, Math.ceil(delayMs / 1000)));
+            if (isBackfill) {
+              deferredProviderDelays.set(clipProvider, delaySeconds);
+              handledNonFatalFailure = true;
+              break;
+            }
             throw new RequeueDelayedAudioTrack(delaySeconds);
           }
           // Backoff is abortable and keeps the track lease alive during 429 Retry-After waits.
@@ -452,7 +523,23 @@ export async function runAudioTrack(
           continue;
         }
         stopHeartbeat();
-        if (!result.bytes.byteLength) throw new Error("Empty audio provider artifact");
+        if (!result.bytes.byteLength) {
+          const emptyMessage = "Empty audio provider artifact";
+          if (!isBackfill) throw new Error(emptyMessage);
+          await db.transaction(async tx => {
+            await fence(tx, true);
+            await tx.update(schema.gameAudioAttempts).set({ status: "failed" }).where(eq(schema.gameAudioAttempts.id, attemptId));
+            await tx.update(clips).set({ status: "failed", error: emptyMessage }).where(eq(clips.id, clip.id));
+          });
+          clipFailures.push(emptyMessage);
+          consecutiveProviderFailures[clipProvider] += 1;
+          if (consecutiveProviderFailures[clipProvider] >= MAX_CONSECUTIVE_PROVIDER_FAILURES) {
+            providerStoppedErrors.set(clipProvider, emptyMessage);
+          }
+          handledNonFatalFailure = true;
+          break;
+        }
+        // Storage failures must fail closed immediately and never trigger more paid work.
         const audio = await storeBinary(result.bytes);
         await readPayload(audio);
         const evidence = await storeJson(result.evidence);
@@ -461,18 +548,44 @@ export async function runAudioTrack(
           await fence(tx, true);
           await tx.update(schema.gameAudioAttempts).set({ responseAudio: audio, evidence }).where(eq(schema.gameAudioAttempts.id, attemptId));
         });
-        const durationMs = result.durationMs ?? await measureAudio(result.bytes);
-        if (!Number.isFinite(durationMs) || durationMs <= 0) throw new Error("Invalid audio provider duration");
+        let durationMs: number;
+        try {
+          durationMs = result.durationMs ?? await measureAudio(result.bytes);
+          if (!Number.isFinite(durationMs) || durationMs <= 0) throw new Error("Invalid audio provider duration");
+        } catch (probeError) {
+          if (!isBackfill || signal?.aborted) throw probeError;
+          const probeMessage = probeError instanceof Error ? probeError.message : "Audio probe failed";
+          await db.transaction(async tx => {
+            await fence(tx, true);
+            await tx.update(schema.gameAudioAttempts).set({ status: "failed" }).where(eq(schema.gameAudioAttempts.id, attemptId));
+            await tx.update(clips).set({ status: "failed", error: probeMessage }).where(eq(clips.id, clip.id));
+          });
+          clipFailures.push(probeMessage);
+          consecutiveProviderFailures[clipProvider] += 1;
+          if (consecutiveProviderFailures[clipProvider] >= MAX_CONSECUTIVE_PROVIDER_FAILURES) {
+            providerStoppedErrors.set(clipProvider, probeMessage);
+          }
+          handledNonFatalFailure = true;
+          break;
+        }
         await db.transaction(async tx => {
           await fence(tx);
           const [version] = await tx.insert(versions).values({ clipId: clip.id, recipeHash: clip.recipeHash, audio, durationMs }).returning({ id: versions.id });
           await tx.update(clips).set({ status: "ready", activeVersionId: version!.id, error: null }).where(eq(clips.id, clip.id));
           await tx.update(schema.gameAudioAttempts).set({ status: "succeeded", evidence }).where(eq(schema.gameAudioAttempts.id, attemptId));
         });
+        consecutiveProviderFailures[clipProvider] = 0;
         succeeded = true;
         break;
       }
-      if (!succeeded) throw new Error("Audio clip exhausted its attempts");
+      if (!succeeded && !handledNonFatalFailure) {
+        if (!isBackfill) throw new Error("Audio clip exhausted its attempts");
+        clipFailures.push("Audio clip exhausted its attempts");
+      }
+    }
+
+    if (deferredProviderDelays.size > 0) {
+      throw new RequeueDelayedAudioTrack(Math.min(...deferredProviderDelays.values()));
     }
 
     if (batchQueue.length > 0 || track.geminiBatchState) {
@@ -487,14 +600,22 @@ export async function runAudioTrack(
               throw new Error("Prior audio dispatch has an unknown outcome. Inspect and explicitly retry.");
             }
           }
-          const totalChars = batchQueue.reduce((sum, { recipe }) => sum + audioCharacters(recipe.synthesisText), 0);
-          const jsonlLines = batchQueue.map(({ clip, recipe }) => JSON.stringify(buildGeminiBatchJsonlLine(clip.id, recipe)));
+          const submittableBatchQueue = batchQueue.filter(({ clip }) => {
+            if (clip.status === "failed") {
+              clipFailures.push(clip.error ?? "Gemini batch clip failed");
+              return false;
+            }
+            return true;
+          });
+          if (submittableBatchQueue.length > 0) {
+          const totalChars = submittableBatchQueue.reduce((sum, { recipe }) => sum + audioCharacters(recipe.synthesisText), 0);
+          const jsonlLines = submittableBatchQueue.map(({ clip, recipe }) => JSON.stringify(buildGeminiBatchJsonlLine(clip.id, recipe)));
           const jsonl = `${jsonlLines.join("\n")}\n`;
           const requestEvidence = await storeJson({
             mode: "batch",
             model: GOOGLE_TTS_MODEL,
-            clipCount: batchQueue.length,
-            clipIds: batchQueue.map(({ clip }) => clip.id),
+            clipCount: submittableBatchQueue.length,
+            clipIds: submittableBatchQueue.map(({ clip }) => clip.id),
           });
           if (signal?.aborted) throw new RequeueAbortedAudioTrack(signal.reason);
           const attemptIdsByClipId: Record<string, string> = {};
@@ -509,7 +630,7 @@ export async function runAudioTrack(
               leaseExpiresAt: new Date(Date.now() + 300_000),
               updatedAt: new Date(),
             }).where(guard);
-            for (const { clip, recipe } of batchQueue) {
+            for (const { clip, recipe } of submittableBatchQueue) {
               const chars = audioCharacters(recipe.synthesisText);
               await tx.update(clips).set({ status: "generating", attempts: clip.attempts + 1 }).where(eq(clips.id, clip.id));
               const [row] = await tx.insert(schema.gameAudioAttempts).values({
@@ -527,7 +648,7 @@ export async function runAudioTrack(
           let created: { name: string; state: GeminiAudioBatchState["state"]; raw: Record<string, unknown> };
           try {
             signal?.throwIfAborted();
-            for (const { clip, recipe } of batchQueue) {
+            for (const { clip, recipe } of submittableBatchQueue) {
               await reserveLocalTaskAudio(attemptIdsByClipId[clip.id]!, recipe.synthesisText, track.gameId, {
                 provider: "google",
                 serviceTier: "batch",
@@ -545,7 +666,7 @@ export async function runAudioTrack(
             }, signal);
           } catch (error) {
             if (signal?.aborted) {
-              const exhausted = batchDispatched && batchQueue.some(({ clip }) => clip.attempts + 1 >= 3);
+              const exhausted = batchDispatched && submittableBatchQueue.some(({ clip }) => clip.attempts + 1 >= 3);
               const abortedEvidence = await storeJson({
                 provider: "google",
                 mode: "batch",
@@ -569,7 +690,7 @@ export async function runAudioTrack(
                     updatedAt: new Date(),
                   }).where(guard);
                 }
-                for (const { clip } of batchQueue) {
+                for (const { clip } of submittableBatchQueue) {
                   await tx.update(clips).set(
                     !batchDispatched
                       ? { status: "pending", attempts: clip.attempts, error: null }
@@ -592,10 +713,10 @@ export async function runAudioTrack(
               && error.status !== undefined
               && error.status >= 500;
             if (isUncreatedRejection || isRetryableCreate5xx) {
-              const priorRateLimitRetries = batchQueue.reduce((max, { clip }) => Math.max(max, clip.rateLimitRetries), 0);
-              const maxAttemptsAfter = batchQueue.reduce((max, { clip }) => Math.max(max, clip.attempts + 1), 0);
+              const priorRateLimitRetries = submittableBatchQueue.reduce((max, { clip }) => Math.max(max, clip.rateLimitRetries), 0);
+              const maxAttemptsAfter = submittableBatchQueue.reduce((max, { clip }) => Math.max(max, clip.attempts + 1), 0);
               const canRetrySubmission = isUncreatedRejection
-                ? (error instanceof AudioProviderFailure && error.retryable && priorRateLimitRetries < MAX_RATE_LIMIT_RETRIES_PER_CLIP)
+                ? (error instanceof AudioProviderFailure && error.retryable && priorRateLimitRetries < maxRateLimitRetries)
                 : maxAttemptsAfter < 3;
               const submissionEvidence = await storeJson(
                 error instanceof AudioProviderFailure
@@ -618,7 +739,7 @@ export async function runAudioTrack(
                     updatedAt: new Date(),
                   }).where(guard);
                 }
-                for (const { clip } of batchQueue) {
+                for (const { clip } of submittableBatchQueue) {
                   await tx.update(clips).set({
                     status: canRetrySubmission ? "pending" : "failed",
                     ...(isUncreatedRejection ? { attempts: clip.attempts } : {}),
@@ -630,10 +751,10 @@ export async function runAudioTrack(
               if (canRetrySubmission && error instanceof AudioProviderFailure) {
                 const retryCount = isUncreatedRejection ? priorRateLimitRetries : Math.max(0, maxAttemptsAfter - 1);
                 const retryAfterSeconds = error.retryAfterMs !== undefined ? Math.ceil(error.retryAfterMs / 1000) : 0;
-                const defaultDelay = Math.min(180, 15 * 2 ** retryCount);
+                const defaultDelay = Math.min(900, 15 * 2 ** retryCount);
                 const delaySeconds = options?.batchPollDelaySeconds
                   ? batchPollDelayFor(retryCount + 1)
-                  : Math.min(300, Math.max(defaultDelay, retryAfterSeconds));
+                  : Math.min(900, Math.max(defaultDelay, retryAfterSeconds));
                 throw new RequeueDelayedAudioTrack(Math.max(1, delaySeconds));
               }
             }
@@ -646,7 +767,7 @@ export async function runAudioTrack(
             jobName: created.name,
             inputFileName: uploaded.name,
             state: created.state,
-            clipIds: batchQueue.map(({ clip }) => clip.id),
+            clipIds: submittableBatchQueue.map(({ clip }) => clip.id),
             attemptIdsByClipId,
             submittedAt: nowIso,
             lastPolledAt: nowIso,
@@ -658,6 +779,7 @@ export async function runAudioTrack(
             await tx.update(tracks).set({ geminiBatchState: nextBatchState, updatedAt: new Date() }).where(guard);
           });
           throw new RequeueBatchPollAudioTrack(delaySeconds, created.name, 1);
+          }
         } else if (batchQueue.length === 0) {
           await db.transaction(async tx => {
             await fence(tx, true);
@@ -843,6 +965,14 @@ export async function runAudioTrack(
       } finally {
         stopBatchHeartbeat();
       }
+    }
+
+    if (clipFailures.length > 0) {
+      throw new Error(
+        clipFailures.length === 1
+          ? clipFailures[0]!
+          : `${clipFailures.length} audio clip(s) failed (first: ${clipFailures[0]})`,
+      );
     }
 
     await db.transaction(async tx => {

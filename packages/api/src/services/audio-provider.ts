@@ -117,8 +117,51 @@ export class AudioProviderFailure extends Error {
   }
 }
 
-const MAX_RETRY_AFTER_MS = 120_000;
+const MAX_RETRY_AFTER_MS = 900_000;
 const RETRY_AFTER_CUSHION_MS = 1_500;
+
+/** Extracts a concise, redacted operator-facing detail string from provider error bodies. */
+export function extractAudioProviderErrorDetail(bodyText: string): string | null {
+  const trimmed = bodyText.trim();
+  if (!trimmed) return null;
+  let detail: string | null = null;
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      const nested = parsed.error && typeof parsed.error === "object" && !Array.isArray(parsed.error)
+        ? parsed.error as Record<string, unknown>
+        : null;
+      const status = typeof nested?.status === "string"
+        ? nested.status.trim()
+        : typeof parsed.code === "string"
+          ? parsed.code.trim()
+          : "";
+      const message = typeof nested?.message === "string"
+        ? nested.message.trim()
+        : typeof parsed.message === "string"
+          ? parsed.message.trim()
+          : typeof parsed.error === "string"
+            ? parsed.error.trim()
+            : "";
+      if (status && message) detail = `${status} — ${message}`;
+      else if (message) detail = message;
+      else if (status) detail = status;
+    } catch {
+      // Fall through to plain-text check.
+    }
+  }
+  if (!detail && !trimmed.startsWith("<")) {
+    detail = trimmed;
+  }
+  if (!detail) return null;
+  const sanitized = detail
+    .replace(/\s+/g, " ")
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]")
+    .replace(/([?&](?:key|api_key|token)=)[^&\s]+/gi, "$1[redacted]")
+    .trim();
+  if (!sanitized) return null;
+  return sanitized.length > 180 ? `${sanitized.slice(0, 177)}...` : sanitized;
+}
 
 export function parseRetryAfterMs(response: Pick<Response, "headers">, bodyText: string): number | undefined {
   const clamp = (ms: number) =>
@@ -297,8 +340,9 @@ export const generateXaiAudio: AudioProvider = async (recipe, signal, options) =
     const retryAfterMs = response.status === 429 || response.status === 503
       ? parseRetryAfterMs(response, bodyText)
       : undefined;
+    const detail = extractAudioProviderErrorDetail(bodyText);
     throw new AudioProviderFailure(
-      `xAI audio request failed (${response.status})`,
+      detail ? `xAI audio request failed (${response.status}): ${detail}` : `xAI audio request failed (${response.status})`,
       response.status === 429 || response.status >= 500,
       { ...evidence, response: bodyText, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) },
       { status: response.status, retryAfterMs },
@@ -364,8 +408,9 @@ export const generateGeminiAudio: AudioProvider = async (recipe, signal, options
     const retryAfterMs = response.status === 429 || response.status === 503
       ? parseRetryAfterMs(response, bodyText)
       : undefined;
+    const detail = extractAudioProviderErrorDetail(bodyText);
     throw new AudioProviderFailure(
-      `Gemini audio request failed (${response.status})`,
+      detail ? `Gemini audio request failed (${response.status}): ${detail}` : `Gemini audio request failed (${response.status})`,
       response.status === 429 || response.status >= 500,
       { ...baseEvidence, response: bodyText, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) },
       { status: response.status, retryAfterMs },
