@@ -7,6 +7,7 @@ import { schema, type DrizzleDB } from "../db/index.js";
 import { userHasAnyRole } from "../db/rbac.js";
 import { lifecycleDefaultManifest, MODEL_LIFECYCLE_KEY, readModelLifecycle, type ModelLifecycleSettings } from "./model-lifecycle-settings.js";
 import { sha256StableJson } from "./stable-hash.js";
+import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 
 export class ModelLifecycleError extends Error {
   constructor(message: string, readonly status: 400 | 403 | 409 = 400) { super(message); }
@@ -196,7 +197,7 @@ export async function previewModelMigration(db: DrizzleDB, userId: string, value
 export async function applyModelMigration(db: DrizzleDB, userId: string, value: unknown, previewId: unknown) {
   await requireLifecycleAdmin(db, userId);
   if (typeof previewId !== "string") throw new ModelLifecycleError("Preview the migration before approving it.");
-  return db.transaction(async tx => {
+  const result = await db.transaction(async tx => {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${MODEL_LIFECYCLE_KEY}))`);
     await tx.execute(sql.raw("SELECT pg_advisory_xact_lock(hashtext('influence-season-free'))"));
     await requireLifecycleAdmin(tx, userId);
@@ -204,7 +205,7 @@ export async function applyModelMigration(db: DrizzleDB, userId: string, value: 
     const { change } = readChange(value, settings);
     const prior = settings.cutoffs[change.sourceCatalogId];
     if (prior?.previewId === previewId && prior.approvedBy === userId && prior.cutoffDate === change.cutoffDate
-      && prior.replacementCatalogId === change.replacementCatalogId) return { rule: prior };
+      && prior.replacementCatalogId === change.replacementCatalogId) return { rule: prior, migratedLobbyIds: [] as string[] };
     const plan = await planMigration(tx, userId, change, settings, true);
     if (plan.previewId !== previewId) throw new ModelLifecycleError("The affected routes or accounts changed. Preview again before approving.", 409);
     if (plan.blocked.length) throw new ModelLifecycleError("Resolve the issues in the preview before approving.", 409);
@@ -212,7 +213,9 @@ export async function applyModelMigration(db: DrizzleDB, userId: string, value: 
     for (const profile of plan.profiles) {
       await tx.update(schema.agentProfiles).set({ modelPreference: profile.after, updatedAt: approvedAt }).where(eq(schema.agentProfiles.id, profile.id));
     }
+    const migratedLobbyIds: string[] = [];
     for (const lobby of plan.lobbies) {
+      migratedLobbyIds.push(lobby.id);
       if (lobby.routeChanged) {
         const { providerManifest: _manifest, modelSelection: _selection, ...remaining } = lobby.config;
         await tx.update(schema.games).set({ config: JSON.stringify({ ...remaining, modelRouting: lobby.after }) }).where(eq(schema.games.id, lobby.id));
@@ -233,6 +236,10 @@ export async function applyModelMigration(db: DrizzleDB, userId: string, value: 
     await tx.insert(schema.appSettings).values({ key: MODEL_LIFECYCLE_KEY, value: JSON.stringify(next), updatedAt: approvedAt }).onConflictDoUpdate({
       target: schema.appSettings.key, set: { value: JSON.stringify(next), updatedAt: approvedAt },
     });
-    return { rule };
+    return { rule, migratedLobbyIds };
   });
+  for (const lobbyId of result.migratedLobbyIds) {
+    await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: lobbyId });
+  }
+  return { rule: result.rule };
 }

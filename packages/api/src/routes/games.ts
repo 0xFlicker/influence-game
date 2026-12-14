@@ -99,9 +99,13 @@ import {
 } from "../services/public-alliance-read-model.js";
 import {
   buildAndWriteCompletedGameViewProjection,
+  buildAndWritePublicNonCompletedGameViewProjection,
+  isCacheableIdlePublicNonCompletedGame,
   readCompletedGameEntryMetadataProjection,
   readCompletedGameViewProjection,
   readPublicGamesCatalogProjection,
+  readPublicNonCompletedGameEntryProjection,
+  readPublicNonCompletedGameViewProjection,
   readPublicRecentlyFinishedSnapshot,
   refreshPublicProjectionsBestEffort,
   slicePublicGamesCatalogForInfluenceList,
@@ -575,11 +579,17 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
     c.header("Cache-Control", "private, no-store");
 
     try {
-      const cached = await readCompletedGameViewProjection<Record<string, unknown>>(
-        idOrSlug,
-        "detail",
-        storeOptions,
-      );
+      const cached =
+        (await readCompletedGameViewProjection<Record<string, unknown>>(
+          idOrSlug,
+          "detail",
+          storeOptions,
+        ))
+        ?? (await readPublicNonCompletedGameViewProjection<Record<string, unknown>>(
+          idOrSlug,
+          "detail",
+          storeOptions,
+        ));
       if (cached) {
         if (cached.gameKind === "werewolf") {
           c.header(PROJECTION_HEADER, "hit");
@@ -591,7 +601,9 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
         return c.json(cached.payload);
       }
 
-      const cachedEntry = await readCompletedGameEntryMetadataProjection(idOrSlug, storeOptions);
+      const cachedEntry =
+        (await readCompletedGameEntryMetadataProjection(idOrSlug, storeOptions))
+        ?? (await readPublicNonCompletedGameEntryProjection(idOrSlug, storeOptions));
       if (cachedEntry?.gameKind === "werewolf") {
         c.header(PROJECTION_HEADER, "hit");
         c.header(DATABASE_STATE_HEADER, "bypassed");
@@ -615,13 +627,23 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
         return c.json({ error: "Use the Werewolf game endpoint", href: `/api/werewolf/${encodeURIComponent(idOrSlug)}` }, 409);
       }
 
-      const detail = await buildAndWriteCompletedGameViewProjection(
-        db,
-        game,
-        "detail",
-        (readDb) => buildInfluenceGameDetailProjection(readDb, game),
-        storeOptions,
-      );
+      const detail = game.status === "completed"
+        ? await buildAndWriteCompletedGameViewProjection(
+            db,
+            game,
+            "detail",
+            (readDb) => buildInfluenceGameDetailProjection(readDb, game),
+            storeOptions,
+          )
+        : isCacheableIdlePublicNonCompletedGame(game)
+          ? await buildAndWritePublicNonCompletedGameViewProjection(
+              db,
+              game,
+              "detail",
+              (readDb, freshGame) => buildInfluenceGameDetailProjection(readDb, freshGame),
+              storeOptions,
+            )
+          : (await buildInfluenceGameDetailProjection(db, game)).payload;
 
       return c.json(detail);
     } catch (error) {

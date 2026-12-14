@@ -1506,6 +1506,7 @@ function parsePublicProjectionTransition(
     rawViews && rawViews.length > 0 && rawViews.every((v): v is CompletedGameViewName => typeof v === "string" && validViews.has(v))
       ? rawViews
       : undefined;
+  const rewarmCompleted = payload?.rewarmCompleted === true;
   switch (kind) {
     case "queue_changed":
       return { kind: "queue_changed" };
@@ -1522,7 +1523,14 @@ function parsePublicProjectionTransition(
         ? { kind: "game_live_summary_changed", gameId, gameSlug, seasonId }
         : { kind: "all" };
     case "game_changed":
-      return { kind: "game_changed", gameId, gameSlug, seasonId, ...(views ? { views } : {}) };
+      return {
+        kind: "game_changed",
+        gameId,
+        gameSlug,
+        seasonId,
+        ...(views ? { views } : {}),
+        ...(rewarmCompleted ? { rewarmCompleted: true } : {}),
+      };
     case "game_completed":
       return { kind: "game_completed", gameId, gameSlug, seasonId };
     case "game_hidden":

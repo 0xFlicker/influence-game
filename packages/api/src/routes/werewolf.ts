@@ -43,9 +43,12 @@ import {
 import { createWerewolfLobby, fillWerewolfLobby, joinWerewolfLobby, leaveWerewolfLobby, readWerewolfLobby, startWerewolfLobby } from "../services/werewolf-lobbies.js";
 import {
   buildAndWriteCompletedGameViewProjection,
+  buildAndWritePublicNonCompletedGameViewProjection,
+  isCacheableIdlePublicNonCompletedGame,
   mergeCompletedGameViewMapProjection,
   readCompletedGameViewProjection,
   readPublicGamesCatalogProjection,
+  readPublicNonCompletedGameViewProjection,
   refreshPublicProjectionsBestEffort,
   slicePublicGamesCatalogForWerewolfList,
   type PublicProjectionStore,
@@ -114,11 +117,17 @@ export function createWerewolfRoutes(db: DrizzleDB, options: WerewolfRoutesOptio
   });
   app.get("/api/werewolf/:id/lobby", async c => {
     const id = c.req.param("id");
-    const cached = await readCompletedGameViewProjection<Awaited<ReturnType<typeof readWerewolfLobby>>>(
-      id,
-      "werewolf-lobby",
-      storeOptions,
-    );
+    const cached =
+      (await readCompletedGameViewProjection<Awaited<ReturnType<typeof readWerewolfLobby>>>(
+        id,
+        "werewolf-lobby",
+        storeOptions,
+      ))
+      ?? (await readPublicNonCompletedGameViewProjection<Awaited<ReturnType<typeof readWerewolfLobby>>>(
+        id,
+        "werewolf-lobby",
+        storeOptions,
+      ));
     if (cached && cached.gameKind === "werewolf") {
       c.header(PROJECTION_HEADER, "hit");
       c.header(DATABASE_STATE_HEADER, "bypassed");
@@ -128,7 +137,7 @@ export function createWerewolfRoutes(db: DrizzleDB, options: WerewolfRoutesOptio
     c.header(PROJECTION_HEADER, "miss");
     c.header(DATABASE_STATE_HEADER, dbState);
     const [game] = await db
-      .select({ id: schema.games.id, slug: schema.games.slug, gameKind: schema.games.gameKind, status: schema.games.status, hiddenAt: schema.games.hiddenAt, config: schema.games.config })
+      .select()
       .from(schema.games)
       .where(and(eq(schema.games.gameKind, "werewolf"), or(eq(schema.games.id, id), eq(schema.games.slug, id))))
       .limit(1);
@@ -140,7 +149,21 @@ export function createWerewolfRoutes(db: DrizzleDB, options: WerewolfRoutesOptio
           async (readDb) => ({ payload: await readWerewolfLobby(readDb, id) }),
           storeOptions,
         )
-      : await readWerewolfLobby(db, id);
+      : game && isCacheableIdlePublicNonCompletedGame(game)
+        ? await buildAndWritePublicNonCompletedGameViewProjection(
+            db,
+            game,
+            "werewolf-lobby",
+            async (readDb, freshGame) => {
+              const built = await readWerewolfLobby(readDb, freshGame.id);
+              const shouldCache =
+                !built.episode
+                || (built.episode.status !== "queued" && built.episode.status !== "generating");
+              return { payload: built, shouldCache };
+            },
+            storeOptions,
+          )
+        : await readWerewolfLobby(db, id);
     return c.json(lobby);
   });
   app.post("/api/werewolf/:id/join", requireAuth(db), async c => {

@@ -146,6 +146,14 @@ export const EPISODE_DEPENDENT_COMPLETED_GAME_VIEWS = [
   "werewolf-lobby",
 ] as const satisfies readonly CompletedGameViewName[];
 
+/** Idle public non-completed (`waiting`/`cancelled`) page views cached under `games/public-entries/*`. */
+export const PUBLIC_NON_COMPLETED_GAME_VIEW_NAMES = [
+  "detail",
+  "werewolf-lobby",
+] as const;
+
+export type PublicNonCompletedGameViewName = (typeof PUBLIC_NON_COMPLETED_GAME_VIEW_NAMES)[number];
+
 export const GAME_PROJECTION_KEYS = {
   gamesCatalog: "games/catalog.json",
   gamesCollection: (collectionKey: string) => `games/collections/${collectionKey}.json`,
@@ -155,6 +163,8 @@ export const GAME_PROJECTION_KEYS = {
   publicNonCompletedGameEntry: (slug: string) => `games/public-entries/by-slug/${slug}.json`,
   publicNonCompletedGameIdIndex: (gameId: string) => `games/public-entries/by-id/${gameId.toLowerCase()}.json`,
   publicNonCompletedGameCardPortraits: (slug: string) => `games/public-entries/portraits/${slug}.json`,
+  publicNonCompletedGameView: (slug: string, view: PublicNonCompletedGameViewName) =>
+    `games/public-entries/${view}/${slug}.json`,
   championshipBySlug: (slug: string) => `championships/by-slug/${slug}.json`,
   leaderboardGlobal: "leaderboard/global.json",
   awardDefinitions: "awards/definitions.json",
@@ -1826,6 +1836,18 @@ export interface PublicNonCompletedCardPortraitsEnvelope<T> {
   payload: T;
 }
 
+export interface PublicNonCompletedGameViewEnvelope<T> {
+  schemaVersion: 1;
+  generatedAt: string;
+  gameId: string;
+  slug: string;
+  gameKind: HouseGameKind;
+  status: "waiting" | "cancelled";
+  visibility: "public";
+  view: PublicNonCompletedGameViewName;
+  payload: T;
+}
+
 function isPublicNonCompletedGameIdPointer(value: unknown): value is PublicNonCompletedGameIdPointer {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const r = value as Record<string, unknown>;
@@ -1884,6 +1906,25 @@ function isPublicNonCompletedCardPortraitsEnvelope(
     && r.visibility === "public"
     && "payload" in r
   );
+}
+
+function isPublicNonCompletedGameViewEnvelope(expectedView: PublicNonCompletedGameViewName) {
+  return (value: unknown): value is PublicNonCompletedGameViewEnvelope<unknown> => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+    const r = value as Record<string, unknown>;
+    return (
+      r.schemaVersion === 1
+      && typeof r.generatedAt === "string"
+      && typeof r.gameId === "string"
+      && typeof r.slug === "string"
+      && isSafeSlug(r.slug)
+      && isOrdinaryGameKind(r.gameKind)
+      && (r.status === "waiting" || r.status === "cancelled")
+      && r.visibility === "public"
+      && r.view === expectedView
+      && "payload" in r
+    );
+  };
 }
 
 async function resolvePublicNonCompletedSlugFromStore(
@@ -1965,6 +2006,99 @@ export async function readPublicNonCompletedCardPortraitsFromStore<T>(
   if (!envelope) return null;
   if (resolved.gameId && envelope.gameId !== resolved.gameId) return null;
   return envelope as PublicNonCompletedCardPortraitsEnvelope<T>;
+}
+
+export async function readPublicNonCompletedGameViewFromStore<T>(
+  store: PublicProjectionStore,
+  idOrSlug: string,
+  view: PublicNonCompletedGameViewName,
+): Promise<PublicNonCompletedGameViewEnvelope<T> | null> {
+  const resolved = await resolvePublicNonCompletedSlugFromStore(store, idOrSlug);
+  if (!resolved) return null;
+  const envelope = await storeGetJson(
+    store,
+    GAME_PROJECTION_KEYS.publicNonCompletedGameView(resolved.slug, view),
+    isPublicNonCompletedGameViewEnvelope(view),
+  );
+  if (!envelope) return null;
+  if (resolved.gameId && envelope.gameId !== resolved.gameId) return null;
+  return envelope as PublicNonCompletedGameViewEnvelope<T>;
+}
+
+/**
+ * Serializes building and persisting an idle public non-completed (`waiting` or
+ * `cancelled`) page view (`detail` or `werewolf-lobby`) under the per-game
+ * projection lock, re-reading the fresh game row inside the lock so concurrent
+ * joins, leaves, starts, hides, or cancellations cannot be overwritten by stale
+ * data. Never writes to `games/completed/*`.
+ */
+export async function buildAndWritePublicNonCompletedGameViewToStore<T>(
+  db: DrizzleDB,
+  store: PublicProjectionStore,
+  game: typeof schema.games.$inferSelect,
+  view: PublicNonCompletedGameViewName,
+  build: (
+    tx: DrizzleDB,
+    freshGame: typeof schema.games.$inferSelect,
+  ) => Promise<{ payload: T; shouldCache?: boolean }>,
+  options: { now?: Date; onWritten?: () => void } = {},
+): Promise<T> {
+  const now = options.now ?? new Date();
+  if (
+    store.backend === "disabled"
+    || !isCacheableIdlePublicNonCompletedGame(game)
+    || !isSafeSlug(game.slug)
+  ) {
+    const built = await build(db, game);
+    return built.payload;
+  }
+
+  return withGameProjectionLock(db, game.id, async (tx) => {
+    const txDb = tx as unknown as DrizzleDB;
+    const [fresh] = await tx
+      .select()
+      .from(schema.games)
+      .where(eq(schema.games.id, game.id))
+      .limit(1);
+    const built = await build(txDb, fresh ?? game);
+    if (
+      built.shouldCache === false
+      || !fresh
+      || !isViewerGame(fresh)
+      || !isCacheableIdlePublicNonCompletedGame(fresh)
+      || !isOrdinaryGameKind(fresh.gameKind)
+      || !isSafeSlug(fresh.slug)
+      || (fresh.status !== "waiting" && fresh.status !== "cancelled")
+    ) {
+      return built.payload;
+    }
+    const envelope: PublicNonCompletedGameViewEnvelope<T> = {
+      schemaVersion: 1,
+      generatedAt: now.toISOString(),
+      gameId: fresh.id,
+      slug: fresh.slug,
+      gameKind: fresh.gameKind,
+      status: fresh.status,
+      visibility: "public",
+      view,
+      payload: built.payload,
+    };
+    const pointer: PublicNonCompletedGameIdPointer = {
+      schemaVersion: 1,
+      gameId: fresh.id,
+      slug: fresh.slug,
+      gameKind: fresh.gameKind,
+      status: fresh.status,
+    };
+    await Promise.all([
+      storePutJson(store, GAME_PROJECTION_KEYS.publicNonCompletedGameView(fresh.slug, view), envelope),
+      isUuidShapedPublicIdentity(fresh.id)
+        ? storePutJson(store, GAME_PROJECTION_KEYS.publicNonCompletedGameIdIndex(fresh.id), pointer)
+        : Promise.resolve(),
+    ]);
+    options.onWritten?.();
+    return built.payload;
+  });
 }
 
 export async function mergePublicNonCompletedCardPortraitsToStore<V>(
@@ -2058,6 +2192,7 @@ export async function purgePublicNonCompletedGameProjections(
     gameId?: string | null;
     gameSlug?: string | null;
     portraitsOnly?: boolean;
+    viewsOnly?: boolean;
     bestEffort?: boolean;
   },
 ): Promise<string[]> {
@@ -2069,6 +2204,11 @@ export async function purgePublicNonCompletedGameProjections(
   const addSlugKeys = (s: string) => {
     keys.add(GAME_PROJECTION_KEYS.publicNonCompletedGameCardPortraits(s));
     if (!target.portraitsOnly) {
+      for (const view of PUBLIC_NON_COMPLETED_GAME_VIEW_NAMES) {
+        keys.add(GAME_PROJECTION_KEYS.publicNonCompletedGameView(s, view));
+      }
+    }
+    if (!target.portraitsOnly && !target.viewsOnly) {
       keys.add(GAME_PROJECTION_KEYS.publicNonCompletedGameEntry(s));
     }
   };
@@ -2087,7 +2227,7 @@ export async function purgePublicNonCompletedGameProjections(
         addSlugKeys(pointer.slug);
       }
     }
-    if (!target.portraitsOnly) {
+    if (!target.portraitsOnly && !target.viewsOnly) {
       keys.add(GAME_PROJECTION_KEYS.publicNonCompletedGameIdIndex(gameId));
     }
   }
@@ -2175,6 +2315,9 @@ export async function purgeCompletedGameIdentityViewsForAgents(
         : [
             GAME_PROJECTION_KEYS.publicNonCompletedGameEntry(slug),
             GAME_PROJECTION_KEYS.publicNonCompletedGameCardPortraits(slug),
+            ...PUBLIC_NON_COMPLETED_GAME_VIEW_NAMES.map((view) =>
+              GAME_PROJECTION_KEYS.publicNonCompletedGameView(slug, view),
+            ),
             ...(isUuidShapedPublicIdentity(gameId)
               ? [GAME_PROJECTION_KEYS.publicNonCompletedGameIdIndex(gameId)]
               : []),
@@ -2198,6 +2341,46 @@ export async function purgeCompletedGameIdentityViewsForAgents(
           { cause: first.reason },
         );
       }
+    };
+    if (options.bestEffort) {
+      await deleteForGame();
+    } else {
+      await withGameProjectionLock(db, gameId, deleteForGame);
+    }
+  }
+  return deleted;
+}
+
+/**
+ * Purges idle public non-completed (`waiting`/`cancelled`) page views
+ * (`detail`, `werewolf-lobby`) for the given games, serialized under each
+ * game's per-game projection lock so concurrent cache-miss writes cannot
+ * resurrect stale season/championship/model metadata.
+ */
+export async function purgePublicNonCompletedGameViewsForGames(
+  db: DrizzleDB,
+  store: PublicProjectionStore,
+  games: readonly { id: string; slug: string }[],
+  options: { bestEffort?: boolean } = {},
+): Promise<string[]> {
+  if (store.backend === "disabled" || games.length === 0) return [];
+  const byId = new Map<string, string>();
+  for (const game of games) {
+    if (game.id && game.slug && isSafeSlug(game.slug)) {
+      byId.set(game.id, game.slug);
+    }
+  }
+  const sorted = [...byId.entries()].sort(([a], [b]) => a.localeCompare(b));
+  const deleted: string[] = [];
+  for (const [gameId, slug] of sorted) {
+    const deleteForGame = async () => {
+      const removed = await purgePublicNonCompletedGameProjections(store, {
+        gameId,
+        gameSlug: slug,
+        viewsOnly: true,
+        bestEffort: options.bestEffort,
+      });
+      deleted.push(...removed);
     };
     if (options.bestEffort) {
       await deleteForGame();
