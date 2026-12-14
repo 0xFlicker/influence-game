@@ -7,12 +7,14 @@ import { gameHref, gameResultsHref } from "@/lib/game-links";
 import { presentationEditorPath } from "@/lib/puzzler-replay-paths";
 import { downloadPuzzlerPackage, getPuzzlerPackageJobs, getPuzzlerRecordings, importPuzzlerPackage, runPuzzler,
   qualifyPuzzlerPackage, releasePuzzlerPackage, type PuzzlerVersion, type PuzzlerPackageJob } from "@/lib/puzzler-api";
+import { PuzzlerMatchDiagnosticsPanel } from "./match-diagnostics";
 
 const button = "influence-button-secondary rounded-md px-4 py-2 text-sm";
 export function PackageLibrary({ version, onInstalled, canProduce }: { version?: PuzzlerVersion; onInstalled: (digest: string) => void; canProduce: boolean }) {
   const session = useAdminSession(), client = useQueryClient();
   const key = ["admin", session.scope, "puzzler-packages"];
   const [tracked, setTracked] = useState<string>();
+  const [openDiagnostics, setOpenDiagnostics] = useState<Record<string, boolean>>({});
   const jobs = useQuery({ queryKey: [...key, "jobs", tracked], queryFn: ({signal}) => getPuzzlerPackageJobs(signal, tracked),
     refetchInterval: query => query.state.data?.jobs.some(job => ["queued", "running"].includes(job.stage)) ? 2000 : false });
   const upload = useRef<HTMLInputElement>(null);
@@ -105,25 +107,45 @@ export function PackageLibrary({ version, onInstalled, canProduce }: { version?:
       </div>
       {recordings.isPending && <p role="status" className="text-sm text-white/65">Loading matches…</p>}
       {recordings.isSuccess && !recordings.data.matches.length && <p className="text-sm text-white/65">No recorded matches yet.</p>}
-      {!recordings.isError && recordings.data?.matches.map(match => <div key={match.gameId} className="flex flex-wrap items-center gap-x-5 gap-y-2 text-sm">
-        <span className="break-all">{match.name || match.gameId} · {match.status}</span>
-        {match.failure && <p className="basis-full text-amber-100" role="status">{match.failure}</p>}
-        {(match.status === "ready" || match.status === "interrupted") &&
-          <button className={button} disabled={busy} onClick={() => perform.mutate(async () => {
-            await runPuzzler(match.gameId);
-            await client.invalidateQueries({ queryKey: recordingsKey });
-          })}>{match.status === "ready" ? "Start saved match" : "Resume match"}</button>}
-        {(match.status === "ready" || match.status === "interrupted") && <span className="text-white/65">Paid models. Any budget applies to the whole match.</span>}
-        {match.status !== "ready" && <Link className="underline" href={gameHref(match.gameId)}>Watch</Link>}
-        {match.status === "completed" && <Link className="underline" href={gameResultsHref(match.gameId)}>Results</Link>}
-        {match.status === "completed" && <Link className="font-medium text-cyan-100 underline" href={presentationEditorPath(match.gameId)}>Edit presentation</Link>}
-        {match.status === "completed" && canProduce && <Link className="underline" href={`/admin/puzzler/${encodeURIComponent(match.gameId)}`}>Open Studio</Link>}
-        {version.status === "candidate" && version.checked && match.status === "completed" && match.canRelease &&
-          <button className={button} disabled={busy} onClick={() => perform.mutate(async () => {
-            await releasePuzzlerPackage(version.digest, match.gameId);
-            await client.invalidateQueries({ queryKey: ["admin", session.scope, "puzzler-library"] });
-          })}>Release game version</button>}
-      </div>)}
+      {!recordings.isError && recordings.data?.matches.map(match => {
+        const diagnosticsOpen = Boolean(openDiagnostics[match.gameId]);
+        const hasDiagnostics = match.status === "interrupted" || Boolean(match.failure) || (match.failureCount ?? 0) > 0;
+        return <div key={match.gameId} className="flex flex-wrap items-center gap-x-5 gap-y-2 text-sm">
+          <span className="break-all">
+            {match.name || match.gameId} · {match.status}
+            {typeof match.head === "number" ? ` · ${match.head} ${match.head === 1 ? "event" : "events"}` : ""}
+          </span>
+          {match.failure && <p className="basis-full text-amber-100" role="status">{match.failure}</p>}
+          {(match.status === "ready" || match.status === "interrupted") &&
+            <button className={button} disabled={busy} onClick={() => perform.mutate(async () => {
+              await runPuzzler(match.gameId);
+              await client.invalidateQueries({ queryKey: recordingsKey });
+            })}>{match.status === "ready" ? "Start saved match" : "Resume match"}</button>}
+          {(match.status === "ready" || match.status === "interrupted") && <span className="text-white/65">Paid models. Any budget applies to the whole match.</span>}
+          {match.status !== "ready" && <Link className="underline" href={gameHref(match.gameId)}>Watch</Link>}
+          {match.status === "completed" && <Link className="underline" href={gameResultsHref(match.gameId)}>Results</Link>}
+          {match.status === "completed" && <Link className="font-medium text-cyan-100 underline" href={presentationEditorPath(match.gameId)}>Edit presentation</Link>}
+          {match.status === "completed" && canProduce && <Link className="underline" href={`/admin/puzzler/${encodeURIComponent(match.gameId)}`}>Open Studio</Link>}
+          <button
+            type="button"
+            className={hasDiagnostics ? "font-medium text-amber-100 underline" : "text-white/70 underline"}
+            aria-expanded={diagnosticsOpen}
+            onClick={() => setOpenDiagnostics(current => ({ ...current, [match.gameId]: !current[match.gameId] }))}
+          >
+            {diagnosticsOpen
+              ? "Hide diagnostics"
+              : (match.failureCount ?? 0) > 0
+                ? `View diagnostics (${match.failureCount})`
+                : "Diagnostics"}
+          </button>
+          {version.status === "candidate" && version.checked && match.status === "completed" && match.canRelease &&
+            <button className={button} disabled={busy} onClick={() => perform.mutate(async () => {
+              await releasePuzzlerPackage(version.digest, match.gameId);
+              await client.invalidateQueries({ queryKey: ["admin", session.scope, "puzzler-library"] });
+            })}>Release game version</button>}
+          {diagnosticsOpen && <div className="basis-full pt-2"><PuzzlerMatchDiagnosticsPanel gameId={match.gameId} /></div>}
+        </div>;
+      })}
     </div>}
     {recent.length > 0 && <details open={Boolean(active && active.stage !== "ready")}><summary className="cursor-pointer text-sm">Package activity</summary>
       <ul className="mt-2 space-y-1 text-sm">{recent.slice(0, 12).map(job => <li key={job.id}>{job.kind === "qualify" ? "Rules check" : "Installation"} · {job.stage}{job.error && ` · ${job.error}`}</li>)}</ul></details>}

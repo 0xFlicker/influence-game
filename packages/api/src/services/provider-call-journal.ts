@@ -382,15 +382,24 @@ async function assertProviderDispatchPolicy(
   if (entry.maxCallsPerGame === undefined) return null;
 
   // assertActiveOwner holds the game-owner row FOR NO KEY UPDATE, serializing every
-  // reservation for this game. Counting existing rows therefore atomically
-  // consumes the final permitted fallback unit without a refundable counter.
+  // reservation for this game. Counting active and model-output rows atomically
+  // enforces maxCallsPerGame without burning fallback slots on pure provider outages
+  // (rate limits, timeouts, 5xx) or prior pre-resume budget windows.
   const budgetKey = config.modelRouting ? `${["house", "system", "producer"].includes(intent.coordinate.actor.role) ? "house" : "contestants"}:${catalogId}` : null;
-  const used = (await tx.select({
-    count: sql<number>`count(*)::int`,
+  const fallbackBudgetResetAt = typeof (config.providerResume as { fallbackBudgetResetAt?: unknown } | undefined)?.fallbackBudgetResetAt === "string"
+    ? (config.providerResume as { fallbackBudgetResetAt: string }).fallbackBudgetResetAt
+    : null;
+  const budgetRows = await tx.select({
+    outcomeKind: schema.providerCallAttempts.outcomeKind,
+    startedAt: schema.providerCallAttempts.startedAt,
   }).from(schema.providerCallAttempts).where(and(
     eq(schema.providerCallAttempts.gameId, options.gameId),
     budgetKey ? eq(schema.providerCallAttempts.fallbackBudgetKey, budgetKey) : eq(schema.providerCallAttempts.catalogId, catalogId),
-  )))[0]?.count ?? 0;
+  ));
+  const used = budgetRows.filter((row) =>
+    (!fallbackBudgetResetAt || row.startedAt >= fallbackBudgetResetAt)
+    && (row.outcomeKind === null || !isProviderAvailabilityFailure(row.outcomeKind)),
+  ).length;
   if (used >= entry.maxCallsPerGame) {
     throw new ProviderCallBudgetExhaustedError(
       catalogId,
@@ -482,13 +491,32 @@ async function allocateAttemptOrdinal(
   });
 }
 
-/** Reuse the existing explicit retrospective recovery generation for child retries. */
+/** Reuse an explicit recovery generation (retrospective or provider resume) for child retries. */
 async function contextRecoveryAt(tx: Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0],
   options: CreateApiProviderExecutionHooksOptions, coordinate: ProviderLogicalCallCoordinate): Promise<string | undefined> {
-  if (coordinate.action !== "retrospective-statement") return undefined;
   const [game] = await tx.select({ config: schema.games.config }).from(schema.games).where(eq(schema.games.id, options.gameId));
-  const resume = game ? (JSON.parse(game.config) as { retrospectiveResume?: { logicalCallId?: string; resumedAt?: string } }).retrospectiveResume : undefined;
-  return resume?.logicalCallId === logicalCallId(providerActionCoordinate(coordinate), options) ? resume.resumedAt : undefined;
+  if (!game) return undefined;
+  const parsed = JSON.parse(game.config) as {
+    retrospectiveResume?: { logicalCallId?: string | null; resumedAt?: string };
+    providerResume?: { logicalCallId?: string | null; resumedAt?: string };
+  };
+  const actionCallId = logicalCallId(providerActionCoordinate(coordinate), options);
+  const directCallId = logicalCallId(coordinate, options);
+  const candidates: string[] = [];
+  if (coordinate.action === "retrospective-statement"
+    && parsed.retrospectiveResume?.logicalCallId === actionCallId
+    && typeof parsed.retrospectiveResume.resumedAt === "string") {
+    candidates.push(parsed.retrospectiveResume.resumedAt);
+  }
+  if (parsed.providerResume
+    && typeof parsed.providerResume.resumedAt === "string"
+    && (!parsed.providerResume.logicalCallId
+      || parsed.providerResume.logicalCallId === actionCallId
+      || parsed.providerResume.logicalCallId === directCallId)) {
+    candidates.push(parsed.providerResume.resumedAt);
+  }
+  if (candidates.length === 0) return undefined;
+  return candidates.sort().at(-1);
 }
 
 /** Dispatch hasn't been invoked. Keep the allocated ordinal, release only our untouched reservation. */
@@ -536,18 +564,29 @@ async function reserveAttempt(
     if (intent.context || intent.coordinate.semantic.kind === "context_compaction") {
       const identity = intent.context;
       const limit = identity?.maxAttempts ?? 2;
-      if (!Number.isSafeInteger(limit) || limit < 1 || (identity && (
+      const maxLengthRepair = identity?.maxLengthRepairAttempts ?? 0;
+      if (!Number.isSafeInteger(limit) || limit < 1
+        || !Number.isSafeInteger(maxLengthRepair) || maxLengthRepair < 0 || maxLengthRepair > 3
+        || (identity && (
         !/^sha256:[a-f0-9]{64}$/.test(identity.sourceHash) || !Number.isSafeInteger(identity.revision) || identity.revision < 0 || identity.revision > 3
       ))) throw new Error("Invalid context attempt policy");
       const recoveredAt = await contextRecoveryAt(tx, options, intent.coordinate);
-      const previous = await tx.select({ startedAt: schema.providerCallAttempts.startedAt, sourceHash: schema.providerCallAttempts.contextSourceHash,
+      const previous = await tx.select({ attemptOrdinal: schema.providerCallAttempts.attemptOrdinal,
+        startedAt: schema.providerCallAttempts.startedAt, sourceHash: schema.providerCallAttempts.contextSourceHash,
         revision: schema.providerCallAttempts.contextRevision, outcome: schema.providerCallAttempts.outcomeKind, status: schema.providerCallAttempts.status,
-        catalogId: schema.providerCallAttempts.catalogId }).from(schema.providerCallAttempts)
+        disposition: schema.providerCallAttempts.disposition, catalogId: schema.providerCallAttempts.catalogId }).from(schema.providerCallAttempts)
         .where(eq(schema.providerCallAttempts.logicalCallId, callId));
       if (identity && previous.some(row => row.sourceHash && row.sourceHash !== identity.sourceHash)) throw new Error("Context source identity conflict");
-      const matching = previous.filter(row => consumesAttempt(row, semantic.kind === "puzzler_action")
-        && (!recoveredAt || row.startedAt >= recoveredAt) && row.catalogId === intent.preparedRequest.catalogId && (row.revision ?? 0) === (identity?.revision ?? 0));
-      if (matching.length >= limit || matching.some(row => row.outcome === "context_overflow")) {
+      const matching = previous
+        .filter(row => consumesAttempt(row, semantic.kind === "puzzler_action")
+          && (!recoveredAt || row.startedAt >= recoveredAt) && row.catalogId === intent.preparedRequest.catalogId && (row.revision ?? 0) === (identity?.revision ?? 0))
+        .sort((a, b) => a.attemptOrdinal - b.attemptOrdinal);
+      const latest = matching.at(-1);
+      const lengthRepairPending = latest?.outcome === "malformed_output" && latest.disposition === "retry_scheduled";
+      const lengthRepairBonus = lengthRepairPending && maxLengthRepair > 0
+        ? Math.min(maxLengthRepair, matching.filter(row => row.outcome === "malformed_output" && row.disposition === "retry_scheduled").length)
+        : 0;
+      if (matching.length >= limit + lengthRepairBonus || matching.some(row => row.outcome === "context_overflow")) {
         throw new ProviderJournalEntryExhaustedError(intent.preparedRequest.catalogId!);
       }
     } else if (semantic.kind === "puzzler_action") {

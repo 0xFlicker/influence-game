@@ -172,6 +172,11 @@
 .audioPanel h3 { font-size:15px; font-weight:600; }
 .audioPanel p { font-size:12px; line-height:1.55; color:rgb(var(--text-secondary)); }
 .audioPanel .settingField select { max-width:340px; }
+.audioProgress { width:100%; max-width:340px; height:6px; border:0; border-radius:999px; overflow:hidden; background:rgb(var(--border-active)); appearance:none; }
+.audioProgress::-webkit-progress-bar { background:rgb(var(--border-active)); border-radius:999px; }
+.audioProgress::-webkit-progress-value { background:rgb(var(--accent-rgb)); border-radius:999px; }
+.audioProgress::-moz-progress-bar { background:rgb(var(--accent-rgb)); border-radius:999px; }
+.audioProgressDetail { font-variant-numeric:tabular-nums; }
 .settingsGrid { display:grid; grid-template-columns:1fr 1fr; gap:22px 18px; }
 .settingField { display:flex; flex-direction:column; gap:8px; font-size:12px; }
 .settingField small { font-size:10px; color:rgb(var(--text-secondary)); line-height:1.5; }

@@ -16,6 +16,7 @@ import { readVisualRenderAccounting } from "./visual-render-journal.js";
 import { sha256StableJson } from "./stable-hash.js";
 import { getPersistedGameEvents } from "./game-event-read-model.js";
 import { readInfluenceVisualPause } from "./visual-policy.js";
+import { readLatestDiaryHighlightPublication } from "./diary-highlight-publications.js";
 import { replayHuddleForDialogue, replayHuddleSchedules } from "./replay-huddle-staging.js";
 
 export class ReplayVisualError extends Error {
@@ -58,14 +59,15 @@ export async function readReplayVisualSceneCatalog(db: DrizzleDB, gameId: string
 }
 
 async function readInfluenceProductionSceneCatalog(db:DrizzleDB,gameId:string,slug:string) {
-  const [scenes, dialogue, events] = await Promise.all([
+  const [scenes, dialogue, events, diaryPublication] = await Promise.all([
     readVisualSceneStaging(db,gameId),
-    db.select({ sequence: schema.transcripts.entrySequence, round: schema.transcripts.round, kind: schema.transcripts.dialogueKind, phase: schema.transcripts.phase, scope: schema.transcripts.scope,
+    db.select({ id: schema.transcripts.id, sequence: schema.transcripts.entrySequence, round: schema.transcripts.round, kind: schema.transcripts.dialogueKind, phase: schema.transcripts.phase, scope: schema.transcripts.scope,
       speaker: schema.transcripts.speakerPlayerId, audience: schema.transcripts.audiencePlayerIds, context: schema.transcripts.safeContext,
       turn: schema.gameTurns.turnSequence, baseEvents: schema.gameTurns.baseEventSequence, baseDialogue: schema.gameTurns.baseDialogueSequence })
       .from(schema.transcripts).innerJoin(schema.gameTurns, eq(schema.transcripts.gameTurnId, schema.gameTurns.id))
       .where(and(eq(schema.transcripts.gameId, gameId), eq(schema.gameTurns.status, "committed"))).orderBy(asc(schema.transcripts.entrySequence)),
     getPersistedGameEvents(db, gameId),
+    readLatestDiaryHighlightPublication(db, gameId),
   ]);
   const candidates = new Map<string, Candidate>();
   for (const scene of scenes) {
@@ -77,9 +79,76 @@ async function readInfluenceProductionSceneCatalog(db:DrizzleDB,gameId:string,sl
   }
   const schedules = replayHuddleSchedules(events.events.map(event => event.envelope));
   const stagedHuddles = new Set<string>();
+  const stagedDiaryPlayers = new Set<string>();
+  const usedDiaryBoundaries = new Set(
+    scenes.filter((scene) => scene.roomId === "diary").map((scene) => scene.boundarySequence),
+  );
+  const finalState = events.events.length
+    ? GameState.fromCanonicalEvents(events.events.map((event) => event.envelope))
+    : null;
+  const rosterIds = finalState ? finalState.getAllPlayers().map((player) => player.id) : [];
+  let fallbackDiarySlot = 0;
+  const allocateDiaryBoundary = (playerId: string, preferred?: number): number => {
+    if (preferred !== undefined && !usedDiaryBoundaries.has(preferred)) {
+      usedDiaryBoundaries.add(preferred);
+      return preferred;
+    }
+    const seatIndex = rosterIds.indexOf(playerId);
+    let boundary = seatIndex >= 0 ? -(seatIndex + 1) : -1000 - ++fallbackDiarySlot;
+    while (usedDiaryBoundaries.has(boundary)) boundary -= 1;
+    usedDiaryBoundaries.add(boundary);
+    return boundary;
+  };
   const prior = new Map<VisualRoomId, string>();
   let unsupported = 0;
+  if (diaryPublication) {
+    for (const entry of diaryPublication.entries) {
+      const playerId = entry.playerId;
+      if (stagedDiaryPlayers.has(playerId)) continue;
+      stagedDiaryPlayers.add(playerId);
+      const existing = scenes.find((scene) => scene.roomId === "diary"
+        && scene.plan.cast.length === 1 && scene.plan.cast[0]!.id === playerId);
+      const playerName = existing?.plan.cast[0]?.name ?? finalState?.getPlayerName(playerId) ?? playerId;
+      const boundarySequence = existing?.boundarySequence ?? allocateDiaryBoundary(playerId);
+      const data = candidate(gameId, {
+        sceneId: existing?.id ?? null,
+        roomId: "diary",
+        round: entry.round,
+        boundarySequence,
+        afterDialogueSequence: existing?.afterDialogueSequence ?? 0,
+        participants: [{ id: playerId, name: playerName }],
+        roles: {},
+        allianceGroups: [],
+        cues: [],
+      });
+      candidates.set(data.key, { ...data, roomName: `Diary Room · ${playerName}` });
+    }
+  }
   for (const row of dialogue) {
+    if (!diaryPublication && row.context?.diaryHighlight && row.sequence) {
+      const playerId = row.context.diaryHighlight.playerId;
+      if (stagedDiaryPlayers.has(playerId)) continue;
+      stagedDiaryPlayers.add(playerId);
+      const existing = scenes.find((scene) => scene.roomId === "diary"
+        && scene.plan.cast.length === 1 && scene.plan.cast[0]!.id === playerId);
+      const prefix = events.events.filter((event) => event.sequence <= row.baseEvents).map((event) => event.envelope);
+      const state = prefix.length ? GameState.fromCanonicalEvents(prefix) : null;
+      const playerName = existing?.plan.cast[0]?.name ?? state?.getPlayerName(playerId) ?? playerId;
+      const boundarySequence = existing?.boundarySequence ?? allocateDiaryBoundary(playerId, row.turn);
+      const data = candidate(gameId, {
+        sceneId: existing?.id ?? null,
+        roomId: "diary",
+        round: row.round,
+        boundarySequence,
+        afterDialogueSequence: existing?.afterDialogueSequence ?? Math.max(0, row.sequence - 1),
+        participants: [{ id: playerId, name: playerName }],
+        roles: {},
+        allianceGroups: [],
+        cues: [],
+      });
+      candidates.set(data.key, { ...data, roomName: `Diary Room · ${playerName}` });
+      continue;
+    }
     if (!row.sequence || !row.speaker || row.scope === "diary" || row.scope === "thinking" || row.context?.acceptedBallot || row.context?.decisionSpeech || row.context?.presentationPurpose === "farewell") continue;
     if (row.scope === "huddle") {
       if (row.context?.visualScene) continue;

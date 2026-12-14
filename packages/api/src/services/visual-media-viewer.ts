@@ -4,21 +4,37 @@ import { visualRoomForPhase } from "@influence/engine/visual-mode";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { getPersistedGameEvents } from "./game-event-read-model.js";
 import { replayHuddleForDialogue, replayHuddleSchedules } from "./replay-huddle-staging.js";
+import { readLatestDiaryHighlightPublication } from "./diary-highlight-publications.js";
 
 /** Viewer selection only; no accepted game or transcript records are rewritten. */
-export async function readViewerMedia(db: Pick<DrizzleDB, "select">, gameId: string, snapshot?: Record<string, number>, options: { includeHidden?: boolean; artifactUrl?: (id: string) => string; sceneIds?: readonly string[] } = {}) {
+export async function readViewerMedia(
+  db: Pick<DrizzleDB, "select">,
+  gameId: string,
+  snapshot?: Record<string, number>,
+  options: {
+    includeHidden?: boolean;
+    artifactUrl?: (id: string) => string;
+    sceneIds?: readonly string[];
+    /** Explicit pinned diary highlight publication (or null for no publication overlay). Omit to read latest live publication. */
+    diaryHighlightPublication?: Awaited<ReturnType<typeof readLatestDiaryHighlightPublication>>;
+  } = {},
+) {
   const [game] = await db.select({ kind: schema.games.gameKind, hidden: schema.games.hiddenAt }).from(schema.games).where(eq(schema.games.id, gameId));
   // Werewolf uses its own audience/cursor-checked presentation and media routes.
   if (!game || game.kind === "werewolf" || game.hidden && !options.includeHidden) return { publicationSnapshot: {} as Record<string, number>, bindings: {} as Record<string, string>, scenes: [] };
-  const [sceneRows, publications, versions, dialogue, canonicalEvents] = await Promise.all([
+  const diaryPublicationPromise = "diaryHighlightPublication" in options
+    ? Promise.resolve(options.diaryHighlightPublication ?? null)
+    : readLatestDiaryHighlightPublication(db, gameId);
+  const [sceneRows, publications, versions, dialogue, canonicalEvents, diaryPublication] = await Promise.all([
     db.select().from(schema.visualScenes).where(eq(schema.visualScenes.gameId, gameId)).orderBy(asc(schema.visualScenes.boundarySequence)),
     db.select().from(schema.visualMediaPublications).where(eq(schema.visualMediaPublications.gameId, gameId)).orderBy(asc(schema.visualMediaPublications.revision)),
     db.select().from(schema.visualMediaVersions).where(eq(schema.visualMediaVersions.gameId, gameId)),
-    db.select({ sequence: schema.transcripts.entrySequence, round: schema.transcripts.round, kind: schema.transcripts.dialogueKind, scope: schema.transcripts.scope, phase: schema.transcripts.phase, speaker: schema.transcripts.speakerPlayerId,
+    db.select({ id: schema.transcripts.id, sequence: schema.transcripts.entrySequence, round: schema.transcripts.round, kind: schema.transcripts.dialogueKind, scope: schema.transcripts.scope, phase: schema.transcripts.phase, speaker: schema.transcripts.speakerPlayerId,
       context: schema.transcripts.safeContext, audience: schema.transcripts.audiencePlayerIds, turn: schema.gameTurns.turnSequence, baseEvents: schema.gameTurns.baseEventSequence }).from(schema.transcripts)
       .innerJoin(schema.gameTurns, eq(schema.transcripts.gameTurnId, schema.gameTurns.id))
       .where(and(eq(schema.transcripts.gameId, gameId), eq(schema.gameTurns.status, "committed"))),
     db.select({ sequence: schema.gameEvents.sequence, envelope: schema.gameEvents.envelope }).from(schema.gameEvents).where(and(eq(schema.gameEvents.gameId, gameId), inArray(schema.gameEvents.eventType, ["game.roster_initialized", "endgame.stage_set", "game.phase_entered", "player.eliminated"]))).orderBy(asc(schema.gameEvents.sequence)),
+    diaryPublicationPromise,
   ]);
   const scenes = options.sceneIds ? sceneRows.filter(scene => options.sceneIds!.includes(scene.id)) : sceneRows;
   const selection = snapshot ?? Object.fromEntries(publications.map(p => [p.sceneId, p.revision]));
@@ -29,7 +45,32 @@ export async function readViewerMedia(db: Pick<DrizzleDB, "select">, gameId: str
     ? replayHuddleSchedules((await getPersistedGameEvents(db, gameId)).events.map(event => event.envelope))
     : null;
   const bindings: Record<string, string> = {};
+  const publishedDiaryPlayerByTranscriptId = new Map<number, string>();
+  const publishedHighlightIds = new Set<string>();
+  if (diaryPublication) {
+    for (const entry of diaryPublication.entries) {
+      publishedDiaryPlayerByTranscriptId.set(entry.questionTranscriptId, entry.playerId);
+      publishedDiaryPlayerByTranscriptId.set(entry.answerTranscriptId, entry.playerId);
+      publishedHighlightIds.add(entry.highlightId);
+    }
+  }
   for (const row of dialogue) {
+    const publishedDiaryPlayerId = publishedDiaryPlayerByTranscriptId.get(row.id);
+    if (publishedDiaryPlayerId && row.sequence) {
+      const diaryScene = scenes.find(scene => scene.roomId === "diary"
+        && scene.plan.cast.length === 1 && scene.plan.cast[0]!.id === publishedDiaryPlayerId);
+      if (diaryScene) bindings[row.sequence] = diaryScene.id;
+      continue;
+    }
+    if (row.context?.diaryHighlight && row.sequence) {
+      if (!diaryPublication || publishedHighlightIds.has(row.context.diaryHighlight.highlightId)) {
+        const playerId = row.context.diaryHighlight.playerId;
+        const diaryScene = scenes.find(scene => scene.roomId === "diary"
+          && scene.plan.cast.length === 1 && scene.plan.cast[0]!.id === playerId);
+        if (diaryScene) bindings[row.sequence] = diaryScene.id;
+      }
+      continue;
+    }
     if (!row.sequence || !row.speaker || row.scope === "diary" || row.scope === "thinking" || row.context?.presentationPurpose === "farewell" || (row.context?.acceptedBallot || row.context?.decisionSpeech)) continue;
     if (row.context?.visualScene) { bindings[row.sequence] = row.context.visualScene.id; continue; }
     if (row.scope === "huddle" && schedules && row.context?.sessionId) {

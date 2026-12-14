@@ -60,19 +60,19 @@ export async function loadProductionReplaySource(read:ReadReplayJson,input:Produ
     }
     page.annotations.forEach(row => annotations.set(row.momentId,row));
   };
-  const query = (first:boolean) => {
-    const params = new URLSearchParams({audience:input.audience,thinking:input.thinking ? "on" : "off"});
-    if (snapshot) params.set("snapshot",JSON.stringify(snapshot));
-    if (input.refreshVisuals && first) params.set("refreshPublished","true");
-    return params;
-  };
+  const requestBody = (first:boolean,extra:Record<string,number>) => ({
+    audience:input.audience,
+    thinking:input.thinking,
+    ...(snapshot ? {snapshot} : {}),
+    ...(input.refreshVisuals && first ? {refreshPublished:true} : {}),
+    ...extra,
+  });
   let source:ReplaySource;
   const provenance:LoadedProductionReplay["provenance"] = [],thoughts:WerewolfProductionThought[] = [],acceptedThoughts:InfluenceProductionThought[] = [];
   if (input.gameKind === "werewolf") {
     const windows:WerewolfWatchWindow[] = [];let next = 1;
     while (true) {
-      const params = query(next === 1);params.set("fromCursor",String(next));params.set("limit","64");
-      const page = await read<WerewolfPage>(`${root}?${params}`);header(page,next === 1);
+      const page = await read<WerewolfPage>(root,{method:"POST",body:requestBody(next === 1,{fromCursor:next,limit:64})});header(page,next === 1);
       if (page.window.gameId !== input.gameId || page.window.audience !== input.audience || page.window.latestCursor !== snapshot!.throughCursor
         || page.window.fromCursor !== next || page.window.moments.length !== Math.max(0,page.window.throughCursor-next+1)
         || page.window.moments.some((moment,index) => moment.cursor !== next+index)) throw new Error("Production source history has a gap");
@@ -91,9 +91,7 @@ export async function loadProductionReplaySource(read:ReadReplayJson,input:Produ
     let game:InfluenceExportGame|undefined,visual:VisualWatchData|undefined;
     let afterSequence = 0,offset = 0,catalogOffset = 0,thoughtOffset = 0,visualOffset = 0,first = true;
     while (true) {
-      const params = query(first);
-      Object.entries({afterSequence,offset,catalogOffset,thoughtOffset,visualOffset,limit:256}).forEach(([key,value]) => params.set(key,String(value)));
-      const page = await read<InfluencePage>(`${root}?${params}`);header(page,first);
+      const page = await read<InfluencePage>(root,{method:"POST",body:requestBody(first,{afterSequence,offset,catalogOffset,thoughtOffset,visualOffset,limit:256})});header(page,first);
       if (page.frames.some((frame,index) => frame.sequence !== afterSequence+index+1)) throw new Error("Influence canonical source history has a gap");
       game = page.game;visual = page.visual;messages.push(...page.messages);frames.push(...page.frames);
       acceptedThoughts.push(...page.acceptedThoughts);scenes.push(...page.visual.scenes);
@@ -106,7 +104,7 @@ export async function loadProductionReplaySource(read:ReadReplayJson,input:Produ
     }
     if (!game || !visual) throw new Error("Missing Influence production source");
     if (frames.length !== snapshot!.throughEventSequence) throw new Error("Influence canonical source history is incomplete");
-    source = {kind:"influence",projectionVersion: (snapshot as {projectionVersion?: 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10}).projectionVersion,game,messages,frames,visual:{...visual,scenes,bindings},thoughts:{}};
+    source = {kind:"influence",projectionVersion: (snapshot as {projectionVersion?: 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11}).projectionVersion,game,messages,frames,visual:{...visual,scenes,bindings},thoughts:{}};
   }
   if (!snapshot) throw new Error("Missing fixed source snapshot");
   return {snapshot,status,title,source,catalog:{gameId:input.gameId,gameKind:input.gameKind,audience:input.audience,moments:[...moments.values()],...(werewolfCatalogVersion !== undefined && {werewolfCatalogVersion}),...(werewolfLegacyPassThoughts && {werewolfLegacyPassThoughts})},

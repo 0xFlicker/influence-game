@@ -3,7 +3,7 @@ import { layoutSoloPresentation } from "../app/games/[slug]/components/solo-pres
 import type {SceneFrame} from "../app/games/[slug]/components/visual-scene-layout";
 const overlaps = (a: SceneFrame, b: SceneFrame) => a.left < b.left+b.width && b.left < a.left+a.width && a.top < b.top+b.height && b.top < a.top+a.height;
 for (const [width,height] of [[3440,1440],[2560,1080],[1280,800],[390,844],[844,390],[590,280]]) {
-    test(`full-body art, bubbles and ledger have separate space: ${width}x${height}`, () => {
+    test(`full-body speaker stays centered with head-anchored speech inside viewport: ${width}x${height}`, () => {
       const layout = layoutSoloPresentation(width!,height!,1024,1536,true,110,308,{x:.4,y:.85,width:.15,height:.12});
       const boxes = [layout.image,layout.bubble];
       for (const box of boxes) {
@@ -12,20 +12,36 @@ for (const [width,height] of [[3440,1440],[2560,1080],[1280,800],[390,844],[844,
         expect(box.left+box.width).toBeLessThanOrEqual(width!);
         expect(box.top+box.height).toBeLessThanOrEqual(height!-110);
       }
-      for (let i=0;i<boxes.length;i++) for(let j=i+1;j<boxes.length;j++) expect(overlaps(boxes[i]!,boxes[j]!)).toBe(false);
+      // Speaker stands horizontally centered and speech never obscures their face.
+      expect(layout.image.left + layout.image.width / 2).toBeCloseTo(width! / 2);
+      expect(overlaps(layout.headFrame, layout.bubble)).toBe(false);
+      if (layout.beside) {
+        expect(layout.bubble.left - (layout.headFrame.left + layout.headFrame.width)).toBeCloseTo(14);
+      } else {
+        expect(overlaps(layout.image, layout.bubble)).toBe(false);
+      }
       expect(layout.image.width/layout.image.height).toBeCloseTo(2/3);
     });
 }
-test(`ultrawide speech stays beside the contained portrait`, () => {
-  const {image, bubble} = layoutSoloPresentation(3440, 1440, 1024, 1536, true, 110, 308, undefined);
+test(`ultrawide keeps speaker centered with speech anchored right beside their head`, () => {
+  const {image, bubble, headFrame} = layoutSoloPresentation(3440, 1440, 1024, 1536, true, 110, 308, undefined);
+  expect(image.left + image.width / 2).toBeCloseTo(3440 / 2);
+  expect(bubble.left - (headFrame.left + headFrame.width)).toBeCloseTo(14);
+  expect(bubble.width).toBeLessThanOrEqual(620);
+  expect(overlaps(headFrame, bubble)).toBe(false);
+});
+test("side-by-side mode preserves a separate non-overlapping right-hand column for FormatMenuStage", () => {
+  const {image, bubble} = layoutSoloPresentation(1280, 720, 1024, 1536, true, 0, 440, undefined, true, false, 0, "side-by-side");
+  expect(overlaps(image, bubble)).toBe(false);
   expect(bubble.left - (image.left + image.width)).toBeCloseTo(20);
-  expect(image.left + bubble.left + bubble.width).toBeCloseTo(3440);
 });
 test("full-body introduction speech connects at the saved head instead of the torso", () => {
   const head = {x:.4,y:.04,width:.2,height:.16};
   const layout = layoutSoloPresentation(1920,1080,1024,1536,true,0,440,head);
   const headY = layout.image.top + layout.image.height * (head.y + head.height / 2);
   expect(layout.beside).toBe(true);
+  expect(layout.image.left + layout.image.width / 2).toBeCloseTo(1920 / 2);
+  expect(layout.bubble.left - (layout.headFrame.left + layout.headFrame.width)).toBeCloseTo(14);
   expect(layout.bubble.top + layout.tailTop).toBeCloseTo(headY);
   expect(layout.bubble.top).toBeLessThan(layout.image.top + layout.image.height * .2);
 });
@@ -72,12 +88,14 @@ test("mobile portraits and their paged speech are centered above fullscreen cont
   expect(bubble.top + bubble.height).toBeLessThanOrEqual(704);
 });
 
-test("a lone wolf keeps substantial full-body art beside speech in a short narrow player", () => {
-  const {image,bubble,beside} = layoutSoloPresentation(360,207,1024,1536,true,0,440,undefined,true,true);
+test("a lone wolf keeps substantial full-body art beside head-anchored speech in a short narrow player", () => {
+  const {image,bubble,beside,headFrame} = layoutSoloPresentation(360,207,1024,1536,true,0,440,undefined,true,true);
   expect(beside).toBe(true);
   expect(image.height).toBeGreaterThan(150);
   expect(bubble.height).toBeGreaterThan(150);
-  expect(overlaps(image,bubble)).toBe(false);
+  expect(bubble.width).toBeGreaterThanOrEqual(160);
+  expect(overlaps(headFrame,bubble)).toBe(false);
+  expect(bubble.left - (headFrame.left + headFrame.width)).toBeCloseTo(14);
   for (const box of [image,bubble]) {
     expect(box.left).toBeGreaterThanOrEqual(0);
     expect(box.top).toBeGreaterThanOrEqual(0);
@@ -86,11 +104,12 @@ test("a lone wolf keeps substantial full-body art beside speech in a short narro
   }
 });
 
-test("narrow full-body layouts stand the player on the floor with the speech bubble above their head", () => {
+test("narrow full-body layouts stand the player centered on the floor with the speech bubble above their head", () => {
   for (const [width, height] of [[390, 700], [390, 844], [320, 455]]) {
     const layout = layoutSoloPresentation(width!, height!, 1024, 1536, true, 0, 440);
     expect(layout.beside).toBe(false);
     expect(layout.above).toBe(true);
+    expect(layout.image.left + layout.image.width / 2).toBeCloseTo(width! / 2);
     expect(layout.image.top + layout.image.height).toBeGreaterThanOrEqual(height! - 8);
     expect(layout.image.top + layout.image.height).toBeLessThanOrEqual(height!);
     expect(layout.bubble.top + layout.bubble.height).toBeLessThan(layout.image.top);
@@ -98,17 +117,21 @@ test("narrow full-body layouts stand the player on the floor with the speech bub
   }
 });
 
-test("top vote ledger keeps full-body players standing on the floor across wide and narrow aspect ratios", () => {
+test("top vote ledger keeps full-body players standing centered on the floor across wide and narrow aspect ratios", () => {
   for (const [width, height, topInset, expectedBeside] of [[1280, 720, 224, true], [1920, 1080, 224, true], [390, 700, 216, false], [320, 455, 150, false]] as const) {
     const layout = layoutSoloPresentation(width, height, 1024, 1536, true, 0, 440, undefined, true, false, topInset);
     expect(layout.beside).toBe(expectedBeside);
     expect(layout.above).toBe(!expectedBeside);
+    expect(layout.image.left + layout.image.width / 2).toBeCloseTo(width / 2);
     expect(layout.image.top).toBeGreaterThanOrEqual(topInset);
     expect(layout.bubble.top).toBeGreaterThanOrEqual(topInset);
     expect(layout.image.top + layout.image.height).toBeGreaterThanOrEqual(height - 8);
     expect(layout.image.top + layout.image.height).toBeLessThanOrEqual(height);
-    expect(overlaps(layout.image, layout.bubble)).toBe(false);
-    if (!expectedBeside) expect(layout.bubble.top + layout.bubble.height).toBeLessThan(layout.image.top);
+    expect(overlaps(layout.headFrame, layout.bubble)).toBe(false);
+    if (!expectedBeside) {
+      expect(overlaps(layout.image, layout.bubble)).toBe(false);
+      expect(layout.bubble.top + layout.bubble.height).toBeLessThan(layout.image.top);
+    }
   }
   const silent = layoutSoloPresentation(390, 700, 1024, 1536, true, 0, 440, undefined, false, false, 216);
   expect(silent.image.top).toBeGreaterThanOrEqual(216);

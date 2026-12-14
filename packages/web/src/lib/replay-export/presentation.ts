@@ -44,16 +44,19 @@ export function thinkingPicture(cue: ExportCue, actorId = cue.speech?.speakerId)
   const beat = picture.beat;
   const rosterActor = picture.roster.find(player => player.id === actorId);
   const actor = beat?.kind === "portrait" && beat.player.id === actorId ? beat.player
+    : beat?.kind === "diary-highlight" && beat.player.id === actorId ? beat.player
     : beat?.kind === "portrait-room" ? beat.participants.find(player => player.id === actorId) ?? rosterActor : rosterActor;
   if (!actor) throw new Error(`Thinking actor is absent from source roster: ${actorId}`);
   const backgroundUrl = beat ? influenceRoomBackground(beat,picture.ledger) : undefined;
   return {kind:"thinking",gameKind:"influence",actor:{...actor,persona:actor.persona ?? ""},sourceElapsedMs,backgroundUrl,ballotFraming:Boolean(picture.ledger),
+    ...(beat?.kind === "diary-highlight" && !beat.scene && {diaryFraming:true}),
     ...(beat?.kind === "safety-chain" && beat.cue.kind === "safety_bounce_pointer" && {
       chain:{kind:"safety-chain-thinking" as const,board:beat.cue.before.safetyBounce!,actorId,round:beat.cue.round,
         roster:beat.roster.map(player => ({id:player.id,name:player.name,persona:player.persona,personaKey:player.personaKey,
           avatarUrl:player.avatarUrl,status:player.status,shielded:player.shielded,fullBodyReferenceUrl:player.fullBodyReferenceUrl,headRectangle:player.headRectangle}))},
     }),
-    scene:beat?.kind === "scene" ? picture.rooms.find(scene => scene.id === beat.sceneId) ?? null : null,
+    scene:beat?.kind === "scene" ? picture.rooms.find(scene => scene.id === beat.sceneId) ?? null
+      : beat?.kind === "diary-highlight" ? beat.scene ?? null : null,
     ...(beat?.kind === "scene" && beat.roomLabel && {sceneRoomLabel:beat.roomLabel}),
     ...(beat?.kind === "portrait-room" && {room:{number:beat.roomNumber,label:beat.roomLabel,players:beat.participants,backgroundUrl,floorPerspective:true,paginateLargeCast:beat.paginateLargeCast}})};
 }
@@ -92,15 +95,42 @@ export function compilePresentation(input: {
     throw new Error("Selection must preserve source order");
   if (!ordered.length) return {momentIds:[],moments:[],cues:[],timeline:[],audio:{clips:[],durationMs:0}};
   const joinedResults: Record<string, string> = Object.create(null);
-  const playable = ordered.filter(({moment,sourceOrder}, index) => {
+  const reordered: typeof ordered = [];
+  const consumedSummary = new Set<number>();
+  for (let index = 0; index < ordered.length; index++) {
+    if (consumedSummary.has(index)) continue;
+    const current = ordered[index]!;
     const next = ordered[index + 1];
-    if (!next || next.sourceOrder !== sourceOrder + 1 || moment.segments.length !== 1 || next.moment.segments.length !== 1) return true;
-    const result = moment.segments[0]!.picture, summary = next.moment.segments[0]!.picture;
-    if (result.kind !== "influence" || summary.kind !== "influence" || summary.beat?.kind !== "house-result"
-      || !joinsHouseResult(result.cue, summary.cue)) return true;
-    joinedResults[moment.id] = next.moment.id;
-    return false;
-  });
+    const afterNext = ordered[index + 2];
+    const currentPic = current.moment.segments.length === 1 ? current.moment.segments[0]!.picture : null;
+    const nextPic = next && next.moment.segments.length === 1 ? next.moment.segments[0]!.picture : null;
+    const afterNextPic = afterNext && afterNext.moment.segments.length === 1 ? afterNext.moment.segments[0]!.picture : null;
+    // Direct adjacent result + joined House summary: emit only the combined narrated shot.
+    if (
+      next && next.sourceOrder === current.sourceOrder + 1
+      && currentPic?.kind === "influence" && nextPic?.kind === "influence" && nextPic.beat?.kind === "house-result"
+      && joinsHouseResult(currentPic.cue, nextPic.cue)
+    ) {
+      joinedResults[current.moment.id] = next.moment.id;
+      continue;
+    }
+    // choice_legible followed by rules_reveal followed by joined choice_legible House summary:
+    // place the combined Empowered selection shot before rules_reveal, never after instructions.
+    if (
+      next && afterNext
+      && next.sourceOrder === current.sourceOrder + 1 && afterNext.sourceOrder === current.sourceOrder + 2
+      && currentPic?.kind === "influence" && nextPic?.kind === "influence" && afterNextPic?.kind === "influence"
+      && nextPic.cue.kind === "format_selected" && nextPic.cue.stage === "rules_reveal"
+      && afterNextPic.beat?.kind === "house-result" && joinsHouseResult(currentPic.cue, afterNextPic.cue)
+    ) {
+      joinedResults[current.moment.id] = afterNext.moment.id;
+      reordered.push(afterNext);
+      consumedSummary.add(index + 2);
+      continue;
+    }
+    reordered.push(current);
+  }
+  const playable = reordered;
   const cues = playable.flatMap(({moment}) => {
     if (!moment.segments.length) throw new Error(`Moment has no presentation: ${moment.id}`);
     return moment.segments.map((cue,index): ExportCue => ({...cue,momentId:moment.id,

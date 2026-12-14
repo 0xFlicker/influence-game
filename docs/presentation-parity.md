@@ -5,11 +5,14 @@ applies to bug fixes and cosmetic changes as well as new beats. Until the paths
 are unified, every author and reviewer must check the adapters between them.
 An unverified surface is an outstanding requirement, not presumed coverage.
 
-Realtime composed-room casts use staggered floor rows with perspective scaling:
-rear figures are smaller and higher on the floor, with spacing receding toward
-the room center. The shared composition coordinates drive the viewer, Studio and
-fresh exports. Rebuild prepared bundles and re-encode existing movies to adopt
-this placement; accepted history and pinned character identities stay unchanged.
+Realtime composed-room casts use staggered overlapping floor rows on a true
+16:9 (`1600×900`) canvas with perspective scaling so contestants stay
+realistically sized relative to the room. Narrow/portrait viewports crop and
+pan on the active speaker (matching Visual Mode's camera framing) rather than
+shrinking or paging the full cast into tiny thumbnails. The shared composition
+coordinates drive the viewer, Studio and fresh exports. Rebuild prepared bundles
+and re-encode existing movies to adopt this placement; accepted history and
+pinned character identities stay unchanged.
 Speech and thinking boxes use a two-pixel, higher-contrast outline, including
 speech pointers and the thought-circle trail. Keep these treatments consistent
 in the shared scene, solo, portrait and reduced-cast renderers.
@@ -18,6 +21,21 @@ mounted React picture. Freeze that actor ID before selecting a cut so omitted
 neighbors do not change the first 450 ms or contribute their dialogue. Rebuild
 old bundles to acquire the canonical predecessor metadata; existing selection
 IDs and accepted source remain valid.
+Phase boundaries, Mingle room switches, and Introduction handoffs cross-dissolve
+over 450 ms on the shared sampled clock (`StageCrossDissolve`) across viewer,
+Studio, and video exports, while same-room dialogue, same-actor handoffs, Diary
+Room Q→A, ballot roll-calls, and Safety Chains remain continuous without
+ghosting the same player.
+Influence's Empowered Format Selection keeps the full-size Empowered player on
+one unified stage across offer (`format_menu`), head-anchored choice speech
+(`format-pick`, caret anchored directly to the speaker's head), and selection
+highlight (`format_selected` `choice_legible`, including its merged House
+summary ahead of `rules_reveal` walkthrough instructions). When handing off from
+`empowered_tally` for the same Empowered player, the single character smoothly
+glides into the left full-body slot while only the surrounding UI cross-dissolves.
+Rebuild prepared bundles from the same selection and re-encode existing movies
+to adopt the cross-dissolve transitions and unified Empowered selection staging;
+pinned production moment IDs and accepted source remain valid.
 
 ## Define the comparison
 
@@ -70,11 +88,14 @@ In theater and fullscreen, playback controls fade after three seconds of
 inactivity even when paused. Mouse movement, a first tap or keyboard focus
 brings them back; that first tap does not advance the picture. Controls remain
 visible while hovered or keyboard-focused. This player chrome is not encoded.
-Crowded Influence Mingle and huddle rooms keep the speaker in view while the
-other attendees appear in timed, shared-clock pages. Their speech and thinking
-holds allow time for every cast page; long room names and captions use measured
-pagination, and recorded voice retains its original audio duration. Werewolf uses its own room
-presentation and is not routed through this Influence-specific treatment.
+Crowded portrait-only Influence Mingle and huddle rooms keep the speaker in view
+while the other attendees appear in timed, shared-clock pages; composed full-body
+rooms render the whole cast on the 16:9 stage without cast-page holds. Recorded
+speech and thinking end when their audio ends in both composed and portrait-only
+rooms (multi-page captions and legacy portrait cast pages pace across the
+recording duration), while unrecorded portrait-only Mingle and huddle rooms retain
+time for every cast page. Werewolf uses its own room presentation and is not
+routed through this Influence-specific treatment.
 
 An Influence huddle thought opens on the alliance room before the thought text
 or recording starts. Studio retains that entrance in thought-only cuts, even
@@ -486,3 +507,176 @@ and freshly encoded H.264 clips.
 Existing selection JSONs and frozen sources can be reused directly: rebuild
 prepared bundles to capture the updated typography layout keys and top-ledger
 framing, then re-encode existing MP4s.
+
+## Influence Diary Room producer beat
+
+After each Influence Diary Room session, the House agent selects 0–2 standout
+exchanges (scaled by remaining players: `0` under 2 alive, `0..1` for 2–5 alive,
+`0..2` for 6+ alive) and emits them as viewer-only `diaryHighlight` beats in the
+canonical presentation order. Unselected raw `scope: "diary"` entries remain in
+the Inspector Diary tab (scoped to the selected player with chronological Q&A
+threading) and never enter live playback, Studio, or video exports.
+
+Both Standard and Visual modes share `DiaryRoomStage`:
+
+- **Standard mode:** the contestant stands full-body, horizontally centered on
+  the floor of the velvet-curtained Diary Room backdrop
+  (`/visual/influence/rooms-v1/diary.jpg`), at identical coordinates across
+  House Question, optional Thinking (`StandardDiaryThinkingStage` /
+  `diaryFraming: true`), and Contestant Answer. The contestant holds full
+  opacity through the end of the House Question and skips entrance fade-in on
+  the paired Answer so there is zero fade-out/fade-in flicker.
+- **Visual mode:** the contestant is rendered seated in the Diary Room chair
+  once per game and that ready `diary` scene is reused across all subsequent
+  diary highlights for that player, bound to both the House question and the
+  contestant answer.
+- **House question vs. player answer:** House questions render centered below
+  the contestant in a gold-bordered House bubble with the bundled House logo
+  (`/logo.png` / `staticFile("logo.png")`) and a 2px caret pointing offscreen
+  at the bottom edge (falling back above only if a visual-mode head anchor
+  leaves `< 110px` below), suppressing duplicate `HouseNarration` captions when
+  recorded House audio is attached. Contestant answers use the standard speech
+  bubble with a 2px caret attached directly to the contestant's head (beside
+  the head on landscape stages, above the head on narrow portrait stages), and
+  optional thinking close-ups zoom smoothly from the same centered Diary Room
+  backdrop/chair scene.
+- **Atomic Q→A ordering:** `applyDiaryHighlightPublicationToTranscriptRows`
+  assigns strictly consecutive non-interleaving timestamps per Diary Room
+  session so parallel interviews never split a House question from its own
+  contestant's Thinking and Answer across public viewer, Studio Source,
+  Studio Selected cut, or video exports.
+
+From `packages/web`, run:
+
+```sh
+DIARY_ROOM_PARITY=1 FORMAT_CONTEXT_STUDIO=1 \
+  bun run src/scripts/verify-presentation-parity.ts ../../.renders/diary-room-parity
+```
+
+The proof covers standard-mode Question, Answer, Thinking, recorded House Question
+(verifying single-caption audio parity), Q→A sequence continuity, and visual-mode
+chair Question, Answer, and Thinking across 1280×720, 640×360, and 390×700 in
+Viewer, Studio Source, Studio Selected cut, reverse-order sampling, and freshly
+encoded H.264 clips.
+
+Historical games without `diaryHighlight` rows remain byte-for-byte unchanged
+across viewer, Studio, and fresh exports. Completed games can also be backfilled
+by The House or surgically curated in Studio (**Diary Room** → `[ ] Live`
+checkboxes, **Ask The House to pick**, **Backfill & publish**, **Match Selected
+cut**, and **Publish canonical Rev N**) via the append-only
+`game_diary_highlight_publications` layer without mutating raw `transcripts`
+rows. Pinned Studio snapshots (`projectionVersion <= 10`) ignore later Diary
+Room publications; fresh/reloaded `projectionVersion: 11` Studio sources and the
+public replay viewer immediately adopt the latest published revision. Existing
+Studio bundles and MP4s do not auto-update and must be re-prepared and re-encoded
+to adopt updates to `DiaryRoomStage`, `diary.jpg`, or newly published Diary Room
+revisions.
+
+## Realistic-scale staggered composed rooms (Influence & Werewolf)
+
+Both Influence (Lobby, Mingle rooms, Alliance huddles) and Werewolf (Village Hall,
+Pack Lair) share `ComposedRoom` + `VisualSceneView` + `RoomBackdrop`:
+
+- **Realistic human scale in a true 16:9 room (zero parallax drift):**
+  `composeRoomCast` keeps the virtual room at true 16:9 (`1600×900`, locked 1:1
+  to the room backdrop) while sizing every participant realistically (~48–59% of
+  stage height) firmly on the room floor. Casts of 5–12 arrange into two
+  staggered, naturally overlapping rows (back row peeking cleanly between
+  front-row shoulders, painted back-to-front so every face remains unobstructed).
+- **Unified 1:1 horizontal camera panning on narrow viewports:** On portrait and
+  narrow screens (`width / available < 16 / 9`), `VisualSceneView` pans the
+  unified 16:9 room backdrop and cast together (`panOverscan = 1`, identical to
+  Visual Mode) to center the active speaker on the shared `elapsedMs` clock
+  (`450ms` cubic ease).
+- **Full-bleed fullscreen / theater backdrop (no black bar):** `ComposedRoom`
+  renders `RoomBackdrop` across 100% of the stage height with zero
+  `paddingBottom` clipping. `controlsInset` (measured from the actual replay
+  controls bar in fullscreen/theater mode) constrains only the cast floor and
+  speech bubble so transport controls never overlap characters or speech while
+  the room art stays edge-to-edge.
+- **Head-attached speech bubbles across all viewports:** Speech bubbles sit cleanly
+  above the active speaker's head (clear of top room/format labels) with a bottom
+  caret pointing to their head, and automatically shift beside the speaker's head
+  with a horizontal caret on ultra-short viewports (`844×390`, `640×360`, `360×240`)
+  without zooming the room out.
+
+From `packages/web`, run:
+
+```sh
+COMPOSED_ROOM_PARITY=1 FORMAT_CONTEXT_STUDIO=1 \
+  FORMAT_CONTEXT_CASE="composed-eight,composed-camera-sequence,composed-eight-thought,composed-large,composed-lobby-short,composed-werewolf-omniscient,composed-hunter-held-omniscient,composed-pack-thought" \
+  PARITY_GEOMETRIES="1280x720,844x390,640x360,390x700,360x240" \
+  bun run src/scripts/verify-presentation-parity.ts ../../.renders/panoramic-room-parity
+```
+
+Existing prepared Studio bundles and MP4s do not auto-update and must be
+re-prepared and re-encoded to adopt the staggered realistic-scale room framing
+and full-bleed backdrop.
+
+## Floor-grounded full-body result, role, and reveal scenes
+
+Full-body character stages across Influence and Werewolf stand characters directly
+on the room floor instead of pushing their feet above bottom captions or
+duplicated backdrops:
+
+- **`HouseResultLayout` (`grounded` mode):** On stacked viewports, grounded
+  full-body scenes place `HouseMessage` in the upper ceiling/arch track so the
+  character stage spans down to the foreground floor (`paddingBottom: controlsInset`
+  with full-bleed `RoomBackdrop` behind). Wide short viewports (`layout === "wide"`)
+  place the grounded full-body scene full-height on the left beside `HouseMessage`.
+- **Influence scenes:** Empower results/ties (`FormatEmpowerVoteStage`), Format
+  Menu offers (`FormatMenuStage`, including stacked mobile portrait full-body),
+  Two Names reveals/nominees/results (`TwoNamesStage`, `TwoNamesResultStage`),
+  Nominee Selection (`NomineeSelection`), and portrait `WinnerScene` place titles,
+  role/vote labels, and format cards above the character art so full-body boots
+  touch the floor (`object-bottom`).
+- **Werewolf scenes:** Village eliminations (`WerewolfVoteOutcome`), dawn night
+  eliminations (`WerewolfNightOutcome`), Doctor/Seer/Hunter role actions
+  (`WerewolfRoleStage`), and fallback Pack Hunt views (`WerewolfHuntStage`) share
+  the unified `WerewolfHouseLayout` backdrop without duplicating inner room plates
+  and place headings/captions above the floor-grounded full-body cutouts.
+
+Existing prepared Studio bundles and MP4s do not auto-update and must be
+re-prepared and re-encoded to adopt the floor-grounded framing.
+
+## Centered solo introductions, clean cross-dissolves, and layered thinking zoom
+
+Solo full-body stages (`SoloPresentation` for Influence and Werewolf Introductions,
+ballots, decisions, farewells, and retrospectives) and all thinking camera zooms
+share one parity contract across live/replay viewer, Studio Source, Studio
+Selected cut, and Remotion video export:
+
+- **Centered speaker with head-anchored speech caret (`layoutSoloPresentation`):**
+  Full-body solo speakers stand horizontally centered on the room floor rather
+  than being pushed off-center beside the transparent PNG bounding box. On
+  landscape stages (`width >= 540` with `>= 220px` right of the head), the
+  speech bubble attaches directly beside the speaker's measured head rectangle
+  (`headRight + 14px`, vertically centered on the face) so the caret connects
+  tightly to the head without obscuring the face. Narrow/portrait stages place
+  the bubble cleanly above the centered speaker's head with a downward caret.
+  `FormatMenuStage` explicitly opts into `"side-by-side"` mode to retain its
+  left-standing Empowered player + right format cards layout.
+- **Clean cross-dissolves without speech resurrection (`StageCrossDissolve`):**
+  `StageCrossDissolve` keeps a stable wrapper around the incoming stage so React
+  never unmounts or remounts active stages when a dissolve completes at `450ms`.
+  Outgoing dissolve layers (`outgoingDissolve`) keep the settled room and
+  character visible while explicitly suppressing already-faded speech bubbles
+  across Influence (`SoloPresentation`, `VotePresentation`, `FormatMenuStage`,
+  `DiaryRoomStage`, `PortraitRoom`, `VisualSceneView`) and Werewolf
+  (`WerewolfHouseLayout` / `WerewolfContentFrame`).
+- **Layered 3D parallax thinking zoom with zero letterboxing (`thinkingFocus`):**
+  Composed and solo stages (`SoloPresentation`, `DiaryRoomStage`,
+  `FormatMenuStage`, `PortraitRoom`, `SafetyChain`, and composed
+  `VisualSceneView`) separate the room backdrop (`[data-thinking-camera]`,
+  `focus.backgroundStyle`) from the foreground character plane
+  (`[data-thinking-foreground]`, `focus.relativeForegroundStyle`). During
+  thinking focus, the distant room backdrop zooms gently with all four edges
+  strictly pinned (`x <= 0`, `y <= 0`, `x + w*scale >= w`, `y + h*scale >= h` —
+  zero top or side letterboxing), while the foreground character translates down
+  and scales closer into the spotlight for natural 3D depth separation. Single-layer
+  baked Visual Mode scenes (`layered = false`) apply the same four-edge clamp so
+  baked rooms never letterbox either.
+
+Existing prepared Studio bundles and MP4s do not auto-update and must be
+re-prepared and re-encoded to adopt centered solo framing, clean dissolves, and
+layered thinking zoom.

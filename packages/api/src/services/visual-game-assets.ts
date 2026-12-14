@@ -92,7 +92,8 @@ export async function prepareVisualGameAssets(db: DrizzleDB, gameId: string, ass
   }
   if (!assets) throw new Error("Visual profiles were not frozen");
   
-  if (assets.status === "ready") return assets;
+  const allRoomsReady = Object.keys(VISUAL_ROOMS).every((id) => Boolean(assets!.backgrounds[id as keyof typeof VISUAL_ROOMS]));
+  if (assets.status === "ready" && allRoomsReady) return assets;
   const { imageModel: gameImageModel, fallback: gameFallback } = await readGameVisualImageConfig(db, gameId);
   const existingOperationModels = new Map<string, VisualImageModelId>();
   const existingOperations = await loadPayloads(
@@ -157,8 +158,11 @@ export async function prepareVisualGameAssets(db: DrizzleDB, gameId: string, ass
       const [saved] = await loadPayloads(db.select().from(schema.visualRoomLibrary).where(and(eq(schema.visualRoomLibrary.roomId, room.id), eq(schema.visualRoomLibrary.version, room.version))));
       const roomOpKey = `background:${room.id}:v${room.version}`;
       const roomConfig = operationConfig(roomOpKey);
+      const roomPrompt = room.id === "diary"
+        ? `${VISUAL_HOUSE_STYLE}. Empty setting: ${room.name}. ${room.direction}. Close, personal, quiet eye-level confessional camera view with zero people and no text. Center one inviting empty high-backed confessional armchair facing the camera with deep purple velvet curtains framing the left and right sides and generous headroom above the chair. No microphones, cameras, or clutter.`
+        : `${VISUAL_HOUSE_STYLE}. Empty setting: ${room.name}. ${room.direction}. Wide room view, no people, no text. Preserve uncluttered conversational furniture sections with generous headroom: ${JSON.stringify(room.sections)}. This is a lived-in social strategy game house, not a clinical studio.`;
       const image = saved?.image ?? (await renderVisualAssetBestEffort(db, { gameId, operationKey: roomOpKey, beforeDispatch: assertBoundary, fallback: roomConfig.fallback,
-        request: { operation: "create", background: "opaque", width: 1536, height: 864, references: [], imageModel: roomConfig.imageModel, prompt: `${VISUAL_HOUSE_STYLE}. Empty setting: ${room.name}. ${room.direction}. Wide room view, no people, no text. Preserve uncluttered conversational furniture sections with generous headroom: ${JSON.stringify(room.sections)}. This is a lived-in social strategy game house, not a clinical studio.` } }))?.image;
+        request: { operation: "create", background: "opaque", width: 1536, height: 864, references: [], imageModel: roomConfig.imageModel, prompt: roomPrompt } }))?.image;
       if (!image) continue;
       await assertBoundary();
       await write(async (tx) => tx.insert(schema.visualRoomLibrary).values(await storeFields({ roomId: room.id, version: room.version, image: Buffer.from(image) }, {"image":"image"})).onConflictDoNothing());

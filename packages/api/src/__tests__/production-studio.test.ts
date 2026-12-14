@@ -713,3 +713,83 @@ test("historical pre-V2 Influence games with version:2 playerContinuityCapsules 
   const pausedBody = await pausedSource.json() as Awaited<ReturnType<typeof readInfluenceProductionSource>>;
   expect(pausedBody.snapshot.throughTurnSequence).toBe(0);
 });
+
+test("POST /source paginates Influence and Werewolf snapshots in the request body with GET parity and strict validation", async () => {
+  const fixture = await seedProductionStudioFixture(db);
+
+  // Influence: initial POST page + pinned second page with snapshot in body.
+  const firstInfluenceRes = await request(
+    `${root(fixture.influence.id)}/source`,
+    { audience: "public", thinking: true, afterSequence: 0, offset: 0, catalogOffset: 0, thoughtOffset: 0, visualOffset: 0, limit: 2 },
+    fixture.producer.token,
+  );
+  expect(firstInfluenceRes.status).toBe(200);
+  const firstInfluence = await firstInfluenceRes.json() as Awaited<ReturnType<typeof readInfluenceProductionSource>> & { annotations: unknown[] };
+
+  const getInfluenceRes = await request(
+    `${root(fixture.influence.id)}/source?audience=public&thinking=on&afterSequence=0&offset=0&catalogOffset=0&thoughtOffset=0&visualOffset=0&limit=2&snapshot=${encodeURIComponent(JSON.stringify(firstInfluence.snapshot))}`,
+    undefined,
+    fixture.producer.token,
+  );
+  expect(getInfluenceRes.status).toBe(200);
+  expect(await getInfluenceRes.json()).toEqual(firstInfluence);
+
+  const secondInfluenceRes = await request(
+    `${root(fixture.influence.id)}/source`,
+    {
+      audience: "public",
+      thinking: true,
+      snapshot: firstInfluence.snapshot,
+      afterSequence: firstInfluence.nextSequence ?? firstInfluence.snapshot.throughEventSequence,
+      offset: firstInfluence.nextMessageOffset ?? firstInfluence.totalMessages,
+      catalogOffset: firstInfluence.nextCatalogOffset ?? firstInfluence.totalMoments,
+      thoughtOffset: firstInfluence.nextThoughtOffset ?? firstInfluence.totalThoughts,
+      visualOffset: firstInfluence.nextVisualOffset ?? firstInfluence.totalScenes,
+      limit: 256,
+    },
+    fixture.producer.token,
+  );
+  expect(secondInfluenceRes.status).toBe(200);
+  const secondInfluence = await secondInfluenceRes.json() as Awaited<ReturnType<typeof readInfluenceProductionSource>>;
+  expect(secondInfluence.snapshot).toEqual(firstInfluence.snapshot);
+
+  // Werewolf: mystery + omniscient POST paging and forbidden mystery+thinking.
+  const firstWolfRes = await request(
+    `${root(fixture.werewolf.id)}/source`,
+    { audience: "omniscient", thinking: true, fromCursor: 1, limit: 2 },
+    fixture.producer.token,
+  );
+  expect(firstWolfRes.status).toBe(200);
+  const firstWolf = await firstWolfRes.json() as Awaited<ReturnType<typeof readWerewolfProductionSource>>;
+  expect(firstWolf.nextCursor).not.toBeNull();
+
+  const secondWolfRes = await request(
+    `${root(fixture.werewolf.id)}/source`,
+    { audience: "omniscient", thinking: true, snapshot: firstWolf.snapshot, fromCursor: firstWolf.nextCursor!, limit: 64 },
+    fixture.producer.token,
+  );
+  expect(secondWolfRes.status).toBe(200);
+  const secondWolf = await secondWolfRes.json() as Awaited<ReturnType<typeof readWerewolfProductionSource>>;
+  expect(secondWolf.snapshot).toEqual(firstWolf.snapshot);
+
+  expect((await request(
+    `${root(fixture.werewolf.id)}/source`,
+    { audience: "mystery", thinking: true, fromCursor: 1, limit: 64 },
+    fixture.producer.token,
+  )).status).toBe(403);
+
+  // Validation errors on POST /source.
+  expect((await app.request(`${root(fixture.influence.id)}/source`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${fixture.producer.token}`, "Content-Type": "application/json" },
+    body: "{not-json",
+  })).status).toBe(400);
+  expect((await request(`${root(fixture.influence.id)}/source`, { audience: "public", thinking: "on" }, fixture.producer.token)).status).toBe(400);
+  expect((await request(`${root(fixture.influence.id)}/source`, { audience: "public", thinking: true, extra: 1 }, fixture.producer.token)).status).toBe(400);
+  expect((await request(`${root(fixture.influence.id)}/source`, { audience: "public", thinking: true, limit: -1 }, fixture.producer.token)).status).toBe(400);
+  expect((await request(`${root(fixture.influence.id)}/source`, { audience: "public", thinking: true, offset: "0" }, fixture.producer.token)).status).toBe(400);
+  expect((await request(`${root(fixture.influence.id)}/source`, { audience: "public", thinking: true, refreshPublished: "true" }, fixture.producer.token)).status).toBe(400);
+  expect((await request(`${root(fixture.influence.id)}/source`, { audience: "mystery", thinking: false }, fixture.producer.token)).status).toBe(400);
+  expect((await request(`${root(fixture.werewolf.id)}/source`, { audience: "public", thinking: false }, fixture.producer.token)).status).toBe(400);
+  expect((await request(`${root(fixture.influence.id)}/source`, { audience: "public", thinking: true }, fixture.legacyVisual.token)).status).toBe(403);
+});

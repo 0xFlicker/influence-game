@@ -83,3 +83,11 @@ Original: `exec-cd9712ce-a7ef-4a48-80b6-74a16feb6d26.png`
 Prompt:
 
 Create one landscape 16:9 cinematic architectural game background, 1920x1080 or larger. Reference images are mood references only: classical dark stone, restrained gold detailing and imperial purple. Beautiful realistic materials, not modern furniture. Human eye-level wide camera, gentle perspective, back wall meets floor around 45% of image height. Large uninterrupted flat stone floor throughout bottom half and sides for an overlaid ring of character portraits. Architecture framing upper half, no people, no characters, no text, no watermark, no chairs, no sofas, no tables, no furniture on the floor. Readable moderately lit details despite dark palette, restrained highlights, no foreground obstructions. A severe indoor classical stone tribunal. Semicircle of tall charcoal stone columns, wide low monolithic stone mass across rear wall suggesting a judge's bench frozen in stone, no actual furniture. One shaft of warm light illuminates center of empty stone floor. Sparse gold lines, muted purple shadows. Clean classical proportion, dignified and ominous. Large unobstructed floor.
+
+## diary
+
+Asset: `diary.jpg`
+
+Prompt:
+
+16:9 landscape cinematic architectural game background for the Producer's Diary Room in the House of Influence. Small, intimate, low-ceilinged private confessional booth with warm dark walnut paneling, muted plum-charcoal plaster recesses with delicate brass trim, lush deep imperial-purple velvet curtains gathered with gold cord tiebacks on the left and right sides, and a single warm glowing brass wall sconce casting a gentle golden pool of light onto a completely empty dark polished hardwood floor for full-body standing character compositing. No people, no chairs, no furniture, no text or watermarks.

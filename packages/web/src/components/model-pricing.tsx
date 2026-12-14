@@ -8,10 +8,14 @@ function rate(value: number): string {
 }
 
 /** Shared presentation only: retain full precision in catalog rates and accounting. */
+export function modelRateLabel(rateCard: ModelRateCard) {
+  return `${rate(rateCard.rates.inputPer1M)} input / ${rate(rateCard.rates.outputPer1M)} output per 1M tokens`;
+}
+
 export function ModelPricing({ rateCard }: { rateCard: ModelRateCard | null | undefined }) {
   return <span className="mt-2 block text-sm leading-6 text-white/70">
     {rateCard
-      ? `Estimated provider cost: ${rate(rateCard.rates.inputPer1M)} input / ${rate(rateCard.rates.outputPer1M)} output per 1M tokens (USD)`
+      ? `Estimated provider cost: ${modelRateLabel(rateCard)} (USD)`
       : "Pricing unavailable"}
   </span>;
 }

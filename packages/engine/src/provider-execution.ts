@@ -103,7 +103,12 @@ export function providerActionCoordinate(coordinate: ProviderLogicalCallCoordina
 export interface ProviderContextAttempt {
   catalogId: string; sourceHash: string; revision: number; outcome: string | null;
 }
-export interface ProviderContextIdentity { sourceHash: string; revision: number; maxAttempts: number; }
+export interface ProviderContextIdentity {
+  sourceHash: string;
+  revision: number;
+  maxAttempts: number;
+  maxLengthRepairAttempts?: number;
+}
 
 export interface ProviderLogicalCallCoordinate {
   gameId?: UUID;
@@ -610,6 +615,8 @@ export interface ExecuteProviderCallOptions<TResponse, TValue> {
     | ProviderPreparedRequest
     | ((attemptOrdinal: number) => ProviderPreparedRequest);
   maxAttempts: number;
+  /** Extra bounded turns granted when an attempt fails solely due to field length overage. Defaults to 1. */
+  maxLengthRepairAttempts?: number;
   cancellationSignal?: AbortSignal;
   dispatch(context: {
     attemptOrdinal: number;
@@ -1020,8 +1027,11 @@ export class ProviderLogicalCallExecution {
     const validation = decoded.status === "usable" && options.validateSemantic ? await options.validateSemantic(decoded.value) : decoded;
     if (!Number.isSafeInteger(pending.capture.remainingAttempts) || pending.capture.remainingAttempts < 0
       || pending.capture.remainingAttempts >= options.maxAttempts) throw new Error("Captured provider retry policy conflicts with its sealed invocation");
-    const willRetry = validation.status !== "usable" && (validation.retryable ?? defaultRetryable(validation.kind))
-      && pending.capture.remainingAttempts > 0;
+    const maxLengthRepairAttempts = Math.max(0, Math.floor(options.maxLengthRepairAttempts ?? 1));
+    const retryableFailure = validation.status !== "usable" && (validation.retryable ?? defaultRetryable(validation.kind));
+    const lengthRepairRetry = retryableFailure && validation.feedback !== undefined
+      && pending.capture.remainingAttempts === 0 && maxLengthRepairAttempts > 0;
+    const willRetry = retryableFailure && (pending.capture.remainingAttempts > 0 || lengthRepairRetry);
     const record: ProviderAttemptRecord = {
       ...pending.capture.record,
       validationClaim: { id: pending.claimId, ownerEpoch: pending.ownerEpoch, candidateHash },
@@ -1032,6 +1042,7 @@ export class ProviderLogicalCallExecution {
       disposition: validation.status === "usable" ? "accepted" : willRetry ? "retry_scheduled" : "exhausted",
       ...(validation.status === "usable" && { acceptedValue: boundedAcceptedValue(validation.value) }),
       ...(validation.status === "usable" && decoded.status === "usable" && decoded.audioDelivery && { audioDelivery: decoded.audioDelivery }),
+      ...(validation.status !== "usable" && validation.feedback && { lengthFeedback: validation.feedback }),
     };
     const receipt = await this.hooks.onTerminal?.(record);
     if (validation.status !== "usable") {
@@ -1039,7 +1050,11 @@ export class ProviderLogicalCallExecution {
       await options.onRetry?.(record);
       options.cancellationSignal?.throwIfAborted();
       await beforeDispatch?.();
-      return this.executeWithoutAcceptedReplay({ ...options, maxAttempts: pending.capture.remainingAttempts });
+      return this.executeWithoutAcceptedReplay({
+        ...options,
+        maxAttempts: lengthRepairRetry ? 1 : pending.capture.remainingAttempts,
+        maxLengthRepairAttempts: validation.feedback ? Math.max(0, maxLengthRepairAttempts - 1) : maxLengthRepairAttempts,
+      });
     }
     this.acceptedResult = { ...(receipt?.acceptedAttemptId && { attemptId: receipt.acceptedAttemptId }),
       attemptOrdinal: record.attemptOrdinal, catalogId: record.preparedRequest.catalogId, value: validation.value };
@@ -1073,6 +1088,8 @@ export class ProviderLogicalCallExecution {
     options: ExecuteProviderCallOptions<TResponse, TValue>,
   ): Promise<TValue> {
     const maxAttempts = Math.max(1, Math.floor(options.maxAttempts));
+    const maxLengthRepairAttempts = Math.max(0, Math.floor(options.maxLengthRepairAttempts ?? 1));
+    let lengthRepairRetries = 0;
     let lastError: ProviderAttemptError | null = null;
     let forceStandard = false;
 
@@ -1354,8 +1371,16 @@ export class ProviderLogicalCallExecution {
       const flexFailover = isFlexCapacityFailure(capturedRecord);
       const contextRetry = capturedRecord.outcome.kind === "context_overflow"
         && options.adaptContext === true && (capturedRecord.context?.revision ?? 0) < 3;
+      const isLengthFailure =
+        capturedRecord.outcome.kind !== "usable" &&
+        capturedRecord.outcome.retryable &&
+        !capturedRecord.outcome.retryAfterMs &&
+        capturedRecord.outcome.feedback !== undefined;
+      const lengthRepairRetry = isLengthFailure
+        && localAttempt >= maxAttempts
+        && lengthRepairRetries < maxLengthRepairAttempts;
       const willRetry = continuationAdmissionError === undefined && (
-        flexFailover || contextRetry ||
+        flexFailover || contextRetry || lengthRepairRetry ||
         capturedRecord.outcome.kind !== "usable" &&
         capturedRecord.outcome.retryable &&
         !capturedRecord.outcome.retryAfterMs &&
@@ -1429,6 +1454,12 @@ export class ProviderLogicalCallExecution {
       }
       if (flexFailover) { forceStandard = true; localAttempt--; continue; }
       if (contextRetry) { localAttempt = 0; continue; }
+      if (isLengthFailure) lengthRepairRetries += 1;
+      if (lengthRepairRetry) {
+        localAttempt--;
+        await options.onRetry?.(record);
+        continue;
+      }
       await options.onRetry?.(record);
       await this.wait(localAttempt * 1_000, options.cancellationSignal);
     }

@@ -318,7 +318,7 @@ export function extractSeatMemoryRecord(
   roster: readonly SeatMemoryRosterPlayer[],
   embedding: readonly number[] | null = null,
 ): SeatMemoryRecord | null {
-  if (entry.dialogueKind === "house_summary") return null;
+  if (entry.dialogueKind === "house_summary" || entry.dialogueContext?.diaryHighlight) return null;
   if (entry.scope !== "public" && entry.scope !== "mingle" && entry.scope !== "huddle") {
     return null;
   }

@@ -1533,6 +1533,8 @@ export interface TranscriptDialogueContextV1 {
   allianceName?: string;
   /** Saved viewer-only copy authored after the conversations and played before this anchor. */
   allianceIntroduction?: import("./alliance-introduction-presentation").AllianceIntroduction;
+  /** Viewer-only House-curated Diary Room producer Q&A highlight; never contestant knowledge. */
+  diaryHighlight?: import("./diary-highlight-presentation").DiaryHighlightPresentation;
   scheduleId?: string;
   sessionId?: string;
   window?: string;

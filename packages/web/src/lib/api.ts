@@ -477,7 +477,8 @@ async function unmeasuredApiFetch<T>(
   const canRetryDatabaseWake =
     method === "GET"
     || method === "HEAD"
-    || (method === "PATCH" && path === "/api/profile");
+    || (method === "PATCH" && path === "/api/profile")
+    || (method === "POST" && /^\/api\/admin\/production\/games\/[^/]+\/source$/.test(path));
 
   let res!: Response;
   let retriedAfterRefresh = false;
@@ -1045,6 +1046,7 @@ export interface AdminHouseCutsSummary {
 export interface AdminGameSummary extends GameSummary {
   hidden: boolean;
   hiddenAt?: string;
+  providerSuspended?: boolean;
   cost?: AdminGameCostSummary | null;
   completionSettlement: GameCompletionSettlementSummary;
   houseCuts?: AdminHouseCutsSummary;
@@ -3496,6 +3498,7 @@ export interface WsRoomMetadata {
 export interface TranscriptEntry {
   formalSpeech?: import("@influence/engine").FormalSpeechPresentation;
   allianceIntroduction?: import("@influence/engine/alliance-introductions").AllianceIntroduction;
+  diaryHighlight?: import("@influence/engine/diary-highlights").DiaryHighlightPresentation;
   allianceSession?: import("@influence/engine/alliance-introductions").AllianceSessionPresentation;
   houseResult?: import("@influence/engine").TranscriptDialogueContext["houseResult"];
   retrospectiveSource?: { eventSequence: number; ordinal: number };
@@ -3576,6 +3579,7 @@ export interface GameDetail {
 export interface WsTranscriptEntry {
   formalSpeech?: import("@influence/engine").FormalSpeechPresentation;
   allianceIntroduction?: import("@influence/engine/alliance-introductions").AllianceIntroduction;
+  diaryHighlight?: import("@influence/engine/diary-highlights").DiaryHighlightPresentation;
   allianceSession?: import("@influence/engine/alliance-introductions").AllianceSessionPresentation;
   houseResult?: import("@influence/engine").TranscriptDialogueContext["houseResult"];
   dialogueKind?: import("@influence/engine").TranscriptDialogueKind | null;

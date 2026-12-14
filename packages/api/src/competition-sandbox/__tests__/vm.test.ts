@@ -31,6 +31,26 @@ test("guest time, heap and pending work are bounded and exceptions stay in the V
     await expect(evaluatePlugin("", script, null, 20)).rejects.toThrow(SandboxPackageError);
   }
   await expect(evaluatePlugin("", "throw Error('hidden guest text')")).rejects.not.toThrow("hidden guest text");
+  const guestFailure = await evaluatePlugin("", "throw Error('hidden guest text')").catch(error => error);
+  expect(guestFailure).toBeInstanceOf(SandboxPackageError);
+  expect((guestFailure as SandboxPackageError).privateDiagnostics).toMatchObject({
+    kind: "promise_rejected",
+    phase: "promise_state",
+    guestError: expect.stringContaining("hidden guest text"),
+  });
+  const topLevelTimeout = await evaluatePlugin("function spinTop() { while (true) {} } spinTop();", "return 1", null, 20).catch(error => error);
+  expect(topLevelTimeout).toBeInstanceOf(SandboxPackageError);
+  expect((topLevelTimeout as SandboxPackageError).message).toBe("Competition exceeded the execution time limit");
+  expect((topLevelTimeout as SandboxPackageError).privateDiagnostics).toMatchObject({
+    kind: "timeout",
+    phase: "eval_code",
+    timeoutMs: 20,
+    guestError: expect.stringContaining("spinTop"),
+  });
+  const getterStart = performance.now();
+  const hostileGetter = await evaluatePlugin("", "throw { get message() { while (true) {} } }", null, 50).catch(error => error);
+  expect(hostileGetter).toBeInstanceOf(SandboxPackageError);
+  expect(performance.now() - getterStart).toBeLessThan(1_000);
   expect(await evaluatePlugin("", "return 'next'")).toBe('"next"');
 });
 
@@ -93,6 +113,13 @@ test("build and execute SDK 3 modules without a daemon, validating contracts and
     await expect(run(1)).rejects.toThrow("Invalid runtime request");
     await expect(run("invalid")).rejects.toMatchObject({ code: "invalid_action", message: "Action is not legal in this decision" });
     await expect(run("broken")).rejects.toThrow(SandboxPackageError);
+    const broken = await run("broken").catch(error => error);
+    expect(broken).toBeInstanceOf(SandboxPackageError);
+    expect((broken as SandboxPackageError).privateDiagnostics).toMatchObject({
+      operation: "initialize",
+      role: "rules",
+      contractError: expect.any(String),
+    });
     await writeFile(join(directory, manifest.entries.rules), "changed");
     await expect(run(input)).rejects.toThrow("integrity failure");
   } finally {

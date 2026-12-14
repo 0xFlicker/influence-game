@@ -46,7 +46,7 @@ test("cached Producer capabilities cannot retain editorial or Werewolf recovery 
   let metadataReads = 0;
   globalThis.fetch = Object.assign(async (input: string | URL | Request) => {
     const url = String(input), id = url.includes("/wolf") ? "wolf" : "influence";
-    if (url.includes("/source?")) return new Promise<Response>(() => {});
+    if (url.endsWith("/source") || url.includes("/source?")) return new Promise<Response>(() => {});
     if (url.includes("/recovery?")) return Response.json({ gameId: id, status: "suspended", recovery: null, formJob: null, unresolvedForm: false, attempts: [], nextOffset: null });
     if (url === "/api/admin/games/influence/visual") return Response.json({ gameId: id, gameStatus: "completed", policy: "best_effort", assets: null, pause: null,
       scenes: [], media: { versions: [], jobs: [], publications: [], requests: [] }, metrics: [], events: [], contextFailures: [],

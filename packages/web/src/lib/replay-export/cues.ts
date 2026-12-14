@@ -63,6 +63,8 @@ export type ExportPicture =
       backgroundUrl?: string;
       /** Reserve the response's ledger geometry without including its votes. */
       ballotFraming?: boolean;
+      /** Match the centered Standard-mode Diary Room character geometry during Thinking. */
+      diaryFraming?: boolean;
       chain?: import("../../app/games/[slug]/components/safety-chain").SafetyChainThinkingBeat;
       room?: {number: number | null; label?: string; backgroundUrl?: string; floorPerspective?: boolean; paginateLargeCast?: true; players: Extract<VisualPresentationBeat, {kind:"portrait-room"}>["participants"]};
     }
@@ -282,7 +284,9 @@ export function buildExportCues(source: ReplaySource, options: {werewolfCatalogV
         }),
         ...(message?.scope === "huddle" && message.allianceSession && {huddleSessionId:message.allianceSession.sessionId}),
       },
-      label: `Round ${cue.round} · ${message?.allianceIntroduction?.allianceName ?? message?.allianceSession?.allianceName ?? (cue.phase === "FORMAT_MINGLE" ? "Mingle" : cue.phase)}`,
+      label: message?.diaryHighlight
+        ? `Round ${cue.round} · Diary Room · ${game.players.find(player => player.id === message.diaryHighlight!.playerId)?.name ?? "Player"} (${message.diaryHighlight.role === "question" ? "Question" : "Answer"})`
+        : `Round ${cue.round} · ${message?.allianceIntroduction?.allianceName ?? message?.allianceSession?.allianceName ?? (cue.phase === "FORMAT_MINGLE" ? "Mingle" : cue.phase)}`,
       speech:
         message?.dialogueKind === "house_summary"
           ? {

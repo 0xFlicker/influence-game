@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, cleanup, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, cleanup, waitFor, within } from "@testing-library/react";
 import { Window } from "happy-dom";
 import { AdminSessionProvider } from "../app/admin/admin-session";
 import { PuzzlerAdmin } from "../components/games/puzzler/puzzler-admin";
@@ -9,23 +9,31 @@ import { InfluenceAuthContext, type InfluenceAuthState } from "../hooks/use-auth
 import { importPuzzlerPackage, type PuzzlerVersion } from "../lib/puzzler-api";
 
 const originalFetch = globalThis.fetch;
-const globals = ["window", "document", "navigator", "localStorage", "Element", "HTMLElement", "Node", "Event", "CustomEvent"] as const;
+const globals = ["window", "document", "navigator", "localStorage", "Element", "HTMLElement", "Node", "Event", "CustomEvent",
+  "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "ResizeObserver"] as const;
 const saved = new Map(globals.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
 const api = "/api/admin/puzzler";
 const versionPath = api + "/versions/night";
 const agents = Array.from({length: 12}, (_, i) => ({ id: "agent-" + i, name: "Agent " + i }));
-const model = { providerProfileId: "openai", catalogId: "fixture-model", displayName: "Model fixture", configured: true, metadata: { rateCard: {} } };
+const model = { providerProfileId: "openai", catalogId: "fixture-model", displayName: "Model fixture", configured: true,
+  metadata: { rateCard: { rates: { inputPer1M: 1, outputPer1M: 2 } } } };
+const preferred = { ...model, catalogId: "preferred", displayName: "Preferred model" };
 let dom: Window, client: QueryClient, version: PuzzlerVersion;
 beforeEach(() => {
   dom = new Window({url: "http://localhost:3001/admin/puzzler"});
-  for (const key of globals) Object.defineProperty(globalThis, key, { configurable: true, value: dom[key] });
+  const bindings = {
+    getComputedStyle: dom.getComputedStyle.bind(dom), requestAnimationFrame: dom.requestAnimationFrame.bind(dom),
+    cancelAnimationFrame: dom.cancelAnimationFrame.bind(dom),
+  };
+  for (const key of globals) Object.defineProperty(globalThis, key, { configurable: true, value: Reflect.get(bindings, key) ?? dom[key] });
   setApiBase("");
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   version = { competitionId: "night-ferry", digest: "night", title: "Night Ferry", version: 1, status: "candidate",
     checked: false, checkedOutcome: null, playerCount: 3, criteriaId: "score", tiePolicyId: "ties" };
 });
-afterEach(() => {
-  cleanup(); client.clear(); dom.close(); globalThis.fetch = originalFetch;
+afterEach(async () => {
+  await act(async () => cleanup());
+  client.clear(); dom.close(); globalThis.fetch = originalFetch;
   for (const key of globals) {
     const descriptor = saved.get(key);
     if (descriptor) Object.defineProperty(globalThis, key, descriptor);
@@ -41,7 +49,7 @@ function mount(handler: (path: string, method: string, body: unknown) => unknown
     if (value instanceof Response) return value;
     if (value !== undefined) return Response.json(value);
     const reads: Record<string, unknown> = {
-      [api + "/models"]: { models: [
+      [api + "/models"]: { defaultManifest: [{ catalogId: "expired" }, { catalogId: model.catalogId }], models: [
         model,
         { ...model, catalogId: "offline", configured: false },
         { ...model, catalogId: "retired", metadata: { rateCard: {}, documented: {retired: true} } },
@@ -69,6 +77,20 @@ function change(control: HTMLElement, value: string) {
   else fireEvent.input(control, {target: { value }});
 }
 
+async function chooseCast(view: ReturnType<typeof mount>, indices = [1, 2, 3]) {
+  fireEvent.click(await view.findByRole("button", { name: "Choose agents" }));
+  const dialog = within(view.getByRole("dialog"));
+  for (const i of indices) fireEvent.click(dialog.getByRole("checkbox", { name: "Agent " + i }));
+  expect(dialog.getByRole("checkbox", { name: "Agent 0" }).hasAttribute("disabled")).toBe(true);
+  fireEvent.click(dialog.getByRole("button", { name: "Apply cast" }));
+}
+
+function searchModel(input: HTMLElement, query: string) {
+  fireEvent.focus(input);
+  fireEvent.input(input, { target: { value: query } });
+  fireEvent.keyDown(input, { key: "Enter" });
+}
+
 test("rules checks create no matches, a paid playtest uses checked stakes, and release cites the eligible recording", async () => {
   const posts: { path: string; body: unknown }[] = [];
   const job = { id: "check-1", kind: "qualify", stage: "ready", versionDigest: "night" };
@@ -93,15 +115,17 @@ test("rules checks create no matches, a paid playtest uses checked stakes, and r
   expect(view.queryByText("Start playtest")).toBeNull();
   expect(view.queryByText(/scripted/i)).toBeNull();
   fireEvent.click(button);
-  await view.findByLabelText("Agent 1");
+  await chooseCast(view);
   const match = within(await view.findByRole("region", { name: "Cast and models" }));
   expect(posts.map(item => item.path)).toEqual([versionPath + "/qualify"]);
   expect(match.getByText("Checked outcome · Bottom 1")).toBeTruthy();
   expect(match.queryByLabelText("Match outcome")).toBeNull();
   expect(match.getByText("localhost:3001")).toBeTruthy();
-  for (let i = 1; i <= 3; i++) change(match.getByLabelText("Agent " + i), agents[i]!.id);
-  expect(within(match.getByLabelText("Agent 1")).getByRole("option", {name: "Agent 2"}).hasAttribute("disabled")).toBe(true);
-  expect(within(match.getByLabelText("Model 1")).getAllByRole("option")).toHaveLength(2);
+  const defaultModel = match.getByRole("combobox", { name: "Default model" });
+  expect(defaultModel).toHaveProperty("value", model.displayName);
+  fireEvent.focus(defaultModel);
+  await waitFor(() => expect(view.getAllByRole("option")).toHaveLength(1));
+  fireEvent.keyDown(defaultModel, { key: "Escape" });
   const start = match.getByText("Start playtest");
   change(match.getByLabelText("Model budget · USD"), "0");
   fireEvent.click(start);
@@ -111,10 +135,6 @@ test("rules checks create no matches, a paid playtest uses checked stakes, and r
   expect((await match.findByRole("alert")).textContent).toContain("positive model budget");
   change(match.getByLabelText("Model budget · USD"), "1.50");
   expect(match.getByText(/last call can take spending over/)).toBeTruthy();
-  fireEvent.click(start);
-  await waitFor(() => expect(match.getByRole("alert").textContent).toContain("configured model"));
-  expect(posts).toHaveLength(1);
-  for (let i = 1; i <= 3; i++) change(match.getByLabelText("Model " + i), model.catalogId);
   fireEvent.click(start);
   const release = await view.findByRole("button", { name: "Release game version" });
   expect(view.getAllByRole("link", { name: "Watch" }).map(link => link.getAttribute("href"))).toContain("/games/real");
@@ -134,16 +154,116 @@ test("rules checks create no matches, a paid playtest uses checked stakes, and r
   expect(view.getByLabelText("Match outcome")).toBeTruthy();
 });
 
+test("cast order and paid routes follow the default, saved preferences and searchable per-agent overrides", async () => {
+  version.status = "qualified";
+  const alternate = { ...model, catalogId: "alternate", displayName: "Alternate model" };
+  const posts: unknown[] = [];
+  const view = mount((path, method, body) => {
+    if (path === api + "/models") return {
+      defaultManifest: [{ catalogId: model.catalogId }], models: [alternate, preferred, model],
+    };
+    if (path === "/api/agent-profiles") return agents.map((agent, index) => ({
+      ...agent, modelPreference: index === 3 ? { catalogId: preferred.catalogId } : index === 1 ? { catalogId: "offline" } : "default",
+    }));
+    if (method === "POST") { posts.push(body); return { gameId: "played", status: "running" }; }
+  });
+  await chooseCast(view, [3, 1, 2]);
+  const match = within(view.getByRole("region", { name: "Cast and models" }));
+  const models = () => match.getAllByRole<HTMLInputElement>("combobox").filter(input => input.tagName === "INPUT").map(input => input.value);
+  expect(models()).toEqual([model.displayName, preferred.displayName, model.displayName, model.displayName]);
+  expect(match.getByText(/Seat 2 · Preference unavailable/)).toBeTruthy();
+  const usePreferences = match.getByRole("checkbox", { name: /Use agent preferences/ });
+  fireEvent.click(usePreferences);
+  expect(models()).toEqual(Array(4).fill(model.displayName));
+  fireEvent.click(usePreferences);
+  const firstSeat = match.getByLabelText(/Seat 1 ·/);
+  searchModel(firstSeat, "default");
+  expect(firstSeat).toHaveProperty("value", "Match default · " + model.displayName);
+  fireEvent.focus(firstSeat);
+  expect(await view.findByRole("option", { selected: true, name: /Match default/ })).toBeTruthy();
+  fireEvent.keyDown(firstSeat, { key: "Escape" });
+  searchModel(match.getByLabelText(/Seat 3 ·/), "preferred");
+  searchModel(match.getByLabelText("Default model"), "alternate");
+  expect(models()).toEqual([alternate.displayName, "Match default · " + alternate.displayName, alternate.displayName, preferred.displayName]);
+  fireEvent.click(match.getByRole("button", { name: "Reset model for seat 1" }));
+  expect(firstSeat).toHaveProperty("value", preferred.displayName);
+  fireEvent.click(match.getByText("Edit cast"));
+  const dialog = within(view.getByRole("dialog"));
+  fireEvent.click(dialog.getByRole("button", { name: "Remove Agent 2 from seat 3" }));
+  fireEvent.click(dialog.getByRole("checkbox", { name: "Agent 4" }));
+  fireEvent.click(dialog.getByText("Apply cast"));
+  expect(models()).toEqual([alternate.displayName, preferred.displayName, alternate.displayName, alternate.displayName]);
+  fireEvent.click(match.getByText("Start match"));
+  await match.findByText("Set up another match");
+  expect(posts[0]).toHaveProperty("seats", [
+    { agentProfileId: "agent-3", model: preferred.catalogId },
+    { agentProfileId: "agent-1", model: alternate.catalogId },
+    { agentProfileId: "agent-4", model: alternate.catalogId },
+  ]);
+});
+
+test("without an eligible House default the operator can resolve every open model choice once", async () => {
+  version.status = "qualified";
+  const posts: unknown[] = [];
+  const view = mount((path, method, body) => {
+    if (path === api + "/models") return {
+      defaultManifest: [{ catalogId: "offline" }], models: [preferred, model],
+    };
+    if (method === "POST") { posts.push(body); return { gameId: "played", status: "running" }; }
+  });
+  await chooseCast(view);
+  const match = within(view.getByRole("region", { name: "Cast and models" }));
+  fireEvent.click(match.getByText("Start match"));
+  expect((await match.findByRole("alert")).textContent).toContain("Choose a default model");
+  expect(posts).toHaveLength(0);
+  searchModel(match.getByLabelText("Default model"), "fixture");
+  fireEvent.click(match.getByText("Start match"));
+  await match.findByText("Set up another match");
+  expect(posts[0]).toHaveProperty("seats", [1, 2, 3].map(i => ({ agentProfileId: agents[i]!.id, model: model.catalogId })));
+});
+
+test("a rejected create refreshes the editable cast and access denial hides cached profiles", async () => {
+  version.status = "qualified";
+  let stale = false, denied = false;
+  const view = mount(path => {
+    if (path === api + "/matches") {
+      stale = true;
+      return Response.json({ error: "Agent archived" }, { status: 400 });
+    }
+    if (path === "/api/agent-profiles" && stale) {
+      if (denied) return Response.json({ error: "Forbidden" }, { status: 403 });
+      return agents.filter(agent => agent.id !== "agent-1");
+    }
+  });
+  await chooseCast(view);
+  fireEvent.click(view.getByText("Start match"));
+  await view.findByText("Agent unavailable. Edit cast to replace.");
+  fireEvent.click(view.getByText("Edit cast"));
+  const dialog = within(view.getByRole("dialog"));
+  expect(dialog.queryByRole("checkbox", { name: "Agent 1" })).toBeNull();
+  expect(dialog.getByRole("checkbox", { name: "Agent 2" })).toHaveProperty("checked", true);
+  fireEvent.click(dialog.getByRole("checkbox", { name: "Agent 4" }));
+  fireEvent.click(dialog.getByText("Apply cast"));
+  expect(view.getByText("Agent 4")).toBeTruthy();
+  denied = true;
+  await act(async () => { await client.invalidateQueries({ queryKey: ["admin", "fixture", "puzzler-cast-options"] }); });
+  await view.findByText(/Puzzler access changed/);
+  expect(view.queryByRole("region", { name: "Cast and models" })).toBeNull();
+  expect(view.queryByText("Agent 2")).toBeNull();
+});
+
 test("lost create and run responses retry the same paid match and a confirmed new start uses a fresh identity", async () => {
   version.status = "qualified";
-  const ids: string[] = [], runs: string[] = [];
+  const ids: string[] = [], runs: string[] = [], requests: unknown[] = [];
   const view = mount((path, method, body) => {
+    if (path === api + "/library" && ids.length === 1) throw new Error("Library unavailable");
     if (method !== "POST") return;
     if (path === api + "/matches") {
       const request = body as { requestId: string; qualification: boolean };
       expect(request).not.toHaveProperty("maxProviderCostUsd");
       if (request.qualification) throw new Error("Ordinary matches must use the released version");
       ids.push(request.requestId);
+      requests.push(body);
       if (ids.length === 1) throw new Error("Create response lost");
       return { gameId: request.requestId };
     }
@@ -153,26 +273,33 @@ test("lost create and run responses retry the same paid match and a confirmed ne
       return { status: "running" };
     }
   });
-  await view.findByLabelText("Agent 1");
+  await chooseCast(view);
   const match = within(await view.findByRole("region", { name: "Cast and models" }));
-  for (let i = 1; i <= 3; i++) {
-    change(match.getByLabelText("Agent " + i), agents[i]!.id);
-    change(match.getByLabelText("Model " + i), model.catalogId);
-  }
   expect(match.getByText(/No spending limit is set.*60 minutes/)).toBeTruthy();
   fireEvent.click(match.getByText("Start match"));
   expect((await match.findByRole("alert")).textContent).toContain("Create response lost");
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: ["admin", "fixture", "puzzler-library"] });
+    client.setQueryData(["admin", "fixture", "puzzler-models"], {
+      defaultManifest: [{ catalogId: preferred.catalogId }], models: [model, preferred],
+    });
+  });
+  await view.findByText(/Library unavailable/);
+  expect(match.getByLabelText("Default model")).toHaveProperty("value", model.displayName);
   fireEvent.click(match.getByText("Start match"));
   await waitFor(() => expect(match.getByRole("alert").textContent).toContain("Run response lost"));
   fireEvent.click(match.getByText("Retry this match"));
   await waitFor(() => expect(runs).toHaveLength(2));
   expect(ids).toHaveLength(2);
   expect(ids[1]).toBe(ids[0]);
+  expect(requests[1]).toEqual(requests[0]);
   expect(new Set(runs).size).toBe(1);
   expect(match.queryByText("Start match")).toBeNull();
   fireEvent.click(await match.findByText("Set up another match"));
+  expect(match.getByLabelText("Default model")).toHaveProperty("value", preferred.displayName);
   fireEvent.click(match.getByText("Start match"));
-  await waitFor(() => expect(ids).toHaveLength(3));
+  await match.findByText("Set up another match");
+  expect(ids).toHaveLength(3);
   expect(ids[2]).not.toBe(ids[0]);
 });
 
@@ -436,7 +563,8 @@ test("prompt to reviewed candidate keeps building separate from paid play", asyn
   } }]);
   fireEvent.click(await view.findByText("Set up playtest"));
   await view.findByText("Playtest Secret Votes v1");
-  expect(await view.findByLabelText("Agent 4")).toBeTruthy();
+  expect(await view.findByRole("button", { name: "Choose agents" })).toBeTruthy();
+  expect(view.getByText("4 agents")).toBeTruthy();
   expect(view.getByText("Start playtest")).toBeTruthy();
   expect(requests).toHaveLength(1);
 });
@@ -632,7 +760,7 @@ test("a failed imported candidate remains editable and an old ready build cannot
   await view.findByText("Check rules");
   expect(view.queryByText("Set up playtest")).toBeNull();
   expect(view.queryByText("Start playtest")).toBeNull();
-  expect(view.queryByLabelText("Agent 1")).toBeNull();
+  expect(view.queryByRole("button", { name: "Choose agents" })).toBeNull();
   expect(view.getByText(/A tie has no winner/)).toBeTruthy();
   fireEvent.click(view.getByText("Revise rules · Night Ferry v1"));
   change(await view.findByLabelText("What should change?"), "Use coins to break a tie.");
@@ -663,4 +791,79 @@ test("reloading clears an unreadable tracked build and exposes the rest of the l
   expect(view.getByText("Check rules")).toBeTruthy();
   expect(polls).toBe(1);
   expect(reads).toBe(2);
+});
+
+test("recorded matches expose saved diagnostics for interrupted runs", async () => {
+  const view = mount((path) => {
+    if (path === versionPath + "/recordings") {
+      return {
+        matches: [{
+          gameId: "broken-match",
+          name: "puzzler-broken-match",
+          status: "interrupted",
+          head: 0,
+          failure: "Execution interrupted. Accepted play and the unfinished opportunity are retained; review the saved diagnostics before resuming.",
+          failureCount: 1,
+          createdAt: "2026-12-13T00:00:00.000Z",
+          canRelease: false,
+        }],
+      };
+    }
+    if (path === api + "/matches/broken-match/diagnostics") {
+      return {
+        gameId: "broken-match",
+        slug: "puzzler-broken-match",
+        versionDigest: "night",
+        status: "interrupted",
+        gameStatus: "suspended",
+        head: 0,
+        failure: "Execution interrupted. Accepted play and the unfinished opportunity are retained; review the saved diagnostics before resuming.",
+        purpose: "qualification",
+        createdAt: "2026-12-13T00:00:00.000Z",
+        startedAt: "2026-12-13T00:00:01.000Z",
+        endedAt: null,
+        executionDeadlineMs: 1_800_000_000_000,
+        maxProviderCostUsd: 1.5,
+        admissionError: null,
+        seats: [{ id: "p1", name: "Agent 1", model: "fixture-model", providerProfileId: "openai" }],
+        cost: { actualCostUsd: 0, estimatedCostUsd: 0, callCount: 0, failedCallCount: 0, unpricedCallCount: 0 },
+        failures: [{
+          id: "fail-1",
+          createdAt: "2026-12-13T00:00:02.000Z",
+          ownerEpoch: "epoch-12345678",
+          sourceHead: 0,
+          reason: "failure",
+          context: { stage: "initialize" },
+          error: {
+            name: "SandboxPackageError",
+            message: "Competition package failed its runtime contract",
+            privateDiagnostics: { operation: "initialize", guestErrorMessage: "TypeError: missing deck" },
+          },
+          evidenceUnavailable: false,
+        }],
+        runOwners: [{
+          ownerEpoch: "epoch-12345678",
+          status: "closed",
+          processId: "worker-1",
+          acquiredAt: "2026-12-13T00:00:01.000Z",
+          heartbeatAt: "2026-12-13T00:00:01.000Z",
+          expiresAt: null,
+          closedAt: "2026-12-13T00:00:02.000Z",
+          lastPersistedEventSequence: 0,
+          failureReason: "Puzzler execution interrupted; accepted state retained",
+        }],
+        providerAttempts: [],
+        turns: [],
+      };
+    }
+  });
+  const button = await view.findByRole("button", { name: "View diagnostics (1)" });
+  fireEvent.click(button);
+  const panel = await view.findByRole("region", { name: "Match diagnostics" });
+  expect(within(panel).getByText(/SandboxPackageError: Competition package failed its runtime contract/)).toBeTruthy();
+  expect(within(panel).getByText(/stage: initialize/)).toBeTruthy();
+  expect(within(panel).getByText(/TypeError: missing deck/)).toBeTruthy();
+  expect(within(panel).getByText(/worker-1/)).toBeTruthy();
+  fireEvent.click(view.getByRole("button", { name: "Hide diagnostics" }));
+  expect(view.queryByRole("region", { name: "Match diagnostics" })).toBeNull();
 });

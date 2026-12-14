@@ -14,6 +14,10 @@ import {
 } from "./game-watch-state.js";
 import { isViewerGame } from "./game-visibility.js";
 import { isDialogueTranscriptScope } from "./transcript-capture.js";
+import {
+  applyDiaryHighlightPublicationToTranscriptRows,
+  readLatestDiaryHighlightPublication,
+} from "./diary-highlight-publications.js";
 
 /** Live and replay consume the same committed, closed-phase projection. */
 export async function readGamePresentation(db: DrizzleDB, idOrSlug: string, afterSequence = 0) {
@@ -25,12 +29,13 @@ export async function readGamePresentation(db: DrizzleDB, idOrSlug: string, afte
     const events = persisted.events.map(row => row.envelope);
     if (resolveGameKernel({stored:game.gameKernel,events}).kernel !== "format") return null;
     const shouldLoadResult = game.status === "completed" || game.status === "cancelled";
-    const [publications, rawTranscript, audioReady, players, terminalResult] = await Promise.all([
+    const [publications, rawTranscript, audioReady, players, terminalResult, diaryPublication] = await Promise.all([
       tx.select().from(schema.gamePublications).where(eq(schema.gamePublications.gameId, game.id)).orderBy(asc(schema.gamePublications.publicationSequence)),
       tx.select().from(schema.transcripts).where(eq(schema.transcripts.gameId, game.id)).orderBy(asc(schema.transcripts.id)),
       audioReadySequence(tx, game.id, game.config),
       loadGameWatchPlayerIdentities(tx, game.id, game.config),
       shouldLoadResult ? loadGameWatchTerminalResult(tx, game.id) : Promise.resolve(null),
+      readLatestDiaryHighlightPublication(tx, game.id),
     ]);
     const transcript = rawTranscript
       .filter(row => row.scope === "huddle" ? isSpectatorHuddleSpeech({ ...row, dialogueContext: row.safeContext }) : row.scope === "diary" || isDialogueTranscriptScope(row.scope));
@@ -97,7 +102,11 @@ export async function readGamePresentation(db: DrizzleDB, idOrSlug: string, afte
     if (afterSequence > throughSequence) throw new Error("Presentation cursor is ahead of the released history");
     const finished = game.status === "completed" && throughSequence === events.at(-1)?.sequence;
     const formalSpeech = indexFormalSpeech(events);
-    const messages = transcript.filter(row => row.firstDurableEventSequence === null
+    const playerNameById = new Map(players.map(player => [player.id, player.name]));
+    const effectiveTranscript = diaryPublication
+      ? applyDiaryHighlightPublicationToTranscriptRows(transcript, diaryPublication, playerNameById)
+      : transcript;
+    const messages = effectiveTranscript.filter(row => row.firstDurableEventSequence === null
       ? finished && afterSequence === 0
       : row.firstDurableEventSequence > afterSequence && row.firstDurableEventSequence <= throughSequence)
       .map(row => ({ id: row.id, entry: publicTranscriptEntry(row, events, formalSpeech(row)) }));

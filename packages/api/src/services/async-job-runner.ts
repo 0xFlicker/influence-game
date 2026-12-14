@@ -38,8 +38,10 @@ import {
 } from "./character-cutout-dispatcher.js";
 import { processCharacterReference } from "./character-reference-jobs.js";
 import {
+  configuredGameLaunchQueueUrl,
   drainCloudWakeupOutbox,
   enqueueAsyncJobIfConfigured,
+  enqueueFargateJobIfConfigured,
   flushPendingCloudDispatches,
   dispatchPuzzlerJob,
   puzzlerLibraryJobKinds,
@@ -135,6 +137,8 @@ export function parseAsyncJobEnvelope(rawBody: string): AsyncJobEnvelope | null 
     ...(payload ? { payload } : {}),
   };
 }
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function clampDelaySeconds(seconds: number, min = 2, max = 900): number {
   if (!Number.isFinite(seconds)) return min;
@@ -623,6 +627,9 @@ export async function executeAsyncJob(
     }
 
     case "audio_track": {
+      const runtime =
+        options.runtime ?? (process.env.HOUSE_RUNTIME_PLATFORM === "aws-lambda" ? "lambda" : "fargate");
+      const targetTrackId = UUID_RE.test(envelope.targetId) ? envelope.targetId : undefined;
       const batchJobName = typeof envelope.payload?.geminiBatchJobName === "string"
         ? envelope.payload.geminiBatchJobName.trim()
         : "";
@@ -669,43 +676,34 @@ export async function executeAsyncJob(
         ignoreBatchPollSchedule = true;
       }
 
-      const claimed = await runAudioTrack(
-        db,
-        undefined,
-        signal,
-        expectedBatchJobName ? envelope.targetId : undefined,
-        expectedBatchJobName
-          ? {
-              batchClient: options.geminiBatchClient,
-              expectedBatchJobName,
-              prefetchedBatchStatus,
-              ignoreBatchPollSchedule,
-            }
-          : options.geminiBatchClient
-            ? { batchClient: options.geminiBatchClient }
-            : undefined,
-      );
-      const [remaining] = await db
-        .select({ id: schema.gameAudioTracks.id })
-        .from(schema.gameAudioTracks)
-        .where(
-          sql`(${schema.gameAudioTracks.active} OR ${schema.gameAudioTracks.mode} = 'backfill')
-            AND (
-              (${schema.gameAudioTracks.status} = 'queued'
-                AND (${schema.gameAudioTracks.retryAfterAt} IS NULL OR ${schema.gameAudioTracks.retryAfterAt} <= now())
-                AND (${schema.gameAudioTracks.geminiBatchState} IS NULL
-                  OR ${schema.gameAudioTracks.geminiBatchState}->>'nextPollAt' IS NULL
-                  OR (${schema.gameAudioTracks.geminiBatchState}->>'nextPollAt')::timestamptz <= now()))
-              OR (${schema.gameAudioTracks.status} = 'running'
-                AND (${schema.gameAudioTracks.leaseExpiresAt} IS NULL OR ${schema.gameAudioTracks.leaseExpiresAt} <= now()))
-            )`,
-        )
-        .limit(1);
-      if (remaining) {
-        await enqueueAsyncJobIfConfigured("audio_track", remaining.id, {
-          delaySeconds: claimed ? 1 : 2,
-        });
-      } else {
+      const scheduleAudioFollowUp = async (
+        claimed: boolean,
+        followUpOptions: { skipRemaining?: boolean } = {},
+      ): Promise<void> => {
+        if (!followUpOptions.skipRemaining) {
+          const [remaining] = await db
+            .select({ id: schema.gameAudioTracks.id })
+            .from(schema.gameAudioTracks)
+            .where(
+              sql`(${schema.gameAudioTracks.active} OR ${schema.gameAudioTracks.mode} = 'backfill')
+                AND (
+                  (${schema.gameAudioTracks.status} = 'queued'
+                    AND (${schema.gameAudioTracks.retryAfterAt} IS NULL OR ${schema.gameAudioTracks.retryAfterAt} <= now())
+                    AND (${schema.gameAudioTracks.geminiBatchState} IS NULL
+                      OR ${schema.gameAudioTracks.geminiBatchState}->>'nextPollAt' IS NULL
+                      OR (${schema.gameAudioTracks.geminiBatchState}->>'nextPollAt')::timestamptz <= now()))
+                  OR (${schema.gameAudioTracks.status} = 'running'
+                    AND (${schema.gameAudioTracks.leaseExpiresAt} IS NULL OR ${schema.gameAudioTracks.leaseExpiresAt} <= now()))
+                )`,
+            )
+            .limit(1);
+          if (remaining) {
+            await enqueueAsyncJobIfConfigured("audio_track", remaining.id, {
+              delaySeconds: claimed ? 1 : 2,
+            });
+            return;
+          }
+        }
         const [activeLease] = await db
           .select({
             id: schema.gameAudioTracks.id,
@@ -774,7 +772,147 @@ export async function executeAsyncJob(
             });
           }
         }
+      };
+
+      // Offload track synthesis and batch ingestion to ECS Fargate (`dist/run-job.js`)
+      // so multi-hundred/thousand-clip tracks never hit Lambda's 15-minute ceiling,
+      // while keeping stateless zero-DB Gemini Batch polling above on Lambda.
+      if (runtime === "lambda" && configuredGameLaunchQueueUrl()) {
+        if (expectedBatchJobName) {
+          const [batchTarget] = targetTrackId
+            ? await db
+                .select({ id: schema.gameAudioTracks.id })
+                .from(schema.gameAudioTracks)
+                .where(
+                  and(
+                    eq(schema.gameAudioTracks.id, targetTrackId),
+                    sql`${schema.gameAudioTracks.geminiBatchState}->>'jobName' = ${expectedBatchJobName}`,
+                    sql`(${schema.gameAudioTracks.active} OR ${schema.gameAudioTracks.mode} = 'backfill')
+                      AND (
+                        (${schema.gameAudioTracks.status} = 'queued'
+                          AND (${schema.gameAudioTracks.retryAfterAt} IS NULL OR ${schema.gameAudioTracks.retryAfterAt} <= now()))
+                        OR (${schema.gameAudioTracks.status} = 'running'
+                          AND (${schema.gameAudioTracks.leaseExpiresAt} IS NULL OR ${schema.gameAudioTracks.leaseExpiresAt} <= now()))
+                      )`,
+                  ),
+                )
+                .limit(1)
+            : [];
+          if (!batchTarget) {
+            return {
+              kind: envelope.kind,
+              targetId: envelope.targetId,
+              status: "idle",
+            };
+          }
+          await enqueueFargateJobIfConfigured("audio_track", batchTarget.id);
+          return {
+            kind: envelope.kind,
+            targetId: batchTarget.id,
+            status: "dispatched_to_fargate",
+          };
+        }
+
+        const fargateEligibleFilter = sql`(${schema.gameAudioTracks.active} OR ${schema.gameAudioTracks.mode} = 'backfill')
+          AND (
+            (${schema.gameAudioTracks.status} = 'queued'
+              AND (${schema.gameAudioTracks.retryAfterAt} IS NULL OR ${schema.gameAudioTracks.retryAfterAt} <= now())
+              AND (${schema.gameAudioTracks.geminiBatchState} IS NULL
+                OR ${schema.gameAudioTracks.geminiBatchState}->>'nextPollAt' IS NULL
+                OR (${schema.gameAudioTracks.geminiBatchState}->>'nextPollAt')::timestamptz <= now()))
+            OR (${schema.gameAudioTracks.status} = 'running'
+              AND (${schema.gameAudioTracks.leaseExpiresAt} IS NULL OR ${schema.gameAudioTracks.leaseExpiresAt} <= now()))
+          )
+          AND NOT (
+            ${schema.gameAudioTracks.mode} = 'live'
+            AND EXISTS (
+              SELECT 1 FROM ${schema.gameRunOwners} gro
+              INNER JOIN ${schema.games} g ON g.id = gro.game_id
+              WHERE gro.game_id = ${schema.gameAudioTracks.gameId}
+                AND g.status = 'in_progress'
+                AND gro.status = 'active'
+                AND gro.expires_at IS NOT NULL
+                AND gro.expires_at::timestamptz > now()
+            )
+          )`;
+
+        const [preferredTarget] = targetTrackId
+          ? await db
+              .select({ id: schema.gameAudioTracks.id })
+              .from(schema.gameAudioTracks)
+              .where(and(eq(schema.gameAudioTracks.id, targetTrackId), fargateEligibleFilter))
+              .limit(1)
+          : [];
+        const claimableTarget = preferredTarget ?? (
+          await db
+            .select({ id: schema.gameAudioTracks.id })
+            .from(schema.gameAudioTracks)
+            .where(fargateEligibleFilter)
+            .orderBy(asc(schema.gameAudioTracks.createdAt))
+            .limit(1)
+        )[0];
+
+        if (claimableTarget) {
+          await enqueueFargateJobIfConfigured("audio_track", claimableTarget.id);
+          return {
+            kind: envelope.kind,
+            targetId: claimableTarget.id,
+            status: "dispatched_to_fargate",
+          };
+        }
+
+        await scheduleAudioFollowUp(false, { skipRemaining: true });
+        return {
+          kind: envelope.kind,
+          targetId: envelope.targetId,
+          status: "idle",
+        };
       }
+
+      const onlyTrackId = expectedBatchJobName
+        ? envelope.targetId
+        : runtime === "fargate" && targetTrackId
+          ? targetTrackId
+          : undefined;
+      const fargateDeferOptions = runtime === "fargate"
+        ? { deferBackoffThresholdMs: 65_000 }
+        : {};
+      const runOptions = expectedBatchJobName
+        ? {
+            ...fargateDeferOptions,
+            batchClient: options.geminiBatchClient,
+            expectedBatchJobName,
+            prefetchedBatchStatus,
+            ignoreBatchPollSchedule,
+          }
+        : runtime === "fargate" && onlyTrackId
+          ? {
+              ...fargateDeferOptions,
+              ...(options.geminiBatchClient ? { batchClient: options.geminiBatchClient } : {}),
+              ignoreBatchPollSchedule: true,
+            }
+          : options.geminiBatchClient || runtime === "fargate"
+            ? {
+                ...fargateDeferOptions,
+                ...(options.geminiBatchClient ? { batchClient: options.geminiBatchClient } : {}),
+              }
+            : undefined;
+
+      const claimed = await runAudioTrack(
+        db,
+        undefined,
+        signal,
+        onlyTrackId,
+        runOptions,
+      );
+      if (signal.aborted) {
+        return {
+          kind: envelope.kind,
+          targetId: envelope.targetId,
+          status: "interrupted",
+        };
+      }
+      await scheduleAudioFollowUp(claimed);
       return {
         kind: envelope.kind,
         targetId: envelope.targetId,

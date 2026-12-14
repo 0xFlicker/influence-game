@@ -1709,6 +1709,30 @@ export class GameRunner {
       || value === "judgment_jury_vote";
   }
 
+  private cursorWithDiaryHighlights(
+    ctx: PhaseRunnerContext,
+    precedingPhase: Phase,
+    nextCursor: GameExecutionCursorV1,
+  ): GameExecutionCursorV1 {
+    if (
+      nextCursor.kind === "phase_enter"
+      && this.config.enableHouseRoundSummaries !== false
+      && this.houseInterviewer.selectDiaryHighlights
+      && ctx.diaryRoom.getSessionCandidates(precedingPhase, ctx.gameState.round).length > 0
+    ) {
+      return {
+        version: 1,
+        kind: "diary_highlights",
+        precedingPhase,
+        round: ctx.gameState.round,
+        stage: "curate",
+        remaining: [],
+        nextActor: nextCursor.actor,
+      };
+    }
+    return nextCursor;
+  }
+
   private cursorAfterFormatResolve(actor: PhaseActor): GameExecutionCursorV1 {
     const coordinate = String(actor.getSnapshot().value);
     switch (coordinate) {
@@ -1773,6 +1797,55 @@ export class GameRunner {
       if (!base) throw new Error("Converted phase has no durable execution snapshot");
       const cursor = base.execution.cursor;
 
+      if (cursor.kind === "diary_highlights") {
+        if (cursor.stage === "curate") {
+          await this.executeDurableTurn({
+            branch: "engine",
+            action: "house-diary-highlights",
+            actorIds: [],
+            providerActions: [{
+              actorId: null,
+              action: "house-diary-highlights",
+              contractId: "house-diary-highlights-v1",
+            }],
+          }, async (ctx) => {
+            const selectedIds = await ctx.diaryRoom.selectSessionHighlights(ctx, cursor.precedingPhase, cursor.round);
+            if (selectedIds.length === 0) {
+              return { version: 1, kind: "phase_enter", actor: cursor.nextActor };
+            }
+            await ctx.diaryRoom.emitSelectedHighlight(cursor.precedingPhase, cursor.round, selectedIds[0]!);
+            if (selectedIds.length === 1) {
+              return { version: 1, kind: "phase_enter", actor: cursor.nextActor };
+            }
+            return {
+              ...cursor,
+              stage: "emit",
+              remaining: selectedIds.slice(1),
+            };
+          });
+          continue;
+        }
+        await this.executeDurableTurn({
+          branch: "engine",
+          action: "diary-highlight-emit",
+          actorIds: [],
+          providerActions: [],
+        }, async (ctx) => {
+          const nextId = cursor.remaining[0];
+          if (nextId) {
+            await ctx.diaryRoom.emitSelectedHighlight(cursor.precedingPhase, cursor.round, nextId);
+          }
+          if (cursor.remaining.length <= 1) {
+            return { version: 1, kind: "phase_enter", actor: cursor.nextActor };
+          }
+          return {
+            ...cursor,
+            remaining: cursor.remaining.slice(1),
+          };
+        });
+        continue;
+      }
+
       if (phase === "introduction" && cursor.kind === "phase_enter" && cursor.actor === "introduction") {
         const actorIds = this.gameState.getAlivePlayerIds();
         await this.executeDurableTurn({
@@ -1796,7 +1869,7 @@ export class GameRunner {
             aliveIds: ctx.gameState.getAlivePlayerIds(),
           });
           scratchActor.send({ type: "PHASE_COMPLETE" });
-          return { version: 1, kind: "phase_enter", actor: "lobby" };
+          return this.cursorWithDiaryHighlights(ctx, Phase.INTRODUCTION, { version: 1, kind: "phase_enter", actor: "lobby" });
         });
         continue;
       }
@@ -2269,6 +2342,7 @@ export class GameRunner {
           await runTwoNamesResolution(ctx, scratchActor);
           if (this.config.diaryRoomAfterPhases?.includes(Phase.FORMAT_RESOLVE)) {
             await ctx.diaryRoom.runDiaryRoom(Phase.FORMAT_RESOLVE);
+            return this.cursorWithDiaryHighlights(ctx, Phase.FORMAT_RESOLVE, this.cursorAfterFormatResolve(scratchActor));
           }
           return this.cursorAfterFormatResolve(scratchActor);
         });
@@ -2300,6 +2374,7 @@ export class GameRunner {
           await runFormatResolvePhase(ctx, scratchActor);
           if (this.config.diaryRoomAfterPhases?.includes(Phase.FORMAT_RESOLVE)) {
             await ctx.diaryRoom.runDiaryRoom(Phase.FORMAT_RESOLVE);
+            return this.cursorWithDiaryHighlights(ctx, Phase.FORMAT_RESOLVE, this.cursorAfterFormatResolve(scratchActor));
           }
           return this.cursorAfterFormatResolve(scratchActor);
         });
@@ -2407,7 +2482,11 @@ export class GameRunner {
         }, async (ctx, scratchActor) => {
           await runJudgmentOpening(ctx, scratchActor);
           await ctx.diaryRoom.runDiaryRoom(Phase.OPENING_STATEMENTS);
-          return this.cursorAfterEndgamePhase(scratchActor, ["judgment_jury_questions"]);
+          return this.cursorWithDiaryHighlights(
+            ctx,
+            Phase.OPENING_STATEMENTS,
+            this.cursorAfterEndgamePhase(scratchActor, ["judgment_jury_questions"]),
+          );
         });
         continue;
       }
@@ -2631,6 +2710,7 @@ export class GameRunner {
       if (state === "introduction") {
         await runIntroductionPhase(prc, actor);
         await this.diaryRoom.runDiaryRoom(Phase.INTRODUCTION);
+        await this.diaryRoom.curateAndEmitHighlights(prc, Phase.INTRODUCTION);
       } else if (state === "lobby") {
         await runLobbyPhase(prc, actor);
       } else if (state === "vote") {
@@ -2690,6 +2770,7 @@ export class GameRunner {
       } else if (state === "judgment_opening") {
         await runJudgmentOpening(prc, actor);
         await this.diaryRoom.runDiaryRoom(Phase.OPENING_STATEMENTS);
+        await this.diaryRoom.curateAndEmitHighlights(prc, Phase.OPENING_STATEMENTS);
       } else if (state === "judgment_jury_questions") {
         await runJudgmentJuryQuestions(prc, actor);
       } else if (state === "judgment_closing") {
@@ -3315,5 +3396,6 @@ export class GameRunner {
       return;
     }
     await this.diaryRoom.runDiaryRoom(phase);
+    await this.diaryRoom.curateAndEmitHighlights(this.buildPhaseRunnerContext(), phase);
   }
 }

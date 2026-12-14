@@ -982,6 +982,7 @@ export type TranscriptSafeContextV1 = {
   allianceId?: string;
   allianceName?: string;
   allianceIntroduction?: import("@influence/engine").TranscriptDialogueContext["allianceIntroduction"];
+  diaryHighlight?: import("@influence/engine").TranscriptDialogueContext["diaryHighlight"];
   scheduleId?: string;
   sessionId?: string;
   window?: string;
@@ -5028,6 +5029,38 @@ export const notificationDeliveries = pgTable("notification_deliveries", {
   index("notification_deliveries_user_recent_idx")
     .on(table.userId, table.category, table.sentAt)
     .where(sql`${table.state} = 'delivered'`),
+]);
+
+export type DiaryHighlightPublicationSource = "producer" | "house_backfill";
+
+export interface PublishedDiaryHighlightEntry {
+  highlightId: string;
+  questionTranscriptId: number;
+  answerTranscriptId: number;
+  playerId: string;
+  round: number;
+  precedingPhase: Phase;
+  exchangeIndex: number;
+  isJuror?: boolean;
+}
+
+export const gameDiaryHighlightPublications = pgTable("game_diary_highlight_publications", {
+  id: text("id").primaryKey(),
+  gameId: text("game_id")
+    .notNull()
+    .references(() => games.id, { onDelete: "cascade" }),
+  revision: integer("revision").notNull(),
+  source: text("source").notNull().$type<DiaryHighlightPublicationSource>(),
+  createdBy: text("created_by").references(() => users.id, { onDelete: "set null" }),
+  entries: jsonb("entries").$type<PublishedDiaryHighlightEntry[]>().notNull().default(sql`'[]'::jsonb`),
+  createdAt: text("created_at")
+    .notNull()
+    .default(sql`now()::text`),
+}, (table) => [
+  uniqueIndex("game_diary_highlight_publications_game_revision_unique").on(table.gameId, table.revision),
+  index("game_diary_highlight_publications_game_created_idx").on(table.gameId, table.createdAt),
+  check("game_diary_highlight_publications_revision_positive_check", sql`${table.revision} > 0`),
+  check("game_diary_highlight_publications_source_check", sql`${table.source} IN ('producer', 'house_backfill')`),
 ]);
 
 export * from "./puzzler-schema";

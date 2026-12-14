@@ -39,6 +39,7 @@ import {
 } from "../services/provider-cost-accounting.js";
 import { getAdminGameCostDetail } from "../services/admin-game-cost-detail.js";
 import { readProducerDecisionRepairLedger } from "../services/decision-repair-ledger.js";
+import { isProviderSuspendedGame } from "../services/game-resume.js";
 import {
   getPostgameHighlightsDiagnostics,
   type PostgameHighlightsReadStatus,
@@ -1071,7 +1072,8 @@ export function createAdminRoutes(
       c.header("Cache-Control", "private, no-store");
       c.header("Pragma", "no-cache");
     }
-    const [kernelHealthByGameId, costSummaryByGameId, seasonById, settlementByGameId, providerFailureResult, episodes, houseCutJobRows] = await Promise.all([
+    const suspendedIds = rows.filter((game) => game.status === "suspended").map((game) => game.id);
+    const [kernelHealthByGameId, costSummaryByGameId, seasonById, settlementByGameId, providerFailureResult, episodes, houseCutJobRows, suspendedOwners, suspendedExecutions] = await Promise.all([
       getRedactedKernelHealthByGameId(db, gameIds),
       getGameCostSummaryMap(db, gameIds),
       getGameSeasonIdentityMap(db, rows.map((game) => game.seasonId)),
@@ -1089,7 +1091,34 @@ export function createAdminRoutes(
             status: schema.houseCutJobs.status,
           }).from(schema.houseCutJobs).where(inArray(schema.houseCutJobs.gameId, gameIds))
         : Promise.resolve([]),
+      suspendedIds.length > 0
+        ? db.select({
+            gameId: schema.gameRunOwners.gameId,
+            failureReason: schema.gameRunOwners.failureReason,
+          })
+            .from(schema.gameRunOwners)
+            .where(inArray(schema.gameRunOwners.gameId, suspendedIds))
+            .orderBy(desc(schema.gameRunOwners.createdAt))
+        : Promise.resolve([]),
+      suspendedIds.length > 0
+        ? db.select({
+            gameId: schema.gameExecutionStates.gameId,
+            status: schema.gameExecutionStates.status,
+          })
+            .from(schema.gameExecutionStates)
+            .where(inArray(schema.gameExecutionStates.gameId, suspendedIds))
+        : Promise.resolve([]),
     ]);
+
+    const latestFailureBySuspendedGameId = new Map<string, string | null>();
+    for (const owner of suspendedOwners) {
+      if (!latestFailureBySuspendedGameId.has(owner.gameId)) {
+        latestFailureBySuspendedGameId.set(owner.gameId, owner.failureReason);
+      }
+    }
+    const executionStatusBySuspendedGameId = new Map(
+      suspendedExecutions.map((row) => [row.gameId, row.status]),
+    );
 
     const houseCutsByGameId = new Map<string, Map<string, string>>();
     for (const row of houseCutJobRows) {
@@ -1162,6 +1191,13 @@ export function createAdminRoutes(
         visibility: config.visibility ?? "public",
         visualMode: config.visualMode === true,
         visualPaused: game.status === "suspended" && Boolean(config.visualPause),
+        providerSuspended: isProviderSuspendedGame({
+          status: game.status,
+          config,
+          latestOwnerFailureReason: latestFailureBySuspendedGameId.get(game.id),
+          executionStatus: executionStatusBySuspendedGameId.get(game.id),
+          hasSettlementOrResult: completionSettlement.state !== "not_applicable" || result.length > 0,
+        }),
         trackType: game.trackType,
         seasonId: game.seasonId ?? undefined,
         season: game.seasonId ? seasonById.get(game.seasonId) : undefined,

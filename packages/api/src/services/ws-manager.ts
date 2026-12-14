@@ -51,6 +51,7 @@ type PublicWsRoomMetadata = {
 export interface PublicWsTranscriptEntry {
   formalSpeech?: import("@influence/engine").FormalSpeechPresentation;
   allianceIntroduction?: import("@influence/engine").AllianceIntroduction;
+  diaryHighlight?: import("@influence/engine").DiaryHighlightPresentation;
   allianceSession?: import("@influence/engine").AllianceSessionPresentation;
   decisionSpeech?: { action: string; actorId: string; receiptEntrySequence?: number };
   dialogueKind?: TranscriptEntry["dialogueKind"] | null;
@@ -404,6 +405,7 @@ function buildPublicTranscriptEntry(entry: TranscriptEntry): PublicWsTranscriptE
   return {
     dialogueKind: entry.dialogueKind,
     allianceIntroduction: entry.dialogueContext?.allianceIntroduction,
+    ...(entry.dialogueContext?.diaryHighlight && { diaryHighlight: entry.dialogueContext.diaryHighlight }),
     allianceSession: allianceSessionPresentation(entry.dialogueContext),
     ...(!entry.anonymous && entry.speakerPlayerId && { speakerPlayerId: entry.speakerPlayerId }),
     ...(entry.entrySequence !== undefined && { entrySequence: entry.entrySequence }),

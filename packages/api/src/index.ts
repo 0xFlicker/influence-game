@@ -992,6 +992,8 @@ const server = await listenBeforeRuntimeInitialization({
         clientAddress: server.requestIP(req)?.address,
         // Audio preparation sends one JSON response after it verifies the private objects.
         allowAudioPreparation: () => server.timeout(req, 90),
+        // HouseJobWorker SQS events via Lambda Web Adapter can run up to Lambda's 15m limit.
+        allowLongAsyncJob: () => server.timeout(req, 0),
       });
     },
     error(error) {

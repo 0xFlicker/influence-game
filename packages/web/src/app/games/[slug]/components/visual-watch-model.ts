@@ -10,7 +10,7 @@ import { soloPresentationDurationMs } from "./solo-presentation-timing";
 import { sceneSpeechDurationMs } from "./scene-speech-timing";
 import { isSafetyBounceSceneCue, safetyBounceLobbyScene } from "./safety-bounce-scene-model";
 import { allianceIntroductionDurationMs } from "@influence/engine/alliance-introductions";
-import {portraitRoomDurationMs, portraitRoomPageCount, PORTRAIT_ROOM_PAGE_HOLD_MS} from "./portrait-room-pagination";
+import {portraitRoomDurationMs} from "./portrait-room-pagination";
 
 /** Historical speaker/audience fields are seat IDs or exact frozen names, never dialogue prose. */
 export function resolveTranscriptPlayer(token: string | null | undefined, players: readonly GamePlayer[]) {
@@ -27,36 +27,24 @@ function isMingleDialogue(message: TranscriptEntry) {
 
 /** Reserve solo staging from committed transcript metadata, never image load timing. */
 export function isSoloTranscript(message: TranscriptEntry): boolean {
+  if (message.diaryHighlight) return true;
   return Boolean(!message.anonymous && (message.decisionSpeech || message.acceptedBallot || ((message.speakerPlayerId || message.fromPlayerId)
     && (message.phase === "RETROSPECTIVE" || message.presentationPurpose === "farewell" || message.phase === "INTRODUCTION" || message.scope === "diary" || (!message.visualScene && message.phase !== "LOBBY" && !isMingleDialogue(message))))));
 }
 
-export function transcriptPresentationDurationMs(message: TranscriptEntry, players: readonly GamePlayer[] = [], frames: readonly GameWatchReplayFrame[] = [], composeRooms = false) {
+export function transcriptPresentationDurationMs(message: TranscriptEntry, players: readonly GamePlayer[] = [], _frames: readonly GameWatchReplayFrame[] = [], composeRooms = false) {
+  void _frames;
   if (message.allianceIntroduction) return allianceIntroductionDurationMs(message.text, message.allianceIntroduction.memberIds.length);
   const dialogue = message.formalSpeech?.text ?? message.text;
   const text = message.acceptedBallot ? players.find(player => player.id === message.acceptedBallot!.targetId)?.name ?? dialogue : dialogue;
-  const lobbyCount=largeLobbyCastCount(message,players,frames);
-  if(composeRooms && lobbyCount>8)return portraitRoomDurationMs(text,lobbyCount);
   return isSoloTranscript(message) ? soloPresentationDurationMs(text)
     : message.anonymous || message.speakerPlayerId || message.fromPlayerId
-      ? largeSocialCastCount(message) > 4 ? portraitRoomDurationMs(text, largeSocialCastCount(message)) : sceneSpeechDurationMs(text) : visualSpeechDurationMs(text);
-}
-
-export function largeLobbyCastCount(message:TranscriptEntry,players:readonly GamePlayer[],frames:readonly GameWatchReplayFrame[]):number {
-  if(message.phase!=="LOBBY" || message.visualScene || !(message.speakerPlayerId || message.fromPlayerId))return 0;
-  const sequence=message.firstDurableEventSequence;
-  const frame=frames.findLast(frame=>sequence!=null ? frame.sequence<=sequence : frame.round<message.round || frame.round===message.round && frame.phase==="LOBBY");
-  return (frame?.players ?? players).filter(player=>player.status==="alive").length;
+      ? !composeRooms && largeSocialCastCount(message) > 4 ? portraitRoomDurationMs(text, largeSocialCastCount(message)) : sceneSpeechDurationMs(text) : visualSpeechDurationMs(text);
 }
 
 export function largeSocialCastCount(message: TranscriptEntry): number {
   if (!isMingleDialogue(message)) return 0;
   return new Set([message.speakerPlayerId ?? message.fromPlayerId, ...(message.allianceSession?.memberIds ?? message.toPlayerIds ?? [])].filter(Boolean)).size;
-}
-
-export function socialCastMinimumThinkingMs(message: TranscriptEntry): number | undefined {
-  const count = largeSocialCastCount(message);
-  return count > 4 ? portraitRoomPageCount(count) * PORTRAIT_ROOM_PAGE_HOLD_MS : undefined;
 }
 
 export interface VisualWatchData {
@@ -142,7 +130,7 @@ export function visualWatchPresentation(data: VisualWatchData, cue: Presentation
     return { rooms, beat };
   }
   if (cue?.source === "format") {
-    const twoNamesRoster = () => players.map(player => ({...player, avatarUrl:data.portraits[player.id] ?? player.avatarUrl, fullBodyReferenceUrl:data.fullBodies?.[player.id]}));
+    const twoNamesRoster = () => players.map(player => ({...player, avatarUrl:data.portraits[player.id] ?? player.avatarUrl, fullBodyReferenceUrl:data.fullBodies?.[player.id], headRectangle:data.fullBodyHeads?.[player.id]}));
     if (cue.kind === "format_selected" && cue.stage === "rules_reveal") return {rooms, beat:{kind:"format-result",cue,roster:twoNamesRoster()}};
     if (twoNamesDecisionSpeechAction(cue.kind) && cue.decisionSpeechEntry) {
       const actor = players.find(player => player.id === cue.decisionSpeechEntry!.decisionSpeech!.actorId);
@@ -202,12 +190,63 @@ export function visualWatchPresentation(data: VisualWatchData, cue: Presentation
         return { ...player, avatarUrl: data.portraits[id] ?? player.avatarUrl };
       }), text: message.text } };
   }
+  if (message.diaryHighlight) {
+    const highlight = message.diaryHighlight;
+    const player = players.find(entry => entry.id === highlight.playerId);
+    if (player) {
+      const binding = message.entrySequence !== undefined ? data.bindings?.[message.entrySequence] : undefined;
+      const diarySceneRow = (binding ? data.scenes.find(scene => scene.id === binding) : undefined)
+        ?? data.scenes.find(scene => scene.roomId === "diary"
+          && scene.participantIds.length === 1 && scene.participantIds[0] === player.id);
+      const diaryScene: AcceptedVisualScene | null = diarySceneRow
+        ? { ...diarySceneRow, annotatedImageUrl: "" }
+        : null;
+      const isAnswer = highlight.role === "answer";
+      return {
+        rooms,
+        beat: {
+          kind: "diary-highlight",
+          highlightId: highlight.highlightId,
+          role: highlight.role,
+          ...(highlight.isJuror ? { isJuror: true } : {}),
+          player: {
+            ...player,
+            avatarUrl: data.portraits[player.id] ?? player.avatarUrl,
+            fullBodyReferenceUrl: data.fullBodies?.[player.id],
+            headRectangle: data.fullBodyHeads?.[player.id],
+          },
+          scene: diaryScene,
+          speech: {
+            id: cue?.key ?? String(message.id),
+            playerId: isAnswer ? player.id : null,
+            speaker: isAnswer ? player.name : "The House",
+            text: message.text,
+          },
+        },
+      };
+    }
+  }
   const speakerToken = message.anonymous ? null : message.speakerPlayerId ?? message.fromPlayerId;
   const speaker = resolveTranscriptPlayer(speakerToken, players);
   const speakerId = speaker?.id ?? speakerToken;
   if (message.decisionSpeech) {
     portrait(message.decisionSpeech.actorId, message.text, "Decision", message.decisionSpeech.action === "format-pick" ? "Format choice" : "Decision", message.decisionSpeech.action === "format-pick" ? "empower" : "council");
-    if (beat) (beat as Extract<VisualPresentationBeat, { kind: "portrait" }>).thinkingAllowed = decisionSpeechPolicy(message.decisionSpeech.action)?.thinking ?? false;
+    if (beat) {
+      const portraitBeat = beat as Extract<VisualPresentationBeat, { kind: "portrait" }>;
+      portraitBeat.thinkingAllowed = decisionSpeechPolicy(message.decisionSpeech.action)?.thinking ?? false;
+      if (message.decisionSpeech.action === "format-pick") {
+        const seq = message.firstDurableEventSequence ?? cue?.canonicalSequence ?? Infinity;
+        const menuEvent = frames.findLast((frame) =>
+          frame.sequence <= seq
+          && frame.round === message.round
+          && frame.viewerDecisionEvent?.type === "format.menu_offered"
+          && frame.viewerDecisionEvent.payload.empoweredId === message.decisionSpeech!.actorId,
+        )?.viewerDecisionEvent;
+        if (menuEvent?.type === "format.menu_offered") {
+          portraitBeat.formatOffer = [...menuEvent.payload.offeredFormatIds];
+        }
+      }
+    }
   }
   else if (message.acceptedBallot) {
     const ballot = message.acceptedBallot;

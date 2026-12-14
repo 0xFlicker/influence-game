@@ -39,7 +39,7 @@ export function WerewolfSoloShot({cue, previousCue, nextCue, ...props}: Componen
       style={{opacity: layer.outgoing ? 1 : outgoing ? entrance : 1, pointerEvents: layer.outgoing ? "none" : undefined}}>
       <SceneThinkingProvider thought={layer.outgoing ? null : thought}>
         <SoloPresentation {...props} beat={layer.outgoing ? {...props.beat, player: {...layer.player, persona: ""}} : props.beat}
-          hideSpeech={layer.outgoing || props.hideSpeech} reserveSpeechSpace={!props.hideSpeech} imageOpacity={layer.outgoing ? 1 : currentOpacity}
+          hideSpeech={layer.outgoing || props.hideSpeech} reserveSpeechSpace={props.reserveSpeechSpace ?? !props.hideSpeech} imageOpacity={layer.outgoing ? 1 : currentOpacity}
           onImageReady={layer.outgoing ? undefined : props.onImageReady} />
       </SceneThinkingProvider>
     </div>)}

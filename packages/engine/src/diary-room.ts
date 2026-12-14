@@ -21,6 +21,13 @@ import { emptyRecallContinuitySnapshot } from "./context-recall-plan";
 import { transcriptThinkingFor } from "./phases/phase-runner-context";
 import { isProviderFallbackEligible, withProviderAdmissionGuard } from "./provider-execution";
 import { drainProviderCalls } from "./provider-batch";
+import {
+  buildDiaryHighlightId,
+  buildDiaryHighlightSelectionContext,
+  diaryHighlightsArtifact,
+  type DiaryHighlightCandidate,
+} from "./diary-highlights";
+import type { PhaseRunnerContext } from "./phases/phase-runner-context";
 
 type DiaryDispatch = <T>(call: () => Promise<T>) => Promise<T>;
 
@@ -200,7 +207,7 @@ export class DiaryRoom {
 
     // First question
     const firstQuestion = await dispatch(() => this.houseInterviewer.generateQuestion(diaryContext));
-    this.logger.logDiary(houseLabel, firstQuestion, undefined, undefined, playerId);
+    this.logger.logDiary(houseLabel, firstQuestion, undefined, undefined, playerId, null);
 
     const ctx = this.buildAgentDiaryContext(agent, playerId, isJuror, phaseContext);
     ctx.providerSemanticCoordinate = {
@@ -219,7 +226,7 @@ export class DiaryRoom {
       firstResponse.reasoningContext,
       firstResponse,
     );
-    this.logger.logDiary(label, firstResponse.message, firstTranscriptThinking.thinking, firstTranscriptThinking.reasoningContext);
+    this.logger.logDiary(label, firstResponse.message, firstTranscriptThinking.thinking, firstTranscriptThinking.reasoningContext, undefined, playerId);
     const firstCognitionResult = this.commitDiaryCognition(agent, firstResponse, isJuror);
     this.logger.emitAgentTurn({
       phase: Phase.DIARY_ROOM,
@@ -258,7 +265,7 @@ export class DiaryRoom {
         break;
       }
 
-      this.logger.logDiary(houseLabel, result.question, undefined, undefined, playerId);
+      this.logger.logDiary(houseLabel, result.question, undefined, undefined, playerId, null);
 
       const followUpContext = this.buildAgentDiaryContext(agent, playerId, isJuror, phaseContext);
       followUpContext.providerSemanticCoordinate = {
@@ -277,7 +284,7 @@ export class DiaryRoom {
         followUpResponse.reasoningContext,
         followUpResponse,
       );
-      this.logger.logDiary(label, followUpResponse.message, followUpTranscriptThinking.thinking, followUpTranscriptThinking.reasoningContext);
+      this.logger.logDiary(label, followUpResponse.message, followUpTranscriptThinking.thinking, followUpTranscriptThinking.reasoningContext, undefined, playerId);
       const followUpCognitionResult = this.commitDiaryCognition(agent, followUpResponse, isJuror);
       this.logger.emitAgentTurn({
         phase: Phase.DIARY_ROOM,
@@ -387,6 +394,164 @@ export class DiaryRoom {
       playerKnowledge,
       previousDiaryEntries,
     };
+  }
+
+  /**
+   * Reconstruct completed Q&A candidates for a round's diary session directly from
+   * committed transcript entries so durable resume never relies on in-memory state.
+   */
+  getSessionCandidates(precedingPhase: Phase, round: number): DiaryHighlightCandidate[] {
+    const marker = `--- Diary Room (after ${precedingPhase}) ---`;
+    let startIndex = -1;
+    for (let i = this.logger.transcript.length - 1; i >= 0; i--) {
+      const entry = this.logger.transcript[i]!;
+      if (entry.round === round && entry.phase === Phase.DIARY_ROOM && entry.scope === "system" && entry.text === marker) {
+        startIndex = i + 1;
+        break;
+      }
+    }
+    if (startIndex < 0) return [];
+
+    const pendingByPlayer = new Map<UUID, Array<{ question: string; isJuror: boolean }>>();
+    const exchangeCounts = new Map<UUID, number>();
+    const candidates: DiaryHighlightCandidate[] = [];
+
+    for (let i = startIndex; i < this.logger.transcript.length; i++) {
+      const entry = this.logger.transcript[i]!;
+      if (entry.round !== round) break;
+      if (entry.phase !== Phase.DIARY_ROOM && entry.scope !== "thinking") break;
+      if (entry.scope !== "diary") continue;
+
+      const isQuestion = entry.speakerPlayerId == null && entry.to?.length === 1;
+      if (isQuestion) {
+        const recipientId = entry.to![0]!;
+        if (!this.agents.has(recipientId)) continue;
+        const queue = pendingByPlayer.get(recipientId) ?? [];
+        queue.push({ question: entry.text, isJuror: entry.from.includes("(juror)") });
+        pendingByPlayer.set(recipientId, queue);
+        continue;
+      }
+
+      const playerId = entry.speakerPlayerId
+        ?? this.gameState.getAllPlayers().find((p) => p.name === entry.from.replace(/ \(juror\)$/, ""))?.id
+        ?? null;
+      if (!playerId) continue;
+      const queue = pendingByPlayer.get(playerId);
+      const pending = queue?.shift();
+      if (!pending) continue;
+      const exchangeIndex = (exchangeCounts.get(playerId) ?? 0) + 1;
+      exchangeCounts.set(playerId, exchangeIndex);
+      const playerName = this.gameState.getPlayerName(playerId);
+      candidates.push({
+        exchangeId: `${playerId}:${exchangeIndex}`,
+        playerId,
+        playerName,
+        isJuror: pending.isJuror || entry.from.includes("(juror)"),
+        exchangeIndex,
+        question: pending.question,
+        answer: entry.text,
+        ...(entry.thinking ? { thinking: entry.thinking } : {}),
+        ...(entry.reasoningContext ? { reasoningContext: entry.reasoningContext } : {}),
+      });
+    }
+
+    return candidates;
+  }
+
+  /**
+   * Ask The House showrunner to select 0..maxSelections highlights from a completed
+   * diary room session. Returns ordered selected exchangeIds (may be empty).
+   */
+  async selectSessionHighlights(
+    ctx: PhaseRunnerContext,
+    precedingPhase: Phase,
+    round: number,
+  ): Promise<string[]> {
+    if (ctx.config.enableHouseRoundSummaries === false) return [];
+    if (!ctx.houseInterviewer.selectDiaryHighlights) return [];
+    const candidates = this.getSessionCandidates(precedingPhase, round);
+    if (candidates.length === 0) return [];
+    const selectionContext = buildDiaryHighlightSelectionContext(ctx, precedingPhase, round, candidates);
+    if (selectionContext.maxSelections <= 0) return [];
+
+    const result = await ctx.houseInterviewer.selectDiaryHighlights(selectionContext);
+    ctx.logger.emitAgentTurn({
+      phase: Phase.DIARY_ROOM,
+      action: "house-diary-highlights",
+      actor: { id: "house", name: "House", role: "house" },
+      visibility: "private",
+      response: {
+        status: result ? "curated" : "provider_exhausted",
+        precedingPhase,
+        round,
+        candidateCount: candidates.length,
+        maxSelections: selectionContext.maxSelections,
+        ...(result ? { selected: result.selected } : {}),
+      },
+    });
+    if (!result || result.selected.length === 0) return [];
+
+    const validated = diaryHighlightsArtifact(
+      candidates.map((c) => c.exchangeId),
+      selectionContext.maxSelections,
+    ).decodeAcceptedValue(result);
+    if (validated.status !== "valid") {
+      throw new Error(`House returned invalid diary highlight selection: ${validated.message}`);
+    }
+    return validated.value.selected.map((item) => item.exchangeId);
+  }
+
+  /** Emit one selected diary Q&A highlight (House question + contestant answer) into viewer dialogue. */
+  async emitSelectedHighlight(
+    precedingPhase: Phase,
+    round: number,
+    exchangeId: string,
+  ): Promise<boolean> {
+    const candidates = this.getSessionCandidates(precedingPhase, round);
+    const candidate = candidates.find((item) => item.exchangeId === exchangeId);
+    if (!candidate) return false;
+    await this.beforeAcceptedCommit?.();
+    const highlightId = buildDiaryHighlightId(round, precedingPhase, candidate.exchangeId);
+    this.logger.logDiaryHighlight({
+      round,
+      highlight: {
+        highlightId,
+        role: "question",
+        playerId: candidate.playerId,
+        ...(candidate.isJuror ? { isJuror: true } : {}),
+        precedingPhase,
+        exchangeIndex: candidate.exchangeIndex,
+      },
+      text: candidate.question,
+    });
+    this.logger.logDiaryHighlight({
+      round,
+      highlight: {
+        highlightId,
+        role: "answer",
+        playerId: candidate.playerId,
+        ...(candidate.isJuror ? { isJuror: true } : {}),
+        precedingPhase,
+        exchangeIndex: candidate.exchangeIndex,
+      },
+      text: candidate.answer,
+      ...(candidate.thinking ? { thinking: candidate.thinking } : {}),
+      ...(candidate.reasoningContext ? { reasoningContext: candidate.reasoningContext } : {}),
+    });
+    return true;
+  }
+
+  /** Convenience for non-durable / classic games: curate and emit highlights in one call. */
+  async curateAndEmitHighlights(
+    ctx: PhaseRunnerContext,
+    precedingPhase: Phase,
+    round: number = this.gameState.round,
+  ): Promise<string[]> {
+    const selectedIds = await this.selectSessionHighlights(ctx, precedingPhase, round);
+    for (const exchangeId of selectedIds) {
+      await this.emitSelectedHighlight(precedingPhase, round, exchangeId);
+    }
+    return selectedIds;
   }
 
   private sessionEventSequence(): number {

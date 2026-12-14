@@ -84,7 +84,9 @@ export async function fetchReplay(
   token: string | undefined,
   signal: AbortSignal,
   fetcher:typeof fetch=fetch,
+  init?: { method?: "GET" | "POST"; body?: unknown },
 ): Promise<Response> {
+  const isPost = init?.method === "POST";
   for (let redirect = 0; redirect < 6; redirect++) {
     // Resolve before deciding whether this request may receive the API token.
     url = new URL(resolvePublicMediaUrl(url.toString()));
@@ -94,15 +96,19 @@ export async function fetchReplay(
       url.password
     )
       throw new Error("Unsupported asset URL");
+    const headers: Record<string, string> =
+      token && url.origin === api.origin
+        ? { Authorization: `Bearer ${token}` }
+        : {};
+    if (isPost) headers["Content-Type"] = "application/json";
     const response = await fetcher(url, {
-      headers:
-        token && url.origin === api.origin
-          ? { Authorization: `Bearer ${token}` }
-          : {},
+      ...(isPost ? { method: "POST", body: JSON.stringify(init.body) } : {}),
+      headers,
       redirect: "manual",
       signal,
     });
     if ([301, 302, 303, 307, 308].includes(response.status)) {
+      if (isPost) throw new Error(`Replay POST redirected (${response.status}) at ${url.origin}${url.pathname}`);
       const location = response.headers.get("location");
       if (!location) throw new Error("Asset redirect has no location");
       url = new URL(location, url);
@@ -214,7 +220,7 @@ export class ReplayAssets {
       if (
         typeof item === "string" &&
         (/url$|^src$/i.test(key) ||
-          /wolfForms|portraits|fullBodyReferences/.test(parent)) &&
+          /wolfForms|portraits|fullBodies|fullBodyReferences/.test(parent)) &&
         /^(https?:\/\/|\/)/.test(item)
       )
         return this.cache(item);

@@ -8,6 +8,7 @@ import { VoteLedger } from "./vote-presentation";
 
 export function FormatEmpowerVoteStage({
   compact = false,
+  hideArt = false,
   empoweredId,
   counts,
   roster,
@@ -17,6 +18,7 @@ export function FormatEmpowerVoteStage({
   receipts,
 }: {
   compact?: boolean;
+  hideArt?: boolean;
   empoweredId: string | null;
   counts: Readonly<Record<string, number>>;
   roster: readonly FormatPresentationRosterPlayer[];
@@ -42,11 +44,13 @@ export function FormatEmpowerVoteStage({
     const resolutionLabel = resolutionMethod === "wheel" ? "Wheel decision" : resolutionMethod === "revote" ? "Runoff result" : resolutionMethod === "manual" ? "Manual decision" : null;
     const detail = [otherVotes > 0 ? `Other votes: ${otherVotes}` : null, resolutionLabel].filter(Boolean).join(" · ");
     return <section data-format-cue={empoweredId ? "empowered_tally" : "empowered_tie"} data-compact-empower aria-label="Empower result" className="flex min-h-0 flex-1 flex-col text-center">
-      <h2 className="mb-1 shrink-0 text-sm font-semibold leading-tight [overflow-wrap:anywhere] [text-shadow:0_1px_12px_black] sm:text-base">{empoweredId ? `${playerName(empoweredId, names)} is Empowered` : `${featured.length}-way tie for Empower`}{sharedCount && <span className="font-normal text-amber-200"> · {counts[featured[0]!.id]} vote{counts[featured[0]!.id] === 1 ? "" : "s"} each</span>}</h2>
+      <header className="mb-1 shrink-0">
+        <h2 className="text-sm font-semibold leading-tight [overflow-wrap:anywhere] [text-shadow:0_1px_12px_black] sm:text-base">{empoweredId ? `${playerName(empoweredId, names)} is Empowered` : `${featured.length}-way tie for Empower`}{sharedCount && <span className="font-normal text-amber-200"> · {counts[featured[0]!.id]} vote{counts[featured[0]!.id] === 1 ? "" : "s"} each</span>}</h2>
+        {detail && <p className="mt-0.5 text-xs text-white/80 [text-shadow:0_1px_12px_black]">{detail}</p>}
+      </header>
       <div aria-label="Result players" className="grid min-h-0 flex-1 gap-1" style={{gridTemplateColumns:"repeat(auto-fit, minmax(min(100%, 80px), 1fr))",gridAutoRows:sharedCount ? "minmax(28px, 1fr)" : "minmax(36px, 1fr)"}}>
-        {featured.map(player => <EmpowerResultPlayer key={player.id} player={player} votes={counts[player.id] ?? 0} sharedCount={sharedCount} />)}
+        {featured.map(player => <EmpowerResultPlayer key={player.id} player={player} votes={counts[player.id] ?? 0} sharedCount={sharedCount} hideArt={hideArt} />)}
       </div>
-      {detail && <p className="mt-1 shrink-0 text-xs text-white/80 [text-shadow:0_1px_12px_black]">{detail}</p>}
     </section>;
   }
 
@@ -117,12 +121,12 @@ function playerName(
   return names.get(playerId) ?? playerId;
 }
 
-function EmpowerResultPlayer({player, votes, sharedCount}: {player:FormatPresentationRosterPlayer; votes:number; sharedCount:boolean}) {
+function EmpowerResultPlayer({player, votes, sharedCount, hideArt = false}: {player:FormatPresentationRosterPlayer; votes:number; sharedCount:boolean; hideArt?:boolean}) {
   const [missingBody, setMissingBody] = useState<string | null>(null);
   const body = player.fullBodyReferenceUrl && player.fullBodyReferenceUrl !== missingBody ? player.fullBodyReferenceUrl : null;
   return <div data-empower-total={player.id} className={styles.cell}>
     <div className={`${styles.content} ${body ? styles.withBody : ""}`}>
-      {body && <div className={styles.art} data-empower-fullbody>
+      {body && <div className={styles.art} data-empower-fullbody style={hideArt ? {visibility: "hidden"} : undefined}>
         {/* eslint-disable-next-line @next/next/no-img-element -- frozen character art, displayed without cropping */}
         <img src={body} alt={player.name} onError={event=>void characterImageError(event,()=>setMissingBody(body))} />
       </div>}

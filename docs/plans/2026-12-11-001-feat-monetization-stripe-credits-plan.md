@@ -134,7 +134,7 @@ Generated via `stripe_implementation_planner` (`iguide_61VvKLHte9qLkQb91412QlHmo
     - `payment_method.attached`, `payment_method.detached` *(optional display sync)*
 
 - **Database Schema & Migrations (`packages/api/src/db/schema.ts` + `billing-schema.ts`):**
-  - Migration `0212_stripe_billing_and_credits.sql` is **pure environment-agnostic DDL** (no sandbox IDs seeded into production DB).
+  - Migration `0213_stripe_billing_and_credits.sql` is **pure environment-agnostic DDL** (no sandbox IDs seeded into production DB).
   - `billing_catalog_items` stores per-environment (`stripe_mode`: `test` | `live`) Stripe product/price mappings synced directly from Stripe Product metadata (`app: "the-house"`, `catalog_key`, `kind`, `credits`, `sort_order`, `plan_id`, `rollover_cap_multiplier`) via `bun run billing:sync-catalog` (or `POST /api/admin/billing/sync-catalog`). Rotated prices stay as `active_for_checkout = false` so grandfathered renewals continue validating cleanly.
   - Doppler / AWS SSM store **only** the 2 secrets (`STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`), never catalog Price IDs.
   - `billing_customers` (`user_id`, `stripe_mode`, `stripe_customer_id`, timestamps).

@@ -293,3 +293,288 @@ test("new alliance narration at an already-ready event head waits for its own au
   expect(after).toHaveLength(prior.length + 1);
   for (const clip of prior) expect(after.find(row => row.id === clip.id)?.activeVersionId).toBe(clip.activeVersionId);
 }, 30_000);
+
+test("previewAudioTrack reports per-clip status counts across queued, partial-failure, interrupted, and ready tracks", async () => {
+  const { previewAudioTrack, retryAudioTrack } = await import("../services/audio-tracks.js");
+  const track = await fixture();
+
+  const initialPreview = await previewAudioTrack(db, track.gameId);
+  const totalClips = initialPreview.source.lines.length;
+  expect(totalClips).toBeGreaterThanOrEqual(2);
+  expect(initialPreview.existing).toHaveLength(1);
+  expect(initialPreview.existing[0]).toMatchObject({
+    id: track.id,
+    status: "queued",
+    clipCounts: {
+      total: totalClips,
+      ready: 0,
+      pending: totalClips,
+      generating: 0,
+      failed: 0,
+    },
+  });
+
+  // Complete first clip and fail second clip -> ready: 1, failed: 1
+  let callIndex = 0;
+  await runAudioTrack(db, async (recipe) => {
+    callIndex++;
+    if (callIndex === 1) return success(recipe);
+    throw new AudioProviderFailure("fixture failure", false, {});
+  }, undefined, track.id);
+
+  const failedPreview = await previewAudioTrack(db, track.gameId);
+  expect(failedPreview.existing[0]).toMatchObject({
+    id: track.id,
+    status: "failed",
+    clipCounts: {
+      total: totalClips,
+      ready: 1,
+      failed: 1,
+      generating: 0,
+      pending: totalClips - 2,
+    },
+  });
+
+  // Simulate an interrupted mid-clip worker crash (clip left in generating without activeVersionId)
+  const clipRows = await db.select().from(schema.gameAudioClips).where(eq(schema.gameAudioClips.trackId, track.id));
+  const missingClip = clipRows.find((clip) => clip.activeVersionId === null)!;
+  await db.update(schema.gameAudioClips).set({ status: "generating" }).where(eq(schema.gameAudioClips.id, missingClip.id));
+
+  const interruptedPreview = await previewAudioTrack(db, track.gameId);
+  expect(interruptedPreview.existing[0]).toMatchObject({
+    id: track.id,
+    status: "failed",
+    clipCounts: {
+      total: totalClips,
+      ready: 1,
+      failed: 0,
+      generating: 1,
+      pending: totalClips - 2,
+    },
+  });
+
+  await retryAudioTrack(db, track.gameId, track.id);
+  await runAudioTrack(db, success, undefined, track.id);
+  const readyPreview = await previewAudioTrack(db, track.gameId);
+  expect(readyPreview.existing[0]).toMatchObject({
+    id: track.id,
+    status: "ready",
+    clipCounts: {
+      total: totalClips,
+      ready: totalClips,
+      pending: 0,
+      generating: 0,
+      failed: 0,
+    },
+  });
+});
+
+test("backfill continues past isolated clip failures and circuit-breaks after 5 consecutive provider failures", async () => {
+  const { previewAudioTrack, retryAudioTrack } = await import("../services/audio-tracks.js");
+  const { HOUSE_VOICE, assignPlayerVoice } = await import("@influence/engine/voice-catalog");
+  const { audioRecipe, audioSourceHash } = await import("../services/audio-source.js");
+
+  // 1) Isolated clip #1 failure does not block clips #2 and #3 on a backfill track.
+  const gameId = crypto.randomUUID();
+  await db.insert(schema.games).values({ id: gameId, slug: `iso-${gameId.slice(0, 8)}`, gameKind: "werewolf", status: "completed", config: "{}" });
+  const playerVoice = assignPlayerVoice("iso-player", "male", "orion");
+  const voices = { house: HOUSE_VOICE, p1: playerVoice };
+  const lines = [1, 2, 3].map((n) => ({
+    momentId: `clip-${n}`,
+    speakerId: "p1",
+    context: "speech" as const,
+    text: `Line ${n}`,
+    synthesisText: `Line ${n}`,
+    eventSequence: n * 10,
+    audiences: ["public" as const],
+  }));
+  const [track] = await db.insert(schema.gameAudioTracks).values({
+    gameId,
+    mode: "backfill",
+    voices: await storeJson(voices),
+    manifest: await storeJson({ version: 1, gameId, throughEventSequence: 30, lines }),
+    budgetUsd: 5,
+    throughEventSequence: 30,
+  }).returning();
+  for (const line of lines) {
+    const recipe = audioRecipe(line, playerVoice);
+    await db.insert(schema.gameAudioClips).values({
+      trackId: track!.id,
+      momentId: line.momentId,
+      sourceHash: audioSourceHash(line),
+      recipeHash: sha256StableJson(recipe),
+      recipe: await storeJson(recipe),
+    });
+  }
+
+  let calls = 0;
+  await runAudioTrack(db, async (recipe) => {
+    calls++;
+    if (recipe.text === "Line 1") throw new AudioProviderFailure("xAI audio request failed (400): invalid text", false, { status: 400 }, { status: 400 });
+    return success(recipe);
+  }, undefined, track!.id);
+
+  expect(calls).toBe(3);
+  const partial = await previewAudioTrack(db, gameId);
+  expect(partial.existing[0]).toMatchObject({
+    id: track!.id,
+    status: "failed",
+    error: "xAI audio request failed (400): invalid text",
+    clipCounts: { total: 3, ready: 2, failed: 1, pending: 0, generating: 0 },
+  });
+
+  // Explicit retry generates only the 1 failed clip.
+  await retryAudioTrack(db, gameId, track!.id);
+  await runAudioTrack(db, async (recipe) => { calls++; return success(recipe); }, undefined, track!.id);
+  expect(calls).toBe(4);
+  const done = await previewAudioTrack(db, gameId);
+  expect(done.existing[0]).toMatchObject({ status: "ready", clipCounts: { total: 3, ready: 3, failed: 0, pending: 0, generating: 0 } });
+
+  // 2) 5 consecutive hard failures on the same provider trip the breaker and leave remaining clips pending.
+  const breakerGameId = crypto.randomUUID();
+  await db.insert(schema.games).values({ id: breakerGameId, slug: `brk-${breakerGameId.slice(0, 8)}`, gameKind: "werewolf", status: "completed", config: "{}" });
+  const breakerLines = [1, 2, 3, 4, 5, 6, 7].map((n) => ({
+    momentId: `brk-${n}`,
+    speakerId: "p1",
+    context: "speech" as const,
+    text: `Breaker ${n}`,
+    synthesisText: `Breaker ${n}`,
+    eventSequence: n * 10,
+    audiences: ["public" as const],
+  }));
+  const [breakerTrack] = await db.insert(schema.gameAudioTracks).values({
+    gameId: breakerGameId,
+    mode: "backfill",
+    voices: await storeJson(voices),
+    manifest: await storeJson({ version: 1, gameId: breakerGameId, throughEventSequence: 70, lines: breakerLines }),
+    budgetUsd: 5,
+    throughEventSequence: 70,
+  }).returning();
+  for (const line of breakerLines) {
+    const recipe = audioRecipe(line, playerVoice);
+    await db.insert(schema.gameAudioClips).values({
+      trackId: breakerTrack!.id,
+      momentId: line.momentId,
+      sourceHash: audioSourceHash(line),
+      recipeHash: sha256StableJson(recipe),
+      recipe: await storeJson(recipe),
+    });
+  }
+
+  let breakerCalls = 0;
+  await runAudioTrack(db, async () => {
+    breakerCalls++;
+    throw new AudioProviderFailure("xAI audio request failed (400): bad request", false, { status: 400 }, { status: 400 });
+  }, undefined, breakerTrack!.id);
+
+  expect(breakerCalls).toBe(5);
+  const breakerPreview = await previewAudioTrack(db, breakerGameId);
+  expect(breakerPreview.existing[0]).toMatchObject({
+    status: "failed",
+    clipCounts: { total: 7, ready: 0, failed: 5, pending: 2, generating: 0 },
+  });
+
+  // 3) Local worker infrastructure errors (e.g. ENOSPC / missing binary) abort the track immediately
+  // after 1 clip without purchasing more audio, while invalid provider MP3 bytes isolate only the bad clip.
+  const localErrGameId = crypto.randomUUID();
+  await db.insert(schema.games).values({ id: localErrGameId, slug: `loc-${localErrGameId.slice(0, 8)}`, gameKind: "werewolf", status: "completed", config: "{}" });
+  const localLines = [1, 2, 3].map((n) => ({
+    momentId: `loc-${n}`,
+    speakerId: "p1",
+    context: "speech" as const,
+    text: `Local ${n}`,
+    synthesisText: `Local ${n}`,
+    eventSequence: n * 10,
+    audiences: ["public" as const],
+  }));
+  const [localTrack] = await db.insert(schema.gameAudioTracks).values({
+    gameId: localErrGameId,
+    mode: "backfill",
+    voices: await storeJson(voices),
+    manifest: await storeJson({ version: 1, gameId: localErrGameId, throughEventSequence: 30, lines: localLines }),
+    budgetUsd: 5,
+    throughEventSequence: 30,
+  }).returning();
+  for (const line of localLines) {
+    const recipe = audioRecipe(line, playerVoice);
+    await db.insert(schema.gameAudioClips).values({
+      trackId: localTrack!.id,
+      momentId: line.momentId,
+      sourceHash: audioSourceHash(line),
+      recipeHash: sha256StableJson(recipe),
+      recipe: await storeJson(recipe),
+    });
+  }
+
+  let localErrCalls = 0;
+  await runAudioTrack(db, async () => {
+    localErrCalls++;
+    throw new Error("ENOSPC: no space left on device");
+  }, undefined, localTrack!.id);
+  expect(localErrCalls).toBe(1);
+  const localErrPreview = await previewAudioTrack(db, localErrGameId);
+  expect(localErrPreview.existing[0]).toMatchObject({
+    status: "failed",
+    error: "ENOSPC: no space left on device",
+    clipCounts: { total: 3, ready: 0, failed: 1, pending: 2, generating: 0 },
+  });
+
+  // Corrupt provider MP3 bytes (InvalidAudioArtifactError from ffprobe) isolate clip 1 and still finish clips 2-3.
+  await retryAudioTrack(db, localErrGameId, localTrack!.id);
+  let probeCalls = 0;
+  await runAudioTrack(db, async (recipe) => {
+    probeCalls++;
+    if (recipe.text === "Local 1") {
+      return { bytes: new TextEncoder().encode("not-a-valid-mp3"), evidence: { fixture: true } };
+    }
+    return success(recipe);
+  }, undefined, localTrack!.id);
+  expect(probeCalls).toBe(3);
+  const corruptPreview = await previewAudioTrack(db, localErrGameId);
+  expect(corruptPreview.existing[0]).toMatchObject({
+    status: "failed",
+    clipCounts: { total: 3, ready: 2, failed: 1, pending: 0, generating: 0 },
+  });
+
+  // 4) Local measureAudio() infrastructure failure (e.g. broken TMPDIR / mkdtemp ENOENT) also aborts immediately
+  // after 1 clip rather than isolating and buying clips 2-3.
+  const probeInfraGameId = crypto.randomUUID();
+  await db.insert(schema.games).values({ id: probeInfraGameId, slug: `pinf-${probeInfraGameId.slice(0, 8)}`, gameKind: "werewolf", status: "completed", config: "{}" });
+  const [probeInfraTrack] = await db.insert(schema.gameAudioTracks).values({
+    gameId: probeInfraGameId,
+    mode: "backfill",
+    voices: await storeJson(voices),
+    manifest: await storeJson({ version: 1, gameId: probeInfraGameId, throughEventSequence: 30, lines: localLines }),
+    budgetUsd: 5,
+    throughEventSequence: 30,
+  }).returning();
+  for (const line of localLines) {
+    const recipe = audioRecipe(line, playerVoice);
+    await db.insert(schema.gameAudioClips).values({
+      trackId: probeInfraTrack!.id,
+      momentId: line.momentId,
+      sourceHash: audioSourceHash(line),
+      recipeHash: sha256StableJson(recipe),
+      recipe: await storeJson(recipe),
+    });
+  }
+
+  let probeInfraCalls = 0;
+  const previousTmpDir = process.env.TMPDIR;
+  process.env.TMPDIR = `/nonexistent-house-audio-tmp-${crypto.randomUUID()}`;
+  try {
+    await runAudioTrack(db, async (recipe) => {
+      probeInfraCalls++;
+      return { bytes: (await success(recipe)).bytes, evidence: { fixture: true } };
+    }, undefined, probeInfraTrack!.id);
+  } finally {
+    if (previousTmpDir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previousTmpDir;
+  }
+  expect(probeInfraCalls).toBe(1);
+  const probeInfraPreview = await previewAudioTrack(db, probeInfraGameId);
+  expect(probeInfraPreview.existing[0]).toMatchObject({
+    status: "failed",
+    clipCounts: { total: 3, ready: 0, failed: 0, pending: 2, generating: 1 },
+  });
+});

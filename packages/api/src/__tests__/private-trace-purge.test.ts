@@ -14,6 +14,7 @@ import {
   purgeEligiblePrivateTraces,
   redactPrivateTraceManifest,
 } from "../services/private-trace-purge.js";
+import { runPurgePrivateTracesCli } from "../scripts/purge-private-traces.js";
 import { PrivateTraceReadModel } from "../services/private-trace-read-model.js";
 import {
   PRIVATE_TRACE_CONTENT_TYPE,
@@ -646,5 +647,80 @@ describe("private trace retention and audited purge execution (R4)", () => {
       .where(eq(schema.gameEvidenceManifests.id, activeWrite.manifestId));
     expect(stillRetryable?.redactionStatus).toBe("redacted");
     expect(stillRetryable?.storageKey).toBe(activeWrite.storage.key);
+  });
+
+  test("runPurgePrivateTracesCli reports exact dry-run totals, drains across batches without retrying failed rows in the same run, and bootstraps AWS DB lifecycle", async () => {
+    const evalNow = new Date();
+    const expiredAt = new Date(evalNow.getTime() - 24 * 60 * 60 * 1000).toISOString();
+
+    const writes = [];
+    for (let i = 0; i < 3; i += 1) {
+      const written = await writePrivateDecisionTrace(
+        db,
+        {
+          gameId,
+          ownerEpoch,
+          trace: makeTrace(gameId, ownerEpoch, `dec-drain-${i}`, expiredAt),
+          expiresAt: expiredAt,
+        },
+        { storage },
+      );
+      expect(written.ok).toBe(true);
+      if (!written.ok) return;
+      writes.push(written);
+    }
+    const totalExpectedBytes = writes.reduce((sum, item) => sum + item.metadata.byteLength, 0);
+
+    const calls: string[] = [];
+    const deps = {
+      loadSsmEnvironment: async () => {
+        calls.push("loadSsm");
+        return { loadedKeys: 0, path: null };
+      },
+      isAwsDbSecretConfiguredFn: () => false,
+      resolveDatabaseUrlFn: () => "postgres://test",
+      createDBFn: () => db,
+      waitForDatabaseReadyFn: async () => {
+        calls.push("waitReady");
+      },
+      closeDBFn: async () => {
+        calls.push("closeDB");
+      },
+      storage,
+      now: () => evalNow,
+    };
+
+    // Dry run with limit 1 still reports full backlog totals across all 3 rows
+    const drySummary = await runPurgePrivateTracesCli(["--dry-run", "--limit", "1"], deps);
+    expect(drySummary.ok).toBe(true);
+    expect(drySummary.eligibleCount).toBe(1);
+    expect(drySummary.totalEligibleCount).toBe(3);
+    expect(drySummary.totalEligibleByteLength).toBe(totalExpectedBytes);
+    expect(drySummary.remainingLikely).toBe(true);
+    expect(calls).toEqual(["loadSsm", "waitReady", "closeDB"]);
+
+    // Fault the first object so batch 1 has 1 failure + 1 success, then batch 2 drains the 3rd without double-counting the 1st
+    storage.failDeleteKeys.add(writes[0]!.storage.key);
+    const drainSummary = await runPurgePrivateTracesCli(
+      ["--drain", "--limit", "2", "--max-batches", "5"],
+      deps,
+    );
+    expect(drainSummary.ok).toBe(false);
+    expect(drainSummary.batchesRun).toBe(2);
+    expect(drainSummary.purgedCount).toBe(2);
+    expect(drainSummary.failedCount).toBe(1);
+    expect(drainSummary.failed.map((f) => f.manifestId)).toEqual([writes[0]!.manifestId]);
+    expect(drainSummary.purgedByteLength).toBe(
+      writes[1]!.metadata.byteLength + writes[2]!.metadata.byteLength,
+    );
+
+    // Clear the fault and drain the remaining 1 row cleanly
+    storage.failDeleteKeys.delete(writes[0]!.storage.key);
+    const finalDrain = await runPurgePrivateTracesCli(["--drain", "--limit", "2"], deps);
+    expect(finalDrain.ok).toBe(true);
+    expect(finalDrain.purgedCount).toBe(1);
+    expect(finalDrain.failedCount).toBe(0);
+    expect(finalDrain.purgedByteLength).toBe(writes[0]!.metadata.byteLength);
+    expect(finalDrain.remainingLikely).toBe(false);
   });
 });

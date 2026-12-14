@@ -169,9 +169,13 @@ completion also waits. Influence's required gate is outside the optional,
 error-swallowing projection callback. Neither game receives audio, tags or URLs
 in contestant context.
 
-Studio's Recordings panel previews the full-track count, frozen voices and price.
+Studio's Recordings panel previews the full-track count, frozen voices and price, and displays per-clip progress counts (`ready`, `pending`, `generating`/`interrupted`, `failed`) while tracks run or after a failure (`GET /api/admin/production/games/:id/audio` and MCP `read_production_audio`).
 For an originally non-audio completed game, Generate full audio track explicitly
-queues its first track; reopening Studio never generates it. Ready tracks publish
+queues its first track; reopening Studio never generates it. On AWS serverless,
+`HouseJobWorker` Lambda offloads claimable `audio_track` synthesis and batch
+ingestion to ECS Fargate (`dist/run-job.js` via `house-game-launch`) so large
+tracks never hit Lambda's 15-minute ceiling while stateless zero-DB Gemini Batch
+polling remains on Lambda. Ready tracks publish
 automatically. Retry missing clips uses the same frozen recipes. For a suspended
 live game, finish retrying and then choose Resume game with ready audio. That
 separate operation checks the exact failed owner and never clears an unrelated
@@ -326,7 +330,7 @@ Migration `0189_gemini_tts_delivery_mode.sql` adds `gemini_delivery_mode` (`flex
 - **Dual-provider gendered catalog (`@influence/engine/voice-catalog`):** Adds Google's 30 featured prebuilt studio voices (`google-*`, 16 male and 14 female) alongside the 27 player-eligible xAI voices (57 player voices total: 34 male, 23 female; `helios` stays reserved for the House until auditioned). `VOICE_ASSIGNMENT_VERSION = 2` rotates new automatic defaults across both providers while respecting declared character gender; existing persisted `agent_voices` rows and frozen track snapshots are never recomputed. Per-voice `auditionVersion` preserves existing xAI samples so only the 30 Gemini samples require preparation (`prepareVoiceSamples(db, { provider: "google" })`).
 - **Delivery translation (`compileGeminiAudioDelivery`):** Translates parsed xAI annotations and canonical context (`speech`, `night-speech`, `thinking`, `night-thinking`) into Gemini's turn-level `speech_metadata.style` and `<...>` vocal-burst tags without altering LLM prompts, clean dialogue text, or xAI recipe hashes.
 - **Execution & transcode (`audio-provider.ts`, `audio-gemini-batch.ts`):**
-  - Synchronous calls target `POST /v1beta/interactions` on `gemini-3.8-flash-tts` with `service_tier: "flex"` (or Standard on `standard` mode or the final attempt of `flex_fallback`, which live Audio Mode tracks use by default). A 60-second lease heartbeat keeps worker leases fresh across slow Flex responses.
+  - Synchronous calls target `POST /v1beta/interactions` on `gemini-3.8-flash-tts` with `service_tier: "flex"` (or Standard on `standard` mode or the final attempt of `flex_fallback`, which live Audio Mode tracks use by default). A 60-second lease heartbeat keeps worker leases fresh across slow Flex responses. HTTP `429` responses remain unbilled (never consuming `attempts` or `reserved_characters`); backfills retry up to 12 times with exponential backoff climbing to 15-minute delayed SQS wakeups (waiting in-process up to 65s on Fargate before deferring) while letting healthy clips on the other provider complete and isolating individual non-fatal clip failures (circuit-breaking a provider after 5 consecutive hard failures).
   - Backfills let the producer choose `flex` (default, 50% off), `batch` (true Gemini Batch API via `generateContent` JSONL Files API with stateless delayed SQS polling that keeps Aurora at 0 ACU while pending, 50% off), `flex_fallback`, or `standard` in Studio and `generate_production_audio`, with optional delivery-mode override on retry.
   - Returned 24 kHz WAV / PCM audio is transcoded via `ffmpeg` (codec conversion only, no DSP) to 44.1 kHz / 192 kbps MP3 and probed with `ffprobe` (`measureAudio`) so viewer, Studio, and Remotion exports stay identical. `dist/check-audio-runtime.js` verifies both WAV→MP3 transcoding and `ffprobe`.
   - Pre-dispatch estimates budget conservatively against Jan 1, 2027 rates (\$20/1M chars Flex/Batch, \$40/1M chars Standard, 2× Flex + 1× Standard for `flex_fallback`), and `reserveLocalTaskAudio` routes Gemini clips to `googleUsd`.

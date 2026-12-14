@@ -355,7 +355,7 @@ export const creditLedgerEntries = pgTable(
 
 /**
  * Default False Floor LLC sandbox (`acct_1Ulw3R2QlHmoCOWy`) Stripe catalog rows.
- * Seeded in migration 0212 and in test-utils setupTestDB().
+ * Used as fixtures in test-utils setupTestDB().
  */
 export const DEFAULT_SANDBOX_BILLING_CATALOG_ITEMS: ReadonlyArray<
   typeof billingCatalogItems.$inferInsert

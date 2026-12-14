@@ -4,8 +4,30 @@ import type {SceneFrame} from "@/app/games/[slug]/components/visual-scene-layout
 import {ThoughtBubble, useSceneThinking} from "./watch-thinking";
 import {useBubbleTypography} from "./use-bubble-typography";
 
-/** Screen-space camera: normal framing is unchanged outside a thought shot. */
-export function thinkingFocus(width: number, height: number, face: SceneFrame, progress: number, portrait = false, reducedMotion = false, faceSide?: "left" | "right", fitShortFrame = false) {
+const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
+
+/**
+ * Screen-space layered camera for thinking shots: normal framing is unchanged outside a thought shot.
+ *
+ * When a stage separates background and foreground layers (`layered = true`, the default for
+ * composed/solo/diary/format stages), the distant background scales slower with depth parallax and
+ * stays strictly pinned to all four viewport edges (zero top/bottom/side letterboxing), while the
+ * foreground character translates down and scales up into the spotlight for a realistic 3D dolly-in.
+ *
+ * When a stage renders a single baked scene (`layered = false`, e.g. Visual Mode), `mediaStyle`
+ * clamps to all four viewport edges and updates `head` to match so there is still zero letterboxing.
+ */
+export function thinkingFocus(
+  width: number,
+  height: number,
+  face: SceneFrame,
+  progress: number,
+  portrait = false,
+  reducedMotion = false,
+  faceSide?: "left" | "right",
+  fitShortFrame = false,
+  layered = true,
+) {
   const margin = 20, gap = 24;
   const compact = fitShortFrame && height < 340 && width >= height;
   const beside = (width >= 640 || compact) && width >= height;
@@ -19,15 +41,48 @@ export function thinkingFocus(width: number, height: number, face: SceneFrame, p
   const zoom = Math.max(1.12, Math.min(portrait ? 1.65 : 7, square * .58 / Math.max(1, face.width, face.height)));
   const amount = reducedMotion ? (progress > 0 ? 1 : 0) : progress;
   const scale = 1 + (zoom - 1) * amount;
-  const x = (target.x - source.x * zoom) * amount;
-  const y = (target.y - source.y * zoom) * amount;
+  const rawX = (target.x - source.x * zoom) * amount;
+  const rawY = (target.y - source.y * zoom) * amount;
+
+  const minX = Math.min(0, width - width * scale);
+  const minY = Math.min(0, height - height * scale);
+  const x = layered ? rawX : clamp(rawX, minX, 0);
+  const y = layered ? rawY : clamp(rawY, minY, 0);
   const head = {x:source.x * scale + x, y:source.y * scale + y};
+
+  // Distant background depth plane: slower dolly zoom + strictly edge-pinned (zero letterboxing).
+  const bgDepth = 0.42;
+  const bgZoom = 1 + Math.max(0.18, (zoom - 1) * bgDepth);
+  const bgScale = 1 + (bgZoom - 1) * amount;
+  const rawBgX = (target.x - source.x * bgZoom) * amount * bgDepth + (width / 2) * (1 - bgScale) * (1 - bgDepth);
+  const rawBgY = (target.y - source.y * bgZoom) * amount * bgDepth + (height / 2) * (1 - bgScale) * (1 - bgDepth);
+  const bgX = clamp(rawBgX, Math.min(0, width - width * bgScale), 0);
+  const bgY = clamp(rawBgY, Math.min(0, height - height * bgScale), 0);
+
+  // Nested foreground transform relative to the background camera so T_bg * T_rel = T_fg exactly.
+  const relScale = scale / bgScale;
+  const relX = (x - bgX) / bgScale;
+  const relY = (y - bgY) / bgScale;
+
   const box: SceneFrame = {left:beside ? faceOnRight ? left : left + square + gap : margin, top:beside ? Math.max(margin,(height - Math.min(480,height - margin * 2)) / 2) : top + square + gap,
     width:textWidth, height:Math.max(0,beside ? Math.min(480,height - margin * 2) : height - (top + square + gap) - margin)};
   // Reduced motion cuts to a still close-up instead of animating the camera.
   const radius = Math.max(24, Math.max(face.width,face.height) * scale * .7);
   const mediaStyle: CSSProperties = {transformOrigin:"0 0", transform:`translate(${x}px, ${y}px) scale(${scale})`};
-  return {box, head, radius, mediaStyle, progress, faceOnRight};
+  const backgroundStyle: CSSProperties = {transformOrigin:"0 0", transform:`translate(${bgX}px, ${bgY}px) scale(${bgScale})`};
+  const relativeForegroundStyle: CSSProperties = {transformOrigin:"0 0", transform:`translate(${relX}px, ${relY}px) scale(${relScale})`};
+  return {
+    box,
+    head,
+    radius,
+    mediaStyle,
+    backgroundStyle,
+    relativeForegroundStyle,
+    backgroundTransform: { x: bgX, y: bgY, scale: bgScale },
+    foregroundTransform: { x, y, scale },
+    progress,
+    faceOnRight,
+  };
 }
 export type ThinkingFocusLayout = ReturnType<typeof thinkingFocus>;
 

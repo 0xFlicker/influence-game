@@ -17,6 +17,8 @@ export type {
 } from "./engine-fallback";
 export * from "./alliance-introductions";
 export * from "./alliance-introduction-presentation";
+export * from "./diary-highlights";
+export * from "./diary-highlight-presentation";
 export * from "./empower-revote-rules";
 export * from "./retrospective";
 export * from "./retrospective-progress";
@@ -706,6 +708,8 @@ export {
   ExactStructuredOutputRegistry,
   createExactStructuredOutputArtifact,
   measureLengthFeedback,
+  formatLengthRepairAssistantMessage,
+  formatLengthRepairFollowUp,
   formatLengthRepairNote,
   compileProviderNormalizer,
   exactStructuredOutputRegistry,

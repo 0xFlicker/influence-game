@@ -14,12 +14,22 @@ const GEMINI_MODE_LABELS: Record<GeminiDeliveryMode, string> = {
   standard: "Standard (full price, fastest)",
 };
 
+interface TrackClipCounts {
+  total: number;
+  ready: number;
+  pending: number;
+  generating: number;
+  failed: number;
+}
+
 interface TrackSummary {
   id: string;
   status: string;
   error: string | null;
   retryable: boolean;
   geminiDeliveryMode?: GeminiDeliveryMode;
+  retryAfterAt?: string | null;
+  clipCounts?: TrackClipCounts;
   batchState?: {
     jobName: string;
     state: string;
@@ -27,6 +37,32 @@ interface TrackSummary {
     lastPolledAt: string;
     pollCount: number;
   } | null;
+}
+
+function formatClipProgressPercent(counts: TrackClipCounts): number {
+  if (counts.total <= 0) return 0;
+  if (counts.ready >= counts.total) return 100;
+  return Math.min(99, Math.floor((counts.ready / counts.total) * 100));
+}
+
+function formatRemainingClipBreakdown(track: TrackSummary): string | null {
+  const counts = track.clipCounts;
+  if (!counts || counts.total <= 0) return null;
+  const remaining = Math.max(0, counts.total - counts.ready);
+  if (remaining === 0) return null;
+  const parts: string[] = [];
+  if (counts.generating > 0) {
+    parts.push(
+      track.batchState
+        ? `${counts.generating} in batch`
+        : track.status === "running"
+          ? `${counts.generating} generating`
+          : `${counts.generating} interrupted`,
+    );
+  }
+  if (counts.failed > 0) parts.push(`${counts.failed} failed`);
+  if (counts.pending > 0) parts.push(`${counts.pending} pending`);
+  return parts.length ? `${remaining} remaining (${parts.join(", ")})` : `${remaining} remaining`;
 }
 
 interface Preview {
@@ -118,27 +154,53 @@ export function AudioGenerationPanel({ root }: { root: string }) {
           </select>
         </label>
       )}
-      {data.tracks.length ? data.tracks.map(track => (
-        <div key={track.id} className={styles.audioPanel}>
-          <p role="status">
-            Audio: {track.status}
-            {data.hasGeminiClips && track.geminiDeliveryMode ? ` (${track.geminiDeliveryMode})` : ""}
-            {track.batchState
-              ? track.batchState.state === "JOB_STATE_RUNNING"
-                ? " · Batch running"
-                : track.batchState.state === "JOB_STATE_PENDING"
-                  ? " · Batch queued with Google"
-                  : ` · Batch ${track.batchState.state}`
-              : ""}
-          </p>
-          {track.error && <p role="alert">{track.error}</p>}
-          {track.retryable && (
-            <div className={styles.actions}>
-              <button disabled={busy} onClick={() => void generate(track.id)}>Retry missing clips</button>
-            </div>
-          )}
-        </div>
-      )) : (
+      {data.tracks.length ? data.tracks.map(track => {
+        const counts = track.clipCounts;
+        const hasCounts = Boolean(counts && counts.total > 0);
+        const remainingDetail = formatRemainingClipBreakdown(track);
+        const retryBackoffActive = Boolean(
+          track.status === "queued"
+          && track.retryAfterAt
+          && Date.parse(track.retryAfterAt) > Date.now(),
+        );
+        const batchPollLabel = track.batchState && track.batchState.pollCount > 0
+          ? ` (poll ${track.batchState.pollCount})`
+          : "";
+        return (
+          <div key={track.id} className={styles.audioPanel}>
+            <p role="status">
+              Audio: {track.status}
+              {data.hasGeminiClips && track.geminiDeliveryMode ? ` (${track.geminiDeliveryMode})` : ""}
+              {hasCounts && counts
+                ? ` · ${counts.ready} / ${counts.total} clips ready (${formatClipProgressPercent(counts)}%)`
+                : ""}
+              {track.batchState
+                ? track.batchState.state === "JOB_STATE_RUNNING"
+                  ? ` · Batch running${batchPollLabel}`
+                  : track.batchState.state === "JOB_STATE_PENDING"
+                    ? ` · Batch queued with Google${batchPollLabel}`
+                    : ` · Batch ${track.batchState.state}${batchPollLabel}`
+                : ""}
+            </p>
+            {hasCounts && counts && track.status !== "ready" && (
+              <progress
+                className={styles.audioProgress}
+                max={counts.total}
+                value={counts.ready}
+                aria-label={`Audio track progress: ${counts.ready} of ${counts.total} clips ready`}
+              />
+            )}
+            {remainingDetail && <p className={styles.audioProgressDetail}>{remainingDetail}</p>}
+            {retryBackoffActive && <p className={styles.audioProgressDetail}>Rate-limit backoff active — retrying automatically.</p>}
+            {track.error && <p role="alert">{track.error}</p>}
+            {track.retryable && (
+              <div className={styles.actions}>
+                <button disabled={busy} onClick={() => void generate(track.id)}>Retry missing clips</button>
+              </div>
+            )}
+          </div>
+        );
+      }) : (
         <div className={styles.actions}>
           <button disabled={busy || !data.clipCount} onClick={() => void generate()}>
             {busy ? "Starting…" : "Generate full audio track"}

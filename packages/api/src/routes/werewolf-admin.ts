@@ -11,6 +11,7 @@ import { requireAuth, requirePermission, type AuthEnv } from "../middleware/auth
 import { readWerewolfEvents } from "../services/werewolf-games.js";
 import { getAdminGameCostDetail } from "../services/admin-game-cost-detail.js";
 import { getGameCostSummaryMap } from "../services/provider-cost-accounting.js";
+import { isProviderSuspendedGame } from "../services/game-resume.js";
 import { readVisualRenderAccounting } from "../services/visual-render-journal.js";
 
 export function createWerewolfAdminRoutes(db: DrizzleDB) {
@@ -51,8 +52,23 @@ export function createWerewolfAdminRoutes(db: DrizzleDB) {
     if (!game) return c.json({ error: "Werewolf game not found" }, 404);
     if (!game.startedAt) return c.json({ error: "This game has not started. Open its Werewolf casting lobby.", href: `/games/${encodeURIComponent(game.slug)}` }, 409);
     const state = replayWerewolf(await readWerewolfEvents(db, game.id));
+    const parsedConfig = JSON.parse(game.config) as Record<string, unknown>;
+    const latestOwner = game.status === "suspended"
+      ? (await db.select({ failureReason: schema.gameRunOwners.failureReason })
+          .from(schema.gameRunOwners)
+          .where(eq(schema.gameRunOwners.gameId, game.id))
+          .orderBy(desc(schema.gameRunOwners.createdAt))
+          .limit(1))[0]
+      : undefined;
     const roles = c.get("userRoles") ?? [], permissions = c.get("userPermissions") ?? [];
-    return c.json({ id: game.id, slug: game.slug, status: game.status, visualPaused: Boolean(werewolfVisualPause(JSON.parse(game.config))), hidden: Boolean(game.hiddenAt), createdAt: game.createdAt, endedAt: game.endedAt,
+    return c.json({ id: game.id, slug: game.slug, status: game.status, visualPaused: Boolean(werewolfVisualPause(parsedConfig)),
+      providerSuspended: isProviderSuspendedGame({
+        status: game.status,
+        config: parsedConfig,
+        latestOwnerFailureReason: latestOwner?.failureReason,
+        hasSettlementOrResult: Boolean(state.outcome),
+      }),
+      hidden: Boolean(game.hiddenAt), createdAt: game.createdAt, endedAt: game.endedAt,
       snapshot: (() => { const view = projectWerewolfView(state, "omniscient"); return { rulesVersion: view.rulesVersion, day: view.day, phase: view.phase, cursor: view.cursor, players: view.players, outcome: view.outcome }; })(),
       capabilities: { stop: game.status === "in_progress" && permissions.includes("stop_game"), visibility: permissions.includes("hide_game"), production: roles.some(role => role === "producer" || role === "sysop") } });
   });

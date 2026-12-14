@@ -7,6 +7,7 @@ import { getMcpWebBaseUrl } from "../services/mcp-oauth";
 import { eligibleAgentContent } from "../services/agent-content-eligibility";
 import { providerModelInventory } from "../routes/provider-models";
 import { listPresentationRecordings } from "../services/puzzler/recordings";
+import { readPuzzlerMatchDiagnostics } from "../services/puzzler/diagnostics";
 import { PuzzlerError } from "../services/puzzler/journal";
 import { listCompetitionLibrary } from "../services/puzzler/operations";
 import { readPuzzlerScenePage } from "../services/puzzler/scene-source";
@@ -49,12 +50,74 @@ export async function editorRecordings(db: DrizzleDB, versionDigest: string) {
   const { matches } = await listPresentationRecordings(db, versionDigest);
   const origin = getMcpWebBaseUrl();
   return {
-    matches: matches.map(({ gameId, name, status, canRelease }) => ({
+    matches: matches.map(({ gameId, name, status, head, failure, failureCount, canRelease }) => ({
       recordingRef: shortRef("g", gameId),
       status,
+      head,
+      failure: failure ?? null,
+      failureCount,
       canRelease,
       watchUrl: new URL(status === "completed" ? gameReplayHref(name) : gameHref(name), origin).toString(),
       resultsUrl: status === "completed" ? new URL(gameResultsHref(name), origin).toString() : null,
+    })),
+  };
+}
+
+export async function editorDiagnostics(db: DrizzleDB, gameId: string) {
+  const diag = await readPuzzlerMatchDiagnostics(db, gameId);
+  return {
+    status: diag.status,
+    gameStatus: diag.gameStatus,
+    head: diag.head,
+    failure: diag.failure,
+    purpose: diag.purpose,
+    startedAt: diag.startedAt,
+    endedAt: diag.endedAt,
+    maxProviderCostUsd: diag.maxProviderCostUsd,
+    admissionError: diag.admissionError,
+    cost: diag.cost,
+    failures: diag.failures.map((item) => {
+      const detail: Record<string, unknown> = {};
+      if (item.error?.code) detail.code = item.error.code;
+      if (item.error?.status !== undefined) detail.status = item.error.status;
+      if (item.error?.privateDiagnostics !== undefined) detail.privateDiagnostics = item.error.privateDiagnostics;
+      if (item.error?.providerAttempt !== undefined) detail.providerAttempt = item.error.providerAttempt;
+      if (item.evidenceError) detail.evidenceError = item.evidenceError;
+      return {
+        createdAt: item.createdAt,
+        sourceHead: item.sourceHead,
+        reason: item.reason,
+        stage: item.context?.stage ?? null,
+        slot: item.context?.slot ?? null,
+        actorId: item.context?.actorId ?? null,
+        errorName: item.error?.name ?? null,
+        errorMessage: item.error?.message ?? null,
+        causeMessage: item.error?.cause?.message ?? null,
+        detailJson: Object.keys(detail).length > 0 ? JSON.stringify(detail).slice(0, 4000) : null,
+        evidenceUnavailable: item.evidenceUnavailable,
+      };
+    }),
+    runOwners: diag.runOwners.map((owner) => ({
+      status: owner.status,
+      processId: owner.processId,
+      acquiredAt: owner.acquiredAt,
+      closedAt: owner.closedAt,
+      lastPersistedEventSequence: owner.lastPersistedEventSequence,
+      failureReason: owner.failureReason,
+    })),
+    providerAttempts: diag.providerAttempts.map((attempt) => ({
+      actorId: attempt.actorId,
+      action: attempt.action,
+      slot: attempt.slot,
+      attemptOrdinal: attempt.attemptOrdinal,
+      status: attempt.status,
+      catalogId: attempt.catalogId,
+      modelName: attempt.modelName,
+      outcomeKind: attempt.outcomeKind,
+      outcomeMessage: attempt.outcomeMessage,
+      disposition: attempt.disposition,
+      startedAt: attempt.startedAt,
+      completedAt: attempt.completedAt,
     })),
   };
 }

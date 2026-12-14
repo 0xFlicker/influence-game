@@ -953,18 +953,16 @@ a {
 
 /* Keep combined results readable in short viewports; the stage already contains the cast. */
 @media (max-height: 600px) {
-  [data-testid="match-watch-shell"]:has([data-house-message], [data-house-result], [data-result-stage], [data-werewolf-ending], [data-winner-scene]) > a[href="/get-mcp"],
-  [data-testid="match-watch-shell"]:has([data-house-message], [data-house-result], [data-result-stage], [data-werewolf-ending], [data-winner-scene]) > footer,
-  [data-testid="match-watch-shell"]:has([data-house-message], [data-house-result], [data-result-stage], [data-werewolf-ending], [data-winner-scene]) [data-watch-mobile-cast] {
+  [data-testid="match-watch-shell"]:has([data-house-message], [data-house-result], [data-result-stage], [data-werewolf-ending], [data-winner-scene]) > footer {
     display: none;
   }
 }
 
-/* In-flow House captions already own their space; old overlays needed clearance. */
+/* In-flow House captions already own their space; grounded figures stand on the floor. */
 [data-house-result-scene] [data-night-role],
-[data-house-result-scene] [data-night-hunt] { padding: 8px !important; gap: 8px; }
+[data-house-result-scene] [data-night-hunt] { padding: 4px 8px 0 !important; gap: 6px; }
 [data-house-result-scene] [data-village-elimination],
-[data-house-result-scene] [data-night-elimination] { padding: 8px; gap: 8px; }
+[data-house-result-scene] [data-night-elimination] { padding: 4px 8px 0; gap: 6px; }
 
 /* Keep the room or alliance name clear of the floating format pill. */
 [data-influence-stage]:has([data-active-format-overlay]) [data-room-context-label] {
