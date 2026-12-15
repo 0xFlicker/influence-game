@@ -1019,6 +1019,7 @@ export class ProductionGameMcpReadModel {
           cursor,
           cursorBinding: producerTraceCursorBinding(access),
           evidenceType,
+          accessor: { userId: access.userId, roles: ["producer"] },
         },
       ),
     };
@@ -1088,6 +1089,7 @@ export class ProductionGameMcpReadModel {
         ...params,
         limit: clamp(params.limit ?? 20, 1, 100),
         maxBytes: clamp(params.maxBytes ?? DEFAULT_TRACE_CONTENT_BYTES, 1, MAX_TRACE_CONTENT_BYTES),
+        accessor: { userId: access.userId, roles: ["producer"] },
       }),
     };
   }

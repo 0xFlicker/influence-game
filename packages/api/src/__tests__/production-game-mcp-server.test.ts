@@ -3766,6 +3766,7 @@ describe("ProductionGameMcpJsonRpcServer", () => {
         cursor: undefined,
         cursorBinding: expect.any(String),
         evidenceType: "provider_attempt_failure",
+        accessor: { userId: "producer-1", roles: ["producer"] },
       },
       {
         method: "read",

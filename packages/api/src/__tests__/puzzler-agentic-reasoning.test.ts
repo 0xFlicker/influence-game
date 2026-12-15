@@ -32,6 +32,9 @@ import { readEvidenceManifest } from "../services/evidence-access";
 import { readHouseGameThinking } from "../services/house-game-inspection";
 import { houseContent } from "../game-mcp/house-contracts";
 import { ProductionGameMcpReadModel } from "../game-mcp/read-model";
+import { ProductionGameMcpJsonRpcServer } from "../game-mcp/server";
+import type { GameMcpAuthContext } from "../game-mcp/auth";
+import type { GameMcpEligibilitySnapshot } from "../game-mcp/tool-authorization";
 import { PrivateTraceReadModel } from "../services/private-trace-read-model";
 import type { PrivateTracePutObjectInput, PrivateTraceStorageAdapter } from "../services/private-trace-storage";
 import { PUZZLER_THINKING_CONTENT_GUIDANCE } from "../services/puzzler/character";
@@ -699,6 +702,19 @@ describe("Puzzler host-owned agentic reasoning, thinking capture, and producer t
       const searchTool = await mcp.searchReasoningTraces({ gameIdOrSlug: gameId, query: "vault-code-77" }, producerAccess);
       expect((searchTool.privateReasoning as { matches: unknown[] }).matches.length).toBeGreaterThan(0);
 
+      // Verify searchReasoningTraces records accessorUserId in game_evidence_manifest_reads audit rows
+      const auditRows = await db
+        .select({
+          purpose: schema.gameEvidenceManifestReads.purpose,
+          accessorUserId: schema.gameEvidenceManifestReads.accessorUserId,
+          outcome: schema.gameEvidenceManifestReads.outcome,
+        })
+        .from(schema.gameEvidenceManifestReads)
+        .where(eq(schema.gameEvidenceManifestReads.gameId, gameId));
+      const searchAudits = auditRows.filter(row => row.purpose === "local_trace_mcp_search_reasoning_traces");
+      expect(searchAudits.length).toBeGreaterThan(0);
+      expect(searchAudits.every(row => row.accessorUserId === operatorId && row.outcome === "allowed")).toBe(true);
+
       // Subject / unauthorized callers FAIL CLOSED on trace tools and evidence-access
       await expect(mcp.listTraceManifests(gameId, subjectAccess)).rejects.toThrow();
       await expect(mcp.readTraceContent({ manifestId: firstManifest.id, gameId }, subjectAccess)).rejects.toThrow();
@@ -757,6 +773,66 @@ describe("Puzzler host-owned agentic reasoning, thinking capture, and producer t
       // PrivateTraceReadModel with manage_competitions permission also works directly
       const compManifests = await traceModel.listManifests(gameId, { accessor: { permissions: ["manage_competitions"] } });
       expect(compManifests).toMatchObject({ ok: true, totalCount: 7 });
+
+      // Regression: MCP JSON-RPC read_game_thinking enforces OAuth scope + live DB authority (never escalates games:read or trusts revoked producer claims)
+      const producerUserId = randomUUID();
+      await db.insert(schema.users).values({ id: producerUserId });
+      await db.insert(schema.roles).values({ id: "role-producer", name: "producer", description: "Producer" }).onConflictDoNothing();
+      await db.insert(schema.userRoles).values({ userId: producerUserId, roleId: "role-producer" });
+      await db.insert(schema.userRoles).values({ userId: operatorId, roleId: "role-producer" }).onConflictDoNothing();
+
+      const makeAuth = (
+        userId: string,
+        scopes: GameMcpAuthContext["scopes"],
+        authProfile: GameMcpAuthContext["authProfile"],
+      ): GameMcpAuthContext => ({
+        userId,
+        clientId: "test-client",
+        resource: "https://influence.test/mcp",
+        scope: scopes.join(" "),
+        scopes,
+        authProfile,
+        expiresAt: Math.floor(Date.now() / 1000) + 3600,
+      });
+      const baseEligibility: GameMcpEligibilitySnapshot = {
+        clientScopes: ["games:read", "producer", "competitions:read"],
+        hasProducerRole: true,
+        hasModerationRole: false,
+        hasCompetitionAccess: true,
+      };
+      const mcpServer = new ProductionGameMcpJsonRpcServer(mcp, db, async () => baseEligibility);
+      const callThinking = async (auth: GameMcpAuthContext) => {
+        const res = await mcpServer.handle(
+          {
+            jsonrpc: "2.0",
+            id: "thinking-check",
+            method: "tools/call",
+            params: {
+              name: "read_game_thinking",
+              arguments: { gameIdOrSlug: gameId, audience: "omniscient", position: [finalMatch.row.head] },
+            },
+          },
+          auth,
+        );
+        return (res?.result as { structuredContent?: Record<string, unknown> })?.structuredContent;
+      };
+
+      // 1. games:read-only OAuth token belonging to an operator with DB producer + manage_competitions MUST fail closed!
+      const gamesOnlyRes = await callThinking(makeAuth(operatorId, ["games:read"], "subject"));
+      expect(gamesOnlyRes).toMatchObject({ status: "not_accessible" });
+
+      // 2. Active producer OAuth token succeeds when DB producer role is live
+      const liveProducerRes = await callThinking(makeAuth(producerUserId, ["games:read", "producer"], "producer"));
+      expect(liveProducerRes).toMatchObject({ gameKind: "puzzler", audience: "omniscient" });
+
+      // 3. Revoking DB producer role immediately denies the existing games:read + producer token!
+      await db.delete(schema.userRoles).where(eq(schema.userRoles.userId, producerUserId));
+      const revokedProducerRes = await callThinking(makeAuth(producerUserId, ["games:read", "producer"], "producer"));
+      expect(revokedProducerRes).toMatchObject({ status: "not_accessible" });
+
+      // 4. competitions:read OAuth token succeeds when DB manage_competitions is active
+      const compScopeRes = await callThinking(makeAuth(operatorId, ["games:read", "competitions:read"], "subject"));
+      expect(compScopeRes).toMatchObject({ gameKind: "puzzler", audience: "omniscient" });
     } finally {
       await artifact.dispose();
     }
