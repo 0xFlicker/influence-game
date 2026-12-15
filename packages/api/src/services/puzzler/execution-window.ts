@@ -1,5 +1,5 @@
 /** Operator runtime safeguard. This never meters a contestant's turn or communication. */
-export const PUZZLER_EXECUTION_WINDOW_MS = 60 * 60_000;
+export const PUZZLER_EXECUTION_WINDOW_MS = 360 * 60_000;
 
 export class PuzzlerTimeoutError extends Error {
   constructor() { super("Puzzler reached the end of its execution window"); }

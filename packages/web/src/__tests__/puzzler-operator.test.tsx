@@ -275,7 +275,7 @@ test("lost create and run responses retry the same paid match and a confirmed ne
   });
   await chooseCast(view);
   const match = within(await view.findByRole("region", { name: "Cast and models" }));
-  expect(match.getByText(/No spending limit is set.*60 minutes/)).toBeTruthy();
+  expect(match.getByText(/No spending limit is set.*360 minutes/)).toBeTruthy();
   fireEvent.click(match.getByText("Start match"));
   expect((await match.findByRole("alert")).textContent).toContain("Create response lost");
   await act(async () => {

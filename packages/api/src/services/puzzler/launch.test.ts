@@ -92,7 +92,7 @@ test("operators can resume a timed-out match and workers cannot renew the deadli
   expect((await game()).status).toBe("suspended");
   const paused = await loadPackageMatch(db, gameId);
   expect(paused.row).toMatchObject({ status: "interrupted", headHash: initial.row.headHash });
-  expect(paused.row.failure).toContain("60 minutes");
+  expect(paused.row.failure).toContain("360 minutes");
   expect(await db.select().from(schema.providerCallAttempts)).toHaveLength(0);
   await expect(claimPuzzler(db, gameId, {})).rejects.toThrow("no accepted execution request");
   const resumeAt = Date.now();

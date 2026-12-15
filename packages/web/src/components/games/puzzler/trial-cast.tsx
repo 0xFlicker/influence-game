@@ -132,6 +132,6 @@ export function ModelSpendNotice({ hasBudget }: { hasBudget: boolean }) {
   return <p className="max-w-xl break-words text-sm text-white/70">
     This match uses paid models{host && <> on <strong>{host}</strong></>}.
     {" "}{hasBudget ? "The last call can take spending over the budget." : "No spending limit is set."}
-    {" "}After 60 minutes, play pauses until you resume it.
+    {" "}After 360 minutes, play pauses until you resume it.
   </p>;
 }

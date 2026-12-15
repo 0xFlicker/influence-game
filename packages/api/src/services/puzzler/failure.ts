@@ -53,7 +53,7 @@ export class PuzzlerBudgetError extends Error {
 
 function interruptionMessage(error: unknown): string {
   if (error instanceof PuzzlerTimeoutError) {
-    return "Paused after 60 minutes. Accepted play and spending are saved. Resume to allow another hour.";
+    return "Paused after 360 minutes. Accepted play and spending are saved. Resume to allow another 360 minutes.";
   }
   if (error instanceof PuzzlerBudgetError) {
     return "This match reached its spending limit. Start a new match with a larger allowance to continue testing.";
