@@ -1,4 +1,3 @@
-/* eslint-disable @next/next/no-img-element -- Frozen Puzzler artwork must render deterministically across viewer, Studio, and Remotion exports. */
 import type { CSSProperties } from "react";
 import type {
   SceneBlock,

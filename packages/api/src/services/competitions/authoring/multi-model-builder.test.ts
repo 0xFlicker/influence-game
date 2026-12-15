@@ -11,7 +11,7 @@ import { CompetitionRuntimeError, makeRequest, operations, roleForOperation, typ
 import { byteDigest } from "@influence/engine/competitions/package-integrity";
 import { canonicalDigest, objectSchema, validateValue } from "@influence/engine/competitions/schemas";
 import { CandidateCompilationError, compilePlugin, typecheckPluginSources } from "../../../competition-sandbox/compiler";
-import { counterDraft, sampleCounter } from "../../../competition-authoring/workbench/test-counter";
+import { counterDraft } from "../../../competition-authoring/workbench/test-counter";
 import { previewSource } from "../../../competition-authoring/preview/cli";
 import { resolveSceneBackground } from "../../puzzler/presentation-assets";
 import { parsePortablePackage, verifyPortableDependencies } from "../portable-package";
@@ -25,7 +25,7 @@ import {
   verifyPresenterIsolation, visualCriticTask,
 } from "./critics";
 import { runAdversarialFuzzRollout } from "./fuzz-runner";
-import { authoredCommission, competitionHandoff } from "./package";
+import { competitionHandoff } from "./package";
 import { buildRoomPrompt, planBuildRooms } from "./room-generator";
 import { fixtureAudit, fixtureDesign } from "./test-fixtures";
 

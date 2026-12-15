@@ -188,7 +188,8 @@ function buildThoughtOnlyCue(
 
 function stripMomentThinking(moment: SceneMoment): SceneMoment {
   if (!moment.thinking) return moment;
-  const { thinking: _omitted, ...clean } = moment;
+  const clean: SceneMoment = { ...moment };
+  delete clean.thinking;
   return clean;
 }
 

@@ -56,7 +56,8 @@ DELETE FROM "puzzler_version_publications";
 --> statement-breakpoint
 DELETE FROM "puzzler_version_presenters";
 --> statement-breakpoint
-DELETE FROM "competition_package_operations";
+DELETE FROM "competition_package_operations"
+WHERE "version_digest" IS NOT NULL;
 --> statement-breakpoint
 DELETE FROM "competition_versions";
 --> statement-breakpoint

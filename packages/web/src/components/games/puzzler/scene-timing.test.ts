@@ -632,7 +632,8 @@ describe("strict spoken message beat timing (Milestone 1.1)", () => {
     const move = source.moments.find(m => m.id === "wall-move")!;
     if (move.scene.kind !== "play") throw new Error("Expected play");
 
-    const { inventory: _ignored, ...sceneWithoutInventory } = move.scene;
+    const sceneWithoutInventory = { ...move.scene };
+    delete sceneWithoutInventory.inventory;
     const overflowingInventory = buildHeavyInventory(eightIds, 24);
     const playWithOverflow: TimedSceneMoment = {
       ...move,
