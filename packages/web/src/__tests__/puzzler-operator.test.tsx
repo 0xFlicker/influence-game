@@ -867,3 +867,90 @@ test("recorded matches expose saved diagnostics for interrupted runs", async () 
   fireEvent.click(view.getByRole("button", { name: "Hide diagnostics" }));
   expect(view.queryByRole("region", { name: "Match diagnostics" })).toBeNull();
 });
+
+test("multi-model builder selects OpenAI 6+ roles via ModelCombobox, displays per-phase cost breakdown, and regenerates rooms", async () => {
+  const eligibleModels = [
+    { catalogId: "openai:gpt-6.1-terra", modelId: "gpt-6.1-terra", displayName: "OpenAI gpt-6.1-terra", providerProfileId: "openai", supportsImageInput: true, rateCard: { version: "1", catalogId: "openai:gpt-6.1-terra", serviceTier: "default", source: "test", rates: { inputPer1M: 1, outputPer1M: 4 } } },
+    { catalogId: "openai:gpt-6.2-sol", modelId: "gpt-6.2-sol", displayName: "OpenAI gpt-6.2-sol", providerProfileId: "openai", supportsImageInput: true, rateCard: { version: "1", catalogId: "openai:gpt-6.2-sol", serviceTier: "default", source: "test", rates: { inputPer1M: 2, outputPer1M: 6 } } },
+    { catalogId: "openai:gpt-6.3-astra", modelId: "gpt-6.3-astra", displayName: "OpenAI gpt-6.3-astra", providerProfileId: "openai", supportsImageInput: true, rateCard: { version: "1", catalogId: "openai:gpt-6.3-astra", serviceTier: "default", source: "test", rates: { inputPer1M: 3, outputPer1M: 9 } } },
+  ];
+  const defaultModels = {
+    planning: "openai:gpt-6.1-terra",
+    engine: "openai:gpt-6.1-terra",
+    rendering: "openai:gpt-6.3-astra",
+    validator: "openai:gpt-6.2-sol",
+  };
+  const posts: { path: string; body: unknown }[] = [];
+  const completedBuild = {
+    ...build,
+    id: "multi-1",
+    title: "Council Chamber",
+    stage: "review_ready",
+    versionDigest: "council-v1",
+    attempt: 1,
+    estimatedCostUsd: 0.425,
+    models: { ...defaultModels, rendering: "openai:gpt-6.2-sol" },
+    rooms: [
+      { id: "main_arena", label: "Main Arena", purpose: "main board", sha256: "sha256:aaa", mimeType: "image/png", width: 1536, height: 864, provenance: { kind: "generated", jobId: "j1", requestDigest: "sha256:r1" } },
+      { id: "side_lounge", label: "Side Lounge", purpose: "group chat", sha256: "sha256:bbb", mimeType: "image/png", width: 1536, height: 864, provenance: { kind: "generated", jobId: "j2", requestDigest: "sha256:r2" } },
+    ],
+    costBreakdown: [
+      { phase: "planning", model: "openai:gpt-6.1-terra", calls: 1, promptTokens: 1200, cachedTokens: 0, completionTokens: 400, reasoningTokens: 100, estimatedCostUsd: 0.02, reportedSpendUsd: 0.02, unpricedCalls: 0 },
+      { phase: "audit", model: "openai:gpt-6.1-terra", calls: 1, promptTokens: 1400, cachedTokens: 200, completionTokens: 350, reasoningTokens: 50, estimatedCostUsd: 0.015, reportedSpendUsd: 0.015, unpricedCalls: 0 },
+      { phase: "room_backgrounds", model: "gpt-image-2.6-sunburst", calls: 2, promptTokens: 0, cachedTokens: 0, completionTokens: 0, reasoningTokens: 0, estimatedCostUsd: 0.12, reportedSpendUsd: 0.12, unpricedCalls: 0 },
+      { phase: "engine", model: "openai:gpt-6.1-terra", calls: 1, promptTokens: 4000, cachedTokens: 500, completionTokens: 1500, reasoningTokens: 300, estimatedCostUsd: 0.08, reportedSpendUsd: 0.08, unpricedCalls: 0 },
+      { phase: "engine_critic", model: "openai:gpt-6.2-sol", calls: 1, promptTokens: 2000, cachedTokens: 0, completionTokens: 200, reasoningTokens: 40, estimatedCostUsd: 0.02, reportedSpendUsd: null, unpricedCalls: 0 },
+      { phase: "rendering", model: "openai:gpt-6.3-astra", calls: 1, promptTokens: 3000, cachedTokens: 400, completionTokens: 1200, reasoningTokens: 200, estimatedCostUsd: 0.09, reportedSpendUsd: 0.09, unpricedCalls: 0 },
+      { phase: "visual_critic", model: "openai:gpt-6.2-sol", calls: 1, promptTokens: 2500, cachedTokens: 0, completionTokens: 180, reasoningTokens: 50, estimatedCostUsd: 0.03, reportedSpendUsd: null, unpricedCalls: 0 },
+      { phase: "qualification_playtest", model: "1 playtest match", calls: 12, promptTokens: 9000, cachedTokens: 2000, completionTokens: 1500, reasoningTokens: 400, estimatedCostUsd: 0.05, reportedSpendUsd: 0.05, unpricedCalls: 0 },
+    ],
+  };
+  let created = false;
+  const view = mount((path, method, body) => {
+    if (method === "POST") posts.push({ path, body });
+    if (path === buildPath && method === "GET") return { ...builds, eligibleModels, defaultModels, builds: created ? [completedBuild] : [] };
+    if (path === buildPath && method === "POST") { created = true; return completedBuild; }
+    if (path === api + "/versions/council-v1/regenerate-rooms" && method === "POST") {
+      return { versionDigest: "council-v1", regenerationId: "regen-1", rooms: completedBuild.rooms, estimatedCostUsd: 0.12, unpricedCalls: 0, failures: [] };
+    }
+  });
+
+  fireEvent.click(await view.findByText("Create game"));
+  const form = within(await view.findByRole("form", { name: "Game builder" }));
+  const modelsSection = within(form.getByRole("region", { name: "Builder models" }));
+  expect(modelsSection.getByLabelText("Planning model")).toHaveProperty("value", "OpenAI gpt-6.1-terra");
+  expect(modelsSection.getByLabelText("Engine implementation model")).toHaveProperty("value", "OpenAI gpt-6.1-terra");
+  expect(modelsSection.getByLabelText("Rendering implementation model")).toHaveProperty("value", "OpenAI gpt-6.3-astra");
+  expect(modelsSection.getByLabelText("Validation & critic model")).toHaveProperty("value", "OpenAI gpt-6.2-sol");
+
+  // Switch rendering model via ModelCombobox
+  searchModel(modelsSection.getByLabelText("Rendering implementation model"), "6.2");
+  expect(modelsSection.getByLabelText("Rendering implementation model")).toHaveProperty("value", "OpenAI gpt-6.2-sol");
+
+  change(form.getByLabelText("Game prompt"), "Negotiate council seats across two rooms.");
+  fireEvent.click(form.getByText("Build game"));
+  await view.findByText("Ready for review");
+  expect(posts[0]).toMatchObject({
+    path: buildPath,
+    body: {
+      models: {
+        planning: "openai:gpt-6.1-terra",
+        engine: "openai:gpt-6.1-terra",
+        rendering: "openai:gpt-6.2-sol",
+        validator: "openai:gpt-6.2-sol",
+      },
+    },
+  });
+
+  // Verify itemized cost breakdown table renders all 8 phases + total
+  const costSection = within(await view.findByRole("region", { name: "Build cost breakdown" }));
+  for (const label of ["Planning", "Audit", "Room Backgrounds", "Engine", "Engine Critic", "Rendering", "Visual Critic", "Qualification Playtest", "Total"]) {
+    expect(costSection.getByText(label)).toBeTruthy();
+  }
+  expect(view.getByText(/Custom rooms: Main Arena \(main_arena\) · Side Lounge \(side_lounge\)/)).toBeTruthy();
+
+  // Trigger operator room background regeneration
+  fireEvent.click(view.getByRole("button", { name: "Regenerate room backgrounds" }));
+  await view.findByText(/Regenerated 2 custom room backgrounds/);
+  expect(posts[1]).toEqual({ path: api + "/versions/council-v1/regenerate-rooms", body: { backgroundId: build.backgroundId } });
+});

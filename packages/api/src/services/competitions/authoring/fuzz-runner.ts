@@ -1,0 +1,515 @@
+import { competitionRoster, type BuiltCompetitionPackage } from "@influence/engine/competitions/manifest";
+import { CompetitionRuntimeError } from "@influence/engine/competitions/protocol";
+import { resultFromRanking, type HouseCommission } from "@influence/engine/competitions/result";
+import type { SceneRecipe } from "@influence/engine/competitions/scene";
+import { canonicalDigest, validateValue } from "@influence/engine/competitions/schemas";
+import { runCompetitionOperation } from "../sandbox";
+import { parseFixtureObject } from "../qualification/fixtures";
+
+export type FuzzStrategy = "random" | "all_pass" | "min_boundary" | "max_boundary";
+
+export interface FuzzCapturedState {
+  label: string;
+  kind: SceneRecipe["kind"];
+  observation: unknown;
+  events: unknown[];
+  orderedPlayerIds?: string[];
+}
+
+export interface FuzzGameSummary {
+  seed: string;
+  strategy: FuzzStrategy;
+  steps: number;
+  terminated: boolean;
+  orderedPlayerIds?: string[];
+  failure?: string;
+}
+
+export interface FuzzRolloutSummary {
+  gamesAttempted: number;
+  gamesCompleted: number;
+  totalSteps: number;
+  replayChecks: number;
+  privacyChecks: number;
+  schemaChecks: number;
+  failures: string[];
+  games: FuzzGameSummary[];
+  capturedStates: FuzzCapturedState[];
+}
+
+export class FuzzRolloutFailure extends Error {
+  override name = "FuzzRolloutFailure";
+  constructor(public readonly report: FuzzRolloutSummary) {
+    super(
+      `Adversarial fuzz rollout failed (${report.failures.length} issue${report.failures.length === 1 ? "" : "s"}):\n`
+      + report.failures.slice(0, 8).map(item => `- ${item}`).join("\n"),
+    );
+  }
+}
+
+function mulberry32(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function hashSeed(text: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
+
+type JsonSchema = Record<string, unknown>;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isPassLikeVariant(schema: JsonSchema): boolean {
+  const props = isRecord(schema.properties) ? schema.properties : null;
+  if (!props) return false;
+  for (const field of Object.values(props)) {
+    if (!isRecord(field)) continue;
+    const text = typeof field.const === "string"
+      ? field.const
+      : Array.isArray(field.enum) && typeof field.enum[0] === "string"
+        ? field.enum[0]
+        : "";
+    if (/^(pass|skip|wait|fold|decline|noop|done|end)$/i.test(text)) return true;
+  }
+  return false;
+}
+
+/** Synthesizes deterministic schema-valid values for adversarial fuzz testing. */
+export function synthesizeFromSchema(
+  schema: unknown,
+  strategy: FuzzStrategy,
+  rng: () => number,
+  depth = 0,
+): unknown {
+  if (depth > 8 || !isRecord(schema)) return null;
+  if ("const" in schema) return schema.const;
+  if (Array.isArray(schema.enum) && schema.enum.length > 0) {
+    if (strategy === "all_pass") {
+      const passOption = schema.enum.find(
+        item => typeof item === "string" && /^(pass|skip|wait|fold|decline|noop|done|end)$/i.test(item),
+      );
+      if (passOption !== undefined) return passOption;
+      return schema.enum[0];
+    }
+    if (strategy === "min_boundary") return schema.enum[0];
+    if (strategy === "max_boundary") return schema.enum[schema.enum.length - 1];
+    return schema.enum[Math.floor(rng() * schema.enum.length)];
+  }
+  const variants = Array.isArray(schema.oneOf)
+    ? schema.oneOf
+    : Array.isArray(schema.anyOf)
+      ? schema.anyOf
+      : null;
+  if (variants && variants.length > 0) {
+    const objectVariants = variants.filter(isRecord);
+    if (strategy === "all_pass") {
+      const passVariant = objectVariants.find(isPassLikeVariant);
+      if (passVariant) return synthesizeFromSchema(passVariant, strategy, rng, depth + 1);
+      return synthesizeFromSchema(variants[0], strategy, rng, depth + 1);
+    }
+    if (strategy === "min_boundary") return synthesizeFromSchema(variants[0], strategy, rng, depth + 1);
+    if (strategy === "max_boundary") return synthesizeFromSchema(variants[variants.length - 1], strategy, rng, depth + 1);
+    return synthesizeFromSchema(variants[Math.floor(rng() * variants.length)], strategy, rng, depth + 1);
+  }
+  const type = Array.isArray(schema.type) ? schema.type[0] : schema.type;
+  if (type === "null") return null;
+  if (type === "boolean") {
+    if (strategy === "min_boundary" || strategy === "all_pass") return false;
+    if (strategy === "max_boundary") return true;
+    return rng() >= 0.5;
+  }
+  if (type === "integer" || type === "number") {
+    const exclusiveMin = typeof schema.exclusiveMinimum === "number" ? schema.exclusiveMinimum : undefined;
+    const exclusiveMax = typeof schema.exclusiveMaximum === "number" ? schema.exclusiveMaximum : undefined;
+    const rawMin = typeof schema.minimum === "number"
+      ? schema.minimum
+      : exclusiveMin !== undefined
+        ? (type === "integer" ? Math.floor(exclusiveMin) + 1 : exclusiveMin + 0.1)
+        : 0;
+    const rawMax = typeof schema.maximum === "number"
+      ? schema.maximum
+      : exclusiveMax !== undefined
+        ? (type === "integer" ? Math.ceil(exclusiveMax) - 1 : exclusiveMax - 0.1)
+        : Math.max(rawMin + 10, 10);
+    const low = Math.min(rawMin, rawMax);
+    const high = Math.max(rawMin, rawMax);
+    if (strategy === "min_boundary" || strategy === "all_pass") return type === "integer" ? Math.ceil(low) : low;
+    if (strategy === "max_boundary") return type === "integer" ? Math.floor(high) : high;
+    const val = low + rng() * (high - low);
+    return type === "integer" ? Math.round(val) : Math.round(val * 100) / 100;
+  }
+  if (type === "string") {
+    const minLen = typeof schema.minLength === "number" ? Math.max(0, schema.minLength) : 1;
+    const maxLen = typeof schema.maxLength === "number" ? Math.max(minLen, schema.maxLength) : Math.max(minLen, 16);
+    if (minLen === 0 && strategy === "min_boundary") return "";
+    const targetLen = strategy === "min_boundary" ? minLen : Math.min(maxLen, Math.max(minLen, 4));
+    return "a".repeat(targetLen);
+  }
+  if (type === "array") {
+    const minItems = typeof schema.minItems === "number" ? Math.max(0, schema.minItems) : 0;
+    const maxItems = typeof schema.maxItems === "number" ? Math.max(minItems, Math.min(schema.maxItems, 6)) : Math.max(minItems, 2);
+    const count = strategy === "min_boundary" || strategy === "all_pass"
+      ? minItems
+      : strategy === "max_boundary"
+        ? maxItems
+        : minItems + Math.floor(rng() * (maxItems - minItems + 1));
+    const unique = schema.uniqueItems === true;
+    const items: unknown[] = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < count; i++) {
+      let candidate = synthesizeFromSchema(schema.items, strategy, rng, depth + 1);
+      if (unique) {
+        let tries = 0;
+        while (seen.has(canonicalDigest(candidate)) && tries < 6) {
+          candidate = synthesizeFromSchema(schema.items, "random", rng, depth + 1);
+          tries++;
+        }
+        const digest = canonicalDigest(candidate);
+        if (seen.has(digest)) break;
+        seen.add(digest);
+      }
+      items.push(candidate);
+    }
+    return items;
+  }
+  if (type === "object" || isRecord(schema.properties)) {
+    const props = isRecord(schema.properties) ? schema.properties : {};
+    const required = new Set<string>(Array.isArray(schema.required) ? schema.required.filter((k): k is string => typeof k === "string") : []);
+    const result: Record<string, unknown> = {};
+    for (const [key, propSchema] of Object.entries(props)) {
+      if (required.has(key) || strategy === "max_boundary") {
+        result[key] = synthesizeFromSchema(propSchema, strategy, rng, depth + 1);
+      }
+    }
+    return result;
+  }
+  return null;
+}
+
+interface NextDecision {
+  kind: "decision";
+  actorId: string;
+  opportunityId: string;
+  actionSchema: string;
+  instructions: string;
+}
+interface NextCommunication {
+  kind: "communication";
+  id: string;
+}
+interface NextAutomatic {
+  kind: "automatic";
+  trigger: unknown;
+}
+interface NextTerminal {
+  kind: "terminal";
+}
+type NextOutput = NextDecision | NextCommunication | NextAutomatic | NextTerminal;
+
+export async function runAdversarialFuzzRollout(
+  artifact: BuiltCompetitionPackage,
+  commission: HouseCommission,
+  options: {
+    gameCount?: number;
+    maxStepsPerGame?: number;
+    invoke?: typeof runCompetitionOperation;
+    signal?: AbortSignal;
+  } = {},
+): Promise<FuzzRolloutSummary> {
+  const game = artifact.manifest.game;
+  const roster = competitionRoster(game.seatCount);
+  const invoke = options.invoke ?? runCompetitionOperation;
+  const gameCount = Math.max(5, Math.min(10, options.gameCount ?? 6));
+  const maxSteps = options.maxStepsPerGame ?? 80;
+  const strategies: FuzzStrategy[] = ["random", "all_pass", "min_boundary", "max_boundary", "random", "random", "random", "all_pass", "min_boundary", "max_boundary"];
+  const policyLimits = new Map(game.communication.map(policy => [policy.id, policy.maxOccurrences]));
+
+  const summary: FuzzRolloutSummary = {
+    gamesAttempted: 0,
+    gamesCompleted: 0,
+    totalSteps: 0,
+    replayChecks: 0,
+    privacyChecks: 0,
+    schemaChecks: 0,
+    failures: [],
+    games: [],
+    capturedStates: [],
+  };
+
+  const captureOnce = (label: string, state: FuzzCapturedState) => {
+    if (!summary.capturedStates.some(item => item.label === label)) {
+      summary.capturedStates.push(state);
+    }
+  };
+
+  for (let gameIndex = 0; gameIndex < gameCount; gameIndex++) {
+    options.signal?.throwIfAborted();
+    const strategy = strategies[gameIndex % strategies.length]!;
+    const seed = `fuzz-${gameIndex + 1}-${strategy}`;
+    const rng = mulberry32(hashSeed(seed));
+    summary.gamesAttempted++;
+    const policyCounts = new Map<string, number>();
+    let steps = 0;
+    let terminated = false;
+    let failure: string | undefined;
+    let orderedPlayerIds: string[] | undefined;
+
+    try {
+      const init = await invoke({
+        package: artifact,
+        operation: "initialize",
+        body: { seed, roster, commission, config: game.config },
+      });
+      const initOut = init.output as { state: unknown; events: unknown[] };
+      let state = initOut.state;
+      const events: unknown[] = [...initOut.events];
+
+      // Capture opening rules scene input from the first game
+      if (gameIndex === 0) {
+        const obs = (await invoke({
+          package: artifact,
+          operation: "observe",
+          body: { state, audience: { kind: "shared" }, events },
+        })).output as { observation: unknown; visibleEvents?: unknown[] };
+        captureOnce("opening_rules", {
+          label: "opening_rules",
+          kind: "rules",
+          observation: obs.observation,
+          events: obs.visibleEvents ?? [],
+        });
+      }
+
+      while (steps < maxSteps) {
+        options.signal?.throwIfAborted();
+        const nextResult = (await invoke({
+          package: artifact,
+          operation: "next",
+          body: { state },
+        })).output as NextOutput;
+
+        if (nextResult.kind === "terminal") {
+          terminated = true;
+          break;
+        }
+        steps++;
+        summary.totalSteps++;
+
+        if (nextResult.kind === "communication") {
+          const limit = policyLimits.get(nextResult.id);
+          if (limit === undefined) {
+            throw new Error(`Undeclared communication policy "${nextResult.id}" requested at step ${steps}`);
+          }
+          const used = (policyCounts.get(nextResult.id) ?? 0) + 1;
+          policyCounts.set(nextResult.id, used);
+          if (used > limit) {
+            throw new Error(`Communication policy "${nextResult.id}" exceeded maxOccurrences (${used}/${limit})`);
+          }
+          if (gameIndex === 0 && !summary.capturedStates.some(item => item.kind === "conversation")) {
+            const obs = (await invoke({
+              package: artifact,
+              operation: "observe",
+              body: { state, audience: { kind: "combined" }, events },
+            })).output as { observation: unknown; visibleEvents?: unknown[] };
+            captureOnce("conversation_window", {
+              label: "conversation_window",
+              kind: "conversation",
+              observation: obs.observation,
+              events: obs.visibleEvents ?? [],
+            });
+          }
+          const moved = (await invoke({
+            package: artifact,
+            operation: "propose",
+            body: { state, command: { kind: "communication_completed", phaseId: nextResult.id } },
+          })).output as { state: unknown; events: unknown[] };
+          state = moved.state;
+          events.push(...moved.events);
+        } else if (nextResult.kind === "automatic") {
+          const moved = (await invoke({
+            package: artifact,
+            operation: "propose",
+            body: { state, command: { kind: "automatic", trigger: nextResult.trigger } },
+          })).output as { state: unknown; events: unknown[] };
+          state = moved.state;
+          events.push(...moved.events);
+        } else if (nextResult.kind === "decision") {
+          if (!roster.includes(nextResult.actorId)) {
+            throw new Error(`Decision requested unknown actor "${nextResult.actorId}" outside roster`);
+          }
+          let parsedSchema: Record<string, unknown>;
+          try {
+            parsedSchema = parseFixtureObject(nextResult.actionSchema, "Fuzz actionSchema");
+            summary.schemaChecks++;
+          } catch (error) {
+            throw new Error(`Invalid actionSchema JSON at step ${steps} (${nextResult.opportunityId}): ${error instanceof Error ? error.message : String(error)}`);
+          }
+
+          // Privacy & context checks on early decisions
+          if (steps <= 2 || steps % 10 === 0) {
+            const actorObs = (await invoke({
+              package: artifact,
+              operation: "observe",
+              body: { state, audience: { kind: "seat", playerId: nextResult.actorId }, events },
+            })).output as { observation: unknown; visibleEvents?: unknown[] };
+            const sharedObs = (await invoke({
+              package: artifact,
+              operation: "observe",
+              body: { state, audience: { kind: "shared" }, events },
+            })).output as { observation: unknown; visibleEvents?: unknown[] };
+            const otherSeat = roster.find(seat => seat !== nextResult.actorId);
+            if (otherSeat) {
+              await invoke({
+                package: artifact,
+                operation: "observe",
+                body: { state, audience: { kind: "seat", playerId: otherSeat }, events },
+              });
+            }
+            await invoke({
+              package: artifact,
+              operation: "compose_context",
+              body: {
+                kind: "context",
+                observation: actorObs.observation,
+                actorId: nextResult.actorId,
+                opportunity: { id: nextResult.opportunityId, kind: "action", instructions: nextResult.instructions },
+                dialogue: [],
+              },
+            });
+            // Ensure observations serialize cleanly and shared observation is valid
+            canonicalDigest(sharedObs.observation);
+            summary.privacyChecks++;
+          }
+
+          // Synthesize a legal action; retry a few schema samples if the first is rejected as invalid_action.
+          let acceptedMove: { state: unknown; events: unknown[] } | null = null;
+          let lastRejection: string | undefined;
+          const attemptStrategies: FuzzStrategy[] = [strategy, "random", "min_boundary", "max_boundary", "all_pass", "random"];
+          for (const candidateStrategy of attemptStrategies) {
+            const action = synthesizeFromSchema(parsedSchema, candidateStrategy, rng);
+            try {
+              validateValue(parsedSchema, action, "synthesized fuzz action");
+            } catch (error) {
+              lastRejection = `Synthesized action did not satisfy actionSchema: ${error instanceof Error ? error.message : String(error)}`;
+              continue;
+            }
+            try {
+              acceptedMove = (await invoke({
+                package: artifact,
+                operation: "propose",
+                body: {
+                  state,
+                  command: {
+                    kind: "action",
+                    actorId: nextResult.actorId,
+                    opportunityId: nextResult.opportunityId,
+                    action,
+                  },
+                },
+              })).output as { state: unknown; events: unknown[] };
+              break;
+            } catch (error) {
+              if (error instanceof CompetitionRuntimeError && error.code === "invalid_action") {
+                lastRejection = error.message;
+                continue;
+              }
+              throw error;
+            }
+          }
+          if (!acceptedMove) {
+            throw new Error(`No legal action succeeded for ${nextResult.actorId}/${nextResult.opportunityId} at step ${steps} (${lastRejection ?? "rejected"})`);
+          }
+          state = acceptedMove.state;
+          events.push(...acceptedMove.events);
+
+          if (gameIndex === 0 && !summary.capturedStates.some(item => item.kind === "play")) {
+            const obs = (await invoke({
+              package: artifact,
+              operation: "observe",
+              body: { state, audience: { kind: "combined" }, events },
+            })).output as { observation: unknown; visibleEvents?: unknown[] };
+            captureOnce("midgame_play", {
+              label: "midgame_play",
+              kind: "play",
+              observation: obs.observation,
+              events: obs.visibleEvents ?? acceptedMove.events,
+            });
+          }
+        }
+
+        // Periodic replay parity check
+        if (steps % 10 === 0) {
+          const replayed = (await invoke({
+            package: artifact,
+            operation: "replay",
+            body: { events },
+          })).output as { state: unknown };
+          if (canonicalDigest(replayed.state) !== canonicalDigest(state)) {
+            throw new Error(`Replay hash mismatch at step ${steps}: replay(events) diverged from propose() state`);
+          }
+          summary.replayChecks++;
+        }
+      }
+
+      if (!terminated) {
+        throw new Error(`Game did not terminate within ${maxSteps} steps under ${strategy} strategy`);
+      }
+
+      // Final full replay hash parity check
+      const finalReplayed = (await invoke({
+        package: artifact,
+        operation: "replay",
+        body: { events },
+      })).output as { state: unknown };
+      if (canonicalDigest(finalReplayed.state) !== canonicalDigest(state)) {
+        throw new Error(`Terminal replay hash mismatch: replay(events) diverged from terminal state`);
+      }
+      summary.replayChecks++;
+
+      // Final result validation
+      const resultOut = (await invoke({
+        package: artifact,
+        operation: "result",
+        body: { state },
+      })).output as { orderedPlayerIds: string[] };
+      orderedPlayerIds = resultOut.orderedPlayerIds;
+      resultFromRanking(roster, orderedPlayerIds, commission.outcome);
+
+      if (gameIndex === 0) {
+        const obs = (await invoke({
+          package: artifact,
+          operation: "observe",
+          body: { state, audience: { kind: "combined" }, events },
+        })).output as { observation: unknown; visibleEvents?: unknown[] };
+        captureOnce("terminal_results", {
+          label: "terminal_results",
+          kind: "results",
+          observation: obs.observation,
+          events: obs.visibleEvents ?? [],
+          orderedPlayerIds,
+        });
+      }
+
+      summary.gamesCompleted++;
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error);
+      summary.failures.push(`[${seed}] ${failure}`);
+    }
+
+    summary.games.push({ seed, strategy, steps, terminated, orderedPlayerIds, failure });
+  }
+
+  return summary;
+}

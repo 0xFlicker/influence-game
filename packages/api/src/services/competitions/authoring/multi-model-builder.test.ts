@@ -1,0 +1,362 @@
+import { expect, test } from "bun:test";
+import { resolve } from "node:path";
+import OpenAI from "openai-agents-sdk";
+import sharp from "sharp";
+import { createExactStructuredOutputArtifact } from "@influence/engine";
+import { defaultCompetitionBackgroundId } from "@influence/engine/competitions/backgrounds";
+import type { BuiltCompetitionPackage, CompetitionMediaAsset, ScenePresentationManifest } from "@influence/engine/competitions/manifest";
+import { packageOperations } from "@influence/engine/competitions/package-contract";
+import { CompetitionRuntimeError, makeRequest, operations, roleForOperation, type OperationContracts } from "@influence/engine/competitions/protocol";
+import { byteDigest } from "@influence/engine/competitions/package-integrity";
+import { canonicalDigest, objectSchema, validateValue } from "@influence/engine/competitions/schemas";
+import { CandidateCompilationError, compilePlugin, typecheckPluginSources } from "../../../competition-sandbox/compiler";
+import { counterDraft, sampleCounter } from "../../../competition-authoring/workbench/test-counter";
+import { resolveSceneBackground } from "../../puzzler/presentation-assets";
+import { parsePortablePackage, verifyPortableDependencies } from "../portable-package";
+import { packAuthorDraft, type AuthorBrief, type SourceDraft } from "./author-contract";
+import { defaultBuilderModels, isEligibleOpenAiSixPlusModelId } from "./build-provider";
+import { updateWorkspaceModel } from "./codex-client";
+import {
+  decodeEngineCriticReview, decodeVisualCriticReview, engineCriticTask, verifyPresenterIsolation, visualCriticTask,
+} from "./critics";
+import { runAdversarialFuzzRollout } from "./fuzz-runner";
+import { authoredCommission, competitionHandoff } from "./package";
+import { buildRoomPrompt, planBuildRooms } from "./room-generator";
+import { fixtureAudit, fixtureDesign } from "./test-fixtures";
+
+const root = resolve(import.meta.dir, "../../../../../..");
+const brief: AuthorBrief = {
+  brief: "A test of visible tokens",
+  outcome: { kind: "ranking" },
+  seatCount: 4,
+  backgroundId: defaultCompetitionBackgroundId,
+};
+
+test("OpenAI 6+ tier regex accepts gpt-6+ models and rejects gpt-5, gpt-4, and non-OpenAI names", () => {
+  for (const ok of ["gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra", "gpt-7-nova", "gpt-10-pro"]) {
+    expect(isEligibleOpenAiSixPlusModelId(ok)).toBe(true);
+  }
+  for (const bad of ["gpt-5-mini", "gpt-5.4-nano", "gpt-5.6-luna", "gpt-4o", "claude-sonnet-4-6", "gemini-3.5-flash", "grok-4-6"]) {
+    expect(isEligibleOpenAiSixPlusModelId(bad)).toBe(false);
+  }
+  const defaults = defaultBuilderModels([
+    { catalogId: "openai:gpt-6-luna", modelId: "gpt-6-luna", displayName: "OpenAI gpt-6-luna", providerProfileId: "openai", rateCard: { version: "1", catalogId: "openai:gpt-6-luna", serviceTier: "flex", source: "test", rates: { inputPer1M: 0.1, cachedInputPer1M: 0.05, outputPer1M: 0.2 } }, supportsImageInput: true },
+    { catalogId: "openai:gpt-6.1-terra", modelId: "gpt-6.1-terra", displayName: "OpenAI gpt-6.1-terra", providerProfileId: "openai", rateCard: { version: "1", catalogId: "openai:gpt-6.1-terra", serviceTier: "default", source: "test", rates: { inputPer1M: 1, cachedInputPer1M: 0.5, outputPer1M: 2 } }, supportsImageInput: true },
+    { catalogId: "openai:gpt-6.2-sol", modelId: "gpt-6.2-sol", displayName: "OpenAI gpt-6.2-sol", providerProfileId: "openai", rateCard: { version: "1", catalogId: "openai:gpt-6.2-sol", serviceTier: "default", source: "test", rates: { inputPer1M: 2, cachedInputPer1M: 1, outputPer1M: 4 } }, supportsImageInput: true },
+    { catalogId: "openai:gpt-6.3-astra", modelId: "gpt-6.3-astra", displayName: "OpenAI gpt-6.3-astra", providerProfileId: "openai", rateCard: { version: "1", catalogId: "openai:gpt-6.3-astra", serviceTier: "default", source: "test", rates: { inputPer1M: 3, cachedInputPer1M: 1.5, outputPer1M: 6 } }, supportsImageInput: true },
+  ]);
+  expect(defaults).toEqual({
+    planning: "openai:gpt-6.1-terra",
+    engine: "openai:gpt-6.1-terra",
+    rendering: "openai:gpt-6.3-astra",
+    validator: "openai:gpt-6.2-sol",
+  });
+});
+
+function typedCounterSource(increasing = true) {
+  const initial = increasing ? "0" : "config.tokenValue";
+  const final = increasing ? "2" : "0";
+  return `
+import { packageOperations } from "./competitions/package-contract";
+import { CompetitionRuntimeError } from "./competitions/protocol";
+import { objectSchema } from "./competitions/schemas";
+const number = { type: "integer" };
+const state = objectSchema({ tokens: number });
+const action = objectSchema({ kind: { const: "take" } });
+const empty = objectSchema({});
+export const modules = packageOperations<
+  { tokenValue: number },
+  { tokens: number },
+  { tokens: number },
+  { kind: "take" },
+  null,
+  { tokens: number },
+  { tokens: number },
+  Record<string, never>,
+  { tokens: number }
+>({
+  configSchema: objectSchema({ tokenValue: number }), stateSchema: state, observationSchema: state,
+  eventSchema: state, actionSchema: action, automaticSchema: { type: "null" },
+  lookupInputSchema: empty, lookupResultSchema: state,
+  implement: {
+    initialize: ({ config }) => ({ state: { tokens: ${initial} }, events: [{ tokens: ${initial} }] }),
+    next: ({ state }) => ${increasing ? "!" : ""}state.tokens ? { kind: "decision", actorId: "p1", opportunityId: "turn", instructions: "Take", actionSchema: action,
+      tools: [{ id: "peek", label: "Peek", inputSchema: empty }] } : { kind: "terminal" },
+    propose: ({ command }) => {
+      if (command.kind !== "action" || command.actorId !== "p1") throw new CompetitionRuntimeError("invalid_action", "Wrong actor");
+      return { state: { tokens: ${final} }, events: [{ tokens: ${final} }] };
+    },
+    replay: ({ events }) => ({ state: events.at(-1)! }),
+    observe: ({ state, audience }) => ({ observation: audience.kind === "seat" && audience.playerId === "p2" ? { tokens: -1 } : state }),
+    context: ({ actorId }) => ({ system: "Take", user: actorId, compactableHistory: [] }),
+    lookup: ({ observation }) => ({ data: observation }),
+    present: ({ kind }) => {
+      if (kind === "play") return [{ kind: "play", title: "Count", action: "Take" }];
+      if (kind === "rules") return [{ kind: "rules", title: "Count", rules: ["Take"] }];
+      if (kind === "conversation") return [{ kind: "conversation", title: "Count" }];
+      return [{ kind: "results", title: "Count" }];
+    },
+    result: () => ({ orderedPlayerIds: ${increasing ? '["p1","p2","p3","p4"]' : '["p1","p2"]'} }),
+  },
+});
+`;
+}
+
+test("compilePlugin runs real ts.createProgram semantic typechecking against SDK definitions", async () => {
+  const valid = counterDraft(typedCounterSource(true));
+  expect(typecheckPluginSources(valid.sourceFiles, valid.entries)).toEqual([]);
+  await expect(compilePlugin(valid.sourceFiles, valid.entries, { typecheck: true })).resolves.toBeDefined();
+
+  const semanticBugSource = typedCounterSource(true).replace(
+    "return { state: { tokens: 2 }, events: [{ tokens: 2 }] };",
+    "const broken: number = 'not-a-number'; return { state: { tokens: broken }, events: [{ tokens: broken }] };",
+  );
+  const brokenDraft = counterDraft(semanticBugSource);
+  const diagnostics = typecheckPluginSources(brokenDraft.sourceFiles, brokenDraft.entries);
+  expect(diagnostics.length).toBeGreaterThan(0);
+  expect(diagnostics[0]).toContain("TS2322");
+
+  await expect(compilePlugin(brokenDraft.sourceFiles, brokenDraft.entries, { typecheck: true })).rejects.toThrow(CandidateCompilationError);
+});
+
+test("updateWorkspaceModel issues Option B sessions.update with model and reasoning effort", async () => {
+  const requests: Request[] = [];
+  const sdk = new OpenAI({
+    baseURL: "https://offline.invalid",
+    apiKey: "test",
+    maxRetries: 0,
+    fetch: async (url, init) => {
+      requests.push(url instanceof Request ? new Request(url, init) : new Request(String(url), init));
+      return Response.json({ id: "sess_1", status: "idle", agent: { model: "gpt-6.3-astra" } });
+    },
+  });
+  await updateWorkspaceModel(sdk.beta.agents.sessions, "sess_1", "openai:gpt-6.3-astra", new AbortController().signal, "medium");
+  expect(requests).toHaveLength(1);
+  expect(requests[0]!.method).toBe("POST");
+  expect(new URL(requests[0]!.url).pathname).toBe("/agents/sessions/sess_1");
+  expect(await requests[0]!.json()).toEqual({
+    agent: { model: "gpt-6.3-astra", reasoning: { effort: "medium" } },
+  });
+});
+
+function makeRuntimePackage(options: { infinite?: boolean; corruptReplay?: boolean; badSchema?: boolean } = {}) {
+  const state = objectSchema({ step: { type: "integer" } });
+  const action = objectSchema({ kind: { enum: ["move", "pass"] } });
+  const runtime = packageOperations<Record<string, unknown>, { step: number }, { step: number }, { kind: "move" | "pass" }, never, { step: number }>({
+    configSchema: objectSchema({}),
+    stateSchema: state,
+    eventSchema: state,
+    actionSchema: action,
+    automaticSchema: { type: "null" },
+    observationSchema: state,
+    implement: {
+      initialize: () => ({ state: { step: 0 }, events: [{ step: 0 }] }),
+      next: ({ state }) => {
+        if (!options.infinite && state.step >= 2) return { kind: "terminal" };
+        if (options.badSchema) {
+          return {
+            kind: "decision",
+            actorId: "p1",
+            opportunityId: "turn-" + state.step,
+            actionSchema: "not-an-object-schema" as unknown as object,
+            instructions: "Move",
+          };
+        }
+        return {
+          kind: "decision",
+          actorId: "p1",
+          opportunityId: "turn-" + state.step,
+          actionSchema: action,
+          instructions: "Choose move or pass",
+        };
+      },
+      propose: ({ state, command }) => {
+        if (command.kind !== "action") throw new CompetitionRuntimeError("invalid_action", "Action required");
+        const nextState = { step: state.step + 1 };
+        return { state: nextState, events: [nextState] };
+      },
+      replay: ({ events }) => ({
+        state: options.corruptReplay ? { step: 999 } : events.at(-1)!,
+      }),
+      observe: ({ state }) => ({ observation: state }),
+      context: () => ({ system: "sys", user: "usr", compactableHistory: [] }),
+      present: ({ kind }) => {
+        if (kind === "play") return [{ kind: "play", title: "Demo", action: "Move" }];
+        if (kind === "rules") return [{ kind: "rules", title: "Demo", rules: ["Move twice"] }];
+        if (kind === "conversation") return [{ kind: "conversation", title: "Demo" }];
+        return [{ kind: "results", title: "Demo" }];
+      },
+      result: () => ({ orderedPlayerIds: ["p1", "p2", "p3", "p4"] }),
+    },
+  });
+  const id = canonicalDigest("fuzz-fixture");
+  const contracts = {} as OperationContracts;
+  for (const op of operations) contracts[op] = runtime[roleForOperation(op)].operations[op]!;
+  const artifact: BuiltCompetitionPackage = {
+    directory: "/ignored",
+    packageDigest: id,
+    manifest: {
+      protocolVersion: 1, sdkVersion: "3", packageId: "fuzz-fixture", title: "Fuzz Fixture", version: "1",
+      handoffDigest: id, buildImage: id, runtimeImage: id, rendererDigest: id, platform: "wasm32",
+      presentation: { version: 3, viewContract: "scene.v1", backgroundAssetId: "main_arena", assets: [] },
+      files: [], entries: { rules: "rules.js", context: "context.js", presentation: "presentation.js" },
+      contracts,
+      game: { seatCount: 4, criteriaId: "score", tiePolicyId: "roster", config: {}, communication: [] },
+    },
+  };
+  const invoke = async ({ operation, body }: { package: BuiltCompetitionPackage; operation: typeof operations[number]; body: unknown }) => {
+    const handler = runtime[roleForOperation(operation)].operations[operation]!;
+    const output = validateValue(handler.outputSchema, await handler.run(body));
+    const request = makeRequest(id, operation, body, "fuzz");
+    return {
+      output,
+      request,
+      stderr: "",
+      response: {
+        protocolVersion: 1 as const,
+        requestId: request.requestId,
+        packageDigest: id,
+        inputDigest: request.inputDigest,
+        ok: true as const,
+        output,
+        outputDigest: canonicalDigest(output),
+      },
+    };
+  };
+  return { artifact, invoke };
+}
+
+test("deterministic adversarial fuzz rollout verifies termination, replay parity, privacy, and detects defects", async () => {
+  const commission = { outcome: { kind: "ranking" as const }, consequence: { kind: "record_result" as const }, criteriaId: "score", tiePolicyId: "roster" };
+  const good = makeRuntimePackage();
+  const report = await runAdversarialFuzzRollout(good.artifact, commission, { gameCount: 6, maxStepsPerGame: 15, invoke: good.invoke });
+  expect(report.gamesAttempted).toBe(6);
+  expect(report.gamesCompleted).toBe(6);
+  expect(report.failures).toEqual([]);
+  expect(report.replayChecks).toBeGreaterThanOrEqual(6);
+  expect(report.privacyChecks).toBeGreaterThanOrEqual(6);
+  expect(report.schemaChecks).toBeGreaterThanOrEqual(6);
+  expect(report.capturedStates.map(s => s.kind)).toEqual(["rules", "play", "results"]);
+
+  const nonTerminating = makeRuntimePackage({ infinite: true });
+  const infReport = await runAdversarialFuzzRollout(nonTerminating.artifact, commission, { gameCount: 5, maxStepsPerGame: 6, invoke: nonTerminating.invoke });
+  expect(infReport.gamesCompleted).toBe(0);
+  expect(infReport.failures[0]).toContain("did not terminate");
+
+  const badReplay = makeRuntimePackage({ corruptReplay: true });
+  const replayReport = await runAdversarialFuzzRollout(badReplay.artifact, commission, { gameCount: 5, maxStepsPerGame: 10, invoke: badReplay.invoke });
+  expect(replayReport.gamesCompleted).toBe(0);
+  expect(replayReport.failures[0]).toContain("replay");
+});
+
+test("verifyPresenterIsolation enforces presentation-only edits and critic schemas decode strictly", () => {
+  const engineDraft = counterDraft();
+  const presentationEdited: SourceDraft = {
+    entries: engineDraft.entries,
+    sourceFiles: engineDraft.sourceFiles.map(file =>
+      file.path === engineDraft.entries.presentation
+        ? { ...file, content: file.content + "\n// polished" }
+        : file,
+    ),
+  };
+  expect(verifyPresenterIsolation(engineDraft, presentationEdited).path).toBe(engineDraft.entries.presentation);
+
+  const rulesTampered: SourceDraft = {
+    entries: engineDraft.entries,
+    sourceFiles: engineDraft.sourceFiles.map(file =>
+      file.path === engineDraft.entries.rules
+        ? { ...file, content: file.content + "\n// tampered" }
+        : file,
+    ),
+  };
+  expect(() => verifyPresenterIsolation(engineDraft, rulesTampered)).toThrow("non-presentation file");
+
+  const emptyFuzz = { gamesAttempted: 6, gamesCompleted: 6, totalSteps: 12, replayChecks: 6, privacyChecks: 6, schemaChecks: 12, failures: [], games: [], capturedStates: [] };
+  const eTask = engineCriticTask(brief, fixtureDesign, engineDraft, emptyFuzz);
+  const eArtifact = createExactStructuredOutputArtifact({
+    action: "engine_critic",
+    name: "engine_critic",
+    schema: eTask.schema,
+    decodeProviderPayload: value => ({ status: "valid" as const, value: decodeEngineCriticReview(value) }),
+    decodeAcceptedValue: value => ({ status: "valid" as const, value: decodeEngineCriticReview(value) }),
+  });
+  expect(validateValue<Record<string, unknown>>(eArtifact.providerSchema, { verdict: "approved", findings: [], repairInstructions: "" })).toEqual({
+    verdict: "approved", findings: [], repairInstructions: "",
+  });
+  expect(() => decodeEngineCriticReview({ verdict: "needs_repair", findings: [], repairInstructions: "" })).toThrow("concrete findings");
+
+  const vTask = visualCriticTask(brief, fixtureDesign, { path: "presentation.ts", content: "// presenter" }, [], []);
+  expect(decodeVisualCriticReview({ verdict: "approved", findings: [], repairInstructions: "" })).toEqual({
+    verdict: "approved", findings: [], repairInstructions: "",
+  });
+  expect(() => decodeVisualCriticReview({ verdict: "needs_polish", findings: [], repairInstructions: "  " })).toThrow("concrete findings");
+  expect(vTask.imageTextContext).toContain("unavailable");
+});
+
+test("Milestone 3 room planning, handoff maxImageRequests, portable lock packing, and multi-room background resolution", async () => {
+  const multiRoomDesign = {
+    ...fixtureDesign,
+    communication: [
+      { id: "lobby", maxOccurrences: 2, windows: [{ kind: "lobby" as const, profile: "short" as const }] },
+      { id: "alliance", maxOccurrences: 3, windows: [{ kind: "group" as const, profile: "short" as const }, { kind: "whisper" as const, profile: "single" as const }] },
+    ],
+  };
+  const planned = planBuildRooms(multiRoomDesign);
+  expect(planned.map(r => r.id)).toEqual(["main_arena", "side_lounge", "whisper_alcove"]);
+  expect(buildRoomPrompt(multiRoomDesign, planned[0]!, "Influence · Lobby")).toContain("empty wide room, zero people");
+
+  const handoff = competitionHandoff(
+    { brief: brief.brief, seatCount: 4, outcome: brief.outcome, consequence: { kind: "record_result" }, backgroundId: brief.backgroundId, budget: { maxBuildAttempts: 2, maxProviderCostUsd: 5 } },
+    multiRoomDesign,
+    fixtureAudit.examples,
+  );
+  expect(handoff.inputManifest.budget.maxImageRequests).toBe(3);
+
+  const pngBytes = await sharp({ create: { width: 32, height: 18, channels: 3, background: { r: 20, g: 30, b: 40 } } }).png().toBuffer();
+  const mainAsset: CompetitionMediaAsset = {
+    id: "main_arena",
+    role: "background",
+    path: "assets/rooms/main_arena.png",
+    sha256: byteDigest(pngBytes),
+    byteLength: pngBytes.byteLength,
+    mimeType: "image/png",
+    width: 32,
+    height: 18,
+    audience: "all",
+    provenance: { kind: "generated", jobId: "op-1", requestDigest: canonicalDigest("room-1") },
+  };
+  const sideAsset: CompetitionMediaAsset = {
+    ...mainAsset,
+    id: "side_lounge",
+    path: "assets/rooms/side_lounge.png",
+    provenance: { kind: "generated", jobId: "op-2", requestDigest: canonicalDigest("room-2") },
+  };
+  const whisperAsset: CompetitionMediaAsset = {
+    ...mainAsset,
+    id: "whisper_alcove",
+    path: "assets/rooms/whisper_alcove.png",
+    provenance: { kind: "generated", jobId: "op-3", requestDigest: canonicalDigest("room-3") },
+  };
+  const zipBytes = await packAuthorDraft(root, "multi-room", brief, multiRoomDesign, fixtureAudit, counterDraft(), [
+    { asset: mainAsset, bytes: pngBytes },
+    { asset: sideAsset, bytes: pngBytes },
+    { asset: whisperAsset, bytes: pngBytes },
+  ]);
+  const parsed = parsePortablePackage(zipBytes);
+  await verifyPortableDependencies(root, parsed);
+  expect(parsed.roomAssets?.map(r => r.asset.id)).toEqual(["main_arena", "side_lounge", "whisper_alcove"]);
+  expect(parsed.lock.files.some(f => f.path === "assets/rooms/main_arena.png" && f.sha256 === mainAsset.sha256)).toBe(true);
+  expect(parsed.lock.files.some(f => f.path === "assets/rooms.json")).toBe(true);
+
+  const manifest: ScenePresentationManifest = {
+    version: 3,
+    viewContract: "scene.v1",
+    backgroundAssetId: "main_arena",
+    assets: [mainAsset, sideAsset, whisperAsset],
+  };
+  expect(resolveSceneBackground(manifest, undefined)).toBe("main_arena");
+  expect(resolveSceneBackground(manifest, "spatial_background")).toBe("main_arena");
+  expect(resolveSceneBackground(manifest, undefined, "group")).toBe("side_lounge");
+  expect(resolveSceneBackground(manifest, undefined, "whisper")).toBe("whisper_alcove");
+  expect(resolveSceneBackground(manifest, "side_lounge")).toBe("side_lounge");
+});

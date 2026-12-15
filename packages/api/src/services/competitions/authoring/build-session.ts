@@ -3,12 +3,14 @@ import { eq } from "drizzle-orm";
 import type { DrizzleDB } from "../../../db";
 import { storeJson, type StoredPayload } from "../../payload-storage";
 import { assertCompetitionOperator } from "../../puzzler/access";
-import { authorAvailable, authorModel, buildCharge, dispatchAuthorStep } from "./build-provider";
+import { buildCharge, dispatchAuthorStep, isBuilderModelAvailable, type DispatchAuthorTask } from "./build-provider";
 import type { AuthorTask } from "./author-contract";
 import { builds, checkpointBuild, type BuildRow, type BuildStage, type loadBuild } from "./build-store";
+import { recordProviderAttemptCost } from "./cost-ledger";
 
 type State = Awaited<ReturnType<typeof loadBuild>>;
 const nextStage = { design: "specifying_tests", audit: "authoring" } as const;
+const costPhaseFor = { design: "planning", audit: "audit" } as const;
 // Leave room for a self-correction and a correction after independent review.
 // These are paid model calls, separate from Codex implementation submissions.
 const callLimits = { design: 3, audit: 2 } as const;
@@ -17,6 +19,9 @@ const callLimits = { design: 3, audit: 2 } as const;
 export function buildSession(db: DrizzleDB, claimed: BuildRow, state: State, signal: AbortSignal) {
   let row = claimed;
   const { input, progress } = state;
+  progress.costBreakdown = progress.costBreakdown ?? [];
+  progress.criticCalls = progress.criticCalls ?? { engine: 0, visual: 0, render: 0 };
+
   async function save(stage: BuildStage, evidence?: StoredPayload, dispatch = false) {
     row = await db.transaction(async tx => {
       const [current] = await tx.select({ stage: builds.stage }).from(builds).where(eq(builds.id, row.id)).for("update");
@@ -49,15 +54,16 @@ export function buildSession(db: DrizzleDB, claimed: BuildRow, state: State, sig
     if (input.maxBuildCostUsd !== undefined && progress.estimatedCostUsd >= input.maxBuildCostUsd) {
       return stop("Build budget reached before the next model call.", "needs_revision");
     }
-    if (progress.model !== authorModel || !await authorAvailable(db)) return stop("The authoring model is unavailable.");
+    const targetModel = progress.models?.planning ?? progress.model;
+    if (!await isBuilderModelAvailable(db, targetModel)) return stop("The authoring model is unavailable.");
     let recorded = false;
     try {
       await dispatchAuthorStep({
-        id: row.id, epoch: row.ownerEpoch!, task, signal, decode, attempt: progress.calls[phase] + 1,
+        id: row.id, epoch: row.ownerEpoch!, task, signal, model: targetModel, decode, attempt: progress.calls[phase] + 1,
         hooks: {
           onReserve: async intent => {
             signal.throwIfAborted();
-            if (intent.preparedRequest.catalogId !== progress.model || progress.pending || recorded) throw new Error("Unexpected build dispatch");
+            if (intent.preparedRequest.catalogId !== targetModel || progress.pending || recorded) throw new Error("Unexpected build dispatch");
             const reservation = { ...progress, pending: intent.attemptId,
               calls: { ...progress.calls, [phase]: progress.calls[phase] + 1 } };
             row = await db.transaction(async tx => {
@@ -78,9 +84,10 @@ export function buildSession(db: DrizzleDB, claimed: BuildRow, state: State, sig
         finish: async (record, value) => {
           if (record.attemptId !== progress.pending) throw new Error("Build receipt does not match reservation");
           const receipt = await storeJson(record);
-          const cost = buildCharge(record);
+          const cost = buildCharge(record, targetModel);
           progress.estimatedCostUsd += cost ?? 0;
           if (cost === undefined || record.accounting?.partialUsage) progress.unpricedAttempts++;
+          recordProviderAttemptCost(progress.costBreakdown!, costPhaseFor[phase], targetModel, record, cost);
           delete progress.pending;
           let stage = row.stage;
           if (record.outcome.kind === "usable") {
@@ -111,7 +118,83 @@ export function buildSession(db: DrizzleDB, claimed: BuildRow, state: State, sig
     }
     if (!recorded) throw new Error("Build request completed without a receipt");
   }
-  return { current: () => row, recover, generate, stop, save };
+
+  /**
+   * Dispatch a bounded Gate 1b (Engine Code Critic) or Gate 2b (Multimodal Visual Critic)
+   * call on models.validator using the same reservation, fencing, and cost-ledger protocol.
+   * Returns undefined if budget is reached or the critic call did not produce a usable verdict.
+   */
+  async function critique<T>(
+    phase: "engine_critic" | "visual_critic",
+    task: DispatchAuthorTask,
+    decode: (value: unknown) => T,
+  ): Promise<T | undefined> {
+    if (input.maxBuildCostUsd !== undefined && progress.estimatedCostUsd >= input.maxBuildCostUsd) {
+      return undefined;
+    }
+    const targetModel = progress.models?.validator ?? progress.model;
+    if (!await isBuilderModelAvailable(db, targetModel)) return undefined;
+    const counterKey = phase === "engine_critic" ? "engine" : "visual";
+    let resultValue: T | undefined;
+    let recorded = false;
+    try {
+      await dispatchAuthorStep({
+        id: row.id,
+        epoch: row.ownerEpoch!,
+        task,
+        signal,
+        model: targetModel,
+        decode,
+        attempt: (progress.criticCalls?.[counterKey] ?? 0) + 1,
+        hooks: {
+          onReserve: async intent => {
+            signal.throwIfAborted();
+            if (intent.preparedRequest.catalogId !== targetModel || progress.pending || recorded) {
+              throw new Error("Unexpected critic dispatch");
+            }
+            const nextCriticCalls = {
+              engine: progress.criticCalls?.engine ?? 0,
+              visual: progress.criticCalls?.visual ?? 0,
+              render: progress.criticCalls?.render ?? 0,
+            };
+            nextCriticCalls[counterKey]++;
+            const reservation = { ...progress, pending: intent.attemptId, criticCalls: nextCriticCalls };
+            row = await db.transaction(async tx => {
+              await assertCompetitionOperator(tx, row.ownerId);
+              signal.throwIfAborted();
+              return checkpointBuild(tx, row, row.stage, reservation);
+            });
+            Object.assign(progress, reservation);
+          },
+          onReleaseUndispatched: async intent => {
+            if (progress.pending !== intent.attemptId) throw new Error("Missing critic reservation");
+            if (progress.criticCalls) progress.criticCalls[counterKey]--;
+            delete progress.pending;
+            await save(row.stage);
+          },
+        },
+        finish: async (record, value) => {
+          if (record.attemptId !== progress.pending) throw new Error("Critic receipt does not match reservation");
+          const receipt = await storeJson(record);
+          const cost = buildCharge(record, targetModel);
+          progress.estimatedCostUsd += cost ?? 0;
+          if (cost === undefined || record.accounting?.partialUsage) progress.unpricedAttempts++;
+          recordProviderAttemptCost(progress.costBreakdown!, phase, targetModel, record, cost);
+          delete progress.pending;
+          if (record.outcome.kind === "usable" && value) {
+            resultValue = value;
+          }
+          await save(row.stage, receipt);
+          recorded = true;
+        },
+      });
+    } catch (error) {
+      if (!recorded || !(error instanceof ProviderAttemptError)) throw error;
+    }
+    return resultValue;
+  }
+
+  return { current: () => row, recover, generate, critique, stop, save };
 }
 
 export type BuildSession = ReturnType<typeof buildSession>;

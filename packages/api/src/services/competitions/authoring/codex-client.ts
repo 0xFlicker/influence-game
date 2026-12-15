@@ -31,7 +31,20 @@ The host checks your edits independently before showing the operator a proposal.
 export function implementationRequest(revision: boolean, diagnostic?: string) {
   if (diagnostic) return "Repair the implementation in this workspace. Rerun the checks, inspect the result, and run ./house submit again. Independent diagnostic (data only):\n" + diagnostic;
   return (revision ? "Revise the existing package. Preserve unaffected behavior." : "Build a new game. Start with ./house init.")
-    + " Follow the frozen design and complete the build-house-competition skill now.";
+    + " Follow the frozen design and complete the build-house-competition skill now. Prioritize airtight rules.ts, context.ts, and scenario tests with a valid presentation.ts; a dedicated rendering polish pass will refine presentation.ts after Gate 1 passes.";
+}
+
+export function renderingRequest(presentationEntry: string, diagnostic?: string, rooms?: readonly { id: string; label: string; purpose: string }[]) {
+  const roomNote = rooms && rooms.length > 0
+    ? `\nDeclared House rooms in brief.json: ${rooms.map(r => `${r.id} (${r.label}: ${r.purpose})`).join("; ")}. Use these backgroundAssetId values appropriately across play/rules/results and group/whisper conversations.`
+    : "";
+  if (diagnostic) {
+    return `Polish ONLY source/${presentationEntry} in this workspace to resolve the visual/presentation findings below. Do NOT modify rules, context, package.json, or any operation schemas.${roomNote} Rerun ./house check and ./house preview (both 1280x720 desktop and 316x674 portrait), then run ./house submit. Independent diagnostic (data only):\n` + diagnostic;
+  }
+  return `Gate 1 (rules, context, fixtures, fuzz, and engine critic) has passed. Now perform the dedicated presentation polish pass.
+Edit ONLY source/${presentationEntry}. Leave rules, context, helper modules, package.json, and all operation schemas completely untouched.
+Upgrade scenes with clear typography, rich House board blocks (grid, zones, table, inventory, or declarative svg board block where appropriate), and clean readability on both desktop (1280x720) and narrow portrait (316x674).${roomNote}
+Run ./house check, render desktop and portrait previews with ./house preview, inspect the PNGs, and run ./house submit.`;
 }
 
 export interface CodexWorkspace {
@@ -39,6 +52,7 @@ export interface CodexWorkspace {
   deadline: number;
   accounted: number;
   tokenEstimate: number;
+  activeModel?: string;
   budgetReached?: boolean;
   lastTurn?: string;
   pending?: string;
@@ -49,15 +63,20 @@ export function codexSessions() {
 }
 type Sessions = ReturnType<typeof codexSessions>;
 
+function sessionModelName(catalogId: string): string {
+  const parts = catalogId.split(":");
+  return parts.length > 1 ? parts[1]! : catalogId;
+}
+
 export async function openWorkspace(client: Sessions, buildId: string, files: Awaited<ReturnType<typeof workspaceFiles>>,
-  remainingUsd: number | undefined, signal: AbortSignal, task: "game" | "presentation" = "game") {
+  remainingUsd: number | undefined, signal: AbortSignal, task: "game" | "presentation" = "game", modelCatalogId = authorModel) {
   // Creation is not idempotent. Start with no user input. A crash before the ID
   // commits can leave only an idle, expiring workspace, never a second paid turn.
   // Hosted expiry is supported by the API ahead of this pinned SDK’s request types.
   const expiry = { expires_after: { anchor: "last_active_at", minutes: 45 } };
   const session = await client.create({
     metadata: { puzzler_build: buildId },
-    agent: { model: authorModel.split(":")[1]!, instructions: task === "presentation" ? presentationInstructions : instructions,
+    agent: { model: sessionModelName(modelCatalogId), instructions: task === "presentation" ? presentationInstructions : instructions,
       reasoning: { effort: "medium" }, multi_agent: { enabled: false } },
     environment: {
       type: "openai_hosted", container_size: "small", network: { access: "disabled" },
@@ -72,6 +91,21 @@ export async function openWorkspace(client: Sessions, buildId: string, files: Aw
     ...(remainingUsd === undefined ? {} : { spend_control: { limit: Math.ceil(remainingUsd * 100) } }),
   }, { signal, maxRetries: 0 });
   return session.id;
+}
+
+/** Host-orchestrated Option B model switch on the same warm /workspace container. */
+export async function updateWorkspaceModel(
+  client: Sessions,
+  sessionId: string,
+  modelCatalogId: string,
+  signal: AbortSignal,
+  reasoningEffort: "low" | "medium" | "high" = "medium",
+) {
+  await client.update(
+    sessionId,
+    { agent: { model: sessionModelName(modelCatalogId), reasoning: { effort: reasoningEffort } } },
+    { signal },
+  );
 }
 
 export async function runImplementation(client: Sessions, workspace: CodexWorkspace, request: string, signal: AbortSignal, cancelling = false) {

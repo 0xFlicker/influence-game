@@ -1,9 +1,13 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAdminSession, useAdminValue, type Operation } from "@/app/admin/admin-session";
-import { buildPath, buildsPath, canPlayPuzzlerVersion, versionBriefPath, type PuzzlerBuild, type PuzzlerBuildList, type PuzzlerVersion, type PuzzlerVersionBrief } from "@/lib/puzzler-api";
+import {
+  buildPath, buildsPath, canPlayPuzzlerVersion, regeneratePuzzlerVersionRooms, versionBriefPath,
+  type PuzzlerBuild, type PuzzlerBuildCostPhase, type PuzzlerBuildList, type PuzzlerBuildPhaseCostEntry,
+  type PuzzlerVersion, type PuzzlerVersionBrief,
+} from "@/lib/puzzler-api";
 import { buildDraft, BuildForm, buildRequest, Rules, type BuildDraft } from "./build-form";
 import { BuildCheckpoints } from "./build-checkpoints";
 
@@ -12,12 +16,29 @@ const stageLabels = {
   compiling: "Compiling submission", checking: "Running independent checks", review_ready: "Ready for review",
   needs_revision: "Needs revision", failed: "Build failed", interrupted: "Stopping Codex", cancelled: "Cancelled",
 } satisfies Record<PuzzlerBuild["stage"], string>;
+const authoringPhaseLabels: Record<NonNullable<PuzzlerBuild["authoringPhase"]>, string> = {
+  engine: "Engine implementation",
+  engine_critic: "Engine code critic",
+  rendering: "Presentation polish",
+  visual_critic: "Multimodal visual critic",
+};
+const costPhaseLabels: Record<PuzzlerBuildCostPhase, string> = {
+  planning: "Planning",
+  audit: "Audit",
+  engine: "Engine",
+  engine_critic: "Engine Critic",
+  rendering: "Rendering",
+  visual_critic: "Visual Critic",
+  room_backgrounds: "Room Backgrounds",
+  qualification_playtest: "Qualification Playtest",
+};
 const active = (build: PuzzlerBuild) => ["designing", "specifying_tests", "authoring", "compiling", "checking", "interrupted"].includes(build.stage);
 const primary = "influence-button-primary rounded-md px-4 py-2 text-sm font-medium";
 const secondary = "influence-button-secondary rounded-md px-4 py-2 text-sm";
 const submitKey = `operation:${buildsPath}`;
 const trackedKey = `ui:${buildsPath}`;
 const cost = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 4 });
+const tokens = new Intl.NumberFormat("en-US");
 const versionLabel = (version: PuzzlerVersion) => `${version.title} v${version.version}`;
 
 export function GameBuilder({ version, versions, onSetup }: {
@@ -82,7 +103,7 @@ export function GameBuilder({ version, versions, onSetup }: {
         digest, name: original ? versionLabel(original) : "saved game",
         source: await session.read<PuzzlerVersionBrief>(versionBriefPath(digest)),
       } : undefined;
-      setDraft(buildDraft(base, retry));
+      setDraft(buildDraft(base, retry, list?.defaultModels));
     });
   }
   function submit() {
@@ -116,7 +137,8 @@ export function GameBuilder({ version, versions, onSetup }: {
     </p>}
     {!list.available && <p className="text-sm text-white/70">The game builder is unavailable here. You can still import a plugin ZIP.</p>}
     {list.available && draft && <BuildForm draft={draft} examples={versions.filter(v => v.status === "qualified")}
-      model={list.model} onChange={setDraft} onSubmit={submit}
+      model={list.model} eligibleModels={list.eligibleModels} defaultModels={list.defaultModels}
+      onChange={setDraft} onSubmit={submit}
       submitting={busy} unknown={unknown} onDiscard={() => { work.reset(); setDraft(null); }} />}
     {!draft && <div className="flex flex-wrap items-center gap-3">
       {list.available && <>
@@ -152,10 +174,26 @@ function BuildReview({ build, version, available, busy, onEdit, onCancel, onSetu
   const ready = build.stage === "review_ready" && build.versionDigest;
   const playable = canPlayPuzzlerVersion(version);
   const { outcome } = build;
+  const [roomStatus, setRoomStatus] = useState<string | null>(null);
+  const [roomError, setRoomError] = useState<string | null>(null);
+  const regenRooms = useMutation({
+    mutationFn: async (digest: string) => regeneratePuzzlerVersionRooms(digest, build.backgroundId),
+    onSuccess: result => {
+      setRoomError(null);
+      setRoomStatus(`Regenerated ${result.rooms.length} custom room ${result.rooms.length === 1 ? "background" : "backgrounds"} (${cost.format(result.estimatedCostUsd)}).`);
+    },
+    onError: error => {
+      setRoomStatus(null);
+      setRoomError(error instanceof Error ? error.message : "Room regeneration failed.");
+    },
+  });
+  const stageText = build.authoringPhase && ["authoring", "compiling", "checking"].includes(build.stage)
+    ? `${stageLabels[build.stage]} · ${authoringPhaseLabels[build.authoringPhase]}`
+    : stageLabels[build.stage];
   return <article className="influence-panel space-y-3 break-words rounded-xl p-4 sm:p-6">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h2 className="text-xl font-medium">{version ? versionLabel(version) : build.title || (build.baseVersionDigest ? "Rules revision" : "New game")}</h2>
-      <p className="text-sm text-cyan-100" role="status">{stageLabels[build.stage]}</p>
+      <p className="text-sm text-cyan-100" role="status">{stageText}</p>
     </div>
     {build.stage === "authoring" && <p className="text-sm text-white/75">
       {build.attempt > 0
@@ -170,6 +208,10 @@ function BuildReview({ build, version, available, busy, onEdit, onCancel, onSetu
       {build.unpricedAttempts > 0 && <span className="text-amber-100"> · {build.unpricedAttempts} unpriced {build.unpricedAttempts === 1 ? "call" : "calls"}</span>}
       {" · "}Sandbox fee excluded
     </p>
+    {!!build.costBreakdown?.length && <BuildCostBreakdownTable entries={build.costBreakdown} />}
+    {!!build.rooms?.length && <p className="text-xs text-white/65">
+      Custom rooms: {build.rooms.map(room => `${room.label} (${room.id})`).join(" · ")}
+    </p>}
     <details className="text-sm text-white/75"><summary className="cursor-pointer">{build.baseVersionDigest ? "Revision feedback" : "Submitted prompt"}</summary>
       <p className="mt-2 whitespace-pre-wrap">{build.brief}</p>
     </details>
@@ -193,16 +235,67 @@ function BuildReview({ build, version, available, busy, onEdit, onCancel, onSetu
     </details>}
     {!active(build) && build.attempt > 0 &&
       <BuildCheckpoints build={build} canResume={available && ["needs_revision", "failed", "cancelled"].includes(build.stage)} onAccepted={onAccepted} />}
+    {roomStatus && <p role="status" className="text-sm text-emerald-200">{roomStatus}</p>}
+    {roomError && <p role="alert" className="text-sm text-red-200">{roomError}</p>}
     {build.stage === "interrupted" ? null : active(build) ? <button className={secondary} disabled={busy} onClick={onCancel}>Cancel build</button>
       : ready ? <div className="flex flex-wrap items-center gap-3">
         <button className={primary} disabled={busy} onClick={() => onSetup(ready)}>
           {!playable ? "Review rule checks" : version?.status === "qualified" ? "Set up match" : "Set up playtest"}
+        </button>
+        <button type="button" className={secondary} disabled={busy || regenRooms.isPending} onClick={() => regenRooms.mutate(ready)}>
+          {regenRooms.isPending ? "Regenerating rooms…" : "Regenerate room backgrounds"}
         </button>
         <p className="text-sm text-white/70">{playable
           ? "Independent checks passed. Choose the cast and models before starting play."
           : "This version needs a current rules check before play."}</p>
       </div> : available && <button className={secondary} disabled={busy} onClick={onEdit}>Edit and retry</button>}
   </article>;
+}
+
+function BuildCostBreakdownTable({ entries }: { entries: readonly PuzzlerBuildPhaseCostEntry[] }) {
+  const totalCalls = entries.reduce((sum, item) => sum + item.calls, 0);
+  const totalEstimated = entries.reduce((sum, item) => sum + item.estimatedCostUsd, 0);
+  const totalReported = entries.reduce((sum, item) => sum + (item.reportedSpendUsd ?? 0), 0);
+  const hasReported = entries.some(item => item.reportedSpendUsd !== null);
+  const totalUnpriced = entries.reduce((sum, item) => sum + item.unpricedCalls, 0);
+  return <section aria-label="Build cost breakdown" className="overflow-x-auto rounded-lg border border-white/10 bg-white/[0.02] p-3">
+    <h3 className="mb-2 text-xs font-medium uppercase tracking-wider text-white/70">Cost breakdown by phase</h3>
+    <table className="w-full border-collapse text-left text-xs text-white/80">
+      <thead>
+        <tr className="border-b border-white/10 text-white/60">
+          <th className="py-1.5 pr-3 font-medium">Phase</th>
+          <th className="py-1.5 pr-3 font-medium">Model</th>
+          <th className="py-1.5 pr-3 text-right font-medium">Calls</th>
+          <th className="py-1.5 pr-3 text-right font-medium">Tokens (in / cached / out / reason)</th>
+          <th className="py-1.5 pr-3 text-right font-medium">Estimated</th>
+          <th className="py-1.5 text-right font-medium">Reported</th>
+        </tr>
+      </thead>
+      <tbody className="divide-y divide-white/5">
+        {entries.map((entry, index) => <tr key={`${entry.phase}-${entry.model}-${index}`}>
+          <td className="py-1.5 pr-3 font-medium text-white">{costPhaseLabels[entry.phase]}</td>
+          <td className="py-1.5 pr-3 font-mono text-[11px] text-white/75">{entry.model}</td>
+          <td className="py-1.5 pr-3 text-right">{entry.calls}{entry.unpricedCalls > 0 ? ` (${entry.unpricedCalls} unpriced)` : ""}</td>
+          <td className="py-1.5 pr-3 text-right font-mono text-[11px] text-white/70">
+            {entry.promptTokens + entry.completionTokens + entry.reasoningTokens > 0
+              ? `${tokens.format(entry.promptTokens)} / ${tokens.format(entry.cachedTokens)} / ${tokens.format(entry.completionTokens)} / ${tokens.format(entry.reasoningTokens)}`
+              : "—"}
+          </td>
+          <td className="py-1.5 pr-3 text-right">{cost.format(entry.estimatedCostUsd)}</td>
+          <td className="py-1.5 text-right">{entry.reportedSpendUsd !== null ? cost.format(entry.reportedSpendUsd) : "—"}</td>
+        </tr>)}
+      </tbody>
+      <tfoot>
+        <tr className="border-t border-white/15 font-medium text-white">
+          <td className="pt-2 pr-3" colSpan={2}>Total</td>
+          <td className="pt-2 pr-3 text-right">{totalCalls}{totalUnpriced > 0 ? ` (${totalUnpriced} unpriced)` : ""}</td>
+          <td className="pt-2 pr-3 text-right" />
+          <td className="pt-2 pr-3 text-right">{cost.format(totalEstimated)}</td>
+          <td className="pt-2 text-right">{hasReported ? cost.format(totalReported) : "—"}</td>
+        </tr>
+      </tfoot>
+    </table>
+  </section>;
 }
 
 function BuildChanges({ changes }: { changes: NonNullable<PuzzlerBuild["changes"]> }) {

@@ -25,7 +25,8 @@ async function submissions(db: DrizzleDB, ownerId: string, id: string) {
     const { checkpoint } = await readJson(row.body) as { checkpoint: StoredPayload<BuildCheckpoint> };
     const progress = await readJson(checkpoint);
     if (!progress.draft || !progress.design || !progress.audit) throw new Error("Incomplete saved build submission");
-    return { attempt: progress.calls.implement, createdAt: row.createdAt.toISOString(), progress, draft: progress.draft };
+    const totalAttempt = progress.calls.implement + (progress.criticCalls?.render ?? 0);
+    return { attempt: totalAttempt, createdAt: row.createdAt.toISOString(), progress, draft: progress.draft };
   }));
   return { build, drafts };
 }
@@ -85,10 +86,11 @@ export async function resumeBuild(db: DrizzleDB, ownerId: string, id: string, at
     ...controls, brief: input.brief, seatCount: input.seatCount, backgroundId: input.backgroundId, outcome: input.outcome,
     ...(input.baseVersionDigest && { baseVersionDigest: input.baseVersionDigest }),
     ...(input.referenceVersionDigest && { referenceVersionDigest: input.referenceVersionDigest }),
+    ...(input.models && { models: input.models }),
     resume: { buildId: build.id, attempt: selected.attempt, ...(feedback && { feedback }) },
   }, {
     initialDraft: selected.draft, reference: selected.progress.reference, changes: selected.progress.changes,
     design: selected.progress.design, audit: selected.progress.audit,
-    diagnostic: selected.attempt === progress.calls.implement ? progress.diagnostic : undefined,
+    diagnostic: selected.attempt === progress.calls.implement + (progress.criticCalls?.render ?? 0) ? progress.diagnostic : undefined,
   });
 }

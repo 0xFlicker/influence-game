@@ -1,11 +1,18 @@
 import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { and, asc, eq } from "drizzle-orm";
+import type { CompetitionMediaAsset } from "@influence/engine/competitions/manifest";
+import { canonicalDigest } from "@influence/engine/competitions/schemas";
 import type { DrizzleDB } from "../../../db";
-import { CandidateCompilationError } from "../../../competition-sandbox/compiler";
-import { readJson, storeJson, storePayload } from "../../payload-storage";
+import { CandidateCompilationError, typecheckPluginSources } from "../../../competition-sandbox/compiler";
+import { readJson, readPayload, storeJson, storePayload } from "../../payload-storage";
 import { sanitizedPuzzlerDiagnostic } from "../../puzzler/failure";
 import { assertCompetitionOperator } from "../../puzzler/access";
-import { compileAndInstall, competitionRepositoryRoot, installedPortablePackage } from "../portable-jobs";
+import { buildTrustedPuzzlerRenderer } from "../../puzzler/renderer-build";
+import { competitionRepositoryRoot, installedPortablePackage } from "../portable-jobs";
+import { prepareCompetitionImages } from "../package-build";
 import { parsePortablePackage } from "../portable-package";
 import { competitionFixtureBindings, CompetitionFixtureFailure, runCompetitionFixtures } from "../qualification/fixture-runner";
 import { prepareRulesCheck, saveRulesCheck } from "../qualification/version-checks";
@@ -14,23 +21,116 @@ import { buildSession, type BuildSession } from "./build-session";
 import { activeBuild, builds, checkpointBuild, claimable, lease, loadBuild, owned, revisionChanges, type BuildRow } from "./build-store";
 import { closeWorkspace } from "./codex-client";
 import { implementInSandbox } from "./codex-build";
-import { authoredCommission } from "./package";
+import { recordPhaseCost } from "./cost-ledger";
+import {
+  decodeEngineCriticReview, decodeVisualCriticReview, engineCriticTask, renderVisualCriticSnapshots,
+  validatePresentationOnFuzzStates, verifyContractsUnchanged, verifyPresenterIsolation, visualCriticTask,
+} from "./critics";
+import { FuzzRolloutFailure, runAdversarialFuzzRollout } from "./fuzz-runner";
+import { authoredCommission, buildDesignedPackage, competitionHandoff, saveDesignedPackage } from "./package";
+import { generateBuildRoomBackgrounds } from "./room-generator";
 
-async function checkDraft(db: DrizzleDB, session: BuildSession, state: Awaited<ReturnType<typeof loadBuild>>,
-  slug: string, signal: AbortSignal) {
+const MAX_ENGINE_CRITIC_PASSES = 2;
+const MAX_VISUAL_CRITIC_PASSES = 2;
+const MAX_RENDER_ATTEMPTS = 3; // 1 initial rendering pass + up to 2 polish passes
+const bundled = import.meta.path.endsWith(".js");
+
+class PresentationGateError extends Error {
+  override name = "PresentationGateError";
+}
+
+async function hydrateRoomAssets(
+  progress: Awaited<ReturnType<typeof loadBuild>>["progress"],
+): Promise<{ asset: CompetitionMediaAsset; bytes: Uint8Array }[] | undefined> {
+  if (!progress.roomAssets) return undefined;
+  const stored = await readJson(progress.roomAssets);
+  if (!stored.length) return undefined;
+  return Promise.all(stored.map(async item => ({
+    asset: item.asset,
+    bytes: await readPayload(item.bytesRef),
+  })));
+}
+
+async function buildTemporaryArtifact(
+  slug: string,
+  pkg: ReturnType<typeof parsePortablePackage>,
+  roomAssets: { asset: CompetitionMediaAsset; bytes: Uint8Array }[] | undefined,
+) {
+  const root = competitionRepositoryRoot;
+  const examples = [pkg.catalog.example, ...pkg.catalog.additionalExamples ?? []].map((example, i) => ({ id: "worked-" + (i + 1), ...example }));
+  const handoff = competitionHandoff({
+    brief: pkg.brief,
+    backgroundId: pkg.catalog.backgroundId,
+    seatCount: pkg.catalog.seatCount,
+    outcome: pkg.catalog.outcome,
+    consequence: { kind: "record_result" },
+    budget: { maxBuildAttempts: 1, maxProviderCostUsd: 0 },
+  }, pkg.design, examples);
+  const [images, renderer] = await Promise.all([prepareCompetitionImages(root), buildTrustedPuzzlerRenderer(root, bundled)]);
+  const directory = await mkdtemp(join(tmpdir(), "house-build-gate-"));
+  const artifact = await buildDesignedPackage({
+    repositoryRoot: root,
+    backgroundId: pkg.catalog.backgroundId,
+    design: pkg.design,
+    roomAssets: roomAssets ?? pkg.roomAssets,
+    handoff,
+    images,
+    rendererDigest: renderer.digest,
+    sourceFiles: pkg.sourceFiles,
+    entries: pkg.entries,
+    packageId: "library-" + pkg.lock.slug,
+    version: pkg.baseDigest,
+    outputDirectory: directory,
+  });
+  return {
+    artifact,
+    handoff,
+    renderer,
+    dispose: () => rm(directory, { recursive: true, force: true }),
+  };
+}
+
+/**
+ * Gate 1 (Engine): compilePlugin (real tsc semantic check + QuickJS contracts),
+ * collect-all independent fixtures, deterministic adversarial fuzz rollout, and Engine Code Critic.
+ * Returns true if Gate 1 passed and transitioned to rendering; false if routed back to engine repair.
+ */
+async function runGate1Engine(
+  db: DrizzleDB,
+  session: BuildSession,
+  state: Awaited<ReturnType<typeof loadBuild>>,
+  slug: string,
+  signal: AbortSignal,
+): Promise<boolean> {
   const { input, progress } = state;
   if (!progress.design || !progress.audit || !progress.draft) throw new Error("Missing frozen build inputs");
-  const bytes = await packAuthorDraft(competitionRepositoryRoot, slug, input, await readJson(progress.design),
-    await readJson(progress.audit), await readJson(progress.draft));
+  const [design, audit, draft, roomAssets] = await Promise.all([
+    readJson(progress.design),
+    readJson(progress.audit),
+    readJson(progress.draft),
+    hydrateRoomAssets(progress),
+  ]);
+  const bytes = await packAuthorDraft(competitionRepositoryRoot, slug, input, design, audit, draft, roomAssets);
   const pkg = parsePortablePackage(bytes);
+  // Gate 1a.0: Real TypeScript semantic check via ts.createProgram + getPreEmitDiagnostics against SDK types
+  const semanticErrors = typecheckPluginSources(pkg.sourceFiles, pkg.entries);
+  if (semanticErrors.length > 0) {
+    throw new CandidateCompilationError("typecheck", semanticErrors.slice(0, 20).join("\n"));
+  }
   const archive = await storePayload<Buffer>(bytes, "binary");
-  const { ownerId } = session.current();
-  await compileAndInstall(db, ownerId, pkg, archive, async artifact => {
+  const built = await buildTemporaryArtifact(slug, pkg, roomAssets);
+  try {
     signal.throwIfAborted();
     await session.save("checking", archive);
-    const commission = authoredCommission({outcome: input.outcome, consequence: {kind: "record_result"}}, pkg.design);
-    const report = await runCompetitionFixtures({
-      artifact, profile: pkg.fixtures, commission, bindings: await competitionFixtureBindings(artifact, pkg.fixtures, commission),
+    const commission = authoredCommission({ outcome: input.outcome, consequence: { kind: "record_result" } }, pkg.design);
+
+    // Gate 1a.1: Collect-all independent fixture checks (reports all failing cases/steps at once)
+    await runCompetitionFixtures({
+      artifact: built.artifact,
+      profile: pkg.fixtures,
+      commission,
+      bindings: await competitionFixtureBindings(built.artifact, pkg.fixtures, commission),
+      collectAll: true,
       loadCase: async () => null,
       saveCase: async () => signal.throwIfAborted(),
       persistAttempt: async attempt => {
@@ -38,14 +138,179 @@ async function checkDraft(db: DrizzleDB, session: BuildSession, state: Awaited<R
         await session.save("checking", await storeJson(attempt));
       },
     });
-    return async tx => {
-      signal.throwIfAborted();
-      await assertCompetitionOperator(tx, ownerId);
-      const ref = await prepareRulesCheck(tx, artifact.packageDigest, report);
-      await saveRulesCheck(tx, artifact.packageDigest, ref);
-      await checkpointBuild(tx, session.current(), "review_ready", progress, ref, artifact.packageDigest);
-    };
-  });
+
+    // Gate 1a.2: Deterministic adversarial fuzz rollout (termination, replay parity, privacy, actionSchemas)
+    const fuzz = await runAdversarialFuzzRollout(built.artifact, commission, {
+      gameCount: 6,
+      maxStepsPerGame: 80,
+      signal,
+    });
+    if (fuzz.failures.length > 0) {
+      throw new FuzzRolloutFailure(fuzz);
+    }
+
+    // Gate 1b: Engine Code Critic on models.validator (bounded)
+    if ((progress.criticCalls?.engine ?? 0) < MAX_ENGINE_CRITIC_PASSES) {
+      progress.authoringPhase = "engine_critic";
+      await session.save("checking");
+      const critique = await session.critique(
+        "engine_critic",
+        engineCriticTask(input, design, draft, fuzz),
+        decodeEngineCriticReview,
+      );
+      if (critique && critique.verdict === "needs_repair") {
+        const message = [
+          "Engine Code Critic requested repairs before presentation:",
+          ...critique.findings.map(item => `- ${item}`),
+          critique.repairInstructions.trim() ? `Repair instructions: ${critique.repairInstructions.trim()}` : "",
+        ].filter(Boolean).join("\n");
+        progress.authoringPhase = "engine";
+        progress.diagnostic = message.slice(0, 1600);
+        await session.save(progress.calls.implement < input.maxBuildAttempts ? "authoring" : "needs_revision");
+        return false;
+      }
+    }
+
+    // Gate 1 passed! Freeze engineDraft & fuzzSummary and transition to Option B rendering pass.
+    progress.engineDraft = progress.draft;
+    progress.fuzzSummary = await storeJson(fuzz);
+    progress.authoringPhase = "rendering";
+    delete progress.diagnostic;
+    await session.save("authoring");
+    return true;
+  } finally {
+    await built.dispose();
+  }
+}
+
+/**
+ * Gate 2 (Rendering): isolatePresenter against frozen engineDraft, scene validation across fuzz states,
+ * desktop (1280x720) & portrait (316x674) PNG preview rendering + Multimodal Visual Critic,
+ * then final package installation & rules-check seal.
+ */
+async function runGate2Rendering(
+  db: DrizzleDB,
+  session: BuildSession,
+  state: Awaited<ReturnType<typeof loadBuild>>,
+  slug: string,
+  signal: AbortSignal,
+): Promise<boolean> {
+  const { input, progress } = state;
+  if (!progress.design || !progress.audit || !progress.draft || !progress.engineDraft) {
+    throw new Error("Missing frozen engine/presentation build inputs");
+  }
+  const [design, audit, engineDraft, candidateDraft, fuzz, roomAssets, storedRooms] = await Promise.all([
+    readJson(progress.design),
+    readJson(progress.audit),
+    readJson(progress.engineDraft),
+    readJson(progress.draft),
+    progress.fuzzSummary ? readJson(progress.fuzzSummary) : Promise.resolve(undefined),
+    hydrateRoomAssets(progress),
+    progress.roomAssets ? readJson(progress.roomAssets) : Promise.resolve(undefined),
+  ]);
+
+  // Gate 2a.1: Enforce strict file isolation so rules.ts / context.ts cannot regress
+  let presenterFile: { path: string; content: string };
+  try {
+    presenterFile = verifyPresenterIsolation(engineDraft, candidateDraft);
+  } catch (error) {
+    throw new PresentationGateError(error instanceof Error ? error.message : String(error));
+  }
+
+  const engineBytes = await packAuthorDraft(competitionRepositoryRoot, slug, input, design, audit, engineDraft, roomAssets);
+  const enginePkg = parsePortablePackage(engineBytes);
+  const candidateBytes = await packAuthorDraft(competitionRepositoryRoot, slug, input, design, audit, candidateDraft, roomAssets);
+  const candidatePkg = parsePortablePackage(candidateBytes);
+  const semanticErrors = typecheckPluginSources(candidatePkg.sourceFiles, candidatePkg.entries);
+  if (semanticErrors.length > 0) {
+    throw new CandidateCompilationError("typecheck", semanticErrors.slice(0, 20).join("\n"));
+  }
+  const archive = await storePayload<Buffer>(candidateBytes, "binary");
+
+  const builtEngine = await buildTemporaryArtifact(slug, enginePkg, roomAssets);
+  const builtCandidate = await buildTemporaryArtifact(slug, candidatePkg, roomAssets);
+  try {
+    signal.throwIfAborted();
+    try {
+      verifyContractsUnchanged(builtEngine.artifact.manifest.contracts, builtCandidate.artifact.manifest.contracts);
+    } catch (error) {
+      throw new PresentationGateError(error instanceof Error ? error.message : String(error));
+    }
+
+    await session.save("checking", archive);
+
+    // Gate 2a.2: Validate present() scenes across all fuzz-captured states
+    const capturedStates = fuzz?.capturedStates ?? [];
+    let renderedSamples;
+    try {
+      renderedSamples = await validatePresentationOnFuzzStates(builtCandidate.artifact, capturedStates);
+    } catch (error) {
+      throw new PresentationGateError(error instanceof Error ? error.message : String(error));
+    }
+
+    // Gate 2b: Multimodal Visual Critic on models.validator (bounded 1-2 polish passes)
+    const visualPassesUsed = progress.criticCalls?.visual ?? 0;
+    const renderAttemptsUsed = progress.criticCalls?.render ?? 0;
+    if (visualPassesUsed < MAX_VISUAL_CRITIC_PASSES) {
+      progress.authoringPhase = "visual_critic";
+      await session.save("checking");
+      const snapshots = await renderVisualCriticSnapshots(competitionRepositoryRoot, input, renderedSamples, roomAssets);
+      const declaredRooms = storedRooms?.map(r => ({ id: r.asset.id, label: r.label, purpose: r.purpose }));
+      const review = await session.critique(
+        "visual_critic",
+        visualCriticTask(input, design, presenterFile, renderedSamples, snapshots, declaredRooms),
+        decodeVisualCriticReview,
+      );
+      if (review && review.verdict === "needs_polish" && renderAttemptsUsed < MAX_RENDER_ATTEMPTS) {
+        const message = [
+          "Multimodal Visual Critic requested presentation polish:",
+          ...review.findings.map(item => `- ${item}`),
+          review.repairInstructions.trim() ? `Visual fix instructions: ${review.repairInstructions.trim()}` : "",
+        ].filter(Boolean).join("\n");
+        progress.authoringPhase = "rendering";
+        progress.diagnostic = message.slice(0, 1600);
+        await session.save("authoring");
+        return false;
+      }
+    }
+
+    // Re-run independent fixtures on the final candidate artifact to seal the official Rules Check proof
+    const commission = authoredCommission({ outcome: input.outcome, consequence: { kind: "record_result" } }, candidatePkg.design);
+    const report = await runCompetitionFixtures({
+      artifact: builtCandidate.artifact,
+      profile: candidatePkg.fixtures,
+      commission,
+      bindings: await competitionFixtureBindings(builtCandidate.artifact, candidatePkg.fixtures, commission),
+      collectAll: true,
+      loadCase: async () => null,
+      saveCase: async () => signal.throwIfAborted(),
+      persistAttempt: async attempt => {
+        signal.throwIfAborted();
+        await session.save("checking", await storeJson(attempt));
+      },
+    });
+
+    const { ownerId } = session.current();
+    await saveDesignedPackage(
+      db,
+      ownerId,
+      canonicalDigest({ library: candidatePkg.lock.slug }),
+      builtCandidate.artifact,
+      builtCandidate.renderer,
+      builtCandidate.handoff.specification,
+      { archive, digest: candidatePkg.baseDigest },
+      async tx => {
+        signal.throwIfAborted();
+        await assertCompetitionOperator(tx, ownerId);
+        const ref = await prepareRulesCheck(tx, builtCandidate.artifact.packageDigest, report);
+        await saveRulesCheck(tx, builtCandidate.artifact.packageDigest, ref);
+        await checkpointBuild(tx, session.current(), "review_ready", progress, ref, builtCandidate.artifact.packageDigest);
+      },
+    );
+    return true;
+  } finally {
+    await Promise.all([builtEngine.dispose(), builtCandidate.dispose()]);
+  }
 }
 
 async function work(db: DrizzleDB, claimed: BuildRow, signal: AbortSignal) {
@@ -98,25 +363,75 @@ async function work(db: DrizzleDB, claimed: BuildRow, signal: AbortSignal) {
       } else if (stage === "authoring" && progress.design && progress.audit) {
         const [design, audit] = await Promise.all([readJson(progress.design), readJson(progress.audit)]);
         if (base && !progress.changes) progress.changes = revisionChanges(base, design, audit);
+        // Milestone 3: Generate build-time style-anchored custom rooms once before opening the authoring workspace.
+        if (!progress.roomGenerationAttempted && !progress.codex) {
+          const remaining = input.maxBuildCostUsd === undefined ? undefined : Math.max(0, input.maxBuildCostUsd - progress.estimatedCostUsd);
+          const roomOutcome = await generateBuildRoomBackgrounds(db, {
+            buildId: claimed.id,
+            ownerId: claimed.ownerId,
+            repositoryRoot: competitionRepositoryRoot,
+            backgroundId: input.backgroundId,
+            design,
+            remainingBudgetUsd: remaining,
+            signal,
+          });
+          progress.roomGenerationAttempted = true;
+          if (roomOutcome.rooms.length > 0) {
+            progress.roomAssets = await storeJson(roomOutcome.rooms);
+          }
+          if (roomOutcome.calls > 0) {
+            progress.estimatedCostUsd += roomOutcome.estimatedCostUsd;
+            progress.unpricedAttempts += roomOutcome.unpricedCalls;
+            progress.costBreakdown = progress.costBreakdown ?? [];
+            recordPhaseCost(progress.costBreakdown, {
+              phase: "room_backgrounds",
+              model: roomOutcome.model,
+              calls: roomOutcome.calls,
+              estimatedCostUsd: roomOutcome.estimatedCostUsd,
+              reportedSpendUsd: roomOutcome.estimatedCostUsd,
+              unpricedCalls: roomOutcome.unpricedCalls,
+            });
+          }
+          await session.save("authoring");
+        }
         const resumeLater = await implementInSandbox(db, session, state, design, audit, base, signal);
         if (resumeLater) return;
       } else if (stage === "compiling" || stage === "checking") {
+        const slug = base?.lock.slug ?? "idea-" + claimed.id;
+        const phase = progress.authoringPhase ?? "engine";
         try {
-          await checkDraft(db, session, state, base?.lock.slug ?? "idea-" + claimed.id, signal);
-          if (progress.codex) await closeWorkspace(progress.codex.id);
-          return;
+          if (phase === "engine" || phase === "engine_critic") {
+            await runGate1Engine(db, session, state, slug, signal);
+          } else {
+            const finalized = await runGate2Rendering(db, session, state, slug, signal);
+            if (finalized) {
+              if (progress.codex) await closeWorkspace(progress.codex.id);
+              return;
+            }
+          }
         } catch (error) {
           signal.throwIfAborted();
-          if (!(error instanceof CandidateCompilationError || error instanceof CompetitionFixtureFailure)) throw error;
-          let diagnostic = error.message;
+          const isGateError = error instanceof CandidateCompilationError
+            || error instanceof CompetitionFixtureFailure
+            || error instanceof FuzzRolloutFailure
+            || error instanceof PresentationGateError;
+          if (!isGateError) throw error;
+          let message = error.message;
           if (error instanceof CompetitionFixtureFailure && progress.audit) {
             const audit = await readJson(progress.audit);
             const step = audit.fixtures.find(fixture => fixture.id === error.caseId)?.steps.find(step => step.id === error.stepId);
-            if (step) diagnostic += " in " + step.operation;
-            if (error.cause instanceof Error) diagnostic += ". " + error.cause.message;
+            if (step && !message.includes("fixture failures:")) message += " in " + step.operation;
+            if (error.cause instanceof Error && !message.includes(error.cause.message)) message += ". " + error.cause.message;
           }
-          progress.diagnostic = diagnostic.slice(0, 1600);
-          await session.save(progress.calls.implement < input.maxBuildAttempts ? "authoring" : "needs_revision");
+          progress.diagnostic = message.slice(0, 1600);
+          if (phase === "rendering" || phase === "visual_critic") {
+            progress.authoringPhase = "rendering";
+            const renderAttempts = progress.criticCalls?.render ?? 0;
+            await session.save(renderAttempts < MAX_RENDER_ATTEMPTS ? "authoring" : "needs_revision");
+          } else {
+            progress.authoringPhase = "engine";
+            await session.save(progress.calls.implement < input.maxBuildAttempts ? "authoring" : "needs_revision");
+          }
         }
       } else {
         if (stage === "specifying_tests" || stage === "authoring") throw new Error("Missing checkpoint for build step");

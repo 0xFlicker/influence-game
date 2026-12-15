@@ -17,11 +17,17 @@ import { installedPortablePackage } from "../portable-jobs";
 import type { AuthorBrief, SourceDraft } from "./author-contract";
 import type { CompetitionDesign, CompetitionDesignAudit } from "./types";
 import type { CodexWorkspace } from "./codex-client";
-import { authorModel, authorAvailable } from "./build-provider";
+import {
+  authorModel, defaultBuilderModels, eligibleBuilderModels, type BuildRoleModels,
+} from "./build-provider";
+import type { BuildPhaseCostEntry } from "./cost-ledger";
+import type { FuzzRolloutSummary } from "./fuzz-runner";
+import type { StoredRoomAsset } from "./room-generator";
 
 export const builds = schema.competitionBuilds;
 export type BuildRow = typeof builds.$inferSelect;
 export type BuildStage = BuildRow["stage"];
+export type AuthoringPhase = "engine" | "engine_critic" | "rendering" | "visual_critic";
 const active = ["designing", "specifying_tests", "authoring", "compiling", "checking", "interrupted"] as const;
 export const activeBuild = inArray(builds.stage, [...active]);
 export const claimable = and(activeBuild, or(isNull(builds.ownerEpoch), lte(builds.leaseExpiresAt, sql`now()`)));
@@ -33,8 +39,16 @@ export interface BuildRequest extends AuthorBrief {
   maxBuildCostUsd?: number;
   baseVersionDigest?: string;
   referenceVersionDigest?: string;
+  models?: BuildRoleModels;
   resume?: { buildId: string; attempt: number; feedback?: string };
 }
+const modelCatalogIdSchema = { type: "string", minLength: 1, maxLength: 120 };
+const buildModelsSchema = objectSchema({
+  planning: modelCatalogIdSchema,
+  engine: modelCatalogIdSchema,
+  rendering: modelCatalogIdSchema,
+  validator: modelCatalogIdSchema,
+});
 export const buildControls = {
   requestId: { type: "string", minLength: 1, maxLength: 120 },
   maxBuildAttempts: { type: "integer", minimum: 1, maximum: 3 },
@@ -45,7 +59,8 @@ const requestSchema = objectSchema({
   brief: { type: "string", minLength: 1, maxLength: 8000 }, seatCount: competitionSeatCount,
   outcome: outcomeRequirementSchema, backgroundId: { enum: competitionBackgrounds.map(room => room.id) },
   baseVersionDigest: digestSchema, referenceVersionDigest: digestSchema,
-}, ["maxBuildCostUsd", "baseVersionDigest", "referenceVersionDigest"]);
+  models: buildModelsSchema,
+}, ["maxBuildCostUsd", "baseVersionDigest", "referenceVersionDigest", "models"]);
 
 export function revisionChanges(base: PortablePackage, design: CompetitionDesign, audit: CompetitionDesignAudit) {
   const previous = new Map(base.design.rules.map(rule => [rule.id, rule.text]));
@@ -65,7 +80,11 @@ export function revisionChanges(base: PortablePackage, design: CompetitionDesign
 export interface BuildCheckpoint {
   changes?: ReturnType<typeof revisionChanges>;
   model: string;
+  models?: BuildRoleModels;
+  authoringPhase?: AuthoringPhase;
   calls: { design: number; audit: number; implement: number };
+  criticCalls?: { engine: number; visual: number; render: number };
+  costBreakdown?: BuildPhaseCostEntry[];
   estimatedCostUsd: number;
   unpricedAttempts: number;
   pending?: string;
@@ -76,8 +95,12 @@ export interface BuildCheckpoint {
   design?: StoredPayload<CompetitionDesign>;
   audit?: StoredPayload<CompetitionDesignAudit>;
   draft?: StoredPayload<SourceDraft>;
+  engineDraft?: StoredPayload<SourceDraft>;
   initialDraft?: StoredPayload<SourceDraft>;
   reference?: StoredPayload<SourceDraft>;
+  fuzzSummary?: StoredPayload<FuzzRolloutSummary>;
+  roomAssets?: StoredPayload<StoredRoomAsset[]>;
+  roomGenerationAttempted?: boolean;
   codex?: CodexWorkspace;
 }
 
@@ -87,22 +110,87 @@ export async function loadBuild(row: BuildRow) {
   return { input, progress };
 }
 
-async function summary(row: BuildRow) {
+async function qualificationPlaytestCostEntry(db: Pick<DrizzleDB, "select">, versionDigest: string | null): Promise<BuildPhaseCostEntry | null> {
+  if (!versionDigest) return null;
+  const matches = await db
+    .select({ gameId: schema.puzzlerMatches.gameId })
+    .from(schema.puzzlerMatches)
+    .where(eq(schema.puzzlerMatches.versionDigest, versionDigest));
+  if (!matches.length) return null;
+  const rollups = await db
+    .select()
+    .from(schema.gameCostRollups)
+    .where(and(
+      inArray(schema.gameCostRollups.gameId, matches.map(m => m.gameId)),
+      eq(schema.gameCostRollups.rollupScope, "game"),
+    ));
+  if (!rollups.length) return null;
+  let calls = 0;
+  let promptTokens = 0;
+  let cachedTokens = 0;
+  let completionTokens = 0;
+  let reasoningTokens = 0;
+  let estimatedMicrousd = 0;
+  let actualMicrousd = 0;
+  let unpricedCalls = 0;
+  for (const r of rollups) {
+    calls += r.callCount;
+    promptTokens += r.promptTokens;
+    cachedTokens += r.cachedTokens;
+    completionTokens += r.completionTokens;
+    reasoningTokens += r.reasoningTokens;
+    estimatedMicrousd += r.estimatedCostMicrousd;
+    actualMicrousd += r.actualCostMicrousd;
+    unpricedCalls += r.unpricedCallCount;
+  }
+  return {
+    phase: "qualification_playtest",
+    model: `${matches.length} playtest ${matches.length === 1 ? "match" : "matches"}`,
+    calls,
+    promptTokens,
+    cachedTokens,
+    completionTokens,
+    reasoningTokens,
+    estimatedCostUsd: estimatedMicrousd / 1_000_000,
+    reportedSpendUsd: actualMicrousd > 0 ? actualMicrousd / 1_000_000 : null,
+    unpricedCalls,
+  };
+}
+
+async function summary(db: Pick<DrizzleDB, "select">, row: BuildRow) {
   const { input, progress } = await loadBuild(row);
-  const [design, audit] = await Promise.all([
+  const [design, audit, storedRooms, playtestCost] = await Promise.all([
     progress.design && readJson(progress.design),
     !active.some(stage => stage === row.stage) && progress.audit ? readJson(progress.audit) : undefined,
+    progress.roomAssets ? readJson(progress.roomAssets) : undefined,
+    qualificationPlaytestCostEntry(db, row.versionDigest),
   ]);
   const rules = new Map(design?.rules.map(rule => [rule.id, rule.text]));
   const checks = audit?.fixtures.map(fixture => ({
     id: fixture.id, rules: fixture.ruleIds.map(id => rules.get(id) ?? id), steps: fixture.steps.map(step => step.operation),
   }));
+  const costBreakdown = [...(progress.costBreakdown ?? [])];
+  if (playtestCost) costBreakdown.push(playtestCost);
+  const rooms = storedRooms?.map(item => ({
+    id: item.asset.id,
+    label: item.label,
+    purpose: item.purpose,
+    sha256: item.asset.sha256,
+    mimeType: item.asset.mimeType,
+    width: item.asset.width,
+    height: item.asset.height,
+    provenance: item.asset.provenance,
+  }));
   return { id: row.id, stage: row.stage, createdAt: row.createdAt.toISOString(), versionDigest: row.versionDigest ?? undefined,
     brief: input.brief, seatCount: input.seatCount, outcome: input.outcome, backgroundId: input.backgroundId,
     maxBuildAttempts: input.maxBuildAttempts, maxBuildCostUsd: input.maxBuildCostUsd, baseVersionDigest: input.baseVersionDigest,
     referenceVersionDigest: input.referenceVersionDigest, resume: input.resume,
+    models: progress.models ?? input.models,
+    authoringPhase: progress.authoringPhase,
     title: design?.title, rules: design?.rules.map(rule => rule.text), checks, attempt: progress.calls.implement,
     estimatedCostUsd: progress.estimatedCostUsd, unpricedAttempts: progress.unpricedAttempts + Number(!!(progress.pending || progress.codex?.pending) && !active.some(stage => stage === row.stage)),
+    costBreakdown: costBreakdown.length > 0 ? costBreakdown : undefined,
+    rooms: rooms && rooms.length > 0 ? rooms : undefined,
     diagnostic: progress.diagnostic, changes: progress.changes };
 }
 
@@ -113,9 +201,12 @@ export async function readBuildBrief(db: DrizzleDB, digest: string) {
 }
 
 export async function listBuilds(db: DrizzleDB, ownerId: string) {
-  const rows = await db.select().from(builds).where(eq(builds.ownerId, ownerId)).orderBy(desc(builds.createdAt)).limit(20);
+  const [rows, eligible] = await Promise.all([
+    db.select().from(builds).where(eq(builds.ownerId, ownerId)).orderBy(desc(builds.createdAt)).limit(20),
+    eligibleBuilderModels(db),
+  ]);
   const recent = await mapPayloadBatch(rows, async row => {
-    try { return await summary(row); }
+    try { return await summary(db, row); }
     catch (error) {
       if (row.stage !== "failed") throw error;
       // Preserve access to the rest of the library when one failed job lost its source.
@@ -123,14 +214,21 @@ export async function listBuilds(db: DrizzleDB, ownerId: string) {
       return null;
     }
   });
-  return { builds: recent.filter(build => build !== null), unreadable: recent.filter(build => !build).length,
-    available: await authorAvailable(db), model: authorModel };
+  const defaults = defaultBuilderModels(eligible);
+  return {
+    builds: recent.filter(build => build !== null),
+    unreadable: recent.filter(build => !build).length,
+    available: eligible.length > 0,
+    model: defaults?.engine ?? authorModel,
+    eligibleModels: eligible,
+    defaultModels: defaults ?? undefined,
+  };
 }
 
 export async function readBuild(db: DrizzleDB, ownerId: string, id: string) {
   const [row] = await db.select().from(builds).where(and(eq(builds.id, id), eq(builds.ownerId, ownerId)));
   if (!row) throw new PuzzlerError("Build not found", 404);
-  return summary(row);
+  return summary(db, row);
 }
 
 export async function createBuild(db: DrizzleDB, ownerId: string, body: unknown) {
@@ -150,6 +248,22 @@ async function currentSource(db: DrizzleDB, digest: string, purpose: "example" |
   return storeJson(presenterDraft(pkg, revision === null ? undefined : await presenterFile(db, digest, revision)));
 }
 
+function validateSelectedModels(
+  selected: BuildRoleModels | undefined,
+  eligible: Awaited<ReturnType<typeof eligibleBuilderModels>>,
+): BuildRoleModels {
+  const defaults = defaultBuilderModels(eligible);
+  if (!defaults) throw new PuzzlerError("The authoring model is unavailable in this environment.", 503);
+  if (!selected) return defaults;
+  const allowed = new Set(eligible.map(model => model.catalogId));
+  for (const [role, catalogId] of Object.entries(selected)) {
+    if (!allowed.has(catalogId)) {
+      throw new PuzzlerError(`Selected ${role} model (${catalogId}) is not an eligible OpenAI 6+ builder model.`, 400);
+    }
+  }
+  return selected;
+}
+
 type Recovery = Pick<BuildCheckpoint, "initialDraft" | "design" | "audit" | "changes" | "diagnostic" | "reference">;
 export async function admitBuild(db: DrizzleDB, ownerId: string, input: BuildRequest, recovery?: Recovery) {
   await assertCompetitionOperator(db, ownerId);
@@ -158,13 +272,20 @@ export async function admitBuild(db: DrizzleDB, ownerId: string, input: BuildReq
   const identity = and(eq(builds.ownerId, ownerId), eq(builds.requestId, input.requestId));
   let [row] = await db.select().from(builds).where(identity);
   if (!row) {
-    if (!await authorAvailable(db)) throw new PuzzlerError("The authoring model is unavailable in this environment.", 503);
+    const eligible = await eligibleBuilderModels(db);
+    if (!eligible.length) throw new PuzzlerError("The authoring model is unavailable in this environment.", 503);
+    const models = validateSelectedModels(input.models, eligible);
     const sources = recovery ?? {
       reference: input.referenceVersionDigest ? await currentSource(db, input.referenceVersionDigest, "example") : undefined,
       initialDraft: input.baseVersionDigest ? await currentSource(db, input.baseVersionDigest, "fork") : undefined,
     };
     const checkpoint = await storeJson<BuildCheckpoint>({ ...sources,
-      model: authorModel, calls: { design: 0, audit: 0, implement: 0 },
+      model: models.engine,
+      models,
+      authoringPhase: "engine",
+      calls: { design: 0, audit: 0, implement: 0 },
+      criticCalls: { engine: 0, visual: 0, render: 0 },
+      costBreakdown: [],
       estimatedCostUsd: 0, unpricedAttempts: 0 });
     const reference = await storeJson(input);
     row = await db.transaction(async tx => {
@@ -176,7 +297,7 @@ export async function admitBuild(db: DrizzleDB, ownerId: string, input: BuildReq
     });
   }
   if (!row || row.requestHash !== requestHash) throw new PuzzlerError("That build request was already used for another idea.");
-  return summary(row);
+  return summary(db, row);
 }
 
 export async function cancelBuild(db: DrizzleDB, ownerId: string, id: string) {
@@ -195,7 +316,7 @@ export async function cancelBuild(db: DrizzleDB, ownerId: string, id: string) {
     if (cleanup) await schedulePuzzlerJob(tx, "puzzler_build", id, true);
     return saved!;
   });
-  return summary(row);
+  return summary(db, row);
 }
 
 export type BuildTx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];

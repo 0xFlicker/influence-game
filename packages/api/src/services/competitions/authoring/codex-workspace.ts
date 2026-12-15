@@ -41,10 +41,19 @@ export async function buildCodexKit(root: string, renderer: Uint8Array) {
   });
 }
 
+export interface WorkspaceRoomInfo {
+  id: string;
+  label: string;
+  purpose: string;
+}
+
 export function buildWorkOrder({ brief, seatCount, outcome, backgroundId }: AuthorBrief, design: CompetitionDesign,
-  { examples }: Pick<CompetitionDesignAudit, "examples">, base?: SourceDraft): Record<string, Uint8Array> {
+  { examples }: Pick<CompetitionDesignAudit, "examples">, base?: SourceDraft, rooms?: readonly WorkspaceRoomInfo[]): Record<string, Uint8Array> {
   return {
-    "brief.json": strToU8(JSON.stringify({ brief, seatCount, outcome, backgroundId, design, examples }, null, 2)),
+    "brief.json": strToU8(JSON.stringify({
+      brief, seatCount, outcome, backgroundId, design, examples,
+      ...(rooms && rooms.length > 0 ? { rooms } : {}),
+    }, null, 2)),
     ...(base && editableDraftFiles(base)),
   };
 }
@@ -66,17 +75,20 @@ export interface PresenterExample {
 }
 
 export async function workspaceFiles(root: string, input: AuthorBrief, design: CompetitionDesign, audit: Pick<CompetitionDesignAudit, "examples">,
-  base?: SourceDraft, extras: { example?: PresenterExample; reference?: SourceDraft } = {}) {
+  base?: SourceDraft, extras: { example?: PresenterExample; reference?: SourceDraft; rooms?: readonly WorkspaceRoomInfo[]; backgroundOverride?: { bytes: Uint8Array; extension: string } } = {}) {
   const kit = import.meta.path.endsWith(".js")
     ? await Bun.file(join(root, "author.zip")).bytes()
     : await buildCodexKit(root, (await buildTrustedPuzzlerRenderer(root)).bytes);
   const { extension } = resolveCompetitionBackground(input.backgroundId);
   const { bytes } = await readCompetitionBackground(root, input.backgroundId);
+  const plateBytes = extras.backgroundOverride?.bytes ?? bytes;
+  const plateExt = extras.backgroundOverride?.extension ?? extension;
   const project = zipSync({
-    ...buildWorkOrder(input, design, audit, base),
+    ...buildWorkOrder(input, design, audit, base, extras.rooms),
     ...(extras.example && { "example.json": strToU8(JSON.stringify(extras.example, null, 2)) }),
     ...(extras.reference && editableDraftFiles(extras.reference, "reference/")),
-    ["bin/puzzler/background." + extension]: [bytes, { level: 0 }],
+    ["bin/puzzler/background." + plateExt]: [plateBytes, { level: 0 }],
+    ...(plateExt !== extension ? { ["bin/puzzler/background." + extension]: [bytes, { level: 0 }] } : {}),
   });
   const inline = (name: string, contents: Uint8Array) => ({
     type: "inline" as const, path: "/workspace/" + name, data: Buffer.from(contents).toString("base64"),

@@ -1,7 +1,11 @@
 "use client";
 
 import { competitionBackgrounds, defaultCompetitionBackgroundId, type CompetitionBackgroundId } from "@influence/engine/competitions/backgrounds";
-import type { PuzzlerBuild, PuzzlerBuildRequest, PuzzlerVersion, PuzzlerVersionBrief } from "@/lib/puzzler-api";
+import { ModelCombobox } from "@/components/model-combobox";
+import { modelRateLabel } from "@/components/model-pricing";
+import type {
+  PuzzlerBuild, PuzzlerBuilderModel, PuzzlerBuildRequest, PuzzlerBuildRoleModels, PuzzlerVersion, PuzzlerVersionBrief,
+} from "@/lib/puzzler-api";
 import { OptionalBudget, optionalBudgetUsd } from "./optional-budget";
 
 export interface BuildDraft {
@@ -14,9 +18,10 @@ export interface BuildDraft {
   count: number;
   attempts: number;
   budget: string;
+  models?: PuzzlerBuildRoleModels;
 }
 
-export function buildDraft(base?: BuildDraft["base"], retry?: PuzzlerBuild): BuildDraft {
+export function buildDraft(base?: BuildDraft["base"], retry?: PuzzlerBuild, defaultModels?: PuzzlerBuildRoleModels): BuildDraft {
   const settings = retry ?? base?.source;
   const selection = settings?.outcome.kind === "selection" ? settings.outcome : undefined;
   return {
@@ -24,6 +29,7 @@ export function buildDraft(base?: BuildDraft["base"], retry?: PuzzlerBuild): Bui
     seatCount: settings?.seatCount ?? 4, direction: selection?.direction ?? "ranking", count: selection?.count ?? 1,
     attempts: retry?.maxBuildAttempts ?? 2, budget: retry?.maxBuildCostUsd?.toString() ?? "",
     referenceVersionDigest: retry?.referenceVersionDigest,
+    models: retry?.models ?? (defaultModels ? { ...defaultModels } : undefined),
   };
 }
 
@@ -37,17 +43,42 @@ export function buildRequest(draft: BuildDraft): PuzzlerBuildRequest {
     outcome: draft.direction === "ranking" ? { kind: "ranking" } : { kind: "selection", direction: draft.direction, count: draft.count },
     maxBuildAttempts: draft.attempts, maxBuildCostUsd, baseVersionDigest: draft.base?.digest,
     referenceVersionDigest: draft.base ? undefined : draft.referenceVersionDigest,
+    ...(draft.models && { models: draft.models }),
   };
 }
 
+const roleFields: ReadonlyArray<{ key: keyof PuzzlerBuildRoleModels; label: string; hint: string }> = [
+  { key: "planning", label: "Planning model", hint: "Rules design & independent audit" },
+  { key: "engine", label: "Engine implementation model", hint: "rules.ts, context.ts & scenarios" },
+  { key: "rendering", label: "Rendering implementation model", hint: "presentation.ts, SVG boards & previews" },
+  { key: "validator", label: "Validation & critic model", hint: "Engine code critic & multimodal visual critic" },
+];
+
 const field = "mt-2 w-full rounded-md border border-white/20 bg-surface-raised px-3 py-2 text-sm text-white focus:outline-cyan-300";
-export function BuildForm({ draft, examples, onChange, model, submitting, unknown, onSubmit, onDiscard }: {
+export function BuildForm({ draft, examples, onChange, model, eligibleModels, defaultModels, submitting, unknown, onSubmit, onDiscard }: {
   draft: BuildDraft; onChange: (draft: BuildDraft) => void; model: string; submitting: boolean; unknown: boolean;
   examples: PuzzlerVersion[];
+  eligibleModels?: PuzzlerBuilderModel[];
+  defaultModels?: PuzzlerBuildRoleModels;
   onSubmit: () => void; onDiscard: () => void;
 }) {
   const room = competitionBackgrounds.find(item => item.id === draft.backgroundId);
   const update = (patch: Partial<BuildDraft>) => onChange({ ...draft, ...patch });
+  const roleModels = draft.models ?? defaultModels;
+  const modelChoices = (eligibleModels ?? []).map(item => ({
+    value: item.catalogId,
+    label: item.displayName,
+    detail: item.rateCard ? modelRateLabel(item.rateCard) : undefined,
+  }));
+  const updateRole = (role: keyof PuzzlerBuildRoleModels, value: string) => {
+    const baseModels: PuzzlerBuildRoleModels = roleModels ?? {
+      planning: value, engine: value, rendering: value, validator: value,
+    };
+    update({ models: { ...baseModels, [role]: value } });
+  };
+  const syncAllRoles = (catalogId: string) => {
+    update({ models: { planning: catalogId, engine: catalogId, rendering: catalogId, validator: catalogId } });
+  };
   return <form aria-label="Game builder" className="influence-panel space-y-5 rounded-xl p-4 sm:p-6"
     onSubmit={event => { event.preventDefault(); onSubmit(); }}>
     <header>
@@ -92,6 +123,30 @@ export function BuildForm({ draft, examples, onChange, model, submitting, unknow
         </label>
         <p className="mt-2">Give Codex the source of a released game as an example. The new game gets its own rules and checks.</p>
       </div>}
+      {modelChoices.length > 0 && roleModels && <section aria-label="Builder models" className="space-y-3 rounded-lg border border-white/10 bg-white/[0.02] p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-medium text-white">Builder models (OpenAI 6+ tier)</h3>
+            <p className="text-xs text-white/65">Each role runs on the same warm workspace container with per-phase cost tracking.</p>
+          </div>
+          <button type="button" className="influence-button-quiet rounded-md px-2.5 py-1.5 text-xs"
+            onClick={() => syncAllRoles(roleModels.planning)}>
+            Sync all roles to planning
+          </button>
+        </div>
+        <div className="grid gap-4 sm:grid-cols-2">
+          {roleFields.map(role => <div key={role.key} className="min-w-0">
+            <ModelCombobox
+              label={role.label}
+              options={modelChoices}
+              value={roleModels[role.key]}
+              disabled={submitting || unknown}
+              onChange={value => updateRole(role.key, value)}
+            />
+            <p className="mt-1 text-xs text-white/60">{role.hint}</p>
+          </div>)}
+        </div>
+      </section>}
       <div className="grid items-end gap-4 sm:grid-cols-2 lg:grid-cols-[0.65fr_1.45fr_1fr_1.25fr]">
         <label>Players
           <select className={field} aria-label="Players" value={draft.seatCount} onChange={event => {
@@ -129,7 +184,7 @@ export function BuildForm({ draft, examples, onChange, model, submitting, unknow
     </fieldset>
     <div className="flex flex-wrap items-center gap-4 border-t border-white/10 pt-4">
       <p className="min-w-0 basis-full break-words text-sm text-white/75 md:flex-1">
-        This build uses paid calls to <strong>{model}</strong>. {draft.budget.trim()
+        This build uses paid calls to <strong>{roleModels ? roleModels.engine : model}</strong>. {draft.budget.trim()
           ? "The token budget is a soft limit. Work in progress can exceed it."
           : "No token budget is set."} The sandbox fee is separate. You choose when to start a paid playtest.
       </p>

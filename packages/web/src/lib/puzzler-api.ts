@@ -2,6 +2,7 @@ import type { HouseCommission, OutcomeRequirement } from "@influence/engine/comp
 import type { CompetitionBackgroundId } from "@influence/engine/competitions/backgrounds";
 import type { SceneMoment } from "@influence/engine/competitions/scene";
 import type { CharacterHeadPosition, PortraitCrop } from "@influence/engine/character-portrait";
+import type { ModelRateCard } from "@influence/engine/model-route-metadata";
 import { apiFetch, resolveApiUrl, type ProviderModelInventory } from "./api";
 import { readPuzzlerSourceResponse } from "@influence/engine/puzzler/source-read";
 import { puzzlerSourcePath } from "./puzzler-replay-paths";
@@ -60,16 +61,89 @@ export interface BuildCheckpoint {
 }
 export interface DraftFiles { files: {path: string; content: string}[] }
 export const versionBriefPath = (digest: string) => `${versionPath(digest)}/brief`;
+export const builderModelsPath = `${libraryPath}/builder-models`;
+export const regenerateVersionRoomsPath = (digest: string) => `${versionPath(digest)}/regenerate-rooms`;
+
+export interface PuzzlerBuilderModel {
+  catalogId: string;
+  modelId: string;
+  displayName: string;
+  providerProfileId: "openai";
+  supportsImageInput: boolean;
+  rateCard?: ModelRateCard;
+}
+
+export interface PuzzlerBuildRoleModels {
+  planning: string;
+  engine: string;
+  rendering: string;
+  validator: string;
+}
+
+export type PuzzlerBuildCostPhase =
+  | "planning"
+  | "audit"
+  | "engine"
+  | "engine_critic"
+  | "rendering"
+  | "visual_critic"
+  | "room_backgrounds"
+  | "qualification_playtest";
+
+export interface PuzzlerBuildPhaseCostEntry {
+  phase: PuzzlerBuildCostPhase;
+  model: string;
+  calls: number;
+  promptTokens: number;
+  cachedTokens: number;
+  completionTokens: number;
+  reasoningTokens: number;
+  estimatedCostUsd: number;
+  reportedSpendUsd: number | null;
+  unpricedCalls: number;
+}
+
+export interface PuzzlerRoomAssetSummary {
+  id: string;
+  label: string;
+  purpose: string;
+  sha256: string;
+  mimeType: string;
+  width: number;
+  height: number;
+  provenance: PuzzlerAsset["provenance"];
+}
+
+export interface PuzzlerRoomRegenerationResult {
+  versionDigest: string;
+  regenerationId: string;
+  rooms: PuzzlerRoomAssetSummary[];
+  estimatedCostUsd: number;
+  unpricedCalls: number;
+  failures: string[];
+}
+
+export const getPuzzlerBuilderModels = (signal?: AbortSignal) =>
+  apiFetch<{ models: PuzzlerBuilderModel[]; defaults: PuzzlerBuildRoleModels | null }>(builderModelsPath, { signal });
+
+export const regeneratePuzzlerVersionRooms = (versionDigest: string, backgroundId?: CompetitionBackgroundId) =>
+  apiFetch<PuzzlerRoomRegenerationResult>(regenerateVersionRoomsPath(versionDigest), {
+    method: "POST",
+    body: JSON.stringify(backgroundId ? { backgroundId } : {}),
+  });
+
 export interface PuzzlerBuildSettings {
   brief: string; seatCount: number; outcome: OutcomeRequirement; backgroundId: CompetitionBackgroundId;
 }
 export interface PuzzlerVersionBrief extends PuzzlerBuildSettings { rules: string[] }
 export interface PuzzlerBuildRequest extends PuzzlerBuildSettings {
   requestId: string; maxBuildAttempts: number; maxBuildCostUsd?: number; baseVersionDigest?: string; referenceVersionDigest?: string;
+  models?: PuzzlerBuildRoleModels;
 }
 export interface PuzzlerBuild extends Omit<PuzzlerBuildRequest, "requestId"> {
   id: string; createdAt: string;
   stage: "designing" | "specifying_tests" | "authoring" | "compiling" | "checking" | "review_ready" | "needs_revision" | "interrupted" | "failed" | "cancelled";
+  authoringPhase?: "engine" | "engine_critic" | "rendering" | "visual_critic";
   versionDigest?: string; title?: string; rules?: string[]; diagnostic?: string;
   checks?: {id: string; rules: string[]; steps: string[]}[];
   resume?: {buildId: string; attempt: number; feedback?: string};
@@ -78,8 +152,17 @@ export interface PuzzlerBuild extends Omit<PuzzlerBuildRequest, "requestId"> {
     checks: { added: string[]; changed: string[]; removed: string[] };
   };
   attempt: number; estimatedCostUsd: number; unpricedAttempts: number;
+  costBreakdown?: PuzzlerBuildPhaseCostEntry[];
+  rooms?: PuzzlerRoomAssetSummary[];
 }
-export interface PuzzlerBuildList { builds: PuzzlerBuild[]; available: boolean; model: string; unreadable?: number }
+export interface PuzzlerBuildList {
+  builds: PuzzlerBuild[];
+  available: boolean;
+  model: string;
+  eligibleModels?: PuzzlerBuilderModel[];
+  defaultModels?: PuzzlerBuildRoleModels;
+  unreadable?: number;
+}
 export interface PuzzlerPackageJob {
   id: string; kind: "install" | "qualify"; stage: "queued" | "running" | "ready" | "failed";
   sourceDigest: string; versionDigest: string | null; gameId: string | null; error: string | null;

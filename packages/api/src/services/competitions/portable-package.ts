@@ -2,7 +2,7 @@ import { lstat, readFile, readdir } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { unzipSync, zipSync } from "fflate";
 import { competitionComponentCatalogDigest } from "@influence/engine/competitions/components";
-import { competitionSeatCount } from "@influence/engine/competitions/manifest";
+import { competitionSeatCount, type CompetitionMediaAsset } from "@influence/engine/competitions/manifest";
 import { competitionBackgrounds, type CompetitionBackgroundId } from "@influence/engine/competitions/backgrounds";
 import { assertArtifactPath, byteDigest } from "@influence/engine/competitions/package-integrity";
 import { canonicalDigest, digestSchema, objectSchema, validateValue, type Digest } from "@influence/engine/competitions/schemas";
@@ -39,6 +39,28 @@ const lockSchema = objectSchema({ format: { const: 1 }, slug: { ...id, pattern: 
   sdk: { const: 3 }, protocol: { const: 1 }, compiler: digestSchema, components: digestSchema, background: digestSchema,
   files: { type: "array", minItems: required.length + 3, maxItems: maxFiles, items: fileIdentity } });
 
+const roomAssetSchema = objectSchema({
+  id: id,
+  role: { const: "background" },
+  path: { type: "string", pattern: "^assets/rooms/[a-zA-Z0-9_-]{1,64}\\.(?:png|jpg|jpeg|webp)$" },
+  sha256: digestSchema,
+  byteLength: { type: "integer", minimum: 1, maximum: maxPackageBytes },
+  mimeType: { enum: ["image/png", "image/jpeg", "image/webp"] },
+  width: { type: "integer", minimum: 16, maximum: 4096 },
+  height: { type: "integer", minimum: 16, maximum: 4096 },
+  audience: { const: "all" },
+  provenance: {
+    oneOf: [
+      objectSchema({ kind: { const: "library" }, libraryId: id }),
+      objectSchema({ kind: { const: "generated" }, jobId: id, requestDigest: digestSchema }),
+    ],
+  },
+});
+const roomsManifestSchema = objectSchema({
+  version: { const: 1 },
+  assets: { type: "array", minItems: 1, maxItems: 6, items: roomAssetSchema },
+});
+
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const encode = (value: string) => Buffer.from(value, "utf8");
 function json(files: Files, path: string) { return JSON.parse(decoder.decode(files[path])) as unknown; }
@@ -50,6 +72,7 @@ export function validatePortablePath(path: string) {
   assertArtifactPath(path);
   if (path.length > 120 || path.split("/").some(part => part.startsWith(".") || part.startsWith("auth.json.") || part === "node_modules")) throw new Error("Unsupported package path: " + path);
   if (/^presenter\/[a-zA-Z0-9_-]{1,90}\.(ts|js)$/.test(path)) return;
+  if (path === "assets/rooms.json" || /^assets\/rooms\/[a-zA-Z0-9_-]{1,64}\.(?:png|jpg|jpeg|webp)$/.test(path)) return;
   if (path !== lockPath && !(required as readonly string[]).includes(path)
     && !(path.startsWith("source/") && /\.(?:ts|js)$/.test(path))) throw new Error("Undeclared package file type");
 }
@@ -61,7 +84,7 @@ function readFiles(bytes: Uint8Array) {
     if (file.name.endsWith("/")) {
       const dir = file.name.slice(0, -1);
       assertArtifactPath(dir);
-      if (file.originalSize || !(dir === "presenter" || dir === "source" || dir.startsWith("source/"))) throw new Error("Invalid package directory");
+      if (file.originalSize || !(dir === "presenter" || dir === "source" || dir.startsWith("source/") || dir === "assets" || dir === "assets/rooms")) throw new Error("Invalid package directory");
       return false;
     }
     validatePortablePath(file.name);
@@ -84,6 +107,27 @@ function validateContents(files: Files, lock: PortableLock) {
   const sourceFiles = orderedPaths(files).filter(p => p.startsWith("source/")).map(path => ({ path: path.slice(7), content: decoder.decode(files[path]) }));
   validateCompetitionCandidateSources({ sourceFiles, entries });
   const fixtures = freezeCompetitionFixtures(json(files, "fixtures.json"), design.rules.map(rule => rule.id), canonicalDigest(design));
+  const roomPaths = orderedPaths(files).filter(p => p.startsWith("assets/rooms/"));
+  let roomAssets: { asset: CompetitionMediaAsset; bytes: Uint8Array }[] | undefined;
+  if (Object.hasOwn(files, "assets/rooms.json")) {
+    const parsedRooms = validateValue<{ version: 1; assets: CompetitionMediaAsset[] }>(roomsManifestSchema, json(files, "assets/rooms.json"), "portable room assets");
+    const ids = new Set<string>();
+    const declaredPaths = new Set<string>();
+    roomAssets = parsedRooms.assets.map(asset => {
+      if (ids.has(asset.id)) throw new Error("Duplicate portable room asset ID: " + asset.id);
+      ids.add(asset.id);
+      declaredPaths.add(asset.path);
+      const assetBytes = files[asset.path];
+      if (!assetBytes) throw new Error("Missing portable room asset file: " + asset.path);
+      if (assetBytes.byteLength !== asset.byteLength || byteDigest(assetBytes) !== asset.sha256) {
+        throw new Error("Portable room asset digest mismatch: " + asset.path);
+      }
+      return { asset, bytes: assetBytes };
+    });
+    if (roomPaths.some(p => !declaredPaths.has(p))) throw new Error("Undeclared portable room asset file");
+  } else if (roomPaths.length > 0) {
+    throw new Error("Portable room assets require assets/rooms.json");
+  }
   const sourceDigest = canonicalDigest(lock);
   const overlay = orderedPaths(files).filter(path => path.startsWith("presenter/"));
   if (overlay.length > 1) throw new Error("A portable presenter requires a single entry module");
@@ -93,7 +137,7 @@ function validateContents(files: Files, lock: PortableLock) {
     throw new Error("The separate presentation entry must not replace a game file");
   }
   const baseDigest = presenter ? canonicalDigest({ ...lock, files: lock.files.filter(file => file.path !== path) }) : sourceDigest;
-  return { lock, files, brief, entries, sourceFiles, catalog, design, fixtures, sourceDigest, baseDigest, presenter };
+  return { lock, files, brief, entries, sourceFiles, catalog, design, fixtures, sourceDigest, baseDigest, presenter, ...(roomAssets && { roomAssets }) };
 }
 export type PortablePackage = ReturnType<typeof validateContents>;
 

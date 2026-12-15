@@ -2,9 +2,11 @@
 
 Return data for the requested moment. The shared player supplies the selected
 room, artwork, names, accepted speech, results, layout, pagination and timing.
-Omit backgroundAssetId. No JSX, labels for internal IDs, timers, scripts,
-provider metadata or invented messages. Use plain English and short action
-names in all viewer-facing text.
+Omit `backgroundAssetId` unless `brief.json` declares multiple custom House rooms
+(for example `main_arena`, `side_lounge`, `whisper_alcove`), in which case set
+`backgroundAssetId` only to a declared room ID. No JSX, labels for internal IDs,
+timers, scripts, provider metadata or invented messages. Use plain English and
+short action names in all viewer-facing text.
 
 Every scene has `kind`, a short nonempty `title` and optional `playerLabels`,
 an array of `{playerId,label}` with distinct actual roster IDs. Use labels for
@@ -48,6 +50,16 @@ Omit absent properties. Every playerId, ownerId or actorId must be on the roster
   counts, and optional `{kind:"card",suit:string}` or
   `{kind:"shape",cells:[{column,row}]}` appearances. Group equivalent cards
   by suit and count. Keep their individual trade references in the actor view.
+- `{kind:"svg",viewBox:{width,height},title:string,elements:SceneSvgElement[]}`.
+  Declarative custom vector board rendered inside a House-controlled board slot
+  with zero browser JS execution. Use only validated safe vector primitives
+  (`rect`, `circle`, `ellipse`, `line`, `polyline`, `polygon`, `path`, `text`,
+  `g`) with finite numeric coordinates, bounded element counts, and no raw HTML,
+  scripts, external `href`s, or event handlers. Use host-resolved semantic
+  bindings (`seatColorOf: playerId`, `seatSymbolOf: playerId`,
+  `seatNameOf: playerId`) so player colors, symbols, and cast names match The
+  House theme automatically. Prefer `svg` for bespoke tracks, node graphs, hex
+  maps, auctions, or card tables that do not fit a rigid grid.
 
 For example, one accepted play can update a board and inventory together.
 
