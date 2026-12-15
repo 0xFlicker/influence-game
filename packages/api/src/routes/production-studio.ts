@@ -75,7 +75,7 @@ async function kind(db:Pick<DrizzleDB,"select">,id:string) {
 }
 
 
-/** Editorial operations remain Producer/Sysop-only for Influence/Werewolf, and Producer/Sysop or manage_competitions for Puzzler. */
+/** Editorial operations require Producer/Sysop for Influence/Werewolf and manage_competitions for Puzzler. */
 export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:RenderExecution}={}) {
   const app = new Hono<AuthEnv & { Variables: { productionIsProducer: boolean; productionHasCompetitions: boolean }; Bindings: { allowAudioPreparation?: () => void } }>(),root = "/api/admin/production/games/:id";
   app.use("/api/admin/production/*",requireAuth(db),createMiddleware<AuthEnv & { Variables: { productionIsProducer: boolean; productionHasCompetitions: boolean } }>(async (c,next) => {
@@ -111,7 +111,11 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
   // This Studio API reads Influence, Werewolf, and operator-gated Puzzler sources.
   app.use(`${root}/*`, async (c, next) => {
     const game = await kind(db, c.req.param("id")!);
-    if (game.gameKind !== "puzzler" && !c.get("productionIsProducer")) {
+    if (game.gameKind === "puzzler") {
+      if (!c.get("productionHasCompetitions")) {
+        return c.json({error:"Competition management permission required"},403);
+      }
+    } else if (!c.get("productionIsProducer")) {
       return c.json({error:"Producer or Sysop role required"},403);
     }
     await next();

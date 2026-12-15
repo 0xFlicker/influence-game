@@ -1,4 +1,5 @@
 import { sdk } from "../competition-sandbox/sdk";
+import { sdkTypesJson } from "../competition-sandbox/sdk-types";
 import { resolve } from "node:path";
 import { competitionBackgrounds } from "@influence/engine/competitions/backgrounds";
 import { buildTrustedPuzzlerRenderer } from "../services/puzzler/renderer-build";
@@ -9,6 +10,7 @@ const root = resolve(import.meta.dir, "../../../..");
 const target = resolve(root, "packages/api/dist/puzzler");
 const renderer = await buildTrustedPuzzlerRenderer(root);
 await Bun.write(resolve(target, "sdk.js"), sdk);
+await Bun.write(resolve(target, "sdk-types.json"), sdkTypesJson);
 await Bun.write(resolve(target, "renderer.js"), renderer.bytes);
 await Bun.write(resolve(target, "author.zip"), await buildCodexKit(root, renderer.bytes));
 for (const room of competitionBackgrounds) {

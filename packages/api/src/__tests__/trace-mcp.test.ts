@@ -188,18 +188,22 @@ describe("Trace MCP JSON-RPC server", () => {
     expect((await model.listDurableRuns(1)).map(row => row.id)).toEqual([ordinary]);
     expect(await model.inspectDurableRun(puzzlerId)).toBeNull();
 
-    // Puzzler fails closed for unauthorized callers and succeeds for producer/sysop/manage_competitions.
-    const unauthorized = { roles: ["player"], permissions: [] as string[] };
-    for (const key of [puzzlerId, "operator-only"]) {
-      expect(await model.resolveGameId(key, unauthorized)).toBeNull();
-      expect(await model.listManifests(key, { accessor: unauthorized })).toMatchObject({ totalCount: 0, manifests: [] });
+    // Puzzler fails closed for unauthorized callers and Producer-only callers (without manage_competitions),
+    // and succeeds only when manage_competitions permission is held.
+    for (const denied of [
+      { roles: ["player"], permissions: [] as string[] },
+      { roles: ["producer"], permissions: [] as string[] },
+    ]) {
+      for (const key of [puzzlerId, "operator-only"]) {
+        expect(await model.resolveGameId(key, denied)).toBeNull();
+        expect(await model.listManifests(key, { accessor: denied })).toMatchObject({ totalCount: 0, manifests: [] });
+      }
+      expect(await model.readContent(puzzlerManifestId, { accessor: denied })).toMatchObject({ ok: false, status: "denied" });
     }
-    expect(await model.readContent(puzzlerManifestId, { accessor: unauthorized })).toMatchObject({ ok: false, status: "denied" });
 
     for (const authorized of [
-      { roles: ["producer"] },
-      { roles: ["sysop"] },
       { permissions: ["manage_competitions"] },
+      { roles: ["producer"], permissions: ["manage_competitions"] },
     ]) {
       expect(await model.resolveGameId(puzzlerId, authorized)).toBe(puzzlerId);
       expect(await model.listManifests(puzzlerId, { accessor: authorized })).toMatchObject({

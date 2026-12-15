@@ -11,6 +11,8 @@ import { CompetitionRuntimeError, makeRequest, operations, roleForOperation, typ
 import { byteDigest } from "@influence/engine/competitions/package-integrity";
 import { canonicalDigest, objectSchema, validateValue } from "@influence/engine/competitions/schemas";
 import { CandidateCompilationError, compilePlugin, typecheckPluginSources } from "../../../competition-sandbox/compiler";
+import { sdkTypesJson } from "../../../competition-sandbox/sdk-types";
+import type { SdkTypeBundle } from "../../../competition-sandbox/build-sdk-types";
 import { counterDraft } from "../../../competition-authoring/workbench/test-counter";
 import { previewSource } from "../../../competition-authoring/preview/cli";
 import { resolveSceneBackground } from "../../puzzler/presentation-assets";
@@ -463,8 +465,51 @@ test("preparePreviewAssetsAndScenes and workspaceFiles normalize custom room MIM
     backgroundOverride: { bytes: mainPng, extension: "png" },
     rooms: [{ id: "main_arena", label: "Main Arena", purpose: "main board" }],
   });
+  const authorZip = unzipSync(Buffer.from(files[0]!.data, "base64"));
+  expect(authorZip["bin/puzzler/sdk-types.json"]).toBeDefined();
   const gameZip = unzipSync(Buffer.from(files[1]!.data, "base64"));
   expect(gameZip["bin/puzzler/background.jpg"]).toBeDefined();
   expect(gameZip["bin/puzzler/background.png"]).toBeUndefined();
   expect((await sharp(Buffer.from(gameZip["bin/puzzler/background.jpg"]!)).metadata()).format).toBe("jpeg");
+});
+
+test("runtime typecheckPluginSources validates named SDK imports and ES2022 stdlib from the serialized sdk-types bundle alone", () => {
+  const deserialized = JSON.parse(sdkTypesJson) as SdkTypeBundle;
+  expect(Object.keys(deserialized.sdkFiles)).toContain("competitions/schemas.ts");
+  expect(Object.keys(deserialized.sdkFiles)).toContain("competitions/package-contract.ts");
+  expect(Object.keys(deserialized.tsLibs)).toContain("lib.es2022.d.ts");
+
+  const validErrors = typecheckPluginSources(
+    [
+      {
+        path: "src/rules.ts",
+        content: [
+          'import { objectSchema, canonicalDigest } from "../competitions/schemas";',
+          'import type { PackageInput } from "../competitions/package-contract";',
+          'import type { SceneRecipe } from "../competitions/scene";',
+          'export const schema = objectSchema({ move: { type: "string" } });',
+          'export function digestInput(input: PackageInput, scene: SceneRecipe): string {',
+          '  const items = new Map<string, number>([["a", 1]]);',
+          '  return canonicalDigest({ kind: scene.kind, count: items.size, hasInput: Boolean(input) });',
+          '}',
+        ].join("\n"),
+      },
+    ],
+    undefined,
+    deserialized,
+  );
+  expect(validErrors).toEqual([]);
+
+  const invalidErrors = typecheckPluginSources(
+    [
+      {
+        path: "broken.ts",
+        content: 'import { nonexistentExport } from "./competitions/schemas";\nexport const x = nonexistentExport();\n',
+      },
+    ],
+    undefined,
+    deserialized,
+  );
+  expect(invalidErrors.length).toBeGreaterThan(0);
+  expect(invalidErrors[0]).toContain("nonexistentExport");
 });

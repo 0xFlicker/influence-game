@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNull, lt, or } from "drizzle-orm";
+import { and, asc, eq, lt, or } from "drizzle-orm";
 import { getPublicPostgameMedia } from "./postgame-media.js";
 import { readWerewolfCastingPlayers } from "./werewolf-cast.js";
 import { schema, type DrizzleDB } from "../db/index.js";
@@ -58,29 +58,6 @@ export interface HouseThinkingAccess {
   verifyLiveCompetitionAccess?: boolean;
   roles?: readonly string[];
   permissions?: readonly string[];
-}
-
-async function hasLiveProducerOrSysopRole(
-  db: Pick<DrizzleDB, "select">,
-  userId?: string | null,
-): Promise<boolean> {
-  if (!userId) return false;
-  const { users, userRoles, roles } = schema;
-  const [grant] = await db
-    .select({ id: users.id })
-    .from(users)
-    .innerJoin(userRoles, eq(userRoles.userId, users.id))
-    .innerJoin(roles, eq(roles.id, userRoles.roleId))
-    .where(
-      and(
-        eq(users.id, userId),
-        isNull(users.bannedAt),
-        isNull(users.deletedAt),
-        inArray(roles.name, ["producer", "sysop"]),
-      ),
-    )
-    .limit(1);
-  return Boolean(grant);
 }
 function audienceFor(
   game: HouseGame,
@@ -358,15 +335,13 @@ export async function readHouseGameThinking(
       if (candidate.gameKind === "puzzler") {
         let authorized = false;
         if (access?.verifyLiveProducerRole || access?.verifyLiveCompetitionAccess) {
-          if (access.verifyLiveProducerRole && (await hasLiveProducerOrSysopRole(tx, access.userId))) {
-            authorized = true;
-          }
-          if (!authorized && access.verifyLiveCompetitionAccess && (await canAccessPuzzler(tx, access.userId))) {
+          // Puzzler always requires the current live House `manage_competitions` permission;
+          // Producer role alone never grants access to Puzzler.
+          if ((access.verifyLiveCompetitionAccess || access.verifyLiveProducerRole) && (await canAccessPuzzler(tx, access.userId))) {
             authorized = true;
           }
         } else {
           authorized =
-            access?.producer === true ||
             hasPuzzlerEvidenceAccess({
               userId: access?.userId,
               roles: access?.roles,

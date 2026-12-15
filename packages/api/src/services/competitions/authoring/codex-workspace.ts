@@ -5,6 +5,7 @@ import { strToU8, zipSync } from "fflate";
 import sharp from "sharp";
 import type { SceneRecipe, SceneSpeech, SceneResult } from "@influence/engine/competitions/scene";
 import { sdk } from "../../../competition-sandbox/sdk";
+import { sdkTypesJson } from "../../../competition-sandbox/sdk-types";
 import { buildTrustedPuzzlerRenderer } from "../../puzzler/renderer-build";
 import { readCompetitionBackground, resolveCompetitionBackground } from "./background";
 import { decodeDraft, type AuthorBrief, type SourceDraft } from "./author-contract";
@@ -35,6 +36,7 @@ export async function buildCodexKit(root: string, renderer: Uint8Array) {
     "bin/preview.js": preview,
     "bin/puzzler/renderer.js": renderer,
     "bin/puzzler/sdk.js": strToU8(sdk),
+    "bin/puzzler/sdk-types.json": strToU8(sdkTypesJson),
     [skillPath + "SKILL.md"]: strToU8(skill),
     [skillPath + "references/package-contract.md"]: strToU8(contract),
     [skillPath + "references/presentation-components.md"]: strToU8(presentation),

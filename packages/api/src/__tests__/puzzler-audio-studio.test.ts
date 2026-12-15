@@ -32,7 +32,7 @@ import { ProductionGameMcpJsonRpcServer } from "../game-mcp/server.js";
 import { executeProductionMedia } from "../game-mcp/production-media-contracts.js";
 import { readProductionRender } from "../game-mcp/render-contracts.js";
 import { productionEditorial } from "../services/production-editorial.js";
-import { readPuzzlerProductionSource } from "../services/puzzler/production-source.js";
+import { readPuzzlerProductionMedia, readPuzzlerProductionSource } from "../services/puzzler/production-source.js";
 import type { GameMcpAuthContext } from "../game-mcp/auth.js";
 import type { GameMcpEligibilitySnapshot } from "../game-mcp/tool-authorization.js";
 import { insertGame, insertOwner } from "./durable-run-test-utils.js";
@@ -68,6 +68,7 @@ const batchExecution: RenderExecution = {
 let db: DrizzleDB;
 let app: Hono<AuthEnv>;
 let producerToken: string;
+let producerOnlyToken: string;
 let compOpToken: string;
 let regularToken: string;
 
@@ -507,14 +508,18 @@ beforeEach(async () => {
   process.env.RENDER_JOB_WORKER_DIGEST = WORKER_DIGEST;
 
   await db.insert(schema.users).values([
-    { id: "producer-user", displayName: "Producer" },
+    { id: "producer-user", displayName: "Producer + Competition Op" },
+    { id: "producer-only", displayName: "Producer Only" },
     { id: "competition-op", displayName: "Competition Operator" },
     { id: "regular-user", displayName: "Regular Viewer" },
   ]);
   await grantTestAuthority(db, "producer-user", [], "producer");
+  await grantTestAuthority(db, "producer-user", ["manage_competitions"], "competition-operator");
+  await grantTestAuthority(db, "producer-only", [], "producer");
   await grantTestAuthority(db, "competition-op", ["manage_competitions"], "competition-operator");
 
-  producerToken = await createSessionToken("producer-user", { roles: ["producer"], permissions: [] });
+  producerToken = await createSessionToken("producer-user", { roles: ["producer"], permissions: ["manage_competitions"] });
+  producerOnlyToken = await createSessionToken("producer-only", { roles: ["producer"], permissions: [] });
   compOpToken = await createSessionToken("competition-op", { roles: [], permissions: ["manage_competitions"] });
   regularToken = await createSessionToken("regular-user", { roles: [], permissions: [] });
 
@@ -643,13 +648,15 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
     expect((await app.request(`/api/games/${fixture.gameId}/audio?audience=omniscient&thinking=on`)).status).toBe(404);
     expect((await app.request(`/api/games/${fixture.gameId}/audio/${sampleVersionId}?audience=public&thinking=off`)).status).toBe(404);
 
-    // Regular authenticated user gets 403 on Studio audio routes
-    const regularRes = await app.request(`/api/admin/production/games/${fixture.gameId}/audio/manifest?audience=omniscient&thinking=on`, {
-      headers: { Authorization: `Bearer ${regularToken}` },
-    });
-    expect(regularRes.status).toBe(403);
+    // Regular authenticated user AND Producer-only user (without manage_competitions) get 403 on Studio audio routes for Puzzler
+    for (const deniedToken of [regularToken, producerOnlyToken]) {
+      const deniedRes = await app.request(`/api/admin/production/games/${fixture.gameId}/audio/manifest?audience=omniscient&thinking=on`, {
+        headers: { Authorization: `Bearer ${deniedToken}` },
+      });
+      expect(deniedRes.status).toBe(403);
+    }
 
-    // Authorized producer & manage_competitions operator succeed on Studio audio routes
+    // Authorized producer+manage_competitions & manage_competitions-only operator succeed on Studio audio routes
     for (const authToken of [producerToken, compOpToken]) {
       const manifestRes = await app.request(`/api/admin/production/games/${fixture.gameId}/audio/manifest?audience=omniscient&thinking=on`, {
         headers: { Authorization: `Bearer ${authToken}` },
@@ -690,13 +697,20 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
       trackId,
     );
 
-    // Production library lists Puzzler for producer & manage_competitions (and scopes manage_competitions to puzzler only)
-    const producerLib = await readProductionLibrary(
+    // Production library lists Puzzler ONLY when manage_competitions is held (NOT for Producer alone!)
+    const producerOnlyLib = await readProductionLibrary(
       db,
       parseProductionLibraryQuery({ kind: "puzzler" }),
       { roles: ["producer"], permissions: [] },
     );
-    expect(producerLib.items.map((item) => item.id)).toContain(fixture.gameId);
+    expect(producerOnlyLib.items).toEqual([]);
+
+    const producerWithCompLib = await readProductionLibrary(
+      db,
+      parseProductionLibraryQuery({ kind: "puzzler" }),
+      { roles: ["producer"], permissions: ["manage_competitions"] },
+    );
+    expect(producerWithCompLib.items.map((item) => item.id)).toContain(fixture.gameId);
 
     const compOpLib = await readProductionLibrary(
       db,
@@ -704,6 +718,13 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
       { roles: [], permissions: ["manage_competitions"] },
     );
     expect(compOpLib.items.map((item) => item.id)).toEqual([fixture.gameId]);
+
+    // Producer without manage_competitions gets 403 on Studio Puzzler source endpoint
+    const producerOnlySourceRes = await app.request(
+      `/api/admin/production/games/${fixture.gameId}/source?audience=omniscient&thinking=on`,
+      { headers: { Authorization: `Bearer ${producerOnlyToken}` } },
+    );
+    expect(producerOnlySourceRes.status).toBe(403);
 
     // Studio source endpoint + pinned room media endpoint
     const sourceRes = await app.request(
@@ -872,7 +893,7 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
     const validated = await validateProductionSelection(db, fixture.gameId, frozen);
     expect(validated.descriptor.hash).toBe(frozen.hash);
 
-    // Order Cloud Batch studio-export render job for Puzzler (succeeds for producer; fails closed for regular user)
+    // Order Cloud Batch studio-export render job for Puzzler (succeeds for manage_competitions; fails closed for regular user AND Producer without manage_competitions)
     await expect(
       orderProductionRender(
         db,
@@ -881,7 +902,16 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
         { descriptor: frozen, requestKey: "puzzler-denied-1" },
         { execution: batchExecution },
       ),
-    ).rejects.toThrow(/producer access required/i);
+    ).rejects.toThrow(/competition management permission required/i);
+    await expect(
+      orderProductionRender(
+        db,
+        "producer-only",
+        fixture.gameId,
+        { descriptor: frozen, requestKey: "puzzler-denied-producer-only" },
+        { execution: batchExecution },
+      ),
+    ).rejects.toThrow(/competition management permission required/i);
 
     const orderedJob = await orderProductionRender(
       db,
@@ -905,20 +935,34 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
       }),
     ).rejects.toThrow(/Render game not found/i);
 
-    // Render monitor surfaces Puzzler studio-export job
-    const monitor = await readRenderMonitor(db, parseRenderMonitorQuery({ gameId: fixture.gameId }));
+    // Render monitor surfaces Puzzler studio-export job ONLY when includePuzzler is true (manage_competitions)
+    const monitorWithoutPuzzler = await readRenderMonitor(db, parseRenderMonitorQuery({ gameId: fixture.gameId }));
+    expect(monitorWithoutPuzzler.jobs).toEqual([]);
+    const monitor = await readRenderMonitor(
+      db,
+      parseRenderMonitorQuery({ gameId: fixture.gameId }),
+      { includeOrdinary: true, includePuzzler: true },
+    );
     expect(monitor.jobs.map((j) => j.id)).toEqual([orderedJob.id]);
     expect(monitor.jobs[0]?.game.kind).toBe("puzzler");
 
-    // Studio MCP get_production_render admits Puzzler render job for producer & manage_competitions, denies regular user
+    // Studio MCP get_production_render admits Puzzler render job ONLY for manage_competitions; denies regular user AND producer-only
     const mcpRender = await callTool("get_production_render", { jobId: orderedJob.id });
     expect(mcpRender.status).toBe("ok");
     expect((mcpRender.job as { id: string }).id).toBe(orderedJob.id);
 
     const opMcpRender = await readProductionRender(db, "competition-op", "get_production_render", { jobId: orderedJob.id });
     expect(opMcpRender.structuredContent).toMatchObject({ status: "ok", job: { id: orderedJob.id } });
+    const producerOnlyMcpRender = await readProductionRender(db, "producer-only", "get_production_render", { jobId: orderedJob.id });
+    expect(producerOnlyMcpRender.structuredContent).toMatchObject({ status: "unavailable" });
     const deniedMcpRender = await readProductionRender(db, "regular-user", "get_production_render", { jobId: orderedJob.id });
     expect(deniedMcpRender.structuredContent).toMatchObject({ status: "unavailable" });
+    const producerOnlyEditorial = await productionEditorial(db, "producer-only", "read_production_moments", {
+      gameIdOrSlug: fixture.gameId,
+      audience: "omniscient",
+      thinking: true,
+    });
+    expect(producerOnlyEditorial.status).toBe("unavailable");
     const deniedEditorial = await productionEditorial(db, "regular-user", "read_production_moments", {
       gameIdOrSlug: fixture.gameId,
       audience: "omniscient",
@@ -928,7 +972,11 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
     const queuedDownload = await callTool("get_production_render_download", { jobId: orderedJob.id });
     expect(queuedDownload.status).toBe("unavailable");
 
-    // Studio MCP production media: audio tools succeed for Puzzler, scene repair rejects with unsupported_game_kind
+    // Studio MCP production media: audio tools succeed with manage_competitions, reject producer-only, and scene repair rejects with unsupported_game_kind
+    const producerOnlyAudioRes = await executeProductionMedia(db, "producer-only", "read_production_audio", {
+      gameIdOrSlug: fixture.gameId,
+    });
+    expect(producerOnlyAudioRes.structuredContent).toMatchObject({ status: "rejected", code: "forbidden" });
     const mcpAudioRes = await executeProductionMedia(db, "producer-user", "read_production_audio", {
       gameIdOrSlug: fixture.gameId,
     });
@@ -989,17 +1037,143 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
     );
     expect(Buffer.from(clipBytes.bytes)).toEqual(FAKE_MP3);
 
-    // Unauthorized regular user gets 403 on /api/admin/renders/:id
+    // Unauthorized regular user gets 403 and Producer without manage_competitions gets 404 on /api/admin/renders/:id for Puzzler
     const unauthRenderRes = await app.request(`/api/admin/renders/${orderedJob.id}`, {
       headers: { Authorization: `Bearer ${regularToken}` },
     });
     expect(unauthRenderRes.status).toBe(403);
+    const producerOnlyRenderRes = await app.request(`/api/admin/renders/${orderedJob.id}`, {
+      headers: { Authorization: `Bearer ${producerOnlyToken}` },
+    });
+    expect(producerOnlyRenderRes.status).toBe(404);
 
     // manage_competitions operator can inspect Puzzler render job via /api/admin/renders/:id
     const opRenderRes = await app.request(`/api/admin/renders/${orderedJob.id}`, {
       headers: { Authorization: `Bearer ${compOpToken}` },
     });
     expect(opRenderRes.status).toBe(200);
+  });
+
+  test("production snapshots pin exact room versions across subsequent room regenerations", async () => {
+    const fixture = await seedPuzzlerMatchFixture(db);
+
+    // Snapshot S1 captured before any room regeneration
+    const s1 = await readPuzzlerProductionSource(db, fixture.gameId, {
+      audience: "omniscient",
+      thinking: true,
+    });
+    expect(s1.puzzlerSource.assets[0]?.sha256).toBe(byteDigest(PNG_PIXEL));
+
+    // Simulate an operator regenerating main_arena at T2 > S1.publicationCutoff
+    const regenBytes2 = Buffer.concat([PNG_PIXEL, Buffer.from("regen-v2")]);
+    const regenHex2 = byteDigest(regenBytes2).slice("sha256:".length);
+    const t2 = new Date(Date.parse(s1.snapshot.publicationCutoff) + 5_000).toISOString();
+    const opId2 = `op-regen-2-${randomUUID().slice(0, 8)}`;
+    await db.insert(schema.visualRenderOperations).values({
+      id: opId2,
+      userId: "producer-user",
+      operationKey: `puzzler-room-regen:${fixture.versionDigest}:main_arena:v2`,
+      inputHash: "1".repeat(64),
+      generation: 1,
+      createdAt: t2,
+    });
+    await db.insert(schema.visualRenderAttempts).values({
+      id: `att-regen-2-${randomUUID().slice(0, 8)}`,
+      operationId: opId2,
+      generation: 1,
+      provider: "openai",
+      model: "gpt-image-1.5",
+      requestHash: "2".repeat(64),
+      receipt: {
+        provider: "openai",
+        model: "gpt-image-1.5",
+        requestHash: "2".repeat(64),
+        requestId: "req-regen-2",
+        status: 200,
+        elapsedMs: 500,
+        usage: null,
+        chargeUncertain: false,
+      },
+      image: await storeBinary(regenBytes2),
+      imageHash: regenHex2,
+      createdAt: t2,
+      finishedAt: t2,
+    });
+
+    // Old frozen snapshot S1 MUST still resolve original PNG_PIXEL bytes (NOT regen v2!)
+    const s1Media = await readPuzzlerProductionMedia(db, fixture.gameId, "main_arena", {
+      snapshot: s1.snapshot,
+    });
+    expect(Buffer.from(s1Media.bytes)).toEqual(PNG_PIXEL);
+
+    // Fresh unpinned read after T2 returns snapshot S2 with updated sha256 & new sourceHash
+    const s2Time = new Date(Date.parse(t2) + 5_000).toISOString();
+    // Ensure fresh read runs with a cutoff >= t2 by shifting t2 into the past relative to now
+    const pastT2 = new Date(Date.now() - 10_000).toISOString();
+    const pastS1Cutoff = new Date(Date.now() - 20_000).toISOString();
+    await db
+      .update(schema.visualRenderOperations)
+      .set({ createdAt: pastT2 })
+      .where(eq(schema.visualRenderOperations.id, opId2));
+    const s1Past = { ...s1.snapshot, publicationCutoff: pastS1Cutoff };
+    expect(s2Time.length).toBeGreaterThan(0);
+
+    const s2 = await readPuzzlerProductionSource(db, fixture.gameId, {
+      audience: "omniscient",
+      thinking: true,
+    });
+    expect(s2.puzzlerSource.assets[0]?.sha256).toBe(byteDigest(regenBytes2));
+    expect(s2.snapshot.sourceHash).not.toBe(s1.snapshot.sourceHash);
+
+    // S1 pinned at pastS1Cutoff STILL returns original PNG_PIXEL bytes, while S2 returns regenBytes2
+    const s1MediaAfter = await readPuzzlerProductionMedia(db, fixture.gameId, "main_arena", {
+      snapshot: s1Past,
+    });
+    expect(Buffer.from(s1MediaAfter.bytes)).toEqual(PNG_PIXEL);
+    const s2Media = await readPuzzlerProductionMedia(db, fixture.gameId, "main_arena", {
+      snapshot: s2.snapshot,
+    });
+    expect(Buffer.from(s2Media.bytes)).toEqual(regenBytes2);
+
+    // A third regeneration R3 after S2 leaves S1 -> PNG_PIXEL and S2 -> regenBytes2 untouched!
+    const regenBytes3 = Buffer.concat([PNG_PIXEL, Buffer.from("regen-v3-later")]);
+    const regenHex3 = byteDigest(regenBytes3).slice("sha256:".length);
+    const t3 = new Date(Date.parse(s2.snapshot.publicationCutoff) + 5_000).toISOString();
+    const opId3 = `op-regen-3-${randomUUID().slice(0, 8)}`;
+    await db.insert(schema.visualRenderOperations).values({
+      id: opId3,
+      userId: "producer-user",
+      operationKey: `puzzler-room-regen:${fixture.versionDigest}:main_arena:v3`,
+      inputHash: "3".repeat(64),
+      generation: 1,
+      createdAt: t3,
+    });
+    await db.insert(schema.visualRenderAttempts).values({
+      id: `att-regen-3-${randomUUID().slice(0, 8)}`,
+      operationId: opId3,
+      generation: 1,
+      provider: "openai",
+      model: "gpt-image-1.5",
+      requestHash: "4".repeat(64),
+      receipt: {
+        provider: "openai",
+        model: "gpt-image-1.5",
+        requestHash: "4".repeat(64),
+        requestId: "req-regen-3",
+        status: 200,
+        elapsedMs: 500,
+        usage: null,
+        chargeUncertain: false,
+      },
+      image: await storeBinary(regenBytes3),
+      imageHash: regenHex3,
+      createdAt: t3,
+      finishedAt: t3,
+    });
+    const s2MediaAfterR3 = await readPuzzlerProductionMedia(db, fixture.gameId, "main_arena", {
+      snapshot: s2.snapshot,
+    });
+    expect(Buffer.from(s2MediaAfterR3.bytes)).toEqual(regenBytes2);
   });
 
   test("0213_retire_legacy_puzzler_pre_unification.sql retires all Puzzler data (including TTS tracks/clips/versions, provider attempts/health refs, evidence, annotations & render jobs) without touching Influence and reruns idempotently", async () => {

@@ -58,7 +58,7 @@ export async function readProductionLibrary(db: DrizzleDB, query: ProductionLibr
   const search = query.search?.replace(/[\\%_]/g, "\\$&");
   const producer = hasProductionRole(access.roles);
   const permission = (name: string) => access.permissions.includes(name);
-  const canSeePuzzler = producer || permission("manage_competitions");
+  const canSeePuzzler = permission("manage_competitions");
   const canSeeOrdinary = producer || permission("view_admin") || permission("manage_roles");
   const gameScopeFilter =
     canSeePuzzler && canSeeOrdinary

@@ -102,6 +102,103 @@ function useAuthenticatedPuzzlerAssets(source: PuzzlerSource): PuzzlerSource {
   }, [source, resolvedUrls]);
 }
 
+interface PublishedAudioClipResponse {
+  momentId: string;
+  versionId: string;
+  durationMs: number;
+  url: string;
+}
+
+interface PublishedAudioTrackResponse {
+  id: string;
+  clips: PublishedAudioClipResponse[];
+}
+
+export function useAuthenticatedPuzzlerAudio(
+  gameId: string,
+  audience: "public" | "omniscient",
+  thinking: boolean,
+  explicitManifest: PuzzlerAudioManifest | null | undefined,
+): PuzzlerAudioManifest | null {
+  const [loaded, setLoaded] = useState<{ key: string; manifest: PuzzlerAudioManifest | null }>({
+    key: "",
+    manifest: null,
+  });
+  const fetchKey = `${gameId}:${audience}:${thinking ? "on" : "off"}`;
+  const skipFetch = explicitManifest !== undefined || !gameId;
+
+  useEffect(() => {
+    if (skipFetch) return;
+    const controller = new AbortController();
+    const createdUrls: string[] = [];
+    let active = true;
+
+    void (async () => {
+      try {
+        const params = new URLSearchParams({
+          audience,
+          thinking: thinking ? "on" : "off",
+        });
+        const publication = await apiFetch<PublishedAudioTrackResponse | null>(
+          `/api/admin/production/games/${encodeURIComponent(gameId)}/audio/manifest?${params.toString()}`,
+          { signal: controller.signal },
+        );
+        if (!active) return;
+        if (!publication?.clips?.length) {
+          setLoaded({ key: fetchKey, manifest: null });
+          return;
+        }
+        const clips: Record<string, { assetId: string; durationMs: number }> = {};
+        const concurrency = 6;
+        for (let i = 0; i < publication.clips.length; i += concurrency) {
+          const batch = publication.clips.slice(i, i + concurrency);
+          await Promise.all(
+            batch.map(async (clip) => {
+              if (!active || !clip.url) return;
+              try {
+                const bytes = await apiFetch<Uint8Array>(
+                  clip.url,
+                  { signal: controller.signal },
+                  async (response) => new Uint8Array(await response.arrayBuffer()),
+                );
+                if (!active) return;
+                const objectUrl = URL.createObjectURL(
+                  new Blob([new Uint8Array(bytes).buffer], { type: "audio/mpeg" }),
+                );
+                createdUrls.push(objectUrl);
+                clips[clip.momentId] = {
+                  assetId: objectUrl,
+                  durationMs: clip.durationMs,
+                };
+              } catch {
+                // Skip unavailable clip cleanly; remaining clips and text fallback still play.
+              }
+            }),
+          );
+        }
+        if (active) {
+          setLoaded({
+            key: fetchKey,
+            manifest: Object.keys(clips).length > 0 ? { clips } : null,
+          });
+        }
+      } catch {
+        if (active) setLoaded({ key: fetchKey, manifest: null });
+      }
+    })();
+
+    return () => {
+      active = false;
+      controller.abort();
+      for (const url of createdUrls) URL.revokeObjectURL(url);
+    };
+  }, [gameId, audience, thinking, skipFetch, fetchKey]);
+
+  if (explicitManifest !== undefined) return explicitManifest;
+  if (!gameId) return null;
+  return loaded.key === fetchKey ? loaded.manifest : null;
+}
+
 function ControlledHousePuzzler({
   manifest,
   sourceDigest,
@@ -430,7 +527,7 @@ export interface PuzzlerPlayerProps {
   /** Optional controlled Show thinking state (defaults to saved viewer preference). */
   thinking?: boolean;
   onThinkingChange?: (enabled: boolean) => void;
-  /** Optional TTS audio manifest keyed by moment IDs. */
+  /** Optional TTS audio manifest keyed by moment IDs; omit to auto-load the authorized Studio publication. */
   audioManifest?: PuzzlerAudioManifest | null;
   reducedMotion?: boolean;
 }
@@ -448,7 +545,7 @@ export function PuzzlerPlayer({
   boardMode = "auto",
   thinking: controlledThinking,
   onThinkingChange,
-  audioManifest = null,
+  audioManifest,
   reducedMotion = false,
 }: PuzzlerPlayerProps) {
   const container = useRef<HTMLDivElement>(null);
@@ -493,6 +590,12 @@ export function PuzzlerPlayer({
     ? false
     : (controlledThinking ?? prefs.thinking);
   const setThinkingEnabled = onThinkingChange ?? prefs.setThinking;
+  const resolvedAudioManifest = useAuthenticatedPuzzlerAudio(
+    resolvedSource.gameId,
+    publicAudience ? "public" : "omniscient",
+    thinkingEnabled,
+    audioManifest,
+  );
 
   const compiled = useMemo(
     () =>
@@ -506,7 +609,7 @@ export function PuzzlerPlayer({
         reducedMotion,
         music: !prefs.musicMuted,
         musicVolume: prefs.musicVolume,
-        audioManifest,
+        audioManifest: resolvedAudioManifest,
       }),
     [
       resolvedSource,
@@ -518,7 +621,7 @@ export function PuzzlerPlayer({
       reducedMotion,
       prefs.musicMuted,
       prefs.musicVolume,
-      audioManifest,
+      resolvedAudioManifest,
     ],
   );
 

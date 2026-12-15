@@ -26,8 +26,12 @@ export async function orderProductionRender(db:DrizzleDB,userId:string,gameId:st
   const decodedDescriptor=decodeProductionExport(args.descriptor);
   const access=await getPermissionsForUser(db,userId);
   const isProducer=access.roles.some(r=>r==="producer"||r==="sysop");
-  const canOrderPuzzler=decodedDescriptor.gameKind==="puzzler"&&access.permissions.includes("manage_competitions");
-  if(!isProducer&&!canOrderPuzzler)throw new RenderJobError("Current producer access required",404);
+  const hasCompetitions=access.permissions.includes("manage_competitions");
+  if(decodedDescriptor.gameKind==="puzzler") {
+    if(!hasCompetitions)throw new RenderJobError("Competition management permission required",404);
+  } else if(!isProducer) {
+    throw new RenderJobError("Current producer access required",404);
+  }
   if(decodedDescriptor.gameId!==gameId)throw new RenderJobError("Selection belongs to another game",400);
   const requestHash=options.requestHash ?? renderOrderHash(args);
   const existing=await findProductionRenderOrder(db,userId,args.requestKey,requestHash);

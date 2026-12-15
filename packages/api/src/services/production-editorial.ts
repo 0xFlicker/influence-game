@@ -56,10 +56,13 @@ export async function productionEditorial(db:DrizzleDB,userId:string,name:Editor
     // outside the read-only transaction so freshly completed matches do not fail.
     if (name === "read_production_moments" && args.snapshot === undefined) {
       const targetGame = await productionGame(db, String(args.gameIdOrSlug));
-      if (targetGame.gameKind === "puzzler" && targetGame.status === "completed") {
-        const access = productionOptions(args);
-        if ((access.audience === "public" && !access.thinking) || access.audience === "omniscient") {
-          await loadPuzzlerSceneSourceForProduction(db, targetGame.id, access.audience, true);
+      if (targetGame.gameKind === "puzzler") {
+        if (!hasCompetitionAccess) return fail("unavailable", "Competition management permission required");
+        if (targetGame.status === "completed") {
+          const access = productionOptions(args);
+          if ((access.audience === "public" && !access.thinking) || access.audience === "omniscient") {
+            await loadPuzzlerSceneSourceForProduction(db, targetGame.id, access.audience, true);
+          }
         }
       }
     }
@@ -67,7 +70,11 @@ export async function productionEditorial(db:DrizzleDB,userId:string,name:Editor
     try {
       return await db.transaction(async tx=>{
         const source=await completeProductionSource(tx,String(args.gameIdOrSlug),args);
-        if (source.catalog.gameKind !== "puzzler" && !isProducer) return fail("unavailable","Current Producer or Sysop role required");
+        if (source.catalog.gameKind === "puzzler") {
+          if (!hasCompetitionAccess) return fail("unavailable","Competition management permission required");
+        } else if (!isProducer) {
+          return fail("unavailable","Current Producer or Sysop role required");
+        }
         const thinking=args.thinking as boolean;
         const catalog={...source.catalog,moments:source.catalog.moments.filter(moment=>thinking || moment.kind!=="thinking")};
         const annotations=await readMomentAnnotations(tx,catalog),byId=new Map(annotations.map(item=>[item.momentId,item]));

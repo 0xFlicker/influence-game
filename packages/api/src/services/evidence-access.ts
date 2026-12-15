@@ -62,10 +62,7 @@ export function hasPrivateEvidenceAccess(accessor: EvidenceAccessor): boolean {
 
 export function hasPuzzlerEvidenceAccess(accessor: EvidenceAccessor): boolean {
   const permissions = new Set(accessor.permissions ?? []);
-  const roles = new Set(accessor.roles ?? []);
-  return permissions.has("manage_competitions") ||
-    roles.has("sysop") ||
-    roles.has("producer");
+  return permissions.has("manage_competitions");
 }
 
 function unavailableStatus(row: {

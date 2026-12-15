@@ -32,15 +32,22 @@ export async function writeProductionRender(db:DrizzleDB,userId:string,name:type
   const args=value as Record<string,unknown>;
   let job:ReturnType<typeof renderJobView>;
   if(name!=="order_production_render") {
-    if(!isProducer) {
-      const target=await renderJob(db,String(args.jobId));
-      const [game]=await db.select({gameKind:schema.games.gameKind}).from(schema.games).where(eq(schema.games.id,target.gameId));
-      if(!game||game.gameKind!=="puzzler")throw new RenderJobError("Current producer access required",404);
+    const target=await renderJob(db,String(args.jobId));
+    const [game]=await db.select({gameKind:schema.games.gameKind}).from(schema.games).where(eq(schema.games.id,target.gameId));
+    if(!game)throw new RenderJobError("Render job not found",404);
+    if(game.gameKind==="puzzler") {
+      if(!hasCompetitions)throw new RenderJobError("Competition management permission required",404);
+    } else if(!isProducer) {
+      throw new RenderJobError("Current producer access required",404);
     }
     job=name==="cancel_production_render"?await cancelRenderJob(db,String(args.jobId)):await retryRenderJob(db,String(args.jobId),String(args.executionId),execution);
   } else {
     const game=await productionGame(db,String(args.gameIdOrSlug));
-    if(game.gameKind!=="puzzler"&&!isProducer)throw new RenderJobError("Current producer access required",404);
+    if(game.gameKind==="puzzler") {
+      if(!hasCompetitions)throw new RenderJobError("Competition management permission required",404);
+    } else if(!isProducer) {
+      throw new RenderJobError("Current producer access required",404);
+    }
     const requestHash=renderOrderHash({tool:name,args}),requestKey=String(args.requestKey);
     const existing=await findProductionRenderOrder(db,userId,requestKey,requestHash);
     if(existing)job=existing.state==="uploading_inputs"?await queueRenderJob(db,existing.id):renderJobView(existing);

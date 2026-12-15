@@ -27,9 +27,12 @@ export async function readProductionRender(db:DrizzleDB,userId:string,name:typeo
     const hasCompetitions=access.permissions.includes("manage_competitions");
     if(!isProducer&&!hasCompetitions)throw new Error("Current producer access required");
     const row=await renderJob(db,(args as {jobId:string}).jobId);
-    if(!isProducer) {
-      const [game]=await db.select({gameKind:schema.games.gameKind}).from(schema.games).where(eq(schema.games.id,row.gameId));
-      if(!game||game.gameKind!=="puzzler")throw new Error("Current producer access required");
+    const [game]=await db.select({gameKind:schema.games.gameKind}).from(schema.games).where(eq(schema.games.id,row.gameId));
+    if(!game)throw new Error("Render job game not found");
+    if(game.gameKind==="puzzler") {
+      if(!hasCompetitions)throw new Error("Competition management permission required");
+    } else if(!isProducer) {
+      throw new Error("Current producer access required");
     }
     if(name==="get_production_render")result={status:"ok",job:renderJobView(row)};
     else {

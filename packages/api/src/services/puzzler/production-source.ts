@@ -14,7 +14,7 @@ import { sha256StableJson } from "../stable-hash.js";
 import type { VisualTransaction } from "../visual-execution-boundary.js";
 import type { PuzzlerAudience } from "./journal.js";
 import { latestPublication } from "./presentation-index.js";
-import { readPuzzlerMedia } from "./presentation-assets.js";
+import { readPuzzlerMedia, resolvePuzzlerAssetsForCutoff } from "./presentation-assets.js";
 import { readPuzzlerSceneSource, type PuzzlerSceneSource } from "./scene-source.js";
 
 export type PuzzlerProductionAudience = "public" | "omniscient";
@@ -388,6 +388,20 @@ export async function buildPuzzlerProductionSourceSnapshot(
     puzzlerSource,
   );
   const publicationCutoff = options.snapshot?.publicationCutoff ?? new Date().toISOString();
+  const resolvedAssets = await resolvePuzzlerAssetsForCutoff(
+    tx,
+    match.versionDigest,
+    puzzlerSource.assets,
+    publicationCutoff,
+  );
+  const pinnedAssetMeta = resolvedAssets.map((asset) => ({
+    id: asset.id,
+    sha256: asset.sha256,
+    byteLength: asset.byteLength,
+    width: asset.width,
+    height: asset.height,
+    mimeType: asset.mimeType,
+  }));
   const sourceHash = sha256StableJson({
     projectionVersion: 1,
     gameId: resolvedGame.id,
@@ -397,6 +411,7 @@ export async function buildPuzzlerProductionSourceSnapshot(
     throughEventSequence: match.head,
     versionDigest: match.versionDigest,
     sourceDigest: rawSceneSource.sourceDigest,
+    assets: pinnedAssetMeta,
     catalog,
   });
 
@@ -418,7 +433,7 @@ export async function buildPuzzlerProductionSourceSnapshot(
   };
 
   const snapshotParam = encodeURIComponent(JSON.stringify(snapshot));
-  const productionAssets = puzzlerSource.assets.map((asset) => ({
+  const productionAssets = resolvedAssets.map((asset) => ({
     ...asset,
     url: `/api/admin/production/games/${encodeURIComponent(resolvedGame.id)}/source/media/${encodeURIComponent(asset.id)}?snapshot=${snapshotParam}`,
   }));
@@ -512,10 +527,14 @@ export async function readPuzzlerProductionMedia(
         thinking: snapshot.thinking,
         snapshot,
       });
-      if (!source.puzzlerSource.assets.some((asset) => asset.id === assetId)) {
+      const pinnedAsset = source.puzzlerSource.assets.find((asset) => asset.id === assetId);
+      if (!pinnedAsset) {
         throw new PuzzlerProductionSourceError("Image is not available in this Puzzler production source", 404);
       }
-      const media = await readPuzzlerMedia(tx, source.snapshot.gameId, assetId);
+      const media = await readPuzzlerMedia(tx, source.snapshot.gameId, assetId, {
+        expectedSha256: pinnedAsset.sha256,
+        publicationCutoff: source.snapshot.publicationCutoff,
+      });
       return { bytes: new Uint8Array(media.bytes), contentType: media.mimeType };
     },
     { isolationLevel: "repeatable read", accessMode: "read only" },

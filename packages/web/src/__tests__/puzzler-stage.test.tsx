@@ -16,7 +16,8 @@ import {
   type PuzzlerPicture,
 } from "../components/games/puzzler/puzzler-stage";
 import { PuzzlerBoardPanel } from "../components/games/puzzler/puzzler-board-panel";
-import { buildPuzzlerReplayManifest } from "../components/games/puzzler/puzzler-cues";
+import { buildPuzzlerReplayManifest, type PuzzlerAudioManifest } from "../components/games/puzzler/puzzler-cues";
+import { useAuthenticatedPuzzlerAudio } from "../components/games/puzzler/puzzler-player";
 import { sampleTiming } from "../lib/replay-export/timing";
 
 const seats: PuzzlerCastMember[] = [
@@ -543,6 +544,114 @@ describe("PuzzlerStage composed full-body rooms, ThinkingFocus, and responsive c
     }
     for (let rank = 2; rank <= 10; rank++) {
       expect(seen.has(`p${rank}`)).toBe(true);
+    }
+  });
+
+  test("useAuthenticatedPuzzlerAudio fetches Studio audio publication and resolves authenticated blob clips for PuzzlerPlayer consumers", async () => {
+    const requestedUrls: string[] = [];
+    const revokedUrls: string[] = [];
+    const originalFetch = globalThis.fetch;
+    const originalCreateObjectURL = URL.createObjectURL;
+    const originalRevokeObjectURL = URL.revokeObjectURL;
+
+    let blobCounter = 0;
+    URL.createObjectURL = () => `blob:puzzler-audio-${++blobCounter}`;
+    URL.revokeObjectURL = (url: string) => {
+      revokedUrls.push(url);
+    };
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      requestedUrls.push(url);
+      if (url.includes("/audio/manifest")) {
+        return new Response(
+          JSON.stringify({
+            id: "track-1",
+            clips: [
+              {
+                momentId: "conv-1",
+                versionId: "ver-1",
+                durationMs: 6_400,
+                url: "/api/admin/production/games/game-audio-1/audio/ver-1?audience=omniscient&thinking=on",
+              },
+              {
+                momentId: "conv-1:thinking",
+                versionId: "ver-2",
+                durationMs: 3_200,
+                url: "/api/admin/production/games/game-audio-1/audio/ver-2?audience=omniscient&thinking=on",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(new Uint8Array([0x49, 0x44, 0x33]), {
+        status: 200,
+        headers: { "Content-Type": "audio/mpeg" },
+      });
+    }) as typeof fetch;
+
+    try {
+      function Harness({ explicit }: { explicit?: PuzzlerAudioManifest | null }) {
+        const manifest = useAuthenticatedPuzzlerAudio("game-audio-1", "omniscient", true, explicit);
+        return <div data-manifest={manifest ? JSON.stringify(manifest) : ""} />;
+      }
+
+      // Explicit null skips network fetch completely (used by offline parity proof)
+      const skipped = render(<Harness explicit={null} />);
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(requestedUrls).toEqual([]);
+      skipped.unmount();
+
+      // Default (undefined) auto-loads Studio audio manifest + clip blobs
+      const view = render(<Harness />);
+      let latestManifest: PuzzlerAudioManifest | null = null;
+      for (let i = 0; i < 10 && !latestManifest; i++) {
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        });
+        const raw = view.container.querySelector("[data-manifest]")?.getAttribute("data-manifest");
+        if (raw) latestManifest = JSON.parse(raw) as PuzzlerAudioManifest;
+      }
+      expect(requestedUrls.some((u) => u.includes("/api/admin/production/games/game-audio-1/audio/manifest?audience=omniscient&thinking=on"))).toBe(true);
+      expect(latestManifest).not.toBeNull();
+      expect(latestManifest!.clips["conv-1"]).toEqual({
+        assetId: "blob:puzzler-audio-1",
+        durationMs: 6_400,
+      });
+      expect(latestManifest!.clips["conv-1:thinking"]).toEqual({
+        assetId: "blob:puzzler-audio-2",
+        durationMs: 3_200,
+      });
+
+      // Compiled manifest uses exact audio recording durations (not text estimate)
+      const audioSource: PuzzlerSource = {
+        gameId: "game-audio-1",
+        versionDigest: `sha256:${"a".repeat(64)}`,
+        rendererDigest: `sha256:${"b".repeat(64)}`,
+        sourceDigest: `sha256:${"c".repeat(64)}`,
+        status: "completed",
+        audience: { kind: "combined" },
+        seats: seats.slice(0, 2),
+        moments: [conversationMoment],
+        assets: [],
+      };
+      const voiced = buildPuzzlerReplayManifest(audioSource, {
+        width: 1280,
+        height: 720,
+        thinking: true,
+        audioManifest: latestManifest,
+      });
+      expect(voiced.cues[0]?.timing.recording?.durationMs).toBe(6_400);
+      expect(voiced.cues[0]?.timing.thinkingRecording?.durationMs).toBe(3_200);
+
+      view.unmount();
+      expect(revokedUrls).toEqual(["blob:puzzler-audio-1", "blob:puzzler-audio-2"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+      URL.createObjectURL = originalCreateObjectURL;
+      URL.revokeObjectURL = originalRevokeObjectURL;
     }
   });
 });

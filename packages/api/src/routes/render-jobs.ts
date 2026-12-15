@@ -27,13 +27,16 @@ export function safeUtf8TimingEqual(a: string, b: string): boolean {
 }
 
 export function createRenderJobRoutes(db:DrizzleDB,config:{execution?:RenderExecution}={}) {
-  const app=new Hono<AuthEnv & { Variables: { renderIsProducer: boolean } }>();
+  const app=new Hono<AuthEnv & { Variables: { renderIsProducer: boolean; renderHasCompetitions: boolean } }>();
   const trailers=createPostgameMediaWorkerRoutes(db);
-  async function assertAdminRenderAccess(id:string,isProducer:boolean) {
+  async function assertAdminRenderAccess(id:string,isProducer:boolean,hasCompetitions:boolean) {
     const row=await renderJob(db,id);
-    if (!isProducer) {
-      const [game]=await db.select({gameKind:schema.games.gameKind}).from(schema.games).where(eq(schema.games.id,row.gameId));
-      if (!game || game.gameKind !== "puzzler") throw new RenderJobError("Producer or Sysop role required",404);
+    const [game]=await db.select({gameKind:schema.games.gameKind}).from(schema.games).where(eq(schema.games.id,row.gameId));
+    if (!game) throw new RenderJobError("Render job not found",404);
+    if (game.gameKind === "puzzler") {
+      if (!hasCompetitions) throw new RenderJobError("Competition management permission required",404);
+    } else if (!isProducer) {
+      throw new RenderJobError("Producer or Sysop role required",404);
     }
     return row;
   }
@@ -62,20 +65,25 @@ export function createRenderJobRoutes(db:DrizzleDB,config:{execution?:RenderExec
     c.header("Cache-Control","private, no-store");
     const {roles,permissions}=await getPermissionsForUser(db,c.get("user").id);
     const isProducer=roles.some(r=>r==="producer"||r==="sysop");
-    if(!isProducer && !permissions.includes("manage_competitions")) return c.json({error:"Producer or Sysop role required"},403);
+    const hasCompetitions=permissions.includes("manage_competitions");
+    if(!isProducer && !hasCompetitions) return c.json({error:"Producer or Sysop role required"},403);
     c.set("renderIsProducer",isProducer);
+    c.set("renderHasCompetitions",hasCompetitions);
     await next();
   });
   app.get("/api/admin/renders/jobs",async c=> {
-    return c.json(await readRenderMonitor(db,parseRenderMonitorQuery(c.req.query()),{puzzlerOnly:!c.get("renderIsProducer")}));
+    return c.json(await readRenderMonitor(db,parseRenderMonitorQuery(c.req.query()),{
+      includeOrdinary:c.get("renderIsProducer"),
+      includePuzzler:c.get("renderHasCompetitions"),
+    }));
   });
-  app.get("/api/admin/renders/:id",async c=>c.json(renderJobView(await assertAdminRenderAccess(c.req.param("id"),c.get("renderIsProducer")))));
-  app.post("/api/admin/renders/:id/input-targets",async c=>{await assertAdminRenderAccess(c.req.param("id"),c.get("renderIsProducer"));return c.json({files:await inputTargets(db,c.req.param("id"))});});
-  app.post("/api/admin/renders/:id/queue",async c=>{await assertAdminRenderAccess(c.req.param("id"),c.get("renderIsProducer"));return c.json(await queueRenderJob(db,c.req.param("id")));});
-  app.post("/api/admin/renders/:id/cancel",async c=>{await assertAdminRenderAccess(c.req.param("id"),c.get("renderIsProducer"));return c.json(await cancelRenderJob(db,c.req.param("id")));});
-  app.post("/api/admin/renders/:id/retry",async c=>{await assertAdminRenderAccess(c.req.param("id"),c.get("renderIsProducer"));const body=await c.req.json();return c.json(await retryRenderJob(db,c.req.param("id"),String(body.executionId),config.execution));});
+  app.get("/api/admin/renders/:id",async c=>c.json(renderJobView(await assertAdminRenderAccess(c.req.param("id"),c.get("renderIsProducer"),c.get("renderHasCompetitions")))));
+  app.post("/api/admin/renders/:id/input-targets",async c=>{await assertAdminRenderAccess(c.req.param("id"),c.get("renderIsProducer"),c.get("renderHasCompetitions"));return c.json({files:await inputTargets(db,c.req.param("id"))});});
+  app.post("/api/admin/renders/:id/queue",async c=>{await assertAdminRenderAccess(c.req.param("id"),c.get("renderIsProducer"),c.get("renderHasCompetitions"));return c.json(await queueRenderJob(db,c.req.param("id")));});
+  app.post("/api/admin/renders/:id/cancel",async c=>{await assertAdminRenderAccess(c.req.param("id"),c.get("renderIsProducer"),c.get("renderHasCompetitions"));return c.json(await cancelRenderJob(db,c.req.param("id")));});
+  app.post("/api/admin/renders/:id/retry",async c=>{await assertAdminRenderAccess(c.req.param("id"),c.get("renderIsProducer"),c.get("renderHasCompetitions"));const body=await c.req.json();return c.json(await retryRenderJob(db,c.req.param("id"),String(body.executionId),config.execution));});
   app.post("/api/admin/renders/:id/download",async c=> {
-    const row=await assertAdminRenderAccess(c.req.param("id"),c.get("renderIsProducer"));
+    const row=await assertAdminRenderAccess(c.req.param("id"),c.get("renderIsProducer"),c.get("renderHasCompetitions"));
     if(row.state!=="succeeded"||!row.outputKey) throw new RenderJobError("Render output is not ready");
     return c.json({url:await renderDownload(row.outputKey),expiresAt:new Date(Date.now()+900_000).toISOString(),sha256:row.outputHash,byteLength:row.outputBytes});
   });

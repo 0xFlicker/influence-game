@@ -12,6 +12,6 @@ function ProofFrame({ initial }: { initial: ProofInput }) {
   const [input, setInput] = useState(initial);
   const ref = useRef<PlayerRef>(null);
   useEffect(() => { window.puzzlerSeek = frame => { if (!ref.current) throw new Error("Player not mounted"); ref.current.seekTo(frame); }; window.puzzlerReplace = setInput; window.puzzlerState = () => ({frame:ref.current?.getCurrentFrame(),playing:ref.current?.isPlaying(),visibility:document.visibilityState}); }, []);
-  return <div data-puzzler-surface={new URLSearchParams(location.search).get("surface")} style={{ width: input.width, height: input.height }}><PuzzlerPlayer {...input} playerRef={ref} controls={input.controls ?? false} /></div>;
+  return <div data-puzzler-surface={new URLSearchParams(location.search).get("surface")} style={{ width: input.width, height: input.height }}><PuzzlerPlayer {...input} audioManifest={null} playerRef={ref} controls={input.controls ?? false} /></div>;
 }
 void fetch("/case.json").then(response => response.json()).then((input: ProofInput) => {setApiBase(input.apiOrigin); localStorage.setItem("influence_session", "synthetic-proof-only"); createRoot(document.getElementById("root")!).render(<ProofFrame initial={input} />);});

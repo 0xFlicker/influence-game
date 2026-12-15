@@ -32,17 +32,27 @@ export function parseRenderMonitorQuery(raw:Record<string,string>):RenderMonitor
 }
 
 /** Indexed metadata only: never fetch frozen input documents to draw a queue. */
-export async function readRenderMonitor(db:DrizzleDB,query:RenderMonitorQuery,options?:{puzzlerOnly?:boolean}) {
+export async function readRenderMonitor(
+  db: DrizzleDB,
+  query: RenderMonitorQuery,
+  options?: { includeOrdinary?: boolean; includePuzzler?: boolean },
+) {
   const jobs=schema.renderJobs,games=schema.games,episodes=schema.gameEpisodePresentations;
   const active=sql`${jobs.state} IN ('uploading_inputs','queued','rendering','uploading','verifying')`;
   const rank=sql<number>`CASE WHEN ${active} THEN 0 ELSE 1 END`,created=sql`${jobs.createdAt}::timestamptz`;
   const pattern=query.search?`%${query.search.replace(/[\\%_]/g,"\\$&")}%`:undefined;
-  const gameFilter = options?.puzzlerOnly
-    ? and(eq(games.gameKind,"puzzler"),eq(jobs.workload,"studio-export"))
-    : or(
+  const includeOrdinary = options?.includeOrdinary ?? true;
+  const includePuzzler = options?.includePuzzler ?? false;
+  const gameFilter = includeOrdinary && includePuzzler
+    ? or(
         and(eq(jobs.workload,"studio-export"),operatorInspectionGameFilter()),
         and(eq(jobs.workload,"trailer"),ordinaryGameFilter()),
-      );
+      )
+    : includePuzzler
+      ? and(eq(games.gameKind,"puzzler"),eq(jobs.workload,"studio-export"))
+      : includeOrdinary
+        ? ordinaryGameFilter()
+        : sql`false`;
   const scope=and(gameFilter,query.gameId?eq(jobs.gameId,query.gameId):undefined,query.workload?eq(jobs.workload,query.workload):undefined,
     pattern?or(ilike(games.slug,pattern),ilike(episodes.title,pattern),ilike(sql`${jobs.id}::text`,pattern)):undefined);
   const status=query.status==="all"?sql`true`:query.status==="active"?active:eq(jobs.state,query.status);

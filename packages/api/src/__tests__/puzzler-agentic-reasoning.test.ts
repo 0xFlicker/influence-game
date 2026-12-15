@@ -734,8 +734,8 @@ describe("Puzzler host-owned agentic reasoning, thinking capture, and producer t
         expect(listed.games.some(g => g.id === gameId)).toBe(false);
       }
 
-      // Verify read_game_thinking unlocks Puzzler for producer & manage_competitions operators,
-      // passes House MCP output schema validation, and fails closed for public audience or unauthorized callers!
+      // Verify read_game_thinking unlocks Puzzler strictly for manage_competitions operators,
+      // passes House MCP output schema validation, and fails closed for producer-only, public audience, or unauthorized callers!
       const finalMatch = await loadPackageAdmission(db, gameId);
       const operatorThinking = await readHouseGameThinking(
         db,
@@ -749,36 +749,41 @@ describe("Puzzler host-owned agentic reasoning, thinking capture, and producer t
       // Must pass strict House MCP output schema validation!
       houseContent("read_game_thinking", operatorThinking);
 
-      // Producer role also succeeds
-      const producerThinking = await readHouseGameThinking(
+      // manage_competitions permission with actorId filter also succeeds
+      const filteredThinking = await readHouseGameThinking(
         db,
         { gameIdOrSlug: gameId, audience: "omniscient", position: [finalMatch.row.head], actorId: "p2" },
-        { producer: true },
+        { permissions: ["manage_competitions"] },
       );
-      expect(producerThinking.entries).toHaveLength(1);
-      expect(producerThinking.entries[0]).toMatchObject({ actorId: "p2" });
+      expect(filteredThinking.entries).toHaveLength(1);
+      expect(filteredThinking.entries[0]).toMatchObject({ actorId: "p2" });
 
-      // Unauthorized user fails closed
+      // Producer without manage_competitions and unauthorized users fail closed
+      await expect(
+        readHouseGameThinking(db, { gameIdOrSlug: gameId, audience: "omniscient", position: [finalMatch.row.head] }, { producer: true }),
+      ).rejects.toMatchObject({ code: "not_accessible" });
       await expect(
         readHouseGameThinking(db, { gameIdOrSlug: gameId, audience: "omniscient", position: [finalMatch.row.head] }, { userId: regularUserId, producer: false }),
       ).rejects.toMatchObject({ code: "not_accessible" });
       await expect(
         readHouseGameThinking(db, { gameIdOrSlug: gameId, audience: "omniscient", position: [finalMatch.row.head] }),
       ).rejects.toMatchObject({ code: "not_accessible" });
-      // Public audience fails closed even for producer
+      // Public audience fails closed even for manage_competitions operator
       await expect(
-        readHouseGameThinking(db, { gameIdOrSlug: gameId, audience: "public", position: [finalMatch.row.head] }, { producer: true }),
+        readHouseGameThinking(db, { gameIdOrSlug: gameId, audience: "public", position: [finalMatch.row.head] }, { permissions: ["manage_competitions"] }),
       ).rejects.toMatchObject({ code: "invalid_input" });
 
-      // PrivateTraceReadModel with manage_competitions permission also works directly
+      // PrivateTraceReadModel with manage_competitions permission works directly; Producer without manage_competitions fails closed
       const compManifests = await traceModel.listManifests(gameId, { accessor: { permissions: ["manage_competitions"] } });
       expect(compManifests).toMatchObject({ ok: true, totalCount: 7 });
+      const producerOnlyManifests = await traceModel.listManifests(gameId, { accessor: { roles: ["producer"] } });
+      expect(producerOnlyManifests).toMatchObject({ totalCount: 0, manifests: [] });
 
-      // Regression: MCP JSON-RPC read_game_thinking enforces OAuth scope + live DB authority (never escalates games:read or trusts revoked producer claims)
-      const producerUserId = randomUUID();
-      await db.insert(schema.users).values({ id: producerUserId });
+      // Regression: MCP JSON-RPC read_game_thinking enforces OAuth scope + live DB manage_competitions authority
+      const producerOnlyUserId = randomUUID();
+      await db.insert(schema.users).values({ id: producerOnlyUserId });
       await db.insert(schema.roles).values({ id: "role-producer", name: "producer", description: "Producer" }).onConflictDoNothing();
-      await db.insert(schema.userRoles).values({ userId: producerUserId, roleId: "role-producer" });
+      await db.insert(schema.userRoles).values({ userId: producerOnlyUserId, roleId: "role-producer" });
       await db.insert(schema.userRoles).values({ userId: operatorId, roleId: "role-producer" }).onConflictDoNothing();
 
       const makeAuth = (
@@ -821,18 +826,22 @@ describe("Puzzler host-owned agentic reasoning, thinking capture, and producer t
       const gamesOnlyRes = await callThinking(makeAuth(operatorId, ["games:read"], "subject"));
       expect(gamesOnlyRes).toMatchObject({ status: "not_accessible" });
 
-      // 2. Active producer OAuth token succeeds when DB producer role is live
-      const liveProducerRes = await callThinking(makeAuth(producerUserId, ["games:read", "producer"], "producer"));
-      expect(liveProducerRes).toMatchObject({ gameKind: "puzzler", audience: "omniscient" });
+      // 2. Producer-only user WITHOUT manage_competitions MUST fail closed on Puzzler!
+      const producerOnlyRes = await callThinking(makeAuth(producerOnlyUserId, ["games:read", "producer"], "producer"));
+      expect(producerOnlyRes).toMatchObject({ status: "not_accessible" });
 
-      // 3. Revoking DB producer role immediately denies the existing games:read + producer token!
-      await db.delete(schema.userRoles).where(eq(schema.userRoles.userId, producerUserId));
-      const revokedProducerRes = await callThinking(makeAuth(producerUserId, ["games:read", "producer"], "producer"));
-      expect(revokedProducerRes).toMatchObject({ status: "not_accessible" });
+      // 3. Producer WITH live DB manage_competitions succeeds
+      const producerWithCompRes = await callThinking(makeAuth(operatorId, ["games:read", "producer"], "producer"));
+      expect(producerWithCompRes).toMatchObject({ gameKind: "puzzler", audience: "omniscient" });
 
       // 4. competitions:read OAuth token succeeds when DB manage_competitions is active
       const compScopeRes = await callThinking(makeAuth(operatorId, ["games:read", "competitions:read"], "subject"));
       expect(compScopeRes).toMatchObject({ gameKind: "puzzler", audience: "omniscient" });
+
+      // 5. Revoking DB manage_competitions immediately denies existing tokens!
+      await db.delete(schema.userRoles).where(eq(schema.userRoles.userId, operatorId));
+      const revokedCompRes = await callThinking(makeAuth(operatorId, ["games:read", "competitions:read"], "subject"));
+      expect(revokedCompRes).toMatchObject({ status: "not_accessible" });
     } finally {
       await artifact.dispose();
     }
