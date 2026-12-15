@@ -14,8 +14,8 @@ export interface ReplayManifest {
   game: {
     id: string;
     slug: string;
-    kind: "influence" | "werewolf";
-    audience?: "mystery" | "omniscient";
+    kind: "influence" | "werewolf" | "puzzler";
+    audience?: "mystery" | "omniscient" | "public" | "combined" | "operator";
   };
   width: number;
   height: number;
@@ -77,7 +77,7 @@ export function validateManifest(value: ReplayManifest): void {
     value.fps > 120
   )
     throw new Error("Invalid bundle dimensions/FPS");
-  if (value.game.audience === "mystery") {
+  if (value.game.audience === "mystery" || value.game.audience === "public") {
     if (value.thinking) throw new Error("Mystery cannot enable thinking");
     assertNoPrivateFields(value.cues.map((cue) => cue.picture));
   }
@@ -116,7 +116,12 @@ export function validateManifest(value: ReplayManifest): void {
       )
         throw new Error("Mystery bundle contains private evidence");
     }
-    if (value.game.audience === "mystery" && (cue.picture.kind === "thinking" || cue.timing.thinking))
+    if (
+      (value.game.audience === "mystery" || value.game.audience === "public") &&
+      (cue.picture.kind === "thinking" ||
+        cue.timing.thinking ||
+        (cue.picture.kind === "puzzler" && (cue.picture.thoughtOnly || cue.picture.moment.thinking)))
+    )
       throw new Error("Mystery bundle contains private thinking");
   }
   if (

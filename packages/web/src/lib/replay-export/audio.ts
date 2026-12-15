@@ -50,22 +50,34 @@ export function compileAudio(
       }
     } else durationMs += profile.ending.holdMs;
   }
-  const clips: AudioClip[] = timeline.flatMap((cue) =>
-    cue.recording
-      ? [
-          {
-            asset: cue.recording.assetId,
-            purpose: "speech" as const,
-            startMs: cue.recording.startMs,
-            endMs: cue.recording.startMs + cue.recording.durationMs,
-            offsetMs: 0,
-            gain: 1,
-            fadeInMs: 0,
-            fadeOutMs: 0,
-          },
-        ]
-      : [],
-  );
+  const clips: AudioClip[] = timeline.flatMap((cue) => {
+    const voiceClips: AudioClip[] = [];
+    if (cue.thinkingRecording) {
+      voiceClips.push({
+        asset: cue.thinkingRecording.assetId,
+        purpose: "speech" as const,
+        startMs: cue.thinkingRecording.startMs,
+        endMs: cue.thinkingRecording.startMs + cue.thinkingRecording.durationMs,
+        offsetMs: 0,
+        gain: 1,
+        fadeInMs: 0,
+        fadeOutMs: 0,
+      });
+    }
+    if (cue.recording) {
+      voiceClips.push({
+        asset: cue.recording.assetId,
+        purpose: "speech" as const,
+        startMs: cue.recording.startMs,
+        endMs: cue.recording.startMs + cue.recording.durationMs,
+        offsetMs: 0,
+        gain: 1,
+        fadeInMs: 0,
+        fadeOutMs: 0,
+      });
+    }
+    return voiceClips;
+  });
   if (music) {
     const opening = cues.findIndex(c => c.picture?.kind === "influence-opening");
     const end = cues.findLastIndex(c => c.picture?.kind === "influence-opening");

@@ -1,0 +1,423 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { cleanup, fireEvent, render } from "@testing-library/react";
+import { Window } from "happy-dom";
+import type { SceneMoment } from "@influence/engine/competitions/scene";
+import type { PuzzlerCastMember, PuzzlerSource } from "../lib/puzzler-api";
+import { SceneThinkingProvider } from "../components/watch/watch-thinking";
+import { SampledStageProvider } from "../components/watch/sampled-stage";
+import {
+  PuzzlerLiveUiProvider,
+  PuzzlerStage,
+  hasPuzzlerBoardContent,
+  isPuzzlerNarrowViewport,
+  layoutPuzzlerRoomCast,
+  resolvePuzzlerBoardVisible,
+  shouldCrossDissolvePuzzler,
+  type PuzzlerPicture,
+} from "../components/games/puzzler/puzzler-stage";
+import { PuzzlerBoardPanel } from "../components/games/puzzler/puzzler-board-panel";
+import { buildPuzzlerReplayManifest } from "../components/games/puzzler/puzzler-cues";
+
+const seats: PuzzlerCastMember[] = [
+  { id: "p1", name: "Aster", avatarUrl: "/avatars/p1.png", fullBodyReferenceUrl: "/bodies/p1.png" },
+  { id: "p2", name: "Briar", avatarUrl: "/avatars/p2.png", fullBodyReferenceUrl: "/bodies/p2.png" },
+  { id: "p3", name: "Cinder", avatarUrl: "/avatars/p3.png", fullBodyReferenceUrl: "/bodies/p3.png" },
+  { id: "p4", name: "Dara", avatarUrl: "/avatars/p4.png", fullBodyReferenceUrl: "/bodies/p4.png" },
+  { id: "p5", name: "Ember", avatarUrl: "/avatars/p5.png", fullBodyReferenceUrl: null },
+];
+
+const playMoment: SceneMoment = {
+  id: "play-1",
+  ordinal: 2,
+  scene: {
+    kind: "play",
+    title: "River Crossing",
+    action: "Advance",
+    actorId: "p1",
+    text: "Aster crossed the northern bridge.",
+    backgroundAssetId: "arena",
+    main: {
+      kind: "svg",
+      viewBox: { width: 320, height: 180 },
+      title: "Bridge Map",
+      elements: [
+        { kind: "rect", x: 10, y: 10, width: 300, height: 160, fill: "#181a28", stroke: "#efdaa7" },
+        { kind: "circle", cx: 120, cy: 90, r: 18, seatColorOf: "p1" },
+      ],
+    },
+    context: {
+      kind: "zones",
+      zones: [{ label: "Bridge", value: "2/4", emphasis: true, entries: [{ label: "Lead", playerId: "p1", value: "+1" }] }],
+    },
+    inventory: {
+      kind: "inventory",
+      owners: [{ playerId: "p1", items: [{ label: "Coins", count: 4 }] }],
+    },
+  },
+  thinking: {
+    actorId: "p1",
+    text: "Crossing now forces Briar to spend a toll coin.",
+  },
+};
+
+const conversationMoment: SceneMoment = {
+  id: "conv-1",
+  ordinal: 3,
+  scene: {
+    kind: "conversation",
+    title: "Parlor",
+    backgroundAssetId: "lounge",
+    context: { kind: "table", columns: ["Seat", "Gold"], rows: [["Aster", 4], ["Briar", 3]] },
+    inventory: {
+      kind: "inventory",
+      owners: [
+        { playerId: "p1", items: [{ label: "Coins", count: 4 }] },
+        { playerId: "p2", items: [{ label: "Coins", count: 3 }] },
+      ],
+    },
+  },
+  speech: {
+    speakerId: "p1",
+    previousSpeakerId: "p2",
+    channelKind: "lobby",
+    participants: ["p1", "p2", "p3", "p4", "p5"],
+    text: "Let us trade before the toll rises.",
+    addressedPlayerId: "p2",
+    replyToPlayerId: null,
+  },
+  thinking: {
+    actorId: "p1",
+    text: "I will offer two coins only if Briar opens the south gate.",
+  },
+};
+
+const resultsMoment: SceneMoment = {
+  id: "results-1",
+  ordinal: 4,
+  scene: {
+    kind: "results",
+    title: "River Crossing",
+    details: { kind: "text", text: "Aster finished two turns ahead." },
+  },
+  result: {
+    orderedPlayerIds: ["p1", "p2", "p3", "p4", "p5"],
+    outcome: { kind: "selection", playerIds: ["p1", "p2"] },
+  },
+};
+
+function assertNoScrollableContainers(root: HTMLElement) {
+  const nodes = [root, ...Array.from(root.querySelectorAll<HTMLElement>("*"))];
+  for (const el of nodes) {
+    const className = typeof el.className === "string" ? el.className : "";
+    expect(className).not.toMatch(/\boverflow(?:-[xy])?-(?:auto|scroll)\b/);
+    const style = el.getAttribute("style") ?? "";
+    expect(style).not.toMatch(/overflow(?:-[xy])?\s*:\s*(?:auto|scroll)/i);
+  }
+}
+
+let dom: Window | null = null;
+
+beforeEach(() => {
+  dom = new Window({ url: "http://localhost:3000" });
+  for (const key of ["window", "document", "navigator", "Element", "HTMLElement", "SVGElement", "Node", "Event", "ResizeObserver", "getComputedStyle"] as const) {
+    if (key in dom) {
+      Object.defineProperty(globalThis, key, { configurable: true, value: dom[key] });
+    }
+  }
+  Object.defineProperty(dom.document, "fonts", {
+    configurable: true,
+    value: { status: "loaded", ready: Promise.resolve() },
+  });
+  if (typeof globalThis.ResizeObserver === "undefined") {
+    Object.defineProperty(globalThis, "ResizeObserver", {
+      configurable: true,
+      value: class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    });
+  }
+});
+
+afterEach(() => {
+  cleanup();
+  dom?.close();
+  dom = null;
+});
+
+describe("PuzzlerStage composed full-body rooms, ThinkingFocus, and responsive collapsible board", () => {
+  test("layouts 5+ seats onto two staggered perspective floor rows", () => {
+    const placed = layoutPuzzlerRoomCast(seats);
+    expect(placed).toHaveLength(5);
+    expect(placed.filter((p) => p.isBack)).toHaveLength(3);
+    expect(placed.filter((p) => !p.isBack)).toHaveLength(2);
+    expect(placed[0]!.floorY).toBeLessThan(placed[3]!.floorY);
+    expect(placed[0]!.height).toBeLessThan(placed[3]!.height);
+  });
+
+  test("renders composed full-body room, portrait fallback, head-anchored HouseSpeechFrame, and docked board on 16:9 wide", () => {
+    const picture: PuzzlerPicture = {
+      kind: "puzzler",
+      gameId: "g1",
+      moment: conversationMoment,
+      seats,
+      backgroundUrl: "/visual/influence/rooms-v1/lobby.jpg",
+      boardMode: "auto",
+    };
+
+    const view = render(
+      <SampledStageProvider
+        value={{
+          images: {},
+          previousScene: null,
+          previousSpeaker: "p2",
+          firstInScene: false,
+        }}
+      >
+        <PuzzlerStage picture={picture} elapsedMs={600} durationMs={4000} viewport={{ width: 1280, height: 720 }} />
+      </SampledStageProvider>,
+    );
+
+    const frame = view.container.querySelector<HTMLElement>("[data-puzzler-frame]")!;
+    expect(frame).not.toBeNull();
+    assertNoScrollableContainers(frame);
+
+    // Composed room + RoomBackdrop + full-body cutouts + graceful portrait fallback for p5.
+    expect(frame.querySelector("[data-composed-room]")).not.toBeNull();
+    expect(frame.querySelector("[data-room-backdrop]")).not.toBeNull();
+    expect(frame.querySelector('[data-room-player="p1"] img')?.getAttribute("src")).toBe("/bodies/p1.png");
+    expect(frame.querySelector('[data-room-player="p5"] [data-portrait-fallback]')).not.toBeNull();
+
+    // Head-anchored HouseSpeechFrame + docked board panel on 16:9 wide.
+    expect(frame.querySelector("[data-speech-bubble]")).not.toBeNull();
+    expect(frame.querySelector("[data-speech-tail]")).not.toBeNull();
+    expect(frame.querySelector("[data-puzzler-board-dock]")).not.toBeNull();
+  });
+
+  test("auto-collapses board on narrow/portrait conversation beats, auto-expands on play beats, and honors boardMode & mobile Board tab override", () => {
+    expect(isPuzzlerNarrowViewport(360, 640)).toBe(true);
+    expect(isPuzzlerNarrowViewport(1280, 720)).toBe(false);
+    expect(hasPuzzlerBoardContent(conversationMoment)).toBe(true);
+    expect(hasPuzzlerBoardContent(playMoment)).toBe(true);
+
+    expect(resolvePuzzlerBoardVisible({ kind: "conversation", hasBoard: true, isNarrow: true, boardMode: "auto" })).toBe(false);
+    expect(resolvePuzzlerBoardVisible({ kind: "play", hasBoard: true, isNarrow: true, boardMode: "auto" })).toBe(true);
+    expect(resolvePuzzlerBoardVisible({ kind: "conversation", hasBoard: true, isNarrow: true, boardMode: "show" })).toBe(true);
+    expect(resolvePuzzlerBoardVisible({ kind: "play", hasBoard: true, isNarrow: true, boardMode: "hide" })).toBe(false);
+    expect(resolvePuzzlerBoardVisible({ kind: "conversation", hasBoard: true, isNarrow: true, boardMode: "auto", mobileBoardOverride: true })).toBe(true);
+
+    const convPicture: PuzzlerPicture = {
+      kind: "puzzler",
+      gameId: "g1",
+      moment: conversationMoment,
+      seats,
+      backgroundUrl: "/visual/influence/rooms-v1/lobby.jpg",
+      boardMode: "auto",
+    };
+
+    // Portrait conversation auto-hides board by default for full-body readability.
+    const collapsed = render(
+      <PuzzlerStage picture={convPicture} elapsedMs={600} durationMs={4000} viewport={{ width: 360, height: 640 }} />,
+    );
+    expect(collapsed.container.querySelector("[data-puzzler-board-dock]")).toBeNull();
+    assertNoScrollableContainers(collapsed.container.querySelector<HTMLElement>("[data-puzzler-frame]")!);
+
+    // Mobile Board tab override expands board cleanly with zero scrolling.
+    collapsed.rerender(
+      <PuzzlerLiveUiProvider mobileBoardOverride={true}>
+        <PuzzlerStage picture={convPicture} elapsedMs={600} durationMs={4000} viewport={{ width: 360, height: 640 }} />
+      </PuzzlerLiveUiProvider>,
+    );
+    expect(collapsed.container.querySelector("[data-puzzler-board-dock]")).not.toBeNull();
+    assertNoScrollableContainers(collapsed.container.querySelector<HTMLElement>("[data-puzzler-frame]")!);
+
+    // Portrait play auto-expands board (showing SVG + zones + inventory).
+    const playPicture: PuzzlerPicture = {
+      kind: "puzzler",
+      gameId: "g1",
+      moment: playMoment,
+      seats,
+      backgroundUrl: "/visual/influence/rooms-v1/lobby.jpg",
+      boardMode: "auto",
+    };
+    const playView = render(
+      <PuzzlerStage picture={playPicture} elapsedMs={600} durationMs={4000} viewport={{ width: 360, height: 640 }} />,
+    );
+    expect(playView.container.querySelector("[data-puzzler-board-stage]")).not.toBeNull();
+    expect(playView.container.querySelector("[data-scene-svg]")).not.toBeNull();
+    assertNoScrollableContainers(playView.container.querySelector<HTMLElement>("[data-puzzler-frame]")!);
+  });
+
+  test("reuses House ThinkingFocus layered scale + zoom (pinned top edge) for both conversation and play thoughts", () => {
+    for (const moment of [conversationMoment, playMoment]) {
+      const picture: PuzzlerPicture = {
+        kind: "puzzler",
+        gameId: "g1",
+        moment,
+        seats,
+        backgroundUrl: "/visual/influence/rooms-v1/lobby.jpg",
+        boardMode: "auto",
+      };
+      const view = render(
+        <SceneThinkingProvider
+          thought={{
+            text: moment.thinking!.text,
+            speaker: "Aster",
+            elapsedMs: 500,
+            durationMs: 2800,
+            opacity: 1,
+            focus: 1,
+          }}
+        >
+          <PuzzlerStage picture={picture} elapsedMs={200} durationMs={4000} viewport={{ width: 1280, height: 720 }} />
+        </SceneThinkingProvider>,
+      );
+
+      const camera = view.container.querySelector<HTMLElement>("[data-thinking-camera]");
+      const foreground = view.container.querySelector<HTMLElement>("[data-thinking-foreground]");
+      const vignette = view.container.querySelector<HTMLElement>("[data-thinking-vignette]");
+      const thoughtBubble = view.container.querySelector<HTMLElement>("[data-in-scene-thinking]");
+      expect(camera).not.toBeNull();
+      expect(foreground).not.toBeNull();
+      expect(vignette).not.toBeNull();
+      expect(thoughtBubble).not.toBeNull();
+      expect(thoughtBubble?.textContent).toContain("Aster thinks");
+      // Background camera transform stays edge-pinned (zero top letterboxing: translateY <= 0).
+      const match = /translate\(([-0-9.]+)px,\s*([-0-9.]+)px\)/.exec(camera!.style.transform);
+      expect(match).not.toBeNull();
+      expect(Number(match![2])).toBeLessThanOrEqual(0);
+      // Speech bubble is suppressed during thinking close-up.
+      expect(view.container.querySelector("[data-speech-bubble]")).toBeNull();
+      assertNoScrollableContainers(view.container.querySelector<HTMLElement>("[data-puzzler-frame]")!);
+      view.unmount();
+    }
+  });
+
+  test("cross-dissolves across room/phase changes and suppresses outgoing speech while staying continuous in-place for same-room turns", () => {
+    const playPic: PuzzlerPicture = {
+      kind: "puzzler",
+      gameId: "g1",
+      moment: playMoment,
+      seats,
+      backgroundUrl: "/rooms/arena.jpg",
+      boardMode: "auto",
+    };
+    const convPic1: PuzzlerPicture = {
+      kind: "puzzler",
+      gameId: "g1",
+      moment: conversationMoment,
+      seats,
+      backgroundUrl: "/rooms/lounge.jpg",
+      boardMode: "auto",
+    };
+    const convPic2: PuzzlerPicture = {
+      ...convPic1,
+      moment: {
+        ...conversationMoment,
+        id: "conv-2",
+        speech: { ...conversationMoment.speech!, speakerId: "p2", previousSpeakerId: "p1", text: "Deal." },
+      },
+    };
+
+    expect(shouldCrossDissolvePuzzler(playPic, convPic1)).toBe(true);
+    expect(shouldCrossDissolvePuzzler(convPic1, convPic2)).toBe(false);
+
+    // Mid-dissolve (elapsedMs = 150 < 450) renders StageCrossDissolve outgoing layer cleanly.
+    const dissolving = render(
+      <PuzzlerStage
+        picture={playPic}
+        previousPicture={convPic1}
+        elapsedMs={150}
+        durationMs={4000}
+        viewport={{ width: 1280, height: 720 }}
+      />,
+    );
+    expect(dissolving.container.querySelector("[data-stage-dissolve]")).not.toBeNull();
+    const outgoing = dissolving.container.querySelector("[data-stage-dissolve-outgoing]");
+    expect(outgoing).not.toBeNull();
+    expect(outgoing?.querySelector("[data-speech-bubble]")).toBeNull();
+  });
+
+  test("renders House ranked standings results scene with hero winner, placement tiles, and zero scrollbars", () => {
+    const resultsPic: PuzzlerPicture = {
+      kind: "puzzler",
+      gameId: "g1",
+      moment: resultsMoment,
+      seats,
+      backgroundUrl: "/visual/influence/rooms-v1/lobby.jpg",
+      boardMode: "auto",
+    };
+    const view = render(
+      <PuzzlerStage picture={resultsPic} elapsedMs={1000} durationMs={5000} viewport={{ width: 1280, height: 720 }} />,
+    );
+    const frame = view.container.querySelector<HTMLElement>("[data-puzzler-frame]")!;
+    expect(frame.querySelector("[data-winner-scene]")).not.toBeNull();
+    expect(frame.querySelector("[data-winner-hero]")).not.toBeNull();
+    expect(frame.querySelector("[data-winner-standings]")).not.toBeNull();
+    expect(frame.querySelectorAll("[data-winner-player]").length).toBeGreaterThan(0);
+    assertNoScrollableContainers(frame);
+  });
+
+  test("PuzzlerBoardPanel renders every SceneBlock kind cleanly with zero scrollable containers", () => {
+    const blocks = [
+      playMoment.scene.kind === "play" ? playMoment.scene.main! : undefined,
+      { kind: "grid" as const, width: 4, height: 4, coordinates: true, cells: [{ column: 0, row: 0, ownerId: "p1", highlight: true }] },
+      playMoment.scene.kind === "play" ? playMoment.scene.context! : undefined,
+      conversationMoment.scene.kind === "conversation" ? conversationMoment.scene.context! : undefined,
+      playMoment.scene.kind === "play" ? playMoment.scene.inventory! : undefined,
+      { kind: "text" as const, text: "A concise tactical briefing for the room." },
+    ];
+
+    for (const block of blocks) {
+      const view = render(
+        <PuzzlerBoardPanel title="Board Check" primaryBlock={block} seats={seats} progress={0.5} />,
+      );
+      assertNoScrollableContainers(view.container.querySelector<HTMLElement>("[data-puzzler-board-panel]")!);
+      view.unmount();
+    }
+  });
+
+  test("live mobile Board tab interactive toggle works without touching exported frames", () => {
+    const source: PuzzlerSource = {
+      gameId: "mobile-tab",
+      versionDigest: `sha256:${"1".repeat(64)}`,
+      rendererDigest: `sha256:${"0".repeat(64)}`,
+      sourceDigest: `sha256:${"3".repeat(64)}`,
+      audience: { kind: "combined" },
+      status: "completed",
+      seats,
+      moments: [conversationMoment],
+    };
+    const manifest = buildPuzzlerReplayManifest(source, { width: 360, height: 640, boardMode: "auto" }).manifest;
+    const convPic = manifest.cues[0]!.picture as PuzzlerPicture;
+
+    let open = false;
+    const Harness = () => {
+      return (
+        <div>
+          <button
+            type="button"
+            data-puzzler-board-tab="true"
+            aria-expanded={open}
+            onClick={() => {
+              open = !open;
+            }}
+          >
+            {open ? "Hide board" : "Board"}
+          </button>
+          <PuzzlerLiveUiProvider mobileBoardOverride={open}>
+            <PuzzlerStage picture={convPic} elapsedMs={500} durationMs={3000} viewport={{ width: 360, height: 640 }} />
+          </PuzzlerLiveUiProvider>
+        </div>
+      );
+    };
+
+    const view = render(<Harness />);
+    expect(view.container.querySelector("[data-puzzler-board-dock]")).toBeNull();
+    fireEvent.click(view.getByRole("button", { name: "Board" }));
+    view.rerender(<Harness />);
+    expect(view.container.querySelector("[data-puzzler-board-dock]")).not.toBeNull();
+    assertNoScrollableContainers(view.container.querySelector<HTMLElement>("[data-puzzler-frame]")!);
+  });
+});

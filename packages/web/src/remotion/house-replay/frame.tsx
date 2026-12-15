@@ -24,6 +24,7 @@ import {
 } from "remotion";
 import { WerewolfContentFrame, WerewolfHouseLayout } from "../../components/games/werewolf/werewolf-watch-stage";
 import {WerewolfTransformationStage} from "../../components/games/werewolf/werewolf-transformation-stage";
+import { PuzzlerStage } from "../../components/games/puzzler/puzzler-stage";
 import { VisualPresentationFrame, hasInlineHouseMessage, presentationBeatOwnsBackdrop } from "../../app/games/[slug]/components/visual-presentation";
 import { FormatPresentation, formatPresentationOwnsBackdrop } from "../../app/games/[slug]/components/format-presentation";
 import { FitPresentation } from "../../app/games/[slug]/components/fit-presentation";
@@ -134,6 +135,15 @@ export function ReplayFrame({
   const houseWindow = houseAudio ? narrationWindow(timeMs - recording.startMs, recording.durationMs) : null;
   const stage = useRef<HTMLDivElement>(null);
   const thinkingActor = picture.kind === "werewolf" ? picture.cue.moment.snapshot.players.find(player => player.id === cue.speech?.speakerId) : null;
+  const puzzlerActorId = picture.kind === "puzzler"
+    ? picture.moment.thinking?.actorId ?? picture.moment.speech?.speakerId ?? (picture.moment.scene.kind === "play" ? picture.moment.scene.actorId : undefined)
+    : undefined;
+  const puzzlerThinkingActor = picture.kind === "puzzler" && puzzlerActorId
+    ? picture.seats.find(seat => seat.id === puzzlerActorId) ?? null
+    : null;
+  const puzzlerThinkingRole = picture.kind === "puzzler" && puzzlerActorId
+    ? picture.moment.scene.playerLabels?.find(entry => entry.playerId === puzzlerActorId)?.label
+    : undefined;
   useLayoutEffect(() => {
     if (stage.current && picture.kind === "influence")
       samplePresentationEntrances(
@@ -148,8 +158,8 @@ export function ReplayFrame({
       <SceneThinkingProvider
         thought={
           sample.thought
-            ? { ...sample.thought, speaker: picture.kind === "thinking" ? picture.actor.name : thinkingActor?.name ?? cue.speech?.speaker ?? "",
-                roleLabel: picture.kind === "thinking" ? picture.roleLabel : picture.kind === "werewolf" && picture.cue.moment.snapshot.audience === "omniscient" ? thinkingActor?.role ?? undefined : undefined,
+            ? { ...sample.thought, speaker: picture.kind === "thinking" ? picture.actor.name : picture.kind === "puzzler" ? puzzlerThinkingActor?.name ?? cue.speech?.speaker ?? "" : thinkingActor?.name ?? cue.speech?.speaker ?? "",
+                roleLabel: picture.kind === "thinking" ? picture.roleLabel : picture.kind === "puzzler" ? puzzlerThinkingRole : picture.kind === "werewolf" && picture.cue.moment.snapshot.audience === "omniscient" ? thinkingActor?.role ?? undefined : undefined,
                 itemLabels: picture.kind === "werewolf" && picture.cue.moment.snapshot.audience === "omniscient" ? thinkingActor?.items : undefined }
             : null
         }
@@ -191,7 +201,16 @@ export function ReplayFrame({
             >
               {cue.activeFormatId && <ActiveFormatOverlay formatId={cue.activeFormatId} />}
               {picture.kind === "influence" && picture.cue.resultsPresentation && !(picture.beat ? presentationBeatOwnsBackdrop(picture.beat) : picture.cue.source === "format" ? formatPresentationOwnsBackdrop(picture.cue, false) : false) && <div className="absolute inset-0 -z-10"><RoomBackdrop source={resultRoom(picture.cue.phase)} resilient /></div>}
-              {picture.kind === "influence-opening" ? <InfluenceOpeningFrame {...picture} elapsedMs={sample.elapsedMs} reduced={data.reducedMotion} video={renderOpeningVideo} /> : picture.kind === "thinking" ? <ThinkingFrame picture={picture} elapsedMs={sample.elapsedMs} reduced={data.reducedMotion} /> : picture.kind === "werewolf-opening" ? <WerewolfOpeningFrame cue={picture.cue} elapsedMs={sample.elapsedMs} reduced={data.reducedMotion} video={renderOpeningVideo} /> : picture.kind === "werewolf" ? (
+              {picture.kind === "influence-opening" ? <InfluenceOpeningFrame {...picture} elapsedMs={sample.elapsedMs} reduced={data.reducedMotion} video={renderOpeningVideo} /> : picture.kind === "thinking" ? <ThinkingFrame picture={picture} elapsedMs={sample.elapsedMs} reduced={data.reducedMotion} /> : picture.kind === "werewolf-opening" ? <WerewolfOpeningFrame cue={picture.cue} elapsedMs={sample.elapsedMs} reduced={data.reducedMotion} video={renderOpeningVideo} /> : picture.kind === "puzzler" ? (
+                <PuzzlerStage
+                  picture={picture}
+                  previousPicture={previous?.picture.kind === "puzzler" ? previous.picture : null}
+                  elapsedMs={sample.elapsedMs}
+                  durationMs={Math.max(1, data.timeline[index]!.endMs - data.timeline[index]!.startMs)}
+                  reducedMotion={data.reducedMotion}
+                  viewport={{ width: data.width, height: Math.max(200, data.height - 34) }}
+                />
+              ) : picture.kind === "werewolf" ? (
                 <WerewolfHouseLayout cue={picture.cue} previousCue={previous?.picture.kind === "werewolf" ? previous.picture.cue : undefined} previousScene={previous?.picture.kind === "werewolf" ? previous.picture.scene : null} elapsed={sample.elapsedMs} reduced={data.reducedMotion} narration={houseWindow} logoUrl={staticFile("logo.png")}>
                 <WerewolfContentFrame
                   compactResults
@@ -232,7 +251,7 @@ export function ReplayFrame({
                   />
                 </FitPresentation>
               ) : null}
-              {picture.kind !== "werewolf" && !(picture.kind === "influence" && (picture.beat?.kind === "alliance-introduction" || picture.beat?.kind === "diary-highlight" || picture.cue.compactEmpower && hasInlineHouseMessage(picture.beat))) && <HouseNarration readable={picture.kind === "influence" && picture.cue.resultsPresentation} text={cue.speech?.text ?? ""} window={houseWindow} logoUrl={staticFile("logo.png")} />}
+              {picture.kind !== "werewolf" && picture.kind !== "puzzler" && !(picture.kind === "influence" && (picture.beat?.kind === "alliance-introduction" || picture.beat?.kind === "diary-highlight" || picture.cue.compactEmpower && hasInlineHouseMessage(picture.beat))) && <HouseNarration readable={picture.kind === "influence" && picture.cue.resultsPresentation} text={cue.speech?.text ?? ""} window={houseWindow} logoUrl={staticFile("logo.png")} />}
             </div>
           </div>
         </SampledStageProvider>

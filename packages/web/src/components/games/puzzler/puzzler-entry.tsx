@@ -9,9 +9,8 @@ import { GameEntryError } from "../game-entry-loading";
 import { GameSiteEntry } from "../game-site-entry";
 import { getPuzzlerSource } from "../../../lib/puzzler-api";
 import { presentationEditorPath } from "../../../lib/puzzler-replay-paths";
-import type { ViewedMoment } from "./puzzler-movie";
 import { PuzzlerMatchDiagnosticsPanel } from "./match-diagnostics";
-import { PuzzlerPlayer } from "./puzzler-player";
+import { PuzzlerPlayer, type ViewedMoment } from "./puzzler-player";
 
 export function PuzzlerEntry({ gameId, slug, results = false }: { gameId: string; slug: string; results?: boolean }) {
   const auth = useAuth();

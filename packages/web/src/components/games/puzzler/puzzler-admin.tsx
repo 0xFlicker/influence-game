@@ -10,8 +10,8 @@ import { permitsAdminEntry } from "@/app/admin/admin-sections";
 import { accessDenied, useAdminSession } from "../../../app/admin/admin-session";
 import { ApiError, listAgents, type ProviderModelInventoryEntry, type SavedAgent } from "../../../lib/api";
 import { canPlayPuzzlerVersion, createPuzzler, getPuzzlerModels, getPuzzlerLibrary, getPuzzlerSource, runPuzzler, type PuzzlerCreateInput, type PuzzlerVersion } from "../../../lib/puzzler-api";
-import { PuzzlerPlayer } from "./puzzler-player";
-import type { ViewedMoment } from "./puzzler-movie";
+import { PuzzlerPlayer, type ViewedMoment } from "./puzzler-player";
+import type { PuzzlerBoardMode } from "./puzzler-cues";
 import { presentationEditorPath } from "../../../lib/puzzler-replay-paths";
 import { sceneMomentLabel } from "./scene-timing";
 import { PackageLibrary } from "./package-library";
@@ -211,11 +211,13 @@ export function PuzzlerStudio({ gameId }: { gameId: string }) {
   const [geometry, setGeometry] = useState({ width: 1280, height: 720 });
   const [selected, setSelected] = useState<string[]>([]);
   const [mode, setMode] = useState<"source" | "selected">("source");
+  const [boardMode, setBoardMode] = useState<PuzzlerBoardMode>("auto");
+  const [showThinking, setShowThinking] = useState(false);
   const [playing, setPlaying] = useState<ViewedMoment | null>(null);
   const button = "influence-button-secondary rounded-md px-4 py-2 text-sm";
   function saveSelection() {
     if (!viewed || viewed.status !== "completed") return;
-    const body = JSON.stringify({ sourceDigest: viewed.sourceDigest, gameId, audience: "combined", selectedIds: selected, ...geometry }, null, 2);
+    const body = JSON.stringify({ sourceDigest: viewed.sourceDigest, gameId, audience: "combined", selectedIds: selected, boardMode, thinking: showThinking, ...geometry }, null, 2);
     const url = URL.createObjectURL(new Blob([body], { type: "application/json" }));
     const link = document.createElement("a"); link.href = url; link.download = `puzzler-${gameId}-selection.json`; link.click(); URL.revokeObjectURL(url);
   }
@@ -230,11 +232,23 @@ export function PuzzlerStudio({ gameId }: { gameId: string }) {
     {viewed && <>
       <div className="flex flex-wrap items-center gap-3"><button aria-pressed={mode === "source"} className={button} onClick={() => setMode("source")}>Source</button>
         <button aria-pressed={mode === "selected"} className={button} onClick={() => setMode("selected")}>Selected cut · {selected.length}</button>
+        <label className="flex items-center gap-2 text-sm text-white/80">
+          <span>Board</span>
+          <select aria-label="Board visibility mode" className="rounded-md border border-white/20 bg-[#111720] px-2.5 py-1.5 text-sm text-white" value={boardMode} onChange={event => setBoardMode(event.target.value as PuzzlerBoardMode)}>
+            <option value="auto">Auto</option>
+            <option value="show">Show board</option>
+            <option value="hide">Hide board</option>
+          </select>
+        </label>
+        <label className="flex items-center gap-2 text-sm text-white/80">
+          <input type="checkbox" checked={showThinking} onChange={event => setShowThinking(event.target.checked)} />
+          <span>Show thinking</span>
+        </label>
         {viewed.status === "completed" && playing && playing.sourceDigest === viewed.sourceDigest &&
           <Link className="text-sm font-medium text-cyan-100 underline" href={presentationEditorPath(gameId,
             {moment: playing.momentId, revision: playing.sourceDigest, audience: "combined"})}>Edit this moment</Link>}
       </div>
-      <div className="rounded-xl border border-white/10 bg-black"><PuzzlerPlayer source={viewed} selectedIds={mode === "selected" ? selected : undefined} onGeometry={setGeometry} onMoment={setPlaying} /></div>
+      <div className="rounded-xl border border-white/10 bg-black"><PuzzlerPlayer source={viewed} selectedIds={mode === "selected" ? selected : undefined} boardMode={boardMode} thinking={showThinking} onThinkingChange={setShowThinking} onGeometry={setGeometry} onMoment={setPlaying} /></div>
       <section aria-label="Editorial moments" className="space-y-2"><h2 className="text-xl">Accepted moments</h2>{viewed.moments.map(moment => <label key={moment.id} className="flex items-center gap-4 border-b border-white/10 py-3"><input type="checkbox" checked={selected.includes(moment.id)} onChange={event => setSelected(previous => event.target.checked ? [...previous, moment.id] : previous.filter(id => id !== moment.id))} /><span className="text-sm text-white/35">{moment.ordinal}</span><span>{sceneMomentLabel(moment, viewed)}</span></label>)}</section>
       {viewed.status === "completed" ? <button className={button} disabled={!selected.length} onClick={saveSelection}>Save selection</button>
         : <p className="text-sm text-white/60">You can save a selection after this match finishes.
