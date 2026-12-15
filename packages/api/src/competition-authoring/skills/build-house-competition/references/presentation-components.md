@@ -2,9 +2,9 @@
 
 Return data for the requested moment. The shared player supplies the selected
 room, artwork, names, accepted speech, results, layout, pagination and timing.
-Omit `backgroundAssetId` unless `brief.json` declares multiple custom House rooms
-(for example `main_arena`, `side_lounge`, `whisper_alcove`), in which case set
-`backgroundAssetId` only to a declared room ID. No JSX, labels for internal IDs,
+Omit `backgroundAssetId` so the host automatically maps `rules`/`play`/`results`/lobby
+scenes to the package's custom `main_arena` and `group`/`whisper` conversations
+to `side_lounge`/`whisper_alcove` (and `./house preview` renders cleanly). No JSX, labels for internal IDs,
 timers, scripts, provider metadata or invented messages. Use plain English and
 short action names in all viewer-facing text.
 

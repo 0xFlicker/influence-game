@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { resolve } from "node:path";
+import { unzipSync } from "fflate";
 import OpenAI from "openai-agents-sdk";
 import sharp from "sharp";
 import { createExactStructuredOutputArtifact } from "@influence/engine";
@@ -11,13 +12,17 @@ import { byteDigest } from "@influence/engine/competitions/package-integrity";
 import { canonicalDigest, objectSchema, validateValue } from "@influence/engine/competitions/schemas";
 import { CandidateCompilationError, compilePlugin, typecheckPluginSources } from "../../../competition-sandbox/compiler";
 import { counterDraft, sampleCounter } from "../../../competition-authoring/workbench/test-counter";
+import { previewSource } from "../../../competition-authoring/preview/cli";
 import { resolveSceneBackground } from "../../puzzler/presentation-assets";
 import { parsePortablePackage, verifyPortableDependencies } from "../portable-package";
 import { packAuthorDraft, type AuthorBrief, type SourceDraft } from "./author-contract";
 import { defaultBuilderModels, isEligibleOpenAiSixPlusModelId } from "./build-provider";
+import { codexCharge, MAX_RENDER_ATTEMPTS } from "./codex-build";
 import { updateWorkspaceModel } from "./codex-client";
+import { workspaceFiles } from "./codex-workspace";
 import {
-  decodeEngineCriticReview, decodeVisualCriticReview, engineCriticTask, verifyPresenterIsolation, visualCriticTask,
+  decodeEngineCriticReview, decodeVisualCriticReview, engineCriticTask, preparePreviewAssetsAndScenes,
+  verifyPresenterIsolation, visualCriticTask,
 } from "./critics";
 import { runAdversarialFuzzRollout } from "./fuzz-runner";
 import { authoredCommission, competitionHandoff } from "./package";
@@ -359,4 +364,107 @@ test("Milestone 3 room planning, handoff maxImageRequests, portable lock packing
   expect(resolveSceneBackground(manifest, undefined, "group")).toBe("side_lounge");
   expect(resolveSceneBackground(manifest, undefined, "whisper")).toBe("whisper_alcove");
   expect(resolveSceneBackground(manifest, "side_lounge")).toBe("side_lounge");
+});
+
+test("codexCharge tracks reportedSpendUsd deltas independently of tokenEstimate without double-counting", () => {
+  expect(MAX_RENDER_ATTEMPTS).toBe(3);
+  const receipt = (consumedCents: number | null, inputTokens: number, outputTokens: number) => ({
+    turn: {
+      id: "turn_1",
+      session_id: "sess_1",
+      status: "completed" as const,
+      usage: {
+        input_tokens: inputTokens,
+        input_tokens_details: { cached_tokens: 0 },
+        output_tokens: outputTokens,
+        output_tokens_details: { reasoning_tokens: 0 },
+      },
+    },
+    spend: { consumed: consumedCents },
+    status: "idle" as const,
+    usage: {},
+    model: "gpt-6.3-astra",
+  }) as Parameters<typeof codexCharge>[0];
+
+  // Turn 1: tokenEstimate (~$0.50+) exceeds reported spend ($0.10)
+  const turn1 = codexCharge(receipt(10, 50_000, 50_000), { accounted: 0, tokenEstimate: 0 }, "openai:gpt-6.3-astra");
+  expect(turn1.reportedDelta).toBe(0.10);
+  expect(turn1.nextReportedSpendUsd).toBe(0.10);
+  expect(turn1.delta).toBeGreaterThan(0.10);
+
+  // Turn 2: cumulative spend_control.consumed stays at 10 cents while tokenEstimate climbs further.
+  // reportedDelta must be 0 (not turn2.delta!), so summing reportedSpendUsd across turns equals $0.10.
+  const turn2 = codexCharge(
+    receipt(10, 50_000, 50_000),
+    { accounted: turn1.accounted, tokenEstimate: turn1.tokenEstimate, reportedSpendUsd: turn1.nextReportedSpendUsd },
+    "openai:gpt-6.3-astra",
+  );
+  expect(turn2.delta).toBeGreaterThan(0);
+  expect(turn2.reportedDelta).toBe(0);
+  expect(turn2.nextReportedSpendUsd).toBe(0.10);
+
+  // Turn 3: spend_control.consumed rises to 25 cents -> reportedDelta is exactly $0.15
+  const turn3 = codexCharge(
+    receipt(25, 10_000, 10_000),
+    { accounted: turn2.accounted, tokenEstimate: turn2.tokenEstimate, reportedSpendUsd: turn2.nextReportedSpendUsd },
+    "openai:gpt-6.3-astra",
+  );
+  expect(turn3.reportedDelta).toBeCloseTo(0.15, 6);
+  expect((turn1.reportedDelta ?? 0) + (turn2.reportedDelta ?? 0) + (turn3.reportedDelta ?? 0)).toBeCloseTo(0.25, 6);
+});
+
+test("preparePreviewAssetsAndScenes and workspaceFiles normalize custom room MIME formats and backgroundAssetId for preview", async () => {
+  const mainPng = await sharp({ create: { width: 32, height: 18, channels: 3, background: { r: 220, g: 40, b: 40 } } }).png().toBuffer();
+  const sidePng = await sharp({ create: { width: 32, height: 18, channels: 3, background: { r: 40, g: 40, b: 220 } } }).png().toBuffer();
+  const sideAsset: CompetitionMediaAsset = {
+    id: "side_lounge",
+    role: "background",
+    path: "assets/rooms/side_lounge.png",
+    sha256: byteDigest(sidePng),
+    byteLength: sidePng.byteLength,
+    mimeType: "image/png",
+    width: 32,
+    height: 18,
+    audience: "all",
+    provenance: { kind: "generated", jobId: "op-side", requestDigest: canonicalDigest("side") },
+  };
+  const mainAsset: CompetitionMediaAsset = {
+    ...sideAsset,
+    id: "main_arena",
+    path: "assets/rooms/main_arena.png",
+    sha256: byteDigest(mainPng),
+    byteLength: mainPng.byteLength,
+    provenance: { kind: "generated", jobId: "op-main", requestDigest: canonicalDigest("main") },
+  };
+
+  // Put side_lounge before main_arena + use a .webp House room brief to test preference + PNG->WebP conversion + backgroundAssetId normalization
+  const webpBrief: AuthorBrief = { ...brief, backgroundId: "werewolf/rooms-v1/village-hall" };
+  const prepared = await preparePreviewAssetsAndScenes(
+    root,
+    webpBrief,
+    { label: "midgame_play", kind: "play", scenes: [{ kind: "play", title: "Move", action: "Take", backgroundAssetId: "main_arena" }] },
+    [{ asset: sideAsset, bytes: sidePng }, { asset: mainAsset, bytes: mainPng }],
+  );
+  expect(prepared.backgroundFileName).toBe("background.webp");
+  expect((await sharp(prepared.backgroundBytes).metadata()).format).toBe("webp");
+  // Verify pixel color comes from main_arena (red) rather than side_lounge (blue)
+  const { data } = await sharp(prepared.backgroundBytes).raw().toBuffer({ resolveWithObject: true });
+  expect(data[0]!).toBeGreaterThan(data[2]!);
+  // Verify previewSource accepts normalized scene payload without throwing
+  const preview = previewSource(
+    prepared.scenePayload,
+    { seatCount: webpBrief.seatCount, backgroundId: webpBrief.backgroundId, outcome: webpBrief.outcome },
+    "data:image/webp;base64," + prepared.backgroundBytes.toString("base64"),
+  );
+  expect(preview.moments[0]!.scene.backgroundAssetId).toBe("spatial_background");
+
+  // Verify workspaceFiles converts PNG backgroundOverride into real JPEG for influence/rooms-v1/lobby
+  const files = await workspaceFiles(root, brief, fixtureDesign, fixtureAudit, undefined, {
+    backgroundOverride: { bytes: mainPng, extension: "png" },
+    rooms: [{ id: "main_arena", label: "Main Arena", purpose: "main board" }],
+  });
+  const gameZip = unzipSync(Buffer.from(files[1]!.data, "base64"));
+  expect(gameZip["bin/puzzler/background.jpg"]).toBeDefined();
+  expect(gameZip["bin/puzzler/background.png"]).toBeUndefined();
+  expect((await sharp(Buffer.from(gameZip["bin/puzzler/background.jpg"]!)).metadata()).format).toBe("jpeg");
 });

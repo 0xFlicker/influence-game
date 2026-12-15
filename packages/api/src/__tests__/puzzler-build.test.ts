@@ -654,3 +654,19 @@ test("4-role OpenAI 6+ builder routes via Option B sessions.update, runs critics
   expect(regen.rooms[0]?.id).toBe("main_arena");
   expect(regen.rooms[0]?.provenance.kind).toBe("generated");
 }, 90_000);
+
+test("rendering phase enforces bounded MAX_RENDER_ATTEMPTS and stops on repeated empty submissions", async () => {
+  const { create, run, read, hosted } = await setup(
+    [fixtureDesign, fixtureAudit],
+    // Turn 1 (engine) submits a valid draft -> Gate 1 passes -> Rendering turns 1, 2, 3 submit no draft (undefined)
+    [typedDraft()],
+  );
+  const { id } = await create({ ...idea, requestId: "bounded-render", maxBuildAttempts: 1 });
+  expect((await run(id)).status).toBe("needs_revision");
+  const stopped = await read(id);
+  expect(stopped.stage).toBe("needs_revision");
+  expect(stopped.authoringPhase).toBe("rendering");
+  expect(stopped.diagnostic).toContain("No fresh outputs/draft.json");
+  // Exactly 1 engine turn + 3 bounded rendering attempts = 4 total hosted messages
+  expect(hosted.messages).toHaveLength(4);
+}, 60_000);

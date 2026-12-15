@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { strToU8, zipSync } from "fflate";
+import sharp from "sharp";
 import type { SceneRecipe, SceneSpeech, SceneResult } from "@influence/engine/competitions/scene";
 import { sdk } from "../../../competition-sandbox/sdk";
 import { buildTrustedPuzzlerRenderer } from "../../puzzler/renderer-build";
@@ -79,16 +80,19 @@ export async function workspaceFiles(root: string, input: AuthorBrief, design: C
   const kit = import.meta.path.endsWith(".js")
     ? await Bun.file(join(root, "author.zip")).bytes()
     : await buildCodexKit(root, (await buildTrustedPuzzlerRenderer(root)).bytes);
-  const { extension } = resolveCompetitionBackground(input.backgroundId);
+  const selection = resolveCompetitionBackground(input.backgroundId);
   const { bytes } = await readCompetitionBackground(root, input.backgroundId);
-  const plateBytes = extras.backgroundOverride?.bytes ?? bytes;
-  const plateExt = extras.backgroundOverride?.extension ?? extension;
+  // Align generated room bytes to the exact image format `./house preview` reads for `brief.backgroundId`.
+  const plateBytes = extras.backgroundOverride
+    ? (extras.backgroundOverride.extension === selection.extension
+      ? extras.backgroundOverride.bytes
+      : new Uint8Array(await sharp(extras.backgroundOverride.bytes).toFormat(selection.format).toBuffer()))
+    : bytes;
   const project = zipSync({
     ...buildWorkOrder(input, design, audit, base, extras.rooms),
     ...(extras.example && { "example.json": strToU8(JSON.stringify(extras.example, null, 2)) }),
     ...(extras.reference && editableDraftFiles(extras.reference, "reference/")),
-    ["bin/puzzler/background." + plateExt]: [plateBytes, { level: 0 }],
-    ...(plateExt !== extension ? { ["bin/puzzler/background." + extension]: [bytes, { level: 0 }] } : {}),
+    ["bin/puzzler/background." + selection.extension]: [plateBytes, { level: 0 }],
   });
   const inline = (name: string, contents: Uint8Array) => ({
     type: "inline" as const, path: "/workspace/" + name, data: Buffer.from(contents).toString("base64"),

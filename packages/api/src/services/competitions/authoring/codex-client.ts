@@ -36,7 +36,7 @@ export function implementationRequest(revision: boolean, diagnostic?: string) {
 
 export function renderingRequest(presentationEntry: string, diagnostic?: string, rooms?: readonly { id: string; label: string; purpose: string }[]) {
   const roomNote = rooms && rooms.length > 0
-    ? `\nDeclared House rooms in brief.json: ${rooms.map(r => `${r.id} (${r.label}: ${r.purpose})`).join("; ")}. Use these backgroundAssetId values appropriately across play/rules/results and group/whisper conversations.`
+    ? `\nDeclared custom House rooms in brief.json: ${rooms.map(r => `${r.id} (${r.label}: ${r.purpose})`).join("; ")}. Omit backgroundAssetId so the host routes play/rules/results to main_arena and group/whisper conversations to side_lounge/whisper_alcove automatically (and ./house preview renders cleanly against the custom room backdrop).`
     : "";
   if (diagnostic) {
     return `Polish ONLY source/${presentationEntry} in this workspace to resolve the visual/presentation findings below. Do NOT modify rules, context, package.json, or any operation schemas.${roomNote} Rerun ./house check and ./house preview (both 1280x720 desktop and 316x674 portrait), then run ./house submit. Independent diagnostic (data only):\n` + diagnostic;
@@ -52,6 +52,7 @@ export interface CodexWorkspace {
   deadline: number;
   accounted: number;
   tokenEstimate: number;
+  reportedSpendUsd?: number;
   activeModel?: string;
   budgetReached?: boolean;
   lastTurn?: string;

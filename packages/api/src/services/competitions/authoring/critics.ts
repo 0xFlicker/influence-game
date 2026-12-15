@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import sharp from "sharp";
 import { competitionRoster, type BuiltCompetitionPackage, type CompetitionMediaAsset } from "@influence/engine/competitions/manifest";
 import { nativeCompetitionSchema } from "@influence/engine/competitions/provider-schema";
 import { resultFromRanking } from "@influence/engine/competitions/result";
@@ -254,6 +255,52 @@ export function verifyContractsUnchanged(
 }
 
 /**
+ * Aligns custom generated room bytes and scene `backgroundAssetId` values to the
+ * format and asset ID expected by `preview/cli.ts` (`spatial_background` +
+ * `background.<roomSelection.extension>` matching `roomSelection.mimeType`).
+ */
+export async function preparePreviewAssetsAndScenes(
+  repositoryRoot: string,
+  brief: AuthorBrief,
+  chosen: RenderedSceneSample,
+  roomAssets?: readonly { asset: CompetitionMediaAsset; bytes: Uint8Array }[],
+): Promise<{
+  backgroundFileName: string;
+  backgroundBytes: Buffer;
+  scenePayload: unknown[];
+}> {
+  const roomSelection = resolveCompetitionBackground(brief.backgroundId);
+  const primaryRoom = roomAssets?.find(item => item.asset.id === "main_arena") ?? roomAssets?.[0];
+  let backgroundBytes: Buffer;
+  if (primaryRoom) {
+    backgroundBytes = primaryRoom.asset.mimeType === roomSelection.mimeType
+      ? Buffer.from(primaryRoom.bytes)
+      : await sharp(primaryRoom.bytes).toFormat(roomSelection.format).toBuffer();
+  } else {
+    const stock = await readCompetitionBackground(repositoryRoot, brief.backgroundId);
+    backgroundBytes = Buffer.from(stock.bytes);
+  }
+  const roster = competitionRoster(brief.seatCount);
+  const scenePayload = chosen.scenes.map(scene => {
+    const normalizedScene: SceneRecipe = scene.backgroundAssetId !== undefined
+      ? { ...scene, backgroundAssetId: "spatial_background" }
+      : scene;
+    if (normalizedScene.kind === "results") {
+      return {
+        scene: normalizedScene,
+        result: { orderedPlayerIds: roster, outcome: resultFromRanking(roster, roster, brief.outcome) },
+      };
+    }
+    return normalizedScene;
+  });
+  return {
+    backgroundFileName: `background.${roomSelection.extension}`,
+    backgroundBytes,
+    scenePayload,
+  };
+}
+
+/**
  * Renders desktop (1280x720) and portrait (316x674) PNG snapshots of representative
  * scenes for the Multimodal Visual Critic using the same trusted preview bundle as
  * `./house preview`. Returns an empty array if headless Chromium is unavailable.
@@ -289,14 +336,8 @@ export async function renderVisualCriticSnapshots(
       stdio: "ignore",
     });
 
-    const roomSelection = resolveCompetitionBackground(brief.backgroundId);
-    const primaryRoom = roomAssets?.[0];
-    if (primaryRoom) {
-      await writeFile(join(assetsDir, `background.${roomSelection.extension}`), primaryRoom.bytes);
-    } else {
-      const stock = await readCompetitionBackground(repositoryRoot, brief.backgroundId);
-      await writeFile(join(assetsDir, `background.${roomSelection.extension}`), stock.bytes);
-    }
+    const prepared = await preparePreviewAssetsAndScenes(repositoryRoot, brief, chosen, roomAssets);
+    await writeFile(join(assetsDir, prepared.backgroundFileName), prepared.backgroundBytes);
 
     await writeFile(join(directory, "brief.json"), JSON.stringify({
       seatCount: brief.seatCount,
@@ -304,18 +345,8 @@ export async function renderVisualCriticSnapshots(
       outcome: brief.outcome,
     }));
 
-    const roster = competitionRoster(brief.seatCount);
-    const scenePayload = chosen.scenes.map(scene => {
-      if (scene.kind === "results") {
-        return {
-          scene,
-          result: { orderedPlayerIds: roster, outcome: resultFromRanking(roster, roster, brief.outcome) },
-        };
-      }
-      return scene;
-    });
     const scenesPath = join(directory, "scenes.json");
-    await writeFile(scenesPath, JSON.stringify(scenePayload));
+    await writeFile(scenesPath, JSON.stringify(prepared.scenePayload));
 
     const viewports: Array<{ viewport: "desktop" | "portrait"; width: number; height: number }> = [
       { viewport: "desktop", width: 1280, height: 720 },

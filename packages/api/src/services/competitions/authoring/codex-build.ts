@@ -15,6 +15,7 @@ import { workspaceFiles, type WorkspaceRoomInfo } from "./codex-workspace";
 import { recordPhaseCost, type BuildCostPhase, type BuildPhaseCostEntry } from "./cost-ledger";
 import type { CompetitionDesign, CompetitionDesignAudit } from "./types";
 
+export const MAX_RENDER_ATTEMPTS = 3; // 1 initial rendering pass + up to 2 visual polish passes
 const sessionMs = 30 * 60_000;
 const reconciliationMs = 60_000;
 const timeoutMessage = "Codex reached the 30-minute workspace limit. Review the brief before retrying.";
@@ -23,7 +24,11 @@ type Receipt = Awaited<ReturnType<typeof runImplementation>>["receipt"];
 
 // Session spend is cumulative, rounded down to cents and sometimes unavailable.
 // Use turn usage for a timely estimate. Never sum two views of the same spend.
-export function codexCharge(receipt: Receipt, prior: { accounted: number; tokenEstimate: number }, modelCatalogId = authorModel) {
+export function codexCharge(
+  receipt: Receipt,
+  prior: { accounted: number; tokenEstimate: number; reportedSpendUsd?: number },
+  modelCatalogId = authorModel,
+) {
   const usage = receipt.turn?.usage;
   const card = modelRateCard(modelCatalogId);
   const estimate = usage && card && estimateRouteCost({
@@ -34,6 +39,9 @@ export function codexCharge(receipt: Receipt, prior: { accounted: number; tokenE
   }, card);
   const cents = receipt.spend.consumed;
   const reportedUsd = cents != null ? cents / 100 : null;
+  const priorReported = prior.reportedSpendUsd ?? 0;
+  const reportedDelta = reportedUsd !== null ? Math.max(0, reportedUsd - priorReported) : null;
+  const nextReportedSpendUsd = reportedUsd !== null ? Math.max(priorReported, reportedUsd) : prior.reportedSpendUsd;
   const tokenEstimate = prior.tokenEstimate + (estimate ?? 0);
   const accounted = Math.max(prior.accounted, tokenEstimate, reportedUsd ?? 0);
   return {
@@ -42,6 +50,8 @@ export function codexCharge(receipt: Receipt, prior: { accounted: number; tokenE
     delta: accounted - prior.accounted,
     turnEstimate: estimate ?? 0,
     reportedUsd,
+    reportedDelta,
+    nextReportedSpendUsd,
     unpriced: estimate == null,
     promptTokens: usage?.input_tokens ?? 0,
     cachedTokens: usage?.input_tokens_details.cached_tokens ?? 0,
@@ -79,7 +89,6 @@ export function implementInSandbox(db: DrizzleDB, session: BuildSession, state: 
     ? (progress.models?.rendering ?? progress.model)
     : (progress.models?.engine ?? progress.model);
   const costPhase: BuildCostPhase = isRendering ? "rendering" : "engine";
-  const maxAttempts = isRendering ? (progress.calls.implement + 2) : input.maxBuildAttempts;
   return runCodexSubmission(db, session, {
     ...state,
     task: "game",
@@ -88,7 +97,7 @@ export function implementInSandbox(db: DrizzleDB, session: BuildSession, state: 
     costLedger: progress.costBreakdown,
     input: {
       maxBuildCostUsd: input.maxBuildCostUsd,
-      maxBuildAttempts: isRendering ? Math.max(maxAttempts, (progress.criticCalls?.render ?? 0) + 1) : input.maxBuildAttempts,
+      maxBuildAttempts: isRendering ? MAX_RENDER_ATTEMPTS : input.maxBuildAttempts,
     },
     useRenderCounter: isRendering,
     files: async () => {
@@ -225,6 +234,7 @@ export async function runCodexSubmission(db: DrizzleDB, session: CodexSession, s
   if (receipt.status === "budget_reached") workspace.budgetReached = true;
   workspace.accounted = charge.accounted;
   workspace.tokenEstimate = charge.tokenEstimate;
+  if (charge.nextReportedSpendUsd !== undefined) workspace.reportedSpendUsd = charge.nextReportedSpendUsd;
   progress.estimatedCostUsd += charge.delta;
   if (charge.unpriced) progress.unpricedAttempts++;
   if (state.costLedger) {
@@ -237,7 +247,7 @@ export async function runCodexSubmission(db: DrizzleDB, session: CodexSession, s
       completionTokens: charge.completionTokens,
       reasoningTokens: charge.reasoningTokens,
       estimatedCostUsd: charge.turnEstimate,
-      reportedSpendUsd: charge.reportedUsd !== null ? charge.delta : null,
+      reportedSpendUsd: charge.reportedDelta,
       unpricedCalls: charge.unpriced ? 1 : 0,
     });
   }

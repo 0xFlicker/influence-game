@@ -20,7 +20,7 @@ import { auditTask, decodeReview, decodeDesign, designTask, packAuthorDraft } fr
 import { buildSession, type BuildSession } from "./build-session";
 import { activeBuild, builds, checkpointBuild, claimable, lease, loadBuild, owned, revisionChanges, type BuildRow } from "./build-store";
 import { closeWorkspace } from "./codex-client";
-import { implementInSandbox } from "./codex-build";
+import { implementInSandbox, MAX_RENDER_ATTEMPTS } from "./codex-build";
 import { recordPhaseCost } from "./cost-ledger";
 import {
   decodeEngineCriticReview, decodeVisualCriticReview, engineCriticTask, renderVisualCriticSnapshots,
@@ -32,7 +32,6 @@ import { generateBuildRoomBackgrounds } from "./room-generator";
 
 const MAX_ENGINE_CRITIC_PASSES = 2;
 const MAX_VISUAL_CRITIC_PASSES = 2;
-const MAX_RENDER_ATTEMPTS = 3; // 1 initial rendering pass + up to 2 polish passes
 const bundled = import.meta.path.endsWith(".js");
 
 class PresentationGateError extends Error {
