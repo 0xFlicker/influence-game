@@ -173,7 +173,7 @@
 
 #### 4.4 Retire Legacy Puzzler Renderer & Clean Up Single Staging Game
 - **Files to retire/remove:** `PuzzlerReplay` branch in `packages/web/src/remotion/house-replay/index.tsx`, standalone `packages/web/src/lib/replay-export/puzzler.ts`, `packages/web/src/scripts/export-puzzler.ts`, `packages/api/src/services/puzzler/renderer-build.ts`, `packages/web/src/components/games/puzzler/trusted-scene-renderer-entry.ts`, and `packages/web/src/components/games/puzzler/load-renderer.ts` (update `packages/api/src/scripts/check-puzzler-runtime.ts` and `codex-workspace.ts` preview accordingly).
-- **Staging cleanup:** Provide an idempotent operator cleanup script/step to delete the single legacy Puzzler match + orphaned version artifacts on `influence-staging` before deploying the unified schema/renderer, ensuring zero broken historical rows remain.
+- **Staging cleanup:** Retire pre-unification Puzzler matches, competitions, builds, and Puzzler-scoped runtime/audio/render rows automatically on deploy via the idempotent, policy-pinned Drizzle SQL migration `packages/api/drizzle/0213_retire_legacy_puzzler_pre_unification.sql` (strictly scoped to `game_kind = 'puzzler'` so Influence and Werewolf rows remain untouched).
 
 ---
 

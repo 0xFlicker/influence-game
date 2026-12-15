@@ -79,6 +79,10 @@ const RELEASE_SAFE_BIGINT_WIDENING = new RegExp(
 // Pin the entire file so widening the cleanup requires a fresh policy review.
 const REVIEWED_CLAIM_CLEANUP_MIGRATIONS = new Map([
   ["0127_close_unscreened_superseded_reviews.sql", "f0c5773f1e0322f7bf5778e739e4a9d9454233adf9ee80b2701c6ba28e42f666"],
+  // Retires pre-unification Puzzler staging matches/competitions (`game_kind = 'puzzler'` only)
+  // prior to the unified House presentation, audio/music, thinking, and multi-model builder rollout.
+  // Never touches Influence or Werewolf rows. Pin the exact SQL so any widening fails policy review.
+  ["0213_retire_legacy_puzzler_pre_unification.sql", "884bf058872de14447aed5fbee9e2e4deaafd1eae9ed7bfcce9efa7e050f8a4e"],
 ]);
 
 // Pin each reviewed removal's entire SQL file so any edit or additional
