@@ -17,6 +17,7 @@ export async function buildTrustedPuzzlerRenderer(repositoryRoot: string, bundle
     builder.onResolve({ filter: /^@\// }, args => ({ path: resolve(webRoot, "src", `${args.path.slice(2)}.ts`) }));
     builder.onResolve({ filter: /^@influence\/engine\/audio-delivery$/ }, () => ({ path: resolve(repositoryRoot, "packages/engine/src/audio-delivery.ts") }));
     builder.onResolve({ filter: /^@influence\/engine\/visual-speech$/ }, () => ({ path: resolve(repositoryRoot, "packages/engine/src/visual-speech.ts") }));
+    builder.onResolve({ filter: /^@influence\/engine\/competitions\/scene-svg-limits$/ }, () => ({ path: resolve(repositoryRoot, "packages/engine/src/competitions/scene-svg-limits.ts") }));
   } }] });
   if (!build.success || build.outputs.length !== 1) throw new Error(`Trusted Puzzler renderer build failed: ${build.logs.map(log => log.message).join("; ")}`);
   const bytes = new Uint8Array(await build.outputs[0]!.arrayBuffer());

@@ -1,4 +1,5 @@
 import type { SceneMoment, SceneRecipe } from "@influence/engine/competitions/scene";
+import { puzzlerNarratorText } from "@influence/engine/puzzler/narrator-text";
 import { visualSpeechReadingMs } from "@influence/engine/visual-speech";
 import type { PuzzlerAudience, PuzzlerSource } from "../../../lib/puzzler-api";
 import type { CachedAsset } from "../../../lib/replay-export/assets";
@@ -31,7 +32,7 @@ export interface PuzzlerAudioManifest {
 }
 
 export interface PuzzlerCuesOptions {
-  /** Optional subset of moment IDs (may include `${moment.id}:thinking` for isolated thought cuts). */
+  /** Optional subset of moment IDs (supports bare `moment.id`, `${moment.id}:thinking`, and `${moment.id}:narrator`). */
   selectedIds?: readonly string[];
   /** Enable pre-speech / pre-action ThinkingFocus beats (automatically ignored for `public` audience). */
   thinking?: boolean;
@@ -62,7 +63,7 @@ export interface PuzzlerManifestOptions extends PuzzlerCuesOptions {
 export const PUZZLER_MUSIC_DURATIONS_MS: Readonly<Record<keyof typeof PUZZLER_MUSIC, number>> = {
   rules: 149_880,
   conversation: 149_040,
-  play: 149_760,
+  play: 149_800,
   results: 94_520,
 };
 
@@ -195,6 +196,7 @@ function buildMomentCue(
   source: PuzzlerSource,
   moment: SceneMoment,
   options: {
+    timingKey?: string;
     allowThinking: boolean;
     boardMode: PuzzlerBoardMode;
     backgroundUrl: string;
@@ -203,12 +205,14 @@ function buildMomentCue(
   },
 ): ExportCue {
   const { allowThinking, boardMode, backgroundUrl, audioManifest, speechEstablished } = options;
+  const timingKey = options.timingKey ?? moment.id;
   const thoughtText = validThinkingText(moment, allowThinking);
   const thinkingClip = thoughtText
     ? resolveClip(audioManifest, puzzlerThinkingClipKey(moment.id))
     : undefined;
   const music = puzzlerMusic(source.gameId, moment);
   const label = sceneMomentLabel(moment, source);
+  const seatNames = new Map(source.seats.map((seat) => [seat.id, seat.name]));
   const pictureMoment = allowThinking ? moment : stripMomentThinking(moment);
   const basePicture = {
     kind: "puzzler" as const,
@@ -238,7 +242,7 @@ function buildMomentCue(
       momentId: moment.id,
       previousRoomSpeakerId: moment.speech.previousSpeakerId,
       timing: {
-        key: moment.id,
+        key: timingKey,
         baseDurationMs,
         kind: "speech",
         speech: { showAtMs, readAtMs, hideAtMs, hiddenAtMs },
@@ -263,6 +267,7 @@ function buildMomentCue(
 
   if (moment.scene.kind === "play") {
     const summaryText = moment.scene.text?.trim() ?? "";
+    const narratorText = puzzlerNarratorText(moment, seatNames);
     const narratorClip = resolveClip(
       audioManifest,
       puzzlerNarratorClipKey(moment.id),
@@ -278,7 +283,7 @@ function buildMomentCue(
     return {
       momentId: moment.id,
       timing: {
-        key: moment.id,
+        key: timingKey,
         baseDurationMs: readingMs,
         minimumDurationMs: PUZZLER_MIN_PLAY_MS,
         kind: "scene",
@@ -291,12 +296,12 @@ function buildMomentCue(
       label,
       source: cueSource,
       speech:
-        hasNarratorAudio && summaryText
+        hasNarratorAudio && narratorText
           ? {
               messageId: puzzlerNarratorClipKey(moment.id),
               speakerId: null,
               speaker: "The House",
-              text: summaryText,
+              text: narratorText,
             }
           : null,
       music,
@@ -306,6 +311,7 @@ function buildMomentCue(
 
   if (moment.scene.kind === "rules") {
     const rulesText = moment.scene.rules.join(" ");
+    const narratorText = puzzlerNarratorText(moment, seatNames) ?? rulesText;
     const narratorClip = resolveClip(
       audioManifest,
       puzzlerNarratorClipKey(moment.id),
@@ -317,7 +323,7 @@ function buildMomentCue(
     return {
       momentId: moment.id,
       timing: {
-        key: moment.id,
+        key: timingKey,
         baseDurationMs: readingMs,
         minimumDurationMs: PUZZLER_MIN_RULES_MS,
         kind: "scene",
@@ -335,7 +341,7 @@ function buildMomentCue(
             messageId: puzzlerNarratorClipKey(moment.id),
             speakerId: null,
             speaker: "The House",
-            text: rulesText,
+            text: narratorText,
           }
         : null,
       music,
@@ -344,7 +350,7 @@ function buildMomentCue(
   }
 
   // results
-  const announcement = resultsNarrationText(moment, source);
+  const announcement = puzzlerNarratorText(moment, seatNames) ?? resultsNarrationText(moment, source);
   const narratorClip = resolveClip(
     audioManifest,
     puzzlerNarratorClipKey(moment.id),
@@ -359,7 +365,7 @@ function buildMomentCue(
   return {
     momentId: moment.id,
     timing: {
-      key: moment.id,
+      key: timingKey,
       baseDurationMs: readingMs,
       minimumDurationMs: minResultsMs,
       readingHold: true,
@@ -388,7 +394,8 @@ function buildMomentCue(
 
 /**
  * Compile a materialized `PuzzlerSource` into unified HouseReplay `ExportCue[]`.
- * Supports full sequences, moment-subset cuts, and isolated `${moment.id}:thinking` thought-only cuts.
+ * Supports full sequences, moment-subset cuts, Studio `${moment.id}:narrator` cuts,
+ * and isolated `${moment.id}:thinking` thought-only cuts.
  */
 export function buildPuzzlerExportCues(
   source: PuzzlerSource,
@@ -401,6 +408,7 @@ export function buildPuzzlerExportCues(
 
   if (options.selectedIds) {
     const seen = new Set<string>();
+    const seenScenes = new Set<string>();
     const cues: ExportCue[] = [];
     for (const rawId of options.selectedIds) {
       if (seen.has(rawId)) {
@@ -430,12 +438,22 @@ export function buildPuzzlerExportCues(
         continue;
       }
 
-      const moment = momentsById.get(rawId);
+      const isNarratorId = rawId.endsWith(":narrator");
+      const baseId = isNarratorId ? rawId.slice(0, -":narrator".length) : rawId;
+      const moment = momentsById.get(baseId);
       if (!moment) throw new Error(`Selected cut references unknown moment: ${rawId}`);
+      if (isNarratorId && moment.scene.kind === "conversation") {
+        throw new Error(`Selected narrator moment is not a narrated scene: ${rawId}`);
+      }
+      if (seenScenes.has(moment.id)) {
+        throw new Error(`Selected cut contains duplicate moment id: ${rawId}`);
+      }
+      seenScenes.add(moment.id);
       const precededByOwnThought =
         cues.at(-1)?.timing.key === puzzlerThinkingClipKey(moment.id);
       cues.push(
         buildMomentCue(source, moment, {
+          timingKey: rawId,
           allowThinking: allowThinking && !precededByOwnThought,
           boardMode,
           backgroundUrl: resolvePuzzlerBackgroundUrl(source, moment.scene, fallbackBg),

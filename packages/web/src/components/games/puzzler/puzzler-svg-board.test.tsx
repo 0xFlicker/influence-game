@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { cleanup, render } from "@testing-library/react";
+import { act, cleanup, render } from "@testing-library/react";
 import { Window } from "happy-dom";
 import type { SceneSvgBlock } from "@influence/engine/competitions/scene";
 import type { PuzzlerCastMember, PuzzlerSource } from "../../../lib/puzzler-api";
@@ -20,19 +20,39 @@ const seats: PuzzlerCastMember[] = [
   { id: "p3", name: "Cinder", avatarUrl: null, fullBodyReferenceUrl: null },
 ];
 
+const globals = [
+  "window",
+  "document",
+  "navigator",
+  "Element",
+  "HTMLElement",
+  "SVGElement",
+  "Node",
+  "Event",
+] as const;
+let saved = new Map<(typeof globals)[number], PropertyDescriptor | undefined>();
 let dom: Window | null = null;
 
 beforeEach(() => {
+  saved = new Map(globals.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   dom = new Window({ url: "http://localhost:3000" });
-  for (const key of ["window", "document", "navigator", "Element", "HTMLElement", "SVGElement", "Node", "Event"] as const) {
+  for (const key of globals) {
     Object.defineProperty(globalThis, key, { configurable: true, value: dom[key] });
   }
 });
 
-afterEach(() => {
-  cleanup();
+afterEach(async () => {
+  await act(async () => {
+    cleanup();
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
   dom?.close();
   dom = null;
+  for (const key of globals) {
+    const descriptor = saved.get(key);
+    if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+    else Reflect.deleteProperty(globalThis, key);
+  }
 });
 
 describe("PuzzlerSvgBoard", () => {

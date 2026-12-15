@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { cleanup, fireEvent, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { Window } from "happy-dom";
 import type { SceneMoment } from "@influence/engine/competitions/scene";
 import type { PuzzlerCastMember, PuzzlerSource } from "../lib/puzzler-api";
@@ -116,13 +116,33 @@ function assertNoScrollableContainers(root: HTMLElement) {
   }
 }
 
+const globals = [
+  "window",
+  "document",
+  "navigator",
+  "Element",
+  "HTMLElement",
+  "SVGElement",
+  "Node",
+  "Event",
+  "ResizeObserver",
+  "getComputedStyle",
+] as const;
+let saved = new Map<(typeof globals)[number], PropertyDescriptor | undefined>();
 let dom: Window | null = null;
 
 beforeEach(() => {
+  saved = new Map(globals.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   dom = new Window({ url: "http://localhost:3000" });
-  for (const key of ["window", "document", "navigator", "Element", "HTMLElement", "SVGElement", "Node", "Event", "ResizeObserver", "getComputedStyle"] as const) {
-    if (key in dom) {
-      Object.defineProperty(globalThis, key, { configurable: true, value: dom[key] });
+  const bindings: Partial<Record<(typeof globals)[number], unknown>> = {
+    getComputedStyle: dom.getComputedStyle.bind(dom),
+  };
+  for (const key of globals) {
+    if (key in bindings || key in dom) {
+      Object.defineProperty(globalThis, key, {
+        configurable: true,
+        value: key in bindings ? bindings[key] : dom[key],
+      });
     }
   }
   Object.defineProperty(dom.document, "fonts", {
@@ -141,10 +161,18 @@ beforeEach(() => {
   }
 });
 
-afterEach(() => {
-  cleanup();
+afterEach(async () => {
+  await act(async () => {
+    cleanup();
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
   dom?.close();
   dom = null;
+  for (const key of globals) {
+    const descriptor = saved.get(key);
+    if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+    else Reflect.deleteProperty(globalThis, key);
+  }
 });
 
 describe("PuzzlerStage composed full-body rooms, ThinkingFocus, and responsive collapsible board", () => {

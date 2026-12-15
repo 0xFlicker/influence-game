@@ -1,5 +1,15 @@
 import { competitionResultSchema, type CompetitionResult } from "./result";
 import { idSchema, objectSchema, validateValue } from "./schemas";
+import {
+  SCENE_SVG_MAX_COORD,
+  SCENE_SVG_MAX_DEPTH,
+  SCENE_SVG_MAX_ELEMENTS,
+  SCENE_SVG_MAX_PATH_LENGTH,
+  SCENE_SVG_MAX_POINTS,
+  SCENE_SVG_MAX_TEXT_LENGTH,
+  SCENE_SVG_MAX_VIEWBOX,
+  SCENE_SVG_MIN_COORD,
+} from "./scene-svg-limits";
 
 export interface SceneCell { column: number; row: number }
 export interface SceneGridMark extends SceneCell {
@@ -66,14 +76,16 @@ export interface SceneSvgBlock {
   elements: SceneSvgElement[];
 }
 
-export const SCENE_SVG_MAX_VIEWBOX = 4096;
-export const SCENE_SVG_MIN_COORD = -4096;
-export const SCENE_SVG_MAX_COORD = 8192;
-export const SCENE_SVG_MAX_ELEMENTS = 512;
-export const SCENE_SVG_MAX_DEPTH = 4;
-export const SCENE_SVG_MAX_POINTS = 256;
-export const SCENE_SVG_MAX_PATH_LENGTH = 2048;
-export const SCENE_SVG_MAX_TEXT_LENGTH = 200;
+export {
+  SCENE_SVG_MAX_VIEWBOX,
+  SCENE_SVG_MIN_COORD,
+  SCENE_SVG_MAX_COORD,
+  SCENE_SVG_MAX_ELEMENTS,
+  SCENE_SVG_MAX_DEPTH,
+  SCENE_SVG_MAX_POINTS,
+  SCENE_SVG_MAX_PATH_LENGTH,
+  SCENE_SVG_MAX_TEXT_LENGTH,
+} from "./scene-svg-limits";
 
 export type SceneBlock =
   | { kind: "text"; text: string }

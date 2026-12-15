@@ -8,6 +8,7 @@ import { sampleTiming } from "../../../lib/replay-export/timing";
 import {
   buildPuzzlerExportCues,
   buildPuzzlerReplayManifest,
+  PUZZLER_MUSIC_DURATIONS_MS,
   puzzlerNarratorClipKey,
   puzzlerSpeechClipKey,
   puzzlerThinkingClipKey,
@@ -348,5 +349,77 @@ describe("puzzler-cues and HouseReplay manifest compilation", () => {
       const cues = buildPuzzlerExportCues(source, { boardMode });
       expect(cues.every((c) => c.picture.kind === "puzzler" && c.picture.boardMode === boardMode)).toBe(true);
     }
+  });
+
+  test("supports Studio :narrator momentIds alongside bare speech and :thinking IDs", () => {
+    const source = makeSource();
+    const compiled = buildPuzzlerReplayManifest(source, {
+      width: 1280,
+      height: 720,
+      thinking: false,
+      music: true,
+      selectedIds: [
+        "m-rules:narrator",
+        "m-conv:thinking",
+        "m-conv",
+        "m-play:thinking",
+        "m-play:narrator",
+        "m-results:narrator",
+      ],
+      audioManifest: {
+        clips: {
+          "m-rules:narrator": { assetId: "assets/rules-narr.mp3", durationMs: 2200 },
+          "m-conv:thinking": { assetId: "assets/conv-think.mp3", durationMs: 1800 },
+          "m-conv": { assetId: "assets/conv.mp3", durationMs: 2400 },
+          "m-play:thinking": { assetId: "assets/play-think.mp3", durationMs: 1900 },
+          "m-play:narrator": { assetId: "assets/play-narr.mp3", durationMs: 2600 },
+          "m-results:narrator": { assetId: "assets/results-narr.mp3", durationMs: 3100 },
+        },
+      },
+      musicAssetPaths: {
+        rules: "assets/rules-music.mp3",
+        conversation: "assets/conv-music.mp3",
+        play: "assets/play-music.mp3",
+        results: "assets/results-music.mp3",
+      },
+    });
+
+    expect(compiled.cues.map((c) => c.timing.key)).toEqual([
+      "m-rules:narrator",
+      "m-conv:thinking",
+      "m-conv",
+      "m-play:thinking",
+      "m-play:narrator",
+      "m-results:narrator",
+    ]);
+    expect(compiled.cues.map((c) => c.momentId)).toEqual([
+      "m-rules",
+      "m-conv",
+      "m-conv",
+      "m-play",
+      "m-play",
+      "m-results",
+    ]);
+    // Play narrator preceded by its own thought cue does not duplicate inline thinking.
+    expect(compiled.cues[4]!.timing.thinking).toBeNull();
+    expect(compiled.cues[4]!.timing.recording?.assetId).toBe("assets/play-narr.mp3");
+    expect(compiled.cues[0]!.timing.recording?.assetId).toBe("assets/rules-narr.mp3");
+    expect(compiled.cues[5]!.timing.recording?.assetId).toBe("assets/results-narr.mp3");
+    expect(() => validateManifest(compiled.manifest)).not.toThrow();
+
+    // Conversation moments do not have :narrator IDs; duplicate or unknown narrator IDs fail closed.
+    expect(() => buildPuzzlerExportCues(source, { selectedIds: ["m-conv:narrator"] })).toThrow(
+      "not a narrated scene",
+    );
+    expect(() => buildPuzzlerExportCues(source, { selectedIds: ["m-play", "m-play:narrator"] })).toThrow(
+      "duplicate moment id",
+    );
+    expect(() => buildPuzzlerExportCues(source, { selectedIds: ["missing:narrator"] })).toThrow(
+      "unknown moment",
+    );
+  });
+
+  test("PUZZLER_MUSIC_DURATIONS_MS.play matches strategy-play-v2.mp3 (149.8s)", () => {
+    expect(PUZZLER_MUSIC_DURATIONS_MS.play).toBe(149_800);
   });
 });

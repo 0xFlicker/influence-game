@@ -1,4 +1,10 @@
 import type { CSSProperties, ReactNode } from "react";
+import type {
+  ScenePlayerLabel,
+  SceneSvgBlock,
+  SceneSvgElement,
+  SceneSvgPoint,
+} from "@influence/engine/competitions/scene";
 import {
   SCENE_SVG_MAX_COORD,
   SCENE_SVG_MAX_DEPTH,
@@ -8,11 +14,7 @@ import {
   SCENE_SVG_MAX_TEXT_LENGTH,
   SCENE_SVG_MAX_VIEWBOX,
   SCENE_SVG_MIN_COORD,
-  type ScenePlayerLabel,
-  type SceneSvgBlock,
-  type SceneSvgElement,
-  type SceneSvgPoint,
-} from "@influence/engine/competitions/scene";
+} from "@influence/engine/competitions/scene-svg-limits";
 import type { PuzzlerCastMember } from "../../../lib/puzzler-api";
 
 export const PUZZLER_SEAT_COLORS = [
