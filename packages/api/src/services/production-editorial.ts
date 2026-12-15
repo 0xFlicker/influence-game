@@ -4,7 +4,8 @@ import {productionReviewPath} from "@influence/engine/production-moments/review"
 import {stableProductionJson} from "@influence/engine/production-moments/export";
 import type {DrizzleDB} from "../db/index.js";
 import {getPermissionsForUser} from "../db/rbac.js";
-import {completeProductionSource,type EditorialSource} from "./production-editorial-source.js";
+import {completeProductionSource,productionGame,productionOptions,type EditorialSource} from "./production-editorial-source.js";
+import {loadPuzzlerSceneSourceForProduction} from "./puzzler/production-source.js";
 import {productionMomentContent} from "./production-moment-content.js";
 import {AnnotationConflict,readMomentAnnotations,replaceMomentAnnotation,type MomentAnnotation} from "./production-annotations.js";
 import {readAudioPublication} from "./audio-publication.js";
@@ -51,6 +52,17 @@ export async function productionEditorial(db:DrizzleDB,userId:string,name:Editor
     const isProducer = roles.some(role=>role==="producer" || role==="sysop");
     const hasCompetitionAccess = permissions.includes("manage_competitions");
     if(!isProducer && !hasCompetitionAccess) return fail("unavailable","Current Producer or Sysop role required");
+    // Pre-materialize completed unpinned Puzzler sources (e.g. `public` audience)
+    // outside the read-only transaction so freshly completed matches do not fail.
+    if (name === "read_production_moments" && args.snapshot === undefined) {
+      const targetGame = await productionGame(db, String(args.gameIdOrSlug));
+      if (targetGame.gameKind === "puzzler" && targetGame.status === "completed") {
+        const access = productionOptions(args);
+        if ((access.audience === "public" && !access.thinking) || access.audience === "omniscient") {
+          await loadPuzzlerSceneSourceForProduction(db, targetGame.id, access.audience, true);
+        }
+      }
+    }
     let authorized:ProductionCatalog|undefined;
     try {
       return await db.transaction(async tx=>{

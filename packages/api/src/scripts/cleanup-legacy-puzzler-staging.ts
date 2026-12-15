@@ -306,6 +306,31 @@ export async function cleanupLegacyPuzzlerStaging(
       await tx.delete(schema.renderJobs).where(inArray(schema.renderJobs.gameId, gameIds));
       await tx.delete(schema.gameRunOwners).where(inArray(schema.gameRunOwners.gameId, gameIds));
 
+      // Break circular FKs on game_audio_clips.active_version_id and game_audio_tracks.predecessor_id
+      // before deleting audio tracks / cascading games.
+      const audioTrackIds = (
+        await tx
+          .select({ id: schema.gameAudioTracks.id })
+          .from(schema.gameAudioTracks)
+          .where(inArray(schema.gameAudioTracks.gameId, gameIds))
+      ).map((row) => row.id);
+      if (audioTrackIds.length > 0) {
+        await tx
+          .update(schema.gameAudioClips)
+          .set({ activeVersionId: null })
+          .where(inArray(schema.gameAudioClips.trackId, audioTrackIds));
+        await tx
+          .update(schema.gameAudioTracks)
+          .set({ predecessorId: null })
+          .where(inArray(schema.gameAudioTracks.id, audioTrackIds));
+        await tx
+          .delete(schema.gameAudioTracks)
+          .where(inArray(schema.gameAudioTracks.id, audioTrackIds));
+      }
+      await tx
+        .delete(schema.productionMomentAnnotations)
+        .where(inArray(schema.productionMomentAnnotations.gameId, gameIds));
+
       // Guarded strictly to gameKind = 'puzzler' so Influence/Werewolf are untouched.
       await tx
         .delete(schema.games)

@@ -525,21 +525,23 @@ export async function readPuzzlerProductionSource(
     throw new PuzzlerProductionSourceError("Invalid Puzzler production source window", 400);
   }
   validateOptions(options);
-  // Pre-materialize outside the read-only transaction if needed.
-  const [game] = await db
-    .select({ id: schema.games.id })
-    .from(schema.games)
-    .where(and(eq(schema.games.gameKind, "puzzler"), eq(schema.games.id, id)));
-  const resolvedId =
-    game?.id ??
-    (
-      await db
-        .select({ id: schema.games.id })
-        .from(schema.games)
-        .where(and(eq(schema.games.gameKind, "puzzler"), eq(schema.games.slug, id)))
-    )[0]?.id;
-  if (resolvedId) {
-    await loadPuzzlerSceneSourceForProduction(db, resolvedId, options.audience, true);
+  // Pre-materialize outside the read-only transaction only for completed, unpinned reads.
+  if (options.snapshot === undefined) {
+    const [game] = await db
+      .select({ id: schema.games.id, status: schema.games.status })
+      .from(schema.games)
+      .where(and(eq(schema.games.gameKind, "puzzler"), eq(schema.games.id, id)));
+    const resolved =
+      game ??
+      (
+        await db
+          .select({ id: schema.games.id, status: schema.games.status })
+          .from(schema.games)
+          .where(and(eq(schema.games.gameKind, "puzzler"), eq(schema.games.slug, id)))
+      )[0];
+    if (resolved?.status === "completed") {
+      await loadPuzzlerSceneSourceForProduction(db, resolved.id, options.audience, true);
+    }
   }
 
   return db.transaction(

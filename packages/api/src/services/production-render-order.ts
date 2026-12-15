@@ -9,8 +9,7 @@ import {readJson,loadPayloads} from "./payload-storage.js";
 import {validateProductionSelection} from "./production-export-selection.js";
 import {readAudioPublication,readPublishedAudioBytes} from "./audio-publication.js";
 import {decodeWerewolfProductionSnapshot,readWerewolfProductionMedia,readWerewolfProductionCharacter} from "./werewolf-production-source.js";
-import {decodePuzzlerProductionSnapshot,readPuzzlerProductionMedia} from "./puzzler/production-source.js";
-import {readPuzzlerMedia} from "./puzzler/presentation-assets.js";
+import {decodePuzzlerProductionSnapshot,readPuzzlerProductionMedia,PuzzlerProductionSourceError} from "./puzzler/production-source.js";
 import {createRenderJob,ordinaryRenderFilter,queueRenderJob,renderJobView,RenderJobError} from "./render-jobs.js";
 
 export const renderOrderHash=(value:unknown)=>createHash("sha256").update(stableProductionJson(value)).digest("hex");
@@ -86,12 +85,23 @@ export async function readProductionRenderMedia(db:DrizzleDB,descriptor:Producti
     if(!asset)throw new RenderJobError("Frozen media is unavailable",404);
     return {bytes:new Uint8Array(asset.bytes),contentType:binaryImageContentType(asset.bytes)};
   }
+  const readPinnedPuzzlerMedia = async (assetId: string) => {
+    try {
+      return await readPuzzlerProductionMedia(db, descriptor.gameId, assetId, {
+        snapshot: decodePuzzlerProductionSnapshot(descriptor.sourceSnapshot),
+      });
+    } catch (error) {
+      if (error instanceof PuzzlerProductionSourceError) {
+        throw new RenderJobError(error.message, error.status === 403 ? 404 : error.status);
+      }
+      throw error;
+    }
+  };
   if(descriptor.gameKind==="puzzler") {
     const puzzlerAssetPrefix=`/api/puzzler/${encodeURIComponent(descriptor.gameId)}/assets/`;
     if(url.pathname.startsWith(puzzlerAssetPrefix)) {
       const assetId=decodeURIComponent(url.pathname.slice(puzzlerAssetPrefix.length));
-      const media=await readPuzzlerMedia(db,descriptor.gameId,assetId);
-      return {bytes:new Uint8Array(media.bytes),contentType:media.mimeType};
+      return readPinnedPuzzlerMedia(assetId);
     }
   }
   const root=`/api/admin/production/games/${encodeURIComponent(descriptor.gameId)}`;
@@ -102,7 +112,7 @@ export async function readProductionRenderMedia(db:DrizzleDB,descriptor:Producti
       .where(and(eq(schema.visualArtifacts.gameId,descriptor.gameId),eq(schema.visualArtifacts.id,id))));
     if(row)return {bytes:new Uint8Array(row.image),contentType:"image/png"};
   } else if(relative.startsWith("/source/media/")) {
-    if(descriptor.gameKind==="puzzler")return readPuzzlerProductionMedia(db,descriptor.gameId,id,{snapshot:decodePuzzlerProductionSnapshot(descriptor.sourceSnapshot)});
+    if(descriptor.gameKind==="puzzler")return readPinnedPuzzlerMedia(id);
     return readWerewolfProductionMedia(db,descriptor.gameId,id,{snapshot:decodeWerewolfProductionSnapshot(descriptor.sourceSnapshot)});
   }
   else if(relative.startsWith("/source/characters/"))return readWerewolfProductionCharacter(db,descriptor.gameId,id,{snapshot:decodeWerewolfProductionSnapshot(descriptor.sourceSnapshot),image:url.searchParams.get("image")==="body"?"body":"portrait"});

@@ -27,8 +27,10 @@ import { storeBinary, storeJson, storeText, setPayloadObjectStoreForTests } from
 import type { PuzzlerSceneSource } from "../services/puzzler/scene-source.js";
 import { ProductionGameMcpReadModel } from "../game-mcp/read-model.js";
 import { ProductionGameMcpJsonRpcServer } from "../game-mcp/server.js";
+import { executeProductionMedia } from "../game-mcp/production-media-contracts.js";
 import { readProductionRender } from "../game-mcp/render-contracts.js";
 import { productionEditorial } from "../services/production-editorial.js";
+import { readPuzzlerProductionSource } from "../services/puzzler/production-source.js";
 import type { GameMcpAuthContext } from "../game-mcp/auth.js";
 import type { GameMcpEligibilitySnapshot } from "../game-mcp/tool-authorization.js";
 import {
@@ -928,7 +930,28 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
     const queuedDownload = await callTool("get_production_render_download", { jobId: orderedJob.id });
     expect(queuedDownload.status).toBe("unavailable");
 
-    // Render worker media fetch serves pinned Puzzler room plate and audio bytes
+    // Studio MCP production media: audio tools succeed for Puzzler, scene repair rejects with unsupported_game_kind
+    const mcpAudioRes = await executeProductionMedia(db, "producer-user", "read_production_audio", {
+      gameIdOrSlug: fixture.gameId,
+    });
+    expect(mcpAudioRes.structuredContent).toMatchObject({ status: "ok", gameId: fixture.gameId, clipCount: 8 });
+    const mcpScenesRes = await executeProductionMedia(db, "producer-user", "list_production_scenes", {
+      gameIdOrSlug: fixture.gameId,
+      audience: "omniscient",
+    });
+    expect(mcpScenesRes.structuredContent).toMatchObject({
+      status: "rejected",
+      code: "unsupported_game_kind",
+    });
+
+    // Incomplete Puzzler match returns 409 cleanly without attempting WASM materialization
+    await db.update(schema.games).set({ status: "in_progress" }).where(eq(schema.games.id, fixture.gameId));
+    await expect(
+      readPuzzlerProductionSource(db, fixture.gameId, { audience: "omniscient", thinking: true }),
+    ).rejects.toMatchObject({ status: 409 });
+    await db.update(schema.games).set({ status: "completed" }).where(eq(schema.games.id, fixture.gameId));
+
+    // Render worker media fetch serves pinned Puzzler room plate (both /source/media/ and /api/puzzler/.../assets/) and audio bytes
     const storedRow = await renderJob(db, orderedJob.id);
     expect(storedRow.gameId).toBe(fixture.gameId);
     const roomBytes = await readProductionRenderMedia(
@@ -939,6 +962,25 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
       mediaUrl,
     );
     expect(Buffer.from(roomBytes.bytes)).toEqual(PNG_PIXEL);
+    const legacyAssetUrl = `/api/puzzler/${encodeURIComponent(fixture.gameId)}/assets/main_arena?audience=combined`;
+    const legacyAssetBytes = await readProductionRenderMedia(
+      db,
+      frozen,
+      { puzzlerSource: { ...sourceBody.puzzlerSource, assets: [{ ...sourceBody.puzzlerSource.assets[0]!, url: legacyAssetUrl }] } },
+      publication,
+      legacyAssetUrl,
+    );
+    expect(Buffer.from(legacyAssetBytes.bytes)).toEqual(PNG_PIXEL);
+    // Tampered snapshot on /api/puzzler/.../assets/ must fail closed via readPuzzlerProductionMedia
+    await expect(
+      readProductionRenderMedia(
+        db,
+        { ...frozen, sourceSnapshot: { ...frozen.sourceSnapshot, sourceDigest: `sha256:${"f".repeat(64)}` } },
+        { puzzlerSource: { ...sourceBody.puzzlerSource, assets: [{ ...sourceBody.puzzlerSource.assets[0]!, url: legacyAssetUrl }] } },
+        publication,
+        legacyAssetUrl,
+      ),
+    ).rejects.toMatchObject({ status: 409 });
     const clipUrl = publication!.clips[0]!.url;
     const clipBytes = await readProductionRenderMedia(
       db,
@@ -962,15 +1004,49 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
     expect(opRenderRes.status).toBe(200);
   });
 
-  test("cleanup-legacy-puzzler-staging dry-run reports exact inventory, --confirm-staging deletes cleanly without touching Influence, and reruns idempotently", async () => {
+  test("cleanup-legacy-puzzler-staging dry-run reports exact inventory, --confirm-staging deletes cleanly (including TTS tracks/clips/versions, annotations & render jobs) without touching Influence, and reruns idempotently", async () => {
     const fixture = await seedPuzzlerMatchFixture(db);
+
+    // Seed real Studio/TTS artifacts: ready audio track with active clip versions, moment annotation, and studio-export render job
+    const audioPreview = await previewAudioTrack(db, fixture.gameId);
+    const trackId = await queueAudioBackfill(db, fixture.gameId, "producer-user", audioPreview.previewHash);
+    const audioRan = await runAudioTrack(
+      db,
+      async (recipe) => ({
+        bytes: FAKE_MP3,
+        durationMs: 1_800,
+        evidence: { provider: "test-double", momentId: recipe.momentId },
+      }),
+      undefined,
+      trackId,
+    );
+    expect(audioRan).toBe(true);
+    await db.insert(schema.productionMomentAnnotations).values({
+      gameId: fixture.gameId,
+      momentKey: "event-2-1",
+      tags: { "label.smart": "true" },
+      revision: 1,
+      updatedById: "producer-user",
+    });
+    await createRenderJob(db, {
+      gameId: fixture.gameId,
+      userId: "producer-user",
+      requestKey: "cleanup-render-1",
+      rendererDigest: WORKER_DIGEST,
+      input: {
+        version: 1,
+        workload: "studio-export",
+        selectionHash: `sha256:${"e".repeat(64)}`,
+        files: [{ path: "manifest.json", sha256: "d".repeat(64), byteLength: 2 }],
+      },
+    });
 
     // CLI argument parsing: dry-run by default, requires --confirm-staging to delete
     expect(parseCleanupLegacyPuzzlerArgs([])).toEqual({ confirmStaging: false });
     expect(parseCleanupLegacyPuzzlerArgs(["--confirm-staging"])).toEqual({ confirmStaging: true });
     expect(() => parseCleanupLegacyPuzzlerArgs(["--unknown"])).toThrow(/Unknown argument/);
 
-    // Dry-run inventories all Puzzler tables + orphaned competition_versions/competitions without deleting anything
+    // Dry-run inventories all Puzzler tables + Studio/TTS artifacts + orphaned competition_versions/competitions without deleting anything
     const dryRun = await cleanupLegacyPuzzlerStaging(db, { confirmStaging: false });
     expect(dryRun.ok).toBe(true);
     expect(dryRun.dryRun).toBe(true);
@@ -989,22 +1065,31 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
     expect(dryRun.counts.puzzlerFailures).toBe(1);
     expect(dryRun.counts.puzzlerPresentationSources).toBe(2);
     expect(dryRun.counts.puzzlerReplayJobs).toBe(1);
+    expect(dryRun.counts.gameAudioTracks).toBe(1);
+    expect(dryRun.counts.productionMomentAnnotations).toBe(1);
+    expect(dryRun.counts.renderJobs).toBe(1);
     expect(dryRun.counts.competitionVersions).toBe(1);
     expect(dryRun.counts.competitions).toBe(1);
 
     // Verify dry-run left rows intact
     expect((await db.select().from(schema.puzzlerMatches)).length).toBe(1);
+    expect((await db.select().from(schema.gameAudioTracks)).length).toBe(1);
+    expect((await db.select().from(schema.gameAudioClips)).length).toBe(8);
+    expect((await db.select().from(schema.gameAudioVersions)).length).toBe(8);
 
-    // Confirmed deletion removes all legacy Puzzler rows & orphaned versions/competitions
+    // Confirmed deletion removes all legacy Puzzler rows, Studio/TTS artifacts, & orphaned versions/competitions with zero FK errors
     const confirmed = await cleanupLegacyPuzzlerStaging(db, { confirmStaging: true });
     expect(confirmed.ok).toBe(true);
     expect(confirmed.dryRun).toBe(false);
     expect(confirmed.deleted).toBe(true);
     expect(confirmed.counts.games).toBe(1);
+    expect(confirmed.counts.gameAudioTracks).toBe(1);
+    expect(confirmed.counts.productionMomentAnnotations).toBe(1);
+    expect(confirmed.counts.renderJobs).toBe(1);
     expect(confirmed.counts.competitionVersions).toBe(1);
     expect(confirmed.counts.competitions).toBe(1);
 
-    // Verify all Puzzler tables + orphaned versions/competitions are empty
+    // Verify all Puzzler, audio, annotation, render & orphaned version/competition tables are empty
     expect((await db.select().from(schema.puzzlerMatches)).length).toBe(0);
     expect((await db.select().from(schema.puzzlerSeats)).length).toBe(0);
     expect((await db.select().from(schema.puzzlerEvents)).length).toBe(0);
@@ -1014,6 +1099,11 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
     expect((await db.select().from(schema.puzzlerFailures)).length).toBe(0);
     expect((await db.select().from(schema.puzzlerPresentationSources)).length).toBe(0);
     expect((await db.select().from(schema.puzzlerReplayJobs)).length).toBe(0);
+    expect((await db.select().from(schema.gameAudioTracks)).length).toBe(0);
+    expect((await db.select().from(schema.gameAudioClips)).length).toBe(0);
+    expect((await db.select().from(schema.gameAudioVersions)).length).toBe(0);
+    expect((await db.select().from(schema.productionMomentAnnotations)).length).toBe(0);
+    expect((await db.select().from(schema.renderJobs)).length).toBe(0);
     expect((await db.select().from(schema.competitionVersions)).length).toBe(0);
     expect((await db.select().from(schema.competitions)).length).toBe(0);
 
