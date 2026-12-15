@@ -50,6 +50,17 @@ export function GetMcpSetupContent({
           </p>
 
           <div className="mt-7 max-w-3xl space-y-3 text-sm leading-6 sm:text-base sm:leading-7">
+            {clients.map((client) => client.installUrl && (
+              <a
+                key={client.id}
+                href={client.installUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="influence-button-primary inline-flex items-center rounded-lg px-4 py-3 font-semibold"
+              >
+                Install in {client.name}
+              </a>
+            ))}
             <p className="influence-copy">
               The MCP endpoint is{" "}
               <span className="inline-flex max-w-full flex-wrap items-center gap-2 align-middle">
@@ -80,7 +91,7 @@ export function GetMcpSetupContent({
             {clients.map((client) => (
               <details key={client.id} id={`setup-${client.id}`} className="influence-panel min-w-0 overflow-hidden rounded-xl p-4 sm:p-6" open={clients.length === 1 || undefined}>
                 <summary className="cursor-pointer text-lg font-semibold text-text-primary">
-                  {client.name}
+                  {client.name}{client.installUrl && " manual setup"}
                 </summary>
                 <div className="mt-4 flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
                   <div className="min-w-0">
