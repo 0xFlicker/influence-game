@@ -12,6 +12,7 @@ import { FreeQueuePanel } from "./free-queue-panel";
 import { AdminOwnerLearningReviews } from "./admin-owner-learning-reviews";
 import { AdminProviderHealth } from "./admin-provider-health-view";
 import { AdminModelLifecycle } from "./admin-model-lifecycle";
+import { AdminModelsPanel } from "./admin-models-panel";
 import { ShareAttributionPanel } from "./share-attribution-panel";
 import { type AdminTab } from "./admin-sections";
 
@@ -21,7 +22,8 @@ export function AdminTabs({ activeTab }: { activeTab: AdminTab }) {
       {/* Tab content */}
       {activeTab === "inference" && <AccountInferencePanel />}
       {activeTab === "games" && <AdminPanel />}
-      {activeTab === "providers" && <><AdminModelLifecycle /><AdminProviderHealth /></>}
+      {activeTab === "models" && <><AdminModelsPanel /><AdminModelLifecycle /></>}
+      {activeTab === "providers" && <AdminProviderHealth />}
       {activeTab === "reviews" && <AdminOwnerLearningReviews />}
       {activeTab === "seasons" && <SeasonAdminPanel />}
       {activeTab === "championships" && <ChampionshipAdminPanel />}

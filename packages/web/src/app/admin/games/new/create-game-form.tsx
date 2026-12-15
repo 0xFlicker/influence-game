@@ -700,6 +700,12 @@ export function CreateGameForm({ initialKind }: { initialKind?: HouseGameKind } 
   const [defaultModelMaxFallbackCalls, setDefaultModelMaxFallbackCalls] = useState(DEFAULT_CONTESTANT_RECOVERY_CALLS);
   const [models, setModels] = useState<GameModelOption[]>(GAME_MODELS);
   const [cutoffs, setCutoffs] = useState<HouseModelCutoffs>({});
+  const [gameDefaults, setGameDefaults] = useState<{
+    influence: GameProviderManifestEntry[];
+    influenceHouse: GameProviderManifestEntry[];
+    werewolf: GameProviderManifestEntry[];
+    werewolfHouse: GameProviderManifestEntry[];
+  } | null>(null);
   const providerRouteEdited = useRef(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -725,22 +731,49 @@ export function CreateGameForm({ initialKind }: { initialKind?: HouseGameKind } 
             && !isHouseModelCutoffActive(inventory.cutoffs?.[model.catalogId]))
           .map((model) => model.catalogId),
       );
-      const recommendedRoute = inventory.defaultManifest?.map(entry => ({
-        ...entry,
-        reasoningPolicy: entry.reasoningPolicy ?? modelCatalogEntryById(entry.catalogId)?.defaultReasoningPolicy ?? "medium",
-      })) ?? [
-        ...DEFAULT_PROVIDER_MANIFEST,
-        ...RECOMMENDED_PROVIDER_FALLBACKS.filter(entry => configuredModelIds.has(entry.catalogId)),
-      ];
-      if (!houseRouteEdited.current) setHouseRoute(recommendedRoute.map(providerRouteEntry));
-      if (!providerRouteEdited.current) {
-        setForm(current => ({ ...current, providerRoute: recommendedRoute.map(providerRouteEntry) }));
-      }
+      const normalizeEntries = (
+        entries: Array<{ catalogId: string; reasoningPolicy?: ModelReasoningPolicy; maxCallsPerGame?: number }> | undefined,
+      ): GameProviderManifestEntry[] =>
+        entries?.map(entry => ({
+          ...entry,
+          reasoningPolicy: entry.reasoningPolicy ?? modelCatalogEntryById(entry.catalogId)?.defaultReasoningPolicy ?? "medium",
+        })) ?? [
+          ...DEFAULT_PROVIDER_MANIFEST,
+          ...RECOMMENDED_PROVIDER_FALLBACKS.filter(entry => configuredModelIds.has(entry.catalogId)),
+        ];
+      const fallbackRoute = normalizeEntries(inventory.defaultManifest);
+      const nextDefaults = {
+        influence: inventory.gameDefaults?.influence
+          ? normalizeEntries(inventory.gameDefaults.influence)
+          : fallbackRoute,
+        influenceHouse: inventory.gameDefaults?.influenceHouse
+          ? normalizeEntries(inventory.gameDefaults.influenceHouse)
+          : fallbackRoute,
+        werewolf: inventory.gameDefaults?.werewolf
+          ? normalizeEntries(inventory.gameDefaults.werewolf)
+          : fallbackRoute,
+        werewolfHouse: inventory.gameDefaults?.werewolfHouse
+          ? normalizeEntries(inventory.gameDefaults.werewolfHouse)
+          : fallbackRoute,
+      };
+      setGameDefaults(nextDefaults);
     }).catch(() => {
       if (active) console.warn("Model catalog request failed; retaining current choices.");
     });
     return () => { active = false; };
   }, []);
+
+  useEffect(() => {
+    if (!gameDefaults) return;
+    const targetRoute = isWerewolf ? gameDefaults.werewolf : gameDefaults.influence;
+    const targetHouseRoute = isWerewolf ? gameDefaults.werewolfHouse : gameDefaults.influenceHouse;
+    if (!providerRouteEdited.current) {
+      setForm(current => ({ ...current, providerRoute: targetRoute.map(providerRouteEntry) }));
+    }
+    if (!houseRouteEdited.current) {
+      setHouseRoute(targetHouseRoute.map(providerRouteEntry));
+    }
+  }, [gameDefaults, isWerewolf]);
 
   function set<K extends keyof FormState>(key: K, value: FormState[K]) {
     setForm((prev) => ({ ...prev, [key]: value }));

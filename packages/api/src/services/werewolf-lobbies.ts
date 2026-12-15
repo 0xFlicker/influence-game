@@ -33,7 +33,7 @@ import {
 } from "./frontier-seat-billing.js";
 
 type Tx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
-export async function createWerewolfLobby(db: DrizzleDB, userId: string, input: { visibility?: unknown; preset: WerewolfPreset; providerManifest?: unknown; modelRouting?: unknown; maxDays?: number; setup?: WerewolfSetup; personaPool?: unknown; fillStrategy?: unknown; audioMode?: boolean; visualMode?: boolean; visualFailurePolicy?: unknown; visualImageModel?: unknown; visualFallbackImageModel?: unknown; visualFallbackTrigger?: unknown; customHostBilling?: CustomHostBillingMetadata }) {
+export async function createWerewolfLobby(db: DrizzleDB, userId: string, input: { visibility?: unknown; preset: WerewolfPreset; providerManifest?: unknown; modelRouting?: unknown; allowServerResolvedRouting?: boolean; maxDays?: number; setup?: WerewolfSetup; personaPool?: unknown; fillStrategy?: unknown; audioMode?: boolean; visualMode?: boolean; visualFailurePolicy?: unknown; visualImageModel?: unknown; visualFallbackImageModel?: unknown; visualFallbackTrigger?: unknown; customHostBilling?: CustomHostBillingMetadata }) {
   let visibility;
   try { visibility = parseGameVisibility(input.visibility); } catch { throw new WerewolfGameError("Game visibility must be public or unlisted", 400); }
   if (!enabledGameKinds().includes("werewolf")) throw new WerewolfGameError("Werewolf creation is unavailable.", 403);
@@ -55,7 +55,12 @@ export async function createWerewolfLobby(db: DrizzleDB, userId: string, input: 
   } catch (error) {
     throw new WerewolfGameError(error instanceof Error ? error.message : "Invalid visual fallback configuration", 400);
   }
-  const modelRouting = await creationModelRouting(db, userId, { modelRouting: input.modelRouting, providerManifest: input.providerManifest });
+  const modelRouting = await creationModelRouting(
+    db,
+    userId,
+    { modelRouting: input.modelRouting, providerManifest: input.providerManifest },
+    { gameKind: "werewolf", allowServerResolvedRouting: input.allowServerResolvedRouting },
+  );
   const id = randomUUID();
   const slug = await generateUniqueSlug(async candidate => (await db.select({ id: schema.games.id }).from(schema.games).where(eq(schema.games.slug, candidate))).length > 0);
   const count = rules.setup?.playerCount ?? WEREWOLF_PRESETS[input.preset].players;

@@ -42,6 +42,10 @@ import {
   creationModelRouting,
   GameModelRoutingError,
 } from "./game-model-routing.js";
+import {
+  buildStandardOnlyExcludedCatalogIds,
+  resolveEffectiveGameDefaultRouting,
+} from "./model-policy-settings.js";
 import { requestGameStart } from "./game-ownership.js";
 import { getPersistedGameProjection } from "./game-projection-read-model.js";
 import { tryRefreshGameWatchStateSummary } from "./game-watch-state-summary.js";
@@ -83,8 +87,14 @@ export interface CustomGameQuote {
   gameKind: "influence" | "werewolf";
   playerCount: number;
   quotedCredits: number;
+  standardPlayerCredits: number;
   operatorExempt: boolean;
   recoveryGraceHours: number;
+  roomDefaultModel: {
+    catalogId: string;
+    displayName: string;
+    isCustomOverride: boolean;
+  };
   wallet: {
     totalCredits: number;
     monthlyBalance: number;
@@ -121,23 +131,29 @@ export async function quoteSelfServeCustomGame(
     }
   }
 
-  const [privileged, wallet] = await Promise.all([
+  const [privileged, wallet, defaults] = await Promise.all([
     userHasAnyRole(db, userId, ["admin", "sysop"]),
     readHouseCreditWallet(db, userId, { ledgerLimit: 0 }),
+    resolveEffectiveGameDefaultRouting(db, input.gameKind),
   ]);
-  const quotedCredits = privileged
-    ? 0
-    : quoteCustomGameHostCredits({
-        gameKind: input.gameKind,
-        playerCount: input.playerCount,
-      });
+  const standardPlayerCredits = quoteCustomGameHostCredits({
+    gameKind: input.gameKind,
+    playerCount: input.playerCount,
+  });
+  const quotedCredits = privileged ? 0 : standardPlayerCredits;
 
   return {
     gameKind: input.gameKind,
     playerCount: input.playerCount,
     quotedCredits,
+    standardPlayerCredits,
     operatorExempt: privileged,
     recoveryGraceHours: CUSTOM_GAME_RECOVERY_GRACE_HOURS,
+    roomDefaultModel: {
+      catalogId: defaults.primaryCatalogId,
+      displayName: defaults.primaryDisplayName,
+      isCustomOverride: defaults.isCustomOverride,
+    },
     wallet: {
       totalCredits: wallet.totalCredits,
       monthlyBalance: wallet.monthlyBalance,
@@ -147,9 +163,12 @@ export async function quoteSelfServeCustomGame(
   };
 }
 
+export type CustomGameModelRule = "all" | "standard_only";
+
 export interface CreateSelfServeCustomGameInput {
   gameKind: "influence" | "werewolf";
   visibility?: unknown;
+  modelRule?: CustomGameModelRule;
   // Influence options
   playerCount?: number;
   maxRounds?: number | "auto";
@@ -205,6 +224,31 @@ export async function createSelfServeCustomGame(
     throw new CustomGameHostingError("Game visibility must be public or unlisted.", 400);
   }
 
+  const modelRule: CustomGameModelRule =
+    input.modelRule === undefined ? "all" : input.modelRule;
+  if (modelRule !== "all" && modelRule !== "standard_only") {
+    throw new CustomGameHostingError(
+      "modelRule must be 'all' or 'standard_only'.",
+      400,
+    );
+  }
+
+  const resolvedDefaults = await resolveEffectiveGameDefaultRouting(db, input.gameKind);
+  const serverModelRouting = {
+    version: 1 as const,
+    defaultManifest: resolvedDefaults.defaultManifest,
+    houseManifest: resolvedDefaults.houseManifest,
+    excludedCatalogIds:
+      modelRule === "standard_only"
+        ? buildStandardOnlyExcludedCatalogIds({
+            defaultManifest: resolvedDefaults.defaultManifest,
+            houseManifest: resolvedDefaults.houseManifest,
+            tierOverrides: resolvedDefaults.tierOverrides,
+          })
+        : [],
+    overrides: {},
+  };
+
   if (input.gameKind === "werewolf") {
     const preset: WerewolfPreset =
       input.preset ??
@@ -257,6 +301,8 @@ export async function createSelfServeCustomGame(
         fillStrategy: input.fillStrategy,
         audioMode: false,
         visualMode: false,
+        modelRouting: serverModelRouting,
+        allowServerResolvedRouting: true,
         customHostBilling,
       });
       await refreshPublicProjectionsBestEffort(db, {
@@ -324,7 +370,12 @@ export async function createSelfServeCustomGame(
 
   let modelRouting;
   try {
-    modelRouting = await creationModelRouting(db, userId, {});
+    modelRouting = await creationModelRouting(
+      db,
+      userId,
+      { modelRouting: serverModelRouting },
+      { gameKind: "influence", allowServerResolvedRouting: true },
+    );
   } catch (error) {
     throw new CustomGameHostingError(
       error instanceof Error ? error.message : "Invalid model settings",

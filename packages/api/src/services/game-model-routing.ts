@@ -2,7 +2,11 @@ import { and, eq, or, inArray, sql } from "drizzle-orm";
 import { summarizeModelRouting, actorProviderManifest, assertCurrentGameModelRouting, assertModelEntitlement, contestantManifest, gameModelPolicy, normalizeGameModelRouting, normalizeModelPreference, sealGameModelRouting, type ModelPreference } from "@influence/engine";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { userHasAnyRole } from "../db/rbac.js";
-import { lifecycleDefaultManifest, readModelLifecycle } from "./model-lifecycle-settings.js";
+import { readModelLifecycle } from "./model-lifecycle-settings.js";
+import {
+  readModelPolicy,
+  resolveEffectiveGameDefaultRouting,
+} from "./model-policy-settings.js";
 import { ordinaryGameFilter } from "./game-visibility.js";
 import {
   FrontierSeatBillingError,
@@ -25,24 +29,57 @@ export async function authorizedModelPreference(db: Pick<DrizzleDB, "select">, u
   if (preference === "default") return preference;
   const privileged = await userHasAnyRole(db, userId, ["admin", "sysop"]);
   const hasGameMasterPass = privileged || (await hasActiveGameMasterSubscription(db, userId));
-  const { cutoffs } = await readModelLifecycle(db);
+  const [{ cutoffs }, modelPolicy] = await Promise.all([
+    readModelLifecycle(db),
+    readModelPolicy(db),
+  ]);
   try {
-    assertModelEntitlement(preference, { privileged, hasGameMasterPass, allowFrontier: true }, cutoffs);
+    assertModelEntitlement(
+      preference,
+      { privileged, hasGameMasterPass, allowFrontier: true },
+      cutoffs,
+      modelPolicy.tierOverrides,
+    );
   } catch (error) {
     throw new GameModelRoutingError(error instanceof Error ? error.message : "Model access denied", 403);
   }
   return preference;
 }
 
-export async function creationModelRouting(db: Pick<DrizzleDB, "select">, userId: string, config: Record<string, unknown>) {
-  if (["modelRouting", "providerManifest", "modelSelection", "serviceTier"].some(key => config[key] !== undefined)
-    && !await userHasAnyRole(db, userId, ["admin", "sysop"])) throw new GameModelRoutingError("Game model settings require admin or sysop access", 403);
+export async function creationModelRouting(
+  db: Pick<DrizzleDB, "select">,
+  userId: string,
+  config: Record<string, unknown>,
+  options: {
+    gameKind?: "influence" | "werewolf";
+    allowServerResolvedRouting?: boolean;
+  } = {},
+) {
+  if (
+    !options.allowServerResolvedRouting
+    && ["modelRouting", "providerManifest", "modelSelection", "serviceTier"].some(key => config[key] !== undefined)
+    && !await userHasAnyRole(db, userId, ["admin", "sysop"])
+  ) {
+    throw new GameModelRoutingError("Game model settings require admin or sysop access", 403);
+  }
   if (config.serviceTier !== undefined && config.serviceTier !== "flex" && config.serviceTier !== "auto") throw new GameModelRoutingError("Invalid service tier");
   if (config.modelRouting && typeof config.modelRouting === "object" && ("contestants" in config.modelRouting || "frozenRoutes" in config.modelRouting)) throw new GameModelRoutingError("Clients cannot supply sealed model assignments");
   const useDefaults = config.modelRouting === undefined && config.providerManifest === undefined && config.modelSelection === undefined;
   const settings = await readModelLifecycle(db);
-  const policy = modelInput(() => gameModelPolicy(useDefaults
-    ? { ...config, providerManifest: lifecycleDefaultManifest(settings) }
+  const resolvedDefaults = useDefaults
+    ? await resolveEffectiveGameDefaultRouting(db, options.gameKind ?? "influence")
+    : null;
+  const policy = modelInput(() => gameModelPolicy(useDefaults && resolvedDefaults
+    ? {
+        ...config,
+        modelRouting: {
+          version: 1,
+          defaultManifest: resolvedDefaults.defaultManifest,
+          houseManifest: resolvedDefaults.houseManifest,
+          excludedCatalogIds: [],
+          overrides: {},
+        },
+      }
     : config));
   modelInput(() => assertCurrentGameModelRouting(policy, settings.cutoffs));
   return policy;

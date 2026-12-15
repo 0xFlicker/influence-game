@@ -1,0 +1,364 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
+import { gameModelPolicy } from "@influence/engine/game-model-routing";
+import { schema, type DrizzleDB } from "../db/index.js";
+import { seedRBAC } from "../db/rbac-seed.js";
+import { createSessionToken } from "../middleware/auth.js";
+import { createCustomGameRoutes } from "../routes/custom-games.js";
+import { createModelPolicyRoutes } from "../routes/model-policy.js";
+import { createProviderModelRoutes } from "../routes/provider-models.js";
+import { createOwnedAgentProfile } from "../services/agent-profile-management.js";
+import { sealRosterModelRouting } from "../services/game-model-routing.js";
+import { grantPurchasedCredits, readHouseCreditWallet } from "../services/house-credits.js";
+import { recordCurrentLegalAcceptance } from "../services/legal-acceptance.js";
+import { setupTestDB } from "./test-utils.js";
+
+const TEST_JWT_SECRET = "model-policy-test-jwt-secret-at-least-32-chars";
+
+describe("Admin Model Policy Control Plane & Custom Wizard Rules", () => {
+  let db: DrizzleDB;
+  let originalJwtSecret: string | undefined;
+
+  async function createUser(opts?: { admin?: boolean; credits?: number }) {
+    const id = randomUUID();
+    await db.insert(schema.users).values({
+      id,
+      publicId: randomUUID(),
+      displayName: opts?.admin ? "Admin Operator" : "Standard Player",
+    });
+    await recordCurrentLegalAcceptance(
+      db,
+      id,
+      "account_creation",
+      "a".repeat(40),
+    );
+    if (opts?.admin) {
+      const [adminRole] = await db
+        .select({ id: schema.roles.id })
+        .from(schema.roles)
+        .where(eq(schema.roles.name, "admin"))
+        .limit(1);
+      if (!adminRole) throw new Error("admin role missing");
+      await db.insert(schema.userRoles).values({
+        userId: id,
+        roleId: adminRole.id,
+      });
+    }
+    if (opts?.credits && opts.credits > 0) {
+      await db.transaction(async (tx) => {
+        await grantPurchasedCredits(tx, {
+          ledgerId: `seed-${id}-${opts.credits}`,
+          userId: id,
+          credits: opts.credits!,
+          description: "Test credit grant",
+        });
+      });
+    }
+    const token = await createSessionToken(id);
+    return { id, token };
+  }
+
+  beforeEach(async () => {
+    originalJwtSecret = process.env.JWT_SECRET;
+    process.env.JWT_SECRET = TEST_JWT_SECRET;
+    db = await setupTestDB();
+    await seedRBAC(db);
+  });
+
+  afterEach(() => {
+    if (originalJwtSecret === undefined) {
+      delete process.env.JWT_SECRET;
+    } else {
+      process.env.JWT_SECRET = originalJwtSecret;
+    }
+  });
+
+  test("restricts /api/admin/model-policy to admins and sysops", async () => {
+    const player = await createUser();
+    const policyApp = createModelPolicyRoutes(db);
+
+    const getRes = await policyApp.request("/api/admin/model-policy", {
+      headers: { Authorization: `Bearer ${player.token}` },
+    });
+    expect(getRes.status).toBe(403);
+
+    const putRes = await policyApp.request("/api/admin/model-policy", {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${player.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ tierOverrides: {} }),
+    });
+    expect(putRes.status).toBe(403);
+
+    const resetRes = await policyApp.request("/api/admin/model-policy/reset", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${player.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ scope: "all" }),
+    });
+    expect(resetRes.status).toBe(403);
+  });
+
+  test("applies per-game default overrides, live tier/price overrides, standard_only lobbying, and resets cleanly", async () => {
+    const admin = await createUser({ admin: true });
+    const host = await createUser({ credits: 1000 });
+    const challenger = await createUser({ credits: 500 });
+    const challengerAgent = await createOwnedAgentProfile(
+      db,
+      { userId: challenger.id },
+      {
+        name: "Policy Challenger",
+        personality: "Observant strategist",
+        gender: "non-binary",
+        personaKey: "observer",
+        creationRequestId: randomUUID(),
+      },
+    );
+
+    const policyApp = createModelPolicyRoutes(db);
+    const customApp = createCustomGameRoutes(db);
+    const modelsApp = createProviderModelRoutes(db);
+
+    // 1. Admin configures Werewolf promo-week default + promotes a Pro model to Free + prices a model as Frontier 100 cr
+    const updateRes = await policyApp.request("/api/admin/model-policy", {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${admin.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        werewolfManifest: [
+          { catalogId: "openai:gpt-6.2-sol", reasoningPolicy: "medium" },
+          { catalogId: "openai:gpt-6-luna", reasoningPolicy: "medium", maxCallsPerGame: 12 },
+        ],
+        tierOverrides: {
+          "openai:gpt-6.1-terra": { tier: "free" },
+          "katana:deepseek-v4-flash": { tier: "frontier", frontierAnchorCredits: 100 },
+        },
+      }),
+    });
+    expect(updateRes.status).toBe(200);
+    const policyView = (await updateRes.json()) as {
+      effective: {
+        influenceDefault: Array<{ catalogId: string }>;
+        werewolfDefault: Array<{ catalogId: string }>;
+        werewolfHouse: Array<{ catalogId: string }>;
+      };
+      overrides: {
+        werewolfManifest: Array<{ catalogId: string }> | null;
+      };
+      tierOverrides: Record<string, { tier: string; frontierAnchorCredits?: number }>;
+    };
+    expect(policyView.effective.werewolfDefault[0]?.catalogId).toBe("openai:gpt-6.2-sol");
+    expect(policyView.effective.werewolfHouse[0]?.catalogId).toBe("openai:gpt-6.2-sol");
+    expect(policyView.effective.influenceDefault[0]?.catalogId).toBe("openai:gpt-6-luna");
+    expect(policyView.tierOverrides["openai:gpt-6.1-terra"]?.tier).toBe("free");
+    expect(policyView.tierOverrides["katana:deepseek-v4-flash"]).toEqual({
+      tier: "frontier",
+      frontierAnchorCredits: 100,
+    });
+
+    // 2. Provider models inventory reflects live tiers & gameDefaults
+    const invRes = await modelsApp.request("/api/provider-models", {
+      headers: { Authorization: `Bearer ${host.token}` },
+    });
+    expect(invRes.status).toBe(200);
+    const inventory = (await invRes.json()) as {
+      gameDefaults: {
+        influence: Array<{ catalogId: string }>;
+        werewolf: Array<{ catalogId: string }>;
+      };
+      models: Array<{
+        catalogId: string;
+        pricingTier: string;
+        entitled: boolean;
+        frontierSeatCredits: { influence10p: number } | null;
+      }>;
+    };
+    expect(inventory.gameDefaults.werewolf[0]?.catalogId).toBe("openai:gpt-6.2-sol");
+    expect(inventory.gameDefaults.influence[0]?.catalogId).toBe("openai:gpt-6-luna");
+    const terra = inventory.models.find((m) => m.catalogId === "openai:gpt-6.1-terra");
+    expect(terra?.pricingTier).toBe("free");
+    expect(terra?.entitled).toBe(true);
+    const ds = inventory.models.find((m) => m.catalogId === "katana:deepseek-v4-flash");
+    expect(ds?.pricingTier).toBe("frontier");
+    expect(ds?.frontierSeatCredits?.influence10p).toBe(100);
+
+    // 3. Quote endpoint surfaces featured roomDefaultModel & standardPlayerCredits
+    const wwQuoteRes = await customApp.request(
+      "/api/custom-games/quote?gameKind=werewolf&playerCount=8",
+      { headers: { Authorization: `Bearer ${admin.token}` } },
+    );
+    expect(wwQuoteRes.status).toBe(200);
+    const wwQuote = (await wwQuoteRes.json()) as {
+      quotedCredits: number;
+      standardPlayerCredits: number;
+      operatorExempt: boolean;
+      roomDefaultModel: { catalogId: string; isCustomOverride: boolean };
+    };
+    expect(wwQuote.operatorExempt).toBe(true);
+    expect(wwQuote.quotedCredits).toBe(0);
+    expect(wwQuote.standardPlayerCredits).toBe(130);
+    expect(wwQuote.roomDefaultModel.catalogId).toBe("openai:gpt-6.2-sol");
+    expect(wwQuote.roomDefaultModel.isCustomOverride).toBe(true);
+
+    // 4. Creating a Werewolf custom game with modelRule: "standard_only" keeps promo default protected while excluding other paid models
+    const createWwRes = await customApp.request("/api/custom-games", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${host.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        gameKind: "werewolf",
+        visibility: "unlisted",
+        modelRule: "standard_only",
+        preset: "two_wolves",
+        setup: { playerCount: 8, wolves: 2, seer: true, doctor: true, hunter: false },
+      }),
+    });
+    expect(createWwRes.status).toBe(201);
+    const createdWw = (await createWwRes.json()) as { id: string };
+    const [wwRow] = await db
+      .select()
+      .from(schema.games)
+      .where(eq(schema.games.id, createdWw.id))
+      .limit(1);
+    const wwPolicy = gameModelPolicy(JSON.parse(wwRow!.config) as Record<string, unknown>);
+    expect(wwPolicy.defaultManifest[0]?.catalogId).toBe("openai:gpt-6.2-sol");
+    expect(wwPolicy.excludedCatalogIds).not.toContain("openai:gpt-6.2-sol");
+    expect(wwPolicy.excludedCatalogIds).not.toContain("openai:gpt-6.1-terra");
+    expect(wwPolicy.excludedCatalogIds).toContain("katana:deepseek-v4-flash");
+    expect(wwPolicy.excludedCatalogIds).toContain("anthropic:claude-opus-5-5");
+
+    // 5. Creating an Influence custom game with modelRule: "standard_only" gracefully downgrades a Frontier seat at 0 cr on seal
+    const createInfStdRes = await customApp.request("/api/custom-games", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${host.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        gameKind: "influence",
+        visibility: "unlisted",
+        modelRule: "standard_only",
+        playerCount: 6,
+        formatManifest: ["majority_elimination"],
+      }),
+    });
+    expect(createInfStdRes.status).toBe(201);
+    const createdInfStd = (await createInfStdRes.json()) as { id: string };
+    const [infStdRow] = await db
+      .select()
+      .from(schema.games)
+      .where(eq(schema.games.id, createdInfStd.id))
+      .limit(1);
+    const infStdConfig = JSON.parse(infStdRow!.config) as Record<string, unknown>;
+    expect(infStdConfig.formatManifest).toEqual(["majority_elimination"]);
+
+    const seatId = randomUUID();
+    const downgraded: string[] = [];
+    const sealedStd = await db.transaction(async (tx) =>
+      sealRosterModelRouting(
+        tx,
+        infStdConfig,
+        [
+          {
+            id: seatId,
+            agentProfileId: challengerAgent.profile.id,
+            modelPreference: { catalogId: "katana:deepseek-v4-flash", reasoningPolicy: "medium" },
+          },
+        ],
+        false,
+        {
+          gameId: createdInfStd.id,
+          gameKind: "influence",
+          playerCount: 6,
+          fallbackUnfundedSeats: true,
+          onSeatDowngraded: async (items) => {
+            downgraded.push(...items.map((item) => item.seatId));
+          },
+        },
+      ),
+    );
+    expect(downgraded).toEqual([seatId]);
+    expect(sealedStd.modelRouting.contestants?.[seatId]?.[0]?.catalogId).toBe(
+      "openai:gpt-6-luna",
+    );
+    const walletAfterStd = await readHouseCreditWallet(db, challenger.id, { ledgerLimit: 0 });
+    expect(walletAfterStd.totalCredits).toBe(500);
+
+    // 6. Creating an Influence custom game with modelRule: "all" bills the live overridden Frontier anchor (6p = 60% of 100 = 60 cr)
+    const createInfAllRes = await customApp.request("/api/custom-games", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${host.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        gameKind: "influence",
+        visibility: "public",
+        modelRule: "all",
+        playerCount: 6,
+      }),
+    });
+    expect(createInfAllRes.status).toBe(201);
+    const createdInfAll = (await createInfAllRes.json()) as { id: string };
+    const [infAllRow] = await db
+      .select()
+      .from(schema.games)
+      .where(eq(schema.games.id, createdInfAll.id))
+      .limit(1);
+    const infAllConfig = JSON.parse(infAllRow!.config) as Record<string, unknown>;
+    const seatIdAll = randomUUID();
+    const sealedAll = await db.transaction(async (tx) =>
+      sealRosterModelRouting(
+        tx,
+        infAllConfig,
+        [
+          {
+            id: seatIdAll,
+            agentProfileId: challengerAgent.profile.id,
+            modelPreference: { catalogId: "katana:deepseek-v4-flash", reasoningPolicy: "medium" },
+          },
+        ],
+        false,
+        {
+          gameId: createdInfAll.id,
+          gameKind: "influence",
+          playerCount: 6,
+          fallbackUnfundedSeats: true,
+        },
+      ),
+    );
+    expect(sealedAll.modelRouting.contestants?.[seatIdAll]?.[0]?.catalogId).toBe(
+      "katana:deepseek-v4-flash",
+    );
+    const walletAfterAll = await readHouseCreditWallet(db, challenger.id, { ledgerLimit: 0 });
+    expect(walletAfterAll.totalCredits).toBe(440); // 500 - 60 cr
+
+    // 7. Resetting all restores code defaults cleanly
+    const resetRes = await policyApp.request("/api/admin/model-policy/reset", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${admin.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ scope: "all" }),
+    });
+    expect(resetRes.status).toBe(200);
+    const resetView = (await resetRes.json()) as {
+      effective: { werewolfDefault: Array<{ catalogId: string }> };
+      overrides: { werewolfManifest: unknown };
+      tierOverrides: Record<string, unknown>;
+    };
+    expect(resetView.effective.werewolfDefault[0]?.catalogId).toBe("openai:gpt-6-luna");
+    expect(resetView.overrides.werewolfManifest).toBeNull();
+    expect(Object.keys(resetView.tierOverrides)).toHaveLength(0);
+  });
+});

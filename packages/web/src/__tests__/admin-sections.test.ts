@@ -9,6 +9,7 @@ describe("admin section routes", () => {
       "/admin/championships",
       "/admin/games",
       "/admin/production",
+      "/admin/models",
       "/admin/providers",
       "/admin/reviews",
       "/admin/free-queue",

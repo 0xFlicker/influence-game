@@ -163,8 +163,14 @@ export interface CustomGameQuote {
   gameKind: "influence" | "werewolf";
   playerCount: number;
   quotedCredits: number;
+  standardPlayerCredits: number;
   operatorExempt: boolean;
   recoveryGraceHours: number;
+  roomDefaultModel: {
+    catalogId: string;
+    displayName: string;
+    isCustomOverride: boolean;
+  };
   wallet: {
     totalCredits: number;
     monthlyBalance: number;
@@ -190,10 +196,14 @@ export interface CustomGameHostStatus {
   recoveryGraceHours: number;
 }
 
+export type CustomGameModelRule = "all" | "standard_only";
+
 export interface CreateCustomGameParams {
   gameKind: "influence" | "werewolf";
   visibility: "public" | "unlisted";
+  modelRule?: CustomGameModelRule;
   playerCount?: number;
+  formatManifest?: string[];
   preset?: "one_wolf" | "two_wolves";
   setup?: {
     playerCount: 6 | 7 | 8;

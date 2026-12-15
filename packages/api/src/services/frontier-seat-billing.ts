@@ -20,6 +20,7 @@ import {
   settleHouseCredits,
 } from "./house-credits.js";
 import { hasActiveGameMasterSubscription } from "./stripe-billing.js";
+import { readModelPolicy } from "./model-policy-settings.js";
 
 type BillingTx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 
@@ -90,7 +91,7 @@ export interface DowngradedFrontierSeat {
   seatId: string;
   userId: string;
   requestedCatalogId: string;
-  reason: "insufficient_credits" | "subscription_required" | "operator_only";
+  reason: "insufficient_credits" | "subscription_required" | "operator_only" | "excluded_by_lobby";
 }
 
 export interface FrontierSeatReservationResult {
@@ -185,6 +186,7 @@ export async function reserveFrontierSeatsInTransaction(
   const resolvedSeats: Array<FrontierSeatInput & { modelPreference: ModelPreference }> = [];
   const reserved: ReservedFrontierSeat[] = [];
   const downgraded: DowngradedFrontierSeat[] = [];
+  const { tierOverrides } = await readModelPolicy(tx);
 
   // Process seats in deterministic ID order so credit wallet locks never deadlock.
   const orderedSeats = [...input.seats].sort((a, b) => a.id.localeCompare(b.id));
@@ -209,13 +211,27 @@ export async function reserveFrontierSeatsInTransaction(
       throw new FrontierSeatBillingError("A contestant profile is no longer available", 403);
     }
 
+    if (input.policy.excludedCatalogIds.includes(preference.catalogId)) {
+      if (fallback) {
+        resolvedById.set(seat.id, "default");
+        downgraded.push({
+          seatId: seat.id,
+          userId: profile.userId,
+          requestedCatalogId: preference.catalogId,
+          reason: "excluded_by_lobby",
+        });
+        continue;
+      }
+      throw new FrontierSeatBillingError(`Model ${preference.catalogId} is excluded from this game`, 403);
+    }
+
     const privileged = await userHasAnyRole(tx, profile.userId, ["admin", "sysop"]);
     if (privileged) {
       resolvedById.set(seat.id, preference);
       continue;
     }
 
-    const tier = modelPricingTier(preference.catalogId);
+    const tier = modelPricingTier(preference.catalogId, tierOverrides);
     if (tier === "free") {
       resolvedById.set(seat.id, preference);
       continue;
@@ -259,6 +275,7 @@ export async function reserveFrontierSeatsInTransaction(
       catalogId: preference.catalogId,
       gameKind: input.gameKind,
       playerCount: input.playerCount,
+      overrides: tierOverrides,
     });
     if (credits <= 0) {
       resolvedById.set(seat.id, preference);

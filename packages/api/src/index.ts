@@ -50,6 +50,7 @@ import { createAccountInferenceRoutes } from "./routes/account-inference.js";
 import { createBillingRoutes } from "./routes/billing.js";
 import { createCustomGameRoutes } from "./routes/custom-games.js";
 import { createAgentMemoryRoutes } from "./routes/agent-memory.js";
+import { createModelPolicyRoutes } from "./routes/model-policy.js";
 import { createModerationRoutes } from "./routes/moderation.js";
 import { startEpisodeWorker } from "./services/episode-presentation.js";
 import { startVisualMediaWorker } from "./services/visual-media-worker.js";
@@ -866,6 +867,7 @@ app.route("/", createAccountInferenceRoutes(db));
 app.route("/", createBillingRoutes(db));
 app.route("/", createCustomGameRoutes(db));
 app.route("/", createAgentMemoryRoutes(db));
+app.route("/", createModelPolicyRoutes(db));
 
 const ownerLearningRoutes = createOwnerLearningRoutes(db);
 app.route("/", ownerLearningRoutes);

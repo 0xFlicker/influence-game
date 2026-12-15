@@ -16,6 +16,7 @@ import {
 import type { DrizzleDB } from "../db/index.js";
 import { requireAuth, type AuthEnv } from "../middleware/auth.js";
 import { readModelLifecycle } from "../services/model-lifecycle-settings.js";
+import { readModelPolicy } from "../services/model-policy-settings.js";
 import { hasActiveGameMasterSubscription } from "../services/stripe-billing.js";
 
 function providerConfigured(
@@ -140,16 +141,20 @@ export async function providerModelInventory(
         }
       }
     }
+    const [settings, modelPolicy] = db
+      ? await Promise.all([readModelLifecycle(db), readModelPolicy(db)])
+      : [{ cutoffs: {}, defaultManifest: undefined }, null];
+    const tierOverrides = modelPolicy?.tierOverrides;
     const catalog = [...catalogById.values()].filter(entry => entry.capabilities.supportsStructuredOutput
       && preferredClaudeCatalogId(entry.id) === entry.id
       && !isKatanaGrokSelection(entry.id)
-      && (privileged || modelPricingTier(entry.id) !== "operator"));
+      && (privileged || modelPricingTier(entry.id, tierOverrides) !== "operator"));
     const models = catalog.map((entry) => {
       const configured = providerConfigured(entry.providerProfileId, env);
       const listing = listingByProvider.get(entry.providerProfileId);
-      const pricingTier = modelPricingTier(entry.id);
-      const entitled = isModelEntitled({ catalogId: entry.id }, { privileged, hasGameMasterPass, allowFrontier: true });
-      const frontierSeatCredits = frontierSeatCreditSchedule(entry.id);
+      const pricingTier = modelPricingTier(entry.id, tierOverrides);
+      const entitled = isModelEntitled({ catalogId: entry.id }, { privileged, hasGameMasterPass, allowFrontier: true }, tierOverrides);
+      const frontierSeatCredits = frontierSeatCreditSchedule(entry.id, tierOverrides);
       return {
       catalogId: entry.id,
       providerProfileId: entry.providerProfileId,
@@ -173,7 +178,23 @@ export async function providerModelInventory(
       frontierSeatCredits,
     };
     });
-  const settings = db ? await readModelLifecycle(db) : { cutoffs: {}, defaultManifest: undefined };
   const cutoffs = Object.fromEntries(Object.entries(settings.cutoffs).map(([id, { cutoffDate, replacementCatalogId }]) => [id, { cutoffDate, replacementCatalogId }]));
-  return { status, providers, models, cutoffs, defaultManifest: settings.defaultManifest, entitlements: { privileged, hasGameMasterPass } };
+  return {
+    status,
+    providers,
+    models,
+    cutoffs,
+    defaultManifest: modelPolicy?.globalDefault ?? settings.defaultManifest,
+    ...(modelPolicy
+      ? {
+          gameDefaults: {
+            influence: modelPolicy.influenceDefault,
+            influenceHouse: modelPolicy.influenceHouse,
+            werewolf: modelPolicy.werewolfDefault,
+            werewolfHouse: modelPolicy.werewolfHouse,
+          },
+        }
+      : {}),
+    entitlements: { privileged, hasGameMasterPass },
+  };
 }

@@ -170,7 +170,12 @@ export async function createWerewolfGame(db: DrizzleDB, userId: string, input: {
     || new Set(input.agentProfileIds).size !== input.agentProfileIds.length || input.agentProfileIds.length > count) {
     throw new WerewolfGameError("Choose distinct owned characters within the seat limit", 400);
   }
-  const modelRouting = await creationModelRouting(db, userId, { modelRouting: input.modelRouting, providerManifest: input.providerManifest });
+  const modelRouting = await creationModelRouting(
+    db,
+    userId,
+    { modelRouting: input.modelRouting, providerManifest: input.providerManifest },
+    { gameKind: "werewolf" },
+  );
   const providerManifest = modelRouting.defaultManifest;
   const gameId = randomUUID();
   const slug = await generateUniqueSlug(async (candidate) => (await db.select({ id: schema.games.id }).from(schema.games).where(eq(schema.games.slug, candidate))).length > 0);

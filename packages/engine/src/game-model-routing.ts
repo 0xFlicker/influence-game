@@ -68,6 +68,15 @@ export const FRONTIER_MODEL_CATALOG_IDS = Object.keys(FRONTIER_MODEL_ANCHOR_CRED
 
 export type ModelPricingTier = "free" | "pro_included" | "frontier" | "operator";
 
+export const MODEL_PRICING_TIERS = ["free", "pro_included", "frontier", "operator"] as const;
+
+export interface ModelTierOverride {
+  tier: ModelPricingTier;
+  frontierAnchorCredits?: number;
+}
+
+export type ModelTierOverrides = Readonly<Record<string, ModelTierOverride>>;
+
 export interface ModelEntitlementAccess {
   privileged?: boolean;
   hasGameMasterPass?: boolean;
@@ -87,11 +96,39 @@ export interface FrontierSeatCreditSchedule {
 const FREE_MODEL_SET = new Set<string>(FREE_MODEL_CATALOG_IDS);
 const PRO_INCLUDED_MODEL_SET = new Set<string>(PRO_INCLUDED_MODEL_CATALOG_IDS);
 
-export function modelPricingTier(catalogId: string): ModelPricingTier {
+export function defaultModelPricingTier(catalogId: string): ModelPricingTier {
   if (FREE_MODEL_SET.has(catalogId)) return "free";
   if (PRO_INCLUDED_MODEL_SET.has(catalogId)) return "pro_included";
   if (Object.hasOwn(FRONTIER_MODEL_ANCHOR_CREDITS, catalogId)) return "frontier";
   return "operator";
+}
+
+export function defaultFrontierAnchorCredits(catalogId: string): number | null {
+  return Object.hasOwn(FRONTIER_MODEL_ANCHOR_CREDITS, catalogId)
+    ? FRONTIER_MODEL_ANCHOR_CREDITS[catalogId]!
+    : null;
+}
+
+export function modelPricingTier(
+  catalogId: string,
+  overrides?: ModelTierOverrides,
+): ModelPricingTier {
+  const override = overrides && Object.hasOwn(overrides, catalogId) ? overrides[catalogId] : undefined;
+  if (override) return override.tier;
+  return defaultModelPricingTier(catalogId);
+}
+
+export function frontierAnchorCredits(
+  catalogId: string,
+  overrides?: ModelTierOverrides,
+): number | null {
+  const tier = modelPricingTier(catalogId, overrides);
+  if (tier !== "frontier") return null;
+  const override = overrides && Object.hasOwn(overrides, catalogId) ? overrides[catalogId] : undefined;
+  if (override && typeof override.frontierAnchorCredits === "number" && override.frontierAnchorCredits > 0) {
+    return override.frontierAnchorCredits;
+  }
+  return defaultFrontierAnchorCredits(catalogId) ?? 50;
 }
 
 export function frontierSeatPlayerCountMultiplier(playerCount: number): number {
@@ -107,25 +144,29 @@ export function quoteFrontierSeatCredits(input: {
   catalogId: string;
   gameKind: "influence" | "werewolf";
   playerCount: number;
+  overrides?: ModelTierOverrides;
 }): number {
-  const anchor = FRONTIER_MODEL_ANCHOR_CREDITS[input.catalogId];
-  if (anchor === undefined) return 0;
+  const anchor = frontierAnchorCredits(input.catalogId, input.overrides);
+  if (anchor === null) return 0;
   const castMultiplier = frontierSeatPlayerCountMultiplier(input.playerCount);
   const kindMultiplier = input.gameKind === "werewolf" ? 0.65 : 1.0;
   const raw = anchor * castMultiplier * kindMultiplier;
   return Math.max(10, Math.round(raw / 5) * 5);
 }
 
-export function frontierSeatCreditSchedule(catalogId: string): FrontierSeatCreditSchedule | null {
-  if (!Object.hasOwn(FRONTIER_MODEL_ANCHOR_CREDITS, catalogId)) return null;
+export function frontierSeatCreditSchedule(
+  catalogId: string,
+  overrides?: ModelTierOverrides,
+): FrontierSeatCreditSchedule | null {
+  if (frontierAnchorCredits(catalogId, overrides) === null) return null;
   return {
-    influence6p: quoteFrontierSeatCredits({ catalogId, gameKind: "influence", playerCount: 6 }),
-    influence8p: quoteFrontierSeatCredits({ catalogId, gameKind: "influence", playerCount: 8 }),
-    influence10p: quoteFrontierSeatCredits({ catalogId, gameKind: "influence", playerCount: 10 }),
-    influence12p: quoteFrontierSeatCredits({ catalogId, gameKind: "influence", playerCount: 12 }),
-    werewolf8p: quoteFrontierSeatCredits({ catalogId, gameKind: "werewolf", playerCount: 8 }),
-    werewolf10p: quoteFrontierSeatCredits({ catalogId, gameKind: "werewolf", playerCount: 10 }),
-    werewolf12p: quoteFrontierSeatCredits({ catalogId, gameKind: "werewolf", playerCount: 12 }),
+    influence6p: quoteFrontierSeatCredits({ catalogId, gameKind: "influence", playerCount: 6, overrides }),
+    influence8p: quoteFrontierSeatCredits({ catalogId, gameKind: "influence", playerCount: 8, overrides }),
+    influence10p: quoteFrontierSeatCredits({ catalogId, gameKind: "influence", playerCount: 10, overrides }),
+    influence12p: quoteFrontierSeatCredits({ catalogId, gameKind: "influence", playerCount: 12, overrides }),
+    werewolf8p: quoteFrontierSeatCredits({ catalogId, gameKind: "werewolf", playerCount: 8, overrides }),
+    werewolf10p: quoteFrontierSeatCredits({ catalogId, gameKind: "werewolf", playerCount: 10, overrides }),
+    werewolf12p: quoteFrontierSeatCredits({ catalogId, gameKind: "werewolf", playerCount: 12, overrides }),
   };
 }
 
@@ -192,11 +233,15 @@ function normalizeEntitlementAccess(access: boolean | ModelEntitlementAccess): R
   };
 }
 
-export function isModelEntitled(preference: ModelPreference, access: boolean | ModelEntitlementAccess): boolean {
+export function isModelEntitled(
+  preference: ModelPreference,
+  access: boolean | ModelEntitlementAccess,
+  overrides?: ModelTierOverrides,
+): boolean {
   if (preference === "default") return true;
   const resolved = normalizeEntitlementAccess(access);
   if (resolved.privileged) return true;
-  const tier = modelPricingTier(preference.catalogId);
+  const tier = modelPricingTier(preference.catalogId, overrides);
   if (tier === "free") return true;
   if (tier === "pro_included") return resolved.hasGameMasterPass;
   if (tier === "frontier") return resolved.allowFrontier;
@@ -229,11 +274,12 @@ export function assertModelEntitlement(
   preference: ModelPreference,
   access: boolean | ModelEntitlementAccess,
   cutoffs?: HouseModelCutoffs,
+  overrides?: ModelTierOverrides,
 ): void {
   if (preference === "default") return;
   assertCurrentSelection(preference.catalogId, cutoffs);
-  if (isModelEntitled(preference, access)) return;
-  const tier = modelPricingTier(preference.catalogId);
+  if (isModelEntitled(preference, access, overrides)) return;
+  const tier = modelPricingTier(preference.catalogId, overrides);
   if (tier === "pro_included") {
     throw new Error("This model requires Game Master Pass");
   }

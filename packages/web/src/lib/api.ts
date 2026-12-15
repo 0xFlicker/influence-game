@@ -927,6 +927,12 @@ export interface ProviderModelInventory {
   status: "complete" | "partial" | "unavailable";
   cutoffs?: import("@influence/engine/model-route-metadata").HouseModelCutoffs;
   defaultManifest?: import("@influence/engine/model-catalog").GameProviderManifest;
+  gameDefaults?: {
+    influence: import("@influence/engine/model-catalog").GameProviderManifest;
+    influenceHouse: import("@influence/engine/model-catalog").GameProviderManifest;
+    werewolf: import("@influence/engine/model-catalog").GameProviderManifest;
+    werewolfHouse: import("@influence/engine/model-catalog").GameProviderManifest;
+  };
   entitlements?: {
     privileged: boolean;
     hasGameMasterPass: boolean;
