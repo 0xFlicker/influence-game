@@ -162,31 +162,41 @@ export function layoutPuzzlerRoomCast(seats: readonly PuzzlerCastMember[]): Plac
   const backBodyHeight = count <= 8 ? 455 : 430;
   const frontFloor = 852;
   const backFloor = 772;
-  const aspectRatio = 0.58; // Standard House full-body transparent cutout aspect
+  const defaultAspectRatio = 2 / 3; // Standard House 1024x1536 full-body transparent cutout aspect
 
   return seats.map((seat, index) => {
     const isBack = twoRows && index < backCount;
     const rowIndex = isBack ? index : index - backCount;
     const centerX = isBack ? backCenters[rowIndex]! : frontCenters[rowIndex]!;
-    const height = isBack ? backBodyHeight : frontBodyHeight;
-    const width = Math.min(count >= 10 ? 310 : 360, height * aspectRatio);
+    const boxHeight = isBack ? backBodyHeight : frontBodyHeight;
+    const imageAspect =
+      seat.headPosition && seat.headPosition.sourceWidth > 0 && seat.headPosition.sourceHeight > 0
+        ? seat.headPosition.sourceWidth / seat.headPosition.sourceHeight
+        : defaultAspectRatio;
+    const boxWidth = Math.min(count >= 10 ? 320 : 380, boxHeight * imageAspect);
     const floorY = isBack ? backFloor : frontFloor;
-    const left = centerX - width / 2;
-    const top = floorY - height;
+    const left = centerX - boxWidth / 2;
+    const top = floorY - boxHeight;
+    // Match `object-fit: contain; object-position: 50% 100%` so head rect aligns exactly with the rendered face.
+    const drawScale = Math.min(boxWidth / imageAspect, boxHeight);
+    const drawHeight = drawScale;
+    const drawWidth = drawScale * imageAspect;
+    const drawLeft = left + (boxWidth - drawWidth) / 2;
+    const drawTop = top + (boxHeight - drawHeight);
     const rect = seat.headPosition?.rect ?? { x: 0.36, y: 0.04, width: 0.28, height: 0.17 };
     const head: SceneFrame = {
-      left: left + rect.x * width,
-      top: top + rect.y * height,
-      width: rect.width * width,
-      height: rect.height * height,
+      left: drawLeft + rect.x * drawWidth,
+      top: drawTop + rect.y * drawHeight,
+      width: rect.width * drawWidth,
+      height: rect.height * drawHeight,
     };
     return {
       seat,
       isBack,
       centerX,
       floorY,
-      width,
-      height,
+      width: boxWidth,
+      height: boxHeight,
       left,
       top,
       head,
@@ -399,7 +409,8 @@ function ComposedRoomCanvas({
 
   const targetPan = panForMember(activeMember);
   const startPan = previousMember ? panForMember(previousMember) : targetPan;
-  const cameraProgress = reducedMotion ? 1 : sceneCameraProgress(elapsedMs);
+  // During a pre-speech thought, `elapsedMs` stays at 0 while the thought plays; center the thinker immediately.
+  const cameraProgress = reducedMotion || thought ? 1 : sceneCameraProgress(elapsedMs);
   const panRatio = startPan + (targetPan - startPan) * cameraProgress;
   const offsetX = -panRatio * extraX;
   const offsetY = -extraY; // Pin floor bottom edge cleanly
@@ -535,7 +546,7 @@ function ComposedRoomCanvas({
       {/* Distant room background layer: strictly edge-pinned under ThinkingFocus */}
       <div
         data-thinking-camera="true"
-        className="absolute inset-0 overflow-hidden"
+        className="absolute inset-0"
         style={focus.backgroundStyle}
       >
         <RoomBackdrop
@@ -549,7 +560,7 @@ function ComposedRoomCanvas({
         {/* Foreground full-body character layer with layered 3D parallax */}
         <div
           data-thinking-foreground="true"
-          className="absolute inset-0 overflow-hidden"
+          className="absolute inset-0"
           style={focus.relativeForegroundStyle}
         >
           <div
@@ -775,21 +786,27 @@ function PuzzlerResultsStage({
                         className="flex w-24 shrink-0 flex-col items-center gap-1 rounded-xl border border-white/15 bg-black/65 p-2 text-center"
                       >
                         <div
-                          className="relative overflow-hidden rounded-full bg-[#242331]"
+                          className="relative"
                           style={{
                             width: tileSize,
                             height: tileSize,
-                            border: `2px solid ${isSelected ? "#f1ca83" : color}`,
                           }}
                         >
-                          {seat.avatarUrl || seat.fullBodyReferenceUrl || seat.portraitCrop ? (
-                            <HousePortrait source={seat} />
-                          ) : (
-                            <span className="flex h-full w-full items-center justify-center text-lg font-bold text-white">
-                              {puzzlerSeatSymbol(seats, seat.id)}
-                            </span>
-                          )}
-                          <span className="absolute bottom-0 right-0 rounded-full bg-black/85 px-1.5 text-[10px] font-bold tabular-nums text-[#f1ca83]">
+                          <div
+                            className="h-full w-full overflow-hidden rounded-full bg-[#242331]"
+                            style={{
+                              border: `2px solid ${isSelected ? "#f1ca83" : color}`,
+                            }}
+                          >
+                            {seat.avatarUrl || seat.fullBodyReferenceUrl || seat.portraitCrop ? (
+                              <HousePortrait source={seat} />
+                            ) : (
+                              <span className="flex h-full w-full items-center justify-center text-lg font-bold text-white">
+                                {puzzlerSeatSymbol(seats, seat.id)}
+                              </span>
+                            )}
+                          </div>
+                          <span className="absolute -bottom-1 -right-1 rounded-full border border-[#f1ca83]/50 bg-black/90 px-1.5 py-0.5 text-[10px] font-bold leading-none tabular-nums text-[#f1ca83]">
                             #{rank}
                           </span>
                         </div>

@@ -321,10 +321,20 @@ try {
         boardMode: testCase.boardMode,
       };
       const page = await browser.newPage({ viewport: { width, height } });
+      page.on("pageerror", (error) => console.error(`[parity-pageerror ${testCase.id}]`, error));
+      page.on("console", (msg) => {
+        if (msg.type() === "error") console.error(`[parity-console ${testCase.id}]`, msg.text());
+      });
       try {
         await page.goto(origin);
-        await page.locator("[data-puzzler-frame]").waitFor();
-        const sampleFrame = Math.min(20, Math.max(0, composition.durationInFrames - 1));
+        await page.locator("[data-puzzler-frame]").waitFor({ timeout: 15_000 });
+        await page.waitForFunction(() => {
+          const imgs = [...document.querySelectorAll("img")];
+          return imgs.every((img) => img.complete && img.naturalWidth > 0);
+        }, undefined, { timeout: 15_000 });
+        const sampleFrame = testCase.thinking
+          ? Math.min(Math.max(0, composition.durationInFrames - 1), Math.max(35, Math.floor(composition.durationInFrames * 0.45)))
+          : Math.min(20, Math.max(0, composition.durationInFrames - 1));
         await page.evaluate((frame) => window.puzzlerSeek(frame), sampleFrame);
         await page.waitForTimeout(150);
         await auditNoScroll(page);

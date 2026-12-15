@@ -89,12 +89,14 @@ function useAuthenticatedPuzzlerAssets(source: PuzzlerSource): PuzzlerSource {
   }, [authKey, authAssets]);
 
   return useMemo(() => {
-    if (!source.assets?.length || !Object.keys(resolvedUrls).length) return source;
+    if (!source.assets?.length) return source;
     return {
       ...source,
       assets: source.assets.map((asset) => ({
         ...asset,
-        url: resolvedUrls[asset.id] ?? asset.url,
+        url: needsAuthenticatedFetch(asset.url)
+          ? (resolvedUrls[asset.id] ?? "")
+          : asset.url,
       })),
     };
   }, [source, resolvedUrls]);
