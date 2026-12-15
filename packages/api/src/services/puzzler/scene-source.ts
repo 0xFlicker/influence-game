@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, lte } from "drizzle-orm";
+import { and, asc, desc, eq, gte, gt, lt, lte } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../../db";
 import { readJson } from "../payload-storage";
 import { canonicalDigest } from "@influence/engine/competitions/schemas";
@@ -10,6 +10,7 @@ import {
   type SceneMoment,
   type SceneRecipe,
   type SceneSpeech,
+  type SceneThinking,
 } from "@influence/engine/competitions/scene";
 import { restoreCompetitionPackage } from "../competitions/package-storage";
 import {
@@ -20,6 +21,7 @@ import {
   readMatchSceneManifest,
   readPackageEvent,
   type PackageCheckpoint,
+  type PackageDecisionPlan,
   type PackageRootEvent,
 } from "./package-runtime";
 import { puzzlerSourceAssets, resolveSceneBackground, type PuzzlerSourceAsset } from "./presentation-assets";
@@ -168,6 +170,49 @@ async function projectionInput(
   return { request, speech, result };
 }
 
+function audienceIncludesThinking(audience: PuzzlerAudience): boolean {
+  return audience.kind === "combined" || audience.kind === "operator";
+}
+
+async function loadAcceptedThinkingByEventSequence(
+  db: DB,
+  gameId: string,
+  fromSequenceExclusive: number,
+  throughSequenceInclusive: number,
+): Promise<Map<number, SceneThinking>> {
+  const map = new Map<number, SceneThinking>();
+  if (throughSequenceInclusive <= fromSequenceExclusive) return map;
+  const turns = await db
+    .select({
+      baseHead: schema.puzzlerTurns.baseHead,
+      plan: schema.puzzlerTurns.plan,
+      evidence: schema.puzzlerTurns.evidence,
+    })
+    .from(schema.puzzlerTurns)
+    .where(
+      and(
+        eq(schema.puzzlerTurns.gameId, gameId),
+        eq(schema.puzzlerTurns.status, "accepted"),
+        gte(schema.puzzlerTurns.baseHead, fromSequenceExclusive),
+        lt(schema.puzzlerTurns.baseHead, throughSequenceInclusive),
+      ),
+    )
+    .orderBy(asc(schema.puzzlerTurns.baseHead));
+
+  for (const turn of turns) {
+    if (!turn.evidence) continue;
+    const [plan, evidence] = await Promise.all([
+      readJson(turn.plan) as Promise<PackageDecisionPlan>,
+      readJson(turn.evidence) as Promise<{ candidate: unknown; inputHash: string; thinking?: unknown } | null>,
+    ]);
+    const text = typeof evidence?.thinking === "string" ? evidence.thinking.trim() : "";
+    if (text && plan?.actorId) {
+      map.set(turn.baseHead + 1, { actorId: plan.actorId, text });
+    }
+  }
+  return map;
+}
+
 async function projectSceneEvent(
   db: DrizzleDB,
   loaded: Loaded,
@@ -176,11 +221,13 @@ async function projectSceneEvent(
   audience: PuzzlerAudience,
   event: EventRow,
   presenter?: Presenter,
+  eventThinking?: SceneThinking,
 ) {
   const input = await projectionInput(db, loaded, artifact, audience, event);
   if (!input) return [];
   const { request, speech, result } = input;
   const { kind } = request;
+  const allowThinking = audienceIncludesThinking(audience) && Boolean(eventThinking);
   const original = await callPackage<SceneRecipe[]>(artifact, "present", request);
   async function render() {
     const recipes = presenter
@@ -199,6 +246,7 @@ async function projectSceneEvent(
     )
       throw new Error("A presentation must preserve each accepted scene and its actor");
     if (kind !== "play" && recipes.length !== 1) throw new Error(`Package ${kind} moment requires exactly one scene`);
+    let attachedPlayThinking = false;
     return recipes.map((recipe) => {
       if (recipe.kind !== kind) throw new Error("Package scene does not match its accepted moment");
       const scene =
@@ -217,7 +265,26 @@ async function projectSceneEvent(
             }
           : recipe;
       const backgroundAssetId = resolveSceneBackground(manifest.presentation, scene.backgroundAssetId);
-      return { scene: { ...scene, backgroundAssetId }, ...(speech && { speech }), ...(result && { result }) };
+      let thinking: SceneThinking | undefined;
+      if (allowThinking && eventThinking) {
+        if (scene.kind === "conversation" && speech && eventThinking.actorId === speech.speakerId) {
+          thinking = eventThinking;
+        } else if (
+          scene.kind === "play" &&
+          !attachedPlayThinking &&
+          scene.actorId !== undefined &&
+          eventThinking.actorId === scene.actorId
+        ) {
+          thinking = eventThinking;
+          attachedPlayThinking = true;
+        }
+      }
+      return {
+        scene: { ...scene, backgroundAssetId },
+        ...(speech && { speech }),
+        ...(thinking && { thinking }),
+        ...(result && { result }),
+      };
     });
   }
   return presenter ? validatePresenter(render) : render();
@@ -450,9 +517,21 @@ async function derive(
     });
     return response.observation;
   }
+  const thinkingBySequence = audienceIncludesThinking(audience)
+    ? await loadAcceptedThinkingByEventSequence(db, gameId, cache?.head ?? 0, row.head)
+    : new Map<number, SceneThinking>();
   for (const [index, event] of rows.entries()) {
     signal?.throwIfAborted();
-    const scenes = await projectSceneEvent(db, loaded, artifact, manifest, audience, event, presenter);
+    const scenes = await projectSceneEvent(
+      db,
+      loaded,
+      artifact,
+      manifest,
+      audience,
+      event,
+      presenter,
+      thinkingBySequence.get(event.sequence),
+    );
     for (const [i, moment] of scenes.entries()) {
       const ordinal = moments.length + 1;
       const scene = { ...moment, ordinal, id: `event-${event.sequence}-${i + 1}` };

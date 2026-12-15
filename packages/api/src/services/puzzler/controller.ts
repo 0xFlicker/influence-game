@@ -63,11 +63,19 @@ async function execute(db: DrizzleDB, gameId: string, controller: AbortControlle
       context = { stage: "provider_decision", slot: plan.slot, actorId: plan.actorId };
       const [turn] = await db.select().from(schema.puzzlerTurns).where(and(eq(schema.puzzlerTurns.gameId, gameId), eq(schema.puzzlerTurns.slot, plan.slot)));
       let candidate: unknown;
-      if (turn?.status === "captured" && turn.evidence) candidate = (await readJson(turn.evidence) as { candidate: unknown }).candidate;
-      else candidate = await (await import("./package-provider")).executePackageProviderDecision(run, plan);
+      let thinking: string | undefined;
+      if (turn?.status === "captured" && turn.evidence) {
+        const captured = await readJson(turn.evidence) as { candidate: unknown; thinking?: string };
+        candidate = captured.candidate;
+        thinking = typeof captured.thinking === "string" ? captured.thinking : undefined;
+      } else {
+        const executed = await (await import("./package-provider")).executePackageProviderDecision(run, plan);
+        candidate = executed.decision;
+        thinking = executed.thinking;
+      }
       signal.throwIfAborted(); if (leaseError) throw leaseError;
       context = { stage: "submit_decision", slot: plan.slot, actorId: plan.actorId };
-      await submitPackageDecision(run, plan, candidate);
+      await submitPackageDecision(run, plan, candidate, thinking);
     }
     // The result closed the lease. A projection failure must not replay paid turns.
     clearInterval(heartbeat);

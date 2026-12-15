@@ -16,7 +16,16 @@ import { puzzlerCharacterContext, type PuzzlerCharacter } from "./character";
 
 type DB = Pick<DrizzleDB, "select">;
 export type SceneManifest = CompetitionManifest & { game: CompetitionGameConfiguration; presentation: ScenePresentationManifest };
-export interface PackageMatchInput { sdk: 3; purpose: "play" | "qualification"; initialize: PackageInput; seats: PuzzlerSeat[]; maxProviderCostUsd?: number; checkDigest?: string }
+export type PuzzlerReasoningEffort = "low" | "medium" | "high";
+export interface PackageMatchInput {
+  sdk: 3;
+  purpose: "play" | "qualification";
+  initialize: PackageInput;
+  seats: PuzzlerSeat[];
+  maxProviderCostUsd?: number;
+  reasoningEffort?: PuzzlerReasoningEffort;
+  checkDigest?: string;
+}
 /** One installed artifact per owner lease. Every call still runs in a new sandbox. */
 export interface PackageRun {
   db: DrizzleDB;
@@ -308,7 +317,7 @@ export async function validatePackageDecision(run: PackageRun, plan: PackageDeci
   await evaluatePackageDecision(artifact, checkpoint, plan, candidate);
 }
 
-export async function submitPackageDecision(run: PackageRun, original: PackageDecisionPlan, candidate: unknown) {
+export async function submitPackageDecision(run: PackageRun, original: PackageDecisionPlan, candidate: unknown, thinking?: string) {
   const { db, gameId, epoch, artifact } = run;
   const { row, input, checkpoint } = await loadPackageMatch(db, gameId, run.input);
   const slot = original.slot, inputHash = canonicalDigest(original);
@@ -344,7 +353,12 @@ export async function submitPackageDecision(run: PackageRun, original: PackageDe
     return;
   }
   const identity = { slot, inputHash, candidateHash };
-  if (await captureDecision(db, gameId, epoch, row.head, identity, await verifiedJson({ candidate, inputHash }))) return;
+  const trimmedThinking = typeof thinking === "string" && thinking.trim().length > 0 ? thinking.trim() : undefined;
+  if (await captureDecision(db, gameId, epoch, row.head, identity, await verifiedJson({
+    candidate,
+    inputHash,
+    ...(trimmedThinking && { thinking: trimmedThinking }),
+  }))) return;
   if (accepted.kind === "speech") {
     await commit(db, gameId, epoch, row.head, { ...checkpoint, director: accepted.director }, { kind: "communication", operation: "contribute", input: accepted.submission }, identity);
   } else {

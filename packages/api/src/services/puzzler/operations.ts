@@ -16,17 +16,19 @@ import { currentRulesCheck, requireRulesCheck } from "../competitions/qualificat
 import { assertModelMatch, PuzzlerError, type PuzzlerSeat } from "./journal";
 import { withCloudGameLaunch } from "../cloud-job-dispatcher";
 import { checkGameStartAdmissionInTransaction } from "../deployment-admission";
-import { createPackageMatch, loadPackageAdmission, sceneManifest } from "./package-runtime";
+import { createPackageMatch, loadPackageAdmission, sceneManifest, type PuzzlerReasoningEffort } from "./package-runtime";
 import { readPuzzlerSceneView } from "./scene-source";
 import { executionDeadline, PUZZLER_EXECUTION_WINDOW_MS } from "./execution-window";
 
 const id = { type: "string", minLength: 1, maxLength: 200 };
+const reasoningEffortSchema = { enum: ["low", "medium", "high"] };
 export const createPuzzlerInputSchema = objectSchema({ requestId: id, versionDigest: id, seed: id, commission: houseCommissionSchema,
   seats: { type: "array", ...competitionRosterBounds, items: objectSchema({ model: id, agentProfileId: id }) },
   maxProviderCostUsd: { type: "number", exclusiveMinimum: 0 }, qualification: { type: "boolean" },
-}, ["maxProviderCostUsd", "qualification"]);
+  reasoningEffort: reasoningEffortSchema,
+}, ["maxProviderCostUsd", "qualification", "reasoningEffort"]);
 export const runPuzzlerInputSchema = objectSchema({ policy: { const: "models" } });
-export interface CreatePuzzlerInput { requestId: string; versionDigest: string; seed: string; commission: HouseCommission; seats: Array<{ model: string; agentProfileId: string }>; maxProviderCostUsd?: number; qualification?: boolean }
+export interface CreatePuzzlerInput { requestId: string; versionDigest: string; seed: string; commission: HouseCommission; seats: Array<{ model: string; agentProfileId: string }>; maxProviderCostUsd?: number; qualification?: boolean; reasoningEffort?: PuzzlerReasoningEffort }
 export function decodePuzzlerRequest<T>(schema: object, value: unknown, label: string): T {
   try { return validateValue<T>(schema, value, label); }
   catch (error) { throw new PuzzlerError(error instanceof Error ? error.message : `Invalid ${label}`, 400); }
@@ -74,6 +76,7 @@ async function existingOperatorPuzzlerMatch(db: DrizzleDB, ownerId: string, inpu
   const { row, input: frozen } = await loadPackageAdmission(db, previous.gameId);
   const choices = frozen.seats.map(({ model, agentProfileId }) => ({ model, agentProfileId }));
   if (input.maxProviderCostUsd !== frozen.maxProviderCostUsd ||
+      input.reasoningEffort !== frozen.reasoningEffort ||
       canonicalDigest(input.seats) !== canonicalDigest(choices)) throw new PuzzlerError("Request ID has different frozen inputs");
   const initialize = { ...frozen.initialize, seed: input.seed, commission: input.commission };
   const retryInput = { ...frozen, initialize, purpose: input.qualification ? "qualification" : "play" };
@@ -135,6 +138,7 @@ export async function createOperatorPuzzlerMatch(db: DrizzleDB, ownerId: string,
     const initialize = { roster, seed: input.seed, config: game.config, commission: input.commission };
     const gameId = await createPackageMatch(db, ownerId, input.requestId, { packageDigest: digest, manifest }, { sdk: 3, purpose, initialize, seats,
       ...(input.maxProviderCostUsd !== undefined && { maxProviderCostUsd: input.maxProviderCostUsd }),
+      ...(input.reasoningEffort !== undefined && { reasoningEffort: input.reasoningEffort }),
       ...(check && { checkDigest: check.reference.sha256 }) });
     return { gameId };
   } catch (error) {

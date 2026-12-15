@@ -172,26 +172,42 @@ describe("Trace MCP JSON-RPC server", () => {
     );
   });
 
-  test("trace discovery, inspection and direct manifest IDs exclude restricted games", async () => {
+  test("trace discovery keeps ordinary durable runs scoped while unlocking Puzzler only for authorized operators", async () => {
     const db = await setupTestDB();
     const ordinary = await insertGame(db, { slug: "ordinary" });
-    const gameId = await insertGame(db, { slug: "operator-only" });
-    await db.update(schema.games).set({ gameKind: "puzzler", createdAt: "2099-01-01" }).where(eq(schema.games.id, gameId));
-    const manifestId = randomUUID();
+    const puzzlerId = await insertGame(db, { slug: "operator-only" });
+    await db.update(schema.games).set({ gameKind: "puzzler", createdAt: "2099-01-02" }).where(eq(schema.games.id, puzzlerId));
+    const puzzlerManifestId = randomUUID();
     await db.insert(schema.gameEvidenceManifests).values({
-      id: manifestId, gameId, ownerEpoch: await insertOwner(db, gameId),
+      id: puzzlerManifestId, gameId: puzzlerId, ownerEpoch: await insertOwner(db, puzzlerId),
       evidenceType: PRIVATE_TRACE_EVIDENCE_TYPE, retentionClass: "debug",
       accessScope: "producer_admin", redactionStatus: "active", metadata: {},
-      createdAt: "2026-08-19T12:00:00.000Z",
+      createdAt: "2026-08-19T12:00:01.000Z",
     });
     const model = new PrivateTraceReadModel(db);
     expect((await model.listDurableRuns(1)).map(row => row.id)).toEqual([ordinary]);
-    for (const key of [gameId, "operator-only"]) {
-      expect(await model.resolveGameId(key)).toBeNull();
-      expect(await model.inspectDurableRun(key)).toBeNull();
-      expect(await model.listManifests(key)).toMatchObject({ totalCount: 0, manifests: [] });
+    expect(await model.inspectDurableRun(puzzlerId)).toBeNull();
+
+    // Puzzler fails closed for unauthorized callers and succeeds for producer/sysop/manage_competitions.
+    const unauthorized = { roles: ["player"], permissions: [] as string[] };
+    for (const key of [puzzlerId, "operator-only"]) {
+      expect(await model.resolveGameId(key, unauthorized)).toBeNull();
+      expect(await model.listManifests(key, { accessor: unauthorized })).toMatchObject({ totalCount: 0, manifests: [] });
     }
-    expect(await model.readContent(manifestId)).toMatchObject({ ok: false, status: "not_found" });
+    expect(await model.readContent(puzzlerManifestId, { accessor: unauthorized })).toMatchObject({ ok: false, status: "denied" });
+
+    for (const authorized of [
+      { roles: ["producer"] },
+      { roles: ["sysop"] },
+      { permissions: ["manage_competitions"] },
+    ]) {
+      expect(await model.resolveGameId(puzzlerId, authorized)).toBe(puzzlerId);
+      expect(await model.listManifests(puzzlerId, { accessor: authorized })).toMatchObject({
+        ok: true,
+        totalCount: 1,
+        manifests: [{ id: puzzlerManifestId }],
+      });
+    }
   });
 
   test("local server paginates without a production JWT secret", async () => {

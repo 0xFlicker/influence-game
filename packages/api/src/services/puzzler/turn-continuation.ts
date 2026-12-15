@@ -8,6 +8,13 @@ export interface HistoryEntry {
   lookupResult?: string;
 }
 
+export interface PriorTurnEntry {
+  user: ModelInvocationMessage;
+  assistant: ModelInvocationMessage;
+  revision: number;
+  compactableSpans?: readonly string[];
+}
+
 export function retainedLookup(assistant: ModelInvocationMessage, revision: number, { candidate, result }: PackageReadReceipt,
   remainingReads: number, preview?: NonNullable<ModelInvocationMessage["images"]>[number]): HistoryEntry {
   const text = "Accepted tool result.\n" + JSON.stringify({ request: candidate, result, remainingReads });
@@ -24,11 +31,53 @@ export function turnMessages(entries: readonly HistoryEntry[], adapted: boolean)
   });
 }
 
-/** Previous subcalls are immutable for the lifetime of this decision, including on restart. */
-export function frozenTurnContext(initial: ModelInvocationMessage[], history: string[], completed: HistoryEntry[]) {
-  const messages = [...initial];
-  const contextSpans: Array<NonNullable<ModelInvocation["contextSpans"]>[number]> = history.map(text => ({ text, format: "json" }));
-  const adapted = completed.some(entry => entry.revision > 0);
+/**
+ * Previous turns and subcalls are immutable for the lifetime of this decision,
+ * including on restart. Keeps message[0] (system) stable and places accepted
+ * prior seat turns ahead of the current user turn in append-only order so
+ * providers reuse the KV prefix and receive native reasoning continuations.
+ */
+export function frozenTurnContext(
+  initial: ModelInvocationMessage[],
+  history: string[],
+  completed: HistoryEntry[],
+  priorTurns: readonly PriorTurnEntry[] = [],
+) {
+  const adapted =
+    priorTurns.some(entry => entry.revision > 0) ||
+    completed.some(entry => entry.revision > 0);
+  const contextSpans: Array<NonNullable<ModelInvocation["contextSpans"]>[number]> = [];
+
+  if (priorTurns.length === 0) {
+    const messages = [...initial];
+    contextSpans.push(...history.map(text => ({ text, format: "json" as const })));
+    for (const entry of completed) {
+      messages.push(...turnMessages([entry], adapted));
+      if (entry.lookupResult) contextSpans.push({ text: entry.lookupResult, format: "json", messageIndex: messages.length - 1 });
+    }
+    return { messages, contextSpans };
+  }
+
+  const messages: ModelInvocationMessage[] = [];
+  if (initial[0]) messages.push(initial[0]);
+  for (const prior of priorTurns) {
+    const priorUserIndex = messages.length;
+    messages.push(prior.user);
+    if (prior.compactableSpans?.length) {
+      for (const span of prior.compactableSpans) {
+        if (span.length >= 128) contextSpans.push({ text: span, format: "json", messageIndex: priorUserIndex });
+      }
+    } else if (typeof prior.user.content === "string" && prior.user.content.length >= 512) {
+      contextSpans.push({ text: prior.user.content, format: "text", messageIndex: priorUserIndex });
+    }
+    const { continuation: _continuation, ...plainAssistant } = prior.assistant;
+    messages.push(!adapted && prior.revision === 0 ? prior.assistant : plainAssistant);
+  }
+  const currentUserIndex = messages.length;
+  messages.push(...initial.slice(1));
+  for (const text of history) {
+    contextSpans.push({ text, format: "json", messageIndex: currentUserIndex });
+  }
   for (const entry of completed) {
     messages.push(...turnMessages([entry], adapted));
     if (entry.lookupResult) contextSpans.push({ text: entry.lookupResult, format: "json", messageIndex: messages.length - 1 });

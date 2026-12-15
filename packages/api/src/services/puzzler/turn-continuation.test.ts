@@ -88,3 +88,22 @@ test("prior corrections stay with their own lookup, and replay binds both result
     { text: '"blocked"', format: "json", messageIndex: 7 },
   ]);
 });
+
+test("carries prior seat turns with native reasoning continuations in stable prefix order and strips on adaptation", () => {
+  const priorUser: ModelInvocationMessage = { role: "user", content: "Turn 1 state: " + "x".repeat(600) };
+  const priorTurns = [{ user: priorUser, assistant, revision: 0 }];
+  const fresh = frozenTurnContext(initial, ['["turn2-history"]'], [], priorTurns);
+  expect(fresh.messages.map(m => m.role)).toEqual(["system", "user", "assistant", "user"]);
+  expect(fresh.messages[0]).toEqual(initial[0]);
+  expect(fresh.messages[1]).toEqual(priorUser);
+  expect(fresh.messages[2]!.continuation).toEqual(assistant.continuation);
+  expect(fresh.messages[3]).toEqual(initial[1]);
+  expect(fresh.contextSpans).toEqual([
+    { text: priorUser.content!, format: "text", messageIndex: 1 },
+    { text: '["turn2-history"]', format: "json", messageIndex: 3 },
+  ]);
+
+  const adapted = frozenTurnContext(initial, [], [], [{ user: priorUser, assistant, revision: 1 }]);
+  expect(adapted.messages[2]!.continuation).toBeUndefined();
+  expect(adapted.messages[2]!.content).toBe(assistant.content);
+});

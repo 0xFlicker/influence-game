@@ -99,6 +99,7 @@ interface Arguments {
   seed: string;
   outcome: OutcomeRequirement;
   maxProviderCostUsd?: number;
+  reasoningEffort?: "low" | "medium" | "high";
   seats: { profileRef: string; model: string }[];
 }
 
@@ -181,6 +182,7 @@ async function perform(db: DrizzleDB, userId: string, name: PuzzlerToolName, arg
           consequence: { kind: "record_result" },
         },
         ...(args.maxProviderCostUsd !== undefined && { maxProviderCostUsd: args.maxProviderCostUsd }),
+        ...(args.reasoningEffort !== undefined && { reasoningEffort: args.reasoningEffort }),
       });
       return { recordingRef: shortRef("g", match.gameId) };
     }

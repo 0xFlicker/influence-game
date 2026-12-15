@@ -4,7 +4,8 @@ import { acceptContribution, communicationOpportunityContract, createDirector, n
 import { competitionRoster } from "@influence/engine/competitions/manifest";
 import { nativeCompetitionSchema } from "@influence/engine/competitions/provider-schema";
 import { validateValue } from "@influence/engine/competitions/schemas";
-import { puzzlerCharacterContext, puzzlerCompactionCharacter } from "./character";
+import { audioDeliveryGuidance } from "@influence/engine/audio-delivery";
+import { puzzlerCharacterContext, puzzlerCompactionCharacter, PUZZLER_THINKING_CONTENT_GUIDANCE, withPuzzlerPromptGuidance } from "./character";
 
 describe("Puzzler frozen common identity", () => {
   const context = { system: "House game rules", user: '{"dialogue":["visible claim"]}', compactableHistory: ['["visible claim"]'] };
@@ -57,5 +58,11 @@ describe("Puzzler frozen common identity", () => {
   test("previously frozen inputs without a common-character snapshot retain their exact context", () => {
     expect(puzzlerCharacterContext(context, "p1", [{ id: "p1", name: "old name" }])).toEqual({ context });
     expect(() => puzzlerCharacterContext(context, "absent", seats)).toThrow("no frozen actor");
+  });
+  test("injects thinking and audio delivery guidance without duplicating on reapplication", () => {
+    const result = puzzlerCharacterContext(context, "p1", seats);
+    expect(result.context.system).toContain(PUZZLER_THINKING_CONTENT_GUIDANCE);
+    expect(result.context.system).toContain(audioDeliveryGuidance());
+    expect(withPuzzlerPromptGuidance(result.context.system)).toBe(result.context.system);
   });
 });

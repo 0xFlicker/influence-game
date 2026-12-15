@@ -1,0 +1,764 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
+import {
+  classifyProviderError,
+  DEFAULT_MODEL_CATALOG_ID,
+  modelCatalogEntryById,
+  resolveProviderManifest,
+  type LlmProviderRuntime,
+  type ModelInvocation,
+  type ProviderModelOutcome,
+} from "@influence/engine";
+import { audioDeliveryGuidance } from "@influence/engine/audio-delivery";
+import { defaultCompetitionBackgroundId } from "@influence/engine/competitions/backgrounds";
+import {
+  acceptContribution,
+  createDirector,
+  nextOpportunity,
+  openWindow,
+  profiledWindow,
+  registerAllocation,
+} from "@influence/engine/competitions/communication";
+import { schema } from "../db";
+import { packAuthorDraft } from "../services/competitions/authoring/author-contract";
+import { authoredCommission } from "../services/competitions/authoring/package";
+import { fixtureAudit, fixtureDesign } from "../services/competitions/authoring/test-fixtures";
+import { restoreCompetitionPackage } from "../services/competitions/package-storage";
+import { compileAndInstall, competitionRepositoryRoot } from "../services/competitions/portable-jobs";
+import { parsePortablePackage } from "../services/competitions/portable-package";
+import { storePayload } from "../services/payload-storage";
+import { readEvidenceManifest } from "../services/evidence-access";
+import { readHouseGameThinking } from "../services/house-game-inspection";
+import { houseContent } from "../game-mcp/house-contracts";
+import { ProductionGameMcpReadModel } from "../game-mcp/read-model";
+import { PrivateTraceReadModel } from "../services/private-trace-read-model";
+import type { PrivateTracePutObjectInput, PrivateTraceStorageAdapter } from "../services/private-trace-storage";
+import { PUZZLER_THINKING_CONTENT_GUIDANCE } from "../services/puzzler/character";
+import { claimPuzzler } from "../services/puzzler/journal";
+import { createOperatorPuzzlerMatch } from "../services/puzzler/operations";
+import {
+  buildPuzzlerSeatMemoryRecords,
+  createPuzzlerToolExecutor,
+  executePackageProviderDecision,
+  puzzlerPromptCacheKey,
+  resolvePuzzlerReasoningEffort,
+} from "../services/puzzler/package-provider";
+import {
+  createPackageMatch,
+  initializePackageMatch,
+  loadPackageAdmission,
+  preparePackageDecision,
+  submitPackageDecision,
+} from "../services/puzzler/package-runtime";
+import { readPuzzlerSceneSource } from "../services/puzzler/scene-source";
+import { grantTestAuthority } from "./rbac-fixtures";
+import { setupTestDB } from "./test-utils";
+
+const originalEnv = {
+  OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+  LINODE_PRIVATE_CONTENT_BUCKET: process.env.LINODE_PRIVATE_CONTENT_BUCKET,
+};
+
+class MemoryTraceStorage implements PrivateTraceStorageAdapter {
+  private readonly objects = new Map<string, { body: Uint8Array; contentType?: string }>();
+  async putObject(input: PrivateTracePutObjectInput): Promise<{ etag?: string }> {
+    this.objects.set(`${input.bucket}/${input.key}`, {
+      body: new TextEncoder().encode(input.body),
+      contentType: input.contentType,
+    });
+    return { etag: "memory-etag" };
+  }
+  async headObject(input: { bucket: string; key: string }): Promise<{ contentLength?: number; contentType?: string }> {
+    const obj = this.objects.get(`${input.bucket}/${input.key}`);
+    if (!obj) throw new Error("NotFound");
+    return { contentLength: obj.body.byteLength, contentType: obj.contentType };
+  }
+  async getObject(input: { bucket: string; key: string; offsetBytes?: number; maxBytes?: number }): Promise<{ bodyBytes: Uint8Array; contentLength?: number; contentType?: string }> {
+    const obj = this.objects.get(`${input.bucket}/${input.key}`);
+    if (!obj) throw new Error("NotFound");
+    const start = input.offsetBytes ?? 0;
+    const end = input.maxBytes === undefined ? obj.body.byteLength : Math.min(obj.body.byteLength, start + input.maxBytes);
+    return { bodyBytes: obj.body.subarray(start, end), contentLength: obj.body.byteLength, contentType: obj.contentType };
+  }
+  async deleteObject(input: { bucket: string; key: string }): Promise<void> {
+    this.objects.delete(`${input.bucket}/${input.key}`);
+  }
+}
+
+afterEach(() => {
+  for (const [key, value] of Object.entries(originalEnv)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+});
+
+const agenticFixtureSource = `
+import { profiledWindow } from "./competitions/communication";
+import { packageOperations } from "./competitions/package-contract";
+import { CompetitionRuntimeError } from "./competitions/protocol";
+import { objectSchema } from "./competitions/schemas";
+
+const integer = { type: "integer" };
+const state = objectSchema({ stage: { enum: ["comm", "play1", "play2", "done"] }, score: integer });
+const action = objectSchema({ kind: { const: "advance" }, note: { type: "string", minLength: 1 } });
+const empty = objectSchema({});
+
+export const modules = packageOperations({
+  configSchema: objectSchema({ tokenValue: integer }),
+  stateSchema: state,
+  observationSchema: state,
+  eventSchema: objectSchema({ stage: { enum: ["comm", "play1", "play2", "done"] }, score: integer, secretTag: { type: "string" } }, ["secretTag"]),
+  actionSchema: action,
+  automaticSchema: { type: "null" },
+  lookupInputSchema: empty,
+  lookupResultSchema: objectSchema({ hint: { type: "string" }, score: integer }),
+  implement: {
+    initialize: ({ config }) => ({
+      state: { stage: "comm", score: config.tokenValue },
+      events: [{ stage: "comm", score: config.tokenValue }],
+    }),
+    next: ({ state }) => {
+      if (state.stage === "comm") {
+        const lobby = profiledWindow("w-lobby", "lobby", "single", ["p1", "p2", "p3", "p4"]);
+        return {
+          kind: "communication",
+          phaseId: "salon-1",
+          policyId: "lobby-chat",
+          windows: [
+            {
+              purpose: "Negotiate openly before taking actions.",
+              window: lobby.window,
+              allocation: lobby.allocation,
+            },
+          ],
+        };
+      }
+      if (state.stage === "play1") {
+        return {
+          kind: "decision",
+          actorId: "p1",
+          opportunityId: "act-1",
+          instructions: "Inspect board or advance step 1.",
+          actionSchema: action,
+          tools: [{ id: "peek", label: "Peek vault", inputSchema: empty }],
+        };
+      }
+      if (state.stage === "play2") {
+        return {
+          kind: "decision",
+          actorId: "p1",
+          opportunityId: "act-2",
+          instructions: "Finish step 2.",
+          actionSchema: action,
+          tools: [{ id: "peek", label: "Peek vault", inputSchema: empty }],
+        };
+      }
+      return { kind: "terminal" };
+    },
+    propose: ({ state, command }) => {
+      if (command.kind === "communication_completed") {
+        return { state: { stage: "play1", score: state.score }, events: [{ stage: "play1", score: state.score }] };
+      }
+      if (command.kind === "action") {
+        if (command.actorId !== "p1") throw new CompetitionRuntimeError("invalid_action", "Only p1 acts");
+        if (state.stage === "play1") {
+          return {
+            state: { stage: "play2", score: state.score + 5 },
+            events: [{ stage: "play2", score: state.score + 5, secretTag: "vault-opened-by-p1" }],
+          };
+        }
+        if (state.stage === "play2") {
+          return {
+            state: { stage: "done", score: state.score + 10 },
+            events: [{ stage: "done", score: state.score + 10 }],
+          };
+        }
+      }
+      throw new CompetitionRuntimeError("invalid_action", "Unsupported command");
+    },
+    replay: ({ events }) => {
+      const last = events.at(-1);
+      return { state: { stage: last.stage, score: last.score } };
+    },
+    observe: ({ state, events }) => ({
+      observation: state,
+      visibleEvents: events,
+    }),
+    context: ({ actorId, opportunity }) => ({
+      system: "Agentic Fixture Rules",
+      user: JSON.stringify({ actorId, opportunity: opportunity.instructions }),
+      compactableHistory: [],
+    }),
+    lookup: ({ observation }) => ({ data: { hint: "vault-code-77", score: observation.score } }),
+    present: ({ kind, observation }) => {
+      if (kind === "rules") return [{ kind: "rules", title: "Vault Rules", rules: ["Negotiate and advance."] }];
+      if (kind === "conversation") return [{ kind: "conversation", title: "Vault Salon" }];
+      if (kind === "results") return [{ kind: "results", title: "Final Standings" }];
+      if (observation.stage === "play2" || observation.stage === "done") {
+        return [{ kind: "play", title: "Vault Move", action: "Advance", actorId: "p1", text: "p1 advanced." }];
+      }
+      return [];
+    },
+    result: () => ({ orderedPlayerIds: ["p1", "p2", "p3", "p4"] }),
+  },
+});
+`;
+
+const fixtureDesignWithComm = {
+  ...fixtureDesign,
+  communication: [
+    {
+      id: "lobby-chat",
+      maxOccurrences: 2,
+      windows: [{ kind: "lobby" as const, profile: "single" as const }],
+    },
+  ],
+};
+
+function makeMockRuntime(
+  modelCatalogId: string,
+  handler: (invocation: ModelInvocation) => Promise<ProviderModelOutcome>,
+  overrides?: { supportsTools?: boolean; allowedReasoningEfforts?: readonly ("low" | "medium" | "high")[] },
+): LlmProviderRuntime {
+  const entry = modelCatalogEntryById(modelCatalogId)!;
+  const pendingInvocations = new Map<string, ModelInvocation>();
+  let compileSeq = 0;
+  return {
+    catalogId: entry.id,
+    providerProfileId: entry.providerProfileId,
+    modelId: entry.modelId,
+    modelCapabilities: {
+      ...entry.capabilities,
+      ...(overrides?.supportsTools !== undefined && { supportsTools: overrides.supportsTools }),
+    },
+    reasoningPolicy: "medium",
+    allowedReasoningEfforts: overrides?.allowedReasoningEfforts ?? ["low", "medium", "high"],
+    position: 0,
+    role: "primary",
+    adapter: {
+      id: "mock-puzzler-adapter",
+      validate: () => ({ compatible: true }),
+      classifyError: classifyProviderError,
+      compile: (invocation) => {
+        const key = `req_${++compileSeq}`;
+        pendingInvocations.set(key, invocation);
+        return {
+          transport: "openai.responses",
+          body: {
+            key,
+            messages: invocation.messages,
+            ...(invocation.promptCache && { promptCache: invocation.promptCache }),
+            ...(invocation.reasoning && { reasoning: invocation.reasoning }),
+            ...(invocation.tools && { tools: invocation.tools }),
+          },
+        };
+      },
+      dispatch: async (request) => {
+        const { key } = request.body as { key: string };
+        const invocation = pendingInvocations.get(key)!;
+        return handler(invocation);
+      },
+    },
+  };
+}
+
+describe("Puzzler host-owned agentic reasoning, thinking capture, and producer trace unlock", () => {
+  test("resolves reasoning effort defaulting to medium with clean fallback and operator overrides", () => {
+    expect(resolvePuzzlerReasoningEffort([{ allowedReasoningEfforts: ["low", "medium", "high"] }])).toEqual({ effort: "medium" });
+    expect(resolvePuzzlerReasoningEffort([{ allowedReasoningEfforts: ["low", "medium", "high"] }], "high")).toEqual({ effort: "high" });
+    expect(resolvePuzzlerReasoningEffort([{ allowedReasoningEfforts: ["low", "medium", "high"] }], "low")).toEqual({ effort: "low" });
+    expect(resolvePuzzlerReasoningEffort([{ allowedReasoningEfforts: ["low"] }])).toEqual({ effort: "low" });
+    expect(resolvePuzzlerReasoningEffort([{ allowedReasoningEfforts: ["low"] }], "high")).toEqual({ effort: "low" });
+    expect(resolvePuzzlerReasoningEffort([{ allowedReasoningEfforts: undefined }])).toBeUndefined();
+    expect(puzzlerPromptCacheKey("game-42", "p3")).toBe("puzzler:game-42:p3");
+  });
+
+  test("seat-memory search_memory enforces hard seat isolation and never leaks foreign whispers", async () => {
+    const roster = ["p1", "p2", "p3", "p4"];
+    const seats = [
+      { id: "p1", name: "Aster" },
+      { id: "p2", name: "Briar" },
+      { id: "p3", name: "Cinder" },
+      { id: "p4", name: "Dusk" },
+    ];
+    const lobby = profiledWindow("lobby-1", "lobby", "single", roster);
+    const whisper = profiledWindow("whisper-1", "whisper", "single", ["p1", "p2"]);
+    let director = createDirector(roster);
+    director = openWindow(registerAllocation(director, lobby.allocation), lobby.window);
+    const lobbyOpp = nextOpportunity(director, lobby.window.id)!;
+    director = acceptContribution(director, {
+      actorId: lobbyOpp.actorId,
+      opportunityId: lobbyOpp.id,
+      submissionId: "sub-lobby-1",
+      decision: { kind: "speech", addressedPlayerId: "p2", replyTo: null, text: "Everyone agreed to protect the northern bridge." },
+    });
+    for (let idx = 2; ; idx++) {
+      const next = nextOpportunity(director, lobby.window.id);
+      if (!next) break;
+      director = acceptContribution(director, {
+        actorId: next.actorId,
+        opportunityId: next.id,
+        submissionId: `sub-lobby-${idx}`,
+        decision: { kind: "pass" },
+      });
+    }
+    director = openWindow(registerAllocation(director, whisper.allocation), whisper.window);
+    const whisperOpp = nextOpportunity(director, whisper.window.id)!;
+    director = acceptContribution(director, {
+      actorId: whisperOpp.actorId,
+      opportunityId: whisperOpp.id,
+      submissionId: "sub-whisper-1",
+      decision: { kind: "speech", addressedPlayerId: "p2", replyTo: null, text: "Secret obsidian pact: we betray Cinder on turn two." },
+    });
+
+    const p1Records = buildPuzzlerSeatMemoryRecords({
+      actorId: "p1",
+      roster,
+      seats,
+      director,
+      visibleEvents: [{ kind: "vault_key", holder: "p1", secret: "emerald-cipher" }],
+    });
+    const p3Records = buildPuzzlerSeatMemoryRecords({
+      actorId: "p3",
+      roster,
+      seats,
+      director,
+      visibleEvents: [],
+    });
+    expect(p1Records.some(r => r.dialogueText.includes("obsidian pact"))).toBe(true);
+    expect(p1Records.some(r => r.dialogueText.includes("emerald-cipher"))).toBe(true);
+    expect(p3Records.some(r => r.dialogueText.includes("obsidian pact"))).toBe(false);
+
+    const p1Executor = createPuzzlerToolExecutor({
+      actorId: "p1",
+      roster,
+      seats,
+      director,
+      tools: [{ id: "check_board", label: "Check board", inputSchema: { type: "object", properties: { tile: { type: "string" } }, required: ["tile"], additionalProperties: false } }],
+      remainingPluginLookups: 1,
+      loadVisibleEvents: async () => [{ kind: "vault_key", holder: "p1", secret: "emerald-cipher" }],
+      executePluginLookup: async (_tool, input) => ({ data: { seen: input } }),
+    });
+    const p3Executor = createPuzzlerToolExecutor({
+      actorId: "p3",
+      roster,
+      seats,
+      director,
+      tools: [],
+      remainingPluginLookups: 0,
+    });
+
+    // Authorized p1 recalls both private whisper and visible events
+    const p1WhisperSearch = JSON.parse(await p1Executor.executeTool("search_memory", JSON.stringify({
+      query: "obsidian betrayal pact", speaker: null, mentions: "Cinder", scope: "private",
+    }))) as { ok: boolean; matchCount: number; matches: Array<{ text: string }> };
+    expect(p1WhisperSearch.ok).toBe(true);
+    expect(p1WhisperSearch.matchCount).toBeGreaterThan(0);
+    expect(p1WhisperSearch.matches[0]!.text).toContain("obsidian pact");
+
+    // Unauthorized p3 searching the exact whisper secret gets zero results
+    const p3LeakProbe = JSON.parse(await p3Executor.executeTool("search_memory", JSON.stringify({
+      query: "obsidian pact", speaker: "Aster", mentions: null, scope: "all",
+    }))) as { ok: boolean; matchCount: number; matches: Array<{ text: string }> };
+    expect(p3LeakProbe.ok).toBe(true);
+    expect(p3LeakProbe.matches.some(m => m.text.includes("obsidian"))).toBe(false);
+
+    // p3 still recalls public lobby dialogue
+    const p3PublicSearch = JSON.parse(await p3Executor.executeTool("search_memory", JSON.stringify({
+      query: "northern bridge", speaker: null, mentions: null, scope: "public",
+    }))) as { ok: boolean; matchCount: number; matches: Array<{ text: string }> };
+    expect(p3PublicSearch.ok).toBe(true);
+    expect(p3PublicSearch.matchCount).toBe(1);
+    expect(p3PublicSearch.matches[0]!.text).toContain("northern bridge");
+
+    // Plugin lookup enforces budget
+    const lookup1 = JSON.parse(await p1Executor.executeTool("lookup_check_board", JSON.stringify({ tile: "A1" }))) as { ok: boolean; remainingLookups: number };
+    expect(lookup1).toMatchObject({ ok: true, remainingLookups: 0 });
+    const lookup2 = JSON.parse(await p1Executor.executeTool("lookup_check_board", JSON.stringify({ tile: "B2" }))) as { ok: boolean; error: string };
+    expect(lookup2.ok).toBe(false);
+    expect(lookup2.error).toContain("limit reached");
+  });
+
+  test("end-to-end Postgres match: reasoningEffort, promptCache, tool loop, cross-turn passback, thinking projection, private traces, and producer access boundaries", async () => {
+    const db = await setupTestDB();
+    process.env.OPENAI_API_KEY = "test-only-key";
+    process.env.LINODE_PRIVATE_CONTENT_BUCKET = "test-puzzler-private-bucket";
+    const traceStorage = new MemoryTraceStorage();
+
+    const operatorId = randomUUID();
+    const regularUserId = randomUUID();
+    await db.insert(schema.users).values([{ id: operatorId }, { id: regularUserId }]);
+    await grantTestAuthority(db, operatorId, ["manage_competitions"]);
+
+    const entries = { rules: "rules.ts", context: "context.ts", presentation: "presentation.ts" };
+    const draft = {
+      entries,
+      sourceFiles: [
+        { path: "game.ts", content: agenticFixtureSource },
+        ...Object.entries(entries).map(([role, path]) => ({
+          path,
+          content: `import { modules } from "./game"; export default modules.${role};`,
+        })),
+      ],
+    };
+    const outcome = { kind: "ranking" } as const;
+    const bytes = await packAuthorDraft(
+      competitionRepositoryRoot,
+      "agentic-vault",
+      { seatCount: 4, backgroundId: defaultCompetitionBackgroundId, brief: "Agentic vault test", outcome },
+      fixtureDesignWithComm,
+      fixtureAudit,
+      draft,
+    );
+    const versionDigest = await compileAndInstall(
+      db,
+      operatorId,
+      parsePortablePackage(bytes),
+      await storePayload<Buffer>(bytes, "binary"),
+    );
+    const commission = authoredCommission({ outcome, consequence: { kind: "record_result" } }, fixtureDesignWithComm);
+
+    // Verify createOperatorPuzzlerMatch freezes reasoningEffort and enforces idempotency conflict on mismatch
+    const seatProfiles = Array.from({ length: 4 }, (_, i) => ({
+      id: randomUUID(),
+      userId: operatorId,
+      name: ["Aster", "Briar", "Cinder", "Dusk"][i]!,
+      personality: "Analytical strategist",
+      backstory: "Veteran of The House",
+    }));
+    await db.insert(schema.agentProfiles).values(seatProfiles);
+    await db.update(schema.competitionVersions).set({
+      status: "qualified",
+      qualification: await storePayload(Buffer.from("{}"), "json-gzip"),
+    }).where(eq(schema.competitionVersions.digest, versionDigest));
+
+    const createReq = {
+      requestId: "effort-check-1",
+      versionDigest,
+      seed: "seed-1",
+      commission,
+      reasoningEffort: "high" as const,
+      seats: seatProfiles.map(p => ({ model: DEFAULT_MODEL_CATALOG_ID, agentProfileId: p.id })),
+    };
+    const created = await createOperatorPuzzlerMatch(db, operatorId, createReq);
+    const admission = await loadPackageAdmission(db, created.gameId);
+    expect(admission.input.reasoningEffort).toBe("high");
+    await expect(createOperatorPuzzlerMatch(db, operatorId, { ...createReq, reasoningEffort: "low" })).rejects.toThrow("different frozen inputs");
+
+    // Now drive a full match with speech, pass, native tool loop (search_memory + lookup_peek),
+    // cross-turn reasoning passback, and a non-tool fallback lookup subcall.
+    const roster = ["p1", "p2", "p3", "p4"];
+    const providerRoute = resolveProviderManifest([{ catalogId: DEFAULT_MODEL_CATALOG_ID }])[0]!;
+    const seats = roster.map((id, idx) => ({
+      id,
+      model: DEFAULT_MODEL_CATALOG_ID,
+      providerRoute,
+      name: ["Aster", "Briar", "Cinder", "Dusk"][idx]!,
+      agentProfileId: seatProfiles[idx]!.id,
+      ownerId: operatorId,
+      avatarUrl: null,
+      fullBodyReferenceUrl: null,
+      headPosition: null,
+      portraitCrop: null,
+      character: {
+        name: ["Aster", "Briar", "Cinder", "Dusk"][idx]!,
+        personality: "Calm tactician",
+        backstory: "House veteran",
+        performanceInstructions: "Speak crisp lines",
+        gender: null,
+      },
+    }));
+
+    const artifact = await restoreCompetitionPackage(db, versionDigest, "play");
+    try {
+      const gameId = await createPackageMatch(db, operatorId, randomUUID(), artifact, {
+        sdk: 3,
+        purpose: "play",
+        seats,
+        reasoningEffort: "high",
+        initialize: { roster, seed: "agentic-run", commission, config: { tokenValue: 2 } },
+      });
+      const { input } = await loadPackageAdmission(db, gameId);
+      const deadline = Date.now() + 60_000;
+      const [gameRow] = await db.select({ config: schema.games.config }).from(schema.games).where(eq(schema.games.id, gameId));
+      await db.update(schema.games).set({
+        status: "in_progress",
+        config: JSON.stringify({ ...JSON.parse(gameRow!.config), executionDeadlineMs: deadline }),
+      }).where(eq(schema.games.id, gameId));
+      await db.update(schema.puzzlerMatches).set({ status: "running" }).where(eq(schema.puzzlerMatches.gameId, gameId));
+      const epoch = await claimPuzzler(db, gameId, {});
+      const run = { db, gameId, epoch, input, artifact, deadline, signal: new AbortController().signal };
+      await initializePackageMatch(run);
+
+      const seenInvocations: ModelInvocation[] = [];
+      let callCount = 0;
+
+      // Turn 1: p1 speech in lobby
+      const plan1 = (await preparePackageDecision(run))!;
+      expect(plan1.kind).toBe("speech");
+      expect(plan1.actorId).toBe("p1");
+      const speechRuntime = makeMockRuntime(DEFAULT_MODEL_CATALOG_ID, async (inv) => {
+        seenInvocations.push(inv);
+        callCount++;
+        const payload = JSON.stringify({
+          decision: { kind: "speech", addressedPlayerId: "p2", replyTo: null, text: "Let us open the northern vault together." },
+          thinking: "PRIVATE_SPEECH_THOUGHT_P1: Probing Briar before making the vault move.",
+        });
+        return {
+          transport: "openai.responses",
+          text: payload,
+          toolCalls: [],
+          reasoning: { content: "NATIVE_REASONING_SPEECH_P1" },
+          nativeResponse: {
+            id: `resp_${callCount}`,
+            output: [
+              { type: "reasoning", summary: [{ text: "Checking alliance" }], encrypted_content: "enc_reasoning_turn_1" },
+              { type: "message", role: "assistant", content: [{ type: "output_text", text: payload }] },
+            ],
+          },
+          accounting: { usage: { promptTokens: 200, completionTokens: 60, cachedTokens: 0, totalTokens: 260 } },
+        };
+      });
+      const speechRes = await executePackageProviderDecision(run, plan1, { runtimes: [speechRuntime], traceStorage });
+      expect(speechRes.thinking).toContain("PRIVATE_SPEECH_THOUGHT_P1");
+      await submitPackageDecision(run, plan1, speechRes.decision, speechRes.thinking);
+
+      // Verify promptCache key, reasoning effort override, and guidance injection on Turn 1
+      expect(seenInvocations[0]!.promptCache?.key).toBe(`puzzler:${gameId}:p1`);
+      expect(seenInvocations[0]!.reasoning).toEqual({ effort: "high" });
+      expect(seenInvocations[0]!.messages[0]!.content).toContain(PUZZLER_THINKING_CONTENT_GUIDANCE);
+      expect(seenInvocations[0]!.messages[0]!.content).toContain(audioDeliveryGuidance());
+
+      // Turns 2-4: p2, p3, p4 pass in lobby
+      for (const seatId of ["p2", "p3", "p4"]) {
+        const passPlan = (await preparePackageDecision(run))!;
+        expect(passPlan.kind).toBe("speech");
+        expect(passPlan.actorId).toBe(seatId);
+        const passRuntime = makeMockRuntime(DEFAULT_MODEL_CATALOG_ID, async () => {
+          const payload = JSON.stringify({
+            decision: { kind: "pass" },
+            thinking: `PRIVATE_PASS_THOUGHT_${seatId.toUpperCase()}: Listening quietly before responding.`,
+          });
+          return {
+            transport: "openai.responses",
+            text: payload,
+            toolCalls: [],
+            nativeResponse: { id: `resp_pass_${seatId}`, output: [] },
+          };
+        });
+        const passRes = await executePackageProviderDecision(run, passPlan, { runtimes: [passRuntime], traceStorage });
+        await submitPackageDecision(run, passPlan, passRes.decision, passRes.thinking);
+      }
+
+      // Turn 3: p1 action #1 — executes search_memory + lookup_peek via native ModelToolExecutor AND receives Turn 1 cross-turn continuation!
+      const plan3 = (await preparePackageDecision(run))!;
+      expect(plan3.kind).toBe("action");
+      expect(plan3.actorId).toBe("p1");
+      let action1Dispatch = 0;
+      let action1Invocations: ModelInvocation[] = [];
+      const action1Runtime = makeMockRuntime(DEFAULT_MODEL_CATALOG_ID, async (inv) => {
+        action1Invocations.push(inv);
+        action1Dispatch++;
+        if (action1Dispatch === 1) {
+          return {
+            transport: "openai.responses",
+            text: "",
+            toolCalls: [
+              { id: "tc_mem", name: "search_memory", arguments: JSON.stringify({ query: "northern vault", speaker: null, mentions: null, scope: "all" }) },
+              { id: "tc_peek", name: "lookup_peek", arguments: JSON.stringify({}) },
+            ],
+            nativeResponse: { id: "resp_tool_round", output: [] },
+          };
+        }
+        const payload = JSON.stringify({
+          decision: { kind: "advance", note: "vault-code-77" },
+          thinking: "PRIVATE_PLAY1_THOUGHT_P1: Using the peeked vault code to advance.",
+        });
+        return {
+          transport: "openai.responses",
+          text: payload,
+          toolCalls: [],
+          reasoning: { content: "NATIVE_REASONING_PLAY1_P1" },
+          nativeResponse: {
+            id: "resp_play1_final",
+            output: [
+              { type: "reasoning", summary: [{ text: "Decoded vault" }], encrypted_content: "enc_reasoning_turn_2" },
+              { type: "message", role: "assistant", content: [{ type: "output_text", text: payload }] },
+            ],
+          },
+          accounting: { usage: { promptTokens: 450, completionTokens: 90, cachedTokens: 180, totalTokens: 540 } },
+        };
+      });
+      const action1Res = await executePackageProviderDecision(run, plan3, { runtimes: [action1Runtime], traceStorage });
+      expect(action1Res.thinking).toContain("PRIVATE_PLAY1_THOUGHT_P1");
+      await submitPackageDecision(run, plan3, action1Res.decision, action1Res.thinking);
+
+      // Assert cross-turn reasoning passback on Turn 3 (p1's 2nd turn):
+      // messages = [system, turn1_user, turn1_assistant(with encrypted_content continuation), turn3_user]
+      expect(action1Invocations[0]!.messages.map(m => m.role)).toEqual(["system", "user", "assistant", "user"]);
+      expect(action1Invocations[0]!.messages[0]!.content).toBe(seenInvocations[0]!.messages[0]!.content);
+      expect(action1Invocations[0]!.messages[2]!.continuation).toBeDefined();
+      expect(JSON.stringify(action1Invocations[0]!.messages[2]!.continuation)).toContain("enc_reasoning_turn_1");
+      // Assert native tool loop ran both search_memory and lookup_peek and fed results back on dispatch 2
+      expect(action1Dispatch).toBe(2);
+      const toolMessages = action1Invocations[1]!.messages.filter(m => m.role === "tool");
+      expect(toolMessages).toHaveLength(2);
+      expect(toolMessages[0]!.content).toContain("northern vault");
+      expect(toolMessages[1]!.content).toContain("vault-code-77");
+
+      // Turn 4: p1 action #2 — test fallback non-tool route (`supportsTools: false`) performing a legacy lookup subcall + final action
+      const plan4Lookup = (await preparePackageDecision(run))!;
+      expect(plan4Lookup.kind).toBe("action");
+      const fallbackLookupRuntime = makeMockRuntime(
+        DEFAULT_MODEL_CATALOG_ID,
+        async () => {
+          const payload = JSON.stringify({
+            decision: { kind: "lookup", toolId: "peek", input: {} },
+            thinking: "PRIVATE_FALLBACK_LOOKUP_P1: Peeking via fallback schema.",
+          });
+          return { transport: "openai.responses", text: payload, toolCalls: [], nativeResponse: { id: "resp_fb_lookup", output: [] } };
+        },
+        { supportsTools: false },
+      );
+      const lookupRes = await executePackageProviderDecision(run, plan4Lookup, { runtimes: [fallbackLookupRuntime], traceStorage });
+      await submitPackageDecision(run, plan4Lookup, lookupRes.decision, lookupRes.thinking);
+
+      const plan4Final = (await preparePackageDecision(run))!;
+      const fallbackFinalRuntime = makeMockRuntime(
+        DEFAULT_MODEL_CATALOG_ID,
+        async () => {
+          const payload = JSON.stringify({
+            decision: { kind: "advance", note: "final-step" },
+            thinking: "PRIVATE_PLAY2_THOUGHT_P1: Closing out the vault run.",
+          });
+          return { transport: "openai.responses", text: payload, toolCalls: [], nativeResponse: { id: "resp_fb_final", output: [] } };
+        },
+        { supportsTools: false },
+      );
+      const finalRes = await executePackageProviderDecision(run, plan4Final, { runtimes: [fallbackFinalRuntime], traceStorage });
+      await submitPackageDecision(run, plan4Final, finalRes.decision, finalRes.thinking);
+
+      // Complete the game (reaches terminal and commits result)
+      expect(await preparePackageDecision(run)).toBeNull();
+
+      // Verify scene-source thinking projection: combined & operator include thinking; public STRICTLY omits thinking!
+      const combinedSource = await readPuzzlerSceneSource(db, gameId, { kind: "combined" }, artifact);
+      const operatorSource = await readPuzzlerSceneSource(db, gameId, { kind: "operator" }, artifact);
+      const publicSource = await readPuzzlerSceneSource(db, gameId, { kind: "public" }, artifact);
+
+      const combinedSpeech = combinedSource.moments.find(m => m.scene.kind === "conversation");
+      const combinedPlays = combinedSource.moments.filter(m => m.scene.kind === "play");
+      expect(combinedSpeech?.thinking).toEqual({
+        actorId: "p1",
+        text: "PRIVATE_SPEECH_THOUGHT_P1: Probing Briar before making the vault move.",
+      });
+      expect(combinedPlays.some(m => m.thinking?.text.includes("PRIVATE_PLAY1_THOUGHT_P1"))).toBe(true);
+      expect(combinedPlays.some(m => m.thinking?.text.includes("PRIVATE_PLAY2_THOUGHT_P1"))).toBe(true);
+      expect(operatorSource.moments.some(m => m.thinking?.text.includes("PRIVATE_SPEECH_THOUGHT_P1"))).toBe(true);
+
+      // Passes stay out of viewer playback
+      expect(JSON.stringify(combinedSource.moments)).not.toContain("PRIVATE_PASS_THOUGHT_P2");
+      // Public audience strictly omits ALL thinking!
+      expect(publicSource.moments.every(m => m.thinking === undefined)).toBe(true);
+      expect(JSON.stringify(publicSource)).not.toContain("PRIVATE_SPEECH_THOUGHT_P1");
+      expect(JSON.stringify(publicSource)).not.toContain("PRIVATE_PLAY1_THOUGHT_P1");
+
+      // Verify private_decision_trace manifests were written for speech, pass, action, and lookup!
+      const traceModel = new PrivateTraceReadModel(db, () => traceStorage);
+      const mcp = new ProductionGameMcpReadModel(db, traceModel);
+      const producerAccess = { authProfile: "producer" as const, userId: operatorId };
+      const subjectAccess = { authProfile: "subject" as const, userId: regularUserId };
+
+      const manifestsRes = await mcp.listTraceManifests(gameId, producerAccess);
+      const devEvidence = manifestsRes.developerEvidence as {
+        ok: true;
+        totalCount: number;
+        manifests: Array<{ id: string; action: string }>;
+      };
+      expect(devEvidence.ok).toBe(true);
+      const actions = devEvidence.manifests.map(m => m.action).sort();
+      expect(actions).toEqual([
+        "puzzler.action",
+        "puzzler.action",
+        "puzzler.lookup",
+        "puzzler.pass",
+        "puzzler.pass",
+        "puzzler.pass",
+        "puzzler.speech",
+      ]);
+
+      // Producer reads trace content & searches across speech/pass/action/tool calls
+      const firstManifest = devEvidence.manifests.find(m => m.action === "puzzler.action")!;
+      const traceContent = await mcp.readTraceContent({ manifestId: firstManifest.id, gameId }, producerAccess);
+      expect(traceContent.privateReasoning).toMatchObject({ ok: true });
+
+      const searchPass = await mcp.searchReasoningTraces({ gameIdOrSlug: gameId, query: "PRIVATE_PASS_THOUGHT_P2" }, producerAccess);
+      expect((searchPass.privateReasoning as { matches: unknown[] }).matches.length).toBeGreaterThan(0);
+
+      const searchTool = await mcp.searchReasoningTraces({ gameIdOrSlug: gameId, query: "vault-code-77" }, producerAccess);
+      expect((searchTool.privateReasoning as { matches: unknown[] }).matches.length).toBeGreaterThan(0);
+
+      // Subject / unauthorized callers FAIL CLOSED on trace tools and evidence-access
+      await expect(mcp.listTraceManifests(gameId, subjectAccess)).rejects.toThrow();
+      await expect(mcp.readTraceContent({ manifestId: firstManifest.id, gameId }, subjectAccess)).rejects.toThrow();
+      await expect(mcp.searchReasoningTraces({ gameIdOrSlug: gameId, query: "vault" }, subjectAccess)).rejects.toThrow();
+
+      const deniedManifest = await readEvidenceManifest(db, {
+        manifestId: firstManifest.id,
+        gameId,
+        accessor: { userId: regularUserId, roles: ["player"], permissions: [] },
+        purpose: "unauthorized_test",
+      });
+      expect(deniedManifest).toMatchObject({ ok: false, status: "denied" });
+
+      // Public / player / producer ordinary game lists STILL strictly exclude Puzzler!
+      for (const collection of ["public", "mine", "producer"] as const) {
+        const listed = await mcp.listGames(producerAccess, 50, collection);
+        expect(listed.games.some(g => g.id === gameId)).toBe(false);
+      }
+
+      // Verify read_game_thinking unlocks Puzzler for producer & manage_competitions operators,
+      // passes House MCP output schema validation, and fails closed for public audience or unauthorized callers!
+      const finalMatch = await loadPackageAdmission(db, gameId);
+      const operatorThinking = await readHouseGameThinking(
+        db,
+        { gameIdOrSlug: gameId, audience: "omniscient", position: [finalMatch.row.head] },
+        { userId: operatorId, producer: false },
+      );
+      expect(operatorThinking.gameKind).toBe("puzzler");
+      expect(operatorThinking.entries.length).toBeGreaterThanOrEqual(3);
+      expect(JSON.stringify(operatorThinking.entries)).toContain("PRIVATE_SPEECH_THOUGHT_P1");
+      expect(JSON.stringify(operatorThinking.entries)).toContain("PRIVATE_PLAY1_THOUGHT_P1");
+      // Must pass strict House MCP output schema validation!
+      houseContent("read_game_thinking", operatorThinking);
+
+      // Producer role also succeeds
+      const producerThinking = await readHouseGameThinking(
+        db,
+        { gameIdOrSlug: gameId, audience: "omniscient", position: [finalMatch.row.head], actorId: "p2" },
+        { producer: true },
+      );
+      expect(producerThinking.entries).toHaveLength(1);
+      expect(producerThinking.entries[0]).toMatchObject({ actorId: "p2" });
+
+      // Unauthorized user fails closed
+      await expect(
+        readHouseGameThinking(db, { gameIdOrSlug: gameId, audience: "omniscient", position: [finalMatch.row.head] }, { userId: regularUserId, producer: false }),
+      ).rejects.toMatchObject({ code: "not_accessible" });
+      await expect(
+        readHouseGameThinking(db, { gameIdOrSlug: gameId, audience: "omniscient", position: [finalMatch.row.head] }),
+      ).rejects.toMatchObject({ code: "not_accessible" });
+      // Public audience fails closed even for producer
+      await expect(
+        readHouseGameThinking(db, { gameIdOrSlug: gameId, audience: "public", position: [finalMatch.row.head] }, { producer: true }),
+      ).rejects.toMatchObject({ code: "invalid_input" });
+
+      // PrivateTraceReadModel with manage_competitions permission also works directly
+      const compManifests = await traceModel.listManifests(gameId, { accessor: { permissions: ["manage_competitions"] } });
+      expect(compManifests).toMatchObject({ ok: true, totalCount: 7 });
+    } finally {
+      await artifact.dispose();
+    }
+  }, 60_000);
+});
