@@ -13,6 +13,7 @@ import {validateManifest,type ReplayManifest} from "./manifest";
 /** The assigned worker uses the same source binder, audio validation and compiler as local export. */
 export async function prepareSelectedReplay(input:Extract<RenderInput,{preparation:unknown}>["preparation"],directory:string,webRoot:string,api:URL,signal:AbortSignal,fetcher:typeof fetch) {
   const {descriptor}=input,thinking=typeof descriptor.sourceSnapshot.thinking==="boolean"?descriptor.sourceSnapshot.thinking:descriptor.selection.thinking;
+  if(descriptor.gameKind==="puzzler")throw new Error("Puzzler cloud selection preparation requires the unified HouseReplay Puzzler binder");
   const loaded=await loadProductionReplaySource(async<T>()=>input.source as T,{gameId:descriptor.gameId,gameKind:descriptor.gameKind,
     audience:descriptor.audience,thinking,snapshot:descriptor.sourceSnapshot as ProductionSnapshot});
   if(loaded.status!=="completed")throw new Error("Frozen render requires a completed source");

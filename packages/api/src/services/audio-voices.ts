@@ -20,6 +20,22 @@ export async function gameVoiceRoster(db:Pick<DrizzleDB,"select">,gameId:string)
   });
   const [start] = await db.select({event:schema.werewolfEvents.event}).from(schema.werewolfEvents).where(eq(schema.werewolfEvents.gameId,gameId)).orderBy(schema.werewolfEvents.sequence).limit(1);
   if (start?.event.type === "werewolf.started") players.push(...start.event.payload.players.map(player => ({id:player.id,agentId:player.agentProfileId ?? null,gender:player.gender ?? null})));
+  const puzzlerSeats = await db
+    .select({
+      id: schema.puzzlerSeats.seatId,
+      agentId: schema.puzzlerSeats.agentProfileId,
+      gender: schema.agentProfiles.gender,
+    })
+    .from(schema.puzzlerSeats)
+    .leftJoin(schema.agentProfiles, eq(schema.agentProfiles.id, schema.puzzlerSeats.agentProfileId))
+    .where(eq(schema.puzzlerSeats.gameId, gameId));
+  for (const seat of puzzlerSeats) {
+    players.push({
+      id: seat.id,
+      agentId: seat.agentId ?? null,
+      gender: seat.gender != null && isAgentGender(seat.gender) ? seat.gender : null,
+    });
+  }
   return players;
 }
 export async function previewGameVoices(db:Pick<DrizzleDB,"select">,gameId:string):Promise<Record<string,VoiceAssignment>> {

@@ -1073,11 +1073,14 @@ export async function runAudioTrack(
       await tx.update(schema.productionRetrospectiveRetakes).set({ publishedAt: new Date() })
         .where(and(eq(schema.productionRetrospectiveRetakes.trackId, track.id), sql`${schema.productionRetrospectiveRetakes.publishedAt} IS NULL`));
     });
-    await refreshPublicProjectionsBestEffort(db, {
-      kind: "game_changed",
-      gameId: track.gameId,
-      rewarmCompleted: true,
-    });
+    const [completedGame] = await db.select({ gameKind: schema.games.gameKind }).from(schema.games).where(eq(schema.games.id, track.gameId));
+    if (completedGame && completedGame.gameKind !== "puzzler") {
+      await refreshPublicProjectionsBestEffort(db, {
+        kind: "game_changed",
+        gameId: track.gameId,
+        rewarmCompleted: true,
+      });
+    }
   } catch (error) {
     if (error instanceof RequeueDelayedAudioTrack) {
       const retryAfterAt = new Date(Date.now() + error.delaySeconds * 1000);

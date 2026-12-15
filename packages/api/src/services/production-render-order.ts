@@ -9,6 +9,8 @@ import {readJson,loadPayloads} from "./payload-storage.js";
 import {validateProductionSelection} from "./production-export-selection.js";
 import {readAudioPublication,readPublishedAudioBytes} from "./audio-publication.js";
 import {decodeWerewolfProductionSnapshot,readWerewolfProductionMedia,readWerewolfProductionCharacter} from "./werewolf-production-source.js";
+import {decodePuzzlerProductionSnapshot,readPuzzlerProductionMedia} from "./puzzler/production-source.js";
+import {readPuzzlerMedia} from "./puzzler/presentation-assets.js";
 import {createRenderJob,ordinaryRenderFilter,queueRenderJob,renderJobView,RenderJobError} from "./render-jobs.js";
 
 export const renderOrderHash=(value:unknown)=>createHash("sha256").update(stableProductionJson(value)).digest("hex");
@@ -22,8 +24,12 @@ export async function findProductionRenderOrder(db:DrizzleDB,userId:string,reque
 /** Freeze all source metadata into the existing private input document before accepting work. */
 export async function orderProductionRender(db:DrizzleDB,userId:string,gameId:string,args:{descriptor:unknown;requestKey:string;files?:RenderFile[]},
   options:{execution?:RenderExecution;requestHash?:string}={}) {
-  if(!(await getPermissionsForUser(db,userId)).roles.some(r=>r==="producer"||r==="sysop"))throw new RenderJobError("Current producer access required",404);
-  if(decodeProductionExport(args.descriptor).gameId!==gameId)throw new RenderJobError("Selection belongs to another game",400);
+  const decodedDescriptor=decodeProductionExport(args.descriptor);
+  const access=await getPermissionsForUser(db,userId);
+  const isProducer=access.roles.some(r=>r==="producer"||r==="sysop");
+  const canOrderPuzzler=decodedDescriptor.gameKind==="puzzler"&&access.permissions.includes("manage_competitions");
+  if(!isProducer&&!canOrderPuzzler)throw new RenderJobError("Current producer access required",404);
+  if(decodedDescriptor.gameId!==gameId)throw new RenderJobError("Selection belongs to another game",400);
   const requestHash=options.requestHash ?? renderOrderHash(args);
   const existing=await findProductionRenderOrder(db,userId,args.requestKey,requestHash);
   if(existing) {
@@ -42,8 +48,11 @@ export async function orderProductionRender(db:DrizzleDB,userId:string,gameId:st
   const thinking=typeof descriptor.sourceSnapshot.thinking==="boolean" ? descriptor.sourceSnapshot.thinking:descriptor.selection.thinking;
   const audio=await readAudioPublication(db,gameId,descriptor.audience,thinking,true,descriptor.recordings.flatMap(r=>r.versionId?[r.versionId]:[]));
   // An internal complete page uses the same loader/compiler as the paged CLI.
-  const page=source.snapshot.gameKind==="werewolf"&&"window" in source ? {...source,permittedMedia:undefined,annotations:[],nextCursor:null} : {...source,annotations:[],
-    nextSequence:null,nextMessageOffset:null,nextCatalogOffset:null,nextThoughtOffset:null,nextVisualOffset:null};
+  const page=source.snapshot.gameKind==="werewolf"&&"window" in source
+    ? {...source,permittedMedia:undefined,annotations:[],nextCursor:null}
+    : source.snapshot.gameKind==="puzzler"&&"puzzlerSource" in source
+      ? {...source,annotations:[],nextOffset:null}
+      : {...source,annotations:[],nextSequence:null,nextMessageOffset:null,nextCatalogOffset:null,nextThoughtOffset:null,nextVisualOffset:null};
   const input=decodeRenderInput({version:1,workload:"studio-export",selectionHash:descriptor.hash,files,
     preparation:{descriptor,source:page,audio,requestHash}});
   const job=await createRenderJob(db,{gameId,userId,requestKey:args.requestKey,rendererDigest:digest,input});
@@ -77,6 +86,14 @@ export async function readProductionRenderMedia(db:DrizzleDB,descriptor:Producti
     if(!asset)throw new RenderJobError("Frozen media is unavailable",404);
     return {bytes:new Uint8Array(asset.bytes),contentType:binaryImageContentType(asset.bytes)};
   }
+  if(descriptor.gameKind==="puzzler") {
+    const puzzlerAssetPrefix=`/api/puzzler/${encodeURIComponent(descriptor.gameId)}/assets/`;
+    if(url.pathname.startsWith(puzzlerAssetPrefix)) {
+      const assetId=decodeURIComponent(url.pathname.slice(puzzlerAssetPrefix.length));
+      const media=await readPuzzlerMedia(db,descriptor.gameId,assetId);
+      return {bytes:new Uint8Array(media.bytes),contentType:media.mimeType};
+    }
+  }
   const root=`/api/admin/production/games/${encodeURIComponent(descriptor.gameId)}`;
   if(!url.pathname.startsWith(`${root}/`))throw new RenderJobError("Media is outside this game",404);
   const relative=url.pathname.slice(root.length),id=decodeURIComponent(relative.split("/").at(-1)!);
@@ -84,7 +101,10 @@ export async function readProductionRenderMedia(db:DrizzleDB,descriptor:Producti
     const [row]=await loadPayloads(db.select({image:schema.visualArtifacts.image}).from(schema.visualArtifacts)
       .where(and(eq(schema.visualArtifacts.gameId,descriptor.gameId),eq(schema.visualArtifacts.id,id))));
     if(row)return {bytes:new Uint8Array(row.image),contentType:"image/png"};
-  } else if(relative.startsWith("/source/media/"))return readWerewolfProductionMedia(db,descriptor.gameId,id,{snapshot:decodeWerewolfProductionSnapshot(descriptor.sourceSnapshot)});
+  } else if(relative.startsWith("/source/media/")) {
+    if(descriptor.gameKind==="puzzler")return readPuzzlerProductionMedia(db,descriptor.gameId,id,{snapshot:decodePuzzlerProductionSnapshot(descriptor.sourceSnapshot)});
+    return readWerewolfProductionMedia(db,descriptor.gameId,id,{snapshot:decodeWerewolfProductionSnapshot(descriptor.sourceSnapshot)});
+  }
   else if(relative.startsWith("/source/characters/"))return readWerewolfProductionCharacter(db,descriptor.gameId,id,{snapshot:decodeWerewolfProductionSnapshot(descriptor.sourceSnapshot),image:url.searchParams.get("image")==="body"?"body":"portrait"});
   else if(relative.startsWith("/audio/")) {
     const thinking=typeof descriptor.sourceSnapshot.thinking==="boolean"?descriptor.sourceSnapshot.thinking:descriptor.selection.thinking;

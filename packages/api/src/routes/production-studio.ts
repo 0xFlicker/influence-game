@@ -14,7 +14,7 @@ import { previewAudioTrack, queueAudioBackfill, retryAudioTrack, AudioTrackConfl
 import { isGeminiAudioDeliveryMode, type GeminiAudioDeliveryMode } from "../services/audio-provider.js";
 import {Hono} from "hono";
 import {createMiddleware} from "hono/factory";
-import {ordinaryGameFilter} from "../services/game-visibility";
+import {operatorInspectionGameFilter} from "../services/game-visibility";
 import {and,eq,or} from "drizzle-orm";
 import {resolveProductionMomentIds,type ProductionCatalog} from "@influence/engine/production-moments";
 import {decodeProductionExport} from "@influence/engine/production-moments/export";
@@ -24,6 +24,7 @@ import {requireAuth,type AuthEnv} from "../middleware/auth.js";
 import {AnnotationConflict,decodeAnnotationReplacement,readMomentAnnotations,replaceMomentAnnotation} from "../services/production-annotations.js";
 import {decodeInfluenceProductionSnapshot,readInfluenceProductionSource,InfluenceProductionSourceError} from "../services/influence-production-source.js";
 import {decodeWerewolfProductionSnapshot,readWerewolfProductionSource,readWerewolfProductionMedia,readWerewolfProductionCharacter} from "../services/werewolf-production-source.js";
+import {decodePuzzlerProductionSnapshot,readPuzzlerProductionSource,readPuzzlerProductionMedia,PuzzlerProductionSourceError} from "../services/puzzler/production-source.js";
 import {readProductionScenes,readProductionScene} from "../services/production-scenes.js";
 import {readProductionRecovery} from "../services/production-recovery.js";
 import {
@@ -68,21 +69,29 @@ function options(body:Record<string,unknown>):{audience:"public"|"mystery"|"omni
 }
 async function kind(db:Pick<DrizzleDB,"select">,id:string) {
   const [game] = await db.select({id:schema.games.id,gameKind:schema.games.gameKind}).from(schema.games)
-    .where(and(ordinaryGameFilter(),or(eq(schema.games.id,id),eq(schema.games.slug,id))));
+    .where(and(operatorInspectionGameFilter(),or(eq(schema.games.id,id),eq(schema.games.slug,id))));
   if (!game) throw new WerewolfGameError("Production game not found",404);
   return game;
 }
 
 
-/** Editorial operations remain Producer/Sysop-only; legacy visual grants live in their existing routes. */
+/** Editorial operations remain Producer/Sysop-only for Influence/Werewolf, and Producer/Sysop or manage_competitions for Puzzler. */
 export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:RenderExecution}={}) {
-  const app = new Hono<AuthEnv & { Bindings: { allowAudioPreparation?: () => void } }>(),root = "/api/admin/production/games/:id";
-  app.use("/api/admin/production/*",requireAuth(db),createMiddleware<AuthEnv>(async (c,next) => {
+  const app = new Hono<AuthEnv & { Variables: { productionIsProducer: boolean; productionHasCompetitions: boolean }; Bindings: { allowAudioPreparation?: () => void } }>(),root = "/api/admin/production/games/:id";
+  app.use("/api/admin/production/*",requireAuth(db),createMiddleware<AuthEnv & { Variables: { productionIsProducer: boolean; productionHasCompetitions: boolean } }>(async (c,next) => {
     c.header("Cache-Control","private, no-store");
     let roles:string[];
-    try {roles = (await getPermissionsForUser(db,c.get("user").id)).roles;}
-    catch {return c.json({error:"Production authorization is temporarily unavailable"},503);}
-    if (!roles.some(role => role === "producer" || role === "sysop")) return c.json({error:"Producer or Sysop role required"},403);
+    let permissions:string[];
+    try {
+      const access = await getPermissionsForUser(db,c.get("user").id);
+      roles = access.roles;
+      permissions = access.permissions;
+    } catch {return c.json({error:"Production authorization is temporarily unavailable"},503);}
+    const isProducer = roles.some(role => role === "producer" || role === "sysop");
+    const hasCompetitions = permissions.includes("manage_competitions");
+    if (!isProducer && !hasCompetitions) return c.json({error:"Producer or Sysop role required"},403);
+    c.set("productionIsProducer", isProducer);
+    c.set("productionHasCompetitions", hasCompetitions);
     await next();
   }));
   app.onError((error,c) => {
@@ -92,20 +101,24 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
     if (error instanceof DiaryHighlightRevisionConflict) return c.json({error:error.message,code:error.code,current:error.current},409);
     if (error instanceof DiaryHighlightCurationError) return c.json({error:error.message,code:error.code},error.status);
     if (error instanceof AnnotationConflict) return c.json({error:error.message,current:error.current},409);
+    if (error instanceof PuzzlerProductionSourceError) return c.json({error:error.message},error.status);
     if (error instanceof WerewolfGameError) return c.json({error:error.message},error.status);
     if (error instanceof ReplayVisualError) return c.json({error:error.message,code:error.code},error.status);
     if (error instanceof ProductionEditorialInputError || error instanceof StudioInputError || error instanceof InfluenceProductionSourceError) return c.json({error:error.message},400);
     console.error("[production-studio]",error);
     return c.json({error:"Production request failed. Refresh to check saved state."},500);
   });
-  // This Studio API reads Influence and Werewolf sources.
+  // This Studio API reads Influence, Werewolf, and operator-gated Puzzler sources.
   app.use(`${root}/*`, async (c, next) => {
-    await kind(db, c.req.param("id")!);
+    const game = await kind(db, c.req.param("id")!);
+    if (game.gameKind !== "puzzler" && !c.get("productionIsProducer")) {
+      return c.json({error:"Producer or Sysop role required"},403);
+    }
     await next();
   });
   app.post(`${root}/follow-context`,async c=>c.json(await readGameFollowContext(db,c.req.param('id'),await c.req.json())));
   app.post(`${root}/cut-preview`,async c => {
-    const body=object(await c.req.json());fields(body,["audience","thinking","snapshot","recipe","music","volume"]);
+    const body=object(await c.req.json());fields(body,["audience","thinking","snapshot","recipe","music","volume","boardMode"]);
     const result=await productionEditorial(db,c.get("user").id,"preview_production_cut",{...body,gameIdOrSlug:c.req.param("id"),limit:1});
     return c.json(result,result.status === "ok" ? 200:400);
   });
@@ -188,6 +201,14 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
         fromCursor:params.fromCursor,limit:params.limit,refreshVisuals:params.refreshPublished});
       return {...page,annotations:await readMomentAnnotations(db,page.catalog)};
     }
+    if (game.gameKind === "puzzler") {
+      if (params.audience !== "public" && params.audience !== "omniscient") throw new StudioInputError("Invalid Puzzler audience");
+      if (params.audience === "public" && params.thinking) throw new StudioInputError("Public Puzzler audience cannot include thinking");
+      const page = await readPuzzlerProductionSource(db,game.id,{audience:params.audience,thinking:params.thinking,
+        snapshot:params.snapshot === undefined ? undefined : decodePuzzlerProductionSnapshot(params.snapshot),
+        offset:params.offset,limit:params.limit});
+      return {...page,annotations:await readMomentAnnotations(db,page.catalog)};
+    }
     if (params.audience !== "public") throw new StudioInputError("Influence uses its public audience");
     const page = await readInfluenceProductionSource(db,game.id,{
       snapshot:params.snapshot === undefined ? undefined : decodeInfluenceProductionSnapshot(params.snapshot),
@@ -221,6 +242,12 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
     }));
   });
   app.get(`${root}/source/media/:asset`,async c => {
+    const game = await kind(db,c.req.param("id"));
+    if (game.gameKind === "puzzler") {
+      const snapshot = decodePuzzlerProductionSnapshot(parseSnapshot(c.req.query("snapshot")));
+      const media = await readPuzzlerProductionMedia(db,game.id,c.req.param("asset"),{snapshot});
+      c.header("Content-Type",media.contentType);return c.body(media.bytes);
+    }
     const snapshot = decodeWerewolfProductionSnapshot(parseSnapshot(c.req.query("snapshot")));
     const media = await readWerewolfProductionMedia(db,c.req.param("id"),c.req.param("asset"),{snapshot});
     c.header("Content-Type",media.contentType);return c.body(media.bytes);
@@ -338,12 +365,16 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
     }));
   });
   app.get(`${root}/scenes`,async c => {
+    const game = await kind(db,c.req.param("id"));
+    if (game.gameKind === "puzzler") throw new StudioInputError("Scene image repair is only available for Influence and Werewolf games");
     fields(c.req.query(),["offset","limit","audience"]);
     const audience = c.req.query("audience");
     if (audience !== "public" && audience !== "mystery" && audience !== "omniscient") throw new StudioInputError("Invalid scene audience");
     return c.json(await readProductionScenes(db,c.req.param("id"),{audience,offset:position(c.req.query("offset")),limit:position(c.req.query("limit"))}));
   });
   app.get(`${root}/scenes/:key`,async c => {
+    const game = await kind(db,c.req.param("id"));
+    if (game.gameKind === "puzzler") throw new StudioInputError("Scene image repair is only available for Influence and Werewolf games");
     fields(c.req.query(),["versionId","audience","offset","limit"]);
     const audience = c.req.query("audience");
     if (audience !== "public" && audience !== "mystery" && audience !== "omniscient") throw new StudioInputError("Invalid scene audience");

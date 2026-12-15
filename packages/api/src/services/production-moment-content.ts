@@ -2,8 +2,12 @@ import {twoNamesDecisionSpeechAction} from "@influence/engine/influence-decision
 import type {ProductionMoment} from "@influence/engine/production-moments";
 import {werewolfHouseSpeech,werewolfNightHouseSpeech} from "@influence/engine/werewolf/house-speech";
 import type {EditorialSource} from "./production-editorial-source.js";
+import {puzzlerMomentContent} from "./puzzler/production-source.js";
 /** Accepted text bindings only. Prose never establishes source identity or facts. */
 export function productionMomentContent(source:EditorialSource,moment:ProductionMoment):{text:string|null;recordingText?:string;actorName:string|null;speakerId:string|null} {
+  if ("puzzlerSource" in source) {
+    return puzzlerMomentContent(source, moment);
+  }
   if ("window" in source) {
     const position=source.window.moments.find(row=>row.cursor===moment.order.anchor);
     const sequence="eventSequence" in moment.source ? moment.source.eventSequence : 0;
