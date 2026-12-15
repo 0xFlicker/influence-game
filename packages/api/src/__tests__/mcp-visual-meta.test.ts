@@ -304,4 +304,84 @@ describe("MCP _meta.houseVisuals projection-first resolution", () => {
     );
     expect(out).toBeNull();
   });
+
+  test("resolves legacy Linode public asset URLs to configured AWS delivery origin", async () => {
+    const envKeys = [
+      "HOUSE_OBJECT_STORAGE_PROVIDER",
+      "HOUSE_OBJECT_STORAGE_REGION",
+      "HOUSE_PUBLIC_BUCKET",
+      "HOUSE_DATA_BUCKET",
+      "HOUSE_EVIDENCE_BUCKET",
+      "HOUSE_PUBLIC_BASE_URL",
+      "HOUSE_LEGACY_PUBLIC_BASE_URLS",
+    ] as const;
+    const saved = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+    const cropKey = `pfp/crops/${"a".repeat(64)}.webp`;
+    const legacyVirtual = `https://influence-assets-prd.us-iad-10.linodeobjects.com/${cropKey}`;
+    const legacyPath = "https://us-iad-10.linodeobjects.com/influence-assets-prd/characters/finn.webp";
+    const expectedVirtual = `https://assets.thehouse.game/${cropKey}`;
+    const expectedPath = "https://assets.thehouse.game/characters/finn.webp";
+    Object.assign(process.env, {
+      HOUSE_OBJECT_STORAGE_PROVIDER: "aws",
+      HOUSE_OBJECT_STORAGE_REGION: "us-west-1",
+      HOUSE_PUBLIC_BUCKET: "house-test-public",
+      HOUSE_DATA_BUCKET: "house-test-data",
+      HOUSE_EVIDENCE_BUCKET: "house-test-evidence",
+      HOUSE_PUBLIC_BASE_URL: "https://assets.thehouse.game",
+      HOUSE_LEGACY_PUBLIC_BASE_URLS: "https://influence-assets-prd.us-iad-10.linodeobjects.com,https://us-iad-10.linodeobjects.com/influence-assets-prd",
+    });
+    try {
+      const store = createMemoryStore({
+        [GAME_PROJECTION_KEYS.completedGameView("legacy-match", "episode")]: completedEnvelope(
+          "g-legacy-1",
+          "legacy-match",
+          "influence",
+          "episode",
+          {
+            coverUrl: legacyPath,
+            cast: [{ id: "p1", name: "Finn", avatarUrl: legacyVirtual }],
+          },
+        ),
+        [GAME_PROJECTION_KEYS.completedGameView("legacy-match", "detail")]: completedEnvelope(
+          "g-legacy-1",
+          "legacy-match",
+          "influence",
+          "detail",
+          {
+            players: [
+              { id: "p1", name: "Finn", avatarUrl: legacyVirtual },
+              { id: "p2", name: "Versioned", avatarUrl: `${legacyVirtual}?versionId=retained-v1` },
+            ],
+          },
+        ),
+        [PROFILE_PROJECTION_KEYS.agentProfileById("agent-legacy")]: {
+          schemaVersion: 1,
+          profile: { name: "Finn", avatarUrl: legacyVirtual, fullBodyImageUrl: legacyPath },
+        },
+      });
+
+      const visuals = await resolveGameVisuals("legacy-match", {
+        store,
+        db: createFailOnAccessDb(),
+      });
+      expect(visuals?.backdropUrl).toBe(expectedPath);
+      expect(visuals?.players?.p1?.avatarUrl).toBe(expectedVirtual);
+      expect(visuals?.players?.p2?.avatarUrl).toBeUndefined();
+
+      const standings = await resolveSeasonStandingsVisuals(
+        {
+          season: { slug: "season-0", name: "Season 0" },
+          agentStandings: [{ rank: 1, agentProfileId: "agent-legacy", agentName: "Finn" }],
+        },
+        { store },
+      );
+      expect(standings?.players?.["agent-legacy"]?.avatarUrl).toBe(expectedVirtual);
+      expect(standings?.players?.["agent-legacy"]?.fullBodyUrl).toBe(expectedPath);
+    } finally {
+      for (const key of envKeys) {
+        if (saved[key] === undefined) delete process.env[key];
+        else process.env[key] = saved[key];
+      }
+    }
+  });
 });

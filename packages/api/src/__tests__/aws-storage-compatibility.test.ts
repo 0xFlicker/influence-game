@@ -15,7 +15,11 @@ import { createOwnedAgentProfile, getOwnedAgent, listOwnedAgents, updateOwnedAge
 import { headPositionFixture } from "./content-image-fixture.js";
 import { randomUUID } from "node:crypto";
 import { getPublicPostgameMedia, type PostgameMediaArtifactMetadata } from "../services/postgame-media.js";
+import { readEpisodePresentations } from "../services/episode-presentation.js";
 import { readVisualProfileImage } from "../services/visual-game-assets.js";
+import { ProductionGameMcpJsonRpcServer } from "../game-mcp/server.js";
+import { resolveMcpAppAssetOrigins } from "../game-mcp/app-resource.js";
+import { storeJson } from "../services/payload-storage.js";
 
 const envKeys = ["HOUSE_OBJECT_STORAGE_PROVIDER", "HOUSE_OBJECT_STORAGE_REGION", "HOUSE_PUBLIC_BUCKET", "HOUSE_DATA_BUCKET", "HOUSE_EVIDENCE_BUCKET", "HOUSE_PUBLIC_BASE_URL", "HOUSE_OBJECT_STORAGE_ACCESS_KEY", "HOUSE_OBJECT_STORAGE_SECRET_KEY", "HOUSE_OBJECT_STORAGE_SESSION_TOKEN", "HOUSE_LEGACY_PRIVATE_BUCKET", "HOUSE_LEGACY_PUBLIC_BASE_URLS", "INFLUENCE_STORAGE_BACKEND", "LINODE_OBJ_BUCKET", "LINODE_OBJ_ENDPOINT", "LINODE_PRIVATE_CONTENT_BUCKET"];
 let previous: Record<string, string | undefined>;
@@ -275,5 +279,86 @@ describe("AWS object storage compatibility", () => {
     for (const item of [ready.video, ready.poster, ready.captions, ready.manifest]) expect(item.url).toStartWith("https://assets.thehouse.game/postgame-media/fixture/");
     const [storedMedia] = await db.select().from(schema.gamePostgameMedia).where(eq(schema.gamePostgameMedia.gameId, gameId));
     expect(storedMedia?.currentReadyArtifactMetadata).toEqual(artifacts);
+
+    // Episode presentations and MCP responses resolve legacy Linode URLs without mutating stored rows.
+    const cropKey = `pfp/crops/${"a".repeat(64)}.webp`;
+    const legacyCrop = `${old}/${cropKey}`;
+    const expectedCrop = `https://assets.thehouse.game/${cropKey}`;
+    await db.insert(schema.gamePlayers).values({
+      id: "storage-fixture-seat",
+      gameId,
+      agentProfileId: profile.id,
+      agentConfig: JSON.stringify({ model: "synthetic" }),
+      persona: JSON.stringify({ name: "Storage Fixture", avatarUrl: legacyCrop, personaKey: "strategic" }),
+    });
+    const [gameRow] = await db.select().from(schema.games).where(eq(schema.games.id, gameId));
+    const episode = (await readEpisodePresentations(db, [gameRow!])).get(gameId);
+    expect(episode?.cast[0]?.avatarUrl).toBe(expectedCrop);
+    expect(resolveMcpAppAssetOrigins()).toContain("https://assets.thehouse.game");
+
+    const requestId = "11111111-1111-4111-8111-111111111111";
+    const jobResult = {
+      requestId,
+      fullBodyReferenceUrl: `${old}/characters/fixture.png`,
+      avatarUrl: legacyCrop,
+      portraitCrop: { sourceUrl: `${old}/characters/fixture.png`, x: 0.2, y: 0.1, width: 0.5, height: 0.5 },
+      headSuggestion: { sourceUrl: `${old}/characters/fixture.png`, sourceHash: "a".repeat(64), sourceWidth: 1024, sourceHeight: 1536, rect: { x: 0.3, y: 0.1, width: 0.2, height: 0.15 } },
+    };
+    await db.insert(schema.characterReferenceJobs).values({
+      id: requestId,
+      userId: profile.userId,
+      agentId: profile.id,
+      status: "ready",
+      stage: "ready",
+      requestHash: "sha256:" + "b".repeat(64),
+      input: await storeJson({ operation: "edit", name: "Storage Fixture" }),
+      result: await storeJson(jobResult),
+    });
+    const readModel = {
+      readPlayerProfile: async () => ({
+        schemaVersion: 1 as const,
+        status: "found" as const,
+        profile: {
+          identity: { publicId: "pub-1", handle: "owner", displayName: "Owner" },
+          currentSeason: null,
+          career: { rating: 1500, peakRating: 1500, gamesPlayed: 0, wins: 0, winRate: 0 },
+          werewolfRecord: { wins: 0, losses: 0, draws: 0 },
+          recentResults: [],
+          agents: [{ name: "Storage Fixture", avatarUrl: legacyCrop, fullBodyImageUrl: null, role: null, competition: { gamesPlayed: 0, wins: 0, winRate: 0 }, werewolfRecord: { wins: 0, losses: 0, draws: 0 }, awards: [], profileHref: `/agents/${profile.id}` }],
+          awards: [],
+        },
+      }),
+    };
+    const scopes = ["games:read", "agents:read"] as const;
+    const mcp = new ProductionGameMcpJsonRpcServer(
+      readModel as unknown as ConstructorParameters<typeof ProductionGameMcpJsonRpcServer>[0],
+      db,
+      async () => ({ clientScopes: [...scopes], hasProducerRole: false }),
+    );
+    const auth: Parameters<ProductionGameMcpJsonRpcServer["handle"]>[1] = {
+      userId: profile.userId,
+      clientId: "test-client",
+      resource: "https://thehouse.game/api/mcp/games",
+      authProfile: "subject",
+      expiresAt: Date.now() + 60_000,
+      scope: scopes.join(" "),
+      scopes: [...scopes],
+    };
+    const artworkResp = await mcp.handle(
+      { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "read_agent_artwork", arguments: { requestId } } },
+      auth,
+    );
+    const artworkStructured = (artworkResp?.result as { structuredContent: { result: typeof jobResult } }).structuredContent.result;
+    expect(artworkStructured.avatarUrl).toBe(expectedCrop);
+    expect(artworkStructured.fullBodyReferenceUrl).toBe("https://assets.thehouse.game/characters/fixture.png");
+    expect(artworkStructured.portraitCrop.sourceUrl).toBe("https://assets.thehouse.game/characters/fixture.png");
+    expect(artworkStructured.headSuggestion.sourceUrl).toBe("https://assets.thehouse.game/characters/fixture.png");
+
+    const profileResp = await mcp.handle(
+      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "read_player_profile", arguments: { identifier: "owner" } } },
+      auth,
+    );
+    const profileStructured = (profileResp?.result as { structuredContent: { profile: { agents: Array<{ avatarUrl: string | null }> } } }).structuredContent;
+    expect(profileStructured.profile.agents[0]?.avatarUrl).toBe(expectedCrop);
   });
 });

@@ -36,6 +36,7 @@ import { GenerationAdmissionError, generationContacts } from "../services/genera
 import { ModerationError } from "../services/moderation-intake.js";
 import { executeModerationRead, executeModerationWrite } from "../services/moderation-commands.js";
 import { exportCharacterPortrait } from "../services/visual-profile-generation.js";
+import { resolvePublicObjectDeliveryUrl } from "../lib/storage.js";
 import { readVisualProductionExport } from "../services/visual-production-export.js";
 import { createDB, type DrizzleDB } from "../db/index.js";
 import {
@@ -710,16 +711,22 @@ export class ProductionGameMcpJsonRpcServer {
       if (name === "crop_agent_portrait") {
         requireScopes(auth, ["agents:read", "agents:write"]);
         const { headRectangle, ...crop } = args;
-        return content(await exportCharacterPortrait(crop as unknown as import("@influence/engine/character-portrait").PortraitCrop, {db:this.requireManagementDb(),userId:auth.userId}, headRectangle));
+        const exported = await exportCharacterPortrait(crop as unknown as import("@influence/engine/character-portrait").PortraitCrop, {db:this.requireManagementDb(),userId:auth.userId}, headRectangle);
+        return content({
+          ...exported,
+          avatarUrl: resolvePublicObjectDeliveryUrl(exported.avatarUrl),
+          portraitCrop: { ...exported.portraitCrop, sourceUrl: resolvePublicObjectDeliveryUrl(exported.portraitCrop.sourceUrl) },
+          headPosition: exported.headPosition && { ...exported.headPosition, sourceUrl: resolvePublicObjectDeliveryUrl(exported.headPosition.sourceUrl) },
+        });
       }
       if (name === "generate_agent_visual_reference") {
         requireScopes(auth, ["agents:read", "agents:write"]);
-        return content(await requestCharacterReference(this.requireManagementDb(), auth.userId, args, ""));
+        return content(deliverCharacterReferenceJob(await requestCharacterReference(this.requireManagementDb(), auth.userId, args, "")));
       }
       if(name === "list_agent_generations") {requireScopes(auth,["agents:read"]);return content({generations:await listAgentGenerations(this.requireManagementDb(),auth.userId)});}
       if(name === "cancel_agent_generation") {requireScopes(auth,["agents:read","agents:write"]);if(!["reference","avatar","preparation","reservation"].includes(String(args.source)))throw new Error("Choose a generation source");await cancelAgentGeneration(this.requireManagementDb(),auth.userId,requiredString(args,"requestId"),args.source as "reference"|"avatar"|"preparation"|"reservation");return content({ok:true});}
-      if(name === "read_agent_artwork") {requireScopes(auth,["agents:read"]);return content(await readCharacterReference(this.requireManagementDb(),auth.userId,requiredString(args,"requestId")));}
-      if(name === "retry_agent_artwork") {requireScopes(auth,["agents:read","agents:write"]);return content(await retryCharacterReference(this.requireManagementDb(),auth.userId,requiredString(args,"requestId")));}
+      if(name === "read_agent_artwork") {requireScopes(auth,["agents:read"]);return content(deliverCharacterReferenceJob(await readCharacterReference(this.requireManagementDb(),auth.userId,requiredString(args,"requestId"))));}
+      if(name === "retry_agent_artwork") {requireScopes(auth,["agents:read","agents:write"]);return content(deliverCharacterReferenceJob(await retryCharacterReference(this.requireManagementDb(),auth.userId,requiredString(args,"requestId"))));}
       if(name === "decide_agent_artwork") {requireScopes(auth,["agents:read","agents:write"]);if(args.decision!=="selected"&&args.decision!=="discarded")throw new Error("Choose selected or discarded");await decideCharacterReference(this.requireManagementDb(),auth.userId,requiredString(args,"requestId"),args.decision);return content({ok:true});}
       if(name === "list_agent_voices") {requireScopes(auth,["agents:read"]);return content({voices:PLAYER_VOICES.map(voice=>({...voice,samplePath:voiceSamplePath(voice)}))});}
       if (name === "create_agent") {
@@ -3034,17 +3041,61 @@ function insufficientScopeResult(scopes: readonly McpOAuthScope[]): {
   };
 }
 
+function deliverCharacterReferenceJob<T>(job: T): T {
+  if (!job || typeof job !== "object" || Array.isArray(job)) return job;
+  const record = job as Record<string, unknown>;
+  const rawResult = record.result;
+  if (!rawResult || typeof rawResult !== "object" || Array.isArray(rawResult)) return job;
+  const result = rawResult as Record<string, unknown>;
+  const deliverSource = (field: unknown) =>
+    field && typeof field === "object" && !Array.isArray(field) && typeof (field as Record<string, unknown>).sourceUrl === "string"
+      ? { ...(field as Record<string, unknown>), sourceUrl: resolvePublicObjectDeliveryUrl((field as Record<string, unknown>).sourceUrl as string) }
+      : field;
+  return {
+    ...record,
+    result: {
+      ...result,
+      ...(typeof result.avatarUrl === "string" ? { avatarUrl: resolvePublicObjectDeliveryUrl(result.avatarUrl) } : {}),
+      ...(typeof result.fullBodyReferenceUrl === "string" ? { fullBodyReferenceUrl: resolvePublicObjectDeliveryUrl(result.fullBodyReferenceUrl) } : {}),
+      ...(result.portraitCrop !== undefined ? { portraitCrop: deliverSource(result.portraitCrop) } : {}),
+      ...(result.headSuggestion !== undefined ? { headSuggestion: deliverSource(result.headSuggestion) } : {}),
+    },
+  } as T;
+}
+
+function deliverPublicPlayerProfile(value: unknown): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const envelope = value as Record<string, unknown>;
+  if (envelope.status !== "found" || !envelope.profile || typeof envelope.profile !== "object" || Array.isArray(envelope.profile)) {
+    return value;
+  }
+  const profile = envelope.profile as Record<string, unknown>;
+  if (!Array.isArray(profile.agents)) return value;
+  return {
+    ...envelope,
+    profile: {
+      ...profile,
+      agents: profile.agents.map((agent) =>
+        agent && typeof agent === "object" && !Array.isArray(agent) && typeof (agent as Record<string, unknown>).avatarUrl === "string"
+          ? { ...(agent as Record<string, unknown>), avatarUrl: resolvePublicObjectDeliveryUrl((agent as Record<string, unknown>).avatarUrl as string) }
+          : agent,
+      ),
+    },
+  };
+}
+
 function publicPlayerProfileContent(value: unknown): {
   structuredContent: unknown;
   content: Array<{ type: "text"; text: string }>;
 } {
   assertPublicPlayerProfileEnvelope(value);
+  const delivered = deliverPublicPlayerProfile(value);
   return {
-    structuredContent: value,
+    structuredContent: delivered,
     content: [
       {
         type: "text",
-        text: JSON.stringify(value, null, 2),
+        text: JSON.stringify(delivered, null, 2),
       },
     ],
   };
