@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { visualSpeechReadingMs } from "@influence/engine/visual-speech";
 import { puzzlerSceneFixture } from "../../../scripts/puzzler-scene-fixture";
 import { SceneStage } from "./scene-stage";
-import { prepareSceneTimeline, sampleScene, sceneConversationCaption } from "./scene-timing";
+import { prepareSceneTimeline, sampleScene, sceneConversationCaption, type TimedPuzzlerSource, type TimedSceneMoment } from "./scene-timing";
 
 const source = puzzlerSceneFixture();
 
@@ -294,4 +295,371 @@ test("keeps a five-player market, a two-word action and all hands on one play", 
       expect(labels).toContain("patron");
     }
   }
+});
+
+describe("strict spoken message beat timing (Milestone 1.1)", () => {
+  function buildEightSeats() {
+    const base = source.seats;
+    const extraNames = [
+      "Aster of the Long Northern River Crossing",
+      "Briar of the Eastern Watchtower Bell",
+      "Cinder of the Western Market Square",
+      "Dara of the Southern Harbor Pier",
+      "Ember of the High Stone Gallery",
+      "Fern of the Old Lantern Courtyard",
+      "Gale of the Upper Canal Bridge",
+      "Harbor of the Outer Quarry Gate",
+    ];
+    return extraNames.map((name, index) => ({
+      ...base[index % base.length]!,
+      id: `p${index + 1}`,
+      name,
+    }));
+  }
+
+  function buildHeavyContextTable(rowCount = 96) {
+    return {
+      kind: "table" as const,
+      columns: ["Round", "Claim", "Score", "Ledger"],
+      rows: Array.from({ length: rowCount }, (_, i) => [
+        `R${i + 1}`,
+        `Route ${(i % 8) + 1}`,
+        i * 3,
+        `Entry ${i + 1} recorded`,
+      ]),
+    };
+  }
+
+  function buildHeavyInventory(playerIds: readonly string[], itemsPerPlayer = 30) {
+    return {
+      kind: "inventory" as const,
+      owners: playerIds.map(playerId => ({
+        playerId,
+        items: Array.from({ length: itemsPerPlayer }, (_, i) => ({
+          label: `Relic-${i + 1}`,
+          count: (i % 5) + 1,
+        })),
+      })),
+    };
+  }
+
+  test("short 1-sentence message in an 8-player lobby with 6+ page context and 4+ page inventories produces 1 beat matching visualSpeechReadingMs alone", () => {
+    const speechText = "Hold your coins until the next reveal.";
+    const expectedMs = visualSpeechReadingMs(speechText);
+    const eightSeats = buildEightSeats();
+    const eightIds = eightSeats.map(seat => seat.id);
+    const twoSeats = eightSeats.slice(0, 2).map((seat, i) => ({ ...seat, name: i === 0 ? "Al" : "Bo" }));
+    const twoIds = twoSeats.map(seat => seat.id);
+    const heavyTable = buildHeavyContextTable(120);
+    const heavyInventory = buildHeavyInventory(eightIds, 32);
+
+    const heavyLobbyMoment: TimedSceneMoment = {
+      id: "heavy-lobby",
+      ordinal: 1,
+      scene: {
+        kind: "conversation",
+        title: "An unusually verbose competition chapter heading that wraps across several narrow lines",
+        playerLabels: eightIds.map((playerId, i) => ({
+          playerId,
+          label: `Delegate Guild Chapter ${i + 1}`,
+        })),
+        context: heavyTable,
+        inventory: heavyInventory,
+      },
+      speech: {
+        speakerId: "p1",
+        previousSpeakerId: "p2",
+        channelKind: "lobby",
+        participants: eightIds,
+        text: speechText,
+        addressedPlayerId: "p8",
+        replyToPlayerId: "p2",
+      },
+    };
+
+    const bareTwoPlayerMoment: TimedSceneMoment = {
+      id: "bare-two-player",
+      ordinal: 1,
+      scene: {
+        kind: "conversation",
+        title: "Chat",
+      },
+      speech: {
+        speakerId: "p1",
+        previousSpeakerId: null,
+        channelKind: "whisper",
+        participants: twoIds,
+        text: speechText,
+        addressedPlayerId: null,
+        replyToPlayerId: null,
+      },
+    };
+
+    const bareEightPlayerMoment: TimedSceneMoment = {
+      id: "bare-eight-player",
+      ordinal: 1,
+      scene: {
+        kind: "conversation",
+        title: "Chat",
+      },
+      speech: {
+        speakerId: "p1",
+        previousSpeakerId: null,
+        channelKind: "lobby",
+        participants: eightIds,
+        text: speechText,
+        addressedPlayerId: null,
+        replyToPlayerId: null,
+      },
+    };
+
+    for (const [width, height] of [[316, 674], [640, 360], [1280, 720]] as const) {
+      // Sanity check: the context table genuinely spans >= 6 pages in a comparable non-conversation slot.
+      const tableOnlyPlay = prepareSceneTimeline(
+        {
+          ...source,
+          seats: eightSeats,
+          moments: [{
+            id: "table-check",
+            ordinal: 1,
+            scene: { kind: "play", title: "Scores", action: "Inspect", main: heavyTable },
+          }],
+        },
+        width,
+        height,
+      );
+      expect(tableOnlyPlay.pages.length).toBeGreaterThanOrEqual(6);
+
+      const heavy = prepareSceneTimeline({ ...source, seats: eightSeats, moments: [heavyLobbyMoment] }, width, height);
+      const bareTwo = prepareSceneTimeline({ ...source, seats: twoSeats, moments: [bareTwoPlayerMoment] }, width, height);
+      const bareEight = prepareSceneTimeline({ ...source, seats: eightSeats, moments: [bareEightPlayerMoment] }, width, height);
+
+      expect(heavy.pages).toHaveLength(1);
+      expect(bareTwo.pages).toHaveLength(1);
+      expect(bareEight.pages).toHaveLength(1);
+
+      expect(heavy.pages[0]!.text).toBe(speechText);
+      expect(heavy.durationMs).toBe(expectedMs);
+      expect(bareTwo.durationMs).toBe(expectedMs);
+      expect(bareEight.durationMs).toBe(expectedMs);
+      expect(heavy.pages[0]!.endMs - heavy.pages[0]!.startMs).toBe(expectedMs);
+
+      // Context and participant inventories still render page 0 without multiplying beats,
+      // and the inventory genuinely overflows into >= 4 pages at every tested viewport.
+      expect(heavy.pages[0]!.context).toBeDefined();
+      expect(heavy.pages[0]!.participantInventories).toHaveLength(8);
+      expect(heavy.pages[0]!.participantInventories![0]!.rows.flat().length).toBeLessThanOrEqual(8);
+    }
+
+    // Also verify a very short 3-word message hits the exact 3000ms visualSpeechReadingMs floor (no 3500ms or +650ms padding).
+    const shortSpeech = "Call my bluff.";
+    expect(visualSpeechReadingMs(shortSpeech)).toBe(3000);
+    const shortTimeline = prepareSceneTimeline(
+      {
+        ...source,
+        seats: eightSeats,
+        moments: [{
+          ...heavyLobbyMoment,
+          id: "short-lobby",
+          speech: { ...heavyLobbyMoment.speech!, text: shortSpeech },
+        }],
+      },
+      1280,
+      720,
+    );
+    expect(shortTimeline.pages).toHaveLength(1);
+    expect(shortTimeline.durationMs).toBe(3000);
+  });
+
+  test("multi-page long speech paginates cleanly on speech pages only without repeating speech bubbles", () => {
+    const eightSeats = buildEightSeats();
+    const eightIds = eightSeats.map(seat => seat.id);
+    const longSpeech = [
+      "First, let us compare every open route before anyone spends their remaining coins on the central gallery.",
+      "Second, if Briar and Cinder trade blue cards now, the scoring threshold shifts before the eastern crossing opens.",
+      "Third, Dara still holds two seals and can block the harbor unless we coordinate our next three placements carefully.",
+      "Fourth, whoever leads after the reveal will face a combined block unless we settle the side bargain right now.",
+      "Fifth, please confirm whether you are holding gold or silk so nobody wastes an action on a dead square.",
+    ].join(" ");
+
+    const baseMoment: TimedSceneMoment = {
+      id: "long-speech",
+      ordinal: 1,
+      scene: { kind: "conversation", title: "Lobby" },
+      speech: {
+        speakerId: "p3",
+        previousSpeakerId: "p1",
+        channelKind: "lobby",
+        participants: eightIds,
+        text: longSpeech,
+        addressedPlayerId: null,
+        replyToPlayerId: null,
+      },
+    };
+    const heavyMoment: TimedSceneMoment = {
+      ...baseMoment,
+      scene: {
+        kind: "conversation",
+        title: "Long multi-line lobby chapter header that overflows narrow frames",
+        context: buildHeavyContextTable(120),
+        inventory: buildHeavyInventory(eightIds, 32),
+      },
+    };
+
+    for (const [width, height] of [[316, 674], [640, 360]] as const) {
+      const heavy = prepareSceneTimeline({ ...source, seats: eightSeats, moments: [heavyMoment] }, width, height);
+      expect(heavy.pages.length).toBeGreaterThan(1);
+      // Every speech page is unique — never repeated across extra beats for context/inventory/names.
+      for (let i = 1; i < heavy.pages.length; i++) {
+        expect(heavy.pages[i]!.text).not.toBe(heavy.pages[i - 1]!.text);
+      }
+      expect(heavy.pages.map(page => page.text).join("")).toBe(longSpeech);
+      // Each beat's duration matches visualSpeechReadingMs(page.text) strictly.
+      for (const page of heavy.pages) {
+        expect(page.endMs - page.startMs).toBe(visualSpeechReadingMs(page.text));
+      }
+      for (const page of heavy.pages.toReversed()) {
+        expect(sampleScene(heavy, page.startMs + 1).page).toBe(page);
+      }
+    }
+  });
+
+  test("audio recordingDurationMs override drives beat length directly on single-page, multi-page, and play moments", () => {
+    const eightSeats = buildEightSeats();
+    const eightIds = eightSeats.map(seat => seat.id);
+    const shortSpeech = "Deal.";
+    const baseMoment: TimedSceneMoment = {
+      id: "voiced-short",
+      ordinal: 1,
+      scene: {
+        kind: "conversation",
+        title: "Lobby",
+        context: buildHeavyContextTable(120),
+        inventory: buildHeavyInventory(eightIds, 32),
+      },
+      speech: {
+        speakerId: "p1",
+        previousSpeakerId: null,
+        channelKind: "lobby",
+        participants: eightIds,
+        text: shortSpeech,
+        addressedPlayerId: null,
+        replyToPlayerId: null,
+      },
+    };
+
+    // 1. Shorter-than-3000ms audio via options map (no 3000ms/3500ms floor clamping).
+    const shortVoiced = prepareSceneTimeline(
+      { ...source, seats: eightSeats, moments: [baseMoment] },
+      1280,
+      720,
+      undefined,
+      { recordingDurationMs: { "voiced-short": 1800 } },
+    );
+    expect(shortVoiced.pages).toHaveLength(1);
+    expect(shortVoiced.durationMs).toBe(1800);
+    expect(shortVoiced.pages[0]!.recordingDurationMs).toBe(1800);
+
+    // 2. Longer audio via moment.recording.durationMs and moment.recordingDurationMs and options resolver.
+    const fromRecordingObj = prepareSceneTimeline(
+      { ...source, seats: eightSeats, moments: [{ ...baseMoment, recording: { durationMs: 7400 } }] },
+      1280,
+      720,
+    );
+    expect(fromRecordingObj.durationMs).toBe(7400);
+    expect(fromRecordingObj.pages[0]!.recordingDurationMs).toBe(7400);
+
+    const fromMomentField = prepareSceneTimeline(
+      { ...source, seats: eightSeats, moments: [{ ...baseMoment, recordingDurationMs: 5200 }] },
+      1280,
+      720,
+    );
+    expect(fromMomentField.durationMs).toBe(5200);
+
+    const fromResolver = prepareSceneTimeline(
+      { ...source, seats: eightSeats, moments: [{ ...baseMoment, recordingDurationMs: 5200 }] },
+      1280,
+      720,
+      undefined,
+      { recordingDurationMs: moment => (moment.id === "voiced-short" ? 4100 : undefined) },
+    );
+    expect(fromResolver.durationMs).toBe(4100);
+
+    // 3. Multi-page speech splits a single moment recording cleanly across speech pages with exact total duration.
+    const longSpeech = Array.from({ length: 8 }, (_, i) => `Sentence ${i + 1} explains our exact alliance plan for the upcoming vote.`).join(" ");
+    const multiMoment: TimedSceneMoment = {
+      ...baseMoment,
+      id: "voiced-long",
+      speech: { ...baseMoment.speech!, text: longSpeech },
+      recording: { durationMs: 9000 },
+    };
+    const multiTimeline = prepareSceneTimeline({ ...source, seats: eightSeats, moments: [multiMoment] }, 316, 674);
+    expect(multiTimeline.pages.length).toBeGreaterThan(1);
+    expect(multiTimeline.durationMs).toBe(9000);
+    expect(multiTimeline.pages.map(p => p.text).join("")).toBe(longSpeech);
+    expect(multiTimeline.pages.reduce((sum, p) => sum + (p.recordingDurationMs ?? 0), 0)).toBe(9000);
+    for (const page of multiTimeline.pages.toReversed()) {
+      expect(page.endMs).toBeGreaterThan(page.startMs);
+      expect(sampleScene(multiTimeline, page.startMs).page).toBe(page);
+    }
+
+    // 4. Play moment with narrator audio override uses recordingDurationMs directly.
+    const move = source.moments.find(m => m.id === "wall-move")!;
+    const voicedPlaySource: TimedPuzzlerSource = {
+      ...source,
+      moments: [{ ...move, recording: { durationMs: 2400 } }],
+    };
+    const voicedPlay = prepareSceneTimeline(voicedPlaySource, 1280, 720);
+    expect(voicedPlay.pages).toHaveLength(1);
+    expect(voicedPlay.durationMs).toBe(2400);
+
+    // 5. Non-positive or non-finite recording durations fail closed.
+    for (const bad of [0, -100, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() =>
+        prepareSceneTimeline(
+          { ...source, seats: eightSeats, moments: [{ ...baseMoment, recordingDurationMs: bad }] },
+          1280,
+          720,
+        ),
+      ).toThrow("Recording duration must be a positive finite number");
+    }
+  });
+
+  test("play moments do not bill participant names or multiply beats for overflowing auxiliary inventory shelves", () => {
+    const eightSeats = buildEightSeats();
+    const eightIds = eightSeats.map(seat => seat.id);
+    const shortSeats = eightSeats.map((seat, i) => ({ ...seat, name: `P${i + 1}` }));
+    const move = source.moments.find(m => m.id === "wall-move")!;
+    if (move.scene.kind !== "play") throw new Error("Expected play");
+
+    const { inventory: _ignored, ...sceneWithoutInventory } = move.scene;
+    const overflowingInventory = buildHeavyInventory(eightIds, 24);
+    const playWithOverflow: TimedSceneMoment = {
+      ...move,
+      id: "play-overflow",
+      scene: { ...sceneWithoutInventory, actorId: "p4", inventory: overflowingInventory },
+    };
+    const playWithoutInventory: TimedSceneMoment = {
+      ...move,
+      id: "play-plain",
+      scene: { ...sceneWithoutInventory, actorId: "p4" },
+    };
+
+    for (const [width, height] of [[316, 674], [640, 360], [1280, 720]] as const) {
+      const overflowLongNames = prepareSceneTimeline({ ...source, seats: eightSeats, moments: [playWithOverflow] }, width, height);
+      const plainLongNames = prepareSceneTimeline({ ...source, seats: eightSeats, moments: [playWithoutInventory] }, width, height);
+      const plainShortNames = prepareSceneTimeline({ ...source, seats: shortSeats, moments: [playWithoutInventory] }, width, height);
+
+      expect(overflowLongNames.pages).toHaveLength(1);
+      expect(plainLongNames.pages).toHaveLength(1);
+      expect(plainShortNames.pages).toHaveLength(1);
+      // Confirm the auxiliary shelf genuinely overflowed (didn't fit all 8 owners x 24 items on page 0).
+      const page0Shelf = overflowLongNames.pages[0]!.playInventories!;
+      expect(page0Shelf.owners.length < eightIds.length || page0Shelf.owners[0]!.rows.flat().length < 24).toBe(true);
+      // Overflowing auxiliary shelf never adds beats or inflates duration.
+      expect(overflowLongNames.durationMs).toBe(plainLongNames.durationMs);
+      // Long actor name never inflates play beat duration.
+      expect(plainLongNames.durationMs).toBe(plainShortNames.durationMs);
+    }
+  });
 });
