@@ -36,7 +36,7 @@ import { GenerationAdmissionError, generationContacts } from "../services/genera
 import { ModerationError } from "../services/moderation-intake.js";
 import { executeModerationRead, executeModerationWrite } from "../services/moderation-commands.js";
 import { exportCharacterPortrait } from "../services/visual-profile-generation.js";
-import { resolvePublicObjectDeliveryUrl } from "../lib/storage.js";
+import { resolveOptionalPublicObjectDeliveryUrl, resolvePublicObjectDeliveryUrl } from "../lib/storage.js";
 import { readVisualProductionExport } from "../services/visual-production-export.js";
 import { createDB, type DrizzleDB } from "../db/index.js";
 import {
@@ -3047,16 +3047,17 @@ function deliverCharacterReferenceJob<T>(job: T): T {
   const rawResult = record.result;
   if (!rawResult || typeof rawResult !== "object" || Array.isArray(rawResult)) return job;
   const result = rawResult as Record<string, unknown>;
-  const deliverSource = (field: unknown) =>
-    field && typeof field === "object" && !Array.isArray(field) && typeof (field as Record<string, unknown>).sourceUrl === "string"
-      ? { ...(field as Record<string, unknown>), sourceUrl: resolvePublicObjectDeliveryUrl((field as Record<string, unknown>).sourceUrl as string) }
-      : field;
+  const deliverSource = (field: unknown) => {
+    if (!field || typeof field !== "object" || Array.isArray(field) || typeof (field as Record<string, unknown>).sourceUrl !== "string") return field;
+    const delivered = resolveOptionalPublicObjectDeliveryUrl((field as Record<string, unknown>).sourceUrl as string);
+    return delivered === null ? null : { ...(field as Record<string, unknown>), sourceUrl: delivered };
+  };
   return {
     ...record,
     result: {
       ...result,
-      ...(typeof result.avatarUrl === "string" ? { avatarUrl: resolvePublicObjectDeliveryUrl(result.avatarUrl) } : {}),
-      ...(typeof result.fullBodyReferenceUrl === "string" ? { fullBodyReferenceUrl: resolvePublicObjectDeliveryUrl(result.fullBodyReferenceUrl) } : {}),
+      ...(typeof result.avatarUrl === "string" ? { avatarUrl: resolveOptionalPublicObjectDeliveryUrl(result.avatarUrl) } : {}),
+      ...(typeof result.fullBodyReferenceUrl === "string" ? { fullBodyReferenceUrl: resolveOptionalPublicObjectDeliveryUrl(result.fullBodyReferenceUrl) } : {}),
       ...(result.portraitCrop !== undefined ? { portraitCrop: deliverSource(result.portraitCrop) } : {}),
       ...(result.headSuggestion !== undefined ? { headSuggestion: deliverSource(result.headSuggestion) } : {}),
     },
@@ -3077,7 +3078,7 @@ function deliverPublicPlayerProfile(value: unknown): unknown {
       ...profile,
       agents: profile.agents.map((agent) =>
         agent && typeof agent === "object" && !Array.isArray(agent) && typeof (agent as Record<string, unknown>).avatarUrl === "string"
-          ? { ...(agent as Record<string, unknown>), avatarUrl: resolvePublicObjectDeliveryUrl((agent as Record<string, unknown>).avatarUrl as string) }
+          ? { ...(agent as Record<string, unknown>), avatarUrl: resolveOptionalPublicObjectDeliveryUrl((agent as Record<string, unknown>).avatarUrl as string) }
           : agent,
       ),
     },

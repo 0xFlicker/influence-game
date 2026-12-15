@@ -5,7 +5,7 @@ import { replayWerewolf, werewolfExecutionFinished } from "@influence/engine/wer
 import { walkWerewolfHistory } from "@influence/engine/werewolf/watch";
 import { gameReplaySequenceHref, gameResultsHref, werewolfMomentHref } from "@influence/engine/game-links";
 import { schema, type DrizzleDB } from "../db/index.js";
-import { resolvePublicObjectDeliveryUrl } from "../lib/storage.js";
+import { resolveOptionalPublicObjectDeliveryUrl } from "../lib/storage.js";
 import { getPersistedGameEvents } from "./game-event-read-model.js";
 import { readWerewolfEvents } from "./werewolf-games.js";
 import { sha256StableJson } from "./stable-hash.js";
@@ -104,7 +104,7 @@ export async function readHouseGameRetrospective(db: DrizzleDB, input: Retrospec
         const eliminated = [...state.acceptedOutcomes.councilEliminations, ...state.acceptedOutcomes.endgameEliminations];
         speakers = (retrospective?.definition.speakerIds ?? []).map((actorId, ordinal) => ({ actorId, name: state.players[actorId]!.name, ordinal,
           avatarUrl: (() => { const stored = images.find(player => player.id === actorId); const persona = stored ? JSON.parse(stored.persona) as Record<string, unknown> : null;
-            return typeof persona?.avatarUrl === "string" ? resolvePublicObjectDeliveryUrl(persona.avatarUrl) : null; })(),
+            return typeof persona?.avatarUrl === "string" ? resolveOptionalPublicObjectDeliveryUrl(persona.avatarUrl) : null; })(),
           part: { gameKind: "influence" as const, won: state.acceptedOutcomes.juryWinner?.winnerId === actorId, eliminatedRound: eliminated.find(exit => exit.eliminated === actorId)?.round ?? null } }));
         links = new Map((retrospective?.statements ?? []).map(statement => [statement.eventSequence, gameReplaySequenceHref(game.slug, statement.eventSequence)]));
       }
