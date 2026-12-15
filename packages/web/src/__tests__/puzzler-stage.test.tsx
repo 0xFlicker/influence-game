@@ -17,6 +17,7 @@ import {
 } from "../components/games/puzzler/puzzler-stage";
 import { PuzzlerBoardPanel } from "../components/games/puzzler/puzzler-board-panel";
 import { buildPuzzlerReplayManifest } from "../components/games/puzzler/puzzler-cues";
+import { sampleTiming } from "../lib/replay-export/timing";
 
 const seats: PuzzlerCastMember[] = [
   { id: "p1", name: "Aster", avatarUrl: "/avatars/p1.png", fullBodyReferenceUrl: "/bodies/p1.png" },
@@ -419,5 +420,101 @@ describe("PuzzlerStage composed full-body rooms, ThinkingFocus, and responsive c
     view.rerender(<Harness />);
     expect(view.container.querySelector("[data-puzzler-board-dock]")).not.toBeNull();
     assertNoScrollableContainers(view.container.querySelector<HTMLElement>("[data-puzzler-frame]")!);
+  });
+
+  test("multi-page board reaches its final page on source clock even after a long pre-action thought", () => {
+    const multiRowPlay: SceneMoment = {
+      id: "play-long-thought",
+      ordinal: 1,
+      scene: {
+        kind: "play",
+        title: "Ledger Audit",
+        action: "Reveal",
+        actorId: "p1",
+        text: "Aster revealed the full ledger.",
+        main: {
+          kind: "table",
+          columns: ["Entry", "Score"],
+          rows: Array.from({ length: 16 }, (_, idx) => [`Row ${idx + 1}`, idx + 1]),
+        },
+      },
+      thinking: {
+        actorId: "p1",
+        text: "This is a deliberately long pre-action thought that lasts well over six seconds so that compiled cue duration is much longer than baseDurationMs while board pagination must still reach page two cleanly.",
+      },
+    };
+    const source: PuzzlerSource = {
+      gameId: "thought-pagination",
+      versionDigest: `sha256:${"1".repeat(64)}`,
+      rendererDigest: `sha256:${"0".repeat(64)}`,
+      sourceDigest: `sha256:${"4".repeat(64)}`,
+      audience: { kind: "combined" },
+      status: "completed",
+      seats,
+      moments: [multiRowPlay],
+    };
+    const compiled = buildPuzzlerReplayManifest(source, { width: 1280, height: 720, thinking: true });
+    const cue = compiled.cues[0]!;
+    const timing = compiled.timeline[0]!;
+    expect(timing.endMs - timing.startMs).toBeGreaterThan(cue.timing.baseDurationMs * 2);
+
+    // Sample near the end of the play hold segment (using source clock duration = baseDurationMs, matching ReplayFrame).
+    const nearEndSample = sampleTiming(timing, timing.endMs - 100);
+    expect(nearEndSample.thought).toBeNull();
+    const view = render(
+      <PuzzlerStage
+        picture={cue.picture as PuzzlerPicture}
+        elapsedMs={nearEndSample.elapsedMs}
+        durationMs={cue.timing.baseDurationMs}
+        viewport={{ width: 1280, height: 720 }}
+      />,
+    );
+    expect(view.container.textContent).toContain("Row 16");
+    expect(view.container.textContent).toContain("2 / 2");
+    assertNoScrollableContainers(view.container.querySelector<HTMLElement>("[data-puzzler-frame]")!);
+  });
+
+  test("10-player narrow portrait results scene visits every placement page cleanly across durationMs", () => {
+    const tenSeats: PuzzlerCastMember[] = Array.from({ length: 10 }, (_, idx) => ({
+      id: `p${idx + 1}`,
+      name: `Contestant ${idx + 1}`,
+      avatarUrl: `/avatars/p${idx + 1}.png`,
+      fullBodyReferenceUrl: `/bodies/p${idx + 1}.png`,
+    }));
+    const tenResults: SceneMoment = {
+      id: "res-10",
+      ordinal: 1,
+      scene: { kind: "results", title: "Grand Tournament" },
+      result: {
+        orderedPlayerIds: tenSeats.map((s) => s.id),
+        outcome: { kind: "ranking", orderedPlayerIds: tenSeats.map((s) => s.id) },
+      },
+    };
+    const pic: PuzzlerPicture = {
+      kind: "puzzler",
+      gameId: "ten-seat",
+      moment: tenResults,
+      seats: tenSeats,
+      backgroundUrl: "/visual/influence/rooms-v1/lobby.jpg",
+      boardMode: "auto",
+    };
+
+    const durationMs = 6000;
+    // Remaining = 9 seats (#2..#10), narrow perPage = 3 => 3 pages visited at t=500, t=2500, t=5500.
+    const seen = new Set<string>();
+    for (const elapsedMs of [500, 2500, 5500]) {
+      const view = render(
+        <PuzzlerStage picture={pic} elapsedMs={elapsedMs} durationMs={durationMs} viewport={{ width: 360, height: 640 }} />,
+      );
+      for (const el of Array.from(view.container.querySelectorAll<HTMLElement>("[data-winner-player]"))) {
+        const id = el.getAttribute("data-winner-player");
+        if (id) seen.add(id);
+      }
+      assertNoScrollableContainers(view.container.querySelector<HTMLElement>("[data-puzzler-frame]")!);
+      view.unmount();
+    }
+    for (let rank = 2; rank <= 10; rank++) {
+      expect(seen.has(`p${rank}`)).toBe(true);
+    }
   });
 });

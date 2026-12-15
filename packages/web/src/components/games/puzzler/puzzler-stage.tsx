@@ -637,11 +637,13 @@ function ComposedRoomCanvas({
 function PuzzlerResultsStage({
   picture,
   elapsedMs,
+  durationMs,
   viewport,
   showDetailsBoard,
 }: {
   picture: PuzzlerPicture;
   elapsedMs: number;
+  durationMs: number;
   viewport: { width: number; height: number };
   showDetailsBoard: boolean;
 }) {
@@ -659,7 +661,8 @@ function PuzzlerResultsStage({
   const isNarrow = isPuzzlerNarrowViewport(viewport.width, viewport.height);
   const perPage = isNarrow ? 3 : 6;
   const pageCount = Math.max(1, Math.ceil(remaining.length / perPage));
-  const page = Math.min(pageCount - 1, Math.floor(elapsedMs / 3200));
+  const progress = durationMs > 0 ? Math.max(0, Math.min(0.999999, elapsedMs / durationMs)) : 0;
+  const page = Math.min(pageCount - 1, Math.floor(progress * pageCount));
   const visibleRemaining = remaining.slice(page * perPage, (page + 1) * perPage);
   const [failedHeroBody, setFailedHeroBody] = useState<string | null>(null);
   const heroBody =
@@ -739,7 +742,7 @@ function PuzzlerResultsStage({
                   seats={seats}
                   playerLabels={moment.scene.playerLabels}
                   compact={isNarrow}
-                  progress={Math.min(0.99, elapsedMs / 5000)}
+                  progress={progress}
                 />
               </div>
             )}
@@ -849,6 +852,7 @@ function PuzzlerMomentView({
       <PuzzlerResultsStage
         picture={picture}
         elapsedMs={elapsedMs}
+        durationMs={durationMs}
         viewport={viewport}
         showDetailsBoard={boardVisible}
       />

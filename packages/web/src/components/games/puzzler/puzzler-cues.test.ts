@@ -245,14 +245,16 @@ describe("puzzler-cues and HouseReplay manifest compilation", () => {
     expect(withThinking.find((c) => c.timing.key === "m-rules")?.timing.thinking).toBeNull();
     expect(withThinking.find((c) => c.timing.key === "m-results")?.timing.thinking).toBeNull();
 
-    // Public audience must strictly exclude thinking even when thinking: true is requested.
-    const publicSource = makeSource({
-      audience: { kind: "public" },
-      moments: combined.moments.map(({ thinking: _omit, ...rest }) => rest),
-    });
+    // Public audience must strictly exclude thinking AND strip picture.moment.thinking even when thinking: true is requested.
     const publicWithRawThinking = makeSource({ audience: { kind: "public" } });
     const publicCues = buildPuzzlerExportCues(publicWithRawThinking, { thinking: true });
     expect(publicCues.every((c) => c.timing.thinking === null)).toBe(true);
+    expect(publicCues.every((c) => c.picture.kind === "puzzler" && c.picture.moment.thinking === undefined)).toBe(true);
+
+    // Combined audience with thinking: false also strips picture.moment.thinking so private thoughts are never serialized.
+    const thinkingOffCues = buildPuzzlerExportCues(combined, { thinking: false });
+    expect(thinkingOffCues.every((c) => c.timing.thinking === null)).toBe(true);
+    expect(thinkingOffCues.every((c) => c.picture.kind === "puzzler" && c.picture.moment.thinking === undefined)).toBe(true);
 
     // Isolated thought-only cut for conversation and play moments.
     const thoughtOnly = buildPuzzlerReplayManifest(combined, {
@@ -277,16 +279,67 @@ describe("puzzler-cues and HouseReplay manifest compilation", () => {
     expect(reverse).toEqual(forward);
     expect(forward.thought?.opacity).toBeGreaterThan(0.9);
 
-    // Public manifest passes validateManifest cleanly when frozen, and rejects thinking if tampered.
-    const publicManifest = buildPuzzlerReplayManifest(publicSource, {
+    // Public manifest carrying a stray raw moment.thinking strips it defensively and passes validateManifest,
+    // while rejecting tampered thinking: true on Puzzler public manifests.
+    const publicManifest = buildPuzzlerReplayManifest(publicWithRawThinking, {
       width: 1280,
       height: 720,
-      thinking: false,
+      thinking: true,
       music: false,
       fallbackBackgroundUrl: "assets/main_arena.jpg",
     }).manifest;
+    expect(publicManifest.thinking).toBe(false);
     expect(() => validateManifest(publicManifest)).not.toThrow();
     expect(() => validateManifest({ ...publicManifest, thinking: true })).toThrow("Mystery cannot enable thinking");
+  });
+
+  test("validateManifest scopes public thinking rejection strictly to Puzzler without blocking non-Puzzler public manifests", () => {
+    const source = makeSource({ audience: { kind: "combined" } });
+    const compiled = buildPuzzlerReplayManifest(source, {
+      width: 1280,
+      height: 720,
+      thinking: true,
+      music: false,
+      fallbackBackgroundUrl: "assets/main_arena.jpg",
+    });
+    // Non-Puzzler thinking cue with audience: "public" is not blocked by Puzzler's public rule.
+    const influencePublicManifest = {
+      ...compiled.manifest,
+      game: { id: "inf-1", slug: "inf-1", kind: "influence" as const, audience: "public" as const },
+      thinking: true,
+      cues: [
+        {
+          timing: {
+            key: "inf-think",
+            baseDurationMs: 1,
+            kind: "thinking" as const,
+            speech: null,
+            thinking: "Influence public thought",
+          },
+          picture: {
+            kind: "thinking" as const,
+            gameKind: "influence" as const,
+            actor: { id: "a1", name: "Alice", avatarUrl: "assets/a1.png", persona: "strategic" },
+            scene: null,
+            sourceElapsedMs: 0,
+          },
+          label: "Thinking",
+          source: { kind: "influence" as const, eventSequence: 1 },
+          speech: null,
+          music: null,
+        },
+      ],
+      timeline: compiled.timeline.slice(0, 1).map((t) => ({ ...t, key: "inf-think" })),
+      audio: { clips: [], durationMs: compiled.timeline[0]!.endMs },
+    };
+    expect(() => validateManifest(influencePublicManifest)).not.toThrow();
+    // Puzzler public manifest with thinking IS rejected.
+    expect(() =>
+      validateManifest({
+        ...compiled.manifest,
+        game: { ...compiled.manifest.game, audience: "public" },
+      }),
+    ).toThrow("Mystery cannot enable thinking");
   });
 
   test("propagates boardMode auto/show/hide into every puzzler ExportPicture", () => {

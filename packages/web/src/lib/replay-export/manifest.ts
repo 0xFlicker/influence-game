@@ -77,7 +77,10 @@ export function validateManifest(value: ReplayManifest): void {
     value.fps > 120
   )
     throw new Error("Invalid bundle dimensions/FPS");
-  if (value.game.audience === "mystery" || value.game.audience === "public") {
+  const disallowPrivate =
+    value.game.audience === "mystery" ||
+    (value.game.kind === "puzzler" && value.game.audience === "public");
+  if (disallowPrivate) {
     if (value.thinking) throw new Error("Mystery cannot enable thinking");
     assertNoPrivateFields(value.cues.map((cue) => cue.picture));
   }
@@ -117,7 +120,7 @@ export function validateManifest(value: ReplayManifest): void {
         throw new Error("Mystery bundle contains private evidence");
     }
     if (
-      (value.game.audience === "mystery" || value.game.audience === "public") &&
+      disallowPrivate &&
       (cue.picture.kind === "thinking" ||
         cue.timing.thinking ||
         (cue.picture.kind === "puzzler" && (cue.picture.thoughtOnly || cue.picture.moment.thinking)))

@@ -185,6 +185,12 @@ function buildThoughtOnlyCue(
   };
 }
 
+function stripMomentThinking(moment: SceneMoment): SceneMoment {
+  if (!moment.thinking) return moment;
+  const { thinking: _omitted, ...clean } = moment;
+  return clean;
+}
+
 function buildMomentCue(
   source: PuzzlerSource,
   moment: SceneMoment,
@@ -203,10 +209,11 @@ function buildMomentCue(
     : undefined;
   const music = puzzlerMusic(source.gameId, moment);
   const label = sceneMomentLabel(moment, source);
+  const pictureMoment = allowThinking ? moment : stripMomentThinking(moment);
   const basePicture = {
     kind: "puzzler" as const,
     gameId: source.gameId,
-    moment,
+    moment: pictureMoment,
     seats: source.seats,
     backgroundUrl,
     boardMode,
@@ -343,7 +350,10 @@ function buildMomentCue(
     puzzlerNarratorClipKey(moment.id),
     moment.id,
   );
-  const readingMs = Math.max(PUZZLER_MIN_RESULTS_MS, visualSpeechReadingMs(announcement));
+  const placementPagesMinMs =
+    Math.ceil(Math.max(0, (moment.result?.orderedPlayerIds.length ?? source.seats.length) - 1) / 3) * 2000;
+  const minResultsMs = Math.max(PUZZLER_MIN_RESULTS_MS, placementPagesMinMs);
+  const readingMs = Math.max(minResultsMs, visualSpeechReadingMs(announcement));
   const hasNarratorAudio = Boolean(narratorClip);
 
   return {
@@ -351,7 +361,7 @@ function buildMomentCue(
     timing: {
       key: moment.id,
       baseDurationMs: readingMs,
-      minimumDurationMs: PUZZLER_MIN_RESULTS_MS,
+      minimumDurationMs: minResultsMs,
       readingHold: true,
       kind: "result",
       speech: hasNarratorAudio
