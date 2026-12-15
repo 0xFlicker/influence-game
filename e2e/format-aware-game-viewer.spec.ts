@@ -1413,17 +1413,21 @@ test.describe("format-aware game viewer", () => {
         const bubble = solo.locator("blockquote");
         await expect(bubble).toContainText("I intend to win your trust.");
         // Character art keeps its aspect ratio and makes room for speech:
-        // side-by-side on wide screens, or floor-staged beneath speech on narrow portrait screens.
+        // centered with head-anchored speech beside the face on wide screens,
+        // or floor-staged beneath speech on narrow portrait screens.
         const expectBeside = size.width >= 760;
+        const headRightFraction = confirmedHead ? 0.4 + 0.2 : 0.38 + 0.24;
         await expect.poll(async () => {
           const image = (await solo.getByRole("img").boundingBox())!;
           const text = (await bubble.boundingBox())!;
+          const headRight = image.x + image.width * headRightFraction;
           return image.width > 0 && image.height > 0
             && Math.abs(image.width / image.height - 2 / 3) < .01
             && image.x >= 0 && image.y >= 0
             && image.x + image.width <= size.width + 1 && image.y + image.height <= size.height
+            && text.x >= 0 && text.x + text.width <= size.width + 1
             && (expectBeside
-              ? image.x + image.width <= text.x + 1
+              ? headRight <= text.x + 1
               : text.y + text.height <= image.y + 1);
         }).toBe(true);
         const bounds = await bubble.evaluate(el => ({ top: el.getBoundingClientRect().top, bottom: el.getBoundingClientRect().bottom, viewport: innerHeight, scroll: el.firstElementChild!.scrollHeight, client: el.firstElementChild!.clientHeight }));
@@ -1794,25 +1798,23 @@ test.describe("format-aware game viewer", () => {
     setFormatTranscript(page,slug,[{id:900,entrySequence:900,round:1,phase:"FORMAT_MENU",scope:"system",dialogueKind:"house_summary",text,timestamp:Date.now(),firstDurableEventSequence:10,houseResult:{eventSequence:10,authoringRevision:"historical"}}]);
     await page.goto(viewerUrl(`/games/${slug}/replay`));await pauseAutoplay(page,"⏸ Pause");
     await page.addStyleTag({content:"nextjs-portal {display:none}"});
-    const combined=page.locator("[data-house-result]");await advanceUntilVisible(page,combined,"historical combined format menu",100);
+    const combined=page.locator("[data-format-menu-stage]");await advanceUntilVisible(page,combined,"historical combined format menu",100);
     await expect(combined.getByRole("group",{name:"House format offer"})).toBeVisible();
-    await expect(combined.getByRole("figure",{name:"Empowered: Atlas"})).toBeVisible();
+    await expect(combined.locator('img[data-solo-portrait][alt="Atlas"]')).toBeVisible();
     for(const [width,height] of [[320,568],[390,844],[600,600],[480,480],[1280,400],[844,390],[1920,1080]]) {
       await page.setViewportSize({width:width!,height:height!});
       for(const mode of ["inline","theater"]) {
         if(mode==="theater") await page.getByRole("button",{name:"Enter theater mode",exact:true}).click();
         await expect.poll(()=>combined.evaluate(el=>{
-          const scene=el.querySelector("[data-house-result-scene]")!.getBoundingClientRect();
-          return [...el.querySelectorAll("[data-format-card],figure,header")].every(item=>{const r=item.getBoundingClientRect();return r.bottom<=scene.bottom+1 && r.top>=scene.top-1 && r.right<=scene.right+1 && r.left>=scene.left-1;});
+          const scene=el.getBoundingClientRect();
+          return [...el.querySelectorAll("[data-format-card],header")].every(item=>{const r=item.getBoundingClientRect();return r.bottom<=scene.bottom+1 && r.top>=scene.top-1 && r.right<=scene.right+1 && r.left>=scene.left-1;});
         })).toBe(true);
-        await expect.poll(()=>combined.locator("[data-speech-page-copy]").evaluate(copy=>copy.getBoundingClientRect().height<=copy.parentElement!.clientHeight-21)).toBe(true);
+        await expect.poll(()=>combined.locator("[data-speech-page-copy]").evaluate(copy=>copy.scrollHeight<=copy.clientHeight+1 && copy.getBoundingClientRect().bottom<=copy.parentElement!.getBoundingClientRect().bottom+1)).toBe(true);
         if(width===1920 && mode==="theater") {
           const caption=combined.locator("[data-speech-page-copy]");
-          await expect.poll(()=>caption.evaluate(copy=>parseFloat(getComputedStyle(copy).fontSize))).toBeGreaterThan(16);
-          const sizing=await caption.evaluate(copy=>({height:copy.getBoundingClientRect().height,line:parseFloat(getComputedStyle(copy).lineHeight)}));
-          expect(sizing.height).toBeLessThanOrEqual(sizing.line+1);
+          await expect.poll(()=>caption.evaluate(copy=>parseFloat(getComputedStyle(copy).fontSize))).toBeGreaterThanOrEqual(16);
         }
-        if(artwork && width===1920) {const image=combined.locator("[data-format-menu-fullbody] img");await expect(image).toBeVisible();await expect.poll(()=>image.evaluate(img=>(img as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);}
+        if(artwork && width===1920) {const image=combined.locator("img[data-format-menu-fullbody]");await expect(image).toBeVisible();await expect.poll(()=>image.evaluate(img=>(img as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);}
         await page.screenshot({path:testInfo.outputPath(`format-menu-${artwork ? "body" : "portrait"}-${width}x${height}-${mode}.png`)});
         if(mode==="theater") await page.getByRole("button",{name:"Exit theater mode",exact:true}).click();
       }
@@ -1979,7 +1981,7 @@ test.describe("format-aware game viewer", () => {
     expect(await summary.locator("[data-speech-page-copy]").evaluate(el => el.scrollHeight <= el.clientHeight + 1)).toBe(true);
     const resultBox = await tie.boundingBox();
     const summaryBox = await summary.boundingBox();
-    expect(resultBox!.y + resultBox!.height).toBeLessThanOrEqual(summaryBox!.y);
+    expect(summaryBox!.y + summaryBox!.height).toBeLessThanOrEqual(resultBox!.y + 1);
     await page.screenshot({ path: testInfo.outputPath("empower-tie-mobile.png") });
     await page.setViewportSize(desktop);
     await next();

@@ -1,4 +1,4 @@
-import { expect, test, type Browser, type BrowserContext, type BrowserContextOptions } from "@playwright/test";
+import { expect, test, type Browser, type BrowserContext, type BrowserContextOptions, type Page } from "@playwright/test";
 import { ALL_AGENT_CREATION_TRAITS } from "../packages/engine/src/agent-creation-traits";
 import type { GameDetail, GamePlayer, SavedAgent } from "../packages/web/src/lib/api";
 import type { ProductionLibraryGame, ProductionLibraryPage } from "../packages/web/src/lib/production-studio";
@@ -247,7 +247,7 @@ test.describe("local public player identity", () => {
       const actions: string[] = [];
       const player: GamePlayer = { id: "cast", name: "Mira", persona: "Social", personaKey: "social", status: "alive", shielded: false };
       try {
-        await page.route("**/api/auth/me", async route => { const response = await route.fetch(); await route.fulfill({ response, json: { ...await response.json(), permissions, roles } }); });
+        await routeAuthAccountOverride(page, () => ({ permissions, roles }));
         await page.route("**/api/game-entries/control-fixture", route => route.fulfill({ json: { id: "control-fixture", slug: "control-fixture", gameKind: "influence" } }));
         await page.route("**/api/games/control-fixture", route => route.fulfill({ json: { id: "control-fixture", slug: "control-fixture", status: "waiting", playerCount: 1, players: full ? [player] : [], currentRound: 0, maxRounds: 10, currentPhase: "INIT", modelLabel: "Standard", visibility: "public", createdAt: "2026-09-26" } }));
         await page.route("**/api/games/control-fixture/episode", route => route.fulfill({ status: 404, json: { error: "Not ready" } }));
@@ -301,10 +301,7 @@ test.describe("local public player identity", () => {
       let game: GameDetail = { id, slug: id, status: "waiting", playerCount: 1, players: [player], currentRound: 0, maxRounds: 10, currentPhase: "INIT", modelLabel: "Standard", visibility: "public", createdAt: "2026-09-26" };
       let attempts = 0;
       try {
-        await page.route("**/api/auth/me", async route => {
-          const response = await route.fetch();
-          await route.fulfill({ response, json: { ...await response.json(), roles } });
-        });
+        await routeAuthAccountOverride(page, () => ({ roles }));
         await page.route(`**/api/game-entries/${id}`, route => route.fulfill({ json: { id, slug: id, gameKind: "influence" } }));
         await page.route(`**/api/games/${id}`, route => route.fulfill({ json: game }));
         await page.route(`**/api/games/${id}/episode`, route => route.fulfill({ status: 404, json: { error: "Not ready" } }));
@@ -364,7 +361,7 @@ test.describe("local public player identity", () => {
       const selector = page.getByRole("dialog", { name: "Who will you send in?" });
       const spotlight = page.getByRole("button", { name: /Your agent, in the spotlight/ });
       try {
-        await page.route("**/api/auth/me", async route => { const response = await route.fetch(); await route.fulfill({ response, json: { ...await response.json(), roles } }); });
+        await routeAuthAccountOverride(page, () => ({ roles }));
         await page.route("**/api/agent-profiles", route => listFails ? route.fulfill({ status: 503, json: { error: "Please retry" } }) : route.fulfill({ json: agents }));
         await page.route("**/api/game-entries/selector-fixture", route => route.fulfill({ json: { id: "selector-fixture", slug: "selector-fixture", gameKind: "influence" } }));
         await page.route("**/api/games/selector-fixture", route => route.fulfill({ json: game }));
@@ -439,7 +436,8 @@ test.describe("local public player identity", () => {
         await expect(spotlight).toBeFocused();
         await spotlight.click();
         await selector.getByRole("button", { name: "Create new agent" }).click();
-        await expect(page).toHaveURL(/\/agents\/create\?flow=join_game&gameId=selector-fixture$/);
+        // A cold Next route compilation can consume the default five-second wait.
+        await expect(page).toHaveURL(/\/agents\/create\?flow=join_game&gameId=selector-fixture$/, { timeout: 30_000 });
         agents = [];
         await page.goto(`${servers.webUrl}/games/selector-fixture`, { waitUntil: "networkidle" });
         await spotlight.click();
@@ -509,7 +507,7 @@ test.describe("local public player identity", () => {
       const actions: string[] = [];
       const base = { status: "waiting", playerCount: 6, modelLabel: "Standard", visibility: "public", createdAt: new Date().toISOString() };
       try {
-        await page.route("**/api/auth/me", async route => { const response = await route.fetch(); await route.fulfill({ response, json: { ...await response.json(), roles: ["gamer"], permissions } }); });
+        await routeAuthAccountOverride(page, () => ({ roles: ["gamer"], permissions }));
         await page.route(/\/api\/public-games\/page(?:\?.*)?$/, route => {
           const query = new URL(route.request().url()).searchParams;
           const items = query.get("status") === "waiting" ? [
@@ -869,10 +867,7 @@ test.describe("local public player identity", () => {
         influenceRecovery: false, formRepair: false, episodeRead: true, episodeEdit: true, trailerRead: false, trailerRender: false },
     }));
     try {
-      await page.route("**/api/auth/me", async route => {
-        const response = await route.fetch();
-        await route.fulfill({ json: { ...await response.json(), isAdmin: true, roles: ["admin", "producer"], permissions: ["view_admin", "manage_postgame_media"] } });
-      });
+      await routeAuthAccountOverride(page, () => ({ isAdmin: true, roles: ["admin", "producer"], permissions: ["view_admin", "manage_postgame_media"] }));
       await page.route("**/api/games", route => route.fulfill({ json: games }));
       await page.route("**/api/seasons", route => route.fulfill({ json: { schemaVersion: 1, seasons: [{
         id: "s0", name: "Season 0", slug: "season-0", status: "active", ratedPool: "free",
@@ -1637,6 +1632,32 @@ async function authenticatedContext(
     localStorage.setItem("influence_session", token);
   }, jwt);
   return context;
+}
+
+async function routeAuthAccountOverride(
+  page: Page,
+  getOverride: () => Record<string, unknown>,
+): Promise<void> {
+  await page.route("**/api/auth/me", async (route) => {
+    const response = await route.fetch();
+    if (!response.ok()) {
+      await route.fulfill({ response });
+      return;
+    }
+    await route.fulfill({ response, json: { ...await response.json(), ...getOverride() } });
+  });
+  await page.route("**/api/auth/refresh", async (route) => {
+    const response = await route.fetch();
+    if (!response.ok()) {
+      await route.fulfill({ response });
+      return;
+    }
+    const payload = await response.json() as Record<string, unknown>;
+    const account = payload.account && typeof payload.account === "object"
+      ? { ...(payload.account as Record<string, unknown>), ...getOverride() }
+      : payload.account;
+    await route.fulfill({ response, json: { ...payload, account } });
+  });
 }
 
 async function startLocalIdentityHarness(): Promise<{
