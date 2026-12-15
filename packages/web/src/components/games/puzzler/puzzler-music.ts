@@ -6,7 +6,7 @@ const root = "/music/puzzler/v1";
 export const PUZZLER_MUSIC = {
   rules: { src: `${root}/rules-intro-v1.mp3`, title: "House Briefing" },
   conversation: { src: `${root}/conversation-v1.mp3`, title: "Parlor Gambit" },
-  play: { src: `${root}/strategy-play-v1.mp3`, title: "Calculated Move" },
+  play: { src: `${root}/strategy-play-v2.mp3`, title: "Calculated Move" },
   results: { src: `${root}/results-v1.mp3`, title: "Final Standing" },
 } as const;
 

@@ -79,39 +79,39 @@
       }
     },
     {
-      "id": "strategy-play-v1",
+      "id": "strategy-play-v2",
       "title": "Calculated Move",
       "phases": [
         "play",
         "board"
       ],
-      "source": "strategy-play-v1.flac",
-      "sourceSha256": "662f3a9e93212951c9c73d215d08f5bf14feab96cf13eca0a2540be7ac082012",
-      "acemusicId": "cdbd414684394e92801ad80c5428e533",
-      "seed": 303,
+      "source": "strategy-play-v2.flac",
+      "sourceSha256": "7bb02fe735e6a24054c13fcf82228140539200eb7e149dd6ed3e969a7825fcfe",
+      "acemusicId": "d5a9bb48aa3f45d3b74cd5e32593531c",
+      "seed": 307,
       "plan": {
-        "caption": "An energetic and playful instrumental piece driven entirely by pizzicato strings with a spy-caper feel. The arrangement features staccato violins playing a catchy, syncopated melody over a walking upright bass line that provides a bouncy foundation. The sound is entirely acoustic, capturing an upright bass and percussive string sounds reminiscent of a modern chamber orchestra or cartoon score. The track builds through various sections, shifting between rhythmic motifs and more harmonically rich passages before coming to an abrupt stop.",
+        "caption": "An upbeat and quirky instrumental piece driven by a lively piano trio with distinct Latin and tango influences. The track opens with playful marimba arpeggios over an upright bass before launching into a full-band arrangement featuring rhythmic acoustic guitar strumming, syncopated piano chords, and a driving rhythm section punctuated by crisp bongos or congas. The composition moves through various dynamic sections, including brief melodic interludes where woodwinds like clarinet add color to the harmony. A percussive breakdown highlights syncopated hand claps and short, staccato phrases from the piano and bass, culminating in a return to the main theme before ending on a final, definitive chord followed by silence.",
         "bpm": 111,
         "keyscale": "D minor",
-        "timesignature": "2",
+        "timesignature": "4",
         "duration": 150,
         "language": "unknown"
       },
-      "durationSeconds": 149.76,
-      "file": "strategy-play-v1.mp3",
-      "bytes": 2996205,
-      "sha256": "fd6c52aca143c769efacab3c0f99ac9c8fced5dc999fd802f5a7826329aa68bb",
+      "durationSeconds": 149.8,
+      "file": "strategy-play-v2.mp3",
+      "bytes": 2997165,
+      "sha256": "6d794eb0bab093a7f91d89cb19d3e099e5bfa5c0efee272e12eaa27ef713bc73",
       "normalization": {
         "input_i": "-16.00",
-        "input_tp": "-0.68",
-        "input_lra": "4.80",
-        "input_thresh": "-26.06",
-        "output_i": "-19.97",
-        "output_tp": "-4.65",
-        "output_lra": "4.90",
-        "output_thresh": "-30.02",
+        "input_tp": "-0.34",
+        "input_lra": "4.00",
+        "input_thresh": "-26.16",
+        "output_i": "-19.99",
+        "output_tp": "-4.33",
+        "output_lra": "4.10",
+        "output_thresh": "-30.15",
         "normalization_type": "linear",
-        "target_offset": "-0.03"
+        "target_offset": "-0.01"
       }
     },
     {

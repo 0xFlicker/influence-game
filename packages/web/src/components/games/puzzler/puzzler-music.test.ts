@@ -85,7 +85,7 @@ test("maps each Puzzler SceneMoment kind to its House music cue", () => {
 
   expect(puzzlerMusic("game-1", playMomentOne)).toEqual({
     key: "game-1:play",
-    src: "/music/puzzler/v1/strategy-play-v1.mp3",
+    src: "/music/puzzler/v1/strategy-play-v2.mp3",
     title: "Calculated Move",
     repeat: true,
     continueAtEnd: false,
@@ -201,7 +201,7 @@ test("compileAudio merges consecutive same-category beats, crossfades category c
   const assets: Record<string, CachedAsset> = {
     [PUZZLER_MUSIC.rules.src]: { path: PUZZLER_MUSIC.rules.src, sha256: "a", mediaType: "audio", durationMs: 149_880 },
     [PUZZLER_MUSIC.conversation.src]: { path: PUZZLER_MUSIC.conversation.src, sha256: "b", mediaType: "audio", durationMs: 149_040 },
-    [PUZZLER_MUSIC.play.src]: { path: PUZZLER_MUSIC.play.src, sha256: "c", mediaType: "audio", durationMs: 149_760 },
+    [PUZZLER_MUSIC.play.src]: { path: PUZZLER_MUSIC.play.src, sha256: "c", mediaType: "audio", durationMs: 149_800 },
     [PUZZLER_MUSIC.results.src]: { path: PUZZLER_MUSIC.results.src, sha256: "d", mediaType: "audio", durationMs: 94_520 },
   };
 
