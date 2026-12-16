@@ -55,25 +55,68 @@ function chunkList<T>(items: readonly T[], size: number): T[][] {
   return pages;
 }
 
-function splitTextPages(text: string, maxChars: number): string[] {
-  const normalized = text.trim();
+export function splitTextPages(text: string, maxChars: number): string[] {
+  const normalized = text.replace(/\r\n?/g, "\n").trim();
   if (!normalized) return [""];
-  if (normalized.length <= maxChars) return [normalized];
-  const words = normalized.split(/\s+/u);
+  const lineWeight = 36;
+  const paragraphs = normalized.split("\n");
   const pages: string[] = [];
   let current = "";
-  for (const word of words) {
-    if (!current) {
-      current = word;
-    } else if (current.length + 1 + word.length <= maxChars) {
-      current = `${current} ${word}`;
-    } else {
-      pages.push(current);
-      current = word;
+  let currentCost = 0;
+
+  const pushParagraph = (paragraph: string) => {
+    const trimmed = paragraph.trim();
+    if (!trimmed) {
+      // Preserve intentional blank lines within a page without starting a page with whitespace.
+      if (current && !current.endsWith("\n\n") && currentCost + lineWeight <= maxChars) {
+        current += "\n";
+        currentCost += lineWeight;
+      }
+      return;
     }
+    const costWithBreak = current ? lineWeight + trimmed.length : trimmed.length;
+    if (current && currentCost + costWithBreak <= maxChars) {
+      current = `${current}\n${trimmed}`;
+      currentCost += costWithBreak;
+      return;
+    }
+    if (!current && trimmed.length <= maxChars) {
+      current = trimmed;
+      currentCost = trimmed.length;
+      return;
+    }
+    if (current) {
+      pages.push(current.trimEnd());
+      current = "";
+      currentCost = 0;
+    }
+    if (trimmed.length <= maxChars) {
+      current = trimmed;
+      currentCost = trimmed.length;
+      return;
+    }
+    // Single paragraph exceeds maxChars: wrap cleanly at word boundaries.
+    const words = trimmed.split(/\s+/u);
+    for (const word of words) {
+      if (!current) {
+        current = word;
+        currentCost = word.length;
+      } else if (currentCost + 1 + word.length <= maxChars) {
+        current = `${current} ${word}`;
+        currentCost += 1 + word.length;
+      } else {
+        pages.push(current);
+        current = word;
+        currentCost = word.length;
+      }
+    }
+  };
+
+  for (const paragraph of paragraphs) {
+    pushParagraph(paragraph);
   }
-  if (current) pages.push(current);
-  return pages;
+  if (current.trim()) pages.push(current.trimEnd());
+  return pages.length > 0 ? pages : [""];
 }
 
 function ShapeMini({
@@ -592,18 +635,19 @@ function TextBoard({
   compact: boolean;
   progress: number;
 }) {
-  const pages = splitTextPages(block.text, compact ? 220 : 420);
+  const pages = splitTextPages(block.text, compact ? 260 : 760);
   const currentIndex = pageIndexFor(pages.length, progress);
+  const hasMultipleLines = (pages[currentIndex] ?? "").includes("\n");
   return (
     <div
       data-scene-block-text="true"
-      className="flex h-full min-h-0 w-full min-w-0 flex-col justify-center gap-1 overflow-hidden text-sm leading-relaxed text-[#f7f4ee]"
+      className={`flex h-full min-h-0 w-full min-w-0 flex-col gap-1 overflow-hidden text-sm leading-relaxed text-[#f7f4ee] ${hasMultipleLines ? "justify-start" : "justify-center"}`}
     >
       <p className="min-w-0 whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
         {pages[currentIndex]}
       </p>
       {pages.length > 1 && (
-        <div className="shrink-0 text-right text-[10px] tabular-nums text-white/55">
+        <div className="mt-auto shrink-0 text-right text-[10px] tabular-nums text-white/55">
           {currentIndex + 1} / {pages.length}
         </div>
       )}

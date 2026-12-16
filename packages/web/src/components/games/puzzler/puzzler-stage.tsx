@@ -24,7 +24,7 @@ import { thinkingFocus, ThinkingFocusOverlay } from "../../watch/thinking-focus"
 import { useBubbleTypography } from "../../watch/use-bubble-typography";
 import { useSampledStage } from "../../watch/sampled-stage";
 import { useSceneThinking } from "../../watch/watch-thinking";
-import { PuzzlerBoardPanel } from "./puzzler-board-panel";
+import { PuzzlerBoardPanel, PuzzlerSceneBlockView } from "./puzzler-board-panel";
 import { puzzlerSeatColor, puzzlerSeatName, puzzlerSeatSymbol } from "./puzzler-svg-board";
 import { sceneConversationCaption } from "./scene-timing";
 
@@ -834,6 +834,207 @@ function PuzzlerResultsStage({
   );
 }
 
+export interface PaginatedPuzzlerRule {
+  index: number;
+  text: string;
+}
+
+/**
+ * Deterministically pack numbered rules onto bounded pages based on viewport size.
+ * Preserves explicit line breaks inside each rule, uses 2 columns on wide screens
+ * to eliminate wasted space, and never relies on scrollbars.
+ */
+export function paginatePuzzlerRules(
+  rules: readonly string[],
+  viewport: { width: number; height: number },
+  hasContext = false,
+): { columns: 1 | 2; pages: PaginatedPuzzlerRule[][] } {
+  const cleaned = rules
+    .map((rule, idx) => ({ index: idx + 1, text: rule.replace(/\r\n?/g, "\n").trim() }))
+    .filter((entry) => entry.text.length > 0);
+  if (cleaned.length === 0) return { columns: 1, pages: [] };
+
+  const isNarrow = isPuzzlerNarrowViewport(viewport.width, viewport.height);
+  const columns: 1 | 2 = !isNarrow && viewport.width >= 880 && viewport.height >= 440 && cleaned.length >= 4 ? 2 : 1;
+  const panelWidth = Math.min(1152, Math.max(240, viewport.width - (isNarrow ? 24 : 56)));
+  const panelHeight = Math.max(180, viewport.height * (isNarrow ? 0.9 : 0.9) - (hasContext ? 180 : 108));
+  const colWidth = columns === 2 ? (panelWidth - 68) / 2 : panelWidth - 48;
+  const lineHeightPx = isNarrow ? 18 : 20;
+  const charsPerLine = Math.max(24, Math.floor((colWidth - 46) / (isNarrow ? 6.8 : 7.3)));
+  const maxLinesPerCol = Math.max(6, Math.floor(panelHeight / lineHeightPx));
+  const pageLineBudget = maxLinesPerCol * columns;
+
+  const estimateLines = (text: string): number => {
+    const segments = text.split("\n");
+    let lines = 0;
+    for (const seg of segments) {
+      lines += Math.max(1, Math.ceil(seg.length / charsPerLine));
+    }
+    return lines + 1.35; // Account for card padding & vertical gap
+  };
+
+  // Split any single giant rule that exceeds an entire column budget into readable chunks.
+  const entries: PaginatedPuzzlerRule[] = [];
+  const maxSingleRuleChars = Math.max(180, Math.floor((maxLinesPerCol - 1.5) * charsPerLine));
+  for (const item of cleaned) {
+    if (estimateLines(item.text) <= maxLinesPerCol || item.text.length <= maxSingleRuleChars) {
+      entries.push(item);
+      continue;
+    }
+    const words = item.text.split(/\s+/u);
+    let buf = "";
+    for (const word of words) {
+      if (!buf) buf = word;
+      else if (buf.length + 1 + word.length <= maxSingleRuleChars) buf = `${buf} ${word}`;
+      else {
+        entries.push({ index: item.index, text: buf });
+        buf = word;
+      }
+    }
+    if (buf) entries.push({ index: item.index, text: buf });
+  }
+
+  const pages: PaginatedPuzzlerRule[][] = [];
+  let current: PaginatedPuzzlerRule[] = [];
+  let usedLines = 0;
+  for (const entry of entries) {
+    const cost = estimateLines(entry.text);
+    // In 2-column mode balance against total line budget (with slight slack so columns stay within maxLinesPerCol).
+    const effectiveBudget = columns === 2 ? pageLineBudget * 0.9 : pageLineBudget;
+    if (current.length > 0 && usedLines + cost > effectiveBudget) {
+      pages.push(current);
+      current = [entry];
+      usedLines = cost;
+    } else {
+      current.push(entry);
+      usedLines += cost;
+    }
+  }
+  if (current.length > 0) pages.push(current);
+  return { columns, pages };
+}
+
+function PuzzlerRulesStage({
+  picture,
+  elapsedMs,
+  durationMs,
+  reducedMotion,
+  viewport,
+  boardVisible,
+}: {
+  picture: PuzzlerPicture;
+  elapsedMs: number;
+  durationMs: number;
+  reducedMotion: boolean;
+  viewport: { width: number; height: number };
+  boardVisible: boolean;
+}) {
+  const { moment, seats, backgroundUrl = DEFAULT_ROOM_BACKDROP } = picture;
+  const scene = moment.scene;
+  if (scene.kind !== "rules") return null;
+  const isNarrow = isPuzzlerNarrowViewport(viewport.width, viewport.height);
+  const progress = durationMs > 0 ? Math.max(0, Math.min(0.999999, elapsedMs / durationMs)) : 0;
+  const rawRules = scene.rules.length > 0 ? scene.rules : [scene.title];
+  const { columns, pages } = paginatePuzzlerRules(rawRules, viewport, Boolean(scene.context));
+  const pageCount = Math.max(1, pages.length);
+  const pageIndex = Math.min(pageCount - 1, Math.floor(progress * pageCount));
+  const visibleRules = pages[pageIndex] ?? [];
+
+  return (
+    <div
+      data-puzzler-rules="true"
+      className="relative flex h-full min-h-0 w-full overflow-hidden bg-[#090911]"
+    >
+      <div className="absolute inset-0 opacity-60">
+        <ComposedRoomCanvas
+          backgroundUrl={backgroundUrl}
+          seats={seats}
+          allSeats={seats}
+          activeActorId={null}
+          previousActorId={null}
+          playerLabels={scene.playerLabels}
+          elapsedMs={elapsedMs}
+          reducedMotion={reducedMotion}
+          outgoingDissolve
+          viewport={viewport}
+        />
+      </div>
+      {boardVisible && (
+        <div className="relative z-20 flex h-full min-h-0 w-full items-center justify-center p-3 sm:p-5">
+          <section
+            data-puzzler-board-panel="true"
+            data-puzzler-rules-card="true"
+            aria-label={`${scene.title} rules`}
+            className={`flex h-full max-h-[92%] w-full max-w-6xl min-h-0 flex-col gap-2.5 overflow-hidden rounded-2xl border-2 border-white/25 bg-[#0c0d16]/92 shadow-2xl backdrop-blur-sm ${isNarrow ? "p-3" : "p-5"}`}
+          >
+            <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2">
+              <h3
+                data-scene-title="true"
+                className={`min-w-0 break-words font-semibold text-[#f7f4ee] [overflow-wrap:anywhere] ${isNarrow ? "text-sm" : "text-base"}`}
+              >
+                {scene.title}
+              </h3>
+              <div className="flex shrink-0 items-center gap-2">
+                {pageCount > 1 && (
+                  <span
+                    data-rules-page-indicator="true"
+                    className="rounded-full border border-white/15 bg-white/[0.06] px-2 py-0.5 text-[11px] font-medium tabular-nums text-white/75"
+                  >
+                    {pageIndex + 1} / {pageCount}
+                  </span>
+                )}
+                <span
+                  data-scene-action="true"
+                  className="shrink-0 rounded-full border border-[#efdaa7] px-2.5 py-0.5 text-[11px] font-semibold leading-tight text-[#efdaa7]"
+                >
+                  Rules
+                </span>
+              </div>
+            </header>
+
+            <ol
+              data-puzzler-rules-list="true"
+              className={`grid min-h-0 flex-1 content-start gap-2.5 overflow-hidden ${columns === 2 ? "grid-cols-2 gap-x-4" : "grid-cols-1"}`}
+            >
+              {visibleRules.map((entry, idx) => (
+                <li
+                  key={`${entry.index}-${idx}`}
+                  value={entry.index}
+                  className="flex min-w-0 items-start gap-2.5 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2"
+                >
+                  <span className="mt-0.5 shrink-0 rounded-md border border-[#efdaa7]/35 bg-[#efdaa7]/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums text-[#efdaa7]">
+                    {entry.index}
+                  </span>
+                  <p
+                    className={`min-w-0 whitespace-pre-wrap break-words text-[#f5f1e8] [overflow-wrap:anywhere] ${isNarrow ? "text-xs leading-[1.45]" : "text-[13px] leading-[1.48]"}`}
+                  >
+                    {entry.text}
+                  </p>
+                </li>
+              ))}
+            </ol>
+
+            {scene.context && (
+              <div
+                data-scene-context="true"
+                className="shrink-0 overflow-hidden rounded-lg border border-white/10 bg-black/35 px-3 py-2"
+              >
+                <PuzzlerSceneBlockView
+                  block={scene.context}
+                  seats={seats}
+                  playerLabels={scene.playerLabels}
+                  compact
+                  progress={progress}
+                />
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function PuzzlerMomentView({
   picture,
   previousSpeakerId,
@@ -880,47 +1081,15 @@ function PuzzlerMomentView({
   }
 
   if (scene.kind === "rules") {
-    const rulePages = scene.rules.length > 0 ? scene.rules : [scene.title];
-    const rulesBlock: SceneBlock = {
-      kind: "text",
-      text: rulePages.map((rule, index) => `${index + 1}. ${rule}`).join("\n\n"),
-    };
     return (
-      <div
-        data-puzzler-rules="true"
-        className="relative flex h-full min-h-0 w-full overflow-hidden bg-[#090911]"
-      >
-        <div className="absolute inset-0 opacity-65">
-          <ComposedRoomCanvas
-            backgroundUrl={backgroundUrl}
-            seats={seats}
-            allSeats={seats}
-            activeActorId={null}
-            previousActorId={null}
-            playerLabels={scene.playerLabels}
-            elapsedMs={elapsedMs}
-            reducedMotion={reducedMotion}
-            outgoingDissolve
-            viewport={viewport}
-          />
-        </div>
-        {boardVisible && (
-          <div className="relative z-20 flex h-full min-h-0 w-full items-center justify-center p-4 sm:p-8">
-            <div className="h-full max-h-[88%] w-full max-w-4xl overflow-hidden">
-              <PuzzlerBoardPanel
-                title={scene.title}
-                actionBadge="Rules"
-                primaryBlock={scene.context ?? rulesBlock}
-                secondaryBlock={scene.context ? rulesBlock : undefined}
-                seats={seats}
-                playerLabels={scene.playerLabels}
-                compact={isNarrow}
-                progress={progress}
-              />
-            </div>
-          </div>
-        )}
-      </div>
+      <PuzzlerRulesStage
+        picture={picture}
+        elapsedMs={elapsedMs}
+        durationMs={durationMs}
+        reducedMotion={reducedMotion}
+        viewport={viewport}
+        boardVisible={boardVisible}
+      />
     );
   }
 
@@ -946,8 +1115,9 @@ function PuzzlerMomentView({
     const inventory = filterInventoryForParticipants(scene.inventory, speech.participants);
     const primaryBoardBlock = scene.context ?? inventory;
     const secondaryInventory = scene.context ? inventory : undefined;
-    const hideBoardForThought = Boolean(thought || thoughtOnly);
+    const hideBoardForThought = Boolean(thoughtOnly);
     const showDockedBoard = boardVisible && !hideBoardForThought && Boolean(primaryBoardBlock);
+    const boardDimOpacity = thought ? Math.max(0.35, 1 - thought.focus * 0.65) : 1;
 
     const speechShowAt = 200;
     const speechFade = 200;
@@ -1001,6 +1171,7 @@ function PuzzlerMomentView({
         {showDockedBoard && primaryBoardBlock && (
           <aside
             data-puzzler-board-dock="true"
+            style={boardDimOpacity < 1 ? { opacity: boardDimOpacity } : undefined}
             className={`min-h-0 shrink-0 overflow-hidden bg-[#080912]/95 p-2.5 ${isNarrow ? "h-[46%] w-full border-t border-white/15" : "h-full w-[32%] min-w-[240px] max-w-[440px] border-l border-white/15"}`}
           >
             <PuzzlerBoardPanel
@@ -1024,8 +1195,9 @@ function PuzzlerMomentView({
   const actorId = scene.actorId ?? null;
   const actorSeat = actorId ? seats.find((seat) => seat.id === actorId) ?? null : null;
   const playSeats = actorSeat ? [actorSeat] : seats;
-  const hideBoardForThought = Boolean(thought || thoughtOnly);
+  const hideBoardForThought = Boolean(thoughtOnly);
   const showPlayBoard = boardVisible && !hideBoardForThought;
+  const playBoardDimOpacity = thought ? Math.max(0.35, 1 - thought.focus * 0.65) : 1;
   const primaryBlock = scene.main ?? scene.context;
   const secondaryBlock = scene.main ? scene.context : undefined;
   const roomViewport =
@@ -1063,6 +1235,7 @@ function PuzzlerMomentView({
       {showPlayBoard && (
         <div
           data-puzzler-board-stage="true"
+          style={playBoardDimOpacity < 1 ? { opacity: playBoardDimOpacity } : undefined}
           className={`min-h-0 min-w-0 flex-1 overflow-hidden bg-[#080912]/90 p-3 ${isNarrow ? "border-t border-white/15" : "border-l border-white/15"}`}
         >
           <PuzzlerBoardPanel
@@ -1088,6 +1261,8 @@ export interface PuzzlerStageProps {
   picture: PuzzlerPicture;
   previousPicture?: PuzzlerPicture | null;
   elapsedMs: number;
+  /** Monotonic local cue clock (advances through pre-speech/pre-action thinking so cross-dissolves never stall). */
+  cueElapsedMs?: number;
   durationMs: number;
   reducedMotion?: boolean;
   /** Explicit stage viewport dimensions (provided by HouseReplay/ReplayManifest for deterministic frame-0 layout). */
@@ -1103,17 +1278,20 @@ export function PuzzlerStage({
   picture,
   previousPicture = null,
   elapsedMs,
+  cueElapsedMs,
   durationMs,
   reducedMotion = false,
   viewport = { width: 1280, height: 720 },
 }: PuzzlerStageProps) {
   const sampled = useSampledStage();
+  const thought = useSceneThinking();
   const liveUi = useContext(PuzzlerLiveUiContext);
   const mobileBoardOverride = liveUi?.mobileBoardOverride ?? null;
 
   const shouldDissolve = shouldCrossDissolvePuzzler(previousPicture, picture);
+  const dissolveElapsedMs = cueElapsedMs ?? (thought && thought.focus > 0.25 ? 10_000 : elapsedMs);
   const dissolveProgress = shouldDissolve
-    ? stageDissolveProgress(elapsedMs, false, reducedMotion)
+    ? stageDissolveProgress(dissolveElapsedMs, false, reducedMotion)
     : 1;
 
   const incoming = (

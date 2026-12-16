@@ -20,6 +20,7 @@ import {
 import {
   hasPuzzlerBoardContent,
   isPuzzlerNarrowViewport,
+  paginatePuzzlerRules,
   PuzzlerLiveUiProvider,
   resolvePuzzlerBoardVisible,
 } from "./puzzler-stage";
@@ -199,6 +200,105 @@ export function useAuthenticatedPuzzlerAudio(
   return loaded.key === fetchKey ? loaded.manifest : null;
 }
 
+/**
+ * Build ordered sub-beat frame stops across a Puzzler ReplayManifest so tap-to-advance
+ * steps cleanly through multi-page rules, each thinking beat, and each spoken/play beat
+ * instead of skipping straight over thinking or speech to the next cue.
+ */
+export function puzzlerAdvanceStops(manifest: ReplayManifest, playing: boolean): number[] {
+  const frameCount = Math.max(1, manifest.range.untilFrame - manifest.range.fromFrame);
+  const toFrame = (ms: number) =>
+    Math.max(0, Math.min(frameCount - 1, Math.round((ms * manifest.fps) / 1000)));
+  const stops: number[] = [];
+  const pushStop = (frame: number) => {
+    if (stops.length === 0 || frame > stops[stops.length - 1]!) {
+      stops.push(frame);
+    }
+  };
+  const stageViewport = { width: manifest.width, height: Math.max(200, manifest.height - 34) };
+
+  for (let i = 0; i < manifest.timeline.length; i++) {
+    const item = manifest.timeline[i]!;
+    const cue = manifest.cues[i];
+    const durationMs = Math.max(1, item.endMs - item.startMs);
+
+    if (cue?.picture.kind === "puzzler" && cue.picture.moment.scene.kind === "rules") {
+      const { pages } = paginatePuzzlerRules(
+        cue.picture.moment.scene.rules.length > 0 ? cue.picture.moment.scene.rules : [cue.picture.moment.scene.title],
+        stageViewport,
+        Boolean(cue.picture.moment.scene.context),
+      );
+      const pageCount = Math.max(1, pages.length);
+      for (let page = 0; page < pageCount; page++) {
+        const pageMs = item.startMs + (page / pageCount) * durationMs + (page > 0 ? 50 : 0);
+        pushStop(toFrame(pageMs));
+      }
+      continue;
+    }
+
+    if (item.thought) {
+      const thoughtMs = playing
+        ? item.startMs
+        : item.startMs + item.thought.insertAt + item.thought.readAtMs + 40;
+      pushStop(toFrame(thoughtMs));
+      if (item.speech) {
+        const speechMs = playing
+          ? item.startMs + item.speech.showAtMs
+          : item.startMs + item.speech.readAtMs + 40;
+        pushStop(toFrame(speechMs));
+      } else {
+        const afterThoughtMs = item.startMs + item.thought.insertAt + item.thought.duration + 40;
+        if (afterThoughtMs < item.endMs - 40) {
+          pushStop(toFrame(afterThoughtMs));
+        }
+      }
+      continue;
+    }
+
+    if (item.speech) {
+      const speechMs = playing
+        ? item.startMs
+        : item.startMs + item.speech.readAtMs + 40;
+      pushStop(toFrame(speechMs));
+      continue;
+    }
+
+    // Play / results scene without thinking: when paused, land past the 450ms dissolve so the scene is crisp.
+    const sceneMs = playing || i === 0
+      ? item.startMs
+      : item.startMs + Math.min(500, durationMs * 0.2);
+    pushStop(toFrame(sceneMs));
+  }
+
+  return stops;
+}
+
+export function nextPuzzlerAdvanceFrame(
+  manifest: ReplayManifest,
+  currentFrame: number,
+  playing: boolean,
+): number {
+  const frameCount = Math.max(1, manifest.range.untilFrame - manifest.range.fromFrame);
+  const stops = puzzlerAdvanceStops(manifest, playing);
+  const next = stops.find((stop) => stop > currentFrame + 1);
+  return next ?? frameCount - 1;
+}
+
+export function prevPuzzlerBackFrame(
+  manifest: ReplayManifest,
+  currentFrame: number,
+  playing: boolean,
+): number {
+  const stops = puzzlerAdvanceStops(manifest, playing);
+  const hysteresis = playing ? Math.round(manifest.fps * 0.35) : 1;
+  for (let i = stops.length - 1; i >= 0; i--) {
+    if (stops[i]! < currentFrame - hysteresis) {
+      return stops[i]!;
+    }
+  }
+  return 0;
+}
+
 function ControlledHousePuzzler({
   manifest,
   sourceDigest,
@@ -209,6 +309,7 @@ function ControlledHousePuzzler({
   thinking,
   music,
   boardMode,
+  live,
 }: {
   manifest: ReplayManifest;
   sourceDigest: string;
@@ -224,6 +325,7 @@ function ControlledHousePuzzler({
     onVolume: (volume: number) => void;
   };
   boardMode: PuzzlerBoardMode;
+  live: boolean;
 }) {
   const frameRef = useRef<HTMLDivElement>(null);
   const fullscreen = usePlayerFullscreen(frameRef);
@@ -236,6 +338,8 @@ function ControlledHousePuzzler({
   const [cursor, setCursor] = useState(0);
   const [ended, setEnded] = useState(false);
   const [boardToggle, setBoardToggle] = useState<{ momentId: string; open: boolean } | null>(null);
+  const waitingAtLiveTailRef = useRef(false);
+  const prevFrameCountRef = useRef(Math.max(1, manifest.range.untilFrame - manifest.range.fromFrame));
 
   const frameCount = Math.max(1, manifest.range.untilFrame - manifest.range.fromFrame);
   const cueStarts = useMemo(
@@ -281,11 +385,19 @@ function ControlledHousePuzzler({
     const started = () => {
       setPlaying(true);
       setEnded(false);
+      waitingAtLiveTailRef.current = false;
     };
-    const stopped = () => setPlaying(false);
+    const stopped = () => {
+      setPlaying(false);
+      // Explicit user pause clears live auto-resume unless we paused due to hitting the live tail.
+      if ((host.getCurrentFrame() ?? 0) < frameCount - 2) {
+        waitingAtLiveTailRef.current = false;
+      }
+    };
     const finished = () => {
       setPlaying(false);
       setEnded(true);
+      if (live) waitingAtLiveTailRef.current = true;
       update();
     };
     host.addEventListener("frameupdate", update);
@@ -301,7 +413,21 @@ function ControlledHousePuzzler({
       host.removeEventListener("ended", finished);
       host.removeEventListener("mutechange", update);
     };
-  }, [cueStarts, frameCount]);
+  }, [cueStarts, frameCount, live]);
+
+  // When new accepted moments arrive during live play, automatically continue advancing
+  // if the viewer reached the live tail (or is actively playing) without resetting to frame 0.
+  useEffect(() => {
+    const previousFrames = prevFrameCountRef.current;
+    prevFrameCountRef.current = frameCount;
+    if (frameCount <= previousFrames) return;
+    const host = player.current;
+    if (!host) return;
+    if (waitingAtLiveTailRef.current) {
+      waitingAtLiveTailRef.current = false;
+      host.play();
+    }
+  }, [frameCount]);
 
   const activeCue = manifest.cues[cursor] ?? manifest.cues[0];
   const activeMomentId = activeCue?.momentId ?? null;
@@ -336,6 +462,7 @@ function ControlledHousePuzzler({
 
   const seek = (value: number) => {
     setEnded(false);
+    waitingAtLiveTailRef.current = false;
     player.current?.seekTo(Math.max(0, Math.min(frameCount - 1, Math.round(value))));
   };
 
@@ -347,24 +474,39 @@ function ControlledHousePuzzler({
   const toggle = () => {
     const host = player.current;
     if (!host) return;
-    if (host.isPlaying()) host.pause();
-    else {
+    if (host.isPlaying()) {
+      waitingAtLiveTailRef.current = false;
+      host.pause();
+    } else {
       if (ended || host.getCurrentFrame() >= frameCount - 1) host.seekTo(0);
       setEnded(false);
+      waitingAtLiveTailRef.current = false;
       host.play();
     }
   };
 
   const advance = () => {
-    const current = player.current?.getCurrentFrame() ?? 0;
-    const next = cueStarts.find((start) => start > current);
-    seek(next ?? frameCount - 1);
+    const host = player.current;
+    const current = host?.getCurrentFrame() ?? 0;
+    const isCurrentlyPlaying = host?.isPlaying() ?? playing;
+    seek(nextPuzzlerAdvanceFrame(manifest, current, isCurrentlyPlaying));
   };
 
   const back = () => {
-    const current = player.current?.getCurrentFrame() ?? 0;
-    const currentIndex = cueStarts.findLastIndex((start) => start <= current);
-    seek(cueStarts[Math.max(0, currentIndex - 1)] ?? 0);
+    const host = player.current;
+    const current = host?.getCurrentFrame() ?? 0;
+    const isCurrentlyPlaying = host?.isPlaying() ?? playing;
+    seek(prevPuzzlerBackFrame(manifest, current, isCurrentlyPlaying));
+  };
+
+  const goLiveOrEnd = () => {
+    if (live) {
+      const latestStart = cueStarts[cueStarts.length - 1] ?? 0;
+      seek(latestStart);
+      player.current?.play();
+    } else {
+      seek(frameCount - 1);
+    }
   };
 
   useWatchKeyboard(
@@ -500,9 +642,9 @@ function ControlledHousePuzzler({
             goToPrevScene={() => adjacent(-1)}
             onSeek={seek}
             goToNextScene={() => adjacent(1)}
-            goToEnd={() => seek(frameCount - 1)}
+            goToEnd={goLiveOrEnd}
             timeline={clock}
-            live={false}
+            live={live}
             cursor={cursor}
             count={cueStarts.length}
           />
@@ -530,6 +672,8 @@ export interface PuzzlerPlayerProps {
   /** Optional TTS audio manifest keyed by moment IDs; omit to auto-load the authorized Studio publication. */
   audioManifest?: PuzzlerAudioManifest | null;
   reducedMotion?: boolean;
+  /** True while the match is actively running so playback auto-continues as new moments arrive. */
+  live?: boolean;
 }
 
 export function PuzzlerPlayer({
@@ -547,6 +691,7 @@ export function PuzzlerPlayer({
   onThinkingChange,
   audioManifest,
   reducedMotion = false,
+  live = false,
 }: PuzzlerPlayerProps) {
   const container = useRef<HTMLDivElement>(null);
   const [geometry, setGeometry] = useState({ width: 1280, height: 720 });
@@ -625,7 +770,8 @@ export function PuzzlerPlayer({
     ],
   );
 
-  const playerKey = `${resolvedSource.sourceDigest}:${selectedIds?.join(",") ?? "all"}:${thinkingEnabled ? "think" : "nothink"}:${boardMode}`;
+  // Exclude sourceDigest from key so live moment appends preserve the active playhead and auto-advance cleanly.
+  const playerKey = `${resolvedSource.gameId}:${selectedIds?.join(",") ?? "all"}:${thinkingEnabled ? "think" : "nothink"}:${boardMode}`;
 
   return (
     <div ref={container} className="w-full">
@@ -641,6 +787,7 @@ export function PuzzlerPlayer({
           initialFrame={initialFrame}
           onMoment={onMoment}
           boardMode={boardMode}
+          live={live}
           thinking={
             publicAudience
               ? undefined

@@ -11,13 +11,18 @@ import {
   hasPuzzlerBoardContent,
   isPuzzlerNarrowViewport,
   layoutPuzzlerRoomCast,
+  paginatePuzzlerRules,
   resolvePuzzlerBoardVisible,
   shouldCrossDissolvePuzzler,
   type PuzzlerPicture,
 } from "../components/games/puzzler/puzzler-stage";
-import { PuzzlerBoardPanel } from "../components/games/puzzler/puzzler-board-panel";
+import { PuzzlerBoardPanel, splitTextPages } from "../components/games/puzzler/puzzler-board-panel";
 import { buildPuzzlerReplayManifest, type PuzzlerAudioManifest } from "../components/games/puzzler/puzzler-cues";
-import { useAuthenticatedPuzzlerAudio } from "../components/games/puzzler/puzzler-player";
+import {
+  nextPuzzlerAdvanceFrame,
+  prevPuzzlerBackFrame,
+  useAuthenticatedPuzzlerAudio,
+} from "../components/games/puzzler/puzzler-player";
 import { sampleTiming } from "../lib/replay-export/timing";
 
 const seats: PuzzlerCastMember[] = [
@@ -653,5 +658,145 @@ describe("PuzzlerStage composed full-body rooms, ThinkingFocus, and responsive c
       URL.createObjectURL = originalCreateObjectURL;
       URL.revokeObjectURL = originalRevokeObjectURL;
     }
+  });
+
+  test("Rules scene preserves line breaks, packs multi-rule sets densely in 2 columns on 16:9, and never lingers over first thinking beat", () => {
+    const twelveRules = Array.from(
+      { length: 12 },
+      (_, idx) => `Rule ${idx + 1}: Maximize your final rank across 12 rounds.\nSub-note: Ties break on remaining credits.`,
+    );
+    const rulesMoment: SceneMoment = {
+      id: "rules-hold",
+      ordinal: 0,
+      scene: {
+        kind: "rules",
+        title: "HOLD · Blind all-pay auction",
+        rules: twelveRules,
+      },
+    };
+    const rulesPic: PuzzlerPicture = {
+      kind: "puzzler",
+      gameId: "g1",
+      moment: rulesMoment,
+      seats: seats.slice(0, 4),
+      backgroundUrl: "/rooms/arena.jpg",
+      boardMode: "auto",
+    };
+
+    // splitTextPages preserves explicit line breaks instead of collapsing them into spaces
+    const split = splitTextPages("Line one.\nLine two.\n\nLine three.", 200);
+    expect(split).toEqual(["Line one.\nLine two.\n\nLine three."]);
+
+    // 12 substantial rules fit into <= 3 dense 2-column pages on 1280x720 (instead of 11 tiny 3-line pages)
+    const packed = paginatePuzzlerRules(twelveRules, { width: 1280, height: 686 });
+    expect(packed.columns).toBe(2);
+    expect(packed.pages.length).toBeLessThanOrEqual(3);
+    expect(packed.pages.flat()).toHaveLength(12);
+
+    const rulesView = render(
+      <PuzzlerStage picture={rulesPic} elapsedMs={0} durationMs={12_000} viewport={{ width: 1280, height: 686 }} />,
+    );
+    const ruleItems = rulesView.container.querySelectorAll("[data-puzzler-rules-list] > li");
+    expect(ruleItems.length).toBeGreaterThanOrEqual(4);
+    expect(ruleItems[0]?.textContent).toContain("Sub-note:");
+    assertNoScrollableContainers(rulesView.container.querySelector<HTMLElement>("[data-puzzler-frame]")!);
+    rulesView.unmount();
+
+    // Rules -> first conversation thinking beat: cueElapsedMs >= 450 finishes dissolve even while source elapsedMs stays frozen at 200ms
+    const convPic: PuzzlerPicture = {
+      kind: "puzzler",
+      gameId: "g1",
+      moment: conversationMoment,
+      seats: seats.slice(0, 4),
+      backgroundUrl: "/rooms/lounge.jpg",
+      boardMode: "auto",
+    };
+    const thinkingAfterRules = render(
+      <SceneThinkingProvider
+        thought={{
+          text: conversationMoment.thinking!.text,
+          speaker: "Aster",
+          elapsedMs: 600,
+          durationMs: 3200,
+          opacity: 1,
+          focus: 1,
+        }}
+      >
+        <PuzzlerStage
+          picture={convPic}
+          previousPicture={rulesPic}
+          elapsedMs={200}
+          cueElapsedMs={800}
+          durationMs={4000}
+          viewport={{ width: 1280, height: 686 }}
+        />
+      </SceneThinkingProvider>,
+    );
+    expect(thinkingAfterRules.container.querySelector("[data-stage-dissolve-outgoing]")).toBeNull();
+    expect(thinkingAfterRules.container.querySelector("[data-puzzler-rules]")).toBeNull();
+    // Docked board stays mounted (dimmed, not unmounted) during thinking focus so room width never jumps
+    const dockedBoard = thinkingAfterRules.container.querySelector<HTMLElement>("[data-puzzler-board-dock]");
+    expect(dockedBoard).not.toBeNull();
+    expect(Number(dockedBoard!.style.opacity)).toBeLessThan(1);
+    thinkingAfterRules.unmount();
+  });
+
+  test("tap-to-advance steps cleanly through rules pages, thinking beats, and spoken/play beats without skipping", () => {
+    const rulesMoment: SceneMoment = {
+      id: "rules-step",
+      ordinal: 0,
+      scene: {
+        kind: "rules",
+        title: "HOLD",
+        rules: Array.from({ length: 12 }, (_, idx) => `Rule ${idx + 1}: ${"Detailed clause explaining auction payouts and tiebreakers. ".repeat(3)}`),
+      },
+    };
+    const source: PuzzlerSource = {
+      gameId: "step-test",
+      versionDigest: `sha256:${"a".repeat(64)}`,
+      rendererDigest: `sha256:${"b".repeat(64)}`,
+      sourceDigest: `sha256:${"c".repeat(64)}`,
+      status: "completed",
+      audience: { kind: "combined" },
+      seats: seats.slice(0, 4),
+      moments: [rulesMoment, conversationMoment, playMoment],
+      assets: [],
+    };
+    const { manifest } = buildPuzzlerReplayManifest(source, { width: 1280, height: 720, thinking: true });
+
+    // Paused stepping visits: rules page 2 -> conv thinking -> conv speech -> play thinking -> play board
+    const rulesTimeline = manifest.timeline[0]!;
+    const convTimeline = manifest.timeline[1]!;
+    const playTimeline = manifest.timeline[2]!;
+    let frame = 0;
+    const step1 = nextPuzzlerAdvanceFrame(manifest, frame, false);
+    expect(step1).toBeGreaterThan(0);
+    expect((step1 * 1000) / manifest.fps).toBeLessThan(rulesTimeline.endMs);
+
+    // Step past remaining rules pages into conv thinking
+    frame = step1;
+    while ((frame * 1000) / manifest.fps < convTimeline.startMs) {
+      frame = nextPuzzlerAdvanceFrame(manifest, frame, false);
+    }
+    const convThoughtSample = sampleTiming(convTimeline, (frame * 1000) / manifest.fps);
+    expect(convThoughtSample.thought).not.toBeNull();
+    expect(convThoughtSample.thought!.opacity).toBeGreaterThan(0.5);
+
+    // Next tap steps from conv thinking -> conv speech (never skips to playMoment!)
+    const speechFrame = nextPuzzlerAdvanceFrame(manifest, frame, false);
+    const speechMs = (speechFrame * 1000) / manifest.fps;
+    expect(speechMs).toBeGreaterThanOrEqual(convTimeline.startMs + convTimeline.speech!.readAtMs);
+    expect(speechMs).toBeLessThan(playTimeline.startMs);
+    expect(sampleTiming(convTimeline, speechMs).thought).toBeNull();
+
+    // Stepping backward from speech returns to conv thinking
+    const backToThought = prevPuzzlerBackFrame(manifest, speechFrame, false);
+    expect(sampleTiming(convTimeline, (backToThought * 1000) / manifest.fps).thought).not.toBeNull();
+
+    // Next tap from conv speech steps into play thinking, then play board
+    const playThoughtFrame = nextPuzzlerAdvanceFrame(manifest, speechFrame, false);
+    expect(sampleTiming(playTimeline, (playThoughtFrame * 1000) / manifest.fps).thought).not.toBeNull();
+    const playBoardFrame = nextPuzzlerAdvanceFrame(manifest, playThoughtFrame, false);
+    expect(sampleTiming(playTimeline, (playBoardFrame * 1000) / manifest.fps).thought).toBeNull();
   });
 });

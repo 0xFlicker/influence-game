@@ -206,6 +206,7 @@ export function ReplayFrame({
                   picture={picture}
                   previousPicture={previous?.picture.kind === "puzzler" ? previous.picture : null}
                   elapsedMs={sample.elapsedMs}
+                  cueElapsedMs={Math.max(0, timeMs - data.timeline[index]!.startMs)}
                   durationMs={Math.max(1, cue.timing.baseDurationMs)}
                   reducedMotion={data.reducedMotion}
                   viewport={{ width: data.width, height: Math.max(200, data.height - 34) }}
