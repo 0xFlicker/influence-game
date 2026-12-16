@@ -55,14 +55,32 @@ export const updatePresentation = (gameId: string, action: "publish" | "discard"
 }) => apiFetch<PresentationEditions>(`${revisionsPath(gameId)}/${action}`, {method: "POST", body: JSON.stringify(review)});
 export const buildsPath = `${libraryPath}/builds`;
 export const buildPath = (id: string) => `${buildsPath}/${encodeURIComponent(id)}`;
+export const buildControlsPath = (id: string) => `${buildPath(id)}/controls`;
+export const buildActivityPath = (id: string) => `${buildPath(id)}/activity`;
+export const buildTracePath = (id: string) => `${buildPath(id)}/trace`;
+export const buildStreamPath = (id: string) => `${buildPath(id)}/stream`;
 export const checkpointsPath = (id: string) => `${buildPath(id)}/checkpoints`;
 export interface BuildCheckpoint {
-  attempt: number; createdAt: string; files: string[]; changes: {added: string[]; changed: string[]; removed: string[]};
+  key?: string;
+  attempt: number;
+  kind?: "submission" | "wip";
+  createdAt: string;
+  files: string[];
+  changes: { added: string[]; changed: string[]; removed: string[] };
 }
 export interface DraftFiles { files: {path: string; content: string}[] }
 export const versionBriefPath = (digest: string) => `${versionPath(digest)}/brief`;
 export const builderModelsPath = `${libraryPath}/builder-models`;
 export const regenerateVersionRoomsPath = (digest: string) => `${versionPath(digest)}/regenerate-rooms`;
+
+export type PuzzlerBuildReasoningEffort = "low" | "medium" | "high";
+
+export interface PuzzlerBuildRoleReasoning {
+  planning: PuzzlerBuildReasoningEffort;
+  engine: PuzzlerBuildReasoningEffort;
+  rendering: PuzzlerBuildReasoningEffort;
+  validator: PuzzlerBuildReasoningEffort;
+}
 
 export interface PuzzlerBuilderModel {
   catalogId: string;
@@ -81,6 +99,7 @@ export interface PuzzlerBuildRoleModels {
 }
 
 export type PuzzlerBuildCostPhase =
+  | "naming"
   | "planning"
   | "audit"
   | "engine"
@@ -100,8 +119,115 @@ export interface PuzzlerBuildPhaseCostEntry {
   reasoningTokens: number;
   estimatedCostUsd: number;
   reportedSpendUsd: number | null;
+  effectiveCostUsd?: number;
   unpricedCalls: number;
 }
+
+export type PuzzlerBuildWorkspaceStatus = "active" | "warm_paused" | "warm_timeout" | "closed" | "expired";
+
+export interface PuzzlerBuildLiveSummary {
+  sessionTitle?: string;
+  workspaceId?: string;
+  workspaceStatus?: PuzzlerBuildWorkspaceStatus;
+  workspaceDeadlineAt?: string;
+  workspaceExpiresAt?: string;
+  maxBuildCostUsdOverride?: number | null;
+  pauseRequested?: boolean;
+  activeModel?: string;
+  activeReasoning?: PuzzlerBuildReasoningEffort;
+  liveStep?: string;
+  liveLastCommand?: string;
+  liveItemCount: number;
+  liveSpendUsd: number;
+  liveTokens: {
+    prompt: number;
+    cached: number;
+    completion: number;
+    reasoning: number;
+  };
+  lastActivityAt?: string;
+  hasActivityLog: boolean;
+  hasTrace: boolean;
+  hasWipSnapshot: boolean;
+  wipSnapshotAt?: string;
+  updatedAt: string;
+}
+
+export type PuzzlerBuildActivityKind =
+  | "stage"
+  | "command"
+  | "reasoning"
+  | "message"
+  | "tool"
+  | "snapshot"
+  | "control"
+  | "diagnostic";
+
+export interface PuzzlerBuildActivityEntry {
+  id: string;
+  at: string;
+  stage: string;
+  phase?: string;
+  turnId?: string;
+  kind: PuzzlerBuildActivityKind;
+  status: "in_progress" | "completed" | "failed" | "incomplete" | "info";
+  title: string;
+  command?: string;
+  cwd?: string;
+  exitCode?: number | null;
+  durationMs?: number | null;
+  output?: string;
+  text?: string;
+}
+
+export interface PuzzlerBuildActivityResponse {
+  buildId: string;
+  updatedAt: string;
+  entries: PuzzlerBuildActivityEntry[];
+  live?: PuzzlerBuildLiveSummary;
+}
+
+export interface PuzzlerBuildTraceResponse {
+  version: 1;
+  updatedAt: string;
+  sessionId?: string;
+  traces: Array<{ id: string; capturedAt: string; payload: unknown }>;
+  receipts: Array<{
+    turnId?: string;
+    phase: string;
+    capturedAt: string;
+    model?: string;
+    status?: string;
+    spendConsumedCents?: number | null;
+    usage?: unknown;
+  }>;
+}
+
+export type PuzzlerBuildControlPayload =
+  | { action: "extend_time"; addMinutes: number }
+  | { action: "update_budget"; maxBuildCostUsd: number | null }
+  | { action: "pause" }
+  | {
+      action: "continue";
+      addMinutes?: number;
+      maxBuildCostUsd?: number | null;
+      model?: string;
+      reasoning?: PuzzlerBuildReasoningEffort;
+      steeringNote?: string;
+    }
+  | { action: "discard_workspace" };
+
+export const applyPuzzlerBuildControl = (id: string, payload: PuzzlerBuildControlPayload) =>
+  apiFetch<PuzzlerBuild>(buildControlsPath(id), {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+
+export const getPuzzlerBuildActivity = (id: string, signal?: AbortSignal) =>
+  apiFetch<PuzzlerBuildActivityResponse>(buildActivityPath(id), { signal, cache: "no-store" });
+
+export const getPuzzlerBuildTrace = (id: string, signal?: AbortSignal) =>
+  apiFetch<PuzzlerBuildTraceResponse>(buildTracePath(id), { signal, cache: "no-store" });
 
 export interface PuzzlerRoomAssetSummary {
   id: string;
@@ -137,16 +263,25 @@ export interface PuzzlerBuildSettings {
 }
 export interface PuzzlerVersionBrief extends PuzzlerBuildSettings { rules: string[] }
 export interface PuzzlerBuildRequest extends PuzzlerBuildSettings {
-  requestId: string; maxBuildAttempts: number; maxBuildCostUsd?: number; baseVersionDigest?: string; referenceVersionDigest?: string;
+  requestId: string;
+  maxBuildAttempts: number;
+  maxBuildCostUsd?: number;
+  maxWorkspaceMinutes?: number;
+  baseVersionDigest?: string;
+  referenceVersionDigest?: string;
   models?: PuzzlerBuildRoleModels;
+  reasoning?: PuzzlerBuildRoleReasoning;
 }
 export interface PuzzlerBuild extends Omit<PuzzlerBuildRequest, "requestId"> {
   id: string; createdAt: string;
   stage: "designing" | "specifying_tests" | "authoring" | "compiling" | "checking" | "review_ready" | "needs_revision" | "interrupted" | "failed" | "cancelled";
   authoringPhase?: "engine" | "engine_critic" | "rendering" | "visual_critic";
-  versionDigest?: string; title?: string; rules?: string[]; diagnostic?: string;
+  versionDigest?: string;
+  sessionTitle?: string;
+  title?: string;
+  rules?: string[]; diagnostic?: string;
   checks?: {id: string; rules: string[]; steps: string[]}[];
-  resume?: {buildId: string; attempt: number; feedback?: string};
+  resume?: {buildId: string; attempt: number; kind?: "submission" | "wip"; feedback?: string};
   changes?: {
     rules: { before?: string; after?: string }[];
     checks: { added: string[]; changed: string[]; removed: string[] };
@@ -154,6 +289,7 @@ export interface PuzzlerBuild extends Omit<PuzzlerBuildRequest, "requestId"> {
   attempt: number; estimatedCostUsd: number; unpricedAttempts: number;
   costBreakdown?: PuzzlerBuildPhaseCostEntry[];
   rooms?: PuzzlerRoomAssetSummary[];
+  live?: PuzzlerBuildLiveSummary;
 }
 export interface PuzzlerBuildList {
   builds: PuzzlerBuild[];
@@ -161,6 +297,8 @@ export interface PuzzlerBuildList {
   model: string;
   eligibleModels?: PuzzlerBuilderModel[];
   defaultModels?: PuzzlerBuildRoleModels;
+  defaultReasoning?: PuzzlerBuildRoleReasoning;
+  defaultWorkspaceMinutes?: number;
   unreadable?: number;
 }
 export interface PuzzlerPackageJob {

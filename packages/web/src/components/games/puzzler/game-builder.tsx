@@ -1,44 +1,27 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAdminSession, useAdminValue, type Operation } from "@/app/admin/admin-session";
+import { HouseSelect, type HouseSelectOption } from "@/components/house-select";
 import {
-  buildPath, buildsPath, canPlayPuzzlerVersion, regeneratePuzzlerVersionRooms, versionBriefPath,
-  type PuzzlerBuild, type PuzzlerBuildCostPhase, type PuzzlerBuildList, type PuzzlerBuildPhaseCostEntry,
-  type PuzzlerVersion, type PuzzlerVersionBrief,
+  applyPuzzlerBuildControl, buildPath, buildsPath, canPlayPuzzlerVersion, regeneratePuzzlerVersionRooms,
+  versionBriefPath, type PuzzlerBuild, type PuzzlerBuildControlPayload, type PuzzlerBuilderModel,
+  type PuzzlerBuildList, type PuzzlerVersion, type PuzzlerVersionBrief,
 } from "@/lib/puzzler-api";
 import { buildDraft, BuildForm, buildRequest, Rules, type BuildDraft } from "./build-form";
 import { BuildCheckpoints } from "./build-checkpoints";
+import {
+  authoringPhaseLabels, BuildCostBreakdownTable, buildDisplayName, BuildSessionConsoleModal,
+  BuildSessionSummaryCard, isActiveBuild, stageBadgeTone, stageLabels, useBuildLiveFeed,
+  type ConsoleTab,
+} from "./build-session-console";
 
-const stageLabels = {
-  designing: "Designing rules", specifying_tests: "Writing independent checks", authoring: "Codex is building the game",
-  compiling: "Compiling submission", checking: "Running independent checks", review_ready: "Ready for review",
-  needs_revision: "Needs revision", failed: "Build failed", interrupted: "Stopping Codex", cancelled: "Cancelled",
-} satisfies Record<PuzzlerBuild["stage"], string>;
-const authoringPhaseLabels: Record<NonNullable<PuzzlerBuild["authoringPhase"]>, string> = {
-  engine: "Engine implementation",
-  engine_critic: "Engine code critic",
-  rendering: "Presentation polish",
-  visual_critic: "Multimodal visual critic",
-};
-const costPhaseLabels: Record<PuzzlerBuildCostPhase, string> = {
-  planning: "Planning",
-  audit: "Audit",
-  engine: "Engine",
-  engine_critic: "Engine Critic",
-  rendering: "Rendering",
-  visual_critic: "Visual Critic",
-  room_backgrounds: "Room Backgrounds",
-  qualification_playtest: "Qualification Playtest",
-};
-const active = (build: PuzzlerBuild) => ["designing", "specifying_tests", "authoring", "compiling", "checking", "interrupted"].includes(build.stage);
 const primary = "influence-button-primary rounded-md px-4 py-2 text-sm font-medium";
 const secondary = "influence-button-secondary rounded-md px-4 py-2 text-sm";
 const submitKey = `operation:${buildsPath}`;
 const trackedKey = `ui:${buildsPath}`;
 const cost = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 4 });
-const tokens = new Intl.NumberFormat("en-US");
 const versionLabel = (version: PuzzlerVersion) => `${version.title} v${version.version}`;
 
 export function GameBuilder({ version, versions, onSetup }: {
@@ -49,16 +32,16 @@ export function GameBuilder({ version, versions, onSetup }: {
   const [submission] = useAdminValue<Operation | null>(submitKey, null);
   const [tracked, setTracked] = useAdminValue<string>(trackedKey, "");
   const [denied] = useAdminValue(`access-denied:${buildsPath}`, false);
-  const key = ["admin", session.scope, buildsPath];
+  const key = useMemo(() => ["admin", session.scope, buildsPath], [session.scope]);
   const history = useQuery({
     queryKey: key, enabled: !denied, retry: false,
-    queryFn: async ({signal}) => {
+    queryFn: async ({ signal }) => {
       // Each history entry loads the saved prompt, rules and checkpoint from object storage.
       // While work is running, only request the jobs that can still change.
       const previous = client.getQueryData<PuzzlerBuildList>(key);
-      if (previous?.builds.some(active)) {
+      if (previous?.builds.some(isActiveBuild)) {
         const builds = await Promise.all(previous.builds.map(build =>
-          active(build) ? session.read<PuzzlerBuild>(buildPath(build.id), signal) : build));
+          isActiveBuild(build) ? session.read<PuzzlerBuild>(buildPath(build.id), signal) : build));
         return { ...previous, builds };
       }
       const list = await session.read<PuzzlerBuildList>(buildsPath, signal);
@@ -67,11 +50,11 @@ export function GameBuilder({ version, versions, onSetup }: {
       const selected = await session.read<PuzzlerBuild>(buildPath(pinned), signal);
       return { ...list, builds: [selected, ...list.builds] };
     },
-    refetchInterval: query => !query.state.error && query.state.data?.builds.some(active) ? 3000 : false,
+    refetchInterval: query => !query.state.error && query.state.data?.builds.some(isActiveBuild) ? 5000 : false,
   });
   const list = history.isError || denied ? undefined : history.data;
   const builds = list?.builds ?? [];
-  const current = builds.find(build => build.id === tracked) ?? builds.find(active);
+  const current = builds.find(build => build.id === tracked) ?? builds.find(isActiveBuild) ?? builds[0];
   const observed = useRef(new Map<string, string>());
   useEffect(() => {
     if (current && !tracked) setTracked(current.id);
@@ -87,6 +70,17 @@ export function GameBuilder({ version, versions, onSetup }: {
   const busy = work.isPending || submission?.phase === "submitting";
   const unknown = submission?.phase === "unknown";
 
+  const patchBuildInCache = useCallback((updated: PuzzlerBuild) => {
+    client.setQueryData<PuzzlerBuildList>(key, previous => {
+      if (!previous) return previous;
+      const exists = previous.builds.some(item => item.id === updated.id);
+      const nextBuilds = exists
+        ? previous.builds.map(item => (item.id === updated.id ? updated : item))
+        : [updated, ...previous.builds];
+      return { ...previous, builds: nextBuilds };
+    });
+  }, [client, key]);
+
   async function track(build: PuzzlerBuild) {
     await client.cancelQueries({ queryKey: key });
     if (!session.active || !list) return;
@@ -94,7 +88,7 @@ export function GameBuilder({ version, versions, onSetup }: {
       ...(previous ?? list), builds: [build, ...(previous?.builds ?? builds).filter(item => item.id !== build.id)],
     }));
     setTracked(build.id);
-    if (active(build)) void history.refetch();
+    if (isActiveBuild(build)) void history.refetch();
   }
   function edit(digest?: string, retry?: PuzzlerBuild) {
     work.mutate(async () => {
@@ -103,7 +97,7 @@ export function GameBuilder({ version, versions, onSetup }: {
         digest, name: original ? versionLabel(original) : "saved game",
         source: await session.read<PuzzlerVersionBrief>(versionBriefPath(digest)),
       } : undefined;
-      setDraft(buildDraft(base, retry, list?.defaultModels));
+      setDraft(buildDraft(base, retry, list?.defaultModels, list?.defaultReasoning));
     });
   }
   function submit() {
@@ -121,15 +115,24 @@ export function GameBuilder({ version, versions, onSetup }: {
       if (result) await track(result);
     });
   }
+
   if (denied) return <p role="alert">Access to game builds has changed. Refresh to check your permissions.</p>;
   if (history.error) return <div className="flex flex-wrap items-center gap-3">
     <p role="alert" className="text-red-200">{history.error.message}</p>
-    <button className={secondary} onClick={() => {
+    <button type="button" className={secondary} onClick={() => {
       setTracked("");
       void client.resetQueries({ queryKey: key, exact: true });
     }}>Reload builds</button>
   </div>;
   if (!list) return <p className="text-sm text-white/65" role="status">Loading builds…</p>;
+
+  const buildOptions: HouseSelectOption[] = builds.map(build => ({
+    value: build.id,
+    label: buildDisplayName(build),
+    badge: stageLabels[build.stage],
+    badgeTone: stageBadgeTone(build.stage),
+    detail: `${new Date(build.createdAt).toLocaleString()} · ${cost.format(build.estimatedCostUsd)}`,
+  }));
 
   return <section aria-label="Game creation" className="space-y-4">
     {!!list.unreadable && <p role="status" className="text-sm text-amber-100">
@@ -142,33 +145,55 @@ export function GameBuilder({ version, versions, onSetup }: {
       submitting={busy} unknown={unknown} onDiscard={() => { work.reset(); setDraft(null); }} />}
     {!draft && <div className="flex flex-wrap items-center gap-3">
       {list.available && <>
-        <button className={primary} disabled={busy} onClick={() => edit()}>Create game</button>
-        {version && <button className={`${secondary} max-w-full break-words`} disabled={busy} onClick={() => edit(version.digest)}>
+        <button type="button" className={primary} disabled={busy} onClick={() => edit()}>Create game</button>
+        {version && <button type="button" className={`${secondary} max-w-full break-words`} disabled={busy} onClick={() => edit(version.digest)}>
           Revise rules · {versionLabel(version)}
         </button>}
       </>}
-      {!!builds.length && <label className="flex min-w-0 max-w-full flex-wrap items-center gap-2 text-sm text-white/75 md:ml-auto">
-        My builds
-        <select aria-label="My builds" disabled={busy} className="min-w-0 max-w-full truncate rounded-md border border-white/20 bg-surface-raised px-3 py-2 text-white sm:max-w-80"
-          value={current?.id ?? ""} onChange={event => { work.reset(); setTracked(event.target.value); }}>
-          <option value="">Recent builds ({builds.length})</option>
-          {builds.map(build => <option key={build.id} value={build.id}>
-            {build.title || build.brief.slice(0, 45)} · {stageLabels[build.stage]} · {new Date(build.createdAt).toLocaleString()}
-          </option>)}
-        </select>
-      </label>}
+      {!!builds.length && <div className="min-w-0 w-full sm:w-80 md:ml-auto">
+        <HouseSelect
+          ariaLabel="Build sessions"
+          placeholder="Select a build session…"
+          menuHeader={`Recent sessions (${builds.length})`}
+          value={current?.id ?? ""}
+          options={buildOptions}
+          disabled={busy}
+          minMenuWidth={340}
+          onChange={value => {
+            work.reset();
+            setTracked(value);
+          }}
+        />
+      </div>}
     </div>}
     {unknown && <p role="status" className="text-amber-100">We couldn’t confirm this build. Retry the same request to avoid a duplicate charge.</p>}
     {work.error && <p role="alert" className="break-words text-red-200">{work.error.message}</p>}
-    {current && !draft && <BuildReview key={current.id} build={current} version={versions.find(item => item.digest === current.versionDigest)}
-      available={list.available} busy={busy}
-      onEdit={() => edit(current.baseVersionDigest, current)} onCancel={() => cancel(current)} onAccepted={track}
-      onSetup={digest => work.mutate(() => onSetup(digest))} />}
+    {current && !draft && <BuildReview
+      key={current.id}
+      build={current}
+      version={versions.find(item => item.digest === current.versionDigest)}
+      eligibleModels={list.eligibleModels}
+      available={list.available}
+      busy={busy}
+      onBuildUpdated={patchBuildInCache}
+      onEdit={() => edit(current.baseVersionDigest, current)}
+      onCancel={() => cancel(current)}
+      onAccepted={track}
+      onSetup={digest => work.mutate(() => onSetup(digest))}
+    />}
   </section>;
 }
 
-function BuildReview({ build, version, available, busy, onEdit, onCancel, onSetup, onAccepted }: {
-  build: PuzzlerBuild; version?: PuzzlerVersion; available: boolean; busy: boolean; onEdit: () => void; onCancel: () => void; onSetup: (digest: string) => void;
+function BuildReview({ build, version, eligibleModels, available, busy, onBuildUpdated, onEdit, onCancel, onSetup, onAccepted }: {
+  build: PuzzlerBuild;
+  version?: PuzzlerVersion;
+  eligibleModels?: PuzzlerBuilderModel[];
+  available: boolean;
+  busy: boolean;
+  onBuildUpdated: (next: PuzzlerBuild) => void;
+  onEdit: () => void;
+  onCancel: () => void;
+  onSetup: (digest: string) => void;
   onAccepted: (build: PuzzlerBuild) => Promise<void>;
 }) {
   const ready = build.stage === "review_ready" && build.versionDigest;
@@ -176,6 +201,18 @@ function BuildReview({ build, version, available, busy, onEdit, onCancel, onSetu
   const { outcome } = build;
   const [roomStatus, setRoomStatus] = useState<string | null>(null);
   const [roomError, setRoomError] = useState<string | null>(null);
+  const [consoleTab, setConsoleTab] = useState<ConsoleTab | null>(null);
+
+  const liveFeed = useBuildLiveFeed(build, true, onBuildUpdated);
+
+  const controlMutation = useMutation({
+    mutationFn: async (payload: PuzzlerBuildControlPayload) => {
+      const updated = await applyPuzzlerBuildControl(build.id, payload);
+      onBuildUpdated(updated);
+      return updated;
+    },
+  });
+
   const regenRooms = useMutation({
     mutationFn: async (digest: string) => regeneratePuzzlerVersionRooms(digest, build.backgroundId),
     onSuccess: result => {
@@ -187,28 +224,48 @@ function BuildReview({ build, version, available, busy, onEdit, onCancel, onSetu
       setRoomError(error instanceof Error ? error.message : "Room regeneration failed.");
     },
   });
+
   const stageText = build.authoringPhase && ["authoring", "compiling", "checking"].includes(build.stage)
     ? `${stageLabels[build.stage]} · ${authoringPhaseLabels[build.authoringPhase]}`
     : stageLabels[build.stage];
-  return <article className="influence-panel space-y-3 break-words rounded-xl p-4 sm:p-6">
+
+  const isBusy = busy || controlMutation.isPending;
+  const controlError = controlMutation.error instanceof Error ? controlMutation.error.message : null;
+  const hasInspectableCheckpoints = build.attempt > 0 || Boolean(build.live?.hasWipSnapshot);
+
+  return <article className="influence-panel space-y-4 break-words rounded-xl p-4 sm:p-6">
     <div className="flex flex-wrap items-center justify-between gap-2">
-      <h2 className="text-xl font-medium">{version ? versionLabel(version) : build.title || (build.baseVersionDigest ? "Rules revision" : "New game")}</h2>
+      <div className="min-w-0">
+        <h2 className="text-xl font-medium text-white">
+          {version ? versionLabel(version) : buildDisplayName(build)}
+        </h2>
+        {build.title && build.sessionTitle && build.title !== build.sessionTitle && (
+          <p className="text-xs text-white/60">Designed game: {build.title}</p>
+        )}
+      </div>
       <p className="text-sm text-cyan-100" role="status">{stageText}</p>
     </div>
-    {build.stage === "authoring" && <p className="text-sm text-white/75">
-      {build.attempt > 0
-        ? "Codex can use the check results to repair the game in the same workspace."
-        : "Codex can edit the source, run scenarios and inspect previews in its sandbox."}
-      {" "}Allow up to 30 minutes for the full Codex session.
-    </p>}
-    <p className="text-sm text-white/70">
+
+    {/* Live agentic session summary + quick controls + pop-out fullscreen button */}
+    <BuildSessionSummaryCard
+      build={build}
+      entries={liveFeed.entries}
+      streamConnected={liveFeed.streamConnected}
+      busy={isBusy}
+      onControl={payload => controlMutation.mutate(payload)}
+      onOpenConsole={tab => setConsoleTab(tab ?? "stream")}
+    />
+
+    {controlError && <p role="alert" className="text-sm text-red-200">{controlError}</p>}
+
+    <p className="text-sm text-white/70 tabular-nums">
       {build.seatCount} players · {outcome.kind === "ranking" ? "Full ranking" : `${outcome.direction === "top" ? "Top" : "Bottom"} ${outcome.count}`}
       {(build.stage === "authoring" || build.attempt > 0) && ` · Submissions ${build.attempt}/${build.maxBuildAttempts}`}
-      {" · "}{cost.format(build.estimatedCostUsd)} estimated token cost{build.maxBuildCostUsd !== undefined && ` · ${cost.format(build.maxBuildCostUsd)} soft limit`}
+      {" · "}{cost.format(build.estimatedCostUsd)} spent{build.maxBuildCostUsd !== undefined && ` · ${cost.format(build.maxBuildCostUsd)} soft limit`}
       {build.unpricedAttempts > 0 && <span className="text-amber-100"> · {build.unpricedAttempts} unpriced {build.unpricedAttempts === 1 ? "call" : "calls"}</span>}
       {" · "}Sandbox fee excluded
     </p>
-    {!!build.costBreakdown?.length && <BuildCostBreakdownTable entries={build.costBreakdown} />}
+    {!!build.costBreakdown?.length && <BuildCostBreakdownTable entries={build.costBreakdown} totalBuildCostUsd={build.estimatedCostUsd} />}
     {!!build.rooms?.length && <p className="text-xs text-white/65">
       Custom rooms: {build.rooms.map(room => `${room.label} (${room.id})`).join(" · ")}
     </p>}
@@ -216,8 +273,10 @@ function BuildReview({ build, version, available, busy, onEdit, onCancel, onSetu
       <p className="mt-2 whitespace-pre-wrap">{build.brief}</p>
     </details>
     {build.resume && <details className="text-sm text-white/75">
-      <summary className="cursor-pointer">Resumed from submission {build.resume.attempt}</summary>
-      <p className="mt-2">The rules and independent checks are unchanged.</p>
+      <summary className="cursor-pointer">
+        Resumed from {build.resume.kind === "wip" ? "WIP snapshot" : `submission ${build.resume.attempt}`}
+      </summary>
+      <p className="mt-2">The rules, independent checks, and generated custom rooms are preserved.</p>
       {build.resume.feedback && <p className="mt-2 whitespace-pre-wrap">{build.resume.feedback}</p>}
     </details>}
     {build.diagnostic && <p className="whitespace-pre-wrap text-sm text-amber-100">{build.diagnostic}</p>}
@@ -233,69 +292,46 @@ function BuildReview({ build, version, available, busy, onEdit, onCancel, onSetu
         </li>)}
       </ul>
     </details>}
-    {!active(build) && build.attempt > 0 &&
+    {!isActiveBuild(build) && hasInspectableCheckpoints &&
       <BuildCheckpoints build={build} canResume={available && ["needs_revision", "failed", "cancelled"].includes(build.stage)} onAccepted={onAccepted} />}
     {roomStatus && <p role="status" className="text-sm text-emerald-200">{roomStatus}</p>}
     {roomError && <p role="alert" className="text-sm text-red-200">{roomError}</p>}
-    {build.stage === "interrupted" ? null : active(build) ? <button className={secondary} disabled={busy} onClick={onCancel}>Cancel build</button>
-      : ready ? <div className="flex flex-wrap items-center gap-3">
-        <button className={primary} disabled={busy} onClick={() => onSetup(ready)}>
-          {!playable ? "Review rule checks" : version?.status === "qualified" ? "Set up match" : "Set up playtest"}
-        </button>
-        <button type="button" className={secondary} disabled={busy || regenRooms.isPending} onClick={() => regenRooms.mutate(ready)}>
-          {regenRooms.isPending ? "Regenerating rooms…" : "Regenerate room backgrounds"}
-        </button>
-        <p className="text-sm text-white/70">{playable
-          ? "Independent checks passed. Choose the cast and models before starting play."
-          : "This version needs a current rules check before play."}</p>
-      </div> : available && <button className={secondary} disabled={busy} onClick={onEdit}>Edit and retry</button>}
-  </article>;
-}
+    {build.stage === "interrupted" ? null : isActiveBuild(build) ? (
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="button" className={secondary} disabled={isBusy} onClick={onCancel}>Cancel build</button>
+      </div>
+    ) : ready ? <div className="flex flex-wrap items-center gap-3">
+      <button type="button" className={primary} disabled={isBusy} onClick={() => onSetup(ready)}>
+        {!playable ? "Review rule checks" : version?.status === "qualified" ? "Set up match" : "Set up playtest"}
+      </button>
+      <button type="button" className={secondary} disabled={isBusy || regenRooms.isPending} onClick={() => regenRooms.mutate(ready)}>
+        {regenRooms.isPending ? "Regenerating rooms…" : "Regenerate room backgrounds"}
+      </button>
+      <p className="text-sm text-white/70">{playable
+        ? "Independent checks passed. Choose the cast and models before starting play."
+        : "This version needs a current rules check before play."}</p>
+    </div> : available && <button type="button" className={secondary} disabled={isBusy} onClick={onEdit}>Edit and retry</button>}
 
-function BuildCostBreakdownTable({ entries }: { entries: readonly PuzzlerBuildPhaseCostEntry[] }) {
-  const totalCalls = entries.reduce((sum, item) => sum + item.calls, 0);
-  const totalEstimated = entries.reduce((sum, item) => sum + item.estimatedCostUsd, 0);
-  const totalReported = entries.reduce((sum, item) => sum + (item.reportedSpendUsd ?? 0), 0);
-  const hasReported = entries.some(item => item.reportedSpendUsd !== null);
-  const totalUnpriced = entries.reduce((sum, item) => sum + item.unpricedCalls, 0);
-  return <section aria-label="Build cost breakdown" className="overflow-x-auto rounded-lg border border-white/10 bg-white/[0.02] p-3">
-    <h3 className="mb-2 text-xs font-medium uppercase tracking-wider text-white/70">Cost breakdown by phase</h3>
-    <table className="w-full border-collapse text-left text-xs text-white/80">
-      <thead>
-        <tr className="border-b border-white/10 text-white/60">
-          <th className="py-1.5 pr-3 font-medium">Phase</th>
-          <th className="py-1.5 pr-3 font-medium">Model</th>
-          <th className="py-1.5 pr-3 text-right font-medium">Calls</th>
-          <th className="py-1.5 pr-3 text-right font-medium">Tokens (in / cached / out / reason)</th>
-          <th className="py-1.5 pr-3 text-right font-medium">Estimated</th>
-          <th className="py-1.5 text-right font-medium">Reported</th>
-        </tr>
-      </thead>
-      <tbody className="divide-y divide-white/5">
-        {entries.map((entry, index) => <tr key={`${entry.phase}-${entry.model}-${index}`}>
-          <td className="py-1.5 pr-3 font-medium text-white">{costPhaseLabels[entry.phase]}</td>
-          <td className="py-1.5 pr-3 font-mono text-[11px] text-white/75">{entry.model}</td>
-          <td className="py-1.5 pr-3 text-right">{entry.calls}{entry.unpricedCalls > 0 ? ` (${entry.unpricedCalls} unpriced)` : ""}</td>
-          <td className="py-1.5 pr-3 text-right font-mono text-[11px] text-white/70">
-            {entry.promptTokens + entry.completionTokens + entry.reasoningTokens > 0
-              ? `${tokens.format(entry.promptTokens)} / ${tokens.format(entry.cachedTokens)} / ${tokens.format(entry.completionTokens)} / ${tokens.format(entry.reasoningTokens)}`
-              : "—"}
-          </td>
-          <td className="py-1.5 pr-3 text-right">{cost.format(entry.estimatedCostUsd)}</td>
-          <td className="py-1.5 text-right">{entry.reportedSpendUsd !== null ? cost.format(entry.reportedSpendUsd) : "—"}</td>
-        </tr>)}
-      </tbody>
-      <tfoot>
-        <tr className="border-t border-white/15 font-medium text-white">
-          <td className="pt-2 pr-3" colSpan={2}>Total</td>
-          <td className="pt-2 pr-3 text-right">{totalCalls}{totalUnpriced > 0 ? ` (${totalUnpriced} unpriced)` : ""}</td>
-          <td className="pt-2 pr-3 text-right" />
-          <td className="pt-2 pr-3 text-right">{cost.format(totalEstimated)}</td>
-          <td className="pt-2 text-right">{hasReported ? cost.format(totalReported) : "—"}</td>
-        </tr>
-      </tfoot>
-    </table>
-  </section>;
+    {consoleTab !== null && (
+      <BuildSessionConsoleModal
+        build={build}
+        entries={liveFeed.entries}
+        streamConnected={liveFeed.streamConnected}
+        eligibleModels={eligibleModels}
+        available={available}
+        busy={isBusy}
+        initialTab={consoleTab}
+        controlError={controlError}
+        onControl={async payload => { await controlMutation.mutateAsync(payload); }}
+        onCancel={onCancel}
+        onAccepted={async next => {
+          await onAccepted(next);
+          setConsoleTab("stream");
+        }}
+        onClose={() => setConsoleTab(null)}
+      />
+    )}
+  </article>;
 }
 
 function BuildChanges({ changes }: { changes: NonNullable<PuzzlerBuild["changes"]> }) {

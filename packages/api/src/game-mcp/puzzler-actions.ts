@@ -127,7 +127,14 @@ async function perform(db: DrizzleDB, userId: string, name: PuzzlerToolName, arg
     case "cancel_competition_build": {
       const { buildRef, attempt, ...request } = args;
       const target = resolveRef((await listBuilds(db, userId)).builds, (b) => shortRef("b", b.id), buildRef);
-      if (name === "list_competition_submissions") return listBuildCheckpoints(db, userId, target.id);
+      if (name === "list_competition_submissions") {
+        const listed = await listBuildCheckpoints(db, userId, target.id);
+        return {
+          checkpoints: listed.checkpoints
+            .filter(item => item.kind !== "wip")
+            .map(({ attempt, createdAt, files, changes }) => ({ attempt, createdAt, files, changes })),
+        };
+      }
       if (name === "read_competition_submission") return readBuildDraft(db, userId, target.id, String(attempt));
       if (name === "resume_competition_build")
         return buildView(await resumeBuild(db, userId, target.id, String(attempt), request));

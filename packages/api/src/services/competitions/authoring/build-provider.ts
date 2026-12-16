@@ -16,11 +16,40 @@ import { providerRequestTimeoutMs } from "../../provider-request-timeout";
 export const authorModel = "openai:gpt-6.1-terra";
 const OPENAI_SIX_PLUS_PATTERN = /^gpt-(?:[6-9]|\d{2,})(?:\.|-|$)/;
 
+export const BUILD_REASONING_EFFORTS = ["low", "medium", "high"] as const;
+export type BuildReasoningEffort = (typeof BUILD_REASONING_EFFORTS)[number];
+
 export interface BuildRoleModels {
   planning: string;
   engine: string;
   rendering: string;
   validator: string;
+}
+
+export interface BuildRoleReasoning {
+  planning: BuildReasoningEffort;
+  engine: BuildReasoningEffort;
+  rendering: BuildReasoningEffort;
+  validator: BuildReasoningEffort;
+}
+
+export function defaultBuilderReasoning(): BuildRoleReasoning {
+  return {
+    planning: "medium",
+    engine: "medium",
+    rendering: "medium",
+    validator: "medium",
+  };
+}
+
+export function normalizeBuilderReasoning(partial?: Partial<BuildRoleReasoning>): BuildRoleReasoning {
+  const defaults = defaultBuilderReasoning();
+  return {
+    planning: partial?.planning ?? defaults.planning,
+    engine: partial?.engine ?? defaults.engine,
+    rendering: partial?.rendering ?? defaults.rendering,
+    validator: partial?.validator ?? defaults.validator,
+  };
 }
 
 export interface EligibleBuilderModel {
@@ -90,6 +119,12 @@ export function defaultBuilderModels(eligible: readonly EligibleBuilderModel[]):
   };
 }
 
+export function pickSessionNamingModel(eligible: readonly EligibleBuilderModel[], fallback?: string): string | null {
+  if (!eligible.length) return fallback ?? null;
+  const preferred = pickPreferredModel(eligible, ["openai:gpt-6-luna", "openai:gpt-6.1-sol", "openai:gpt-6.1-terra"]);
+  return preferred ?? fallback ?? eligible[0]!.catalogId;
+}
+
 export async function isBuilderModelAvailable(
   db: Pick<DrizzleDB, "select">,
   catalogId: string,
@@ -124,13 +159,16 @@ export interface DispatchAuthorTask {
 export async function dispatchAuthorStep<T>(args: {
   id: string; epoch: string; attempt: number; task: DispatchAuthorTask; signal: AbortSignal;
   model?: string;
+  reasoningEffort?: BuildReasoningEffort;
+  outputTokenLimit?: number;
   decode: (value: unknown) => T; hooks: Pick<ProviderExecutionHooks, "onReserve" | "onReleaseUndispatched">;
   finish: (record: ProviderAttemptRecord, value: T | undefined) => Promise<void>;
 }) {
   const { id, epoch, attempt, task, signal } = args;
   const catalogId = args.model ?? authorModel;
+  const reasoningEffort: BuildReasoningEffort = args.reasoningEffort ?? "medium";
   const action = "puzzler.build." + task.phase;
-  const runtimes = createLlmProviderRuntimesFromEnv(resolveProviderManifest([{catalogId, reasoningPolicy: "medium"}]), process.env, {
+  const runtimes = createLlmProviderRuntimesFromEnv(resolveProviderManifest([{catalogId, reasoningPolicy: reasoningEffort}]), process.env, {
     timeout: providerRequestTimeoutMs(process.env), openAIServiceTier: "auto", safetyIdentifier: gameSafetyIdentifier(id),
   });
   if (!runtimes?.length) throw new Error("No configured authoring model");
@@ -158,7 +196,7 @@ export async function dispatchAuthorStep<T>(args: {
           ...(task.imageTextContext ? { imageTextContext: task.imageTextContext } : {}),
         },
       ],
-      result: {kind: "structured", artifact}, outputTokenLimit: 32768, reasoning: { effort: "medium" },
+      result: {kind: "structured", artifact}, outputTokenLimit: args.outputTokenLimit ?? 32768, reasoning: { effort: reasoningEffort },
     },
     validate: (_outcome, value) => {
       if (!value) return {status: "unusable", kind: "malformed_output", message: "Missing authoring result"};
@@ -166,4 +204,78 @@ export async function dispatchAuthorStep<T>(args: {
       return {status: "usable", value};
     },
   });
+}
+
+const sessionTitleSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["title"],
+  properties: {
+    title: { type: "string", minLength: 2, maxLength: 60 },
+  },
+};
+
+/**
+ * Lightweight, best-effort inference step to assign a crisp 2–5 word session title
+ * instead of displaying a raw truncated prompt snippet in the builder dropdown.
+ */
+export async function inferBuildSessionTitle(args: {
+  id: string;
+  epoch: string;
+  brief: string;
+  seatCount: number;
+  baseTitle?: string;
+  model: string;
+  signal: AbortSignal;
+}): Promise<{ title: string; record: ProviderAttemptRecord; costUsd?: number } | null> {
+  const { id, epoch, brief, seatCount, baseTitle, model, signal } = args;
+  let capturedRecord: ProviderAttemptRecord | undefined;
+  let capturedTitle: string | undefined;
+  try {
+    await dispatchAuthorStep<{ title: string }>({
+      id,
+      epoch,
+      attempt: 1,
+      model,
+      reasoningEffort: "low",
+      outputTokenLimit: 512,
+      signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
+      task: {
+        phase: "naming",
+        system: "You name Puzzler game-authoring sessions for an operator dashboard. Return a concise, distinctive 2–5 word Title Case name (no quotes, no trailing punctuation, max 50 characters) summarizing the game concept or revision. Never echo raw instructions verbatim.",
+        user: JSON.stringify({
+          seatCount,
+          ...(baseTitle ? { revisingGame: baseTitle } : {}),
+          brief: brief.slice(0, 1500),
+        }),
+        schema: sessionTitleSchema,
+      },
+      decode: payload => {
+        if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+          throw new Error("Expected object with title");
+        }
+        const raw = (payload as Record<string, unknown>).title;
+        if (typeof raw !== "string") throw new Error("Expected string title");
+        const clean = raw.replace(/[\r\n]+/g, " ").replace(/^["'“”]+|["'“”]+$/g, "").trim().slice(0, 60);
+        if (clean.length < 2) throw new Error("Title too short");
+        return { title: clean };
+      },
+      hooks: {
+        onReserve: async () => {},
+        onReleaseUndispatched: async () => {},
+      },
+      finish: async (record, value) => {
+        capturedRecord = record;
+        if (value?.title) capturedTitle = value.title;
+      },
+    });
+  } catch {
+    return null;
+  }
+  if (!capturedTitle || !capturedRecord) return null;
+  return {
+    title: capturedTitle,
+    record: capturedRecord,
+    costUsd: buildCharge(capturedRecord, model),
+  };
 }

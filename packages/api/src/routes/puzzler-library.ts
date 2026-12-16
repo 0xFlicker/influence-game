@@ -1,6 +1,7 @@
 import { createPuzzlerCheckpointRoutes } from "./puzzler-checkpoints";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
+import { streamSSE } from "hono/streaming";
 import type { AuthEnv } from "../middleware/auth";
 import { requirePuzzlerOperator } from "../middleware/puzzler";
 import type { DrizzleDB } from "../db";
@@ -10,8 +11,9 @@ import { competitionBackgrounds, type CompetitionBackgroundId } from "@influence
 import { objectSchema } from "@influence/engine/competitions/schemas";
 import { createPresentationFeedback, cancelPresentationFeedback, listPresentationFeedback } from "../services/puzzler/feedback";
 import { listPresentationRevisions, updatePresentation } from "../services/puzzler/revisions";
-import { defaultBuilderModels, eligibleBuilderModels } from "../services/competitions/authoring/build-provider";
-import { cancelBuild, createBuild, listBuilds, readBuild, readBuildBrief } from "../services/competitions/authoring/build-store";
+import { defaultBuilderModels, defaultBuilderReasoning, eligibleBuilderModels } from "../services/competitions/authoring/build-provider";
+import { applyBuildControl, readBuildActivity, readBuildTrace } from "../services/competitions/authoring/build-controls";
+import { cancelBuild, createBuild, DEFAULT_WORKSPACE_MINUTES, listBuilds, readBuild, readBuildBrief } from "../services/competitions/authoring/build-store";
 import { regenerateVersionRooms } from "../services/competitions/authoring/room-generator";
 import { maxPackageBytes } from "../services/competitions/portable-package";
 import { preparePackageUpload, readPackageUpload } from "../services/puzzler/package-upload";
@@ -41,13 +43,74 @@ export function createPuzzlerLibraryRoutes(db: DrizzleDB) {
     c.json(await cancelPresentationFeedback(db, c.get("user").id, c.req.param("id"))));
   app.get(`${base}/builder-models`, ...operator, async c => {
     const models = await eligibleBuilderModels(db);
-    return c.json({ models, defaults: defaultBuilderModels(models) });
+    return c.json({
+      models,
+      defaults: defaultBuilderModels(models),
+      defaultReasoning: defaultBuilderReasoning(),
+      defaultWorkspaceMinutes: DEFAULT_WORKSPACE_MINUTES,
+    });
   });
   app.get(`${base}/builds`, ...operator, async c => c.json(await listBuilds(db, c.get("user").id)));
   app.post(`${base}/builds`, ...operator, async c =>
     c.json(await createBuild(db, c.get("user").id, await c.req.json().catch(() => null)), 202));
   app.get(`${base}/builds/:id`, ...operator, async c => c.json(await readBuild(db, c.get("user").id, c.req.param("id"))));
   app.post(`${base}/builds/:id/cancel`, ...operator, async c => c.json(await cancelBuild(db, c.get("user").id, c.req.param("id"))));
+  app.post(`${base}/builds/:id/controls`, ...operator, async c =>
+    c.json(await applyBuildControl(db, c.get("user").id, c.req.param("id"), await c.req.json().catch(() => null))));
+  app.get(`${base}/builds/:id/activity`, ...operator, async c => {
+    c.header("Cache-Control", "private, no-store");
+    return c.json(await readBuildActivity(db, c.get("user").id, c.req.param("id")));
+  });
+  app.get(`${base}/builds/:id/trace`, ...operator, async c => {
+    c.header("Cache-Control", "private, no-store");
+    return c.json(await readBuildTrace(db, c.get("user").id, c.req.param("id")));
+  });
+  app.get(`${base}/builds/:id/stream`, ...operator, async c => {
+    const userId = c.get("user").id;
+    const buildId = c.req.param("id");
+    // Verify access & existence before opening the SSE stream.
+    const initialBuild = await readBuild(db, userId, buildId);
+    const initialActivity = await readBuildActivity(db, userId, buildId);
+    c.header("Cache-Control", "private, no-cache, no-transform");
+    c.header("X-Accel-Buffering", "no");
+    return streamSSE(c, async stream => {
+      const terminal = new Set(["review_ready", "cancelled"]);
+      let closed = false;
+      stream.onAbort(() => { closed = true; });
+      let lastKey = `${initialBuild.stage}|${initialBuild.live?.updatedAt ?? ""}|${initialActivity.updatedAt}|${initialBuild.estimatedCostUsd}`;
+      await stream.writeSSE({
+        event: "snapshot",
+        data: JSON.stringify({ build: initialBuild, activity: initialActivity }),
+      });
+      if (terminal.has(initialBuild.stage)) return;
+      let ticks = 0;
+      const startedAt = Date.now();
+      while (!closed && !c.req.raw.signal.aborted && Date.now() - startedAt < 25 * 60_000) {
+        await stream.sleep(2000);
+        if (closed || c.req.raw.signal.aborted) break;
+        ticks++;
+        try {
+          const [build, activity] = await Promise.all([
+            readBuild(db, userId, buildId),
+            readBuildActivity(db, userId, buildId),
+          ]);
+          const nextKey = `${build.stage}|${build.live?.updatedAt ?? ""}|${activity.updatedAt}|${build.estimatedCostUsd}`;
+          if (nextKey !== lastKey) {
+            lastKey = nextKey;
+            await stream.writeSSE({
+              event: "update",
+              data: JSON.stringify({ build, activity }),
+            });
+          } else if (ticks % 7 === 0) {
+            await stream.writeSSE({ event: "heartbeat", data: JSON.stringify({ at: new Date().toISOString() }) });
+          }
+          if (terminal.has(build.stage)) break;
+        } catch {
+          break;
+        }
+      }
+    });
+  });
   app.get(`${base}/versions/:digest/brief`, ...operator, async c => c.json(await readBuildBrief(db, c.req.param("digest"))));
   app.post(`${base}/versions/:digest/regenerate-rooms`, ...operator, async c => {
     const raw = await c.req.json().catch(() => ({}));

@@ -170,6 +170,28 @@ async function setup(
     }
     const request = await req.json() as ModelRequest;
     const formatName = request.text?.format?.name ?? "";
+    if (formatName === "puzzler_naming") {
+      return Response.json({
+        id: "resp_naming",
+        object: "response",
+        model: request.model,
+        status: "completed",
+        output: [{
+          type: "message",
+          id: "msg_naming",
+          role: "assistant",
+          status: "completed",
+          content: [{ type: "output_text", text: JSON.stringify({ title: "Token Vault Session" }), annotations: [] }],
+        }],
+        usage: {
+          input_tokens: 120,
+          input_tokens_details: { cached_tokens: 0 },
+          output_tokens: 12,
+          output_tokens_details: { reasoning_tokens: 0 },
+          total_tokens: 132,
+        },
+      });
+    }
     if (formatName === "puzzler_engine_critic" || formatName === "puzzler_visual_critic") {
       criticCalls.push(request);
       const nextCritic = criticQueue.shift() ?? { verdict: "approved", findings: [], repairInstructions: "" };

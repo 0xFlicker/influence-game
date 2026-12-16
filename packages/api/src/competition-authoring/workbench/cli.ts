@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { SceneRecipe } from "@influence/engine/competitions/scene";
 import type { PresenterExample } from "../../services/competitions/authoring/codex-workspace";
 import { sdkReferences } from "./sdk-macro" with { type: "macro" };
-import { openWorkspace, operationName, scaffoldWorkspace } from "./workspace";
+import { openWorkspace, operationName, readWorkspaceDraft, scaffoldWorkspace } from "./workspace";
 import { previewScene, runScenario } from "./scenario";
 
 const sdk = sdkReferences();
@@ -18,6 +18,7 @@ const help = `Run from the directory containing brief.json.
   house scenes [scenario.json|-]                Print the ordered preview scenes
   house example                                 Present the selected recording input in a presentation edit
   house preview scenes.json picture.png [width] [height] [page]
+  house snapshot                                Save editable sources to outputs/wip-snapshot.json (no check required)
   house submit                                  Check and write outputs/draft.json
 See .agents/skills/build-house-competition/SKILL.md for examples.`;
 
@@ -41,6 +42,13 @@ async function command([name, ...args]: string[]) {
     const preview = Bun.spawn([process.execPath, join(import.meta.dir, "preview.js"), ...args], { stdout: "inherit", stderr: "inherit" });
     process.exitCode = await preview.exited;
     return;
+  }
+  if (name === "snapshot") {
+    const draft = await readWorkspaceDraft(root);
+    await mkdir("outputs", { recursive: true });
+    await writeFile("outputs/wip-snapshot.tmp", JSON.stringify(draft));
+    await rename("outputs/wip-snapshot.tmp", "outputs/wip-snapshot.json");
+    return { file: "outputs/wip-snapshot.json", sources: draft.sourceFiles.map(file => file.path) };
   }
   const workspace = await openWorkspace(root);
   if (name === "example") {

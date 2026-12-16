@@ -64,6 +64,9 @@ function mount(handler: (path: string, method: string, body: unknown) => unknown
       [versionPath + "/recordings"]: { matches: [] },
     };
     if (method === "GET" && path in reads) return Response.json(reads[path]);
+    if (method === "GET" && path.startsWith(api + "/builds/") && path.endsWith("/activity")) {
+      return Response.json({ buildId: "test", updatedAt: "2026-12-11T12:30:00Z", entries: [] });
+    }
     throw new Error("Unexpected operator request " + method + " " + path);
   }, { preconnect: originalFetch.preconnect }) as typeof fetch;
   const auth = { ready: true, authenticated: true, account: { id: "operator", roles: ["puzzlemaster"], permissions: ["manage_competitions"] } } as InfluenceAuthState;
@@ -75,6 +78,18 @@ function mount(handler: (path: string, method: string, body: unknown) => unknown
 function change(control: HTMLElement, value: string) {
   if (control.tagName === "SELECT") fireEvent.change(control, {target: { value }});
   else fireEvent.input(control, {target: { value }});
+}
+
+async function pickHouseOption(view: ReturnType<typeof mount>, trigger: HTMLElement, matcher: string | RegExp) {
+  fireEvent.mouseDown(trigger);
+  fireEvent.click(trigger);
+  const option = await waitFor(() => {
+    const all = view.getAllByRole("option");
+    const found = all.find(el => (typeof matcher === "string" ? el.textContent?.includes(matcher) : matcher.test(el.textContent ?? "")));
+    if (!found) throw new Error("Option not found: " + String(matcher));
+    return found;
+  });
+  fireEvent.click(option);
 }
 
 async function chooseCast(view: ReturnType<typeof mount>, indices = [1, 2, 3]) {
@@ -463,26 +478,34 @@ test("new games can use released examples while the rules remain independent", a
   });
   fireEvent.click(await view.findByText("Create game"));
   change(await view.findByLabelText("Game prompt"), build.brief);
-  const example = await view.findByLabelText("Reference game (optional)");
-  expect(within(example).getAllByRole("option").map(o => o.textContent)).toEqual(["No reference", "Night Ferry v1 · 3 players"]);
-  change(example, "night");
+  const example = await view.findByRole("combobox", { name: "Reference game (optional)" });
+  fireEvent.mouseDown(example);
+  fireEvent.click(example);
+  const menu = await view.findByRole("listbox", { name: "Reference game (optional)" });
+  const opts = within(menu).getAllByRole("option");
+  expect(opts).toHaveLength(2);
+  expect(opts.map(o => o.textContent)).toEqual([
+    expect.stringContaining("No reference"),
+    expect.stringContaining("Night Ferry v1"),
+  ]);
+  fireEvent.click(opts[1]!);
   fireEvent.click(view.getByText("Build game"));
-  await view.findByText("Designing rules");
+  await view.findAllByText("Designing rules");
   expect(requests[0]).toMatchObject({ brief: build.brief, referenceVersionDigest: "night" });
   expect(requests[0]).not.toHaveProperty("baseVersionDigest");
 });
 
 test("inspect changes and resume a failed build from an earlier submission exactly once", async () => {
   const requests: unknown[] = [];
-  const failed = {...build, stage: "needs_revision", attempt: 2};
+  const failed = {...build, sessionTitle: "Map Trade Draft", stage: "needs_revision", attempt: 2};
   const path = buildPath + "/new/checkpoints";
-  const edited = {...build, id: "repair", stage: "authoring", resume: {buildId: failed.id, attempt: 1, feedback: "Check tied scores."}};
+  const edited = {...build, id: "repair", sessionTitle: "Map Trade Draft", stage: "authoring", resume: {buildId: failed.id, attempt: 1, feedback: "Check tied scores."}};
   const view = mount((url, method, body) => {
     if (url === buildPath) return {...builds, builds: requests.length > 1 ? [edited, failed] : [failed]};
     if (url === buildPath + "/repair") return edited;
     if (url === path) return {checkpoints: [
-      {attempt: 1, createdAt: build.createdAt, files: ["main.ts", "removed.ts"], changes: {added: ["main.ts", "removed.ts"], changed: [], removed: []}},
-      {attempt: 2, createdAt: build.createdAt, files: ["main.ts"], changes: {added: [], changed: ["main.ts"], removed: ["removed.ts"]}},
+      {key: "1", attempt: 1, kind: "submission", createdAt: build.createdAt, files: ["main.ts", "removed.ts"], changes: {added: ["main.ts", "removed.ts"], changed: [], removed: []}},
+      {key: "2", attempt: 2, kind: "submission", createdAt: build.createdAt, files: ["main.ts"], changes: {added: [], changed: ["main.ts"], removed: ["removed.ts"]}},
     ]};
     if (url === path + "/1") return {files: [{path: "main.ts", content: "before\n"}, {path: "removed.ts", content: "removed\n"}]};
     if (url === path + "/2") return {files: [{path: "main.ts", content: "after\n"}]};
@@ -492,25 +515,25 @@ test("inspect changes and resume a failed build from an earlier submission exact
       return edited;
     }
   });
-  change(await view.findByLabelText("My builds"), failed.id);
-  fireEvent.click(await view.findByText("Inspect saved submissions"));
+  await pickHouseOption(view, await view.findByRole("combobox", { name: "Build sessions" }), "Map Trade Draft");
+  fireEvent.click(await view.findByText("Inspect saved checkpoints & WIP snapshots"));
   expect((await view.findByLabelText("Submission source")).textContent).toBe("− before\n+ after\n");
-  change(view.getByLabelText("Source file"), "removed.ts");
+  await pickHouseOption(view, view.getByRole("combobox", { name: "Source file" }), "removed.ts");
   expect(view.getByLabelText("Submission source").textContent).toBe("− removed\n");
-  change(view.getByLabelText("Saved submission"), "1");
+  await pickHouseOption(view, view.getByRole("combobox", { name: "Saved checkpoint" }), "Submission 1");
   await waitFor(() => expect(view.getByLabelText("Submission source").textContent).toBe("before\n"));
   expect(requests).toHaveLength(0);
   change(view.getByLabelText("Repair instructions (optional)"), "Check tied scores.");
   change(view.getByLabelText("Build budget · USD"), "1.50");
-  change(view.getByLabelText("Max submissions"), "3");
-  fireEvent.click(view.getByText("Resume from submission 1"));
+  await pickHouseOption(view, view.getByRole("combobox", { name: "Max submissions" }), "3 submissions");
+  fireEvent.click(view.getByText("Fork fresh build from Submission 1"));
   fireEvent.click(await view.findByText("Retry same request"));
-  await view.findByText("Codex is building the game");
+  await view.findAllByText("Codex authoring");
   fireEvent.click(view.getByText("Resumed from submission 1"));
   expect(view.getByText("Check tied scores.")).toBeTruthy();
   expect(requests).toHaveLength(2);
   expect(requests[0]).toEqual({url: path + "/1/resume", body: {
-    requestId: expect.any(String), maxBuildAttempts: 3, maxBuildCostUsd: 1.5, feedback: "Check tied scores.",
+    requestId: expect.any(String), maxBuildAttempts: 3, maxWorkspaceMinutes: 45, maxBuildCostUsd: 1.5, feedback: "Check tied scores.",
   }});
   expect(requests[1]).toEqual(requests[0]);
 });
@@ -518,12 +541,12 @@ test("inspect changes and resume a failed build from an earlier submission exact
 test("prompt to reviewed candidate keeps building separate from paid play", async () => {
   const requests: unknown[] = [];
   const reads: string[] = [];
-  const ready = { ...build, title: "Secret Votes", stage: "review_ready", rules: ["Each voter has one ballot."], attempt: 1,
+  const ready = { ...build, title: "Secret Votes", sessionTitle: "Secret Votes Session", stage: "review_ready", rules: ["Each voter has one ballot."], attempt: 1,
     estimatedCostUsd: 0.034, unpricedAttempts: 1, versionDigest: "votes" };
   let candidate = false;
   const view = mount((path, method, body) => {
     if (method === "POST") requests.push({ path, body });
-    if (method === "GET" && path.startsWith(buildPath)) reads.push(path);
+    if (method === "GET" && path.startsWith(buildPath) && !path.endsWith("/activity")) reads.push(path);
     if (path === api + "/library") return { versions: candidate ? [
       { ...version, status: "qualified" },
       { ...version, checked: true, checkedOutcome: ready.outcome, digest: "votes", title: ready.title, playerCount: 4 },
@@ -538,12 +561,9 @@ test("prompt to reviewed candidate keeps building separate from paid play", asyn
   expect(form.getByText("builder-model")).toBeTruthy();
   expect(form.getByText(/No token budget is set/)).toBeTruthy();
   expect(form.getByText(/The sandbox fee is separate/)).toBeTruthy();
-  expect(form.getByText(/30 minutes in an isolated sandbox/)).toBeTruthy();
-  expect(form.getByText(/run scenarios and inspect previews/)).toBeTruthy();
-  expect(form.getByText(/same workspace and resubmit/)).toBeTruthy();
-  change(form.getByLabelText("Max submissions"), "1");
-  expect(form.getByText(/the build stops for your review/)).toBeTruthy();
-  change(form.getByLabelText("Max submissions"), "2");
+  expect(form.getByText(/live-extendable workspace window/)).toBeTruthy();
+  await pickHouseOption(view, form.getByRole("combobox", { name: "Max submissions" }), "1 submission");
+  await pickHouseOption(view, form.getByRole("combobox", { name: "Max submissions" }), "2 submissions");
   change(form.getByLabelText("Game prompt"), build.brief);
   change(form.getByLabelText("Build budget · USD"), "-1");
   fireEvent.click(form.getByText("Build game"));
@@ -551,15 +571,16 @@ test("prompt to reviewed candidate keeps building separate from paid play", asyn
   expect(requests).toHaveLength(0);
   change(form.getByLabelText("Build budget · USD"), "");
   fireEvent.click(form.getByText("Build game"));
-  await view.findByText("Ready for review");
+  await view.findAllByText("Ready for review");
   expect(reads).toEqual([buildPath, buildPath + "/new"]);
   expect(view.getByText("Each voter has one ballot.")).toBeTruthy();
   expect(view.getByText(/1 unpriced call/)).toBeTruthy();
-  expect(view.getByText(/Submissions 1\/2/)).toBeTruthy();
+  expect(view.getAllByText(/Submissions 1\/2/).length).toBeGreaterThan(0);
   await view.findByText(/Independent checks passed/);
   expect(requests).toEqual([{ path: buildPath, body: {
     requestId: expect.any(String), brief: build.brief, seatCount: 4, backgroundId: build.backgroundId,
-    outcome: { kind: "ranking" }, maxBuildAttempts: 2,
+    outcome: { kind: "ranking" }, maxBuildAttempts: 2, maxWorkspaceMinutes: 45,
+    reasoning: { planning: "medium", engine: "medium", rendering: "medium", validator: "medium" },
   } }]);
   fireEvent.click(await view.findByText("Set up playtest"));
   await view.findByText("Playtest Secret Votes v1");
@@ -593,46 +614,45 @@ test("revision loads the selected source on demand and submits only feedback, se
   const form = within(await view.findByRole("form", {name: "Game builder"}));
   expect(reads).toBe(1);
   expect(form.getByText("Only the captain votes.")).toBeTruthy();
-  expect((form.getByLabelText("Players") as HTMLSelectElement).value).toBe("3");
-  expect((form.getByLabelText("House room") as HTMLSelectElement).value).toBe("influence/rooms-v1/mingle-1");
-  expect((form.getByLabelText("Build outcome") as HTMLSelectElement).value).toBe("bottom");
+  expect(form.getByRole("combobox", { name: "Players" }).textContent).toContain("3 players");
+  expect(form.getByRole("combobox", { name: "Build outcome" }).textContent).toContain("Bottom players");
   const feedback = "Allow every passenger one vote.";
   change(form.getByLabelText("What should change?"), feedback);
-  change(form.getByLabelText("Players"), "12");
-  change(form.getByLabelText("House room"), "werewolf/rooms-v1/village-hall");
-  change(form.getByLabelText("Build outcome"), "top");
-  change(form.getByLabelText("Build selection count"), "4");
-  change(form.getByLabelText("Max submissions"), "3");
+  await pickHouseOption(view, form.getByRole("combobox", { name: "Players" }), "12 players");
+  await pickHouseOption(view, form.getByRole("combobox", { name: "House room" }), /Village Hall/i);
+  await pickHouseOption(view, form.getByRole("combobox", { name: "Build outcome" }), "Top players");
+  await pickHouseOption(view, form.getByRole("combobox", { name: "Build selection count" }), /^4$/);
+  await pickHouseOption(view, form.getByRole("combobox", { name: "Max submissions" }), "3 submissions");
   change(form.getByLabelText("Build budget · USD"), ".50");
   expect(form.getByText(/The token budget is a soft limit/)).toBeTruthy();
   fireEvent.click(form.getByText("Build new version"));
-  await view.findByText("Designing rules");
+  await view.findAllByText("Designing rules");
   expect(posts).toEqual([{path: buildPath, body: {
     requestId: expect.any(String), brief: feedback, seatCount: 12, outcome: {kind: "selection", direction: "top", count: 4},
-    maxBuildAttempts: 3, maxBuildCostUsd: 0.5, backgroundId: "werewolf/rooms-v1/village-hall", baseVersionDigest: version.digest,
+    maxBuildAttempts: 3, maxWorkspaceMinutes: 45, maxBuildCostUsd: 0.5, backgroundId: "werewolf/rooms-v1/village-hall", baseVersionDigest: version.digest,
+    reasoning: { planning: "medium", engine: "medium", rendering: "medium", validator: "medium" },
   }}]);
 });
 
 test("builder separates Codex edits and submissions from independent rules checks", async () => {
   const jobs = [
-    { ...build, id: "tests", stage: "specifying_tests" },
-    { ...build, id: "writing", stage: "authoring" },
-    { ...build, id: "checking", stage: "checking", attempt: 1 },
-    { ...build, id: "repair", stage: "authoring", attempt: 1, estimatedCostUsd: 0.51, maxBuildCostUsd: 0.5 },
+    { ...build, id: "tests", sessionTitle: "Tests Session", stage: "specifying_tests" },
+    { ...build, id: "writing", sessionTitle: "Writing Session", stage: "authoring" },
+    { ...build, id: "checking", sessionTitle: "Checking Session", stage: "checking", attempt: 1 },
+    { ...build, id: "repair", sessionTitle: "Repair Session", stage: "authoring", attempt: 1, estimatedCostUsd: 0.51, maxBuildCostUsd: 0.5 },
   ];
   const view = mount(path => path === buildPath ? { ...builds, builds: jobs } : undefined);
-  const history = await view.findByLabelText("My builds");
-  expect(await view.findByText("Writing independent checks")).toBeTruthy();
-  change(history, "writing");
-  expect(view.getByText("Codex is building the game")).toBeTruthy();
-  expect(view.getByText(/Submissions 0\/2/)).toBeTruthy();
-  change(history, "checking");
-  expect(view.getByText("Running independent checks")).toBeTruthy();
-  expect(view.getByText(/Submissions 1\/2/)).toBeTruthy();
-  change(history, "repair");
-  expect(view.getByText(/repair the game in the same workspace/)).toBeTruthy();
-  const costs = view.getByText(/Submissions 1\/2/).textContent;
-  expect(costs).toContain("$0.51 estimated token cost");
+  const history = await view.findByRole("combobox", { name: "Build sessions" });
+  expect((await view.findAllByText("Writing checks")).length).toBeGreaterThan(0);
+  await pickHouseOption(view, history, "Writing Session");
+  expect(view.getAllByText("Codex authoring").length).toBeGreaterThan(0);
+  expect(view.getAllByText(/Submissions 0\/2/).length).toBeGreaterThan(0);
+  await pickHouseOption(view, history, "Checking Session");
+  expect(view.getAllByText("Running checks").length).toBeGreaterThan(0);
+  expect(view.getAllByText(/Submissions 1\/2/).length).toBeGreaterThan(0);
+  await pickHouseOption(view, history, "Repair Session");
+  const costs = view.getByText(/\$0\.51 spent/).textContent;
+  expect(costs).toContain("$0.51 spent");
   expect(costs).toContain("$0.50 soft limit");
   expect(costs).toContain("Sandbox fee excluded");
 });
@@ -661,7 +681,7 @@ test("a lost build response retries the original request while editing a failed 
   expect(prompt.value).toBe(build.brief);
   change(prompt, "Give every player two votes.");
   fireEvent.click(view.getByText("Build game"));
-  await view.findByText("Designing rules");
+  await view.findAllByText("Designing rules");
   expect(requests[2]?.requestId).not.toBe(requests[0]?.requestId);
   expect(requests[2]?.brief).toBe("Give every player two votes.");
 });
@@ -672,23 +692,24 @@ test("My builds can retry a failed design unchanged with a fresh request each ti
     brief: "Run 12 blind auctions.\nLet everyone speak between bidding beats.",
     seatCount: 6, outcome: { kind: "selection", direction: "top", count: 2 },
     backgroundId: "werewolf/rooms-v1/village-hall", referenceVersionDigest: version.digest,
-    maxBuildAttempts: 1, maxBuildCostUsd: 1.5,
+    maxBuildAttempts: 1, maxBuildCostUsd: 1.5, maxWorkspaceMinutes: 45,
+    reasoning: { planning: "medium", engine: "medium", rendering: "medium", validator: "medium" },
   };
-  const failed = { ...build, ...settings, stage: "needs_revision", diagnostic: "Inconsistent point totals." };
+  const failed = { ...build, ...settings, sessionTitle: "Blind Auction Draft", stage: "needs_revision", diagnostic: "Inconsistent point totals." };
   const requests: { requestId: string }[] = [];
   const view = mount((path, method, body) => {
     if (path !== buildPath) return;
     if (method === "GET") return { ...builds, builds: [failed] };
     requests.push(body as { requestId: string });
-    return { ...failed, id: "retry-" + requests.length };
+    return { ...failed, id: "retry-" + requests.length, sessionTitle: "Retry Session " + requests.length };
   });
   for (let attempt = 1; attempt <= 2; attempt++) {
-    change(await view.findByLabelText("My builds"), failed.id);
+    await pickHouseOption(view, await view.findByRole("combobox", { name: "Build sessions" }), "Blind Auction Draft");
     fireEvent.click(await view.findByText("Edit and retry"));
     const form = within(await view.findByRole("form", {name: "Game builder"}));
     expect((form.getByLabelText("Game prompt") as HTMLTextAreaElement).value).toBe(settings.brief);
     fireEvent.click(form.getByText("Build game"));
-    await waitFor(() => expect((view.getByLabelText("My builds") as HTMLSelectElement).value).toBe("retry-" + attempt));
+    await waitFor(() => expect(view.getByRole("combobox", { name: "Build sessions" }).textContent).toContain("Retry Session " + attempt));
   }
   const expected = { ...settings, requestId: expect.any(String) };
   expect(requests).toEqual([expected, expected]);
@@ -702,7 +723,7 @@ test("reload finds active work, allows cancellation and leaves imports available
     if (path === buildPath) return { ...builds, available: false, builds: [posts.length ? { ...build, stage: "cancelled" } : build] };
   });
   fireEvent.click(await view.findByText("Cancel build"));
-  await view.findByText("Cancelled");
+  await view.findAllByText("Cancelled");
   expect(posts).toEqual([buildPath + "/new/cancel"]);
   expect(view.queryByText("Create game")).toBeNull();
   expect(view.queryByText("Edit and retry")).toBeNull();
@@ -710,7 +731,7 @@ test("reload finds active work, allows cancellation and leaves imports available
 });
 
 test("a reviewed revision compares previous rules and test coverage without submitting work", async () => {
-  const ready = { ...build, title: "Night Ferry", stage: "review_ready", versionDigest: "night2", baseVersionDigest: version.digest,
+  const ready = { ...build, title: "Night Ferry", sessionTitle: "Night Ferry Revision", stage: "review_ready", versionDigest: "night2", baseVersionDigest: version.digest,
     rules: ["Passengers vote.", "Cargo breaks ties."],
     checks: [{id: "ballot", rules: ["Each passenger has one vote."], steps: ["initialize", "propose", "result"]}],
     changes: { rules: [
@@ -722,7 +743,7 @@ test("a reviewed revision compares previous rules and test coverage without subm
     if (path === buildPath) return { ...builds, builds: [ready] };
     if (path === api + "/library") return {versions: [version, {...version, version: 2, digest: "night2", checked: true, checkedOutcome: ready.outcome}]};
   });
-  change(await view.findByLabelText("My builds"), ready.id);
+  await pickHouseOption(view, await view.findByRole("combobox", { name: "Build sessions" }), "Night Ferry Revision");
   const summary = await view.findByText("Compare with original · 3 rules · 3 tests");
   fireEvent.click(summary);
   expect(view.getByText("Night Ferry v2")).toBeTruthy();
@@ -742,7 +763,7 @@ test("a reviewed revision compares previous rules and test coverage without subm
 test("a failed imported candidate remains editable and an old ready build cannot bypass its missing check", async () => {
   const posts: unknown[] = [];
   const failed = { id: "failed", kind: "qualify", versionDigest: "night", stage: "failed", error: "A tie has no winner." };
-  const ready = { ...build, stage: "review_ready", title: version.title, versionDigest: version.digest };
+  const ready = { ...build, stage: "review_ready", title: version.title, sessionTitle: "Night Ferry Build", versionDigest: version.digest };
   const view = mount((path, method, body) => {
     if (path === api + "/library") return { versions: [{ ...version, digest: "released", status: "qualified", version: 2 }, version] };
     if (path === api + "/versions/released/recordings") return { matches: [] };
@@ -755,7 +776,7 @@ test("a failed imported candidate remains editable and an old ready build cannot
     if (path === versionPath + "/brief") return { ...build, rules: ["Most cargo wins."] };
   });
   await view.findByText("Play Night Ferry v2");
-  change(await view.findByLabelText("My builds"), ready.id);
+  await pickHouseOption(view, await view.findByRole("combobox", { name: "Build sessions" }), "Night Ferry Build");
   fireEvent.click(await view.findByText("Review rule checks"));
   await view.findByText("Check rules");
   expect(view.queryByText("Set up playtest")).toBeNull();
@@ -917,7 +938,7 @@ test("multi-model builder selects OpenAI 6+ roles via ModelCombobox, displays pe
 
   fireEvent.click(await view.findByText("Create game"));
   const form = within(await view.findByRole("form", { name: "Game builder" }));
-  const modelsSection = within(form.getByRole("region", { name: "Builder models" }));
+  const modelsSection = within(form.getByRole("region", { name: "Builder models and reasoning" }));
   expect(modelsSection.getByLabelText("Planning model")).toHaveProperty("value", "OpenAI gpt-6.1-terra");
   expect(modelsSection.getByLabelText("Engine implementation model")).toHaveProperty("value", "OpenAI gpt-6.1-terra");
   expect(modelsSection.getByLabelText("Rendering implementation model")).toHaveProperty("value", "OpenAI gpt-6.3-astra");
@@ -929,7 +950,7 @@ test("multi-model builder selects OpenAI 6+ roles via ModelCombobox, displays pe
 
   change(form.getByLabelText("Game prompt"), "Negotiate council seats across two rooms.");
   fireEvent.click(form.getByText("Build game"));
-  await view.findByText("Ready for review");
+  await view.findAllByText("Ready for review");
   expect(posts[0]).toMatchObject({
     path: buildPath,
     body: {

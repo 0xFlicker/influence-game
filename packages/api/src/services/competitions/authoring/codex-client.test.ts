@@ -2,7 +2,10 @@ import { expect, test } from "bun:test";
 import OpenAI from "openai-agents-sdk";
 import { maxPackageBytes } from "../portable-package";
 import { codexCharge } from "./codex-build";
-import { implementationRequest, openWorkspace, runImplementation, type CodexWorkspace } from "./codex-client";
+import {
+  implementationRequest, normalizeCodexItem, openWorkspace, runImplementation, salvageWipSnapshot,
+  type CodexWorkspace, type LiveCodexProgress,
+} from "./codex-client";
 
 const session = {
   id: "session", status: "idle", agent: { model: "author" },
@@ -113,7 +116,10 @@ test("session or turn budget exhaustion stops before artifact retrieval", async 
   const result = await waiting.run();
   expect(result.stop).toContain("budget");
   expect(result).not.toHaveProperty("draft");
-  expect(codexCharge(result.receipt, workspace)).toMatchObject({ delta: 0.75, unpriced: true });
+  // When spend_control.consumed reports real billed spend ($2.75 vs $2.00 prior accounted -> $0.75 delta) even with no turn usage, it is priced via reported spend.
+  expect(codexCharge(result.receipt, workspace)).toMatchObject({ delta: 0.75, effectiveCostUsd: 0.75, unpriced: false });
+  // Only when BOTH token usage AND reported spend are absent is a turn marked unpriced.
+  expect(codexCharge({ ...result.receipt, spend: { consumed: null, limit: null } }, workspace)).toMatchObject({ delta: 0, unpriced: true });
   const failed = transport(page({ ...turn, status: "failed", error: { code: "session_budget_exceeded" } }), session);
   expect((await failed.run()).stop).toContain("budget");
   expect(failed.requests).toHaveLength(2);
@@ -164,8 +170,131 @@ test("a late recovery accepts an on-time draft but cannot start another turn", a
     page(submission), Response.json(draft));
   expect(await api.run(expired)).toHaveProperty("draft", draft);
   const none = transport(page(), session);
-  expect((await none.run(expired)).stop).toContain("30-minute");
+  expect((await none.run(expired)).stop).toContain("workspace time limit");
   expect(none.requests.every(r => r.method === "GET")).toBe(true);
+});
+
+test("cancelled turn with missing turn.usage and reportedSpendUsd ($0.89) reconciles without unpriced flag", () => {
+  const cancelledReceipt: Parameters<typeof codexCharge>[0] = {
+    turn: undefined,
+    spend: { consumed: 89, limit: null },
+    status: "idle",
+    usage: null,
+    model: "gpt-6.1-terra",
+  };
+  const charge = codexCharge(cancelledReceipt, { accounted: 0, tokenEstimate: 0 });
+  expect(charge.delta).toBeCloseTo(0.89, 6);
+  expect(charge.reportedDelta).toBeCloseTo(0.89, 6);
+  expect(charge.effectiveCostUsd).toBeCloseTo(0.89, 6);
+  expect(charge.unpriced).toBe(false);
+});
+
+test("openWorkspace sends configurable reasoning effort with summary=auto and 60m idle expiry", async () => {
+  const api = transport(session);
+  await openWorkspace(api.client, "job-high", [], 5, new AbortController().signal, "game", "openai:gpt-6.2-sol", "high");
+  const body = await api.requests[0]!.json();
+  expect(body).toMatchObject({
+    agent: { model: "gpt-6.2-sol", reasoning: { effort: "high", summary: "auto" } },
+    expires_after: { anchor: "last_active_at", minutes: 60 },
+    spend_control: { limit: 500 },
+  });
+});
+
+test("live item polling normalizes commands/reasoning/messages and supports live deadline extension & pause", async () => {
+  const runningCmd = {
+    id: "item_1", type: "command_execution", turn_id: turn.id, status: "in_progress",
+    command: "./house test", cwd: "/workspace", duration_ms: null, exit_code: null, output: null,
+  };
+  const doneCmd = { ...runningCmd, status: "completed", duration_ms: 1200, exit_code: 0, output: "all passed" };
+  const reasonItem = {
+    id: "item_2", type: "reasoning", turn_id: turn.id, status: "completed",
+    summary: [{ text: "Verifying tie-break invariant." }],
+  };
+  const noteItem = {
+    id: "item_3", type: "message", turn_id: turn.id, role: "assistant", phase: "commentary", status: "completed",
+    content: [{ type: "output_text", text: "Tests passed, running submit." }],
+  };
+  expect(normalizeCodexItem(doneCmd as never, "authoring", "engine").entry).toMatchObject({
+    kind: "command", status: "completed", exitCode: 0, output: "all passed",
+  });
+  expect(normalizeCodexItem(reasonItem as never, "authoring", "engine").entry).toMatchObject({
+    kind: "reasoning", text: "Verifying tie-break invariant.",
+  });
+  expect(normalizeCodexItem(noteItem as never, "authoring", "engine").entry).toMatchObject({
+    kind: "message", text: "Tests passed, running submit.",
+  });
+
+  // Live deadline extension: workspace starts with an already-expired deadline, but checkControls returns an extended deadline!
+  const progressCalls: LiveCodexProgress[] = [];
+  const extendedDeadline = Date.now() + 120_000;
+  const api = transport(
+    page({ ...turn, status: "in_progress" }),
+    { ...turn, status: "in_progress" },
+    session,
+    page(runningCmd),
+    turn,
+    session,
+    page(doneCmd, reasonItem, noteItem),
+    page(submission),
+    Response.json(draft),
+  );
+  const res = await runImplementation(
+    api.client,
+    { ...workspace, deadline: Date.now() - 5_000 },
+    "build",
+    new AbortController().signal,
+    false,
+    {
+      stage: "authoring",
+      phase: "engine",
+      checkControls: async () => ({ deadlineMs: extendedDeadline }),
+      onProgress: async update => { progressCalls.push(update); },
+    },
+  );
+  expect(res).toHaveProperty("draft", draft);
+  expect(progressCalls.length).toBeGreaterThanOrEqual(2);
+  // First poll saw in_progress item so cursor did not advance past it; second poll settled all 3 items.
+  expect(progressCalls[0]!.lastCodexItemId).toBeUndefined();
+  expect(progressCalls.at(-1)!.lastCodexItemId).toBe("item_3");
+
+  // Operator pause cancels cleanly and flags paused: true
+  const pauseApi = transport(
+    page({ ...turn, status: "in_progress" }),
+    {}, // POST cancel
+    { ...turn, status: "cancelled" },
+    session,
+    page(),
+  );
+  const paused = await runImplementation(
+    pauseApi.client,
+    workspace,
+    "build",
+    new AbortController().signal,
+    false,
+    {
+      checkControls: async () => ({ deadlineMs: Date.now() + 60_000, pauseRequested: true }),
+      onProgress: async () => {},
+    },
+  );
+  expect(paused).toMatchObject({ paused: true });
+  expect(paused.stop).toContain("paused");
+});
+
+test("salvageWipSnapshot dispatches a bounded snapshot turn and harvests outputs/wip-snapshot.json", async () => {
+  const salvageTurn = { id: "turn_salvage", session_id: session.id, status: "completed" };
+  const wipArtifact = { id: "wip_1", turn_id: salvageTurn.id, path: "/workspace/outputs/wip-snapshot.json", size_bytes: 500 };
+  const api = transport(
+    session,
+    {}, // POST snapshot message
+    page(salvageTurn),
+    { ...session, spend_control: { consumed: 280 } },
+    page(wipArtifact),
+    Response.json(draft),
+  );
+  const out = await salvageWipSnapshot(api.client, session.id, "prior_turn", "salvage-key", new AbortController().signal);
+  expect(out.draft).toEqual(draft);
+  expect(out.turnId).toBe("turn_salvage");
+  expect(out.spendConsumedCents).toBe(280);
 });
 
 test("batch usage does not imply a long-context call or double-count delayed spend", async () => {

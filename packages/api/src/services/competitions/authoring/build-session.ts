@@ -4,6 +4,7 @@ import type { DrizzleDB } from "../../../db";
 import { storeJson, type StoredPayload } from "../../payload-storage";
 import { assertCompetitionOperator } from "../../puzzler/access";
 import { buildCharge, dispatchAuthorStep, isBuilderModelAvailable, type DispatchAuthorTask } from "./build-provider";
+import { appendBuildActivity, readBuildRuntime, resolveEffectiveBudgetUsd } from "./build-runtime";
 import type { AuthorTask } from "./author-contract";
 import { builds, checkpointBuild, type BuildRow, type BuildStage, type CriticGateStatus, type loadBuild } from "./build-store";
 import { recordProviderAttemptCost } from "./cost-ledger";
@@ -59,15 +60,34 @@ export function buildSession(db: DrizzleDB, claimed: BuildRow, state: State, sig
     if (progress.calls[phase] >= callLimits[phase]) {
       return stop(progress.diagnostic ?? "No build attempts left.", "needs_revision");
     }
-    if (input.maxBuildCostUsd !== undefined && progress.estimatedCostUsd >= input.maxBuildCostUsd) {
+    const effectiveBudget = resolveEffectiveBudgetUsd(input.maxBuildCostUsd, await readBuildRuntime(db, row.id));
+    if (effectiveBudget !== undefined && progress.estimatedCostUsd >= effectiveBudget) {
       return stop("Build budget reached before the next model call.", "needs_revision");
     }
     const targetModel = progress.models?.planning ?? progress.model;
+    const targetReasoning = progress.reasoning?.planning ?? "medium";
     if (!await isBuilderModelAvailable(db, targetModel)) return stop("The authoring model is unavailable.");
+    const attemptNum = progress.calls[phase] + 1;
+    const stepLabel = phase === "design" ? `Designing rules (attempt ${attemptNum})` : `Writing independent checks (attempt ${attemptNum})`;
+    await appendBuildActivity(db, row.id, [{
+      id: `stage:${phase}:${attemptNum}:start`,
+      at: new Date().toISOString(),
+      stage: row.stage,
+      phase: costPhaseFor[phase],
+      kind: "stage",
+      status: "in_progress",
+      title: stepLabel,
+      text: `Model ${targetModel} · reasoning ${targetReasoning}`,
+    }], {
+      liveStep: stepLabel,
+      activeModel: targetModel,
+      activeReasoning: targetReasoning,
+      liveSpendMicrousd: Math.round(progress.estimatedCostUsd * 1_000_000),
+    });
     let recorded = false;
     try {
       await dispatchAuthorStep({
-        id: row.id, epoch: row.ownerEpoch!, task, signal, model: targetModel, decode, attempt: progress.calls[phase] + 1,
+        id: row.id, epoch: row.ownerEpoch!, task, signal, model: targetModel, reasoningEffort: targetReasoning, decode, attempt: attemptNum,
         hooks: {
           onReserve: async intent => {
             signal.throwIfAborted();
@@ -117,6 +137,21 @@ export function buildSession(db: DrizzleDB, claimed: BuildRow, state: State, sig
             if (!retryable && !correction && kind !== "cancellation") stage = "failed";
           }
           await save(stage, receipt);
+          await appendBuildActivity(db, row.id, [{
+            id: `stage:${phase}:${attemptNum}:done`,
+            at: new Date().toISOString(),
+            stage,
+            phase: costPhaseFor[phase],
+            kind: "stage",
+            status: record.outcome.kind === "usable" && !progress.diagnostic ? "completed" : "failed",
+            title: record.outcome.kind === "usable"
+              ? (progress.diagnostic ? `${stepLabel} requested revision` : `${stepLabel} completed`)
+              : `${stepLabel} failed (${record.outcome.kind})`,
+            ...(progress.diagnostic ? { text: progress.diagnostic } : {}),
+          }], {
+            liveStep: progress.diagnostic ? `${stepLabel} needs revision` : `${stepLabel} completed`,
+            liveSpendMicrousd: Math.round(progress.estimatedCostUsd * 1_000_000),
+          });
           recorded = true;
         },
       });
@@ -142,18 +177,37 @@ export function buildSession(db: DrizzleDB, claimed: BuildRow, state: State, sig
   ): Promise<CriticOutcome<T>> {
     const counterKey = phase === "engine_critic" ? "engine" : "visual";
     progress.criticStatus = progress.criticStatus ?? {};
-    if (input.maxBuildCostUsd !== undefined && progress.estimatedCostUsd >= input.maxBuildCostUsd) {
+    const effectiveBudget = resolveEffectiveBudgetUsd(input.maxBuildCostUsd, await readBuildRuntime(db, row.id));
+    if (effectiveBudget !== undefined && progress.estimatedCostUsd >= effectiveBudget) {
       progress.criticStatus[counterKey] = "skipped_budget";
       await save(row.stage);
       return { status: "skipped_budget" };
     }
     const targetModel = progress.models?.validator ?? progress.model;
+    const targetReasoning = progress.reasoning?.validator ?? "medium";
     if (!await isBuilderModelAvailable(db, targetModel)) {
       const message = "The validator model is unavailable.";
       progress.criticStatus[counterKey] = "failed";
       await stop(message, "failed");
       return { status: "unusable", retryable: false, message };
     }
+    const attemptNum = (progress.criticCalls?.[counterKey] ?? 0) + 1;
+    const criticLabel = phase === "engine_critic" ? `Engine code critic (pass ${attemptNum})` : `Visual critic (pass ${attemptNum})`;
+    await appendBuildActivity(db, row.id, [{
+      id: `stage:${phase}:${attemptNum}:start`,
+      at: new Date().toISOString(),
+      stage: row.stage,
+      phase,
+      kind: "stage",
+      status: "in_progress",
+      title: criticLabel,
+      text: `Model ${targetModel} · reasoning ${targetReasoning}`,
+    }], {
+      liveStep: criticLabel,
+      activeModel: targetModel,
+      activeReasoning: targetReasoning,
+      liveSpendMicrousd: Math.round(progress.estimatedCostUsd * 1_000_000),
+    });
     let outcome: CriticOutcome<T> = {
       status: "unusable",
       retryable: false,
@@ -167,8 +221,9 @@ export function buildSession(db: DrizzleDB, claimed: BuildRow, state: State, sig
         task,
         signal,
         model: targetModel,
+        reasoningEffort: targetReasoning,
         decode,
-        attempt: (progress.criticCalls?.[counterKey] ?? 0) + 1,
+        attempt: attemptNum,
         hooks: {
           onReserve: async intent => {
             signal.throwIfAborted();
@@ -234,6 +289,21 @@ export function buildSession(db: DrizzleDB, claimed: BuildRow, state: State, sig
             outcome = { status: "unusable", retryable: canRetry && !exhausted, message: detail };
           }
           await save(stage, receipt);
+          await appendBuildActivity(db, row.id, [{
+            id: `stage:${phase}:${attemptNum}:done`,
+            at: new Date().toISOString(),
+            stage,
+            phase,
+            kind: "stage",
+            status: outcome.status === "usable" ? "completed" : "failed",
+            title: outcome.status === "usable"
+              ? `${criticLabel} verdict: ${progress.criticStatus![counterKey]}`
+              : `${criticLabel} failed`,
+            ...(progress.diagnostic ? { text: progress.diagnostic } : {}),
+          }], {
+            liveStep: `${criticLabel} finished`,
+            liveSpendMicrousd: Math.round(progress.estimatedCostUsd * 1_000_000),
+          });
           recorded = true;
         },
       });

@@ -18,11 +18,20 @@ import type { AuthorBrief, SourceDraft } from "./author-contract";
 import type { CompetitionDesign, CompetitionDesignAudit } from "./types";
 import type { CodexWorkspace } from "./codex-client";
 import {
-  authorModel, defaultBuilderModels, eligibleBuilderModels, type BuildRoleModels,
+  authorModel, BUILD_REASONING_EFFORTS, defaultBuilderModels, defaultBuilderReasoning, eligibleBuilderModels,
+  normalizeBuilderReasoning, type BuildRoleModels, type BuildRoleReasoning,
 } from "./build-provider";
+import {
+  readBuildRuntime, resolveEffectiveBudgetUsd, toBuildLiveSummary, upsertBuildRuntime,
+  type BuildLiveSummary,
+} from "./build-runtime";
 import type { BuildPhaseCostEntry } from "./cost-ledger";
 import type { FuzzRolloutSummary } from "./fuzz-runner";
 import type { StoredRoomAsset } from "./room-generator";
+
+export const DEFAULT_WORKSPACE_MINUTES = 45;
+export const MIN_WORKSPACE_MINUTES = 15;
+export const MAX_WORKSPACE_MINUTES = 180;
 
 export const builds = schema.competitionBuilds;
 export type BuildRow = typeof builds.$inferSelect;
@@ -38,22 +47,32 @@ export interface BuildRequest extends AuthorBrief {
   requestId: string;
   maxBuildAttempts: number;
   maxBuildCostUsd?: number;
+  maxWorkspaceMinutes?: number;
   baseVersionDigest?: string;
   referenceVersionDigest?: string;
   models?: BuildRoleModels;
-  resume?: { buildId: string; attempt: number; feedback?: string };
+  reasoning?: Partial<BuildRoleReasoning>;
+  resume?: { buildId: string; attempt: number; kind?: "submission" | "wip"; feedback?: string };
 }
 const modelCatalogIdSchema = { type: "string", minLength: 1, maxLength: 120 };
+const reasoningEffortSchema = { enum: [...BUILD_REASONING_EFFORTS] };
 const buildModelsSchema = objectSchema({
   planning: modelCatalogIdSchema,
   engine: modelCatalogIdSchema,
   rendering: modelCatalogIdSchema,
   validator: modelCatalogIdSchema,
 });
+const buildReasoningSchema = objectSchema({
+  planning: reasoningEffortSchema,
+  engine: reasoningEffortSchema,
+  rendering: reasoningEffortSchema,
+  validator: reasoningEffortSchema,
+}, ["planning", "engine", "rendering", "validator"]);
 export const buildControls = {
   requestId: { type: "string", minLength: 1, maxLength: 120 },
   maxBuildAttempts: { type: "integer", minimum: 1, maximum: 3 },
   maxBuildCostUsd: { type: "number", exclusiveMinimum: 0 },
+  maxWorkspaceMinutes: { type: "integer", minimum: MIN_WORKSPACE_MINUTES, maximum: MAX_WORKSPACE_MINUTES },
 };
 const requestSchema = objectSchema({
   ...buildControls,
@@ -61,7 +80,8 @@ const requestSchema = objectSchema({
   outcome: outcomeRequirementSchema, backgroundId: { enum: competitionBackgrounds.map(room => room.id) },
   baseVersionDigest: digestSchema, referenceVersionDigest: digestSchema,
   models: buildModelsSchema,
-}, ["maxBuildCostUsd", "baseVersionDigest", "referenceVersionDigest", "models"]);
+  reasoning: buildReasoningSchema,
+}, ["maxBuildCostUsd", "maxWorkspaceMinutes", "baseVersionDigest", "referenceVersionDigest", "models", "reasoning"]);
 
 export function revisionChanges(base: PortablePackage, design: CompetitionDesign, audit: CompetitionDesignAudit) {
   const previous = new Map(base.design.rules.map(rule => [rule.id, rule.text]));
@@ -80,10 +100,13 @@ export function revisionChanges(base: PortablePackage, design: CompetitionDesign
 
 export interface BuildCheckpoint {
   changes?: ReturnType<typeof revisionChanges>;
+  sessionTitle?: string;
   model: string;
   models?: BuildRoleModels;
+  reasoning?: BuildRoleReasoning;
   authoringPhase?: AuthoringPhase;
   calls: { design: number; audit: number; implement: number };
+  extraAttempts?: number;
   criticCalls?: { engine: number; visual: number; render: number };
   criticStatus?: { engine?: CriticGateStatus; visual?: CriticGateStatus };
   costBreakdown?: BuildPhaseCostEntry[];
@@ -97,6 +120,7 @@ export interface BuildCheckpoint {
   design?: StoredPayload<CompetitionDesign>;
   audit?: StoredPayload<CompetitionDesignAudit>;
   draft?: StoredPayload<SourceDraft>;
+  wipDraft?: StoredPayload<SourceDraft>;
   engineDraft?: StoredPayload<SourceDraft>;
   initialDraft?: StoredPayload<SourceDraft>;
   reference?: StoredPayload<SourceDraft>;
@@ -161,11 +185,12 @@ async function qualificationPlaytestCostEntry(db: Pick<DrizzleDB, "select">, ver
 
 async function summary(db: Pick<DrizzleDB, "select">, row: BuildRow) {
   const { input, progress } = await loadBuild(row);
-  const [design, audit, storedRooms, playtestCost] = await Promise.all([
+  const [design, audit, storedRooms, playtestCost, runtime] = await Promise.all([
     progress.design && readJson(progress.design),
     !active.some(stage => stage === row.stage) && progress.audit ? readJson(progress.audit) : undefined,
     progress.roomAssets ? readJson(progress.roomAssets) : undefined,
     qualificationPlaytestCostEntry(db, row.versionDigest),
+    readBuildRuntime(db, row.id),
   ]);
   const rules = new Map(design?.rules.map(rule => [rule.id, rule.text]));
   const checks = audit?.fixtures.map(fixture => ({
@@ -183,16 +208,28 @@ async function summary(db: Pick<DrizzleDB, "select">, row: BuildRow) {
     height: item.asset.height,
     provenance: item.asset.provenance,
   }));
+  const live: BuildLiveSummary | undefined = toBuildLiveSummary(runtime);
+  const effectiveMaxBuildCostUsd = resolveEffectiveBudgetUsd(input.maxBuildCostUsd, runtime);
+  const liveSpendUsd = live ? live.liveSpendUsd : 0;
+  const displayedEstimatedCostUsd = active.some(stage => stage === row.stage)
+    ? Math.max(progress.estimatedCostUsd, liveSpendUsd)
+    : progress.estimatedCostUsd;
+  const sessionTitle = runtime?.sessionTitle ?? progress.sessionTitle;
   return { id: row.id, stage: row.stage, createdAt: row.createdAt.toISOString(), versionDigest: row.versionDigest ?? undefined,
     brief: input.brief, seatCount: input.seatCount, outcome: input.outcome, backgroundId: input.backgroundId,
-    maxBuildAttempts: input.maxBuildAttempts, maxBuildCostUsd: input.maxBuildCostUsd, baseVersionDigest: input.baseVersionDigest,
+    maxBuildAttempts: input.maxBuildAttempts + (progress.extraAttempts ?? 0), maxBuildCostUsd: effectiveMaxBuildCostUsd,
+    maxWorkspaceMinutes: input.maxWorkspaceMinutes ?? DEFAULT_WORKSPACE_MINUTES,
+    baseVersionDigest: input.baseVersionDigest,
     referenceVersionDigest: input.referenceVersionDigest, resume: input.resume,
     models: progress.models ?? input.models,
+    reasoning: progress.reasoning ?? normalizeBuilderReasoning(input.reasoning),
     authoringPhase: progress.authoringPhase,
+    sessionTitle,
     title: design?.title, rules: design?.rules.map(rule => rule.text), checks, attempt: progress.calls.implement,
-    estimatedCostUsd: progress.estimatedCostUsd, unpricedAttempts: progress.unpricedAttempts + Number(!!(progress.pending || progress.codex?.pending) && !active.some(stage => stage === row.stage)),
+    estimatedCostUsd: displayedEstimatedCostUsd, unpricedAttempts: progress.unpricedAttempts + Number(!!(progress.pending || progress.codex?.pending) && !active.some(stage => stage === row.stage)),
     costBreakdown: costBreakdown.length > 0 ? costBreakdown : undefined,
     rooms: rooms && rooms.length > 0 ? rooms : undefined,
+    live,
     diagnostic: progress.diagnostic, changes: progress.changes };
 }
 
@@ -224,6 +261,8 @@ export async function listBuilds(db: DrizzleDB, ownerId: string) {
     model: defaults?.engine ?? authorModel,
     eligibleModels: eligible,
     defaultModels: defaults ?? undefined,
+    defaultReasoning: defaultBuilderReasoning(),
+    defaultWorkspaceMinutes: DEFAULT_WORKSPACE_MINUTES,
   };
 }
 
@@ -266,7 +305,10 @@ function validateSelectedModels(
   return selected;
 }
 
-type Recovery = Pick<BuildCheckpoint, "initialDraft" | "design" | "audit" | "changes" | "diagnostic" | "reference">;
+type Recovery = Pick<
+  BuildCheckpoint,
+  "initialDraft" | "design" | "audit" | "changes" | "diagnostic" | "reference" | "roomAssets" | "roomGenerationAttempted" | "sessionTitle"
+>;
 export async function admitBuild(db: DrizzleDB, ownerId: string, input: BuildRequest, recovery?: Recovery) {
   await assertCompetitionOperator(db, ownerId);
   if (input.maxBuildCostUsd !== undefined && !Number.isFinite(input.maxBuildCostUsd)) throw new PuzzlerError("Invalid build budget.", 400);
@@ -277,6 +319,7 @@ export async function admitBuild(db: DrizzleDB, ownerId: string, input: BuildReq
     const eligible = await eligibleBuilderModels(db);
     if (!eligible.length) throw new PuzzlerError("The authoring model is unavailable in this environment.", 503);
     const models = validateSelectedModels(input.models, eligible);
+    const reasoning = normalizeBuilderReasoning(input.reasoning);
     const sources = recovery ?? {
       reference: input.referenceVersionDigest ? await currentSource(db, input.referenceVersionDigest, "example") : undefined,
       initialDraft: input.baseVersionDigest ? await currentSource(db, input.baseVersionDigest, "fork") : undefined,
@@ -284,6 +327,7 @@ export async function admitBuild(db: DrizzleDB, ownerId: string, input: BuildReq
     const checkpoint = await storeJson<BuildCheckpoint>({ ...sources,
       model: models.engine,
       models,
+      reasoning,
       authoringPhase: "engine",
       calls: { design: 0, audit: 0, implement: 0 },
       criticCalls: { engine: 0, visual: 0, render: 0 },
@@ -294,11 +338,24 @@ export async function admitBuild(db: DrizzleDB, ownerId: string, input: BuildReq
       await assertCompetitionOperator(tx, ownerId);
       const [created] = await tx.insert(builds).values({ id: randomBytes(10).toString("hex"), ownerId, requestId: input.requestId,
         requestHash, stage: recovery ? "authoring" : "designing", input: reference, checkpoint }).onConflictDoNothing().returning();
-      if (created) await schedulePuzzlerJob(tx, "puzzler_build", created.id);
+      if (created) {
+        await upsertBuildRuntime(tx, created.id, {
+          ...(recovery?.sessionTitle ? { sessionTitle: recovery.sessionTitle } : {}),
+          activeModel: recovery ? models.engine : models.planning,
+          activeReasoning: recovery ? reasoning.engine : reasoning.planning,
+          liveStep: recovery ? "Preparing resumed workspace" : "Queued for build",
+          lastActivityAt: new Date(),
+        });
+        await schedulePuzzlerJob(tx, "puzzler_build", created.id);
+      }
       return created ?? (await tx.select().from(builds).where(identity))[0];
     });
   }
   if (!row || row.requestHash !== requestHash) throw new PuzzlerError("That build request was already used for another idea.");
+  return summary(db, row);
+}
+
+export async function summarizeBuildRow(db: Pick<DrizzleDB, "select">, row: BuildRow) {
   return summary(db, row);
 }
 

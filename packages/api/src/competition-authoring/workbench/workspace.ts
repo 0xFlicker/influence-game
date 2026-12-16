@@ -54,13 +54,19 @@ export class GuestError extends Error {
   }
 }
 
+/** Read package.json and editable source files without compiling or executing candidate code. */
+export async function readWorkspaceDraft(root: string) {
+  const { entries } = validateCandidateSourcePackage(JSON.parse(await readFile(join(root, "package.json"), "utf8")));
+  const sourceFiles = await readCandidateSources(join(root, "source"));
+  validateCompetitionCandidateSources({ sourceFiles, entries });
+  return { entries, sourceFiles };
+}
+
 // Diagnostics are local to this isolated workspace. In particular, no guest text
 // or exception is used to approve a package, record an event or prompt a player.
 export async function openWorkspace(root: string) {
   const brief: Brief = JSON.parse(await readFile(join(root, "brief.json"), "utf8"));
-  const { entries } = validateCandidateSourcePackage(JSON.parse(await readFile(join(root, "package.json"), "utf8")));
-  const sourceFiles = await readCandidateSources(join(root, "source"));
-  validateCompetitionCandidateSources({ sourceFiles, entries });
+  const { entries, sourceFiles } = await readWorkspaceDraft(root);
   const { bundles, contracts } = await compilePlugin(sourceFiles, entries);
   const { design, seatCount, outcome } = brief;
   const roster = competitionRoster(seatCount);

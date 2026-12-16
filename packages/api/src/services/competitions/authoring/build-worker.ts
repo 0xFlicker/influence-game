@@ -17,11 +17,13 @@ import { parsePortablePackage } from "../portable-package";
 import { competitionFixtureBindings, CompetitionFixtureFailure, runCompetitionFixtures } from "../qualification/fixture-runner";
 import { prepareRulesCheck, saveRulesCheck } from "../qualification/version-checks";
 import { auditTask, decodeReview, decodeDesign, designTask, packAuthorDraft } from "./author-contract";
+import { eligibleBuilderModels, inferBuildSessionTitle, pickSessionNamingModel } from "./build-provider";
+import { appendBuildActivity, readBuildRuntime, resolveEffectiveBudgetUsd, upsertBuildRuntime } from "./build-runtime";
 import { buildSession, type BuildSession, type CriticOutcome } from "./build-session";
 import { activeBuild, builds, checkpointBuild, claimable, lease, loadBuild, owned, revisionChanges, type BuildRow, type CriticGateStatus } from "./build-store";
 import { closeWorkspace } from "./codex-client";
 import { implementInSandbox, MAX_RENDER_ATTEMPTS } from "./codex-build";
-import { recordPhaseCost } from "./cost-ledger";
+import { recordPhaseCost, recordProviderAttemptCost } from "./cost-ledger";
 import {
   decodeEngineCriticReview, decodeVisualCriticReview, engineCriticTask, renderVisualCriticSnapshots,
   validatePresentationOnFuzzStates, verifyContractsUnchanged, verifyPresenterIsolation, visualCriticTask,
@@ -187,6 +189,16 @@ async function runGate1Engine(
     readJson(progress.draft),
     hydrateRoomAssets(progress),
   ]);
+  const buildId = session.current().id;
+  await appendBuildActivity(db, buildId, [{
+    id: `gate1:compile:${progress.calls.implement}:${Date.now()}`,
+    at: new Date().toISOString(),
+    stage: "compiling",
+    phase: "engine",
+    kind: "stage",
+    status: "in_progress",
+    title: "Gate 1: Typechecking and compiling engine draft",
+  }], { liveStep: "Gate 1: Typechecking draft" });
   const bytes = await packAuthorDraft(competitionRepositoryRoot, slug, input, design, audit, draft, roomAssets);
   const pkg = parsePortablePackage(bytes);
   // Gate 1a.0: Real TypeScript semantic check via ts.createProgram + getPreEmitDiagnostics against SDK types
@@ -199,6 +211,15 @@ async function runGate1Engine(
   try {
     signal.throwIfAborted();
     await session.save("checking", archive);
+    await appendBuildActivity(db, buildId, [{
+      id: `gate1:fixtures:${progress.calls.implement}:${Date.now()}`,
+      at: new Date().toISOString(),
+      stage: "checking",
+      phase: "engine",
+      kind: "stage",
+      status: "in_progress",
+      title: `Gate 1: Running ${pkg.fixtures.fixtures.length} independent fixture checks`,
+    }], { liveStep: "Gate 1: Running independent fixtures" });
     const commission = authoredCommission({ outcome: input.outcome, consequence: { kind: "record_result" } }, pkg.design);
 
     // Gate 1a.1: Collect-all independent fixture checks (reports all failing cases/steps at once)
@@ -217,6 +238,15 @@ async function runGate1Engine(
     });
 
     // Gate 1a.2: Deterministic adversarial fuzz rollout (termination, replay parity, privacy, actionSchemas)
+    await appendBuildActivity(db, buildId, [{
+      id: `gate1:fuzz:${progress.calls.implement}:${Date.now()}`,
+      at: new Date().toISOString(),
+      stage: "checking",
+      phase: "engine",
+      kind: "stage",
+      status: "in_progress",
+      title: "Gate 1: Running adversarial fuzz rollout (6 games)",
+    }], { liveStep: "Gate 1: Adversarial fuzz rollout" });
     const fuzz = await runAdversarialFuzzRollout(built.artifact, commission, {
       gameCount: 6,
       maxStepsPerGame: 80,
@@ -252,7 +282,7 @@ async function runGate1Engine(
       ].filter(Boolean).join("\n");
       progress.authoringPhase = "engine";
       progress.diagnostic = message.slice(0, 1600);
-      await session.save(progress.calls.implement < input.maxBuildAttempts ? "authoring" : "needs_revision");
+      await session.save(progress.calls.implement < input.maxBuildAttempts + (progress.extraAttempts ?? 0) ? "authoring" : "needs_revision");
       return false;
     }
 
@@ -262,6 +292,15 @@ async function runGate1Engine(
     progress.authoringPhase = "rendering";
     delete progress.diagnostic;
     await session.save("authoring");
+    await appendBuildActivity(db, buildId, [{
+      id: `gate1:passed:${Date.now()}`,
+      at: new Date().toISOString(),
+      stage: "authoring",
+      phase: "rendering",
+      kind: "stage",
+      status: "completed",
+      title: "Gate 1 passed · transitioning to presentation polish",
+    }], { liveStep: "Transitioning to presentation polish" });
     return true;
   } finally {
     await built.dispose();
@@ -295,6 +334,16 @@ async function runGate2Rendering(
   ]);
 
   // Gate 2a.1: Enforce strict file isolation so rules.ts / context.ts cannot regress
+  const buildId = session.current().id;
+  await appendBuildActivity(db, buildId, [{
+    id: `gate2:check:${progress.criticCalls?.render ?? 0}:${Date.now()}`,
+    at: new Date().toISOString(),
+    stage: "checking",
+    phase: "rendering",
+    kind: "stage",
+    status: "in_progress",
+    title: "Gate 2: Checking presenter isolation and scene contracts",
+  }], { liveStep: "Gate 2: Validating presentation scenes" });
   let presenterFile: { path: string; content: string };
   try {
     presenterFile = verifyPresenterIsolation(engineDraft, candidateDraft);
@@ -411,6 +460,19 @@ async function runGate2Rendering(
         await checkpointBuild(tx, session.current(), "review_ready", progress, ref, builtCandidate.artifact.packageDigest);
       },
     );
+    await appendBuildActivity(db, buildId, [{
+      id: `gate2:ready:${Date.now()}`,
+      at: new Date().toISOString(),
+      stage: "review_ready",
+      phase: "rendering",
+      kind: "stage",
+      status: "completed",
+      title: "Build ready for operator review",
+    }], {
+      workspaceStatus: "closed",
+      liveStep: "Ready for review",
+      liveSpendMicrousd: Math.round(progress.estimatedCostUsd * 1_000_000),
+    });
     return true;
   } finally {
     await Promise.all([builtEngine.dispose(), builtCandidate.dispose()]);
@@ -441,6 +503,47 @@ async function work(db: DrizzleDB, claimed: BuildRow, signal: AbortSignal) {
     await session.recover();
     const base = input.baseVersionDigest ? await installedPortablePackage(db, input.baseVersionDigest) : undefined;
     let reviewFindings = progress.rejectedAudit && (await readJson(progress.rejectedAudit)).findings;
+    const ensureSessionTitle = async () => {
+      if (progress.sessionTitle) return;
+      const existingRuntime = await readBuildRuntime(db, claimed.id);
+      if (existingRuntime?.sessionTitle) {
+        progress.sessionTitle = existingRuntime.sessionTitle;
+        return;
+      }
+      const effectiveBudget = resolveEffectiveBudgetUsd(input.maxBuildCostUsd, existingRuntime);
+      if (effectiveBudget !== undefined && progress.estimatedCostUsd >= effectiveBudget) return;
+      const eligible = await eligibleBuilderModels(db);
+      const namingModel = pickSessionNamingModel(eligible, progress.models?.planning ?? progress.model);
+      if (!namingModel) return;
+      await assertCompetitionOperator(db, claimed.ownerId);
+      const named = await inferBuildSessionTitle({
+        id: claimed.id,
+        epoch: claimed.ownerEpoch!,
+        brief: input.brief,
+        seatCount: input.seatCount,
+        baseTitle: base?.design.title,
+        model: namingModel,
+        signal,
+      });
+      if (!named) return;
+      progress.sessionTitle = named.title;
+      progress.estimatedCostUsd += named.costUsd ?? 0;
+      progress.costBreakdown = progress.costBreakdown ?? [];
+      recordProviderAttemptCost(progress.costBreakdown, "naming", namingModel, named.record, named.costUsd);
+      await appendBuildActivity(db, claimed.id, [{
+        id: `stage:naming:done`,
+        at: new Date().toISOString(),
+        stage: session.current().stage,
+        phase: "naming",
+        kind: "stage",
+        status: "completed",
+        title: `Named session: ${named.title}`,
+      }], {
+        liveStep: `Session named: ${named.title}`,
+        liveSpendMicrousd: Math.round(progress.estimatedCostUsd * 1_000_000),
+      });
+      await upsertBuildRuntime(db, claimed.id, { sessionTitle: named.title });
+    };
     for (;;) {
       signal.throwIfAborted();
       const { stage } = session.current();
@@ -453,6 +556,7 @@ async function work(db: DrizzleDB, claimed: BuildRow, signal: AbortSignal) {
           if (design.issues.length) return "Unresolved design issues: " + design.issues.join("; ");
         });
       } else if (stage === "specifying_tests" && progress.design) {
+        await ensureSessionTitle();
         const design = await readJson(progress.design);
         const task = auditTask(input, design, diagnostic, base, reviewFindings);
         await session.generate(task, value => decodeReview(value, design), (ref, audit) => {
@@ -465,11 +569,22 @@ async function work(db: DrizzleDB, claimed: BuildRow, signal: AbortSignal) {
           progress.audit = ref;
         });
       } else if (stage === "authoring" && progress.design && progress.audit) {
+        await ensureSessionTitle();
         const [design, audit] = await Promise.all([readJson(progress.design), readJson(progress.audit)]);
         if (base && !progress.changes) progress.changes = revisionChanges(base, design, audit);
         // Milestone 3: Generate build-time style-anchored custom rooms once before opening the authoring workspace.
         if (!progress.roomGenerationAttempted && !progress.codex) {
-          const remaining = input.maxBuildCostUsd === undefined ? undefined : Math.max(0, input.maxBuildCostUsd - progress.estimatedCostUsd);
+          const effectiveBudget = resolveEffectiveBudgetUsd(input.maxBuildCostUsd, await readBuildRuntime(db, claimed.id));
+          const remaining = effectiveBudget === undefined ? undefined : Math.max(0, effectiveBudget - progress.estimatedCostUsd);
+          await appendBuildActivity(db, claimed.id, [{
+            id: `stage:rooms:start`,
+            at: new Date().toISOString(),
+            stage: "authoring",
+            phase: "room_backgrounds",
+            kind: "stage",
+            status: "in_progress",
+            title: "Generating custom House room backgrounds",
+          }], { liveStep: "Generating custom room backgrounds" });
           const roomOutcome = await generateBuildRoomBackgrounds(db, {
             buildId: claimed.id,
             ownerId: claimed.ownerId,
@@ -493,9 +608,24 @@ async function work(db: DrizzleDB, claimed: BuildRow, signal: AbortSignal) {
               calls: roomOutcome.calls,
               estimatedCostUsd: roomOutcome.estimatedCostUsd,
               reportedSpendUsd: roomOutcome.estimatedCostUsd,
+              effectiveCostUsd: roomOutcome.estimatedCostUsd,
               unpricedCalls: roomOutcome.unpricedCalls,
             });
           }
+          await appendBuildActivity(db, claimed.id, [{
+            id: `stage:rooms:done`,
+            at: new Date().toISOString(),
+            stage: "authoring",
+            phase: "room_backgrounds",
+            kind: "stage",
+            status: "completed",
+            title: roomOutcome.rooms.length > 0
+              ? `Generated ${roomOutcome.rooms.length} custom room ${roomOutcome.rooms.length === 1 ? "background" : "backgrounds"}`
+              : "Using standard House room background",
+          }], {
+            liveStep: "Room backgrounds ready",
+            liveSpendMicrousd: Math.round(progress.estimatedCostUsd * 1_000_000),
+          });
           await session.save("authoring");
         }
         const resumeLater = await implementInSandbox(db, session, state, design, audit, base, signal);
@@ -528,13 +658,23 @@ async function work(db: DrizzleDB, claimed: BuildRow, signal: AbortSignal) {
             if (error.cause instanceof Error && !message.includes(error.cause.message)) message += ". " + error.cause.message;
           }
           progress.diagnostic = message.slice(0, 1600);
+          await appendBuildActivity(db, claimed.id, [{
+            id: `gate:error:${Date.now()}`,
+            at: new Date().toISOString(),
+            stage: session.current().stage,
+            phase,
+            kind: "diagnostic",
+            status: "failed",
+            title: `${phase === "rendering" || phase === "visual_critic" ? "Gate 2" : "Gate 1"} failed · routing back to Codex`,
+            text: progress.diagnostic,
+          }], { liveStep: "Gate failed · preparing repair" });
           if (phase === "rendering" || phase === "visual_critic") {
             progress.authoringPhase = "rendering";
             const renderAttempts = progress.criticCalls?.render ?? 0;
-            await session.save(renderAttempts < MAX_RENDER_ATTEMPTS ? "authoring" : "needs_revision");
+            await session.save(renderAttempts < MAX_RENDER_ATTEMPTS + (progress.extraAttempts ?? 0) ? "authoring" : "needs_revision");
           } else {
             progress.authoringPhase = "engine";
-            await session.save(progress.calls.implement < input.maxBuildAttempts ? "authoring" : "needs_revision");
+            await session.save(progress.calls.implement < input.maxBuildAttempts + (progress.extraAttempts ?? 0) ? "authoring" : "needs_revision");
           }
         }
       } else {
@@ -549,10 +689,23 @@ async function work(db: DrizzleDB, claimed: BuildRow, signal: AbortSignal) {
     // Keep diagnostics with operator-restricted evidence. Never log a provider request or source.
     const evidence = await storeJson(sanitizedPuzzlerDiagnostic(error));
     progress.diagnostic = "The build could not complete this step. Check the worker diagnostics before trying again.";
+    await appendBuildActivity(db, claimed.id, [{
+      id: `worker:error:${Date.now()}`,
+      at: new Date().toISOString(),
+      stage: "failed",
+      kind: "diagnostic",
+      status: "failed",
+      title: "Build step failed",
+      text: progress.diagnostic,
+    }], { liveStep: "Build failed" });
     await session.save("failed", evidence);
   } finally {
-    if (progress.codex && !session.current().ownerEpoch) {
+    // Only delete the hosted Codex container on terminal success or explicit cancellation.
+    // On timeout, pause, or needs_revision, keep the container warm for inspection and continuation!
+    const finalStage = session.current().stage;
+    if (progress.codex && !session.current().ownerEpoch && (finalStage === "review_ready" || finalStage === "cancelled")) {
       await closeWorkspace(progress.codex.id);
+      await upsertBuildRuntime(db, claimed.id, { workspaceStatus: "closed" }).catch(() => {});
     }
   }
 }

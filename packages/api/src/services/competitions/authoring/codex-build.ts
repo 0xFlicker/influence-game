@@ -1,24 +1,30 @@
 import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
 import OpenAI from "openai-agents-sdk";
 import { estimateRouteCost, modelRateCard } from "@influence/engine/model-route-metadata";
 import type { DrizzleDB } from "../../../db";
 import { readJson, readPayload, storeJson, type StoredPayload } from "../../payload-storage";
 import { competitionRepositoryRoot } from "../portable-jobs";
 import type { PortablePackage } from "../portable-package";
-import { authorModel, isBuilderModelAvailable } from "./build-provider";
-import type { BuildSession } from "./build-session";
-import type { BuildCheckpoint, loadBuild } from "./build-store";
+import { authorModel, isBuilderModelAvailable, type BuildReasoningEffort } from "./build-provider";
 import {
-  closeWorkspace, codexSessions, implementationRequest, openWorkspace, renderingRequest, runImplementation, updateWorkspaceModel,
+  appendBuildActivity, readBuildActivityDoc, readBuildPendingControls, readBuildRuntime, recordBuildTrace,
+  resolveEffectiveBudgetUsd, saveBuildWipSnapshot, upsertBuildRuntime, writeBuildPendingControls,
+} from "./build-runtime";
+import type { BuildSession } from "./build-session";
+import { builds, DEFAULT_WORKSPACE_MINUTES, type BuildCheckpoint, type loadBuild } from "./build-store";
+import {
+  captureSessionTraces, closeWorkspace, codexSessions, HOSTED_WORKSPACE_IDLE_MINUTES, implementationRequest,
+  openWorkspace, readLatestWipSnapshot, renderingRequest, runImplementation, salvageWipSnapshot,
+  updateWorkspaceModel, warmContinueRequest,
 } from "./codex-client";
 import { workspaceFiles, type WorkspaceRoomInfo } from "./codex-workspace";
 import { recordPhaseCost, type BuildCostPhase, type BuildPhaseCostEntry } from "./cost-ledger";
 import type { CompetitionDesign, CompetitionDesignAudit } from "./types";
 
 export const MAX_RENDER_ATTEMPTS = 3; // 1 initial rendering pass + up to 2 visual polish passes
-const sessionMs = 30 * 60_000;
 const reconciliationMs = 60_000;
-const timeoutMessage = "Codex reached the 30-minute workspace limit. Review the brief before retrying.";
+const timeoutMessage = "Codex reached the workspace time limit. Extend time or continue in the warm workspace.";
 
 type Receipt = Awaited<ReturnType<typeof runImplementation>>["receipt"];
 
@@ -44,15 +50,20 @@ export function codexCharge(
   const nextReportedSpendUsd = reportedUsd !== null ? Math.max(priorReported, reportedUsd) : prior.reportedSpendUsd;
   const tokenEstimate = prior.tokenEstimate + (estimate ?? 0);
   const accounted = Math.max(prior.accounted, tokenEstimate, reportedUsd ?? 0);
+  const delta = accounted - prior.accounted;
+  // A turn is only unpriced when NEITHER token usage estimation NOR provider-reported spend is available.
+  const hasReportedSpend = reportedUsd !== null && (reportedDelta !== null && (reportedDelta > 0 || reportedUsd > 0 || usage == null));
+  const unpriced = estimate == null && !hasReportedSpend;
   return {
     accounted,
     tokenEstimate,
-    delta: accounted - prior.accounted,
+    delta,
     turnEstimate: estimate ?? 0,
     reportedUsd,
     reportedDelta,
+    effectiveCostUsd: delta,
     nextReportedSpendUsd,
-    unpriced: estimate == null,
+    unpriced,
     promptTokens: usage?.input_tokens ?? 0,
     cachedTokens: usage?.input_tokens_details.cached_tokens ?? 0,
     completionTokens: usage?.output_tokens ?? 0,
@@ -81,31 +92,65 @@ async function workspaceExtras(state: Awaited<ReturnType<typeof loadBuild>>) {
   };
 }
 
-export function implementInSandbox(db: DrizzleDB, session: BuildSession, state: Awaited<ReturnType<typeof loadBuild>>,
-  design: CompetitionDesign, audit: CompetitionDesignAudit, base: PortablePackage | undefined, signal: AbortSignal) {
+export async function implementInSandbox(
+  db: DrizzleDB,
+  session: BuildSession,
+  state: Awaited<ReturnType<typeof loadBuild>>,
+  design: CompetitionDesign,
+  audit: CompetitionDesignAudit,
+  base: PortablePackage | undefined,
+  signal: AbortSignal,
+) {
   const { input, progress } = state;
+  const buildId = session.current().id;
+  const [runtime, pendingControls] = await Promise.all([
+    readBuildRuntime(db, buildId),
+    readBuildPendingControls(db, buildId),
+  ]);
   const isRendering = progress.authoringPhase === "rendering";
-  const targetModel = isRendering
+  const defaultPhaseModel = isRendering
     ? (progress.models?.rendering ?? progress.model)
     : (progress.models?.engine ?? progress.model);
+  const defaultPhaseReasoning: BuildReasoningEffort = isRendering
+    ? (progress.reasoning?.rendering ?? "medium")
+    : (progress.reasoning?.engine ?? "medium");
+  const targetModel = pendingControls?.nextModel ?? defaultPhaseModel;
+  const targetReasoning = pendingControls?.nextReasoning ?? defaultPhaseReasoning;
   const costPhase: BuildCostPhase = isRendering ? "rendering" : "engine";
+  const effectiveBudget = resolveEffectiveBudgetUsd(input.maxBuildCostUsd, runtime);
+  const isWarmContinuation = Boolean(
+    progress.codex?.lastTurn
+    && (pendingControls?.steeringNote || runtime?.workspaceStatus === "warm_paused" || runtime?.workspaceStatus === "warm_timeout"),
+  );
   return runCodexSubmission(db, session, {
     ...state,
     task: "game",
+    trackBuildRuntime: true,
     model: targetModel,
+    reasoningEffort: targetReasoning,
+    maxWorkspaceMinutes: input.maxWorkspaceMinutes ?? DEFAULT_WORKSPACE_MINUTES,
     costPhase,
     costLedger: progress.costBreakdown,
     input: {
-      maxBuildCostUsd: input.maxBuildCostUsd,
-      maxBuildAttempts: isRendering ? MAX_RENDER_ATTEMPTS : input.maxBuildAttempts,
+      maxBuildCostUsd: effectiveBudget,
+      maxBuildAttempts: isRendering
+        ? MAX_RENDER_ATTEMPTS + (progress.extraAttempts ?? 0)
+        : input.maxBuildAttempts + (progress.extraAttempts ?? 0),
     },
     useRenderCounter: isRendering,
     files: async () => {
       const extras = await workspaceExtras(state);
-      return workspaceFiles(competitionRepositoryRoot, input, design, audit,
-        progress.initialDraft ? await readJson(progress.initialDraft) : base, extras);
+      const seedDraft = progress.wipDraft
+        ? await readJson(progress.wipDraft)
+        : progress.initialDraft
+          ? await readJson(progress.initialDraft)
+          : base;
+      return workspaceFiles(competitionRepositoryRoot, input, design, audit, seedDraft, extras);
     },
     request: async () => {
+      if (isWarmContinuation) {
+        return warmContinueRequest(isRendering ? "rendering" : "engine", pendingControls?.steeringNote, progress.diagnostic);
+      }
       if (isRendering) {
         const engineDraft = progress.engineDraft ? await readJson(progress.engineDraft) : progress.draft ? await readJson(progress.draft) : undefined;
         const storedRooms = progress.roomAssets ? await readJson(progress.roomAssets) : undefined;
@@ -117,10 +162,13 @@ export function implementInSandbox(db: DrizzleDB, session: BuildSession, state: 
           + JSON.stringify({ operator: input.resume.feedback, diagnostic: progress.diagnostic })
         : implementationRequest(!!base, progress.diagnostic);
     },
+    onTurnDispatched: pendingControls ? async () => {
+      await writeBuildPendingControls(db, buildId, null);
+    } : undefined,
   }, signal);
 }
 
-export type CodexProgress = Pick<BuildCheckpoint, "codex" | "model" | "estimatedCostUsd" | "unpricedAttempts" | "draft" | "diagnostic">
+export type CodexProgress = Pick<BuildCheckpoint, "codex" | "model" | "estimatedCostUsd" | "unpricedAttempts" | "draft" | "wipDraft" | "diagnostic">
   & { calls: { implement: number }; criticCalls?: { engine: number; visual: number; render: number } };
 export interface CodexSession {
   current(): { id: string; stage: string; ownerEpoch: string | null };
@@ -132,17 +180,25 @@ export interface CodexSession {
  * Return true only when the next owner should reconnect after a transient transport failure. */
 export async function runCodexSubmission(db: DrizzleDB, session: CodexSession, state: {
   task: "game" | "presentation";
+  trackBuildRuntime?: boolean;
   input: { maxBuildCostUsd?: number; maxBuildAttempts: number };
   progress: CodexProgress;
   model?: string;
+  reasoningEffort?: BuildReasoningEffort;
+  maxWorkspaceMinutes?: number;
   costPhase?: BuildCostPhase;
   costLedger?: BuildPhaseCostEntry[];
   useRenderCounter?: boolean;
   files: () => ReturnType<typeof workspaceFiles>;
   request: () => string | Promise<string>;
+  onTurnDispatched?: () => Promise<void>;
 }, signal: AbortSignal) {
   const { input, progress } = state;
+  const buildId = session.current().id;
+  const trackRuntime = Boolean(state.trackBuildRuntime);
   const targetModel = state.model ?? progress.model;
+  const targetReasoning: BuildReasoningEffort = state.reasoningEffort ?? "medium";
+  const workspaceMs = (state.maxWorkspaceMinutes ?? DEFAULT_WORKSPACE_MINUTES) * 60_000;
   const remaining = input.maxBuildCostUsd === undefined ? undefined : input.maxBuildCostUsd - progress.estimatedCostUsd;
   const cancelling = session.current().stage === "interrupted";
   const currentAttempts = state.useRenderCounter
@@ -153,15 +209,70 @@ export async function runCodexSubmission(db: DrizzleDB, session: CodexSession, s
     if (currentAttempts >= input.maxBuildAttempts) {
       return session.stop(progress.diagnostic ?? "No submissions left.", "needs_revision");
     }
-    if (progress.codex?.budgetReached || (remaining !== undefined && remaining <= 0)) return session.stop("Build budget reached before Codex submission.", "needs_revision");
+    if (progress.codex?.budgetReached || (remaining !== undefined && remaining <= 0)) {
+      return session.stop("Build budget reached before Codex submission.", "needs_revision");
+    }
   }
   if (!cancelling && !await isBuilderModelAvailable(db, targetModel)) return session.stop("The authoring model is unavailable.");
   const client = codexSessions();
+
+  // If a warm workspace exists, verify it hasn't expired before dispatching a new turn.
+  if (progress.codex && !progress.codex.pending && !cancelling && trackRuntime) {
+    try {
+      await client.retrieve(progress.codex.id, { signal });
+    } catch (error) {
+      if (error instanceof OpenAI.NotFoundError) {
+        const expiredId = progress.codex.id;
+        delete progress.codex;
+        await appendBuildActivity(db, buildId, [{
+          id: `workspace:expired:${Date.now()}`,
+          at: new Date().toISOString(),
+          stage: "authoring",
+          phase: state.costPhase,
+          kind: "control",
+          status: "info",
+          title: "Previous workspace expired; reseeding fresh workspace",
+          text: `Hosted session ${expiredId} expired. Opening a fresh container from the latest saved files.`,
+        }], {
+          workspaceStatus: "expired",
+          liveStep: "Reseeding fresh workspace",
+        });
+      } else {
+        throw error;
+      }
+    }
+  }
+
   if (!progress.codex) {
+    if (trackRuntime) {
+      await appendBuildActivity(db, buildId, [{
+        id: `workspace:open:${Date.now()}`,
+        at: new Date().toISOString(),
+        stage: "authoring",
+        phase: state.costPhase,
+        kind: "stage",
+        status: "in_progress",
+        title: `Starting Codex sandbox (${Math.round(workspaceMs / 60_000)}m window)`,
+        text: `Model ${targetModel} · reasoning ${targetReasoning}`,
+      }], {
+        liveStep: "Starting Codex sandbox",
+        activeModel: targetModel,
+        activeReasoning: targetReasoning,
+        liveSpendMicrousd: Math.round(progress.estimatedCostUsd * 1_000_000),
+      });
+    }
     const files = await state.files();
     signal.throwIfAborted();
-    const id = await openWorkspace(client, session.current().id, files, remaining, signal, state.task, targetModel);
-    progress.codex = { id, deadline: Date.now() + sessionMs, accounted: 0, tokenEstimate: 0, activeModel: targetModel };
+    const id = await openWorkspace(client, buildId, files, remaining, signal, state.task, targetModel, targetReasoning);
+    const deadlineMs = Date.now() + workspaceMs;
+    progress.codex = {
+      id,
+      deadline: deadlineMs,
+      accounted: 0,
+      tokenEstimate: 0,
+      activeModel: targetModel,
+      activeReasoning: targetReasoning,
+    };
     try {
       await session.save("authoring", undefined, true);
     } catch (error) {
@@ -173,14 +284,37 @@ export async function runCodexSubmission(db: DrizzleDB, session: CodexSession, s
       await closeWorkspace(id);
       return;
     }
+    if (trackRuntime) {
+      await upsertBuildRuntime(db, buildId, {
+        workspaceId: id,
+        workspaceStatus: "active",
+        workspaceDeadlineAt: new Date(deadlineMs),
+        workspaceExpiresAt: new Date(Date.now() + HOSTED_WORKSPACE_IDLE_MINUTES * 60_000),
+        pauseRequestedAt: null,
+        activeModel: targetModel,
+        activeReasoning: targetReasoning,
+        liveStep: state.costPhase === "rendering" ? "Presentation polish in Codex" : "Engine implementation in Codex",
+        lastActivityAt: new Date(),
+      });
+    }
   }
+
   const workspace = progress.codex;
-  if (!workspace.pending && workspace.deadline <= Date.now()) return session.stop(timeoutMessage, "needs_revision");
+  if (trackRuntime) {
+    const runtime = await readBuildRuntime(db, buildId);
+    if (runtime?.workspaceDeadlineAt && runtime.workspaceDeadlineAt.getTime() > workspace.deadline) {
+      workspace.deadline = runtime.workspaceDeadlineAt.getTime();
+    }
+  }
+  if (!workspace.pending && workspace.deadline <= Date.now()) {
+    return session.stop(timeoutMessage, "needs_revision");
+  }
   if (!workspace.pending) {
-    // Host-orchestrated Option B: switch the session's active model on the same warm /workspace container.
-    if (!cancelling && workspace.activeModel !== targetModel) {
-      await updateWorkspaceModel(client, workspace.id, targetModel, signal);
+    // Host-orchestrated Option B: switch model, reasoning effort, or budget on the same warm /workspace container.
+    if (!cancelling && (workspace.activeModel !== targetModel || workspace.activeReasoning !== targetReasoning)) {
+      await updateWorkspaceModel(client, workspace.id, targetModel, signal, targetReasoning, remaining);
       workspace.activeModel = targetModel;
+      workspace.activeReasoning = targetReasoning;
     }
     workspace.pending = randomUUID();
     if (state.useRenderCounter) {
@@ -200,23 +334,104 @@ export async function runCodexSubmission(db: DrizzleDB, session: CodexSession, s
       throw error;
     }
     if (!session.current().ownerEpoch) return;
+    if (state.onTurnDispatched) {
+      await state.onTurnDispatched();
+    }
+    if (trackRuntime) {
+      await appendBuildActivity(db, buildId, [{
+        id: `turn:start:${workspace.pending}`,
+        at: new Date().toISOString(),
+        stage: "authoring",
+        phase: state.costPhase,
+        kind: "stage",
+        status: "in_progress",
+        title: state.costPhase === "rendering"
+          ? `Dispatched rendering turn (pass ${progress.criticCalls?.render ?? 1})`
+          : `Dispatched engine turn (attempt ${progress.calls.implement})`,
+        text: `Model ${targetModel} · reasoning ${targetReasoning}`,
+      }], {
+        workspaceId: workspace.id,
+        workspaceStatus: "active",
+        workspaceDeadlineAt: new Date(workspace.deadline),
+        workspaceExpiresAt: new Date(Date.now() + HOSTED_WORKSPACE_IDLE_MINUTES * 60_000),
+        activeModel: targetModel,
+        activeReasoning: targetReasoning,
+        liveStep: state.costPhase === "rendering" ? "Codex polishing presentation" : "Codex implementing game",
+      });
+    }
   }
 
-  const timeout = AbortSignal.timeout(Math.max(0, workspace.deadline - Date.now()) + reconciliationMs);
+  const baseCostBeforeWorkspace = Math.max(0, progress.estimatedCostUsd - workspace.accounted);
+  const initialActivityDoc = trackRuntime ? await readBuildActivityDoc(db, buildId) : undefined;
+  let lastProgressFlushAt = 0;
+
+  // For presentation feedback (non-build-runtime), preserve the bounded AbortSignal.timeout.
+  // For full builds (trackRuntime = true), live DB-backed deadlines allow live "+15m/+30m" extension without aborting!
+  const timeout = trackRuntime ? undefined : AbortSignal.timeout(Math.max(0, workspace.deadline - Date.now()) + reconciliationMs);
+  const runSignal = timeout ? AbortSignal.any([signal, timeout]) : signal;
   let submission: Awaited<ReturnType<typeof runImplementation>>;
   try {
     const promptText = await state.request();
-    submission = await runImplementation(client, workspace, promptText,
-      AbortSignal.any([signal, timeout]), cancelling);
+    submission = await runImplementation(
+      client,
+      workspace,
+      promptText,
+      runSignal,
+      cancelling,
+      trackRuntime
+        ? {
+            stage: "authoring",
+            phase: state.costPhase,
+            initialItemCursor: initialActivityDoc?.lastCodexItemId,
+            checkControls: async () => {
+              const [runtime, [buildRow]] = await Promise.all([
+                readBuildRuntime(db, buildId),
+                db.select({ stage: builds.stage }).from(builds).where(eq(builds.id, buildId)),
+              ]);
+              const deadlineMs = runtime?.workspaceDeadlineAt
+                ? runtime.workspaceDeadlineAt.getTime()
+                : workspace.deadline;
+              return {
+                deadlineMs,
+                pauseRequested: Boolean(runtime?.pauseRequestedAt),
+                cancelling: buildRow?.stage === "interrupted" || buildRow?.stage === "cancelled",
+              };
+            },
+            onProgress: async update => {
+              const now = Date.now();
+              const hasNewEntries = update.entries.length > 0;
+              if (!hasNewEntries && now - lastProgressFlushAt < 10_000) return;
+              lastProgressFlushAt = now;
+              const liveReportedUsd = update.spendConsumedCents != null ? update.spendConsumedCents / 100 : 0;
+              const liveTotalUsd = Math.max(progress.estimatedCostUsd, baseCostBeforeWorkspace + Math.max(workspace.accounted, liveReportedUsd));
+              const lastCmd = [...update.entries].reverse().find(item => item.kind === "command");
+              const liveStep = lastCmd
+                ? (lastCmd.status === "in_progress" ? `Running: ${lastCmd.title}` : `Ran: ${lastCmd.title}`)
+                : undefined;
+              await appendBuildActivity(db, buildId, update.entries, {
+                ...(liveStep ? { liveStep } : {}),
+                ...(lastCmd?.command ? { liveLastCommand: lastCmd.command } : {}),
+                ...(update.lastCodexItemId ? { lastCodexItemId: update.lastCodexItemId } : {}),
+                liveSpendMicrousd: Math.round(liveTotalUsd * 1_000_000),
+                ...(update.usage ? { liveTokens: update.usage } : {}),
+                workspaceExpiresAt: new Date(now + HOSTED_WORKSPACE_IDLE_MINUTES * 60_000),
+              });
+            },
+          }
+        : undefined,
+    );
   } catch (error) {
     signal.throwIfAborted();
     if (error instanceof OpenAI.NotFoundError) {
       progress.diagnostic = "The Codex workspace expired before the result could be saved.";
+      if (trackRuntime) {
+        await upsertBuildRuntime(db, buildId, { workspaceStatus: "expired", liveStep: "Workspace expired" });
+      }
       return session.save(cancelling ? "cancelled" : "needs_revision");
     }
     // The original idempotency key and turn cursor are still durable. A
     // replacement owner reattaches without consuming another submission.
-    if (timeout.aborted || error instanceof OpenAI.APIConnectionError || (error instanceof OpenAI.APIError &&
+    if (timeout?.aborted || error instanceof OpenAI.APIConnectionError || (error instanceof OpenAI.APIError &&
       (error.status === 429 || error.status === 408 || (error.status ?? 0) >= 500))) {
       if (Date.now() < workspace.deadline + reconciliationMs) return true;
       // Do not renew the reconciliation window indefinitely on each delivery.
@@ -227,6 +442,8 @@ export async function runCodexSubmission(db: DrizzleDB, session: CodexSession, s
     throw error;
   }
   const { receipt, stop } = submission;
+  const paused = "paused" in submission && Boolean(submission.paused);
+  const timedOut = "timedOut" in submission && Boolean(submission.timedOut);
   const draft = "draft" in submission ? submission.draft : undefined;
   const diagnostic = "diagnostic" in submission ? submission.diagnostic : undefined;
   const evidence = await storeJson(receipt);
@@ -248,21 +465,137 @@ export async function runCodexSubmission(db: DrizzleDB, session: CodexSession, s
       reasoningTokens: charge.reasoningTokens,
       estimatedCostUsd: charge.turnEstimate,
       reportedSpendUsd: charge.reportedDelta,
+      effectiveCostUsd: charge.effectiveCostUsd,
       unpricedCalls: charge.unpriced ? 1 : 0,
     });
   }
   delete workspace.pending;
   if (receipt.turn) workspace.lastTurn = receipt.turn.id;
+
+  // Harvest WIP snapshot on pause/timeout (or check for an existing milestone snapshot when no draft was submitted)
+  let salvagedWip = false;
+  if (trackRuntime && !cancelling && !draft) {
+    if (paused || timedOut) {
+      await appendBuildActivity(db, buildId, [{
+        id: `salvage:start:${Date.now()}`,
+        at: new Date().toISOString(),
+        stage: "authoring",
+        phase: state.costPhase,
+        kind: "snapshot",
+        status: "in_progress",
+        title: "Saving work-in-progress snapshot before parking workspace",
+      }], {
+        liveStep: "Saving WIP snapshot",
+      });
+      const salvage = await salvageWipSnapshot(client, workspace.id, workspace.lastTurn, `salvage-${buildId}-${Date.now()}`, signal);
+      if (salvage.turnId) workspace.lastTurn = salvage.turnId;
+      if (salvage.spendConsumedCents != null) {
+        const salvageReportedUsd = salvage.spendConsumedCents / 100;
+        const extraDelta = Math.max(0, salvageReportedUsd - workspace.accounted);
+        if (extraDelta > 0) {
+          workspace.accounted += extraDelta;
+          workspace.reportedSpendUsd = Math.max(workspace.reportedSpendUsd ?? 0, salvageReportedUsd);
+          progress.estimatedCostUsd += extraDelta;
+          if (state.costLedger) {
+            recordPhaseCost(state.costLedger, {
+              phase: state.costPhase ?? "engine",
+              model: targetModel,
+              calls: 0,
+              reportedSpendUsd: extraDelta,
+              effectiveCostUsd: extraDelta,
+            });
+          }
+        }
+      }
+      if (salvage.draft) {
+        const storedWip = await saveBuildWipSnapshot(db, buildId, salvage.draft);
+        progress.wipDraft = storedWip;
+        salvagedWip = true;
+      }
+      await appendBuildActivity(db, buildId, [{
+        id: `salvage:done:${Date.now()}`,
+        at: new Date().toISOString(),
+        stage: "needs_revision",
+        phase: state.costPhase,
+        kind: "snapshot",
+        status: salvagedWip ? "completed" : "incomplete",
+        title: salvagedWip
+          ? "Saved recoverable WIP snapshot (workspace kept warm)"
+          : "No WIP snapshot published; workspace kept warm for continuation",
+      }], {
+        workspaceStatus: paused ? "warm_paused" : "warm_timeout",
+        workspaceExpiresAt: new Date(Date.now() + HOSTED_WORKSPACE_IDLE_MINUTES * 60_000),
+        liveStep: paused ? "Paused · workspace warm" : "Timed out · workspace warm",
+        liveSpendMicrousd: Math.round(progress.estimatedCostUsd * 1_000_000),
+      });
+      await upsertBuildRuntime(db, buildId, { pauseRequestedAt: null });
+    } else {
+      const existingWip = await readLatestWipSnapshot(client, workspace.id, signal);
+      if (existingWip) {
+        progress.wipDraft = await saveBuildWipSnapshot(db, buildId, existingWip);
+        salvagedWip = true;
+      }
+    }
+  }
+
+  // Capture OTLP trace + turn receipt into private object storage for operator debugging
+  if (trackRuntime) {
+    const traces = await captureSessionTraces(client, workspace.id, signal);
+    await recordBuildTrace(db, buildId, {
+      sessionId: workspace.id,
+      traces,
+      receipt: {
+        turnId: receipt.turn?.id,
+        phase: state.costPhase ?? "engine",
+        capturedAt: new Date().toISOString(),
+        model: receipt.model,
+        status: receipt.turn?.status ?? receipt.status,
+        spendConsumedCents: receipt.spend?.consumed ?? null,
+        usage: receipt.turn?.usage ?? receipt.usage,
+      },
+    });
+  }
+
   const nextAttempts = state.useRenderCounter ? (progress.criticCalls?.render ?? 0) : progress.calls.implement;
   if (cancelling) {
     delete progress.diagnostic;
+    if (trackRuntime) {
+      await upsertBuildRuntime(db, buildId, { workspaceStatus: "closed", pauseRequestedAt: null, liveStep: "Cancelled" });
+    }
     await session.save("cancelled", evidence);
   } else if (draft) {
     progress.draft = await storeJson(draft);
     delete progress.diagnostic;
+    if (trackRuntime) {
+      await appendBuildActivity(db, buildId, [{
+        id: `turn:submitted:${receipt.turn?.id ?? Date.now()}`,
+        at: new Date().toISOString(),
+        stage: "compiling",
+        phase: state.costPhase,
+        kind: "stage",
+        status: "completed",
+        title: `Draft submitted (${draft.sourceFiles.length} source files)`,
+      }], {
+        liveStep: "Compiling submitted draft",
+        liveSpendMicrousd: Math.round(progress.estimatedCostUsd * 1_000_000),
+        workspaceExpiresAt: new Date(Date.now() + HOSTED_WORKSPACE_IDLE_MINUTES * 60_000),
+      });
+    }
     await session.save("compiling", evidence);
+  } else if (stop) {
+    const wipSuffix = salvagedWip ? " A recoverable WIP snapshot was saved." : "";
+    progress.diagnostic = stop + wipSuffix;
+    if (trackRuntime && !paused && !timedOut) {
+      await upsertBuildRuntime(db, buildId, {
+        workspaceStatus: "warm_paused",
+        workspaceExpiresAt: new Date(Date.now() + HOSTED_WORKSPACE_IDLE_MINUTES * 60_000),
+        liveStep: "Stopped · workspace warm",
+        liveSpendMicrousd: Math.round(progress.estimatedCostUsd * 1_000_000),
+      });
+    }
+    await session.save("needs_revision", evidence);
   } else {
-    progress.diagnostic = stop ?? diagnostic ?? "The submission did not contain a source package.";
-    await session.save(stop || nextAttempts >= input.maxBuildAttempts ? "needs_revision" : "authoring", evidence);
+    progress.diagnostic = diagnostic ?? "No submission was returned.";
+    await session.save(nextAttempts < input.maxBuildAttempts ? "authoring" : "needs_revision", evidence);
   }
 }

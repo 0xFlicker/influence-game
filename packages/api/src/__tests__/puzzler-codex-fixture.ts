@@ -53,6 +53,7 @@ export function hostedTransport(drafts: unknown[]) {
     }
     const turn = turns.get(id);
     if (kind === "turns") return turn && url.searchParams.get("after") !== turn.id ? page(turn) : page();
+    if (kind === "items" || kind === "traces") return page();
     if (turn && kind === "artifacts") {
       if (!results.has(turn.id) || results.get(turn.id) === undefined) return page();
       if (artifact) return Response.json(results.get(artifact));
