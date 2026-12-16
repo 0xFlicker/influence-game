@@ -1,8 +1,8 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type MouseEvent } from "react";
 import Link from "next/link";
-import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { usePathname, useSearchParams } from "next/navigation";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { DEFAULT_GAME_FALLBACKS, DEFAULT_MODEL_CATALOG_ID } from "@influence/engine/model-defaults";
 import { isHouseModelCutoffActive, isModelRetired } from "@influence/engine/model-route-metadata";
@@ -72,7 +72,6 @@ export function PuzzlerGameWorkspace({
 }) {
   const session = useAdminSession();
   const client = useQueryClient();
-  const router = useRouter();
   const pathname = usePathname();
   const params = useSearchParams();
   const { account } = useAuth();
@@ -254,9 +253,44 @@ export function PuzzlerGameWorkspace({
   const matchCount = recordingsQuery.data ? matches.length : (selectedVersion?.matchStats?.total ?? 0);
   const releasableMatch = matches.find(m => m.status === "completed" && m.canRelease);
 
+  function navigateSection(event: MouseEvent<HTMLAnchorElement>, section: PuzzlerWorkspaceSection) {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    if (!game) return;
+    // Leaf section pages return null and carry no server data; using native history avoids an
+    // RSC round-trip that would trip the outer AdminShell Suspense fallback and flicker the header.
+    window.history.pushState(null, "", sectionHref(game.slug, section, requestedDigest || undefined));
+  }
+
+  function prefetchSection(section: PuzzlerWorkspaceSection) {
+    if (!versionDigest) return;
+    if (section === "overview") {
+      void client.prefetchQuery({
+        queryKey: ["admin", session.scope, "puzzler-version-brief", versionDigest],
+        queryFn: ({ signal }) => apiFetch<PuzzlerVersionBrief>(versionBriefPath(versionDigest), { signal }),
+        staleTime: 60_000,
+      });
+    } else if (section === "play" && playable) {
+      void client.prefetchQuery({
+        queryKey: ["admin", session.scope, "puzzler-cast-options"],
+        queryFn: ({ signal }) => listAgents(signal),
+        staleTime: 30_000,
+      });
+      void client.prefetchQuery({
+        queryKey: ["admin", session.scope, "puzzler-models"],
+        queryFn: ({ signal }) => getPuzzlerModels(signal),
+        staleTime: 30_000,
+      });
+    }
+  }
+
   function selectVersion(nextDigest: string) {
     if (!game) return;
-    router.replace(sectionHref(game.slug, activeSection, nextDigest === game.latest.digest ? undefined : nextDigest), { scroll: false });
+    window.history.replaceState(
+      null,
+      "",
+      sectionHref(game.slug, activeSection, nextDigest === game.latest.digest ? undefined : nextDigest),
+    );
   }
 
   return (
@@ -337,6 +371,9 @@ export function PuzzlerGameWorkspace({
                   key={sec}
                   href={sectionHref(game.slug, sec, requestedDigest || undefined)}
                   aria-current={current ? "page" : undefined}
+                  onMouseEnter={() => prefetchSection(sec)}
+                  onFocus={() => prefetchSection(sec)}
+                  onClick={event => navigateSection(event, sec)}
                   className={`rounded-md px-3.5 py-2 text-sm font-medium transition ${
                     current
                       ? "bg-white/12 text-white"
@@ -363,6 +400,7 @@ export function PuzzlerGameWorkspace({
             </p>
           )}
 
+          <div className="min-h-[55vh] space-y-6">
           {/* Tab 1: Overview */}
           {activeSection === "overview" && (
             <div className="space-y-8">
@@ -370,6 +408,7 @@ export function PuzzlerGameWorkspace({
                 {playable && (
                   <Link
                     href={sectionHref(game.slug, "play", requestedDigest || undefined)}
+                    onClick={event => navigateSection(event, "play")}
                     className="influence-button-primary rounded-md px-4 py-2 text-sm font-medium"
                   >
                     {selectedVersion.status === "candidate" ? "Set up playtest" : "Play match"}
@@ -506,6 +545,7 @@ export function PuzzlerGameWorkspace({
                   {playable && (
                     <Link
                       href={sectionHref(game.slug, "play", requestedDigest || undefined)}
+                      onClick={event => navigateSection(event, "play")}
                       className="influence-button-primary rounded-md px-3.5 py-1.5 text-xs font-medium"
                     >
                       + New match
@@ -702,6 +742,7 @@ export function PuzzlerGameWorkspace({
               </div>
             </section>
           )}
+          </div>
         </>
       )}
 

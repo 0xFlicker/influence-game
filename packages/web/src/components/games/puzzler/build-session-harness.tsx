@@ -574,7 +574,11 @@ export function PuzzlerBuildSessionPage({ buildId }: { buildId: string }) {
     if (next === "session") nextParams.delete("tab");
     else nextParams.set("tab", next);
     const qs = nextParams.toString();
-    router.replace(qs ? `/admin/puzzler/builds/${encodeURIComponent(buildId)}?${qs}` : `/admin/puzzler/builds/${encodeURIComponent(buildId)}`, { scroll: false });
+    window.history.replaceState(
+      null,
+      "",
+      qs ? `/admin/puzzler/builds/${encodeURIComponent(buildId)}?${qs}` : `/admin/puzzler/builds/${encodeURIComponent(buildId)}`,
+    );
   }
 
   if (buildQuery.isError && accessDenied(buildQuery.error)) {

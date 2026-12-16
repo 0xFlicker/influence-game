@@ -184,9 +184,9 @@ describe("Puzzler directory & game workspace redesign", () => {
     expect(gameLinks.length).toBeGreaterThanOrEqual(1);
     expect(gameLinks[0]!.getAttribute("href")).toBe("/admin/puzzler/games/hold");
 
-    // Switch to Sessions tab updates URL to ?tab=sessions
+    // Switch to Sessions tab updates URL to ?tab=sessions without an RSC round-trip
     fireEvent.click(view.getByRole("tab", { name: /Sessions/i }));
-    expect(routerCalls.some(c => c.href.includes("tab=sessions"))).toBe(true);
+    expect(window.location.search).toContain("tab=sessions");
 
     // Mounting directly on ?tab=sessions renders the deep-linkable sessions list
     await act(async () => cleanup());
@@ -224,6 +224,10 @@ describe("Puzzler directory & game workspace redesign", () => {
     expect(view.getByRole("link", { name: "Play" }).getAttribute("href")).toBe("/admin/puzzler/games/hold/play");
     expect(view.getByRole("link", { name: /Builds/ }).getAttribute("href")).toBe("/admin/puzzler/games/hold/builds");
     expect(view.getByRole("button", { name: /main arena/i })).toBeDefined();
+
+    // Switching tabs updates browser history in-place without triggering an RSC Suspense navigation
+    fireEvent.click(view.getByRole("link", { name: /Matches/ }));
+    expect(window.location.pathname).toBe("/admin/puzzler/games/hold/matches");
   });
 });
 

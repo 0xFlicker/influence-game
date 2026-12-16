@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { accessDenied, useAdminSession } from "@/app/admin/admin-session";
 import { HouseSelect, type HouseSelectOption } from "@/components/house-select";
@@ -137,7 +137,6 @@ function shortModelName(model?: string): string {
 export function PuzzlerDirectory() {
   const session = useAdminSession();
   const client = useQueryClient();
-  const router = useRouter();
   const params = useSearchParams();
   const activeTab = params.get("tab") === "sessions" ? "sessions" : "games";
   const queryText = params.get("q") ?? "";
@@ -209,7 +208,7 @@ export function PuzzlerDirectory() {
       else next.set(k, v);
     }
     const qs = next.toString();
-    router.replace(qs ? `/admin/puzzler?${qs}` : "/admin/puzzler", { scroll: false });
+    window.history.replaceState(null, "", qs ? `/admin/puzzler?${qs}` : "/admin/puzzler");
   }
 
   const versions = useMemo(() => library.data?.versions ?? [], [library.data?.versions]);
