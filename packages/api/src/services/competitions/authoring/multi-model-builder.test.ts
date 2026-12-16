@@ -352,6 +352,20 @@ test("deterministic adversarial fuzz rollout verifies termination, replay parity
   const allOfReport = await runAdversarialFuzzRollout(allOfPkg.artifact, commission, { gameCount: 6, maxStepsPerGame: 15, invoke: allOfPkg.invoke });
   expect(allOfReport.gamesCompleted).toBe(6);
   expect(allOfReport.failures).toEqual([]);
+
+  // Multi-round games exceeding 80 steps must pass under the default seat-scaled fuzz ceiling (500+ steps).
+  const longPkg = makeRuntimePackage({ infinite: true });
+  const longInvoke: typeof longPkg.invoke = async call => {
+    if (call.operation === "next") {
+      const s = (call.body as { state?: { step: number } })?.state;
+      if (s && s.step >= 120) return { output: { kind: "terminal" } } as never;
+    }
+    return longPkg.invoke(call);
+  };
+  const longReport = await runAdversarialFuzzRollout(longPkg.artifact, commission, { gameCount: 5, invoke: longInvoke });
+  expect(longReport.gamesCompleted).toBe(5);
+  expect(longReport.totalSteps).toBe(600);
+  expect(longReport.failures).toEqual([]);
 });
 
 test("verifyPresenterIsolation enforces presentation-only edits and critic schemas decode strictly", () => {

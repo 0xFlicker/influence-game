@@ -249,7 +249,6 @@ async function runGate1Engine(
     }], { liveStep: "Gate 1: Adversarial fuzz rollout" });
     const fuzz = await runAdversarialFuzzRollout(built.artifact, commission, {
       gameCount: 6,
-      maxStepsPerGame: 80,
       signal,
     });
     if (fuzz.failures.length > 0) {

@@ -465,7 +465,8 @@ export async function runAdversarialFuzzRollout(
   const roster = competitionRoster(game.seatCount);
   const invoke = options.invoke ?? runCompetitionOperation;
   const gameCount = Math.max(5, Math.min(10, options.gameCount ?? 6));
-  const maxSteps = options.maxStepsPerGame ?? 80;
+  const maxSteps = options.maxStepsPerGame ?? Math.max(500, roster.length * 100);
+  const maxConsecutiveAutomatic = 32;
   const strategies: FuzzStrategy[] = ["random", "all_pass", "min_boundary", "max_boundary", "random", "random", "random", "all_pass", "min_boundary", "max_boundary"];
   const policyById = new Map(game.communication.map(policy => [policy.id, policy]));
 
@@ -524,6 +525,7 @@ export async function runAdversarialFuzzRollout(
         });
       }
 
+      let consecutiveAutomatic = 0;
       while (steps < maxSteps) {
         options.signal?.throwIfAborted();
         const nextResult = (await invoke({
@@ -540,6 +542,7 @@ export async function runAdversarialFuzzRollout(
         summary.totalSteps++;
 
         if (nextResult.kind === "communication") {
+          consecutiveAutomatic = 0;
           const policy = policyById.get(nextResult.policyId);
           if (!policy) {
             throw new Error(`Undeclared communication policy "${nextResult.policyId}" requested at step ${steps}`);
@@ -571,6 +574,10 @@ export async function runAdversarialFuzzRollout(
           state = moved.state;
           events.push(...moved.events);
         } else if (nextResult.kind === "automatic") {
+          consecutiveAutomatic++;
+          if (consecutiveAutomatic > maxConsecutiveAutomatic) {
+            throw new Error(`Package advanced too many consecutive automatic steps without a decision (${consecutiveAutomatic})`);
+          }
           const moved = (await invoke({
             package: artifact,
             operation: "propose",
@@ -579,6 +586,7 @@ export async function runAdversarialFuzzRollout(
           state = moved.state;
           events.push(...moved.events);
         } else if (nextResult.kind === "decision") {
+          consecutiveAutomatic = 0;
           if (!roster.includes(nextResult.actorId)) {
             throw new Error(`Decision requested unknown actor "${nextResult.actorId}" outside roster`);
           }
@@ -590,8 +598,8 @@ export async function runAdversarialFuzzRollout(
             throw new Error(`Invalid actionSchema JSON at step ${steps} (${nextResult.opportunityId}): ${error instanceof Error ? error.message : String(error)}`);
           }
 
-          // Privacy & context checks on early decisions
-          if (steps <= 2 || steps % 10 === 0) {
+          // Privacy & context checks on early decisions and periodically on longer rollouts
+          if (steps <= 2 || (steps <= 50 ? steps % 10 === 0 : steps % 25 === 0)) {
             const actorObs = (await invoke({
               package: artifact,
               operation: "observe",
@@ -683,7 +691,7 @@ export async function runAdversarialFuzzRollout(
         }
 
         // Periodic replay parity check
-        if (steps % 10 === 0) {
+        if (steps <= 50 ? steps % 10 === 0 : steps % 25 === 0) {
           const replayed = (await invoke({
             package: artifact,
             operation: "replay",
