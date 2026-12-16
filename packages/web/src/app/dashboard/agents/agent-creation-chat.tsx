@@ -402,7 +402,7 @@ export function AgentCreationChat({
   }
 
   useEffect(() => {
-    if (!pendingDirectSend || locked || ended || inFlight.current) return;
+    if (pendingDirectSend === null || locked || ended || inFlight.current) return;
     if (inlineHumanProof) {
       const queued = pendingDirectSend;
       setPendingDirectSend(null);

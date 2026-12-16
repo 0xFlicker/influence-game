@@ -252,3 +252,28 @@ test("generateAnonymousCharacter preserves Idempotency-Key across response-loss 
   expect(seenKeys[0]).toBeTruthy();
   expect(seenKeys[0]).toBe(seenKeys[1]);
 });
+
+test("ingredient-only direct submission with empty composer resumes once inline Turnstile completes", async () => {
+  let turnstileCallback: ((token: string) => void) | null = null;
+  (dom as unknown as { turnstile?: unknown }).turnstile = {
+    render(_el: HTMLElement, opts: { callback: (token: string) => void }) {
+      turnstileCallback = opts.callback;
+      return "inline-widget-ingredients";
+    },
+    remove() {},
+  };
+  const view = mount(undefined, { turnstileSiteKey: "site-key-1" });
+  await waitFor(() => expect(turnstileCallback).not.toBeNull());
+  const ingredient = view.getAllByRole("button", { name: /^Add / })[0]!;
+  await act(async () => fireEvent.click(ingredient));
+  fireEvent.click(view.getByRole("button", { name: "Send" }));
+  expect(paths.filter(path => path.endsWith("/anonymous") && path.startsWith("POST"))).toEqual([]);
+  await act(async () => {
+    turnstileCallback?.("raw-ingredient-token");
+  });
+  await waitFor(() => expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Vale"));
+  expect(paths.filter(path => path.startsWith("POST"))).toEqual([
+    "POST /api/agent-profiles/anonymous/warm",
+    "POST /api/agent-profiles/anonymous",
+  ]);
+});
