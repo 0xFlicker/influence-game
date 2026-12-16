@@ -100,8 +100,8 @@ export function resolvePuzzlerBackgroundUrl(
   return fallbackBackgroundUrl;
 }
 
-export function isPuzzlerPublicAudience(audience: PuzzlerAudience): boolean {
-  return audience.kind === "public";
+export function isPuzzlerPublicAudience(audience: PuzzlerAudience | null | undefined): boolean {
+  return audience?.kind === "public";
 }
 
 function validThinkingText(moment: SceneMoment, allowThinking: boolean): string | null {

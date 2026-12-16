@@ -1,8 +1,22 @@
-import type { SceneStage } from "./scene-stage";
-import type { prepareSceneTimeline, sampleScene } from "./scene-timing";
+import type {
+  PuzzlerStage as TrustedPuzzlerStage,
+  preparePuzzlerTimeline as prepareTrustedPuzzlerTimeline,
+  renderPuzzlerFrameHtml as renderTrustedPuzzlerFrameHtml,
+  samplePuzzler as sampleTrustedPuzzler,
+} from "./trusted-scene-renderer-entry";
 import { apiFetch, resolveApiUrl } from "../../../lib/api";
 
-export interface PuzzlerRenderer { rendererProtocolVersion: 1; fontData: string; fontFamily: string; fontLicense: string; PuzzlerStage: typeof SceneStage; preparePuzzlerTimeline: typeof prepareSceneTimeline; samplePuzzler: typeof sampleScene }
+export interface PuzzlerRenderer {
+  rendererProtocolVersion: 1;
+  fontData: string;
+  fontFamily: string;
+  fontLicense: string;
+  stylesheetCss?: string;
+  PuzzlerStage: typeof TrustedPuzzlerStage;
+  preparePuzzlerTimeline: typeof prepareTrustedPuzzlerTimeline;
+  samplePuzzler: typeof sampleTrustedPuzzler;
+  renderPuzzlerFrameHtml?: typeof renderTrustedPuzzlerFrameHtml;
+}
 /** Normal House session and staging gate for live assets. Exported files load entirely offline. */
 export async function readPuzzlerBytes(url: string, signal?: AbortSignal): Promise<ArrayBuffer> {
   const target = new URL(url, window.location.href);

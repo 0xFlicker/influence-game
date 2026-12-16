@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import sharp from "sharp";
 import type { CompetitionBackgroundId } from "@influence/engine/competitions/backgrounds";
 import type { CompetitionMediaAsset } from "@influence/engine/competitions/manifest";
@@ -114,6 +114,59 @@ function extensionFromMime(mimeType: "image/png" | "image/jpeg" | "image/webp"):
   return "png";
 }
 
+interface OperationAttemptTotals {
+  calls: number;
+  costMicrousd: number;
+  unpricedCalls: number;
+  model: string | null;
+}
+
+/**
+ * Summarize every dispatched attempt recorded in the visual render journal for an operation,
+ * including attempts that failed during provider execution or post-dispatch processing.
+ */
+async function readOperationAttemptTotals(
+  db: DrizzleDB,
+  ownerId: string,
+  operationKey: string,
+): Promise<OperationAttemptTotals> {
+  const [operation] = await db
+    .select({ id: schema.visualRenderOperations.id })
+    .from(schema.visualRenderOperations)
+    .where(
+      and(
+        eq(schema.visualRenderOperations.userId, ownerId),
+        eq(schema.visualRenderOperations.operationKey, operationKey),
+      ),
+    );
+  if (!operation) {
+    return { calls: 0, costMicrousd: 0, unpricedCalls: 0, model: null };
+  }
+  const rows = await db
+    .select({
+      model: schema.visualRenderAttempts.model,
+      costMicrousd: schema.visualRenderAttempts.costMicrousd,
+      receipt: schema.visualRenderAttempts.receipt,
+    })
+    .from(schema.visualRenderAttempts)
+    .where(eq(schema.visualRenderAttempts.operationId, operation.id))
+    .orderBy(asc(schema.visualRenderAttempts.createdAt), asc(schema.visualRenderAttempts.id));
+
+  let costMicrousd = 0;
+  let unpricedCalls = 0;
+  let model: string | null = null;
+  for (const row of rows) {
+    model = row.model;
+    const attemptCost = row.costMicrousd ?? (row.receipt ? visualReceiptCostMicrousd(row.receipt) : null);
+    if (attemptCost === null) {
+      unpricedCalls++;
+    } else {
+      costMicrousd += attemptCost;
+    }
+  }
+  return { calls: rows.length, costMicrousd, unpricedCalls, model };
+}
+
 async function generateOneJournaledRoom(
   db: DrizzleDB,
   input: {
@@ -125,7 +178,7 @@ async function generateOneJournaledRoom(
     metadata?: Record<string, unknown>;
     signal?: AbortSignal;
   },
-): Promise<{ room: StoredRoomAsset; costMicrousd: number | null; model: string }> {
+): Promise<StoredRoomAsset> {
   const imageModel = process.env.GEMINI_API_KEY?.trim()
     ? undefined
     : process.env.OPENAI_API_KEY?.trim()
@@ -186,13 +239,9 @@ async function generateOneJournaledRoom(
   );
 
   let bytes: Buffer;
-  let costMicrousd: number | null;
-  let model = settings.model;
 
   if (completed?.image && completed.receipt) {
     bytes = Buffer.from(completed.image);
-    costMicrousd = completed.costMicrousd ?? visualReceiptCostMicrousd(completed.receipt);
-    model = completed.model;
   } else {
     const safetyIdentifier = await resolveUserProviderSafetyId(db, input.ownerId);
     const result = await generateVisualImage(
@@ -204,8 +253,6 @@ async function generateOneJournaledRoom(
       safetyIdentifier,
     );
     bytes = Buffer.from(result.image);
-    costMicrousd = visualReceiptCostMicrousd(result.receipt);
-    model = result.receipt.model;
   }
 
   const imageMeta = await sharp(bytes).metadata();
@@ -230,11 +277,7 @@ async function generateOneJournaledRoom(
       requestDigest: `sha256:${operation.inputHash}`,
     },
   };
-  return {
-    room: { asset, label: input.room.label, purpose: input.room.purpose, bytesRef },
-    costMicrousd,
-    model,
-  };
+  return { asset, label: input.room.label, purpose: input.room.purpose, bytesRef };
 }
 
 /**
@@ -256,14 +299,43 @@ export async function generateBuildRoomBackgrounds(
   const selection = resolveCompetitionBackground(input.backgroundId);
   const stock = await readCompetitionBackground(input.repositoryRoot, input.backgroundId);
   const planned = planBuildRooms(input.design);
+  const defaultModel = visualImageSettings({ operation: "edit", background: "opaque" }).model;
   const outcome: RoomGenerationOutcome = {
     rooms: [],
     calls: 0,
     estimatedCostUsd: 0,
     unpricedCalls: 0,
-    model: visualImageSettings({ operation: "edit", background: "opaque" }).model,
+    model: defaultModel,
     failures: [],
   };
+
+  const operationKeyFor = (roomId: PlannedRoomSpec["id"]) => `puzzler-room:${input.buildId}:${roomId}`;
+  const totalsByRoom = new Map<string, OperationAttemptTotals>();
+  const syncOutcomeTotals = () => {
+    let calls = 0;
+    let costMicrousd = 0;
+    let unpricedCalls = 0;
+    let latestModel = defaultModel;
+    for (const totals of totalsByRoom.values()) {
+      calls += totals.calls;
+      costMicrousd += totals.costMicrousd;
+      unpricedCalls += totals.unpricedCalls;
+      if (totals.model) latestModel = totals.model;
+    }
+    outcome.calls = calls;
+    outcome.estimatedCostUsd = costMicrousd / 1_000_000;
+    outcome.unpricedCalls = unpricedCalls;
+    outcome.model = latestModel;
+  };
+  const reconcileRoomTotals = async (roomId: PlannedRoomSpec["id"]) => {
+    totalsByRoom.set(roomId, await readOperationAttemptTotals(db, input.ownerId, operationKeyFor(roomId)));
+    syncOutcomeTotals();
+  };
+
+  // Reconcile any already-journaled attempts for this build (e.g. from a preempted attempt) before admitting new dispatches.
+  for (const room of planned) {
+    await reconcileRoomTotals(room.id);
+  }
 
   for (const room of planned) {
     input.signal?.throwIfAborted();
@@ -275,23 +347,18 @@ export async function generateBuildRoomBackgrounds(
     try {
       const generated = await generateOneJournaledRoom(db, {
         ownerId: input.ownerId,
-        operationKey: `puzzler-room:${input.buildId}:${room.id}`,
+        operationKey: operationKeyFor(room.id),
         room,
         prompt,
         referenceBytes: stock.bytes,
         metadata: { buildId: input.buildId, roomId: room.id, roomLabel: room.label },
         signal: input.signal,
       });
-      outcome.calls++;
-      outcome.model = generated.model;
-      if (generated.costMicrousd === null) {
-        outcome.unpricedCalls++;
-      } else {
-        outcome.estimatedCostUsd += generated.costMicrousd / 1_000_000;
-      }
-      outcome.rooms.push(generated.room);
+      outcome.rooms.push(generated);
     } catch (error) {
       outcome.failures.push(`${room.id}: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      await reconcileRoomTotals(room.id);
     }
   }
   return outcome;
@@ -327,26 +394,25 @@ export async function regenerateVersionRooms(
     height: number;
     provenance: CompetitionMediaAsset["provenance"];
   }> = [];
-  let totalCostUsd = 0;
+  let totalCostMicrousd = 0;
   let unpricedCalls = 0;
   const failures: string[] = [];
 
   for (const room of planned) {
     options.signal?.throwIfAborted();
+    const operationKey = `puzzler-room-regen:${versionDigest}:${room.id}:${regenerationId}`;
     const prompt = buildRoomPrompt(pkg.design, room, selection.label);
     try {
       const result = await generateOneJournaledRoom(db, {
         ownerId,
-        operationKey: `puzzler-room-regen:${versionDigest}:${room.id}:${regenerationId}`,
+        operationKey,
         room,
         prompt,
         referenceBytes: stock.bytes,
         metadata: { versionDigest, roomId: room.id, roomLabel: room.label, regenerationId },
         signal: options.signal,
       });
-      if (result.costMicrousd === null) unpricedCalls++;
-      else totalCostUsd += result.costMicrousd / 1_000_000;
-      const { asset } = result.room;
+      const { asset } = result;
       generatedRooms.push({
         id: asset.id,
         label: room.label,
@@ -360,6 +426,10 @@ export async function regenerateVersionRooms(
       });
     } catch (error) {
       failures.push(`${room.id}: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      const totals = await readOperationAttemptTotals(db, ownerId, operationKey);
+      totalCostMicrousd += totals.costMicrousd;
+      unpricedCalls += totals.unpricedCalls;
     }
   }
 
@@ -374,7 +444,7 @@ export async function regenerateVersionRooms(
     versionDigest,
     regenerationId,
     rooms: generatedRooms,
-    estimatedCostUsd: totalCostUsd,
+    estimatedCostUsd: totalCostMicrousd / 1_000_000,
     unpricedCalls,
     failures,
   };

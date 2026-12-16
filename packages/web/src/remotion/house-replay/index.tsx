@@ -1,16 +1,6 @@
 import { Composition, registerRoot, getInputProps } from "remotion";
 import { ReplayFrame } from "./frame";
 import type { ReplayManifest } from "../../lib/replay-export/manifest";
-import type { PuzzlerMovieProps } from "../../components/games/puzzler/puzzler-movie";
-
-/** @deprecated Legacy standalone Puzzler input shape retained only for type compatibility during cutover; all renders use HouseReplay. */
-export type PuzzlerRenderInput = {
-  puzzler: PuzzlerMovieProps;
-  width: number;
-  height: number;
-  fps: number;
-  durationInFrames: number;
-};
 
 registerRoot(() => (
   <Composition

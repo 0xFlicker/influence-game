@@ -33,6 +33,9 @@ import { executeProductionMedia } from "../game-mcp/production-media-contracts.j
 import { readProductionRender } from "../game-mcp/render-contracts.js";
 import { productionEditorial } from "../services/production-editorial.js";
 import { readPuzzlerProductionMedia, readPuzzlerProductionSource } from "../services/puzzler/production-source.js";
+import { generateBuildRoomBackgrounds } from "../services/competitions/authoring/room-generator.js";
+import type { CompetitionDesign } from "../services/competitions/authoring/types.js";
+import { competitionRepositoryRoot } from "../services/competitions/portable-jobs.js";
 import type { GameMcpAuthContext } from "../game-mcp/auth.js";
 import type { GameMcpEligibilitySnapshot } from "../game-mcp/tool-authorization.js";
 import { insertGame, insertOwner } from "./durable-run-test-utils.js";
@@ -1324,5 +1327,113 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
     await runRetirementMigration();
     const stillRemainingGames = await db.select().from(schema.games).where(eq(schema.games.id, fixture.influenceGameId));
     expect(stillRemainingGames.length).toBe(1);
+  });
+
+  test("generateBuildRoomBackgrounds reconciles failed post-dispatch priced and uncertain charges against build budgets", async () => {
+    await db.insert(schema.users).values({ id: "room-owner", displayName: "Room Owner" });
+    const design: CompetitionDesign = {
+      version: 2,
+      title: "Vault Ledger",
+      criteriaId: "highest-score",
+      tiePolicyId: "seat-order",
+      configJson: "{}",
+      rules: [{ id: "r1", text: "Control the central ledger." }],
+      interfaceNotes: "Tabletop board",
+      rationale: "Strategic room test",
+      communication: [
+        {
+          id: "discussion",
+          maxOccurrences: 2,
+          windows: [
+            { kind: "group", profile: "short" },
+            { kind: "whisper", profile: "single" },
+          ],
+        },
+      ],
+      issues: [],
+    };
+
+    const originalFetch = globalThis.fetch;
+    const savedGemini = process.env.GEMINI_API_KEY;
+    const savedOpenAi = process.env.OPENAI_API_KEY;
+    try {
+      delete process.env.GEMINI_API_KEY;
+      process.env.OPENAI_API_KEY = "sk-test-room-reconcile";
+
+      // Case 1: Provider charges for main_arena (HTTP 200 + usage) but returns a truncated PNG,
+      // failing inside sharp(). The journaled cost ($0.0665) must be reconciled and block side_lounge
+      // when remainingBudgetUsd ($0.05) is exceeded.
+      const truncatedPng = Buffer.from([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+      ]);
+      let pricedFetchCalls = 0;
+      globalThis.fetch = Object.assign(
+        async () => {
+          pricedFetchCalls++;
+          return new Response(
+            JSON.stringify({
+              data: [{ b64_json: truncatedPng.toString("base64") }],
+              usage: {
+                input_tokens: 1000,
+                output_tokens: 2000,
+                input_tokens_details: { text_tokens: 500, image_tokens: 500, cached_tokens: 0 },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json", "x-request-id": "req-corrupt-1" } },
+          );
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+
+      const pricedOutcome = await generateBuildRoomBackgrounds(db, {
+        buildId: `build-priced-fail-${randomUUID().slice(0, 8)}`,
+        ownerId: "room-owner",
+        repositoryRoot: competitionRepositoryRoot,
+        backgroundId: "influence/rooms-v1/lobby",
+        design,
+        remainingBudgetUsd: 0.05,
+      });
+
+      expect(pricedFetchCalls).toBe(1);
+      expect(pricedOutcome.rooms).toHaveLength(0);
+      expect(pricedOutcome.calls).toBe(1);
+      expect(pricedOutcome.unpricedCalls).toBe(0);
+      // 500*5 + 500*8 + 2000*30 = 66_500 micro-USD = $0.0665
+      expect(pricedOutcome.estimatedCostUsd).toBeCloseTo(0.0665, 6);
+      expect(pricedOutcome.failures.some(entry => entry.startsWith("main_arena:"))).toBe(true);
+      expect(pricedOutcome.failures.some(entry => entry.includes("Skipped side_lounge: build budget reached"))).toBe(true);
+
+      // Case 2: Transport failure mid-flight leaves chargeUncertain=true (costMicrousd=null).
+      // Every dispatched attempt must increment calls and unpricedCalls even though it throws.
+      let transportFetchCalls = 0;
+      globalThis.fetch = Object.assign(
+        async () => {
+          transportFetchCalls++;
+          throw new Error("simulated connection reset after dispatch");
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+
+      const uncertainOutcome = await generateBuildRoomBackgrounds(db, {
+        buildId: `build-uncertain-fail-${randomUUID().slice(0, 8)}`,
+        ownerId: "room-owner",
+        repositoryRoot: competitionRepositoryRoot,
+        backgroundId: "influence/rooms-v1/lobby",
+        design: { ...design, communication: [] },
+      });
+
+      expect(transportFetchCalls).toBe(1);
+      expect(uncertainOutcome.rooms).toHaveLength(0);
+      expect(uncertainOutcome.calls).toBe(1);
+      expect(uncertainOutcome.estimatedCostUsd).toBe(0);
+      expect(uncertainOutcome.unpricedCalls).toBe(1);
+      expect(uncertainOutcome.failures).toHaveLength(1);
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (savedGemini === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = savedGemini;
+      if (savedOpenAi === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = savedOpenAi;
+    }
   });
 });

@@ -546,6 +546,7 @@ function ComposedRoomCanvas({
       {/* Distant room background layer: strictly edge-pinned under ThinkingFocus */}
       <div
         data-thinking-camera="true"
+        data-scene-background="true"
         className="absolute inset-0"
         style={focus.backgroundStyle}
       >
@@ -690,7 +691,9 @@ function PuzzlerResultsStage({
       data-puzzler-results="true"
       className="relative flex h-full min-h-0 w-full flex-col overflow-hidden bg-[#090911]"
     >
-      <RoomBackdrop source={backgroundUrl ?? DEFAULT_ROOM_BACKDROP} resilient />
+      <div data-scene-background="true" className="absolute inset-0">
+        <RoomBackdrop source={backgroundUrl ?? DEFAULT_ROOM_BACKDROP} resilient />
+      </div>
       <div className="relative z-10 flex h-full min-h-0 w-full flex-col gap-3 overflow-hidden p-4 sm:p-6">
         <header className="shrink-0">
           <p className="text-xs font-semibold uppercase tracking-[0.22em] text-[#f1ca83]">
