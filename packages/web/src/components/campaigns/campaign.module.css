@@ -407,6 +407,9 @@
   gap: 8px;
   margin: 10px 0 17px;
 }
+.page .humancheck {
+  margin-bottom: 14px;
+}
 .page .seed {
   background: transparent;
   border: 1px solid var(--line);

@@ -72,9 +72,16 @@ export function isDeferredDatabaseWakePath(
   hasCursor = false,
   hasCampaignCookie = false,
 ): boolean {
-  // Anonymous agent creation checks input validity, LLM config, and DynamoDB
-  // cooldown before touching PostgreSQL; wake DB only when dispatching.
-  if (path === "/api/agent-profiles/anonymous" && method === "POST") {
+  // Anonymous agent creation checks input validity, Turnstile human
+  // verification, LLM config, and DynamoDB cooldown before touching
+  // PostgreSQL; wake DB only when dispatching (or asynchronously via /warm).
+  if (
+    method === "POST"
+    && (
+      path === "/api/agent-profiles/anonymous"
+      || path === "/api/agent-profiles/anonymous/warm"
+    )
+  ) {
     return true;
   }
   // Auth signup/login entry points validate provider JWTs, Turnstile human

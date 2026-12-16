@@ -97,6 +97,7 @@ function createTestApp(options: {
   app.get("/api/agent-profiles/drafts", (c) => c.json({ drafts: [] }));
   app.get("/api/agent-profiles/anonymous", (c) => c.json({ used: false }));
   app.post("/api/agent-profiles/anonymous", (c) => c.json({ ok: true }));
+  app.post("/api/agent-profiles/anonymous/warm", (c) => c.json({ verified: true }));
   app.get("/api/agent-profiles/images/:hash", (c) => c.body("webp"));
   app.get("/api/agent-profiles/voice-samples/:ver/:voice", (c) => c.body("mp3"));
   app.get("/api/discord/connection", (c) => c.json({ connected: false }));
@@ -556,9 +557,11 @@ describe("serverless Aurora database wake middleware", () => {
       const res = await app.request(`http://localhost${deferredPath}`);
       expect(res.status).toBe(200);
     }
-    // POST /api/agent-profiles/anonymous also defers wake until after input & DynamoDB cooldown checks.
+    // POST /api/agent-profiles/anonymous and /warm also defer wake until after input, Turnstile & DynamoDB cooldown checks.
     const anonPostRes = await app.request("http://localhost/api/agent-profiles/anonymous", { method: "POST" });
     expect(anonPostRes.status).toBe(200);
+    const anonWarmRes = await app.request("http://localhost/api/agent-profiles/anonymous/warm", { method: "POST" });
+    expect(anonWarmRes.status).toBe(200);
     expect(probes).toBe(0);
 
     // Explicit on-demand wake (used on S3 cache miss) probes once and transitions to warm.

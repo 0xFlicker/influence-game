@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { Hono } from "hono";
 import { setSignedCookie } from "hono/cookie";
 import sharp from "sharp";
@@ -190,7 +191,7 @@ describe("pre-signup anonymous cookie and signup adoption", () => {
     const app = createAnonymousAgentCreationRoutes(db, async (_input, _signal, _attempt, _names, safetyId) => {
       seenSafetyIds.push(safetyId);
       return { reply: "Tell me more about your strategist.", profile: null };
-    });
+    }, { verifyAnonymousHuman: async token => createHash("sha256").update(token).digest("hex") });
 
     const previewRes = await app.request("/api/agent-profiles/anonymous", {
       method: "POST",
@@ -198,7 +199,7 @@ describe("pre-signup anonymous cookie and signup adoption", () => {
         "Content-Type": "application/json",
         "Idempotency-Key": "req-1",
       },
-      body: JSON.stringify({ message: "A calm diplomat", creationTraitIds: [] }),
+      body: JSON.stringify({ message: "A calm diplomat", creationTraitIds: [], turnstileToken: "safety-tok-1" }),
     });
     expect(previewRes.status).toBe(200);
 
@@ -288,7 +289,7 @@ describe("pre-signup anonymous cookie and signup adoption", () => {
     const app = createAnonymousAgentCreationRoutes(db, async (_input, _signal, _attempt, _names, safetyId) => {
       seenSafetyIds.push(safetyId);
       return { reply: "Legacy visitor preview.", profile: null };
-    });
+    }, { verifyAnonymousHuman: async token => createHash("sha256").update(token).digest("hex") });
 
     const previewRes = await app.request("/api/agent-profiles/anonymous", {
       method: "POST",
@@ -297,7 +298,7 @@ describe("pre-signup anonymous cookie and signup adoption", () => {
         "Idempotency-Key": "legacy-req-1",
         Cookie: legacyCookieHeader,
       },
-      body: JSON.stringify({ message: "A loyal ally", creationTraitIds: [] }),
+      body: JSON.stringify({ message: "A loyal ally", creationTraitIds: [], turnstileToken: "safety-tok-2" }),
     });
     expect(previewRes.status).toBe(200);
     expect(seenSafetyIds[0]).toBe(expectedSafetyId);

@@ -3409,11 +3409,41 @@ export async function getAnonymousCharacterUsage(): Promise<{ used: boolean }> {
     credentials: "include",
   });
 }
-export async function generateAnonymousCharacter(message: string, creationTraitIds: AgentCreationTraitId[]): Promise<AnonymousCreationTurn> {
+export async function warmAnonymousHumanVerification(
+  turnstileToken: string,
+  signal?: AbortSignal,
+): Promise<{ verified: true; anonymousProof: string; db: "warm" | "waking" }> {
+  const url = resolveApiUrl("/api/agent-profiles/anonymous/warm");
+  const response = await fetch(url, {
+    method: "POST",
+    credentials: "include",
+    cache: "no-store",
+    signal,
+    headers: {
+      "Content-Type": "application/json",
+      ...stagingGateHeaders(url),
+    },
+    body: JSON.stringify({ turnstileToken }),
+  });
+  if (!response.ok) {
+    const text = await readApiErrorBody(response, true);
+    throw apiErrorFromResponse(response, text);
+  }
+  return response.json() as Promise<{ verified: true; anonymousProof: string; db: "warm" | "waking" }>;
+}
+export async function generateAnonymousCharacter(
+  message: string,
+  creationTraitIds: AgentCreationTraitId[],
+  turnstileToken?: string,
+): Promise<AnonymousCreationTurn> {
   return apiFetch("/api/agent-profiles/anonymous", {
     method: "POST",
     credentials: "include",
-    body: JSON.stringify({ message, creationTraitIds }),
+    body: JSON.stringify({
+      message,
+      creationTraitIds,
+      ...(turnstileToken ? { turnstileToken } : {}),
+    }),
     signal: AbortSignal.timeout(60_000),
   });
 }

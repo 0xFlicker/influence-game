@@ -199,7 +199,15 @@ export function createLocalDevSignupProofDigest(): string {
   return digest(`local-dev-signup:${randomBytes(32).toString("hex")}`);
 }
 
+export function createLocalDevAnonymousProofDigest(): string {
+  return digest(`local-dev-anonymous:${randomBytes(32).toString("hex")}`);
+}
+
+export const SIGNUP_TURNSTILE_ACTION = "house_signup";
+export const ANONYMOUS_CREATION_TURNSTILE_ACTION = "house_anonymous_create";
+
 const SIGNED_SIGNUP_PROOF_PREFIX = "hsp1.";
+const SIGNED_ANONYMOUS_PROOF_PREFIX = "hap1.";
 const SIGNED_SIGNUP_PROOF_TTL_MS = 5 * 60 * 1_000;
 const HEX_64 = /^[0-9a-f]{64}$/;
 
@@ -209,36 +217,39 @@ function signupProofSigningSecret(): string {
   return secret;
 }
 
-function signSignupProofPayload(proofDigest: string, expiresAtMs: number, secret: string): string {
+function signHumanProofPayload(
+  domain: string,
+  proofDigest: string,
+  expiresAtMs: number,
+  secret: string,
+): string {
   return createHmac("sha256", secret)
-    .update(`house:signup-human-proof:v1:${proofDigest}:${expiresAtMs}`)
+    .update(`${domain}:${proofDigest}:${expiresAtMs}`)
     .digest("hex");
 }
 
-/**
- * Mints a short-lived HMAC-signed wrapper around a Cloudflare-verified Turnstile
- * proof digest so `/api/auth/signup-warm` can verify once and start warming the
- * database immediately while account creation still enforces single-use replay
- * protection via `signup_human_proofs(digest)`.
- */
-export function mintSignedSignupProof(proofDigest: string, nowMs = Date.now()): string {
+function mintSignedHumanProof(
+  prefix: string,
+  domain: string,
+  proofDigest: string,
+  nowMs = Date.now(),
+): string {
   if (!HEX_64.test(proofDigest)) {
     throw new SignupAdmissionError("SIGNUP_VERIFICATION_REQUIRED", "Complete a fresh human verification.", 403);
   }
   const expiresAtMs = Math.floor(nowMs) + SIGNED_SIGNUP_PROOF_TTL_MS;
-  const sig = signSignupProofPayload(proofDigest, expiresAtMs, signupProofSigningSecret());
-  return `${SIGNED_SIGNUP_PROOF_PREFIX}${proofDigest}.${expiresAtMs}.${sig}`;
+  const sig = signHumanProofPayload(domain, proofDigest, expiresAtMs, signupProofSigningSecret());
+  return `${prefix}${proofDigest}.${expiresAtMs}.${sig}`;
 }
 
-/**
- * Verifies a signed signup proof minted by `/api/auth/signup-warm`. Returns
- * `null` when `token` is not a signed proof (so callers fall through to live
- * Turnstile verification), and throws `SIGNUP_VERIFICATION_REQUIRED` when a
- * `hsp1.` token is malformed, forged, or expired.
- */
-export function verifySignedSignupProof(token: string, nowMs = Date.now()): string | null {
-  if (!token.startsWith(SIGNED_SIGNUP_PROOF_PREFIX)) return null;
-  const parts = token.slice(SIGNED_SIGNUP_PROOF_PREFIX.length).split(".");
+function verifySignedHumanProof(
+  prefix: string,
+  domain: string,
+  token: string,
+  nowMs = Date.now(),
+): string | null {
+  if (!token.startsWith(prefix)) return null;
+  const parts = token.slice(prefix.length).split(".");
   if (parts.length !== 3) {
     throw new SignupAdmissionError("SIGNUP_VERIFICATION_REQUIRED", "Complete a fresh human verification.", 403);
   }
@@ -250,7 +261,7 @@ export function verifySignedSignupProof(token: string, nowMs = Date.now()): stri
   if (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= nowMs) {
     throw new SignupAdmissionError("SIGNUP_VERIFICATION_REQUIRED", "Complete a fresh human verification.", 403);
   }
-  const expectedSig = signSignupProofPayload(proofDigest, expiresAtMs, signupProofSigningSecret());
+  const expectedSig = signHumanProofPayload(domain, proofDigest, expiresAtMs, signupProofSigningSecret());
   const providedBuf = Buffer.from(rawSig, "hex");
   const expectedBuf = Buffer.from(expectedSig, "hex");
   if (providedBuf.length !== expectedBuf.length || !timingSafeEqual(providedBuf, expectedBuf)) {
@@ -259,7 +270,41 @@ export function verifySignedSignupProof(token: string, nowMs = Date.now()): stri
   return proofDigest;
 }
 
-export async function verifySignupHuman(token: string): Promise<string> {
+/**
+ * Mints a short-lived HMAC-signed wrapper around a Cloudflare-verified Turnstile
+ * proof digest so `/api/auth/signup-warm` can verify once and start warming the
+ * database immediately while account creation still enforces single-use replay
+ * protection via `signup_human_proofs(digest)`.
+ */
+export function mintSignedSignupProof(proofDigest: string, nowMs = Date.now()): string {
+  return mintSignedHumanProof(SIGNED_SIGNUP_PROOF_PREFIX, "house:signup-human-proof:v1", proofDigest, nowMs);
+}
+
+/**
+ * Verifies a signed signup proof minted by `/api/auth/signup-warm`. Returns
+ * `null` when `token` is not a signed proof (so callers fall through to live
+ * Turnstile verification), and throws `SIGNUP_VERIFICATION_REQUIRED` when a
+ * `hsp1.` token is malformed, forged, or expired.
+ */
+export function verifySignedSignupProof(token: string, nowMs = Date.now()): string | null {
+  return verifySignedHumanProof(SIGNED_SIGNUP_PROOF_PREFIX, "house:signup-human-proof:v1", token, nowMs);
+}
+
+/**
+ * Mints a short-lived HMAC-signed wrapper around a Cloudflare-verified Turnstile
+ * proof digest for anonymous character creation (`/api/agent-profiles/anonymous/warm`).
+ * Uses a distinct prefix (`hap1.`) and domain separator so signup and preview proofs
+ * can never be substituted for one another.
+ */
+export function mintSignedAnonymousProof(proofDigest: string, nowMs = Date.now()): string {
+  return mintSignedHumanProof(SIGNED_ANONYMOUS_PROOF_PREFIX, "house:anonymous-creation-proof:v1", proofDigest, nowMs);
+}
+
+export function verifySignedAnonymousProof(token: string, nowMs = Date.now()): string | null {
+  return verifySignedHumanProof(SIGNED_ANONYMOUS_PROOF_PREFIX, "house:anonymous-creation-proof:v1", token, nowMs);
+}
+
+export async function verifyTurnstileHuman(token: string, expectedAction: string): Promise<string> {
   const secret = process.env.TURNSTILE_SECRET_KEY;
   const webUrl = URL.parse(process.env.WEB_BASE_URL ?? "");
   if (!secret || !webUrl?.hostname || (webUrl.protocol !== "https:" && webUrl.protocol !== "http:")) throw unavailable();
@@ -277,10 +322,18 @@ export async function verifySignupHuman(token: string): Promise<string> {
     throw unavailable();
   }
   if (Array.isArray(result["error-codes"]) && result["error-codes"].includes("internal-error")) throw unavailable();
-  if (result.success !== true || result.hostname !== webUrl.hostname || result.action !== "house_signup") {
+  if (result.success !== true || result.hostname !== webUrl.hostname || result.action !== expectedAction) {
     throw new SignupAdmissionError("SIGNUP_VERIFICATION_REQUIRED", "Complete a fresh human verification.", 403);
   }
   return digest(token);
+}
+
+export async function verifySignupHuman(token: string): Promise<string> {
+  return verifyTurnstileHuman(token, SIGNUP_TURNSTILE_ACTION);
+}
+
+export async function verifyAnonymousCreationHuman(token: string): Promise<string> {
+  return verifyTurnstileHuman(token, ANONYMOUS_CREATION_TURNSTILE_ACTION);
 }
 
 function unavailable() {
