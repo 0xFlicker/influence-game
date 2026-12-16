@@ -1492,6 +1492,13 @@
       "when": 1797120000000,
       "tag": "0212_diary_highlight_publications",
       "breakpoints": true
+    },
+    {
+      "idx": 213,
+      "version": "7",
+      "when": 1797400000000,
+      "tag": "0213_upgrade_muse_spark_1_3_contributor_to_ember_1_1",
+      "breakpoints": true
     }
   ]
 }

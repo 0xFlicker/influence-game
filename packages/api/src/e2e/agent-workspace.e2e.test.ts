@@ -419,7 +419,7 @@ test("management badges fit the artwork in every activity state without moving a
   expect(response.ok).toBe(true);
   const baseline = (await response.json() as Array<Record<string, unknown>>).find(agent => agent.id === agentId)!;
   const variants = [
-    { name: "Professor Mara Tideglass of the Western Lighthouse", personaKey: "diplomat", voiceId: "carina", modelPreference: { catalogId: "meta-muse:muse-spark-1.3-contributor" }, expectedStatus: null },
+    { name: "Professor Mara Tideglass of the Western Lighthouse", personaKey: "diplomat", voiceId: "carina", modelPreference: { catalogId: "meta-muse:muse-ember-1.1" }, expectedStatus: null },
     { name: "Generating", visualActivity: { status: "processing", stage: "image" }, expectedStatus: "Generating image" },
     { name: "Reviewing changes", reviewState: "reviewing", expectedStatus: "Reviewing" },
     { name: "Held changes", reviewState: "held", expectedStatus: "Held for moderation" },

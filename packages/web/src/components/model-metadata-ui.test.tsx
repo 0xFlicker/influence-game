@@ -63,3 +63,22 @@ test("a saved retiring preference and the route picker show the date and provide
     setSystemTime();
   }
 });
+
+test("retired Meta Muse Spark 1.3 Contributor is unavailable in pickers and route editors", () => {
+  const retired = inventory("meta-muse:muse-spark-1.3-contributor");
+  const freeAuth = { account: { id: "user", roles: ["user"] } } as InfluenceAuthState;
+  const freePicker = renderToStaticMarkup(<InfluenceAuthContext.Provider value={freeAuth}>
+    <ModelPreferencePicker value="default" inventory={[]} onChange={() => {}} />
+  </InfluenceAuthContext.Provider>);
+  expect(freePicker).not.toContain("muse-spark-1.3-contributor");
+  const savedPicker = renderToStaticMarkup(<InfluenceAuthContext.Provider value={freeAuth}>
+    <ModelPreferencePicker value={{ catalogId: retired.catalogId }} inventory={[]} onChange={() => {}} />
+  </InfluenceAuthContext.Provider>);
+  expect(savedPicker).toContain("Retired Dec 16, 2026 (UTC) · Provider recommends Meta Muse Spark 1.3");
+  expect(savedPicker).toContain("Unavailable for new games");
+  const entries = [{ catalogId: retired.catalogId, uiId: "primary", reasoningPolicy: "action-policy" as const }];
+  const route = renderToStaticMarkup(<ProviderRouteEditor entries={entries} activeRoute={entries}
+    models={[retired]} visualMode={false} onChange={() => {}} />);
+  expect(route).toContain("Retired Dec 16, 2026 (UTC) · Provider recommends Meta Muse Spark 1.3");
+  expect(route).toContain("Unavailable for new games");
+});
