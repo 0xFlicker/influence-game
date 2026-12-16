@@ -200,7 +200,7 @@ describe("Anonymous preview pool", () => {
     expect(llmCalls).toBe(1);
   });
 
-  test("pre-verification rate limit keys from trusted peer address so rotating forwarding headers cannot bypass /warm or direct raw-token POSTs", async () => {
+  test("pre-verification rate limit ignores malformed probes, isolates CloudFront viewers, and bounds aggregate ingress despite forwarding-header rotation", async () => {
     let verifyCalls = 0;
     const app = createAnonymousAgentCreationRoutes(db, async () => structuredClone(turn) as AnonymousCreationTurn, {
       verifyAnonymousHuman: async () => {
@@ -208,20 +208,72 @@ describe("Anonymous preview pool", () => {
         throw new Error("should reject before hitting verifier once limited");
       },
     });
-    const sendWarm = (i: number) =>
-      app.request(
+    // Malformed /warm probes must be rejected (400/403) without consuming verification quota.
+    for (let i = 0; i < 20; i++) {
+      const bad = await app.request(
         "/api/agent-profiles/anonymous/warm",
         {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            "cf-connecting-ip": `198.51.100.${i}`,
-            "x-forwarded-for": `203.0.113.${i}`,
+            "cloudfront-viewer-address": "203.0.113.5:41000",
           },
-          body: JSON.stringify({ turnstileToken: `warm-${randomUUID()}` }),
+          body: JSON.stringify({ wrong: "shape" }),
         },
         { clientAddress: "127.0.0.1" },
       );
+      expect(bad.status).toBe(400);
+    }
+    expect(verifyCalls).toBe(0);
+
+    // Per-viewer CloudFront limit caps a single viewer at 10/min without blocking another viewer on the same ingress.
+    for (let i = 0; i < 10; i++) {
+      await app.request(
+        "/api/agent-profiles/anonymous/warm",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "cloudfront-viewer-address": "203.0.113.5:41000",
+          },
+          body: JSON.stringify({ turnstileToken: `viewer1-${randomUUID()}` }),
+        },
+        { clientAddress: "127.0.0.1" },
+      );
+    }
+    expect(verifyCalls).toBe(10);
+    const viewer1Limited = await app.request(
+      "/api/agent-profiles/anonymous/warm",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "cloudfront-viewer-address": "203.0.113.5:41000",
+        },
+        body: JSON.stringify({ turnstileToken: `viewer1-extra-${randomUUID()}` }),
+      },
+      { clientAddress: "127.0.0.1" },
+    );
+    expect(viewer1Limited.status).toBe(429);
+    expect(verifyCalls).toBe(10);
+
+    // A second legitimate viewer on the same ingress is unaffected by viewer 1's cap.
+    const viewer2 = await app.request(
+      "/api/agent-profiles/anonymous/warm",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "cloudfront-viewer-address": "203.0.113.99:52000",
+        },
+        body: JSON.stringify({ turnstileToken: `viewer2-${randomUUID()}` }),
+      },
+      { clientAddress: "127.0.0.1" },
+    );
+    expect(viewer2.status).toBe(502);
+    expect(verifyCalls).toBe(11);
+
+    // Rotating caller-controlled forwarding headers cannot bypass the 600/min aggregate ingress circuit breaker.
     const sendRaw = (i: number) =>
       app.request(
         "/api/agent-profiles/anonymous",
@@ -230,8 +282,8 @@ describe("Anonymous preview pool", () => {
           headers: {
             "Content-Type": "application/json",
             "Idempotency-Key": randomUUID(),
-            "cf-connecting-ip": `198.51.100.${i}`,
-            "x-forwarded-for": `203.0.113.${i}`,
+            "cf-connecting-ip": `198.51.100.${i % 250}`,
+            "x-forwarded-for": `203.0.113.${i % 250}`,
           },
           body: JSON.stringify({
             message: "A quiet diplomat",
@@ -241,24 +293,15 @@ describe("Anonymous preview pool", () => {
         },
         { clientAddress: "127.0.0.1" },
       );
-
-    // Exhaust the 60/min bucket across /warm and direct raw POSTs while rotating spoofed IP headers every call.
-    for (let i = 0; i < 30; i++) {
-      await sendWarm(i);
-      await sendRaw(i + 100);
+    for (let i = 0; i < 589; i++) {
+      await sendRaw(i);
     }
-    expect(verifyCalls).toBe(60);
-
-    const limitedWarm = await sendWarm(250);
-    expect(limitedWarm.status).toBe(429);
-    expect(Number(limitedWarm.headers.get("Retry-After"))).toBeGreaterThan(0);
-    expect(await limitedWarm.json()).toMatchObject({ code: "rate_limited" });
-
-    const limitedRaw = await sendRaw(251);
+    expect(verifyCalls).toBe(600);
+    const limitedRaw = await sendRaw(999);
     expect(limitedRaw.status).toBe(429);
     expect(Number(limitedRaw.headers.get("Retry-After"))).toBeGreaterThan(0);
     expect(await limitedRaw.json()).toMatchObject({ code: "rate_limited" });
-    expect(verifyCalls).toBe(60);
+    expect(verifyCalls).toBe(600);
   });
 
   test("verifyAnonymousCreationHuman checks action house_anonymous_create and hostname against siteverify", async () => {
