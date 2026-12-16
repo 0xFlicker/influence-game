@@ -6,7 +6,11 @@ import { defaultCompetitionBackgroundId } from "@influence/engine/competitions/b
 import { schema, type DrizzleDB } from "../db/index.js";
 import { createSessionToken, type AuthEnv } from "../middleware/auth.js";
 import { createPuzzlerLibraryRoutes } from "../routes/puzzler-library.js";
-import { setPayloadObjectStoreForTests, storeBinary, storeJson } from "../services/payload-storage.js";
+import { createPuzzlerRoutes } from "../routes/puzzler.js";
+import { setPayloadObjectStoreForTests, storeBinary, storeImage, storeJson, storeText } from "../services/payload-storage.js";
+import { byteDigest, packageDigest } from "@influence/engine/competitions/package-integrity";
+import { operations, type OperationContracts } from "@influence/engine/competitions/protocol";
+import type { CompetitionManifest } from "@influence/engine/competitions/manifest";
 import {
   appendBuildActivity, recordBuildTrace, saveBuildWipSnapshot, upsertBuildRuntime,
 } from "../services/competitions/authoring/build-runtime.js";
@@ -29,6 +33,7 @@ beforeEach(async () => {
   setPayloadObjectStoreForTests(new MemoryPayloadStore());
   app = new Hono<AuthEnv>();
   app.route("/", createPuzzlerLibraryRoutes(db));
+  app.route("/", createPuzzlerRoutes(db));
 });
 
 afterEach(() => {
@@ -248,5 +253,265 @@ describe("Puzzler agentic build harness controls, telemetry, WIP resume, and rea
     const sseText = await sseRes.text();
     expect(sseText).toContain("event: snapshot");
     expect(sseText).toContain("Vault of Favors");
+  });
+
+  test("supports steer/queue_steer/clear_queued_steer controls, sanitized session image endpoints, and enriched library rooms/matchStats", async () => {
+    const op = await createOperatorHeaders(true);
+    const outsider = await createOperatorHeaders(false);
+    const otherOp = await createOperatorHeaders(true);
+
+    // 1. Create a build and simulate an active authoring session with room assets + visual critic PNGs
+    const createRes = await app.request("/api/admin/puzzler/builds", {
+      method: "POST",
+      headers: op.headers,
+      body: JSON.stringify({
+        requestId: randomUUID(),
+        brief: "A sealed bluffing game with visual gallery",
+        seatCount: 4,
+        outcome: { kind: "ranking" },
+        backgroundId: defaultCompetitionBackgroundId,
+        maxBuildAttempts: 2,
+      }),
+    });
+    expect(createRes.status).toBe(202);
+    const created = await createRes.json() as { id: string };
+
+    const [row] = await db.select().from(builds).where(eq(builds.id, created.id));
+    const loaded = await loadBuild(row!);
+    const roomPngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+    const criticPngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 5, 6, 7, 8]);
+    const roomRef = await storeImage(roomPngBytes, "image/png");
+    const criticRef = await storeImage(criticPngBytes, "image/png");
+    const storedRooms = await storeJson([{
+      asset: {
+        id: "main_arena", role: "background" as const, audience: "all" as const, path: "assets/main_arena.png",
+        sha256: `sha256:${"b".repeat(64)}` as `sha256:${string}`, byteLength: roomPngBytes.byteLength, mimeType: "image/png" as const,
+        width: 1280, height: 720,
+        provenance: { kind: "generated" as const, model: "test-model", promptHash: `sha256:${"c".repeat(64)}` as `sha256:${string}`, sourceAssetId: defaultCompetitionBackgroundId },
+      },
+      label: "Obsidian Council",
+      purpose: "Primary bidding floor",
+      bytesRef: roomRef,
+    }]);
+
+    await db.update(builds).set({
+      stage: "authoring",
+      checkpoint: await storeJson({
+        ...loaded.progress,
+        sessionTitle: "Obsidian Council",
+        roomAssets: storedRooms,
+        roomGenerationAttempted: true,
+        codex: { id: "sess_steer_1", deadline: Date.now() + 20 * 60_000, accounted: 0.2, tokenEstimate: 0.2 },
+      }),
+    }).where(eq(builds.id, created.id));
+    await upsertBuildRuntime(db, created.id, {
+      sessionTitle: "Obsidian Council",
+      workspaceId: "sess_steer_1",
+      workspaceStatus: "active",
+      workspaceDeadlineAt: new Date(Date.now() + 20 * 60_000),
+      activeModel: "openai:gpt-6.1-terra",
+      activeReasoning: "medium",
+    });
+
+    // Historical room entry (no images field on entry -> hydrated from progress.roomAssets!) + visual critic snapshot entry
+    await appendBuildActivity(db, created.id, [
+      {
+        id: "stage:rooms:done",
+        at: new Date().toISOString(),
+        stage: "designing",
+        kind: "stage",
+        status: "completed",
+        title: "Generated 1 custom room background",
+      },
+      {
+        id: "visual_critic:snapshots:1",
+        at: new Date().toISOString(),
+        stage: "checking",
+        phase: "visual_critic",
+        kind: "stage",
+        status: "completed",
+        title: "Captured 1 visual preview render for critic",
+        images: [{
+          id: "vc-1-desktop",
+          label: "Round 2 · Desktop (1280×720)",
+          caption: "Desktop viewport",
+          viewport: "desktop",
+          mimeType: "image/png",
+          width: 1280,
+          height: 720,
+          ref: criticRef,
+        }],
+      },
+    ]);
+
+    // 2. Queue steering (Ctrl+Enter) without pausing
+    const queueRes = await app.request(`/api/admin/puzzler/builds/${created.id}/controls`, {
+      method: "POST",
+      headers: op.headers,
+      body: JSON.stringify({
+        action: "queue_steer",
+        steeringNote: "Show bids per round clearly in the ledger.",
+        reasoning: "high",
+      }),
+    });
+    expect(queueRes.status).toBe(200);
+    const queuedBuild = await queueRes.json() as { live: { pauseRequested?: boolean } };
+    expect(queuedBuild.live.pauseRequested).toBeFalsy();
+
+    let actBody = await (await app.request(`/api/admin/puzzler/builds/${created.id}/activity`, { headers: op.headers })).json() as {
+      queuedSteering?: { steeringNote?: string; nextReasoning?: string; autoContinue?: boolean } | null;
+      entries: Array<{ id: string; images?: Array<{ id: string; label: string; url: string; ref?: unknown }> }>;
+    };
+    expect(actBody.queuedSteering?.steeringNote).toBe("Show bids per round clearly in the ledger.");
+    expect(actBody.queuedSteering?.nextReasoning).toBe("high");
+    expect(actBody.queuedSteering?.autoContinue).toBe(false);
+
+    // Clear queued steer
+    const clearRes = await app.request(`/api/admin/puzzler/builds/${created.id}/controls`, {
+      method: "POST",
+      headers: op.headers,
+      body: JSON.stringify({ action: "clear_queued_steer" }),
+    });
+    expect(clearRes.status).toBe(200);
+    actBody = await (await app.request(`/api/admin/puzzler/builds/${created.id}/activity`, { headers: op.headers })).json() as typeof actBody;
+    expect(actBody.queuedSteering).toBeNull();
+
+    // 3. Immediate steer (Enter) requests pause + sets autoContinue: true
+    const steerRes = await app.request(`/api/admin/puzzler/builds/${created.id}/controls`, {
+      method: "POST",
+      headers: op.headers,
+      body: JSON.stringify({
+        action: "steer",
+        steeringNote: "Stop and switch the scoreboard layout.",
+        reasoning: "medium",
+      }),
+    });
+    expect(steerRes.status).toBe(200);
+    const steeredBuild = await steerRes.json() as { live: { pauseRequested?: boolean } };
+    expect(steeredBuild.live.pauseRequested).toBe(true);
+
+    actBody = await (await app.request(`/api/admin/puzzler/builds/${created.id}/activity`, { headers: op.headers })).json() as typeof actBody;
+    expect(actBody.queuedSteering?.steeringNote).toBe("Stop and switch the scoreboard layout.");
+    expect(actBody.queuedSteering?.autoContinue).toBe(true);
+
+    // 4. Activity images expose sanitized URLs (never raw ref) and serve exact bytes with auth gates
+    const roomEntry = actBody.entries.find(e => e.id === "stage:rooms:done");
+    expect(roomEntry?.images).toHaveLength(1);
+    expect(roomEntry?.images?.[0]?.label).toBe("Obsidian Council");
+    expect(roomEntry?.images?.[0]?.url).toContain(`/api/admin/puzzler/builds/${created.id}/images/room-main_arena-0`);
+    expect(roomEntry?.images?.[0]?.ref).toBeUndefined();
+
+    const criticEntry = actBody.entries.find(e => e.id === "visual_critic:snapshots:1");
+    expect(criticEntry?.images).toHaveLength(1);
+    expect(criticEntry?.images?.[0]?.url).toContain(`/api/admin/puzzler/builds/${created.id}/images/vc-1-desktop`);
+    expect(criticEntry?.images?.[0]?.ref).toBeUndefined();
+
+    // Serve room image & visual critic image to owner operator
+    const roomImgRes = await app.request(roomEntry!.images![0]!.url, { headers: op.headers });
+    expect(roomImgRes.status).toBe(200);
+    expect(roomImgRes.headers.get("content-type")).toBe("image/png");
+    expect(new Uint8Array(await roomImgRes.arrayBuffer())).toEqual(roomPngBytes);
+
+    const criticImgRes = await app.request(criticEntry!.images![0]!.url, { headers: op.headers });
+    expect(criticImgRes.status).toBe(200);
+    expect(new Uint8Array(await criticImgRes.arrayBuffer())).toEqual(criticPngBytes);
+
+    // Auth & missing-image checks
+    expect((await app.request(criticEntry!.images![0]!.url, { headers: outsider.headers })).status).toBe(403);
+    expect((await app.request(criticEntry!.images![0]!.url, { headers: otherOp.headers })).status).toBe(404);
+    expect((await app.request(`/api/admin/puzzler/builds/${created.id}/images/does-not-exist`, { headers: op.headers })).status).toBe(404);
+
+    // 5. Enriched library returns slug, rooms[], matchStats, and serves version room media
+    const roomAssetBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 8, 7, 6]);
+    const roomAssetSha = byteDigest(roomAssetBytes);
+    const dummySha = `sha256:${"d".repeat(64)}` as `sha256:${string}`;
+    const emptySchema = { type: "object", properties: {}, required: [], additionalProperties: false };
+    const contracts = Object.fromEntries(
+      operations.map(opName => [opName, { inputSchema: emptySchema, outputSchema: emptySchema }]),
+    ) as OperationContracts;
+    const manifestWithRoom: CompetitionManifest = {
+      protocolVersion: 1,
+      sdkVersion: "3",
+      packageId: "vault-counter",
+      title: "Vault Counter",
+      version: "1.0.0",
+      handoffDigest: dummySha,
+      buildImage: dummySha,
+      runtimeImage: dummySha,
+      platform: "wasm32",
+      rendererDigest: dummySha,
+      entries: { rules: "rules.js", context: "context.js", presentation: "presentation.js" },
+      files: [
+        { path: "rules.js", role: "rules", sha256: dummySha, byteLength: 1 },
+        { path: "context.js", role: "context", sha256: dummySha, byteLength: 1 },
+        { path: "presentation.js", role: "presentation", sha256: dummySha, byteLength: 1 },
+        { path: "assets/main_arena.png", role: "asset", sha256: roomAssetSha, byteLength: roomAssetBytes.byteLength },
+      ],
+      contracts,
+      game: {
+        seatCount: 4,
+        criteriaId: "score",
+        tiePolicyId: "ties",
+        config: {},
+        communication: [],
+      },
+      presentation: {
+        version: 3,
+        viewContract: "scene.v1",
+        backgroundAssetId: "main_arena",
+        assets: [{
+          id: "main_arena",
+          role: "background",
+          audience: "all",
+          path: "assets/main_arena.png",
+          sha256: roomAssetSha,
+          byteLength: roomAssetBytes.byteLength,
+          mimeType: "image/png",
+          width: 1280,
+          height: 720,
+          provenance: { kind: "library", libraryId: defaultCompetitionBackgroundId },
+        }],
+      },
+    };
+    const versionDigest = packageDigest(manifestWithRoom);
+    await db.insert(schema.competitions).values({
+      id: "vault-counter",
+      slug: "vault-counter",
+      title: "Vault Counter",
+      ownerId: op.userId,
+      specification: await storeText("Spec"),
+    });
+    await db.insert(schema.competitionVersions).values({
+      digest: versionDigest,
+      competitionId: "vault-counter",
+      version: 1,
+      status: "candidate",
+      manifest: await storeJson(manifestWithRoom),
+      files: await storeJson([{ path: "assets/main_arena.png", body: await storeBinary(roomAssetBytes) }]),
+      qualification: await storeJson({ checked: true, checkedOutcome: { kind: "ranking" } }),
+    });
+
+    const libRes = await app.request("/api/admin/puzzler/library", { headers: op.headers });
+    expect(libRes.status).toBe(200);
+    const lib = await libRes.json() as {
+      versions: Array<{
+        digest: string;
+        slug: string;
+        rooms: Array<{ id: string; url: string }>;
+        matchStats: { total: number; running: number; interrupted: number; completed: number };
+      }>;
+    };
+    const installedItem = lib.versions.find(v => v.digest === versionDigest);
+    expect(installedItem?.slug).toBe("vault-counter");
+    expect(installedItem?.rooms).toHaveLength(1);
+    expect(installedItem?.rooms[0]?.url).toContain(`/api/admin/puzzler/versions/${encodeURIComponent(versionDigest)}/rooms/main_arena`);
+    expect(installedItem?.matchStats).toEqual({ total: 0, running: 0, interrupted: 0, completed: 0 });
+
+    const verRoomRes = await app.request(installedItem!.rooms[0]!.url, { headers: op.headers });
+    expect(verRoomRes.status).toBe(200);
+    expect(verRoomRes.headers.get("content-type")).toBe("image/png");
+    expect(new Uint8Array(await verRoomRes.arrayBuffer())).toEqual(roomAssetBytes);
+    expect((await app.request(installedItem!.rooms[0]!.url, { headers: outsider.headers })).status).toBe(403);
+    expect((await app.request(`/api/admin/puzzler/versions/${encodeURIComponent(versionDigest)}/rooms/missing`, { headers: op.headers })).status).toBe(404);
   });
 });

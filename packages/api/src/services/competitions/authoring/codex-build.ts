@@ -169,6 +169,7 @@ export async function implementInSandbox(
 }
 
 export type CodexProgress = Pick<BuildCheckpoint, "codex" | "model" | "estimatedCostUsd" | "unpricedAttempts" | "draft" | "wipDraft" | "diagnostic">
+  & Partial<Pick<BuildCheckpoint, "extraAttempts" | "authoringPhase" | "models" | "reasoning">>
   & { calls: { implement: number }; criticCalls?: { engine: number; visual: number; render: number } };
 export interface CodexSession {
   current(): { id: string; stage: string; ownerEpoch: string | null };
@@ -598,6 +599,37 @@ export async function runCodexSubmission(db: DrizzleDB, session: CodexSession, s
     }
     await session.save("compiling", evidence);
   } else if (stop) {
+    if (trackRuntime && paused) {
+      const pending = await readBuildPendingControls(db, buildId);
+      if (pending?.autoContinue) {
+        progress.extraAttempts = (progress.extraAttempts ?? 0) + 1;
+        const isRenderingPhase = progress.authoringPhase === "rendering" || progress.authoringPhase === "visual_critic";
+        if (pending.nextModel) {
+          if (progress.models) {
+            if (isRenderingPhase) progress.models.rendering = pending.nextModel;
+            else progress.models.engine = pending.nextModel;
+          }
+          if (!isRenderingPhase) progress.model = pending.nextModel;
+        }
+        if (pending.nextReasoning) {
+          progress.reasoning = progress.reasoning ?? { planning: "medium", engine: "medium", rendering: "medium", validator: "medium" };
+          if (isRenderingPhase) progress.reasoning.rendering = pending.nextReasoning;
+          else progress.reasoning.engine = pending.nextReasoning;
+        }
+        delete progress.diagnostic;
+        await upsertBuildRuntime(db, buildId, {
+          workspaceStatus: "active",
+          pauseRequestedAt: null,
+          workspaceExpiresAt: new Date(Date.now() + HOSTED_WORKSPACE_IDLE_MINUTES * 60_000),
+          ...(pending.nextModel ? { activeModel: pending.nextModel } : {}),
+          ...(pending.nextReasoning ? { activeReasoning: pending.nextReasoning } : {}),
+          liveStep: "Applying operator steering",
+          liveSpendMicrousd: Math.round(progress.estimatedCostUsd * 1_000_000),
+        });
+        await session.save("authoring", evidence);
+        return;
+      }
+    }
     const wipSuffix = salvagedWip ? " A recoverable WIP snapshot was saved." : "";
     progress.diagnostic = stop + wipSuffix;
     if (trackRuntime && !paused && !timedOut) {

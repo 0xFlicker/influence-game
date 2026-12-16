@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { HouseSelect, type HouseSelectBadgeTone, type HouseSelectOption } from "@/components/house-select";
 import { ModelCombobox } from "@/components/model-combobox";
@@ -156,6 +157,7 @@ export function useBuildLiveFeed(
 
   return {
     entries: activity?.entries ?? [],
+    queuedSteering: activity?.queuedSteering ?? null,
     updatedAt: activity?.updatedAt ?? build.live?.updatedAt,
     streamConnected: effectiveStreamConnected,
     loading: !activity && polled.isPending,
@@ -319,16 +321,24 @@ export function BuildSessionSummaryCard({
             </span>
           )}
         </div>
-        <button
-          type="button"
-          onClick={() => onOpenConsole("stream")}
-          className="inline-flex items-center gap-1.5 rounded-md border border-indigo-400/40 bg-indigo-500/15 px-3 py-1.5 text-xs font-medium text-indigo-100 transition hover:border-indigo-300/60 hover:bg-indigo-500/25"
-        >
-          <svg width="13" height="13" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-            <path d="M12.5 3.5h4v4M7.5 16.5h-4v-4M16.5 3.5l-5 5M3.5 16.5l5-5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-          Open full console
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Link
+            href={`/admin/puzzler/builds/${encodeURIComponent(build.id)}`}
+            className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/[0.04] px-2.5 py-1.5 text-xs font-medium text-white/85 transition hover:border-white/30 hover:bg-white/[0.08] hover:text-white"
+          >
+            Open session ↗
+          </Link>
+          <button
+            type="button"
+            onClick={() => onOpenConsole("stream")}
+            className="inline-flex items-center gap-1.5 rounded-md border border-indigo-400/40 bg-indigo-500/15 px-3 py-1.5 text-xs font-medium text-indigo-100 transition hover:border-indigo-300/60 hover:bg-indigo-500/25"
+          >
+            <svg width="13" height="13" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M12.5 3.5h4v4M7.5 16.5h-4v-4M16.5 3.5l-5 5M3.5 16.5l5-5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+            Open full console
+          </button>
+        </div>
       </div>
 
       {/* Key telemetry metrics */}

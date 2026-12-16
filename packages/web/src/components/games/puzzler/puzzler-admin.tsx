@@ -105,7 +105,7 @@ export function PuzzlerAdmin() {
   </div>;
 }
 
-function MatchForm({ version, agents, models, houseDefault, loadingChoices, canProduce, highlighted }: {
+export function MatchForm({ version, agents, models, houseDefault, loadingChoices, canProduce, highlighted }: {
   version: PuzzlerVersion; agents: SavedAgent[]; models: ProviderModelInventoryEntry[]; houseDefault?: string; loadingChoices: boolean; canProduce: boolean; highlighted?: boolean;
 }) {
   const session = useAdminSession(), client = useQueryClient();

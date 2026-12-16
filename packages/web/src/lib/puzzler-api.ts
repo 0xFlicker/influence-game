@@ -12,7 +12,36 @@ export interface PuzzlerCastMember { id: string; name: string; avatarUrl: string
 export interface PuzzlerAsset { id: string; role: "background"; sha256: string; byteLength: number; mimeType: string; width: number; height: number; provenance: {kind: "library"; libraryId: string} | {kind: "generated"; jobId: string; requestDigest: string}; url: string }
 export type PuzzlerAudience = { kind: "combined" | "public" | "operator" } | { kind: "seat"; playerId: string };
 export interface PuzzlerSource { gameId: string; versionDigest: string; rendererDigest: string; sourceDigest: string; audience: PuzzlerAudience; status: string; seats: PuzzlerCastMember[]; moments: SceneMoment[]; assets?: PuzzlerAsset[] }
-export interface PuzzlerVersion { digest: string; competitionId: string; title: string; version: number; status: "candidate" | "qualified" | "rejected"; checked: boolean; checkedOutcome: HouseCommission["outcome"] | null; playerCount: number; criteriaId: string; tiePolicyId: string }
+export interface PuzzlerVersionRoom {
+  id: string;
+  mimeType: string;
+  width: number;
+  height: number;
+  provenance: PuzzlerAsset["provenance"];
+  url: string;
+}
+export interface PuzzlerVersionMatchStats {
+  total: number;
+  running: number;
+  interrupted: number;
+  completed: number;
+}
+export interface PuzzlerVersion {
+  digest: string;
+  competitionId: string;
+  slug?: string;
+  createdAt?: string;
+  title: string;
+  version: number;
+  status: "candidate" | "qualified" | "rejected";
+  checked: boolean;
+  checkedOutcome: HouseCommission["outcome"] | null;
+  playerCount: number;
+  criteriaId: string;
+  tiePolicyId: string;
+  rooms?: PuzzlerVersionRoom[];
+  matchStats?: PuzzlerVersionMatchStats;
+}
 export const canPlayPuzzlerVersion = (version?: PuzzlerVersion) => version?.status === "qualified" ||
   Boolean(version?.status === "candidate" && version.checked && version.checkedOutcome);
 export type HouseCastPersona = (typeof HOUSE_CAST)[number]["personality"];
@@ -178,6 +207,16 @@ export type PuzzlerBuildActivityKind =
   | "control"
   | "diagnostic";
 
+export interface PuzzlerBuildActivityImage {
+  id: string;
+  label: string;
+  caption?: string;
+  viewport?: "desktop" | "portrait";
+  width?: number;
+  height?: number;
+  url: string;
+}
+
 export interface PuzzlerBuildActivityEntry {
   id: string;
   at: string;
@@ -193,6 +232,15 @@ export interface PuzzlerBuildActivityEntry {
   durationMs?: number | null;
   output?: string;
   text?: string;
+  images?: PuzzlerBuildActivityImage[];
+}
+
+export interface PuzzlerQueuedSteering {
+  steeringNote?: string;
+  nextModel?: string;
+  nextReasoning?: PuzzlerBuildReasoningEffort;
+  autoContinue?: boolean;
+  requestedAt?: string;
 }
 
 export interface PuzzlerBuildActivityResponse {
@@ -200,6 +248,7 @@ export interface PuzzlerBuildActivityResponse {
   updatedAt: string;
   entries: PuzzlerBuildActivityEntry[];
   live?: PuzzlerBuildLiveSummary;
+  queuedSteering?: PuzzlerQueuedSteering | null;
 }
 
 export interface PuzzlerBuildTraceResponse {
@@ -223,6 +272,13 @@ export type PuzzlerBuildControlPayload =
   | { action: "update_budget"; maxBuildCostUsd: number | null }
   | { action: "pause" }
   | {
+      action: "steer" | "queue_steer";
+      steeringNote: string;
+      model?: string;
+      reasoning?: PuzzlerBuildReasoningEffort;
+    }
+  | { action: "clear_queued_steer" }
+  | {
       action: "continue";
       addMinutes?: number;
       maxBuildCostUsd?: number | null;
@@ -231,6 +287,9 @@ export type PuzzlerBuildControlPayload =
       steeringNote?: string;
     }
   | { action: "discard_workspace" };
+
+export const getPuzzlerBuild = (id: string, signal?: AbortSignal) =>
+  apiFetch<PuzzlerBuild>(buildPath(id), { signal, cache: "no-store" });
 
 export const applyPuzzlerBuildControl = (id: string, payload: PuzzlerBuildControlPayload) =>
   apiFetch<PuzzlerBuild>(buildControlsPath(id), {

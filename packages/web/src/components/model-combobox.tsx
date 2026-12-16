@@ -7,7 +7,7 @@ import {
 } from "@floating-ui/react";
 import styles from "./model-combobox.module.css";
 
-export function ModelCombobox({ label, value, options, onChange, onOpen, inputRef, disabled = false }: {
+export function ModelCombobox({ label, value, options, onChange, onOpen, inputRef, disabled = false, hideLabel = false }: {
   label: string;
   value: string;
   options: readonly { value: string; label: string; detail?: string; disabled?: boolean }[];
@@ -15,6 +15,7 @@ export function ModelCombobox({ label, value, options, onChange, onOpen, inputRe
   onOpen?: () => void;
   inputRef?: Ref<HTMLInputElement>;
   disabled?: boolean;
+  hideLabel?: boolean;
 }) {
   const id = useId();
   const input = useRef<HTMLInputElement>(null);
@@ -64,7 +65,7 @@ export function ModelCombobox({ label, value, options, onChange, onOpen, inputRe
   }
 
   return <div className={styles.field}>
-    <label htmlFor={id} className={styles.label}>{label}</label>
+    <label htmlFor={id} className={hideLabel ? "sr-only" : styles.label}>{label}</label>
     <div ref={setPositionReference} className={styles.control}>
       {/* eslint-disable-next-line react-hooks/refs -- Floating UI combines event callbacks; these read refs only during interaction. */}
       <input {...getReferenceProps({

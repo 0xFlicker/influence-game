@@ -220,3 +220,27 @@ export async function readPuzzlerMedia(
   if (regenerated) return { bytes: regenerated.bytes, mimeType: regenerated.mimeType };
   return readPackageAsset();
 }
+
+/** Operator read of a version's room media asset (checking regenerated plates first, then frozen package files). */
+export async function readCompetitionVersionMedia(
+  db: Pick<DrizzleDB, "select">,
+  versionDigest: string,
+  assetId: string,
+): Promise<{ bytes: Buffer; mimeType: string } | null> {
+  const [version] = await db.select().from(schema.competitionVersions).where(eq(schema.competitionVersions.digest, versionDigest));
+  if (!version) return null;
+  const manifest = await readJson(version.manifest) as CompetitionManifest;
+  if (packageDigest(manifest) !== versionDigest) return null;
+  const asset = manifest.presentation?.assets.find(value => value.id === assetId);
+  if (!asset) return null;
+  const regenAssetId = asset.id === "spatial_background" ? "main_arena" : asset.id;
+  const regenerated = (await findRegeneratedRoom(db, versionDigest, asset.id))
+    ?? (regenAssetId !== asset.id ? await findRegeneratedRoom(db, versionDigest, regenAssetId) : null);
+  if (regenerated) return { bytes: regenerated.bytes, mimeType: regenerated.mimeType };
+  const files = await readJson(version.files) as { path: string; body: StoredPayload<Buffer> }[];
+  const refs = files.filter(file => file.path === asset.path);
+  if (refs.length !== 1) return null;
+  const bytes = await readPayload(refs[0]!.body);
+  if (bytes.byteLength !== asset.byteLength || byteDigest(bytes) !== asset.sha256) return null;
+  return { bytes, mimeType: asset.mimeType };
+}

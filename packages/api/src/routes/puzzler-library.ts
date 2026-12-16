@@ -12,7 +12,8 @@ import { objectSchema } from "@influence/engine/competitions/schemas";
 import { createPresentationFeedback, cancelPresentationFeedback, listPresentationFeedback } from "../services/puzzler/feedback";
 import { listPresentationRevisions, updatePresentation } from "../services/puzzler/revisions";
 import { defaultBuilderModels, defaultBuilderReasoning, eligibleBuilderModels } from "../services/competitions/authoring/build-provider";
-import { applyBuildControl, readBuildActivity, readBuildTrace } from "../services/competitions/authoring/build-controls";
+import { applyBuildControl, readBuildActivity, readBuildImage, readBuildTrace } from "../services/competitions/authoring/build-controls";
+import { readCompetitionVersionMedia } from "../services/puzzler/presentation-assets";
 import { cancelBuild, createBuild, DEFAULT_WORKSPACE_MINUTES, listBuilds, readBuild, readBuildBrief } from "../services/competitions/authoring/build-store";
 import { regenerateVersionRooms } from "../services/competitions/authoring/room-generator";
 import { maxPackageBytes } from "../services/competitions/portable-package";
@@ -60,6 +61,27 @@ export function createPuzzlerLibraryRoutes(db: DrizzleDB) {
   app.get(`${base}/builds/:id/activity`, ...operator, async c => {
     c.header("Cache-Control", "private, no-store");
     return c.json(await readBuildActivity(db, c.get("user").id, c.req.param("id")));
+  });
+  app.get(`${base}/builds/:id/images/:imageId`, ...operator, async c => {
+    const { bytes, mimeType } = await readBuildImage(db, c.get("user").id, c.req.param("id"), c.req.param("imageId"));
+    return new Response(new Uint8Array(bytes), {
+      headers: {
+        "Content-Type": mimeType,
+        "Cache-Control": "private, max-age=300",
+        "X-Content-Type-Options": "nosniff",
+      },
+    });
+  });
+  app.get(`${base}/versions/:digest/rooms/:assetId`, ...operator, async c => {
+    const media = await readCompetitionVersionMedia(db, c.req.param("digest"), c.req.param("assetId"));
+    if (!media) return c.json({ error: "Room asset not found" }, 404);
+    return new Response(new Uint8Array(media.bytes), {
+      headers: {
+        "Content-Type": media.mimeType,
+        "Cache-Control": "private, max-age=300",
+        "X-Content-Type-Options": "nosniff",
+      },
+    });
   });
   app.get(`${base}/builds/:id/trace`, ...operator, async c => {
     c.header("Cache-Control", "private, no-store");

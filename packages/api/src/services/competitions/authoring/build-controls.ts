@@ -5,13 +5,14 @@ import { assertCompetitionOperator } from "../../puzzler/access";
 import { PuzzlerError } from "../../puzzler/journal";
 import { decodePuzzlerRequest } from "../../puzzler/operations";
 import { schedulePuzzlerJob } from "../../cloud-job-dispatcher";
-import { storeJson } from "../../payload-storage";
+import { readJson, readPayload, storeJson } from "../../payload-storage";
 import {
   BUILD_REASONING_EFFORTS, eligibleBuilderModels, type BuildReasoningEffort,
 } from "./build-provider";
 import {
-  appendBuildActivity, readBuildActivityDoc, readBuildRuntime, readBuildTraceDoc,
+  appendBuildActivity, readBuildActivityDoc, readBuildPendingControls, readBuildRuntime, readBuildTraceDoc,
   resolveEffectiveBudgetUsd, toBuildLiveSummary, upsertBuildRuntime, writeBuildPendingControls,
+  type BuildActivityEntry, type BuildActivityImage,
 } from "./build-runtime";
 import {
   builds, DEFAULT_WORKSPACE_MINUTES, loadBuild, MAX_WORKSPACE_MINUTES, summarizeBuildRow,
@@ -47,10 +48,28 @@ const discardSchema = objectSchema({
   action: { const: "discard_workspace" },
 });
 
+const steerSchema = objectSchema({
+  action: { enum: ["steer", "queue_steer"] },
+  steeringNote: { type: "string", minLength: 1, maxLength: 4000 },
+  model: { type: "string", minLength: 1, maxLength: 120 },
+  reasoning: { enum: [...BUILD_REASONING_EFFORTS] },
+}, ["model", "reasoning"]);
+
+const clearQueuedSteerSchema = objectSchema({
+  action: { const: "clear_queued_steer" },
+});
+
 type BuildControlBody =
   | { action: "extend_time"; addMinutes: number }
   | { action: "update_budget"; maxBuildCostUsd: number | null }
   | { action: "pause" }
+  | {
+      action: "steer" | "queue_steer";
+      steeringNote: string;
+      model?: string;
+      reasoning?: BuildReasoningEffort;
+    }
+  | { action: "clear_queued_steer" }
   | {
       action: "continue";
       addMinutes?: number;
@@ -69,6 +88,8 @@ function parseControlRequest(body: unknown): BuildControlBody {
   if (action === "extend_time") return decodePuzzlerRequest(extendSchema, body, "extend build time");
   if (action === "update_budget") return decodePuzzlerRequest(budgetSchema, body, "update build budget");
   if (action === "pause") return decodePuzzlerRequest(pauseSchema, body, "pause build");
+  if (action === "steer" || action === "queue_steer") return decodePuzzlerRequest(steerSchema, body, "steer build");
+  if (action === "clear_queued_steer") return decodePuzzlerRequest(clearQueuedSteerSchema, body, "clear queued guidance");
   if (action === "continue") return decodePuzzlerRequest(continueSchema, body, "continue build");
   if (action === "discard_workspace") return decodePuzzlerRequest(discardSchema, body, "discard workspace");
   throw new PuzzlerError("Unsupported build control action.", 400);
@@ -161,6 +182,68 @@ export async function applyBuildControl(db: DrizzleDB, ownerId: string, id: stri
     return summarizeBuildRow(db, row);
   }
 
+  if (control.action === "steer" || control.action === "queue_steer") {
+    const trimmed = control.steeringNote.trim();
+    if (!trimmed) {
+      throw new PuzzlerError("Enter guidance for the agent before submitting.", 400);
+    }
+    if (control.action === "steer" && row.stage !== "authoring") {
+      throw new PuzzlerError("Immediate steering is only available while Codex is actively authoring. Queue guidance or continue once paused.", 409);
+    }
+    if (control.action === "queue_steer" && !activeStages.has(row.stage)) {
+      throw new PuzzlerError("Queued guidance is only available while a build is running.", 409);
+    }
+    if (control.model) {
+      const eligible = await eligibleBuilderModels(db);
+      if (!eligible.some(item => item.catalogId === control.model)) {
+        throw new PuzzlerError(`Selected model (${control.model}) is not an eligible OpenAI 6+ builder model.`, 400);
+      }
+    }
+    const immediate = control.action === "steer";
+    await writeBuildPendingControls(db, id, {
+      steeringNote: trimmed,
+      ...(control.model ? { nextModel: control.model } : {}),
+      ...(control.reasoning ? { nextReasoning: control.reasoning } : {}),
+      autoContinue: immediate,
+      requestedAt: new Date(now).toISOString(),
+    });
+    if (immediate) {
+      await upsertBuildRuntime(db, id, {
+        pauseRequestedAt: new Date(now),
+        liveStep: "Steering requested · pivoting current turn",
+      });
+    }
+    const detailParts = [
+      ...(control.model ? [`model ${control.model}`] : []),
+      ...(control.reasoning ? [`reasoning ${control.reasoning}`] : []),
+    ];
+    await appendBuildActivity(db, id, [{
+      id: `control:${control.action}:${now}`,
+      at: new Date(now).toISOString(),
+      stage: row.stage,
+      kind: "control",
+      status: immediate ? "in_progress" : "info",
+      title: immediate
+        ? `Operator steered session${detailParts.length ? ` (${detailParts.join(" · ")})` : ""}`
+        : `Queued guidance for next turn${detailParts.length ? ` (${detailParts.join(" · ")})` : ""}`,
+      text: trimmed,
+    }]);
+    return summarizeBuildRow(db, row);
+  }
+
+  if (control.action === "clear_queued_steer") {
+    await writeBuildPendingControls(db, id, null);
+    await appendBuildActivity(db, id, [{
+      id: `control:clear_steer:${now}`,
+      at: new Date(now).toISOString(),
+      stage: row.stage,
+      kind: "control",
+      status: "info",
+      title: "Cleared queued guidance",
+    }]);
+    return summarizeBuildRow(db, row);
+  }
+
   if (control.action === "discard_workspace") {
     if (activeStages.has(row.stage)) {
       throw new PuzzlerError("Pause or cancel the build before discarding its workspace.", 409);
@@ -186,6 +269,9 @@ export async function applyBuildControl(db: DrizzleDB, ownerId: string, id: stri
   }
 
   // action === "continue": Warm-resume (or auto-cold-reseed if container expired) a paused/timed-out build in place!
+  if (control.action !== "continue") {
+    throw new PuzzlerError("Unsupported build control action.", 400);
+  }
   if (!["needs_revision", "failed"].includes(row.stage)) {
     throw new PuzzlerError("Only a paused, timed-out, or stopped build can be continued.", 409);
   }
@@ -316,18 +402,88 @@ export async function applyBuildControl(db: DrizzleDB, ownerId: string, id: stri
   return summarizeBuildRow(db, updatedRow);
 }
 
+async function fallbackRoomActivityImages(row: Awaited<ReturnType<typeof requireOwnedBuild>>): Promise<BuildActivityImage[]> {
+  try {
+    const { progress } = await loadBuild(row);
+    if (!progress.roomAssets) return [];
+    const storedRooms = await readJson(progress.roomAssets);
+    return storedRooms.map((room, idx) => ({
+      id: `room-${room.asset.id}-${idx}`,
+      label: room.label,
+      caption: room.purpose,
+      viewport: "desktop" as const,
+      width: room.asset.width,
+      height: room.asset.height,
+      mimeType: room.asset.mimeType,
+      ref: room.bytesRef,
+    }));
+  } catch {
+    return [];
+  }
+}
+
+function serializeActivityEntry(buildId: string, entry: BuildActivityEntry) {
+  const { images, ...rest } = entry;
+  return {
+    ...rest,
+    ...(images && images.length > 0
+      ? {
+          images: images.map(img => ({
+            id: img.id,
+            label: img.label,
+            ...(img.caption ? { caption: img.caption } : {}),
+            ...(img.viewport ? { viewport: img.viewport } : {}),
+            ...(img.width ? { width: img.width } : {}),
+            ...(img.height ? { height: img.height } : {}),
+            url: `/api/admin/puzzler/builds/${encodeURIComponent(buildId)}/images/${encodeURIComponent(img.id)}`,
+          })),
+        }
+      : {}),
+  };
+}
+
 export async function readBuildActivity(db: DrizzleDB, ownerId: string, id: string) {
-  await requireOwnedBuild(db, ownerId, id);
-  const [doc, runtime] = await Promise.all([
+  const row = await requireOwnedBuild(db, ownerId, id);
+  const [doc, runtime, pending] = await Promise.all([
     readBuildActivityDoc(db, id),
     readBuildRuntime(db, id),
+    readBuildPendingControls(db, id),
   ]);
+  const hasAnyRoomImages = doc.entries.some(entry => entry.id === "stage:rooms:done" && entry.images && entry.images.length > 0);
+  const fallbackRooms = !hasAnyRoomImages ? await fallbackRoomActivityImages(row) : [];
+  const hydrated = doc.entries.map(entry => {
+    if (entry.id === "stage:rooms:done" && (!entry.images || entry.images.length === 0) && fallbackRooms.length > 0) {
+      return { ...entry, images: fallbackRooms };
+    }
+    return entry;
+  });
   return {
     buildId: id,
     updatedAt: doc.updatedAt,
-    entries: doc.entries,
+    entries: hydrated.map(entry => serializeActivityEntry(id, entry)),
     live: toBuildLiveSummary(runtime),
+    queuedSteering: pending ?? null,
   };
+}
+
+export async function readBuildImage(db: DrizzleDB, ownerId: string, buildId: string, imageId: string): Promise<{ bytes: Buffer; mimeType: string }> {
+  const row = await requireOwnedBuild(db, ownerId, buildId);
+  const doc = await readBuildActivityDoc(db, buildId);
+  let target: BuildActivityImage | undefined;
+  for (const entry of doc.entries) {
+    const found = entry.images?.find(img => img.id === imageId);
+    if (found) {
+      target = found;
+      break;
+    }
+  }
+  if (!target) {
+    const fallbackRooms = await fallbackRoomActivityImages(row);
+    target = fallbackRooms.find(img => img.id === imageId);
+  }
+  if (!target) throw new PuzzlerError("Build image not found", 404);
+  const bytes = await readPayload(target.ref);
+  return { bytes, mimeType: target.mimeType ?? "image/png" };
 }
 
 export async function readBuildTrace(db: DrizzleDB, ownerId: string, id: string) {

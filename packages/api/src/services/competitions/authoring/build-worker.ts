@@ -7,7 +7,7 @@ import type { CompetitionMediaAsset } from "@influence/engine/competitions/manif
 import { canonicalDigest } from "@influence/engine/competitions/schemas";
 import type { DrizzleDB } from "../../../db";
 import { CandidateCompilationError, typecheckPluginSources } from "../../../competition-sandbox/compiler";
-import { readJson, readPayload, storeJson, storePayload } from "../../payload-storage";
+import { readJson, readPayload, storeImage, storeJson, storePayload } from "../../payload-storage";
 import { sanitizedPuzzlerDiagnostic } from "../../puzzler/failure";
 import { assertCompetitionOperator } from "../../puzzler/access";
 import { buildTrustedPuzzlerRenderer } from "../../puzzler/renderer-build";
@@ -388,6 +388,32 @@ async function runGate2Rendering(
       progress.authoringPhase = "visual_critic";
       await session.save("checking");
       const snapshots = await renderVisualCriticSnapshots(competitionRepositoryRoot, input, renderedSamples, roomAssets);
+      if (snapshots.length > 0) {
+        const persistedSnapshots = await Promise.all(snapshots.map(async (snapshot, idx) => {
+          const ref = await storeImage(snapshot.png, "image/png");
+          return {
+            id: `critic-${visualPassesUsed + 1}-${snapshot.viewport}-${idx}`,
+            label: `${snapshot.label} (${snapshot.viewport})`,
+            caption: `${snapshot.width}×${snapshot.height} preview sent to Visual Critic`,
+            viewport: snapshot.viewport,
+            width: snapshot.width,
+            height: snapshot.height,
+            mimeType: "image/png",
+            ref,
+          };
+        }));
+        await appendBuildActivity(db, buildId, [{
+          id: `visual_critic:snapshots:${visualPassesUsed + 1}`,
+          at: new Date().toISOString(),
+          stage: "checking",
+          phase: "visual_critic",
+          kind: "stage",
+          status: "completed",
+          title: `Rendered ${persistedSnapshots.length} presentation preview ${persistedSnapshots.length === 1 ? "snapshot" : "snapshots"}`,
+          text: persistedSnapshots.map(s => `${s.label} · ${s.width}×${s.height}`).join(" · "),
+          images: persistedSnapshots,
+        }], { liveStep: "Running Multimodal Visual Critic" });
+      }
       const declaredRooms = storedRooms?.map(r => ({ id: r.asset.id, label: r.label, purpose: r.purpose }));
       const review = await runBoundedCritic(
         session,
@@ -611,6 +637,16 @@ async function work(db: DrizzleDB, claimed: BuildRow, signal: AbortSignal) {
               unpricedCalls: roomOutcome.unpricedCalls,
             });
           }
+          const roomImages = roomOutcome.rooms.map((room, idx) => ({
+            id: `room-${room.asset.id}-${idx}`,
+            label: room.label,
+            caption: room.purpose,
+            viewport: "desktop" as const,
+            width: room.asset.width,
+            height: room.asset.height,
+            mimeType: room.asset.mimeType,
+            ref: room.bytesRef,
+          }));
           await appendBuildActivity(db, claimed.id, [{
             id: `stage:rooms:done`,
             at: new Date().toISOString(),
@@ -621,6 +657,7 @@ async function work(db: DrizzleDB, claimed: BuildRow, signal: AbortSignal) {
             title: roomOutcome.rooms.length > 0
               ? `Generated ${roomOutcome.rooms.length} custom room ${roomOutcome.rooms.length === 1 ? "background" : "backgrounds"}`
               : "Using standard House room background",
+            ...(roomImages.length > 0 ? { images: roomImages } : {}),
           }], {
             liveStep: "Room backgrounds ready",
             liveSpendMicrousd: Math.round(progress.estimatedCostUsd * 1_000_000),

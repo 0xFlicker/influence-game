@@ -20,6 +20,17 @@ export type BuildActivityKind =
 
 export type BuildActivityStatus = "in_progress" | "completed" | "failed" | "incomplete" | "info";
 
+export interface BuildActivityImage {
+  id: string;
+  label: string;
+  caption?: string;
+  viewport?: "desktop" | "portrait";
+  width?: number;
+  height?: number;
+  mimeType?: string;
+  ref: StoredPayload;
+}
+
 export interface BuildActivityEntry {
   id: string;
   at: string;
@@ -35,6 +46,7 @@ export interface BuildActivityEntry {
   durationMs?: number | null;
   output?: string;
   text?: string;
+  images?: BuildActivityImage[];
 }
 
 export interface BuildActivityDocument {
@@ -68,6 +80,7 @@ export interface BuildPendingControls {
   steeringNote?: string;
   nextModel?: string;
   nextReasoning?: BuildReasoningEffort;
+  autoContinue?: boolean;
   requestedAt?: string;
 }
 
@@ -119,6 +132,7 @@ export function sanitizeActivityEntry(entry: BuildActivityEntry): BuildActivityE
     ...(entry.cwd !== undefined ? { cwd: entry.cwd.slice(0, 240) } : {}),
     ...(entry.output !== undefined ? { output: truncateActivityText(entry.output, MAX_ENTRY_OUTPUT_CHARS) } : {}),
     ...(entry.text !== undefined ? { text: truncateActivityText(entry.text, MAX_ENTRY_TEXT_CHARS) } : {}),
+    ...(entry.images && entry.images.length > 0 ? { images: entry.images.slice(0, 12) } : {}),
   };
 }
 

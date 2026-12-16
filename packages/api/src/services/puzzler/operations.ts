@@ -62,19 +62,70 @@ export async function readPuzzlerAudienceView(db: DrizzleDB, gameId: string, aud
   return audience === "operator" ? { ...view, source, head } : view;
 }
 export async function listCompetitionLibrary(db: DrizzleDB, digestPrefix?: string) {
-  const rows = await db.select({ digest: schema.competitionVersions.digest, competitionId: schema.competitions.id, title: schema.competitions.title, version: schema.competitionVersions.version, status: schema.competitionVersions.status, manifest: schema.competitionVersions.manifest,
-    qualification: schema.competitionVersions.qualification, portableSourceDigest: schema.competitionVersions.portableSourceDigest }).from(schema.competitionVersions)
+  const rows = await db.select({
+    digest: schema.competitionVersions.digest,
+    competitionId: schema.competitions.id,
+    slug: schema.competitions.slug,
+    title: schema.competitions.title,
+    version: schema.competitionVersions.version,
+    status: schema.competitionVersions.status,
+    createdAt: schema.competitionVersions.createdAt,
+    manifest: schema.competitionVersions.manifest,
+    qualification: schema.competitionVersions.qualification,
+    portableSourceDigest: schema.competitionVersions.portableSourceDigest,
+  }).from(schema.competitionVersions)
     .innerJoin(schema.competitions, eq(schema.competitions.id, schema.competitionVersions.competitionId))
     .where(digestPrefix ? sql`starts_with(${schema.competitionVersions.digest}, ${digestPrefix})` : undefined);
-  const versions = await Promise.all(rows.map(async ({ manifest: reference, qualification, portableSourceDigest, ...row }) => {
+  const digests = rows.map(row => row.digest);
+  const matchStatRows = digests.length > 0
+    ? await db.select({
+        versionDigest: schema.puzzlerMatches.versionDigest,
+        status: schema.puzzlerMatches.status,
+        total: sql<number>`count(*)::int`,
+      })
+        .from(schema.puzzlerMatches)
+        .where(inArray(schema.puzzlerMatches.versionDigest, digests))
+        .groupBy(schema.puzzlerMatches.versionDigest, schema.puzzlerMatches.status)
+    : [];
+  const statsByDigest = new Map<string, { total: number; running: number; interrupted: number; completed: number }>();
+  for (const stat of matchStatRows) {
+    const entry = statsByDigest.get(stat.versionDigest) ?? { total: 0, running: 0, interrupted: 0, completed: 0 };
+    const count = Number(stat.total) || 0;
+    entry.total += count;
+    if (stat.status === "running") entry.running += count;
+    else if (stat.status === "interrupted") entry.interrupted += count;
+    else if (stat.status === "completed") entry.completed += count;
+    statsByDigest.set(stat.versionDigest, entry);
+  }
+  const versions = await Promise.all(rows.map(async ({ manifest: reference, qualification, portableSourceDigest, createdAt, ...row }) => {
     const saved = await readJson(reference) as CompetitionManifest;
     if (saved.sdkVersion !== "3") return null;
     const manifest = sceneManifest(saved);
     if (packageDigest(manifest) !== row.digest) throw new Error("Competition library manifest identity mismatch");
     const { criteriaId, tiePolicyId, seatCount } = manifest.game;
     const check = await currentRulesCheck({ ...row, qualification, portableSourceDigest });
-    return { ...row, title: manifest.title, playerCount: seatCount, criteriaId, tiePolicyId,
-      checked: row.status === "qualified" || !!check, checkedOutcome: check?.commission.outcome ?? null };
+    const rooms = manifest.presentation.assets
+      .filter(asset => asset.role === "background")
+      .map(asset => ({
+        id: asset.id,
+        mimeType: asset.mimeType,
+        width: asset.width,
+        height: asset.height,
+        provenance: asset.provenance,
+        url: `/api/admin/puzzler/versions/${encodeURIComponent(row.digest)}/rooms/${encodeURIComponent(asset.id)}`,
+      }));
+    return {
+      ...row,
+      createdAt: createdAt instanceof Date ? createdAt.toISOString() : String(createdAt),
+      title: manifest.title,
+      playerCount: seatCount,
+      criteriaId,
+      tiePolicyId,
+      checked: row.status === "qualified" || !!check,
+      checkedOutcome: check?.commission.outcome ?? null,
+      rooms,
+      matchStats: statsByDigest.get(row.digest) ?? { total: 0, running: 0, interrupted: 0, completed: 0 },
+    };
   }));
   return { versions: versions.filter(row => row !== null) };
 }
