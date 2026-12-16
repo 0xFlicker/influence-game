@@ -18,7 +18,7 @@ import { competitionFixtureBindings, CompetitionFixtureFailure, runCompetitionFi
 import { prepareRulesCheck, saveRulesCheck } from "../qualification/version-checks";
 import { auditTask, decodeReview, decodeDesign, designTask, packAuthorDraft } from "./author-contract";
 import { buildSession, type BuildSession, type CriticOutcome } from "./build-session";
-import { activeBuild, builds, checkpointBuild, claimable, lease, loadBuild, owned, revisionChanges, type BuildRow } from "./build-store";
+import { activeBuild, builds, checkpointBuild, claimable, lease, loadBuild, owned, revisionChanges, type BuildRow, type CriticGateStatus } from "./build-store";
 import { closeWorkspace } from "./codex-client";
 import { implementInSandbox, MAX_RENDER_ATTEMPTS } from "./codex-build";
 import { recordPhaseCost } from "./cost-ledger";
@@ -93,37 +93,63 @@ export interface BoundedCriticSession {
   current: () => Pick<BuildRow, "stage">;
   critique: <T>(
     phase: "engine_critic" | "visual_critic",
-    task: Parameters<BuildSession["critique"]>[1],
+    maxPasses: number,
+    task: Parameters<BuildSession["critique"]>[2],
     decode: (value: unknown) => T,
+    classify: (value: T) => Extract<CriticGateStatus, "approved" | "needs_action">,
   ) => Promise<CriticOutcome<T>>;
   stop: (message: string, stage?: "failed" | "needs_revision") => Promise<void>;
 }
 
 /**
- * Runs a bounded Gate 1b / Gate 2b critic pass. Malformed or transient unusable responses
- * are retried within the remaining pass allowance and fail closed via `session.stop()` once
- * exhausted or non-retryable, rather than silently bypassing the independent review.
+ * Runs and reconciles a bounded Gate 1b / Gate 2b critic pass.
+ * - Retries retryable malformed/transient critic failures within `maxPasses`.
+ * - Reconciles persisted `criticStatus` across worker preemptions/recoveries so an
+ *   interrupted or failed final attempt fails closed instead of silently passing the gate.
  */
 export async function runBoundedCritic<T>(
   session: BoundedCriticSession,
   phase: "engine_critic" | "visual_critic",
   maxPasses: number,
-  progress: { criticCalls?: { engine: number; visual: number; render: number } },
-  task: Parameters<BuildSession["critique"]>[1],
+  progress: {
+    criticCalls?: { engine: number; visual: number; render: number };
+    criticStatus?: { engine?: CriticGateStatus; visual?: CriticGateStatus };
+    diagnostic?: string;
+  },
+  task: Parameters<BuildSession["critique"]>[2],
   decode: (value: unknown) => T,
+  classify: (value: T) => Extract<CriticGateStatus, "approved" | "needs_action">,
   signal: AbortSignal,
-): Promise<{ kind: "usable"; value: T } | { kind: "skipped_budget" } | { kind: "stopped" }> {
+): Promise<{ kind: "usable"; value: T } | { kind: "passed_prior" } | { kind: "skipped_budget" } | { kind: "stopped" }> {
   const counterKey = phase === "engine_critic" ? "engine" : "visual";
+  const priorCalls = progress.criticCalls?.[counterKey] ?? 0;
+  const priorStatus = progress.criticStatus?.[counterKey];
+
+  // Reconcile persisted state when bounded passes were already exhausted (including after worker preemption).
+  if (priorCalls >= maxPasses) {
+    if (priorStatus === "approved" || priorStatus === "needs_action" || priorStatus === "skipped_budget") {
+      return priorStatus === "skipped_budget" ? { kind: "skipped_budget" } : { kind: "passed_prior" };
+    }
+    if (session.current().stage !== "failed" && session.current().stage !== "cancelled") {
+      await session.stop(
+        progress.diagnostic ?? `The ${phase} review was interrupted or failed before producing a usable verdict.`,
+        "failed",
+      );
+    }
+    return { kind: "stopped" };
+  }
+
   while ((progress.criticCalls?.[counterKey] ?? 0) < maxPasses) {
     signal.throwIfAborted();
-    const outcome = await session.critique(phase, task, decode);
+    const outcome = await session.critique(phase, maxPasses, task, decode, classify);
     if (outcome.status === "usable") {
       return { kind: "usable", value: outcome.value };
     }
     if (outcome.status === "skipped_budget") {
       return { kind: "skipped_budget" };
     }
-    if (session.current().stage === "cancelled") {
+    const stage = session.current().stage;
+    if (stage === "cancelled" || stage === "failed") {
       return { kind: "stopped" };
     }
     const exhausted = (progress.criticCalls?.[counterKey] ?? 0) >= maxPasses;
@@ -132,7 +158,13 @@ export async function runBoundedCritic<T>(
       return { kind: "stopped" };
     }
   }
-  return { kind: "skipped_budget" };
+  if (session.current().stage !== "failed" && session.current().stage !== "cancelled") {
+    await session.stop(
+      progress.diagnostic ?? `The ${phase} review exhausted its passes without a usable verdict.`,
+      "failed",
+    );
+  }
+  return { kind: "stopped" };
 }
 
 /**
@@ -194,33 +226,34 @@ async function runGate1Engine(
       throw new FuzzRolloutFailure(fuzz);
     }
 
-    // Gate 1b: Engine Code Critic on models.validator (bounded)
+    // Gate 1b: Engine Code Critic on models.validator (bounded & recovery-reconciled)
     if ((progress.criticCalls?.engine ?? 0) < MAX_ENGINE_CRITIC_PASSES) {
       progress.authoringPhase = "engine_critic";
       await session.save("checking");
-      const critique = await runBoundedCritic(
-        session,
-        "engine_critic",
-        MAX_ENGINE_CRITIC_PASSES,
-        progress,
-        engineCriticTask(input, design, draft, fuzz),
-        decodeEngineCriticReview,
-        signal,
-      );
-      if (critique.kind === "stopped") {
-        return false;
-      }
-      if (critique.kind === "usable" && critique.value.verdict === "needs_repair") {
-        const message = [
-          "Engine Code Critic requested repairs before presentation:",
-          ...critique.value.findings.map(item => `- ${item}`),
-          critique.value.repairInstructions.trim() ? `Repair instructions: ${critique.value.repairInstructions.trim()}` : "",
-        ].filter(Boolean).join("\n");
-        progress.authoringPhase = "engine";
-        progress.diagnostic = message.slice(0, 1600);
-        await session.save(progress.calls.implement < input.maxBuildAttempts ? "authoring" : "needs_revision");
-        return false;
-      }
+    }
+    const critique = await runBoundedCritic(
+      session,
+      "engine_critic",
+      MAX_ENGINE_CRITIC_PASSES,
+      progress,
+      engineCriticTask(input, design, draft, fuzz),
+      decodeEngineCriticReview,
+      review => (review.verdict === "approved" ? "approved" : "needs_action"),
+      signal,
+    );
+    if (critique.kind === "stopped") {
+      return false;
+    }
+    if (critique.kind === "usable" && critique.value.verdict === "needs_repair") {
+      const message = [
+        "Engine Code Critic requested repairs before presentation:",
+        ...critique.value.findings.map(item => `- ${item}`),
+        critique.value.repairInstructions.trim() ? `Repair instructions: ${critique.value.repairInstructions.trim()}` : "",
+      ].filter(Boolean).join("\n");
+      progress.authoringPhase = "engine";
+      progress.diagnostic = message.slice(0, 1600);
+      await session.save(progress.calls.implement < input.maxBuildAttempts ? "authoring" : "needs_revision");
+      return false;
     }
 
     // Gate 1 passed! Freeze engineDraft & fuzzSummary and transition to Option B rendering pass.
@@ -300,7 +333,7 @@ async function runGate2Rendering(
       throw new PresentationGateError(error instanceof Error ? error.message : String(error));
     }
 
-    // Gate 2b: Multimodal Visual Critic on models.validator (bounded 1-2 polish passes)
+    // Gate 2b: Multimodal Visual Critic on models.validator (bounded 1-2 polish passes & recovery-reconciled)
     const visualPassesUsed = progress.criticCalls?.visual ?? 0;
     const renderAttemptsUsed = progress.criticCalls?.render ?? 0;
     if (visualPassesUsed < MAX_VISUAL_CRITIC_PASSES) {
@@ -315,6 +348,7 @@ async function runGate2Rendering(
         progress,
         visualCriticTask(input, design, presenterFile, renderedSamples, snapshots, declaredRooms),
         decodeVisualCriticReview,
+        verdict => (verdict.verdict === "approved" ? "approved" : "needs_action"),
         signal,
       );
       if (review.kind === "stopped") {
@@ -329,6 +363,17 @@ async function runGate2Rendering(
         progress.authoringPhase = "rendering";
         progress.diagnostic = message.slice(0, 1600);
         await session.save("authoring");
+        return false;
+      }
+    } else {
+      // Even when visual passes are already exhausted, reconcile persisted criticStatus so a
+      // preempted or failed final visual critic attempt cannot silently proceed to review_ready.
+      const priorVisualStatus = progress.criticStatus?.visual;
+      if (priorVisualStatus !== "approved" && priorVisualStatus !== "needs_action" && priorVisualStatus !== "skipped_budget") {
+        await session.stop(
+          progress.diagnostic ?? "The visual critic review was interrupted or failed before producing a usable verdict.",
+          "failed",
+        );
         return false;
       }
     }

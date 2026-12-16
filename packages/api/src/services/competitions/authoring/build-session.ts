@@ -5,7 +5,7 @@ import { storeJson, type StoredPayload } from "../../payload-storage";
 import { assertCompetitionOperator } from "../../puzzler/access";
 import { buildCharge, dispatchAuthorStep, isBuilderModelAvailable, type DispatchAuthorTask } from "./build-provider";
 import type { AuthorTask } from "./author-contract";
-import { builds, checkpointBuild, type BuildRow, type BuildStage, type loadBuild } from "./build-store";
+import { builds, checkpointBuild, type BuildRow, type BuildStage, type CriticGateStatus, type loadBuild } from "./build-store";
 import { recordProviderAttemptCost } from "./cost-ledger";
 
 type State = Awaited<ReturnType<typeof loadBuild>>;
@@ -26,6 +26,7 @@ export function buildSession(db: DrizzleDB, claimed: BuildRow, state: State, sig
   const { input, progress } = state;
   progress.costBreakdown = progress.costBreakdown ?? [];
   progress.criticCalls = progress.criticCalls ?? { engine: 0, visual: 0, render: 0 };
+  progress.criticStatus = progress.criticStatus ?? {};
 
   async function save(stage: BuildStage, evidence?: StoredPayload, dispatch = false) {
     row = await db.transaction(async tx => {
@@ -48,6 +49,8 @@ export function buildSession(db: DrizzleDB, claimed: BuildRow, state: State, sig
     // A killed process may have paid for this call. Never reuse its attempt or invent a price.
     progress.unpricedAttempts++;
     delete progress.pending;
+    if (progress.criticStatus?.engine === "pending") progress.criticStatus.engine = "interrupted";
+    if (progress.criticStatus?.visual === "pending") progress.criticStatus.visual = "interrupted";
     progress.diagnostic = "The previous request was interrupted before a receipt was saved.";
     await save(row.stage);
   }
@@ -127,93 +130,119 @@ export function buildSession(db: DrizzleDB, claimed: BuildRow, state: State, sig
   /**
    * Dispatch a bounded Gate 1b (Engine Code Critic) or Gate 2b (Multimodal Visual Critic)
    * call on models.validator using the same reservation, fencing, and cost-ledger protocol.
-   * Distinguishes intentional budget skips from unusable/malformed/failed critic responses
-   * so callers never silently bypass validation on malformed structured output.
+   * Persists the gate outcome atomically with the receipt (including terminal stage="failed"
+   * when non-retryable or exhausted) so worker recovery never silently bypasses a gate.
    */
   async function critique<T>(
-  phase: "engine_critic" | "visual_critic",
-  task: DispatchAuthorTask,
-  decode: (value: unknown) => T,
-): Promise<CriticOutcome<T>> {
-  if (input.maxBuildCostUsd !== undefined && progress.estimatedCostUsd >= input.maxBuildCostUsd) {
-    return { status: "skipped_budget" };
-  }
-  const targetModel = progress.models?.validator ?? progress.model;
-  if (!await isBuilderModelAvailable(db, targetModel)) {
-    return { status: "unusable", retryable: false, message: "The validator model is unavailable." };
-  }
-  const counterKey = phase === "engine_critic" ? "engine" : "visual";
-  let outcome: CriticOutcome<T> = {
-    status: "unusable",
-    retryable: false,
-    message: `The ${phase} request completed without a usable verdict.`,
-  };
-  let recorded = false;
-  try {
-    await dispatchAuthorStep({
-      id: row.id,
-      epoch: row.ownerEpoch!,
-      task,
-      signal,
-      model: targetModel,
-      decode,
-      attempt: (progress.criticCalls?.[counterKey] ?? 0) + 1,
-      hooks: {
-        onReserve: async intent => {
-          signal.throwIfAborted();
-          if (intent.preparedRequest.catalogId !== targetModel || progress.pending || recorded) {
-            throw new Error("Unexpected critic dispatch");
-          }
-          const nextCriticCalls = {
-            engine: progress.criticCalls?.engine ?? 0,
-            visual: progress.criticCalls?.visual ?? 0,
-            render: progress.criticCalls?.render ?? 0,
-          };
-          nextCriticCalls[counterKey]++;
-          const reservation = { ...progress, pending: intent.attemptId, criticCalls: nextCriticCalls };
-          row = await db.transaction(async tx => {
-            await assertCompetitionOperator(tx, row.ownerId);
+    phase: "engine_critic" | "visual_critic",
+    maxPasses: number,
+    task: DispatchAuthorTask,
+    decode: (value: unknown) => T,
+    classify: (value: T) => Extract<CriticGateStatus, "approved" | "needs_action">,
+  ): Promise<CriticOutcome<T>> {
+    const counterKey = phase === "engine_critic" ? "engine" : "visual";
+    progress.criticStatus = progress.criticStatus ?? {};
+    if (input.maxBuildCostUsd !== undefined && progress.estimatedCostUsd >= input.maxBuildCostUsd) {
+      progress.criticStatus[counterKey] = "skipped_budget";
+      await save(row.stage);
+      return { status: "skipped_budget" };
+    }
+    const targetModel = progress.models?.validator ?? progress.model;
+    if (!await isBuilderModelAvailable(db, targetModel)) {
+      const message = "The validator model is unavailable.";
+      progress.criticStatus[counterKey] = "failed";
+      await stop(message, "failed");
+      return { status: "unusable", retryable: false, message };
+    }
+    let outcome: CriticOutcome<T> = {
+      status: "unusable",
+      retryable: false,
+      message: `The ${phase} request completed without a usable verdict.`,
+    };
+    let recorded = false;
+    try {
+      await dispatchAuthorStep({
+        id: row.id,
+        epoch: row.ownerEpoch!,
+        task,
+        signal,
+        model: targetModel,
+        decode,
+        attempt: (progress.criticCalls?.[counterKey] ?? 0) + 1,
+        hooks: {
+          onReserve: async intent => {
             signal.throwIfAborted();
-            return checkpointBuild(tx, row, row.stage, reservation);
-          });
-          Object.assign(progress, reservation);
+            if (intent.preparedRequest.catalogId !== targetModel || progress.pending || recorded) {
+              throw new Error("Unexpected critic dispatch");
+            }
+            const nextCriticCalls = {
+              engine: progress.criticCalls?.engine ?? 0,
+              visual: progress.criticCalls?.visual ?? 0,
+              render: progress.criticCalls?.render ?? 0,
+            };
+            nextCriticCalls[counterKey]++;
+            const nextCriticStatus = {
+              ...progress.criticStatus,
+              [counterKey]: "pending" as const,
+            };
+            const reservation = {
+              ...progress,
+              pending: intent.attemptId,
+              criticCalls: nextCriticCalls,
+              criticStatus: nextCriticStatus,
+            };
+            row = await db.transaction(async tx => {
+              await assertCompetitionOperator(tx, row.ownerId);
+              signal.throwIfAborted();
+              return checkpointBuild(tx, row, row.stage, reservation);
+            });
+            Object.assign(progress, reservation);
+          },
+          onReleaseUndispatched: async intent => {
+            if (progress.pending !== intent.attemptId) throw new Error("Missing critic reservation");
+            if (progress.criticCalls) progress.criticCalls[counterKey]--;
+            if (progress.criticStatus?.[counterKey] === "pending") delete progress.criticStatus[counterKey];
+            delete progress.pending;
+            await save(row.stage);
+          },
         },
-        onReleaseUndispatched: async intent => {
-          if (progress.pending !== intent.attemptId) throw new Error("Missing critic reservation");
-          if (progress.criticCalls) progress.criticCalls[counterKey]--;
+        finish: async (record, value) => {
+          if (record.attemptId !== progress.pending) throw new Error("Critic receipt does not match reservation");
+          const receipt = await storeJson(record);
+          const cost = buildCharge(record, targetModel);
+          progress.estimatedCostUsd += cost ?? 0;
+          if (cost === undefined || record.accounting?.partialUsage) progress.unpricedAttempts++;
+          recordProviderAttemptCost(progress.costBreakdown!, phase, targetModel, record, cost);
           delete progress.pending;
-          await save(row.stage);
+          let stage = row.stage;
+          if (record.outcome.kind === "usable") {
+            if (!value) throw new Error("Missing accepted critic response");
+            delete progress.diagnostic;
+            progress.criticStatus![counterKey] = classify(value);
+            outcome = { status: "usable", value };
+          } else {
+            const { kind, message, retryable } = record.outcome;
+            const correction = ["empty_output", "malformed_output", "undecodable_structured_output"].includes(kind);
+            const canRetry = Boolean(retryable || correction) && kind !== "cancellation";
+            const exhausted = (progress.criticCalls?.[counterKey] ?? 0) >= maxPasses;
+            const detail = correction ? message.slice(0, 1600) : `The ${phase} request ended with ${kind}.`;
+            progress.diagnostic = detail;
+            progress.criticStatus![counterKey] = kind === "cancellation" ? "interrupted" : "failed";
+            if (kind !== "cancellation" && (!canRetry || exhausted)) {
+              stage = "failed";
+            }
+            outcome = { status: "unusable", retryable: canRetry && !exhausted, message: detail };
+          }
+          await save(stage, receipt);
+          recorded = true;
         },
-      },
-      finish: async (record, value) => {
-        if (record.attemptId !== progress.pending) throw new Error("Critic receipt does not match reservation");
-        const receipt = await storeJson(record);
-        const cost = buildCharge(record, targetModel);
-        progress.estimatedCostUsd += cost ?? 0;
-        if (cost === undefined || record.accounting?.partialUsage) progress.unpricedAttempts++;
-        recordProviderAttemptCost(progress.costBreakdown!, phase, targetModel, record, cost);
-        delete progress.pending;
-        if (record.outcome.kind === "usable") {
-          if (!value) throw new Error("Missing accepted critic response");
-          delete progress.diagnostic;
-          outcome = { status: "usable", value };
-        } else {
-          const { kind, message, retryable } = record.outcome;
-          const correction = ["empty_output", "malformed_output", "undecodable_structured_output"].includes(kind);
-          const detail = correction ? message.slice(0, 1600) : `The ${phase} request ended with ${kind}.`;
-          progress.diagnostic = detail;
-          outcome = { status: "unusable", retryable: Boolean(retryable || correction), message: detail };
-        }
-        await save(row.stage, receipt);
-        recorded = true;
-      },
-    });
-  } catch (error) {
-    if (!recorded || !(error instanceof ProviderAttemptError)) throw error;
+      });
+    } catch (error) {
+      if (!recorded || !(error instanceof ProviderAttemptError)) throw error;
+    }
+    if (!recorded) throw new Error("Critic request completed without a receipt");
+    return outcome;
   }
-  if (!recorded) throw new Error("Critic request completed without a receipt");
-  return outcome;
-}
 
   return { current: () => row, recover, generate, critique, stop, save };
 }
