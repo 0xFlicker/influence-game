@@ -375,7 +375,8 @@ test("large plugin ZIPs upload directly with matching metadata and no House cred
 
 test("an oversized, interrupted or failed upload never installs a partial file or exposes a signed URL", async () => {
   const large = new File([new Uint8Array(8 * 1024 * 1024)], "large.zip");
-  const oversized = new File([large, "!"], "oversized.zip");
+  const oversized = new File([new Uint8Array(1)], "oversized.zip");
+  Object.defineProperty(oversized, "size", { value: 32 * 1024 * 1024 + 1 });
   const signed = "https://storage.example/fixture?temporary=private";
   const controller = new AbortController();
   let attempted = 0;
@@ -389,12 +390,55 @@ test("an oversized, interrupted or failed upload never installs a partial file o
     controller.abort();
     return new Response(null);
   }, {preconnect: originalFetch.preconnect}) as typeof fetch;
-  await expect(importPuzzlerPackage(oversized)).rejects.toThrow("Choose a plugin ZIP up to 8 MiB.");
+  await expect(importPuzzlerPackage(oversized)).rejects.toThrow("Choose a plugin ZIP up to 32 MiB.");
   expect(attempted).toBe(0);
   await expect(importPuzzlerPackage(large)).rejects.toThrow(/^Plugin upload interrupted\. Select the ZIP again to retry\.$/);
   await expect(importPuzzlerPackage(large)).rejects.toThrow(/^Plugin upload failed\. Select the ZIP again to retry\.$/);
   await expect(importPuzzlerPackage(large, controller.signal)).rejects.toThrow();
   expect(attempted).toBe(6);
+});
+
+test("export plugin ZIP supports presigned object-storage download URLs without buffering through the API", async () => {
+  const signedUrl = "https://storage.example/private/night-ferry.puzzler.zip?X-Amz-Signature=fixture";
+  const clicked: { href: string; download: string; rel: string; referrerPolicy: string }[] = [];
+  const origCreateElement = document.createElement.bind(document);
+  const spyCreate = ((tag: string, options?: ElementCreationOptions) => {
+    const el = origCreateElement(tag, options);
+    if (tag.toLowerCase() === "a") {
+      (el as HTMLAnchorElement).click = () => {
+        clicked.push({
+          href: (el as HTMLAnchorElement).href,
+          download: (el as HTMLAnchorElement).download,
+          rel: (el as HTMLAnchorElement).rel,
+          referrerPolicy: (el as HTMLAnchorElement).referrerPolicy,
+        });
+      };
+    }
+    return el;
+  }) as typeof document.createElement;
+  document.createElement = spyCreate;
+  try {
+    const view = mount((path) => {
+      if (path === versionPath + "/export") {
+        return Response.json({
+          downloadUrl: signedUrl,
+          filename: "night-ferry.puzzler.zip",
+          byteLength: 18 * 1024 * 1024,
+          expiresInSeconds: 120,
+        });
+      }
+    });
+    fireEvent.click(await view.findByRole("button", { name: "Export plugin ZIP" }));
+    await waitFor(() => expect(clicked).toHaveLength(1));
+    expect(clicked[0]).toEqual({
+      href: signedUrl,
+      download: "night-ferry.puzzler.zip",
+      rel: "noopener noreferrer",
+      referrerPolicy: "no-referrer",
+    });
+  } finally {
+    document.createElement = origCreateElement;
+  }
 });
 
 test("after reloading, interrupted matches resume with their original ID", async () => {

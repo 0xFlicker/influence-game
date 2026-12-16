@@ -321,8 +321,9 @@ export interface PuzzlerPackageJob {
   sourceDigest: string; versionDigest: string | null; gameId: string | null; error: string | null;
 }
 const MiB = 1024 * 1024;
+export const MAX_PUZZLER_PACKAGE_BYTES = 32 * MiB;
 export async function importPuzzlerPackage(file: File, signal?: AbortSignal) {
-  if (file.size > 8 * MiB) throw new Error("Choose a plugin ZIP up to 8 MiB.");
+  if (file.size > MAX_PUZZLER_PACKAGE_BYTES) throw new Error("Choose a plugin ZIP up to 32 MiB.");
   const path = `${libraryPath}/packages`;
   // Larger binaries would exceed Lambda's request envelope after base64 encoding.
   if (file.size <= 4 * MiB) return apiFetch<PuzzlerPackageJob>(`${path}/import`, {
@@ -356,8 +357,27 @@ export const qualifyPuzzlerPackage = (version: string) =>
   apiFetch<PuzzlerPackageJob>(`${versionPath(version)}/qualify`, { method: "POST" });
 export const releasePuzzlerPackage = (version: string, gameId: string) =>
   apiFetch<unknown>(`${versionPath(version)}/release`, { method: "POST", body: JSON.stringify({ gameId }) });
+export type PuzzlerPackageDownload =
+  | { kind: "url"; downloadUrl: string; filename: string; byteLength: number; expiresInSeconds: number }
+  | { kind: "blob"; blob: Blob };
 export const downloadPuzzlerPackage = (version: string) =>
-  apiFetch<Blob>(`${versionPath(version)}/export`, {}, response => response.blob());
+  apiFetch<PuzzlerPackageDownload>(
+    `${versionPath(version)}/export`,
+    { headers: { Accept: "application/json, application/zip" } },
+    async (response) => {
+      const contentType = response.headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase();
+      if (contentType === "application/json") {
+        const data = await response.json() as {
+          downloadUrl: string;
+          filename: string;
+          byteLength: number;
+          expiresInSeconds: number;
+        };
+        return { kind: "url", ...data };
+      }
+      return { kind: "blob", blob: await response.blob() };
+    },
+  );
 export interface PuzzlerDiagnosticError {
   name?: string;
   message?: string;

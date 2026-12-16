@@ -17,7 +17,7 @@ import { cancelBuild, createBuild, DEFAULT_WORKSPACE_MINUTES, listBuilds, readBu
 import { regenerateVersionRooms } from "../services/competitions/authoring/room-generator";
 import { maxPackageBytes } from "../services/competitions/portable-package";
 import { preparePackageUpload, readPackageUpload } from "../services/puzzler/package-upload";
-import { downloadPortablePackage, importPortablePackage, listPortablePackageJobs, qualifyPortablePackage, readPortablePackageJob, releasePortablePackage } from "../services/competitions/portable-jobs";
+import { importPortablePackage, listPortablePackageJobs, preparePortablePackageDownload, qualifyPortablePackage, readPortablePackageJob, releasePortablePackage } from "../services/competitions/portable-jobs";
 
 export function createPuzzlerLibraryRoutes(db: DrizzleDB) {
   const app = new Hono<AuthEnv>();
@@ -136,9 +136,30 @@ export function createPuzzlerLibraryRoutes(db: DrizzleDB) {
   });
   app.get(`${base}/package-jobs`,...operator,async c=>c.json(await listPortablePackageJobs(db,c.req.query("versionDigest"))));
   app.get(`${base}/package-jobs/:id`,...operator,async c=>c.json(await readPortablePackageJob(db,c.req.param("id"))));
-  app.get(`${base}/versions/:digest/export`,...operator,async c=>{
-    const {bytes,slug} = await downloadPortablePackage(db,c.req.param("digest"));
-    return new Response(new Uint8Array(bytes),{headers:{"Content-Type":"application/zip","Content-Disposition":`attachment; filename="${slug}.puzzler.zip"`,"X-Content-Type-Options":"nosniff","Cache-Control":"private, no-store"}});
+  app.get(`${base}/versions/:digest/export`, ...operator, async c => {
+    const wantsUrl = c.req.query("delivery") === "url"
+      || Boolean(c.req.header("Accept")?.includes("application/json"));
+    const prepared = await preparePortablePackageDownload(db, c.req.param("digest"), { preferUrl: wantsUrl });
+    if (prepared.kind === "url") {
+      c.header("Cache-Control", "private, no-store");
+      if (wantsUrl) {
+        return c.json({
+          downloadUrl: prepared.downloadUrl,
+          filename: prepared.filename,
+          byteLength: prepared.byteLength,
+          expiresInSeconds: prepared.expiresInSeconds,
+        });
+      }
+      return c.redirect(prepared.downloadUrl, 307);
+    }
+    return new Response(new Uint8Array(prepared.bytes), {
+      headers: {
+        "Content-Type": "application/zip",
+        "Content-Disposition": `attachment; filename="${prepared.filename}"`,
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, no-store",
+      },
+    });
   });
   app.post(`${base}/versions/:digest/qualify`,...operator,async c=>c.json(await qualifyPortablePackage(db,c.get("user").id,c.req.param("digest"),c.req.query("installJobId")),202));
   app.post(`${base}/versions/:digest/release`,...operator,async c=>{

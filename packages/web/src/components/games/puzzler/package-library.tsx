@@ -59,11 +59,22 @@ export function PackageLibrary({ version, onInstalled, canProduce }: { version?:
             {checking ? "Checking rules…" : "Check rules"}
           </button>}
         <button className={button} disabled={busy} onClick={() => perform.mutate(async () => {
-          const blob = await downloadPuzzlerPackage(version.digest);
+          const downloaded = await downloadPuzzlerPackage(version.digest);
           if (!session.active) return;
-          const url = URL.createObjectURL(blob);
-          const link = document.createElement("a"); link.href = url; link.download = `${version.title} v${version.version}.puzzler.zip`;
-          link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+          const link = document.createElement("a");
+          if (downloaded.kind === "url") {
+            link.href = downloaded.downloadUrl;
+            link.rel = "noopener noreferrer";
+            link.referrerPolicy = "no-referrer";
+            link.download = downloaded.filename || `${version.title} v${version.version}.puzzler.zip`;
+            link.click();
+            return;
+          }
+          const url = URL.createObjectURL(downloaded.blob);
+          link.href = url;
+          link.download = `${version.title} v${version.version}.puzzler.zip`;
+          link.click();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
         })}>Export plugin ZIP</button>
       </>}
       <input tabIndex={-1} disabled={busy} ref={upload} type="file" accept=".zip,application/zip" aria-label="Plugin ZIP file" className="sr-only" onChange={event => {
@@ -89,7 +100,7 @@ export function PackageLibrary({ version, onInstalled, canProduce }: { version?:
       </span>}
     </div>
     <p className="max-w-3xl text-sm leading-relaxed text-white/65">
-      Plugin ZIPs (up to 8 MiB) include editable source, the brief, hidden rules, checks and the published presentation.
+      Plugin ZIPs (up to 32 MiB) include editable source, the brief, hidden rules, checks and the published presentation.
       Review the contents before sharing. Imported presentation changes arrive as drafts.
       Open Edit presentation on a completed match to review them.
     </p>

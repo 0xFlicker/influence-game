@@ -16,7 +16,7 @@ import { freezeCompetitionFixtures } from "./qualification/fixtures";
 const required = ["brief.md", "catalog.json", "design.json", "fixtures.json", "package.json"] as const;
 const lockPath = "puzzler.lock.json";
 const maxFiles = 256;
-export const maxPackageBytes = 8 * 1024 * 1024;
+export const maxPackageBytes = 32 * 1024 * 1024;
 const id = { type: "string", minLength: 1, maxLength: 120 };
 const fileIdentity = objectSchema({ path: id, sha256: digestSchema, byteLength: { type: "integer", minimum: 0, maximum: maxPackageBytes } });
 const exampleSchema = objectSchema({ description: { type: "string", minLength: 1 }, expected: { type: "string", minLength: 1 } });
@@ -58,7 +58,7 @@ const roomAssetSchema = objectSchema({
 });
 const roomsManifestSchema = objectSchema({
   version: { const: 1 },
-  assets: { type: "array", minItems: 1, maxItems: 6, items: roomAssetSchema },
+  assets: { type: "array", minItems: 1, maxItems: 24, items: roomAssetSchema },
 });
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
