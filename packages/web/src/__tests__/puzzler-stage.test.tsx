@@ -822,4 +822,91 @@ describe("PuzzlerStage composed full-body rooms, ThinkingFocus, and responsive c
     expect(speechExitMs).toBeLessThan(playTimeline.startMs);
     expect(planPuzzlerManualAdvance(manifest, playingSpeechExit!.seekFrame, true)).toBeNull();
   });
+
+  test("speech bubble clears all character heads and room pan never snaps backward when thinking ends", () => {
+    const fourSeats = seats.slice(0, 4);
+    const convPic: PuzzlerPicture = {
+      kind: "puzzler",
+      gameId: "g1",
+      moment: {
+        ...conversationMoment,
+        speech: {
+          ...conversationMoment.speech!,
+          participants: fourSeats.map((s) => s.id),
+          speakerId: "p2",
+          previousSpeakerId: "p1",
+          text: "Last round ended in a solo win, not the quarter-share we discussed. No grievance—just a useful reminder that cheap agreements are optional. What are people actually willing to spend this time?",
+        },
+      },
+      seats: fourSeats,
+      backgroundUrl: "/rooms/lounge.jpg",
+      boardMode: "auto",
+    };
+
+    const viewport = { width: 1280, height: 686 };
+    const placed = layoutPuzzlerRoomCast(fourSeats);
+    const roomWidth = Math.round(viewport.width * 0.68);
+    const scale = Math.max(roomWidth / 1600, viewport.height / 900);
+    const speakerHeadTop = placed[1]!.head.top * scale;
+
+    // 1. Speech bubble stays strictly above speaker head (never covering faces)
+    const speechView = render(
+      <PuzzlerStage
+        picture={convPic}
+        elapsedMs={1200}
+        cueElapsedMs={4200}
+        durationMs={6000}
+        viewport={viewport}
+      />,
+    );
+    const bubble = speechView.container.querySelector<HTMLElement>("[data-speech-bubble]");
+    expect(bubble).not.toBeNull();
+    const bubbleTop = Number.parseFloat(bubble!.style.top);
+    const bubbleHeight = Number.parseFloat(bubble!.style.height);
+    expect(bubbleTop + bubbleHeight).toBeLessThanOrEqual(speakerHeadTop - 10);
+    speechView.unmount();
+
+    // 2. Camera pan offset stays continuous across thought -> null transition (zero snap-back)
+    const readRoomLeft = (container: HTMLElement): string => {
+      const fg = container.querySelector<HTMLElement>("[data-thinking-foreground] > div");
+      return fg?.style.left ?? "";
+    };
+    const endOfThought = render(
+      <SceneThinkingProvider
+        thought={{
+          text: "Thinking...",
+          speaker: "Briar",
+          elapsedMs: 3500,
+          durationMs: 3600,
+          opacity: 0,
+          focus: 0,
+        }}
+      >
+        <PuzzlerStage
+          picture={convPic}
+          elapsedMs={200}
+          cueElapsedMs={3800}
+          durationMs={6000}
+          viewport={viewport}
+        />
+      </SceneThinkingProvider>,
+    );
+    const leftDuringThoughtEnd = readRoomLeft(endOfThought.container);
+    endOfThought.unmount();
+
+    const firstFrameAfterThought = render(
+      <PuzzlerStage
+        picture={convPic}
+        elapsedMs={200}
+        cueElapsedMs={3850}
+        durationMs={6000}
+        viewport={viewport}
+      />,
+    );
+    const leftAfterThought = readRoomLeft(firstFrameAfterThought.container);
+    firstFrameAfterThought.unmount();
+
+    expect(leftDuringThoughtEnd).not.toBe("");
+    expect(leftAfterThought).toBe(leftDuringThoughtEnd);
+  });
 });

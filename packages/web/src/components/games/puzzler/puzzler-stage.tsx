@@ -158,10 +158,10 @@ export function layoutPuzzlerRoomCast(seats: readonly PuzzlerCastMember[]): Plac
     }
   }
 
-  const frontBodyHeight = count <= 4 ? 540 : count <= 8 ? 515 : 490;
-  const backBodyHeight = count <= 8 ? 455 : 430;
-  const frontFloor = 852;
-  const backFloor = 772;
+  const frontBodyHeight = count <= 4 ? 495 : count <= 8 ? 475 : 455;
+  const backBodyHeight = count <= 8 ? 425 : 405;
+  const frontFloor = 872;
+  const backFloor = 796;
   const defaultAspectRatio = 2 / 3; // Standard House 1024x1536 full-body transparent cutout aspect
 
   return seats.map((seat, index) => {
@@ -339,6 +339,8 @@ interface ComposedRoomCanvasProps {
     borderColor: string;
   } | null;
   elapsedMs: number;
+  /** Monotonic local cue clock (never freezes during thinking so room pan never snaps back when thinking ends). */
+  cueElapsedMs?: number;
   reducedMotion: boolean;
   outgoingDissolve?: boolean;
   viewport: { width: number; height: number };
@@ -354,6 +356,7 @@ function ComposedRoomCanvas({
   roomLabel,
   speech,
   elapsedMs,
+  cueElapsedMs,
   reducedMotion,
   outgoingDissolve = false,
   viewport,
@@ -409,8 +412,10 @@ function ComposedRoomCanvas({
 
   const targetPan = panForMember(activeMember);
   const startPan = previousMember ? panForMember(previousMember) : targetPan;
-  // During a pre-speech thought, `elapsedMs` stays at 0 while the thought plays; center the thinker immediately.
-  const cameraProgress = reducedMotion || thought ? 1 : sceneCameraProgress(elapsedMs);
+  // Drive room pan strictly from the monotonic cue clock so cameraProgress glides smoothly 0 -> 1
+  // once and never snaps backward when a pre-speech thinking beat finishes and `thought` turns null.
+  const cameraElapsedMs = cueElapsedMs ?? elapsedMs;
+  const cameraProgress = reducedMotion ? 1 : sceneCameraProgress(cameraElapsedMs);
   const panRatio = startPan + (targetPan - startPan) * cameraProgress;
   const offsetX = -panRatio * extraX;
   const offsetY = -extraY; // Pin floor bottom edge cleanly
@@ -442,14 +447,23 @@ function ComposedRoomCanvas({
     true,
   );
 
-  // Head-anchored speech bubble placement (above head on narrow/tall, beside or above on wide/short)
+  // Head-anchored speech bubble placement: strictly bounded above the speaker's (and room's) heads
+  // so bubbles never drop down over faces; falls back beside the head on very short wide viewports.
   const margin = 14;
+  const bubbleTopFloor = roomLabel ? 30 : 14;
   const headCenterX = activeHeadScreen.left + activeHeadScreen.width / 2;
   const headTop = activeHeadScreen.top;
   const headRight = activeHeadScreen.left + activeHeadScreen.width;
   const headLeft = activeHeadScreen.left;
-  const spaceAbove = Math.max(0, headTop - 36);
-  const placeBeside = spaceAbove < 120 && width >= 460;
+  const highestVisibleHeadTop = placed.length > 0
+    ? Math.min(...placed.map((m) => offsetY + m.head.top * scale))
+    : headTop;
+  const clearAboveAllHeads = highestVisibleHeadTop - 12 - bubbleTopFloor;
+  const safeBottom = clearAboveAllHeads >= 112
+    ? Math.min(headTop - 16, highestVisibleHeadTop - 12)
+    : headTop - 16;
+  const spaceAbove = Math.max(0, safeBottom - bubbleTopFloor);
+  const placeBeside = spaceAbove < 104 && width >= 460;
   const placeOnRight = headCenterX < width / 2;
 
   let bubbleBox: SceneFrame;
@@ -473,13 +487,13 @@ function ComposedRoomCanvas({
     bubbleBox = { left: sideLeft, top: sideTop, width: sideWidth, height: sideHeight };
     tailSide = placeOnRight ? "left" : "right";
   } else {
-    const maxBubbleWidth = Math.max(200, Math.min(680, width - margin * 2));
-    const maxBubbleHeight = Math.max(92, Math.min(260, Math.max(spaceAbove - 14, height * 0.42)));
+    const maxBubbleWidth = Math.max(200, Math.min(720, width - margin * 2));
+    const maxBubbleHeight = Math.max(64, Math.min(230, spaceAbove));
     const centeredLeft = Math.max(
       margin,
       Math.min(width - maxBubbleWidth - margin, headCenterX - maxBubbleWidth / 2),
     );
-    const top = Math.max(28, Math.min(height - maxBubbleHeight - margin, headTop - maxBubbleHeight - 16));
+    const top = Math.max(bubbleTopFloor, safeBottom - maxBubbleHeight);
     bubbleBox = { left: centeredLeft, top, width: maxBubbleWidth, height: maxBubbleHeight };
     tailSide = "bottom";
   }
@@ -492,12 +506,12 @@ function ComposedRoomCanvas({
     speech?.text ?? "",
     bubbleBox,
     "speech",
-    height < 340 || width < 420,
+    height < 340 || width < 420 || bubbleBox.height < 130,
     undefined,
     headerParts,
   );
   const fittedWidth = speechFit.typography?.width ?? bubbleBox.width;
-  const fittedHeight = speechFit.typography?.height ?? bubbleBox.height;
+  const fittedHeight = Math.min(bubbleBox.height, speechFit.typography?.height ?? bubbleBox.height);
 
   const finalBubble: SceneFrame = placeBeside
     ? {
@@ -516,7 +530,7 @@ function ComposedRoomCanvas({
           margin,
           Math.min(width - fittedWidth - margin, headCenterX - fittedWidth / 2),
         ),
-        top: Math.max(28, headTop - fittedHeight - 16),
+        top: Math.max(bubbleTopFloor, safeBottom - fittedHeight),
       };
 
   const tailStyle: CSSProperties =
@@ -592,9 +606,10 @@ function ComposedRoomCanvas({
         </div>
       </div>
 
-      {roomLabel && !thought && (
+      {roomLabel && (
         <div
           data-room-context-label="true"
+          style={{ opacity: thought ? Math.max(0, 1 - thought.focus * 2) : 1 }}
           className="pointer-events-none absolute inset-x-3 top-2 z-20 truncate text-center text-xs font-medium tracking-wide text-[#e6ce9a] drop-shadow"
         >
           {roomLabel}
@@ -1039,6 +1054,7 @@ function PuzzlerMomentView({
   picture,
   previousSpeakerId,
   elapsedMs,
+  cueElapsedMs,
   durationMs,
   reducedMotion,
   outgoingDissolve = false,
@@ -1048,6 +1064,7 @@ function PuzzlerMomentView({
   picture: PuzzlerPicture;
   previousSpeakerId: string | null;
   elapsedMs: number;
+  cueElapsedMs?: number;
   durationMs: number;
   reducedMotion: boolean;
   outgoingDissolve?: boolean;
@@ -1163,6 +1180,7 @@ function PuzzlerMomentView({
                   }
             }
             elapsedMs={elapsedMs}
+            cueElapsedMs={cueElapsedMs}
             reducedMotion={reducedMotion}
             outgoingDissolve={outgoingDissolve}
             viewport={roomViewport}
@@ -1226,6 +1244,7 @@ function PuzzlerMomentView({
               : `${scene.title} · ${scene.action}`
           }
           elapsedMs={elapsedMs}
+          cueElapsedMs={cueElapsedMs}
           reducedMotion={reducedMotion}
           outgoingDissolve={outgoingDissolve}
           viewport={roomViewport}
@@ -1299,6 +1318,7 @@ export function PuzzlerStage({
       picture={picture}
       previousSpeakerId={sampled?.previousSpeaker ?? null}
       elapsedMs={elapsedMs}
+      cueElapsedMs={cueElapsedMs}
       durationMs={durationMs}
       reducedMotion={reducedMotion}
       viewport={viewport}
