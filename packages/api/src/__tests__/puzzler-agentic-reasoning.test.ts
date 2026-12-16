@@ -38,7 +38,7 @@ import type { GameMcpEligibilitySnapshot } from "../game-mcp/tool-authorization"
 import { PrivateTraceReadModel } from "../services/private-trace-read-model";
 import type { PrivateTracePutObjectInput, PrivateTraceStorageAdapter } from "../services/private-trace-storage";
 import { gameVoiceRoster } from "../services/audio-voices";
-import { PUZZLER_THINKING_CONTENT_GUIDANCE } from "../services/puzzler/character";
+import { PUZZLER_CAST_GENDER_GUIDANCE, PUZZLER_THINKING_CONTENT_GUIDANCE, puzzlerCommissionGuidance } from "../services/puzzler/character";
 import { claimPuzzler } from "../services/puzzler/journal";
 import { createOperatorPuzzlerMatch } from "../services/puzzler/operations";
 import {
@@ -516,7 +516,7 @@ describe("Puzzler host-owned agentic reasoning, thinking capture, and producer t
         personality: "Calm tactician",
         backstory: "House veteran",
         performanceInstructions: "Speak crisp lines",
-        gender: null,
+        gender: (["female", "male", "non-binary", null] as const)[idx]!,
       },
     }));
 
@@ -574,10 +574,15 @@ describe("Puzzler host-owned agentic reasoning, thinking capture, and producer t
       expect(speechRes.thinking).toContain("PRIVATE_SPEECH_THOUGHT_P1");
       await submitPackageDecision(run, plan1, speechRes.decision, speechRes.thinking);
 
-      // Verify promptCache key, reasoning effort override, and guidance injection on Turn 1
+      // Verify promptCache key, reasoning effort override, match stakes, cast gender, and guidance injection on Turn 1
       expect(seenInvocations[0]!.promptCache?.key).toBe(`puzzler:${gameId}:p1`);
       expect(seenInvocations[0]!.reasoning).toEqual({ effort: "high" });
       expect(seenInvocations[0]!.messages[0]!.content).toContain(PUZZLER_THINKING_CONTENT_GUIDANCE);
+      expect(seenInvocations[0]!.messages[0]!.content).toContain(PUZZLER_CAST_GENDER_GUIDANCE);
+      expect(seenInvocations[0]!.messages[0]!.content).toContain(puzzlerCommissionGuidance(commission));
+      expect(seenInvocations[0]!.messages[1]!.content).toContain('{"id":"p2","name":"Briar","gender":"male"}');
+      expect(seenInvocations[0]!.messages[1]!.content).toContain('{"id":"p3","name":"Cinder","gender":"non-binary"}');
+      expect(seenInvocations[0]!.messages[1]!.content).toContain('{"id":"p4","name":"Dusk","gender":null}');
       expect(seenInvocations[0]!.messages[0]!.content).toContain(audioDeliveryGuidance());
 
       // Turns 2-4: p2, p3, p4 pass in lobby
