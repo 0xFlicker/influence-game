@@ -185,14 +185,12 @@ export function CreationCta({ composer = false }: { composer?: boolean }) {
             ))}
           </div>
           {needsHumanCheck && (
-            <div className={s.humancheck}>
-              <AnonymousHumanCheck
-                variant="campaign"
-                promptNotice={promptNotice}
-                onProofChange={setHumanProof}
-                onStateChange={setHumanCheckState}
-              />
-            </div>
+            <AnonymousHumanCheck
+              variant="campaign"
+              promptNotice={promptNotice}
+              onProofChange={setHumanProof}
+              onStateChange={setHumanCheckState}
+            />
           )}
         </>
       )}

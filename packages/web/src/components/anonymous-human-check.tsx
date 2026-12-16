@@ -30,6 +30,7 @@ export function AnonymousHumanCheck({
   const { TURNSTILE_SITE_KEY: siteKey } = useRuntimeConfig();
   const [challenge, setChallenge] = useState(0);
   const [state, setState] = useState<AnonymousHumanCheckState>("idle");
+  const [interactive, setInteractive] = useState(false);
   const [notice, setNotice] = useState("");
   const containerRef = useRef<HTMLDivElement>(null);
   const warmAbortRef = useRef<AbortController | null>(null);
@@ -56,6 +57,7 @@ export function AnonymousHumanCheck({
       warmAbortRef.current?.abort();
       warmAbortRef.current = null;
       onProofChangeRef.current("");
+      setInteractive(false);
       setState(nextState);
       setNotice(message);
     };
@@ -65,16 +67,25 @@ export function AnonymousHumanCheck({
     void loadTurnstileApi()
       .then((widget) => {
         if (disposed) return;
+        setInteractive(false);
         setState("idle");
         setNotice("");
         try {
           const id = widget.render(container, {
             sitekey: siteKey,
             action: ANONYMOUS_CREATION_TURNSTILE_ACTION,
+            appearance: "interaction-only",
             size: "flexible",
             theme: "dark",
+            "before-interactive-callback": () => {
+              if (!disposed) setInteractive(true);
+            },
+            "after-interactive-callback": () => {
+              if (!disposed) setInteractive(false);
+            },
             callback: (rawToken: string) => {
               if (disposed) return;
+              setInteractive(false);
               setNotice("");
               setState("warming");
               warmAbortRef.current?.abort();
@@ -129,22 +140,20 @@ export function AnonymousHumanCheck({
 
   const displayMessage = notice || promptNotice || "";
   const isError = state === "error" || state === "unavailable";
+  const showChrome = interactive || Boolean(displayMessage);
 
   return (
     <div
       className={
-        variant === "campaign"
-          ? "mt-3 space-y-2"
-          : "space-y-2 rounded-xl border border-amber-100/15 bg-[#15111f]/75 p-3"
+        !showChrome
+          ? ""
+          : variant === "campaign"
+            ? "mb-3.5 mt-3 space-y-2"
+            : "space-y-2 rounded-xl border border-amber-100/15 bg-[#15111f]/75 p-3"
       }
       data-anonymous-human-check={state}
     >
       <div ref={containerRef} data-analytics-private />
-      {state === "warming" && !displayMessage && (
-        <p role="status" className="text-xs text-white/70">
-          Finishing quick human verification…
-        </p>
-      )}
       {displayMessage && (
         <div className="flex flex-wrap items-center gap-3 text-xs">
           <p

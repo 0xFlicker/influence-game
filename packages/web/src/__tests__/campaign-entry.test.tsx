@@ -291,9 +291,11 @@ test("a later campaign idea can be offered when the creator route is reused", as
 test("CreationCta submits on Enter, completes Turnstile warm check for anonymous visitors, and passes idea + proof in sessionStorage", async () => {
   let turnstileCallback: ((token: string) => void) | null = null;
   let capturedAction = "";
+  let capturedAppearance = "";
   (dom as unknown as { turnstile?: unknown }).turnstile = {
-    render(_el: HTMLElement, opts: { action: string; callback: (token: string) => void }) {
+    render(_el: HTMLElement, opts: { action: string; appearance?: string; callback: (token: string) => void }) {
       capturedAction = opts.action;
+      capturedAppearance = opts.appearance ?? "";
       turnstileCallback = opts.callback;
       return "widget-1";
     },
@@ -345,6 +347,7 @@ test("CreationCta submits on Enter, completes Turnstile warm check for anonymous
   );
 
   await waitFor(() => expect(capturedAction).toBe("house_anonymous_create"));
+  expect(capturedAppearance).toBe("interaction-only");
   const textarea = view.getByLabelText("Who do you have in mind?");
   fireEvent.input(textarea, {
     target: { value: "A clever clockmaker who bargains in borrowed time" },
