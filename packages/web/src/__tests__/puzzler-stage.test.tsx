@@ -20,6 +20,7 @@ import { PuzzlerBoardPanel, splitTextPages } from "../components/games/puzzler/p
 import { buildPuzzlerReplayManifest, type PuzzlerAudioManifest } from "../components/games/puzzler/puzzler-cues";
 import {
   nextPuzzlerAdvanceFrame,
+  planPuzzlerManualAdvance,
   prevPuzzlerBackFrame,
   useAuthenticatedPuzzlerAudio,
 } from "../components/games/puzzler/puzzler-player";
@@ -793,10 +794,32 @@ describe("PuzzlerStage composed full-body rooms, ThinkingFocus, and responsive c
     const backToThought = prevPuzzlerBackFrame(manifest, speechFrame, false);
     expect(sampleTiming(convTimeline, (backToThought * 1000) / manifest.fps).thought).not.toBeNull();
 
-    // Next tap from conv speech steps into play thinking, then play board
-    const playThoughtFrame = nextPuzzlerAdvanceFrame(manifest, speechFrame, false);
+    // While paused on speech: tap 1 plays the speech exit fade (hideAtMs -> hiddenAtMs), tap 2 advances into play thinking
+    const speechExitAction = planPuzzlerManualAdvance(manifest, speechFrame, false);
+    expect(speechExitAction).not.toBeNull();
+    expect(speechExitAction!.pauseAtFrame).toBeGreaterThan(speechExitAction!.seekFrame);
+    const afterSpeechExitFrame = speechExitAction!.pauseAtFrame!;
+    const playThoughtFrame = nextPuzzlerAdvanceFrame(manifest, afterSpeechExitFrame, false);
     expect(sampleTiming(playTimeline, (playThoughtFrame * 1000) / manifest.fps).thought).not.toBeNull();
     const playBoardFrame = nextPuzzlerAdvanceFrame(manifest, playThoughtFrame, false);
     expect(sampleTiming(playTimeline, (playBoardFrame * 1000) / manifest.fps).thought).toBeNull();
+
+    // While PLAYING: tapping during thinking jumps to thought.hideAtMs (exit zoom-out), NOT straight to next cue;
+    // tapping during speech jumps to speech.hideAtMs (speech exit fade), and tapping mid-exit returns null.
+    const playingThoughtExit = planPuzzlerManualAdvance(manifest, frame, true);
+    expect(playingThoughtExit).not.toBeNull();
+    expect(playingThoughtExit!.pauseAtFrame).toBeUndefined();
+    const thoughtExitMs = (playingThoughtExit!.seekFrame * 1000) / manifest.fps;
+    expect(thoughtExitMs).toBeGreaterThanOrEqual(convTimeline.startMs + convTimeline.thought!.insertAt + convTimeline.thought!.hideAtMs - 40);
+    expect(thoughtExitMs).toBeLessThan(convTimeline.startMs + convTimeline.speech!.showAtMs);
+    expect(planPuzzlerManualAdvance(manifest, playingThoughtExit!.seekFrame, true)).toBeNull();
+
+    const playingSpeechExit = planPuzzlerManualAdvance(manifest, speechFrame, true);
+    expect(playingSpeechExit).not.toBeNull();
+    expect(playingSpeechExit!.pauseAtFrame).toBeUndefined();
+    const speechExitMs = (playingSpeechExit!.seekFrame * 1000) / manifest.fps;
+    expect(speechExitMs).toBeGreaterThanOrEqual(convTimeline.startMs + convTimeline.speech!.hideAtMs - 40);
+    expect(speechExitMs).toBeLessThan(playTimeline.startMs);
+    expect(planPuzzlerManualAdvance(manifest, playingSpeechExit!.seekFrame, true)).toBeNull();
   });
 });

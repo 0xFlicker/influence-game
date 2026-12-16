@@ -8,8 +8,10 @@ import { cueIndexAt, type ReplayManifest } from "../../../lib/replay-export/mani
 import { ReplayFrame } from "../../../remotion/house-replay/frame";
 import { usePlayerFullscreen } from "../../watch/use-player-fullscreen";
 import { useWatchKeyboard } from "../../watch/use-watch-keyboard";
+import { useWatchMusic } from "../../watch/use-watch-music";
 import { useWatchPreferences } from "../../watch/use-watch-preferences";
 import type { WatchTimeline } from "../../watch/use-watch-timeline";
+import { speechMusicVolume } from "../../watch/watch-music";
 import { WatchTransport } from "../../watch/watch-transport";
 import {
   buildPuzzlerReplayManifest,
@@ -200,10 +202,163 @@ export function useAuthenticatedPuzzlerAudio(
   return loaded.key === fetchKey ? loaded.manifest : null;
 }
 
+export interface PuzzlerAdvanceAction {
+  /** Frame to seek to immediately. */
+  seekFrame: number;
+  /**
+   * When paused, play smoothly from `seekFrame` and auto-pause at `pauseAtFrame`
+   * so exit/entrance animations run cleanly (matching PresentationDirector.transitionWhilePaused).
+   */
+  pauseAtFrame?: number;
+}
+
+function firstCueReadableStopMs(
+  manifest: ReplayManifest,
+  cueIndex: number,
+): number {
+  const item = manifest.timeline[cueIndex];
+  if (!item) return 0;
+  const cue = manifest.cues[cueIndex];
+  const durationMs = Math.max(1, item.endMs - item.startMs);
+  if (cue?.picture.kind === "puzzler" && cue.picture.moment.scene.kind === "rules") {
+    return item.startMs;
+  }
+  if (item.thought) {
+    return item.startMs + item.thought.insertAt + item.thought.readAtMs + 40;
+  }
+  if (item.speech) {
+    return item.startMs + item.speech.readAtMs + 40;
+  }
+  return cueIndex === 0 ? item.startMs : item.startMs + Math.min(500, durationMs * 0.2);
+}
+
 /**
- * Build ordered sub-beat frame stops across a Puzzler ReplayManifest so tap-to-advance
- * steps cleanly through multi-page rules, each thinking beat, and each spoken/play beat
- * instead of skipping straight over thinking or speech to the next cue.
+ * Plan a tap-to-advance action matching Influence/Werewolf's PresentationDirector.manualAdvance():
+ * - While playing, jumps to the current thought/speech exit boundary (`hideAtMs`) so the
+ *   exit animation plays out naturally into the next beat instead of hard-cutting past it.
+ * - While paused, runs a bounded play-until-boundary transition so exit/entrance fades play cleanly.
+ * - Returns `null` when already mid-exit or mid-entrance while playing so rapid taps never clip animations.
+ */
+export function planPuzzlerManualAdvance(
+  manifest: ReplayManifest,
+  currentFrame: number,
+  playing: boolean,
+): PuzzlerAdvanceAction | null {
+  if (!manifest.timeline.length) return null;
+  const frameCount = Math.max(1, manifest.range.untilFrame - manifest.range.fromFrame);
+  const toFrame = (ms: number) =>
+    Math.max(0, Math.min(frameCount - 1, Math.round((ms * manifest.fps) / 1000)));
+  const stageViewport = { width: manifest.width, height: Math.max(200, manifest.height - 34) };
+  const currentMs = (currentFrame * 1000) / manifest.fps;
+  const cueIdx = cueIndexAt(manifest.timeline, currentMs);
+  const item = manifest.timeline[cueIdx];
+  const cue = manifest.cues[cueIdx];
+  if (!item) return null;
+
+  const localMs = Math.max(0, currentMs - item.startMs);
+  const durationMs = Math.max(1, item.endMs - item.startMs);
+  const epsMs = Math.max(30, 1000 / manifest.fps);
+
+  const advanceToNextCue = (): PuzzlerAdvanceAction | null => {
+    const nextItem = manifest.timeline[cueIdx + 1];
+    if (!nextItem) {
+      return currentFrame < frameCount - 1 ? { seekFrame: frameCount - 1 } : null;
+    }
+    if (playing) {
+      return { seekFrame: toFrame(nextItem.startMs) };
+    }
+    const nextReadableMs = firstCueReadableStopMs(manifest, cueIdx + 1);
+    const nextStartFrame = toFrame(nextItem.startMs);
+    const nextReadableFrame = toFrame(nextReadableMs);
+    if (nextReadableFrame > nextStartFrame + 1 && (nextItem.thought || nextItem.speech)) {
+      return { seekFrame: nextStartFrame, pauseAtFrame: nextReadableFrame };
+    }
+    return { seekFrame: nextReadableFrame };
+  };
+
+  // 1. Multi-page Rules scene: step page by page, then advance to next cue.
+  if (cue?.picture.kind === "puzzler" && cue.picture.moment.scene.kind === "rules") {
+    const { pages } = paginatePuzzlerRules(
+      cue.picture.moment.scene.rules.length > 0 ? cue.picture.moment.scene.rules : [cue.picture.moment.scene.title],
+      stageViewport,
+      Boolean(cue.picture.moment.scene.context),
+    );
+    const pageCount = Math.max(1, pages.length);
+    for (let page = 1; page < pageCount; page++) {
+      const pageFrame = toFrame(item.startMs + (page / pageCount) * durationMs + 50);
+      if (pageFrame > currentFrame + 1) {
+        return { seekFrame: pageFrame };
+      }
+    }
+    return advanceToNextCue();
+  }
+
+  // 2. Thinking beat inside the current cue: let entrance/exit zoom play naturally.
+  if (item.thought) {
+    const tStart = item.thought.insertAt;
+    const tRead = tStart + item.thought.readAtMs;
+    const tHide = tStart + item.thought.hideAtMs;
+    const tEnd = tStart + item.thought.duration;
+    if (localMs < tRead - epsMs) {
+      if (playing) {
+        return localMs < tStart - epsMs ? { seekFrame: toFrame(item.startMs + tStart) } : null;
+      }
+      return {
+        seekFrame: toFrame(item.startMs + Math.max(localMs, tStart)),
+        pauseAtFrame: toFrame(item.startMs + tRead + 40),
+      };
+    }
+    if (localMs < tEnd - epsMs) {
+      if (playing) {
+        // Jump to thought exit start so thought fades out and camera smoothly zooms back out.
+        return localMs < tHide - epsMs ? { seekFrame: toFrame(item.startMs + tHide) } : null;
+      }
+      const afterThoughtMs = item.speech
+        ? item.startMs + item.speech.readAtMs + 40
+        : item.startMs + tEnd + 40;
+      return {
+        seekFrame: toFrame(item.startMs + Math.max(localMs, tHide)),
+        pauseAtFrame: toFrame(afterThoughtMs),
+      };
+    }
+  }
+
+  // 3. Speech beat inside the current cue: jump to hideAtMs so the bubble fades out cleanly.
+  if (item.speech) {
+    const sShow = item.speech.showAtMs;
+    const sRead = item.speech.readAtMs;
+    const sHide = item.speech.hideAtMs;
+    const sHidden = item.speech.hiddenAtMs;
+    if (localMs < sRead - epsMs) {
+      if (playing) {
+        return localMs < sShow - epsMs ? { seekFrame: toFrame(item.startMs + sShow) } : null;
+      }
+      return {
+        seekFrame: toFrame(item.startMs + Math.max(localMs, sShow)),
+        pauseAtFrame: toFrame(item.startMs + sRead + 40),
+      };
+    }
+    if (localMs < sHidden - epsMs) {
+      if (playing) {
+        // Jump to speech exit start so the speech bubble smoothly fades out into the next beat.
+        return localMs < sHide - epsMs ? { seekFrame: toFrame(item.startMs + sHide) } : null;
+      }
+      return {
+        seekFrame: toFrame(item.startMs + Math.max(localMs, sHide)),
+        pauseAtFrame: toFrame(item.startMs + sHidden + 20),
+      };
+    }
+    if (playing) return null;
+    return advanceToNextCue();
+  }
+
+  // 4. Play / results cue without thought or speech.
+  return advanceToNextCue();
+}
+
+/**
+ * Build ordered sub-beat frame stops across a Puzzler ReplayManifest for backward stepping
+ * and deterministic beat lookup.
  */
 export function puzzlerAdvanceStops(manifest: ReplayManifest, playing: boolean): number[] {
   const frameCount = Math.max(1, manifest.range.untilFrame - manifest.range.fromFrame);
@@ -278,10 +433,9 @@ export function nextPuzzlerAdvanceFrame(
   currentFrame: number,
   playing: boolean,
 ): number {
-  const frameCount = Math.max(1, manifest.range.untilFrame - manifest.range.fromFrame);
-  const stops = puzzlerAdvanceStops(manifest, playing);
-  const next = stops.find((stop) => stop > currentFrame + 1);
-  return next ?? frameCount - 1;
+  const action = planPuzzlerManualAdvance(manifest, currentFrame, playing);
+  if (!action) return currentFrame;
+  return action.pauseAtFrame ?? action.seekFrame;
 }
 
 export function prevPuzzlerBackFrame(
@@ -338,6 +492,10 @@ function ControlledHousePuzzler({
   const [cursor, setCursor] = useState(0);
   const [ended, setEnded] = useState(false);
   const [boardToggle, setBoardToggle] = useState<{ momentId: string; open: boolean } | null>(null);
+  const [pausedTransition, setPausedTransition] = useState(false);
+  const [musicNavRevision, setMusicNavRevision] = useState(0);
+  const [speechAudible, setSpeechAudible] = useState(false);
+  const transitionStopRef = useRef<number | null>(null);
   const waitingAtLiveTailRef = useRef(false);
   const prevFrameCountRef = useRef(Math.max(1, manifest.range.untilFrame - manifest.range.fromFrame));
 
@@ -374,13 +532,32 @@ function ControlledHousePuzzler({
     const host = player.current;
     if (!host) return;
     const update = () => {
-      setMuted(host.isMuted());
+      const isMuted = host.isMuted();
+      setMuted(isMuted);
       const currentFrame = host.getCurrentFrame();
+      const stopTarget = transitionStopRef.current;
+      if (stopTarget !== null && currentFrame >= stopTarget) {
+        transitionStopRef.current = null;
+        setPausedTransition(false);
+        host.pause();
+        if (currentFrame > stopTarget) {
+          host.seekTo(stopTarget);
+        }
+      }
       const idx = Math.max(
         0,
         cueStarts.findLastIndex((start) => start <= currentFrame),
       );
       setCursor(idx);
+      const timeMs = (currentFrame * 1000) / manifest.fps;
+      const item = manifest.timeline[idx];
+      const rec = item?.recording;
+      const thinkRec = item?.thinkingRecording;
+      const speakingNow = !isMuted && Boolean(
+        (rec && timeMs >= rec.startMs && timeMs < rec.startMs + rec.durationMs) ||
+        (thinkRec && timeMs >= thinkRec.startMs && timeMs < thinkRec.startMs + thinkRec.durationMs),
+      );
+      setSpeechAudible(speakingNow);
     };
     const started = () => {
       setPlaying(true);
@@ -389,12 +566,18 @@ function ControlledHousePuzzler({
     };
     const stopped = () => {
       setPlaying(false);
+      if (transitionStopRef.current !== null) {
+        transitionStopRef.current = null;
+        setPausedTransition(false);
+      }
       // Explicit user pause clears live auto-resume unless we paused due to hitting the live tail.
       if ((host.getCurrentFrame() ?? 0) < frameCount - 2) {
         waitingAtLiveTailRef.current = false;
       }
     };
     const finished = () => {
+      transitionStopRef.current = null;
+      setPausedTransition(false);
       setPlaying(false);
       setEnded(true);
       if (live) waitingAtLiveTailRef.current = true;
@@ -413,7 +596,7 @@ function ControlledHousePuzzler({
       host.removeEventListener("ended", finished);
       host.removeEventListener("mutechange", update);
     };
-  }, [cueStarts, frameCount, live]);
+  }, [cueStarts, frameCount, live, manifest.fps, manifest.timeline]);
 
   // When new accepted moments arrive during live play, automatically continue advancing
   // if the viewer reached the live tail (or is actively playing) without resetting to frame 0.
@@ -433,6 +616,19 @@ function ControlledHousePuzzler({
   const activeMomentId = activeCue?.momentId ?? null;
   const activePuzzlerMoment =
     activeCue?.picture.kind === "puzzler" ? activeCue.picture.moment : null;
+
+  // Decouple live interactive background music from Remotion's frame clock using the same
+  // useWatchMusic engine as Influence & Werewolf so tap-to-advance never jumps the score.
+  const ambient = useWatchMusic({
+    navigationRevision: musicNavRevision,
+    section: controls ? (activeCue?.music ?? null) : null,
+    playing: controls && playing && !pausedTransition,
+    muted: muted || music.muted,
+    volume: speechMusicVolume(music.volume, speechAudible, false),
+    preparing: false,
+    holding: ended,
+    live,
+  });
 
   useEffect(() => {
     if (!onMoment) return;
@@ -460,7 +656,15 @@ function ControlledHousePuzzler({
       })
     : false;
 
+  const clearTransition = () => {
+    if (transitionStopRef.current !== null) {
+      transitionStopRef.current = null;
+      setPausedTransition(false);
+    }
+  };
+
   const seek = (value: number) => {
+    clearTransition();
     setEnded(false);
     waitingAtLiveTailRef.current = false;
     player.current?.seekTo(Math.max(0, Math.min(frameCount - 1, Math.round(value))));
@@ -474,11 +678,17 @@ function ControlledHousePuzzler({
   const toggle = () => {
     const host = player.current;
     if (!host) return;
+    clearTransition();
     if (host.isPlaying()) {
       waitingAtLiveTailRef.current = false;
+      ambient.suspend();
       host.pause();
     } else {
-      if (ended || host.getCurrentFrame() >= frameCount - 1) host.seekTo(0);
+      if (ended || host.getCurrentFrame() >= frameCount - 1) {
+        ambient.restart();
+        host.seekTo(0);
+      }
+      if (!muted && !music.muted) ambient.unlock(false);
       setEnded(false);
       waitingAtLiveTailRef.current = false;
       host.play();
@@ -487,21 +697,43 @@ function ControlledHousePuzzler({
 
   const advance = () => {
     const host = player.current;
-    const current = host?.getCurrentFrame() ?? 0;
-    const isCurrentlyPlaying = host?.isPlaying() ?? playing;
-    seek(nextPuzzlerAdvanceFrame(manifest, current, isCurrentlyPlaying));
+    if (!host) return;
+    // Ignore repeated clicks while a paused exit/entrance transition is playing (matches PresentationDirector).
+    if (transitionStopRef.current !== null) return;
+    const current = host.getCurrentFrame() ?? 0;
+    const isCurrentlyPlaying = host.isPlaying() && !pausedTransition;
+    const action = planPuzzlerManualAdvance(manifest, current, isCurrentlyPlaying);
+    if (!action) return;
+    setEnded(false);
+    waitingAtLiveTailRef.current = false;
+    if (!isCurrentlyPlaying && action.pauseAtFrame !== undefined && action.pauseAtFrame > action.seekFrame) {
+      transitionStopRef.current = action.pauseAtFrame;
+      setPausedTransition(true);
+      host.seekTo(action.seekFrame);
+      host.play();
+      return;
+    }
+    host.seekTo(action.seekFrame);
   };
 
   const back = () => {
     const host = player.current;
     const current = host?.getCurrentFrame() ?? 0;
-    const isCurrentlyPlaying = host?.isPlaying() ?? playing;
+    const isCurrentlyPlaying = (host?.isPlaying() ?? playing) && !pausedTransition;
     seek(prevPuzzlerBackFrame(manifest, current, isCurrentlyPlaying));
   };
 
+  const goToBeginning = () => {
+    ambient.restart();
+    setMusicNavRevision((n) => n + 1);
+    seek(0);
+  };
+
   const goLiveOrEnd = () => {
+    setMusicNavRevision((n) => n + 1);
     if (live) {
       const latestStart = cueStarts[cueStarts.length - 1] ?? 0;
+      if (!muted && !music.muted) ambient.unlock(false);
       seek(latestStart);
       player.current?.play();
     } else {
@@ -622,23 +854,36 @@ function ControlledHousePuzzler({
             fullscreenError={fullscreen.error}
             audio={{
               muted,
-              onMute: () =>
-                muted ? player.current?.unmute() : player.current?.mute(),
+              onMute: () => {
+                if (muted) {
+                  player.current?.unmute();
+                  ambient.unlock(music.muted);
+                } else {
+                  player.current?.mute();
+                  ambient.suspend();
+                }
+              },
             }}
             music={{
               muted: music.muted,
               volume: music.volume,
-              status: music.muted ? "idle" : "playing",
-              onMute: music.onMute,
+              status: ambient.status,
+              onMute: () => {
+                const nextMuted = !music.muted;
+                music.onMute();
+                ambient.unlock(muted || nextMuted);
+              },
               onVolume: music.onVolume,
-              retry: () => undefined,
+              retry: () => ambient.unlock(muted || music.muted),
             }}
+            onScrubStart={ambient.beginScrub}
+            onScrubEnd={ambient.endScrub}
             thinking={thinking}
-            isPlaying={playing}
+            isPlaying={playing && !pausedTransition}
             togglePlay={toggle}
             speed={speed}
             onSpeed={setSpeed}
-            goToBeginning={() => seek(0)}
+            goToBeginning={goToBeginning}
             goToPrevScene={() => adjacent(-1)}
             onSeek={seek}
             goToNextScene={() => adjacent(1)}
@@ -752,7 +997,9 @@ export function PuzzlerPlayer({
         height,
         fps: FPS,
         reducedMotion,
-        music: !prefs.musicMuted,
+        // Live browser playback drives background music via useWatchMusic so tap-to-advance
+        // never seeks/glitches audio; offline/worker Remotion exports compile music: true separately.
+        music: false,
         musicVolume: prefs.musicVolume,
         audioManifest: resolvedAudioManifest,
       }),
@@ -764,7 +1011,6 @@ export function PuzzlerPlayer({
       width,
       height,
       reducedMotion,
-      prefs.musicMuted,
       prefs.musicVolume,
       resolvedAudioManifest,
     ],
