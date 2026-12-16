@@ -432,3 +432,47 @@ test("CreationCta skips Turnstile for already signed-in visitors and submits imm
     autoStart: true,
   });
 });
+
+test("loadTurnstileApi removes a failed script element so retries append a fresh script and resolve", async () => {
+  type HappyNode = Parameters<typeof dom.document.head.appendChild>[0];
+  type HappyElement = ReturnType<typeof dom.document.createElement>;
+  const appended: HappyElement[] = [];
+  const origAppend = dom.document.head.appendChild.bind(dom.document.head);
+  dom.document.head.appendChild = ((node: HappyNode) => {
+    const el = node as HappyElement;
+    if (el.tagName === "SCRIPT") {
+      appended.push(el);
+      Object.defineProperty(el, "remove", {
+        configurable: true,
+        value: () => {
+          const idx = appended.indexOf(el);
+          if (idx >= 0) appended.splice(idx, 1);
+        },
+      });
+      return node;
+    }
+    return origAppend(node);
+  }) as typeof dom.document.head.appendChild;
+  const origQuery = dom.document.querySelector.bind(dom.document);
+  dom.document.querySelector = ((selector: string) =>
+    selector.includes("turnstile")
+      ? (appended.find((el) => el.tagName === "SCRIPT") ?? null)
+      : origQuery(selector)) as typeof dom.document.querySelector;
+
+  const { loadTurnstileApi } = await import("../lib/turnstile-loader");
+  const firstAttempt = loadTurnstileApi();
+  expect(appended).toHaveLength(1);
+  const firstScript = appended[0]!;
+  firstScript.dispatchEvent(new dom.Event("error"));
+  await expect(firstAttempt).rejects.toThrow("Failed to load Cloudflare Turnstile.");
+  expect(appended).toHaveLength(0);
+
+  const secondAttempt = loadTurnstileApi();
+  expect(appended).toHaveLength(1);
+  const secondScript = appended[0]!;
+  expect(secondScript).not.toBe(firstScript);
+  const api = { render: () => "w", remove: () => {} };
+  (dom as unknown as { turnstile?: typeof api }).turnstile = api;
+  secondScript.dispatchEvent(new dom.Event("load"));
+  expect(await secondAttempt).toBe(api);
+});

@@ -8,7 +8,7 @@ type TurnstileWindow = Window & { turnstile?: TurnstileApi };
 
 const TURNSTILE_SCRIPT_SRC = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
 
-let pendingLoad: Promise<TurnstileApi> | null = null;
+const pendingLoads = new WeakMap<Document, Promise<TurnstileApi>>();
 
 /**
  * Loads the Cloudflare Turnstile explicit-render script once per document and
@@ -20,35 +20,55 @@ export function loadTurnstileApi(): Promise<TurnstileApi> {
   }
   const win = window as TurnstileWindow;
   if (win.turnstile) return Promise.resolve(win.turnstile);
-  if (pendingLoad) return pendingLoad;
+  const doc = document;
+  const existingPending = pendingLoads.get(doc);
+  if (existingPending) return existingPending;
 
-  pendingLoad = new Promise<TurnstileApi>((resolve, reject) => {
-    const existing = document.querySelector<HTMLScriptElement>(
+  let settled = false;
+  const promise = new Promise<TurnstileApi>((resolve, reject) => {
+    const existing = doc.querySelector<HTMLScriptElement>(
       `script[src="${TURNSTILE_SCRIPT_SRC}"]`,
     );
-    const onReady = () => {
-      pendingLoad = null;
-      if (win.turnstile) {
-        resolve(win.turnstile);
-      } else {
-        reject(new Error("Turnstile loaded without exposing window.turnstile."));
-      }
+    const attach = (script: HTMLScriptElement) => {
+      const onReady = () => {
+        settled = true;
+        pendingLoads.delete(doc);
+        script.dataset.turnstileState = "loaded";
+        if (win.turnstile) {
+          resolve(win.turnstile);
+        } else {
+          script.remove();
+          reject(new Error("Turnstile loaded without exposing window.turnstile."));
+        }
+      };
+      const onError = () => {
+        settled = true;
+        pendingLoads.delete(doc);
+        script.remove();
+        reject(new Error("Failed to load Cloudflare Turnstile."));
+      };
+      script.addEventListener("load", onReady, { once: true });
+      script.addEventListener("error", onError, { once: true });
     };
-    const onError = () => {
-      pendingLoad = null;
-      reject(new Error("Failed to load Cloudflare Turnstile."));
-    };
+
     if (existing) {
-      existing.addEventListener("load", onReady, { once: true });
-      existing.addEventListener("error", onError, { once: true });
-      return;
+      if (existing.dataset.turnstileState === "loading") {
+        attach(existing);
+        return;
+      }
+      // Remove any failed or stale script element without window.turnstile so retries reload cleanly.
+      existing.remove();
     }
-    const script = document.createElement("script");
+
+    const script = doc.createElement("script");
     script.src = TURNSTILE_SCRIPT_SRC;
     script.async = true;
-    script.onload = onReady;
-    script.onerror = onError;
-    document.head.appendChild(script);
+    script.dataset.turnstileState = "loading";
+    attach(script);
+    doc.head.appendChild(script);
   });
-  return pendingLoad;
+  if (!settled) {
+    pendingLoads.set(doc, promise);
+  }
+  return promise;
 }

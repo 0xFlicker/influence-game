@@ -227,3 +227,28 @@ test("signed-in campaign handoff immediately starts authenticated creation witho
   expect(paths.some(path => path.includes("/anonymous"))).toBe(false);
   expect(view.getByText("Your character is ready for another choice.")).toBeTruthy();
 });
+
+test("generateAnonymousCharacter preserves Idempotency-Key across response-loss retries with refreshed Turnstile proofs", async () => {
+  const { generateAnonymousCharacter } = await import("../lib/api");
+  const seenKeys: string[] = [];
+  let attempt = 0;
+  globalThis.fetch = Object.assign(
+    async (_input: string | URL | Request, init?: RequestInit) => {
+      const headers = init?.headers as Record<string, string> | undefined;
+      seenKeys.push(headers?.["Idempotency-Key"] ?? "");
+      attempt += 1;
+      if (attempt === 1) {
+        throw new TypeError("Network connection lost after dispatch");
+      }
+      return Response.json({ reply: "Ready", profile: character });
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+  await expect(
+    generateAnonymousCharacter("A quiet diplomat", [], "hap1.proof-one"),
+  ).rejects.toThrow("Network connection lost");
+  await generateAnonymousCharacter("A quiet diplomat", [], "hap1.proof-two");
+  expect(seenKeys).toHaveLength(2);
+  expect(seenKeys[0]).toBeTruthy();
+  expect(seenKeys[0]).toBe(seenKeys[1]);
+});
