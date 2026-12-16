@@ -7,14 +7,14 @@ import { canonicalDigest } from "@influence/engine/competitions/schemas";
 import type { CompetitionResult, HouseCommission } from "@influence/engine/competitions/result";
 import { openWindow, registerAllocation, type CommunicationWindowPolicy, type CommunicationDirectorState } from "@influence/engine/competitions/communication";
 import type { CharacterHeadPosition, PortraitCrop } from "@influence/engine/character-portrait";
-import type { ResolvedProviderManifestEntry } from "@influence/engine";
+import type { Personality, ResolvedProviderManifestEntry } from "@influence/engine";
 import type { PuzzlerCharacter } from "./character";
 import { executionDeadline, remainingExecutionTime } from "./execution-window";
 import { assertCompetitionOperator } from "./access";
 
 type Tx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 export type PuzzlerAudience = { kind: "combined" | "public" | "operator" } | { kind: "seat"; playerId: string };
-export interface PuzzlerSeat { id: string; name: string; agentProfileId: string | null; ownerId: string | null; model: string; providerRoute?: ResolvedProviderManifestEntry; avatarUrl: string | null; fullBodyReferenceUrl: string | null; portraitCrop: PortraitCrop | null; headPosition: CharacterHeadPosition | null; character?: PuzzlerCharacter }
+export interface PuzzlerSeat { id: string; name: string; agentProfileId: string | null; ownerId: string | null; housePersona?: Personality; model: string; providerRoute?: ResolvedProviderManifestEntry; avatarUrl: string | null; fullBodyReferenceUrl: string | null; portraitCrop: PortraitCrop | null; headPosition: CharacterHeadPosition | null; character?: PuzzlerCharacter }
 interface JournalInput {
   sdk: 3; purpose: "play" | "qualification"; initialize: { commission: HouseCommission; roster: string[] }; seats: PuzzlerSeat[]; maxProviderCostUsd?: number; checkDigest?: string;
 }

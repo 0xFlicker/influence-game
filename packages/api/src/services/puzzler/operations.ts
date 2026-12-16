@@ -5,7 +5,9 @@ import { assertCompetitionOperator } from "./access";
 import { canonicalDigest, objectSchema, validateValue } from "@influence/engine/competitions/schemas";
 import { houseCommissionSchema, type HouseCommission } from "@influence/engine/competitions/result";
 import { validateCommission } from "@influence/engine/competitions/result";
-import { createLlmClientFromEnv, resolveProviderManifest, type ResolvedProviderManifestEntry } from "@influence/engine";
+import { createLlmClientFromEnv, resolveProviderManifest, type Personality, type ResolvedProviderManifestEntry } from "@influence/engine";
+import { getHousePersonaDetails, HOUSE_CAST, HOUSE_PERSONA_KEYS } from "@influence/engine/house-personas";
+import { houseFullBodyUrl, housePortraitUrl } from "@influence/engine/house-character-art";
 import { packageDigest } from "@influence/engine/competitions/package-integrity";
 import type { CompetitionManifest } from "@influence/engine/competitions/manifest";
 import { eligibleAgentContent } from "../agent-content-eligibility";
@@ -22,13 +24,22 @@ import { executionDeadline, PUZZLER_EXECUTION_WINDOW_MS } from "./execution-wind
 
 const id = { type: "string", minLength: 1, maxLength: 200 };
 const reasoningEffortSchema = { enum: ["low", "medium", "high"] };
+const puzzlerSeatChoiceSchema = {
+  oneOf: [
+    objectSchema({ model: id, agentProfileId: id }),
+    objectSchema({ model: id, housePersona: { enum: [...HOUSE_PERSONA_KEYS] } }),
+  ],
+};
 export const createPuzzlerInputSchema = objectSchema({ requestId: id, versionDigest: id, seed: id, commission: houseCommissionSchema,
-  seats: { type: "array", ...competitionRosterBounds, items: objectSchema({ model: id, agentProfileId: id }) },
+  seats: { type: "array", ...competitionRosterBounds, items: puzzlerSeatChoiceSchema },
   maxProviderCostUsd: { type: "number", exclusiveMinimum: 0 }, qualification: { type: "boolean" },
   reasoningEffort: reasoningEffortSchema,
 }, ["maxProviderCostUsd", "qualification", "reasoningEffort"]);
 export const runPuzzlerInputSchema = objectSchema({ policy: { const: "models" } });
-export interface CreatePuzzlerInput { requestId: string; versionDigest: string; seed: string; commission: HouseCommission; seats: Array<{ model: string; agentProfileId: string }>; maxProviderCostUsd?: number; qualification?: boolean; reasoningEffort?: PuzzlerReasoningEffort }
+export type CreatePuzzlerSeatInput =
+  | { model: string; agentProfileId: string }
+  | { model: string; housePersona: Personality };
+export interface CreatePuzzlerInput { requestId: string; versionDigest: string; seed: string; commission: HouseCommission; seats: CreatePuzzlerSeatInput[]; maxProviderCostUsd?: number; qualification?: boolean; reasoningEffort?: PuzzlerReasoningEffort }
 export function decodePuzzlerRequest<T>(schema: object, value: unknown, label: string): T {
   try { return validateValue<T>(schema, value, label); }
   catch (error) { throw new PuzzlerError(error instanceof Error ? error.message : `Invalid ${label}`, 400); }
@@ -74,7 +85,9 @@ async function existingOperatorPuzzlerMatch(db: DrizzleDB, ownerId: string, inpu
     .where(and(eq(schema.puzzlerMatches.ownerId, ownerId), eq(schema.puzzlerMatches.requestId, input.requestId)));
   if (!previous) return null;
   const { row, input: frozen } = await loadPackageAdmission(db, previous.gameId);
-  const choices = frozen.seats.map(({ model, agentProfileId }) => ({ model, agentProfileId }));
+  const choices = frozen.seats.map(({ model, agentProfileId, housePersona }) => (
+    housePersona ? { model, housePersona } : { model, agentProfileId }
+  ));
   if (input.maxProviderCostUsd !== frozen.maxProviderCostUsd ||
       input.reasoningEffort !== frozen.reasoningEffort ||
       canonicalDigest(input.seats) !== canonicalDigest(choices)) throw new PuzzlerError("Request ID has different frozen inputs");
@@ -91,22 +104,25 @@ export async function createOperatorPuzzlerMatch(db: DrizzleDB, ownerId: string,
   if (input.maxProviderCostUsd !== undefined && !Number.isFinite(input.maxProviderCostUsd)) throw new PuzzlerError("A model budget must be finite", 400);
   const existing = await existingOperatorPuzzlerMatch(db, ownerId, input);
   if (existing) return existing;
-  const profileIds = input.seats.map(seat => seat.agentProfileId);
-  if (new Set(profileIds).size !== profileIds.length) throw new PuzzlerError("Pick a different agent for each seat", 400);
+  const profileIds = input.seats.flatMap(seat => ("agentProfileId" in seat ? [seat.agentProfileId] : []));
+  const housePersonas = input.seats.flatMap(seat => ("housePersona" in seat ? [seat.housePersona] : []));
+  if (new Set(profileIds).size !== profileIds.length || new Set(housePersonas).size !== housePersonas.length) {
+    throw new PuzzlerError("Pick a different agent for each seat", 400);
+  }
   const roster = competitionRoster(input.seats.length);
   try { validateCommission(input.commission, roster); }
   catch (error) { throw new PuzzlerError(error instanceof Error ? error.message : "Invalid House commission", 400); }
   const check = input.qualification ? await requireRulesCheck(db, input.versionDigest, input.commission) : null;
   const [profiles, { cutoffs }] = await Promise.all([
-    db.select().from(schema.agentProfiles).where(and(eq(schema.agentProfiles.userId, ownerId),
-      inArray(schema.agentProfiles.id, profileIds), eligibleAgentContent())),
+    profileIds.length > 0
+      ? db.select().from(schema.agentProfiles).where(and(eq(schema.agentProfiles.userId, ownerId),
+        inArray(schema.agentProfiles.id, profileIds), eligibleAgentContent()))
+      : Promise.resolve([]),
     readModelLifecycle(db),
   ]);
   const routes = new Map<string, ResolvedProviderManifestEntry>();
   const seats: PuzzlerSeat[] = input.seats.map((seat, index) => {
     const playerId = roster[index]!;
-    const profile = profiles.find(item => item.id === seat.agentProfileId);
-    if (!profile) throw new PuzzlerError("Choose one of your published agents for each seat", 400);
     let providerRoute = routes.get(seat.model);
     if (!providerRoute) {
       try { providerRoute = resolveProviderManifest([{ catalogId: seat.model }])[0]; }
@@ -119,6 +135,33 @@ export async function createOperatorPuzzlerMatch(db: DrizzleDB, ownerId: string,
       }
       routes.set(seat.model, providerRoute);
     }
+    if ("housePersona" in seat) {
+      const member = HOUSE_CAST.find(candidate => candidate.personality === seat.housePersona);
+      if (!member) throw new PuzzlerError(`Seat ${playerId} references an unknown House character`, 400);
+      const { personalityBlurb } = getHousePersonaDetails(member.personality);
+      return {
+        id: playerId,
+        model: seat.model,
+        agentProfileId: null,
+        ownerId: null,
+        housePersona: member.personality,
+        name: member.name,
+        avatarUrl: housePortraitUrl(member.name, member.personality),
+        fullBodyReferenceUrl: houseFullBodyUrl(member.name, member.personality),
+        portraitCrop: null,
+        headPosition: null,
+        providerRoute,
+        character: {
+          name: member.name,
+          personality: personalityBlurb,
+          backstory: "",
+          performanceInstructions: null,
+          gender: member.gender,
+        },
+      };
+    }
+    const profile = profiles.find(item => item.id === seat.agentProfileId);
+    if (!profile) throw new PuzzlerError("Choose one of your published agents for each seat", 400);
     const { name, avatarUrl, fullBodyReferenceUrl, portraitCrop, headPosition, personality, backstory, performanceInstructions, gender } = profile;
     return { ...seat, id: playerId, ownerId: profile.userId, name, avatarUrl, fullBodyReferenceUrl, portraitCrop, headPosition, providerRoute,
       character: { name, personality, backstory: backstory ?? "", performanceInstructions, gender } };

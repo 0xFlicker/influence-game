@@ -975,3 +975,50 @@ test("multi-model builder selects OpenAI 6+ roles via ModelCombobox, displays pe
   await view.findByText(/Regenerated 2 custom room backgrounds/);
   expect(posts[1]).toEqual({ path: api + "/versions/council-v1/regenerate-rooms", body: { backgroundId: build.backgroundId } });
 });
+
+test("baseline House characters are selectable in playtest cast even with zero owned agents", async () => {
+  version.checked = true;
+  version.checkedOutcome = { kind: "ranking" };
+  const posts: { path: string; body: unknown }[] = [];
+  const view = mount((path, method, body) => {
+    if (path === "/api/agent-profiles") return [];
+    if (path === api + "/models") return { defaultManifest: [{ catalogId: model.catalogId }], models: [model, preferred] };
+    if (method === "POST") posts.push({ path, body });
+    if (path === api + "/matches") return { gameId: "house-playtest-1" };
+    if (path === api + "/matches/house-playtest-1/run") return { gameId: "house-playtest-1", status: "running" };
+  });
+
+  // Never show a "Create an agent" blocker when owned agents are fewer than playerCount
+  const match = within(await view.findByRole("region", { name: "Cast and models" }));
+  const chooseButton = await match.findByRole("button", { name: "Choose agents" });
+  expect(view.queryByText(/Create an agent/i)).toBeNull();
+  expect(chooseButton).toBeTruthy();
+  expect(match.getByRole("button", { name: "Fill with House" })).toBeTruthy();
+
+  // Open picker, filter to House baseline, select 3 House characters, and apply
+  fireEvent.click(chooseButton);
+  const dialog = within(view.getByRole("dialog"));
+  fireEvent.click(dialog.getByRole("button", { name: /House baseline/i }));
+  fireEvent.click(dialog.getByRole("checkbox", { name: "Atlas" }));
+  fireEvent.click(dialog.getByRole("checkbox", { name: "Vera" }));
+  fireEvent.click(dialog.getByRole("checkbox", { name: "Finn" }));
+  fireEvent.click(dialog.getByRole("button", { name: "Apply cast" }));
+
+  // Override Seat 2 (Vera) to a different model and start playtest
+  expect(match.getByText("Atlas")).toBeTruthy();
+  expect(match.getAllByText("House baseline").length).toBe(3);
+  searchModel(match.getByLabelText("Seat 2 · Match default"), "Preferred");
+  fireEvent.click(match.getByRole("button", { name: "Start playtest" }));
+  await match.findByText(/Match submitted/);
+  expect(posts[0]).toMatchObject({
+    path: api + "/matches",
+    body: {
+      qualification: true,
+      seats: [
+        { housePersona: "strategic", model: "fixture-model" },
+        { housePersona: "deceptive", model: "preferred" },
+        { housePersona: "honest", model: "fixture-model" },
+      ],
+    },
+  });
+});

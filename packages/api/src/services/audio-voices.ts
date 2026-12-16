@@ -1,6 +1,7 @@
 import { eq, inArray } from "drizzle-orm";
 import { assignPlayerVoice, HOUSE_VOICE, type VoiceAssignment } from "@influence/engine/voice-catalog";
 import { schema, type DrizzleDB } from "../db/index.js";
+import { readJson } from "./payload-storage.js";
 import { isAgentGender } from "../lib/agent-gender.js";
 
 export async function readAgentVoice(db: Pick<DrizzleDB,"select">, id: string): Promise<VoiceAssignment> {
@@ -25,15 +26,25 @@ export async function gameVoiceRoster(db:Pick<DrizzleDB,"select">,gameId:string)
       id: schema.puzzlerSeats.seatId,
       agentId: schema.puzzlerSeats.agentProfileId,
       gender: schema.agentProfiles.gender,
+      frozen: schema.puzzlerSeats.frozen,
     })
     .from(schema.puzzlerSeats)
     .leftJoin(schema.agentProfiles, eq(schema.agentProfiles.id, schema.puzzlerSeats.agentProfileId))
     .where(eq(schema.puzzlerSeats.gameId, gameId));
   for (const seat of puzzlerSeats) {
+    let gender: unknown = seat.gender;
+    if (gender == null && !seat.agentId && seat.frozen) {
+      try {
+        const frozenSeat = await readJson(seat.frozen) as { character?: { gender?: unknown } };
+        gender = frozenSeat?.character?.gender ?? null;
+      } catch {
+        gender = null;
+      }
+    }
     players.push({
       id: seat.id,
       agentId: seat.agentId ?? null,
-      gender: seat.gender != null && isAgentGender(seat.gender) ? seat.gender : null,
+      gender: gender != null && isAgentGender(gender) ? gender : null,
     });
   }
   return players;

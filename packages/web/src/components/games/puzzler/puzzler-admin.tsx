@@ -175,8 +175,6 @@ function MatchForm({ version, agents, models, houseDefault, loadingChoices, canP
     <h2 id={`cast-${version.digest}`} tabIndex={-1} className="scroll-mt-24 text-xl font-medium focus:outline-none">{candidate ? "Playtest" : "Play"} {version.title} v{version.version}</h2>
     {busy && <p role="status">Starting the match…</p>}
     {loadingChoices ? <p role="status">Loading agents and models…</p>
-      : !submission && agents.length < version.playerCount ? <p role="status">This game needs {version.playerCount} different agents.
-        You have {agents.length} ready to play. <Link className="underline" href="/agents/create">Create an agent</Link></p>
       : !submission && !models.length ? <p role="status">No supported models are configured for this environment.</p>
       : <fieldset className="min-w-0 space-y-4" disabled={busy || !!gameId}>
       <TrialCast {...(submission?.cast ?? cast)} disabled={busy || !!gameId} onChange={next => {

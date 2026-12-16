@@ -37,6 +37,7 @@ import type { GameMcpAuthContext } from "../game-mcp/auth";
 import type { GameMcpEligibilitySnapshot } from "../game-mcp/tool-authorization";
 import { PrivateTraceReadModel } from "../services/private-trace-read-model";
 import type { PrivateTracePutObjectInput, PrivateTraceStorageAdapter } from "../services/private-trace-storage";
+import { gameVoiceRoster } from "../services/audio-voices";
 import { PUZZLER_THINKING_CONTENT_GUIDANCE } from "../services/puzzler/character";
 import { claimPuzzler } from "../services/puzzler/journal";
 import { createOperatorPuzzlerMatch } from "../services/puzzler/operations";
@@ -448,6 +449,52 @@ describe("Puzzler host-owned agentic reasoning, thinking capture, and producer t
     const admission = await loadPackageAdmission(db, created.gameId);
     expect(admission.input.reasoningEffort).toBe("high");
     await expect(createOperatorPuzzlerMatch(db, operatorId, { ...createReq, reasoningEffort: "low" })).rejects.toThrow("different frozen inputs");
+
+    // Verify mixed owned + baseline House seats freeze cleanly, enforce idempotency & uniqueness, and supply voice gender
+    const houseCreateReq = {
+      requestId: "house-cast-check-1",
+      versionDigest,
+      seed: "seed-house-1",
+      commission,
+      seats: [
+        { model: DEFAULT_MODEL_CATALOG_ID, agentProfileId: seatProfiles[0]!.id },
+        { model: DEFAULT_MODEL_CATALOG_ID, housePersona: "strategic" as const },
+        { model: DEFAULT_MODEL_CATALOG_ID, housePersona: "deceptive" as const },
+        { model: DEFAULT_MODEL_CATALOG_ID, housePersona: "honest" as const },
+      ],
+    };
+    const houseCreated = await createOperatorPuzzlerMatch(db, operatorId, houseCreateReq);
+    expect(await createOperatorPuzzlerMatch(db, operatorId, houseCreateReq)).toEqual(houseCreated);
+    await expect(createOperatorPuzzlerMatch(db, operatorId, {
+      ...houseCreateReq,
+      requestId: "house-cast-dup",
+      seats: [
+        { model: DEFAULT_MODEL_CATALOG_ID, housePersona: "strategic" as const },
+        { model: DEFAULT_MODEL_CATALOG_ID, housePersona: "strategic" as const },
+        { model: DEFAULT_MODEL_CATALOG_ID, housePersona: "deceptive" as const },
+        { model: DEFAULT_MODEL_CATALOG_ID, housePersona: "honest" as const },
+      ],
+    })).rejects.toThrow("Pick a different agent for each seat");
+    const houseAdmission = await loadPackageAdmission(db, houseCreated.gameId);
+    expect(houseAdmission.input.seats[0]?.agentProfileId).toBe(seatProfiles[0]!.id);
+    expect(houseAdmission.input.seats[1]).toMatchObject({
+      id: "p2",
+      name: "Atlas",
+      agentProfileId: null,
+      ownerId: null,
+      housePersona: "strategic",
+      avatarUrl: "/avatars/personas/strategic.png",
+      fullBodyReferenceUrl: "/avatars/personas/full-body-v1/strategic.webp",
+      character: {
+        name: "Atlas",
+        performanceInstructions: null,
+        gender: "male",
+      },
+    });
+    expect(houseAdmission.input.seats[2]?.character?.gender).toBe("female");
+    const voiceRoster = await gameVoiceRoster(db, houseCreated.gameId);
+    expect(voiceRoster.find(v => v.id === "p2")?.gender).toBe("male");
+    expect(voiceRoster.find(v => v.id === "p3")?.gender).toBe("female");
 
     // Now drive a full match with speech, pass, native tool loop (search_memory + lookup_peek),
     // cross-turn reasoning passback, and a non-tool fallback lookup subcall.

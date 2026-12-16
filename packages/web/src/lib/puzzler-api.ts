@@ -1,3 +1,4 @@
+import type { HOUSE_CAST } from "@influence/engine/house-personas";
 import type { HouseCommission, OutcomeRequirement } from "@influence/engine/competitions/result";
 import type { CompetitionBackgroundId } from "@influence/engine/competitions/backgrounds";
 import type { SceneMoment } from "@influence/engine/competitions/scene";
@@ -14,7 +15,11 @@ export interface PuzzlerSource { gameId: string; versionDigest: string; renderer
 export interface PuzzlerVersion { digest: string; competitionId: string; title: string; version: number; status: "candidate" | "qualified" | "rejected"; checked: boolean; checkedOutcome: HouseCommission["outcome"] | null; playerCount: number; criteriaId: string; tiePolicyId: string }
 export const canPlayPuzzlerVersion = (version?: PuzzlerVersion) => version?.status === "qualified" ||
   Boolean(version?.status === "candidate" && version.checked && version.checkedOutcome);
-export interface PuzzlerCreateInput { requestId: string; versionDigest: string; seed: string; commission: HouseCommission; seats: { model: string; agentProfileId: string }[]; maxProviderCostUsd?: number; qualification?: boolean }
+export type HouseCastPersona = (typeof HOUSE_CAST)[number]["personality"];
+export type PuzzlerSeatChoice =
+  | { model: string; agentProfileId: string }
+  | { model: string; housePersona: HouseCastPersona };
+export interface PuzzlerCreateInput { requestId: string; versionDigest: string; seed: string; commission: HouseCommission; seats: PuzzlerSeatChoice[]; maxProviderCostUsd?: number; qualification?: boolean }
 export const getPuzzlerLibrary = (signal?: AbortSignal) => apiFetch<{ versions: PuzzlerVersion[] }>("/api/admin/puzzler/library", { signal });
 export const getPuzzlerModels = (signal?: AbortSignal) => apiFetch<ProviderModelInventory>("/api/admin/puzzler/models", { signal });
 export const createPuzzler = (input: PuzzlerCreateInput) => apiFetch<{ gameId: string }>("/api/admin/puzzler/matches", { method: "POST", body: JSON.stringify(input) });
