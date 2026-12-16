@@ -123,6 +123,7 @@ function intersectSchemas(leftRaw: JsonSchema, rightRaw: JsonSchema, root: unkno
   }
   if (a.uniqueItems === true || b.uniqueItems === true) merged.uniqueItems = true;
   if (typeof a.pattern === "string" && typeof b.pattern !== "string") merged.pattern = a.pattern;
+  if (typeof a.multipleOf === "number" && typeof b.multipleOf !== "number") merged.multipleOf = a.multipleOf;
 
   if (isRecord(a.items) && isRecord(b.items)) {
     merged.items = intersectSchemas(a.items, b.items, root, depth + 1);
@@ -230,15 +231,23 @@ export function synthesizeFromSchema(
       ? schema.anyOf
       : null;
   if (variants && variants.length > 0) {
+    const { oneOf: _oneOf, anyOf: _anyOf, ...enclosing } = schema;
+    const hasEnclosing = Object.keys(enclosing).length > 0;
+    const synthesizeVariant = (variant: unknown) => {
+      const target = isRecord(variant) && hasEnclosing
+        ? intersectSchemas(enclosing, variant, root)
+        : variant;
+      return synthesizeFromSchema(target, strategy, rng, depth + 1, root);
+    };
     const objectVariants = variants.filter(isRecord);
     if (strategy === "all_pass") {
       const passVariant = objectVariants.find(variant => isPassLikeVariant(variant, root));
-      if (passVariant) return synthesizeFromSchema(passVariant, strategy, rng, depth + 1, root);
-      return synthesizeFromSchema(variants[0], strategy, rng, depth + 1, root);
+      if (passVariant) return synthesizeVariant(passVariant);
+      return synthesizeVariant(variants[0]);
     }
-    if (strategy === "min_boundary") return synthesizeFromSchema(variants[0], strategy, rng, depth + 1, root);
-    if (strategy === "max_boundary") return synthesizeFromSchema(variants[variants.length - 1], strategy, rng, depth + 1, root);
-    return synthesizeFromSchema(variants[Math.floor(rng() * variants.length)], strategy, rng, depth + 1, root);
+    if (strategy === "min_boundary") return synthesizeVariant(variants[0]);
+    if (strategy === "max_boundary") return synthesizeVariant(variants[variants.length - 1]);
+    return synthesizeVariant(variants[Math.floor(rng() * variants.length)]);
   }
   const type = Array.isArray(schema.type) ? schema.type[0] : schema.type;
   if (type === "null") return null;
@@ -248,24 +257,111 @@ export function synthesizeFromSchema(
     return rng() >= 0.5;
   }
   if (type === "integer" || type === "number") {
-    const exclusiveMin = typeof schema.exclusiveMinimum === "number" ? schema.exclusiveMinimum : undefined;
-    const exclusiveMax = typeof schema.exclusiveMaximum === "number" ? schema.exclusiveMaximum : undefined;
-    const rawMin = typeof schema.minimum === "number"
-      ? schema.minimum
-      : exclusiveMin !== undefined
-        ? (type === "integer" ? Math.floor(exclusiveMin) + 1 : exclusiveMin + 0.1)
-        : 0;
-    const rawMax = typeof schema.maximum === "number"
-      ? schema.maximum
-      : exclusiveMax !== undefined
-        ? (type === "integer" ? Math.ceil(exclusiveMax) - 1 : exclusiveMax - 0.1)
-        : Math.max(rawMin + 10, 10);
-    const low = Math.min(rawMin, rawMax);
-    const high = Math.max(rawMin, rawMax);
-    if (strategy === "min_boundary" || strategy === "all_pass") return type === "integer" ? Math.ceil(low) : low;
-    if (strategy === "max_boundary") return type === "integer" ? Math.floor(high) : high;
-    const val = low + rng() * (high - low);
-    return type === "integer" ? Math.round(val) : Math.round(val * 100) / 100;
+    const hasMin = typeof schema.minimum === "number";
+    const hasExMin = typeof schema.exclusiveMinimum === "number";
+    const hasMax = typeof schema.maximum === "number";
+    const hasExMax = typeof schema.exclusiveMaximum === "number";
+    const minVal = hasMin ? (schema.minimum as number) : -Infinity;
+    const exMinVal = hasExMin ? (schema.exclusiveMinimum as number) : -Infinity;
+    const maxVal = hasMax ? (schema.maximum as number) : Infinity;
+    const exMaxVal = hasExMax ? (schema.exclusiveMaximum as number) : Infinity;
+    const hasLower = hasMin || hasExMin;
+    const hasUpper = hasMax || hasExMax;
+    const multipleOf = typeof schema.multipleOf === "number" && schema.multipleOf > 0 ? schema.multipleOf : undefined;
+
+    if (type === "integer") {
+      const minInt = Math.max(
+        hasMin ? Math.ceil(minVal) : -Infinity,
+        hasExMin ? Math.floor(exMinVal) + 1 : -Infinity,
+      );
+      const maxInt = Math.min(
+        hasMax ? Math.floor(maxVal) : Infinity,
+        hasExMax ? Math.ceil(exMaxVal) - 1 : Infinity,
+      );
+      const low = hasLower ? minInt : (hasUpper ? maxInt - 10 : 0);
+      const high = hasUpper ? maxInt : low + 10;
+      const clampedHigh = Math.max(low, high);
+      if (multipleOf !== undefined) {
+        const kMin = Math.ceil(low / multipleOf);
+        const kMax = Math.floor(clampedHigh / multipleOf);
+        if (kMin <= kMax) {
+          const k = strategy === "min_boundary" || strategy === "all_pass"
+            ? kMin
+            : strategy === "max_boundary"
+              ? kMax
+              : kMin + Math.floor(rng() * (kMax - kMin + 1));
+          return Math.round(k * multipleOf);
+        }
+      }
+      if (strategy === "min_boundary" || strategy === "all_pass") return low;
+      if (strategy === "max_boundary") return clampedHigh;
+      return low + Math.floor(rng() * (clampedHigh - low + 1));
+    }
+
+    let lowerBound: number;
+    let lowerStrict: boolean;
+    if (hasMin && hasExMin) {
+      if (exMinVal >= minVal) {
+        lowerBound = exMinVal;
+        lowerStrict = true;
+      } else {
+        lowerBound = minVal;
+        lowerStrict = false;
+      }
+    } else if (hasExMin) {
+      lowerBound = exMinVal;
+      lowerStrict = true;
+    } else if (hasMin) {
+      lowerBound = minVal;
+      lowerStrict = false;
+    } else {
+      const refUpper = Math.min(maxVal, exMaxVal);
+      lowerBound = hasUpper ? refUpper - 10 : 0;
+      lowerStrict = false;
+    }
+
+    let upperBound: number;
+    let upperStrict: boolean;
+    if (hasMax && hasExMax) {
+      if (exMaxVal <= maxVal) {
+        upperBound = exMaxVal;
+        upperStrict = true;
+      } else {
+        upperBound = maxVal;
+        upperStrict = false;
+      }
+    } else if (hasExMax) {
+      upperBound = exMaxVal;
+      upperStrict = true;
+    } else if (hasMax) {
+      upperBound = maxVal;
+      upperStrict = false;
+    } else {
+      upperBound = lowerBound + 10;
+      upperStrict = false;
+    }
+
+    if (multipleOf !== undefined) {
+      const kMin = lowerStrict ? Math.floor(lowerBound / multipleOf) + 1 : Math.ceil(lowerBound / multipleOf);
+      const kMax = upperStrict ? Math.ceil(upperBound / multipleOf) - 1 : Math.floor(upperBound / multipleOf);
+      if (kMin <= kMax) {
+        const k = strategy === "min_boundary" || strategy === "all_pass"
+          ? kMin
+          : strategy === "max_boundary"
+            ? kMax
+            : kMin + Math.floor(rng() * (kMax - kMin + 1));
+        return k * multipleOf;
+      }
+    }
+
+    const width = upperBound - lowerBound;
+    if (width <= 0) return lowerBound;
+    const margin = Math.min(width / 4, 0.1);
+    const safeLow = lowerStrict ? lowerBound + margin : lowerBound;
+    const safeHigh = upperStrict ? upperBound - margin : upperBound;
+    if (strategy === "min_boundary" || strategy === "all_pass") return safeLow;
+    if (strategy === "max_boundary") return safeHigh;
+    return safeLow + rng() * (safeHigh - safeLow);
   }
   if (type === "string") {
     if (schema.pattern === "^sha256:[0-9a-f]{64}$") {

@@ -159,9 +159,21 @@ function makeRuntimePackage(options: {
   const state = objectSchema({ step: { type: "integer" } });
   const action = options.allOfActionSchema
     ? {
-        ...objectSchema({ kind: { const: "move" }, amount: { type: "integer", minimum: 1, maximum: 8 } }),
+        ...objectSchema({
+          kind: { const: "move" },
+          amount: { type: "integer", minimum: 1, maximum: 8 },
+          note: { type: "string", minLength: 10, anyOf: [{ type: "string" }] },
+          fraction: { type: "number", exclusiveMinimum: 0, exclusiveMaximum: 0.01 },
+          negativeCap: { type: "number", maximum: -5 },
+        }),
         allOf: [
-          objectSchema({ kind: { type: "string" }, amount: { type: "integer", minimum: 3, maximum: 5 } }),
+          objectSchema({
+            kind: { type: "string" },
+            amount: { type: "integer", minimum: 3, maximum: 5 },
+            note: { type: "string" },
+            fraction: { type: "number" },
+            negativeCap: { type: "number" },
+          }),
         ],
       }
     : options.referencedActionSchema
