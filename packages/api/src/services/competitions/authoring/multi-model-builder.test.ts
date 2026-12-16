@@ -392,6 +392,15 @@ test("verifyPresenterIsolation enforces presentation-only edits and critic schem
 
   const emptyFuzz = { gamesAttempted: 6, gamesCompleted: 6, totalSteps: 12, replayChecks: 6, privacyChecks: 6, schemaChecks: 12, failures: [], games: [], capturedStates: [] };
   const eTask = engineCriticTask(brief, fixtureDesign, engineDraft, emptyFuzz);
+  expect(eTask.system).toContain("omittedPresentationFile");
+  const ePayload = JSON.parse(eTask.user) as {
+    allPackageFiles: string[];
+    omittedPresentationFile: string;
+    engineFiles: Array<{ path: string }>;
+  };
+  expect(ePayload.allPackageFiles).toContain(engineDraft.entries.presentation);
+  expect(ePayload.omittedPresentationFile).toBe(engineDraft.entries.presentation);
+  expect(ePayload.engineFiles.map(f => f.path)).not.toContain(engineDraft.entries.presentation);
   const eArtifact = createExactStructuredOutputArtifact({
     action: "engine_critic",
     name: "engine_critic",
