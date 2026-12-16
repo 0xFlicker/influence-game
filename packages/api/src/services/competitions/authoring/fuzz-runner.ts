@@ -88,6 +88,75 @@ function resolveLocalSchemaRef(root: unknown, reference: string): unknown {
   return target;
 }
 
+function intersectSchemas(leftRaw: JsonSchema, rightRaw: JsonSchema, root: unknown, depth = 0): JsonSchema {
+  if (depth > 8) return { ...leftRaw, ...rightRaw };
+  const a = derefSchema(leftRaw, root) ?? leftRaw;
+  const b = derefSchema(rightRaw, root) ?? rightRaw;
+  const merged: JsonSchema = { ...a, ...b };
+
+  if ("const" in a) merged.const = a.const;
+  else if ("const" in b) merged.const = b.const;
+
+  if (Array.isArray(a.enum) && Array.isArray(b.enum)) {
+    const bDigests = new Set(b.enum.map(canonicalDigest));
+    const common = a.enum.filter(item => bDigests.has(canonicalDigest(item)));
+    merged.enum = common.length > 0 ? common : a.enum;
+  } else if (Array.isArray(a.enum)) {
+    merged.enum = a.enum;
+  } else if (Array.isArray(b.enum)) {
+    merged.enum = b.enum;
+  }
+
+  if (a.type === "integer" && b.type === "number") merged.type = "integer";
+  else if (b.type === "integer" && a.type === "number") merged.type = "integer";
+  else if (a.type !== undefined && b.type === undefined) merged.type = a.type;
+
+  for (const key of ["minimum", "exclusiveMinimum", "minLength", "minItems"] as const) {
+    if (typeof a[key] === "number" && typeof b[key] === "number") merged[key] = Math.max(a[key], b[key]);
+    else if (typeof a[key] === "number") merged[key] = a[key];
+    else if (typeof b[key] === "number") merged[key] = b[key];
+  }
+  for (const key of ["maximum", "exclusiveMaximum", "maxLength", "maxItems"] as const) {
+    if (typeof a[key] === "number" && typeof b[key] === "number") merged[key] = Math.min(a[key], b[key]);
+    else if (typeof a[key] === "number") merged[key] = a[key];
+    else if (typeof b[key] === "number") merged[key] = b[key];
+  }
+  if (a.uniqueItems === true || b.uniqueItems === true) merged.uniqueItems = true;
+  if (typeof a.pattern === "string" && typeof b.pattern !== "string") merged.pattern = a.pattern;
+
+  if (isRecord(a.items) && isRecord(b.items)) {
+    merged.items = intersectSchemas(a.items, b.items, root, depth + 1);
+  } else if (isRecord(a.items)) {
+    merged.items = a.items;
+  }
+
+  if (isRecord(a.properties) || isRecord(b.properties)) {
+    const aProps = isRecord(a.properties) ? a.properties : {};
+    const bProps = isRecord(b.properties) ? b.properties : {};
+    const props: Record<string, unknown> = { ...aProps };
+    for (const [key, value] of Object.entries(bProps)) {
+      const existing = props[key];
+      props[key] = isRecord(existing) && isRecord(value)
+        ? intersectSchemas(existing, value, root, depth + 1)
+        : value;
+    }
+    merged.properties = props;
+  }
+
+  if (Array.isArray(a.required) || Array.isArray(b.required)) {
+    const req = new Set<string>();
+    for (const list of [a.required, b.required]) {
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (typeof item === "string") req.add(item);
+      }
+    }
+    merged.required = [...req];
+  }
+
+  return merged;
+}
+
 function derefSchema(schema: unknown, root: unknown): JsonSchema | null {
   let current = schema;
   const seen = new Set<string>();
@@ -97,7 +166,7 @@ function derefSchema(schema: unknown, root: unknown): JsonSchema | null {
     const target = resolveLocalSchemaRef(root, current.$ref);
     if (!isRecord(target)) return null;
     const { $ref: _ref, $defs: _defs, definitions: _definitions, ...siblings } = current;
-    current = Object.keys(siblings).length > 0 ? { ...target, ...siblings } : target;
+    current = Object.keys(siblings).length > 0 ? intersectSchemas(target, siblings, root) : target;
   }
   return isRecord(current) ? current : null;
 }
@@ -131,6 +200,17 @@ export function synthesizeFromSchema(
   if (depth > 8) return null;
   const schema = derefSchema(rawSchema, root);
   if (!schema) return null;
+  if (Array.isArray(schema.allOf) && schema.allOf.length > 0) {
+    const { allOf, ...enclosing } = schema;
+    let merged: JsonSchema = enclosing;
+    for (const part of allOf) {
+      const resolvedPart = derefSchema(part, root);
+      if (resolvedPart) {
+        merged = Object.keys(merged).length > 0 ? intersectSchemas(merged, resolvedPart, root) : resolvedPart;
+      }
+    }
+    return synthesizeFromSchema(merged, strategy, rng, depth + 1, root);
+  }
   if ("const" in schema) return schema.const;
   if (Array.isArray(schema.enum) && schema.enum.length > 0) {
     if (strategy === "all_pass") {
@@ -159,36 +239,6 @@ export function synthesizeFromSchema(
     if (strategy === "min_boundary") return synthesizeFromSchema(variants[0], strategy, rng, depth + 1, root);
     if (strategy === "max_boundary") return synthesizeFromSchema(variants[variants.length - 1], strategy, rng, depth + 1, root);
     return synthesizeFromSchema(variants[Math.floor(rng() * variants.length)], strategy, rng, depth + 1, root);
-  }
-  if (Array.isArray(schema.allOf) && schema.allOf.length > 0) {
-    const mergedProps: Record<string, unknown> = {};
-    const mergedRequired = new Set<string>();
-    let allObjects = true;
-    for (const part of schema.allOf) {
-      const resolvedPart = derefSchema(part, root);
-      if (!resolvedPart || (resolvedPart.type !== "object" && !isRecord(resolvedPart.properties))) {
-        allObjects = false;
-        break;
-      }
-      if (isRecord(resolvedPart.properties)) {
-        Object.assign(mergedProps, resolvedPart.properties);
-      }
-      if (Array.isArray(resolvedPart.required)) {
-        for (const req of resolvedPart.required) {
-          if (typeof req === "string") mergedRequired.add(req);
-        }
-      }
-    }
-    if (allObjects) {
-      return synthesizeFromSchema(
-        { type: "object", properties: mergedProps, required: [...mergedRequired], additionalProperties: false },
-        strategy,
-        rng,
-        depth + 1,
-        root,
-      );
-    }
-    return synthesizeFromSchema(schema.allOf[0], strategy, rng, depth + 1, root);
   }
   const type = Array.isArray(schema.type) ? schema.type[0] : schema.type;
   if (type === "null") return null;

@@ -153,10 +153,18 @@ function makeRuntimePackage(options: {
   badSchema?: boolean;
   communication?: "valid" | "exceed";
   referencedActionSchema?: boolean;
+  allOfActionSchema?: boolean;
 } = {}) {
   const completedPhaseIds: string[] = [];
   const state = objectSchema({ step: { type: "integer" } });
-  const action = options.referencedActionSchema
+  const action = options.allOfActionSchema
+    ? {
+        ...objectSchema({ kind: { const: "move" }, amount: { type: "integer", minimum: 1, maximum: 8 } }),
+        allOf: [
+          objectSchema({ kind: { type: "string" }, amount: { type: "integer", minimum: 3, maximum: 5 } }),
+        ],
+      }
+    : options.referencedActionSchema
     ? {
         $ref: "#/$defs/rootAction",
         $defs: {
@@ -320,6 +328,12 @@ test("deterministic adversarial fuzz rollout verifies termination, replay parity
   const refReport = await runAdversarialFuzzRollout(refPkg.artifact, commission, { gameCount: 6, maxStepsPerGame: 15, invoke: refPkg.invoke });
   expect(refReport.gamesCompleted).toBe(6);
   expect(refReport.failures).toEqual([]);
+
+  // Enclosing object constraints combined with allOf must intersect overlapping property constraints rather than discarding siblings.
+  const allOfPkg = makeRuntimePackage({ allOfActionSchema: true });
+  const allOfReport = await runAdversarialFuzzRollout(allOfPkg.artifact, commission, { gameCount: 6, maxStepsPerGame: 15, invoke: allOfPkg.invoke });
+  expect(allOfReport.gamesCompleted).toBe(6);
+  expect(allOfReport.failures).toEqual([]);
 });
 
 test("verifyPresenterIsolation enforces presentation-only edits and critic schemas decode strictly", () => {
