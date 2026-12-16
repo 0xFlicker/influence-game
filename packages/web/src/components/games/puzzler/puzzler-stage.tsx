@@ -341,6 +341,8 @@ interface ComposedRoomCanvasProps {
   elapsedMs: number;
   /** Monotonic local cue clock (never freezes during thinking so room pan never snaps back when thinking ends). */
   cueElapsedMs?: number;
+  /** True when a pre-speech / pre-action thought follows the 200 ms establish beat. */
+  hasPreThought?: boolean;
   reducedMotion: boolean;
   outgoingDissolve?: boolean;
   viewport: { width: number; height: number };
@@ -357,6 +359,7 @@ function ComposedRoomCanvas({
   speech,
   elapsedMs,
   cueElapsedMs,
+  hasPreThought = false,
   reducedMotion,
   outgoingDissolve = false,
   viewport,
@@ -412,10 +415,12 @@ function ComposedRoomCanvas({
 
   const targetPan = panForMember(activeMember);
   const startPan = previousMember ? panForMember(previousMember) : targetPan;
-  // Drive room pan strictly from the monotonic cue clock so cameraProgress glides smoothly 0 -> 1
-  // once and never snaps backward when a pre-speech thinking beat finishes and `thought` turns null.
+  // Drive room pan strictly from the monotonic cue clock; on cues with a pre-speech thought,
+  // settle the pan within the 200 ms establish beat so thinking zoom starts from a stationary
+  // target with zero competing pan or mid-zoom side flip.
   const cameraElapsedMs = cueElapsedMs ?? elapsedMs;
-  const cameraProgress = reducedMotion ? 1 : sceneCameraProgress(cameraElapsedMs);
+  const panDurationMs = hasPreThought ? 200 : 450;
+  const cameraProgress = reducedMotion ? 1 : sceneCameraProgress(cameraElapsedMs, panDurationMs);
   const panRatio = startPan + (targetPan - startPan) * cameraProgress;
   const offsetX = -panRatio * extraX;
   const offsetY = -extraY; // Pin floor bottom edge cleanly
@@ -434,6 +439,13 @@ function ComposedRoomCanvas({
         height: height * 0.2,
       };
 
+  // Lock faceSide from the settled (targetPan) head position so faceOnRight can never flip mid-zoom.
+  const settledOffsetX = -targetPan * extraX;
+  const settledHeadCenterX = activeMember
+    ? settledOffsetX + (activeMember.head.left + activeMember.head.width / 2) * scale
+    : width / 2;
+  const faceSide: "left" | "right" = settledHeadCenterX > width / 2 ? "right" : "left";
+
   const hasPortraitFallback = Boolean(activeMember && !activeMember.seat.fullBodyReferenceUrl);
   const focus = thinkingFocus(
     width,
@@ -442,7 +454,7 @@ function ComposedRoomCanvas({
     thought?.focus ?? 0,
     hasPortraitFallback,
     reducedMotion,
-    undefined,
+    faceSide,
     height < 360,
     true,
   );
@@ -1181,6 +1193,7 @@ function PuzzlerMomentView({
             }
             elapsedMs={elapsedMs}
             cueElapsedMs={cueElapsedMs}
+            hasPreThought={Boolean(moment.thinking && !thoughtOnly)}
             reducedMotion={reducedMotion}
             outgoingDissolve={outgoingDissolve}
             viewport={roomViewport}
@@ -1245,6 +1258,7 @@ function PuzzlerMomentView({
           }
           elapsedMs={elapsedMs}
           cueElapsedMs={cueElapsedMs}
+          hasPreThought={Boolean(moment.thinking && !thoughtOnly)}
           reducedMotion={reducedMotion}
           outgoingDissolve={outgoingDissolve}
           viewport={roomViewport}
@@ -1308,7 +1322,13 @@ export function PuzzlerStage({
   const mobileBoardOverride = liveUi?.mobileBoardOverride ?? null;
 
   const shouldDissolve = shouldCrossDissolvePuzzler(previousPicture, picture);
-  const dissolveElapsedMs = cueElapsedMs ?? (thought && thought.focus > 0.25 ? 10_000 : elapsedMs);
+  const baseDissolveMs = cueElapsedMs ?? (thought && thought.focus > 0.25 ? 10_000 : elapsedMs);
+  // Complete cross-dissolve inside the 200 ms establish window on cues with pre-speech/pre-action thinking
+  // so thinking zoom-in never overlaps with an outgoing scene dissolve.
+  const dissolveElapsedMs =
+    picture.moment.thinking && !picture.thoughtOnly && cueElapsedMs !== undefined
+      ? baseDissolveMs * (450 / 200)
+      : baseDissolveMs;
   const dissolveProgress = shouldDissolve
     ? stageDissolveProgress(dissolveElapsedMs, false, reducedMotion)
     : 1;

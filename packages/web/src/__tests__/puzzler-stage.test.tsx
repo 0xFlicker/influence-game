@@ -866,33 +866,56 @@ describe("PuzzlerStage composed full-body rooms, ThinkingFocus, and responsive c
     expect(bubbleTop + bubbleHeight).toBeLessThanOrEqual(speakerHeadTop - 10);
     speechView.unmount();
 
-    // 2. Camera pan offset stays continuous across thought -> null transition (zero snap-back)
+    // 2. Room pan settles cleanly by 200ms (start of thinking zoom) and stays identical mid-zoom and after thinking ends
     const readRoomLeft = (container: HTMLElement): string => {
       const fg = container.querySelector<HTMLElement>("[data-thinking-foreground] > div");
       return fg?.style.left ?? "";
     };
-    const endOfThought = render(
+    const startOfThought = render(
       <SceneThinkingProvider
         thought={{
           text: "Thinking...",
           speaker: "Briar",
-          elapsedMs: 3500,
+          elapsedMs: 0,
           durationMs: 3600,
           opacity: 0,
-          focus: 0,
+          focus: 0.05,
         }}
       >
         <PuzzlerStage
           picture={convPic}
           elapsedMs={200}
-          cueElapsedMs={3800}
+          cueElapsedMs={200}
           durationMs={6000}
           viewport={viewport}
         />
       </SceneThinkingProvider>,
     );
-    const leftDuringThoughtEnd = readRoomLeft(endOfThought.container);
-    endOfThought.unmount();
+    const leftAtThoughtStart = readRoomLeft(startOfThought.container);
+    startOfThought.unmount();
+
+    const midZoomIn = render(
+      <SceneThinkingProvider
+        thought={{
+          text: "Thinking...",
+          speaker: "Briar",
+          elapsedMs: 150,
+          durationMs: 3600,
+          opacity: 0,
+          focus: 0.5,
+        }}
+      >
+        <PuzzlerStage
+          picture={convPic}
+          elapsedMs={200}
+          cueElapsedMs={350}
+          durationMs={6000}
+          viewport={viewport}
+        />
+      </SceneThinkingProvider>,
+    );
+    const leftMidZoom = readRoomLeft(midZoomIn.container);
+    midZoomIn.unmount();
 
     const firstFrameAfterThought = render(
       <PuzzlerStage
@@ -906,7 +929,8 @@ describe("PuzzlerStage composed full-body rooms, ThinkingFocus, and responsive c
     const leftAfterThought = readRoomLeft(firstFrameAfterThought.container);
     firstFrameAfterThought.unmount();
 
-    expect(leftDuringThoughtEnd).not.toBe("");
-    expect(leftAfterThought).toBe(leftDuringThoughtEnd);
+    expect(leftAtThoughtStart).not.toBe("");
+    expect(leftMidZoom).toBe(leftAtThoughtStart);
+    expect(leftAfterThought).toBe(leftAtThoughtStart);
   });
 });
