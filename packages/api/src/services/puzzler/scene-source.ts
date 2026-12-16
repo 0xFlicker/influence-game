@@ -24,7 +24,12 @@ import {
   type PackageDecisionPlan,
   type PackageRootEvent,
 } from "./package-runtime";
-import { puzzlerSourceAssets, resolveSceneBackground, type PuzzlerSourceAsset } from "./presentation-assets";
+import {
+  puzzlerSourceAssets,
+  resolvePuzzlerAssetsForCutoff,
+  resolveSceneBackground,
+  type PuzzlerSourceAsset,
+} from "./presentation-assets";
 import { assertPresentationSuffix } from "./presentation-integrity";
 import { PuzzlerError, puzzlerGenesis, verifiedJson, type PuzzlerSeat, type PuzzlerAudience } from "./journal";
 
@@ -374,13 +379,19 @@ async function resolveRevision(db: DB, loaded: Loaded, audience: PuzzlerAudience
   return revision;
 }
 
+async function withResolvedRegeneratedAssets(db: DB, source: PuzzlerSceneSource): Promise<PuzzlerSceneSource> {
+  if (!source.assets.length) return source;
+  const assets = await resolvePuzzlerAssetsForCutoff(db, source.versionDigest, source.assets);
+  return { ...source, assets };
+}
+
 export async function readFrozenSource(db: DB, gameId: string, audience: PuzzlerAudience, ref: string) {
   const loaded = await loadPackageMatch(db, gameId);
   const revision = await resolveRevision(db, loaded, audience, ref);
   const result = await cachedProjection(db, loaded, audience, revision);
   if (!result || (ref.startsWith("sha256:") && result.source.sourceDigest !== ref))
     throw new PuzzlerError("Preview this presentation before continuing");
-  return result.source;
+  return withResolvedRegeneratedAssets(db, result.source);
 }
 
 /** The API only reads verified private objects or admits an exact worker task. */
@@ -416,7 +427,10 @@ export async function requestScenePage(
   if (!loaded) return { source: undefined, sequence: undefined };
   const snapshot = await snapshotAt(db, loaded, sequence ?? loaded.row.head);
   const projection = await requestSource(db, snapshot, audience, ref);
-  return { source: projection?.source, sequence: snapshot.row.head };
+  return {
+    source: projection ? await withResolvedRegeneratedAssets(db, projection.source) : undefined,
+    sequence: snapshot.row.head,
+  };
 }
 
 export async function readPuzzlerScenePage(db: DrizzleDB, gameId: string, audience: PuzzlerAudience, ref?: string) {
@@ -600,7 +614,8 @@ export async function readPuzzlerSceneSource(
 ) {
   const loaded = await loadPackageMatch(db, gameId);
   const { revision } = await latestPublication(db, loaded.row.versionDigest);
-  return workerProjection(db, loaded, audience, revision, installed);
+  const source = await workerProjection(db, loaded, audience, revision, installed);
+  return withResolvedRegeneratedAssets(db, source);
 }
 
 export async function readPuzzlerSceneView(

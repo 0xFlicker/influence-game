@@ -5,6 +5,7 @@ import path from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { canonicalDigest } from "@influence/engine/competitions/schemas";
+import { createDirector } from "@influence/engine/competitions/communication";
 import { byteDigest, packageDigest } from "@influence/engine/competitions/package-integrity";
 import type { CompetitionManifest } from "@influence/engine/competitions/manifest";
 import type { SceneMoment } from "@influence/engine/competitions/scene";
@@ -14,6 +15,7 @@ import { HOUSE_VOICE, type VoiceAssignment } from "@influence/engine/voice-catal
 import { schema, type DrizzleDB } from "../db/index.js";
 import { createSessionToken, type AuthEnv } from "../middleware/auth.js";
 import { createAudioRoutes } from "../routes/audio.js";
+import { createPuzzlerRoutes } from "../routes/puzzler.js";
 import { createProductionStudioRoutes } from "../routes/production-studio.js";
 import { createRenderJobRoutes } from "../routes/render-jobs.js";
 import { readAudioSource } from "../services/audio-source.js";
@@ -242,9 +244,7 @@ async function seedPuzzlerMatchFixture(dbConn: DrizzleDB): Promise<SeededPuzzler
     endedAt: new Date().toISOString(),
   });
 
-  const headHash = canonicalDigest({ gameId, head: 5 });
-  const commissionHash = canonicalDigest({ kind: "ranking", order: "descending" });
-  const inputRef = await storeJson({
+  const inputBody = {
     sdk: 3,
     purpose: "play",
     initialize: { commission: { kind: "ranking" }, roster: ["p1", "p2"] },
@@ -252,14 +252,25 @@ async function seedPuzzlerMatchFixture(dbConn: DrizzleDB): Promise<SeededPuzzler
       { id: "p1", name: "Aria", agentProfileId: "agent-p1", ownerId: "producer-user", model: "openai:gpt-5.4" },
       { id: "p2", name: "Bram", agentProfileId: "agent-p2", ownerId: "producer-user", model: "openai:gpt-5.4" },
     ],
-  });
-  const checkpointRef = await storeJson({ rule: { roster: ["p1", "p2"] }, director: { contributions: [], windows: [] } });
+  };
+  const commissionHash = canonicalDigest(inputBody.initialize.commission);
+  const inputRef = await storeJson(inputBody);
+  const checkpointBody = {
+    rule: { roster: ["p1", "p2"], commission: inputBody.initialize.commission },
+    director: createDirector(["p1", "p2"]),
+  };
+  const checkpointRef = await storeJson(checkpointBody);
+  const checkpointHash = canonicalDigest(checkpointBody);
+  const initBody = { kind: "initialized" as const };
+  const resultBody = { kind: "result" as const };
+  const event5PriorHash = canonicalDigest({ gameId, seq: 4 });
+  const headHash = canonicalDigest({ sequence: 5, priorHash: event5PriorHash, body: resultBody, checkpointHash });
 
   await dbConn.insert(schema.puzzlerMatches).values({
     gameId,
     versionDigest,
     requestId: `req-${gameId}`,
-    requestHash: canonicalDigest({ gameId, versionDigest }),
+    requestHash: canonicalDigest({ versionDigest, input: inputBody }),
     ownerId: "producer-user",
     head: 5,
     headHash,
@@ -288,10 +299,11 @@ async function seedPuzzlerMatchFixture(dbConn: DrizzleDB): Promise<SeededPuzzler
     },
   ]);
 
-  const eventBody = await storeJson({ kind: "initialized" });
+  const eventBody = await storeJson(initBody);
+  const resultEventBody = await storeJson(resultBody);
   await dbConn.insert(schema.puzzlerEvents).values([
-    { gameId, sequence: 1, priorHash: "genesis", eventHash: canonicalDigest({ gameId, seq: 1 }), kind: "initialized", body: eventBody, checkpoint: checkpointRef },
-    { gameId, sequence: 5, priorHash: canonicalDigest({ gameId, seq: 4 }), eventHash: headHash, kind: "result", body: eventBody, checkpoint: checkpointRef },
+    { gameId, sequence: 1, priorHash: "genesis", eventHash: canonicalDigest({ sequence: 1, priorHash: "genesis", body: initBody, checkpointHash }), kind: "initialized", body: eventBody, checkpoint: checkpointRef },
+    { gameId, sequence: 5, priorHash: event5PriorHash, eventHash: headHash, kind: "result", body: resultEventBody, checkpoint: checkpointRef },
   ]);
 
   await dbConn.insert(schema.puzzlerTurns).values({
@@ -1138,7 +1150,24 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
     });
     expect(Buffer.from(s2Media.bytes)).toEqual(regenBytes2);
 
-    // A third regeneration R3 after S2 leaves S1 -> PNG_PIXEL and S2 -> regenBytes2 untouched!
+    // Local Puzzler source + asset route (/api/puzzler/:id/source & /api/puzzler/:id/assets/:assetId)
+    // must also resolve regenerated metadata and pin ?sha256= so local exports pass strict integrity checks.
+    const puzzlerApp = createPuzzlerRoutes(db);
+    const operatorToken = await createSessionToken("producer-user");
+    const operatorHeaders = { Authorization: `Bearer ${operatorToken}` };
+    const localSourceRes = await puzzlerApp.request(
+      `/api/puzzler/${encodeURIComponent(fixture.gameId)}/source?audience=combined`,
+      { headers: operatorHeaders },
+    );
+    expect(localSourceRes.status).toBe(200);
+    const localSourceBody = (await localSourceRes.json()) as {
+      assets: Array<{ id: string; sha256: `sha256:${string}`; byteLength: number; url: string }>;
+    };
+    expect(localSourceBody.assets[0]?.sha256).toBe(byteDigest(regenBytes2));
+    expect(localSourceBody.assets[0]?.byteLength).toBe(regenBytes2.byteLength);
+    expect(localSourceBody.assets[0]?.url).toContain(`sha256=${encodeURIComponent(byteDigest(regenBytes2))}`);
+
+    // A third regeneration R3 after S2 leaves S1 -> PNG_PIXEL, S2 -> regenBytes2, AND the pinned local asset URL -> regenBytes2 untouched!
     const regenBytes3 = Buffer.concat([PNG_PIXEL, Buffer.from("regen-v3-later")]);
     const regenHex3 = byteDigest(regenBytes3).slice("sha256:".length);
     const t3 = new Date(Date.parse(s2.snapshot.publicationCutoff) + 5_000).toISOString();
@@ -1177,6 +1206,21 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
       snapshot: s2.snapshot,
     });
     expect(Buffer.from(s2MediaAfterR3.bytes)).toEqual(regenBytes2);
+
+    // Pinned local asset URL from before R3 still serves regenBytes2 with exact sha256/byteLength integrity!
+    const pinnedLocalAssetRes = await puzzlerApp.request(localSourceBody.assets[0]!.url, { headers: operatorHeaders });
+    expect(pinnedLocalAssetRes.status).toBe(200);
+    const pinnedLocalAssetBytes = Buffer.from(await pinnedLocalAssetRes.arrayBuffer());
+    expect(pinnedLocalAssetBytes).toEqual(regenBytes2);
+    expect(byteDigest(pinnedLocalAssetBytes)).toBe(localSourceBody.assets[0]!.sha256);
+    expect(pinnedLocalAssetBytes.byteLength).toBe(localSourceBody.assets[0]!.byteLength);
+
+    // Malformed ?sha256= query parameter fails closed with 400
+    const badDigestRes = await puzzlerApp.request(
+      `/api/puzzler/${encodeURIComponent(fixture.gameId)}/assets/main_arena?audience=combined&sha256=not-a-digest`,
+      { headers: operatorHeaders },
+    );
+    expect(badDigestRes.status).toBe(400);
   });
 
   test("0213_retire_legacy_puzzler_pre_unification.sql retires all Puzzler data (including TTS tracks/clips/versions, provider attempts/health refs, evidence, annotations & render jobs) without touching Influence and reruns idempotently", async () => {

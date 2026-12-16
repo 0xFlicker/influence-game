@@ -1,3 +1,7 @@
+import {
+  assertCommunicationPhaseMatchesPolicy,
+  type CommunicationPhase,
+} from "@influence/engine/competitions/communication";
 import { competitionRoster, type BuiltCompetitionPackage } from "@influence/engine/competitions/manifest";
 import { CompetitionRuntimeError } from "@influence/engine/competitions/protocol";
 import { resultFromRanking, type HouseCommission } from "@influence/engine/competitions/result";
@@ -206,10 +210,7 @@ interface NextDecision {
   actionSchema: string;
   instructions: string;
 }
-interface NextCommunication {
-  kind: "communication";
-  id: string;
-}
+type NextCommunication = CommunicationPhase;
 interface NextAutomatic {
   kind: "automatic";
   trigger: unknown;
@@ -235,7 +236,7 @@ export async function runAdversarialFuzzRollout(
   const gameCount = Math.max(5, Math.min(10, options.gameCount ?? 6));
   const maxSteps = options.maxStepsPerGame ?? 80;
   const strategies: FuzzStrategy[] = ["random", "all_pass", "min_boundary", "max_boundary", "random", "random", "random", "all_pass", "min_boundary", "max_boundary"];
-  const policyLimits = new Map(game.communication.map(policy => [policy.id, policy.maxOccurrences]));
+  const policyById = new Map(game.communication.map(policy => [policy.id, policy]));
 
   const summary: FuzzRolloutSummary = {
     gamesAttempted: 0,
@@ -308,14 +309,15 @@ export async function runAdversarialFuzzRollout(
         summary.totalSteps++;
 
         if (nextResult.kind === "communication") {
-          const limit = policyLimits.get(nextResult.id);
-          if (limit === undefined) {
-            throw new Error(`Undeclared communication policy "${nextResult.id}" requested at step ${steps}`);
+          const policy = policyById.get(nextResult.policyId);
+          if (!policy) {
+            throw new Error(`Undeclared communication policy "${nextResult.policyId}" requested at step ${steps}`);
           }
-          const used = (policyCounts.get(nextResult.id) ?? 0) + 1;
-          policyCounts.set(nextResult.id, used);
-          if (used > limit) {
-            throw new Error(`Communication policy "${nextResult.id}" exceeded maxOccurrences (${used}/${limit})`);
+          assertCommunicationPhaseMatchesPolicy(nextResult, policy, roster);
+          const used = (policyCounts.get(nextResult.policyId) ?? 0) + 1;
+          policyCounts.set(nextResult.policyId, used);
+          if (used > policy.maxOccurrences) {
+            throw new Error(`Communication policy "${nextResult.policyId}" exceeded maxOccurrences (${used}/${policy.maxOccurrences})`);
           }
           if (gameIndex === 0 && !summary.capturedStates.some(item => item.kind === "conversation")) {
             const obs = (await invoke({
@@ -333,7 +335,7 @@ export async function runAdversarialFuzzRollout(
           const moved = (await invoke({
             package: artifact,
             operation: "propose",
-            body: { state, command: { kind: "communication_completed", phaseId: nextResult.id } },
+            body: { state, command: { kind: "communication_completed", phaseId: nextResult.phaseId } },
           })).output as { state: unknown; events: unknown[] };
           state = moved.state;
           events.push(...moved.events);

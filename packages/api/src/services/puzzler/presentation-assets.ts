@@ -30,9 +30,22 @@ export function resolveSceneBackground(
   return rooms[0]!.id;
 }
 
+export function pinPuzzlerAssetUrl(url: string, sha256: string): string {
+  if (/[?&]sha256=/.test(url)) {
+    return url.replace(/([?&]sha256=)[^&]*/, `$1${encodeURIComponent(sha256)}`);
+  }
+  const separator = url.includes("?") ? "&" : "?";
+  return `${url}${separator}sha256=${encodeURIComponent(sha256)}`;
+}
+
 export function puzzlerSourceAssets(manifest: CompetitionManifest, gameId: string, audience: PuzzlerAudience): PuzzlerSourceAsset[] {
-  return (manifest.presentation?.assets ?? []).map(({ path: _path, audience: _audience, ...asset }) => ({ ...asset,
-    url: `/api/puzzler/${encodeURIComponent(gameId)}/assets/${encodeURIComponent(asset.id)}?audience=${audience.kind}${audience.kind === "seat" ? `&seat=${encodeURIComponent(audience.playerId)}` : ""}` }));
+  return (manifest.presentation?.assets ?? []).map(({ path: _path, audience: _audience, ...asset }) => ({
+    ...asset,
+    url: pinPuzzlerAssetUrl(
+      `/api/puzzler/${encodeURIComponent(gameId)}/assets/${encodeURIComponent(asset.id)}?audience=${audience.kind}${audience.kind === "seat" ? `&seat=${encodeURIComponent(audience.playerId)}` : ""}`,
+      asset.sha256,
+    ),
+  }));
 }
 
 function detectRoomMime(bytes: Uint8Array): "image/png" | "image/jpeg" | "image/webp" {
@@ -125,7 +138,7 @@ export async function resolvePuzzlerAssetsForCutoff(
     const regenerated = (await findRegeneratedRoom(db, versionDigest, asset.id, { publicationCutoff }))
       ?? (regenAssetId !== asset.id ? await findRegeneratedRoom(db, versionDigest, regenAssetId, { publicationCutoff }) : null);
     if (!regenerated) {
-      resolved.push(asset);
+      resolved.push({ ...asset, url: pinPuzzlerAssetUrl(asset.url, asset.sha256) });
       continue;
     }
     let width = asset.width;
@@ -148,6 +161,7 @@ export async function resolvePuzzlerAssetsForCutoff(
       : asset.provenance;
     resolved.push({
       ...asset,
+      url: pinPuzzlerAssetUrl(asset.url, regenerated.sha256),
       sha256: regenerated.sha256,
       byteLength: regenerated.byteLength,
       mimeType: regenerated.mimeType,

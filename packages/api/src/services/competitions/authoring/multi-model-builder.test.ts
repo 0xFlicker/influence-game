@@ -5,6 +5,7 @@ import OpenAI from "openai-agents-sdk";
 import sharp from "sharp";
 import { createExactStructuredOutputArtifact } from "@influence/engine";
 import { defaultCompetitionBackgroundId } from "@influence/engine/competitions/backgrounds";
+import { profiledWindow } from "@influence/engine/competitions/communication";
 import type { BuiltCompetitionPackage, CompetitionMediaAsset, ScenePresentationManifest } from "@influence/engine/competitions/manifest";
 import { packageOperations } from "@influence/engine/competitions/package-contract";
 import { CompetitionRuntimeError, makeRequest, operations, roleForOperation, type OperationContracts } from "@influence/engine/competitions/protocol";
@@ -146,7 +147,13 @@ test("updateWorkspaceModel issues Option B sessions.update with model and reason
   });
 });
 
-function makeRuntimePackage(options: { infinite?: boolean; corruptReplay?: boolean; badSchema?: boolean } = {}) {
+function makeRuntimePackage(options: {
+  infinite?: boolean;
+  corruptReplay?: boolean;
+  badSchema?: boolean;
+  communication?: "valid" | "exceed";
+} = {}) {
+  const completedPhaseIds: string[] = [];
   const state = objectSchema({ step: { type: "integer" } });
   const action = objectSchema({ kind: { enum: ["move", "pass"] } });
   const runtime = packageOperations<Record<string, unknown>, { step: number }, { step: number }, { kind: "move" | "pass" }, never, { step: number }>({
@@ -160,6 +167,22 @@ function makeRuntimePackage(options: { infinite?: boolean; corruptReplay?: boole
       initialize: () => ({ state: { step: 0 }, events: [{ step: 0 }] }),
       next: ({ state }) => {
         if (!options.infinite && state.step >= 2) return { kind: "terminal" };
+        if (options.communication === "valid" && state.step === 0) {
+          return {
+            kind: "communication",
+            phaseId: "lobby-phase-0",
+            policyId: "opening_lobby",
+            windows: [profiledWindow("lobby-phase-0", "lobby", "short", ["p1", "p2", "p3", "p4"])],
+          };
+        }
+        if (options.communication === "exceed" && state.step < 2) {
+          return {
+            kind: "communication",
+            phaseId: `lobby-phase-${state.step}`,
+            policyId: "opening_lobby",
+            windows: [profiledWindow(`lobby-phase-${state.step}`, "lobby", "short", ["p1", "p2", "p3", "p4"])],
+          };
+        }
         if (options.badSchema) {
           return {
             kind: "decision",
@@ -178,6 +201,11 @@ function makeRuntimePackage(options: { infinite?: boolean; corruptReplay?: boole
         };
       },
       propose: ({ state, command }) => {
+        if (command.kind === "communication_completed") {
+          completedPhaseIds.push(command.phaseId);
+          const nextState = { step: state.step + 1 };
+          return { state: nextState, events: [nextState] };
+        }
         if (command.kind !== "action") throw new CompetitionRuntimeError("invalid_action", "Action required");
         const nextState = { step: state.step + 1 };
         return { state: nextState, events: [nextState] };
@@ -208,7 +236,15 @@ function makeRuntimePackage(options: { infinite?: boolean; corruptReplay?: boole
       presentation: { version: 3, viewContract: "scene.v1", backgroundAssetId: "main_arena", assets: [] },
       files: [], entries: { rules: "rules.js", context: "context.js", presentation: "presentation.js" },
       contracts,
-      game: { seatCount: 4, criteriaId: "score", tiePolicyId: "roster", config: {}, communication: [] },
+      game: {
+        seatCount: 4,
+        criteriaId: "score",
+        tiePolicyId: "roster",
+        config: {},
+        communication: options.communication
+          ? [{ id: "opening_lobby", maxOccurrences: 1, windows: [{ kind: "lobby" as const, profile: "short" as const }] }]
+          : [],
+      },
     },
   };
   const invoke = async ({ operation, body }: { package: BuiltCompetitionPackage; operation: typeof operations[number]; body: unknown }) => {
@@ -230,7 +266,7 @@ function makeRuntimePackage(options: { infinite?: boolean; corruptReplay?: boole
       },
     };
   };
-  return { artifact, invoke };
+  return { artifact, invoke, completedPhaseIds };
 }
 
 test("deterministic adversarial fuzz rollout verifies termination, replay parity, privacy, and detects defects", async () => {
@@ -238,6 +274,18 @@ test("deterministic adversarial fuzz rollout verifies termination, replay parity
   const good = makeRuntimePackage();
   const report = await runAdversarialFuzzRollout(good.artifact, commission, { gameCount: 6, maxStepsPerGame: 15, invoke: good.invoke });
   expect(report.gamesAttempted).toBe(6);
+
+  // SDK communication phases return policyId + phaseId (distinct from id) and must be matched and completed accurately.
+  const social = makeRuntimePackage({ communication: "valid" });
+  const socialReport = await runAdversarialFuzzRollout(social.artifact, commission, { gameCount: 5, maxStepsPerGame: 15, invoke: social.invoke });
+  expect(socialReport.gamesCompleted).toBe(5);
+  expect(socialReport.capturedStates.some(item => item.kind === "conversation")).toBe(true);
+  expect(social.completedPhaseIds).toEqual(["lobby-phase-0", "lobby-phase-0", "lobby-phase-0", "lobby-phase-0", "lobby-phase-0"]);
+
+  const excessSocial = makeRuntimePackage({ communication: "exceed" });
+  const excessReport = await runAdversarialFuzzRollout(excessSocial.artifact, commission, { gameCount: 5, maxStepsPerGame: 15, invoke: excessSocial.invoke });
+  expect(excessReport.gamesCompleted).toBe(0);
+  expect(excessReport.failures[0]).toContain('Communication policy "opening_lobby" exceeded maxOccurrences');
   expect(report.gamesCompleted).toBe(6);
   expect(report.failures).toEqual([]);
   expect(report.replayChecks).toBeGreaterThanOrEqual(6);
