@@ -8,6 +8,7 @@ import type { PuzzlerCastMember } from "../../../lib/puzzler-api";
 import { HousePortrait } from "../../watch/house-conversation";
 import {
   PuzzlerSvgBoard,
+  puzzlerSeatBadge,
   puzzlerSeatColor,
   puzzlerSeatName,
   puzzlerSeatSymbol,
@@ -700,6 +701,56 @@ export function PuzzlerSceneBlockView({
   }
 }
 
+function SeatLegendBar({
+  seats,
+  playerLabels,
+  compact,
+  progress,
+}: {
+  seats: readonly PuzzlerCastMember[];
+  playerLabels?: readonly ScenePlayerLabel[];
+  compact: boolean;
+  progress: number;
+}) {
+  if (seats.length === 0) return null;
+  const perPage = compact ? 6 : 8;
+  const pages = chunkList(seats, perPage);
+  const currentIndex = pageIndexFor(pages.length, progress);
+  const visible = pages[currentIndex] ?? [];
+
+  return (
+    <div
+      data-puzzler-seat-legend="true"
+      aria-label="Seat legend"
+      className="flex shrink-0 flex-wrap items-center gap-1.5 overflow-hidden border-t border-white/10 pt-2"
+    >
+      {visible.map((seat) => {
+        const color = puzzlerSeatColor(seats, seat.id);
+        const badge = puzzlerSeatBadge(seats, seat.id);
+        const label = puzzlerSeatName(seats, seat.id, playerLabels);
+        return (
+          <span
+            key={seat.id}
+            data-seat-legend-item={seat.id}
+            className="inline-flex max-w-full min-w-0 items-center gap-1 rounded-full bg-black/55 px-2 py-0.5 text-[11px] leading-tight text-[#f7f4ee]"
+            style={{ border: `1px solid ${color}` }}
+          >
+            <span className="shrink-0 font-mono font-bold tabular-nums" style={{ color }}>
+              {badge}
+            </span>
+            <span className="min-w-0 truncate">{label}</span>
+          </span>
+        );
+      })}
+      {pages.length > 1 && (
+        <span className="ml-auto shrink-0 text-[10px] tabular-nums text-white/55">
+          {currentIndex + 1} / {pages.length}
+        </span>
+      )}
+    </div>
+  );
+}
+
 export interface PuzzlerBoardPanelProps {
   title?: string;
   actionBadge?: string;
@@ -800,6 +851,15 @@ export function PuzzlerBoardPanel({
             progress={progress}
           />
         </div>
+      )}
+
+      {hasGraphicPrimary && seats.length > 0 && (
+        <SeatLegendBar
+          seats={seats}
+          playerLabels={playerLabels}
+          compact={compact}
+          progress={progress}
+        />
       )}
 
       {effectiveSecondary && (

@@ -849,7 +849,7 @@ describe("PuzzlerStage composed full-body rooms, ThinkingFocus, and responsive c
     const scale = Math.max(roomWidth / 1600, viewport.height / 900);
     const speakerHeadTop = placed[1]!.head.top * scale;
 
-    // 1. Speech bubble stays strictly above speaker head (never covering faces)
+    // 1. Speech bubble stays strictly above speaker head (never covering faces) and shows host seat badge
     const speechView = render(
       <PuzzlerStage
         picture={convPic}
@@ -861,10 +861,36 @@ describe("PuzzlerStage composed full-body rooms, ThinkingFocus, and responsive c
     );
     const bubble = speechView.container.querySelector<HTMLElement>("[data-speech-bubble]");
     expect(bubble).not.toBeNull();
+    const speechSeatBadge = speechView.container.querySelector<HTMLElement>("[data-speech-seat-badge]");
+    expect(speechSeatBadge?.textContent).toBe("■ 2");
+    // Standing full-body cutouts stay uncluttered when no explicit playerLabels are set
+    expect(speechView.container.querySelector("[data-scene-player-label]")).toBeNull();
     const bubbleTop = Number.parseFloat(bubble!.style.top);
     const bubbleHeight = Number.parseFloat(bubble!.style.height);
     expect(bubbleTop + bubbleHeight).toBeLessThanOrEqual(speakerHeadTop - 10);
     speechView.unmount();
+
+    // SVG board panel includes compact seat legend linking seat symbol/number to cast names
+    const svgBoardView = render(
+      <PuzzlerBoardPanel
+        title="HOLD"
+        primaryBlock={{
+          kind: "svg",
+          title: "Scoreboard",
+          viewBox: { width: 300, height: 200 },
+          elements: [{ kind: "rect", x: 0, y: 0, width: 300, height: 200, fill: "#111111" }],
+        }}
+        seats={fourSeats}
+      />,
+    );
+    const legend = svgBoardView.container.querySelector<HTMLElement>("[data-puzzler-seat-legend]");
+    expect(legend).not.toBeNull();
+    expect(legend!.textContent).toContain("● 1");
+    expect(legend!.textContent).toContain("Aster");
+    expect(legend!.textContent).toContain("◆ 4");
+    expect(legend!.textContent).toContain("Dara");
+    assertNoScrollableContainers(svgBoardView.container.querySelector<HTMLElement>("[data-puzzler-board-panel]")!);
+    svgBoardView.unmount();
 
     // 2. Room pan settles cleanly by 200ms (start of thinking zoom) and stays identical mid-zoom and after thinking ends
     const readRoomLeft = (container: HTMLElement): string => {

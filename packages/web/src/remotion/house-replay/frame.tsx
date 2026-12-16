@@ -25,6 +25,7 @@ import {
 import { WerewolfContentFrame, WerewolfHouseLayout } from "../../components/games/werewolf/werewolf-watch-stage";
 import {WerewolfTransformationStage} from "../../components/games/werewolf/werewolf-transformation-stage";
 import { PuzzlerStage } from "../../components/games/puzzler/puzzler-stage";
+import { puzzlerSeatBadge } from "../../components/games/puzzler/puzzler-svg-board";
 import { VisualPresentationFrame, hasInlineHouseMessage, presentationBeatOwnsBackdrop } from "../../app/games/[slug]/components/visual-presentation";
 import { FormatPresentation, formatPresentationOwnsBackdrop } from "../../app/games/[slug]/components/format-presentation";
 import { FitPresentation } from "../../app/games/[slug]/components/fit-presentation";
@@ -141,9 +142,13 @@ export function ReplayFrame({
   const puzzlerThinkingActor = picture.kind === "puzzler" && puzzlerActorId
     ? picture.seats.find(seat => seat.id === puzzlerActorId) ?? null
     : null;
-  const puzzlerThinkingRole = picture.kind === "puzzler" && puzzlerActorId
+  const puzzlerThinkingSeatBadge = picture.kind === "puzzler" && puzzlerActorId
+    ? puzzlerSeatBadge(picture.seats, puzzlerActorId, true)
+    : "";
+  const puzzlerThinkingLabel = picture.kind === "puzzler" && puzzlerActorId
     ? picture.moment.scene.playerLabels?.find(entry => entry.playerId === puzzlerActorId)?.label
     : undefined;
+  const puzzlerThinkingRole = [puzzlerThinkingSeatBadge, puzzlerThinkingLabel].filter(Boolean).join(" · ") || undefined;
   useLayoutEffect(() => {
     if (stage.current && picture.kind === "influence")
       samplePresentationEntrances(

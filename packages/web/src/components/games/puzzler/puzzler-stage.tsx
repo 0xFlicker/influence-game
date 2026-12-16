@@ -25,7 +25,12 @@ import { useBubbleTypography } from "../../watch/use-bubble-typography";
 import { useSampledStage } from "../../watch/sampled-stage";
 import { useSceneThinking } from "../../watch/watch-thinking";
 import { PuzzlerBoardPanel, PuzzlerSceneBlockView } from "./puzzler-board-panel";
-import { puzzlerSeatColor, puzzlerSeatName, puzzlerSeatSymbol } from "./puzzler-svg-board";
+import {
+  puzzlerSeatBadge,
+  puzzlerSeatColor,
+  puzzlerSeatName,
+  puzzlerSeatSymbol,
+} from "./puzzler-svg-board";
 import { sceneConversationCaption } from "./scene-timing";
 
 export type PuzzlerPicture = Extract<ExportPicture, { kind: "puzzler" }>;
@@ -130,7 +135,10 @@ interface PlacedCastMember {
 }
 
 /** Staggered perspective floor rows on a true 16:9 (1600x900) room canvas. */
-export function layoutPuzzlerRoomCast(seats: readonly PuzzlerCastMember[]): PlacedCastMember[] {
+export function layoutPuzzlerRoomCast(
+  seats: readonly PuzzlerCastMember[],
+  allSeats: readonly PuzzlerCastMember[] = seats,
+): PlacedCastMember[] {
   const count = seats.length;
   if (count === 0) return [];
   const twoRows = count >= 5;
@@ -200,7 +208,7 @@ export function layoutPuzzlerRoomCast(seats: readonly PuzzlerCastMember[]): Plac
       left,
       top,
       head,
-      color: puzzlerSeatColor(seats, seat.id),
+      color: puzzlerSeatColor(allSeats, seat.id),
     };
   });
 }
@@ -392,7 +400,7 @@ function ComposedRoomCanvas({
   const height = measured.height > 0 ? measured.height : viewport.height;
   const thought = useSceneThinking();
 
-  const placed = useMemo(() => layoutPuzzlerRoomCast(seats), [seats]);
+  const placed = useMemo(() => layoutPuzzlerRoomCast(seats, allSeats), [seats, allSeats]);
   const activeMember = placed.find((m) => m.seat.id === activeActorId) ?? placed[0] ?? null;
   const previousMember =
     previousActorId && previousActorId !== activeActorId
@@ -510,8 +518,9 @@ function ComposedRoomCanvas({
     tailSide = "bottom";
   }
 
+  const speechSeatBadge = speech ? puzzlerSeatBadge(allSeats, speech.speakerId) : "";
   const headerParts = speech
-    ? [speech.speakerName, speech.caption || null]
+    ? [speechSeatBadge || null, speech.speakerName, speech.caption || null]
     : undefined;
   const speechFit = useBubbleTypography(
     frameRef,
@@ -646,6 +655,19 @@ function ComposedRoomCanvas({
             style={speechFit.headerStyle}
             className="flex shrink-0 flex-wrap items-center gap-x-2 font-semibold text-white/90"
           >
+            {speechSeatBadge && (
+              <span
+                data-speech-seat-badge="true"
+                className="inline-flex shrink-0 items-center rounded-full px-1.5 py-0.5 font-mono text-[0.78em] font-bold leading-none tabular-nums"
+                style={{
+                  color: speech.borderColor || activeSeatColor,
+                  border: `1px solid ${speech.borderColor || activeSeatColor}`,
+                  background: "rgba(255,255,255,0.06)",
+                }}
+              >
+                {speechSeatBadge}
+              </span>
+            )}
             <span style={{ color: speech.borderColor || activeSeatColor }}>
               {speech.speakerName}
             </span>

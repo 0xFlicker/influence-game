@@ -59,6 +59,25 @@ export function puzzlerSeatSymbol(
   return PUZZLER_SEAT_SYMBOLS[index] ?? String(index + 1);
 }
 
+export function puzzlerSeatNumber(
+  seats: readonly Pick<PuzzlerCastMember, "id">[],
+  playerId: string,
+): number | null {
+  const index = seats.findIndex((seat) => seat.id === playerId);
+  return index >= 0 ? index + 1 : null;
+}
+
+export function puzzlerSeatBadge(
+  seats: readonly Pick<PuzzlerCastMember, "id">[],
+  playerId: string,
+  long = false,
+): string {
+  const num = puzzlerSeatNumber(seats, playerId);
+  if (num === null) return "";
+  const symbol = puzzlerSeatSymbol(seats, playerId);
+  return long ? `${symbol} Seat ${num}` : `${symbol} ${num}`;
+}
+
 export function puzzlerSeatName(
   seats: readonly Pick<PuzzlerCastMember, "id" | "name">[],
   playerId: string,
