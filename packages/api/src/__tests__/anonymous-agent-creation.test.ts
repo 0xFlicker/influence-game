@@ -200,6 +200,40 @@ describe("Anonymous preview pool", () => {
     expect(llmCalls).toBe(1);
   });
 
+  test("direct raw Turnstile verification on POST /api/agent-profiles/anonymous enforces the pre-verification IP rate limit", async () => {
+    let verifyCalls = 0;
+    const app = createAnonymousAgentCreationRoutes(db, async () => structuredClone(turn) as AnonymousCreationTurn, {
+      verifyAnonymousHuman: async () => {
+        verifyCalls++;
+        throw new Error("should reject before hitting verifier once limited");
+      },
+    });
+    const sendRaw = () =>
+      app.request("/api/agent-profiles/anonymous", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": randomUUID(),
+          "cf-connecting-ip": "203.0.113.42",
+        },
+        body: JSON.stringify({
+          message: "A quiet diplomat",
+          creationTraitIds: [],
+          turnstileToken: `raw-${randomUUID()}`,
+        }),
+      });
+
+    for (let i = 0; i < 20; i++) {
+      await sendRaw();
+    }
+    expect(verifyCalls).toBe(20);
+    const limited = await sendRaw();
+    expect(limited.status).toBe(429);
+    expect(Number(limited.headers.get("Retry-After"))).toBeGreaterThan(0);
+    expect(await limited.json()).toMatchObject({ code: "rate_limited" });
+    expect(verifyCalls).toBe(20);
+  });
+
   test("verifyAnonymousCreationHuman checks action house_anonymous_create and hostname against siteverify", async () => {
     const prevSecret = process.env.TURNSTILE_SECRET_KEY;
     const prevWebUrl = process.env.WEB_BASE_URL;

@@ -238,6 +238,15 @@ export function createAnonymousAgentCreationRoutes(
         }
         humanProofDigest = signedDigest;
       } else {
+        const rawVerifyRetryAfter = await rateLimiter.take(
+          `warm:${requestIpBucket(c)}`,
+          WARM_RATE_LIMIT,
+          WARM_RATE_WINDOW_MS,
+        );
+        if (rawVerifyRetryAfter !== null) {
+          c.header("Retry-After", String(rawVerifyRetryAfter));
+          return c.json({ error: "Too many verification attempts. Try again shortly.", code: "rate_limited" }, 429);
+        }
         try {
           humanProofDigest = await verifyRawToken(rawToken);
         } catch (error) {
