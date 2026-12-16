@@ -51,7 +51,18 @@ export function GameProductionRecovery({gameId}:{gameId:string}) {
   const imageModel=selectedImageModel ?? data?.visualImageModel ?? DEFAULT_VISUAL_IMAGE_MODEL;
   const busy=operation?.phase==="submitting" || Boolean(data?.formJob && ["queued","rendering","verifying"].includes(data.formJob.status));
   const unknown=operation?.phase==="unknown",resumed=operation?.phase==="accepted" && operation.body.action==="resume";
-  useEffect(()=>{if (!busy) return;const timer=setInterval(()=>void refresh(),3000);return ()=>clearInterval(timer);},[busy,refresh]);
+  useEffect(() => {
+    if (!busy) return;
+    const poll = () => {
+      if (!document.hidden) void refresh();
+    };
+    const timer = setInterval(poll, 3000);
+    document.addEventListener("visibilitychange", poll);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", poll);
+    };
+  }, [busy, refresh]);
   async function act(action:"policy"|"fallback"|"resume"|"forms",payload?:{policy?:"best_effort"|"require_visuals";model?:VisualFallbackImageModelId;trigger?:VisualFallbackTrigger}) {
     if(!recovery) return;
     const body=action==="forms" ? {pauseId:recovery.pauseId,...(selectedImageModel ? {imageModel:selectedImageModel} : {}),requestId:crypto.randomUUID()}
