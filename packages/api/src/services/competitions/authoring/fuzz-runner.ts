@@ -278,21 +278,35 @@ export function synthesizeFromSchema(
         hasMax ? Math.floor(maxVal) : Infinity,
         hasExMax ? Math.ceil(exMaxVal) - 1 : Infinity,
       );
+      if (multipleOf !== undefined) {
+        let intStep: number | null = Number.isInteger(multipleOf) ? multipleOf : null;
+        if (intStep === null) {
+          for (let mult = 1; mult <= 1000; mult++) {
+            const candidate = mult * multipleOf;
+            if (Math.abs(candidate - Math.round(candidate)) < 1e-9) {
+              intStep = Math.round(candidate);
+              break;
+            }
+          }
+        }
+        if (intStep !== null && intStep > 0) {
+          const kMin = hasLower ? Math.ceil(minInt / intStep) : null;
+          const kMax = hasUpper ? Math.floor(maxInt / intStep) : null;
+          const kStart = kMin !== null ? kMin : (kMax !== null ? kMax - 10 : 0);
+          const kEnd = kMax !== null ? kMax : kStart + 10;
+          if (kStart <= kEnd) {
+            const k = strategy === "min_boundary" || strategy === "all_pass"
+              ? kStart
+              : strategy === "max_boundary"
+                ? kEnd
+                : kStart + Math.floor(rng() * (kEnd - kStart + 1));
+            return k * intStep;
+          }
+        }
+      }
       const low = hasLower ? minInt : (hasUpper ? maxInt - 10 : 0);
       const high = hasUpper ? maxInt : low + 10;
       const clampedHigh = Math.max(low, high);
-      if (multipleOf !== undefined) {
-        const kMin = Math.ceil(low / multipleOf);
-        const kMax = Math.floor(clampedHigh / multipleOf);
-        if (kMin <= kMax) {
-          const k = strategy === "min_boundary" || strategy === "all_pass"
-            ? kMin
-            : strategy === "max_boundary"
-              ? kMax
-              : kMin + Math.floor(rng() * (kMax - kMin + 1));
-          return Math.round(k * multipleOf);
-        }
-      }
       if (strategy === "min_boundary" || strategy === "all_pass") return low;
       if (strategy === "max_boundary") return clampedHigh;
       return low + Math.floor(rng() * (clampedHigh - low + 1));
@@ -342,14 +356,20 @@ export function synthesizeFromSchema(
     }
 
     if (multipleOf !== undefined) {
-      const kMin = lowerStrict ? Math.floor(lowerBound / multipleOf) + 1 : Math.ceil(lowerBound / multipleOf);
-      const kMax = upperStrict ? Math.ceil(upperBound / multipleOf) - 1 : Math.floor(upperBound / multipleOf);
-      if (kMin <= kMax) {
+      const kMin = hasLower
+        ? (lowerStrict ? Math.floor(lowerBound / multipleOf) + 1 : Math.ceil(lowerBound / multipleOf))
+        : null;
+      const kMax = hasUpper
+        ? (upperStrict ? Math.ceil(upperBound / multipleOf) - 1 : Math.floor(upperBound / multipleOf))
+        : null;
+      const kStart = kMin !== null ? kMin : (kMax !== null ? kMax - 10 : 0);
+      const kEnd = kMax !== null ? kMax : kStart + 10;
+      if (kStart <= kEnd) {
         const k = strategy === "min_boundary" || strategy === "all_pass"
-          ? kMin
+          ? kStart
           : strategy === "max_boundary"
-            ? kMax
-            : kMin + Math.floor(rng() * (kMax - kMin + 1));
+            ? kEnd
+            : kStart + Math.floor(rng() * (kEnd - kStart + 1));
         return k * multipleOf;
       }
     }

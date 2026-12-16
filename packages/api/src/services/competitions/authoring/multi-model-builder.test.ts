@@ -165,6 +165,8 @@ function makeRuntimePackage(options: {
           note: { type: "string", minLength: 10, anyOf: [{ type: "string" }] },
           fraction: { type: "number", exclusiveMinimum: 0, exclusiveMaximum: 0.01 },
           negativeCap: { type: "number", maximum: -5 },
+          steppedNum: { type: "number", minimum: 1, multipleOf: 100 },
+          steppedInt: { type: "integer", maximum: -1, multipleOf: 100 },
         }),
         allOf: [
           objectSchema({
@@ -173,6 +175,8 @@ function makeRuntimePackage(options: {
             note: { type: "string" },
             fraction: { type: "number" },
             negativeCap: { type: "number" },
+            steppedNum: { type: "number" },
+            steppedInt: { type: "integer" },
           }),
         ],
       }
