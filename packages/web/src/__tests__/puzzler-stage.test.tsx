@@ -22,6 +22,7 @@ import {
   nextPuzzlerAdvanceFrame,
   planPuzzlerManualAdvance,
   prevPuzzlerBackFrame,
+  resolvePuzzlerLiveMusicSection,
   useAuthenticatedPuzzlerAudio,
 } from "../components/games/puzzler/puzzler-player";
 import { sampleTiming } from "../lib/replay-export/timing";
@@ -958,5 +959,51 @@ describe("PuzzlerStage composed full-body rooms, ThinkingFocus, and responsive c
     expect(leftAtThoughtStart).not.toBe("");
     expect(leftMidZoom).toBe(leftAtThoughtStart);
     expect(leftAfterThought).toBe(leftAtThoughtStart);
+  });
+
+  test("live interactive playback resolves Puzzler music sections even when manifest omits Remotion music clips", () => {
+    const rulesMoment: SceneMoment = {
+      id: "m-rules",
+      ordinal: 0,
+      scene: { kind: "rules", title: "HOLD", rules: ["Bid smart."] },
+    };
+    const resultsMoment: SceneMoment = {
+      id: "m-results",
+      ordinal: 3,
+      scene: { kind: "results", title: "Standings" },
+      result: {
+        orderedPlayerIds: ["p1", "p2", "p3", "p4"],
+        outcome: { kind: "ranking", orderedPlayerIds: ["p1", "p2", "p3", "p4"] },
+      },
+    };
+    const source: PuzzlerSource = {
+      gameId: "music-live-test",
+      versionDigest: `sha256:${"a".repeat(64)}`,
+      rendererDigest: `sha256:${"b".repeat(64)}`,
+      sourceDigest: `sha256:${"c".repeat(64)}`,
+      status: "completed",
+      audience: { kind: "combined" },
+      seats: seats.slice(0, 4),
+      moments: [rulesMoment, conversationMoment, playMoment, resultsMoment],
+      assets: [],
+    };
+    const { manifest } = buildPuzzlerReplayManifest(source, {
+      width: 1280,
+      height: 720,
+      thinking: true,
+      music: false,
+    });
+
+    // Remotion manifest carries no frame-locked music clips in live interactive preview
+    expect(manifest.audio.clips.filter((clip) => clip.purpose === "music")).toHaveLength(0);
+    expect(manifest.cues.every((cue) => cue.music === null)).toBe(true);
+
+    // Interactive useWatchMusic still resolves the House Puzzler track for each visible scene kind
+    expect(resolvePuzzlerLiveMusicSection(manifest, 0, true)?.src).toBe("/music/puzzler/v1/rules-intro-v1.mp3");
+    expect(resolvePuzzlerLiveMusicSection(manifest, 1, true)?.src).toBe("/music/puzzler/v1/conversation-v1.mp3");
+    expect(resolvePuzzlerLiveMusicSection(manifest, 2, true)?.src).toBe("/music/puzzler/v1/strategy-play-v2.mp3");
+    expect(resolvePuzzlerLiveMusicSection(manifest, 3, true)?.src).toBe("/music/puzzler/v1/results-v1.mp3");
+    expect(resolvePuzzlerLiveMusicSection(manifest, 3, true)?.continueAtEnd).toBe(true);
+    expect(resolvePuzzlerLiveMusicSection(manifest, 0, false)).toBeNull();
   });
 });

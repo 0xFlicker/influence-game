@@ -11,7 +11,7 @@ import { useWatchKeyboard } from "../../watch/use-watch-keyboard";
 import { useWatchMusic } from "../../watch/use-watch-music";
 import { useWatchPreferences } from "../../watch/use-watch-preferences";
 import type { WatchTimeline } from "../../watch/use-watch-timeline";
-import { speechMusicVolume } from "../../watch/watch-music";
+import { speechMusicVolume, type MusicSection } from "../../watch/watch-music";
 import { WatchTransport } from "../../watch/watch-transport";
 import {
   buildPuzzlerReplayManifest,
@@ -19,6 +19,7 @@ import {
   type PuzzlerAudioManifest,
   type PuzzlerBoardMode,
 } from "./puzzler-cues";
+import { puzzlerMusic } from "./puzzler-music";
 import {
   hasPuzzlerBoardContent,
   isPuzzlerNarrowViewport,
@@ -453,6 +454,27 @@ export function prevPuzzlerBackFrame(
   return 0;
 }
 
+/**
+ * Resolve the interactive `useWatchMusic` section for the active visible Puzzler cue.
+ * Interactive preview compiles the Remotion manifest with `music: false` (stripping
+ * `cue.music` so Remotion never renders frame-locked `<Audio>` music tracks), so we
+ * derive the section directly from the visible Puzzler moment via `puzzlerMusic`.
+ */
+export function resolvePuzzlerLiveMusicSection(
+  manifest: ReplayManifest,
+  cursor: number,
+  controls: boolean,
+): MusicSection | null {
+  if (!controls) return null;
+  const activeCue = manifest.cues[cursor] ?? manifest.cues[0];
+  if (!activeCue) return null;
+  if (activeCue.music) return activeCue.music;
+  if (activeCue.picture.kind === "puzzler") {
+    return puzzlerMusic(manifest.game.id, activeCue.picture.moment);
+  }
+  return null;
+}
+
 function ControlledHousePuzzler({
   manifest,
   sourceDigest,
@@ -619,9 +641,13 @@ function ControlledHousePuzzler({
 
   // Decouple live interactive background music from Remotion's frame clock using the same
   // useWatchMusic engine as Influence & Werewolf so tap-to-advance never jumps the score.
+  const activeMusicSection = useMemo(
+    () => resolvePuzzlerLiveMusicSection(manifest, cursor, controls),
+    [manifest, cursor, controls],
+  );
   const ambient = useWatchMusic({
     navigationRevision: musicNavRevision,
-    section: controls ? (activeCue?.music ?? null) : null,
+    section: activeMusicSection,
     playing: controls && playing && !pausedTransition,
     muted: muted || music.muted,
     volume: speechMusicVolume(music.volume, speechAudible, false),
