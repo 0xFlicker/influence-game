@@ -76,11 +76,40 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function isPassLikeVariant(schema: JsonSchema): boolean {
-  const props = isRecord(schema.properties) ? schema.properties : null;
+function resolveLocalSchemaRef(root: unknown, reference: string): unknown {
+  if (!reference.startsWith("#/")) return null;
+  let target: unknown = root;
+  for (const part of decodeURIComponent(reference.slice(2)).split("/")) {
+    if (/~(?![01])/.test(part)) return null;
+    const key = part.replaceAll("~1", "/").replaceAll("~0", "~");
+    if (!target || typeof target !== "object" || !Object.hasOwn(target, key)) return null;
+    target = (target as Record<string, unknown>)[key];
+  }
+  return target;
+}
+
+function derefSchema(schema: unknown, root: unknown): JsonSchema | null {
+  let current = schema;
+  const seen = new Set<string>();
+  while (isRecord(current) && typeof current.$ref === "string") {
+    if (seen.has(current.$ref)) return null;
+    seen.add(current.$ref);
+    const target = resolveLocalSchemaRef(root, current.$ref);
+    if (!isRecord(target)) return null;
+    const { $ref: _ref, $defs: _defs, definitions: _definitions, ...siblings } = current;
+    current = Object.keys(siblings).length > 0 ? { ...target, ...siblings } : target;
+  }
+  return isRecord(current) ? current : null;
+}
+
+function isPassLikeVariant(schema: JsonSchema, root: unknown): boolean {
+  const resolved = derefSchema(schema, root);
+  if (!resolved) return false;
+  const props = isRecord(resolved.properties) ? resolved.properties : null;
   if (!props) return false;
-  for (const field of Object.values(props)) {
-    if (!isRecord(field)) continue;
+  for (const rawField of Object.values(props)) {
+    const field = derefSchema(rawField, root);
+    if (!field) continue;
     const text = typeof field.const === "string"
       ? field.const
       : Array.isArray(field.enum) && typeof field.enum[0] === "string"
@@ -93,12 +122,15 @@ function isPassLikeVariant(schema: JsonSchema): boolean {
 
 /** Synthesizes deterministic schema-valid values for adversarial fuzz testing. */
 export function synthesizeFromSchema(
-  schema: unknown,
+  rawSchema: unknown,
   strategy: FuzzStrategy,
   rng: () => number,
   depth = 0,
+  root: unknown = rawSchema,
 ): unknown {
-  if (depth > 8 || !isRecord(schema)) return null;
+  if (depth > 8) return null;
+  const schema = derefSchema(rawSchema, root);
+  if (!schema) return null;
   if ("const" in schema) return schema.const;
   if (Array.isArray(schema.enum) && schema.enum.length > 0) {
     if (strategy === "all_pass") {
@@ -120,13 +152,43 @@ export function synthesizeFromSchema(
   if (variants && variants.length > 0) {
     const objectVariants = variants.filter(isRecord);
     if (strategy === "all_pass") {
-      const passVariant = objectVariants.find(isPassLikeVariant);
-      if (passVariant) return synthesizeFromSchema(passVariant, strategy, rng, depth + 1);
-      return synthesizeFromSchema(variants[0], strategy, rng, depth + 1);
+      const passVariant = objectVariants.find(variant => isPassLikeVariant(variant, root));
+      if (passVariant) return synthesizeFromSchema(passVariant, strategy, rng, depth + 1, root);
+      return synthesizeFromSchema(variants[0], strategy, rng, depth + 1, root);
     }
-    if (strategy === "min_boundary") return synthesizeFromSchema(variants[0], strategy, rng, depth + 1);
-    if (strategy === "max_boundary") return synthesizeFromSchema(variants[variants.length - 1], strategy, rng, depth + 1);
-    return synthesizeFromSchema(variants[Math.floor(rng() * variants.length)], strategy, rng, depth + 1);
+    if (strategy === "min_boundary") return synthesizeFromSchema(variants[0], strategy, rng, depth + 1, root);
+    if (strategy === "max_boundary") return synthesizeFromSchema(variants[variants.length - 1], strategy, rng, depth + 1, root);
+    return synthesizeFromSchema(variants[Math.floor(rng() * variants.length)], strategy, rng, depth + 1, root);
+  }
+  if (Array.isArray(schema.allOf) && schema.allOf.length > 0) {
+    const mergedProps: Record<string, unknown> = {};
+    const mergedRequired = new Set<string>();
+    let allObjects = true;
+    for (const part of schema.allOf) {
+      const resolvedPart = derefSchema(part, root);
+      if (!resolvedPart || (resolvedPart.type !== "object" && !isRecord(resolvedPart.properties))) {
+        allObjects = false;
+        break;
+      }
+      if (isRecord(resolvedPart.properties)) {
+        Object.assign(mergedProps, resolvedPart.properties);
+      }
+      if (Array.isArray(resolvedPart.required)) {
+        for (const req of resolvedPart.required) {
+          if (typeof req === "string") mergedRequired.add(req);
+        }
+      }
+    }
+    if (allObjects) {
+      return synthesizeFromSchema(
+        { type: "object", properties: mergedProps, required: [...mergedRequired], additionalProperties: false },
+        strategy,
+        rng,
+        depth + 1,
+        root,
+      );
+    }
+    return synthesizeFromSchema(schema.allOf[0], strategy, rng, depth + 1, root);
   }
   const type = Array.isArray(schema.type) ? schema.type[0] : schema.type;
   if (type === "null") return null;
@@ -156,6 +218,9 @@ export function synthesizeFromSchema(
     return type === "integer" ? Math.round(val) : Math.round(val * 100) / 100;
   }
   if (type === "string") {
+    if (schema.pattern === "^sha256:[0-9a-f]{64}$") {
+      return `sha256:${"0".repeat(64)}`;
+    }
     const minLen = typeof schema.minLength === "number" ? Math.max(0, schema.minLength) : 1;
     const maxLen = typeof schema.maxLength === "number" ? Math.max(minLen, schema.maxLength) : Math.max(minLen, 16);
     if (minLen === 0 && strategy === "min_boundary") return "";
@@ -174,11 +239,11 @@ export function synthesizeFromSchema(
     const items: unknown[] = [];
     const seen = new Set<string>();
     for (let i = 0; i < count; i++) {
-      let candidate = synthesizeFromSchema(schema.items, strategy, rng, depth + 1);
+      let candidate = synthesizeFromSchema(schema.items, strategy, rng, depth + 1, root);
       if (unique) {
         let tries = 0;
         while (seen.has(canonicalDigest(candidate)) && tries < 6) {
-          candidate = synthesizeFromSchema(schema.items, "random", rng, depth + 1);
+          candidate = synthesizeFromSchema(schema.items, "random", rng, depth + 1, root);
           tries++;
         }
         const digest = canonicalDigest(candidate);
@@ -195,7 +260,7 @@ export function synthesizeFromSchema(
     const result: Record<string, unknown> = {};
     for (const [key, propSchema] of Object.entries(props)) {
       if (required.has(key) || strategy === "max_boundary") {
-        result[key] = synthesizeFromSchema(propSchema, strategy, rng, depth + 1);
+        result[key] = synthesizeFromSchema(propSchema, strategy, rng, depth + 1, root);
       }
     }
     return result;

@@ -152,10 +152,22 @@ function makeRuntimePackage(options: {
   corruptReplay?: boolean;
   badSchema?: boolean;
   communication?: "valid" | "exceed";
+  referencedActionSchema?: boolean;
 } = {}) {
   const completedPhaseIds: string[] = [];
   const state = objectSchema({ step: { type: "integer" } });
-  const action = objectSchema({ kind: { enum: ["move", "pass"] } });
+  const action = options.referencedActionSchema
+    ? {
+        $ref: "#/$defs/rootAction",
+        $defs: {
+          moveAction: objectSchema({ kind: { const: "move" }, amount: { type: "integer", minimum: 1, maximum: 5 } }),
+          passAction: objectSchema({ kind: { const: "pass" } }),
+          rootAction: {
+            oneOf: [{ $ref: "#/$defs/moveAction" }, { $ref: "#/$defs/passAction" }],
+          },
+        },
+      }
+    : objectSchema({ kind: { enum: ["move", "pass"] } });
   const runtime = packageOperations<Record<string, unknown>, { step: number }, { step: number }, { kind: "move" | "pass" }, never, { step: number }>({
     configSchema: objectSchema({}),
     stateSchema: state,
@@ -302,6 +314,12 @@ test("deterministic adversarial fuzz rollout verifies termination, replay parity
   const replayReport = await runAdversarialFuzzRollout(badReplay.artifact, commission, { gameCount: 5, maxStepsPerGame: 10, invoke: badReplay.invoke });
   expect(replayReport.gamesCompleted).toBe(0);
   expect(replayReport.failures[0]).toContain("replay");
+
+  // Action schemas using root/nested $ref + $defs must synthesize schema-valid actions across all strategies.
+  const refPkg = makeRuntimePackage({ referencedActionSchema: true });
+  const refReport = await runAdversarialFuzzRollout(refPkg.artifact, commission, { gameCount: 6, maxStepsPerGame: 15, invoke: refPkg.invoke });
+  expect(refReport.gamesCompleted).toBe(6);
+  expect(refReport.failures).toEqual([]);
 });
 
 test("verifyPresenterIsolation enforces presentation-only edits and critic schemas decode strictly", () => {
