@@ -146,12 +146,16 @@ export function PuzzlerDirectory() {
   const library = useQuery({
     queryKey: ["admin", session.scope, "puzzler-library"],
     queryFn: ({ signal }) => getPuzzlerLibrary(signal),
+    staleTime: 30_000,
+    placeholderData: prev => prev,
     retry: false,
   });
 
   const buildsQuery = useQuery({
     queryKey: ["admin", session.scope, "puzzler-builds"],
     queryFn: ({ signal }) => apiFetch<PuzzlerBuildList>(buildsPath, { signal, cache: "no-store" }),
+    staleTime: 15_000,
+    placeholderData: prev => prev,
     retry: false,
     refetchInterval: query => query.state.data?.builds.some(isActiveBuild) ? 4000 : false,
   });
@@ -434,25 +438,22 @@ export function PuzzlerDirectory() {
             return (
               <article
                 key={game.competitionId}
-                className="flex flex-wrap items-center gap-4 py-4 transition hover:bg-white/[0.02] sm:flex-nowrap sm:px-2"
+                className="group relative flex flex-wrap items-center gap-4 py-4 transition hover:bg-white/[0.03] focus-within:bg-white/[0.03] sm:flex-nowrap sm:px-3"
               >
                 {/* Room thumbnail */}
-                <Link
-                  href={`/admin/puzzler/games/${encodeURIComponent(game.slug)}`}
-                  className="relative h-16 w-28 shrink-0 overflow-hidden rounded-lg border border-white/12 bg-[#0d111a]"
-                >
+                <div className="relative h-16 w-28 shrink-0 overflow-hidden rounded-lg border border-white/12 bg-[#0d111a]">
                   {game.thumbnailUrl ? (
                     <AuthenticatedAdminImage
                       url={game.thumbnailUrl}
                       alt={`${game.title} room`}
-                      className="h-full w-full object-cover"
+                      className="h-full w-full object-cover transition duration-200 group-hover:scale-[1.03]"
                     />
                   ) : (
                     <div className="flex h-full w-full items-center justify-center text-[11px] uppercase tracking-wider text-white/35">
                       Room
                     </div>
                   )}
-                </Link>
+                </div>
 
                 {/* Primary identity */}
                 <div className="min-w-0 flex-1 space-y-1">
@@ -467,7 +468,7 @@ export function PuzzlerDirectory() {
                     {activeForGame.length > 0 && (
                       <Link
                         href={`/admin/puzzler/builds/${encodeURIComponent(activeForGame[0]!.id)}`}
-                        className="inline-flex items-center gap-1 rounded-full border border-cyan-400/35 bg-cyan-400/10 px-2 py-0.5 text-[11px] text-cyan-100 hover:bg-cyan-400/20"
+                        className="relative z-10 inline-flex items-center gap-1 rounded-full border border-cyan-400/35 bg-cyan-400/10 px-2 py-0.5 text-[11px] text-cyan-100 hover:bg-cyan-400/20"
                       >
                         <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-cyan-300" />
                         Building
@@ -477,7 +478,7 @@ export function PuzzlerDirectory() {
                   <h2 className="truncate text-lg font-medium text-white">
                     <Link
                       href={`/admin/puzzler/games/${encodeURIComponent(game.slug)}`}
-                      className="hover:text-cyan-100"
+                      className="after:absolute after:inset-0 group-hover:text-cyan-100 focus:outline-none"
                     >
                       {game.title}
                     </Link>
@@ -490,15 +491,12 @@ export function PuzzlerDirectory() {
                   </p>
                 </div>
 
-                {/* Action */}
-                <div className="flex shrink-0 items-center gap-2">
-                  <Link
-                    href={`/admin/puzzler/games/${encodeURIComponent(game.slug)}`}
-                    className="influence-button-secondary rounded-md px-3.5 py-2 text-xs font-medium"
-                  >
-                    Open <span aria-hidden="true">↗</span>
-                  </Link>
-                </div>
+                <span
+                  aria-hidden="true"
+                  className="shrink-0 text-lg text-white/30 transition group-hover:translate-x-0.5 group-hover:text-white/75"
+                >
+                  ›
+                </span>
               </article>
             );
           })}
@@ -527,7 +525,7 @@ export function PuzzlerDirectory() {
             return (
               <article
                 key={build.id}
-                className="flex flex-wrap items-center justify-between gap-4 py-4 transition hover:bg-white/[0.02] sm:flex-nowrap sm:px-2"
+                className="group relative flex flex-wrap items-center justify-between gap-4 py-4 transition hover:bg-white/[0.03] focus-within:bg-white/[0.03] sm:flex-nowrap sm:px-3"
               >
                 <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
@@ -543,7 +541,7 @@ export function PuzzlerDirectory() {
                   <h2 className="truncate text-base font-medium text-white">
                     <Link
                       href={`/admin/puzzler/builds/${encodeURIComponent(build.id)}`}
-                      className="hover:text-cyan-100"
+                      className="after:absolute after:inset-0 group-hover:text-cyan-100 focus:outline-none"
                     >
                       {buildDisplayName(build)}
                     </Link>
@@ -560,22 +558,20 @@ export function PuzzlerDirectory() {
                       {shortModelName(build.live?.activeModel ?? build.models?.engine)}
                     </div>
                   </div>
-                  <div className="flex items-center gap-2">
-                    {linkedGame && (
-                      <Link
-                        href={`/admin/puzzler/games/${encodeURIComponent(linkedGame.slug)}`}
-                        className="text-xs text-cyan-100/80 underline hover:text-white"
-                      >
-                        Game
-                      </Link>
-                    )}
+                  {linkedGame && (
                     <Link
-                      href={`/admin/puzzler/builds/${encodeURIComponent(build.id)}`}
-                      className="influence-button-secondary rounded-md px-3.5 py-2 text-xs font-medium"
+                      href={`/admin/puzzler/games/${encodeURIComponent(linkedGame.slug)}`}
+                      className="relative z-10 text-xs text-cyan-100/80 underline hover:text-white"
                     >
-                      {active ? "Watch live" : "Open"} <span aria-hidden="true">↗</span>
+                      Game
                     </Link>
-                  </div>
+                  )}
+                  <span
+                    aria-hidden="true"
+                    className="text-lg text-white/30 transition group-hover:translate-x-0.5 group-hover:text-white/75"
+                  >
+                    ›
+                  </span>
                 </div>
               </article>
             );

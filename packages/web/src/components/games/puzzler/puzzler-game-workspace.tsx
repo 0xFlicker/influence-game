@@ -97,6 +97,8 @@ export function PuzzlerGameWorkspace({
   const library = useQuery({
     queryKey: ["admin", session.scope, "puzzler-library"],
     queryFn: ({ signal }) => getPuzzlerLibrary(signal),
+    staleTime: 30_000,
+    placeholderData: prev => prev,
     retry: false,
   });
 
@@ -117,6 +119,8 @@ export function PuzzlerGameWorkspace({
     queryKey: ["admin", session.scope, "puzzler-version-brief", versionDigest],
     enabled: Boolean(versionDigest) && activeSection === "overview",
     queryFn: ({ signal }) => apiFetch<PuzzlerVersionBrief>(versionBriefPath(versionDigest!), { signal }),
+    staleTime: 60_000,
+    placeholderData: prev => prev,
     retry: false,
   });
 
@@ -124,6 +128,8 @@ export function PuzzlerGameWorkspace({
     queryKey: ["admin", session.scope, "puzzler-packages", versionDigest, "recordings"],
     enabled: Boolean(versionDigest),
     queryFn: ({ signal }) => getPuzzlerRecordings(versionDigest!, signal),
+    staleTime: 15_000,
+    placeholderData: prev => prev,
     refetchInterval: query => query.state.data?.matches.some(m => m.status === "running") ? 5000 : false,
   });
 
@@ -131,13 +137,15 @@ export function PuzzlerGameWorkspace({
     queryKey: ["admin", session.scope, "puzzler-packages", "jobs", trackedJobId],
     enabled: Boolean(trackedJobId) || activeSection === "overview",
     queryFn: ({ signal }) => getPuzzlerPackageJobs(signal, trackedJobId),
+    staleTime: 10_000,
     refetchInterval: query => query.state.data?.jobs.some(j => ["queued", "running"].includes(j.stage)) ? 2000 : false,
   });
 
   const buildsQuery = useQuery({
     queryKey: ["admin", session.scope, "puzzler-builds"],
-    enabled: activeSection === "builds" || activeSection === "overview",
     queryFn: ({ signal }) => apiFetch<PuzzlerBuildList>(buildsPath, { signal, cache: "no-store" }),
+    staleTime: 15_000,
+    placeholderData: prev => prev,
     retry: false,
     refetchInterval: query => query.state.data?.builds.some(isActiveBuild) ? 4000 : false,
   });
@@ -146,6 +154,8 @@ export function PuzzlerGameWorkspace({
     queryKey: ["admin", session.scope, "puzzler-cast-options"],
     enabled: activeSection === "play" && playable,
     queryFn: ({ signal }) => listAgents(signal),
+    staleTime: 30_000,
+    placeholderData: prev => prev,
     retry: false,
   });
 
@@ -153,6 +163,8 @@ export function PuzzlerGameWorkspace({
     queryKey: ["admin", session.scope, "puzzler-models"],
     enabled: activeSection === "play" && playable,
     queryFn: ({ signal }) => getPuzzlerModels(signal),
+    staleTime: 30_000,
+    placeholderData: prev => prev,
     retry: false,
   });
 
@@ -239,6 +251,7 @@ export function PuzzlerGameWorkspace({
   const houseDefault = defaultManifest.find(entry => availableModels.some(m => m.catalogId === entry.catalogId))?.catalogId;
 
   const matches = recordingsQuery.data?.matches ?? [];
+  const matchCount = recordingsQuery.data ? matches.length : (selectedVersion?.matchStats?.total ?? 0);
   const releasableMatch = matches.find(m => m.status === "completed" && m.canRelease);
 
   function selectVersion(nextDigest: string) {
@@ -293,7 +306,7 @@ export function PuzzlerGameWorkspace({
               </div>
               <h1 className="truncate text-3xl font-semibold tracking-tight text-white">{selectedVersion.title}</h1>
               <p className="text-sm text-white/65">
-                {selectedVersion.playerCount} players · {outcomeLabel(selectedVersion.checkedOutcome)} · {matches.length} recorded {matches.length === 1 ? "match" : "matches"}
+                {selectedVersion.playerCount} players · {outcomeLabel(selectedVersion.checkedOutcome)} · {matchCount} recorded {matchCount === 1 ? "match" : "matches"}
               </p>
             </div>
 
@@ -314,7 +327,7 @@ export function PuzzlerGameWorkspace({
           <nav aria-label="Game workspace sections" className="flex flex-wrap items-center gap-1 border-b border-white/10 pb-2">
             {sections.map(sec => {
               const count = sec === "matches"
-                ? matches.length
+                ? matchCount
                 : sec === "builds"
                   ? gameBuilds.length
                   : undefined;
@@ -638,10 +651,12 @@ export function PuzzlerGameWorkspace({
               )}
               <div className="divide-y divide-white/10 border-y border-white/10">
                 {gameBuilds.map(build => {
-                  const active = isActiveBuild(build);
                   const tone = stageBadgeTone(build.stage);
                   return (
-                    <article key={build.id} className="flex flex-wrap items-center justify-between gap-4 py-4">
+                    <article
+                      key={build.id}
+                      className="group relative flex flex-wrap items-center justify-between gap-4 py-4 transition hover:bg-white/[0.03] focus-within:bg-white/[0.03] sm:px-3"
+                    >
                       <div className="min-w-0 flex-1 space-y-1">
                         <div className="flex flex-wrap items-center gap-2 text-xs">
                           <span className={`rounded-full border px-2 py-0.5 font-medium ${
@@ -663,7 +678,10 @@ export function PuzzlerGameWorkspace({
                           <span className="text-white/50">{new Date(build.createdAt).toLocaleString()}</span>
                         </div>
                         <h3 className="truncate text-base font-medium text-white">
-                          <Link href={`/admin/puzzler/builds/${encodeURIComponent(build.id)}`} className="hover:text-cyan-100">
+                          <Link
+                            href={`/admin/puzzler/builds/${encodeURIComponent(build.id)}`}
+                            className="after:absolute after:inset-0 group-hover:text-cyan-100 focus:outline-none"
+                          >
                             {buildDisplayName(build)}
                           </Link>
                         </h3>
@@ -671,12 +689,12 @@ export function PuzzlerGameWorkspace({
                       </div>
                       <div className="flex shrink-0 items-center gap-4 tabular-nums">
                         <span className="font-mono text-xs text-white/80">{costFmt.format(build.estimatedCostUsd)}</span>
-                        <Link
-                          href={`/admin/puzzler/builds/${encodeURIComponent(build.id)}`}
-                          className="influence-button-secondary rounded-md px-3.5 py-2 text-xs font-medium"
+                        <span
+                          aria-hidden="true"
+                          className="text-lg text-white/30 transition group-hover:translate-x-0.5 group-hover:text-white/75"
                         >
-                          {active ? "Watch live" : "Open session"} ↗
-                        </Link>
+                          ›
+                        </span>
                       </div>
                     </article>
                   );

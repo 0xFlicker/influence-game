@@ -28,7 +28,7 @@ const originalFetch = globalThis.fetch;
 const originalCreateObjectURL = URL.createObjectURL;
 const originalRevokeObjectURL = URL.revokeObjectURL;
 const globals = [
-  "window", "document", "navigator", "localStorage", "Element", "HTMLElement", "HTMLInputElement", "HTMLTextAreaElement", "Node", "Event", "CustomEvent", "KeyboardEvent",
+  "window", "document", "navigator", "localStorage", "Element", "HTMLElement", "Node",
   "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "ResizeObserver",
 ] as const;
 const saved = new Map(globals.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
@@ -379,21 +379,38 @@ describe("Codex build session harness", () => {
 
     // Composer keyboard ergonomics: Shift+Enter does NOT send; Ctrl+Enter queues; Enter steers immediately
     const textarea = view.getByRole("textbox", { name: "Steer Codex session" }) as HTMLTextAreaElement;
-    await waitFor(() => expect(textarea.disabled).toBe(false));
-    fireEvent.input(textarea, { target: { value: "Line one" } });
+    await waitFor(() => {
+      expect(textarea.disabled).toBe(false);
+      expect(view.getByRole("button", { name: "Steer" })).toBeDefined();
+    });
+    await act(async () => {
+      fireEvent.focus(textarea);
+      fireEvent.input(textarea, { target: { value: "Line one" } });
+    });
     await waitFor(() => expect((view.getByRole("button", { name: "Queue" }) as HTMLButtonElement).disabled).toBe(false));
     fireEvent.keyDown(textarea, { key: "Enter", shiftKey: true });
     expect(controlsSent).toHaveLength(1);
 
-    fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true });
-    await waitFor(() => expect(controlsSent[1]).toMatchObject({ action: "queue_steer", steeringNote: "Line one" }));
-    await waitFor(() => expect(textarea.value).toBe(""));
-    await waitFor(() => expect(textarea.disabled).toBe(false));
+    await act(async () => {
+      fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true });
+    });
+    await waitFor(() => expect(controlsSent.length).toBeGreaterThanOrEqual(2));
+    expect(controlsSent[1]).toMatchObject({ action: "queue_steer", steeringNote: "Line one" });
+    await waitFor(() => {
+      expect(textarea.value).toBe("");
+      expect(textarea.disabled).toBe(false);
+      expect(view.getByRole("button", { name: "Steer" })).toBeDefined();
+    });
 
-    fireEvent.input(textarea, { target: { value: "Pivot right now" } });
+    await act(async () => {
+      fireEvent.input(textarea, { target: { value: "Pivot right now" } });
+    });
     await waitFor(() => expect((view.getByRole("button", { name: "Steer" }) as HTMLButtonElement).disabled).toBe(false));
-    fireEvent.keyDown(textarea, { key: "Enter" });
-    await waitFor(() => expect(controlsSent[2]).toMatchObject({ action: "steer", steeringNote: "Pivot right now" }));
+    await act(async () => {
+      fireEvent.keyDown(textarea, { key: "Enter" });
+    });
+    await waitFor(() => expect(controlsSent.length).toBeGreaterThanOrEqual(3));
+    expect(controlsSent[2]).toMatchObject({ action: "steer", steeringNote: "Pivot right now" });
   });
 
   test("SessionImageLightbox navigates multiple images with ArrowRight/ArrowLeft and closes on Escape", async () => {
