@@ -1299,7 +1299,7 @@ test.describe("local public player identity", () => {
     }
   });
 
-  test("lets a pre-cutoff user defer once per browser session and keeps recovery visible", async ({
+  test("lets a pre-cutoff user open and defer profile onboarding from the CTA rail while keeping recovery visible", async ({
     browser,
   }) => {
     const firstContext = await authenticatedContext(browser, fixture.deferrableJwt);
@@ -1312,8 +1312,22 @@ test.describe("local public player identity", () => {
       const dialog = firstPage.getByRole("dialog", {
         name: "Choose how players know you",
       });
+      await expect(dialog).toHaveCount(0);
+
+      const inlineCta = firstPage.getByTestId("house-cta-inline");
+      await expect(inlineCta).toHaveAttribute("data-cta-kind", "create_first_agent");
+      await inlineCta.getByRole("button", { name: "Not now" }).click();
+
+      await expect(inlineCta).toHaveAttribute("data-cta-kind", "complete_public_profile");
+      await inlineCta.getByRole("button", { name: "Set public profile" }).click();
+      await expect(dialog).toBeVisible();
       await dialog.getByRole("button", { name: "Not now" }).click();
       await expect(dialog).toBeHidden();
+
+      await inlineCta.getByRole("button", { name: "Not now" }).click();
+      await expect(inlineCta).toHaveCount(0);
+      await expect(firstPage.getByRole("button", { name: "Complete profile →" })).toBeVisible();
+
       await firstPage.getByRole("button", { name: /Settings/ }).click();
       await expect(firstPage.getByRole("button", {
         name: "Complete your public profile",
@@ -1331,7 +1345,11 @@ test.describe("local public player identity", () => {
       });
       await expect(freshPage.getByRole("dialog", {
         name: "Choose how players know you",
-      })).toBeVisible();
+      })).toHaveCount(0);
+      const freshCta = freshPage.getByTestId("house-cta-inline");
+      await expect(freshCta).toHaveAttribute("data-cta-kind", "create_first_agent");
+      await freshCta.getByRole("button", { name: "Not now" }).click();
+      await expect(freshCta).toHaveAttribute("data-cta-kind", "complete_public_profile");
     } finally {
       await freshContext.close();
     }
@@ -1521,13 +1539,30 @@ test.describe("local public player identity", () => {
       });
       await page.route("**/api/agent-learning/eligible-inputs", route => route.fulfill({ json: {
         credit: { mode: "unlimited", balance: 1, nextAvailableAt: null, latestEligibleCompletion: null },
-        profiles: [{ agentProfileId: "agent-1", name: "Vesper E2E", gameKind: "influence", games: [] }],
+        profiles: [{
+          agentProfileId: "agent-1",
+          name: "Vesper E2E",
+          gameKind: "influence",
+          games: [],
+          prompt: {
+            threshold: 1,
+            prominent: false,
+            suppressedByDismissal: false,
+            shouldSurfaceBanner: true,
+            hasCompletedReviewOnRevision: false,
+            freshGamesUntilNextNudge: 0,
+          },
+        }],
         recommendedAgentProfileId: "agent-1", prompt: { threshold: 1, prominent: false, suppressedByDismissal: false }, openReview: null,
       } }));
       await page.goto(`${servers.webUrl}/dashboard`, { waitUntil: "networkidle", timeout: 60_000 });
       await expect(page.getByRole("heading", { name: "Your agents" })).toBeVisible();
       await expect(page.getByRole("heading", { name: "Your game history" })).toBeVisible();
-      await expect(page.getByTestId("owner-learning-activation")).toContainText("Vesper E2E");
+      const inlineCta = page.getByTestId("house-cta-inline");
+      await expect(inlineCta).toHaveAttribute("data-cta-kind", "enter_season");
+      await inlineCta.getByRole("button", { name: "Not now" }).click();
+      await expect(inlineCta).toHaveAttribute("data-cta-kind", "coaching_review");
+      await expect(inlineCta).toContainText("Vesper E2E");
       await expect(page.getByRole("heading", { name: "Recent Result" })).toHaveCount(0);
       await expect(page.getByRole("heading", { name: "Daily Free" })).toHaveCount(0);
       await page.screenshot({ path: testInfo.outputPath("house-dashboard-desktop.png"), fullPage: true });
