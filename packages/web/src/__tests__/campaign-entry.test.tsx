@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, mock, test } from "bun:test";
 import {
   act,
   cleanup,
@@ -7,13 +7,28 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { Window } from "happy-dom";
-import { CampaignIdeaHandoff } from "../components/campaigns/campaign-idea-handoff";
+import {
+  CampaignIdeaHandoff,
+  type ResolvedCampaignIdea,
+} from "../components/campaigns/campaign-idea-handoff";
 import {
   campaignIdeaKey,
+  readCampaignIdea,
   SEASON_ONE_SLUG,
   seasonOneCreationHref,
+  writeCampaignIdea,
 } from "../components/campaigns/season-one-entry";
+import { InfluenceAuthContext, type InfluenceAuthState } from "../hooks/use-auth";
+import { RuntimeConfigProvider } from "../lib/runtime-config";
 import type { SeasonIdentity } from "../lib/api";
+
+const pushedRoutes: string[] = [];
+mock.module("next/navigation", () => ({
+  useRouter: () => ({
+    push: (href: string) => pushedRoutes.push(href),
+    replace: (href: string) => pushedRoutes.push(href),
+  }),
+}));
 
 const season: SeasonIdentity = {
   id: "s1",
@@ -56,17 +71,22 @@ const keys = [
   "document",
   "navigator",
   "HTMLElement",
+  "HTMLTextAreaElement",
   "Element",
   "Node",
   "Event",
+  "InputEvent",
+  "KeyboardEvent",
   "sessionStorage",
 ] as const;
 const saved = new Map(
   keys.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]),
 );
+const originalFetch = globalThis.fetch;
 let dom: Window;
 beforeEach(() => {
-  dom = new Window({ url: "http://localhost" });
+  pushedRoutes.length = 0;
+  dom = new Window({ url: "http://localhost/season-1/create" });
   for (const key of keys)
     Object.defineProperty(globalThis, key, {
       configurable: true,
@@ -78,6 +98,7 @@ afterEach(async () => {
     cleanup();
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
+  globalThis.fetch = originalFetch;
   dom.close();
   for (const key of keys) {
     const descriptor = saved.get(key);
@@ -85,10 +106,19 @@ afterEach(async () => {
     else Reflect.deleteProperty(globalThis, key);
   }
 });
-test("idea waits for draft recovery, transfers only text, and consumes its temporary copy", async () => {
-  sessionStorage.setItem(campaignIdeaKey("new"), "A magician with a secret");
-  const applied: string[] = [];
-  const apply = (text: string) => applied.push(text);
+test("idea handoff waits for draft recovery, carries structured autoStart + turnstileToken, and keeps storage until auto-send consumes it", async () => {
+  writeCampaignIdea("new", {
+    text: "A magician with a secret",
+    autoStart: true,
+    turnstileToken: "hap1.proof",
+  });
+  expect(readCampaignIdea("new")).toEqual({
+    text: "A magician with a secret",
+    autoStart: true,
+    turnstileToken: "hap1.proof",
+  });
+  const applied: ResolvedCampaignIdea[] = [];
+  const apply = (idea: ResolvedCampaignIdea) => applied.push(idea);
   const view = render(
     <CampaignIdeaHandoff
       requestId="new"
@@ -106,8 +136,18 @@ test("idea waits for draft recovery, transfers only text, and consumes its tempo
       onApply={apply}
     />,
   );
-  await waitFor(() => expect(applied).toEqual(["A magician with a secret"]));
-  expect(sessionStorage.getItem(campaignIdeaKey("new"))).toBeNull();
+  await waitFor(() =>
+    expect(applied).toEqual([
+      {
+        id: "new",
+        text: "A magician with a secret",
+        autoStart: true,
+        turnstileToken: "hap1.proof",
+      },
+    ]),
+  );
+  // autoStart payloads remain in storage until the chat dispatch consumes them.
+  expect(sessionStorage.getItem(campaignIdeaKey("new"))).not.toBeNull();
   view.rerender(
     <CampaignIdeaHandoff
       requestId="new"
@@ -118,22 +158,53 @@ test("idea waits for draft recovery, transfers only text, and consumes its tempo
   );
   expect(applied).toHaveLength(1);
 });
-test("an existing conversation is not replaced without choosing the new idea", async () => {
+test("an existing conversation offers both Start fresh and Use in composer without overwriting automatically", async () => {
   sessionStorage.setItem(campaignIdeaKey("new"), "A loyal underdog");
-  const applied: string[] = [];
+  const applied: ResolvedCampaignIdea[] = [];
+  const fresh: ResolvedCampaignIdea[] = [];
   const view = render(
     <CampaignIdeaHandoff
       requestId="new"
       ready
       hasConversation
-      onApply={(text) => applied.push(text)}
+      onApply={(idea) => applied.push(idea)}
+      onStartFresh={(idea) => {
+        fresh.push(idea);
+        return true;
+      }}
+    />,
+  );
+  expect(applied).toEqual([]);
+  expect(fresh).toEqual([]);
+  fireEvent.click(
+    await view.findByRole("button", { name: "Start fresh with this idea" }),
+  );
+  await waitFor(() =>
+    expect(fresh).toEqual([
+      { id: "new", text: "A loyal underdog", autoStart: true },
+    ]),
+  );
+  expect(applied).toEqual([]);
+});
+test("existing conversation can also transfer the idea into the composer without auto-starting", async () => {
+  sessionStorage.setItem(campaignIdeaKey("new"), "A loyal underdog");
+  const applied: ResolvedCampaignIdea[] = [];
+  const view = render(
+    <CampaignIdeaHandoff
+      requestId="new"
+      ready
+      hasConversation
+      onApply={(idea) => applied.push(idea)}
     />,
   );
   expect(applied).toEqual([]);
   fireEvent.click(
     await view.findByRole("button", { name: "Use this idea in the composer" }),
   );
-  expect(applied).toEqual(["A loyal underdog"]);
+  expect(applied).toEqual([
+    { id: "new", text: "A loyal underdog", autoStart: false },
+  ]);
+  expect(sessionStorage.getItem(campaignIdeaKey("new"))).toBeNull();
 });
 test("blocked session storage reports an actionable failure", async () => {
   Object.defineProperty(globalThis, "sessionStorage", {
@@ -188,10 +259,10 @@ test("AI selector shows inline client setup and starter prompts remain copyable 
 });
 
 test("a later campaign idea can be offered when the creator route is reused", async () => {
-  sessionStorage.setItem(campaignIdeaKey("first"), "First idea");
-  sessionStorage.setItem(campaignIdeaKey("second"), "Second idea");
-  const applied: string[] = [];
-  const onApply = (text: string) => applied.push(text);
+  writeCampaignIdea("first", { text: "First idea", autoStart: false });
+  writeCampaignIdea("second", { text: "Second idea", autoStart: true });
+  const applied: ResolvedCampaignIdea[] = [];
+  const onApply = (idea: ResolvedCampaignIdea) => applied.push(idea);
   const view = render(
     <CampaignIdeaHandoff
       requestId="first"
@@ -200,7 +271,7 @@ test("a later campaign idea can be offered when the creator route is reused", as
       onApply={onApply}
     />,
   );
-  expect(applied).toEqual(["First idea"]);
+  expect(applied.map((item) => item.text)).toEqual(["First idea"]);
   view.rerender(
     <CampaignIdeaHandoff
       requestId="second"
@@ -214,5 +285,197 @@ test("a later campaign idea can be offered when the creator route is reused", as
   fireEvent.click(
     view.getByRole("button", { name: "Use this idea in the composer" }),
   );
-  expect(applied).toEqual(["First idea", "Second idea"]);
+  expect(applied.map((item) => item.text)).toEqual(["First idea", "Second idea"]);
+});
+
+test("CreationCta submits on Enter, completes Turnstile warm check for anonymous visitors, and passes idea + proof in sessionStorage", async () => {
+  let turnstileCallback: ((token: string) => void) | null = null;
+  let capturedAction = "";
+  let capturedAppearance = "";
+  (dom as unknown as { turnstile?: unknown }).turnstile = {
+    render(_el: HTMLElement, opts: { action: string; appearance?: string; callback: (token: string) => void }) {
+      capturedAction = opts.action;
+      capturedAppearance = opts.appearance ?? "";
+      turnstileCallback = opts.callback;
+      return "widget-1";
+    },
+    remove() {},
+  };
+  const calls: string[] = [];
+  globalThis.fetch = Object.assign(
+    async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      calls.push(`${init?.method ?? "GET"} ${url}`);
+      if (url.endsWith("/api/agent-profiles/anonymous/warm")) {
+        return Response.json({
+          verified: true,
+          anonymousProof: "hap1.verified-proof",
+          db: "waking",
+        });
+      }
+      if (url.endsWith("/api/seasons")) {
+        return Response.json({ seasons: [season] });
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+  const { CreationCta } = await import("../components/campaigns/creation-cta");
+  const auth = {
+    ready: true,
+    authenticated: false,
+    account: null,
+  } as InfluenceAuthState;
+  const runtimeConfig = {
+    TURNSTILE_SITE_KEY: "site-key-1",
+    PRIVY_APP_ID: "",
+    CLERK_PUBLISHABLE_KEY: "",
+    MANAGED_AUTH_MODE: "full" as const,
+    API_URL: "",
+    WS_URL: "",
+    MCP_OAUTH_RESOURCE_URI: "",
+    ADMIN_ADDRESS: "",
+    EPHEMERAL: false,
+    EPHEMERAL_PR: "",
+  };
+  const view = render(
+    <RuntimeConfigProvider initialConfig={runtimeConfig}>
+      <InfluenceAuthContext.Provider value={auth}>
+        <CreationCta composer />
+      </InfluenceAuthContext.Provider>
+    </RuntimeConfigProvider>,
+  );
+
+  await waitFor(() => expect(capturedAction).toBe("house_anonymous_create"));
+  expect(capturedAppearance).toBe("interaction-only");
+  const textarea = view.getByLabelText("Who do you have in mind?");
+  fireEvent.input(textarea, {
+    target: { value: "A clever clockmaker who bargains in borrowed time" },
+  });
+  // Shift+Enter should not submit
+  fireEvent.keyDown(textarea, { key: "Enter", shiftKey: true });
+  expect(pushedRoutes).toEqual([]);
+  // Enter submits and waits for Turnstile proof
+  fireEvent.keyDown(textarea, { key: "Enter" });
+  expect(await view.findByText(/Complete the quick human check/i)).toBeTruthy();
+  expect(pushedRoutes).toEqual([]);
+
+  // Completing Turnstile warms the proof and automatically navigates
+  await act(async () => {
+    turnstileCallback?.("raw-turnstile-token");
+  });
+  await waitFor(() => expect(pushedRoutes).toHaveLength(1));
+  const dest = new URL(pushedRoutes[0]!, "https://thehouse.game");
+  expect(dest.pathname).toBe("/agents/create");
+  expect(dest.searchParams.get("season")).toBe(SEASON_ONE_SLUG);
+  const ideaId = dest.searchParams.get("idea")!;
+  expect(ideaId).toBeTruthy();
+  expect(dest.toString()).not.toContain("clockmaker");
+  expect(dest.toString()).not.toContain("hap1");
+  expect(readCampaignIdea(ideaId)).toEqual({
+    text: "A clever clockmaker who bargains in borrowed time",
+    autoStart: true,
+    turnstileToken: "hap1.verified-proof",
+  });
+  expect(calls).toContain("POST /api/agent-profiles/anonymous/warm");
+});
+
+test("CreationCta skips Turnstile for already signed-in visitors and submits immediately on Enter", async () => {
+  let renderedTurnstile = false;
+  (dom as unknown as { turnstile?: unknown }).turnstile = {
+    render() {
+      renderedTurnstile = true;
+      return "widget-unused";
+    },
+    remove() {},
+  };
+  globalThis.fetch = Object.assign(
+    async (input: string | URL | Request) => {
+      if (String(input).endsWith("/api/seasons")) {
+        return Response.json({ seasons: [season] });
+      }
+      throw new Error(`Unexpected fetch ${String(input)}`);
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+  const { CreationCta } = await import("../components/campaigns/creation-cta");
+  const auth = {
+    ready: true,
+    authenticated: true,
+    account: { id: "user-1" },
+  } as InfluenceAuthState;
+  const runtimeConfig = {
+    TURNSTILE_SITE_KEY: "site-key-1",
+    PRIVY_APP_ID: "",
+    CLERK_PUBLISHABLE_KEY: "",
+    MANAGED_AUTH_MODE: "full" as const,
+    API_URL: "",
+    WS_URL: "",
+    MCP_OAUTH_RESOURCE_URI: "",
+    ADMIN_ADDRESS: "",
+    EPHEMERAL: false,
+    EPHEMERAL_PR: "",
+  };
+  const view = render(
+    <RuntimeConfigProvider initialConfig={runtimeConfig}>
+      <InfluenceAuthContext.Provider value={auth}>
+        <CreationCta composer />
+      </InfluenceAuthContext.Provider>
+    </RuntimeConfigProvider>,
+  );
+  const textarea = view.getByLabelText("Who do you have in mind?");
+  fireEvent.input(textarea, { target: { value: "A quiet archivist" } });
+  fireEvent.keyDown(textarea, { key: "Enter" });
+  await waitFor(() => expect(pushedRoutes).toHaveLength(1));
+  expect(renderedTurnstile).toBe(false);
+  const dest = new URL(pushedRoutes[0]!, "https://thehouse.game");
+  const ideaId = dest.searchParams.get("idea")!;
+  expect(readCampaignIdea(ideaId)).toEqual({
+    text: "A quiet archivist",
+    autoStart: true,
+  });
+});
+
+test("loadTurnstileApi removes a failed script element so retries append a fresh script and resolve", async () => {
+  type HappyNode = Parameters<typeof dom.document.head.appendChild>[0];
+  type HappyElement = ReturnType<typeof dom.document.createElement>;
+  const appended: HappyElement[] = [];
+  const origAppend = dom.document.head.appendChild.bind(dom.document.head);
+  dom.document.head.appendChild = ((node: HappyNode) => {
+    const el = node as HappyElement;
+    if (el.tagName === "SCRIPT") {
+      appended.push(el);
+      Object.defineProperty(el, "remove", {
+        configurable: true,
+        value: () => {
+          const idx = appended.indexOf(el);
+          if (idx >= 0) appended.splice(idx, 1);
+        },
+      });
+      return node;
+    }
+    return origAppend(node);
+  }) as typeof dom.document.head.appendChild;
+  const origQuery = dom.document.querySelector.bind(dom.document);
+  dom.document.querySelector = ((selector: string) =>
+    selector.includes("turnstile")
+      ? (appended.find((el) => el.tagName === "SCRIPT") ?? null)
+      : origQuery(selector)) as typeof dom.document.querySelector;
+
+  const { loadTurnstileApi } = await import("../lib/turnstile-loader");
+  const firstAttempt = loadTurnstileApi();
+  expect(appended).toHaveLength(1);
+  const firstScript = appended[0]!;
+  firstScript.dispatchEvent(new dom.Event("error"));
+  await expect(firstAttempt).rejects.toThrow("Failed to load Cloudflare Turnstile.");
+  expect(appended).toHaveLength(0);
+
+  const secondAttempt = loadTurnstileApi();
+  expect(appended).toHaveLength(1);
+  const secondScript = appended[0]!;
+  expect(secondScript).not.toBe(firstScript);
+  const api = { render: () => "w", remove: () => {} };
+  (dom as unknown as { turnstile?: typeof api }).turnstile = api;
+  secondScript.dispatchEvent(new dom.Event("load"));
+  expect(await secondAttempt).toBe(api);
 });

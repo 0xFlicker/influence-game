@@ -1,6 +1,10 @@
 "use client";
 
-import { CampaignIdeaHandoff } from "@/components/campaigns/campaign-idea-handoff";
+import {
+  CampaignIdeaHandoff,
+  type ResolvedCampaignIdea,
+} from "@/components/campaigns/campaign-idea-handoff";
+import { clearCampaignIdea } from "@/components/campaigns/season-one-entry";
 import {
   AgentGenerations,
   useAgentGenerations,
@@ -304,6 +308,11 @@ export function AgentForm({
   const [activityOpen, setActivityOpen] = useState(false);
   const [conversation, setConversation] = useState<CharacterConversation>();
   const [conversationKey, setConversationKey] = useState(0);
+  const [pendingAutoSend, setPendingAutoSend] = useState<{
+    id: string;
+    text: string;
+    turnstileToken?: string;
+  } | null>(null);
   const [advancedSection, setAdvancedSection] = useState<
     "character" | "strategy" | "appearance"
   >("character");
@@ -320,6 +329,7 @@ export function AgentForm({
   } = useAuth();
   const anonymous = publicPreview && !authenticated;
   const [anonymousUsed, setAnonymousUsed] = useState(false);
+  const [anonymousUsageReady, setAnonymousUsageReady] = useState(!anonymous);
   const [draftOwner, setDraftOwner] = useState<string | null>(
     account?.id ?? null,
   );
@@ -334,15 +344,24 @@ export function AgentForm({
       setDraftOwner(account?.id ?? (publicPreview ? "anonymous" : null));
   }, [account?.id, authReady, draftOwner, publicPreview]);
   useEffect(() => {
-    if (!anonymous || !authReady) return;
+    if (!anonymous) {
+      setAnonymousUsageReady(true);
+      return;
+    }
+    if (!authReady) return;
     let active = true;
+    setAnonymousUsageReady(false);
     getAnonymousCharacterUsage()
       .then((result) => {
-        if (active) setAnonymousUsed(result.used);
+        if (active) {
+          setAnonymousUsed(result.used);
+          setAnonymousUsageReady(true);
+        }
       })
       .catch((error: unknown) => {
         console.error("[creator] Could not read preview allowance", error);
         // Admission is always checked by the POST, even if this status read fails.
+        if (active) setAnonymousUsageReady(true);
       });
     return () => {
       active = false;
@@ -997,8 +1016,8 @@ export function AgentForm({
       }
   }
 
-  async function clearStoredDraft() {
-    if (discardInFlight.current) return;
+  async function clearStoredDraft(): Promise<boolean> {
+    if (discardInFlight.current) return false;
     discardInFlight.current = true;
     setDiscarding(true);
     generationEpoch.current++;
@@ -1010,13 +1029,13 @@ export function AgentForm({
       setDraftStorageError(cause, "discard_failed");
       discardInFlight.current = false;
       setDiscarding(false);
-      return;
+      return false;
     }
     if (!retireDraft()) {
       setDraftStorageError("discard_failed");
       discardInFlight.current = false;
       setDiscarding(false);
-      return;
+      return false;
     }
     discardInFlight.current = false;
     setDiscarding(false);
@@ -1029,6 +1048,65 @@ export function AgentForm({
       profileRequestChecked.current = false;
       setProfileRequestBlocked(false);
     }
+    return true;
+  }
+
+  const handleAutoSendConsumed = useCallback((id: string) => {
+    try {
+      clearCampaignIdea(id);
+    } catch {
+      // Ignore storage cleanup errors once dispatch has started.
+    }
+    setPendingAutoSend((current) => (current?.id === id ? null : current));
+    if (typeof window !== "undefined") {
+      try {
+        const url = new URL(window.location.href);
+        if (url.searchParams.has("idea")) {
+          url.searchParams.delete("idea");
+          window.history.replaceState(
+            window.history.state,
+            "",
+            `${url.pathname}${url.search}${url.hash}`,
+          );
+        }
+      } catch {
+        // Ignore history restrictions in non-standard browser contexts.
+      }
+    }
+  }, []);
+
+  async function handleStartFreshWithIdea(idea: ResolvedCampaignIdea) {
+    const cleared = await clearStoredDraft();
+    if (!cleared) return false;
+    setVoiceId(initialSnapshot.voiceId ?? null);
+    setVisualDesign(initialSnapshot.visualDesign);
+    setHeadPosition(initialSnapshot.headPosition);
+    setHeadSuggestion(initialSnapshot.headSuggestion);
+    setPortraitCrop(initialSnapshot.portraitCrop);
+    setName(initialSnapshot.name);
+    setBackstory(initialSnapshot.backstory);
+    setPersonality(initialSnapshot.personality);
+    setModelPreference(initialSnapshot.modelPreference ?? "default");
+    setStrategyStyle(initialSnapshot.strategyStyle);
+    setWerewolfStrategyStyle(initialSnapshot.werewolfStrategyStyle);
+    setPerformanceInstructions(initialSnapshot.performanceInstructions);
+    setFullBodyReferenceUrl(initialSnapshot.fullBodyReferenceUrl);
+    setPersonaKey(initialSnapshot.personaKey);
+    setGender(initialSnapshot.gender);
+    setExplicitAvatarUrl(initialSnapshot.explicitAvatarUrl);
+    setCandidateImage(null);
+    setCreationTraitIds([]);
+    setEditHistory([]);
+    setAllowAIChoose(!initial?.personaKey);
+    setCreationRequestId(createRequestId());
+    setConversation(undefined);
+    setConversationKey((value) => value + 1);
+    setPendingAutoSend({
+      id: idea.id,
+      text: idea.text,
+      turnstileToken: idea.turnstileToken,
+    });
+    return true;
   }
 
   const visualOffer =
@@ -1236,11 +1314,18 @@ export function AgentForm({
     setAllowAIChoose(false);
   }
 
-  async function handleAnonymousMessage(message: string) {
+  async function handleAnonymousMessage(
+    message: string,
+    turnstileToken?: string,
+  ) {
     setGeneratingFields([...CHARACTER_FIELDS]);
     setProfileGenerating(true);
     try {
-      const turn = await generateAnonymousCharacter(message, creationTraitIds);
+      const turn = await generateAnonymousCharacter(
+        message,
+        creationTraitIds,
+        turnstileToken,
+      );
       setAnonymousUsed(true);
       if (turn.profile) applyGeneratedCharacter(turn.profile);
       return { reply: turn.reply, hasCharacter: Boolean(turn.profile) };
@@ -2853,24 +2938,47 @@ export function AgentForm({
             >
               <CampaignIdeaHandoff
                 requestId={ideaRequest}
-                ready={draftReady && remoteReady && !pendingRestore && !unreadableDraft}
-                hasConversation={Boolean(conversation?.input || conversation?.messages.length)}
-                onApply={(text) => {
+                ready={
+                  authReady &&
+                  anonymousUsageReady &&
+                  draftReady &&
+                  remoteReady &&
+                  !pendingRestore &&
+                  !unreadableDraft
+                }
+                hasConversation={Boolean(
+                  conversation?.input ||
+                    conversation?.messages.length ||
+                    personality.trim() ||
+                    fullBodyReferenceUrl,
+                )}
+                onApply={(resolved) => {
+                  if (resolved.autoStart) {
+                    setPendingAutoSend({
+                      id: resolved.id,
+                      text: resolved.text,
+                      turnstileToken: resolved.turnstileToken,
+                    });
+                    return;
+                  }
                   setConversation((current) => ({
                     stage: "character",
                     messages: current?.messages ?? [],
                     sections: [],
                     ended: false,
-                    input: text,
+                    input: resolved.text,
                   }));
                   setConversationKey((value) => value + 1);
                 }}
+                onStartFresh={handleStartFreshWithIdea}
               />
               <AgentCreationChat
                 composerNotice={guided && !focusedEntry ? <>{draftSyncNotice}{inlineImage}</> : null}
                 key={conversationKey}
                 conversation={conversation}
                 onConversationChange={setConversation}
+                autoSendRequest={pendingAutoSend}
+                onAutoSendConsumed={handleAutoSendConsumed}
                 scope={guidedScope}
                 onIdentityChange={(section, value) => {
                   if (section === "name") {

@@ -465,7 +465,25 @@ async function unmeasuredApiFetch<T>(
     headers["Authorization"] = `Bearer ${token}`;
   }
   const generationPath = ['/api/agent-profiles/anonymous','/api/agent-profiles/generate','/api/agent-profiles/creation-assistant','/api/agent-profiles/edit-assistant','/api/agent-profiles/avatar/generate-draft'].includes(path);
-  const requestIdentity = generationPath ? `inference:${Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${token}:${path}:${String(options?.body ?? '')}`)))).map(b=>b.toString(16).padStart(2,'0')).join('')}` : null;
+  const requestIdentityBody = (() => {
+    const raw = String(options?.body ?? "");
+    if (path !== "/api/agent-profiles/anonymous" || !raw) return raw;
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        // Derive anonymous idempotency only from character input so response-loss
+        // retries with a refreshed Turnstile proof replay the original request.
+        return JSON.stringify({
+          message: parsed.message,
+          creationTraitIds: parsed.creationTraitIds,
+        });
+      }
+    } catch {
+      // Fall back to raw serialized body when non-JSON.
+    }
+    return raw;
+  })();
+  const requestIdentity = generationPath ? `inference:${Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${token}:${path}:${requestIdentityBody}`)))).map(b=>b.toString(16).padStart(2,'0')).join('')}` : null;
   if(requestIdentity) {
     const id = window.sessionStorage.getItem(requestIdentity) ?? crypto.randomUUID();
     window.sessionStorage.setItem(requestIdentity,id);
@@ -3409,11 +3427,41 @@ export async function getAnonymousCharacterUsage(): Promise<{ used: boolean }> {
     credentials: "include",
   });
 }
-export async function generateAnonymousCharacter(message: string, creationTraitIds: AgentCreationTraitId[]): Promise<AnonymousCreationTurn> {
+export async function warmAnonymousHumanVerification(
+  turnstileToken: string,
+  signal?: AbortSignal,
+): Promise<{ verified: true; anonymousProof: string; db: "warm" | "waking" }> {
+  const url = resolveApiUrl("/api/agent-profiles/anonymous/warm");
+  const response = await fetch(url, {
+    method: "POST",
+    credentials: "include",
+    cache: "no-store",
+    signal,
+    headers: {
+      "Content-Type": "application/json",
+      ...stagingGateHeaders(url),
+    },
+    body: JSON.stringify({ turnstileToken }),
+  });
+  if (!response.ok) {
+    const text = await readApiErrorBody(response, true);
+    throw apiErrorFromResponse(response, text);
+  }
+  return response.json() as Promise<{ verified: true; anonymousProof: string; db: "warm" | "waking" }>;
+}
+export async function generateAnonymousCharacter(
+  message: string,
+  creationTraitIds: AgentCreationTraitId[],
+  turnstileToken?: string,
+): Promise<AnonymousCreationTurn> {
   return apiFetch("/api/agent-profiles/anonymous", {
     method: "POST",
     credentials: "include",
-    body: JSON.stringify({ message, creationTraitIds }),
+    body: JSON.stringify({
+      message,
+      creationTraitIds,
+      ...(turnstileToken ? { turnstileToken } : {}),
+    }),
     signal: AbortSignal.timeout(60_000),
   });
 }

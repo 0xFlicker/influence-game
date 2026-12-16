@@ -6,7 +6,12 @@ import {
   type CharacterEditCommand,
   type CreationStage,
 } from "@influence/engine/agent-creation-assistant";
+import {
+  AnonymousHumanCheck,
+  type AnonymousHumanCheckState,
+} from "@/components/anonymous-human-check";
 import { apiFetch, ApiError, type AgentGender } from "@/lib/api";
+import { useRuntimeConfig } from "@/lib/runtime-config";
 import { AgentIssueNotice, useAgentIssue } from "./agent-issue";
 import { PERSONAS } from "@/lib/personas";
 import {
@@ -75,6 +80,8 @@ export function AgentCreationChat({
   anonymousUsed = false,
   onAnonymousMessage,
   onRequireAccount,
+  autoSendRequest,
+  onAutoSendConsumed,
 }: {
   onIssue?: (cause: unknown) => void;
   preferences?: ReactNode;
@@ -89,8 +96,15 @@ export function AgentCreationChat({
   anonymousUsed?: boolean;
   onAnonymousMessage?: (
     message: string,
+    turnstileToken?: string,
   ) => Promise<{ reply: string; hasCharacter: boolean }>;
   onRequireAccount?: () => void;
+  autoSendRequest?: {
+    id: string;
+    text: string;
+    turnstileToken?: string;
+  } | null;
+  onAutoSendConsumed?: (id: string) => void;
   creationTraitIds?: AgentCreationTraitId[];
   onCreationTraitIdsChange?: (ids: AgentCreationTraitId[]) => void;
   profile: CharacterChatProfile;
@@ -140,6 +154,14 @@ export function AgentCreationChat({
     onIssue?.(cause);
   }
   const [poolBusy, setPoolBusy] = useState(false);
+  const { TURNSTILE_SITE_KEY: siteKey } = useRuntimeConfig();
+  const [inlineHumanProof, setInlineHumanProof] = useState("");
+  const [inlineHumanState, setInlineHumanState] =
+    useState<AnonymousHumanCheckState>("idle");
+  const [humanCheckResetKey, setHumanCheckResetKey] = useState(0);
+  const [pendingDirectSend, setPendingDirectSend] = useState<string | null>(null);
+  const [forceInlineHumanCheck, setForceInlineHumanCheck] = useState(false);
+  const autoSentIds = useRef<Set<string>>(new Set());
   const inFlight = useRef(false);
   const composer = useRef<HTMLTextAreaElement>(null);
   const handledScope = useRef<typeof scope>(undefined);
@@ -150,6 +172,14 @@ export function AgentCreationChat({
   const showIngredients = stage === "character" || stage === "appearance";
   const hasIngredients = showIngredients && creationTraitIds.length > 0;
   const working = pending || busy;
+  const showInlineHumanCheck =
+    anonymous &&
+    !anonymousUsed &&
+    !ended &&
+    !working &&
+    stage === "character" &&
+    Boolean(siteKey) &&
+    (!autoSendRequest?.turnstileToken || forceInlineHumanCheck);
   const hasCharacter = Boolean(profile.personality || hasImage);
   const openingMessage = {
     role: "assistant" as const,
@@ -200,7 +230,10 @@ export function AgentCreationChat({
     composer.current?.focus();
   }
 
-  async function send(text = input) {
+  async function send(
+    text = input,
+    options?: { turnstileToken?: string },
+  ) {
     if (
       inFlight.current ||
       locked ||
@@ -212,6 +245,13 @@ export function AgentCreationChat({
       onRequireAccount?.();
       return;
     }
+    const effectiveTurnstileToken =
+      options?.turnstileToken || inlineHumanProof || undefined;
+    if (anonymous && !anonymousUsed && Boolean(siteKey) && !effectiveTurnstileToken) {
+      setForceInlineHumanCheck(true);
+      setPendingDirectSend(text);
+      return;
+    }
     const ingredientLabels = creationTraitIds
       .map(
         (id) =>
@@ -221,7 +261,7 @@ export function AgentCreationChat({
     const request = hasIngredients
       ? `${text.trim() || (ingredientMode === "appearance" ? "Describe their appearance using these visual ingredients." : "Create a character from these ingredients.")}\nSelected character ingredients: ${ingredientLabels}`
       : text;
-    const originalInput = input;
+    const originalInput = text || input;
     let succeeded = false;
     setSubmitted(
       [text.trim(), hasIngredients ? ingredientLabels : ""]
@@ -229,13 +269,14 @@ export function AgentCreationChat({
         .join(" · "),
     );
     setInput("");
+    setPendingDirectSend(null);
     inFlight.current = true;
     setPending(true);
     setError(null);
     setPoolBusy(false);
     try {
       if (anonymous && onAnonymousMessage) {
-        const turn = await onAnonymousMessage(request);
+        const turn = await onAnonymousMessage(request, effectiveTurnstileToken);
         if (turn.hasCharacter) setStage("review");
         setMessages((current) => [
           ...(current.length ? current : [openingMessage]),
@@ -342,6 +383,15 @@ export function AgentCreationChat({
       setPoolBusy(
         cause instanceof ApiError && cause.code === "anonymous_pool_busy",
       );
+      if (
+        cause instanceof ApiError &&
+        (cause.code === "human_verification_required" ||
+          cause.code === "human_verification_unavailable")
+      ) {
+        setInlineHumanProof("");
+        setForceInlineHumanCheck(true);
+        setHumanCheckResetKey((value) => value + 1);
+      }
       setError(cause);
     } finally {
       if (!succeeded) setInput((current) => current || originalInput);
@@ -350,6 +400,57 @@ export function AgentCreationChat({
       setPending(false);
     }
   }
+
+  useEffect(() => {
+    if (pendingDirectSend === null || locked || ended || inFlight.current) return;
+    if (inlineHumanProof) {
+      const queued = pendingDirectSend;
+      setPendingDirectSend(null);
+      void send(queued, { turnstileToken: inlineHumanProof });
+      return;
+    }
+    if (inlineHumanState === "error" || inlineHumanState === "unavailable") {
+      setPendingDirectSend(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- send reads current render closures intentionally
+  }, [pendingDirectSend, inlineHumanProof, inlineHumanState, locked, ended]);
+
+  useEffect(() => {
+    if (!autoSendRequest || locked || ended || inFlight.current) return;
+    if (autoSentIds.current.has(autoSendRequest.id)) return;
+    autoSentIds.current.add(autoSendRequest.id);
+    onAutoSendConsumed?.(autoSendRequest.id);
+    if (anonymous && anonymousUsed) {
+      setInput(autoSendRequest.text);
+      onRequireAccount?.();
+      return;
+    }
+    if (
+      anonymous &&
+      Boolean(siteKey) &&
+      !autoSendRequest.turnstileToken &&
+      !inlineHumanProof
+    ) {
+      setInput(autoSendRequest.text);
+      setForceInlineHumanCheck(true);
+      setPendingDirectSend(autoSendRequest.text);
+      return;
+    }
+    void send(autoSendRequest.text, {
+      turnstileToken: autoSendRequest.turnstileToken || inlineHumanProof || undefined,
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- one-shot campaign auto-send keyed by request id
+  }, [
+    autoSendRequest,
+    locked,
+    ended,
+    anonymous,
+    anonymousUsed,
+    siteKey,
+    inlineHumanProof,
+    onAutoSendConsumed,
+    onRequireAccount,
+  ]);
 
   useEffect(() => {
     if (scope && handledScope.current !== scope) {
@@ -577,6 +678,19 @@ export function AgentCreationChat({
             >
               Continue with a free account <span aria-hidden="true">↗</span>
             </button>
+          )}
+          {showInlineHumanCheck && (
+            <AnonymousHumanCheck
+              variant="creator"
+              resetKey={humanCheckResetKey}
+              promptNotice={
+                pendingDirectSend !== null && inlineHumanState !== "warming"
+                  ? "Complete the quick human check to send your message."
+                  : undefined
+              }
+              onProofChange={setInlineHumanProof}
+              onStateChange={setInlineHumanState}
+            />
           )}
           {!ended && (
             <div className="relative">

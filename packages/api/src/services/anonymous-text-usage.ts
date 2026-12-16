@@ -1,5 +1,5 @@
 import { loadPayloads, storeFields } from "./payload-storage.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import {
@@ -28,7 +28,7 @@ export async function readAnonymousAllowance(db: DrizzleDB, visitorHash: string)
 
 /** One successful preview per browser, at most one global preview admitted per rolling minute. */
 export async function runAnonymousText<T>(db: DrizzleDB, input: {
-  visitorHash: string; providerSafetyId?: string; requestKey: string; model: string; payload: unknown;
+  visitorHash: string; providerSafetyId?: string; requestKey: string; model: string; payload: unknown; humanProofDigest?: string;
 }, run: (attempt: TextProviderAttempt) => Promise<T>): Promise<T> {
   if (!/^[\w:-]{1,160}$/.test(input.requestKey)) {
     throw new GenerationAdmissionError("invalid_request_id", "A valid request ID is required.", 400);
@@ -54,6 +54,15 @@ export async function runAnonymousText<T>(db: DrizzleDB, input: {
       FROM anonymous_text_operations`);
     const retryAfter = recent[0]?.retry_after ?? 0;
     if (retryAfter > 0) throw new AnonymousPoolBusyError(retryAfter);
+    if (input.humanProofDigest) {
+      const scopedDigest = createHash("sha256").update(`anon_create:${input.humanProofDigest}`).digest("hex");
+      await tx.execute(sql`DELETE FROM signup_human_proofs WHERE expires_at <= clock_timestamp()`);
+      const [proof] = await tx.execute(sql`INSERT INTO signup_human_proofs (digest, expires_at)
+        VALUES (${scopedDigest}, clock_timestamp() + interval '10 minutes') ON CONFLICT DO NOTHING RETURNING digest`);
+      if (!proof) {
+        throw new GenerationAdmissionError("human_verification_required", "Complete a fresh human verification.", 403);
+      }
+    }
     const id = randomUUID();
     await tx.insert(table).values(await storeFields({ id, visitorHash: input.visitorHash,
       ...(input.providerSafetyId ? { providerSafetyId: input.providerSafetyId } : {}),

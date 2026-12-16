@@ -6,7 +6,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { Hono } from "hono";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import type { Browser } from "puppeteer";
 import { schema } from "../db/index.js";
 import { createAuthRoutes } from "../routes/auth.js";
@@ -55,6 +55,22 @@ beforeAll(async () => {
   database = await createIsolatedTestDb();
   const app = new Hono<AuthEnv>();
   app.get("/health", (c) => c.json({ status: "ok" }));
+  app.get("/api/seasons", (c) =>
+    c.json({
+      seasons: [
+        {
+          id: "03d98fa2-51b7-452e-a05c-ffe4b908673d",
+          slug: "season-1-3588af22",
+          name: "Season 1",
+          status: "active",
+          ratedPool: "free",
+          admissionStartsAt: null,
+          admissionClosesAt: null,
+          finalizedAt: null,
+        },
+      ],
+    }),
+  );
   app.route(
     "/",
     createAuthRoutes(database.db, {
@@ -94,6 +110,10 @@ beforeAll(async () => {
           reply: "Mira builds trust, but may hesitate to act. Does she feel right?",
           profile,
         };
+      },
+      {
+        verifyAnonymousHuman: async (token) =>
+          createHash("sha256").update(token).digest("hex"),
       },
     ),
   );
@@ -371,9 +391,10 @@ test("public hall → one tracked preview → image signup → free account mess
     await page.evaluate(
       "Array.from(document.querySelectorAll('[role=\"dialog\"] button')).find(button => button.textContent === 'Verify code')?.click()",
     );
-    await page.waitForFunction(`Array.from(document.querySelectorAll('dialog[open] button')).some(
+    await page.waitForFunction(`Array.from(document.querySelectorAll('[role="dialog"] section button, dialog[open] button')).some(
       button => button.textContent === 'Create account' && !button.hasAttribute('disabled'))`);
-    await page.click('dialog[open] button:last-child');
+    await page.evaluate(`Array.from(document.querySelectorAll('[role="dialog"] section button, dialog[open] button')).find(
+      button => button.textContent === 'Create account' && !button.hasAttribute('disabled'))?.click()`);
     await page.waitForFunction(
       '!document.querySelector(\'[role="dialog"][aria-label="Influence authentication"]\')',
     );
@@ -456,6 +477,73 @@ test("public hall → one tracked preview → image signup → free account mess
   } catch (error) {
     await page.screenshot({
       path: temporaryPath("public-creator-browser-failure.png"),
+    });
+    console.error(
+      "[browser failure]",
+      await page.evaluate("document.body.innerText"),
+    );
+    throw error;
+  } finally {
+    await context.close();
+  }
+}, 120_000);
+
+test("/season-1/create → Turnstile check → Enter → /agents/create immediately starts generation", async () => {
+  // Backdate any prior anonymous test entry so the 1-per-minute pool is open.
+  await database.db.execute(
+    sql`UPDATE anonymous_text_operations SET created_at = clock_timestamp() - interval '2 minutes'`,
+  );
+  const context = await browser.createBrowserContext();
+  const page = await context.newPage();
+  await rejectOptionalAnalytics(page);
+  page.on("console", (message) => {
+    if (message.type() === "error") console.error("[browser]", message.text());
+  });
+  try {
+    await page.setViewport({ width: 1440, height: 1000 });
+    await page.setRequestInterception(true);
+    page.on("request", (request) => {
+      if (request.url().startsWith("https://challenges.cloudflare.com/turnstile/v0/api.js")) {
+        void request.respond({
+          contentType: "application/javascript",
+          body: `
+            window.turnstile = { render(_target, options) {
+              queueMicrotask(() => options.callback(crypto.randomUUID()));
+              return "fixture-campaign-widget";
+            }, remove() {} };
+          `,
+        });
+      } else {
+        void request.continue();
+      }
+    });
+    await page.goto(`${webUrl}/season-1/create`, { waitUntil: "networkidle0" });
+    // Verify JSON-LD structured data is emitted on /season-1/create.
+    const jsonLdText = await page.$eval(
+      'script[type="application/ld+json"]',
+      (el) => el.textContent ?? "",
+    );
+    expect(jsonLdText).toContain("FAQPage");
+    expect(jsonLdText).toContain("https://thehouse.game/season-1/create");
+
+    await page.waitForSelector("#character-idea");
+    await page.type(
+      "#character-idea",
+      "A clever clockmaker who bargains in borrowed time",
+    );
+    await Promise.all([
+      page.waitForFunction("window.location.pathname === '/agents/create'"),
+      page.keyboard.press("Enter"),
+    ]);
+    // Immediately starts generation without requiring a manual Send click.
+    await page.waitForFunction(
+      "document.querySelector('button[aria-label=\"Revise Name\"]')?.textContent?.includes('Mira Vale')",
+      { timeout: 15_000 },
+    );
+    expect(await page.evaluate("window.location.search.includes('idea=')")).toBe(false);
+  } catch (error) {
+    await page.screenshot({
+      path: temporaryPath("season-1-create-handoff-failure.png"),
     });
     console.error(
       "[browser failure]",

@@ -57,6 +57,8 @@ const copy = {
   generation_busy: ["Generation is busy.", "none"],
   generation_throttled: ["Please wait before generating again.", "none"],
   generation_recovery_required: ["Generation needs support.", "none"],
+  human_verification_required: ["Complete a quick human verification to continue.", "none"],
+  human_verification_unavailable: ["Human verification is temporarily unavailable. Try again.", "none"],
 } as const satisfies Record<string, readonly [string, Recovery]>;
 export type AgentIssueCode = keyof typeof copy;
 export interface AgentIssue {

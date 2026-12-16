@@ -851,10 +851,12 @@ app.route("/", watchIntelligenceRoutes);
 const cognitiveArtifactRoutes = createCognitiveArtifactRoutes(db);
 app.route("/", cognitiveArtifactRoutes);
 
-// Agent profile routes
+// Agent profile routes — mount public anonymous preview routes BEFORE
+// `/api/agent-profiles/:id` so `GET /api/agent-profiles/anonymous` does not
+// match `:id = "anonymous"` behind `requireAuth`.
+app.route("/", createAnonymousAgentCreationRoutes(db, undefined, wakeRouteOptions));
 const agentProfileRoutes = createAgentProfileRoutes(db, wakeRouteOptions);
 app.route("/", agentProfileRoutes);
-app.route("/", createAnonymousAgentCreationRoutes(db, undefined, wakeRouteOptions));
 app.route("/", createVisualReplayProductionRoutes(db));
 app.route("/",createProductionStudioRoutes(db));
 app.route("/",createRenderJobRoutes(db));
