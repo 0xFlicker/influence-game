@@ -1,6 +1,8 @@
 import { and, eq } from "drizzle-orm";
+import { ProviderDeferredError } from "@influence/engine";
 import { schema, type DrizzleDB } from "../../db";
 import { renewGameRunOwner } from "../game-ownership";
+import { deferProviderGame } from "../provider-game-retry";
 import { readJson } from "../payload-storage";
 import { restoreCompetitionPackage } from "../competitions/package-storage";
 import { assertModelMatch } from "./journal";
@@ -87,6 +89,14 @@ async function execute(db: DrizzleDB, gameId: string, controller: AbortControlle
     const shutdown = signal.reason instanceof PuzzlerShutdownError;
     // Provider cancellation may wrap the original timeout in a transport error.
     const failure = signal.reason instanceof PuzzlerTimeoutError ? signal.reason : error;
+    if (!shutdown && !leaseError && failure instanceof ProviderDeferredError) {
+      const outcome = await deferProviderGame(db, gameId, epoch, failure);
+      if (outcome === "deferred") return;
+      if (outcome === "suspended") {
+        await interruptPuzzlerMatch(db, gameId, epoch, failure, "failure", context, { allowSuspendedOwner: true });
+      }
+      throw error;
+    }
     await interruptPuzzlerMatch(db, gameId, epoch, failure, shutdown ? "shutdown" : "failure", context);
     // Let the shared worker enqueue its continuation while the game remains in progress.
     if (!shutdown && !(failure instanceof PuzzlerTimeoutError)) throw error;

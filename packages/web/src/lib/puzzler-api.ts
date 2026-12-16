@@ -19,7 +19,17 @@ export type HouseCastPersona = (typeof HOUSE_CAST)[number]["personality"];
 export type PuzzlerSeatChoice =
   | { model: string; agentProfileId: string }
   | { model: string; housePersona: HouseCastPersona };
-export interface PuzzlerCreateInput { requestId: string; versionDigest: string; seed: string; commission: HouseCommission; seats: PuzzlerSeatChoice[]; maxProviderCostUsd?: number; qualification?: boolean }
+export interface PuzzlerCreateInput {
+  requestId: string;
+  versionDigest: string;
+  seed: string;
+  commission: HouseCommission;
+  seats: PuzzlerSeatChoice[];
+  maxProviderCostUsd?: number;
+  qualification?: boolean;
+  reasoningEffort?: PuzzlerBuildReasoningEffort;
+  fallbackModel?: string;
+}
 export const getPuzzlerLibrary = (signal?: AbortSignal) => apiFetch<{ versions: PuzzlerVersion[] }>("/api/admin/puzzler/library", { signal });
 export const getPuzzlerModels = (signal?: AbortSignal) => apiFetch<ProviderModelInventory>("/api/admin/puzzler/models", { signal });
 export const createPuzzler = (input: PuzzlerCreateInput) => apiFetch<{ gameId: string }>("/api/admin/puzzler/matches", { method: "POST", body: JSON.stringify(input) });
@@ -405,6 +415,13 @@ export interface PuzzlerProviderAttemptDiagnostic {
   indeterminateAt: string | null;
   indeterminateReason: string | null;
 }
+export interface PuzzlerProviderRetryDiagnostic {
+  logicalCallId: string;
+  attempt: number;
+  readyAt: string;
+  code: string;
+  pending: boolean;
+}
 export interface PuzzlerMatchDiagnostics {
   gameId: string;
   slug: string;
@@ -419,8 +436,11 @@ export interface PuzzlerMatchDiagnostics {
   endedAt: string | null;
   executionDeadlineMs: number | null;
   maxProviderCostUsd: number | null;
+  reasoningEffort?: PuzzlerBuildReasoningEffort | null;
+  fallbackModel?: string | null;
+  providerRetry?: PuzzlerProviderRetryDiagnostic | null;
   admissionError: string | null;
-  seats: Array<{ id: string; name: string; model: string; providerProfileId: string | null }>;
+  seats: Array<{ id: string; name: string; model: string; fallbackModels?: string[]; providerProfileId: string | null }>;
   cost: {
     actualCostUsd: number;
     estimatedCostUsd: number;

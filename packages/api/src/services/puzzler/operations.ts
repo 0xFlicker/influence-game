@@ -34,12 +34,13 @@ export const createPuzzlerInputSchema = objectSchema({ requestId: id, versionDig
   seats: { type: "array", ...competitionRosterBounds, items: puzzlerSeatChoiceSchema },
   maxProviderCostUsd: { type: "number", exclusiveMinimum: 0 }, qualification: { type: "boolean" },
   reasoningEffort: reasoningEffortSchema,
-}, ["maxProviderCostUsd", "qualification", "reasoningEffort"]);
+  fallbackModel: id,
+}, ["maxProviderCostUsd", "qualification", "reasoningEffort", "fallbackModel"]);
 export const runPuzzlerInputSchema = objectSchema({ policy: { const: "models" } });
 export type CreatePuzzlerSeatInput =
   | { model: string; agentProfileId: string }
   | { model: string; housePersona: Personality };
-export interface CreatePuzzlerInput { requestId: string; versionDigest: string; seed: string; commission: HouseCommission; seats: CreatePuzzlerSeatInput[]; maxProviderCostUsd?: number; qualification?: boolean; reasoningEffort?: PuzzlerReasoningEffort }
+export interface CreatePuzzlerInput { requestId: string; versionDigest: string; seed: string; commission: HouseCommission; seats: CreatePuzzlerSeatInput[]; maxProviderCostUsd?: number; qualification?: boolean; reasoningEffort?: PuzzlerReasoningEffort; fallbackModel?: string }
 export function decodePuzzlerRequest<T>(schema: object, value: unknown, label: string): T {
   try { return validateValue<T>(schema, value, label); }
   catch (error) { throw new PuzzlerError(error instanceof Error ? error.message : `Invalid ${label}`, 400); }
@@ -90,6 +91,7 @@ async function existingOperatorPuzzlerMatch(db: DrizzleDB, ownerId: string, inpu
   ));
   if (input.maxProviderCostUsd !== frozen.maxProviderCostUsd ||
       input.reasoningEffort !== frozen.reasoningEffort ||
+      input.fallbackModel !== frozen.fallbackModel ||
       canonicalDigest(input.seats) !== canonicalDigest(choices)) throw new PuzzlerError("Request ID has different frozen inputs");
   const initialize = { ...frozen.initialize, seed: input.seed, commission: input.commission };
   const retryInput = { ...frozen, initialize, purpose: input.qualification ? "qualification" : "play" };
@@ -121,20 +123,36 @@ export async function createOperatorPuzzlerMatch(db: DrizzleDB, ownerId: string,
     readModelLifecycle(db),
   ]);
   const routes = new Map<string, ResolvedProviderManifestEntry>();
+  const resolveSeatModelRoute = (catalogId: string, label: string): ResolvedProviderManifestEntry => {
+    let providerRoute = routes.get(catalogId);
+    if (!providerRoute) {
+      try { providerRoute = resolveProviderManifest([{ catalogId }])[0]; }
+      catch { throw new PuzzlerError(`${label} must select an available catalog model`, 400); }
+      const metadata = modelRouteMetadata(catalogId);
+      if (!providerRoute || catalogId !== providerRoute.catalogId || !providerRoute.model.capabilities.supportsStructuredOutput
+        || !metadata.rateCard || isModelRetired(metadata.documented)
+        || isHouseModelCutoffActive(cutoffs[catalogId]) || !createLlmClientFromEnv(process.env, { providerProfileId: providerRoute.providerProfile.id, coordinated: true })) {
+        throw new PuzzlerError(`${label} needs a configured model with structured output and known pricing`, 400);
+      }
+      routes.set(catalogId, providerRoute);
+    }
+    return providerRoute;
+  };
+  const fallbackRoute = input.fallbackModel
+    ? resolveSeatModelRoute(input.fallbackModel, "Fallback model")
+    : undefined;
   const seats: PuzzlerSeat[] = input.seats.map((seat, index) => {
     const playerId = roster[index]!;
-    let providerRoute = routes.get(seat.model);
-    if (!providerRoute) {
-      try { providerRoute = resolveProviderManifest([{ catalogId: seat.model }])[0]; }
-      catch { throw new PuzzlerError(`Seat ${playerId} must select an available catalog model`, 400); }
-      const metadata = modelRouteMetadata(seat.model);
-      if (!providerRoute || seat.model !== providerRoute.catalogId || !providerRoute.model.capabilities.supportsStructuredOutput
-        || !metadata.rateCard || isModelRetired(metadata.documented)
-        || isHouseModelCutoffActive(cutoffs[seat.model]) || !createLlmClientFromEnv(process.env, { providerProfileId: providerRoute.providerProfile.id, coordinated: true })) {
-        throw new PuzzlerError(`Seat ${playerId} needs a configured model with structured output and known pricing`, 400);
-      }
-      routes.set(seat.model, providerRoute);
-    }
+    const providerRoute = resolveSeatModelRoute(seat.model, `Seat ${playerId}`);
+    const fallbackFields = fallbackRoute && fallbackRoute.catalogId !== providerRoute.catalogId
+      ? {
+          fallbackModel: fallbackRoute.catalogId,
+          providerRoutes: resolveProviderManifest([
+            { catalogId: providerRoute.catalogId },
+            { catalogId: fallbackRoute.catalogId, maxCallsPerGame: 1000 },
+          ]),
+        }
+      : {};
     if ("housePersona" in seat) {
       const member = HOUSE_CAST.find(candidate => candidate.personality === seat.housePersona);
       if (!member) throw new PuzzlerError(`Seat ${playerId} references an unknown House character`, 400);
@@ -151,6 +169,7 @@ export async function createOperatorPuzzlerMatch(db: DrizzleDB, ownerId: string,
         portraitCrop: null,
         headPosition: null,
         providerRoute,
+        ...fallbackFields,
         character: {
           name: member.name,
           personality: personalityBlurb,
@@ -163,7 +182,7 @@ export async function createOperatorPuzzlerMatch(db: DrizzleDB, ownerId: string,
     const profile = profiles.find(item => item.id === seat.agentProfileId);
     if (!profile) throw new PuzzlerError("Choose one of your published agents for each seat", 400);
     const { name, avatarUrl, fullBodyReferenceUrl, portraitCrop, headPosition, personality, backstory, performanceInstructions, gender } = profile;
-    return { ...seat, id: playerId, ownerId: profile.userId, name, avatarUrl, fullBodyReferenceUrl, portraitCrop, headPosition, providerRoute,
+    return { ...seat, id: playerId, ownerId: profile.userId, name, avatarUrl, fullBodyReferenceUrl, portraitCrop, headPosition, providerRoute, ...fallbackFields,
       character: { name, personality, backstory: backstory ?? "", performanceInstructions, gender } };
   });
   const purpose = input.qualification ? "qualification" : "play";
@@ -182,6 +201,7 @@ export async function createOperatorPuzzlerMatch(db: DrizzleDB, ownerId: string,
     const gameId = await createPackageMatch(db, ownerId, input.requestId, { packageDigest: digest, manifest }, { sdk: 3, purpose, initialize, seats,
       ...(input.maxProviderCostUsd !== undefined && { maxProviderCostUsd: input.maxProviderCostUsd }),
       ...(input.reasoningEffort !== undefined && { reasoningEffort: input.reasoningEffort }),
+      ...(input.fallbackModel !== undefined && { fallbackModel: input.fallbackModel }),
       ...(check && { checkDigest: check.reference.sha256 }) });
     return { gameId };
   } catch (error) {
@@ -223,6 +243,7 @@ export async function startOperatorPuzzlerMatch(db: DrizzleDB, gameId: string, p
       if (match.status === "ready" || (match.status === "interrupted" && executionDeadline(config.executionDeadlineMs) <= now)) {
         config.executionDeadlineMs = now + PUZZLER_EXECUTION_WINDOW_MS;
       }
+      delete config.providerRetry;
       await tx.update(schema.games).set({ status: "in_progress",
         config: JSON.stringify(config), startedAt: game.startedAt ?? new Date(now).toISOString() }).where(eq(schema.games.id, gameId));
       await tx.update(schema.puzzlerMatches).set({ status: "running", failure: null }).where(eq(schema.puzzlerMatches.gameId, gameId));

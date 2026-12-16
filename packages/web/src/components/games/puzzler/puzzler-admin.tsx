@@ -9,9 +9,13 @@ import { useAuth } from "../../../hooks/use-auth";
 import { permitsAdminEntry } from "@/app/admin/admin-sections";
 import { accessDenied, useAdminSession } from "../../../app/admin/admin-session";
 import { ApiError, listAgents, type ProviderModelInventoryEntry, type SavedAgent } from "../../../lib/api";
-import { canPlayPuzzlerVersion, createPuzzler, getPuzzlerModels, getPuzzlerLibrary, getPuzzlerSource, runPuzzler, type PuzzlerCreateInput, type PuzzlerVersion } from "../../../lib/puzzler-api";
+import { HouseSelect } from "@/components/house-select";
+import { ModelCombobox } from "@/components/model-combobox";
+import { modelRateLabel } from "@/components/model-pricing";
+import { canPlayPuzzlerVersion, createPuzzler, getPuzzlerModels, getPuzzlerLibrary, getPuzzlerSource, runPuzzler, type PuzzlerBuildReasoningEffort, type PuzzlerCreateInput, type PuzzlerVersion } from "../../../lib/puzzler-api";
 import { PuzzlerPlayer, type ViewedMoment } from "./puzzler-player";
 import type { PuzzlerBoardMode } from "./puzzler-cues";
+import { reasoningOptions } from "./build-form";
 import { presentationEditorPath } from "../../../lib/puzzler-replay-paths";
 import { sceneMomentLabel } from "./scene-timing";
 import { PackageLibrary } from "./package-library";
@@ -112,6 +116,8 @@ function MatchForm({ version, agents, models, houseDefault, loadingChoices, canP
   const [direction, setDirection] = useState<"ranking" | "top" | "bottom">("ranking");
   const [count, setCount] = useState(2);
   const [budget, setBudget] = useState("");
+  const [reasoningEffort, setReasoningEffort] = useState<PuzzlerBuildReasoningEffort>("medium");
+  const [fallbackModel, setFallbackModel] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [gameId, setGameId] = useState<string | null>(null);
@@ -145,6 +151,8 @@ function MatchForm({ version, agents, models, houseDefault, loadingChoices, canP
             requestId, versionDigest: version.digest, seed: `puzzler:${requestId}`,
             commission: { outcome, criteriaId: version.criteriaId, tiePolicyId: version.tiePolicyId, consequence: { kind: "record_result" } },
             seats, maxProviderCostUsd, qualification: candidate,
+            reasoningEffort,
+            ...(fallbackModel ? { fallbackModel } : {}),
           };
           setSubmission({ input, cast });
         }
@@ -182,6 +190,39 @@ function MatchForm({ version, agents, models, houseDefault, loadingChoices, canP
         setError(null);
         setSelection(next);
       }} />
+      <div className="grid items-start gap-4 md:grid-cols-2">
+        <div className="min-w-0">
+          <ModelCombobox
+            label="Fallback model (optional)"
+            options={[
+              { value: "", label: "None — retry primary model only", detail: "Auto-retries on transient 503/429" },
+              ...models.map(item => ({
+                value: item.catalogId,
+                label: item.displayName,
+                detail: item.metadata?.rateCard ? modelRateLabel(item.metadata.rateCard) : undefined,
+              })),
+            ]}
+            value={fallbackModel}
+            disabled={busy || !!gameId}
+            onChange={next => { setSubmission(null); setError(null); setFallbackModel(next); }}
+          />
+          <p className="mt-1.5 text-xs text-white/65">
+            Automatically used as a secondary route if a seat&apos;s primary model hits a provider outage or rate limit.
+          </p>
+        </div>
+        <div className="min-w-0">
+          <HouseSelect
+            label="Reasoning effort"
+            value={reasoningEffort}
+            options={reasoningOptions}
+            disabled={busy || !!gameId}
+            onChange={next => { setSubmission(null); setError(null); setReasoningEffort(next as PuzzlerBuildReasoningEffort); }}
+          />
+          <p className="mt-1.5 text-xs text-white/65">
+            Applied to every contestant model that supports reasoning effort (falls back cleanly when unsupported).
+          </p>
+        </div>
+      </div>
       <div className="grid items-end gap-4 sm:grid-cols-3">
         {candidate && outcome ? <p className="py-2 text-sm text-white/80">
           Checked outcome · {outcome.kind === "ranking" ? "Full ranking" : `${outcome.direction === "top" ? "Top" : "Bottom"} ${outcome.count}`}

@@ -184,7 +184,7 @@ test("cast order and paid routes follow the default, saved preferences and searc
   });
   await chooseCast(view, [3, 1, 2]);
   const match = within(view.getByRole("region", { name: "Cast and models" }));
-  const models = () => match.getAllByRole<HTMLInputElement>("combobox").filter(input => input.tagName === "INPUT").map(input => input.value);
+  const models = () => match.getAllByRole<HTMLInputElement>("combobox").filter(input => input.tagName === "INPUT" && input.getAttribute("id") !== match.getByLabelText("Fallback model (optional)").getAttribute("id")).map(input => input.value);
   expect(models()).toEqual([model.displayName, preferred.displayName, model.displayName, model.displayName]);
   expect(match.getByText(/Seat 2 · Preference unavailable/)).toBeTruthy();
   const usePreferences = match.getByRole("checkbox", { name: /Use agent preferences/ });
@@ -1008,12 +1008,18 @@ test("baseline House characters are selectable in playtest cast even with zero o
   expect(match.getByText("Atlas")).toBeTruthy();
   expect(match.getAllByText("House baseline").length).toBe(3);
   searchModel(match.getByLabelText("Seat 2 · Match default"), "Preferred");
+  // Pick a fallback model and override reasoning effort to high
+  searchModel(match.getByLabelText("Fallback model (optional)"), "Preferred");
+  fireEvent.click(match.getByLabelText("Reasoning effort"));
+  fireEvent.click(view.getByRole("option", { name: /^High/i }));
   fireEvent.click(match.getByRole("button", { name: "Start playtest" }));
   await match.findByText(/Match submitted/);
   expect(posts[0]).toMatchObject({
     path: api + "/matches",
     body: {
       qualification: true,
+      reasoningEffort: "high",
+      fallbackModel: "preferred",
       seats: [
         { housePersona: "strategic", model: "fixture-model" },
         { housePersona: "deceptive", model: "preferred" },

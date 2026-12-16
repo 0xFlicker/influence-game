@@ -437,18 +437,23 @@ describe("Puzzler host-owned agentic reasoning, thinking capture, and producer t
       qualification: await storePayload(Buffer.from("{}"), "json-gzip"),
     }).where(eq(schema.competitionVersions.digest, versionDigest));
 
+    const fallbackCatalogId = "openai:gpt-6.2-sol";
     const createReq = {
       requestId: "effort-check-1",
       versionDigest,
       seed: "seed-1",
       commission,
       reasoningEffort: "high" as const,
+      fallbackModel: fallbackCatalogId,
       seats: seatProfiles.map(p => ({ model: DEFAULT_MODEL_CATALOG_ID, agentProfileId: p.id })),
     };
     const created = await createOperatorPuzzlerMatch(db, operatorId, createReq);
     const admission = await loadPackageAdmission(db, created.gameId);
     expect(admission.input.reasoningEffort).toBe("high");
+    expect(admission.input.fallbackModel).toBe(fallbackCatalogId);
+    expect(admission.input.seats[0]?.providerRoutes?.map(r => r.catalogId)).toEqual([DEFAULT_MODEL_CATALOG_ID, fallbackCatalogId]);
     await expect(createOperatorPuzzlerMatch(db, operatorId, { ...createReq, reasoningEffort: "low" })).rejects.toThrow("different frozen inputs");
+    await expect(createOperatorPuzzlerMatch(db, operatorId, { ...createReq, fallbackModel: "openai:gpt-6.2-terra" })).rejects.toThrow("different frozen inputs");
 
     // Verify mixed owned + baseline House seats freeze cleanly, enforce idempotency & uniqueness, and supply voice gender
     const houseCreateReq = {
@@ -497,28 +502,40 @@ describe("Puzzler host-owned agentic reasoning, thinking capture, and producer t
     expect(voiceRoster.find(v => v.id === "p3")?.gender).toBe("female");
 
     // Now drive a full match with speech, pass, native tool loop (search_memory + lookup_peek),
-    // cross-turn reasoning passback, and a non-tool fallback lookup subcall.
+    // cross-turn reasoning passback, fallback failover, and a non-tool fallback lookup subcall.
     const roster = ["p1", "p2", "p3", "p4"];
-    const providerRoute = resolveProviderManifest([{ catalogId: DEFAULT_MODEL_CATALOG_ID }])[0]!;
-    const seats = roster.map((id, idx) => ({
-      id,
-      model: DEFAULT_MODEL_CATALOG_ID,
-      providerRoute,
-      name: ["Aster", "Briar", "Cinder", "Dusk"][idx]!,
-      agentProfileId: seatProfiles[idx]!.id,
-      ownerId: operatorId,
-      avatarUrl: null,
-      fullBodyReferenceUrl: null,
-      headPosition: null,
-      portraitCrop: null,
-      character: {
+    const seatRoutes = resolveProviderManifest([
+      { catalogId: DEFAULT_MODEL_CATALOG_ID },
+      { catalogId: fallbackCatalogId, maxCallsPerGame: 1000 },
+    ]);
+    const p4Routes = resolveProviderManifest([
+      { catalogId: fallbackCatalogId },
+      { catalogId: DEFAULT_MODEL_CATALOG_ID, maxCallsPerGame: 1000 },
+    ]);
+    const seats = roster.map((id, idx) => {
+      const routes = id === "p4" ? p4Routes : seatRoutes;
+      return {
+        id,
+        model: routes[0]!.catalogId,
+        fallbackModel: routes[1]!.catalogId,
+        providerRoute: routes[0]!,
+        providerRoutes: routes,
         name: ["Aster", "Briar", "Cinder", "Dusk"][idx]!,
-        personality: "Calm tactician",
-        backstory: "House veteran",
-        performanceInstructions: "Speak crisp lines",
-        gender: (["female", "male", "non-binary", null] as const)[idx]!,
-      },
-    }));
+        agentProfileId: seatProfiles[idx]!.id,
+        ownerId: operatorId,
+        avatarUrl: null,
+        fullBodyReferenceUrl: null,
+        headPosition: null,
+        portraitCrop: null,
+        character: {
+          name: ["Aster", "Briar", "Cinder", "Dusk"][idx]!,
+          personality: "Calm tactician",
+          backstory: "House veteran",
+          performanceInstructions: "Speak crisp lines",
+          gender: (["female", "male", "non-binary", null] as const)[idx]!,
+        },
+      };
+    });
 
     const artifact = await restoreCompetitionPackage(db, versionDigest, "play");
     try {
@@ -585,12 +602,15 @@ describe("Puzzler host-owned agentic reasoning, thinking capture, and producer t
       expect(seenInvocations[0]!.messages[1]!.content).toContain('{"id":"p4","name":"Dusk","gender":null}');
       expect(seenInvocations[0]!.messages[0]!.content).toContain(audioDeliveryGuidance());
 
-      // Turns 2-4: p2, p3, p4 pass in lobby
+      // Turns 2-4: p2, p3, p4 pass in lobby (p4 verifies automatic primary-503 -> fallback failover)
+      let p4PrimaryCalls = 0;
+      let p4FallbackCalls = 0;
       for (const seatId of ["p2", "p3", "p4"]) {
         const passPlan = (await preparePackageDecision(run))!;
         expect(passPlan.kind).toBe("speech");
         expect(passPlan.actorId).toBe(seatId);
         const passRuntime = makeMockRuntime(DEFAULT_MODEL_CATALOG_ID, async () => {
+          if (seatId === "p4") p4FallbackCalls++;
           const payload = JSON.stringify({
             decision: { kind: "pass" },
             thinking: `PRIVATE_PASS_THOUGHT_${seatId.toUpperCase()}: Listening quietly before responding.`,
@@ -602,9 +622,25 @@ describe("Puzzler host-owned agentic reasoning, thinking capture, and producer t
             nativeResponse: { id: `resp_pass_${seatId}`, output: [] },
           };
         });
-        const passRes = await executePackageProviderDecision(run, passPlan, { runtimes: [passRuntime], traceStorage });
+        const runtimesForSeat = seatId === "p4"
+          ? [
+              makeMockRuntime(fallbackCatalogId, async () => {
+                p4PrimaryCalls++;
+                const overload = Object.assign(new Error("Our servers are currently overloaded. Please try again later."), {
+                  status: 503,
+                  code: "server_is_overloaded",
+                  headers: new Headers({ "retry-after": "6" }),
+                });
+                throw overload;
+              }),
+              passRuntime,
+            ]
+          : [passRuntime];
+        const passRes = await executePackageProviderDecision(run, passPlan, { runtimes: runtimesForSeat, traceStorage });
         await submitPackageDecision(run, passPlan, passRes.decision, passRes.thinking);
       }
+      expect(p4PrimaryCalls).toBe(1);
+      expect(p4FallbackCalls).toBe(1);
 
       // Turn 3: p1 action #1 — executes search_memory + lookup_peek via native ModelToolExecutor AND receives Turn 1 cross-turn continuation!
       const plan3 = (await preparePackageDecision(run))!;

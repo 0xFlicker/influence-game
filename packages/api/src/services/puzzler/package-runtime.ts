@@ -24,6 +24,7 @@ export interface PackageMatchInput {
   seats: PuzzlerSeat[];
   maxProviderCostUsd?: number;
   reasoningEffort?: PuzzlerReasoningEffort;
+  fallbackModel?: string;
   checkDigest?: string;
 }
 /** One installed artifact per owner lease. Every call still runs in a new sandbox. */

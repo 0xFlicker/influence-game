@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, lt, lte, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, lt, lte, sql } from "drizzle-orm";
 import {
   createExactStructuredOutputArtifact,
   createLlmProviderRuntimesFromEnv,
@@ -41,6 +41,7 @@ import { providerRequestTimeoutMs } from "../provider-request-timeout";
 import { sha256StableJson } from "../stable-hash";
 import { formatPuzzlerCorrection, makePuzzlerCorrection } from "./correction";
 import { PuzzlerBudgetError } from "./failure";
+import { seatProviderRoutes } from "./journal";
 import { remainingExecutionTime } from "./execution-window";
 import {
   frozenTurnContext,
@@ -421,7 +422,7 @@ export function createPuzzlerToolExecutor(params: {
   };
 }
 
-async function turnHistory(db: DrizzleDB, gameId: string, packageDigest: string, plan: PackageDecisionPlan, catalogId: string, images: boolean) {
+async function turnHistory(db: DrizzleDB, gameId: string, packageDigest: string, plan: PackageDecisionPlan, catalogIds: readonly string[], images: boolean) {
   const calls = schema.providerLogicalCalls, attempts = schema.providerCallAttempts;
   const [queries, rows] = await Promise.all([
     db.select().from(schema.puzzlerQueries).where(and(eq(schema.puzzlerQueries.gameId, gameId), eq(schema.puzzlerQueries.slot, plan.slot))).orderBy(asc(schema.puzzlerQueries.ordinal)),
@@ -429,7 +430,7 @@ async function turnHistory(db: DrizzleDB, gameId: string, packageDigest: string,
       reason: attempts.outcomeMessage, transport: attempts.transport, model: attempts.modelName, revision: attempts.contextRevision,
       accepted: calls.acceptedAttemptId, value: calls.acceptedValue, valueHash: calls.acceptedValueSha256, coordinate: calls.semanticCoordinate,
     }).from(attempts).innerJoin(calls, eq(calls.id, attempts.logicalCallId)).where(and(eq(calls.gameId, gameId), eq(calls.actorId, plan.actorId),
-      eq(attempts.status, "terminal"), eq(attempts.catalogId, catalogId), sql`${calls.semanticCoordinate}->>'slot' = ${plan.slot}`)).orderBy(asc(attempts.attemptOrdinal)),
+      eq(attempts.status, "terminal"), inArray(attempts.catalogId, [...catalogIds]), sql`${calls.semanticCoordinate}->>'slot' = ${plan.slot}`)).orderBy(asc(attempts.attemptOrdinal)),
   ]);
   if (queries.length !== plan.queryCount) throw new Error("Puzzler lookup history differs from its decision plan");
   const completed: HistoryEntry[] = [], repairs: HistoryEntry[] = [];
@@ -480,7 +481,7 @@ async function priorSeatTurns(
   gameId: string,
   plan: PackageDecisionPlan,
   currentBaseHead: number | undefined,
-  catalogId: string,
+  catalogIds: readonly string[],
   expectedSystemPrompt: string,
 ): Promise<PriorTurnEntry[]> {
   if (currentBaseHead === undefined || currentBaseHead <= 0) return [];
@@ -519,7 +520,7 @@ async function priorSeatTurns(
       and(
         eq(calls.gameId, gameId),
         eq(calls.actorId, plan.actorId),
-        eq(attempts.catalogId, catalogId),
+        inArray(attempts.catalogId, [...catalogIds]),
         eq(attempts.status, "terminal"),
         eq(attempts.outcomeKind, "usable"),
         sql`${calls.acceptedAttemptId} = ${attempts.id}`,
@@ -704,8 +705,11 @@ export async function executePackageProviderDecision(
 ): Promise<PackageProviderDecisionResult> {
   const { db, gameId, epoch, artifact: competition, input, signal } = run;
   const seat = input.seats.find(item => item.id === plan.actorId);
-  if (!seat?.providerRoute || seat.providerRoute.catalogId !== seat.model) throw new Error("Missing frozen contestant route");
-  const runtimes = options?.runtimes ?? createLlmProviderRuntimesFromEnv([seat.providerRoute], process.env, {
+  const seatRoutes = seat ? seatProviderRoutes(seat) : [];
+  if (!seat || !seatRoutes.length || seatRoutes[0]?.catalogId !== seat.model) throw new Error("Missing frozen contestant route");
+  const allowedCatalogIds = seatRoutes.map(route => route.catalogId);
+  const allowedCatalogSet = new Set(allowedCatalogIds);
+  const runtimes = options?.runtimes ?? createLlmProviderRuntimesFromEnv(seatRoutes, process.env, {
     timeout: providerRequestTimeoutMs(process.env), openAIServiceTier: "auto", safetyIdentifier: gameSafetyIdentifier(gameId),
   });
   if (!runtimes?.length) throw new Error("No configured runtime for the frozen model");
@@ -724,7 +728,7 @@ export async function executePackageProviderDecision(
   const base = createApiProviderExecutionHooks(db, { gameId, ownerEpoch: epoch, captureBeforeValidation: true });
   const call = new ProviderExecutionCoordinator({ hooks: { ...base,
     onReserve: async intent => {
-      if (intent.preparedRequest.catalogId !== seat.model) throw new Error("Puzzler model route changed");
+      if (!intent.preparedRequest.catalogId || !allowedCatalogSet.has(intent.preparedRequest.catalogId)) throw new Error("Puzzler model route changed");
       if (input.maxProviderCostUsd !== undefined) {
         // The final admitted call may cross the threshold. Accounting runs for every match.
         const [cost] = await db.select().from(schema.gameCostRollups).where(and(eq(schema.gameCostRollups.gameId, gameId), eq(schema.gameCostRollups.rollupScope, "game")));
@@ -736,10 +740,10 @@ export async function executePackageProviderDecision(
   } }).startCall({ gameId, ownerEpoch: epoch, actor: { id: seat.id, name: seat.name, role: "player" }, action: `puzzler.${plan.kind}`,
     semantic: { version: 1, kind: "puzzler_action", packageDigest: competition.packageDigest, inputHash: canonicalDigest(plan), slot: plan.slot, subcallOrdinal: plan.queryCount } });
 
-  const readHistory = () => turnHistory(db, gameId, competition.packageDigest, plan, seat.model, images);
+  const readHistory = () => turnHistory(db, gameId, competition.packageDigest, plan, allowedCatalogIds, images);
   let [history, priorTurns] = await Promise.all([
     readHistory(),
-    priorSeatTurns(db, gameId, plan, currentBaseHead, seat.model, systemPrompt),
+    priorSeatTurns(db, gameId, plan, currentBaseHead, allowedCatalogIds, systemPrompt),
   ]);
 
   let toolExecutor: ModelToolExecutor | undefined;
@@ -841,7 +845,7 @@ export async function executePackageProviderDecision(
       promptCache: { key: promptCacheKey, ttl: "30m" },
       ...(plan.character && { compactionCharacter: puzzlerCompactionCharacter(plan.character) }),
       ...(toolExecutor && { toolExecutor }),
-      result: { kind: "structured", artifact, ...(runtimes[0]?.providerProfileId === "anthropic" && { fieldBounds: "host-validated" }) },
+      result: { kind: "structured", artifact, ...(runtimes.some(runtime => runtime.providerProfileId === "anthropic") && { fieldBounds: "host-validated" }) },
       outputTokenLimit: 4096,
       ...(reasoning && { reasoning }),
     },

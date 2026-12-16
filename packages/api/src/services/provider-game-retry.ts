@@ -2,12 +2,14 @@ import { and, eq } from "drizzle-orm";
 import { providerLogicalCallId, ProviderCircuitOpenError, type ProviderDeferredError } from "@influence/engine";
 import { schema, type DrizzleDB } from "../db/index.js";
 
-interface ProviderRetry {
+export interface ProviderRetry {
   logicalCallId: string;
   attempt: number;
   readyAt: string;
   code: string;
 }
+
+export type DeferProviderGameResult = "deferred" | "suspended" | "noop";
 
 export function providerRetryPending(config: string, now = Date.now()): boolean {
   const retry = (JSON.parse(config) as { providerRetry?: ProviderRetry }).providerRetry;
@@ -20,17 +22,17 @@ export async function deferProviderGame(
   gameId: string,
   ownerEpoch: string,
   error: ProviderDeferredError,
-): Promise<void> {
-  await db.transaction(async tx => {
+): Promise<DeferProviderGameResult> {
+  return db.transaction(async tx => {
     const [game] = await tx.select().from(schema.games)
       .where(eq(schema.games.id, gameId)).for("no key update");
-    if (!game || game.status !== "in_progress") return;
+    if (!game || game.status !== "in_progress") return "noop";
     const [owner] = await tx.select().from(schema.gameRunOwners).where(and(
       eq(schema.gameRunOwners.gameId, gameId),
       eq(schema.gameRunOwners.ownerEpoch, ownerEpoch),
       eq(schema.gameRunOwners.status, "active"),
     )).for("no key update");
-    if (!owner || (owner.expiresAt && Date.parse(owner.expiresAt) <= Date.now())) return;
+    if (!owner || (owner.expiresAt && Date.parse(owner.expiresAt) <= Date.now())) return "noop";
 
     const config = JSON.parse(game.config) as Record<string, unknown> & { providerRetry?: ProviderRetry };
     const logicalCallId = providerLogicalCallId(gameId, error.coordinate);
@@ -56,5 +58,6 @@ export async function deferProviderGame(
       failureReason: suspend ? "provider_execution_suspended" : "provider_execution_deferred",
       failureDetails: { ...retry },
     }).where(eq(schema.gameRunOwners.id, owner.id));
+    return suspend ? "suspended" : "deferred";
   });
 }
