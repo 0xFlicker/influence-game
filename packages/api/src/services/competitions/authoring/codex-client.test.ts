@@ -3,7 +3,7 @@ import OpenAI from "openai-agents-sdk";
 import { maxPackageBytes } from "../portable-package";
 import { codexCharge } from "./codex-build";
 import {
-  implementationRequest, normalizeCodexItem, openWorkspace, runImplementation, salvageWipSnapshot,
+  implementationRequest, normalizeCodexEvent, normalizeCodexItem, openWorkspace, runImplementation, salvageWipSnapshot,
   type CodexWorkspace, type LiveCodexProgress,
 } from "./codex-client";
 
@@ -295,6 +295,101 @@ test("salvageWipSnapshot dispatches a bounded snapshot turn and harvests outputs
   expect(out.draft).toEqual(draft);
   expect(out.turnId).toBe("turn_salvage");
   expect(out.spendConsumedCents).toBe(280);
+});
+
+test("live SSE events.stream normalizes in-turn command_execution, reasoning_summary_text.done, and environment.ready events", async () => {
+  const cmdAdded = {
+    type: "agent.session.turn.item.added",
+    event_id: "ev_1",
+    session_id: session.id,
+    turn_id: turn.id,
+    output_index: 0,
+    item: {
+      id: "cmd_live_1", type: "command_execution", turn_id: turn.id, status: "in_progress",
+      command: "./house check", cwd: "/workspace", duration_ms: null, exit_code: null, output: null,
+    },
+  };
+  const cmdDone = {
+    type: "agent.session.turn.item.done",
+    event_id: "ev_2",
+    session_id: session.id,
+    turn_id: turn.id,
+    output_index: 0,
+    item: {
+      id: "cmd_live_1", type: "command_execution", turn_id: turn.id, status: "completed",
+      command: "./house check", cwd: "/workspace", duration_ms: 850, exit_code: 0, output: "{\"ok\":true}",
+    },
+  };
+  const reasonDone = {
+    type: "agent.session.turn.reasoning_summary_text.done",
+    event_id: "ev_3",
+    session_id: session.id,
+    turn_id: turn.id,
+    item_id: "rs_live_1",
+    summary_index: 0,
+    text: "Checking invariant for hidden auction rounds.",
+  };
+  const envReady = {
+    type: "agent.session.environment.ready",
+    event_id: "ev_4",
+    session_id: session.id,
+  };
+  expect(normalizeCodexEvent(cmdAdded as never, "authoring", "engine")).toMatchObject({
+    id: "codex:cmd_live_1", kind: "command", status: "in_progress", title: "./house check",
+  });
+  expect(normalizeCodexEvent(cmdDone as never, "authoring", "engine")).toMatchObject({
+    id: "codex:cmd_live_1", kind: "command", status: "completed", exitCode: 0, output: "{\"ok\":true}",
+  });
+  expect(normalizeCodexEvent(reasonDone as never, "authoring", "engine")).toMatchObject({
+    id: "codex:rs_live_1", kind: "reasoning", text: "Checking invariant for hidden auction rounds.",
+  });
+  expect(normalizeCodexEvent(envReady as never, "authoring", "engine")).toMatchObject({
+    kind: "stage", title: "Sandbox container ready",
+  });
+
+  const sseBody = [cmdAdded, cmdDone, reasonDone]
+    .map(ev => `event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`)
+    .join("");
+  const streamed: LiveCodexProgress[] = [];
+  let turnRetrieves = 0;
+  const sdk = new OpenAI({
+    baseURL: "https://offline.invalid",
+    apiKey: "test",
+    maxRetries: 0,
+    fetch: async (url, init) => {
+      const req = url instanceof Request ? url : new Request(String(url), init);
+      const pathname = new URL(req.url).pathname;
+      if (pathname.endsWith("/events") && req.method === "GET") {
+        return new Response(sseBody, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      }
+      if (pathname.endsWith("/turns")) return Response.json(page({ ...turn, status: "in_progress" }));
+      if (pathname.includes("/turns/")) {
+        turnRetrieves++;
+        return Response.json(turnRetrieves === 1 ? { ...turn, status: "in_progress" } : turn);
+      }
+      if (pathname.endsWith("/items")) return Response.json(page());
+      if (pathname.endsWith("/artifacts")) return Response.json(page(submission));
+      if (pathname.endsWith("/content")) return Response.json(draft);
+      return Response.json(session);
+    },
+  });
+  const res = await runImplementation(
+    sdk.beta.agents.sessions,
+    workspace,
+    "build",
+    new AbortController().signal,
+    false,
+    {
+      stage: "authoring",
+      phase: "engine",
+      streamEvents: true,
+      onProgress: async update => { streamed.push(update); },
+    },
+  );
+  expect(res).toHaveProperty("draft", draft);
+  const allEntries = streamed.flatMap(u => u.entries);
+  expect(allEntries.some(e => e.id === "codex:cmd_live_1" && e.status === "completed")).toBe(true);
+  expect(allEntries.some(e => e.id === "codex:rs_live_1")).toBe(true);
 });
 
 test("batch usage does not imply a long-context call or double-count delayed spend", async () => {

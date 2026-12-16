@@ -1,5 +1,5 @@
 import OpenAI from "openai-agents-sdk";
-import type { AgentSessionItem } from "openai-agents-sdk/resources/beta/agents/agents";
+import type { AgentSessionEvent, AgentSessionItem } from "openai-agents-sdk/resources/beta/agents/agents";
 import type { Turn } from "openai-agents-sdk/resources/beta/agents/sessions/turns/turns";
 import { maxPackageBytes } from "../portable-package";
 import { decodeDraft, type SourceDraft } from "./author-contract";
@@ -253,6 +253,44 @@ export function normalizeCodexItem(
   return { settled: true, entry: null };
 }
 
+export function normalizeCodexEvent(
+  event: AgentSessionEvent,
+  stage: string,
+  phase?: string,
+): BuildActivityEntry | null {
+  if (event.type === "agent.session.turn.item.added" || event.type === "agent.session.turn.item.done") {
+    return normalizeCodexItem(event.item as AgentSessionItem, stage, phase).entry;
+  }
+  const now = new Date().toISOString();
+  if (event.type === "agent.session.turn.reasoning_summary_text.done") {
+    const text = event.text.trim();
+    if (!text) return null;
+    return {
+      id: `codex:${event.item_id}`,
+      at: now,
+      stage,
+      phase,
+      ...(event.turn_id ? { turnId: event.turn_id } : {}),
+      kind: "reasoning",
+      status: "completed",
+      title: "Reasoning summary",
+      text,
+    };
+  }
+  if (event.type === "agent.session.environment.ready") {
+    return {
+      id: `codex:env:ready:${event.event_id}`,
+      at: now,
+      stage,
+      phase,
+      kind: "stage",
+      status: "completed",
+      title: "Sandbox container ready",
+    };
+  }
+  return null;
+}
+
 export interface LiveCodexControls {
   deadlineMs: number;
   pauseRequested?: boolean;
@@ -278,6 +316,8 @@ export interface RunImplementationOptions {
   stage?: string;
   phase?: string;
   initialItemCursor?: string;
+  /** Subscribe to OpenAI `sessions.events.stream` for real-time in-turn commands, reasoning, and messages. */
+  streamEvents?: boolean;
   checkControls?: () => Promise<LiveCodexControls>;
   onProgress?: (progress: LiveCodexProgress) => Promise<void>;
 }
@@ -326,8 +366,85 @@ export async function runImplementation(
   const unsettled = (item?: Turn) => item?.status === "queued" || item?.status === "in_progress" || item?.status === "waiting";
   let cancelSent = false;
   let settledCursor = hooks?.initialItemCursor;
+
+  // Real-time SSE stream for in-turn items (OpenAI `sessions.items.list` only publishes items after a turn settles).
+  const streamAbort = new AbortController();
+  const pendingStreamEntries = new Map<string, BuildActivityEntry>();
+  let streamFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  let flushChain: Promise<void> = Promise.resolve();
+
+  const flushStreamEntries = (force = false) => {
+    if (!hooks?.onProgress) return flushChain;
+    if (streamFlushTimer) {
+      clearTimeout(streamFlushTimer);
+      streamFlushTimer = null;
+    }
+    if (pendingStreamEntries.size === 0) return flushChain;
+    const batch = Array.from(pendingStreamEntries.values());
+    pendingStreamEntries.clear();
+    const onProgress = hooks.onProgress;
+    flushChain = flushChain.then(async () => {
+      try {
+        await onProgress({
+          entries: batch,
+          lastCodexItemId: settledCursor,
+          turnId: turn?.id,
+        });
+      } catch {
+        // Telemetry persistence failures must not abort a paid sandbox turn.
+      }
+    });
+    if (force) return flushChain;
+    return flushChain;
+  };
+
+  const enqueueStreamEntry = (entry: BuildActivityEntry) => {
+    pendingStreamEntries.set(entry.id, entry);
+    if (!streamFlushTimer) {
+      streamFlushTimer = setTimeout(() => {
+        streamFlushTimer = null;
+        void flushStreamEntries();
+      }, 900);
+    }
+  };
+
+  const sleepAbortable = (ms: number, abortSignal: AbortSignal) => new Promise<void>(resolve => {
+    if (abortSignal.aborted) { resolve(); return; }
+    const timer = setTimeout(() => {
+      abortSignal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    abortSignal.addEventListener("abort", onAbort, { once: true });
+  });
+
+  let eventStreamTask: Promise<void> | null = null;
+  if (hooks?.streamEvents && hooks.onProgress && !stopping() && (!turn || unsettled(turn))) {
+    const combinedSignal = AbortSignal.any([signal, streamAbort.signal]);
+    eventStreamTask = (async () => {
+      while (!combinedSignal.aborted) {
+        try {
+          const stream = await client.events.stream(id, { include_obfuscation: false }, { signal: combinedSignal });
+          for await (const event of stream) {
+            if (combinedSignal.aborted) break;
+            const entry = normalizeCodexEvent(event, hooks.stage ?? "authoring", hooks.phase);
+            if (entry) enqueueStreamEntry(entry);
+          }
+        } catch {
+          // Transient SSE disconnects or unsupported endpoints fall back cleanly to turn polling + end-of-turn backfill.
+        }
+        if (combinedSignal.aborted) break;
+        await sleepAbortable(3000, combinedSignal);
+      }
+    })();
+  }
+
   const pollItemsAndReport = async (sessionSnapshot?: Awaited<ReturnType<Sessions["retrieve"]>>, turnId?: string) => {
     if (!hooks?.onProgress) return;
+    await flushStreamEntries(true);
     const entries: BuildActivityEntry[] = [];
     let nextSettledCursor = settledCursor;
     let hitUnsettled = false;
@@ -373,28 +490,38 @@ export async function runImplementation(
     }
   };
 
-  while (!turn || unsettled(turn)) {
-    signal.throwIfAborted();
-    await refreshControls();
-    if (stopping() || turn?.status === "waiting") {
-      if (!turn) break;
-      if (!cancelSent) {
-        await client.events.create(id, { events: [{ type: "agent.session.input.cancel" }] }, options);
-        cancelSent = true;
+  try {
+    while (!turn || unsettled(turn)) {
+      signal.throwIfAborted();
+      await refreshControls();
+      if (stopping() || turn?.status === "waiting") {
+        if (!turn) break;
+        if (!cancelSent) {
+          await client.events.create(id, { events: [{ type: "agent.session.input.cancel" }] }, options);
+          cancelSent = true;
+        }
+      }
+      turn = turn ? await client.turns.retrieve(turn.id, { session_id: id }, options) : await next();
+      if (!turn || unsettled(turn)) {
+        if (cancelSent) { await Bun.sleep(1500); continue; }
+        const session = await client.retrieve(id, options);
+        await pollItemsAndReport(session, turn?.id);
+        if (["failed", "budget_reached"].includes(session.status) && !turn) break;
+        if (session.status === "requires_action" && turn) {
+          await client.events.create(id, { events: [{ type: "agent.session.input.cancel" }] }, options);
+          cancelSent = true;
+        }
+        await Bun.sleep(4000);
       }
     }
-    turn = turn ? await client.turns.retrieve(turn.id, { session_id: id }, options) : await next();
-    if (!turn || unsettled(turn)) {
-      if (cancelSent) { await Bun.sleep(1500); continue; }
-      const session = await client.retrieve(id, options);
-      await pollItemsAndReport(session, turn?.id);
-      if (["failed", "budget_reached"].includes(session.status) && !turn) break;
-      if (session.status === "requires_action" && turn) {
-        await client.events.create(id, { events: [{ type: "agent.session.input.cancel" }] }, options);
-        cancelSent = true;
-      }
-      await Bun.sleep(4000);
+  } finally {
+    streamAbort.abort();
+    if (streamFlushTimer) {
+      clearTimeout(streamFlushTimer);
+      streamFlushTimer = null;
     }
+    await eventStreamTask?.catch(() => {});
+    await flushStreamEntries(true);
   }
   const session = await client.retrieve(id, options);
   await pollItemsAndReport(session, turn?.id);

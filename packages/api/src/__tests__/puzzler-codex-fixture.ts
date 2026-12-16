@@ -43,6 +43,9 @@ export function hostedTransport(drafts: unknown[]) {
       return Response.json({ deleted: true });
     }
     if (!kind) return Response.json({ status: "idle", agent: { model: "gpt-6.1-terra" }, spend_control: { consumed: null } });
+    if (kind === "events" && req.method === "GET") {
+      return new Response("", { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    }
     if (kind === "events") {
       messages.push({ session: id, key: req.headers.get("Idempotency-Key"), body: await req.text() });
       const turn = { id: "turn_" + messages.length, session_id: id, status: "completed",

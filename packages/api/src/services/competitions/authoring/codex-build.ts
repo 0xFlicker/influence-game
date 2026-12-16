@@ -244,6 +244,11 @@ export async function runCodexSubmission(db: DrizzleDB, session: CodexSession, s
   }
 
   if (!progress.codex) {
+    const existingRuntime = trackRuntime ? await readBuildRuntime(db, buildId) : null;
+    const existingDeadlineMs = existingRuntime?.workspaceDeadlineAt?.getTime();
+    const effectiveWindowMs = existingDeadlineMs && existingDeadlineMs > Date.now()
+      ? existingDeadlineMs - Date.now()
+      : workspaceMs;
     if (trackRuntime) {
       await appendBuildActivity(db, buildId, [{
         id: `workspace:open:${Date.now()}`,
@@ -252,7 +257,7 @@ export async function runCodexSubmission(db: DrizzleDB, session: CodexSession, s
         phase: state.costPhase,
         kind: "stage",
         status: "in_progress",
-        title: `Starting Codex sandbox (${Math.round(workspaceMs / 60_000)}m window)`,
+        title: `Starting Codex sandbox (${Math.max(1, Math.round(effectiveWindowMs / 60_000))}m window)`,
         text: `Model ${targetModel} · reasoning ${targetReasoning}`,
       }], {
         liveStep: "Starting Codex sandbox",
@@ -264,7 +269,9 @@ export async function runCodexSubmission(db: DrizzleDB, session: CodexSession, s
     const files = await state.files();
     signal.throwIfAborted();
     const id = await openWorkspace(client, buildId, files, remaining, signal, state.task, targetModel, targetReasoning);
-    const deadlineMs = Date.now() + workspaceMs;
+    const deadlineMs = existingDeadlineMs && existingDeadlineMs > Date.now()
+      ? existingDeadlineMs
+      : Date.now() + workspaceMs;
     progress.codex = {
       id,
       deadline: deadlineMs,
@@ -364,6 +371,7 @@ export async function runCodexSubmission(db: DrizzleDB, session: CodexSession, s
   const baseCostBeforeWorkspace = Math.max(0, progress.estimatedCostUsd - workspace.accounted);
   const initialActivityDoc = trackRuntime ? await readBuildActivityDoc(db, buildId) : undefined;
   let lastProgressFlushAt = 0;
+  let highWaterLiveTotalUsd = progress.estimatedCostUsd;
 
   // For presentation feedback (non-build-runtime), preserve the bounded AbortSignal.timeout.
   // For full builds (trackRuntime = true), live DB-backed deadlines allow live "+15m/+30m" extension without aborting!
@@ -383,6 +391,7 @@ export async function runCodexSubmission(db: DrizzleDB, session: CodexSession, s
             stage: "authoring",
             phase: state.costPhase,
             initialItemCursor: initialActivityDoc?.lastCodexItemId,
+            streamEvents: true,
             checkControls: async () => {
               const [runtime, [buildRow]] = await Promise.all([
                 readBuildRuntime(db, buildId),
@@ -402,8 +411,14 @@ export async function runCodexSubmission(db: DrizzleDB, session: CodexSession, s
               const hasNewEntries = update.entries.length > 0;
               if (!hasNewEntries && now - lastProgressFlushAt < 10_000) return;
               lastProgressFlushAt = now;
-              const liveReportedUsd = update.spendConsumedCents != null ? update.spendConsumedCents / 100 : 0;
-              const liveTotalUsd = Math.max(progress.estimatedCostUsd, baseCostBeforeWorkspace + Math.max(workspace.accounted, liveReportedUsd));
+              const hasSpendSample = update.spendConsumedCents !== undefined && update.spendConsumedCents !== null;
+              if (hasSpendSample) {
+                const liveReportedUsd = update.spendConsumedCents! / 100;
+                highWaterLiveTotalUsd = Math.max(
+                  highWaterLiveTotalUsd,
+                  baseCostBeforeWorkspace + Math.max(workspace.accounted, liveReportedUsd),
+                );
+              }
               const lastCmd = [...update.entries].reverse().find(item => item.kind === "command");
               const liveStep = lastCmd
                 ? (lastCmd.status === "in_progress" ? `Running: ${lastCmd.title}` : `Ran: ${lastCmd.title}`)
@@ -412,7 +427,7 @@ export async function runCodexSubmission(db: DrizzleDB, session: CodexSession, s
                 ...(liveStep ? { liveStep } : {}),
                 ...(lastCmd?.command ? { liveLastCommand: lastCmd.command } : {}),
                 ...(update.lastCodexItemId ? { lastCodexItemId: update.lastCodexItemId } : {}),
-                liveSpendMicrousd: Math.round(liveTotalUsd * 1_000_000),
+                ...(hasSpendSample ? { liveSpendMicrousd: Math.round(highWaterLiveTotalUsd * 1_000_000) } : {}),
                 ...(update.usage ? { liveTokens: update.usage } : {}),
                 workspaceExpiresAt: new Date(now + HOSTED_WORKSPACE_IDLE_MINUTES * 60_000),
               });
