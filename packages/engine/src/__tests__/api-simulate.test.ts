@@ -27,6 +27,12 @@ describe("API-backed simulation config", () => {
     expect(catalogIdFromProviderAndModel(args.provider, args.model)).toBe("google:gemini-3.5-flash-lite");
     expect(catalogIdFromProviderAndModel("google", "gemini-4-hydrogen")).toBe("google:gemini-4-hydrogen");
   });
+  it("routes the Meta Muse convenience flag to Meta Muse Ember 1.1", () => {
+    const args = parseArgs(["--provider", "meta-muse"], {});
+    expect(args.provider).toBe("meta-muse");
+    expect(catalogIdFromProviderAndModel(args.provider, args.model)).toBe("meta-muse:muse-ember-1.1");
+    expect(catalogIdFromProviderAndModel("meta-muse", "muse-spark-1.3")).toBe("meta-muse:muse-spark-1.3");
+  });
 
   it("defaults new API simulation games to the shared six-player minimum", () => {
     const args = parseArgs([], {});

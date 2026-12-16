@@ -483,6 +483,19 @@ describe("whole-revision moderation decisions", () => {
       modelPreference: { catalogId: "meta-muse:muse-ember-1.1", reasoningPolicy: "high" },
     });
   });
+  test("accepting a pre-migration Spark 1.3 Contributor revision upgrades to Ember 1.1", async () => {
+    const first = await create();
+    await db.update(schema.agentProfiles).set({
+      modelPreference: { catalogId: "meta-muse:muse-spark-1.3-contributor", reasoningPolicy: "low" },
+    }).where(eq(schema.agentProfiles.id, first.profile.id));
+    const pending = await edit(first.profile.id, "Pre-migration Spark Contributor draft");
+    await db.update(schema.agentProfiles).set({ modelPreference: "default" }).where(eq(schema.agentProfiles.id, first.profile.id));
+    await decideModerationReview(db, moderator, await command(pending.receipt.moderationRecordId!, "accept"));
+    expect(await profile(first.profile.id)).toMatchObject({
+      contentRevisionId: pending.profile.latestContentRevisionId,
+      modelPreference: { catalogId: "meta-muse:muse-ember-1.1", reasoningPolicy: "low" },
+    });
+  });
   test("decision persistence failure rolls publication, ratings and audit back together", async () => {
     const first = await create();
     const second = await edit(first.profile.id, "Second");

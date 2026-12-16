@@ -36,11 +36,11 @@ describe("provider model inventory", () => {
     ]);
     expect(inventory.models.some(model => model.catalogId === "katana:deepseek-v4-flash")).toBe(true);
   });
-  test("ordinary users receive free Haiku, Ember 1.1, and Google Flash-Lite alongside existing choices, without premium Claude, Ember 1.0, or GLM", async () => {
+  test("ordinary users receive free Haiku, Ember 1.1, and Google Flash-Lite alongside existing choices, without premium Claude, Ember 1.0, Spark Contributor, or GLM", async () => {
     const inventory = await providerModelInventory({ ANTHROPIC_API_KEY: "fixture", OPENAI_API_KEY: "fixture", API_KAT_IMGNAI_KEY: "fixture", API_KAT_IMGNAI_SECRET: "fixture", META_MUSE_API_KEY: "fixture", GEMINI_API_KEY: "fixture" }, false,
       async provider => provider === "anthropic" ? ["claude-haiku-5-5", "claude-sonnet-5-5"] : provider === "openai" ? ["gpt-6-luna"] : provider === "katana" ? ["glm-5-3-flash-private", "deepseek-v4-flash"] : provider === "google" ? ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-4-carbon"] : ["muse-spark-1.3-contributor", "muse-ember-1.0", "muse-ember-1.1"]);
     expect(inventory.models.map(model => model.catalogId).sort()).toEqual([
-      "anthropic:claude-haiku-5-5", "google:gemini-3.1-flash-lite", "google:gemini-3.5-flash-lite", "katana:deepseek-v4-flash", "meta-muse:muse-ember-1.1", "meta-muse:muse-spark-1.3-contributor", "openai:gpt-6-luna",
+      "anthropic:claude-haiku-5-5", "google:gemini-3.1-flash-lite", "google:gemini-3.5-flash-lite", "katana:deepseek-v4-flash", "meta-muse:muse-ember-1.1", "openai:gpt-6-luna",
     ]);
     expect(inventory.models.find(model => model.catalogId === "google:gemini-3.5-flash-lite")).toMatchObject({ configured: true, available: true, experimental: true });
     expect(inventory.models.find(model => model.catalogId === "meta-muse:muse-ember-1.1")).toMatchObject({ configured: true, available: true, experimental: false });
@@ -197,7 +197,18 @@ describe("provider model inventory", () => {
     };
     expect(body.status).toBe("complete");
     expect(body.models.find((model) => model.catalogId === "meta-muse:muse-spark-1.3-contributor"))
-      .toMatchObject({ configured: true, available: true });
+      .toMatchObject({
+        configured: true,
+        available: true,
+        experimental: true,
+        metadata: {
+          documented: {
+            checkedAt: "2026-12-15",
+            retired: true,
+            deprecation: { retirementDate: "2026-12-16", replacementModelId: "muse-spark-1.3" },
+          },
+        },
+      });
     expect(body.models.find((model) => model.catalogId === "meta-muse:muse-wonder-1.0"))
       .toMatchObject({ configured: true, available: true });
     expect(body.models.find((model) => model.catalogId === "meta-muse:muse-ember-1.0"))

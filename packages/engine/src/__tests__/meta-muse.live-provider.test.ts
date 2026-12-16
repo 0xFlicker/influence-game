@@ -10,7 +10,7 @@ import { createExactStructuredOutputArtifact } from "../structured-output";
 /**
  * Opt-in paid qualification for the Meta Muse adapter. Run with:
  * doppler run --project social-strategy-agent --config dev -- bun run test:live-provider
- * Uses the Contributor model (cheapest) for generation probes.
+ * Uses Muse Ember 1.1 (cheapest active Meta model) for generation probes.
  */
 
 const voteArtifact = createExactStructuredOutputArtifact<
@@ -100,13 +100,13 @@ describe("Meta Muse adapter (live provider)", () => {
     if (!config) throw new Error("Meta Muse live-provider tests require META_MUSE_API_KEY.");
     const listed = (await config.client.models.list()).data.map((model) => model.id);
     expect(listed).toContain("muse-spark-1.3");
-    expect(listed).toContain("muse-spark-1.3-contributor");
+    expect(listed).toContain("muse-ember-1.1");
     expect(listed).toContain("muse-wonder-1.0");
     expect(listed).toContain("muse-ember-1.0");
   }, 30_000);
 
   it("returns text through the Responses adapter", async () => {
-    const text = await execute<string>(metaRuntime("meta-muse:muse-spark-1.3-contributor"), {
+    const text = await execute<string>(metaRuntime("meta-muse:muse-ember-1.1"), {
       messages: [{ role: "user", content: "Reply with exactly: OK" }],
       result: { kind: "text" },
       outputTokenLimit: 2_048,
@@ -116,7 +116,7 @@ describe("Meta Muse adapter (live provider)", () => {
   }, 120_000);
 
   it("decodes an exact tool vote under auto tool choice", async () => {
-    const value = await execute<{ target: string }>(metaRuntime("meta-muse:muse-spark-1.3-contributor"), {
+    const value = await execute<{ target: string }>(metaRuntime("meta-muse:muse-ember-1.1"), {
       messages,
       result: { kind: "structured", artifact: voteArtifact },
       outputTokenLimit: 2_048,
@@ -126,7 +126,7 @@ describe("Meta Muse adapter (live provider)", () => {
   }, 120_000);
 
   it("decodes strict structured output", async () => {
-    const value = await execute<{ target: string }>(metaRuntime("meta-muse:muse-spark-1.3-contributor"), {
+    const value = await execute<{ target: string }>(metaRuntime("meta-muse:muse-ember-1.1"), {
       messages,
       result: { kind: "structured", artifact: voteArtifact },
       outputTokenLimit: 2_048,

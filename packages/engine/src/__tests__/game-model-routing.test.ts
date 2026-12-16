@@ -8,7 +8,7 @@ import { modelCatalogEntryById } from "../model-catalog";
 import { preferredClaudeCatalogId } from "../claude-routing";
 
 const policy = () => normalizeGameModelRouting({ version: 1, defaultManifest: [{ catalogId: "openai:gpt-6-luna" }, { catalogId: "katana:deepseek-v4-flash", maxCallsPerGame: 5 }],
-  houseManifest: [{ catalogId: "meta-muse:muse-spark-1.3-contributor" }, { catalogId: "katana:deepseek-v4-flash", maxCallsPerGame: 2 }], overrides: {}, excludedCatalogIds: [] });
+  houseManifest: [{ catalogId: "meta-muse:muse-ember-1.1" }, { catalogId: "katana:deepseek-v4-flash", maxCallsPerGame: 2 }], overrides: {}, excludedCatalogIds: [] });
 
 describe("frozen game model routing", () => {
   test("retirement blocks new selections and sealing on the UTC cutoff while existing routes remain authoritative", () => {
@@ -40,6 +40,32 @@ describe("frozen game model routing", () => {
     } finally {
       setSystemTime();
     }
+  });
+
+  test("retired Meta Muse Spark 1.3 Contributor blocks new selections while frozen routes remain authoritative", () => {
+    const retired = { catalogId: "meta-muse:muse-spark-1.3-contributor" };
+    const error = /retired on 2026-12-16.*meta-muse:muse-spark-1.3/;
+    try {
+      setSystemTime(new Date("2026-12-15T12:00:00.000Z"));
+      expect(() => assertModelEntitlement(retired, false)).toThrow(error);
+      expect(() => assertModelEntitlement(retired, true)).toThrow(error);
+      expect(() => assertCurrentGameModelRouting(normalizeGameModelRouting({ ...policy(), houseManifest: [retired] }))).toThrow(error);
+      expect(() => sealGameModelRouting(policy(), [{ id: "seat", preference: retired }])).toThrow(error);
+    } finally {
+      setSystemTime();
+    }
+    const historical = sealGameModelRouting(policy(), [{ id: "seat", preference: "default" }]);
+    const route = historical.frozenRoutes!.contestants.seat![0]!;
+    const model = modelCatalogEntryById(retired.catalogId)!;
+    historical.frozenRoutes!.contestants.seat = [{
+      ...route,
+      catalogId: retired.catalogId,
+      modelId: model.modelId,
+      model,
+      providerProfile: { ...route.providerProfile, id: model.providerProfileId },
+    }];
+    expect(actorProviderManifest({ modelRouting: historical }, { id: "seat", role: "player" })[0]!.catalogId).toBe(retired.catalogId);
+    expect(gameModelPolicy({ modelRouting: historical })).toBe(historical);
   });
 
   test("new Claude choices require the latest native family while historical routes remain readable", () => {
@@ -95,12 +121,12 @@ describe("frozen game model routing", () => {
     const config = { modelRouting: sealed };
     expect(actorProviderManifest(config, { id: "a", role: "player" })[0]!.catalogId).toBe("openai:gpt-6-luna");
     expect(actorProviderManifest(config, { id: "b", role: "juror" })[0]!.catalogId).toBe("katana:glm-5-3-flash-private");
-    expect(actorProviderManifest(config, { role: "house" })[0]!.catalogId).toBe("meta-muse:muse-spark-1.3-contributor");
+    expect(actorProviderManifest(config, { role: "house" })[0]!.catalogId).toBe("meta-muse:muse-ember-1.1");
     expect(() => actorProviderManifest(config, { id: "outsider", role: "player" })).toThrow("Corrupt");
     expect(() => sealGameModelRouting(sealed, [])).toThrow("already sealed");
   });
   test("eight provider-qualified models remain distinct through serialization and resume", () => {
-    const ids = ["openai:gpt-6-luna", "katana:glm-5-3-flash-private", "katana:deepseek-v4-flash", "meta-muse:muse-spark-1.3-contributor", "openai:gpt-6.1-terra", "xai:grok-4.6", "katana:q-naifu-a3b", "custom-openai-compatible:experimental"];
+    const ids = ["openai:gpt-6-luna", "katana:glm-5-3-flash-private", "katana:deepseek-v4-flash", "meta-muse:muse-ember-1.1", "openai:gpt-6.1-terra", "xai:grok-4.6", "katana:q-naifu-a3b", "custom-openai-compatible:experimental"];
     const sealed = sealGameModelRouting(policy(), ids.map((catalogId, i) => ({ id: `seat-${i}`, preference: { catalogId } })));
     const config = JSON.parse(JSON.stringify({ modelRouting: sealed }));
     ids.forEach((catalogId, i) => expect(actorProviderManifest(config, { id: `seat-${i}`, role: "player" })[0]!.catalogId).toBe(catalogId));

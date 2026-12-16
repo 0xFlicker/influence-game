@@ -342,7 +342,7 @@ export function catalogIdFromProviderAndModel(
   if (provider === "xai") return "xai:grok-4.3";
   if (provider === "anthropic") return "anthropic:claude-haiku-5-5";
   if (provider === "google") return "google:gemini-3.5-flash-lite";
-  if (provider === "meta-muse") return "meta-muse:muse-spark-1.3-contributor";
+  if (provider === "meta-muse") return "meta-muse:muse-ember-1.1";
   if (provider === "custom-openai-compatible") {
     throw new Error("--model is required for --provider custom-openai-compatible");
   }
