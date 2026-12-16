@@ -136,6 +136,16 @@ test("Puzzler operator access follows the current session across administration,
     await act(() => client.refetchQueries({ queryKey: ["puzzler-access"] }));
     await view.findByText("Competition workspace");
     expect(view.getAllByText("Puzzler").length).toBeGreaterThan(0);
+
+    // Navigating across Puzzler sub-routes keeps AdminShell mounted (no loading flash/cache wipe) while re-verifying access.
+    const accessCallsBeforeNav = requests.filter(url => url === "/api/admin/puzzler/access").length;
+    path = "/admin/puzzler/games/ferry/matches";
+    view.rerender(ui("operator"));
+    expect(view.queryByText("Connecting to administration…")).toBeNull();
+    expect(view.getByText("Competition workspace")).toBeDefined();
+    await act(async () => { await Promise.resolve(); });
+    expect(requests.filter(url => url === "/api/admin/puzzler/access").length).toBeGreaterThan(accessCallsBeforeNav);
+
     allowed = false;
     await act(() => client.refetchQueries({ queryKey: ["puzzler-access"] }));
     await view.findByText("You do not have access to this administration section.");
