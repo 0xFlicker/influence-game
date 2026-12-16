@@ -38,23 +38,56 @@ export function ChampionshipAdminPanel() {
   useEffect(() => {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let shouldPoll = false;
+    let consecutiveErrors = 0;
     // Retain the current view while refreshing: unmounting it loses scroll, focus and edits.
     setEvent(current => current?.id === selected ? current : null);
+    function scheduleNext() {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (controller.signal.aborted || !shouldPoll) return;
+        if (document.hidden) {
+          scheduleNext();
+          return;
+        }
+        void refreshEvent();
+      }, 5000);
+    }
     async function refreshEvent() {
       try {
         const value = await apiFetch<ProducerEvent>(`/api/admin/championships/${selected}`, { signal: controller.signal });
         if (controller.signal.aborted) return;
+        consecutiveErrors = 0;
         setEvent(value);
-        if (value.status === "preparing") timer = setTimeout(() => void refreshEvent(), 5000);
+        shouldPoll = value.status === "preparing";
+        if (shouldPoll) scheduleNext();
       } catch (cause) {
         if (controller.signal.aborted) return;
         setError(String(cause));
-        if (cause instanceof ApiError && [401, 403].includes(cause.status)) setEvent(null);
-        else timer = setTimeout(() => void refreshEvent(), 5000);
+        if (cause instanceof ApiError && [401, 403, 404].includes(cause.status)) {
+          shouldPoll = false;
+          if (cause.status !== 404) setEvent(null);
+        } else if (++consecutiveErrors < 3) {
+          shouldPoll = true;
+          scheduleNext();
+        } else {
+          shouldPoll = false;
+        }
       }
     }
+    const onVisibility = () => {
+      if (!controller.signal.aborted && shouldPoll && !document.hidden) {
+        clearTimeout(timer);
+        void refreshEvent();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     if (selected) void refreshEvent();
-    return () => { controller.abort(); clearTimeout(timer); };
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [selected, revision]);
   async function submit(operation: Operation) {
     setBusy(true); setError(null); setPending(operation);

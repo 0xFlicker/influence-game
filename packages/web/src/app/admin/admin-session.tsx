@@ -118,12 +118,22 @@ export function adminReadOptions<T>(session: AdminSession, url: string) {
     staleTime: 10_000, gcTime: 10 * 60_000, retry: false,
   });
 }
-export function useAdminRead<T>(url: string, interval: number | false = false) {
+export type AdminReadInterval<T> = number | false | ((data: T | undefined) => number | false);
+
+export function useAdminRead<T>(url: string, interval: AdminReadInterval<T> = false) {
   const session = useAdminSession();
   const client = useQueryClient();
   const family = adminAccessResource(url);
   const [blocked] = useAdminValue(`access-denied:${family}`, false);
-  const query = useQuery({ ...adminReadOptions<T>(session, url), enabled: !blocked, refetchInterval: interval, refetchOnWindowFocus: "always" });
+  const query = useQuery({
+    ...adminReadOptions<T>(session, url),
+    enabled: !blocked,
+    refetchInterval: typeof interval === "function"
+      ? (state) => (state.state.error ? false : interval(state.state.data))
+      : interval,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: "always",
+  });
   useEffect(() => {
     if (!blocked) return;
     const filter = { predicate: (candidate: { queryKey: readonly unknown[] }) => candidate.queryKey[0] === "admin" && candidate.queryKey[1] === session.scope && adminAccessResource(String(candidate.queryKey[2])) === family };

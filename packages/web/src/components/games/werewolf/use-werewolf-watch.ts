@@ -265,8 +265,17 @@ export function useWerewolfWatch(slug: string, initialAudience: WerewolfAudience
       finally { busy = false; }
     };
     void refresh();
-    const timer = (status === "in_progress" || status === "suspended") ? setInterval(() => { void refresh(); }, 3000) : null;
-    return () => { controller.abort(); if (timer) clearInterval(timer); };
+    const shouldPoll = status === "in_progress" || status === "suspended";
+    const poll = () => {
+      if (!document.hidden) void refresh();
+    };
+    const timer = shouldPoll ? setInterval(poll, 3000) : null;
+    if (shouldPoll) document.addEventListener("visibilitychange", poll);
+    return () => {
+      controller.abort();
+      if (timer) clearInterval(timer);
+      if (shouldPoll) document.removeEventListener("visibilitychange", poll);
+    };
   }, [activeCursor, holding, latestCursor, status, preparing, slug, audience, cutoff, director, commitWindow, follow, seek, withOpening, anonymous]);
   const buffered = [...windows.current.values()];
   const active = openingCue ? buffered.find(w => w.fromCursor === 1)?.moments[0] ?? null : holding && tail && tail.cursor >= (activeCue?.moment.cursor ?? 0) ? tail : activeCue?.moment ?? tail;

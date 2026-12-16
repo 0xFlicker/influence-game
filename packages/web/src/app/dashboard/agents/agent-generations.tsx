@@ -1,7 +1,7 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { apiFetch } from "@/lib/api";
+import { ApiError, apiFetch } from "@/lib/api";
 import { useAuth } from "@/hooks/use-auth";
 import { SupportLink } from "@/components/generation-contact-modal";
 import { AgentIssueNotice, useAgentIssue } from "./agent-issue";
@@ -17,9 +17,18 @@ export interface AgentGeneration {
   createdAt: string;
   blocksGeneration: boolean;
 }
-export function useAgentGenerations() {
+export function hasActiveAgentGenerations(
+  rows: readonly AgentGeneration[],
+): boolean {
+  return rows.some(
+    (row) => row.status === "queued" || row.status === "running",
+  );
+}
+const MAX_CONSECUTIVE_POLL_ERRORS = 3;
+export function useAgentGenerations(options?: { expectActive?: boolean }) {
   const { authenticated, account } = useAuth();
   const owner = authenticated ? account?.id : null;
+  const expectActive = Boolean(options?.expectActive);
   const [state, setState] = useState<{
     owner: string | null | undefined;
     rows: AgentGeneration[];
@@ -27,11 +36,20 @@ export function useAgentGenerations() {
   }>({ owner: null, rows: [], loaded: false });
   const [error, setError] = useAgentIssue("artwork");
   const [version, setVersion] = useState(0);
+  const [pollSuspended, setPollSuspended] = useState(false);
   const epoch = useRef(0);
-  const refresh = useCallback(() => setVersion((value) => value + 1), []);
+  const consecutiveErrors = useRef(0);
+  const inFlightController = useRef<AbortController | null>(null);
+  const refresh = useCallback(() => {
+    consecutiveErrors.current = 0;
+    setPollSuspended(false);
+    setVersion((value) => value + 1);
+  }, []);
   const retire = useCallback(
     (id: string, source: AgentGeneration["source"]) => {
       ++epoch.current;
+      consecutiveErrors.current = 0;
+      setPollSuspended(false);
       setState((value) => ({
         ...value,
         rows: value.rows.filter(
@@ -43,38 +61,94 @@ export function useAgentGenerations() {
     [],
   );
 
-  useEffect(() => {
-    const current = ++epoch.current;
-    if (!owner) return;
-    const controller = new AbortController();
-    let fetching = false;
-    async function load() {
-      if (fetching) return;
-      fetching = true;
+  const fetchGenerations = useCallback(
+    async (
+      expectedOwner: string,
+      expectedEpoch: number,
+      mode: "force" | "poll",
+    ) => {
+      if (mode === "poll" && inFlightController.current) return;
+      if (mode === "force") {
+        inFlightController.current?.abort();
+      }
+      const controller = new AbortController();
+      inFlightController.current = controller;
       try {
         const rows = await apiFetch<AgentGeneration[]>(
           "/api/agent-profiles/generations",
           { signal: controller.signal },
         );
         if (!Array.isArray(rows)) throw new Error("Invalid image activity");
-        if (current === epoch.current && !controller.signal.aborted) {
-          setState({ owner, rows, loaded: true });
+        if (expectedEpoch === epoch.current && !controller.signal.aborted) {
+          consecutiveErrors.current = 0;
+          setPollSuspended(false);
+          setState({ owner: expectedOwner, rows, loaded: true });
           setError(null);
         }
       } catch (cause) {
-        if (current === epoch.current && !controller.signal.aborted)
+        if (expectedEpoch === epoch.current && !controller.signal.aborted) {
           setError(cause, "generations_load_failed");
+          consecutiveErrors.current += 1;
+          const authFailed =
+            cause instanceof ApiError &&
+            (cause.status === 401 || cause.status === 403);
+          if (
+            authFailed ||
+            consecutiveErrors.current >= MAX_CONSECUTIVE_POLL_ERRORS
+          ) {
+            setPollSuspended(true);
+          }
+        }
       } finally {
-        fetching = false;
+        if (inFlightController.current === controller) {
+          inFlightController.current = null;
+        }
       }
+    },
+    [setError],
+  );
+
+  // Check once on page load / owner change and on explicit refresh()/retire().
+  useEffect(() => {
+    const current = ++epoch.current;
+    consecutiveErrors.current = 0;
+    setPollSuspended(false);
+    if (!owner) {
+      inFlightController.current?.abort();
+      inFlightController.current = null;
+      return;
     }
-    void load();
-    const timer = setInterval(() => void load(), 2000);
+    void fetchGenerations(owner, current, "force");
     return () => {
-      controller.abort();
-      clearInterval(timer);
+      inFlightController.current?.abort();
+      inFlightController.current = null;
     };
-  }, [owner, version, setError]);
+  }, [owner, version, fetchGenerations]);
+
+  // Poll only while an active generation is present (or expected) and the tab is visible.
+  const hasActiveRows = Boolean(
+    owner && state.owner === owner && hasActiveAgentGenerations(state.rows),
+  );
+  const shouldPoll =
+    Boolean(owner) && !pollSuspended && (hasActiveRows || expectActive);
+
+  useEffect(() => {
+    if (!owner || !shouldPoll) return;
+    const pollOwner = owner;
+    const poll = () => {
+      if (document.hidden) return;
+      void fetchGenerations(pollOwner, epoch.current, "poll");
+    };
+    const timer = window.setInterval(poll, 2000);
+    window.addEventListener("focus", poll);
+    document.addEventListener("visibilitychange", poll);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", poll);
+      document.removeEventListener("visibilitychange", poll);
+    };
+  }, [owner, shouldPoll, fetchGenerations]);
+
   return {
     rows: owner && state.owner === owner ? state.rows : [],
     loading: !!owner && (!state.loaded || state.owner !== owner),
