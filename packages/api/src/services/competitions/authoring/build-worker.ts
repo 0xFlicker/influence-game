@@ -17,7 +17,7 @@ import { parsePortablePackage } from "../portable-package";
 import { competitionFixtureBindings, CompetitionFixtureFailure, runCompetitionFixtures } from "../qualification/fixture-runner";
 import { prepareRulesCheck, saveRulesCheck } from "../qualification/version-checks";
 import { auditTask, decodeReview, decodeDesign, designTask, packAuthorDraft } from "./author-contract";
-import { buildSession, type BuildSession } from "./build-session";
+import { buildSession, type BuildSession, type CriticOutcome } from "./build-session";
 import { activeBuild, builds, checkpointBuild, claimable, lease, loadBuild, owned, revisionChanges, type BuildRow } from "./build-store";
 import { closeWorkspace } from "./codex-client";
 import { implementInSandbox, MAX_RENDER_ATTEMPTS } from "./codex-build";
@@ -89,6 +89,52 @@ async function buildTemporaryArtifact(
   };
 }
 
+export interface BoundedCriticSession {
+  current: () => Pick<BuildRow, "stage">;
+  critique: <T>(
+    phase: "engine_critic" | "visual_critic",
+    task: Parameters<BuildSession["critique"]>[1],
+    decode: (value: unknown) => T,
+  ) => Promise<CriticOutcome<T>>;
+  stop: (message: string, stage?: "failed" | "needs_revision") => Promise<void>;
+}
+
+/**
+ * Runs a bounded Gate 1b / Gate 2b critic pass. Malformed or transient unusable responses
+ * are retried within the remaining pass allowance and fail closed via `session.stop()` once
+ * exhausted or non-retryable, rather than silently bypassing the independent review.
+ */
+export async function runBoundedCritic<T>(
+  session: BoundedCriticSession,
+  phase: "engine_critic" | "visual_critic",
+  maxPasses: number,
+  progress: { criticCalls?: { engine: number; visual: number; render: number } },
+  task: Parameters<BuildSession["critique"]>[1],
+  decode: (value: unknown) => T,
+  signal: AbortSignal,
+): Promise<{ kind: "usable"; value: T } | { kind: "skipped_budget" } | { kind: "stopped" }> {
+  const counterKey = phase === "engine_critic" ? "engine" : "visual";
+  while ((progress.criticCalls?.[counterKey] ?? 0) < maxPasses) {
+    signal.throwIfAborted();
+    const outcome = await session.critique(phase, task, decode);
+    if (outcome.status === "usable") {
+      return { kind: "usable", value: outcome.value };
+    }
+    if (outcome.status === "skipped_budget") {
+      return { kind: "skipped_budget" };
+    }
+    if (session.current().stage === "cancelled") {
+      return { kind: "stopped" };
+    }
+    const exhausted = (progress.criticCalls?.[counterKey] ?? 0) >= maxPasses;
+    if (!outcome.retryable || exhausted) {
+      await session.stop(outcome.message, "failed");
+      return { kind: "stopped" };
+    }
+  }
+  return { kind: "skipped_budget" };
+}
+
 /**
  * Gate 1 (Engine): compilePlugin (real tsc semantic check + QuickJS contracts),
  * collect-all independent fixtures, deterministic adversarial fuzz rollout, and Engine Code Critic.
@@ -152,16 +198,23 @@ async function runGate1Engine(
     if ((progress.criticCalls?.engine ?? 0) < MAX_ENGINE_CRITIC_PASSES) {
       progress.authoringPhase = "engine_critic";
       await session.save("checking");
-      const critique = await session.critique(
+      const critique = await runBoundedCritic(
+        session,
         "engine_critic",
+        MAX_ENGINE_CRITIC_PASSES,
+        progress,
         engineCriticTask(input, design, draft, fuzz),
         decodeEngineCriticReview,
+        signal,
       );
-      if (critique && critique.verdict === "needs_repair") {
+      if (critique.kind === "stopped") {
+        return false;
+      }
+      if (critique.kind === "usable" && critique.value.verdict === "needs_repair") {
         const message = [
           "Engine Code Critic requested repairs before presentation:",
-          ...critique.findings.map(item => `- ${item}`),
-          critique.repairInstructions.trim() ? `Repair instructions: ${critique.repairInstructions.trim()}` : "",
+          ...critique.value.findings.map(item => `- ${item}`),
+          critique.value.repairInstructions.trim() ? `Repair instructions: ${critique.value.repairInstructions.trim()}` : "",
         ].filter(Boolean).join("\n");
         progress.authoringPhase = "engine";
         progress.diagnostic = message.slice(0, 1600);
@@ -255,16 +308,23 @@ async function runGate2Rendering(
       await session.save("checking");
       const snapshots = await renderVisualCriticSnapshots(competitionRepositoryRoot, input, renderedSamples, roomAssets);
       const declaredRooms = storedRooms?.map(r => ({ id: r.asset.id, label: r.label, purpose: r.purpose }));
-      const review = await session.critique(
+      const review = await runBoundedCritic(
+        session,
         "visual_critic",
+        MAX_VISUAL_CRITIC_PASSES,
+        progress,
         visualCriticTask(input, design, presenterFile, renderedSamples, snapshots, declaredRooms),
         decodeVisualCriticReview,
+        signal,
       );
-      if (review && review.verdict === "needs_polish" && renderAttemptsUsed < MAX_RENDER_ATTEMPTS) {
+      if (review.kind === "stopped") {
+        return false;
+      }
+      if (review.kind === "usable" && review.value.verdict === "needs_polish" && renderAttemptsUsed < MAX_RENDER_ATTEMPTS) {
         const message = [
           "Multimodal Visual Critic requested presentation polish:",
-          ...review.findings.map(item => `- ${item}`),
-          review.repairInstructions.trim() ? `Visual fix instructions: ${review.repairInstructions.trim()}` : "",
+          ...review.value.findings.map(item => `- ${item}`),
+          review.value.repairInstructions.trim() ? `Visual fix instructions: ${review.value.repairInstructions.trim()}` : "",
         ].filter(Boolean).join("\n");
         progress.authoringPhase = "rendering";
         progress.diagnostic = message.slice(0, 1600);

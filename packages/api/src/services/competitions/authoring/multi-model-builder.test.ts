@@ -20,6 +20,8 @@ import { resolveSceneBackground } from "../../puzzler/presentation-assets";
 import { parsePortablePackage, verifyPortableDependencies } from "../portable-package";
 import { packAuthorDraft, type AuthorBrief, type SourceDraft } from "./author-contract";
 import { defaultBuilderModels, isEligibleOpenAiSixPlusModelId } from "./build-provider";
+import type { CriticOutcome } from "./build-session";
+import { runBoundedCritic, type BoundedCriticSession } from "./build-worker";
 import { codexCharge, MAX_RENDER_ATTEMPTS } from "./codex-build";
 import { updateWorkspaceModel } from "./codex-client";
 import { workspaceFiles } from "./codex-workspace";
@@ -608,4 +610,82 @@ test("runtime typecheckPluginSources validates named SDK imports and ES2022 stdl
   );
   expect(invalidErrors.length).toBeGreaterThan(0);
   expect(invalidErrors[0]).toContain("nonexistentExport");
+});
+
+test("runBoundedCritic retries malformed responses and fails closed instead of silently passing gates", async () => {
+  const dummyTask = {
+    phase: "engine_critic",
+    system: "sys",
+    user: "prompt",
+    schema: objectSchema({ verdict: { const: "approved" } }) as Record<string, unknown>,
+  };
+  const decode = (value: unknown) => value as { verdict: "approved" | "needs_repair" };
+  const signal = new AbortController().signal;
+
+  // 1) Retryable malformed output followed by valid approval succeeds on retry
+  {
+    const progress = { criticCalls: { engine: 0, visual: 0, render: 0 } };
+    const stopped: string[] = [];
+    let attempt = 0;
+    const session: BoundedCriticSession = {
+      current: () => ({ stage: "checking" }),
+      critique: async <T,>(_phase: "engine_critic" | "visual_critic", _task: unknown, fn: (v: unknown) => T): Promise<CriticOutcome<T>> => {
+        progress.criticCalls.engine++;
+        attempt++;
+        if (attempt === 1) return { status: "unusable", retryable: true, message: "Malformed JSON output" };
+        return { status: "usable", value: fn({ verdict: "approved" }) };
+      },
+      stop: async (msg) => { stopped.push(msg); },
+    };
+    const result = await runBoundedCritic(session, "engine_critic", 2, progress, dummyTask, decode, signal);
+    expect(result).toEqual({ kind: "usable", value: { verdict: "approved" } });
+    expect(progress.criticCalls.engine).toBe(2);
+    expect(stopped).toEqual([]);
+  }
+
+  // 2) Exhausted malformed outputs fail closed via session.stop() rather than silently passing
+  {
+    const progress = { criticCalls: { engine: 0, visual: 0, render: 0 } };
+    const stopped: Array<{ msg: string; stage?: string }> = [];
+    const session: BoundedCriticSession = {
+      current: () => ({ stage: "checking" }),
+      critique: async () => {
+        progress.criticCalls.engine++;
+        return { status: "unusable", retryable: true, message: "Still malformed structured output" };
+      },
+      stop: async (msg, stage) => { stopped.push({ msg, stage }); },
+    };
+    const result = await runBoundedCritic(session, "engine_critic", 2, progress, dummyTask, decode, signal);
+    expect(result).toEqual({ kind: "stopped" });
+    expect(progress.criticCalls.engine).toBe(2);
+    expect(stopped).toEqual([{ msg: "Still malformed structured output", stage: "failed" }]);
+  }
+
+  // 3) Non-retryable critic failure (e.g. validator model unavailable) stops immediately without bypassing Gate 2
+  {
+    const progress = { criticCalls: { engine: 0, visual: 0, render: 0 } };
+    const stopped: string[] = [];
+    const session: BoundedCriticSession = {
+      current: () => ({ stage: "checking" }),
+      critique: async () => ({ status: "unusable", retryable: false, message: "The validator model is unavailable." }),
+      stop: async (msg) => { stopped.push(msg); },
+    };
+    const result = await runBoundedCritic(session, "visual_critic", 2, progress, dummyTask, decode, signal);
+    expect(result).toEqual({ kind: "stopped" });
+    expect(stopped).toEqual(["The validator model is unavailable."]);
+  }
+
+  // 4) Intentional budget skip returns skipped_budget cleanly without stopping the build
+  {
+    const progress = { criticCalls: { engine: 0, visual: 0, render: 0 } };
+    const stopped: string[] = [];
+    const session: BoundedCriticSession = {
+      current: () => ({ stage: "checking" }),
+      critique: async () => ({ status: "skipped_budget" }),
+      stop: async (msg) => { stopped.push(msg); },
+    };
+    const result = await runBoundedCritic(session, "engine_critic", 2, progress, dummyTask, decode, signal);
+    expect(result).toEqual({ kind: "skipped_budget" });
+    expect(stopped).toEqual([]);
+  }
 });
