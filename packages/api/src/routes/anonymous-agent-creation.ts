@@ -33,7 +33,7 @@ export interface AnonymousAgentCreationRoutesOptions {
 }
 
 const WARM_RATE_WINDOW_MS = 60_000;
-const WARM_RATE_LIMIT = 20;
+const WARM_RATE_LIMIT = 60;
 const PROOF_PRESENTATION_WINDOW_MS = 5 * 60_000;
 const PROOF_PRESENTATION_LIMIT = 6;
 const MAX_LOCAL_BUCKETS = 4_096;
@@ -78,10 +78,16 @@ class AnonymousHumanRateLimiter {
   }
 }
 
-function requestIpBucket(c: Context): string {
-  const source = c.req.header("cf-connecting-ip")
-    ?? c.req.header("x-forwarded-for")?.split(",")[0]?.trim()
-    ?? "unknown";
+type AnonymousCreationEnv = {
+  Bindings: {
+    clientAddress?: string;
+  };
+};
+
+function requestPeerBucket(c: Context<AnonymousCreationEnv>): string {
+  // Peer address is supplied by Bun (never caller-controlled forwarding headers).
+  // Behind ingress this acts as a bounded aggregate safeguard that header rotation cannot bypass.
+  const source = c.env?.clientAddress?.trim() || "ingress";
   return createHash("sha256").update(`anon-warm:${source}`).digest("hex").slice(0, 32);
 }
 
@@ -108,7 +114,7 @@ export function createAnonymousAgentCreationRoutes(
   generate = generateAnonymousCreationTurn,
   options: AnonymousAgentCreationRoutesOptions = {},
 ) {
-  const app = new Hono();
+  const app = new Hono<AnonymousCreationEnv>();
   const nowMs = options.nowMs ?? (() => Date.now());
   const rateLimiter = new AnonymousHumanRateLimiter(nowMs);
   const verifyRawToken = options.verifyAnonymousHuman ?? verifyAnonymousCreationHuman;
@@ -150,7 +156,7 @@ export function createAnonymousAgentCreationRoutes(
     }
   });
   app.post("/api/agent-profiles/anonymous/warm", async c => {
-    const retryAfter = await rateLimiter.take(`warm:${requestIpBucket(c)}`, WARM_RATE_LIMIT, WARM_RATE_WINDOW_MS);
+    const retryAfter = await rateLimiter.take(`warm:${requestPeerBucket(c)}`, WARM_RATE_LIMIT, WARM_RATE_WINDOW_MS);
     if (retryAfter !== null) {
       c.header("Retry-After", String(retryAfter));
       return c.json({ error: "Too many verification attempts. Try again shortly.", code: "rate_limited" }, 429);
@@ -239,7 +245,7 @@ export function createAnonymousAgentCreationRoutes(
         humanProofDigest = signedDigest;
       } else {
         const rawVerifyRetryAfter = await rateLimiter.take(
-          `warm:${requestIpBucket(c)}`,
+          `warm:${requestPeerBucket(c)}`,
           WARM_RATE_LIMIT,
           WARM_RATE_WINDOW_MS,
         );

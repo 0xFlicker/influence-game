@@ -200,7 +200,7 @@ describe("Anonymous preview pool", () => {
     expect(llmCalls).toBe(1);
   });
 
-  test("direct raw Turnstile verification on POST /api/agent-profiles/anonymous enforces the pre-verification IP rate limit", async () => {
+  test("pre-verification rate limit keys from trusted peer address so rotating forwarding headers cannot bypass /warm or direct raw-token POSTs", async () => {
     let verifyCalls = 0;
     const app = createAnonymousAgentCreationRoutes(db, async () => structuredClone(turn) as AnonymousCreationTurn, {
       verifyAnonymousHuman: async () => {
@@ -208,30 +208,57 @@ describe("Anonymous preview pool", () => {
         throw new Error("should reject before hitting verifier once limited");
       },
     });
-    const sendRaw = () =>
-      app.request("/api/agent-profiles/anonymous", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Idempotency-Key": randomUUID(),
-          "cf-connecting-ip": "203.0.113.42",
+    const sendWarm = (i: number) =>
+      app.request(
+        "/api/agent-profiles/anonymous/warm",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "cf-connecting-ip": `198.51.100.${i}`,
+            "x-forwarded-for": `203.0.113.${i}`,
+          },
+          body: JSON.stringify({ turnstileToken: `warm-${randomUUID()}` }),
         },
-        body: JSON.stringify({
-          message: "A quiet diplomat",
-          creationTraitIds: [],
-          turnstileToken: `raw-${randomUUID()}`,
-        }),
-      });
+        { clientAddress: "127.0.0.1" },
+      );
+    const sendRaw = (i: number) =>
+      app.request(
+        "/api/agent-profiles/anonymous",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Idempotency-Key": randomUUID(),
+            "cf-connecting-ip": `198.51.100.${i}`,
+            "x-forwarded-for": `203.0.113.${i}`,
+          },
+          body: JSON.stringify({
+            message: "A quiet diplomat",
+            creationTraitIds: [],
+            turnstileToken: `raw-${randomUUID()}`,
+          }),
+        },
+        { clientAddress: "127.0.0.1" },
+      );
 
-    for (let i = 0; i < 20; i++) {
-      await sendRaw();
+    // Exhaust the 60/min bucket across /warm and direct raw POSTs while rotating spoofed IP headers every call.
+    for (let i = 0; i < 30; i++) {
+      await sendWarm(i);
+      await sendRaw(i + 100);
     }
-    expect(verifyCalls).toBe(20);
-    const limited = await sendRaw();
-    expect(limited.status).toBe(429);
-    expect(Number(limited.headers.get("Retry-After"))).toBeGreaterThan(0);
-    expect(await limited.json()).toMatchObject({ code: "rate_limited" });
-    expect(verifyCalls).toBe(20);
+    expect(verifyCalls).toBe(60);
+
+    const limitedWarm = await sendWarm(250);
+    expect(limitedWarm.status).toBe(429);
+    expect(Number(limitedWarm.headers.get("Retry-After"))).toBeGreaterThan(0);
+    expect(await limitedWarm.json()).toMatchObject({ code: "rate_limited" });
+
+    const limitedRaw = await sendRaw(251);
+    expect(limitedRaw.status).toBe(429);
+    expect(Number(limitedRaw.headers.get("Retry-After"))).toBeGreaterThan(0);
+    expect(await limitedRaw.json()).toMatchObject({ code: "rate_limited" });
+    expect(verifyCalls).toBe(60);
   });
 
   test("verifyAnonymousCreationHuman checks action house_anonymous_create and hostname against siteverify", async () => {
