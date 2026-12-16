@@ -2,7 +2,7 @@
 import type { OutcomeRequirement } from "@influence/engine/competitions/result";
 import { DEFAULT_GAME_FALLBACKS, DEFAULT_MODEL_CATALOG_ID } from "@influence/engine/model-defaults";
 import { isHouseModelCutoffActive, isModelRetired } from "@influence/engine/model-route-metadata";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAuth } from "../../../hooks/use-auth";
@@ -27,6 +27,9 @@ export function PuzzlerAdmin() {
   const canProduce = !!account && permitsAdminEntry({ access: "producer" }, account);
   const library = useQuery({ queryKey: ["admin", session.scope, "puzzler-library"], queryFn: ({ signal }) => getPuzzlerLibrary(signal), retry: false });
   const [versionDigest, setVersionDigest] = useState("");
+  const [highlightedDigest, setHighlightedDigest] = useState<string | null>(null);
+  const highlightTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (highlightTimer.current) clearTimeout(highlightTimer.current); }, []);
   const versions = library.data?.versions ?? [];
   const selectedVersion = versions.find(version => version.digest === versionDigest && version.status !== "rejected")
     ?? versions.find(version => version.status === "qualified") ?? versions.find(version => version.status === "candidate");
@@ -52,10 +55,23 @@ export function PuzzlerAdmin() {
     if (!session.active) return;
     const target = refreshed.data?.versions.find(item => item.digest === digest);
     if (!target || target.status === "rejected") throw new Error("This version is unavailable in Saved versions.");
+    if (canPlayPuzzlerVersion(target)) {
+      if (agents.isLoadingError) await agents.refetch({ throwOnError: true });
+      if (models.isLoadingError) await models.refetch({ throwOnError: true });
+    }
     setVersionDigest(digest);
-    window.requestAnimationFrame(() => {
-      if (session.active) document.getElementById(`${canPlayPuzzlerVersion(target) ? "cast" : "rules"}-${digest}`)?.focus();
-    });
+    setHighlightedDigest(digest);
+    if (highlightTimer.current) clearTimeout(highlightTimer.current);
+    highlightTimer.current = setTimeout(() => setHighlightedDigest(null), 2200);
+    const targetId = `${canPlayPuzzlerVersion(target) ? "cast" : "rules"}-${digest}`;
+    const reveal = () => {
+      if (!session.active) return;
+      const element = document.getElementById(targetId);
+      if (!element) return;
+      element.scrollIntoView?.({ behavior: "smooth", block: "start" });
+      element.focus({ preventScroll: true });
+    };
+    window.requestAnimationFrame(() => window.requestAnimationFrame(reveal));
   }
   return <div className="mx-auto max-w-6xl space-y-6 py-3 text-white">
     <header><p className="text-xs uppercase tracking-[.2em] text-cyan-100/60">The House · Competition library</p>
@@ -80,12 +96,13 @@ export function PuzzlerAdmin() {
     {selectedVersion && playable &&
       !(agents.isLoadingError || models.isLoadingError) && <MatchForm key={selectedVersion.digest + selectedVersion.status}
         version={selectedVersion} agents={cast} models={routes} houseDefault={houseDefault}
-        loadingChoices={agents.isPending || models.isPending} canProduce={canProduce} />}
+        loadingChoices={agents.isPending || models.isPending} canProduce={canProduce}
+        highlighted={highlightedDigest === selectedVersion.digest} />}
   </div>;
 }
 
-function MatchForm({ version, agents, models, houseDefault, loadingChoices, canProduce }: {
-  version: PuzzlerVersion; agents: SavedAgent[]; models: ProviderModelInventoryEntry[]; houseDefault?: string; loadingChoices: boolean; canProduce: boolean;
+function MatchForm({ version, agents, models, houseDefault, loadingChoices, canProduce, highlighted }: {
+  version: PuzzlerVersion; agents: SavedAgent[]; models: ProviderModelInventoryEntry[]; houseDefault?: string; loadingChoices: boolean; canProduce: boolean; highlighted?: boolean;
 }) {
   const session = useAdminSession(), client = useQueryClient();
   const [selection, setSelection] = useState<CastSelection>(() => ({
@@ -154,8 +171,8 @@ function MatchForm({ version, agents, models, houseDefault, loadingChoices, canP
     }
   }
 
-  return <section className="space-y-4 border-t border-white/15 pt-6" aria-label="Cast and models">
-    <h2 id={`cast-${version.digest}`} tabIndex={-1} className="scroll-mt-24 text-xl font-medium">{candidate ? "Playtest" : "Play"} {version.title} v{version.version}</h2>
+  return <section className={`space-y-4 border-t border-white/15 pt-6 transition-all duration-500 ${highlighted ? "rounded-xl bg-cyan-500/[0.06] px-4 pb-5 ring-1 ring-cyan-400/45" : ""}`} aria-label="Cast and models">
+    <h2 id={`cast-${version.digest}`} tabIndex={-1} className="scroll-mt-24 text-xl font-medium focus:outline-none">{candidate ? "Playtest" : "Play"} {version.title} v{version.version}</h2>
     {busy && <p role="status">Starting the match…</p>}
     {loadingChoices ? <p role="status">Loading agents and models…</p>
       : !submission && agents.length < version.playerCount ? <p role="status">This game needs {version.playerCount} different agents.

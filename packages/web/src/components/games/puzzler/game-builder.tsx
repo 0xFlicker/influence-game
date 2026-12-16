@@ -167,7 +167,7 @@ export function GameBuilder({ version, versions, onSetup }: {
       </div>}
     </div>}
     {unknown && <p role="status" className="text-amber-100">We couldn’t confirm this build. Retry the same request to avoid a duplicate charge.</p>}
-    {work.error && <p role="alert" className="break-words text-red-200">{work.error.message}</p>}
+    {work.error && (!current || draft) && <p role="alert" className="break-words text-red-200">{work.error.message}</p>}
     {current && !draft && <BuildReview
       key={current.id}
       build={current}
@@ -175,6 +175,7 @@ export function GameBuilder({ version, versions, onSetup }: {
       eligibleModels={list.eligibleModels}
       available={list.available}
       busy={busy}
+      actionError={work.error instanceof Error ? work.error.message : null}
       onBuildUpdated={patchBuildInCache}
       onEdit={() => edit(current.baseVersionDigest, current)}
       onCancel={() => cancel(current)}
@@ -184,12 +185,13 @@ export function GameBuilder({ version, versions, onSetup }: {
   </section>;
 }
 
-function BuildReview({ build, version, eligibleModels, available, busy, onBuildUpdated, onEdit, onCancel, onSetup, onAccepted }: {
+function BuildReview({ build, version, eligibleModels, available, busy, actionError, onBuildUpdated, onEdit, onCancel, onSetup, onAccepted }: {
   build: PuzzlerBuild;
   version?: PuzzlerVersion;
   eligibleModels?: PuzzlerBuilderModel[];
   available: boolean;
   busy: boolean;
+  actionError?: string | null;
   onBuildUpdated: (next: PuzzlerBuild) => void;
   onEdit: () => void;
   onCancel: () => void;
@@ -296,6 +298,7 @@ function BuildReview({ build, version, eligibleModels, available, busy, onBuildU
       <BuildCheckpoints build={build} canResume={available && ["needs_revision", "failed", "cancelled"].includes(build.stage)} onAccepted={onAccepted} />}
     {roomStatus && <p role="status" className="text-sm text-emerald-200">{roomStatus}</p>}
     {roomError && <p role="alert" className="text-sm text-red-200">{roomError}</p>}
+    {actionError && <p role="alert" className="break-words text-sm text-red-200">{actionError}</p>}
     {build.stage === "interrupted" ? null : isActiveBuild(build) ? (
       <div className="flex flex-wrap items-center gap-2">
         <button type="button" className={secondary} disabled={isBusy} onClick={onCancel}>Cancel build</button>
