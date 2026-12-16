@@ -177,6 +177,7 @@ function Review({title, selected, editions, published, proposed, audience, momen
   select: (moment: string) => void; update: (action: "publish" | "discard") => void;
 }) {
   const [comparison, setComparison] = useState<"published" | "proposed">("proposed");
+  const [previewScope, setPreviewScope] = useState<"moment" | "full">("moment");
   const [confirm, setConfirm] = useState<"publish" | "discard" | null>(null);
   const [start, setStart] = useState<{id: string; frame: number}>();
   const [visible, setVisible] = useState<ViewedMoment | null>(null);
@@ -186,7 +187,9 @@ function Review({title, selected, editions, published, proposed, audience, momen
   const source = current ? published : proposed;
   const base = current ? editions.active : selected?.id;
   const selectedMoment = source.moments.find(m => m.id === momentId);
-  const visibleMoment = selectedMoment && visible?.momentId === selectedMoment.id && visible.sourceDigest === source.sourceDigest;
+  const visibleMoment = previewScope === "full"
+    ? Boolean(visible && visible.sourceDigest === source.sourceDigest)
+    : Boolean(selectedMoment && visible?.momentId === selectedMoment.id && visible.sourceDigest === source.sourceDigest);
   const differences = useMemo(() => {
     if (proposed.sourceDigest === published.sourceDigest) return new Set<string>();
     const previous = new Map(published.moments.map(m => [m.id, m.scene]));
@@ -197,7 +200,8 @@ function Review({title, selected, editions, published, proposed, audience, momen
   const active = editions.revisions.find(r => r.id === editions.active);
   const readOnly = audience !== "combined";
   function toggle(next: typeof comparison) {
-    if (momentId) setStart({id: momentId, frame: player.current?.getCurrentFrame() ?? 0});
+    const scopeKey = previewScope === "full" ? "__full__" : momentId;
+    if (scopeKey) setStart({id: scopeKey, frame: player.current?.getCurrentFrame() ?? 0});
     if (current && visibleMoment && stale) acknowledge();
     setComparison(next);
     setConfirm(null);
@@ -205,22 +209,48 @@ function Review({title, selected, editions, published, proposed, audience, momen
   function choose(id: string) {
     setStart(undefined);
     setConfirm(null);
+    setPreviewScope("moment");
     select(id);
   }
+  function changePreviewScope(next: "moment" | "full") {
+    if (next === previewScope) return;
+    setStart(undefined);
+    setPreviewScope(next);
+  }
+  const activeFeedbackMomentId = previewScope === "full"
+    ? (visible?.momentId ?? selectedMoment?.id)
+    : selectedMoment?.id;
   return <section aria-label="Presentation review" className="grid min-w-0 items-start gap-6 lg:grid-cols-[minmax(0,1fr)_19rem]">
     <div className="min-w-0 space-y-3">
-      <label className="block text-sm text-white/75">Accepted moment
-        <select disabled={locked} className={field} value={momentId ?? ""} onChange={e => choose(e.target.value)}>
-          {!selectedMoment && <option value={momentId ?? ""}>Unavailable moment</option>}
-          {source.moments.map(m => <option key={m.id} value={m.id}>{m.ordinal} · {sceneMomentLabel(m, source)}{differences.has(m.id) ? " · Changed" : ""}</option>)}
-        </select>
-      </label>
-      {changed && <div role="group" aria-label="Compare editions" className="flex flex-wrap items-center gap-2">
-        <button className={current ? primary : secondary} aria-pressed={current} disabled={locked} onClick={() => !current && toggle("published")}>Published</button>
-        <button className={current ? secondary : primary} aria-pressed={!current} disabled={locked} onClick={() => current && toggle("proposed")}>Proposed</button>
-        <span className="text-sm text-white/65">{differences.size} changed {differences.size === 1 ? "moment" : "moments"}</span>
-      </div>}
-      {selectedMoment ?
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div role="group" aria-label="Preview scope" className="flex flex-wrap items-center gap-2">
+          <button type="button" className={previewScope === "moment" ? primary : secondary} aria-pressed={previewScope === "moment"} disabled={locked} onClick={() => changePreviewScope("moment")}>
+            Single moment
+          </button>
+          <button type="button" className={previewScope === "full" ? primary : secondary} aria-pressed={previewScope === "full"} disabled={locked} onClick={() => changePreviewScope("full")}>
+            Full match ({source.moments.length})
+          </button>
+        </div>
+        {changed && <div role="group" aria-label="Compare editions" className="flex flex-wrap items-center gap-2">
+          <button type="button" className={current ? primary : secondary} aria-pressed={current} disabled={locked} onClick={() => !current && toggle("published")}>Published</button>
+          <button type="button" className={current ? secondary : primary} aria-pressed={!current} disabled={locked} onClick={() => current && toggle("proposed")}>Proposed</button>
+          <span className="text-sm text-white/65">{differences.size} changed {differences.size === 1 ? "moment" : "moments"}</span>
+        </div>}
+      </div>
+      {previewScope === "moment" && (
+        <label className="block text-sm text-white/75">Accepted moment
+          <select disabled={locked} className={field} value={momentId ?? ""} onChange={e => choose(e.target.value)}>
+            {!selectedMoment && <option value={momentId ?? ""}>Unavailable moment</option>}
+            {source.moments.map(m => <option key={m.id} value={m.id}>{m.ordinal} · {sceneMomentLabel(m, source)}{differences.has(m.id) ? " · Changed" : ""}</option>)}
+          </select>
+        </label>
+      )}
+      {previewScope === "full" ? (
+        <div className="rounded-xl border border-white/10 bg-black">
+          <PuzzlerPlayer source={source} playerRef={player}
+            initialFrame={start?.id === "__full__" ? start.frame : 0} onMoment={setVisible} />
+        </div>
+      ) : selectedMoment ?
         <div className="rounded-xl border border-white/10 bg-black">
           <PuzzlerPlayer source={source} selectedIds={[selectedMoment.id]} playerRef={player}
             initialFrame={start?.id === momentId ? start?.frame : 0} onMoment={setVisible} />
@@ -264,8 +294,8 @@ function Review({title, selected, editions, published, proposed, audience, momen
                 {!restore && <button className="py-2 text-red-200 underline" disabled={locked || refreshing || !visibleMoment} onClick={() => setConfirm("discard")}>Discard proposal</button>}
               </div>}
           </section>}
-          {base && selectedMoment &&
-            <FeedbackForm key={base + "/" + selectedMoment.id} source={source} momentId={selectedMoment.id} baseRevision={base} ready={!locked && !!visibleMoment} />}
+          {base && activeFeedbackMomentId &&
+            <FeedbackForm key={base + "/" + activeFeedbackMomentId} source={source} momentId={activeFeedbackMomentId} baseRevision={base} ready={!locked && !!visibleMoment} />}
         </>}
     </div>
   </section>;

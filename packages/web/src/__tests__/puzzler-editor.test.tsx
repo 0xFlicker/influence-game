@@ -136,6 +136,10 @@ test("Puzzlemaster reviews an exact moment, retries paid feedback, compares, pub
     await view.findByText("sha256:original · event-4-2 · 24");
     await click("Proposed");
     await view.findByText("sha256:r1 · event-4-2 · 24");
+    await click("Full match (2)");
+    await view.findByText("sha256:r1 · event-4-1 · 0");
+    await click("Single moment");
+    await view.findByText("sha256:r1 · event-4-2 · 0");
     await click("Publish presentation for The Vault v2");
     await click("Confirm publication");
     await view.findByText(/Another operator changed/);
