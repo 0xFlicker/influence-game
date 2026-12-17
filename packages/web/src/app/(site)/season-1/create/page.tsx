@@ -5,6 +5,7 @@ import {
   CampaignShell,
   CampaignStrip,
 } from "@/components/campaigns/campaign-shell";
+import { CreationCta } from "@/components/campaigns/creation-cta";
 import { SEASON_ONE_CAST } from "@/components/campaigns/season-one-cast-data";
 import { SeasonOneNavLink } from "@/components/campaigns/season-one-nav-link";
 import { SeasonOneStageHero } from "@/components/campaigns/season-one-stage-hero";
@@ -150,12 +151,10 @@ export default function CharacterCampaign() {
           <div>
             <h2>Start with someone interesting.</h2>
             <p className={s.closingSub}>
-              Type a single sentence and let the creation hall take it from there.
+              Step into the creation hall and build your contestant for Season 1.
             </p>
           </div>
-          <a className={s.primary} href="#character-idea">
-            Write my idea ↑
-          </a>
+          <CreationCta />
         </div>
       </div>
     </CampaignShell>
