@@ -418,6 +418,13 @@ export function AgentForm({
       ? initialPendingPostAuth
       : null,
   );
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const [draftOwner, setDraftOwner] = useState<string | null>(
     account?.id ?? null,
   );
@@ -1477,6 +1484,7 @@ export function AgentForm({
     void saveLocalDraft();
     if (pendingSend) {
       const action: Extract<PendingPostAuthAction, { kind: "chat_send" }> = {
+        id: createRequestId(),
         kind: "chat_send",
         savedAt: Date.now(),
         text: pendingSend.text,
@@ -1724,6 +1732,7 @@ export function AgentForm({
         preservePendingCreationRef.current = true;
         pendingRevealAfterAuthRef.current = true;
         writePendingPostAuthAction(draftScope, {
+          id: createRequestId(),
           kind: "visual_reveal",
           savedAt: Date.now(),
           visualDesign: precomputed,
@@ -1770,7 +1779,9 @@ export function AgentForm({
       pendingChatSendAfterAuthRef.current = null;
       preservePendingCreationRef.current = true;
       pendingRevealAfterAuthRef.current = true;
+      const actionId = createRequestId();
       writePendingPostAuthAction(draftScope, {
+        id: actionId,
         kind: "visual_reveal",
         savedAt: Date.now(),
         visualDesign: null,
@@ -1779,14 +1790,23 @@ export function AgentForm({
       });
       void prepassRun.then((result) => {
         if (
+          !mountedRef.current ||
           !result.ok ||
           !result.visualDesign.trim() ||
           !pendingRevealAfterAuthRef.current
         ) {
           return;
         }
+        const currentStored = readPendingPostAuthAction(draftScope);
+        if (
+          currentStored?.kind !== "visual_reveal" ||
+          currentStored.id !== actionId
+        ) {
+          return;
+        }
         const trimmed = result.visualDesign.trim();
         writePendingPostAuthAction(draftScope, {
+          id: actionId,
           kind: "visual_reveal",
           savedAt: Date.now(),
           visualDesign: trimmed,
@@ -1974,6 +1994,7 @@ export function AgentForm({
         pendingRevealAfterAuthRef.current = true;
         preservePendingCreationRef.current = true;
         writePendingPostAuthAction(draftScope, {
+          id: createRequestId(),
           kind: "visual_reveal",
           savedAt: Date.now(),
           visualDesign: targetVisualDesign,
@@ -2709,6 +2730,7 @@ export function AgentForm({
       pendingRevealAfterAuthRef.current = true;
       preservePendingCreationRef.current = true;
       writePendingPostAuthAction(draftScope, {
+        id: createRequestId(),
         kind: "visual_reveal",
         savedAt: Date.now(),
         visualDesign: targetVisualDesign,

@@ -33,6 +33,7 @@ const PENDING_POST_AUTH_TTL_MS = 30 * 60_000;
 
 export type PendingPostAuthAction =
   | {
+      id: string;
       kind: "visual_reveal";
       savedAt: number;
       visualDesign: string | null;
@@ -40,6 +41,7 @@ export type PendingPostAuthAction =
       visualNote: string;
     }
   | {
+      id: string;
       kind: "chat_send";
       savedAt: number;
       text: string;
@@ -73,6 +75,8 @@ export function readPendingPostAuthAction(
     if (
       !parsed ||
       typeof parsed !== "object" ||
+      typeof parsed.id !== "string" ||
+      !parsed.id ||
       typeof parsed.savedAt !== "number" ||
       !Number.isFinite(parsed.savedAt) ||
       now - parsed.savedAt > PENDING_POST_AUTH_TTL_MS
@@ -88,6 +92,7 @@ export function readPendingPostAuthAction(
       typeof parsed.visualNote === "string"
     ) {
       return {
+        id: parsed.id,
         kind: "visual_reveal",
         savedAt: parsed.savedAt,
         visualDesign: parsed.visualDesign,
@@ -104,6 +109,7 @@ export function readPendingPostAuthAction(
       parsed.sections.every((section) => typeof section === "string")
     ) {
       return {
+        id: parsed.id,
         kind: "chat_send",
         savedAt: parsed.savedAt,
         text: parsed.text,

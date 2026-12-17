@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react
 import { useState } from "react";
 import { Window } from "happy-dom";
 import { AgentForm } from "../app/dashboard/agents/agent-form";
+import { readPendingPostAuthAction } from "../app/dashboard/agents/agent-editor-storage";
 import { writeCampaignIdea } from "../components/campaigns/season-one-entry";
 import { InfluenceAuthContext, type InfluenceAuthState } from "../hooks/use-auth";
 import { RuntimeConfigProvider } from "../lib/runtime-config";
@@ -602,4 +603,59 @@ test("precomputed bring_to_life visualDesign survives unmount/remount across Ter
     expect(paths.some((p) => p.startsWith("POST ") && p.includes("/visual-reference"))).toBe(true),
   );
   expect(paths).not.toContain("POST /api/agent-profiles/anonymous/visual-design");
+});
+
+test("late anonymous visual pre-pass resolving after unmount and consumption does not recreate a consumed continuation", async () => {
+  let resolveFirstPrepass: ((response: Response) => void) | null = null;
+  let prepassCallCount = 0;
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith("/anonymous/visual-design") && init?.method === "POST") {
+      prepassCallCount += 1;
+      paths.push(`POST ${path}`);
+      if (prepassCallCount === 1) {
+        return new Promise<Response>((resolve) => {
+          resolveFirstPrepass = resolve;
+        });
+      }
+      return Response.json({ visualDesign: "Authenticated retry cobalt coat.", db: "warm" });
+    }
+    return baseFetch(input, init);
+  }, { preconnect: originalFetch.preconnect });
+
+  const view = mount();
+  await waitFor(() =>
+    expect(view.getByLabelText("Message the character assistant").hasAttribute("disabled")).toBe(false),
+  );
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "An exiled diplomat who keeps receipts" },
+  });
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  await waitFor(() =>
+    expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Vale"),
+  );
+
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Bring Mira Vale to life" })));
+  await waitFor(() => expect(prepassCallCount).toBe(1));
+  expect(readPendingPostAuthAction("create:manage:none")?.kind).toBe("visual_reveal");
+
+  // Unmount while first pre-pass is still in flight, then remount authenticated and consume continuation.
+  view.unmount();
+  dom.localStorage.setItem("influence_session", "test-session");
+  const remounted = mount(undefined, { initialAuthenticated: true });
+  await waitFor(() =>
+    expect(remounted.getByRole("region", { name: "Revealing Mira Vale" })).toBeTruthy(),
+  );
+  await waitFor(() =>
+    expect(paths.some((p) => p.startsWith("POST ") && p.includes("/visual-reference"))).toBe(true),
+  );
+  expect(readPendingPostAuthAction("create:manage:none")).toBeNull();
+
+  // Now resolve the stale pre-pass from the unmounted instance; it must NOT recreate the continuation.
+  await act(async () => {
+    resolveFirstPrepass?.(Response.json({ visualDesign: "Late stale brief.", db: "waking" }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  expect(readPendingPostAuthAction("create:manage:none")).toBeNull();
 });
