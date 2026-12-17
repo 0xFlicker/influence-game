@@ -4,7 +4,7 @@ import { analyticsTelemetryActive, captureProductEvent, subscribeAnalyticsActivi
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
 import { getAuthToken, listAgents, type SavedAgent } from "@/lib/api";
-import { agentPreparationHref, hasFullBodyAgentArt, type AgentEntryIntent } from "@/lib/agent-entry";
+import { agentNeedsPortraitCrop, agentPreparationHref, hasEntryReadyAgentArt, hasFullBodyAgentArt, type AgentEntryIntent } from "@/lib/agent-entry";
 import { AgentOperationActivity } from "@/app/dashboard/agents/agent-operation-activity";
 import { AgentPicker } from "./agent-picker";
 
@@ -77,7 +77,7 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
     event.preventDefault();
     if (!selectedAgent || submitPending.current) return;
     captureProductEvent("join_agent_selected", { game_kind: gameKind });
-    if (!hasFullBodyAgentArt(selectedAgent)) {
+    if (!hasEntryReadyAgentArt(selectedAgent)) {
       router.push(agentPreparationHref(selectedAgent.id, intent));
       return;
     }
@@ -98,6 +98,7 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
   function record(agent: SavedAgent) {
     if (excludedIds.includes(agent.id)) return "Already in your cast";
     if (!hasFullBodyAgentArt(agent)) return "Full-body image needed";
+    if (agentNeedsPortraitCrop(agent)) return "Headshot crop needed";
     if (gameKind === "werewolf") return agent.werewolfStrategyStyle?.trim() ? "Werewolf strategy ready" : "Werewolf archetype strategy";
     if (!agent.gamesPlayed) return "First appearance";
     return `${agent.gamesWon} ${agent.gamesWon === 1 ? "win" : "wins"} / ${agent.gamesPlayed} ${agent.gamesPlayed === 1 ? "game" : "games"}`;
@@ -126,11 +127,12 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
         <p aria-live="polite">
           {submitting ? <AgentOperationActivity stage="join_game" startedAt={joinStartedAt.current} />
             : selectedAgent && !hasFullBodyAgentArt(selectedAgent) ? "Full-body artwork is required to join."
-              : !selectedAgent ? "Choose an agent to take the next seat." : null}
+              : selectedAgent && agentNeedsPortraitCrop(selectedAgent) ? "Confirm this agent’s headshot crop before joining."
+                : !selectedAgent ? "Choose an agent to take the next seat." : null}
         </p>
         <button type="submit" className="agent-selector-submit" disabled={loading || !!fetchError || submitting || !selectedAgent}>
           {submitting ? pendingLabel : selectedAgent
-            ? hasFullBodyAgentArt(selectedAgent) ? `Join with ${selectedAgent.name}` : `Prepare ${selectedAgent.name} & join`
+            ? hasEntryReadyAgentArt(selectedAgent) ? `Join with ${selectedAgent.name}` : `Prepare ${selectedAgent.name} & join`
             : submitLabel}
           <span aria-hidden="true">↗</span>
         </button>

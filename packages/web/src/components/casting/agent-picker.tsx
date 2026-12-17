@@ -5,6 +5,7 @@ import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } fr
 import { useAgentAvatarUrl } from "@/components/agent-avatar";
 import { AgentModelLabel, agentModelLabel } from "@/components/agent-model-label";
 import type { SavedAgent } from "@/lib/api";
+import { agentNeedsPortraitCrop } from "@/lib/agent-entry";
 import { getPersonaLabel } from "@/lib/personas";
 import "./agent-selector.css";
 
@@ -102,7 +103,7 @@ export function AgentPicker({
                         <input type={multiple ? "checkbox" : "radio"} name={multiple ? undefined : "agent"} value={agent.id}
                           checked={selected} aria-label={agent.name} disabled={excludedIds.includes(agent.id) || (full && !selected)}
                           onChange={() => onChoose(agent.id)} />
-                        <span className="agent-selector-portrait">
+                        <span className="agent-selector-portrait" data-uncropped={agentNeedsPortraitCrop(agent) || undefined}>
                           <Image src={resolveAgentAvatarUrl(agent.avatarUrl, agent.personaKey ?? "", agent.name, agent.personaKey)} alt="" fill sizes="(max-width: 639px) 42vw, 190px" unoptimized />
                           <span className="agent-selector-check" aria-hidden="true">{selected ? multiple ? seat + 1 : "✓" : "＋"}</span>
                         </span>

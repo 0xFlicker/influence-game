@@ -24,6 +24,8 @@ import { getWerewolfLobby, joinWerewolfLobby } from "@/lib/werewolf-api";
 import {
   agentEditForEntryHref,
   agentEntryIntentKey,
+  agentNeedsPortraitCrop,
+  hasEntryReadyAgentArt,
   hasFullBodyAgentArt,
   type AgentEntryIntent,
 } from "@/lib/agent-entry";
@@ -89,9 +91,11 @@ export function AgentPreparationHome() {
             )}
             <h2>{agent.name}</h2>
             <p className={styles.meta}>
-              {hasFullBodyAgentArt(agent)
-                ? "Full-body image available"
-                : "Full-body image missing"}
+              {!hasFullBodyAgentArt(agent)
+                ? "Full-body image missing"
+                : agentNeedsPortraitCrop(agent)
+                  ? "Headshot crop needed"
+                  : "Full-body image available"}
             </p>
             <Link
               className="action"
@@ -185,7 +189,7 @@ export function AgentEntryPreparation({
   const reviewing = reviewState === "reviewing";
   const held = reviewState === "held";
   const archived = agent?.ownerContent?.availability === "archived";
-  const hasArtwork = Boolean(agent && hasFullBodyAgentArt(agent));
+  const hasArtwork = Boolean(agent && hasEntryReadyAgentArt(agent));
   const accepted = Boolean(agent && (agent.contentRevisionId || !agent.latestContentRevisionId));
   const savedIntent = agent?.ownerContent?.entryIntent;
   const requested = submittedHere || (savedIntent && agentEntryIntentKey(agentId, savedIntent) === intentKey);

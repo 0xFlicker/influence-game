@@ -16,6 +16,8 @@ interface AgentAvatarProps {
   name: string;
   /** Size in Tailwind units — maps to w-{size} h-{size}. Default 8. */
   size?: AgentAvatarSize;
+  /** Optimistically zooms onto the top-center head area when avatarUrl is an uncropped full-body image. */
+  uncroppedFullBody?: boolean;
 }
 
 const SIZE_CLASSES = {
@@ -87,7 +89,7 @@ export function resolveAgentAvatarUrl(
   return `/avatars/personas/${key}.png`;
 }
 
-export function AgentAvatar({ avatarUrl, personaKey, persona, name, size = "8" }: AgentAvatarProps) {
+export function AgentAvatar({ avatarUrl, personaKey, persona, name, size = "8", uncroppedFullBody = false }: AgentAvatarProps) {
   const delivery = usePublicMediaDelivery();
   const s = SIZE_CLASSES[size];
   const [failedSource, setFailedSource] = useState<string | null>(null);
@@ -96,13 +98,17 @@ export function AgentAvatar({ avatarUrl, personaKey, persona, name, size = "8" }
   const src = failedSource === requested ? resolveAgentAvatarUrl(null, persona, name, personaKey) : requested;
 
   return (
-    <div className={`relative ${s.container} shrink-0`}>
+    <div className={`relative ${s.container} shrink-0 overflow-hidden rounded-full ring-1 ring-white/10`}>
       <Image
         src={src}
         alt={name}
         width={s.px}
         height={s.px}
-        className={`${s.container} rounded-full object-cover object-[50%_15%] ring-1 ring-white/10`}
+        className={
+          uncroppedFullBody && failedSource !== requested
+            ? `${s.container} object-cover object-top scale-[2.35] origin-[50%_10%]`
+            : `${s.container} object-cover object-[50%_15%]`
+        }
         onError={() => setFailedSource(requested)}
         unoptimized
       />
