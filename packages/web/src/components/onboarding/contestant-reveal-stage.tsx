@@ -93,7 +93,9 @@ export function ContestantRevealStage({
       : "approach",
   );
   const [stage1Failed, setStage1Failed] = useState(false);
+  const [stage1Completed, setStage1Completed] = useState(false);
   const [stage2Failed, setStage2Failed] = useState(false);
+  const [stage2Completed, setStage2Completed] = useState(false);
   const [stage2Painting, setStage2Painting] = useState(false);
   const [aperture, setAperture] = useState<CurtainApertureSample>(() =>
     prefersReducedMotionNow() && !paused && candidateImageUrl
@@ -530,12 +532,13 @@ export function ContestantRevealStage({
     !reducedMotion &&
     !stage1Failed &&
     (phase === "approach" ||
-      phase === "backstage_hold" ||
-      (phase === "curtain_open" && !stage2Painting));
+      (stage1Completed &&
+        (phase === "backstage_hold" ||
+          (phase === "curtain_open" && !stage2Painting))));
   const showStage2Video =
     !reducedMotion &&
     !stage2Failed &&
-    (phase === "curtain_open" || phase === "revealed");
+    (phase === "curtain_open" || (phase === "revealed" && stage2Completed));
   const stillLayerClass = reducedMotion
     ? `${styles.mediaLayer} ${styles.stillFade}`
     : styles.mediaLayer;
@@ -602,7 +605,10 @@ export function ContestantRevealStage({
               }
             }}
             onEnded={() => {
-              if (phase === "curtain_open") handleStage2Ended();
+              if (phase === "curtain_open") {
+                setStage2Completed(true);
+                handleStage2Ended();
+              }
             }}
             onError={() => {
               setStage2Failed(true);
@@ -625,7 +631,10 @@ export function ContestantRevealStage({
             preload="auto"
             muted={muted}
             onEnded={() => {
-              if (phase === "approach") handleStage1Ended();
+              if (phase === "approach") {
+                setStage1Completed(true);
+                handleStage1Ended();
+              }
             }}
             onError={() => {
               setStage1Failed(true);
