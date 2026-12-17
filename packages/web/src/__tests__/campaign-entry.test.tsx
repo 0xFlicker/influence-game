@@ -746,9 +746,25 @@ test("CreationCta dock opens Ideas popover, skips remote draft fetch on passive 
   expect(requestedUrls.some((u) => u.includes("/api/agent-profiles/drafts"))).toBe(false);
 
   fireEvent.click(view.getByRole("button", { name: "Character ideas" }));
-  fireEvent.click(view.getByRole("button", { name: /Polite robot/i }));
+  const dialog = view.getByRole("dialog", { name: "Character starter ideas" });
+  const initialLabels = Array.from(dialog.querySelectorAll("strong")).map(
+    (el) => el.textContent ?? "",
+  );
+  expect(initialLabels).toHaveLength(6);
+
+  // Shuffle rotates to a fresh set of 6 sparks from the 60-item pool.
+  fireEvent.click(view.getByRole("button", { name: /Shuffle/i }));
+  const shuffledLabels = Array.from(dialog.querySelectorAll("strong")).map(
+    (el) => el.textContent ?? "",
+  );
+  expect(shuffledLabels).toHaveLength(6);
+  expect(shuffledLabels.some((label) => !initialLabels.includes(label))).toBe(true);
+
+  const firstOption = dialog.querySelectorAll("button[aria-pressed]")[0] as HTMLButtonElement;
+  const expectedPrompt = firstOption.querySelector("span")?.textContent ?? "";
+  fireEvent.click(firstOption);
   const textarea = view.getByLabelText("Who do you have in mind?") as HTMLTextAreaElement;
-  expect(textarea.value).toContain("concierge android");
+  expect(textarea.value).toBe(expectedPrompt);
 
   fireEvent.click(view.getByRole("button", { name: "Start creating" }));
   await waitFor(() => expect(pushedRoutes).toHaveLength(1));
@@ -756,5 +772,5 @@ test("CreationCta dock opens Ideas popover, skips remote draft fetch on passive 
   const dest = new URL(pushedRoutes[0]!, "https://thehouse.game");
   expect(dest.pathname).toBe("/agents/create");
   const ideaId = dest.searchParams.get("idea")!;
-  expect(readCampaignIdea(ideaId)?.text).toContain("concierge android");
+  expect(readCampaignIdea(ideaId)?.text).toBe(expectedPrompt);
 });

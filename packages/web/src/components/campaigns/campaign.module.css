@@ -1358,13 +1358,6 @@
     transform: rotate(360deg);
   }
 }
-.dockQuickSeeds {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-top: 10px;
-}
 
 /* Floating Ideas Popover (Zero Reflow Above Composer) */
 .ideasPopover {
@@ -1384,12 +1377,38 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   margin-bottom: 10px;
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.14em;
   text-transform: uppercase;
   color: var(--gold);
+}
+.ideasPopoverActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ideasShuffle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  transition: color 150ms ease, border-color 150ms ease, background-color 150ms ease;
+}
+.ideasShuffle:hover {
+  color: var(--gold-bright);
+  border-color: var(--line-strong);
+  background: rgba(222, 194, 148, 0.1);
 }
 .ideasClose {
   width: 28px;

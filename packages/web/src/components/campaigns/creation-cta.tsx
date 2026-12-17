@@ -25,34 +25,18 @@ import {
   writeCampaignIdea,
   type ExistingCreationDraftSummary,
 } from "./season-one-entry";
+import {
+  CHARACTER_SPARKS,
+  pickRandomSparks,
+  type CharacterSpark,
+} from "./character-sparks";
 import s from "./campaign.module.css";
 
-const seeds: ReadonlyArray<readonly [string, string]> = [
-  [
-    "Charming villain",
-    "A charming villain who wants everyone to like them, especially the people they betray.",
-  ],
-  [
-    "Loyal underdog",
-    "A loyal underdog who notices everything, but refuses to abandon a friend.",
-  ],
-  [
-    "Retired magician",
-    "A retired magician who treats every alliance like a misdirection.",
-  ],
-  [
-    "Suspicious detective",
-    "A sharp-eyed detective who assumes every compliment hides a deal, yet craves one real ally.",
-  ],
-  [
-    "Polite robot",
-    "A vintage concierge android who serves tea with impeccable manners while quietly counting votes.",
-  ],
-  [
-    "Reluctant diplomat",
-    "A soft-spoken diplomat who hates betrayal — until the finale is two rounds away.",
-  ],
-];
+const DOCK_SPARK_COUNT = 6;
+const INITIAL_SPARKS: readonly CharacterSpark[] = CHARACTER_SPARKS.slice(
+  0,
+  DOCK_SPARK_COUNT,
+);
 
 const subscribeHydration = () => () => {};
 const isClientHydrated = () => true;
@@ -96,6 +80,7 @@ export function CreationCta({
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [ideasOpen, setIdeasOpen] = useState(false);
+  const [sparks, setSparks] = useState<readonly CharacterSpark[]>(INITIAL_SPARKS);
   const [humanProof, setHumanProof] = useState("");
   const [humanCheckState, setHumanCheckState] =
     useState<AnonymousHumanCheckState>("idle");
@@ -157,6 +142,21 @@ export function CreationCta({
       controller.abort();
     };
   }, [composer, authReady, authenticated, hydratedAccount, localDraft]);
+
+  // Randomize starter sparks on the client so visitors see fresh ideas every session.
+  useEffect(() => {
+    if (!composer) return;
+    setSparks(pickRandomSparks(DOCK_SPARK_COUNT));
+  }, [composer]);
+
+  const shuffleSparks = useCallback(() => {
+    setSparks((current) =>
+      pickRandomSparks(
+        DOCK_SPARK_COUNT,
+        new Set(current.map((item) => item.label)),
+      ),
+    );
+  }, []);
 
   // Close the Ideas popover on outside click or Escape.
   useEffect(() => {
@@ -365,31 +365,40 @@ export function CreationCta({
             >
               <div className={s.ideasPopoverHead}>
                 <span>Pick a starting spark</span>
-                <button
-                  type="button"
-                  className={s.ideasClose}
-                  aria-label="Close ideas"
-                  onClick={() => setIdeasOpen(false)}
-                >
-                  ×
-                </button>
+                <div className={s.ideasPopoverActions}>
+                  <button
+                    type="button"
+                    className={s.ideasShuffle}
+                    onClick={shuffleSparks}
+                  >
+                    <span aria-hidden="true">↻</span> Shuffle
+                  </button>
+                  <button
+                    type="button"
+                    className={s.ideasClose}
+                    aria-label="Close ideas"
+                    onClick={() => setIdeasOpen(false)}
+                  >
+                    ×
+                  </button>
+                </div>
               </div>
               <div className={s.ideasGrid}>
-                {seeds.map(([label, value]) => (
+                {sparks.map((spark) => (
                   <button
-                    key={label}
+                    key={spark.label}
                     type="button"
                     className={s.ideaOption}
-                    aria-pressed={idea === value}
+                    aria-pressed={idea === spark.prompt}
                     onClick={() => {
-                      setIdea(value);
+                      setIdea(spark.prompt);
                       setError("");
                       setIdeasOpen(false);
                       textareaRef.current?.focus();
                     }}
                   >
-                    <strong>{label}</strong>
-                    <span>{value}</span>
+                    <strong>{spark.label}</strong>
+                    <span>{spark.prompt}</span>
                   </button>
                 ))}
               </div>
@@ -467,25 +476,6 @@ export function CreationCta({
           </div>
         </div>
 
-        <div className={s.dockQuickSeeds} aria-label="Quick character prompts">
-          {seeds.slice(0, 3).map(([label, value]) => (
-            <button
-              key={label}
-              type="button"
-              className={s.seed}
-              aria-pressed={idea === value}
-              disabled={busy || waitingForCheck}
-              onClick={() => {
-                setIdea(value);
-                setError("");
-                textareaRef.current?.focus();
-              }}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-
         {error && (
           <div role="alert" className={s.status}>
             <p>{error}</p>
@@ -547,18 +537,18 @@ export function CreationCta({
             placeholder="A retired magician who treats every alliance like a misdirection…"
           />
           <div className={s.seeds}>
-            {seeds.slice(0, 3).map(([label, value]) => (
+            {sparks.slice(0, 3).map((spark) => (
               <button
-                key={label}
+                key={spark.label}
                 type="button"
                 className={s.seed}
-                aria-pressed={idea === value}
+                aria-pressed={idea === spark.prompt}
                 onClick={() => {
-                  setIdea(value);
+                  setIdea(spark.prompt);
                   setError("");
                 }}
               >
-                {label}
+                {spark.label}
               </button>
             ))}
           </div>
