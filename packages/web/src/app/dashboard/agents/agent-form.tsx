@@ -9,6 +9,7 @@ import {
   OnboardingSignupGate,
   type VisualPrepassStatus,
 } from "@/components/onboarding-signup-gate";
+import { ContestantRevealStage } from "@/components/onboarding/contestant-reveal-stage";
 import {
   AgentGenerations,
   useAgentGenerations,
@@ -54,6 +55,7 @@ import {
   type SavedAgent,
 } from "@/lib/api";
 import { useAuth } from "@/hooks/use-auth";
+import { useAuthenticatedPublicIdentity } from "@/app/providers";
 import { CharacterPortraitEditor } from "./character-portrait-editor";
 import { GrowingTextarea } from "./growing-textarea";
 import { StrategyDiff } from "./strategy-diff";
@@ -339,6 +341,10 @@ export function AgentForm({
   const [humanSessionValid, setHumanSessionValid] = useState(false);
   const [anonymousUsageReady, setAnonymousUsageReady] = useState(!anonymous);
   const [onboardingSignupOpen, setOnboardingSignupOpen] = useState(false);
+  const publicIdentity = useAuthenticatedPublicIdentity();
+  const revealStagePaused =
+    publicIdentity?.publicIdentityOnboarding.state === "required";
+  const [revealStageOpen, setRevealStageOpen] = useState(false);
   const [visualPrepassStatus, setVisualPrepassStatus] =
     useState<VisualPrepassStatus>("idle");
   const [visualPrepassError, setVisualPrepassError] = useState<string | null>(
@@ -1482,6 +1488,9 @@ export function AgentForm({
     pendingVisualInputsRef.current = null;
     setVisualDesign(finalDesign);
     setCreationTraitIds([]);
+    if (!isEditing) {
+      setRevealStageOpen(true);
+    }
     await generateReference(
       {
         name: name.trim() || "Contestant",
@@ -1505,6 +1514,9 @@ export function AgentForm({
     let active = true;
     const runPostAuthArtwork = async () => {
       setOnboardingSignupOpen(false);
+      if (!isEditing) {
+        setRevealStageOpen(true);
+      }
       let resolvedDesign = pendingVisualPrepassRef.current
         ? await pendingVisualPrepassRef.current
         : null;
@@ -1526,6 +1538,7 @@ export function AgentForm({
       if (!resolvedDesign?.trim()) {
         // Pre-pass failed even after retry: keep traits & visual note intact and require
         // explicit retry instead of spending an image credit on the wrong brief.
+        setRevealStageOpen(false);
         if (savedInputs) {
           setCreationTraitIds(savedInputs.creationTraitIds);
           if (savedInputs.visualNote.trim()) {
@@ -2665,6 +2678,13 @@ export function AgentForm({
     </div>
   );
 
+  const workspaceHidden = (onboardingSignupOpen && anonymous) || revealStageOpen;
+  const revealAcceptLabel = draftScope.startsWith("create:daily_free:")
+    ? "Accept & enter Season 1 →"
+    : submitLabel
+      ? `${submitLabel} →`
+      : "Accept & save agent →";
+
   return (
     <>
       {onboardingSignupOpen && anonymous && (
@@ -2702,9 +2722,68 @@ export function AgentForm({
           }}
         />
       )}
+      {revealStageOpen && !anonymous && (
+        <ContestantRevealStage
+          characterName={name}
+          archetypeLabel={personaKey ? getPersonaLabel(personaKey) : undefined}
+          gender={gender}
+          candidateImageUrl={
+            candidateImage?.fullBodyReferenceUrl ?? fullBodyReferenceUrl ?? null
+          }
+          referenceStage={referenceStage}
+          errorMessage={referenceError?.message ?? saveError?.message ?? null}
+          acceptLabel={revealAcceptLabel}
+          acceptBusy={submitting}
+          voiceId={voiceId}
+          onVoiceChange={setVoiceId}
+          modelPreference={modelPreference}
+          onModelPreferenceChange={setModelPreference}
+          paused={revealStagePaused}
+          onAccept={async () => {
+            if (candidateImage) {
+              await submitDraft({ suggested: candidateImage });
+            } else {
+              await submitDraft();
+            }
+          }}
+          onTryAnotherLook={async () => {
+            if (candidateImage) {
+              await decideCandidate("discarded");
+            }
+            setRevealStageOpen(false);
+            setConversation((current) =>
+              current
+                ? { ...current, stage: "appearance" }
+                : {
+                    stage: "appearance",
+                    messages: [],
+                    input: "",
+                    sections: [],
+                    ended: false,
+                  },
+            );
+            setConversationKey((value) => value + 1);
+          }}
+          onRefineInStudio={() => {
+            setRevealStageOpen(false);
+          }}
+          onRetryArtwork={async () => {
+            setReferenceError(null);
+            await generateReference(
+              {
+                name: name.trim() || "Contestant",
+                personaKey: personaKey ?? "",
+                performanceInstructions,
+                visualDesign: visualDesign ?? "",
+              },
+              "create",
+            );
+          }}
+        />
+      )}
       <form
-        hidden={onboardingSignupOpen && anonymous}
-        style={onboardingSignupOpen && anonymous ? { display: "none" } : undefined}
+        hidden={workspaceHidden}
+        style={workspaceHidden ? { display: "none" } : undefined}
         data-agent-workspace
         onSubmit={handleSubmit}
       className={styles.workspace}

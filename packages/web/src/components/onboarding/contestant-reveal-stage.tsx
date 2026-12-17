@@ -1,0 +1,701 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  PLAYER_VOICES,
+  voiceSamplePath,
+} from "@influence/engine/voice-catalog";
+import type { ModelPreference } from "@influence/engine/game-model-routing";
+import { apiFetchMedia, type AgentGender } from "@/lib/api";
+import { ModelPreferencePicker } from "@/components/model-preference-picker";
+import { OwnedCharacterImage } from "@/components/owned-character-image";
+import {
+  FULLY_OPEN_APERTURE,
+  ONBOARDING_MEDIA,
+  pickDefaultRevealVoice,
+  sampleCurtainAperture,
+  type CurtainApertureSample,
+} from "./curtain-aperture";
+import styles from "./contestant-reveal-stage.module.css";
+
+export type RevealStagePhase =
+  | "approach"
+  | "backstage_hold"
+  | "curtain_open"
+  | "revealed";
+
+const VOICE_AUDITION_QUOTE =
+  "Every promise matters. Let's see who keeps theirs.";
+
+export interface ContestantRevealStageProps {
+  characterName: string;
+  archetypeLabel?: string;
+  gender: AgentGender | "";
+  candidateImageUrl: string | null;
+  referenceStage?: string | null;
+  errorMessage?: string | null;
+  acceptLabel: string;
+  acceptBusy?: boolean;
+  voiceId: string | null;
+  onVoiceChange: (voiceId: string) => void;
+  modelPreference: ModelPreference;
+  onModelPreferenceChange: (value: ModelPreference) => void;
+  paused?: boolean;
+  onAccept: () => Promise<void> | void;
+  onTryAnotherLook: () => Promise<void> | void;
+  onRefineInStudio: () => void;
+  onRetryArtwork?: () => Promise<void> | void;
+}
+
+function prefersReducedMotionNow(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+export function ContestantRevealStage({
+  characterName,
+  archetypeLabel,
+  gender,
+  candidateImageUrl,
+  referenceStage,
+  errorMessage,
+  acceptLabel,
+  acceptBusy = false,
+  voiceId,
+  onVoiceChange,
+  modelPreference,
+  onModelPreferenceChange,
+  paused = false,
+  onAccept,
+  onTryAnotherLook,
+  onRefineInStudio,
+  onRetryArtwork,
+}: ContestantRevealStageProps) {
+  const displayName = characterName.trim() || "Your contestant";
+  const [reducedMotion, setReducedMotion] = useState(prefersReducedMotionNow);
+  const [phase, setPhase] = useState<RevealStagePhase>(() =>
+    prefersReducedMotionNow()
+      ? !paused && candidateImageUrl
+        ? "revealed"
+        : "backstage_hold"
+      : "approach",
+  );
+  const [aperture, setAperture] = useState<CurtainApertureSample>(() =>
+    prefersReducedMotionNow() && !paused && candidateImageUrl
+      ? FULLY_OPEN_APERTURE
+      : sampleCurtainAperture(0),
+  );
+  const [muted, setMuted] = useState(false);
+  const [autoplayBlocked, setAutoplayBlocked] = useState(false);
+  const [speaking, setSpeaking] = useState(false);
+  const [controlsVisible, setControlsVisible] = useState(
+    () => prefersReducedMotionNow() && !paused && Boolean(candidateImageUrl),
+  );
+  const [secondaryBusy, setSecondaryBusy] = useState(false);
+
+  const stage1Ref = useRef<HTMLVideoElement | null>(null);
+  const stage2Ref = useRef<HTMLVideoElement | null>(null);
+  const approachAudioRef = useRef<HTMLAudioElement | null>(null);
+  const revealAudioRef = useRef<HTMLAudioElement | null>(null);
+  const voiceAudioRef = useRef<HTMLAudioElement | null>(null);
+  const voiceBlobUrlRef = useRef<string | null>(null);
+  const voiceEpochRef = useRef(0);
+  const autoVoicePlayedRef = useRef(false);
+  const resolvedDefaultVoiceRef = useRef<string | null>(null);
+  const mutedRef = useRef(muted);
+  mutedRef.current = muted;
+  const controlsVisibleRef = useRef(controlsVisible);
+  controlsVisibleRef.current = controlsVisible;
+
+  // Choose a gender-matched default voice once on mount if the user hasn't picked one.
+  const activeVoice = useMemo(() => {
+    if (voiceId) {
+      const match = PLAYER_VOICES.find((voice) => voice.id === voiceId);
+      if (match) return match;
+    }
+    if (resolvedDefaultVoiceRef.current) {
+      const match = PLAYER_VOICES.find(
+        (voice) => voice.id === resolvedDefaultVoiceRef.current,
+      );
+      if (match) return match;
+    }
+    const picked = pickDefaultRevealVoice(gender, voiceId);
+    resolvedDefaultVoiceRef.current = picked.id;
+    return picked;
+  }, [gender, voiceId]);
+
+  const activeVoiceIdRef = useRef(activeVoice.id);
+  activeVoiceIdRef.current = activeVoice.id;
+
+  useEffect(() => {
+    if (!voiceId && activeVoice.id) {
+      onVoiceChange(activeVoice.id);
+    }
+  }, [voiceId, activeVoice.id, onVoiceChange]);
+
+  // Listen to prefers-reduced-motion media query reactively.
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const handleChange = () => setReducedMotion(mq.matches);
+    mq.addEventListener?.("change", handleChange);
+    return () => mq.removeEventListener?.("change", handleChange);
+  }, []);
+
+  const stopVoice = useCallback(() => {
+    voiceEpochRef.current += 1;
+    voiceAudioRef.current?.pause();
+    voiceAudioRef.current = null;
+    if (voiceBlobUrlRef.current) {
+      URL.revokeObjectURL(voiceBlobUrlRef.current);
+      voiceBlobUrlRef.current = null;
+    }
+    setSpeaking(false);
+    if (revealAudioRef.current && !mutedRef.current) {
+      revealAudioRef.current.volume = 0.36;
+    }
+  }, []);
+
+  const playVoiceSample = useCallback(
+    async (targetVoiceId: string, options?: { forceUnmute?: boolean }) => {
+      stopVoice();
+      const entry = PLAYER_VOICES.find((voice) => voice.id === targetVoiceId);
+      if (!entry) return;
+      const effectiveMuted = options?.forceUnmute ? false : mutedRef.current;
+      const epoch = voiceEpochRef.current;
+      setSpeaking(true);
+      if (revealAudioRef.current && !effectiveMuted) {
+        revealAudioRef.current.volume = 0.14;
+      }
+      try {
+        const blob = await apiFetchMedia(voiceSamplePath(entry));
+        if (epoch !== voiceEpochRef.current) return;
+        const objectUrl = URL.createObjectURL(blob);
+        voiceBlobUrlRef.current = objectUrl;
+        const audio = new Audio(objectUrl);
+        audio.muted = effectiveMuted;
+        voiceAudioRef.current = audio;
+        audio.onended = () => {
+          if (epoch === voiceEpochRef.current) stopVoice();
+        };
+        audio.onerror = () => {
+          if (epoch === voiceEpochRef.current) stopVoice();
+        };
+        await audio.play();
+      } catch {
+        if (epoch === voiceEpochRef.current) stopVoice();
+      }
+    },
+    [stopVoice],
+  );
+  const playVoiceSampleRef = useRef(playVoiceSample);
+  playVoiceSampleRef.current = playVoiceSample;
+
+  // Cleanup all audio elements on unmount.
+  useEffect(() => {
+    return () => {
+      voiceEpochRef.current += 1;
+      approachAudioRef.current?.pause();
+      revealAudioRef.current?.pause();
+      voiceAudioRef.current?.pause();
+      if (voiceBlobUrlRef.current) {
+        URL.revokeObjectURL(voiceBlobUrlRef.current);
+        voiceBlobUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  // Keep mute state synced across videos & music tracks.
+  useEffect(() => {
+    if (stage1Ref.current) stage1Ref.current.muted = muted;
+    if (stage2Ref.current) stage2Ref.current.muted = muted;
+    if (approachAudioRef.current) approachAudioRef.current.muted = muted;
+    if (revealAudioRef.current) revealAudioRef.current.muted = muted;
+    if (voiceAudioRef.current) voiceAudioRef.current.muted = muted;
+  }, [muted]);
+
+  // Reduced-motion direct state transitions.
+  useEffect(() => {
+    if (!reducedMotion) return;
+    approachAudioRef.current?.pause();
+    revealAudioRef.current?.pause();
+    if (!paused && candidateImageUrl) {
+      setPhase("revealed");
+      setAperture(FULLY_OPEN_APERTURE);
+      setControlsVisible(true);
+    } else {
+      setPhase("backstage_hold");
+      setAperture(sampleCurtainAperture(0));
+      setControlsVisible(false);
+    }
+  }, [reducedMotion, candidateImageUrl, paused]);
+
+  // Helper to play a media element gracefully (falling back to muted if browser blocks unmuted autoplay).
+  const safePlayVideo = useCallback(async (video: HTMLVideoElement | null) => {
+    if (!video) return;
+    video.muted = mutedRef.current;
+    try {
+      await video.play();
+    } catch {
+      // Autoplay with sound was blocked by browser policy; retry muted so video never stalls.
+      mutedRef.current = true;
+      setMuted(true);
+      setAutoplayBlocked(true);
+      video.muted = true;
+      try {
+        await video.play();
+      } catch {
+        // Headless / test environments without video codec decode: advance gracefully.
+      }
+    }
+  }, []);
+
+  // Stage 1: start hall approach video + approach score (waits quietly if paused behind identity modal).
+  useEffect(() => {
+    if (reducedMotion || paused || phase !== "approach") return;
+    const video = stage1Ref.current;
+    void safePlayVideo(video);
+
+    if (!approachAudioRef.current && typeof Audio !== "undefined") {
+      const music = new Audio(ONBOARDING_MEDIA.approachScore);
+      music.loop = true;
+      music.volume = 0.32;
+      music.muted = mutedRef.current;
+      approachAudioRef.current = music;
+      void music.play().catch(() => {
+        setAutoplayBlocked(true);
+      });
+    }
+  }, [phase, reducedMotion, paused, safePlayVideo]);
+
+  // When backstage_hold is active and candidateImageUrl arrives, immediately cue Stage 2!
+  useEffect(() => {
+    if (reducedMotion || paused) return;
+    if (phase === "backstage_hold" && candidateImageUrl) {
+      setPhase("curtain_open");
+    }
+  }, [phase, candidateImageUrl, reducedMotion, paused]);
+
+  // Stage 2: play curtain-opening video, crossfade to reveal score, sync curtain aperture polygon every frame!
+  useEffect(() => {
+    if (reducedMotion || paused || phase !== "curtain_open") return;
+    const video = stage2Ref.current;
+    if (video) {
+      video.currentTime = 0;
+      void safePlayVideo(video);
+    }
+
+    // Fade out approach score & cue reveal swell right as stage2 begins.
+    if (approachAudioRef.current) {
+      approachAudioRef.current.pause();
+      approachAudioRef.current.currentTime = 0;
+    }
+    if (typeof Audio !== "undefined") {
+      if (!revealAudioRef.current) {
+        const score = new Audio(ONBOARDING_MEDIA.revealScore);
+        score.volume = 0.36;
+        score.muted = mutedRef.current;
+        revealAudioRef.current = score;
+      }
+      revealAudioRef.current.currentTime = 0;
+      revealAudioRef.current.muted = mutedRef.current;
+      void revealAudioRef.current.play().catch(() => {
+        setAutoplayBlocked(true);
+      });
+    }
+
+    let cancelled = false;
+    let rafId = 0;
+    let vfcId = 0;
+    const syncFrame = () => {
+      if (cancelled) return;
+      const nowSec = video?.currentTime ?? 0;
+      setAperture(sampleCurtainAperture(nowSec));
+      if (nowSec >= 3.9 && !controlsVisibleRef.current) {
+        controlsVisibleRef.current = true;
+        setControlsVisible(true);
+      }
+      if (nowSec >= 4.1 && !autoVoicePlayedRef.current) {
+        autoVoicePlayedRef.current = true;
+        if (!mutedRef.current) {
+          void playVoiceSampleRef.current(activeVoiceIdRef.current);
+        }
+      }
+      if (video && "requestVideoFrameCallback" in video) {
+        vfcId = (
+          video as HTMLVideoElement & {
+            requestVideoFrameCallback: (cb: () => void) => number;
+          }
+        ).requestVideoFrameCallback(syncFrame);
+      } else {
+        rafId = window.requestAnimationFrame(syncFrame);
+      }
+    };
+    rafId = window.requestAnimationFrame(syncFrame);
+
+    return () => {
+      cancelled = true;
+      if (rafId) window.cancelAnimationFrame(rafId);
+      if (vfcId && video && "cancelVideoFrameCallback" in video) {
+        (
+          video as HTMLVideoElement & {
+            cancelVideoFrameCallback: (id: number) => void;
+          }
+        ).cancelVideoFrameCallback(vfcId);
+      }
+    };
+  }, [phase, reducedMotion, paused, safePlayVideo]);
+
+  function handleStage1Ended() {
+    if (candidateImageUrl) {
+      setPhase("curtain_open");
+    } else {
+      setPhase("backstage_hold");
+    }
+  }
+
+  function handleStage2Ended() {
+    setAperture(FULLY_OPEN_APERTURE);
+    setControlsVisible(true);
+    setPhase("revealed");
+    if (!autoVoicePlayedRef.current) {
+      autoVoicePlayedRef.current = true;
+      if (!muted) {
+        void playVoiceSample(activeVoice.id);
+      }
+    }
+  }
+
+  function handleToggleSound() {
+    const nextMuted = !muted;
+    setMuted(nextMuted);
+    setAutoplayBlocked(false);
+    if (!nextMuted) {
+      if (phase === "approach" || phase === "backstage_hold") {
+        if (approachAudioRef.current) {
+          approachAudioRef.current.muted = false;
+          void approachAudioRef.current.play().catch(() => {});
+        }
+      } else if (revealAudioRef.current) {
+        revealAudioRef.current.muted = false;
+        void revealAudioRef.current.play().catch(() => {});
+      }
+    }
+  }
+
+  function handleVoiceSelection(nextId: string) {
+    resolvedDefaultVoiceRef.current = nextId;
+    onVoiceChange(nextId);
+    if (mutedRef.current) {
+      mutedRef.current = false;
+      setMuted(false);
+    }
+    void playVoiceSample(nextId, { forceUnmute: true });
+  }
+
+  async function handleTryAnother() {
+    if (secondaryBusy || acceptBusy) return;
+    setSecondaryBusy(true);
+    stopVoice();
+    approachAudioRef.current?.pause();
+    revealAudioRef.current?.pause();
+    try {
+      await onTryAnotherLook();
+    } finally {
+      setSecondaryBusy(false);
+    }
+  }
+
+  function handleRefine() {
+    stopVoice();
+    approachAudioRef.current?.pause();
+    revealAudioRef.current?.pause();
+    onRefineInStudio();
+  }
+
+  const whisperText =
+    phase === "approach"
+      ? `Entering The House with ${displayName}…`
+      : referenceStage === "background"
+        ? `Finishing ${displayName}'s stage silhouette…`
+        : `${displayName} is taking their place behind the curtain…`;
+
+  const showStageCharacter =
+    Boolean(candidateImageUrl) &&
+    (phase === "curtain_open" || phase === "revealed") &&
+    aperture.visible;
+
+  return (
+    <section
+      className={styles.shell}
+      data-contestant-reveal-stage
+      data-reveal-phase={phase}
+      data-reduced-motion={reducedMotion ? "true" : "false"}
+      aria-label={`Revealing ${displayName}`}
+    >
+      <div className={styles.stageFrame}>
+        {/* Base still frame guarantees zero black flash across transitions & reduced motion */}
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img
+          src={
+            phase === "revealed"
+              ? ONBOARDING_MEDIA.stage2OpenStill
+              : phase === "backstage_hold" || phase === "curtain_open"
+                ? ONBOARDING_MEDIA.stage1ClosedStill
+                : ONBOARDING_MEDIA.hallBackground
+          }
+          alt=""
+          aria-hidden="true"
+          className={`${styles.mediaLayer} ${styles.stillFade}`}
+        />
+
+        {/* Stage 1: hall glide to closed crimson curtains */}
+        {!reducedMotion && phase === "approach" && (
+          <video
+            ref={stage1Ref}
+            src={ONBOARDING_MEDIA.stage1Video}
+            poster={ONBOARDING_MEDIA.hallBackground}
+            playsInline
+            preload="auto"
+            muted={muted}
+            onEnded={handleStage1Ended}
+            onError={handleStage1Ended}
+            className={styles.mediaLayer}
+            data-stage-video="stage1"
+          />
+        )}
+
+        {/* Stage 2: locked-camera curtain parting + overhead spotlights + mist */}
+        {!reducedMotion && phase === "curtain_open" && (
+          <video
+            ref={stage2Ref}
+            src={ONBOARDING_MEDIA.stage2Video}
+            poster={ONBOARDING_MEDIA.stage1ClosedStill}
+            playsInline
+            preload="auto"
+            muted={muted}
+            onEnded={handleStage2Ended}
+            onError={handleStage2Ended}
+            className={styles.mediaLayer}
+            data-stage-video="stage2"
+          />
+        )}
+
+        {/* Preload stage2 video silently while Stage 1 / backstage hold plays */}
+        {!reducedMotion && (phase === "approach" || phase === "backstage_hold") && (
+          <video
+            src={ONBOARDING_MEDIA.stage2Video}
+            preload="auto"
+            muted
+            aria-hidden="true"
+            className="hidden"
+          />
+        )}
+
+        {/* Transparent full-body contestant standing on the wooden floorboards BEHIND the parting curtains */}
+        {candidateImageUrl && (
+          <div
+            className={styles.curtainMask}
+            style={{
+              clipPath: showStageCharacter
+                ? aperture.clipPath
+                : "polygon(50% 50%, 50% 50%, 50% 50%)",
+              opacity: showStageCharacter ? 1 : 0,
+            }}
+            data-curtain-composite={showStageCharacter ? "visible" : "hidden"}
+          >
+            <div
+              className={styles.floorShadow}
+              style={{ opacity: Math.min(1, aperture.openFraction * 1.4) }}
+              aria-hidden="true"
+            />
+            <div className={styles.characterSlot}>
+              <OwnedCharacterImage
+                src={candidateImageUrl}
+                alt={`${displayName} revealed on The House stage`}
+                className={styles.characterImg}
+                style={{
+                  filter: `brightness(${aperture.spotlightBrightness.toFixed(2)}) drop-shadow(0 14px 26px rgba(0, 0, 0, 0.6))`,
+                }}
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Volumetric overhead spotlight bloom & foreground stage mist */}
+        {(phase === "curtain_open" || phase === "revealed") && (
+          <>
+            <div
+              className={styles.spotlightWash}
+              style={{ opacity: aperture.openFraction }}
+              aria-hidden="true"
+            />
+            <div
+              className={styles.stageMist}
+              style={{ opacity: Math.max(0.25, aperture.openFraction * 0.85) }}
+              aria-hidden="true"
+            />
+          </>
+        )}
+
+        {/* Subtle breathing footlight shimmer during backstage hold */}
+        {phase === "backstage_hold" && !errorMessage && (
+          <div className={styles.footlightShimmer} aria-hidden="true" />
+        )}
+
+        {/* Top-right sound toggle */}
+        <div className={styles.topControls}>
+          <button
+            type="button"
+            onClick={handleToggleSound}
+            className={styles.audioToggle}
+            aria-pressed={!muted}
+          >
+            {autoplayBlocked && muted
+              ? "Enable sound"
+              : muted
+                ? "Unmute stage"
+                : "Mute"}
+          </button>
+        </div>
+
+        {/* Calm status whisper while curtains are closed */}
+        {(phase === "approach" || phase === "backstage_hold") && !errorMessage && (
+          <div className={styles.stageWhisper} role="status" aria-live="polite">
+            <span className={styles.whisperDot} aria-hidden="true" />
+            <span>{whisperText}</span>
+          </div>
+        )}
+      </div>
+
+      {/* Recovery panel if image generation failed while on stage */}
+      {errorMessage && !candidateImageUrl && (
+        <div className={styles.errorBox} role="alert">
+          <p className="text-sm leading-6">{errorMessage}</p>
+          <div className={styles.errorActions}>
+            {onRetryArtwork && (
+              <button
+                type="button"
+                onClick={() => void onRetryArtwork()}
+                className={styles.acceptButton}
+              >
+                Retry portrait
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleRefine}
+              className={styles.secondaryButton}
+            >
+              Edit in Studio
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Low-UI high-UX reveal apron: nameplate, voice audition, Voice & Model pickers, Accept / Try another / Refine */}
+      {candidateImageUrl && controlsVisible && (
+        <div className={`${styles.apron} ${styles.apronVisible}`}>
+          <div className={styles.identityBar}>
+            <div className={styles.identityText}>
+              {archetypeLabel && (
+                <p className={styles.archetypeEyebrow}>{archetypeLabel}</p>
+              )}
+              <h2 className={styles.characterName}>{displayName}</h2>
+            </div>
+
+            <div className={styles.voiceQuoteRow}>
+              <button
+                type="button"
+                onClick={() => {
+                  if (speaking) {
+                    stopVoice();
+                  } else {
+                    if (mutedRef.current) {
+                      mutedRef.current = false;
+                      setMuted(false);
+                    }
+                    void playVoiceSample(activeVoice.id, { forceUnmute: true });
+                  }
+                }}
+                className={styles.voicePlayButton}
+                aria-label={
+                  speaking
+                    ? `Stop ${activeVoice.name} voice preview`
+                    : `Hear ${displayName} speak (${activeVoice.name})`
+                }
+              >
+                <span aria-hidden="true">{speaking ? "■" : "▶"}</span>
+                <span>{speaking ? "Speaking…" : activeVoice.name}</span>
+              </button>
+              <p className={styles.voiceQuoteText}>
+                &ldquo;{VOICE_AUDITION_QUOTE}&rdquo;
+              </p>
+            </div>
+          </div>
+
+          <div className={styles.controlsBar}>
+            <div className={styles.fieldGroup}>
+              <label htmlFor="reveal-stage-voice" className={styles.fieldLabel}>
+                Voice
+              </label>
+              <select
+                id="reveal-stage-voice"
+                className={styles.voiceSelect}
+                value={activeVoice.id}
+                disabled={acceptBusy || secondaryBusy}
+                onChange={(event) => handleVoiceSelection(event.target.value)}
+              >
+                {PLAYER_VOICES.map((voice) => (
+                  <option key={voice.id} value={voice.id}>
+                    {voice.name} — {voice.trait} ({voice.gender})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className={`${styles.fieldGroup} ${styles.modelFieldGroup}`}>
+              <ModelPreferencePicker
+                compact
+                value={modelPreference}
+                onChange={onModelPreferenceChange}
+                disabled={acceptBusy || secondaryBusy}
+              />
+            </div>
+
+            <div className={styles.actionRow}>
+              <button
+                type="button"
+                disabled={acceptBusy || secondaryBusy}
+                onClick={() => void handleTryAnother()}
+                className={styles.secondaryButton}
+              >
+                Try another look
+              </button>
+              <button
+                type="button"
+                disabled={acceptBusy || secondaryBusy}
+                onClick={handleRefine}
+                className={styles.secondaryButton}
+              >
+                Refine in Studio
+              </button>
+              <button
+                type="button"
+                disabled={acceptBusy || secondaryBusy}
+                onClick={() => void onAccept()}
+                className={styles.acceptButton}
+              >
+                {acceptBusy ? "Entering…" : acceptLabel}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}

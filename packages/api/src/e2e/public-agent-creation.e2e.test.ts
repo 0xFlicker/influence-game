@@ -144,6 +144,47 @@ beforeAll(async () => {
         ),
       ),
   );
+  const readyVisualRefs = new Set<string>();
+  app.post(
+    "/api/agent-profiles/visual-reference",
+    requireAuth(database.db),
+    async (c) => {
+      const body = (await c.req.json().catch(() => ({}))) as { requestId?: string };
+      const requestId =
+        typeof body.requestId === "string" && body.requestId.trim()
+          ? body.requestId.trim()
+          : crypto.randomUUID();
+      readyVisualRefs.add(requestId);
+      return c.json({ requestId, status: "queued" }, 202);
+    },
+  );
+  app.get(
+    "/api/agent-profiles/visual-references/:requestId",
+    requireAuth(database.db),
+    async (c) => {
+      const requestId = c.req.param("requestId");
+      if (!readyVisualRefs.has(requestId)) {
+        return c.json({ error: "Not found" }, 404);
+      }
+      return c.json({
+        status: "ready",
+        stage: "complete",
+        error: null,
+        errorCode: null,
+        retryable: false,
+        createdAt: new Date().toISOString(),
+        result: {
+          requestId,
+          fullBodyReferenceUrl: "/avatars/personas/full-body-v1/diplomat.webp",
+          width: 1024,
+          height: 1536,
+          avatarUrl: "/avatars/personas/full-body-v1/diplomat.webp",
+          portraitCrop: null,
+          cropWarning: null,
+        },
+      });
+    },
+  );
   // Real draft recovery routes; character inference above remains deterministic.
   app.route("/", createAgentProfileRoutes(database.db));
   api = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: app.fetch });
@@ -394,12 +435,7 @@ test("public hall → one tracked preview → image signup → free account mess
     await page.waitForFunction(
       "!document.querySelector('[data-onboarding-signup-gate]')",
     );
-    expect(
-      await page.$eval(
-        'button[aria-label="Revise Name"]',
-        (element) => element.textContent,
-      ),
-    ).toContain("Mira Vale");
+    await page.waitForSelector("[data-contestant-reveal-stage]");
     await page.waitForSelector('[aria-labelledby="public-identity-title"]');
     await page.type(
       '[aria-labelledby="public-identity-title"] input[placeholder="Flick"]',
@@ -414,6 +450,42 @@ test("public hall → one tracked preview → image signup → free account mess
     );
     await page.waitForFunction(
       "!document.querySelector('[aria-labelledby=\"public-identity-title\"]')",
+    );
+    // Stage reveal unpauses after public identity onboarding and completes the curtain reveal.
+    await page.waitForSelector('[data-contestant-reveal-stage][data-reveal-phase="revealed"]', {
+      timeout: 35_000,
+    });
+    await page.waitForSelector('[data-curtain-composite="visible"]');
+    await page.waitForSelector("#reveal-stage-voice");
+    expect(
+      await page.evaluate(
+        "Array.from(document.querySelectorAll('[data-contestant-reveal-stage] button')).some(b => b.textContent.trim() === 'Cancel')",
+      ),
+    ).toBe(false);
+    await page.screenshot({
+      path: temporaryPath("public-creator-reveal-mobile.png"),
+      fullPage: true,
+    });
+    await page.setViewport({ width: 1440, height: 1000 });
+    await page.screenshot({
+      path: temporaryPath("public-creator-reveal-desktop.png"),
+    });
+    // Also verify prefers-reduced-motion switches cleanly to static stills with zero <video> elements.
+    await page.emulateMediaFeatures([
+      { name: "prefers-reduced-motion", value: "reduce" },
+    ]);
+    await page.waitForSelector('[data-contestant-reveal-stage][data-reduced-motion="true"]');
+    expect(await page.$("[data-contestant-reveal-stage] video")).toBeNull();
+    await page.emulateMediaFeatures([
+      { name: "prefers-reduced-motion", value: "no-preference" },
+    ]);
+    await page.setViewport({ width: 390, height: 844 });
+    // Refine in Studio drops cleanly back into the guided editor with Mira Vale preserved.
+    await page.evaluate(
+      "Array.from(document.querySelectorAll('[data-contestant-reveal-stage] button')).find(b => b.textContent.trim() === 'Refine in Studio')?.click()",
+    );
+    await page.waitForFunction(
+      "!document.querySelector('[data-contestant-reveal-stage]')",
     );
     await page.waitForSelector(
       'textarea[aria-label="Message the character assistant"]:not([disabled])',

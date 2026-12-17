@@ -1,0 +1,370 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { GlobalWindow } from "happy-dom";
+import { PLAYER_VOICES } from "@influence/engine/voice-catalog";
+import { InfluenceAuthContext, type InfluenceAuthState } from "@/hooks/use-auth";
+import {
+  FULLY_OPEN_APERTURE,
+  ONBOARDING_MEDIA,
+  pickDefaultRevealVoice,
+  sampleCurtainAperture,
+} from "@/components/onboarding/curtain-aperture";
+import { ContestantRevealStage } from "@/components/onboarding/contestant-reveal-stage";
+
+const globalKeys = [
+  "window",
+  "document",
+  "HTMLElement",
+  "Element",
+  "SVGElement",
+  "Node",
+] as const;
+const originalFetch = globalThis.fetch;
+const originalAudio = globalThis.Audio;
+const originalCreateObjectURL = URL.createObjectURL;
+const originalRevokeObjectURL = URL.revokeObjectURL;
+
+const AUTH_STATE = {
+  ready: true,
+  authenticated: true,
+  account: { id: "acct-1", roles: ["user"] },
+} as unknown as InfluenceAuthState;
+
+let dom: GlobalWindow;
+let savedDescriptors: Map<
+  (typeof globalKeys)[number],
+  PropertyDescriptor | undefined
+>;
+let reducedMotionMatches = false;
+let playedAudioSrcs: string[] = [];
+
+function installDom(reducedMotion = false) {
+  reducedMotionMatches = reducedMotion;
+  if (!savedDescriptors) {
+    savedDescriptors = new Map(
+      globalKeys.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]),
+    );
+  }
+  dom = new GlobalWindow({ url: "http://localhost:3000/agents/create" });
+  for (const key of globalKeys) {
+    Object.defineProperty(globalThis, key, {
+      configurable: true,
+      writable: true,
+      value: key === "window" ? dom : dom[key],
+    });
+  }
+  Object.defineProperty(dom, "matchMedia", {
+    configurable: true,
+    value: (query: string) => ({
+      matches: query.includes("prefers-reduced-motion") ? reducedMotionMatches : false,
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }),
+  });
+  // Happy DOM HTMLMediaElement.prototype.play is a stub or undefined; provide a clean resolved promise.
+  Object.defineProperty(dom.HTMLMediaElement.prototype, "play", {
+    configurable: true,
+    value: () => Promise.resolve(),
+  });
+  Object.defineProperty(dom.HTMLMediaElement.prototype, "pause", {
+    configurable: true,
+    value: () => {},
+  });
+}
+
+describe("curtain-aperture helpers", () => {
+  test("sampleCurtainAperture stays closed before parting, opens smoothly, and reaches full spotlight", () => {
+    const closed = sampleCurtainAperture(0);
+    expect(closed.visible).toBe(false);
+    expect(closed.openFraction).toBe(0);
+    expect(closed.spotlightBrightness).toBe(0.28);
+
+    const earlyPart = sampleCurtainAperture(2.2);
+    const midPart = sampleCurtainAperture(3.2);
+    const open = sampleCurtainAperture(5.5);
+
+    expect(earlyPart.visible).toBe(true);
+    expect(earlyPart.openFraction).toBeGreaterThan(0);
+    expect(midPart.openFraction).toBeGreaterThan(earlyPart.openFraction);
+    expect(midPart.spotlightBrightness).toBeGreaterThan(earlyPart.spotlightBrightness);
+    expect(open.openFraction).toBe(1);
+    expect(open.spotlightBrightness).toBe(1);
+    expect(open.clipPath).toBe(FULLY_OPEN_APERTURE.clipPath);
+  });
+
+  test("pickDefaultRevealVoice preserves an existing selection and otherwise matches gender", () => {
+    const chosen = PLAYER_VOICES[0];
+    expect(pickDefaultRevealVoice("male", chosen.id).id).toBe(chosen.id);
+
+    const female = pickDefaultRevealVoice("female", null, () => 0.1);
+    expect(female.gender).toBe("female");
+
+    const male = pickDefaultRevealVoice("male", null, () => 0.1);
+    expect(male.gender).toBe("male");
+
+    const nb = pickDefaultRevealVoice("non-binary", null, () => 0.5);
+    expect(PLAYER_VOICES.some((v) => v.id === nb.id)).toBe(true);
+  });
+});
+
+describe("ContestantRevealStage", () => {
+  beforeEach(() => {
+    playedAudioSrcs = [];
+    installDom(false);
+    URL.createObjectURL = () => "blob:voice-audition";
+    URL.revokeObjectURL = () => {};
+    globalThis.Audio = class MockAudio {
+      src: string;
+      loop = false;
+      volume = 1;
+      muted = false;
+      currentTime = 0;
+      onended: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(src?: string) {
+        this.src = src ?? "";
+      }
+      play() {
+        playedAudioSrcs.push(this.src);
+        return Promise.resolve();
+      }
+      pause() {}
+    } as unknown as typeof Audio;
+    globalThis.fetch = Object.assign(
+      async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes("/voices/")) {
+          return new Response(new Uint8Array([1, 2, 3]), {
+            status: 200,
+            headers: { "Content-Type": "audio/mpeg" },
+          });
+        }
+        return Response.json({ models: [] });
+      },
+      { preconnect: originalFetch.preconnect },
+    );
+  });
+
+  afterEach(() => {
+    cleanup();
+    globalThis.fetch = originalFetch;
+    globalThis.Audio = originalAudio;
+    URL.createObjectURL = originalCreateObjectURL;
+    URL.revokeObjectURL = originalRevokeObjectURL;
+    if (savedDescriptors) {
+      for (const key of globalKeys) {
+        const prev = savedDescriptors.get(key);
+        if (prev) Object.defineProperty(globalThis, key, prev);
+        else delete (globalThis as Record<string, unknown>)[key];
+      }
+      savedDescriptors = undefined as unknown as typeof savedDescriptors;
+    }
+  });
+
+  test("flows approach -> backstage_hold -> curtain_open -> revealed with voice audition and no Cancel button", async () => {
+    const selectedVoice: { current: string | null } = { current: null };
+    let acceptCalls = 0;
+    let tryAnotherCalls = 0;
+    let refineCalls = 0;
+
+    const renderStage = (candidateImageUrl: string | null, currentVoice: string | null) => (
+      <InfluenceAuthContext.Provider value={AUTH_STATE}>
+        <ContestantRevealStage
+          characterName="Mira Vale"
+          archetypeLabel="The Quiet Diplomat"
+          gender="female"
+          candidateImageUrl={candidateImageUrl}
+          acceptLabel="Accept & enter Season 1 →"
+          voiceId={currentVoice}
+          onVoiceChange={(next) => {
+            selectedVoice.current = next;
+          }}
+          modelPreference="default"
+          onModelPreferenceChange={() => {}}
+          onAccept={() => {
+            acceptCalls += 1;
+          }}
+          onTryAnotherLook={() => {
+            tryAnotherCalls += 1;
+          }}
+          onRefineInStudio={() => {
+            refineCalls += 1;
+          }}
+        />
+      </InfluenceAuthContext.Provider>
+    );
+
+    const view = render(renderStage(null, selectedVoice.current));
+    const stage = view.getByRole("region", { name: "Revealing Mira Vale" });
+    expect(stage.getAttribute("data-reveal-phase")).toBe("approach");
+    expect(playedAudioSrcs).toContain(ONBOARDING_MEDIA.approachScore);
+
+    // Stage 1 ends while portrait is still generating -> holds seamlessly behind closed curtains.
+    const stage1Video = view.container.querySelector('video[data-stage-video="stage1"]')!;
+    expect(stage1Video).toBeTruthy();
+    fireEvent.ended(stage1Video);
+    expect(stage.getAttribute("data-reveal-phase")).toBe("backstage_hold");
+    expect(view.getByText(/taking their place behind the curtain/i)).toBeTruthy();
+
+    // Gender-matched female default voice should have been reported via onVoiceChange.
+    await waitFor(() => expect(selectedVoice.current).toBeTruthy());
+    const initialVoice = PLAYER_VOICES.find((v) => v.id === selectedVoice.current);
+    expect(initialVoice?.gender).toBe("female");
+
+    // Candidate image arrives -> immediately cues Stage 2 curtain opening!
+    view.rerender(renderStage("/avatars/personas/full-body-v1/diplomat.webp", selectedVoice.current));
+    await waitFor(() => expect(stage.getAttribute("data-reveal-phase")).toBe("curtain_open"));
+    expect(playedAudioSrcs).toContain(ONBOARDING_MEDIA.revealScore);
+
+    // Stage 2 ends -> full reveal + controls + automatic voice audition.
+    const stage2Video = view.container.querySelector('video[data-stage-video="stage2"]')!;
+    fireEvent.ended(stage2Video);
+    await waitFor(() => expect(stage.getAttribute("data-reveal-phase")).toBe("revealed"));
+    expect(view.container.querySelector('[data-curtain-composite="visible"]')).toBeTruthy();
+    expect(view.getByRole("heading", { name: "Mira Vale" })).toBeTruthy();
+    expect(view.getByText("The Quiet Diplomat")).toBeTruthy();
+    expect(view.queryByRole("button", { name: /^Cancel$/i })).toBeNull();
+
+    // Auto voice audition played the blob URL.
+    await waitFor(() => expect(playedAudioSrcs).toContain("blob:voice-audition"));
+
+    // Switching the Voice dropdown updates voiceId and auditions the new voice.
+    const alternateVoice = PLAYER_VOICES.find((v) => v.id !== selectedVoice.current)!;
+    const voiceSelect = view.getByLabelText("Voice") as HTMLSelectElement;
+    await act(async () => {
+      fireEvent.change(voiceSelect, { target: { value: alternateVoice.id } });
+    });
+    expect(selectedVoice.current).toBe(alternateVoice.id);
+
+    // Primary and secondary actions wire cleanly.
+    fireEvent.click(view.getByRole("button", { name: "Accept & enter Season 1 →" }));
+    expect(acceptCalls).toBe(1);
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Try another look" }));
+    });
+    expect(tryAnotherCalls).toBe(1);
+    fireEvent.click(view.getByRole("button", { name: "Refine in Studio" }));
+    expect(refineCalls).toBe(1);
+  });
+
+  test("skips backstage hold and opens curtains immediately if portrait finishes during Stage 1", async () => {
+    const view = render(
+      <InfluenceAuthContext.Provider value={AUTH_STATE}>
+        <ContestantRevealStage
+          characterName="Julian Vance"
+          gender="male"
+          candidateImageUrl="/avatars/personas/full-body-v1/honest.webp"
+          acceptLabel="Accept & enter Season 1 →"
+          voiceId={PLAYER_VOICES[0].id}
+          onVoiceChange={() => {}}
+          modelPreference="default"
+          onModelPreferenceChange={() => {}}
+          onAccept={() => {}}
+          onTryAnotherLook={() => {}}
+          onRefineInStudio={() => {}}
+        />
+      </InfluenceAuthContext.Provider>,
+    );
+
+    const stage = view.getByRole("region", { name: "Revealing Julian Vance" });
+    expect(stage.getAttribute("data-reveal-phase")).toBe("approach");
+    const stage1Video = view.container.querySelector('video[data-stage-video="stage1"]')!;
+    fireEvent.ended(stage1Video);
+    expect(stage.getAttribute("data-reveal-phase")).toBe("curtain_open");
+  });
+
+  test("prefers-reduced-motion skips videos and swaps cleanly from closed still to revealed still", async () => {
+    installDom(true);
+    const makeTree = (candidateImageUrl: string | null) => (
+      <InfluenceAuthContext.Provider value={AUTH_STATE}>
+        <ContestantRevealStage
+          characterName="Sera Lin"
+          gender="female"
+          candidateImageUrl={candidateImageUrl}
+          acceptLabel="Accept & enter Season 1 →"
+          voiceId={PLAYER_VOICES[0].id}
+          onVoiceChange={() => {}}
+          modelPreference="default"
+          onModelPreferenceChange={() => {}}
+          onAccept={() => {}}
+          onTryAnotherLook={() => {}}
+          onRefineInStudio={() => {}}
+        />
+      </InfluenceAuthContext.Provider>
+    );
+
+    const view = render(makeTree(null));
+    const stage = view.getByRole("region", { name: "Revealing Sera Lin" });
+    expect(stage.getAttribute("data-reduced-motion")).toBe("true");
+    expect(stage.getAttribute("data-reveal-phase")).toBe("backstage_hold");
+    expect(view.container.querySelector("video")).toBeNull();
+
+    view.rerender(makeTree("/avatars/personas/full-body-v1/honest.webp"));
+    await waitFor(() => expect(stage.getAttribute("data-reveal-phase")).toBe("revealed"));
+    expect(view.container.querySelector("video")).toBeNull();
+    expect(view.container.querySelector('[data-curtain-composite="visible"]')).toBeTruthy();
+    expect(view.getByRole("button", { name: "Accept & enter Season 1 →" })).toBeTruthy();
+  });
+
+  test("renders recovery controls when portrait generation fails on stage", () => {
+    let retries = 0;
+    let refined = 0;
+    const view = render(
+      <InfluenceAuthContext.Provider value={AUTH_STATE}>
+        <ContestantRevealStage
+          characterName="Nadia Thorne"
+          gender="female"
+          candidateImageUrl={null}
+          errorMessage="Visual provider timed out."
+          acceptLabel="Accept & enter Season 1 →"
+          voiceId={PLAYER_VOICES[0].id}
+          onVoiceChange={() => {}}
+          modelPreference="default"
+          onModelPreferenceChange={() => {}}
+          onAccept={() => {}}
+          onTryAnotherLook={() => {}}
+          onRefineInStudio={() => {
+            refined += 1;
+          }}
+          onRetryArtwork={() => {
+            retries += 1;
+          }}
+        />
+      </InfluenceAuthContext.Provider>,
+    );
+
+    expect(view.getByRole("alert").textContent).toContain("Visual provider timed out.");
+    fireEvent.click(view.getByRole("button", { name: "Retry portrait" }));
+    expect(retries).toBe(1);
+    fireEvent.click(view.getByRole("button", { name: "Edit in Studio" }));
+    expect(refined).toBe(1);
+  });
+
+  test("waits quietly while paused behind public-identity onboarding and starts approach once unpaused", () => {
+    const makeTree = (paused: boolean) => (
+      <InfluenceAuthContext.Provider value={AUTH_STATE}>
+        <ContestantRevealStage
+          characterName="Mira Vale"
+          gender="female"
+          candidateImageUrl={null}
+          acceptLabel="Accept & enter Season 1 →"
+          voiceId={PLAYER_VOICES[0].id}
+          onVoiceChange={() => {}}
+          modelPreference="default"
+          onModelPreferenceChange={() => {}}
+          paused={paused}
+          onAccept={() => {}}
+          onTryAnotherLook={() => {}}
+          onRefineInStudio={() => {}}
+        />
+      </InfluenceAuthContext.Provider>
+    );
+
+    const view = render(makeTree(true));
+    expect(playedAudioSrcs).toEqual([]);
+
+    view.rerender(makeTree(false));
+    expect(playedAudioSrcs).toContain(ONBOARDING_MEDIA.approachScore);
+  });
+});

@@ -122,10 +122,13 @@ test("arrival stays public; Act I builds soul, Act II pre-pass fires parallel vi
   await waitFor(() => expect(paths).toContain("POST /api/agent-profiles/anonymous/visual-design"));
   expect(view.getByText("Bring Mira Vale into The House")).toBeTruthy();
   expect(JSON.parse(dom.sessionStorage.getItem(draftKey)!).current.name).toBe("Mira Vale");
-  // Existing-account sign-in preserves Mira Vale (never restores "Old Stale Draft") and starts visual reference gen!
+  // Existing-account sign-in preserves Mira Vale (never restores "Old Stale Draft") and transitions directly onto the stage reveal!
   await act(async () => signIn());
   await waitFor(() => expect(view.queryByText("Bring Mira Vale into The House")).toBeNull());
-  expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Vale");
+  const stage = view.getByRole("region", { name: "Revealing Mira Vale" });
+  expect(stage.getAttribute("data-contestant-reveal-stage")).toBe("true");
+  expect(stage.getAttribute("data-reveal-phase")).toBe("approach");
+  expect(view.getByText(/Entering The House with Mira Vale/)).toBeTruthy();
   expect(view.queryByText("Old Stale Draft")).toBeNull();
   expect(view.queryByText("A local draft is available.")).toBeNull();
 });

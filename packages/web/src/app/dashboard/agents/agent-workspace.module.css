@@ -769,7 +769,7 @@
   padding: 0 clamp(20px, 3.5vw, 56px);
   background:
     linear-gradient(90deg, #100d09b8, #100d0980 45%, #100d09ed),
-    url("/agent-creation-hall.webp") center 45% / cover;
+    url("/onboarding/hall-stage-bg.webp") center 45% / cover;
   border-block: 1px solid #65513a;
   display: flex;
   flex-direction: column;
@@ -2165,7 +2165,7 @@
   padding: clamp(20px, 4vw, 44px);
   background:
     linear-gradient(100deg, #191310 16%, #191310d9 62%, #19131080),
-    url("/agent-creation-hall.webp") center 38% / cover;
+    url("/onboarding/hall-stage-bg.webp") center 38% / cover;
   border: 1px solid var(--rule);
   border-radius: 10px;
 }
