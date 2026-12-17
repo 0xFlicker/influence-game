@@ -10,6 +10,10 @@ import type { DrizzleDB } from "../db/index.js";
 import { createSessionToken } from "../middleware/auth.js";
 import { setupTestDB } from "./test-utils.js";
 import { PUBLIC_IDENTITY_LAUNCH_CUTOFF } from "../services/authenticated-public-identity.js";
+import {
+  DEFAULT_GUEST_DISPLAY_NAME,
+  defaultGuestHandleForPublicId,
+} from "../lib/public-player-identity.js";
 
 beforeAll(() => {
   process.env.JWT_SECRET = "test-jwt-secret-profile-routes";
@@ -276,5 +280,44 @@ describe("public profile surfaces", () => {
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ suggestion: "flick-2" });
+  });
+
+  test("treats auto-assigned House Guest identity as deferrable until claimed via PATCH /api/profile", async () => {
+    const publicId = "9f245320-e56a-4d4e-8b29-b762f9a09a26";
+    const guestHandle = defaultGuestHandleForPublicId(publicId);
+    await db.insert(schema.users).values({
+      id: "guest-user",
+      publicId,
+      displayName: DEFAULT_GUEST_DISPLAY_NAME,
+      handle: guestHandle,
+      createdAt: PUBLIC_IDENTITY_LAUNCH_CUTOFF,
+    });
+    const token = await createSessionToken("guest-user");
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    };
+
+    const before = await app.request("/api/profile", { headers });
+    expect(before.status).toBe(200);
+    expect(await before.json()).toMatchObject({
+      publicId,
+      displayName: DEFAULT_GUEST_DISPLAY_NAME,
+      handle: guestHandle,
+      publicIdentityOnboarding: { state: "deferrable", diagnosticCode: null },
+    });
+
+    const claimed = await app.request("/api/profile", {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ displayName: "Architect", handle: "architect-one" }),
+    });
+    expect(claimed.status).toBe(200);
+    expect(await claimed.json()).toMatchObject({
+      publicId,
+      displayName: "Architect",
+      handle: "architect-one",
+      publicIdentityOnboarding: { state: "complete", diagnosticCode: null },
+    });
   });
 });

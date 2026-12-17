@@ -5,6 +5,7 @@ import { createElement } from "react";
 import { renderToString } from "react-dom/server";
 import { PublicIdentityOnboarding } from "../components/public-identity-onboarding";
 import {
+  DEFAULT_GUEST_DISPLAY_NAME,
   applyAvailableIdentitySuggestion,
   applyIdentityCollision,
   cancelIdentityChanges,
@@ -13,9 +14,11 @@ import {
   changeIdentityHandle,
   completeIdentitySave,
   createIdentityFormState,
+  defaultGuestHandleForPublicId,
   derivePublicHandle,
   identityDismissalKey,
   identityPromptDecision,
+  isDefaultGuestIdentity,
   currentIdentitySavePublicId,
   containedFocusTargetIndex,
   markIdentitySaveFailed,
@@ -338,6 +341,43 @@ describe("public identity onboarding model", () => {
 
     expect(rendered).toContain("<form");
     expect(rendered).toContain('type="submit"');
+  });
+
+  it("treats auto-assigned guest profiles as blank editable drafts without a broken-link warning", () => {
+    const publicId = "9f245320-e56a-4d4e-8b29-b762f9a09a26";
+    const guestHandle = defaultGuestHandleForPublicId(publicId);
+    expect(guestHandle).toBe("guest-9f245320");
+    expect(isDefaultGuestIdentity({
+      publicId,
+      displayName: DEFAULT_GUEST_DISPLAY_NAME,
+      handle: guestHandle,
+    })).toBe(true);
+
+    let state = createIdentityFormState({
+      publicId,
+      displayName: DEFAULT_GUEST_DISPLAY_NAME,
+      handle: guestHandle,
+    });
+    expect(state.displayName).toBe("");
+    expect(state.handle).toBe("");
+    expect(state.handleDirty).toBe(false);
+    state = changeIdentityDisplayName(state, "Flick");
+    expect(state.handle).toBe("flick");
+
+    const rendered = renderToString(createElement(PublicIdentityOnboarding, {
+      identity: {
+        publicId,
+        displayName: DEFAULT_GUEST_DISPLAY_NAME,
+        handle: guestHandle,
+        publicIdentityOnboarding: { state: "deferrable" as const, diagnosticCode: null },
+      },
+      onSaved: () => undefined,
+      onDismiss: () => undefined,
+    }));
+    expect(rendered).toContain("Not now");
+    expect(rendered).toContain(`@${guestHandle}`);
+    expect(rendered).not.toContain("Changing your handle breaks links");
+    expect(providersSource).toContain("house:agent-created");
   });
 });
 

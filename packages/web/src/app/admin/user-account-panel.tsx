@@ -4,7 +4,13 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { HouseWakeNotice } from "@/components/cold-start/house-cold-start";
-import { ApiError, apiFetch, listAdminUsers, type AdminUser } from "@/lib/api";
+import {
+  ApiError,
+  apiFetch,
+  listAdminUsers,
+  type AdminUser,
+  type AuthenticatedPublicIdentity,
+} from "@/lib/api";
 import { formatRoleName } from "@/lib/role-display";
 import { usePermissions } from "@/hooks/use-permissions";
 import { TypedConfirmationDialog } from "@/components/confirm-action-dialog";
@@ -30,6 +36,17 @@ const BAN_REASON_PRESETS = [
   "Outside-game collusion or abuse",
   "Harassment or spam",
 ];
+
+function identityOnboardingBadge(input: {
+  handle: string | null;
+  deletedAt: string | null;
+  bannedAt?: string | null;
+  publicIdentityOnboarding?: AuthenticatedPublicIdentity["publicIdentityOnboarding"] | null;
+}): string | null {
+  if (input.deletedAt || input.bannedAt) return null;
+  if (!input.publicIdentityOnboarding || input.publicIdentityOnboarding.state === "complete") return null;
+  return input.handle ? "Default profile" : "Onboarding incomplete";
+}
 
 function updateRoles(roles: string[], name: string, assigned: boolean) {
   return assigned ? [...new Set([...roles, name])] : roles.filter(role => role !== name);
@@ -333,6 +350,7 @@ export function UserDirectory() {
           {visible.map(user => {
             const name = user.displayName || user.handle || user.publicId;
             const expanded = editingRolesFor === user.publicId;
+            const onboardingBadge = identityOnboardingBadge(user);
             return <li key={user.publicId} className="py-3">
               <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-2">
                 <div className="min-w-0 flex-1 basis-48 break-words">
@@ -341,6 +359,11 @@ export function UserDirectory() {
                 </div>
                 <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-sm text-white/65">
                   <JoinedDate value={user.createdAt} />
+                  {onboardingBadge && (
+                    <span className="rounded border border-amber-400/30 bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-200">
+                      {onboardingBadge}
+                    </span>
+                  )}
                   {user.bannedAt ? (
                     <span className="rounded bg-red-500/20 px-2 py-0.5 text-xs font-medium text-red-200">Banned</span>
                   ) : (
@@ -568,6 +591,7 @@ type Account = {
   identities?: { provider: string; subject: string; retiredAt: string | null }[];
   agents: { id: string; name: string; archivedAt: string | null }[];
   identityModerationEvents?: IdentityModerationEventRow[];
+  publicIdentityOnboarding?: AuthenticatedPublicIdentity["publicIdentityOnboarding"] | null;
   canDelete: boolean; canManageRoles: boolean; canEditPublicIdentity?: boolean; canBan?: boolean; canUnban?: boolean; confirmationName: string;
 };
 type Games = { items: HouseParticipation[]; nextCursor: string | null };
@@ -634,6 +658,7 @@ export function UserAccountPanel({ publicId }: { publicId: string }) {
   if (error) return <p role="alert">{error} <Link className="influence-link" href="/admin/users">Back to users</Link></p>;
   if (!account) return <p role="status">Loading account…</p>;
   const title = account.name ?? account.handle ?? "Unnamed account";
+  const accountOnboardingBadge = identityOnboardingBadge(account);
 
   async function savePublicIdentity(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -715,6 +740,7 @@ export function UserAccountPanel({ publicId }: { publicId: string }) {
       <div className="mt-3 flex flex-wrap items-center gap-3">
         <h1 className="break-words text-3xl font-semibold">{title}</h1>
         {account.bannedAt && <span className="rounded-md border border-red-400/40 bg-red-500/20 px-2.5 py-1 text-xs font-semibold text-red-200">BANNED</span>}
+        {accountOnboardingBadge && <span className="rounded-md border border-amber-400/35 bg-amber-500/15 px-2.5 py-1 text-xs font-medium text-amber-200">{accountOnboardingBadge}</span>}
       </div>
       <p className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-sm text-white/70">
         {account.handle && <span>@{account.handle}</span>}

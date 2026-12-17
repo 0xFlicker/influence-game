@@ -31,6 +31,7 @@ import {
 } from "./agent-editor-storage";
 
 export type AgentCreateFlow = "manage" | "join_game" | "daily_free";
+export const HOUSE_AGENT_CREATED_EVENT = "house:agent-created";
 
 export function AgentCreateRulesLink({
   werewolf = false,
@@ -132,6 +133,7 @@ export function AgentCreateContent({
     }
     agent ??= await getAgentByCreationRequestId(creationRequestId);
 
+    let createdNewAgent = false;
     if (agent) {
       const baseline =
         createBaseline.current ?? readCreateBaseline(baselineKey);
@@ -160,6 +162,7 @@ export function AgentCreateContent({
         );
       }
       agent = await createAgent(createParams);
+      createdNewAgent = true;
     }
     createBaseline.current = params;
     writeEditorStorage(baselineKey, JSON.stringify(params));
@@ -168,6 +171,11 @@ export function AgentCreateContent({
 
     removeEditorStorage(continuationKey);
     removeEditorStorage(baselineKey);
+    if (createdNewAgent && typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent(HOUSE_AGENT_CREATED_EVENT, {
+        detail: { agentId: agent.id },
+      }));
+    }
     router.replace(entryIntent
       ? agentPreparationHref(agent.id, entryIntent)
       : "/dashboard/agents");

@@ -248,9 +248,6 @@ test.describe("deterministic layered authentication", () => {
     await page.screenshot({ path: testInfo.outputPath("signup-verify-retry.png") });
     await finishHumanVerification(page);
     await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
-    await page.getByLabel("Display name").fill("Sign-in Recovery E2E");
-    await page.getByLabel("Handle").fill("e2e-signin-recovery");
-    await page.getByLabel("Handle").press("Enter");
     await expect(page.getByRole("heading", {
       name: "Choose how players know you",
     })).toBeHidden();
@@ -305,9 +302,6 @@ test.describe("deterministic layered authentication", () => {
     await page.getByRole("button", { name: "Continue with Privy" }).click();
     await finishHumanVerification(page);
     await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
-    await page.getByLabel("Display name").fill("Privy Recovery E2E");
-    await page.getByLabel("Handle").fill("e2e-privy-recovery");
-    await page.getByLabel("Handle").press("Enter");
     await expect(page.getByRole("heading", {
       name: "Choose how players know you",
     })).toBeHidden();
@@ -583,12 +577,6 @@ test.describe("deterministic layered authentication", () => {
     await page.getByRole("button", { name: "Verify code" }).click();
     await finishHumanVerification(page);
     await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
-    await expect(page.getByRole("heading", {
-      name: "Choose how players know you",
-    })).toBeVisible();
-    await page.getByLabel("Display name").fill("Layered Auth E2E");
-    await page.getByLabel("Handle").fill("e2e-layered-auth");
-    await page.getByLabel("Handle").press("Enter");
     await expect(page.getByRole("heading", {
       name: "Choose how players know you",
     })).toBeHidden();
@@ -1056,7 +1044,6 @@ test.describe("real Clerk development project", () => {
   const email = `influence-${randomUUID()}+clerk_test@example.com`;
   const initialPassword = `E2E-${randomUUID()}-aA1!`;
   const resetPassword = `Reset-${randomUUID()}-bB2!`;
-  const profileHandle = `clerk-${randomUUID().slice(0, 8)}`;
 
   test.beforeAll(async () => {
     if (missingEnvironment.length > 0 || !disposableEnvironment) return;
@@ -1109,12 +1096,6 @@ test.describe("real Clerk development project", () => {
     await page.getByLabel("Verification code").fill("424242");
     await page.getByRole("button", { name: "Verify code" }).click();
     await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
-    await expect(page.getByRole("heading", {
-      name: "Choose how players know you",
-    })).toBeVisible();
-    await page.getByLabel("Display name").fill("Clerk E2E");
-    await page.getByLabel("Handle").fill(profileHandle);
-    await page.getByRole("button", { name: "Create public profile" }).click();
     await expect(page.getByRole("heading", {
       name: "Choose how players know you",
     })).toBeHidden();
