@@ -34,6 +34,7 @@ export interface ContestantRevealStageProps {
   candidateImageUrl: string | null;
   referenceStage?: string | null;
   errorMessage?: string | null;
+  submitErrorMessage?: string | null;
   acceptLabel: string;
   acceptBusy?: boolean;
   voiceId: string | null;
@@ -61,6 +62,7 @@ export function ContestantRevealStage({
   candidateImageUrl,
   referenceStage,
   errorMessage,
+  submitErrorMessage,
   acceptLabel,
   acceptBusy = false,
   voiceId,
@@ -424,6 +426,8 @@ export function ContestantRevealStage({
         ? `Finishing ${displayName}'s stage silhouette…`
         : `${displayName} is taking their place behind the curtain…`;
 
+  const postRevealError = submitErrorMessage ?? errorMessage ?? null;
+
   const showStageCharacter =
     Boolean(candidateImageUrl) &&
     (phase === "curtain_open" || phase === "revealed") &&
@@ -637,6 +641,12 @@ export function ContestantRevealStage({
               </p>
             </div>
           </div>
+
+          {postRevealError && (
+            <div className={styles.apronError} role="alert">
+              {postRevealError}
+            </div>
+          )}
 
           <div className={styles.controlsBar}>
             <div className={styles.fieldGroup}>

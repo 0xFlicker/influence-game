@@ -3,7 +3,13 @@ import { AGENT_EDITOR_DRAFT_VERSION } from "@/app/dashboard/agents/agent-editor-
 
 // The advertised season, never the ambient accepting season.
 export const SEASON_ONE_SLUG = "season-1-3588af22";
-export const SEASON_ONE_HREF = `/seasons?season=${SEASON_ONE_SLUG}`;
+export const STAGING_SEASON_ONE_SLUG = "season-1-d9cf369a";
+export const LOCAL_SEASON_ONE_SLUG = "season-1-6e8dbd36";
+export function seasonOneHref(slug?: string | null): string {
+  const resolved = slug?.trim() || SEASON_ONE_SLUG;
+  return `/seasons?season=${encodeURIComponent(resolved)}`;
+}
+export const SEASON_ONE_HREF = seasonOneHref(SEASON_ONE_SLUG);
 export const campaignIdeaKey = (id: string) => `influence:campaign-idea:${id}`;
 
 export interface ExistingCreationDraftSummary {
@@ -178,8 +184,10 @@ export function clearCampaignIdea(id: string): void {
 export function seasonOneCreationHref(
   seasons: SeasonIdentity[],
   now = Date.now(),
+  targetSlug?: string | null,
 ) {
-  const season = seasons.find((item) => item.slug === SEASON_ONE_SLUG);
+  const expectedSlug = targetSlug?.trim() || SEASON_ONE_SLUG;
+  const season = seasons.find((item) => item.slug === expectedSlug);
   if (
     !season ||
     season.status !== "active" ||

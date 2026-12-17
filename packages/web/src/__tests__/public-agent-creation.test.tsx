@@ -366,3 +366,63 @@ test("Act II visual pre-pass failure preserves selected traits and note, retries
     "Velvet cloak with brass clasp",
   );
 });
+
+test("blocked image admission keeps the Studio editor accessible instead of trapping the user in an empty reveal stage", async () => {
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(
+    async (input: string | URL | Request, init?: RequestInit) => {
+      const path = String(input);
+      if (path.includes("/agent-profiles/generations")) {
+        return Response.json([
+          {
+            id: "active-other-gen",
+            source: "reference",
+            name: "Other Draft",
+            agentId: null,
+            draftScope: "create:manage:other",
+            status: "running",
+            stage: "rendering",
+            createdAt: new Date().toISOString(),
+            blocksGeneration: true,
+          },
+        ]);
+      }
+      return baseFetch(input, init);
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+
+  // Build Mira Vale in Act I, advance to Act II, and sign in to an account that already
+  // has a blocking image generation for another draft.
+  const view = mount();
+  await waitFor(() =>
+    expect(view.getByLabelText("Message the character assistant").hasAttribute("disabled")).toBe(false),
+  );
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "An exiled diplomat" },
+  });
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  await waitFor(() =>
+    expect(view.getByRole("button", { name: "Looks good — choose their look →" })).toBeTruthy(),
+  );
+  fireEvent.click(view.getByRole("button", { name: "Looks good — choose their look →" }));
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "A cobalt coat" },
+  });
+  await act(async () =>
+    fireEvent.click(view.getByRole("button", { name: "Bring Mira Vale to life →" })),
+  );
+  await waitFor(() => expect(paths).toContain("POST /api/agent-profiles/anonymous/visual-design"));
+
+  // Sign in: account already has a blocking active image generation -> reveal stage closes so
+  // the user is never stranded behind closed curtains and keeps Studio generation controls visible.
+  await act(async () => signIn());
+  await waitFor(() =>
+    expect(view.container.querySelector("[data-onboarding-signup-gate]")).toBeNull(),
+  );
+  await waitFor(() =>
+    expect(view.container.querySelector("[data-contestant-reveal-stage]")).toBeNull(),
+  );
+  expect(view.container.querySelector("[data-agent-workspace]")?.getAttribute("hidden")).toBeNull();
+  expect(paths.some((p) => p.startsWith("POST") && p.includes("visual-reference"))).toBe(false);
+});

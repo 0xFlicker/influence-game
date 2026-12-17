@@ -1,7 +1,7 @@
 import Image from "next/image";
 import Link from "next/link";
 import type { ReactNode } from "react";
-import { SEASON_ONE_HREF } from "./season-one-entry";
+import { SeasonOneNavLink } from "./season-one-nav-link";
 import s from "./campaign.module.css";
 
 export function CampaignShell({
@@ -21,7 +21,7 @@ export function CampaignShell({
           <Link href={ai ? "#connect" : "/sign-in"}>
             {ai ? "Connect your AI" : "Sign in"}
           </Link>
-          <Link href={SEASON_ONE_HREF}>Season 1</Link>
+          <SeasonOneNavLink>Season 1</SeasonOneNavLink>
         </div>
       </nav>
       <main>{children}</main>

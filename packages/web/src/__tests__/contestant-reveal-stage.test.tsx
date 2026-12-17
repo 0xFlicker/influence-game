@@ -367,4 +367,32 @@ describe("ContestantRevealStage", () => {
     view.rerender(makeTree(false));
     expect(playedAudioSrcs).toContain(ONBOARDING_MEDIA.approachScore);
   });
+
+  test("shows submission errors inside the reveal apron even after the contestant portrait is ready", () => {
+    installDom(true);
+    const view = render(
+      <InfluenceAuthContext.Provider value={AUTH_STATE}>
+        <ContestantRevealStage
+          characterName="Mira Vale"
+          gender="female"
+          candidateImageUrl="/avatars/personas/full-body-v1/diplomat.webp"
+          submitErrorMessage="Could not save Mira Vale right now. Please try again."
+          acceptLabel="Accept & enter Season 1 →"
+          voiceId={PLAYER_VOICES[0].id}
+          onVoiceChange={() => {}}
+          modelPreference="default"
+          onModelPreferenceChange={() => {}}
+          onAccept={() => {}}
+          onTryAnotherLook={() => {}}
+          onRefineInStudio={() => {}}
+        />
+      </InfluenceAuthContext.Provider>,
+    );
+
+    expect(view.getByRole("alert").textContent).toContain(
+      "Could not save Mira Vale right now. Please try again.",
+    );
+    expect(view.getByRole("button", { name: "Accept & enter Season 1 →" })).toBeTruthy();
+    expect(view.getByRole("button", { name: "Refine in Studio" })).toBeTruthy();
+  });
 });

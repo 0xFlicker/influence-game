@@ -2,7 +2,29 @@ import type {
   ManagedAuthMode,
   PublicRuntimeConfig,
 } from "@/lib/runtime-config";
+import {
+  LOCAL_SEASON_ONE_SLUG,
+  SEASON_ONE_SLUG,
+  STAGING_SEASON_ONE_SLUG,
+} from "@/components/campaigns/season-one-entry";
 import { configuredPublicMediaDelivery } from "./public-media-delivery";
+
+function getSeasonOneSlug(env: NodeJS.ProcessEnv): string {
+  const explicit = (
+    env.NEXT_PUBLIC_SEASON_ONE_SLUG ??
+    env.SEASON_ONE_SLUG ??
+    ""
+  ).trim();
+  if (explicit) return explicit;
+  const webBase = (env.WEB_BASE_URL ?? "").trim().toLowerCase();
+  if (webBase.includes("staging.thehouse.game")) {
+    return STAGING_SEASON_ONE_SLUG;
+  }
+  if (env.NODE_ENV !== "production" && !webBase) {
+    return LOCAL_SEASON_ONE_SLUG;
+  }
+  return SEASON_ONE_SLUG;
+}
 
 const MANAGED_AUTH_MODES = new Set<ManagedAuthMode>([
   "disabled",
@@ -46,6 +68,7 @@ export function getPublicRuntimeConfig(): PublicRuntimeConfig {
       ""
     ).trim(),
     TURNSTILE_SITE_KEY: runtimeEnvironment.NEXT_PUBLIC_TURNSTILE_SITE_KEY ?? "",
+    SEASON_ONE_SLUG: getSeasonOneSlug(runtimeEnvironment),
     POSTHOG_PROJECT_TOKEN: runtimeEnvironment.NEXT_PUBLIC_POSTHOG_PROJECT_TOKEN ?? "",
     PRIVY_APP_ID:
       process.env.PRIVY_APP_ID ??

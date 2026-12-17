@@ -654,6 +654,18 @@ export function AgentForm({
   const imageGenerationBlocked =
     !generations.error && generations.rows.some((row) => row.blocksGeneration);
 
+  useEffect(() => {
+    if (
+      revealStageOpen &&
+      imageGenerationBlocked &&
+      !candidateImage &&
+      !referenceBusy &&
+      !referenceRequest.current
+    ) {
+      setRevealStageOpen(false);
+    }
+  }, [revealStageOpen, imageGenerationBlocked, candidateImage, referenceBusy]);
+
   const remoteVersion = useRef<string | null>(null);
   const remoteBlocked = useRef(false);
   const remoteWrites = useRef<Promise<void>>(Promise.resolve());
@@ -1488,6 +1500,10 @@ export function AgentForm({
     pendingVisualInputsRef.current = null;
     setVisualDesign(finalDesign);
     setCreationTraitIds([]);
+    if (imageGenerationBlocked) {
+      generations.refresh();
+      return;
+    }
     if (!isEditing) {
       setRevealStageOpen(true);
     }
@@ -1514,7 +1530,7 @@ export function AgentForm({
     let active = true;
     const runPostAuthArtwork = async () => {
       setOnboardingSignupOpen(false);
-      if (!isEditing) {
+      if (!isEditing && !imageGenerationBlocked) {
         setRevealStageOpen(true);
       }
       let resolvedDesign = pendingVisualPrepassRef.current
@@ -2306,6 +2322,7 @@ export function AgentForm({
       return false;
     }
     if (imageGenerationBlocked) {
+      setRevealStageOpen(false);
       generations.refresh();
       return false;
     }
@@ -2731,7 +2748,8 @@ export function AgentForm({
             candidateImage?.fullBodyReferenceUrl ?? fullBodyReferenceUrl ?? null
           }
           referenceStage={referenceStage}
-          errorMessage={referenceError?.message ?? saveError?.message ?? null}
+          errorMessage={referenceError?.message ?? null}
+          submitErrorMessage={saveError?.message ?? null}
           acceptLabel={revealAcceptLabel}
           acceptBusy={submitting}
           voiceId={voiceId}

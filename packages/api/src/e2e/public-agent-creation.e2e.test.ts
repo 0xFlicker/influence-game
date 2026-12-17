@@ -204,6 +204,7 @@ beforeAll(async () => {
       NEXT_PUBLIC_E2E_AUTH: "true",
       NEXT_PUBLIC_E2E_LAYERED_AUTH: "true",
       NEXT_PUBLIC_TURNSTILE_SITE_KEY: "fixture-site-key",
+      NEXT_PUBLIC_SEASON_ONE_SLUG: "season-1-3588af22",
       MANAGED_AUTH_MODE: "full",
       CLERK_PUBLISHABLE_KEY: "pk_test_layered_auth_e2e",
       NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: "pk_test_layered_auth_e2e",
