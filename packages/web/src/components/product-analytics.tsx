@@ -23,7 +23,9 @@ export function ProductAnalytics() {
   const pathname = usePathname();
   const config = useRuntimeConfig();
   const consent = useAnalyticsConsent();
-  const { ready, authenticated, account, tokenClaims = null } = useAuth();
+  const { ready, authenticated, account, tokenClaims = null, ensureHydrated } = useAuth();
+  const ensureHydratedRef = useRef(ensureHydrated);
+  ensureHydratedRef.current = ensureHydrated;
   const deferredAuthenticated = authenticated && !account;
   const roles = account?.roles ?? (authenticated ? tokenClaims?.roles : undefined) ?? [];
   const internal = Boolean(
@@ -40,20 +42,34 @@ export function ProductAnalytics() {
   const work = useRef<Promise<void>>(Promise.resolve());
   const lastAccount = useRef<string | null | undefined>(undefined);
   const lastChoiceRevision = useRef(0);
+  const pendingDeferredChoiceRevision = useRef<number | null>(null);
   const accountPreferenceVersion = useRef<string | undefined>(undefined);
   const lastPageCapture = useRef<string | null>(null);
   useEffect(() => {
     const keepBufferedExceptions = !internal && !privateRoute && !deferredAuthenticated && (!consent.ready || consent.analytics || consent.cookieless);
     suspendAnalytics({ keepBufferedExceptions });
     if (!consent.ready) return;
+    if (!authenticated) {
+      pendingDeferredChoiceRevision.current = null;
+    } else if (ready && deferredAuthenticated && lastChoiceRevision.current !== consent.choiceRevision) {
+      pendingDeferredChoiceRevision.current = consent.choiceRevision;
+      void ensureHydratedRef.current?.();
+    }
     const publicId = ready && !deferredAuthenticated ? (account?.publicId ?? null) : null;
+    const hasPendingDeferredChoice =
+      Boolean(publicId)
+      && pendingDeferredChoiceRevision.current !== null
+      && pendingDeferredChoiceRevision.current === consent.choiceRevision;
     if (ready && !deferredAuthenticated && lastAccount.current !== publicId) {
       if (lastAccount.current) clearCampaignAttribution();
       bindCampaignAccount(publicId, false);
       lastAccount.current = publicId;
       accountPreferenceVersion.current = undefined;
       setAccountAnalyticsAllowed(null);
-      lastChoiceRevision.current = consent.choiceRevision;
+      if (!hasPendingDeferredChoice) {
+        lastChoiceRevision.current = consent.choiceRevision;
+        pendingDeferredChoiceRevision.current = null;
+      }
     }
     const explicitChoice = ready && !deferredAuthenticated && lastChoiceRevision.current !== consent.choiceRevision;
     let active = true;
@@ -79,6 +95,7 @@ export function ProductAnalytics() {
         if (!active || api.getAuthToken() !== token) return;
         accountPreferenceVersion.current = result.version;
         lastChoiceRevision.current = consent.choiceRevision;
+        pendingDeferredChoiceRevision.current = null;
         setAccountAnalyticsAllowed(result.analytics, result.advertising);
       }
       if ((!publicId || token) && !internal && !privateRoute) {
@@ -119,7 +136,7 @@ export function ProductAnalytics() {
       console.warn("[Analytics] Account preference sync unavailable; tracking remains stopped");
     });
     return () => { active = false; clearTimeout(retryTimer); recordBrowserSession(false); };
-  }, [ready, deferredAuthenticated, config.ready, config.POSTHOG_PROJECT_TOKEN, pathname, account?.publicId, internal, privateRoute,
+  }, [ready, authenticated, deferredAuthenticated, config.ready, config.POSTHOG_PROJECT_TOKEN, pathname, account?.publicId, internal, privateRoute,
     consent.ready, consent.analytics, consent.cookieless, consent.advertising, consent.choiceRevision, retryAttempt]);
   if (internal || privateRoute || pathname === "/privacy") return null;
   return <AnalyticsPreference banner />;

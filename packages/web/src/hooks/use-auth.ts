@@ -112,6 +112,7 @@ export interface InfluenceAuthState {
   authenticated: boolean;
   account: AuthMe | null;
   tokenClaims?: DecodedSessionTokenClaims | null;
+  ensureHydrated?: () => Promise<void>;
   hydrationError: boolean;
   openSignIn: () => void;
   openCreateAccount: () => void;
@@ -925,12 +926,18 @@ export function InfluenceAuthProvider({
     privyAuthenticationSettlement,
   ]);
 
+  const ensureHydrated = useCallback(
+    () => coordinator.ensureHydrated(),
+    [coordinator],
+  );
+
   return createElement(
     InfluenceAuthContext.Provider,
     {
       value: {
         ...snapshot,
         tokenClaims,
+        ensureHydrated,
         openSignIn,
         openCreateAccount,
         openPrivySignIn,
