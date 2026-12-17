@@ -320,12 +320,14 @@ describe("pre-signup anonymous cookie and signup adoption", () => {
     });
     expect(await authRes.json()).toEqual({ safetyId: expectedSafetyId });
 
-    // Replaying the already-migrated wide cookie preserves allowance (used: true) and does not re-emit Set-Cookie.
+    // Replaying the already-migrated wide cookie preserves allowance (1 of 3 turns used) and refreshes its 30-day rolling TTL.
     const statusRes = await app.request("/api/agent-profiles/anonymous", {
       headers: { Cookie: wideCookiePair },
     });
     expect(statusRes.status).toBe(200);
-    expect(await statusRes.json()).toEqual({ used: true });
-    expect(statusRes.headers.getSetCookie()).toEqual([]);
+    expect(await statusRes.json()).toEqual({ used: false, count: 1, limit: 3, remaining: 2, humanSessionValid: false });
+    const refreshedCookies = statusRes.headers.getSetCookie();
+    expect(refreshedCookies).toHaveLength(1);
+    expect(refreshedCookies[0]).toContain("Max-Age=2592000");
   });
 });

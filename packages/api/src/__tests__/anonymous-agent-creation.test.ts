@@ -12,7 +12,11 @@ import { schema, type DrizzleDB } from "../db/index.js";
 import { setupTestDB } from "./test-utils.js";
 import type { TextProviderAttempt } from "../services/text-provider-attempts.js";
 import { runAnonymousText, readAnonymousAllowance } from "../services/anonymous-text-usage.js";
-import { decodeAnonymousCreationTurn, type AnonymousCreationTurn } from "../services/anonymous-agent-creation.js";
+import {
+  decodeAnonymousCreationTurn,
+  decodeAnonymousVisualDesign,
+  type AnonymousCreationTurn,
+} from "../services/anonymous-agent-creation.js";
 import { createAnonymousAgentCreationRoutes } from "../routes/anonymous-agent-creation.js";
 import { createAgentProfileRoutes } from "../routes/agent-profiles.js";
 import {
@@ -39,104 +43,165 @@ describe("Anonymous preview pool", () => {
   const input = (visitorHash = randomUUID()) => ({ visitorHash, requestKey: randomUUID(), model: "test", payload: { idea: "diplomat" } });
   const reopenMinute = () => db.execute(sql`UPDATE anonymous_text_operations SET created_at = clock_timestamp() - interval '61 seconds'`);
 
-  test("racing visitors share one global slot; denial does not spend the loser's message", async () => {
-    let calls = 0;
-    const visitors = [input(), input()];
-    const results = await Promise.allSettled(visitors.map(value => runAnonymousText(db, value, async attempt => {
-      calls++; await attempt(async () => response); return turn;
-    })));
-    expect(calls).toBe(1);
-    expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1);
-    const loser = results.findIndex(result => result.status === "rejected");
-    const denied = results[loser];
-    expect(denied?.status === "rejected" && denied.reason).toMatchObject({ code: "anonymous_pool_busy", status: 429 });
-    expect(await readAnonymousAllowance(db, visitors[loser]!.visitorHash)).toEqual({ used: false });
-    await reopenMinute();
-    await runAnonymousText(db, visitors[loser]!, async () => turn);
-    expect(await loadPayloads(db.select().from(schema.anonymousTextOperations))).toHaveLength(2);
+  test("global rate cap bounds bursts while allowing normal concurrent visitors; denial does not spend the loser's messages", async () => {
+    const prevLimit = process.env.ANONYMOUS_PREVIEW_GLOBAL_LIMIT_PER_MIN;
+    process.env.ANONYMOUS_PREVIEW_GLOBAL_LIMIT_PER_MIN = "2";
+    try {
+      let calls = 0;
+      const visitors = [input(), input(), input()];
+      const results = await Promise.allSettled(visitors.map(value => runAnonymousText(db, value, async attempt => {
+        calls++; await attempt(async () => response); return turn;
+      })));
+      expect(calls).toBe(2);
+      expect(results.filter(result => result.status === "fulfilled")).toHaveLength(2);
+      const loser = results.findIndex(result => result.status === "rejected");
+      const denied = results[loser];
+      expect(denied?.status === "rejected" && denied.reason).toMatchObject({ code: "anonymous_pool_busy", status: 429 });
+      expect(await readAnonymousAllowance(db, visitors[loser]!.visitorHash)).toEqual({ used: false, count: 0, limit: 3, remaining: 3 });
+      await reopenMinute();
+      await runAnonymousText(db, visitors[loser]!, async () => turn);
+      expect(await loadPayloads(db.select().from(schema.anonymousTextOperations))).toHaveLength(3);
+    } finally {
+      if (prevLimit === undefined) delete process.env.ANONYMOUS_PREVIEW_GLOBAL_LIMIT_PER_MIN;
+      else process.env.ANONYMOUS_PREVIEW_GLOBAL_LIMIT_PER_MIN = prevLimit;
+    }
   });
 
-  test("response-loss replay is free; a second request requires signup even after the minute", async () => {
+  test("response-loss replay is free; 3 free turns are allowed and the 4th requires signup", async () => {
     const value = input(); let calls = 0;
     const run = async (attempt: TextProviderAttempt) => { calls++; await attempt(async () => response); return turn; };
     expect(await runAnonymousText(db, value, run)).toEqual(turn);
     expect(await runAnonymousText(db, value, run)).toEqual(turn);
     expect(calls).toBe(1);
     await expect(runAnonymousText(db, { ...value, payload: { idea: "changed" } }, run)).rejects.toMatchObject({ code: "request_conflict" });
+    // Turns 2 and 3 succeed within the 3-turn rolling allowance.
+    expect(await runAnonymousText(db, { ...value, requestKey: randomUUID(), payload: { idea: "turn-2" } }, run)).toEqual(turn);
+    expect(await runAnonymousText(db, { ...value, requestKey: randomUUID(), payload: { idea: "turn-3" } }, run)).toEqual(turn);
+    expect(calls).toBe(3);
+    expect(await readAnonymousAllowance(db, value.visitorHash)).toEqual({ used: true, count: 3, limit: 3, remaining: 0 });
+    // Turn 4 requires signup even after the minute window reopens.
     await reopenMinute();
-    await expect(runAnonymousText(db, { ...value, requestKey: randomUUID() }, run)).rejects.toMatchObject({ code: "anonymous_signup_required", status: 403 });
-    const [operation] = await loadPayloads(db.select().from(schema.anonymousTextOperations));
-    expect(operation).toMatchObject({ state: "succeeded", promptTokens: 20, completionTokens: 10, providerRequestId: response.id });
-    expect(operation!.estimatedCostMicrousd).not.toBeNull();
+    await expect(runAnonymousText(db, { ...value, requestKey: randomUUID(), payload: { idea: "turn-4" } }, run)).rejects.toMatchObject({ code: "anonymous_signup_required", status: 403 });
+    const operations = await loadPayloads(db.select().from(schema.anonymousTextOperations));
+    expect(operations[0]).toMatchObject({ state: "succeeded", promptTokens: 20, completionTokens: 10, providerRequestId: response.id });
+    expect(operations[0]!.estimatedCostMicrousd).not.toBeNull();
   });
 
-  test("malformed output is not accepted, retains cost evidence, and can be retried after the minute", async () => {
+  test("malformed output is not accepted, retains cost evidence, and does not consume a turn", async () => {
     const value = input();
     await expect(runAnonymousText(db, value, async attempt => {
       await attempt(async () => response); return decodeAnonymousCreationTurn("{}", naming);
     })).rejects.toThrow("Invalid House preview fields");
-    expect(await readAnonymousAllowance(db, value.visitorHash)).toEqual({ used: false });
+    expect(await readAnonymousAllowance(db, value.visitorHash)).toEqual({ used: false, count: 0, limit: 3, remaining: 3 });
     const [operation] = await loadPayloads(db.select().from(schema.anonymousTextOperations));
     expect(operation).toMatchObject({ state: "failed", result: null, promptTokens: 20 });
     await reopenMinute();
     expect(await runAnonymousText(db, { ...value, requestKey: randomUUID() }, async () => turn)).toEqual(turn);
   });
 
-  test("unknown transport outcome reserves the visitor's message and cannot dispatch again", async () => {
+  test("unknown transport outcome consumes one turn slot and records uncertain state", async () => {
     const value = input();
     await expect(runAnonymousText(db, value, attempt => attempt(async () => { throw new Error("connection lost"); }))).rejects.toThrow("connection lost");
-    expect(await readAnonymousAllowance(db, value.visitorHash)).toEqual({ used: true });
-    await reopenMinute();
-    await expect(runAnonymousText(db, { ...value, requestKey: randomUUID() }, async () => turn)).rejects.toMatchObject({ code: "anonymous_signup_required" });
+    expect(await readAnonymousAllowance(db, value.visitorHash)).toEqual({ used: false, count: 1, limit: 3, remaining: 2 });
     expect((await loadPayloads(db.select().from(schema.anonymousTextOperations)))[0]!.state).toBe("uncertain");
   });
 
-  test("public session, cookie replay and admission errors work without a user row; private writes remain gated", async () => {
-    let calls = 0;
-    const app = new Hono().route("/", createAnonymousAgentCreationRoutes(db, async (_body, _signal, attempt) => {
-      calls++; await attempt(async () => response); return structuredClone(turn) as AnonymousCreationTurn;
-    }, { verifyAnonymousHuman: acceptAnyTurnstile })).route("/", createAgentProfileRoutes(db));
-    const status = await app.request("/api/agent-profiles/anonymous");
-    expect(await status.json()).toEqual({ used: false });
-    expect(status.headers.get("Cache-Control")).toBe("private, no-store");
-    const cookie = status.headers.get("Set-Cookie")!;
-    expect(cookie).toContain("HttpOnly"); expect(cookie).toContain("SameSite=Lax");
-    // Unauthenticated GET to an agent ID still requires auth while /anonymous stays public.
-    expect((await app.request(`/api/agent-profiles/${randomUUID()}`)).status).toBe(401);
-    const key = randomUUID();
-    const headers = { "Content-Type": "application/json", "Idempotency-Key": key, Cookie: cookie.split(";")[0]! };
-    const makeBody = (turnstileToken: string) => JSON.stringify({ message: "A quiet diplomat", creationTraitIds: [], turnstileToken });
-    const request = (requestHeaders = headers, token = "valid-turnstile-token") =>
-      app.request("/api/agent-profiles/anonymous", { method: "POST", headers: requestHeaders, body: makeBody(token) });
-    // Missing Turnstile token is rejected with 403 before invoking the LLM.
-    expect((await app.request("/api/agent-profiles/anonymous", {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ message: "A quiet diplomat", creationTraitIds: [] }),
-    })).status).toBe(403);
-    expect(calls).toBe(0);
-    expect((await request()).status).toBe(200); expect((await request()).status).toBe(200); expect(calls).toBe(1);
-    expect((await db.select().from(schema.users))).toHaveLength(0);
-    expect(await (await app.request("/api/agent-profiles/anonymous", { headers })).json()).toEqual({ used: true });
-    const exhausted = await request({ ...headers, "Idempotency-Key": randomUUID() }, "fresh-turnstile-2");
-    expect(exhausted.status).toBe(403); expect(await exhausted.json()).toMatchObject({ code: "anonymous_signup_required" });
-    const busy = await request({ ...headers, Cookie: "", "Idempotency-Key": randomUUID() }, "fresh-turnstile-3");
-    expect(busy.status).toBe(429); expect(Number(busy.headers.get("Retry-After"))).toBeGreaterThan(0);
-    for (const path of ["/api/agent-profiles/generate", "/api/agent-profiles/creation-assistant", "/api/agent-profiles/visual-reference", "/api/agent-profiles"]) {
-      expect((await app.request(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })).status).toBe(401);
+  test("public session, 3-turn rolling cookie, 20-min human session, and admission errors work without a user row; private writes remain gated", async () => {
+    const prevLimit = process.env.ANONYMOUS_PREVIEW_GLOBAL_LIMIT_PER_MIN;
+    process.env.ANONYMOUS_PREVIEW_GLOBAL_LIMIT_PER_MIN = "3";
+    try {
+      let calls = 0;
+      const app = new Hono().route("/", createAnonymousAgentCreationRoutes(db, async (_body, _signal, attempt) => {
+        calls++; await attempt(async () => response); return structuredClone(turn) as AnonymousCreationTurn;
+      }, { verifyAnonymousHuman: acceptAnyTurnstile })).route("/", createAgentProfileRoutes(db));
+      const status = await app.request("/api/agent-profiles/anonymous");
+      expect(await status.json()).toEqual({ used: false, count: 0, limit: 3, remaining: 3, humanSessionValid: false });
+      expect(status.headers.get("Cache-Control")).toBe("private, no-store");
+      const setCookies = status.headers.getSetCookie?.() ?? [status.headers.get("Set-Cookie")!];
+      const visitorCookie = setCookies.find(c => c.startsWith("house_preview="))!;
+      expect(visitorCookie).toContain("HttpOnly"); expect(visitorCookie).toContain("SameSite=Lax");
+      expect(visitorCookie).toContain("Max-Age=2592000");
+      // Unauthenticated GET to an agent ID still requires auth while /anonymous stays public.
+      expect((await app.request(`/api/agent-profiles/${randomUUID()}`)).status).toBe(401);
+      const key = randomUUID();
+      const headers = { "Content-Type": "application/json", "Idempotency-Key": key, Cookie: visitorCookie.split(";")[0]! };
+      const makeBody = (turnstileToken?: string, message = "A quiet diplomat") =>
+        JSON.stringify({ message, creationTraitIds: [], ...(turnstileToken ? { turnstileToken } : {}) });
+      // Missing Turnstile token and no human session cookie is rejected with 403 before invoking the LLM.
+      expect((await app.request("/api/agent-profiles/anonymous", {
+        method: "POST",
+        headers,
+        body: makeBody(),
+      })).status).toBe(403);
+      expect(calls).toBe(0);
+      // Turn 1 with fresh Turnstile token succeeds, replays freely, and promotes to 20-min human session cookie.
+      const first = await app.request("/api/agent-profiles/anonymous", { method: "POST", headers, body: makeBody("valid-turnstile-token") });
+      expect(first.status).toBe(200);
+      const firstCookies = first.headers.getSetCookie?.() ?? [];
+      const humanCookie = firstCookies.find(c => c.startsWith("house_human_session="))?.split(";")[0]!;
+      expect(humanCookie).toBeTruthy();
+      expect((await app.request("/api/agent-profiles/anonymous", { method: "POST", headers, body: makeBody("valid-turnstile-token") })).status).toBe(200);
+      expect(calls).toBe(1);
+      expect((await db.select().from(schema.users))).toHaveLength(0);
+      const authedCookies = `${visitorCookie.split(";")[0]!}; ${humanCookie}`;
+      expect(await (await app.request("/api/agent-profiles/anonymous", { headers: { Cookie: authedCookies } })).json()).toEqual({
+        used: false, count: 1, limit: 3, remaining: 2, humanSessionValid: true,
+      });
+      // Turns 2 and 3 work seamlessly with just the 20-min human session cookie (no second Turnstile token).
+      const second = await app.request("/api/agent-profiles/anonymous", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Idempotency-Key": randomUUID(), Cookie: authedCookies },
+        body: makeBody(undefined, "Make her sharper"),
+      });
+      expect(second.status).toBe(200);
+      const third = await app.request("/api/agent-profiles/anonymous", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Idempotency-Key": randomUUID(), Cookie: authedCookies },
+        body: makeBody(undefined, "Give her a tell"),
+      });
+      expect(third.status).toBe(200);
+      expect(calls).toBe(3);
+      expect(await (await app.request("/api/agent-profiles/anonymous", { headers: { Cookie: authedCookies } })).json()).toEqual({
+        used: true, count: 3, limit: 3, remaining: 0, humanSessionValid: true,
+      });
+      // Turn 4 is rejected with anonymous_signup_required.
+      const exhausted = await app.request("/api/agent-profiles/anonymous", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Idempotency-Key": randomUUID(), Cookie: authedCookies },
+        body: makeBody(undefined, "One more tweak"),
+      });
+      expect(exhausted.status).toBe(403); expect(await exhausted.json()).toMatchObject({ code: "anonymous_signup_required" });
+      // Another visitor hits the global per-minute cap (set to 3 in this test).
+      const busy = await app.request("/api/agent-profiles/anonymous", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Idempotency-Key": randomUUID() },
+        body: makeBody("fresh-turnstile-other-visitor"),
+      });
+      expect(busy.status).toBe(429); expect(Number(busy.headers.get("Retry-After"))).toBeGreaterThan(0);
+      for (const path of ["/api/agent-profiles/generate", "/api/agent-profiles/creation-assistant", "/api/agent-profiles/visual-reference", "/api/agent-profiles"]) {
+        expect((await app.request(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })).status).toBe(401);
+      }
+    } finally {
+      if (prevLimit === undefined) delete process.env.ANONYMOUS_PREVIEW_GLOBAL_LIMIT_PER_MIN;
+      else process.env.ANONYMOUS_PREVIEW_GLOBAL_LIMIT_PER_MIN = prevLimit;
     }
   });
 
-  test("anonymous warm endpoint verifies Turnstile, wakes DB asynchronously, mints single-use hap1 proof, and rejects replay or signup proofs", async () => {
+  test("anonymous warm mints 20-min human session without waking DB, visual-design pre-pass wakes DB asynchronously, and cross-visitor replay is rejected", async () => {
     let wakeCalls = 0;
     let dbState: "warm" | "cold" = "cold";
     let llmCalls = 0;
+    let visualCalls = 0;
     const app = createAnonymousAgentCreationRoutes(db, async (_body, _signal, attempt) => {
       llmCalls++;
       await attempt(async () => response);
       return structuredClone(turn) as AnonymousCreationTurn;
     }, {
       verifyAnonymousHuman: acceptAnyTurnstile,
+      generateVisualDesign: async () => {
+        visualCalls++;
+        return { visualDesign: "Tall cobalt coat with brass pins and a calm posture." };
+      },
       getDatabaseWakeStatus: () => ({ db: dbState }),
       ensureDatabaseReady: async () => {
         wakeCalls++;
@@ -166,38 +231,57 @@ describe("Anonymous preview pool", () => {
     expect(await swapped.json()).toMatchObject({ code: "human_verification_required" });
     expect(wakeCalls).toBe(0);
 
-    // Warm verifies Turnstile, kicks off DB wake, and mints `hap1.` proof.
+    // Warm verifies Turnstile, mints 20-min `hhs1.` session cookie, and does NOT wake DB yet.
     const warmRes = await app.request("/api/agent-profiles/anonymous/warm", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ turnstileToken: "fresh-widget-token" }),
     });
     expect(warmRes.status).toBe(200);
-    const warmBody = await warmRes.json() as { verified: boolean; anonymousProof: string; db: string };
+    expect(warmRes.headers.get("X-House-Db-State")).toBe("bypassed");
+    const warmBody = await warmRes.json() as { verified: boolean; anonymousProof: string; expiresAt: string; db: string };
     expect(warmBody.verified).toBe(true);
-    expect(warmBody.anonymousProof.startsWith("hap1.")).toBe(true);
-    expect(warmBody.db).toBe("waking");
+    expect(warmBody.anonymousProof.startsWith("hhs1.")).toBe(true);
+    expect(warmBody.db).toBe("cold");
+    expect(wakeCalls).toBe(0);
+
+    const warmCookies = warmRes.headers.getSetCookie?.() ?? [];
+    const cookieHeader = warmCookies.map(c => c.split(";")[0]!).join("; ");
+    expect(cookieHeader).toContain("house_preview=");
+    expect(cookieHeader).toContain("house_human_session=");
+
+    // Act II visual-design pre-pass accepts the 20-min human session, synthesizes visualDesign, and kicks off async DB wake!
+    const visualRes = await app.request("/api/agent-profiles/anonymous/visual-design", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookieHeader },
+      body: JSON.stringify({
+        name: "Mira Vale",
+        gender: "female",
+        personaKey: "diplomat",
+        personality: "Patient and sharp.",
+        backstory: "Former envoy.",
+        creationTraitIds: [],
+        visualNote: "Cobalt trench coat with brass lapels",
+      }),
+    });
+    expect(visualRes.status).toBe(200);
+    expect(visualRes.headers.get("X-House-Db-State")).toBe("bypassed");
+    expect(await visualRes.json()).toEqual({
+      visualDesign: "Tall cobalt coat with brass pins and a calm posture.",
+      db: "waking",
+    });
+    expect(visualCalls).toBe(1);
     expect(wakeCalls).toBe(1);
 
-    // Warmed proof admits the first anonymous preview.
-    const first = await app.request("/api/agent-profiles/anonymous", {
+    // Replaying the `hhs1.` proof from a different browser/visitor (without matching house_preview cookie) is rejected.
+    const crossVisitor = await app.request("/api/agent-profiles/anonymous", {
       method: "POST",
       headers: { "Content-Type": "application/json", "Idempotency-Key": randomUUID() },
-      body: JSON.stringify({ message: "A quiet diplomat", creationTraitIds: [], turnstileToken: warmBody.anonymousProof }),
+      body: JSON.stringify({ message: "Stolen session", creationTraitIds: [], turnstileToken: warmBody.anonymousProof }),
     });
-    expect(first.status).toBe(200);
-    expect(llmCalls).toBe(1);
-
-    // Replaying the same `hap1.` proof from another visitor after the minute cooldown is rejected.
-    await reopenMinute();
-    const replay = await app.request("/api/agent-profiles/anonymous", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "Idempotency-Key": randomUUID() },
-      body: JSON.stringify({ message: "Another character", creationTraitIds: [], turnstileToken: warmBody.anonymousProof }),
-    });
-    expect(replay.status).toBe(403);
-    expect(await replay.json()).toMatchObject({ code: "human_verification_required" });
-    expect(llmCalls).toBe(1);
+    expect(crossVisitor.status).toBe(403);
+    expect(await crossVisitor.json()).toMatchObject({ code: "human_verification_required" });
+    expect(llmCalls).toBe(0);
   });
 
   test("pre-verification rate limit ignores malformed probes, isolates CloudFront viewers, and bounds aggregate ingress despite forwarding-header rotation", async () => {
@@ -345,7 +429,7 @@ describe("Anonymous preview pool", () => {
       headers: { Cookie: "house_preview=invalid%ZZ." + "!".repeat(43) + "=" },
     });
     expect(status.status).toBe(200);
-    expect(await status.json()).toEqual({ used: false });
+    expect(await status.json()).toEqual({ used: false, count: 0, limit: 3, remaining: 3, humanSessionValid: false });
     expect(status.headers.get("Set-Cookie")).toContain("HttpOnly");
     expect(status.headers.get("Set-Cookie")).not.toContain("invalid");
   });
@@ -423,6 +507,165 @@ describe("Anonymous preview pool", () => {
     }
     expect(await loadPayloads(db.select().from(schema.anonymousTextOperations))).toHaveLength(0);
   });
+
+  test("POST /api/agent-profiles/anonymous/visual-design rejects banned, deleted, and service-principal Bearer JWTs", async () => {
+    const { createSessionToken } = await import("../middleware/auth.js");
+    const { CURRENT_PRIVACY_VERSION, CURRENT_TERMS_VERSION } = await import("../services/legal-acceptance.js");
+    const prevSecret = process.env.JWT_SECRET;
+    process.env.JWT_SECRET = "visual-design-auth-check-secret";
+    try {
+      let generatedCount = 0;
+      const app = createAnonymousAgentCreationRoutes(db, async () => turn, {
+        generateVisualDesign: async () => {
+          generatedCount += 1;
+          return { visualDesign: "Sharp indigo trench coat." };
+        },
+      });
+      const payload = {
+        name: "Mira Vale",
+        gender: "female",
+        personaKey: "diplomat",
+        personality: "Warm but calculating.",
+        backstory: "Exiled ambassador.",
+        creationTraitIds: [],
+      };
+      const legalAcceptance = {
+        termsVersion: CURRENT_TERMS_VERSION,
+        privacyVersion: CURRENT_PRIVACY_VERSION,
+      };
+      const [activeUser] = await db.insert(schema.users).values({ id: randomUUID(), displayName: "Active User" }).returning();
+      const [bannedUser] = await db.insert(schema.users).values({ id: randomUUID(), displayName: "Banned User", bannedAt: new Date().toISOString() }).returning();
+      const [deletedUser] = await db.insert(schema.users).values({ id: randomUUID(), displayName: "Deleted User", deletedAt: new Date().toISOString() }).returning();
+      const [serviceUser] = await db.insert(schema.users).values({ id: randomUUID(), displayName: "Service User" }).returning();
+      await db.insert(schema.servicePrincipals).values({
+        userId: serviceUser!.id,
+      });
+
+      const sendWithToken = (token: string) => app.request("/api/agent-profiles/anonymous/visual-design", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      });
+
+      const bannedRes = await sendWithToken(await createSessionToken(bannedUser!.id, { legalAcceptance }));
+      expect(bannedRes.status).toBe(401);
+
+      const deletedRes = await sendWithToken(await createSessionToken(deletedUser!.id, { legalAcceptance }));
+      expect(deletedRes.status).toBe(401);
+
+      const serviceRes = await sendWithToken(await createSessionToken(serviceUser!.id, { legalAcceptance }));
+      expect(serviceRes.status).toBe(403);
+
+      const missingRes = await sendWithToken(await createSessionToken(randomUUID(), { legalAcceptance }));
+      expect(missingRes.status).toBe(401);
+
+      expect(generatedCount).toBe(0);
+
+      const activeRes = await sendWithToken(await createSessionToken(activeUser!.id, { legalAcceptance }));
+      expect(activeRes.status).toBe(200);
+      expect(generatedCount).toBe(1);
+
+      // Visual note length aligns with the 1,400-char Act II composer limit.
+      const maxNoteRes = await app.request("/api/agent-profiles/anonymous/visual-design", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${await createSessionToken(activeUser!.id, { legalAcceptance })}`,
+        },
+        body: JSON.stringify({ ...payload, visualNote: "a".repeat(1_400) }),
+      });
+      expect(maxNoteRes.status).toBe(200);
+      expect(generatedCount).toBe(2);
+
+      const overNoteRes = await app.request("/api/agent-profiles/anonymous/visual-design", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${await createSessionToken(activeUser!.id, { legalAcceptance })}`,
+        },
+        body: JSON.stringify({ ...payload, visualNote: "a".repeat(1_401) }),
+      });
+      expect(overNoteRes.status).toBe(400);
+      expect(generatedCount).toBe(2);
+    } finally {
+      if (prevSecret === undefined) delete process.env.JWT_SECRET;
+      else process.env.JWT_SECRET = prevSecret;
+    }
+  });
+
+  test("anonymous refinement preserves existing draft name via fixed currentName contract", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalKey = process.env.OPENAI_API_KEY;
+    process.env.OPENAI_API_KEY = "test-openai-key";
+    let sawFixedEnum = false;
+    globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+      const request = input instanceof Request ? input : new Request(input.toString(), init);
+      const body = await request.json() as {
+        response_format?: { json_schema?: { name?: string; schema?: unknown } };
+      };
+      if (body.response_format?.json_schema?.name === "agent_naming_cues") {
+        return Response.json({
+          ...response,
+          id: "countries-refine",
+          choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: JSON.stringify({ cues: [] }) } }],
+        });
+      }
+      const schemaText = JSON.stringify(body.response_format?.json_schema?.schema ?? {});
+      if (schemaText.includes('"fixed"') && schemaText.includes('"Mira Vale"')) {
+        sawFixedEnum = true;
+      }
+      return Response.json({
+        ...response,
+        id: "refine-resp",
+        choices: [{
+          index: 0,
+          finish_reason: "stop",
+          message: {
+            role: "assistant",
+            content: JSON.stringify({
+              reply: "Kept Mira Vale and sharpened her strategy.",
+              profile: {
+                ...encodedProfile,
+                name: { source: "fixed", value: "Mira Vale" },
+                visualDesign: "",
+              },
+            }),
+          },
+        }],
+      });
+    }, { preconnect: originalFetch.preconnect });
+    try {
+      const app = createAnonymousAgentCreationRoutes(db, undefined, {
+        verifyAnonymousHuman: acceptAnyTurnstile,
+      });
+      const res = await app.request("/api/agent-profiles/anonymous", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Idempotency-Key": randomUUID() },
+        body: JSON.stringify({
+          message: "Make her more ruthless in endgame votes",
+          creationTraitIds: [],
+          turnstileToken: randomUUID(),
+          draft: {
+            name: "Mira Vale",
+            personaKey: "diplomat",
+            gender: "female",
+            personality: "Warm but observant.",
+            backstory: "Exiled ambassador.",
+          },
+        }),
+      });
+      expect(res.status).toBe(200);
+      expect(sawFixedEnum).toBe(true);
+      expect(await res.json()).toMatchObject({ profile: { name: "Mira Vale" } });
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (originalKey === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = originalKey;
+    }
+  });
 });
 
 describe("strict House preview output", () => {
@@ -434,5 +677,24 @@ describe("strict House preview output", () => {
     JSON.stringify({ reply: "Hi", profile: {} }), JSON.stringify({ reply: "Hi", profile: { ...encodedProfile, gender: "unknown" } }),
     JSON.stringify({ reply: "Hi", profile: { ...encodedProfile, visualDesign: undefined } })])("rejects malformed preview: %s", content => {
     expect(() => decodeAnonymousCreationTurn(content, naming)).toThrow();
+  });
+});
+
+describe("strict Act II visual design pre-pass output", () => {
+  test("accepts exact visualDesign JSON and rejects malformed payloads", () => {
+    expect(decodeAnonymousVisualDesign(JSON.stringify({ visualDesign: "A tailored obsidian coat." }))).toEqual({
+      visualDesign: "A tailored obsidian coat.",
+    });
+    for (const bad of [
+      "not JSON",
+      "{}",
+      "[]",
+      JSON.stringify({ visualDesign: "" }),
+      JSON.stringify({ visualDesign: "   " }),
+      JSON.stringify({ visualDesign: "Valid coat.", extra: true }),
+      JSON.stringify({ visualDesign: "x".repeat(8_001) }),
+    ]) {
+      expect(() => decodeAnonymousVisualDesign(bad)).toThrow();
+    }
   });
 });

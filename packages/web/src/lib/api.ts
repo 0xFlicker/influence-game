@@ -3418,19 +3418,40 @@ export async function deleteAgent(id: string): Promise<void> {
   await apiFetch(`/api/agent-profiles/${id}`, { method: "DELETE" });
 }
 
+export interface AnonymousUsageSummary {
+  used: boolean;
+  count?: number;
+  limit?: number;
+  remaining?: number;
+  humanSessionValid?: boolean;
+}
+
 export interface AnonymousCreationTurn {
   reply: string;
   profile: GeneratePersonalityResult | null;
+  usage?: {
+    used: boolean;
+    count: number;
+    limit: number;
+    remaining: number;
+  };
 }
-export async function getAnonymousCharacterUsage(): Promise<{ used: boolean }> {
+
+export async function getAnonymousCharacterUsage(): Promise<AnonymousUsageSummary> {
   return apiFetch("/api/agent-profiles/anonymous", {
     credentials: "include",
   });
 }
+
 export async function warmAnonymousHumanVerification(
   turnstileToken: string,
   signal?: AbortSignal,
-): Promise<{ verified: true; anonymousProof: string; db: "warm" | "waking" }> {
+): Promise<{
+  verified: true;
+  anonymousProof: string;
+  expiresAt?: string;
+  db: "warm" | "waking" | "cold";
+}> {
   const url = resolveApiUrl("/api/agent-profiles/anonymous/warm");
   const response = await fetch(url, {
     method: "POST",
@@ -3447,22 +3468,72 @@ export async function warmAnonymousHumanVerification(
     const text = await readApiErrorBody(response, true);
     throw apiErrorFromResponse(response, text);
   }
-  return response.json() as Promise<{ verified: true; anonymousProof: string; db: "warm" | "waking" }>;
+  return response.json() as Promise<{
+    verified: true;
+    anonymousProof: string;
+    expiresAt?: string;
+    db: "warm" | "waking" | "cold";
+  }>;
 }
+
+export interface GenerateAnonymousCharacterOptions {
+  turnstileToken?: string;
+  history?: string[];
+  draft?: Partial<
+    Record<
+      import("@influence/engine/agent-creation-assistant").CharacterField,
+      string
+    >
+  >;
+  stage?: "soul" | "full";
+}
+
 export async function generateAnonymousCharacter(
   message: string,
   creationTraitIds: AgentCreationTraitId[],
-  turnstileToken?: string,
+  turnstileOrOptions?: string | GenerateAnonymousCharacterOptions,
 ): Promise<AnonymousCreationTurn> {
+  const options: GenerateAnonymousCharacterOptions =
+    typeof turnstileOrOptions === "string"
+      ? { turnstileToken: turnstileOrOptions }
+      : (turnstileOrOptions ?? {});
   return apiFetch("/api/agent-profiles/anonymous", {
     method: "POST",
     credentials: "include",
     body: JSON.stringify({
       message,
       creationTraitIds,
-      ...(turnstileToken ? { turnstileToken } : {}),
+      ...(options.turnstileToken ? { turnstileToken: options.turnstileToken } : {}),
+      ...(options.history?.length ? { history: options.history } : {}),
+      ...(options.draft ? { draft: options.draft } : {}),
+      ...(options.stage ? { stage: options.stage } : {}),
     }),
     signal: AbortSignal.timeout(60_000),
+  });
+}
+
+export interface AnonymousVisualDesignRequest {
+  name: string;
+  gender: string;
+  personaKey: string;
+  personality: string;
+  backstory: string;
+  performanceInstructions?: string;
+  existingVisualDesign?: string;
+  creationTraitIds: AgentCreationTraitId[];
+  visualNote?: string;
+  turnstileToken?: string;
+}
+
+export async function generateAnonymousVisualDesign(
+  input: AnonymousVisualDesignRequest,
+  signal?: AbortSignal,
+): Promise<{ visualDesign: string; db: "warm" | "waking" }> {
+  return apiFetch("/api/agent-profiles/anonymous/visual-design", {
+    method: "POST",
+    credentials: "include",
+    body: JSON.stringify(input),
+    signal: signal ?? AbortSignal.timeout(45_000),
   });
 }
 

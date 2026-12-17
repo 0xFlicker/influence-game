@@ -1,9 +1,133 @@
 import type { SeasonIdentity } from "@/lib/api";
+import { AGENT_EDITOR_DRAFT_VERSION } from "@/app/dashboard/agents/agent-editor-storage";
 
 // The advertised season, never the ambient accepting season.
 export const SEASON_ONE_SLUG = "season-1-3588af22";
 export const SEASON_ONE_HREF = `/seasons?season=${SEASON_ONE_SLUG}`;
 export const campaignIdeaKey = (id: string) => `influence:campaign-idea:${id}`;
+
+export interface ExistingCreationDraftSummary {
+  name: string;
+  preview: string;
+  scope: string;
+  savedAt: string;
+}
+
+function trimPreview(raw: string, maxLength = 96): string {
+  const normalized = raw.replace(/\s+/g, " ").trim();
+  if (!normalized) return "";
+  if (normalized.length <= maxLength) return normalized;
+  return `${normalized.slice(0, maxLength - 1).trimEnd()}…`;
+}
+
+export function extractCreationDraftSummary(
+  candidate: unknown,
+  scope: string,
+): ExistingCreationDraftSummary | null {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return null;
+  const draft = candidate as {
+    version?: unknown;
+    savedAt?: unknown;
+    current?: {
+      name?: unknown;
+      personality?: unknown;
+      backstory?: unknown;
+      fullBodyReferenceUrl?: unknown;
+    };
+    conversation?: {
+      input?: unknown;
+      messages?: Array<{ role?: unknown; text?: unknown }>;
+    };
+  };
+  if (draft.version !== AGENT_EDITOR_DRAFT_VERSION) return null;
+  const current = draft.current;
+  if (!current || typeof current !== "object") return null;
+  const name = typeof current.name === "string" ? current.name.trim() : "";
+  const personality = typeof current.personality === "string" ? current.personality.trim() : "";
+  const backstory = typeof current.backstory === "string" ? current.backstory.trim() : "";
+  const input = typeof draft.conversation?.input === "string" ? draft.conversation.input.trim() : "";
+  const firstUserMsg = Array.isArray(draft.conversation?.messages)
+    ? draft.conversation.messages.find(
+        (m) => m && m.role === "user" && typeof m.text === "string" && m.text.trim().length > 0,
+      )?.text
+    : "";
+  const hasArtwork =
+    typeof current.fullBodyReferenceUrl === "string" && current.fullBodyReferenceUrl.trim().length > 0;
+  const hasContent = Boolean(name || personality || backstory || input || firstUserMsg || hasArtwork);
+  if (!hasContent) return null;
+  const preview = trimPreview(
+    personality || backstory || (typeof firstUserMsg === "string" ? firstUserMsg : "") || input,
+  );
+  return {
+    name: name || "Untitled contestant",
+    preview,
+    scope,
+    savedAt: typeof draft.savedAt === "string" ? draft.savedAt : "",
+  };
+}
+
+export function readExistingCreationDraftSummary(
+  accountId?: string | null,
+): ExistingCreationDraftSummary | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const owners = accountId ? [accountId, "anonymous"] : ["anonymous"];
+    const matches: ExistingCreationDraftSummary[] = [];
+    for (const owner of owners) {
+      const prefix = `influence:agent-editor:${AGENT_EDITOR_DRAFT_VERSION}:${owner}:`;
+      for (let i = 0; i < window.sessionStorage.length; i += 1) {
+        const key = window.sessionStorage.key(i);
+        if (!key || !key.startsWith(prefix)) continue;
+        const scope = key.slice(prefix.length);
+        if (
+          !scope.startsWith("create")
+          || scope.endsWith(":visual-reference")
+          || scope.endsWith(":interrupted")
+        ) {
+          continue;
+        }
+        const raw = window.sessionStorage.getItem(key);
+        if (!raw) continue;
+        try {
+          const parsed = extractCreationDraftSummary(JSON.parse(raw), scope);
+          if (parsed) matches.push(parsed);
+        } catch {
+          // Ignore corrupted draft entries.
+        }
+      }
+      if (matches.length > 0) break;
+    }
+    if (!matches.length) return null;
+    matches.sort((a, b) => Date.parse(b.savedAt || "0") - Date.parse(a.savedAt || "0"));
+    return matches[0] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function existingCreationDraftHref(
+  draft: ExistingCreationDraftSummary,
+  seasons?: SeasonIdentity[],
+): string {
+  const dailyMatch = draft.scope.match(/^create:daily_free:(.+)$/);
+  if (dailyMatch) {
+    const seasonId = dailyMatch[1]!;
+    if (seasonId !== "none") {
+      const season = seasons?.find((item) => item.id === seasonId);
+      const params = new URLSearchParams({
+        flow: "daily_free",
+        seasonId,
+        ...(season?.slug ? { season: season.slug } : {}),
+        draft: draft.scope,
+      });
+      return `/agents/create?${params}`;
+    }
+    return `/agents/create?${new URLSearchParams({ flow: "daily_free", draft: draft.scope })}`;
+  }
+  return draft.scope !== "create"
+    ? `/agents/create?${new URLSearchParams({ draft: draft.scope })}`
+    : "/agents/create";
+}
 
 export interface CampaignIdeaPayload {
   text: string;

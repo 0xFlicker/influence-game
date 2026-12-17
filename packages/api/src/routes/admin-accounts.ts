@@ -26,7 +26,13 @@ import { countSysops, deleteAccountInTransactionWithProjectionTarget } from "../
 import { parseHistoryCursor, readHouseParticipationPage } from "../services/house-participation.js";
 import { saveSignupCampaignShareLink } from "../services/house-share-links.js";
 import { refreshPublicProjectionsBestEffort } from "../services/public-read-projections.js";
-import { changeSignupRate, createSignupCampaign, signupAvailability } from "../services/signup-admission.js";
+import {
+  changeSignupRate,
+  createSignupCampaign,
+  mirrorSignupCampaignClosed,
+  mirrorSignupCampaignShareCode,
+  signupAvailability,
+} from "../services/signup-admission.js";
 
 const operator = requireRole("admin", "sysop");
 const ZERO_WALLET = "0x0000000000000000000000000000000000000000";
@@ -443,9 +449,21 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
   app.post("/api/admin/signup-campaigns/:id/close", requirePermission("manage_invites"), async c => {
     const id = c.req.param("id");
     if (!isUuidShapedPublicIdentity(id)) return c.json({ error: "Campaign not found." }, 404);
-    const [campaign] = await db.update(schema.signupCampaigns).set({ closedAt: sql`coalesce(closed_at, clock_timestamp())` })
-      .where(eq(schema.signupCampaigns.id, id)).returning({ id: schema.signupCampaigns.id });
-    return campaign ? c.json({ closed: true }) : c.json({ error: "Campaign not found." }, 404);
+    try {
+      const closed = await db.transaction(async tx => {
+        const [campaign] = await tx.update(schema.signupCampaigns).set({ closedAt: sql`coalesce(closed_at, clock_timestamp())` })
+          .where(eq(schema.signupCampaigns.id, id))
+          .returning({ id: schema.signupCampaigns.id, closedAt: schema.signupCampaigns.closedAt });
+        if (!campaign) return null;
+        const closedAtMs = campaign.closedAt ? new Date(campaign.closedAt).getTime() : Date.now();
+        await mirrorSignupCampaignClosed(campaign.id, Number.isFinite(closedAtMs) ? closedAtMs : Date.now());
+        return campaign;
+      });
+      if (closed) return c.json({ closed: true });
+      return c.json({ error: "Campaign not found." }, 404);
+    } catch {
+      return c.json({ error: "Could not propagate campaign closure. Please try again." }, 503);
+    }
   });
   app.post("/api/admin/signup-campaigns/:id/short-link", requirePermission("manage_invites"), async c => {
     c.header("Cache-Control", "private, no-store");
@@ -460,6 +478,7 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
       return c.json({ error: "This campaign has ended." }, 409);
     }
     const { code } = await saveSignupCampaignShareLink(db, campaign.id, body.landing);
+    await mirrorSignupCampaignShareCode(code, campaign.id, campaign.endsAt.getTime());
     return c.json({ path: `/s/${code}` });
   });
   return app;

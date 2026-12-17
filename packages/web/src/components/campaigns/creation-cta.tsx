@@ -1,18 +1,29 @@
 "use client";
 import Link from "next/link";
-import { useCallback, useContext, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useRouter } from "next/navigation";
 import {
   AnonymousHumanCheck,
   type AnonymousHumanCheckState,
 } from "@/components/anonymous-human-check";
 import { InfluenceAuthContext } from "@/hooks/use-auth";
-import { listSeasons } from "@/lib/api";
+import { apiFetch, listSeasons } from "@/lib/api";
 import { useRuntimeConfig } from "@/lib/runtime-config";
 import {
   SEASON_ONE_HREF,
+  existingCreationDraftHref,
+  extractCreationDraftSummary,
+  readExistingCreationDraftSummary,
   seasonOneCreationHref,
   writeCampaignIdea,
+  type ExistingCreationDraftSummary,
 } from "./season-one-entry";
 import s from "./campaign.module.css";
 
@@ -30,13 +41,25 @@ const seeds = [
     "A retired magician who treats every alliance like a misdirection.",
   ],
 ];
+
+const subscribeHydration = () => () => {};
+const isClientHydrated = () => true;
+const isServerHydrated = () => false;
+
 export function CreationCta({ composer = false }: { composer?: boolean }) {
   const router = useRouter();
   const auth = useContext(InfluenceAuthContext);
   const authReady = auth ? auth.ready : true;
   const authenticated = auth ? auth.authenticated : false;
+  const accountId = auth?.account?.id ?? null;
   const { TURNSTILE_SITE_KEY: siteKey } = useRuntimeConfig();
-  const needsHumanCheck = composer && authReady && !authenticated && Boolean(siteKey);
+  const hydrated = useSyncExternalStore(
+    subscribeHydration,
+    isClientHydrated,
+    isServerHydrated,
+  );
+  const needsHumanCheck =
+    composer && authReady && !authenticated && Boolean(siteKey);
 
   const [idea, setIdea] = useState("");
   const [error, setError] = useState("");
@@ -45,7 +68,59 @@ export function CreationCta({ composer = false }: { composer?: boolean }) {
   const [humanCheckState, setHumanCheckState] =
     useState<AnonymousHumanCheckState>("idle");
   const [pendingSubmit, setPendingSubmit] = useState(false);
+  const [remoteDraft, setRemoteDraft] =
+    useState<ExistingCreationDraftSummary | null>(null);
   const inFlight = useRef(false);
+
+  const localDraft =
+    composer && hydrated && authReady
+      ? readExistingCreationDraftSummary(accountId)
+      : null;
+
+  useEffect(() => {
+    if (!composer || !authReady || !authenticated || localDraft) return;
+    let active = true;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(8_000)]);
+    void apiFetch<Array<{ scope: string; name: string; updatedAt: string }>>(
+      "/api/agent-profiles/drafts",
+      { signal },
+    )
+      .then(async (drafts) => {
+        if (!active || !Array.isArray(drafts)) return;
+        const creationDrafts = drafts
+          .filter(
+            (item) =>
+              typeof item?.scope === "string" && item.scope.startsWith("create"),
+          )
+          .sort(
+            (a, b) =>
+              Date.parse(b.updatedAt || "0") - Date.parse(a.updatedAt || "0"),
+          );
+        const latest = creationDrafts[0];
+        if (!latest) {
+          setRemoteDraft(null);
+          return;
+        }
+        const detail = await apiFetch<{ version: string; document: unknown } | null>(
+          `/api/agent-profiles/drafts/${encodeURIComponent(latest.scope)}`,
+          { signal },
+        );
+        if (!active) return;
+        setRemoteDraft(
+          detail ? extractCreationDraftSummary(detail.document, latest.scope) : null,
+        );
+      })
+      .catch(() => {
+        // Non-blocking: visitors can still start a new character immediately.
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [composer, authReady, authenticated, localDraft]);
+
+  const existingDraft = localDraft ?? (authenticated ? remoteDraft : null);
 
   const proceedToCreator = useCallback(
     async (proof?: string) => {
@@ -147,9 +222,28 @@ export function CreationCta({ composer = false }: { composer?: boolean }) {
         void start();
       }}
     >
+      {composer && existingDraft && (
+        <div className={s.draftCard} data-campaign-draft-card>
+          <div className={s.draftBody}>
+            <p className={s.draftEyebrow}>Draft in progress</p>
+            <p className={s.draftTitle}>{existingDraft.name}</p>
+            {existingDraft.preview && (
+              <p className={s.draftPreview}>{existingDraft.preview}</p>
+            )}
+          </div>
+          <Link
+            href={existingCreationDraftHref(existingDraft)}
+            className={s.secondary}
+          >
+            Continue {existingDraft.name} →
+          </Link>
+        </div>
+      )}
       {composer && (
         <>
-          <label htmlFor="character-idea">Who do you have in mind?</label>
+          <label htmlFor="character-idea">
+            {existingDraft ? "Or start someone new" : "Who do you have in mind?"}
+          </label>
           <textarea
             id="character-idea"
             maxLength={1200}
@@ -209,7 +303,7 @@ export function CreationCta({ composer = false }: { composer?: boolean }) {
       </button>
       {composer && (
         <p className={`${s.micro} ${s.under}`}>
-          Try your first message. Create an account to keep building.
+          Try up to 3 free turns. Create an account to generate their artwork.
         </p>
       )}
       {error && (
