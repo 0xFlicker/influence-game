@@ -150,7 +150,12 @@ export async function generateAnonymousCreationTurn(
     input.message,
   ];
   const countries = await resolveAgentNamingCountries(config, userText, attempt, signal, safetyId);
-  const naming = { shortlist: drawAgentNameShortlist(occupiedNames, countries), userText };
+  const currentName = isRefine && input.draft?.name?.trim() ? input.draft.name.trim() : undefined;
+  const naming = {
+    shortlist: drawAgentNameShortlist(occupiedNames, countries),
+    userText,
+    ...(currentName ? { currentName } : {}),
+  };
   const stageInstruction =
     stage === "soul"
       ? "Focus on character identity, personality, backstory, voice/mannerisms, and strategy. Leave visualDesign as an empty string \"\" unless the player explicitly describes concrete visual details (in which case preserve those concise visual notes in visualDesign). Visual styling will be chosen in the next step."

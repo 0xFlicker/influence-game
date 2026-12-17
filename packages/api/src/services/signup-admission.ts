@@ -187,16 +187,20 @@ export async function admitSignup(tx: Transaction, proofDigest: string, campaign
   if (!proof) throw new SignupAdmissionError("SIGNUP_VERIFICATION_REQUIRED", "Complete a fresh human verification.", 403);
   if (campaignToken && CODE.test(campaignToken)) {
     const tokenDigest = digest(campaignToken);
-    if (isCloudRateLimitsActive()) {
-      const consumedCloud = await consumeCloudCampaignSession(tokenDigest).catch(() => null);
-      if (consumedCloud === true) {
-        await tx.execute(sql`DELETE FROM signup_campaign_sessions WHERE digest = ${tokenDigest}`);
-        return;
-      }
+    // Serialize single-use redemption across both SQL and DynamoDB inside Postgres so
+    // concurrent signups can never redeem a mirrored campaign session twice.
+    const campaignClaimDigest = digest(`campaign-session:${tokenDigest}`);
+    const [claimed] = await tx.execute(sql`INSERT INTO signup_human_proofs (digest, expires_at)
+      VALUES (${campaignClaimDigest}, clock_timestamp() + ${CAMPAIGN_TTL_SECONDS + 3_600} * interval '1 second')
+      ON CONFLICT DO NOTHING RETURNING digest`);
+    if (claimed) {
+      const [sqlSession] = await tx.execute(sql`DELETE FROM signup_campaign_sessions
+        WHERE digest = ${tokenDigest} AND expires_at > clock_timestamp() RETURNING digest`);
+      const consumedCloud = isCloudRateLimitsActive()
+        ? await consumeCloudCampaignSession(tokenDigest).catch(() => null)
+        : null;
+      if (sqlSession || consumedCloud === true) return;
     }
-    const [session] = await tx.execute(sql`DELETE FROM signup_campaign_sessions
-      WHERE digest = ${tokenDigest} AND expires_at > clock_timestamp() RETURNING digest`);
-    if (session) return;
   }
   const bucket = await readBucket(tx, true);
   if (bucket.balance < DAY) {

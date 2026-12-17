@@ -117,7 +117,7 @@ export function existingCreationDraftHref(
       const params = new URLSearchParams({
         flow: "daily_free",
         seasonId,
-        ...(season?.slug ? { season: season.slug } : { season: SEASON_ONE_SLUG }),
+        ...(season?.slug ? { season: season.slug } : {}),
         draft: draft.scope,
       });
       return `/agents/create?${params}`;

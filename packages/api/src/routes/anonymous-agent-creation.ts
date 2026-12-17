@@ -538,7 +538,7 @@ export function createAnonymousAgentCreationRoutes(
       || body.backstory.length > 12_000
       || (body.performanceInstructions !== undefined && (typeof body.performanceInstructions !== "string" || body.performanceInstructions.length > 4_000))
       || (body.existingVisualDesign !== undefined && (typeof body.existingVisualDesign !== "string" || body.existingVisualDesign.length > 8_000))
-      || (body.visualNote !== undefined && (typeof body.visualNote !== "string" || body.visualNote.length > 600))
+      || (body.visualNote !== undefined && (typeof body.visualNote !== "string" || body.visualNote.length > 1_400))
       || !Array.isArray(body.creationTraitIds)
       || body.creationTraitIds.length > 12
       || body.creationTraitIds.some((id: unknown) => !isAgentCreationTraitId(id))

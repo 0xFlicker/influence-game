@@ -468,3 +468,62 @@ test("GET /api/auth/signup-availability falls back to SQL campaign session when 
     setCloudRateLimitsTransportForTests(null);
   }
 });
+
+test("concurrent signups cannot redeem a mirrored SQL+DynamoDB campaign session twice", async () => {
+  const db = await setupTestDB();
+  const now = Date.now();
+  const campaign = await createSignupCampaign(
+    db,
+    "Mirrored race test",
+    new Date(now - 60_000),
+    new Date(now + 3_600_000),
+  );
+  const issued = await issueCampaignSession(db, campaign.code);
+  expect(issued && !issued.existing).toBe(true);
+  const campaignToken = issued && !issued.existing ? issued.token : "";
+
+  // Drain the ordinary bucket so only a valid campaign session can admit a signup.
+  await db.execute(sql`INSERT INTO signup_bucket (rate, balance, updated_ms)
+    VALUES (1, 0, floor(extract(epoch from clock_timestamp()) * 1000)::bigint)
+    ON CONFLICT (id) DO UPDATE SET rate = 1, balance = 0, updated_ms = EXCLUDED.updated_ms`);
+
+  // Simulate a cloud transport that always acknowledges DeleteItem (mirrored entry present).
+  let cloudDeleteCalls = 0;
+  const mirroredCloud = createAwsSigV4RateLimitsTransport(
+    { region: "us-west-1", tableName: "HouseRateLimits-test" },
+    {
+      resolveCredentials: async () => ({
+        accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+        secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+      }),
+      fetchFn: Object.assign(
+        async (_url: string | URL | Request, init?: RequestInit) => {
+          const target = ((init?.headers ?? {}) as Record<string, string>)["x-amz-target"] ?? "";
+          if (target.endsWith(".DeleteItem")) {
+            cloudDeleteCalls += 1;
+            if (cloudDeleteCalls === 1) {
+              return new Response(JSON.stringify({ Attributes: { pk: { S: "camp:sess:ok" } } }), { status: 200 });
+            }
+            return new Response(
+              JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }),
+              { status: 400 },
+            );
+          }
+          return new Response(JSON.stringify({}), { status: 200 });
+        },
+        { preconnect: globalThis.fetch.preconnect },
+      ),
+    },
+  );
+  setCloudRateLimitsTransportForTests(mirroredCloud);
+  try {
+    const outcomes = await Promise.allSettled([
+      db.transaction(tx => admitSignup(tx, randomUUID(), campaignToken)),
+      db.transaction(tx => admitSignup(tx, randomUUID(), campaignToken)),
+    ]);
+    expect(outcomes.filter(o => o.status === "fulfilled")).toHaveLength(1);
+    expect(outcomes.filter(o => o.status === "rejected")).toHaveLength(1);
+  } finally {
+    setCloudRateLimitsTransportForTests(null);
+  }
+});

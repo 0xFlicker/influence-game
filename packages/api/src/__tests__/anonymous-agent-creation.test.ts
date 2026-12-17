@@ -567,9 +567,103 @@ describe("Anonymous preview pool", () => {
       const activeRes = await sendWithToken(await createSessionToken(activeUser!.id, { legalAcceptance }));
       expect(activeRes.status).toBe(200);
       expect(generatedCount).toBe(1);
+
+      // Visual note length aligns with the 1,400-char Act II composer limit.
+      const maxNoteRes = await app.request("/api/agent-profiles/anonymous/visual-design", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${await createSessionToken(activeUser!.id, { legalAcceptance })}`,
+        },
+        body: JSON.stringify({ ...payload, visualNote: "a".repeat(1_400) }),
+      });
+      expect(maxNoteRes.status).toBe(200);
+      expect(generatedCount).toBe(2);
+
+      const overNoteRes = await app.request("/api/agent-profiles/anonymous/visual-design", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${await createSessionToken(activeUser!.id, { legalAcceptance })}`,
+        },
+        body: JSON.stringify({ ...payload, visualNote: "a".repeat(1_401) }),
+      });
+      expect(overNoteRes.status).toBe(400);
+      expect(generatedCount).toBe(2);
     } finally {
       if (prevSecret === undefined) delete process.env.JWT_SECRET;
       else process.env.JWT_SECRET = prevSecret;
+    }
+  });
+
+  test("anonymous refinement preserves existing draft name via fixed currentName contract", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalKey = process.env.OPENAI_API_KEY;
+    process.env.OPENAI_API_KEY = "test-openai-key";
+    let sawFixedEnum = false;
+    globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+      const request = input instanceof Request ? input : new Request(input.toString(), init);
+      const body = await request.json() as {
+        response_format?: { json_schema?: { name?: string; schema?: unknown } };
+      };
+      if (body.response_format?.json_schema?.name === "agent_naming_cues") {
+        return Response.json({
+          ...response,
+          id: "countries-refine",
+          choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: JSON.stringify({ cues: [] }) } }],
+        });
+      }
+      const schemaText = JSON.stringify(body.response_format?.json_schema?.schema ?? {});
+      if (schemaText.includes('"fixed"') && schemaText.includes('"Mira Vale"')) {
+        sawFixedEnum = true;
+      }
+      return Response.json({
+        ...response,
+        id: "refine-resp",
+        choices: [{
+          index: 0,
+          finish_reason: "stop",
+          message: {
+            role: "assistant",
+            content: JSON.stringify({
+              reply: "Kept Mira Vale and sharpened her strategy.",
+              profile: {
+                ...encodedProfile,
+                name: { source: "fixed", value: "Mira Vale" },
+                visualDesign: "",
+              },
+            }),
+          },
+        }],
+      });
+    }, { preconnect: originalFetch.preconnect });
+    try {
+      const app = createAnonymousAgentCreationRoutes(db, undefined, {
+        verifyAnonymousHuman: acceptAnyTurnstile,
+      });
+      const res = await app.request("/api/agent-profiles/anonymous", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Idempotency-Key": randomUUID() },
+        body: JSON.stringify({
+          message: "Make her more ruthless in endgame votes",
+          creationTraitIds: [],
+          turnstileToken: randomUUID(),
+          draft: {
+            name: "Mira Vale",
+            personaKey: "diplomat",
+            gender: "female",
+            personality: "Warm but observant.",
+            backstory: "Exiled ambassador.",
+          },
+        }),
+      });
+      expect(res.status).toBe(200);
+      expect(sawFixedEnum).toBe(true);
+      expect(await res.json()).toMatchObject({ profile: { name: "Mira Vale" } });
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (originalKey === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = originalKey;
     }
   });
 });

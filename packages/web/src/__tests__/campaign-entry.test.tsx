@@ -593,6 +593,8 @@ test("CreationCta resolves remote drafts by listing actual creation scopes and p
   const href = link.getAttribute("href") ?? "";
   expect(href).toContain(`seasonId=${seasonId}`);
   expect(href).toContain(`draft=${encodeURIComponent(remoteScope)}`);
+  // Unknown season slug is omitted instead of substituting Season 1.
+  expect(href).not.toContain("season=");
   expect(requestedUrls.some((u) => u.endsWith("/api/agent-profiles/drafts"))).toBe(true);
   expect(requestedUrls.some((u) => u.endsWith("/api/agent-profiles/drafts/create"))).toBe(false);
 });
