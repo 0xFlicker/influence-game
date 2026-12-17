@@ -93,6 +93,7 @@ export function ContestantRevealStage({
       : "approach",
   );
   const [stage1Failed, setStage1Failed] = useState(false);
+  const [stage2Failed, setStage2Failed] = useState(false);
   const [stage2Painting, setStage2Painting] = useState(false);
   const [aperture, setAperture] = useState<CurtainApertureSample>(() =>
     prefersReducedMotionNow() && !paused && candidateImageUrl
@@ -355,6 +356,7 @@ export function ContestantRevealStage({
         cancelled = true;
         if (rafId) window.cancelAnimationFrame(rafId);
         if (paintFallbackTimer) window.clearTimeout(paintFallbackTimer);
+        setStage2Failed(true);
         setStage2Painting(true);
         setAperture(FULLY_OPEN_APERTURE);
         controlsVisibleRef.current = true;
@@ -529,7 +531,13 @@ export function ContestantRevealStage({
     (phase === "approach" ||
       phase === "backstage_hold" ||
       (phase === "curtain_open" && !stage2Painting));
-  const showStage2Video = !reducedMotion && phase === "curtain_open";
+  const showStage2Video =
+    !reducedMotion &&
+    !stage2Failed &&
+    (phase === "curtain_open" || phase === "revealed");
+  const stillLayerClass = reducedMotion
+    ? `${styles.mediaLayer} ${styles.stillFade}`
+    : styles.mediaLayer;
 
   return (
     <section
@@ -541,7 +549,7 @@ export function ContestantRevealStage({
     >
       <div className={styles.stageViewport}>
         <div className={styles.stageFrame}>
-        {/* Dedicated preloaded still layers (never mutating src on one <img> so hall-stage-bg never flashes between phases) */}
+        {/* Dedicated preloaded still layers (instant under video so closed curtains never fade back in on Stage 2 end) */}
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img
           src={media.hallBackground}
@@ -549,7 +557,7 @@ export function ContestantRevealStage({
           aria-hidden="true"
           loading="eager"
           decoding="async"
-          className={`${styles.mediaLayer} ${styles.stillFade}`}
+          className={stillLayerClass}
           style={{ opacity: phase === "approach" ? 1 : 0 }}
         />
         {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -559,7 +567,7 @@ export function ContestantRevealStage({
           aria-hidden="true"
           loading="eager"
           decoding="async"
-          className={`${styles.mediaLayer} ${styles.stillFade}`}
+          className={stillLayerClass}
           style={{
             opacity: phase === "backstage_hold" || phase === "curtain_open" ? 1 : 0,
           }}
@@ -571,7 +579,7 @@ export function ContestantRevealStage({
           aria-hidden="true"
           loading="eager"
           decoding="async"
-          className={`${styles.mediaLayer} ${styles.stillFade}`}
+          className={stillLayerClass}
           style={{ opacity: phase === "revealed" ? 1 : 0 }}
         />
 
@@ -596,6 +604,7 @@ export function ContestantRevealStage({
               if (phase === "curtain_open") handleStage2Ended();
             }}
             onError={() => {
+              setStage2Failed(true);
               if (phase === "curtain_open") handleStage2Ended();
             }}
             className={styles.mediaLayer}

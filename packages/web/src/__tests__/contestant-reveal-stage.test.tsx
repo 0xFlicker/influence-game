@@ -319,6 +319,11 @@ describe("ContestantRevealStage", () => {
     fireEvent.playing(stage2Video);
     await waitFor(() => expect(stage1Video.getAttribute("data-stage-visible")).toBe("false"));
     expect(stage2Video.getAttribute("data-stage-visible")).toBe("true");
+
+    // Stage 2 stays visible on its final open frame when revealed so closed curtains never fade back in.
+    fireEvent.ended(stage2Video);
+    await waitFor(() => expect(stage.getAttribute("data-reveal-phase")).toBe("revealed"));
+    expect(stage2Video.getAttribute("data-stage-visible")).toBe("true");
   });
 
   test("prefers-reduced-motion skips videos and swaps cleanly from closed still to revealed still", async () => {
