@@ -228,10 +228,14 @@
   font-size: 13px;
   letter-spacing: 0.04em;
   color: #ebd9be;
-  white-space: nowrap;
   max-width: calc(100% - 28px);
+}
+
+.whisperText {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .whisperDot {

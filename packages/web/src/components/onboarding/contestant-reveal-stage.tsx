@@ -603,7 +603,7 @@ export function ContestantRevealStage({
         {(phase === "approach" || phase === "backstage_hold") && !errorMessage && (
           <div className={styles.stageWhisper} role="status" aria-live="polite">
             <span className={styles.whisperDot} aria-hidden="true" />
-            <span>
+            <span className={styles.whisperText}>
               {longBackstageHold
                 ? `${displayName}'s portrait is taking longer than usual…`
                 : whisperText}
