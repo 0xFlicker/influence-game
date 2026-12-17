@@ -468,3 +468,138 @@ test("submitted user messages attach selected ingredients as pills (with or with
     .closest(".agent-creation-bubble");
   expect(tagOnlyBubble?.querySelector("p")).toBeNull();
 });
+
+test("survives unmount/remount across Terms acceptance and immediately starts the reveal stage without re-submitting", async () => {
+  const view = mount();
+  await waitFor(() =>
+    expect(view.getByLabelText("Message the character assistant").hasAttribute("disabled")).toBe(false),
+  );
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "An exiled diplomat who keeps receipts" },
+  });
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  await waitFor(() =>
+    expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Vale"),
+  );
+
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Bring Mira Vale to life" })));
+  await waitFor(() => expect(paths).toContain("POST /api/agent-profiles/anonymous/visual-design"));
+  expect(view.getByText("Bring Mira Vale into The House")).toBeTruthy();
+
+  // Simulate AuthExperience unmounting AgentForm for LegalAcceptancePrompt, then remounting after terms acceptance.
+  view.unmount();
+  dom.localStorage.setItem("influence_session", "test-session");
+  const remounted = mount(undefined, { initialAuthenticated: true });
+
+  await waitFor(() =>
+    expect(remounted.getByRole("region", { name: "Revealing Mira Vale" })).toBeTruthy(),
+  );
+  await waitFor(() =>
+    expect(paths.some((p) => p.startsWith("POST ") && p.includes("/visual-reference"))).toBe(true),
+  );
+  expect(remounted.queryByText("A local draft is available.")).toBeNull();
+  expect(remounted.queryByText("Your character starts here.")).toBeNull();
+});
+
+test("typing at the image step after exhausting anonymous turns auto-resumes into reveal once signed in and terms accepted", async () => {
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith("/anonymous") && init?.method === "POST") {
+      paths.push(`POST ${path}`);
+      return Response.json({
+        reply: "Mira is ready. Say the word to bring her to life.",
+        profile: character,
+        usage: { used: true, count: 3, limit: 3, remaining: 0 },
+      });
+    }
+    if (path.endsWith("/creation-turn") && init?.method === "POST") {
+      paths.push(`POST ${path}`);
+      if (typeof init.body === "string") {
+        postBodies.push(JSON.parse(init.body) as Record<string, unknown>);
+      }
+      return Response.json({
+        action: "bring_to_life",
+        reply: "Bringing Mira onto the stage now.",
+        profile: { ...character, visualDesign: "Tailored cobalt coat and silver cuffs." },
+        updatedFields: ["visualDesign"],
+      });
+    }
+    return baseFetch(input, init);
+  }, { preconnect: originalFetch.preconnect });
+
+  const view = mount();
+  await waitFor(() =>
+    expect(view.getByLabelText("Message the character assistant").hasAttribute("disabled")).toBe(false),
+  );
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "An exiled diplomat who keeps receipts" },
+  });
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  await waitFor(() =>
+    expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Vale"),
+  );
+
+  // User types confirmation and presses Send while anonymous turns are exhausted -> prompts login/signup.
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "Yes, generate the image now" },
+  });
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  await waitFor(() => expect(signupCalls).toBe(1));
+
+  // Simulate completing login + LegalAcceptancePrompt (unmount -> remount authenticated).
+  view.unmount();
+  dom.localStorage.setItem("influence_session", "test-session");
+  const remounted = mount(undefined, { initialAuthenticated: true });
+
+  await waitFor(() =>
+    expect(paths).toContain("POST /api/agent-profiles/creation-turn"),
+  );
+  expect(postBodies.some((body) => body.message === "Yes, generate the image now")).toBe(true);
+  await waitFor(() =>
+    expect(remounted.getByRole("region", { name: "Revealing Mira Vale" })).toBeTruthy(),
+  );
+  await waitFor(() =>
+    expect(paths.some((p) => p.startsWith("POST ") && p.includes("/visual-reference"))).toBe(true),
+  );
+});
+
+test("precomputed bring_to_life visualDesign survives unmount/remount across Terms acceptance without extra pre-pass", async () => {
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith("/anonymous") && init?.method === "POST") {
+      paths.push(`POST ${path}`);
+      return Response.json({
+        action: "bring_to_life",
+        reply: "Mira steps onto the stage.",
+        profile: { ...character, visualDesign: "Precomputed cobalt velvet coat." },
+        usage: { used: false, count: 1, limit: 3, remaining: 2 },
+      });
+    }
+    return baseFetch(input, init);
+  }, { preconnect: originalFetch.preconnect });
+
+  const view = mount();
+  await waitFor(() =>
+    expect(view.getByLabelText("Message the character assistant").hasAttribute("disabled")).toBe(false),
+  );
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "Exiled diplomat in a cobalt velvet coat, bring her to life" },
+  });
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  await waitFor(() => expect(view.getByText("Bring Mira Vale into The House")).toBeTruthy());
+  expect(paths).not.toContain("POST /api/agent-profiles/anonymous/visual-design");
+
+  view.unmount();
+  dom.localStorage.setItem("influence_session", "test-session");
+  const remounted = mount(undefined, { initialAuthenticated: true });
+
+  await waitFor(() =>
+    expect(remounted.getByRole("region", { name: "Revealing Mira Vale" })).toBeTruthy(),
+  );
+  await waitFor(() =>
+    expect(paths.some((p) => p.startsWith("POST ") && p.includes("/visual-reference"))).toBe(true),
+  );
+  expect(paths).not.toContain("POST /api/agent-profiles/anonymous/visual-design");
+});

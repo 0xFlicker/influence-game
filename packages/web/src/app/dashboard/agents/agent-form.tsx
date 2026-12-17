@@ -79,11 +79,15 @@ import {
 import {
   AGENT_EDITOR_DRAFT_VERSION,
   agentEditRequestKey,
+  clearPendingPostAuthAction,
   findAgentDrafts,
   isAgentEditorDraft,
   readEditorStorage,
+  readPendingPostAuthAction,
   removeEditorStorage,
   writeEditorStorage,
+  writePendingPostAuthAction,
+  type PendingPostAuthAction,
 } from "./agent-editor-storage";
 
 const DRAFT_VERSION = AGENT_EDITOR_DRAFT_VERSION;
@@ -353,23 +357,67 @@ export function AgentForm({
   const [anonymousRemaining, setAnonymousRemaining] = useState(3);
   const [humanSessionValid, setHumanSessionValid] = useState(false);
   const [anonymousUsageReady, setAnonymousUsageReady] = useState(!anonymous);
+  const isEditing = Boolean(initial);
+  const initialPendingPostAuthRef = useRef<
+    PendingPostAuthAction | null | undefined
+  >(undefined);
+  if (initialPendingPostAuthRef.current === undefined) {
+    initialPendingPostAuthRef.current =
+      !isEditing && publicPreview && typeof window !== "undefined"
+        ? readPendingPostAuthAction(draftScope)
+        : null;
+  }
+  const initialPendingPostAuth = initialPendingPostAuthRef.current;
   const [onboardingSignupOpen, setOnboardingSignupOpen] = useState(false);
   const publicIdentity = useAuthenticatedPublicIdentity();
   const revealStagePaused =
     publicIdentity?.publicIdentityOnboarding.state === "required";
-  const [revealStageOpen, setRevealStageOpen] = useState(false);
+  const [revealStageOpen, setRevealStageOpen] = useState(
+    () =>
+      authenticated &&
+      !isEditing &&
+      initialPendingPostAuth?.kind === "visual_reveal",
+  );
   const [visualPrepassStatus, setVisualPrepassStatus] =
-    useState<VisualPrepassStatus>("idle");
+    useState<VisualPrepassStatus>(
+      initialPendingPostAuth?.kind === "visual_reveal" &&
+        initialPendingPostAuth.visualDesign
+        ? "ready"
+        : "idle",
+    );
   const [visualPrepassError, setVisualPrepassError] = useState<string | null>(
     null,
   );
-  const pendingVisualPrepassRef = useRef<Promise<string | null> | null>(null);
+  const pendingVisualPrepassRef = useRef<Promise<string | null> | null>(
+    initialPendingPostAuth?.kind === "visual_reveal" &&
+      initialPendingPostAuth.visualDesign
+      ? Promise.resolve(initialPendingPostAuth.visualDesign)
+      : null,
+  );
   const pendingVisualInputsRef = useRef<{
     creationTraitIds: AgentCreationTraitId[];
     visualNote: string;
-  } | null>(null);
-  const preservePendingCreationRef = useRef(false);
-  const pendingRevealAfterAuthRef = useRef(false);
+  } | null>(
+    initialPendingPostAuth?.kind === "visual_reveal" &&
+      !initialPendingPostAuth.visualDesign
+      ? {
+          creationTraitIds:
+            initialPendingPostAuth.creationTraitIds as AgentCreationTraitId[],
+          visualNote: initialPendingPostAuth.visualNote,
+        }
+      : null,
+  );
+  const preservePendingCreationRef = useRef(Boolean(initialPendingPostAuth));
+  const pendingRevealAfterAuthRef = useRef(
+    initialPendingPostAuth?.kind === "visual_reveal",
+  );
+  const pendingChatSendAfterAuthRef = useRef<
+    Extract<PendingPostAuthAction, { kind: "chat_send" }> | null
+  >(
+    initialPendingPostAuth?.kind === "chat_send"
+      ? initialPendingPostAuth
+      : null,
+  );
   const [draftOwner, setDraftOwner] = useState<string | null>(
     account?.id ?? null,
   );
@@ -409,7 +457,6 @@ export function AgentForm({
       active = false;
     };
   }, [anonymous, authReady]);
-  const isEditing = Boolean(initial);
   const comparingWerewolf =
     strategyComparison?.field === "werewolfStrategyStyle";
   const showWerewolfComparison =
@@ -655,6 +702,12 @@ export function AgentForm({
       fullBodyReferenceUrl,
     ],
   );
+  const latestSnapshotRef = useRef(currentSnapshot);
+  latestSnapshotRef.current = currentSnapshot;
+  const latestConversationRef = useRef(conversation);
+  latestConversationRef.current = conversation;
+  const latestInitialGuidedRef = useRef(initialGuided);
+  latestInitialGuidedRef.current = initialGuided;
   const dirty = !sameSnapshot(currentSnapshot, initialSnapshot);
   useEffect(() => {
     if (reviewOpen && !dirty) setReviewOpen(false);
@@ -815,6 +868,46 @@ export function AgentForm({
   useEffect(() => {
     if (!draftStorageKey) return;
     if (preservePendingCreationRef.current) {
+      const hasLiveContent =
+        !sameSnapshot(latestSnapshotRef.current, initialSnapshot) ||
+        Boolean(latestConversationRef.current?.messages.length);
+      if (!hasLiveContent && publicPreview) {
+        const anonymousRead = readEditorStorage(anonymousDraftKey);
+        const storedAnonymous = parseStoredDraft(
+          anonymousRead.ok ? anonymousRead.value : null,
+        );
+        if (storedAnonymous) {
+          const { merged } = mergeAgentDraft(
+            storedAnonymous.base,
+            storedAnonymous.current,
+            initialSnapshot,
+          );
+          setGuided(storedAnonymous.guided ?? latestInitialGuidedRef.current);
+          if (storedAnonymous.conversation) {
+            setConversation(storedAnonymous.conversation);
+            setConversationKey((value) => value + 1);
+          }
+          setCandidateImage(storedAnonymous.candidateImage ?? null);
+          setVoiceId(merged.voiceId ?? null);
+          setVisualDesign(merged.visualDesign ?? null);
+          setPortraitCrop(merged.portraitCrop ?? null);
+          setHeadPosition(merged.headPosition ?? null);
+          setHeadSuggestion(merged.headSuggestion ?? null);
+          setName(merged.name);
+          setBackstory(merged.backstory);
+          setPersonality(merged.personality);
+          setStrategyStyle(merged.strategyStyle);
+          setWerewolfStrategyStyle(merged.werewolfStrategyStyle);
+          setModelPreference(merged.modelPreference ?? "default");
+          setPerformanceInstructions(merged.performanceInstructions);
+          setFullBodyReferenceUrl(merged.fullBodyReferenceUrl);
+          setPersonaKey(merged.personaKey);
+          setGender(merged.gender);
+          setExplicitAvatarUrl(merged.explicitAvatarUrl);
+          setCreationRequestId(storedAnonymous.creationRequestId);
+          latestSnapshotRef.current = merged;
+        }
+      }
       recoveredAnonymousDraft.current = draftOwner !== "anonymous";
       setPendingRestore(null);
       setRestoreConflict(false);
@@ -1044,6 +1137,10 @@ export function AgentForm({
       if (!removeEditorStorage(anonymousDraftKey)) return false;
       recoveredAnonymousDraft.current = false;
     }
+    clearPendingPostAuthAction(draftScope);
+    pendingRevealAfterAuthRef.current = false;
+    pendingChatSendAfterAuthRef.current = null;
+    preservePendingCreationRef.current = false;
     generationEpoch.current += 1;
     referenceEpoch.current += 1;
     referenceRequest.current = null;
@@ -1372,15 +1469,45 @@ export function AgentForm({
     profileRequest,
   ]);
 
-  function requestAccount() {
-    saveLocalDraft();
-    if (dirty || Boolean(conversation?.messages.length)) {
+  function requestAccount(pendingSend?: {
+    text: string;
+    creationTraitIds: AgentCreationTraitId[];
+    sections: CharacterSection[];
+  }) {
+    void saveLocalDraft();
+    if (pendingSend) {
+      const action: Extract<PendingPostAuthAction, { kind: "chat_send" }> = {
+        kind: "chat_send",
+        savedAt: Date.now(),
+        text: pendingSend.text,
+        creationTraitIds: [...pendingSend.creationTraitIds],
+        sections: [...pendingSend.sections],
+      };
+      pendingChatSendAfterAuthRef.current = action;
+      pendingRevealAfterAuthRef.current = false;
+      preservePendingCreationRef.current = true;
+      writePendingPostAuthAction(draftScope, action);
+    } else if (dirty || Boolean(conversation?.messages.length)) {
       preservePendingCreationRef.current = true;
     }
     openCreateAccount();
   }
 
   function applyGeneratedCharacter(result: GeneratePersonalityResult) {
+    latestSnapshotRef.current = {
+      ...latestSnapshotRef.current,
+      name: result.name,
+      backstory: result.backstory ?? "",
+      personality: result.personality,
+      strategyStyle: result.strategyStyle ?? "",
+      werewolfStrategyStyle: result.werewolfStrategyStyle ?? "",
+      personaKey: result.personaKey,
+      gender: result.gender,
+      performanceInstructions: result.performanceInstructions,
+      visualDesign: result.visualDesign?.trim()
+        ? result.visualDesign
+        : (latestSnapshotRef.current.visualDesign ?? ""),
+    };
     setName(result.name);
     setBackstory(result.backstory ?? "");
     setPersonality(result.personality);
@@ -1451,7 +1578,11 @@ export function AgentForm({
       ) {
         setAnonymousUsed(true);
         setAnonymousRemaining(0);
-        requestAccount();
+        requestAccount({
+          text: message,
+          creationTraitIds: [...creationTraitIds],
+          sections: [...(context?.sections ?? [])],
+        });
       }
       if (
         error instanceof ApiError &&
@@ -1585,9 +1716,20 @@ export function AgentForm({
       pendingVisualPrepassRef.current = Promise.resolve(precomputed);
 
       if (anonymous) {
-        saveLocalDraft();
+        void saveLocalDraft({
+          ...latestSnapshotRef.current,
+          visualDesign: precomputed,
+        });
+        pendingChatSendAfterAuthRef.current = null;
         preservePendingCreationRef.current = true;
         pendingRevealAfterAuthRef.current = true;
+        writePendingPostAuthAction(draftScope, {
+          kind: "visual_reveal",
+          savedAt: Date.now(),
+          visualDesign: precomputed,
+          creationTraitIds: [],
+          visualNote: input.visualNote,
+        });
         setOnboardingSignupOpen(true);
         return;
       }
@@ -1624,9 +1766,38 @@ export function AgentForm({
     pendingVisualPrepassRef.current = prepassPromise;
 
     if (anonymous) {
-      saveLocalDraft();
+      void saveLocalDraft();
+      pendingChatSendAfterAuthRef.current = null;
       preservePendingCreationRef.current = true;
       pendingRevealAfterAuthRef.current = true;
+      writePendingPostAuthAction(draftScope, {
+        kind: "visual_reveal",
+        savedAt: Date.now(),
+        visualDesign: null,
+        creationTraitIds: savedInput.creationTraitIds,
+        visualNote: savedInput.visualNote,
+      });
+      void prepassRun.then((result) => {
+        if (
+          !result.ok ||
+          !result.visualDesign.trim() ||
+          !pendingRevealAfterAuthRef.current
+        ) {
+          return;
+        }
+        const trimmed = result.visualDesign.trim();
+        writePendingPostAuthAction(draftScope, {
+          kind: "visual_reveal",
+          savedAt: Date.now(),
+          visualDesign: trimmed,
+          creationTraitIds: [],
+          visualNote: savedInput.visualNote,
+        });
+        void saveLocalDraft({
+          ...latestSnapshotRef.current,
+          visualDesign: trimmed,
+        });
+      });
       setOnboardingSignupOpen(true);
       return;
     }
@@ -1662,87 +1833,115 @@ export function AgentForm({
   }
 
   useEffect(() => {
-    if (!authenticated || !remoteReady) {
+    if (!authenticated || !remoteReady || !draftReady) {
       return;
     }
-    if (!pendingRevealAfterAuthRef.current) {
-      preservePendingCreationRef.current = false;
-      return;
-    }
-    pendingRevealAfterAuthRef.current = false;
-    let active = true;
-    const runPostAuthArtwork = async () => {
-      setOnboardingSignupOpen(false);
-      if (!isEditing && !imageGenerationBlocked) {
-        setRevealStageOpen(true);
-      }
-      let resolvedDesign = pendingVisualPrepassRef.current
-        ? await pendingVisualPrepassRef.current
-        : null;
-      if (!active) return;
-
-      const savedInputs = pendingVisualInputsRef.current;
-      let retryCause: unknown = null;
-      if (!resolvedDesign?.trim() && savedInputs) {
-        // Retry once now that the user is authenticated, preserving their Act II tags & note.
-        const retryOutcome = await runVisualDesignPrepass(savedInputs);
-        if (!active) return;
-        if (retryOutcome.ok && retryOutcome.visualDesign.trim()) {
-          resolvedDesign = retryOutcome.visualDesign.trim();
-        } else if (!retryOutcome.ok) {
-          retryCause = retryOutcome.cause;
+    if (pendingRevealAfterAuthRef.current) {
+      pendingRevealAfterAuthRef.current = false;
+      clearPendingPostAuthAction(draftScope);
+      let active = true;
+      const runPostAuthArtwork = async () => {
+        setOnboardingSignupOpen(false);
+        if (!isEditing && !imageGenerationBlocked) {
+          setRevealStageOpen(true);
         }
-      }
+        let resolvedDesign = pendingVisualPrepassRef.current
+          ? await pendingVisualPrepassRef.current
+          : null;
+        if (!active) return;
 
-      if (!resolvedDesign?.trim()) {
-        // Pre-pass failed even after retry: keep traits & visual note intact and require
-        // explicit retry instead of spending an image credit on the wrong brief.
-        setRevealStageOpen(false);
-        if (savedInputs) {
-          setCreationTraitIds(savedInputs.creationTraitIds);
-          if (savedInputs.visualNote.trim()) {
-            setConversation((current) =>
-              current
-                ? { ...current, stage: "appearance", input: savedInputs.visualNote }
-                : {
-                    stage: "appearance",
-                    messages: [],
-                    input: savedInputs.visualNote,
-                    sections: [],
-                    ended: false,
-                  },
-            );
-            setConversationKey((value) => value + 1);
+        const savedInputs = pendingVisualInputsRef.current;
+        let retryCause: unknown = null;
+        if (!resolvedDesign?.trim() && savedInputs) {
+          // Retry once now that the user is authenticated, preserving their Act II tags & note.
+          const retryOutcome = await runVisualDesignPrepass(savedInputs);
+          if (!active) return;
+          if (retryOutcome.ok && retryOutcome.visualDesign.trim()) {
+            resolvedDesign = retryOutcome.visualDesign.trim();
+          } else if (!retryOutcome.ok) {
+            retryCause = retryOutcome.cause;
           }
         }
-        setAiError(
-          retryCause ?? new Error("Could not prepare your character's visual brief. Try again when ready."),
+
+        if (!resolvedDesign?.trim()) {
+          // Pre-pass failed even after retry: keep traits & visual note intact and require
+          // explicit retry instead of spending an image credit on the wrong brief.
+          setRevealStageOpen(false);
+          if (savedInputs) {
+            setCreationTraitIds(savedInputs.creationTraitIds);
+            if (savedInputs.visualNote.trim()) {
+              setConversation((current) =>
+                current
+                  ? { ...current, stage: "appearance", input: savedInputs.visualNote }
+                  : {
+                      stage: "appearance",
+                      messages: [],
+                      input: savedInputs.visualNote,
+                      sections: [],
+                      ended: false,
+                    },
+              );
+              setConversationKey((value) => value + 1);
+            }
+          }
+          setAiError(
+            retryCause ?? new Error("Could not prepare your character's visual brief. Try again when ready."),
+          );
+          preservePendingCreationRef.current = false;
+          return;
+        }
+
+        const finalDesign = resolvedDesign.trim();
+        pendingVisualInputsRef.current = null;
+        setCreationTraitIds([]);
+        setVisualDesign(finalDesign);
+        await generateReference(
+          {
+            name: name.trim() || "Contestant",
+            personaKey: personaKey ?? "",
+            performanceInstructions,
+            visualDesign: finalDesign,
+          },
+          "create",
         );
         preservePendingCreationRef.current = false;
-        return;
-      }
+      };
+      void runPostAuthArtwork();
+      return () => {
+        active = false;
+      };
+    }
 
-      const finalDesign = resolvedDesign.trim();
-      pendingVisualInputsRef.current = null;
-      setCreationTraitIds([]);
-      setVisualDesign(finalDesign);
-      await generateReference(
-        {
-          name: name.trim() || "Contestant",
-          personaKey: personaKey ?? "",
-          performanceInstructions,
-          visualDesign: finalDesign,
-        },
-        "create",
-      );
+    if (pendingChatSendAfterAuthRef.current) {
+      const pendingChat = pendingChatSendAfterAuthRef.current;
+      pendingChatSendAfterAuthRef.current = null;
+      clearPendingPostAuthAction(draftScope);
+      if (pendingChat.creationTraitIds.length > 0) {
+        setCreationTraitIds(
+          pendingChat.creationTraitIds as AgentCreationTraitId[],
+        );
+      }
+      if (pendingChat.sections.length > 0) {
+        setConversation((current) => ({
+          stage: current?.stage ?? "character",
+          messages: current?.messages ?? [],
+          input: current?.input ?? "",
+          ended: current?.ended ?? false,
+          sections: pendingChat.sections as CharacterSection[],
+        }));
+        setConversationKey((value) => value + 1);
+      }
+      setPendingAutoSend({
+        id: createRequestId(),
+        text: pendingChat.text,
+      });
       preservePendingCreationRef.current = false;
-    };
-    void runPostAuthArtwork();
-    return () => {
-      active = false;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- runs once when post-signup auth + remote draft version settle
-  }, [authenticated, remoteReady]);
+      return;
+    }
+
+    preservePendingCreationRef.current = false;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- runs once when post-signup auth + remote draft version + local draft restoration settle
+  }, [authenticated, remoteReady, draftReady]);
 
   async function handleGenerate(options?: {
     message: string;
@@ -1757,6 +1956,31 @@ export function AgentForm({
       return false;
     }
     if (anonymous) {
+      if (options?.appearance || options?.images) {
+        const visualNote = options.message?.trim() ?? "";
+        const targetVisualDesign = !visualNote
+          ? (visualDesign ?? "").trim() || null
+          : null;
+        pendingVisualPrepassRef.current = targetVisualDesign
+          ? Promise.resolve(targetVisualDesign)
+          : null;
+        pendingVisualInputsRef.current = targetVisualDesign
+          ? null
+          : {
+              creationTraitIds: [...creationTraitIds],
+              visualNote,
+            };
+        pendingChatSendAfterAuthRef.current = null;
+        pendingRevealAfterAuthRef.current = true;
+        preservePendingCreationRef.current = true;
+        writePendingPostAuthAction(draftScope, {
+          kind: "visual_reveal",
+          savedAt: Date.now(),
+          visualDesign: targetVisualDesign,
+          creationTraitIds: targetVisualDesign ? [] : [...creationTraitIds],
+          visualNote,
+        });
+      }
       requestAccount();
       return false;
     }
@@ -2471,6 +2695,26 @@ export function AgentForm({
       : "create",
   ) {
     if (anonymous) {
+      const targetVisualDesign = (refined?.visualDesign ?? visualDesign ?? "").trim() || null;
+      pendingVisualPrepassRef.current = targetVisualDesign
+        ? Promise.resolve(targetVisualDesign)
+        : null;
+      pendingVisualInputsRef.current = targetVisualDesign
+        ? null
+        : {
+            creationTraitIds: [...creationTraitIds],
+            visualNote: "",
+          };
+      pendingChatSendAfterAuthRef.current = null;
+      pendingRevealAfterAuthRef.current = true;
+      preservePendingCreationRef.current = true;
+      writePendingPostAuthAction(draftScope, {
+        kind: "visual_reveal",
+        savedAt: Date.now(),
+        visualDesign: targetVisualDesign,
+        creationTraitIds: targetVisualDesign ? [] : [...creationTraitIds],
+        visualNote: "",
+      });
       requestAccount();
       return false;
     }
@@ -2595,15 +2839,16 @@ export function AgentForm({
   }
 
   async function saveLocalDraft(
-    current = currentSnapshot,
+    current = latestSnapshotRef.current,
     { uploadPending = uploading, selectedCandidate = false } = {},
   ) {
     if (unreadableDraft) {
       setDraftStorageError("draft_unreadable");
       return false;
     }
+    const hasSnapshotChanges = !sameSnapshot(current, initialSnapshot);
     if (
-      !dirty &&
+      !hasSnapshotChanges &&
       !generationDeadline &&
       !unfinishedReplacement &&
       !uploadPending &&
@@ -2865,7 +3110,14 @@ export function AgentForm({
     </div>
   );
 
-  const workspaceHidden = (onboardingSignupOpen && anonymous) || revealStageOpen;
+  const awaitingPostAuthReveal =
+    authenticated &&
+    !isEditing &&
+    !imageGenerationBlocked &&
+    (pendingRevealAfterAuthRef.current || onboardingSignupOpen);
+  const effectiveRevealStageOpen = revealStageOpen || awaitingPostAuthReveal;
+  const workspaceHidden =
+    (onboardingSignupOpen && anonymous) || effectiveRevealStageOpen;
   const streamlinedGuidedCreate =
     guided &&
     !isEditing &&
@@ -2887,7 +3139,9 @@ export function AgentForm({
           visualPrepassStatus={visualPrepassStatus}
           visualPrepassError={visualPrepassError}
           onBackToLook={() => {
+            clearPendingPostAuthAction(draftScope);
             pendingRevealAfterAuthRef.current = false;
+            pendingChatSendAfterAuthRef.current = null;
             preservePendingCreationRef.current = false;
             const savedInputs = pendingVisualInputsRef.current;
             pendingVisualInputsRef.current = null;
@@ -2915,7 +3169,7 @@ export function AgentForm({
           }}
         />
       )}
-      {revealStageOpen && !anonymous && (
+      {effectiveRevealStageOpen && !anonymous && (
         <ContestantRevealStage
           characterName={name}
           archetypeLabel={personaKey ? getPersonaLabel(personaKey) : undefined}

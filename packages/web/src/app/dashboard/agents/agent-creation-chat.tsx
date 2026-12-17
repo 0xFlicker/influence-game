@@ -176,7 +176,11 @@ export function AgentCreationChat({
     editing: boolean;
     continuationToken?: string;
   }) => Promise<CreationTurnOutcome>;
-  onRequireAccount?: () => void;
+  onRequireAccount?: (pendingSend?: {
+    text: string;
+    creationTraitIds: AgentCreationTraitId[];
+    sections: CharacterSection[];
+  }) => void;
   onPrepareVisualReveal?: (input: {
     creationTraitIds: AgentCreationTraitId[];
     visualNote: string;
@@ -460,7 +464,11 @@ export function AgentCreationChat({
     // When anonymous turns are exhausted, preserve any typed non-empty request for authenticated continuation
     // rather than assuming it is visual consent (empty ↑ still launches Bring to Life above).
     if (anonymous && anonymousUsed) {
-      onRequireAccount?.();
+      onRequireAccount?.({
+        text: trimmedText,
+        creationTraitIds: [...creationTraitIds],
+        sections: [...sections],
+      });
       return;
     }
 
@@ -664,7 +672,11 @@ export function AgentCreationChat({
     onAutoSendConsumed?.(autoSendRequest.id);
     if (anonymous && anonymousUsed) {
       setInput(autoSendRequest.text);
-      onRequireAccount?.();
+      onRequireAccount?.({
+        text: autoSendRequest.text,
+        creationTraitIds: [...creationTraitIds],
+        sections: [...sections],
+      });
       return;
     }
     if (
@@ -891,7 +903,9 @@ export function AgentCreationChat({
             <AgentIssueNotice
               issue={error}
               onAction={
-                error.recovery === "sign_in" ? onRequireAccount : undefined
+                error.recovery === "sign_in"
+                  ? () => onRequireAccount?.()
+                  : undefined
               }
             />
           )}
@@ -900,7 +914,7 @@ export function AgentCreationChat({
             <div className="flex items-center gap-4 text-sm">
               <button
                 type="button"
-                onClick={onRequireAccount}
+                onClick={() => onRequireAccount?.()}
                 className="influence-button-primary min-h-10 rounded-lg px-4"
               >
                 Create a free account
@@ -975,7 +989,7 @@ export function AgentCreationChat({
           {anonymous && anonymousUsed && !poolBusy && !hasCharacter && (
             <button
               type="button"
-              onClick={onRequireAccount}
+              onClick={() => onRequireAccount?.()}
               className="min-h-10 text-sm text-amber-100"
             >
               Continue with a free account <span aria-hidden="true">↗</span>
