@@ -4,15 +4,51 @@ import {
 } from "@influence/engine/voice-catalog";
 import type { AgentGender } from "@/lib/api";
 
-export const ONBOARDING_MEDIA = {
-  hallBackground: "/onboarding/hall-stage-bg.webp",
-  stage1Video: "/onboarding/stage1.mp4",
-  stage1ClosedStill: "/onboarding/stage1-closed.webp",
-  stage2Video: "/onboarding/stage2.mp4",
-  stage2OpenStill: "/onboarding/stage2-open.webp",
-  approachScore: "/onboarding/approach-score.mp3",
-  revealScore: "/onboarding/reveal-score.mp3",
+export const ONBOARDING_MEDIA_VERSION = "v1" as const;
+
+export const ONBOARDING_MEDIA_FILES = {
+  hallBackground: "hall-stage-bg.webp",
+  stage1Video: "stage1.mp4",
+  stage1ClosedStill: "stage1-closed.webp",
+  stage2Video: "stage2.mp4",
+  stage2OpenStill: "stage2-open.webp",
+  approachScore: "approach-score.mp3",
+  revealScore: "reveal-score.mp3",
 } as const;
+
+export type OnboardingMediaUrls = Record<keyof typeof ONBOARDING_MEDIA_FILES, string>;
+
+export const ONBOARDING_MEDIA: Readonly<OnboardingMediaUrls> = {
+  hallBackground: `/onboarding/${ONBOARDING_MEDIA_FILES.hallBackground}`,
+  stage1Video: `/onboarding/${ONBOARDING_MEDIA_FILES.stage1Video}`,
+  stage1ClosedStill: `/onboarding/${ONBOARDING_MEDIA_FILES.stage1ClosedStill}`,
+  stage2Video: `/onboarding/${ONBOARDING_MEDIA_FILES.stage2Video}`,
+  stage2OpenStill: `/onboarding/${ONBOARDING_MEDIA_FILES.stage2OpenStill}`,
+  approachScore: `/onboarding/${ONBOARDING_MEDIA_FILES.approachScore}`,
+  revealScore: `/onboarding/${ONBOARDING_MEDIA_FILES.revealScore}`,
+};
+
+/**
+ * Resolve onboarding media URLs against the public CDN asset origin (e.g.
+ * `https://assets.thehouse.game/onboarding/v1/...`) when configured, falling
+ * back to same-origin `/onboarding/...` in local development and tests.
+ */
+export function resolveOnboardingMedia(
+  publicMediaBaseUrl?: string | null,
+): Readonly<OnboardingMediaUrls> {
+  const trimmed = publicMediaBaseUrl?.trim().replace(/\/+$/, "") ?? "";
+  if (!trimmed) return ONBOARDING_MEDIA;
+  const prefix = `${trimmed}/onboarding/${ONBOARDING_MEDIA_VERSION}`;
+  return {
+    hallBackground: `${prefix}/${ONBOARDING_MEDIA_FILES.hallBackground}`,
+    stage1Video: `${prefix}/${ONBOARDING_MEDIA_FILES.stage1Video}`,
+    stage1ClosedStill: `${prefix}/${ONBOARDING_MEDIA_FILES.stage1ClosedStill}`,
+    stage2Video: `${prefix}/${ONBOARDING_MEDIA_FILES.stage2Video}`,
+    stage2OpenStill: `${prefix}/${ONBOARDING_MEDIA_FILES.stage2OpenStill}`,
+    approachScore: `${prefix}/${ONBOARDING_MEDIA_FILES.approachScore}`,
+    revealScore: `${prefix}/${ONBOARDING_MEDIA_FILES.revealScore}`,
+  };
+}
 
 /**
  * Measured 6-point curtain opening keyframes from `stage2.mp4` (24fps, locked camera).

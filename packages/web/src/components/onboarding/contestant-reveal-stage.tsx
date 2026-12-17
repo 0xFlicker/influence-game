@@ -8,13 +8,14 @@ import {
 import type { ModelPreference } from "@influence/engine/game-model-routing";
 import { modelCatalogEntryById } from "@influence/engine/model-catalog";
 import { apiFetchMedia, type AgentGender } from "@/lib/api";
+import { useRuntimeConfig } from "@/lib/runtime-config";
 import { ModelPreferencePicker } from "@/components/model-preference-picker";
 import { OwnedCharacterImage } from "@/components/owned-character-image";
 import { AgentVoicePicker } from "@/app/dashboard/agents/voice-audition-picker";
 import {
   FULLY_OPEN_APERTURE,
-  ONBOARDING_MEDIA,
   pickDefaultRevealVoice,
+  resolveOnboardingMedia,
   sampleCurtainAperture,
   type CurtainApertureSample,
 } from "./curtain-aperture";
@@ -77,6 +78,11 @@ export function ContestantRevealStage({
   onRefineInStudio,
   onRetryArtwork,
 }: ContestantRevealStageProps) {
+  const { PUBLIC_MEDIA_DELIVERY } = useRuntimeConfig();
+  const media = useMemo(
+    () => resolveOnboardingMedia(PUBLIC_MEDIA_DELIVERY?.publicBaseUrl),
+    [PUBLIC_MEDIA_DELIVERY?.publicBaseUrl],
+  );
   const displayName = characterName.trim() || "Your contestant";
   const [reducedMotion, setReducedMotion] = useState(prefersReducedMotionNow);
   const [phase, setPhase] = useState<RevealStagePhase>(() =>
@@ -86,6 +92,8 @@ export function ContestantRevealStage({
         : "backstage_hold"
       : "approach",
   );
+  const [stage1Failed, setStage1Failed] = useState(false);
+  const [stage2Painting, setStage2Painting] = useState(false);
   const [aperture, setAperture] = useState<CurtainApertureSample>(() =>
     prefersReducedMotionNow() && !paused && candidateImageUrl
       ? FULLY_OPEN_APERTURE
@@ -302,7 +310,7 @@ export function ContestantRevealStage({
     });
 
     if (!approachAudioRef.current && typeof Audio !== "undefined") {
-      const music = new Audio(ONBOARDING_MEDIA.approachScore);
+      const music = new Audio(media.approachScore);
       music.loop = true;
       music.volume = 0.32;
       music.muted = mutedRef.current;
@@ -311,7 +319,7 @@ export function ContestantRevealStage({
         setAutoplayBlocked(true);
       });
     }
-  }, [phase, reducedMotion, paused, safePlayVideo]);
+  }, [phase, reducedMotion, paused, safePlayVideo, media.approachScore]);
 
   // Adaptive Stage 1 pacing: hold a calm 0.85x glide only while waiting on the portrait;
   // restore normal 1.0x speed the instant the full-body render is ready.
@@ -332,20 +340,37 @@ export function ContestantRevealStage({
 
   // Stage 2: play curtain-opening video, crossfade to reveal score, sync curtain aperture polygon every frame!
   useEffect(() => {
-    if (reducedMotion || paused || phase !== "curtain_open") return;
+    if (reducedMotion || paused || phase !== "curtain_open") {
+      setStage2Painting(false);
+      return;
+    }
     const video = stage2Ref.current;
     let cancelled = false;
     let rafId = 0;
     let vfcId = 0;
+    let paintFallbackTimer = 0;
     if (video) {
       video.currentTime = 0;
       void safePlayVideo(video, () => {
         cancelled = true;
         if (rafId) window.cancelAnimationFrame(rafId);
+        if (paintFallbackTimer) window.clearTimeout(paintFallbackTimer);
+        setStage2Painting(true);
         setAperture(FULLY_OPEN_APERTURE);
         controlsVisibleRef.current = true;
         setControlsVisible(true);
         setPhase("revealed");
+      }).then(() => {
+        if (cancelled) return;
+        // If frame 0 is already buffered/decoded, cut immediately; otherwise keep stage1
+        // frozen on top until stage2 fires onPlaying/onTimeUpdate (bounded by a 400ms fallback).
+        if (video.readyState >= 2) {
+          setStage2Painting(true);
+        } else {
+          paintFallbackTimer = window.setTimeout(() => {
+            if (!cancelled) setStage2Painting(true);
+          }, 400);
+        }
       });
     }
 
@@ -356,7 +381,7 @@ export function ContestantRevealStage({
     }
     if (typeof Audio !== "undefined") {
       if (!revealAudioRef.current) {
-        const score = new Audio(ONBOARDING_MEDIA.revealScore);
+        const score = new Audio(media.revealScore);
         score.volume = 0.36;
         score.muted = mutedRef.current;
         revealAudioRef.current = score;
@@ -371,6 +396,7 @@ export function ContestantRevealStage({
     const syncFrame = () => {
       if (cancelled) return;
       const nowSec = video?.currentTime ?? 0;
+      if (nowSec > 0) setStage2Painting(true);
       setAperture(sampleCurtainAperture(nowSec));
       if (nowSec >= 3.9 && !controlsVisibleRef.current) {
         controlsVisibleRef.current = true;
@@ -397,6 +423,7 @@ export function ContestantRevealStage({
     return () => {
       cancelled = true;
       if (rafId) window.cancelAnimationFrame(rafId);
+      if (paintFallbackTimer) window.clearTimeout(paintFallbackTimer);
       if (vfcId && video && "cancelVideoFrameCallback" in video) {
         (
           video as HTMLVideoElement & {
@@ -405,7 +432,7 @@ export function ContestantRevealStage({
         ).cancelVideoFrameCallback(vfcId);
       }
     };
-  }, [phase, reducedMotion, paused, safePlayVideo]);
+  }, [phase, reducedMotion, paused, safePlayVideo, media.revealScore]);
 
   function handleStage1Ended() {
     if (candidateImageUrl) {
@@ -496,6 +523,14 @@ export function ContestantRevealStage({
     Boolean(candidateImageUrl) &&
     (phase === "revealed" || (phase === "curtain_open" && aperture.visible));
 
+  const showStage1Video =
+    !reducedMotion &&
+    !stage1Failed &&
+    (phase === "approach" ||
+      phase === "backstage_hold" ||
+      (phase === "curtain_open" && !stage2Painting));
+  const showStage2Video = !reducedMotion && phase === "curtain_open";
+
   return (
     <section
       className={styles.shell}
@@ -506,61 +541,90 @@ export function ContestantRevealStage({
     >
       <div className={styles.stageViewport}>
         <div className={styles.stageFrame}>
-        {/* Base still frame guarantees zero black flash across transitions & reduced motion */}
+        {/* Dedicated preloaded still layers (never mutating src on one <img> so hall-stage-bg never flashes between phases) */}
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img
-          src={
-            phase === "revealed"
-              ? ONBOARDING_MEDIA.stage2OpenStill
-              : phase === "backstage_hold" || phase === "curtain_open"
-                ? ONBOARDING_MEDIA.stage1ClosedStill
-                : ONBOARDING_MEDIA.hallBackground
-          }
+          src={media.hallBackground}
           alt=""
           aria-hidden="true"
+          loading="eager"
+          decoding="async"
           className={`${styles.mediaLayer} ${styles.stillFade}`}
+          style={{ opacity: phase === "approach" ? 1 : 0 }}
+        />
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img
+          src={media.stage1ClosedStill}
+          alt=""
+          aria-hidden="true"
+          loading="eager"
+          decoding="async"
+          className={`${styles.mediaLayer} ${styles.stillFade}`}
+          style={{
+            opacity: phase === "backstage_hold" || phase === "curtain_open" ? 1 : 0,
+          }}
+        />
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img
+          src={media.stage2OpenStill}
+          alt=""
+          aria-hidden="true"
+          loading="eager"
+          decoding="async"
+          className={`${styles.mediaLayer} ${styles.stillFade}`}
+          style={{ opacity: phase === "revealed" ? 1 : 0 }}
         />
 
-        {/* Stage 1: hall glide to closed crimson curtains */}
-        {!reducedMotion && phase === "approach" && (
-          <video
-            ref={stage1Ref}
-            src={ONBOARDING_MEDIA.stage1Video}
-            poster={ONBOARDING_MEDIA.hallBackground}
-            playsInline
-            preload="auto"
-            muted={muted}
-            onEnded={handleStage1Ended}
-            onError={handleStage1Ended}
-            className={styles.mediaLayer}
-            data-stage-video="stage1"
-          />
-        )}
-
-        {/* Stage 2: locked-camera curtain parting + overhead spotlights + mist */}
-        {!reducedMotion && phase === "curtain_open" && (
+        {/* Stage 2 stays persistently mounted from t=0 (not display:none) so the browser buffers & decodes frame 0 during Stage 1 */}
+        {!reducedMotion && (
           <video
             ref={stage2Ref}
-            src={ONBOARDING_MEDIA.stage2Video}
-            poster={ONBOARDING_MEDIA.stage1ClosedStill}
+            src={media.stage2Video}
+            poster={media.stage1ClosedStill}
             playsInline
             preload="auto"
             muted={muted}
-            onEnded={handleStage2Ended}
-            onError={handleStage2Ended}
+            onPlaying={() => {
+              if (phase === "curtain_open") setStage2Painting(true);
+            }}
+            onTimeUpdate={() => {
+              if (phase === "curtain_open" && (stage2Ref.current?.currentTime ?? 0) > 0) {
+                setStage2Painting(true);
+              }
+            }}
+            onEnded={() => {
+              if (phase === "curtain_open") handleStage2Ended();
+            }}
+            onError={() => {
+              if (phase === "curtain_open") handleStage2Ended();
+            }}
             className={styles.mediaLayer}
+            style={{ opacity: showStage2Video ? 1 : 0 }}
             data-stage-video="stage2"
+            data-stage-visible={showStage2Video ? "true" : "false"}
           />
         )}
 
-        {/* Preload stage2 video silently while Stage 1 / backstage hold plays */}
-        {!reducedMotion && (phase === "approach" || phase === "backstage_hold") && (
+        {/* Stage 1 stays mounted above Stage 2 (frozen on its final closed-curtain frame) until Stage 2 paints its first decoded frame */}
+        {!reducedMotion && (
           <video
-            src={ONBOARDING_MEDIA.stage2Video}
+            ref={stage1Ref}
+            src={media.stage1Video}
+            poster={media.hallBackground}
+            playsInline
             preload="auto"
-            muted
-            aria-hidden="true"
-            className="hidden"
+            muted={muted}
+            onEnded={() => {
+              if (phase === "approach") handleStage1Ended();
+            }}
+            onError={() => {
+              setStage1Failed(true);
+              if (phase === "approach") handleStage1Ended();
+            }}
+            className={styles.mediaLayer}
+            style={{ opacity: showStage1Video ? 1 : 0 }}
+            data-stage-video="stage1"
+            data-stage-visible={showStage1Video ? "true" : "false"}
           />
         )}
 

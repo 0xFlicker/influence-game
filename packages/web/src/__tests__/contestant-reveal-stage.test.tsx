@@ -7,6 +7,7 @@ import {
   FULLY_OPEN_APERTURE,
   ONBOARDING_MEDIA,
   pickDefaultRevealVoice,
+  resolveOnboardingMedia,
   sampleCurtainAperture,
 } from "@/components/onboarding/curtain-aperture";
 import { ContestantRevealStage } from "@/components/onboarding/contestant-reveal-stage";
@@ -106,6 +107,20 @@ describe("curtain-aperture helpers", () => {
 
     const nb = pickDefaultRevealVoice("non-binary", null, () => 0.5);
     expect(PLAYER_VOICES.some((v) => v.id === nb.id)).toBe(true);
+  });
+
+  test("resolveOnboardingMedia uses public CDN origin when configured and falls back locally", () => {
+    expect(resolveOnboardingMedia(null)).toEqual(ONBOARDING_MEDIA);
+    expect(resolveOnboardingMedia("")).toEqual(ONBOARDING_MEDIA);
+    expect(resolveOnboardingMedia("https://assets.thehouse.game/")).toEqual({
+      hallBackground: "https://assets.thehouse.game/onboarding/v1/hall-stage-bg.webp",
+      stage1Video: "https://assets.thehouse.game/onboarding/v1/stage1.mp4",
+      stage1ClosedStill: "https://assets.thehouse.game/onboarding/v1/stage1-closed.webp",
+      stage2Video: "https://assets.thehouse.game/onboarding/v1/stage2.mp4",
+      stage2OpenStill: "https://assets.thehouse.game/onboarding/v1/stage2-open.webp",
+      approachScore: "https://assets.thehouse.game/onboarding/v1/approach-score.mp3",
+      revealScore: "https://assets.thehouse.game/onboarding/v1/reveal-score.mp3",
+    });
   });
 });
 
@@ -288,8 +303,22 @@ describe("ContestantRevealStage", () => {
     const stage = view.getByRole("region", { name: "Revealing Julian Vance" });
     expect(stage.getAttribute("data-reveal-phase")).toBe("approach");
     const stage1Video = view.container.querySelector('video[data-stage-video="stage1"]')!;
+    const stage2Video = view.container.querySelector('video[data-stage-video="stage2"]')!;
+    // Stage 2 is persistently mounted (not display:none) from t=0 so the browser decodes frame 0 during Stage 1.
+    expect(stage2Video).toBeTruthy();
+    expect(stage2Video.className).not.toContain("hidden");
+    expect(stage1Video.getAttribute("data-stage-visible")).toBe("true");
+    expect(stage2Video.getAttribute("data-stage-visible")).toBe("false");
+
     fireEvent.ended(stage1Video);
     expect(stage.getAttribute("data-reveal-phase")).toBe("curtain_open");
+    // Stage 1 holds its frozen final closed-curtain frame on top until Stage 2 actually starts painting frames!
+    expect(stage1Video.getAttribute("data-stage-visible")).toBe("true");
+    expect(stage2Video.getAttribute("data-stage-visible")).toBe("true");
+
+    fireEvent.playing(stage2Video);
+    await waitFor(() => expect(stage1Video.getAttribute("data-stage-visible")).toBe("false"));
+    expect(stage2Video.getAttribute("data-stage-visible")).toBe("true");
   });
 
   test("prefers-reduced-motion skips videos and swaps cleanly from closed still to revealed still", async () => {
