@@ -35,11 +35,18 @@ export function OnboardingSignupGate({
   const displayName = characterName.trim() || "your contestant";
 
   return (
-    <section
-      aria-label="Create account to generate artwork"
-      data-onboarding-signup-gate
-      className="mx-auto w-full max-w-xl px-4 py-6 sm:px-6 sm:py-8"
+    <div
+      className="min-h-[calc(100dvh-84px)] w-full bg-cover bg-center bg-no-repeat"
+      style={{
+        backgroundImage:
+          'linear-gradient(180deg, rgba(11, 9, 13, 0.78), rgba(16, 13, 9, 0.94)), url("/onboarding/hall-stage-bg.webp")',
+      }}
     >
+      <section
+        aria-label="Create account to generate artwork"
+        data-onboarding-signup-gate
+        className="mx-auto w-full max-w-xl px-4 py-6 sm:px-6 sm:py-10"
+      >
       <div className="mb-5 space-y-2 text-center">
         <p className="text-xs font-medium uppercase tracking-[0.16em] text-amber-200/80">
           {archetypeLabel ? `${archetypeLabel} · Ready for artwork` : "Ready for artwork"}
@@ -117,6 +124,7 @@ export function OnboardingSignupGate({
           ← Back to visual tags
         </button>
       </div>
-    </section>
+      </section>
+    </div>
   );
 }

@@ -47,12 +47,59 @@ const replies = {
     "Your character is ready to review. You can also tell me what to change about their appearance.",
 };
 
+export interface CharacterConversationMessage {
+  role: "user" | "assistant";
+  text: string;
+  tags?: string[];
+}
+
 export interface CharacterConversation {
   stage: CreationStage | null;
-  messages: { role: "user" | "assistant"; text: string }[];
+  messages: CharacterConversationMessage[];
   input: string;
   sections: CharacterSection[];
   ended: boolean;
+}
+
+function formatMessageForHistory(message: CharacterConversationMessage): string {
+  const parts = [
+    message.text.trim(),
+    message.tags?.length ? message.tags.join(", ") : "",
+  ].filter(Boolean);
+  return `${message.role}: ${parts.join(" · ")}`.slice(0, 2000);
+}
+
+function CreationMessageBubble({
+  message,
+}: {
+  message: CharacterConversationMessage;
+}) {
+  const isUser = message.role === "user";
+  const text = message.text.trim();
+  const tags = message.tags?.filter(Boolean) ?? [];
+  return (
+    <div
+      className={`agent-creation-bubble w-fit max-w-[90%] rounded-2xl border px-3 py-2 text-sm leading-6 sm:max-w-xl ${isUser ? "ml-auto rounded-br-sm border-violet-300/25 bg-violet-400/20 text-violet-50" : "rounded-bl-sm border-amber-100/15 bg-[#15111f]/75 text-white/90"}`}
+    >
+      {text && <p className="m-0 whitespace-pre-wrap">{text}</p>}
+      {tags.length > 0 && (
+        <div
+          data-message-tags
+          className={`flex flex-wrap gap-1.5 ${text ? "mt-2" : ""} ${isUser ? "justify-end" : ""}`}
+        >
+          {tags.map((tag) => (
+            <span
+              key={tag}
+              data-message-tag={tag}
+              className="inline-flex items-center rounded-full border border-amber-200/25 bg-black/25 px-2.5 py-0.5 text-xs font-medium leading-5 text-amber-100/95"
+            >
+              {tag}
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function AgentCreationChat({
@@ -147,16 +194,18 @@ export function AgentCreationChat({
     }
   }, [artworkStarted, stageOverride]);
   const stage = stageOverride ?? (profile.personality ? "review" : "character");
-  const [messages, setMessages] = useState<
-    { role: "user" | "assistant"; text: string }[]
-  >(conversation?.messages ?? []);
+  const [messages, setMessages] = useState<CharacterConversationMessage[]>(
+    conversation?.messages ?? [],
+  );
   const [input, setInput] = useState(conversation?.input ?? "");
   const [sections, setSections] = useState<CharacterSection[]>(
     conversation?.sections ?? [],
   );
   const [selectionVersion, setSelectionVersion] = useState(0);
   const [pending, setPending] = useState(false);
-  const [submitted, setSubmitted] = useState<string | null>(null);
+  const [submitted, setSubmitted] = useState<CharacterConversationMessage | null>(
+    null,
+  );
   const [ended, setEnded] = useState(conversation?.ended ?? false);
   useEffect(() => {
     onConversationChange?.({
@@ -205,8 +254,8 @@ export function AgentCreationChat({
     !humanSessionValid &&
     (!autoSendRequest?.turnstileToken || forceInlineHumanCheck);
   const hasCharacter = Boolean(profile.personality || hasImage);
-  const openingMessage = {
-    role: "assistant" as const,
+  const openingMessage: CharacterConversationMessage = {
+    role: "assistant",
     text: editing
       ? "What would you like to change? Choose a section above, or tell me what you have in mind."
       : replies[stage],
@@ -261,7 +310,22 @@ export function AgentCreationChat({
     if (isActTwoVisualPick && onPrepareVisualReveal) {
       if (inFlight.current || locked || ended) return;
       const visualNote = text.trim();
+      const selectedVisualTags: string[] = creationTraitIds.flatMap((id) => {
+        const label = ALL_AGENT_CREATION_TRAITS.find(
+          (trait) => trait.id === id,
+        )?.label;
+        return label ? [label] : [];
+      });
+      const visualUserMessage: CharacterConversationMessage | null =
+        visualNote || selectedVisualTags.length > 0
+          ? {
+              role: "user",
+              text: visualNote,
+              ...(selectedVisualTags.length ? { tags: selectedVisualTags } : {}),
+            }
+          : null;
       setInput("");
+      if (visualUserMessage) setSubmitted(visualUserMessage);
       inFlight.current = true;
       setPending(true);
       setError(null);
@@ -270,10 +334,30 @@ export function AgentCreationChat({
           creationTraitIds,
           visualNote,
         });
+        if (visualUserMessage) {
+          setMessages((current) => {
+            const base = current.length ? current : [openingMessage];
+            const last = base[base.length - 1];
+            const duplicate =
+              last?.role === "user" &&
+              last.text === visualUserMessage.text &&
+              (last.tags?.join(",") ?? "") ===
+                (visualUserMessage.tags?.join(",") ?? "");
+            if (duplicate) return base;
+            return anonymous
+              ? [...base, visualUserMessage]
+              : [
+                  ...base,
+                  visualUserMessage,
+                  { role: "assistant", text: replies.portrait },
+                ];
+          });
+        }
       } catch (cause) {
         setInput(visualNote);
         setError(cause);
       } finally {
+        setSubmitted(null);
         inFlight.current = false;
         setPending(false);
       }
@@ -307,22 +391,27 @@ export function AgentCreationChat({
       setPendingDirectSend(text);
       return;
     }
-    const ingredientLabels = creationTraitIds
-      .map(
-        (id) =>
-          ALL_AGENT_CREATION_TRAITS.find((trait) => trait.id === id)?.label,
-      )
-      .join(", ");
+    const selectedTagLabels: string[] = hasIngredients
+      ? creationTraitIds.flatMap((id) => {
+          const label = ALL_AGENT_CREATION_TRAITS.find(
+            (trait) => trait.id === id,
+          )?.label;
+          return label ? [label] : [];
+        })
+      : [];
+    const ingredientLabels = selectedTagLabels.join(", ");
+    const trimmedText = text.trim();
+    const submittedMessage: CharacterConversationMessage = {
+      role: "user",
+      text: trimmedText,
+      ...(selectedTagLabels.length ? { tags: selectedTagLabels } : {}),
+    };
     const request = hasIngredients
-      ? `${text.trim() || (ingredientMode === "appearance" ? "Describe their appearance using these visual ingredients." : "Create a character from these ingredients.")}\nSelected character ingredients: ${ingredientLabels}`
+      ? `${trimmedText || (ingredientMode === "appearance" ? "Describe their appearance using these visual ingredients." : "Create a character from these ingredients.")}\nSelected character ingredients: ${ingredientLabels}`
       : text;
     const originalInput = text || input;
     let succeeded = false;
-    setSubmitted(
-      [text.trim(), hasIngredients ? ingredientLabels : ""]
-        .filter(Boolean)
-        .join(" · "),
-    );
+    setSubmitted(submittedMessage);
     setInput("");
     setPendingDirectSend(null);
     inFlight.current = true;
@@ -333,21 +422,14 @@ export function AgentCreationChat({
       if (anonymous && onAnonymousMessage) {
         const turn = await onAnonymousMessage(request, effectiveTurnstileToken, {
           history: messages.length
-            ? visibleMessages
-                .slice(-6)
-                .map((message) => `${message.role}: ${message.text}`.slice(0, 2000))
+            ? visibleMessages.slice(-6).map(formatMessageForHistory)
             : [],
           draft: profile,
         });
         if (turn.hasCharacter) setStage("review");
         setMessages((current) => [
           ...(current.length ? current : [openingMessage]),
-          {
-            role: "user",
-            text: [text.trim(), hasIngredients ? ingredientLabels : ""]
-              .filter(Boolean)
-              .join(" · "),
-          },
+          submittedMessage,
           { role: "assistant", text: turn.reply },
         ]);
         onCreationTraitIdsChange?.([]);
@@ -362,11 +444,7 @@ export function AgentCreationChat({
           body: JSON.stringify({
             stage,
             message: request,
-            history: visibleMessages
-              .slice(-24)
-              .map((message) =>
-                `${message.role}: ${message.text}`.slice(0, 2000),
-              ),
+            history: visibleMessages.slice(-24).map(formatMessageForHistory),
             sections,
             draft: profile,
           }),
@@ -396,7 +474,7 @@ export function AgentCreationChat({
                     message: request,
                     history: visibleMessages
                       .slice(-24)
-                      .map(message => `${message.role}: ${message.text}`.slice(0, 2000)),
+                      .map(formatMessageForHistory),
                   }),
                   signal: AbortSignal.timeout(60_000),
                 },
@@ -430,12 +508,7 @@ export function AgentCreationChat({
       }
       setMessages((current) => [
         ...(current.length ? current : [openingMessage]),
-        {
-          role: "user",
-          text: [text.trim(), hasIngredients ? ingredientLabels : ""]
-            .filter(Boolean)
-            .join(" · "),
-        },
+        submittedMessage,
         { role: "assistant", text: reply },
       ]);
       onCreationTraitIdsChange?.([]);
@@ -599,18 +672,13 @@ export function AgentCreationChat({
           <div className="agent-creation-message-stack ph-no-capture space-y-2 px-1 pb-3 pt-4" data-analytics-mask>
             {visibleMessages.map((message, index) =>
               !editing && index === 0 && message.text === replies.character && (submitted !== null || messages.length > 0) ? null : (
-              <p
-                key={`${index}-${message.text}`}
-                className={`agent-creation-bubble w-fit max-w-[90%] rounded-2xl border px-3 py-2 text-sm leading-6 sm:max-w-xl ${message.role === "user" ? "ml-auto rounded-br-sm border-violet-300/25 bg-violet-400/20 text-violet-50" : "rounded-bl-sm border-amber-100/15 bg-[#15111f]/75 text-white/90"}`}
-              >
-                {message.text}
-              </p>
-            ))}
-            {submitted !== null && (
-              <p className="agent-creation-bubble ml-auto w-fit max-w-[90%] rounded-2xl rounded-br-sm border border-violet-300/25 bg-violet-400/20 px-3 py-2 text-sm leading-6 text-violet-50 sm:max-w-xl">
-                {submitted}
-              </p>
+                <CreationMessageBubble
+                  key={`${index}-${message.text}-${message.tags?.join(",") ?? ""}`}
+                  message={message}
+                />
+              ),
             )}
+            {submitted !== null && <CreationMessageBubble message={submitted} />}
             {working && (
               <div
                 role="status"
@@ -724,7 +792,7 @@ export function AgentCreationChat({
               <AgentCreationIngredients
                 key={ingredientMode}
                 mode={ingredientMode}
-                selected={creationTraitIds}
+                selected={submitted !== null ? [] : creationTraitIds}
                 onChange={onCreationTraitIdsChange}
                 disabled={locked}
               />

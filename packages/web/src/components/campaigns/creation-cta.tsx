@@ -17,11 +17,11 @@ import { InfluenceAuthContext } from "@/hooks/use-auth";
 import { apiFetch, listSeasons } from "@/lib/api";
 import { useRuntimeConfig } from "@/lib/runtime-config";
 import {
-  SEASON_ONE_HREF,
   existingCreationDraftHref,
   extractCreationDraftSummary,
   readExistingCreationDraftSummary,
   seasonOneCreationHref,
+  seasonOneHref,
   writeCampaignIdea,
   type ExistingCreationDraftSummary,
 } from "./season-one-entry";
@@ -52,7 +52,8 @@ export function CreationCta({ composer = false }: { composer?: boolean }) {
   const authReady = auth ? auth.ready : true;
   const authenticated = auth ? auth.authenticated : false;
   const accountId = auth?.account?.id ?? null;
-  const { TURNSTILE_SITE_KEY: siteKey } = useRuntimeConfig();
+  const { TURNSTILE_SITE_KEY: siteKey, SEASON_ONE_SLUG: configuredSeasonSlug } =
+    useRuntimeConfig();
   const hydrated = useSyncExternalStore(
     subscribeHydration,
     isClientHydrated,
@@ -130,7 +131,11 @@ export function CreationCta({ composer = false }: { composer?: boolean }) {
       setPendingSubmit(false);
       setError("");
       try {
-        let href = seasonOneCreationHref(await listSeasons());
+        let href = seasonOneCreationHref(
+          await listSeasons(),
+          Date.now(),
+          configuredSeasonSlug,
+        );
         if (composer) {
           const id = crypto.randomUUID();
           try {
@@ -157,7 +162,7 @@ export function CreationCta({ composer = false }: { composer?: boolean }) {
         setBusy(false);
       }
     },
-    [composer, idea, router],
+    [composer, configuredSeasonSlug, idea, router],
   );
 
   useEffect(() => {
@@ -309,7 +314,7 @@ export function CreationCta({ composer = false }: { composer?: boolean }) {
       {error && (
         <div role="alert" className={s.status}>
           <p>{error}</p>
-          <Link href={SEASON_ONE_HREF} className={s.textlink}>
+          <Link href={seasonOneHref(configuredSeasonSlug)} className={s.textlink}>
             View Season 1
           </Link>
         </div>

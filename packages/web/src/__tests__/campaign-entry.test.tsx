@@ -51,6 +51,25 @@ test("campaign entry pins Season 1 even when another active season comes first",
     seasonId: "s1",
     season: SEASON_ONE_SLUG,
   });
+
+  const stagingSeason: SeasonIdentity = {
+    ...season,
+    id: "s1-stg",
+    slug: "season-1-d9cf369a",
+  };
+  const stagingUrl = new URL(
+    seasonOneCreationHref(
+      [{ ...season, id: "s2", slug: "season-2" }, stagingSeason],
+      Date.now(),
+      "season-1-d9cf369a",
+    ),
+    "https://staging.thehouse.game",
+  );
+  expect(Object.fromEntries(stagingUrl.searchParams)).toEqual({
+    flow: "daily_free",
+    seasonId: "s1-stg",
+    season: "season-1-d9cf369a",
+  });
 });
 test("missing, closed, and future Season 1 never substitute another season", () => {
   const now = Date.parse("2026-11-08T12:00:00Z");

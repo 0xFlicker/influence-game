@@ -82,6 +82,7 @@ test("entry saves artwork, resumes review and handles actual lobby and season re
     mock.module("next/link", () => ({ default: ({ href, children, ...props }) => createElement("a", { href, ...props }, children) }));
     mock.module("@/lib/api", () => ({
       ApiError, getAgent: async () => agent(), getGame: async () => game(), listAgents: async () => [],
+      listSeasons: async () => [{ id: "s1", slug: "season-1", name: "Season 1", status: "active" }],
       apiFetchMedia: async () => new Blob(), resolveApiUrl: url => url,
       clearAgentEntryIntent: async (_, intent) => { clears.push(intent); storedIntent = null; },
       joinGame: async (gameId, { agentProfileId }) => { joins.push(["influence", gameId, agentProfileId]); await joinResult(); },
@@ -156,6 +157,18 @@ test("entry saves artwork, resumes review and handles actual lobby and season re
     assert.equal(saves.length, 2);
     cleanup();
 
+    body = "/body.png";
+    review = "reviewing";
+    storedIntent = { flow: "daily_free", seasonId: "s-hashed", season: "season-1-6e8dbd36" };
+    view = mount(storedIntent);
+    await waitFor(() => assert.ok(view.getByRole("heading", { name: "Waiting for approval" })));
+    assert.ok(view.getByText("Season 1"));
+    assert.equal(view.container.textContent.includes("6e8dbd36"), false, "Internal season slug hash must not be rendered to users");
+    assert.equal(view.getByRole("link", { name: "← Back to Season 1" }).getAttribute("href"), "/seasons?season=season-1-6e8dbd36");
+    assert.equal(view.queryByRole("link", { name: "View Season 1" }), null, "Review status panel should not present a primary leave-page CTA that interrupts pending auto-entry");
+    cleanup();
+
+    review = "accepted";
     body = "/body.png";
     storedIntent = null;
     view = mount(dailyIntent);

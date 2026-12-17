@@ -82,3 +82,15 @@ test("retired Meta Muse Spark 1.3 Contributor is unavailable in pickers and rout
   expect(route).toContain("Retired Dec 16, 2026 (UTC) · Provider recommends Meta Muse Spark 1.3");
   expect(route).toContain("Unavailable for new games");
 });
+
+test("compact user-facing model picker hides provider pricing and internal catalog IDs even for admins", () => {
+  const model = inventory("meta-muse:muse-ember-1.1");
+  const html = renderToStaticMarkup(
+    <InfluenceAuthContext.Provider value={auth}>
+      <ModelPreferencePicker compact value={{ catalogId: model.catalogId }} inventory={[model]} onChange={() => {}} />
+    </InfluenceAuthContext.Provider>,
+  );
+  expect(html).toContain(model.displayName);
+  expect(html).not.toContain("Estimated provider cost");
+  expect(html).not.toContain(model.catalogId);
+});

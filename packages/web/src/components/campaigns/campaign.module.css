@@ -339,7 +339,7 @@
 .page .scene-art {
   background:
     linear-gradient(90deg, #10111405, #10111488),
-    url("/agent-creation-hall.webp") center/cover;
+    url("/onboarding/hall-stage-bg.webp") center/cover;
   min-height: 240px;
 }
 .page .scene-copy {

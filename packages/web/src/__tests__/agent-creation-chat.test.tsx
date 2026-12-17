@@ -219,7 +219,8 @@ test("appearance offers visual tags and sends them while showing a user bubble a
   fireEvent.input(view.getByLabelText("Message the character assistant"), { target: { value: "Gold coat" } });
   await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
   expect((view.getByLabelText("Message the character assistant") as HTMLTextAreaElement).value).toBe("");
-  expect(view.getByText(`Gold coat · ${form}`)).toBeTruthy();
+  expect(view.getByText("Gold coat")).toBeTruthy();
+  expect(view.container.querySelector(`[data-message-tag="${form}"]`)).toBeTruthy();
   expect(view.getByRole("status", { name: "Assistant typing" })).toBeTruthy();
   await act(async () => response.resolve(Response.json({ command: "generate_appearance", reply: "" })));
   await waitFor(() => expect(appearances).toHaveLength(1));

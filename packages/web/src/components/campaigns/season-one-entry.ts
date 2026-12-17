@@ -3,7 +3,13 @@ import { AGENT_EDITOR_DRAFT_VERSION } from "@/app/dashboard/agents/agent-editor-
 
 // The advertised season, never the ambient accepting season.
 export const SEASON_ONE_SLUG = "season-1-3588af22";
-export const SEASON_ONE_HREF = `/seasons?season=${SEASON_ONE_SLUG}`;
+export const STAGING_SEASON_ONE_SLUG = "season-1-d9cf369a";
+export const LOCAL_SEASON_ONE_SLUG = "season-1-6e8dbd36";
+export function seasonOneHref(slug?: string | null): string {
+  const resolved = slug?.trim() || SEASON_ONE_SLUG;
+  return `/seasons?season=${encodeURIComponent(resolved)}`;
+}
+export const SEASON_ONE_HREF = seasonOneHref(SEASON_ONE_SLUG);
 export const campaignIdeaKey = (id: string) => `influence:campaign-idea:${id}`;
 
 export interface ExistingCreationDraftSummary {
@@ -36,7 +42,7 @@ export function extractCreationDraftSummary(
     };
     conversation?: {
       input?: unknown;
-      messages?: Array<{ role?: unknown; text?: unknown }>;
+      messages?: Array<{ role?: unknown; text?: unknown; tags?: unknown }>;
     };
   };
   if (draft.version !== AGENT_EDITOR_DRAFT_VERSION) return null;
@@ -46,17 +52,33 @@ export function extractCreationDraftSummary(
   const personality = typeof current.personality === "string" ? current.personality.trim() : "";
   const backstory = typeof current.backstory === "string" ? current.backstory.trim() : "";
   const input = typeof draft.conversation?.input === "string" ? draft.conversation.input.trim() : "";
-  const firstUserMsg = Array.isArray(draft.conversation?.messages)
+  const firstUserEntry = Array.isArray(draft.conversation?.messages)
     ? draft.conversation.messages.find(
-        (m) => m && m.role === "user" && typeof m.text === "string" && m.text.trim().length > 0,
-      )?.text
+        (m) =>
+          m &&
+          m.role === "user" &&
+          ((typeof m.text === "string" && m.text.trim().length > 0) ||
+            (Array.isArray(m.tags) && m.tags.some((t) => typeof t === "string" && t.trim().length > 0))),
+      )
+    : undefined;
+  const firstUserMsg = firstUserEntry
+    ? [
+        typeof firstUserEntry.text === "string" ? firstUserEntry.text.trim() : "",
+        Array.isArray(firstUserEntry.tags)
+          ? firstUserEntry.tags
+              .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+              .join(", ")
+          : "",
+      ]
+        .filter(Boolean)
+        .join(" · ")
     : "";
   const hasArtwork =
     typeof current.fullBodyReferenceUrl === "string" && current.fullBodyReferenceUrl.trim().length > 0;
   const hasContent = Boolean(name || personality || backstory || input || firstUserMsg || hasArtwork);
   if (!hasContent) return null;
   const preview = trimPreview(
-    personality || backstory || (typeof firstUserMsg === "string" ? firstUserMsg : "") || input,
+    personality || backstory || firstUserMsg || input,
   );
   return {
     name: name || "Untitled contestant",
@@ -178,8 +200,10 @@ export function clearCampaignIdea(id: string): void {
 export function seasonOneCreationHref(
   seasons: SeasonIdentity[],
   now = Date.now(),
+  targetSlug?: string | null,
 ) {
-  const season = seasons.find((item) => item.slug === SEASON_ONE_SLUG);
+  const expectedSlug = targetSlug?.trim() || SEASON_ONE_SLUG;
+  const season = seasons.find((item) => item.slug === expectedSlug);
   if (
     !season ||
     season.status !== "active" ||
