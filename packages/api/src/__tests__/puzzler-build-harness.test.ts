@@ -227,7 +227,24 @@ describe("Puzzler agentic build harness controls, telemetry, WIP resume, and rea
     expect(coldBuild.rooms?.[0]?.id).toBe("main_arena");
     expect(coldBuild.resume?.kind).toBe("wip");
 
-    // 7. Warm continue in-place on original parked build transitions back to authoring with extraAttempts + steering!
+    // 7. Discard workspace clears progress.codex from checkpoint so next Continue reseeds cleanly, and Continue preserves priorDiagnostic!
+    await db.update(builds).set({
+      checkpoint: await storeJson({
+        ...progress,
+        diagnostic: "Presentation scene schema validation failed on presentation.ts",
+      }),
+    }).where(eq(builds.id, created.id));
+    const discardRes = await app.request(`/api/admin/puzzler/builds/${created.id}/controls`, {
+      method: "POST",
+      headers: op.headers,
+      body: JSON.stringify({ action: "discard_workspace" }),
+    });
+    expect(discardRes.status).toBe(200);
+    const [afterDiscardRow] = await db.select().from(builds).where(eq(builds.id, created.id));
+    const afterDiscard = await loadBuild(afterDiscardRow!);
+    expect(afterDiscard.progress.codex).toBeUndefined();
+
+    // Warm/reseed continue in-place on original parked build transitions back to authoring with extraAttempts + steering + priorDiagnostic!
     const contRes = await app.request(`/api/admin/puzzler/builds/${created.id}/controls`, {
       method: "POST",
       headers: op.headers,
@@ -244,6 +261,11 @@ describe("Puzzler agentic build harness controls, telemetry, WIP resume, and rea
     expect(continued.maxBuildAttempts).toBe(3); // 2 + 1 extraAttempt
     expect(continued.live.activeReasoning).toBe("medium");
     expect(continued.live.workspaceStatus).toBe("active");
+    const contAct = await (await app.request(`/api/admin/puzzler/builds/${created.id}/activity`, { headers: op.headers })).json() as {
+      queuedSteering?: { steeringNote?: string; priorDiagnostic?: string } | null;
+    };
+    expect(contAct.queuedSteering?.steeringNote).toBe("Focus on fixing the tie-break scenario first.");
+    expect(contAct.queuedSteering?.priorDiagnostic).toBe("Presentation scene schema validation failed on presentation.ts");
 
     // 8. SSE stream returns initial snapshot event on terminal stage cleanly
     await db.update(builds).set({ stage: "cancelled", ownerEpoch: null, leaseExpiresAt: null }).where(eq(builds.id, created.id));

@@ -118,10 +118,16 @@ export async function implementInSandbox(
   const targetReasoning = pendingControls?.nextReasoning ?? defaultPhaseReasoning;
   const costPhase: BuildCostPhase = isRendering ? "rendering" : "engine";
   const effectiveBudget = resolveEffectiveBudgetUsd(input.maxBuildCostUsd, runtime);
-  const isWarmContinuation = Boolean(
+  const hasWarmSession = Boolean(
     progress.codex?.lastTurn
     && (pendingControls?.steeringNote || runtime?.workspaceStatus === "warm_paused" || runtime?.workspaceStatus === "warm_timeout"),
   );
+  const seedDraftRef = progress.wipDraft ?? progress.draft ?? progress.engineDraft ?? progress.initialDraft;
+  const effectiveDiagnostic = progress.diagnostic ?? pendingControls?.priorDiagnostic;
+  const combinedGuidance = [
+    effectiveDiagnostic,
+    pendingControls?.steeringNote ? `Operator guidance: ${pendingControls.steeringNote}` : undefined,
+  ].filter(Boolean).join("\n\n") || undefined;
   return runCodexSubmission(db, session, {
     ...state,
     task: "game",
@@ -140,27 +146,27 @@ export async function implementInSandbox(
     useRenderCounter: isRendering,
     files: async () => {
       const extras = await workspaceExtras(state);
-      const seedDraft = progress.wipDraft
-        ? await readJson(progress.wipDraft)
-        : progress.initialDraft
-          ? await readJson(progress.initialDraft)
-          : base;
+      // Always seed a freshly opened/reseeded workspace from the newest saved draft:
+      // WIP salvage > latest submitted draft > Gate-1 frozen engine draft > initial resume draft > revision base.
+      const seedDraft = seedDraftRef
+        ? await readJson(seedDraftRef)
+        : base;
       return workspaceFiles(competitionRepositoryRoot, input, design, audit, seedDraft, extras);
     },
-    request: async () => {
-      if (isWarmContinuation) {
-        return warmContinueRequest(isRendering ? "rendering" : "engine", pendingControls?.steeringNote, progress.diagnostic);
+    request: async workspaceReseeded => {
+      if (!workspaceReseeded && hasWarmSession) {
+        return warmContinueRequest(isRendering ? "rendering" : "engine", pendingControls?.steeringNote, effectiveDiagnostic);
       }
       if (isRendering) {
         const engineDraft = progress.engineDraft ? await readJson(progress.engineDraft) : progress.draft ? await readJson(progress.draft) : undefined;
         const storedRooms = progress.roomAssets ? await readJson(progress.roomAssets) : undefined;
         const rooms = storedRooms?.map(r => ({ id: r.asset.id, label: r.label, purpose: r.purpose }));
-        return renderingRequest(engineDraft?.entries.presentation ?? "presentation.ts", progress.diagnostic, rooms);
+        return renderingRequest(engineDraft?.entries.presentation ?? "presentation.ts", combinedGuidance, rooms);
       }
       return input.resume && !progress.codex?.lastTurn
         ? "Resume the saved implementation in this workspace. Follow the frozen rules and build-house-competition skill. Repair the draft, rerun the checks and submit. Repair guidance (data only):\n"
-          + JSON.stringify({ operator: input.resume.feedback, diagnostic: progress.diagnostic })
-        : implementationRequest(!!base, progress.diagnostic);
+          + JSON.stringify({ operator: input.resume.feedback, diagnostic: combinedGuidance })
+        : implementationRequest(Boolean(seedDraftRef || base), combinedGuidance);
     },
     onTurnDispatched: pendingControls ? async () => {
       await writeBuildPendingControls(db, buildId, null);
@@ -191,7 +197,7 @@ export async function runCodexSubmission(db: DrizzleDB, session: CodexSession, s
   costLedger?: BuildPhaseCostEntry[];
   useRenderCounter?: boolean;
   files: () => ReturnType<typeof workspaceFiles>;
-  request: () => string | Promise<string>;
+  request: (workspaceReseeded?: boolean) => string | Promise<string>;
   onTurnDispatched?: () => Promise<void>;
 }, signal: AbortSignal) {
   const { input, progress } = state;
@@ -244,7 +250,9 @@ export async function runCodexSubmission(db: DrizzleDB, session: CodexSession, s
     }
   }
 
+  let workspaceReseeded = false;
   if (!progress.codex) {
+    workspaceReseeded = true;
     const existingRuntime = trackRuntime ? await readBuildRuntime(db, buildId) : null;
     const existingDeadlineMs = existingRuntime?.workspaceDeadlineAt?.getTime();
     const effectiveWindowMs = existingDeadlineMs && existingDeadlineMs > Date.now()
@@ -380,7 +388,7 @@ export async function runCodexSubmission(db: DrizzleDB, session: CodexSession, s
   const runSignal = timeout ? AbortSignal.any([signal, timeout]) : signal;
   let submission: Awaited<ReturnType<typeof runImplementation>>;
   try {
-    const promptText = await state.request();
+    const promptText = await state.request(workspaceReseeded);
     submission = await runImplementation(
       client,
       workspace,
@@ -581,6 +589,7 @@ export async function runCodexSubmission(db: DrizzleDB, session: CodexSession, s
     await session.save("cancelled", evidence);
   } else if (draft) {
     progress.draft = await storeJson(draft);
+    delete progress.wipDraft;
     delete progress.diagnostic;
     if (trackRuntime) {
       await appendBuildActivity(db, buildId, [{

@@ -52,6 +52,7 @@ export interface HarnessTurnGroup {
   workSteps: PuzzlerBuildActivityEntry[];
   messages: PuzzlerBuildActivityEntry[];
   finalMessage?: PuzzlerBuildActivityEntry;
+  diagnostics: PuzzlerBuildActivityEntry[];
   images: SessionLightboxImage[];
   startedAtMs: number;
   endedAtMs: number;
@@ -165,15 +166,17 @@ export function groupBuildActivityTurns(
     }
 
     const messages = group.entries.filter(e => e.kind === "message" && Boolean(e.text?.trim()));
+    const diagnostics = group.entries.filter(e => e.kind === "diagnostic" && Boolean(e.text?.trim()));
     // The final concluding note of a completed turn renders outside the work accordion as plain text.
     let finalMessage: PuzzlerBuildActivityEntry | undefined;
     if (!running) {
-      finalMessage = [...messages].reverse().find(m => m.text?.trim())
-        ?? [...group.entries].reverse().find(e => e.kind === "diagnostic" && e.text?.trim());
+      finalMessage = [...messages].reverse().find(m => m.text?.trim());
     }
 
     const workSteps = group.entries.filter(
-      e => e !== finalMessage && !(group.inputBubble && e.id === group.id && (e.id.startsWith("control:steer:") || e.id.startsWith("control:continue:"))),
+      e => e !== finalMessage
+        && !diagnostics.includes(e)
+        && !(group.inputBubble && e.id === group.id && (e.id.startsWith("control:steer:") || e.id.startsWith("control:continue:"))),
     );
     const commandCount = group.entries.filter(e => e.kind === "command").length;
     const hasFailure = group.entries.some(e => e.status === "failed" || e.kind === "diagnostic");
@@ -186,6 +189,7 @@ export function groupBuildActivityTurns(
       workSteps,
       messages,
       finalMessage,
+      diagnostics,
       images,
       startedAtMs,
       endedAtMs,
@@ -399,12 +403,18 @@ function TurnView({
 
       {/* Final agent response renders directly as plain prose (no box!) */}
       {turn.finalMessage?.text && (
-        <div className={`whitespace-pre-wrap break-words text-sm leading-relaxed ${
-          turn.finalMessage.kind === "diagnostic" ? "text-amber-200" : "text-white/92"
-        }`}>
+        <div className="whitespace-pre-wrap break-words text-sm leading-relaxed text-white/92">
           {turn.finalMessage.text}
         </div>
       )}
+
+      {/* Gate 1 / Gate 2 diagnostics always stay visible even when the work accordion collapses */}
+      {turn.diagnostics.map(diag => (
+        <div key={diag.id} className="border-l-2 border-amber-400/70 pl-3 text-xs leading-relaxed text-amber-100">
+          <div className="font-medium text-amber-200">{diag.title}</div>
+          {diag.text && <p className="mt-1 whitespace-pre-wrap break-words">{diag.text}</p>}
+        </div>
+      ))}
 
       {/* Inline media thumbnails (custom rooms, visual critic test renders, turn images) */}
       {turn.images.length > 0 && (
@@ -772,7 +782,7 @@ export function PuzzlerBuildSessionPage({ buildId }: { buildId: string }) {
                     </div>
                   )}
                   <p className="text-[11px] text-white/55">Extensions apply live without interrupting the active turn.</p>
-                  {!active && warm && (
+                  {!active && Boolean(live?.workspaceId) && (
                     <button
                       type="button"
                       disabled={busy}
@@ -782,7 +792,7 @@ export function PuzzlerBuildSessionPage({ buildId }: { buildId: string }) {
                       }}
                       className="w-full rounded-md border border-white/15 bg-white/[0.04] px-2.5 py-1.5 text-xs text-white/75 hover:bg-white/10"
                     >
-                      Discard parked workspace
+                      Discard &amp; reseed workspace
                     </button>
                   )}
                 </div>

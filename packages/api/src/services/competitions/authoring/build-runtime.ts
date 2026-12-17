@@ -78,6 +78,7 @@ export interface BuildTraceDocument {
 
 export interface BuildPendingControls {
   steeringNote?: string;
+  priorDiagnostic?: string;
   nextModel?: string;
   nextReasoning?: BuildReasoningEffort;
   autoContinue?: boolean;

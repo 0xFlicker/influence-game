@@ -252,10 +252,16 @@ export async function applyBuildControl(db: DrizzleDB, ownerId: string, id: stri
     if (workspaceId) {
       await closeWorkspace(workspaceId);
     }
+    if (progress.codex) {
+      delete progress.codex;
+      const checkpoint = await storeJson(progress);
+      await db.update(builds).set({ checkpoint, updatedAt: new Date(now) }).where(eq(builds.id, id));
+    }
     await upsertBuildRuntime(db, id, {
+      workspaceId: null,
       workspaceStatus: "closed",
       pauseRequestedAt: null,
-      liveStep: "Workspace discarded",
+      liveStep: "Workspace discarded (will reseed from latest saved files on continue)",
     });
     await appendBuildActivity(db, id, [{
       id: `control:discard:${now}`,
@@ -263,9 +269,10 @@ export async function applyBuildControl(db: DrizzleDB, ownerId: string, id: stri
       stage: row.stage,
       kind: "control",
       status: "info",
-      title: "Discarded parked Codex workspace",
+      title: "Discarded Codex workspace · next turn will reseed from saved files",
     }]);
-    return summarizeBuildRow(db, row);
+    const [freshRow] = await db.select().from(builds).where(eq(builds.id, id));
+    return summarizeBuildRow(db, freshRow ?? row);
   }
 
   // action === "continue": Warm-resume (or auto-cold-reseed if container expired) a paused/timed-out build in place!
@@ -334,6 +341,7 @@ export async function applyBuildControl(db: DrizzleDB, ownerId: string, id: stri
     if (isRendering) progress.reasoning.rendering = control.reasoning;
     else progress.reasoning.engine = control.reasoning;
   }
+  const priorDiagnostic = progress.diagnostic;
   delete progress.diagnostic;
 
   const checkpoint = await storeJson(progress);
@@ -365,9 +373,10 @@ export async function applyBuildControl(db: DrizzleDB, ownerId: string, id: stri
     return saved!;
   });
 
-  if (control.steeringNote?.trim() || control.model || control.reasoning) {
+  if (control.steeringNote?.trim() || priorDiagnostic || control.model || control.reasoning) {
     await writeBuildPendingControls(db, id, {
       ...(control.steeringNote?.trim() ? { steeringNote: control.steeringNote.trim() } : {}),
+      ...(priorDiagnostic ? { priorDiagnostic } : {}),
       ...(control.model ? { nextModel: control.model } : {}),
       ...(control.reasoning ? { nextReasoning: control.reasoning } : {}),
       requestedAt: new Date(now).toISOString(),

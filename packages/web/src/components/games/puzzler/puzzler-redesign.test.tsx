@@ -250,6 +250,7 @@ describe("Codex build session harness", () => {
     const entries: PuzzlerBuildActivityEntry[] = [
       { id: "c1", at: "2026-12-16T10:00:10Z", stage: "authoring", phase: "engine", kind: "command", status: "completed", title: "./house test", command: "./house test", exitCode: 0, durationMs: 1200 },
       { id: "m1", at: "2026-12-16T10:01:00Z", stage: "authoring", phase: "engine", kind: "message", status: "completed", title: "Agent note", text: "Implemented the rules engine." },
+      { id: "diag1", at: "2026-12-16T10:01:10Z", stage: "checking", phase: "rendering", kind: "diagnostic", status: "failed", title: "Gate 2 failed · routing back to Codex", text: "Invalid presentation.ts scene schema." },
       { id: "control:steer:1700000000", at: "2026-12-16T10:02:00Z", stage: "authoring", kind: "control", status: "completed", title: "Operator steered session", text: "Show last-round bids on the board." },
       { id: "c2", at: "2026-12-16T10:02:15Z", stage: "authoring", phase: "rendering", kind: "command", status: "completed", title: "./house check", command: "./house check", exitCode: 0, durationMs: 2500 },
       { id: "m2", at: "2026-12-16T10:03:05Z", stage: "authoring", phase: "rendering", kind: "message", status: "completed", title: "Agent note", text: "Added last-round bid column to the ledger." },
@@ -260,6 +261,8 @@ describe("Codex build session harness", () => {
     expect(turns[0]?.inputBubble?.text).toBe("Build a 4-player blind auction game.");
     expect(turns[0]?.commandCount).toBe(1);
     expect(turns[0]?.finalMessage?.text).toBe("Implemented the rules engine.");
+    expect(turns[0]?.diagnostics).toHaveLength(1);
+    expect(turns[0]?.diagnostics[0]?.text).toBe("Invalid presentation.ts scene schema.");
     expect(turns[0]?.running).toBe(false);
 
     expect(turns[1]?.inputBubble?.text).toBe("Show last-round bids on the board.");
