@@ -164,7 +164,8 @@ test("entry saves artwork, resumes review and handles actual lobby and season re
     await waitFor(() => assert.ok(view.getByRole("heading", { name: "Waiting for approval" })));
     assert.ok(view.getByText("Season 1"));
     assert.equal(view.container.textContent.includes("6e8dbd36"), false, "Internal season slug hash must not be rendered to users");
-    assert.equal(view.getByRole("link", { name: "View Season 1" }).getAttribute("href"), "/seasons?season=season-1-6e8dbd36");
+    assert.equal(view.getByRole("link", { name: "← Back to Season 1" }).getAttribute("href"), "/seasons?season=season-1-6e8dbd36");
+    assert.equal(view.queryByRole("link", { name: "View Season 1" }), null, "Review status panel should not present a primary leave-page CTA that interrupts pending auto-entry");
     cleanup();
 
     review = "accepted";

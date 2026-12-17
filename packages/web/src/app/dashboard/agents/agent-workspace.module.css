@@ -2526,18 +2526,25 @@
   display: flex;
   align-items: flex-end;
   justify-content: center;
-  min-height: 360px;
-  max-height: 540px;
+  height: 460px;
   overflow: hidden;
   mask-image: linear-gradient(to bottom, #000 84%, transparent 100%);
 }
 
 .entryShowcaseImg {
-  max-height: 520px;
+  height: 100%;
   width: auto;
   max-width: 100%;
   object-fit: contain;
   filter: drop-shadow(0 18px 34px rgba(0, 0, 0, 0.65));
+}
+
+.entryShowcasePlaceholder {
+  width: min(72%, 260px);
+  height: 100%;
+  border-radius: 130px 130px 12px 12px;
+  border: 1px solid rgba(224, 193, 147, 0.14);
+  background: linear-gradient(180deg, rgba(224, 193, 147, 0.08), rgba(20, 15, 13, 0.16));
 }
 
 @media (max-width: 820px) {
@@ -2547,10 +2554,6 @@
   }
   .entryShowcase {
     order: -1;
-    min-height: 220px;
-    max-height: 300px;
-  }
-  .entryShowcaseImg {
-    max-height: 290px;
+    height: 260px;
   }
 }

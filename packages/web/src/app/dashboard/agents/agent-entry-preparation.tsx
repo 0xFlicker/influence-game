@@ -432,23 +432,27 @@ export function AgentEntryPreparation({
                   {intent.flow === "update"
                     ? "Your artwork was submitted and is being checked before going live."
                     : gameId
-                      ? `After approval, ${agent?.name ?? "your agent"} will join the lobby if a seat is still available.`
-                      : `After approval, ${agent?.name ?? "your agent"} will automatically enter ${seasonLabel ?? "the season"}.`}
+                      ? `Keep this page open and ${agent?.name ?? "your agent"} will join the lobby automatically once approval finishes (if a seat is still open).`
+                      : `Keep this page open and ${agent?.name ?? "your agent"} will enter ${seasonLabel ?? "the season"} automatically as soon as approval finishes.`}
                 </p>
-                <div className={styles.entryPanelActions}>
-                  <Link className={styles.entryAction} href={destination}>
-                    {seasonLabel ? `View ${seasonLabel}` : gameId ? "View lobby" : "Back to agents"}
-                  </Link>
-                  {requested && (
-                    <button
-                      type="button"
-                      className={styles.entrySecondaryButton}
-                      onClick={() => void cancelPendingEntry()}
-                    >
-                      Cancel pending entry
-                    </button>
-                  )}
-                </div>
+                {(intent.flow === "update" || requested) && (
+                  <div className={styles.entryPanelActions}>
+                    {intent.flow === "update" && (
+                      <Link className={styles.entryAction} href={destination}>
+                        Back to agents
+                      </Link>
+                    )}
+                    {requested && (
+                      <button
+                        type="button"
+                        className={styles.entrySecondaryButton}
+                        onClick={() => void cancelPendingEntry()}
+                      >
+                        Cancel pending entry
+                      </button>
+                    )}
+                  </div>
+                )}
               </>
             )}
             {!lobbyUnavailable && held && (
@@ -469,15 +473,21 @@ export function AgentEntryPreparation({
             {ready && intent.flow === "update" && <p className={styles.entryDetail}>Full-body artwork is saved.</p>}
           </div>
         </div>
-        {agentPreviewArt && (
-          <div className={styles.entryShowcase}>
+        <div
+          className={styles.entryShowcase}
+          data-loading={!agent && !loadError ? "true" : undefined}
+          aria-hidden={!agentPreviewArt || undefined}
+        >
+          {agentPreviewArt ? (
             <OwnedCharacterImage
               src={agentPreviewArt}
               alt={agent?.name ?? "Contestant preview"}
               className={styles.entryShowcaseImg}
             />
-          </div>
-        )}
+          ) : !agent && !loadError ? (
+            <div className={styles.entryShowcasePlaceholder} />
+          ) : null}
+        </div>
       </div>
     </section>
   );
