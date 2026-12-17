@@ -474,6 +474,8 @@ describe("ContestantRevealStage", () => {
 
     const stage = view.getByRole("region", { name: "Revealing Mira Vale" });
     await waitFor(() => expect(stage.getAttribute("data-reveal-phase")).toBe("revealed"));
+    expect(view.container.querySelector('video[data-stage-video="stage1"]')?.getAttribute("data-stage-visible")).toBe("false");
+    expect(view.container.querySelector('video[data-stage-video="stage2"]')?.getAttribute("data-stage-visible")).toBe("false");
     expect(view.container.querySelector('[data-curtain-composite="visible"]')).toBeTruthy();
     expect(view.getByRole("button", { name: "Accept & enter Season 1 →" })).toBeTruthy();
   });

@@ -307,6 +307,7 @@ export function ContestantRevealStage({
       video.playbackRate = candidateImageUrlRef.current ? 1 : 0.85;
     }
     void safePlayVideo(video, () => {
+      setStage1Failed(true);
       setPhase(candidateImageUrlRef.current ? "curtain_open" : "backstage_hold");
     });
 
