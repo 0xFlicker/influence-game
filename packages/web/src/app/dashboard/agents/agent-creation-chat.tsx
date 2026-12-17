@@ -581,17 +581,7 @@ export function AgentCreationChat({
       }
 
       if (action === "bring_to_life" || action === "revise_image") {
-        setMessages((current) => [
-          ...(current.length ? current : [openingMessage]),
-          submittedMessage,
-          { role: "assistant", text: turn.reply },
-        ]);
         const activeTraitIds = [...creationTraitIds];
-        onCreationTraitIdsChange?.([]);
-        setSections([]);
-        succeeded = true;
-        setStage("portrait");
-
         if (action === "bring_to_life" && !editing && !hasImage && onPrepareVisualReveal) {
           await onPrepareVisualReveal({
             creationTraitIds: activeTraitIds,
@@ -601,12 +591,22 @@ export function AgentCreationChat({
               : {}),
           });
         } else {
-          await onAppearance(
+          const accepted = await onAppearance(
             requestMessage,
             action === "revise_image" ? "edit" : "create",
             turn.visualDesign?.trim() || undefined,
           );
+          if (!accepted) return;
         }
+        setMessages((current) => [
+          ...(current.length ? current : [openingMessage]),
+          submittedMessage,
+          { role: "assistant", text: turn.reply },
+        ]);
+        onCreationTraitIdsChange?.([]);
+        setSections([]);
+        setStage("portrait");
+        succeeded = true;
         return;
       }
 

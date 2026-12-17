@@ -528,6 +528,42 @@ test("identity sparkle queues the existing field without applying or sending the
   expect(fetchCalls).toBe(0);
 });
 
+test("failed visual handoff restores composer input and preserves selected ingredients for retry", async () => {
+  nextAction = "revise_image";
+  nextReply = "Adding glasses to Mira.";
+  nextVisualDesign = "Blue coat with thin glasses.";
+  function Harness() {
+    const [ids, setIds] = useState<AgentCreationTraitId[]>(["cat"]);
+    return (
+      <AgentCreationChat
+        editing
+        hasImage
+        creationTraitIds={ids}
+        onCreationTraitIdsChange={setIds}
+        profile={profile}
+        onCreationTurn={async () => ({
+          action: "revise_image",
+          reply: "Adding glasses to Mira.",
+          hasCharacter: true,
+          visualDesign: "Blue coat with thin glasses.",
+        })}
+        onAppearance={async () => false}
+        busy={false}
+        blocked={false}
+        headRequired={false}
+        onHeadshot={() => {}}
+      />
+    );
+  }
+  const view = render(<Harness />);
+  const textarea = view.getByLabelText("Message the character assistant") as HTMLTextAreaElement;
+  fireEvent.input(textarea, { target: { value: "Give her thin glasses" } });
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  await waitFor(() => expect(textarea.value).toBe("Give her thin glasses"));
+  expect(view.getByRole("button", { name: "Remove Cat ingredient" })).toBeTruthy();
+  expect(view.queryByText("Adding glasses to Mira.")).toBeNull();
+});
+
 test("exhausted anonymous users preserve typed non-visual requests for signup while empty ↑ still launches Bring to life", async () => {
   let requireAccountCalls = 0;
   const view = render(

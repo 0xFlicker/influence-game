@@ -331,6 +331,50 @@ test("draft rebase preserves independent remote edits and treats artwork as one 
   expect(result.conflicts).toEqual(["images"]);
 });
 
+test("backstory-only Advanced draft is preserved as context in Guided creation turns and pending image requests block precomputed visual edits", async () => {
+  domWindow.sessionStorage.removeItem(draftKey);
+  const requests: Record<string, unknown>[] = [];
+  let visualRefPosts = 0;
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith("/generations")) return Response.json([]);
+    if (path.endsWith("/creation-turn")) {
+      requests.push(JSON.parse(String(init?.body)));
+      return Response.json({
+        action: "revise_image",
+        reply: "Updating their look.",
+        updatedFields: ["visualDesign"],
+        profile: { ...agent(), visualDesign: "Crimson velvet cloak." },
+      });
+    }
+    if (path.endsWith("/visual-reference")) {
+      visualRefPosts += 1;
+      return Response.json({ id: "33333333-3333-4333-8333-333333333333", status: "queued", stage: "waiting", error: null, result: null });
+    }
+    return Response.json({ status: "queued", stage: "waiting", error: null, result: null });
+  }, { preconnect: originalFetch.preconnect }) as typeof fetch;
+
+  // Seed an unfinished visual-reference request in sessionStorage for this draft
+  domWindow.sessionStorage.setItem(`${draftKey}:visual-reference`, "existing-pending-req");
+  const view = await renderForm(false, async () => {}, false, {
+    name: "",
+    personality: "",
+    backstory: "Born in a lighthouse on the northern shoals.",
+    fullBodyReferenceUrl: "/body.webp",
+  });
+  fireEvent.click(view.getByRole("button", { name: "Guided" }));
+  const composer = view.getByLabelText("Message the character assistant") as HTMLTextAreaElement;
+  fireEvent.input(composer, { target: { value: "Give them a crimson velvet cloak" } });
+  fireEvent.click(view.getByRole("button", { name: "Send" }));
+  await waitFor(() => expect(requests).toHaveLength(1));
+  expect((requests[0] as { draft?: { backstory?: string } }).draft?.backstory).toBe(
+    "Born in a lighthouse on the northern shoals.",
+  );
+  // Pending artwork request blocks precomputed visual edit & preserves composer text for retry
+  await waitFor(() => expect(composer.value).toBe("Give them a crimson velvet cloak"));
+  expect(visualRefPosts).toBe(0);
+});
+
 test("Revise sends an appearance edit and completes missing Werewolf notes", async () => {
   domWindow.sessionStorage.removeItem(draftKey);
   const generated = { ...agent(), gender:"non-binary", performanceInstructions:"Measured gestures.", visualDesign:"A green coat.", werewolfStrategyStyle:"Compare claims before voting.", introQuips:["One", "Two", "Three"] };

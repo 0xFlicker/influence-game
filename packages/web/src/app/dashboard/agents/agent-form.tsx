@@ -1398,14 +1398,16 @@ export function AgentForm({
     );
     setProfileGenerating(true);
     try {
-      const hasExistingSoul = Boolean(
-        context?.draft?.personality?.trim() || context?.draft?.name?.trim(),
+      const hasExistingDraft = Boolean(
+        context?.draft?.personality?.trim() ||
+          context?.draft?.backstory?.trim() ||
+          context?.draft?.name?.trim(),
       );
       const turn = await generateAnonymousCharacter(message, creationTraitIds, {
         turnstileToken,
         stage: "soul",
         ...(context?.history?.length ? { history: context.history } : {}),
-        ...(hasExistingSoul && context?.draft ? { draft: context.draft } : {}),
+        ...(hasExistingDraft && context?.draft ? { draft: context.draft } : {}),
         ...(context?.sections?.length ? { sections: context.sections } : {}),
         ...(context?.continuationToken
           ? { continuationToken: context.continuationToken }
@@ -1452,6 +1454,17 @@ export function AgentForm({
     }
   }
 
+  function hasPendingReferenceRequest() {
+    const savedReference = draftStorageKey
+      ? readEditorStorage(`${draftStorageKey}:visual-reference`)
+      : null;
+    return Boolean(
+      referenceRequest.current ||
+        referenceBusy ||
+        (savedReference?.ok && savedReference.value),
+    );
+  }
+
   async function handleSignedInCreationTurn(input: {
     message: string;
     creationTraitIds: AgentCreationTraitId[];
@@ -1467,13 +1480,16 @@ export function AgentForm({
     );
     setProfileGenerating(true);
     try {
+      const hasExistingDraft = Boolean(
+        input.draft.personality.trim() ||
+          input.draft.backstory.trim() ||
+          input.draft.name.trim(),
+      );
       const turn = await runAgentCreationTurn({
         message: input.message,
         creationTraitIds: input.creationTraitIds,
         ...(input.history.length ? { history: input.history } : {}),
-        ...(input.draft.personality.trim() || input.draft.name.trim()
-          ? { draft: input.draft }
-          : {}),
+        ...(hasExistingDraft ? { draft: input.draft } : {}),
         ...(input.sections.length ? { sections: input.sections } : {}),
         hasImage: input.hasImage,
         editing: input.editing,
@@ -1481,7 +1497,14 @@ export function AgentForm({
           ? { continuationToken: input.continuationToken }
           : {}),
       });
-      if (turn.profile) applyGeneratedCharacter(turn.profile);
+      const isVisualAction =
+        turn.action === "bring_to_life" || turn.action === "revise_image";
+      if (
+        turn.profile &&
+        !(isVisualAction && (imageGenerationBlocked || hasPendingReferenceRequest()))
+      ) {
+        applyGeneratedCharacter(turn.profile);
+      }
       return {
         action: turn.action,
         reply: turn.reply,
@@ -1557,11 +1580,15 @@ export function AgentForm({
         return;
       }
 
-      setCreationTraitIds([]);
       if (imageGenerationBlocked) {
         generations.refresh();
         return;
       }
+      if (hasPendingReferenceRequest()) {
+        setAiError("image_pending");
+        throw new Error("An image request is already in progress for this draft.");
+      }
+      setCreationTraitIds([]);
       if (!isEditing) {
         setRevealStageOpen(true);
       }
@@ -3562,12 +3589,16 @@ export function AgentForm({
                 onCreationTurn={handleSignedInCreationTurn}
                 onAppearance={async (message, operation, precomputedVisualDesign) => {
                   if (precomputedVisualDesign?.trim()) {
-                    const finalDesign = precomputedVisualDesign.trim();
-                    setVisualDesign(finalDesign);
                     if (imageGenerationBlocked) {
                       generations.refresh();
-                      return true;
+                      return false;
                     }
+                    if (hasPendingReferenceRequest()) {
+                      setAiError("image_pending");
+                      return false;
+                    }
+                    const finalDesign = precomputedVisualDesign.trim();
+                    setVisualDesign(finalDesign);
                     await generateReference(
                       {
                         name: name.trim() || "Contestant",
