@@ -29,6 +29,104 @@ export function removeEditorStorage(key: string): boolean {
 }
 
 export const AGENT_EDITOR_DRAFT_VERSION = 4;
+const PENDING_POST_AUTH_TTL_MS = 30 * 60_000;
+
+export type PendingPostAuthAction =
+  | {
+      id: string;
+      kind: "visual_reveal";
+      savedAt: number;
+      visualDesign: string | null;
+      creationTraitIds: string[];
+      visualNote: string;
+    }
+  | {
+      id: string;
+      kind: "chat_send";
+      savedAt: number;
+      text: string;
+      creationTraitIds: string[];
+      sections: string[];
+    };
+
+export function pendingPostAuthActionKey(scope: string): string {
+  return `influence:agent-editor:${AGENT_EDITOR_DRAFT_VERSION}:pending-auth:${scope}`;
+}
+
+export function writePendingPostAuthAction(
+  scope: string,
+  action: PendingPostAuthAction,
+): boolean {
+  return writeEditorStorage(
+    pendingPostAuthActionKey(scope),
+    JSON.stringify(action),
+  );
+}
+
+export function readPendingPostAuthAction(
+  scope: string,
+  now = Date.now(),
+): PendingPostAuthAction | null {
+  const key = pendingPostAuthActionKey(scope);
+  const read = readEditorStorage(key);
+  if (!read.ok || !read.value) return null;
+  try {
+    const parsed = JSON.parse(read.value) as Record<string, unknown>;
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      typeof parsed.id !== "string" ||
+      !parsed.id ||
+      typeof parsed.savedAt !== "number" ||
+      !Number.isFinite(parsed.savedAt) ||
+      now - parsed.savedAt > PENDING_POST_AUTH_TTL_MS
+    ) {
+      removeEditorStorage(key);
+      return null;
+    }
+    if (
+      parsed.kind === "visual_reveal" &&
+      (parsed.visualDesign === null || typeof parsed.visualDesign === "string") &&
+      Array.isArray(parsed.creationTraitIds) &&
+      parsed.creationTraitIds.every((id) => typeof id === "string") &&
+      typeof parsed.visualNote === "string"
+    ) {
+      return {
+        id: parsed.id,
+        kind: "visual_reveal",
+        savedAt: parsed.savedAt,
+        visualDesign: parsed.visualDesign,
+        creationTraitIds: parsed.creationTraitIds,
+        visualNote: parsed.visualNote,
+      };
+    }
+    if (
+      parsed.kind === "chat_send" &&
+      typeof parsed.text === "string" &&
+      Array.isArray(parsed.creationTraitIds) &&
+      parsed.creationTraitIds.every((id) => typeof id === "string") &&
+      Array.isArray(parsed.sections) &&
+      parsed.sections.every((section) => typeof section === "string")
+    ) {
+      return {
+        id: parsed.id,
+        kind: "chat_send",
+        savedAt: parsed.savedAt,
+        text: parsed.text,
+        creationTraitIds: parsed.creationTraitIds,
+        sections: parsed.sections,
+      };
+    }
+  } catch {
+    // Corrupt pending continuation entry: discard and continue normally.
+  }
+  removeEditorStorage(key);
+  return null;
+}
+
+export function clearPendingPostAuthAction(scope: string): boolean {
+  return removeEditorStorage(pendingPostAuthActionKey(scope));
+}
 
 export function isAgentEditorDraft(value: unknown): boolean {
   if (typeof value !== "object" || value === null) return false;
