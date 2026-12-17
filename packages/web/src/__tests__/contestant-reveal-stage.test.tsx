@@ -146,8 +146,11 @@ describe("ContestantRevealStage", () => {
     );
   });
 
-  afterEach(() => {
-    cleanup();
+  afterEach(async () => {
+    await act(async () => {
+      cleanup();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
     globalThis.fetch = originalFetch;
     globalThis.Audio = originalAudio;
     URL.createObjectURL = originalCreateObjectURL;

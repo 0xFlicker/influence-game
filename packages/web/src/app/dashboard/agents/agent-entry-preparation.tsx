@@ -11,11 +11,13 @@ import {
   joinFreeQueue,
   joinGame,
   listAgents,
+  listSeasons,
   updateAgent,
   type AgentProfileWriteParams,
   type SavedAgent,
 } from "@/lib/api";
 import { OwnedCharacterImage } from "@/components/owned-character-image";
+import { getPersonaLabel } from "@/lib/personas";
 import { getGameEntry } from "@/lib/game-entry";
 import { gameDisplayName, gameHref } from "@/lib/game-identity";
 import { getWerewolfLobby, joinWerewolfLobby } from "@/lib/werewolf-api";
@@ -133,6 +135,22 @@ function entryMessage(cause: unknown): string {
   return "We couldn’t confirm entry. Check the result again using the same agent and destination.";
 }
 
+function formatSeasonDisplayName(
+  resolvedName: string | null | undefined,
+  rawSlug: string | null | undefined,
+): string {
+  if (resolvedName?.trim()) return resolvedName.trim();
+  if (!rawSlug?.trim()) return "Season";
+  const numbered = rawSlug.trim().match(/^season-(\d+)(?:-[a-f0-9]{6,})?$/i);
+  if (numbered) return `Season ${numbered[1]}`;
+  const withoutHash = rawSlug.trim().replace(/-[a-f0-9]{6,}$/i, "");
+  const words = withoutHash
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map((word) => word[0]!.toUpperCase() + word.slice(1));
+  return words.length ? words.join(" ") : "Season";
+}
+
 export function AgentEntryPreparation({
   agentId,
   intent,
@@ -143,6 +161,7 @@ export function AgentEntryPreparation({
   const router = useRouter();
   const [agent, setAgent] = useState<SavedAgent | null>(null);
   const [lobby, setLobby] = useState<EntryLobby | null>(null);
+  const [seasonName, setSeasonName] = useState<string | null>(null);
   const [missingLobby, setMissingLobby] = useState(false);
   const [loadError, setLoadError] = useAgentIssue("load");
   const [entryError, setEntryError] = useState<string | null>(null);
@@ -196,6 +215,27 @@ export function AgentEntryPreparation({
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    if (intent.flow !== "daily_free") return;
+    let active = true;
+    void listSeasons()
+      .then((seasons) => {
+        if (!active || !Array.isArray(seasons)) return;
+        const match = seasons.find(
+          (item) =>
+            (seasonId && item.id === seasonId) ||
+            (season && item.slug === season),
+        );
+        if (match?.name) setSeasonName(match.name);
+      })
+      .catch(() => {
+        // Fallback formatter strips internal slug hashes cleanly.
+      });
+    return () => {
+      active = false;
+    };
+  }, [intent.flow, season, seasonId]);
 
   useEffect(() => {
     if (!reviewing || cancelled) return;
@@ -309,9 +349,25 @@ export function AgentEntryPreparation({
   const lobbyUnavailable = lobby && !lobby.alreadySeated && (lobby.closed || lobby.full);
   const watching = lobby?.status === "in_progress" || lobby?.status === "completed";
   const activityStage = gameId ? "join_game" : "join_queue";
-  const target = lobby ? `${lobby.gameKind === "werewolf" ? "Werewolf" : "Influence"} · ${lobby.name}`
-    : season ? `Daily Free · ${season.replaceAll("-", " ")}`
-      : intent.flow === "update" ? "Agent artwork" : "Daily Free";
+  const seasonLabel =
+    intent.flow === "daily_free"
+      ? formatSeasonDisplayName(seasonName, season)
+      : null;
+  const target = lobby
+    ? `${lobby.gameKind === "werewolf" ? "Werewolf" : "Influence"} · ${lobby.name}`
+    : seasonLabel
+      ? seasonLabel
+      : intent.flow === "update"
+        ? "Agent artwork"
+        : "Seasons";
+  const agentPreviewArt =
+    agent?.transparentBodyUrl ??
+    agent?.fullBodyReferenceUrl ??
+    agent?.avatarUrl ??
+    null;
+  const archetypeLabel = agent?.personaKey
+    ? getPersonaLabel(agent.personaKey)
+    : null;
   const showArtwork = agent && !hasArtwork && !reviewing && !held && !archived && validTarget && (!gameId || lobby) && !lobbyUnavailable && !cancelled;
 
   if (showArtwork) {
@@ -329,53 +385,99 @@ export function AgentEntryPreparation({
   return (
     <section className={`${styles.workspace} ${styles.entryResult}`} aria-labelledby="prepare-agent-title">
       <nav className={styles.entryBack} aria-label="Entry navigation">
-        <Link href={destination}>← {missingLobby ? "Back to games" : gameId ? "Back to lobby" : intent.flow === "daily_free" ? "Back to season" : "Back to agents"}</Link>
+        <Link href={destination}>
+          ← {missingLobby ? "Back to games" : gameId ? "Back to lobby" : seasonLabel ? `Back to ${seasonLabel}` : "Back to agents"}
+        </Link>
       </nav>
-      <div className={styles.entryCopy}>
-        <p className={styles.entryTarget}>{target}</p>
-        <h1 id="prepare-agent-title">
-          {cancelled ? "Pending entry canceled"
-            : activity ? gameId ? `Joining with ${agent?.name ?? "your agent"}` : "Entering Daily Free"
-              : missingLobby ? "This game is no longer available"
-              : lobbyUnavailable ? lobby.closed ? "This game is no longer accepting players" : "The lobby is full"
-                : reviewing ? "Waiting for approval"
-                  : held ? "Your agent needs attention"
-                    : archived ? "Agent unavailable"
-                      : agent ? agent.name : "Getting your agent ready"}
-        </h1>
-        {!agent && !loadError && <p role="status"><AgentOperationActivity stage="entry_check" startedAt={null} /></p>}
-        {activity && <p role="status"><AgentOperationActivity stage={activityStage} startedAt={activity} /></p>}
-        {loadError && <AgentIssueNotice issue={loadError} onAction={() => void load()} />}
-        {entryError && !missingLobby && !lobbyUnavailable && <p role="alert">{entryError}</p>}
-        {missingLobby && <>
-          <p>{agent?.name} is saved and can join another game.</p>
-          <Link className={styles.entryAction} href="/games">Browse games</Link>
-        </>}
-        {lobbyUnavailable && (
-          <>
-            <p role="status">{agent?.name ?? "Your agent"} is saved. {lobby.closed ? "You can open the game to see its current status." : "All seats are taken."}</p>
-            <Link className={styles.entryAction} href={destination}>{watching ? "Watch game" : "View lobby"}</Link>
-          </>
+      <div className={styles.entryMasthead}>
+        <div className={styles.entryCopy}>
+          <p className={styles.entryTarget}>{target}</p>
+          <h1 id="prepare-agent-title" className={styles.entryHeading}>
+            {cancelled ? "Pending entry canceled"
+              : activity ? gameId ? `Joining with ${agent?.name ?? "your agent"}` : `Entering ${seasonLabel ?? "Season"}`
+                : missingLobby ? "This game is no longer available"
+                : lobbyUnavailable ? lobby.closed ? "This game is no longer accepting players" : "The lobby is full"
+                  : reviewing ? "Waiting for approval"
+                    : held ? "Your agent needs attention"
+                      : archived ? "Agent unavailable"
+                        : agent ? agent.name : "Getting your agent ready"}
+          </h1>
+          {agent && (reviewing || held || cancelled || activity || lobbyUnavailable || missingLobby) && (
+            <div className={styles.entryAgentMeta}>
+              <span className={styles.entryAgentName}>{agent.name}</span>
+              {archetypeLabel && (
+                <span className={styles.entryAgentArchetype}>{archetypeLabel}</span>
+              )}
+            </div>
+          )}
+          <div className={styles.entryStatusPanel}>
+            {!agent && !loadError && <p role="status"><AgentOperationActivity stage="entry_check" startedAt={null} /></p>}
+            {activity && <p role="status"><AgentOperationActivity stage={activityStage} startedAt={activity} /></p>}
+            {loadError && <AgentIssueNotice issue={loadError} onAction={() => void load()} />}
+            {entryError && !missingLobby && !lobbyUnavailable && <p role="alert" className={styles.entryAlert}>{entryError}</p>}
+            {missingLobby && <>
+              <p className={styles.entryDetail}>{agent?.name} is saved and can join another game.</p>
+              <Link className={styles.entryAction} href="/games">Browse games</Link>
+            </>}
+            {lobbyUnavailable && (
+              <>
+                <p role="status" className={styles.entryDetail}>{agent?.name ?? "Your agent"} is saved. {lobby.closed ? "You can open the game to see its current status." : "All seats are taken."}</p>
+                <Link className={styles.entryAction} href={destination}>{watching ? "Watch game" : "View lobby"}</Link>
+              </>
+            )}
+            {!missingLobby && !lobbyUnavailable && reviewing && !cancelled && (
+              <>
+                <p role="status" className={styles.entryActivityRow}><AgentOperationActivity stage="entry_review" startedAt={null} /></p>
+                <p className={styles.entryDetail}>
+                  {intent.flow === "update"
+                    ? "Your artwork was submitted and is being checked before going live."
+                    : gameId
+                      ? `After approval, ${agent?.name ?? "your agent"} will join the lobby if a seat is still available.`
+                      : `After approval, ${agent?.name ?? "your agent"} will automatically enter ${seasonLabel ?? "the season"}.`}
+                </p>
+                <div className={styles.entryPanelActions}>
+                  <Link className={styles.entryAction} href={destination}>
+                    {seasonLabel ? `View ${seasonLabel}` : gameId ? "View lobby" : "Back to agents"}
+                  </Link>
+                  {requested && (
+                    <button
+                      type="button"
+                      className={styles.entrySecondaryButton}
+                      onClick={() => void cancelPendingEntry()}
+                    >
+                      Cancel pending entry
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
+            {!lobbyUnavailable && held && (
+              <>
+                <p className={styles.entryDetail}>{agent?.ownerContent?.reviewMessage ?? "Review the submission and make the requested changes to continue."}</p>
+                <Link className={styles.entryAction} href={agentEditForEntryHref(agentId, intent)}>Revise agent</Link>
+              </>
+            )}
+            {!validTarget && <p role="alert" className={styles.entryAlert}>Choose a season before entering. <Link href="/seasons">Choose season</Link></p>}
+            {cancelled && <p className={styles.entryDetail}>Your agent is still saved and ready whenever you want to enter.</p>}
+            {ready && !activity && !lobbyUnavailable && intent.flow !== "update" && (!requested || entryError) && (
+              <div className={styles.entryPanelActions}>
+                <button type="button" className={styles.primary} onClick={() => void enter()}>
+                  {entryError ? "Check entry again" : gameId ? `Join with ${agent?.name}` : `Enter with ${agent?.name}`}
+                </button>
+              </div>
+            )}
+            {ready && intent.flow === "update" && <p className={styles.entryDetail}>Full-body artwork is saved.</p>}
+          </div>
+        </div>
+        {agentPreviewArt && (
+          <div className={styles.entryShowcase}>
+            <OwnedCharacterImage
+              src={agentPreviewArt}
+              alt={agent?.name ?? "Contestant preview"}
+              className={styles.entryShowcaseImg}
+            />
+          </div>
         )}
-        {!missingLobby && !lobbyUnavailable && reviewing && !cancelled && (
-          <>
-            <p role="status"><AgentOperationActivity stage="entry_review" startedAt={null} /></p>
-            <p>{intent.flow === "update" ? "Your artwork was submitted." : gameId
-              ? "After approval, this page will try to join the lobby if a seat is still available."
-              : "After approval, this page will try to enter Daily Free."}</p>
-            {requested && <button type="button" onClick={() => void cancelPendingEntry()}>Cancel pending entry</button>}
-          </>
-        )}
-        {!lobbyUnavailable && held && <p>{agent?.ownerContent?.reviewMessage ?? "Review the submission and make the requested changes to continue."}</p>}
-        {!lobbyUnavailable && held && <Link className={styles.entryAction} href={agentEditForEntryHref(agentId, intent)}>Revise agent</Link>}
-        {!validTarget && <p role="alert">Choose a season before entering. <Link href="/seasons">Choose season</Link></p>}
-        {cancelled && <p>Your agent is still saved.</p>}
-        {ready && !activity && !lobbyUnavailable && intent.flow !== "update" && (!requested || entryError) && (
-          <button type="button" className={styles.primary} onClick={() => void enter()}>
-            {entryError ? "Check entry again" : gameId ? `Join with ${agent?.name}` : `Enter with ${agent?.name}`}
-          </button>
-        )}
-        {ready && intent.flow === "update" && <p>Full-body artwork is saved.</p>}
       </div>
     </section>
   );

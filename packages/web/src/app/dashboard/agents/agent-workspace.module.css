@@ -2379,3 +2379,178 @@
 .workspace .inlineRecovery > button {
   min-height: 44px;
 }
+
+.workspace.entryResult {
+  width: min(100%, 1240px);
+  min-height: min(600px, calc(100dvh - 110px));
+  margin: clamp(16px, 3vw, 36px) auto;
+  padding: clamp(24px, 4vw, 48px);
+  background:
+    linear-gradient(96deg, rgba(8, 8, 7, 0.94) 16%, rgba(23, 16, 10, 0.68) 58%, rgba(8, 8, 7, 0.86)),
+    url("/agent-creation-hall.webp") center 46% / cover;
+  border-top: 1px solid #8c7045;
+  border-bottom: 1px solid #8c7045;
+  border-left: 1px solid rgba(140, 112, 69, 0.28);
+  border-right: 1px solid rgba(140, 112, 69, 0.28);
+  border-radius: 6px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+}
+
+.entryMasthead {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(240px, 0.9fr);
+  align-items: center;
+  gap: clamp(24px, 4vw, 56px);
+}
+
+.entryHeading {
+  font-family: Georgia, serif;
+  font-size: clamp(32px, 4.4vw, 56px);
+  font-weight: 500;
+  line-height: 1.06;
+  color: #f7efe2;
+  margin: 0;
+}
+
+.entryAgentMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px 14px;
+  margin-top: 8px;
+}
+
+.entryAgentName {
+  font-family: Georgia, serif;
+  font-size: clamp(22px, 2.4vw, 30px);
+  color: #ebd6b2;
+}
+
+.entryAgentArchetype {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: #c6b59b;
+}
+
+.entryStatusPanel {
+  width: 100%;
+  margin-top: 18px;
+  padding: 20px 22px;
+  border-radius: 6px;
+  border: 1px solid rgba(191, 161, 109, 0.34);
+  background: rgba(14, 12, 10, 0.82);
+  backdrop-filter: blur(12px);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.entryStatusPanel .entryActivityRow {
+  margin: 0;
+  max-width: none;
+  color: #ebd6b2;
+  font-size: 15px;
+  font-weight: 500;
+}
+
+.entryStatusPanel .entryDetail {
+  margin: 0;
+  max-width: 52ch;
+  color: #ddd1bd;
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+.entryStatusPanel .entryAlert {
+  margin: 0;
+  max-width: none;
+  padding: 10px 14px;
+  border-radius: 6px;
+  border: 1px solid rgba(248, 113, 113, 0.36);
+  background: rgba(54, 18, 22, 0.8);
+  color: #fee2e2;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.entryPanelActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-top: 4px;
+}
+
+.entryStatusPanel .entryAction {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 0 20px;
+  border-radius: 3px;
+  border: 1px solid #d6b579;
+  background: #e2c595;
+  color: #16120b;
+  font-size: 14px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.entryStatusPanel .entryAction:hover {
+  background: #f2d9af;
+}
+
+.entrySecondaryButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 0 18px;
+  border-radius: 3px;
+  border: 1px solid #8d7650;
+  background: rgba(21, 18, 15, 0.88);
+  color: #f2e5cf;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.entrySecondaryButton:hover {
+  border-color: #d8ba84;
+  background: rgba(30, 25, 19, 0.96);
+}
+
+.entryShowcase {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  min-height: 360px;
+  max-height: 540px;
+  overflow: hidden;
+  mask-image: linear-gradient(to bottom, #000 84%, transparent 100%);
+}
+
+.entryShowcaseImg {
+  max-height: 520px;
+  width: auto;
+  max-width: 100%;
+  object-fit: contain;
+  filter: drop-shadow(0 18px 34px rgba(0, 0, 0, 0.65));
+}
+
+@media (max-width: 820px) {
+  .entryMasthead {
+    grid-template-columns: 1fr;
+    gap: 20px;
+  }
+  .entryShowcase {
+    order: -1;
+    min-height: 220px;
+    max-height: 300px;
+  }
+  .entryShowcaseImg {
+    max-height: 290px;
+  }
+}
