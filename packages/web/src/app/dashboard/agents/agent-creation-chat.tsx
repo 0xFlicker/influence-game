@@ -2,8 +2,8 @@
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
-  decodeCreationTurn,
-  type CharacterEditCommand,
+  isAgentCreationAction,
+  type AgentCreationAction,
   type CreationStage,
 } from "@influence/engine/agent-creation-assistant";
 import {
@@ -36,15 +36,14 @@ const labels = {
 };
 export type CharacterSection = keyof typeof labels;
 export type CharacterChatProfile = Record<CharacterSection, string>;
-const replies = {
+
+const openingReplies = {
   character:
     "Your character can play Influence and Werewolf, with separate strategy notes for each game. Would your character win people over, seek control, or surprise everyone? Tell me what sounds fun to play.",
   review:
-    "Does that feel right to you? You can say yes, tell me what to change, or edit a section above.",
-  appearance:
-    "What do they look like? Describe their face, body, clothing, colors, or any distinctive details.",
-  portrait:
-    "Your character is ready to review. You can also tell me what to change about their appearance.",
+    "Tell me anything you want to tweak, describe their look, or press ↑ to bring them to life.",
+  editing:
+    "What would you like to change? Choose a section above, or tell me what you have in mind.",
 };
 
 export interface CharacterConversationMessage {
@@ -59,6 +58,15 @@ export interface CharacterConversation {
   input: string;
   sections: CharacterSection[];
   ended: boolean;
+  continuationToken?: string;
+}
+
+export interface CreationTurnOutcome {
+  action?: AgentCreationAction;
+  reply: string;
+  hasCharacter: boolean;
+  visualDesign?: string;
+  continuationToken?: string;
 }
 
 function formatMessageForHistory(message: CharacterConversationMessage): string {
@@ -79,7 +87,7 @@ function CreationMessageBubble({
   const tags = message.tags?.filter(Boolean) ?? [];
   return (
     <div
-      className={`agent-creation-bubble w-fit max-w-[90%] rounded-2xl border px-3 py-2 text-sm leading-6 sm:max-w-xl ${isUser ? "ml-auto rounded-br-sm border-violet-300/25 bg-violet-400/20 text-violet-50" : "rounded-bl-sm border-amber-100/15 bg-[#15111f]/75 text-white/90"}`}
+      className={`agent-creation-bubble w-fit max-w-[90%] rounded-2xl border px-3.5 py-2 text-sm leading-6 sm:max-w-xl ${isUser ? "ml-auto rounded-br-sm border-amber-200/25 bg-[#514026]/65 text-amber-50" : "rounded-bl-sm border-amber-100/15 bg-[#17120d]/85 text-white/90"}`}
     >
       {text && <p className="m-0 whitespace-pre-wrap">{text}</p>}
       {tags.length > 0 && (
@@ -113,7 +121,7 @@ export function AgentCreationChat({
   onGenderChange,
   onIdentityChange,
   profile,
-  onGenerate,
+  onCreationTurn,
   onAppearance,
   busy,
   updatingFields = [],
@@ -151,12 +159,28 @@ export function AgentCreationChat({
   onAnonymousMessage?: (
     message: string,
     turnstileToken?: string,
-    context?: { history: string[]; draft: CharacterChatProfile },
-  ) => Promise<{ reply: string; hasCharacter: boolean }>;
+    context?: {
+      history: string[];
+      draft: CharacterChatProfile;
+      sections?: CharacterSection[];
+      continuationToken?: string;
+    },
+  ) => Promise<CreationTurnOutcome>;
+  onCreationTurn?: (input: {
+    message: string;
+    creationTraitIds: AgentCreationTraitId[];
+    history: string[];
+    draft: CharacterChatProfile;
+    sections: CharacterSection[];
+    hasImage: boolean;
+    editing: boolean;
+    continuationToken?: string;
+  }) => Promise<CreationTurnOutcome>;
   onRequireAccount?: () => void;
   onPrepareVisualReveal?: (input: {
     creationTraitIds: AgentCreationTraitId[];
     visualNote: string;
+    precomputedVisualDesign?: string;
   }) => Promise<void> | void;
   visualPrepassBusy?: boolean;
   artworkStarted?: boolean;
@@ -169,14 +193,10 @@ export function AgentCreationChat({
   creationTraitIds?: AgentCreationTraitId[];
   onCreationTraitIdsChange?: (ids: AgentCreationTraitId[]) => void;
   profile: CharacterChatProfile;
-  onGenerate: (
-    message: string,
-    sections: CharacterSection[],
-    generateImages: boolean,
-  ) => Promise<boolean>;
   onAppearance: (
     description: string,
     operation: "create" | "edit",
+    precomputedVisualDesign?: string,
   ) => Promise<boolean>;
   busy: boolean;
   updatingFields?: CharacterSection[];
@@ -193,7 +213,6 @@ export function AgentCreationChat({
       setStage("portrait");
     }
   }, [artworkStarted, stageOverride]);
-  const stage = stageOverride ?? (profile.personality ? "review" : "character");
   const [messages, setMessages] = useState<CharacterConversationMessage[]>(
     conversation?.messages ?? [],
   );
@@ -201,12 +220,17 @@ export function AgentCreationChat({
   const [sections, setSections] = useState<CharacterSection[]>(
     conversation?.sections ?? [],
   );
+  const [continuationToken, setContinuationToken] = useState<string | undefined>(
+    conversation?.continuationToken,
+  );
+  const [ingredientsOpen, setIngredientsOpen] = useState(false);
   const [selectionVersion, setSelectionVersion] = useState(0);
   const [pending, setPending] = useState(false);
   const [submitted, setSubmitted] = useState<CharacterConversationMessage | null>(
     null,
   );
   const [ended, setEnded] = useState(conversation?.ended ?? false);
+
   useEffect(() => {
     onConversationChange?.({
       stage: stageOverride,
@@ -214,8 +238,18 @@ export function AgentCreationChat({
       input,
       sections,
       ended,
+      ...(continuationToken ? { continuationToken } : {}),
     });
-  }, [stageOverride, messages, input, sections, ended, onConversationChange]);
+  }, [
+    stageOverride,
+    messages,
+    input,
+    sections,
+    ended,
+    continuationToken,
+    onConversationChange,
+  ]);
+
   const [error, updateError] = useAgentIssue("assistant");
   function setError(cause: unknown) {
     updateError(cause);
@@ -229,50 +263,112 @@ export function AgentCreationChat({
   const [humanCheckResetKey, setHumanCheckResetKey] = useState(0);
   const [pendingDirectSend, setPendingDirectSend] = useState<string | null>(null);
   const [forceInlineHumanCheck, setForceInlineHumanCheck] = useState(false);
+
   const autoSentIds = useRef<Set<string>>(new Set());
   const inFlight = useRef(false);
   const composer = useRef<HTMLTextAreaElement>(null);
+  const composerDock = useRef<HTMLDivElement>(null);
   const handledScope = useRef<typeof scope>(undefined);
   const chatLog = useRef<HTMLDivElement>(null);
+
+  const hasCharacter = Boolean(profile.personality.trim() || hasImage);
+  const characterName = profile.name.trim() || "your character";
   const locked = busy || pending || blocked || visualPrepassBusy;
+  const working = pending || busy || visualPrepassBusy;
   const effectiveAnonymousRemaining =
     anonymousRemaining ?? (anonymousUsed ? 0 : 3);
-  const ingredientMode =
-    stage === "character" || stage === "review" ? "character" : "appearance";
-  const showIngredients = stage === "character" || stage === "appearance";
-  const hasIngredients = showIngredients && creationTraitIds.length > 0;
-  const working = pending || busy || visualPrepassBusy;
+  const ingredientMode: "character" | "appearance" = hasCharacter
+    ? "appearance"
+    : "character";
+  const hasIngredients = creationTraitIds.length > 0;
   const autoSendStarting = Boolean(
     autoSendRequest &&
       !ended &&
       !(anonymous && anonymousUsed) &&
-      (!anonymous || !siteKey || humanSessionValid || Boolean(autoSendRequest.turnstileToken)),
+      (!anonymous ||
+        !siteKey ||
+        humanSessionValid ||
+        Boolean(autoSendRequest.turnstileToken)),
   );
   const composerBusy = working || autoSendStarting;
-  const isActTwoVisualPick =
-    stage === "appearance" && !editing && !hasImage && Boolean(onPrepareVisualReveal);
+
+  const canDirectBringToLife =
+    hasCharacter &&
+    !hasImage &&
+    !editing &&
+    !ended &&
+    !sections.length &&
+    Boolean(onPrepareVisualReveal);
+  const readyForDirectReveal =
+    canDirectBringToLife && !input.trim() && !composerBusy;
+
   const showInlineHumanCheck =
     anonymous &&
     !anonymousUsed &&
     !ended &&
     !working &&
-    (stage === "character" || stage === "review") &&
+    !readyForDirectReveal &&
     Boolean(siteKey) &&
     !humanSessionValid &&
     (!autoSendRequest?.turnstileToken || forceInlineHumanCheck);
-  const hasCharacter = Boolean(profile.personality || hasImage);
+
   const openingMessage: CharacterConversationMessage = {
     role: "assistant",
     text: editing
-      ? "What would you like to change? Choose a section above, or tell me what you have in mind."
-      : replies[stage],
+      ? openingReplies.editing
+      : hasCharacter
+        ? openingReplies.review
+        : openingReplies.character,
   };
   const visibleMessages = messages.length ? messages : [openingMessage];
 
+  // Auto-scroll chat transcript to latest message.
   useEffect(() => {
-    if (chatLog.current)
+    if (chatLog.current) {
       chatLog.current.scrollTop = chatLog.current.scrollHeight;
+    }
   }, [messages, submitted, working]);
+
+  // Auto-size single-line textarea cleanly without manual resize handles.
+  useEffect(() => {
+    const el = composer.current;
+    if (!el) return;
+    el.style.height = "auto";
+    const nextHeight = Math.min(el.scrollHeight || 0, 112);
+    if (nextHeight > 0) el.style.height = `${nextHeight}px`;
+  }, [input, composerBusy]);
+
+  // Close floating ingredients popover on outside click or Escape.
+  useEffect(() => {
+    if (!ingredientsOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (
+        composerDock.current &&
+        event.target instanceof Node &&
+        !composerDock.current.contains(event.target)
+      ) {
+        setIngredientsOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setIngredientsOpen(false);
+        composer.current?.focus();
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [ingredientsOpen]);
+
+  // Close popover when busy or ended.
+  useEffect(() => {
+    if (composerBusy || ended) setIngredientsOpen(false);
+  }, [composerBusy, ended]);
+
   function selectSection(section: CharacterSection) {
     setSelectionVersion((current) => current + 1);
     setSections([section]);
@@ -286,105 +382,88 @@ export function AgentCreationChat({
     composer.current?.focus();
   }
 
-  function advanceAfterApproval() {
-    setStage(hasImage ? "portrait" : "appearance");
-    return hasImage
-      ? headRequired
-        ? replies.portrait
-        : "Your character and images are ready. You can create your Agent, or tell me what else to change."
-      : replies.appearance;
+  function selectedTagLabelsFor(ids: readonly AgentCreationTraitId[]): string[] {
+    return ids.flatMap((id) => {
+      const label = ALL_AGENT_CREATION_TRAITS.find(
+        (trait) => trait.id === id,
+      )?.label;
+      return label ? [label] : [];
+    });
   }
 
-  function approveCharacter() {
-    if (stage !== "review" || locked || inFlight.current || ended) return;
-    const reply = advanceAfterApproval();
-    setMessages((current) => [
-      ...(current.length ? current : [openingMessage]),
-      { role: "user", text: "Yes, this character feels right." },
-      { role: "assistant", text: reply },
-    ]);
+  async function launchDirectVisualReveal(
+    visualNote: string,
+    precomputedVisualDesign?: string,
+  ) {
+    if (!onPrepareVisualReveal) return;
+    const selectedTags = selectedTagLabelsFor(creationTraitIds);
+    const visualUserMessage: CharacterConversationMessage | null =
+      !precomputedVisualDesign && (visualNote || selectedTags.length > 0)
+        ? {
+            role: "user",
+            text: visualNote,
+            ...(selectedTags.length ? { tags: selectedTags } : {}),
+          }
+        : null;
+    setIngredientsOpen(false);
     setInput("");
-    setSections([]);
+    if (visualUserMessage) setSubmitted(visualUserMessage);
+    inFlight.current = true;
+    setPending(true);
     setError(null);
-    onCreationTraitIdsChange?.([]);
-    composer.current?.focus();
+    try {
+      await onPrepareVisualReveal({
+        creationTraitIds,
+        visualNote,
+        ...(precomputedVisualDesign ? { precomputedVisualDesign } : {}),
+      });
+      if (visualUserMessage) {
+        setMessages((current) => {
+          const base = current.length ? current : [openingMessage];
+          const last = base[base.length - 1];
+          const duplicate =
+            last?.role === "user" &&
+            last.text === visualUserMessage.text &&
+            (last.tags?.join(",") ?? "") ===
+              (visualUserMessage.tags?.join(",") ?? "");
+          if (duplicate) return base;
+          return [...base, visualUserMessage];
+        });
+      }
+      setStage("portrait");
+    } catch (cause) {
+      if (visualNote) setInput(visualNote);
+      setError(cause);
+    } finally {
+      setSubmitted(null);
+      inFlight.current = false;
+      setPending(false);
+    }
   }
 
   async function send(
     text = input,
     options?: { turnstileToken?: string },
   ) {
-    if (isActTwoVisualPick && onPrepareVisualReveal) {
-      if (inFlight.current || locked || ended) return;
-      const visualNote = text.trim();
-      const selectedVisualTags: string[] = creationTraitIds.flatMap((id) => {
-        const label = ALL_AGENT_CREATION_TRAITS.find(
-          (trait) => trait.id === id,
-        )?.label;
-        return label ? [label] : [];
-      });
-      const visualUserMessage: CharacterConversationMessage | null =
-        visualNote || selectedVisualTags.length > 0
-          ? {
-              role: "user",
-              text: visualNote,
-              ...(selectedVisualTags.length ? { tags: selectedVisualTags } : {}),
-            }
-          : null;
-      setInput("");
-      if (visualUserMessage) setSubmitted(visualUserMessage);
-      inFlight.current = true;
-      setPending(true);
-      setError(null);
-      try {
-        await onPrepareVisualReveal({
-          creationTraitIds,
-          visualNote,
-        });
-        if (visualUserMessage) {
-          setMessages((current) => {
-            const base = current.length ? current : [openingMessage];
-            const last = base[base.length - 1];
-            const duplicate =
-              last?.role === "user" &&
-              last.text === visualUserMessage.text &&
-              (last.tags?.join(",") ?? "") ===
-                (visualUserMessage.tags?.join(",") ?? "");
-            if (duplicate) return base;
-            return anonymous
-              ? [...base, visualUserMessage]
-              : [
-                  ...base,
-                  visualUserMessage,
-                  { role: "assistant", text: replies.portrait },
-                ];
-          });
-        }
-      } catch (cause) {
-        setInput(visualNote);
-        setError(cause);
-      } finally {
-        setSubmitted(null);
-        inFlight.current = false;
-        setPending(false);
-      }
+    if (inFlight.current || locked || ended) return;
+
+    const trimmedText = text.trim();
+
+    // Fast path: Character exists, input is empty (with or without visual pills) -> go straight to Bring to Life!
+    if (canDirectBringToLife && !trimmedText) {
+      await launchDirectVisualReveal("");
       return;
     }
-    if (
-      inFlight.current ||
-      locked ||
-      ended ||
-      (!text.trim() && !hasIngredients)
-    )
-      return;
-    if (anonymous && stage !== "character" && stage !== "review") {
-      onRequireAccount?.();
-      return;
-    }
+
+    if (!trimmedText && !hasIngredients) return;
+
+    // When anonymous turns are exhausted, preserve any typed non-empty request for authenticated continuation
+    // rather than assuming it is visual consent (empty ↑ still launches Bring to Life above).
     if (anonymous && anonymousUsed) {
       onRequireAccount?.();
       return;
     }
+
     const effectiveTurnstileToken =
       options?.turnstileToken || inlineHumanProof || undefined;
     if (
@@ -398,26 +477,22 @@ export function AgentCreationChat({
       setPendingDirectSend(text);
       return;
     }
-    const selectedTagLabels: string[] = hasIngredients
-      ? creationTraitIds.flatMap((id) => {
-          const label = ALL_AGENT_CREATION_TRAITS.find(
-            (trait) => trait.id === id,
-          )?.label;
-          return label ? [label] : [];
-        })
-      : [];
-    const ingredientLabels = selectedTagLabels.join(", ");
-    const trimmedText = text.trim();
+
+    const selectedTagLabels = selectedTagLabelsFor(creationTraitIds);
     const submittedMessage: CharacterConversationMessage = {
       role: "user",
       text: trimmedText,
       ...(selectedTagLabels.length ? { tags: selectedTagLabels } : {}),
     };
-    const request = hasIngredients
-      ? `${trimmedText || (ingredientMode === "appearance" ? "Describe their appearance using these visual ingredients." : "Create a character from these ingredients.")}\nSelected character ingredients: ${ingredientLabels}`
-      : text;
+    const requestMessage =
+      trimmedText ||
+      (ingredientMode === "appearance"
+        ? "Design their appearance using these look & style ingredients."
+        : "Create a character from these ingredients.");
     const originalInput = text || input;
     let succeeded = false;
+
+    setIngredientsOpen(false);
     setSubmitted(submittedMessage);
     setInput("");
     setPendingDirectSend(null);
@@ -425,102 +500,127 @@ export function AgentCreationChat({
     setPending(true);
     setError(null);
     setPoolBusy(false);
+
     try {
+      const historyWindow = messages.length
+        ? visibleMessages.slice(anonymous ? -10 : -24).map(formatMessageForHistory)
+        : [];
+
+      let turn: CreationTurnOutcome;
       if (anonymous && onAnonymousMessage) {
-        const turn = await onAnonymousMessage(request, effectiveTurnstileToken, {
-          history: messages.length
-            ? visibleMessages.slice(-6).map(formatMessageForHistory)
-            : [],
+        turn = await onAnonymousMessage(requestMessage, effectiveTurnstileToken, {
+          history: historyWindow,
           draft: profile,
+          ...(sections.length ? { sections } : {}),
+          ...(continuationToken ? { continuationToken } : {}),
         });
-        if (turn.hasCharacter) setStage("review");
+      } else if (onCreationTurn) {
+        turn = await onCreationTurn({
+          message: requestMessage,
+          creationTraitIds,
+          history: historyWindow,
+          draft: profile,
+          sections,
+          hasImage,
+          editing,
+          ...(continuationToken ? { continuationToken } : {}),
+        });
+      } else {
+        const raw = await apiFetch<{
+          action?: unknown;
+          reply?: unknown;
+          profile?: { visualDesign?: string } | null;
+          continuationToken?: string;
+        }>("/api/agent-profiles/creation-turn", {
+          method: "POST",
+          body: JSON.stringify({
+            message: requestMessage,
+            creationTraitIds,
+            history: historyWindow,
+            draft: profile,
+            sections,
+            hasImage,
+            editing,
+            ...(continuationToken ? { continuationToken } : {}),
+          }),
+          signal: AbortSignal.timeout(60_000),
+        });
+        if (
+          !isAgentCreationAction(raw.action) ||
+          typeof raw.reply !== "string" ||
+          !raw.reply.trim()
+        ) {
+          throw new Error("Invalid creation turn response");
+        }
+        turn = {
+          action: raw.action,
+          reply: raw.reply.trim(),
+          hasCharacter: Boolean(raw.profile),
+          visualDesign: raw.profile?.visualDesign,
+          continuationToken: raw.continuationToken,
+        };
+      }
+
+      if (turn.continuationToken) {
+        setContinuationToken(turn.continuationToken);
+      }
+
+      const action = turn.action ?? (turn.hasCharacter ? "update_character" : "clarify");
+
+      if (action === "end_abuse" || action === "end_fatigue") {
+        setEnded(true);
         setMessages((current) => [
           ...(current.length ? current : [openingMessage]),
           submittedMessage,
           { role: "assistant", text: turn.reply },
         ]);
         onCreationTraitIdsChange?.([]);
-        succeeded = true;
         setSections([]);
+        succeeded = true;
         return;
       }
-      const result = await apiFetch<unknown>(
-        "/api/agent-profiles/creation-assistant",
-        {
-          method: "POST",
-          body: JSON.stringify({
-            stage,
-            message: request,
-            history: visibleMessages.slice(-24).map(formatMessageForHistory),
-            sections,
-            draft: profile,
-          }),
-          signal: AbortSignal.timeout(60_000),
-        },
-      );
-      const turn = decodeCreationTurn(JSON.stringify(result), stage);
-      const { command } = turn;
-      let reply: string;
-      if (command === "end_abuse" || command === "end_fatigue") {
-        setEnded(true);
-        reply =
-          command === "end_abuse"
-            ? "I’m ending this conversation here. Your draft is still available in Advanced create."
-            : "We seem to be going in circles, so I’m going to stop here. Your draft is still available in Advanced create.";
-      } else if (command === "accept_character") {
-        reply = advanceAfterApproval();
-      } else if (command === "revise_character") {
-        const edit: CharacterEditCommand =
-          hasCharacter && !sections.length
-            ? await apiFetch<CharacterEditCommand>(
-                "/api/agent-profiles/edit-assistant",
-                {
-                  method: "POST",
-                  body: JSON.stringify({
-                    context: { ...profile, hasFullBody: hasImage },
-                    message: request,
-                    history: visibleMessages
-                      .slice(-24)
-                      .map(formatMessageForHistory),
-                  }),
-                  signal: AbortSignal.timeout(60_000),
-                },
-              )
-            : { tool: "update_character", fields: sections, generateImages: false };
-        if (edit.tool === "clarify") reply = edit.message;
-        else if (edit.tool === "update_visuals") {
-          if (!(await onAppearance(request, hasImage ? "edit" : "create"))) return;
-          setStage("portrait");
-          reply = replies.portrait;
+
+      if (action === "bring_to_life" || action === "revise_image") {
+        const activeTraitIds = [...creationTraitIds];
+        if (action === "bring_to_life" && !editing && !hasImage && onPrepareVisualReveal) {
+          await onPrepareVisualReveal({
+            creationTraitIds: activeTraitIds,
+            visualNote: trimmedText,
+            ...(turn.visualDesign?.trim()
+              ? { precomputedVisualDesign: turn.visualDesign.trim() }
+              : {}),
+          });
         } else {
-          if (!(await onGenerate(request, edit.fields, edit.generateImages))) return;
-          setStage("review");
-          reply = replies.review;
+          const accepted = await onAppearance(
+            requestMessage,
+            action === "revise_image" ? "edit" : "create",
+            turn.visualDesign?.trim() || undefined,
+          );
+          if (!accepted) return;
         }
-      } else if (
-        command === "generate_appearance" ||
-        command === "revise_appearance"
-      ) {
-        if (
-          !(await onAppearance(
-            request,
-            command === "revise_appearance" ? "edit" : "create",
-          ))
-        )
-          return;
+        setMessages((current) => [
+          ...(current.length ? current : [openingMessage]),
+          submittedMessage,
+          { role: "assistant", text: turn.reply },
+        ]);
+        onCreationTraitIdsChange?.([]);
+        setSections([]);
         setStage("portrait");
-        reply = replies.portrait;
-      } else {
-        reply = turn.reply;
+        succeeded = true;
+        return;
+      }
+
+      if (turn.hasCharacter || action === "update_character") {
+        setStage("review");
       }
       setMessages((current) => [
         ...(current.length ? current : [openingMessage]),
         submittedMessage,
-        { role: "assistant", text: reply },
+        { role: "assistant", text: turn.reply },
       ]);
       onCreationTraitIdsChange?.([]);
-      succeeded = true;
       setSections([]);
+      succeeded = true;
     } catch (cause) {
       setPoolBusy(
         cause instanceof ApiError && cause.code === "anonymous_pool_busy",
@@ -580,7 +680,8 @@ export function AgentCreationChat({
       return;
     }
     void send(autoSendRequest.text, {
-      turnstileToken: autoSendRequest.turnstileToken || inlineHumanProof || undefined,
+      turnstileToken:
+        autoSendRequest.turnstileToken || inlineHumanProof || undefined,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- one-shot campaign auto-send keyed by request id
   }, [
@@ -609,16 +710,56 @@ export function AgentCreationChat({
       composer.current?.focus();
     }
   }, [scope, hasImage]);
+
+  const sendButtonDisabled =
+    locked ||
+    (!readyForDirectReveal && !input.trim() && !hasIngredients);
+
+  const sendButtonLabel = working
+    ? "Assistant working"
+    : readyForDirectReveal
+      ? `Bring ${characterName} to life`
+      : "Send";
+
+  const microHint = (() => {
+    if (ended) return "";
+    if (anonymous) {
+      if (anonymousUsed) {
+        return hasCharacter
+          ? `Free refinements used · Press ↑ blank to bring ${characterName} to life, or sign up to keep editing`
+          : "Free messages used · Create a free account to continue";
+      }
+      if (hasCharacter) {
+        return `${effectiveAnonymousRemaining} free ${effectiveAnonymousRemaining === 1 ? "refinement" : "refinements"} left · Press ↑ blank to bring ${characterName} to life`;
+      }
+      return effectiveAnonymousRemaining === 3
+        ? "Up to 3 free House messages before sign-up"
+        : `${effectiveAnonymousRemaining} free ${effectiveAnonymousRemaining === 1 ? "message" : "messages"} left before sign-up`;
+    }
+    if (canDirectBringToLife) {
+      return input.trim()
+        ? "Enter to send · Shift+Enter for new line"
+        : `Press ↑ anytime to bring ${characterName} to life`;
+    }
+    return "";
+  })();
+
+  const selectedChips =
+    submitted !== null ? [] : selectedTagLabelsFor(creationTraitIds);
+
   return (
     <>
-      <div className="agent-creation-stage relative mx-auto flex min-h-[20rem] w-full max-w-6xl flex-1 flex-col px-4 sm:px-8">
+      <div className="agent-creation-stage relative mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col px-4 sm:px-8">
         <section
           aria-label="Character fixtures"
           className={`agent-creation-visual relative z-10 mx-auto w-full ${hasCharacter ? "agent-creation-visual-filled" : "agent-creation-visual-empty"}`}
         >
           {!hasCharacter ? (
             <div className="agent-creation-empty mx-auto flex h-full w-full max-w-3xl flex-col items-center justify-center py-4 text-center">
-              <div data-updating={working || undefined} className="agent-creation-empty-mark flex size-36 items-center justify-center rounded-full border border-amber-200/30 bg-[#100d18]/60 shadow-[0_0_90px_rgba(211,164,80,0.16)] sm:size-48">
+              <div
+                data-updating={working || undefined}
+                className="agent-creation-empty-mark flex size-36 items-center justify-center rounded-full border border-amber-200/30 bg-[#100d18]/60 shadow-[0_0_90px_rgba(211,164,80,0.16)] sm:size-48"
+              >
                 {/* eslint-disable-next-line @next/next/no-img-element -- the existing House brand asset */}
                 <img
                   src="/logo.png"
@@ -635,7 +776,7 @@ export function AgentCreationChat({
               </p>
             </div>
           ) : (
-            <div className="agent-creation-summary mx-auto flex w-full max-w-5xl items-start gap-4 p-3">
+            <div className="agent-creation-summary mx-auto flex w-full max-w-5xl items-start gap-4 p-2">
               <div className="agent-creation-fixture-grid grid min-w-0 flex-1 grid-cols-2 gap-2 sm:grid-cols-3">
                 {(Object.keys(labels) as CharacterSection[]).map((section) =>
                   section === "gender" && onGenderChange ? (
@@ -657,9 +798,12 @@ export function AgentCreationChat({
                       selected={sections.includes(section)}
                       updating={updatingFields.includes(section)}
                       onRefine={() => selectSection(section)}
-                      onApply={onIdentityChange && (section === "name" || section === "personaKey")
-                        ? value => onIdentityChange(section, value)
-                        : undefined}
+                      onApply={
+                        onIdentityChange &&
+                        (section === "name" || section === "personaKey")
+                          ? (value) => onIdentityChange(section, value)
+                          : undefined
+                      }
                     />
                   ),
                 )}
@@ -667,6 +811,7 @@ export function AgentCreationChat({
             </div>
           )}
         </section>
+
         <div
           ref={chatLog}
           role="log"
@@ -676,9 +821,15 @@ export function AgentCreationChat({
           className="agent-creation-chat-log mx-auto w-full max-w-3xl"
           hidden={!messages.length && !working && !editing}
         >
-          <div className="agent-creation-message-stack ph-no-capture space-y-2 px-1 pb-3 pt-4" data-analytics-mask>
+          <div
+            className="agent-creation-message-stack ph-no-capture space-y-2.5 px-1 pb-4 pt-3"
+            data-analytics-mask
+          >
             {visibleMessages.map((message, index) =>
-              !editing && index === 0 && message.text === replies.character && (submitted !== null || messages.length > 0) ? null : (
+              !editing &&
+              index === 0 &&
+              message.text === openingReplies.character &&
+              (submitted !== null || messages.length > 0) ? null : (
                 <CreationMessageBubble
                   key={`${index}-${message.text}-${message.tags?.join(",") ?? ""}`}
                   message={message}
@@ -705,30 +856,37 @@ export function AgentCreationChat({
           </div>
         </div>
       </div>
-      <footer className="agent-creation-dock relative z-10 shrink-0 px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-2 sm:px-8">
-        <div className="mx-auto w-full max-w-3xl space-y-3">
-          {stage === "review" && !editing && !ended && !working && (
-            <button
-              type="button"
-              disabled={locked}
-              onClick={approveCharacter}
-              className="influence-button-primary min-h-11 rounded-lg px-4 text-sm"
+
+      <footer className="agent-creation-dock relative z-20 shrink-0 px-4 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2 sm:px-8">
+        <div
+          ref={composerDock}
+          className="relative mx-auto w-full max-w-3xl"
+        >
+          {/* Floating zero-reflow ingredients popover anchored above the composer */}
+          {!ended && ingredientsOpen && onCreationTraitIdsChange && (
+            <div
+              role="dialog"
+              aria-label={
+                ingredientMode === "appearance"
+                  ? "Look & style ingredients"
+                  : "Character ideas"
+              }
+              className="agent-creation-popover absolute bottom-[calc(100%+8px)] left-0 right-0 z-30 rounded-2xl p-3"
             >
-              {onPrepareVisualReveal ? "Looks good — choose their look →" : "Continue"}
-            </button>
+              <AgentCreationIngredients
+                key={ingredientMode}
+                mode={ingredientMode}
+                selected={submitted !== null ? [] : creationTraitIds}
+                onChange={onCreationTraitIdsChange}
+                disabled={locked}
+                showSelected={false}
+                onClose={() => setIngredientsOpen(false)}
+              />
+            </div>
           )}
-          {isActTwoVisualPick && !ended && (
-            <button
-              type="button"
-              disabled={locked}
-              onClick={() => void send()}
-              className="influence-button-primary min-h-11 rounded-lg px-5 text-sm font-medium"
-            >
-              {visualPrepassBusy
-                ? `Preparing ${profile.name.trim() || "your character"}…`
-                : `Bring ${profile.name.trim() || "your character"} to life →`}
-            </button>
-          )}
+
+          <div className="space-y-2">
+
           {!onIssue && error && (
             <AgentIssueNotice
               issue={error}
@@ -737,12 +895,13 @@ export function AgentCreationChat({
               }
             />
           )}
+
           {anonymous && poolBusy && (
             <div className="flex items-center gap-4 text-sm">
               <button
                 type="button"
                 onClick={onRequireAccount}
-                className="influence-button-primary min-h-11 rounded-lg px-4"
+                className="influence-button-primary min-h-10 rounded-lg px-4"
               >
                 Create a free account
               </button>
@@ -753,12 +912,13 @@ export function AgentCreationChat({
                   setPoolBusy(false);
                   composer.current?.focus();
                 }}
-                className="min-h-11 text-amber-100/80"
+                className="min-h-10 text-amber-100/80"
               >
                 Try again later
               </button>
             </div>
           )}
+
           {!working && !!sections.length && (
             <div
               className={styles.refineContext}
@@ -766,9 +926,26 @@ export function AgentCreationChat({
             >
               {sections.map((section) => (
                 <div key={`${section}-${selectionVersion}`}>
-                  <details open={profile[section].length < 260} className={section !== "name" && section !== "personaKey" && section !== "gender" ? "ph-no-capture" : undefined}>
+                  <details
+                    open={profile[section].length < 260}
+                    className={
+                      section !== "name" &&
+                      section !== "personaKey" &&
+                      section !== "gender"
+                        ? "ph-no-capture"
+                        : undefined
+                    }
+                  >
                     <summary>{labels[section]}</summary>
-                    <p data-analytics-mask={section !== "name" && section !== "personaKey" && section !== "gender" ? "" : undefined}>
+                    <p
+                      data-analytics-mask={
+                        section !== "name" &&
+                        section !== "personaKey" &&
+                        section !== "gender"
+                          ? ""
+                          : undefined
+                      }
+                    >
                       {section === "personaKey"
                         ? PERSONAS.find(
                             (persona) => persona.key === profile[section],
@@ -794,45 +971,17 @@ export function AgentCreationChat({
               ))}
             </div>
           )}
-          {!ended && showIngredients && onCreationTraitIdsChange && (
-            <div className="agent-creation-ingredients rounded-xl p-3 sm:p-4">
-              <AgentCreationIngredients
-                key={ingredientMode}
-                mode={ingredientMode}
-                selected={submitted !== null ? [] : creationTraitIds}
-                onChange={onCreationTraitIdsChange}
-                disabled={locked}
-              />
-            </div>
-          )}
-          {!ended && (
-            <label
-              htmlFor="agent-creation-message"
-              className="block text-xs font-medium uppercase tracking-[.14em] text-amber-100/80"
-            >
-              {sections.length ? "Describe the change" : "Your response"}
-            </label>
-          )}
-          {anonymous && !isActTwoVisualPick && (
-            <p className="text-xs leading-5 text-white/60">
-              {anonymousUsed
-                ? hasCharacter
-                  ? "Your 3 free text turns are complete. Choose their look to create an account and generate their portrait."
-                  : "Your 3 free messages are complete. Create a free account to keep shaping your character and generate their image."
-                : effectiveAnonymousRemaining === 3
-                  ? "Try up to 3 free House messages. Start with a character idea or a question about the game."
-                  : `${effectiveAnonymousRemaining} free ${effectiveAnonymousRemaining === 1 ? "refinement" : "refinements"} left before sign-up.`}
-            </p>
-          )}
-          {anonymous && anonymousUsed && !poolBusy && !isActTwoVisualPick && !hasCharacter && (
+
+          {anonymous && anonymousUsed && !poolBusy && !hasCharacter && (
             <button
               type="button"
               onClick={onRequireAccount}
-              className="min-h-11 text-sm text-amber-100"
+              className="min-h-10 text-sm text-amber-100"
             >
               Continue with a free account <span aria-hidden="true">↗</span>
             </button>
           )}
+
           {showInlineHumanCheck && (
             <AnonymousHumanCheck
               variant="creator"
@@ -846,74 +995,160 @@ export function AgentCreationChat({
               onStateChange={setInlineHumanState}
             />
           )}
+
           {!ended && (
-            <div className="relative">
-              <textarea
-                id="agent-creation-message"
-                data-updating={composerBusy || undefined}
-                disabled={composerBusy}
-                aria-busy={composerBusy || undefined}
-                ref={composer}
-                aria-label="Message the character assistant"
-                placeholder={
-                  composerBusy
-                    ? "Generating…"
-                    : sections.length
-                      ? `What would you like to change about ${sections.map((section) => labels[section].toLowerCase()).join(" and ")}…`
-                      : isActTwoVisualPick
-                        ? "Optional: add a sentence about their outfit, vibe, or signature detail…"
-                        : stage === "appearance" || stage === "portrait"
-                          ? "Describe their look…"
-                          : "Tell me about your character…"
-                }
-                value={composerBusy ? "" : input}
-                maxLength={1400}
-                onInput={(event) => setInput(event.currentTarget.value)}
-                onKeyDown={(event) => {
-                  if (
-                    event.key === "Enter" &&
-                    !event.shiftKey &&
-                    !event.nativeEvent.isComposing
-                  ) {
-                    event.preventDefault();
-                    void send();
+            <div
+              className="agent-creation-composer-shell"
+              data-updating={composerBusy || undefined}
+              data-ready-reveal={readyForDirectReveal || undefined}
+            >
+              {selectedChips.length > 0 && onCreationTraitIdsChange && (
+                <div
+                  aria-label="Selected character ingredients"
+                  className="flex flex-wrap gap-1.5 border-b border-amber-100/10 px-3 pb-1.5 pt-2"
+                >
+                  {creationTraitIds.map((id) => {
+                    const label = ALL_AGENT_CREATION_TRAITS.find(
+                      (trait) => trait.id === id,
+                    )?.label;
+                    if (!label) return null;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        disabled={locked}
+                        onClick={() =>
+                          onCreationTraitIdsChange(
+                            creationTraitIds.filter((value) => value !== id),
+                          )
+                        }
+                        aria-label={`Remove ${label} ingredient`}
+                        className="agent-ingredient-chip inline-flex items-center gap-1 rounded-full border border-amber-200/35 bg-amber-200/15 px-2.5 py-0.5 text-xs leading-4 text-amber-100 transition-colors hover:bg-amber-200/25 disabled:opacity-40"
+                      >
+                        <span>{label}</span>
+                        <span aria-hidden="true">×</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="flex items-end gap-2 px-2.5 py-2">
+                {onCreationTraitIdsChange && (
+                  <button
+                    type="button"
+                    disabled={locked}
+                    aria-expanded={ingredientsOpen}
+                    aria-haspopup="dialog"
+                    aria-label={
+                      ingredientMode === "appearance"
+                        ? "Look & style"
+                        : "Character ideas"
+                    }
+                    onClick={() => setIngredientsOpen((open) => !open)}
+                    className={`agent-composer-trigger inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-40 ${
+                      ingredientsOpen || hasIngredients
+                        ? "border-amber-200/45 bg-amber-200/15 text-amber-100"
+                        : "border-amber-100/15 bg-white/[.03] text-amber-100/75 hover:border-amber-200/35 hover:text-amber-50"
+                    }`}
+                  >
+                    <span aria-hidden="true">✦</span>
+                    <span className="hidden sm:inline">
+                      {ingredientMode === "appearance" ? "Style" : "Ideas"}
+                    </span>
+                    {hasIngredients && (
+                      <span className="inline-flex size-4 items-center justify-center rounded-full bg-amber-200/25 text-[10px] font-semibold text-amber-100">
+                        {creationTraitIds.length}
+                      </span>
+                    )}
+                  </button>
+                )}
+
+                <textarea
+                  id="agent-creation-message"
+                  data-updating={composerBusy || undefined}
+                  disabled={composerBusy}
+                  aria-busy={composerBusy || undefined}
+                  ref={composer}
+                  aria-label="Message the character assistant"
+                  placeholder={
+                    composerBusy
+                      ? "Generating…"
+                      : sections.length
+                        ? `What should change about ${sections.map((section) => labels[section].toLowerCase()).join(" and ")}…`
+                        : canDirectBringToLife
+                          ? `Tweak anything, describe their look, or press ↑ to bring ${characterName} to life…`
+                          : hasCharacter
+                            ? "Tell me what to change about their personality, strategy, or look…"
+                            : "Tell me about your character…"
                   }
-                }}
-                rows={2}
-                className="influence-field agent-creation-composer max-h-32 min-h-20 w-full resize-none rounded-2xl py-3 pl-4 pr-14 text-base"
-              />
-              <button
-                type="button"
-                aria-label={working ? "Assistant working" : "Send"}
-                aria-busy={working}
-                disabled={locked || (!isActTwoVisualPick && !input.trim() && !hasIngredients)}
-                onClick={() => void send()}
-                className={`group absolute bottom-2 right-2 flex size-11 items-center justify-center rounded-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-300 ${working ? "" : "disabled:opacity-35"}`}
-              >
-                <span className="flex size-8 items-center justify-center rounded-full bg-violet-400 text-[#11111b] transition-colors group-hover:bg-violet-300">
-                  {working ? (
-                    <span
-                      aria-hidden="true"
-                      className="size-4 animate-spin rounded-full border-2 border-current/25 border-t-current motion-reduce:animate-none"
-                    />
-                  ) : (
-                    <svg
-                      aria-hidden="true"
-                      width="18"
-                      height="18"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2.5"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    >
-                      <path d="M12 19V5m-6 6 6-6 6 6" />
-                    </svg>
-                  )}
-                </span>
-              </button>
+                  value={composerBusy ? "" : input}
+                  maxLength={1400}
+                  onInput={(event) => setInput(event.currentTarget.value)}
+                  onKeyDown={(event) => {
+                    if (
+                      event.key === "Enter" &&
+                      !event.shiftKey &&
+                      !event.nativeEvent.isComposing
+                    ) {
+                      event.preventDefault();
+                      void send();
+                    }
+                  }}
+                  rows={1}
+                  className="agent-creation-composer min-h-[36px] max-h-28 w-full flex-1 resize-none border-0 bg-transparent px-1.5 py-1.5 text-base leading-6 text-white placeholder:text-white/45 focus:outline-none"
+                />
+
+                <button
+                  type="button"
+                  aria-label={sendButtonLabel}
+                  title={sendButtonLabel}
+                  aria-busy={working}
+                  data-ready-reveal={readyForDirectReveal || undefined}
+                  disabled={sendButtonDisabled}
+                  onClick={() => void send()}
+                  className="agent-composer-submit group flex size-9 shrink-0 items-center justify-center rounded-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-200 disabled:opacity-35"
+                >
+                  <span
+                    className={`flex size-8 items-center justify-center rounded-full transition-colors ${
+                      readyForDirectReveal
+                        ? "bg-[#e3c796] text-[#1a130b] shadow-[0_0_16px_rgba(227,199,150,0.4)] group-hover:bg-[#f0d9ad]"
+                        : "bg-[#dec294] text-[#241b10] group-hover:bg-[#ead4ac]"
+                    }`}
+                  >
+                    {working ? (
+                      <span
+                        aria-hidden="true"
+                        className="size-4 animate-spin rounded-full border-2 border-current/25 border-t-current motion-reduce:animate-none"
+                      />
+                    ) : (
+                      <svg
+                        aria-hidden="true"
+                        width="17"
+                        height="17"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2.5"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <path d="M12 19V5m-6 6 6-6 6 6" />
+                      </svg>
+                    )}
+                  </span>
+                </button>
+              </div>
             </div>
+          )}
+
+          {!ended && (
+            <p
+              aria-live="polite"
+              className="min-h-[18px] px-1 text-[11px] leading-[18px] text-white/50"
+            >
+              {microHint}
+            </p>
           )}
 
           {hasImage && headRequired && (
@@ -922,7 +1157,7 @@ export function AgentCreationChat({
                 type="button"
                 disabled={locked}
                 onClick={onHeadshot}
-                className="influence-button-primary min-h-11 rounded-lg px-3 text-sm"
+                className="influence-button-primary min-h-10 rounded-lg px-3 text-sm"
               >
                 Confirm
               </button>
@@ -930,6 +1165,7 @@ export function AgentCreationChat({
           )}
           {preferences}
           {composerNotice}
+          </div>
         </div>
       </footer>
     </>

@@ -35,7 +35,14 @@ beforeEach(() => {
       ? { reply: "Mira builds trust at the risk of waiting too long. Does she feel right?", profile: character, usage: { used: false, count: 1, limit: 3, remaining: 2 } }
       : { used: false, count: 0, limit: 3, remaining: 3, humanSessionValid: false });
     if (path.endsWith("/signup-availability")) return Response.json({ available: true, rate: 25, nextAvailableAt: null });
-    if (path.endsWith("/creation-assistant")) return Response.json({ command: "clarify", reply: "Your character is ready for another choice." });
+    if (path.endsWith("/creation-turn")) {
+      return Response.json({
+        action: "clarify",
+        reply: "Your character is ready for another choice.",
+        profile: null,
+        updatedFields: [],
+      });
+    }
     if (path.includes("/visual-reference")) return Response.json(init?.method === "POST" ? { requestId: "ref-1", status: "queued" } : { status: "queued" });
     if (path.includes("/drafts/")) return Response.json(init?.method === "PUT" ? { version: "11111111-1111-4111-8111-111111111111:1" } : null);
     throw new Error(`Unexpected request ${path}`);
@@ -114,10 +121,11 @@ test("arrival stays public; Act I builds soul, Act II pre-pass fires parallel vi
   await waitFor(() => expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Vale"));
   expect(paths.filter(path => path.startsWith("POST"))).toEqual(["POST /api/agent-profiles/anonymous"]);
   expect(signupCalls).toBe(0);
-  // Advance from Act I -> Act II visual tags + optional sentence
-  fireEvent.click(view.getByRole("button", { name: "Looks good — choose their look →" }));
-  fireEvent.input(view.getByLabelText("Message the character assistant"), { target: { value: "A blue coat and gold rings" } });
-  await act(async () => fireEvent.click(view.getByRole("button", { name: "Bring Mira Vale to life →" })));
+  // Streamlined Guided creation hides the legacy bottom editor footer and model/voice dock.
+  expect(view.container.querySelector('[aria-label="Editor actions"]')?.hasAttribute("hidden")).toBe(true);
+  expect(view.queryByLabelText("Model and voice")).toBeNull();
+  // Single-click Bring to life via the enabled empty ↑ button (no intermediate Act II step!)
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Bring Mira Vale to life" })));
   // Parallel visual-design pre-pass fires immediately AND bespoke warm signup gate renders inline
   await waitFor(() => expect(paths).toContain("POST /api/agent-profiles/anonymous/visual-design"));
   expect(view.getByText("Bring Mira Vale into The House")).toBeTruthy();
@@ -146,6 +154,7 @@ test("a busy pool offers signup or later and retains the message and ingredients
   globalThis.fetch = Object.assign(async (_input: string | URL | Request, init?: RequestInit) => Response.json(init?.method === "POST"
     ? { error: "The free House preview is busy. Create an account or try again later.", code: "anonymous_pool_busy", retryAfterSeconds: 30 } : { used: false }, { status: init?.method === "POST" ? 429 : 200 }), { preconnect: originalFetch.preconnect });
   const view = mount();
+  fireEvent.click(view.getByRole("button", { name: "Character ideas" }));
   const ingredient = view.getAllByRole("button", { name: /^Add / })[0];
   const label = ingredient.textContent;
   await act(async () => fireEvent.click(ingredient));
@@ -191,10 +200,8 @@ test("campaign handoff with Turnstile proof immediately starts Act I generation,
   fireEvent.input(view.getByLabelText("Message the character assistant"), { target: { value: "Make her slightly colder" } });
   await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
   await waitFor(() => expect(paths.filter(path => path === "POST /api/agent-profiles/anonymous")).toHaveLength(2));
-  // Advance to Act II and open inline warm signup
-  fireEvent.click(view.getByRole("button", { name: "Looks good — choose their look →" }));
-  fireEvent.input(view.getByLabelText("Message the character assistant"), { target: { value: "A blue coat and gold rings" } });
-  await act(async () => fireEvent.click(view.getByRole("button", { name: "Bring Mira Vale to life →" })));
+  // Single-click empty ↑ launches visual pre-pass + warm inline signup
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Bring Mira Vale to life" })));
   await waitFor(() => expect(paths).toContain("POST /api/agent-profiles/anonymous/visual-design"));
   expect(view.getByText("Bring Mira Vale into The House")).toBeTruthy();
 });
@@ -268,7 +275,7 @@ test("signed-in campaign handoff immediately starts authenticated creation witho
     autoStart: true,
   });
   const view = mount("signed-in-test", { turnstileSiteKey: "site-key-1", initialAuthenticated: true });
-  await waitFor(() => expect(paths).toContain("POST /api/agent-profiles/creation-assistant"));
+  await waitFor(() => expect(paths).toContain("POST /api/agent-profiles/creation-turn"));
   expect(paths.some(path => path.includes("/anonymous"))).toBe(false);
   expect(view.getByText("Your character is ready for another choice.")).toBeTruthy();
 });
@@ -309,6 +316,7 @@ test("ingredient-only direct submission with empty composer resumes once inline 
   };
   const view = mount(undefined, { turnstileSiteKey: "site-key-1" });
   await waitFor(() => expect(turnstileCallback).not.toBeNull());
+  fireEvent.click(view.getByRole("button", { name: "Character ideas" }));
   const ingredient = view.getAllByRole("button", { name: /^Add / })[0]!;
   await act(async () => fireEvent.click(ingredient));
   fireEvent.click(view.getByRole("button", { name: "Send" }));
@@ -342,17 +350,14 @@ test("Act II visual pre-pass failure preserves selected traits and note, retries
   });
   fireEvent.click(view.getByRole("button", { name: "Send" }));
   await waitFor(() =>
-    expect(view.getByRole("button", { name: "Looks good — choose their look →" })).toBeTruthy(),
+    expect(view.getByRole("button", { name: "Bring Mira Vale to life" })).toBeTruthy(),
   );
-  fireEvent.click(view.getByRole("button", { name: "Looks good — choose their look →" }));
 
+  fireEvent.click(view.getByRole("button", { name: "Look & style" }));
   const visualIngredient = view.getAllByRole("button", { name: /^Add / })[0]!;
   const ingredientLabel = visualIngredient.getAttribute("aria-label")!.replace(/^Add /, "");
   fireEvent.click(visualIngredient);
-  fireEvent.input(view.getByLabelText("Message the character assistant"), {
-    target: { value: "Velvet cloak with brass clasp" },
-  });
-  fireEvent.click(view.getByRole("button", { name: "Bring Mira Vale to life →" }));
+  fireEvent.click(view.getByRole("button", { name: "Bring Mira Vale to life" }));
   await waitFor(() => expect(view.container.querySelector("[data-onboarding-signup-gate]")).toBeTruthy());
   await waitFor(() => expect(prepassAttempts).toBe(1));
 
@@ -362,9 +367,6 @@ test("Act II visual pre-pass failure preserves selected traits and note, retries
   await waitFor(() => expect(prepassAttempts).toBe(2));
   expect(paths.some(p => p.includes("POST") && p.includes("visual-reference"))).toBe(false);
   expect(view.getByRole("button", { name: `Remove ${ingredientLabel}` })).toBeTruthy();
-  expect((view.getByLabelText("Message the character assistant") as HTMLTextAreaElement).value).toBe(
-    "Velvet cloak with brass clasp",
-  );
 });
 
 test("blocked image admission keeps the Studio editor accessible instead of trapping the user in an empty reveal stage", async () => {
@@ -403,14 +405,10 @@ test("blocked image admission keeps the Studio editor accessible instead of trap
   });
   await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
   await waitFor(() =>
-    expect(view.getByRole("button", { name: "Looks good — choose their look →" })).toBeTruthy(),
+    expect(view.getByRole("button", { name: "Bring Mira Vale to life" })).toBeTruthy(),
   );
-  fireEvent.click(view.getByRole("button", { name: "Looks good — choose their look →" }));
-  fireEvent.input(view.getByLabelText("Message the character assistant"), {
-    target: { value: "A cobalt coat" },
-  });
   await act(async () =>
-    fireEvent.click(view.getByRole("button", { name: "Bring Mira Vale to life →" })),
+    fireEvent.click(view.getByRole("button", { name: "Bring Mira Vale to life" })),
   );
   await waitFor(() => expect(paths).toContain("POST /api/agent-profiles/anonymous/visual-design"));
 
@@ -432,6 +430,7 @@ test("submitted user messages attach selected ingredients as pills (with or with
   await waitFor(() =>
     expect(view.getByLabelText("Message the character assistant").hasAttribute("disabled")).toBe(false),
   );
+  fireEvent.click(view.getByRole("button", { name: "Character ideas" }));
   const firstIngredient = view.getAllByRole("button", { name: /^Add / })[0]!;
   const secondIngredient = view.getAllByRole("button", { name: /^Add / })[1]!;
   const labelOne = firstIngredient.textContent!.trim();
@@ -456,6 +455,7 @@ test("submitted user messages attach selected ingredients as pills (with or with
   await waitFor(() =>
     expect(viewTwo.getByLabelText("Message the character assistant").hasAttribute("disabled")).toBe(false),
   );
+  fireEvent.click(viewTwo.getByRole("button", { name: "Character ideas" }));
   const tagOnlyBtn = viewTwo.getAllByRole("button", { name: /^Add / })[0]!;
   const tagOnlyLabel = tagOnlyBtn.textContent!.trim();
   fireEvent.click(tagOnlyBtn);

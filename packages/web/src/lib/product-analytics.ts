@@ -393,7 +393,7 @@ export function analyticsOperation(path: string, method: string): string | null 
   if (method !== "POST") return null;
   if (path === "/api/agent-profiles") return "agent_save";
   if (["/api/agent-profiles/generate", "/api/agent-profiles/anonymous"].includes(path)) return "agent_generation";
-  if (path === "/api/agent-profiles/creation-assistant") return "agent_creation_turn";
+  if (path === "/api/agent-profiles/creation-assistant" || path === "/api/agent-profiles/creation-turn") return "agent_creation_turn";
   if (path === "/api/agent-profiles/avatar/generate-draft") return "agent_portrait";
   if (path === "/api/free-queue/join") return "daily_entry";
   if (/^\/api\/games\/[^/]+\/join$/.test(path)) return "influence_join";

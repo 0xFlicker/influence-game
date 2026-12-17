@@ -32,6 +32,8 @@ import sharp from "sharp";
 import { APIConnectionTimeoutError } from "openai";
 import { CHARACTER_FIELDS, VISUAL_FIELDS, characterEditFields, type CharacterField, type CharacterDraftContext, isCreationStage } from "@influence/engine/agent-creation-assistant";
 import { selectCharacterEdit, selectCreationTurn } from "../services/agent-creation-assistant.js";
+import { runAgentCreationTurn } from "../services/agent-creation-turn.js";
+import { readOccupiedAgentNamesProjectionZeroDb } from "../services/public-read-projections.js";
 import { buildAgentProfileGenerationSystemPrompt } from "../services/character-profile-prompt.js";
 import { characterProfileSchemaFor, decodeCharacterProfile } from "../services/character-profile-contract.js";
 import { readVisualProfileImage } from "../services/visual-game-assets.js";
@@ -260,6 +262,102 @@ export function createAgentProfileRoutes(db: DrizzleDB, options: AgentProfileRou
       if (error instanceof GenerationAdmissionError) return c.json({ error: error.message, code: error.code, contacts:generationContacts, requestId }, error.status);
       generationFailure(c, error);
       if (error instanceof APIConnectionTimeoutError) return c.json({ error: "The character assistant took too long to respond. Your text is still here—please try again.", requestId }, 504);
+      return c.json({ error: "The assistant could not complete this turn. Try again or use Advanced create.", requestId }, 502);
+    }
+  });
+
+  app.post("/api/agent-profiles/creation-turn", requireAuth(db), async (c) => {
+    const body = await parseJsonBody(c, "POST /api/agent-profiles/creation-turn");
+    if (
+      !body
+      || Array.isArray(body)
+      || typeof body.message !== "string"
+      || !body.message.trim()
+      || body.message.length > 2000
+      || !Array.isArray(body.creationTraitIds)
+      || body.creationTraitIds.length > 12
+      || body.creationTraitIds.some((id: unknown) => !isAgentCreationTraitId(id))
+      || new Set(body.creationTraitIds).size !== body.creationTraitIds.length
+      || (body.history !== undefined && (
+        !Array.isArray(body.history)
+        || body.history.length > 24
+        || body.history.some((item: unknown) => typeof item !== "string" || item.length > 2000)
+      ))
+      || (body.sections !== undefined && (
+        !Array.isArray(body.sections)
+        || body.sections.length > CHARACTER_FIELDS.length
+        || body.sections.some((item: unknown) => typeof item !== "string" || !(CHARACTER_FIELDS as readonly string[]).includes(item))
+        || new Set(body.sections).size !== body.sections.length
+      ))
+      || (body.draft !== undefined && (
+        !body.draft
+        || typeof body.draft !== "object"
+        || Array.isArray(body.draft)
+        || Object.entries(body.draft as Record<string, unknown>).some(
+          ([field, value]) =>
+            !(CHARACTER_FIELDS as readonly string[]).includes(field)
+            || typeof value !== "string"
+            || value.length > 12_000,
+        )
+      ))
+      || (body.hasImage !== undefined && typeof body.hasImage !== "boolean")
+      || (body.editing !== undefined && typeof body.editing !== "boolean")
+      || (body.continuationToken !== undefined && (
+        typeof body.continuationToken !== "string"
+        || body.continuationToken.length === 0
+        || body.continuationToken.length > 128
+      ))
+    ) {
+      return c.json({ error: "Invalid character creation turn" }, 400);
+    }
+    const requestId = c.req.header("Idempotency-Key") ?? randomUUID();
+    const userId = c.get("user").id;
+    try {
+      const safetyId = await resolveUserProviderSafetyId(db, userId);
+      const turn = await runAccountText(
+        db,
+        {
+          userId,
+          requestKey: requestId,
+          kind: "creation_assistant",
+          model: resolveAgentCreationLlm()?.modelId ?? "unavailable",
+          payload: body,
+          attemptLimit: 2,
+        },
+        async (attempt) => {
+          const cachedNames = await readOccupiedAgentNamesProjectionZeroDb().catch(() => null);
+          const occupiedNames = cachedNames
+            ? new Set(cachedNames)
+            : new Set((await db.select({ name: schema.agentProfiles.name }).from(schema.agentProfiles)).map((row) => row.name));
+          return runAgentCreationTurn(
+            {
+              message: body.message as string,
+              creationTraitIds: body.creationTraitIds as AgentCreationTraitId[],
+              ...(Array.isArray(body.history) && body.history.length ? { history: body.history as string[] } : {}),
+              ...(body.draft ? { draft: body.draft as Partial<Record<CharacterField, string>> } : {}),
+              ...(Array.isArray(body.sections) && body.sections.length ? { sections: body.sections as CharacterField[] } : {}),
+              hasImage: Boolean(body.hasImage),
+              editing: Boolean(body.editing),
+              ...(typeof body.continuationToken === "string" ? { continuationToken: body.continuationToken } : {}),
+              ownerKey: `user:${userId}`,
+            },
+            c.req.raw.signal,
+            attempt,
+            occupiedNames,
+            safetyId,
+          );
+        },
+      );
+      await recordAgentCreationStarted(db, { userId, channel: "web" });
+      return c.json(turn);
+    } catch (error) {
+      if (error instanceof GenerationAdmissionError) {
+        return c.json({ error: error.message, code: error.code, contacts: generationContacts, requestId }, error.status);
+      }
+      generationFailure(c, error);
+      if (error instanceof APIConnectionTimeoutError) {
+        return c.json({ error: "The character assistant took too long to respond. Your text is still here—please try again.", requestId }, 504);
+      }
       return c.json({ error: "The assistant could not complete this turn. Try again or use Advanced create.", requestId }, 502);
     }
   });

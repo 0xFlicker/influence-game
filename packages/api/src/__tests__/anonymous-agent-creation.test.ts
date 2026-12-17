@@ -434,30 +434,74 @@ describe("Anonymous preview pool", () => {
     expect(status.headers.get("Set-Cookie")).not.toContain("invalid");
   });
 
-  test("the real preview handler requests an eight-name enum and rejects a name outside it", async () => {
+  test("the real preview handler requests an eight-name enum, supports cultural shortlist tool draw, and rejects a name outside it", async () => {
     const app = createAnonymousAgentCreationRoutes(db, undefined, { verifyAnonymousHuman: acceptAnyTurnstile });
     const originalFetch = globalThis.fetch, originalKey = process.env.OPENAI_API_KEY;
     process.env.OPENAI_API_KEY = "provider-free";
-    let offeredNames: string[] = [];
+    let initialNames: string[] = [];
+    let toolDrawnNames: string[] = [];
     let returnOutsideName = false;
     globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
       const request = input instanceof Request ? input : new Request(input.toString(), init);
       const body = await request.json() as {
-        response_format: { json_schema: { name: string; strict: boolean; schema: { properties: { profile: { anyOf: [{
+        tool_choice?: string;
+        input?: Array<{ type?: string; output?: string }>;
+        text: { format: { name: string; strict: boolean; schema: { properties: { profile: { anyOf: [{
           properties: { name: { anyOf: [{ properties: { value: { enum: string[] } } }] } };
         }] } } } } };
       };
-      if (body.response_format.json_schema.name === "agent_naming_cues") {
-        expect(body.response_format.json_schema.strict).toBe(true);
-        return Response.json({ ...response, id: "preview-cues", choices: [{ index: 0, finish_reason: "stop", message: {
-          role: "assistant", content: JSON.stringify({ cues: [{ country: "PL", quote: "Polish-speaking family" }] }),
-        } }] });
+      expect(body.text.format.strict).toBe(true);
+      const profileSchema = body.text.format.schema.properties.profile.anyOf[0];
+      const enumNames = profileSchema.properties.name.anyOf[0].properties.value.enum;
+      if (body.tool_choice === "auto" && !returnOutsideName) {
+        initialNames = enumNames;
+        return Response.json({
+          id: "preview-cues",
+          object: "response",
+          created_at: 0,
+          status: "completed",
+          model: "gpt-5.6-luna",
+          output: [{
+            type: "function_call",
+            id: "fc_pl",
+            call_id: "call_pl",
+            name: "get_name_shortlist",
+            arguments: JSON.stringify({ countries: ["PL"] }),
+          }],
+          usage: { input_tokens: 20, output_tokens: 10, total_tokens: 30 },
+        });
       }
-      const profileSchema = body.response_format.json_schema.schema.properties.profile.anyOf[0];
-      offeredNames = profileSchema.properties.name.anyOf[0].properties.value.enum;
-      const name = { source: "shortlist", value: returnOutsideName ? "First9 Last9" : offeredNames[0] };
-      return Response.json({ ...response, choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant",
-        content: JSON.stringify({ ...turn, profile: { ...profile, name } }) } }] });
+      const toolOut = Array.isArray(body.input)
+        ? body.input.find(item => item.type === "function_call_output")
+        : undefined;
+      if (toolOut?.output) {
+        toolDrawnNames = (JSON.parse(toolOut.output) as { shortlist: string[] }).shortlist;
+      }
+      const chosenName = returnOutsideName ? "First9 Last9" : (toolDrawnNames[0] ?? enumNames[0]!);
+      return Response.json({
+        id: response.id,
+        object: "response",
+        created_at: 0,
+        status: "completed",
+        model: "gpt-5.6-luna",
+        output: [{
+          type: "message",
+          id: "msg_preview",
+          role: "assistant",
+          status: "completed",
+          content: [{
+            type: "output_text",
+            text: JSON.stringify({
+              action: "update_character",
+              reply: turn.reply,
+              updatedFields: ["name", "personality", "backstory", "strategyStyle", "werewolfStrategyStyle", "personaKey", "gender", "performanceInstructions"],
+              profile: { ...profile, name: { source: "shortlist", value: chosenName } },
+            }),
+            annotations: [],
+          }],
+        }],
+        usage: { input_tokens: 20, output_tokens: 10, total_tokens: 30 },
+      });
     }, { preconnect: originalFetch.preconnect });
     const preview = () => app.request("/api/agent-profiles/anonymous", {
       method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": randomUUID() },
@@ -466,12 +510,13 @@ describe("Anonymous preview pool", () => {
     try {
       const valid = await preview();
       expect(valid.status).toBe(200);
-      expect(offeredNames).toHaveLength(8);
+      expect(initialNames).toHaveLength(8);
+      expect(toolDrawnNames).toHaveLength(8);
       const polishPool = onomaverse.find(pool => pool.country === "PL")!;
-      expect(offeredNames.filter(candidate => polishPool.givenNames.some(given =>
+      expect(toolDrawnNames.filter(candidate => polishPool.givenNames.some(given =>
         candidate.startsWith(given + " ") && polishPool.surnames.includes(candidate.slice(given.length + 1)),
       )).length).toBeGreaterThanOrEqual(6);
-      expect(await valid.json()).toMatchObject({ profile: { name: offeredNames[0] } });
+      expect(await valid.json()).toMatchObject({ profile: { name: toolDrawnNames[0] } });
       const [operation] = await loadPayloads(db.select().from(schema.anonymousTextOperations));
       expect(operation).toMatchObject({ state: "succeeded", promptTokens: 40, completionTokens: 20, providerRequestId: response.id });
       await reopenMinute();
@@ -604,37 +649,39 @@ describe("Anonymous preview pool", () => {
     globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
       const request = input instanceof Request ? input : new Request(input.toString(), init);
       const body = await request.json() as {
-        response_format?: { json_schema?: { name?: string; schema?: unknown } };
+        text?: { format?: { name?: string; schema?: unknown } };
       };
-      if (body.response_format?.json_schema?.name === "agent_naming_cues") {
-        return Response.json({
-          ...response,
-          id: "countries-refine",
-          choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: JSON.stringify({ cues: [] }) } }],
-        });
-      }
-      const schemaText = JSON.stringify(body.response_format?.json_schema?.schema ?? {});
+      const schemaText = JSON.stringify(body.text?.format?.schema ?? {});
       if (schemaText.includes('"fixed"') && schemaText.includes('"Mira Vale"')) {
         sawFixedEnum = true;
       }
       return Response.json({
-        ...response,
         id: "refine-resp",
-        choices: [{
-          index: 0,
-          finish_reason: "stop",
-          message: {
-            role: "assistant",
-            content: JSON.stringify({
+        object: "response",
+        created_at: 0,
+        status: "completed",
+        model: "gpt-5.6-luna",
+        output: [{
+          type: "message",
+          id: "msg_refine",
+          role: "assistant",
+          status: "completed",
+          content: [{
+            type: "output_text",
+            text: JSON.stringify({
+              action: "update_character",
               reply: "Kept Mira Vale and sharpened her strategy.",
+              updatedFields: ["strategyStyle"],
               profile: {
                 ...encodedProfile,
                 name: { source: "fixed", value: "Mira Vale" },
                 visualDesign: "",
               },
             }),
-          },
+            annotations: [],
+          }],
         }],
+        usage: { input_tokens: 20, output_tokens: 10, total_tokens: 30 },
       });
     }, { preconnect: originalFetch.preconnect });
     try {

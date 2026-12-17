@@ -677,42 +677,37 @@ a {
 }
 
 .agent-creation-composer {
-  background: rgb(28 21 37 / 0.85);
-  border-color: rgb(211 179 118 / 0.52);
-  box-shadow: 0 0 0 1px rgb(211 179 118 / 0.08);
+  background: transparent;
+  border: 0;
+  box-shadow: none;
 }
 
 .agent-creation-composer::placeholder {
-  color: rgb(232 232 240 / 0.58);
-}
-
-.agent-creation-composer:hover {
-  border-color: rgb(225 194 137 / 0.72);
+  color: rgb(232 232 240 / 0.56);
 }
 
 .agent-creation-composer:focus {
-  background: rgb(34 25 44 / 0.95);
-  border-color: rgb(236 204 148 / 0.92);
-  box-shadow: 0 0 0 3px rgb(211 179 118 / 0.2);
+  background: transparent;
+  border: 0;
+  box-shadow: none;
 }
 
 .agent-creation-composer:disabled {
-  background: rgb(16 13 20 / 0.62);
-  border-style: dashed;
-  border-color: rgb(211 179 118 / 0.24);
+  background: transparent;
+  border: 0;
   box-shadow: none;
-  opacity: 0.62;
+  opacity: 0.72;
   cursor: not-allowed;
 }
 
 .agent-creation-composer:disabled::placeholder {
-  color: rgb(235 214 178 / 0.72);
+  color: rgb(235 214 178 / 0.78);
   font-style: italic;
 }
 
 @media (max-height: 760px) {
   .agent-creation-stage {
-    min-height: 24rem;
+    min-height: 0;
   }
 
   .agent-creation-empty {

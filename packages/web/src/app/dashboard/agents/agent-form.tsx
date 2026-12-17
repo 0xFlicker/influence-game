@@ -47,6 +47,7 @@ import {
   generateAnonymousCharacter,
   generateAnonymousVisualDesign,
   getAnonymousCharacterUsage,
+  runAgentCreationTurn,
   type AgentGender,
   type CharacterImageDraft,
   type AgentProfileWriteParams,
@@ -1385,19 +1386,32 @@ export function AgentForm({
   async function handleAnonymousMessage(
     message: string,
     turnstileToken?: string,
-    context?: { history: string[]; draft: CharacterChatProfile },
+    context?: {
+      history: string[];
+      draft: CharacterChatProfile;
+      sections?: CharacterField[];
+      continuationToken?: string;
+    },
   ) {
-    setGeneratingFields([...CHARACTER_FIELDS]);
+    setGeneratingFields(
+      context?.sections?.length ? [...context.sections] : [...CHARACTER_FIELDS],
+    );
     setProfileGenerating(true);
     try {
-      const hasExistingSoul = Boolean(
-        context?.draft?.personality?.trim() || context?.draft?.name?.trim(),
+      const hasExistingDraft = Boolean(
+        context?.draft?.personality?.trim() ||
+          context?.draft?.backstory?.trim() ||
+          context?.draft?.name?.trim(),
       );
       const turn = await generateAnonymousCharacter(message, creationTraitIds, {
         turnstileToken,
         stage: "soul",
         ...(context?.history?.length ? { history: context.history } : {}),
-        ...(hasExistingSoul && context?.draft ? { draft: context.draft } : {}),
+        ...(hasExistingDraft && context?.draft ? { draft: context.draft } : {}),
+        ...(context?.sections?.length ? { sections: context.sections } : {}),
+        ...(context?.continuationToken
+          ? { continuationToken: context.continuationToken }
+          : {}),
       });
       setHumanSessionValid(true);
       if (turn.usage) {
@@ -1411,7 +1425,13 @@ export function AgentForm({
         });
       }
       if (turn.profile) applyGeneratedCharacter(turn.profile);
-      return { reply: turn.reply, hasCharacter: Boolean(turn.profile) };
+      return {
+        action: turn.action,
+        reply: turn.reply,
+        hasCharacter: Boolean(turn.profile),
+        visualDesign: turn.profile?.visualDesign,
+        continuationToken: turn.continuationToken,
+      };
     } catch (error) {
       if (
         error instanceof ApiError &&
@@ -1429,6 +1449,69 @@ export function AgentForm({
         setHumanSessionValid(false);
       }
       throw error;
+    } finally {
+      setProfileGenerating(false);
+    }
+  }
+
+  function hasPendingReferenceRequest() {
+    const savedReference = draftStorageKey
+      ? readEditorStorage(`${draftStorageKey}:visual-reference`)
+      : null;
+    return Boolean(
+      referenceRequest.current ||
+        referenceBusy ||
+        (savedReference?.ok && savedReference.value),
+    );
+  }
+
+  async function handleSignedInCreationTurn(input: {
+    message: string;
+    creationTraitIds: AgentCreationTraitId[];
+    history: string[];
+    draft: CharacterChatProfile;
+    sections: CharacterField[];
+    hasImage: boolean;
+    editing: boolean;
+    continuationToken?: string;
+  }) {
+    setGeneratingFields(
+      input.sections.length ? [...input.sections] : [...CHARACTER_FIELDS],
+    );
+    setProfileGenerating(true);
+    try {
+      const hasExistingDraft = Boolean(
+        input.draft.personality.trim() ||
+          input.draft.backstory.trim() ||
+          input.draft.name.trim(),
+      );
+      const turn = await runAgentCreationTurn({
+        message: input.message,
+        creationTraitIds: input.creationTraitIds,
+        ...(input.history.length ? { history: input.history } : {}),
+        ...(hasExistingDraft ? { draft: input.draft } : {}),
+        ...(input.sections.length ? { sections: input.sections } : {}),
+        hasImage: input.hasImage,
+        editing: input.editing,
+        ...(input.continuationToken
+          ? { continuationToken: input.continuationToken }
+          : {}),
+      });
+      const isVisualAction =
+        turn.action === "bring_to_life" || turn.action === "revise_image";
+      if (
+        turn.profile &&
+        !(isVisualAction && (imageGenerationBlocked || hasPendingReferenceRequest()))
+      ) {
+        applyGeneratedCharacter(turn.profile);
+      }
+      return {
+        action: turn.action,
+        reply: turn.reply,
+        hasCharacter: Boolean(turn.profile),
+        visualDesign: turn.profile?.visualDesign,
+        continuationToken: turn.continuationToken,
+      };
     } finally {
       setProfileGenerating(false);
     }
@@ -1474,11 +1557,53 @@ export function AgentForm({
   async function handlePrepareVisualReveal(input: {
     creationTraitIds: AgentCreationTraitId[];
     visualNote: string;
+    precomputedVisualDesign?: string;
   }) {
     const savedInput = {
       creationTraitIds: [...input.creationTraitIds],
       visualNote: input.visualNote,
     };
+    const precomputed = input.precomputedVisualDesign?.trim() ?? "";
+
+    if (precomputed) {
+      pendingVisualInputsRef.current = null;
+      setVisualDesign(precomputed);
+      setVisualPrepassStatus("ready");
+      setVisualPrepassError(null);
+      pendingVisualPrepassRef.current = Promise.resolve(precomputed);
+
+      if (anonymous) {
+        saveLocalDraft();
+        preservePendingCreationRef.current = true;
+        pendingRevealAfterAuthRef.current = true;
+        setOnboardingSignupOpen(true);
+        return;
+      }
+
+      if (imageGenerationBlocked) {
+        generations.refresh();
+        return;
+      }
+      if (hasPendingReferenceRequest()) {
+        setAiError("image_pending");
+        throw new Error("An image request is already in progress for this draft.");
+      }
+      setCreationTraitIds([]);
+      if (!isEditing) {
+        setRevealStageOpen(true);
+      }
+      await generateReference(
+        {
+          name: name.trim() || "Contestant",
+          personaKey: personaKey ?? "",
+          performanceInstructions,
+          visualDesign: precomputed,
+        },
+        "create",
+      );
+      return;
+    }
+
     pendingVisualInputsRef.current = savedInput;
     const prepassRun = runVisualDesignPrepass(savedInput);
     const prepassPromise = prepassRun.then((result) =>
@@ -2721,6 +2846,12 @@ export function AgentForm({
   );
 
   const workspaceHidden = (onboardingSignupOpen && anonymous) || revealStageOpen;
+  const streamlinedGuidedCreate =
+    guided &&
+    !isEditing &&
+    !fullBodyReferenceUrl &&
+    !candidateImage &&
+    !focusedEntry;
   const revealAcceptLabel = draftScope.startsWith("create:daily_free:")
     ? "Accept & enter Season 1 →"
     : submitLabel
@@ -2864,6 +2995,7 @@ export function AgentForm({
       data-entry-artwork={focusedEntry || undefined}
       data-entry-preview={focusedEntry ? Boolean(fullBodyReferenceUrl || candidateImage || referenceBusy) : undefined}
       data-mode={guided ? "guided" : "advanced"}
+      data-streamlined-create={streamlinedGuidedCreate || undefined}
       data-has-art={Boolean(
         fullBodyReferenceUrl || avatarUrl || candidateImage || referenceBusy,
       )}
@@ -2883,6 +3015,18 @@ export function AgentForm({
         <header className={styles.heading} hidden={focusedEntry}>
           <h1>{name || (isEditing ? "Edit agent" : "Create your agent")}</h1>
           <div className={styles.headerActions}>
+            {streamlinedGuidedCreate && activityCount > 0 && (
+              <button
+                type="button"
+                className={styles.activityTrigger}
+                aria-label="Activity"
+                aria-haspopup="dialog"
+                aria-expanded={activityOpen}
+                onClick={() => setActivityOpen(true)}
+              >
+                Activity <span>{activityCount}</span>
+              </button>
+            )}
             <div className={styles.modes} aria-label="Editing mode">
               <button
                 type="button"
@@ -3442,18 +3586,38 @@ export function AgentForm({
                   personaKey: personaKey ?? "",
                   gender,
                 }}
-                onGenerate={async (message, sections, images) =>
-                  Boolean(await handleGenerate({ message, sections, images }))
-                }
-                onAppearance={async (message, operation) =>
-                  Boolean(
+                onCreationTurn={handleSignedInCreationTurn}
+                onAppearance={async (message, operation, precomputedVisualDesign) => {
+                  if (precomputedVisualDesign?.trim()) {
+                    if (imageGenerationBlocked) {
+                      generations.refresh();
+                      return false;
+                    }
+                    if (hasPendingReferenceRequest()) {
+                      setAiError("image_pending");
+                      return false;
+                    }
+                    const finalDesign = precomputedVisualDesign.trim();
+                    setVisualDesign(finalDesign);
+                    await generateReference(
+                      {
+                        name: name.trim() || "Contestant",
+                        personaKey: personaKey ?? "",
+                        performanceInstructions,
+                        visualDesign: finalDesign,
+                      },
+                      operation,
+                    );
+                    return true;
+                  }
+                  return Boolean(
                     await handleGenerate({
                       message,
                       appearance: true,
                       imageOperation: operation,
                     }),
-                  )
-                }
+                  );
+                }}
                 busy={profileGenerating || uploading}
                 updatingFields={updatingFields}
                 blocked={
@@ -3474,7 +3638,7 @@ export function AgentForm({
                 }
                 onIssue={setAiError}
                 editing={isEditing}
-                preferences={guided ? preferences : null}
+                preferences={guided && !streamlinedGuidedCreate ? preferences : null}
               />
             </div>
             <div
@@ -4119,7 +4283,7 @@ export function AgentForm({
           />
         )}
         <footer className={styles.editorFooter} aria-label="Editor actions"
-          hidden={focusedEntry && !dirty && !activityCount && !activeIssue && !referenceBusy && !pendingRestore && !restoreAlternatives}>
+          hidden={streamlinedGuidedCreate || (focusedEntry && !dirty && !activityCount && !activeIssue && !referenceBusy && !pendingRestore && !restoreAlternatives)}>
           <div className={styles.footerStatus}>
             {activeIssue && !reviewOpen && !activityOpen ? (
               issueNotice
