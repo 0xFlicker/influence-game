@@ -27,7 +27,7 @@ const faqItems: [string, string][] = [
   ],
   [
     "How does my character join Season 1?",
-    "Finish your contestant’s full-body artwork and publish them from the creator. Season 1 stays pinned as your destination so you can step straight onto the roster.",
+    "Finish your contestant’s full-body artwork and publish them from the creator. Your contestant can join the Season 1 queue immediately after creation.",
   ],
 ];
 
