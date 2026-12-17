@@ -242,6 +242,13 @@ export function AgentCreationChat({
   const showIngredients = stage === "character" || stage === "appearance";
   const hasIngredients = showIngredients && creationTraitIds.length > 0;
   const working = pending || busy || visualPrepassBusy;
+  const autoSendStarting = Boolean(
+    autoSendRequest &&
+      !ended &&
+      !(anonymous && anonymousUsed) &&
+      (!anonymous || !siteKey || humanSessionValid || Boolean(autoSendRequest.turnstileToken)),
+  );
+  const composerBusy = working || autoSendStarting;
   const isActTwoVisualPick =
     stage === "appearance" && !editing && !hasImage && Boolean(onPrepareVisualReveal);
   const showInlineHumanCheck =
@@ -843,19 +850,23 @@ export function AgentCreationChat({
             <div className="relative">
               <textarea
                 id="agent-creation-message"
-                data-updating={working || undefined}
+                data-updating={composerBusy || undefined}
+                disabled={composerBusy}
+                aria-busy={composerBusy || undefined}
                 ref={composer}
                 aria-label="Message the character assistant"
                 placeholder={
-                  sections.length
-                    ? `What would you like to change about ${sections.map((section) => labels[section].toLowerCase()).join(" and ")}…`
-                    : isActTwoVisualPick
-                      ? "Optional: add a sentence about their outfit, vibe, or signature detail…"
-                      : stage === "appearance" || stage === "portrait"
-                        ? "Describe their look…"
-                        : "Tell me about your character…"
+                  composerBusy
+                    ? "Generating…"
+                    : sections.length
+                      ? `What would you like to change about ${sections.map((section) => labels[section].toLowerCase()).join(" and ")}…`
+                      : isActTwoVisualPick
+                        ? "Optional: add a sentence about their outfit, vibe, or signature detail…"
+                        : stage === "appearance" || stage === "portrait"
+                          ? "Describe their look…"
+                          : "Tell me about your character…"
                 }
-                value={input}
+                value={composerBusy ? "" : input}
                 maxLength={1400}
                 onInput={(event) => setInput(event.currentTarget.value)}
                 onKeyDown={(event) => {

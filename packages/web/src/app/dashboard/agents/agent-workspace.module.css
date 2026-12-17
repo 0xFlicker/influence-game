@@ -975,6 +975,13 @@
   border-color: #ab8b5e;
   border-radius: 8px;
 }
+.content :global(.agent-creation-composer:disabled) {
+  background: rgba(16, 13, 11, 0.58);
+  border-style: dashed;
+  border-color: rgba(171, 139, 94, 0.34);
+  opacity: 0.6;
+  cursor: not-allowed;
+}
 .content :global(.agent-creation-dock label) {
   margin-bottom: 4px;
 }

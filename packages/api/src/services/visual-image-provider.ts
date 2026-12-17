@@ -34,6 +34,8 @@ export function adaptPromptForOpaqueProvider(prompt: string, background: "opaque
   return `${prompt}\nBackground: ${OPAQUE_CUTOUT_BACKDROP}.`;
 }
 
+export type VisualImageThinkingLevel = "minimal" | "medium" | "high";
+
 export interface VisualImageRequest {
   operation: "create" | "edit";
   background: "opaque" | "transparent";
@@ -42,6 +44,8 @@ export interface VisualImageRequest {
   height: number;
   references: readonly Uint8Array[];
   imageModel?: VisualImageModelId;
+  imageSize?: "1K" | "2K";
+  thinkingLevel?: VisualImageThinkingLevel;
 }
 export const VISUAL_IMAGE_QUALITY = "medium" as const;
 
@@ -64,7 +68,7 @@ export function visualPrimaryProvider(request: Record<string, unknown> | null | 
   return "openai";
 }
 
-export function visualImageSettings(request: Pick<VisualImageRequest, "operation" | "background" | "imageModel">) {
+export function visualImageSettings(request: Pick<VisualImageRequest, "operation" | "background" | "imageModel" | "imageSize" | "thinkingLevel">) {
   const effectiveModel = request.imageModel ?? DEFAULT_VISUAL_IMAGE_MODEL;
   if (visualImageModelProvider(effectiveModel) === "openai") {
     return { model: request.operation === "edit" ? "gpt-image-2.6-sunburst" : "gpt-image-2.6-flare", quality: VISUAL_IMAGE_QUALITY, background: request.background };
@@ -72,7 +76,8 @@ export function visualImageSettings(request: Pick<VisualImageRequest, "operation
   return {
     provider: "google" as const,
     model: effectiveModel.slice("google:".length),
-    quality: "2K" as const,
+    quality: (request.imageSize ?? "2K") as "1K" | "2K",
+    ...(request.thinkingLevel ? { thinkingLevel: request.thinkingLevel } : {}),
     background: request.background,
   };
 }
@@ -145,7 +150,7 @@ export async function generateVisualImage(
 }
 
 export function googleImageFormat(
-  request: Pick<VisualImageRequest, "width" | "height" | "references"> & { background?: "opaque" | "transparent" },
+  request: Pick<VisualImageRequest, "width" | "height" | "references" | "imageSize"> & { background?: "opaque" | "transparent" },
   model?: string,
 ): {
   type: "image";
@@ -155,7 +160,7 @@ export function googleImageFormat(
   background?: "opaque" | "transparent";
 } {
   const { width, height, references } = request;
-  const image_size: "1K" | "2K" = width <= 1024 && height <= 1024 ? "1K" : "2K";
+  const image_size: "1K" | "2K" = request.imageSize ?? (width <= 1024 && height <= 1024 ? "1K" : "2K");
   const ratio = width / height;
   let aspect_ratio: string | undefined;
   if (width === height) aspect_ratio = "1:1";
@@ -250,6 +255,7 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
       stream: false,
       background: false,
       ...(usesV1Beta && normalizedSafetyId && { labels: { safety_identifier: normalizedSafetyId } }),
+      ...(request.thinkingLevel && { generation_config: { thinking_level: request.thinkingLevel } }),
       response_format: googleImageFormat(request, model),
     });
   }

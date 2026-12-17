@@ -292,6 +292,35 @@ describe("public identity onboarding model", () => {
     expect(deferrable).toContain("Not now");
   });
 
+  it("keeps handle empty until the player starts typing and explains it can be changed later", () => {
+    const empty = createIdentityFormState({ displayName: "", handle: null });
+    expect(empty.displayName).toBe("");
+    expect(empty.handle).toBe("");
+
+    const typed = changeIdentityDisplayName(empty, "Nova");
+    expect(typed.handle).toBe("nova");
+    const cleared = changeIdentityDisplayName(typed, "   ");
+    expect(cleared.handle).toBe("");
+
+    const rendered = renderToString(createElement(PublicIdentityOnboarding, {
+      identity: {
+        publicId: "8d91d5d0-bb3f-4559-a51a-64e1d2236f21",
+        handle: null,
+        displayName: "",
+        publicIdentityOnboarding: {
+          state: "required" as const,
+          diagnosticCode: null,
+        },
+      },
+      onSaved: () => undefined,
+      onDismiss: () => undefined,
+    }));
+    expect(rendered).toContain('placeholder="Player"');
+    expect(rendered).toContain('placeholder="player"');
+    expect(rendered).not.toContain('placeholder="Flick"');
+    expect(rendered).toContain("you can change your name or handle later");
+  });
+
   it("submits the public profile form when an input triggers form submission", () => {
     const rendered = renderToString(createElement(PublicIdentityOnboarding, {
       identity: {

@@ -10,6 +10,7 @@ import {
   sampleCurtainAperture,
 } from "@/components/onboarding/curtain-aperture";
 import { ContestantRevealStage } from "@/components/onboarding/contestant-reveal-stage";
+import { observeCharacterReferenceJob } from "@/app/dashboard/agents/character-reference-stream";
 
 const globalKeys = [
   "window",
@@ -441,5 +442,141 @@ describe("ContestantRevealStage", () => {
     await waitFor(() => expect(stage.getAttribute("data-reveal-phase")).toBe("revealed"));
     expect(view.container.querySelector('[data-curtain-composite="visible"]')).toBeTruthy();
     expect(view.getByRole("button", { name: "Accept & enter Season 1 →" })).toBeTruthy();
+  });
+
+  test("slows stage1 playbackRate to 0.85 only while waiting on portrait and restores 1.0 when ready", async () => {
+    const makeTree = (candidateImageUrl: string | null) => (
+      <InfluenceAuthContext.Provider value={AUTH_STATE}>
+        <ContestantRevealStage
+          characterName="Orin Vance"
+          gender="male"
+          candidateImageUrl={candidateImageUrl}
+          acceptLabel="Accept & enter Season 1 →"
+          voiceId={PLAYER_VOICES[0].id}
+          onVoiceChange={() => {}}
+          modelPreference="default"
+          onModelPreferenceChange={() => {}}
+          onAccept={() => {}}
+          onTryAnotherLook={() => {}}
+          onRefineInStudio={() => {}}
+        />
+      </InfluenceAuthContext.Provider>
+    );
+
+    const view = render(makeTree(null));
+    const stage1 = view.container.querySelector('video[data-stage-video="stage1"]') as HTMLVideoElement;
+    expect(stage1).toBeTruthy();
+    await waitFor(() => expect(stage1.playbackRate).toBe(0.85));
+
+    view.rerender(makeTree("/avatars/personas/full-body-v1/deceiver.webp"));
+    await waitFor(() => expect(stage1.playbackRate).toBe(1));
+  });
+
+  test("observeCharacterReferenceJob streams SSE early preview then final result and falls back to GET polling", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      const encoder = new TextEncoder();
+      const snapshots: Array<{ status: string; stage: string; url?: string | null }> = [];
+      globalThis.fetch = Object.assign(
+        async () =>
+          new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.enqueue(
+                  encoder.encode(
+                    `event: status\ndata: ${JSON.stringify({
+                      status: "processing",
+                      stage: "portrait",
+                      error: null,
+                      errorCode: null,
+                      retryable: false,
+                      createdAt: "2026-12-17T00:00:00Z",
+                      result: { fullBodyReferenceUrl: "/api/draft-images/preview.webp", avatarUrl: null },
+                    })}\n\n`,
+                  ),
+                );
+                controller.enqueue(
+                  encoder.encode(
+                    `event: status\ndata: ${JSON.stringify({
+                      status: "ready",
+                      stage: "review",
+                      error: null,
+                      errorCode: null,
+                      retryable: false,
+                      createdAt: "2026-12-17T00:00:00Z",
+                      result: {
+                        fullBodyReferenceUrl: "/api/draft-images/preview.webp",
+                        avatarUrl: "/api/draft-images/avatar.webp",
+                      },
+                    })}\n\n`,
+                  ),
+                );
+                controller.close();
+              },
+            }),
+            { headers: { "Content-Type": "text/event-stream" } },
+          ),
+        { preconnect: originalFetch.preconnect },
+      );
+
+      const terminal = await observeCharacterReferenceJob<{
+        fullBodyReferenceUrl: string;
+        avatarUrl: string | null;
+      }>({
+        requestId: "req-sse-1",
+        deadlineMs: Date.now() + 10_000,
+        isCurrent: () => true,
+        onSnapshot: (snap) => {
+          snapshots.push({
+            status: snap.status,
+            stage: snap.stage,
+            url: snap.result?.fullBodyReferenceUrl ?? null,
+          });
+        },
+      });
+
+      expect(snapshots).toEqual([
+        { status: "processing", stage: "portrait", url: "/api/draft-images/preview.webp" },
+        { status: "ready", stage: "review", url: "/api/draft-images/preview.webp" },
+      ]);
+      expect(terminal?.result?.avatarUrl).toBe("/api/draft-images/avatar.webp");
+
+      // Fallback to GET polling when SSE endpoint returns 404.
+      let calls = 0;
+      globalThis.fetch = Object.assign(
+        async (input: string | URL | Request) => {
+          calls += 1;
+          if (String(input).endsWith("/events")) {
+            return new Response("Not found", { status: 404 });
+          }
+          return Response.json({
+            status: "ready",
+            stage: "review",
+            error: null,
+            errorCode: null,
+            retryable: false,
+            createdAt: "2026-12-17T00:00:00Z",
+            result: { fullBodyReferenceUrl: "/api/draft-images/polled.webp", avatarUrl: "/api/draft-images/a.webp" },
+          });
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+
+      const fallback = await observeCharacterReferenceJob<{
+        fullBodyReferenceUrl: string;
+        avatarUrl: string | null;
+      }>({
+        requestId: "req-poll-1",
+        deadlineMs: Date.now() + 10_000,
+        isCurrent: () => true,
+        onSnapshot: () => {},
+        pollIntervalMs: 10,
+      });
+
+      expect(calls).toBe(2);
+      expect(fallback?.result?.fullBodyReferenceUrl).toBe("/api/draft-images/polled.webp");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

@@ -143,6 +143,60 @@
   }
 }
 
+.curtainSpotlightSweep {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse 32% 48% at 44% 38%, rgba(244, 212, 152, 0.2), transparent 72%),
+    radial-gradient(ellipse 28% 44% at 58% 42%, rgba(230, 184, 118, 0.14), transparent 74%);
+  mix-blend-mode: screen;
+  animation: curtainSweep 6.5s ease-in-out infinite alternate;
+}
+
+@keyframes curtainSweep {
+  0% {
+    transform: translateX(-3.5%) scale(0.98);
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.92;
+  }
+  100% {
+    transform: translateX(3.5%) scale(1.03);
+    opacity: 0.55;
+  }
+}
+
+.backstageMotes {
+  position: absolute;
+  left: 24%;
+  right: 24%;
+  top: 22%;
+  bottom: 24%;
+  z-index: 4;
+  pointer-events: none;
+  background:
+    radial-gradient(circle at 26% 68%, rgba(247, 224, 174, 0.34) 0 1.5px, transparent 3px),
+    radial-gradient(circle at 41% 46%, rgba(247, 224, 174, 0.28) 0 1.5px, transparent 3px),
+    radial-gradient(circle at 59% 62%, rgba(247, 224, 174, 0.32) 0 1.5px, transparent 3px),
+    radial-gradient(circle at 71% 38%, rgba(247, 224, 174, 0.24) 0 1.5px, transparent 3px),
+    radial-gradient(ellipse 48% 36% at 50% 82%, rgba(235, 212, 178, 0.14), transparent 72%);
+  animation: moteDrift 9s ease-in-out infinite alternate;
+}
+
+@keyframes moteDrift {
+  0% {
+    transform: translateY(2%) translateX(-1.5%);
+    opacity: 0.4;
+  }
+  100% {
+    transform: translateY(-2.5%) translateX(1.5%);
+    opacity: 0.85;
+  }
+}
+
 .stageMist {
   position: absolute;
   left: 22%;
@@ -741,6 +795,8 @@
 
 @media (prefers-reduced-motion: reduce) {
   .footlightShimmer,
+  .curtainSpotlightSweep,
+  .backstageMotes,
   .stageMist,
   .whisperDot,
   .drawerVisible,

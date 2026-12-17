@@ -20,12 +20,15 @@ export function createIdentityFormState(identity: {
   displayName: string;
   handle: string | null;
 }): PublicIdentityFormState {
+  const initialDisplayName =
+    identity.displayName === "Anonymous" ? "" : identity.displayName.trim();
   return {
     persistedDisplayName: identity.displayName,
     persistedHandle: identity.handle,
-    displayName: identity.displayName === "Anonymous" ? "" : identity.displayName,
-    handle: identity.handle
-      ?? (identity.displayName === "Anonymous" ? "" : derivePublicHandle(identity.displayName)),
+    displayName: initialDisplayName,
+    handle:
+      identity.handle ??
+      (initialDisplayName ? derivePublicHandle(initialDisplayName) : ""),
     handleDirty: identity.handle !== null,
     status: "idle",
     error: null,
@@ -41,7 +44,11 @@ export function changeIdentityDisplayName(
   return {
     ...state,
     displayName,
-    handle: state.handleDirty ? state.handle : derivePublicHandle(displayName),
+    handle: state.handleDirty
+      ? state.handle
+      : displayName.trim()
+        ? derivePublicHandle(displayName)
+        : "",
     status: "idle",
     error: null,
     collisionSuggestion: null,

@@ -10,6 +10,7 @@ import {
   type VisualPrepassStatus,
 } from "@/components/onboarding-signup-gate";
 import { ContestantRevealStage } from "@/components/onboarding/contestant-reveal-stage";
+import { observeCharacterReferenceJob } from "./character-reference-stream";
 import {
   AgentGenerations,
   useAgentGenerations,
@@ -570,11 +571,16 @@ export function AgentForm({
   );
   const [unfinishedReplacement, setUnfinishedReplacement] = useState(false);
   const [generationNotice, setGenerationNotice] = useAgentIssue("assistant");
+  const [referencePreviewUrl, setReferencePreviewUrl] = useState<string | null>(null);
+  const [awaitingPortraitFinalize, setAwaitingPortraitFinalize] = useState(false);
+  const referenceStreamAbortRef = useRef<AbortController | null>(null);
+  const pendingReferencePromiseRef = useRef<Promise<CharacterImageDraft | null> | null>(null);
   const generationBusy = profileGenerating || referenceBusy;
   useEffect(
     () => () => {
       generationEpoch.current += 1;
       referenceEpoch.current += 1;
+      referenceStreamAbortRef.current?.abort();
     },
     [],
   );
@@ -2140,6 +2146,7 @@ export function AgentForm({
   async function retrySelectedJob(id = imageRequest) {
     if (!id) return;
     setReferenceBusy(true);
+    setReferencePreviewUrl(null);
     setReferenceStage("starting");
     setReferenceStartedAt(null);
     setReferenceError(null);
@@ -2165,38 +2172,33 @@ export function AgentForm({
     requestId: string,
     epoch: number,
   ): Promise<CharacterImageDraft | null> {
-    let failures = 0;
-    const deadline = Date.now() + GENERATION_TIMEOUT_MS;
-    try {
-      while (Date.now() < deadline) {
-        if (epoch !== referenceEpoch.current) return null;
-        const job = await apiFetch<{
-          status: string;
-          stage: string;
-          error: string | null;
-          errorCode: string | null;
-          retryable: boolean;
-          result: CharacterImageDraft | null;
-          createdAt: string;
-        }>("/api/agent-profiles/visual-references/" + encodeURIComponent(requestId), {
-          signal: AbortSignal.timeout(5_000),
-        }).catch((error: unknown) => {
-          if (!referenceConnectionLost(error) || epoch !== referenceEpoch.current) throw error;
-          setReferenceChecking(true);
-          if (++failures >= 4) throw new ApiError(503, "Image status unavailable", "artwork_status_unknown");
-          return null;
+    referenceStreamAbortRef.current?.abort();
+    const controller = new AbortController();
+    referenceStreamAbortRef.current = controller;
+    const deadlineMs = Date.now() + GENERATION_TIMEOUT_MS;
+    const observation = (async (): Promise<CharacterImageDraft | null> => {
+      try {
+        const terminal = await observeCharacterReferenceJob<CharacterImageDraft>({
+          requestId,
+          deadlineMs,
+          signal: controller.signal,
+          isCurrent: () => epoch === referenceEpoch.current,
+          onConnectionChecking: (checking) => {
+            if (epoch === referenceEpoch.current) setReferenceChecking(checking);
+          },
+          onSnapshot: (job) => {
+            if (epoch !== referenceEpoch.current) return;
+            setReferenceChecking(false);
+            setReferenceStage(job.stage);
+            setReferenceStartedAt(job.createdAt);
+            if (job.result?.fullBodyReferenceUrl) {
+              setReferencePreviewUrl(job.result.fullBodyReferenceUrl);
+            }
+          },
         });
-        if (epoch !== referenceEpoch.current) return null;
-        if (!job) {
-          await new Promise((resolve) => window.setTimeout(resolve, 1500));
-          continue;
-        }
-        failures = 0;
-        setReferenceChecking(false);
-        setReferenceStage(job.stage);
-        setReferenceStartedAt(job.createdAt);
-        if (job.status === "ready" && job.result) return job.result;
-        if (job.status === "selected" || job.status === "discarded") {
+        if (!terminal || epoch !== referenceEpoch.current) return null;
+        if (terminal.status === "ready" && terminal.result) return terminal.result;
+        if (terminal.status === "selected" || terminal.status === "discarded") {
           if (referenceRequest.current?.requestId === requestId) {
             clearReferencePointer();
             setUnfinishedReplacement(false);
@@ -2204,21 +2206,30 @@ export function AgentForm({
           generations.refresh();
           return null;
         }
-        if (job.status === "ready")
+        if (terminal.status === "ready")
           throw new ApiError(409, "Artwork changed", "artwork_changed");
-        if (job.status === "failed")
+        if (terminal.status === "failed")
           throw new ApiError(
             409,
-            job.error ?? "Image preparation failed",
-            job.errorCode ?? undefined,
-            job.retryable,
+            terminal.error ?? "Image preparation failed",
+            terminal.errorCode ?? undefined,
+            terminal.retryable,
           );
-        await new Promise((resolve) => window.setTimeout(resolve, 1500));
+        return null;
+      } finally {
+        if (referenceStreamAbortRef.current === controller) {
+          referenceStreamAbortRef.current = null;
+        }
+        if (epoch === referenceEpoch.current) setReferenceChecking(false);
       }
-      if (epoch !== referenceEpoch.current) return null;
-      throw new ApiError(503, "Image status unavailable", "artwork_status_unknown");
+    })();
+    pendingReferencePromiseRef.current = observation;
+    try {
+      return await observation;
     } finally {
-      if (epoch === referenceEpoch.current) setReferenceChecking(false);
+      if (pendingReferencePromiseRef.current === observation) {
+        pendingReferencePromiseRef.current = null;
+      }
     }
   }
 
@@ -2229,6 +2240,7 @@ export function AgentForm({
 
   function acceptReferenceResult(result: CharacterImageDraft) {
     setGenerationDeadline(null);
+    setReferencePreviewUrl(null);
     setCandidateImage(result);
     setUnfinishedReplacement(false);
     clearReferencePointer();
@@ -2349,6 +2361,7 @@ export function AgentForm({
         return;
       }
     }
+    const hadSavedRequest = Boolean(referenceRequest.current);
     referenceRequest.current ??= {
       agentId: initial?.id,
       draftScope,
@@ -2362,6 +2375,7 @@ export function AgentForm({
       visualDesign: visualDesign ?? "",
       ...refined,
     };
+    setReferencePreviewUrl(null);
     if (
       !writeEditorStorage(
         referenceStorageKey,
@@ -2381,14 +2395,16 @@ export function AgentForm({
         generationDeadline,
       });
       if (epoch !== referenceEpoch.current) return false;
-      const existing = await apiFetch<{ status: string }>(
-        "/api/agent-profiles/visual-references/" +
-          referenceRequest.current!.requestId,
-        { signal: AbortSignal.timeout(5_000) },
-      ).catch((cause) => {
-        if (cause instanceof ApiError && cause.status === 404) return null;
-        throw cause;
-      });
+      const existing = hadSavedRequest
+        ? await apiFetch<{ status: string }>(
+            "/api/agent-profiles/visual-references/" +
+              referenceRequest.current!.requestId,
+            { signal: AbortSignal.timeout(5_000) },
+          ).catch((cause) => {
+            if (cause instanceof ApiError && cause.status === 404) return null;
+            throw cause;
+          })
+        : null;
       if (epoch !== referenceEpoch.current) return false;
       if (!existing || existing.status === "failed") {
         await apiFetch(
@@ -2414,6 +2430,7 @@ export function AgentForm({
     } catch (error) {
       if (epoch !== referenceEpoch.current) return;
       setGenerationDeadline(null);
+      setReferencePreviewUrl(null);
       setUnfinishedReplacement(true);
       if (error instanceof ApiError && error.code === "generation_exhausted") {
         removeEditorStorage(referenceStorageKey);
@@ -2749,13 +2766,16 @@ export function AgentForm({
           archetypeLabel={personaKey ? getPersonaLabel(personaKey) : undefined}
           gender={gender}
           candidateImageUrl={
-            candidateImage?.fullBodyReferenceUrl ?? fullBodyReferenceUrl ?? null
+            candidateImage?.fullBodyReferenceUrl ??
+            referencePreviewUrl ??
+            fullBodyReferenceUrl ??
+            null
           }
           referenceStage={referenceStage}
           errorMessage={referenceError?.message ?? null}
           submitErrorMessage={saveError?.message ?? null}
           acceptLabel={revealAcceptLabel}
-          acceptBusy={submitting}
+          acceptBusy={submitting || awaitingPortraitFinalize}
           voiceId={voiceId}
           onVoiceChange={setVoiceId}
           modelPreference={modelPreference}
@@ -2764,13 +2784,40 @@ export function AgentForm({
           onAccept={async () => {
             if (candidateImage) {
               await submitDraft({ suggested: candidateImage });
-            } else {
-              await submitDraft();
+              return;
             }
+            const inFlight = pendingReferencePromiseRef.current;
+            if (inFlight) {
+              setAwaitingPortraitFinalize(true);
+              try {
+                const resolved = await inFlight;
+                if (resolved) {
+                  await submitDraft({ suggested: resolved });
+                  return;
+                }
+              } finally {
+                setAwaitingPortraitFinalize(false);
+              }
+            }
+            await submitDraft();
           }}
           onTryAnotherLook={async () => {
             if (candidateImage) {
               await decideCandidate("discarded");
+            } else if (referenceRequest.current) {
+              const activeRequestId = referenceRequest.current.requestId;
+              referenceEpoch.current += 1;
+              referenceStreamAbortRef.current?.abort();
+              setReferencePreviewUrl(null);
+              setReferenceBusy(false);
+              clearReferencePointer();
+              await apiFetch(
+                "/api/agent-profiles/visual-references/" +
+                  encodeURIComponent(activeRequestId) +
+                  "/decision",
+                { method: "POST", body: JSON.stringify({ decision: "discarded" }) },
+              ).catch(() => {});
+              generations.refresh();
             }
             setRevealStageOpen(false);
             setConversation((current) =>
