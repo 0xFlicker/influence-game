@@ -148,14 +148,11 @@ export async function observeCharacterReferenceJob<TResult>(options: {
           continue;
         }
 
-        sseFailures = 0;
-        pollFailures = 0;
-        onConnectionChecking?.(false);
-
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
         let shouldReconnect = false;
+        let receivedEvent = false;
 
         try {
           for (;;) {
@@ -169,11 +166,19 @@ export async function observeCharacterReferenceJob<TResult>(options: {
               const parsed = parseSseBlock(block);
               if (!parsed) continue;
               if (parsed.event === "reconnect") {
+                receivedEvent = true;
+                sseFailures = 0;
+                pollFailures = 0;
+                onConnectionChecking?.(false);
                 shouldReconnect = true;
                 break;
               }
               if (parsed.event === "status" && parsed.data) {
                 const snapshot = JSON.parse(parsed.data) as CharacterReferenceJobSnapshot<TResult>;
+                receivedEvent = true;
+                sseFailures = 0;
+                pollFailures = 0;
+                onConnectionChecking?.(false);
                 onSnapshot(snapshot);
                 if (isTerminalReferenceStatus(snapshot.status)) {
                   return snapshot;
@@ -187,6 +192,10 @@ export async function observeCharacterReferenceJob<TResult>(options: {
             const parsed = parseSseBlock(trailing);
             if (parsed?.event === "status" && parsed.data) {
               const snapshot = JSON.parse(parsed.data) as CharacterReferenceJobSnapshot<TResult>;
+              receivedEvent = true;
+              sseFailures = 0;
+              pollFailures = 0;
+              onConnectionChecking?.(false);
               onSnapshot(snapshot);
               if (isTerminalReferenceStatus(snapshot.status)) {
                 return snapshot;
@@ -198,6 +207,10 @@ export async function observeCharacterReferenceJob<TResult>(options: {
         }
 
         if (shouldReconnect) continue;
+        if (!receivedEvent && ++sseFailures >= 2) {
+          useSse = false;
+          continue;
+        }
         // Stream ended early without terminal state; pause briefly before reconnecting.
         await sleepWithSignal(250, signal);
         continue;

@@ -1900,7 +1900,7 @@ export function AgentForm({
       const snapshot = suggested
         ? selectArtwork(suggested, currentSnapshot, true)
         : { ...currentSnapshot, ...confirmedPortrait };
-      if (suggested && !(await decideCandidate("selected", true))) return;
+      if (suggested && !(await decideCandidate("selected", true, suggested))) return;
       const params: AgentProfileWriteParams = {
         ...(!isEditing || JSON.stringify(modelPreference) !== JSON.stringify(initialSnapshot.modelPreference)
           ? { modelPreference }
@@ -2046,8 +2046,12 @@ export function AgentForm({
     (!dirty && !candidateImage) ||
     (referenceBusy && !fullBodyReferenceUrl);
 
-  async function decideCandidate(decision: "selected" | "discarded", useSuggested = false) {
-    const result = candidateImage;
+  async function decideCandidate(
+    decision: "selected" | "discarded",
+    useSuggested = false,
+    candidateOverride: CharacterImageDraft | null = candidateImage,
+  ) {
+    const result = candidateOverride;
     if (!result) return false;
     try {
       // Persist selection first so another tab cannot silently replace this decision.

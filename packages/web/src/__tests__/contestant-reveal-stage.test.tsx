@@ -575,6 +575,51 @@ describe("ContestantRevealStage", () => {
 
       expect(calls).toBe(2);
       expect(fallback?.result?.fullBodyReferenceUrl).toBe("/api/draft-images/polled.webp");
+
+      // Repeatedly errored SSE bodies (even after 200 text/event-stream headers) fall back to GET polling after 2 failures.
+      let sseBodyErrors = 0;
+      let polledAfterErrors = 0;
+      globalThis.fetch = Object.assign(
+        async (input: string | URL | Request) => {
+          if (String(input).endsWith("/events")) {
+            sseBodyErrors += 1;
+            return new Response(
+              new ReadableStream({
+                pull(controller) {
+                  controller.error(new Error("Stream interrupted"));
+                },
+              }),
+              { headers: { "Content-Type": "text/event-stream" } },
+            );
+          }
+          polledAfterErrors += 1;
+          return Response.json({
+            status: "ready",
+            stage: "review",
+            error: null,
+            errorCode: null,
+            retryable: false,
+            createdAt: "2026-12-17T00:00:00Z",
+            result: { fullBodyReferenceUrl: "/api/draft-images/recovered.webp", avatarUrl: "/api/draft-images/b.webp" },
+          });
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+
+      const recovered = await observeCharacterReferenceJob<{
+        fullBodyReferenceUrl: string;
+        avatarUrl: string | null;
+      }>({
+        requestId: "req-broken-sse-1",
+        deadlineMs: Date.now() + 10_000,
+        isCurrent: () => true,
+        onSnapshot: () => {},
+        pollIntervalMs: 10,
+      });
+
+      expect(sseBodyErrors).toBe(2);
+      expect(polledAfterErrors).toBe(1);
+      expect(recovered?.result?.fullBodyReferenceUrl).toBe("/api/draft-images/recovered.webp");
     } finally {
       globalThis.fetch = originalFetch;
     }
