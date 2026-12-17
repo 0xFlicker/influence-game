@@ -1,33 +1,25 @@
 import Image from "next/image";
-import Link from "next/link";
 import type { ReactNode } from "react";
-import { SeasonOneNavLink } from "./season-one-nav-link";
+import { CampaignNav } from "./campaign-nav";
 import s from "./campaign.module.css";
 
 export function CampaignShell({
   children,
   ai = false,
+  cinematic = false,
 }: {
   children: ReactNode;
   ai?: boolean;
+  cinematic?: boolean;
 }) {
   return (
-    <div className={s.page}>
-      <nav className={s.nav} aria-label="Campaign navigation">
-        <Link href="/" className={s.wordmark} aria-label="The House home">
-          THE HOUSE
-        </Link>
-        <div className={s.navside}>
-          <Link href={ai ? "#connect" : "/sign-in"}>
-            {ai ? "Connect your AI" : "Sign in"}
-          </Link>
-          <SeasonOneNavLink>Season 1</SeasonOneNavLink>
-        </div>
-      </nav>
+    <div className={cinematic ? `${s.page} ${s.pageCinematic}` : s.page}>
+      {!cinematic && <CampaignNav ai={ai} />}
       <main>{children}</main>
     </div>
   );
 }
+
 export function Portrait({
   name,
   priority = false,
@@ -55,25 +47,40 @@ export function Portrait({
     />
   );
 }
-export function CampaignFaq({ items }: { items: [string, string][] }) {
+
+export function CampaignFaq({
+  items,
+  heading,
+}: {
+  items: [string, string][];
+  heading?: string;
+}) {
   return (
-    <div className={s.faq}>
+    <section className={s.faq} aria-label={heading ?? "Frequently asked questions"}>
+      {heading && <h2 className={s.faqHeading}>{heading}</h2>}
       {items.map(([question, answer]) => (
         <details key={question}>
-          <summary>{question}</summary>
+          <summary>
+            <span>{question}</span>
+            <span className={s.faqPlus} aria-hidden="true" />
+          </summary>
           <p>{answer}</p>
         </details>
       ))}
-    </div>
+    </section>
   );
 }
+
 export function CampaignStrip({ items }: { items: [string, string?][] }) {
   return (
     <div className={s.strip}>
-      {items.map(([title, detail]) => (
+      {items.map(([title, detail], index) => (
         <div key={title}>
+          <span className={s.stripIndex} aria-hidden="true">
+            0{index + 1}
+          </span>
           <strong>{title}</strong>
-          {detail && <span>{detail}</span>}
+          {detail && <p className={s.stripDetail}>{detail}</p>}
         </div>
       ))}
     </div>

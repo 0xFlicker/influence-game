@@ -41,10 +41,36 @@ import {
 import { isLayeredAuthE2EAdapterEnabled } from "@/lib/e2e-layered-auth";
 import { unsubscribeCurrentBrowserPush } from "@/lib/browser-notifications";
 import { currentPrivyProof } from "@/lib/privy-proof";
+import type { DecodedSessionTokenClaims } from "@/lib/session-token";
 
 const AUTH_GENERATION_KEY = "influence_auth_generation";
 const AUTH_BROADCAST_KEY = "influence_auth_broadcast";
 const AUTH_CHANNEL = "influence_auth";
+
+/**
+ * Public marketing and discovery routes where a locally stored, unexpired JWT
+ * is sufficient to render accurate navigation chrome (including role/permission
+ * links) without calling `/api/auth/me` and waking Aurora.
+ */
+export function isPassivePublicAuthRoute(pathname: string | null | undefined): boolean {
+  if (!pathname) return false;
+  return (
+    pathname === "/"
+    || pathname === "/season-1"
+    || pathname.startsWith("/season-1/")
+    || pathname === "/games"
+    || pathname === "/games/public"
+    || pathname === "/games/free"
+    || pathname.startsWith("/games/type/")
+    || pathname === "/rules"
+    || pathname === "/about"
+    || pathname === "/updates"
+    || pathname.startsWith("/updates/")
+    || pathname === "/get-mcp"
+    || pathname === "/privacy"
+    || pathname === "/terms"
+  );
+}
 
 type SessionAccountInput = Omit<AuthMe, "isAdmin"> | AuthMe;
 
@@ -85,6 +111,7 @@ export interface InfluenceAuthState {
   ready: boolean;
   authenticated: boolean;
   account: AuthMe | null;
+  tokenClaims?: DecodedSessionTokenClaims | null;
   hydrationError: boolean;
   openSignIn: () => void;
   openCreateAccount: () => void;
@@ -240,6 +267,8 @@ export function InfluenceAuthProvider({
   privyAppId: string;
 }) {
   const pathname = usePathname();
+  const pathnameRef = useRef(pathname);
+  pathnameRef.current = pathname;
   const admin = pathname === "/admin" || pathname.startsWith("/admin/");
   const { Runtime, load, onReady } = usePrivyRuntime(privyAppId);
   const [walletAddress, setWalletAddress] = useState<string>();
@@ -281,8 +310,10 @@ export function InfluenceAuthProvider({
       ],
       emit: emitAuthEvent,
       createGeneration,
+      deferHydrate: () => isPassivePublicAuthRoute(pathnameRef.current),
     }));
   const [snapshot, setSnapshot] = useState(coordinator.getSnapshot);
+  const [tokenClaims, setTokenClaims] = useState(coordinator.getTokenClaims);
   const pendingPrivyAttempt = useRef<ProviderAuthenticationAttempt | null>(null);
   const pendingPrivyToken = useRef<string | null>(null);
   const pendingPrivyRequest = useRef<PrivyAuthenticationRequest | null>(null);
@@ -476,6 +507,7 @@ export function InfluenceAuthProvider({
     coordinator.start();
     const unsubscribe = coordinator.subscribe(() => {
       setSnapshot(coordinator.getSnapshot());
+      setTokenClaims(coordinator.getTokenClaims());
     });
     void coordinator.bootstrap();
 
@@ -511,6 +543,23 @@ export function InfluenceAuthProvider({
       coordinator.destroy();
     };
   }, [coordinator]);
+
+  useEffect(() => {
+    if (
+      snapshot.authenticated
+      && !snapshot.account
+      && !snapshot.hydrationError
+      && !isPassivePublicAuthRoute(pathname)
+    ) {
+      void coordinator.ensureHydrated();
+    }
+  }, [
+    coordinator,
+    pathname,
+    snapshot.account,
+    snapshot.authenticated,
+    snapshot.hydrationError,
+  ]);
 
   const beginAuthenticationAttempt = useCallback(
     () => coordinator.beginProviderAttempt(),
@@ -879,6 +928,7 @@ export function InfluenceAuthProvider({
     {
       value: {
         ...snapshot,
+        tokenClaims,
         openSignIn,
         openCreateAccount,
         openPrivySignIn,

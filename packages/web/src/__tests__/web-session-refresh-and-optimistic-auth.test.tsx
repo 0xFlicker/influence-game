@@ -132,6 +132,24 @@ describe("inspectStoredSessionToken", () => {
     );
     expect(expired).toMatchObject({ kind: "expired", userId: "u1" });
   });
+
+  test("decodes roles and perms from valid JWTs without touching the API", () => {
+    const valid = inspectStoredSessionToken(
+      makeJwt({
+        sub: "mod-1",
+        exp: nowSec + 5 * 24 * 60 * 60,
+        roles: ["moderator", 42, ""],
+        perms: ["review_agent_content", "view_admin", null],
+      }),
+      nowMs,
+    );
+    expect(valid).toMatchObject({
+      kind: "valid",
+      userId: "mod-1",
+      roles: ["moderator"],
+      permissions: ["review_agent_content", "view_admin"],
+    });
+  });
 });
 
 describe("optimistic-valid session coordinator and refresh lifecycle", () => {
@@ -207,6 +225,55 @@ describe("optimistic-valid session coordinator and refresh lifecycle", () => {
       ready: true,
       authenticated: false,
       account: null,
+      hydrationError: false,
+    });
+  });
+
+  test("defers /api/auth/me on passive public routes while exposing decoded JWT claims, then hydrates on ensureHydrated()", async () => {
+    const validJwt = makeJwt({
+      sub: "admin-1",
+      exp: nowSec + 5 * 24 * 60 * 60,
+      roles: ["admin"],
+      perms: ["view_admin", "review_agent_content"],
+    });
+    const harness = createSharedHarness({ token: validJwt, refreshHint: true });
+    let hydrateCalls = 0;
+    const coordinator = new InfluenceSessionCoordinator<TestAccount>({
+      persistence: harness.persistence,
+      transport: harness.transport,
+      hydrate: async () => {
+        hydrateCalls += 1;
+        return { id: "admin-1", email: "admin@example.test" };
+      },
+      refresh: async () => null,
+      providerLogouts: [],
+      emit: () => {},
+      createGeneration: () => "gen-passive",
+      deferHydrate: () => true,
+      now: () => nowMs,
+    });
+
+    await coordinator.bootstrap();
+
+    expect(hydrateCalls).toBe(0);
+    expect(coordinator.getSnapshot()).toEqual({
+      ready: true,
+      authenticated: true,
+      account: null,
+      hydrationError: false,
+    });
+    expect(coordinator.getTokenClaims()).toEqual({
+      userId: "admin-1",
+      roles: ["admin"],
+      permissions: ["view_admin", "review_agent_content"],
+    });
+
+    await coordinator.ensureHydrated();
+    expect(hydrateCalls).toBe(1);
+    expect(coordinator.getSnapshot()).toEqual({
+      ready: true,
+      authenticated: true,
+      account: { id: "admin-1", email: "admin@example.test" },
       hydrationError: false,
     });
   });

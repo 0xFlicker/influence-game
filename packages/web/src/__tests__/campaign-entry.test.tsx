@@ -617,3 +617,144 @@ test("CreationCta resolves remote drafts by listing actual creation scopes and p
   expect(requestedUrls.some((u) => u.endsWith("/api/agent-profiles/drafts"))).toBe(true);
   expect(requestedUrls.some((u) => u.endsWith("/api/agent-profiles/drafts/create"))).toBe(false);
 });
+
+test("CampaignNav renders Dashboard, Moderation, Admin, and Sign out from decoded JWT tokenClaims without DB hydration", async () => {
+  const { CampaignNav } = await import("../components/campaigns/campaign-nav");
+  let signOutCalls = 0;
+  let signInCalls = 0;
+  const runtimeConfig = {
+    TURNSTILE_SITE_KEY: "",
+    PRIVY_APP_ID: "",
+    CLERK_PUBLISHABLE_KEY: "",
+    MANAGED_AUTH_MODE: "full" as const,
+    API_URL: "",
+    WS_URL: "",
+    MCP_OAUTH_RESOURCE_URI: "",
+    ADMIN_ADDRESS: "",
+    EPHEMERAL: false,
+    EPHEMERAL_PR: "",
+  };
+  const signedInPassive = {
+    ready: true,
+    authenticated: true,
+    account: null,
+    tokenClaims: {
+      userId: "mod-admin-1",
+      roles: ["admin"],
+      permissions: ["view_admin", "review_agent_content"],
+    },
+    logout: async () => {
+      signOutCalls += 1;
+    },
+    openSignIn: () => {
+      signInCalls += 1;
+    },
+  } as unknown as InfluenceAuthState;
+
+  const view = render(
+    <RuntimeConfigProvider initialConfig={runtimeConfig}>
+      <InfluenceAuthContext.Provider value={signedInPassive}>
+        <CampaignNav cinematic />
+      </InfluenceAuthContext.Provider>
+    </RuntimeConfigProvider>,
+  );
+
+  expect(view.getByRole("link", { name: "Dashboard" }).getAttribute("href")).toBe("/dashboard");
+  expect(view.getByRole("link", { name: "Moderation" }).getAttribute("href")).toBe("/moderation");
+  expect(view.getByRole("link", { name: "Admin" }).getAttribute("href")).toBe("/admin");
+  expect(view.queryByRole("button", { name: "Sign in" })).toBeNull();
+  fireEvent.click(view.getByRole("button", { name: "Sign out" }));
+  expect(signOutCalls).toBe(1);
+
+  const signedOut = {
+    ready: true,
+    authenticated: false,
+    account: null,
+    tokenClaims: null,
+    openSignIn: () => {
+      signInCalls += 1;
+    },
+  } as unknown as InfluenceAuthState;
+
+  view.rerender(
+    <RuntimeConfigProvider initialConfig={runtimeConfig}>
+      <InfluenceAuthContext.Provider value={signedOut}>
+        <CampaignNav cinematic />
+      </InfluenceAuthContext.Provider>
+    </RuntimeConfigProvider>,
+  );
+
+  expect(view.queryByRole("link", { name: "Dashboard" })).toBeNull();
+  fireEvent.click(view.getByRole("button", { name: "Sign in" }));
+  expect(signInCalls).toBe(1);
+});
+
+test("CreationCta dock opens Ideas popover, skips remote draft fetch on passive tokenClaims, and submits with transition callback", async () => {
+  const requestedUrls: string[] = [];
+  globalThis.fetch = Object.assign(
+    async (input: string | URL | Request) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.endsWith("/api/seasons")) {
+        return Response.json({ seasons: [season] });
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+
+  const { CreationCta } = await import("../components/campaigns/creation-cta");
+  const auth = {
+    ready: true,
+    authenticated: true,
+    account: null,
+    tokenClaims: {
+      userId: "passive-user-1",
+      roles: [],
+      permissions: [],
+    },
+  } as unknown as InfluenceAuthState;
+  const runtimeConfig = {
+    TURNSTILE_SITE_KEY: "",
+    PRIVY_APP_ID: "",
+    CLERK_PUBLISHABLE_KEY: "",
+    MANAGED_AUTH_MODE: "full" as const,
+    API_URL: "",
+    WS_URL: "",
+    MCP_OAUTH_RESOURCE_URI: "",
+    ADMIN_ADDRESS: "",
+    EPHEMERAL: false,
+    EPHEMERAL_PR: "",
+  };
+
+  let transitionStarted = 0;
+  const view = render(
+    <RuntimeConfigProvider initialConfig={runtimeConfig}>
+      <InfluenceAuthContext.Provider value={auth}>
+        <CreationCta
+          composer
+          dock
+          onTransitionStart={() => {
+            transitionStarted += 1;
+          }}
+        />
+      </InfluenceAuthContext.Provider>
+    </RuntimeConfigProvider>,
+  );
+
+  // Passive JWT auth must not wake the DB with /api/agent-profiles/drafts.
+  expect(requestedUrls.some((u) => u.includes("/api/agent-profiles/drafts"))).toBe(false);
+
+  fireEvent.click(view.getByRole("button", { name: "Character ideas" }));
+  fireEvent.click(view.getByRole("button", { name: /Polite robot/i }));
+  const textarea = view.getByLabelText("Who do you have in mind?") as HTMLTextAreaElement;
+  expect(textarea.value).toContain("concierge android");
+
+  fireEvent.click(view.getByRole("button", { name: "Start creating" }));
+  await waitFor(() => expect(pushedRoutes).toHaveLength(1));
+  expect(transitionStarted).toBe(1);
+  const dest = new URL(pushedRoutes[0]!, "https://thehouse.game");
+  expect(dest.pathname).toBe("/agents/create");
+  const ideaId = dest.searchParams.get("idea")!;
+  expect(readCampaignIdea(ideaId)?.text).toContain("concierge android");
+});

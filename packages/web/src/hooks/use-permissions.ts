@@ -20,13 +20,27 @@ export function usePermissions(): PermissionsState {
     ready,
     authenticated,
     account,
+    tokenClaims = null,
     hydrationError,
   } = useAuth();
   const user = authenticated ? account : null;
-  const loading = !ready || (authenticated && !account && !hydrationError);
-  const roles = useMemo(() => user?.roles ?? [], [user]);
-  const permissions = useMemo(() => user?.permissions ?? [], [user]);
-  const isAdmin = user?.isAdmin ?? false;
+  const claims = authenticated && !user ? tokenClaims : null;
+  const loading = !ready || (authenticated && !user && !claims && !hydrationError);
+  const roles = useMemo(
+    () => user?.roles ?? claims?.roles ?? [],
+    [user, claims],
+  );
+  const permissions = useMemo(
+    () => user?.permissions ?? claims?.permissions ?? [],
+    [user, claims],
+  );
+  const isAdmin = user
+    ? user.isAdmin
+    : (
+      roles.includes("sysop")
+      || roles.includes("admin")
+      || permissions.includes("view_admin")
+    );
   const permissionSet = useMemo(() => new Set(permissions), [permissions]);
 
   const hasPermission = useCallback(

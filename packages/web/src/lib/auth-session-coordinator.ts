@@ -1,4 +1,8 @@
-import { inspectStoredSessionToken } from "./session-token";
+import {
+  inspectStoredSessionToken,
+  readSessionTokenClaims,
+  type DecodedSessionTokenClaims,
+} from "./session-token";
 
 export type AuthSessionEvent =
   | "auth:session-ready"
@@ -88,6 +92,12 @@ interface InfluenceSessionCoordinatorOptions<Account> {
   providerLogouts: Array<() => Promise<void>>;
   emit: (event: AuthSessionEvent) => void;
   createGeneration: () => string;
+  /**
+   * When true during bootstrap for a valid, non-expiring JWT, settle as
+   * `ready: true, authenticated: true` using local JWT claims without calling
+   * `/api/auth/me` (avoiding a database wake on passive public pages).
+   */
+  deferHydrate?: () => boolean;
   now?: () => number;
   providerLogoutTimeoutMs?: number;
   sourceId?: string;
@@ -120,12 +130,15 @@ export class InfluenceSessionCoordinator<Account> {
   private readonly providerLogouts: Array<() => Promise<void>>;
   private readonly emit: (event: AuthSessionEvent) => void;
   private readonly createGeneration: () => string;
+  private readonly deferHydrate?: () => boolean;
   private readonly now: () => number;
   private readonly providerLogoutTimeoutMs: number;
   private readonly sourceId: string;
   private readonly listeners = new Set<() => void>();
   private unsubscribeTransport: (() => void) | null = null;
   private exitPromise: Promise<void> | null = null;
+  private hydrateInFlight: Promise<void> | null = null;
+  private tokenClaims: DecodedSessionTokenClaims | null = null;
   private snapshot: AuthSessionSnapshot<Account> = {
     ready: false,
     authenticated: false,
@@ -142,6 +155,7 @@ export class InfluenceSessionCoordinator<Account> {
     this.providerLogouts = options.providerLogouts;
     this.emit = options.emit;
     this.createGeneration = options.createGeneration;
+    this.deferHydrate = options.deferHydrate;
     this.now = options.now ?? Date.now;
     this.providerLogoutTimeoutMs =
       options.providerLogoutTimeoutMs ?? DEFAULT_PROVIDER_LOGOUT_TIMEOUT_MS;
@@ -149,6 +163,8 @@ export class InfluenceSessionCoordinator<Account> {
   }
 
   getSnapshot = (): AuthSessionSnapshot<Account> => this.snapshot;
+
+  getTokenClaims = (): DecodedSessionTokenClaims | null => this.tokenClaims;
 
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -162,7 +178,7 @@ export class InfluenceSessionCoordinator<Account> {
     });
   }
 
-  async bootstrap(): Promise<void> {
+  async bootstrap(options?: { forceHydrate?: boolean }): Promise<void> {
     const token = this.persistence.getToken();
     const hasRefreshHint = this.persistence.hasRefreshHint?.() ?? false;
     const inspection = inspectStoredSessionToken(token, this.now());
@@ -170,6 +186,7 @@ export class InfluenceSessionCoordinator<Account> {
     // Anonymous visitor with neither a stored token nor a refresh hint: settle
     // immediately on frame 1 without waking the API or database.
     if (inspection.kind === "missing" && !hasRefreshHint) {
+      this.tokenClaims = null;
       this.updateSnapshot({
         ready: true,
         authenticated: false,
@@ -187,9 +204,47 @@ export class InfluenceSessionCoordinator<Account> {
     ) {
       this.persistence.clearToken();
       this.persistence.clearRefreshHint?.();
+      this.tokenClaims = null;
       this.updateSnapshot({
         ready: true,
         authenticated: false,
+        account: null,
+        hydrationError: false,
+      });
+      return;
+    }
+
+    this.tokenClaims = inspection.kind === "valid"
+      ? {
+        userId: inspection.userId,
+        roles: inspection.roles,
+        permissions: inspection.permissions,
+      }
+      : null;
+
+    const generation = this.persistence.getGeneration();
+    const shouldRefreshDirectly = Boolean(
+      this.refreshSession
+      && hasRefreshHint
+      && (
+        inspection.kind === "missing"
+        || inspection.kind === "expired"
+        || inspection.kind === "malformed"
+        || (inspection.kind === "valid" && inspection.shouldProactivelyRefresh)
+      ),
+    );
+
+    // Passive public route with a valid, non-expiring JWT: settle immediately
+    // from decoded JWT claims without calling /api/auth/me or waking Aurora.
+    if (
+      !options?.forceHydrate
+      && !shouldRefreshDirectly
+      && inspection.kind === "valid"
+      && this.deferHydrate?.()
+    ) {
+      this.updateSnapshot({
+        ready: true,
+        authenticated: true,
         account: null,
         hydrationError: false,
       });
@@ -207,18 +262,6 @@ export class InfluenceSessionCoordinator<Account> {
       hydrationError: false,
     });
 
-    const generation = this.persistence.getGeneration();
-    const shouldRefreshDirectly = Boolean(
-      this.refreshSession
-      && hasRefreshHint
-      && (
-        inspection.kind === "missing"
-        || inspection.kind === "expired"
-        || inspection.kind === "malformed"
-        || (inspection.kind === "valid" && inspection.shouldProactivelyRefresh)
-      ),
-    );
-
     if (shouldRefreshDirectly && this.refreshSession) {
       try {
         const refreshed = await this.refreshSession();
@@ -235,6 +278,7 @@ export class InfluenceSessionCoordinator<Account> {
         }
         this.persistence.setToken(refreshed.token);
         this.persistence.setRefreshHint?.();
+        this.tokenClaims = readSessionTokenClaims(refreshed.token, this.now());
         this.updateSnapshot({
           ready: true,
           authenticated: true,
@@ -276,6 +320,7 @@ export class InfluenceSessionCoordinator<Account> {
         this.restartBootstrap();
         return;
       }
+      this.tokenClaims = readSessionTokenClaims(currentToken, this.now());
       this.updateSnapshot({
         ready: true,
         authenticated: true,
@@ -357,9 +402,24 @@ export class InfluenceSessionCoordinator<Account> {
     }
   }
 
+  ensureHydrated(): Promise<void> {
+    if (!this.snapshot.authenticated || this.snapshot.account) {
+      return Promise.resolve();
+    }
+    if (this.hydrateInFlight) return this.hydrateInFlight;
+    const promise = this.bootstrap({ forceHydrate: true }).finally(() => {
+      if (this.hydrateInFlight === promise) {
+        this.hydrateInFlight = null;
+      }
+    });
+    this.hydrateInFlight = promise;
+    return promise;
+  }
+
   applyRefreshedSession(result: ProviderAuthenticationResult<Account>): void {
     if (this.persistence.getToken() !== result.token) return;
     this.persistence.setRefreshHint?.();
+    this.tokenClaims = readSessionTokenClaims(result.token, this.now());
     this.updateSnapshot({
       ready: true,
       authenticated: true,
@@ -395,6 +455,7 @@ export class InfluenceSessionCoordinator<Account> {
 
     this.persistence.setToken(result.token);
     this.persistence.setRefreshHint?.();
+    this.tokenClaims = readSessionTokenClaims(result.token, this.now());
     this.updateSnapshot({
       ready: true,
       authenticated: true,
@@ -566,6 +627,7 @@ export class InfluenceSessionCoordinator<Account> {
       || this.snapshot.authenticated;
     this.persistence.clearToken();
     this.persistence.clearRefreshHint?.();
+    this.tokenClaims = null;
     this.updateSnapshot({
       ready: true,
       authenticated: false,

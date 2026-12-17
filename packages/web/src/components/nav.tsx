@@ -44,7 +44,7 @@ export function Nav({ menu = false, createAgentHref = "/agents/create" }: { menu
     || /^\/dashboard\/agents\/[^/]+\/edit(?:\/|$)/.test(pathname)
     || pathname === "/games/new"
     || pathname === "/admin/games/new";
-  const showCreateActions = ready && !permissionsLoading && !focusedFlow && pathname !== "/";
+  const showCreateActions = (ready || authenticated) && !permissionsLoading && !focusedFlow && pathname !== "/";
 
   const navLinks = (
     <>
