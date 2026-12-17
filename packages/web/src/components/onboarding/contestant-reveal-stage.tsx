@@ -588,8 +588,9 @@ export function ContestantRevealStage({
         {phase === "backstage_hold" && !errorMessage && (
           <div className={styles.footlightShimmer} aria-hidden="true" />
         )}
+        </div>
 
-        {/* Top-right sound toggle */}
+        {/* Top-right sound toggle (anchored to stageViewport so it stays visible on height-fitted portrait mobile) */}
         <div className={styles.topControls}>
           <button
             type="button"
@@ -625,7 +626,6 @@ export function ContestantRevealStage({
             )}
           </div>
         )}
-        </div>
       </div>
 
       {/* Recovery panel if image generation failed while on stage (pinned overlay — zero stage reflow) */}
