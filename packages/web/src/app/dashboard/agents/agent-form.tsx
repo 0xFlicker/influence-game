@@ -1755,6 +1755,7 @@ export function AgentForm({
   }
 
   function focusField(id: string) {
+    setRevealStageOpen(false);
     setGuided(false);
     setReviewOpen(false);
     setAdvancedSection(

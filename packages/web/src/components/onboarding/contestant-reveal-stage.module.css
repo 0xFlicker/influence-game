@@ -1,29 +1,43 @@
 .shell {
-  min-height: calc(100dvh - 84px);
+  min-height: calc(100dvh - 64px);
+  width: 100%;
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
-  padding: clamp(14px, 2.6vw, 32px) clamp(14px, 3vw, 40px) clamp(28px, 4vw, 48px);
-  background:
-    radial-gradient(ellipse at 50% 25%, rgba(224, 193, 147, 0.08), transparent 62%),
-    linear-gradient(180deg, rgba(11, 9, 13, 0.94), rgba(16, 13, 9, 0.98)),
-    url("/onboarding/hall-stage-bg.webp") center / cover no-repeat;
+  justify-content: flex-start;
+  padding: 0;
+  background: #070508;
   color: #f3e9d9;
+}
+
+.stageViewport {
+  width: 100%;
+  height: calc(100dvh - 64px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #070508;
+  overflow: hidden;
+  transition: height 420ms ease;
+}
+
+.stageViewportRevealed {
+  height: clamp(280px, calc(100dvh - 268px), calc(100dvh - 64px));
 }
 
 .stageFrame {
   position: relative;
-  width: min(100%, 1080px);
+  width: min(100vw, calc((100dvh - 64px) * 16 / 9));
+  max-height: 100%;
   aspect-ratio: 16 / 9;
-  border-radius: 14px;
+  border-radius: 0;
   overflow: hidden;
-  background: #0b090d;
-  border: 1px solid rgba(224, 193, 147, 0.24);
-  box-shadow:
-    0 28px 80px rgba(0, 0, 0, 0.72),
-    0 0 0 1px rgba(255, 232, 194, 0.06) inset;
+  background: #070508;
   isolation: isolate;
+}
+
+.stageViewportRevealed .stageFrame {
+  width: min(100vw, calc(clamp(280px, calc(100dvh - 268px), calc(100dvh - 64px)) * 16 / 9));
 }
 
 .mediaLayer {
@@ -229,9 +243,32 @@
   animation: footlightPulse 1.6s ease-in-out infinite;
 }
 
+.whisperLink {
+  margin-left: 4px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(224, 193, 147, 0.35);
+  background: rgba(224, 193, 147, 0.12);
+  color: #f3e4ca;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.whisperLink:hover {
+  background: rgba(224, 193, 147, 0.24);
+}
+
+.whisperLink:focus-visible {
+  outline: 2px solid #efd19f;
+  outline-offset: 2px;
+}
+
 .apron {
-  width: min(100%, 1080px);
-  margin-top: clamp(14px, 2vw, 22px);
+  width: min(100%, 1360px);
+  margin: 0 auto;
+  padding: clamp(16px, 2vw, 22px) clamp(16px, 3vw, 40px) clamp(24px, 3vw, 36px);
   display: flex;
   flex-direction: column;
   gap: 18px;
@@ -494,6 +531,13 @@
 }
 
 @media (max-width: 860px) {
+  .stageViewportRevealed {
+    height: auto;
+    min-height: 0;
+  }
+  .stageViewportRevealed .stageFrame {
+    width: 100vw;
+  }
   .controlsBar {
     grid-template-columns: 1fr 1fr;
   }

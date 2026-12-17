@@ -20,7 +20,11 @@ function getSeasonOneSlug(env: NodeJS.ProcessEnv): string {
   if (webBase.includes("staging.thehouse.game")) {
     return STAGING_SEASON_ONE_SLUG;
   }
-  if (env.NODE_ENV !== "production" && !webBase) {
+  if (
+    webBase.includes("localhost") ||
+    webBase.includes("127.0.0.1") ||
+    (env.NODE_ENV !== "production" && !webBase)
+  ) {
     return LOCAL_SEASON_ONE_SLUG;
   }
   return SEASON_ONE_SLUG;

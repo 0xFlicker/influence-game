@@ -96,6 +96,7 @@ export function ContestantRevealStage({
     () => prefersReducedMotionNow() && !paused && Boolean(candidateImageUrl),
   );
   const [secondaryBusy, setSecondaryBusy] = useState(false);
+  const [longBackstageHold, setLongBackstageHold] = useState(false);
 
   const stage1Ref = useRef<HTMLVideoElement | null>(null);
   const stage2Ref = useRef<HTMLVideoElement | null>(null);
@@ -110,6 +111,8 @@ export function ContestantRevealStage({
   mutedRef.current = muted;
   const controlsVisibleRef = useRef(controlsVisible);
   controlsVisibleRef.current = controlsVisible;
+  const candidateImageUrlRef = useRef(candidateImageUrl);
+  candidateImageUrlRef.current = candidateImageUrl;
 
   // Choose a gender-matched default voice once on mount if the user hasn't picked one.
   const activeVoice = useMemo(() => {
@@ -236,31 +239,48 @@ export function ContestantRevealStage({
     }
   }, [reducedMotion, candidateImageUrl, paused]);
 
-  // Helper to play a media element gracefully (falling back to muted if browser blocks unmuted autoplay).
-  const safePlayVideo = useCallback(async (video: HTMLVideoElement | null) => {
-    if (!video) return;
-    video.muted = mutedRef.current;
-    try {
-      await video.play();
-    } catch {
-      // Autoplay with sound was blocked by browser policy; retry muted so video never stalls.
-      mutedRef.current = true;
-      setMuted(true);
-      setAutoplayBlocked(true);
-      video.muted = true;
+  // Offer a non-intrusive Studio escape hatch if backstage hold takes unusually long (e.g. slow provider/worker).
+  useEffect(() => {
+    if (phase !== "backstage_hold" || paused || candidateImageUrl || errorMessage) {
+      setLongBackstageHold(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setLongBackstageHold(true), 35_000);
+    return () => window.clearTimeout(timer);
+  }, [phase, paused, candidateImageUrl, errorMessage]);
+
+  // Helper to play a media element gracefully (falling back to muted, and advancing if even muted playback is blocked).
+  const safePlayVideo = useCallback(
+    async (video: HTMLVideoElement | null, onBlocked?: () => void) => {
+      if (!video) return;
+      video.muted = mutedRef.current;
       try {
         await video.play();
       } catch {
-        // Headless / test environments without video codec decode: advance gracefully.
+        // Autoplay with sound was blocked by browser policy; retry muted so video never stalls.
+        mutedRef.current = true;
+        setMuted(true);
+        setAutoplayBlocked(true);
+        video.muted = true;
+        try {
+          await video.play();
+        } catch {
+          // Even muted playback is blocked (e.g. strict autoplay policy or missing codec):
+          // advance cleanly instead of stalling indefinitely.
+          onBlocked?.();
+        }
       }
-    }
-  }, []);
+    },
+    [],
+  );
 
   // Stage 1: start hall approach video + approach score (waits quietly if paused behind identity modal).
   useEffect(() => {
     if (reducedMotion || paused || phase !== "approach") return;
     const video = stage1Ref.current;
-    void safePlayVideo(video);
+    void safePlayVideo(video, () => {
+      setPhase(candidateImageUrlRef.current ? "curtain_open" : "backstage_hold");
+    });
 
     if (!approachAudioRef.current && typeof Audio !== "undefined") {
       const music = new Audio(ONBOARDING_MEDIA.approachScore);
@@ -286,9 +306,19 @@ export function ContestantRevealStage({
   useEffect(() => {
     if (reducedMotion || paused || phase !== "curtain_open") return;
     const video = stage2Ref.current;
+    let cancelled = false;
+    let rafId = 0;
+    let vfcId = 0;
     if (video) {
       video.currentTime = 0;
-      void safePlayVideo(video);
+      void safePlayVideo(video, () => {
+        cancelled = true;
+        if (rafId) window.cancelAnimationFrame(rafId);
+        setAperture(FULLY_OPEN_APERTURE);
+        controlsVisibleRef.current = true;
+        setControlsVisible(true);
+        setPhase("revealed");
+      });
     }
 
     // Fade out approach score & cue reveal swell right as stage2 begins.
@@ -310,9 +340,6 @@ export function ContestantRevealStage({
       });
     }
 
-    let cancelled = false;
-    let rafId = 0;
-    let vfcId = 0;
     const syncFrame = () => {
       if (cancelled) return;
       const nowSec = video?.currentTime ?? 0;
@@ -430,8 +457,7 @@ export function ContestantRevealStage({
 
   const showStageCharacter =
     Boolean(candidateImageUrl) &&
-    (phase === "curtain_open" || phase === "revealed") &&
-    aperture.visible;
+    (phase === "revealed" || (phase === "curtain_open" && aperture.visible));
 
   return (
     <section
@@ -441,7 +467,10 @@ export function ContestantRevealStage({
       data-reduced-motion={reducedMotion ? "true" : "false"}
       aria-label={`Revealing ${displayName}`}
     >
-      <div className={styles.stageFrame}>
+      <div
+        className={`${styles.stageViewport} ${candidateImageUrl && controlsVisible ? styles.stageViewportRevealed : ""}`}
+      >
+        <div className={styles.stageFrame}>
         {/* Base still frame guarantees zero black flash across transitions & reduced motion */}
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img
@@ -505,9 +534,12 @@ export function ContestantRevealStage({
           <div
             className={styles.curtainMask}
             style={{
-              clipPath: showStageCharacter
-                ? aperture.clipPath
-                : "polygon(50% 50%, 50% 50%, 50% 50%)",
+              clipPath:
+                phase === "revealed"
+                  ? FULLY_OPEN_APERTURE.clipPath
+                  : showStageCharacter
+                    ? aperture.clipPath
+                    : "polygon(50% 50%, 50% 50%, 50% 50%)",
               opacity: showStageCharacter ? 1 : 0,
             }}
             data-curtain-composite={showStageCharacter ? "visible" : "hidden"}
@@ -571,9 +603,23 @@ export function ContestantRevealStage({
         {(phase === "approach" || phase === "backstage_hold") && !errorMessage && (
           <div className={styles.stageWhisper} role="status" aria-live="polite">
             <span className={styles.whisperDot} aria-hidden="true" />
-            <span>{whisperText}</span>
+            <span>
+              {longBackstageHold
+                ? `${displayName}'s portrait is taking longer than usual…`
+                : whisperText}
+            </span>
+            {longBackstageHold && (
+              <button
+                type="button"
+                onClick={handleRefine}
+                className={styles.whisperLink}
+              >
+                Edit in Studio
+              </button>
+            )}
           </div>
         )}
+        </div>
       </div>
 
       {/* Recovery panel if image generation failed while on stage */}

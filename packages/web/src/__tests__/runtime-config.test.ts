@@ -117,6 +117,9 @@ describe("managed authentication public runtime config", () => {
     envMap.WEB_BASE_URL = "https://staging.thehouse.game";
     expect(getPublicRuntimeConfig().SEASON_ONE_SLUG).toBe("season-1-d9cf369a");
 
+    envMap.WEB_BASE_URL = "http://localhost:3001";
+    expect(getPublicRuntimeConfig().SEASON_ONE_SLUG).toBe("season-1-6e8dbd36");
+
     delete envMap.WEB_BASE_URL;
     envMap.NODE_ENV = "development";
     expect(getPublicRuntimeConfig().SEASON_ONE_SLUG).toBe("season-1-6e8dbd36");

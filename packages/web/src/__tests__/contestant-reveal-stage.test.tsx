@@ -395,4 +395,34 @@ describe("ContestantRevealStage", () => {
     expect(view.getByRole("button", { name: "Accept & enter Season 1 →" })).toBeTruthy();
     expect(view.getByRole("button", { name: "Refine in Studio" })).toBeTruthy();
   });
+
+  test("advances cleanly to revealed when even muted video autoplay is blocked by browser policy", async () => {
+    Object.defineProperty(dom.HTMLMediaElement.prototype, "play", {
+      configurable: true,
+      value: () => Promise.reject(new Error("Autoplay blocked")),
+    });
+
+    const view = render(
+      <InfluenceAuthContext.Provider value={AUTH_STATE}>
+        <ContestantRevealStage
+          characterName="Mira Vale"
+          gender="female"
+          candidateImageUrl="/avatars/personas/full-body-v1/diplomat.webp"
+          acceptLabel="Accept & enter Season 1 →"
+          voiceId={PLAYER_VOICES[0].id}
+          onVoiceChange={() => {}}
+          modelPreference="default"
+          onModelPreferenceChange={() => {}}
+          onAccept={() => {}}
+          onTryAnotherLook={() => {}}
+          onRefineInStudio={() => {}}
+        />
+      </InfluenceAuthContext.Provider>,
+    );
+
+    const stage = view.getByRole("region", { name: "Revealing Mira Vale" });
+    await waitFor(() => expect(stage.getAttribute("data-reveal-phase")).toBe("revealed"));
+    expect(view.container.querySelector('[data-curtain-composite="visible"]')).toBeTruthy();
+    expect(view.getByRole("button", { name: "Accept & enter Season 1 →" })).toBeTruthy();
+  });
 });
