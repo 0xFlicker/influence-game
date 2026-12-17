@@ -42,7 +42,7 @@ export function extractCreationDraftSummary(
     };
     conversation?: {
       input?: unknown;
-      messages?: Array<{ role?: unknown; text?: unknown }>;
+      messages?: Array<{ role?: unknown; text?: unknown; tags?: unknown }>;
     };
   };
   if (draft.version !== AGENT_EDITOR_DRAFT_VERSION) return null;
@@ -52,17 +52,33 @@ export function extractCreationDraftSummary(
   const personality = typeof current.personality === "string" ? current.personality.trim() : "";
   const backstory = typeof current.backstory === "string" ? current.backstory.trim() : "";
   const input = typeof draft.conversation?.input === "string" ? draft.conversation.input.trim() : "";
-  const firstUserMsg = Array.isArray(draft.conversation?.messages)
+  const firstUserEntry = Array.isArray(draft.conversation?.messages)
     ? draft.conversation.messages.find(
-        (m) => m && m.role === "user" && typeof m.text === "string" && m.text.trim().length > 0,
-      )?.text
+        (m) =>
+          m &&
+          m.role === "user" &&
+          ((typeof m.text === "string" && m.text.trim().length > 0) ||
+            (Array.isArray(m.tags) && m.tags.some((t) => typeof t === "string" && t.trim().length > 0))),
+      )
+    : undefined;
+  const firstUserMsg = firstUserEntry
+    ? [
+        typeof firstUserEntry.text === "string" ? firstUserEntry.text.trim() : "",
+        Array.isArray(firstUserEntry.tags)
+          ? firstUserEntry.tags
+              .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+              .join(", ")
+          : "",
+      ]
+        .filter(Boolean)
+        .join(" · ")
     : "";
   const hasArtwork =
     typeof current.fullBodyReferenceUrl === "string" && current.fullBodyReferenceUrl.trim().length > 0;
   const hasContent = Boolean(name || personality || backstory || input || firstUserMsg || hasArtwork);
   if (!hasContent) return null;
   const preview = trimPreview(
-    personality || backstory || (typeof firstUserMsg === "string" ? firstUserMsg : "") || input,
+    personality || backstory || firstUserMsg || input,
   );
   return {
     name: name || "Untitled contestant",

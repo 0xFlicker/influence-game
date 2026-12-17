@@ -426,3 +426,45 @@ test("blocked image admission keeps the Studio editor accessible instead of trap
   expect(view.container.querySelector("[data-agent-workspace]")?.getAttribute("hidden")).toBeNull();
   expect(paths.some((p) => p.startsWith("POST") && p.includes("visual-reference"))).toBe(false);
 });
+
+test("submitted user messages attach selected ingredients as pills (with or without typed text)", async () => {
+  const view = mount();
+  await waitFor(() =>
+    expect(view.getByLabelText("Message the character assistant").hasAttribute("disabled")).toBe(false),
+  );
+  const firstIngredient = view.getAllByRole("button", { name: /^Add / })[0]!;
+  const secondIngredient = view.getAllByRole("button", { name: /^Add / })[1]!;
+  const labelOne = firstIngredient.textContent!.trim();
+  const labelTwo = secondIngredient.textContent!.trim();
+
+  // Case 1: text + selected tags -> text renders without inline '·' join and tags render as attached pills.
+  fireEvent.click(firstIngredient);
+  fireEvent.click(secondIngredient);
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "Knows what everyone wants" },
+  });
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  await waitFor(() => expect(view.getByText("Knows what everyone wants")).toBeTruthy());
+  expect(view.queryByText(/Knows what everyone wants ·/)).toBeNull();
+  expect(view.container.querySelector(`[data-message-tag="${labelOne}"]`)).toBeTruthy();
+  expect(view.container.querySelector(`[data-message-tag="${labelTwo}"]`)).toBeTruthy();
+
+  // Case 2: tags-only submission (no text) -> renders just the tag pills inside the user bubble.
+  cleanup();
+  dom.sessionStorage.clear();
+  const viewTwo = mount();
+  await waitFor(() =>
+    expect(viewTwo.getByLabelText("Message the character assistant").hasAttribute("disabled")).toBe(false),
+  );
+  const tagOnlyBtn = viewTwo.getAllByRole("button", { name: /^Add / })[0]!;
+  const tagOnlyLabel = tagOnlyBtn.textContent!.trim();
+  fireEvent.click(tagOnlyBtn);
+  await act(async () => fireEvent.click(viewTwo.getByRole("button", { name: "Send" })));
+  await waitFor(() =>
+    expect(viewTwo.container.querySelector(`[data-message-tag="${tagOnlyLabel}"]`)).toBeTruthy(),
+  );
+  const tagOnlyBubble = viewTwo.container
+    .querySelector(`[data-message-tag="${tagOnlyLabel}"]`)!
+    .closest(".agent-creation-bubble");
+  expect(tagOnlyBubble?.querySelector("p")).toBeNull();
+});
