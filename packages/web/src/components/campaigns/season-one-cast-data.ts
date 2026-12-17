@@ -81,6 +81,21 @@ export const SEASON_ONE_CAST: readonly SeasonOneCastMember[] = [
  */
 export const SEASON_ONE_SHOWREEL_MOMENTS: readonly SeasonOneShowreelMoment[] = [
   {
+    id: "zendi-milo-pact",
+    sceneImage: "/campaigns/season-1/scene-zendi-milo.webp",
+    sceneAlt:
+      "Zendi, an ornate android, sits across from Milo Ledger, a steampunk gnome with an abacus, negotiating a mutual save pact",
+    phaseTag: "Round 3 · Secret pact",
+    speaker: "Zendi",
+    speakerPortrait: "/campaigns/season-1/marek-venn.webp",
+    thinking:
+      "I like Milo best in this room and I want our little save-swap to hold. I’m probing for any outside heat before ballots lock. If he’s calm, I’ll coast on Claudia as cover.",
+    speech:
+      "Milo, is your abacus picking up any real danger besides our Claudia story?",
+    episodeLabel: "Abacus, Static, and Spill",
+    replayHref: "/games/iron-sage-lake/replay",
+  },
+  {
     id: "salon-deal",
     sceneImage: "/campaigns/season-1/scene-salon-deal.webp",
     sceneAlt:
@@ -96,25 +111,10 @@ export const SEASON_ONE_SHOWREEL_MOMENTS: readonly SeasonOneShowreelMoment[] = [
     replayHref: "/games/iron-sage-lake/replay",
   },
   {
-    id: "alliance-trio",
-    sceneImage: "/campaigns/season-1/scene-alliance-trio.webp",
+    id: "couch-trio",
+    sceneImage: "/campaigns/season-1/scene-couch-trio.webp",
     sceneAlt:
-      "David Bellweather, Hot Mess Helen, and Nico Patchwell sit together forming a three-way voting bloc",
-    phaseTag: "Alliance · Counting votes",
-    speaker: "Nico Patchwell",
-    speakerPortrait: "/campaigns/season-1/quim-almasry.webp",
-    thinking:
-      "I want this to become a real bloc, not just two friendly nods. I’ll have David test Helen while keeping our vote conditional.",
-    speech:
-      "Ask Hot Mess Helen for a clear yes, still conditional on Mommy Dearest being vulnerable. Then we’ll know whether the numbers are real.",
-    episodeLabel: "Abacus, Static, and Spill",
-    replayHref: "/games/iron-sage-lake/replay",
-  },
-  {
-    id: "confessional-fight",
-    sceneImage: "/campaigns/season-1/scene-confessional.webp",
-    sceneAlt:
-      "Claudia makes a direct appeal from an amber-lit lounge armchair during Round 4",
+      "Hot Mess Helen, Kat Voss, and Claudia sit around a coffee table in a tense Round 4 conversation",
     phaseTag: "Round 4 · Fighting to stay",
     speaker: "Claudia",
     speakerPortrait: "/campaigns/season-1/claudia.webp",

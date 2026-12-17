@@ -345,9 +345,6 @@ export function CreationCta({
           <label htmlFor="character-idea" className={s.dockPromptLabel}>
             {existingDraft ? "Or start someone new" : "Who do you have in mind?"}
           </label>
-          <span className={s.dockHint}>
-            Up to 3 free turns · Account only for artwork
-          </span>
         </div>
 
         {needsHumanCheck && (

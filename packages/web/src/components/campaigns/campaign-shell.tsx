@@ -24,21 +24,50 @@ export function Portrait({
   name,
   priority = false,
 }: {
-  name: "marlow" | "marnie" | "veyra";
+  name:
+    | "marek"
+    | "vivienne"
+    | "quim"
+    | "brittany"
+    | "velvet"
+    | "mireille"
+    | "claudia";
   priority?: boolean;
 }) {
-  const people = {
-    marlow: ["marlow-reed", "Marlow Reed, a crocodile in a worn brown jacket"],
-    marnie: [
-      "marnie-hartwell",
-      "Marnie Hartwell in a black suit with teal lapels",
+  const people: Record<string, [string, string]> = {
+    marek: [
+      "marek-venn",
+      "Marek Venn, a weathered salvage robot with glowing amber eyes in a worn crimson jacket",
     ],
-    veyra: ["veyra-solvane", "Veyra Solvane, a winged fantasy character"],
+    vivienne: [
+      "vivienne-ashcombe",
+      "Vivienne Ashcombe, a silver Maine Coon cat CEO in a tailored navy three-piece suit",
+    ],
+    quim: [
+      "quim-almasry",
+      "Quim Almasry, a red fox in a blue shirt and olive field jacket",
+    ],
+    brittany: [
+      "brittany-mallory",
+      "Brittany Mallory, a country singer in an embroidered denim jacket and turquoise bolo tie",
+    ],
+    velvet: [
+      "velvet-marlowe",
+      "Velvet Marlowe, a silver-haired close-up magician in a plum velvet blazer",
+    ],
+    mireille: [
+      "mireille",
+      "Mireille, an inventor in dark teal and velvet wearing a brass pendant",
+    ],
+    claudia: [
+      "claudia",
+      "Claudia, a pop singer with a star hair clip and headset microphone",
+    ],
   };
-  const [file, alt] = people[name];
+  const [file, alt] = people[name]!;
   return (
     <Image
-      src={`/home/${file}-portrait.webp`}
+      src={`/campaigns/season-1/${file}.webp`}
       alt={alt}
       width={512}
       height={512}
@@ -74,15 +103,20 @@ export function CampaignFaq({
 export function CampaignStrip({ items }: { items: [string, string?][] }) {
   return (
     <div className={s.strip}>
-      {items.map(([title, detail], index) => (
-        <div key={title}>
-          <span className={s.stripIndex} aria-hidden="true">
-            0{index + 1}
-          </span>
-          <strong>{title}</strong>
-          {detail && <p className={s.stripDetail}>{detail}</p>}
-        </div>
-      ))}
+      {items.map(([title, detail], index) => {
+        const numbered = /^\d+\s*[—–.-]/.test(title);
+        return (
+          <div key={title}>
+            {!numbered && (
+              <span className={s.stripIndex} aria-hidden="true">
+                0{index + 1}
+              </span>
+            )}
+            <strong>{title}</strong>
+            {detail && <p className={s.stripDetail}>{detail}</p>}
+          </div>
+        );
+      })}
     </div>
   );
 }

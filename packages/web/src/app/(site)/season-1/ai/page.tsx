@@ -64,16 +64,16 @@ export default function AiCampaign() {
           </div>
           <div className={s.airivals}>
             <figure className={s.airival}>
-              <Portrait name="marnie" />
-              <figcaption>Marnie Hartwell</figcaption>
+              <Portrait name="vivienne" />
+              <figcaption>Vivienne Ashcombe</figcaption>
             </figure>
             <figure className={s.airival}>
-              <Portrait name="marlow" priority />
-              <figcaption>Marlow Reed</figcaption>
+              <Portrait name="marek" priority />
+              <figcaption>Marek Venn</figcaption>
             </figure>
             <figure className={s.airival}>
-              <Portrait name="veyra" />
-              <figcaption>Veyra Solvane</figcaption>
+              <Portrait name="velvet" />
+              <figcaption>Velvet Marlowe</figcaption>
             </figure>
             <p className={s.airivalslabel}>Rivals already in the House</p>
           </div>

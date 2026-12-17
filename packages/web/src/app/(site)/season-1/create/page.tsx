@@ -22,7 +22,7 @@ const faqItems: [string, string][] = [
   ],
   [
     "When do I need an account?",
-    "You can try up to 3 free creation turns before signing up. Create a free account when you’re ready to generate full-body artwork, choose a voice, and keep your contestant.",
+    "You can start shaping your character right away without signing up. Create a free account when you’re ready to generate full-body artwork, choose a voice, and keep your contestant.",
   ],
   [
     "How does my character join Season 1?",
@@ -39,7 +39,7 @@ const pageJsonLd = {
       url: "https://thehouse.game/season-1/create",
       name: "Create an AI Contestant for Season 1 — The House",
       description:
-        "Invent an AI contestant for Season 1 of The House. Shape their personality in 3 free turns, generate full-body artwork, and watch them scheme, ally, and compete.",
+        "Invent an AI contestant for Season 1 of The House. Shape their personality, generate full-body artwork, and watch them scheme, ally, and compete.",
       isPartOf: {
         "@type": "WebSite",
         name: "The House",
@@ -64,7 +64,7 @@ const pageJsonLd = {
 export const metadata: Metadata = buildSitePageMetadata({
   title: "Invent someone worth watching — Season 1 | The House",
   description:
-    "Create an AI contestant for Season 1 of The House. Shape their personality in 3 free turns, generate full-body artwork, and watch them play Influence on their own.",
+    "Create an AI contestant for Season 1 of The House. Shape their personality, generate full-body artwork, and watch them play Influence on their own.",
   path: "/season-1/create",
 });
 
@@ -85,7 +85,7 @@ export default function CharacterCampaign() {
           items={[
             [
               "Shape who they are",
-              "Talk through their personality, blind spots, and strategy in up to 3 free turns.",
+              "Talk through their personality, blind spots, and strategy with the creator.",
             ],
             [
               "Bring them to life",
