@@ -106,12 +106,21 @@ test.describe("local public player identity", () => {
         await page.route(`**/api/games/${id}`, route => route.fulfill({ json: game }));
         await page.route(`**/api/werewolf/${id}/lobby`, route => route.fulfill({ json: game }));
         await page.route(`**/api/games/${id}/episode`, route => route.fulfill({ status: 404, json: { error: "No episode yet" } }));
+        await page.route("**/api/agent-profiles/anonymous/visual-design", route =>
+          route.fulfill({ json: { visualDesign: "Blue coat and gold rings." } }),
+        );
         await page.route("**/api/agent-profiles/anonymous", route => {
           if (route.request().method() === "POST") {
             previews++;
-            return route.fulfill({ json: { reply: "Mira builds trust at the risk of waiting too long. Does she feel right?", profile: character } });
+            return route.fulfill({
+              json: {
+                reply: "Mira builds trust at the risk of waiting too long. Does she feel right?",
+                profile: character,
+                usage: { used: true, count: 3, limit: 3, remaining: 0 },
+              },
+            });
           }
-          return route.fulfill({ json: { used: false } });
+          return route.fulfill({ json: { used: false, count: 0, limit: 3, remaining: 3, humanSessionValid: false } });
         });
         await page.goto(`${servers.webUrl}/games/${id}`);
         await expect(page.getByRole("link", { name: "Create agent", exact: true })).toHaveAttribute("href", `/agents/create?flow=join_game&gameId=${id}`);
@@ -124,7 +133,13 @@ test.describe("local public player identity", () => {
         await page.getByRole("button", { name: "Send", exact: true }).click();
         await expect(page.getByRole("button", { name: "Revise Name", exact: true })).toContainText("Mira Vale");
         await expect(signup).toHaveCount(0);
-        await page.getByRole("button", { name: "Continue", exact: true }).click();
+        await page.getByRole("button", { name: "Bring Mira Vale to life", exact: true }).click();
+        const gate = page.getByRole("region", { name: "Create account to generate artwork", exact: true });
+        await expect(gate).toBeVisible();
+        await expect(gate).toContainText("Bring Mira Vale into The House");
+        await gate.getByRole("button", { name: "← Back to visual tags", exact: true }).click();
+        await expect(gate).toHaveCount(0);
+        await expect(page.getByRole("button", { name: "Revise Name", exact: true })).toContainText("Mira Vale");
         await composer.fill("A blue coat and gold rings");
         await page.getByRole("button", { name: "Send", exact: true }).click();
         await expect(signup).toBeVisible();
@@ -1117,22 +1132,63 @@ test.describe("local public player identity", () => {
       const character = { name: "Mira Vale", gender: "female", personaKey: "diplomat", personality: "A warm diplomat with a long memory and a secret fear of betrayal. She listens carefully, records promises, and tests trust through small favors.", backstory: "An exiled ambassador building a new coalition.", strategyStyle: "Build trust before asking for a decisive vote.", werewolfStrategyStyle: "Compare public claims before choosing a suspect.", performanceInstructions: "Quiet, precise gestures.", visualDesign: "A blue dragon in a gold coat.", introQuips: ["A promise is a beginning.", "I remember our deal.", "Tea before betrayal?"] };
       const imageReady = Promise.withResolvers<void>();
       const selectedTraitIds = ["gender-non-binary"];
-      let generated = 0;
+      let turnCount = 0;
+      let currentPersonality = character.personality;
+      let currentStrategyStyle = character.strategyStyle;
       let imageRequests = 0;
       let imageRequestId = "";
       let imageAvailable = false;
       let exported: Record<string, unknown> | null = null;
       try {
         await page.route("**/creation-fixture.svg", route => route.fulfill({ contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="600" height="900"><rect width="600" height="900" fill="#333950"/><circle cx="300" cy="165" r="85" fill="#8faee0"/><rect x="175" y="270" width="250" height="480" rx="60" fill="#d0a646"/></svg>' }));
-        await page.route("**/api/agent-profiles/creation-assistant", route => {
-          const { stage, message } = route.request().postDataJSON();
-          return route.fulfill({ json: { command: stage === "character" ? "revise_character" : stage === "review" ? message.startsWith("Yes") ? "accept_character" : "revise_character" : "generate_appearance", reply: "" } });
-        });
-        await page.route("**/api/agent-profiles/generate", route => {
-          if (generated === 0) {
-            expect(route.request().postDataJSON().creationTraitIds).toEqual(selectedTraitIds);
+        await page.route("**/api/agent-profiles/creation-turn", route => {
+          const body = route.request().postDataJSON() as {
+            message: string;
+            creationTraitIds?: string[];
+            sections?: string[];
+          };
+          turnCount++;
+          if (turnCount === 1) {
+            expect(body.creationTraitIds).toEqual(selectedTraitIds);
+            return route.fulfill({
+              json: {
+                action: "update_character",
+                reply: "Mira Vale is ready. Tell me what to tweak or press ↑ to bring her to life.",
+                profile: character,
+                updatedFields: ["name", "personality", "backstory", "strategyStyle", "werewolfStrategyStyle", "performanceInstructions", "visualDesign"],
+              },
+            });
           }
-          return route.fulfill({ json: { ...character, personality: ++generated >= 2 ? "A suspicious diplomat who verifies every promise." : character.personality } });
+          if (body.sections?.includes("personality")) {
+            currentPersonality = "A suspicious diplomat who verifies every promise.";
+            return route.fulfill({
+              json: {
+                action: "update_character",
+                reply: "Sharpened Mira's instincts so she verifies every promise.",
+                profile: { ...character, personality: currentPersonality, strategyStyle: currentStrategyStyle },
+                updatedFields: ["personality"],
+              },
+            });
+          }
+          if (body.sections?.includes("strategyStyle")) {
+            currentStrategyStyle = "Be more patient with allies.";
+            return route.fulfill({
+              json: {
+                action: "update_character",
+                reply: "Updated Mira's Influence strategy.",
+                profile: { ...character, personality: currentPersonality, strategyStyle: currentStrategyStyle },
+                updatedFields: ["strategyStyle"],
+              },
+            });
+          }
+          return route.fulfill({
+            json: {
+              action: "bring_to_life",
+              reply: "Mira steps onto the stage in a gold coat.",
+              profile: { ...character, personality: currentPersonality, strategyStyle: currentStrategyStyle, visualDesign: "A blue dragon in a gold coat." },
+              updatedFields: ["visualDesign"],
+            },
+          });
         });
         await page.route("**/api/agent-profiles/visual-reference", async route => {
           imageRequests++;
@@ -1157,11 +1213,15 @@ test.describe("local public player identity", () => {
         await page.waitForTimeout(3500);
         await expect(page.getByRole("dialog", { name: "Play for Free", exact: true })).toHaveCount(0);
         const composer = page.getByLabel("Message the character assistant", { exact: true });
-        await expect(page.getByText("Interests", { exact: true })).toHaveCount(0);
-        await expect(page.getByText("Background", { exact: true })).toHaveCount(1);
-        await page.getByRole("button", { name: "Add Non-binary ingredient", exact: true }).click();
+        await expect(page.getByRole("dialog", { name: "Character ideas", exact: true })).toHaveCount(0);
+        await page.getByRole("button", { name: "Character ideas", exact: true }).click();
+        const ideasPopover = page.getByRole("dialog", { name: "Character ideas", exact: true });
+        await expect(ideasPopover).toBeVisible();
+        await expect(ideasPopover.getByText("Interests", { exact: true })).toHaveCount(0);
+        await expect(ideasPopover.getByText("Origin", { exact: true })).toHaveCount(1);
+        await ideasPopover.getByRole("button", { name: "Add Non-binary ingredient", exact: true }).click();
         await expect(page.getByRole("button", { name: "Remove Non-binary ingredient", exact: true })).toBeVisible();
-        const background = page.getByRole("group", { name: "Background suggestions" });
+        const background = ideasPopover.getByRole("group", { name: "Background suggestions" });
         for (let index = 0; index < 2; index++) {
           const button = background.getByRole("button").first();
           const label = await button.innerText();
@@ -1171,13 +1231,13 @@ test.describe("local public player identity", () => {
         }
         await page.screenshot({ path: `/tmp/agent-starter-pills-${viewport.width}.png` });
         await page.getByRole("button", { name: "Send", exact: true }).click();
-        await expect(page.getByRole("button", { name: "Continue" })).toBeVisible();
-        await page.getByRole("button", { name: "Edit Name", exact: true }).click();
+        await expect(page.getByRole("button", { name: "Bring Mira Vale to life", exact: true })).toBeEnabled();
+        await page.getByRole("button", { name: "Revise Name", exact: true }).click();
         const nameReader = page.getByRole("dialog", { name: "Name", exact: true });
         await expect(nameReader.getByRole("textbox", { name: "Name" })).toHaveValue("Mira Vale");
         await nameReader.getByRole("button", { name: "Cancel", exact: true }).click();
         await expect(page.getByRole("button", { name: "Remove change Name" })).toHaveCount(0);
-        await page.getByRole("button", { name: "View full Character prompt", exact: true }).click();
+        await page.getByRole("button", { name: "Revise Character prompt", exact: true }).click();
         const reader = page.getByRole("dialog", { name: "Character prompt", exact: true });
         await expect(reader.getByText(character.personality, { exact: true })).toBeVisible();
         expect((await reader.boundingBox())!.height).toBeLessThan(viewport.height);
@@ -1189,33 +1249,31 @@ test.describe("local public player identity", () => {
         await composer.fill("No, make her suspicious");
         await page.getByRole("button", { name: "Send", exact: true }).click();
         await expect(page.getByRole("button", { name: "Revise Character prompt", exact: true })).toContainText("A suspicious diplomat who verifies every promise.");
-        await page.getByRole("button", { name: "Continue" }).click();
-        await expect(page.getByText(/What do they look like/)).toBeVisible();
-        const form = page.getByRole("group", { name: "Character form suggestions" }).getByRole("button").first();
+        await page.getByRole("button", { name: "Look & style", exact: true }).click();
+        const lookPopover = page.getByRole("dialog", { name: "Look & style ingredients", exact: true });
+        await expect(lookPopover).toBeVisible();
+        const form = lookPopover.getByRole("group", { name: "Character form suggestions" }).getByRole("button").first();
         const formLabel = await form.innerText();
         await form.click();
+        await expect(page.getByRole("button", { name: `Remove ${formLabel} ingredient`, exact: true })).toBeVisible();
         await composer.fill("A blue dragon in a gold coat");
         await page.screenshot({ path: `/tmp/agent-visual-tags-${viewport.width}.png` });
+        const shellBounds = await page.locator(".agent-creation-composer-shell").boundingBox();
         const inputBounds = await composer.boundingBox();
         const sendBounds = await page.getByRole("button", { name: "Send", exact: true }).boundingBox();
-        expect(inputBounds && sendBounds && sendBounds.x > inputBounds.x && sendBounds.x + sendBounds.width < inputBounds.x + inputBounds.width).toBeTruthy();
+        expect(shellBounds && inputBounds && sendBounds && sendBounds.x >= inputBounds.x + inputBounds.width - 1 && sendBounds.x + sendBounds.width <= shellBounds.x + shellBounds.width + 1).toBeTruthy();
         await page.getByRole("button", { name: "Send", exact: true }).click();
-        await expect(page.getByRole("button", { name: "Assistant working", exact: true })).toBeDisabled();
-        await expect(composer).toHaveValue("");
-        await expect(composer).toBeVisible();
-        await expect(composer).toHaveAttribute("data-updating", "true");
-        await expect(page.getByText("Visual ingredients", { exact: true })).toBeVisible();
-        await expect(page.getByRole("button", { name: `Remove ${formLabel} ingredient`, exact: true })).toBeDisabled();
-        await expect(page.getByRole("status", { name: "Assistant typing" })).toBeVisible();
-        const formation = page.getByRole("status", { name: "Creating character image" });
-        await expect(formation).toBeVisible();
-        await expect(page.getByRole("button", { name: "Revise Name", exact: true })).toBeDisabled();
+        const stage = page.getByRole("region", { name: "Revealing Mira Vale", exact: true });
+        await expect(stage).toBeVisible();
+        await expect(stage).toHaveAttribute("data-contestant-reveal-stage", "true");
         await page.screenshot({ path: `/tmp/character-formation-${viewport.width}.png` });
         await page.emulateMedia({ reducedMotion: "reduce" });
-        await expect(formation.locator("svg")).toBeVisible();
+        await expect(stage).toHaveAttribute("data-reveal-phase", "backstage_hold");
         await page.screenshot({ path: `/tmp/character-formation-reduced-${viewport.width}.png` });
-        await page.emulateMedia({ reducedMotion: "no-preference" });
         imageReady.resolve();
+        await expect(stage).toHaveAttribute("data-reveal-phase", "revealed", { timeout: 15_000 });
+        await page.getByRole("button", { name: "Refine in Studio", exact: true }).click();
+        await page.emulateMedia({ reducedMotion: "no-preference" });
         await expect(page.getByText("Artwork ready", { exact: true })).toBeVisible();
         await page.getByRole("button", { name: "Select", exact: true }).click();
         const dialog = page.getByRole("dialog", { name: "Headshot preview" });
@@ -1278,14 +1336,12 @@ test.describe("local public player identity", () => {
           expect(Number(exported?.["width"])).toBeGreaterThan(0.6);
         }
         await expect(page.getByRole("button", { name: "Review", exact: true })).toBeEnabled();
-        await page.getByRole("button", { name: "View full Influence strategy", exact: true }).click();
+        await page.getByRole("button", { name: "Revise Influence strategy", exact: true }).click();
         await page.getByRole("dialog", { name: "Influence strategy", exact: true }).getByRole("button", { name: "Refine", exact: true }).click();
         await composer.fill("Be more patient with allies");
         await page.getByRole("button", { name: "Send", exact: true }).click();
-        await expect(page.getByRole("button", { name: "Continue" })).toBeVisible();
-        await page.getByRole("button", { name: "Continue" }).click();
+        await expect(page.getByRole("button", { name: "Revise Influence strategy", exact: true })).toContainText("Be more patient with allies.");
         await expect(page.getByRole("button", { name: "Review", exact: true })).toBeEnabled();
-        await expect(page.getByText("Visual ingredients", { exact: true })).toHaveCount(0);
         expect(imageRequests).toBe(1);
         // Appearance generation must not replace the approved character prompt.
         await expect(page.getByRole("button", { name: "Revise Character prompt", exact: true })).toContainText("A suspicious diplomat who verifies every promise.");
