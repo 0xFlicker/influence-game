@@ -299,6 +299,7 @@ export function createAwsSigV4RateLimitsTransport(
     async readAnonymousVisitorCount(visitorHash, nowMs) {
       const response = await ddbRequest<{
         Item?: {
+          turnExpiries?: { L?: Array<{ N?: string }> };
           count?: { N?: string };
           used?: { BOOL?: boolean };
           expiresAtMs?: { N?: string };
@@ -307,11 +308,19 @@ export function createAwsSigV4RateLimitsTransport(
         TableName: config.tableName,
         Key: { pk: { S: `anon:visitor:${visitorHash}` } },
         ConsistentRead: true,
-        ProjectionExpression: "#count, used, expiresAtMs",
+        ProjectionExpression: "turnExpiries, #count, used, expiresAtMs",
         ExpressionAttributeNames: { "#count": "count" },
       });
       const item = response.Item;
       if (!item) return 0;
+      if (Array.isArray(item.turnExpiries?.L)) {
+        let active = 0;
+        for (const entry of item.turnExpiries.L) {
+          const expMs = Number(entry?.N ?? "0");
+          if (Number.isFinite(expMs) && expMs > nowMs) active += 1;
+        }
+        return active;
+      }
       const expMs = Number(item.expiresAtMs?.N ?? "0");
       if (Number.isFinite(expMs) && expMs > 0 && expMs <= nowMs) {
         return 0;
@@ -326,58 +335,86 @@ export function createAwsSigV4RateLimitsTransport(
     async incrementAnonymousVisitorCount(visitorHash, limit, ttlMs, nowMs) {
       const pk = `anon:visitor:${visitorHash}`;
       const safeLimit = Math.max(1, Math.floor(limit));
-      const expiresAtMs = Math.floor(nowMs) + Math.max(1_000, Math.floor(ttlMs));
-      const ttlEpochSeconds = Math.ceil(expiresAtMs / 1_000) + 300;
+      const newTurnExpiryMs = Math.floor(nowMs) + Math.max(1_000, Math.floor(ttlMs));
       const nowIso = new Date(nowMs).toISOString();
-      const maxAttempts = 3;
+      const maxAttempts = 4;
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-        try {
-          const updated = await ddbRequest<{ Attributes?: { count?: { N?: string } } }>("UpdateItem", {
-            TableName: config.tableName,
-            Key: { pk: { S: pk } },
-            UpdateExpression: "SET #count = if_not_exists(#count, :zero) + :one, expiresAtMs = :exp, #ttl = :ttl, used = :used, updatedAt = :nowIso",
-            ConditionExpression: "attribute_exists(pk) AND attribute_exists(expiresAtMs) AND expiresAtMs > :now AND (attribute_not_exists(#count) OR #count < :limit)",
-            ExpressionAttributeNames: { "#count": "count", "#ttl": "ttl" },
-            ExpressionAttributeValues: {
-              ":zero": { N: "0" },
-              ":one": { N: "1" },
-              ":now": { N: String(Math.floor(nowMs)) },
-              ":limit": { N: String(safeLimit) },
-              ":exp": { N: String(expiresAtMs) },
-              ":ttl": { N: String(ttlEpochSeconds) },
-              ":used": { BOOL: true },
-              ":nowIso": { S: nowIso },
-            },
-            ReturnValues: "ALL_NEW",
-          });
-          const count = Number(updated.Attributes?.count?.N ?? "1");
-          return { allowed: true, count: Number.isFinite(count) ? count : 1 };
-        } catch (error) {
-          if (!(error instanceof DynamoRequestError && error.isConditionalCheckFailed)) {
-            throw error;
+        const read = await ddbRequest<{
+          Item?: {
+            turnExpiries?: { L?: Array<{ N?: string }> };
+            version?: { N?: string };
+            count?: { N?: string };
+            used?: { BOOL?: boolean };
+            expiresAtMs?: { N?: string };
+          };
+        }>("GetItem", {
+          TableName: config.tableName,
+          Key: { pk: { S: pk } },
+          ConsistentRead: true,
+          ProjectionExpression: "turnExpiries, #version, #count, used, expiresAtMs",
+          ExpressionAttributeNames: { "#version": "version", "#count": "count" },
+        });
+        const item = read.Item;
+        const activeExpiries: number[] = [];
+        if (item) {
+          if (Array.isArray(item.turnExpiries?.L)) {
+            for (const entry of item.turnExpiries.L) {
+              const expMs = Number(entry?.N ?? "0");
+              if (Number.isFinite(expMs) && expMs > nowMs) {
+                activeExpiries.push(Math.floor(expMs));
+              }
+            }
+          } else {
+            const legacyExpMs = Number(item.expiresAtMs?.N ?? "0");
+            const legacyActive = !(Number.isFinite(legacyExpMs) && legacyExpMs > 0 && legacyExpMs <= nowMs);
+            if (legacyActive) {
+              const parsed = Number(item.count?.N ?? "");
+              const legacyCount = Number.isFinite(parsed) && parsed >= 0
+                ? Math.floor(parsed)
+                : item.used?.BOOL === true
+                  ? 1
+                  : 0;
+              const fallbackExp = Number.isFinite(legacyExpMs) && legacyExpMs > nowMs ? Math.floor(legacyExpMs) : newTurnExpiryMs;
+              for (let i = 0; i < legacyCount; i += 1) activeExpiries.push(fallbackExp);
+            }
           }
         }
+        if (activeExpiries.length >= safeLimit) {
+          return { allowed: false, count: activeExpiries.length };
+        }
+        const nextExpiries = [...activeExpiries, newTurnExpiryMs];
+        const maxExpiryMs = Math.max(...nextExpiries);
+        const ttlEpochSeconds = Math.ceil(maxExpiryMs / 1_000) + 300;
+        const currentVersion = item?.version?.N ? Number(item.version.N) : null;
+        const nextVersion = currentVersion !== null && Number.isFinite(currentVersion) ? Math.floor(currentVersion) + 1 : 1;
+        const putInput: Record<string, unknown> = {
+          TableName: config.tableName,
+          Item: {
+            pk: { S: pk },
+            turnExpiries: { L: nextExpiries.map((exp) => ({ N: String(exp) })) },
+            version: { N: String(nextVersion) },
+            count: { N: String(nextExpiries.length) },
+            used: { BOOL: true },
+            expiresAtMs: { N: String(maxExpiryMs) },
+            ttl: { N: String(ttlEpochSeconds) },
+            updatedAt: { S: nowIso },
+          },
+        };
+        if (!item) {
+          putInput.ConditionExpression = "attribute_not_exists(pk)";
+        } else if (currentVersion !== null && Number.isFinite(currentVersion)) {
+          putInput.ConditionExpression = "#version = :expectedVersion";
+          putInput.ExpressionAttributeNames = { "#version": "version" };
+          putInput.ExpressionAttributeValues = { ":expectedVersion": { N: String(Math.floor(currentVersion)) } };
+        } else {
+          putInput.ConditionExpression = "attribute_exists(pk) AND attribute_not_exists(#version)";
+          putInput.ExpressionAttributeNames = { "#version": "version" };
+        }
         try {
-          await ddbRequest("PutItem", {
-            TableName: config.tableName,
-            Item: {
-              pk: { S: pk },
-              count: { N: "1" },
-              used: { BOOL: true },
-              expiresAtMs: { N: String(expiresAtMs) },
-              ttl: { N: String(ttlEpochSeconds) },
-              updatedAt: { S: nowIso },
-            },
-            ConditionExpression: "attribute_not_exists(pk) OR attribute_not_exists(expiresAtMs) OR expiresAtMs <= :now",
-            ExpressionAttributeValues: {
-              ":now": { N: String(Math.floor(nowMs)) },
-            },
-          });
-          return { allowed: true, count: 1 };
+          await ddbRequest("PutItem", putInput);
+          return { allowed: true, count: nextExpiries.length };
         } catch (error) {
           if (error instanceof DynamoRequestError && error.isConditionalCheckFailed) {
-            // Another concurrent request may have just initialized the item; retry
-            // the conditional UpdateItem before concluding the quota is exhausted.
             continue;
           }
           throw error;
@@ -388,21 +425,76 @@ export function createAwsSigV4RateLimitsTransport(
 
     async decrementAnonymousVisitorCount(visitorHash, nowMs) {
       const pk = `anon:visitor:${visitorHash}`;
-      try {
-        await ddbRequest("UpdateItem", {
+      const maxAttempts = 3;
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        const read = await ddbRequest<{
+          Item?: {
+            turnExpiries?: { L?: Array<{ N?: string }> };
+            version?: { N?: string };
+            count?: { N?: string };
+            used?: { BOOL?: boolean };
+            expiresAtMs?: { N?: string };
+          };
+        }>("GetItem", {
           TableName: config.tableName,
           Key: { pk: { S: pk } },
-          UpdateExpression: "SET #count = #count - :one, updatedAt = :nowIso",
-          ConditionExpression: "attribute_exists(pk) AND #count > :zero",
-          ExpressionAttributeNames: { "#count": "count" },
-          ExpressionAttributeValues: {
-            ":one": { N: "1" },
-            ":zero": { N: "0" },
-            ":nowIso": { S: new Date(nowMs).toISOString() },
-          },
+          ConsistentRead: true,
+          ProjectionExpression: "turnExpiries, #version, #count, used, expiresAtMs",
+          ExpressionAttributeNames: { "#version": "version", "#count": "count" },
         });
-      } catch (error) {
-        if (!(error instanceof DynamoRequestError && error.isConditionalCheckFailed)) {
+        const item = read.Item;
+        if (!item) return;
+        const activeExpiries: number[] = [];
+        if (Array.isArray(item.turnExpiries?.L)) {
+          for (const entry of item.turnExpiries.L) {
+            const expMs = Number(entry?.N ?? "0");
+            if (Number.isFinite(expMs) && expMs > nowMs) {
+              activeExpiries.push(Math.floor(expMs));
+            }
+          }
+        } else {
+          const legacyExpMs = Number(item.expiresAtMs?.N ?? "0");
+          if (!(Number.isFinite(legacyExpMs) && legacyExpMs > 0 && legacyExpMs <= nowMs)) {
+            const parsed = Number(item.count?.N ?? "");
+            const legacyCount = Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : item.used?.BOOL ? 1 : 0;
+            const fallbackExp = Number.isFinite(legacyExpMs) && legacyExpMs > nowMs ? Math.floor(legacyExpMs) : Math.floor(nowMs) + 86_400_000;
+            for (let i = 0; i < legacyCount; i += 1) activeExpiries.push(fallbackExp);
+          }
+        }
+        if (activeExpiries.length === 0) return;
+        const nextExpiries = activeExpiries.slice(0, -1);
+        const maxExpiryMs = nextExpiries.length > 0 ? Math.max(...nextExpiries) : Math.floor(nowMs);
+        const ttlEpochSeconds = Math.ceil(maxExpiryMs / 1_000) + 300;
+        const currentVersion = item.version?.N ? Number(item.version.N) : null;
+        const nextVersion = currentVersion !== null && Number.isFinite(currentVersion) ? Math.floor(currentVersion) + 1 : 1;
+        const putInput: Record<string, unknown> = {
+          TableName: config.tableName,
+          Item: {
+            pk: { S: pk },
+            turnExpiries: { L: nextExpiries.map((exp) => ({ N: String(exp) })) },
+            version: { N: String(nextVersion) },
+            count: { N: String(nextExpiries.length) },
+            used: { BOOL: nextExpiries.length > 0 },
+            expiresAtMs: { N: String(maxExpiryMs) },
+            ttl: { N: String(ttlEpochSeconds) },
+            updatedAt: { S: new Date(nowMs).toISOString() },
+          },
+        };
+        if (currentVersion !== null && Number.isFinite(currentVersion)) {
+          putInput.ConditionExpression = "#version = :expectedVersion";
+          putInput.ExpressionAttributeNames = { "#version": "version" };
+          putInput.ExpressionAttributeValues = { ":expectedVersion": { N: String(Math.floor(currentVersion)) } };
+        } else {
+          putInput.ConditionExpression = "attribute_exists(pk) AND attribute_not_exists(#version)";
+          putInput.ExpressionAttributeNames = { "#version": "version" };
+        }
+        try {
+          await ddbRequest("PutItem", putInput);
+          return;
+        } catch (error) {
+          if (error instanceof DynamoRequestError && error.isConditionalCheckFailed) {
+            continue;
+          }
           throw error;
         }
       }
@@ -508,19 +600,30 @@ export function createAwsSigV4RateLimitsTransport(
 
     async putSignupCampaignMirror(campaign, nowMs) {
       const ttlEpochSeconds = Math.ceil(Math.max(campaign.endsAtMs, nowMs) / 1_000) + 86_400;
-      const campaignItem: Record<string, { S?: string; N?: string }> = {
-        pk: { S: `camp:id:${campaign.id}` },
-        campaignId: { S: campaign.id },
-        linkDigest: { S: campaign.linkDigest },
-        startsAtMs: { N: String(Math.floor(campaign.startsAtMs)) },
-        endsAtMs: { N: String(Math.floor(campaign.endsAtMs)) },
-        ttl: { N: String(ttlEpochSeconds) },
+      const hasClosedAt = typeof campaign.closedAtMs === "number" && Number.isFinite(campaign.closedAtMs);
+      // Use UpdateItem (never unconditional PutItem) so a concurrent backfill can
+      // never overwrite or erase an authoritative closedAtMs tombstone.
+      const updateExpr = hasClosedAt
+        ? "SET campaignId = :campaignId, linkDigest = :linkDigest, startsAtMs = :startsAtMs, endsAtMs = :endsAtMs, #ttl = :ttl, closedAtMs = if_not_exists(closedAtMs, :closedAtMs)"
+        : "SET campaignId = :campaignId, linkDigest = :linkDigest, startsAtMs = :startsAtMs, endsAtMs = :endsAtMs, #ttl = :ttl";
+      const exprValues: Record<string, { S?: string; N?: string }> = {
+        ":campaignId": { S: campaign.id },
+        ":linkDigest": { S: campaign.linkDigest },
+        ":startsAtMs": { N: String(Math.floor(campaign.startsAtMs)) },
+        ":endsAtMs": { N: String(Math.floor(campaign.endsAtMs)) },
+        ":ttl": { N: String(ttlEpochSeconds) },
       };
-      if (typeof campaign.closedAtMs === "number" && Number.isFinite(campaign.closedAtMs)) {
-        campaignItem.closedAtMs = { N: String(Math.floor(campaign.closedAtMs)) };
+      if (hasClosedAt) {
+        exprValues[":closedAtMs"] = { N: String(Math.floor(campaign.closedAtMs!)) };
       }
       await Promise.all([
-        ddbRequest("PutItem", { TableName: config.tableName, Item: campaignItem }),
+        ddbRequest("UpdateItem", {
+          TableName: config.tableName,
+          Key: { pk: { S: `camp:id:${campaign.id}` } },
+          UpdateExpression: updateExpr,
+          ExpressionAttributeNames: { "#ttl": "ttl" },
+          ExpressionAttributeValues: exprValues,
+        }),
         ddbRequest("PutItem", {
           TableName: config.tableName,
           Item: {
@@ -545,21 +648,19 @@ export function createAwsSigV4RateLimitsTransport(
     },
 
     async closeSignupCampaignMirror(campaignId, closedAtMs) {
-      try {
-        await ddbRequest("UpdateItem", {
-          TableName: config.tableName,
-          Key: { pk: { S: `camp:id:${campaignId}` } },
-          UpdateExpression: "SET closedAtMs = if_not_exists(closedAtMs, :closedAtMs)",
-          ConditionExpression: "attribute_exists(pk)",
-          ExpressionAttributeValues: {
-            ":closedAtMs": { N: String(Math.floor(closedAtMs)) },
-          },
-        });
-      } catch (error) {
-        if (!(error instanceof DynamoRequestError && error.isConditionalCheckFailed)) {
-          throw error;
-        }
-      }
+      // Write closedAtMs unconditionally (even if the mirror item was not yet backfilled)
+      // so any later backfill UpdateItem preserves the administrative closure.
+      const fallbackTtlSeconds = Math.ceil(Math.floor(closedAtMs) / 1_000) + 90 * 86_400;
+      await ddbRequest("UpdateItem", {
+        TableName: config.tableName,
+        Key: { pk: { S: `camp:id:${campaignId}` } },
+        UpdateExpression: "SET closedAtMs = if_not_exists(closedAtMs, :closedAtMs), #ttl = if_not_exists(#ttl, :fallbackTtl)",
+        ExpressionAttributeNames: { "#ttl": "ttl" },
+        ExpressionAttributeValues: {
+          ":closedAtMs": { N: String(Math.floor(closedAtMs)) },
+          ":fallbackTtl": { N: String(fallbackTtlSeconds) },
+        },
+      });
     },
 
     async readSignupCampaignByDigest(linkDigest) {

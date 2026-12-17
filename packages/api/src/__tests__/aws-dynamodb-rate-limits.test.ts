@@ -158,7 +158,8 @@ describe("DynamoDB rate limits transport", () => {
   });
 
   test("anonymous 3-turn allowance, campaign sessions, and zero-DB anonymous preview work without touching Postgres", async () => {
-    const items = new Map<string, Record<string, { S?: string; N?: string; BOOL?: boolean }>>();
+    type DdbAttr = { S?: string; N?: string; BOOL?: boolean; L?: Array<{ N?: string }> };
+    const items = new Map<string, Record<string, DdbAttr>>();
     const transport = createAwsSigV4RateLimitsTransport(
       { region: "us-west-1", tableName: "HouseRateLimits-test" },
       {
@@ -168,10 +169,10 @@ describe("DynamoDB rate limits transport", () => {
           const target = headers["x-amz-target"] ?? "";
           const body = JSON.parse(String(init?.body ?? "{}")) as {
             Key?: { pk: { S: string } };
-            Item?: Record<string, { S?: string; N?: string; BOOL?: boolean }>;
+            Item?: Record<string, DdbAttr>;
             ConditionExpression?: string;
             UpdateExpression?: string;
-            ExpressionAttributeValues?: Record<string, { S?: string; N?: string; BOOL?: boolean }>;
+            ExpressionAttributeValues?: Record<string, DdbAttr>;
           };
           if (target === "DynamoDB_20120810.PutItem" && body.Item?.pk?.S) {
             const pk = body.Item.pk.S;
@@ -181,8 +182,26 @@ describe("DynamoDB rate limits transport", () => {
             if (body.ConditionExpression?.includes("attribute_not_exists(pk)")) {
               const expired = existingExp > 0 && existingExp <= nowVal;
               const noExp = !existing?.expiresAtMs?.N;
+              const allowExpired = body.ConditionExpression.includes("expiresAtMs <= :now");
               const allowNoExp = body.ConditionExpression.includes("attribute_not_exists(expiresAtMs)");
-              if (existing && !expired && !(allowNoExp && noExp)) {
+              if (existing && !(allowExpired && expired) && !(allowNoExp && noExp)) {
+                return new Response(
+                  JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }),
+                  { status: 400 },
+                );
+              }
+            }
+            if (body.ConditionExpression?.includes("#version = :expectedVersion")) {
+              const expected = body.ExpressionAttributeValues?.[":expectedVersion"]?.N;
+              if (!existing || existing.version?.N !== expected) {
+                return new Response(
+                  JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }),
+                  { status: 400 },
+                );
+              }
+            }
+            if (body.ConditionExpression?.includes("attribute_not_exists(#version)")) {
+              if (!existing || existing.version?.N !== undefined) {
                 return new Response(
                   JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }),
                   { status: 400 },
@@ -215,38 +234,6 @@ describe("DynamoDB rate limits transport", () => {
               items.set(pk, { ...(existing ?? {}), pk: { S: pk }, count: { N: String(next) } });
               return new Response(JSON.stringify({ Attributes: items.get(pk) }), { status: 200 });
             }
-            if (body.UpdateExpression?.includes("if_not_exists(#count, :zero) + :one")) {
-              const nowVal = Number(vals[":now"]?.N ?? "0");
-              const expVal = Number(existing?.expiresAtMs?.N ?? "0");
-              const cur = Number(existing?.count?.N ?? "0");
-              const lim = Number(vals[":limit"]?.N ?? "0");
-              if (!existing || !existing.expiresAtMs?.N || expVal <= nowVal || cur >= lim) {
-                return new Response(
-                  JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }),
-                  { status: 400 },
-                );
-              }
-              const next = cur + 1;
-              const updated = {
-                ...existing,
-                count: { N: String(next) },
-                expiresAtMs: vals[":exp"] ?? existing.expiresAtMs,
-                used: { BOOL: true },
-              };
-              items.set(pk, updated);
-              return new Response(JSON.stringify({ Attributes: updated }), { status: 200 });
-            }
-            if (body.UpdateExpression?.includes("#count = #count - :one")) {
-              const cur = Number(existing?.count?.N ?? "0");
-              if (!existing || cur <= 0) {
-                return new Response(
-                  JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }),
-                  { status: 400 },
-                );
-              }
-              items.set(pk, { ...existing, count: { N: String(cur - 1) } });
-              return new Response(JSON.stringify({}), { status: 200 });
-            }
             if (body.UpdateExpression?.includes("#state = :state")) {
               const updated = {
                 ...(existing ?? { pk: { S: pk } }),
@@ -257,14 +244,28 @@ describe("DynamoDB rate limits transport", () => {
               items.set(pk, updated);
               return new Response(JSON.stringify({}), { status: 200 });
             }
-            if (body.UpdateExpression?.includes("closedAtMs")) {
-              if (!existing) {
-                return new Response(
-                  JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }),
-                  { status: 400 },
-                );
+            if (body.UpdateExpression?.includes("campaignId = :campaignId")) {
+              const updated: Record<string, DdbAttr> = {
+                ...(existing ?? { pk: { S: pk } }),
+                campaignId: vals[":campaignId"]!,
+                linkDigest: vals[":linkDigest"]!,
+                startsAtMs: vals[":startsAtMs"]!,
+                endsAtMs: vals[":endsAtMs"]!,
+                ttl: vals[":ttl"]!,
+              };
+              if (vals[":closedAtMs"] && !existing?.closedAtMs) {
+                updated.closedAtMs = vals[":closedAtMs"]!;
               }
-              items.set(pk, { ...existing, closedAtMs: existing.closedAtMs ?? vals[":closedAtMs"]! });
+              items.set(pk, updated);
+              return new Response(JSON.stringify({}), { status: 200 });
+            }
+            if (body.UpdateExpression?.includes("closedAtMs")) {
+              const updated: Record<string, DdbAttr> = {
+                ...(existing ?? { pk: { S: pk } }),
+                closedAtMs: existing?.closedAtMs ?? vals[":closedAtMs"]!,
+                ttl: existing?.ttl ?? vals[":fallbackTtl"]!,
+              };
+              items.set(pk, updated);
               return new Response(JSON.stringify({}), { status: 200 });
             }
             return new Response(JSON.stringify({}), { status: 200 });
@@ -428,14 +429,48 @@ describe("DynamoDB rate limits transport", () => {
       expect(prepass.headers.get("X-House-Db-State")).toBe("bypassed");
       expect(await prepass.json()).toEqual({ visualDesign: "Obsidian coat with brass trim.", db: "waking" });
       expect(wakeCalls).toBe(1);
+      // Late campaign mirror backfill must preserve an existing closedAtMs tombstone.
+      const closedCampaignId = randomUUID();
+      const closedCode = randomBytes(32).toString("base64url");
+      const closedLinkDigest = createHash("sha256").update(closedCode).digest("hex");
+      const { closeCloudSignupCampaignMirror } = await import("../lib/aws-dynamodb-rate-limits.js");
+      await closeCloudSignupCampaignMirror(closedCampaignId, { closedAtMs: now - 1_000 });
+      await putCloudSignupCampaignMirror({
+        id: closedCampaignId,
+        linkDigest: closedLinkDigest,
+        startsAtMs: now - 60_000,
+        endsAtMs: now + 3_600_000,
+        closedAtMs: null,
+      }, { nowMs: now });
+      expect(await issueCampaignSessionZeroDb(closedCode, undefined, now)).toEqual({
+        hit: true,
+        session: null,
+      });
+
+      // Rolling 30-day per-turn expiration: 2 turns on day 0 + 1 turn on day 29
+      // leave only 1 active turn on day 31 (2 turns available).
+      const DAY_MS = 86_400_000;
+      const TTL_30D = 30 * DAY_MS;
+      const day0 = 1_700_000_000_000;
+      expect(await transport.incrementAnonymousVisitorCount("rolling-visitor", 3, TTL_30D, day0)).toEqual({ allowed: true, count: 1 });
+      expect(await transport.incrementAnonymousVisitorCount("rolling-visitor", 3, TTL_30D, day0 + 1_000)).toEqual({ allowed: true, count: 2 });
+      expect(await transport.incrementAnonymousVisitorCount("rolling-visitor", 3, TTL_30D, day0 + 29 * DAY_MS)).toEqual({ allowed: true, count: 3 });
+      // Still exhausted on day 29:
+      expect(await transport.incrementAnonymousVisitorCount("rolling-visitor", 3, TTL_30D, day0 + 29 * DAY_MS + 1_000)).toEqual({ allowed: false, count: 3 });
+      // On day 31, the two day-0 turns have expired; only the day-29 turn remains active!
+      expect(await transport.readAnonymousVisitorCount("rolling-visitor", day0 + 31 * DAY_MS)).toBe(1);
+      expect(await transport.incrementAnonymousVisitorCount("rolling-visitor", 3, TTL_30D, day0 + 31 * DAY_MS)).toEqual({ allowed: true, count: 2 });
     } finally {
       if (previousSecret === undefined) delete process.env.JWT_SECRET;
       else process.env.JWT_SECRET = previousSecret;
     }
   });
 
-  test("incrementAnonymousVisitorCount retries UpdateItem after losing a concurrent PutItem initialization race", async () => {
+  test("incrementAnonymousVisitorCount retries CAS after losing a concurrent PutItem initialization race", async () => {
     const calls: string[] = [];
+    const now = 1_700_000_000_000;
+    const ttlMs = 30 * 86_400_000;
+    let getCount = 0;
     const transport = createAwsSigV4RateLimitsTransport(
       { region: "us-west-1", tableName: "HouseRateLimits-test" },
       {
@@ -445,21 +480,34 @@ describe("DynamoDB rate limits transport", () => {
           const target = headers["x-amz-target"] ?? "";
           const op = target.split(".").pop() ?? target;
           calls.push(op);
-          if (calls.length === 1) {
-            // Attempt 1 UpdateItem: item does not exist yet
-            return new Response(JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }), { status: 400 });
+          if (op === "GetItem") {
+            getCount += 1;
+            if (getCount === 1) {
+              // Attempt 1 GetItem: item does not exist yet
+              return new Response(JSON.stringify({}), { status: 200 });
+            }
+            // Attempt 2 GetItem: concurrent winner wrote version=1 with 1 turn
+            return new Response(JSON.stringify({
+              Item: {
+                pk: { S: "anon:visitor:visitor-race" },
+                turnExpiries: { L: [{ N: String(now + ttlMs) }] },
+                version: { N: "1" },
+                count: { N: "1" },
+                expiresAtMs: { N: String(now + ttlMs) },
+              },
+            }), { status: 200 });
           }
           if (calls.length === 2) {
-            // Attempt 1 PutItem: another concurrent request initialized count=1 first
+            // Attempt 1 PutItem: concurrent request initialized item first
             return new Response(JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }), { status: 400 });
           }
-          // Attempt 2 UpdateItem: succeeds incrementing 1 -> 2
-          return new Response(JSON.stringify({ Attributes: { count: { N: "2" } } }), { status: 200 });
+          // Attempt 2 PutItem: CAS version=1 -> 2 succeeds
+          return new Response(JSON.stringify({}), { status: 200 });
         }) as typeof fetch,
       },
     );
-    const result = await transport.incrementAnonymousVisitorCount("visitor-race", 3, 30 * 86_400_000, Date.now());
+    const result = await transport.incrementAnonymousVisitorCount("visitor-race", 3, ttlMs, now);
     expect(result).toEqual({ allowed: true, count: 2 });
-    expect(calls).toEqual(["UpdateItem", "PutItem", "UpdateItem"]);
+    expect(calls).toEqual(["GetItem", "PutItem", "GetItem", "PutItem"]);
   });
 });
