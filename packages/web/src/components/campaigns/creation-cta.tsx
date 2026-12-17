@@ -81,14 +81,34 @@ export function CreationCta({ composer = false }: { composer?: boolean }) {
     if (!composer || !authReady || !authenticated || localDraft) return;
     let active = true;
     const controller = new AbortController();
-    void apiFetch<{ version: string; document: unknown } | null>(
-      "/api/agent-profiles/drafts/create",
-      { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8_000)]) },
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(8_000)]);
+    void apiFetch<Array<{ scope: string; name: string; updatedAt: string }>>(
+      "/api/agent-profiles/drafts",
+      { signal },
     )
-      .then((result) => {
+      .then(async (drafts) => {
+        if (!active || !Array.isArray(drafts)) return;
+        const creationDrafts = drafts
+          .filter(
+            (item) =>
+              typeof item?.scope === "string" && item.scope.startsWith("create"),
+          )
+          .sort(
+            (a, b) =>
+              Date.parse(b.updatedAt || "0") - Date.parse(a.updatedAt || "0"),
+          );
+        const latest = creationDrafts[0];
+        if (!latest) {
+          setRemoteDraft(null);
+          return;
+        }
+        const detail = await apiFetch<{ version: string; document: unknown } | null>(
+          `/api/agent-profiles/drafts/${encodeURIComponent(latest.scope)}`,
+          { signal },
+        );
         if (!active) return;
         setRemoteDraft(
-          result ? extractCreationDraftSummary(result.document, "create") : null,
+          detail ? extractCreationDraftSummary(detail.document, latest.scope) : null,
         );
       })
       .catch(() => {

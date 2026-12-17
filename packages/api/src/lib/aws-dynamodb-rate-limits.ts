@@ -329,55 +329,61 @@ export function createAwsSigV4RateLimitsTransport(
       const expiresAtMs = Math.floor(nowMs) + Math.max(1_000, Math.floor(ttlMs));
       const ttlEpochSeconds = Math.ceil(expiresAtMs / 1_000) + 300;
       const nowIso = new Date(nowMs).toISOString();
-      try {
-        const updated = await ddbRequest<{ Attributes?: { count?: { N?: string } } }>("UpdateItem", {
-          TableName: config.tableName,
-          Key: { pk: { S: pk } },
-          UpdateExpression: "SET #count = if_not_exists(#count, :zero) + :one, expiresAtMs = :exp, #ttl = :ttl, used = :used, updatedAt = :nowIso",
-          ConditionExpression: "attribute_exists(pk) AND attribute_exists(expiresAtMs) AND expiresAtMs > :now AND (attribute_not_exists(#count) OR #count < :limit)",
-          ExpressionAttributeNames: { "#count": "count", "#ttl": "ttl" },
-          ExpressionAttributeValues: {
-            ":zero": { N: "0" },
-            ":one": { N: "1" },
-            ":now": { N: String(Math.floor(nowMs)) },
-            ":limit": { N: String(safeLimit) },
-            ":exp": { N: String(expiresAtMs) },
-            ":ttl": { N: String(ttlEpochSeconds) },
-            ":used": { BOOL: true },
-            ":nowIso": { S: nowIso },
-          },
-          ReturnValues: "ALL_NEW",
-        });
-        const count = Number(updated.Attributes?.count?.N ?? "1");
-        return { allowed: true, count: Number.isFinite(count) ? count : 1 };
-      } catch (error) {
-        if (!(error instanceof DynamoRequestError && error.isConditionalCheckFailed)) {
+      const maxAttempts = 3;
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        try {
+          const updated = await ddbRequest<{ Attributes?: { count?: { N?: string } } }>("UpdateItem", {
+            TableName: config.tableName,
+            Key: { pk: { S: pk } },
+            UpdateExpression: "SET #count = if_not_exists(#count, :zero) + :one, expiresAtMs = :exp, #ttl = :ttl, used = :used, updatedAt = :nowIso",
+            ConditionExpression: "attribute_exists(pk) AND attribute_exists(expiresAtMs) AND expiresAtMs > :now AND (attribute_not_exists(#count) OR #count < :limit)",
+            ExpressionAttributeNames: { "#count": "count", "#ttl": "ttl" },
+            ExpressionAttributeValues: {
+              ":zero": { N: "0" },
+              ":one": { N: "1" },
+              ":now": { N: String(Math.floor(nowMs)) },
+              ":limit": { N: String(safeLimit) },
+              ":exp": { N: String(expiresAtMs) },
+              ":ttl": { N: String(ttlEpochSeconds) },
+              ":used": { BOOL: true },
+              ":nowIso": { S: nowIso },
+            },
+            ReturnValues: "ALL_NEW",
+          });
+          const count = Number(updated.Attributes?.count?.N ?? "1");
+          return { allowed: true, count: Number.isFinite(count) ? count : 1 };
+        } catch (error) {
+          if (!(error instanceof DynamoRequestError && error.isConditionalCheckFailed)) {
+            throw error;
+          }
+        }
+        try {
+          await ddbRequest("PutItem", {
+            TableName: config.tableName,
+            Item: {
+              pk: { S: pk },
+              count: { N: "1" },
+              used: { BOOL: true },
+              expiresAtMs: { N: String(expiresAtMs) },
+              ttl: { N: String(ttlEpochSeconds) },
+              updatedAt: { S: nowIso },
+            },
+            ConditionExpression: "attribute_not_exists(pk) OR attribute_not_exists(expiresAtMs) OR expiresAtMs <= :now",
+            ExpressionAttributeValues: {
+              ":now": { N: String(Math.floor(nowMs)) },
+            },
+          });
+          return { allowed: true, count: 1 };
+        } catch (error) {
+          if (error instanceof DynamoRequestError && error.isConditionalCheckFailed) {
+            // Another concurrent request may have just initialized the item; retry
+            // the conditional UpdateItem before concluding the quota is exhausted.
+            continue;
+          }
           throw error;
         }
       }
-      try {
-        await ddbRequest("PutItem", {
-          TableName: config.tableName,
-          Item: {
-            pk: { S: pk },
-            count: { N: "1" },
-            used: { BOOL: true },
-            expiresAtMs: { N: String(expiresAtMs) },
-            ttl: { N: String(ttlEpochSeconds) },
-            updatedAt: { S: nowIso },
-          },
-          ConditionExpression: "attribute_not_exists(pk) OR attribute_not_exists(expiresAtMs) OR expiresAtMs <= :now",
-          ExpressionAttributeValues: {
-            ":now": { N: String(Math.floor(nowMs)) },
-          },
-        });
-        return { allowed: true, count: 1 };
-      } catch (error) {
-        if (error instanceof DynamoRequestError && error.isConditionalCheckFailed) {
-          return { allowed: false, count: safeLimit };
-        }
-        throw error;
-      }
+      return { allowed: false, count: safeLimit };
     },
 
     async decrementAnonymousVisitorCount(visitorHash, nowMs) {

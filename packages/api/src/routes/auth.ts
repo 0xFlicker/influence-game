@@ -11,7 +11,7 @@ import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import {
   admitSignup, CAMPAIGN_COOKIE, computeSignupAvailabilityFromBucketState,
   createLocalDevSignupProofDigest, hasActiveCampaignSessionZeroDb, HUMAN_SESSION_COOKIE,
-  isLocalDevTurnstileDisabled, issueCampaignSession, issueCampaignSessionZeroDb,
+  isLocalDevTurnstileDisabled, isValidCampaignCookieFormat, issueCampaignSession, issueCampaignSessionZeroDb,
   mintSignedSignupProof, SignupAdmissionError, signupAvailability,
   verifySignedHumanSession, verifySignedSignupProof, verifySignupHuman,
 } from "../services/signup-admission.js";
@@ -242,14 +242,22 @@ export function createAuthRoutes(
         return c.json(computeSignupAvailabilityFromBucketState(result.data.bucket, nowMs()));
       }
       const cloudCampaignActive = await hasActiveCampaignSessionZeroDb(campaignCookie, nowMs());
-      if (cloudCampaignActive !== null) {
+      if (cloudCampaignActive === true) {
         const result = await readPublicSignupBucketProjection(db, projectionReadOptions);
         c.header(PROJECTION_HEADER, result.source);
         c.header(DATABASE_STATE_HEADER, result.dbState);
-        if (cloudCampaignActive) {
-          return c.json({ rate: result.data.bucket.rate, available: true, nextAvailableAt: null });
+        return c.json({ rate: result.data.bucket.rate, available: true, nextAvailableAt: null });
+      }
+      if (cloudCampaignActive === false) {
+        const result = await readPublicSignupBucketProjection(db, projectionReadOptions);
+        const bucketAvailability = computeSignupAvailabilityFromBucketState(result.data.bucket, nowMs());
+        if (bucketAvailability.available || !isValidCampaignCookieFormat(campaignCookie)) {
+          c.header(PROJECTION_HEADER, result.source);
+          c.header(DATABASE_STATE_HEADER, result.dbState);
+          return c.json(bucketAvailability);
         }
-        return c.json(computeSignupAvailabilityFromBucketState(result.data.bucket, nowMs()));
+        // Ordinary bucket is closed and a well-formed campaign cookie missed DynamoDB
+        // (e.g., pre-deployment SQL-only session or transient mirror write failure): verify in SQL.
       }
       const dbState = dependencies.ensureDatabaseReady ? await dependencies.ensureDatabaseReady() : "warm";
       c.header(PROJECTION_HEADER, "miss");

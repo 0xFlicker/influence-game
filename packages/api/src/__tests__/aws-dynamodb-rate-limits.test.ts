@@ -433,4 +433,33 @@ describe("DynamoDB rate limits transport", () => {
       else process.env.JWT_SECRET = previousSecret;
     }
   });
+
+  test("incrementAnonymousVisitorCount retries UpdateItem after losing a concurrent PutItem initialization race", async () => {
+    const calls: string[] = [];
+    const transport = createAwsSigV4RateLimitsTransport(
+      { region: "us-west-1", tableName: "HouseRateLimits-test" },
+      {
+        resolveCredentials: MOCK_CREDS,
+        fetchFn: (async (_url: string | URL | Request, init?: RequestInit) => {
+          const headers = (init?.headers ?? {}) as Record<string, string>;
+          const target = headers["x-amz-target"] ?? "";
+          const op = target.split(".").pop() ?? target;
+          calls.push(op);
+          if (calls.length === 1) {
+            // Attempt 1 UpdateItem: item does not exist yet
+            return new Response(JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }), { status: 400 });
+          }
+          if (calls.length === 2) {
+            // Attempt 1 PutItem: another concurrent request initialized count=1 first
+            return new Response(JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }), { status: 400 });
+          }
+          // Attempt 2 UpdateItem: succeeds incrementing 1 -> 2
+          return new Response(JSON.stringify({ Attributes: { count: { N: "2" } } }), { status: 200 });
+        }) as typeof fetch,
+      },
+    );
+    const result = await transport.incrementAnonymousVisitorCount("visitor-race", 3, 30 * 86_400_000, Date.now());
+    expect(result).toEqual({ allowed: true, count: 2 });
+    expect(calls).toEqual(["UpdateItem", "PutItem", "UpdateItem"]);
+  });
 });

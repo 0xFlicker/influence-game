@@ -507,6 +507,71 @@ describe("Anonymous preview pool", () => {
     }
     expect(await loadPayloads(db.select().from(schema.anonymousTextOperations))).toHaveLength(0);
   });
+
+  test("POST /api/agent-profiles/anonymous/visual-design rejects banned, deleted, and service-principal Bearer JWTs", async () => {
+    const { createSessionToken } = await import("../middleware/auth.js");
+    const { CURRENT_PRIVACY_VERSION, CURRENT_TERMS_VERSION } = await import("../services/legal-acceptance.js");
+    const prevSecret = process.env.JWT_SECRET;
+    process.env.JWT_SECRET = "visual-design-auth-check-secret";
+    try {
+      let generatedCount = 0;
+      const app = createAnonymousAgentCreationRoutes(db, async () => turn, {
+        generateVisualDesign: async () => {
+          generatedCount += 1;
+          return { visualDesign: "Sharp indigo trench coat." };
+        },
+      });
+      const payload = {
+        name: "Mira Vale",
+        gender: "female",
+        personaKey: "diplomat",
+        personality: "Warm but calculating.",
+        backstory: "Exiled ambassador.",
+        creationTraitIds: [],
+      };
+      const legalAcceptance = {
+        termsVersion: CURRENT_TERMS_VERSION,
+        privacyVersion: CURRENT_PRIVACY_VERSION,
+      };
+      const [activeUser] = await db.insert(schema.users).values({ id: randomUUID(), displayName: "Active User" }).returning();
+      const [bannedUser] = await db.insert(schema.users).values({ id: randomUUID(), displayName: "Banned User", bannedAt: new Date().toISOString() }).returning();
+      const [deletedUser] = await db.insert(schema.users).values({ id: randomUUID(), displayName: "Deleted User", deletedAt: new Date().toISOString() }).returning();
+      const [serviceUser] = await db.insert(schema.users).values({ id: randomUUID(), displayName: "Service User" }).returning();
+      await db.insert(schema.servicePrincipals).values({
+        userId: serviceUser!.id,
+      });
+
+      const sendWithToken = (token: string) => app.request("/api/agent-profiles/anonymous/visual-design", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      });
+
+      const bannedRes = await sendWithToken(await createSessionToken(bannedUser!.id, { legalAcceptance }));
+      expect(bannedRes.status).toBe(401);
+
+      const deletedRes = await sendWithToken(await createSessionToken(deletedUser!.id, { legalAcceptance }));
+      expect(deletedRes.status).toBe(401);
+
+      const serviceRes = await sendWithToken(await createSessionToken(serviceUser!.id, { legalAcceptance }));
+      expect(serviceRes.status).toBe(403);
+
+      const missingRes = await sendWithToken(await createSessionToken(randomUUID(), { legalAcceptance }));
+      expect(missingRes.status).toBe(401);
+
+      expect(generatedCount).toBe(0);
+
+      const activeRes = await sendWithToken(await createSessionToken(activeUser!.id, { legalAcceptance }));
+      expect(activeRes.status).toBe(200);
+      expect(generatedCount).toBe(1);
+    } finally {
+      if (prevSecret === undefined) delete process.env.JWT_SECRET;
+      else process.env.JWT_SECRET = prevSecret;
+    }
+  });
 });
 
 describe("strict House preview output", () => {

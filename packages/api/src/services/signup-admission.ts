@@ -23,8 +23,14 @@ export const CAMPAIGN_COOKIE = "house_signup_campaign";
 export const HUMAN_SESSION_COOKIE = "house_human_session";
 export const HUMAN_SESSION_TTL_SECONDS = 20 * 60;
 const HUMAN_SESSION_TTL_MS = HUMAN_SESSION_TTL_SECONDS * 1_000;
+/** Keep consumed single-use proof markers longer than the 20-minute human session TTL. */
+export const SIGNUP_HUMAN_PROOF_RETENTION_SECONDS = HUMAN_SESSION_TTL_SECONDS + 5 * 60;
 const CODE = SIGNUP_CAMPAIGN_CODE_PATTERN;
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
+
+export function isValidCampaignCookieFormat(token: string | undefined): boolean {
+  return Boolean(token && CODE.test(token));
+}
 
 export class SignupAdmissionError extends Error {
   constructor(readonly code: string, message: string, readonly status: 403 | 429 | 503, readonly nextAvailableAt?: string) {
@@ -177,7 +183,7 @@ export async function signupAvailability(db: Executor, campaignToken?: string) {
 export async function admitSignup(tx: Transaction, proofDigest: string, campaignToken?: string) {
   await tx.execute(sql`DELETE FROM signup_human_proofs WHERE expires_at <= clock_timestamp()`);
   const [proof] = await tx.execute(sql`INSERT INTO signup_human_proofs (digest, expires_at)
-    VALUES (${proofDigest}, clock_timestamp() + interval '10 minutes') ON CONFLICT DO NOTHING RETURNING digest`);
+    VALUES (${proofDigest}, clock_timestamp() + ${SIGNUP_HUMAN_PROOF_RETENTION_SECONDS} * interval '1 second') ON CONFLICT DO NOTHING RETURNING digest`);
   if (!proof) throw new SignupAdmissionError("SIGNUP_VERIFICATION_REQUIRED", "Complete a fresh human verification.", 403);
   if (campaignToken && CODE.test(campaignToken)) {
     const tokenDigest = digest(campaignToken);

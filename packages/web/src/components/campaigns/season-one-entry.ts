@@ -112,14 +112,17 @@ export function existingCreationDraftHref(
   const dailyMatch = draft.scope.match(/^create:daily_free:(.+)$/);
   if (dailyMatch) {
     const seasonId = dailyMatch[1]!;
-    const season = seasons?.find((item) => item.id === seasonId);
-    const params = new URLSearchParams({
-      flow: "daily_free",
-      seasonId,
-      ...(season?.slug ? { season: season.slug } : { season: SEASON_ONE_SLUG }),
-      draft: draft.scope,
-    });
-    return `/agents/create?${params}`;
+    if (seasonId !== "none") {
+      const season = seasons?.find((item) => item.id === seasonId);
+      const params = new URLSearchParams({
+        flow: "daily_free",
+        seasonId,
+        ...(season?.slug ? { season: season.slug } : { season: SEASON_ONE_SLUG }),
+        draft: draft.scope,
+      });
+      return `/agents/create?${params}`;
+    }
+    return `/agents/create?${new URLSearchParams({ flow: "daily_free", draft: draft.scope })}`;
   }
   return draft.scope !== "create"
     ? `/agents/create?${new URLSearchParams({ draft: draft.scope })}`

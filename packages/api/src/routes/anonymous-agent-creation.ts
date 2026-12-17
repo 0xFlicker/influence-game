@@ -12,7 +12,7 @@ import {
 } from "../lib/aws-dynamodb-rate-limits.js";
 import { resolveAgentCreationLlm } from "../lib/openai-budget-generation-llm.js";
 import { parseJsonBody } from "../lib/parse-json-body.js";
-import { verifySessionToken } from "../middleware/auth.js";
+import { validateAuthenticatedHumanSession } from "../middleware/auth.js";
 import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
 import {
   generateAnonymousCreationTurn,
@@ -552,16 +552,30 @@ export function createAnonymousAgentCreationRoutes(
       throw new GenerationAdmissionError("generation_unavailable", "The House preview is unavailable. Try again later.", 503);
     }
 
-    // Authorize via either an existing Influence Bearer session or the 20-minute human session.
+    // Authorize via either a validated active Influence Bearer session or the 20-minute human session.
     const authHeader = c.req.header("Authorization");
-    const bearerSession = authHeader?.startsWith("Bearer ")
-      ? await verifySessionToken(authHeader.slice(7))
-      : null;
-
     let safetyIdentifier: string | undefined;
-    if (bearerSession) {
+    if (authHeader?.startsWith("Bearer ")) {
+      if (options.ensureDatabaseReady) {
+        try {
+          await options.ensureDatabaseReady();
+        } catch (error) {
+          if (isTransientDatabaseWakeError(error)) {
+            options.onDatabaseWakeFailure?.();
+            return databaseWakingResponse(c, error);
+          }
+          throw error;
+        }
+      }
+      const validated = await validateAuthenticatedHumanSession(db, authHeader.slice(7));
+      if (!validated.ok) {
+        return c.json(
+          validated.code ? { error: validated.error, code: validated.code } : { error: validated.error },
+          validated.status,
+        );
+      }
       const rateLimit = await rateLimiter.take(
-        `vpre-user:${bearerSession.userId}`,
+        `vpre-user:${validated.user.id}`,
         10,
         VISUAL_PREPASS_WINDOW_MS,
       );

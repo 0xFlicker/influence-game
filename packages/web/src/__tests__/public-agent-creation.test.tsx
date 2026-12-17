@@ -319,3 +319,47 @@ test("ingredient-only direct submission with empty composer resumes once inline 
     "POST /api/agent-profiles/anonymous",
   ]);
 });
+
+test("Act II visual pre-pass failure preserves selected traits and note, retries after auth, and never starts artwork on a stale brief if retry fails", async () => {
+  let prepassAttempts = 0;
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith("/anonymous/visual-design")) {
+      paths.push(`${init?.method ?? "GET"} ${path}`);
+      prepassAttempts += 1;
+      return Response.json({ error: "Visual pre-pass temporarily unavailable" }, { status: 503 });
+    }
+    return baseFetch(input, init);
+  }, { preconnect: originalFetch.preconnect });
+
+  const view = mount();
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "An exiled diplomat" },
+  });
+  fireEvent.click(view.getByRole("button", { name: "Send" }));
+  await waitFor(() =>
+    expect(view.getByRole("button", { name: "Looks good — choose their look →" })).toBeTruthy(),
+  );
+  fireEvent.click(view.getByRole("button", { name: "Looks good — choose their look →" }));
+
+  const visualIngredient = view.getAllByRole("button", { name: /^Add / })[0]!;
+  const ingredientLabel = visualIngredient.getAttribute("aria-label")!.replace(/^Add /, "");
+  fireEvent.click(visualIngredient);
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "Velvet cloak with brass clasp" },
+  });
+  fireEvent.click(view.getByRole("button", { name: "Bring Mira Vale to life →" }));
+  await waitFor(() => expect(view.container.querySelector("[data-onboarding-signup-gate]")).toBeTruthy());
+  await waitFor(() => expect(prepassAttempts).toBe(1));
+
+  // Complete sign-in: retries visual pre-pass once; because retry also fails, keeps visual inputs
+  // intact and does NOT call POST /api/agent-profiles/visual-reference with a stale brief.
+  await act(async () => signIn());
+  await waitFor(() => expect(prepassAttempts).toBe(2));
+  expect(paths.some(p => p.includes("POST") && p.includes("visual-reference"))).toBe(false);
+  expect(view.getByRole("button", { name: `Remove ${ingredientLabel}` })).toBeTruthy();
+  expect((view.getByLabelText("Message the character assistant") as HTMLTextAreaElement).value).toBe(
+    "Velvet cloak with brass clasp",
+  );
+});

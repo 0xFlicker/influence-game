@@ -528,3 +528,71 @@ test("loadTurnstileApi removes a failed script element so retries append a fresh
   secondScript.dispatchEvent(new dom.Event("load"));
   expect(await secondAttempt).toBe(api);
 });
+
+test("CreationCta resolves remote drafts by listing actual creation scopes and preserves scope in the continuation link", async () => {
+  const seasonId = "03d98fa2-51b7-452e-a05c-ffe4b908673d";
+  const remoteScope = `create:daily_free:${seasonId}`;
+  const requestedUrls: string[] = [];
+  globalThis.fetch = Object.assign(
+    async (input: string | URL | Request) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.endsWith("/api/agent-profiles/drafts")) {
+        return Response.json([
+          { scope: "edit:agent-old", name: "Old Edit", updatedAt: "2026-12-16T12:00:00Z" },
+          { scope: "create:manage:none", name: "Older Draft", updatedAt: "2026-12-16T08:00:00Z" },
+          { scope: remoteScope, name: "Mira Vale", updatedAt: "2026-12-16T11:00:00Z" },
+        ]);
+      }
+      if (url.endsWith(`/api/agent-profiles/drafts/${encodeURIComponent(remoteScope)}`)) {
+        return Response.json({
+          version: "v1",
+          document: {
+            version: 4,
+            savedAt: "2026-12-16T11:00:00Z",
+            current: {
+              name: "Mira Vale",
+              personality: "A serene diplomat who remembers every slight.",
+            },
+          },
+        });
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+
+  const { CreationCta } = await import("../components/campaigns/creation-cta");
+  const auth = {
+    ready: true,
+    authenticated: true,
+    account: { id: "user-remote-1" },
+  } as InfluenceAuthState;
+  const runtimeConfig = {
+    TURNSTILE_SITE_KEY: "",
+    PRIVY_APP_ID: "",
+    CLERK_PUBLISHABLE_KEY: "",
+    MANAGED_AUTH_MODE: "full" as const,
+    API_URL: "",
+    WS_URL: "",
+    MCP_OAUTH_RESOURCE_URI: "",
+    ADMIN_ADDRESS: "",
+    EPHEMERAL: false,
+    EPHEMERAL_PR: "",
+  };
+  const view = render(
+    <RuntimeConfigProvider initialConfig={runtimeConfig}>
+      <InfluenceAuthContext.Provider value={auth}>
+        <CreationCta composer />
+      </InfluenceAuthContext.Provider>
+    </RuntimeConfigProvider>,
+  );
+  const link = await waitFor(() =>
+    view.getByRole("link", { name: /Continue Mira Vale/ }),
+  );
+  const href = link.getAttribute("href") ?? "";
+  expect(href).toContain(`seasonId=${seasonId}`);
+  expect(href).toContain(`draft=${encodeURIComponent(remoteScope)}`);
+  expect(requestedUrls.some((u) => u.endsWith("/api/agent-profiles/drafts"))).toBe(true);
+  expect(requestedUrls.some((u) => u.endsWith("/api/agent-profiles/drafts/create"))).toBe(false);
+});

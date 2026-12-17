@@ -345,6 +345,10 @@ export function AgentForm({
     null,
   );
   const pendingVisualPrepassRef = useRef<Promise<string | null> | null>(null);
+  const pendingVisualInputsRef = useRef<{
+    creationTraitIds: AgentCreationTraitId[];
+    visualNote: string;
+  } | null>(null);
   const preservePendingCreationRef = useRef(false);
   const pendingRevealAfterAuthRef = useRef(false);
   const [draftOwner, setDraftOwner] = useState<string | null>(
@@ -1406,13 +1410,13 @@ export function AgentForm({
     }
   }
 
-  async function handlePrepareVisualReveal(input: {
+  function runVisualDesignPrepass(input: {
     creationTraitIds: AgentCreationTraitId[];
     visualNote: string;
-  }) {
+  }): Promise<{ ok: true; visualDesign: string } | { ok: false; cause: unknown }> {
     setVisualPrepassStatus("running");
     setVisualPrepassError(null);
-    const prepassPromise = generateAnonymousVisualDesign({
+    return generateAnonymousVisualDesign({
       name: name.trim() || "Contestant",
       gender: gender || "non-binary",
       personaKey: personaKey || "diplomat",
@@ -1430,7 +1434,7 @@ export function AgentForm({
       .then((res) => {
         setVisualDesign(res.visualDesign);
         setVisualPrepassStatus("ready");
-        return res.visualDesign;
+        return { ok: true as const, visualDesign: res.visualDesign };
       })
       .catch((cause: unknown) => {
         setVisualPrepassStatus("error");
@@ -1439,8 +1443,23 @@ export function AgentForm({
             ? cause.message
             : "Could not prepare visual brief yet.",
         );
-        return null;
+        return { ok: false as const, cause };
       });
+  }
+
+  async function handlePrepareVisualReveal(input: {
+    creationTraitIds: AgentCreationTraitId[];
+    visualNote: string;
+  }) {
+    const savedInput = {
+      creationTraitIds: [...input.creationTraitIds],
+      visualNote: input.visualNote,
+    };
+    pendingVisualInputsRef.current = savedInput;
+    const prepassRun = runVisualDesignPrepass(savedInput);
+    const prepassPromise = prepassRun.then((result) =>
+      result.ok ? result.visualDesign : null,
+    );
     pendingVisualPrepassRef.current = prepassPromise;
 
     if (anonymous) {
@@ -1451,13 +1470,16 @@ export function AgentForm({
       return;
     }
 
-    const resolvedDesign = await prepassPromise;
-    const finalDesign =
-      resolvedDesign?.trim() ||
-      visualDesign?.trim() ||
-      input.visualNote.trim() ||
-      personality.trim();
-    if (!finalDesign) return;
+    const outcome = await prepassRun;
+    if (!outcome.ok || !outcome.visualDesign.trim()) {
+      // Keep the user's selected visual ingredients and note intact so they can retry
+      // rather than burning an image generation with a stale visual brief.
+      throw outcome.ok
+        ? new Error("Could not prepare visual brief yet.")
+        : outcome.cause;
+    }
+    const finalDesign = outcome.visualDesign.trim();
+    pendingVisualInputsRef.current = null;
     setVisualDesign(finalDesign);
     setCreationTraitIds([]);
     await generateReference(
@@ -1483,28 +1505,64 @@ export function AgentForm({
     let active = true;
     const runPostAuthArtwork = async () => {
       setOnboardingSignupOpen(false);
-      const prepassResult = pendingVisualPrepassRef.current
+      let resolvedDesign = pendingVisualPrepassRef.current
         ? await pendingVisualPrepassRef.current
         : null;
       if (!active) return;
-      const finalDesign =
-        prepassResult?.trim() ||
-        visualDesign?.trim() ||
-        personality.trim() ||
-        backstory.trim();
-      setCreationTraitIds([]);
-      if (finalDesign) {
-        setVisualDesign(finalDesign);
-        await generateReference(
-          {
-            name: name.trim() || "Contestant",
-            personaKey: personaKey ?? "",
-            performanceInstructions,
-            visualDesign: finalDesign,
-          },
-          "create",
-        );
+
+      const savedInputs = pendingVisualInputsRef.current;
+      let retryCause: unknown = null;
+      if (!resolvedDesign?.trim() && savedInputs) {
+        // Retry once now that the user is authenticated, preserving their Act II tags & note.
+        const retryOutcome = await runVisualDesignPrepass(savedInputs);
+        if (!active) return;
+        if (retryOutcome.ok && retryOutcome.visualDesign.trim()) {
+          resolvedDesign = retryOutcome.visualDesign.trim();
+        } else if (!retryOutcome.ok) {
+          retryCause = retryOutcome.cause;
+        }
       }
+
+      if (!resolvedDesign?.trim()) {
+        // Pre-pass failed even after retry: keep traits & visual note intact and require
+        // explicit retry instead of spending an image credit on the wrong brief.
+        if (savedInputs) {
+          setCreationTraitIds(savedInputs.creationTraitIds);
+          if (savedInputs.visualNote.trim()) {
+            setConversation((current) =>
+              current
+                ? { ...current, stage: "appearance", input: savedInputs.visualNote }
+                : {
+                    stage: "appearance",
+                    messages: [],
+                    input: savedInputs.visualNote,
+                    sections: [],
+                    ended: false,
+                  },
+            );
+            setConversationKey((value) => value + 1);
+          }
+        }
+        setAiError(
+          retryCause ?? new Error("Could not prepare your character's visual brief. Try again when ready."),
+        );
+        preservePendingCreationRef.current = false;
+        return;
+      }
+
+      const finalDesign = resolvedDesign.trim();
+      pendingVisualInputsRef.current = null;
+      setCreationTraitIds([]);
+      setVisualDesign(finalDesign);
+      await generateReference(
+        {
+          name: name.trim() || "Contestant",
+          personaKey: personaKey ?? "",
+          performanceInstructions,
+          visualDesign: finalDesign,
+        },
+        "create",
+      );
       preservePendingCreationRef.current = false;
     };
     void runPostAuthArtwork();
@@ -2618,6 +2676,25 @@ export function AgentForm({
           onBackToLook={() => {
             pendingRevealAfterAuthRef.current = false;
             preservePendingCreationRef.current = false;
+            const savedInputs = pendingVisualInputsRef.current;
+            pendingVisualInputsRef.current = null;
+            if (savedInputs) {
+              setCreationTraitIds(savedInputs.creationTraitIds);
+              if (savedInputs.visualNote.trim()) {
+                setConversation((current) =>
+                  current
+                    ? { ...current, stage: "appearance", input: savedInputs.visualNote }
+                    : {
+                        stage: "appearance",
+                        messages: [],
+                        input: savedInputs.visualNote,
+                        sections: [],
+                        ended: false,
+                      },
+                );
+                setConversationKey((value) => value + 1);
+              }
+            }
             setOnboardingSignupOpen(false);
           }}
           onComplete={() => {
