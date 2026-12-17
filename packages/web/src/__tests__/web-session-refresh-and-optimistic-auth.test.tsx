@@ -278,6 +278,43 @@ describe("optimistic-valid session coordinator and refresh lifecycle", () => {
     });
   });
 
+  test("ensureHydrated shares an already in-flight bootstrap hydration instead of firing a second /api/auth/me", async () => {
+    const validJwt = makeJwt({
+      sub: "user-dedupe",
+      exp: nowSec + 5 * 24 * 60 * 60,
+    });
+    const harness = createSharedHarness({ token: validJwt, refreshHint: true });
+    const pendingHydrate = deferred<TestAccount>();
+    let hydrateCalls = 0;
+    const coordinator = new InfluenceSessionCoordinator<TestAccount>({
+      persistence: harness.persistence,
+      transport: harness.transport,
+      hydrate: () => {
+        hydrateCalls += 1;
+        return pendingHydrate.promise;
+      },
+      refresh: async () => null,
+      providerLogouts: [],
+      emit: () => {},
+      createGeneration: () => "gen-dedupe",
+      now: () => nowMs,
+    });
+
+    const boot = coordinator.bootstrap();
+    const joined = coordinator.ensureHydrated();
+    expect(hydrateCalls).toBe(1);
+
+    pendingHydrate.resolve({ id: "user-dedupe", email: "dedupe@example.test" });
+    await Promise.all([boot, joined]);
+    expect(hydrateCalls).toBe(1);
+    expect(coordinator.getSnapshot()).toEqual({
+      ready: true,
+      authenticated: true,
+      account: { id: "user-dedupe", email: "dedupe@example.test" },
+      hydrationError: false,
+    });
+  });
+
   test("optimistically shows signed-in and refreshes directly in one call when JWT expired after 7+ days with a refresh hint", async () => {
     const expiredJwt = makeJwt({ sub: "user-1", exp: nowSec - 24 * 60 * 60 });
     const freshJwt = makeJwt({ sub: "user-1", exp: nowSec + 7 * 24 * 60 * 60 });

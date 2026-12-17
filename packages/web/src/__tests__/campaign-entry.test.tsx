@@ -659,12 +659,19 @@ test("CampaignNav renders Dashboard, Moderation, Admin, and Sign out from decode
     </RuntimeConfigProvider>,
   );
 
-  expect(view.getByRole("link", { name: "Dashboard" }).getAttribute("href")).toBe("/dashboard");
+  expect(view.getAllByRole("link", { name: "Dashboard" })[0]!.getAttribute("href")).toBe("/dashboard");
   expect(view.getByRole("link", { name: "Moderation" }).getAttribute("href")).toBe("/moderation");
   expect(view.getByRole("link", { name: "Admin" }).getAttribute("href")).toBe("/admin");
   expect(view.queryByRole("button", { name: "Sign in" })).toBeNull();
   fireEvent.click(view.getByRole("button", { name: "Sign out" }));
   expect(signOutCalls).toBe(1);
+
+  // Mobile navigation toggle exposes collapsed links and Sign out cleanly.
+  fireEvent.click(view.getByRole("button", { name: "Open navigation menu" }));
+  expect(view.getByRole("button", { name: "Close navigation menu" })).toBeTruthy();
+  expect(view.getAllByRole("button", { name: "Sign out" })).toHaveLength(2);
+  fireEvent.click(view.getAllByRole("button", { name: "Sign out" })[1]!);
+  expect(signOutCalls).toBe(2);
 
   const signedOut = {
     ready: true,
@@ -685,7 +692,7 @@ test("CampaignNav renders Dashboard, Moderation, Admin, and Sign out from decode
   );
 
   expect(view.queryByRole("link", { name: "Dashboard" })).toBeNull();
-  fireEvent.click(view.getByRole("button", { name: "Sign in" }));
+  fireEvent.click(view.getAllByRole("button", { name: "Sign in" })[0]!);
   expect(signInCalls).toBe(1);
 });
 

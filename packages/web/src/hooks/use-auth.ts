@@ -546,7 +546,8 @@ export function InfluenceAuthProvider({
 
   useEffect(() => {
     if (
-      snapshot.authenticated
+      snapshot.ready
+      && snapshot.authenticated
       && !snapshot.account
       && !snapshot.hydrationError
       && !isPassivePublicAuthRoute(pathname)
@@ -556,6 +557,7 @@ export function InfluenceAuthProvider({
   }, [
     coordinator,
     pathname,
+    snapshot.ready,
     snapshot.account,
     snapshot.authenticated,
     snapshot.hydrationError,

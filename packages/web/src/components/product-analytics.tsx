@@ -23,8 +23,14 @@ export function ProductAnalytics() {
   const pathname = usePathname();
   const config = useRuntimeConfig();
   const consent = useAnalyticsConsent();
-  const { ready, account } = useAuth();
-  const internal = Boolean(account?.isAdmin || account?.roles.some(role => ["admin", "sysop", "producer"].includes(role)));
+  const { ready, authenticated, account, tokenClaims = null } = useAuth();
+  const deferredAuthenticated = authenticated && !account;
+  const roles = account?.roles ?? (authenticated ? tokenClaims?.roles : undefined) ?? [];
+  const internal = Boolean(
+    account?.isAdmin
+    || roles.some(role => ["admin", "sysop", "producer"].includes(role))
+    || (authenticated && tokenClaims?.permissions.includes("view_admin")),
+  );
   const privateRoute = analyticsExcludedPath(pathname);
   useEffect(() => { void loadAnalyticsConsent(); }, []);
   useEffect(() => {
@@ -37,11 +43,11 @@ export function ProductAnalytics() {
   const accountPreferenceVersion = useRef<string | undefined>(undefined);
   const lastPageCapture = useRef<string | null>(null);
   useEffect(() => {
-    const keepBufferedExceptions = !internal && !privateRoute && (!consent.ready || consent.analytics || consent.cookieless);
+    const keepBufferedExceptions = !internal && !privateRoute && !deferredAuthenticated && (!consent.ready || consent.analytics || consent.cookieless);
     suspendAnalytics({ keepBufferedExceptions });
     if (!consent.ready) return;
-    const publicId = ready ? (account?.publicId ?? null) : null;
-    if (ready && lastAccount.current !== publicId) {
+    const publicId = ready && !deferredAuthenticated ? (account?.publicId ?? null) : null;
+    if (ready && !deferredAuthenticated && lastAccount.current !== publicId) {
       if (lastAccount.current) clearCampaignAttribution();
       bindCampaignAccount(publicId, false);
       lastAccount.current = publicId;
@@ -49,7 +55,7 @@ export function ProductAnalytics() {
       setAccountAnalyticsAllowed(null);
       lastChoiceRevision.current = consent.choiceRevision;
     }
-    const explicitChoice = ready && lastChoiceRevision.current !== consent.choiceRevision;
+    const explicitChoice = ready && !deferredAuthenticated && lastChoiceRevision.current !== consent.choiceRevision;
     let active = true;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
     const retry = () => {
@@ -65,8 +71,9 @@ export function ProductAnalytics() {
       const token = api.getAuthToken();
       const refreshBacked = api.hasAuthRefreshHint?.() === true;
       // Wait for auth hydration whenever a session token or refresh-backed cookie
-      // exists so staff accounts and saved account preferences resolve first.
-      if (!ready && (token || refreshBacked)) return;
+      // exists — including deferred passive-route sessions — so staff accounts
+      // and saved account preferences resolve before optional tracking runs.
+      if ((!ready && (token || refreshBacked)) || deferredAuthenticated) return;
       if (ready && publicId && token) {
         const result = await api.retainCampaignAttribution(explicitChoice, accountPreferenceVersion.current);
         if (!active || api.getAuthToken() !== token) return;
@@ -112,7 +119,7 @@ export function ProductAnalytics() {
       console.warn("[Analytics] Account preference sync unavailable; tracking remains stopped");
     });
     return () => { active = false; clearTimeout(retryTimer); recordBrowserSession(false); };
-  }, [ready, config.ready, config.POSTHOG_PROJECT_TOKEN, pathname, account?.publicId, internal, privateRoute,
+  }, [ready, deferredAuthenticated, config.ready, config.POSTHOG_PROJECT_TOKEN, pathname, account?.publicId, internal, privateRoute,
     consent.ready, consent.analytics, consent.cookieless, consent.advertising, consent.choiceRevision, retryAttempt]);
   if (internal || privateRoute || pathname === "/privacy") return null;
   return <AnalyticsPreference banner />;
