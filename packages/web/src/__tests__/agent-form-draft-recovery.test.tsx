@@ -687,3 +687,182 @@ test("reviewing an edited agent whose candidate lacks a suggested headshot opens
   expect(decisions).toEqual([`/api/agent-profiles/visual-references/${requestId}/decision`]);
   expect(view.queryByRole("dialog", { name: "Review changes" })).toBeNull();
 });
+
+test("creating a new agent whose candidate lacks a suggested headshot opens headshot framing and blocks unconfirmed submission", async () => {
+  const sourceUrl = "/new-agent-body.webp";
+  const requestId = "66666666-6666-4666-8666-666666666666";
+  const createScope = "create:new-agent";
+  const createKey = `influence:agent-editor:4:user-1:${createScope}`;
+  const base = {
+    name: "",
+    personaKey: "strategic" as const,
+    gender: "" as const,
+    backstory: "",
+    personality: "",
+    strategyStyle: "",
+    werewolfStrategyStyle: "",
+    visualDesign: null,
+    performanceInstructions: "",
+    voiceId: null,
+    modelPreference: "default",
+    fullBodyReferenceUrl: null,
+    portraitCrop: null,
+    headPosition: null,
+    headSuggestion: null,
+    explicitAvatarUrl: undefined,
+  };
+  const current = {
+    ...snapshot(proposal),
+    fullBodyReferenceUrl: null,
+    portraitCrop: null,
+    headPosition: null,
+    headSuggestion: null,
+    explicitAvatarUrl: undefined,
+  };
+  domWindow.sessionStorage.setItem(createKey, JSON.stringify({
+    version: 4,
+    savedAt: new Date().toISOString(),
+    creationRequestId: "11111111-1111-4111-8111-111111111111",
+    base,
+    current,
+    candidateImage: {
+      requestId,
+      fullBodyReferenceUrl: sourceUrl,
+      width: 1024,
+      height: 1536,
+      avatarUrl: null,
+      portraitCrop: null,
+      cropWarning: "Manual crop required",
+      headSuggestion: null,
+    },
+  }));
+  const submissions: AgentProfileWriteParams[] = [];
+  const headPosition = {
+    sourceUrl,
+    sourceHash: "d".repeat(64),
+    sourceWidth: 1024,
+    sourceHeight: 1536,
+    rect: { x: 0.35, y: 0.04, width: 0.3, height: 0.16 },
+  };
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith("/voice")) return Response.json({ assignment: { voiceId: "ara" }, voices: [{ id: "ara", name: "Ara", gender: "female" }] });
+    if (path.endsWith("/decision")) return Response.json({ ok: true });
+    if (path.endsWith("/portrait-crop")) {
+      const { headRectangle, ...portraitCrop } = JSON.parse(String(init?.body));
+      expect(headRectangle).toEqual(headPosition.rect);
+      return Response.json({ avatarUrl: "/cropped-new-headshot.webp", portraitCrop, headPosition });
+    }
+    return Response.json([]);
+  }, { preconnect: originalFetch.preconnect }) as typeof fetch;
+
+  let view!: RenderResult;
+  await act(async () => {
+    view = render(
+      <InfluenceAuthContext.Provider value={auth}>
+        <AgentForm
+          draftScope={createScope}
+          onSubmit={async (params) => { submissions.push(params); }}
+          onCancel={() => undefined}
+        />
+      </InfluenceAuthContext.Provider>,
+    );
+  });
+
+  fireEvent.click(view.getByRole("button", { name: "Review" }));
+  const preview = await view.findByRole("dialog", { name: "Headshot preview" });
+  expect(submissions).toHaveLength(0);
+
+  // Closing without confirming keeps head confirmation required instead of saving full-body as avatar.
+  fireEvent.click(within(preview).getByRole("button", { name: "Close" }));
+  await waitFor(() => expect(view.queryByRole("dialog", { name: "Headshot preview" })).toBeNull());
+  expect(view.getByRole("button", { name: "Confirm headshot" })).toBeTruthy();
+
+  fireEvent.click(view.getByRole("button", { name: "Review" }));
+  const reopened = await view.findByRole("dialog", { name: "Headshot preview" });
+  const image = within(reopened).getByAltText("Arden full image");
+  Object.defineProperties(image, { naturalWidth: { value: 1024 }, naturalHeight: { value: 1536 } });
+  fireEvent.load(image);
+  fireEvent.click(within(reopened).getByRole("button", { name: "Confirm" }));
+
+  const review = await view.findByRole("dialog", { name: "Review character" });
+  fireEvent.click(within(review).getByRole("button", { name: "Create" }));
+  await waitFor(() => expect(submissions).toHaveLength(1));
+  expect(submissions[0]).toMatchObject({
+    fullBodyReferenceUrl: sourceUrl,
+    avatarUrl: "/cropped-new-headshot.webp",
+    headPosition,
+    portraitCrop: { sourceUrl },
+  });
+});
+
+test("editing an existing agent whose avatar fell back to fullBodyReferenceUrl prompts headshot confirmation", async () => {
+  const fullBodyUrl = "/capten-full-body.webp";
+  const headPosition = {
+    sourceUrl: fullBodyUrl,
+    sourceHash: "e".repeat(64),
+    sourceWidth: 1024,
+    sourceHeight: 1536,
+    rect: { x: 0.35, y: 0.04, width: 0.3, height: 0.16 },
+  };
+  const submissions: AgentProfileWriteParams[] = [];
+  domWindow.sessionStorage.removeItem(draftKey);
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith("/portrait-crop")) {
+      const { headRectangle, ...portraitCrop } = JSON.parse(String(init?.body));
+      expect(headRectangle).toEqual(headPosition.rect);
+      return Response.json({ avatarUrl: "/capten-headshot.webp", portraitCrop, headPosition });
+    }
+    return Response.json([]);
+  }, { preconnect: originalFetch.preconnect }) as typeof fetch;
+
+  const view = await renderForm(
+    false,
+    async (params) => { submissions.push(params); },
+    false,
+    {
+      fullBodyReferenceUrl: fullBodyUrl,
+      avatarUrl: fullBodyUrl,
+      portraitCrop: null,
+      headPosition: null,
+    },
+  );
+
+  const confirmBtn = view.getByRole("button", { name: "Confirm headshot" });
+  fireEvent.click(confirmBtn);
+  const dialog = await view.findByRole("dialog", { name: "Headshot preview" });
+  const image = within(dialog).getByAltText("Arden full image");
+  Object.defineProperties(image, { naturalWidth: { value: 1024 }, naturalHeight: { value: 1536 } });
+  fireEvent.load(image);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Save artwork" }));
+
+  await waitFor(() => expect(submissions).toHaveLength(1));
+  expect(submissions[0]).toMatchObject({
+    fullBodyReferenceUrl: fullBodyUrl,
+    avatarUrl: "/capten-headshot.webp",
+    headPosition,
+    portraitCrop: { sourceUrl: fullBodyUrl },
+  });
+});
+
+test("editing a legacy agent with a distinct cropped avatarUrl does not require head re-confirmation", async () => {
+  domWindow.sessionStorage.removeItem(draftKey);
+  globalThis.fetch = Object.assign(async () => Response.json([]), {
+    preconnect: originalFetch.preconnect,
+  }) as typeof fetch;
+
+  const view = await renderForm(
+    false,
+    async () => {},
+    false,
+    {
+      fullBodyReferenceUrl: "/legacy-body.webp",
+      avatarUrl: "/legacy-cropped-headshot.webp",
+      portraitCrop: null,
+      headPosition: null,
+    },
+  );
+
+  expect(view.queryByRole("button", { name: "Confirm headshot" })).toBeNull();
+});

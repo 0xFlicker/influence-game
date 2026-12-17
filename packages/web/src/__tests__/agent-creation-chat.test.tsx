@@ -644,3 +644,22 @@ test("session replay masks creation conversation and private prompt/strategy pre
   const selected = await view.findByLabelText("Selected sections");
   expect(selected.querySelector("[data-analytics-mask]")?.textContent).toContain(profile.backstory);
 });
+
+test("clicking outside an open section popup or pressing its × close button dismisses it", async () => {
+  const view = mountIdentityEditor();
+  fireEvent.click(view.getByRole("button", { name: "Revise Backstory" }));
+  const dialog = await view.findByRole("dialog", { name: "Backstory" });
+  const closeButton = within(dialog).getByRole("button", { name: "Close" });
+  expect(closeButton.textContent?.trim()).toBe("×");
+
+  // Backdrop click (direct hit on dialog outside bounds) dismisses the popover.
+  fireEvent.pointerDown(dialog);
+  fireEvent.click(dialog);
+  expect(view.queryByRole("dialog", { name: "Backstory" })).toBeNull();
+
+  // Re-open and dismiss via the × button.
+  fireEvent.click(view.getByRole("button", { name: "Revise Backstory" }));
+  const reopened = await view.findByRole("dialog", { name: "Backstory" });
+  fireEvent.click(within(reopened).getByRole("button", { name: "Close" }));
+  expect(view.queryByRole("dialog", { name: "Backstory" })).toBeNull();
+});

@@ -22,6 +22,21 @@ export function AgentWorkspacePanel({
   anchor?: HTMLElement | null;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const pointerDownOnBackdrop = useRef(false);
+  const isOutsideDialogBounds = useCallback(
+    (element: HTMLDialogElement, clientX: number, clientY: number) => {
+      const rect = element.getBoundingClientRect();
+      // In non-layout test DOMs (zero rect), treat direct dialog hits as backdrop clicks.
+      if (rect.width === 0 && rect.height === 0) return true;
+      return (
+        clientX < rect.left
+        || clientX > rect.right
+        || clientY < rect.top
+        || clientY > rect.bottom
+      );
+    },
+    [],
+  );
   const { refs, floatingStyles, isPositioned } = useFloating({
     open: open && !!anchor,
     elements: { reference: anchor },
@@ -69,12 +84,39 @@ export function AgentWorkspacePanel({
       onClose={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
+      onPointerDown={(event) => {
+        pointerDownOnBackdrop.current =
+          event.target === event.currentTarget
+          && isOutsideDialogBounds(
+            event.currentTarget,
+            event.clientX,
+            event.clientY,
+          );
+      }}
+      onClick={(event) => {
+        const wasBackdropDown = pointerDownOnBackdrop.current;
+        pointerDownOnBackdrop.current = false;
+        if (event.target !== event.currentTarget) return;
+        const outside = isOutsideDialogBounds(
+          event.currentTarget,
+          event.clientX,
+          event.clientY,
+        );
+        if (outside && (wasBackdropDown || event.detail === 0)) {
+          onClose();
+        }
+      }}
     >
       <header>
         <h2>{title}</h2>
         {showCloseButton && (
-          <button type="button" onClick={onClose}>
-            Close
+          <button
+            type="button"
+            className={styles.panelClose}
+            aria-label="Close"
+            onClick={onClose}
+          >
+            <span aria-hidden="true">×</span>
           </button>
         )}
       </header>

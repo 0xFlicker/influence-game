@@ -254,9 +254,16 @@ test("AI selector shows inline client setup and starter prompts remain copyable 
     await import("../components/campaigns/ai-campaign-tools");
   const view = render(<AiCampaignTools />);
   fireEvent.change(view.getByLabelText("Your AI client"), {
+    target: { value: "chatgpt" },
+  });
+  const installLink = view.getByRole("link", { name: /Install in ChatGPT/ });
+  expect(installLink.getAttribute("href")).toMatch(/^https:\/\/chatgpt\.com\/plugins\//);
+  expect(view.getByText(/press Connect/i)).toBeTruthy();
+  expect(view.getByText("ChatGPT manual setup")).toBeTruthy();
+  fireEvent.change(view.getByLabelText("Your AI client"), {
     target: { value: "codex" },
   });
-  expect(view.queryByRole("link", { name: /Open .* setup/ })).toBeNull();
+  expect(view.queryByRole("link", { name: /Open .* setup|Install in/ })).toBeNull();
   expect(
     view.getByText(
       "codex mcp add the-house-influence --url http://localhost:3000/mcp",
@@ -616,4 +623,168 @@ test("CreationCta resolves remote drafts by listing actual creation scopes and p
   expect(href).not.toContain("season=");
   expect(requestedUrls.some((u) => u.endsWith("/api/agent-profiles/drafts"))).toBe(true);
   expect(requestedUrls.some((u) => u.endsWith("/api/agent-profiles/drafts/create"))).toBe(false);
+});
+
+test("CampaignNav renders Dashboard, Moderation, Admin, and Sign out from decoded JWT tokenClaims without DB hydration", async () => {
+  const { CampaignNav } = await import("../components/campaigns/campaign-nav");
+  let signOutCalls = 0;
+  let signInCalls = 0;
+  const runtimeConfig = {
+    TURNSTILE_SITE_KEY: "",
+    PRIVY_APP_ID: "",
+    CLERK_PUBLISHABLE_KEY: "",
+    MANAGED_AUTH_MODE: "full" as const,
+    API_URL: "",
+    WS_URL: "",
+    MCP_OAUTH_RESOURCE_URI: "",
+    ADMIN_ADDRESS: "",
+    EPHEMERAL: false,
+    EPHEMERAL_PR: "",
+  };
+  const signedInPassive = {
+    ready: true,
+    authenticated: true,
+    account: null,
+    tokenClaims: {
+      userId: "mod-admin-1",
+      roles: ["admin"],
+      permissions: ["view_admin", "review_agent_content"],
+    },
+    logout: async () => {
+      signOutCalls += 1;
+    },
+    openSignIn: () => {
+      signInCalls += 1;
+    },
+  } as unknown as InfluenceAuthState;
+
+  const view = render(
+    <RuntimeConfigProvider initialConfig={runtimeConfig}>
+      <InfluenceAuthContext.Provider value={signedInPassive}>
+        <CampaignNav cinematic />
+      </InfluenceAuthContext.Provider>
+    </RuntimeConfigProvider>,
+  );
+
+  expect(view.getAllByRole("link", { name: "Dashboard" })[0]!.getAttribute("href")).toBe("/dashboard");
+  expect(view.getByRole("link", { name: "Moderation" }).getAttribute("href")).toBe("/moderation");
+  expect(view.getByRole("link", { name: "Admin" }).getAttribute("href")).toBe("/admin");
+  expect(view.queryByRole("button", { name: "Sign in" })).toBeNull();
+  fireEvent.click(view.getByRole("button", { name: "Sign out" }));
+  expect(signOutCalls).toBe(1);
+
+  // Mobile navigation toggle exposes collapsed links and Sign out cleanly.
+  fireEvent.click(view.getByRole("button", { name: "Open navigation menu" }));
+  expect(view.getByRole("button", { name: "Close navigation menu" })).toBeTruthy();
+  expect(view.getAllByRole("button", { name: "Sign out" })).toHaveLength(2);
+  fireEvent.click(view.getAllByRole("button", { name: "Sign out" })[1]!);
+  expect(signOutCalls).toBe(2);
+
+  const signedOut = {
+    ready: true,
+    authenticated: false,
+    account: null,
+    tokenClaims: null,
+    openSignIn: () => {
+      signInCalls += 1;
+    },
+  } as unknown as InfluenceAuthState;
+
+  view.rerender(
+    <RuntimeConfigProvider initialConfig={runtimeConfig}>
+      <InfluenceAuthContext.Provider value={signedOut}>
+        <CampaignNav cinematic />
+      </InfluenceAuthContext.Provider>
+    </RuntimeConfigProvider>,
+  );
+
+  expect(view.queryByRole("link", { name: "Dashboard" })).toBeNull();
+  fireEvent.click(view.getAllByRole("button", { name: "Sign in" })[0]!);
+  expect(signInCalls).toBe(1);
+});
+
+test("CreationCta dock opens Ideas popover, skips remote draft fetch on passive tokenClaims, and submits with transition callback", async () => {
+  const requestedUrls: string[] = [];
+  globalThis.fetch = Object.assign(
+    async (input: string | URL | Request) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.endsWith("/api/seasons")) {
+        return Response.json({ seasons: [season] });
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+
+  const { CreationCta } = await import("../components/campaigns/creation-cta");
+  const auth = {
+    ready: true,
+    authenticated: true,
+    account: null,
+    tokenClaims: {
+      userId: "passive-user-1",
+      roles: [],
+      permissions: [],
+    },
+  } as unknown as InfluenceAuthState;
+  const runtimeConfig = {
+    TURNSTILE_SITE_KEY: "",
+    PRIVY_APP_ID: "",
+    CLERK_PUBLISHABLE_KEY: "",
+    MANAGED_AUTH_MODE: "full" as const,
+    API_URL: "",
+    WS_URL: "",
+    MCP_OAUTH_RESOURCE_URI: "",
+    ADMIN_ADDRESS: "",
+    EPHEMERAL: false,
+    EPHEMERAL_PR: "",
+  };
+
+  let transitionStarted = 0;
+  const view = render(
+    <RuntimeConfigProvider initialConfig={runtimeConfig}>
+      <InfluenceAuthContext.Provider value={auth}>
+        <CreationCta
+          composer
+          dock
+          onTransitionStart={() => {
+            transitionStarted += 1;
+          }}
+        />
+      </InfluenceAuthContext.Provider>
+    </RuntimeConfigProvider>,
+  );
+
+  // Passive JWT auth must not wake the DB with /api/agent-profiles/drafts.
+  expect(requestedUrls.some((u) => u.includes("/api/agent-profiles/drafts"))).toBe(false);
+
+  fireEvent.click(view.getByRole("button", { name: "Character ideas" }));
+  const dialog = view.getByRole("dialog", { name: "Character starter ideas" });
+  const initialLabels = Array.from(dialog.querySelectorAll("strong")).map(
+    (el) => el.textContent ?? "",
+  );
+  expect(initialLabels).toHaveLength(6);
+
+  // Shuffle rotates to a fresh set of 6 sparks from the 60-item pool.
+  fireEvent.click(view.getByRole("button", { name: /Shuffle/i }));
+  const shuffledLabels = Array.from(dialog.querySelectorAll("strong")).map(
+    (el) => el.textContent ?? "",
+  );
+  expect(shuffledLabels).toHaveLength(6);
+  expect(shuffledLabels.some((label) => !initialLabels.includes(label))).toBe(true);
+
+  const firstOption = dialog.querySelectorAll("button[aria-pressed]")[0] as HTMLButtonElement;
+  const expectedPrompt = firstOption.querySelector("span")?.textContent ?? "";
+  fireEvent.click(firstOption);
+  const textarea = view.getByLabelText("Who do you have in mind?") as HTMLTextAreaElement;
+  expect(textarea.value).toBe(expectedPrompt);
+
+  fireEvent.click(view.getByRole("button", { name: "Start creating" }));
+  await waitFor(() => expect(pushedRoutes).toHaveLength(1));
+  expect(transitionStarted).toBe(1);
+  const dest = new URL(pushedRoutes[0]!, "https://thehouse.game");
+  expect(dest.pathname).toBe("/agents/create");
+  const ideaId = dest.searchParams.get("idea")!;
+  expect(readCampaignIdea(ideaId)?.text).toBe(expectedPrompt);
 });
