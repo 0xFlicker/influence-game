@@ -449,13 +449,21 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
   app.post("/api/admin/signup-campaigns/:id/close", requirePermission("manage_invites"), async c => {
     const id = c.req.param("id");
     if (!isUuidShapedPublicIdentity(id)) return c.json({ error: "Campaign not found." }, 404);
-    const [campaign] = await db.update(schema.signupCampaigns).set({ closedAt: sql`coalesce(closed_at, clock_timestamp())` })
-      .where(eq(schema.signupCampaigns.id, id)).returning({ id: schema.signupCampaigns.id });
-    if (campaign) {
-      await mirrorSignupCampaignClosed(campaign.id);
-      return c.json({ closed: true });
+    try {
+      const closed = await db.transaction(async tx => {
+        const [campaign] = await tx.update(schema.signupCampaigns).set({ closedAt: sql`coalesce(closed_at, clock_timestamp())` })
+          .where(eq(schema.signupCampaigns.id, id))
+          .returning({ id: schema.signupCampaigns.id, closedAt: schema.signupCampaigns.closedAt });
+        if (!campaign) return null;
+        const closedAtMs = campaign.closedAt ? new Date(campaign.closedAt).getTime() : Date.now();
+        await mirrorSignupCampaignClosed(campaign.id, Number.isFinite(closedAtMs) ? closedAtMs : Date.now());
+        return campaign;
+      });
+      if (closed) return c.json({ closed: true });
+      return c.json({ error: "Campaign not found." }, 404);
+    } catch {
+      return c.json({ error: "Could not propagate campaign closure. Please try again." }, 503);
     }
-    return c.json({ error: "Campaign not found." }, 404);
   });
   app.post("/api/admin/signup-campaigns/:id/short-link", requirePermission("manage_invites"), async c => {
     c.header("Cache-Control", "private, no-store");

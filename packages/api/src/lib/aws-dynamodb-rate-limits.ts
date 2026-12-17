@@ -325,9 +325,11 @@ export function createAwsSigV4RateLimitsTransport(
       if (Number.isFinite(expMs) && expMs > 0 && expMs <= nowMs) {
         return 0;
       }
-      const parsed = Number(item.count?.N ?? "");
-      if (Number.isFinite(parsed) && parsed >= 0) {
-        return Math.floor(parsed);
+      if (typeof item.count?.N === "string" && item.count.N.trim() !== "") {
+        const parsed = Number(item.count.N);
+        if (Number.isFinite(parsed) && parsed >= 0) {
+          return Math.floor(parsed);
+        }
       }
       return item.used?.BOOL === true ? 1 : 0;
     },
@@ -368,9 +370,11 @@ export function createAwsSigV4RateLimitsTransport(
             const legacyExpMs = Number(item.expiresAtMs?.N ?? "0");
             const legacyActive = !(Number.isFinite(legacyExpMs) && legacyExpMs > 0 && legacyExpMs <= nowMs);
             if (legacyActive) {
-              const parsed = Number(item.count?.N ?? "");
-              const legacyCount = Number.isFinite(parsed) && parsed >= 0
-                ? Math.floor(parsed)
+              const rawCount = typeof item.count?.N === "string" && item.count.N.trim() !== ""
+                ? Number(item.count.N)
+                : Number.NaN;
+              const legacyCount = Number.isFinite(rawCount) && rawCount >= 0
+                ? Math.floor(rawCount)
                 : item.used?.BOOL === true
                   ? 1
                   : 0;
@@ -455,8 +459,10 @@ export function createAwsSigV4RateLimitsTransport(
         } else {
           const legacyExpMs = Number(item.expiresAtMs?.N ?? "0");
           if (!(Number.isFinite(legacyExpMs) && legacyExpMs > 0 && legacyExpMs <= nowMs)) {
-            const parsed = Number(item.count?.N ?? "");
-            const legacyCount = Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : item.used?.BOOL ? 1 : 0;
+            const rawCount = typeof item.count?.N === "string" && item.count.N.trim() !== ""
+              ? Number(item.count.N)
+              : Number.NaN;
+            const legacyCount = Number.isFinite(rawCount) && rawCount >= 0 ? Math.floor(rawCount) : item.used?.BOOL ? 1 : 0;
             const fallbackExp = Number.isFinite(legacyExpMs) && legacyExpMs > nowMs ? Math.floor(legacyExpMs) : Math.floor(nowMs) + 86_400_000;
             for (let i = 0; i < legacyCount; i += 1) activeExpiries.push(fallbackExp);
           }

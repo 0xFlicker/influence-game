@@ -225,7 +225,9 @@ export async function createSignupCampaign(db: DrizzleDB, label: string, startsA
 }
 
 export async function mirrorSignupCampaignClosed(campaignId: string, closedAtMs = Date.now()) {
-  await closeCloudSignupCampaignMirror(campaignId, { closedAtMs }).catch(() => {});
+  // Propagate closure errors so admin callers never report closure succeeded while
+  // a stale active mirror remains authoritative in DynamoDB.
+  await closeCloudSignupCampaignMirror(campaignId, { closedAtMs });
 }
 
 export async function mirrorSignupCampaignShareCode(shareCode: string, campaignId: string, endsAtMs: number) {

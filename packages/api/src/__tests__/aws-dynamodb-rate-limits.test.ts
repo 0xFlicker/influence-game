@@ -510,4 +510,36 @@ describe("DynamoDB rate limits transport", () => {
     expect(result).toEqual({ allowed: true, count: 2 });
     expect(calls).toEqual(["GetItem", "PutItem", "GetItem", "PutItem"]);
   });
+
+  test("legacy boolean-only visitor items (used: true without count) preserve 1 consumed turn across read, increment, and decrement", async () => {
+    const now = 1_700_000_000_000;
+    const ttlMs = 30 * 86_400_000;
+    let stored: Record<string, { S?: string; N?: string; BOOL?: boolean; L?: Array<{ N?: string }> }> = {
+      pk: { S: "anon:visitor:legacy-bool" },
+      used: { BOOL: true },
+    };
+    const transport = createAwsSigV4RateLimitsTransport(
+      { region: "us-west-1", tableName: "HouseRateLimits-test" },
+      {
+        resolveCredentials: MOCK_CREDS,
+        fetchFn: (async (_url: string | URL | Request, init?: RequestInit) => {
+          const target = ((init?.headers ?? {}) as Record<string, string>)["x-amz-target"] ?? "";
+          const body = JSON.parse(String(init?.body ?? "{}")) as { Item?: typeof stored };
+          if (target.endsWith(".GetItem")) {
+            return new Response(JSON.stringify({ Item: stored }), { status: 200 });
+          }
+          if (target.endsWith(".PutItem") && body.Item) {
+            stored = { ...body.Item };
+            return new Response(JSON.stringify({}), { status: 200 });
+          }
+          return new Response(JSON.stringify({}), { status: 200 });
+        }) as typeof fetch,
+      },
+    );
+    expect(await transport.readAnonymousVisitorCount("legacy-bool", now)).toBe(1);
+    expect(await transport.incrementAnonymousVisitorCount("legacy-bool", 3, ttlMs, now)).toEqual({ allowed: true, count: 2 });
+    expect(await transport.readAnonymousVisitorCount("legacy-bool", now)).toBe(2);
+    await transport.decrementAnonymousVisitorCount("legacy-bool", now);
+    expect(await transport.readAnonymousVisitorCount("legacy-bool", now)).toBe(1);
+  });
 });

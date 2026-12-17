@@ -527,3 +527,62 @@ test("concurrent signups cannot redeem a mirrored SQL+DynamoDB campaign session 
     setCloudRateLimitsTransportForTests(null);
   }
 });
+
+test("admin campaign close returns 503 and rolls back closed_at if DynamoDB mirror propagation fails", async () => {
+  const db = await setupTestDB();
+  const now = Date.now();
+  const campaign = await createSignupCampaign(
+    db,
+    "Closure propagation test",
+    new Date(now - 60_000),
+    new Date(now + 3_600_000),
+  );
+  let failClose = true;
+  const transport = createAwsSigV4RateLimitsTransport(
+    { region: "us-west-1", tableName: "HouseRateLimits-test" },
+    {
+      resolveCredentials: async () => ({
+        accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+        secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+      }),
+      fetchFn: Object.assign(
+        async (_url: string | URL | Request, init?: RequestInit) => {
+          const target = ((init?.headers ?? {}) as Record<string, string>)["x-amz-target"] ?? "";
+          if (target.endsWith(".UpdateItem") && failClose) {
+            return new Response(JSON.stringify({ message: "ServiceUnavailable" }), { status: 503 });
+          }
+          return new Response(JSON.stringify({}), { status: 200 });
+        },
+        { preconnect: globalThis.fetch.preconnect },
+      ),
+    },
+  );
+  setCloudRateLimitsTransportForTests(transport);
+  try {
+    const adminApp = new Hono<AuthEnv>();
+    adminApp.use("*", async (c, next) => {
+      c.set("user", { id: randomUUID(), walletAddress: null, displayName: "Admin" });
+      c.set("userRoles", ["admin"]);
+      c.set("userPermissions", ["manage_invites"]);
+      await next();
+    });
+    adminApp.route("/", createAdminAccountRoutes(db));
+
+    const failedRes = await adminApp.request(`/api/admin/signup-campaigns/${campaign.id}/close`, { method: "POST" });
+    expect(failedRes.status).toBe(503);
+    const [afterFailure] = await db.execute<{ closed_at: string | null }>(
+      sql`SELECT closed_at FROM signup_campaigns WHERE id = ${campaign.id}`,
+    );
+    expect(afterFailure?.closed_at).toBeNull();
+
+    failClose = false;
+    const okRes = await adminApp.request(`/api/admin/signup-campaigns/${campaign.id}/close`, { method: "POST" });
+    expect(okRes.status).toBe(200);
+    const [afterRecovery] = await db.execute<{ closed_at: string | null }>(
+      sql`SELECT closed_at FROM signup_campaigns WHERE id = ${campaign.id}`,
+    );
+    expect(afterRecovery?.closed_at).not.toBeNull();
+  } finally {
+    setCloudRateLimitsTransportForTests(null);
+  }
+});
