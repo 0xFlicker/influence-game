@@ -2668,6 +2668,9 @@ export function AgentForm({
         value={voiceId}
         onChange={setVoiceId}
         disabled={submitting || draftRecovering}
+        defaultGenderFilter={
+          gender === "male" || gender === "female" ? gender : "all"
+        }
       />
     </section>
   ) : null;

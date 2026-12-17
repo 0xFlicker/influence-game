@@ -6,9 +6,11 @@ import {
   voiceSamplePath,
 } from "@influence/engine/voice-catalog";
 import type { ModelPreference } from "@influence/engine/game-model-routing";
+import { modelCatalogEntryById } from "@influence/engine/model-catalog";
 import { apiFetchMedia, type AgentGender } from "@/lib/api";
 import { ModelPreferencePicker } from "@/components/model-preference-picker";
 import { OwnedCharacterImage } from "@/components/owned-character-image";
+import { AgentVoicePicker } from "@/app/dashboard/agents/voice-audition-picker";
 import {
   FULLY_OPEN_APERTURE,
   ONBOARDING_MEDIA,
@@ -97,6 +99,7 @@ export function ContestantRevealStage({
   );
   const [secondaryBusy, setSecondaryBusy] = useState(false);
   const [longBackstageHold, setLongBackstageHold] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   const stage1Ref = useRef<HTMLVideoElement | null>(null);
   const stage2Ref = useRef<HTMLVideoElement | null>(null);
@@ -454,6 +457,11 @@ export function ContestantRevealStage({
         : `${displayName} is taking their place behind the curtain…`;
 
   const postRevealError = submitErrorMessage ?? errorMessage ?? null;
+  const activeModelLabel =
+    modelPreference === "default"
+      ? "House choice"
+      : (modelCatalogEntryById(modelPreference.catalogId)?.displayName ??
+        modelPreference.catalogId);
 
   const showStageCharacter =
     Boolean(candidateImageUrl) &&
@@ -467,9 +475,7 @@ export function ContestantRevealStage({
       data-reduced-motion={reducedMotion ? "true" : "false"}
       aria-label={`Revealing ${displayName}`}
     >
-      <div
-        className={`${styles.stageViewport} ${candidateImageUrl && controlsVisible ? styles.stageViewportRevealed : ""}`}
-      >
+      <div className={styles.stageViewport}>
         <div className={styles.stageFrame}>
         {/* Base still frame guarantees zero black flash across transitions & reduced motion */}
         {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -622,132 +628,174 @@ export function ContestantRevealStage({
         </div>
       </div>
 
-      {/* Recovery panel if image generation failed while on stage */}
+      {/* Recovery panel if image generation failed while on stage (pinned overlay — zero stage reflow) */}
       {errorMessage && !candidateImageUrl && (
-        <div className={styles.errorBox} role="alert">
-          <p className="text-sm leading-6">{errorMessage}</p>
-          <div className={styles.errorActions}>
-            {onRetryArtwork && (
+        <div className={styles.drawerOverlay}>
+          <div className={styles.errorBox} role="alert">
+            <p className="text-sm leading-6">{errorMessage}</p>
+            <div className={styles.errorActions}>
+              {onRetryArtwork && (
+                <button
+                  type="button"
+                  onClick={() => void onRetryArtwork()}
+                  className={styles.acceptButton}
+                >
+                  Retry portrait
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => void onRetryArtwork()}
-                className={styles.acceptButton}
+                onClick={handleRefine}
+                className={styles.secondaryButton}
               >
-                Retry portrait
+                Edit in Studio
               </button>
-            )}
-            <button
-              type="button"
-              onClick={handleRefine}
-              className={styles.secondaryButton}
-            >
-              Edit in Studio
-            </button>
+            </div>
           </div>
         </div>
       )}
 
-      {/* Low-UI high-UX reveal apron: nameplate, voice audition, Voice & Model pickers, Accept / Try another / Refine */}
+      {/* Zero-reflow theater drawer: docks cleanly over the dark stage apron on desktop and beneath the fixed stage on mobile */}
       {candidateImageUrl && controlsVisible && (
-        <div className={`${styles.apron} ${styles.apronVisible}`}>
-          <div className={styles.identityBar}>
-            <div className={styles.identityText}>
-              {archetypeLabel && (
-                <p className={styles.archetypeEyebrow}>{archetypeLabel}</p>
-              )}
-              <h2 className={styles.characterName}>{displayName}</h2>
-            </div>
+        <div
+          className={`${styles.drawerOverlay} ${styles.drawerVisible}`}
+          data-reveal-drawer={settingsOpen ? "expanded" : "compact"}
+        >
+          <div className={styles.drawerInner}>
+            {postRevealError && (
+              <div className={styles.apronError} role="alert">
+                {postRevealError}
+              </div>
+            )}
 
-            <div className={styles.voiceQuoteRow}>
-              <button
-                type="button"
-                onClick={() => {
-                  if (speaking) {
-                    stopVoice();
-                  } else {
-                    if (mutedRef.current) {
-                      mutedRef.current = false;
-                      setMuted(false);
+            {/* Expandable Voice & Preferred Model tray inside the drawer (opens upward on desktop, zero reflow) */}
+            {settingsOpen && (
+              <div
+                id="reveal-stage-settings"
+                className={styles.settingsTray}
+                role="region"
+                aria-label="Voice and model settings"
+              >
+                <div className={styles.settingsHeader}>
+                  <p className={styles.voiceQuoteText}>
+                    &ldquo;{VOICE_AUDITION_QUOTE}&rdquo;
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setSettingsOpen(false)}
+                    className={styles.trayCloseButton}
+                    aria-label="Hide voice and model settings"
+                  >
+                    Done ▾
+                  </button>
+                </div>
+                <div className={styles.settingsGrid}>
+                  <div className={`${styles.fieldGroup} ${styles.voiceFieldGroup}`}>
+                    <AgentVoicePicker
+                      value={activeVoice.id}
+                      onChange={(next) => {
+                        if (next) handleVoiceSelection(next);
+                      }}
+                      disabled={acceptBusy || secondaryBusy}
+                      defaultGenderFilter={
+                        gender === "male" || gender === "female"
+                          ? gender
+                          : "all"
+                      }
+                      allowAutomatic={false}
+                    />
+                  </div>
+
+                  <div className={`${styles.fieldGroup} ${styles.modelFieldGroup}`}>
+                    <ModelPreferencePicker
+                      compact
+                      value={modelPreference}
+                      onChange={onModelPreferenceChange}
+                      disabled={acceptBusy || secondaryBusy}
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Compact always-visible theater dock: identity, voice audition, Voice & Model drawer trigger, actions */}
+            <div className={styles.dockBar}>
+              <div className={styles.dockIdentity}>
+                <div className={styles.identityText}>
+                  {archetypeLabel && (
+                    <p className={styles.archetypeEyebrow}>{archetypeLabel}</p>
+                  )}
+                  <h2 className={styles.characterName}>{displayName}</h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (speaking) {
+                      stopVoice();
+                    } else {
+                      if (mutedRef.current) {
+                        mutedRef.current = false;
+                        setMuted(false);
+                      }
+                      void playVoiceSample(activeVoice.id, { forceUnmute: true });
                     }
-                    void playVoiceSample(activeVoice.id, { forceUnmute: true });
+                  }}
+                  className={styles.voicePlayButton}
+                  aria-label={
+                    speaking
+                      ? `Stop ${activeVoice.name} voice preview`
+                      : `Hear ${displayName} speak (${activeVoice.name})`
                   }
-                }}
-                className={styles.voicePlayButton}
-                aria-label={
-                  speaking
-                    ? `Stop ${activeVoice.name} voice preview`
-                    : `Hear ${displayName} speak (${activeVoice.name})`
-                }
-              >
-                <span aria-hidden="true">{speaking ? "■" : "▶"}</span>
-                <span>{speaking ? "Speaking…" : activeVoice.name}</span>
-              </button>
-              <p className={styles.voiceQuoteText}>
-                &ldquo;{VOICE_AUDITION_QUOTE}&rdquo;
-              </p>
-            </div>
-          </div>
+                >
+                  <span aria-hidden="true">{speaking ? "■" : "▶"}</span>
+                  <span>{speaking ? "Speaking…" : activeVoice.name}</span>
+                </button>
+              </div>
 
-          {postRevealError && (
-            <div className={styles.apronError} role="alert">
-              {postRevealError}
-            </div>
-          )}
-
-          <div className={styles.controlsBar}>
-            <div className={styles.fieldGroup}>
-              <label htmlFor="reveal-stage-voice" className={styles.fieldLabel}>
-                Voice
-              </label>
-              <select
-                id="reveal-stage-voice"
-                className={styles.voiceSelect}
-                value={activeVoice.id}
-                disabled={acceptBusy || secondaryBusy}
-                onChange={(event) => handleVoiceSelection(event.target.value)}
-              >
-                {PLAYER_VOICES.map((voice) => (
-                  <option key={voice.id} value={voice.id}>
-                    {voice.name} — {voice.trait} ({voice.gender})
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className={`${styles.fieldGroup} ${styles.modelFieldGroup}`}>
-              <ModelPreferencePicker
-                compact
-                value={modelPreference}
-                onChange={onModelPreferenceChange}
-                disabled={acceptBusy || secondaryBusy}
-              />
-            </div>
-
-            <div className={styles.actionRow}>
               <button
                 type="button"
-                disabled={acceptBusy || secondaryBusy}
-                onClick={() => void handleTryAnother()}
-                className={styles.secondaryButton}
+                onClick={() => setSettingsOpen((open) => !open)}
+                className={styles.settingsToggle}
+                aria-expanded={settingsOpen}
+                aria-controls="reveal-stage-settings"
               >
-                Try another look
+                <span className={styles.settingsToggleSummary}>
+                  <span className={styles.settingsToggleLabel}>Voice &amp; model</span>
+                  <span className={styles.settingsToggleValue}>
+                    {activeVoice.name} · {activeModelLabel}
+                  </span>
+                </span>
+                <span className={styles.settingsToggleChevron} aria-hidden="true">
+                  {settingsOpen ? "▾" : "▴"}
+                </span>
               </button>
-              <button
-                type="button"
-                disabled={acceptBusy || secondaryBusy}
-                onClick={handleRefine}
-                className={styles.secondaryButton}
-              >
-                Refine in Studio
-              </button>
-              <button
-                type="button"
-                disabled={acceptBusy || secondaryBusy}
-                onClick={() => void onAccept()}
-                className={styles.acceptButton}
-              >
-                {acceptBusy ? "Entering…" : acceptLabel}
-              </button>
+
+              <div className={styles.actionRow}>
+                <button
+                  type="button"
+                  disabled={acceptBusy || secondaryBusy}
+                  onClick={() => void handleTryAnother()}
+                  className={styles.secondaryButton}
+                >
+                  Try another look
+                </button>
+                <button
+                  type="button"
+                  disabled={acceptBusy || secondaryBusy}
+                  onClick={handleRefine}
+                  className={styles.secondaryButton}
+                >
+                  Refine in Studio
+                </button>
+                <button
+                  type="button"
+                  disabled={acceptBusy || secondaryBusy}
+                  onClick={() => void onAccept()}
+                  className={styles.acceptButton}
+                >
+                  {acceptBusy ? "Entering…" : acceptLabel}
+                </button>
+              </div>
             </div>
           </div>
         </div>

@@ -310,7 +310,22 @@ export function AgentCreationChat({
     if (isActTwoVisualPick && onPrepareVisualReveal) {
       if (inFlight.current || locked || ended) return;
       const visualNote = text.trim();
+      const selectedVisualTags: string[] = creationTraitIds.flatMap((id) => {
+        const label = ALL_AGENT_CREATION_TRAITS.find(
+          (trait) => trait.id === id,
+        )?.label;
+        return label ? [label] : [];
+      });
+      const visualUserMessage: CharacterConversationMessage | null =
+        visualNote || selectedVisualTags.length > 0
+          ? {
+              role: "user",
+              text: visualNote,
+              ...(selectedVisualTags.length ? { tags: selectedVisualTags } : {}),
+            }
+          : null;
       setInput("");
+      if (visualUserMessage) setSubmitted(visualUserMessage);
       inFlight.current = true;
       setPending(true);
       setError(null);
@@ -319,10 +334,30 @@ export function AgentCreationChat({
           creationTraitIds,
           visualNote,
         });
+        if (visualUserMessage) {
+          setMessages((current) => {
+            const base = current.length ? current : [openingMessage];
+            const last = base[base.length - 1];
+            const duplicate =
+              last?.role === "user" &&
+              last.text === visualUserMessage.text &&
+              (last.tags?.join(",") ?? "") ===
+                (visualUserMessage.tags?.join(",") ?? "");
+            if (duplicate) return base;
+            return anonymous
+              ? [...base, visualUserMessage]
+              : [
+                  ...base,
+                  visualUserMessage,
+                  { role: "assistant", text: replies.portrait },
+                ];
+          });
+        }
       } catch (cause) {
         setInput(visualNote);
         setError(cause);
       } finally {
+        setSubmitted(null);
         inFlight.current = false;
         setPending(false);
       }

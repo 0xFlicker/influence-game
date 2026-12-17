@@ -229,11 +229,25 @@ describe("ContestantRevealStage", () => {
     // Auto voice audition played the blob URL.
     await waitFor(() => expect(playedAudioSrcs).toContain("blob:voice-audition"));
 
-    // Switching the Voice dropdown updates voiceId and auditions the new voice.
-    const alternateVoice = PLAYER_VOICES.find((v) => v.id !== selectedVoice.current)!;
-    const voiceSelect = view.getByLabelText("Voice") as HTMLSelectElement;
+    // Open the zero-reflow Voice & model drawer, confirm custom AgentVoicePicker defaults to Female filter, and pick another voice.
+    const drawerToggle = view.getByRole("button", { name: /Voice & model/i });
+    expect(drawerToggle.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(drawerToggle);
+    expect(drawerToggle.getAttribute("aria-expanded")).toBe("true");
+    // Open custom AgentVoicePicker menu (no native <select> in this app!).
+    expect(view.container.querySelector("select")).toBeNull();
+    const voiceTrigger = view.getByLabelText("Voice");
+    fireEvent.click(voiceTrigger);
+    expect(
+      view.getByRole("button", { name: "Female" }).getAttribute("aria-pressed"),
+    ).toBe("true");
+    const alternateVoice = PLAYER_VOICES.find(
+      (v) => v.gender === "female" && v.id !== selectedVoice.current,
+    )!;
     await act(async () => {
-      fireEvent.change(voiceSelect, { target: { value: alternateVoice.id } });
+      fireEvent.click(
+        view.getByRole("button", { name: new RegExp(`^${alternateVoice.name}`, "i") }),
+      );
     });
     expect(selectedVoice.current).toBe(alternateVoice.id);
 

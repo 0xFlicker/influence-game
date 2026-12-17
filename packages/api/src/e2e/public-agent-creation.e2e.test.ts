@@ -457,17 +457,36 @@ test("public hall → one tracked preview → image signup → free account mess
       timeout: 35_000,
     });
     await page.waitForSelector('[data-curtain-composite="visible"]');
-    await page.waitForSelector("#reveal-stage-voice");
+    await page.waitForSelector('[data-reveal-drawer="compact"]');
     expect(
       await page.evaluate(
         "Array.from(document.querySelectorAll('[data-contestant-reveal-stage] button')).some(b => b.textContent.trim() === 'Cancel')",
       ),
     ).toBe(false);
+    // Mobile 390x844: verify primary Create/Accept button fits cleanly above the fold without scrolling.
+    const mobileAcceptBottom = await page.evaluate(
+      `Array.from(document.querySelectorAll('[data-contestant-reveal-stage] button')).find(b => /Accept|Create/.test(b.textContent))?.getBoundingClientRect().bottom ?? 9999`,
+    );
+    expect(mobileAcceptBottom).toBeLessThanOrEqual(844);
     await page.screenshot({
       path: temporaryPath("public-creator-reveal-mobile.png"),
-      fullPage: true,
+    });
+    // Expand the Voice & model drawer on mobile and verify custom gender-filtered voice picker opens.
+    await page.evaluate(
+      `Array.from(document.querySelectorAll('[data-contestant-reveal-stage] button')).find(b => b.textContent.includes('Voice & model'))?.click()`,
+    );
+    await page.waitForSelector('[data-reveal-drawer="expanded"]');
+    await page.screenshot({
+      path: temporaryPath("public-creator-reveal-mobile-drawer.png"),
     });
     await page.setViewport({ width: 1440, height: 1000 });
+    await page.screenshot({
+      path: temporaryPath("public-creator-reveal-desktop-drawer.png"),
+    });
+    await page.evaluate(
+      `Array.from(document.querySelectorAll('[data-contestant-reveal-stage] button')).find(b => b.textContent.includes('Done'))?.click()`,
+    );
+    await page.waitForSelector('[data-reveal-drawer="compact"]');
     await page.screenshot({
       path: temporaryPath("public-creator-reveal-desktop.png"),
     });
