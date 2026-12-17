@@ -67,7 +67,6 @@ export function isPassivePublicAuthRoute(pathname: string | null | undefined): b
     || pathname === "/updates"
     || pathname.startsWith("/updates/")
     || pathname === "/get-mcp"
-    || pathname === "/privacy"
     || pathname === "/terms"
   );
 }

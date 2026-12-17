@@ -21,6 +21,7 @@ test("account sync serializes withdrawal and does not leak attribution across ac
   globalThis.fetch = Object.assign(async () => Response.json({ country: "US" }), { preconnect: originalFetch.preconnect });
   let account: string | null = "account-a";
   let authenticated = true;
+  let hydrationError = false;
   let hydrateCalls = 0;
   const pending: Array<{ account: string | null; analytics: boolean; advertising: boolean; explicit: boolean; expectedVersion?: string; attribution: unknown; resolve: (result: { analytics: boolean; advertising: boolean; version: string }) => void }> = [];
   let initialized = 0;
@@ -29,6 +30,7 @@ test("account sync serializes withdrawal and does not leak attribution across ac
     useAuth: () => ({
       ready: true,
       authenticated,
+      hydrationError,
       account: account ? { publicId: account, roles: [], isAdmin: false } : null,
       tokenClaims: authenticated ? { userId: account ?? "account-c", roles: [], permissions: [] } : null,
       ensureHydrated: async () => { hydrateCalls += 1; },
@@ -86,10 +88,12 @@ test("account sync serializes withdrawal and does not leak attribution across ac
     await act(async () => { pending[3]!.resolve({ analytics: false, advertising: false, version: "denied-v2" }); });
     expect(consent.getAnalyticsConsent().analytics).toBe(false);
     expect(consent.getAnalyticsConsent().advertising).toBe(false);
-    // Deferred session on /privacy: explicit preference change triggers hydration and syncs explicit=true once account binds.
+    // Deferred session: explicit opt-in triggers hydration once, backs off on hydrationError without looping,
+    // then resolves the baseline preference version before submitting the versioned explicit opt-in.
     await act(async () => {
       account = null;
       authenticated = true;
+      hydrationError = false;
       view.rerender(<ProductAnalytics />);
     });
     for (const request of pending) request.resolve({ analytics: false, advertising: false, version: "denied-v2" });
@@ -99,11 +103,35 @@ test("account sync serializes withdrawal and does not leak attribution across ac
     await act(async () => { consent.saveAnalyticsChoice({ analytics: true, advertising: false }); });
     await waitFor(() => expect(hydrateCalls).toBe(hydratesBefore + 1));
     expect(pending).toHaveLength(pendingBeforeDeferred);
+    // Transient hydration failure must not trigger an immediate tight re-hydration loop.
+    await act(async () => {
+      hydrationError = true;
+      view.rerender(<ProductAnalytics />);
+    });
+    expect(hydrateCalls).toBe(hydratesBefore + 1);
+    hydrationError = false;
     account = "account-c";
     view.rerender(<ProductAnalytics />);
     await waitFor(() => expect(pending).toHaveLength(pendingBeforeDeferred + 1));
-    expect(pending[pendingBeforeDeferred]).toMatchObject({ account: "account-c", analytics: true, advertising: false, explicit: true });
-    await act(async () => { pending[pendingBeforeDeferred]!.resolve({ analytics: true, advertising: false, version: "explicit-c-v1" }); });
+    expect(pending[pendingBeforeDeferred]).toMatchObject({
+      account: "account-c",
+      explicit: false,
+      expectedVersion: undefined,
+    });
+    await act(async () => {
+      pending[pendingBeforeDeferred]!.resolve({ analytics: false, advertising: false, version: "denied-c-v1" });
+    });
+    await waitFor(() => expect(pending).toHaveLength(pendingBeforeDeferred + 2));
+    expect(pending[pendingBeforeDeferred + 1]).toMatchObject({
+      account: "account-c",
+      analytics: true,
+      advertising: false,
+      explicit: true,
+      expectedVersion: "denied-c-v1",
+    });
+    await act(async () => {
+      pending[pendingBeforeDeferred + 1]!.resolve({ analytics: true, advertising: false, version: "explicit-c-v2" });
+    });
   } finally {
     cleanup();
     for (const request of pending) request.resolve({ analytics: false, advertising: false, version: "denied-v2" });
