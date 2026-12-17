@@ -155,6 +155,17 @@ export interface EditorSnapshot {
   explicitAvatarUrl?: string;
 }
 
+function hasSuggestedPortrait(
+  candidate: CharacterImageDraft | null | undefined,
+): candidate is CharacterImageDraft {
+  return Boolean(
+    candidate?.avatarUrl
+    && candidate.headSuggestion?.sourceUrl === candidate.fullBodyReferenceUrl
+    && candidate.portraitCrop?.sourceUrl === candidate.fullBodyReferenceUrl
+    && portraitHeadRectangle(candidate.headSuggestion, candidate.portraitCrop),
+  );
+}
+
 function selectArtwork(result: CharacterImageDraft, current: EditorSnapshot, useSuggested: boolean): EditorSnapshot {
   return {
     ...current,
@@ -499,6 +510,7 @@ export function AgentForm({
   const [portraitEditor, setPortraitEditor] = useState<{
     sourceUrl: string;
     continueToSubmission?: boolean;
+    submitDirectlyOnApply?: boolean;
   } | null>(null);
   function openPortrait(sourceUrl: string | null | undefined) {
     if (sourceUrl) setPortraitEditor({ sourceUrl });
@@ -1901,20 +1913,24 @@ export function AgentForm({
     });
   }
 
-  const headConfirmationRequired = Boolean(
-    isEditing && fullBodyReferenceUrl &&
-      (!headPosition || headPosition.sourceUrl !== fullBodyReferenceUrl) &&
-      (fullBodyReferenceUrl !== initialSnapshot.fullBodyReferenceUrl ||
-        initialSnapshot.headPosition ||
-        headSuggestion),
+  const missingFullBodyPortraitCrop = Boolean(
+    fullBodyReferenceUrl &&
+      (!portraitCrop || portraitCrop.sourceUrl !== fullBodyReferenceUrl) &&
+      (!explicitAvatarUrl || explicitAvatarUrl === fullBodyReferenceUrl),
   );
-  const candidateSuggestedArtwork =
-    candidateImage?.avatarUrl &&
-    candidateImage.headSuggestion?.sourceUrl === candidateImage.fullBodyReferenceUrl &&
-    candidateImage.portraitCrop?.sourceUrl === candidateImage.fullBodyReferenceUrl &&
-    portraitHeadRectangle(candidateImage.headSuggestion, candidateImage.portraitCrop)
-      ? candidateImage
-      : null;
+  const headConfirmationRequired = Boolean(
+    fullBodyReferenceUrl &&
+      (!headPosition || headPosition.sourceUrl !== fullBodyReferenceUrl) &&
+      (isEditing
+        ? fullBodyReferenceUrl !== initialSnapshot.fullBodyReferenceUrl ||
+          initialSnapshot.headPosition ||
+          headSuggestion ||
+          missingFullBodyPortraitCrop
+        : true),
+  );
+  const candidateSuggestedArtwork = hasSuggestedPortrait(candidateImage)
+    ? candidateImage
+    : null;
   const suggestedArtwork = focusedEntry ? candidateSuggestedArtwork : null;
 
   function openReview() {
@@ -1940,7 +1956,7 @@ export function AgentForm({
     }
     if (reviewDisabled) return;
     if (candidateImage) {
-      const useSuggested = !isEditing || Boolean(candidateSuggestedArtwork);
+      const useSuggested = Boolean(candidateSuggestedArtwork);
       setSubmitting(true);
       try {
         if (!(await decideCandidate("selected", useSuggested))) return;
@@ -2156,7 +2172,7 @@ export function AgentForm({
     unreadableDraft || Boolean(pendingRestore || restoreAlternatives) ||
     draftConflicts.length > 0 || submitting || profileGenerating || referenceBusy || uploading || artworkBlocked;
   const entryCandidateSaveDisabled = entryCandidateBlocked || missingRequired.length > 0;
-  const submissionBlocked =
+  const submissionBlockedExceptUpload =
     draftRecovering ||
     missingRequired.length > 0 ||
     unreadableDraft ||
@@ -2164,8 +2180,8 @@ export function AgentForm({
     draftConflicts.length > 0 ||
     submitting ||
     profileGenerating ||
-    uploading ||
     requiredStrategyChangeMissing;
+  const submissionBlocked = submissionBlockedExceptUpload || uploading;
   const reviewDisabled =
     submissionBlocked ||
     (!dirty && !candidateImage) ||
@@ -2175,6 +2191,7 @@ export function AgentForm({
     decision: "selected" | "discarded",
     useSuggested = false,
     candidateOverride: CharacterImageDraft | null = candidateImage,
+    options?: { submitDirectlyOnCrop?: boolean },
   ) {
     const result = candidateOverride;
     if (!result) return false;
@@ -2224,7 +2241,10 @@ export function AgentForm({
         if (!useSuggested) {
           setPortraitEditor({
             sourceUrl: result.fullBodyReferenceUrl,
-            continueToSubmission: isEditing && !focusedEntry,
+            continueToSubmission: options?.submitDirectlyOnCrop
+              ? true
+              : (isEditing && !focusedEntry) || !isEditing,
+            submitDirectlyOnApply: Boolean(options?.submitDirectlyOnCrop),
           });
         }
       }
@@ -2917,8 +2937,24 @@ export function AgentForm({
           onModelPreferenceChange={setModelPreference}
           paused={revealStagePaused}
           onAccept={async () => {
+            const acceptResolved = async (resolved: CharacterImageDraft) => {
+              if (hasSuggestedPortrait(resolved)) {
+                await submitDraft({ suggested: resolved });
+                return;
+              }
+              // Head detection could not locate a clear head; open the crop dialog
+              // pre-populated with a sensible default box before saving.
+              setAwaitingPortraitFinalize(true);
+              try {
+                if (await decideCandidate("selected", false, resolved, { submitDirectlyOnCrop: true })) {
+                  setRevealStageOpen(false);
+                }
+              } finally {
+                setAwaitingPortraitFinalize(false);
+              }
+            };
             if (candidateImage) {
-              await submitDraft({ suggested: candidateImage });
+              await acceptResolved(candidateImage);
               return;
             }
             const inFlight = pendingReferencePromiseRef.current;
@@ -2927,12 +2963,21 @@ export function AgentForm({
               try {
                 const resolved = await inFlight;
                 if (resolved) {
-                  await submitDraft({ suggested: resolved });
+                  await acceptResolved(resolved);
                   return;
                 }
               } finally {
                 setAwaitingPortraitFinalize(false);
               }
+            }
+            if (headConfirmationRequired && fullBodyReferenceUrl) {
+              setPortraitEditor({
+                sourceUrl: fullBodyReferenceUrl,
+                continueToSubmission: true,
+                submitDirectlyOnApply: true,
+              });
+              setRevealStageOpen(false);
+              return;
             }
             await submitDraft();
           }}
@@ -4249,8 +4294,10 @@ export function AgentForm({
             initialHead={headPosition ?? headSuggestion}
             confirmHead={portraitEditor.sourceUrl === fullBodyReferenceUrl}
             actionLabel={
-              portraitEditor.continueToSubmission && artworkOnly && !submissionBlocked
-                ? "Save artwork"
+              portraitEditor.continueToSubmission && !submissionBlockedExceptUpload && (artworkOnly || portraitEditor.submitDirectlyOnApply)
+                ? portraitEditor.submitDirectlyOnApply
+                  ? revealAcceptLabel
+                  : "Save artwork"
                 : undefined
             }
             name={name}
@@ -4266,8 +4313,8 @@ export function AgentForm({
               }
               setUnfinishedReplacement(false);
               setReferenceError(null);
-              if (!portraitEditor.continueToSubmission || submissionBlocked) return;
-              if (artworkOnly) {
+              if (!portraitEditor.continueToSubmission || submissionBlockedExceptUpload) return;
+              if (artworkOnly || portraitEditor.submitDirectlyOnApply) {
                 void submitDraft({
                   portrait: {
                     explicitAvatarUrl: result.avatarUrl,
@@ -4300,7 +4347,21 @@ export function AgentForm({
                       startedAt={referenceStartedAt}
                     />
                   ) : headConfirmationRequired && !focusedEntry ? (
-                    "Headshot needs confirmation"
+                    <>
+                      <span>Headshot needs confirmation </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!fullBodyReferenceUrl) return;
+                          setPortraitEditor({
+                            sourceUrl: fullBodyReferenceUrl,
+                            continueToSubmission: true,
+                          });
+                        }}
+                      >
+                        Confirm headshot
+                      </button>
+                    </>
                   ) : currentGenerationLabel ? (
                     <span>{currentGenerationLabel}</span>
                   ) : generations.loading ? (

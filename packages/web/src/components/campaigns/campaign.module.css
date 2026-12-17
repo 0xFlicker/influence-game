@@ -1856,6 +1856,9 @@
   padding: 8px 13px;
   flex: none;
 }
+.page .aiinstall {
+  margin-bottom: 14px;
+}
 .page .aiprompt {
   border: 1px solid var(--line);
   border-radius: 5px;
@@ -1863,8 +1866,12 @@
   margin: 4px 0 12px;
 }
 .page .aiprompt summary {
+  cursor: pointer;
   font-size: 13px;
   font-weight: 500;
+}
+.page .aiprompt .connectionsteps {
+  margin-top: 14px;
 }
 .page .aiprompt pre {
   white-space: pre-wrap;

@@ -254,9 +254,16 @@ test("AI selector shows inline client setup and starter prompts remain copyable 
     await import("../components/campaigns/ai-campaign-tools");
   const view = render(<AiCampaignTools />);
   fireEvent.change(view.getByLabelText("Your AI client"), {
+    target: { value: "chatgpt" },
+  });
+  const installLink = view.getByRole("link", { name: /Install in ChatGPT/ });
+  expect(installLink.getAttribute("href")).toMatch(/^https:\/\/chatgpt\.com\/plugins\//);
+  expect(view.getByText(/press Connect/i)).toBeTruthy();
+  expect(view.getByText("ChatGPT manual setup")).toBeTruthy();
+  fireEvent.change(view.getByLabelText("Your AI client"), {
     target: { value: "codex" },
   });
-  expect(view.queryByRole("link", { name: /Open .* setup/ })).toBeNull();
+  expect(view.queryByRole("link", { name: /Open .* setup|Install in/ })).toBeNull();
   expect(
     view.getByText(
       "codex mcp add the-house-influence --url http://localhost:3000/mcp",

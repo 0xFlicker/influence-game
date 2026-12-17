@@ -22,7 +22,7 @@ export function AgentImageControl({ editLabel, disabled = false, onEdit, current
     <div className="flex flex-col items-center gap-2">
       <div className="relative">
         {onEdit && displayUrl ? <button type="button" disabled={disabled} onClick={onEdit} aria-label={`Edit ${name || "Agent"} ${presentation === "full-body" ? "full-body image" : "portrait"}`} className="block rounded-xl focus-visible:outline focus-visible:outline-2 focus-visible:outline-violet-400">
-          <OwnedCharacterImage src={displayUrl} alt={`${name || "Agent"} ${presentation}`} className={presentation === "full-body" ? "h-64 w-44 rounded-lg bg-black/20 object-contain" : "h-32 w-32 rounded-full object-cover"} />
+          <OwnedCharacterImage src={displayUrl} alt={`${name || "Agent"} ${presentation}`} className={presentation === "full-body" ? "h-64 w-44 rounded-lg bg-black/20 object-contain" : "h-32 w-32 rounded-full object-cover object-[50%_15%]"} />
         </button> : presentation === "full-body" ? (
           displayUrl ? (
             <OwnedCharacterImage src={displayUrl} alt={`${name || "Agent"} full-body reference`} className="h-64 w-44 rounded-lg bg-black/20 object-contain" />

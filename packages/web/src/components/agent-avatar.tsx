@@ -102,7 +102,7 @@ export function AgentAvatar({ avatarUrl, personaKey, persona, name, size = "8" }
         alt={name}
         width={s.px}
         height={s.px}
-        className={`${s.container} rounded-full object-cover ring-1 ring-white/10`}
+        className={`${s.container} rounded-full object-cover object-[50%_15%] ring-1 ring-white/10`}
         onError={() => setFailedSource(requested)}
         unoptimized
       />
