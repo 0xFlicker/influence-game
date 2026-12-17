@@ -78,8 +78,13 @@ export function AgentCreationChat({
   onCreationTraitIdsChange,
   anonymous = false,
   anonymousUsed = false,
+  anonymousRemaining,
+  humanSessionValid = false,
   onAnonymousMessage,
   onRequireAccount,
+  onPrepareVisualReveal,
+  visualPrepassBusy = false,
+  artworkStarted = false,
   autoSendRequest,
   onAutoSendConsumed,
 }: {
@@ -94,11 +99,20 @@ export function AgentCreationChat({
   onIdentityChange?: (section: "name" | "personaKey", value: string) => void;
   anonymous?: boolean;
   anonymousUsed?: boolean;
+  anonymousRemaining?: number;
+  humanSessionValid?: boolean;
   onAnonymousMessage?: (
     message: string,
     turnstileToken?: string,
+    context?: { history: string[]; draft: CharacterChatProfile },
   ) => Promise<{ reply: string; hasCharacter: boolean }>;
   onRequireAccount?: () => void;
+  onPrepareVisualReveal?: (input: {
+    creationTraitIds: AgentCreationTraitId[];
+    visualNote: string;
+  }) => Promise<void> | void;
+  visualPrepassBusy?: boolean;
+  artworkStarted?: boolean;
   autoSendRequest?: {
     id: string;
     text: string;
@@ -127,6 +141,11 @@ export function AgentCreationChat({
   const [stageOverride, setStage] = useState<CreationStage | null>(
     conversation?.stage ?? null,
   );
+  useEffect(() => {
+    if (artworkStarted && stageOverride === "appearance") {
+      setStage("portrait");
+    }
+  }, [artworkStarted, stageOverride]);
   const stage = stageOverride ?? (profile.personality ? "review" : "character");
   const [messages, setMessages] = useState<
     { role: "user" | "assistant"; text: string }[]
@@ -166,19 +185,24 @@ export function AgentCreationChat({
   const composer = useRef<HTMLTextAreaElement>(null);
   const handledScope = useRef<typeof scope>(undefined);
   const chatLog = useRef<HTMLDivElement>(null);
-  const locked = busy || pending || blocked;
+  const locked = busy || pending || blocked || visualPrepassBusy;
+  const effectiveAnonymousRemaining =
+    anonymousRemaining ?? (anonymousUsed ? 0 : 3);
   const ingredientMode =
     stage === "character" || stage === "review" ? "character" : "appearance";
   const showIngredients = stage === "character" || stage === "appearance";
   const hasIngredients = showIngredients && creationTraitIds.length > 0;
-  const working = pending || busy;
+  const working = pending || busy || visualPrepassBusy;
+  const isActTwoVisualPick =
+    stage === "appearance" && !editing && !hasImage && Boolean(onPrepareVisualReveal);
   const showInlineHumanCheck =
     anonymous &&
     !anonymousUsed &&
     !ended &&
     !working &&
-    stage === "character" &&
+    (stage === "character" || stage === "review") &&
     Boolean(siteKey) &&
+    !humanSessionValid &&
     (!autoSendRequest?.turnstileToken || forceInlineHumanCheck);
   const hasCharacter = Boolean(profile.personality || hasImage);
   const openingMessage = {
@@ -234,6 +258,27 @@ export function AgentCreationChat({
     text = input,
     options?: { turnstileToken?: string },
   ) {
+    if (isActTwoVisualPick && onPrepareVisualReveal) {
+      if (inFlight.current || locked || ended) return;
+      const visualNote = text.trim();
+      setInput("");
+      inFlight.current = true;
+      setPending(true);
+      setError(null);
+      try {
+        await onPrepareVisualReveal({
+          creationTraitIds,
+          visualNote,
+        });
+      } catch (cause) {
+        setInput(visualNote);
+        setError(cause);
+      } finally {
+        inFlight.current = false;
+        setPending(false);
+      }
+      return;
+    }
     if (
       inFlight.current ||
       locked ||
@@ -241,13 +286,23 @@ export function AgentCreationChat({
       (!text.trim() && !hasIngredients)
     )
       return;
-    if (anonymous && stage !== "character") {
+    if (anonymous && stage !== "character" && stage !== "review") {
+      onRequireAccount?.();
+      return;
+    }
+    if (anonymous && anonymousUsed) {
       onRequireAccount?.();
       return;
     }
     const effectiveTurnstileToken =
       options?.turnstileToken || inlineHumanProof || undefined;
-    if (anonymous && !anonymousUsed && Boolean(siteKey) && !effectiveTurnstileToken) {
+    if (
+      anonymous &&
+      !anonymousUsed &&
+      Boolean(siteKey) &&
+      !humanSessionValid &&
+      !effectiveTurnstileToken
+    ) {
       setForceInlineHumanCheck(true);
       setPendingDirectSend(text);
       return;
@@ -276,7 +331,14 @@ export function AgentCreationChat({
     setPoolBusy(false);
     try {
       if (anonymous && onAnonymousMessage) {
-        const turn = await onAnonymousMessage(request, effectiveTurnstileToken);
+        const turn = await onAnonymousMessage(request, effectiveTurnstileToken, {
+          history: messages.length
+            ? visibleMessages
+                .slice(-6)
+                .map((message) => `${message.role}: ${message.text}`.slice(0, 2000))
+            : [],
+          draft: profile,
+        });
         if (turn.hasCharacter) setStage("review");
         setMessages((current) => [
           ...(current.length ? current : [openingMessage]),
@@ -428,6 +490,7 @@ export function AgentCreationChat({
     if (
       anonymous &&
       Boolean(siteKey) &&
+      !humanSessionValid &&
       !autoSendRequest.turnstileToken &&
       !inlineHumanProof
     ) {
@@ -576,7 +639,19 @@ export function AgentCreationChat({
               onClick={approveCharacter}
               className="influence-button-primary min-h-11 rounded-lg px-4 text-sm"
             >
-              Continue
+              {onPrepareVisualReveal ? "Looks good — choose their look →" : "Continue"}
+            </button>
+          )}
+          {isActTwoVisualPick && !ended && (
+            <button
+              type="button"
+              disabled={locked}
+              onClick={() => void send()}
+              className="influence-button-primary min-h-11 rounded-lg px-5 text-sm font-medium"
+            >
+              {visualPrepassBusy
+                ? `Preparing ${profile.name.trim() || "your character"}…`
+                : `Bring ${profile.name.trim() || "your character"} to life →`}
             </button>
           )}
           {!onIssue && error && (
@@ -663,14 +738,18 @@ export function AgentCreationChat({
               {sections.length ? "Describe the change" : "Your response"}
             </label>
           )}
-          {anonymous && (
+          {anonymous && !isActTwoVisualPick && (
             <p className="text-xs leading-5 text-white/60">
               {anonymousUsed
-                ? "Your free message is complete. Create a free account for more messages and character images."
-                : "Your first House message is free. Start with a character idea or a question about the game."}
+                ? hasCharacter
+                  ? "Your 3 free text turns are complete. Choose their look to create an account and generate their portrait."
+                  : "Your 3 free messages are complete. Create a free account to keep shaping your character and generate their image."
+                : effectiveAnonymousRemaining === 3
+                  ? "Try up to 3 free House messages. Start with a character idea or a question about the game."
+                  : `${effectiveAnonymousRemaining} free ${effectiveAnonymousRemaining === 1 ? "refinement" : "refinements"} left before sign-up.`}
             </p>
           )}
-          {anonymous && anonymousUsed && !poolBusy && (
+          {anonymous && anonymousUsed && !poolBusy && !isActTwoVisualPick && !hasCharacter && (
             <button
               type="button"
               onClick={onRequireAccount}
@@ -702,9 +781,11 @@ export function AgentCreationChat({
                 placeholder={
                   sections.length
                     ? `What would you like to change about ${sections.map((section) => labels[section].toLowerCase()).join(" and ")}…`
-                    : stage === "appearance" || stage === "portrait"
-                      ? "Describe their look…"
-                      : "Tell me about your character…"
+                    : isActTwoVisualPick
+                      ? "Optional: add a sentence about their outfit, vibe, or signature detail…"
+                      : stage === "appearance" || stage === "portrait"
+                        ? "Describe their look…"
+                        : "Tell me about your character…"
                 }
                 value={input}
                 maxLength={1400}
@@ -726,7 +807,7 @@ export function AgentCreationChat({
                 type="button"
                 aria-label={working ? "Assistant working" : "Send"}
                 aria-busy={working}
-                disabled={locked || (!input.trim() && !hasIngredients)}
+                disabled={locked || (!isActTwoVisualPick && !input.trim() && !hasIngredients)}
                 onClick={() => void send()}
                 className={`group absolute bottom-2 right-2 flex size-11 items-center justify-center rounded-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-300 ${working ? "" : "disabled:opacity-35"}`}
               >

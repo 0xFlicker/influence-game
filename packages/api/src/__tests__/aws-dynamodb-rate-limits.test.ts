@@ -157,8 +157,8 @@ describe("DynamoDB rate limits transport", () => {
     );
   });
 
-  test("anonymous allowance and global rolling cooldown serve GET /api/agent-profiles/anonymous without touching Postgres", async () => {
-    const items = new Map<string, Record<string, unknown>>();
+  test("anonymous 3-turn allowance, campaign sessions, and zero-DB anonymous preview work without touching Postgres", async () => {
+    const items = new Map<string, Record<string, { S?: string; N?: string; BOOL?: boolean }>>();
     const transport = createAwsSigV4RateLimitsTransport(
       { region: "us-west-1", tableName: "HouseRateLimits-test" },
       {
@@ -168,17 +168,124 @@ describe("DynamoDB rate limits transport", () => {
           const target = headers["x-amz-target"] ?? "";
           const body = JSON.parse(String(init?.body ?? "{}")) as {
             Key?: { pk: { S: string } };
-            Item?: { pk: { S: string }; [k: string]: unknown };
+            Item?: Record<string, { S?: string; N?: string; BOOL?: boolean }>;
+            ConditionExpression?: string;
+            UpdateExpression?: string;
+            ExpressionAttributeValues?: Record<string, { S?: string; N?: string; BOOL?: boolean }>;
           };
-          if (target === "DynamoDB_20120810.PutItem" && body.Item) {
-            items.set(body.Item.pk.S, body.Item);
+          if (target === "DynamoDB_20120810.PutItem" && body.Item?.pk?.S) {
+            const pk = body.Item.pk.S;
+            const existing = items.get(pk);
+            const nowVal = Number(body.ExpressionAttributeValues?.[":now"]?.N ?? "0");
+            const existingExp = Number(existing?.expiresAtMs?.N ?? "0");
+            if (body.ConditionExpression?.includes("attribute_not_exists(pk)")) {
+              const expired = existingExp > 0 && existingExp <= nowVal;
+              const noExp = !existing?.expiresAtMs?.N;
+              const allowNoExp = body.ConditionExpression.includes("attribute_not_exists(expiresAtMs)");
+              if (existing && !expired && !(allowNoExp && noExp)) {
+                return new Response(
+                  JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }),
+                  { status: 400 },
+                );
+              }
+            }
+            items.set(pk, { ...body.Item });
             return new Response(JSON.stringify({}), { status: 200 });
           }
-          if (target === "DynamoDB_20120810.DeleteItem" && body.Key) {
-            items.delete(body.Key.pk.S);
+          if (target === "DynamoDB_20120810.UpdateItem" && body.Key?.pk?.S) {
+            const pk = body.Key.pk.S;
+            const existing = items.get(pk);
+            const vals = body.ExpressionAttributeValues ?? {};
+            if (body.ConditionExpression?.includes("attribute_exists(pk)") && !existing) {
+              return new Response(
+                JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }),
+                { status: 400 },
+              );
+            }
+            if (body.UpdateExpression?.includes("ADD #count :one")) {
+              const cur = Number(existing?.count?.N ?? "0");
+              const lim = Number(vals[":limit"]?.N ?? "0");
+              if (cur >= lim) {
+                return new Response(
+                  JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }),
+                  { status: 400 },
+                );
+              }
+              const next = cur + 1;
+              items.set(pk, { ...(existing ?? {}), pk: { S: pk }, count: { N: String(next) } });
+              return new Response(JSON.stringify({ Attributes: items.get(pk) }), { status: 200 });
+            }
+            if (body.UpdateExpression?.includes("if_not_exists(#count, :zero) + :one")) {
+              const nowVal = Number(vals[":now"]?.N ?? "0");
+              const expVal = Number(existing?.expiresAtMs?.N ?? "0");
+              const cur = Number(existing?.count?.N ?? "0");
+              const lim = Number(vals[":limit"]?.N ?? "0");
+              if (!existing || !existing.expiresAtMs?.N || expVal <= nowVal || cur >= lim) {
+                return new Response(
+                  JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }),
+                  { status: 400 },
+                );
+              }
+              const next = cur + 1;
+              const updated = {
+                ...existing,
+                count: { N: String(next) },
+                expiresAtMs: vals[":exp"] ?? existing.expiresAtMs,
+                used: { BOOL: true },
+              };
+              items.set(pk, updated);
+              return new Response(JSON.stringify({ Attributes: updated }), { status: 200 });
+            }
+            if (body.UpdateExpression?.includes("#count = #count - :one")) {
+              const cur = Number(existing?.count?.N ?? "0");
+              if (!existing || cur <= 0) {
+                return new Response(
+                  JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }),
+                  { status: 400 },
+                );
+              }
+              items.set(pk, { ...existing, count: { N: String(cur - 1) } });
+              return new Response(JSON.stringify({}), { status: 200 });
+            }
+            if (body.UpdateExpression?.includes("#state = :state")) {
+              const updated = {
+                ...(existing ?? { pk: { S: pk } }),
+                state: vals[":state"]!,
+                ...(vals[":resultJson"] ? { resultJson: vals[":resultJson"] } : {}),
+                ...(vals[":exp"] ? { expiresAtMs: vals[":exp"] } : {}),
+              };
+              items.set(pk, updated);
+              return new Response(JSON.stringify({}), { status: 200 });
+            }
+            if (body.UpdateExpression?.includes("closedAtMs")) {
+              if (!existing) {
+                return new Response(
+                  JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }),
+                  { status: 400 },
+                );
+              }
+              items.set(pk, { ...existing, closedAtMs: existing.closedAtMs ?? vals[":closedAtMs"]! });
+              return new Response(JSON.stringify({}), { status: 200 });
+            }
             return new Response(JSON.stringify({}), { status: 200 });
           }
-          if (target === "DynamoDB_20120810.GetItem" && body.Key) {
+          if (target === "DynamoDB_20120810.DeleteItem" && body.Key?.pk?.S) {
+            const pk = body.Key.pk.S;
+            const existing = items.get(pk);
+            const nowVal = Number(body.ExpressionAttributeValues?.[":now"]?.N ?? "0");
+            const existingExp = Number(existing?.expiresAtMs?.N ?? "0");
+            if (body.ConditionExpression?.includes("attribute_exists(pk)")) {
+              if (!existing || existingExp <= nowVal) {
+                return new Response(
+                  JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }),
+                  { status: 400 },
+                );
+              }
+            }
+            items.delete(pk);
+            return new Response(JSON.stringify({}), { status: 200 });
+          }
+          if (target === "DynamoDB_20120810.GetItem" && body.Key?.pk?.S) {
             const item = items.get(body.Key.pk.S);
             return new Response(JSON.stringify(item ? { Item: item } : {}), { status: 200 });
           }
@@ -188,11 +295,11 @@ describe("DynamoDB rate limits transport", () => {
     );
     setCloudRateLimitsTransportForTests(transport);
 
-    expect(await readCloudAnonymousAllowance("visitor-1")).toEqual({ used: false });
+    expect(await readCloudAnonymousAllowance("visitor-1")).toEqual({ used: false, count: 0, limit: 3, remaining: 3 });
     expect(await syncCloudAnonymousAllowance("visitor-1", true, { nowMs: 1_700_000_000_000 })).toBe(true);
-    expect(await readCloudAnonymousAllowance("visitor-1")).toEqual({ used: true });
+    expect(await readCloudAnonymousAllowance("visitor-1")).toEqual({ used: false, count: 1, limit: 3, remaining: 2 });
     expect(await syncCloudAnonymousAllowance("visitor-1", false)).toBe(true);
-    expect(await readCloudAnonymousAllowance("visitor-1")).toEqual({ used: false });
+    expect(await readCloudAnonymousAllowance("visitor-1")).toEqual({ used: false, count: 0, limit: 3, remaining: 3 });
 
     expect(await readCloudAnonymousGlobalRetryAfterSeconds(60_000, { nowMs: 1_700_000_000_000 })).toBe(0);
     await recordCloudAnonymousGlobalAdmission(60_000, { nowMs: 1_700_000_000_000 });
@@ -216,7 +323,111 @@ describe("DynamoDB rate limits transport", () => {
       const res = await app.request("http://localhost/api/agent-profiles/anonymous");
       expect(res.status).toBe(200);
       expect(res.headers.get("X-House-Db-State")).toBe("bypassed");
-      expect(await res.json()).toEqual({ used: false });
+      expect(await res.json()).toEqual({ used: false, count: 0, limit: 3, remaining: 3, humanSessionValid: false });
+
+      // Full zero-DB campaign mirror + 3-turn anonymous preview + Act II visual pre-pass on poison DB
+      const now = Date.now();
+      const { createHash, randomBytes, randomUUID } = await import("node:crypto");
+      const {
+        issueCampaignSessionZeroDb,
+        hasActiveCampaignSessionZeroDb,
+      } = await import("../services/signup-admission.js");
+      const { putCloudSignupCampaignMirror, consumeCloudCampaignSession } = await import("../lib/aws-dynamodb-rate-limits.js");
+      const rawCampaignCode = randomBytes(32).toString("base64url");
+      await putCloudSignupCampaignMirror({
+        id: randomUUID(),
+        linkDigest: createHash("sha256").update(rawCampaignCode).digest("hex"),
+        startsAtMs: now - 60_000,
+        endsAtMs: now + 3_600_000,
+        closedAtMs: null,
+      }, { nowMs: now });
+      const issued = await issueCampaignSessionZeroDb(rawCampaignCode, undefined, now);
+      expect(issued.hit).toBe(true);
+      expect(issued.hit && issued.session && !issued.session.existing).toBe(true);
+      const campaignToken = issued.hit && issued.session && !issued.session.existing ? issued.session.token : "";
+      expect(await hasActiveCampaignSessionZeroDb(campaignToken, now)).toBe(true);
+      expect(await consumeCloudCampaignSession(createHash("sha256").update(campaignToken).digest("hex"), { nowMs: now })).toBe(true);
+      expect(await consumeCloudCampaignSession(createHash("sha256").update(campaignToken).digest("hex"), { nowMs: now })).toBe(false);
+
+      let wakeCalls = 0;
+      const zeroDbApp = createAnonymousAgentCreationRoutes(
+        poisonDb,
+        async () => ({
+          reply: "Drafted.",
+          profile: {
+            name: "Mira Vale",
+            gender: "female",
+            personaKey: "diplomat",
+            backstory: "Former envoy.",
+            personality: "Calm and observant.",
+            strategyStyle: "Builds slow coalitions.",
+            werewolfStrategyStyle: "Tracks voting patterns.",
+            performanceInstructions: "Measured cadence.",
+            visualDesign: "",
+            introQuips: ["Trust takes time.", "Watch closely.", "I remember."],
+          },
+        }),
+        {
+          verifyAnonymousHuman: async (t) => createHash("sha256").update(t).digest("hex"),
+          generateVisualDesign: async () => ({ visualDesign: "Obsidian coat with brass trim." }),
+          getDatabaseWakeStatus: () => ({ db: "cold" }),
+          ensureDatabaseReady: async () => {
+            wakeCalls++;
+            return "woken";
+          },
+        },
+      );
+      const warm = await zeroDbApp.request("http://localhost/api/agent-profiles/anonymous/warm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ turnstileToken: "cf-tok-1" }),
+      });
+      expect(warm.status).toBe(200);
+      expect(wakeCalls).toBe(0);
+      const cookies = (warm.headers.getSetCookie?.() ?? []).map((c) => c.split(";")[0]!).join("; ");
+      for (let i = 1; i <= 3; i++) {
+        const turnRes = await zeroDbApp.request("http://localhost/api/agent-profiles/anonymous", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Idempotency-Key": randomUUID(),
+            Cookie: cookies,
+          },
+          body: JSON.stringify({ message: `Turn ${i}`, creationTraitIds: [] }),
+        });
+        expect(turnRes.status).toBe(200);
+        expect(turnRes.headers.get("X-House-Db-State")).toBe("bypassed");
+      }
+      expect(wakeCalls).toBe(0);
+      // Turn 4 blocked zero-DB
+      const turn4 = await zeroDbApp.request("http://localhost/api/agent-profiles/anonymous", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": randomUUID(),
+          Cookie: cookies,
+        },
+        body: JSON.stringify({ message: "Turn 4", creationTraitIds: [] }),
+      });
+      expect(turn4.status).toBe(403);
+      expect(wakeCalls).toBe(0);
+      // Act II visual-design pre-pass wakes Aurora asynchronously and returns visualDesign zero-DB!
+      const prepass = await zeroDbApp.request("http://localhost/api/agent-profiles/anonymous/visual-design", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: cookies },
+        body: JSON.stringify({
+          name: "Mira Vale",
+          gender: "female",
+          personaKey: "diplomat",
+          personality: "Calm and observant.",
+          backstory: "Former envoy.",
+          creationTraitIds: [],
+        }),
+      });
+      expect(prepass.status).toBe(200);
+      expect(prepass.headers.get("X-House-Db-State")).toBe("bypassed");
+      expect(await prepass.json()).toEqual({ visualDesign: "Obsidian coat with brass trim.", db: "waking" });
+      expect(wakeCalls).toBe(1);
     } finally {
       if (previousSecret === undefined) delete process.env.JWT_SECRET;
       else process.env.JWT_SECRET = previousSecret;

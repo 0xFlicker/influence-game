@@ -39,12 +39,14 @@ export function AuthenticationWrapper({
   presentation = "modal",
   initialIntent = "sign_in",
   initialEmail = "",
+  optimisticSignupForm = false,
   onInlineComplete,
 }: {
   managedAuthMode: ManagedAuthMode | "disabled";
   presentation?: "modal" | "inline";
   initialIntent?: PasswordFlowIntent;
   initialEmail?: string;
+  optimisticSignupForm?: boolean;
   onInlineComplete?: () => void;
 }) {
   const isCreator = usePathname() === "/agents/create";
@@ -419,6 +421,7 @@ export function AuthenticationWrapper({
       <SignupAvailabilityGate
         heading={<h2 tabIndex={-1} className="sr-only">Create account</h2>}
         pending={presentation === "modal" ? <SignupFormSkeleton /> : undefined}
+        optimistic={optimisticSignupForm}
       >
         {flow}
       </SignupAvailabilityGate>

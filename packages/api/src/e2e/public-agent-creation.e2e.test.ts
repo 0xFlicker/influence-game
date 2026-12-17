@@ -114,6 +114,9 @@ beforeAll(async () => {
       {
         verifyAnonymousHuman: async (token) =>
           createHash("sha256").update(token).digest("hex"),
+        generateVisualDesign: async () => ({
+          visualDesign: "A cobalt coat and gold rings.",
+        }),
       },
     ),
   );
@@ -355,21 +358,17 @@ test("public hall → one tracked preview → image signup → free account mess
     ).toHaveLength(1);
     expect(await database.db.select().from(schema.users)).toHaveLength(0);
     await page.evaluate(
-      "Array.from(document.querySelectorAll('button')).find(button => button.textContent.trim() === 'Continue')?.click()",
+      "Array.from(document.querySelectorAll('button')).find(button => button.textContent.trim() === 'Looks good — choose their look →')?.click()",
     );
     await page.type(
       'textarea[aria-label="Message the character assistant"]',
       "A blue coat and gold rings",
     );
-    await page.click('button[aria-label="Send"]');
-    await page.waitForSelector(
-      '[role="dialog"][aria-label="Influence authentication"]',
+    await page.evaluate(
+      "Array.from(document.querySelectorAll('button')).find(button => button.textContent.trim() === 'Bring Mira Vale to life →')?.click()",
     );
-    expect(
-      await page.$eval('[role="dialog"]', (element) =>
-        element.closest("[inert]"),
-      ),
-    ).toBeNull();
+    await page.waitForSelector('[data-onboarding-signup-gate]');
+    await page.waitForSelector('[data-onboarding-signup-gate] input[type="email"]');
     await page.screenshot({
       path: temporaryPath("public-creator-signup-desktop.png"),
     });
@@ -378,25 +377,22 @@ test("public hall → one tracked preview → image signup → free account mess
       path: temporaryPath("public-creator-signup-mobile.png"),
     });
     await page.type(
-      '[role="dialog"] input[type="email"]',
+      '[data-onboarding-signup-gate] input[type="email"]',
       "ui-new+e2e@example.test",
     );
-    await page.type('[role="dialog"] input[type="password"]', "test-password");
-    await page.click('[role="dialog"] input[type="checkbox"]');
-    await page.click('[role="dialog"] button[type="submit"]');
+    await page.type('[data-onboarding-signup-gate] input[type="password"]', "test-password");
+    await page.click('[data-onboarding-signup-gate] input[type="checkbox"]');
+    await page.click('[data-onboarding-signup-gate] button[type="submit"]');
     await page.waitForFunction(
-      "document.querySelector('[role=\"dialog\"]')?.textContent?.includes('Verification code')",
+      "document.querySelector('[data-onboarding-signup-gate]')?.textContent?.includes('Verification code')",
     );
-    await page.type('[role="dialog"] input[inputmode="numeric"]', "424242");
+    await page.type('[data-onboarding-signup-gate] input[inputmode="numeric"]', "424242");
     await page.evaluate(
-      "Array.from(document.querySelectorAll('[role=\"dialog\"] button')).find(button => button.textContent === 'Verify code')?.click()",
+      "Array.from(document.querySelectorAll('[data-onboarding-signup-gate] button')).find(button => button.textContent === 'Verify code')?.click()",
     );
-    await page.waitForFunction(`Array.from(document.querySelectorAll('[role="dialog"] section button, dialog[open] button')).some(
-      button => button.textContent === 'Create account' && !button.hasAttribute('disabled'))`);
-    await page.evaluate(`Array.from(document.querySelectorAll('[role="dialog"] section button, dialog[open] button')).find(
-      button => button.textContent === 'Create account' && !button.hasAttribute('disabled'))?.click()`);
+    // 20-minute house_human_session cookie authorizes signup directly without a second Turnstile prompt!
     await page.waitForFunction(
-      '!document.querySelector(\'[role="dialog"][aria-label="Influence authentication"]\')',
+      "!document.querySelector('[data-onboarding-signup-gate]')",
     );
     expect(
       await page.$eval(
@@ -404,11 +400,6 @@ test("public hall → one tracked preview → image signup → free account mess
         (element) => element.textContent,
       ),
     ).toContain("Mira Vale");
-    expect(
-      await page.evaluate(
-        "document.querySelector('textarea[aria-label=\"Message the character assistant\"]').value",
-      ),
-    ).toBe("A blue coat and gold rings");
     await page.waitForSelector('[aria-labelledby="public-identity-title"]');
     await page.type(
       '[aria-labelledby="public-identity-title"] input[placeholder="Flick"]',
@@ -426,6 +417,10 @@ test("public hall → one tracked preview → image signup → free account mess
     );
     await page.waitForSelector(
       'textarea[aria-label="Message the character assistant"]:not([disabled])',
+    );
+    await page.type(
+      'textarea[aria-label="Message the character assistant"]',
+      "Keep shaping Mira",
     );
     await page.click('button[aria-label="Send"]');
     await page.waitForFunction(

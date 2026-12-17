@@ -158,7 +158,7 @@ test("idea handoff waits for draft recovery, carries structured autoStart + turn
   );
   expect(applied).toHaveLength(1);
 });
-test("an existing conversation offers both Start fresh and Use in composer without overwriting automatically", async () => {
+test("an existing conversation immediately starts fresh with the new landing-page idea (no top banner)", async () => {
   sessionStorage.setItem(campaignIdeaKey("new"), "A loyal underdog");
   const applied: ResolvedCampaignIdea[] = [];
   const fresh: ResolvedCampaignIdea[] = [];
@@ -174,58 +174,60 @@ test("an existing conversation offers both Start fresh and Use in composer witho
       }}
     />,
   );
-  expect(applied).toEqual([]);
-  expect(fresh).toEqual([]);
-  fireEvent.click(
-    await view.findByRole("button", { name: "Start fresh with this idea" }),
-  );
   await waitFor(() =>
     expect(fresh).toEqual([
       { id: "new", text: "A loyal underdog", autoStart: true },
     ]),
   );
   expect(applied).toEqual([]);
+  expect(view.queryByRole("button", { name: "Use this idea in the composer" })).toBeNull();
 });
-test("existing conversation can also transfer the idea into the composer without auto-starting", async () => {
+test("when an anonymous visitor has exhausted free turns, existing preview is kept and signup is requested", async () => {
   sessionStorage.setItem(campaignIdeaKey("new"), "A loyal underdog");
   const applied: ResolvedCampaignIdea[] = [];
-  const view = render(
+  const fresh: ResolvedCampaignIdea[] = [];
+  let accountRequests = 0;
+  render(
     <CampaignIdeaHandoff
       requestId="new"
       ready
       hasConversation
+      anonymousExhausted
       onApply={(idea) => applied.push(idea)}
+      onStartFresh={(idea) => {
+        fresh.push(idea);
+        return true;
+      }}
+      onRequireAccount={() => {
+        accountRequests += 1;
+      }}
     />,
   );
+  await waitFor(() => expect(accountRequests).toBe(1));
   expect(applied).toEqual([]);
-  fireEvent.click(
-    await view.findByRole("button", { name: "Use this idea in the composer" }),
-  );
-  expect(applied).toEqual([
-    { id: "new", text: "A loyal underdog", autoStart: false },
-  ]);
+  expect(fresh).toEqual([]);
   expect(sessionStorage.getItem(campaignIdeaKey("new"))).toBeNull();
 });
-test("blocked session storage reports an actionable failure", async () => {
+test("blocked session storage fails silently without crashing or applying", async () => {
   Object.defineProperty(globalThis, "sessionStorage", {
     configurable: true,
     get() {
       throw new Error("Denied");
     },
   });
-  const view = render(
+  let applied = 0;
+  render(
     <CampaignIdeaHandoff
       requestId="new"
       ready
       hasConversation={false}
       onApply={() => {
-        throw new Error("Must not apply");
+        applied += 1;
       }}
     />,
   );
-  expect((await view.findByRole("alert")).textContent).toContain(
-    "could not be read",
-  );
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(applied).toBe(0);
 });
 
 test("AI selector shows inline client setup and starter prompts remain copyable without clipboard access", async () => {
@@ -258,10 +260,11 @@ test("AI selector shows inline client setup and starter prompts remain copyable 
   expect(prompt.selectionEnd - prompt.selectionStart).toBe(prompt.value.length);
 });
 
-test("a later campaign idea can be offered when the creator route is reused", async () => {
+test("a later campaign idea starts fresh immediately when the creator route is reused", async () => {
   writeCampaignIdea("first", { text: "First idea", autoStart: false });
   writeCampaignIdea("second", { text: "Second idea", autoStart: true });
   const applied: ResolvedCampaignIdea[] = [];
+  const fresh: ResolvedCampaignIdea[] = [];
   const onApply = (idea: ResolvedCampaignIdea) => applied.push(idea);
   const view = render(
     <CampaignIdeaHandoff
@@ -269,6 +272,10 @@ test("a later campaign idea can be offered when the creator route is reused", as
       ready
       hasConversation={false}
       onApply={onApply}
+      onStartFresh={(idea) => {
+        fresh.push(idea);
+        return true;
+      }}
     />,
   );
   expect(applied.map((item) => item.text)).toEqual(["First idea"]);
@@ -278,14 +285,56 @@ test("a later campaign idea can be offered when the creator route is reused", as
       ready
       hasConversation
       onApply={onApply}
+      onStartFresh={(idea) => {
+        fresh.push(idea);
+        return true;
+      }}
     />,
   );
-  expect(await view.findByText("Second idea")).toBeTruthy();
-  expect(applied).toHaveLength(1);
-  fireEvent.click(
-    view.getByRole("button", { name: "Use this idea in the composer" }),
+  await waitFor(() =>
+    expect(fresh.map((item) => item.text)).toEqual(["Second idea"]),
   );
-  expect(applied.map((item) => item.text)).toEqual(["First idea", "Second idea"]);
+});
+
+test("CreationCta surfaces an existing sessionStorage draft card alongside 'Or start someone new'", async () => {
+  sessionStorage.setItem(
+    "influence:agent-editor:4:anonymous:create:daily_free:s1",
+    JSON.stringify({
+      version: 4,
+      savedAt: "2026-12-16T20:00:00.000Z",
+      creationRequestId: "11111111-1111-4111-8111-111111111111",
+      base: { name: "" },
+      current: {
+        name: "Mira Vale",
+        personality: "A warm diplomat who quietly keeps receipts on every promise.",
+      },
+    }),
+  );
+  const { CreationCta } = await import("../components/campaigns/creation-cta");
+  const { RuntimeConfigProvider } = await import("../lib/runtime-config");
+  const view = render(
+    <RuntimeConfigProvider
+      initialConfig={{
+        TURNSTILE_SITE_KEY: "",
+        PRIVY_APP_ID: "",
+        CLERK_PUBLISHABLE_KEY: "",
+        MANAGED_AUTH_MODE: "full",
+        API_URL: "",
+        WS_URL: "",
+        MCP_OAUTH_RESOURCE_URI: "",
+        ADMIN_ADDRESS: "",
+        EPHEMERAL: false,
+        EPHEMERAL_PR: "",
+      }}
+    >
+      <CreationCta composer />
+    </RuntimeConfigProvider>,
+  );
+  expect(await view.findByText("Draft in progress")).toBeTruthy();
+  const link = view.getByRole("link", { name: "Continue Mira Vale →" });
+  expect(link.getAttribute("href")).toContain("/agents/create?");
+  expect(link.getAttribute("href")).toContain("seasonId=s1");
+  expect(view.getByLabelText("Or start someone new")).toBeTruthy();
 });
 
 test("CreationCta submits on Enter, completes Turnstile warm check for anonymous visitors, and passes idea + proof in sessionStorage", async () => {

@@ -140,6 +140,41 @@
   color: var(--muted);
   line-height: 1.6;
 }
+.page .draftCard {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  margin-bottom: 18px;
+  padding: 14px 16px;
+  border-radius: 8px;
+  border: 1px solid rgba(185, 166, 237, 0.34);
+  background: rgba(24, 19, 38, 0.88);
+}
+.page .draftBody {
+  min-width: 0;
+  flex: 1 1 200px;
+}
+.page .draftEyebrow {
+  margin: 0 0 3px;
+  font-size: 11px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: #d8c8ff;
+}
+.page .draftTitle {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+}
+.page .draftPreview {
+  margin: 4px 0 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--muted);
+}
 .page .under {
   margin-top: 13px;
 }
