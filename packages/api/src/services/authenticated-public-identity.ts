@@ -2,6 +2,7 @@ import type { schema } from "../db/index.js";
 import { getPublicDisplayName, hasSafePublicDisplayName } from "../lib/display-name.js";
 import {
   classifyPublicIdentityOnboarding,
+  isDefaultGuestIdentity,
   type PublicIdentityOnboardingClassification,
 } from "../lib/public-player-identity.js";
 
@@ -34,6 +35,11 @@ export function projectAuthenticatedPublicIdentity(
   const publicIdentityOnboarding = classifyPublicIdentityOnboarding({
     hasSafeDisplayName: hasSafePublicDisplayName(user),
     handle: user.handle,
+    isDefaultGuest: isDefaultGuestIdentity({
+      publicId: user.publicId,
+      displayName: user.displayName,
+      handle: user.handle,
+    }),
     createdAt: user.createdAt,
     cutoff,
   });

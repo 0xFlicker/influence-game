@@ -162,13 +162,18 @@ export function HouseNextActionProvider({
     const onSessionReady = () => {
       refreshAccountSignals();
     };
+    const onAgentCreated = () => {
+      refreshAccountSignals();
+    };
     window.addEventListener(HOUSE_ENROLLED_EVENT, onEnrolled);
     window.addEventListener(HOUSE_PUSH_CHANGED_EVENT, onPushChanged);
     window.addEventListener("auth:session-ready", onSessionReady);
+    window.addEventListener("house:agent-created", onAgentCreated);
     return () => {
       window.removeEventListener(HOUSE_ENROLLED_EVENT, onEnrolled);
       window.removeEventListener(HOUSE_PUSH_CHANGED_EVENT, onPushChanged);
       window.removeEventListener("auth:session-ready", onSessionReady);
+      window.removeEventListener("house:agent-created", onAgentCreated);
     };
   }, [accountId, refreshAccountSignals, refreshBrowserPushState]);
 

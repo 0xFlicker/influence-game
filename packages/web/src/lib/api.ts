@@ -4208,6 +4208,7 @@ export interface AdminUser {
   publicProfileId: string | null;
   walletAddress: string | null;
   displayName: string | null;
+  publicIdentityOnboarding?: AuthenticatedPublicIdentity["publicIdentityOnboarding"] | null;
   roles: string[];
   permissions: string[];
   createdAt: string;
