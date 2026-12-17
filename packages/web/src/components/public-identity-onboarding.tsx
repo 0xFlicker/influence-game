@@ -185,7 +185,7 @@ export function PublicIdentityOnboarding({
                 }}
                 onBlur={() => void refreshDerivedSuggestion()}
                 className="influence-field mt-2 min-h-11 w-full rounded-lg px-4 py-2.5 text-sm"
-                placeholder="Flick"
+                placeholder="Player"
               />
             </label>
 
@@ -206,11 +206,11 @@ export function PublicIdentityOnboarding({
                     setForm((current) => changeIdentityHandle(current, event.target.value));
                   }}
                   className="min-w-0 flex-1 bg-transparent px-1 py-2.5 text-sm text-text-primary outline-none"
-                  placeholder="flick"
+                  placeholder="player"
                 />
               </div>
               <span className="influence-copy-muted mt-1 block text-xs">
-                Letters, numbers, and hyphens. Handles are unique.
+                Letters, numbers, and hyphens. Handles are unique — you can change your name or handle later.
               </span>
             </label>
 

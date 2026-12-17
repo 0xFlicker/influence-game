@@ -439,7 +439,7 @@ test("public hall → one tracked preview → image signup → free account mess
     await page.waitForSelector("[data-contestant-reveal-stage]");
     await page.waitForSelector('[aria-labelledby="public-identity-title"]');
     await page.type(
-      '[aria-labelledby="public-identity-title"] input[placeholder="Flick"]',
+      '[aria-labelledby="public-identity-title"] input[placeholder="Player"]',
       "Mira Player",
     );
     await page.type(

@@ -36,7 +36,7 @@ beforeEach(() => {
       : { used: false, count: 0, limit: 3, remaining: 3, humanSessionValid: false });
     if (path.endsWith("/signup-availability")) return Response.json({ available: true, rate: 25, nextAvailableAt: null });
     if (path.endsWith("/creation-assistant")) return Response.json({ command: "clarify", reply: "Your character is ready for another choice." });
-    if (path.includes("/visual-references")) return Response.json(init?.method === "POST" ? { requestId: "ref-1", status: "queued" } : { status: "queued" });
+    if (path.includes("/visual-reference")) return Response.json(init?.method === "POST" ? { requestId: "ref-1", status: "queued" } : { status: "queued" });
     if (path.includes("/drafts/")) return Response.json(init?.method === "PUT" ? { version: "11111111-1111-4111-8111-111111111111:1" } : null);
     throw new Error(`Unexpected request ${path}`);
   }, { preconnect: originalFetch.preconnect });

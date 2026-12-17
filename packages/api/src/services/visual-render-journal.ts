@@ -73,19 +73,37 @@ export async function reserveVisualRender(db: DrizzleDB, gameId: string, operati
  */
 function adoptedUnpinnedImageRequest(operation: Operation, requested: VisualImageRequest): VisualImageRequest | null {
   const saved = operation.request;
-  if (!saved || saved.imageModel !== undefined) return null;
+  if (!saved) return null;
   const savedModel = savedVisualImageModel(saved);
   if (!savedModel) return null;
   if (requested.imageModel !== undefined && requested.imageModel !== savedModel) return null;
-  if (requested.imageModel === undefined && savedModel !== "openai:gpt-image-2.6") return null;
-  const { imageModel: _omit, ...withoutImageModel } = requested;
-  const unpinnedSaved = {
-    ...withoutImageModel,
-    ...visualImageSettings({ ...requested, imageModel: savedModel }),
+  const savedPinnedModel = saved.imageModel !== undefined;
+  const savedPinnedSpeed = saved.imageSize !== undefined || saved.thinkingLevel !== undefined;
+  if (savedPinnedModel && savedPinnedSpeed) return null;
+  if (!savedPinnedModel && requested.imageModel === undefined && savedModel !== "openai:gpt-image-2.6" && !requested.imageSize && !requested.thinkingLevel) {
+    return null;
+  }
+  const {
+    imageModel: _omitModel,
+    imageSize: _omitSize,
+    thinkingLevel: _omitThinking,
+    ...withoutOptionalOverrides
+  } = requested;
+  const adopted: VisualImageRequest = {
+    ...withoutOptionalOverrides,
+    ...(savedPinnedModel ? { imageModel: savedModel } : {}),
+    ...(saved.imageSize === "1K" || saved.imageSize === "2K" ? { imageSize: saved.imageSize } : {}),
+    ...(saved.thinkingLevel === "minimal" || saved.thinkingLevel === "medium" || saved.thinkingLevel === "high"
+      ? { thinkingLevel: saved.thinkingLevel }
+      : {}),
+  };
+  const candidateSaved = {
+    ...adopted,
+    ...visualImageSettings({ ...adopted, imageModel: savedModel }),
     references: requested.references.map(hash),
   };
-  if (hash(stableJson(unpinnedSaved)) !== operation.inputHash) return null;
-  return { ...requested, imageModel: savedModel };
+  if (hash(stableJson(candidateSaved)) !== operation.inputHash) return null;
+  return { ...adopted, imageModel: savedModel };
 }
 
 /** Pre-migration journals froze these four fields. Read their exact retained

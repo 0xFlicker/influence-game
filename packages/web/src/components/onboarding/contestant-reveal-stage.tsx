@@ -99,6 +99,7 @@ export function ContestantRevealStage({
   );
   const [secondaryBusy, setSecondaryBusy] = useState(false);
   const [longBackstageHold, setLongBackstageHold] = useState(false);
+  const [backstageBeat, setBackstageBeat] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   const stage1Ref = useRef<HTMLVideoElement | null>(null);
@@ -277,10 +278,25 @@ export function ContestantRevealStage({
     [],
   );
 
+  // Cycle calm theatrical cue beats while holding behind closed curtains (last-resort p90 fallback).
+  useEffect(() => {
+    if (phase !== "backstage_hold" || paused || candidateImageUrl || errorMessage) {
+      setBackstageBeat(0);
+      return;
+    }
+    const interval = window.setInterval(() => {
+      setBackstageBeat((beat) => (beat < 2 ? beat + 1 : 2));
+    }, 3_500);
+    return () => window.clearInterval(interval);
+  }, [phase, paused, candidateImageUrl, errorMessage]);
+
   // Stage 1: start hall approach video + approach score (waits quietly if paused behind identity modal).
   useEffect(() => {
     if (reducedMotion || paused || phase !== "approach") return;
     const video = stage1Ref.current;
+    if (video) {
+      video.playbackRate = candidateImageUrlRef.current ? 1 : 0.85;
+    }
     void safePlayVideo(video, () => {
       setPhase(candidateImageUrlRef.current ? "curtain_open" : "backstage_hold");
     });
@@ -296,6 +312,15 @@ export function ContestantRevealStage({
       });
     }
   }, [phase, reducedMotion, paused, safePlayVideo]);
+
+  // Adaptive Stage 1 pacing: hold a calm 0.85x glide only while waiting on the portrait;
+  // restore normal 1.0x speed the instant the full-body render is ready.
+  useEffect(() => {
+    if (reducedMotion || paused || phase !== "approach") return;
+    const video = stage1Ref.current;
+    if (!video) return;
+    video.playbackRate = candidateImageUrl ? 1 : 0.85;
+  }, [phase, candidateImageUrl, reducedMotion, paused]);
 
   // When backstage_hold is active and candidateImageUrl arrives, immediately cue Stage 2!
   useEffect(() => {
@@ -454,7 +479,11 @@ export function ContestantRevealStage({
       ? `Entering The House with ${displayName}…`
       : referenceStage === "background"
         ? `Finishing ${displayName}'s stage silhouette…`
-        : `${displayName} is taking their place behind the curtain…`;
+        : backstageBeat === 1
+          ? "House lights dimming…"
+          : backstageBeat >= 2
+            ? "Cueing the stage spotlight…"
+            : `${displayName} is taking their place behind the curtain…`;
 
   const postRevealError = submitErrorMessage ?? errorMessage ?? null;
   const activeModelLabel =
@@ -584,9 +613,13 @@ export function ContestantRevealStage({
           </>
         )}
 
-        {/* Subtle breathing footlight shimmer during backstage hold */}
+        {/* Alive closed-curtain anticipation lighting during last-resort backstage hold */}
         {phase === "backstage_hold" && !errorMessage && (
-          <div className={styles.footlightShimmer} aria-hidden="true" />
+          <>
+            <div className={styles.curtainSpotlightSweep} aria-hidden="true" />
+            <div className={styles.backstageMotes} aria-hidden="true" />
+            <div className={styles.footlightShimmer} aria-hidden="true" />
+          </>
         )}
         </div>
 

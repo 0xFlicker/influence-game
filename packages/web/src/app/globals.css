@@ -696,6 +696,20 @@ a {
   box-shadow: 0 0 0 3px rgb(211 179 118 / 0.2);
 }
 
+.agent-creation-composer:disabled {
+  background: rgb(16 13 20 / 0.62);
+  border-style: dashed;
+  border-color: rgb(211 179 118 / 0.24);
+  box-shadow: none;
+  opacity: 0.62;
+  cursor: not-allowed;
+}
+
+.agent-creation-composer:disabled::placeholder {
+  color: rgb(235 214 178 / 0.72);
+  font-style: italic;
+}
+
 @media (max-height: 760px) {
   .agent-creation-stage {
     min-height: 24rem;
