@@ -149,6 +149,68 @@ describe("decodeAgentCreationTurn strict structured validation", () => {
         },
       ),
     ).toThrow("requires a non-empty visualDesign");
+
+    expect(() =>
+      decodeAgentCreationTurn(
+        JSON.stringify({
+          action: "update_character",
+          reply: "Tweaked Mira.",
+          updatedFields: [],
+          profile: { ...baseProfile, name: { source: "fixed", value: "Mira Vale" }, visualDesign: "Blue coat." },
+        }),
+        {
+          allowedActions: ["update_character", "bring_to_life", "clarify"],
+          naming: { shortlist: ["Mira Vale"], userText: [], currentName: "Mira Vale" },
+          draft: baseProfile,
+          hasCharacter: true,
+        },
+      ),
+    ).toThrow("requires at least one updatedField");
+  });
+
+  test("focused strategy edit preserves empty fields outside the selected strategy", () => {
+    const partialDraft = {
+      name: "Mira Vale",
+      gender: "female",
+      personaKey: "diplomat",
+      personality: "Warm and observant.",
+      backstory: "",
+      strategyStyle: "Build trust early.",
+      werewolfStrategyStyle: "",
+      performanceInstructions: "",
+      visualDesign: "",
+    };
+    const decoded = decodeAgentCreationTurn(
+      JSON.stringify({
+        action: "update_character",
+        reply: "Added a sharp Werewolf strategy without touching other fields.",
+        updatedFields: ["werewolfStrategyStyle"],
+        profile: {
+          ...baseProfile,
+          name: { source: "fixed", value: "Mira Vale" },
+          backstory: "UNREQUESTED BACKSTORY",
+          performanceInstructions: "UNREQUESTED PERFORMANCE",
+          visualDesign: "UNREQUESTED VISUAL",
+          werewolfStrategyStyle: "Test claims calmly as village and echo steady voices as wolf.",
+        },
+      }),
+      {
+        allowedActions: ["update_character", "bring_to_life", "clarify"],
+        naming: { shortlist: ["Mira Vale"], userText: [], currentName: "Mira Vale" },
+        editFields: ["werewolfStrategyStyle"],
+        draft: partialDraft,
+        hasCharacter: true,
+        sections: ["werewolfStrategyStyle"],
+      },
+    );
+
+    expect(decoded.profile?.werewolfStrategyStyle).toBe(
+      "Test claims calmly as village and echo steady voices as wolf.",
+    );
+    expect(decoded.profile?.backstory).toBe("");
+    expect(decoded.profile?.performanceInstructions).toBe("");
+    expect(decoded.profile?.visualDesign).toBe("");
+    expect(decoded.profile?.strategyStyle).toBe("Build trust early.");
   });
 
   test("bring_to_life preserves populated soul fields verbatim even if model mutates them", () => {
@@ -371,6 +433,146 @@ describe("runAgentCreationTurn Responses API, prompt caching, tools, and continu
       expect(turn2Input.some((item) => item.type === "reasoning" && item.encrypted_content === "enc_reasoning_round_2")).toBe(true);
       expect(turn2Input.some((item) => item.type === "message")).toBe(true);
       expect(capturedRequests[2]?.instructions).toBe(AGENT_CREATOR_SYSTEM_INSTRUCTIONS);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  test("trims continuity at complete turn boundaries without orphaned tool outputs and evicts cache on provider error", async () => {
+    const { spyOn } = await import("bun:test");
+    const seenInputs: Array<Array<Record<string, unknown>>> = [];
+    let callCount = 0;
+    let shouldFailNext = false;
+
+    const spy = spyOn(budgetLlm, "resolveAgentCreationLlm").mockImplementation(() => ({
+      client: {
+        responses: {
+          create: async (body: Record<string, unknown>) => {
+            callCount += 1;
+            const items = body.input as Array<Record<string, unknown>>;
+            seenInputs.push(items);
+            if (shouldFailNext) {
+              shouldFailNext = false;
+              throw new Error("Simulated upstream 400");
+            }
+            if (callCount === 1) {
+              return makeResponse([
+                makeReasoningItem("enc_t1_r1"),
+                {
+                  type: "function_call",
+                  id: "fc_t1",
+                  call_id: "call_t1",
+                  name: "get_name_shortlist",
+                  arguments: JSON.stringify({ countries: [] }),
+                } as unknown as OpenAIResponse["output"][number],
+              ]);
+            }
+            if (callCount === 2) {
+              const toolOut = items.find((item) => item.type === "function_call_output");
+              const drawn = (JSON.parse(String(toolOut?.output)) as { shortlist: string[] }).shortlist[0]!;
+              return makeResponse([
+                makeReasoningItem("enc_t1_r2"),
+                makeMessageItem({
+                  action: "update_character",
+                  reply: `Created ${drawn}.`,
+                  updatedFields: ["name", "personality", "backstory", "strategyStyle", "werewolfStrategyStyle", "personaKey", "gender", "performanceInstructions"],
+                  profile: { ...baseProfile, name: { source: "shortlist", value: drawn } },
+                }),
+              ]);
+            }
+            return makeResponse([
+              makeReasoningItem(`enc_turn_${callCount}`),
+              makeMessageItem({
+                action: "clarify",
+                reply: `Clarified turn ${callCount}.`,
+                updatedFields: [],
+                profile: null,
+              }),
+            ]);
+          },
+        },
+      } as unknown as NonNullable<ReturnType<typeof budgetLlm.resolveAgentCreationLlm>>["client"],
+      modelId: "gpt-6-luna",
+      providerProfileId: "openai",
+      openAIServiceTier: "auto",
+      apiKeySource: "OPENAI_API_KEY",
+      providerLabel: "OpenAI",
+      flexProcessingEnabled: false,
+    }));
+
+    try {
+      const { attempt: a1 } = textProviderAttempts(2, async () => {});
+      const first = await runAgentCreationTurn(
+        { message: "Build a diplomat", creationTraitIds: [], ownerKey: "user:bob" },
+        new AbortController().signal,
+        a1,
+        new Set(),
+      );
+      let token = first.continuationToken;
+      for (let i = 0; i < 9; i++) {
+        const { attempt } = textProviderAttempts(2, async () => {});
+        const next = await runAgentCreationTurn(
+          {
+            message: `Question ${i + 1}`,
+            creationTraitIds: [],
+            draft: first.profile!,
+            continuationToken: token,
+            ownerKey: "user:bob",
+          },
+          new AbortController().signal,
+          attempt,
+          new Set(),
+        );
+        token = next.continuationToken;
+      }
+
+      for (const reqItems of seenInputs) {
+        const callIds = new Set(
+          reqItems.filter((item) => item.type === "function_call").map((item) => item.call_id),
+        );
+        for (const item of reqItems) {
+          if (item.type === "function_call_output") {
+            expect(callIds.has(item.call_id)).toBe(true);
+          }
+        }
+      }
+      const latestInput = seenInputs.at(-1)!;
+      expect(latestInput.some((item) => item.type === "function_call_output")).toBe(false);
+
+      shouldFailNext = true;
+      const { attempt: failAttempt } = textProviderAttempts(2, async () => {});
+      await expect(
+        runAgentCreationTurn(
+          {
+            message: "Trigger failure",
+            creationTraitIds: [],
+            draft: first.profile!,
+            continuationToken: token,
+            ownerKey: "user:bob",
+          },
+          new AbortController().signal,
+          failAttempt,
+          new Set(),
+        ),
+      ).rejects.toThrow("Simulated upstream 400");
+
+      const { attempt: retryAttempt } = textProviderAttempts(2, async () => {});
+      await runAgentCreationTurn(
+        {
+          message: "Retry after failure",
+          creationTraitIds: [],
+          draft: first.profile!,
+          history: ["user: Earlier question"],
+          continuationToken: token,
+          ownerKey: "user:bob",
+        },
+        new AbortController().signal,
+        retryAttempt,
+        new Set(),
+      );
+      const retryInput = seenInputs.at(-1)!;
+      expect(retryInput).toHaveLength(1);
+      expect(JSON.stringify(retryInput[0])).toContain("Earlier question");
     } finally {
       spy.mockRestore();
     }

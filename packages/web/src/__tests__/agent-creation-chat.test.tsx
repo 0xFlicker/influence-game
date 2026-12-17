@@ -523,6 +523,49 @@ test("identity sparkle queues the existing field without applying or sending the
   expect(fetchCalls).toBe(0);
 });
 
+test("exhausted anonymous users preserve typed non-visual requests for signup while empty ↑ still launches Bring to life", async () => {
+  let requireAccountCalls = 0;
+  const view = render(
+    <AgentCreationChat
+      anonymous
+      anonymousUsed
+      anonymousRemaining={0}
+      profile={profile}
+      onRequireAccount={() => {
+        requireAccountCalls += 1;
+      }}
+      onPrepareVisualReveal={async (input) => {
+        revealCalls.push({
+          creationTraitIds: [...input.creationTraitIds],
+          visualNote: input.visualNote,
+          precomputedVisualDesign: input.precomputedVisualDesign,
+        });
+      }}
+      onAppearance={async () => true}
+      busy={false}
+      blocked={false}
+      headRequired={false}
+      hasImage={false}
+      onHeadshot={() => {}}
+    />,
+  );
+  const textarea = view.getByLabelText("Message the character assistant") as HTMLTextAreaElement;
+  // Typed edit request -> opens account prompt and preserves text (does NOT treat as visual consent!)
+  fireEvent.input(textarea, { target: { value: "Rename her Alice" } });
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  expect(requireAccountCalls).toBe(1);
+  expect(revealCalls).toHaveLength(0);
+  expect(textarea.value).toBe("Rename her Alice");
+
+  // Clearing text and clicking empty ↑ still launches direct Bring to life!
+  fireEvent.input(textarea, { target: { value: "" } });
+  await act(async () =>
+    fireEvent.click(view.getByRole("button", { name: "Bring Mira Vale to life" })),
+  );
+  await waitFor(() => expect(revealCalls).toHaveLength(1));
+  expect(revealCalls[0]?.visualNote).toBe("");
+});
+
 test("session replay masks creation conversation and private prompt/strategy previews", async () => {
   const view = render(
     <AgentCreationChat

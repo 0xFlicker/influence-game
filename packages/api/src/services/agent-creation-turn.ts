@@ -60,6 +60,15 @@ const NON_VISUAL_SOUL_FIELDS: readonly CharacterField[] = [
   "werewolfStrategyStyle",
 ];
 
+const TEXT_CHARACTER_FIELDS: readonly CharacterField[] = [
+  "backstory",
+  "personality",
+  "strategyStyle",
+  "werewolfStrategyStyle",
+  "performanceInstructions",
+  "visualDesign",
+];
+
 const AGENT_CREATOR_PROMPT_CACHE_KEY = "house:agent-creator:v1";
 const CONTINUITY_TTL_MS = 30 * 60_000;
 const MAX_CONTINUITY_ENTRIES = 512;
@@ -191,7 +200,8 @@ export interface AgentCreationTurnResult {
 
 interface ContinuityEntry {
   ownerKey: string;
-  items: ResponseInputItem[];
+  /** Stored as complete per-turn item chunks so trimming never splits a tool call from its output. */
+  turns: ResponseInputItem[][];
   updatedAtMs: number;
 }
 
@@ -210,11 +220,11 @@ function pruneContinuityStore(nowMs: number): void {
   }
 }
 
-function readContinuityItems(
+function readContinuityTurns(
   ownerKey: string | undefined,
   token: string | undefined,
   nowMs = Date.now(),
-): ResponseInputItem[] | null {
+): ResponseInputItem[][] | null {
   if (!ownerKey || !token) return null;
   const entry = continuityStore.get(token);
   if (!entry) return null;
@@ -225,12 +235,23 @@ function readContinuityItems(
   // Refresh LRU order.
   continuityStore.delete(token);
   continuityStore.set(token, { ...entry, updatedAtMs: nowMs });
-  return entry.items;
+  return entry.turns;
 }
 
-function writeContinuityItems(
+function evictContinuityToken(
   ownerKey: string | undefined,
-  items: ResponseInputItem[],
+  token: string | undefined,
+): void {
+  if (!ownerKey || !token) return;
+  const entry = continuityStore.get(token);
+  if (entry && entry.ownerKey === ownerKey) {
+    continuityStore.delete(token);
+  }
+}
+
+function writeContinuityTurns(
+  ownerKey: string | undefined,
+  turns: ResponseInputItem[][],
   existingToken?: string,
   nowMs = Date.now(),
 ): string | undefined {
@@ -239,10 +260,13 @@ function writeContinuityItems(
   const token = existingToken && continuityStore.get(existingToken)?.ownerKey === ownerKey
     ? existingToken
     : randomUUID();
-  const bounded = items.length > MAX_CONTINUITY_ITEMS
-    ? items.slice(items.length - MAX_CONTINUITY_ITEMS)
-    : items;
-  continuityStore.set(token, { ownerKey, items: bounded, updatedAtMs: nowMs });
+  const boundedTurns = [...turns];
+  let totalItems = boundedTurns.reduce((sum, turn) => sum + turn.length, 0);
+  while (totalItems > MAX_CONTINUITY_ITEMS && boundedTurns.length > 1) {
+    const dropped = boundedTurns.shift()!;
+    totalItems -= dropped.length;
+  }
+  continuityStore.set(token, { ownerKey, turns: boundedTurns, updatedAtMs: nowMs });
   return token;
 }
 
@@ -358,19 +382,22 @@ export function decodeAgentCreationTurn(
   }
 
   // action === "update_character"
+  if (updatedFields.length === 0) {
+    throw new Error("Action update_character requires at least one updatedField");
+  }
   if (options.hasCharacter && options.draft) {
     const allowedEditable = options.sections?.length
       ? characterEditFields(options.draft, [...options.sections])
-      : updatedFields.length > 0
-        ? updatedFields
-        : [...CHARACTER_FIELDS];
+      : updatedFields;
     for (const field of CHARACTER_FIELDS) {
       if (!allowedEditable.includes(field)) {
         const original = options.draft[field];
-        if (typeof original === "string" && original.trim()) {
+        if (TEXT_CHARACTER_FIELDS.includes(field)) {
+          Object.assign(decodedProfile, {
+            [field]: typeof original === "string" ? original : "",
+          });
+        } else if (typeof original === "string" && original.trim()) {
           Object.assign(decodedProfile, { [field]: original });
-        } else if (field === "strategyStyle" || field === "werewolfStrategyStyle") {
-          Object.assign(decodedProfile, { [field]: "" });
         }
       }
     }
@@ -378,7 +405,7 @@ export function decodeAgentCreationTurn(
       action,
       reply,
       profile: decodedProfile,
-      updatedFields: updatedFields.length ? updatedFields : allowedEditable,
+      updatedFields: updatedFields.filter((field) => allowedEditable.includes(field)),
     };
   }
 
@@ -386,7 +413,7 @@ export function decodeAgentCreationTurn(
     action,
     reply,
     profile: decodedProfile,
-    updatedFields: updatedFields.length ? updatedFields : [...SOUL_EDIT_FIELDS],
+    updatedFields,
   };
 }
 
@@ -524,7 +551,8 @@ export async function runAgentCreationTurn(
       : SOUL_EDIT_FIELDS
     : SOUL_EDIT_FIELDS;
 
-  const priorItems = readContinuityItems(input.ownerKey, input.continuationToken);
+  const priorTurns = readContinuityTurns(input.ownerKey, input.continuationToken);
+  const priorItems = priorTurns ? priorTurns.flat() : null;
   const turnPayload = {
     message: input.message,
     hasCharacter,
@@ -564,9 +592,7 @@ export async function runAgentCreationTurn(
   let currentInput: ResponseInputItem[] = priorItems
     ? [...priorItems, userTurnItem]
     : [userTurnItem];
-  let cacheableInput: ResponseInputItem[] = priorItems
-    ? [...priorItems, cacheableUserItem]
-    : [cacheableUserItem];
+  let currentTurnItems: ResponseInputItem[] = [cacheableUserItem];
 
   const makeRequest = (
     inputItems: ResponseInputItem[],
@@ -606,58 +632,67 @@ export async function runAgentCreationTurn(
     ...(currentName ? { currentName } : {}),
   });
 
-  let response = await attempt(() =>
-    config.client.responses.create(makeRequest(currentInput, buildNaming(), true), {
-      signal,
-      maxRetries: 0,
-    }),
-  );
-
-  let toolRound = 0;
-  while (toolRound < MAX_TOOL_ROUNDS) {
-    const calls = extractFunctionCalls(response);
-    if (calls.length === 0) break;
-    toolRound += 1;
-
-    const toolOutputs: ResponseInputItem[] = [];
-    for (const call of calls) {
-      if (call.name !== "get_name_shortlist") {
-        toolOutputs.push({
-          type: "function_call_output",
-          call_id: call.callId,
-          output: JSON.stringify({ error: `Unknown tool: ${call.name}` }),
-        });
-        continue;
-      }
-      let countries: string[] = [];
-      try {
-        countries = decodeShortlistToolArgs(call.arguments);
-      } catch {
-        countries = [];
-      }
-      const drawn = drawAgentNameShortlist(occupiedNames, countries);
-      for (const candidate of drawn) allowedShortlist.add(candidate);
-      toolOutputs.push({
-        type: "function_call_output",
-        call_id: call.callId,
-        output: JSON.stringify({
-          countries,
-          shortlist: drawn,
-          instruction: "Choose one exact name from shortlist with name.source \"shortlist\".",
-        }),
-      });
-    }
-
-    const carried = responseOutputAsInputItems(response, true);
-    currentInput = [...currentInput, ...carried, ...toolOutputs];
-    cacheableInput = [...cacheableInput, ...carried, ...toolOutputs];
-
+  let response: OpenAIResponse;
+  try {
     response = await attempt(() =>
-      config.client.responses.create(makeRequest(currentInput, buildNaming(), false), {
+      config.client.responses.create(makeRequest(currentInput, buildNaming(), true), {
         signal,
         maxRetries: 0,
       }),
     );
+
+    let toolRound = 0;
+    while (toolRound < MAX_TOOL_ROUNDS) {
+      const calls = extractFunctionCalls(response);
+      if (calls.length === 0) break;
+      toolRound += 1;
+
+      const toolOutputs: ResponseInputItem[] = [];
+      for (const call of calls) {
+        if (call.name !== "get_name_shortlist") {
+          toolOutputs.push({
+            type: "function_call_output",
+            call_id: call.callId,
+            output: JSON.stringify({ error: `Unknown tool: ${call.name}` }),
+          });
+          continue;
+        }
+        let countries: string[] = [];
+        try {
+          countries = decodeShortlistToolArgs(call.arguments);
+        } catch {
+          countries = [];
+        }
+        const drawn = drawAgentNameShortlist(occupiedNames, countries);
+        for (const candidate of drawn) allowedShortlist.add(candidate);
+        toolOutputs.push({
+          type: "function_call_output",
+          call_id: call.callId,
+          output: JSON.stringify({
+            countries,
+            shortlist: drawn,
+            instruction: "Choose one exact name from shortlist with name.source \"shortlist\".",
+          }),
+        });
+      }
+
+      const carried = responseOutputAsInputItems(response, true);
+      currentInput = [...currentInput, ...carried, ...toolOutputs];
+      currentTurnItems = [...currentTurnItems, ...carried, ...toolOutputs];
+
+      response = await attempt(() =>
+        config.client.responses.create(makeRequest(currentInput, buildNaming(), false), {
+          signal,
+          maxRetries: 0,
+        }),
+      );
+    }
+  } catch (error) {
+    // Discard cached continuity on provider failure so retries cleanly recover via stateless history.
+    if (priorTurns) {
+      evictContinuityToken(input.ownerKey, input.continuationToken);
+    }
+    throw error;
   }
 
   const finalNaming = buildNaming();
@@ -673,13 +708,13 @@ export async function runAgentCreationTurn(
     });
   });
 
-  const nextContinuityItems = [
-    ...cacheableInput,
+  const completedTurnItems = [
+    ...currentTurnItems,
     ...responseOutputAsInputItems(response, false),
   ];
-  const continuationToken = writeContinuityItems(
+  const continuationToken = writeContinuityTurns(
     input.ownerKey,
-    nextContinuityItems,
+    [...(priorTurns ?? []), completedTurnItems],
     input.continuationToken,
   );
 

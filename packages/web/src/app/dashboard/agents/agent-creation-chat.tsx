@@ -449,20 +449,16 @@ export function AgentCreationChat({
 
     const trimmedText = text.trim();
 
-    // Fast path 1: Character exists, input is empty (with or without visual pills) -> go straight to Bring to Life!
+    // Fast path: Character exists, input is empty (with or without visual pills) -> go straight to Bring to Life!
     if (canDirectBringToLife && !trimmedText) {
       await launchDirectVisualReveal("");
       return;
     }
 
-    // Fast path 2: Anonymous free text turns exhausted, character exists, user typed a look note -> Bring to Life!
-    if (anonymous && anonymousUsed && canDirectBringToLife) {
-      await launchDirectVisualReveal(trimmedText);
-      return;
-    }
-
     if (!trimmedText && !hasIngredients) return;
 
+    // When anonymous turns are exhausted, preserve any typed non-empty request for authenticated continuation
+    // rather than assuming it is visual consent (empty ↑ still launches Bring to Life above).
     if (anonymous && anonymousUsed) {
       onRequireAccount?.();
       return;
@@ -730,7 +726,7 @@ export function AgentCreationChat({
     if (anonymous) {
       if (anonymousUsed) {
         return hasCharacter
-          ? `Free refinements used · Press ↑ to create an account and bring ${characterName} to life`
+          ? `Free refinements used · Press ↑ blank to bring ${characterName} to life, or sign up to keep editing`
           : "Free messages used · Create a free account to continue";
       }
       if (hasCharacter) {
