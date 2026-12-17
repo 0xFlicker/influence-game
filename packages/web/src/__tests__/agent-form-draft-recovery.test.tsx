@@ -175,9 +175,7 @@ describe("agent workspace drafts",()=>{
   globalThis.fetch=Object.assign(async(input:RequestInfo|URL)=>{
     const path=String(input);paths.push(path);
     if(path.includes("/generations")) return Response.json([]);
-    if(path.endsWith("/creation-assistant")) return Response.json({command:"revise_character",reply:""});
-    if(path.endsWith("/edit-assistant")) return Response.json({tool:"update_character",fields:["gender","backstory","visualDesign"],generateImages:false});
-    if(path.endsWith("/generate")) return generated.promise;
+    if(path.endsWith("/creation-turn")) return generated.promise;
     throw Error(`Unexpected request ${path}`);
   },{preconnect:originalFetch.preconnect}) as typeof fetch;
   const view=await ready(undefined,{backstory:"She was a chef.",visualDesign:"She wears a bronze coat.",performanceInstructions:"Original performance"});
@@ -185,10 +183,23 @@ describe("agent workspace drafts",()=>{
   fireEvent.input(view.getByLabelText("Message the character assistant"),{target:{value:"Make him male and keep the text consistent."}});
   fireEvent.click(view.getByRole("button",{name:"Send"}));
   await waitFor(()=>expect(view.getByRole("button",{name:"Revise Backstory"}).getAttribute("data-updating")).toBe("true"));
-  expect(view.getByRole("button",{name:"Revise Name"}).hasAttribute("data-updating")).toBe(false);
   expect(view.container.querySelector('[data-image-updating="true"]')).toBeNull();
   expect(view.container.querySelector('img[src="/avatars/arden.png"]')).toBeTruthy();
-  await act(async()=>generated.resolve(Response.json({name:"Unrequested rename",gender:"male",personaKey:"strategic",personality:"Unrequested personality",backstory:"He was a chef.",strategyStyle:"Unrequested Influence notes",werewolfStrategyStyle:"Compare claims before voting.",visualDesign:"He wears a bronze coat.",performanceInstructions:"Unrequested performance"})));
+  await act(async()=>generated.resolve(Response.json({
+    action:"update_character",
+    reply:"Updated pronouns and gender to male while keeping the rest intact.",
+    updatedFields:["gender","backstory","werewolfStrategyStyle","visualDesign"],
+    profile:{
+      ...agent(),
+      gender:"male",
+      strategyStyle:proposal,
+      backstory:"He was a chef.",
+      werewolfStrategyStyle:"Compare claims before voting.",
+      visualDesign:"He wears a bronze coat.",
+      performanceInstructions:"Original performance",
+      introQuips:["One","Two","Three"],
+    },
+  })));
   await waitFor(()=>expect((view.getByRole("radio",{name:"Male"}) as HTMLInputElement).checked).toBe(true));
   await waitFor(()=>expect(view.queryByRole("button",{name:"Assistant working"})).toBeNull());
   expect(view.container.querySelector('[data-updating="true"]')).toBeNull();
@@ -206,8 +217,7 @@ describe("agent workspace drafts",()=>{
   globalThis.fetch=Object.assign(async(input:RequestInfo|URL)=>{
    const path=String(input);
    if(path.includes("/generations")) return Response.json([]);
-   if(path.endsWith("/creation-assistant")) return Response.json({command:"revise_character",reply:""});
-   if(path.endsWith("/generate")) return generated.promise;
+   if(path.endsWith("/creation-turn")) return generated.promise;
    throw Error(`Unexpected request ${path}`);
   },{preconnect:originalFetch.preconnect}) as typeof fetch;
   const view=await ready();
@@ -328,8 +338,15 @@ test("Revise sends an appearance edit and completes missing Werewolf notes", asy
   globalThis.fetch=Object.assign(async(input:RequestInfo|URL,init?:RequestInit)=>{
     const path=String(input);
     if(path.endsWith("/generations")) return Response.json([]);
-    if(path.endsWith("/creation-assistant")) return Response.json({command:"revise_appearance",reply:""});
-    if(path.endsWith("/generate")){requests.push(JSON.parse(String(init?.body)));return Response.json(generated);}
+    if(path.endsWith("/creation-turn")){
+      requests.push(JSON.parse(String(init?.body)));
+      return Response.json({
+        action:"revise_image",
+        reply:"Updating their coat to green.",
+        updatedFields:["visualDesign","performanceInstructions","werewolfStrategyStyle"],
+        profile:generated,
+      });
+    }
     if(path.includes("/visual-references/")) return Response.json({status:"ready",stage:"review",error:null,result:{requestId:path.split("/").at(-1),operation:"edit",fullBodyReferenceUrl:"/candidate.webp",width:1024,height:1536,avatarUrl:null,portraitCrop:null,cropWarning:null}});
     if(path.endsWith("/visual-reference"))return Response.json({id:"22222222-2222-4222-8222-222222222222",status:"queued",stage:"waiting",error:null,result:null});
     return Response.json({status:"queued",stage:"waiting",error:null,result:null});
@@ -339,7 +356,7 @@ test("Revise sends an appearance edit and completes missing Werewolf notes", asy
   fireEvent.input(await view.findByRole("textbox",{name:"Message the character assistant"}),{target:{value:"Make their coat green."}});
   fireEvent.click(view.getByRole("button",{name:"Send"}));
   await waitFor(()=>expect(requests).toHaveLength(1));
-  expect(requests[0]).toMatchObject({selectedFields:["visualDesign"],existingProfile:{werewolfStrategyStyle:"",performanceInstructions:""}});
+  expect(requests[0]).toMatchObject({sections:["visualDesign"],draft:{werewolfStrategyStyle:"",performanceInstructions:""}});
   await waitFor(()=>expect((view.container.querySelector("#agent-visual-design") as HTMLTextAreaElement)?.value).toBe("A green coat."));
   expect((view.container.querySelector("#agent-werewolfStrategyStyle") as HTMLTextAreaElement)?.value).toBe("Compare claims before voting.");
   expect((view.container.querySelector("#agent-performance") as HTMLTextAreaElement)?.value).toBe("Measured gestures.");

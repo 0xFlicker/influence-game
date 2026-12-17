@@ -324,7 +324,9 @@ export function createAnonymousAgentCreationRoutes(
         || key === "turnstileToken"
         || key === "history"
         || key === "draft"
-        || key === "stage",
+        || key === "sections"
+        || key === "stage"
+        || key === "continuationToken",
     );
     const hasValidTurnstileField =
       !body
@@ -335,21 +337,36 @@ export function createAnonymousAgentCreationRoutes(
       || body.history === undefined
       || (
         Array.isArray(body.history)
-        && body.history.length <= 6
+        && body.history.length <= 12
         && body.history.every((item: unknown) => typeof item === "string" && item.length <= 2000)
+      );
+    const hasValidSections =
+      !body
+      || body.sections === undefined
+      || (
+        Array.isArray(body.sections)
+        && body.sections.length <= CHARACTER_FIELDS.length
+        && body.sections.every((item: unknown) => typeof item === "string" && (CHARACTER_FIELDS as readonly string[]).includes(item))
+        && new Set(body.sections).size === body.sections.length
       );
     const hasValidStage =
       !body
       || body.stage === undefined
       || body.stage === "soul"
       || body.stage === "full";
+    const hasValidContinuationToken =
+      !body
+      || body.continuationToken === undefined
+      || (typeof body.continuationToken === "string" && body.continuationToken.length > 0 && body.continuationToken.length <= 128);
     const validatedDraft = body ? validateOptionalDraft(body.draft) : null;
     if (
       !body
       || !allowedKeys
       || !hasValidTurnstileField
       || !hasValidHistory
+      || !hasValidSections
       || !hasValidStage
+      || !hasValidContinuationToken
       || validatedDraft === null
       || typeof body.message !== "string"
       || !body.message.trim()
@@ -441,7 +458,13 @@ export function createAnonymousAgentCreationRoutes(
       creationTraitIds: body.creationTraitIds as AgentCreationTraitId[],
       ...(Array.isArray(body.history) && body.history.length ? { history: body.history as string[] } : {}),
       ...(validatedDraft ? { draft: validatedDraft } : {}),
+      ...(Array.isArray(body.sections) && body.sections.length ? { sections: body.sections as CharacterField[] } : {}),
+      ...(typeof body.continuationToken === "string" ? { continuationToken: body.continuationToken } : {}),
       stage: body.stage === "full" ? "full" : "soul",
+    };
+    const generateInput: AnonymousCreationInput = {
+      ...characterPayload,
+      ownerKey: `visitor:${visitor.visitorHash}`,
     };
 
     const campaignCookie = getCookie(c, CAMPAIGN_COOKIE);
@@ -466,12 +489,17 @@ export function createAnonymousAgentCreationRoutes(
             hasCampaignSession,
             nowMs: nowMs(),
           },
-          attempt => generate(characterPayload, c.req.raw.signal, attempt, occupiedNames, visitor.safetyId),
+          attempt => generate(generateInput, c.req.raw.signal, attempt, occupiedNames, visitor.safetyId),
         );
         const usage = await readCloudAnonymousAllowance(visitor.visitorHash, {
           limit: ANONYMOUS_FREE_TURN_LIMIT,
           nowMs: nowMs(),
         });
+        if (turn.action === "bring_to_life" && options.ensureDatabaseReady) {
+          void options.ensureDatabaseReady().catch(() => {
+            options.onDatabaseWakeFailure?.();
+          });
+        }
         return c.json({
           ...turn,
           ...(usage ? { usage } : {}),
@@ -498,7 +526,7 @@ export function createAnonymousAgentCreationRoutes(
           const names = cachedNames
             ? new Set(cachedNames)
             : new Set((await db.select({ name: schema.agentProfiles.name }).from(schema.agentProfiles)).map(row => row.name));
-          return generate(characterPayload, c.req.raw.signal, attempt, names, visitor.safetyId);
+          return generate(generateInput, c.req.raw.signal, attempt, names, visitor.safetyId);
         },
       );
       const usage = await readAnonymousAllowance(db, visitor.visitorHash, nowMs());

@@ -121,7 +121,7 @@ beforeAll(async () => {
     ),
   );
   app.post(
-    "/api/agent-profiles/creation-assistant",
+    "/api/agent-profiles/creation-turn",
     requireAuth(database.db),
     async (c) =>
       c.json(
@@ -137,8 +137,10 @@ beforeAll(async () => {
           async (attempt) => {
             await attempt(async () => response);
             return {
-              command: "clarify",
+              action: "clarify",
               reply: "Your account is ready. We can keep shaping Mira.",
+              profile: null,
+              updatedFields: [],
             };
           },
         ),
@@ -399,16 +401,8 @@ test("public hall → one tracked preview → image signup → free account mess
       ),
     ).toHaveLength(1);
     expect(await database.db.select().from(schema.users)).toHaveLength(0);
-    await page.evaluate(
-      "Array.from(document.querySelectorAll('button')).find(button => button.textContent.trim() === 'Looks good — choose their look →')?.click()",
-    );
-    await page.type(
-      'textarea[aria-label="Message the character assistant"]',
-      "A blue coat and gold rings",
-    );
-    await page.evaluate(
-      "Array.from(document.querySelectorAll('button')).find(button => button.textContent.trim() === 'Bring Mira Vale to life →')?.click()",
-    );
+    // 1-click Bring to life via the enabled empty ↑ button (zero intermediate Act II step)
+    await page.click('button[aria-label="Bring Mira Vale to life"]');
     await page.waitForSelector('[data-onboarding-signup-gate]');
     await page.waitForSelector('[data-onboarding-signup-gate] input[type="email"]');
     await page.screenshot({

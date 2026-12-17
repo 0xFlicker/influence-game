@@ -464,7 +464,7 @@ async function unmeasuredApiFetch<T>(
   if (token) {
     headers["Authorization"] = `Bearer ${token}`;
   }
-  const generationPath = ['/api/agent-profiles/anonymous','/api/agent-profiles/generate','/api/agent-profiles/creation-assistant','/api/agent-profiles/edit-assistant','/api/agent-profiles/avatar/generate-draft'].includes(path);
+  const generationPath = ['/api/agent-profiles/anonymous','/api/agent-profiles/generate','/api/agent-profiles/creation-assistant','/api/agent-profiles/creation-turn','/api/agent-profiles/edit-assistant','/api/agent-profiles/avatar/generate-draft'].includes(path);
   const requestIdentityBody = (() => {
     const raw = String(options?.body ?? "");
     if (path !== "/api/agent-profiles/anonymous" || !raw) return raw;
@@ -3427,14 +3427,51 @@ export interface AnonymousUsageSummary {
 }
 
 export interface AnonymousCreationTurn {
+  action?: import("@influence/engine/agent-creation-assistant").AgentCreationAction;
   reply: string;
   profile: GeneratePersonalityResult | null;
+  updatedFields?: import("@influence/engine/agent-creation-assistant").CharacterField[];
+  continuationToken?: string;
   usage?: {
     used: boolean;
     count: number;
     limit: number;
     remaining: number;
   };
+}
+
+export interface AgentCreationTurnRequest {
+  message: string;
+  creationTraitIds: AgentCreationTraitId[];
+  history?: string[];
+  draft?: Partial<
+    Record<
+      import("@influence/engine/agent-creation-assistant").CharacterField,
+      string
+    >
+  >;
+  sections?: import("@influence/engine/agent-creation-assistant").CharacterField[];
+  hasImage?: boolean;
+  editing?: boolean;
+  continuationToken?: string;
+}
+
+export interface AgentCreationTurnResponse {
+  action: import("@influence/engine/agent-creation-assistant").AgentCreationAction;
+  reply: string;
+  profile: GeneratePersonalityResult | null;
+  updatedFields: import("@influence/engine/agent-creation-assistant").CharacterField[];
+  continuationToken?: string;
+}
+
+export async function runAgentCreationTurn(
+  input: AgentCreationTurnRequest,
+): Promise<AgentCreationTurnResponse> {
+  return apiFetch("/api/agent-profiles/creation-turn", {
+    method: "POST",
+    body: JSON.stringify(input),
+    signal: AbortSignal.timeout(60_000),
+  });
 }
 
 export async function getAnonymousCharacterUsage(): Promise<AnonymousUsageSummary> {
@@ -3485,7 +3522,9 @@ export interface GenerateAnonymousCharacterOptions {
       string
     >
   >;
+  sections?: import("@influence/engine/agent-creation-assistant").CharacterField[];
   stage?: "soul" | "full";
+  continuationToken?: string;
 }
 
 export async function generateAnonymousCharacter(
@@ -3506,7 +3545,9 @@ export async function generateAnonymousCharacter(
       ...(options.turnstileToken ? { turnstileToken: options.turnstileToken } : {}),
       ...(options.history?.length ? { history: options.history } : {}),
       ...(options.draft ? { draft: options.draft } : {}),
+      ...(options.sections?.length ? { sections: options.sections } : {}),
       ...(options.stage ? { stage: options.stage } : {}),
+      ...(options.continuationToken ? { continuationToken: options.continuationToken } : {}),
     }),
     signal: AbortSignal.timeout(60_000),
   });

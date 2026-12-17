@@ -1,6 +1,6 @@
 const endpoints = new Set([
   "/api/agent-profiles/anonymous", "/api/agent-profiles/generate", "/api/agent-profiles/creation-assistant",
-  "/api/agent-profiles/edit-assistant", "/api/agent-profiles/avatar/generate-draft", "/api/agent-profiles",
+  "/api/agent-profiles/creation-turn", "/api/agent-profiles/edit-assistant", "/api/agent-profiles/avatar/generate-draft", "/api/agent-profiles",
   "/api/free-queue/join", "/api/share-links", "/runtime-config",
 ]);
 const groups = new Set(["agent-profiles", "auth", "games", "game-entries", "werewolf", "public", "public-games", "profile", "seasons",
