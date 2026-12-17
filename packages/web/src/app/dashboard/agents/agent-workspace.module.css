@@ -993,8 +993,9 @@
   opacity: 0.72;
 }
 .content :global(.agent-creation-composer-shell button.agent-composer-trigger) {
-  min-height: 32px;
-  padding: 5px 10px;
+  min-height: 36px;
+  height: 36px;
+  padding: 0 11px;
   border-radius: 10px;
 }
 .content :global(.agent-creation-composer-shell button.agent-ingredient-chip) {
@@ -1004,6 +1005,7 @@
 }
 .content :global(.agent-creation-composer-shell button.agent-composer-submit) {
   min-height: 36px;
+  height: 36px;
   padding: 0;
   border: 0;
 }
@@ -1011,6 +1013,9 @@
   background: transparent;
   border: 0;
   border-radius: 0;
+  padding: 6px 8px;
+  min-height: 36px;
+  line-height: 24px;
 }
 .content :global(.agent-creation-composer:disabled) {
   background: transparent;

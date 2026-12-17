@@ -211,7 +211,6 @@ describe("decodeAgentCreationTurn strict structured validation", () => {
 });
 
 describe("runAgentCreationTurn Responses API, prompt caching, tools, and continuity", () => {
-  const originalResolver = budgetLlm.resolveAgentCreationLlm;
   let capturedRequests: Array<Record<string, unknown>> = [];
   let queuedResponses: OpenAIResponse[] = [];
 
@@ -238,7 +237,7 @@ describe("runAgentCreationTurn Responses API, prompt caching, tools, and continu
             return next;
           },
         },
-      } as unknown as NonNullable<ReturnType<typeof originalResolver>>["client"],
+      } as unknown as NonNullable<ReturnType<typeof budgetLlm.resolveAgentCreationLlm>>["client"],
       modelId: "gpt-6-luna",
       providerProfileId: "openai",
       openAIServiceTier: "auto",
@@ -312,7 +311,7 @@ describe("runAgentCreationTurn Responses API, prompt caching, tools, and continu
               ]);
             },
           },
-        } as unknown as NonNullable<ReturnType<typeof originalResolver>>["client"],
+        } as unknown as NonNullable<ReturnType<typeof budgetLlm.resolveAgentCreationLlm>>["client"],
         modelId: "gpt-6-luna",
         providerProfileId: "openai",
         openAIServiceTier: "auto",
