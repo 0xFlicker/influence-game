@@ -454,17 +454,22 @@ test("Guided gender changes immediately without inference or artwork generation"
   expect(appearances).toHaveLength(0);
 });
 
-test("fixture arrows show full text without queuing a change", async () => {
+test("clicking a section opens it first and Refine inside the panel queues it for chat", async () => {
   const view = mount();
-  fireEvent.click(view.getByRole("button", { name: "View full Backstory" }));
+  fireEvent.click(view.getByRole("button", { name: "Revise Backstory" }));
   const dialog = await view.findByRole("dialog", { name: "Backstory" });
   expect(dialog.textContent).toContain(profile.backstory);
   expect(view.queryByLabelText("Selected sections")).toBeNull();
   expect(fetchCalls).toBe(0);
   fireEvent.click(view.getByRole("button", { name: "Close" }));
   expect(view.queryByRole("dialog")).toBeNull();
+  expect(view.queryByLabelText("Selected sections")).toBeNull();
   fireEvent.click(view.getByRole("button", { name: "Revise Backstory" }));
-  expect(view.getByLabelText("Selected sections").textContent).toContain(profile.backstory);
+  const reopened = await view.findByRole("dialog", { name: "Backstory" });
+  fireEvent.click(within(reopened).getByRole("button", { name: "Refine" }));
+  await waitFor(() =>
+    expect(view.getByLabelText("Selected sections").textContent).toContain(profile.backstory),
+  );
   expect(view.queryByRole("dialog")).toBeNull();
 });
 
@@ -491,7 +496,7 @@ function mountIdentityEditor() {
 
 test("Guided name changes apply only on OK and Cancel discards the local edit", async () => {
   const view = mountIdentityEditor();
-  fireEvent.click(view.getByRole("button", { name: "Edit Name" }));
+  fireEvent.click(view.getByRole("button", { name: "Revise Name" }));
   const field = (await view.findByRole("textbox", { name: "Name" })) as HTMLInputElement;
   expect(field.maxLength).toBe(32);
   fireEvent.input(field, { target: { value: "Unsaved name" } });
@@ -512,7 +517,7 @@ test("identity sparkle queues the existing field without applying or sending the
   fireEvent.input(view.getByLabelText("Message the character assistant"), {
     target: { value: "Keep the lighthouse backstory." },
   });
-  fireEvent.click(view.getByRole("button", { name: "Edit Name" }));
+  fireEvent.click(view.getByRole("button", { name: "Revise Name" }));
   fireEvent.input(view.getByRole("textbox", { name: "Name" }), { target: { value: "Unsaved idea" } });
   fireEvent.click(view.getByRole("button", { name: "Change Name with AI" }));
   await waitFor(() => expect(view.getByLabelText("Selected sections").textContent).toContain(profile.name));
@@ -596,11 +601,10 @@ test("session replay masks creation conversation and private prompt/strategy pre
   const nameButton = view.getByRole("button", { name: "Revise Name" });
   expect(nameButton.classList.contains("ph-no-capture")).toBe(false);
   expect(nameButton.querySelector("[data-analytics-mask]")).toBeNull();
-  fireEvent.click(view.getByRole("button", { name: "View full Backstory" }));
+  fireEvent.click(backstoryButton);
   const dialog = await view.findByRole("dialog", { name: "Backstory" });
   expect(dialog.querySelector("[data-analytics-mask]")?.textContent).toContain(profile.backstory);
-  fireEvent.click(view.getByRole("button", { name: "Close" }));
-  fireEvent.click(backstoryButton);
-  const selected = view.getByLabelText("Selected sections");
+  fireEvent.click(within(dialog).getByRole("button", { name: "Refine" }));
+  const selected = await view.findByLabelText("Selected sections");
   expect(selected.querySelector("[data-analytics-mask]")?.textContent).toContain(profile.backstory);
 });

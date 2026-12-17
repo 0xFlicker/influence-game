@@ -553,10 +553,7 @@
   color: var(--gold);
   background: transparent;
   font-size: 19px;
-}
-.guidedFieldArrow:hover,
-.guidedFieldArrow:focus-visible {
-  background: #dec2941a;
+  pointer-events: none;
 }
 .guidedFieldPreview {
   z-index: 90;
