@@ -3631,8 +3631,8 @@ export function AgentForm({
                     : "Place the head box and crop the portrait."
                   : "Generate a head-to-toe image to use this agent in games."}</p>}
                 <div className={styles.entryAgent}>
-                  {initial?.avatarUrl && <OwnedCharacterImage src={initial.avatarUrl} alt="" />}
-                  <div><strong>{name}</strong>{initial?.avatarUrl && <span>Current portrait</span>}</div>
+                  {(initial?.transparentAvatarUrl ?? initial?.avatarUrl) && <OwnedCharacterImage src={(initial?.transparentAvatarUrl ?? initial?.avatarUrl)!} alt="" />}
+                  <div><strong>{name}</strong>{(initial?.transparentAvatarUrl ?? initial?.avatarUrl) && <span>Current portrait</span>}</div>
                 </div>
               </div>
               {!candidateImage && !fullBodyReferenceUrl && (
@@ -3716,7 +3716,9 @@ export function AgentForm({
                       ? fullBodyReferenceUrl === initial?.fullBodyReferenceUrl
                         ? (initial?.transparentBodyUrl ?? fullBodyReferenceUrl)
                         : fullBodyReferenceUrl
-                      : avatarUrl!
+                      : avatarUrl === initial?.avatarUrl
+                        ? (initial?.transparentAvatarUrl ?? avatarUrl!)
+                        : avatarUrl!
                   }
                   alt={name || "Character"}
                 />
@@ -3738,8 +3740,9 @@ export function AgentForm({
                             initial?.fullBodyReferenceUrl
                               ? (initial?.transparentBodyUrl ??
                                 fullBodyReferenceUrl ??
+                                (avatarUrl === initial?.avatarUrl ? initial?.transparentAvatarUrl : null) ??
                                 avatarUrl!)
-                              : (fullBodyReferenceUrl ?? avatarUrl!)
+                              : (fullBodyReferenceUrl ?? (avatarUrl === initial?.avatarUrl ? initial?.transparentAvatarUrl : null) ?? avatarUrl!)
                           }
                           alt="Current selected artwork"
                         />
@@ -4944,13 +4947,21 @@ export function AgentForm({
                   <div className={styles.candidate}>
                     {initialSnapshot.explicitAvatarUrl && (
                       <OwnedCharacterImage
-                        src={initialSnapshot.explicitAvatarUrl}
+                        src={
+                          initialSnapshot.explicitAvatarUrl === initial?.avatarUrl
+                            ? (initial?.transparentAvatarUrl ?? initialSnapshot.explicitAvatarUrl)
+                            : initialSnapshot.explicitAvatarUrl
+                        }
                         alt="Previous portrait"
                       />
                     )}
                     {avatarUrl && (
                       <OwnedCharacterImage
-                        src={avatarUrl}
+                        src={
+                          avatarUrl === initial?.avatarUrl
+                            ? (initial?.transparentAvatarUrl ?? avatarUrl)
+                            : avatarUrl
+                        }
                         alt="Selected portrait"
                       />
                     )}

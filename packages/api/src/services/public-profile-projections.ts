@@ -32,7 +32,7 @@ import {
   readPublishedAgentImages,
   resolvePublicArtworkUrl,
 } from "./agent-draft-images.js";
-import { readAgentTransparentBodies } from "./agent-transparent-bodies.js";
+import { readAgentTransparentArtwork } from "./agent-transparent-bodies.js";
 import { publicAccountAwards, publicAgentAwards } from "./awards.js";
 import {
   readHouseParticipation,
@@ -815,10 +815,12 @@ async function buildPublicAgentArtworkSourceWithPointers(
 
   if (!row || isImportedSyntheticPlayer(row.wallet)) return null;
   const profile = row.profile;
-  const transparent = (await readAgentTransparentBodies(db, [profile])).get(agentId) ?? null;
+  const artwork = (await readAgentTransparentArtwork(db, [profile])).get(agentId);
+  const transparent = artwork?.bodyUrl ?? null;
+  const rawPortrait = artwork?.avatarUrl ?? profile.avatarUrl;
   const rawFullBody = transparent ?? profile.fullBodyReferenceUrl;
   const publishedImages = await readPublishedAgentImages(db, [
-    profile.avatarUrl,
+    rawPortrait,
     transparent,
     rawFullBody,
   ]);
@@ -830,7 +832,7 @@ async function buildPublicAgentArtworkSourceWithPointers(
     name: profile.name,
     personaKey: profile.personaKey ?? "",
     contentRevisionId: profile.contentRevisionId,
-    portraitUrl: resolvePublicArtworkUrl(profile.avatarUrl, publishedImages),
+    portraitUrl: resolvePublicArtworkUrl(rawPortrait, publishedImages),
     bodyUrl: resolvePublicArtworkUrl(transparent, publishedImages),
     fullBodyUrl: resolvePublicArtworkUrl(rawFullBody, publishedImages),
   };

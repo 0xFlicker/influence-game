@@ -15,6 +15,7 @@ import {
   resolveFreeTrackEffectiveRuntimeSnapshot,
   resolveGameEffectiveAgentRevisionInTransaction,
 } from "./agent-revisions.js";
+import { readAgentTransparentArtwork } from "./agent-transparent-bodies.js";
 
 type DrizzleTransaction = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 type GameRow = typeof schema.games.$inferSelect;
@@ -187,6 +188,7 @@ export async function projectOwnedSeatInTransaction(
     modelSelection,
     temperature,
   });
+  const transparentArtwork = (await readAgentTransparentArtwork(tx, [profile])).get(profile.id);
   const persona = JSON.stringify({
     name: effectiveRuntimeSnapshot.name,
     gender: profile.gender,
@@ -194,7 +196,7 @@ export async function projectOwnedSeatInTransaction(
     backstory: effectiveRuntimeSnapshot.backstory,
     strategyHints: effectiveRuntimeSnapshot.strategyInstructions,
     personaKey: effectiveRuntimeSnapshot.personaKey,
-    avatarUrl: profile.avatarUrl,
+    avatarUrl: transparentArtwork?.avatarUrl ?? profile.avatarUrl,
     fullBodyReferenceUrl: profile.fullBodyReferenceUrl,
     contentRevisionId: profile.contentRevisionId,
     headPosition: profile.headPosition,

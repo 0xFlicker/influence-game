@@ -79,11 +79,13 @@ export function AgentPreparationHome() {
           <article className={styles.card} key={agent.id}>
             {(agent.transparentBodyUrl ||
               agent.fullBodyReferenceUrl ||
+              agent.transparentAvatarUrl ||
               agent.avatarUrl) && (
               <OwnedCharacterImage
                 src={
                   agent.transparentBodyUrl ??
                   agent.fullBodyReferenceUrl ??
+                  agent.transparentAvatarUrl ??
                   agent.avatarUrl!
                 }
                 alt={agent.name}
@@ -367,6 +369,7 @@ export function AgentEntryPreparation({
   const agentPreviewArt =
     agent?.transparentBodyUrl ??
     agent?.fullBodyReferenceUrl ??
+    agent?.transparentAvatarUrl ??
     agent?.avatarUrl ??
     null;
   const archetypeLabel = agent?.personaKey

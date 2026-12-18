@@ -3,6 +3,7 @@ import { asc, eq, inArray } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { decodeContentSnapshot } from "./agent-content-submissions.js";
 import { hasEligibleAgentContent } from "./agent-content-eligibility.js";
+import { readAgentTransparentArtwork } from "./agent-transparent-bodies.js";
 
 /** Resolve approved character revisions in one batch for both admission and public casting. */
 export async function readPublishedWerewolfCharacters(db: Pick<DrizzleDB, "select">, profiles: Array<typeof schema.agentProfiles.$inferSelect>) {
@@ -39,14 +40,18 @@ export async function readWerewolfCastingPlayers(db: Pick<DrizzleDB, "select">, 
     .where(inArray(schema.werewolfLobbySeats.gameId, gameIds))
     .orderBy(asc(schema.werewolfLobbySeats.joinedAt), asc(schema.werewolfLobbySeats.id));
   const profiles = [...new Map(rows.filter((row): row is typeof row & { profile: Profile } => row.profile !== null && hasEligibleAgentContent(row.profile)).map(row => [row.profile.id, row.profile])).values()];
-  const characters = await readPublishedWerewolfCharacters(db, profiles);
+  const [characters, transparentArtwork] = await Promise.all([
+    readPublishedWerewolfCharacters(db, profiles),
+    readAgentTransparentArtwork(db, profiles),
+  ]);
   const byId = new Map(characters.map((character, i) => [profiles[i]!.id, character]));
   for (const row of rows) {
     const identity = { id: row.seat.id, agentProfileId: row.seat.agentProfileId, ownerPublicId: row.ownerDeletedAt ? null : row.ownerPublicId };
     const character = row.seat.houseCharacter ?? (row.profile ? byId.get(row.profile.id) : undefined);
+    const transparentAvatarUrl = row.profile ? (transparentArtwork.get(row.profile.id)?.avatarUrl ?? null) : null;
     const cast = byGame.get(row.seat.gameId) ?? [];
     cast.push(character
-      ? { ...identity, name: character.name, avatarUrl: character.avatarUrl, personaKey: character.personaKey ?? null, available: true }
+      ? { ...identity, name: character.name, avatarUrl: transparentAvatarUrl ?? character.avatarUrl, personaKey: character.personaKey ?? null, available: true }
       : { ...identity, name: "Unavailable agent", avatarUrl: null, personaKey: null, available: false });
     byGame.set(row.seat.gameId, cast);
   }

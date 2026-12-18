@@ -9,7 +9,7 @@ import { dailyFreeDrawEligibility } from "./queue-enrollment.js";
 import { publiclyVisibleAgentContent } from "./agent-content-eligibility.js";
 import { readPublishedAgentImages, resolvePublicArtworkUrl } from "./agent-draft-images.js";
 import { publicAgentFullBodyHref } from "./public-agent-preview.js";
-import { readAgentTransparentBodies } from "./agent-transparent-bodies.js";
+import { readAgentTransparentArtwork } from "./agent-transparent-bodies.js";
 import { computePublicArtworkVersion } from "./public-agent-artwork.js";
 import { getActiveSeason } from "./seasons.js";
 import {
@@ -642,9 +642,9 @@ async function readPublicOpeningAgents(db: Pick<DrizzleDB, "select">): Promise<S
     .orderBy(asc(schema.freeGameQueue.joinedAt), asc(schema.freeGameQueue.id));
 
   const visible = rows.filter(row => !isImportedSyntheticPlayer(row.walletAddress));
-  const transparentBodies = await readAgentTransparentBodies(db, visible);
+  const transparentArtwork = await readAgentTransparentArtwork(db, visible);
   const rawBodyUrls = visible.map(
-    (row) => transparentBodies.get(row.id) ?? row.fullBodyReferenceUrl,
+    (row) => transparentArtwork.get(row.id)?.bodyUrl ?? row.fullBodyReferenceUrl,
   );
   const publishedImages = await readPublishedAgentImages(db, rawBodyUrls);
   return visible.map((row, index) => {
@@ -658,7 +658,7 @@ async function readPublicOpeningAgents(db: Pick<DrizzleDB, "select">): Promise<S
       name: row.name,
       architectName: publicPlayerDisplayName(row),
       fullBodyImageUrl: publicAgentFullBodyHref(row.id, effectiveFullBodyUrl, version),
-      avatarUrl: row.avatarUrl,
+      avatarUrl: transparentArtwork.get(row.id)?.avatarUrl ?? row.avatarUrl,
     };
   });
 }

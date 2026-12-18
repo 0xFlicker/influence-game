@@ -5,6 +5,7 @@ import { payloadHash, readPayload, type StoredPayload } from "./payload-storage.
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 import { readVisualProfileImage } from "./visual-game-assets.js";
 import { storeVisualArtifact } from "./visual-scene-store.js";
+import { deriveTransparentAvatarsForBodyCutout } from "./transparent-avatar-derivation.js";
 
 export function isSavedCharacterArt(url: string | null | undefined): boolean {
   return savedCharacterArtHash(url) !== null;
@@ -15,6 +16,14 @@ export function savedCharacterArtHash(url: string | null | undefined): string | 
   const parsed = new URL(url, "http://local.invalid");
   const key = parsed.pathname === "/api/uploads/local" ? parsed.searchParams.get("key") : parsed.pathname.slice(1);
   return /^characters\/([a-f0-9]{64})\.png$/.exec(key ?? "")?.[1] ?? null;
+}
+
+export async function publishCharacterArtBytes(bytes: Buffer) {
+  const hash = payloadHash(bytes);
+  const uploaded = await storePublicCharacterImage(`characters/${hash}.png`, Uint8Array.from(bytes).buffer);
+  const verified = await readVisualProfileImage(uploaded.publicUrl, { name: "", personaKey: "" });
+  if (verified.length !== bytes.length || payloadHash(verified) !== hash) throw new Error("Saved character artwork verification failed");
+  return uploaded.publicUrl;
 }
 
 /** Publish once before changing any character references. Content-addressed keys
@@ -70,7 +79,20 @@ export async function saveReadyCharacterArt(db: DrizzleDB, jobId: string) {
       .from(schema.characterCutoutDemands)
       .where(eq(schema.characterCutoutDemands.cutoutId, jobId))
       .catch(() => []);
-    for (const agentId of new Set(demands.map((d) => d.agentProfileId).filter((v): v is string => Boolean(v)))) {
+    const agentIds = [...new Set(demands.map((d) => d.agentProfileId).filter((v): v is string => Boolean(v)))];
+    if (agentIds.length > 0) {
+      try {
+        const bodyBytes = await readPayload(job.image);
+        await deriveTransparentAvatarsForBodyCutout(db, {
+          bodyHash: job.sourceHash,
+          transparentBodyBytes: bodyBytes,
+          agentProfileIds: agentIds,
+        });
+      } catch (error) {
+        console.error("[character-art] Transparent portrait derivation deferred", { jobId: job.id, error });
+      }
+    }
+    for (const agentId of agentIds) {
       await refreshPublicProjectionsBestEffort(db, {
         kind: "agent_profile_updated",
         agentId,
