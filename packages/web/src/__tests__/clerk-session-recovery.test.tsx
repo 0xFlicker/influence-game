@@ -238,4 +238,102 @@ describe("rendered Clerk session recovery", () => {
     expect(requests).toEqual([]);
     expect(completed).toBeFalse();
   });
+
+  test("replaces the compact activity indicator in-place when Clerk mounts Turnstile inside #clerk-captcha", async () => {
+    let resolvePassword: ((value: { error: null }) => void) | undefined;
+    const signUp = {
+      reset: async () => ({ error: null }),
+      status: "missing_requirements",
+      password: () => new Promise<{ error: null }>((resolve) => {
+        resolvePassword = resolve;
+      }),
+      verifications: {
+        sendEmailCode: async () => ({ error: null }),
+        verifyEmailCode: async () => ({ error: null }),
+      },
+      finalize: async () => ({ error: null }),
+    };
+    const signInSnapshot = { signIn: {}, errors: { fields: {} }, fetchStatus: "idle" };
+    const signUpSnapshot = { signUp, errors: { fields: {} }, fetchStatus: "idle" };
+    const clerk = {
+      loaded: true,
+      isSignedIn: false,
+      session: null,
+      signOut: async () => {},
+      addListener: () => () => {},
+      __internal_lastEmittedResources: { session: null },
+      __internal_state: {
+        signInSignal: () => signInSnapshot,
+        signUpSignal: () => signUpSnapshot,
+        __internal_effect: () => () => {},
+      },
+    };
+    const auth: InfluenceAuthState = {
+      ready: true, authenticated: false, account: null, hydrationError: false,
+      openSignIn() {}, openCreateAccount() {}, openPrivySignIn() {},
+      resetPrivyIdentity: async () => {}, requestPrivyProof: async () => null,
+      beginAuthenticationAttempt: () => ({ generation: "test" }),
+      isAuthenticationAttemptCurrent: () => true,
+      cancelAuthenticationAttempt() {},
+      completeAuthenticationAttempt: async (_attempt, exchange) => { await exchange(); return true; },
+      runFarcasterMiniAppLogin: async () => "failed", logout: async () => {},
+      needsInvite: false, dismissInvite() {}, submitInvite: async () => {}, inviteError: null, submittingInvite: false,
+    };
+
+    const view = render(
+      <ClerkInstanceContext.Provider value={{ value: clerk } as unknown as ContextType<typeof ClerkInstanceContext>}>
+        <InitialStateProvider initialState={undefined}>
+          <InfluenceAuthContext.Provider value={auth}>
+            <ClerkPasswordFlow
+              intent="create_account"
+              initialEmail="new@example.test"
+              mode="full"
+              hidePrimaryHeading
+              attempt={{ generation: "test" }}
+              onIntentChange={() => {}}
+              onComplete={() => {}}
+              onCancel={() => {}}
+              onContinueWithPrivy={() => {}}
+            />
+          </InfluenceAuthContext.Provider>
+        </InitialStateProvider>
+      </ClerkInstanceContext.Provider>,
+    );
+
+    const heading = view.getByRole("heading", { name: "Create account" });
+    expect(heading.className).toContain("sr-only");
+
+    await act(async () => {
+      fireEvent.change(view.getByLabelText("Password"), { target: { value: "strong-password-123" } });
+      fireEvent.click(view.getByRole("checkbox"));
+    });
+    await act(async () => {
+      fireEvent.submit(view.getByRole("button", { name: "Create account" }).closest("form")!);
+    });
+
+    const dock = view.getByTestId("auth-status-dock");
+    expect(dock.getAttribute("data-captcha-visible")).toBe("false");
+    expect(view.getByTestId("house-action-wake-status").getAttribute("data-compact")).toBe("true");
+
+    const captcha = view.container.querySelector("#clerk-captcha") as HTMLDivElement;
+    expect(captcha).toBeTruthy();
+    await act(async () => {
+      const iframe = document.createElement("iframe");
+      iframe.setAttribute("height", "65");
+      captcha.appendChild(iframe);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(dock.getAttribute("data-captcha-visible")).toBe("true");
+    expect(view.queryByTestId("house-action-wake-status")).toBeNull();
+
+    await act(async () => {
+      captcha.innerHTML = "";
+      resolvePassword?.({ error: null });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(view.getByRole("heading", { name: "Verify your email" })).toBeDefined();
+    expect(view.container.querySelectorAll("#clerk-captcha").length).toBe(1);
+  });
 });

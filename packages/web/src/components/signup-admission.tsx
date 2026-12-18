@@ -246,32 +246,53 @@ function SignupPrompt({ step, siteKey, cancel, finish, target, showSignIn }: {
 
   const content = (
     <section aria-labelledby={headingId} className="influence-copy space-y-4 text-sm">
-      <h2 id={headingId} ref={heading} tabIndex={-1} className="influence-section-title text-xl outline-none">{title}</h2>
+      <div className="space-y-1">
+        <h2 id={headingId} ref={heading} tabIndex={-1} className="influence-section-title text-lg font-semibold text-amber-50 outline-none">{title}</h2>
+        {verify && (
+          <p className="text-xs leading-5 text-white/65">
+            Complete the quick security check below to finish creating your account.
+          </p>
+        )}
+      </div>
       {!available && <SignupAvailabilityNotice {...availability} />}
-      {verify && siteKey && <div ref={element} data-analytics-private />}
-      {verify && !siteKey && <p role="alert">Human verification is temporarily unavailable.</p>}
-      {notice && <p role="alert">{notice}</p>}
-      <div className="flex flex-wrap items-center gap-4">
-        {verify && <button type="button" disabled={!token || submitting} onClick={() => void submitVerification()}
-          className="influence-button-primary min-h-11 rounded-lg px-4 py-2 text-sm">
-          {submitting ? "Creating account…" : warmState === "warming" ? "Verifying…" : "Create account"}
-        </button>}
-        {verify && notice && <button type="button" className="influence-link min-h-11 py-2" onClick={() => {
-          warmAbortRef.current?.abort();
-          warmAbortRef.current = null;
-          warmPromiseRef.current = null;
-          setToken("");
-          setWarmState("idle");
-          setWarmedDbState(null);
-          setSubmitting(false);
-          setNotice("");
-          setChallenge(value => value + 1);
-        }}>Try again</button>}
-        <button type="button" className="influence-link min-h-11 py-2" onClick={cancel}>Cancel</button>
-        {showSignIn && <a href="/sign-in" className="influence-link inline-flex min-h-11 items-center" onClick={cancel}>Sign in</a>}
+      {verify && siteKey && (
+        <div className="flex min-h-[4.5rem] items-center justify-center rounded-xl border border-amber-200/15 bg-black/30 px-2 py-1">
+          <div ref={element} data-analytics-private className="w-full" />
+        </div>
+      )}
+      {verify && !siteKey && <p role="alert" className="rounded-lg border border-red-400/30 bg-red-950/35 px-3 py-2 text-xs text-red-200">Human verification is temporarily unavailable.</p>}
+      {notice && <p role="alert" className="rounded-lg border border-red-400/30 bg-red-950/35 px-3 py-2 text-xs text-red-200">{notice}</p>}
+      <div className="space-y-2.5">
+        {verify && (
+          <button
+            type="button"
+            disabled={!token || submitting}
+            onClick={() => void submitVerification()}
+            className="influence-button-primary min-h-11 w-full rounded-lg px-4 py-2 text-sm font-medium"
+          >
+            {submitting ? "Creating account…" : warmState === "warming" ? "Verifying…" : "Create account"}
+          </button>
+        )}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-4">
+            {verify && notice && <button type="button" className="influence-link min-h-10 py-1.5 text-sm" onClick={() => {
+              warmAbortRef.current?.abort();
+              warmAbortRef.current = null;
+              warmPromiseRef.current = null;
+              setToken("");
+              setWarmState("idle");
+              setWarmedDbState(null);
+              setSubmitting(false);
+              setNotice("");
+              setChallenge(value => value + 1);
+            }}>Try again</button>}
+            <button type="button" className="influence-link min-h-10 py-1.5 text-sm" onClick={cancel}>Cancel</button>
+          </div>
+          {showSignIn && <a href="/sign-in" className="influence-link inline-flex min-h-10 items-center text-sm" onClick={cancel}>Sign in</a>}
+        </div>
       </div>
       {verify && (
-        <div className="min-h-10">
+        <div className="min-h-[3.25rem]">
           {warmedDbState === "waking" && (
             <div role="status" aria-live="polite" className="flex items-center gap-2.5 rounded-lg border border-amber-300/25 bg-amber-950/20 px-3 py-2 text-xs text-amber-100">
               <HouseWakeEmblem size="sm" stage="waking" />
@@ -286,7 +307,7 @@ function SignupPrompt({ step, siteKey, cancel, finish, target, showSignIn }: {
 
   return (
     <dialog ref={dialog} aria-label={title}
-      className="house-auth-panel fixed inset-0 m-auto w-[min(32rem,calc(100%-2rem))] rounded-3xl p-6 text-white backdrop:bg-black/75"
+      className="house-auth-panel house-scrollbar fixed inset-0 m-auto max-h-[calc(100dvh-1.5rem)] w-[min(28.5rem,calc(100%-1.5rem))] overflow-y-auto rounded-3xl p-5 text-white shadow-2xl backdrop:bg-black/75 sm:p-7"
       onCancel={event => { event.preventDefault(); cancel(); }}>
       {content}
     </dialog>
