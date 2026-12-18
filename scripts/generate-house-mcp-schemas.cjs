@@ -40,6 +40,7 @@ const out = {};
 for (const type of [
   "HouseGameRead",
   "HouseThinkingRead",
+  "HouseAudioRead",
   "HouseResultsRead",
   "HouseRetrospectiveRead",
   "HouseRetrospectiveResume",

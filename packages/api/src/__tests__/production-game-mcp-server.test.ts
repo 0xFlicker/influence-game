@@ -139,11 +139,12 @@ describe("ProductionGameMcpJsonRpcServer", () => {
     expect(new Set(tools.map(({ title }) => title)).size).toBe(tools.length);
     const titles = new Map(tools.map(({ name, title }) => [name, title]));
     expect(titles.get("read_game_results")).toBe("Reveal the game outcome");
+    expect(titles.get("read_game_audio")).toBe("Get spoken audio download links for a moment");
     expect(titles.get("update_agent")).toBe("Submit edits to an existing agent profile");
     expect(titles.get("order_production_render")).toBe("Queue a Studio cut for MP4 export");
     const validator = new Ajv({ strict: false });
     const typedTools = tools.filter(tool => tool.outputSchema);
-    expect(typedTools).toHaveLength(49 + puzzlerToolNames.length);
+    expect(typedTools).toHaveLength(50 + puzzlerToolNames.length);
     for (const name of puzzlerToolNames) expect(titles.has(name)).toBe(true);
     for (const tool of typedTools) {
       expect(() => validator.compile(tool.outputSchema!)).not.toThrow();
@@ -907,6 +908,7 @@ describe("ProductionGameMcpJsonRpcServer", () => {
       "read_game",
       "read_game_results",
       "read_game_thinking",
+      "read_game_audio",
       "read_game_cuts",
       "read_game_retrospective",
       "list_seasons",
@@ -1364,6 +1366,7 @@ describe("ProductionGameMcpJsonRpcServer", () => {
       "read_game",
       "read_game_results",
       "read_game_thinking",
+      "read_game_audio",
       "read_game_cuts",
       "read_game_retrospective",
       "list_seasons",

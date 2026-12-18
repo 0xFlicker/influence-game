@@ -152,6 +152,7 @@ const SHARED_GAME_READ_TOOLS = [
   "read_game_retrospective",
   "read_game_cuts",
   "read_game_thinking",
+  "read_game_audio",
   "get_rules",
   "search_rules",
   "list_seasons",

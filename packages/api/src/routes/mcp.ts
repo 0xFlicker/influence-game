@@ -282,7 +282,12 @@ function registerMcpResource(
     if (auditedTool === "read_production_audio" || auditedTool === "generate_production_audio") c.env?.allowAudioPreparation?.();
     const response = await params.server.handle(validation.request, auth.context);
     const auditOutcome = classifyJsonRpcResponseForAudit(response);
-    if (auditedTool === "list_trace_manifests" || auditedTool === "read_trace_content") {
+    if (
+      auditedTool === "list_trace_manifests"
+      || auditedTool === "read_trace_content"
+      || auditedTool === "read_game_audio"
+      || auditedTool === "get_production_render_download"
+    ) {
       c.header("Cache-Control", "private, no-store");
       c.header("Pragma", "no-cache");
     }
