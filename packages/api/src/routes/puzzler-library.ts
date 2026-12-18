@@ -9,12 +9,16 @@ import { PuzzlerError } from "../services/puzzler/journal";
 import { decodePuzzlerRequest } from "../services/puzzler/operations";
 import { competitionBackgrounds, type CompetitionBackgroundId } from "@influence/engine/competitions/backgrounds";
 import { objectSchema } from "@influence/engine/competitions/schemas";
-import { createPresentationFeedback, cancelPresentationFeedback, listPresentationFeedback } from "../services/puzzler/feedback";
+import {
+  MAX_PRESENTATION_ATTACHMENT_BYTES,
+  readMomentSnapshotPng,
+  uploadPresentationAttachment,
+} from "../services/puzzler/presentation-attachments";
 import { listPresentationRevisions, updatePresentation } from "../services/puzzler/revisions";
 import { defaultBuilderModels, defaultBuilderReasoning, eligibleBuilderModels } from "../services/competitions/authoring/build-provider";
 import { applyBuildControl, readBuildActivity, readBuildImage, readBuildTrace } from "../services/competitions/authoring/build-controls";
 import { readCompetitionVersionMedia } from "../services/puzzler/presentation-assets";
-import { cancelBuild, createBuild, DEFAULT_WORKSPACE_MINUTES, listBuilds, readBuild, readBuildBrief } from "../services/competitions/authoring/build-store";
+import { cancelBuild, createBuild, createPresentationEditBuild, DEFAULT_WORKSPACE_MINUTES, listBuilds, readBuild, readBuildBrief } from "../services/competitions/authoring/build-store";
 import { regenerateVersionRooms } from "../services/competitions/authoring/room-generator";
 import { maxPackageBytes } from "../services/competitions/portable-package";
 import { preparePackageUpload, readPackageUpload } from "../services/puzzler/package-upload";
@@ -36,12 +40,37 @@ export function createPuzzlerLibraryRoutes(db: DrizzleDB) {
     app.post(`${base}/matches/:id/presentation-revisions/${action}`, ...operator, async c =>
       c.json(await updatePresentation(db, c.get("user").id, c.req.param("id"), action, await c.req.json().catch(() => null))));
   }
-  app.get(`${base}/versions/:digest/feedback`, ...operator, async c =>
-    c.json(await listPresentationFeedback(db, c.req.param("digest"))));
-  app.post(`${base}/feedback`, ...operator, async c =>
-    c.json(await createPresentationFeedback(db, c.get("user").id, await c.req.json().catch(() => null)), 202));
-  app.post(`${base}/feedback/:id/cancel`, ...operator, async c =>
-    c.json(await cancelPresentationFeedback(db, c.get("user").id, c.req.param("id"))));
+  app.get(`${base}/matches/:id/moment-snapshot`, ...operator, async c => {
+    const momentId = c.req.query("momentId") ?? "";
+    const revision = c.req.query("revision") ?? "original";
+    const audience = c.req.query("audience") === "public" ? "public" : "combined";
+    const width = c.req.query("width") ? Number(c.req.query("width")) : 1280;
+    const height = c.req.query("height") ? Number(c.req.query("height")) : 720;
+    if (!momentId) return c.json({ error: "Provide momentId" }, 400);
+    const png = await readMomentSnapshotPng(db, c.get("user").id, {
+      gameId: c.req.param("id"),
+      revision,
+      momentId,
+      audience,
+      width: Number.isFinite(width) ? width : 1280,
+      height: Number.isFinite(height) ? height : 720,
+    });
+    if (!png) return c.body(null, 204);
+    return new Response(new Uint8Array(png), {
+      headers: {
+        "Content-Type": "image/png",
+        "Cache-Control": "private, max-age=300",
+        "X-Content-Type-Options": "nosniff",
+      },
+    });
+  });
+  app.post(`${base}/presentation-edits/attachments`, ...operator, bodyLimit({ maxSize: MAX_PRESENTATION_ATTACHMENT_BYTES }), async c => {
+    const declaredMime = c.req.header("Content-Type")?.split(";")[0]?.trim();
+    const bytes = new Uint8Array(await c.req.arrayBuffer());
+    return c.json(await uploadPresentationAttachment(db, c.get("user").id, bytes, declaredMime), 201);
+  });
+  app.post(`${base}/presentation-edits`, ...operator, async c =>
+    c.json(await createPresentationEditBuild(db, c.get("user").id, await c.req.json().catch(() => null)), 202));
   app.get(`${base}/builder-models`, ...operator, async c => {
     const models = await eligibleBuilderModels(db);
     return c.json({

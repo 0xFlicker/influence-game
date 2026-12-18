@@ -24,7 +24,7 @@ import {
   isActiveBuild,
   stageBadgeTone,
   stageLabels,
-} from "./build-session-console";
+} from "./build-session-shared";
 
 const costFmt = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 4 });
 

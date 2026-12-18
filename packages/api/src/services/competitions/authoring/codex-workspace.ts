@@ -71,14 +71,56 @@ export function editableDraftFiles(draft: SourceDraft, prefix: "" | "reference/"
 }
 
 export interface PresenterExample {
+  momentId?: string;
+  ordinal?: number;
+  label?: string;
+  note?: string;
+  markupImagePath?: string;
   request: { kind: SceneRecipe["kind"]; observation: unknown; events: unknown[] };
   previousScene: SceneRecipe;
   speech?: SceneSpeech;
   result?: SceneResult;
 }
 
+export interface PresenterMatchReview {
+  audience: "combined" | "public";
+  totalMoments: number;
+  generalFeedback?: string;
+  progression: Array<{
+    ordinal: number;
+    momentId: string;
+    kind: SceneRecipe["kind"];
+    actorId?: string;
+    action?: string;
+    title: string;
+    annotated: boolean;
+    includedInExamples: boolean;
+  }>;
+  annotations: Array<{
+    index: number;
+    momentId: string;
+    ordinal: number;
+    label: string;
+    note: string;
+    markupImagePath?: string;
+  }>;
+  examples: PresenterExample[];
+}
+
+export interface WorkspaceBinaryFile {
+  path: string;
+  bytes: Uint8Array;
+}
+
 export async function workspaceFiles(root: string, input: AuthorBrief, design: CompetitionDesign, audit: Pick<CompetitionDesignAudit, "examples">,
-  base?: SourceDraft, extras: { example?: PresenterExample; reference?: SourceDraft; rooms?: readonly WorkspaceRoomInfo[]; backgroundOverride?: { bytes: Uint8Array; extension: string } } = {}) {
+  base?: SourceDraft, extras: {
+    example?: PresenterExample;
+    matchReview?: PresenterMatchReview;
+    extraBinaryFiles?: readonly WorkspaceBinaryFile[];
+    reference?: SourceDraft;
+    rooms?: readonly WorkspaceRoomInfo[];
+    backgroundOverride?: { bytes: Uint8Array; extension: string };
+  } = {}) {
   const kit = import.meta.path.endsWith(".js")
     ? await Bun.file(join(root, "author.zip")).bytes()
     : await buildCodexKit(root, (await buildTrustedPuzzlerRenderer(root)).bytes);
@@ -90,9 +132,21 @@ export async function workspaceFiles(root: string, input: AuthorBrief, design: C
       ? extras.backgroundOverride.bytes
       : new Uint8Array(await sharp(extras.backgroundOverride.bytes).toFormat(selection.format).toBuffer()))
     : bytes;
+  const binaryEntries: Record<string, [Uint8Array, { level: 0 }]> = {};
+  for (const file of extras.extraBinaryFiles ?? []) {
+    binaryEntries[file.path] = [file.bytes, { level: 0 }];
+  }
   const project = zipSync({
     ...buildWorkOrder(input, design, audit, base, extras.rooms),
     ...(extras.example && { "example.json": strToU8(JSON.stringify(extras.example, null, 2)) }),
+    ...(extras.matchReview && { "match-review.json": strToU8(JSON.stringify(extras.matchReview, null, 2)) }),
+    ...(extras.matchReview && extras.matchReview.annotations.length > 0 && {
+      "annotations/manifest.json": strToU8(JSON.stringify({
+        generalFeedback: extras.matchReview.generalFeedback ?? "",
+        annotations: extras.matchReview.annotations,
+      }, null, 2)),
+    }),
+    ...binaryEntries,
     ...(extras.reference && editableDraftFiles(extras.reference, "reference/")),
     ["bin/puzzler/background." + selection.extension]: [plateBytes, { level: 0 }],
   });

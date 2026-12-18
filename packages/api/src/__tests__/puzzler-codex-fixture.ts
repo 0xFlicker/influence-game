@@ -6,7 +6,7 @@ import { unzipSync, strFromU8 } from "fflate";
 export function hostedTransport(drafts: unknown[]) {
   const workspaces: {
     id: string; brief: Record<string, unknown>; files: string[]; instructions: string;
-    example?: unknown; presenter?: string;
+    example?: unknown; matchReview?: unknown; presenter?: string;
   }[] = [];
   const messages: { session: string; key: string | null; body: string }[] = [];
   const closed: string[] = [];
@@ -32,6 +32,7 @@ export function hostedTransport(drafts: unknown[]) {
       const session = {
         id: "session_" + workspaces.length, brief, files: Object.keys(project), instructions: agent.instructions,
         example: project["example.json"] ? JSON.parse(strFromU8(project["example.json"])) : undefined,
+        matchReview: project["match-review.json"] ? JSON.parse(strFromU8(project["match-review.json"])) : undefined,
         presenter: manifest ? strFromU8(project["source/" + manifest.entries.presentation]!) : undefined,
       };
       workspaces.push(session);

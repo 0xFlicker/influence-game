@@ -1,7 +1,7 @@
 import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { SceneRecipe } from "@influence/engine/competitions/scene";
-import type { PresenterExample } from "../../services/competitions/authoring/codex-workspace";
+import type { PresenterExample, PresenterMatchReview } from "../../services/competitions/authoring/codex-workspace";
 import { sdkReferences } from "./sdk-macro" with { type: "macro" };
 import { openWorkspace, operationName, readWorkspaceDraft, scaffoldWorkspace } from "./workspace";
 import { previewScene, runScenario } from "./scenario";
@@ -16,7 +16,8 @@ const help = `Run from the directory containing brief.json.
   house test [scenario.json ...]                Run scenarios, default tests/*.json
   house inspect <scenario.json|->               Print a scenario's state, next step, prompt and scenes
   house scenes [scenario.json|-]                Print the ordered preview scenes
-  house example                                 Present the selected recording input in a presentation edit
+  house review                                  List match progression, operator annotations and example IDs
+  house example [id|index|all]                  Present one or all match-review moments in a presentation edit
   house preview scenes.json picture.png [width] [height] [page]
   house snapshot                                Save editable sources to outputs/wip-snapshot.json (no check required)
   house submit                                  Check and write outputs/draft.json
@@ -50,11 +51,59 @@ async function command([name, ...args]: string[]) {
     await rename("outputs/wip-snapshot.tmp", "outputs/wip-snapshot.json");
     return { file: "outputs/wip-snapshot.json", sources: draft.sourceFiles.map(file => file.path) };
   }
+  if (name === "review") {
+    const review = await readJson("match-review.json") as PresenterMatchReview;
+    return {
+      audience: review.audience,
+      totalMoments: review.totalMoments,
+      generalFeedback: review.generalFeedback,
+      annotations: review.annotations,
+      examples: review.examples.map((ex, i) => ({
+        index: i + 1,
+        momentId: ex.momentId,
+        ordinal: ex.ordinal,
+        label: ex.label,
+        kind: ex.request.kind,
+        note: ex.note,
+        markupImagePath: ex.markupImagePath,
+      })),
+      progression: review.progression,
+    };
+  }
   const workspace = await openWorkspace(root);
   if (name === "example") {
-    const { request, speech, result } = await readJson("example.json") as PresenterExample;
-    const scenes = await workspace.invoke<SceneRecipe[]>("present", request);
-    return scenes.map(scene => previewScene(workspace, scene, speech, result));
+    const selectExamples = async (): Promise<PresenterExample[]> => {
+      try {
+        const review = await readJson("match-review.json") as PresenterMatchReview;
+        if (review.examples?.length) {
+          if (!first) return [review.examples[0]!];
+          if (first === "all") return review.examples;
+          if (first === "annotated") {
+            const annotated = review.examples.filter(ex => Boolean(ex.note || ex.markupImagePath));
+            return annotated.length ? annotated : [review.examples[0]!];
+          }
+          const byId = review.examples.find(ex => ex.momentId === first);
+          if (byId) return [byId];
+          const numeric = Number(first);
+          if (Number.isInteger(numeric) && numeric >= 1 && numeric <= review.examples.length) {
+            return [review.examples[numeric - 1]!];
+          }
+          throw new Error(`Unknown example ${JSON.stringify(first)}. Run ./house review to list available examples.`);
+        }
+      } catch (error) {
+        if (first && !(error instanceof Error && "code" in error && (error as NodeJS.ErrnoException).code === "ENOENT")) {
+          throw error;
+        }
+      }
+      return [await readJson("example.json") as PresenterExample];
+    };
+    const targets = await selectExamples();
+    const out = [];
+    for (const { request, speech, result } of targets) {
+      const scenes = await workspace.invoke<SceneRecipe[]>("present", request);
+      for (const scene of scenes) out.push(previewScene(workspace, scene, speech, result));
+    }
+    return out;
   }
   if (name === "submit") {
     await runScenario(workspace, { steps: [] });

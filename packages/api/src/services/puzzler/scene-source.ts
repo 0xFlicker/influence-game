@@ -660,3 +660,75 @@ export async function readFeedbackExample(db: DrizzleDB, source: PuzzlerSceneSou
     await artifact.dispose();
   }
 }
+
+/**
+ * Load sanitized SceneInputs for all operator-annotated moments plus representative
+ * moments across every distinct phase/action in a completed match so Codex can review
+ * the full game arc without accessing real transcripts or cast PII.
+ */
+export async function readFeedbackMatchReviewInputs(
+  db: DrizzleDB,
+  source: PuzzlerSceneSource,
+  annotatedMomentIds: readonly string[],
+  maxExamples = 20,
+) {
+  const annotatedSet = new Set(annotatedMomentIds);
+  const chosenIds = new Set<string>();
+  for (const id of annotatedMomentIds) {
+    if (!source.moments.some((m) => m.id === id)) {
+      throw new PuzzlerError(`Annotated moment ${id} is not in this replay`, 400);
+    }
+    chosenIds.add(id);
+  }
+  // Also include representative moments covering every distinct scene kind & play action.
+  const seenBuckets = new Set<string>();
+  for (const moment of source.moments) {
+    if (chosenIds.size >= maxExamples) break;
+    const bucket = moment.scene.kind === "play"
+      ? `play:${moment.scene.action}`
+      : moment.scene.kind === "conversation"
+        ? `conversation:${moment.speech?.channelKind ?? "lobby"}`
+        : moment.scene.kind;
+    if (!seenBuckets.has(bucket)) {
+      seenBuckets.add(bucket);
+      chosenIds.add(moment.id);
+    }
+  }
+  // Ensure we also include the last play moment before results if space remains.
+  if (chosenIds.size < maxExamples) {
+    const lastPlay = source.moments.findLast((m) => m.scene.kind === "play");
+    if (lastPlay) chosenIds.add(lastPlay.id);
+  }
+  const sequences = new Set<number>();
+  for (const id of chosenIds) {
+    const seq = /^event-([1-9]\d{0,9})-[1-9]\d{0,4}$/.exec(id)?.[1];
+    if (!seq) throw new PuzzlerError("Invalid source event", 400);
+    sequences.add(Number(seq));
+  }
+  const loaded = await loadPackageMatch(db, source.gameId);
+  const artifact = await restoreCompetitionPackage(db, source.versionDigest, loaded.input.purpose);
+  try {
+    const t = schema.puzzlerEvents;
+    const allEvents = await db
+      .select()
+      .from(t)
+      .where(eq(t.gameId, source.gameId))
+      .orderBy(asc(t.sequence));
+    const eventBySeq = new Map(allEvents.map((row) => [row.sequence, row]));
+    const requestsByMomentId = new Map<string, SceneInput>();
+    for (const moment of source.moments) {
+      if (!chosenIds.has(moment.id)) continue;
+      const seq = Number(/^event-([1-9]\d{0,9})-[1-9]\d{0,4}$/.exec(moment.id)![1]);
+      const event = eventBySeq.get(seq);
+      const projected = event && (await projectionInput(db, loaded, artifact, source.audience, event));
+      if (projected?.request.kind === moment.scene.kind) {
+        requestsByMomentId.set(moment.id, projected.request);
+      } else if (annotatedSet.has(moment.id)) {
+        throw new PuzzlerError("This recording does not contain the selected source event");
+      }
+    }
+    return { requestsByMomentId, chosenIds };
+  } finally {
+    await artifact.dispose();
+  }
+}

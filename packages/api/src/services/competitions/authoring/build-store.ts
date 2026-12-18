@@ -8,6 +8,8 @@ import { schema, type DrizzleDB } from "../../../db";
 import { assertCompetitionOperator } from "../../puzzler/access";
 import { latestPublication } from "../../puzzler/presentation-index";
 import { presenterDraft, presenterFile, versionSource } from "../../puzzler/presenters";
+import { validatePresentationEditSource, type PresentationEditInput } from "../../puzzler/author-presentation";
+import { verifyPresentationAttachmentToken } from "../../puzzler/presentation-attachments";
 import { decodePuzzlerRequest } from "../../puzzler/operations";
 import { PuzzlerError } from "../../puzzler/journal";
 import { schedulePuzzlerJob } from "../../cloud-job-dispatcher";
@@ -43,7 +45,10 @@ export const activeBuild = inArray(builds.stage, [...active]);
 export const claimable = and(activeBuild, or(isNull(builds.ownerEpoch), lte(builds.leaseExpiresAt, sql`now()`)));
 export const lease = sql`now() + interval '120 seconds'`;
 
+export type BuildKind = "game" | "presentation_edit";
+
 export interface BuildRequest extends AuthorBrief {
+  kind?: BuildKind;
   requestId: string;
   maxBuildAttempts: number;
   maxBuildCostUsd?: number;
@@ -53,6 +58,8 @@ export interface BuildRequest extends AuthorBrief {
   models?: BuildRoleModels;
   reasoning?: Partial<BuildRoleReasoning>;
   resume?: { buildId: string; attempt: number; kind?: "submission" | "wip"; feedback?: string };
+  presentationEdit?: PresentationEditInput;
+  presentationEditTitle?: string;
 }
 const modelCatalogIdSchema = { type: "string", minLength: 1, maxLength: 120 };
 const reasoningEffortSchema = { enum: [...BUILD_REASONING_EFFORTS] };
@@ -74,6 +81,51 @@ export const buildControls = {
   maxBuildCostUsd: { type: "number", exclusiveMinimum: 0 },
   maxWorkspaceMinutes: { type: "integer", minimum: MIN_WORKSPACE_MINUTES, maximum: MAX_WORKSPACE_MINUTES },
 };
+const presentationEditAnnotationSchema = objectSchema({
+  momentId: { type: "string", minLength: 1, maxLength: 200 },
+  ordinal: { type: "integer", minimum: 1 },
+  label: { type: "string", maxLength: 240 },
+  note: { type: "string", maxLength: 4000 },
+  markupToken: { type: "string", minLength: 1, maxLength: 4096 },
+}, ["ordinal", "label", "markupToken"]);
+
+const presentationEditReferenceSchema = objectSchema({
+  label: { type: "string", maxLength: 240 },
+  token: { type: "string", minLength: 1, maxLength: 4096 },
+});
+
+const presentationEditRequestSchema = objectSchema({
+  requestId: { type: "string", minLength: 1, maxLength: 120 },
+  gameId: { type: "string", minLength: 1, maxLength: 200 },
+  versionDigest: digestSchema,
+  baseRevision: { type: "string", minLength: 1, maxLength: 12, pattern: "^(?:original|r[1-9][0-9]{0,8})$" },
+  sourceDigest: digestSchema,
+  audience: { enum: ["combined", "public"] },
+  generalFeedback: { type: "string", maxLength: 12000 },
+  annotations: { type: "array", maxItems: 20, items: presentationEditAnnotationSchema },
+  referenceImages: { type: "array", maxItems: 8, items: presentationEditReferenceSchema },
+  model: modelCatalogIdSchema,
+  reasoning: reasoningEffortSchema,
+  maxWorkspaceMinutes: { type: "integer", minimum: MIN_WORKSPACE_MINUTES, maximum: MAX_WORKSPACE_MINUTES },
+  maxBuildCostUsd: { type: "number", exclusiveMinimum: 0 },
+}, ["audience", "generalFeedback", "annotations", "referenceImages", "model", "reasoning", "maxWorkspaceMinutes", "maxBuildCostUsd"]);
+
+interface PresentationEditHttpBody {
+  requestId: string;
+  gameId: string;
+  versionDigest: string;
+  baseRevision: string;
+  sourceDigest: string;
+  audience?: "combined" | "public";
+  generalFeedback?: string;
+  annotations?: Array<{ momentId: string; ordinal?: number; label?: string; note: string; markupToken?: string }>;
+  referenceImages?: Array<{ label: string; token: string }>;
+  model?: string;
+  reasoning?: BuildRoleReasoning["rendering"];
+  maxWorkspaceMinutes?: number;
+  maxBuildCostUsd?: number;
+}
+
 const requestSchema = objectSchema({
   ...buildControls,
   brief: { type: "string", minLength: 1, maxLength: 8000 }, seatCount: competitionSeatCount,
@@ -127,6 +179,8 @@ export interface BuildCheckpoint {
   fuzzSummary?: StoredPayload<FuzzRolloutSummary>;
   roomAssets?: StoredPayload<StoredRoomAsset[]>;
   roomGenerationAttempted?: boolean;
+  presentationRevisionId?: string;
+  presentationRevisions?: Array<{ revisionId: string; createdAt: string }>;
   codex?: CodexWorkspace;
 }
 
@@ -215,17 +269,40 @@ async function summary(db: Pick<DrizzleDB, "select">, row: BuildRow) {
     ? Math.max(progress.estimatedCostUsd, liveSpendUsd)
     : progress.estimatedCostUsd;
   const sessionTitle = runtime?.sessionTitle ?? progress.sessionTitle;
-  return { id: row.id, stage: row.stage, createdAt: row.createdAt.toISOString(), versionDigest: row.versionDigest ?? undefined,
+  const kind: BuildKind = input.kind ?? "game";
+  const presentationEdit = input.presentationEdit
+    ? {
+        gameId: input.presentationEdit.gameId,
+        versionDigest: input.presentationEdit.versionDigest,
+        baseRevision: input.presentationEdit.baseRevision,
+        sourceDigest: input.presentationEdit.sourceDigest,
+        audience: input.presentationEdit.audience,
+        generalFeedback: input.presentationEdit.generalFeedback,
+        annotationCount: input.presentationEdit.annotations.length,
+        annotations: input.presentationEdit.annotations.map(ann => ({
+          momentId: ann.momentId,
+          ordinal: ann.ordinal,
+          label: ann.label,
+          note: ann.note,
+          hasMarkupImage: Boolean(ann.markupImage),
+        })),
+        referenceImageCount: input.presentationEdit.referenceImages?.length ?? 0,
+        revisionId: progress.presentationRevisionId,
+        revisions: progress.presentationRevisions,
+      }
+    : undefined;
+  return { id: row.id, kind, stage: row.stage, createdAt: row.createdAt.toISOString(), versionDigest: row.versionDigest ?? undefined,
     brief: input.brief, seatCount: input.seatCount, outcome: input.outcome, backgroundId: input.backgroundId,
     maxBuildAttempts: input.maxBuildAttempts + (progress.extraAttempts ?? 0), maxBuildCostUsd: effectiveMaxBuildCostUsd,
     maxWorkspaceMinutes: input.maxWorkspaceMinutes ?? DEFAULT_WORKSPACE_MINUTES,
     baseVersionDigest: input.baseVersionDigest,
     referenceVersionDigest: input.referenceVersionDigest, resume: input.resume,
+    presentationEdit,
     models: progress.models ?? input.models,
     reasoning: progress.reasoning ?? normalizeBuilderReasoning(input.reasoning),
     authoringPhase: progress.authoringPhase,
     sessionTitle,
-    title: design?.title, rules: design?.rules.map(rule => rule.text), checks, attempt: progress.calls.implement,
+    title: design?.title ?? input.presentationEditTitle, rules: design?.rules.map(rule => rule.text), checks, attempt: progress.calls.implement,
     estimatedCostUsd: displayedEstimatedCostUsd, unpricedAttempts: progress.unpricedAttempts + Number(!!(progress.pending || progress.codex?.pending) && !active.some(stage => stage === row.stage)),
     costBreakdown: costBreakdown.length > 0 ? costBreakdown : undefined,
     rooms: rooms && rooms.length > 0 ? rooms : undefined,
@@ -278,6 +355,149 @@ export async function createBuild(db: DrizzleDB, ownerId: string, body: unknown)
   if (input.outcome.kind === "selection" && input.outcome.count > input.seatCount) throw new PuzzlerError("Selection exceeds the number of players.", 400);
   if (input.baseVersionDigest && input.referenceVersionDigest) throw new PuzzlerError("Choose an example for a new game only.", 400);
   return admitBuild(db, ownerId, input);
+}
+
+/**
+ * Admits a unified `presentation_edit` Codex build session for an existing
+ * game version using one or more moment annotations (with optional marked-up
+ * PNG attachments in object storage) and/or general presentation guidance.
+ */
+export async function createPresentationEditBuild(db: DrizzleDB, ownerId: string, body: unknown) {
+  await assertCompetitionOperator(db, ownerId);
+  const raw = decodePuzzlerRequest<PresentationEditHttpBody>(presentationEditRequestSchema, body, "presentation edit");
+  const generalFeedback = raw.generalFeedback?.trim() || "";
+  const rawAnnotations = raw.annotations ?? [];
+  const rawReferences = raw.referenceImages ?? [];
+  if (!generalFeedback && rawAnnotations.length === 0) {
+    throw new PuzzlerError("Add at least one moment annotation or general feedback note.", 400);
+  }
+  if (raw.maxBuildCostUsd !== undefined && !Number.isFinite(raw.maxBuildCostUsd)) {
+    throw new PuzzlerError("Invalid build budget.", 400);
+  }
+  const annotations = rawAnnotations.map(item => {
+    const note = item.note.trim();
+    if (!note && !item.markupToken) {
+      throw new PuzzlerError("Each moment annotation must include a note or marked-up image.", 400);
+    }
+    const resolved = item.markupToken ? verifyPresentationAttachmentToken(ownerId, item.markupToken) : undefined;
+    return {
+      momentId: item.momentId,
+      ...(item.ordinal !== undefined ? { ordinal: item.ordinal } : {}),
+      ...(item.label?.trim() ? { label: item.label.trim() } : {}),
+      note: note || "See marked-up frame.",
+      ...(resolved ? {
+        markupImage: resolved.ref,
+        markupMimeType: resolved.mimeType,
+        markupWidth: resolved.width,
+        markupHeight: resolved.height,
+      } : {}),
+    };
+  });
+  const referenceImages = rawReferences.map((item, idx) => {
+    const resolved = verifyPresentationAttachmentToken(ownerId, item.token);
+    return {
+      label: item.label.trim() || `Reference ${idx + 1}`,
+      image: resolved.ref,
+      mimeType: resolved.mimeType,
+      width: resolved.width,
+      height: resolved.height,
+    };
+  });
+  const presentationEdit: PresentationEditInput = {
+    versionDigest: raw.versionDigest,
+    gameId: raw.gameId,
+    baseRevision: raw.baseRevision,
+    sourceDigest: raw.sourceDigest,
+    audience: raw.audience ?? "combined",
+    ...(generalFeedback ? { generalFeedback } : {}),
+    annotations,
+    ...(referenceImages.length > 0 ? { referenceImages } : {}),
+  };
+
+  // Validate target recording/revision/moments before creating any durable build row.
+  await validatePresentationEditSource(db, presentationEdit);
+  const { pkg } = await versionSource(db, raw.versionDigest);
+  const eligible = await eligibleBuilderModels(db);
+  if (!eligible.length) throw new PuzzlerError("The authoring model is unavailable in this environment.", 503);
+  const defaults = defaultBuilderModels(eligible)!;
+  const selectedRenderModel = raw.model ?? defaults.rendering;
+  const models = validateSelectedModels({
+    planning: defaults.planning,
+    engine: defaults.engine,
+    rendering: selectedRenderModel,
+    validator: defaults.validator,
+  }, eligible);
+  const reasoning = normalizeBuilderReasoning(raw.reasoning ? { rendering: raw.reasoning } : undefined);
+
+  const briefSummary = generalFeedback
+    || annotations.map(a => `${a.label ?? a.momentId}: ${a.note}`).join("\n");
+  const sessionTitle = annotations.length > 0
+    ? `${pkg.design.title} · Presentation (${annotations.length} ${annotations.length === 1 ? "moment" : "moments"})`
+    : `${pkg.design.title} · Presentation polish`;
+
+  const input: BuildRequest = {
+    kind: "presentation_edit",
+    requestId: raw.requestId,
+    brief: briefSummary.slice(0, 8000),
+    seatCount: pkg.catalog.seatCount,
+    outcome: pkg.catalog.outcome,
+    backgroundId: pkg.catalog.backgroundId ?? defaultCompetitionBackgroundId,
+    maxBuildAttempts: 3,
+    ...(raw.maxBuildCostUsd !== undefined ? { maxBuildCostUsd: raw.maxBuildCostUsd } : {}),
+    maxWorkspaceMinutes: raw.maxWorkspaceMinutes ?? DEFAULT_WORKSPACE_MINUTES,
+    baseVersionDigest: raw.versionDigest,
+    models,
+    reasoning,
+    presentationEdit,
+    presentationEditTitle: pkg.design.title,
+  };
+  const requestHash = canonicalDigest(input);
+  const identity = and(eq(builds.ownerId, ownerId), eq(builds.requestId, input.requestId));
+  let [row] = await db.select().from(builds).where(identity);
+  if (!row) {
+    const checkpoint = await storeJson<BuildCheckpoint>({
+      sessionTitle,
+      model: models.rendering,
+      models,
+      reasoning,
+      authoringPhase: "rendering",
+      calls: { design: 0, audit: 0, implement: 0 },
+      criticCalls: { engine: 0, visual: 0, render: 0 },
+      costBreakdown: [],
+      estimatedCostUsd: 0,
+      unpricedAttempts: 0,
+    });
+    const inputRef = await storeJson(input);
+    row = await db.transaction(async tx => {
+      await assertCompetitionOperator(tx, ownerId);
+      const [created] = await tx.insert(builds).values({
+        id: randomBytes(10).toString("hex"),
+        ownerId,
+        requestId: input.requestId,
+        requestHash,
+        stage: "authoring",
+        versionDigest: raw.versionDigest,
+        trialGameId: raw.gameId,
+        input: inputRef,
+        checkpoint,
+      }).onConflictDoNothing().returning();
+      if (created) {
+        await upsertBuildRuntime(tx, created.id, {
+          sessionTitle,
+          activeModel: models.rendering,
+          activeReasoning: reasoning.rendering,
+          liveStep: "Preparing presentation workspace",
+          lastActivityAt: new Date(),
+        });
+        await schedulePuzzlerJob(tx, "puzzler_build", created.id);
+      }
+      return created ?? (await tx.select().from(builds).where(identity))[0];
+    });
+  }
+  if (!row || row.requestHash !== requestHash) {
+    throw new PuzzlerError("That request ID was already used for a different presentation edit.");
+  }
+  return summary(db, row);
 }
 
 // Freeze the implementation and published presenter at admission. A later

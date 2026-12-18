@@ -12,7 +12,7 @@ import { HouseSelect, type HouseSelectOption } from "@/components/house-select";
 import { useAuth } from "@/hooks/use-auth";
 import { apiFetch, listAgents } from "@/lib/api";
 import { gameHref, gameResultsHref } from "@/lib/game-links";
-import { presentationEditorPath } from "@/lib/puzzler-replay-paths";
+import { presentationStudioPath } from "@/lib/puzzler-replay-paths";
 import {
   buildsPath,
   canPlayPuzzlerVersion,
@@ -41,18 +41,20 @@ import {
   isActiveBuild,
   stageBadgeTone,
   stageLabels,
-} from "./build-session-console";
+} from "./build-session-shared";
 import { PuzzlerMatchDiagnosticsPanel } from "./match-diagnostics";
-import { MatchForm } from "./puzzler-admin";
+import { MatchForm } from "./playtest-match-form";
 import { groupPuzzlerGames, outcomeLabel } from "./puzzler-directory";
+import { PuzzlerPresentationStudio } from "./puzzler-presentation-studio";
 
-export type PuzzlerWorkspaceSection = "overview" | "matches" | "play" | "builds";
-const sections: readonly PuzzlerWorkspaceSection[] = ["overview", "matches", "play", "builds"];
+export type PuzzlerWorkspaceSection = "overview" | "matches" | "play" | "presentation" | "builds";
+const sections: readonly PuzzlerWorkspaceSection[] = ["overview", "matches", "play", "presentation", "builds"];
 
 const sectionLabels: Record<PuzzlerWorkspaceSection, string> = {
   overview: "Overview",
   matches: "Matches",
   play: "Play",
+  presentation: "Presentation",
   builds: "Builds",
 };
 
@@ -593,13 +595,16 @@ export function PuzzlerGameWorkspace({
                             <Link className="underline hover:text-cyan-100" href={gameResultsHref(match.gameId)}>Results ↗</Link>
                           )}
                           {match.status === "completed" && (
-                            <Link className="font-medium text-cyan-100 underline hover:text-white" href={presentationEditorPath(match.gameId)}>
+                            <Link
+                              className="font-medium text-cyan-100 underline hover:text-white"
+                              href={presentationStudioPath(game.slug, { version: selectedVersion.digest, match: match.gameId })}
+                            >
                               Edit presentation
                             </Link>
                           )}
                           {canProduce && (
-                            <Link className="underline hover:text-cyan-100" href={`/admin/puzzler/${encodeURIComponent(match.gameId)}`}>
-                              Studio ↗
+                            <Link className="underline hover:text-cyan-100" href={`/admin/production?game=${encodeURIComponent(match.gameId)}`}>
+                              Production ↗
                             </Link>
                           )}
                           {match.status !== "completed" && (
@@ -673,7 +678,17 @@ export function PuzzlerGameWorkspace({
             )
           )}
 
-          {/* Tab 4: Builds */}
+          {/* Tab 4: Presentation */}
+          {activeSection === "presentation" && (
+            <PuzzlerPresentationStudio
+              slug={game.slug}
+              version={selectedVersion}
+              matches={matches}
+              builds={gameBuilds}
+            />
+          )}
+
+          {/* Tab 5: Builds */}
           {activeSection === "builds" && (
             <section aria-label="Linked build sessions" className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">

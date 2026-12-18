@@ -76,8 +76,10 @@ async function screenshot(html: string, width: number, height: number, destinati
     const input = join(directory, "frame.html");
     const output = join(directory, "frame.png");
     await writeFile(input, html);
-    execFileSync("chromium-headless-shell", [
-      "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking",
+    const browser = process.env.PUZZLER_PREVIEW_BROWSER || "chromium-headless-shell";
+    const headlessFlag = browser.includes("headless-shell") ? "--headless" : "--headless=new";
+    execFileSync(browser, [
+      headlessFlag, "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking",
       "--hide-scrollbars", "--force-device-scale-factor=1", "--virtual-time-budget=1000",
       "--user-data-dir=" + join(directory, "profile"), "--window-size=" + width + "," + height,
       "--screenshot=" + output, pathToFileURL(input).href,

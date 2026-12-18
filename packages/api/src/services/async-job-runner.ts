@@ -1393,7 +1393,6 @@ export async function executeAsyncJob(
     }
 
     case "puzzler_build":
-    case "puzzler_presentation_feedback":
     case "puzzler_replay":
     case "puzzler_portable_package": {
       const runtime = options.runtime ?? (process.env.HOUSE_RUNTIME_PLATFORM === "aws-lambda" ? "lambda" : "fargate");

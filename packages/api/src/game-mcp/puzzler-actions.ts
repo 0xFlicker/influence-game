@@ -11,16 +11,17 @@ import {
 import { readSceneAcceptedResult, readFrozenSource, readPuzzlerScenePage } from "../services/puzzler/scene-source";
 import { listPresentationRevisions, updatePresentation } from "../services/puzzler/revisions";
 import {
-  createPresentationFeedback,
-  cancelPresentationFeedback,
-  listPresentationFeedback,
-} from "../services/puzzler/feedback";
-import {
   listBuildCheckpoints,
   readBuildDraft,
   resumeBuild,
 } from "../services/competitions/authoring/build-checkpoints";
-import { createBuild, listBuilds, cancelBuild, readBuildBrief } from "../services/competitions/authoring/build-store";
+import {
+  createBuild,
+  createPresentationEditBuild,
+  listBuilds,
+  cancelBuild,
+  readBuildBrief,
+} from "../services/competitions/authoring/build-store";
 import {
   qualifyPortablePackage,
   releasePortablePackage,
@@ -53,16 +54,23 @@ function buildView(b: Awaited<ReturnType<typeof createBuild>>) {
     versionRef: b.versionDigest ? shortRef("v", b.versionDigest) : null,
   };
 }
-function feedbackView(j: Awaited<ReturnType<typeof createPresentationFeedback>>) {
+function feedbackView(b: Awaited<ReturnType<typeof createPresentationEditBuild>>) {
+  const status = b.stage === "review_ready"
+    ? "ready"
+    : b.stage === "cancelled"
+      ? "cancelled"
+      : b.stage === "failed" || b.stage === "needs_revision"
+        ? "failed"
+        : "running";
   return {
-    jobRef: shortRef("f", j.id),
-    status: j.status,
-    revisionId: j.revisionId,
-    failure: j.failure,
-    momentId: j.momentId,
-    cancelling: j.cancelling,
-    estimatedCostUsd: j.estimatedCostUsd,
-    unpricedAttempts: j.unpricedAttempts,
+    jobRef: shortRef("f", b.id),
+    status,
+    revisionId: b.presentationEdit?.revisionId ?? null,
+    failure: b.stage === "cancelled" ? null : (b.diagnostic ?? null),
+    momentId: b.presentationEdit?.annotations[0]?.momentId ?? "",
+    cancelling: b.stage === "interrupted",
+    estimatedCostUsd: b.estimatedCostUsd,
+    unpricedAttempts: b.unpricedAttempts,
   };
 }
 function editionView(index: Awaited<ReturnType<typeof listPresentationRevisions>>) {
@@ -160,15 +168,16 @@ async function perform(db: DrizzleDB, userId: string, name: PuzzlerToolName, arg
       const j = await qualifyPortablePackage(db, userId, v.digest);
       return { jobId: j.id, stage: j.stage, error: j.error };
     }
-    case "list_puzzler_feedback":
-      return { jobs: (await listPresentationFeedback(db, v.digest)).jobs.map(feedbackView) };
+    case "list_puzzler_feedback": {
+      const { builds } = await listBuilds(db, userId);
+      const jobs = builds.filter(b => b.kind === "presentation_edit" && b.versionDigest === v.digest);
+      return { jobs: jobs.map(feedbackView) };
+    }
     case "cancel_puzzler_feedback": {
-      const j = resolveRef(
-        (await listPresentationFeedback(db, v.digest)).jobs,
-        (j) => shortRef("f", j.id),
-        args.jobRef,
-      );
-      return feedbackView(await cancelPresentationFeedback(db, userId, j.id));
+      const { builds } = await listBuilds(db, userId);
+      const jobs = builds.filter(b => b.kind === "presentation_edit" && b.versionDigest === v.digest);
+      const j = resolveRef(jobs, (item) => shortRef("f", item.id), args.jobRef);
+      return feedbackView(await cancelBuild(db, userId, j.id));
     }
     case "create_puzzler_match": {
       const profiles = await castChoices(db, userId);
@@ -211,13 +220,16 @@ async function perform(db: DrizzleDB, userId: string, name: PuzzlerToolName, arg
     case "submit_puzzler_feedback": {
       const source = await readPuzzlerScenePage(db, gameId, { kind: args.audience ?? "combined" }, args.baseRevision);
       if (!source) throw new PuzzlerError("Preview this revision first. The picture is still preparing.");
-      const { versionRef: _v, recordingRef: _r, ...request } = args;
       return feedbackView(
-        await createPresentationFeedback(db, userId, {
-          ...request,
-          versionDigest: v.digest,
+        await createPresentationEditBuild(db, userId, {
+          requestId: args.requestId,
           gameId,
+          versionDigest: v.digest,
+          baseRevision: args.baseRevision,
           sourceDigest: source.sourceDigest,
+          audience: args.audience ?? "combined",
+          annotations: [{ momentId: args.momentId, note: args.feedback }],
+          ...(args.maxBuildCostUsd !== undefined ? { maxBuildCostUsd: args.maxBuildCostUsd } : {}),
         }),
       );
     }

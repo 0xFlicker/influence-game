@@ -4,7 +4,7 @@ import { Window } from "happy-dom";
 import { HouseSelect } from "@/components/house-select";
 import type { PuzzlerBuild, PuzzlerBuilderModel } from "@/lib/puzzler-api";
 import { buildDraft, BuildForm, buildRequest } from "./build-form";
-import { buildDisplayName, BuildSessionSummaryCard } from "./build-session-console";
+import { buildDisplayName } from "./build-session-shared";
 
 const globals = ["window", "document", "navigator", "HTMLElement", "Element", "Node", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "ResizeObserver"] as const;
 const original = new Map(globals.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
@@ -50,7 +50,6 @@ test("HouseSelect renders menuHeader as a non-option header and selects options 
   fireEvent.mouseDown(trigger);
   fireEvent.click(trigger);
   await waitFor(() => expect(mounted.getAllByRole("option")).toHaveLength(2));
-  // Header is visible in the menu, but is NOT rendered as a selectable/unselectable option!
   expect(mounted.getByText("Recent sessions (2)")).toBeDefined();
   const opts = mounted.getAllByRole("option");
   expect(opts.map(el => el.textContent)).toEqual([
@@ -95,65 +94,30 @@ test("BuildForm defaults to 45m workspace window and medium per-stage reasoning,
       onDiscard={() => {}}
     />,
   );
-  // Zero unstyled native <select> elements in the build form!
   expect(mounted.container.querySelectorAll("select")).toHaveLength(0);
   expect(mounted.getByRole("combobox", { name: "Engine implementation reasoning effort" })).toBeDefined();
   expect(mounted.getByRole("combobox", { name: "Workspace timeout" })).toBeDefined();
 });
 
-test("BuildSessionSummaryCard displays inferred sessionTitle (never raw prompt prefix) and opens fullscreen console", () => {
-  const onOpen = mock();
-  const onControl = mock();
-  const build: PuzzlerBuild = {
+test("buildDisplayName prefers sessionTitle and falls back cleanly for presentation_edit builds", () => {
+  const base: PuzzlerBuild = {
     id: "2ad4afbc5a0c3ca7ec58",
-    createdAt: new Date(Date.now() - 120_000).toISOString(),
-    stage: "authoring",
-    authoringPhase: "engine",
-    sessionTitle: "Holdout Bluff Protocol",
-    brief: "HOLD",
-    seatCount: 4,
+    kind: "presentation_edit",
+    createdAt: new Date().toISOString(),
+    stage: "review_ready",
+    authoringPhase: "rendering",
+    brief: "Show both cups",
+    seatCount: 2,
     outcome: { kind: "ranking" },
     backgroundId: "influence/rooms-v1/lobby",
-    maxBuildAttempts: 2,
-    maxBuildCostUsd: 5,
+    maxBuildAttempts: 3,
     maxWorkspaceMinutes: 45,
     attempt: 1,
-    estimatedCostUsd: 0.89,
+    estimatedCostUsd: 0.42,
     unpricedAttempts: 0,
-    live: {
-      sessionTitle: "Holdout Bluff Protocol",
-      workspaceId: "sess_1",
-      workspaceStatus: "active",
-      workspaceDeadlineAt: new Date(Date.now() + 25 * 60_000).toISOString(),
-      activeModel: "openai:gpt-6.1-terra",
-      activeReasoning: "high",
-      liveStep: "Running: ./house test",
-      liveLastCommand: "./house test",
-      liveItemCount: 12,
-      liveSpendUsd: 0.89,
-      liveTokens: { prompt: 12000, cached: 4000, completion: 1800, reasoning: 600 },
-      hasActivityLog: true,
-      hasTrace: false,
-      hasWipSnapshot: false,
-      updatedAt: new Date().toISOString(),
-    },
   };
-  expect(buildDisplayName(build)).toBe("Holdout Bluff Protocol");
-  const mounted = render(
-    <BuildSessionSummaryCard
-      build={build}
-      entries={[
-        { id: "c1", at: new Date().toISOString(), stage: "authoring", kind: "command", status: "in_progress", title: "./house test", command: "./house test" },
-      ]}
-      streamConnected={true}
-      busy={false}
-      onControl={onControl}
-      onOpenConsole={onOpen}
-    />,
+  expect(buildDisplayName(base)).toBe("Presentation edit session");
+  expect(buildDisplayName({ ...base, sessionTitle: "Poisoned Chalice · Presentation (2 moments)" })).toBe(
+    "Poisoned Chalice · Presentation (2 moments)",
   );
-  expect(mounted.getByText("Live SSE", { exact: false })).toBeDefined();
-  fireEvent.click(mounted.getByRole("button", { name: "+15m" }));
-  expect(onControl).toHaveBeenCalledWith({ action: "extend_time", addMinutes: 15 });
-  fireEvent.click(mounted.getByRole("button", { name: /Open full console/i }));
-  expect(onOpen).toHaveBeenCalledWith("stream");
 });

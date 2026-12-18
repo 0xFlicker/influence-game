@@ -4,13 +4,11 @@ import { dispatchPuzzlerJob, lockPuzzlerAdmission, puzzlerJobId, type PuzzlerLib
 import { runAuthorBuild } from "../competitions/authoring/build-worker";
 import { activeBuild, builds } from "../competitions/authoring/build-store";
 import { runNextPortablePackageJob } from "../competitions/portable-jobs";
-import { runFeedbackJob } from "./feedback";
 import { runReplayJob } from "./replay-jobs";
 
 const workers = {
   puzzler_build: runAuthorBuild,
   puzzler_portable_package: runNextPortablePackageJob,
-  puzzler_presentation_feedback: runFeedbackJob,
   puzzler_replay: runReplayJob,
 } satisfies Record<PuzzlerLibraryJobKind, unknown>;
 
@@ -48,7 +46,7 @@ export function startPuzzlerLibraryWorker(db: DrizzleDB, canClaim: () => boolean
     return async () => { clearTimeout(timer); await current; };
   }
   const close = [lane(["puzzler_replay"], 5_000),
-    lane(["puzzler_portable_package", "puzzler_build", "puzzler_presentation_feedback"], 30_000)];
+    lane(["puzzler_portable_package", "puzzler_build"], 30_000)];
   return { async stop() { stop.abort(); await Promise.all(close.map(finish => finish())); } };
 }
 
@@ -56,11 +54,6 @@ async function readJob(db: DrizzleDB, kind: PuzzlerLibraryJobKind, id: string) {
   if (kind === "puzzler_build") {
     return (await db.select({ status: builds.stage, lease: builds.leaseExpiresAt, active: activeBuild })
       .from(builds).where(eq(builds.id, id)))[0];
-  }
-  if (kind === "puzzler_presentation_feedback") {
-    const jobs = schema.puzzlerPresentationFeedback;
-    return (await db.select({ status: jobs.status, lease: jobs.leaseExpiresAt, active: inArray(jobs.status, ["queued", "running"]) })
-      .from(jobs).where(eq(jobs.id, id)))[0];
   }
   const jobs = kind === "puzzler_replay" ? schema.puzzlerReplayJobs : schema.puzzlerPackageJobs;
   return (await db.select({ status: jobs.stage, lease: jobs.leaseUntil, active: inArray(jobs.stage, ["queued", "running"]) })

@@ -276,13 +276,15 @@ export async function applyBuildControl(db: DrizzleDB, ownerId: string, id: stri
   }
 
   // action === "continue": Warm-resume (or auto-cold-reseed if container expired) a paused/timed-out build in place!
+  // Presentation-edit builds also support iterative warm follow-up directly from `review_ready`.
   if (control.action !== "continue") {
     throw new PuzzlerError("Unsupported build control action.", 400);
   }
-  if (!["needs_revision", "failed"].includes(row.stage)) {
+  const canContinueFromReviewReady = input.kind === "presentation_edit" && row.stage === "review_ready";
+  if (!["needs_revision", "failed"].includes(row.stage) && !canContinueFromReviewReady) {
     throw new PuzzlerError("Only a paused, timed-out, or stopped build can be continued.", 409);
   }
-  if (!progress.design || !progress.audit) {
+  if (input.kind !== "presentation_edit" && (!progress.design || !progress.audit)) {
     throw new PuzzlerError("This build stopped before design/audit completed. Use Edit and retry to start a new build.", 409);
   }
   if (control.model) {
@@ -350,7 +352,7 @@ export async function applyBuildControl(db: DrizzleDB, ownerId: string, id: stri
     await assertCompetitionOperator(tx, ownerId);
     const [fresh] = await tx.select().from(builds).where(and(eq(builds.id, id), eq(builds.ownerId, ownerId))).for("update");
     if (!fresh) throw new PuzzlerError("Build not found", 404);
-    if (!["needs_revision", "failed"].includes(fresh.stage)) {
+    if (!["needs_revision", "failed"].includes(fresh.stage) && !(input.kind === "presentation_edit" && fresh.stage === "review_ready")) {
       throw new PuzzlerError("Build state changed while continuing.", 409);
     }
     const sequence = fresh.head + 1;

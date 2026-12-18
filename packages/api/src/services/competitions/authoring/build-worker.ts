@@ -22,7 +22,9 @@ import { appendBuildActivity, readBuildRuntime, resolveEffectiveBudgetUsd, upser
 import { buildSession, type BuildSession, type CriticOutcome } from "./build-session";
 import { activeBuild, builds, checkpointBuild, claimable, lease, loadBuild, owned, revisionChanges, type BuildRow, type CriticGateStatus } from "./build-store";
 import { closeWorkspace } from "./codex-client";
-import { implementInSandbox, MAX_RENDER_ATTEMPTS } from "./codex-build";
+import { editPresentationInSandbox, implementInSandbox, MAX_RENDER_ATTEMPTS } from "./codex-build";
+import { renderMomentSnapshotPng } from "../../puzzler/author-presentation";
+import { PresenterValidationError, registerPresentationEditRevision } from "../../puzzler/revisions";
 import { recordPhaseCost, recordProviderAttemptCost } from "./cost-ledger";
 import {
   decodeEngineCriticReview, decodeVisualCriticReview, engineCriticTask, renderVisualCriticSnapshots,
@@ -520,11 +522,120 @@ async function work(db: DrizzleDB, claimed: BuildRow, signal: AbortSignal) {
   const session = buildSession(db, claimed, state, signal);
   try {
     if (claimed.stage === "interrupted") {
+      if (input.kind === "presentation_edit") {
+        await editPresentationInSandbox(db, session, state, signal);
+        return;
+      }
       if (!progress.design || !progress.audit) throw new Error("Missing interrupted build inputs");
       await implementInSandbox(db, session, state, await readJson(progress.design), await readJson(progress.audit), undefined, signal);
       return;
     }
     await assertCompetitionOperator(db, claimed.ownerId);
+    if (input.kind === "presentation_edit") {
+      const editSpec = input.presentationEdit;
+      if (!editSpec) throw new Error("Missing presentation edit inputs");
+      for (;;) {
+        signal.throwIfAborted();
+        const { stage } = session.current();
+        if (stage === "authoring") {
+          const resumeLater = await editPresentationInSandbox(db, session, state, signal);
+          if (resumeLater) return;
+        } else if (stage === "compiling" || stage === "checking") {
+          if (!progress.draft) {
+            await session.save("authoring");
+            continue;
+          }
+          try {
+            await appendBuildActivity(db, claimed.id, [{
+              id: `stage:present:validate:${Date.now()}`,
+              at: new Date().toISOString(),
+              stage: "checking",
+              phase: "rendering",
+              kind: "stage",
+              status: "in_progress",
+              title: "Validating revised presentation across the full recording",
+            }], { liveStep: "Validating revised presentation" });
+            const draft = await readJson(progress.draft);
+            signal.throwIfAborted();
+            const attemptNumber = (progress.presentationRevisions?.length ?? 0) + 1;
+            const { revisionId, previewSource } = await registerPresentationEditRevision(db, {
+              actorId: claimed.ownerId,
+              buildId: claimed.id,
+              attemptNumber,
+              versionDigest: editSpec.versionDigest,
+              gameId: editSpec.gameId,
+              baseRevision: editSpec.baseRevision,
+              sourceDigest: editSpec.sourceDigest,
+              audience: editSpec.audience,
+              momentIds: editSpec.annotations.map(a => a.momentId),
+              draft,
+            });
+            progress.presentationRevisionId = revisionId;
+            progress.presentationRevisions = [
+              ...(progress.presentationRevisions ?? []),
+              { revisionId, createdAt: new Date().toISOString() },
+            ];
+            delete progress.diagnostic;
+            // Render after-snapshots of up to 3 annotated (or first play) moments into the session gallery.
+            const previewMomentIds = Array.from(new Set(editSpec.annotations.map(a => a.momentId))).slice(0, 3);
+            if (previewMomentIds.length === 0) {
+              const firstPlay = previewSource.moments.find(m => m.scene.kind === "play") ?? previewSource.moments[0];
+              if (firstPlay) previewMomentIds.push(firstPlay.id);
+            }
+            const previewImages = [];
+            for (const mId of previewMomentIds) {
+              const png = await renderMomentSnapshotPng(db, previewSource, mId, 1280, 720).catch(() => null);
+              if (!png) continue;
+              const moment = previewSource.moments.find(m => m.id === mId);
+              previewImages.push({
+                id: `proposal-${revisionId}-${mId.replace(/[^a-zA-Z0-9_-]/g, "_")}`,
+                label: `Proposed ${revisionId} · #${moment?.ordinal ?? ""} ${moment?.scene.title || mId}`.trim(),
+                viewport: "desktop" as const,
+                width: 1280,
+                height: 720,
+                mimeType: "image/png",
+                ref: await storeImage(png, "image/png"),
+              });
+            }
+            await appendBuildActivity(db, claimed.id, [{
+              id: `stage:present:ready:${revisionId}`,
+              at: new Date().toISOString(),
+              stage: "review_ready",
+              phase: "rendering",
+              kind: "stage",
+              status: "completed",
+              title: `Presentation proposal ${revisionId} ready for review`,
+              text: "Compare Published vs Proposed in the Presentation tab, or send follow-up guidance here to refine it further.",
+              ...(previewImages.length > 0 ? { images: previewImages } : {}),
+            }], {
+              workspaceStatus: progress.codex ? "warm_paused" : "closed",
+              liveStep: `Proposal ${revisionId} ready for review`,
+              liveSpendMicrousd: Math.round(progress.estimatedCostUsd * 1_000_000),
+            });
+            await session.save("review_ready");
+            return;
+          } catch (error) {
+            if (!(error instanceof PresenterValidationError)) throw error;
+            progress.diagnostic = error.message.slice(0, 1600);
+            delete progress.draft;
+            await appendBuildActivity(db, claimed.id, [{
+              id: `gate:present:error:${Date.now()}`,
+              at: new Date().toISOString(),
+              stage: "checking",
+              phase: "rendering",
+              kind: "diagnostic",
+              status: "failed",
+              title: "Presentation validation failed · routing back to Codex",
+              text: progress.diagnostic,
+            }], { liveStep: "Validation failed · preparing repair" });
+            const renderAttempts = progress.criticCalls?.render ?? 0;
+            await session.save(renderAttempts < input.maxBuildAttempts + (progress.extraAttempts ?? 0) ? "authoring" : "needs_revision");
+          }
+        } else {
+          return;
+        }
+      }
+    }
     await session.recover();
     const base = input.baseVersionDigest ? await installedPortablePackage(db, input.baseVersionDigest) : undefined;
     let reviewFindings = progress.rejectedAudit && (await readJson(progress.rejectedAudit)).findings;
@@ -736,10 +847,11 @@ async function work(db: DrizzleDB, claimed: BuildRow, signal: AbortSignal) {
     }], { liveStep: "Build failed" });
     await session.save("failed", evidence);
   } finally {
-    // Only delete the hosted Codex container on terminal success or explicit cancellation.
-    // On timeout, pause, or needs_revision, keep the container warm for inspection and continuation!
+    // Only delete the hosted Codex container on terminal success (for full game builds) or explicit cancellation.
+    // On timeout, pause, needs_revision, or presentation_edit review_ready, keep the container warm for iterative steering!
     const finalStage = session.current().stage;
-    if (progress.codex && !session.current().ownerEpoch && (finalStage === "review_ready" || finalStage === "cancelled")) {
+    const keepWarmOnReviewReady = input.kind === "presentation_edit" && finalStage === "review_ready";
+    if (progress.codex && !session.current().ownerEpoch && (finalStage === "cancelled" || (finalStage === "review_ready" && !keepWarmOnReviewReady))) {
       await closeWorkspace(progress.codex.id);
       await upsertBuildRuntime(db, claimed.id, { workspaceStatus: "closed" }).catch(() => {});
     }

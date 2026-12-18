@@ -10,15 +10,17 @@ import { authorModel, isBuilderModelAvailable, type BuildReasoningEffort } from 
 import {
   appendBuildActivity, readBuildActivityDoc, readBuildPendingControls, readBuildRuntime, recordBuildTrace,
   resolveEffectiveBudgetUsd, saveBuildWipSnapshot, upsertBuildRuntime, writeBuildPendingControls,
+  type BuildActivityImage,
 } from "./build-runtime";
 import type { BuildSession } from "./build-session";
 import { builds, DEFAULT_WORKSPACE_MINUTES, type BuildCheckpoint, type loadBuild } from "./build-store";
 import {
   captureSessionTraces, closeWorkspace, codexSessions, HOSTED_WORKSPACE_IDLE_MINUTES, implementationRequest,
   openWorkspace, readLatestWipSnapshot, renderingRequest, runImplementation, salvageWipSnapshot,
-  updateWorkspaceModel, warmContinueRequest,
+  updateWorkspaceModel, warmContinueRequest, type CodexInputImage,
 } from "./codex-client";
 import { workspaceFiles, type WorkspaceRoomInfo } from "./codex-workspace";
+import { presentationEditRequest, presentationWorkspaceBundle } from "../../puzzler/author-presentation";
 import { recordPhaseCost, type BuildCostPhase, type BuildPhaseCostEntry } from "./cost-ledger";
 import type { CompetitionDesign, CompetitionDesignAudit } from "./types";
 
@@ -174,6 +176,85 @@ export async function implementInSandbox(
   }, signal);
 }
 
+export async function editPresentationInSandbox(
+  db: DrizzleDB,
+  session: BuildSession,
+  state: Awaited<ReturnType<typeof loadBuild>>,
+  signal: AbortSignal,
+) {
+  const { input, progress } = state;
+  if (!input.presentationEdit) throw new Error("Missing presentationEdit spec");
+  const buildId = session.current().id;
+  const [runtime, pendingControls] = await Promise.all([
+    readBuildRuntime(db, buildId),
+    readBuildPendingControls(db, buildId),
+  ]);
+  const targetModel = pendingControls?.nextModel ?? progress.models?.rendering ?? progress.model;
+  const targetReasoning: BuildReasoningEffort = pendingControls?.nextReasoning ?? progress.reasoning?.rendering ?? "medium";
+  const effectiveBudget = resolveEffectiveBudgetUsd(input.maxBuildCostUsd, runtime);
+  const hasWarmSession = Boolean(
+    progress.codex?.lastTurn
+    && (pendingControls?.steeringNote || runtime?.workspaceStatus === "warm_paused" || runtime?.workspaceStatus === "warm_timeout" || Boolean(progress.presentationRevisionId)),
+  );
+  const seedDraftRef = progress.wipDraft ?? progress.draft;
+  const effectiveDiagnostic = progress.diagnostic ?? pendingControls?.priorDiagnostic;
+
+  // Build workspace bundle lazily (and reuse its multimodal input images & activity thumbnails).
+  let cachedBundle: Awaited<ReturnType<typeof presentationWorkspaceBundle>> | null = null;
+  const loadBundle = async () => {
+    if (!cachedBundle) {
+      const seedDraft = seedDraftRef ? await readJson(seedDraftRef) : undefined;
+      cachedBundle = await presentationWorkspaceBundle(db, input.presentationEdit!, seedDraft);
+    }
+    return cachedBundle;
+  };
+
+  // Attach operator markup images on the first turn (or when reseeding a cold container).
+  const isFirstTurn = !progress.codex?.lastTurn;
+
+  return runCodexSubmission(db, session, {
+    ...state,
+    task: "presentation",
+    trackBuildRuntime: true,
+    model: targetModel,
+    reasoningEffort: targetReasoning,
+    maxWorkspaceMinutes: input.maxWorkspaceMinutes ?? DEFAULT_WORKSPACE_MINUTES,
+    costPhase: "rendering",
+    costLedger: progress.costBreakdown,
+    input: {
+      maxBuildCostUsd: effectiveBudget,
+      maxBuildAttempts: input.maxBuildAttempts + (progress.extraAttempts ?? 0),
+    },
+    useRenderCounter: true,
+    files: async () => (await loadBundle()).files,
+    inputImages: async workspaceReseeded => {
+      if (!isFirstTurn && !workspaceReseeded) return undefined;
+      const bundle = await loadBundle();
+      return bundle.inputImages.length > 0 ? bundle.inputImages : undefined;
+    },
+    turnActivityImages: async workspaceReseeded => {
+      if (!isFirstTurn && !workspaceReseeded) return undefined;
+      const bundle = await loadBundle();
+      return bundle.activityImages.length > 0 ? bundle.activityImages : undefined;
+    },
+    request: async workspaceReseeded => {
+      if (!workspaceReseeded && hasWarmSession) {
+        return warmContinueRequest("rendering", pendingControls?.steeringNote, effectiveDiagnostic);
+      }
+      return presentationEditRequest({
+        generalFeedback: input.presentationEdit!.generalFeedback,
+        annotationCount: input.presentationEdit!.annotations.length,
+        hasMarkupImages: input.presentationEdit!.annotations.some(a => Boolean(a.markupImage))
+          || Boolean(input.presentationEdit!.referenceImages?.length),
+        steeringNote: pendingControls?.steeringNote,
+      }, effectiveDiagnostic);
+    },
+    onTurnDispatched: pendingControls ? async () => {
+      await writeBuildPendingControls(db, buildId, null);
+    } : undefined,
+  }, signal);
+}
+
 export type CodexProgress = Pick<BuildCheckpoint, "codex" | "model" | "estimatedCostUsd" | "unpricedAttempts" | "draft" | "wipDraft" | "diagnostic">
   & Partial<Pick<BuildCheckpoint, "extraAttempts" | "authoringPhase" | "models" | "reasoning">>
   & { calls: { implement: number }; criticCalls?: { engine: number; visual: number; render: number } };
@@ -197,6 +278,8 @@ export async function runCodexSubmission(db: DrizzleDB, session: CodexSession, s
   costLedger?: BuildPhaseCostEntry[];
   useRenderCounter?: boolean;
   files: () => ReturnType<typeof workspaceFiles>;
+  inputImages?: (workspaceReseeded?: boolean) => Promise<readonly CodexInputImage[] | undefined>;
+  turnActivityImages?: (workspaceReseeded?: boolean) => Promise<readonly BuildActivityImage[] | undefined>;
   request: (workspaceReseeded?: boolean) => string | Promise<string>;
   onTurnDispatched?: () => Promise<void>;
 }, signal: AbortSignal) {
@@ -354,6 +437,7 @@ export async function runCodexSubmission(db: DrizzleDB, session: CodexSession, s
       await state.onTurnDispatched();
     }
     if (trackRuntime) {
+      const turnImages = state.turnActivityImages ? await state.turnActivityImages(workspaceReseeded) : undefined;
       await appendBuildActivity(db, buildId, [{
         id: `turn:start:${workspace.pending}`,
         at: new Date().toISOString(),
@@ -365,6 +449,7 @@ export async function runCodexSubmission(db: DrizzleDB, session: CodexSession, s
           ? `Dispatched rendering turn (pass ${progress.criticCalls?.render ?? 1})`
           : `Dispatched engine turn (attempt ${progress.calls.implement})`,
         text: `Model ${targetModel} · reasoning ${targetReasoning}`,
+        ...(turnImages && turnImages.length > 0 ? { images: [...turnImages] } : {}),
       }], {
         workspaceId: workspace.id,
         workspaceStatus: "active",
@@ -389,6 +474,7 @@ export async function runCodexSubmission(db: DrizzleDB, session: CodexSession, s
   let submission: Awaited<ReturnType<typeof runImplementation>>;
   try {
     const promptText = await state.request(workspaceReseeded);
+    const turnInputImages = state.inputImages ? await state.inputImages(workspaceReseeded) : undefined;
     submission = await runImplementation(
       client,
       workspace,
@@ -400,6 +486,7 @@ export async function runCodexSubmission(db: DrizzleDB, session: CodexSession, s
             stage: "authoring",
             phase: state.costPhase,
             initialItemCursor: initialActivityDoc?.lastCodexItemId,
+            ...(turnInputImages && turnInputImages.length > 0 ? { inputImages: turnInputImages } : {}),
             streamEvents: true,
             checkControls: async () => {
               const [runtime, [buildRow]] = await Promise.all([

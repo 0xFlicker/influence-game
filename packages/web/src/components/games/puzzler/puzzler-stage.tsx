@@ -1258,6 +1258,14 @@ function PuzzlerMomentView({
       ? { width: Math.round(viewport.width * 0.44), height: viewport.height }
       : viewport;
 
+  const actorName = actorSeat ? puzzlerSeatName(seats, actorSeat.id, scene.playerLabels) : "";
+  const trimmedTitle = scene.title.trim();
+  const playPanelTitle = actorName
+    ? trimmedTitle && trimmedTitle.toLowerCase() !== actorName.toLowerCase() && !trimmedTitle.toLowerCase().includes(actorName.toLowerCase())
+      ? `${trimmedTitle} · ${actorName}`
+      : actorName
+    : scene.title;
+
   return (
     <div
       data-puzzler-play="true"
@@ -1275,7 +1283,7 @@ function PuzzlerMomentView({
           playerLabels={scene.playerLabels}
           roomLabel={
             actorSeat
-              ? `${puzzlerSeatName(seats, actorSeat.id, scene.playerLabels)} · ${scene.action}`
+              ? `${actorName} · ${scene.action}`
               : `${scene.title} · ${scene.action}`
           }
           elapsedMs={elapsedMs}
@@ -1294,7 +1302,7 @@ function PuzzlerMomentView({
           className={`min-h-0 min-w-0 flex-1 overflow-hidden bg-[#080912]/90 p-3 ${isNarrow ? "border-t border-white/15" : "border-l border-white/15"}`}
         >
           <PuzzlerBoardPanel
-            title={actorSeat ? puzzlerSeatName(seats, actorSeat.id, scene.playerLabels) : scene.title}
+            title={playPanelTitle}
             actionBadge={scene.action}
             actionColor={actorId ? puzzlerSeatColor(seats, actorId) : "#efdaa7"}
             copy={scene.text}

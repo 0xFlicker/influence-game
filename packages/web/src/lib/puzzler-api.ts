@@ -73,27 +73,71 @@ export async function getPuzzlerSource(id: string, audience: "combined" | "publi
 const libraryPath = "/api/admin/puzzler";
 const versionPath = (digest: string) => `${libraryPath}/versions/${encodeURIComponent(digest)}`;
 export const revisionsPath = (gameId: string) => `${libraryPath}/matches/${encodeURIComponent(gameId)}/presentation-revisions`;
-export const feedbackPath = `${libraryPath}/feedback`;
+export const presentationEditsPath = `${libraryPath}/presentation-edits`;
+export const presentationEditAttachmentsPath = `${presentationEditsPath}/attachments`;
+export function momentSnapshotUrl(gameId: string, params: {
+  momentId: string;
+  revision?: string;
+  audience?: "combined" | "public";
+  width?: number;
+  height?: number;
+}) {
+  const query = new URLSearchParams({ momentId: params.momentId });
+  if (params.revision) query.set("revision", params.revision);
+  if (params.audience) query.set("audience", params.audience);
+  if (params.width) query.set("width", String(params.width));
+  if (params.height) query.set("height", String(params.height));
+  return resolveApiUrl(`${libraryPath}/matches/${encodeURIComponent(gameId)}/moment-snapshot?${query}`);
+}
 export interface PresentationEdition {
-  id: string; label: string; sourceDigest: string | null; published: boolean; everPublished: boolean;
+  id: string; label: string; sourceDigest: string | null; published: boolean; everPublished: boolean; buildId?: string;
 }
 export interface PresentationEditions {
   versionDigest: string; active: string; generation: number; revisions: PresentationEdition[];
 }
-export interface PresentationJob {
-  id: string; status: "queued" | "running" | "ready" | "failed" | "cancelled";
-  gameId: string; versionDigest: string; momentId: string; feedback: string; baseRevision: string;
-  sourceDigest: string; revisionId: string | null; failure: string | null; createdAt: string;
-  estimatedCostUsd: number; unpricedAttempts: number; submissions: number; cancelling: boolean;
-  audience: "combined" | "public"; maxBuildCostUsd?: number;
+export interface UploadedPresentationAttachment {
+  token: string;
+  mimeType: string;
+  width: number;
+  height: number;
+  byteLength: number;
 }
-export interface PresentationJobList { jobs: PresentationJob[]; unreadable?: number }
+export interface PresentationEditAnnotationPayload {
+  momentId: string;
+  ordinal?: number;
+  label?: string;
+  note: string;
+  markupToken?: string;
+}
+export interface PresentationEditCreatePayload {
+  requestId: string;
+  gameId: string;
+  versionDigest: string;
+  baseRevision: string;
+  sourceDigest: string;
+  audience?: "combined" | "public";
+  generalFeedback?: string;
+  annotations?: PresentationEditAnnotationPayload[];
+  referenceImages?: Array<{ label: string; token: string }>;
+  model?: string;
+  reasoning?: PuzzlerBuildReasoningEffort;
+  maxWorkspaceMinutes?: number;
+  maxBuildCostUsd?: number;
+}
 export const getPresentationEditions = (gameId: string, signal: AbortSignal) =>
   apiFetch<PresentationEditions>(revisionsPath(gameId), {signal, cache: "no-store"});
-export const getPresentationJobs = (versionDigest: string, signal: AbortSignal) =>
-  apiFetch<PresentationJobList>(`${versionPath(versionDigest)}/feedback`, {signal, cache: "no-store"});
-export const cancelPresentationJob = (jobId: string) =>
-  apiFetch<PresentationJob>(`${feedbackPath}/${encodeURIComponent(jobId)}/cancel`, {method: "POST"});
+export const uploadPresentationAttachment = (blob: Blob, signal?: AbortSignal) =>
+  apiFetch<UploadedPresentationAttachment>(presentationEditAttachmentsPath, {
+    method: "POST",
+    headers: { "Content-Type": blob.type || "image/png" },
+    body: blob,
+    signal,
+  });
+export const createPresentationEdit = (payload: PresentationEditCreatePayload) =>
+  apiFetch<PuzzlerBuild>(presentationEditsPath, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 export const updatePresentation = (gameId: string, action: "publish" | "discard", review: {
   revisionId: string; expectedGeneration: number; expectedVersionDigest: string; sourceDigest: string;
 }) => apiFetch<PresentationEditions>(`${revisionsPath(gameId)}/${action}`, {method: "POST", body: JSON.stringify(review)});
@@ -346,13 +390,35 @@ export interface PuzzlerBuildRequest extends PuzzlerBuildSettings {
   models?: PuzzlerBuildRoleModels;
   reasoning?: PuzzlerBuildRoleReasoning;
 }
+export interface PuzzlerPresentationEditSummary {
+  gameId: string;
+  versionDigest: string;
+  baseRevision: string;
+  sourceDigest: string;
+  audience: "combined" | "public";
+  generalFeedback?: string;
+  annotationCount: number;
+  annotations: Array<{
+    momentId: string;
+    ordinal?: number;
+    label?: string;
+    note: string;
+    hasMarkupImage: boolean;
+  }>;
+  referenceImageCount: number;
+  revisionId?: string;
+  revisions?: Array<{ revisionId: string; createdAt: string }>;
+}
+
 export interface PuzzlerBuild extends Omit<PuzzlerBuildRequest, "requestId"> {
   id: string; createdAt: string;
+  kind?: "game" | "presentation_edit";
   stage: "designing" | "specifying_tests" | "authoring" | "compiling" | "checking" | "review_ready" | "needs_revision" | "interrupted" | "failed" | "cancelled";
   authoringPhase?: "engine" | "engine_critic" | "rendering" | "visual_critic";
   versionDigest?: string;
   sessionTitle?: string;
   title?: string;
+  presentationEdit?: PuzzlerPresentationEditSummary;
   rules?: string[]; diagnostic?: string;
   checks?: {id: string; rules: string[]; steps: string[]}[];
   resume?: {buildId: string; attempt: number; kind?: "submission" | "wip"; feedback?: string};
@@ -534,5 +600,15 @@ export interface PuzzlerMatchDiagnostics {
 }
 export const getPuzzlerMatchDiagnostics = (id: string, signal?: AbortSignal) =>
   apiFetch<PuzzlerMatchDiagnostics>(`${libraryPath}/matches/${encodeURIComponent(id)}/diagnostics`, { signal, cache: "no-store" });
+export interface PuzzlerRecordingSummary {
+  gameId: string;
+  name: string;
+  status: "ready" | "running" | "interrupted" | "completed";
+  head?: number;
+  failure: string | null;
+  failureCount?: number;
+  createdAt: string;
+  canRelease: boolean;
+}
 export const getPuzzlerRecordings = (version: string, signal?: AbortSignal) =>
-  apiFetch<{ matches: { gameId: string; name: string; status: "ready" | "running" | "interrupted" | "completed"; head?: number; failure: string | null; failureCount?: number; createdAt: string; canRelease: boolean }[] }>(`${versionPath(version)}/recordings`, { signal });
+  apiFetch<{ matches: PuzzlerRecordingSummary[] }>(`${versionPath(version)}/recordings`, { signal });

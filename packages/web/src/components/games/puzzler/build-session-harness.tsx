@@ -37,8 +37,9 @@ import {
   stageBadgeTone,
   stageLabels,
   useBuildLiveFeed,
-} from "./build-session-console";
+} from "./build-session-shared";
 import { groupPuzzlerGames } from "./puzzler-directory";
+import { presentationStudioPath } from "@/lib/puzzler-replay-paths";
 
 const costFmt = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 4 });
 
@@ -627,7 +628,9 @@ export function PuzzlerBuildSessionPage({ buildId }: { buildId: string }) {
   const warm = live?.workspaceStatus === "warm_paused" || live?.workspaceStatus === "warm_timeout";
   const warmExpiresMs = live?.workspaceExpiresAt ? Date.parse(live.workspaceExpiresAt) : null;
   const warmRemainingMs = warmExpiresMs !== null ? Math.max(0, warmExpiresMs - now) : null;
-  const canContinue = ["needs_revision", "failed"].includes(build.stage);
+  const isPresentationEdit = build.kind === "presentation_edit";
+  const canContinue = ["needs_revision", "failed"].includes(build.stage)
+    || (isPresentationEdit && build.stage === "review_ready");
   const busy = controlMutation.isPending || cancelMutation.isPending;
 
   const games = groupPuzzlerGames(libraryQuery.data?.versions ?? []);
@@ -1018,7 +1021,7 @@ export function PuzzlerBuildSessionPage({ buildId }: { buildId: string }) {
       {tab === "session" && (
         <footer className="shrink-0 border-t border-white/10 bg-[#080a10] px-4 py-3 sm:px-6">
           <div className="mx-auto max-w-4xl">
-            {build.stage === "review_ready" ? (
+            {build.stage === "review_ready" && !isPresentationEdit ? (
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-400/25 bg-emerald-500/[0.06] px-4 py-3 text-sm">
                 <div>
                   <span className="font-medium text-emerald-100">Build ready for review.</span>
@@ -1049,6 +1052,31 @@ export function PuzzlerBuildSessionPage({ buildId }: { buildId: string }) {
                 <Link href="/admin/puzzler/builds/new" className="text-cyan-100 underline">Start new build</Link>
               </div>
             ) : (
+              <div className="space-y-2.5">
+                {isPresentationEdit && build.stage === "review_ready" && build.presentationEdit?.revisionId && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-400/30 bg-emerald-500/[0.08] px-4 py-2.5 text-xs">
+                    <div>
+                      <span className="font-semibold text-emerald-100">
+                        Proposal {build.presentationEdit.revisionId} ready for review.
+                      </span>
+                      <span className="ml-2 text-white/70">
+                        Compare Published vs Proposed in the Presentation tab, or send follow-up guidance below in this warm workspace.
+                      </span>
+                    </div>
+                    {linkedGame && (
+                      <Link
+                        href={presentationStudioPath(linkedGame.slug, {
+                          version: build.presentationEdit.versionDigest,
+                          match: build.presentationEdit.gameId,
+                          revision: build.presentationEdit.revisionId,
+                        })}
+                        className="influence-button-primary shrink-0 rounded-md px-3 py-1.5 text-xs font-medium"
+                      >
+                        Review &amp; publish {build.presentationEdit.revisionId} →
+                      </Link>
+                    )}
+                  </div>
+                )}
               <div className="rounded-2xl border border-white/15 bg-[#0e1018] p-3 shadow-lg">
                 {queuedSteering?.steeringNote && (
                   <div className="mb-2 flex items-center justify-between gap-2 rounded-lg bg-cyan-500/10 px-3 py-1.5 text-xs text-cyan-100">
@@ -1173,11 +1201,12 @@ export function PuzzlerBuildSessionPage({ buildId }: { buildId: string }) {
                         onClick={() => submitComposer("continue")}
                         className="influence-button-primary rounded-md px-3.5 py-1.5 text-xs font-medium disabled:opacity-50"
                       >
-                        {busy ? "Continuing…" : "Continue"}
+                        {busy ? "Continuing…" : isPresentationEdit && build.stage === "review_ready" ? "Refine proposal" : "Continue"}
                       </button>
                     )}
                   </div>
                 </div>
+              </div>
               </div>
             )}
           </div>
