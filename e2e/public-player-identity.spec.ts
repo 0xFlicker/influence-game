@@ -143,7 +143,8 @@ test.describe("local public player identity", () => {
         await composer.fill("A blue coat and gold rings");
         await page.getByRole("button", { name: "Send", exact: true }).click();
         await expect(signup).toBeVisible();
-        await expect(signup).toContainText("Create a free account for more House messages");
+        await expect(signup).toContainText("Bring your character to life");
+        await expect(signup).toContainText("Your draft stays right here.");
         await signup.getByRole("button", { name: "Close authentication" }).click();
         await expect(composer).toHaveValue("A blue coat and gold rings");
         await expect(page.getByRole("button", { name: "Revise Name", exact: true })).toContainText("Mira Vale");
@@ -359,7 +360,7 @@ test.describe("local public player identity", () => {
 
   test("agent selector supports reuse, retries, empty-agent creation and owned-seat roles", async ({ browser }) => {
     test.setTimeout(180_000);
-    const savedAgent = (id: string, name: string, personaKey: SavedAgent["personaKey"]): SavedAgent => ({ id, name, personaKey, avatarUrl: null, fullBodyReferenceUrl: "https://example.com/fixture-full-body.png", backstory: null, personality: "Fixture", strategyStyle: null, gamesPlayed: 3, gamesWon: 1, createdAt: "2026-09-01", updatedAt: "2026-09-01" });
+    const savedAgent = (id: string, name: string, personaKey: SavedAgent["personaKey"]): SavedAgent => ({ id, name, personaKey, avatarUrl: "https://example.com/fixture-avatar.png", fullBodyReferenceUrl: "https://example.com/fixture-full-body.png", backstory: null, personality: "Fixture", strategyStyle: null, gamesPlayed: 3, gamesWon: 1, createdAt: "2026-09-01", updatedAt: "2026-09-01" });
     for (const width of [1440, 390]) {
       const context = await identityContext(browser, { viewport: { width, height: width === 390 ? 844 : 1100 }, hasTouch: width === 390, isMobile: width === 390 });
       await context.addInitScript(token => localStorage.setItem("influence_session", token), fixture.completeJwt);
@@ -515,7 +516,11 @@ test.describe("local public player identity", () => {
     test.setTimeout(120_000);
     for (const width of [1440, 390]) {
       const context = await identityContext(browser, { viewport: { width, height: 1000 } });
-      await context.addInitScript(token => localStorage.setItem("influence_session", token), fixture.completeJwt);
+      await context.addInitScript((token) => {
+        if (!localStorage.getItem("influence_session")) {
+          localStorage.setItem("influence_session", token);
+        }
+      }, withJwtClaims(fixture.completeJwt, { roles: ["gamer"], perms: [] }));
       const page = await context.newPage();
       let permissions: string[] = [];
       const full = new Set<string>();
@@ -548,6 +553,10 @@ test.describe("local public player identity", () => {
         await expect(page.locator(".episode-card")).toHaveCount(2);
         await expect(page.locator(".episode-management")).toHaveCount(0);
         permissions = ["start_game", "fill_game", "stop_game", "hide_game"];
+        await page.evaluate(
+          (token) => localStorage.setItem("influence_session", token),
+          withJwtClaims(fixture.completeJwt, { roles: ["gamer"], perms: permissions }),
+        );
         await page.reload({ waitUntil: "networkidle" });
         await page.getByLabel("Game category", { exact: true }).selectOption("custom");
         for (const kind of ["werewolf", "influence"]) {
@@ -1329,7 +1338,11 @@ test.describe("local public player identity", () => {
           await page.screenshot({ path: "/tmp/agent-crop-mobile.png", fullPage: false });
         }
         await dialog.getByRole("button", { name: "Confirm", exact: true }).click();
-        await expect(page.getByRole("dialog")).toBeHidden();
+        await expect(dialog).toBeHidden();
+        const reviewDialog = page.getByRole("dialog", { name: "Review character", exact: true });
+        await expect(reviewDialog).toBeVisible();
+        await reviewDialog.getByRole("button", { name: "Back", exact: true }).click();
+        await expect(reviewDialog).toBeHidden();
         expect(exported).not.toBeNull();
         if (viewport.width < 500) {
           expect(Number(exported?.["x"])).toBeGreaterThan(0.2);
@@ -1725,6 +1738,14 @@ async function authenticatedContext(
   return context;
 }
 
+function withJwtClaims(token: string, claims: Record<string, unknown>): string {
+  const parts = token.split(".");
+  if (parts.length !== 3) throw new Error("Expected a 3-segment JWT fixture");
+  const payload = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")) as Record<string, unknown>;
+  const encoded = Buffer.from(JSON.stringify({ ...payload, ...claims }), "utf8").toString("base64url");
+  return `${parts[0]}.${encoded}.${parts[2]}`;
+}
+
 async function routeAuthAccountOverride(
   page: Page,
   getOverride: () => Record<string, unknown>,
@@ -1744,10 +1765,21 @@ async function routeAuthAccountOverride(
       return;
     }
     const payload = await response.json() as Record<string, unknown>;
+    const override = getOverride();
+    const user = payload.user && typeof payload.user === "object"
+      ? { ...(payload.user as Record<string, unknown>), ...override }
+      : payload.user;
     const account = payload.account && typeof payload.account === "object"
-      ? { ...(payload.account as Record<string, unknown>), ...getOverride() }
+      ? { ...(payload.account as Record<string, unknown>), ...override }
       : payload.account;
-    await route.fulfill({ response, json: { ...payload, account } });
+    await route.fulfill({
+      response,
+      json: {
+        ...payload,
+        ...(user !== undefined ? { user } : {}),
+        ...(account !== undefined ? { account } : {}),
+      },
+    });
   });
 }
 
