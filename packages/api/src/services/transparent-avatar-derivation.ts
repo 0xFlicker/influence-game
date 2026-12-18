@@ -15,6 +15,7 @@ import { draftImageHash } from "./agent-draft-images.js";
 import { publishCharacterArtBytes, savedCharacterArtHash } from "./character-art-save.js";
 import { readVisualProfileImage } from "./visual-game-assets.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
+import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 
 function sameArtworkUrl(left: string | null | undefined, right: string | null | undefined): boolean {
   if (!left || !right) return false;
@@ -312,6 +313,7 @@ export async function deriveTransparentAvatarForAcceptedProfile(
         })
         .where(eq(schema.characterCutouts.id, target.id))
         .catch(() => {});
+      fireAndForgetAsyncJob("character_cutout_dispatch", target.id, { delaySeconds: 15 });
     }
     console.error("[character-art] Accepted-profile portrait derivation scheduled for retry", {
       agentProfileId,

@@ -12,6 +12,7 @@ import { contentSnapshot } from "../services/agent-content-submissions.js";
 import { hasCharacterTransparency } from "../services/character-transparency.js";
 import { isSavedCharacterArt, publishCharacterArtBytes } from "../services/character-art-save.js";
 import * as publicProjections from "../services/public-read-projections.js";
+import * as cloudDispatcher from "../services/cloud-job-dispatcher.js";
 import * as storageLib from "../lib/storage.js";
 import { readAgentTransparentArtwork } from "../services/agent-transparent-bodies.js";
 import { readWerewolfCastingPlayers } from "../services/werewolf-cast.js";
@@ -604,6 +605,10 @@ test("transient avatar payload read failure during screening acceptance reopens 
   const refreshSpy = spyOn(publicProjections, "refreshPublicProjectionsBestEffort").mockImplementation(async (_db, transition) => {
     refreshCalls.push(transition as unknown as Record<string, unknown>);
   });
+  const dispatchCalls: Array<{ kind: string; targetId: string }> = [];
+  const dispatchSpy = spyOn(cloudDispatcher, "fireAndForgetAsyncJob").mockImplementation((kind, targetId) => {
+    dispatchCalls.push({ kind, targetId });
+  });
 
   try {
     const published = await publishScreenedAgent(db, revisionId);
@@ -611,10 +616,11 @@ test("transient avatar payload read failure during screening acceptance reopens 
     // Projection refresh still ran despite transient avatar read error
     expect(refreshCalls).toContainEqual({ kind: "agent_profile_updated", agentId, ownerUserId: userId });
 
-    // Ready cutout was reopened for automatic retry
+    // Ready cutout was reopened and a character_cutout_dispatch wakeup was enqueued for Lambda retry
     const [reopenedJob] = await db.select().from(schema.characterCutouts).where(eq(schema.characterCutouts.id, job.id));
     expect(reopenedJob?.artSavedAt).toBeNull();
     expect(reopenedJob?.saveError).toContain("Simulated transient avatar read failure");
+    expect(dispatchCalls).toContainEqual({ kind: "character_cutout_dispatch", targetId: job.id });
 
     // Once transient error clears, savePendingCharacterArt finishes portrait derivation
     readSpy.mockRestore();
@@ -625,5 +631,6 @@ test("transient avatar payload read failure during screening acceptance reopens 
   } finally {
     readSpy.mockRestore();
     refreshSpy.mockRestore();
+    dispatchSpy.mockRestore();
   }
 });
