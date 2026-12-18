@@ -117,7 +117,7 @@ describe("site Open Graph and Twitter metadata", () => {
       "/updates/2026-07-01-inside-the-house-agentic-architecture",
     );
     const svgOnlyOg = svgOnlyMeta.openGraph as { images?: Array<{ url: string; width?: number; height?: number }> };
-    expect(svgOnlyOg.images?.[0]?.url).toBe("/social/house-og.png");
+    expect(svgOnlyOg.images?.[0]?.url).toBe("/static/social/house-og.png");
     expect(svgOnlyOg.images?.[0]?.width).toBe(1200);
     expect(svgOnlyOg.images?.[0]?.height).toBe(630);
 
@@ -126,7 +126,7 @@ describe("site Open Graph and Twitter metadata", () => {
       params: Promise.resolve({ slug: "2026-07-10-seasons-dual-crowns" }),
     });
     const textOnlyOg = textOnlyMeta.openGraph as { images?: Array<{ url: string }> };
-    expect(textOnlyOg.images?.[0]?.url).toBe("/social/house-og.png");
+    expect(textOnlyOg.images?.[0]?.url).toBe("/static/social/house-og.png");
 
     const missing = await updatePostMetadata({
       params: Promise.resolve({ slug: "does-not-exist" }),
@@ -188,6 +188,19 @@ describe("site Open Graph and Twitter metadata", () => {
     for (const [meta, path] of staticPages) {
       expectCompleteOgAndTwitter(meta, path);
     }
+
+    const firstImageUrl = (meta: Metadata) => {
+      const images = meta.openGraph?.images;
+      const first = Array.isArray(images) ? images[0] : images;
+      return typeof first === "string" ? first : first && typeof first === "object" && "url" in first ? String(first.url) : undefined;
+    };
+
+    expect(firstImageUrl(homeMetadata)).toBe("/static/social/house-og.png");
+    expect(firstImageUrl(season1CreateMetadata)).toBe("/static/social/season-1-create-og.png");
+    expect(firstImageUrl(agentsCreateMetadata)).toBe("/static/social/season-1-create-og.png");
+    expect(firstImageUrl(season1Metadata)).toBe("/static/social/season-1-og.png");
+    expect(firstImageUrl(seasonsMetadata)).toBe("/static/social/season-1-og.png");
+    expect(firstImageUrl(gamesFreeMetadata)).toBe("/static/social/season-1-og.png");
   });
 
   test("dynamic public pages emit tailored OG, Twitter, and canonical metadata", async () => {
