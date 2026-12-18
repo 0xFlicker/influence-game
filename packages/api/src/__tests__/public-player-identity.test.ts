@@ -1,9 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import {
+  DEFAULT_GUEST_DISPLAY_NAME,
   PUBLIC_PLAYER_HANDLE_MAX_LENGTH,
   PUBLIC_PLAYER_HANDLE_RESERVED_NAMES,
   PUBLIC_PLAYER_HANDLE_RESERVED_SET_VERSION,
   classifyPublicIdentityOnboarding,
+  defaultGuestHandleForPublicId,
+  isDefaultGuestHandle,
+  isDefaultGuestIdentity,
   isPublicPlayerHandleConflict,
   isUuidShapedPublicIdentity,
   normalizePublicPlayerHandle,
@@ -216,6 +220,35 @@ describe("public identity onboarding timestamp policy", () => {
     })).toEqual({
       state: "required",
       diagnosticCode: "created_at_invalid",
+    });
+  });
+
+  test("classifies auto-assigned default guest identities as deferrable", () => {
+    const publicId = "9f245320-e56a-4d4e-8b29-b762f9a09a26";
+    expect(defaultGuestHandleForPublicId(publicId)).toBe("guest-9f245320");
+    expect(defaultGuestHandleForPublicId(publicId, 1)).toBe("guest-9f245320-2");
+    expect(isDefaultGuestHandle(publicId, "guest-9f245320")).toBe(true);
+    expect(isDefaultGuestHandle(publicId, "guest-9f245320-2")).toBe(true);
+    expect(isDefaultGuestHandle(publicId, "guest-11111111")).toBe(false);
+    expect(isDefaultGuestIdentity({
+      publicId,
+      displayName: DEFAULT_GUEST_DISPLAY_NAME,
+      handle: "guest-9f245320",
+    })).toBe(true);
+    expect(isDefaultGuestIdentity({
+      publicId,
+      displayName: "Flick",
+      handle: "guest-9f245320",
+    })).toBe(false);
+    expect(classifyPublicIdentityOnboarding({
+      hasSafeDisplayName: true,
+      handle: "guest-9f245320",
+      isDefaultGuest: true,
+      createdAt: cutoff,
+      cutoff,
+    })).toEqual({
+      state: "deferrable",
+      diagnosticCode: null,
     });
   });
 

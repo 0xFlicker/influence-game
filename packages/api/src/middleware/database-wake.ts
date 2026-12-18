@@ -72,18 +72,27 @@ export function isDeferredDatabaseWakePath(
   hasCursor = false,
   hasCampaignCookie = false,
 ): boolean {
-  // Anonymous agent creation checks input validity, LLM config, and DynamoDB
-  // cooldown before touching PostgreSQL; wake DB only when dispatching.
-  if (path === "/api/agent-profiles/anonymous" && method === "POST") {
+  // Anonymous agent creation checks input validity, Turnstile human
+  // verification, LLM config, and DynamoDB cooldown before touching
+  // PostgreSQL; wake DB only when explicitly needed (or asynchronously via visual-design).
+  if (
+    method === "POST"
+    && (
+      path === "/api/agent-profiles/anonymous"
+      || path === "/api/agent-profiles/anonymous/warm"
+      || path === "/api/agent-profiles/anonymous/visual-design"
+    )
+  ) {
     return true;
   }
   // Auth signup/login entry points validate provider JWTs, Turnstile human
-  // verification, and S3 signup projections before touching PostgreSQL so
-  // unverified probes/bots never wake a 0-ACU Aurora cluster.
+  // verification, DynamoDB campaign sessions, and S3 signup projections before
+  // touching PostgreSQL so unverified probes/bots or campaign landings never wake Aurora.
   if (
     method === "POST"
     && (
       path === "/api/auth/signup-warm"
+      || path === "/api/auth/signup-campaign/session"
       || path === "/api/auth/managed/create"
       || path === "/api/auth/login"
       || path === "/api/auth/farcaster/login"
@@ -137,10 +146,11 @@ export function isDeferredDatabaseWakePath(
     || /^\/api\/agent-profiles\/images\/[a-f0-9]{64}$/i.test(path)
     || /^\/api\/agent-profiles\/voice-samples\/[^/]+\/[^/]+$/.test(path)
     || path === "/api/auth/invite-required"
-    || (path === "/api/auth/signup-availability" && !hasCampaignCookie)
+    || path === "/api/auth/signup-availability"
   ) {
     return true;
   }
+  void hasCampaignCookie;
   // Completed public game viewer, replay, postgame, audio & media endpoints check S3 read projections first.
   if (
     /^\/api\/games\/[^/]+(?:\/(?:results|episode|cuts|alliances|retrospective|visual|transcript|presentation|replay-watch-frames|watch-intelligence|postgame\/(?:brief|jury|turning-points|highlights|media)|postgame\/players\/[^/]+\/summary|visual\/artifacts\/[^/]+|audio(?:\/[^/]+)?))?$/.test(path)

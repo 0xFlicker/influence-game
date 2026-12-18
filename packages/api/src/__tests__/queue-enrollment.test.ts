@@ -298,6 +298,31 @@ describe("queue enrollment service", () => {
     expect(draw.seat.agentProfileId).toBe("body-gate");
   });
 
+  test("new game and Daily Free entries reject uncropped full-body fallback avatars until portrait crop is confirmed", async () => {
+    const rawBody = "/api/uploads/local?key=uncropped-body.png";
+    await insertAgent(db, { id: "uncropped-agent", userId: USER_A_ID, name: "Uncropped Agent" });
+    await insertGame(db, { id: "crop-game", slug: "crop-game", status: "waiting", maxPlayers: 4 });
+    await db.update(schema.agentProfiles).set({
+      fullBodyReferenceUrl: rawBody,
+      avatarUrl: rawBody,
+      portraitCrop: null,
+      headPosition: null,
+    }).where(eq(schema.agentProfiles.id, "uncropped-agent"));
+
+    await expect(joinQueue(db, { userId: USER_A_ID }, { queueType: "daily-free", agentId: "uncropped-agent" }))
+      .rejects.toMatchObject({ code: "portrait_crop_required", statusCode: 409 });
+    await expect(joinQueue(db, { userId: USER_A_ID }, { queueType: "open-game", agentId: "uncropped-agent", gameIdOrSlug: "crop-game" }))
+      .rejects.toMatchObject({ code: "portrait_crop_required", statusCode: 409 });
+
+    await db.update(schema.agentProfiles).set({
+      avatarUrl: "/api/uploads/local?key=cropped-headshot.png",
+      portraitCrop: { sourceUrl: rawBody, x: 0.3, y: 0.03, width: 0.4, height: 0.27 },
+    }).where(eq(schema.agentProfiles.id, "uncropped-agent"));
+
+    const queued = await joinQueue(db, { userId: USER_A_ID }, { queueType: "daily-free", agentId: "uncropped-agent" });
+    expect(queued.queue.status).toBe("queued");
+  });
+
   test("MCP and REST share the same per-owner limit for open games", async () => {
     await insertAgent(db, { id: "agent-owner-first", userId: USER_A_ID, name: "First Owner Agent" });
     await insertAgent(db, { id: "agent-owner-second", userId: USER_A_ID, name: "Second Owner Agent" });

@@ -3168,11 +3168,13 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     expect(availHit.headers.get(PROJECTION_HEADER)).toBe("hit");
     expect(availHit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
 
+    // Invalid/malformed campaign cookies stay zero-DB and serve the cached signup bucket projection.
     const availWithCookie = await liveAuthApp.request("http://localhost/api/auth/signup-availability", {
       headers: { Cookie: "house_signup_campaign=promo-token" },
     });
     expect(availWithCookie.status).toBe(200);
-    expect(availWithCookie.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(availWithCookie.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(availWithCookie.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
   });
 
   test("refreshes games catalog and overview on live Influence watch-summary updates and expires active-game snapshots after TTL while keeping idle catalogs indefinitely cached", async () => {

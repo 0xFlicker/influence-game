@@ -82,7 +82,7 @@ const REVIEWED_CLAIM_CLEANUP_MIGRATIONS = new Map([
   // Retires pre-unification Puzzler staging matches/competitions (`game_kind = 'puzzler'` only)
   // prior to the unified House presentation, audio/music, thinking, and multi-model builder rollout.
   // Never touches Influence or Werewolf rows. Pin the exact SQL so any widening fails policy review.
-  ["0213_retire_legacy_puzzler_pre_unification.sql", "99f084bbba19c60f5674b8002ecf36294dd5486bc8cc44c0a40f4d0a0b827dc9"],
+  ["0214_retire_legacy_puzzler_pre_unification.sql", "99f084bbba19c60f5674b8002ecf36294dd5486bc8cc44c0a40f4d0a0b827dc9"],
 ]);
 
 // Pin each reviewed removal's entire SQL file so any edit or additional

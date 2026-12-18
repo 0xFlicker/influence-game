@@ -7,7 +7,7 @@ import {
 } from "@floating-ui/react";
 import styles from "./model-combobox.module.css";
 
-export function ModelCombobox({ label, value, options, onChange, onOpen, inputRef, disabled = false, hideLabel = false }: {
+export function ModelCombobox({ label, value, options, onChange, onOpen, inputRef, disabled = false, hideLabel = false, showIdentifier = true }: {
   label: string;
   value: string;
   options: readonly { value: string; label: string; detail?: string; disabled?: boolean }[];
@@ -16,6 +16,7 @@ export function ModelCombobox({ label, value, options, onChange, onOpen, inputRe
   inputRef?: Ref<HTMLInputElement>;
   disabled?: boolean;
   hideLabel?: boolean;
+  showIdentifier?: boolean;
 }) {
   const id = useId();
   const input = useRef<HTMLInputElement>(null);
@@ -105,7 +106,7 @@ export function ModelCombobox({ label, value, options, onChange, onOpen, inputRe
         })} ref={element => { list.current[index] = element; }} role="option" aria-selected={option.value === value} aria-disabled={option.disabled || undefined}
           id={`${id}-option-${index}`} data-active={activeIndex === index || undefined} className={styles.option}>
           <span className={styles.check} aria-hidden="true">{option.value === value ? "✓" : ""}</span>
-          <span className={styles.name}>{option.label}{option.value !== "default" && <span className={styles.identifier}>{option.value}</span>}
+          <span className={styles.name}>{option.label}{showIdentifier && option.value !== "default" && <span className={styles.identifier}>{option.value}</span>}
             {option.detail && <span className={styles.detail}>{option.detail}</span>}</span>
         </div>)}
         {matches.length === 0 && <div className={styles.empty} role="status">No matching models.</div>}

@@ -92,6 +92,9 @@ describe("sitemap", () => {
 
     expect(urls).toContain("https://thehouse.game");
     expect(urls).toContain("https://thehouse.game/games");
+    expect(urls).toContain("https://thehouse.game/season-1");
+    expect(urls).toContain("https://thehouse.game/season-1/create");
+    expect(urls).toContain("https://thehouse.game/season-1/ai");
     expect(urls).toContain("https://thehouse.game/rules?game=werewolf");
     expect(urls).toContain("https://thehouse.game/seasons?season=season-0");
     expect(urls).toContain("https://thehouse.game/games/season/season-0");

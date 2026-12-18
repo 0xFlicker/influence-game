@@ -517,6 +517,11 @@ export interface HouseActionWakeStatusProps {
   extendedDetail?: string;
   thresholds?: ColdStartThresholds;
   /**
+   * Compact single-band treatment (~72px) for tight auth modals where the status
+   * bar shares a fixed-height dock with Cloudflare Turnstile and errors.
+   */
+  compact?: boolean;
+  /**
    * Keeps a geometry-matched CSS Grid slot mounted while `active` is false so
    * toggling between idle/error and in-flight saving produces 0px layout shift.
    */
@@ -541,6 +546,7 @@ export function HouseActionWakeStatus({
   extendedTitle = "Almost ready…",
   extendedDetail = "Still opening the doors after quiet hours. This will finish automatically once online.",
   thresholds = DEFAULT_COLD_START_THRESHOLDS,
+  compact = false,
   reserveSpace = false,
   idleContent,
 }: HouseActionWakeStatusProps) {
@@ -554,6 +560,7 @@ export function HouseActionWakeStatus({
       extendedTitle={extendedTitle}
       extendedDetail={extendedDetail}
       thresholds={thresholds}
+      compact={compact}
     />
   ) : null;
 
@@ -566,9 +573,13 @@ export function HouseActionWakeStatus({
       className={styles.actionWakeReservedSlot}
       data-testid="house-action-wake-slot"
       data-active={active ? "true" : "false"}
+      data-compact={compact ? "true" : "false"}
     >
-      <div className={`${styles.actionWakeCard} ${styles.actionWakeReserveGhost}`} aria-hidden="true">
-        <div className={styles.actionWakeLayout}>
+      <div
+        className={`${styles.actionWakeCard} ${compact ? styles.actionWakeCardCompact : ""} ${styles.actionWakeReserveGhost}`}
+        aria-hidden="true"
+      >
+        <div className={compact ? styles.actionWakeCompactLayout : styles.actionWakeLayout}>
           <HouseWakeEmblem size="sm" stage="initial" />
           <div className={styles.actionWakeBody}>
             <div className={styles.actionWakeTop}>
@@ -588,9 +599,11 @@ export function HouseActionWakeStatus({
             >
               <p className={styles.actionWakeDetail}>{initialDetail}</p>
             </div>
-            <div className={styles.actionWakeCadence}>
-              <HouseWakeCadence stage="initial" labels={steps} />
-            </div>
+            {!compact && (
+              <div className={styles.actionWakeCadence}>
+                <HouseWakeCadence stage="initial" labels={steps} />
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -608,12 +621,14 @@ function ActiveHouseActionWakeStatus({
   extendedTitle,
   extendedDetail,
   thresholds,
+  compact,
 }: Omit<HouseActionWakeStatusProps, "active" | "reserveSpace" | "idleContent"> & {
   wakingTitle: string;
   wakingDetail: string;
   extendedTitle: string;
   extendedDetail: string;
   thresholds: ColdStartThresholds;
+  compact: boolean;
 }) {
   const stage = useColdStartStage(true, thresholds);
   const isWaking = stage !== "initial";
@@ -633,14 +648,15 @@ function ActiveHouseActionWakeStatus({
 
   return (
     <div
-      className={isWaking ? `${styles.actionWakeCard} ${styles.actionWakeCardWaking}` : styles.actionWakeCard}
+      className={`${styles.actionWakeCard} ${compact ? styles.actionWakeCardCompact : ""} ${isWaking ? styles.actionWakeCardWaking : ""}`}
       role="status"
       aria-live="polite"
       aria-busy="true"
       data-testid="house-action-wake-status"
       data-wait-stage={stage}
+      data-compact={compact ? "true" : "false"}
     >
-      <div className={styles.actionWakeLayout}>
+      <div className={compact ? styles.actionWakeCompactLayout : styles.actionWakeLayout}>
         <HouseWakeEmblem size="sm" stage={stage} />
         <div className={styles.actionWakeBody}>
           <div className={styles.actionWakeTop}>
@@ -667,9 +683,11 @@ function ActiveHouseActionWakeStatus({
           >
             <p className={styles.actionWakeDetail}>{detail}</p>
           </div>
-          <div className={styles.actionWakeCadence}>
-            <HouseWakeCadence stage={stage} labels={steps} />
-          </div>
+          {!compact && (
+            <div className={styles.actionWakeCadence}>
+              <HouseWakeCadence stage={stage} labels={steps} />
+            </div>
+          )}
         </div>
       </div>
     </div>

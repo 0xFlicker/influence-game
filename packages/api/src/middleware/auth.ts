@@ -293,6 +293,80 @@ export async function getPrivyUser(privyUserId: string) {
 // Middleware: require authenticated session
 // ---------------------------------------------------------------------------
 
+export type AuthenticatedHumanSessionResult =
+  | {
+      ok: true;
+      user: AuthContextUser;
+      session: NonNullable<Awaited<ReturnType<typeof verifySessionToken>>>;
+    }
+  | {
+      ok: false;
+      status: 401 | 403;
+      error: string;
+      code?: string;
+    };
+
+/**
+ * Validate a Bearer JWT against the database with the same eligibility checks
+ * as `requireAuth` (valid token, existing non-deleted non-banned user, not a
+ * service principal, and current legal acceptance).
+ */
+export async function validateAuthenticatedHumanSession(
+  db: DrizzleDB,
+  token: string,
+  options: { allowPendingLegalAcceptance?: boolean } = {},
+): Promise<AuthenticatedHumanSessionResult> {
+  const session = await verifySessionToken(token);
+  if (!session) {
+    return { ok: false, status: 401, error: "Invalid or expired session" };
+  }
+
+  const { schema } = await import("../db/index.js");
+  const { eq } = await import("drizzle-orm");
+
+  const user = (await db
+    .select()
+    .from(schema.users)
+    .where(eq(schema.users.id, session.userId)))[0];
+
+  if (!user || user.deletedAt || user.bannedAt) {
+    return { ok: false, status: 401, error: "User not found" };
+  }
+
+  const [service] = await db.select().from(schema.servicePrincipals).where(eq(schema.servicePrincipals.userId, user.id));
+  if (service || user.walletAddress?.toLowerCase() === "0x0000000000000000000000000000000000000000") {
+    return { ok: false, status: 403, error: "Service tokens are restricted to queue automation" };
+  }
+
+  if (
+    !options.allowPendingLegalAcceptance
+    && !hasCurrentLegalAcceptanceVersions(session.legalAcceptance)
+  ) {
+    const legal = await projectCurrentLegalAcceptance(db, user.id);
+    if (!legal.accepted) {
+      return {
+        ok: false,
+        status: 403,
+        error: "Current Terms and Privacy Policy acceptance is required",
+        code: "LEGAL_ACCEPTANCE_REQUIRED",
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    user: {
+      id: user.id,
+      publicId: user.publicId,
+      handle: user.handle,
+      walletAddress: user.walletAddress,
+      displayName: user.displayName,
+      createdAt: user.createdAt,
+    },
+    session,
+  };
+}
+
 /**
  * Hono middleware that requires a valid JWT session token.
  * Sets `c.get("user")` with the authenticated user record,
@@ -308,46 +382,17 @@ export function requireAuth(
       return c.json({ error: "Authentication required" }, 401);
     }
 
-    const token = authHeader.slice(7);
-    const session = await verifySessionToken(token);
-    if (!session) {
-      return c.json({ error: "Invalid or expired session" }, 401);
+    const validated = await validateAuthenticatedHumanSession(db, authHeader.slice(7), options);
+    if (!validated.ok) {
+      return c.json(
+        validated.code ? { error: validated.error, code: validated.code } : { error: validated.error },
+        validated.status,
+      );
     }
 
-    // Load user from DB
-    const { schema } = await import("../db/index.js");
-    const { eq } = await import("drizzle-orm");
-
-    const user = (await db
-      .select()
-      .from(schema.users)
-      .where(eq(schema.users.id, session.userId)))[0];
-
-    if (!user || user.deletedAt || user.bannedAt) {
-      return c.json({ error: "User not found" }, 401);
-    }
-
-    const [service] = await db.select().from(schema.servicePrincipals).where(eq(schema.servicePrincipals.userId, user.id));
-    if (service || user.walletAddress?.toLowerCase() === "0x0000000000000000000000000000000000000000") {
-      return c.json({ error: "Service tokens are restricted to queue automation" }, 403);
-    }
-
-    if (
-      !options.allowPendingLegalAcceptance
-      && !hasCurrentLegalAcceptanceVersions(session.legalAcceptance)
-    ) {
-      const legal = await projectCurrentLegalAcceptance(db, user.id);
-      if (!legal.accepted) {
-        return c.json({
-          error: "Current Terms and Privacy Policy acceptance is required",
-          code: "LEGAL_ACCEPTANCE_REQUIRED",
-        }, 403);
-      }
-    }
-
-    c.set("user", projectAuthUser(user));
-    c.set("authContextUser", projectAuthContextUser(user));
-    const current = await getPermissionsForUser(db, user.id);
+    c.set("user", projectAuthUser(validated.user));
+    c.set("authContextUser", projectAuthContextUser(validated.user));
+    const current = await getPermissionsForUser(db, validated.user.id);
     c.set("userRoles", current.roles);
     c.set("userPermissions", current.permissions);
 

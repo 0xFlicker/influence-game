@@ -63,6 +63,12 @@ const nextConfig: NextConfig = {
         ],
       },
       {
+        source: "/onboarding/:path*",
+        headers: [
+          { key: "Cache-Control", value: "public, max-age=86400, stale-while-revalidate=604800" },
+        ],
+      },
+      {
         // Protect all non-embed pages against clickjacking. Exclude /embed/*,
         // static Next assets, proxied API paths, and /discord/callback (which
         // sets its own strict script-hash CSP + X-Frame-Options).

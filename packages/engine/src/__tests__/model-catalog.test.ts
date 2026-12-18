@@ -154,7 +154,6 @@ describe("model catalog", () => {
   it("lists Meta Muse text models as game-ready with auto tool choice", () => {
     for (const [catalogId, modelId] of [
       ["meta-muse:muse-spark-1.3", "muse-spark-1.3"],
-      ["meta-muse:muse-spark-1.3-contributor", "muse-spark-1.3-contributor"],
       ["meta-muse:muse-wonder-1.0", "muse-wonder-1.0"],
     ] as const) {
       const entry = modelCatalogEntryById(catalogId);
@@ -168,6 +167,25 @@ describe("model catalog", () => {
       expect(entry?.capabilities.supportsOpenAIResponses).toBe(false);
       expect(entry?.capabilities.supportsImageInput).toBe(true);
     }
+    const sparkContributor = modelCatalogEntryById("meta-muse:muse-spark-1.3-contributor");
+    expect(sparkContributor?.providerProfileId).toBe("meta-muse");
+    expect(sparkContributor?.modelId).toBe("muse-spark-1.3-contributor");
+    expect(sparkContributor?.evaluationStatus).toBe("disabled");
+    expect(sparkContributor?.metadata.documented).toMatchObject({
+      source: "https://dev.meta.ai/docs/muse-spark",
+      checkedAt: "2026-12-15",
+      retired: true,
+      deprecation: { retirementDate: "2026-12-16", replacementModelId: "muse-spark-1.3" },
+    });
+    expect(sparkContributor?.metadata.rateCard).toMatchObject({
+      version: "2026-12-15",
+      source: "https://dev.meta.ai/docs/pricing-rate-limits",
+      rates: { inputPer1M: 0.10, cachedInputPer1M: 0.002, outputPer1M: 0.20 },
+    });
+    expect(gameReadyCatalogEntries().map((entry) => entry.id)).not.toContain("meta-muse:muse-spark-1.3-contributor");
+    expect(FREE_MODEL_CATALOG_IDS).not.toContain("meta-muse:muse-spark-1.3-contributor");
+    expect(() => assertModelEntitlement(normalizeModelPreference({ catalogId: "meta-muse:muse-spark-1.3-contributor" }), false)).toThrow(/retired on 2026-12-16.*meta-muse:muse-spark-1.3/);
+    expect(() => assertModelEntitlement(normalizeModelPreference({ catalogId: "meta-muse:muse-spark-1.3-contributor" }), true)).toThrow(/retired on 2026-12-16.*meta-muse:muse-spark-1.3/);
     const profile = PROVIDER_PROFILES["meta-muse"];
     expect(profile.baseURL).toBe("https://api.meta.ai/v1");
     // Ember 1.0 remains documented for historical routes, while 1.1 is the free game-ready choice.

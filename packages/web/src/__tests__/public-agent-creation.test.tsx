@@ -3,7 +3,10 @@ import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react
 import { useState } from "react";
 import { Window } from "happy-dom";
 import { AgentForm } from "../app/dashboard/agents/agent-form";
+import { readPendingPostAuthAction } from "../app/dashboard/agents/agent-editor-storage";
+import { writeCampaignIdea } from "../components/campaigns/season-one-entry";
 import { InfluenceAuthContext, type InfluenceAuthState } from "../hooks/use-auth";
+import { RuntimeConfigProvider } from "../lib/runtime-config";
 
 const originalFetch = globalThis.fetch;
 const globalKeys = ["window", "document", "navigator", "HTMLElement", "Element", "Node", "Event", "InputEvent", "localStorage", "sessionStorage"] as const;
@@ -11,6 +14,7 @@ const saved = new Map(globalKeys.map(key => [key, Object.getOwnPropertyDescripto
 let dom: Window;
 let signupCalls: number;
 let paths: string[];
+let postBodies: Record<string, unknown>[];
 let signIn: () => void;
 const draftKey = "influence:agent-editor:4:anonymous:create:manage:none";
 const character = { name: "Mira Vale", personaKey: "diplomat", gender: "female", personality: "A warm diplomat who keeps receipts.",
@@ -19,12 +23,28 @@ const character = { name: "Mira Vale", personaKey: "diplomat", gender: "female",
 beforeEach(() => {
   dom = new Window({ url: "http://localhost/agents/create" });
   for (const key of globalKeys) Object.defineProperty(globalThis, key, { configurable: true, value: key === "window" ? dom : dom[key] });
-  signupCalls = 0; paths = [];
+  signupCalls = 0; paths = []; postBodies = [];
   globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
     if (String(input).includes("/agent-profiles/generations")) return Response.json([]);
     const path = String(input); paths.push(`${init?.method ?? "GET"} ${path}`);
-    if (path.endsWith("/anonymous")) return Response.json(init?.method === "POST" ? { reply: "Mira builds trust at the risk of waiting too long. Does she feel right?", profile: character } : { used: false });
-    if (path.endsWith("/creation-assistant")) return Response.json({ command: "clarify", reply: "Your character is ready for another choice." });
+    if (init?.method === "POST" && typeof init.body === "string") {
+      try { postBodies.push(JSON.parse(init.body) as Record<string, unknown>); } catch { /* ignore non-JSON */ }
+    }
+    if (path.endsWith("/anonymous/warm")) return Response.json({ verified: true, anonymousProof: "hhs1.inline-proof", db: "cold" });
+    if (path.endsWith("/anonymous/visual-design")) return Response.json({ visualDesign: "Cobalt coat and brass rings.", db: "waking" });
+    if (path.endsWith("/anonymous")) return Response.json(init?.method === "POST"
+      ? { reply: "Mira builds trust at the risk of waiting too long. Does she feel right?", profile: character, usage: { used: false, count: 1, limit: 3, remaining: 2 } }
+      : { used: false, count: 0, limit: 3, remaining: 3, humanSessionValid: false });
+    if (path.endsWith("/signup-availability")) return Response.json({ available: true, rate: 25, nextAvailableAt: null });
+    if (path.endsWith("/creation-turn")) {
+      return Response.json({
+        action: "clarify",
+        reply: "Your character is ready for another choice.",
+        profile: null,
+        updatedFields: [],
+      });
+    }
+    if (path.includes("/visual-reference")) return Response.json(init?.method === "POST" ? { requestId: "ref-1", status: "queued" } : { status: "queued" });
     if (path.includes("/drafts/")) return Response.json(init?.method === "PUT" ? { version: "11111111-1111-4111-8111-111111111111:1" } : null);
     throw new Error(`Unexpected request ${path}`);
   }, { preconnect: originalFetch.preconnect });
@@ -34,18 +54,65 @@ afterEach(async () => {
   dom.close(); globalThis.fetch = originalFetch;
   for (const key of globalKeys) { const descriptor = saved.get(key); if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key); }
 });
-function mount(ideaRequest?: string) {
+function mount(ideaRequest?: string, options?: { turnstileSiteKey?: string; initialAuthenticated?: boolean }) {
   function Harness() {
-    const [authenticated, setAuthenticated] = useState(false);
+    const [authenticated, setAuthenticated] = useState(options?.initialAuthenticated ?? false);
     signIn = () => { dom.localStorage.setItem("influence_session", "test-session"); setAuthenticated(true); };
-    const auth = { ready: true, authenticated, account: authenticated ? { id: "new-account" } : null,
-      openCreateAccount: () => { signupCalls++; } } as InfluenceAuthState;
-    return <InfluenceAuthContext.Provider value={auth}><AgentForm publicPreview guided ideaRequest={ideaRequest} draftScope="create:manage:none" onCancel={() => {}} onSubmit={async () => {}} /></InfluenceAuthContext.Provider>;
+    const auth = {
+      ready: true,
+      authenticated,
+      account: authenticated ? { id: "new-account" } : null,
+      openCreateAccount: () => { signupCalls++; },
+      beginAuthenticationAttempt: () => ({ generation: "test-attempt" }),
+      cancelAuthenticationAttempt: () => {},
+      needsInvite: false,
+      openPrivySignIn: () => {},
+      resetPrivyIdentity: async () => {},
+    } as unknown as InfluenceAuthState;
+    return (
+      <RuntimeConfigProvider
+        initialConfig={{
+          TURNSTILE_SITE_KEY: options?.turnstileSiteKey ?? "",
+          PRIVY_APP_ID: "",
+          CLERK_PUBLISHABLE_KEY: "",
+          MANAGED_AUTH_MODE: "full",
+          API_URL: "",
+          WS_URL: "",
+          MCP_OAUTH_RESOURCE_URI: "",
+          ADMIN_ADDRESS: "",
+          EPHEMERAL: false,
+          EPHEMERAL_PR: "",
+        }}
+      >
+        <InfluenceAuthContext.Provider value={auth}>
+          <AgentForm publicPreview guided ideaRequest={ideaRequest} draftScope="create:manage:none" onCancel={() => {}} onSubmit={async () => {}} />
+        </InfluenceAuthContext.Provider>
+      </RuntimeConfigProvider>
+    );
   }
   return render(<Harness />);
 }
 
-test("arrival stays public; one preview builds cards, image request gates, and signup preserves the draft and composer", async () => {
+test("arrival stays public; Act I builds soul, Act II pre-pass fires parallel visual brief + warm signup, and sign-in preserves new creation over stale account draft", async () => {
+  const staleRemoteDraft = {
+    version: "22222222-2222-4222-8222-222222222222:1",
+    document: {
+      version: 4,
+      savedAt: "2026-12-10T00:00:00.000Z",
+      creationRequestId: "22222222-2222-4222-8222-222222222222",
+      base: { name: "", backstory: "", personality: "", strategyStyle: "", werewolfStrategyStyle: "", performanceInstructions: "", gender: "", fullBodyReferenceUrl: null },
+      current: { name: "Old Stale Draft", backstory: "Old.", personality: "Stale.", strategyStyle: "", werewolfStrategyStyle: "", performanceInstructions: "", gender: "male", fullBodyReferenceUrl: null },
+    },
+  };
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+    const path = String(input);
+    if (path.includes("/drafts/") && (!init?.method || init.method === "GET")) {
+      return Response.json(staleRemoteDraft);
+    }
+    return baseFetch(input, init);
+  }, { preconnect: originalFetch.preconnect });
+
   const view = mount();
   await waitFor(() => expect(view.getByLabelText("Message the character assistant").hasAttribute("disabled")).toBe(false));
   expect(signupCalls).toBe(0); expect(view.getByText("Your character starts here.")).toBeTruthy();
@@ -55,18 +122,24 @@ test("arrival stays public; one preview builds cards, image request gates, and s
   await waitFor(() => expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Vale"));
   expect(paths.filter(path => path.startsWith("POST"))).toEqual(["POST /api/agent-profiles/anonymous"]);
   expect(signupCalls).toBe(0);
-  fireEvent.click(view.getByRole("button", { name: "Continue" }));
-  fireEvent.input(view.getByLabelText("Message the character assistant"), { target: { value: "A blue coat and gold rings" } });
-  fireEvent.click(view.getByRole("button", { name: "Send" }));
-  expect(signupCalls).toBe(1);
+  // Streamlined Guided creation hides the legacy bottom editor footer and model/voice dock.
+  expect(view.container.querySelector('[aria-label="Editor actions"]')?.hasAttribute("hidden")).toBe(true);
+  expect(view.queryByLabelText("Model and voice")).toBeNull();
+  // Single-click Bring to life via the enabled empty ↑ button (no intermediate Act II step!)
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Bring Mira Vale to life" })));
+  // Parallel visual-design pre-pass fires immediately AND bespoke warm signup gate renders inline
+  await waitFor(() => expect(paths).toContain("POST /api/agent-profiles/anonymous/visual-design"));
+  expect(view.getByText("Bring Mira Vale into The House")).toBeTruthy();
   expect(JSON.parse(dom.sessionStorage.getItem(draftKey)!).current.name).toBe("Mira Vale");
-  expect((view.getByLabelText("Message the character assistant") as HTMLTextAreaElement).value).toBe("A blue coat and gold rings");
+  // Existing-account sign-in preserves Mira Vale (never restores "Old Stale Draft") and transitions directly onto the stage reveal!
   await act(async () => signIn());
-  expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Vale");
+  await waitFor(() => expect(view.queryByText("Bring Mira Vale into The House")).toBeNull());
+  const stage = view.getByRole("region", { name: "Revealing Mira Vale" });
+  expect(stage.getAttribute("data-contestant-reveal-stage")).toBe("true");
+  expect(stage.getAttribute("data-reveal-phase")).toBe("approach");
+  expect(view.getByText(/Entering The House with Mira Vale/)).toBeTruthy();
+  expect(view.queryByText("Old Stale Draft")).toBeNull();
   expect(view.queryByText("A local draft is available.")).toBeNull();
-  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
-  await waitFor(() => expect(paths).toContain("POST /api/agent-profiles/creation-assistant"));
-  expect(view.getByText("Your character is ready for another choice.")).toBeTruthy();
 });
 
 test("Advanced is visible before a preview and requests an account without spending it", async () => {
@@ -82,6 +155,7 @@ test("a busy pool offers signup or later and retains the message and ingredients
   globalThis.fetch = Object.assign(async (_input: string | URL | Request, init?: RequestInit) => Response.json(init?.method === "POST"
     ? { error: "The free House preview is busy. Create an account or try again later.", code: "anonymous_pool_busy", retryAfterSeconds: 30 } : { used: false }, { status: init?.method === "POST" ? 429 : 200 }), { preconnect: originalFetch.preconnect });
   const view = mount();
+  fireEvent.click(view.getByRole("button", { name: "Character ideas" }));
   const ingredient = view.getAllByRole("button", { name: /^Add / })[0];
   const label = ingredient.textContent;
   await act(async () => fireEvent.click(ingredient));
@@ -106,20 +180,482 @@ test("a used message opens signup and restores the question without a character 
   expect((view.getByLabelText("Message the character assistant") as HTMLTextAreaElement).value).toBe("What is a sealed ballot?");
 });
 
-
-test("campaign handoff prefills the real creator without spending its first message or moving signup", async () => {
-  dom.sessionStorage.setItem("influence:campaign-idea:campaign-test", "An exiled diplomat who keeps receipts");
-  const view = mount("campaign-test");
-  await waitFor(() => expect((view.getByLabelText("Message the character assistant") as HTMLTextAreaElement).value).toBe("An exiled diplomat who keeps receipts"));
-  expect(paths.filter(path => path.startsWith("POST"))).toEqual([]);
-  expect(signupCalls).toBe(0);
-  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+test("campaign handoff with Turnstile proof immediately starts Act I generation, allows multi-turn refinement without re-challenging, and opens warm signup at Act II", async () => {
+  writeCampaignIdea("campaign-test", {
+    text: "An exiled diplomat who keeps receipts",
+    autoStart: true,
+    turnstileToken: "hhs1.campaign-proof",
+  });
+  const view = mount("campaign-test", { turnstileSiteKey: "site-key-1" });
   await waitFor(() => expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Vale"));
   expect(paths.filter(path => path.startsWith("POST"))).toEqual(["POST /api/agent-profiles/anonymous"]);
+  expect(postBodies[0]).toEqual({
+    message: "An exiled diplomat who keeps receipts",
+    creationTraitIds: [],
+    turnstileToken: "hhs1.campaign-proof",
+    stage: "soul",
+  });
+  expect(dom.sessionStorage.getItem("influence:campaign-idea:campaign-test")).toBeNull();
   expect(signupCalls).toBe(0);
-  fireEvent.click(view.getByRole("button", { name: "Continue" }));
-  fireEvent.input(view.getByLabelText("Message the character assistant"), { target: { value: "A blue coat and gold rings" } });
+  // Turn 2 refinement works without triggering a second Turnstile challenge!
+  fireEvent.input(view.getByLabelText("Message the character assistant"), { target: { value: "Make her slightly colder" } });
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  await waitFor(() => expect(paths.filter(path => path === "POST /api/agent-profiles/anonymous")).toHaveLength(2));
+  // Single-click empty ↑ launches visual pre-pass + warm inline signup
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Bring Mira Vale to life" })));
+  await waitFor(() => expect(paths).toContain("POST /api/agent-profiles/anonymous/visual-design"));
+  expect(view.getByText("Bring Mira Vale into The House")).toBeTruthy();
+});
+
+test("direct anonymous visit to /agents/create verifies inline via Turnstile before sending", async () => {
+  let turnstileCallback: ((token: string) => void) | null = null;
+  (dom as unknown as { turnstile?: unknown }).turnstile = {
+    render(_el: HTMLElement, opts: { callback: (token: string) => void }) {
+      turnstileCallback = opts.callback;
+      return "inline-widget-1";
+    },
+    remove() {},
+  };
+  const view = mount(undefined, { turnstileSiteKey: "site-key-1" });
+  await waitFor(() => expect(turnstileCallback).not.toBeNull());
+  fireEvent.input(view.getByLabelText("Message the character assistant"), { target: { value: "A ruthless archivist" } });
   fireEvent.click(view.getByRole("button", { name: "Send" }));
-  expect(signupCalls).toBe(1);
-  expect(paths.filter(path => path.startsWith("POST"))).toEqual(["POST /api/agent-profiles/anonymous"]);
+  // Queued until Turnstile completes
+  expect(paths.filter(path => path.endsWith("/anonymous") && path.startsWith("POST"))).toEqual([]);
+  await act(async () => {
+    turnstileCallback?.("raw-inline-token");
+  });
+  await waitFor(() => expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Vale"));
+  expect(paths.filter(path => path.startsWith("POST"))).toEqual([
+    "POST /api/agent-profiles/anonymous/warm",
+    "POST /api/agent-profiles/anonymous",
+  ]);
+  expect(postBodies[1]).toEqual({
+    message: "A ruthless archivist",
+    creationTraitIds: [],
+    turnstileToken: "hhs1.inline-proof",
+    stage: "soul",
+  });
+});
+
+test("failed auto-start restores the typed idea in the composer and prompts a fresh human check on 403", async () => {
+  let renderCount = 0;
+  (dom as unknown as { turnstile?: unknown }).turnstile = {
+    render() {
+      renderCount++;
+      return `inline-widget-${renderCount}`;
+    },
+    remove() {},
+  };
+  globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith("/anonymous") && init?.method === "POST") {
+      return Response.json(
+        { error: "Complete a fresh human verification.", code: "human_verification_required" },
+        { status: 403 },
+      );
+    }
+    return Response.json({ used: false });
+  }, { preconnect: originalFetch.preconnect });
+  writeCampaignIdea("expired-test", {
+    text: "A patient clockmaker",
+    autoStart: true,
+    turnstileToken: "hap1.expired-proof",
+  });
+  const view = mount("expired-test", { turnstileSiteKey: "site-key-1" });
+  await waitFor(() =>
+    expect((view.getByLabelText("Message the character assistant") as HTMLTextAreaElement).value).toBe("A patient clockmaker"),
+  );
+  await waitFor(() => expect(renderCount).toBeGreaterThanOrEqual(1));
+});
+
+test("signed-in campaign handoff immediately starts authenticated creation without Turnstile", async () => {
+  dom.localStorage.setItem("influence_session", "test-session");
+  writeCampaignIdea("signed-in-test", {
+    text: "A charming tactician",
+    autoStart: true,
+  });
+  const view = mount("signed-in-test", { turnstileSiteKey: "site-key-1", initialAuthenticated: true });
+  await waitFor(() => expect(paths).toContain("POST /api/agent-profiles/creation-turn"));
+  expect(paths.some(path => path.includes("/anonymous"))).toBe(false);
+  expect(view.getByText("Your character is ready for another choice.")).toBeTruthy();
+});
+
+test("generateAnonymousCharacter preserves Idempotency-Key across response-loss retries with refreshed Turnstile proofs", async () => {
+  const { generateAnonymousCharacter } = await import("../lib/api");
+  const seenKeys: string[] = [];
+  let attempt = 0;
+  globalThis.fetch = Object.assign(
+    async (_input: string | URL | Request, init?: RequestInit) => {
+      const headers = init?.headers as Record<string, string> | undefined;
+      seenKeys.push(headers?.["Idempotency-Key"] ?? "");
+      attempt += 1;
+      if (attempt === 1) {
+        throw new TypeError("Network connection lost after dispatch");
+      }
+      return Response.json({ reply: "Ready", profile: character });
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+  await expect(
+    generateAnonymousCharacter("A quiet diplomat", [], "hap1.proof-one"),
+  ).rejects.toThrow("Network connection lost");
+  await generateAnonymousCharacter("A quiet diplomat", [], "hap1.proof-two");
+  expect(seenKeys).toHaveLength(2);
+  expect(seenKeys[0]).toBeTruthy();
+  expect(seenKeys[0]).toBe(seenKeys[1]);
+});
+
+test("ingredient-only direct submission with empty composer resumes once inline Turnstile completes", async () => {
+  let turnstileCallback: ((token: string) => void) | null = null;
+  (dom as unknown as { turnstile?: unknown }).turnstile = {
+    render(_el: HTMLElement, opts: { callback: (token: string) => void }) {
+      turnstileCallback = opts.callback;
+      return "inline-widget-ingredients";
+    },
+    remove() {},
+  };
+  const view = mount(undefined, { turnstileSiteKey: "site-key-1" });
+  await waitFor(() => expect(turnstileCallback).not.toBeNull());
+  fireEvent.click(view.getByRole("button", { name: "Character ideas" }));
+  const ingredient = view.getAllByRole("button", { name: /^Add / })[0]!;
+  await act(async () => fireEvent.click(ingredient));
+  fireEvent.click(view.getByRole("button", { name: "Send" }));
+  expect(paths.filter(path => path.endsWith("/anonymous") && path.startsWith("POST"))).toEqual([]);
+  await act(async () => {
+    turnstileCallback?.("raw-ingredient-token");
+  });
+  await waitFor(() => expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Vale"));
+  expect(paths.filter(path => path.startsWith("POST"))).toEqual([
+    "POST /api/agent-profiles/anonymous/warm",
+    "POST /api/agent-profiles/anonymous",
+  ]);
+});
+
+test("Act II visual pre-pass failure preserves selected traits and note, retries after auth, and never starts artwork on a stale brief if retry fails", async () => {
+  let prepassAttempts = 0;
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith("/anonymous/visual-design")) {
+      paths.push(`${init?.method ?? "GET"} ${path}`);
+      prepassAttempts += 1;
+      return Response.json({ error: "Visual pre-pass temporarily unavailable" }, { status: 503 });
+    }
+    return baseFetch(input, init);
+  }, { preconnect: originalFetch.preconnect });
+
+  const view = mount();
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "An exiled diplomat" },
+  });
+  fireEvent.click(view.getByRole("button", { name: "Send" }));
+  await waitFor(() =>
+    expect(view.getByRole("button", { name: "Bring Mira Vale to life" })).toBeTruthy(),
+  );
+
+  fireEvent.click(view.getByRole("button", { name: "Look & style" }));
+  const visualIngredient = view.getAllByRole("button", { name: /^Add / })[0]!;
+  const ingredientLabel = visualIngredient.getAttribute("aria-label")!.replace(/^Add /, "");
+  fireEvent.click(visualIngredient);
+  fireEvent.click(view.getByRole("button", { name: "Bring Mira Vale to life" }));
+  await waitFor(() => expect(view.container.querySelector("[data-onboarding-signup-gate]")).toBeTruthy());
+  await waitFor(() => expect(prepassAttempts).toBe(1));
+
+  // Complete sign-in: retries visual pre-pass once; because retry also fails, keeps visual inputs
+  // intact and does NOT call POST /api/agent-profiles/visual-reference with a stale brief.
+  await act(async () => signIn());
+  await waitFor(() => expect(prepassAttempts).toBe(2));
+  expect(paths.some(p => p.includes("POST") && p.includes("visual-reference"))).toBe(false);
+  expect(view.getByRole("button", { name: `Remove ${ingredientLabel}` })).toBeTruthy();
+});
+
+test("blocked image admission keeps the Studio editor accessible instead of trapping the user in an empty reveal stage", async () => {
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(
+    async (input: string | URL | Request, init?: RequestInit) => {
+      const path = String(input);
+      if (path.includes("/agent-profiles/generations")) {
+        return Response.json([
+          {
+            id: "active-other-gen",
+            source: "reference",
+            name: "Other Draft",
+            agentId: null,
+            draftScope: "create:manage:other",
+            status: "running",
+            stage: "rendering",
+            createdAt: new Date().toISOString(),
+            blocksGeneration: true,
+          },
+        ]);
+      }
+      return baseFetch(input, init);
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+
+  // Build Mira Vale in Act I, advance to Act II, and sign in to an account that already
+  // has a blocking image generation for another draft.
+  const view = mount();
+  await waitFor(() =>
+    expect(view.getByLabelText("Message the character assistant").hasAttribute("disabled")).toBe(false),
+  );
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "An exiled diplomat" },
+  });
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  await waitFor(() =>
+    expect(view.getByRole("button", { name: "Bring Mira Vale to life" })).toBeTruthy(),
+  );
+  await act(async () =>
+    fireEvent.click(view.getByRole("button", { name: "Bring Mira Vale to life" })),
+  );
+  await waitFor(() => expect(paths).toContain("POST /api/agent-profiles/anonymous/visual-design"));
+
+  // Sign in: account already has a blocking active image generation -> reveal stage closes so
+  // the user is never stranded behind closed curtains and keeps Studio generation controls visible.
+  await act(async () => signIn());
+  await waitFor(() =>
+    expect(view.container.querySelector("[data-onboarding-signup-gate]")).toBeNull(),
+  );
+  await waitFor(() =>
+    expect(view.container.querySelector("[data-contestant-reveal-stage]")).toBeNull(),
+  );
+  expect(view.container.querySelector("[data-agent-workspace]")?.getAttribute("hidden")).toBeNull();
+  expect(paths.some((p) => p.startsWith("POST") && p.includes("visual-reference"))).toBe(false);
+});
+
+test("submitted user messages attach selected ingredients as pills (with or without typed text)", async () => {
+  const view = mount();
+  await waitFor(() =>
+    expect(view.getByLabelText("Message the character assistant").hasAttribute("disabled")).toBe(false),
+  );
+  fireEvent.click(view.getByRole("button", { name: "Character ideas" }));
+  const firstIngredient = view.getAllByRole("button", { name: /^Add / })[0]!;
+  const secondIngredient = view.getAllByRole("button", { name: /^Add / })[1]!;
+  const labelOne = firstIngredient.textContent!.trim();
+  const labelTwo = secondIngredient.textContent!.trim();
+
+  // Case 1: text + selected tags -> text renders without inline '·' join and tags render as attached pills.
+  fireEvent.click(firstIngredient);
+  fireEvent.click(secondIngredient);
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "Knows what everyone wants" },
+  });
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  await waitFor(() => expect(view.getByText("Knows what everyone wants")).toBeTruthy());
+  expect(view.queryByText(/Knows what everyone wants ·/)).toBeNull();
+  expect(view.container.querySelector(`[data-message-tag="${labelOne}"]`)).toBeTruthy();
+  expect(view.container.querySelector(`[data-message-tag="${labelTwo}"]`)).toBeTruthy();
+
+  // Case 2: tags-only submission (no text) -> renders just the tag pills inside the user bubble.
+  cleanup();
+  dom.sessionStorage.clear();
+  const viewTwo = mount();
+  await waitFor(() =>
+    expect(viewTwo.getByLabelText("Message the character assistant").hasAttribute("disabled")).toBe(false),
+  );
+  fireEvent.click(viewTwo.getByRole("button", { name: "Character ideas" }));
+  const tagOnlyBtn = viewTwo.getAllByRole("button", { name: /^Add / })[0]!;
+  const tagOnlyLabel = tagOnlyBtn.textContent!.trim();
+  fireEvent.click(tagOnlyBtn);
+  await act(async () => fireEvent.click(viewTwo.getByRole("button", { name: "Send" })));
+  await waitFor(() =>
+    expect(viewTwo.container.querySelector(`[data-message-tag="${tagOnlyLabel}"]`)).toBeTruthy(),
+  );
+  const tagOnlyBubble = viewTwo.container
+    .querySelector(`[data-message-tag="${tagOnlyLabel}"]`)!
+    .closest(".agent-creation-bubble");
+  expect(tagOnlyBubble?.querySelector("p")).toBeNull();
+});
+
+test("survives unmount/remount across Terms acceptance and immediately starts the reveal stage without re-submitting", async () => {
+  const view = mount();
+  await waitFor(() =>
+    expect(view.getByLabelText("Message the character assistant").hasAttribute("disabled")).toBe(false),
+  );
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "An exiled diplomat who keeps receipts" },
+  });
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  await waitFor(() =>
+    expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Vale"),
+  );
+
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Bring Mira Vale to life" })));
+  await waitFor(() => expect(paths).toContain("POST /api/agent-profiles/anonymous/visual-design"));
+  expect(view.getByText("Bring Mira Vale into The House")).toBeTruthy();
+
+  // Simulate AuthExperience unmounting AgentForm for LegalAcceptancePrompt, then remounting after terms acceptance.
+  view.unmount();
+  dom.localStorage.setItem("influence_session", "test-session");
+  const remounted = mount(undefined, { initialAuthenticated: true });
+
+  await waitFor(() =>
+    expect(remounted.getByRole("region", { name: "Revealing Mira Vale" })).toBeTruthy(),
+  );
+  await waitFor(() =>
+    expect(paths.some((p) => p.startsWith("POST ") && p.includes("/visual-reference"))).toBe(true),
+  );
+  expect(remounted.queryByText("A local draft is available.")).toBeNull();
+  expect(remounted.queryByText("Your character starts here.")).toBeNull();
+});
+
+test("typing at the image step after exhausting anonymous turns auto-resumes into reveal once signed in and terms accepted", async () => {
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith("/anonymous") && init?.method === "POST") {
+      paths.push(`POST ${path}`);
+      return Response.json({
+        reply: "Mira is ready. Say the word to bring her to life.",
+        profile: character,
+        usage: { used: true, count: 3, limit: 3, remaining: 0 },
+      });
+    }
+    if (path.endsWith("/creation-turn") && init?.method === "POST") {
+      paths.push(`POST ${path}`);
+      if (typeof init.body === "string") {
+        postBodies.push(JSON.parse(init.body) as Record<string, unknown>);
+      }
+      return Response.json({
+        action: "bring_to_life",
+        reply: "Bringing Mira onto the stage now.",
+        profile: { ...character, visualDesign: "Tailored cobalt coat and silver cuffs." },
+        updatedFields: ["visualDesign"],
+      });
+    }
+    return baseFetch(input, init);
+  }, { preconnect: originalFetch.preconnect });
+
+  const view = mount();
+  await waitFor(() =>
+    expect(view.getByLabelText("Message the character assistant").hasAttribute("disabled")).toBe(false),
+  );
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "An exiled diplomat who keeps receipts" },
+  });
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  await waitFor(() =>
+    expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Vale"),
+  );
+
+  // User types confirmation and presses Send while anonymous turns are exhausted -> prompts login/signup.
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "Yes, generate the image now" },
+  });
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  await waitFor(() => expect(signupCalls).toBe(1));
+
+  // Simulate completing login + LegalAcceptancePrompt (unmount -> remount authenticated).
+  view.unmount();
+  dom.localStorage.setItem("influence_session", "test-session");
+  const remounted = mount(undefined, { initialAuthenticated: true });
+
+  await waitFor(() =>
+    expect(paths).toContain("POST /api/agent-profiles/creation-turn"),
+  );
+  expect(postBodies.some((body) => body.message === "Yes, generate the image now")).toBe(true);
+  await waitFor(() =>
+    expect(remounted.getByRole("region", { name: "Revealing Mira Vale" })).toBeTruthy(),
+  );
+  await waitFor(() =>
+    expect(paths.some((p) => p.startsWith("POST ") && p.includes("/visual-reference"))).toBe(true),
+  );
+});
+
+test("precomputed bring_to_life visualDesign survives unmount/remount across Terms acceptance without extra pre-pass", async () => {
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith("/anonymous") && init?.method === "POST") {
+      paths.push(`POST ${path}`);
+      return Response.json({
+        action: "bring_to_life",
+        reply: "Mira steps onto the stage.",
+        profile: { ...character, visualDesign: "Precomputed cobalt velvet coat." },
+        usage: { used: false, count: 1, limit: 3, remaining: 2 },
+      });
+    }
+    return baseFetch(input, init);
+  }, { preconnect: originalFetch.preconnect });
+
+  const view = mount();
+  await waitFor(() =>
+    expect(view.getByLabelText("Message the character assistant").hasAttribute("disabled")).toBe(false),
+  );
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "Exiled diplomat in a cobalt velvet coat, bring her to life" },
+  });
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  await waitFor(() => expect(view.getByText("Bring Mira Vale into The House")).toBeTruthy());
+  expect(paths).not.toContain("POST /api/agent-profiles/anonymous/visual-design");
+
+  view.unmount();
+  dom.localStorage.setItem("influence_session", "test-session");
+  const remounted = mount(undefined, { initialAuthenticated: true });
+
+  await waitFor(() =>
+    expect(remounted.getByRole("region", { name: "Revealing Mira Vale" })).toBeTruthy(),
+  );
+  await waitFor(() =>
+    expect(paths.some((p) => p.startsWith("POST ") && p.includes("/visual-reference"))).toBe(true),
+  );
+  expect(paths).not.toContain("POST /api/agent-profiles/anonymous/visual-design");
+});
+
+test("late anonymous visual pre-pass resolving after unmount and consumption does not recreate a consumed continuation", async () => {
+  let resolveFirstPrepass: ((response: Response) => void) | null = null;
+  let prepassCallCount = 0;
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith("/anonymous/visual-design") && init?.method === "POST") {
+      prepassCallCount += 1;
+      paths.push(`POST ${path}`);
+      if (prepassCallCount === 1) {
+        return new Promise<Response>((resolve) => {
+          resolveFirstPrepass = resolve;
+        });
+      }
+      return Response.json({ visualDesign: "Authenticated retry cobalt coat.", db: "warm" });
+    }
+    return baseFetch(input, init);
+  }, { preconnect: originalFetch.preconnect });
+
+  const view = mount();
+  await waitFor(() =>
+    expect(view.getByLabelText("Message the character assistant").hasAttribute("disabled")).toBe(false),
+  );
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "An exiled diplomat who keeps receipts" },
+  });
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  await waitFor(() =>
+    expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Vale"),
+  );
+
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Bring Mira Vale to life" })));
+  await waitFor(() => expect(prepassCallCount).toBe(1));
+  expect(readPendingPostAuthAction("create:manage:none")?.kind).toBe("visual_reveal");
+
+  // Unmount while first pre-pass is still in flight, then remount authenticated and consume continuation.
+  view.unmount();
+  dom.localStorage.setItem("influence_session", "test-session");
+  const remounted = mount(undefined, { initialAuthenticated: true });
+  await waitFor(() =>
+    expect(remounted.getByRole("region", { name: "Revealing Mira Vale" })).toBeTruthy(),
+  );
+  await waitFor(() =>
+    expect(paths.some((p) => p.startsWith("POST ") && p.includes("/visual-reference"))).toBe(true),
+  );
+  expect(readPendingPostAuthAction("create:manage:none")).toBeNull();
+
+  // Now resolve the stale pre-pass from the unmounted instance; it must NOT recreate the continuation.
+  await act(async () => {
+    resolveFirstPrepass?.(Response.json({ visualDesign: "Late stale brief.", db: "waking" }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  expect(readPendingPostAuthAction("create:manage:none")).toBeNull();
 });

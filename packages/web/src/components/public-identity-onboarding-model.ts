@@ -16,17 +16,55 @@ export interface PublicIdentityFormState {
   collisionSuggestion: string | null;
 }
 
+export const DEFAULT_GUEST_DISPLAY_NAME = "House Guest";
+
+export function defaultGuestHandleForPublicId(publicId: string, attempt = 0): string {
+  const compact = publicId.replace(/-/g, "").toLowerCase();
+  const base = `guest-${compact.slice(0, 8)}`;
+  return attempt === 0 ? base : `${base}-${attempt + 1}`;
+}
+
+export function isDefaultGuestHandle(
+  publicId: string,
+  handle: string | null | undefined,
+): boolean {
+  if (!handle) return false;
+  const normalized = handle.trim().toLowerCase();
+  const base = defaultGuestHandleForPublicId(publicId);
+  return normalized === base
+    || (normalized.startsWith(`${base}-`) && /^guest-[0-9a-f]{8}-[2-9]\d*$/.test(normalized));
+}
+
+export function isDefaultGuestIdentity(identity: {
+  publicId?: string | null;
+  displayName: string | null | undefined;
+  handle: string | null | undefined;
+}): boolean {
+  if (!identity.publicId) return false;
+  const trimmedName = identity.displayName?.trim().toLowerCase() ?? "";
+  return trimmedName === DEFAULT_GUEST_DISPLAY_NAME.toLowerCase()
+    && isDefaultGuestHandle(identity.publicId, identity.handle);
+}
+
 export function createIdentityFormState(identity: {
+  publicId?: string | null;
   displayName: string;
   handle: string | null;
 }): PublicIdentityFormState {
+  const defaultGuest = isDefaultGuestIdentity(identity);
+  const initialDisplayName =
+    defaultGuest || identity.displayName === "Anonymous"
+      ? ""
+      : identity.displayName.trim();
   return {
     persistedDisplayName: identity.displayName,
     persistedHandle: identity.handle,
-    displayName: identity.displayName === "Anonymous" ? "" : identity.displayName,
-    handle: identity.handle
-      ?? (identity.displayName === "Anonymous" ? "" : derivePublicHandle(identity.displayName)),
-    handleDirty: identity.handle !== null,
+    displayName: initialDisplayName,
+    handle: defaultGuest
+      ? ""
+      : identity.handle ??
+        (initialDisplayName ? derivePublicHandle(initialDisplayName) : ""),
+    handleDirty: !defaultGuest && identity.handle !== null,
     status: "idle",
     error: null,
     collisionSuggestion: null,
@@ -41,7 +79,11 @@ export function changeIdentityDisplayName(
   return {
     ...state,
     displayName,
-    handle: state.handleDirty ? state.handle : derivePublicHandle(displayName),
+    handle: state.handleDirty
+      ? state.handle
+      : displayName.trim()
+        ? derivePublicHandle(displayName)
+        : "",
     status: "idle",
     error: null,
     collisionSuggestion: null,

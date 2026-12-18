@@ -55,6 +55,33 @@ export function AgentsContent() {
     }
     hadActiveGenerations.current = hasActiveGenerations;
   }, [hasActiveGenerations, authenticated, refetchCollection]);
+  const hasQueuedAgentVisuals = Boolean(
+    collection.data?.agents.some(
+      (agent) =>
+        agent.visualActivity?.status === "queued" ||
+        agent.visualActivity?.status === "processing",
+    ),
+  );
+  const hadQueuedAgentVisuals = useRef(false);
+  const refreshGenerations = generations.refresh;
+  useEffect(() => {
+    if (
+      hasQueuedAgentVisuals &&
+      !hadQueuedAgentVisuals.current &&
+      authenticated &&
+      !generations.loading &&
+      !hasActiveGenerations
+    ) {
+      refreshGenerations();
+    }
+    hadQueuedAgentVisuals.current = hasQueuedAgentVisuals;
+  }, [
+    hasQueuedAgentVisuals,
+    authenticated,
+    generations.loading,
+    hasActiveGenerations,
+    refreshGenerations,
+  ]);
   const agents = collection.data?.agents ?? [],
     drafts = collection.data?.drafts ?? [],
     loading = collection.isPending,

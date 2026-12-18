@@ -58,7 +58,7 @@ export function AiCampaignTools() {
             <h2>Choose your AI.</h2>
             <p className={s.aiheadcopy}>
               Pick the client you already use and follow its setup here. You
-              approve access in your browser — no link-out needed.
+              approve access in your browser.
             </p>
           </div>
         </div>
@@ -99,24 +99,59 @@ export function AiCampaignTools() {
           </div>
           <div>
             <h3 className={s.aiconnecttitle}>Set up {client.name}</h3>
-            {client.commands.map((command) => (
-              <div className={s.aicode} key={command}>
-                <code>{command}</code>
-                <button
-                  type="button"
-                  className={s.secondary}
-                  onClick={() => void copyText(command, "Command copied. Run it, then approve access in your browser.")}
-                >
-                  Copy
-                </button>
-              </div>
-            ))}
-            {client.steps && client.steps.length > 0 && (
-              <ol className={s.connectionsteps}>
-                {client.steps.map((step) => (
-                  <li key={step}>{step}</li>
+            {client.installUrl ? (
+              <>
+                <div className={s.aiinstall}>
+                  <a
+                    href={client.installUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className={s.primary}
+                  >
+                    Install in {client.name} ↗
+                  </a>
+                </div>
+                <ol className={s.connectionsteps}>
+                  <li>
+                    Open the {client.name} plugin link above and press Connect.
+                  </li>
+                  <li>
+                    Sign in to The House and approve access in your browser.
+                  </li>
+                </ol>
+                {client.steps && client.steps.length > 0 && (
+                  <details className={s.aiprompt}>
+                    <summary>{client.name} manual setup</summary>
+                    <ol className={s.connectionsteps}>
+                      {client.steps.map((step) => (
+                        <li key={step}>{step}</li>
+                      ))}
+                    </ol>
+                  </details>
+                )}
+              </>
+            ) : (
+              <>
+                {client.commands.map((command) => (
+                  <div className={s.aicode} key={command}>
+                    <code>{command}</code>
+                    <button
+                      type="button"
+                      className={s.secondary}
+                      onClick={() => void copyText(command, "Command copied. Run it, then approve access in your browser.")}
+                    >
+                      Copy
+                    </button>
+                  </div>
                 ))}
-              </ol>
+                {client.steps && client.steps.length > 0 && (
+                  <ol className={s.connectionsteps}>
+                    {client.steps.map((step) => (
+                      <li key={step}>{step}</li>
+                    ))}
+                  </ol>
+                )}
+              </>
             )}
             {client.prompt && (
               <details className={s.aiprompt}>

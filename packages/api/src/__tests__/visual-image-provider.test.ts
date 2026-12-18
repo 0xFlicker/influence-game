@@ -382,3 +382,39 @@ test("rejects invalid image dimensions before reserving a paid attempt", async (
   }
   expect(begins).toHaveLength(0);
 });
+
+test("google NB3 honors explicit 1K imageSize and minimal thinkingLevel when requested", async () => {
+  const bodies: Array<Record<string, unknown>> = [];
+  globalThis.fetch = Object.assign(
+    async (_url: unknown, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return googleSuccess();
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+
+  await generateVisualImage(
+    { ...request, width: 1024, height: 1536, background: "opaque", imageSize: "1K", thinkingLevel: "minimal" },
+    journal,
+  );
+  await generateVisualImage(
+    { ...request, width: 1024, height: 1536, background: "opaque" },
+    journal,
+  );
+
+  expect(bodies[0]?.response_format).toMatchObject({
+    type: "image",
+    image_size: "1K",
+    aspect_ratio: "2:3",
+    mime_type: "image/png",
+    background: "opaque",
+  });
+  expect(bodies[0]?.generation_config).toEqual({ thinking_level: "minimal" });
+
+  expect(bodies[1]?.response_format).toMatchObject({
+    type: "image",
+    image_size: "2K",
+    aspect_ratio: "2:3",
+  });
+  expect(bodies[1]?.generation_config).toBeUndefined();
+});

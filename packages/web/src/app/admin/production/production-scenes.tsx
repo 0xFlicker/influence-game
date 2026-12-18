@@ -52,7 +52,18 @@ function SelectedScene({game, source, audience, sceneKey, versionId, onOpen, onV
   const [confirm, setConfirm] = useState(false), [notice, setNotice] = useState<string | null>(null);
   const [missingImageModel, setMissingImageModel] = useState<VisualImageModelId | null>(null);
   const active = detail.data?.media.jobs.some(isActiveMediaJob);
-  useEffect(() => {if (!active) return; const interval = setInterval(() => void refetch(), 3000); return () => clearInterval(interval);}, [active, refetch]);
+  useEffect(() => {
+    if (!active) return;
+    const poll = () => {
+      if (!document.hidden) void refetch();
+    };
+    const interval = setInterval(poll, 3000);
+    document.addEventListener("visibilitychange", poll);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener("visibilitychange", poll);
+    };
+  }, [active, refetch]);
   const sceneId = detail.data?.scene.sceneId;
   const uses = useMemo(() => source?.presentation.filter(moment => moment.segments.some(cue => {
     const picture = cue.picture;

@@ -19,7 +19,10 @@ interface CutStatus {
 
 export function HouseCutsPanel({ gameId, slug, onUpdated }: { gameId: string; slug: string; onUpdated?: () => void }) {
   const root = `/api/games/${encodeURIComponent(gameId)}/cuts`;
-  const diagnostics = useAdminRead<CutStatus[]>(`${root}/diagnostics`, 3000);
+  const diagnostics = useAdminRead<CutStatus[]>(
+    `${root}/diagnostics`,
+    (cuts) => cuts?.some(job => job.status === "queued" || job.status === "running") ? 3000 : false,
+  );
   if (diagnostics.error) return <p role="alert">{diagnostics.error}</p>;
   if (!diagnostics.data) return <p role="status">Loading House Cuts…</p>;
   return <section className={styles.cutsPanel} aria-label="House Cuts">

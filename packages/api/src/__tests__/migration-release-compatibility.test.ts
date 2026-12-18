@@ -347,7 +347,7 @@ test.each(["0202_competition_authoring.sql", "0209_puzzler_game_source.sql"])("o
 test("allows only the exact reviewed pre-unification Puzzler retirement migration", () => {
   const migration = path.resolve(
     import.meta.dir,
-    "../../drizzle/0213_retire_legacy_puzzler_pre_unification.sql",
+    "../../drizzle/0214_retire_legacy_puzzler_pre_unification.sql",
   );
   const sql = readFileSync(migration, "utf8");
   expect(inspectReleaseMigrationFiles([migration])).toEqual([]);

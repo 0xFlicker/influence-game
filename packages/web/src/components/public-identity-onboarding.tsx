@@ -16,6 +16,7 @@ import {
   completeIdentitySave,
   containedFocusTargetIndex,
   createIdentityFormState,
+  isDefaultGuestIdentity,
   markIdentitySaveFailed,
   markIdentitySaving,
 } from "./public-identity-onboarding-model";
@@ -136,7 +137,9 @@ export function PublicIdentityOnboarding({
     }
   }
 
-  const handleChanged = identity.handle !== null
+  const defaultGuest = isDefaultGuestIdentity(identity);
+  const handleChanged = !defaultGuest
+    && identity.handle !== null
     && form.handle.trim().toLowerCase() !== identity.handle.toLowerCase();
   const canSave = form.status !== "saving"
     && form.displayName.trim().length > 0
@@ -167,7 +170,9 @@ export function PublicIdentityOnboarding({
             Choose how players know you
           </h2>
           <p className="influence-copy mt-2 text-sm leading-6">
-            Your display name appears in Influence. Your unique handle becomes your shareable profile URL.
+            {defaultGuest && identity.handle
+              ? `You’re currently shown as ${identity.displayName} (@${identity.handle}). Pick a display name and unique handle whenever you’re ready.`
+              : "Your display name appears in Influence. Your unique handle becomes your shareable profile URL."}
           </p>
 
           <div className="mt-6 space-y-4">
@@ -185,7 +190,7 @@ export function PublicIdentityOnboarding({
                 }}
                 onBlur={() => void refreshDerivedSuggestion()}
                 className="influence-field mt-2 min-h-11 w-full rounded-lg px-4 py-2.5 text-sm"
-                placeholder="Flick"
+                placeholder="Player"
               />
             </label>
 
@@ -206,11 +211,11 @@ export function PublicIdentityOnboarding({
                     setForm((current) => changeIdentityHandle(current, event.target.value));
                   }}
                   className="min-w-0 flex-1 bg-transparent px-1 py-2.5 text-sm text-text-primary outline-none"
-                  placeholder="flick"
+                  placeholder="player"
                 />
               </div>
               <span className="influence-copy-muted mt-1 block text-xs">
-                Letters, numbers, and hyphens. Handles are unique.
+                Letters, numbers, and hyphens. Handles are unique — you can change your name or handle later.
               </span>
             </label>
 

@@ -33,6 +33,33 @@ export function decodeCreationTurn(content: string, stage: CreationStage): Creat
 export const CHARACTER_FIELDS = ["name", "personaKey", "gender", "personality", "backstory", "strategyStyle", "werewolfStrategyStyle", "performanceInstructions", "visualDesign"] as const;
 export type CharacterField = typeof CHARACTER_FIELDS[number];
 export const VISUAL_FIELDS: CharacterField[] = ["performanceInstructions", "visualDesign"];
+
+export const AGENT_CREATION_ACTIONS = [
+  "clarify",
+  "update_character",
+  "bring_to_life",
+  "revise_image",
+  "end_abuse",
+  "end_fatigue",
+] as const;
+export type AgentCreationAction = (typeof AGENT_CREATION_ACTIONS)[number];
+
+export function availableAgentCreationActions(state: {
+  hasCharacter: boolean;
+  hasImage: boolean;
+}): readonly AgentCreationAction[] {
+  if (!state.hasCharacter) {
+    return ["update_character", "clarify", "end_abuse", "end_fatigue"];
+  }
+  if (!state.hasImage) {
+    return ["update_character", "bring_to_life", "clarify", "end_abuse", "end_fatigue"];
+  }
+  return ["update_character", "bring_to_life", "revise_image", "clarify", "end_abuse", "end_fatigue"];
+}
+
+export function isAgentCreationAction(value: unknown): value is AgentCreationAction {
+  return typeof value === "string" && (AGENT_CREATION_ACTIONS as readonly string[]).includes(value);
+}
 export type CharacterDraftContext = Record<CharacterField, string> & { hasFullBody: boolean };
 export type CharacterEditCommand = { tool: "update_character" | "update_visuals"; fields: CharacterField[]; generateImages: boolean } | { tool: "clarify"; message: string };
 export function characterEditFields(profile: Partial<Record<CharacterField, string | null>>, selected: CharacterField[]): CharacterField[] {

@@ -419,7 +419,7 @@ test("management badges fit the artwork in every activity state without moving a
   expect(response.ok).toBe(true);
   const baseline = (await response.json() as Array<Record<string, unknown>>).find(agent => agent.id === agentId)!;
   const variants = [
-    { name: "Professor Mara Tideglass of the Western Lighthouse", personaKey: "diplomat", voiceId: "carina", modelPreference: { catalogId: "meta-muse:muse-spark-1.3-contributor" }, expectedStatus: null },
+    { name: "Professor Mara Tideglass of the Western Lighthouse", personaKey: "diplomat", voiceId: "carina", modelPreference: { catalogId: "meta-muse:muse-ember-1.1" }, expectedStatus: null },
     { name: "Generating", visualActivity: { status: "processing", stage: "image" }, expectedStatus: "Generating image" },
     { name: "Reviewing changes", reviewState: "reviewing", expectedStatus: "Reviewing" },
     { name: "Held changes", reviewState: "held", expectedStatus: "Held for moderation" },
@@ -545,27 +545,30 @@ test("Guided field readers and identity editors preserve draft intent and focus"
     await page.hover('[aria-label="Revise Backstory"]');
     await page.waitForFunction('(()=>{const e=document.querySelector(\'[role="tooltip"]\');if(!e)return false;const r=e.getBoundingClientRect();return r.top>=0&&r.bottom<=innerHeight&&r.left>=0&&r.right<=innerWidth;})()');
     await page.setViewport({ width: 1440, height: 900 });
-    await page.click('[aria-label="View full Backstory"]');
+    await page.click('[aria-label="Revise Backstory"]');
     await page.waitForSelector('dialog[open][aria-label="Backstory"]');
     expect(await page.$eval('dialog[open]', element => element.textContent)).toContain(longBackstory);
     expect(await page.$('[aria-label="Selected sections"]')).toBeNull();
     expect(await page.$('[role="tooltip"]')).toBeNull();
     await page.screenshot({ path: proof + "guided-field-reader-1440.png", fullPage: false });
     await button(page, "Close");
-    expect(await page.evaluate('document.activeElement?.getAttribute("aria-label")')).toBe("View full Backstory");
+    expect(await page.evaluate('document.activeElement?.getAttribute("aria-label")')).toBe("Revise Backstory");
     await page.click('[aria-label="Revise Backstory"]');
+    await page.waitForSelector('dialog[open][aria-label="Backstory"]');
+    await button(page, "Refine");
+    await page.waitForSelector('[aria-label="Selected sections"]');
     expect(await page.$eval('[aria-label="Selected sections"]', element => element.textContent)).toContain(longBackstory);
     expect(await page.evaluate('document.activeElement?.id')).toBe("agent-creation-message");
     await button(page, "Remove change Backstory");
-    await page.click('[aria-label="Edit Name"]');
+    await page.click('[aria-label="Revise Name"]');
     await page.waitForSelector('dialog[open] input[aria-label="Name"]');
     expect(await page.evaluate('document.activeElement?.getAttribute("aria-label")')).toBe("Name");
     await page.waitForFunction('document.querySelector("dialog[open]")?.style.opacity === "1"');
-    expect(await page.evaluate('(()=>{const field=document.querySelector(\'[aria-label="Edit Name"]\').parentElement.getBoundingClientRect();const modal=document.querySelector("dialog[open]").getBoundingClientRect();return Math.min(Math.abs(modal.top-field.bottom),Math.abs(modal.bottom-field.top));})()')).toBeLessThanOrEqual(12);
+    expect(await page.evaluate('(()=>{const field=document.querySelector(\'[aria-label="Revise Name"]\').parentElement.getBoundingClientRect();const modal=document.querySelector("dialog[open]").getBoundingClientRect();return Math.min(Math.abs(modal.top-field.bottom),Math.abs(modal.bottom-field.top));})()')).toBeLessThanOrEqual(12);
     await fill(page, 'dialog[open] input', "Unsaved name");
     await button(page, "Cancel");
     expect(await page.$eval('[aria-label="Revise Name"]', element => element.textContent)).toContain("Mira Voss");
-    await page.click('[aria-label="Edit Name"]');
+    await page.click('[aria-label="Revise Name"]');
     await fill(page, 'dialog[open] input', "Mira Guided Draft");
     for (const width of [1440, 390, 320]) {
       await page.setViewport({ width, height: 900 });
@@ -576,7 +579,7 @@ test("Guided field readers and identity editors preserve draft intent and focus"
     await page.keyboard.press("Enter");
     expect(await page.$eval('[aria-label="Revise Name"]', element => element.textContent)).toContain("Mira Guided Draft");
     expect(await page.$('[aria-label="Review changes"]')).toBeNull();
-    await page.click('[aria-label="Edit Archetype"]');
+    await page.click('[aria-label="Revise Archetype"]');
     await page.click('dialog[open] button[aria-haspopup="listbox"]');
     await page.waitForSelector('dialog[open] [role="option"]');
     expect(await page.$eval('dialog[open] [role="listbox"]', element => element.getBoundingClientRect().height)).toBeGreaterThan(250);
@@ -593,14 +596,14 @@ test("Guided field readers and identity editors preserve draft intent and focus"
     await pickDeceiver();
     await button(page, "Cancel");
     expect(await page.$eval('[aria-label="Revise Archetype"]', element => element.textContent)).not.toContain("Deceiver");
-    await page.click('[aria-label="Edit Archetype"]');
+    await page.click('[aria-label="Revise Archetype"]');
     await page.click('dialog[open] button[aria-haspopup="listbox"]');
     await pickDeceiver();
     await button(page, "OK");
     expect(await page.$eval('[aria-label="Revise Archetype"]', element => element.textContent)).toContain("Deceiver");
     await page.setViewport({ width: 390, height: 844 });
     await fill(page, "#agent-creation-message", "Keep the lighthouse backstory.");
-    await page.click('[aria-label="Edit Name"]');
+    await page.click('[aria-label="Revise Name"]');
     await fill(page, 'dialog[open] input', "Another unsaved name");
     await button(page, "Change Name with AI");
     await page.waitForSelector('[aria-label="Selected sections"]');

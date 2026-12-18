@@ -66,7 +66,8 @@ import { modelLabelFromConfig } from "../lib/model-label.js";
 import { getGameSeasonIdentityMap } from "../lib/game-season.js";
 import { generateUniqueSlug } from "../lib/slug.js";
 import { randomUUID } from "crypto";
-import { getPublicDisplayName } from "../lib/display-name.js";
+import { containsEmailLike, getPublicDisplayName, hasSafePublicDisplayName } from "../lib/display-name.js";
+import { projectAuthenticatedPublicIdentity } from "../services/authenticated-public-identity.js";
 import { isImportedSyntheticPlayer } from "../services/public-player-identity.js";
 import { hasEligibleAgentContent } from "../services/agent-content-eligibility.js";
 import {
@@ -78,7 +79,6 @@ import {
   lockAndLoadImportedAgentProfileNameNamespace,
 } from "../services/imported-agent-profile-names.js";
 import { createAdminAccountRoutes } from "./admin-accounts.js";
-import { containsEmailLike } from "../lib/display-name.js";
 import { ordinaryGameFilter } from "../services/game-visibility";
 import { requireRole } from "../middleware/auth.js";
 
@@ -503,13 +503,24 @@ export function createAdminRoutes(
       } = user;
       const resolved = await getPermissionsForUser(db, user.id);
 
+      const isServiceAccount = Boolean(serviceId)
+        || user.walletAddress?.toLowerCase() === "0x0000000000000000000000000000000000000000";
+      const isHuman = !isServiceAccount && !isImportedSyntheticPlayer(user.walletAddress);
+      const displayName = containsEmailLike(user.displayName)
+        ? "Anonymous"
+        : isHuman && !hasSafePublicDisplayName(user)
+          ? null
+          : user.displayName;
+
       return {
         ...serializedUser,
         publicId,
         publicProfileId: isImportedSyntheticPlayer(user.walletAddress) ? null : publicId,
-        displayName: containsEmailLike(user.displayName) ? "Anonymous" : user.displayName,
-        canManageRoles: canManageRoles && !user.deletedAt && !user.bannedAt && !serviceId
-          && user.walletAddress?.toLowerCase() !== "0x0000000000000000000000000000000000000000",
+        displayName,
+        publicIdentityOnboarding: isHuman
+          ? projectAuthenticatedPublicIdentity(user).publicIdentityOnboarding
+          : null,
+        canManageRoles: canManageRoles && !user.deletedAt && !user.bannedAt && !isServiceAccount,
         roles: resolved.roles,
         permissions: resolved.permissions,
       };

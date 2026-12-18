@@ -1223,7 +1223,7 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
     expect(badDigestRes.status).toBe(400);
   });
 
-  test("0213_retire_legacy_puzzler_pre_unification.sql retires all Puzzler data (including TTS tracks/clips/versions, provider attempts/health refs, evidence, annotations & render jobs) without touching Influence and reruns idempotently", async () => {
+  test("0214_retire_legacy_puzzler_pre_unification.sql retires all Puzzler data (including TTS tracks/clips/versions, provider attempts/health refs, evidence, annotations & render jobs) without touching Influence and reruns idempotently", async () => {
     const fixture = await seedPuzzlerMatchFixture(db);
 
     // Seed real Studio/TTS, render, owner, evidence, provider attempt, and provider health artifacts
@@ -1314,7 +1314,7 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
 
     const migrationPath = path.resolve(
       import.meta.dir,
-      "../../drizzle/0213_retire_legacy_puzzler_pre_unification.sql",
+      "../../drizzle/0214_retire_legacy_puzzler_pre_unification.sql",
     );
     const statements = readFileSync(migrationPath, "utf8")
       .split("--> statement-breakpoint")

@@ -8,7 +8,7 @@ import {ReconcileAttempt} from "../../../production-recovery-tools";
 import { usePermissions } from "@/hooks/use-permissions";
 
 import { VISUAL_IMAGE_MODEL_OPTIONS, type VisualFallbackImageModelId, type VisualFallbackTrigger, type VisualImageModelId } from "@influence/engine/visual-mode";
-import { SceneRepairPanel, type MediaRecords } from "./scene-repair-panel";
+import { isActiveMediaJob, SceneRepairPanel, type MediaRecords } from "./scene-repair-panel";
 
 type Policy = "best_effort" | "require_visuals";
 interface Failure { kind: string; name: string; message: string; stack?: string; responseBody?: string; truncated?: boolean }
@@ -75,7 +75,19 @@ export function VisualOperations({ gameId,hideIndependentMedia=false }: { gameId
   const session=useAdminSession(),resource=`/api/admin/games/${gameId}/visual`,key=`operation:${resource}/control`;
   const [operation]=useAdminValue<Operation|undefined>(key,undefined);
   const [openImage, setOpenImage] = useState<{ url: string; label: string } | null>(null);
-  const { data, error: readError, denied, refresh: refetch } = useAdminRead<VisualExport>(`/api/admin/games/${gameId}/visual`, 3000);
+  const { data, error: readError, denied, refresh: refetch } = useAdminRead<VisualExport>(
+    `/api/admin/games/${gameId}/visual`,
+    (state) =>
+      state && (
+        state.gameStatus === "in_progress"
+        || state.assets?.status === "preparing"
+        || state.scenes.some((scene) => scene.status === "preparing" || scene.status === "queued" || scene.status === "rendering")
+        || state.accounting.attempts.some((attempt) => attempt.status === "pending")
+        || state.media.jobs.some(isActiveMediaJob)
+      )
+        ? 3000
+        : false,
+  );
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [checking,setChecking]=useState(false);

@@ -76,7 +76,7 @@ describe("AgentForm", () => {
     expect(html).toContain('aria-haspopup="listbox"');
     expect(html).not.toContain('<select');
     expect(html).not.toContain('aria-label="Agent Workshop"');
-    expect(html).toContain('aria-label="Character ingredient suggestions"');
+    expect(html).toContain('aria-label="Character ideas"');
     expect(html).toContain("Refine");
   });
 

@@ -744,7 +744,7 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
         if (error.reason === "owner_seat_limit") {
           return c.json({ error: error.message, code: error.reason }, 403);
         }
-        if (error.reason === "full_body_required") {
+        if (error.reason === "full_body_required" || error.reason === "portrait_crop_required") {
           return c.json({ error: error.message, code: error.reason }, 409);
         }
         return c.json({ error: error.message }, error.code === "rated_roster_invalid" ? 409 : 400);

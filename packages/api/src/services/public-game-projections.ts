@@ -170,6 +170,7 @@ export const GAME_PROJECTION_KEYS = {
   awardDefinitions: "awards/definitions.json",
   authSignupBucket: "auth/signup-bucket.json",
   authInviteRequired: "auth/invite-required.json",
+  occupiedAgentNames: "agents/occupied-names.json",
   shareLinkByCode: (code: string) => `share-links/by-code/${code}.json`,
   publicAgentImageByHash: publicAgentImagePointerKey,
   voiceSample: (version: string, voice: string) => `voice-samples/${version}/${voice}.json`,
@@ -2890,6 +2891,60 @@ export async function readPublicSignupBucketSnapshot(
     dbState,
     cacheablePublic: false,
   };
+}
+
+export interface OccupiedAgentNamesSnapshot {
+  schemaVersion: 1;
+  generatedAt: string;
+  names: string[];
+}
+
+export function isOccupiedAgentNamesSnapshot(value: unknown): value is OccupiedAgentNamesSnapshot {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    candidate.schemaVersion === 1
+    && typeof candidate.generatedAt === "string"
+    && Array.isArray(candidate.names)
+    && candidate.names.every((item) => typeof item === "string")
+  );
+}
+
+export async function buildOccupiedAgentNamesSnapshot(
+  db: DrizzleDB,
+  now = new Date(),
+): Promise<OccupiedAgentNamesSnapshot> {
+  const rows = await db.select({ name: schema.agentProfiles.name }).from(schema.agentProfiles);
+  return {
+    schemaVersion: 1,
+    generatedAt: now.toISOString(),
+    names: rows.map((row) => row.name),
+  };
+}
+
+export async function refreshOccupiedAgentNamesSnapshot(
+  db: DrizzleDB,
+  store: PublicProjectionStore,
+  now = new Date(),
+): Promise<boolean> {
+  if (store.backend === "disabled") return false;
+  await withSnapshotProjectionLock(db, "occupied-agent-names", async (tx) => {
+    const snapshot = await buildOccupiedAgentNamesSnapshot(tx as unknown as DrizzleDB, now);
+    await storePutJson(store, GAME_PROJECTION_KEYS.occupiedAgentNames, snapshot);
+  });
+  return true;
+}
+
+export async function readOccupiedAgentNamesSnapshotZeroDb(
+  store: PublicProjectionStore,
+): Promise<string[] | null> {
+  if (store.backend === "disabled") return null;
+  const cached = await storeGetJson(
+    store,
+    GAME_PROJECTION_KEYS.occupiedAgentNames,
+    isOccupiedAgentNamesSnapshot,
+  );
+  return cached ? cached.names : null;
 }
 
 export async function readPublicInviteRequiredSnapshot(

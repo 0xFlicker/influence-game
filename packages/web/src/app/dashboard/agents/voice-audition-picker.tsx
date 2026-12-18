@@ -16,16 +16,23 @@ export function AgentVoicePicker({
   value,
   onChange,
   disabled = false,
+  defaultGenderFilter = "all",
+  allowAutomatic = true,
 }: {
   value: string | null;
   onChange: (value: string | null) => void;
   disabled?: boolean;
+  defaultGenderFilter?: GenderFilter;
+  allowAutomatic?: boolean;
 }) {
   const selectedVoice = PLAYER_VOICES.find((voice) => voice.id === value);
   const [open, setOpen] = useState(false),
     [query, setQuery] = useState(""),
-    [genderFilter, setGenderFilter] = useState<GenderFilter>("all"),
+    [genderFilter, setGenderFilter] = useState<GenderFilter>(defaultGenderFilter),
     [playing, setPlaying] = useState<string | null>(null);
+  useEffect(() => {
+    setGenderFilter(defaultGenderFilter);
+  }, [defaultGenderFilter]);
   const [error, setError] = useAgentIssue("voice");
   const id = useId(),
     root = useRef<HTMLDivElement>(null),
@@ -178,16 +185,18 @@ export function AgentVoicePicker({
               </button>
             ))}
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              stop();
-              onChange(null);
-              setOpen(false);
-            }}
-          >
-            Automatic
-          </button>
+          {allowAutomatic && (
+            <button
+              type="button"
+              onClick={() => {
+                stop();
+                onChange(null);
+                setOpen(false);
+              }}
+            >
+              Automatic
+            </button>
+          )}
           {filteredVoices.map((voice) => (
             <div key={voice.id} className={styles.voiceOption}>
               <button
