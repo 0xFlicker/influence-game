@@ -1,12 +1,12 @@
 import { operationalError } from "@influence/engine/operational-errors";
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import sharp from "sharp";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { loadPayloads, payloadHash, readJson, storeJson } from "./payload-storage.js";
 import { prepareOwnerLearningDurableValue } from "./owner-learning-failure-evidence.js";
 import { sha256StableJson } from "./stable-hash.js";
-import { SCREENING_POLICY_VERSION, validateScreeningRecommendation } from "./agent-screening-policy.js";
+import { SCREENING_POLICY_VERSION, validateScreeningRecommendation, type PriorModeratorDecision } from "./agent-screening-policy.js";
 import { publishScreenedAgent, reconcileScreenedAgents } from "./agent-screening-publication.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 import { buildScreeningRequest, decodeScreeningResponse, ScreeningFailure, type ScreeningImage, type ScreeningProvider, type ScreeningResponse, type ScreeningStage } from "./agent-screening-provider.js";
@@ -99,6 +99,190 @@ async function runStage(db: DrizzleDB, job: Job, stage: ScreeningStage, request:
   }
 }
 
+function extractFullBodyImageHash(snapshot: Record<string, unknown>): string | null {
+  const reference = snapshot.fullBodyReferenceUrl;
+  const assets = snapshot.assets;
+  if (typeof reference !== "string" || !reference.trim() || !assets || typeof assets !== "object" || Array.isArray(assets)) {
+    return null;
+  }
+  const hash = (assets as Record<string, unknown>)[reference];
+  return typeof hash === "string" && /^[a-f0-9]{64}$/.test(hash) ? hash : null;
+}
+
+const MAX_PRIOR_MODERATOR_DECISIONS = 5;
+
+async function loadAgentScreeningHistory(
+  db: DrizzleDB,
+  revision: { id: string; agentProfileId: string },
+  currentImageHash: string | null,
+): Promise<{ skipImageModeration: boolean; priorModeratorDecisions: PriorModeratorDecision[] }> {
+  const peerRows = await loadPayloads(
+    db
+      .select({
+        revisionId: schema.agentContentRevisions.id,
+        snapshot: schema.agentContentRevisions.snapshot,
+        reviewId: schema.agentModerationReviews.id,
+        reviewStatus: schema.agentModerationReviews.status,
+        reviewDisposition: schema.agentModerationReviews.disposition,
+        reviewHeld: schema.agentModerationReviews.held,
+        reviewCycle: schema.agentModerationReviews.cycle,
+        reviewVersion: schema.agentModerationReviews.version,
+        screeningStatus: schema.agentScreenings.status,
+        screeningRecommendation: schema.agentScreenings.recommendation,
+        screeningResult: schema.agentScreenings.result,
+      })
+      .from(schema.agentContentRevisions)
+      .leftJoin(
+        schema.agentModerationReviews,
+        eq(schema.agentModerationReviews.contentRevisionId, schema.agentContentRevisions.id),
+      )
+      .leftJoin(
+        schema.agentScreenings,
+        and(
+          eq(schema.agentScreenings.contentRevisionId, schema.agentContentRevisions.id),
+          eq(schema.agentScreenings.policyVersion, SCREENING_POLICY_VERSION),
+        ),
+      )
+      .where(
+        and(
+          eq(schema.agentContentRevisions.agentProfileId, revision.agentProfileId),
+          ne(schema.agentContentRevisions.id, revision.id),
+        ),
+      )
+      .orderBy(desc(schema.agentContentRevisions.createdAt), desc(schema.agentContentRevisions.id))
+      .limit(50),
+  );
+  if (peerRows.length === 0) {
+    return { skipImageModeration: false, priorModeratorDecisions: [] };
+  }
+
+  const peerByReviewId = new Map<string, (typeof peerRows)[number]>();
+  const reviewIds: string[] = [];
+  for (const peer of peerRows) {
+    if (peer.reviewId) {
+      peerByReviewId.set(peer.reviewId, peer);
+      reviewIds.push(peer.reviewId);
+    }
+  }
+
+  const rawActions = reviewIds.length > 0
+    ? await db
+        .select({
+          reviewId: schema.moderationActions.reviewId,
+          kind: schema.moderationActions.kind,
+          cycle: schema.moderationActions.cycle,
+          reason: schema.moderationActions.reason,
+          result: schema.moderationActions.result,
+          createdAt: schema.moderationActions.createdAt,
+        })
+        .from(schema.moderationActions)
+        .where(
+          and(
+            inArray(schema.moderationActions.reviewId, reviewIds),
+            inArray(schema.moderationActions.kind, ["accept", "reject", "undo"]),
+          ),
+        )
+        .orderBy(desc(schema.moderationActions.createdAt), desc(schema.moderationActions.id))
+        .limit(50)
+    : [];
+
+  const individualActions = rawActions.filter(
+    (action) =>
+      action.result.bulkLegacyClear !== true
+      && (action.result.disposition === "allowed" || action.result.disposition === "rejected"),
+  );
+
+  let imageClearedBefore = false;
+  let imageRejectedBefore = false;
+  if (currentImageHash) {
+    for (const peer of peerRows) {
+      const peerHash = extractFullBodyImageHash(peer.snapshot);
+      if (peerHash !== currentImageHash) continue;
+      if (peer.reviewDisposition === "rejected") {
+        imageRejectedBefore = true;
+        continue;
+      }
+      const peerLiveAllowed =
+        peer.reviewStatus === "resolved"
+        && peer.reviewDisposition === "allowed"
+        && peer.reviewHeld === false;
+      if (!peerLiveAllowed) continue;
+      const peerHumanApproved = Boolean(
+        peer.reviewId
+        && individualActions.some(
+          (action) =>
+            action.reviewId === peer.reviewId
+            && action.cycle === peer.reviewCycle
+            && action.result.version === peer.reviewVersion
+            && action.result.disposition === "allowed",
+        ),
+      );
+      const peerAutoCleared =
+        peer.screeningStatus === "completed"
+        && peer.screeningRecommendation === "no_concern";
+      if (peerHumanApproved || peerAutoCleared) {
+        imageClearedBefore = true;
+      }
+    }
+  }
+
+  // Hydrate any historical-policy screening results for revisions that have human decisions.
+  const fallbackRevisionIds = [
+    ...new Set(
+      individualActions
+        .map((action) => peerByReviewId.get(action.reviewId))
+        .filter((peer): peer is (typeof peerRows)[number] => Boolean(peer && !peer.screeningResult))
+        .map((peer) => peer.revisionId),
+    ),
+  ];
+  const fallbackResultByRevisionId = new Map<string, NonNullable<(typeof peerRows)[number]["screeningResult"]>>();
+  if (fallbackRevisionIds.length > 0) {
+    const fallbackRows = await loadPayloads(
+      db
+        .select({
+          contentRevisionId: schema.agentScreenings.contentRevisionId,
+          result: schema.agentScreenings.result,
+        })
+        .from(schema.agentScreenings)
+        .where(inArray(schema.agentScreenings.contentRevisionId, fallbackRevisionIds))
+        .orderBy(desc(schema.agentScreenings.createdAt), desc(schema.agentScreenings.id)),
+    );
+    for (const row of fallbackRows) {
+      if (row.result && !fallbackResultByRevisionId.has(row.contentRevisionId)) {
+        fallbackResultByRevisionId.set(row.contentRevisionId, row.result);
+      }
+    }
+  }
+
+  const priorDecisionsNewestFirst: PriorModeratorDecision[] = [];
+  for (const action of individualActions) {
+    if (priorDecisionsNewestFirst.length >= MAX_PRIOR_MODERATOR_DECISIONS) break;
+    const peer = peerByReviewId.get(action.reviewId);
+    const screeningResult = peer?.screeningResult ?? (peer ? fallbackResultByRevisionId.get(peer.revisionId) ?? null : null);
+    const decision = action.result.disposition as "allowed" | "rejected";
+    const comment = action.reason?.trim() ? action.reason.trim().slice(0, 400) : null;
+    const priorFindings = (screeningResult?.findings ?? []).slice(0, 5).map((finding) => ({
+      category: finding.category,
+      source: finding.source,
+      field: finding.field,
+      explanation: finding.explanation.slice(0, 300),
+    }));
+    if (!comment && decision !== "rejected" && priorFindings.length === 0) continue;
+    priorDecisionsNewestFirst.push({
+      decision,
+      decidedAt: action.createdAt,
+      moderatorComment: comment,
+      priorFlaggedSummary: screeningResult?.summary ? screeningResult.summary.slice(0, 400) : null,
+      priorFindings,
+    });
+  }
+
+  return {
+    skipImageModeration: imageClearedBefore && !imageRejectedBefore,
+    priorModeratorDecisions: priorDecisionsNewestFirst.reverse(),
+  };
+}
+
 export async function executeAgentScreening(
   db: DrizzleDB,
   job: Job,
@@ -117,17 +301,24 @@ export async function executeAgentScreening(
     // Profiles without a full-body reference receive text-only screening.
     const reference = revision.snapshot.fullBodyReferenceUrl;
     if (reference != null && (typeof reference !== "string" || !reference.trim())) throw new ScreeningFailure("invalid_assets");
-    const hashes: string[] = [];
-    let image: ScreeningImage | null = null;
+    let imageHash: string | null = null;
+    let imageBytes: Buffer | null = null;
     if (typeof reference === "string") {
       const hash = (rawAssets as Record<string, unknown>)[reference];
       if (typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash)) throw new ScreeningFailure("invalid_assets");
       const [asset] = await loadPayloads(db.select().from(schema.agentContentAssets).where(eq(schema.agentContentAssets.hash, hash)));
       if (!asset || payloadHash(asset.bytes) !== hash) throw new ScreeningFailure("image_integrity");
+      imageHash = hash;
+      imageBytes = asset.bytes;
+    }
+    const history = await loadAgentScreeningHistory(db, revision, imageHash);
+    const hashes: string[] = [];
+    let image: ScreeningImage | null = null;
+    if (imageHash && imageBytes && !history.skipImageModeration) {
       // Normalize retained pixels; never fetch mutable URLs or give providers storage credentials.
-      const pixels = await sharp(asset.bytes).rotate().png().toBuffer();
-      image = { hash, dataUrl: `data:image/png;base64,${pixels.toString("base64")}` };
-      hashes.push(hash);
+      const pixels = await sharp(imageBytes).rotate().png().toBuffer();
+      image = { hash: imageHash, dataUrl: `data:image/png;base64,${pixels.toString("base64")}` };
+      hashes.push(imageHash);
     }
     const ownerSafetyId = await resolveUserProviderSafetyId(db, revision.userId);
     let safety: unknown = null;
@@ -135,13 +326,13 @@ export async function executeAgentScreening(
     let refused = false;
     try {
       safety = await runStage(db, job, "moderation", buildScreeningRequest("moderation", revision.snapshot, image, undefined, ownerSafetyId), revision.snapshot, hashes, provider, signal);
-      assessed = await runStage(db, job, "luna", buildScreeningRequest("luna", revision.snapshot, image, safety, ownerSafetyId), revision.snapshot, hashes, provider, signal);
+      assessed = await runStage(db, job, "luna", buildScreeningRequest("luna", revision.snapshot, image, safety, ownerSafetyId, history.priorModeratorDecisions), revision.snapshot, hashes, provider, signal);
     } catch (error) {
       if (!(error instanceof ScreeningFailure) || error.code !== "refusal") throw error;
       refused = true;
       // A refusal requires human review even when the collusion-only assessment succeeds.
       await db.update(jobs).set({ recommendation: "review" }).where(liveLease(job));
-      assessed = await runStage(db, job, "luna_collusion", buildScreeningRequest("luna_collusion", revision.snapshot, null, safety, ownerSafetyId), revision.snapshot, [], provider, signal);
+      assessed = await runStage(db, job, "luna_collusion", buildScreeningRequest("luna_collusion", revision.snapshot, null, safety, ownerSafetyId, history.priorModeratorDecisions), revision.snapshot, [], provider, signal);
     }
     const result = validateScreeningRecommendation(assessed, revision.snapshot, refused ? [] : hashes);
     const stored = await storeJson(result);

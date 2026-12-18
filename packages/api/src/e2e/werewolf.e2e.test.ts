@@ -257,6 +257,8 @@ test("owner edits a game-specific strategy, creates Werewolf, and watches both v
   page.on("request", request => { if(request.method() === "POST" && request.url().endsWith("/media")) { const body = JSON.parse(request.postData() ?? "{}"); mediaWrites.push(body); } });
   try {
     await page.setViewport({ width: 1440, height: 1000 });
+    await page.waitForSelector('[data-agent-workspace][data-mode="guided"]');
+    await click(page, "Advanced");
     await page.waitForSelector("#agent-werewolfStrategyStyle");
     await page.setRequestInterception(true);
     const editorRequests: Record<string, unknown>[] = [];
