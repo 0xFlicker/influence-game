@@ -360,7 +360,7 @@ test("management image and name open the public profile and editing returns to i
       await page.screenshot({ path: proof + `management-profile-link-${viewport.width}.png`, fullPage: true });
     }
     await page.click(`#agent-${agentId} button[aria-label="Edit Mira Voss"]`);
-    await page.waitForSelector('[data-agent-workspace]', { visible: true });
+    await page.waitForSelector('[data-agent-workspace][data-mode="guided"]', { visible: true });
     const editorUrl = new URL(page.url());
     expect(editorUrl.pathname).toBe(`/dashboard/agents/${agentId}/edit`);
     expect(editorUrl.searchParams.get("returnTo")).toBe(collectionPath);
@@ -637,7 +637,7 @@ test("management → Edit → Guided/Advanced → review → Reviewing preserves
     await page.waitForFunction('document.body.innerText.includes("Mira Voss")');
     await page.screenshot({ path: proof + "management.png", fullPage: true });
     await button(page, "Edit Mira Voss");
-    await page.waitForSelector("#agent-personality");
+    await page.waitForSelector('[data-agent-workspace][data-mode="guided"]');
     for (const mode of ["Advanced", "Guided"]) {
       await button(page, mode);
       for (const viewport of [
@@ -1345,7 +1345,7 @@ test("an interrupted image request shows one short notice and can be discarded w
     { privateKey: owner.wallet.privateKey },
   );
   try {
-    await page.waitForSelector("#agent-name", { visible: true });
+    await page.waitForSelector('[data-agent-workspace][data-mode="guided"]', { visible: true });
     await button(page, "Generate");
     const job = await latestPendingJob("Mira Voss").catch(async (cause) => {
       await page.screenshot({
@@ -2193,6 +2193,8 @@ test("late account draft recovery keeps the editor shell stationary", async () =
     servers.webUrl + `/dashboard/agents/${agentId}/edit`,
     { privateKey: owner.wallet.privateKey },
   );
+  await first.waitForSelector('[data-agent-workspace][data-mode="guided"]', { visible: true });
+  await button(first, "Advanced");
   await first.waitForSelector("#agent-personality", { visible: true });
   await fill(
     first,
@@ -2226,6 +2228,8 @@ test("late account draft recovery keeps the editor shell stationary", async () =
     });
     await page.reload({ waitUntil: "domcontentloaded" });
     await requested.promise;
+    await page.waitForSelector('[data-agent-workspace]', { visible: true });
+    await button(page, "Advanced");
     await page.waitForSelector("#agent-name", { visible: true });
     await page.evaluate("document.fonts.ready");
     const before = await editorPositions(page);

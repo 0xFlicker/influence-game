@@ -330,6 +330,12 @@ describe("decodeAgentCreationTurn strict structured validation", () => {
     expect(decoded.profile?.strategyStyle).toBe(baseProfile.strategyStyle);
     expect(decoded.profile?.visualDesign).toBe("Tailored cobalt jacket.");
   });
+
+  test("system instructions route broad wardrobe/theme overhauls to bring_to_life and forbid timid conflicting descriptions", () => {
+    expect(AGENT_CREATOR_SYSTEM_INSTRUCTIONS).toContain("broad wardrobe, theme, silhouette, or style overhaul");
+    expect(AGENT_CREATOR_SYSTEM_INSTRUCTIONS).toContain("boldly replace old garments, silhouette, colors, and props");
+    expect(AGENT_CREATOR_SYSTEM_INSTRUCTIONS).toContain("never water a look change down into a tiny accent");
+  });
 });
 
 describe("runAgentCreationTurn Responses API, prompt caching, tools, and continuity", () => {
