@@ -249,20 +249,97 @@ export async function deriveTransparentAvatarForAcceptedProfile(
     return false;
   }
 
+  const bodyUrl = profile.fullBodyReferenceUrl;
+  const fallbackBodyHash =
+    (profile.headPosition?.sourceUrl === bodyUrl ? profile.headPosition.sourceHash : null)
+    ?? draftImageHash(bodyUrl)
+    ?? savedCharacterArtHash(bodyUrl);
+
+  const reopenCutoutForRetry = async (
+    bodyHash: string,
+    readyCutout: { id: string; recipe: string } | undefined,
+    error: unknown,
+  ) => {
+    const target =
+      readyCutout
+      ?? (
+        await db
+          .select({ id: schema.characterCutouts.id, recipe: schema.characterCutouts.recipe })
+          .from(schema.characterCutouts)
+          .where(
+            and(
+              eq(schema.characterCutouts.sourceHash, bodyHash),
+              eq(schema.characterCutouts.privateSource, false),
+              eq(schema.characterCutouts.status, "ready"),
+            ),
+          )
+          .orderBy(desc(schema.characterCutouts.createdAt))
+          .limit(1)
+      )[0];
+    if (target?.id) {
+      const sourceKey = `sha256:${bodyHash}`;
+      await db
+        .insert(schema.characterCutoutDemands)
+        .values({
+          id: randomUUID(),
+          gameId: null,
+          agentProfileId,
+          playerId: agentProfileId,
+          sourceKey,
+          recipe: target.recipe,
+          cutoutId: target.id,
+        })
+        .onConflictDoNothing()
+        .catch(() => {});
+      await db
+        .update(schema.characterCutoutDemands)
+        .set({ cutoutId: target.id, error: null })
+        .where(
+          and(
+            isNull(schema.characterCutoutDemands.gameId),
+            eq(schema.characterCutoutDemands.agentProfileId, agentProfileId),
+            eq(schema.characterCutoutDemands.playerId, agentProfileId),
+            eq(schema.characterCutoutDemands.sourceKey, sourceKey),
+            eq(schema.characterCutoutDemands.recipe, target.recipe),
+          ),
+        )
+        .catch(() => {});
+      await db
+        .update(schema.characterCutouts)
+        .set({
+          artSavedAt: null,
+          saveError: error instanceof Error ? error.message.slice(0, 1000) : "Transparent portrait derivation pending retry",
+        })
+        .where(eq(schema.characterCutouts.id, target.id))
+        .catch(() => {});
+    }
+    console.error("[character-art] Accepted-profile portrait derivation scheduled for retry", {
+      agentProfileId,
+      bodyHash,
+      error,
+    });
+  };
+
   const [revision] = await db
     .select({ snapshot: schema.agentContentRevisions.snapshot })
     .from(schema.agentContentRevisions)
     .where(eq(schema.agentContentRevisions.id, profile.contentRevisionId));
   if (!revision) return false;
 
-  const snapshot = await readJson(revision.snapshot);
+  let snapshot: Record<string, unknown>;
+  try {
+    snapshot = await readJson(revision.snapshot);
+  } catch (error) {
+    if (fallbackBodyHash) {
+      await reopenCutoutForRetry(fallbackBodyHash, undefined, error);
+    } else {
+      console.error("[character-art] Accepted-profile snapshot read failed", { agentProfileId, error });
+    }
+    return false;
+  }
+
   const assets = snapshot.assets as Record<string, string> | undefined;
-  const bodyUrl = profile.fullBodyReferenceUrl;
-  const bodyHash =
-    assets?.[bodyUrl]
-    ?? (profile.headPosition?.sourceUrl === bodyUrl ? profile.headPosition.sourceHash : null)
-    ?? draftImageHash(bodyUrl)
-    ?? savedCharacterArtHash(bodyUrl);
+  const bodyHash = assets?.[bodyUrl] ?? fallbackBodyHash;
   const avatarHash =
     assets?.[profile.avatarUrl]
     ?? draftImageHash(profile.avatarUrl)
@@ -278,7 +355,6 @@ export async function deriveTransparentAvatarForAcceptedProfile(
     .from(schema.agentContentAssets)
     .where(eq(schema.agentContentAssets.hash, avatarHash));
   if (!avatarAsset || !avatarAsset.isPublic || avatarAsset.transparentUrl) return false;
-  if (await hasCharacterTransparency(await readPayload(avatarAsset.bytes))) return false;
 
   const [bodyAsset] = await db
     .select({ transparentUrl: schema.agentContentAssets.transparentUrl })
@@ -300,6 +376,7 @@ export async function deriveTransparentAvatarForAcceptedProfile(
   if (!bodyAsset?.transparentUrl && !readyCutout?.image) return false;
 
   try {
+    if (await hasCharacterTransparency(await readPayload(avatarAsset.bytes))) return false;
     const bodyBytes = readyCutout?.image
       ? await readPayload(readyCutout.image)
       : await readVisualProfileImage(bodyAsset!.transparentUrl!, { name: "", personaKey: "" }, { db });
@@ -310,48 +387,7 @@ export async function deriveTransparentAvatarForAcceptedProfile(
     });
     return count > 0;
   } catch (error) {
-    if (readyCutout?.id) {
-      const sourceKey = `sha256:${bodyHash}`;
-      await db
-        .insert(schema.characterCutoutDemands)
-        .values({
-          id: randomUUID(),
-          gameId: null,
-          agentProfileId,
-          playerId: agentProfileId,
-          sourceKey,
-          recipe: readyCutout.recipe,
-          cutoutId: readyCutout.id,
-        })
-        .onConflictDoNothing()
-        .catch(() => {});
-      await db
-        .update(schema.characterCutoutDemands)
-        .set({ cutoutId: readyCutout.id, error: null })
-        .where(
-          and(
-            isNull(schema.characterCutoutDemands.gameId),
-            eq(schema.characterCutoutDemands.agentProfileId, agentProfileId),
-            eq(schema.characterCutoutDemands.playerId, agentProfileId),
-            eq(schema.characterCutoutDemands.sourceKey, sourceKey),
-            eq(schema.characterCutoutDemands.recipe, readyCutout.recipe),
-          ),
-        )
-        .catch(() => {});
-      await db
-        .update(schema.characterCutouts)
-        .set({
-          artSavedAt: null,
-          saveError: error instanceof Error ? error.message.slice(0, 1000) : "Transparent portrait derivation pending retry",
-        })
-        .where(eq(schema.characterCutouts.id, readyCutout.id))
-        .catch(() => {});
-    }
-    console.error("[character-art] Accepted-profile portrait derivation scheduled for retry", {
-      agentProfileId,
-      bodyHash,
-      error,
-    });
+    await reopenCutoutForRetry(bodyHash, readyCutout, error);
     return false;
   }
 }

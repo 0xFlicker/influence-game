@@ -6,6 +6,7 @@ import { eq } from "drizzle-orm";
 import sharp from "sharp";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { setupTestDB } from "./test-utils.js";
+import * as payloadStorage from "../services/payload-storage.js";
 import { payloadHash, storeBinary, storeJson } from "../services/payload-storage.js";
 import { contentSnapshot } from "../services/agent-content-submissions.js";
 import { hasCharacterTransparency } from "../services/character-transparency.js";
@@ -520,4 +521,109 @@ test("screening acceptance derives transparent portrait when body cutout complet
 
   const [avatarAfterApproval] = await db.select().from(schema.agentContentAssets).where(eq(schema.agentContentAssets.hash, avatarHash));
   expect(isSavedCharacterArt(avatarAfterApproval?.transparentUrl)).toBe(true);
+});
+
+test("transient avatar payload read failure during screening acceptance reopens ready cutout for retry without skipping projection refresh", async () => {
+  const userId = "user-screening-retry";
+  const agentId = "55555555-5555-4555-8555-555555555555";
+  const revisionId = "rev-screening-retry";
+  await db.insert(schema.users).values({ id: userId });
+
+  const opaqueBody = await makeOpaqueImage(100, 150, { r: 145, g: 145, b: 145 });
+  const opaqueAvatar = await makeOpaqueImage(64, 64, { r: 146, g: 145, b: 145 });
+  const bodyHash = payloadHash(opaqueBody);
+  const avatarHash = payloadHash(opaqueAvatar);
+  const bodyUrl = `/api/agent-profiles/images/${bodyHash}`;
+  const avatarUrl = `/api/agent-profiles/images/${avatarHash}`;
+  const portraitCrop = { sourceUrl: bodyUrl, x: 0.1, y: 0.05, width: 0.6, height: 0.4 };
+
+  await db.insert(schema.agentContentAssets).values([
+    { hash: bodyHash, isPublic: false, transparentUrl: null, bytes: await storeBinary(opaqueBody) },
+    { hash: avatarHash, isPublic: false, transparentUrl: null, bytes: await storeBinary(opaqueAvatar) },
+  ]);
+  await db.insert(schema.agentProfiles).values({
+    id: agentId,
+    userId,
+    name: "Resilient Newcomer",
+    personality: "Steady",
+    fullBodyReferenceUrl: null,
+    avatarUrl: null,
+    contentRevisionId: null,
+    latestContentRevisionId: null,
+  });
+  const [baseProfile] = await db.select().from(schema.agentProfiles).where(eq(schema.agentProfiles.id, agentId));
+  const pendingSnapshot = {
+    ...contentSnapshot({
+      ...baseProfile!,
+      fullBodyReferenceUrl: bodyUrl,
+      avatarUrl,
+      portraitCrop,
+    }),
+    assets: { [bodyUrl]: bodyHash, [avatarUrl]: avatarHash },
+  };
+  await db.insert(schema.agentContentRevisions).values({
+    id: revisionId,
+    agentProfileId: agentId,
+    userId,
+    fingerprint: "fp-resilient-newcomer",
+    snapshot: await storeJson(pendingSnapshot),
+  });
+  await db.insert(schema.agentModerationReviews).values({
+    id: "review-resilient-newcomer",
+    contentRevisionId: revisionId,
+    status: "pending",
+    held: true,
+    route: "ordinary",
+    version: 0,
+    flagged: false,
+  });
+  await db.insert(schema.agentScreenings).values({
+    id: "screening-resilient-newcomer",
+    contentRevisionId: revisionId,
+    policyVersion: SCREENING_POLICY_VERSION,
+    status: "completed",
+    recommendation: "no_concern",
+  });
+  await db.update(schema.agentProfiles).set({ latestContentRevisionId: revisionId }).where(eq(schema.agentProfiles.id, agentId));
+
+  // Cutout completes BEFORE acceptance (without even having a pre-linked demand for this agent)
+  const job = await enqueueCutout(db, opaqueBody);
+  const reserved = (await reserveCutout(db, job.id))!;
+  await claimCutout(db, job.id, reserved.token, CUTOUT_RECIPE);
+  const transparentBody = await makeTransparentCharacterImage(100, 150);
+  expect(await acceptCutout(db, job.id, reserved.token, transparentBody)).toBe(true);
+
+  const originalReadPayload = payloadStorage.readPayload;
+  const readSpy = spyOn(payloadStorage, "readPayload").mockImplementation(async (ref) => {
+    if (ref.sha256 === avatarHash) {
+      throw new Error("Simulated transient avatar read failure");
+    }
+    return originalReadPayload(ref);
+  });
+  const refreshCalls: Array<Record<string, unknown>> = [];
+  const refreshSpy = spyOn(publicProjections, "refreshPublicProjectionsBestEffort").mockImplementation(async (_db, transition) => {
+    refreshCalls.push(transition as unknown as Record<string, unknown>);
+  });
+
+  try {
+    const published = await publishScreenedAgent(db, revisionId);
+    expect(published?.profile.contentRevisionId).toBe(revisionId);
+    // Projection refresh still ran despite transient avatar read error
+    expect(refreshCalls).toContainEqual({ kind: "agent_profile_updated", agentId, ownerUserId: userId });
+
+    // Ready cutout was reopened for automatic retry
+    const [reopenedJob] = await db.select().from(schema.characterCutouts).where(eq(schema.characterCutouts.id, job.id));
+    expect(reopenedJob?.artSavedAt).toBeNull();
+    expect(reopenedJob?.saveError).toContain("Simulated transient avatar read failure");
+
+    // Once transient error clears, savePendingCharacterArt finishes portrait derivation
+    readSpy.mockRestore();
+    await savePendingCharacterArt(db);
+
+    const [recoveredAvatar] = await db.select().from(schema.agentContentAssets).where(eq(schema.agentContentAssets.hash, avatarHash));
+    expect(isSavedCharacterArt(recoveredAvatar?.transparentUrl)).toBe(true);
+  } finally {
+    readSpy.mockRestore();
+    refreshSpy.mockRestore();
+  }
 });
