@@ -45,7 +45,7 @@ domain. JWT verification uses the hostname only.
 | --- | --- |
 | Manifest | `GET /.well-known/farcaster.json` |
 | Embed meta | Site layout default; game, results, replay and public profile pages override `fc:miniapp` |
-| Embed image | `/social/house-farcaster.png` by default; game and profile cards use destination-specific 1200 × 800 PNGs |
+| Embed image | `/static/social/house-farcaster.png` by default; game and profile cards use destination-specific 1200 × 800 PNGs |
 | Icon / splash | `/logo.png` |
 
 Manifest and embed builders live in
