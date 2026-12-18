@@ -97,6 +97,7 @@ function createTestApp(options: {
   app.get("/api/agent-profiles/drafts", (c) => c.json({ drafts: [] }));
   app.get("/api/agent-profiles/anonymous", (c) => c.json({ used: false }));
   app.post("/api/agent-profiles/anonymous", (c) => c.json({ ok: true }));
+  app.post("/api/agent-profiles/anonymous/warm", (c) => c.json({ verified: true }));
   app.get("/api/agent-profiles/images/:hash", (c) => c.body("webp"));
   app.get("/api/agent-profiles/voice-samples/:ver/:voice", (c) => c.body("mp3"));
   app.get("/api/discord/connection", (c) => c.json({ connected: false }));
@@ -556,9 +557,11 @@ describe("serverless Aurora database wake middleware", () => {
       const res = await app.request(`http://localhost${deferredPath}`);
       expect(res.status).toBe(200);
     }
-    // POST /api/agent-profiles/anonymous also defers wake until after input & DynamoDB cooldown checks.
+    // POST /api/agent-profiles/anonymous and /warm also defer wake until after input, Turnstile & DynamoDB cooldown checks.
     const anonPostRes = await app.request("http://localhost/api/agent-profiles/anonymous", { method: "POST" });
     expect(anonPostRes.status).toBe(200);
+    const anonWarmRes = await app.request("http://localhost/api/agent-profiles/anonymous/warm", { method: "POST" });
+    expect(anonWarmRes.status).toBe(200);
     expect(probes).toBe(0);
 
     // Explicit on-demand wake (used on S3 cache miss) probes once and transitions to warm.
@@ -567,35 +570,35 @@ describe("serverless Aurora database wake middleware", () => {
     expect(await wake.ensureReady()).toBe("warm");
     expect(probes).toBe(1);
 
-    // Campaign-cookie /api/auth/signup-availability, authenticated /api/free-queue,
-    // and authenticated /api/games/:id/assets* wake proactively when cold.
+    // Campaign-cookie /api/auth/signup-availability stays deferred (zero-DB via DynamoDB + S3),
+    // while authenticated /api/free-queue and /api/games/:id/assets* wake proactively when cold.
     wake.invalidate();
     const campaignAvailabilityRes = await app.request("http://localhost/api/auth/signup-availability", {
       headers: { Cookie: "house_signup_campaign=promo-123" },
     });
     expect(campaignAvailabilityRes.status).toBe(200);
-    expect(probes).toBe(2);
+    expect(probes).toBe(1);
 
     wake.invalidate();
     const authedQueueRes = await app.request("http://localhost/api/free-queue", {
       headers: { Authorization: "Bearer test-token" },
     });
     expect(authedQueueRes.status).toBe(200);
-    expect(probes).toBe(3);
+    expect(probes).toBe(2);
 
     wake.invalidate();
     const authedAssetsRes = await app.request("http://localhost/api/games/alpha/assets", {
       headers: { Authorization: "Bearer test-token" },
     });
     expect(authedAssetsRes.status).toBe(200);
-    expect(probes).toBe(4);
+    expect(probes).toBe(3);
 
     wake.invalidate();
     const authedAssetDetailRes = await app.request("http://localhost/api/games/alpha/assets/asset-1", {
       headers: { Authorization: "Bearer test-token" },
     });
     expect(authedAssetDetailRes.status).toBe(200);
-    expect(probes).toBe(5);
+    expect(probes).toBe(4);
   });
 
   test("emits parameterized, PII-free [db-wake] telemetry for middleware wakes and deferred S3 misses", async () => {
@@ -611,10 +614,10 @@ describe("serverless Aurora database wake middleware", () => {
 
     // 1. Middleware wake logs parameterized route & query key names only (never param/query values).
     const res1 = await app.request(
-      "http://localhost/api/auth/signup-availability?limit=10&code=super-secret-code",
+      "http://localhost/api/free-queue?limit=10&code=super-secret-code",
       {
         headers: {
-          Cookie: "house_signup_campaign=secret-campaign-123",
+          Authorization: "Bearer secret-bearer-token",
           "User-Agent": "Googlebot/2.1 (+http://www.google.com/bot.html)",
         },
       },
@@ -625,13 +628,13 @@ describe("serverless Aurora database wake middleware", () => {
       trigger: "middleware",
       dbState: "woken",
       method: "GET",
-      route: "/api/auth/signup-availability",
+      route: "/api/free-queue",
       queryKeys: ["code", "limit"],
-      hasAuth: false,
+      hasAuth: true,
       hasRefreshCookie: false,
       uaClass: "bot",
     });
-    expect(JSON.stringify(events[0])).not.toContain("secret-campaign-123");
+    expect(JSON.stringify(events[0])).not.toContain("secret-bearer-token");
     expect(JSON.stringify(events[0])).not.toContain("super-secret-code");
 
     // 2. Deferred S3 cache miss logs `deferred_miss` with exact parameterized route via AsyncLocalStorage.

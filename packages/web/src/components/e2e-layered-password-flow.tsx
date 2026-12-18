@@ -57,6 +57,7 @@ export function E2ELayeredPasswordFlow({
   mode,
   attempt,
   initialEmail = "",
+  hidePrimaryHeading = false,
   onIntentChange,
   onComplete,
   onCancel,
@@ -68,6 +69,7 @@ export function E2ELayeredPasswordFlow({
   attempt: ProviderAuthenticationAttempt;
   initialEmail?: string;
   presentation?: "modal" | "inline";
+  hidePrimaryHeading?: boolean;
   onIntentChange: (intent: PasswordFlowIntent, email?: string) => void;
   onComplete: () => void;
   onCancel: () => void;
@@ -503,27 +505,27 @@ export function E2ELayeredPasswordFlow({
       : "Sign in";
 
   return (
-    <Panel heading={heading}>
+    <Panel heading={heading} hideHeading={hidePrimaryHeading && (intent === "sign_in" || intent === "create_account")}>
       <form
-        className="space-y-4"
+        className="space-y-3"
         onSubmit={(event) => {
           event.preventDefault();
           void run(submitCredentials);
         }}
       >
-        <label className="block text-sm text-white/75">
+        <label className="block text-xs font-medium text-amber-50/85">
           Email
           <input
-            className="influence-field mt-2 min-h-11 w-full rounded-lg px-4 py-2.5 text-sm"
+            className="influence-field mt-1 min-h-11 w-full rounded-lg px-3.5 py-2.5 text-sm"
             type="email"
             value={email}
             onChange={(event) => setEmail(event.target.value)}
           />
         </label>
-        <label className="block text-sm text-white/75">
+        <label className="block text-xs font-medium text-amber-50/85">
           Password
           <input
-            className="influence-field mt-2 min-h-11 w-full rounded-lg px-4 py-2.5 text-sm"
+            className="influence-field mt-1 min-h-11 w-full rounded-lg px-3.5 py-2.5 text-sm"
             type="password"
             value={password}
             onChange={(event) => setPassword(event.target.value)}
@@ -536,7 +538,7 @@ export function E2ELayeredPasswordFlow({
             onChange={setAcceptedLegalTerms}
           />
         )}
-        <button type="submit" className="influence-button-primary min-h-11 w-full rounded-lg px-4 py-2 text-sm" disabled={busy || !email.trim() || !password || (intent === "create_account" && !acceptedLegalTerms)}>
+        <button type="submit" className="influence-button-primary min-h-11 w-full rounded-lg px-4 py-2 text-sm font-medium" disabled={busy || !email.trim() || !password || (intent === "create_account" && !acceptedLegalTerms)}>
           {intent === "create_account"
             ? "Create account"
             : intent === "link_password"
@@ -548,13 +550,13 @@ export function E2ELayeredPasswordFlow({
         <button
           type="button"
           disabled={busy || (intent === "create_account" && !acceptedLegalTerms)}
-          className="influence-button-secondary min-h-11 w-full rounded-lg px-4 py-2 text-sm"
+          className="influence-button-secondary min-h-11 w-full rounded-lg px-4 py-2 text-sm font-medium"
           onClick={() => onContinueWithPrivy(acceptedLegalTerms)}
         >
           Continue with Privy
         </button>
       )}
-      <button type="button" className="influence-link min-h-11 text-sm" onClick={onCancel}>Cancel</button>
+      <button type="button" className="influence-link min-h-10 text-sm" onClick={onCancel}>Cancel</button>
       <Message error={error} />
     </Panel>
   );
@@ -562,14 +564,16 @@ export function E2ELayeredPasswordFlow({
 
 function Panel({
   heading,
+  hideHeading = false,
   children,
 }: {
   heading: string;
+  hideHeading?: boolean;
   children: React.ReactNode;
 }) {
   return (
-    <div className="space-y-4">
-      <h2 tabIndex={-1} className="influence-section-title text-xl outline-none">
+    <div className="space-y-3.5">
+      <h2 tabIndex={-1} className={hideHeading ? "sr-only" : "influence-section-title text-lg font-semibold text-amber-50 outline-none"}>
         {heading}
       </h2>
       {children}

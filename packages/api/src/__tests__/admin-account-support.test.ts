@@ -65,4 +65,51 @@ test("operators find a unique hashed email and close only the confirmed eligible
   expect((await lookup(email)).status).toBe(404);
   const [closed] = await db.select().from(schema.users).where(eq(schema.users.id, "target"));
   expect(closed).toMatchObject({ deletedByUserId: "admin", legacyEmailHash: null });
+
+  const playerPublicId = rows.find(row => row.id === "player")!.publicId;
+  const incompleteDetail = await app.request(`/api/admin/accounts/${playerPublicId}`, { headers });
+  expect(incompleteDetail.status).toBe(200);
+  expect(await incompleteDetail.json()).toMatchObject({
+    publicId: playerPublicId,
+    name: null,
+    handle: null,
+    confirmationName: playerPublicId,
+    publicIdentityOnboarding: { state: "required", diagnosticCode: null },
+  });
+
+  const guestPublicId = "9f245320-e56a-4d4e-8b29-b762f9a09a26";
+  await db.insert(schema.users).values([
+    {
+      id: "guest-account",
+      publicId: guestPublicId,
+      displayName: "House Guest",
+      handle: "guest-9f245320",
+    },
+    {
+      id: "service-account",
+      displayName: "Daily Scheduler",
+    },
+  ]);
+  await db.insert(schema.servicePrincipals).values({
+    userId: "service-account",
+    enabled: true,
+    purpose: "free_queue",
+  });
+  const guestDetail = await app.request(`/api/admin/accounts/${guestPublicId}`, { headers });
+  expect(guestDetail.status).toBe(200);
+  expect(await guestDetail.json()).toMatchObject({
+    publicId: guestPublicId,
+    name: "House Guest",
+    handle: "guest-9f245320",
+    publicIdentityOnboarding: { state: "deferrable", diagnosticCode: null },
+  });
+
+  const [serviceRow] = await db.select().from(schema.users).where(eq(schema.users.id, "service-account"));
+  const serviceDetail = await app.request(`/api/admin/accounts/${serviceRow!.publicId}`, { headers });
+  expect(serviceDetail.status).toBe(200);
+  expect(await serviceDetail.json()).toMatchObject({
+    name: "Daily Scheduler",
+    handle: null,
+    publicIdentityOnboarding: null,
+  });
 });

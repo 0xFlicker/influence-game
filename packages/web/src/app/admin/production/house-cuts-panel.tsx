@@ -38,8 +38,13 @@ export function HouseCutsPanel({ gameId, slug, onUpdated }: { gameId: string; sl
     retry: false,
     staleTime: 10_000,
     refetchIntervalInBackground: false,
+    refetchOnWindowFocus: "always",
     refetchInterval: (query) =>
-      query.state.data?.some((job) => job.status === "queued" || job.status === "running") ? 3000 : false,
+      query.state.error
+        ? false
+        : query.state.data?.some((job) => job.status === "queued" || job.status === "running")
+          ? 3000
+          : false,
     queryFn: ({ signal }) => session.read<CutStatus[]>(url, signal),
   });
   if (!producer) return <p role="alert">Producer access is required to manage House Cuts.</p>;

@@ -117,6 +117,7 @@ import {
   readCompletedGameEntryMetadataFromStore,
   readCompletedGameViewFromStore,
   readPublicAgentImagePointerFromStore,
+  readOccupiedAgentNamesSnapshotZeroDb,
   readPublicAwardDefinitionsSnapshot as readAwardDefinitionsFromStore,
   readPublicChampionshipSnapshot as readChampionshipFromStore,
   readPublicGamesCatalogSnapshot as readGamesCatalogFromStore,
@@ -129,6 +130,7 @@ import {
   readPublicShareLinkSnapshot as readShareLinkFromStore,
   readPublicSignupBucketSnapshot as readSignupBucketFromStore,
   readVoiceSamplePointerFromStore,
+  refreshOccupiedAgentNamesSnapshot,
   refreshPublicChampionshipSnapshots,
   refreshPublicGamesCatalogSnapshot,
   refreshPublicGamesCollectionSnapshots,
@@ -1800,6 +1802,13 @@ export async function readPublicInviteRequiredProjection(
   return readInviteRequiredFromStore(db, { ...options, store });
 }
 
+export async function readOccupiedAgentNamesProjectionZeroDb(
+  options: Pick<ReadProjectionOptions, "store"> = {},
+): Promise<string[] | null> {
+  const store = options.store ?? activePublicProjectionStore();
+  return readOccupiedAgentNamesSnapshotZeroDb(store);
+}
+
 export async function readPublicShareLinkProjection(
   db: DrizzleDB,
   code: string,
@@ -2753,6 +2762,11 @@ export async function refreshPublicProjectionsForTransition(
       recordCounts(
         await refreshAgentProfileProjection(db, store, transition.agentId, now, { purgeFirst }),
       );
+      if (transition.kind === "agent_profile_updated") {
+        if (await refreshOccupiedAgentNamesSnapshot(db, store, now)) {
+          updatedKeys.push(GAME_PROJECTION_KEYS.occupiedAgentNames);
+        }
+      }
       deletedKeys.push(
         ...(await purgeCompletedGameIdentityViewsForAgents(db, store, [transition.agentId])),
       );

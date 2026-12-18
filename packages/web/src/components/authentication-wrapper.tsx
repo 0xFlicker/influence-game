@@ -39,12 +39,14 @@ export function AuthenticationWrapper({
   presentation = "modal",
   initialIntent = "sign_in",
   initialEmail = "",
+  optimisticSignupForm = false,
   onInlineComplete,
 }: {
   managedAuthMode: ManagedAuthMode | "disabled";
   presentation?: "modal" | "inline";
   initialIntent?: PasswordFlowIntent;
   initialEmail?: string;
+  optimisticSignupForm?: boolean;
   onInlineComplete?: () => void;
 }) {
   const isCreator = usePathname() === "/agents/create";
@@ -331,17 +333,24 @@ export function AuthenticationWrapper({
   const passwordMode: ManagedAuthMode = managedAuthMode === "disabled"
     ? "existing-only"
     : managedAuthMode;
+  const showPrimaryTabs = managedAuthMode === "full"
+    && (!privyStarting || showingSignupStep)
+    && !privyAccountHandoff
+    && (intent === "sign_in" || intent === "create_account");
   const flow = privyStarting ? (
-    <HouseActionWakeStatus
-      active
-      steps={["Connecting Privy", "Waking The House", "Opening account"]}
-      initialTitle="Opening Privy…"
-      initialDetail="Waiting for Privy authentication and preparing your House session."
-      wakingTitle="Waking The House…"
-      wakingDetail="The House rests between visits. Waking the ledger for your account (~15s)."
-      extendedTitle="Almost ready…"
-      extendedDetail="Still opening the doors after quiet hours. Your session will finish automatically."
-    />
+    <div className="flex min-h-[20rem] flex-col justify-center">
+      <HouseActionWakeStatus
+        active
+        compact
+        steps={["Connecting Privy", "Waking The House", "Opening account"]}
+        initialTitle="Opening Privy…"
+        initialDetail="Waiting for Privy authentication and preparing your House session."
+        wakingTitle="Waking The House…"
+        wakingDetail="Waking the archive for your account (~15s)."
+        extendedTitle="Almost ready…"
+        extendedDetail="Still opening the doors after quiet hours. Finishing automatically."
+      />
+    </div>
   ) : privyAccountHandoff && attempt ? (
     <PrivyAccountHandoff
       state={privyAccountHandoff}
@@ -387,6 +396,7 @@ export function AuthenticationWrapper({
       attempt={attempt}
       initialEmail={email}
       presentation={presentation}
+      hidePrimaryHeading={showPrimaryTabs}
       reversePrivyToken={reversePrivyToken ?? undefined}
       onIntentChange={(nextIntent, nextEmail) => {
         setEmail(nextEmail ?? "");
@@ -419,6 +429,7 @@ export function AuthenticationWrapper({
       <SignupAvailabilityGate
         heading={<h2 tabIndex={-1} className="sr-only">Create account</h2>}
         pending={presentation === "modal" ? <SignupFormSkeleton /> : undefined}
+        optimistic={optimisticSignupForm}
       >
         {flow}
       </SignupAvailabilityGate>
@@ -432,10 +443,7 @@ export function AuthenticationWrapper({
       <div ref={signupOutletRef} />
     </>
   );
-  const primaryTabs = managedAuthMode === "full"
-    && (!privyStarting || showingSignupStep)
-    && !privyAccountHandoff
-    && (intent === "sign_in" || intent === "create_account")
+  const primaryTabs = showPrimaryTabs
     ? (
       <PrimaryIntentTabs
         intent={showingSignupStep ? "create_account" : intent}
@@ -446,19 +454,16 @@ export function AuthenticationWrapper({
 
   if (presentation === "inline") {
     return (
-      <section aria-label="Authentication" className="influence-panel rounded-xl p-6">
-        {primaryTabs}
-        {panelBody}
+      <section aria-label="Authentication" className="house-auth-panel ph-no-capture rounded-2xl p-4 shadow-2xl sm:p-5">
+        {primaryTabs && <div className="mb-3.5">{primaryTabs}</div>}
+        <div className="min-h-[24.5rem]">{panelBody}</div>
       </section>
     );
   }
 
-  // Keep the panel in place as the forms, skeleton and availability notices swap.
-  const primaryPanelHeight = isCreator ? "h-[54rem]" : "h-[48rem]";
-
   return createPortal(
     <div
-      className="house-auth-backdrop fixed inset-0 z-[100] flex items-center justify-center px-4 py-6"
+      className="house-auth-backdrop fixed inset-0 z-[100] flex items-center justify-center p-3 sm:p-5"
       role="presentation"
       onMouseDown={(event) => {
         if (event.currentTarget === event.target) close(true);
@@ -471,31 +476,41 @@ export function AuthenticationWrapper({
         aria-label="Influence authentication"
         data-analytics-private
         tabIndex={-1}
-        className={`house-auth-panel ph-no-capture relative max-h-full w-full max-w-lg overflow-y-auto rounded-3xl p-6 shadow-2xl outline-none sm:p-8 ${primaryTabs ? `${primaryPanelHeight} [scrollbar-gutter:stable]` : ""}`}
+        className="house-auth-panel ph-no-capture relative flex h-[39.5rem] max-h-[calc(100dvh-1.5rem)] w-full max-w-[28.5rem] flex-col overflow-hidden rounded-3xl shadow-2xl outline-none sm:max-h-[calc(100dvh-2.5rem)]"
       >
-        <div className="mb-6 flex items-center gap-4 border-b border-amber-100/15 pb-6">
-          <div className="flex size-20 shrink-0 items-center justify-center rounded-full border border-amber-200/30 bg-[#100d18]/80">
+        <header className="flex shrink-0 items-center gap-3.5 border-b border-amber-200/15 px-4 py-3.5 sm:px-7">
+          <div className="flex size-11 shrink-0 items-center justify-center rounded-full border border-amber-200/30 bg-[#100d18]/85 shadow-[0_0_24px_rgba(226,189,126,0.12)]">
             {/* eslint-disable-next-line @next/next/no-img-element -- House brand asset */}
-            <img src="/logo.png" alt="The House" className="size-14 object-contain mix-blend-screen" />
+            <img src="/logo.png" alt="The House" className="size-7 object-contain mix-blend-screen" />
           </div>
-          <div>
-            <p className="text-xs uppercase tracking-[.18em] text-amber-100/70">Enter The House</p>
-            <p className="mt-2 text-xl font-semibold leading-tight text-amber-50">{isCreator ? "Bring your character to life." : "A place for your next move."}</p>
+          <div className="min-w-0 flex-1">
+            <p className="text-[10px] font-semibold uppercase tracking-[0.2em] text-amber-200/75">The House</p>
+            <p className="truncate text-base font-semibold leading-snug text-amber-50 sm:text-lg">
+              {isCreator ? "Bring your character to life" : "Enter The House"}
+            </p>
+            <p className="truncate text-xs leading-snug text-white/65">
+              {isCreator ? "Your draft stays right here." : "A place for your next move."}
+            </p>
           </div>
-        </div>
-        {isCreator && <p className="mb-6 text-sm leading-6 text-white/70">Create a free account for more House messages, character images, and a place to save your Agent. Your draft stays right here.</p>}
-        <div className="mb-6 flex flex-col-reverse items-stretch gap-4 sm:flex-row sm:items-center">
-          {primaryTabs}
           <button
             type="button"
             aria-label="Close authentication"
-            className="influence-button-secondary min-h-11 min-w-11 self-end rounded-lg px-3 py-2 text-sm sm:self-auto"
+            className="inline-flex size-10 shrink-0 items-center justify-center rounded-xl border border-amber-200/20 bg-black/30 text-white/75 transition-colors hover:border-amber-200/40 hover:bg-white/10 hover:text-amber-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-200/70"
             onClick={() => close(true)}
           >
-            Close
+            <svg viewBox="0 0 20 20" fill="none" className="size-4" aria-hidden="true">
+              <path d="M5.5 5.5L14.5 14.5M14.5 5.5L5.5 14.5" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" />
+            </svg>
           </button>
+        </header>
+        {primaryTabs && (
+          <div className="flex shrink-0 px-4 pt-3 sm:px-7">
+            {primaryTabs}
+          </div>
+        )}
+        <div className="house-scrollbar min-h-0 flex-1 overflow-y-auto px-4 py-3.5 sm:px-7 [scrollbar-gutter:stable]">
+          {panelBody}
         </div>
-        {panelBody}
       </div>
     </div>,
     document.body,
@@ -504,32 +519,31 @@ export function AuthenticationWrapper({
 
 function SignupFormSkeleton() {
   return (
-    <div aria-hidden="true" data-testid="signup-form-skeleton" className="space-y-5 motion-safe:animate-pulse">
-      <div className="flex h-7 items-center">
-        <div className="h-3 w-32 rounded bg-white/15" />
-      </div>
-      <div className="space-y-4">
+    <div aria-hidden="true" data-testid="signup-form-skeleton" className="space-y-3.5 motion-safe:animate-pulse">
+      <div className="space-y-1.5">
         {["w-10", "w-16"].map(labelWidth => (
-          <div key={labelWidth} className="pb-5">
-            <div className="mb-1 flex h-5 items-center">
-              <div className={`h-3 rounded bg-white/15 ${labelWidth}`} />
+          <div key={labelWidth}>
+            <div className="mb-1 flex h-4 items-center">
+              <div className={`h-3 rounded bg-amber-100/15 ${labelWidth}`} />
             </div>
-            <div className="h-11 rounded-lg border border-amber-200/15 bg-white/5" />
+            <div className="h-11 rounded-lg border border-amber-200/15 bg-black/35" />
+            <div className="mt-1 h-4" />
           </div>
         ))}
-        <div className="flex items-start gap-3">
-          <div className="mt-1 size-4 shrink-0 rounded-sm bg-white/15" />
-          <div className="flex-1 space-y-2 py-1">
+        <div className="flex items-start gap-2.5 pb-2 pt-0.5">
+          <div className="mt-0.5 size-4 shrink-0 rounded-sm bg-amber-100/15" />
+          <div className="flex-1 space-y-1.5 py-0.5">
             <div className="h-3 rounded bg-white/10" />
-            <div className="h-3 w-2/3 rounded bg-white/10 sm:hidden" />
+            <div className="h-3 w-2/3 rounded bg-white/10" />
           </div>
         </div>
         <div className="h-11 rounded-lg bg-indigo-400/20" />
       </div>
       <div className="flex h-4 items-center">
-        <div className="h-px w-full bg-border-active" />
+        <div className="h-px w-full bg-amber-100/15" />
       </div>
-      <div className="h-11 rounded-lg border border-border-active bg-white/5" />
+      <div className="h-11 rounded-lg border border-amber-200/15 bg-white/5" />
+      <div className="min-h-[4.5rem]" />
     </div>
   );
 }
@@ -674,7 +688,7 @@ function PrimaryIntentTabs({
     <div
       role="tablist"
       aria-label="Authentication view"
-      className="grid flex-1 grid-cols-2 rounded-lg border border-border-active bg-black/20 p-1"
+      className="grid flex-1 grid-cols-2 rounded-xl border border-amber-200/20 bg-black/35 p-1"
     >
       {tabs.map((tab, index) => {
         const selected = intent === tab.intent;
@@ -689,7 +703,7 @@ function PrimaryIntentTabs({
             aria-selected={selected}
             tabIndex={selected ? 0 : -1}
             data-active={selected}
-            className="min-h-10 rounded-md px-3 py-2 text-sm font-medium text-text-secondary transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-phase/70 data-[active=true]:bg-white/10 data-[active=true]:text-text-primary"
+            className="min-h-10 rounded-lg px-3 py-2 text-sm font-medium text-white/65 transition-colors hover:text-amber-50/90 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-200/70 data-[active=true]:bg-amber-200/15 data-[active=true]:text-amber-50 data-[active=true]:ring-1 data-[active=true]:ring-amber-200/30"
             onClick={() => onSelect(tab.intent)}
             onKeyDown={(event) => {
               if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") {

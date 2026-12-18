@@ -464,8 +464,26 @@ async function unmeasuredApiFetch<T>(
   if (token) {
     headers["Authorization"] = `Bearer ${token}`;
   }
-  const generationPath = ['/api/agent-profiles/anonymous','/api/agent-profiles/generate','/api/agent-profiles/creation-assistant','/api/agent-profiles/edit-assistant','/api/agent-profiles/avatar/generate-draft'].includes(path);
-  const requestIdentity = generationPath ? `inference:${Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${token}:${path}:${String(options?.body ?? '')}`)))).map(b=>b.toString(16).padStart(2,'0')).join('')}` : null;
+  const generationPath = ['/api/agent-profiles/anonymous','/api/agent-profiles/generate','/api/agent-profiles/creation-assistant','/api/agent-profiles/creation-turn','/api/agent-profiles/edit-assistant','/api/agent-profiles/avatar/generate-draft'].includes(path);
+  const requestIdentityBody = (() => {
+    const raw = String(options?.body ?? "");
+    if (path !== "/api/agent-profiles/anonymous" || !raw) return raw;
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        // Derive anonymous idempotency only from character input so response-loss
+        // retries with a refreshed Turnstile proof replay the original request.
+        return JSON.stringify({
+          message: parsed.message,
+          creationTraitIds: parsed.creationTraitIds,
+        });
+      }
+    } catch {
+      // Fall back to raw serialized body when non-JSON.
+    }
+    return raw;
+  })();
+  const requestIdentity = generationPath ? `inference:${Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${token}:${path}:${requestIdentityBody}`)))).map(b=>b.toString(16).padStart(2,'0')).join('')}` : null;
   if(requestIdentity) {
     const id = window.sessionStorage.getItem(requestIdentity) ?? crypto.randomUUID();
     window.sessionStorage.setItem(requestIdentity,id);
@@ -3400,21 +3418,163 @@ export async function deleteAgent(id: string): Promise<void> {
   await apiFetch(`/api/agent-profiles/${id}`, { method: "DELETE" });
 }
 
+export interface AnonymousUsageSummary {
+  used: boolean;
+  count?: number;
+  limit?: number;
+  remaining?: number;
+  humanSessionValid?: boolean;
+}
+
 export interface AnonymousCreationTurn {
+  action?: import("@influence/engine/agent-creation-assistant").AgentCreationAction;
   reply: string;
   profile: GeneratePersonalityResult | null;
+  updatedFields?: import("@influence/engine/agent-creation-assistant").CharacterField[];
+  continuationToken?: string;
+  usage?: {
+    used: boolean;
+    count: number;
+    limit: number;
+    remaining: number;
+  };
 }
-export async function getAnonymousCharacterUsage(): Promise<{ used: boolean }> {
+
+export interface AgentCreationTurnRequest {
+  message: string;
+  creationTraitIds: AgentCreationTraitId[];
+  history?: string[];
+  draft?: Partial<
+    Record<
+      import("@influence/engine/agent-creation-assistant").CharacterField,
+      string
+    >
+  >;
+  sections?: import("@influence/engine/agent-creation-assistant").CharacterField[];
+  hasImage?: boolean;
+  editing?: boolean;
+  continuationToken?: string;
+}
+
+export interface AgentCreationTurnResponse {
+  action: import("@influence/engine/agent-creation-assistant").AgentCreationAction;
+  reply: string;
+  profile: GeneratePersonalityResult | null;
+  updatedFields: import("@influence/engine/agent-creation-assistant").CharacterField[];
+  continuationToken?: string;
+}
+
+export async function runAgentCreationTurn(
+  input: AgentCreationTurnRequest,
+): Promise<AgentCreationTurnResponse> {
+  return apiFetch("/api/agent-profiles/creation-turn", {
+    method: "POST",
+    body: JSON.stringify(input),
+    signal: AbortSignal.timeout(60_000),
+  });
+}
+
+export async function getAnonymousCharacterUsage(): Promise<AnonymousUsageSummary> {
   return apiFetch("/api/agent-profiles/anonymous", {
     credentials: "include",
   });
 }
-export async function generateAnonymousCharacter(message: string, creationTraitIds: AgentCreationTraitId[]): Promise<AnonymousCreationTurn> {
+
+export async function warmAnonymousHumanVerification(
+  turnstileToken: string,
+  signal?: AbortSignal,
+): Promise<{
+  verified: true;
+  anonymousProof: string;
+  expiresAt?: string;
+  db: "warm" | "waking" | "cold";
+}> {
+  const url = resolveApiUrl("/api/agent-profiles/anonymous/warm");
+  const response = await fetch(url, {
+    method: "POST",
+    credentials: "include",
+    cache: "no-store",
+    signal,
+    headers: {
+      "Content-Type": "application/json",
+      ...stagingGateHeaders(url),
+    },
+    body: JSON.stringify({ turnstileToken }),
+  });
+  if (!response.ok) {
+    const text = await readApiErrorBody(response, true);
+    throw apiErrorFromResponse(response, text);
+  }
+  return response.json() as Promise<{
+    verified: true;
+    anonymousProof: string;
+    expiresAt?: string;
+    db: "warm" | "waking" | "cold";
+  }>;
+}
+
+export interface GenerateAnonymousCharacterOptions {
+  turnstileToken?: string;
+  history?: string[];
+  draft?: Partial<
+    Record<
+      import("@influence/engine/agent-creation-assistant").CharacterField,
+      string
+    >
+  >;
+  sections?: import("@influence/engine/agent-creation-assistant").CharacterField[];
+  stage?: "soul" | "full";
+  continuationToken?: string;
+}
+
+export async function generateAnonymousCharacter(
+  message: string,
+  creationTraitIds: AgentCreationTraitId[],
+  turnstileOrOptions?: string | GenerateAnonymousCharacterOptions,
+): Promise<AnonymousCreationTurn> {
+  const options: GenerateAnonymousCharacterOptions =
+    typeof turnstileOrOptions === "string"
+      ? { turnstileToken: turnstileOrOptions }
+      : (turnstileOrOptions ?? {});
   return apiFetch("/api/agent-profiles/anonymous", {
     method: "POST",
     credentials: "include",
-    body: JSON.stringify({ message, creationTraitIds }),
+    body: JSON.stringify({
+      message,
+      creationTraitIds,
+      ...(options.turnstileToken ? { turnstileToken: options.turnstileToken } : {}),
+      ...(options.history?.length ? { history: options.history } : {}),
+      ...(options.draft ? { draft: options.draft } : {}),
+      ...(options.sections?.length ? { sections: options.sections } : {}),
+      ...(options.stage ? { stage: options.stage } : {}),
+      ...(options.continuationToken ? { continuationToken: options.continuationToken } : {}),
+    }),
     signal: AbortSignal.timeout(60_000),
+  });
+}
+
+export interface AnonymousVisualDesignRequest {
+  name: string;
+  gender: string;
+  personaKey: string;
+  personality: string;
+  backstory: string;
+  performanceInstructions?: string;
+  existingVisualDesign?: string;
+  creationTraitIds: AgentCreationTraitId[];
+  visualNote?: string;
+  turnstileToken?: string;
+}
+
+export async function generateAnonymousVisualDesign(
+  input: AnonymousVisualDesignRequest,
+  signal?: AbortSignal,
+): Promise<{ visualDesign: string; db: "warm" | "waking" }> {
+  return apiFetch("/api/agent-profiles/anonymous/visual-design", {
+    method: "POST",
+    credentials: "include",
+    body: JSON.stringify(input),
+    signal: signal ?? AbortSignal.timeout(45_000),
   });
 }
 
@@ -4048,6 +4208,7 @@ export interface AdminUser {
   publicProfileId: string | null;
   walletAddress: string | null;
   displayName: string | null;
+  publicIdentityOnboarding?: AuthenticatedPublicIdentity["publicIdentityOnboarding"] | null;
   roles: string[];
   permissions: string[];
   createdAt: string;

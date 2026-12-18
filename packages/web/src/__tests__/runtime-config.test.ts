@@ -3,6 +3,10 @@ import { getPublicRuntimeConfig } from "@/lib/server-runtime-config";
 
 const managedAuthEnvKeys = [
   "NEXT_PUBLIC_POSTHOG_PROJECT_TOKEN",
+  "NEXT_PUBLIC_SEASON_ONE_SLUG",
+  "SEASON_ONE_SLUG",
+  "WEB_BASE_URL",
+  "NODE_ENV",
   "MANAGED_AUTH_MODE",
   "CLERK_PUBLISHABLE_KEY",
   "NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY",
@@ -19,13 +23,15 @@ const originalEnv = Object.fromEntries(
   managedAuthEnvKeys.map((key) => [key, process.env[key]]),
 );
 
+const envMap = process.env as Record<string, string | undefined>;
+
 afterEach(() => {
   for (const key of managedAuthEnvKeys) {
     const value = originalEnv[key];
     if (value === undefined) {
-      delete process.env[key];
+      delete envMap[key];
     } else {
-      process.env[key] = value;
+      envMap[key] = value;
     }
   }
 });
@@ -97,5 +103,28 @@ describe("managed authentication public runtime config", () => {
     expect(() => getPublicRuntimeConfig()).toThrow(
       "CLERK_PUBLISHABLE_KEY is required when MANAGED_AUTH_MODE is existing-only",
     );
+  });
+
+  it("resolves SEASON_ONE_SLUG per environment and honors explicit env overrides", () => {
+    process.env.MANAGED_AUTH_MODE = "disabled";
+    delete envMap.NEXT_PUBLIC_SEASON_ONE_SLUG;
+    delete envMap.SEASON_ONE_SLUG;
+
+    envMap.NODE_ENV = "production";
+    envMap.WEB_BASE_URL = "https://thehouse.game";
+    expect(getPublicRuntimeConfig().SEASON_ONE_SLUG).toBe("season-1-3588af22");
+
+    envMap.WEB_BASE_URL = "https://staging.thehouse.game";
+    expect(getPublicRuntimeConfig().SEASON_ONE_SLUG).toBe("season-1-d9cf369a");
+
+    envMap.WEB_BASE_URL = "http://localhost:3001";
+    expect(getPublicRuntimeConfig().SEASON_ONE_SLUG).toBe("season-1-6e8dbd36");
+
+    delete envMap.WEB_BASE_URL;
+    envMap.NODE_ENV = "development";
+    expect(getPublicRuntimeConfig().SEASON_ONE_SLUG).toBe("season-1-6e8dbd36");
+
+    envMap.NEXT_PUBLIC_SEASON_ONE_SLUG = "season-1-custom99";
+    expect(getPublicRuntimeConfig().SEASON_ONE_SLUG).toBe("season-1-custom99");
   });
 });

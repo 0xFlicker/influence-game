@@ -3,7 +3,13 @@ import { generationFailure } from "../middleware/request-diagnostics.js";
 import { recordAgentCreationStarted, requestPosthogSessionId } from "../services/campaign-conversions.js";
 import { listAgentGenerations, cancelAgentGeneration } from "../services/agent-generations.js";
 import { AgentDraftImageUnavailable, readAgentDraftImage } from "../services/agent-draft-images.js";
-import { requestCharacterReference, readCharacterReference, retryCharacterReference, decideCharacterReference } from "../services/character-reference-jobs.js";
+import {
+  requestCharacterReference,
+  readCharacterReference,
+  retryCharacterReference,
+  decideCharacterReference,
+  subscribeCharacterReferenceUpdates,
+} from "../services/character-reference-jobs.js";
 import { readAgentTransparentBodies, readSubmittedAgentArtwork } from "../services/agent-transparent-bodies.js";
 import { readAgentVisualUpdate, requestAgentVisualUpdate, resumeAgentVisualUpdate } from "../services/agent-visual-updates.js";
 import {readAgentVoice} from "../services/audio-voices.js";
@@ -26,6 +32,8 @@ import sharp from "sharp";
 import { APIConnectionTimeoutError } from "openai";
 import { CHARACTER_FIELDS, VISUAL_FIELDS, characterEditFields, type CharacterField, type CharacterDraftContext, isCreationStage } from "@influence/engine/agent-creation-assistant";
 import { selectCharacterEdit, selectCreationTurn } from "../services/agent-creation-assistant.js";
+import { runAgentCreationTurn } from "../services/agent-creation-turn.js";
+import { readOccupiedAgentNamesProjectionZeroDb } from "../services/public-read-projections.js";
 import { buildAgentProfileGenerationSystemPrompt } from "../services/character-profile-prompt.js";
 import { characterProfileSchemaFor, decodeCharacterProfile } from "../services/character-profile-contract.js";
 import { readVisualProfileImage } from "../services/visual-game-assets.js";
@@ -43,6 +51,7 @@ import { exportCharacterPortrait } from "../services/visual-profile-generation.j
  */
 
 import { Hono, type Context } from "hono";
+import { streamSSE } from "hono/streaming";
 import { eq, and, asc, desc, isNull, sql } from "drizzle-orm";
 import { AGENT_PROFILE_LIMITS } from "@influence/engine/agent-profile-contract";
 import { describeAgentCreationTraits, isAgentCreationTraitId, type AgentCreationTraitId } from "@influence/engine/agent-creation-traits";
@@ -256,6 +265,102 @@ export function createAgentProfileRoutes(db: DrizzleDB, options: AgentProfileRou
       return c.json({ error: "The assistant could not complete this turn. Try again or use Advanced create.", requestId }, 502);
     }
   });
+
+  app.post("/api/agent-profiles/creation-turn", requireAuth(db), async (c) => {
+    const body = await parseJsonBody(c, "POST /api/agent-profiles/creation-turn");
+    if (
+      !body
+      || Array.isArray(body)
+      || typeof body.message !== "string"
+      || !body.message.trim()
+      || body.message.length > 2000
+      || !Array.isArray(body.creationTraitIds)
+      || body.creationTraitIds.length > 12
+      || body.creationTraitIds.some((id: unknown) => !isAgentCreationTraitId(id))
+      || new Set(body.creationTraitIds).size !== body.creationTraitIds.length
+      || (body.history !== undefined && (
+        !Array.isArray(body.history)
+        || body.history.length > 24
+        || body.history.some((item: unknown) => typeof item !== "string" || item.length > 2000)
+      ))
+      || (body.sections !== undefined && (
+        !Array.isArray(body.sections)
+        || body.sections.length > CHARACTER_FIELDS.length
+        || body.sections.some((item: unknown) => typeof item !== "string" || !(CHARACTER_FIELDS as readonly string[]).includes(item))
+        || new Set(body.sections).size !== body.sections.length
+      ))
+      || (body.draft !== undefined && (
+        !body.draft
+        || typeof body.draft !== "object"
+        || Array.isArray(body.draft)
+        || Object.entries(body.draft as Record<string, unknown>).some(
+          ([field, value]) =>
+            !(CHARACTER_FIELDS as readonly string[]).includes(field)
+            || typeof value !== "string"
+            || value.length > 12_000,
+        )
+      ))
+      || (body.hasImage !== undefined && typeof body.hasImage !== "boolean")
+      || (body.editing !== undefined && typeof body.editing !== "boolean")
+      || (body.continuationToken !== undefined && (
+        typeof body.continuationToken !== "string"
+        || body.continuationToken.length === 0
+        || body.continuationToken.length > 128
+      ))
+    ) {
+      return c.json({ error: "Invalid character creation turn" }, 400);
+    }
+    const requestId = c.req.header("Idempotency-Key") ?? randomUUID();
+    const userId = c.get("user").id;
+    try {
+      const safetyId = await resolveUserProviderSafetyId(db, userId);
+      const turn = await runAccountText(
+        db,
+        {
+          userId,
+          requestKey: requestId,
+          kind: "creation_assistant",
+          model: resolveAgentCreationLlm()?.modelId ?? "unavailable",
+          payload: body,
+          attemptLimit: 2,
+        },
+        async (attempt) => {
+          const cachedNames = await readOccupiedAgentNamesProjectionZeroDb().catch(() => null);
+          const occupiedNames = cachedNames
+            ? new Set(cachedNames)
+            : new Set((await db.select({ name: schema.agentProfiles.name }).from(schema.agentProfiles)).map((row) => row.name));
+          return runAgentCreationTurn(
+            {
+              message: body.message as string,
+              creationTraitIds: body.creationTraitIds as AgentCreationTraitId[],
+              ...(Array.isArray(body.history) && body.history.length ? { history: body.history as string[] } : {}),
+              ...(body.draft ? { draft: body.draft as Partial<Record<CharacterField, string>> } : {}),
+              ...(Array.isArray(body.sections) && body.sections.length ? { sections: body.sections as CharacterField[] } : {}),
+              hasImage: Boolean(body.hasImage),
+              editing: Boolean(body.editing),
+              ...(typeof body.continuationToken === "string" ? { continuationToken: body.continuationToken } : {}),
+              ownerKey: `user:${userId}`,
+            },
+            c.req.raw.signal,
+            attempt,
+            occupiedNames,
+            safetyId,
+          );
+        },
+      );
+      await recordAgentCreationStarted(db, { userId, channel: "web" });
+      return c.json(turn);
+    } catch (error) {
+      if (error instanceof GenerationAdmissionError) {
+        return c.json({ error: error.message, code: error.code, contacts: generationContacts, requestId }, error.status);
+      }
+      generationFailure(c, error);
+      if (error instanceof APIConnectionTimeoutError) {
+        return c.json({ error: "The character assistant took too long to respond. Your text is still here—please try again.", requestId }, 504);
+      }
+      return c.json({ error: "The assistant could not complete this turn. Try again or use Advanced create.", requestId }, 502);
+    }
+  });
   app.post("/api/agent-profiles/portrait-crop", requireAuth(db), async (c) => {
     const body = await parseJsonBody(c, "POST /api/agent-profiles/portrait-crop");
     if (!body) return c.json({ error: "A portrait crop is required" }, 400);
@@ -265,6 +370,92 @@ export function createAgentProfileRoutes(db: DrizzleDB, options: AgentProfileRou
   });
   app.get("/api/agent-profiles/visual-references/:requestId",requireAuth(db),async c => {
     const result=await readCharacterReference(db,c.get("user").id,c.req.param("requestId"));return result?c.json(result):c.json({error:"Image request not found"},404);
+  });
+  app.get("/api/agent-profiles/visual-references/:requestId/events", requireAuth(db), async (c) => {
+    const userId = c.get("user").id;
+    const requestId = c.req.param("requestId");
+    const initial = await readCharacterReference(db, userId, requestId);
+    if (!initial) return c.json({ error: "Image request not found" }, 404);
+
+    c.header("Cache-Control", "no-cache, no-transform");
+    c.header("X-Accel-Buffering", "no");
+
+    const TERMINAL_STATUSES = new Set(["ready", "failed", "selected", "discarded"]);
+    const MAX_STREAM_MS = 25_000;
+    const CHECK_INTERVAL_MS = 300;
+    const KEEPALIVE_INTERVAL_MS = 10_000;
+    const fingerprint = (snapshot: NonNullable<Awaited<ReturnType<typeof readCharacterReference>>>) => {
+      const result = snapshot.result as { fullBodyReferenceUrl?: unknown; avatarUrl?: unknown } | null;
+      return [
+        snapshot.status,
+        snapshot.stage,
+        snapshot.updatedAt,
+        snapshot.errorCode ?? "",
+        typeof result?.fullBodyReferenceUrl === "string" ? result.fullBodyReferenceUrl : "",
+        typeof result?.avatarUrl === "string" ? result.avatarUrl : "",
+      ].join("|");
+    };
+
+    return streamSSE(c, async (stream) => {
+      const startedAt = Date.now();
+      let lastKey = fingerprint(initial);
+      let lastWriteAt = Date.now();
+      await stream.writeSSE({ event: "status", data: JSON.stringify(initial) });
+      if (TERMINAL_STATUSES.has(initial.status)) return;
+
+      let closed = false;
+      let wake: (() => void) | null = null;
+      const triggerWake = () => {
+        const resolve = wake;
+        wake = null;
+        resolve?.();
+      };
+      const unsubscribe = subscribeCharacterReferenceUpdates(requestId, triggerWake);
+      const onAbort = () => {
+        closed = true;
+        triggerWake();
+      };
+      c.req.raw.signal.addEventListener("abort", onAbort, { once: true });
+      stream.onAbort(onAbort);
+
+      try {
+        while (!closed && !stream.aborted && Date.now() - startedAt < MAX_STREAM_MS) {
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(() => {
+              if (wake === done) wake = null;
+              resolve();
+            }, CHECK_INTERVAL_MS);
+            const done = () => {
+              clearTimeout(timer);
+              resolve();
+            };
+            wake = done;
+          });
+          if (closed || stream.aborted) break;
+
+          const current = await readCharacterReference(db, userId, requestId);
+          if (!current) break;
+
+          const key = fingerprint(current);
+          if (key !== lastKey) {
+            lastKey = key;
+            lastWriteAt = Date.now();
+            await stream.writeSSE({ event: "status", data: JSON.stringify(current) });
+            if (TERMINAL_STATUSES.has(current.status)) return;
+          } else if (Date.now() - lastWriteAt >= KEEPALIVE_INTERVAL_MS) {
+            lastWriteAt = Date.now();
+            await stream.write(": keepalive\n\n");
+          }
+        }
+
+        if (!closed && !stream.aborted) {
+          await stream.writeSSE({ event: "reconnect", data: "{}" });
+        }
+      } finally {
+        unsubscribe();
+        c.req.raw.signal.removeEventListener("abort", onAbort);
+      }
+    });
   });
   app.post("/api/agent-profiles/visual-references/:requestId/retry",requireAuth(db),async c=>{
     try{return c.json(await retryCharacterReference(db,c.get("user").id,c.req.param("requestId")),202);}catch(error){if(error instanceof GenerationAdmissionError){if(error.code === "generation_pending") return c.json({error:error.message,code:error.code,blockedBy:(await listAgentGenerations(db,c.get("user").id)).find(row=>row.blocksGeneration)},409);throw error;}return c.json({error:"Image request changed.",code:"artwork_changed"},409);}

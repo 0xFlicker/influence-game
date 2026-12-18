@@ -28,13 +28,19 @@ export function lifecycleDefaultManifest(settings: ModelLifecycleSettings): Game
   return settings.defaultManifest ?? normalizeProviderManifest([{ catalogId: DEFAULT_MODEL_CATALOG_ID }, ...DEFAULT_GAME_FALLBACKS]);
 }
 
+const UPGRADED_MODEL_CATALOG_IDS: Readonly<Record<string, string>> = {
+  "meta-muse:muse-ember-1.0": "meta-muse:muse-ember-1.1",
+  "meta-muse:muse-spark-1.3-contributor": "meta-muse:muse-ember-1.1",
+};
+
 /** Publishing older character content must not revert the single operational preference. */
 export async function currentPublishedModelPreference(
   db: Pick<DrizzleDB, "select">, saved: ModelPreference, submitted: ModelPreference, submittedAt: string,
 ): Promise<ModelPreference> {
   if (submitted === "default") return submitted;
-  const normalizedSubmitted: ModelPreference = submitted.catalogId === "meta-muse:muse-ember-1.0"
-    ? { ...submitted, catalogId: "meta-muse:muse-ember-1.1" }
+  const upgradedCatalogId = UPGRADED_MODEL_CATALOG_IDS[submitted.catalogId];
+  const normalizedSubmitted: ModelPreference = upgradedCatalogId
+    ? { ...submitted, catalogId: upgradedCatalogId }
     : submitted;
   if (saved !== "default" && saved.catalogId === normalizedSubmitted.catalogId) return normalizedSubmitted;
   const { cutoffs } = await readModelLifecycle(db);

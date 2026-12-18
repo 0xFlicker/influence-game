@@ -233,7 +233,8 @@ export function StudioAudioRetakeCard({
     staleTime: 10_000,
     refetchOnWindowFocus: false,
     refetchIntervalInBackground: false,
-    refetchInterval: (query) => audioClipTakesRefetchInterval(query.state.data),
+    refetchInterval: (query) =>
+      query.state.error ? false : audioClipTakesRefetchInterval(query.state.data),
     queryFn: async ({ signal }) => {
       const raw = await session.read<unknown>(takesUrl!, signal);
       return decodeAudioClipTakesResponse(raw);

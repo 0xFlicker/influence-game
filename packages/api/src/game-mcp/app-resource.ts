@@ -69,6 +69,7 @@ export function resolveMcpAppAssetOrigins(): string[] {
   const candidates = [
     ...resolveMcpAppFrameOrigins(),
     ...DEFAULT_ASSET_ORIGINS,
+    normalizeOrigin(process.env.HOUSE_PUBLIC_BASE_URL),
     normalizeOrigin(process.env.PUBLIC_ASSETS_BASE_URL),
     normalizeOrigin(process.env.ASSETS_BASE_URL),
     normalizeOrigin(process.env.POSTGAME_MEDIA_PUBLIC_BASE_URL),

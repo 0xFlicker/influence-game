@@ -80,13 +80,17 @@ function formatHourWait(minutes: number) {
   return `${hours} ${hours === 1 ? "hour" : "hours"}`;
 }
 
-export function SignupAvailabilityGate({ children, heading, pending }: {
+export function SignupAvailabilityGate({ children, heading, pending, optimistic = false }: {
   children: ReactNode;
   heading?: ReactNode;
   pending?: ReactNode;
+  optimistic?: boolean;
 }) {
   const availability = useSignupAvailability();
   if (availability.status?.available) return children;
+  if (optimistic && availability.checking && !availability.status && !availability.failed) {
+    return children;
+  }
   if (pending && availability.checking && !availability.status && !availability.failed) {
     return (
       <>

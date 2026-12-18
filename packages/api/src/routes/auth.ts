@@ -10,9 +10,10 @@ import { Hono, type Context } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import {
   admitSignup, CAMPAIGN_COOKIE, computeSignupAvailabilityFromBucketState,
-  createLocalDevSignupProofDigest, isLocalDevTurnstileDisabled, issueCampaignSession,
+  createLocalDevSignupProofDigest, hasActiveCampaignSessionZeroDb, HUMAN_SESSION_COOKIE,
+  isLocalDevTurnstileDisabled, isValidCampaignCookieFormat, issueCampaignSession, issueCampaignSessionZeroDb,
   mintSignedSignupProof, SignupAdmissionError, signupAvailability,
-  verifySignedSignupProof, verifySignupHuman,
+  verifySignedHumanSession, verifySignedSignupProof, verifySignupHuman,
 } from "../services/signup-admission.js";
 import { isTransientDatabaseWakeError, schema, type DrizzleDB } from "../db/index.js";
 import { and, eq, sql } from "drizzle-orm";
@@ -89,7 +90,10 @@ import {
   projectCurrentLegalAcceptance,
   recordCurrentLegalAcceptance,
 } from "../services/legal-acceptance.js";
-import { readAnonymousProviderSafetyIdCookie } from "../services/provider-safety-id.js";
+import {
+  readAnonymousProviderSafetyIdCookie,
+  readAnonymousVisitorHash,
+} from "../services/provider-safety-id.js";
 
 // ---------------------------------------------------------------------------
 // Factory
@@ -237,6 +241,24 @@ export function createAuthRoutes(
         c.header(DATABASE_STATE_HEADER, result.dbState);
         return c.json(computeSignupAvailabilityFromBucketState(result.data.bucket, nowMs()));
       }
+      const cloudCampaignActive = await hasActiveCampaignSessionZeroDb(campaignCookie, nowMs());
+      if (cloudCampaignActive === true) {
+        const result = await readPublicSignupBucketProjection(db, projectionReadOptions);
+        c.header(PROJECTION_HEADER, result.source);
+        c.header(DATABASE_STATE_HEADER, result.dbState);
+        return c.json({ rate: result.data.bucket.rate, available: true, nextAvailableAt: null });
+      }
+      if (cloudCampaignActive === false) {
+        const result = await readPublicSignupBucketProjection(db, projectionReadOptions);
+        const bucketAvailability = computeSignupAvailabilityFromBucketState(result.data.bucket, nowMs());
+        if (bucketAvailability.available || !isValidCampaignCookieFormat(campaignCookie)) {
+          c.header(PROJECTION_HEADER, result.source);
+          c.header(DATABASE_STATE_HEADER, result.dbState);
+          return c.json(bucketAvailability);
+        }
+        // Ordinary bucket is closed and a well-formed campaign cookie missed DynamoDB
+        // (e.g., pre-deployment SQL-only session or transient mirror write failure): verify in SQL.
+      }
       const dbState = dependencies.ensureDatabaseReady ? await dependencies.ensureDatabaseReady() : "warm";
       c.header(PROJECTION_HEADER, "miss");
       c.header(DATABASE_STATE_HEADER, dbState);
@@ -253,13 +275,34 @@ export function createAuthRoutes(
   app.post("/api/auth/signup-campaign/session", async c => {
     c.header("Cache-Control", "private, no-store");
     const body = await parseJsonBody(c, "campaign session");
-    const session = await issueCampaignSession(db, body?.code, getCookie(c, CAMPAIGN_COOKIE));
-    if (!session) return c.json({ error: "This signup campaign is unavailable." }, 404);
-    if (!session.existing) setCookie(c, CAMPAIGN_COOKIE, session.token, {
-      httpOnly: true, sameSite: "Lax", secure: process.env.NODE_ENV === "production",
-      path: "/api/auth", maxAge: session.maxAge,
-    });
-    return c.json({ available: true });
+    const existingCookie = getCookie(c, CAMPAIGN_COOKIE);
+    try {
+      const zeroDb = await issueCampaignSessionZeroDb(body?.code, existingCookie, nowMs());
+      if (zeroDb.hit) {
+        c.header(DATABASE_STATE_HEADER, "bypassed");
+        if (!zeroDb.session) return c.json({ error: "This signup campaign is unavailable." }, 404);
+        if (!zeroDb.session.existing) setCookie(c, CAMPAIGN_COOKIE, zeroDb.session.token, {
+          httpOnly: true, sameSite: "Lax", secure: process.env.NODE_ENV === "production",
+          path: "/api", maxAge: zeroDb.session.maxAge,
+        });
+        return c.json({ available: true });
+      }
+      const dbState = dependencies.ensureDatabaseReady ? await dependencies.ensureDatabaseReady() : "warm";
+      c.header(DATABASE_STATE_HEADER, dbState);
+      const session = await issueCampaignSession(db, body?.code, existingCookie);
+      if (!session) return c.json({ error: "This signup campaign is unavailable." }, 404);
+      if (!session.existing) setCookie(c, CAMPAIGN_COOKIE, session.token, {
+        httpOnly: true, sameSite: "Lax", secure: process.env.NODE_ENV === "production",
+        path: "/api", maxAge: session.maxAge,
+      });
+      return c.json({ available: true });
+    } catch (error) {
+      if (isTransientDatabaseWakeError(error)) {
+        dependencies.onDatabaseWakeFailure?.();
+        return databaseWakingResponse(c, error);
+      }
+      throw error;
+    }
   });
 
   app.post("/api/auth/signup-warm", async (c) => {
@@ -303,13 +346,24 @@ export function createAuthRoutes(
   async function prepareSignup(c: Context, token: unknown) {
     const campaign = getCookie(c, CAMPAIGN_COOKIE);
     const hasSubmittedToken = typeof token === "string" && token.length > 0 && token.length <= 2048;
+    const humanSessionCookie = getCookie(c, HUMAN_SESSION_COOKIE);
+    const visitorHash = humanSessionCookie || (hasSubmittedToken && token.startsWith("hhs1."))
+      ? await readAnonymousVisitorHash(c)
+      : null;
     let result: string | SignupAdmissionError = new SignupAdmissionError(
       "SIGNUP_VERIFICATION_REQUIRED", "Complete human verification to create an account.", 403);
     if (hasSubmittedToken) {
       try {
-        const signedDigest = verifySignedSignupProof(token, nowMs());
-        if (signedDigest !== null) {
-          const allowed = await managedRateLimiter.takeSignupProof(signedDigest);
+        if (token.startsWith("hhs1.")) {
+          const signedSession = verifySignedHumanSession(token, visitorHash, nowMs());
+          if (!signedSession) {
+            throw new SignupAdmissionError(
+              "SIGNUP_VERIFICATION_REQUIRED",
+              "Complete a fresh human verification.",
+              403,
+            );
+          }
+          const allowed = await managedRateLimiter.takeSignupProof(signedSession.jti);
           if (!allowed) {
             throw new SignupAdmissionError(
               "SIGNUP_VERIFICATION_REQUIRED",
@@ -317,13 +371,36 @@ export function createAuthRoutes(
               403,
             );
           }
-          result = signedDigest;
+          result = signedSession.jti;
         } else {
-          result = await (dependencies.verifySignupHuman ?? verifySignupHuman)(token);
+          const signedDigest = verifySignedSignupProof(token, nowMs());
+          if (signedDigest !== null) {
+            const allowed = await managedRateLimiter.takeSignupProof(signedDigest);
+            if (!allowed) {
+              throw new SignupAdmissionError(
+                "SIGNUP_VERIFICATION_REQUIRED",
+                "Complete a fresh human verification.",
+                403,
+              );
+            }
+            result = signedDigest;
+          } else {
+            result = await (dependencies.verifySignupHuman ?? verifySignupHuman)(token);
+          }
         }
       } catch (error) {
         if (!(error instanceof SignupAdmissionError)) throw error;
         result = error;
+      }
+    } else if (humanSessionCookie) {
+      const verifiedSession = verifySignedHumanSession(humanSessionCookie, visitorHash, nowMs());
+      if (verifiedSession) {
+        const allowed = await managedRateLimiter.takeSignupProof(verifiedSession.jti);
+        if (allowed) {
+          result = verifiedSession.jti;
+        }
+      } else if (!dependencies.verifySignupHuman && isLocalDevTurnstileDisabled()) {
+        result = createLocalDevSignupProofDigest();
       }
     } else if (!dependencies.verifySignupHuman && isLocalDevTurnstileDisabled()) {
       result = createLocalDevSignupProofDigest();

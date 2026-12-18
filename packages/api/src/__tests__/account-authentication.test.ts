@@ -16,6 +16,11 @@ import {
   linkPrivyAuthenticationCredential,
   resolveAccountAuthentication,
 } from "../services/account-authentication.js";
+import {
+  DEFAULT_GUEST_DISPLAY_NAME,
+  defaultGuestHandleForPublicId,
+} from "../lib/public-player-identity.js";
+import { projectAuthenticatedPublicIdentity } from "../services/authenticated-public-identity.js";
 import { setupTestDB } from "./test-utils.js";
 
 const EMBEDDED_WALLET = "0x1111111111111111111111111111111111111111";
@@ -810,6 +815,29 @@ describe("account authentication resolver", () => {
       managedEvidence("clerk-conflict", "second@example.com"),
     )).toEqual({ status: "support_blocked" });
     expect(await credentials(db)).toHaveLength(1);
+  });
+
+  test("assigns House Guest and a unique @guest-<shortId> handle on new signup with deferrable onboarding", async () => {
+    const db = await setupTestDB();
+    const outcome = await createManagedAccountAuthentication(
+      db,
+      managedEvidence("clerk-guest-default", "guest-default@example.com"),
+    );
+
+    expect(outcome.status).toBe("authenticated");
+    if (outcome.status !== "authenticated") throw new Error("expected authenticated");
+    expect(outcome.created).toBe(true);
+    expect(outcome.user.displayName).toBe(DEFAULT_GUEST_DISPLAY_NAME);
+    expect(outcome.user.handle).toBe(defaultGuestHandleForPublicId(outcome.user.publicId));
+    expect(projectAuthenticatedPublicIdentity(outcome.user)).toMatchObject({
+      publicId: outcome.user.publicId,
+      displayName: DEFAULT_GUEST_DISPLAY_NAME,
+      handle: outcome.user.handle,
+      publicIdentityOnboarding: {
+        state: "deferrable",
+        diagnosticCode: null,
+      },
+    });
   });
 });
 

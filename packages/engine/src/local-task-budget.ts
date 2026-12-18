@@ -138,7 +138,7 @@ function textReservation(intent: ProviderAttemptIntent): Entry {
   // xAI's visible-output cap does not bound billable reasoning. Until a native
   // total-token ceiling is verified, never pretend a finite task budget is safe.
   if (provider === "xai") throw new Error("Local xAI evaluation requires a verified total reasoning-token spending bound");
-  if (!["openai", "katana", "anthropic", "google"].includes(provider!) && catalogId !== "meta-muse:muse-spark-1.3-contributor") throw new Error(`Task budget rejects provider ${provider}`);
+  if (!["openai", "katana", "anthropic", "google"].includes(provider!) && catalogId !== "meta-muse:muse-spark-1.3-contributor" && catalogId !== "meta-muse:muse-ember-1.1") throw new Error(`Task budget rejects provider ${provider}`);
   const card = modelRateCard(catalogId);
   if (!card) throw new Error(`Task budget rejects unpriced model ${catalogId}`);
   const rows = [card.rates, ...(card.rates.tiers ?? [])];

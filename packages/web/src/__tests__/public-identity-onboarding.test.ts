@@ -5,6 +5,7 @@ import { createElement } from "react";
 import { renderToString } from "react-dom/server";
 import { PublicIdentityOnboarding } from "../components/public-identity-onboarding";
 import {
+  DEFAULT_GUEST_DISPLAY_NAME,
   applyAvailableIdentitySuggestion,
   applyIdentityCollision,
   cancelIdentityChanges,
@@ -13,9 +14,11 @@ import {
   changeIdentityHandle,
   completeIdentitySave,
   createIdentityFormState,
+  defaultGuestHandleForPublicId,
   derivePublicHandle,
   identityDismissalKey,
   identityPromptDecision,
+  isDefaultGuestIdentity,
   currentIdentitySavePublicId,
   containedFocusTargetIndex,
   markIdentitySaveFailed,
@@ -292,6 +295,35 @@ describe("public identity onboarding model", () => {
     expect(deferrable).toContain("Not now");
   });
 
+  it("keeps handle empty until the player starts typing and explains it can be changed later", () => {
+    const empty = createIdentityFormState({ displayName: "", handle: null });
+    expect(empty.displayName).toBe("");
+    expect(empty.handle).toBe("");
+
+    const typed = changeIdentityDisplayName(empty, "Nova");
+    expect(typed.handle).toBe("nova");
+    const cleared = changeIdentityDisplayName(typed, "   ");
+    expect(cleared.handle).toBe("");
+
+    const rendered = renderToString(createElement(PublicIdentityOnboarding, {
+      identity: {
+        publicId: "8d91d5d0-bb3f-4559-a51a-64e1d2236f21",
+        handle: null,
+        displayName: "",
+        publicIdentityOnboarding: {
+          state: "required" as const,
+          diagnosticCode: null,
+        },
+      },
+      onSaved: () => undefined,
+      onDismiss: () => undefined,
+    }));
+    expect(rendered).toContain('placeholder="Player"');
+    expect(rendered).toContain('placeholder="player"');
+    expect(rendered).not.toContain('placeholder="Flick"');
+    expect(rendered).toContain("you can change your name or handle later");
+  });
+
   it("submits the public profile form when an input triggers form submission", () => {
     const rendered = renderToString(createElement(PublicIdentityOnboarding, {
       identity: {
@@ -309,6 +341,43 @@ describe("public identity onboarding model", () => {
 
     expect(rendered).toContain("<form");
     expect(rendered).toContain('type="submit"');
+  });
+
+  it("treats auto-assigned guest profiles as blank editable drafts without a broken-link warning", () => {
+    const publicId = "9f245320-e56a-4d4e-8b29-b762f9a09a26";
+    const guestHandle = defaultGuestHandleForPublicId(publicId);
+    expect(guestHandle).toBe("guest-9f245320");
+    expect(isDefaultGuestIdentity({
+      publicId,
+      displayName: DEFAULT_GUEST_DISPLAY_NAME,
+      handle: guestHandle,
+    })).toBe(true);
+
+    let state = createIdentityFormState({
+      publicId,
+      displayName: DEFAULT_GUEST_DISPLAY_NAME,
+      handle: guestHandle,
+    });
+    expect(state.displayName).toBe("");
+    expect(state.handle).toBe("");
+    expect(state.handleDirty).toBe(false);
+    state = changeIdentityDisplayName(state, "Flick");
+    expect(state.handle).toBe("flick");
+
+    const rendered = renderToString(createElement(PublicIdentityOnboarding, {
+      identity: {
+        publicId,
+        displayName: DEFAULT_GUEST_DISPLAY_NAME,
+        handle: guestHandle,
+        publicIdentityOnboarding: { state: "deferrable" as const, diagnosticCode: null },
+      },
+      onSaved: () => undefined,
+      onDismiss: () => undefined,
+    }));
+    expect(rendered).toContain("Not now");
+    expect(rendered).toContain(`@${guestHandle}`);
+    expect(rendered).not.toContain("Changing your handle breaks links");
+    expect(providersSource).toContain("house:agent-created");
   });
 });
 

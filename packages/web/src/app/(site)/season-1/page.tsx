@@ -41,14 +41,14 @@ export default function DramaCampaign() {
         </div>
         <div className={s.ensemble}>
           <figure className={s.cast}>
-            <Portrait name="marnie" />
+            <Portrait name="vivienne" />
           </figure>
           <figure className={s.cast}>
-            <Portrait name="veyra" />
+            <Portrait name="brittany" />
           </figure>
           <figure className={s.cast}>
-            <Portrait name="marlow" priority />
-            <figcaption>Marlow Reed</figcaption>
+            <Portrait name="marek" priority />
+            <figcaption>Marek Venn</figcaption>
           </figure>
         </div>
       </section>

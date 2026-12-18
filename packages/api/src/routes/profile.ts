@@ -23,6 +23,7 @@ import {
   isEmailLike,
 } from "../lib/display-name.js";
 import {
+  isDefaultGuestIdentity,
   isPublicPlayerHandleConflict,
   normalizePublicPlayerHandle,
   suggestPublicPlayerHandle,
@@ -178,8 +179,9 @@ export function createProfileRoutes(db: DrizzleDB, options: ProfileRoutesOptions
             code: "PROFILE_UPDATE_RATE_LIMITED",
           }, 429);
         }
+        const isOnboardingSurface = current.handle === null || isDefaultGuestIdentity(current);
         const moderationStartedAt = Date.now();
-        const surface = current.handle === null ? "onboarding" : "profile_edit";
+        const surface = isOnboardingSurface ? "onboarding" : "profile_edit";
         const verdict = await moderateIdentity({
           displayName: trimmed,
           handle: handleValidation.handle,
@@ -218,7 +220,7 @@ export function createProfileRoutes(db: DrizzleDB, options: ProfileRoutesOptions
             durationMs,
           });
           return c.json({
-            error: current.handle === null
+            error: isOnboardingSurface
               ? ACCOUNT_CREATION_MODERATION_UNAVAILABLE_MESSAGE
               : PROFILE_UPDATE_MODERATION_UNAVAILABLE_MESSAGE,
             code: "MODERATION_UNAVAILABLE",

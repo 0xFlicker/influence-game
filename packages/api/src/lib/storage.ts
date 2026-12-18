@@ -331,6 +331,16 @@ export function resolvePublicObjectDeliveryUrl(value: string | null): string | n
   return parsed ? publicObjectUrlFromConfiguredS3(parsed) ?? value : value;
 }
 
+/** Non-throwing delivery view for optional display URLs: omits unsupported versioned legacy URLs. */
+export function resolveOptionalPublicObjectDeliveryUrl(value: string | null): string | null {
+  if (value === null || objectStorageProvider() !== "aws_s3") return value;
+  try {
+    return resolvePublicObjectDeliveryUrl(value);
+  } catch {
+    return null;
+  }
+}
+
 export function ownedPublicAvatarStorageKey(
   avatarUrl: string,
   publicBaseUrl?: string,

@@ -32,8 +32,9 @@ import { defaultSeason, recommendedSeasonAgent } from "./season-selection";
 import { SeasonLoadError, SeasonLoadingState } from "./season-loading-state";
 import { HouseWakeNotice } from "@/components/cold-start/house-cold-start";
 import styles from "./seasons.module.css";
-import { agentPreparationHref, hasFullBodyAgentArt } from "@/lib/agent-entry";
+import { agentNeedsPortraitCrop, agentPreparationHref, hasEntryReadyAgentArt, hasFullBodyAgentArt } from "@/lib/agent-entry";
 import { AgentOperationActivity } from "@/app/dashboard/agents/agent-operation-activity";
+import { AgentPicker } from "@/components/casting/agent-picker";
 
 const ChampionshipEventView = dynamic(() => import("@/app/events/championship-view").then(module => module.ChampionshipEventView));
 
@@ -80,6 +81,8 @@ export function SeasonsContent({ initialBundle }: SeasonsContentProps = {}) {
   );
   const [agents, setAgents] = useState<SavedAgent[]>([]);
   const [choice, setChoice] = useState("");
+  const [agentPickerOpen, setAgentPickerOpen] = useState(false);
+  const [pickerAgentId, setPickerAgentId] = useState<string | null>(null);
   const [userHydrating, setUserHydrating] = useState(false);
   const [userHydrated, setUserHydrated] = useState(false);
   const [entryActivity, setEntryActivity] = useState<{ stage: string; startedAt: string } | null>(null);
@@ -422,7 +425,26 @@ export function SeasonsContent({ initialBundle }: SeasonsContentProps = {}) {
                 {awaitingRoster ? (
                   <HouseWakeNotice active variant="slot" subject="your roster" initialLabel="Syncing your roster…" />
                 ) : authenticated && agents.length > 1 ? (
-                  <label>{entry ? "Change agent" : "Your agent"}<select aria-label="Your season agent" value={agent?.id ?? ""} onChange={event => setChoice(event.target.value)} disabled={busy}>{agents.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+                  <div className={styles.agentPickerField}>
+                    <span className={styles.agentPickerLabel}>{entry ? "Change agent" : "Your agent"}</span>
+                    <button
+                      type="button"
+                      className={styles.agentPickerTrigger}
+                      aria-label="Your season agent"
+                      aria-haspopup="dialog"
+                      aria-expanded={agentPickerOpen}
+                      disabled={busy}
+                      onClick={() => {
+                        setPickerAgentId(agent?.id ?? agents[0]?.id ?? null);
+                        setAgentPickerOpen(true);
+                      }}
+                    >
+                      <span>{agent?.name ?? "Choose agent"}</span>
+                      <svg width="14" height="14" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                        <path d="m5 8 5 5 5-5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+                      </svg>
+                    </button>
+                  </div>
                 ) : null}
               </div>
               <div className={styles.entryPrimary}>
@@ -430,10 +452,12 @@ export function SeasonsContent({ initialBundle }: SeasonsContentProps = {}) {
                   : awaitingRoster ? <span className={styles.entryConfirmed} role="status">Checking your roster…</span>
                   : useSnapshots && !userHydrated ? <button className={styles.joinAction} onClick={handleRetry}>Load your roster</button>
                   : !agent ? <Link className={styles.joinAction} href={`/agents/create?flow=daily_free&seasonId=${encodeURIComponent(season.id)}&season=${encodeURIComponent(season.slug)}`}>Create agent</Link>
-                  : !entry || entry.agentProfileId !== agent.id ? !hasFullBodyAgentArt(agent)
-                    ? <Link className={styles.joinAction} href={agentPreparationHref(agent.id, { flow: "daily_free", seasonId: season.id, season: season.slug })}>Complete Agent & join</Link>
+                  : !entry || entry.agentProfileId !== agent.id ? !hasEntryReadyAgentArt(agent)
+                    ? <Link className={styles.joinAction} href={agentPreparationHref(agent.id, { flow: "daily_free", seasonId: season.id, season: season.slug })}>{hasFullBodyAgentArt(agent) ? "Confirm headshot & join" : "Complete Agent & join"}</Link>
                     : <button disabled={busy} className={styles.joinAction} onClick={() => void enroll()}>{busy ? "Joining…" : entry ? "Switch agent" : `Join ${season.name}`}</button>
-                  : <span className={styles.entryConfirmed}>✓ Entered</span>}
+                  : agentNeedsPortraitCrop(agent)
+                    ? <Link className={styles.joinAction} href={agentPreparationHref(agent.id, { flow: "daily_free", seasonId: season.id, season: season.slug })}>Confirm headshot</Link>
+                    : <span className={styles.entryConfirmed}>✓ Entered</span>}
               </div>
               <div className={styles.entryUtilities}>
                 {authenticated && agent && <AgentVisualUpdateControl key={agent.id} agent={agent} onComplete={() => {
@@ -451,10 +475,12 @@ export function SeasonsContent({ initialBundle }: SeasonsContentProps = {}) {
               </div>
               <p className={styles.entryNotice} aria-live="polite">{entryActivity
                 ? <AgentOperationActivity stage={entryActivity.stage} startedAt={entryActivity.startedAt} />
-                : entry && agent?.id !== entry.agentProfileId ? `Currently entered: ${entry.agentName}`
-                  : entry && queue?.eligibility === "temporarily-ineligible"
-                    ? queue.ineligibilityReason === "active-game" ? "Playing a game" : "Temporarily unavailable"
-                    : ""}</p>
+                : agent && agentNeedsPortraitCrop(agent)
+                  ? "Headshot crop needed before games render this agent cleanly."
+                  : entry && agent?.id !== entry.agentProfileId ? `Currently entered: ${entry.agentName}`
+                    : entry && queue?.eligibility === "temporarily-ineligible"
+                      ? queue.ineligibilityReason === "active-game" ? "Playing a game" : "Temporarily unavailable"
+                      : ""}</p>
             </div>}
           </div>
           {accepting && dashboard.enrollment && <SeasonEnrollmentPanel enrollment={dashboard.enrollment} className={styles.mastheadEnrollment} />}
@@ -464,6 +490,52 @@ export function SeasonsContent({ initialBundle }: SeasonsContentProps = {}) {
       {!events.length && (openingQueue && dashboard.enrollment
         ? <SeasonOpeningLineup key={season.id} queue={openingQueue} enrollment={dashboard.enrollment} />
         : <SeasonWatch key={season.id} games={games} seasonName={season.name} seasonSlug={season.slug} loading={loading} error={gamesError}/>)}
+      {agentPickerOpen && season && (() => {
+        const picked = agents.find(item => item.id === pickerAgentId) ?? agent ?? agents[0];
+        const createSeasonHref = `/agents/create?flow=daily_free&seasonId=${encodeURIComponent(season.id)}&season=${encodeURIComponent(season.slug)}`;
+        return (
+          <AgentPicker
+            agents={agents}
+            title={<>Who will you <em>send in?</em></>}
+            description={`Choose an agent for ${season.name}.`}
+            selectedIds={picked ? [picked.id] : []}
+            onChoose={id => setPickerAgentId(id)}
+            onClose={() => setAgentPickerOpen(false)}
+            onSubmit={event => {
+              event.preventDefault();
+              if (picked) setChoice(picked.id);
+              setAgentPickerOpen(false);
+            }}
+            record={item => {
+              if (!hasFullBodyAgentArt(item)) return "Full-body image needed";
+              if (agentNeedsPortraitCrop(item)) return "Headshot crop needed";
+              if (entry?.agentProfileId === item.id) return "Currently entered";
+              if (!item.gamesPlayed) return "First appearance";
+              return `${item.gamesWon} ${item.gamesWon === 1 ? "win" : "wins"} / ${item.gamesPlayed} ${item.gamesPlayed === 1 ? "game" : "games"}`;
+            }}
+            toolbar={
+              <Link href={createSeasonHref} className="agent-selector-create">
+                <span aria-hidden="true">＋</span> Create new agent <span aria-hidden="true">↗</span>
+              </Link>
+            }
+            empty={<p className="agent-selector-message" role="status">No saved agents yet.</p>}
+          >
+            <div className="agent-selector-submit-row">
+              <p aria-live="polite">
+                {picked && !hasFullBodyAgentArt(picked)
+                  ? "Full-body artwork is required to join."
+                  : picked && agentNeedsPortraitCrop(picked)
+                    ? "Confirm this agent’s headshot crop before joining."
+                    : `Choose an agent for ${season.name}.`}
+              </p>
+              <button type="submit" className="agent-selector-submit" disabled={!picked}>
+                {picked ? `Select ${picked.name}` : "Select agent"}
+                <span aria-hidden="true">↗</span>
+              </button>
+            </div>
+          </AgentPicker>
+        );
+      })()}
       <section className={styles.ledger} aria-label="Season standings">
         {events.length > 0 && <div className={styles.ledgerHeading}><h2>The season that brought us here</h2><p>Season points are separate from championship results.</p></div>}
         <SeasonStandings dashboard={{...dashboard, championships: []}} loading={false} seasons={[]} onSelectSeason={selectSeason} />

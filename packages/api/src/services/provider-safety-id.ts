@@ -11,7 +11,7 @@ export const HOUSE_PREVIEW_COOKIE_PATH = "/api";
 export const USER_PROVIDER_SAFETY_ID_PATTERN = /^u_[a-f0-9]{32}$/;
 
 const WIDE_COOKIE_PREFIX = "v2:";
-const COOKIE_MAX_AGE_SECONDS = 60 * 60 * 24 * 365;
+export const HOUSE_PREVIEW_COOKIE_MAX_AGE_SECONDS = 60 * 60 * 24 * 30;
 
 export function isValidUserProviderSafetyId(value: unknown): value is string {
   return typeof value === "string" && USER_PROVIDER_SAFETY_ID_PATTERN.test(value);
@@ -50,12 +50,20 @@ function cookieSecurityOptions(c: Context) {
   };
 }
 
+export async function readAnonymousVisitorHash(c: Context): Promise<string | null> {
+  const secret = process.env.JWT_SECRET?.trim();
+  if (!secret) return null;
+  const existing = await getSignedCookie(c, secret, HOUSE_PREVIEW_COOKIE);
+  const parsed = existing ? unwrapCookieIdentity(existing) : null;
+  if (!parsed?.identity) return null;
+  return sha256StableJson(parsed.identity);
+}
+
 /**
  * Read or issue the signed pre-signup browser cookie (`path: "/api"`).
  *
- * Widening the cookie path to `/api` lets the same server-issued opaque ID
- * cover anonymous House preview requests and then be adopted onto the new
- * account row when the browser completes signup. Legacy pre-deployment cookies
+ * Refreshes the 30-day rolling expiration whenever found so returning visitors
+ * get a rolling 30-day preview window. Legacy pre-deployment cookies
  * (unprefixed UUIDs scoped to `/api/agent-profiles/anonymous`) are migrated
  * in-place to `path: "/api"` while preserving the exact same visitorHash and
  * derived safetyId, and the old narrowly scoped cookie is expired.
@@ -69,19 +77,17 @@ export async function readOrIssueAnonymousVisitor(c: Context): Promise<{
   const existing = await getSignedCookie(c, secret, HOUSE_PREVIEW_COOKIE);
   const parsed = existing ? unwrapCookieIdentity(existing) : null;
   const identity = parsed?.identity || randomUUID();
-  if (!parsed || !parsed.isWide) {
-    const baseOptions = cookieSecurityOptions(c);
-    await setSignedCookie(c, HOUSE_PREVIEW_COOKIE, `${WIDE_COOKIE_PREFIX}${identity}`, secret, {
+  const baseOptions = cookieSecurityOptions(c);
+  await setSignedCookie(c, HOUSE_PREVIEW_COOKIE, `${WIDE_COOKIE_PREFIX}${identity}`, secret, {
+    ...baseOptions,
+    path: HOUSE_PREVIEW_COOKIE_PATH,
+    maxAge: HOUSE_PREVIEW_COOKIE_MAX_AGE_SECONDS,
+  });
+  if (parsed && !parsed.isWide) {
+    deleteCookie(c, HOUSE_PREVIEW_COOKIE, {
       ...baseOptions,
-      path: HOUSE_PREVIEW_COOKIE_PATH,
-      maxAge: COOKIE_MAX_AGE_SECONDS,
+      path: LEGACY_HOUSE_PREVIEW_COOKIE_PATH,
     });
-    if (parsed && !parsed.isWide) {
-      deleteCookie(c, HOUSE_PREVIEW_COOKIE, {
-        ...baseOptions,
-        path: LEGACY_HOUSE_PREVIEW_COOKIE_PATH,
-      });
-    }
   }
   return {
     identity,

@@ -4,6 +4,7 @@ export const PUBLIC_PLAYER_HANDLE_MIN_LENGTH = 3;
 export const PUBLIC_PLAYER_HANDLE_MAX_LENGTH = 30;
 export const PUBLIC_PLAYER_HANDLE_RESERVED_SET_VERSION = 1 as const;
 export const PUBLIC_PLAYER_HANDLE_UNIQUE_CONSTRAINT = "users_handle_lower_unique";
+export const DEFAULT_GUEST_DISPLAY_NAME = "House Guest";
 
 const RESERVED_NAMES_V1 = [
   "about",
@@ -96,6 +97,33 @@ export function validatePublicPlayerHandle(value: string): PublicPlayerHandleVal
 
 export function isUuidShapedPublicIdentity(value: string): boolean {
   return UUID_SHAPE.test(value);
+}
+
+export function defaultGuestHandleForPublicId(publicId: string, attempt = 0): string {
+  const compact = publicId.replace(/-/g, "").toLowerCase();
+  const base = `guest-${compact.slice(0, 8)}`;
+  return attempt === 0 ? base : `${base}-${attempt + 1}`;
+}
+
+export function isDefaultGuestHandle(
+  publicId: string,
+  handle: string | null | undefined,
+): boolean {
+  if (!handle) return false;
+  const normalized = normalizePublicPlayerHandle(handle);
+  const base = defaultGuestHandleForPublicId(publicId);
+  return normalized === base
+    || (normalized.startsWith(`${base}-`) && /^guest-[0-9a-f]{8}-[2-9]\d*$/.test(normalized));
+}
+
+export function isDefaultGuestIdentity(input: {
+  publicId: string;
+  displayName: string | null | undefined;
+  handle: string | null | undefined;
+}): boolean {
+  const trimmedName = input.displayName?.trim().toLowerCase() ?? "";
+  return trimmedName === DEFAULT_GUEST_DISPLAY_NAME.toLowerCase()
+    && isDefaultGuestHandle(input.publicId, input.handle);
 }
 
 export function slugifyDisplayNameToHandle(displayName: string): string {
@@ -202,9 +230,16 @@ export function parseOffsetTimestamp(
 export function classifyPublicIdentityOnboarding(input: {
   hasSafeDisplayName: boolean;
   handle: string | null | undefined;
+  isDefaultGuest?: boolean;
   createdAt: string | null | undefined;
   cutoff: string;
 }): PublicIdentityOnboardingClassification {
+  if (input.isDefaultGuest) {
+    return {
+      state: "deferrable",
+      diagnosticCode: null,
+    };
+  }
   if (input.hasSafeDisplayName && input.handle !== null && input.handle !== undefined) {
     return {
       state: "complete",

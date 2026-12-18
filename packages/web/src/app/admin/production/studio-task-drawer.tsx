@@ -49,7 +49,8 @@ export function useStudioTaskQueue(params: StudioTasksQueryParams, enabled: bool
     staleTime: 10_000,
     refetchOnWindowFocus: false,
     refetchIntervalInBackground: false,
-    refetchInterval: (query) => studioTasksRefetchInterval(query.state.data),
+    refetchInterval: (query) =>
+      query.state.error ? false : studioTasksRefetchInterval(query.state.data),
     queryFn: ({ signal }) => fetchStudioTasks((target, abort) => session.read(target, abort), params, signal),
   });
 }

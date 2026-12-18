@@ -1,6 +1,7 @@
 import { and, desc, eq, inArray, or } from "drizzle-orm";
 import { isOrdinaryGameKind } from "@influence/engine/game-availability";
 import { schema, type DrizzleDB } from "../db/index.js";
+import { resolvePublicObjectDeliveryUrl } from "../lib/storage.js";
 import { readEpisodeCast } from "../services/episode-presentation.js";
 import { isViewerGame } from "../services/game-visibility.js";
 import { isGamesOverviewSnapshot } from "../services/public-game-projections.js";
@@ -92,7 +93,7 @@ function isPublicSafeAssetUrl(raw: string | null | undefined): string | undefine
   try {
     const parsed = new URL(value);
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return undefined;
-    return parsed.toString();
+    return resolvePublicObjectDeliveryUrl(parsed.toString());
   } catch {
     return undefined;
   }

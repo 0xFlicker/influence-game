@@ -19,7 +19,7 @@ export function RenderJobMonitor() {
   const query=new URLSearchParams(params);query.set("limit","25");
   const url=`/api/admin/renders/jobs?${query}`;
   const jobs=useQuery({queryKey:["admin",session.scope,url],enabled:allowed&&!denied,queryFn:({signal})=>session.read<RenderMonitorPage>(url,signal),
-    retry:false,refetchInterval:query=>(query.state.data?.summary.active??0)>0?15000:false,refetchIntervalInBackground:false});
+    retry:false,refetchInterval:query=>query.state.error?false:(query.state.data?.summary.active??0)>0?15000:false,refetchIntervalInBackground:false});
   function change(values:Record<string,string|null>) {
     const next=new URLSearchParams(window.location.search);next.delete("cursor");
     for(const [key,value] of Object.entries(values))if(value&&value!=="all")next.set(key,value);else next.delete(key);

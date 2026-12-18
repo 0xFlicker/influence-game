@@ -701,7 +701,7 @@ describe("provider call journal", () => {
     const gameId = await insertGame(db), ownerEpoch = await insertOwner(db, gameId);
     const policy = normalizeGameModelRouting({ version: 1,
       defaultManifest: [{ catalogId: "openai:gpt-6-luna" }, { catalogId: "katana:glm-5-2", maxCallsPerGame: 1 }],
-      houseManifest: [{ catalogId: "meta-muse:muse-spark-1.3-contributor" }, { catalogId: "katana:glm-5-2", maxCallsPerGame: 1 }],
+      houseManifest: [{ catalogId: "meta-muse:muse-ember-1.1" }, { catalogId: "katana:glm-5-2", maxCallsPerGame: 1 }],
       overrides: {}, excludedCatalogIds: [] });
     const modelRouting = sealGameModelRouting(policy, [{ id: "primary", preference: { catalogId: "katana:glm-5-2" } }, { id: "a" }, { id: "b" }]);
     await db.update(schema.games).set({ config: JSON.stringify({ modelRouting }) }).where(eq(schema.games.id, gameId));

@@ -26,13 +26,26 @@ import { countSysops, deleteAccountInTransactionWithProjectionTarget } from "../
 import { parseHistoryCursor, readHouseParticipationPage } from "../services/house-participation.js";
 import { saveSignupCampaignShareLink } from "../services/house-share-links.js";
 import { refreshPublicProjectionsBestEffort } from "../services/public-read-projections.js";
-import { changeSignupRate, createSignupCampaign, signupAvailability } from "../services/signup-admission.js";
+import { projectAuthenticatedPublicIdentity } from "../services/authenticated-public-identity.js";
+import {
+  changeSignupRate,
+  createSignupCampaign,
+  mirrorSignupCampaignClosed,
+  mirrorSignupCampaignShareCode,
+  signupAvailability,
+} from "../services/signup-admission.js";
 
 const operator = requireRole("admin", "sysop");
 const ZERO_WALLET = "0x0000000000000000000000000000000000000000";
 
-function accountName(name: string | null) {
-  return containsEmailLike(name) ? null : name?.trim() || null;
+function accountName(
+  user: { displayName: string | null; walletAddress?: string | null },
+  isHuman = true,
+) {
+  if (isHuman && !hasSafePublicDisplayName({ displayName: user.displayName, walletAddress: user.walletAddress })) {
+    return null;
+  }
+  return containsEmailLike(user.displayName) ? null : user.displayName?.trim() || null;
 }
 
 export function createAdminAccountRoutes(db: DrizzleDB) {
@@ -113,18 +126,22 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
         .limit(25),
     ]);
     const providers = [...new Set(credentials.filter(item => !item.retiredAt).map(item => item.provider))];
-    const name = accountName(user.displayName);
     const privileged = roles.includes("admin") || roles.includes("sysop");
     const sysop = c.get("userRoles").includes("sysop");
     const lastSysop = roles.includes("sysop") && await countSysops(db) <= 1;
     const isHuman = !services.length && user.walletAddress?.toLowerCase() !== ZERO_WALLET;
+    const name = accountName(user, isHuman);
     const activeHuman = !user.deletedAt && !user.bannedAt && isHuman;
+    const publicIdentityOnboarding = isHuman
+      ? projectAuthenticatedPublicIdentity(user).publicIdentityOnboarding
+      : null;
     const actorId = c.get("user").id;
     return c.json({
       publicId, name, handle: user.handle, createdAt: user.createdAt, deletedAt: user.deletedAt,
       bannedAt: user.bannedAt, banReason: user.banReason,
       roles, providers, identities: credentials, agents,
       identityModerationEvents,
+      publicIdentityOnboarding,
       confirmationName: name ?? user.handle ?? publicId,
       canManageRoles: activeHuman && c.get("userPermissions").includes("manage_roles"),
       canEditPublicIdentity: activeHuman && (!privileged || sysop || user.id === actorId),
@@ -257,7 +274,7 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
     return c.json({
       items: rows.slice(0, pageSize).map(row => ({
         ...row,
-        currentDisplayName: accountName(row.currentDisplayName),
+        currentDisplayName: accountName({ displayName: row.currentDisplayName }),
       })),
       nextOffset: rows.length > pageSize ? offset + pageSize : null,
     });
@@ -403,7 +420,7 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
       const [service] = await tx.select({ id: schema.servicePrincipals.userId }).from(schema.servicePrincipals)
         .where(eq(schema.servicePrincipals.userId, user.id));
       if (service || user.walletAddress?.toLowerCase() === ZERO_WALLET) return { ok: false as const, response: c.json({ error: "Service accounts are protected." }, 403) };
-      if (body.confirmation !== (accountName(user.displayName) ?? user.handle ?? publicId)) {
+      if (body.confirmation !== (accountName(user, true) ?? user.handle ?? publicId)) {
         return { ok: false as const, response: c.json({ error: "The confirmation does not match the current account name. Reload the page and try again." }, 409) };
       }
       const removed = await deleteAccountInTransactionWithProjectionTarget(tx, user.id, actorId);
@@ -443,9 +460,21 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
   app.post("/api/admin/signup-campaigns/:id/close", requirePermission("manage_invites"), async c => {
     const id = c.req.param("id");
     if (!isUuidShapedPublicIdentity(id)) return c.json({ error: "Campaign not found." }, 404);
-    const [campaign] = await db.update(schema.signupCampaigns).set({ closedAt: sql`coalesce(closed_at, clock_timestamp())` })
-      .where(eq(schema.signupCampaigns.id, id)).returning({ id: schema.signupCampaigns.id });
-    return campaign ? c.json({ closed: true }) : c.json({ error: "Campaign not found." }, 404);
+    try {
+      const closed = await db.transaction(async tx => {
+        const [campaign] = await tx.update(schema.signupCampaigns).set({ closedAt: sql`coalesce(closed_at, clock_timestamp())` })
+          .where(eq(schema.signupCampaigns.id, id))
+          .returning({ id: schema.signupCampaigns.id, closedAt: schema.signupCampaigns.closedAt });
+        if (!campaign) return null;
+        const closedAtMs = campaign.closedAt ? new Date(campaign.closedAt).getTime() : Date.now();
+        await mirrorSignupCampaignClosed(campaign.id, Number.isFinite(closedAtMs) ? closedAtMs : Date.now());
+        return campaign;
+      });
+      if (closed) return c.json({ closed: true });
+      return c.json({ error: "Campaign not found." }, 404);
+    } catch {
+      return c.json({ error: "Could not propagate campaign closure. Please try again." }, 503);
+    }
   });
   app.post("/api/admin/signup-campaigns/:id/short-link", requirePermission("manage_invites"), async c => {
     c.header("Cache-Control", "private, no-store");
@@ -460,6 +489,7 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
       return c.json({ error: "This campaign has ended." }, 409);
     }
     const { code } = await saveSignupCampaignShareLink(db, campaign.id, body.landing);
+    await mirrorSignupCampaignShareCode(code, campaign.id, campaign.endsAt.getTime());
     return c.json({ path: `/s/${code}` });
   });
   return app;

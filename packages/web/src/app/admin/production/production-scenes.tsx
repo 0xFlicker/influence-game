@@ -821,7 +821,6 @@ function SelectedScene({
   const [confirm, setConfirm] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [missingImageModel, setMissingImageModel] = useState<VisualImageModelId | null>(null);
-
   const scene = detail.data?.scene ?? summaryScene;
   const resolvedStatus = resolveSceneStatus(
     scene,
@@ -831,11 +830,18 @@ function SelectedScene({
     matchingTask,
   );
 
-  // Poll ONLY while this specific scene has an active render/verify job (Aurora 0-ACU safe!).
+  // Poll ONLY while this specific scene has an active render/verify job and the tab is visible (Aurora 0-ACU safe!).
   useEffect(() => {
     if (!resolvedStatus.active) return;
-    const interval = setInterval(() => void refetch(), 3000);
-    return () => clearInterval(interval);
+    const poll = () => {
+      if (!document.hidden) void refetch();
+    };
+    const interval = setInterval(poll, 3000);
+    document.addEventListener("visibilitychange", poll);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener("visibilitychange", poll);
+    };
   }, [resolvedStatus.active, refetch]);
 
   // Immediately refresh scene detail & index when a tracked task transitions active -> terminal.

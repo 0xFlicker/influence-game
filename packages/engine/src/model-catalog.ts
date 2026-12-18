@@ -375,8 +375,9 @@ const MODEL_DEFINITIONS: readonly ModelDefinition[] = [
     "providerProfileId": "meta-muse",
     "modelId": "muse-spark-1.3-contributor",
     "displayName": "Meta Muse Spark 1.3 Contributor",
-    "evaluationStatus": "game-ready",
-    "defaultReasoningPolicy": "medium"
+    "evaluationStatus": "disabled",
+    "defaultReasoningPolicy": "medium",
+    "notes": "Retired by Meta on 2026-12-16 (Contributor mode shutdown). Existing preferences upgraded to Meta Muse Ember 1.1."
   },
   {
     "id": "meta-muse:muse-wonder-1.0",

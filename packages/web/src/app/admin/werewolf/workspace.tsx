@@ -27,7 +27,10 @@ const title = (value: string) => value.charAt(0).toUpperCase() + value.slice(1).
 const href = (id: string, section: Section) => `/admin/werewolf/${id}${section === "overview" ? "" : `/${section}`}`;
 function Notice({ children }: { children: React.ReactNode }) { return <div role="alert" className={styles.notice}>{children}</div>; }
 export function GameList() {
-  const { data, error, refresh } = useAdminRead<Row[]>(root, 10_000);
+  const { data, error, refresh } = useAdminRead<Row[]>(
+    root,
+    (games) => games?.some(g => g.status === "waiting" || g.status === "in_progress" || g.production.active > 0) ? 10_000 : false,
+  );
   const router = useRouter(), params = useSearchParams();
   const query = params.get("q") ?? "", filter = params.get("status") ?? "all", visibility = params.get("visibility") ?? "visible";
   function change(key: string, value: string) { const next = new URLSearchParams(params); next.set(key, value); router.replace(`/admin/werewolf?${next}`, { scroll: false }); }
@@ -60,7 +63,10 @@ export function GameWorkspace({ gameId, children }: { gameId: string; children: 
   const valid = suffix === "" || sections.includes(suffix as Section);
   const route = (suffix || "overview") as Section;
   const session = useAdminSession(), client = useQueryClient();
-  const { data, error, denied, refresh } = useAdminRead<Detail>(`${root}/${gameId}`, 10_000);
+  const { data, error, denied, refresh } = useAdminRead<Detail>(
+    `${root}/${gameId}`,
+    (detail) => detail && (detail.status === "waiting" || detail.status === "in_progress") ? 10_000 : false,
+  );
   const [displayed, setDisplayed] = useState<Section>(route);
   const [pending, setPending] = useState<Section | null>(null), [navigationError, setNavigationError] = useState<string | null>(null);
   const [failedTarget, setFailedTarget] = useState<Section | null>(null);

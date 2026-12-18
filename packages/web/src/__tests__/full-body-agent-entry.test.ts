@@ -16,10 +16,11 @@ test("the game picker preselects the sole agent and routes the explicit action",
     const router = { push: path => paths.push(path) };
     let joins = 0;
     let body = null;
+    let avatar = null;
     mock.module("next/navigation", () => ({ useRouter: () => router }));
     mock.module("next/image", () => ({ default: () => null }));
     mock.module("@/lib/product-analytics", () => ({ analyticsActive: () => false, analyticsTelemetryActive: () => false, captureRequestFailure: () => {}, markReportedRequest: () => {}, subscribeAnalyticsActivity: () => () => {}, captureProductEvent: () => {} }));
-    mock.module("@/lib/api", () => ({ getAuthToken: () => "token", listAgents: async () => [{ id: "agent", name: "Avery", personality: "Patient", backstory: null, strategyStyle: null, personaKey: "strategic", avatarUrl: null, fullBodyReferenceUrl: body, gamesPlayed: 0, gamesWon: 0, createdAt: "2026", updatedAt: "2026" }] }));
+    mock.module("@/lib/api", () => ({ getAuthToken: () => "token", listAgents: async () => [{ id: "agent", name: "Avery", personality: "Patient", backstory: null, strategyStyle: null, personaKey: "strategic", avatarUrl: avatar, fullBodyReferenceUrl: body, gamesPlayed: 0, gamesWon: 0, createdAt: "2026", updatedAt: "2026" }] }));
     mock.module("@/components/agent-avatar", () => ({ useAgentAvatarUrl: () => () => "/avatar.png" }));
     mock.module("@/lib/personas", () => ({ getPersonaLabel: () => "Strategist" }));
     mock.module("@/components/agent-model-label", () => ({ AgentModelLabel: () => null, agentModelLabel: () => null }));
@@ -36,11 +37,20 @@ test("the game picker preselects the sole agent and routes the explicit action",
     assert.equal(joins, 0);
     cleanup();
     body = "/api/uploads/local?key=body.png";
+    avatar = body;
+    view = render(createElement(AgentSelector, props));
+    await waitFor(() => assert.ok(view.getByRole("radio", { name: "Avery" })));
+    assert.ok(view.getByText("Headshot crop needed"));
+    fireEvent.click(view.getByRole("button", { name: /Prepare Avery & join/ }));
+    assert.equal(paths.length, 2);
+    assert.equal(joins, 0);
+    cleanup();
+    avatar = "/api/uploads/local?key=headshot.png";
     view = render(createElement(AgentSelector, props));
     await waitFor(() => assert.ok(view.getByRole("radio", { name: "Avery" })));
     fireEvent.click(view.getByRole("button", { name: /Join with Avery/ }));
     await waitFor(() => assert.equal(joins, 1));
-    assert.equal(paths.length, 1);
+    assert.equal(paths.length, 2);
     cleanup(); dom.close();
   `], { cwd: resolve(import.meta.dir, "../.."), stdout: "pipe", stderr: "pipe" });
   expect(result.stderr.toString()).toBe("");
@@ -70,7 +80,7 @@ test("entry saves artwork, resumes review and handles actual lobby and season re
     const router = { replace: path => paths.push(path) };
     const agent = () => ({
       id: "agent", name: "Avery", personality: "Patient", backstory: null,
-      strategyStyle: null, personaKey: "strategic", avatarUrl: null,
+      strategyStyle: null, personaKey: "strategic", avatarUrl: body ? "/headshot.png" : null,
       fullBodyReferenceUrl: body, gamesPlayed: 0, gamesWon: 0,
       ownerContent: { reviewState: review, entryIntent: storedIntent, availability: "available" },
     });
@@ -82,6 +92,7 @@ test("entry saves artwork, resumes review and handles actual lobby and season re
     mock.module("next/link", () => ({ default: ({ href, children, ...props }) => createElement("a", { href, ...props }, children) }));
     mock.module("@/lib/api", () => ({
       ApiError, getAgent: async () => agent(), getGame: async () => game(), listAgents: async () => [],
+      listSeasons: async () => [{ id: "s1", slug: "season-1", name: "Season 1", status: "active" }],
       apiFetchMedia: async () => new Blob(), resolveApiUrl: url => url,
       clearAgentEntryIntent: async (_, intent) => { clears.push(intent); storedIntent = null; },
       joinGame: async (gameId, { agentProfileId }) => { joins.push(["influence", gameId, agentProfileId]); await joinResult(); },
@@ -156,6 +167,18 @@ test("entry saves artwork, resumes review and handles actual lobby and season re
     assert.equal(saves.length, 2);
     cleanup();
 
+    body = "/body.png";
+    review = "reviewing";
+    storedIntent = { flow: "daily_free", seasonId: "s-hashed", season: "season-1-6e8dbd36" };
+    view = mount(storedIntent);
+    await waitFor(() => assert.ok(view.getByRole("heading", { name: "Waiting for approval" })));
+    assert.ok(view.getByText("Season 1"));
+    assert.equal(view.container.textContent.includes("6e8dbd36"), false, "Internal season slug hash must not be rendered to users");
+    assert.equal(view.getByRole("link", { name: "← Back to Season 1" }).getAttribute("href"), "/seasons?season=season-1-6e8dbd36");
+    assert.equal(view.queryByRole("link", { name: "View Season 1" }), null, "Review status panel should not present a primary leave-page CTA that interrupts pending auto-entry");
+    cleanup();
+
+    review = "accepted";
     body = "/body.png";
     storedIntent = null;
     view = mount(dailyIntent);

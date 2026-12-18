@@ -10,6 +10,12 @@ export const SESSION_TOKEN_CLOCK_SKEW_MS = 60_000;
 /** Proactively rotate/refresh a valid JWT during bootstrap once within 24 hours of expiry. */
 export const SESSION_TOKEN_PROACTIVE_REFRESH_WINDOW_MS = 24 * 60 * 60 * 1000;
 
+export interface DecodedSessionTokenClaims {
+  userId: string;
+  roles: string[];
+  permissions: string[];
+}
+
 export type StoredSessionTokenInspection =
   | { kind: "missing" }
   | { kind: "opaque" }
@@ -17,6 +23,8 @@ export type StoredSessionTokenInspection =
   | {
     kind: "valid";
     userId: string;
+    roles: string[];
+    permissions: string[];
     expiresAtMs: number;
     shouldProactivelyRefresh: boolean;
   }
@@ -25,6 +33,17 @@ export type StoredSessionTokenInspection =
     userId: string;
     expiresAtMs: number;
   };
+
+function readStringArrayClaim(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const result: string[] = [];
+  for (const item of value) {
+    if (typeof item === "string" && item.length > 0) {
+      result.push(item);
+    }
+  }
+  return result;
+}
 
 function decodeBase64UrlUtf8(segment: string): string | null {
   if (!segment || !/^[A-Za-z0-9_-]+$/.test(segment)) return null;
@@ -92,8 +111,27 @@ export function inspectStoredSessionToken(
   return {
     kind: "valid",
     userId: record.sub,
+    roles: readStringArrayClaim(record.roles),
+    permissions: readStringArrayClaim(record.perms),
     expiresAtMs,
     shouldProactivelyRefresh:
       expiresAtMs <= nowMs + SESSION_TOKEN_PROACTIVE_REFRESH_WINDOW_MS,
+  };
+}
+
+/**
+ * Extract UI-only identity/role/permission claims from a locally stored,
+ * unexpired session JWT without calling the API or waking the database.
+ */
+export function readSessionTokenClaims(
+  token: string | null | undefined,
+  nowMs = Date.now(),
+): DecodedSessionTokenClaims | null {
+  const inspection = inspectStoredSessionToken(token, nowMs);
+  if (inspection.kind !== "valid") return null;
+  return {
+    userId: inspection.userId,
+    roles: inspection.roles,
+    permissions: inspection.permissions,
   };
 }

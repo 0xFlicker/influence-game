@@ -9,6 +9,25 @@ export function hasFullBodyAgentArt(agent: Pick<SavedAgent, "fullBodyReferenceUr
   return Boolean(agent.fullBodyReferenceUrl?.trim());
 }
 
+/** True when an agent has full-body art but no confirmed head/portrait crop or distinct headshot avatar. */
+export function agentNeedsPortraitCrop(
+  agent: Pick<SavedAgent, "fullBodyReferenceUrl" | "avatarUrl" | "portraitCrop" | "headPosition">,
+): boolean {
+  const fullBody = agent.fullBodyReferenceUrl?.trim();
+  if (!fullBody) return false;
+  const hasMatchingHead = agent.headPosition?.sourceUrl === fullBody;
+  const hasMatchingCrop = agent.portraitCrop?.sourceUrl === fullBody;
+  const avatar = agent.avatarUrl?.trim();
+  const hasDistinctAvatar = Boolean(avatar) && avatar !== fullBody;
+  return !hasMatchingHead && !hasMatchingCrop && !hasDistinctAvatar;
+}
+
+export function hasEntryReadyAgentArt(
+  agent: Pick<SavedAgent, "fullBodyReferenceUrl" | "avatarUrl" | "portraitCrop" | "headPosition">,
+): boolean {
+  return hasFullBodyAgentArt(agent) && !agentNeedsPortraitCrop(agent);
+}
+
 function entryQuery(intent: AgentEntryIntent): URLSearchParams {
   const query = new URLSearchParams({ flow: intent.flow });
   if (intent.flow === "join_game") query.set("gameId", intent.gameId);

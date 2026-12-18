@@ -22,8 +22,12 @@ export function ModelPreferencePicker({
   inventory,
   cutoffs,
   compact = false,
+  showPricing = !compact,
+  showIdentifier = !compact,
 }: {
   compact?: boolean;
+  showPricing?: boolean;
+  showIdentifier?: boolean;
   value: ModelPreference;
   onChange: (value: ModelPreference) => void;
   allowDefault?: boolean;
@@ -100,6 +104,7 @@ export function ModelPreferencePicker({
           disabled={disabled}
           value={selected}
           options={options}
+          showIdentifier={showIdentifier}
           onOpen={() => setOpened(true)}
           onChange={(next) =>
             onChange(next === "default" ? "default" : { catalogId: next })
@@ -107,7 +112,7 @@ export function ModelPreferencePicker({
         />
       </div>
       <ModelRetirement catalogId={selected} metadata={metadata} cutoff={effectiveCutoffs[selected]} />
-      {privileged && selected !== "default" && (
+      {showPricing && privileged && selected !== "default" && (
         <ModelPricing rateCard={metadata?.rateCard} />
       )}
     </div>

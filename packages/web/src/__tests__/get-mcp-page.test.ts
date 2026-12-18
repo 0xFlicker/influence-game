@@ -1,4 +1,7 @@
 import { describe, expect, it } from "bun:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { GetMcpSetupContent } from "../app/get-mcp/get-mcp-client";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildMcpSetupClients } from "../lib/mcp-setup";
@@ -15,6 +18,16 @@ const pageSource = readFileSync(
 const combinedSource = `${getMcpClientSource}\n${pageSource}`;
 
 describe("/get-mcp setup page", () => {
+  it("links directly to the ChatGPT plugin before manual setup", () => {
+    const html = renderToStaticMarkup(
+      createElement(GetMcpSetupContent, { mcpUrl: "https://thehouse.game/mcp" }),
+    );
+    expect(html).toContain('href="https://chatgpt.com/plugins/plugin_asdk_app_6b04ffc4d3248191a60149f4ff0129e7"');
+    expect(html).toContain("Install in ChatGPT");
+    expect(html.indexOf("Install in ChatGPT")).toBeLessThan(html.indexOf("ChatGPT manual setup"));
+    expect(html).not.toContain("not yet listed");
+  });
+
   it("accepts only local agent-context return paths", () => {
     expect(safeMcpReturnTo("/dashboard/agents/agent-1/review/review-1")).toBe(
       "/dashboard/agents/agent-1/review/review-1",

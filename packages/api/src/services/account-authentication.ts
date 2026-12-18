@@ -1,11 +1,14 @@
 import { hashAccountEmail } from "../lib/verified-email.js";
 import { isIdentityBanned, lockAuthenticationIdentity } from "./account-bans.js";
 import { randomUUID } from "node:crypto";
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import { getPostgresConstraintName } from "../lib/postgres-errors.js";
-import { getSafeDefaultDisplayName } from "../lib/display-name.js";
+import {
+  DEFAULT_GUEST_DISPLAY_NAME,
+  defaultGuestHandleForPublicId,
+} from "../lib/public-player-identity.js";
 import type {
   AuthenticationProviderName,
   VerifiedProviderEvidence,
@@ -65,6 +68,8 @@ const RETRYABLE_AUTH_CONSTRAINTS = new Set([
   "verified_email_claims_pkey",
   "verified_email_claims_active_user_id_unique",
   "users_pkey",
+  "users_public_id_unique",
+  "users_handle_lower_unique",
   "users_wallet_address_unique",
   "users_provider_safety_id_unique",
 ]);
@@ -474,11 +479,18 @@ async function resolveInTransaction(
       providerSafetyId = input.preferredProviderSafetyId;
     }
   }
+  let publicId = randomUUID();
+  while (publicId === userId) {
+    publicId = randomUUID();
+  }
+  const defaultHandle = await allocateDefaultGuestHandle(tx, publicId);
   const [createdUser] = await tx.insert(schema.users).values({
     id: userId,
+    publicId,
     providerSafetyId,
     walletAddress: projectedWalletAddress,
-    displayName: getSafeDefaultDisplayName({ walletAddress: projectedWalletAddress }),
+    displayName: DEFAULT_GUEST_DISPLAY_NAME,
+    handle: defaultHandle,
   }).returning();
 
   if (!createdUser) return { status: "support_blocked" };
@@ -498,6 +510,22 @@ function evidenceMatchesBinding(
   subject: string,
 ): boolean {
   return evidence.provider === provider && evidence.subject === subject;
+}
+
+async function allocateDefaultGuestHandle(
+  tx: AuthenticationTransaction,
+  publicId: string,
+): Promise<string> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const candidate = defaultGuestHandleForPublicId(publicId, attempt);
+    const existing = (await tx
+      .select({ id: schema.users.id })
+      .from(schema.users)
+      .where(sql`lower(${schema.users.handle}) = ${candidate}`)
+      .limit(1))[0];
+    if (!existing) return candidate;
+  }
+  throw new Error("Could not allocate default guest handle");
 }
 
 async function findCredential(

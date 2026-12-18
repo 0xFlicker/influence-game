@@ -88,7 +88,12 @@ export function AudioGenerationPanel({ root }: { root: string }) {
   const preview = useQuery({
     queryKey: ["admin", session.scope, `${root}/audio`],
     queryFn: ({ signal }) => session.read<Preview>(`${root}/audio`, signal),
-    refetchInterval: query => query.state.data?.tracks.some(track => ["queued", "running"].includes(track.status)) ? 3000 : false,
+    refetchInterval: (query) =>
+      query.state.error
+        ? false
+        : query.state.data?.tracks.some(track => ["queued", "running"].includes(track.status))
+          ? 3000
+          : false,
     refetchIntervalInBackground: false,
   });
 

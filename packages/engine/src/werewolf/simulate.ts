@@ -89,7 +89,7 @@ if ((values["budget-usd"] === undefined) !== (values["budget-ledger"] === undefi
 }
 const budgetUsd = values["budget-usd"] === undefined ? undefined : Number(values["budget-usd"]);
 if (values["budget-usd"] !== undefined && (!Number.isFinite(budgetUsd) || budgetUsd! <= 0)) throw new Error("--budget-usd must be positive");
-const allowedBudgetModels = ["openai:gpt-6-luna", "meta-muse:muse-spark-1.3-contributor"];
+const allowedBudgetModels = ["openai:gpt-6-luna", "meta-muse:muse-ember-1.1"];
 if (budgetUsd !== undefined && (!values["model-catalog"] || !allowedBudgetModels.includes(values["model-catalog"]))) {
   throw new Error(`Budgeted runs require --model-catalog ${allowedBudgetModels.join(" or ")}`);
 }
