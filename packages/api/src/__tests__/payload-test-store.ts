@@ -12,6 +12,17 @@ export class MemoryPayloadStore implements PayloadObjectStore {
     if (!bytes) throw new Error("Test payload missing");
     return Uint8Array.from(bytes);
   }
+  async binaryDownloadUrl(
+    ref: { key: string },
+    options: { contentType: string; expiresIn: number },
+  ) {
+    if (!this.objects.has(ref.key)) throw new Error("Test payload missing");
+    const params = new URLSearchParams({
+      contentType: options.contentType,
+      expiresIn: String(options.expiresIn),
+    });
+    return `https://test-payload.invalid/${ref.key}?${params.toString()}`;
+  }
 }
 export const testPayloadStore = new MemoryPayloadStore();
 setPayloadObjectStoreForTests(testPayloadStore);
