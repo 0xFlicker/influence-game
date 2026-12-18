@@ -338,6 +338,7 @@ export function createAgentProfileRoutes(db: DrizzleDB, options: AgentProfileRou
               ...(Array.isArray(body.sections) && body.sections.length ? { sections: body.sections as CharacterField[] } : {}),
               hasImage: Boolean(body.hasImage),
               editing: Boolean(body.editing),
+              authenticated: true,
               ...(typeof body.continuationToken === "string" ? { continuationToken: body.continuationToken } : {}),
               ownerKey: `user:${userId}`,
             },

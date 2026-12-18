@@ -85,15 +85,30 @@ export async function readAgentScreening(db: DrizzleDB, revisionId: string) {
       scores: result.category_scores,
     };
   }
-  const historicalModels =
-    job.policyVersion === SCREENING_POLICY_VERSION
-      ? []
-      : await Promise.all(
-          attempts.map(async (attempt) => {
-            const request = await readJson(attempt.request);
-            return typeof request.model === "string" ? request.model : null;
-          }),
-        );
+  const stageOrder = { moderation: 0, luna: 1, luna_collusion: 2 } as const;
+  const orderedAttempts = [...attempts].sort((a, b) => {
+    const timeDiff = Date.parse(a.createdAt) - Date.parse(b.createdAt);
+    if (Number.isFinite(timeDiff) && timeDiff !== 0) return timeDiff;
+    const stageDiff = stageOrder[a.stage] - stageOrder[b.stage];
+    if (stageDiff !== 0) return stageDiff;
+    return a.ordinal - b.ordinal;
+  });
+  const recordedModels = await Promise.all(
+    orderedAttempts.map(async (attempt) => {
+      const envelope = await readJson(attempt.request);
+      const evidence =
+        envelope?.evidence && typeof envelope.evidence === "object"
+          ? (envelope.evidence as { model?: unknown })
+          : null;
+      if (typeof evidence?.model === "string") return evidence.model;
+      return typeof envelope?.model === "string" ? envelope.model : null;
+    }),
+  );
+  const distinctModels = [
+    ...new Set(
+      recordedModels.filter((model): model is string => model !== null),
+    ),
+  ];
   return {
     id: job.id,
     mode:
@@ -103,15 +118,11 @@ export async function readAgentScreening(db: DrizzleDB, revisionId: string) {
     status: job.status,
     policyVersion: job.policyVersion,
     models:
-      job.policyVersion === SCREENING_POLICY_VERSION
-        ? [SCREENING_MODERATION_MODEL, SCREENING_LUNA_MODEL]
-        : [
-            ...new Set(
-              historicalModels.filter(
-                (model): model is string => model !== null,
-              ),
-            ),
-          ],
+      distinctModels.length > 0
+        ? distinctModels
+        : job.policyVersion === SCREENING_POLICY_VERSION
+          ? [SCREENING_MODERATION_MODEL, SCREENING_LUNA_MODEL]
+          : [],
     recommendation: job.recommendation,
     result: job.result,
     safetySignals,

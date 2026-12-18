@@ -270,6 +270,66 @@ describe("decodeAgentCreationTurn strict structured validation", () => {
     expect(decoded.profile?.visualDesign).toBe("Wears a cracked brass monocle.");
     expect(decoded.profile?.backstory).toBe(baseProfile.backstory);
   });
+
+  test("authenticated revise_image applies requested mixed soul + visual edits while preserving untouched fields", () => {
+    const decoded = decodeAgentCreationTurn(
+      JSON.stringify({
+        action: "revise_image",
+        reply: "Sharpened Mira's strategy and updating her hair to pastel lavender-blue.",
+        updatedFields: ["strategyStyle", "visualDesign"],
+        profile: {
+          ...baseProfile,
+          name: { source: "fixed", value: "Mira Vale" },
+          strategyStyle: "Control the swing vote quietly and flip alliances late.",
+          personality: "UNREQUESTED PERSONALITY REWRITE",
+          backstory: "UNREQUESTED BACKSTORY REWRITE",
+          visualDesign: "Pastel lavender-blue bob with playful hairclips.",
+        },
+      }),
+      {
+        allowedActions: ["update_character", "bring_to_life", "revise_image", "clarify"],
+        naming: { shortlist: ["Koji Sato"], userText: ["more strategic and pastel lavender-blue hair"], currentName: "Mira Vale" },
+        draft: baseProfile,
+        hasCharacter: true,
+        authenticated: true,
+      },
+    );
+
+    expect(decoded.action).toBe("revise_image");
+    expect(decoded.updatedFields).toEqual(["strategyStyle", "visualDesign"]);
+    expect(decoded.profile?.strategyStyle).toBe("Control the swing vote quietly and flip alliances late.");
+    expect(decoded.profile?.visualDesign).toBe("Pastel lavender-blue bob with playful hairclips.");
+    expect(decoded.profile?.personality).toBe(baseProfile.personality);
+    expect(decoded.profile?.backstory).toBe(baseProfile.backstory);
+  });
+
+  test("anonymous bring_to_life keeps soul fields verbatim even if model lists them in updatedFields", () => {
+    const decoded = decodeAgentCreationTurn(
+      JSON.stringify({
+        action: "bring_to_life",
+        reply: "Mira steps onto the stage.",
+        updatedFields: ["strategyStyle", "visualDesign"],
+        profile: {
+          ...baseProfile,
+          name: { source: "fixed", value: "Mira Vale" },
+          strategyStyle: "SHOULD NOT APPLY ANONYMOUSLY",
+          visualDesign: "Tailored cobalt jacket.",
+        },
+      }),
+      {
+        allowedActions: ["update_character", "bring_to_life", "clarify"],
+        naming: { shortlist: ["Koji Sato"], userText: ["cobalt jacket"], currentName: "Mira Vale" },
+        draft: baseProfile,
+        hasCharacter: true,
+        authenticated: false,
+      },
+    );
+
+    expect(decoded.action).toBe("bring_to_life");
+    expect(decoded.updatedFields).toEqual(["visualDesign"]);
+    expect(decoded.profile?.strategyStyle).toBe(baseProfile.strategyStyle);
+    expect(decoded.profile?.visualDesign).toBe("Tailored cobalt jacket.");
+  });
 });
 
 describe("runAgentCreationTurn Responses API, prompt caching, tools, and continuity", () => {

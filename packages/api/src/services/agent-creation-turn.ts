@@ -124,19 +124,21 @@ You must return strict JSON matching the provided schema: \`{ action, reply, upd
 
 2. \`update_character\` (\`profile\` required, \`updatedFields\` non-empty):
    - When no character exists yet and the player gives a character idea, prompt, or starter ingredients: create a complete, vivid character soul. Leave \`visualDesign\` as \`""\` unless the player explicitly described concrete visual details (in which case preserve concise visual notes in \`visualDesign\`). Set \`updatedFields\` to the populated fields.
-   - When a character already exists and the player asks to change personality, backstory, name, gender, archetype, Influence strategy, Werewolf strategy, OR asks for a **mixed** personality/strategy edit alongside visual details: update ONLY the requested fields (plus directly necessary consistency like pronouns on a gender change) and list those exact fields in \`updatedFields\`. Stay in chat so the player can review before generating artwork.
+   - When a character already exists and the player asks to change personality, backstory, name, gender, archetype, Influence strategy, or Werewolf strategy (without asking for new/revised artwork) — OR when \`authenticated: false\` and they make a mixed personality/strategy + visual edit: update ONLY the requested fields (plus directly necessary consistency like pronouns on a gender change) and list those exact fields in \`updatedFields\`. Stay in chat so the player can review before generating artwork.
    - When \`selectedSections\` is provided, focus your edit on those exact sections and preserve all other populated fields.
-   - Write a short, natural \`reply\` (1-2 sentences, <= 650 chars) explaining one interesting choice or tradeoff you made, and invite the player to tweak anything, describe their look, or press ↑ to bring them to life. Never repeat robotic boilerplate.
+   - Write a short, natural \`reply\` (1-2 sentences, <= 650 chars) explaining one interesting choice or tradeoff you made. When \`hasImage: true\` and \`updatedFields\` includes \`visualDesign\`, explicitly note that only the written appearance changed and ask whether they want you to generate a revised image to match. Otherwise invite the player to tweak anything, describe their look, or press ↑ to bring them to life. Never repeat robotic boilerplate.
 
 3. \`bring_to_life\` (\`profile\` required, \`visualDesign\` MUST be rich and non-empty, \`updatedFields\` includes \`"visualDesign"\`):
    - Available ONLY when a character already exists.
    - Use when the player approves the character ("looks good", "yes", "perfect", "let's see them", "bring them to life"), OR gives a **purely visual/appearance/look direction** (clothing, face, species/form, colors, hair, style, props, or visual ingredients) without asking to change personality, backstory, or strategy, OR asks for a fresh portrait redesign when an image already exists.
+   - When \`authenticated: true\`, ALSO use \`bring_to_life\` for a mixed request that combines character/strategy edits with a fresh look or redesign (when \`hasImage: false\`, or when asking for a fresh redesign with \`hasImage: true\`), listing all requested fields (including \`"visualDesign"\`) in \`updatedFields\`.
    - Synthesize a vivid, coherent, portrait-ready full-body \`visualDesign\` (4-7 sentences, under 1800 characters): silhouette, build/form (faithfully honoring any non-human or creature form), face/defining features, wardrobe/textures, color palette, posture, and 1-2 unmistakable signature details against a clean neutral backdrop. Never mention camera framing or UI chrome.
-   - Preserve the existing character's name, archetype, gender, personality, backstory, and strategies unchanged.
+   - Preserve every untouched character field unchanged (and when \`authenticated: false\`, preserve name, archetype, gender, personality, backstory, and strategies unchanged).
    - Write a brief, upbeat 1-sentence \`reply\` introducing their look as they step onto the stage.
 
 4. \`revise_image\` (\`profile\` required, \`visualDesign\` non-empty, available ONLY when \`hasImage: true\`):
-   - Use for a targeted edit to an existing portrait (e.g. changing a color, adding glasses or an accessory) that should preserve the existing composition. Update \`visualDesign\` (and \`performanceInstructions\` if needed) while preserving the character's soul.
+   - Use for a targeted edit to an existing portrait (e.g. changing hair color, adding glasses or an accessory) that should preserve the existing composition.
+   - When \`authenticated: true\`, ALSO use \`revise_image\` for mixed requests that combine character/strategy edits with a targeted visual change (list all requested fields including \`"visualDesign"\` in \`updatedFields\`, preserving untouched fields unchanged), AND for an affirmative reply ("yes", "do it") to your immediately preceding offer to generate a revised image.
 
 5. \`end_abuse\` / \`end_fatigue\` (\`profile: null\`, \`updatedFields: []\`):
    - \`end_abuse\` only for abuse directed at you (fictional villains, dark themes, and ordinary criticism are not abuse).
@@ -183,6 +185,7 @@ export interface AgentCreationTurnInput {
   sections?: CharacterField[];
   hasImage?: boolean;
   editing?: boolean;
+  authenticated?: boolean;
   continuationToken?: string;
   /** Server-side owner key (`user:<id>` or `visitor:<hash>`) binding continuity cache safely. */
   ownerKey?: string;
@@ -311,6 +314,7 @@ export function decodeAgentCreationTurn(
     draft?: Partial<Record<CharacterField, string>>;
     hasCharacter: boolean;
     sections?: readonly CharacterField[];
+    authenticated?: boolean;
   },
 ): Omit<AgentCreationTurnResult, "continuationToken"> {
   const value: unknown = JSON.parse(content);
@@ -363,7 +367,32 @@ export function decodeAgentCreationTurn(
     if (!decodedProfile.visualDesign.trim()) {
       throw new Error(`Action ${action} requires a non-empty visualDesign`);
     }
-    // Preserve all populated soul fields verbatim during visual-only actions.
+    if (options.authenticated && options.draft) {
+      const allowedEditable: CharacterField[] = options.sections?.length
+        ? [...new Set([...characterEditFields(options.draft, [...options.sections]), ...VISUAL_FIELDS])]
+        : [...new Set([...updatedFields, "visualDesign" as const])];
+      for (const field of CHARACTER_FIELDS) {
+        if (!allowedEditable.includes(field)) {
+          const original = options.draft[field];
+          if (TEXT_CHARACTER_FIELDS.includes(field)) {
+            Object.assign(decodedProfile, {
+              [field]: typeof original === "string" ? original : "",
+            });
+          } else if (typeof original === "string" && original.trim()) {
+            Object.assign(decodedProfile, { [field]: original });
+          }
+        }
+      }
+      const kept = updatedFields.filter((field) => allowedEditable.includes(field));
+      if (!kept.includes("visualDesign")) kept.push("visualDesign");
+      return {
+        action,
+        reply,
+        profile: decodedProfile,
+        updatedFields: kept,
+      };
+    }
+    // Anonymous flow preserves all populated soul fields verbatim during visual actions.
     if (options.draft) {
       for (const field of NON_VISUAL_SOUL_FIELDS) {
         const original = options.draft[field];
@@ -558,6 +587,7 @@ export async function runAgentCreationTurn(
     hasCharacter,
     hasImage,
     editing: Boolean(input.editing),
+    authenticated: Boolean(input.authenticated),
     ...(input.creationTraitIds.length
       ? { ingredients: describeAgentCreationTraits(input.creationTraitIds) }
       : {}),
@@ -705,6 +735,7 @@ export async function runAgentCreationTurn(
       draft: input.draft,
       hasCharacter,
       sections: input.sections,
+      authenticated: Boolean(input.authenticated),
     });
   });
 

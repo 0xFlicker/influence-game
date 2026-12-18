@@ -2803,7 +2803,7 @@ export function AgentForm({
         version: DRAFT_VERSION,
         savedAt: new Date().toISOString(),
         base: initialSnapshot,
-        current: currentSnapshot,
+        current: latestSnapshotRef.current,
         creationRequestId,
         baseContentRevisionId,
         referenceRequest: referenceRequest.current,
@@ -3922,12 +3922,17 @@ export function AgentForm({
                       return false;
                     }
                     const finalDesign = precomputedVisualDesign.trim();
+                    const latest = latestSnapshotRef.current;
+                    latestSnapshotRef.current = {
+                      ...latest,
+                      visualDesign: finalDesign,
+                    };
                     setVisualDesign(finalDesign);
                     await generateReference(
                       {
-                        name: name.trim() || "Contestant",
-                        personaKey: personaKey ?? "",
-                        performanceInstructions,
+                        name: latest.name.trim() || "Contestant",
+                        personaKey: latest.personaKey ?? "",
+                        performanceInstructions: latest.performanceInstructions,
                         visualDesign: finalDesign,
                       },
                       operation,
@@ -4519,8 +4524,17 @@ export function AgentForm({
                       Refine
                     </button>
                     <p className="mt-1 text-sm leading-6 text-white/45">
-                      Appearance, clothing and distinctive details shared by the
-                      portrait and full-body reference.
+                      {isEditing &&
+                      (visualDesign ?? null) !== (initialSnapshot.visualDesign ?? null) &&
+                      !imageFields.some(
+                        (field) =>
+                          JSON.stringify(currentSnapshot[field]) !==
+                          JSON.stringify(initialSnapshot[field]),
+                      ) &&
+                      !referenceBusy &&
+                      !candidateImage
+                        ? "Description updated — use Generate below if you want new artwork to match."
+                        : "Appearance, clothing and distinctive details used when generating artwork."}
                     </p>
                     <GrowingTextarea
                       id="agent-visual-design"
