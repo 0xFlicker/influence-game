@@ -1,4 +1,5 @@
-import { eq, inArray } from "drizzle-orm";
+import { randomUUID } from "node:crypto";
+import { and, desc, eq, inArray, isNull } from "drizzle-orm";
 import sharp from "sharp";
 import {
   portraitCropFromHead,
@@ -12,6 +13,8 @@ import { readJson, readPayload } from "./payload-storage.js";
 import { hasCharacterTransparency } from "./character-transparency.js";
 import { draftImageHash } from "./agent-draft-images.js";
 import { publishCharacterArtBytes, savedCharacterArtHash } from "./character-art-save.js";
+import { readVisualProfileImage } from "./visual-game-assets.js";
+import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 
 function sameArtworkUrl(left: string | null | undefined, right: string | null | undefined): boolean {
   if (!left || !right) return false;
@@ -225,4 +228,179 @@ export async function deriveTransparentAvatarsForBodyCutout(
   }
 
   return derivedCount;
+}
+
+/**
+ * Derive a transparent portrait for an accepted profile when its body cutout
+ * already completed before revision acceptance (e.g., while screening or
+ * moderation review was still pending). If a transient storage error occurs,
+ * reopens the matching ready cutout's `artSavedAt` so `savePendingCharacterArt`
+ * retries automatically.
+ */
+export async function deriveTransparentAvatarForAcceptedProfile(
+  db: DrizzleDB,
+  agentProfileId: string,
+): Promise<boolean> {
+  const [profile] = await db
+    .select()
+    .from(schema.agentProfiles)
+    .where(eq(schema.agentProfiles.id, agentProfileId));
+  if (!profile?.contentRevisionId || !profile.fullBodyReferenceUrl || !profile.avatarUrl) {
+    return false;
+  }
+
+  const [revision] = await db
+    .select({ snapshot: schema.agentContentRevisions.snapshot })
+    .from(schema.agentContentRevisions)
+    .where(eq(schema.agentContentRevisions.id, profile.contentRevisionId));
+  if (!revision) return false;
+
+  const snapshot = await readJson(revision.snapshot);
+  const assets = snapshot.assets as Record<string, string> | undefined;
+  const bodyUrl = profile.fullBodyReferenceUrl;
+  const bodyHash =
+    assets?.[bodyUrl]
+    ?? (profile.headPosition?.sourceUrl === bodyUrl ? profile.headPosition.sourceHash : null)
+    ?? draftImageHash(bodyUrl)
+    ?? savedCharacterArtHash(bodyUrl);
+  const avatarHash =
+    assets?.[profile.avatarUrl]
+    ?? draftImageHash(profile.avatarUrl)
+    ?? savedCharacterArtHash(profile.avatarUrl);
+  if (!bodyHash || !avatarHash || bodyHash === avatarHash) return false;
+
+  const [avatarAsset] = await db
+    .select({
+      isPublic: schema.agentContentAssets.isPublic,
+      transparentUrl: schema.agentContentAssets.transparentUrl,
+      bytes: schema.agentContentAssets.bytes,
+    })
+    .from(schema.agentContentAssets)
+    .where(eq(schema.agentContentAssets.hash, avatarHash));
+  if (!avatarAsset || !avatarAsset.isPublic || avatarAsset.transparentUrl) return false;
+  if (await hasCharacterTransparency(await readPayload(avatarAsset.bytes))) return false;
+
+  const [bodyAsset] = await db
+    .select({ transparentUrl: schema.agentContentAssets.transparentUrl })
+    .from(schema.agentContentAssets)
+    .where(eq(schema.agentContentAssets.hash, bodyHash));
+  const [readyCutout] = await db
+    .select({ id: schema.characterCutouts.id, recipe: schema.characterCutouts.recipe, image: schema.characterCutouts.image })
+    .from(schema.characterCutouts)
+    .where(
+      and(
+        eq(schema.characterCutouts.sourceHash, bodyHash),
+        eq(schema.characterCutouts.privateSource, false),
+        eq(schema.characterCutouts.status, "ready"),
+      ),
+    )
+    .orderBy(desc(schema.characterCutouts.createdAt))
+    .limit(1);
+
+  if (!bodyAsset?.transparentUrl && !readyCutout?.image) return false;
+
+  try {
+    const bodyBytes = readyCutout?.image
+      ? await readPayload(readyCutout.image)
+      : await readVisualProfileImage(bodyAsset!.transparentUrl!, { name: "", personaKey: "" }, { db });
+    const count = await deriveTransparentAvatarsForBodyCutout(db, {
+      bodyHash,
+      transparentBodyBytes: bodyBytes,
+      agentProfileIds: [agentProfileId],
+    });
+    return count > 0;
+  } catch (error) {
+    if (readyCutout?.id) {
+      const sourceKey = `sha256:${bodyHash}`;
+      await db
+        .insert(schema.characterCutoutDemands)
+        .values({
+          id: randomUUID(),
+          gameId: null,
+          agentProfileId,
+          playerId: agentProfileId,
+          sourceKey,
+          recipe: readyCutout.recipe,
+          cutoutId: readyCutout.id,
+        })
+        .onConflictDoNothing()
+        .catch(() => {});
+      await db
+        .update(schema.characterCutoutDemands)
+        .set({ cutoutId: readyCutout.id, error: null })
+        .where(
+          and(
+            isNull(schema.characterCutoutDemands.gameId),
+            eq(schema.characterCutoutDemands.agentProfileId, agentProfileId),
+            eq(schema.characterCutoutDemands.playerId, agentProfileId),
+            eq(schema.characterCutoutDemands.sourceKey, sourceKey),
+            eq(schema.characterCutoutDemands.recipe, readyCutout.recipe),
+          ),
+        )
+        .catch(() => {});
+      await db
+        .update(schema.characterCutouts)
+        .set({
+          artSavedAt: null,
+          saveError: error instanceof Error ? error.message.slice(0, 1000) : "Transparent portrait derivation pending retry",
+        })
+        .where(eq(schema.characterCutouts.id, readyCutout.id))
+        .catch(() => {});
+    }
+    console.error("[character-art] Accepted-profile portrait derivation scheduled for retry", {
+      agentProfileId,
+      bodyHash,
+      error,
+    });
+    return false;
+  }
+}
+
+/**
+ * Refresh cached public projections for waiting Influence and Werewolf games
+ * containing any of the given agent profiles.
+ */
+export async function refreshWaitingGamesForAgents(
+  db: DrizzleDB,
+  agentProfileIds: readonly string[],
+): Promise<number> {
+  const uniqueIds = [...new Set(agentProfileIds.filter(Boolean))];
+  if (uniqueIds.length === 0) return 0;
+
+  const [waitingInfluence, waitingWerewolf] = await Promise.all([
+    db
+      .selectDistinct({ gameId: schema.gamePlayers.gameId })
+      .from(schema.gamePlayers)
+      .innerJoin(schema.games, eq(schema.games.id, schema.gamePlayers.gameId))
+      .where(
+        and(
+          eq(schema.games.status, "waiting"),
+          inArray(schema.gamePlayers.agentProfileId, uniqueIds),
+        ),
+      ),
+    db
+      .selectDistinct({ gameId: schema.werewolfLobbySeats.gameId })
+      .from(schema.werewolfLobbySeats)
+      .innerJoin(schema.games, eq(schema.games.id, schema.werewolfLobbySeats.gameId))
+      .where(
+        and(
+          eq(schema.games.status, "waiting"),
+          inArray(schema.werewolfLobbySeats.agentProfileId, uniqueIds),
+        ),
+      ),
+  ]);
+
+  const waitingGameIds = [
+    ...new Set([
+      ...waitingInfluence.map((r) => r.gameId),
+      ...waitingWerewolf.map((r) => r.gameId),
+    ]),
+  ];
+  for (const gameId of waitingGameIds) {
+    await refreshPublicProjectionsBestEffort(db, {
+      kind: "game_changed",
+      gameId,
+    });
+  }
+  return waitingGameIds.length;
 }

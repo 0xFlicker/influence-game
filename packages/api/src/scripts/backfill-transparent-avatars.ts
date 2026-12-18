@@ -24,7 +24,7 @@
  *   bun dist/backfill-transparent-avatars.js
  */
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, inArray, isNotNull, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, isNotNull, isNull } from "drizzle-orm";
 import sharp from "sharp";
 import { closeDB, createDB, schema, waitForDatabaseReady, type DrizzleDB } from "../db/index.js";
 import { loadSsmEnvironmentIfConfigured } from "../lib/ssm-env-bootstrap.js";
@@ -37,6 +37,7 @@ import { CUTOUT_RECIPE, cutoutMode, prepareCutoutDemands } from "../services/cha
 import { readVisualProfileImage } from "../services/visual-game-assets.js";
 import {
   publishTransparentAvatarDerivative,
+  refreshWaitingGamesForAgents,
   resolvePortraitCropForBody,
 } from "../services/transparent-avatar-derivation.js";
 import { refreshPublicProjectionsBestEffort } from "../services/public-read-projections.js";
@@ -438,42 +439,7 @@ export async function runBackfillTransparentAvatars(
       summary.projectionsRefreshed += 1;
     }
 
-    const [waitingInfluence, waitingWerewolf] = await Promise.all([
-      db
-        .selectDistinct({ gameId: schema.gamePlayers.gameId })
-        .from(schema.gamePlayers)
-        .innerJoin(schema.games, eq(schema.games.id, schema.gamePlayers.gameId))
-        .where(
-          and(
-            eq(schema.games.status, "waiting"),
-            inArray(schema.gamePlayers.agentProfileId, uniqueUpdated),
-          ),
-        ),
-      db
-        .selectDistinct({ gameId: schema.werewolfLobbySeats.gameId })
-        .from(schema.werewolfLobbySeats)
-        .innerJoin(schema.games, eq(schema.games.id, schema.werewolfLobbySeats.gameId))
-        .where(
-          and(
-            eq(schema.games.status, "waiting"),
-            inArray(schema.werewolfLobbySeats.agentProfileId, uniqueUpdated),
-          ),
-        ),
-    ]);
-
-    const waitingGameIds = [
-      ...new Set([
-        ...waitingInfluence.map((r) => r.gameId),
-        ...waitingWerewolf.map((r) => r.gameId),
-      ]),
-    ];
-    for (const gameId of waitingGameIds) {
-      await refreshPublicProjectionsBestEffort(db, {
-        kind: "game_changed",
-        gameId,
-      });
-      summary.waitingGamesRefreshed += 1;
-    }
+    summary.waitingGamesRefreshed = await refreshWaitingGamesForAgents(db, uniqueUpdated);
   }
 
   return summary;

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +10,8 @@ import { payloadHash, storeBinary, storeJson } from "../services/payload-storage
 import { contentSnapshot } from "../services/agent-content-submissions.js";
 import { hasCharacterTransparency } from "../services/character-transparency.js";
 import { isSavedCharacterArt, publishCharacterArtBytes } from "../services/character-art-save.js";
+import * as publicProjections from "../services/public-read-projections.js";
+import * as storageLib from "../lib/storage.js";
 import { readAgentTransparentArtwork } from "../services/agent-transparent-bodies.js";
 import { readWerewolfCastingPlayers } from "../services/werewolf-cast.js";
 import {
@@ -18,11 +20,15 @@ import {
 } from "../services/public-agent-preview.js";
 import { buildPublicAgentArtworkSourceSnapshot } from "../services/public-profile-projections.js";
 import { werewolfReferenceMetadata } from "../services/werewolf-production.js";
+import { publishScreenedAgent } from "../services/agent-screening-publication.js";
+import { SCREENING_POLICY_VERSION } from "../services/agent-screening-policy.js";
 import {
   acceptCutout,
   claimCutout,
   CUTOUT_RECIPE,
+  enqueueCutout,
   reserveCutout,
+  savePendingCharacterArt,
 } from "../services/character-cutouts.js";
 import { readVisualProfileImage } from "../services/visual-game-assets.js";
 import {
@@ -328,4 +334,190 @@ test("backfill skips native-transparent avatars, enqueues missing cutouts, and a
     .from(schema.agentContentAssets)
     .where(eq(schema.agentContentAssets.hash, avatarHash));
   expect(isSavedCharacterArt(vesperAvatarAsset?.transparentUrl)).toBe(true);
+});
+
+test("transient portrait derivation failure leaves artSavedAt null for savePendingCharacterArt retry and refreshes waiting games on completion", async () => {
+  const userId = "user-retry-flow";
+  const agentId = "33333333-3333-4333-8333-333333333333";
+  const revisionId = "rev-retry-flow";
+  const waitingLobbyId = "ww-waiting-refresh-1";
+  await db.insert(schema.users).values({ id: userId });
+
+  const opaqueBody = await makeOpaqueImage(100, 150, { r: 130, g: 130, b: 130 });
+  const opaqueAvatar = await makeOpaqueImage(64, 64, { r: 131, g: 130, b: 130 });
+  const bodyHash = payloadHash(opaqueBody);
+  const avatarHash = payloadHash(opaqueAvatar);
+  const bodyUrl = `/api/agent-profiles/images/${bodyHash}`;
+  const avatarUrl = `/api/agent-profiles/images/${avatarHash}`;
+
+  await db.insert(schema.agentContentAssets).values([
+    { hash: bodyHash, isPublic: true, transparentUrl: null, bytes: await storeBinary(opaqueBody) },
+    { hash: avatarHash, isPublic: true, transparentUrl: null, bytes: await storeBinary(opaqueAvatar) },
+  ]);
+  await db.insert(schema.agentProfiles).values({
+    id: agentId,
+    userId,
+    name: "Retry Agent",
+    personality: "Persistent",
+    fullBodyReferenceUrl: bodyUrl,
+    avatarUrl,
+    portraitCrop: { sourceUrl: bodyUrl, x: 0.1, y: 0.05, width: 0.6, height: 0.4 },
+  });
+  const [profile] = await db.select().from(schema.agentProfiles).where(eq(schema.agentProfiles.id, agentId));
+  await db.insert(schema.agentContentRevisions).values({
+    id: revisionId,
+    agentProfileId: agentId,
+    userId,
+    fingerprint: "fp-retry",
+    snapshot: await storeJson({ ...contentSnapshot(profile!), assets: { [bodyUrl]: bodyHash, [avatarUrl]: avatarHash } }),
+  });
+  await db.update(schema.agentProfiles).set({ contentRevisionId: revisionId, latestContentRevisionId: revisionId }).where(eq(schema.agentProfiles.id, agentId));
+  await db.insert(schema.games).values({ id: waitingLobbyId, slug: "ww-waiting-refresh-1", gameKind: "werewolf", status: "waiting", config: "{}" });
+  await db.insert(schema.werewolfLobbySeats).values({ id: "seat-retry-1", gameId: waitingLobbyId, agentProfileId: agentId });
+
+  const job = await enqueueCutout(db, opaqueBody);
+  await db.insert(schema.characterCutoutDemands).values({
+    id: "demand-retry-1",
+    agentProfileId: agentId,
+    playerId: agentId,
+    sourceKey: `sha256:${bodyHash}`,
+    recipe: CUTOUT_RECIPE,
+    cutoutId: job.id,
+  });
+  const reserved = (await reserveCutout(db, job.id))!;
+  await claimCutout(db, job.id, reserved.token, CUTOUT_RECIPE);
+
+  // First save fails on the second storePublicCharacterImage call (the portrait upload)
+  const originalStore = storageLib.storePublicCharacterImage;
+  let uploadCalls = 0;
+  const storeSpy = spyOn(storageLib, "storePublicCharacterImage").mockImplementation(async (...args) => {
+    uploadCalls += 1;
+    if (uploadCalls === 2) throw new Error("Simulated transient S3 upload failure");
+    return originalStore(...args);
+  });
+  const refreshCalls: Array<Record<string, unknown>> = [];
+  const refreshSpy = spyOn(publicProjections, "refreshPublicProjectionsBestEffort").mockImplementation(async (_db, transition) => {
+    refreshCalls.push(transition as unknown as Record<string, unknown>);
+  });
+
+  try {
+    const transparentBody = await makeTransparentCharacterImage(100, 150);
+    expect(await acceptCutout(db, job.id, reserved.token, transparentBody)).toBe(true);
+
+    // Body published, but artSavedAt remains null with saveError recorded for automatic retry
+    const [afterFirst] = await db.select().from(schema.characterCutouts).where(eq(schema.characterCutouts.id, job.id));
+    expect(afterFirst?.artSavedAt).toBeNull();
+    expect(afterFirst?.saveError).toContain("Simulated transient S3 upload failure");
+
+    const [bodyAfterFirst] = await db.select().from(schema.agentContentAssets).where(eq(schema.agentContentAssets.hash, bodyHash));
+    expect(isSavedCharacterArt(bodyAfterFirst?.transparentUrl)).toBe(true);
+    const [avatarAfterFirst] = await db.select().from(schema.agentContentAssets).where(eq(schema.agentContentAssets.hash, avatarHash));
+    expect(avatarAfterFirst?.transparentUrl).toBeNull();
+
+    // Retry via savePendingCharacterArt succeeds and refreshes waiting lobby projection
+    storeSpy.mockRestore();
+    await savePendingCharacterArt(db);
+
+    const [afterRetry] = await db.select().from(schema.characterCutouts).where(eq(schema.characterCutouts.id, job.id));
+    expect(afterRetry?.artSavedAt).not.toBeNull();
+    expect(afterRetry?.saveError).toBeNull();
+
+    const [avatarAfterRetry] = await db.select().from(schema.agentContentAssets).where(eq(schema.agentContentAssets.hash, avatarHash));
+    expect(isSavedCharacterArt(avatarAfterRetry?.transparentUrl)).toBe(true);
+    expect(refreshCalls).toContainEqual({ kind: "game_changed", gameId: waitingLobbyId });
+  } finally {
+    storeSpy.mockRestore();
+    refreshSpy.mockRestore();
+  }
+});
+
+test("screening acceptance derives transparent portrait when body cutout completed before acceptance", async () => {
+  const userId = "user-screening-order";
+  const agentId = "44444444-4444-4444-8444-444444444444";
+  const revisionId = "rev-screening-order";
+  await db.insert(schema.users).values({ id: userId });
+
+  const opaqueBody = await makeOpaqueImage(100, 150, { r: 140, g: 140, b: 140 });
+  const opaqueAvatar = await makeOpaqueImage(64, 64, { r: 141, g: 140, b: 140 });
+  const bodyHash = payloadHash(opaqueBody);
+  const avatarHash = payloadHash(opaqueAvatar);
+  const bodyUrl = `/api/agent-profiles/images/${bodyHash}`;
+  const avatarUrl = `/api/agent-profiles/images/${avatarHash}`;
+  const portraitCrop = { sourceUrl: bodyUrl, x: 0.1, y: 0.05, width: 0.6, height: 0.4 };
+
+  // Brand-new agent awaiting screening: contentRevisionId is null and assets are not public yet
+  await db.insert(schema.agentContentAssets).values([
+    { hash: bodyHash, isPublic: false, transparentUrl: null, bytes: await storeBinary(opaqueBody) },
+    { hash: avatarHash, isPublic: false, transparentUrl: null, bytes: await storeBinary(opaqueAvatar) },
+  ]);
+  await db.insert(schema.agentProfiles).values({
+    id: agentId,
+    userId,
+    name: "Pending Newcomer",
+    personality: "Patient",
+    fullBodyReferenceUrl: null,
+    avatarUrl: null,
+    contentRevisionId: null,
+    latestContentRevisionId: null,
+  });
+  const [baseProfile] = await db.select().from(schema.agentProfiles).where(eq(schema.agentProfiles.id, agentId));
+  const pendingSnapshot = {
+    ...contentSnapshot({
+      ...baseProfile!,
+      fullBodyReferenceUrl: bodyUrl,
+      avatarUrl,
+      portraitCrop,
+    }),
+    assets: { [bodyUrl]: bodyHash, [avatarUrl]: avatarHash },
+  };
+  await db.insert(schema.agentContentRevisions).values({
+    id: revisionId,
+    agentProfileId: agentId,
+    userId,
+    fingerprint: "fp-pending-newcomer",
+    snapshot: await storeJson(pendingSnapshot),
+  });
+  await db.insert(schema.agentModerationReviews).values({
+    id: "review-pending-newcomer",
+    contentRevisionId: revisionId,
+    status: "pending",
+    held: true,
+    route: "ordinary",
+    version: 0,
+    flagged: false,
+  });
+  await db.insert(schema.agentScreenings).values({
+    id: "screening-pending-newcomer",
+    contentRevisionId: revisionId,
+    policyVersion: SCREENING_POLICY_VERSION,
+    status: "completed",
+    recommendation: "no_concern",
+  });
+  await db.update(schema.agentProfiles).set({ latestContentRevisionId: revisionId }).where(eq(schema.agentProfiles.id, agentId));
+
+  // Cutout completes BEFORE screening approves the revision
+  const job = await enqueueCutout(db, opaqueBody);
+  await db.insert(schema.characterCutoutDemands).values({
+    id: "demand-pending-newcomer",
+    agentProfileId: agentId,
+    playerId: agentId,
+    sourceKey: `sha256:${bodyHash}`,
+    recipe: CUTOUT_RECIPE,
+    cutoutId: job.id,
+  });
+  const reserved = (await reserveCutout(db, job.id))!;
+  await claimCutout(db, job.id, reserved.token, CUTOUT_RECIPE);
+  const transparentBody = await makeTransparentCharacterImage(100, 150);
+  expect(await acceptCutout(db, job.id, reserved.token, transparentBody)).toBe(true);
+
+  // Portrait is still withheld while revision is unaccepted
+  const [avatarBeforeApproval] = await db.select().from(schema.agentContentAssets).where(eq(schema.agentContentAssets.hash, avatarHash));
+  expect(avatarBeforeApproval?.transparentUrl).toBeNull();
+
+  // Screening approval publishes the revision and derives the transparent portrait from the ready body cutout
+  const published = await publishScreenedAgent(db, revisionId);
+  expect(published?.profile.contentRevisionId).toBe(revisionId);
+
+  const [avatarAfterApproval] = await db.select().from(schema.agentContentAssets).where(eq(schema.agentContentAssets.hash, avatarHash));
+  expect(isSavedCharacterArt(avatarAfterApproval?.transparentUrl)).toBe(true);
 });

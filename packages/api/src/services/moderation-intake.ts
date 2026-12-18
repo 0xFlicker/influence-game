@@ -20,6 +20,10 @@ import { lockRosterGamesInTransaction, reconcileOwnedProfileSeatsInLockedGame } 
 import { planModerationSelection } from "./moderation-selection.js";
 import { currentPublishedModelPreference } from "./model-lifecycle-settings.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
+import {
+  deriveTransparentAvatarForAcceptedProfile,
+  refreshWaitingGamesForAgents,
+} from "./transparent-avatar-derivation.js";
 
 type Tx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 type Reader = Pick<DrizzleDB, "select">;
@@ -505,7 +509,9 @@ export async function decideModerationReview(db: DrizzleDB, userId: string, inpu
   }
   const hash = sha256StableJson({ ...input, reason });
   let resolvedReviewId:string|null=null;
-  let projectionTransition: { kind: "agent_profile_updated" | "agent_visibility_changed"; agentId: string; ownerUserId: string } | null = null;
+  const postCommit: {
+    transition: { kind: "agent_profile_updated" | "agent_visibility_changed"; agentId: string; ownerUserId: string } | null;
+  } = { transition: null };
   const result=await write(db, userId, async (tx, _now, authority) => {
     const prior = await replay(tx, userId, input.actionId, hash);
     if (prior) return prior;
@@ -593,7 +599,7 @@ export async function decideModerationReview(db: DrizzleDB, userId: string, inpu
       heldRevisionIds: selection.heldIds, recovery, historicalMediaUnchanged: true, undoActionId: input.undoActionId ?? null };
     await tx.insert(actions).values({ id: input.actionId, actorId: userId, reviewId: input.reviewId, kind: input.undoActionId ? "undo" : input.action,
       cycle: updated!.cycle, requestHash: hash, reason, result });
-    projectionTransition = {
+    postCommit.transition = {
       kind: result.afterRevisionId === null ? "agent_visibility_changed" : "agent_profile_updated",
       agentId: profile.id,
       ownerUserId: profile.userId,
@@ -601,8 +607,15 @@ export async function decideModerationReview(db: DrizzleDB, userId: string, inpu
     return result;
   });
   if(resolvedReviewId)abortActiveOwnerLearningReview(resolvedReviewId);
-  if (projectionTransition) {
-    await refreshPublicProjectionsBestEffort(db, projectionTransition);
+  if (postCommit.transition) {
+    const derivedPortrait =
+      postCommit.transition.kind === "agent_profile_updated"
+        ? await deriveTransparentAvatarForAcceptedProfile(db, postCommit.transition.agentId)
+        : false;
+    await refreshPublicProjectionsBestEffort(db, postCommit.transition);
+    if (derivedPortrait && postCommit.transition.kind === "agent_profile_updated") {
+      await refreshWaitingGamesForAgents(db, [postCommit.transition.agentId]);
+    }
   }
   return result;
 }

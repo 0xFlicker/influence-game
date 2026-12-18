@@ -5,7 +5,10 @@ import { payloadHash, readPayload, type StoredPayload } from "./payload-storage.
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 import { readVisualProfileImage } from "./visual-game-assets.js";
 import { storeVisualArtifact } from "./visual-scene-store.js";
-import { deriveTransparentAvatarsForBodyCutout } from "./transparent-avatar-derivation.js";
+import {
+  deriveTransparentAvatarsForBodyCutout,
+  refreshWaitingGamesForAgents,
+} from "./transparent-avatar-derivation.js";
 
 export function isSavedCharacterArt(url: string | null | undefined): boolean {
   return savedCharacterArtHash(url) !== null;
@@ -66,43 +69,45 @@ export async function saveReadyCharacterArt(db: DrizzleDB, jobId: string) {
       return { saved: privateForms.length };
     }
     const transparentUrl = await publishCharacterArt(job.image);
-    await db.transaction(async tx => {
-      await tx.insert(schema.agentContentAssets).values({ hash: job.sourceHash, bytes: job.source, transparentUrl })
-        .onConflictDoUpdate({ target: schema.agentContentAssets.hash, set: { transparentUrl } });
-      await tx.update(schema.characterCutouts).set({ artSavedAt: new Date(), saveError: null }).where(eq(schema.characterCutouts.id, jobId));
-    });
+    await db
+      .insert(schema.agentContentAssets)
+      .values({ hash: job.sourceHash, bytes: job.source, transparentUrl })
+      .onConflictDoUpdate({ target: schema.agentContentAssets.hash, set: { transparentUrl } });
     const demands = await db
       .selectDistinct({
         agentProfileId: schema.characterCutoutDemands.agentProfileId,
         gameId: schema.characterCutoutDemands.gameId,
       })
       .from(schema.characterCutoutDemands)
-      .where(eq(schema.characterCutoutDemands.cutoutId, jobId))
-      .catch(() => []);
+      .where(eq(schema.characterCutoutDemands.cutoutId, jobId));
     const agentIds = [...new Set(demands.map((d) => d.agentProfileId).filter((v): v is string => Boolean(v)))];
     if (agentIds.length > 0) {
-      try {
-        const bodyBytes = await readPayload(job.image);
-        await deriveTransparentAvatarsForBodyCutout(db, {
-          bodyHash: job.sourceHash,
-          transparentBodyBytes: bodyBytes,
-          agentProfileIds: agentIds,
-        });
-      } catch (error) {
-        console.error("[character-art] Transparent portrait derivation deferred", { jobId: job.id, error });
-      }
+      const bodyBytes = await readPayload(job.image);
+      await deriveTransparentAvatarsForBodyCutout(db, {
+        bodyHash: job.sourceHash,
+        transparentBodyBytes: bodyBytes,
+        agentProfileIds: agentIds,
+      });
     }
+    await db
+      .update(schema.characterCutouts)
+      .set({ artSavedAt: new Date(), saveError: null })
+      .where(eq(schema.characterCutouts.id, jobId));
     for (const agentId of agentIds) {
       await refreshPublicProjectionsBestEffort(db, {
         kind: "agent_profile_updated",
         agentId,
       });
     }
-    for (const gameId of new Set(demands.map((d) => d.gameId).filter((v): v is string => Boolean(v)))) {
+    const demandGameIds = new Set(demands.map((d) => d.gameId).filter((v): v is string => Boolean(v)));
+    for (const gameId of demandGameIds) {
       await refreshPublicProjectionsBestEffort(db, {
         kind: "game_changed",
         gameId,
       });
+    }
+    if (agentIds.length > 0) {
+      await refreshWaitingGamesForAgents(db, agentIds);
     }
     return { saved: 1 };
   } catch (error) {
