@@ -1751,15 +1751,20 @@ export function AgentForm({
         setAiError("image_pending");
         throw new Error("An image request is already in progress for this draft.");
       }
+      const latest = latestSnapshotRef.current;
+      latestSnapshotRef.current = {
+        ...latest,
+        visualDesign: precomputed,
+      };
       setCreationTraitIds([]);
       if (!isEditing) {
         setRevealStageOpen(true);
       }
       await generateReference(
         {
-          name: name.trim() || "Contestant",
-          personaKey: personaKey ?? "",
-          performanceInstructions,
+          name: latest.name.trim() || "Contestant",
+          personaKey: latest.personaKey ?? "",
+          performanceInstructions: latest.performanceInstructions,
           visualDesign: precomputed,
         },
         "create",
@@ -1831,6 +1836,11 @@ export function AgentForm({
         : outcome.cause;
     }
     const finalDesign = outcome.visualDesign.trim();
+    const latest = latestSnapshotRef.current;
+    latestSnapshotRef.current = {
+      ...latest,
+      visualDesign: finalDesign,
+    };
     pendingVisualInputsRef.current = null;
     setVisualDesign(finalDesign);
     setCreationTraitIds([]);
@@ -1843,9 +1853,9 @@ export function AgentForm({
     }
     await generateReference(
       {
-        name: name.trim() || "Contestant",
-        personaKey: personaKey ?? "",
-        performanceInstructions,
+        name: latest.name.trim() || "Contestant",
+        personaKey: latest.personaKey ?? "",
+        performanceInstructions: latest.performanceInstructions,
         visualDesign: finalDesign,
       },
       "create",
@@ -1912,14 +1922,19 @@ export function AgentForm({
         }
 
         const finalDesign = resolvedDesign.trim();
+        const latest = latestSnapshotRef.current;
+        latestSnapshotRef.current = {
+          ...latest,
+          visualDesign: finalDesign,
+        };
         pendingVisualInputsRef.current = null;
         setCreationTraitIds([]);
         setVisualDesign(finalDesign);
         await generateReference(
           {
-            name: name.trim() || "Contestant",
-            personaKey: personaKey ?? "",
-            performanceInstructions,
+            name: latest.name.trim() || "Contestant",
+            personaKey: latest.personaKey ?? "",
+            performanceInstructions: latest.performanceInstructions,
             visualDesign: finalDesign,
           },
           "create",

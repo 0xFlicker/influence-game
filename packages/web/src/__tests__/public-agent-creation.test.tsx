@@ -659,3 +659,81 @@ test("late anonymous visual pre-pass resolving after unmount and consumption doe
   });
   expect(readPendingPostAuthAction("create:manage:none")).toBeNull();
 });
+
+test("signed-in mixed bring_to_life turn passes fresh name, archetype, and performance into first-image reveal", async () => {
+  dom.localStorage.setItem("influence_session", "test-session");
+  let turnIndex = 0;
+  let capturedVisualReferenceBody: Record<string, unknown> | null = null;
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith("/creation-turn") && init?.method === "POST") {
+      turnIndex += 1;
+      if (turnIndex === 1) {
+        return Response.json({
+          action: "update_character",
+          reply: "Drafted Mira Vale as a calm diplomat.",
+          updatedFields: ["name", "personaKey", "gender", "personality", "backstory", "strategyStyle", "werewolfStrategyStyle", "performanceInstructions"],
+          profile: {
+            name: "Mira Vale",
+            personaKey: "diplomat",
+            gender: "female",
+            personality: "Calm and observant.",
+            backstory: "Former envoy.",
+            strategyStyle: "Build trust early.",
+            werewolfStrategyStyle: "Track quiet alliances.",
+            performanceInstructions: "Measured calm posture.",
+            visualDesign: "",
+            introQuips: ["One.", "Two.", "Three."],
+          },
+        });
+      }
+      return Response.json({
+        action: "bring_to_life",
+        reply: "Renamed to Vesper Kane and stepping onto the stage.",
+        updatedFields: ["name", "personaKey", "performanceInstructions", "visualDesign"],
+        profile: {
+          name: "Vesper Kane",
+          personaKey: "strategic",
+          gender: "female",
+          personality: "Calm and observant.",
+          backstory: "Former envoy.",
+          strategyStyle: "Build trust early.",
+          werewolfStrategyStyle: "Track quiet alliances.",
+          performanceInstructions: "Sharp, clipped gestures.",
+          visualDesign: "Pastel lavender-blue bob in a tailored jacket.",
+          introQuips: ["One.", "Two.", "Three."],
+        },
+      });
+    }
+    if (path.endsWith("/visual-reference") && init?.method === "POST") {
+      capturedVisualReferenceBody = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+    }
+    return baseFetch(input, init);
+  }, { preconnect: originalFetch.preconnect });
+
+  const view = mount(undefined, { initialAuthenticated: true });
+  await waitFor(() =>
+    expect(view.getByLabelText("Message the character assistant").hasAttribute("disabled")).toBe(false),
+  );
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "Create a calm diplomat" },
+  });
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  await waitFor(() =>
+    expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Vale"),
+  );
+
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "Rename her Vesper Kane, make her strategic, and give her a pastel lavender-blue bob" },
+  });
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+
+  await waitFor(() => expect(capturedVisualReferenceBody).not.toBeNull());
+  expect(capturedVisualReferenceBody).toMatchObject({
+    name: "Vesper Kane",
+    personaKey: "strategic",
+    performanceInstructions: "Sharp, clipped gestures.",
+    visualDesign: "Pastel lavender-blue bob in a tailored jacket.",
+  });
+});
