@@ -10,8 +10,12 @@ api="${scope}-api"
 cleanup() {
   result=$?
   if [ "$result" -ne 0 ]; then
-    docker logs "$api" 2>/dev/null || true
-    docker logs "$db" 2>/dev/null || true
+    if docker inspect "$api" >/dev/null 2>&1; then
+      docker logs "$api" 2>&1 || true
+    fi
+    if docker inspect "$db" >/dev/null 2>&1; then
+      docker logs "$db" 2>&1 || true
+    fi
   fi
   docker rm -fv "$api" "$db" >/dev/null 2>&1 || true
   docker network rm "$scope" >/dev/null 2>&1 || true
@@ -87,6 +91,7 @@ for role in gateway game-worker; do
     -e PRIVY_APP_ID=image-check -e PRIVY_APP_SECRET=fixture-only \
     -e JWT_SECRET=provider-free-image-check-secret-only \
     -e ADMIN_ADDRESS=0x1111111111111111111111111111111111111111 \
+    -e MCP_OAUTH_RESOURCE_URI=https://image-check.example/mcp \
     -e MANAGED_AUTH_MODE=disabled -e INFLUENCE_API_STARTUP_MODE=validation \
     -e INFLUENCE_API_ROLE="$role" -e INFLUENCE_DEPLOYMENT_ENVIRONMENT=prod "$image" >/dev/null
   healthy=false
