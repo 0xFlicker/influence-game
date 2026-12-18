@@ -45,22 +45,22 @@ export function OnboardingSignupGate({
       <section
         aria-label="Create account to generate artwork"
         data-onboarding-signup-gate
-        className="mx-auto w-full max-w-xl px-4 py-6 sm:px-6 sm:py-10"
+        className="mx-auto w-full max-w-[28.5rem] px-3 py-3 sm:px-5 sm:py-5"
       >
-      <div className="mb-5 space-y-2 text-center">
-        <p className="text-xs font-medium uppercase tracking-[0.16em] text-amber-200/80">
+      <div className="mb-3 space-y-1 text-center">
+        <p className="text-[11px] font-medium uppercase tracking-[0.16em] text-amber-200/80">
           {archetypeLabel ? `${archetypeLabel} · Ready for artwork` : "Ready for artwork"}
         </p>
-        <h2 className="text-2xl font-semibold tracking-tight text-amber-50 sm:text-3xl">
+        <h2 className="text-xl font-semibold tracking-tight text-amber-50 sm:text-2xl">
           Bring {displayName} into The House
         </h2>
-        <p className="text-sm leading-6 text-white/70">
-          Create a free account (or sign in) to generate {displayName}&apos;s full-body portrait and enter Season 1.
+        <p className="text-xs leading-4 text-white/70 sm:text-sm sm:leading-5">
+          Create a free account (or sign in) to generate {displayName}&apos;s portrait and enter Season 1.
         </p>
         <div
           role="status"
           aria-live="polite"
-          className="inline-flex items-center gap-2 rounded-full border border-violet-300/25 bg-violet-400/10 px-3 py-1 text-xs text-violet-100/90"
+          className="inline-flex items-center gap-2 rounded-full border border-amber-200/25 bg-black/35 px-3 py-1 text-[11px] text-amber-100/90 sm:text-xs"
         >
           {visualPrepassStatus === "running" && (
             <>
@@ -97,7 +97,7 @@ export function OnboardingSignupGate({
           onInlineComplete={onComplete}
         />
       ) : (
-        <div className="influence-panel flex flex-col gap-3 rounded-xl p-6 text-center">
+        <div className="house-auth-panel flex flex-col gap-3 rounded-2xl p-5 text-center shadow-2xl">
           <button
             type="button"
             onClick={() => openCreateAccount()}
@@ -108,18 +108,18 @@ export function OnboardingSignupGate({
           <button
             type="button"
             onClick={() => openSignIn()}
-            className="influence-button-secondary min-h-11 rounded-lg px-4 text-sm"
+            className="influence-button-secondary min-h-11 rounded-lg px-4 text-sm font-medium"
           >
             Sign in to existing account
           </button>
         </div>
       )}
 
-      <div className="mt-4 flex justify-center">
+      <div className="mt-3 flex justify-center">
         <button
           type="button"
           onClick={onBackToLook}
-          className="min-h-11 px-3 text-sm text-white/70 underline-offset-4 hover:text-white hover:underline"
+          className="min-h-10 px-3 text-sm text-white/70 underline-offset-4 hover:text-amber-50 hover:underline"
         >
           ← Back to visual tags
         </button>

@@ -947,17 +947,27 @@ a {
 }
 
 .house-auth-backdrop {
-  background: rgba(9, 6, 14, .74);
+  background: rgba(9, 6, 14, .76);
   backdrop-filter: blur(12px);
 }
 .house-auth-panel {
-  border: 1px solid rgba(226, 190, 112, .35);
-  background: linear-gradient(180deg, rgba(22, 15, 34, .89), rgba(16, 12, 24, .98)), url('/agent-creation-hall.webp') center top / cover;
-  box-shadow: 0 24px 100px rgba(6, 3, 11, .6), 0 0 70px rgba(196, 145, 66, .09);
+  border: 1px solid rgba(226, 190, 112, .34);
+  background:
+    radial-gradient(circle at 50% 0%, rgba(226, 190, 112, .08), transparent 46%),
+    linear-gradient(180deg, rgba(22, 15, 34, .91), rgba(14, 10, 22, .985)),
+    url('/agent-creation-hall.webp') center top / cover;
+  box-shadow:
+    inset 0 1px 0 rgba(246, 224, 172, .14),
+    0 24px 100px rgba(6, 3, 11, .65),
+    0 0 70px rgba(196, 145, 66, .1);
 }
 .house-auth-panel .influence-field {
-  background-color: rgba(12, 8, 20, .65);
-  border-color: rgba(226, 190, 112, .25);
+  background-color: rgba(12, 8, 20, .68);
+  border-color: rgba(226, 190, 112, .24);
+}
+.house-auth-panel .influence-field:focus {
+  border-color: rgba(226, 190, 112, .62);
+  box-shadow: 0 0 0 3px rgba(226, 190, 112, .12);
 }
 
 /* Keep combined results readable in short viewports; the stage already contains the cast. */
