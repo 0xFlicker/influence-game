@@ -1,4 +1,5 @@
 import { savedCharacterArtHash } from "./character-art-save.js";
+import { draftImageHash } from "./agent-draft-images.js";
 import { championshipStandings } from "./championship-results.js";
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, or } from "drizzle-orm";
@@ -99,16 +100,23 @@ export async function readChampionship(db: DrizzleDB, idOrSlug: string, producer
   const [season] = seasonRows;
   // Resolve only public visual fields from the competition build, never the mutable profile.
   const builds = await Promise.all(frozenEntries.map(entry => readJson(entry.build)));
-  const hashFor = (build: FrozenCompetitionBuild) => build.artwork?.bodyHash ?? savedCharacterArtHash(build.character.fullBodyReferenceUrl);
-  const bodyHashes = builds.flatMap(build => { const hash = hashFor(build); return hash ? [hash] : []; });
-  const assets = bodyHashes.length ? await db.select({ hash: schema.agentContentAssets.hash, transparentUrl: schema.agentContentAssets.transparentUrl })
-    .from(schema.agentContentAssets).where(inArray(schema.agentContentAssets.hash, bodyHashes)) : [];
+  const bodyHashFor = (build: FrozenCompetitionBuild) => build.artwork?.bodyHash ?? savedCharacterArtHash(build.character.fullBodyReferenceUrl);
+  const avatarHashFor = (build: FrozenCompetitionBuild) => build.artwork?.avatarHash ?? draftImageHash(build.character.avatarUrl) ?? savedCharacterArtHash(build.character.avatarUrl);
+  const hashes = [...new Set(builds.flatMap(build => [bodyHashFor(build), avatarHashFor(build)].filter((hash): hash is string => Boolean(hash))))];
+  const assets = hashes.length ? await db.select({ hash: schema.agentContentAssets.hash, transparentUrl: schema.agentContentAssets.transparentUrl })
+    .from(schema.agentContentAssets).where(inArray(schema.agentContentAssets.hash, hashes)) : [];
   const transparentUrlByHash = new Map(assets.map(asset => [asset.hash, asset.transparentUrl]));
-  const entries = frozenEntries.map(({ build: _build, ...entry }, index) => ({ ...entry,
-    avatarUrl: builds[index]!.character.avatarUrl,
-    bodyUrl: builds[index]!.character.fullBodyReferenceUrl,
-    transparentBodyUrl: (() => { const hash = hashFor(builds[index]!); return hash ? transparentUrlByHash.get(hash) ?? null : null; })(),
-  }));
+  const entries = frozenEntries.map(({ build: _build, ...entry }, index) => {
+    const build = builds[index]!;
+    const bodyHash = bodyHashFor(build);
+    const avatarHash = avatarHashFor(build);
+    return {
+      ...entry,
+      avatarUrl: (avatarHash ? transparentUrlByHash.get(avatarHash) : null) ?? build.character.avatarUrl,
+      bodyUrl: build.character.fullBodyReferenceUrl,
+      transparentBodyUrl: bodyHash ? transparentUrlByHash.get(bodyHash) ?? null : null,
+    };
+  });
   return {
     standings: standings ? { ...standings, series: standings.series.map(({ ownerId: _owner, ...row }) => row) } : null,
     id: event.id, slug: event.slug, name: event.name, status: event.status, season, entries, matches,

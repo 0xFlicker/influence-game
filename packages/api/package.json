@@ -28,6 +28,7 @@
     "storage:cutover": "bun run src/scripts/migrate-storage-payloads.ts cutover",
     "voices:prepare-samples": "bun run src/scripts/prepare-voice-samples.ts",
     "cutouts:backfill": "bun run src/scripts/backfill-character-cutouts.ts",
+    "avatars:backfill-transparent": "bun run src/scripts/backfill-transparent-avatars.ts",
     "traces:purge": "bun run src/scripts/purge-private-traces.ts"
   },
   "dependencies": {

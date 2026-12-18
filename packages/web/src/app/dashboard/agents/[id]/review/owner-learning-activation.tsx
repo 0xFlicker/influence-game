@@ -68,7 +68,7 @@ export function OwnerLearningActivationView({
         <div className="olm-activation-copy">
           {agent && (
             <AgentAvatar
-              avatarUrl={agent.avatarUrl}
+              avatarUrl={agent.transparentAvatarUrl ?? agent.avatarUrl}
               personaKey={agent.personaKey}
               persona={agent.personaKey ?? "strategic"}
               name={agent.name}
@@ -123,7 +123,7 @@ export function OwnerLearningActivationView({
       <div className="olm-activation-copy">
         {agent && (
           <AgentAvatar
-            avatarUrl={agent.avatarUrl}
+            avatarUrl={agent.transparentAvatarUrl ?? agent.avatarUrl}
             personaKey={agent.personaKey}
             persona={agent.personaKey ?? "strategic"}
             name={agent.name}
