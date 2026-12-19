@@ -44,6 +44,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  await client.cancelQueries();
   await act(async () => cleanup());
   client.clear();
   dom.close();
@@ -245,6 +246,16 @@ test("PuzzlerPresentationStudio lets dropdown override initial ?match= param and
         ],
       });
     }
+    if (url.includes("/game-v3/presentation-revisions")) {
+      return Response.json({
+        versionDigest: "sha256:" + "f".repeat(64),
+        active: "original",
+        generation: 0,
+        revisions: [
+          { id: "original", label: "Original", sourceDigest: "sha256:" + "9".repeat(64), published: true, everPublished: true },
+        ],
+      });
+    }
     if (url.includes("/api/puzzler/game-1/source") && url.includes("revision=r1")) {
       return Response.json(proposalSource);
     }
@@ -253,6 +264,9 @@ test("PuzzlerPresentationStudio lets dropdown override initial ?match= param and
     }
     if (url.includes("/api/puzzler/game-2/source")) {
       return Response.json(match2Source);
+    }
+    if (url.includes("/api/puzzler/game-v3/source")) {
+      return Response.json({ ...source, gameId: "game-v3", versionDigest: "sha256:" + "f".repeat(64), sourceDigest: "sha256:" + "9".repeat(64) });
     }
     if (url.includes("/api/admin/puzzler/builds")) {
       const list: PuzzlerBuildList = {
@@ -320,4 +334,44 @@ test("PuzzlerPresentationStudio lets dropdown override initial ?match= param and
   const match2Option = await waitFor(() => mounted.getByRole("option", { name: /Match 2/i }));
   fireEvent.click(match2Option);
   await waitFor(() => expect(mounted.getByRole("combobox", { name: "Completed match" }).textContent).toContain("Match 2"));
+
+  // Switching to a new package version resets stale match/revision selections cleanly.
+  const version3: PuzzlerVersion = {
+    ...version,
+    digest: "sha256:" + "f".repeat(64),
+    version: 3,
+  };
+  const v3Match: PuzzlerRecordingSummary = { ...match, gameId: "game-v3", name: "V3 Match" };
+  mounted.rerender(
+    <QueryClientProvider client={client}>
+      <AdminSessionProvider scope="op-1">
+        <PuzzlerPresentationStudio
+          key={version3.digest}
+          slug="poisoned-chalice"
+          version={version3}
+          matches={[]}
+          loadingMatches
+          builds={[]}
+        />
+      </AdminSessionProvider>
+    </QueryClientProvider>,
+  );
+  expect(mounted.getByText(/Loading match recordings/i)).toBeDefined();
+
+  mounted.rerender(
+    <QueryClientProvider client={client}>
+      <AdminSessionProvider scope="op-1">
+        <PuzzlerPresentationStudio
+          key={version3.digest}
+          slug="poisoned-chalice"
+          version={version3}
+          matches={[v3Match]}
+          loadingMatches={false}
+          builds={[]}
+        />
+      </AdminSessionProvider>
+    </QueryClientProvider>,
+  );
+  await waitFor(() => expect(mounted.getByRole("combobox", { name: "Completed match" }).textContent).toContain("V3 Match"));
+  await waitFor(() => expect(mounted.getByRole("button", { name: /Annotate & mark up/i })).toBeDefined());
 });
