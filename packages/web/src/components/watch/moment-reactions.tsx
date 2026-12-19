@@ -49,6 +49,7 @@ export function MomentReactions({
   const [particles, setParticles] = useState<FloatingParticle[]>([]);
   const [announcement, setAnnouncement] = useState("");
   const nextIdRef = useRef(0);
+  const lastAnnouncementRef = useRef<{ sentiment: WatchMomentSentiment; count: number } | null>(null);
   const timersRef = useRef<Set<number>>(new Set());
 
   useEffect(() => {
@@ -70,7 +71,11 @@ export function MomentReactions({
       const driftOffsets = [-5, 4, -2, 6, -4, 2];
       const driftX = driftOffsets[id % driftOffsets.length] ?? 0;
       setParticles((prev) => [...prev.slice(-(MAX_ACTIVE_PARTICLES - 1)), { id, sentiment, driftX }]);
-      setAnnouncement(sentiment === "up" ? "Liked this moment" : "Disliked this moment");
+      const previous = lastAnnouncementRef.current;
+      const count = previous && previous.sentiment === sentiment ? previous.count + 1 : 1;
+      lastAnnouncementRef.current = { sentiment, count };
+      const baseAnnouncement = sentiment === "up" ? "Liked this moment" : "Disliked this moment";
+      setAnnouncement(count > 1 ? `${baseAnnouncement} (${count})` : baseAnnouncement);
       const timer = window.setTimeout(() => {
         timersRef.current.delete(timer);
         setParticles((prev) => prev.filter((item) => item.id !== id));

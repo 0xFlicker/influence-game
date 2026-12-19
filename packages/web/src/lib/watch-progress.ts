@@ -474,12 +474,17 @@ export async function sendWatchView(payload: WatchViewInput): Promise<void> {
 
 export async function sendWatchMomentReaction(
   payload: WatchMomentReactionInput,
-  options: { keepalive?: boolean } = {},
+  options: { keepalive?: boolean; tokenOverride?: string | null } = {},
 ): Promise<void> {
   try {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    const token = options.tokenOverride !== undefined ? options.tokenOverride : getAuthToken();
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
     await fetch(resolveApiUrl("/api/watch/moment-reaction"), {
       method: "POST",
-      headers: buildAuthHeaders(true),
+      headers,
       body: JSON.stringify(payload),
       keepalive: options.keepalive ?? true,
     });

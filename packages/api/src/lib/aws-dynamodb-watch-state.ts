@@ -47,6 +47,8 @@ export interface CloudMomentReactionWrite {
   audience: WatchAudience | null;
   playbackMode: WatchPlaybackMode;
   nowMs: number;
+  clientSessionId?: string | null;
+  clientSeq?: number | null;
 }
 
 export interface CloudMomentReactionRecord {
@@ -68,6 +70,8 @@ export interface CloudMomentReactionRecord {
   firstReactedAtMs: number;
   updatedAtMs: number;
   version: number;
+  clientSessionId?: string | null;
+  clientSeq?: number | null;
 }
 
 export interface CloudDirtyWatchGame {
@@ -314,6 +318,12 @@ function decodeReactionItem(item: DdbItem | undefined): CloudMomentReactionRecor
     firstReactedAtMs,
     updatedAtMs,
     version: Math.max(0, Math.round(readNum(item, "version") ?? 0)),
+    ...(readStr(item, "clientSessionId") !== null && readNum(item, "clientSeq") !== null
+      ? {
+          clientSessionId: readStr(item, "clientSessionId"),
+          clientSeq: Math.max(1, Math.round(readNum(item, "clientSeq")!)),
+        }
+      : {}),
   };
 }
 
@@ -582,6 +592,23 @@ export function createAwsSigV4WatchStateTransport(
           ConsistentRead: true,
         });
         const existing = decodeReactionItem(existingResult.Item);
+        const incomingSessionId = record.clientSessionId ?? null;
+        const incomingSeq = typeof record.clientSeq === "number" ? record.clientSeq : null;
+        if (
+          existing
+          && incomingSessionId !== null
+          && incomingSeq !== null
+          && existing.clientSessionId === incomingSessionId
+          && typeof existing.clientSeq === "number"
+          && incomingSeq <= existing.clientSeq
+        ) {
+          // Ignore stale out-of-order request from the same browser mount (e.g., delayed
+          // in-flight burst arriving after a newer teardown keepalive burst).
+          return {
+            sentiment: existing.sentiment,
+            tapCount: existing.tapCount,
+          };
+        }
         const hasExistingRow = Boolean(existingResult.Item);
         const existingVersion = readNum(existingResult.Item, "version");
         const nextVersion = (existingVersion ?? 0) + 1;
@@ -623,6 +650,10 @@ export function createAwsSigV4WatchStateTransport(
         if (record.previousCueKey) item.previousCueKey = { S: record.previousCueKey };
         if (record.cueDurationMs !== null) item.cueDurationMs = { N: String(record.cueDurationMs) };
         if (record.audience) item.audience = { S: record.audience };
+        if (incomingSessionId !== null && incomingSeq !== null) {
+          item.clientSessionId = { S: incomingSessionId };
+          item.clientSeq = { N: String(incomingSeq) };
+        }
 
         const dirtyReactionItem: DdbItem = {
           ...item,

@@ -1022,4 +1022,88 @@ describe("DynamoDB watch state transport", () => {
     expect(await transport.clearDirtyGameReactionIfUnchanged("g-retry", "ch-1", "vh-1", 2)).toBe(true);
     expect((await transport.listDirtyGameReactionsPage("g-retry")).items).toEqual([]);
   });
+
+  test("recordMomentReaction ignores stale out-of-order bursts from the same clientSessionId while allowing new sessions", async () => {
+    const fake = createFakeDynamoFetch();
+    const transport = createAwsSigV4WatchStateTransport(
+      { region: "us-west-1", tableName: "HouseWatchState-test" },
+      { resolveCredentials: MOCK_CREDS, fetchFn: fake.fetchFn, sleepMs: async () => {} },
+    );
+
+    // Newer keepalive teardown burst (seq=2, down) arrives first.
+    const newer = await transport.recordMomentReaction({
+      gameId: "g-order",
+      gameKind: "influence",
+      cueHash: "ch-order",
+      viewerKeyHash: "vh-order",
+      userId: "u1",
+      cueKey: "r1:1",
+      previousCueKey: null,
+      sentiment: "down",
+      tapCount: 1,
+      elapsedMs: 500,
+      cueDurationMs: 4000,
+      boundaryDistanceMs: 500,
+      activePart: "speech",
+      audience: null,
+      playbackMode: "replay",
+      nowMs: 10_000,
+      clientSessionId: "sess-mount-1",
+      clientSeq: 2,
+    });
+    expect(newer).toEqual({ sentiment: "down", tapCount: 1 });
+
+    // Delayed earlier in-flight burst (seq=1, up) from the SAME mount arrives late -> ignored.
+    const stale = await transport.recordMomentReaction({
+      gameId: "g-order",
+      gameKind: "influence",
+      cueHash: "ch-order",
+      viewerKeyHash: "vh-order",
+      userId: "u1",
+      cueKey: "r1:1",
+      previousCueKey: null,
+      sentiment: "up",
+      tapCount: 3,
+      elapsedMs: 200,
+      cueDurationMs: 4000,
+      boundaryDistanceMs: 200,
+      activePart: "speech",
+      audience: null,
+      playbackMode: "replay",
+      nowMs: 10_500,
+      clientSessionId: "sess-mount-1",
+      clientSeq: 1,
+    });
+    expect(stale).toEqual({ sentiment: "down", tapCount: 1 });
+
+    const statsAfterStale = await transport.readGameStats("g-order");
+    expect(statsAfterStale?.downReactionCount).toBe(1);
+    expect(statsAfterStale?.upReactionCount).toBe(0);
+
+    // A fresh browser mount (different clientSessionId, seq=1) CAN change sentiment normally.
+    const nextMount = await transport.recordMomentReaction({
+      gameId: "g-order",
+      gameKind: "influence",
+      cueHash: "ch-order",
+      viewerKeyHash: "vh-order",
+      userId: "u1",
+      cueKey: "r1:1",
+      previousCueKey: null,
+      sentiment: "up",
+      tapCount: 2,
+      elapsedMs: 600,
+      cueDurationMs: 4000,
+      boundaryDistanceMs: 600,
+      activePart: "speech",
+      audience: null,
+      playbackMode: "replay",
+      nowMs: 11_000,
+      clientSessionId: "sess-mount-2",
+      clientSeq: 1,
+    });
+    expect(nextMount).toEqual({ sentiment: "up", tapCount: 2 });
+    const statsAfterNewMount = await transport.readGameStats("g-order");
+    expect(statsAfterNewMount?.upReactionCount).toBe(1);
+    expect(statsAfterNewMount?.downReactionCount).toBe(0);
+  });
 });

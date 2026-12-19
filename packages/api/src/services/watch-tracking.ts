@@ -531,6 +531,8 @@ export async function recordWatchMomentReaction(
         audience: input.audience ?? null,
         playbackMode: input.playbackMode,
         nowMs,
+        clientSessionId: input.clientSessionId ?? null,
+        clientSeq: input.clientSeq ?? null,
       });
       return { recorded: true, sentiment: result.sentiment, tapCount: result.tapCount };
     } catch (error) {
@@ -590,6 +592,20 @@ export async function recordWatchMomentReaction(
         return { capped: true as const };
       }
     }
+    if (
+      existing
+      && input.clientSessionId
+      && typeof input.clientSeq === "number"
+      && existing.clientSessionId === input.clientSessionId
+      && existing.clientSeq !== null
+      && input.clientSeq <= existing.clientSeq
+    ) {
+      return {
+        capped: false as const,
+        sentiment: existing.sentiment,
+        tapCount: existing.tapCount,
+      };
+    }
     const previousSentiment = existing?.sentiment ?? null;
     const nextTapCount = existing && existing.sentiment === input.sentiment
       ? Math.min(WATCH_MAX_TAPS_PER_CUE, existing.tapCount + input.tapCount)
@@ -615,6 +631,8 @@ export async function recordWatchMomentReaction(
         playbackMode: input.playbackMode,
         firstReactedAtMs: existing?.firstReactedAtMs ?? nowMs,
         updatedAtMs: nowMs,
+        clientSessionId: input.clientSessionId ?? null,
+        clientSeq: input.clientSeq ?? null,
       })
       .onConflictDoUpdate({
         target: [
@@ -634,6 +652,8 @@ export async function recordWatchMomentReaction(
           audience: input.audience ?? null,
           playbackMode: input.playbackMode,
           updatedAtMs: nowMs,
+          clientSessionId: input.clientSessionId ?? null,
+          clientSeq: input.clientSeq ?? null,
         },
       });
 

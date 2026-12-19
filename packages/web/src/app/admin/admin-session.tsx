@@ -106,6 +106,7 @@ export function adminAccessResource(url: string): string {
     ?? url.match(/^\/api\/admin\/production\/games\/[^/]+/)?.[0]
     ?? url.match(/^\/api\/games\/[^/]+\/cuts(?=\/|$)/)?.[0]
     ?? url.match(/^\/api\/admin\/werewolf\/[^/]+/)?.[0]
+    ?? url.match(/^\/api\/admin\/werewolf(?=\?|$)/)?.[0]
     ?? url.match(/^\/api\/admin\/games\/[^/]+\/visual/)?.[0]
     ?? url;
 }

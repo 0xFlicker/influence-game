@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { renderToString } from "react-dom/server";
 import type { WatchProgressRecord } from "@influence/engine/watch-tracking";
@@ -17,6 +18,7 @@ import { GameCard } from "../components/games/game-card";
 import { PresentationDirector, type WatchCue, type WatchPolicy } from "../components/watch/watch-director";
 import {
   useInitialWatchProgress,
+  useMomentReactionBatcher,
   useWatchProgressTracking,
 } from "../components/watch/use-watch-tracking";
 import { DramaticReplayViewer } from "../app/games/[slug]/components/dramatic-replay-viewer";
@@ -1077,6 +1079,129 @@ describe("MomentReactions and GameCard progress bar markup", () => {
       expect(seenDomSnapshots.some((text) => text.includes("LATE_LIVE_SPOILER_ELIMINATION") || text.includes("VOTE PHASE"))).toBe(false);
       expect(container.textContent ?? "").toContain("Round 1");
 
+      // UC-04: Consecutive keyboard/click activations of the same thumb produce distinct
+      // sr-only live-region announcements while keeping buttons stateless with no visible toast.
+      const a11yReactions: string[] = [];
+      await act(async () => {
+        root.render(<MomentReactions onReact={(s) => a11yReactions.push(s)} />);
+      });
+      const a11yUp = container.querySelector('[data-moment-reaction="up"]') as HTMLButtonElement;
+      const a11yDown = container.querySelector('[data-moment-reaction="down"]') as HTMLButtonElement;
+      const statusRegion = container.querySelector('[role="status"]') as HTMLElement;
+      expect(a11yUp.getAttribute("aria-pressed")).toBeNull();
+      expect(statusRegion.className).toContain("sr-only");
+      const announcements: string[] = [];
+      for (let i = 0; i < 3; i++) {
+        await act(async () => {
+          a11yUp.focus();
+          a11yUp.dispatchEvent(new Event("keydown", { bubbles: true }));
+          a11yUp.click();
+        });
+        announcements.push(statusRegion.textContent ?? "");
+      }
+      expect(announcements).toEqual([
+        "Liked this moment",
+        "Liked this moment (2)",
+        "Liked this moment (3)",
+      ]);
+      await act(async () => {
+        a11yDown.focus();
+        a11yDown.dispatchEvent(new Event("keydown", { bubbles: true }));
+        a11yDown.click();
+      });
+      expect(statusRegion.textContent).toBe("Disliked this moment");
+      await act(async () => {
+        a11yDown.click();
+      });
+      expect(statusRegion.textContent).toBe("Disliked this moment (2)");
+      expect(a11yReactions).toEqual(["up", "up", "up", "down", "down"]);
+
+      // UC-02: Delayed first submission + opposite sentiment + immediate pagehide MUST deliver
+      // both bursts with keepalive=true and strictly increasing clientSeq for the same clientSessionId,
+      // and MUST also drain queued bursts waiting behind an in-flight request.
+      const reactionFetches: Array<{ body: Record<string, unknown>; keepalive: boolean | undefined }> = [];
+      let resolveDelayedFirst: (() => void) | null = null;
+      let fetchCallIdx = 0;
+      globalThis.fetch = Object.assign(
+        (input: string | URL | Request, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          if (url.includes("/api/watch/moment-reaction")) {
+            const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+            reactionFetches.push({ body: parsed, keepalive: init?.keepalive });
+            fetchCallIdx += 1;
+            if (fetchCallIdx === 1) {
+              return new Promise<Response>((resolve) => {
+                resolveDelayedFirst = () =>
+                  resolve(new Response(JSON.stringify({ recorded: true }), { status: 200 }));
+              });
+            }
+            return Promise.resolve(new Response(JSON.stringify({ recorded: true }), { status: 200 }));
+          }
+          return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+        },
+        { preconnect: originalFetch.preconnect },
+      ) as typeof fetch;
+
+      const rxDirector = new PresentationDirector<WatchCue>({ policy, followTail: false });
+      rxDirector.load([
+        { key: "rx-cue-0", baseDurationMs: 4000 },
+        { key: "rx-cue-1", baseDurationMs: 4000 },
+      ]);
+      function ReactionBatcherHarness() {
+        const react = useMomentReactionBatcher({
+          enabled: true,
+          director: rxDirector,
+          gameId: "g-rx-order",
+          gameKind: "influence",
+          playbackMode: "replay",
+          getActivePart: () => "speech",
+        });
+        return (
+          <div>
+            <button type="button" data-rx-btn="up" onClick={() => react("up")}>up</button>
+            <button type="button" data-rx-btn="down" onClick={() => react("down")}>down</button>
+          </div>
+        );
+      }
+      await act(async () => {
+        root.render(<ReactionBatcherHarness />);
+      });
+      const rxUpBtn = container.querySelector('[data-rx-btn="up"]') as HTMLButtonElement;
+      const rxDownBtn = container.querySelector('[data-rx-btn="down"]') as HTMLButtonElement;
+      // Tap up (pending), then immediately tap down (flushes up in-flight & delayed; down sits pending),
+      // then move to cue-1 and tap up (queues down behind delayed up, cue-1 up pending), then pagehide!
+      await act(async () => {
+        rxUpBtn.click();
+        rxDownBtn.click();
+        rxDirector.seek(1, 0);
+        rxUpBtn.click();
+      });
+      // Only the first delayed request is currently dispatched while the others are queued/pending.
+      expect(reactionFetches).toHaveLength(1);
+      expect(reactionFetches[0]!.keepalive).toBe(true);
+      expect(reactionFetches[0]!.body).toMatchObject({ cueKey: "rx-cue-0", sentiment: "up", clientSeq: 1 });
+
+      // Immediate pagehide while first submission is still unresolved drains both queued & pending synchronously.
+      await act(async () => {
+        window.dispatchEvent(new Event("pagehide"));
+      });
+      expect(reactionFetches).toHaveLength(3);
+      expect(reactionFetches.every((req) => req.keepalive === true)).toBe(true);
+      const sessionIds = new Set(reactionFetches.map((req) => req.body.clientSessionId));
+      expect(sessionIds.size).toBe(1);
+      expect(reactionFetches.map((req) => [req.body.cueKey, req.body.sentiment, req.body.clientSeq])).toEqual([
+        ["rx-cue-0", "up", 1],
+        ["rx-cue-0", "down", 2],
+        ["rx-cue-1", "up", 3],
+      ]);
+      // Resolving the delayed first request afterward must not duplicate any already-drained bursts.
+      await act(async () => {
+        resolveDelayedFirst?.();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(reactionFetches).toHaveLength(3);
+
       await act(async () => {
         root.unmount();
       });
@@ -1092,5 +1217,153 @@ describe("MomentReactions and GameCard progress bar markup", () => {
       }
       await dom.close();
     }
+  });
+
+  test("enforces aggregate 10-tap cap per cue across sentiments and joins watch_moment_reacted to watch_id, position, and canonical game_id for Influence and Werewolf", () => {
+    const result = Bun.spawnSync(
+      [
+        process.execPath,
+        "-e",
+        `
+          import { mock } from "bun:test";
+          import { strict as assert } from "node:assert";
+          import { Window } from "happy-dom";
+
+          const dom = new Window({ url: "http://localhost/games/test-match" });
+          for (const name of ["window", "document", "navigator", "localStorage", "sessionStorage", "HTMLElement", "Node", "Event"]) {
+            Object.defineProperty(globalThis, name, { configurable: true, value: name === "window" ? dom : dom[name] });
+          }
+
+          const analyticsEvents = [];
+          mock.module("@/lib/product-analytics", () => ({
+            analyticsActive: () => true,
+            analyticsTelemetryActive: () => true,
+            getConversionSessionId: () => undefined,
+            captureRequestFailure: () => {},
+            markReportedRequest: () => {},
+            analyticsOperation: () => null,
+            measureProductRequest: (_op, request) => request(),
+            subscribeAnalyticsActivity: () => () => {},
+            captureProductEvent: (event, properties) => {
+              analyticsEvents.push({ event, properties });
+            },
+          }));
+
+          const firstPartyRequests = [];
+          globalThis.fetch = async (input, init) => {
+            const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            if (url.includes("/api/watch/moment-reaction")) {
+              firstPartyRequests.push({
+                body: JSON.parse(String(init?.body ?? "{}")),
+                keepalive: init?.keepalive,
+              });
+            }
+            return new Response(JSON.stringify({ recorded: true }), { status: 200 });
+          };
+
+          const { createElement } = await import("react");
+          const { render, act, cleanup } = await import("@testing-library/react");
+          const { PresentationDirector } = await import("./src/components/watch/watch-director");
+          const { useWatchAnalytics } = await import("./src/components/watch/use-watch-analytics");
+          const { useMomentReactionBatcher } = await import("./src/components/watch/use-watch-tracking");
+
+          const policy = {
+            position: (cue) => cue.pos,
+            speech: () => null,
+            isCatchUp: () => false,
+            acceptAtWatermark: () => true,
+            reconcile: (cues) => cues,
+          };
+
+          // 1. Influence: UUID game_id in both first-party & PostHog, matching watch_id + position,
+          //    AND mixed-sentiment aggregate 10-tap cap (6 up + 6 down => 6 up + 4 down = 10 total).
+          const infDirector = new PresentationDirector({ policy, followTail: false });
+          infDirector.load([{ key: "inf:cue:7", baseDurationMs: 5000, pos: 7 }]);
+          let infReact = null;
+          function InfluenceHarness() {
+            const getWatchId = useWatchAnalytics(infDirector, "inf-uuid-123", "influence", "replay");
+            infReact = useMomentReactionBatcher({
+              enabled: true,
+              director: infDirector,
+              gameId: "inf-uuid-123",
+              analyticsGameId: "inf-uuid-123",
+              getWatchId,
+              gameKind: "influence",
+              playbackMode: "replay",
+              getActivePart: () => "speech",
+            });
+            return null;
+          }
+          await act(async () => { render(createElement(InfluenceHarness)); });
+          await act(async () => {
+            for (let i = 0; i < 6; i++) infReact("up");
+            for (let i = 0; i < 6; i++) infReact("down");
+            window.dispatchEvent(new dom.Event("pagehide"));
+          });
+          await act(async () => cleanup());
+
+          const infOpened = analyticsEvents.find((e) => e.event === "watch_opened" && e.properties.game_kind === "influence");
+          assert.ok(infOpened && typeof infOpened.properties.watch_id === "string");
+          const infReactions = analyticsEvents.filter((e) => e.event === "watch_moment_reacted" && e.properties.game_kind === "influence");
+          const infFirstParty = firstPartyRequests.filter((r) => r.body.gameKind === "influence");
+          assert.equal(infReactions.length, 2);
+          assert.equal(infFirstParty.length, 2);
+          assert.equal(infFirstParty.reduce((sum, r) => sum + r.body.tapCount, 0), 10);
+          assert.equal(infReactions.reduce((sum, e) => sum + e.properties.tap_count, 0), 10);
+          assert.deepEqual(infFirstParty.map((r) => [r.body.sentiment, r.body.tapCount]), [["up", 6], ["down", 4]]);
+          for (const ev of infReactions) {
+            assert.equal(ev.properties.game_id, "inf-uuid-123");
+            assert.equal(ev.properties.watch_id, infOpened.properties.watch_id);
+            assert.equal(ev.properties.position, 7);
+          }
+
+          // 2. Werewolf: UUID gameId for first-party persistence, slug game_id for PostHog,
+          //    matching watch_id and canonical cursor position.
+          const wolfDirector = new PresentationDirector({ policy, followTail: false });
+          wolfDirector.load([{ key: "wolf:mystery:14", baseDurationMs: 4000, pos: 14 }]);
+          let wolfReact = null;
+          function WerewolfHarness() {
+            const getWatchId = useWatchAnalytics(wolfDirector, "shadow-hollow-slug", "werewolf", "live");
+            wolfReact = useMomentReactionBatcher({
+              enabled: true,
+              director: wolfDirector,
+              gameId: "wolf-uuid-999",
+              analyticsGameId: "shadow-hollow-slug",
+              getWatchId,
+              gameKind: "werewolf",
+              playbackMode: "live",
+              audience: "mystery",
+              getActivePart: () => "speech",
+            });
+            return null;
+          }
+          await act(async () => { render(createElement(WerewolfHarness)); });
+          await act(async () => {
+            wolfReact("up");
+            wolfReact("up");
+            window.dispatchEvent(new dom.Event("pagehide"));
+          });
+          await act(async () => cleanup());
+
+          const wolfOpened = analyticsEvents.find((e) => e.event === "watch_opened" && e.properties.game_kind === "werewolf");
+          assert.ok(wolfOpened && typeof wolfOpened.properties.watch_id === "string");
+          const wolfReaction = analyticsEvents.find((e) => e.event === "watch_moment_reacted" && e.properties.game_kind === "werewolf");
+          const wolfFirstParty = firstPartyRequests.find((r) => r.body.gameKind === "werewolf");
+          assert.equal(wolfFirstParty.body.gameId, "wolf-uuid-999");
+          assert.equal(wolfFirstParty.body.tapCount, 2);
+          assert.equal(wolfReaction.properties.game_id, "shadow-hollow-slug");
+          assert.equal(wolfReaction.properties.watch_id, wolfOpened.properties.watch_id);
+          assert.equal(wolfReaction.properties.position, 14);
+          assert.equal(wolfReaction.properties.audience, "mystery");
+          assert.equal(wolfReaction.properties.watch_mode, "live");
+
+          await dom.close();
+          process.exit(0);
+        `,
+      ],
+      { cwd: resolve(import.meta.dir, "../.."), stdout: "pipe", stderr: "pipe" },
+    );
+    expect(result.stderr.toString()).toBe("");
+    expect(result.exitCode).toBe(0);
   });
 });

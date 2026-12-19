@@ -480,6 +480,10 @@ export interface MomentReactionBatcherOptions<C extends WatchCue> {
   enabled: boolean;
   director: PresentationDirector<C>;
   gameId: string | null | undefined;
+  /** Canonical analytics game identifier (Influence UUID or Werewolf slug). Defaults to `gameId`. */
+  analyticsGameId?: string | null;
+  /** Returns the active `useWatchAnalytics` session `watch_id` for joining reaction events. */
+  getWatchId?: () => string | null;
   gameKind: WatchGameKind;
   playbackMode: WatchPlaybackMode;
   audience?: WatchAudience | null;
@@ -488,59 +492,73 @@ export interface MomentReactionBatcherOptions<C extends WatchCue> {
 
 interface PendingReactionBurst {
   payload: WatchMomentReactionInput;
+  analyticsGameId: string;
+  watchId: string | null;
+  position: number | null;
+  authToken: string | null;
+}
+
+function createReactionSessionId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `rxn_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
 /**
  * Captures moment-level 👍/👎 bursts with boundary lag context (`elapsedMs`,
  * `cueDurationMs`, `previousCueKey`, `activePart`), batches rapid taps up to
- * 10 per cue per session, writes first-party to `/api/watch/moment-reaction`,
- * and mirrors `watch_moment_reacted` to PostHog.
+ * 10 aggregate taps per cue per session across sentiments, writes first-party
+ * to `/api/watch/moment-reaction` using lifecycle-safe keepalive requests with
+ * monotonic client ordering, and mirrors `watch_moment_reacted` to PostHog.
  */
 export function useMomentReactionBatcher<C extends WatchCue>({
   enabled,
   director,
   gameId,
+  analyticsGameId = null,
+  getWatchId,
   gameKind,
   playbackMode,
   audience = null,
   getActivePart,
 }: MomentReactionBatcherOptions<C>) {
+  const viewerScope = useSyncExternalStore(
+    subscribeWatchViewerScope,
+    resolveWatchViewerScope,
+    () => "anon",
+  );
   const getActivePartRef = useRef(getActivePart);
   const playbackModeRef = useRef(playbackMode);
   const audienceRef = useRef(audience);
+  const analyticsGameIdRef = useRef(analyticsGameId);
+  const getWatchIdRef = useRef(getWatchId);
   useEffect(() => {
     getActivePartRef.current = getActivePart;
     playbackModeRef.current = playbackMode;
     audienceRef.current = audience;
-  }, [getActivePart, playbackMode, audience]);
+    analyticsGameIdRef.current = analyticsGameId;
+    getWatchIdRef.current = getWatchId;
+  }, [getActivePart, playbackMode, audience, analyticsGameId, getWatchId]);
 
   const previousCueKeyRef = useRef<string | null>(null);
   const currentCueKeyRef = useRef<string | null>(director.getSnapshot().activeKey);
   const pendingRef = useRef<PendingReactionBurst | null>(null);
+  const outboundQueueRef = useRef<PendingReactionBurst[]>([]);
+  const drainingRef = useRef(false);
   const flushTimerRef = useRef<number | null>(null);
   const sentTapsByCueRef = useRef<Map<string, number>>(new Map());
-  const flushChainRef = useRef<Promise<void>>(Promise.resolve());
+  const sessionIdRef = useRef<string>(createReactionSessionId());
+  const nextClientSeqRef = useRef(0);
 
-  const flushPending = useCallback((keepalive: boolean) => {
-    if (flushTimerRef.current !== null) {
-      window.clearTimeout(flushTimerRef.current);
-      flushTimerRef.current = null;
-    }
-    const pending = pendingRef.current;
-    if (!pending) return;
-    pendingRef.current = null;
-
-    const { payload } = pending;
-    if (keepalive) {
-      void sendWatchMomentReaction(payload, { keepalive: true });
-    } else {
-      flushChainRef.current = flushChainRef.current
-        .then(() => sendWatchMomentReaction(payload, { keepalive: false }))
-        .catch(() => {});
-    }
+  const dispatchBurst = useCallback((burst: PendingReactionBurst): Promise<void> => {
+    const { payload } = burst;
     captureProductEvent("watch_moment_reacted", {
-      game_id: payload.gameId,
+      game_id: burst.analyticsGameId,
       game_kind: payload.gameKind,
+      watch_mode: payload.playbackMode,
+      ...(burst.watchId ? { watch_id: burst.watchId } : {}),
+      ...(burst.position !== null ? { position: burst.position } : {}),
       cue_key: payload.cueKey,
       previous_cue_key: payload.previousCueKey ?? null,
       sentiment: payload.sentiment,
@@ -549,15 +567,65 @@ export function useMomentReactionBatcher<C extends WatchCue>({
       cue_duration_ms: payload.cueDurationMs ?? null,
       active_part: payload.activePart,
       audience: payload.audience ?? null,
-      watch_mode: payload.playbackMode,
+    });
+    return sendWatchMomentReaction(payload, {
+      keepalive: true,
+      tokenOverride: burst.authToken,
     });
   }, []);
+
+  const drainQueue = useCallback(() => {
+    if (drainingRef.current) return;
+    drainingRef.current = true;
+    void (async () => {
+      try {
+        while (outboundQueueRef.current.length > 0) {
+          const next = outboundQueueRef.current.shift();
+          if (!next) continue;
+          await dispatchBurst(next);
+        }
+      } finally {
+        drainingRef.current = false;
+        if (outboundQueueRef.current.length > 0) {
+          drainQueue();
+        }
+      }
+    })();
+  }, [dispatchBurst]);
+
+  const flushPending = useCallback((teardown: boolean) => {
+    if (flushTimerRef.current !== null) {
+      window.clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
+    const pending = pendingRef.current;
+    if (pending) {
+      pendingRef.current = null;
+      outboundQueueRef.current.push(pending);
+    }
+    if (teardown) {
+      // Synchronously drain every unsent queued burst with keepalive: true so
+      // navigation/pagehide never loses bursts waiting behind a slow in-flight fetch.
+      // Monotonic (clientSessionId, clientSeq) ensures server persistence preserves
+      // the latest sentiment even if an earlier in-flight burst arrives late.
+      const remaining = outboundQueueRef.current.splice(0, outboundQueueRef.current.length);
+      for (const burst of remaining) {
+        void dispatchBurst(burst);
+      }
+      return;
+    }
+    if (outboundQueueRef.current.length > 0) {
+      drainQueue();
+    }
+  }, [dispatchBurst, drainQueue]);
 
   useEffect(() => {
     sentTapsByCueRef.current.clear();
     previousCueKeyRef.current = null;
     currentCueKeyRef.current = director.getSnapshot().activeKey;
-  }, [gameId, director]);
+    sessionIdRef.current = createReactionSessionId();
+    nextClientSeqRef.current = 0;
+  }, [gameId, director, viewerScope]);
 
   useEffect(() => {
     if (!enabled) return;
@@ -585,16 +653,21 @@ export function useMomentReactionBatcher<C extends WatchCue>({
       window.removeEventListener("pagehide", onPageHide);
       flushPending(true);
     };
-  }, [enabled, director, flushPending]);
+  }, [enabled, director, gameId, viewerScope, flushPending]);
 
   return useCallback(
     (sentiment: WatchMomentSentiment) => {
       if (!enabled || !gameId) return;
+      const snapshot = director.getSnapshot();
       const cue = director.getActiveCue();
-      const cueKey = cue?.key ?? director.getSnapshot().activeKey;
+      const cueKey = cue?.key ?? snapshot.activeKey;
       if (!cueKey) return;
 
-      const sentAlready = sentTapsByCueRef.current.get(`${cueKey}:${sentiment}`) ?? 0;
+      const sentAlready = sentTapsByCueRef.current.get(cueKey) ?? 0;
+      if (sentAlready >= WATCH_MAX_TAPS_PER_CUE) {
+        return;
+      }
+
       const pending = pendingRef.current;
       const samePending =
         pending !== null
@@ -603,10 +676,6 @@ export function useMomentReactionBatcher<C extends WatchCue>({
 
       if (pending && !samePending) {
         flushPending(false);
-      }
-
-      if (sentAlready >= WATCH_MAX_TAPS_PER_CUE) {
-        return;
       }
 
       const elapsedMs = Math.max(0, Math.round(director.getTimelineElapsedBaseMs()));
@@ -621,9 +690,10 @@ export function useMomentReactionBatcher<C extends WatchCue>({
       if (samePending && pendingRef.current) {
         const nextCount = Math.min(WATCH_MAX_TAPS_PER_CUE, pendingRef.current.payload.tapCount + 1);
         pendingRef.current.payload.tapCount = nextCount;
-        sentTapsByCueRef.current.set(`${cueKey}:${sentiment}`, sentAlready + 1);
+        sentTapsByCueRef.current.set(cueKey, sentAlready + 1);
       } else {
-        sentTapsByCueRef.current.set(`${cueKey}:${sentiment}`, sentAlready + 1);
+        sentTapsByCueRef.current.set(cueKey, sentAlready + 1);
+        const clientSeq = ++nextClientSeqRef.current;
         pendingRef.current = {
           payload: {
             gameId,
@@ -640,7 +710,13 @@ export function useMomentReactionBatcher<C extends WatchCue>({
             activePart,
             audience: audienceRef.current,
             playbackMode: playbackModeRef.current,
+            clientSessionId: sessionIdRef.current,
+            clientSeq,
           },
+          analyticsGameId: analyticsGameIdRef.current ?? gameId,
+          watchId: getWatchIdRef.current?.() ?? null,
+          position: snapshot.position ?? null,
+          authToken: getAuthToken(),
         };
       }
 

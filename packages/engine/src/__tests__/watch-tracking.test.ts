@@ -179,5 +179,75 @@ describe("watch-tracking contract", () => {
     });
     expect(sentinelReaction?.cueKey).toBe("__invalid__");
     expect(sentinelReaction?.previousCueKey).toBe("__invalid__");
+
+    // Optional (clientSessionId, clientSeq) must be paired and strictly validated.
+    const orderedReaction = parseWatchMomentReactionPayload({
+      gameId: "game-1",
+      gameKind: "influence",
+      cueKey: "r1:cue:1",
+      sentiment: "down",
+      tapCount: 2,
+      elapsedMs: 120,
+      activePart: "speech",
+      playbackMode: "replay",
+      clientSessionId: "sess_abc-123",
+      clientSeq: 4,
+    });
+    expect(orderedReaction?.clientSessionId).toBe("sess_abc-123");
+    expect(orderedReaction?.clientSeq).toBe(4);
+    expect(
+      parseWatchMomentReactionPayload({
+        gameId: "game-1",
+        gameKind: "influence",
+        cueKey: "r1:cue:1",
+        sentiment: "up",
+        tapCount: 1,
+        elapsedMs: 120,
+        activePart: "speech",
+        playbackMode: "replay",
+        clientSessionId: "sess_only",
+      }),
+    ).toBeNull();
+    expect(
+      parseWatchMomentReactionPayload({
+        gameId: "game-1",
+        gameKind: "influence",
+        cueKey: "r1:cue:1",
+        sentiment: "up",
+        tapCount: 1,
+        elapsedMs: 120,
+        activePart: "speech",
+        playbackMode: "replay",
+        clientSeq: 1,
+      }),
+    ).toBeNull();
+    expect(
+      parseWatchMomentReactionPayload({
+        gameId: "game-1",
+        gameKind: "influence",
+        cueKey: "r1:cue:1",
+        sentiment: "up",
+        tapCount: 1,
+        elapsedMs: 120,
+        activePart: "speech",
+        playbackMode: "replay",
+        clientSessionId: "bad session!",
+        clientSeq: 1,
+      }),
+    ).toBeNull();
+    expect(
+      parseWatchMomentReactionPayload({
+        gameId: "game-1",
+        gameKind: "influence",
+        cueKey: "r1:cue:1",
+        sentiment: "up",
+        tapCount: 1,
+        elapsedMs: 120,
+        activePart: "speech",
+        playbackMode: "replay",
+        clientSessionId: "sess_ok",
+        clientSeq: 0,
+      }),
+    ).toBeNull();
   });
 });

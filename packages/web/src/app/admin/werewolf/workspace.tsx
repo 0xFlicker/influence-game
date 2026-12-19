@@ -27,12 +27,19 @@ const title = (value: string) => value.charAt(0).toUpperCase() + value.slice(1).
 const href = (id: string, section: Section) => `/admin/werewolf/${id}${section === "overview" ? "" : `/${section}`}`;
 function Notice({ children }: { children: React.ReactNode }) { return <div role="alert" className={styles.notice}>{children}</div>; }
 export function GameList() {
-  const { data, error, refresh } = useAdminRead<Row[]>(
-    root,
-    (games) => games?.some(g => g.status === "waiting" || g.status === "in_progress" || g.production.active > 0) ? 10_000 : false,
-  );
   const router = useRouter(), params = useSearchParams();
   const query = params.get("q") ?? "", filter = params.get("status") ?? "all", visibility = params.get("visibility") ?? "visible", sort = params.get("sort") === "most_watched" ? "most_watched" : "recent";
+  const apiParams = new URLSearchParams();
+  if (sort === "most_watched") apiParams.set("sort", "most_watched");
+  if (filter !== "all") apiParams.set("status", filter);
+  if (visibility !== "all") apiParams.set("visibility", visibility);
+  const trimmedQuery = query.trim();
+  if (trimmedQuery) apiParams.set("q", trimmedQuery);
+  const listUrl = apiParams.size > 0 ? `${root}?${apiParams}` : root;
+  const { data, error, refresh } = useAdminRead<Row[]>(
+    listUrl,
+    (games) => games?.some(g => g.status === "waiting" || g.status === "in_progress" || g.production.active > 0) ? 10_000 : false,
+  );
   function change(key: string, value: string) { const next = new URLSearchParams(params); next.set(key, value); router.replace(`/admin/werewolf?${next}`, { scroll: false }); }
   const rows = data
     ?.filter(g => g.slug.toLowerCase().includes(query.toLowerCase()) && (filter === "all" || g.status === filter) && (visibility === "all" || (visibility === "hidden") === g.hidden))
@@ -60,7 +67,7 @@ export function GameList() {
       <div><span className={styles.small}>Production</span><span>{game.production.active ? `${game.production.active} active jobs` : game.production.failed ? `${game.production.failed} jobs need attention` : "Ready to inspect"}</span></div>
       <Link className={styles.open} href={game.status === "waiting" ? `/games/${game.slug}` : `${href(game.id, "overview")}?${params}`}>Open <span aria-hidden>↗</span></Link>
     </article>)}</div>
-    <p className={styles.footnote}>Latest 100 games · N/C means no collected price, not zero spend.</p>
+    <p className={styles.footnote}>{sort === "most_watched" ? "Top 100 by views" : "Latest 100 games"} · N/C means no collected price, not zero spend.</p>
   </div>;
 }
 

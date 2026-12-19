@@ -182,6 +182,8 @@ function WerewolfSession({gameId: initialGameId, preferenceScope, initialWatchDe
     enabled: reactionsEnabled,
     director,
     gameId: effectiveGameId,
+    analyticsGameId: slug,
+    getWatchId: watch.getWatchId,
     gameKind: "werewolf",
     playbackMode: data?.status === "in_progress" || data?.status === "suspended" ? "live" : "replay",
     audience,

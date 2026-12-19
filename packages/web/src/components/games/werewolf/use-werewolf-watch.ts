@@ -29,7 +29,7 @@ export function useWerewolfWatch(slug: string, initialAudience: WerewolfAudience
   const momentOf = (cue: WerewolfPlaybackCue | null) => cue && !isOpeningCue(cue) ? cue.moment : null;
   const windows = useRef(new Map<number, WerewolfWatchWindow>());
   const [data, setData] = useState<WerewolfWatchWindow | null>(null);
-  useWatchAnalytics(director, slug, "werewolf", anonymous || !data ? null : ["in_progress", "suspended"].includes(data.status) ? "live" : "replay");
+  const getWatchId = useWatchAnalytics(director, slug, "werewolf", anonymous || !data ? null : ["in_progress", "suspended"].includes(data.status) ? "live" : "replay");
   const [error, setError] = useState<string | null>(null);
   const [preparing, setPreparing] = useState(true);
   const [tail, setTail] = useState<WerewolfWatchWindow["moments"][number] | null>(null);
@@ -410,7 +410,7 @@ export function useWerewolfWatch(slug: string, initialAudience: WerewolfAudience
       || (latestWindowLoaded && clock.snapshot.waitingAtTail && (latestPlayableCursor === 0 || activeCursor >= latestPlayableCursor))
     ),
   );
-  return {...clock, audience, switchAudience, previousCue, nextCue, timingCues, seekTiming, openingCue, openingCount: opening.current.length, seekOpening, data, active, activeCursor, atLiveFrontier, media, preparing, error, follow, holding, seek, navigationRevision, activeStep, scrubPosition: openingCue ? opening.current.findIndex(c => c.key === openingCue.key) : opening.current.length + gameScrubPosition, scrubCount: opening.current.length + scrubStops.length,
+  return {...clock, getWatchId, audience, switchAudience, previousCue, nextCue, timingCues, seekTiming, openingCue, openingCount: opening.current.length, seekOpening, data, active, activeCursor, atLiveFrontier, media, preparing, error, follow, holding, seek, navigationRevision, activeStep, scrubPosition: openingCue ? opening.current.findIndex(c => c.key === openingCue.key) : opening.current.length + gameScrubPosition, scrubCount: opening.current.length + scrubStops.length,
     retry: () => void seek(target.current,playIntent.current,false,awaitingInitialCue.current),
     pause: () => {playIntent.current = false;setFollow(false);director.pause();},
     toggle: () => { playIntent.current = !playIntent.current; setFollow(playIntent.current); if (!playIntent.current) director.pause(); else if (!preparing) director.play(); },

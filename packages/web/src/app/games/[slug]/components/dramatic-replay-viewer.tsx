@@ -250,7 +250,7 @@ function DramaticReplayTheater({
   const revealedWinners = useMemo(() => compileRevealedWinnerCues(presentationCues), [presentationCues]);
   const lobbyMessages = useMemo(() => compileSafetyBounceLobbyLookup(classicCues, scenes), [classicCues, scenes]);
   const followed=useIsFollowPlayer();
-  useWatchAnalytics(director, game.id, "influence", anonymous ? null : live ? "live" : "replay");
+  const getWatchId = useWatchAnalytics(director, game.id, "influence", anonymous ? null : live ? "live" : "replay");
   const { fullscreen: nativeFullscreen, theater, theaterButton, toggleTheater, expanded, button: fullscreenButton, error: fullscreenError, toggle: toggleFullscreen } = usePlayerFullscreen(animationScope,followed);
   const {thinking:showThinking, setThinking:setShowThinking} = preferences;
   const timeline = useWatchTimeline(director, presentationCues, showThinking);
@@ -295,6 +295,8 @@ function DramaticReplayTheater({
     enabled: reactionsEnabled,
     director,
     gameId: game.id,
+    analyticsGameId: game.id,
+    getWatchId,
     gameKind: "influence",
     playbackMode: live ? "live" : "replay",
     audience: null,

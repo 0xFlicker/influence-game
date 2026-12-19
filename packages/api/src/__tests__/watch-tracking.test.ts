@@ -1722,4 +1722,66 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
     expect(mostWatchedRows).toHaveLength(100);
     expect(mostWatchedRows[0]).toMatchObject({ id: oldestId, viewCount: 42 });
   });
+
+  test("local PostgreSQL moment reactions fence stale out-of-order bursts from the same clientSessionId", async () => {
+    const userId = await insertUser();
+    const token = await createSessionToken(userId);
+    const game = await insertGame("influence");
+    const app = createWatchRoutes(db);
+
+    // Burst seq=2 (down) arrives first.
+    const resNewer = await app.request("/api/watch/moment-reaction", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0",
+      },
+      body: JSON.stringify({
+        gameId: game.id,
+        gameKind: "influence",
+        cueKey: "r2:turn:5",
+        sentiment: "down",
+        tapCount: 1,
+        elapsedMs: 400,
+        activePart: "speech",
+        playbackMode: "replay",
+        clientSessionId: "pg-sess-1",
+        clientSeq: 2,
+      }),
+    });
+    expect(resNewer.status).toBe(200);
+    expect(await resNewer.json()).toMatchObject({ recorded: true, sentiment: "down", tapCount: 1 });
+
+    // Delayed seq=1 (up) from the same session arrives late -> must NOT overwrite sentiment or counts.
+    const resStale = await app.request("/api/watch/moment-reaction", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0",
+      },
+      body: JSON.stringify({
+        gameId: game.id,
+        gameKind: "influence",
+        cueKey: "r2:turn:5",
+        sentiment: "up",
+        tapCount: 4,
+        elapsedMs: 200,
+        activePart: "speech",
+        playbackMode: "replay",
+        clientSessionId: "pg-sess-1",
+        clientSeq: 1,
+      }),
+    });
+    expect(resStale.status).toBe(200);
+    expect(await resStale.json()).toMatchObject({ recorded: true, sentiment: "down", tapCount: 1 });
+
+    const [stats] = await db
+      .select()
+      .from(schema.gameWatchStats)
+      .where(eq(schema.gameWatchStats.gameId, game.id));
+    expect(stats?.downReactionCount).toBe(1);
+    expect(stats?.upReactionCount).toBe(0);
+  });
 });

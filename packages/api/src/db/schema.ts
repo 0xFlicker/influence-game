@@ -5143,6 +5143,8 @@ export const watchMomentReactions = pgTable("watch_moment_reactions", {
   firstReactedAtMs: bigint("first_reacted_at_ms", { mode: "number" }).notNull(),
   updatedAtMs: bigint("updated_at_ms", { mode: "number" }).notNull(),
   cloudVersion: integer("cloud_version").notNull().default(0),
+  clientSessionId: text("client_session_id"),
+  clientSeq: integer("client_seq"),
 }, (table) => [
   primaryKey({ name: "watch_moment_reactions_pkey", columns: [table.gameId, table.cueHash, table.viewerKeyHash] }),
   index("watch_moment_reactions_game_cue_idx").on(table.gameId, table.cueKey),
@@ -5156,6 +5158,7 @@ export const watchMomentReactions = pgTable("watch_moment_reactions", {
   check("watch_moment_reactions_audience_check", sql`${table.audience} IS NULL OR ${table.audience} IN ('mystery', 'omniscient')`),
   check("watch_moment_reactions_playback_mode_check", sql`${table.playbackMode} IN ('live', 'replay')`),
   check("watch_moment_reactions_cloud_version_check", sql`${table.cloudVersion} >= 0`),
+  check("watch_moment_reactions_client_seq_check", sql`${table.clientSeq} IS NULL OR ${table.clientSeq} >= 1`),
 ]);
 
 export * from "./puzzler-schema";

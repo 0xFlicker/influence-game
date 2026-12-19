@@ -22,6 +22,8 @@ export const WATCH_PROGRESS_BATCH_LIMIT = 100;
 export const WATCH_MAX_CUE_KEY_LENGTH = 512;
 
 export const WATCH_GAME_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
+export const WATCH_CLIENT_SESSION_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
+export const WATCH_MAX_CLIENT_SEQ = 1_000_000;
 
 export interface WatchProgressRecord {
   gameId: string;
@@ -65,6 +67,8 @@ export interface WatchMomentReactionInput {
   activePart: WatchMomentActivePart;
   audience?: WatchAudience | null;
   playbackMode: WatchPlaybackMode;
+  clientSessionId?: string | null;
+  clientSeq?: number | null;
 }
 
 export function isValidWatchGameId(value: unknown): value is string {
@@ -291,6 +295,29 @@ export function parseWatchMomentReactionPayload(raw: unknown): WatchMomentReacti
     cueDurationMs = Math.round(body.cueDurationMs);
   }
 
+  let clientSessionId: string | null = null;
+  let clientSeq: number | null = null;
+  const hasSessionId = body.clientSessionId !== null && body.clientSessionId !== undefined;
+  const hasClientSeq = body.clientSeq !== null && body.clientSeq !== undefined;
+  if (hasSessionId !== hasClientSeq) {
+    return null;
+  }
+  if (hasSessionId && hasClientSeq) {
+    if (typeof body.clientSessionId !== "string" || !WATCH_CLIENT_SESSION_ID_PATTERN.test(body.clientSessionId)) {
+      return null;
+    }
+    if (
+      typeof body.clientSeq !== "number"
+      || !Number.isInteger(body.clientSeq)
+      || body.clientSeq < 1
+      || body.clientSeq > WATCH_MAX_CLIENT_SEQ
+    ) {
+      return null;
+    }
+    clientSessionId = body.clientSessionId;
+    clientSeq = body.clientSeq;
+  }
+
   return {
     gameId: body.gameId,
     gameKind: body.gameKind,
@@ -303,5 +330,6 @@ export function parseWatchMomentReactionPayload(raw: unknown): WatchMomentReacti
     activePart: body.activePart,
     audience,
     playbackMode: body.playbackMode,
+    ...(clientSessionId !== null && clientSeq !== null ? { clientSessionId, clientSeq } : {}),
   };
 }

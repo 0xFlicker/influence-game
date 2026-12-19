@@ -689,7 +689,7 @@ export function AdminPanel() {
   const recentGames = filteredGames
     .filter((game) => game.status === "completed" || game.status === "cancelled")
     .sort(sortGames);
-  const narrowed = hasNarrowedAdminGameFilters(filters) || sortMode === "most_watched";
+  const narrowed = hasNarrowedAdminGameFilters(filters);
   const displayedRecentGames = narrowed ? recentGames : recentGames.slice(0, recentLimit);
   const hiddenCount = games.filter((game) => game.hidden).length;
   const statusAllows = (...statuses: AdminGameSummary["status"][]) =>
