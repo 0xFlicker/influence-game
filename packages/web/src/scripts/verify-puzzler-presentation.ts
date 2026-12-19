@@ -14,6 +14,7 @@ import { validateManifest } from "../lib/replay-export/manifest";
 import { compilePresentation } from "../lib/replay-export/presentation";
 import { parseTimingProfile } from "../lib/replay-export/timing";
 import type { PuzzlerSource } from "../lib/puzzler-api";
+import { assertPlayerNeverRemounted } from "./puzzler-mount-probe";
 import { puzzlerSceneFixture } from "./puzzler-scene-fixture";
 
 const webRoot = resolve(import.meta.dir, "../..");
@@ -375,9 +376,7 @@ async function captureSurface(options: {
     await page.locator("[data-puzzler-picture]").screenshot({ path: options.outputPath });
 
     const state = await page.evaluate(() => window.puzzlerState());
-    if (state.mountCount !== 1) {
-      throw new Error(`[${options.caseId}:${options.surface}] Remounted during seek sequence (mountCount=${state.mountCount})`);
-    }
+    assertPlayerNeverRemounted(`${options.caseId}:${options.surface}`, state.mount);
     if (state.frame !== options.sampleFrame) {
       throw new Error(`[${options.caseId}:${options.surface}] Displayed frame ${state.frame} != expected ${options.sampleFrame}`);
     }
@@ -386,7 +385,11 @@ async function captureSurface(options: {
       throw new Error(`[${options.caseId}:${options.surface}] Reverse-seek pixel drift ${reverseSeekDelta}`);
     }
     if (errors.length) throw new Error(`[${options.caseId}:${options.surface}] ${errors.join("; ")}`);
-    return { reverseSeekDelta, mountCount: state.mountCount };
+    return {
+      reverseSeekDelta,
+      mountCount: state.mount.mountCount,
+      sameInstance: state.mount.sameInstance,
+    };
   } finally {
     await page.close();
   }
@@ -616,9 +619,11 @@ try {
         studioDelta,
         studioReverseSeekDelta: studioProof.reverseSeekDelta,
         studioMountCount: studioProof.mountCount,
+        studioSameInstance: studioProof.sameInstance,
         viewerDelta,
         viewerReverseSeekDelta: viewerProof.reverseSeekDelta,
         viewerMountCount: viewerProof.mountCount,
+        viewerSameInstance: viewerProof.sameInstance,
       });
 
       if (width === 640 && testCase.id === "svg-play") {

@@ -15,6 +15,11 @@ import { setApiBase } from "../lib/api";
 import type { ReplayManifest } from "../lib/replay-export/manifest";
 import { compilePresentation } from "../lib/replay-export/presentation";
 import { parseTimingProfile } from "../lib/replay-export/timing";
+import {
+  createPlayerMountProbe,
+  type PlayerMountProbe,
+  type PlayerMountProbeSnapshot,
+} from "./puzzler-mount-probe";
 
 declare global {
   interface Window {
@@ -24,7 +29,7 @@ declare global {
       frame: number | undefined;
       playing: boolean | undefined;
       visibility: string;
-      mountCount: number;
+      mount: PlayerMountProbeSnapshot;
     };
   }
 }
@@ -74,13 +79,19 @@ function StudioProofFrame({ input }: { input: ProofInput }) {
   const resolvedSource = useAuthenticatedPuzzlerAssets(input.source);
   const assetsReady = (resolvedSource.assets ?? []).every((asset) => Boolean(asset.url));
   const previewRef = useRef<ProductionPreviewHandle>(null);
-  const mountCountRef = useRef(0);
+  const hostRef = useRef<HTMLDivElement>(null);
+  const probeRef = useRef<PlayerMountProbe | null>(null);
   const view = input.mode === "studio-source" ? "source" : "cut";
   const fps = 30;
 
   useEffect(() => {
-    if (!assetsReady) return;
-    mountCountRef.current += 1;
+    if (!assetsReady || !hostRef.current) return;
+    const probe = createPlayerMountProbe(hostRef.current, "[data-preview-frame] > div");
+    probeRef.current = probe;
+    return () => {
+      probe.disconnect();
+      if (probeRef.current === probe) probeRef.current = null;
+    };
   }, [assetsReady, view]);
 
   const compiledBundle = useMemo(() => {
@@ -154,12 +165,15 @@ function StudioProofFrame({ input }: { input: ProofInput }) {
       if (!previewRef.current) throw new Error("Studio preview not mounted");
       previewRef.current.seekFrame(frame);
     };
-    window.puzzlerState = () => ({
-      frame: previewRef.current?.getCurrentFrame(),
-      playing: false,
-      visibility: document.visibilityState,
-      mountCount: mountCountRef.current,
-    });
+    window.puzzlerState = () => {
+      if (!probeRef.current) throw new Error("Studio player mount probe not attached");
+      return {
+        frame: previewRef.current?.getCurrentFrame(),
+        playing: false,
+        visibility: document.visibilityState,
+        mount: probeRef.current.snapshot(),
+      };
+    };
   }, []);
 
   if (!assetsReady) return null;
@@ -167,6 +181,7 @@ function StudioProofFrame({ input }: { input: ProofInput }) {
   const { presentation, selectedIds, compiled, base } = compiledBundle;
   return (
     <div
+      ref={hostRef}
       className="puzzler-proof-studio"
       data-puzzler-surface={input.mode}
       data-puzzler-picture="true"
@@ -203,22 +218,33 @@ function StudioProofFrame({ input }: { input: ProofInput }) {
 function ProofFrame({ initial }: { initial: ProofInput }) {
   const [input, setInput] = useState(initial);
   const ref = useRef<PlayerRef>(null);
-  const viewerMountsRef = useRef(0);
+  const viewerHostRef = useRef<HTMLDivElement>(null);
+  const viewerProbeRef = useRef<PlayerMountProbe | null>(null);
   useEffect(() => {
     window.puzzlerReplace = setInput;
     if (!input.mode || input.mode === "viewer") {
-      viewerMountsRef.current += 1;
+      const host = viewerHostRef.current;
+      const probe = host ? createPlayerMountProbe(host, "[data-puzzler-picture] > div") : null;
+      viewerProbeRef.current = probe;
       window.puzzlerSeek = (frame) => {
         if (!ref.current) throw new Error("Player not mounted");
         ref.current.seekTo(frame);
       };
-      window.puzzlerState = () => ({
-        frame: ref.current?.getCurrentFrame(),
-        playing: ref.current?.isPlaying(),
-        visibility: document.visibilityState,
-        mountCount: viewerMountsRef.current,
-      });
+      window.puzzlerState = () => {
+        if (!viewerProbeRef.current) throw new Error("Viewer player mount probe not attached");
+        return {
+          frame: ref.current?.getCurrentFrame(),
+          playing: ref.current?.isPlaying(),
+          visibility: document.visibilityState,
+          mount: viewerProbeRef.current.snapshot(),
+        };
+      };
+      return () => {
+        probe?.disconnect();
+        if (viewerProbeRef.current === probe) viewerProbeRef.current = null;
+      };
     }
+    return undefined;
   }, [input.mode]);
 
   if (input.mode === "studio-source" || input.mode === "studio-cut") {
@@ -227,6 +253,7 @@ function ProofFrame({ initial }: { initial: ProofInput }) {
 
   return (
     <div
+      ref={viewerHostRef}
       data-puzzler-surface={new URLSearchParams(location.search).get("surface") ?? "viewer"}
       style={{ width: input.width, height: input.height }}
     >

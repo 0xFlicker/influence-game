@@ -28,6 +28,10 @@ import { resolveExportCueIR } from "../lib/replay-export/presentation-ir";
 import { compileTiming, parseTimingProfile } from "../lib/replay-export/timing";
 import { ReplayFrame } from "../remotion/house-replay/frame";
 import { PreviewAssetProvider, PreviewAssetStore } from "../remotion/house-replay/preview-asset-context";
+import {
+  assertPlayerNeverRemounted,
+  createPlayerMountProbe,
+} from "../scripts/puzzler-mount-probe";
 
 const DOM_GLOBALS = [
   "window",
@@ -41,6 +45,7 @@ const DOM_GLOBALS = [
   "Event",
   "CustomEvent",
   "ResizeObserver",
+  "MutationObserver",
   "requestAnimationFrame",
   "cancelAnimationFrame",
   "getComputedStyle",
@@ -648,5 +653,137 @@ describe("Canonical Presentation IR consumers & legacy component isolation", () 
 
       await act(async () => cleanup());
     }
+  });
+
+  test("C-10: player mount probe preserves identity across imperative seeks and rejects a seek-keyed child remount (negative control)", async () => {
+    const puzzlerSource: PuzzlerSource = {
+      gameId: "puz-mount-probe",
+      versionDigest: `sha256:${"1".repeat(64)}`,
+      rendererDigest: `sha256:${"2".repeat(64)}`,
+      sourceDigest: `sha256:${"3".repeat(64)}`,
+      status: "completed",
+      audience: { kind: "combined" },
+      seats: [
+        { id: "p1", name: "Aria", avatarUrl: null, fullBodyReferenceUrl: null, headPosition: null, portraitCrop: null },
+        { id: "p2", name: "Bram", avatarUrl: null, fullBodyReferenceUrl: null, headPosition: null, portraitCrop: null },
+      ],
+      assets: [],
+      moments: [
+        {
+          id: "m-conv",
+          ordinal: 1,
+          scene: { kind: "conversation", title: "Table Talk" },
+          speech: {
+            speakerId: "p1",
+            previousSpeakerId: null,
+            channelKind: "lobby",
+            participants: ["p1", "p2"],
+            text: "Opening with two chips.",
+            addressedPlayerId: null,
+            replyToPlayerId: null,
+          },
+        },
+      ],
+    };
+    const manifest = buildPuzzlerReplayManifest(puzzlerSource, {
+      selectedIds: ["m-conv"],
+      thinking: false,
+      width: 640,
+      height: 360,
+      fps: 30,
+      music: false,
+      fallbackBackgroundUrl: "assets/room.png",
+      assets: FROZEN_ASSETS,
+    }).manifest;
+
+    const store = new PreviewAssetStore();
+    store.merge(FROZEN_ASSETS);
+
+    // Positive control: imperative Player.seekTo keeps exact DOM player subtree mounted
+    const playerRef = createRef<PlayerRef>();
+    const positiveView = render(
+      <PreviewAssetProvider store={store}>
+        <div data-preview-frame="0">
+          <Player
+            ref={playerRef}
+            component={ReplayFrame}
+            inputProps={{ manifest, preview: true }}
+            durationInFrames={manifest.range.untilFrame}
+            compositionWidth={640}
+            compositionHeight={360}
+            fps={30}
+            controls={false}
+            numberOfSharedAudioTags={0}
+          />
+        </div>
+      </PreviewAssetProvider>,
+    );
+    const positiveProbe = createPlayerMountProbe(positiveView.container, "[data-preview-frame] > div");
+    await act(async () => {
+      playerRef.current?.seekTo(20);
+      playerRef.current?.seekTo(0);
+      playerRef.current?.seekTo(20);
+    });
+    const positiveSnap = positiveProbe.snapshot();
+    expect(positiveSnap).toEqual({
+      mountCount: 1,
+      remountCount: 0,
+      sameInstance: true,
+      connected: true,
+    });
+    expect(() => assertPlayerNeverRemounted("positive", positiveSnap)).not.toThrow();
+    positiveProbe.disconnect();
+    await act(async () => cleanup());
+
+    // Negative control: a seek-dependent child key remounts the player even though parent stays mounted -> MUST FAIL!
+    const negativeView = render(
+      <PreviewAssetProvider store={store}>
+        <div data-preview-frame="0">
+          <Player
+            key="seek-0"
+            component={ReplayFrame}
+            inputProps={{ manifest, preview: true }}
+            durationInFrames={manifest.range.untilFrame}
+            compositionWidth={640}
+            compositionHeight={360}
+            fps={30}
+            initialFrame={0}
+            controls={false}
+            numberOfSharedAudioTags={0}
+          />
+        </div>
+      </PreviewAssetProvider>,
+    );
+    const negativeProbe = createPlayerMountProbe(negativeView.container, "[data-preview-frame] > div");
+    negativeView.rerender(
+      <PreviewAssetProvider store={store}>
+        <div data-preview-frame="20">
+          <Player
+            key="seek-20"
+            component={ReplayFrame}
+            inputProps={{ manifest, preview: true }}
+            durationInFrames={manifest.range.untilFrame}
+            compositionWidth={640}
+            compositionHeight={360}
+            fps={30}
+            initialFrame={20}
+            controls={false}
+            numberOfSharedAudioTags={0}
+          />
+        </div>
+      </PreviewAssetProvider>,
+    );
+    // Allow MutationObserver microtasks to deliver
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const negativeSnap = negativeProbe.snapshot();
+    expect(negativeSnap.sameInstance).toBe(false);
+    expect(negativeSnap.mountCount).toBeGreaterThan(1);
+    expect(() => assertPlayerNeverRemounted("negative-control", negativeSnap)).toThrow(
+      "Player remounted during seek sequence",
+    );
+    negativeProbe.disconnect();
+    await act(async () => cleanup());
   });
 });
