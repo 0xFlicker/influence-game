@@ -416,3 +416,23 @@ test("Werewolf regeneration replans approved locations and wolf forms without ch
   expect((await api.request(night.scene!.imageUrl.replace("audience=omniscient", "audience=mystery"))).status).toBe(404);
   expect((await api.request(night.scene!.imageUrl.replace(`cursor=${nightCursor}`, "cursor=1"))).status).toBe(404);
 });
+
+test("admin Werewolf listing reports joinedPlayers for waiting lobbies", async () => {
+  await db.insert(schema.games).values([
+    { id: "open-wolf", slug: "open-wolf", gameKind: "werewolf", status: "waiting", maxPlayers: 6, config: "{}" },
+    { id: "full-wolf", slug: "full-wolf", gameKind: "werewolf", status: "waiting", maxPlayers: 2, config: "{}" },
+  ]);
+  const houseCharacter = (name: string) => ({ name, gender: "nonbinary" as const, personality: "Calm", backstory: "Local", strategy: "Listen" });
+  await db.insert(schema.werewolfLobbySeats).values([
+    { id: "seat-1", gameId: "open-wolf", houseCharacter: houseCharacter("Alice") },
+    { id: "seat-2", gameId: "full-wolf", houseCharacter: houseCharacter("Bob") },
+    { id: "seat-3", gameId: "full-wolf", houseCharacter: houseCharacter("Cara") },
+  ]);
+  const headers = await operator("admin", ["view_admin"]);
+  const app = createWerewolfAdminRoutes(db);
+  const res = await app.request("/api/admin/werewolf", { headers });
+  expect(res.status).toBe(200);
+  const rows = await res.json() as Array<{ id: string; playerCount: number; joinedPlayers: number }>;
+  expect(rows.find(row => row.id === "open-wolf")).toMatchObject({ playerCount: 6, joinedPlayers: 1 });
+  expect(rows.find(row => row.id === "full-wolf")).toMatchObject({ playerCount: 2, joinedPlayers: 2 });
+});

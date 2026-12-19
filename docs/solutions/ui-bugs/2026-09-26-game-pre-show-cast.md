@@ -95,8 +95,9 @@ corresponding type collection.
 
 Both games render the same `EpisodeCard`, card shell, status labels, footer actions,
 metadata, portrait frames, and touch preview. Each card displays its game logo
-with the accessible name Influence or Werewolf; waiting cards say Casting open
-and show joined/capacity. Browser coverage verifies the visible logo loads and
+with the accessible name Influence or Werewolf; open waiting cards say Casting open
+with a Join game action, while full waiting cards say Cast complete without a Join game
+action, and both show joined/capacity. Browser coverage verifies the visible logo loads and
 locates the destination link by its episode heading. The October game-card
 redesign removed the old text eyebrow and the explicit Open-title link label;
 tests must exercise the current branding and navigation rather than those removed selectors.
