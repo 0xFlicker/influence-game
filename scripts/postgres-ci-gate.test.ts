@@ -10,17 +10,29 @@ interface Job {
   steps: { run?: string; if?: string; env?: Record<string, string>; "continue-on-error"?: boolean }[];
 }
 
-const { jobs } = Bun.YAML.parse(
-  await Bun.file(new URL("../.github/workflows/ci.yml", import.meta.url)).text(),
-) as { jobs: Record<string, Job> };
-const gate = jobs["api-postgres"]!;
-const shards = jobs["api-postgres-shards"]!;
+interface Workflow {
+  on?: Record<string, unknown>;
+  jobs: Record<string, Job>;
+}
 
-test("required PostgreSQL gate covers every isolated parallel shard", async () => {
+const ci = Bun.YAML.parse(
+  await Bun.file(new URL("../.github/workflows/ci.yml", import.meta.url)).text(),
+) as Workflow;
+const linuxTests = Bun.YAML.parse(
+  await Bun.file(new URL("../.github/workflows/linux-tests.yml", import.meta.url)).text(),
+) as Workflow;
+const gate = linuxTests.jobs["api-postgres"]!;
+const shards = linuxTests.jobs["api-postgres-shards"]!;
+
+test("PostgreSQL tests stay off automatic CI and manual Linux gate covers every isolated parallel shard", async () => {
+  expect(ci.jobs["api-postgres"]).toBeUndefined();
+  expect(ci.jobs["api-postgres-shards"]).toBeUndefined();
+  expect(Object.keys(linuxTests.on ?? {})).toEqual(["workflow_dispatch"]);
+
   expect(gate.name).toBe("API / PostgreSQL tests");
   expect(gate.needs).toEqual(["api-postgres-shards"]);
-  expect(gate.if).toBe("${{ always() && github.event_name != 'pull_request' }}");
-  expect(shards.if).toBe("github.event_name != 'pull_request'");
+  expect(gate.if).toBe("${{ always() && inputs.api_postgres }}");
+  expect(shards.if).toBe("inputs.api_postgres");
   expect(gate["continue-on-error"]).not.toBe(true);
   expect(shards["continue-on-error"]).not.toBe(true);
   expect(shards.strategy?.["fail-fast"]).toBe(false);
@@ -41,7 +53,6 @@ test("required PostgreSQL gate covers every isolated parallel shard", async () =
   expect(runner).toContain('"--max-concurrency"');
   expect(runner).toContain("TEMPLATE template0");
   expect(runner).toContain("Promise.all(shardRuns)");
-  expect(jobs["release-manifest"]!.needs).toContain("api-postgres");
 });
 
 for (const result of ["success", "failure", "cancelled", "skipped", ""]) {
