@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +9,7 @@ import { nativeCompetitionSchema } from "@influence/engine/competitions/provider
 import { resultFromRanking } from "@influence/engine/competitions/result";
 import { validateSceneRecipe, type SceneRecipe } from "@influence/engine/competitions/scene";
 import { canonicalDigest, objectSchema, validateValue } from "@influence/engine/competitions/schemas";
-import { buildTrustedPuzzlerRenderer } from "../../puzzler/renderer-build";
+import { buildTrustedPuzzlerPreviewScript, buildTrustedPuzzlerRenderer } from "../../puzzler/renderer-build";
 import { runCompetitionOperation } from "../sandbox";
 import { decodeDraft, type AuthorBrief, type SourceDraft } from "./author-contract";
 import { readCompetitionBackground, resolveCompetitionBackground } from "./background";
@@ -319,9 +320,10 @@ export async function renderVisualCriticSnapshots(
     ?? samples.find(sample => sample.scenes.length > 0);
   if (!chosen) return [];
 
-  // Probe chromium-headless-shell availability cleanly before bundling preview
+  // Probe headless Chromium availability cleanly before bundling preview.
+  const browser = process.env.PUZZLER_PREVIEW_BROWSER?.trim() || "chromium-headless-shell";
   try {
-    execFileSync("chromium-headless-shell", ["--version"], { stdio: "ignore", timeout: 5_000 });
+    execFileSync(browser, ["--version"], { stdio: "ignore", timeout: 5_000 });
   } catch {
     return [];
   }
@@ -330,15 +332,15 @@ export async function renderVisualCriticSnapshots(
   try {
     const assetsDir = join(directory, "puzzler");
     await mkdir(assetsDir, { recursive: true });
-    const rendererBundle = await buildTrustedPuzzlerRenderer(repositoryRoot);
+    const packaged = import.meta.path.endsWith(".js") || existsSync(join(repositoryRoot, "renderer.js"));
+    const [rendererBundle, previewScriptBytes] = await Promise.all([
+      buildTrustedPuzzlerRenderer(repositoryRoot, packaged),
+      buildTrustedPuzzlerPreviewScript(repositoryRoot, packaged),
+    ]);
     await writeFile(join(assetsDir, "renderer.js"), rendererBundle.bytes);
 
-    const previewEntry = join(repositoryRoot, "packages/web/src/components/games/puzzler/preview.ts");
     const previewScript = join(directory, "preview.js");
-    execFileSync(process.execPath, ["build", previewEntry, "--target=bun", "--outfile", previewScript], {
-      timeout: 45_000,
-      stdio: "ignore",
-    });
+    await writeFile(previewScript, previewScriptBytes);
 
     const prepared = await preparePreviewAssetsAndScenes(repositoryRoot, brief, chosen, roomAssets);
     await writeFile(join(assetsDir, prepared.backgroundFileName), prepared.backgroundBytes);
@@ -361,6 +363,7 @@ export async function renderVisualCriticSnapshots(
       const pngPath = join(directory, `${vp.viewport}.png`);
       execFileSync(process.execPath, [previewScript, scenesPath, pngPath, String(vp.width), String(vp.height), "1"], {
         cwd: directory,
+        env: { ...process.env, PUZZLER_PREVIEW_BROWSER: browser },
         timeout: 45_000,
         stdio: "ignore",
       });

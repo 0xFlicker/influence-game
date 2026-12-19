@@ -35,6 +35,7 @@ import { executeProductionMedia } from "../game-mcp/production-media-contracts.j
 import { readProductionRender } from "../game-mcp/render-contracts.js";
 import { productionEditorial } from "../services/production-editorial.js";
 import { readPuzzlerProductionMedia, readPuzzlerProductionSource } from "../services/puzzler/production-source.js";
+import { resolvePuzzlerAssetsForCutoff } from "../services/puzzler/presentation-assets.js";
 import { generateBuildRoomBackgrounds } from "../services/competitions/authoring/room-generator.js";
 import type { CompetitionDesign } from "../services/competitions/authoring/types.js";
 import { competitionRepositoryRoot } from "../services/competitions/portable-jobs.js";
@@ -1108,6 +1109,7 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
         elapsedMs: 500,
         usage: null,
         chargeUncertain: false,
+        imageMeta: { width: 1536, height: 1024, mimeType: "image/webp" },
       },
       image: await storeBinary(regenBytes2),
       imageHash: regenHex2,
@@ -1138,7 +1140,34 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
       thinking: true,
     });
     expect(s2.puzzlerSource.assets[0]?.sha256).toBe(byteDigest(regenBytes2));
+    expect(s2.puzzlerSource.assets[0]?.mimeType).toBe("image/webp");
+    expect(s2.puzzlerSource.assets[0]?.width).toBe(1536);
+    expect(s2.puzzlerSource.assets[0]?.height).toBe(1024);
     expect(s2.snapshot.sourceHash).not.toBe(s1.snapshot.sourceHash);
+
+    // Metadata-only resolution must NOT download image bodies from object storage
+    let objectReads = 0;
+    const origGet = testPayloadStore.get.bind(testPayloadStore);
+    testPayloadStore.get = async (key: string) => {
+      objectReads++;
+      return origGet(key);
+    };
+    try {
+      const resolvedMeta = await resolvePuzzlerAssetsForCutoff(
+        db,
+        fixture.versionDigest,
+        s1.puzzlerSource.assets,
+        s2.snapshot.publicationCutoff,
+      );
+      expect(resolvedMeta[0]?.sha256).toBe(byteDigest(regenBytes2));
+      expect(resolvedMeta[0]?.byteLength).toBe(regenBytes2.byteLength);
+      expect(resolvedMeta[0]?.mimeType).toBe("image/webp");
+      expect(resolvedMeta[0]?.width).toBe(1536);
+      expect(resolvedMeta[0]?.height).toBe(1024);
+      expect(objectReads).toBe(0);
+    } finally {
+      testPayloadStore.get = origGet;
+    }
 
     // S1 pinned at pastS1Cutoff STILL returns original PNG_PIXEL bytes, while S2 returns regenBytes2
     const s1MediaAfter = await readPuzzlerProductionMedia(db, fixture.gameId, "main_arena", {

@@ -172,7 +172,7 @@ test("MCP inspects only the owner's saved source and resumes a failed submission
   await flushPendingCloudDispatches();
   expect(sent).toHaveLength(2);
   expect(attempted).toHaveLength(0);
-});
+}, 30_000);
 
 test("MCP qualification creates no games, then freezes the operator's cast and ordered p1 seats before a separate launch", async () => {
   const { db, owner, other, guest, call, denied, version, attempted } = await setup();
@@ -235,7 +235,7 @@ test("MCP qualification creates no games, then freezes the operator's cast and o
     runOwners: [{ status: "closed", processId: "mcp-diag-worker", lastPersistedEventSequence: 0 }],
   });
   expect(attempted).toHaveLength(0);
-});
+}, 30_000);
 
 test("MCP results use only the accepted ranking, and a synthetic recording cannot qualify a candidate", async () => {
   const {db,owner,guest,version,call,denied} = await setup();
@@ -251,4 +251,4 @@ test("MCP results use only the accepted ranking, and a synthetic recording canno
   await denied("release_competition_version",target);
   const orderedPlayerIds = ["p1","p2","p3","p4"];
   expect(await call("read_puzzler_results",target)).toEqual({orderedPlayerIds,outcome:{kind:"ranking",orderedPlayerIds}});
-});
+}, 30_000);

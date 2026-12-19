@@ -118,3 +118,19 @@ export async function buildTrustedPuzzlerRenderer(repositoryRoot: string, bundle
   const bytes = new TextEncoder().encode(outputText);
   return { digest: byteDigest(bytes), bytes };
 }
+
+/** Bundle or load the trusted Puzzler preview runner for headless snapshot rendering. */
+export async function buildTrustedPuzzlerPreviewScript(repositoryRoot: string, bundled = false): Promise<Uint8Array> {
+  if (bundled) {
+    return new Uint8Array(await Bun.file(resolve(repositoryRoot, "preview.js")).arrayBuffer());
+  }
+  const previewEntry = resolve(repositoryRoot, "packages/web/src/components/games/puzzler/preview.ts");
+  const build = await Bun.build({
+    entrypoints: [previewEntry],
+    target: "bun",
+  });
+  if (!build.success || build.outputs.length !== 1) {
+    throw new Error(`Trusted Puzzler preview build failed: ${build.logs.map((log) => log.message).join("; ")}`);
+  }
+  return new Uint8Array(await build.outputs[0]!.arrayBuffer());
+}

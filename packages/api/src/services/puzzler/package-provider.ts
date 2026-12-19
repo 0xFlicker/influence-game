@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, inArray, lt, lte, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, lt, lte, sql } from "drizzle-orm";
 import {
   createExactStructuredOutputArtifact,
   createLlmProviderRuntimesFromEnv,
@@ -499,7 +499,7 @@ async function priorSeatTurns(
         lt(schema.puzzlerTurns.baseHead, currentBaseHead),
       ),
     )
-    .orderBy(asc(schema.puzzlerTurns.baseHead));
+    .orderBy(desc(schema.puzzlerTurns.baseHead));
 
   if (priorTurnRows.length === 0) return [];
 
@@ -540,8 +540,11 @@ async function priorSeatTurns(
     }
   }
 
+  // Traverse newest-first and stop as soon as MAX_PRIOR_SEAT_TURNS compatible turns
+  // are collected, keeping payload reads O(1) bounded on long matches.
   const entries: PriorTurnEntry[] = [];
   for (const turnRow of priorTurnRows) {
+    if (entries.length >= MAX_PRIOR_SEAT_TURNS) break;
     const matched = latestAttemptBySlot.get(turnRow.slot);
     if (!matched) continue;
     const priorPlan = await readJson(turnRow.plan) as PackageDecisionPlan;
@@ -561,7 +564,7 @@ async function priorSeatTurns(
     });
   }
 
-  return entries.slice(-MAX_PRIOR_SEAT_TURNS);
+  return entries.reverse();
 }
 
 async function emitPuzzlerPrivateTrace(params: {

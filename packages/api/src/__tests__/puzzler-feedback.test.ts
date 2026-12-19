@@ -7,7 +7,7 @@ import { cancelBuild, createPresentationEditBuild, listBuilds, readBuild } from 
 import { runAuthorBuild } from "../services/competitions/authoring/build-worker";
 import { runNamedPuzzlerLibraryJob } from "../services/puzzler/library-worker";
 import { uploadPresentationAttachment, verifyPresentationAttachmentToken } from "../services/puzzler/presentation-attachments";
-import { listPresentationRevisions } from "../services/puzzler/revisions";
+import { listPresentationRevisions, registerPresentationEditRevision } from "../services/puzzler/revisions";
 import { createRecordedGame, updatedDraft } from "./puzzler-presenter-fixture";
 import { hostedTransport } from "./puzzler-codex-fixture";
 import { grantTestAuthority } from "./rbac-fixtures";
@@ -195,4 +195,39 @@ test("unified presentation edit sends multimodal markup images + match review, r
   const listed = await listBuilds(db, actorId);
   expect(listed.builds[0]).toMatchObject({ id: job.id, kind: "presentation_edit" });
   expect(await runAuthorBuild(db, job.id)).toBe(false);
+}, 30_000);
+
+test("registerPresentationEditRevision recovers idempotently after preemption on the same build attempt", async () => {
+  const { db, actorId, draft, baseInput } = await setup();
+  const editedDraft = updatedDraft(draft, "Preemption-safe balances");
+  const buildId = crypto.randomUUID();
+  const first = await registerPresentationEditRevision(db, {
+    actorId,
+    buildId,
+    attemptNumber: 1,
+    versionDigest: baseInput.versionDigest,
+    gameId: baseInput.gameId,
+    baseRevision: baseInput.baseRevision,
+    sourceDigest: baseInput.sourceDigest,
+    audience: "combined",
+    momentIds: [baseInput.annotations[0]!.momentId],
+    draft: editedDraft,
+  });
+  // Simulate worker preemption before build-worker checkpoints review_ready:
+  // re-running registration for the exact same (buildId, attemptNumber) must reuse r1 cleanly.
+  const retry = await registerPresentationEditRevision(db, {
+    actorId,
+    buildId,
+    attemptNumber: 1,
+    versionDigest: baseInput.versionDigest,
+    gameId: baseInput.gameId,
+    baseRevision: baseInput.baseRevision,
+    sourceDigest: baseInput.sourceDigest,
+    audience: "combined",
+    momentIds: [baseInput.annotations[0]!.momentId],
+    draft: editedDraft,
+  });
+  expect(retry.revisionId).toBe(first.revisionId);
+  const revisions = await listPresentationRevisions(db, baseInput.gameId);
+  expect(revisions.revisions.map(r => r.id)).toEqual(["original", first.revisionId]);
 }, 30_000);

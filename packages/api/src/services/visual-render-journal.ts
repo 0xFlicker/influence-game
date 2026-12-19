@@ -5,6 +5,7 @@ import { VISUAL_LOCALIZATION_MODEL, VISUAL_LOCALIZATION_VERSION } from "./visual
 import { visualReceiptCostMicrousd } from "./visual-pricing.js";
 import type { VisualBoundaryGuard } from "./visual-execution-boundary.js";
 import { createHash, randomUUID } from "node:crypto";
+import sharp from "sharp";
 import { and, desc, eq, getTableColumns, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { stableJson } from "./stable-hash.js";
@@ -228,22 +229,35 @@ export function visualImageJournal(
     async finish(receipt, image, localization) {
       if (image && localization) throw new Error("A visual attempt cannot contain two output types");
       const imageHash = image ? hash(image) : null;
+      let storedReceipt = receipt;
+      if (image && !receipt.imageMeta) {
+        try {
+          const meta = await sharp(image).metadata();
+          if (meta.width && meta.height) {
+            const mimeType: "image/png" | "image/jpeg" | "image/webp" =
+              meta.format === "jpeg" ? "image/jpeg" : meta.format === "webp" ? "image/webp" : "image/png";
+            storedReceipt = { ...receipt, imageMeta: { width: meta.width, height: meta.height, mimeType } };
+          }
+        } catch {
+          // Synthetic non-image test fixtures skip dimension enrichment.
+        }
+      }
       await db.transaction(async (tx) => {
         const [current] = await loadPayloads(tx.select().from(operations).where(eq(operations.id, operation.id)).for("update"));
         if (!current) throw new Error("Visual render operation disappeared before completion");
-        const [entry] = await loadPayloads(tx.select().from(attempts).where(and(eq(attempts.operationId, operation.id), eq(attempts.generation, operation.generation), eq(attempts.provider, receipt.provider))));
-        if (!entry || entry.requestHash !== receipt.requestHash || entry.model !== receipt.model) throw new Error("Visual receipt does not match its reservation");
-        if ((image || localization) && (receipt.chargeUncertain || receipt.status === null || receipt.status < 200 || receipt.status >= 300)) throw new Error("An unsuccessful receipt cannot carry accepted visual output");
+        const [entry] = await loadPayloads(tx.select().from(attempts).where(and(eq(attempts.operationId, operation.id), eq(attempts.generation, operation.generation), eq(attempts.provider, storedReceipt.provider))));
+        if (!entry || entry.requestHash !== storedReceipt.requestHash || entry.model !== storedReceipt.model) throw new Error("Visual receipt does not match its reservation");
+        if ((image || localization) && (storedReceipt.chargeUncertain || storedReceipt.status === null || storedReceipt.status < 200 || storedReceipt.status >= 300)) throw new Error("An unsuccessful receipt cannot carry accepted visual output");
         if (entry.finishedAt) {
-          if (entry.imageHash === imageHash && stableJson(entry.receipt) === stableJson(receipt)
+          if (entry.imageHash === imageHash && stableJson(entry.receipt) === stableJson(storedReceipt)
             && stableJson(entry.localization) === stableJson(localization ?? null)) return;
           throw new Error("Conflicting visual render completion");
         }
-        await tx.update(attempts).set(await storeFields({ receipt, costMicrousd: entry.reconciliation ? entry.costMicrousd : visualReceiptCostMicrousd(receipt), image: image ? Buffer.from(image) : null, imageHash, localization: localization ?? null, finishedAt: new Date().toISOString() }, {"image":"image"})).where(eq(attempts.id, entry.id));
+        await tx.update(attempts).set(await storeFields({ receipt: storedReceipt, costMicrousd: entry.reconciliation ? entry.costMicrousd : visualReceiptCostMicrousd(storedReceipt), image: image ? Buffer.from(image) : null, imageHash, localization: localization ?? null, finishedAt: new Date().toISOString() }, {"image":"image"})).where(eq(attempts.id, entry.id));
         if (operation.gameId) await recordVisualOperationEvent(tx, operation.gameId, `${entry.id}:finished`, {
-          operationId: operation.id, sceneId: operation.sceneId, kind: "attempt_finished", outcome: receipt.chargeUncertain ? "uncertain" : receipt.failure ? "failed" : image || localization ? "success" : "failed",
-          message: `${current.generation !== operation.generation || entry.reconciliation ? "Late completion retained for accounting; no scene publication. " : ""}${receipt.failure?.message ?? `${receipt.provider} HTTP ${receipt.status ?? "unknown"}`}`,
-        }, receipt.failure);
+          operationId: operation.id, sceneId: operation.sceneId, kind: "attempt_finished", outcome: storedReceipt.chargeUncertain ? "uncertain" : storedReceipt.failure ? "failed" : image || localization ? "success" : "failed",
+          message: `${current.generation !== operation.generation || entry.reconciliation ? "Late completion retained for accounting; no scene publication. " : ""}${storedReceipt.failure?.message ?? `${storedReceipt.provider} HTTP ${storedReceipt.status ?? "unknown"}`}`,
+        }, storedReceipt.failure);
       });
     },
   };

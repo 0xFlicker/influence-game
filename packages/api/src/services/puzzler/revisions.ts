@@ -112,14 +112,25 @@ export async function registerPresentationEditRevision(
     await assertCompetitionOperator(tx, actorId);
     const parent = revisionNumber(baseRevision);
     if (parent !== null) await requirePresenter(tx, versionDigest, parent);
-    const revision = await insertPresenter(tx, {
-      ...data,
-      versionDigest,
-      actorId,
-      label: "Presentation edit",
-      feedbackJobId: feedbackKey,
-    });
-    await tx.insert(pictures).values(prepared.map((picture) => ({ ...picture, revision })));
+    await lockVersion(tx, versionDigest);
+    const [existing] = await tx
+      .select({ revision: presenters.revision })
+      .from(presenters)
+      .where(and(eq(presenters.versionDigest, versionDigest), eq(presenters.feedbackJobId, feedbackKey)))
+      .limit(1);
+    const revision = existing
+      ? existing.revision
+      : await insertPresenter(tx, {
+          ...data,
+          versionDigest,
+          actorId,
+          label: "Presentation edit",
+          feedbackJobId: feedbackKey,
+        });
+    await tx
+      .insert(pictures)
+      .values(prepared.map((picture) => ({ ...picture, revision })))
+      .onConflictDoNothing();
     return revisionId(revision);
   });
   return { revisionId: registeredId, previewSource: preview.source };

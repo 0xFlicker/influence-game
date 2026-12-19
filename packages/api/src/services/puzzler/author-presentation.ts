@@ -23,7 +23,7 @@ import { PuzzlerError } from "./journal";
 import { revisionNumber } from "./presentation-index";
 import { readCompetitionVersionMedia } from "./presentation-assets";
 import { presenterDraft, presenterFile, versionSource } from "./presenters";
-import { buildTrustedPuzzlerRenderer } from "./renderer-build";
+import { buildTrustedPuzzlerPreviewScript, buildTrustedPuzzlerRenderer } from "./renderer-build";
 import { readFeedbackSource } from "./revisions";
 import { readFeedbackMatchReviewInputs, type PuzzlerSceneSource } from "./scene-source";
 
@@ -357,16 +357,16 @@ export async function renderMomentSnapshotPng(
   try {
     const assetsDir = join(directory, "puzzler");
     await mkdir(assetsDir, { recursive: true });
-    const rendererBundle = await buildTrustedPuzzlerRenderer(competitionRepositoryRoot);
+    const packaged = import.meta.path.endsWith(".js") || existsSync(join(competitionRepositoryRoot, "renderer.js"));
+    const [rendererBundle, previewScriptBytes] = await Promise.all([
+      buildTrustedPuzzlerRenderer(competitionRepositoryRoot, packaged),
+      buildTrustedPuzzlerPreviewScript(competitionRepositoryRoot, packaged),
+    ]);
     await writeFile(join(assetsDir, "renderer.js"), rendererBundle.bytes);
     await writeFile(join(assetsDir, `background.${roomSelection.extension}`), backgroundBytes);
 
-    const previewEntry = join(competitionRepositoryRoot, "packages/web/src/components/games/puzzler/preview.ts");
     const previewScript = join(directory, "preview.js");
-    execFileSync(process.execPath, ["build", previewEntry, "--target=bun", "--outfile", previewScript], {
-      timeout: 45_000,
-      stdio: "ignore",
-    });
+    await writeFile(previewScript, previewScriptBytes);
 
     await writeFile(join(directory, "brief.json"), JSON.stringify({
       seatCount: pkg.catalog.seatCount,
