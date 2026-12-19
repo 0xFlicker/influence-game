@@ -45,11 +45,15 @@ export function thinkingPicture(cue: ExportCue, actorId = cue.speech?.speakerId)
   const rosterActor = picture.roster.find(player => player.id === actorId);
   const actor = beat?.kind === "portrait" && beat.player.id === actorId ? beat.player
     : beat?.kind === "diary-highlight" && beat.player.id === actorId ? beat.player
+    : beat?.kind === "nominee-selection" && beat.chooser.id === actorId ? beat.chooser
     : beat?.kind === "portrait-room" ? beat.participants.find(player => player.id === actorId) ?? rosterActor : rosterActor;
   if (!actor) throw new Error(`Thinking actor is absent from source roster: ${actorId}`);
   const backgroundUrl = beat ? influenceRoomBackground(beat,picture.ledger) : undefined;
   return {kind:"thinking",gameKind:"influence",actor:{...actor,persona:actor.persona ?? ""},sourceElapsedMs,backgroundUrl,ballotFraming:Boolean(picture.ledger),
     ...(beat?.kind === "diary-highlight" && !beat.scene && {diaryFraming:true}),
+    ...(beat?.kind === "nominee-selection" && {
+      nomineeSelection:{kind:"nominee-selection" as const,chooser:beat.chooser,nominees:beat.nominees,selectedId:null},
+    }),
     ...(beat?.kind === "safety-chain" && beat.cue.kind === "safety_bounce_pointer" && {
       chain:{kind:"safety-chain-thinking" as const,board:beat.cue.before.safetyBounce!,actorId,round:beat.cue.round,
         roster:beat.roster.map(player => ({id:player.id,name:player.name,persona:player.persona,personaKey:player.personaKey,

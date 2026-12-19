@@ -154,6 +154,7 @@ export async function generateAnonymousCreationTurn(
       ...(input.ownerKey ? { ownerKey: input.ownerKey } : {}),
       hasImage: false,
       editing: false,
+      authenticated: false,
     },
     signal,
     attempt,

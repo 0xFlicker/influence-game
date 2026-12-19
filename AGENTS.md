@@ -47,8 +47,9 @@
 - **Bun only** (never npm or pnpm).
 - **Baselines:**
   - `bun run test` — fast provider-free baseline (classification + engine/web/protocol).
-  - `bun run test:postgres` — required API baseline (4 parallel shards, disposable DB per Bun process; CI runs 1 shard per runner with `--max-concurrency 1`).
-  - `bun run check` — broader local baseline.
+  - `bun run test:postgres` — required API baseline (4 parallel shards, disposable DB per Bun process; manual Linux CI runs 1 shard per runner with `--max-concurrency 1`).
+  - `bun run check` — static baseline (`typecheck` + `lint`).
+  - **Local push gate & slim GHA CI:** Unit and PostgreSQL tests are enforced locally before push via `.githooks/pre-push` (enable with `bun run hooks:install`) rather than running automatically on every GitHub Actions PR/push. `.github/workflows/ci.yml` runs one consolidated fast static/release `check` job on PRs and `main` (plus `main` image publish/release manifest); on-demand Linux test runs live in `.github/workflows/linux-tests.yml` (`workflow_dispatch`).
 - **Local Postgres:** Runs in Docker on `127.0.0.1:54320`. If a sandboxed command reports `ECONNREFUSED`, rerun with elevated access before assuming Postgres is down.
 - **DB isolation:** Every shared-Postgres test must call `setupTestDB()` (session advisory lock) before mutating the DB and remain sequential within its process (never `test.concurrent` / `describe.concurrent`). Browser harnesses use per-process DBs and must drop them and terminate API/web children in cleanup.
 - **Test classification:** Ordinary engine/web/protocol tests are provider-free; API tests are Postgres-owned; deterministic browser tests use `*.e2e.test.ts`; live-provider/external-write tests (`*.live-provider.test.ts`, `*.external-smoke.test.ts`) are opt-in only and never receive credentials in required CI. Classify root Playwright specs in `scripts/check-test-classification.ts`. Preserve debugging snapshots under `docs/simulations/`.

@@ -27,6 +27,10 @@ import { SCREENING_POLICY_VERSION } from "./agent-screening-policy.js";
 import { normalizeModelPreference } from "@influence/engine/game-model-routing";
 import { currentPublishedModelPreference } from "./model-lifecycle-settings.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
+import {
+  deriveTransparentAvatarForAcceptedProfile,
+  refreshWaitingGamesForAgents,
+} from "./transparent-avatar-derivation.js";
 
 /** A completed assessment may publish only its current untouched submission. */
 export async function publishScreenedAgent(db: DrizzleDB, revisionId: string) {
@@ -321,11 +325,18 @@ async function publishScreenedAgentOnce(db: DrizzleDB, revisionId: string) {
   });
   if (resolvedReviewId) abortActiveOwnerLearningReview(resolvedReviewId);
   if (result) {
+    const derivedPortrait = await deriveTransparentAvatarForAcceptedProfile(
+      db,
+      result.profile.id,
+    );
     await refreshPublicProjectionsBestEffort(db, {
       kind: "agent_profile_updated",
       agentId: result.profile.id,
       ownerUserId: result.profile.userId,
     });
+    if (derivedPortrait) {
+      await refreshWaitingGamesForAgents(db, [result.profile.id]);
+    }
   }
   return result;
 }

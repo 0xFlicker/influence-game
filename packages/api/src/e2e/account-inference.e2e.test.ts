@@ -85,7 +85,9 @@ test('incomplete identity can be completed and a failed save retried',async()=>{
    } else void request.continue();
   });
   await page.goto(`${servers.webUrl}/dashboard/agents/${agentId}/edit`,{waitUntil:'networkidle0'});
-  await page.waitForSelector('#agent-name');
+  await page.waitForSelector('[data-agent-workspace][data-mode="guided"]');
+  await page.evaluate("[...document.querySelectorAll('[aria-label=\"Editing mode\"] button')].find(button=>button.textContent.trim()==='Advanced').click()");
+  await page.waitForSelector('#agent-name',{visible:true});
   expect(await page.$eval('button[type="submit"]',button=>(button as unknown as {disabled:boolean}).disabled)).toBe(true);
   await page.evaluate("[...document.querySelectorAll('button')].find(button=>button.textContent.trim()==='Complete').click()");
   await page.waitForSelector('#agent-gender-female[aria-checked="true"]');

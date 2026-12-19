@@ -2715,6 +2715,7 @@ export type AgentContentSnapshot = Pick<SavedAgent, "name" | "personality" | "pe
 export interface SavedAgent {
   profileHref?: string | null;
   transparentBodyUrl?: string | null;
+  transparentAvatarUrl?: string | null;
   submittedArtwork?: { imageUrl: string | null; hasFullBody: boolean } | null;
   reviewState?: "accepted" | "reviewing" | "held";
   voiceId?: string | null;
@@ -3861,8 +3862,59 @@ export interface GamePresentation {
   messages: Array<{ id: number; entry: WsTranscriptEntry }>;
 }
 
-export function getGamePresentation(id: string, afterSequence: number, signal?: AbortSignal): Promise<GamePresentation> {
-  return apiFetch(`/api/games/${id}/presentation?afterSequence=${afterSequence}`, { signal });
+function extractStaticWatchPlayerIdentity(player: GameWatchPlayer) {
+  return {
+    persona: player.persona,
+    ...(player.personaKey !== undefined && { personaKey: player.personaKey }),
+    ...(player.avatarUrl !== undefined && { avatarUrl: player.avatarUrl }),
+    ...(player.currentAgent !== undefined && { currentAgent: player.currentAgent }),
+    ...(player.modelPreference !== undefined && { modelPreference: player.modelPreference }),
+  };
+}
+
+function hydrateCompactFramePlayers(
+  frames: GameWatchReplayFrame[],
+  identityPlayers: readonly GameWatchPlayer[],
+): GameWatchReplayFrame[] {
+  if (!frames.length || !identityPlayers.length) return frames;
+  const staticIdentityById = new Map(
+    identityPlayers.map((player) => [player.id, extractStaticWatchPlayerIdentity(player)] as const),
+  );
+  return frames.map((frame) => ({
+    ...frame,
+    players: frame.players.map((player) => {
+      if (player.persona !== undefined) return player;
+      const identity = staticIdentityById.get(player.id);
+      if (!identity) return player;
+      return {
+        ...identity,
+        id: player.id,
+        name: player.name,
+        status: player.status,
+        shielded: player.shielded,
+        ...(player.pressureStatus !== undefined && { pressureStatus: player.pressureStatus }),
+        ...(player.exposeScore !== undefined && { exposeScore: player.exposeScore }),
+      };
+    }),
+  }));
+}
+
+export function hydrateCompactGamePresentation(presentation: GamePresentation): GamePresentation {
+  if (!presentation.frames.length || !presentation.watchState?.players?.length) return presentation;
+  return {
+    ...presentation,
+    frames: hydrateCompactFramePlayers(presentation.frames, presentation.watchState.players),
+  };
+}
+
+export function hydrateCompactReplayWatchFrames(frames: GameWatchReplayFrame[]): GameWatchReplayFrame[] {
+  if (frames.length <= 1 || !frames[0]?.players?.length) return frames;
+  return hydrateCompactFramePlayers(frames, frames[0].players);
+}
+
+export async function getGamePresentation(id: string, afterSequence: number, signal?: AbortSignal): Promise<GamePresentation> {
+  const presentation = await apiFetch<GamePresentation>(`/api/games/${id}/presentation?afterSequence=${afterSequence}&compact=1`, { signal });
+  return hydrateCompactGamePresentation(presentation);
 }
 
 export async function getGameReplayWatchFrames(
@@ -3880,10 +3932,12 @@ export async function getGameReplayWatchFrames(
   if (options.presentationOnly !== undefined) {
     params.set("presentationOnly", String(options.presentationOnly));
   }
+  params.set("compact", "1");
   const query = params.size === 0 ? "" : `?${params.toString()}`;
-  return apiFetch(`/api/games/${id}/replay-watch-frames${query}`, {
+  const frames = await apiFetch<GameWatchReplayFrame[]>(`/api/games/${id}/replay-watch-frames${query}`, {
     signal: options.signal,
   });
+  return hydrateCompactReplayWatchFrames(frames);
 }
 
 // ---------------------------------------------------------------------------

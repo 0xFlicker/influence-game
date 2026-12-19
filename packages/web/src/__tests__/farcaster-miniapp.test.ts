@@ -31,7 +31,7 @@ describe("farcaster mini app builders", () => {
     const embed = buildMiniAppEmbed(FARCASTER_PRODUCTION_ORIGIN);
     expect(embed.version).toBe("1");
     expect(embed.imageUrl).toBe(
-      "https://thehouse.game/social/house-farcaster.png",
+      "https://thehouse.game/static/social/house-farcaster.png",
     );
     expect(embed.button.title).toBe(FARCASTER_BUTTON_TITLE);
     expect(embed.button.title.length).toBeLessThanOrEqual(32);

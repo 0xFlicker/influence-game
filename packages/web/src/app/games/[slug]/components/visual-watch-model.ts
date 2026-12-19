@@ -92,7 +92,8 @@ export function visualWatchPresentation(data: VisualWatchData, cue: Presentation
       const ids = event.type === "council.elimination_resolved" ? [event.payload.eliminated] : event.payload.autoEliminated ? [event.payload.autoEliminated] : event.payload.candidates ?? [];
       const headline = event.type === "council.elimination_resolved" ? `${named(event.payload.eliminated)} leaves the game` : event.payload.autoEliminated ? `${named(event.payload.autoEliminated)} leaves automatically` : "Council candidates";
       const detail = event.type === "council.elimination_resolved" ? `${event.payload.method} · ${players.map(player => ({name:player.name,count:Object.values(event.payload.tally.votes).filter(id=>id===player.id).length})).filter(row=>row.count>0).map(row=>`${row.name}: ${row.count}`).join(" · ")}` : event.payload.method;
-      return {rooms,beat:{kind:"house-result",text:message.text,result:{kind:"canonical-result",headline,detail,players:players.filter(player=>ids.includes(player.id)).map(player=>({...player,avatarUrl:data.portraits[player.id] ?? player.avatarUrl}))}}};
+      const isElimination = event.type === "council.elimination_resolved" || Boolean(event.payload.autoEliminated);
+      return {rooms,beat:{kind:"house-result",text:message.text,result:{kind:"canonical-result",headline,detail,...(isElimination && {elimination:true}),players:players.filter(player=>ids.includes(player.id)).map(player=>({...player,avatarUrl:data.portraits[player.id] ?? player.avatarUrl,fullBodyReferenceUrl:data.fullBodies?.[player.id],headRectangle:data.fullBodyHeads?.[player.id]}))}}};
     }
   }
   const formal = message?.formalSpeech;
@@ -123,7 +124,7 @@ export function visualWatchPresentation(data: VisualWatchData, cue: Presentation
       const name = players.find((player) => player.id === cue.playerId)?.name ?? "Player";
       const player = players.find(player => player.id === cue.playerId);
       beat = cue.resultsPresentation && player
-        ? {kind:"elimination-result", player:{...player, avatarUrl:data.portraits[player.id] ?? player.avatarUrl}, ...(cue.resultJuryVotes && Object.keys(cue.resultJuryVotes).length > 0 && {juryCounts:players.map(p=>({name:p.name,votes:Object.values(cue.resultJuryVotes!).filter(id=>id===p.id).length})).filter(row=>row.votes>0)}), ...(cue.resultVotes && {counts:players.map(p => ({name:p.name,votes:Object.values(cue.resultVotes!).filter(id=>id===p.id).length})).filter(row=>row.votes>0)})}
+        ? {kind:"elimination-result", player:{...player, avatarUrl:data.portraits[player.id] ?? player.avatarUrl, fullBodyReferenceUrl:data.fullBodies?.[player.id], headRectangle:data.fullBodyHeads?.[player.id]}, ...(cue.resultJuryVotes && Object.keys(cue.resultJuryVotes).length > 0 && {juryCounts:players.map(p=>({name:p.name,votes:Object.values(cue.resultJuryVotes!).filter(id=>id===p.id).length})).filter(row=>row.votes>0)}), ...(cue.resultVotes && {counts:players.map(p => ({name:p.name,votes:Object.values(cue.resultVotes!).filter(id=>id===p.id).length})).filter(row=>row.votes>0)})}
         : { kind: "house", text: `${name} is out.` };
     }
     if (cue.resultsPresentation && beat && message?.dialogueKind === "house_summary") return {rooms,beat:{kind:"house-result",result:beat,text:message.text}};

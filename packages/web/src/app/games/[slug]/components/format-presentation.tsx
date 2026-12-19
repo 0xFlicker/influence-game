@@ -13,8 +13,9 @@ import { SafetyBounceStage } from "./safety-bounce-stage";
 import { TwoNamesRoleAnchors, TwoNamesStage, TwoNamesVoteStage, TwoNamesResultStage } from "./two-names-stage";
 import { FORMAT_PRESENTATION_METADATA } from "@influence/engine/format-presentation-metadata";
 import {ResultStage, formatResultPlayers} from "./result-stage";
-import {resultRoom} from "./influence-rooms";
+import {INFLUENCE_ROOMS, resultRoom} from "./influence-rooms";
 import {FormatWalkthrough} from "./format-walkthrough";
+import {EliminationStage, formatEliminationFactLines, type EliminationHouseMessage} from "./elimination-stage";
 
 /**
  * True when this cue renders in the unified full-size Empowered Format Selection stage
@@ -49,10 +50,16 @@ export function isCompactEmpowerResult(cue: FormatPresentationCue): boolean {
 }
 
 export function isGroundedFormatResult(cue: FormatPresentationCue): boolean {
-  return isCompactEmpowerResult(cue);
+  return isCompactEmpowerResult(cue)
+    || ((cue.kind === "format_aggregate" || cue.kind === "format_elimination") && cue.after.activeFormatId === "two_names");
 }
 
-export function FormatPresentation(sourceProps: Parameters<typeof FormatPresentationContent>[0] & {sharedBackdrop?: boolean; hideArt?: boolean; houseMessage?: FormatMenuHouseMessage | null; handoff?: FormatMenuHandoff | null; onReadyChange?: (ready: boolean) => void}) {
+/** True when a non-Two-Names format elimination renders on the full-body EliminationStage. */
+export function isFullBodyFormatEliminationCue(cue: FormatPresentationCue): boolean {
+  return Boolean(cue.resultsPresentation && cue.kind === "format_elimination" && cue.after.activeFormatId !== "two_names");
+}
+
+export function FormatPresentation(sourceProps: Parameters<typeof FormatPresentationContent>[0] & {sharedBackdrop?: boolean; hideArt?: boolean; houseMessage?: FormatMenuHouseMessage | null; eliminationHouseMessage?: EliminationHouseMessage | null; exited?: boolean; animateExitFromColor?: boolean; paused?: boolean; handoff?: FormatMenuHandoff | null; onReadyChange?: (ready: boolean) => void}) {
   const publicDelivery = usePublicMediaDelivery();
   const delivery = useMemo(() => publicMediaDeliveryView({cue:sourceProps.cue, roster:sourceProps.roster}, publicDelivery), [sourceProps.cue, sourceProps.roster, publicDelivery]);
   const props = {...sourceProps, ...delivery};
@@ -81,6 +88,29 @@ export function FormatPresentation(sourceProps: Parameters<typeof FormatPresenta
       />
     );
   }
+  if (isFullBodyFormatEliminationCue(cue) && cue.kind === "format_elimination") {
+    const eliminated = roster.find((entry) => entry.id === cue.eliminatedId)
+      ?? { id: cue.eliminatedId, name: cue.eliminatedId, persona: "" };
+    return (
+      <EliminationStage
+        player={eliminated}
+        eyebrow="Format resolved"
+        headline={`${eliminated.name} is eliminated`}
+        facts={formatEliminationFactLines(cue.after.resolution, cue.eliminatedId)}
+        houseMessage={props.eliminationHouseMessage ?? null}
+        exited={props.exited ?? false}
+        animateExitFromColor={props.animateExitFromColor ?? false}
+        elapsedMs={props.elapsedMs ?? 0}
+        paused={props.paused ?? false}
+        reducedMotion={props.reducedMotion ?? false}
+        controlsInset={props.controlsInset ?? 0}
+        backgroundUrl={INFLUENCE_ROOMS.council}
+        dataFormatCue="format_elimination"
+        dataResolutionKind={cue.resolutionKind}
+        onReadyChange={props.onReadyChange}
+      />
+    );
+  }
   const specialized = cue.kind.startsWith("two_names_") || cue.kind.startsWith("safety_bounce_")
     || cue.after.activeFormatId === "two_names";
   const content = <FormatPresentationContent {...props} />;
@@ -99,6 +129,7 @@ function FormatPresentationContent({
   elapsedMs,
   reducedMotion,
   hideArt = false,
+  sharedBackdrop = false,
 }: {
   cue: FormatPresentationCue;
   roster: readonly FormatPresentationRosterPlayer[];
@@ -107,6 +138,7 @@ function FormatPresentationContent({
   elapsedMs?: number;
   reducedMotion?: boolean;
   hideArt?: boolean;
+  sharedBackdrop?: boolean;
 }) {
   if (cue.kind === "empowered_tally" || cue.kind === "empowered_tie") {
     return (
@@ -190,7 +222,7 @@ function FormatPresentationContent({
   }
 
   if ((cue.kind === "format_aggregate" || cue.kind === "format_elimination") && cue.after.activeFormatId === "two_names") {
-    return <TwoNamesResultStage cue={cue} roster={roster} controlsInset={controlsInset} />;
+    return <TwoNamesResultStage cue={cue} roster={roster} controlsInset={controlsInset} sharedBackdrop={sharedBackdrop} />;
   }
 
   if (cue.kind === "format_roll_call" && cue.after.activeFormatId === "two_names") {

@@ -363,7 +363,12 @@ test.each(["majority_elimination_tie", "even_votes_tie", "safety_bounce_tie", "t
   const compiled = compilePresentation({...settings,source:bound,selectedIds:catalog.moments.map(moment => moment.id)});
   const position = compiled.cues.findIndex(cue => cue.picture.kind === "thinking");
   expect(position).toBeGreaterThan(0);
-  expect(compiled.cues[position]!.picture).toMatchObject({kind:"thinking",actor:{id:resolution.payload.tiebreakerId}});
+  expect(compiled.cues[position]!.picture).toMatchObject({
+    kind:"thinking",
+    actor:{id:resolution.payload.tiebreakerId},
+    nomineeSelection:{kind:"nominee-selection",chooser:{id:resolution.payload.tiebreakerId},selectedId:null},
+  });
+  expect("speech" in (compiled.cues[position]!.picture.kind === "thinking" && compiled.cues[position]!.picture.nomineeSelection ? compiled.cues[position]!.picture.nomineeSelection : {})).toBe(false);
   expect(compiled.cues[position]!.timing.thinking).toBe(thoughts[0]!.thinking);
   expect(compiled.cues[position - 1]!.picture).toMatchObject({kind:"influence",cue:{kind:"format_aggregate"}});
   expect(compiled.cues[position + 1]!.picture).toMatchObject({kind:"influence",cue:{kind:"format_tiebreak"},beat:{kind:"nominee-selection",selectedId:null}});

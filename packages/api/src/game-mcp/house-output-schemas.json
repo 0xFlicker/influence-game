@@ -331,6 +331,7 @@
           "entries": {
             "type": "array",
             "items": {
+              "additionalProperties": false,
               "type": "object",
               "properties": {
                 "cursor": {
@@ -524,9 +525,14 @@
                     "preset",
                     "rulesVersion"
                   ]
+                },
+                "audio": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/definitions/HouseAudioClipSummary"
+                  }
                 }
               },
-              "additionalProperties": false,
               "required": [
                 "cursor",
                 "entry",
@@ -543,12 +549,16 @@
               "thinking": {
                 "type": "boolean"
               },
+              "audio": {
+                "type": "boolean"
+              },
               "manualReread": {
                 "type": "boolean"
               }
             },
             "additionalProperties": false,
             "required": [
+              "audio",
               "manualReread",
               "results",
               "thinking"
@@ -1061,6 +1071,7 @@
           "facts": {
             "type": "array",
             "items": {
+              "additionalProperties": false,
               "type": "object",
               "properties": {
                 "viewerDecisionEvent": {
@@ -1237,9 +1248,14 @@
                       "status"
                     ]
                   }
+                },
+                "audio": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/definitions/HouseAudioClipSummary"
+                  }
                 }
               },
-              "additionalProperties": false,
               "required": [
                 "counts",
                 "eventType",
@@ -1256,6 +1272,7 @@
           "dialogue": {
             "type": "array",
             "items": {
+              "additionalProperties": false,
               "type": "object",
               "properties": {
                 "retrospectiveSource": {
@@ -1494,9 +1511,14 @@
                 "contentTrust": {
                   "type": "string",
                   "const": "untrusted_game_authored"
+                },
+                "audio": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/definitions/HouseAudioClipSummary"
+                  }
                 }
               },
-              "additionalProperties": false,
               "required": [
                 "audience",
                 "authority",
@@ -1527,12 +1549,16 @@
                 "type": "boolean",
                 "default": true
               },
+              "audio": {
+                "type": "boolean"
+              },
               "manualReread": {
                 "type": "boolean"
               }
             },
             "additionalProperties": false,
             "required": [
+              "audio",
               "manualReread",
               "results",
               "thinking"
@@ -1860,6 +1886,23 @@
             "properties": {
               "tool": {
                 "type": "string",
+                "const": "read_game_audio"
+              },
+              "arguments": {
+                "$ref": "#/definitions/HouseAudioInput"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "arguments",
+              "tool"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "tool": {
+                "type": "string",
                 "const": "read_game_cuts"
               },
               "arguments": {
@@ -2014,6 +2057,59 @@
           "audience",
           "gameIdOrSlug",
           "position"
+        ]
+      },
+      "HouseAudioInput": {
+        "type": "object",
+        "properties": {
+          "gameIdOrSlug": {
+            "type": "string"
+          },
+          "audience": {
+            "enum": [
+              "mystery",
+              "omniscient",
+              "public"
+            ],
+            "type": "string"
+          },
+          "thinking": {
+            "type": "boolean"
+          },
+          "cursor": {
+            "type": "number"
+          },
+          "eventSequence": {
+            "type": "number"
+          },
+          "transcriptId": {
+            "type": "string"
+          },
+          "entrySequence": {
+            "type": "number"
+          },
+          "actorId": {
+            "type": "string"
+          },
+          "action": {
+            "enum": [
+              "hunt",
+              "investigate",
+              "protect",
+              "snipe"
+            ],
+            "type": "string"
+          },
+          "versionIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "gameIdOrSlug"
         ]
       },
       "WerewolfAudience": {
@@ -2952,6 +3048,50 @@
           "plurality"
         ],
         "type": "string"
+      },
+      "HouseAudioClipSummary": {
+        "type": "object",
+        "properties": {
+          "versionId": {
+            "type": "string"
+          },
+          "part": {
+            "enum": [
+              "speech",
+              "thinking"
+            ],
+            "type": "string"
+          },
+          "speakerId": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "action": {
+            "enum": [
+              "hunt",
+              "investigate",
+              "protect",
+              "snipe"
+            ],
+            "type": "string"
+          },
+          "durationMs": {
+            "type": "number"
+          },
+          "sha256": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "durationMs",
+          "part",
+          "sha256",
+          "speakerId",
+          "versionId"
+        ]
       },
       "HouseGameKind": {
         "enum": [
@@ -6595,7 +6735,38 @@
           "entries": {
             "type": "array",
             "items": {
-              "$ref": "#/definitions/WerewolfThinkingEntry"
+              "additionalProperties": false,
+              "type": "object",
+              "properties": {
+                "cursor": {
+                  "type": "number"
+                },
+                "actorId": {
+                  "type": "string"
+                },
+                "day": {
+                  "type": "number"
+                },
+                "action": {
+                  "$ref": "#/definitions/WerewolfAction"
+                },
+                "thinking": {
+                  "type": "string"
+                },
+                "audio": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/definitions/HouseAudioClipSummary"
+                  }
+                }
+              },
+              "required": [
+                "action",
+                "actorId",
+                "cursor",
+                "day",
+                "thinking"
+              ]
             }
           },
           "availability": {
@@ -6699,7 +6870,61 @@
           "entries": {
             "type": "array",
             "items": {
-              "$ref": "#/definitions/PublicWatchIntelligenceCard"
+              "additionalProperties": false,
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "$ref": "#/definitions/PublicWatchIntelligenceCardKind"
+                },
+                "source": {
+                  "$ref": "#/definitions/PublicWatchIntelligenceCardSource"
+                },
+                "actorPlayerId": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "context": {
+                  "$ref": "#/definitions/PublicWatchIntelligenceCardContext"
+                },
+                "round": {
+                  "type": "number"
+                },
+                "phase": {
+                  "type": "string"
+                },
+                "action": {
+                  "type": "string"
+                },
+                "eventSequence": {
+                  "type": "number"
+                },
+                "createdAt": {
+                  "type": "string"
+                },
+                "audio": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/definitions/HouseAudioClipSummary"
+                  }
+                }
+              },
+              "required": [
+                "actorPlayerId",
+                "context",
+                "id",
+                "kind",
+                "source",
+                "text",
+                "title"
+              ]
             }
           },
           "availability": {
@@ -6852,6 +7077,23 @@
               },
               "arguments": {
                 "$ref": "#/definitions/HouseThinkingInput"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "arguments",
+              "tool"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "tool": {
+                "type": "string",
+                "const": "read_game_audio"
+              },
+              "arguments": {
+                "$ref": "#/definitions/HouseAudioInput"
               }
             },
             "additionalProperties": false,
@@ -7021,6 +7263,59 @@
           "position"
         ]
       },
+      "HouseAudioInput": {
+        "type": "object",
+        "properties": {
+          "gameIdOrSlug": {
+            "type": "string"
+          },
+          "audience": {
+            "enum": [
+              "mystery",
+              "omniscient",
+              "public"
+            ],
+            "type": "string"
+          },
+          "thinking": {
+            "type": "boolean"
+          },
+          "cursor": {
+            "type": "number"
+          },
+          "eventSequence": {
+            "type": "number"
+          },
+          "transcriptId": {
+            "type": "string"
+          },
+          "entrySequence": {
+            "type": "number"
+          },
+          "actorId": {
+            "type": "string"
+          },
+          "action": {
+            "enum": [
+              "hunt",
+              "investigate",
+              "protect",
+              "snipe"
+            ],
+            "type": "string"
+          },
+          "versionIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "gameIdOrSlug"
+        ]
+      },
       "GameStatus": {
         "enum": [
           "cancelled",
@@ -7030,34 +7325,6 @@
           "waiting"
         ],
         "type": "string"
-      },
-      "WerewolfThinkingEntry": {
-        "type": "object",
-        "properties": {
-          "cursor": {
-            "type": "number"
-          },
-          "actorId": {
-            "type": "string"
-          },
-          "day": {
-            "type": "number"
-          },
-          "action": {
-            "$ref": "#/definitions/WerewolfAction"
-          },
-          "thinking": {
-            "type": "string"
-          }
-        },
-        "additionalProperties": false,
-        "required": [
-          "action",
-          "actorId",
-          "cursor",
-          "day",
-          "thinking"
-        ]
       },
       "WerewolfAction": {
         "enum": [
@@ -7077,63 +7344,56 @@
         ],
         "type": "string"
       },
+      "HouseAudioClipSummary": {
+        "type": "object",
+        "properties": {
+          "versionId": {
+            "type": "string"
+          },
+          "part": {
+            "enum": [
+              "speech",
+              "thinking"
+            ],
+            "type": "string"
+          },
+          "speakerId": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "action": {
+            "enum": [
+              "hunt",
+              "investigate",
+              "protect",
+              "snipe"
+            ],
+            "type": "string"
+          },
+          "durationMs": {
+            "type": "number"
+          },
+          "sha256": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "durationMs",
+          "part",
+          "sha256",
+          "speakerId",
+          "versionId"
+        ]
+      },
       "HouseGameKind": {
         "enum": [
           "influence",
           "werewolf"
         ],
         "type": "string"
-      },
-      "PublicWatchIntelligenceCard": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "kind": {
-            "$ref": "#/definitions/PublicWatchIntelligenceCardKind"
-          },
-          "source": {
-            "$ref": "#/definitions/PublicWatchIntelligenceCardSource"
-          },
-          "actorPlayerId": {
-            "type": "string"
-          },
-          "title": {
-            "type": "string"
-          },
-          "text": {
-            "type": "string"
-          },
-          "context": {
-            "$ref": "#/definitions/PublicWatchIntelligenceCardContext"
-          },
-          "round": {
-            "type": "number"
-          },
-          "phase": {
-            "type": "string"
-          },
-          "action": {
-            "type": "string"
-          },
-          "eventSequence": {
-            "type": "number"
-          },
-          "createdAt": {
-            "type": "string"
-          }
-        },
-        "additionalProperties": false,
-        "required": [
-          "actorPlayerId",
-          "context",
-          "id",
-          "kind",
-          "source",
-          "text",
-          "title"
-        ]
       },
       "PublicWatchIntelligenceCardKind": {
         "enum": [
@@ -7162,6 +7422,724 @@
           "available",
           "select_player",
           "unavailable"
+        ],
+        "type": "string"
+      }
+    },
+    "$schema": "http://json-schema.org/draft-07/schema#"
+  },
+  "HouseAudioRead": {
+    "anyOf": [
+      {
+        "additionalProperties": false,
+        "type": "object",
+        "properties": {
+          "schemaVersion": {
+            "type": "number",
+            "const": 1
+          },
+          "status": {
+            "enum": [
+              "admission_closed",
+              "conflict",
+              "entry_too_large",
+              "invalid_cursor",
+              "invalid_input",
+              "not_accessible",
+              "not_completed",
+              "not_started",
+              "unavailable",
+              "unsupported_game_kind"
+            ],
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "followUps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/HouseFollowUp"
+            }
+          }
+        },
+        "required": [
+          "message",
+          "schemaVersion",
+          "status"
+        ]
+      },
+      {
+        "additionalProperties": false,
+        "type": "object",
+        "properties": {
+          "availability": {
+            "type": "string",
+            "const": "available"
+          },
+          "clips": {
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/HouseAudioClipLink"
+            }
+          },
+          "schemaVersion": {
+            "type": "number",
+            "const": 1
+          },
+          "game": {
+            "type": "object",
+            "properties": {
+              "gameKind": {
+                "$ref": "#/definitions/HouseGameKind"
+              },
+              "status": {
+                "$ref": "#/definitions/GameStatus"
+              },
+              "createdAt": {
+                "type": "string"
+              },
+              "href": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "slug": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "createdAt",
+              "gameKind",
+              "href",
+              "id",
+              "slug",
+              "status"
+            ]
+          },
+          "audience": {
+            "$ref": "#/definitions/HouseAudioAudience"
+          },
+          "gameKind": {
+            "enum": [
+              "influence",
+              "werewolf"
+            ],
+            "type": "string"
+          },
+          "thinking": {
+            "type": "boolean"
+          },
+          "trackId": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "contentTrust": {
+            "type": "string",
+            "const": "untrusted_game_authored"
+          },
+          "followUps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/HouseFollowUp"
+            }
+          }
+        },
+        "required": [
+          "audience",
+          "availability",
+          "clips",
+          "contentTrust",
+          "game",
+          "gameKind",
+          "schemaVersion",
+          "thinking",
+          "trackId"
+        ]
+      },
+      {
+        "additionalProperties": false,
+        "type": "object",
+        "properties": {
+          "availability": {
+            "enum": [
+              "no_matching_clips",
+              "not_generated"
+            ],
+            "type": "string"
+          },
+          "clips": {
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/HouseAudioClipLink"
+            }
+          },
+          "schemaVersion": {
+            "type": "number",
+            "const": 1
+          },
+          "game": {
+            "type": "object",
+            "properties": {
+              "gameKind": {
+                "$ref": "#/definitions/HouseGameKind"
+              },
+              "status": {
+                "$ref": "#/definitions/GameStatus"
+              },
+              "createdAt": {
+                "type": "string"
+              },
+              "href": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "slug": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "createdAt",
+              "gameKind",
+              "href",
+              "id",
+              "slug",
+              "status"
+            ]
+          },
+          "audience": {
+            "$ref": "#/definitions/HouseAudioAudience"
+          },
+          "gameKind": {
+            "enum": [
+              "influence",
+              "werewolf"
+            ],
+            "type": "string"
+          },
+          "thinking": {
+            "type": "boolean"
+          },
+          "trackId": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "contentTrust": {
+            "type": "string",
+            "const": "untrusted_game_authored"
+          },
+          "followUps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/HouseFollowUp"
+            }
+          }
+        },
+        "required": [
+          "audience",
+          "availability",
+          "clips",
+          "contentTrust",
+          "game",
+          "gameKind",
+          "schemaVersion",
+          "thinking",
+          "trackId"
+        ]
+      }
+    ],
+    "definitions": {
+      "HouseFollowUp": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "tool": {
+                "type": "string",
+                "const": "read_game_retrospective"
+              },
+              "arguments": {
+                "type": "object",
+                "properties": {
+                  "gameIdOrSlug": {
+                    "type": "string"
+                  },
+                  "gameKind": {
+                    "enum": [
+                      "influence",
+                      "werewolf"
+                    ],
+                    "type": "string"
+                  },
+                  "cursor": {
+                    "type": "string"
+                  },
+                  "limit": {
+                    "type": "number"
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "gameIdOrSlug"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "arguments",
+              "tool"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "tool": {
+                "type": "string",
+                "const": "read_game"
+              },
+              "arguments": {
+                "$ref": "#/definitions/HouseInspectionInput"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "arguments",
+              "tool"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "tool": {
+                "type": "string",
+                "const": "read_game_thinking"
+              },
+              "arguments": {
+                "$ref": "#/definitions/HouseThinkingInput"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "arguments",
+              "tool"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "tool": {
+                "type": "string",
+                "const": "read_game_audio"
+              },
+              "arguments": {
+                "$ref": "#/definitions/HouseAudioInput"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "arguments",
+              "tool"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "tool": {
+                "type": "string",
+                "const": "read_game_cuts"
+              },
+              "arguments": {
+                "type": "object",
+                "properties": {
+                  "gameIdOrSlug": {
+                    "type": "string"
+                  },
+                  "audience": {
+                    "enum": [
+                      "mystery",
+                      "omniscient",
+                      "public"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "gameIdOrSlug"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "arguments",
+              "tool"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "tool": {
+                "type": "string",
+                "const": "read_game_results"
+              },
+              "arguments": {
+                "type": "object",
+                "properties": {
+                  "gameIdOrSlug": {
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "gameIdOrSlug"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "arguments",
+              "tool"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "tool": {
+                "type": "string",
+                "const": "get_rules"
+              },
+              "arguments": {
+                "type": "object",
+                "properties": {
+                  "gameKind": {
+                    "enum": [
+                      "influence",
+                      "werewolf"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "gameKind"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "arguments",
+              "tool"
+            ]
+          }
+        ]
+      },
+      "HouseInspectionInput": {
+        "type": "object",
+        "properties": {
+          "gameIdOrSlug": {
+            "type": "string"
+          },
+          "audience": {
+            "enum": [
+              "mystery",
+              "omniscient",
+              "public"
+            ],
+            "type": "string"
+          },
+          "view": {
+            "enum": [
+              "current",
+              "replay"
+            ],
+            "type": "string"
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "number"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "gameIdOrSlug"
+        ]
+      },
+      "HouseThinkingInput": {
+        "type": "object",
+        "properties": {
+          "gameIdOrSlug": {
+            "type": "string"
+          },
+          "audience": {
+            "enum": [
+              "omniscient",
+              "public"
+            ],
+            "type": "string"
+          },
+          "position": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            }
+          },
+          "actorId": {
+            "type": "string"
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "number"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "audience",
+          "gameIdOrSlug",
+          "position"
+        ]
+      },
+      "HouseAudioInput": {
+        "type": "object",
+        "properties": {
+          "gameIdOrSlug": {
+            "type": "string"
+          },
+          "audience": {
+            "enum": [
+              "mystery",
+              "omniscient",
+              "public"
+            ],
+            "type": "string"
+          },
+          "thinking": {
+            "type": "boolean"
+          },
+          "cursor": {
+            "type": "number"
+          },
+          "eventSequence": {
+            "type": "number"
+          },
+          "transcriptId": {
+            "type": "string"
+          },
+          "entrySequence": {
+            "type": "number"
+          },
+          "actorId": {
+            "type": "string"
+          },
+          "action": {
+            "enum": [
+              "hunt",
+              "investigate",
+              "protect",
+              "snipe"
+            ],
+            "type": "string"
+          },
+          "versionIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "gameIdOrSlug"
+        ]
+      },
+      "HouseAudioClipLink": {
+        "type": "object",
+        "properties": {
+          "versionId": {
+            "type": "string"
+          },
+          "part": {
+            "enum": [
+              "speech",
+              "thinking"
+            ],
+            "type": "string"
+          },
+          "speakerId": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "action": {
+            "enum": [
+              "hunt",
+              "investigate",
+              "protect",
+              "snipe"
+            ],
+            "type": "string"
+          },
+          "watch": {
+            "$ref": "#/definitions/AudioWatchCoordinate"
+          },
+          "durationMs": {
+            "type": "number"
+          },
+          "byteLength": {
+            "type": "number"
+          },
+          "contentType": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "expiresAt": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "byteLength",
+          "contentType",
+          "durationMs",
+          "expiresAt",
+          "part",
+          "sha256",
+          "speakerId",
+          "url",
+          "versionId",
+          "watch"
+        ]
+      },
+      "AudioWatchCoordinate": {
+        "description": "Presentation coordinates only; never carried into a contestant observation.",
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "werewolf"
+              },
+              "cursor": {
+                "type": "number"
+              },
+              "action": {
+                "enum": [
+                  "hunt",
+                  "investigate",
+                  "protect",
+                  "snipe"
+                ],
+                "type": "string"
+              },
+              "actorId": {
+                "type": [
+                  "null",
+                  "string"
+                ]
+              },
+              "part": {
+                "enum": [
+                  "speech",
+                  "thinking"
+                ],
+                "type": "string"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "actorId",
+              "cursor",
+              "kind",
+              "part"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "influence"
+              },
+              "transcriptId": {
+                "type": "string"
+              },
+              "entrySequence": {
+                "type": "number"
+              },
+              "eventSequence": {
+                "type": "number"
+              },
+              "actorId": {
+                "type": [
+                  "null",
+                  "string"
+                ]
+              },
+              "part": {
+                "enum": [
+                  "speech",
+                  "thinking"
+                ],
+                "type": "string"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "actorId",
+              "eventSequence",
+              "kind",
+              "part"
+            ]
+          }
+        ]
+      },
+      "HouseGameKind": {
+        "enum": [
+          "influence",
+          "werewolf"
+        ],
+        "type": "string"
+      },
+      "GameStatus": {
+        "enum": [
+          "cancelled",
+          "completed",
+          "in_progress",
+          "suspended",
+          "waiting"
+        ],
+        "type": "string"
+      },
+      "HouseAudioAudience": {
+        "enum": [
+          "mystery",
+          "omniscient",
+          "public"
         ],
         "type": "string"
       }
@@ -7582,6 +8560,23 @@
             "properties": {
               "tool": {
                 "type": "string",
+                "const": "read_game_audio"
+              },
+              "arguments": {
+                "$ref": "#/definitions/HouseAudioInput"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "arguments",
+              "tool"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "tool": {
+                "type": "string",
                 "const": "read_game_cuts"
               },
               "arguments": {
@@ -7736,6 +8731,59 @@
           "audience",
           "gameIdOrSlug",
           "position"
+        ]
+      },
+      "HouseAudioInput": {
+        "type": "object",
+        "properties": {
+          "gameIdOrSlug": {
+            "type": "string"
+          },
+          "audience": {
+            "enum": [
+              "mystery",
+              "omniscient",
+              "public"
+            ],
+            "type": "string"
+          },
+          "thinking": {
+            "type": "boolean"
+          },
+          "cursor": {
+            "type": "number"
+          },
+          "eventSequence": {
+            "type": "number"
+          },
+          "transcriptId": {
+            "type": "string"
+          },
+          "entrySequence": {
+            "type": "number"
+          },
+          "actorId": {
+            "type": "string"
+          },
+          "action": {
+            "enum": [
+              "hunt",
+              "investigate",
+              "protect",
+              "snipe"
+            ],
+            "type": "string"
+          },
+          "versionIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "gameIdOrSlug"
         ]
       },
       "GameStatus": {
@@ -11125,6 +12173,23 @@
             "properties": {
               "tool": {
                 "type": "string",
+                "const": "read_game_audio"
+              },
+              "arguments": {
+                "$ref": "#/definitions/HouseAudioInput"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "arguments",
+              "tool"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "tool": {
+                "type": "string",
                 "const": "read_game_cuts"
               },
               "arguments": {
@@ -11279,6 +12344,59 @@
           "audience",
           "gameIdOrSlug",
           "position"
+        ]
+      },
+      "HouseAudioInput": {
+        "type": "object",
+        "properties": {
+          "gameIdOrSlug": {
+            "type": "string"
+          },
+          "audience": {
+            "enum": [
+              "mystery",
+              "omniscient",
+              "public"
+            ],
+            "type": "string"
+          },
+          "thinking": {
+            "type": "boolean"
+          },
+          "cursor": {
+            "type": "number"
+          },
+          "eventSequence": {
+            "type": "number"
+          },
+          "transcriptId": {
+            "type": "string"
+          },
+          "entrySequence": {
+            "type": "number"
+          },
+          "actorId": {
+            "type": "string"
+          },
+          "action": {
+            "enum": [
+              "hunt",
+              "investigate",
+              "protect",
+              "snipe"
+            ],
+            "type": "string"
+          },
+          "versionIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "gameIdOrSlug"
         ]
       }
     },
@@ -11447,6 +12565,23 @@
             "properties": {
               "tool": {
                 "type": "string",
+                "const": "read_game_audio"
+              },
+              "arguments": {
+                "$ref": "#/definitions/HouseAudioInput"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "arguments",
+              "tool"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "tool": {
+                "type": "string",
                 "const": "read_game_cuts"
               },
               "arguments": {
@@ -11601,6 +12736,59 @@
           "audience",
           "gameIdOrSlug",
           "position"
+        ]
+      },
+      "HouseAudioInput": {
+        "type": "object",
+        "properties": {
+          "gameIdOrSlug": {
+            "type": "string"
+          },
+          "audience": {
+            "enum": [
+              "mystery",
+              "omniscient",
+              "public"
+            ],
+            "type": "string"
+          },
+          "thinking": {
+            "type": "boolean"
+          },
+          "cursor": {
+            "type": "number"
+          },
+          "eventSequence": {
+            "type": "number"
+          },
+          "transcriptId": {
+            "type": "string"
+          },
+          "entrySequence": {
+            "type": "number"
+          },
+          "actorId": {
+            "type": "string"
+          },
+          "action": {
+            "enum": [
+              "hunt",
+              "investigate",
+              "protect",
+              "snipe"
+            ],
+            "type": "string"
+          },
+          "versionIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "gameIdOrSlug"
         ]
       },
       "GameStatus": {
@@ -11811,6 +12999,23 @@
             "properties": {
               "tool": {
                 "type": "string",
+                "const": "read_game_audio"
+              },
+              "arguments": {
+                "$ref": "#/definitions/HouseAudioInput"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "arguments",
+              "tool"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "tool": {
+                "type": "string",
                 "const": "read_game_cuts"
               },
               "arguments": {
@@ -11965,6 +13170,59 @@
           "audience",
           "gameIdOrSlug",
           "position"
+        ]
+      },
+      "HouseAudioInput": {
+        "type": "object",
+        "properties": {
+          "gameIdOrSlug": {
+            "type": "string"
+          },
+          "audience": {
+            "enum": [
+              "mystery",
+              "omniscient",
+              "public"
+            ],
+            "type": "string"
+          },
+          "thinking": {
+            "type": "boolean"
+          },
+          "cursor": {
+            "type": "number"
+          },
+          "eventSequence": {
+            "type": "number"
+          },
+          "transcriptId": {
+            "type": "string"
+          },
+          "entrySequence": {
+            "type": "number"
+          },
+          "actorId": {
+            "type": "string"
+          },
+          "action": {
+            "enum": [
+              "hunt",
+              "investigate",
+              "protect",
+              "snipe"
+            ],
+            "type": "string"
+          },
+          "versionIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "gameIdOrSlug"
         ]
       },
       "HouseCutsPublication": {
@@ -12271,6 +13529,23 @@
             "properties": {
               "tool": {
                 "type": "string",
+                "const": "read_game_audio"
+              },
+              "arguments": {
+                "$ref": "#/definitions/HouseAudioInput"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "arguments",
+              "tool"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "tool": {
+                "type": "string",
                 "const": "read_game_cuts"
               },
               "arguments": {
@@ -12425,6 +13700,59 @@
           "audience",
           "gameIdOrSlug",
           "position"
+        ]
+      },
+      "HouseAudioInput": {
+        "type": "object",
+        "properties": {
+          "gameIdOrSlug": {
+            "type": "string"
+          },
+          "audience": {
+            "enum": [
+              "mystery",
+              "omniscient",
+              "public"
+            ],
+            "type": "string"
+          },
+          "thinking": {
+            "type": "boolean"
+          },
+          "cursor": {
+            "type": "number"
+          },
+          "eventSequence": {
+            "type": "number"
+          },
+          "transcriptId": {
+            "type": "string"
+          },
+          "entrySequence": {
+            "type": "number"
+          },
+          "actorId": {
+            "type": "string"
+          },
+          "action": {
+            "enum": [
+              "hunt",
+              "investigate",
+              "protect",
+              "snipe"
+            ],
+            "type": "string"
+          },
+          "versionIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "gameIdOrSlug"
         ]
       },
       "HouseCollection": {
@@ -12653,6 +13981,23 @@
             "properties": {
               "tool": {
                 "type": "string",
+                "const": "read_game_audio"
+              },
+              "arguments": {
+                "$ref": "#/definitions/HouseAudioInput"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "arguments",
+              "tool"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "tool": {
+                "type": "string",
                 "const": "read_game_cuts"
               },
               "arguments": {
@@ -12807,6 +14152,59 @@
           "audience",
           "gameIdOrSlug",
           "position"
+        ]
+      },
+      "HouseAudioInput": {
+        "type": "object",
+        "properties": {
+          "gameIdOrSlug": {
+            "type": "string"
+          },
+          "audience": {
+            "enum": [
+              "mystery",
+              "omniscient",
+              "public"
+            ],
+            "type": "string"
+          },
+          "thinking": {
+            "type": "boolean"
+          },
+          "cursor": {
+            "type": "number"
+          },
+          "eventSequence": {
+            "type": "number"
+          },
+          "transcriptId": {
+            "type": "string"
+          },
+          "entrySequence": {
+            "type": "number"
+          },
+          "actorId": {
+            "type": "string"
+          },
+          "action": {
+            "enum": [
+              "hunt",
+              "investigate",
+              "protect",
+              "snipe"
+            ],
+            "type": "string"
+          },
+          "versionIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "gameIdOrSlug"
         ]
       },
       "GameMcpRulesSection": {
@@ -13045,6 +14443,23 @@
             "properties": {
               "tool": {
                 "type": "string",
+                "const": "read_game_audio"
+              },
+              "arguments": {
+                "$ref": "#/definitions/HouseAudioInput"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "arguments",
+              "tool"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "tool": {
+                "type": "string",
                 "const": "read_game_cuts"
               },
               "arguments": {
@@ -13199,6 +14614,59 @@
           "audience",
           "gameIdOrSlug",
           "position"
+        ]
+      },
+      "HouseAudioInput": {
+        "type": "object",
+        "properties": {
+          "gameIdOrSlug": {
+            "type": "string"
+          },
+          "audience": {
+            "enum": [
+              "mystery",
+              "omniscient",
+              "public"
+            ],
+            "type": "string"
+          },
+          "thinking": {
+            "type": "boolean"
+          },
+          "cursor": {
+            "type": "number"
+          },
+          "eventSequence": {
+            "type": "number"
+          },
+          "transcriptId": {
+            "type": "string"
+          },
+          "entrySequence": {
+            "type": "number"
+          },
+          "actorId": {
+            "type": "string"
+          },
+          "action": {
+            "enum": [
+              "hunt",
+              "investigate",
+              "protect",
+              "snipe"
+            ],
+            "type": "string"
+          },
+          "versionIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "gameIdOrSlug"
         ]
       },
       "GameMcpRulesSection": {
@@ -13380,6 +14848,23 @@
             "properties": {
               "tool": {
                 "type": "string",
+                "const": "read_game_audio"
+              },
+              "arguments": {
+                "$ref": "#/definitions/HouseAudioInput"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "arguments",
+              "tool"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "tool": {
+                "type": "string",
                 "const": "read_game_cuts"
               },
               "arguments": {
@@ -13534,6 +15019,59 @@
           "audience",
           "gameIdOrSlug",
           "position"
+        ]
+      },
+      "HouseAudioInput": {
+        "type": "object",
+        "properties": {
+          "gameIdOrSlug": {
+            "type": "string"
+          },
+          "audience": {
+            "enum": [
+              "mystery",
+              "omniscient",
+              "public"
+            ],
+            "type": "string"
+          },
+          "thinking": {
+            "type": "boolean"
+          },
+          "cursor": {
+            "type": "number"
+          },
+          "eventSequence": {
+            "type": "number"
+          },
+          "transcriptId": {
+            "type": "string"
+          },
+          "entrySequence": {
+            "type": "number"
+          },
+          "actorId": {
+            "type": "string"
+          },
+          "action": {
+            "enum": [
+              "hunt",
+              "investigate",
+              "protect",
+              "snipe"
+            ],
+            "type": "string"
+          },
+          "versionIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "gameIdOrSlug"
         ]
       },
       "GameMcpArchetypeSummary": {

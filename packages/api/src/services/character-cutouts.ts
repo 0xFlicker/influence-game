@@ -162,7 +162,10 @@ export async function acceptCutout(db: DrizzleDB, id: string, token: string, byt
     eq(jobs.tokenHash, cutoutTokenHash(token)), sql`${jobs.leaseUntil} > now()`)).returning({ id: jobs.id });
   if (!finished) return false;
   try { await saveReadyCharacterArt(db, id); }
-  catch (error) { console.error("[character-art] Finished image retained; saving will retry", { jobId: id, error }); }
+  catch (error) {
+    console.error("[character-art] Finished image retained; saving will retry", { jobId: id, error });
+    fireAndForgetAsyncJob("character_cutout_dispatch", id, { delaySeconds: 15 });
+  }
   return true;
 }
 
@@ -336,6 +339,7 @@ export async function finalizeDirectCutoutUpload(
     await saveReadyCharacterArt(db, id);
   } catch (error) {
     console.error("[character-art] Finished image retained; saving will retry", { jobId: id, error });
+    fireAndForgetAsyncJob("character_cutout_dispatch", id, { delaySeconds: 15 });
   }
   return true;
 }

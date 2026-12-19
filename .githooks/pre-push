@@ -1,0 +1,231 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "${SKIP_PRE_PUSH_TESTS:-0}" = "1" ]; then
+  echo "[pre-push] SKIP_PRE_PUSH_TESTS=1 set; skipping local verification."
+  exit 0
+fi
+
+zero_oid="0000000000000000000000000000000000000000"
+repo_root="$(git rev-parse --show-toplevel)"
+git_common_dir="$(git rev-parse --git-common-dir)"
+if [[ "$git_common_dir" != /* ]]; then
+  git_common_dir="$(cd "$repo_root" && cd "$git_common_dir" && pwd)"
+fi
+cache_file="${PRE_PUSH_CACHE_FILE:-$git_common_dir/.pre-push-cache}"
+
+cd "$repo_root"
+
+pushing_main=0
+pushed_oids=()
+changed_files=""
+
+collect_changed_files() {
+  local local_oid="$1"
+  local remote_oid="$2"
+
+  if [ "$remote_oid" != "$zero_oid" ] && git cat-file -e "$remote_oid^{commit}" 2>/dev/null; then
+    git diff --name-only "$remote_oid" "$local_oid"
+    return
+  fi
+
+  local base_ref=""
+  for candidate in origin/main main; do
+    if git rev-parse --verify --quiet "$candidate" >/dev/null 2>&1; then
+      base_ref="$candidate"
+      break
+    fi
+  done
+
+  if [ -n "$base_ref" ]; then
+    local merge_base
+    merge_base="$(git merge-base "$base_ref" "$local_oid" 2>/dev/null || true)"
+    if [ -n "$merge_base" ] && [ "$merge_base" != "$local_oid" ]; then
+      git diff --name-only "$merge_base" "$local_oid"
+      return
+    fi
+  fi
+
+  git diff-tree --no-commit-id --name-only -r --root "$local_oid"
+}
+
+while read -r local_ref local_oid remote_ref remote_oid; do
+  [ -z "${local_ref:-}" ] && continue
+  # Skip branch/ref deletions and tag-only pushes.
+  if [ "$local_oid" = "$zero_oid" ] || [[ "$local_ref" == refs/tags/* ]]; then
+    continue
+  fi
+  if [ "$remote_ref" = "refs/heads/main" ]; then
+    pushing_main=1
+  fi
+  pushed_oids+=("$local_oid")
+  ref_files="$(collect_changed_files "$local_oid" "$remote_oid")"
+  if [ -n "$ref_files" ]; then
+    changed_files+="${ref_files}"$'\n'
+  fi
+done
+
+if [ "${#pushed_oids[@]}" -eq 0 ]; then
+  exit 0
+fi
+
+changed_files="$(LC_ALL=C sort -u <<< "$changed_files")"
+
+needs_static_and_unit=0
+needs_postgres=0
+
+if [ "${PRE_PUSH_ALL:-0}" = "1" ]; then
+  needs_static_and_unit=1
+  needs_postgres=1
+else
+  if grep -Eq '^(packages/|scripts/|workers/|\.github/|\.githooks/|e2e/|deployment/|Dockerfile|package\.json$|bun\.lock$|bunfig.*\.toml$|tsconfig\.json$)' <<< "$changed_files"; then
+    needs_static_and_unit=1
+  fi
+  if [ "${PRE_PUSH_POSTGRES:-0}" = "1" ] || { [ "$pushing_main" -eq 1 ] && [ "$needs_static_and_unit" -eq 1 ]; }; then
+    needs_postgres=1
+  elif grep -Eq '^packages/api/' <<< "$changed_files"; then
+    needs_postgres=1
+  fi
+fi
+
+if [ "$needs_static_and_unit" -eq 0 ] && [ "$needs_postgres" -eq 0 ]; then
+  echo "[pre-push] No code, script, or workflow changes in pushed commits; skipping local test suites."
+  exit 0
+fi
+
+unique_oids=()
+while IFS= read -r oid; do
+  [ -n "$oid" ] && unique_oids+=("$oid")
+done < <(printf '%s\n' "${pushed_oids[@]}" | LC_ALL=C sort -u)
+
+is_oid_cached() {
+  local oid="$1"
+  local lane="$2"
+  [ -f "$cache_file" ] && grep -Fqx "${oid} ${lane}" "$cache_file"
+}
+
+all_required_cached=1
+for oid in "${unique_oids[@]}"; do
+  if [ "$needs_static_and_unit" -eq 1 ]; then
+    if ! is_oid_cached "$oid" "static" || ! is_oid_cached "$oid" "provider-free"; then
+      all_required_cached=0
+      break
+    fi
+  fi
+  if [ "$needs_postgres" -eq 1 ]; then
+    if ! is_oid_cached "$oid" "postgres"; then
+      all_required_cached=0
+      break
+    fi
+  fi
+done
+
+if [ "$all_required_cached" -eq 1 ]; then
+  echo "[pre-push] Required checks already verified for pushed commit(s)."
+  exit 0
+fi
+
+if [ ! -d "$repo_root/node_modules" ]; then
+  echo "[pre-push] node_modules is missing in $repo_root." >&2
+  echo "[pre-push] Run 'bun install --frozen-lockfile' first (or bypass intentionally with 'git push --no-verify')." >&2
+  exit 1
+fi
+
+head_oid="$(git rev-parse HEAD)"
+if [ "${#unique_oids[@]}" -ne 1 ] || [ "${unique_oids[0]}" != "$head_oid" ]; then
+  echo "[pre-push] Refusing to verify uncached commit(s) that do not match checked-out HEAD (${head_oid:0:8})." >&2
+  echo "[pre-push] Check out the exact branch/commit being pushed and retry (or bypass intentionally with 'git push --no-verify')." >&2
+  exit 1
+fi
+
+untracked_tested="$(git ls-files --others --exclude-standard -- packages scripts workers e2e deployment)"
+if ! git diff --quiet HEAD -- || ! git diff --cached --quiet HEAD -- || [ -n "$untracked_tested" ]; then
+  echo "[pre-push] Working tree does not match pushed commit ${head_oid:0:8} (uncommitted changes or untracked files in tested paths)." >&2
+  echo "[pre-push] Commit or stash changes so local checks verify the exact pushed snapshot (or bypass intentionally with 'git push --no-verify')." >&2
+  exit 1
+fi
+
+verified_oid="$head_oid"
+
+record_cache() {
+  local lane="$1"
+  mkdir -p "$(dirname "$cache_file")"
+  touch "$cache_file"
+  if ! grep -Fqx "${verified_oid} ${lane}" "$cache_file"; then
+    printf '%s %s\n' "$verified_oid" "$lane" >> "$cache_file"
+    # Keep the cache file bounded.
+    local line_count
+    line_count="$(wc -l < "$cache_file" | tr -d ' ')"
+    if [ "$line_count" -gt 200 ]; then
+      tail -n 200 "$cache_file" > "${cache_file}.tmp" && mv "${cache_file}.tmp" "$cache_file"
+    fi
+  fi
+}
+
+check_postgres_reachable() {
+  if [ "${PRE_PUSH_SKIP_DB_PROBE:-0}" = "1" ]; then
+    return 0
+  fi
+  local db_url="${TEST_DATABASE_URL:-postgresql://influence:influence@127.0.0.1:54320/influence_test}"
+  if ! python3 - "$db_url" <<'PY'
+import socket, sys
+from urllib.parse import urlparse
+parsed = urlparse(sys.argv[1])
+host = parsed.hostname or "127.0.0.1"
+port = parsed.port or 5432
+try:
+    with socket.create_connection((host, port), timeout=2.0):
+        pass
+except OSError:
+    sys.exit(1)
+PY
+  then
+    echo "[pre-push] Local PostgreSQL is not reachable (${db_url})." >&2
+    echo "[pre-push] Start it with 'bun run db:bootstrap' (or bypass intentionally with 'git push --no-verify')." >&2
+    exit 1
+  fi
+}
+
+run_in_clean_git_env() {
+  # Git exports GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE into hooks, which breaks
+  # tests that run `git init` in temporary directories.
+  (
+    while IFS= read -r git_var; do
+      [ -n "$git_var" ] && unset "$git_var"
+    done < <(git rev-parse --local-env-vars)
+    "$@"
+  )
+}
+
+if [ "$needs_static_and_unit" -eq 1 ]; then
+  if is_oid_cached "$verified_oid" "static"; then
+    echo "[pre-push] Static checks already verified for ${verified_oid:0:8}."
+  else
+    echo "[pre-push] Running static checks (typecheck, mcp:schemas:check, lint)..."
+    run_in_clean_git_env bun run typecheck
+    run_in_clean_git_env bun run mcp:schemas:check
+    run_in_clean_git_env bun run lint
+    record_cache "static"
+  fi
+
+  if is_oid_cached "$verified_oid" "provider-free"; then
+    echo "[pre-push] Provider-free tests already verified for ${verified_oid:0:8}."
+  else
+    echo "[pre-push] Running provider-free tests (bun run test)..."
+    run_in_clean_git_env bun run test
+    record_cache "provider-free"
+  fi
+fi
+
+if [ "$needs_postgres" -eq 1 ]; then
+  if is_oid_cached "$verified_oid" "postgres"; then
+    echo "[pre-push] API / PostgreSQL tests already verified for ${verified_oid:0:8}."
+  else
+    check_postgres_reachable
+    echo "[pre-push] Running API / PostgreSQL tests (bun run test:postgres)..."
+    run_in_clean_git_env bun run test:postgres
+    record_cache "postgres"
+  fi
+fi
+
+echo "[pre-push] Local verification passed."

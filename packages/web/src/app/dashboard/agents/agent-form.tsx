@@ -1751,15 +1751,20 @@ export function AgentForm({
         setAiError("image_pending");
         throw new Error("An image request is already in progress for this draft.");
       }
+      const latest = latestSnapshotRef.current;
+      latestSnapshotRef.current = {
+        ...latest,
+        visualDesign: precomputed,
+      };
       setCreationTraitIds([]);
       if (!isEditing) {
         setRevealStageOpen(true);
       }
       await generateReference(
         {
-          name: name.trim() || "Contestant",
-          personaKey: personaKey ?? "",
-          performanceInstructions,
+          name: latest.name.trim() || "Contestant",
+          personaKey: latest.personaKey ?? "",
+          performanceInstructions: latest.performanceInstructions,
           visualDesign: precomputed,
         },
         "create",
@@ -1831,6 +1836,11 @@ export function AgentForm({
         : outcome.cause;
     }
     const finalDesign = outcome.visualDesign.trim();
+    const latest = latestSnapshotRef.current;
+    latestSnapshotRef.current = {
+      ...latest,
+      visualDesign: finalDesign,
+    };
     pendingVisualInputsRef.current = null;
     setVisualDesign(finalDesign);
     setCreationTraitIds([]);
@@ -1843,9 +1853,9 @@ export function AgentForm({
     }
     await generateReference(
       {
-        name: name.trim() || "Contestant",
-        personaKey: personaKey ?? "",
-        performanceInstructions,
+        name: latest.name.trim() || "Contestant",
+        personaKey: latest.personaKey ?? "",
+        performanceInstructions: latest.performanceInstructions,
         visualDesign: finalDesign,
       },
       "create",
@@ -1912,14 +1922,19 @@ export function AgentForm({
         }
 
         const finalDesign = resolvedDesign.trim();
+        const latest = latestSnapshotRef.current;
+        latestSnapshotRef.current = {
+          ...latest,
+          visualDesign: finalDesign,
+        };
         pendingVisualInputsRef.current = null;
         setCreationTraitIds([]);
         setVisualDesign(finalDesign);
         await generateReference(
           {
-            name: name.trim() || "Contestant",
-            personaKey: personaKey ?? "",
-            performanceInstructions,
+            name: latest.name.trim() || "Contestant",
+            personaKey: latest.personaKey ?? "",
+            performanceInstructions: latest.performanceInstructions,
             visualDesign: finalDesign,
           },
           "create",
@@ -2803,7 +2818,7 @@ export function AgentForm({
         version: DRAFT_VERSION,
         savedAt: new Date().toISOString(),
         base: initialSnapshot,
-        current: currentSnapshot,
+        current: latestSnapshotRef.current,
         creationRequestId,
         baseContentRevisionId,
         referenceRequest: referenceRequest.current,
@@ -3631,8 +3646,8 @@ export function AgentForm({
                     : "Place the head box and crop the portrait."
                   : "Generate a head-to-toe image to use this agent in games."}</p>}
                 <div className={styles.entryAgent}>
-                  {initial?.avatarUrl && <OwnedCharacterImage src={initial.avatarUrl} alt="" />}
-                  <div><strong>{name}</strong>{initial?.avatarUrl && <span>Current portrait</span>}</div>
+                  {(initial?.transparentAvatarUrl ?? initial?.avatarUrl) && <OwnedCharacterImage src={(initial?.transparentAvatarUrl ?? initial?.avatarUrl)!} alt="" />}
+                  <div><strong>{name}</strong>{(initial?.transparentAvatarUrl ?? initial?.avatarUrl) && <span>Current portrait</span>}</div>
                 </div>
               </div>
               {!candidateImage && !fullBodyReferenceUrl && (
@@ -3716,7 +3731,9 @@ export function AgentForm({
                       ? fullBodyReferenceUrl === initial?.fullBodyReferenceUrl
                         ? (initial?.transparentBodyUrl ?? fullBodyReferenceUrl)
                         : fullBodyReferenceUrl
-                      : avatarUrl!
+                      : avatarUrl === initial?.avatarUrl
+                        ? (initial?.transparentAvatarUrl ?? avatarUrl!)
+                        : avatarUrl!
                   }
                   alt={name || "Character"}
                 />
@@ -3738,8 +3755,9 @@ export function AgentForm({
                             initial?.fullBodyReferenceUrl
                               ? (initial?.transparentBodyUrl ??
                                 fullBodyReferenceUrl ??
+                                (avatarUrl === initial?.avatarUrl ? initial?.transparentAvatarUrl : null) ??
                                 avatarUrl!)
-                              : (fullBodyReferenceUrl ?? avatarUrl!)
+                              : (fullBodyReferenceUrl ?? (avatarUrl === initial?.avatarUrl ? initial?.transparentAvatarUrl : null) ?? avatarUrl!)
                           }
                           alt="Current selected artwork"
                         />
@@ -3919,12 +3937,17 @@ export function AgentForm({
                       return false;
                     }
                     const finalDesign = precomputedVisualDesign.trim();
+                    const latest = latestSnapshotRef.current;
+                    latestSnapshotRef.current = {
+                      ...latest,
+                      visualDesign: finalDesign,
+                    };
                     setVisualDesign(finalDesign);
                     await generateReference(
                       {
-                        name: name.trim() || "Contestant",
-                        personaKey: personaKey ?? "",
-                        performanceInstructions,
+                        name: latest.name.trim() || "Contestant",
+                        personaKey: latest.personaKey ?? "",
+                        performanceInstructions: latest.performanceInstructions,
                         visualDesign: finalDesign,
                       },
                       operation,
@@ -4516,8 +4539,17 @@ export function AgentForm({
                       Refine
                     </button>
                     <p className="mt-1 text-sm leading-6 text-white/45">
-                      Appearance, clothing and distinctive details shared by the
-                      portrait and full-body reference.
+                      {isEditing &&
+                      (visualDesign ?? null) !== (initialSnapshot.visualDesign ?? null) &&
+                      !imageFields.some(
+                        (field) =>
+                          JSON.stringify(currentSnapshot[field]) !==
+                          JSON.stringify(initialSnapshot[field]),
+                      ) &&
+                      !referenceBusy &&
+                      !candidateImage
+                        ? "Description updated — use Generate below if you want new artwork to match."
+                        : "Appearance, clothing and distinctive details used when generating artwork."}
                     </p>
                     <GrowingTextarea
                       id="agent-visual-design"
@@ -4944,13 +4976,21 @@ export function AgentForm({
                   <div className={styles.candidate}>
                     {initialSnapshot.explicitAvatarUrl && (
                       <OwnedCharacterImage
-                        src={initialSnapshot.explicitAvatarUrl}
+                        src={
+                          initialSnapshot.explicitAvatarUrl === initial?.avatarUrl
+                            ? (initial?.transparentAvatarUrl ?? initialSnapshot.explicitAvatarUrl)
+                            : initialSnapshot.explicitAvatarUrl
+                        }
                         alt="Previous portrait"
                       />
                     )}
                     {avatarUrl && (
                       <OwnedCharacterImage
-                        src={avatarUrl}
+                        src={
+                          avatarUrl === initial?.avatarUrl
+                            ? (initial?.transparentAvatarUrl ?? avatarUrl)
+                            : avatarUrl
+                        }
                         alt="Selected portrait"
                       />
                     )}

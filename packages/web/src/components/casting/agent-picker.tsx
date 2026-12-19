@@ -14,6 +14,7 @@ export interface PickerAgent {
   name: string;
   personaKey: string | null;
   avatarUrl: string | null;
+  transparentAvatarUrl?: string | null;
   modelPreference?: SavedAgent["modelPreference"];
   source?: "saved" | "house";
 }
@@ -122,7 +123,7 @@ export function AgentPicker<TAgent extends PickerAgent = SavedAgent>({
                           checked={selected} aria-label={agent.name} disabled={excludedIds.includes(agent.id) || (full && !selected)}
                           onChange={() => onChoose(agent.id)} />
                         <span className="agent-selector-portrait" data-uncropped={agentNeedsPortraitCrop(agent) || undefined}>
-                          <Image src={resolveAgentAvatarUrl(agent.avatarUrl, agent.personaKey ?? "", agent.name, agent.personaKey)} alt="" fill sizes="(max-width: 639px) 42vw, 190px" unoptimized />
+                          <Image src={resolveAgentAvatarUrl(agent.transparentAvatarUrl ?? agent.avatarUrl, agent.personaKey ?? "", agent.name, agent.personaKey)} alt="" fill sizes="(max-width: 639px) 42vw, 190px" unoptimized />
                           <span className="agent-selector-check" aria-hidden="true">{selected ? multiple ? seat + 1 : "✓" : "＋"}</span>
                         </span>
                         <span className="agent-selector-card-copy">

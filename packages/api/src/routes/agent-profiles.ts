@@ -10,7 +10,7 @@ import {
   decideCharacterReference,
   subscribeCharacterReferenceUpdates,
 } from "../services/character-reference-jobs.js";
-import { readAgentTransparentBodies, readSubmittedAgentArtwork } from "../services/agent-transparent-bodies.js";
+import { readAgentTransparentArtwork, readSubmittedAgentArtwork } from "../services/agent-transparent-bodies.js";
 import { readAgentVisualUpdate, requestAgentVisualUpdate, resumeAgentVisualUpdate } from "../services/agent-visual-updates.js";
 import {readAgentVoice} from "../services/audio-voices.js";
 import { readAgentDraft, saveAgentDraft, deleteAgentDraft, AgentDraftConflict } from "../services/agent-editor-drafts.js";
@@ -338,6 +338,7 @@ export function createAgentProfileRoutes(db: DrizzleDB, options: AgentProfileRou
               ...(Array.isArray(body.sections) && body.sections.length ? { sections: body.sections as CharacterField[] } : {}),
               hasImage: Boolean(body.hasImage),
               editing: Boolean(body.editing),
+              authenticated: true,
               ...(typeof body.continuationToken === "string" ? { continuationToken: body.continuationToken } : {}),
               ownerKey: `user:${userId}`,
             },
@@ -733,20 +734,24 @@ export function createAgentProfileRoutes(db: DrizzleDB, options: AgentProfileRou
       .orderBy(desc(schema.agentProfiles.createdAt), asc(schema.agentProfiles.id));
 
     const activityRequest = agentCollectionActivity(db, profiles);
-    const [transparentBodies, activity, submittedArtwork] = await Promise.all([
-      readAgentTransparentBodies(db, profiles),
+    const [transparentArtwork, activity, submittedArtwork] = await Promise.all([
+      readAgentTransparentArtwork(db, profiles),
       activityRequest,
       activityRequest.then(activity => readSubmittedAgentArtwork(db,
         profiles.filter(profile => activity.get(profile.id)?.reviewState === "reviewing"),
       )),
     ]);
-    return c.json(profiles.map((profile) => ({
-      transparentBodyUrl: transparentBodies.get(profile.id) ?? null,
-      submittedArtwork: submittedArtwork.get(profile.id) ?? null,
-      ...playerSafeAgentProfile(profile),
-      ...activity.get(profile.id),
-      profileHref: ownedAgentPublicHref(profile, user.walletAddress),
-    })));
+    return c.json(profiles.map((profile) => {
+      const transparent = transparentArtwork.get(profile.id);
+      return {
+        transparentBodyUrl: transparent?.bodyUrl ?? null,
+        transparentAvatarUrl: transparent?.avatarUrl ?? null,
+        submittedArtwork: submittedArtwork.get(profile.id) ?? null,
+        ...playerSafeAgentProfile(profile),
+        ...activity.get(profile.id),
+        profileHref: ownedAgentPublicHref(profile, user.walletAddress),
+      };
+    }));
   });
 
   // Recover an Agent after creation committed but its response was lost.
@@ -788,13 +793,15 @@ export function createAgentProfileRoutes(db: DrizzleDB, options: AgentProfileRou
       return c.json({ error: "Agent profile not found" }, 404);
     }
 
-    const [transparentBodies, ownerContent] = await Promise.all([
-      readAgentTransparentBodies(db, [profile]),
+    const [transparentArtwork, ownerContent] = await Promise.all([
+      readAgentTransparentArtwork(db, [profile]),
       readOwnerContent(db, profile),
     ]);
+    const transparent = transparentArtwork.get(profile.id);
     return c.json({
       ...playerSafeAgentProfile(profile),
-      transparentBodyUrl: transparentBodies.get(profile.id) ?? null,
+      transparentBodyUrl: transparent?.bodyUrl ?? null,
+      transparentAvatarUrl: transparent?.avatarUrl ?? null,
       profileHref: ownedAgentPublicHref(profile, user.walletAddress),
       ownerContent,
     });

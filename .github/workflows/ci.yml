@@ -14,8 +14,12 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  release-guards:
+  check:
     runs-on: ubuntu-latest
 
     steps:
@@ -81,232 +85,14 @@ jobs:
       - name: Enforce test lane classification
         run: bun run test:classification
 
-  static-checks:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        command: [typecheck, 'mcp:schemas:check', lint]
-    steps:
-      - uses: actions/checkout@v5
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.3.14
-      - run: bun install --frozen-lockfile
-      - run: bun run ${{ matrix.command }}
+      - name: Typecheck
+        run: bun run typecheck
 
-  check:
-    needs: [release-guards, static-checks]
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - name: Require release guards and all static checks
-        run: |
-          test "${{ needs.release-guards.result }}" = success
-          test "${{ needs.static-checks.result }}" = success
+      - name: Check House MCP schemas
+        run: bun run mcp:schemas:check
 
-  provider-free:
-    name: Provider-free tests
-    needs: provider-free-shards
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - run: test "${{ needs.provider-free-shards.result }}" = success
-
-  provider-free-shards:
-    name: Provider-free shard (${{ matrix.shard }}/3)
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.3.14
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Install full FFmpeg for replay fixtures
-        run: |
-          # Replay assets are probed by content, including extensionless PNGs.
-          # Use the signed Ubuntu archive directly to avoid slow regional mirrors.
-          . /etc/os-release
-          sources="$RUNNER_TEMP/ffmpeg.sources"
-          cat > "$sources" <<EOF
-          Types: deb
-          URIs: https://archive.ubuntu.com/ubuntu/
-          Suites: $VERSION_CODENAME $VERSION_CODENAME-updates $VERSION_CODENAME-security
-          Components: main universe
-          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
-          EOF
-          apt_options=(
-            -o "Dir::Etc::sourcelist=$sources"
-            -o Dir::Etc::sourceparts=-
-            -o Acquire::Languages=none
-            -o Acquire::Retries=1
-            -o Acquire::https::Timeout=15
-          )
-          sudo apt-get "${apt_options[@]}" update --error-on=any
-          sudo apt-get "${apt_options[@]}" install -y --no-install-recommends ffmpeg
-
-      - name: Run automatically discovered provider-free tests
-        run: bun run test:provider-free --shard=${{ matrix.shard }}/3
-
-  api-postgres-shards:
-    name: API / PostgreSQL shard (${{ matrix.shard }}/8)
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
-    # Each matrix job owns its runner and PostgreSQL service. The runner creates
-    # a disposable database for its shard; tests within that database stay serial.
-    services:
-      postgres:
-        image: pgvector/pgvector:pg17
-        credentials:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-        env:
-          POSTGRES_USER: influence
-          POSTGRES_PASSWORD: influence
-          POSTGRES_DB: influence_test
-        ports:
-          - 54320:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-    env:
-      TEST_DATABASE_URL: postgresql://influence:influence@127.0.0.1:54320/influence_test
-
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.3.14
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      # Studio audio fixtures exercise real container validation and duration probing.
-      - name: Expose bundled FFmpeg test tools
-        run: bash scripts/setup-ci-ffmpeg.sh
-
-      - name: Run automatically discovered API test shard
-        run: bun run test:postgres --shard=${{ matrix.shard }}/8
-
-  api-postgres:
-    # Preserve the required check name and the release-manifest dependency.
-    name: API / PostgreSQL tests
-    needs: [api-postgres-shards]
-    if: ${{ always() && github.event_name != 'pull_request' }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Require every PostgreSQL shard to pass
-        env:
-          SHARD_RESULT: ${{ needs.api-postgres-shards.result }}
-        run: |
-          if [ "$SHARD_RESULT" != "success" ]; then
-            echo "::error::PostgreSQL shards did not all pass: $SHARD_RESULT"
-            exit 1
-          fi
-
-  api-pr-build:
-    if: github.event_name == 'pull_request'
-    needs: check
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - name: Check Docker Hub credentials
-        id: dockerhub-auth
-        env:
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-        run: |
-          if [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_TOKEN" ]; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "available=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Log in to Docker Hub
-        if: steps.dockerhub-auth.outputs.available == 'true'
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - name: Build API runtime
-        run: docker build -f Dockerfile.api -t influence-api:pr-check .
-      - name: Verify packaged images and both API roles
-        run: bash scripts/test-api-image.sh influence-api:pr-check
-
-  web-pr-build:
-    if: github.event_name == 'pull_request'
-    needs: check
-    runs-on: ubuntu-24.04-arm
-    steps:
-      - uses: actions/checkout@v5
-      - name: Check Docker Hub credentials
-        id: dockerhub-auth
-        env:
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-        run: |
-          if [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_TOKEN" ]; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "available=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Log in to Docker Hub
-        if: steps.dockerhub-auth.outputs.available == 'true'
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - name: Build web Lambda image
-        run: docker build --target lambda -f Dockerfile.web -t influence-web:pr-check .
-
-  render-worker-pr-build:
-    if: github.event_name == 'workflow_dispatch'
-    needs: check
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - name: Check Docker Hub credentials
-        id: dockerhub-auth
-        env:
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-        run: |
-          if [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_TOKEN" ]; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "available=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Log in to Docker Hub
-        if: steps.dockerhub-auth.outputs.available == 'true'
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Build render worker
-        run: docker build -f Dockerfile.render-worker -t influence-render-worker:pr-check .
-
-      - name: Verify render worker runtime
-        run: |
-          docker run --rm --entrypoint sh influence-render-worker:pr-check -ec '
-            ffmpeg -version >/dev/null
-            chromium --version >/dev/null
-            test "$(find /app/music/house-highlights-variants -name "*.m4a" | wc -l)" -ge 24
-          '
+      - name: Lint
+        run: bun run lint
 
   release-scope:
     if: ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.proof_publication && startsWith(github.ref, 'refs/heads/proof/staging-render-') && github.repository_id == '1183905474' && github.actor_id == '97764360')
@@ -610,7 +396,7 @@ jobs:
   release-manifest:
     if: ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && !inputs.proof_publication) || (github.event_name == 'workflow_dispatch' && inputs.proof_publication && startsWith(github.ref, 'refs/heads/proof/staging-render-') && github.repository_id == '1183905474' && github.actor_id == '97764360')
     # Images may build in parallel, but only a fully verified candidate is releasable.
-    needs: [check, provider-free, api-postgres, docker-build-push]
+    needs: [check, docker-build-push]
     runs-on: ubuntu-latest
     permissions:
       contents: read

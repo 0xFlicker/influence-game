@@ -74,7 +74,7 @@ export function AgentList({
         const stillUsable = !!agent.contentRevisionId && (reviewing || held);
         const image = agent.submittedArtwork
           ? agent.submittedArtwork.imageUrl
-          : agent.transparentBodyUrl ?? agent.fullBodyReferenceUrl ?? agent.avatarUrl;
+          : agent.transparentBodyUrl ?? agent.fullBodyReferenceUrl ?? agent.transparentAvatarUrl ?? agent.avatarUrl;
         return (
           <article
             id={"agent-" + agent.id}

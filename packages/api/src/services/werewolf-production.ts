@@ -66,7 +66,9 @@ export async function werewolfReferenceMetadata(db: Pick<DrizzleDB, "select">, g
       ...(headPosition ? { headPosition } : {}),
       performanceInstructions: typeof snapshot?.performanceInstructions === "string" ? snapshot.performanceInstructions : "" };
     return { profile, kind, bodyHash: body, portraitHash: portrait, bundled,
-      bodyPayload: body ? prepared?.body : undefined, portraitPayload: portrait ? prepared?.portrait : undefined, transparentUrl: assets.find(asset => asset.hash === body)?.transparentUrl ?? null };
+      bodyPayload: body ? prepared?.body : undefined, portraitPayload: portrait ? prepared?.portrait : undefined,
+      transparentUrl: assets.find(asset => asset.hash === body)?.transparentUrl ?? null,
+      portraitTransparentUrl: assets.find(asset => asset.hash === portrait)?.transparentUrl ?? null };
   });
 }
 

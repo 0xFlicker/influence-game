@@ -6,7 +6,7 @@ import {useSampledStage} from "@/components/watch/sampled-stage";
 import {useBubbleTypography} from "@/components/watch/use-bubble-typography";
 import {useSceneThinking} from "@/components/watch/watch-thinking";
 import {thinkingFocus, ThinkingFocusOverlay} from "@/components/watch/thinking-focus";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { resolveAgentAvatarUrl } from "@/components/agent-avatar";
 import {SpeechBubble} from "@/components/watch/speech-bubble";
 import type { VisualPresentationBeat } from "./visual-presentation";
@@ -17,7 +17,7 @@ import { DEFAULT_ROOM_BACKDROP, RoomBackdrop } from "./stage-backdrop";
 import backdropStyles from "./stage-backdrop.module.css";
 
 /** Frozen character art, never a generated talking-head clip or an inferred crop. */
-export function SoloPresentation({ beat, elapsedMs, readingElapsedMs = elapsedMs, paused = false, reducedMotion = false, controlsInset = 0, topInset = 0, speechPresentation = "solo", imageOpacity, onImageReady, onReadyChange, continuousImage = false, backgroundUrl, hideSpeech = false, reserveSpeechSpace = !hideSpeech, staticSpeech = false, compactSideBySide = false }: {
+export function SoloPresentation({ beat, elapsedMs, readingElapsedMs = elapsedMs, paused = false, reducedMotion = false, controlsInset = 0, topInset = 0, speechPresentation = "solo", imageOpacity, onImageReady, onReadyChange, continuousImage = false, backgroundUrl, hideSpeech = false, reserveSpeechSpace = !hideSpeech, staticSpeech = false, compactSideBySide = false, renderOverlay }: {
   beat: Extract<VisualPresentationBeat, { kind: "portrait" }>;
   elapsedMs: number;
   readingElapsedMs?: number;
@@ -36,6 +36,8 @@ export function SoloPresentation({ beat, elapsedMs, readingElapsedMs = elapsedMs
   staticSpeech?: boolean;
   /** Keep full-body pack art legible in short, narrow players. */
   compactSideBySide?: boolean;
+  /** Optional stage-anchored overlay (e.g. fading-out voting results card during Elimination -> Farewell handoff). */
+  renderOverlay?: (stageHeight: number) => ReactNode;
   onImageReady?: (source: string | null) => void;
   onReadyChange?: (ready: boolean) => void;
   continuousImage?: boolean;
@@ -83,7 +85,7 @@ export function SoloPresentation({ beat, elapsedMs, readingElapsedMs = elapsedMs
   const face = fullBody ? headRect : {x:.24,y:.12,width:.52,height:.52};
   const focus = thinkingFocus(size.width, stageAvailable, {left:geometry.image.left + geometry.image.width * face.x,
     top:geometry.image.top + geometry.image.height * face.y, width:geometry.image.width * face.width, height:geometry.image.height * face.height},
-    thought?.focus ?? 0, !fullBody, reducedMotion);
+    thought?.focus ?? 0, !fullBody, reducedMotion, undefined, true);
   const speechBox = geometry.bubble;
   const headerParts = speech.formalLabel
     ? [player.name, speech.formalLabel]
@@ -98,7 +100,9 @@ export function SoloPresentation({ beat, elapsedMs, readingElapsedMs = elapsedMs
     ? Math.max(topBound + 12, Math.min(stageAvailable - 12 - fittedSpeechHeight, geometry.headCenterY - Math.min(44, fittedSpeechHeight * .35)))
     : geometry.above
       ? Math.max(topBound + 8, speechBox.top + (speechBox.height - fittedSpeechHeight))
-      : speechBox.top;
+      : fullBody
+        ? Math.max(speechBox.top, speechBox.top + (speechBox.height - fittedSpeechHeight))
+        : speechBox.top;
   const bubble = {...speechBox, width:fittedSpeechWidth, height:fittedSpeechHeight,
     left:speechBox.left + (geometry.beside ? 0 : (speechBox.width - fittedSpeechWidth) / 2),
     top:bubbleTop};
@@ -127,6 +131,7 @@ export function SoloPresentation({ beat, elapsedMs, readingElapsedMs = elapsedMs
       text={speech.text} box={bubble} opacity={motion.speechOpacity} typography={speechFit.typography} padding={speechFit.padding} headerStyle={speechFit.headerStyle} staticSpeech={staticSpeech}
       elapsedMs={speechPresentation === "scene" ? readingElapsedMs - SCENE_SPEECH_START_MS : soloPresentationMotion(speech.text, readingElapsedMs).speechElapsedMs}
       tail={{side:geometry.beside ? "left" : geometry.above ? "bottom" : "top",style:geometry.beside ? {top:(fullBody ? tailTop : bubble.height / 2) - 8} : {left:tailLeft - 8}}}/>}
+    {renderOverlay?.(size.height > 0 ? size.height : 720)}
     <ThinkingFocusOverlay frame={frame} layout={focus} />
   </section>;
 }

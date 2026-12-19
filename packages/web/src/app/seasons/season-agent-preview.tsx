@@ -17,9 +17,10 @@ export function SeasonAgentPreview({agent, loading = false}: {agent?: SavedAgent
   }
   if (!agent) return <div className={styles.emptyPortrait}><span role="img" aria-label="Choose your first agent">?</span></div>;
   const resolve = (url: string | null | undefined) => resolveAvatar(url, agent.personaKey ?? "", agent.name, agent.personaKey);
+  const displayAvatarUrl = agent.transparentAvatarUrl ?? agent.avatarUrl;
   const candidates = [
     ...(agent.transparentBodyUrl ? [{src:resolve(agent.transparentBodyUrl),body:true}] : []),
-    ...(agent.avatarUrl ? [{src:resolve(agent.avatarUrl),body:false}] : []),
+    ...(displayAvatarUrl ? [{src:resolve(displayAvatarUrl),body:false}] : []),
     {src:resolve(null),body:false},
   ];
   const image = candidates.find(item => !failed.includes(item.src));

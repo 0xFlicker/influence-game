@@ -8,6 +8,7 @@ import type {
   readHouseGameThinking,
   readHouseInspectionResults,
 } from "../services/house-game-inspection.js";
+import type { readHouseGameAudio } from "../services/house-game-audio.js";
 import type { listHouseGames } from "../services/house-game-access.js";
 import type {
   getGameMcpRules,
@@ -37,6 +38,9 @@ export type HouseGameRead = HouseEnvelope<
 >;
 export type HouseThinkingRead = HouseEnvelope<
   Awaited<ReturnType<typeof readHouseGameThinking>> | HouseFailure
+>;
+export type HouseAudioRead = HouseEnvelope<
+  Awaited<ReturnType<typeof readHouseGameAudio>> | HouseFailure
 >;
 export type HouseResultsRead = HouseEnvelope<
   Awaited<ReturnType<typeof readHouseInspectionResults>> | HouseFailure

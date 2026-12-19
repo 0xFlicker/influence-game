@@ -29,18 +29,19 @@ export function DashboardAgentBench({ agents, loading, error }: { agents: SavedA
       const viewHref = agent.profileHref ?? editHref;
       const needsHeadshot = agentNeedsPortraitCrop(agent);
       const missingFullBody = !hasFullBodyAgentArt(agent);
+      const displayAvatarUrl = agent.transparentAvatarUrl ?? agent.avatarUrl;
       return <div className={styles.agent} key={agent.id}>
-        {agent.avatarUrl?.includes("/api/agent-profiles/images/") ? (
+        {displayAvatarUrl?.includes("/api/agent-profiles/images/") ? (
           <Link href={viewHref} className="block h-16 w-16 shrink-0 overflow-hidden rounded-full ring-1 ring-white/10">
             <OwnedCharacterImage
-              src={agent.avatarUrl}
+              src={displayAvatarUrl}
               alt={`${agent.name} portrait`}
               className={needsHeadshot ? "h-full w-full object-cover object-top scale-[2.35] origin-[50%_10%]" : "h-full w-full object-cover object-[50%_15%]"}
             />
           </Link>
         ) : (
           <AgentAvatarPreview
-            avatarUrl={agent.avatarUrl}
+            avatarUrl={displayAvatarUrl}
             personaKey={agent.personaKey}
             name={agent.name}
             gamesPlayed={agent.gamesPlayed}

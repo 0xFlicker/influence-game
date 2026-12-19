@@ -5,7 +5,7 @@ import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import { eligibleAgentContent, publiclyVisibleAgentContent } from "./agent-content-eligibility.js";
 import { draftImageHash, readPublishedAgentImages, resolvePublicArtworkUrl } from "./agent-draft-images.js";
-import { readAgentTransparentBodies } from "./agent-transparent-bodies.js";
+import { readAgentTransparentArtwork } from "./agent-transparent-bodies.js";
 import { computePublicArtworkVersion } from "./public-agent-artwork.js";
 import {
   getUserSelectableAgentArchetype,
@@ -87,6 +87,9 @@ export async function getPublicAgentPreviewsByProfileIds(
     id: schema.agentProfiles.id,
     name: schema.agentProfiles.name,
     avatarUrl: schema.agentProfiles.avatarUrl,
+    fullBodyReferenceUrl: schema.agentProfiles.fullBodyReferenceUrl,
+    contentRevisionId: schema.agentProfiles.contentRevisionId,
+    headPosition: schema.agentProfiles.headPosition,
     personaKey: schema.agentProfiles.personaKey,
     ownerWalletAddress: schema.users.walletAddress,
   }).from(schema.agentProfiles)
@@ -95,14 +98,20 @@ export async function getPublicAgentPreviewsByProfileIds(
   const publicProfiles = rows.filter(
     (profile) => !isImportedSyntheticPlayer(profile.ownerWalletAddress),
   );
-  const aggregateByAgent = await getPublicAgentCompetitionAggregates(
-    db,
-    publicProfiles.map((profile) => profile.id),
-  );
+  const [aggregateByAgent, transparentArtwork] = await Promise.all([
+    getPublicAgentCompetitionAggregates(
+      db,
+      publicProfiles.map((profile) => profile.id),
+    ),
+    readAgentTransparentArtwork(db, publicProfiles),
+  ]);
 
   return new Map(publicProfiles.map((profile) => [
     profile.id,
-    buildPublicAgentPreview(profile, aggregateByAgent.get(profile.id)),
+    buildPublicAgentPreview(
+      { ...profile, avatarUrl: transparentArtwork.get(profile.id)?.avatarUrl ?? profile.avatarUrl },
+      aggregateByAgent.get(profile.id),
+    ),
   ]));
 }
 
@@ -117,6 +126,9 @@ export async function getPublicReplayAgentPreviewsByProfileIds(
     id: schema.agentProfiles.id,
     name: schema.agentProfiles.name,
     avatarUrl: schema.agentProfiles.avatarUrl,
+    fullBodyReferenceUrl: schema.agentProfiles.fullBodyReferenceUrl,
+    contentRevisionId: schema.agentProfiles.contentRevisionId,
+    headPosition: schema.agentProfiles.headPosition,
     personaKey: schema.agentProfiles.personaKey,
     ownerId: schema.users.id,
     ownerDeletedAt: schema.users.deletedAt,
@@ -130,15 +142,21 @@ export async function getPublicReplayAgentPreviewsByProfileIds(
   const publicProfiles = rows.filter(
     (profile) => !isImportedSyntheticPlayer(profile.ownerWalletAddress),
   );
-  const aggregateByAgent = await getPublicAgentCompetitionAggregates(
-    db,
-    publicProfiles.map((profile) => profile.id),
-  );
+  const [aggregateByAgent, transparentArtwork] = await Promise.all([
+    getPublicAgentCompetitionAggregates(
+      db,
+      publicProfiles.map((profile) => profile.id),
+    ),
+    readAgentTransparentArtwork(db, publicProfiles),
+  ]);
 
   return new Map(publicProfiles.map((profile) => [
     profile.id,
     {
-      ...buildPublicAgentPreview(profile, aggregateByAgent.get(profile.id)),
+      ...buildPublicAgentPreview(
+        { ...profile, avatarUrl: transparentArtwork.get(profile.id)?.avatarUrl ?? profile.avatarUrl },
+        aggregateByAgent.get(profile.id),
+      ),
       owner: profile.ownerDeletedAt ? null : publicReplayAgentOwner(profile),
     },
   ]));
@@ -169,13 +187,13 @@ export async function getPublicPlayerCompetitionFacts(
   }
 
   const profileIds = profiles.map((profile) => profile.id);
-  const [aggregateByAgent, awardsByAgent, transparentBodies] = await Promise.all([
+  const [aggregateByAgent, awardsByAgent, transparentArtwork] = await Promise.all([
     getPublicAgentCompetitionAggregates(db, profileIds, internalUserId),
     publicAgentAwardsByIds(db, profileIds),
-    readAgentTransparentBodies(db, profiles),
+    readAgentTransparentArtwork(db, profiles),
   ]);
   const rawBodyUrls = profiles.map(
-    (profile) => transparentBodies.get(profile.id) ?? profile.fullBodyReferenceUrl,
+    (profile) => transparentArtwork.get(profile.id)?.bodyUrl ?? profile.fullBodyReferenceUrl,
   );
   const publishedImages = await readPublishedAgentImages(db, rawBodyUrls);
   return { agents: profiles.map((profile, index) => {
@@ -184,8 +202,9 @@ export async function getPublicPlayerCompetitionFacts(
       contentRevisionId: profile.contentRevisionId,
       sourceUrl: effectiveFullBodyUrl,
     });
+    const effectiveAvatarUrl = transparentArtwork.get(profile.id)?.avatarUrl ?? profile.avatarUrl;
     return {
-      ...buildPublicAgentPreview(profile, aggregateByAgent.get(profile.id)),
+      ...buildPublicAgentPreview({ ...profile, avatarUrl: effectiveAvatarUrl }, aggregateByAgent.get(profile.id)),
       fullBodyImageUrl: publicAgentFullBodyHref(profile.id, effectiveFullBodyUrl, version),
       awards: awardsByAgent.get(profile.id) ?? [],
     };

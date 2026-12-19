@@ -10,7 +10,7 @@ import { SEASON_ONE_CAST } from "@/components/campaigns/season-one-cast-data";
 import { SeasonOneNavLink } from "@/components/campaigns/season-one-nav-link";
 import { SeasonOneStageHero } from "@/components/campaigns/season-one-stage-hero";
 import s from "@/components/campaigns/campaign.module.css";
-import { buildSitePageMetadata } from "@/lib/site-metadata";
+import { SEASON_ONE_CREATE_PAGE_METADATA } from "@/lib/site-metadata";
 
 const faqItems: [string, string][] = [
   [
@@ -62,12 +62,7 @@ const pageJsonLd = {
   ],
 };
 
-export const metadata: Metadata = buildSitePageMetadata({
-  title: "Invent someone worth watching — Season 1 | The House",
-  description:
-    "Create an AI contestant for Season 1 of The House. Shape their personality, generate full-body artwork, and watch them play Influence on their own.",
-  path: "/season-1/create",
-});
+export const metadata: Metadata = SEASON_ONE_CREATE_PAGE_METADATA;
 
 export default function CharacterCampaign() {
   return (

@@ -35,6 +35,19 @@ import {
 import { readHouseGameResults } from "./house-game-results.js";
 import { readWerewolfThinking } from "./werewolf-thinking.js";
 import { getPublicWatchIntelligence } from "./public-watch-intelligence.js";
+import { readAudioPublication } from "./audio-publication.js";
+import {
+  indexInfluenceAudioClips,
+  indexWerewolfAudioClips,
+  type HouseAudioClipSummary,
+} from "./house-game-audio.js";
+
+function withOptionalAudio<T extends object>(
+  item: T,
+  audio: HouseAudioClipSummary[] | undefined,
+): T & { audio?: HouseAudioClipSummary[] } {
+  return audio ? { ...item, audio } : item;
+}
 
 export interface HouseInspectionInput {
   gameIdOrSlug: string;
@@ -139,8 +152,9 @@ export async function readHouseGame(
         ? getPublicPostgameMedia(tx, game.id).then((media) => ({ ...media, shareHref: gameHref(game.slug) }))
         : Promise.resolve(null);
       const titlePromise = readHouseGameTitles(tx, [game.id]).then((titles) => titles.get(game.id));
+      const audioPromise = readAudioPublication(tx, game.id, audience, audience !== "mystery");
       if (game.gameKind === "werewolf" && audience !== "public") {
-        const [trailer, title, casting, frames] = await Promise.all([
+        const [trailer, title, casting, frames, audioPublication] = await Promise.all([
           trailerPromise,
           titlePromise,
           !game.startedAt
@@ -154,7 +168,9 @@ export async function readHouseGame(
               )
             : Promise.resolve(null),
           loadHouseWerewolfHistory(tx, game, audience),
+          audioPromise,
         ]);
+        const audioIndex = indexWerewolfAudioClips(audioPublication);
         const base = {
           schemaVersion: 1 as const,
           game: houseGameIdentity(game, title),
@@ -166,13 +182,16 @@ export async function readHouseGame(
         const c = paging(input, game, audience, [frames.length]);
         return fitHousePage(
           (count) => {
-            const entries =
+            const rawEntries =
               view === "current"
                 ? frames.slice(Math.max(0, frames.length - count))
                 : frames.slice(
                     c.after[0],
                     Math.min(c.through[0]!, c.after[0]! + count),
                   );
+            const entries = rawEntries.map((entry) =>
+              withOptionalAudio(entry, audioIndex.forCursor(entry.cursor)),
+            );
             const after =
               view === "current"
                 ? frames.length
@@ -188,6 +207,7 @@ export async function readHouseGame(
               capabilities: {
                 results: Boolean(frames[after - 1]?.snapshot.outcome),
                 thinking: audience === "omniscient",
+                audio: audioIndex.hasAudioThrough(after),
                 manualReread:
                   game.status === "suspended" || game.status === "waiting",
               },
@@ -209,11 +229,13 @@ export async function readHouseGame(
           Math.min(limit, c.through[0]! - c.after[0]!),
         );
       }
-      const [trailer, title, { facts, dialogue }] = await Promise.all([
+      const [trailer, title, { facts, dialogue }, audioPublication] = await Promise.all([
         trailerPromise,
         titlePromise,
         loadHouseInfluenceHistory(tx, game),
+        audioPromise,
       ]);
+      const audioIndex = indexInfluenceAudioClips(audioPublication);
       const base = {
         schemaVersion: 1 as const,
         game: houseGameIdentity(game, title),
@@ -245,6 +267,31 @@ export async function readHouseGame(
           }
           const snapshot = facts[f - 1] ?? null;
           const hasResults = winnerDeterminedIndex !== -1 && winnerDeterminedIndex < f;
+          const pageFacts = facts
+            .slice(view === "current" ? f - factCount : c.after[0], f)
+            .map((fact) => withOptionalAudio(fact, audioIndex.forFact(fact.sequence)));
+          const pageDialogue = dialogue
+            .slice(view === "current" ? d - dialogueCount : c.after[1], d)
+            .map((entry) =>
+              withOptionalAudio(
+                entry,
+                audioIndex.forDialogue(entry.rowId, entry.entrySequence),
+              ),
+            );
+          const hasAudio =
+            audioPublication !== null && audioPublication.clips.length > 0
+              ? audioIndex.hasAudioInPrefix(
+                  snapshot?.sequence ?? 0,
+                  new Set(dialogue.slice(0, d).map((entry) => String(entry.rowId))),
+                  new Set(
+                    dialogue
+                      .slice(0, d)
+                      .flatMap((entry) =>
+                        entry.entrySequence !== null ? [entry.entrySequence] : [],
+                      ),
+                  ),
+                )
+              : false;
           return {
             ...base,
             audience: "public" as const,
@@ -256,17 +303,12 @@ export async function readHouseGame(
             ordering:
               "Independent canonical and dialogue lanes; legacy dialogue ordering is approximate" as const,
             snapshot,
-            facts: facts.slice(
-              view === "current" ? f - factCount : c.after[0],
-              f,
-            ),
-            dialogue: dialogue.slice(
-              view === "current" ? d - dialogueCount : c.after[1],
-              d,
-            ),
+            facts: pageFacts,
+            dialogue: pageDialogue,
             capabilities: {
               results: hasResults,
               thinking: true,
+              audio: hasAudio,
               manualReread:
                 game.status === "suspended" || game.status === "waiting",
             },
@@ -497,7 +539,11 @@ export async function readHouseGameThinking(
         contentTrust: "untrusted_game_authored" as const,
       };
       if (game.gameKind === "werewolf" && audience === "omniscient") {
-        const frames = await loadHouseWerewolfHistory(tx, game, audience);
+        const [frames, audioPublication] = await Promise.all([
+          loadHouseWerewolfHistory(tx, game, audience),
+          readAudioPublication(tx, game.id, "omniscient", true),
+        ]);
+        const audioIndex = indexWerewolfAudioClips(audioPublication);
         if (input.position.length !== 1 || input.position[0]! > frames.length)
           throw new HouseInspectionError(
             "invalid_cursor",
@@ -544,10 +590,14 @@ export async function readHouseGameThinking(
           );
         return fitHousePage(
           (count) => {
-            const page = entries.slice(
-              c.after[0],
-              Math.min(c.through[0]!, c.after[0]! + count),
-            );
+            const page = entries
+              .slice(c.after[0], Math.min(c.through[0]!, c.after[0]! + count))
+              .map((entry) =>
+                withOptionalAudio(
+                  entry,
+                  audioIndex.forThinking(entry.cursor, entry.actorId, entry.thinking),
+                ),
+              );
             return {
               ...base,
               audience,
@@ -577,7 +627,11 @@ export async function readHouseGameThinking(
           "invalid_input",
           "Influence thinking requires an actor and canonical/transcript cutoff; it returns at most eight recent cards",
         );
-      const { facts, dialogue } = await loadHouseInfluenceHistory(tx, game);
+      const [{ facts, dialogue }, audioPublication] = await Promise.all([
+        loadHouseInfluenceHistory(tx, game),
+        readAudioPublication(tx, game.id, "public", true),
+      ]);
+      const audioIndex = indexInfluenceAudioClips(audioPublication);
       const [sequence, transcript] = input.position;
       const frame =
         sequence === 0 ? null : facts.find((f) => f.sequence === sequence);
@@ -609,7 +663,9 @@ export async function readHouseGameThinking(
         audience: "public" as const,
         gameKind: "influence" as const,
         position: input.position,
-        entries: result.intelligence.thinking.cards,
+        entries: result.intelligence.thinking.cards.map((card) =>
+          withOptionalAudio(card, audioIndex.forThinkingCard(card)),
+        ),
         availability: result.intelligence.thinking.status,
         limitation: result.intelligence.thinking.reason ?? null,
         effectiveLimit: 8,

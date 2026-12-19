@@ -70,6 +70,7 @@ export type ExportPicture =
       /** Match the centered Standard-mode Diary Room character geometry during Thinking. */
       diaryFraming?: boolean;
       chain?: import("../../app/games/[slug]/components/safety-chain").SafetyChainThinkingBeat;
+      nomineeSelection?: Pick<import("../../app/games/[slug]/components/nominee-selection").NomineeSelectionBeat, "kind" | "chooser" | "nominees"> & {selectedId: null};
       room?: {number: number | null; label?: string; backgroundUrl?: string; floorPerspective?: boolean; paginateLargeCast?: true; players: Extract<VisualPresentationBeat, {kind:"portrait-room"}>["participants"]};
     }
   | {kind: "werewolf-opening"; cue: WerewolfOpeningCue}

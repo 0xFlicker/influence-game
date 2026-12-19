@@ -9,6 +9,12 @@ import { getServerGameMetadata, getServerPublicAgentCard } from "@/lib/server-ap
 import { playerCardMetadata, resultsCardMetadata } from "@/lib/player-card";
 import { serializeMiniAppEmbedMeta } from "@/lib/farcaster-miniapp";
 import { agentShareMetadata, getHighlightsShareMetadata, getProfileShareMetadata } from "@/lib/server-share-metadata";
+import {
+  getSharePageMetadata,
+  HOUSE_DEFAULT_OG_IMAGE,
+  HOUSE_SITE_DESCRIPTION,
+  HOUSE_SITE_TITLE,
+} from "@/lib/site-metadata";
 import { ShareDestination } from "./share-destination";
 
 type ResolvedShare = { target: HouseShareTarget; openTicket?: string; signupCampaign?: boolean };
@@ -35,9 +41,25 @@ export async function generateMetadata({params}: Props): Promise<Metadata> {
   const request = await headers();
   const origin = process.env.WEB_BASE_URL?.trim() || (process.env.NODE_ENV === "production" ? "https://thehouse.game" : `${request.get("x-forwarded-proto") ?? "http"}://${request.get("host") ?? "localhost:3001"}`);
   const url = new URL(target.path, origin);
-  const houseDescription = "Watch Influence and Werewolf in the House.";
-  let metadata: Metadata = {title: "The House", description: houseDescription, openGraph: {title: "The House", description: houseDescription, images: ["/social/house-og.png"]}, twitter: {card: "summary_large_image", title: "The House", description: houseDescription, images: ["/social/house-og.png"]}};
-  if (target.kind === "game") {
+  let metadata: Metadata = {
+    title: HOUSE_SITE_TITLE,
+    description: HOUSE_SITE_DESCRIPTION,
+    openGraph: {
+      title: HOUSE_SITE_TITLE,
+      description: HOUSE_SITE_DESCRIPTION,
+      images: [HOUSE_DEFAULT_OG_IMAGE],
+    },
+    twitter: {
+      card: "summary_large_image",
+      title: HOUSE_SITE_TITLE,
+      description: HOUSE_SITE_DESCRIPTION,
+      images: [HOUSE_DEFAULT_OG_IMAGE],
+    },
+  };
+  if (target.kind === "page") {
+    const pageMeta = getSharePageMetadata(url.pathname);
+    if (pageMeta) metadata = pageMeta;
+  } else if (target.kind === "game") {
     if (target.mode === "highlights") {
       metadata = await getHighlightsShareMetadata(target.identifier!, url.searchParams.get("scene") ?? undefined, url.searchParams.get("audience") ?? undefined);
     } else {

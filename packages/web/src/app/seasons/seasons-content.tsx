@@ -485,7 +485,7 @@ export function SeasonsContent({ initialBundle }: SeasonsContentProps = {}) {
           </div>
           {accepting && dashboard.enrollment && <SeasonEnrollmentPanel enrollment={dashboard.enrollment} className={styles.mastheadEnrollment} />}
         </div>
-        {accepting && <div className={styles.mastheadArt}><SeasonAgentPreview key={`${agent?.id}:${agent?.avatarUrl}:${agent?.transparentBodyUrl}`} agent={agent} loading={awaitingRoster} /></div>}
+        {accepting && <div className={styles.mastheadArt}><SeasonAgentPreview key={`${agent?.id}:${agent?.transparentAvatarUrl ?? agent?.avatarUrl}:${agent?.transparentBodyUrl}`} agent={agent} loading={awaitingRoster} /></div>}
       </section>}
       {!events.length && (openingQueue && dashboard.enrollment
         ? <SeasonOpeningLineup key={season.id} queue={openingQueue} enrollment={dashboard.enrollment} />

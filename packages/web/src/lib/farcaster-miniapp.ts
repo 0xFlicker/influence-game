@@ -4,6 +4,7 @@
  */
 
 import { HOUSE_VENUE } from "./product-identity";
+import { HOUSE_DEFAULT_FARCASTER_IMAGE_PATH } from "./site-metadata";
 
 export const FARCASTER_MINI_APP_QUERY = "app";
 export const FARCASTER_MINI_APP_QUERY_VALUE = "mini";
@@ -63,7 +64,7 @@ export function buildMiniAppEmbed(baseUrl: string, options: MiniAppEmbedOptions 
   const origin = baseUrl.replace(/\/+$/, "");
   const launchUrl = new URL(options.path ?? "/", origin);
   if (launchUrl.origin !== new URL(origin).origin) throw new Error("Mini App launch must stay on its own origin.");
-  const imageUrl = new URL(options.imagePath ?? "/social/house-farcaster.png", origin);
+  const imageUrl = new URL(options.imagePath ?? HOUSE_DEFAULT_FARCASTER_IMAGE_PATH, origin);
   if (imageUrl.origin !== new URL(origin).origin) throw new Error("Mini App image must stay on its own origin.");
   return {
     version: "1" as const,
@@ -89,7 +90,7 @@ export function buildMiniAppManifest(config: MiniAppManifestConfig) {
     name: HOUSE_VENUE.name,
     iconUrl: absoluteAssetUrl(origin, "/logo.png"),
     homeUrl,
-    imageUrl: absoluteAssetUrl(origin, "/social/house-farcaster.png"),
+    imageUrl: absoluteAssetUrl(origin, HOUSE_DEFAULT_FARCASTER_IMAGE_PATH),
     buttonTitle: FARCASTER_BUTTON_TITLE,
     splashImageUrl: absoluteAssetUrl(origin, "/logo.png"),
     splashBackgroundColor: FARCASTER_SPLASH_BACKGROUND,
