@@ -9,10 +9,7 @@ import { isOrdinaryGameKind, type HouseGameKind } from "@influence/engine/game-a
 import { schema, type DrizzleDB } from "../db/index.js";
 import type { GameStatus, TrackType } from "../db/schema.js";
 import { modelLabelFromConfig } from "../lib/model-label.js";
-import {
-  getPersistedGameEventsByGameIds,
-  type PersistedGameEventsRead,
-} from "./game-event-read-model.js";
+import { getPersistedGameEventsByGameIds } from "./game-event-read-model.js";
 import {
   gameCreatedAtCursorSelectSql,
   gameCreatedAtSeekSql,
@@ -127,7 +124,7 @@ export class HouseInspectionError extends Error {
 export function houseGameVisibility(
   game: Pick<HouseGame, "config" | "hiddenAt">,
 ): HouseGameVisibility {
-  if (game.hiddenAt) return "hidden";
+  if (game.hiddenAt !== null && game.hiddenAt !== undefined) return "hidden";
   try {
     return storedGameVisibility(game.config);
   } catch {
@@ -145,37 +142,35 @@ function parseJsonObjectConfig(raw: string): Record<string, unknown> | null {
   }
 }
 
-async function loadPersistedInfluenceEventsForCatalog(
+/**
+ * Resolve compact format manifests for one batch of Influence games, releasing
+ * full persisted event histories immediately before returning.
+ */
+async function resolveBatchInfluenceFormatManifests(
   db: HouseReadDB,
-  games: readonly Pick<HouseGame, "id" | "gameKind" | "gameKernel">[],
-  cache: Map<string, PersistedGameEventsRead>,
-): Promise<void> {
-  const missingIds = [
-    ...new Set(
-      games
-        .filter((game) => game.gameKind === "influence" && game.gameKernel !== "classic")
-        .map((game) => game.id)
-        .filter((id) => !cache.has(id)),
-    ),
-  ];
-  if (missingIds.length === 0) return;
-  const loaded = await getPersistedGameEventsByGameIds(db, missingIds);
-  for (const [gameId, persisted] of loaded) {
-    cache.set(gameId, persisted);
-  }
-}
+  games: readonly Pick<HouseGame, "id" | "gameKind" | "gameKernel" | "config">[],
+): Promise<Map<string, LaunchFormatId[] | null>> {
+  const manifests = new Map<string, LaunchFormatId[] | null>();
+  const eligible = games.filter(
+    (game) => game.gameKind === "influence" && game.gameKernel !== "classic",
+  );
+  if (eligible.length === 0) return manifests;
 
-function resolveHouseGameFormatManifest(
-  game: Pick<HouseGame, "id" | "gameKind" | "gameKernel">,
-  parsedConfig: Record<string, unknown> | null,
-  persistedInfluenceEvents?: ReadonlyMap<string, PersistedGameEventsRead>,
-): LaunchFormatId[] | null {
-  if (game.gameKind !== "influence" || game.gameKernel === "classic") return null;
-  return resolveInfluenceKernelAndFormatManifest({
-    storedGameKernel: game.gameKernel,
-    parsedConfig,
-    persistedEvents: persistedInfluenceEvents?.get(game.id),
-  }).formatManifest;
+  const persistedByGameId = await getPersistedGameEventsByGameIds(
+    db,
+    eligible.map((game) => game.id),
+  );
+  for (const game of eligible) {
+    manifests.set(
+      game.id,
+      resolveInfluenceKernelAndFormatManifest({
+        storedGameKernel: game.gameKernel,
+        parsedConfig: parseJsonObjectConfig(game.config),
+        persistedEvents: persistedByGameId.get(game.id),
+      }).formatManifest,
+    );
+  }
+  return manifests;
 }
 
 function resolveHouseGameModelLabel(parsedConfig: Record<string, unknown> | null): string | null {
@@ -619,9 +614,14 @@ export async function listHouseGames(
     input.visibility === "unlisted" ||
     normalizedFormatId !== null;
 
-  const persistedInfluenceEventsCache = new Map<string, PersistedGameEventsRead>();
+  // Retain compact resolved manifests ONLY for matched/selected games (<= limit + 1),
+  // releasing complete persisted event histories at the end of every batch.
+  const selectedManifests = new Map<string, LaunchFormatId[] | null>();
 
-  const matchesPostFilter = (row: HouseGame): boolean => {
+  const matchesPostFilter = (
+    row: HouseGame,
+    batchManifests: ReadonlyMap<string, LaunchFormatId[] | null> | null,
+  ): boolean => {
     // Owner visibility includes Unlisted and still excludes hidden or malformed rows.
     if (collection === "mine" && !isViewerGame(row)) return false;
     if (input.visibility === "hidden" && houseGameVisibility(row) !== "hidden") {
@@ -631,11 +631,7 @@ export async function listHouseGames(
       return false;
     }
     if (normalizedFormatId !== null) {
-      const manifest = resolveHouseGameFormatManifest(
-        row,
-        parseJsonObjectConfig(row.config),
-        persistedInfluenceEventsCache,
-      );
+      const manifest = batchManifests?.get(row.id) ?? null;
       if (!manifest || !manifest.includes(normalizedFormatId)) return false;
     }
     return true;
@@ -673,16 +669,19 @@ export async function listHouseGames(
         .where(and(...basePredicates, seekPredicate))
         .orderBy(sql`${sortCreatedAtTs} DESC`, sql`${schema.games.id} COLLATE "C" DESC`)
         .limit(batchSize);
-      if (normalizedFormatId !== null && batch.length > 0) {
-        await loadPersistedInfluenceEventsForCatalog(
-          db,
-          batch.map((entry) => entry.game),
-          persistedInfluenceEventsCache,
-        );
-      }
+      const batchManifests =
+        normalizedFormatId !== null && batch.length > 0
+          ? await resolveBatchInfluenceFormatManifests(
+              db,
+              batch.map((entry) => entry.game),
+            )
+          : null;
       for (const entry of batch) {
-        if (matchesPostFilter(entry.game)) {
+        if (matchesPostFilter(entry.game, batchManifests)) {
           matched.push(entry);
+          if (batchManifests && batchManifests.has(entry.game.id)) {
+            selectedManifests.set(entry.game.id, batchManifests.get(entry.game.id) ?? null);
+          }
           if (matched.length > limit) break;
         }
       }
@@ -696,13 +695,22 @@ export async function listHouseGames(
   const selectedEntries = matched.slice(0, limit);
   const selected = selectedEntries.map((entry) => entry.game);
   const selectedIds = selected.map((game) => game.id);
-  const [titles, winners] = await Promise.all([
+  const uncachedSelected = selected.filter(
+    (game) =>
+      game.gameKind === "influence" &&
+      game.gameKernel !== "classic" &&
+      !selectedManifests.has(game.id),
+  );
+  const [titles, winners, resolvedFinalManifests] = await Promise.all([
     readHouseGameTitles(db, selectedIds),
     collection === "producer"
       ? readProducerGameWinners(db, selected)
       : Promise.resolve(null),
-    loadPersistedInfluenceEventsForCatalog(db, selected, persistedInfluenceEventsCache),
+    resolveBatchInfluenceFormatManifests(db, uncachedSelected),
   ]);
+  for (const [gameId, manifest] of resolvedFinalManifests) {
+    selectedManifests.set(gameId, manifest);
+  }
 
   const games: HouseCatalogGame[] = selected.map((game) => {
     const parsedConfig = parseJsonObjectConfig(game.config);
@@ -711,7 +719,7 @@ export async function listHouseGames(
       visibility: houseGameVisibility(game),
       trackType: game.trackType,
       seasonId: game.seasonId ?? null,
-      formatManifest: resolveHouseGameFormatManifest(game, parsedConfig, persistedInfluenceEventsCache),
+      formatManifest: selectedManifests.get(game.id) ?? null,
       modelLabel: resolveHouseGameModelLabel(parsedConfig),
       playerCount: resolveHouseGamePlayerCount(game, parsedConfig),
       ...(collection === "producer" ? { winner: winners?.get(game.id) ?? null } : {}),

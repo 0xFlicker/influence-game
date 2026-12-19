@@ -7,6 +7,7 @@ import { schema, type DrizzleDB } from "../db/index.js";
 import { seedRBAC } from "../db/rbac-seed.js";
 import { MCP_OAUTH_CLIENT_ID } from "../services/mcp-oauth.js";
 import { listHouseGames, type HouseCatalogGame } from "../services/house-game-access.js";
+import { exportProducerEvalDataset } from "../services/producer-eval-export.js";
 import { houseContent } from "../game-mcp/house-contracts.js";
 import { createProductionGameMcpServer } from "../game-mcp/server.js";
 import type { GameMcpAuthContext } from "../game-mcp/auth.js";
@@ -1032,5 +1033,110 @@ describe("P0-5: producer scope parity on hidden games", () => {
       { userId: ownerId, producer: false },
     );
     expect(publicList.games.some((g) => g.id === "g-malformed-config")).toBe(false);
+
+    // F-011 empty-string hiddenAt: non-null empty string must classify and filter as hidden everywhere.
+    await db.insert(schema.games).values({
+      id: "g-empty-hidden-at",
+      slug: "empty-hidden-at-game",
+      gameKind: "influence",
+      gameKernel: "classic",
+      status: "completed",
+      config: JSON.stringify(DEFAULT_MODEL_CONFIG),
+      hiddenAt: "",
+      createdAt: "2026-07-08T11:00:00Z",
+      createdById: ownerId,
+    });
+    const producerUnfiltered = await listHouseGames(
+      db,
+      { collection: "producer", limit: 20 },
+      { userId: producerId, producer: true },
+    );
+    expect(producerUnfiltered.games.find((g) => g.id === "g-empty-hidden-at")?.visibility).toBe("hidden");
+    const producerHiddenWithEmpty = await listHouseGames(
+      db,
+      { collection: "producer", visibility: "hidden" },
+      { userId: producerId, producer: true },
+    );
+    expect(producerHiddenWithEmpty.games.map((g) => g.id)).toEqual([
+      "g-malformed-config",
+      "g-empty-hidden-at",
+    ]);
+    const publicWithoutEmptyHidden = await listHouseGames(
+      db,
+      { collection: "public" },
+      { userId: ownerId, producer: false },
+    );
+    expect(publicWithoutEmptyHidden.games.some((g) => g.id === "g-empty-hidden-at")).toBe(false);
+    const mineWithoutEmptyHidden = await listHouseGames(
+      db,
+      { collection: "mine" },
+      { userId: ownerId, producer: false },
+    );
+    expect(mineWithoutEmptyHidden.games.some((g) => g.id === "g-empty-hidden-at")).toBe(false);
+    const exportedEmptyHidden = await exportProducerEvalDataset(db, { limit: 20 });
+    expect(exportedEmptyHidden.games.find((g) => g.id === "g-empty-hidden-at")?.visibility).toBe("hidden");
+  });
+
+  test("sparse format-filtered pagination traverses multiple 100-row batches cleanly without losing cursor continuity (F-014)", async () => {
+    const db = await setupTestDB();
+    const userId = randomUUID();
+    await db.insert(schema.users).values({ id: userId, handle: "sparseviewer" });
+
+    // Seed 110 non-matching format games (newest) followed by 2 matching vote_bomb games (oldest)
+    // so formatId="vote_bomb" with limit=1 must scan past the first 100-row batch.
+    const bulkGames = Array.from({ length: 110 }, (_, index) => {
+      const minute = String(Math.floor(index / 60)).padStart(2, "0");
+      const second = String(index % 60).padStart(2, "0");
+      return {
+        id: `g-sparse-miss-${String(index).padStart(3, "0")}`,
+        slug: `sparse-miss-${String(index).padStart(3, "0")}`,
+        gameKind: "influence" as const,
+        gameKernel: "format" as const,
+        status: "waiting" as const,
+        config: JSON.stringify({ ...DEFAULT_MODEL_CONFIG, formatManifest: ["two_names"] }),
+        createdAt: `2026-08-10T10:${minute}:${second}Z`,
+      };
+    });
+    await db.insert(schema.games).values([
+      ...bulkGames,
+      {
+        id: "g-sparse-hit-1",
+        slug: "sparse-hit-1",
+        gameKind: "influence",
+        gameKernel: "format",
+        status: "waiting",
+        config: JSON.stringify({ ...DEFAULT_MODEL_CONFIG, formatManifest: ["vote_bomb"] }),
+        createdAt: "2026-08-09T12:00:00Z",
+      },
+      {
+        id: "g-sparse-hit-2",
+        slug: "sparse-hit-2",
+        gameKind: "influence",
+        gameKernel: "format",
+        status: "waiting",
+        config: JSON.stringify({ ...DEFAULT_MODEL_CONFIG, formatManifest: ["vote_bomb"] }),
+        createdAt: "2026-08-09T11:00:00Z",
+      },
+    ]);
+
+    const page1 = await listHouseGames(
+      db,
+      { collection: "public", formatId: "vote_bomb", limit: 1 },
+      { userId, producer: false },
+    );
+    expect(page1.games.map((g) => ({ id: g.id, formatManifest: g.formatManifest }))).toEqual([
+      { id: "g-sparse-hit-1", formatManifest: ["vote_bomb"] },
+    ]);
+    expect(page1.nextCursor).not.toBeNull();
+
+    const page2 = await listHouseGames(
+      db,
+      { collection: "public", formatId: "vote_bomb", limit: 1, cursor: page1.nextCursor! },
+      { userId, producer: false },
+    );
+    expect(page2.games.map((g) => ({ id: g.id, formatManifest: g.formatManifest }))).toEqual([
+      { id: "g-sparse-hit-2", formatManifest: ["vote_bomb"] },
+    ]);
+    expect(page2.nextCursor).toBeNull();
   });
 });

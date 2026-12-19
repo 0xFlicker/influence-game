@@ -980,7 +980,14 @@ describe("P0-4 pre-summed cost, producer analysis seat identity, and export_prod
     expect(longValidHttp.status).toBe(200);
     const longValidText = await longValidHttp.text();
     expect(Buffer.byteLength(longValidText, "utf8")).toBeLessThanOrEqual(EXPORT_PRODUCER_EVAL_MAX_BYTES);
-    expect(JSON.parse(longValidText).id).toBe(longValidId);
+    const longValidParsed = JSON.parse(longValidText) as {
+      id: string;
+      error?: unknown;
+      result?: { structuredContent: ExportProducerEvalDatasetResult };
+    };
+    expect(longValidParsed.id).toBe(longValidId);
+    expect(longValidParsed.error).toBeUndefined();
+    expect(longValidParsed.result?.structuredContent.games.length).toBeGreaterThan(0);
   });
 
   test("exports nonterminal Werewolf roles/eliminations, rejects corrupt Influence logs, honors canonical manifests, preserves microsecond bounds, and survives malformed timestamps (F-003, F-004, F-005, F-007, F-009, F-010)", async () => {
