@@ -2440,10 +2440,54 @@ describe("ProductionGameMcpJsonRpcServer", () => {
     }, GAMES_AUTH);
 
     expect(response?.error).toBeUndefined();
-    const text = JSON.stringify((response?.result as { structuredContent: unknown }).structuredContent, null, 2);
+    const defaultResult = (response?.result as {
+      structuredContent: {
+        archetypes: Array<{
+          key: string;
+          houseOnly: boolean;
+          selectable: boolean;
+          strategyHints?: { influence: string; werewolf: string };
+        }>;
+      };
+    }).structuredContent;
+    expect(defaultResult.archetypes).toHaveLength(13);
+    expect(defaultResult.archetypes.every((archetype) => archetype.houseOnly === false && archetype.selectable === true)).toBe(true);
+    const text = JSON.stringify(defaultResult, null, 2);
     expect(text).toContain("\"key\": \"diplomat\"");
     expect(text).toContain("\"strategyHints\"");
     expect(text).not.toContain("\"key\": \"broker\"");
+
+    const withHouseOnlyResponse = await server.handle({
+      jsonrpc: "2.0",
+      id: "archetypes-house-only",
+      method: "tools/call",
+      params: {
+        name: "list_archetypes",
+        arguments: { includeStrategyHints: true, includeHouseOnly: true },
+      },
+    }, GAMES_AUTH);
+    expect(withHouseOnlyResponse?.error).toBeUndefined();
+    const fullResult = (withHouseOnlyResponse?.result as {
+      structuredContent: {
+        archetypes: Array<{
+          key: string;
+          houseOnly: boolean;
+          selectable: boolean;
+          strategyHints?: { influence: string; werewolf: string };
+        }>;
+      };
+    }).structuredContent;
+    expect(fullResult.archetypes).toHaveLength(14);
+    const broker = fullResult.archetypes.find((archetype) => archetype.key === "broker");
+    expect(broker).toMatchObject({
+      key: "broker",
+      houseOnly: true,
+      selectable: false,
+      strategyHints: {
+        influence: expect.any(String),
+        werewolf: expect.any(String),
+      },
+    });
   });
 
   test("routes management calls through the authenticated user only", async () => {

@@ -1,7 +1,8 @@
 import { WEREWOLF_RULES, defaultWerewolfStrategy } from "@influence/engine/werewolf";
 import {
+  ALL_AGENT_ARCHETYPES,
   USER_SELECTABLE_AGENT_ARCHETYPES,
-  type AgentArchetype,
+  type HouseAgentArchetype,
 } from "../services/agent-archetypes.js";
 
 export interface GameMcpRulesSection {
@@ -17,7 +18,8 @@ export interface GameMcpArchetypeSummary {
   description: string;
   creationHint: string;
   strategyHints?: { influence: string; werewolf: string };
-  selectable: true;
+  selectable: boolean;
+  houseOnly: boolean;
 }
 
 export interface GameMcpRulesRead {
@@ -160,6 +162,7 @@ export function searchGameMcpRules(input: {
 
 export function listGameMcpArchetypes(input: {
   includeStrategyHints?: boolean;
+  includeHouseOnly?: boolean;
 } = {}): GameMcpArchetypesRead {
   return {
     schemaVersion: 2,
@@ -169,14 +172,18 @@ export function listGameMcpArchetypes(input: {
 
 function listGameMcpArchetypeSummaries(input: {
   includeStrategyHints?: boolean;
+  includeHouseOnly?: boolean;
 }): GameMcpArchetypeSummary[] {
-  return USER_SELECTABLE_AGENT_ARCHETYPES.map((archetype) =>
+  const catalog = input.includeHouseOnly
+    ? ALL_AGENT_ARCHETYPES
+    : ALL_AGENT_ARCHETYPES.filter((archetype) => !archetype.houseOnly);
+  return catalog.map((archetype) =>
     archetypeSummary(archetype, input.includeStrategyHints ?? false)
   );
 }
 
 function archetypeSummary(
-  archetype: AgentArchetype,
+  archetype: HouseAgentArchetype,
   includeStrategyHints: boolean,
 ): GameMcpArchetypeSummary {
   return {
@@ -185,7 +192,8 @@ function archetypeSummary(
     description: archetype.description,
     creationHint: archetype.creationHint,
     ...(includeStrategyHints && { strategyHints: { influence: archetype.strategyHint, werewolf: defaultWerewolfStrategy(archetype.key) } }),
-    selectable: true,
+    selectable: !archetype.houseOnly,
+    houseOnly: archetype.houseOnly,
   };
 }
 

@@ -82,7 +82,10 @@ export const houseInputSchemas = {
     { gameKind: kind, query: { type: "string", maxLength: 512 }, limit },
     ["gameKind", "query"],
   ),
-  list_archetypes: object({ includeStrategyHints: { type: "boolean" } }),
+  list_archetypes: object({
+    includeStrategyHints: { type: "boolean" },
+    includeHouseOnly: { type: "boolean" },
+  }),
 };
 export const houseOutputSchemas = {
   list_games: schemas.HouseCatalogRead,

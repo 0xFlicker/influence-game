@@ -476,7 +476,7 @@ export class ProductionGameMcpJsonRpcServer {
           else if(name === "resume_game_retrospective") value=await resumeHouseGameRetrospective(this.requireManagementDb(),args as unknown as HouseRetrospectiveResumeInput,auth.userId);
           else if(name === "get_rules") value=getGameMcpRules(args.gameKind as "influence"|"werewolf");
           else if(name === "search_rules") value=searchGameMcpRules({gameKind:args.gameKind as "influence"|"werewolf",query:requiredString(args,"query"),limit:optionalNumber(args,"limit")});
-          else value=listGameMcpArchetypes({includeStrategyHints:optionalBoolean(args,"includeStrategyHints")});
+          else value=listGameMcpArchetypes({includeStrategyHints:optionalBoolean(args,"includeStrategyHints"),includeHouseOnly:optionalBoolean(args,"includeHouseOnly")});
           return houseContent(name,value,name === "read_game_thinking" ? thinkingFollowUp(value as HouseThinkingRead,args as unknown as HouseThinkingInput) : undefined);
         } catch(error) {
           if(error instanceof HouseInspectionError) return houseContent(name,{schemaVersion:1,status:error.code,message:error.message});
@@ -1897,7 +1897,7 @@ function userAgentReadTools(): GameMcpToolDescriptor[] {
     tool({
       name: "list_archetypes",
       title: "Browse agent archetypes",
-      description: "List valid user-selectable agent archetypes for create_agent and update_agent, with labels and creation hints. Call before choosing or validating an archetype. Requires agents:read. No side effects.",
+      description: "List agent archetypes for create_agent and update_agent, with labels, creation hints, and houseOnly flags. Returns user-selectable archetypes by default; pass includeHouseOnly: true to also include House-only archetypes such as broker. Call before choosing or validating an archetype. Requires agents:read. No side effects.",
       inputSchema: houseInputSchemas.list_archetypes,
       outputSchema: houseOutputSchemas.list_archetypes,
       scopes: ["agents:read"],

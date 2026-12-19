@@ -14128,14 +14128,17 @@
             ]
           },
           "selectable": {
-            "type": "boolean",
-            "const": true
+            "type": "boolean"
+          },
+          "houseOnly": {
+            "type": "boolean"
           }
         },
         "additionalProperties": false,
         "required": [
           "creationHint",
           "description",
+          "houseOnly",
           "key",
           "label",
           "selectable"
@@ -14968,14 +14971,17 @@
             ]
           },
           "selectable": {
-            "type": "boolean",
-            "const": true
+            "type": "boolean"
+          },
+          "houseOnly": {
+            "type": "boolean"
           }
         },
         "additionalProperties": false,
         "required": [
           "creationHint",
           "description",
+          "houseOnly",
           "key",
           "label",
           "selectable"

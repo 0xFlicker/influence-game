@@ -8,6 +8,7 @@ import { setupTestDB } from "./test-utils.js";
 const DEFERRED_PREFLIGHT_PATH = new URL("../../drizzle/0036_global_agent_name_uniqueness.sql", import.meta.url);
 const DROP_INDEX_PATH = new URL("../../drizzle/0037_defer_agent_name_uniqueness.sql", import.meta.url);
 const REPAIR_PATH = new URL("../../drizzle/0038_repair_agent_name_uniqueness.sql", import.meta.url);
+const SYNC_RESERVED_NAMES_PATH = new URL("../../drizzle/0214_sync_house_reserved_agent_names.sql", import.meta.url);
 const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL
   ?? "postgresql://influence:influence@127.0.0.1:54320/influence_test";
 
@@ -193,6 +194,7 @@ describe("global agent-name uniqueness repair migration", () => {
 
     try {
       await applyRepairMigration(db, testSchema);
+      await applyReservedNameSyncMigration(db, testSchema);
 
       await db.execute(sql.raw(`
         INSERT INTO "${testSchema}"."agent_profiles"
@@ -248,6 +250,33 @@ describe("global agent-name uniqueness repair migration", () => {
           ) AS house_constraint
       `));
       expect(authority[0]).toEqual({ unique_index: true, house_constraint: true });
+    } finally {
+      await db.execute(sql.raw(`DROP SCHEMA "${testSchema}" CASCADE`));
+    }
+  });
+
+  test("0214 adds Rune and Vex with NOT VALID so pre-existing rows survive while new writes are blocked", async () => {
+    const db = await setupTestDB();
+    const testSchema = uniqueSchema("agent_name_sync_not_valid");
+    await createMigrationFixture(db, testSchema);
+
+    try {
+      await applyRepairMigration(db, testSchema);
+      await db.execute(sql.raw(`
+        INSERT INTO "${testSchema}"."agent_profiles"
+          ("id", "user_id", "name", "created_at", "updated_at")
+        VALUES ('legacy-vex', 'user-legacy', 'Vex', '2025-01-01', '2025-01-01')
+      `));
+
+      await applyReservedNameSyncMigration(db, testSchema);
+
+      for (const candidate of ["Rune", " rune ", "VEX", " vex "]) {
+        await expectRejected(db, `
+          INSERT INTO "${testSchema}"."agent_profiles"
+            ("id", "user_id", "name", "created_at", "updated_at")
+          VALUES ('reject-${randomUUID()}', 'user-new', '${candidate}', '2025-01-02', '2025-01-02')
+        `);
+      }
     } finally {
       await db.execute(sql.raw(`DROP SCHEMA "${testSchema}" CASCADE`));
     }
@@ -386,6 +415,21 @@ async function applyRepairMigration(db: DrizzleDB, testSchema: string): Promise<
     .replaceAll('"agent_profiles"', `"${testSchema}"."agent_profiles"`)
     .replaceAll('"game_players"', `"${testSchema}"."game_players"`)
     .replaceAll('"games"', `"${testSchema}"."games"`);
+  const statements = scopedMigration
+    .split("--> statement-breakpoint")
+    .map((statement) => statement.trim())
+    .filter(Boolean);
+
+  await db.transaction(async (tx) => {
+    for (const statement of statements) {
+      await tx.execute(sql.raw(statement));
+    }
+  });
+}
+
+async function applyReservedNameSyncMigration(db: DrizzleDB, testSchema: string): Promise<void> {
+  const scopedMigration = (await Bun.file(SYNC_RESERVED_NAMES_PATH).text())
+    .replaceAll('"agent_profiles"', `"${testSchema}"."agent_profiles"`);
   const statements = scopedMigration
     .split("--> statement-breakpoint")
     .map((statement) => statement.trim())
