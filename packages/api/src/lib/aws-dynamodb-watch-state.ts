@@ -94,6 +94,11 @@ export interface CloudDirtyWatchGame {
   hasReactions: boolean;
 }
 
+export interface WatchTransportRequestOptions {
+  /** Absolute epoch-ms deadline; requests and retries abort cleanly once reached. */
+  deadlineMs?: number;
+}
+
 export interface CloudWatchStateTransport {
   readUserProgress(userId: string, gameId: string): Promise<WatchProgressRecord | null>;
   readUserProgressBatch(
@@ -112,10 +117,24 @@ export interface CloudWatchStateTransport {
     tapCount: number;
   }>;
   listDirtyGames(limit?: number, afterGameId?: string): Promise<CloudDirtyWatchGame[]>;
-  listDirtyStatsGames?(limit?: number, afterGameId?: string): Promise<CloudDirtyStatsGame[]>;
-  clearDirtyStatsGameIfUnchanged?(gameId: string, flushedDirtyToken: string): Promise<boolean>;
-  readGameStats(gameId: string): Promise<CloudWatchGameStats | null>;
-  readGameStatsBatch?(gameIds: readonly string[]): Promise<Map<string, CloudWatchGameStats>>;
+  listDirtyStatsGames?(
+    limit?: number,
+    afterGameId?: string,
+    options?: WatchTransportRequestOptions,
+  ): Promise<CloudDirtyStatsGame[]>;
+  clearDirtyStatsGameIfUnchanged?(
+    gameId: string,
+    flushedDirtyToken: string,
+    options?: WatchTransportRequestOptions,
+  ): Promise<boolean>;
+  readGameStats(
+    gameId: string,
+    options?: WatchTransportRequestOptions,
+  ): Promise<CloudWatchGameStats | null>;
+  readGameStatsBatch?(
+    gameIds: readonly string[],
+    options?: WatchTransportRequestOptions,
+  ): Promise<Map<string, CloudWatchGameStats>>;
   listGameReactions(gameId: string): Promise<CloudMomentReactionRecord[]>;
   listDirtyGameReactionsPage(
     gameId: string,
@@ -147,6 +166,13 @@ export class WatchBatchReadIncompleteError extends Error {
   constructor(readonly unprocessedCount: number) {
     super(`Watch progress batch read left ${unprocessedCount} unprocessed key(s) after retries`);
     this.name = "WatchBatchReadIncompleteError";
+  }
+}
+
+export class WatchBudgetExceededError extends Error {
+  constructor(message = "Watch flush wall-clock budget exceeded") {
+    super(message);
+    this.name = "WatchBudgetExceededError";
   }
 }
 
@@ -378,9 +404,18 @@ export function createAwsSigV4WatchStateTransport(
   async function ddbRequest<T>(
     targetAction: string,
     bodyObj: Record<string, unknown>,
+    deadlineMs?: number,
   ): Promise<T> {
+    const checkRemainingMs = (): number => {
+      if (deadlineMs === undefined) return 5_000;
+      const remaining = Math.floor(deadlineMs - Date.now());
+      if (remaining <= 0) throw new WatchBudgetExceededError();
+      return Math.min(5_000, remaining);
+    };
+    checkRemainingMs();
     const body = JSON.stringify(bodyObj);
     const credentials = await resolveCredentials(config.region);
+    const timeoutMs = checkRemainingMs();
     const signed = signAwsV4Request({
       method: "POST",
       url: ddbEndpoint,
@@ -393,12 +428,20 @@ export function createAwsSigV4WatchStateTransport(
       body,
       credentials,
     });
-    const response = await fetchFn(signed.url, {
-      method: "POST",
-      headers: signed.headers,
-      body,
-      signal: AbortSignal.timeout(5_000),
-    });
+    let response: Response;
+    try {
+      response = await fetchFn(signed.url, {
+        method: "POST",
+        headers: signed.headers,
+        body,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (error) {
+      if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+        throw new WatchBudgetExceededError();
+      }
+      throw error;
+    }
     if (!response.ok) {
       const text = await response.text().catch(() => "");
       let parsed: DynamoErrorPayload = {};
@@ -982,24 +1025,28 @@ export function createAwsSigV4WatchStateTransport(
       return out;
     },
 
-    async listDirtyStatsGames(limit = 100, afterGameId) {
-      const response = await ddbRequest<{ Items?: DdbItem[] }>("Query", {
-        TableName: config.tableName,
-        KeyConditionExpression: "pk = :pk",
-        ExpressionAttributeValues: {
-          ":pk": { S: "DIRTY_STATS" },
+    async listDirtyStatsGames(limit = 100, afterGameId, reqOptions) {
+      const response = await ddbRequest<{ Items?: DdbItem[] }>(
+        "Query",
+        {
+          TableName: config.tableName,
+          KeyConditionExpression: "pk = :pk",
+          ExpressionAttributeValues: {
+            ":pk": { S: "DIRTY_STATS" },
+          },
+          ConsistentRead: true,
+          Limit: Math.max(1, Math.min(200, limit)),
+          ...(afterGameId
+            ? {
+                ExclusiveStartKey: {
+                  pk: { S: "DIRTY_STATS" },
+                  sk: { S: afterGameId },
+                },
+              }
+            : {}),
         },
-        ConsistentRead: true,
-        Limit: Math.max(1, Math.min(200, limit)),
-        ...(afterGameId
-          ? {
-              ExclusiveStartKey: {
-                pk: { S: "DIRTY_STATS" },
-                sk: { S: afterGameId },
-              },
-            }
-          : {}),
-      });
+        reqOptions?.deadlineMs,
+      );
       const out: CloudDirtyStatsGame[] = [];
       for (const item of response.Items ?? []) {
         const gameId = readStr(item, "sk");
@@ -1011,19 +1058,23 @@ export function createAwsSigV4WatchStateTransport(
       return out;
     },
 
-    async clearDirtyStatsGameIfUnchanged(gameId, flushedDirtyToken) {
+    async clearDirtyStatsGameIfUnchanged(gameId, flushedDirtyToken, reqOptions) {
       try {
-        await ddbRequest("DeleteItem", {
-          TableName: config.tableName,
-          Key: {
-            pk: { S: "DIRTY_STATS" },
-            sk: { S: gameId },
+        await ddbRequest(
+          "DeleteItem",
+          {
+            TableName: config.tableName,
+            Key: {
+              pk: { S: "DIRTY_STATS" },
+              sk: { S: gameId },
+            },
+            ConditionExpression: "dirtyToken = :flushedDirtyToken",
+            ExpressionAttributeValues: {
+              ":flushedDirtyToken": { S: flushedDirtyToken },
+            },
           },
-          ConditionExpression: "dirtyToken = :flushedDirtyToken",
-          ExpressionAttributeValues: {
-            ":flushedDirtyToken": { S: flushedDirtyToken },
-          },
-        });
+          reqOptions?.deadlineMs,
+        );
         return true;
       } catch (error) {
         if (error instanceof DynamoWatchError && error.isConditionalCheckFailed) {
@@ -1033,22 +1084,27 @@ export function createAwsSigV4WatchStateTransport(
       }
     },
 
-    async readGameStats(gameId) {
-      const response = await ddbRequest<{ Item?: DdbItem }>("GetItem", {
-        TableName: config.tableName,
-        Key: {
-          pk: { S: `GAME#${gameId}` },
-          sk: { S: "STATS" },
+    async readGameStats(gameId, reqOptions) {
+      const response = await ddbRequest<{ Item?: DdbItem }>(
+        "GetItem",
+        {
+          TableName: config.tableName,
+          Key: {
+            pk: { S: `GAME#${gameId}` },
+            sk: { S: "STATS" },
+          },
+          ConsistentRead: true,
         },
-        ConsistentRead: true,
-      });
+        reqOptions?.deadlineMs,
+      );
       return decodeGameStatsItem(response.Item, gameId);
     },
 
-    async readGameStatsBatch(gameIds) {
+    async readGameStatsBatch(gameIds, reqOptions) {
       const uniqueIds = [...new Set(gameIds)];
       const output = new Map<string, CloudWatchGameStats>();
       if (uniqueIds.length === 0) return output;
+      const deadlineMs = reqOptions?.deadlineMs;
 
       for (let offset = 0; offset < uniqueIds.length; offset += 100) {
         let pendingKeys: DdbItem[] = uniqueIds.slice(offset, offset + 100).map((gameId) => ({
@@ -1058,20 +1114,35 @@ export function createAwsSigV4WatchStateTransport(
 
         const maxBatchAttempts = 5;
         for (let attempt = 0; attempt < maxBatchAttempts && pendingKeys.length > 0; attempt++) {
+          if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+            throw new WatchBudgetExceededError();
+          }
           if (attempt > 0) {
-            await sleepMs(25 * 2 ** (attempt - 1));
+            const backoffMs = 25 * 2 ** (attempt - 1);
+            if (deadlineMs !== undefined) {
+              const remainingMs = deadlineMs - Date.now();
+              if (remainingMs <= 0) throw new WatchBudgetExceededError();
+              await sleepMs(Math.min(backoffMs, remainingMs));
+              if (Date.now() >= deadlineMs) throw new WatchBudgetExceededError();
+            } else {
+              await sleepMs(backoffMs);
+            }
           }
           const response = await ddbRequest<{
             Responses?: Record<string, DdbItem[]>;
             UnprocessedKeys?: Record<string, { Keys?: DdbItem[] }>;
-          }>("BatchGetItem", {
-            RequestItems: {
-              [config.tableName]: {
-                Keys: pendingKeys,
-                ConsistentRead: true,
+          }>(
+            "BatchGetItem",
+            {
+              RequestItems: {
+                [config.tableName]: {
+                  Keys: pendingKeys,
+                  ConsistentRead: true,
+                },
               },
             },
-          });
+            deadlineMs,
+          );
           const rows = response.Responses?.[config.tableName] ?? [];
           for (const row of rows) {
             const decoded = decodeGameStatsItem(row);

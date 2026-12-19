@@ -5,6 +5,7 @@ import {
   isCloudWatchStateActive,
   setCloudWatchStateTransportForTests,
   WatchBatchReadIncompleteError,
+  WatchBudgetExceededError,
   WatchReactionCapExceededError,
   WatchUserDeletedError,
 } from "../lib/aws-dynamodb-watch-state.js";
@@ -1400,5 +1401,42 @@ describe("DynamoDB watch state transport", () => {
     await expect(stuckTransport.readGameStatsBatch!(["g-stuck-1", "g-stuck-2"])).rejects.toThrow(
       WatchBatchReadIncompleteError,
     );
+
+    // SF-18: Absolute deadlineMs bounds individual DynamoDB requests and retries cleanly.
+    let slowAttempts = 0;
+    const slowFetch: typeof fetch = (async (_url, init) => {
+      slowAttempts += 1;
+      return await new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        if (signal?.aborted) {
+          reject(signal.reason ?? new Error("aborted"));
+          return;
+        }
+        const timer = setTimeout(() => reject(new Error("unexpected slow completion")), 2_000);
+        signal?.addEventListener("abort", () => {
+          clearTimeout(timer);
+          reject(signal.reason ?? new Error("aborted"));
+        });
+      });
+    }) as typeof fetch;
+    const boundedTransport = createAwsSigV4WatchStateTransport(
+      { region: "us-west-1", tableName: "watch-test" },
+      {
+        fetchFn: slowFetch,
+        resolveCredentials: MOCK_CREDS,
+      },
+    );
+    const startMs = Date.now();
+    await expect(
+      boundedTransport.readGameStatsBatch!(["g-slow-1"], { deadlineMs: startMs + 40 }),
+    ).rejects.toThrow(WatchBudgetExceededError);
+    expect(Date.now() - startMs).toBeLessThan(250);
+    expect(slowAttempts).toBe(1);
+
+    // Expired deadline short-circuits before issuing a fetch at all.
+    await expect(
+      boundedTransport.listDirtyStatsGames!(50, undefined, { deadlineMs: Date.now() - 1 }),
+    ).rejects.toThrow(WatchBudgetExceededError);
+    expect(slowAttempts).toBe(1);
   });
 });

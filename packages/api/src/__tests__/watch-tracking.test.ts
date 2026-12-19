@@ -2382,8 +2382,8 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
     expect(ac04DirtyStats.size).toBe(0);
     expect(ac04DirtyGames.has(highViewWolfId)).toBe(true);
 
-    // (4b) SF-18: Oversized/slow DIRTY_STATS backlog hitting the HTTP wall-clock budget returns
-    //      promptly and hands off remaining pages to resumable background watch_state_flush jobs.
+    // (4b) SF-18: Oversized/slow multi-page DIRTY_STATS backlog hitting the HTTP wall-clock budget
+    //      returns within bounded elapsed time and hands off remaining pages to background watch_state_flush.
     const slowIds = precedingRealIds.slice(0, 250);
     const slowDirtyStats = new Map<string, { gameId: string; dirtyAtMs: number; dirtyToken: string }>(
       slowIds.map((id, i) => [id, { gameId: id, dirtyAtMs: 95_000 + i, dirtyToken: `slow-${i}` }]),
@@ -2392,7 +2392,7 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
     const slowStatsTransport: CloudWatchStateTransport = {
       ...sf10Transport,
       listDirtyStatsGames: async (limit = 100, afterGameId) => {
-        await sleep(10);
+        await sleep(5);
         const startIdx = afterGameId ? slowIds.indexOf(afterGameId) + 1 : 0;
         return slowIds
           .slice(startIdx, startIdx + limit)
@@ -2407,7 +2407,7 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
         return true;
       },
       readGameStatsBatch: async (gids) => {
-        await sleep(10);
+        await sleep(5);
         return new Map(
           gids.map((gid) => [
             gid,
@@ -2424,23 +2424,22 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
       },
     };
     setCloudWatchStateTransportForTests(slowStatsTransport);
+    const multiBudgetStart = Date.now();
     const budgetOutcome = await flushDirtyWatchStatsForAdminBestEffort(db, {
       limit: 100,
-      maxDurationMs: 15,
+      maxDurationMs: 45,
       transport: slowStatsTransport,
     });
+    expect(Date.now() - multiBudgetStart).toBeLessThan(250);
     expect(budgetOutcome.drained).toBe(false);
-    expect(budgetOutcome.nextCursor).toBe(slowIds[99]!);
-    expect(budgetOutcome.clearedStats).toBe(100);
     expect(budgetOutcome.backgroundDrainScheduled).toBe(true);
     expect(queuedJobs).toHaveLength(1);
     expect(queuedJobs[0]?.kind).toBe("watch_state_flush");
     expect(queuedJobs[0]?.payload).toMatchObject({
       statsOnly: true,
-      afterGameId: slowIds[99]!,
     });
 
-    // Executing the queued resumable background job finishes draining pages 2..3 cleanly.
+    // Executing the queued resumable background job finishes draining all 250 games cleanly.
     let bgSteps = 0;
     while (queuedJobs.length > 0 && bgSteps < 5) {
       bgSteps += 1;
@@ -2452,6 +2451,79 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
       .from(schema.gameWatchStats)
       .where(eq(schema.gameWatchStats.gameId, slowIds[249]!));
     expect(lastSlowRow?.viewCount).toBe(99);
+
+    // (4c) SF-18: Slow SINGLE final page (40 games, 40ms/ack at concurrency 4 -> >400ms unbounded)
+    //      aborts mid-page right around maxDurationMs (60ms), stops scheduling remaining acks,
+    //      retains unacknowledged DIRTY_STATS markers, and background watch_state_flush drains all 40.
+    const singlePageIds = precedingRealIds.slice(250, 290);
+    const singlePageDirty = new Map<string, { gameId: string; dirtyAtMs: number; dirtyToken: string }>(
+      singlePageIds.map((id, i) => [id, { gameId: id, dirtyAtMs: 105_000 + i, dirtyToken: `sp-${i}` }]),
+    );
+    let singlePageAckAttempts = 0;
+    let ackDelayMs = 40;
+    queuedJobs.length = 0;
+    const singlePageTransport: CloudWatchStateTransport = {
+      ...sf10Transport,
+      listDirtyStatsGames: async (limit = 100, afterGameId) => {
+        const startIdx = afterGameId ? singlePageIds.indexOf(afterGameId) + 1 : 0;
+        return singlePageIds
+          .slice(startIdx, startIdx + limit)
+          .map((id) => singlePageDirty.get(id))
+          .filter((entry): entry is { gameId: string; dirtyAtMs: number; dirtyToken: string } => Boolean(entry));
+      },
+      readGameStatsBatch: async (gids) =>
+        new Map(
+          gids.map((gid) => [
+            gid,
+            {
+              gameId: gid,
+              viewCount: 123,
+              upReactionCount: 0,
+              downReactionCount: 0,
+              statsVersion: 3,
+              updatedAtMs: 106_000,
+            },
+          ]),
+        ),
+      clearDirtyStatsGameIfUnchanged: async (gid, token) => {
+        singlePageAckAttempts += 1;
+        if (ackDelayMs > 0) await sleep(ackDelayMs);
+        const current = singlePageDirty.get(gid);
+        if (!current || current.dirtyToken !== token) return false;
+        singlePageDirty.delete(gid);
+        return true;
+      },
+    };
+    setCloudWatchStateTransportForTests(singlePageTransport);
+    const singleStart = Date.now();
+    const singleOutcome = await flushDirtyWatchStatsForAdminBestEffort(db, {
+      limit: 100,
+      ackConcurrency: 4,
+      maxDurationMs: 60,
+      transport: singlePageTransport,
+    });
+    const singleElapsedMs = Date.now() - singleStart;
+    expect(singleElapsedMs).toBeLessThan(200);
+    expect(singlePageAckAttempts).toBeLessThan(40);
+    expect(singleOutcome.drained).toBe(false);
+    expect(singlePageDirty.size).toBeGreaterThan(0);
+    expect(singleOutcome.backgroundDrainScheduled).toBe(true);
+    expect(queuedJobs).toHaveLength(1);
+    expect(queuedJobs[0]?.payload).toMatchObject({ statsOnly: true });
+
+    // Background worker completes draining all retained markers cleanly.
+    ackDelayMs = 0;
+    let spSteps = 0;
+    while (queuedJobs.length > 0 && spSteps < 5) {
+      spSteps += 1;
+      await executeAsyncJob(db, queuedJobs.shift()!);
+    }
+    expect(singlePageDirty.size).toBe(0);
+    const [lastSingleRow] = await db
+      .select()
+      .from(schema.gameWatchStats)
+      .where(eq(schema.gameWatchStats.gameId, singlePageIds[39]!));
+    expect(lastSingleRow?.viewCount).toBe(123);
 
     // (5) AC-01: Immediate POST /api/werewolf registers GAME_ELIGIBLE#<id> BEFORE returning 201,
     //     so a cold API instance accepts watch writes immediately without a spectator read.

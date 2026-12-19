@@ -1495,7 +1495,8 @@ export async function executeAsyncJob(
           maxDurationMs: 25_000,
           enqueueBackgroundDrain: false,
         });
-        const advancingCursor = statsOutcome.nextCursor !== null;
+        const advancingCursor =
+          statsOutcome.nextCursor !== null && statsOutcome.nextCursor !== afterGameId;
         const batchMadeProgress = statsOutcome.clearedStats > 0;
         const retainedInBatch = statsOutcome.hadRetained;
         const passProgress = prevPassProgress || batchMadeProgress;
@@ -1519,10 +1520,14 @@ export async function executeAsyncJob(
             const delaySeconds = passProgress
               ? 2
               : clampDelaySeconds(15 * 2 ** Math.min(nextStalled - 1, 3), 15, 120);
+            const resumeCursor =
+              statsOutcome.nextCursor !== null && batchMadeProgress ? statsOutcome.nextCursor : null;
             await enqueueAsyncJobIfConfigured("watch_state_flush", "dirty_stats", {
               delaySeconds,
               payload: {
                 statsOnly: true,
+                ...(resumeCursor ? { afterGameId: resumeCursor } : {}),
+                ...(resumeCursor && prevWrapRequired ? { wrapRequired: true } : {}),
                 stalledAttempts: nextStalled,
               },
             });
