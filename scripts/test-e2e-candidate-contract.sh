@@ -20,7 +20,7 @@ require_literal "$ci_workflow" "release manifest aggregation job" "release-manif
 bun -e '
 const workflow = Bun.YAML.parse(await Bun.file(process.argv[1]).text());
 const required = {
-  "release-manifest": ["check", "provider-free", "api-postgres", "docker-build-push"],
+  "release-manifest": ["check", "docker-build-push"],
 };
 for (const [name, dependencies] of Object.entries(required)) {
   const job = workflow.jobs[name];

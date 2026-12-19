@@ -9,12 +9,9 @@ on:
       head_sha:
         description: "PR head commit SHA"
         required: true
-  pull_request:
-    types:
-      - synchronize
 
 concurrency:
-  group: build-pr-${{ github.event.pull_request.number || inputs.pr_number }}
+  group: build-pr-${{ inputs.pr_number }}
   cancel-in-progress: true
 
 jobs:

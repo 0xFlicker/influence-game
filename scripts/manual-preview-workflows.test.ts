@@ -11,7 +11,7 @@ type Step = {
   env?: Record<string, string>;
   with?: { script?: string };
 };
-type Workflow = { jobs: Record<string, { steps: Step[] }> };
+type Workflow = { on?: Record<string, unknown>; jobs: Record<string, { steps: Step[] }> };
 
 const cleanup = Bun.YAML.parse(readFileSync('.github/workflows/cleanup-pr.yml', 'utf8')) as Workflow;
 const build = Bun.YAML.parse(readFileSync('.github/workflows/build-pr.yml', 'utf8')) as Workflow;
@@ -94,6 +94,7 @@ test('cleanup dispatch treats validated inputs as data in github-script', async 
 });
 
 test('manual Build PR rejects injected PR input while passing old SHAs through unchanged', async () => {
+  expect(Object.keys(build.on ?? {})).toEqual(['workflow_dispatch']);
   const status = step(build, 'ephemeral-status', 'Determine ephemeral redeploy eligibility');
   const oldSha = '0123456789abcdef0123456789abcdef01234567';
   for (const ref of [oldSha, 'release/rollback-2026-11-05', 'v0.8.0']) {
