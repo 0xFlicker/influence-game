@@ -12,6 +12,7 @@ import {
   type CloudMcpOAuthAuthorizationCode,
   type CloudMcpOAuthClient,
   type CloudMcpOAuthRefreshToken,
+  type CloudOwnerLearningActiveMcpGrant,
   type CloudTokenFamilyState,
   type CloudUserAuthSnapshot,
   type CloudWebRefreshToken,
@@ -24,7 +25,7 @@ import {
 } from "./legal-acceptance.js";
 import { OWNER_LEARNING_MCP_READ_SCOPES } from "./owner-learning-mcp-policy.js";
 import { parseMcpOAuthScopeSet } from "./mcp-scope-policy.js";
-import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
+import { enqueueAsyncJobWithOutboxFallback } from "./cloud-job-dispatcher.js";
 
 const ZERO_WALLET_ADDRESS = "0x0000000000000000000000000000000000000000";
 const RETROSPECTIVE_RECOVERY_ROLES = new Set(["sysop", "admin", "producer"]);
@@ -33,15 +34,11 @@ const TOKEN_TTL_GRACE_SECONDS = 7 * 24 * 60 * 60;
 const ACCESS_TOKEN_TTL_GRACE_SECONDS = 60 * 60;
 const AUTH_CODE_TTL_GRACE_SECONDS = 60 * 60;
 const OWNER_LEARNING_PENDING_TTL_SECONDS = 30 * 24 * 60 * 60;
-const SYNC_RETRY_DELAYS_MS = [50, 150] as const;
+const SYNC_RETRY_DELAYS_MS = [25, 75, 175] as const;
+const GRANT_CAS_RETRY_DELAYS_MS = [15, 35, 75, 125, 200] as const;
 
-export function ownerLearningMcpGrantKey(params: {
-  refreshTokenFamilyId?: string | null;
-  accessTokenId: string;
-}): string {
-  return params.refreshTokenFamilyId
-    ? `fam:${params.refreshTokenFamilyId}`
-    : `at:${params.accessTokenId}`;
+export function ownerLearningMcpAccessGrantKey(accessTokenId: string): string {
+  return `at:${accessTokenId}`;
 }
 
 export function isSnapshotActiveUser(snapshot: CloudUserAuthSnapshot | null): snapshot is CloudUserAuthSnapshot {
@@ -216,12 +213,15 @@ export async function resolveUserAuthSnapshot(
   if (!fresh) return null;
 
   // Insert only if absent so a concurrent ban/mutation cannot be overwritten.
-  const written = await transport.putUserSnapshot(fresh, { expectedRevokedBeforeMs: null });
+  const written = await transport.putUserSnapshot(
+    { ...fresh, revision: 1 },
+    { expectedRevision: null, expectedRevokedBeforeMs: null },
+  );
   if (!written) {
     const latest = await transport.getUserSnapshot(userId);
     if (latest) return latest;
   }
-  return fresh;
+  return { ...fresh, revision: 1 };
 }
 
 async function upsertUserSnapshotWithMonotonicWatermark(
@@ -251,9 +251,20 @@ async function upsertUserSnapshotWithMonotonicWatermark(
       }
       const next = await buildSnapshot(existing);
       if (next) {
-        const expected = existing ? existing.revokedBeforeMs : null;
-        const written = await transport.putUserSnapshot(next, {
-          expectedRevokedBeforeMs: expected,
+        const expectedRevision = existing ? (existing.revision ?? 0) : null;
+        const expectedRevokedBeforeMs = existing ? existing.revokedBeforeMs : null;
+        const nextRevision = existing ? (existing.revision ?? 0) + 1 : 1;
+        const nextUpdatedAtMs = existing
+          ? Math.max(next.updatedAtMs, existing.updatedAtMs + 1)
+          : next.updatedAtMs;
+        const nextWithRevision: CloudUserAuthSnapshot = {
+          ...next,
+          updatedAtMs: nextUpdatedAtMs,
+          revision: nextRevision,
+        };
+        const written = await transport.putUserSnapshot(nextWithRevision, {
+          expectedRevision,
+          expectedRevokedBeforeMs,
         });
         if (!written) {
           lastError = new Error(`Optimistic concurrency conflict updating user snapshot ${userId}`);
@@ -263,6 +274,10 @@ async function upsertUserSnapshotWithMonotonicWatermark(
           }
           break;
         }
+        if (options.clearOwnerLearningMcp) {
+          await transport.clearOwnerLearningActiveMcp(userId);
+        }
+        return nextWithRevision;
       }
       if (options.clearOwnerLearningMcp) {
         await transport.clearOwnerLearningActiveMcp(userId);
@@ -287,14 +302,22 @@ async function upsertUserSnapshotWithMonotonicWatermark(
     lastError instanceof Error ? lastError.message : lastError,
   );
   if (options.enqueueReconciliationOnFailure !== false) {
-    fireAndForgetAsyncJob("auth_state_snapshot_sync", userId, {
-      payload: {
-        ...(options.revokedBeforeMsForReconciliation !== undefined
-          ? { revokedBeforeMs: options.revokedBeforeMsForReconciliation }
-          : {}),
-        ...(options.clearOwnerLearningMcp ? { clearOwnerLearningMcp: true } : {}),
-      },
-    });
+    try {
+      await enqueueAsyncJobWithOutboxFallback("auth_state_snapshot_sync", userId, {
+        payload: {
+          ...(options.revokedBeforeMsForReconciliation !== undefined
+            ? { revokedBeforeMs: options.revokedBeforeMsForReconciliation }
+            : {}),
+          ...(options.clearOwnerLearningMcp ? { clearOwnerLearningMcp: true } : {}),
+        },
+      });
+    } catch (enqueueError) {
+      console.error(
+        "[auth-state-sync] Failed to persist reconciliation job for user snapshot:",
+        userId,
+        enqueueError instanceof Error ? enqueueError.message : enqueueError,
+      );
+    }
   }
   throw new DynamoAuthUnavailableError(
     `Failed to synchronize auth state for user ${userId}`,
@@ -313,7 +336,6 @@ export async function syncUserAuthSnapshotToCloud(
   } = {},
 ): Promise<CloudUserAuthSnapshot | null> {
   if (!isCloudAuthStateActive()) return null;
-  const nowMs = options.nowMs ?? Date.now();
   return upsertUserSnapshotWithMonotonicWatermark(
     async (existing) => {
       const mergedRevokedBeforeMs = Math.max(
@@ -322,40 +344,13 @@ export async function syncUserAuthSnapshotToCloud(
       );
       return loadUserAuthSnapshotFromDb(db, userId, {
         existingRevokedBeforeMs: mergedRevokedBeforeMs,
-        nowMs,
+        nowMs: options.nowMs ?? Date.now(),
       });
     },
     userId,
     {
       clearOwnerLearningMcp: options.clearOwnerLearningMcp,
       revokedBeforeMsForReconciliation: options.revokedBeforeMs,
-      enqueueReconciliationOnFailure: options.enqueueReconciliationOnFailure,
-    },
-  );
-}
-
-export async function putDirectUserAuthSnapshotToCloud(
-  snapshot: CloudUserAuthSnapshot,
-  options: {
-    clearOwnerLearningMcp?: boolean;
-    nowMs?: number;
-    enqueueReconciliationOnFailure?: boolean;
-  } = {},
-): Promise<void> {
-  if (!isCloudAuthStateActive()) return;
-  const nowMs = options.nowMs ?? Date.now();
-  await upsertUserSnapshotWithMonotonicWatermark(
-    async (existing) => ({
-      ...snapshot,
-      revokedBeforeMs: Math.max(existing?.revokedBeforeMs ?? 0, snapshot.revokedBeforeMs),
-      updatedAtMs: Math.max(nowMs, (existing?.updatedAtMs ?? 0) + 1),
-    }),
-    snapshot.userId,
-    {
-      clearOwnerLearningMcp: options.clearOwnerLearningMcp,
-      revokedBeforeMsForReconciliation: snapshot.revokedBeforeMs > 0
-        ? snapshot.revokedBeforeMs
-        : undefined,
       enqueueReconciliationOnFailure: options.enqueueReconciliationOnFailure,
     },
   );
@@ -392,15 +387,84 @@ export async function recordOwnerLearningPendingOfferInCloud(
   }
 }
 
+async function mutateOwnerLearningActiveMcpGrants(
+  userId: string,
+  nowMs: number,
+  mutate: (
+    liveGrants: Record<string, CloudOwnerLearningActiveMcpGrant>,
+  ) => Record<string, CloudOwnerLearningActiveMcpGrant>,
+  options: { strict?: boolean; actionLabel: string },
+): Promise<void> {
+  const transport = getCloudAuthStateTransport();
+  if (!transport) return;
+
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt <= GRANT_CAS_RETRY_DELAYS_MS.length; attempt += 1) {
+    try {
+      const existing = await transport.getOwnerLearningActiveMcp(userId);
+      const liveGrants: Record<string, CloudOwnerLearningActiveMcpGrant> = {};
+      for (const [key, entry] of Object.entries(existing?.grants ?? {})) {
+        if (entry && typeof entry.expiresAtMs === "number" && entry.expiresAtMs > nowMs) {
+          liveGrants[key] = { ...entry };
+        }
+      }
+      const nextGrants = mutate(liveGrants);
+      const activeEntries = Object.entries(nextGrants).filter(
+        ([, entry]) => entry && typeof entry.expiresAtMs === "number" && entry.expiresAtMs > nowMs,
+      );
+
+      if (activeEntries.length === 0) {
+        if (!existing) return;
+        const deleted = await transport.clearOwnerLearningActiveMcpIfRevision(
+          userId,
+          existing.revision,
+        );
+        if (deleted) return;
+      } else {
+        const sanitized: Record<string, CloudOwnerLearningActiveMcpGrant> = Object.fromEntries(activeEntries);
+        const maxExpMs = Math.max(...activeEntries.map(([, entry]) => entry.expiresAtMs));
+        const nextRevision = existing ? existing.revision + 1 : 1;
+        const written = await transport.setOwnerLearningActiveMcp(
+          { userId, revision: nextRevision, grants: sanitized },
+          Math.ceil(maxExpMs / 1000) + ACCESS_TOKEN_TTL_GRACE_SECONDS,
+          { expectedRevision: existing ? existing.revision : null },
+        );
+        if (written) return;
+      }
+
+      lastError = new Error(`Revision conflict updating owner-learning MCP grants for ${userId}`);
+    } catch (error) {
+      lastError = error;
+    }
+
+    if (attempt < GRANT_CAS_RETRY_DELAYS_MS.length) {
+      const delay = GRANT_CAS_RETRY_DELAYS_MS[attempt]!;
+      const jitter = Math.floor(Math.random() * Math.max(5, Math.floor(delay / 2)));
+      await new Promise((resolve) => setTimeout(resolve, delay + jitter));
+    }
+  }
+
+  console.warn(
+    `[auth-state-sync] Failed to ${options.actionLabel} active owner-learning MCP grant:`,
+    userId,
+    lastError instanceof Error ? lastError.message : lastError,
+  );
+  if (options.strict) {
+    throw new DynamoAuthUnavailableError(
+      `Failed to ${options.actionLabel} active owner-learning MCP grant for user ${userId}`,
+      lastError,
+    );
+  }
+}
+
 export async function recordOwnerLearningActiveMcpGrantInCloud(
   userId: string,
-  grantKey: string,
+  accessTokenId: string,
+  familyId: string | null,
   scope: string,
   expiresAtIso: string,
   options: { nowMs?: number; strict?: boolean } = {},
 ): Promise<void> {
-  const transport = getCloudAuthStateTransport();
-  if (!transport) return;
   const parsed = parseMcpOAuthScopeSet(scope);
   if (!parsed || !OWNER_LEARNING_MCP_READ_SCOPES.every((required) => parsed.has(required))) {
     return;
@@ -408,68 +472,58 @@ export async function recordOwnerLearningActiveMcpGrantInCloud(
   const nowMs = options.nowMs ?? Date.now();
   const expiresAtMs = Date.parse(expiresAtIso);
   if (!Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs) return;
-  try {
-    const existing = await transport.getOwnerLearningActiveMcp(userId);
-    const grants: Record<string, number> = {};
-    for (const [key, exp] of Object.entries(existing?.grants ?? {})) {
-      if (typeof exp === "number" && exp > nowMs) {
-        grants[key] = exp;
-      }
-    }
-    grants[grantKey] = Math.max(grants[grantKey] ?? 0, expiresAtMs);
-    const maxExpMs = Math.max(...Object.values(grants));
-    await transport.setOwnerLearningActiveMcp(
-      { userId, grants },
-      Math.ceil(maxExpMs / 1000) + ACCESS_TOKEN_TTL_GRACE_SECONDS,
-    );
-  } catch (error) {
-    console.warn(
-      "[auth-state-sync] Failed to record active owner-learning MCP grant:",
-      userId,
-      error instanceof Error ? error.message : error,
-    );
-    if (options.strict) {
-      throw new DynamoAuthUnavailableError(
-        `Failed to record active owner-learning MCP grant for user ${userId}`,
-        error,
-      );
-    }
-  }
+
+  const key = ownerLearningMcpAccessGrantKey(accessTokenId);
+  await mutateOwnerLearningActiveMcpGrants(
+    userId,
+    nowMs,
+    (liveGrants) => {
+      const existingExp = liveGrants[key]?.expiresAtMs ?? 0;
+      liveGrants[key] = {
+        expiresAtMs: Math.max(existingExp, expiresAtMs),
+        familyId,
+      };
+      return liveGrants;
+    },
+    { strict: options.strict, actionLabel: "record" },
+  );
 }
 
-export async function removeOwnerLearningActiveMcpGrantInCloud(
+export async function removeOwnerLearningActiveMcpAccessGrantInCloud(
   userId: string,
-  grantKey: string,
+  accessTokenId: string,
   nowMs = Date.now(),
 ): Promise<void> {
-  const transport = getCloudAuthStateTransport();
-  if (!transport) return;
-  try {
-    const existing = await transport.getOwnerLearningActiveMcp(userId);
-    if (!existing) return;
-    const grants: Record<string, number> = {};
-    for (const [key, exp] of Object.entries(existing.grants ?? {})) {
-      if (key !== grantKey && typeof exp === "number" && exp > nowMs) {
-        grants[key] = exp;
+  const key = ownerLearningMcpAccessGrantKey(accessTokenId);
+  await mutateOwnerLearningActiveMcpGrants(
+    userId,
+    nowMs,
+    (liveGrants) => {
+      delete liveGrants[key];
+      return liveGrants;
+    },
+    { actionLabel: "remove" },
+  );
+}
+
+export async function removeOwnerLearningActiveMcpFamilyGrantsInCloud(
+  userId: string,
+  familyId: string,
+  nowMs = Date.now(),
+): Promise<void> {
+  await mutateOwnerLearningActiveMcpGrants(
+    userId,
+    nowMs,
+    (liveGrants) => {
+      for (const [key, entry] of Object.entries(liveGrants)) {
+        if (entry.familyId === familyId) {
+          delete liveGrants[key];
+        }
       }
-    }
-    const remainingExps = Object.values(grants);
-    if (remainingExps.length === 0) {
-      await transport.clearOwnerLearningActiveMcp(userId);
-      return;
-    }
-    const maxExpMs = Math.max(...remainingExps);
-    await transport.setOwnerLearningActiveMcp(
-      { userId, grants },
-      Math.ceil(maxExpMs / 1000) + ACCESS_TOKEN_TTL_GRACE_SECONDS,
-    );
-  } catch (error) {
-    console.warn(
-      "[auth-state-sync] Failed to remove active owner-learning MCP grant:",
-      userId,
-      error instanceof Error ? error.message : error,
-    );
-  }
+      return liveGrants;
+    },
+    { actionLabel: "remove family" },
+  );
 }
 
 export interface AuthStateBackfillSummary {
@@ -611,9 +665,13 @@ export async function backfillCloudAuthStateFromDb(
     });
   }
 
+  const revokedMcpFamilies = new Set<string>();
   await runWithConcurrency([...mcpFamilies.values()], 10, async (entry) => {
     const ttl = Math.ceil(entry.maxExpMs / 1000) + TOKEN_TTL_GRACE_SECONDS;
-    await transport.putFamilyMonotonic("mcp", entry.state, ttl);
+    const effective = await transport.putFamilyMonotonic("mcp", entry.state, ttl);
+    if (effective.revokedAt) {
+      revokedMcpFamilies.add(entry.state.familyId);
+    }
   });
 
   let importedMcpRefresh = 0;
@@ -662,7 +720,6 @@ export async function backfillCloudAuthStateFromDb(
       createdAtMs: Math.min(prev?.createdAtMs ?? createdAtMs, createdAtMs),
     });
   }
-  const revokedOrphanFamilies = new Set<string>();
   await runWithConcurrency([...orphanAccessFamilies.entries()], 10, async ([familyId, info]) => {
     const [revokedSibling] = await db
       .select({ revokedAt: schema.mcpOauthRefreshTokens.revokedAt })
@@ -672,11 +729,8 @@ export async function backfillCloudAuthStateFromDb(
         sql`${schema.mcpOauthRefreshTokens.revokedAt} IS NOT NULL`,
       ))
       .limit(1);
-    if (revokedSibling?.revokedAt) {
-      revokedOrphanFamilies.add(familyId);
-    }
     const ttl = Math.ceil(info.maxExpMs / 1000) + ACCESS_TOKEN_TTL_GRACE_SECONDS;
-    await transport.putFamilyMonotonic(
+    const effective = await transport.putFamilyMonotonic(
       "mcp",
       {
         familyId,
@@ -686,9 +740,15 @@ export async function backfillCloudAuthStateFromDb(
       },
       ttl,
     );
+    if (effective.revokedAt) {
+      revokedMcpFamilies.add(familyId);
+    }
   });
 
-  const ownerLearningGrantsByUser = new Map<string, Record<string, number>>();
+  const ownerLearningGrantsByUser = new Map<
+    string,
+    Record<string, CloudOwnerLearningActiveMcpGrant & { tokenHash: string }>
+  >();
   let importedMcpAccess = 0;
   await runWithConcurrency(mcpAccessRows, 10, async (row) => {
     const expMs = Date.parse(row.expiresAt) || nowMs;
@@ -709,7 +769,8 @@ export async function backfillCloudAuthStateFromDb(
       revokedAt: row.revokedAt,
       createdAtMs: Date.parse(row.createdAt) || nowMs,
     };
-    if (await transport.putMcpAccessTokenIfAbsent(doc, ttl)) importedMcpAccess += 1;
+    const inserted = await transport.putMcpAccessTokenIfAbsent(doc, ttl);
+    if (inserted) importedMcpAccess += 1;
 
     const parsedScopes = parseMcpOAuthScopeSet(row.scope);
     if (
@@ -717,36 +778,82 @@ export async function backfillCloudAuthStateFromDb(
       && parsedScopes
       && OWNER_LEARNING_MCP_READ_SCOPES.every((required) => parsedScopes.has(required))
     ) {
-      const famRevoked = row.refreshTokenFamilyId
-        ? Boolean(mcpFamilies.get(row.refreshTokenFamilyId)?.state.revokedAt)
-          || revokedOrphanFamilies.has(row.refreshTokenFamilyId)
-        : false;
-      if (!famRevoked) {
+      let effectivelyActive = false;
+      if (inserted) {
+        const famRevoked = row.refreshTokenFamilyId
+          ? revokedMcpFamilies.has(row.refreshTokenFamilyId)
+          : false;
+        effectivelyActive = !famRevoked;
+      } else {
+        // Token already exists in DynamoDB: inspect effective live DynamoDB token + family state
+        // so reconciliation never resurrects a grant that was already revoked live in DynamoDB.
+        const live = await transport.getMcpAccessTokenBundle({ tokenHash: row.tokenHash });
+        const liveToken = live.token;
+        const liveExpMs = liveToken ? Date.parse(liveToken.expiresAt) : NaN;
+        const liveFamActive = !liveToken?.refreshTokenFamilyId
+          || Boolean(live.family && !live.family.revokedAt);
+        effectivelyActive = Boolean(
+          liveToken
+          && !liveToken.revokedAt
+          && Number.isFinite(liveExpMs)
+          && liveExpMs > nowMs
+          && liveFamActive,
+        );
+      }
+      if (effectivelyActive) {
         const grants = ownerLearningGrantsByUser.get(row.userId) ?? {};
-        const key = ownerLearningMcpGrantKey({
-          refreshTokenFamilyId: row.refreshTokenFamilyId,
-          accessTokenId: row.id,
-        });
-        grants[key] = Math.max(grants[key] ?? 0, expMs);
+        const key = ownerLearningMcpAccessGrantKey(row.id);
+        const prev = grants[key];
+        grants[key] = {
+          tokenHash: row.tokenHash,
+          expiresAtMs: Math.max(prev?.expiresAtMs ?? 0, expMs),
+          familyId: row.refreshTokenFamilyId,
+        };
         ownerLearningGrantsByUser.set(row.userId, grants);
       }
     }
   });
 
-  // Deterministically merge and write aggregated owner-learning active MCP grants strictly.
+  // Merge aggregated owner-learning active MCP grants strictly under revision CAS,
+  // re-verifying live token/family state right before merge so a concurrent live
+  // revocation during the scan cannot be resurrected.
   await runWithConcurrency([...ownerLearningGrantsByUser.entries()], 10, async ([userId, grants]) => {
-    const existing = await transport.getOwnerLearningActiveMcp(userId);
-    const merged: Record<string, number> = {};
-    for (const [k, exp] of Object.entries(existing?.grants ?? {})) {
-      if (typeof exp === "number" && exp > nowMs) merged[k] = exp;
+    const verifiedGrants: Record<string, CloudOwnerLearningActiveMcpGrant> = {};
+    const checkNowMs = Math.max(nowMs, Date.now());
+    for (const [k, entry] of Object.entries(grants)) {
+      const live = await transport.getMcpAccessTokenBundle({ tokenHash: entry.tokenHash });
+      const liveToken = live.token;
+      const liveExpMs = liveToken ? Date.parse(liveToken.expiresAt) : NaN;
+      const liveFamActive = !liveToken?.refreshTokenFamilyId
+        || Boolean(live.family && !live.family.revokedAt);
+      if (
+        liveToken
+        && !liveToken.revokedAt
+        && Number.isFinite(liveExpMs)
+        && liveExpMs > checkNowMs
+        && liveFamActive
+      ) {
+        verifiedGrants[k] = {
+          expiresAtMs: Math.max(entry.expiresAtMs, liveExpMs),
+          familyId: liveToken.refreshTokenFamilyId,
+        };
+      }
     }
-    for (const [k, exp] of Object.entries(grants)) {
-      if (exp > nowMs) merged[k] = Math.max(merged[k] ?? 0, exp);
-    }
-    const maxExpMs = Math.max(...Object.values(merged));
-    await transport.setOwnerLearningActiveMcp(
-      { userId, grants: merged },
-      Math.ceil(maxExpMs / 1000) + ACCESS_TOKEN_TTL_GRACE_SECONDS,
+    if (Object.keys(verifiedGrants).length === 0) return;
+    await mutateOwnerLearningActiveMcpGrants(
+      userId,
+      checkNowMs,
+      (liveGrants) => {
+        for (const [k, entry] of Object.entries(verifiedGrants)) {
+          const prev = liveGrants[k];
+          liveGrants[k] = {
+            expiresAtMs: Math.max(prev?.expiresAtMs ?? 0, entry.expiresAtMs),
+            familyId: entry.familyId,
+          };
+        }
+        return liveGrants;
+      },
+      { strict: true, actionLabel: "backfill" },
     );
   });
 
@@ -804,7 +911,7 @@ export async function backfillCloudAuthStateFromDb(
     const result = await upsertUserSnapshotWithMonotonicWatermark(
       async (existing) => loadUserAuthSnapshotFromDb(db, id, {
         existingRevokedBeforeMs: existing?.revokedBeforeMs ?? 0,
-        nowMs,
+        nowMs: Math.max(nowMs, Date.now()),
       }),
       id,
       {

@@ -67,7 +67,7 @@ function reconcileSelectedScopes(
   const ordered = preview.grantableScopes
     .map((entry) => entry.scope)
     .filter((scope) => kept.has(scope));
-  return ordered.length > 0 ? ordered : fallback;
+  return ordered;
 }
 
 export function McpOAuthAuthorizeClient() {
@@ -130,8 +130,8 @@ export function McpOAuthAuthorizeClient() {
       setSignOutTransition(null);
       if (!authenticated) {
         setFlow({ kind: "signin" });
-        return;
       }
+      return;
     }
 
     if (signOutTransition?.status === "failed") {

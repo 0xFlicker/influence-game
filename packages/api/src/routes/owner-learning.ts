@@ -335,7 +335,9 @@ async function ownerMcpConnectionState(
     const nowMs = now.getTime();
     if (
       marker
-      && Object.values(marker.grants ?? {}).some((exp) => typeof exp === "number" && exp > nowMs)
+      && Object.values(marker.grants ?? {}).some(
+        (grant) => grant && typeof grant.expiresAtMs === "number" && grant.expiresAtMs > nowMs,
+      )
     ) {
       return "connected";
     }

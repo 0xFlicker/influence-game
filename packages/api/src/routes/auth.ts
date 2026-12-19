@@ -94,7 +94,6 @@ import {
 import {
   isSnapshotActiveHuman,
   projectSnapshotLegalAcceptance,
-  putDirectUserAuthSnapshotToCloud,
   resolveUserAuthSnapshot,
   syncUserAuthSnapshotToCloud,
 } from "../services/auth-state-sync.js";
@@ -254,30 +253,7 @@ export function createAuthRoutes(
           authenticatedAt: new Date(authenticatedAtSeconds * 1000),
           now,
         });
-        await putDirectUserAuthSnapshotToCloud({
-          userId: user.id,
-          publicId: user.publicId,
-          handle: user.handle,
-          walletAddress: user.walletAddress,
-          displayName: user.displayName,
-          createdAt: user.createdAt,
-          deletedAt: null,
-          bannedAt: null,
-          isServicePrincipal: false,
-          servicePrincipalEnabled: false,
-          roles: session.user.roles,
-          permissions: session.user.permissions,
-          legalAcceptance: session.user.legal.accepted && session.user.legal.acceptedAt
-            ? {
-              termsVersion: session.user.legal.termsVersion,
-              privacyVersion: session.user.legal.privacyVersion,
-              acceptedAt: session.user.legal.acceptedAt,
-            }
-            : null,
-          loginMethods: session.user.loginMethods,
-          revokedBeforeMs: 0,
-          updatedAtMs: now.getTime(),
-        }, { nowMs: now.getTime() });
+        await syncUserAuthSnapshotToCloud(db, user.id, { nowMs: now.getTime() });
       } catch (err) {
         console.error("[auth] Failed to persist session to DynamoDB auth state:", err instanceof Error ? err.message : err);
         return authStateUnavailableResponse(c, err);

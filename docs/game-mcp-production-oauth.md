@@ -552,29 +552,40 @@ zero Aurora Serverless v2 wakes (`X-House-Db-State: bypassed`).
      (`mcp:ol-pending:<userId>`), the next qualifying successful `/mcp` call
      wakes PostgreSQL to record `mcp_connected` and conditionally clears the
      versioned pending marker once no unmatched reviews remain.
-- **Authority, write-through failures & durable reconciliation:** PostgreSQL
-  remains the source of truth for users, roles, permissions, bans, deletions,
-  and legal acceptance. User auth snapshots (`user:<userId>`) are non-expiring
-  so active 90-day sliding browser sessions and monotonic `revokedBeforeMs`
-  watermarks never expire in DynamoDB. Mutations synchronously refresh
-  `user:<userId>` with optimistic-concurrency watermark preservation; if
+- **Authority, write-through failures & reconciliation:** PostgreSQL remains
+  the source of truth for users, roles, permissions, bans, deletions, and legal
+  acceptance. User auth snapshots (`user:<userId>`) are non-expiring and carry
+  a monotonic `snapshotVersion` revision so active 90-day sliding browser
+  sessions, profile/legal updates, and monotonic `revokedBeforeMs` watermarks
+  never expire or regress under concurrent writes. Mutations synchronously
+  refresh `user:<userId>` with revision + watermark optimistic concurrency; if
   DynamoDB write-through fails after retries, the API returns retryable HTTP
   `503 AUTH_STATE_UNAVAILABLE` (never silently acknowledging `200 OK` or
-  setting unpersisted refresh cookies) and enqueues a durable
-  `auth_state_snapshot_sync` async job so committed PostgreSQL changes converge
-  automatically. Exhausted `BatchGetItem` `UnprocessedKeys` and unresolved
-  `TransactionConflict` contention also return retryable `503` without clearing
-  browser cookies or waking Aurora. Token refresh rotation uses DynamoDB
-  `TransactWriteItems` with conditional checks for single-use enforcement and
-  O(1) family-wide reuse revocation.
+  setting unpersisted refresh cookies). When `HOUSE_ASYNC_JOBS_QUEUE_URL` is
+  configured (as in staging and production AWS deployments), the failure path
+  awaits durable `auth_state_snapshot_sync` dispatch to SQS (with S3
+  `wakeup-outbox/v1/` fallback if SQS is unavailable) before returning `503` so
+  committed PostgreSQL changes converge automatically once DynamoDB recovers.
+  When `HOUSE_ASYNC_JOBS_QUEUE_URL` is unset or both SQS and the S3 outbox are
+  unavailable, callers recover by retrying the mutation or running
+  `bun run --cwd packages/api auth:backfill-state --reconcile`. Exhausted
+  `BatchGetItem` `UnprocessedKeys` and unresolved `TransactionConflict`
+  contention also return retryable `503` without clearing browser cookies or
+  waking Aurora. Token refresh rotation uses DynamoDB `TransactWriteItems` with
+  conditional checks for single-use enforcement and O(1) family-wide reuse
+  revocation.
 - **Cutover & non-destructive backfill:** `deploy-migrate` runs
   `ensureCloudAuthStateSeeded` idempotently once `HOUSE_AUTH_STATE_TABLE` is
   present (and `bun run --cwd packages/api auth:backfill-state` runs the same
-  backfill on demand, skipping once `meta:seeded:v1` is set). Passing
-  `--reconcile` re-runs a conditional, monotonic import (clients, unexpired
-  authorization codes, aggregated families, tokens, user snapshots, and
-  owner-learning markers) that never overwrites newer live DynamoDB rotations,
-  revocations, or revocation watermarks.
+  backfill on demand, skipping once `meta:seeded:v1` is set). During the
+  pre-seed cutover window before `meta:seeded:v1` is published, PostgreSQL
+  fallback exchanges, rotations, and revocations claim/mirror items
+  monotonically in DynamoDB before returning so concurrent traffic and backfill
+  cannot double-consume authorization codes or drop freshly issued credentials.
+  Passing `--reconcile` re-runs a conditional, monotonic import (clients,
+  unexpired authorization codes, aggregated families, tokens, user snapshots,
+  and live-state-verified owner-learning markers) that never overwrites newer
+  live DynamoDB rotations, revocations, or revocation watermarks.
 - **OAuth consent UX:** `/oauth/mcp/authorize` uses `HouseActionWakeStatus`
   during session/scope checks, sign-out, and redirect handoffs, automatically
   retries only `decision: "inspect"` on transient retryable `503

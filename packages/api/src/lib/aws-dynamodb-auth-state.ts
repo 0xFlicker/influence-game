@@ -39,6 +39,8 @@ export interface CloudUserAuthSnapshot {
   /** Tokens issued before this timestamp (ms) are rejected even after an unban. */
   revokedBeforeMs: number;
   updatedAtMs: number;
+  /** Strictly monotonic per-user snapshot revision for optimistic concurrency. */
+  revision?: number;
 }
 
 export interface CloudMcpOAuthClient {
@@ -132,9 +134,15 @@ export interface CloudWebRefreshToken {
  * `fam:<familyId>` or `at:<tokenId>` -> `expiresAtMs`. Revoking one client
  * removes only its grant key while preserving other active clients.
  */
+export interface CloudOwnerLearningActiveMcpGrant {
+  expiresAtMs: number;
+  familyId: string | null;
+}
+
 export interface CloudOwnerLearningActiveMcpMarker {
   userId: string;
-  grants: Record<string, number>;
+  revision: number;
+  grants: Record<string, CloudOwnerLearningActiveMcpGrant>;
 }
 
 export interface CloudAuthSeedMarker {
@@ -172,14 +180,18 @@ export interface CloudAuthStateTransport {
 
   getUserSnapshot(userId: string): Promise<CloudUserAuthSnapshot | null>;
   /**
-   * Persist a non-expiring user auth snapshot. When `expectedRevokedBeforeMs`
-   * is supplied (`null` = expect absent item, number = expect exact previous
-   * watermark), returns `false` on optimistic-concurrency conflict so callers
-   * can re-read and preserve monotonic revocation watermarks.
+   * Persist a non-expiring user auth snapshot. When `expectedRevision` or
+   * `expectedRevokedBeforeMs` is supplied (`null` = expect absent item, number
+   * = expect exact previous value), returns `false` on optimistic-concurrency
+   * conflict so callers reload authoritative state and retry without
+   * overwriting newer profile, legal, role, or revocation state.
    */
   putUserSnapshot(
     snapshot: CloudUserAuthSnapshot,
-    options?: { expectedRevokedBeforeMs?: number | null },
+    options?: {
+      expectedRevision?: number | null;
+      expectedRevokedBeforeMs?: number | null;
+    },
   ): Promise<boolean>;
 
   getMcpClient(clientId: string): Promise<CloudMcpOAuthClient | null>;
@@ -222,8 +234,12 @@ export interface CloudAuthStateTransport {
     kind: "mcp" | "web",
     family: CloudTokenFamilyState,
     ttlEpochSeconds: number,
-  ): Promise<void>;
+  ): Promise<{ revokedAt: string | null }>;
   revokeMcpAccessToken(tokenHash: string, revokedAtIso: string): Promise<void>;
+  revokeMcpAccessTokenOrInsert(
+    token: CloudMcpOAuthAccessToken,
+    ttlEpochSeconds: number,
+  ): Promise<void>;
 
   getMcpRefreshTokenBundle(tokenHash: string): Promise<{
     token: CloudMcpOAuthRefreshToken | null;
@@ -269,7 +285,12 @@ export interface CloudAuthStateTransport {
   setOwnerLearningActiveMcp(
     marker: CloudOwnerLearningActiveMcpMarker,
     ttlEpochSeconds: number,
-  ): Promise<void>;
+    options?: { expectedRevision?: number | null },
+  ): Promise<boolean>;
+  clearOwnerLearningActiveMcpIfRevision(
+    userId: string,
+    expectedRevision: number,
+  ): Promise<boolean>;
   clearOwnerLearningActiveMcp(userId: string): Promise<void>;
 
   putWebRefreshToken(
@@ -420,6 +441,58 @@ function isItemExpired(item: DynamoItem | undefined, nowSeconds: number): boolea
   if (!ttlRaw) return false;
   const ttl = Number(ttlRaw);
   return Number.isFinite(ttl) && ttl <= nowSeconds;
+}
+
+function normalizeOwnerLearningActiveMcpMarker(
+  raw: unknown,
+  itemRevision?: number,
+): CloudOwnerLearningActiveMcpMarker | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as {
+    userId?: unknown;
+    revision?: unknown;
+    grants?: Record<string, unknown>;
+  };
+  if (typeof obj.userId !== "string") return null;
+  const grants: Record<string, CloudOwnerLearningActiveMcpGrant> = {};
+  for (const [key, value] of Object.entries(obj.grants ?? {})) {
+    if (typeof value === "number" && Number.isFinite(value)) {
+      grants[key] = { expiresAtMs: value, familyId: null };
+    } else if (
+      value
+      && typeof value === "object"
+      && typeof (value as { expiresAtMs?: unknown }).expiresAtMs === "number"
+      && Number.isFinite((value as { expiresAtMs: number }).expiresAtMs)
+    ) {
+      const fam = (value as { familyId?: unknown }).familyId;
+      grants[key] = {
+        expiresAtMs: (value as { expiresAtMs: number }).expiresAtMs,
+        familyId: typeof fam === "string" ? fam : null,
+      };
+    }
+  }
+  const revision = typeof itemRevision === "number" && Number.isFinite(itemRevision)
+    ? itemRevision
+    : typeof obj.revision === "number" && Number.isFinite(obj.revision)
+      ? obj.revision
+      : 0;
+  return { userId: obj.userId, revision, grants };
+}
+
+function overlayUserSnapshot(item: DynamoItem | undefined): CloudUserAuthSnapshot | null {
+  const parsed = parseJsonPayload<CloudUserAuthSnapshot>(item);
+  if (!parsed) return null;
+  const snapshotVersion = item?.snapshotVersion?.N !== undefined
+    ? Number(item.snapshotVersion.N)
+    : parsed.revision ?? 0;
+  const revokedBeforeMs = item?.revokedBeforeMs?.N !== undefined
+    ? Number(item.revokedBeforeMs.N)
+    : parsed.revokedBeforeMs;
+  return {
+    ...parsed,
+    revokedBeforeMs: Number.isFinite(revokedBeforeMs) ? revokedBeforeMs : parsed.revokedBeforeMs,
+    revision: Number.isFinite(snapshotVersion) ? snapshotVersion : 0,
+  };
 }
 
 function overlayMcpCode(item: DynamoItem | undefined): CloudMcpOAuthAuthorizationCode | null {
@@ -731,41 +804,59 @@ export function createAwsSigV4AuthStateTransport(
 
     async getUserSnapshot(userId: string): Promise<CloudUserAuthSnapshot | null> {
       const item = await getItem(userPk(userId));
-      return parseJsonPayload<CloudUserAuthSnapshot>(item);
+      return overlayUserSnapshot(item);
     },
 
     async putUserSnapshot(
       snapshot: CloudUserAuthSnapshot,
-      putOptions?: { expectedRevokedBeforeMs?: number | null },
+      putOptions?: {
+        expectedRevision?: number | null;
+        expectedRevokedBeforeMs?: number | null;
+      },
     ): Promise<boolean> {
+      const nextRevision = Math.max(0, Math.floor(snapshot.revision ?? 0));
+      const stored: CloudUserAuthSnapshot = { ...snapshot, revision: nextRevision };
       const item: DynamoItem = {
-        pk: { S: userPk(snapshot.userId) },
-        payload: { S: JSON.stringify(snapshot) },
-        revokedBeforeMs: { N: String(Math.floor(snapshot.revokedBeforeMs)) },
+        pk: { S: userPk(stored.userId) },
+        payload: { S: JSON.stringify(stored) },
+        revokedBeforeMs: { N: String(Math.floor(stored.revokedBeforeMs)) },
+        snapshotVersion: { N: String(nextRevision) },
       };
-      const expected = putOptions?.expectedRevokedBeforeMs;
-      if (expected === undefined) {
+      const expectedRev = putOptions?.expectedRevision;
+      const expectedRevoked = putOptions?.expectedRevokedBeforeMs;
+      if (expectedRev === undefined && expectedRevoked === undefined) {
         await putItem(item);
         return true;
       }
       try {
-        if (expected === null) {
+        if (expectedRev === null || (expectedRev === undefined && expectedRevoked === null)) {
           await ddbRequest("PutItem", {
             TableName: config.tableName,
             Item: item,
             ConditionExpression: "attribute_not_exists(pk)",
           });
-        } else {
-          await ddbRequest("PutItem", {
-            TableName: config.tableName,
-            Item: item,
-            ConditionExpression:
-              "attribute_not_exists(pk) OR attribute_not_exists(revokedBeforeMs) OR revokedBeforeMs = :expected",
-            ExpressionAttributeValues: {
-              ":expected": { N: String(Math.floor(expected)) },
-            },
-          });
+          return true;
         }
+        const clauses: string[] = ["attribute_exists(pk)"];
+        const values: Record<string, DynamoAttributeValue> = {};
+        if (expectedRev !== undefined && expectedRev !== null) {
+          if (expectedRev === 0) {
+            clauses.push("(attribute_not_exists(snapshotVersion) OR snapshotVersion = :expectedRev)");
+          } else {
+            clauses.push("snapshotVersion = :expectedRev");
+          }
+          values[":expectedRev"] = { N: String(Math.floor(expectedRev)) };
+        }
+        if (expectedRevoked !== undefined && expectedRevoked !== null) {
+          clauses.push("(attribute_not_exists(revokedBeforeMs) OR revokedBeforeMs = :expectedRevoked)");
+          values[":expectedRevoked"] = { N: String(Math.floor(expectedRevoked)) };
+        }
+        await ddbRequest("PutItem", {
+          TableName: config.tableName,
+          Item: item,
+          ConditionExpression: clauses.join(" AND "),
+          ExpressionAttributeValues: values,
+        });
         return true;
       } catch (error) {
         if (error instanceof DynamoAuthRequestError && error.isConditionalCheckFailed) {
@@ -899,7 +990,7 @@ export function createAwsSigV4AuthStateTransport(
         family: token.refreshTokenFamilyId
           ? overlayFamily(related.get(mcpFamPk(token.refreshTokenFamilyId)))
           : null,
-        user: parseJsonPayload<CloudUserAuthSnapshot>(related.get(userPk(token.userId))),
+        user: overlayUserSnapshot(related.get(userPk(token.userId))),
         client: params.includeClient
           ? parseJsonPayload<CloudMcpOAuthClient>(related.get(mcpClientPk(token.clientId)))
           : null,
@@ -918,20 +1009,26 @@ export function createAwsSigV4AuthStateTransport(
       await putItem(buildFamilyItem(mcpFamPk(family.familyId), family, ttlEpochSeconds));
     },
 
-    async putFamilyMonotonic(kind, family, ttlEpochSeconds): Promise<void> {
+    async putFamilyMonotonic(kind, family, ttlEpochSeconds): Promise<{ revokedAt: string | null }> {
       const pk = kind === "mcp" ? mcpFamPk(family.familyId) : webFamPk(family.familyId);
       const inserted = await putItemIfAbsent(buildFamilyItem(pk, family, ttlEpochSeconds));
-      if (inserted) return;
+      if (inserted) return { revokedAt: family.revokedAt ?? null };
       // Family already exists in DynamoDB: never clear an existing revokedAt or shrink TTL.
-      // Only propagate a PostgreSQL revocation forward monotonically if DynamoDB wasn't revoked yet.
+      // Propagate PostgreSQL revocation forward monotonically if DynamoDB wasn't revoked yet,
+      // and return the effective DynamoDB revokedAt state so callers honor live revocations.
       if (family.revokedAt) {
-        await ddbRequest("UpdateItem", {
+        const res = await ddbRequest<{ Attributes?: DynamoItem }>("UpdateItem", {
           TableName: config.tableName,
           Key: { pk: { S: pk } },
           UpdateExpression: "SET revokedAt = if_not_exists(revokedAt, :revokedAt)",
           ExpressionAttributeValues: { ":revokedAt": { S: family.revokedAt } },
+          ReturnValues: "ALL_NEW",
         });
+        const effective = overlayFamily(res.Attributes);
+        return { revokedAt: effective?.revokedAt ?? family.revokedAt };
       }
+      const existing = overlayFamily(await getItem(pk));
+      return { revokedAt: existing?.revokedAt ?? null };
     },
 
     async revokeMcpAccessToken(tokenHash, revokedAtIso): Promise<void> {
@@ -951,6 +1048,16 @@ export function createAwsSigV4AuthStateTransport(
       }
     },
 
+    async revokeMcpAccessTokenOrInsert(token, ttlEpochSeconds): Promise<void> {
+      const revokedIso = token.revokedAt ?? new Date().toISOString();
+      const inserted = await putItemIfAbsent(
+        buildMcpAccessTokenItem({ ...token, revokedAt: revokedIso }, ttlEpochSeconds),
+      );
+      if (!inserted) {
+        await this.revokeMcpAccessToken(token.tokenHash, revokedIso);
+      }
+    },
+
     async getMcpRefreshTokenBundle(tokenHash) {
       const tokenItem = await getItem(mcpRtPk(tokenHash));
       const token = overlayMcpRefreshToken(tokenItem);
@@ -964,7 +1071,7 @@ export function createAwsSigV4AuthStateTransport(
       return {
         token,
         family: overlayFamily(related.get(mcpFamPk(token.tokenFamilyId))),
-        user: parseJsonPayload<CloudUserAuthSnapshot>(related.get(userPk(token.userId))),
+        user: overlayUserSnapshot(related.get(userPk(token.userId))),
       };
     },
 
@@ -1146,15 +1253,78 @@ export function createAwsSigV4AuthStateTransport(
       userId: string,
     ): Promise<CloudOwnerLearningActiveMcpMarker | null> {
       const item = await getItem(mcpOlActivePk(userId));
-      return parseJsonPayload<CloudOwnerLearningActiveMcpMarker>(item);
+      const rev = item?.markerRevision?.N !== undefined ? Number(item.markerRevision.N) : undefined;
+      return normalizeOwnerLearningActiveMcpMarker(parseJsonPayload<unknown>(item), rev);
     },
 
-    async setOwnerLearningActiveMcp(marker, ttlEpochSeconds): Promise<void> {
-      await putItem({
-        pk: { S: mcpOlActivePk(marker.userId) },
-        payload: { S: JSON.stringify(marker) },
+    async setOwnerLearningActiveMcp(marker, ttlEpochSeconds, putOptions): Promise<boolean> {
+      const nextRev = Math.max(0, Math.floor(marker.revision));
+      const stored: CloudOwnerLearningActiveMcpMarker = { ...marker, revision: nextRev };
+      const item: DynamoItem = {
+        pk: { S: mcpOlActivePk(stored.userId) },
+        payload: { S: JSON.stringify(stored) },
+        markerRevision: { N: String(nextRev) },
         ttl: { N: String(Math.floor(ttlEpochSeconds)) },
-      });
+      };
+      const expected = putOptions?.expectedRevision;
+      if (expected === undefined) {
+        await putItem(item);
+        return true;
+      }
+      try {
+        if (expected === null) {
+          await ddbRequest("PutItem", {
+            TableName: config.tableName,
+            Item: item,
+            ConditionExpression: "attribute_not_exists(pk) OR #ttl <= :nowSeconds",
+            ExpressionAttributeNames: { "#ttl": "ttl" },
+            ExpressionAttributeValues: {
+              ":nowSeconds": { N: String(Math.floor(Date.now() / 1000)) },
+            },
+          });
+        } else {
+          await ddbRequest("PutItem", {
+            TableName: config.tableName,
+            Item: item,
+            ConditionExpression: expected === 0
+              ? "attribute_exists(pk) AND (attribute_not_exists(markerRevision) OR markerRevision = :expectedRev)"
+              : "attribute_exists(pk) AND markerRevision = :expectedRev",
+            ExpressionAttributeValues: {
+              ":expectedRev": { N: String(Math.floor(expected)) },
+            },
+          });
+        }
+        return true;
+      } catch (error) {
+        if (error instanceof DynamoAuthRequestError && error.isConditionalCheckFailed) {
+          return false;
+        }
+        throw error;
+      }
+    },
+
+    async clearOwnerLearningActiveMcpIfRevision(
+      userId: string,
+      expectedRevision: number,
+    ): Promise<boolean> {
+      try {
+        await ddbRequest("DeleteItem", {
+          TableName: config.tableName,
+          Key: { pk: { S: mcpOlActivePk(userId) } },
+          ConditionExpression: expectedRevision === 0
+            ? "attribute_not_exists(markerRevision) OR markerRevision = :expectedRev"
+            : "markerRevision = :expectedRev",
+          ExpressionAttributeValues: {
+            ":expectedRev": { N: String(Math.floor(expectedRevision)) },
+          },
+        });
+        return true;
+      } catch (error) {
+        if (error instanceof DynamoAuthRequestError && error.isConditionalCheckFailed) {
+          return false;
+        }
+        throw error;
+      }
     },
 
     async clearOwnerLearningActiveMcp(userId: string): Promise<void> {
@@ -1202,7 +1372,7 @@ export function createAwsSigV4AuthStateTransport(
       return {
         token,
         family: overlayFamily(related.get(webFamPk(token.tokenFamilyId))),
-        user: parseJsonPayload<CloudUserAuthSnapshot>(related.get(userPk(token.userId))),
+        user: overlayUserSnapshot(related.get(userPk(token.userId))),
       };
     },
 
@@ -1354,14 +1524,25 @@ export function createInMemoryCloudAuthStateTransport(
 
     async putUserSnapshot(snapshot, putOptions) {
       const existing = getLive<CloudUserAuthSnapshot>(userPk(snapshot.userId));
-      const expected = putOptions?.expectedRevokedBeforeMs;
-      if (expected !== undefined) {
-        if (expected === null && existing !== null) return false;
-        if (expected !== null && existing !== null && existing.revokedBeforeMs !== expected) {
-          return false;
+      const expectedRev = putOptions?.expectedRevision;
+      const expectedRevoked = putOptions?.expectedRevokedBeforeMs;
+      if (expectedRev !== undefined || expectedRevoked !== undefined) {
+        if (expectedRev === null || (expectedRev === undefined && expectedRevoked === null)) {
+          if (existing !== null) return false;
+        } else {
+          if (existing === null) return false;
+          if (expectedRev !== undefined && (existing.revision ?? 0) !== expectedRev) {
+            return false;
+          }
+          if (expectedRevoked !== undefined && existing.revokedBeforeMs !== expectedRevoked) {
+            return false;
+          }
         }
       }
-      setLive(userPk(snapshot.userId), snapshot);
+      setLive(userPk(snapshot.userId), {
+        ...snapshot,
+        revision: Math.max(0, Math.floor(snapshot.revision ?? 0)),
+      });
       return true;
     },
 
@@ -1452,7 +1633,7 @@ export function createInMemoryCloudAuthStateTransport(
       const existing = getLive<CloudTokenFamilyState>(pk);
       if (!existing) {
         setLive(pk, family, ttlEpochSeconds);
-        return;
+        return { revokedAt: family.revokedAt ?? null };
       }
       if (family.revokedAt && !existing.revokedAt) {
         const entry = items.get(pk);
@@ -1461,7 +1642,9 @@ export function createInMemoryCloudAuthStateTransport(
           { ...existing, revokedAt: family.revokedAt },
           Math.max(entry?.ttlEpochSeconds ?? 0, ttlEpochSeconds),
         );
+        return { revokedAt: family.revokedAt };
       }
+      return { revokedAt: existing.revokedAt ?? null };
     },
 
     async revokeMcpAccessToken(tokenHash, revokedAtIso) {
@@ -1473,6 +1656,18 @@ export function createInMemoryCloudAuthStateTransport(
         { ...token, revokedAt: revokedAtIso },
         entry?.ttlEpochSeconds,
       );
+    },
+
+    async revokeMcpAccessTokenOrInsert(token, ttlEpochSeconds) {
+      const revokedIso = token.revokedAt ?? new Date().toISOString();
+      const inserted = setLiveIfAbsent(
+        mcpAtPk(token.tokenHash),
+        { ...token, revokedAt: revokedIso },
+        ttlEpochSeconds,
+      );
+      if (!inserted) {
+        await this.revokeMcpAccessToken(token.tokenHash, revokedIso);
+      }
     },
 
     async getMcpRefreshTokenBundle(tokenHash) {
@@ -1567,11 +1762,37 @@ export function createInMemoryCloudAuthStateTransport(
     },
 
     async getOwnerLearningActiveMcp(userId) {
-      return getLive<CloudOwnerLearningActiveMcpMarker>(mcpOlActivePk(userId));
+      return normalizeOwnerLearningActiveMcpMarker(getLive<unknown>(mcpOlActivePk(userId)));
     },
 
-    async setOwnerLearningActiveMcp(marker, ttlEpochSeconds) {
-      setLive(mcpOlActivePk(marker.userId), marker, ttlEpochSeconds);
+    async setOwnerLearningActiveMcp(marker, ttlEpochSeconds, putOptions) {
+      const existing = normalizeOwnerLearningActiveMcpMarker(
+        getLive<unknown>(mcpOlActivePk(marker.userId)),
+      );
+      const expected = putOptions?.expectedRevision;
+      if (expected !== undefined) {
+        if (expected === null) {
+          if (existing !== null) return false;
+        } else if (existing === null || existing.revision !== expected) {
+          return false;
+        }
+      }
+      setLive(
+        mcpOlActivePk(marker.userId),
+        { ...marker, revision: Math.max(0, Math.floor(marker.revision)) },
+        ttlEpochSeconds,
+      );
+      return true;
+    },
+
+    async clearOwnerLearningActiveMcpIfRevision(userId, expectedRevision) {
+      const existing = normalizeOwnerLearningActiveMcpMarker(
+        getLive<unknown>(mcpOlActivePk(userId)),
+      );
+      if (!existing) return true;
+      if (existing.revision !== expectedRevision) return false;
+      items.delete(mcpOlActivePk(userId));
+      return true;
     },
 
     async clearOwnerLearningActiveMcp(userId) {

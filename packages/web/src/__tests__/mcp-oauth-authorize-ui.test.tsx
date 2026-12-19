@@ -537,6 +537,167 @@ if (process.env.MCP_OAUTH_AUTHORIZE_UI_TEST !== "1") {
       }
     });
 
+    test("keeps scopes unchecked and Approve disabled when previously selected scopes disappear on retry (WEB-5)", async () => {
+      const postedBodies: Array<Record<string, unknown>> = [];
+      let inspectCalls = 0;
+      let redirectedTo: string | null = null;
+      const originalAssign = window.location.assign.bind(window.location);
+      Object.defineProperty(window.location, "assign", {
+        configurable: true,
+        value: (url: string) => {
+          redirectedTo = url;
+        },
+      });
+
+      const narrowedServerPreview: McpOAuthAuthorizePreview = {
+        ...multiScopePreview,
+        scope: "agents:read",
+        grantableScopes: [multiScopePreview.grantableScopes[0]!],
+        defaultSelectedScopes: ["agents:read"],
+        selectedScopes: ["agents:read"],
+      };
+
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (!url.includes("/api/oauth/mcp/authorize")) {
+          return new Response(JSON.stringify(makeRuntimeConfig()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        postedBodies.push(body);
+        if (body.decision === "inspect") {
+          inspectCalls += 1;
+          return new Response(
+            JSON.stringify(inspectCalls === 1 ? multiScopePreview : narrowedServerPreview),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (postedBodies.filter((b) => b.decision === "approve").length === 1) {
+          return wakingResponse("0", true);
+        }
+        return new Response(
+          JSON.stringify({ redirectTo: "http://127.0.0.1:34567/oauth/callback?code=explicit&state=state-123" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as unknown as typeof fetch;
+
+      try {
+        const view = render(
+          <RuntimeConfigProvider initialConfig={makeRuntimeConfig()}>
+            <InfluenceAuthContext.Provider value={makeAuthState()}>
+              <McpOAuthAuthorizeClient />
+            </InfluenceAuthContext.Provider>
+          </RuntimeConfigProvider>,
+        );
+        await waitFor(() => {
+          expect(view.getByText("Read games")).toBeTruthy();
+        });
+
+        // Uncheck "agents:read" so ONLY "games:read" is selected.
+        const initialCheckboxes = view.getAllByRole("checkbox") as HTMLInputElement[];
+        expect(initialCheckboxes.length).toBe(2);
+        fireEvent.click(initialCheckboxes[0]!);
+        expect(initialCheckboxes[0]!.checked).toBe(false);
+        expect(initialCheckboxes[1]!.checked).toBe(true);
+
+        // First Approve fails with transient 503 waking error.
+        fireEvent.click(view.getByRole("button", { name: "Approve" }));
+        await waitFor(() => {
+          expect(view.getByText("The House is still waking up")).toBeTruthy();
+        });
+
+        // Retry inspection now returns ONLY "agents:read" as grantable (the previously selected
+        // "games:read" disappeared). "agents:read" MUST remain unchecked and Approve MUST stay disabled!
+        fireEvent.click(view.getByRole("button", { name: "Try again" }));
+        await waitFor(() => {
+          expect(view.getByRole("button", { name: "Approve" })).toBeTruthy();
+        });
+        const refreshedCheckboxes = view.getAllByRole("checkbox") as HTMLInputElement[];
+        expect(refreshedCheckboxes.length).toBe(1);
+        expect(refreshedCheckboxes[0]!.checked).toBe(false);
+        const approveButton = view.getByRole("button", { name: "Approve" }) as HTMLButtonElement;
+        expect(approveButton.disabled).toBe(true);
+
+        // Only after the user explicitly checks "agents:read" does Approve enable and submit.
+        fireEvent.click(refreshedCheckboxes[0]!);
+        expect(refreshedCheckboxes[0]!.checked).toBe(true);
+        expect(approveButton.disabled).toBe(false);
+        fireEvent.click(approveButton);
+        await waitFor(() => {
+          expect(redirectedTo).toBe("http://127.0.0.1:34567/oauth/callback?code=explicit&state=state-123");
+        });
+        const secondApprove = postedBodies.filter((b) => b.decision === "approve")[1];
+        expect(secondApprove?.selected_scope).toBe("agents:read");
+      } finally {
+        Object.defineProperty(window.location, "assign", {
+          configurable: true,
+          value: originalAssign,
+        });
+      }
+    });
+
+    test("runs exactly one new inspection on direct authenticated Account A to Account B replacement during pending sign-out (WEB-11)", async () => {
+      let inspectCount = 0;
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (!url.includes("/api/oauth/mcp/authorize")) {
+          return new Response(JSON.stringify(makeRuntimeConfig()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        if (body.decision === "inspect") inspectCount += 1;
+        return new Response(JSON.stringify(multiScopePreview), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }) as unknown as typeof fetch;
+
+      const renderDirectSwitchHarness = (account: AuthMe) => (
+        <RuntimeConfigProvider initialConfig={makeRuntimeConfig()}>
+          <InfluenceAuthContext.Provider
+            value={makeAuthState({
+              authenticated: true,
+              account,
+              logout: async () => undefined,
+            })}
+          >
+            <McpOAuthAuthorizeClient />
+          </InfluenceAuthContext.Provider>
+        </RuntimeConfigProvider>
+      );
+
+      const view = render(renderDirectSwitchHarness(sampleUser1));
+      await waitFor(() => {
+        expect(view.getByText("Approve")).toBeTruthy();
+      });
+      expect(inspectCount).toBe(1);
+
+      // Click Sign out so signOutTransition enters "pending" while auth context still holds user-1.
+      fireEvent.click(view.getByRole("button", { name: "Sign out" }));
+      await waitFor(() => {
+        expect(view.getByText("Signing out…")).toBeTruthy();
+      });
+      expect(inspectCount).toBe(1);
+
+      // Directly replace authenticated account with sampleUser2 without an intermediate signed-out render.
+      await act(async () => {
+        view.rerender(renderDirectSwitchHarness(sampleUser2));
+      });
+      await waitFor(() => {
+        expect(view.getAllByText("Producer Two").length).toBeGreaterThanOrEqual(1);
+        expect(view.getByRole("button", { name: "Approve" })).toBeTruthy();
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      // Must have started ONLY ONE new inspection for Account B (total = 2, never 3).
+      expect(inspectCount).toBe(2);
+    });
+
     test("offers Sign out and switch account on 403 MCP Role Required screen", async () => {
       globalThis.fetch = (async () =>
         new Response(JSON.stringify({ error: "access_denied", error_description: "Producer role required." }), {
