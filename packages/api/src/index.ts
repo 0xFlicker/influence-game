@@ -918,6 +918,7 @@ app.route(
   createWatchRoutes(db, {
     ensureDatabaseReady: databaseWake.ensureReady,
     isDatabaseWarm: () => databaseWake.status().db === "warm",
+    allowedOrigins: allowedCorsOrigins,
   }),
 );
 if (shouldEnableLambdaSqsEventsRoute({ isLambdaPlatform, apiRuntimeRole })) {

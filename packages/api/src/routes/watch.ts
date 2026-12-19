@@ -137,8 +137,106 @@ export interface WatchRouteOptions {
   ensureDatabaseReady?: () => Promise<unknown>;
   isDatabaseWarm?: () => boolean;
   projectionStore?: PublicProjectionStore;
+  allowedOrigins?: ReadonlySet<string>;
   nowMs?: () => number;
   anonymousPeerAggregateLimit?: number;
+}
+
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+
+function configuredAllowedWatchOrigins(extra?: ReadonlySet<string>): Set<string> {
+  const allowed = new Set<string>();
+  const raw = [
+    process.env.CORS_ORIGINS ?? "",
+    process.env.CORS_ORIGIN ?? "",
+    process.env.APP_URL ?? "",
+    process.env.WEB_URL ?? "",
+    process.env.PUBLIC_WEB_URL ?? "",
+  ].join(",");
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    try {
+      allowed.add(new URL(trimmed).origin.toLowerCase());
+    } catch {
+      // Ignore malformed env entries.
+    }
+  }
+  if (extra) {
+    for (const origin of extra) {
+      try {
+        allowed.add(new URL(origin).origin.toLowerCase());
+      } catch {
+        allowed.add(origin.toLowerCase());
+      }
+    }
+  }
+  return allowed;
+}
+
+function hasJsonContentType(c: Context<WatchRouteEnv>): boolean {
+  const mediaType = c.req.header("content-type")?.split(";")[0]?.trim().toLowerCase();
+  return mediaType === "application/json";
+}
+
+function isTrustedWatchOrigin(
+  c: Context<WatchRouteEnv>,
+  allowedOrigins: ReadonlySet<string>,
+): boolean {
+  const secFetchSite = c.req.header("sec-fetch-site")?.trim().toLowerCase();
+  const originHeader = c.req.header("origin")?.trim();
+
+  if (originHeader) {
+    let originUrl: URL;
+    try {
+      originUrl = new URL(originHeader);
+    } catch {
+      return false;
+    }
+    if (originUrl.protocol !== "http:" && originUrl.protocol !== "https:") {
+      return false;
+    }
+
+    const normalizedOrigin = originUrl.origin.toLowerCase();
+    if (allowedOrigins.has(normalizedOrigin)) {
+      return true;
+    }
+
+    if (secFetchSite === "cross-site") {
+      return false;
+    }
+
+    const rawRequestHost = c.req.header("host")?.split(",")[0]?.trim().toLowerCase()
+      ?? (() => {
+        try {
+          return new URL(c.req.url).host.toLowerCase();
+        } catch {
+          return undefined;
+        }
+      })();
+    if (
+      rawRequestHost
+      && originUrl.host.toLowerCase() === rawRequestHost
+      && (process.env.NODE_ENV !== "production" || originUrl.protocol === "https:")
+    ) {
+      return true;
+    }
+
+    if (process.env.NODE_ENV !== "production" && rawRequestHost) {
+      const reqHostname = rawRequestHost.startsWith("[")
+        ? rawRequestHost.slice(0, rawRequestHost.indexOf("]") + 1)
+        : rawRequestHost.split(":")[0] ?? "";
+      if (LOOPBACK_HOSTS.has(reqHostname) && LOOPBACK_HOSTS.has(originUrl.hostname.toLowerCase())) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  // No Origin header: reject cross-site fetch metadata; non-browser / same-origin
+  // callers without Origin still must send `Content-Type: application/json`.
+  return secFetchSite !== "cross-site";
 }
 
 /**
@@ -155,6 +253,17 @@ export function createWatchRoutes(db: DrizzleDB, options: WatchRouteOptions = {}
   const nowMs = options.nowMs ?? (() => Date.now());
   const peerAggregateLimit = options.anonymousPeerAggregateLimit ?? WATCH_ANON_PEER_AGGREGATE_LIMIT;
   const localLimiter = new LocalFixedWindowRateLimiter(nowMs);
+  const allowedOrigins = configuredAllowedWatchOrigins(options.allowedOrigins);
+
+  const rejectUntrustedWrite = (c: Context<WatchRouteEnv>): Response | null => {
+    if (!isTrustedWatchOrigin(c, allowedOrigins)) {
+      return c.json({ error: "Cross-site watch requests are not permitted" }, 403);
+    }
+    if (!hasJsonContentType(c)) {
+      return c.json({ error: "Content-Type must be application/json" }, 415);
+    }
+    return null;
+  };
 
   const ensureFallbackDatabaseReady = async () => {
     if (!isCloudWatchStateActive() && options.ensureDatabaseReady) {
@@ -184,6 +293,8 @@ export function createWatchRoutes(db: DrizzleDB, options: WatchRouteOptions = {}
 
   app.post("/api/watch/progress/batch", async (c) => {
     c.header("Cache-Control", "private, no-store");
+    const blocked = rejectUntrustedWrite(c);
+    if (blocked) return blocked;
     const resolved = await resolveWatchSession(c);
     if (resolved.kind !== "authenticated") {
       return c.json({ error: "Authentication required" }, 401);
@@ -228,6 +339,8 @@ export function createWatchRoutes(db: DrizzleDB, options: WatchRouteOptions = {}
 
   const handleSaveProgress = async (c: Context<WatchRouteEnv>) => {
     c.header("Cache-Control", "private, no-store");
+    const blocked = rejectUntrustedWrite(c);
+    if (blocked) return blocked;
     const resolved = await resolveWatchSession(c);
     if (resolved.kind !== "authenticated") {
       return c.json({ error: "Authentication required" }, 401);
@@ -270,6 +383,8 @@ export function createWatchRoutes(db: DrizzleDB, options: WatchRouteOptions = {}
 
   app.post("/api/watch/view", async (c) => {
     c.header("Cache-Control", "no-store");
+    const blocked = rejectUntrustedWrite(c);
+    if (blocked) return blocked;
     let raw: unknown;
     try {
       raw = await c.req.json();
@@ -308,6 +423,8 @@ export function createWatchRoutes(db: DrizzleDB, options: WatchRouteOptions = {}
 
   app.post("/api/watch/moment-reaction", async (c) => {
     c.header("Cache-Control", "no-store");
+    const blocked = rejectUntrustedWrite(c);
+    if (blocked) return blocked;
     let raw: unknown;
     try {
       raw = await c.req.json();

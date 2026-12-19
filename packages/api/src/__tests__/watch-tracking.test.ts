@@ -1173,4 +1173,97 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
       else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueueUrl;
     }
   });
+
+  test("rejects browser-simple text/plain and cross-site/untrusted-origin anonymous watch writes before parsing", async () => {
+    const game = await insertGame("influence");
+    const watchApp = createWatchRoutes(db, {
+      allowedOrigins: new Set(["https://thehouse.game"]),
+    });
+    const ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0";
+    const viewBody = JSON.stringify({
+      gameId: game.id,
+      gameKind: "influence",
+      activeSeconds: 20,
+      playbackMode: "replay",
+    });
+    const reactionBody = JSON.stringify({
+      gameId: game.id,
+      gameKind: "influence",
+      cueKey: "r1:cue:1",
+      sentiment: "up",
+      tapCount: 1,
+      elapsedMs: 300,
+      activePart: "speech",
+      playbackMode: "replay",
+    });
+
+    // Browser-simple no-cors text/plain POST must be rejected with 415.
+    for (const [path, body] of [
+      ["/api/watch/view", viewBody],
+      ["/api/watch/moment-reaction", reactionBody],
+    ] as const) {
+      const textPlainRes = await watchApp.request(path, {
+        method: "POST",
+        headers: {
+          "Content-Type": "text/plain",
+          "User-Agent": ua,
+          "cloudfront-viewer-address": "203.0.113.80:40000",
+        },
+        body,
+      });
+      expect(textPlainRes.status).toBe(415);
+
+      const crossSiteRes = await watchApp.request(path, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "cross-site",
+          "User-Agent": ua,
+          "cloudfront-viewer-address": "203.0.113.80:40000",
+        },
+        body,
+      });
+      expect(crossSiteRes.status).toBe(403);
+
+      const evilOriginRes = await watchApp.request(path, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://evil.example",
+          "X-Forwarded-Host": "evil.example",
+          "User-Agent": ua,
+          "cloudfront-viewer-address": "203.0.113.80:40000",
+        },
+        body,
+      });
+      expect(evilOriginRes.status).toBe(403);
+
+      const nullOriginRes = await watchApp.request(path, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "null",
+          "User-Agent": ua,
+          "cloudfront-viewer-address": "203.0.113.80:40000",
+        },
+        body,
+      });
+      expect(nullOriginRes.status).toBe(403);
+    }
+
+    // Trusted same-origin JSON request succeeds cleanly.
+    const okRes = await watchApp.request("/api/watch/view", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://thehouse.game",
+        "Sec-Fetch-Site": "same-origin",
+        "User-Agent": ua,
+        "cloudfront-viewer-address": "203.0.113.80:40000",
+      },
+      body: viewBody,
+    });
+    expect(okRes.status).toBe(200);
+    expect(await okRes.json()).toEqual({ counted: true });
+  });
 });
