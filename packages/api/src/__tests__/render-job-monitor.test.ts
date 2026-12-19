@@ -31,14 +31,22 @@ beforeEach(async()=> {
 afterEach(()=>{setPayloadObjectStoreForTests(testPayloadStore);if(oldSecret===undefined)delete process.env.JWT_SECRET;else process.env.JWT_SECRET=oldSecret;});
 type Page={jobs:Array<{id:string;state:string;requester:string;game:{id:string;slug:string;title:string}}>;summary:{total:number;matching:number;active:number;failed:number;succeeded:number};nextCursor:string|null};
 const request=(query="",bearer=token)=>app.request(`/api/admin/renders/jobs${query?`?${query}`:""}`,{headers:{Authorization:`Bearer ${bearer}`}});
-test("ordinary render inventory, downloads and actions skip jobs for unsupported game kinds",async()=> {
-  // Simulate a job retained from before the reader rollout.
-  const gameId="monitor-beta",jobId=ids[1]!;
+test("ordinary render inventory, downloads and actions skip unsupported trailer jobs for Puzzler while admitting studio-export",async()=> {
+  // Producer-only users without manage_competitions do not see any Puzzler jobs (neither trailer nor studio-export).
+  const gameId="monitor-beta",jobId=ids[1]!,studioExportJobId=ids[3]!;
   await db.update(schema.games).set({gameKind:"puzzler"}).where(eq(schema.games.id,gameId));
+  const ordinaryOnlyPage=await (await request("limit=1")).json() as Page;
+  expect(ordinaryOnlyPage.jobs.map(j=>j.id)).toEqual([ids[0]!]);
+  expect(ordinaryOnlyPage.summary).toEqual({total:3,matching:3,active:1,failed:1,succeeded:0});
+
+  // Once granted manage_competitions, Puzzler studio-export (ids[3]) is admitted while trailer (ids[1]) stays ordinary-only.
+  await grantTestAuthority(db,"monitor-producer",["manage_competitions"],"producer");
   const page=await (await request("limit=1")).json() as Page;
   expect(page.jobs.map(j=>j.id)).toEqual([ids[0]!]);
-  expect(page.summary).toEqual({total:3,matching:3,active:1,failed:1,succeeded:0});
-  expect((await (await request(`gameId=${gameId}`)).json() as Page).summary.total).toBe(0);
+  expect(page.summary).toEqual({total:4,matching:4,active:1,failed:1,succeeded:1});
+  const betaPage=await (await request(`gameId=${gameId}`)).json() as Page;
+  expect(betaPage.jobs.map(j=>j.id)).toEqual([studioExportJobId]);
+  expect(betaPage.summary.total).toBe(1);
   for(const action of ["","/download","/cancel","/queue","/input-targets"]) {
     const response=await app.request(`/api/admin/renders/${jobId}${action}`,{method:action?"POST":"GET",headers:{Authorization:`Bearer ${token}`}});
     expect(response.status).toBe(404);
@@ -46,6 +54,7 @@ test("ordinary render inventory, downloads and actions skip jobs for unsupported
   for(const name of ["get_production_render","get_production_render_download"] as const) {
     expect(await readProductionRender(db,"monitor-producer",name,{jobId})).toMatchObject({structuredContent:{status:"unavailable"}});
   }
+  expect(await readProductionRender(db,"monitor-producer","get_production_render",{jobId:studioExportJobId})).toMatchObject({structuredContent:{status:"ok"}});
   const [row]=await db.select().from(schema.renderJobs).where(eq(schema.renderJobs.id,jobId));
   expect(row?.state).toBe("queued");
   await expect(createRenderJob(db,{gameId,userId:null,requestKey:"unsupported",rendererDigest:`sha256:${"a".repeat(64)}`,

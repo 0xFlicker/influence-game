@@ -27,7 +27,9 @@ async function assertCompleteExportSource(tx:VisualTransaction,id:string,source:
   if (source.snapshot.throughEventSequence !== latest.snapshot.throughEventSequence
     || source.snapshot.gameKind === "influence" && latest.snapshot.gameKind === "influence"
       && (source.snapshot.throughTurnSequence !== latest.snapshot.throughTurnSequence
-        || stableProductionJson(source.snapshot.transcriptPrefix) !== stableProductionJson(latest.snapshot.transcriptPrefix)))
+        || stableProductionJson(source.snapshot.transcriptPrefix) !== stableProductionJson(latest.snapshot.transcriptPrefix))
+    || source.snapshot.gameKind === "puzzler" && latest.snapshot.gameKind === "puzzler"
+      && source.snapshot.sourceDigest !== latest.snapshot.sourceDigest)
     throw new WerewolfGameError("Export requires the complete accepted game history. Refresh the source.",409);
 }
 function validateRecordingMoments(catalog:ProductionCatalog,ids:readonly string[],recordings:readonly ProductionRecording[]) {
@@ -44,7 +46,8 @@ async function validateGeneratedRecordings(db:Pick<DrizzleDB,"select">,source:Aw
   const catalog = source.catalog;
   const generated = recordings.filter(recording => recording.versionId);
   if (!generated.length) return;
-  const track = await readAudioPublication(db,catalog.gameId,catalog.audience,catalog.audience !== "mystery",true,generated.map(recording => recording.versionId!));
+  const allowThinking = catalog.audience !== "mystery" && !(catalog.gameKind === "puzzler" && catalog.audience === "public");
+  const track = await readAudioPublication(db,catalog.gameId,catalog.audience,allowThinking,true,generated.map(recording => recording.versionId!));
   for (const recording of generated) {
     const clip = track?.clips.find(clip => clip.momentId === recording.momentId && clip.versionId === recording.versionId);
     if (!clip || clip.speakerId !== recording.speakerId || clip.textHash !== recording.textHash || clip.sha256 !== recording.sha256 || clip.durationMs !== recording.durationMs)

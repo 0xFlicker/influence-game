@@ -179,7 +179,7 @@ export function thinkingFollowUp(
           },
         });
       }
-    } else {
+    } else if (value.gameKind === "influence") {
       const audioCard = [...value.entries]
         .reverse()
         .find((card) => card.audio && card.audio.length > 0);

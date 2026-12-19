@@ -1,4 +1,4 @@
-import { ordinaryGameFilter } from "./game-visibility";
+import { operatorInspectionGameFilter, ordinaryGameFilter } from "./game-visibility";
 import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { hasProductionRole } from "../db/rbac.js";
@@ -9,14 +9,14 @@ export class ProductionLibraryInputError extends Error {}
 export type ProductionLibraryAccess = { roles: readonly string[]; permissions: readonly string[] };
 type Cursor = { version: 1; createdAt: string; id: string };
 export type ProductionLibraryQuery = {
-  limit: number; cursor?: Cursor; kind?: "influence" | "werewolf";
+  limit: number; cursor?: Cursor; kind?: "influence" | "werewolf" | "puzzler";
   status?: "completed" | "suspended"; search?: string; attention?: "needs_attention";
   id?:string;
 };
 
 export function canDiscoverProduction(access: ProductionLibraryAccess) {
   return hasProductionRole(access.roles)
-    || access.permissions.some(permission => permission === "view_admin" || permission === "manage_roles");
+    || access.permissions.some(permission => permission === "view_admin" || permission === "manage_roles" || permission === "manage_competitions");
 }
 
 /** Library inputs are bounded before issuing a database read. */
@@ -25,7 +25,7 @@ export function parseProductionLibraryQuery(query: Record<string, string>): Prod
     throw new ProductionLibraryInputError("Unknown production library filter");
   const limit = query.limit === undefined ? 25 : Number(query.limit);
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new ProductionLibraryInputError("Library limit must be an integer from 1 to 100");
-  if (query.kind !== undefined && query.kind !== "influence" && query.kind !== "werewolf") throw new ProductionLibraryInputError("Invalid game kind");
+  if (query.kind !== undefined && query.kind !== "influence" && query.kind !== "werewolf" && query.kind !== "puzzler") throw new ProductionLibraryInputError("Invalid game kind");
   if (query.status !== undefined && query.status !== "completed" && query.status !== "suspended") throw new ProductionLibraryInputError("Invalid production status");
   if (query.attention !== undefined && query.attention !== "needs_attention") throw new ProductionLibraryInputError("Invalid attention filter");
   const search = query.search?.trim();
@@ -56,11 +56,21 @@ export async function readProductionLibrary(db: DrizzleDB, query: ProductionLibr
     SELECT 1 FROM ${jobs} WHERE ${jobs.gameId} = ${games.id} AND ${jobs.status} IN ('failed', 'needs_reconciliation')
   ) OR ${episodes.status} = 'failed')`;
   const search = query.search?.replace(/[\\%_]/g, "\\$&");
+  const producer = hasProductionRole(access.roles);
+  const permission = (name: string) => access.permissions.includes(name);
+  const canSeePuzzler = permission("manage_competitions");
+  const canSeeOrdinary = producer || permission("view_admin") || permission("manage_roles");
+  const gameScopeFilter =
+    canSeePuzzler && canSeeOrdinary
+      ? operatorInspectionGameFilter()
+      : canSeePuzzler
+        ? eq(games.gameKind, "puzzler")
+        : ordinaryGameFilter();
   const rows = await db.select({ id: games.id, slug: games.slug, gameKind: games.gameKind, status: games.status,
     createdAt: games.createdAt, hiddenAt: games.hiddenAt, playerCount: games.maxPlayers,
     title: episodes.title, namingStatus: episodes.status, needsAttention })
     .from(games).leftJoin(episodes, eq(episodes.gameId, games.id)).where(and(
-      ordinaryGameFilter(),
+      gameScopeFilter,
       query.id && access.permissions.includes("view_admin")
         ? or(inArray(games.status, ["completed", "suspended"]),eq(games.gameKind,"influence"))
         : inArray(games.status, ["completed", "suspended"]),
@@ -73,14 +83,12 @@ export async function readProductionLibrary(db: DrizzleDB, query: ProductionLibr
         and(sql`${created} = ${query.cursor.createdAt}::timestamptz`, sql`${games.id} < ${query.cursor.id}`)) : undefined,
     )).orderBy(desc(created), desc(games.id)).limit(query.limit + 1);
   const candidates = rows.slice(0, query.limit);
-  const producer = hasProductionRole(access.roles);
-  const permission = (name: string) => access.permissions.includes(name);
   const episodeRead = permission("view_admin") || permission("manage_roles");
   const episodeEdit = permission("manage_postgame_media") || permission("manage_roles");
   // Canonical validation is confined to this bounded page. Run suspended pause
   // checks concurrently while preserving exact page ordering and error behavior.
   const recoveries = await Promise.all(candidates.map(async (row): Promise<"influence" | "scene" | "form" | null> => {
-    if (row.status !== "suspended") return null;
+    if (row.status !== "suspended" || row.gameKind === "puzzler") return null;
     try {
       if (row.gameKind === "werewolf") return (await readWerewolfVisualPause(db, row.id))?.work.kind ?? null;
       return (await readInfluenceVisualPause(db, row.id)) ? "influence" : null;
@@ -100,11 +108,23 @@ export async function readProductionLibrary(db: DrizzleDB, query: ProductionLibr
       skippedInvalidPauses++;
       continue;
     }
-    const influence = row.gameKind === "influence", completed = row.status === "completed";
+    const influence = row.gameKind === "influence", puzzler = row.gameKind === "puzzler", completed = row.status === "completed";
     items.push({ id: row.id, slug: row.slug, gameKind: row.gameKind, status: row.status, createdAt: row.createdAt,
       hidden: row.hiddenAt !== null, playerCount: row.playerCount, title: row.title, namingStatus: row.namingStatus,
       needsAttention: Boolean(row.needsAttention), recovery: producer ? recovery : recovery ? "visual" : null,
-      capabilities: {
+      capabilities: puzzler ? {
+        visualRead: false,
+        sceneRepair: false,
+        editorial: canSeePuzzler && completed,
+        policy: false,
+        resume: false,
+        influenceRecovery: false,
+        formRepair: false,
+        episodeRead: false,
+        episodeEdit: false,
+        trailerRead: false,
+        trailerRender: false,
+      } : {
         visualRead: influence ? permission("view_admin") || producer && completed : producer,
         sceneRepair: producer && (influence ? completed || permission("start_game") : recovery !== "form"),
         editorial: producer && (completed || recovery !== null),

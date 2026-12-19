@@ -8,7 +8,7 @@ import { CompetitionRuntimeError, makeRequest, operations, roleForOperation, typ
 import { canonicalDigest, objectSchema, validateValue } from "@influence/engine/competitions/schemas";
 import { validateAuthoredConformance } from "../authoring/conformance";
 import { fixtureAudit, fixtureDesign } from "../authoring/test-fixtures";
-import { competitionFixtureBindings, runCompetitionFixtures, type FixtureCaseReceipt } from "./fixture-runner";
+import { competitionFixtureBindings, CompetitionFixtureBatchFailure, runCompetitionFixtures, type FixtureCaseReceipt } from "./fixture-runner";
 import { fixtureHarnessDigest } from "./harness-sources";
 
 test("bundled qualification uses the same checker bytes as local play and loads lazily", async () => {
@@ -72,7 +72,7 @@ async function game(options: { leak?: boolean; acceptForeignAction?: boolean; ex
   const { profile } = validateAuthoredConformance(fixtureDesign, audit);
   const bindings = await competitionFixtureBindings(artifact, profile, commission);
   const attempts: string[] = [], receipts = new Map<string, FixtureCaseReceipt>();
-  const run = () => runCompetitionFixtures({ artifact, profile, bindings, commission,
+  const run = (collectAll = false) => runCompetitionFixtures({ artifact, profile, bindings, commission, collectAll,
     persistAttempt: async attempt => { attempts.push(`${attempt.caseId}:${attempt.operation}:${attempt.phase}`); },
     loadCase: async id => receipts.get(id) ?? null, saveCase: async receipt => { receipts.set(receipt.caseId, receipt); },
     invoke: async ({ operation, body }) => {
@@ -112,4 +112,20 @@ test("serialized decision schemas compare keys and values independently of JSON 
   expect((await (await game({ expectedKind: "take" })).run()).cases).toHaveLength(4);
   const wrong = await game({ expectedKind: "give" });
   await expect(wrong.run()).rejects.toThrow('["actionSchema"] (different value)');
+});
+
+test("collectAll mode runs every fixture case and returns all failing cases together", async () => {
+  const broken = await game({ leak: true, acceptForeignAction: true });
+  let caught: unknown;
+  try {
+    await broken.run(true);
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(CompetitionFixtureBatchFailure);
+  const batch = caught as CompetitionFixtureBatchFailure;
+  expect(batch.failures.map(f => f.caseId)).toEqual(["cannot-steal-turn", "view-and-ranking"]);
+  expect(batch.message).toContain("2 fixture failures:");
+  expect(batch.message).toContain("cannot-steal-turn/foreign-turn");
+  expect(batch.message).toContain("view-and-ranking/observe");
 });

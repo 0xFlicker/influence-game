@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { defaultCompetitionBackgroundId } from "@influence/engine/competitions/backgrounds";
 import type { SceneResult, SceneSpeech } from "@influence/engine/competitions/scene";
 import { buildTrustedPuzzlerRenderer } from "../../services/puzzler/renderer-build";
-import { previewSource, type RenderFrame } from "./cli";
+import { detectPreviewImageMime, previewSource, type RenderFrame } from "./cli";
 
 const brief = { seatCount: 4, backgroundId: defaultCompetitionBackgroundId, outcome: { kind: "selection", direction: "top", count: 2 } } as const;
 const conversation = { kind: "conversation", title: "Bargaining" };
@@ -27,6 +27,25 @@ test("offline samples fill missing cast context and preserve supplied speech and
   expect(() => previewSource({ scene: conversation, speech: { ...speech, speakerId: "p1" } }, brief, "")).toThrow("participants");
   expect(() => previewSource({ ...conversation, backgroundAssetId: "some-other-room" }, brief, "")).toThrow("background");
   expect(() => previewSource([], brief, "")).toThrow("no scenes");
+
+  // Declared custom rooms in brief.rooms are accepted while undeclared rooms remain rejected
+  const briefWithRooms = {
+    ...brief,
+    rooms: [{ id: "main_arena" }, { id: "side_lounge" }, { id: "whisper_alcove" }],
+  };
+  const customRooms = previewSource([
+    { kind: "play", title: "Play", action: "Move", backgroundAssetId: "main_arena" },
+    { ...conversation, backgroundAssetId: "side_lounge" },
+    { ...conversation, backgroundAssetId: "whisper_alcove" },
+  ], briefWithRooms, "");
+  expect(customRooms.moments).toHaveLength(3);
+  expect(() => previewSource({ ...conversation, backgroundAssetId: "undeclared_room" }, briefWithRooms, "")).toThrow("background");
+
+  // Magic-byte MIME detection aligns data URLs with actual image bytes
+  expect(detectPreviewImageMime(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), "image/jpeg")).toBe("image/png");
+  expect(detectPreviewImageMime(new Uint8Array([0xff, 0xd8, 0xff, 0xe0]), "image/png")).toBe("image/jpeg");
+  expect(detectPreviewImageMime(new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50]), "image/jpeg")).toBe("image/webp");
+  expect(detectPreviewImageMime(new Uint8Array([1, 2, 3]), "image/jpeg")).toBe("image/jpeg");
 });
 
 test("relocatable preview command samples and paginates through the actual House renderer offline", async () => {

@@ -19,11 +19,23 @@ export interface StoredPayload<T = unknown> {
   readonly __value?: T;
 }
 
+export interface PayloadDownloadOptions {
+  contentType: string;
+  filename?: string;
+  expiresInSeconds?: number;
+}
+
+export interface PayloadDownloadUrl {
+  url: string;
+  expiresInSeconds: number;
+}
+
 export interface PayloadObjectStore {
   putIfAbsent(key: string, bytes: Uint8Array, contentType: string): Promise<void | boolean>;
   get(key: string): Promise<Uint8Array>;
   head?(key: string): Promise<{ byteLength: number; sha256?: string }>;
   imageDelivery?(ref: StoredPayload, expiresIn?: number, signal?: AbortSignal): Promise<ImageDelivery>;
+  presignDownload?(key: string, options: PayloadDownloadOptions): Promise<PayloadDownloadUrl>;
   binaryDownloadUrl?(
     ref: StoredPayload,
     options: { contentType: string; expiresIn: number },
@@ -90,6 +102,24 @@ export class S3PayloadObjectStore implements PayloadObjectStore {
       ...object, ResponseCacheControl: "private, no-store",
     }), { expiresIn });
     return { contentType: head.ContentType, url };
+  }
+
+  async presignDownload(key: string, options: PayloadDownloadOptions): Promise<PayloadDownloadUrl> {
+    const { bucket, client } = this.connection();
+    const expiresInSeconds = options.expiresInSeconds ?? 120;
+    const safeFilename = options.filename?.replace(/[^a-zA-Z0-9._ -]/g, "_");
+    const url = await getSignedUrl(
+      client,
+      new GetObjectCommand({
+        Bucket: bucket,
+        Key: key,
+        ResponseContentType: options.contentType,
+        ResponseCacheControl: "private, no-store",
+        ...(safeFilename ? { ResponseContentDisposition: `attachment; filename="${safeFilename}"` } : {}),
+      }),
+      { expiresIn: expiresInSeconds },
+    );
+    return { url, expiresInSeconds };
   }
 
   async binaryDownloadUrl(
@@ -190,6 +220,16 @@ export function readImageDelivery(ref: StoredPayload, expiresIn?: number, signal
   assertStoredPayload(ref);
   if (ref.codec !== "binary" || !store.imageDelivery) throw new Error("Expected an image payload with delivery metadata");
   return store.imageDelivery(ref, expiresIn, signal);
+}
+
+/** Sign a short-lived download URL for an already-authorized binary payload when backed by object storage. */
+export async function presignBinaryPayloadDownload(
+  ref: StoredPayload,
+  options: PayloadDownloadOptions,
+): Promise<PayloadDownloadUrl | null> {
+  assertStoredPayload(ref);
+  if (ref.codec !== "binary" || !store.presignDownload) return null;
+  return store.presignDownload(ref.key, options);
 }
 
 /** Sign a short-lived direct download URL for an already-authorized immutable binary payload. */

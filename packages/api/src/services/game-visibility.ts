@@ -21,6 +21,15 @@ export function ordinaryGameFilter() {
   return inArray(schema.games.gameKind, ["influence", "werewolf"]);
 }
 
+/** Operator/producer-authorized inspection surfaces (private traces, operator thinking). */
+export function operatorInspectionGameFilter() {
+  return inArray(schema.games.gameKind, ["influence", "werewolf", "puzzler"]);
+}
+
+export function isOperatorInspectionGameKind(gameKind: string): gameKind is "influence" | "werewolf" | "puzzler" {
+  return gameKind === "influence" || gameKind === "werewolf" || gameKind === "puzzler";
+}
+
 export function publicGameFilter() {
   const { config, hiddenAt } = schema.games;
   return and(ordinaryGameFilter(), isNull(hiddenAt), sql`public.public_game_is_public(${config})`);

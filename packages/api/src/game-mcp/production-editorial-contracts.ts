@@ -12,7 +12,9 @@ const rectangle=object({x:{type:"number"},y:{type:"number"},width:{type:"number"
 export const snapshotSchema={oneOf:[
   object({gameId:id,gameKind:{const:"werewolf"},audience:{enum:["mystery","omniscient"]},thinking:bool,throughEventSequence:integer,throughCursor:integer,publicationCutoff:text,availableCharacterAssets:strings,sourceHash:hash,projectionVersion:{const:1},catalogVersion:{enum:[1,2,3]},legacyPassThoughts:{const:true}},["gameId","gameKind","audience","thinking","throughEventSequence","throughCursor","publicationCutoff","availableCharacterAssets","sourceHash"]),
   object({gameId:id,gameKind:{const:"influence"},audience:{const:"public"},projectionVersion:{enum:[3,4,5,6,7,8,9,10,11]},throughEventSequence:integer,throughTurnSequence:{anyOf:[integer,{type:"null"}]},transcriptPrefix:object({maxId:integer,maxEntrySequence:integer}),acceptedCutoff:text,acceptedSourceHash:hash,publicationCutoff:text,sourceHash:hash,mediaReferences:object({portraits:{type:"object",additionalProperties:text},fullBodies:{type:"object",additionalProperties:text},fullBodyHeads:{type:"object",additionalProperties:rectangle},sceneIds:strings})}),
+  object({projectionVersion:{const:1},gameId:id,gameKind:{const:"puzzler"},audience:{enum:["public","omniscient"]},thinking:bool,throughEventSequence:integer,versionDigest:hash,sourceDigest:hash,publicationCutoff:text,sourceHash:hash}),
 ]};
+const boardMode={enum:["auto","show","hide"]};
 const policy={oneOf:[object({mode:{enum:["all","none"]}}),object({mode:{const:"any"},labels:{type:"array",uniqueItems:true,maxItems:4,items:{enum:Object.keys(PRODUCTION_LABELS)}}})]};
 export const recipeSchema=object({mode:{const:"recipe"},thinking:bool,base:{enum:["full","empty"]},policies:object(Object.fromEntries(PRODUCTION_MOMENT_KINDS.map(kind=>[kind,policy])),[])});
 const common={gameIdOrSlug:id,audience,thinking:bool,snapshot:snapshotSchema};
@@ -20,7 +22,7 @@ const paging={cursor:{type:"string",minLength:1,maxLength:4096},limit:{type:"int
 export const editorialInputSchemas={
   read_production_moments:object({...common,...paging,kind:{enum:PRODUCTION_MOMENT_KINDS},actorId:id,momentId:id},["gameIdOrSlug","audience","thinking"]),
   update_production_moment_tags:object({...common,momentId:id,expectedRevision:{type:"integer",minimum:0,maximum:2147483646},set:tags,remove:{type:"array",uniqueItems:true,maxItems:32,items:id}}),
-  preview_production_cut:object({...common,...paging,recipe:recipeSchema,music:bool,volume:{type:"number",minimum:0,maximum:1}},[...Object.keys(common),"recipe","music","volume"]),
+  preview_production_cut:object({...common,...paging,recipe:recipeSchema,music:bool,volume:{type:"number",minimum:0,maximum:1},boardMode},[...Object.keys(common),"recipe","music","volume"]),
 };
 const nullable=(schema:unknown)=>({anyOf:[schema,{type:"null"}]});
 const annotation=object({momentId:id,tags,revision:integer});
@@ -32,7 +34,7 @@ const error=object({version:{const:1},status:{enum:["invalid_input","invalid_cur
 export const editorialOutputSchemas={
   read_production_moments:{type:"object",oneOf:[object({...page,status:{const:"ok"}}),error]},
   update_production_moment_tags:{type:"object",oneOf:[object({version:{const:1},status:{enum:["saved","unchanged","conflict"]},annotation,studioPath:text}),error]},
-  preview_production_cut:{type:"object",oneOf:[object({...page,status:{const:"ok"},fingerprint:hash,reviewPath:text,total:integer,counts:object(Object.fromEntries(PRODUCTION_MOMENT_KINDS.map(kind=>[kind,integer]))),audio:object({eligible:integer,covered:integer,missing:integer,mismatched:integer,unverifiable:integer,durationMs:{type:"number",minimum:0},missingMomentIds:strings}),music:bool,volume:{type:"number",minimum:0,maximum:1}}),error]},
+  preview_production_cut:{type:"object",oneOf:[object({...page,status:{const:"ok"},fingerprint:hash,reviewPath:text,total:integer,counts:object(Object.fromEntries(PRODUCTION_MOMENT_KINDS.map(kind=>[kind,integer]))),audio:object({eligible:integer,covered:integer,missing:integer,mismatched:integer,unverifiable:integer,durationMs:{type:"number",minimum:0},missingMomentIds:strings}),music:bool,volume:{type:"number",minimum:0,maximum:1},boardMode},[...Object.keys(page),"status","fingerprint","reviewPath","total","counts","audio","music","volume"]),error]},
 };
 const ajv=new Ajv({strict:false,allErrors:true});
 const inputs=new Map(editorialToolNames.map(name=>[name,ajv.compile(editorialInputSchemas[name])]));

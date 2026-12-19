@@ -93,6 +93,11 @@ export interface VisualImageReceipt {
   chargeUncertain: boolean;
   availabilityFailure?: boolean;
   moderationBlocked?: boolean;
+  imageMeta?: {
+    width: number;
+    height: number;
+    mimeType: "image/png" | "image/jpeg" | "image/webp";
+  };
   failure?: VisualFailureEvidence;
 }
 export interface VisualImageJournal {

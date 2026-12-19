@@ -1,5 +1,15 @@
 import { competitionResultSchema, type CompetitionResult } from "./result";
 import { idSchema, objectSchema, validateValue } from "./schemas";
+import {
+  SCENE_SVG_MAX_COORD,
+  SCENE_SVG_MAX_DEPTH,
+  SCENE_SVG_MAX_ELEMENTS,
+  SCENE_SVG_MAX_PATH_LENGTH,
+  SCENE_SVG_MAX_POINTS,
+  SCENE_SVG_MAX_TEXT_LENGTH,
+  SCENE_SVG_MAX_VIEWBOX,
+  SCENE_SVG_MIN_COORD,
+} from "./scene-svg-limits";
 
 export interface SceneCell { column: number; row: number }
 export interface SceneGridMark extends SceneCell {
@@ -17,12 +27,73 @@ export interface SceneZone {
   entries: { label: string; playerId?: string; value?: string }[];
 }
 
+export interface SceneSvgPoint {
+  x: number;
+  y: number;
+}
+
+export interface SceneSvgPresentation {
+  fill?: string;
+  stroke?: string;
+  strokeWidth?: number;
+  strokeDasharray?: string;
+  strokeLinecap?: "butt" | "round" | "square";
+  strokeLinejoin?: "miter" | "round" | "bevel";
+  opacity?: number;
+  fillOpacity?: number;
+  strokeOpacity?: number;
+  transform?: string;
+  seatColorOf?: string;
+}
+
+export type SceneSvgElement = SceneSvgPresentation & (
+  | { kind: "rect"; x: number; y: number; width: number; height: number; rx?: number; ry?: number }
+  | { kind: "circle"; cx: number; cy: number; r: number }
+  | { kind: "ellipse"; cx: number; cy: number; rx: number; ry: number }
+  | { kind: "line"; x1: number; y1: number; x2: number; y2: number }
+  | { kind: "polyline"; points: SceneSvgPoint[] }
+  | { kind: "polygon"; points: SceneSvgPoint[] }
+  | { kind: "path"; d: string }
+  | {
+      kind: "text";
+      x: number;
+      y: number;
+      text?: string;
+      seatSymbolOf?: string;
+      seatNameOf?: string;
+      fontSize?: number;
+      fontWeight?: "normal" | "medium" | "semibold" | "bold";
+      textAnchor?: "start" | "middle" | "end";
+      dominantBaseline?: "auto" | "middle" | "central" | "hanging";
+    }
+  | { kind: "g"; children: SceneSvgElement[] }
+);
+
+export interface SceneSvgBlock {
+  kind: "svg";
+  viewBox: { width: number; height: number };
+  title: string;
+  elements: SceneSvgElement[];
+}
+
+export {
+  SCENE_SVG_MAX_VIEWBOX,
+  SCENE_SVG_MIN_COORD,
+  SCENE_SVG_MAX_COORD,
+  SCENE_SVG_MAX_ELEMENTS,
+  SCENE_SVG_MAX_DEPTH,
+  SCENE_SVG_MAX_POINTS,
+  SCENE_SVG_MAX_PATH_LENGTH,
+  SCENE_SVG_MAX_TEXT_LENGTH,
+} from "./scene-svg-limits";
+
 export type SceneBlock =
   | { kind: "text"; text: string }
   | { kind: "grid"; width: number; height: number; coordinates?: boolean; cells: SceneGridMark[] }
   | { kind: "zones"; zones: SceneZone[] }
   | { kind: "inventory"; owners: { playerId: string; items: { label: string; count?: number; appearance?: { kind: "shape"; cells: SceneCell[] } | { kind: "card"; suit: string } }[] }[] }
-  | { kind: "table"; columns: string[]; rows: (string | number | null)[][] };
+  | { kind: "table"; columns: string[]; rows: (string | number | null)[][] }
+  | SceneSvgBlock;
 
 type SceneContext = { context?: SceneBlock };
 type SceneInventory = { inventory?: Extract<SceneBlock, { kind: "inventory" }> };
@@ -51,12 +122,18 @@ export interface SceneResult {
   outcome: CompetitionResult;
 }
 
-/** Only the House attaches identity, accepted speech, and the result receipt. */
+export interface SceneThinking {
+  actorId: string;
+  text: string;
+}
+
+/** Only the House attaches identity, accepted speech, thinking, and the result receipt. */
 export interface SceneMoment {
   id: string;
   ordinal: number;
   scene: SceneRecipe;
   speech?: SceneSpeech;
+  thinking?: SceneThinking;
   result?: SceneResult;
 }
 
@@ -80,6 +157,95 @@ const sceneInventorySchema = objectSchema({
   }, ["count", "appearance"])) })),
 });
 
+const svgCoord = { type: "number", minimum: SCENE_SVG_MIN_COORD, maximum: SCENE_SVG_MAX_COORD };
+const svgPositiveSize = { type: "number", exclusiveMinimum: 0, maximum: SCENE_SVG_MAX_VIEWBOX };
+const svgRadius = { type: "number", minimum: 0, maximum: SCENE_SVG_MAX_VIEWBOX };
+const svgUnit = { type: "number", minimum: 0, maximum: 1 };
+const svgPoint = objectSchema({ x: svgCoord, y: svgCoord });
+const svgPresentationProps = {
+  fill: { type: "string", minLength: 1, maxLength: 64 },
+  stroke: { type: "string", minLength: 1, maxLength: 64 },
+  strokeWidth: { type: "number", minimum: 0, maximum: 128 },
+  strokeDasharray: { type: "string", minLength: 1, maxLength: 64 },
+  strokeLinecap: { enum: ["butt", "round", "square"] },
+  strokeLinejoin: { enum: ["miter", "round", "bevel"] },
+  opacity: svgUnit,
+  fillOpacity: svgUnit,
+  strokeOpacity: svgUnit,
+  transform: { type: "string", minLength: 1, maxLength: 160 },
+  seatColorOf: idSchema,
+};
+const svgOptionalPresentation = Object.keys(svgPresentationProps);
+
+function buildSvgElementSchema(remainingDepth: number): object {
+  const leafVariants: object[] = [
+    objectSchema(
+      { ...svgPresentationProps, kind: { const: "rect" }, x: svgCoord, y: svgCoord, width: svgPositiveSize, height: svgPositiveSize, rx: svgRadius, ry: svgRadius },
+      [...svgOptionalPresentation, "rx", "ry"],
+    ),
+    objectSchema(
+      { ...svgPresentationProps, kind: { const: "circle" }, cx: svgCoord, cy: svgCoord, r: svgPositiveSize },
+      svgOptionalPresentation,
+    ),
+    objectSchema(
+      { ...svgPresentationProps, kind: { const: "ellipse" }, cx: svgCoord, cy: svgCoord, rx: svgPositiveSize, ry: svgPositiveSize },
+      svgOptionalPresentation,
+    ),
+    objectSchema(
+      { ...svgPresentationProps, kind: { const: "line" }, x1: svgCoord, y1: svgCoord, x2: svgCoord, y2: svgCoord },
+      svgOptionalPresentation,
+    ),
+    objectSchema(
+      { ...svgPresentationProps, kind: { const: "polyline" }, points: { ...list(svgPoint, 2), maxItems: SCENE_SVG_MAX_POINTS } },
+      svgOptionalPresentation,
+    ),
+    objectSchema(
+      { ...svgPresentationProps, kind: { const: "polygon" }, points: { ...list(svgPoint, 3), maxItems: SCENE_SVG_MAX_POINTS } },
+      svgOptionalPresentation,
+    ),
+    objectSchema(
+      { ...svgPresentationProps, kind: { const: "path" }, d: { type: "string", minLength: 1, maxLength: SCENE_SVG_MAX_PATH_LENGTH } },
+      svgOptionalPresentation,
+    ),
+    objectSchema(
+      {
+        ...svgPresentationProps,
+        kind: { const: "text" },
+        x: svgCoord,
+        y: svgCoord,
+        text: { type: "string", maxLength: SCENE_SVG_MAX_TEXT_LENGTH },
+        seatSymbolOf: idSchema,
+        seatNameOf: idSchema,
+        fontSize: { type: "number", minimum: 4, maximum: 256 },
+        fontWeight: { enum: ["normal", "medium", "semibold", "bold"] },
+        textAnchor: { enum: ["start", "middle", "end"] },
+        dominantBaseline: { enum: ["auto", "middle", "central", "hanging"] },
+      },
+      [...svgOptionalPresentation, "text", "seatSymbolOf", "seatNameOf", "fontSize", "fontWeight", "textAnchor", "dominantBaseline"],
+    ),
+  ];
+  if (remainingDepth > 0) {
+    leafVariants.push(
+      objectSchema(
+        {
+          ...svgPresentationProps,
+          kind: { const: "g" },
+          children: { ...list(buildSvgElementSchema(remainingDepth - 1), 1), maxItems: SCENE_SVG_MAX_ELEMENTS },
+        },
+        svgOptionalPresentation,
+      ),
+    );
+  }
+  return { oneOf: leafVariants };
+}
+
+export const sceneSvgBlockSchema = objectSchema({
+  kind: { const: "svg" },
+  viewBox: objectSchema({ width: svgPositiveSize, height: svgPositiveSize }),
+  title: { type: "string", minLength: 1, maxLength: SCENE_SVG_MAX_TEXT_LENGTH },
+  elements: { ...list(buildSvgElementSchema(SCENE_SVG_MAX_DEPTH), 1), maxItems: SCENE_SVG_MAX_ELEMENTS },
+});
+
 export const sceneBlockSchema = { oneOf: [
   objectSchema({ kind: { const: "text" }, text }),
   objectSchema({ kind: { const: "grid" }, width: gridSize, height: gridSize, coordinates: { type: "boolean" },
@@ -93,6 +259,7 @@ export const sceneBlockSchema = { oneOf: [
   }, ["value", "emphasis", "meter"]), 1) }),
   sceneInventorySchema,
   objectSchema({ kind: { const: "table" }, columns: list(idSchema, 1), rows: list(list({ type: ["string", "number", "null"] })) }),
+  sceneSvgBlockSchema,
 ] };
 
 const sceneHeader = { title: idSchema, backgroundAssetId: idSchema, playerLabels: list(objectSchema({ playerId: idSchema, label: idSchema })) };
@@ -112,10 +279,116 @@ export const sceneMomentSchema = objectSchema({
   scene: sceneRecipeSchema,
   speech: objectSchema({ speakerId: idSchema, previousSpeakerId: nullable(idSchema), channelKind: { enum: ["lobby", "group", "whisper"] },
     participants: ids, text: idSchema, addressedPlayerId: nullable(idSchema), replyToPlayerId: nullable(idSchema) }),
+  thinking: objectSchema({ actorId: idSchema, text: idSchema }),
   result: objectSchema({ orderedPlayerIds: ids, outcome: competitionResultSchema }),
-}, ["speech", "result"]);
+}, ["speech", "thinking", "result"]);
+
+const SVG_HEX_COLOR = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+const SVG_RGB_COLOR = /^rgba?\(\s*\d{1,3}%?\s*(?:,\s*\d{1,3}%?\s*,\s*\d{1,3}%?(?:\s*,\s*(?:0|1|0?\.\d+|\d{1,3}%))?|\s+\d{1,3}%?\s+\d{1,3}%?(?:\s*\/\s*(?:0|1|0?\.\d+|\d{1,3}%))?)\s*\)$/;
+const SVG_HSL_COLOR = /^hsla?\(\s*\d{1,3}(?:\.\d+)?(?:deg)?\s*(?:,\s*\d{1,3}(?:\.\d+)?%\s*,\s*\d{1,3}(?:\.\d+)?%(?:\s*,\s*(?:0|1|0?\.\d+|\d{1,3}%))?|\s+\d{1,3}(?:\.\d+)?%\s+\d{1,3}(?:\.\d+)?%(?:\s*\/\s*(?:0|1|0?\.\d+|\d{1,3}%))?)\s*\)$/;
+const SVG_SAFE_KEYWORDS = new Set(["none", "transparent", "currentColor"]);
+const SVG_DASHARRAY = /^\d+(?:\.\d+)?(?:[\s,]+\d+(?:\.\d+)?)*$/;
+const SVG_PATH_DATA = /^\s*[Mm][MmZzLlHhVvCcSsQqTtAa0-9.,+\-\s]*$/;
+const SVG_TRANSFORM_OP = /(translate|scale|rotate|skewX|skewY|matrix)\(\s*([^()]*)\s*\)/g;
+const SVG_UNSAFE_TEXT = /[<>]|javascript:|vbscript:|data:text\/html|[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/i;
+
+function isSafeSvgColor(value: string): boolean {
+  const trimmed = value.trim();
+  return SVG_SAFE_KEYWORDS.has(trimmed) || SVG_HEX_COLOR.test(trimmed) || SVG_RGB_COLOR.test(trimmed) || SVG_HSL_COLOR.test(trimmed);
+}
+
+function isSafeSvgTransform(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 160) return false;
+  let cursor = 0;
+  let count = 0;
+  SVG_TRANSFORM_OP.lastIndex = 0;
+  for (let match = SVG_TRANSFORM_OP.exec(trimmed); match !== null; match = SVG_TRANSFORM_OP.exec(trimmed)) {
+    const gap = trimmed.slice(cursor, match.index);
+    if (gap && !/^[\s,]+$/.test(gap)) return false;
+    cursor = match.index + match[0].length;
+    count++;
+    const fn = match[1]!;
+    const rawArgs = match[2]!.trim().split(/[\s,]+/).filter(Boolean);
+    const nums = rawArgs.map(Number);
+    if (nums.some(n => !Number.isFinite(n) || n < -SCENE_SVG_MAX_COORD || n > SCENE_SVG_MAX_COORD)) return false;
+    const validArity = fn === "translate" || fn === "scale" ? nums.length === 1 || nums.length === 2
+      : fn === "rotate" ? nums.length === 1 || nums.length === 3
+        : fn === "skewX" || fn === "skewY" ? nums.length === 1
+          : nums.length === 6;
+    if (!validArity) return false;
+  }
+  return count > 0 && cursor === trimmed.length;
+}
+
+function assertSvgFinite(value: number, label: string) {
+  if (!Number.isFinite(value)) throw new Error(`Scene svg ${label} must be finite`);
+}
+
+function assertSceneSvgBlock(block: SceneSvgBlock, roster: readonly string[]) {
+  assertSvgFinite(block.viewBox.width, "viewBox.width");
+  assertSvgFinite(block.viewBox.height, "viewBox.height");
+  if (!block.title.trim() || SVG_UNSAFE_TEXT.test(block.title)) {
+    throw new Error("Scene svg title must be safe non-empty text");
+  }
+  let elementCount = 0;
+  const walk = (elements: readonly SceneSvgElement[], depth: number) => {
+    if (depth > SCENE_SVG_MAX_DEPTH) throw new Error("Scene svg nesting exceeds maximum depth");
+    for (const el of elements) {
+      if (++elementCount > SCENE_SVG_MAX_ELEMENTS) throw new Error("Scene svg exceeds maximum element count");
+      if (el.fill !== undefined && !isSafeSvgColor(el.fill)) throw new Error("Scene svg fill must be a safe color");
+      if (el.stroke !== undefined && !isSafeSvgColor(el.stroke)) throw new Error("Scene svg stroke must be a safe color");
+      if (el.strokeWidth !== undefined) assertSvgFinite(el.strokeWidth, "strokeWidth");
+      if (el.strokeDasharray !== undefined && !SVG_DASHARRAY.test(el.strokeDasharray.trim())) throw new Error("Scene svg strokeDasharray is invalid");
+      if (el.opacity !== undefined) assertSvgFinite(el.opacity, "opacity");
+      if (el.fillOpacity !== undefined) assertSvgFinite(el.fillOpacity, "fillOpacity");
+      if (el.strokeOpacity !== undefined) assertSvgFinite(el.strokeOpacity, "strokeOpacity");
+      if (el.transform !== undefined && !isSafeSvgTransform(el.transform)) throw new Error("Scene svg transform is invalid");
+      if (el.seatColorOf !== undefined && !roster.includes(el.seatColorOf)) throw new Error("Scene svg seatColorOf is outside the frozen roster");
+      switch (el.kind) {
+        case "rect":
+          assertSvgFinite(el.x, "rect.x"); assertSvgFinite(el.y, "rect.y");
+          assertSvgFinite(el.width, "rect.width"); assertSvgFinite(el.height, "rect.height");
+          if (el.rx !== undefined) assertSvgFinite(el.rx, "rect.rx");
+          if (el.ry !== undefined) assertSvgFinite(el.ry, "rect.ry");
+          break;
+        case "circle":
+          assertSvgFinite(el.cx, "circle.cx"); assertSvgFinite(el.cy, "circle.cy"); assertSvgFinite(el.r, "circle.r");
+          break;
+        case "ellipse":
+          assertSvgFinite(el.cx, "ellipse.cx"); assertSvgFinite(el.cy, "ellipse.cy");
+          assertSvgFinite(el.rx, "ellipse.rx"); assertSvgFinite(el.ry, "ellipse.ry");
+          break;
+        case "line":
+          assertSvgFinite(el.x1, "line.x1"); assertSvgFinite(el.y1, "line.y1");
+          assertSvgFinite(el.x2, "line.x2"); assertSvgFinite(el.y2, "line.y2");
+          break;
+        case "polyline":
+        case "polygon":
+          for (const pt of el.points) { assertSvgFinite(pt.x, `${el.kind}.x`); assertSvgFinite(pt.y, `${el.kind}.y`); }
+          break;
+        case "path":
+          if (!SVG_PATH_DATA.test(el.d)) throw new Error("Scene svg path data contains unsupported commands");
+          break;
+        case "text":
+          assertSvgFinite(el.x, "text.x"); assertSvgFinite(el.y, "text.y");
+          if (el.fontSize !== undefined) assertSvgFinite(el.fontSize, "text.fontSize");
+          if (el.seatSymbolOf !== undefined && !roster.includes(el.seatSymbolOf)) throw new Error("Scene svg seatSymbolOf is outside the frozen roster");
+          if (el.seatNameOf !== undefined && !roster.includes(el.seatNameOf)) throw new Error("Scene svg seatNameOf is outside the frozen roster");
+          if (el.text !== undefined && SVG_UNSAFE_TEXT.test(el.text)) throw new Error("Scene svg text contains unsafe content");
+          if (!el.text?.trim() && !el.seatSymbolOf && !el.seatNameOf) throw new Error("Scene svg text requires visible content or a seat binding");
+          break;
+        case "g":
+          walk(el.children, depth + 1);
+          break;
+      }
+    }
+  };
+  walk(block.elements, 0);
+}
 
 function assertSceneBlock(block: SceneBlock | undefined, roster: readonly string[]) {
+  if (block?.kind === "svg") assertSceneSvgBlock(block, roster);
   if (block?.kind === "grid") {
     const coordinates = new Set<string>();
     for (const cell of block.cells) {
@@ -170,6 +443,25 @@ export function validateSceneMoment(value: unknown, roster: readonly string[], a
       throw new Error("Conversation participant inventory requires an accepted participant");
     }
     if (moment.scene.playerLabels?.some(({ playerId }) => !participants.includes(playerId))) throw new Error("Conversation player labels require an accepted participant");
+  }
+  if (moment.thinking) {
+    if (!roster.includes(moment.thinking.actorId)) {
+      throw new Error("Scene thinking actor is outside the frozen roster");
+    }
+    if (!moment.thinking.text.trim()) {
+      throw new Error("Scene thinking text must be non-empty");
+    }
+    if (moment.scene.kind === "conversation") {
+      if (!moment.speech || moment.thinking.actorId !== moment.speech.speakerId) {
+        throw new Error("Conversation thinking actor must match the accepted speaker");
+      }
+    } else if (moment.scene.kind === "play") {
+      if (!moment.scene.actorId || moment.thinking.actorId !== moment.scene.actorId) {
+        throw new Error("Play thinking requires a matching scene actor");
+      }
+    } else {
+      throw new Error("Scene thinking is only valid on conversation and actor-owned play moments");
+    }
   }
   if (moment.result) {
     const { orderedPlayerIds, outcome } = moment.result;

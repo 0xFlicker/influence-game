@@ -8,7 +8,13 @@ import { isViewerGame } from "./game-visibility.js";
 
 export async function readAudioPublication(db: Pick<DrizzleDB,"select">, id: string, audience: ProductionAudience, thinking: boolean, producer = false, versionIds?: readonly string[]): Promise<PublishedAudioTrack | null> {
   const [game] = await db.select().from(schema.games).where(or(eq(schema.games.id, id), eq(schema.games.slug, id)));
-  if (!game || !isViewerGame(producer ? {...game, hiddenAt: null} : game) || (game.gameKind === "werewolf" ? audience === "public" : audience !== "public") || audience === "mystery" && thinking) return null;
+  if (!game) return null;
+  if (game.gameKind === "puzzler") {
+    if (!producer) return null;
+    if ((audience !== "public" && audience !== "omniscient") || (audience === "public" && thinking)) return null;
+  } else if (!isViewerGame(producer ? {...game, hiddenAt: null} : game) || (game.gameKind === "werewolf" ? audience === "public" : audience !== "public") || audience === "mystery" && thinking) {
+    return null;
+  }
   if (versionIds?.length === 0) return null;
   const pinnedTracks = versionIds ? await db.select({trackId: schema.gameAudioClips.trackId}).from(schema.gameAudioVersions)
     .innerJoin(schema.gameAudioClips, eq(schema.gameAudioVersions.clipId, schema.gameAudioClips.id))

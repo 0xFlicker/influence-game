@@ -23,6 +23,7 @@ export const PERSONAS: PersonaOption[] = [
   { key: "martyr", name: "Martyr", icon: "\uD83D\uDD4A\uFE0F", description: "Sacrifices position to protect allies. Earns jury sympathy." },
 ];
 
-export function getPersonaLabel(key: PersonaKey | null | undefined): string {
+export function getPersonaLabel(key: PersonaKey | string | null | undefined): string {
+  if (key === "broker") return "Broker";
   return PERSONAS.find((persona) => persona.key === key)?.name ?? "Agent";
 }

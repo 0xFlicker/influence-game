@@ -1,0 +1,154 @@
+{
+  "version": 1,
+  "provider": "ACE Music V1 Flash",
+  "sourceSelection": "Locally generated instrumental tracks via acemusic 0.1.0 (MLX), starting at 0:00.",
+  "processing": "Two-pass FFmpeg loudnorm I=-20 LUFS, TP=-2 dBTP, LRA=11; MP3 160 kbps stereo 48 kHz, no embedded cover art.",
+  "tracks": [
+    {
+      "id": "rules-intro-v1",
+      "title": "House Briefing",
+      "phases": [
+        "rules",
+        "briefing"
+      ],
+      "source": "rules-intro-v1.flac",
+      "sourceSha256": "37270e59d2450369411cbb11515e298291994d3595b14caba29b29e2caaa53f9",
+      "acemusicId": "efe8f37482da460181cb2af216757e60",
+      "seed": 101,
+      "plan": {
+        "caption": "A whimsical and adventurous orchestral piece begins with playful pizzicato strings and a bright celeste playing a jaunty melody over light piano arpeggios. The arrangement gradually builds, introducing more layers of plucked string instruments like violins and cellos to create a rich, cinematic texture reminiscent of an animated film score or video game soundtrack. The middle section shifts dynamically, featuring soaring legato string passages that carry the main theme before returning to the initial playful motifs. A brief, grand piano interlude adds a touch of magic before the full orchestra swells again for a powerful and conclusive finish, ending on a final sustained chord followed by silence.",
+        "bpm": 107,
+        "keyscale": "D minor",
+        "timesignature": "4",
+        "duration": 150,
+        "language": "zxx"
+      },
+      "durationSeconds": 149.88,
+      "file": "rules-intro-v1.mp3",
+      "bytes": 2998605,
+      "sha256": "def59d5128ea0e3031fe74e2ae30ec64cb6d82c95934208dbde411a2c63df876",
+      "normalization": {
+        "input_i": "-16.00",
+        "input_tp": "-2.11",
+        "input_lra": "3.20",
+        "input_thresh": "-26.12",
+        "output_i": "-19.95",
+        "output_tp": "-6.05",
+        "output_lra": "3.30",
+        "output_thresh": "-30.06",
+        "normalization_type": "linear",
+        "target_offset": "-0.05"
+      }
+    },
+    {
+      "id": "conversation-v1",
+      "title": "Parlor Gambit",
+      "phases": [
+        "conversation",
+        "lobby",
+        "group",
+        "whisper"
+      ],
+      "source": "conversation-v1.flac",
+      "sourceSha256": "e5742c7164dc6cab50da8398a078ae3d844a15c5cf013808cf727235868b243f",
+      "acemusicId": "d1b1cdf0ef0647458edb885b5d1aad25",
+      "seed": 202,
+      "plan": {
+        "caption": "A gentle, whimsical instrumental piece driven by a soft, felt-like piano playing delicate arpeggios and chordal melodies. A warm string section enters with sustained notes before being joined by pizzicato cello that adds a light, playful rhythmic bounce. The arrangement builds through layering these elements to create a calm, reflective atmosphere reminiscent of an animated film score or a lullaby for a peaceful scene. The track features brief dynamic shifts and melodic interludes where twinkling chimes add a magical touch over the core piano theme.",
+        "bpm": 91,
+        "keyscale": "D minor",
+        "timesignature": "4",
+        "duration": 150,
+        "language": "unknown"
+      },
+      "durationSeconds": 149.04,
+      "file": "conversation-v1.mp3",
+      "bytes": 2981805,
+      "sha256": "f5334b0cdf87390058212eb30982d4905710eb4f619c2db41ebd513b498d927d",
+      "normalization": {
+        "input_i": "-16.00",
+        "input_tp": "-0.41",
+        "input_lra": "6.60",
+        "input_thresh": "-26.20",
+        "output_i": "-19.97",
+        "output_tp": "-4.38",
+        "output_lra": "6.60",
+        "output_thresh": "-30.17",
+        "normalization_type": "linear",
+        "target_offset": "-0.03"
+      }
+    },
+    {
+      "id": "strategy-play-v2",
+      "title": "Calculated Move",
+      "phases": [
+        "play",
+        "board"
+      ],
+      "source": "strategy-play-v2.flac",
+      "sourceSha256": "7bb02fe735e6a24054c13fcf82228140539200eb7e149dd6ed3e969a7825fcfe",
+      "acemusicId": "d5a9bb48aa3f45d3b74cd5e32593531c",
+      "seed": 307,
+      "plan": {
+        "caption": "An upbeat and quirky instrumental piece driven by a lively piano trio with distinct Latin and tango influences. The track opens with playful marimba arpeggios over an upright bass before launching into a full-band arrangement featuring rhythmic acoustic guitar strumming, syncopated piano chords, and a driving rhythm section punctuated by crisp bongos or congas. The composition moves through various dynamic sections, including brief melodic interludes where woodwinds like clarinet add color to the harmony. A percussive breakdown highlights syncopated hand claps and short, staccato phrases from the piano and bass, culminating in a return to the main theme before ending on a final, definitive chord followed by silence.",
+        "bpm": 111,
+        "keyscale": "D minor",
+        "timesignature": "4",
+        "duration": 150,
+        "language": "unknown"
+      },
+      "durationSeconds": 149.8,
+      "file": "strategy-play-v2.mp3",
+      "bytes": 2997165,
+      "sha256": "6d794eb0bab093a7f91d89cb19d3e099e5bfa5c0efee272e12eaa27ef713bc73",
+      "normalization": {
+        "input_i": "-16.00",
+        "input_tp": "-0.34",
+        "input_lra": "4.00",
+        "input_thresh": "-26.16",
+        "output_i": "-19.99",
+        "output_tp": "-4.33",
+        "output_lra": "4.10",
+        "output_thresh": "-30.15",
+        "normalization_type": "linear",
+        "target_offset": "-0.01"
+      }
+    },
+    {
+      "id": "results-v1",
+      "title": "Final Standing",
+      "phases": [
+        "results",
+        "winner"
+      ],
+      "source": "results-v1.flac",
+      "sourceSha256": "7a18b289e8a8d04aea7a7ba68f08b35b70098dfb54cae4f529a7944f419ea0cb",
+      "acemusicId": "244743dd9a4f4d1ea0d3287fdeb6c16a",
+      "seed": 404,
+      "plan": {
+        "caption": "A delicate and cinematic orchestral piece begins with gentle piano arpeggios under a soaring string melody carried by violins and cellos. The arrangement builds into an epic, sweeping climax featuring powerful brass fanfares, crashing cymbals, and full orchestral swells that convey a sense of grand adventure or fantasy. Following this peak, the music gracefully subsides to a more intimate section led by flowing piano before building once again towards another majestic crescendo. The track concludes softly, returning to the initial gentle piano theme which fades out gracefully.",
+        "bpm": 111,
+        "keyscale": "D major",
+        "timesignature": "4",
+        "duration": 95,
+        "language": "zxx"
+      },
+      "durationSeconds": 94.52,
+      "file": "results-v1.mp3",
+      "bytes": 1891725,
+      "sha256": "4b0de44fb918deab17fdab016f94ba5a8249f24cfba4e9630488fee93f1bbda8",
+      "normalization": {
+        "input_i": "-16.04",
+        "input_tp": "-0.90",
+        "input_lra": "14.90",
+        "input_thresh": "-26.89",
+        "output_i": "-20.23",
+        "output_tp": "-4.36",
+        "output_lra": "12.40",
+        "output_thresh": "-30.87",
+        "normalization_type": "dynamic",
+        "target_offset": "0.23"
+      }
+    }
+  ]
+}

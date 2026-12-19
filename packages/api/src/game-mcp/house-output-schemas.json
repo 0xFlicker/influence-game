@@ -6580,6 +6580,144 @@
         "additionalProperties": false,
         "type": "object",
         "properties": {
+          "schemaVersion": {
+            "type": "number",
+            "const": 1
+          },
+          "game": {
+            "type": "object",
+            "properties": {
+              "gameKind": {
+                "type": "string",
+                "const": "puzzler"
+              },
+              "status": {
+                "$ref": "#/definitions/GameStatus"
+              },
+              "createdAt": {
+                "type": "string"
+              },
+              "href": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "slug": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "createdAt",
+              "gameKind",
+              "href",
+              "id",
+              "slug",
+              "status"
+            ]
+          },
+          "audience": {
+            "type": "string",
+            "const": "omniscient"
+          },
+          "contentTrust": {
+            "type": "string",
+            "const": "untrusted_game_authored"
+          },
+          "gameKind": {
+            "type": "string",
+            "const": "puzzler"
+          },
+          "position": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            }
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "sequence": {
+                  "type": "number"
+                },
+                "slot": {
+                  "type": "string"
+                },
+                "kind": {
+                  "enum": [
+                    "action",
+                    "speech"
+                  ],
+                  "type": "string"
+                },
+                "actorId": {
+                  "type": "string"
+                },
+                "actorName": {
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "actorId",
+                "actorName",
+                "kind",
+                "sequence",
+                "slot",
+                "text"
+              ]
+            }
+          },
+          "availability": {
+            "enum": [
+              "available",
+              "not_captured"
+            ],
+            "type": "string"
+          },
+          "effectiveLimit": {
+            "type": "number",
+            "default": 20
+          },
+          "nextCursor": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "followUps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/HouseFollowUp"
+            }
+          }
+        },
+        "required": [
+          "audience",
+          "availability",
+          "contentTrust",
+          "effectiveLimit",
+          "entries",
+          "game",
+          "gameKind",
+          "nextCursor",
+          "position",
+          "schemaVersion"
+        ]
+      },
+      {
+        "additionalProperties": false,
+        "type": "object",
+        "properties": {
           "audience": {
             "type": "string",
             "const": "omniscient"
@@ -7178,6 +7316,16 @@
           "gameIdOrSlug"
         ]
       },
+      "GameStatus": {
+        "enum": [
+          "cancelled",
+          "completed",
+          "in_progress",
+          "suspended",
+          "waiting"
+        ],
+        "type": "string"
+      },
       "WerewolfAction": {
         "enum": [
           "attack",
@@ -7244,16 +7392,6 @@
         "enum": [
           "influence",
           "werewolf"
-        ],
-        "type": "string"
-      },
-      "GameStatus": {
-        "enum": [
-          "cancelled",
-          "completed",
-          "in_progress",
-          "suspended",
-          "waiting"
         ],
         "type": "string"
       },

@@ -73,7 +73,7 @@ echo "Packaged browse indexes built and verified against the isolated database"
 
 # Exercise the packaged Fargate entry point on the migrated, empty database.
 # No admission exists, so a named delivery must complete without starting work.
-for kind in puzzler_build puzzler_portable_package puzzler_presentation_feedback puzzler_replay; do
+for kind in puzzler_build puzzler_portable_package puzzler_replay; do
   output="$(docker run --rm --network "$scope" -e DATABASE_URL="$fixture_database_url" \
     -e INFLUENCE_API_ROLE=game-worker -e JOB_KIND="$kind" -e JOB_TARGET_ID=image-check \
     --entrypoint bun "$image" dist/run-job.js)"

@@ -1,185 +1,377 @@
-import { expect, mock, test } from "bun:test";
-import { fileURLToPath } from "node:url";
-import { useImperativeHandle, useLayoutEffect, useSyncExternalStore, type Ref } from "react";
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { Window } from "happy-dom";
-import { AdminSessionProvider } from "../app/admin/admin-session";
-import type { ViewedMoment } from "../components/games/puzzler/puzzler-movie";
-import type { PuzzlerSource } from "../lib/puzzler-api";
-import { setApiBase } from "../lib/api";
+import { AdminSessionProvider } from "@/app/admin/admin-session";
+import { setApiBase } from "@/lib/api";
+import type { PuzzlerBuildList, PuzzlerRecordingSummary, PuzzlerSource, PuzzlerVersion } from "@/lib/puzzler-api";
+import { PuzzlerPresentationStudio } from "@/components/games/puzzler/puzzler-presentation-studio";
 
-test("Puzzlemaster reviews an exact moment, retries paid feedback, compares, publishes and restores across recordings", async () => {
-  // Keep route and playback mocks out of other web tests. The render proof runs the real movie separately.
-  if (process.env.PUZZLER_EDITOR_TEST_CHILD !== "1") {
-    const child = Bun.spawn([process.execPath, "test", fileURLToPath(import.meta.url)], {
-      env: { ...process.env, PUZZLER_EDITOR_TEST_CHILD: "1" }, stdout: "pipe", stderr: "pipe",
-    });
-    const [stdout, stderr, code] = await Promise.all([
-      new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
-    ]);
-    if (code) throw new Error(stdout + stderr);
-    return;
+const routerCalls: string[] = [];
+let mockSearchParams = new URLSearchParams();
+
+mock.module("next/navigation", () => ({
+  useRouter: () => ({ push: (href: string) => { routerCalls.push(href); }, replace: (href: string) => { routerCalls.push(href); } }),
+  useSearchParams: () => mockSearchParams,
+  usePathname: () => "/admin/puzzler/games/poisoned-chalice/presentation",
+}));
+
+const globals = [
+  "window", "document", "navigator", "localStorage", "Element", "HTMLElement", "Node",
+  "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "ResizeObserver",
+] as const;
+const saved = new Map(globals.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+const originalFetch = globalThis.fetch;
+
+let dom: Window;
+let client: QueryClient;
+
+beforeEach(() => {
+  routerCalls.length = 0;
+  mockSearchParams = new URLSearchParams();
+  dom = new Window({ url: "http://localhost:3001/admin/puzzler/games/poisoned-chalice/presentation" });
+  const bindings = {
+    getComputedStyle: dom.getComputedStyle.bind(dom),
+    requestAnimationFrame: dom.requestAnimationFrame.bind(dom),
+    cancelAnimationFrame: dom.cancelAnimationFrame.bind(dom),
+  };
+  for (const key of globals) {
+    Object.defineProperty(globalThis, key, { configurable: true, value: Reflect.get(bindings, key) ?? dom[key] });
   }
-  const dom = new Window({url: "http://localhost:3001/admin/puzzler/editor/match?revision=sha256%3Aoriginal&moment=event-4-2"});
-  for (const key of ["window", "document", "navigator", "localStorage", "Element", "HTMLElement", "Node", "Event", "CustomEvent"] as const) {
-    Object.defineProperty(globalThis, key, { configurable: true, value: dom[key] });
-  }
-  const go = (href: string) => { window.history.replaceState(null, "", href); window.dispatchEvent(new Event("popstate")); };
-  const subscribe = (fn: () => void) => { window.addEventListener("popstate", fn); return () => window.removeEventListener("popstate", fn); };
-  mock.module("next/navigation", () => ({
-    usePathname: () => window.location.pathname,
-    useSearchParams: () => new URLSearchParams(useSyncExternalStore(subscribe, () => window.location.search)),
-    useRouter: () => ({replace: go, push: go}),
-  }));
-  mock.module("@/components/games/puzzler/puzzler-player", () => ({
-    PuzzlerPlayer: function Player({source, selectedIds, onMoment, playerRef, initialFrame}: {
-      source: PuzzlerSource; selectedIds: string[]; onMoment: (value: ViewedMoment | null) => void;
-      playerRef: Ref<{getCurrentFrame: () => number}>; initialFrame: number;
-    }) {
-      const momentId = selectedIds?.[0] ?? source.moments[0]!.id;
-      useImperativeHandle(playerRef, () => ({getCurrentFrame: () => 24}));
-      useLayoutEffect(() => {
-        onMoment({momentId, sourceDigest: source.sourceDigest});
-        return () => onMoment(null);
-      }, [momentId, source.sourceDigest, onMoment]);
-      return <div>{source.sourceDigest} · {momentId} · {initialFrame}</div>;
-    },
-  }));
-  const {PresentationEditor} = await import("../components/games/puzzler/presentation-editor");
-  const {PuzzlerStudio} = await import("../components/games/puzzler/puzzler-admin");
-  const client = new QueryClient({defaultOptions: {queries: {retry: false}}});
-  const api = "/api/admin/puzzler";
-  const editions = api + "/matches/match/presentation-revisions";
-  const paid: unknown[] = [], changes: unknown[] = [];
-  let active = "original", generation = 0, proposal = false, denied = false, discarded = false;
-  const index = () => ({
-    active, generation, versionDigest: "version",
-    revisions: ["original", ...proposal ? ["r1"] : [], ...generation ? ["r2"] : [], ...generation > 2 && !discarded ? ["r3"] : []].map(id => ({
-      id, label: id === "original" ? "Original" : "Edit " + id, published: id === active,
-      everPublished: id !== "r3" && (id !== "r1" || generation > 1), sourceDigest: "sha256:" + id,
-    })),
-  });
-  const job = () => ({id: "job", gameId: "match", versionDigest: "version", sourceDigest: "sha256:original",
-    baseRevision: "original", momentId: "event-4-2", feedback: "Emphasize the score.", createdAt: "2026-12-12T10:00:00Z",
-    audience: "combined", submissions: 1, estimatedCostUsd: .2, status: proposal ? "ready" : "queued", revisionId: proposal ? "r1" : null,
-  });
+  Object.defineProperty(dom.document, "fonts", { configurable: true, value: { ready: Promise.resolve() } });
   setApiBase("");
-  globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = new URL(String(input), window.location.origin);
-    const path = url.pathname;
-    if (denied) return Response.json({error: "Unavailable"}, {status: 403});
-    if (path === api + "/library") return Response.json({versions: [{title: "The Vault", version: 2, digest: "version"}]});
-    if (path === api + "/versions/version/recordings") return Response.json({matches: ["match", "second"].map(gameId =>
-      ({gameId, name: gameId, status: "completed", createdAt: job().createdAt}))});
-    if (path === api + "/versions/version/feedback") return Response.json({jobs: paid.length > 1 ? [job()] : [], unreadable: 1});
-    if (path === api + "/feedback") {
-      paid.push(JSON.parse(String(init?.body)));
-      if (paid.length === 1) throw new Error("Interrupted");
-      return Response.json(job());
-    }
-    if (path === editions) return Response.json(index());
-    if (path === editions + "/discard") {
-      changes.push(JSON.parse(String(init?.body)));
-      discarded = true;
-      return Response.json(index());
-    }
-    if (path === editions + "/publish") {
-      const body = JSON.parse(String(init?.body));
-      changes.push(body);
-      if (!generation) {
-        active = "r2";
-        generation++;
-        return Response.json({error: "The publication changed."}, {status: 409});
-      }
-      active = body.revisionId;
-      generation++;
-      return Response.json(index());
-    }
-    if (path === "/api/puzzler/match/source") {
-      const revision = url.searchParams.get("revision")?.replace("sha256:", "") ?? active;
-      return Response.json({gameId: "match", status: "completed", seats: [], audience: {kind: url.searchParams.get("audience")},
-        versionDigest: "version", sourceDigest: "sha256:" + revision, moments: [
-          {id: "event-4-1", ordinal: 1, scene: {kind: "play", action: "Reveal"}},
-          {id: "event-4-2", ordinal: 2, scene: {kind: "play", action: "Score", title: revision}},
-        ]});
-    }
-    throw new Error("Unexpected URL " + url.href);
-  }, {preconnect: globalThis.fetch.preconnect}) as typeof fetch;
-  try {
-    const view = render(<QueryClientProvider client={client}><AdminSessionProvider scope="operator">
-      <PresentationEditor gameId="match" />
-    </AdminSessionProvider></QueryClientProvider>);
-    const click = async (text: string) => fireEvent.click(await view.findByRole("button", {name: text}));
-    const change = (label: string, value: string) => fireEvent.change(view.getByLabelText(label), {target: {value}});
-    await view.findByText("sha256:original · event-4-2 · 0");
-    expect(view.getByText(/Publishing updates past and future matches of The Vault v2/)).toBeTruthy();
-    fireEvent.input(view.getByLabelText("Feedback on this moment"), {target: {value: "Emphasize the score."}});
-    fireEvent.input(view.getByLabelText("Revision budget · USD"), {target: {value: "1.5"}});
-    await click("Propose presentation change");
-    await click("Retry same request");
-    await view.findByText("Queued");
-    expect(view.getByText("One failed request could not load its saved feedback.")).toBeTruthy();
-    expect(paid).toHaveLength(2);
-    expect(paid[0]).toEqual(paid[1]);
-    expect(paid[0]).toEqual({requestId: expect.any(String), audience: "combined", baseRevision: "original",
-      gameId: "match", versionDigest: "version", sourceDigest: "sha256:original", momentId: "event-4-2",
-      feedback: job().feedback, maxBuildCostUsd: 1.5});
-    proposal = true;
-    await click("Refresh activity");
-    expect((await view.findByRole("link", {name: "Review proposal"})).getAttribute("href")).toBe(
-      "/admin/puzzler/editor/match?moment=event-4-2&revision=r1&audience=combined");
-    change("Presentation", "r1");
-    await view.findByText("sha256:r1 · event-4-2 · 0");
-    expect(view.getByText("1 changed moment")).toBeTruthy();
-    await click("Published");
-    await view.findByText("sha256:original · event-4-2 · 24");
-    await click("Proposed");
-    await view.findByText("sha256:r1 · event-4-2 · 24");
-    await click("Publish presentation for The Vault v2");
-    await click("Confirm publication");
-    await view.findByText(/Another operator changed/);
-    expect(changes).toHaveLength(1);
-    await click("Published");
-    await view.findByText("sha256:r2 · event-4-2 · 24");
-    await click("Proposed");
-    await click("Publish presentation for The Vault v2");
-    await click("Confirm publication");
-    await view.findByText("Published for every recording of The Vault v2.");
-    expect(changes).toEqual([0, 1].map(expectedGeneration => ({revisionId: "r1", expectedGeneration,
-      expectedVersionDigest: "version", sourceDigest: "sha256:r1"})));
-    change("Presentation", "original");
-    await click("Restore presentation for The Vault v2");
-    await click("Confirm restore");
-    await waitFor(() => expect(changes[2]).toEqual({revisionId: "original", sourceDigest: "sha256:original", expectedVersionDigest: "version", expectedGeneration: 2}));
-    await view.findByText("Published for every recording of The Vault v2.");
-    change("Presentation", "r3");
-    await click("Discard proposal");
-    await click("Confirm discard");
-    await view.findByText("Proposal discarded.");
-    expect(changes[3]).toEqual({revisionId: "r3", sourceDigest: "sha256:r3", expectedVersionDigest: "version", expectedGeneration: 3});
-    change("Preview audience", "public");
-    await view.findByText("Switch to All agent perspectives to edit or publish.");
-    expect(view.queryByText("Feedback on this moment")).toBeNull();
-    change("Example recording", "second");
-    expect(window.location.pathname + window.location.search).toBe("/admin/puzzler/editor/second?revision=original&audience=public");
-    denied = true;
-    await click("Refresh activity");
-    await view.findByText(/Access to this presentation has changed/);
-    expect(view.queryByText("Emphasize the score.")).toBeNull();
-    view.unmount();
-    denied = false;
-    const studio = render(<QueryClientProvider client={client}><AdminSessionProvider scope="producer">
-      <PuzzlerStudio gameId="match" />
-    </AdminSessionProvider></QueryClientProvider>);
-    const link = async () => (await studio.findByRole("link", {name: "Edit this moment"})).getAttribute("href");
-    expect(await link()).toBe("/admin/puzzler/editor/match?moment=event-4-1&revision=sha256%3Aoriginal&audience=combined");
-    fireEvent.click(studio.getByRole("checkbox", {name: "2 Score"}));
-    fireEvent.click(studio.getByText("Selected cut · 1"));
-    expect(await link()).toBe("/admin/puzzler/editor/match?moment=event-4-2&revision=sha256%3Aoriginal&audience=combined");
-  } finally {
-    cleanup();
-    client.clear();
-    dom.close();
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+});
+
+afterEach(async () => {
+  await client.cancelQueries();
+  await act(async () => cleanup());
+  client.clear();
+  dom.close();
+  globalThis.fetch = originalFetch;
+  for (const key of globals) {
+    const desc = saved.get(key);
+    if (desc) Object.defineProperty(globalThis, key, desc);
+    else Reflect.deleteProperty(globalThis, key);
   }
+});
+
+const version: PuzzlerVersion = {
+  digest: "sha256:" + "a".repeat(64),
+  competitionId: "comp-1",
+  slug: "poisoned-chalice",
+  title: "Poisoned Chalice",
+  version: 2,
+  status: "qualified",
+  checked: true,
+  checkedOutcome: { kind: "ranking" },
+  playerCount: 2,
+  criteriaId: "chalice-score",
+  tiePolicyId: "chalice-order",
+};
+
+const match: PuzzlerRecordingSummary = {
+  gameId: "game-1",
+  name: "Match 1",
+  status: "completed",
+  head: 12,
+  failure: null,
+  createdAt: "2026-12-17T20:00:00Z",
+  canRelease: false,
+};
+
+const source: PuzzlerSource = {
+  gameId: "game-1",
+  versionDigest: version.digest,
+  rendererDigest: "sha256:" + "b".repeat(64),
+  sourceDigest: "sha256:" + "c".repeat(64),
+  audience: { kind: "combined" },
+  status: "completed",
+  seats: [
+    { id: "p1", name: "Shemo Zara", avatarUrl: null, fullBodyReferenceUrl: null },
+    { id: "p2", name: "Tabark", avatarUrl: null, fullBodyReferenceUrl: null },
+  ],
+  moments: [
+    { id: "event-1-1", ordinal: 1, scene: { kind: "rules", title: "Poisoned Chalice", rules: ["Two cups are placed."] } },
+    { id: "event-2-1", ordinal: 2, scene: { kind: "play", title: "Round 1", action: "Offer", actorId: "p1", text: "Shemo places two cups." } },
+  ],
+};
+
+test("PuzzlerPresentationStudio uses zero native selects, collects editable/removable annotation pills in the bottom composer, and submits one unified presentation edit", async () => {
+  const postedBodies: unknown[] = [];
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/presentation-revisions")) {
+      return Response.json({
+        versionDigest: version.digest,
+        active: "original",
+        generation: 0,
+        revisions: [{ id: "original", label: "Original", sourceDigest: source.sourceDigest, published: true, everPublished: true }],
+      });
+    }
+    if (url.includes("/api/puzzler/game-1/source")) {
+      return Response.json(source);
+    }
+    if (url.includes("/moment-snapshot")) {
+      return new Response(null, { status: 204 });
+    }
+    if (url.includes("/api/admin/puzzler/builds")) {
+      const list: PuzzlerBuildList = {
+        builds: [],
+        available: true,
+        model: "openai:gpt-6.3-astra",
+        eligibleModels: [
+          { catalogId: "openai:gpt-6.3-astra", modelId: "gpt-6.3-astra", displayName: "OpenAI gpt-6.3-astra", providerProfileId: "openai", supportsImageInput: true },
+        ],
+        defaultModels: {
+          planning: "openai:gpt-6.3-astra",
+          engine: "openai:gpt-6.3-astra",
+          rendering: "openai:gpt-6.3-astra",
+          validator: "openai:gpt-6.3-astra",
+        },
+        defaultReasoning: { planning: "medium", engine: "medium", rendering: "medium", validator: "medium" },
+      };
+      return Response.json(list);
+    }
+    if (url.includes("/api/admin/puzzler/presentation-edits") && init?.method === "POST") {
+      postedBodies.push(JSON.parse(String(init.body)));
+      return Response.json({
+        id: "edit-build-42",
+        kind: "presentation_edit",
+        stage: "authoring",
+        createdAt: new Date().toISOString(),
+        versionDigest: version.digest,
+        brief: "Show both cups",
+        seatCount: 2,
+        outcome: { kind: "ranking" },
+        backgroundId: "influence/rooms-v1/lobby",
+        maxBuildAttempts: 3,
+        attempt: 0,
+        estimatedCostUsd: 0,
+        unpricedAttempts: 0,
+      }, { status: 202 });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  }, { preconnect: originalFetch.preconnect });
+
+  const mounted = render(
+    <QueryClientProvider client={client}>
+      <AdminSessionProvider scope="op-1">
+        <PuzzlerPresentationStudio slug="poisoned-chalice" version={version} matches={[match]} builds={[]} />
+      </AdminSessionProvider>
+    </QueryClientProvider>,
+  );
+
+  await waitFor(() => expect(mounted.getByRole("button", { name: /Annotate & mark up/i })).toBeDefined());
+  // Strictly zero raw HTML <select> elements anywhere in the studio!
+  expect(mounted.container.querySelectorAll("select")).toHaveLength(0);
+
+  // Switch to moment #2 and open the annotation modal.
+  fireEvent.click(mounted.getByRole("button", { name: /#2/i }));
+  fireEvent.click(mounted.getByRole("button", { name: /Annotate & mark up \(#2\)/i }));
+  await waitFor(() => expect(mounted.getByRole("dialog", { name: /Annotate moment 2/i })).toBeDefined());
+
+  // Add a note for moment #2 and save -> drops as an annotation pill in the bottom composer!
+  const modalNote = mounted.getByLabelText(/Annotation note for Moment #2/i);
+  fireEvent.focus(modalNote);
+  fireEvent.input(modalNote, { target: { value: "Show both face-down cups clearly here." } });
+  fireEvent.click(mounted.getByRole("button", { name: "Add annotation" }));
+
+  await waitFor(() => expect(mounted.getByText(/Show both face-down cups clearly here\./)).toBeDefined());
+
+  // Clicking the pill re-opens the modal to edit the annotation in place!
+  fireEvent.click(mounted.getByTitle("Click to edit annotation or markup"));
+  await waitFor(() => expect(mounted.getByRole("dialog", { name: /Annotate moment 2/i })).toBeDefined());
+  const editNote = mounted.getByLabelText(/Annotation note for Moment #2/i);
+  fireEvent.focus(editNote);
+  fireEvent.input(editNote, { target: { value: "Show both cups + owner labels." } });
+  fireEvent.click(mounted.getByRole("button", { name: "Update annotation" }));
+  await waitFor(() => expect(mounted.getByText(/Show both cups \+ owner labels\./)).toBeDefined());
+
+  // Add general guidance in the bottom composer and submit the full batch!
+  const composer = mounted.getByPlaceholderText(/Add overall guidance to go with your collected moment annotations/i);
+  fireEvent.focus(composer);
+  fireEvent.input(composer, { target: { value: "Keep discard count visible every round." } });
+  fireEvent.click(mounted.getByRole("button", { name: /Update presentation \(1 annotation\)/i }));
+
+  await waitFor(() => expect(postedBodies).toHaveLength(1));
+  expect(postedBodies[0]).toMatchObject({
+    gameId: "game-1",
+    versionDigest: version.digest,
+    baseRevision: "original",
+    generalFeedback: "Keep discard count visible every round.",
+    annotations: [
+      { momentId: "event-2-1", ordinal: 2, note: "Show both cups + owner labels." },
+    ],
+    model: "openai:gpt-6.3-astra",
+    reasoning: "medium",
+  });
+  expect(routerCalls).toContain("/admin/puzzler/builds/edit-build-42");
+});
+
+test("PuzzlerPresentationStudio lets dropdown override initial ?match= param and binds edit requests to displayed revision when comparing Published", async () => {
+  mockSearchParams = new URLSearchParams("match=game-1&revision=r1");
+  const match2: PuzzlerRecordingSummary = { ...match, gameId: "game-2", name: "Match 2" };
+  const proposalSource: PuzzlerSource = {
+    ...source,
+    sourceDigest: "sha256:" + "d".repeat(64),
+  };
+  const match2Source: PuzzlerSource = {
+    ...source,
+    gameId: "game-2",
+    sourceDigest: "sha256:" + "e".repeat(64),
+  };
+  const postedBodies: unknown[] = [];
+
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/game-1/presentation-revisions")) {
+      return Response.json({
+        versionDigest: version.digest,
+        active: "original",
+        generation: 0,
+        revisions: [
+          { id: "original", label: "Original", sourceDigest: source.sourceDigest, published: true, everPublished: true },
+          { id: "r1", label: "Presentation edit 1", sourceDigest: proposalSource.sourceDigest, published: false, everPublished: false },
+        ],
+      });
+    }
+    if (url.includes("/game-2/presentation-revisions")) {
+      return Response.json({
+        versionDigest: version.digest,
+        active: "original",
+        generation: 0,
+        revisions: [
+          { id: "original", label: "Original", sourceDigest: match2Source.sourceDigest, published: true, everPublished: true },
+        ],
+      });
+    }
+    if (url.includes("/game-v3/presentation-revisions")) {
+      return Response.json({
+        versionDigest: "sha256:" + "f".repeat(64),
+        active: "original",
+        generation: 0,
+        revisions: [
+          { id: "original", label: "Original", sourceDigest: "sha256:" + "9".repeat(64), published: true, everPublished: true },
+        ],
+      });
+    }
+    if (url.includes("/api/puzzler/game-1/source") && url.includes("revision=r1")) {
+      return Response.json(proposalSource);
+    }
+    if (url.includes("/api/puzzler/game-1/source")) {
+      return Response.json(source);
+    }
+    if (url.includes("/api/puzzler/game-2/source")) {
+      return Response.json(match2Source);
+    }
+    if (url.includes("/api/puzzler/game-v3/source")) {
+      return Response.json({ ...source, gameId: "game-v3", versionDigest: "sha256:" + "f".repeat(64), sourceDigest: "sha256:" + "9".repeat(64) });
+    }
+    if (url.includes("/api/admin/puzzler/builds")) {
+      const list: PuzzlerBuildList = {
+        builds: [],
+        available: true,
+        model: "openai:gpt-6.3-astra",
+        eligibleModels: [
+          { catalogId: "openai:gpt-6.3-astra", modelId: "gpt-6.3-astra", displayName: "OpenAI gpt-6.3-astra", providerProfileId: "openai", supportsImageInput: true },
+        ],
+        defaultModels: {
+          planning: "openai:gpt-6.3-astra",
+          engine: "openai:gpt-6.3-astra",
+          rendering: "openai:gpt-6.3-astra",
+          validator: "openai:gpt-6.3-astra",
+        },
+        defaultReasoning: { planning: "medium", engine: "medium", rendering: "medium", validator: "medium" },
+      };
+      return Response.json(list);
+    }
+    if (url.includes("/api/admin/puzzler/presentation-edits") && init?.method === "POST") {
+      postedBodies.push(JSON.parse(String(init.body)));
+      return Response.json({
+        id: "edit-build-43",
+        kind: "presentation_edit",
+        stage: "authoring",
+        createdAt: new Date().toISOString(),
+        versionDigest: version.digest,
+        brief: "Edit published",
+        seatCount: 2,
+        outcome: { kind: "ranking" },
+        backgroundId: "influence/rooms-v1/lobby",
+        maxBuildAttempts: 3,
+        attempt: 0,
+        estimatedCostUsd: 0,
+        unpricedAttempts: 0,
+      }, { status: 202 });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  }, { preconnect: originalFetch.preconnect });
+
+  const mounted = render(
+    <QueryClientProvider client={client}>
+      <AdminSessionProvider scope="op-1">
+        <PuzzlerPresentationStudio slug="poisoned-chalice" version={version} matches={[match, match2]} builds={[]} />
+      </AdminSessionProvider>
+    </QueryClientProvider>,
+  );
+
+  // Comparison bar appears for proposal r1; switch view to Published and submit -> must bind baseRevision: "original" with published sourceDigest!
+  await waitFor(() => expect(mounted.getByRole("button", { name: "Published" })).toBeDefined());
+  fireEvent.click(mounted.getByRole("button", { name: "Published" }));
+  const composer = mounted.container.querySelector("textarea")!;
+  fireEvent.focus(composer);
+  fireEvent.input(composer, { target: { value: "Refine published board layout." } });
+  fireEvent.click(mounted.getByRole("button", { name: /Update presentation/i }));
+  await waitFor(() => expect(postedBodies).toHaveLength(1));
+  expect(postedBodies[0]).toMatchObject({
+    gameId: "game-1",
+    baseRevision: "original",
+    sourceDigest: source.sourceDigest,
+  });
+
+  // Switching match dropdown to Match 2 must stick rather than reverting to ?match=game-1!
+  fireEvent.click(mounted.getByRole("combobox", { name: "Completed match" }));
+  const match2Option = await waitFor(() => mounted.getByRole("option", { name: /Match 2/i }));
+  fireEvent.click(match2Option);
+  await waitFor(() => expect(mounted.getByRole("combobox", { name: "Completed match" }).textContent).toContain("Match 2"));
+
+  // Switching to a new package version resets stale match/revision selections cleanly.
+  const version3: PuzzlerVersion = {
+    ...version,
+    digest: "sha256:" + "f".repeat(64),
+    version: 3,
+  };
+  const v3Match: PuzzlerRecordingSummary = { ...match, gameId: "game-v3", name: "V3 Match" };
+  mounted.rerender(
+    <QueryClientProvider client={client}>
+      <AdminSessionProvider scope="op-1">
+        <PuzzlerPresentationStudio
+          key={version3.digest}
+          slug="poisoned-chalice"
+          version={version3}
+          matches={[]}
+          loadingMatches
+          builds={[]}
+        />
+      </AdminSessionProvider>
+    </QueryClientProvider>,
+  );
+  expect(mounted.getByText(/Loading match recordings/i)).toBeDefined();
+
+  mounted.rerender(
+    <QueryClientProvider client={client}>
+      <AdminSessionProvider scope="op-1">
+        <PuzzlerPresentationStudio
+          key={version3.digest}
+          slug="poisoned-chalice"
+          version={version3}
+          matches={[v3Match]}
+          loadingMatches={false}
+          builds={[]}
+        />
+      </AdminSessionProvider>
+    </QueryClientProvider>,
+  );
+  await waitFor(() => expect(mounted.getByRole("combobox", { name: "Completed match" }).textContent).toContain("V3 Match"));
+  await waitFor(() => expect(mounted.getByRole("button", { name: /Annotate & mark up/i })).toBeDefined());
 });

@@ -2,9 +2,9 @@ import { and, desc, eq } from "drizzle-orm";
 import { sanitizeProviderEvidence } from "@influence/engine";
 import { schema, type DrizzleDB } from "../../db";
 import { readJson } from "../payload-storage";
-import { PuzzlerError } from "./journal";
+import { PuzzlerError, seatProviderRoutes } from "./journal";
 import { resolvePuzzlerGame } from "./operations";
-import type { PackageMatchInput } from "./package-runtime";
+import type { PackageMatchInput, PuzzlerReasoningEffort } from "./package-runtime";
 
 export interface PuzzlerDiagnosticError {
   name?: string;
@@ -73,6 +73,14 @@ export interface PuzzlerTurnDiagnostic {
   status: string;
 }
 
+export interface PuzzlerProviderRetryDiagnostic {
+  logicalCallId: string;
+  attempt: number;
+  readyAt: string;
+  code: string;
+  pending: boolean;
+}
+
 export interface PuzzlerMatchDiagnostics {
   gameId: string;
   slug: string;
@@ -87,8 +95,11 @@ export interface PuzzlerMatchDiagnostics {
   endedAt: string | null;
   executionDeadlineMs: number | null;
   maxProviderCostUsd: number | null;
+  reasoningEffort: PuzzlerReasoningEffort | null;
+  fallbackModel: string | null;
+  providerRetry: PuzzlerProviderRetryDiagnostic | null;
   admissionError: string | null;
-  seats: Array<{ id: string; name: string; model: string; providerProfileId: string | null }>;
+  seats: Array<{ id: string; name: string; model: string; fallbackModels: string[]; providerProfileId: string | null }>;
   cost: {
     actualCostUsd: number;
     estimatedCostUsd: number;
@@ -169,9 +180,26 @@ export async function readPuzzlerMatchDiagnostics(db: DrizzleDB, key: string): P
   let config: Record<string, unknown> = {};
   try { config = asRecord(JSON.parse(game.config)) ?? {}; } catch { /* retain empty config */ }
   const executionDeadlineMs = asNumber(config.executionDeadlineMs) ?? null;
+  const rawRetry = asRecord(config.providerRetry);
+  const retryLogicalCallId = asString(rawRetry?.logicalCallId);
+  const retryAttempt = asNumber(rawRetry?.attempt);
+  const retryReadyAt = asString(rawRetry?.readyAt);
+  const retryCode = asString(rawRetry?.code);
+  const providerRetry: PuzzlerProviderRetryDiagnostic | null =
+    game.status !== "completed" && retryLogicalCallId && retryAttempt !== undefined && retryReadyAt && retryCode
+      ? {
+          logicalCallId: retryLogicalCallId,
+          attempt: retryAttempt,
+          readyAt: retryReadyAt,
+          code: retryCode,
+          pending: Date.parse(retryReadyAt) > Date.now(),
+        }
+      : null;
 
   let purpose: "play" | "qualification" | null = null;
   let maxProviderCostUsd: number | null = null;
+  let reasoningEffort: PuzzlerReasoningEffort | null = null;
+  let fallbackModel: string | null = null;
   let seats: PuzzlerMatchDiagnostics["seats"] = [];
   let admissionError: string | null = null;
   try {
@@ -180,13 +208,23 @@ export async function readPuzzlerMatchDiagnostics(db: DrizzleDB, key: string): P
     if (typeof input?.maxProviderCostUsd === "number" && Number.isFinite(input.maxProviderCostUsd)) {
       maxProviderCostUsd = input.maxProviderCostUsd;
     }
+    if (input?.reasoningEffort === "low" || input?.reasoningEffort === "medium" || input?.reasoningEffort === "high") {
+      reasoningEffort = input.reasoningEffort;
+    }
+    if (typeof input?.fallbackModel === "string" && input.fallbackModel.length > 0) {
+      fallbackModel = input.fallbackModel;
+    }
     if (Array.isArray(input?.seats)) {
-      seats = input.seats.map(seat => ({
-        id: seat.id,
-        name: seat.name,
-        model: seat.model,
-        providerProfileId: seat.providerRoute?.providerProfile?.id ?? null,
-      }));
+      seats = input.seats.map(seat => {
+        const routes = seatProviderRoutes(seat);
+        return {
+          id: seat.id,
+          name: seat.name,
+          model: seat.model,
+          fallbackModels: routes.slice(1).map(route => route.catalogId),
+          providerProfileId: routes[0]?.providerProfile?.id ?? seat.providerRoute?.providerProfile?.id ?? null,
+        };
+      });
     }
   } catch (error) {
     admissionError = error instanceof Error ? error.message : String(error);
@@ -332,6 +370,9 @@ export async function readPuzzlerMatchDiagnostics(db: DrizzleDB, key: string): P
     endedAt: game.endedAt ?? null,
     executionDeadlineMs,
     maxProviderCostUsd,
+    reasoningEffort,
+    fallbackModel,
+    providerRetry,
     admissionError,
     seats,
     cost: {

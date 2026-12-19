@@ -43,6 +43,9 @@ export async function buildCompletedGameAudioViewProjection(
   audience: ProductionAudience,
   includeThinking: boolean,
 ): Promise<{ payload: AudioViewPayload; shouldCache: boolean }> {
+  if (game.gameKind === "puzzler") {
+    return { payload: { publication: null, versionPayloads: {} }, shouldCache: false };
+  }
   const publication = await readAudioPublication(readDb, game.id, audience, includeThinking);
   const settled = game.status === "completed" && (await isCompletedGameAudioSettled(readDb, game));
   const versionPayloads: Record<string, StoredPayload<Buffer>> = {};
@@ -111,23 +114,25 @@ export function createAudioRoutes(db: DrizzleDB, options: AudioRoutesOptions = {
       const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
       c.header(PROJECTION_HEADER, "miss");
       c.header(DATABASE_STATE_HEADER, dbState);
+      const [game] = await db
+        .select({ id: schema.games.id, slug: schema.games.slug, gameKind: schema.games.gameKind, status: schema.games.status, hiddenAt: schema.games.hiddenAt, config: schema.games.config })
+        .from(schema.games)
+        .where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)))
+        .limit(1);
+      // Puzzler remains operator/producer-only and must always fail closed on public routes.
+      if (game?.gameKind === "puzzler") {
+        return c.json({ error: "Audio not found" }, 404);
+      }
       if (!version) {
-        if (viewName) {
-          const [game] = await db
-            .select({ id: schema.games.id, slug: schema.games.slug, gameKind: schema.games.gameKind, status: schema.games.status, hiddenAt: schema.games.hiddenAt, config: schema.games.config })
-            .from(schema.games)
-            .where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)))
-            .limit(1);
-          if (game && game.status === "completed") {
-            const audioView = await buildAndWriteCompletedGameViewProjection(
-              db,
-              game,
-              viewName,
-              async (readDb) => buildCompletedGameAudioViewProjection(readDb, game, typedAudience, includeThinking),
-              storeOptions,
-            );
-            return c.json(audioView.publication);
-          }
+        if (viewName && game && game.status === "completed") {
+          const audioView = await buildAndWriteCompletedGameViewProjection(
+            db,
+            game,
+            viewName,
+            async (readDb) => buildCompletedGameAudioViewProjection(readDb, game, typedAudience, includeThinking),
+            storeOptions,
+          );
+          return c.json(audioView.publication);
         }
         const publication = await readAudioPublication(db, idOrSlug, typedAudience, includeThinking);
         return c.json(publication);

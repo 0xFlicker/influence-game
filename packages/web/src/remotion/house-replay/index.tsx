@@ -1,12 +1,8 @@
 import { Composition, registerRoot, getInputProps } from "remotion";
 import { ReplayFrame } from "./frame";
 import type { ReplayManifest } from "../../lib/replay-export/manifest";
-import { PuzzlerMovie, type PuzzlerMovieProps } from "../../components/games/puzzler/puzzler-movie";
-export type PuzzlerRenderInput = { puzzler: PuzzlerMovieProps; width: number; height: number; fps: number; durationInFrames: number };
-registerRoot(() => {
-  const input = getInputProps<Partial<PuzzlerRenderInput>>();
-  if (input.puzzler) return <Composition id="PuzzlerReplay" component={PuzzlerMovie} width={input.width ?? 1280} height={input.height ?? 720} fps={input.fps ?? 30} durationInFrames={input.durationInFrames ?? 1} defaultProps={input.puzzler} />;
-  return (
+
+registerRoot(() => (
   <Composition
     id="HouseReplay"
     component={ReplayFrame}
@@ -31,4 +27,4 @@ registerRoot(() => {
         : props.manifest.range.untilFrame - props.manifest.range.fromFrame,
     })}
   />
-); });
+));

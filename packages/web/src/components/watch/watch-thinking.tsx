@@ -14,7 +14,7 @@ const ThinkingContext = createContext<Thought | null>(null);
 export const useSceneThinking = () => useContext(ThinkingContext);
 
 /** Frozen evidence can use the same layout without browser fetching or clocks. */
-export function SceneThinkingProvider({thought, children}: {thought: Thought | null; children: ReactNode}) {
+export function SceneThinkingProvider({thought, children}: {thought: Thought | null; children?: ReactNode}) {
   return <ThinkingContext.Provider value={thought}>{children}</ThinkingContext.Provider>;
 }
 

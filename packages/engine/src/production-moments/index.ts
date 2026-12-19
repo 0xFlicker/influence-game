@@ -2,7 +2,7 @@ import type { WerewolfAudience, WerewolfPublicEntry } from "../werewolf/observat
 import type { WerewolfAction } from "../werewolf/types";
 import { werewolfNightSteps, type WerewolfNightAction } from "../werewolf/watch-contract";
 
-export type ProductionGameKind = "influence" | "werewolf";
+export type ProductionGameKind = "influence" | "werewolf" | "puzzler";
 export type ProductionAudience = "public" | WerewolfAudience;
 export type ProductionTags = Readonly<Record<string, string>>;
 
@@ -14,6 +14,7 @@ export type ProductionSourceReference =
   | { kind: "influence-event"; eventSequence: number }
   | { kind: "werewolf-event"; eventSequence: number }
   | { kind: "werewolf-action"; eventSequence: number }
+  | { kind: "puzzler-moment"; momentId: string; eventSequence: number }
   | { kind: "opening"; gameKind: ProductionGameKind }
   | { kind: "influence-bridge"; following: Exclude<ProductionSourceReference, { kind: "influence-bridge" }>; followingPart: ProductionMomentPart };
 
@@ -36,7 +37,7 @@ export type InfluenceProductionPresentation =
   | { kind: Exclude<InfluenceProductionPresentationKind, "format_selected" | "two_names_mingle_complete" | "format_roll_call" | "endgame_ballot" | "empower_ballot" | "ballot_tally">; actorId?: string };
 
 export type ProductionMomentPart =
-  | { kind: "speech" | "scene" | "opening" | "bridge" | "tally" | "outcome" | "result" | "protect" | "investigate" | "snipe" | "hunt" | "pack_vote" }
+  | { kind: "speech" | "scene" | "action" | "opening" | "bridge" | "tally" | "outcome" | "result" | "protect" | "investigate" | "snipe" | "hunt" | "pack_vote" }
   | { kind: "night-speech"; action: "protect" | "investigate" | "snipe" }
   | { kind: "thinking"; actorId?: string }
   | { kind: "ballot"; voterId: string; purpose: "day" | "pack" | "empower" | "eliminate" | "winner"; juryTiebreaker: boolean; revote: boolean }
@@ -71,6 +72,11 @@ export type ProductionSource =
   | (OrderedProductionSource & {
       kind: "werewolf-action"; eventSequence: number; actorId: string;
       action: WerewolfAction; thinking: string; defaultThinking: boolean;
+    })
+  | (OrderedProductionSource & {
+      kind: "puzzler-moment"; momentId: string; eventSequence: number;
+      momentKind: "rules" | "conversation" | "play" | "results";
+      actorId?: string; thinking?: string | null; defaultThinking?: boolean;
     })
   | (OrderedProductionSource & { kind: "opening"; gameKind: ProductionGameKind })
   | (OrderedProductionSource & { kind: "influence-bridge"; following: Exclude<ProductionSourceReference, { kind: "influence-bridge" }>; followingPart: ProductionMomentPart });
@@ -116,8 +122,9 @@ function referenceValue(ref: ProductionSourceReference): unknown[] {
   switch (ref.kind) {
     case "influence-transcript": nonempty(ref.transcriptId, "transcript ID"); return [ref.kind, ref.transcriptId];
     case "influence-event": case "werewolf-event": case "werewolf-action": sequence(ref.eventSequence); return [ref.kind, ref.eventSequence];
+    case "puzzler-moment": nonempty(ref.momentId, "puzzler moment ID"); sequence(ref.eventSequence); return [ref.kind, ref.momentId, ref.eventSequence];
     case "opening":
-      if (ref.gameKind !== "influence" && ref.gameKind !== "werewolf") throw new Error("Invalid production opening game");
+      if (ref.gameKind !== "influence" && ref.gameKind !== "werewolf" && ref.gameKind !== "puzzler") throw new Error("Invalid production opening game");
       return [ref.kind, ref.gameKind];
     case "influence-bridge":
       if (ref.following.kind !== "influence-transcript" && ref.following.kind !== "influence-event") throw new Error("A House bridge requires an Influence source");
@@ -160,7 +167,7 @@ function partValue(part: ProductionMomentPart): unknown[] {
     case "thinking":
       if (part.actorId !== undefined) { nonempty(part.actorId, "thinking actor ID"); return [part.kind, part.actorId]; }
       return [part.kind];
-    case "speech": case "scene": case "opening": case "bridge": case "tally": case "outcome": case "result": case "protect": case "investigate": case "snipe": case "hunt": case "pack_vote": return [part.kind];
+    case "speech": case "scene": case "action": case "opening": case "bridge": case "tally": case "outcome": case "result": case "protect": case "investigate": case "snipe": case "hunt": case "pack_vote": return [part.kind];
     default: throw new Error("Unsupported production semantic part");
   }
 }
@@ -173,13 +180,21 @@ export function productionSourceKey(gameId: string, source: ProductionSourceRefe
 }
 export function productionMomentKey(gameId: string, source: ProductionSourceReference, part: ProductionMomentPart): string {
   nonempty(gameId, "game ID");
-  return `pm1:${encodeURIComponent(JSON.stringify([gameId, referenceValue(source), partValue(part)]))}`;
+  const refVal = referenceValue(source);
+  const partVal = partValue(part);
+  if (source.kind === "puzzler-moment") {
+    if (part.kind === "thinking") return `${source.momentId}:thinking`;
+    if (part.kind === "speech") return source.momentId;
+    if (part.kind === "scene" || part.kind === "action" || part.kind === "result") return `${source.momentId}:narrator`;
+  }
+  return `pm1:${encodeURIComponent(JSON.stringify([gameId, refVal, partVal]))}`;
 }
 
 function sourceReference(source: ProductionSource): ProductionSourceReference {
   switch (source.kind) {
     case "influence-transcript": return { kind: source.kind, transcriptId: source.transcriptId };
     case "influence-event": case "werewolf-event": case "werewolf-action": return { kind: source.kind, eventSequence: source.eventSequence };
+    case "puzzler-moment": return { kind: source.kind, momentId: source.momentId, eventSequence: source.eventSequence };
     case "influence-thinking": return { kind: "influence-event", eventSequence: source.eventSequence };
     case "opening": return { kind: source.kind, gameKind: source.gameKind };
     case "influence-bridge": return { kind: source.kind, following: source.following, followingPart: source.followingPart };
@@ -196,14 +211,20 @@ export function assembleProductionCatalog(input: {
 }): ProductionCatalog {
   nonempty(input.gameId, "game ID");
   if (input.werewolfCatalogVersion !== undefined && (input.gameKind !== "werewolf" || ![1,2,3].includes(input.werewolfCatalogVersion))) throw new Error("Invalid historical Werewolf catalog version");
-  if (input.gameKind === "influence" ? input.audience !== "public" : input.gameKind !== "werewolf" || !["mystery", "omniscient"].includes(input.audience)) throw new Error("Invalid production game audience");
+  if (
+    input.gameKind === "influence"
+      ? input.audience !== "public"
+      : input.gameKind === "werewolf"
+        ? !["mystery", "omniscient"].includes(input.audience)
+        : input.gameKind !== "puzzler" || !["public", "omniscient"].includes(input.audience)
+  ) throw new Error("Invalid production game audience");
   const moments: ProductionMoment[] = [];
   const seen = new Map<string, ProductionSourceOrder>();
   for (const source of input.sources) {
     validateOrder(source.order);
     const ref = sourceReference(source);
     referenceValue(ref);
-    const sourceGame = source.kind.startsWith("influence") ? "influence" : source.kind.startsWith("werewolf") ? "werewolf" : source.kind === "opening" ? source.gameKind : null;
+    const sourceGame = source.kind.startsWith("influence") ? "influence" : source.kind.startsWith("werewolf") ? "werewolf" : source.kind.startsWith("puzzler") ? "puzzler" : source.kind === "opening" ? source.gameKind : null;
     if (sourceGame !== input.gameKind) throw new Error("Cross-game production source");
     const emit = (part: ProductionMomentPart, kind: ProductionMomentKind, semanticOrder: number, defaultIncluded = true, actorId?: string) => {
       if (actorId !== undefined) nonempty(actorId, "actor ID");
@@ -257,6 +278,14 @@ export function assembleProductionCatalog(input: {
         if (input.audience === "omniscient") thought(source.thinking, source.defaultThinking, source.actorId);
         break;
       case "werewolf-event": assembleWerewolfParts(source, input.audience, emit, input.werewolfCatalogVersion ?? 3); break;
+      case "puzzler-moment":
+        if (input.audience === "omniscient") thought(source.thinking, source.defaultThinking ?? true, source.actorId);
+        if (source.momentKind === "rules") emit({ kind: "scene" }, "scene", 1, true);
+        else if (source.momentKind === "conversation") emit({ kind: "speech" }, "speech", 1, true, source.actorId);
+        else if (source.momentKind === "play") emit({ kind: "action" }, "action", 1, true, source.actorId);
+        else if (source.momentKind === "results") emit({ kind: "result" }, "result", 1, true);
+        else throw new Error("Unsupported Puzzler production moment");
+        break;
     }
   }
   moments.sort((a, b) => a.order.anchor - b.order.anchor || a.order.offset - b.order.offset || a.semanticOrder - b.semanticOrder || a.id.localeCompare(b.id));
