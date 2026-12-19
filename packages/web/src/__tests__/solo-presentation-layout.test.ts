@@ -137,3 +137,23 @@ test("top vote ledger keeps full-body players standing centered on the floor acr
   expect(silent.image.top).toBeGreaterThanOrEqual(216);
   expect(silent.image.top + silent.image.height).toBeGreaterThanOrEqual(692);
 });
+
+test("short narrow full-body stages keep the player tall on the floor and put speech under their head", () => {
+  for (const [width, height] of [[360, 207], [360, 240], [390, 260]]) {
+    const spoken = layoutSoloPresentation(width!, height!, 1024, 1536, true, 0, 440);
+    const silent = layoutSoloPresentation(width!, height!, 1024, 1536, true, 0, 440, undefined, false);
+    expect(spoken.beside).toBe(false);
+    expect(spoken.above).toBe(false);
+    // Player stays full height rather than shrinking to a tiny figure under a top speech bubble.
+    expect(spoken.image.height).toBeGreaterThanOrEqual(height! - 20);
+    expect(spoken.image).toEqual(silent.image);
+    expect(spoken.image.left + spoken.image.width / 2).toBeCloseTo(width! / 2);
+    expect(spoken.image.top + spoken.image.height).toBeGreaterThanOrEqual(height! - 8);
+    expect(spoken.image.top + spoken.image.height).toBeLessThanOrEqual(height!);
+    // Speech bubble sits cleanly below the speaker's head and inside the stage.
+    expect(overlaps(spoken.headFrame, spoken.bubble)).toBe(false);
+    expect(spoken.bubble.top).toBeGreaterThanOrEqual(spoken.headFrame.top + spoken.headFrame.height + 8);
+    expect(spoken.bubble.top + spoken.bubble.height).toBeLessThanOrEqual(height!);
+    expect(spoken.bubble.height).toBeGreaterThanOrEqual(64);
+  }
+});

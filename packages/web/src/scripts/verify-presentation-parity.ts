@@ -14,7 +14,7 @@ import {Phase} from "@influence/engine";
 import {completedCurrentWerewolfFixture, completedWerewolfResultsFixture} from "@influence/engine/fixtures/werewolf-results";
 import {projectWerewolfProductionWatch} from "@influence/engine/werewolf/watch";
 import {SOLO_READ_START_MS, visualSpeechReadingMs} from "@influence/engine/visual-speech";
-import type {GameWatchReplayFrame, TranscriptEntry, ViewerDecisionEvent} from "../lib/api";
+import type {GamePlayer, GameWatchReplayFrame, TranscriptEntry, ViewerDecisionEvent} from "../lib/api";
 import {assembleProductionCatalog} from "@influence/engine/production-moments";
 import {buildInfluenceProductionSources} from "@influence/engine/production-moments/influence-source";
 import {bindInfluenceProductionPresentation} from "../lib/replay-export/production-presentation";
@@ -249,6 +249,257 @@ if (process.env.RESULT_PARITY === "1") {
     }
   }
   await writeFile(join(output,"result-source.json"),JSON.stringify({source,catalog,proof},null,2));
+}
+if (process.env.NOMINEE_TIEBREAK_PARITY === "1") {
+  cases.length = 0;
+  const fullBodyPool = [
+    "/avatars/personas/full-body-v1/strategic.webp",
+    "/avatars/personas/full-body-v1/social.webp",
+    "/avatars/personas/full-body-v1/loyalist.webp",
+    "/avatars/personas/full-body-v1/deceptive.webp",
+    "/avatars/personas/full-body-v1/wildcard.webp",
+  ];
+  const makeSource = (scenarioId: "two_names_declined" | "two_names_used_tie", withFullBody: boolean) => {
+    const scenario = createFormatKernelViewerScenario(scenarioId);
+    const scenarioPlayers: GamePlayer[] = scenario.roster.map((player, index) => ({
+      ...player,
+      name: player.id === "lyra" ? "Lyra of the Northern Observatory" : player.name,
+      persona: "diplomat",
+      status: "alive" as const,
+      shielded: false,
+      avatarUrl: `/avatars/personas/${["strategic", "social", "loyalist", "deceptive", "wildcard"][index % 5]}.png`,
+    }));
+    const scenarioFrames: GameWatchReplayFrame[] = scenario.decisions.map(event => ({
+      schemaVersion: 3, gameId: "g", slug: scenarioId, sequence: event.sequence, eventType: event.type,
+      timestamp: Date.parse(event.timestamp), round: event.round, phase: event.phase ?? "INIT",
+      players: scenarioPlayers, viewerDecisionEvent: event,
+      counts: {totalPlayers: scenarioPlayers.length, alivePlayers: scenarioPlayers.length, eliminatedPlayers: 0, unknownPlayers: 0},
+    }));
+    const resolution = scenario.decisions.find(event => event.type === "format.resolved")!;
+    const tiebreakerId = resolution.type === "format.resolved" ? resolution.payload.tiebreakerId : null;
+    const summaryText = resolution.type === "format.resolved"
+      ? `${scenarioPlayers.find(p => p.id === resolution.payload.eliminatedId)?.name ?? "Nominee"} receives the deciding exit votes and leaves the game.`
+      : "";
+    const messages: TranscriptEntry[] = scenarioId === "two_names_declined" ? [{
+      id: 950, entrySequence: 950, round: resolution.round, phase: resolution.phase ?? "FORMAT_RESOLVE", gameId: "g", scope: "system", dialogueKind: "house_summary",
+      fromPlayerId: null, fromPlayerName: null, toPlayerIds: null, text: summaryText,
+      timestamp: Date.parse(resolution.timestamp) + 1000, firstDurableEventSequence: resolution.sequence,
+      houseResult: {eventSequence: resolution.sequence, authoringRevision: "results-mc-v1"},
+    }] : [];
+    const thoughts = tiebreakerId ? [{
+      eventSequence: resolution.sequence,
+      actorId: tiebreakerId,
+      thinking: "Both nominees built strong cases, but removing the sharper strategic threat protects my path to the finale.",
+      defaultThinking: true,
+    }] : [];
+    const source: Extract<ReplaySource, {kind: "influence"}> = {
+      kind: "influence",
+      projectionVersion: 9,
+      game: {id: "g", slug: scenarioId, status: "completed", gameKernel: "format", players: scenarioPlayers},
+      messages,
+      frames: scenarioFrames,
+      thoughts: {},
+      visual: {
+        enabled: false,
+        status: null,
+        portraits: Object.fromEntries(scenarioPlayers.map(player => [player.id, player.avatarUrl!])),
+        ...(withFullBody ? {fullBodies: Object.fromEntries(scenarioPlayers.map((player, index) => [player.id, fullBodyPool[index % fullBodyPool.length]!]))} : {}),
+        scenes: [],
+      },
+    };
+    return {source, thoughts, resolution};
+  };
+
+  // 1. Two Names resolution: format_aggregate -> standalone format_elimination + override declined + grounded House summary.
+  const declined = makeSource("two_names_declined", true);
+  const declinedStandaloneSource = {...declined.source, messages: []};
+  const declinedStandaloneCues = buildExportCues(declinedStandaloneSource);
+  const aggCue = declinedStandaloneCues.find(c => c.picture.kind === "influence" && c.picture.cue.kind === "format_aggregate")!;
+  const elimCue = declinedStandaloneCues.find(c => c.picture.kind === "influence" && c.picture.cue.kind === "format_elimination")!;
+  const overrideDeclinedCue = declinedStandaloneCues.find(c => c.picture.kind === "influence" && c.picture.cue.kind === "two_names_override_declined")!;
+  if (!aggCue || !elimCue || !overrideDeclinedCue) throw new Error("Missing Two Names resolution cues");
+  cases.push({
+    name: "two-names-resolution-sequence",
+    cue: aggCue,
+    reference: aggCue,
+    sequence: [aggCue, elimCue],
+    references: [aggCue, elimCue],
+  });
+  cases.push({
+    name: "two-names-override-declined",
+    cue: overrideDeclinedCue,
+    reference: overrideDeclinedCue,
+  });
+  const declinedGroundedCues = buildExportCues(declined.source);
+  const groundedElimCue = declinedGroundedCues.find(c => c.picture.kind === "influence" && c.picture.beat?.kind === "house-result")!;
+  if (!groundedElimCue) throw new Error("Missing Two Names grounded House result cue");
+  cases.push({
+    name: "two-names-elimination-grounded",
+    cue: groundedElimCue,
+    reference: groundedElimCue,
+  });
+
+  // 2. Empowered tiebreak with thinking (full-body sequence, isolated thought, and portrait-only fallback).
+  for (const [suffix, withFullBody] of [["fullbody", true], ["portrait", false]] as const) {
+    const tie = makeSource("two_names_used_tie", withFullBody);
+    const catalog = assembleProductionCatalog({
+      gameId: "g", gameKind: "influence", audience: "public",
+      sources: buildInfluenceProductionSources({gameId: "g", gameKernel: "format", transcripts: tie.source.messages, frames: tie.source.frames, thoughts: tie.thoughts, keepRepeatedWalkthroughs: false}),
+    });
+    const bound = await bindInfluenceProductionPresentation({source: tie.source, catalog, thoughts: tie.thoughts});
+    const tieThinkMoment = bound.find(moment => moment.segments[0]?.picture.kind === "thinking")!;
+    const tieMoment = bound.find(moment => moment.segments[0]?.picture.kind === "influence" && moment.segments[0].picture.cue.kind === "format_tiebreak")!;
+    const decidingMoment = bound.find(moment => moment.segments[0]?.picture.kind === "influence" && moment.segments[0].picture.cue.kind === "format_deciding_vote")!;
+    if (!tieThinkMoment || !tieMoment || !decidingMoment) throw new Error(`Missing tiebreak moments for ${suffix}`);
+    const profile = parseTimingProfile({ending: {holdMs: 0}});
+    const seqCompiled = compilePresentation({
+      source: bound,
+      selectedIds: [tieThinkMoment.id, tieMoment.id, decidingMoment.id],
+      profile,
+      fps: 30,
+      assets: {},
+      music: false,
+    });
+    const baseCues = buildExportCues(tie.source);
+    const tieRef = baseCues.find(c => c.picture.kind === "influence" && c.picture.cue.kind === "format_tiebreak")!;
+    const decidingRef = baseCues.find(c => c.picture.kind === "influence" && c.picture.cue.kind === "format_deciding_vote")!;
+    if (withFullBody) {
+      cases.push({
+        name: "tiebreak-thinking-sequence",
+        cue: seqCompiled.cues[0]!,
+        reference: tieRef,
+        sequence: seqCompiled.cues,
+        references: [tieRef, tieRef, decidingRef],
+      });
+    }
+    const isolatedThought = compilePresentation({
+      source: bound,
+      selectedIds: [tieThinkMoment.id],
+      profile,
+      fps: 30,
+      assets: {},
+      music: false,
+    }).cues[0]!;
+    cases.push({
+      name: `tiebreak-thinking-${suffix}`,
+      cue: isolatedThought,
+      reference: tieRef,
+    });
+  }
+
+  // 3. Full-body exit announcement -> Farewell thinking -> Farewell speech -> grayed-out post-farewell House results.
+  {
+    const exitScenario = createFormatKernelViewerScenario("majority_elimination_clear");
+    const exitPlayers: GamePlayer[] = exitScenario.roster.map((player, index) => ({
+      ...player,
+      persona: "diplomat",
+      status: "alive" as const,
+      shielded: false,
+      avatarUrl: `/avatars/personas/${["strategic", "social", "loyalist", "deceptive", "wildcard"][index % 5]}.png`,
+    }));
+    const resolution = exitScenario.decisions.find(event => event.type === "format.resolved")!;
+    if (resolution.type !== "format.resolved") throw new Error("Missing majority_elimination resolution");
+    const eliminatedId = resolution.payload.eliminatedId;
+    const eliminatedPlayer = exitPlayers.find(p => p.id === eliminatedId)!;
+    const exitFrames: GameWatchReplayFrame[] = exitScenario.decisions.map(event => ({
+      schemaVersion: 3, gameId: "g", slug: "elimination-exit", sequence: event.sequence, eventType: event.type,
+      timestamp: Date.parse(event.timestamp), round: event.round, phase: event.phase ?? "INIT",
+      players: exitPlayers, viewerDecisionEvent: event,
+      counts: {totalPlayers: exitPlayers.length, alivePlayers: exitPlayers.length, eliminatedPlayers: 0, unknownPlayers: 0},
+    }));
+    const farewellMessage: TranscriptEntry = {
+      id: 960, entrySequence: 960, round: resolution.round, phase: resolution.phase ?? "FORMAT_RESOLVE", gameId: "g", scope: "public",
+      fromPlayerId: eliminatedId, speakerPlayerId: eliminatedId, fromPlayerName: eliminatedPlayer.name, toPlayerIds: null,
+      text: "You made a bold move tonight, and I respect the play — watch your backs from here.",
+      thinking: "Keep my composure and leave a seed of doubt about who drove this vote.",
+      timestamp: Date.parse(resolution.timestamp) + 1000,
+      firstDurableEventSequence: resolution.sequence + 1,
+      presentationPurpose: "farewell",
+    };
+    const postFarewellSummary: TranscriptEntry = {
+      id: 961, entrySequence: 961, round: resolution.round, phase: resolution.phase ?? "FORMAT_RESOLVE", gameId: "g", scope: "system",
+      dialogueKind: "house_summary", fromPlayerId: null, fromPlayerName: null, toPlayerIds: null,
+      text: `${eliminatedPlayer.name} takes the highest vote count and exits the House, reshaping every alliance left standing.`,
+      timestamp: Date.parse(resolution.timestamp) + 2000,
+      firstDurableEventSequence: resolution.sequence + 2,
+      houseResult: {eventSequence: resolution.sequence, authoringRevision: "results-mc-v1"},
+    };
+    const exitSource: Extract<ReplaySource, {kind: "influence"}> = {
+      kind: "influence",
+      projectionVersion: 9,
+      game: {id: "g", slug: "elimination-exit", status: "completed", gameKernel: "format", players: exitPlayers},
+      messages: [farewellMessage, postFarewellSummary],
+      frames: exitFrames,
+      thoughts: {},
+      visual: {
+        enabled: false,
+        status: null,
+        portraits: Object.fromEntries(exitPlayers.map(player => [player.id, player.avatarUrl!])),
+        fullBodies: Object.fromEntries(exitPlayers.map((player, index) => [player.id, fullBodyPool[index % fullBodyPool.length]!])),
+        scenes: [],
+      },
+    };
+    const exitCatalog = assembleProductionCatalog({
+      gameId: "g", gameKind: "influence", audience: "public",
+      sources: buildInfluenceProductionSources({gameId: "g", gameKernel: "format", transcripts: exitSource.messages, frames: exitSource.frames, keepRepeatedWalkthroughs: false}),
+    });
+    const exitBound = await bindInfluenceProductionPresentation({source: exitSource, catalog: exitCatalog, thoughts: []});
+    const elimMoment = exitBound.find(m => m.segments[0]?.picture.kind === "influence" && m.segments[0].picture.cue.kind === "format_elimination")!;
+    const farewellThinkMoment = exitBound.find(m => m.segments[0]?.picture.kind === "thinking" && m.segments[0].picture.actor.id === eliminatedId)!;
+    const farewellSpeechMoment = exitBound.find(m => m.segments[0]?.speech?.text === farewellMessage.text)!;
+    const postHouseMoment = exitBound.find(m => m.segments[0]?.speech?.text === postFarewellSummary.text)!;
+    if (!elimMoment || !farewellThinkMoment || !farewellSpeechMoment || !postHouseMoment) {
+      throw new Error("Missing exit announcement / farewell / post-farewell moments");
+    }
+    const exitProfile = parseTimingProfile({ending: {holdMs: 0}});
+    const fullExitSeq = compilePresentation({
+      source: exitBound,
+      selectedIds: [elimMoment.id, farewellThinkMoment.id, farewellSpeechMoment.id, postHouseMoment.id],
+      profile: exitProfile,
+      fps: 30,
+      assets: {},
+      music: false,
+    });
+    const exitBase = buildExportCues(exitSource);
+    const elimRef = exitBase.find(c => c.picture.kind === "influence" && c.picture.cue.kind === "format_elimination")!;
+    const farewellRef = exitBase.find(c => c.speech?.text === farewellMessage.text)!;
+    const postHouseRef = exitBase.find(c => c.speech?.text === postFarewellSummary.text)!;
+    cases.push({
+      name: "elimination-exit-sequence",
+      cue: fullExitSeq.cues[0]!,
+      reference: elimRef,
+      sequence: fullExitSeq.cues,
+      references: [elimRef, farewellRef, farewellRef, postHouseRef],
+    });
+    const directNoThinkSeq = compilePresentation({
+      source: exitBound,
+      selectedIds: [elimMoment.id, farewellSpeechMoment.id, postHouseMoment.id],
+      profile: exitProfile,
+      fps: 30,
+      assets: {},
+      music: false,
+    });
+    cases.push({
+      name: "elimination-exit-no-thinking",
+      cue: directNoThinkSeq.cues[0]!,
+      reference: elimRef,
+      sequence: directNoThinkSeq.cues,
+      references: [elimRef, farewellRef, postHouseRef],
+    });
+    const isolatedPost = compilePresentation({
+      source: exitBound,
+      selectedIds: [postHouseMoment.id],
+      profile: exitProfile,
+      fps: 30,
+      assets: {},
+      music: false,
+    }).cues[0]!;
+    cases.push({
+      name: "elimination-exit-post-isolated",
+      cue: isolatedPost,
+      reference: postHouseRef,
+    });
+  }
 }
 if (process.env.FORMAT_WALKTHROUGH_PARITY === "1") {
   for (const [name,id] of [
@@ -950,6 +1201,7 @@ try {
     const formalSpeech = process.env.FORMAL_SPEECH_PARITY === "1";
     const winnerPlacements = process.env.WINNER_PLACEMENT_PARITY === "1";
     const diaryRoomParity = process.env.DIARY_ROOM_PARITY === "1";
+    const nomineeTiebreakParity = process.env.NOMINEE_TIEBREAK_PARITY === "1";
     const narrow = process.env.FORMAT_CONTEXT_NARROW === "1";
     const portrait = process.env.FORMAT_CONTEXT_PORTRAIT === "1";
     const formatOnly = process.env.FORMAT_CONTEXT_ONLY === "1";
@@ -958,13 +1210,14 @@ try {
       : process.env.FORMAT_CONTEXT_MEDIUM === "1" ? [[640,700]] : process.env.FORMAT_CONTEXT_COMPACT === "1" || process.env.WINNER_AUDIO === "1" ? [[640,360]] : narrow ? [[360,240]] : portrait ? (formalSpeech || winnerPlacements || dialogLayout || process.env.COMPOSED_ROOM_REAL_ART || process.env.COMPOSED_HISTORICAL_SOURCE) ? [[390,700]] : [[320,480]]
       : dialogLayout ? [[1280,720],[900,500],[640,360],[390,700],[320,480]]
       : process.env.DIARY_ROOM_PARITY === "1" ? [[1280,720],[640,360],[390,700]]
+      : nomineeTiebreakParity ? [[1280,720],[640,360],[390,700],[360,240]]
       : winnerPlacements ? [[390,700],[1280,720],[640,360],[360,240]]
       : [[1280,720],[640,360],...(process.env.FORMAT_CONTEXT_CASE === "page-werewolf-ballot" ? [[320,480] as const] : []),...(formalSpeech || process.env.RESULT_PARITY === "1" || process.env.COMPOSED_ROOM_PARITY === "1" || process.env.HUNTER_PARITY === "1" || process.env.PACK_STRATEGY_PARITY === "1" || suppliedCases || process.env.FORMAT_CONTEXT_CASE === "influence-winner" ? [[360,240] as const, [390,700] as const] : [])];
     const geometryCases = process.env.FORMAT_WALKTHROUGH_PARITY === "1" ? cases.filter(item => item.name.startsWith("format-rules"))
       : (narrow || portrait) && !suppliedCases ? cases.filter(item => item.name.startsWith("composed-") || item.name.startsWith("hunter-") || item.name.startsWith("pack-") || item.name.startsWith("format-huddle-published") || item.name.startsWith("format-result-") || ["page-werewolf-ballot","influence-winner","format-mingle","format-huddle","format-huddle-five","format-huddle-large","format-huddle-large-reduced","format-huddle-large-thought","format-rules"].includes(item.name))
       : formatOnly ? cases.filter(item => item.name.startsWith("format-")) : cases;
     const requestedCases = process.env.FORMAT_CONTEXT_CASE?.split(",");
-    const selectedCases = winnerPlacements ? cases.filter(item=>item.name.startsWith("influence-winner") && (!requestedCases || requestedCases.includes(item.name))) : formalSpeech ? cases.filter(item => item.name.startsWith("formal-speech-") && (!requestedCases || requestedCases.includes(item.name))) : process.env.COMPOSED_ROOM_PARITY === "1" ? geometryCases.filter(item => item.name.startsWith("composed-") && (!requestedCases || requestedCases.includes(item.name))) : process.env.WINNER_SEQUENCE_ONLY === "1" ? [] : requestedCases ? geometryCases.filter(item => requestedCases.includes(item.name)) : geometryCases;
+    const selectedCases = nomineeTiebreakParity ? cases.filter(item => (item.name.startsWith("two-names-") || item.name.startsWith("tiebreak-thinking-") || item.name.startsWith("elimination-exit-")) && (!requestedCases || requestedCases.includes(item.name))) : winnerPlacements ? cases.filter(item=>item.name.startsWith("influence-winner") && (!requestedCases || requestedCases.includes(item.name))) : formalSpeech ? cases.filter(item => item.name.startsWith("formal-speech-") && (!requestedCases || requestedCases.includes(item.name))) : process.env.COMPOSED_ROOM_PARITY === "1" ? geometryCases.filter(item => item.name.startsWith("composed-") && (!requestedCases || requestedCases.includes(item.name))) : process.env.WINNER_SEQUENCE_ONLY === "1" ? [] : requestedCases ? geometryCases.filter(item => requestedCases.includes(item.name)) : geometryCases;
     if (process.env.COMPOSED_ROOM_PARITY === "1" && !selectedCases.length) throw new Error("No composed-room proof cases selected");
     for(const [width,height] of geometries) for(const item of selectedCases) {
       if(item.name.startsWith("composed-lobby-fallback") && height<360)continue;
@@ -1109,6 +1362,8 @@ try {
       const observedWinnerCast = new Set<string>();
       const observedDialoguePages = new Set<string>(), observedRoomPages = new Set<string>();
       const observedFormalLabels = new Set<string>();
+      const observedTwoNamesByCue = new Map<string, {top: number; height: number; bottom: number}[]>();
+      const observedExitPortraitRects = new Map<string, {left: number; top: number; width: number; height: number}>();
       for(const frame of samples) {
         const paths={viewer:`${prefix}-${frame}-viewer.png`,export:`${prefix}-${frame}-export.png`};
         const frameAudits:unknown[]=[];
@@ -1207,6 +1462,73 @@ try {
           if (JSON.stringify(audit.wolfForms) !== JSON.stringify(forms) || forms && audit.visibleCopy)
             throw new Error(`Unexpected pack entrance or premature dialogue at frame ${frame}`);
         }
+        if (nomineeTiebreakParity) {
+          const audit = frameAudits[0] as {
+            twoNamesPortraits?: {id: string; cue?: string; rect: DOMRect}[];
+            nomineeSelection?: {
+              chooserArt?: DOMRect;
+              cameraTransform: string;
+              foregroundTransform: string;
+              thinkingBubble: DOMRect | null;
+              thinkingOpacity: number;
+              selectedCount: number;
+            } | null;
+            elimination?: {
+              stage: boolean;
+              exited: string | null;
+              portraitFilter: string | null;
+              soloPortraitRect: DOMRect | null;
+              overlayRect: DOMRect | null;
+              overlayOpacity: number;
+            };
+          };
+          if (item.name.startsWith("elimination-exit-") && audit.elimination?.soloPortraitRect) {
+            const cueIndex = cueIndexAt(timeline, frame * 1000 / fps);
+            const currentCue = preparedCues[cueIndex]!;
+            const cueRole = currentCue.picture.kind === "thinking"
+              ? "thinking"
+              : currentCue.picture.kind === "influence" && currentCue.picture.beat?.kind === "portrait"
+                ? "farewell"
+                : currentCue.picture.kind === "influence" && currentCue.picture.beat?.kind === "house-result"
+                  ? "post-house"
+                  : "announcement";
+            if (cueRole !== "thinking") {
+              const rect = audit.elimination.soloPortraitRect;
+              observedExitPortraitRects.set(cueRole, {left: rect.left, top: rect.top, width: rect.width, height: rect.height});
+            }
+            if (cueRole === "announcement" && audit.elimination.exited !== "false") {
+              throw new Error(`Exit announcement should stay full color before farewell at frame ${frame}`);
+            }
+            if (cueRole === "post-house") {
+              if (audit.elimination.exited !== "true") throw new Error(`Post-farewell House results must mark player exited at frame ${frame}`);
+              const elapsedInCue = frame * 1000 / fps - timeline[cueIndex]!.startMs;
+              if (elapsedInCue >= 500 && !audit.elimination.portraitFilter?.includes("grayscale")) {
+                throw new Error(`Post-farewell exited player did not gray out at frame ${frame}: ${audit.elimination.portraitFilter}`);
+              }
+            }
+          }
+          if (item.name === "two-names-resolution-sequence" && audit.twoNamesPortraits?.length === 2) {
+            const cueName = audit.twoNamesPortraits[0]!.cue ?? "";
+            observedTwoNamesByCue.set(cueName, audit.twoNamesPortraits.map(entry => ({
+              top: entry.rect.top, height: entry.rect.height, bottom: entry.rect.bottom,
+            })));
+          }
+          if (item.name.startsWith("tiebreak-thinking-")) {
+            const currentCue = preparedCues[cueIndexAt(timeline, frame * 1000 / fps)]!;
+            if (!audit.nomineeSelection) throw new Error(`Missing NomineeSelection stage at ${item.name} ${width}×${height} frame ${frame}`);
+            if (currentCue.picture.kind === "thinking") {
+              if (audit.nomineeSelection.selectedCount !== 0) throw new Error(`Tiebreak thinking revealed a selected nominee at frame ${frame}`);
+              const bubble = audit.nomineeSelection.thinkingBubble;
+              if (bubble && audit.nomineeSelection.thinkingOpacity > 0.5) {
+                if (width >= 640 || height < 340 && width >= height) {
+                  if (bubble.left < width * 0.35) throw new Error(`Desktop/landscape tiebreak thought bubble did not open beside left chooser at ${width}×${height}: ${JSON.stringify(bubble)}`);
+                } else {
+                  if (bubble.top < height * 0.4) throw new Error(`Mobile portrait tiebreak thought bubble did not open below top chooser at ${width}×${height}: ${JSON.stringify(bubble)}`);
+                }
+              }
+            }
+          }
+        }
         const meanDifference=difference(await pixels(paths.viewer),await pixels(paths.export));
         results.push({name:item.name,width,height,frame,meanDifference,exportHash:sha256(await readFile(paths.export)),...paths});
         await writeFile(join(output,"comparison.json"),JSON.stringify({source:proofSource,frames:results},null,2));
@@ -1217,6 +1539,34 @@ try {
           const delta=difference(await pixels(paths.export),await pixels(path));
           studioResults.push({name:item.name,width,height,frame,view,meanDifference:delta,path});
           if(delta>1) throw new Error(`Studio ${view} mismatch: ${item.name} ${width} frame ${frame}: ${delta}`);
+        }
+      }
+      if (nomineeTiebreakParity && (item.name === "elimination-exit-sequence" || item.name === "elimination-exit-no-thinking")) {
+        const announcement = observedExitPortraitRects.get("announcement");
+        const farewell = observedExitPortraitRects.get("farewell");
+        const postHouse = observedExitPortraitRects.get("post-house");
+        if (!announcement || !farewell || !postHouse) {
+          throw new Error(`Missing exit sequence portrait measurements at ${width}×${height}: ${JSON.stringify([...observedExitPortraitRects.keys()])}`);
+        }
+        for (const [label, rect] of [["farewell", farewell], ["post-house", postHouse]] as const) {
+          if (
+            Math.abs(announcement.left - rect.left) > 1
+            || Math.abs(announcement.top - rect.top) > 1
+            || Math.abs(announcement.width - rect.width) > 1
+            || Math.abs(announcement.height - rect.height) > 1
+          ) {
+            throw new Error(`Exiting player full-body resized/shifted between announcement and ${label} at ${width}×${height}: ${JSON.stringify({announcement, [label]: rect})}`);
+          }
+        }
+      }
+      if (nomineeTiebreakParity && item.name === "two-names-resolution-sequence") {
+        const agg = observedTwoNamesByCue.get("format_aggregate");
+        const elim = observedTwoNamesByCue.get("format_elimination");
+        if (!agg || !elim) throw new Error(`Did not observe both format_aggregate and format_elimination portraits for ${width}×${height}`);
+        for (let i = 0; i < 2; i++) {
+          if (Math.abs(agg[i]!.top - elim[i]!.top) > 1 || Math.abs(agg[i]!.height - elim[i]!.height) > 1 || Math.abs(agg[i]!.bottom - elim[i]!.bottom) > 1) {
+            throw new Error(`Two Names nominee portrait dropped between format_aggregate and format_elimination at ${width}×${height}: ${JSON.stringify({agg: agg[i], elim: elim[i]})}`);
+          }
         }
       }
       if((item.name.startsWith("format-huddle-large") || item.name === "format-huddle-six-thought" || item.name === "format-huddle-five") && expectedCast.some(player=>!observedCast.has(player.id))) throw new Error(`Not every huddle member appeared: ${[...observedCast].join(", ")}`);
@@ -1251,7 +1601,7 @@ try {
           const delta = difference(await pixels(expected.export),await pixels(reverse));
           // Headless Chrome can rasterize a few glyphs differently after a fresh
           // browser launch. Require exact visible DOM content and bound the pixel delta.
-          if ((!winnerPlacements && !dialogLayout && !diaryRoomParity) || delta > .15)
+          if ((!winnerPlacements && !dialogLayout && !diaryRoomParity && !nomineeTiebreakParity) || delta > .15)
             throw new Error(`Reverse-order render mismatch: ${item.name} ${width}×${height} frame ${frame}, difference ${delta}`);
           winnerReverseDifferences.push({name:item.name,width,height,frame,meanDifference:delta,tolerance:.15,path:reverse});
         }
@@ -1265,15 +1615,16 @@ try {
       const encodeWalkthrough = process.env.FORMAT_WALKTHROUGH_PARITY === "1" && ["format-rules", "format-rules-two-names", "format-rules-even-votes", "format-rules-repeat"].includes(item.name);
       const encodeWinnerGallery = (width === 1280 || width === 390) && item.name === "influence-winner-recap";
       const encodeDiaryRoom = diaryRoomParity && width === 640 && ["diary-standard-question", "diary-standard-answer", "diary-standard-question-recorded", "diary-standard-sequence", "diary-visual-question", "diary-visual-answer"].includes(item.name);
-      if (encodeWinnerGallery || encodeDiaryRoom || packEntrance && width === 360 || (dialogLayout && (width === 640 || width === 390) && ["dialog-formal-speech", "dialog-werewolf-ballot", "dialog-werewolf-intro", "dialog-safety-chain-speech"].includes(item.name)) || width===640 && (item.name.startsWith("influence-winner-recap") || formalSpeech || resultCase || encodeWalkthrough || item.name.startsWith("format-huddle-published") || (process.env.COMPOSED_ROOM_PARITY === "1" && ["composed-room-handoff","composed-phase-handoff","composed-intro-sequence","composed-intro-thought","composed-real-lobby","composed-real-lobby-recorded","composed-lobby-fallback","composed-lobby-fallback-thought","composed-lobby-short","composed-lobby-short-thought","composed-large-reduced","composed-hunter-held-omniscient","composed-camera-sequence","composed-eight","composed-eight-thought","composed-thought","composed-pair-recorded","composed-werewolf-omniscient","composed-pack-thought"].includes(item.name)) || process.env.HUNTER_PARITY === "1" || process.env.PACK_STRATEGY_PARITY === "1" || suppliedCases || ["page-werewolf-ballot",...(!winnerPlacements || winnerAudio ? ["influence-winner"] : []),"format-menu","format-selection-sequence","format-mingle","format-huddle-thought","format-huddle-large-recorded","format-huddle-large-thought-recorded","chain-0","winner-mystery-vote"].includes(item.name))) {
+      const encodeNomineeTiebreak = nomineeTiebreakParity && (width === 640 || width === 390) && ["two-names-resolution-sequence", "tiebreak-thinking-sequence", "tiebreak-thinking-fullbody", "elimination-exit-sequence", "elimination-exit-no-thinking"].includes(item.name);
+      if (encodeWinnerGallery || encodeDiaryRoom || encodeNomineeTiebreak || packEntrance && width === 360 || (dialogLayout && (width === 640 || width === 390) && ["dialog-formal-speech", "dialog-werewolf-ballot", "dialog-werewolf-intro", "dialog-safety-chain-speech"].includes(item.name)) || width===640 && (item.name.startsWith("influence-winner-recap") || formalSpeech || resultCase || encodeWalkthrough || item.name.startsWith("format-huddle-published") || (process.env.COMPOSED_ROOM_PARITY === "1" && ["composed-room-handoff","composed-phase-handoff","composed-intro-sequence","composed-intro-thought","composed-real-lobby","composed-real-lobby-recorded","composed-lobby-fallback","composed-lobby-fallback-thought","composed-lobby-short","composed-lobby-short-thought","composed-large-reduced","composed-hunter-held-omniscient","composed-camera-sequence","composed-eight","composed-eight-thought","composed-thought","composed-pair-recorded","composed-werewolf-omniscient","composed-pack-thought"].includes(item.name)) || process.env.HUNTER_PARITY === "1" || process.env.PACK_STRATEGY_PARITY === "1" || suppliedCases || ["page-werewolf-ballot",...(!winnerPlacements || winnerAudio ? ["influence-winner"] : []),"format-menu","format-selection-sequence","format-mingle","format-huddle-thought","format-huddle-large-recorded","format-huddle-large-thought-recorded","chain-0","winner-mystery-vote"].includes(item.name))) {
         const recorded = item.name.endsWith("-recorded");
-        const losslessFrames = item.name.startsWith("influence-winner-recap") || formalSpeech || resultCase || item.name.startsWith("composed-") || dialogLayout || encodeDiaryRoom;
-        if (process.env.COMPOSED_ROOM_PARITY === "1" || encodeDiaryRoom) await resetComparisonBrowser();
+        const losslessFrames = item.name.startsWith("influence-winner-recap") || formalSpeech || resultCase || item.name.startsWith("composed-") || dialogLayout || encodeDiaryRoom || encodeNomineeTiebreak;
+        if (process.env.COMPOSED_ROOM_PARITY === "1" || encodeDiaryRoom || encodeNomineeTiebreak) await resetComparisonBrowser();
         const galleryEndFrame = Math.min(exported.durationInFrames - 1, fps * 6 - 1);
         const boundedClip = encodeWinnerGallery || item.name === "composed-real-lobby-recorded";
-        await renderMedia({serveUrl,composition:exported,inputProps,codec:"h264",imageFormat:losslessFrames ? "png" : undefined,crf:item.name === "influence-winner" || losslessFrames ? 10 : undefined,audioCodec:"aac",muted:!recorded && !winnerAudio,outputLocation:`${prefix}.mp4`,concurrency:dialogLayout || encodeDiaryRoom ? 1 : 2,puppeteerInstance:browser,
+        await renderMedia({serveUrl,composition:exported,inputProps,codec:"h264",imageFormat:losslessFrames ? "png" : undefined,crf:item.name === "influence-winner" || losslessFrames ? 10 : undefined,audioCodec:"aac",muted:!recorded && !winnerAudio,outputLocation:`${prefix}.mp4`,concurrency:dialogLayout || encodeDiaryRoom || encodeNomineeTiebreak ? 1 : 2,puppeteerInstance:browser,
           ...(boundedClip && {frameRange:[0,galleryEndFrame]})});
-        if (dialogLayout || encodeDiaryRoom) await resetComparisonBrowser();
+        if (dialogLayout || encodeDiaryRoom || encodeNomineeTiebreak) await resetComparisonBrowser();
         for(const frame of samples.filter(frame=>!boundedClip || frame <= galleryEndFrame)) {
           const encoded=`${prefix}-${frame}-encoded.png`;
           await runProcess("ffmpeg",["-y","-v","error","-i",`${prefix}.mp4`,"-vf",`select=eq(n\\,${frame})`,"-frames:v","1",encoded]);

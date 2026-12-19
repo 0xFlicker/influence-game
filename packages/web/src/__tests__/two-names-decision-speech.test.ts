@@ -79,3 +79,41 @@ test("nominee override handoff keeps the selected nominee visible and fades only
   expect(render(outsider.id,0)).toContain('data-two-names-reveal="portrait"');
   expect(render(outsider.id,0)).not.toContain('data-two-names-handoff');
 });
+
+test("Two Names resolution keeps steady nominee header tracks across aggregate, elimination, and grounded House summary", () => {
+  const fixture = createFormatKernelViewerScenario("two_names_declined");
+  const roster = fixture.roster.map((player, index) => ({
+    ...player,
+    name: index === 1 ? "Lyra of the Northern Observatory" : player.name,
+    persona: "",
+    status: "alive" as const,
+    shielded: false,
+    fullBodyReferenceUrl: `/cutouts/${player.id}.png`,
+  }));
+  const compiled = compileFormatPresentationPrefix({gameId:"g",gameKernel:"format",roster,decisions:fixture.decisions});
+  const aggregate = compiled.cues.find(cue => cue.kind === "format_aggregate")!;
+  const elimination = compiled.cues.find(cue => cue.kind === "format_elimination")!;
+  expect(aggregate.after.activeFormatId).toBe("two_names");
+  expect(elimination.after.activeFormatId).toBe("two_names");
+
+  const aggHtml = renderToStaticMarkup(createElement(VisualPresentationFrame, {
+    beat: {kind: "two-names-stage", cue: aggregate, roster}, rooms: [], elapsedMs: 0,
+  }));
+  const elimHtml = renderToStaticMarkup(createElement(VisualPresentationFrame, {
+    beat: {kind: "two-names-stage", cue: elimination, roster}, rooms: [], elapsedMs: 0,
+  }));
+  expect(aggHtml).toContain('data-two-names-portrait-row="true"');
+  expect(elimHtml).toContain('data-two-names-portrait-row="true"');
+  expect((aggHtml.match(/data-two-names-status="pending"/g) ?? []).length).toBe(2);
+  expect(elimHtml).toContain('data-two-names-status="eliminated"');
+  expect(elimHtml).toContain('data-two-names-status="safe"');
+
+  const groundedHtml = renderToStaticMarkup(createElement(VisualPresentationFrame, {
+    beat: {kind: "house-result", result: {kind: "two-names-stage", cue: elimination, roster}, text: "The exit votes are counted."},
+    rooms: [],
+    elapsedMs: 1000,
+    naturalHouseMessages: true,
+  }));
+  expect(groundedHtml).toContain('data-house-result-grounded="true"');
+  expect((groundedHtml.match(/data-room-backdrop=/g) ?? []).length).toBe(1);
+});

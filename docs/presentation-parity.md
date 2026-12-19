@@ -680,3 +680,64 @@ Selected cut, and Remotion video export:
 Existing prepared Studio bundles and MP4s do not auto-update and must be
 re-prepared and re-encoded to adopt centered solo framing, clean dissolves, and
 layered thinking zoom.
+
+## Steady Two Names nominee portraits and in-place Empowered tiebreak thinking
+
+Two Names nominee stages (`TwoNamesStage`, `TwoNamesResultStage`) and Empowered
+tiebreak thinking (`NomineeSelection` + `ThinkingFrame`) share one parity
+contract across Viewer, Studio Source, Studio Selected cut, and Remotion video
+exports:
+
+- **Steady Two Names nominee headers and portraits (`TwoNamesResultStage`, `DossierPair`):**
+  `TwoNamesResultStage` renders the top result heading in a steady height band,
+  places both nominee vote cards in a shared `grid-cols-2` header row with an
+  always-reserved `Eliminated` / `Safe` status slot (`aria-hidden` when pending
+  on `format_aggregate`), and places both `<CharacterArt>` slots in a dedicated
+  shared `grid-cols-2` portrait row below. `DossierPair` uses `grid-rows-subgrid`
+  so asymmetric or wrapped nominee names never drop one portrait below the other,
+  `two_names_override_declined` uses the compact header band, and Two Names
+  `format_elimination` joined with a House summary uses grounded
+  `HouseResultLayout` with a single shared `RoomBackdrop`. Same-round Two Names
+  `format_aggregate` → `format_elimination` transitions update in place without
+  cross-dissolving identical portraits.
+- **In-place Empowered tiebreak thinking zoom (`NomineeSelection`, `thinkingPicture`, `ThinkingFrame`):**
+  `NomineeSelection` keeps one unified stage across normal framing, thinking
+  zoom (`focus: 0 → 1 → 0`), speech, and deciding vote reveal rather than
+  swapping to centered `SoloPresentation`. The layered 3D parallax thinking
+  camera measures the chooser's untransformed art box inside the grid, zooming
+  in and out of the chooser's left-of-frame position on desktop/landscape stages
+  (`>= 640px`, thought bubble on the right) and top-of-frame position on mobile
+  portrait stages (`< 640px`, thought bubble below), with `fitShortFrame: true`
+  for compact landscape stages (`360×240`) and zero letterboxing. Export and
+  Studio thinking moments carry pre-choice `nomineeSelection` context
+  (`selectedId: null`, no speech) so isolated thought cuts match the viewer
+  without exposing omitted speech or future choices, and `PreviewFrameReady`
+  marks images eager so offscreen avatars under camera zoom never stall Studio
+  Player buffering.
+
+- **Unified full-body exit announcement, fade-away card, and grayed-out post-farewell summary (`EliminationStage`, `EliminationOverlayCard`):**
+  Single-player Influence exit announcements (`format_elimination` outside Two Names, `endgame_elimination`, and classic single-player `council.elimination_resolved`) replace the small top avatar `ResultStage` bar with `EliminationStage` on `INFLUENCE_ROOMS.council`, placing the exiting player at the exact `layoutSoloPresentation` coordinates used by `SoloPresentation` (Farewell thinking and final speech) so the full-body character never changes size or position across beats. On short, narrow stages where stacking speech above would crush a full-body speaker (e.g. `360×240`), `layoutSoloPresentation` keeps the player tall on the floor and anchors the speech bubble underneath their head over their lower body (`above: false`, upward caret) so both `EliminationStage` and `SoloPresentation` preserve a full-height character. The compact voting results card always sits over their feet, smoothly fades away (`eliminationHandoffOpacity`) into Farewell thinking (when present) or final speech without cross-dissolving the character, and on the post-farewell House summary beat (`house-result`) the voting results strip and `HouseMessage` sit on the bottom while the exited player grays out (`grayscale` + gentle dim, smoothly animating from color when immediately following their Farewell and rendering grayed out immediately in isolated cuts or reduced motion).
+
+From `packages/web`, run:
+
+```sh
+NOMINEE_TIEBREAK_PARITY=1 FORMAT_CONTEXT_STUDIO=1 \
+  bun run src/scripts/verify-presentation-parity.ts ../../.renders/nominee-tiebreak-parity
+```
+
+The proof covers Two Names `format_aggregate` → `format_elimination` (asserting
+`<= 1px` portrait steadiness between nominees and across cues with asymmetric
+long vs. short names), `two_names_override_declined`, grounded Two Names
+`house-result`, Empowered tiebreak thinking (full sequence, isolated full-body
+thought, and historical portrait-only fallback), and the 4-beat full-body exit
+sequence (`elimination-exit-sequence`, `elimination-exit-no-thinking`, and
+`elimination-exit-post-isolated`, asserting `<= 1px` full-body size/position
+identity across announcement, farewell, and grayed-out post-farewell House
+results) across `1280×720`, `640×360`, `390×700`, and `360×240` in Viewer,
+Studio Source, Studio Selected cut, reverse-order sampling, and freshly encoded
+H.264 clips.
+
+Existing selection JSONs and frozen sources can be reused directly without
+regenerating game history or pinned media: rebuild prepared bundles from the
+existing selection/source to pick up `nomineeSelection` thinking framing and
+re-encode existing MP4s.
