@@ -1,13 +1,18 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { Hono } from "hono";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { isTransientDatabaseWakeError, schema, type DrizzleDB } from "../db/index.js";
 import { setupTestDB } from "./test-utils.js";
 import { seedRBAC } from "../db/rbac-seed.js";
 import {
+  createAwsSigV4AuthStateTransport,
   createInMemoryCloudAuthStateTransport,
+  DynamoAuthUnavailableError,
+  isDynamoAuthUnavailableError,
   setCloudAuthStateTransportForTests,
+  type CloudAuthStateTransport,
+  type CloudUserAuthSnapshot,
 } from "../lib/aws-dynamodb-auth-state.js";
 import {
   backfillCloudAuthStateFromDb,
@@ -16,6 +21,7 @@ import {
 } from "../services/auth-state-sync.js";
 import { createSessionToken } from "../middleware/auth.js";
 import {
+  authStateUnavailableResponse,
   createDatabaseWakeController,
   DATABASE_STATE_HEADER,
   databaseWakingResponse,
@@ -24,6 +30,8 @@ import {
 import { createAuthRoutes } from "../routes/auth.js";
 import { createMcpOAuthRoutes } from "../routes/mcp-oauth.js";
 import { createMcpRoutes } from "../routes/mcp.js";
+import { createProfileRoutes } from "../routes/profile.js";
+import { createOwnerLearningRoutes } from "../routes/owner-learning.js";
 import {
   CURRENT_PRIVACY_VERSION,
   CURRENT_TERMS_VERSION,
@@ -32,6 +40,7 @@ import {
 import {
   issueCloudWebSessionRefreshToken,
   issueWebSessionRefreshToken,
+  rotateWebSessionRefreshToken,
   WEB_SESSION_REFRESH_COOKIE,
 } from "../services/web-session-refresh.js";
 import {
@@ -44,10 +53,22 @@ import {
 } from "../services/mcp-oauth.js";
 import { banAccountInTransaction, unbanAccountInTransaction } from "../services/account-bans.js";
 import { deleteAccount } from "../services/account-deletion.js";
+import {
+  flushPendingCloudDispatches,
+  setCloudJobTransportForTests,
+} from "../services/cloud-job-dispatcher.js";
+import { executeAsyncJob, parseAsyncJobEnvelope } from "../services/async-job-runner.js";
+import { hashAccountEmail } from "../lib/verified-email.js";
 
 const TEST_ORIGIN = "http://127.0.0.1:3000";
 const TEST_RESOURCE = `${TEST_ORIGIN}/mcp`;
 const TEST_DEPLOY_SHA = "a".repeat(40);
+const TEST_QUEUE_URL = "https://sqs.us-west-1.amazonaws.com/123456789012/house-async-jobs";
+
+const TEST_AWS_CREDENTIALS = async () => ({
+  accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+  secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+});
 
 function pkceChallenge(verifier: string): string {
   return createHash("sha256").update(verifier).digest("base64url");
@@ -58,6 +79,12 @@ function extractRefreshCookie(res: Response): string | null {
   if (!header) return null;
   const match = header.match(new RegExp(`${WEB_SESSION_REFRESH_COOKIE}=([^;]+)`));
   return match?.[1] ?? null;
+}
+
+function hasClearedRefreshCookie(res: Response): boolean {
+  const header = res.headers.get("set-cookie");
+  if (!header) return false;
+  return new RegExp(`${WEB_SESSION_REFRESH_COOKIE}=;.*Max-Age=0`, "i").test(header);
 }
 
 function makeUnreachableDb(): DrizzleDB {
@@ -72,6 +99,36 @@ function makeUnreachableDb(): DrizzleDB {
   });
 }
 
+function makeSnapshot(
+  userId: string,
+  nowMs: number,
+  overrides: Partial<CloudUserAuthSnapshot> = {},
+): CloudUserAuthSnapshot {
+  return {
+    userId,
+    publicId: randomUUID(),
+    handle: "zerowake",
+    walletAddress: null,
+    displayName: "Zero Wake",
+    createdAt: new Date(nowMs).toISOString(),
+    deletedAt: null,
+    bannedAt: null,
+    isServicePrincipal: false,
+    servicePrincipalEnabled: false,
+    roles: ["producer"],
+    permissions: ["manage_game_assets"],
+    legalAcceptance: {
+      termsVersion: CURRENT_TERMS_VERSION,
+      privacyVersion: CURRENT_PRIVACY_VERSION,
+      acceptedAt: new Date(nowMs).toISOString(),
+    },
+    loginMethods: { privy: false, emailPassword: true, farcaster: false },
+    revokedBeforeMs: 0,
+    updatedAtMs: nowMs,
+    ...overrides,
+  };
+}
+
 describe("zero-wake DynamoDB auth state (unit & HTTP routes)", () => {
   const savedEnv: Record<string, string | undefined> = {};
 
@@ -82,6 +139,9 @@ describe("zero-wake DynamoDB auth state (unit & HTTP routes)", () => {
       "WEB_BASE_URL",
       "MCP_OAUTH_RESOURCE_URI",
       "INFLUENCE_MCP_INTROSPECTION_SECRET",
+      "HOUSE_ASYNC_JOBS_QUEUE_URL",
+      "GIT_SHA",
+      "INFLUENCE_DEPLOYMENT_SHA",
     ]) {
       savedEnv[key] = process.env[key];
     }
@@ -90,10 +150,13 @@ describe("zero-wake DynamoDB auth state (unit & HTTP routes)", () => {
     process.env.WEB_BASE_URL = TEST_ORIGIN;
     process.env.MCP_OAUTH_RESOURCE_URI = TEST_RESOURCE;
     process.env.INFLUENCE_MCP_INTROSPECTION_SECRET = "introspect-secret-test-value";
+    process.env.GIT_SHA = TEST_DEPLOY_SHA;
+    process.env.INFLUENCE_DEPLOYMENT_SHA = TEST_DEPLOY_SHA;
   });
 
   afterEach(() => {
     setCloudAuthStateTransportForTests(null);
+    setCloudJobTransportForTests(null);
     for (const [key, value] of Object.entries(savedEnv)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
@@ -107,21 +170,36 @@ describe("zero-wake DynamoDB auth state (unit & HTTP routes)", () => {
   } = {}) {
     const db = options.db ?? makeUnreachableDb();
     let ensureReadyCalls = 0;
-    const ensureReady = async (): Promise<"warm" | "woken"> => {
-      ensureReadyCalls += 1;
-      if (options.onEnsureReady) return options.onEnsureReady();
-      return "woken";
-    };
-
     const wakeController = createDatabaseWakeController(
-      db,
-      { enabled: true, now: options.nowMs },
+      {
+        async execute() {
+          ensureReadyCalls += 1;
+          if (options.onEnsureReady) {
+            await options.onEnsureReady();
+          }
+          return [{ "?column?": 1 }];
+        },
+      } as unknown as Pick<DrizzleDB, "execute">,
+      {
+        enabled: true,
+        now: options.nowMs,
+        initialDelayMs: 1,
+        maxDelayMs: 2,
+        maxWaitMs: 5,
+        sleep: async () => undefined,
+      },
     );
+
+    const ensureReady = () => wakeController.ensureReady();
 
     const app = new Hono();
     app.onError((error, c) => {
       if (isTransientDatabaseWakeError(error)) {
+        wakeController.invalidate();
         return databaseWakingResponse(c, error);
+      }
+      if (isDynamoAuthUnavailableError(error)) {
+        return authStateUnavailableResponse(c, error);
       }
       throw error;
     });
@@ -140,6 +218,7 @@ describe("zero-wake DynamoDB auth state (unit & HTTP routes)", () => {
 
     return {
       app,
+      wakeController,
       getEnsureReadyCalls: () => ensureReadyCalls,
     };
   }
@@ -160,35 +239,14 @@ describe("zero-wake DynamoDB auth state (unit & HTTP routes)", () => {
     expect(isDeferredDatabaseWakePath("/mcp", null, "GET", true)).toBe(true);
   });
 
-  test("full MCP OAuth + /mcp handshake + static tools + refresh + reuse kill + revoke execute with 0 DB queries", async () => {
+  test("full MCP OAuth + /mcp handshake + discovery + static resources/tools + refresh + reuse kill + explicit revoke execute with 0 DB queries", async () => {
     let nowMs = Date.now();
     const transport = createInMemoryCloudAuthStateTransport({ nowMs: () => nowMs });
     setCloudAuthStateTransportForTests(transport);
     await transport.markSeeded(nowMs);
 
     const userId = "user-zero-wake-mcp";
-    await transport.putUserSnapshot({
-      userId,
-      publicId: randomUUID(),
-      handle: "zerowake",
-      walletAddress: null,
-      displayName: "Zero Wake",
-      createdAt: new Date(nowMs).toISOString(),
-      deletedAt: null,
-      bannedAt: null,
-      isServicePrincipal: false,
-      servicePrincipalEnabled: false,
-      roles: ["producer"],
-      permissions: ["manage_game_assets"],
-      legalAcceptance: {
-        termsVersion: CURRENT_TERMS_VERSION,
-        privacyVersion: CURRENT_PRIVACY_VERSION,
-        acceptedAt: new Date(nowMs).toISOString(),
-      },
-      loginMethods: { privy: false, emailPassword: true, farcaster: false },
-      revokedBeforeMs: 0,
-      updatedAtMs: nowMs,
-    }, Math.floor(nowMs / 1000) + 86_400);
+    await transport.putUserSnapshot(makeSnapshot(userId, nowMs));
 
     const sessionJwt = await createSessionToken(userId, {
       roles: ["producer"],
@@ -213,7 +271,6 @@ describe("zero-wake DynamoDB auth state (unit & HTTP routes)", () => {
     expect(regRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
     const regBody = await regRes.json() as { client_id: string };
 
-    // 2. OAuth authorize inspect + approve (0 DB)
     const verifier = "verifier-secret-value-at-least-43-characters-long-123456";
     const challenge = pkceChallenge(verifier);
     const baseAuthReq = {
@@ -227,6 +284,45 @@ describe("zero-wake DynamoDB auth state (unit & HTTP routes)", () => {
       code_challenge_method: "S256",
     };
 
+    const issueGrant = async (scope = "agents:read games:read producer") => {
+      const approveRes = await app.request(`${TEST_ORIGIN}/api/oauth/mcp/authorize`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${sessionJwt}`,
+        },
+        body: JSON.stringify({
+          ...baseAuthReq,
+          decision: "approve",
+          selected_scope: scope,
+        }),
+      });
+      expect(approveRes.status).toBe(200);
+      const authCode = new URL((await approveRes.json() as { redirectTo: string }).redirectTo)
+        .searchParams.get("code")!;
+      expect(authCode).toBeTruthy();
+
+      const tokenRes = await app.request(`${TEST_ORIGIN}/api/oauth/mcp/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          grant_type: "authorization_code",
+          code: authCode,
+          redirect_uri: baseAuthReq.redirect_uri,
+          resource: TEST_RESOURCE,
+          client_id: regBody.client_id,
+          code_verifier: verifier,
+        }),
+      });
+      expect(tokenRes.status).toBe(200);
+      expect(tokenRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+      return {
+        authCode,
+        ...(await tokenRes.json() as { access_token: string; refresh_token: string }),
+      };
+    };
+
+    // 2. OAuth authorize inspect (0 DB)
     const inspectRes = await app.request(`${TEST_ORIGIN}/api/oauth/mcp/authorize`, {
       method: "POST",
       headers: {
@@ -237,52 +333,16 @@ describe("zero-wake DynamoDB auth state (unit & HTTP routes)", () => {
     });
     expect(inspectRes.status).toBe(200);
     expect(inspectRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
-    const inspectBody = await inspectRes.json() as { hasProducerRole: boolean };
-    expect(inspectBody.hasProducerRole).toBe(true);
+    expect((await inspectRes.json() as { hasProducerRole: boolean }).hasProducerRole).toBe(true);
 
-    const approveRes = await app.request(`${TEST_ORIGIN}/api/oauth/mcp/authorize`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${sessionJwt}`,
-      },
-      body: JSON.stringify({
-        ...baseAuthReq,
-        decision: "approve",
-        selected_scope: "agents:read games:read producer",
-      }),
-    });
-    expect(approveRes.status).toBe(200);
-    const approveBody = await approveRes.json() as { redirectTo: string };
-    const authCode = new URL(approveBody.redirectTo).searchParams.get("code");
-    expect(authCode).toBeTruthy();
-
-    // 3. Exchange authorization code (0 DB)
-    const tokenRes = await app.request(`${TEST_ORIGIN}/api/oauth/mcp/token`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        grant_type: "authorization_code",
-        code: authCode,
-        redirect_uri: baseAuthReq.redirect_uri,
-        resource: TEST_RESOURCE,
-        client_id: regBody.client_id,
-        code_verifier: verifier,
-      }),
-    });
-    expect(tokenRes.status).toBe(200);
-    expect(tokenRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
-    const tokenBody = await tokenRes.json() as { access_token: string; refresh_token: string };
-    expect(tokenBody.access_token).toBeTruthy();
-    expect(tokenBody.refresh_token).toBeTruthy();
-
-    // Replaying used auth code fails at 0 DB
+    // 3. Approve + exchange + single-use code replay check (0 DB)
+    const grant1 = await issueGrant();
     const replayCodeRes = await app.request(`${TEST_ORIGIN}/api/oauth/mcp/token`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         grant_type: "authorization_code",
-        code: authCode,
+        code: grant1.authCode,
         redirect_uri: baseAuthReq.redirect_uri,
         resource: TEST_RESOURCE,
         client_id: regBody.client_id,
@@ -291,8 +351,8 @@ describe("zero-wake DynamoDB auth state (unit & HTTP routes)", () => {
     });
     expect(replayCodeRes.status).toBe(400);
 
-    // 4. MCP initialize, tools/list, get_rules, list_agent_voices (all 0 DB!)
-    const mcpCall = (body: Record<string, unknown>, bearer = tokenBody.access_token) =>
+    // 4. Full zero-DB MCP handshake, discovery, static resources, and static tools (WEB-8)
+    const mcpCall = (body: Record<string, unknown>, bearer = grant1.access_token) =>
       app.request(`${TEST_ORIGIN}/mcp`, {
         method: "POST",
         headers: {
@@ -303,43 +363,89 @@ describe("zero-wake DynamoDB auth state (unit & HTTP routes)", () => {
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, ...body }),
       });
 
+    type RpcBody = { result?: Record<string, unknown>; error?: unknown };
+
     const initRes = await mcpCall({
       method: "initialize",
       params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1" } },
     });
     expect(initRes.status).toBe(200);
     expect(initRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    const initBody = await initRes.json() as RpcBody;
+    expect(initBody.error).toBeUndefined();
+    expect(initBody.result?.protocolVersion).toBe("2025-03-26");
+
+    const pingRes = await mcpCall({ method: "ping" });
+    expect(pingRes.status).toBe(200);
+    expect(pingRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect((await pingRes.json() as RpcBody).error).toBeUndefined();
 
     const listToolsRes = await mcpCall({ method: "tools/list" });
     expect(listToolsRes.status).toBe(200);
-    const listToolsBody = await listToolsRes.json() as { result: { tools: Array<{ name: string }> } };
+    const listToolsBody = await listToolsRes.json() as { result: { tools: Array<{ name: string }> }; error?: unknown };
+    expect(listToolsBody.error).toBeUndefined();
     expect(listToolsBody.result.tools.some((t) => t.name === "get_rules")).toBe(true);
     expect(listToolsBody.result.tools.some((t) => t.name === "read_producer_game_analysis")).toBe(true);
 
-    const rulesRes = await mcpCall({
-      method: "tools/call",
-      params: { name: "get_rules", arguments: { gameKind: "influence" } },
-    });
-    expect(rulesRes.status).toBe(200);
-    expect(rulesRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    const listResourcesRes = await mcpCall({ method: "resources/list" });
+    expect(listResourcesRes.status).toBe(200);
+    expect(listResourcesRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    const listResourcesBody = await listResourcesRes.json() as {
+      result?: { resources?: Array<{ uri: string }> };
+      error?: unknown;
+    };
+    expect(listResourcesBody.error).toBeUndefined();
+    expect(listResourcesBody.result?.resources?.some((r) => r.uri === "ui://influence/app")).toBe(true);
+    expect(listResourcesBody.result?.resources?.some((r) => r.uri === "influence-game://deployed/games")).toBe(true);
 
-    const voicesRes = await mcpCall({
-      method: "tools/call",
-      params: { name: "list_agent_voices", arguments: {} },
-    });
-    expect(voicesRes.status).toBe(200);
+    for (const staticUri of ["ui://influence/app", "ui://influence/playback"]) {
+      const readRes = await mcpCall({ method: "resources/read", params: { uri: staticUri } });
+      expect(readRes.status).toBe(200);
+      expect(readRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+      const readBody = await readRes.json() as {
+        result?: { contents?: Array<{ uri: string; text?: string }> };
+        error?: unknown;
+      };
+      expect(readBody.error).toBeUndefined();
+      expect(readBody.result?.contents?.[0]?.uri).toBe(staticUri);
+    }
+
+    for (const [toolName, args] of [
+      ["get_rules", { gameKind: "influence" }],
+      ["search_rules", { gameKind: "influence", query: "shield" }],
+      ["list_archetypes", {}],
+      ["list_agent_voices", {}],
+    ] as const) {
+      const toolRes = await mcpCall({
+        method: "tools/call",
+        params: { name: toolName, arguments: args },
+      });
+      expect(toolRes.status).toBe(200);
+      expect(toolRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+      const toolBody = await toolRes.json() as {
+        result?: { isError?: boolean; content?: unknown[] };
+        error?: unknown;
+      };
+      expect(toolBody.error).toBeUndefined();
+      expect(toolBody.result?.isError).not.toBe(true);
+      expect(Array.isArray(toolBody.result?.content)).toBe(true);
+    }
 
     // 5. Introspect active token (0 DB)
-    const introspectRes = await app.request(`${TEST_ORIGIN}/api/oauth/mcp/introspect`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${process.env.INFLUENCE_MCP_INTROSPECTION_SECRET}`,
-      },
-      body: JSON.stringify({ token: tokenBody.access_token }),
-    });
-    expect(introspectRes.status).toBe(200);
-    expect((await introspectRes.json() as { active: boolean }).active).toBe(true);
+    const introspect = async (token: string) => {
+      const res = await app.request(`${TEST_ORIGIN}/api/oauth/mcp/introspect`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${process.env.INFLUENCE_MCP_INTROSPECTION_SECRET}`,
+        },
+        body: JSON.stringify({ token }),
+      });
+      expect(res.status).toBe(200);
+      expect(res.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+      return (await res.json()) as { active: boolean };
+    };
+    expect((await introspect(grant1.access_token)).active).toBe(true);
 
     // 6. Refresh token rotation (0 DB)
     const refreshRes = await app.request(`${TEST_ORIGIN}/api/oauth/mcp/token`, {
@@ -347,34 +453,54 @@ describe("zero-wake DynamoDB auth state (unit & HTTP routes)", () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         grant_type: "refresh_token",
-        refresh_token: tokenBody.refresh_token,
+        refresh_token: grant1.refresh_token,
         client_id: regBody.client_id,
       }),
     });
     expect(refreshRes.status).toBe(200);
     expect(refreshRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
     const refreshedBody = await refreshRes.json() as { access_token: string; refresh_token: string };
-    expect(refreshedBody.access_token).not.toBe(tokenBody.access_token);
+    expect(refreshedBody.access_token).not.toBe(grant1.access_token);
 
-    // 7. Replaying old refresh token revokes the entire family (including new access token!) at 0 DB
+    // 7. Replaying old refresh token revokes the entire family at 0 DB
     const reuseRes = await app.request(`${TEST_ORIGIN}/api/oauth/mcp/token`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         grant_type: "refresh_token",
-        refresh_token: tokenBody.refresh_token,
+        refresh_token: grant1.refresh_token,
         client_id: regBody.client_id,
       }),
     });
     expect(reuseRes.status).toBe(400);
+    expect((await mcpCall({ method: "ping" }, refreshedBody.access_token)).status).toBe(401);
 
-    // New access token from the compromised family is now rejected immediately at 0 DB
-    const deadAccessRes = await mcpCall({ method: "ping" }, refreshedBody.access_token);
-    expect(deadAccessRes.status).toBe(401);
+    // 8. Explicit /api/oauth/mcp/revoke for BOTH access token AND refresh token at 0 DB (WEB-8)
+    const grantForAccessRevoke = await issueGrant("agents:read");
+    expect((await introspect(grantForAccessRevoke.access_token)).active).toBe(true);
+    const revokeAccessRes = await app.request(`${TEST_ORIGIN}/api/oauth/mcp/revoke`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: grantForAccessRevoke.access_token, client_id: regBody.client_id }),
+    });
+    expect(revokeAccessRes.status).toBe(200);
+    expect(revokeAccessRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect((await introspect(grantForAccessRevoke.access_token)).active).toBe(false);
+    expect((await mcpCall({ method: "ping" }, grantForAccessRevoke.access_token)).status).toBe(401);
+
+    const grantForRefreshRevoke = await issueGrant("agents:read");
+    const revokeRefreshRes = await app.request(`${TEST_ORIGIN}/api/oauth/mcp/revoke`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: grantForRefreshRevoke.refresh_token, client_id: regBody.client_id }),
+    });
+    expect(revokeRefreshRes.status).toBe(200);
+    expect(revokeRefreshRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect((await introspect(grantForRefreshRevoke.access_token)).active).toBe(false);
+    expect((await mcpCall({ method: "ping" }, grantForRefreshRevoke.access_token)).status).toBe(401);
 
     // Forged scanner tokens fail closed at 0 DB
-    const scannerRes = await mcpCall({ method: "ping" }, "forged-scanner-token");
-    expect(scannerRes.status).toBe(401);
+    expect((await mcpCall({ method: "ping" }, "forged-scanner-token")).status).toBe(401);
     const scannerRefreshRes = await app.request(`${TEST_ORIGIN}/api/oauth/mcp/token`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -385,10 +511,9 @@ describe("zero-wake DynamoDB auth state (unit & HTTP routes)", () => {
       }),
     });
     expect(scannerRefreshRes.status).toBe(400);
-
     expect(getEnsureReadyCalls()).toBe(0);
 
-    // 8. DB-backed MCP tool lazily calls ensureDatabaseReady() and returns 503 if Aurora is waking
+    // 9. DB-backed MCP tool AND deployed/games resource lazily call ensureDatabaseReady() (RUN-8)
     const wakingErr = Object.assign(new Error("write CONNECT_TIMEOUT"), { code: "CONNECT_TIMEOUT" });
     const wakingApp = buildZeroDbApp({
       nowMs: () => nowMs,
@@ -396,32 +521,14 @@ describe("zero-wake DynamoDB auth state (unit & HTTP routes)", () => {
         throw wakingErr;
       },
     });
-    // Issue a fresh valid access token via authorize+token on wakingApp
-    const approve2 = await wakingApp.app.request(`${TEST_ORIGIN}/api/oauth/mcp/authorize`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${sessionJwt}` },
-      body: JSON.stringify({ ...baseAuthReq, decision: "approve", selected_scope: "agents:read" }),
-    });
-    const code2 = new URL((await approve2.json() as { redirectTo: string }).redirectTo).searchParams.get("code")!;
-    const tok2 = await (await wakingApp.app.request(`${TEST_ORIGIN}/api/oauth/mcp/token`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        grant_type: "authorization_code",
-        code: code2,
-        redirect_uri: baseAuthReq.redirect_uri,
-        resource: TEST_RESOURCE,
-        client_id: regBody.client_id,
-        code_verifier: verifier,
-      }),
-    })).json() as { access_token: string };
+    const grantForDbTool = await issueGrant("agents:read games:read");
 
     const dbToolRes = await wakingApp.app.request(`${TEST_ORIGIN}/mcp`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
-        Authorization: `Bearer ${tok2.access_token}`,
+        Authorization: `Bearer ${grantForDbTool.access_token}`,
       },
       body: JSON.stringify({
         jsonrpc: "2.0",
@@ -431,38 +538,43 @@ describe("zero-wake DynamoDB auth state (unit & HTTP routes)", () => {
       }),
     });
     expect(dbToolRes.status).toBe(503);
-    expect(wakingApp.getEnsureReadyCalls()).toBe(1);
+    expect(dbToolRes.headers.get("retry-after")).toBe("3");
+    expect(dbToolRes.headers.get(DATABASE_STATE_HEADER)).toBe("waking");
+    expect(wakingApp.getEnsureReadyCalls()).toBeGreaterThanOrEqual(1);
+
+    // resources/read for influence-game://deployed/games must also call ensureDatabaseReady() (RUN-8)
+    const wakingResourceRes = await wakingApp.app.request(`${TEST_ORIGIN}/mcp`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        Authorization: `Bearer ${grantForDbTool.access_token}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "resources/read",
+        params: { uri: "influence-game://deployed/games" },
+      }),
+    });
+    expect(wakingResourceRes.status).toBe(503);
+    expect(wakingResourceRes.headers.get("retry-after")).toBe("3");
+    expect(wakingResourceRes.headers.get(DATABASE_STATE_HEADER)).toBe("waking");
   });
 
-  test("browser /api/auth/me, /api/auth/refresh (with 30s grace & replay kill), and /api/auth/logout run with 0 DB queries", async () => {
+  test("browser /api/auth/me, /api/auth/refresh (30s grace, out-of-order concurrency SEC-1, 35-day RUN-7), and /api/auth/logout run with 0 DB queries", async () => {
     let nowMs = Date.now();
     const transport = createInMemoryCloudAuthStateTransport({ nowMs: () => nowMs });
     setCloudAuthStateTransportForTests(transport);
     await transport.markSeeded(nowMs);
 
     const userId = "user-zero-wake-web";
-    await transport.putUserSnapshot({
-      userId,
-      publicId: randomUUID(),
+    await transport.putUserSnapshot(makeSnapshot(userId, nowMs, {
       handle: "webuser",
-      walletAddress: null,
       displayName: "Web User",
-      createdAt: new Date(nowMs).toISOString(),
-      deletedAt: null,
-      bannedAt: null,
-      isServicePrincipal: false,
-      servicePrincipalEnabled: false,
       roles: ["player"],
       permissions: ["create_agent"],
-      legalAcceptance: {
-        termsVersion: CURRENT_TERMS_VERSION,
-        privacyVersion: CURRENT_PRIVACY_VERSION,
-        acceptedAt: new Date(nowMs).toISOString(),
-      },
-      loginMethods: { privy: false, emailPassword: true, farcaster: false },
-      revokedBeforeMs: 0,
-      updatedAtMs: nowMs,
-    }, Math.floor(nowMs / 1000) + 86_400);
+    }));
 
     const jwt = await createSessionToken(userId, { roles: ["player"], permissions: ["create_agent"] });
     const issued = await issueCloudWebSessionRefreshToken(userId, { now: new Date(nowMs) });
@@ -489,7 +601,7 @@ describe("zero-wake DynamoDB auth state (unit & HTTP routes)", () => {
     });
     expect(refresh1.status).toBe(200);
     expect(refresh1.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
-    const rotatedCookie = extractRefreshCookie(refresh1);
+    const rotatedCookie = extractRefreshCookie(refresh1)!;
     expect(rotatedCookie).toBeTruthy();
     expect(rotatedCookie).not.toBe(issued.refreshToken);
 
@@ -505,6 +617,56 @@ describe("zero-wake DynamoDB auth state (unit & HTTP routes)", () => {
     expect(graceRes.status).toBe(200);
     expect(extractRefreshCookie(graceRes)).toBeNull();
 
+    // SEC-1 regression: deterministic in-flight race where Tab A starts EARLIER (reads replacedAtMs === null),
+    // pauses before its conditional write while Tab B starts LATER and commits first, then Tab A finishes second!
+    const racingBase = await issueCloudWebSessionRefreshToken(userId, { now: new Date(nowMs) });
+    let releaseTabA!: () => void;
+    let tabAReachedRotate!: () => void;
+    const tabABarrier = new Promise<void>((resolve) => { releaseTabA = resolve; });
+    const tabAWaiting = new Promise<void>((resolve) => { tabAReachedRotate = resolve; });
+    let interceptedFirstRotate = false;
+    const raceTransport: CloudAuthStateTransport = {
+      ...transport,
+      async rotateWebRefreshToken(params) {
+        if (!interceptedFirstRotate) {
+          interceptedFirstRotate = true;
+          tabAReachedRotate();
+          await tabABarrier;
+        }
+        return transport.rotateWebRefreshToken(params);
+      },
+    };
+    setCloudAuthStateTransportForTests(raceTransport);
+
+    // Tab A starts at nowMs, reads unreplaced token, then pauses right before TransactWriteItems
+    const tabAPromise = rotateWebSessionRefreshToken(makeUnreachableDb(), racingBase.refreshToken, {
+      nowFn: () => nowMs,
+    });
+    await tabAWaiting;
+
+    // Tab B starts LATER (+250ms) and commits its rotation first (replacedAtMs = nowMs + 250)
+    nowMs += 250;
+    const tabBResult = await rotateWebSessionRefreshToken(makeUnreachableDb(), racingBase.refreshToken, {
+      nowFn: () => nowMs,
+    });
+    expect(tabBResult.status).toBe("ok");
+
+    // Advance clock +50ms and release Tab A: its conditional write fails, rereads fresh clock,
+    // and succeeds inside grace window without revoking Tab B's new session!
+    nowMs += 50;
+    releaseTabA();
+    const tabAResult = await tabAPromise;
+    expect(tabAResult.status).toBe("ok");
+    setCloudAuthStateTransportForTests(transport);
+
+    expect(tabBResult.status === "ok" && tabBResult.refreshToken).toBeTruthy();
+    const afterRaceResult = await rotateWebSessionRefreshToken(
+      makeUnreachableDb(),
+      tabBResult.status === "ok" ? tabBResult.refreshToken! : "",
+      { nowFn: () => nowMs + 1_000 },
+    );
+    expect(afterRaceResult.status).toBe("ok");
+
     // Replay outside 30s grace revokes entire family
     nowMs += 40_000;
     const replayRes = await app.request(`${TEST_ORIGIN}/api/auth/refresh`, {
@@ -517,7 +679,6 @@ describe("zero-wake DynamoDB auth state (unit & HTTP routes)", () => {
     expect(replayRes.status).toBe(401);
     expect((await replayRes.json() as { code: string }).code).toBe("SESSION_REFRESH_REUSED");
 
-    // Rotated token from compromised family is now dead too
     const deadRotated = await app.request(`${TEST_ORIGIN}/api/auth/refresh`, {
       method: "POST",
       headers: {
@@ -526,6 +687,25 @@ describe("zero-wake DynamoDB auth state (unit & HTTP routes)", () => {
       },
     });
     expect(deadRotated.status).toBe(401);
+
+    // RUN-7 regression: after 35 days (past old 30-day TTL), active user snapshot STILL serves 0-DB!
+    const longLived = await issueCloudWebSessionRefreshToken(userId, { now: new Date(nowMs) });
+    nowMs += 35 * 24 * 60 * 60 * 1000;
+    const day35Refresh = await app.request(`${TEST_ORIGIN}/api/auth/refresh`, {
+      method: "POST",
+      headers: {
+        Origin: TEST_ORIGIN,
+        Cookie: `${WEB_SESSION_REFRESH_COOKIE}=${longLived.refreshToken}`,
+      },
+    });
+    expect(day35Refresh.status).toBe(200);
+    expect(day35Refresh.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    const day35Jwt = (await day35Refresh.json() as { token: string }).token;
+    const day35Me = await app.request(`${TEST_ORIGIN}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${day35Jwt}` },
+    });
+    expect(day35Me.status).toBe(200);
+    expect(day35Me.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
 
     // Fresh family + logout revokes at 0 DB
     const fresh = await issueCloudWebSessionRefreshToken(userId, { now: new Date(nowMs) });
@@ -549,30 +729,252 @@ describe("zero-wake DynamoDB auth state (unit & HTTP routes)", () => {
     expect(afterLogout.status).toBe(401);
     expect(getEnsureReadyCalls()).toBe(0);
   });
+
+  test("AWS SigV4 transport retries TransactionConflict, distinguishes persistent conflict from reuse, and throws DynamoAuthUnavailableError on persistent UnprocessedKeys (SEC-3, SEC-5, RUN-5)", async () => {
+    const sleepCalls: number[] = [];
+    let attempt = 0;
+
+    // 1. SEC-3: transient TransactionConflict succeeds on retry for both MCP & web rotation
+    const makeConflictThenSucceedFetch = (failCount: number): typeof fetch =>
+      (async () => {
+        attempt += 1;
+        if (attempt <= failCount) {
+          return new Response(JSON.stringify({
+            __type: "com.amazonaws.dynamodb.v20120810#TransactionCanceledException",
+            Message: "Transaction cancelled, please refer cancellation reasons",
+            CancellationReasons: [{ Code: "TransactionConflict" }, { Code: "None" }, { Code: "None" }],
+          }), { status: 400, headers: { "Content-Type": "application/x-amz-json-1.0" } });
+        }
+        return new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { "Content-Type": "application/x-amz-json-1.0" },
+        });
+      }) as unknown as typeof fetch;
+
+    const nowIso = new Date().toISOString();
+    const mcpTransport = createAwsSigV4AuthStateTransport(
+      { region: "us-west-1", tableName: "HouseAuthState-test" },
+      {
+        fetchFn: makeConflictThenSucceedFetch(2),
+        resolveCredentials: TEST_AWS_CREDENTIALS,
+        sleepFn: async (ms) => { sleepCalls.push(ms); },
+      },
+    );
+    const mcpRotated = await mcpTransport.rotateMcpRefreshToken({
+      oldTokenHash: "sha256:old-mcp",
+      tokenFamilyId: "fam-mcp",
+      nowIso,
+      newRefreshToken: {
+        id: "rt-2",
+        tokenHash: "sha256:new-mcp-rt",
+        tokenFamilyId: "fam-mcp",
+        userId: "u1",
+        walletAddress: null,
+        clientId: "c1",
+        resourceUri: TEST_RESOURCE,
+        scope: "agents:read",
+        audience: MCP_OAUTH_AUDIENCE,
+        purpose: MCP_OAUTH_PURPOSE,
+        expiresAt: nowIso,
+        replacedAt: null,
+        revokedAt: null,
+        reusedAt: null,
+        createdAtMs: Date.now(),
+      },
+      newRefreshTtlEpochSeconds: Math.floor(Date.now() / 1000) + 3600,
+      newAccessToken: {
+        id: "at-2",
+        tokenHash: "sha256:new-mcp-at",
+        userId: "u1",
+        walletAddress: null,
+        clientId: "c1",
+        resourceUri: TEST_RESOURCE,
+        scope: "agents:read",
+        audience: MCP_OAUTH_AUDIENCE,
+        purpose: MCP_OAUTH_PURPOSE,
+        refreshTokenId: "rt-2",
+        refreshTokenFamilyId: "fam-mcp",
+        expiresAt: nowIso,
+        revokedAt: null,
+        createdAtMs: Date.now(),
+      },
+      newAccessTtlEpochSeconds: Math.floor(Date.now() / 1000) + 3600,
+      familyTtlEpochSeconds: Math.floor(Date.now() / 1000) + 3600,
+    });
+    expect(mcpRotated).toEqual({ ok: true });
+    expect(attempt).toBe(3);
+    expect(sleepCalls.length).toBe(2);
+
+    attempt = 0;
+    const webTransport = createAwsSigV4AuthStateTransport(
+      { region: "us-west-1", tableName: "HouseAuthState-test" },
+      {
+        fetchFn: makeConflictThenSucceedFetch(1),
+        resolveCredentials: TEST_AWS_CREDENTIALS,
+        sleepFn: async () => undefined,
+      },
+    );
+    const webRotated = await webTransport.rotateWebRefreshToken({
+      oldTokenHash: "sha256:old-web",
+      tokenFamilyId: "fam-web",
+      replacedAtMs: Date.now(),
+      newToken: {
+        id: "wrt-2",
+        tokenHash: "sha256:new-web",
+        tokenFamilyId: "fam-web",
+        userId: "u1",
+        authenticatedAtMs: Date.now(),
+        expiresAtMs: Date.now() + 60_000,
+        replacedAtMs: null,
+        revokedAtMs: null,
+        reusedAtMs: null,
+        createdAtMs: Date.now(),
+      },
+      newTtlEpochSeconds: Math.floor(Date.now() / 1000) + 3600,
+      familyTtlEpochSeconds: Math.floor(Date.now() / 1000) + 3600,
+    });
+    expect(webRotated).toEqual({ ok: true });
+    expect(attempt).toBe(2);
+
+    // 2. SEC-3: exhausted TransactionConflict where reread shows token still unreplaced throws DynamoAuthUnavailableError
+    const activeTokenDoc = {
+      id: "wrt-1",
+      tokenHash: "sha256:old-web",
+      tokenFamilyId: "fam-web",
+      userId: "u1",
+      authenticatedAtMs: Date.now(),
+      expiresAtMs: Date.now() + 60_000,
+      replacedAtMs: null,
+      revokedAtMs: null,
+      reusedAtMs: null,
+      createdAtMs: Date.now(),
+    };
+    const activeFamilyDoc = { familyId: "fam-web", userId: "u1", revokedAt: null, createdAtMs: Date.now() };
+    const persistentConflictTransport = createAwsSigV4AuthStateTransport(
+      { region: "us-west-1", tableName: "HouseAuthState-test" },
+      {
+        resolveCredentials: TEST_AWS_CREDENTIALS,
+        sleepFn: async () => undefined,
+        fetchFn: (async (_url: string | URL | Request, init?: RequestInit) => {
+          const target = (init?.headers as Record<string, string>)["x-amz-target"] ?? "";
+          if (target.endsWith(".TransactWriteItems")) {
+            return new Response(JSON.stringify({
+              __type: "com.amazonaws.dynamodb.v20120810#TransactionCanceledException",
+              CancellationReasons: [{ Code: "TransactionConflict" }, { Code: "None" }, { Code: "None" }],
+            }), { status: 400 });
+          }
+          if (target.endsWith(".GetItem")) {
+            return new Response(JSON.stringify({
+              Item: { pk: { S: "web:rt:sha256:old-web" }, payload: { S: JSON.stringify(activeTokenDoc) } },
+            }), { status: 200 });
+          }
+          return new Response(JSON.stringify({
+            Responses: {
+              "HouseAuthState-test": [
+                { pk: { S: "web:fam:fam-web" }, payload: { S: JSON.stringify(activeFamilyDoc) } },
+              ],
+            },
+          }), { status: 200 });
+        }) as unknown as typeof fetch,
+      },
+    );
+    await expect(persistentConflictTransport.rotateWebRefreshToken({
+      oldTokenHash: "sha256:old-web",
+      tokenFamilyId: "fam-web",
+      replacedAtMs: Date.now(),
+      newToken: { ...activeTokenDoc, id: "wrt-3", tokenHash: "sha256:new-web-3" },
+      newTtlEpochSeconds: Math.floor(Date.now() / 1000) + 3600,
+      familyTtlEpochSeconds: Math.floor(Date.now() / 1000) + 3600,
+    })).rejects.toBeInstanceOf(DynamoAuthUnavailableError);
+
+    // 3. SEC-5 / RUN-5: persistent UnprocessedKeys throws DynamoAuthUnavailableError -> 503 without clearing cookie or waking DB!
+    let batchAttempts = 0;
+    const partialBatchTransport = createAwsSigV4AuthStateTransport(
+      { region: "us-west-1", tableName: "HouseAuthState-test" },
+      {
+        resolveCredentials: TEST_AWS_CREDENTIALS,
+        sleepFn: async () => undefined,
+        fetchFn: (async (_url: string | URL | Request, init?: RequestInit) => {
+          const target = (init?.headers as Record<string, string>)["x-amz-target"] ?? "";
+          if (target.endsWith(".GetItem")) {
+            return new Response(JSON.stringify({
+              Item: { pk: { S: "web:rt:sha256:old-web" }, payload: { S: JSON.stringify(activeTokenDoc) } },
+            }), { status: 200 });
+          }
+          if (target.endsWith(".BatchGetItem")) {
+            batchAttempts += 1;
+            return new Response(JSON.stringify({
+              Responses: { "HouseAuthState-test": [] },
+              UnprocessedKeys: {
+                "HouseAuthState-test": {
+                  Keys: [{ pk: { S: "web:fam:fam-web" } }, { pk: { S: "user:u1" } }],
+                  ConsistentRead: true,
+                },
+              },
+            }), { status: 200 });
+          }
+          return new Response(JSON.stringify({}), { status: 200 });
+        }) as unknown as typeof fetch,
+      },
+    );
+    await expect(partialBatchTransport.getWebRefreshTokenBundle("sha256:old-web"))
+      .rejects.toBeInstanceOf(DynamoAuthUnavailableError);
+    expect(batchAttempts).toBe(4);
+
+    // HTTP /api/auth/refresh with persistent UnprocessedKeys returns 503, preserves cookie, 0 DB wakes
+    setCloudAuthStateTransportForTests(partialBatchTransport);
+    const { app, getEnsureReadyCalls } = buildZeroDbApp();
+    const unavailableRes = await app.request(`${TEST_ORIGIN}/api/auth/refresh`, {
+      method: "POST",
+      headers: {
+        Origin: TEST_ORIGIN,
+        Cookie: `${WEB_SESSION_REFRESH_COOKIE}=valid-refresh-cookie-value`,
+      },
+    });
+    expect(unavailableRes.status).toBe(503);
+    expect(unavailableRes.headers.get("retry-after")).toBe("2");
+    expect(hasClearedRefreshCookie(unavailableRes)).toBe(false);
+    expect(await unavailableRes.json()).toMatchObject({
+      code: "AUTH_STATE_UNAVAILABLE",
+      retryable: true,
+    });
+    expect(getEnsureReadyCalls()).toBe(0);
+  });
 });
 
-describe("cloud auth state Postgres sync, ban/unban/delete revocation, and backfill", () => {
+describe("cloud auth state Postgres sync, cutover, revocation, owner-learning, and backfill", () => {
   const savedEnv: Record<string, string | undefined> = {};
 
   beforeEach(() => {
-    for (const key of ["JWT_SECRET", "PUBLIC_URL", "WEB_BASE_URL", "MCP_OAUTH_RESOURCE_URI"]) {
+    for (const key of [
+      "JWT_SECRET",
+      "PUBLIC_URL",
+      "WEB_BASE_URL",
+      "MCP_OAUTH_RESOURCE_URI",
+      "HOUSE_ASYNC_JOBS_QUEUE_URL",
+      "GIT_SHA",
+      "INFLUENCE_DEPLOYMENT_SHA",
+    ]) {
       savedEnv[key] = process.env[key];
     }
     process.env.JWT_SECRET = "test-cloud-auth-pg-secret-minimum-32-chars!";
     process.env.PUBLIC_URL = TEST_ORIGIN;
     process.env.WEB_BASE_URL = TEST_ORIGIN;
     process.env.MCP_OAUTH_RESOURCE_URI = TEST_RESOURCE;
+    process.env.GIT_SHA = TEST_DEPLOY_SHA;
+    process.env.INFLUENCE_DEPLOYMENT_SHA = TEST_DEPLOY_SHA;
   });
 
   afterEach(() => {
     setCloudAuthStateTransportForTests(null);
+    setCloudJobTransportForTests(null);
     for (const [key, value] of Object.entries(savedEnv)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
   });
 
-  test("backfills active Postgres MCP & web sessions into DynamoDB and enforces ban -> unban + deletion immediately", async () => {
+  test("backfills active Postgres MCP clients, auth codes (RUN-4), tokens, & web sessions; enforces ban -> unban -> post-unban 200 -> delete 401 (WEB-7)", async () => {
     const db = await setupTestDB();
     await seedRBAC(db);
     const adminId = randomUUID();
@@ -585,7 +987,7 @@ describe("cloud auth state Postgres sync, ban/unban/delete revocation, and backf
     await db.insert(schema.userRoles).values({ userId: adminId, roleId: sysopRole!.id, grantedBy: "test" });
     await recordCurrentLegalAcceptance(db, userId, "account_creation", TEST_DEPLOY_SHA);
 
-    // Issue legacy Postgres-only client, MCP tokens, and web refresh token BEFORE enabling DynamoDB
+    // Issue legacy Postgres-only client, MCP tokens, an UNUSED pre-cutover auth code (RUN-4), and web refresh token
     setCloudAuthStateTransportForTests(null);
     const reg = await registerMcpOAuthClient(db, {
       client_name: "Legacy Client",
@@ -598,7 +1000,8 @@ describe("cloud auth state Postgres sync, ban/unban/delete revocation, and backf
     expect(reg.status).toBe(201);
     const clientId = reg.body.client_id as string;
     const verifier = "legacy-verifier-value-at-least-43-characters-long-99999";
-    const authRes = await authorizeMcpOAuth(db, { id: userId, walletAddress: null, displayName: "Player One" }, {
+
+    const approve1 = await authorizeMcpOAuth(db, { id: userId, walletAddress: null, displayName: "Player One" }, {
       response_type: "code",
       client_id: clientId,
       redirect_uri: "http://127.0.0.1:41111/cb",
@@ -610,10 +1013,10 @@ describe("cloud auth state Postgres sync, ban/unban/delete revocation, and backf
       code_challenge: pkceChallenge(verifier),
       code_challenge_method: "S256",
     });
-    const code = new URL(authRes.body.redirectTo as string).searchParams.get("code")!;
+    const code1 = new URL(approve1.body.redirectTo as string).searchParams.get("code")!;
     const tokRes = await exchangeMcpOAuthCode(db, {
       grant_type: "authorization_code",
-      code,
+      code: code1,
       redirect_uri: "http://127.0.0.1:41111/cb",
       resource: TEST_RESOURCE,
       client_id: clientId,
@@ -622,25 +1025,57 @@ describe("cloud auth state Postgres sync, ban/unban/delete revocation, and backf
     expect(tokRes.status).toBe(200);
     const legacyMcpAccess = tokRes.body.access_token as string;
     const legacyMcpRefresh = tokRes.body.refresh_token as string;
+
+    // Pre-cutover in-flight authorization code NOT yet exchanged before migration (RUN-4)
+    const preCutoverApprove = await authorizeMcpOAuth(db, { id: userId, walletAddress: null, displayName: "Player One" }, {
+      response_type: "code",
+      client_id: clientId,
+      redirect_uri: "http://127.0.0.1:41111/cb",
+      resource: TEST_RESOURCE,
+      scope: "agents:read",
+      selected_scope: "agents:read",
+      decision: "approve",
+      state: "st-pre-cutover",
+      code_challenge: pkceChallenge(verifier),
+      code_challenge_method: "S256",
+    });
+    const preCutoverCode = new URL(preCutoverApprove.body.redirectTo as string).searchParams.get("code")!;
     const legacyWebRefresh = await issueWebSessionRefreshToken(db, userId);
 
-    // Now enable DynamoDB and run backfill
+    // Enable DynamoDB and run backfill
     const transport = createInMemoryCloudAuthStateTransport();
     setCloudAuthStateTransportForTests(transport);
     const summary = await backfillCloudAuthStateFromDb(db);
     expect(summary.skipped).toBe(false);
     expect(summary.mcpClients).toBeGreaterThanOrEqual(1);
+    expect(summary.mcpAuthCodes).toBeGreaterThanOrEqual(1);
     expect(summary.mcpRefreshTokens).toBeGreaterThanOrEqual(1);
     expect(summary.mcpAccessTokens).toBeGreaterThanOrEqual(1);
     expect(summary.webRefreshTokens).toBeGreaterThanOrEqual(1);
     expect(await transport.isSeeded()).toBe(true);
 
-    // Build zero-DB app (fails if Postgres is touched!) and verify backfilled tokens work at 0 DB!
+    // Build zero-DB app (fails if Postgres is touched!)
     const zeroApp = new Hono();
     const deadDb = makeUnreachableDb();
     zeroApp.route("/", createAuthRoutes(deadDb));
     zeroApp.route("/", createMcpOAuthRoutes(deadDb, () => undefined));
     zeroApp.route("/", createMcpRoutes(deadDb, { auditLogger: () => undefined }));
+
+    // RUN-4: exchange the pre-cutover auth code AFTER seeding at 0 DB!
+    const preCutoverExchange = await zeroApp.request(`${TEST_ORIGIN}/api/oauth/mcp/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        grant_type: "authorization_code",
+        code: preCutoverCode,
+        redirect_uri: "http://127.0.0.1:41111/cb",
+        resource: TEST_RESOURCE,
+        client_id: clientId,
+        code_verifier: verifier,
+      }),
+    });
+    expect(preCutoverExchange.status).toBe(200);
+    expect(((await preCutoverExchange.json()) as { access_token: string }).access_token).toBeTruthy();
 
     const preBanMcpRes = await zeroApp.request(`${TEST_ORIGIN}/mcp`, {
       method: "POST",
@@ -664,8 +1099,9 @@ describe("cloud auth state Postgres sync, ban/unban/delete revocation, and backf
     const rotatedWebCookie = extractRefreshCookie(preBanWebRes)!;
     const preBanJwt = (await preBanWebRes.json() as { token: string }).token;
 
-    // Ban the user in Postgres and sync snapshot with revokedBeforeMs (future +2s to distinguish JWT iat)
-    const banCutoffMs = Date.now() + 2_000;
+    // Ban with cutoff cleanly AFTER preBanJwt iat (wait past current second boundary for crisp iat separation)
+    await new Promise((resolve) => setTimeout(resolve, 1_050));
+    const banCutoffMs = Date.now();
     await db.transaction((tx) =>
       banAccountInTransaction(tx, { userId, actorId: adminId, reason: "abuse" }),
     );
@@ -701,7 +1137,7 @@ describe("cloud auth state Postgres sync, ban/unban/delete revocation, and backf
       }),
     })).status).toBe(400);
 
-    // Unban user: pre-ban tokens MUST remain permanently dead via revokedBeforeMs!
+    // Unban user: pre-ban tokens stay permanently dead via revokedBeforeMs, while a NEW session succeeds! (WEB-7)
     await db.transaction((tx) => unbanAccountInTransaction(tx, { userId, actorId: adminId }));
     await syncUserAuthSnapshotToCloud(db, userId);
 
@@ -718,19 +1154,666 @@ describe("cloud auth state Postgres sync, ban/unban/delete revocation, and backf
       body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" }),
     })).status).toBe(401);
 
-    // Owner-learning pending marker stays zero-DB when absent
-    expect(await transport.hasOwnerLearningPendingOffer(userId)).toBe(false);
-    await recordOwnerLearningPendingOfferInCloud(userId);
-    expect(await transport.hasOwnerLearningPendingOffer(userId)).toBe(true);
+    // Issue fresh post-unban session AFTER banCutoffMs and prove it returns 200 BEFORE deletion (WEB-7)
+    await new Promise((resolve) => setTimeout(resolve, 1_050));
+    const postUnbanJwt = await createSessionToken(userId);
+    const beforeDeleteRes = await zeroApp.request(`${TEST_ORIGIN}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${postUnbanJwt}` },
+    });
+    expect(beforeDeleteRes.status).toBe(200);
 
-    // Account deletion revokes snapshot immediately
-    const postUnbanJwt = await createSessionToken(userId, { authenticatedAt: Math.floor(banCutoffMs / 1000) + 5 });
+    // Owner-learning pending marker version stays null when absent
+    expect(await transport.getOwnerLearningPendingOfferVersion(userId)).toBeNull();
+    await recordOwnerLearningPendingOfferInCloud(userId);
+    expect(await transport.getOwnerLearningPendingOfferVersion(userId)).toBeTruthy();
+
+    // Now deleteAccount revokes that previously-valid 200 session immediately! (WEB-7)
     await deleteAccount(db, userId);
     const snapAfterDelete = await transport.getUserSnapshot(userId);
     expect(snapAfterDelete?.deletedAt).toBeTruthy();
     expect((await zeroApp.request(`${TEST_ORIGIN}/api/auth/me`, {
       headers: { Authorization: `Bearer ${postUnbanJwt}` },
     })).status).toBe(401);
+  });
+
+  test("interrupted backfill monotonicity (RUN-2) and multi-rotation web family import (RUN-3)", async () => {
+    const db = await setupTestDB();
+    await seedRBAC(db);
+    const userId = randomUUID();
+    await db.insert(schema.users).values({ id: userId, displayName: "Backfill User", handle: "bfuser" });
+    await recordCurrentLegalAcceptance(db, userId, "account_creation", TEST_DEPLOY_SHA);
+
+    setCloudAuthStateTransportForTests(null);
+    const reg = await registerMcpOAuthClient(db, {
+      client_name: "Cutover Client",
+      redirect_uris: ["http://127.0.0.1:42222/cb"],
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      token_endpoint_auth_method: "none",
+      scope: "agents:read games:read",
+    });
+    const clientId = reg.body.client_id as string;
+    const verifier = "cutover-verifier-value-at-least-43-characters-long-1234";
+    const approved = await authorizeMcpOAuth(db, { id: userId, walletAddress: null, displayName: "Backfill User" }, {
+      response_type: "code",
+      client_id: clientId,
+      redirect_uri: "http://127.0.0.1:42222/cb",
+      resource: TEST_RESOURCE,
+      scope: "agents:read games:read",
+      selected_scope: "agents:read games:read",
+      decision: "approve",
+      state: "st-cutover",
+      code_challenge: pkceChallenge(verifier),
+      code_challenge_method: "S256",
+    });
+    const code = new URL(approved.body.redirectTo as string).searchParams.get("code")!;
+    const tokRes = await exchangeMcpOAuthCode(db, {
+      grant_type: "authorization_code",
+      code,
+      redirect_uri: "http://127.0.0.1:42222/cb",
+      resource: TEST_RESOURCE,
+      client_id: clientId,
+      code_verifier: verifier,
+    });
+    const oldMcpRefresh = tokRes.body.refresh_token as string;
+
+    // Insert 12 unexpired web refresh tokens sharing ONE tokenFamilyId (RUN-3)
+    const sharedFamilyId = randomUUID();
+    const now = new Date();
+    const futureExp = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+    const rawTokens: string[] = [];
+    for (let i = 0; i < 12; i += 1) {
+      const raw = `multi-rotation-token-${i}-${randomUUID()}`;
+      rawTokens.push(raw);
+      await db.insert(schema.userSessionRefreshTokens).values({
+        id: randomUUID(),
+        tokenHash: `sha256:${createHash("sha256").update(raw).digest("hex")}`,
+        tokenFamilyId: sharedFamilyId,
+        userId,
+        authenticatedAt: now,
+        expiresAt: futureExp,
+        replacedAt: i < 11 ? now : null,
+        createdAt: now,
+      });
+    }
+
+    // First backfill fails right before markSeeded (simulating interrupted migration)
+    const base = createInMemoryCloudAuthStateTransport();
+    let failMarkSeeded = true;
+    let webFamilyWrites = 0;
+    const wrapped: CloudAuthStateTransport = {
+      ...base,
+      async putFamilyMonotonic(kind, family, ttl) {
+        if (kind === "web" && family.familyId === sharedFamilyId) webFamilyWrites += 1;
+        return base.putFamilyMonotonic(kind, family, ttl);
+      },
+      async markSeeded(ts) {
+        if (failMarkSeeded) throw new Error("Simulated interruption before markSeeded");
+        return base.markSeeded(ts);
+      },
+    };
+    setCloudAuthStateTransportForTests(wrapped);
+
+    await expect(backfillCloudAuthStateFromDb(db)).rejects.toThrow("Simulated interruption");
+    expect(await base.isSeeded()).toBe(false);
+    // RUN-3: shared web family written ONCE despite 12 unexpired rows in that family!
+    expect(webFamilyWrites).toBe(1);
+
+    // Now live traffic rotates the MCP refresh token and revokes the web family in DynamoDB!
+    const liveRotate = await exchangeMcpOAuthCode(db, {
+      grant_type: "refresh_token",
+      refresh_token: oldMcpRefresh,
+      client_id: clientId,
+    });
+    expect(liveRotate.status).toBe(200);
+    const liveNewMcpRefresh = liveRotate.body.refresh_token as string;
+    await base.revokeWebFamily(sharedFamilyId, userId, new Date().toISOString(), Math.floor(futureExp.getTime() / 1000) + 3600);
+
+    // Retry backfill AND run explicit --reconcile: must NEVER overwrite live DynamoDB rotation/revocation! (RUN-2)
+    failMarkSeeded = false;
+    await backfillCloudAuthStateFromDb(db);
+    expect(await base.isSeeded()).toBe(true);
+    await backfillCloudAuthStateFromDb(db, { reconcile: true });
+
+    // Replaying the OLD MCP refresh token must STILL see replacedAt (rejected as reuse, not re-activated!)
+    const replayOld = await exchangeMcpOAuthCode(makeUnreachableDb(), {
+      grant_type: "refresh_token",
+      refresh_token: oldMcpRefresh,
+      client_id: clientId,
+    });
+    expect(replayOld.status).toBe(400);
+    expect(liveNewMcpRefresh).toBeTruthy();
+
+    // The revoked web family must STILL be revoked (not un-revoked by Postgres rows!)
+    const latestWebHash = `sha256:${createHash("sha256").update(rawTokens[11]!).digest("hex")}`;
+    const webBundle = await base.getWebRefreshTokenBundle(latestWebHash);
+    expect(webBundle.family?.revokedAt).toBeTruthy();
+  });
+
+  test("login fails closed (503, no cookie) on DynamoDB write failure (SEC-2), and profile/legal sync failure returns 503 + enqueues durable reconciliation (SEC-4)", async () => {
+    const db = await setupTestDB();
+    await seedRBAC(db);
+    const userId = randomUUID();
+    await db.insert(schema.users).values({
+      id: userId,
+      displayName: "Original Name",
+      handle: "originalname",
+    });
+
+    const base = createInMemoryCloudAuthStateTransport();
+    let failWebRefreshWrite = false;
+    let failUserSnapshotPut = false;
+    const flakyTransport: CloudAuthStateTransport = {
+      ...base,
+      async putWebRefreshToken(token, ttl, family) {
+        if (failWebRefreshWrite) throw new DynamoAuthUnavailableError("Simulated DynamoDB write failure");
+        return base.putWebRefreshToken(token, ttl, family);
+      },
+      async putUserSnapshot(snapshot, options) {
+        if (failUserSnapshotPut) throw new DynamoAuthUnavailableError("Simulated DynamoDB snapshot write failure");
+        return base.putUserSnapshot(snapshot, options);
+      },
+    };
+    setCloudAuthStateTransportForTests(flakyTransport);
+    await base.markSeeded(Date.now());
+    await syncUserAuthSnapshotToCloud(db, userId);
+
+    const enqueuedMessages: Array<{ queueUrl: string; body: string }> = [];
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = TEST_QUEUE_URL;
+    setCloudJobTransportForTests({
+      async send(input) {
+        enqueuedMessages.push({ queueUrl: input.queueUrl, body: input.body });
+        return { messageId: `msg-${enqueuedMessages.length}` };
+      },
+    });
+
+    // 1. SEC-2: login returns 503 without setting refresh cookie when DynamoDB refresh mirror fails
+    const loginApp = new Hono();
+    loginApp.route("/", createAuthRoutes(db, {
+      managedAuthMode: "full",
+      clerkVerifier: {
+        provider: "clerk",
+        verify: async () => ({
+          status: "verified",
+          evidence: {
+            provider: "clerk",
+            subject: `clerk-${userId}`,
+            owner: {
+              kind: "email",
+              normalizedEmail: "sec2@example.com",
+            },
+            productWalletAddress: null,
+          },
+        }),
+      },
+    }));
+    await db.insert(schema.authenticationCredentials).values({
+      id: randomUUID(),
+      userId,
+      provider: "clerk",
+      providerSubject: `clerk-${userId}`,
+    });
+    await db.insert(schema.verifiedEmailClaims).values({
+      emailHash: hashAccountEmail("sec2@example.com"),
+      userId,
+      state: "active",
+    });
+    await recordCurrentLegalAcceptance(db, userId, "account_creation", TEST_DEPLOY_SHA);
+    await syncUserAuthSnapshotToCloud(db, userId);
+
+    failWebRefreshWrite = true;
+    const failedLoginRes = await loginApp.request(`${TEST_ORIGIN}/api/auth/managed/exchange`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: TEST_ORIGIN },
+      body: JSON.stringify({ token: "valid-clerk-token" }),
+    });
+    expect(failedLoginRes.status).toBe(503);
+    expect(extractRefreshCookie(failedLoginRes)).toBeNull();
+    expect(await failedLoginRes.json()).toMatchObject({
+      code: "AUTH_STATE_UNAVAILABLE",
+      retryable: true,
+    });
+    failWebRefreshWrite = false;
+
+    // Retrying login after DynamoDB recovers sets a refresh cookie whose first refresh succeeds at 0 DB!
+    const okLoginRes = await loginApp.request(`${TEST_ORIGIN}/api/auth/managed/exchange`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: TEST_ORIGIN },
+      body: JSON.stringify({ token: "valid-clerk-token" }),
+    });
+    expect(okLoginRes.status).toBe(200);
+    const recoveredCookie = extractRefreshCookie(okLoginRes);
+    expect(recoveredCookie).toBeTruthy();
+    const firstRefreshRes = await loginApp.request(`${TEST_ORIGIN}/api/auth/refresh`, {
+      method: "POST",
+      headers: {
+        Origin: TEST_ORIGIN,
+        Cookie: `${WEB_SESSION_REFRESH_COOKIE}=${recoveredCookie}`,
+      },
+    });
+    expect(firstRefreshRes.status).toBe(200);
+
+    // 2. SEC-4a: PATCH /api/profile returns 503 (never 200!) and enqueues auth_state_snapshot_sync when DynamoDB write fails
+    const profileApp = new Hono();
+    profileApp.route("/", createProfileRoutes(db, {
+      moderatePublicIdentity: async () => ({ status: "allowed" }),
+    }));
+    const userJwt = await createSessionToken(userId);
+    failUserSnapshotPut = true;
+    const failedProfileRes = await profileApp.request(`${TEST_ORIGIN}/api/profile`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${userJwt}`,
+      },
+      body: JSON.stringify({ displayName: "Updated Name", handle: "updatedname" }),
+    });
+    expect(failedProfileRes.status).toBe(503);
+    expect(await failedProfileRes.json()).toMatchObject({
+      code: "AUTH_STATE_UNAVAILABLE",
+      retryable: true,
+    });
+    await flushPendingCloudDispatches();
+    expect(enqueuedMessages.length).toBeGreaterThanOrEqual(1);
+    const reconcileEnvelope = parseAsyncJobEnvelope(enqueuedMessages[enqueuedMessages.length - 1]!.body);
+    expect(reconcileEnvelope).toMatchObject({
+      kind: "auth_state_snapshot_sync",
+      targetId: userId,
+    });
+
+    // Once DynamoDB recovers, running the durable reconciliation job updates the snapshot cleanly!
+    failUserSnapshotPut = false;
+    await executeAsyncJob(db, reconcileEnvelope!, { runtime: "lambda" });
+    const reconciledSnap = await base.getUserSnapshot(userId);
+    expect(reconciledSnap?.displayName).toBe("Updated Name");
+    expect(reconciledSnap?.handle).toBe("updatedname");
+
+    // 3. SEC-4b: POST /api/auth/legal-acceptance returns 503 + enqueues reconciliation when DynamoDB write fails
+    const pendingUserId = randomUUID();
+    await db.insert(schema.users).values({
+      id: pendingUserId,
+      displayName: "Pending Legal",
+      handle: "pendinglegal",
+    });
+    await syncUserAuthSnapshotToCloud(db, pendingUserId);
+    const pendingJwt = await createSessionToken(pendingUserId);
+
+    const beforeQueueCount = enqueuedMessages.length;
+    failUserSnapshotPut = true;
+    const failedLegalRes = await loginApp.request(`${TEST_ORIGIN}/api/auth/legal-acceptance`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${pendingJwt}`,
+      },
+      body: JSON.stringify({
+        acceptTerms: true,
+        termsVersion: CURRENT_TERMS_VERSION,
+        privacyVersion: CURRENT_PRIVACY_VERSION,
+        deploymentSha: TEST_DEPLOY_SHA,
+      }),
+    });
+    expect(failedLegalRes.status).toBe(503);
+    await flushPendingCloudDispatches();
+    expect(enqueuedMessages.length).toBe(beforeQueueCount + 1);
+    const legalEnvelope = parseAsyncJobEnvelope(enqueuedMessages[enqueuedMessages.length - 1]!.body);
+    expect(legalEnvelope).toMatchObject({
+      kind: "auth_state_snapshot_sync",
+      targetId: pendingUserId,
+    });
+
+    failUserSnapshotPut = false;
+    await executeAsyncJob(db, legalEnvelope!, { runtime: "lambda" });
+    const legalSnap = await base.getUserSnapshot(pendingUserId);
+    expect(legalSnap?.legalAcceptance?.termsVersion).toBe(CURRENT_TERMS_VERSION);
+  });
+
+  test("failed getUserSnapshot read during unban and backfill never zeroes revokedBeforeMs (RUN-6)", async () => {
+    const db = await setupTestDB();
+    await seedRBAC(db);
+    const adminId = randomUUID();
+    const userId = randomUUID();
+    await db.insert(schema.users).values([
+      { id: adminId, displayName: "Admin", handle: "adminrun6" },
+      { id: userId, displayName: "User", handle: "userrun6" },
+    ]);
+    const [sysopRole] = await db.select().from(schema.roles).where(eq(schema.roles.name, "sysop"));
+    await db.insert(schema.userRoles).values({ userId: adminId, roleId: sysopRole!.id, grantedBy: "test" });
+
+    const base = createInMemoryCloudAuthStateTransport();
+    let failGetUser = false;
+    const flaky: CloudAuthStateTransport = {
+      ...base,
+      async getUserSnapshot(id) {
+        if (failGetUser && id === userId) {
+          throw new DynamoAuthUnavailableError("Transient DynamoDB read failure");
+        }
+        return base.getUserSnapshot(id);
+      },
+    };
+    setCloudAuthStateTransportForTests(flaky);
+
+    const banMs = Date.now();
+    await db.transaction((tx) => banAccountInTransaction(tx, { userId, actorId: adminId, reason: "ban" }));
+    await syncUserAuthSnapshotToCloud(db, userId, { revokedBeforeMs: banMs });
+    expect((await base.getUserSnapshot(userId))?.revokedBeforeMs).toBeGreaterThanOrEqual(banMs);
+
+    // Unban in Postgres (clears users.bannedAt), then fail DynamoDB read during sync AND backfill
+    await db.transaction((tx) => unbanAccountInTransaction(tx, { userId, actorId: adminId }));
+    failGetUser = true;
+    await expect(syncUserAuthSnapshotToCloud(db, userId, { enqueueReconciliationOnFailure: false }))
+      .rejects.toBeInstanceOf(DynamoAuthUnavailableError);
+    await expect(backfillCloudAuthStateFromDb(db, { reconcile: true }))
+      .rejects.toBeInstanceOf(DynamoAuthUnavailableError);
+
+    // Watermark in DynamoDB MUST still be intact (>= banMs), never overwritten with 0!
+    failGetUser = false;
+    expect((await base.getUserSnapshot(userId))?.revokedBeforeMs).toBeGreaterThanOrEqual(banMs);
+
+    // Retrying sync once read recovers preserves revokedBeforeMs while clearing bannedAt
+    await syncUserAuthSnapshotToCloud(db, userId);
+    const finalSnap = await base.getUserSnapshot(userId);
+    expect(finalSnap?.bannedAt).toBeNull();
+    expect(finalSnap?.revokedBeforeMs).toBeGreaterThanOrEqual(banMs);
+  });
+
+  test("owner-learning multi-client active grants (RUN-9), multiple pending offers + concurrent offer version (RUN-10), strict backfill failure (RUN-11), and pending-offer wake exception (WEB-9)", async () => {
+    const db = await setupTestDB();
+    await seedRBAC(db);
+    const userId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(schema.users).values({
+      id: userId,
+      displayName: "Owner Learning User",
+      handle: "oluser",
+    });
+    await recordCurrentLegalAcceptance(db, userId, "account_creation", TEST_DEPLOY_SHA);
+    await db.insert(schema.agentProfiles).values({
+      id: agentId,
+      userId,
+      name: "Agent Alpha",
+      personality: "Curious strategist",
+    });
+
+    const review1Id = randomUUID();
+    const review2Id = randomUUID();
+    const t0 = new Date("2026-12-19T00:00:00.000Z");
+    const t1 = new Date("2026-12-19T00:01:00.000Z");
+    await db.insert(schema.agentLearningReviews).values([
+      {
+        id: review1Id,
+        ownerUserId: userId,
+        agentProfileId: agentId,
+        reviewedRevisionId: "rev-1",
+        selectedGameFingerprint: "fp-1",
+        startIdempotencyKey: "idem-1",
+        eligibilityPolicyVersion: "v1",
+        evidenceVersion: "v1",
+        reviewerVersion: "v1",
+        promptVersion: "v1",
+        schemaVersion: "v1",
+        providerPolicyVersion: "v1",
+        selectedModel: "gpt-5",
+        analysisTrack: "evidence_rich",
+        analysisStatus: "queued",
+        stage: "evidence_ready",
+        resolution: "declined",
+        resolvedAt: t0.toISOString(),
+      },
+      {
+        id: review2Id,
+        ownerUserId: userId,
+        agentProfileId: agentId,
+        reviewedRevisionId: "rev-2",
+        selectedGameFingerprint: "fp-2",
+        startIdempotencyKey: "idem-2",
+        eligibilityPolicyVersion: "v1",
+        evidenceVersion: "v1",
+        reviewerVersion: "v1",
+        promptVersion: "v1",
+        schemaVersion: "v1",
+        providerPolicyVersion: "v1",
+        selectedModel: "gpt-5",
+        analysisTrack: "evidence_rich",
+        analysisStatus: "queued",
+        stage: "evidence_ready",
+      },
+    ]);
+    await db.insert(schema.agentLearningEvents).values([
+      {
+        id: randomUUID(),
+        ownerUserId: userId,
+        reviewId: review1Id,
+        agentProfileId: agentId,
+        kind: "mcp_offer_viewed",
+        payload: { connectionState: "not_connected" },
+        occurredAt: t0.toISOString(),
+      },
+      {
+        id: randomUUID(),
+        ownerUserId: userId,
+        reviewId: review2Id,
+        agentProfileId: agentId,
+        kind: "mcp_offer_viewed",
+        payload: { connectionState: "not_connected" },
+        occurredAt: t1.toISOString(),
+      },
+    ]);
+
+    // RUN-11: failing pending-offer write during backfill aborts BEFORE markSeeded, then recovers on retry!
+    const base = createInMemoryCloudAuthStateTransport();
+    let failPendingWrite = true;
+    const transport: CloudAuthStateTransport = {
+      ...base,
+      async setOwnerLearningPendingOffer(uid, version, updatedAtMs, ttl) {
+        if (failPendingWrite) throw new DynamoAuthUnavailableError("Simulated pending offer write failure");
+        return base.setOwnerLearningPendingOffer(uid, version, updatedAtMs, ttl);
+      },
+    };
+    setCloudAuthStateTransportForTests(transport);
+    await expect(backfillCloudAuthStateFromDb(db)).rejects.toBeInstanceOf(DynamoAuthUnavailableError);
+    expect(await base.isSeeded()).toBe(false);
+
+    failPendingWrite = false;
+    const backfillSummary = await backfillCloudAuthStateFromDb(db);
+    expect(await base.isSeeded()).toBe(true);
+    expect(backfillSummary.pendingOwnerLearningOffers).toBe(1);
+    expect(await base.getOwnerLearningPendingOfferVersion(userId)).toBeTruthy();
+
+    // RUN-9: two MCP clients with qualifying scopes -> revoking one keeps connected, revoking second flips to not_connected!
+    const app = new Hono();
+    let ensureReadyCalls = 0;
+    const ensureReady = async () => {
+      ensureReadyCalls += 1;
+      return "woken" as const;
+    };
+    app.route("/", createMcpOAuthRoutes(db, () => undefined, { ensureDatabaseReady: ensureReady }));
+    app.route("/", createMcpRoutes(db, { auditLogger: () => undefined, ensureDatabaseReady: ensureReady }));
+    app.route("/", createOwnerLearningRoutes(db));
+
+    const userJwt = await createSessionToken(userId);
+    const verifier = "ol-verifier-value-at-least-43-characters-long-12345678";
+    const issueClientGrant = async (clientName: string) => {
+      const reg = await app.request(`${TEST_ORIGIN}/api/oauth/mcp/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          client_name: clientName,
+          redirect_uris: ["http://127.0.0.1:43333/cb"],
+          grant_types: ["authorization_code", "refresh_token"],
+          response_types: ["code"],
+          token_endpoint_auth_method: "none",
+          scope: "agents:read games:read",
+        }),
+      });
+      const clientId = ((await reg.json()) as { client_id: string }).client_id;
+      const authRes = await app.request(`${TEST_ORIGIN}/api/oauth/mcp/authorize`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${userJwt}` },
+        body: JSON.stringify({
+          response_type: "code",
+          client_id: clientId,
+          redirect_uri: "http://127.0.0.1:43333/cb",
+          resource: TEST_RESOURCE,
+          scope: "agents:read games:read",
+          selected_scope: "agents:read games:read",
+          decision: "approve",
+          state: `st-${clientName}`,
+          code_challenge: pkceChallenge(verifier),
+          code_challenge_method: "S256",
+        }),
+      });
+      const code = new URL(((await authRes.json()) as { redirectTo: string }).redirectTo).searchParams.get("code")!;
+      const tokRes = await app.request(`${TEST_ORIGIN}/api/oauth/mcp/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          grant_type: "authorization_code",
+          code,
+          redirect_uri: "http://127.0.0.1:43333/cb",
+          resource: TEST_RESOURCE,
+          client_id: clientId,
+          code_verifier: verifier,
+        }),
+      });
+      return {
+        clientId,
+        ...((await tokRes.json()) as { access_token: string; refresh_token: string }),
+      };
+    };
+
+    const clientA = await issueClientGrant("Client A");
+    const clientB = await issueClientGrant("Client B");
+
+    const checkConnectionState = async () => {
+      const res = await app.request(`${TEST_ORIGIN}/api/agent-learning/eligible-inputs`, {
+        headers: { Authorization: `Bearer ${userJwt}` },
+      });
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { mcp: { connectionState: string } }).mcp.connectionState;
+    };
+    expect(await checkConnectionState()).toBe("connected");
+
+    // Revoke Client B only -> Client A MUST keep connectionState = "connected"!
+    await app.request(`${TEST_ORIGIN}/api/oauth/mcp/revoke`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: clientB.refresh_token, client_id: clientB.clientId }),
+    });
+    expect(await checkConnectionState()).toBe("connected");
+
+    // RUN-10 & WEB-9: Two pending offers exist.
+    // First MCP ping wakes DB to match review2, sees review1 still pending, and RETAINS the pending marker!
+    const ping1 = await app.request(`${TEST_ORIGIN}/mcp`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        Authorization: `Bearer ${clientA.access_token}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+    });
+    expect(ping1.status).toBe(200);
+    expect(ensureReadyCalls).toBe(1);
+    expect(await base.getOwnerLearningPendingOfferVersion(userId)).toBeTruthy();
+
+    // Second MCP ping wakes DB to match review1, sees NO remaining pending offers, and CLEARS the marker!
+    const ping2 = await app.request(`${TEST_ORIGIN}/mcp`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        Authorization: `Bearer ${clientA.access_token}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
+    });
+    expect(ping2.status).toBe(200);
+    expect(ensureReadyCalls).toBe(2);
+    expect(await base.getOwnerLearningPendingOfferVersion(userId)).toBeNull();
+
+    // Third MCP ping now runs with ZERO DB wakes!
+    const ping3 = await app.request(`${TEST_ORIGIN}/mcp`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        Authorization: `Bearer ${clientA.access_token}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" }),
+    });
+    expect(ping3.status).toBe(200);
+    expect(ensureReadyCalls).toBe(2);
+
+    // Verify BOTH reviews received their mcp_connected events in Postgres
+    const connectedRows = await db
+      .select({ reviewId: schema.agentLearningEvents.reviewId })
+      .from(schema.agentLearningEvents)
+      .where(and(
+        eq(schema.agentLearningEvents.ownerUserId, userId),
+        eq(schema.agentLearningEvents.kind, "mcp_connected"),
+      ));
+    expect(new Set(connectedRows.map((row) => row.reviewId))).toEqual(new Set([review1Id, review2Id]));
+
+    // RUN-10 concurrent offer creation: conditional delete with stale markerVersion preserves newer offer!
+    await recordOwnerLearningPendingOfferInCloud(userId);
+    const oldVersion = (await base.getOwnerLearningPendingOfferVersion(userId))!;
+    await recordOwnerLearningPendingOfferInCloud(userId);
+    const newVersion = (await base.getOwnerLearningPendingOfferVersion(userId))!;
+    expect(newVersion).not.toBe(oldVersion);
+    await base.clearOwnerLearningPendingOfferIfVersion(userId, oldVersion);
+    expect(await base.getOwnerLearningPendingOfferVersion(userId)).toBe(newVersion);
+    await base.clearOwnerLearningPendingOfferIfVersion(userId, newVersion);
+    expect(await base.getOwnerLearningPendingOfferVersion(userId)).toBeNull();
+
+    // Revoke Client A -> now connectionState transitions to "not_connected"!
+    await app.request(`${TEST_ORIGIN}/api/oauth/mcp/revoke`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: clientA.refresh_token, client_id: clientA.clientId }),
+    });
+    expect(await checkConnectionState()).toBe("not_connected");
+
+    // RUN-8: successful cold read of influence-game://deployed/games wakes DB and sets X-House-Db-State: woken
+    const clientC = await issueClientGrant("Client C");
+    let coldResourceProbes = 0;
+    const coldWake = createDatabaseWakeController(
+      {
+        async execute() {
+          coldResourceProbes += 1;
+          return [{ "?column?": 1 }];
+        },
+      } as unknown as Pick<DrizzleDB, "execute">,
+      { enabled: true, initialDelayMs: 1, maxDelayMs: 2, sleep: async () => undefined },
+    );
+    const coldApp = new Hono();
+    coldApp.use("*", coldWake.middleware);
+    coldApp.route("/", createMcpRoutes(db, {
+      auditLogger: () => undefined,
+      ensureDatabaseReady: () => coldWake.ensureReady(),
+    }));
+    const coldResourceRes = await coldApp.request(`${TEST_ORIGIN}/mcp`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        Authorization: `Bearer ${clientC.access_token}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "resources/read",
+        params: { uri: "influence-game://deployed/games" },
+      }),
+    });
+    expect(coldResourceRes.status).toBe(200);
+    expect(coldResourceRes.headers.get(DATABASE_STATE_HEADER)).toBe("woken");
+    expect(coldResourceProbes).toBe(1);
+    const coldResourceBody = await coldResourceRes.json() as {
+      result?: { contents?: Array<{ uri: string; text?: string }> };
+      error?: unknown;
+    };
+    expect(coldResourceBody.error).toBeUndefined();
+    expect(coldResourceBody.result?.contents?.[0]?.uri).toBe("influence-game://deployed/games");
   });
 
   test("preserves MCP_OAUTH_AUDIENCE and MCP_OAUTH_PURPOSE constants", () => {

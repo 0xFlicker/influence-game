@@ -127,10 +127,14 @@ export interface CloudWebRefreshToken {
   createdAtMs: number;
 }
 
+/**
+ * Tracks all qualifying owner-learning MCP grants for a user keyed by
+ * `fam:<familyId>` or `at:<tokenId>` -> `expiresAtMs`. Revoking one client
+ * removes only its grant key while preserving other active clients.
+ */
 export interface CloudOwnerLearningActiveMcpMarker {
   userId: string;
-  expiresAtMs: number;
-  scopes: string[];
+  grants: Record<string, number>;
 }
 
 export interface CloudAuthSeedMarker {
@@ -141,21 +145,56 @@ export type CloudAuthRotationResult =
   | { ok: true }
   | { ok: false; reason: "conflict" | "family_revoked" };
 
+/**
+ * Typed transient availability error thrown when DynamoDB auth-state reads or
+ * writes cannot complete cleanly (e.g. exhausted BatchGetItem UnprocessedKeys,
+ * exhausted TransactionConflict retries, or strict write-through sync failure).
+ * Callers must return a retryable 503 without clearing valid cookies or waking Aurora.
+ */
+export class DynamoAuthUnavailableError extends Error {
+  readonly retryable = true;
+  constructor(message: string, readonly causeError?: unknown) {
+    super(message);
+    this.name = "DynamoAuthUnavailableError";
+  }
+}
+
+export function isDynamoAuthUnavailableError(error: unknown): boolean {
+  return (
+    error instanceof DynamoAuthUnavailableError
+    || (error instanceof DynamoAuthRequestError && error.isTransientAvailabilityError)
+  );
+}
+
 export interface CloudAuthStateTransport {
   isSeeded(): Promise<boolean>;
   markSeeded(nowMs: number): Promise<void>;
 
   getUserSnapshot(userId: string): Promise<CloudUserAuthSnapshot | null>;
-  putUserSnapshot(snapshot: CloudUserAuthSnapshot, ttlEpochSeconds: number): Promise<void>;
+  /**
+   * Persist a non-expiring user auth snapshot. When `expectedRevokedBeforeMs`
+   * is supplied (`null` = expect absent item, number = expect exact previous
+   * watermark), returns `false` on optimistic-concurrency conflict so callers
+   * can re-read and preserve monotonic revocation watermarks.
+   */
+  putUserSnapshot(
+    snapshot: CloudUserAuthSnapshot,
+    options?: { expectedRevokedBeforeMs?: number | null },
+  ): Promise<boolean>;
 
   getMcpClient(clientId: string): Promise<CloudMcpOAuthClient | null>;
   putMcpClient(client: CloudMcpOAuthClient): Promise<void>;
+  putMcpClientIfAbsent(client: CloudMcpOAuthClient): Promise<boolean>;
 
   getMcpAuthorizationCode(codeHash: string): Promise<CloudMcpOAuthAuthorizationCode | null>;
   putMcpAuthorizationCode(
     code: CloudMcpOAuthAuthorizationCode,
     ttlEpochSeconds: number,
   ): Promise<void>;
+  putMcpAuthorizationCodeIfAbsent(
+    code: CloudMcpOAuthAuthorizationCode,
+    ttlEpochSeconds: number,
+  ): Promise<boolean>;
   consumeMcpAuthorizationCodeAndIssueTokens(params: {
     codeHash: string;
     usedAtIso: string;
@@ -177,7 +216,13 @@ export interface CloudAuthStateTransport {
     client: CloudMcpOAuthClient | null;
   }>;
   putMcpAccessToken(token: CloudMcpOAuthAccessToken, ttlEpochSeconds: number): Promise<void>;
+  putMcpAccessTokenIfAbsent(token: CloudMcpOAuthAccessToken, ttlEpochSeconds: number): Promise<boolean>;
   putMcpFamily(family: CloudTokenFamilyState, ttlEpochSeconds: number): Promise<void>;
+  putFamilyMonotonic(
+    kind: "mcp" | "web",
+    family: CloudTokenFamilyState,
+    ttlEpochSeconds: number,
+  ): Promise<void>;
   revokeMcpAccessToken(tokenHash: string, revokedAtIso: string): Promise<void>;
 
   getMcpRefreshTokenBundle(tokenHash: string): Promise<{
@@ -190,6 +235,10 @@ export interface CloudAuthStateTransport {
     ttlEpochSeconds: number,
     family?: { state: CloudTokenFamilyState; ttlEpochSeconds: number },
   ): Promise<void>;
+  putMcpRefreshTokenIfAbsent(
+    token: CloudMcpOAuthRefreshToken,
+    ttlEpochSeconds: number,
+  ): Promise<boolean>;
   rotateMcpRefreshToken(params: {
     oldTokenHash: string;
     tokenFamilyId: string;
@@ -208,9 +257,14 @@ export interface CloudAuthStateTransport {
     reusedTokenHash?: string,
   ): Promise<void>;
 
-  hasOwnerLearningPendingOffer(userId: string): Promise<boolean>;
-  setOwnerLearningPendingOffer(userId: string, nowMs: number, ttlEpochSeconds: number): Promise<void>;
-  clearOwnerLearningPendingOffer(userId: string): Promise<void>;
+  getOwnerLearningPendingOfferVersion(userId: string): Promise<string | null>;
+  setOwnerLearningPendingOffer(
+    userId: string,
+    version: string,
+    nowMs: number,
+    ttlEpochSeconds: number,
+  ): Promise<void>;
+  clearOwnerLearningPendingOfferIfVersion(userId: string, expectedVersion: string): Promise<void>;
   getOwnerLearningActiveMcp(userId: string): Promise<CloudOwnerLearningActiveMcpMarker | null>;
   setOwnerLearningActiveMcp(
     marker: CloudOwnerLearningActiveMcpMarker,
@@ -223,6 +277,10 @@ export interface CloudAuthStateTransport {
     ttlEpochSeconds: number,
     family: { state: CloudTokenFamilyState; ttlEpochSeconds: number },
   ): Promise<void>;
+  putWebRefreshTokenIfAbsent(
+    token: CloudWebRefreshToken,
+    ttlEpochSeconds: number,
+  ): Promise<boolean>;
   getWebRefreshTokenBundle(tokenHash: string): Promise<{
     token: CloudWebRefreshToken | null;
     family: CloudTokenFamilyState | null;
@@ -326,6 +384,24 @@ class DynamoAuthRequestError extends Error {
 
   get isTransactionCanceled(): boolean {
     return this.errorType.endsWith("TransactionCanceledException");
+  }
+
+  get isTransactionConflictOnly(): boolean {
+    return (
+      this.isTransactionCanceled
+      && this.cancellationReasons.some((r) => r.Code === "TransactionConflict")
+      && !this.cancellationReasons.some((r) => r.Code === "ConditionalCheckFailed")
+    );
+  }
+
+  get isTransientAvailabilityError(): boolean {
+    return (
+      this.status >= 500
+      || this.status === 429
+      || /(?:ProvisionedThroughputExceeded|Throttling|RequestLimitExceeded|InternalServerError|ServiceUnavailable|TransactionInProgress)/i.test(
+        this.errorType,
+      )
+    );
   }
 }
 
@@ -457,15 +533,19 @@ function buildWebRefreshTokenItem(
   return item;
 }
 
+const DEFAULT_RETRY_DELAYS_MS = [25, 75, 175] as const;
+
 export function createAwsSigV4AuthStateTransport(
   config: AuthStateTableConfig,
   options: {
     fetchFn?: typeof fetch;
     resolveCredentials?: AwsCredentialResolver;
+    sleepFn?: (ms: number) => Promise<void>;
   } = {},
 ): CloudAuthStateTransport {
   const fetchFn = options.fetchFn ?? fetch;
   const resolveCredentials = options.resolveCredentials ?? resolveAwsRuntimeCredentials;
+  const sleepFn = options.sleepFn ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const ddbEndpoint = `https://dynamodb.${config.region}.amazonaws.com/`;
 
   async function ddbRequest<T>(
@@ -486,12 +566,20 @@ export function createAwsSigV4AuthStateTransport(
       body,
       credentials,
     });
-    const response = await fetchFn(signed.url, {
-      method: "POST",
-      headers: signed.headers,
-      body,
-      signal: AbortSignal.timeout(5_000),
-    });
+    let response: Response;
+    try {
+      response = await fetchFn(signed.url, {
+        method: "POST",
+        headers: signed.headers,
+        body,
+        signal: AbortSignal.timeout(5_000),
+      });
+    } catch (error) {
+      throw new DynamoAuthUnavailableError(
+        `DynamoDB ${targetAction} request failed`,
+        error,
+      );
+    }
     if (!response.ok) {
       const text = await response.text().catch(() => "");
       let parsed: DynamoErrorPayload = {};
@@ -509,6 +597,29 @@ export function createAwsSigV4AuthStateTransport(
       );
     }
     return (await response.json()) as T;
+  }
+
+  async function transactWriteWithConflictRetry(
+    transactItems: Array<Record<string, unknown>>,
+  ): Promise<"ok" | "transaction_conflict"> {
+    for (let attempt = 0; attempt <= DEFAULT_RETRY_DELAYS_MS.length; attempt += 1) {
+      try {
+        await ddbRequest("TransactWriteItems", { TransactItems: transactItems });
+        return "ok";
+      } catch (error) {
+        if (error instanceof DynamoAuthRequestError && error.isTransactionConflictOnly) {
+          if (attempt < DEFAULT_RETRY_DELAYS_MS.length) {
+            const base = DEFAULT_RETRY_DELAYS_MS[attempt]!;
+            const jitter = Math.floor(Math.random() * Math.max(10, Math.floor(base / 2)));
+            await sleepFn(base + jitter);
+            continue;
+          }
+          return "transaction_conflict";
+        }
+        throw error;
+      }
+    }
+    return "transaction_conflict";
   }
 
   async function getItem(pk: string): Promise<DynamoItem | undefined> {
@@ -534,7 +645,12 @@ export function createAwsSigV4AuthStateTransport(
 
     let pending = unique.map((pk) => ({ pk: { S: pk } }));
     const nowSeconds = Math.floor(Date.now() / 1000);
-    for (let attempt = 0; attempt < 3 && pending.length > 0; attempt += 1) {
+    for (let attempt = 0; attempt <= DEFAULT_RETRY_DELAYS_MS.length && pending.length > 0; attempt += 1) {
+      if (attempt > 0) {
+        const base = DEFAULT_RETRY_DELAYS_MS[attempt - 1]!;
+        const jitter = Math.floor(Math.random() * Math.max(10, Math.floor(base / 2)));
+        await sleepFn(base + jitter);
+      }
       const res = await ddbRequest<{
         Responses?: Record<string, DynamoItem[]>;
         UnprocessedKeys?: Record<string, { Keys?: Array<{ pk: { S: string } }> }>;
@@ -554,6 +670,11 @@ export function createAwsSigV4AuthStateTransport(
       }
       pending = res.UnprocessedKeys?.[config.tableName]?.Keys ?? [];
     }
+    if (pending.length > 0) {
+      throw new DynamoAuthUnavailableError(
+        `DynamoDB BatchGetItem left ${pending.length} unprocessed key(s) after retries`,
+      );
+    }
     return out;
   }
 
@@ -562,6 +683,22 @@ export function createAwsSigV4AuthStateTransport(
       TableName: config.tableName,
       Item: item,
     });
+  }
+
+  async function putItemIfAbsent(item: DynamoItem): Promise<boolean> {
+    try {
+      await ddbRequest("PutItem", {
+        TableName: config.tableName,
+        Item: item,
+        ConditionExpression: "attribute_not_exists(pk)",
+      });
+      return true;
+    } catch (error) {
+      if (error instanceof DynamoAuthRequestError && error.isConditionalCheckFailed) {
+        return false;
+      }
+      throw error;
+    }
   }
 
   async function deleteItem(pk: string): Promise<void> {
@@ -599,14 +736,43 @@ export function createAwsSigV4AuthStateTransport(
 
     async putUserSnapshot(
       snapshot: CloudUserAuthSnapshot,
-      ttlEpochSeconds: number,
-    ): Promise<void> {
-      await putItem({
+      putOptions?: { expectedRevokedBeforeMs?: number | null },
+    ): Promise<boolean> {
+      const item: DynamoItem = {
         pk: { S: userPk(snapshot.userId) },
         payload: { S: JSON.stringify(snapshot) },
         revokedBeforeMs: { N: String(Math.floor(snapshot.revokedBeforeMs)) },
-        ttl: { N: String(Math.floor(ttlEpochSeconds)) },
-      });
+      };
+      const expected = putOptions?.expectedRevokedBeforeMs;
+      if (expected === undefined) {
+        await putItem(item);
+        return true;
+      }
+      try {
+        if (expected === null) {
+          await ddbRequest("PutItem", {
+            TableName: config.tableName,
+            Item: item,
+            ConditionExpression: "attribute_not_exists(pk)",
+          });
+        } else {
+          await ddbRequest("PutItem", {
+            TableName: config.tableName,
+            Item: item,
+            ConditionExpression:
+              "attribute_not_exists(pk) OR attribute_not_exists(revokedBeforeMs) OR revokedBeforeMs = :expected",
+            ExpressionAttributeValues: {
+              ":expected": { N: String(Math.floor(expected)) },
+            },
+          });
+        }
+        return true;
+      } catch (error) {
+        if (error instanceof DynamoAuthRequestError && error.isConditionalCheckFailed) {
+          return false;
+        }
+        throw error;
+      }
     },
 
     async getMcpClient(clientId: string): Promise<CloudMcpOAuthClient | null> {
@@ -616,6 +782,13 @@ export function createAwsSigV4AuthStateTransport(
 
     async putMcpClient(client: CloudMcpOAuthClient): Promise<void> {
       await putItem({
+        pk: { S: mcpClientPk(client.clientId) },
+        payload: { S: JSON.stringify(client) },
+      });
+    },
+
+    async putMcpClientIfAbsent(client: CloudMcpOAuthClient): Promise<boolean> {
+      return putItemIfAbsent({
         pk: { S: mcpClientPk(client.clientId) },
         payload: { S: JSON.stringify(client) },
       });
@@ -639,6 +812,19 @@ export function createAwsSigV4AuthStateTransport(
       };
       if (code.usedAt) item.usedAt = { S: code.usedAt };
       await putItem(item);
+    },
+
+    async putMcpAuthorizationCodeIfAbsent(
+      code: CloudMcpOAuthAuthorizationCode,
+      ttlEpochSeconds: number,
+    ): Promise<boolean> {
+      const item: DynamoItem = {
+        pk: { S: mcpCodePk(code.codeHash) },
+        payload: { S: JSON.stringify(code) },
+        ttl: { N: String(Math.floor(ttlEpochSeconds)) },
+      };
+      if (code.usedAt) item.usedAt = { S: code.usedAt };
+      return putItemIfAbsent(item);
     },
 
     async consumeMcpAuthorizationCodeAndIssueTokens(params): Promise<boolean> {
@@ -683,7 +869,10 @@ export function createAwsSigV4AuthStateTransport(
         });
       }
       try {
-        await ddbRequest("TransactWriteItems", { TransactItems: transactItems });
+        const outcome = await transactWriteWithConflictRetry(transactItems);
+        if (outcome === "transaction_conflict") {
+          throw new DynamoAuthUnavailableError("DynamoDB transaction conflict during MCP code exchange");
+        }
         return true;
       } catch (error) {
         if (error instanceof DynamoAuthRequestError && error.isTransactionCanceled) {
@@ -721,8 +910,28 @@ export function createAwsSigV4AuthStateTransport(
       await putItem(buildMcpAccessTokenItem(token, ttlEpochSeconds));
     },
 
+    async putMcpAccessTokenIfAbsent(token, ttlEpochSeconds): Promise<boolean> {
+      return putItemIfAbsent(buildMcpAccessTokenItem(token, ttlEpochSeconds));
+    },
+
     async putMcpFamily(family, ttlEpochSeconds): Promise<void> {
       await putItem(buildFamilyItem(mcpFamPk(family.familyId), family, ttlEpochSeconds));
+    },
+
+    async putFamilyMonotonic(kind, family, ttlEpochSeconds): Promise<void> {
+      const pk = kind === "mcp" ? mcpFamPk(family.familyId) : webFamPk(family.familyId);
+      const inserted = await putItemIfAbsent(buildFamilyItem(pk, family, ttlEpochSeconds));
+      if (inserted) return;
+      // Family already exists in DynamoDB: never clear an existing revokedAt or shrink TTL.
+      // Only propagate a PostgreSQL revocation forward monotonically if DynamoDB wasn't revoked yet.
+      if (family.revokedAt) {
+        await ddbRequest("UpdateItem", {
+          TableName: config.tableName,
+          Key: { pk: { S: pk } },
+          UpdateExpression: "SET revokedAt = if_not_exists(revokedAt, :revokedAt)",
+          ExpressionAttributeValues: { ":revokedAt": { S: family.revokedAt } },
+        });
+      }
     },
 
     async revokeMcpAccessToken(tokenHash, revokedAtIso): Promise<void> {
@@ -760,16 +969,18 @@ export function createAwsSigV4AuthStateTransport(
     },
 
     async putMcpRefreshToken(token, ttlEpochSeconds, family): Promise<void> {
-      const transactItems: Array<Record<string, unknown>> = [
+      if (!family) {
+        await putItem(buildMcpRefreshTokenItem(token, ttlEpochSeconds));
+        return;
+      }
+      const outcome = await transactWriteWithConflictRetry([
         {
           Put: {
             TableName: config.tableName,
             Item: buildMcpRefreshTokenItem(token, ttlEpochSeconds),
           },
         },
-      ];
-      if (family) {
-        transactItems.push({
+        {
           Put: {
             TableName: config.tableName,
             Item: buildFamilyItem(
@@ -778,13 +989,15 @@ export function createAwsSigV4AuthStateTransport(
               family.ttlEpochSeconds,
             ),
           },
-        });
+        },
+      ]);
+      if (outcome === "transaction_conflict") {
+        throw new DynamoAuthUnavailableError("DynamoDB transaction conflict writing MCP refresh token");
       }
-      if (transactItems.length === 1) {
-        await putItem(buildMcpRefreshTokenItem(token, ttlEpochSeconds));
-        return;
-      }
-      await ddbRequest("TransactWriteItems", { TransactItems: transactItems });
+    },
+
+    async putMcpRefreshTokenIfAbsent(token, ttlEpochSeconds): Promise<boolean> {
+      return putItemIfAbsent(buildMcpRefreshTokenItem(token, ttlEpochSeconds));
     },
 
     async rotateMcpRefreshToken(params): Promise<CloudAuthRotationResult> {
@@ -833,7 +1046,19 @@ export function createAwsSigV4AuthStateTransport(
         },
       ];
       try {
-        await ddbRequest("TransactWriteItems", { TransactItems: transactItems });
+        const outcome = await transactWriteWithConflictRetry(transactItems);
+        if (outcome === "transaction_conflict") {
+          const reread = await this.getMcpRefreshTokenBundle(params.oldTokenHash);
+          if (!reread.token || !reread.family || reread.family.revokedAt || reread.token.revokedAt) {
+            return { ok: false, reason: "family_revoked" };
+          }
+          if (reread.token.replacedAt) {
+            return { ok: false, reason: "conflict" };
+          }
+          throw new DynamoAuthUnavailableError(
+            "DynamoDB transaction conflict persisted while rotating MCP refresh token",
+          );
+        }
         return { ok: true };
       } catch (error) {
         if (error instanceof DynamoAuthRequestError && error.isTransactionCanceled) {
@@ -879,25 +1104,42 @@ export function createAwsSigV4AuthStateTransport(
       }
     },
 
-    async hasOwnerLearningPendingOffer(userId: string): Promise<boolean> {
+    async getOwnerLearningPendingOfferVersion(userId: string): Promise<string | null> {
       const item = await getItem(mcpOlPendingPk(userId));
-      return Boolean(item);
+      return item?.markerVersion?.S ?? null;
     },
 
     async setOwnerLearningPendingOffer(
       userId: string,
+      version: string,
       nowMs: number,
       ttlEpochSeconds: number,
     ): Promise<void> {
       await putItem({
         pk: { S: mcpOlPendingPk(userId) },
-        payload: { S: JSON.stringify({ userId, setAtMs: Math.floor(nowMs) }) },
+        markerVersion: { S: version },
+        payload: { S: JSON.stringify({ userId, version, setAtMs: Math.floor(nowMs) }) },
         ttl: { N: String(Math.floor(ttlEpochSeconds)) },
       });
     },
 
-    async clearOwnerLearningPendingOffer(userId: string): Promise<void> {
-      await deleteItem(mcpOlPendingPk(userId));
+    async clearOwnerLearningPendingOfferIfVersion(
+      userId: string,
+      expectedVersion: string,
+    ): Promise<void> {
+      try {
+        await ddbRequest("DeleteItem", {
+          TableName: config.tableName,
+          Key: { pk: { S: mcpOlPendingPk(userId) } },
+          ConditionExpression: "markerVersion = :expectedVersion",
+          ExpressionAttributeValues: { ":expectedVersion": { S: expectedVersion } },
+        });
+      } catch (error) {
+        if (error instanceof DynamoAuthRequestError && error.isConditionalCheckFailed) {
+          return;
+        }
+        throw error;
+      }
     },
 
     async getOwnerLearningActiveMcp(
@@ -920,26 +1162,31 @@ export function createAwsSigV4AuthStateTransport(
     },
 
     async putWebRefreshToken(token, ttlEpochSeconds, family): Promise<void> {
-      await ddbRequest("TransactWriteItems", {
-        TransactItems: [
-          {
-            Put: {
-              TableName: config.tableName,
-              Item: buildWebRefreshTokenItem(token, ttlEpochSeconds),
-            },
+      const outcome = await transactWriteWithConflictRetry([
+        {
+          Put: {
+            TableName: config.tableName,
+            Item: buildWebRefreshTokenItem(token, ttlEpochSeconds),
           },
-          {
-            Put: {
-              TableName: config.tableName,
-              Item: buildFamilyItem(
-                webFamPk(family.state.familyId),
-                family.state,
-                family.ttlEpochSeconds,
-              ),
-            },
+        },
+        {
+          Put: {
+            TableName: config.tableName,
+            Item: buildFamilyItem(
+              webFamPk(family.state.familyId),
+              family.state,
+              family.ttlEpochSeconds,
+            ),
           },
-        ],
-      });
+        },
+      ]);
+      if (outcome === "transaction_conflict") {
+        throw new DynamoAuthUnavailableError("DynamoDB transaction conflict writing web refresh token");
+      }
+    },
+
+    async putWebRefreshTokenIfAbsent(token, ttlEpochSeconds): Promise<boolean> {
+      return putItemIfAbsent(buildWebRefreshTokenItem(token, ttlEpochSeconds));
     },
 
     async getWebRefreshTokenBundle(tokenHash) {
@@ -994,7 +1241,19 @@ export function createAwsSigV4AuthStateTransport(
         },
       ];
       try {
-        await ddbRequest("TransactWriteItems", { TransactItems: transactItems });
+        const outcome = await transactWriteWithConflictRetry(transactItems);
+        if (outcome === "transaction_conflict") {
+          const reread = await this.getWebRefreshTokenBundle(params.oldTokenHash);
+          if (!reread.token || !reread.family || reread.family.revokedAt || reread.token.revokedAtMs !== null) {
+            return { ok: false, reason: "family_revoked" };
+          }
+          if (reread.token.replacedAtMs !== null) {
+            return { ok: false, reason: "conflict" };
+          }
+          throw new DynamoAuthUnavailableError(
+            "DynamoDB transaction conflict persisted while rotating web refresh token",
+          );
+        }
         return { ok: true };
       } catch (error) {
         if (error instanceof DynamoAuthRequestError && error.isTransactionCanceled) {
@@ -1072,6 +1331,12 @@ export function createInMemoryCloudAuthStateTransport(
     items.set(pk, { value: structuredClone(value), ttlEpochSeconds });
   }
 
+  function setLiveIfAbsent(pk: string, value: unknown, ttlEpochSeconds?: number): boolean {
+    if (getLive(pk) !== null) return false;
+    setLive(pk, value, ttlEpochSeconds);
+    return true;
+  }
+
   return {
     items,
 
@@ -1087,8 +1352,17 @@ export function createInMemoryCloudAuthStateTransport(
       return getLive<CloudUserAuthSnapshot>(userPk(userId));
     },
 
-    async putUserSnapshot(snapshot, ttlEpochSeconds) {
-      setLive(userPk(snapshot.userId), snapshot, ttlEpochSeconds);
+    async putUserSnapshot(snapshot, putOptions) {
+      const existing = getLive<CloudUserAuthSnapshot>(userPk(snapshot.userId));
+      const expected = putOptions?.expectedRevokedBeforeMs;
+      if (expected !== undefined) {
+        if (expected === null && existing !== null) return false;
+        if (expected !== null && existing !== null && existing.revokedBeforeMs !== expected) {
+          return false;
+        }
+      }
+      setLive(userPk(snapshot.userId), snapshot);
+      return true;
     },
 
     async getMcpClient(clientId) {
@@ -1099,12 +1373,20 @@ export function createInMemoryCloudAuthStateTransport(
       setLive(mcpClientPk(client.clientId), client);
     },
 
+    async putMcpClientIfAbsent(client) {
+      return setLiveIfAbsent(mcpClientPk(client.clientId), client);
+    },
+
     async getMcpAuthorizationCode(codeHash) {
       return getLive<CloudMcpOAuthAuthorizationCode>(mcpCodePk(codeHash));
     },
 
     async putMcpAuthorizationCode(code, ttlEpochSeconds) {
       setLive(mcpCodePk(code.codeHash), code, ttlEpochSeconds);
+    },
+
+    async putMcpAuthorizationCodeIfAbsent(code, ttlEpochSeconds) {
+      return setLiveIfAbsent(mcpCodePk(code.codeHash), code, ttlEpochSeconds);
     },
 
     async consumeMcpAuthorizationCodeAndIssueTokens(params) {
@@ -1157,8 +1439,29 @@ export function createInMemoryCloudAuthStateTransport(
       setLive(mcpAtPk(token.tokenHash), token, ttlEpochSeconds);
     },
 
+    async putMcpAccessTokenIfAbsent(token, ttlEpochSeconds) {
+      return setLiveIfAbsent(mcpAtPk(token.tokenHash), token, ttlEpochSeconds);
+    },
+
     async putMcpFamily(family, ttlEpochSeconds) {
       setLive(mcpFamPk(family.familyId), family, ttlEpochSeconds);
+    },
+
+    async putFamilyMonotonic(kind, family, ttlEpochSeconds) {
+      const pk = kind === "mcp" ? mcpFamPk(family.familyId) : webFamPk(family.familyId);
+      const existing = getLive<CloudTokenFamilyState>(pk);
+      if (!existing) {
+        setLive(pk, family, ttlEpochSeconds);
+        return;
+      }
+      if (family.revokedAt && !existing.revokedAt) {
+        const entry = items.get(pk);
+        setLive(
+          pk,
+          { ...existing, revokedAt: family.revokedAt },
+          Math.max(entry?.ttlEpochSeconds ?? 0, ttlEpochSeconds),
+        );
+      }
     },
 
     async revokeMcpAccessToken(tokenHash, revokedAtIso) {
@@ -1187,6 +1490,10 @@ export function createInMemoryCloudAuthStateTransport(
       if (family) {
         setLive(mcpFamPk(family.state.familyId), family.state, family.ttlEpochSeconds);
       }
+    },
+
+    async putMcpRefreshTokenIfAbsent(token, ttlEpochSeconds) {
+      return setLiveIfAbsent(mcpRtPk(token.tokenHash), token, ttlEpochSeconds);
     },
 
     async rotateMcpRefreshToken(params) {
@@ -1243,16 +1550,20 @@ export function createInMemoryCloudAuthStateTransport(
       }
     },
 
-    async hasOwnerLearningPendingOffer(userId) {
-      return getLive(mcpOlPendingPk(userId)) !== null;
+    async getOwnerLearningPendingOfferVersion(userId) {
+      const rec = getLive<{ version?: string }>(mcpOlPendingPk(userId));
+      return typeof rec?.version === "string" ? rec.version : null;
     },
 
-    async setOwnerLearningPendingOffer(userId, tsMs, ttlEpochSeconds) {
-      setLive(mcpOlPendingPk(userId), { userId, setAtMs: tsMs }, ttlEpochSeconds);
+    async setOwnerLearningPendingOffer(userId, version, tsMs, ttlEpochSeconds) {
+      setLive(mcpOlPendingPk(userId), { userId, version, setAtMs: tsMs }, ttlEpochSeconds);
     },
 
-    async clearOwnerLearningPendingOffer(userId) {
-      items.delete(mcpOlPendingPk(userId));
+    async clearOwnerLearningPendingOfferIfVersion(userId, expectedVersion) {
+      const rec = getLive<{ version?: string }>(mcpOlPendingPk(userId));
+      if (rec?.version === expectedVersion) {
+        items.delete(mcpOlPendingPk(userId));
+      }
     },
 
     async getOwnerLearningActiveMcp(userId) {
@@ -1270,6 +1581,10 @@ export function createInMemoryCloudAuthStateTransport(
     async putWebRefreshToken(token, ttlEpochSeconds, family) {
       setLive(webRtPk(token.tokenHash), token, ttlEpochSeconds);
       setLive(webFamPk(family.state.familyId), family.state, family.ttlEpochSeconds);
+    },
+
+    async putWebRefreshTokenIfAbsent(token, ttlEpochSeconds) {
+      return setLiveIfAbsent(webRtPk(token.tokenHash), token, ttlEpochSeconds);
     },
 
     async getWebRefreshTokenBundle(tokenHash) {

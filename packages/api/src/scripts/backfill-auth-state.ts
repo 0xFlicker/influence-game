@@ -11,14 +11,14 @@ async function main() {
     return;
   }
 
-  const force = process.argv.includes("--force");
+  const reconcile = process.argv.includes("--reconcile");
   const useDynamicSecret = isAwsDbSecretConfigured();
   const databaseUrl = useDynamicSecret ? undefined : await resolveDatabaseUrl();
   const db = createDB(databaseUrl);
   try {
     await waitForDatabaseReady(db);
-    const summary = await backfillCloudAuthStateFromDb(db, { force });
-    console.info(JSON.stringify({ ok: true, force, ...summary }));
+    const summary = await backfillCloudAuthStateFromDb(db, { reconcile });
+    console.info(JSON.stringify({ ok: true, reconcile, ...summary }));
   } finally {
     await closeDB(databaseUrl);
   }

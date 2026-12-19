@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { Hono, type Context } from "hono";
 import { isTransientDatabaseWakeError, type DrizzleDB } from "../db/index.js";
-import { getCloudAuthStateTransport } from "../lib/aws-dynamodb-auth-state.js";
+import {
+  getCloudAuthStateTransport,
+  isDynamoAuthUnavailableError,
+} from "../lib/aws-dynamodb-auth-state.js";
 import {
   bearerChallenge,
   extractBearerToken,
@@ -349,9 +352,10 @@ async function recordMcpConnectionAfterOffer(
     return;
   }
   const transport = getCloudAuthStateTransport();
+  let observedPendingVersion: string | null = null;
   if (transport) {
-    const hasPending = await transport.hasOwnerLearningPendingOffer(auth.userId);
-    if (!hasPending) {
+    observedPendingVersion = await transport.getOwnerLearningPendingOfferVersion(auth.userId);
+    if (!observedPendingVersion && await transport.isSeeded()) {
       return;
     }
   }
@@ -370,12 +374,14 @@ async function recordMcpConnectionAfterOffer(
     return;
   }
   await ensureDatabaseReady?.();
-  await recordOwnerLearningMcpConnected(db, {
+  const recorded = await recordOwnerLearningMcpConnected(db, {
     ownerUserId: auth.userId,
     requiredScopesVersion: OWNER_LEARNING_MCP_REQUIRED_SCOPES_VERSION,
   });
-  if (transport) {
-    await transport.clearOwnerLearningPendingOffer(auth.userId).catch(() => undefined);
+  if (transport && observedPendingVersion && !recorded.hasRemainingPending) {
+    await transport
+      .clearOwnerLearningPendingOfferIfVersion(auth.userId, observedPendingVersion)
+      .catch(() => undefined);
   }
 }
 
@@ -446,7 +452,7 @@ async function preflight(
   try {
     auth = await tokenValidator(token);
   } catch (error) {
-    if (isTransientDatabaseWakeError(error)) {
+    if (isTransientDatabaseWakeError(error) || isDynamoAuthUnavailableError(error)) {
       throw error;
     }
     c.header("WWW-Authenticate", bearerChallenge());

@@ -250,7 +250,7 @@ export async function recordOwnerLearningMcpConnected(
     requiredScopesVersion: string;
     now?: Date;
   },
-): Promise<{ recorded: boolean; reviewId: string | null }> {
+): Promise<{ recorded: boolean; reviewId: string | null; hasRemainingPending: boolean }> {
   return db.transaction(async (tx) => {
     await tx.execute(sql`
       SELECT pg_advisory_xact_lock(hashtextextended(${`owner-learning-mcp:${input.ownerUserId}`}, 0))
@@ -269,7 +269,7 @@ export async function recordOwnerLearningMcpConnected(
           AND connected.kind = 'mcp_connected'
       )`,
     )).orderBy(sql`${schema.agentLearningEvents.occurredAt} DESC`).limit(1))[0];
-    if (!offered?.reviewId) return { recorded: false, reviewId: null };
+    if (!offered?.reviewId) return { recorded: false, reviewId: null, hasRemainingPending: false };
 
     const review = (await tx.select({
       agentProfileId: schema.agentLearningReviews.agentProfileId,
@@ -277,7 +277,7 @@ export async function recordOwnerLearningMcpConnected(
       eq(schema.agentLearningReviews.id, offered.reviewId),
       eq(schema.agentLearningReviews.ownerUserId, input.ownerUserId),
     )).limit(1))[0];
-    if (!review) return { recorded: false, reviewId: null };
+    if (!review) return { recorded: false, reviewId: null, hasRemainingPending: false };
 
     await insertEvent(tx, createOwnerLearningEvent("mcp_connected", {
       ownerUserId: input.ownerUserId,
@@ -285,7 +285,27 @@ export async function recordOwnerLearningMcpConnected(
       agentProfileId: review.agentProfileId,
       occurredAt: (input.now ?? new Date()).toISOString(),
     }, { requiredScopesVersion: input.requiredScopesVersion }));
-    return { recorded: true, reviewId: offered.reviewId };
+
+    const [remaining] = await tx.select({
+      reviewId: schema.agentLearningEvents.reviewId,
+    }).from(schema.agentLearningEvents).where(and(
+      eq(schema.agentLearningEvents.ownerUserId, input.ownerUserId),
+      eq(schema.agentLearningEvents.kind, "mcp_offer_viewed"),
+      sql`${schema.agentLearningEvents.payload}->>'connectionState' = 'not_connected'`,
+      sql`NOT EXISTS (
+        SELECT 1
+        FROM agent_learning_events connected
+        WHERE connected.owner_user_id = ${input.ownerUserId}
+          AND connected.review_id = ${schema.agentLearningEvents.reviewId}
+          AND connected.kind = 'mcp_connected'
+      )`,
+    )).limit(1);
+
+    return {
+      recorded: true,
+      reviewId: offered.reviewId,
+      hasRemainingPending: Boolean(remaining?.reviewId),
+    };
   });
 }
 

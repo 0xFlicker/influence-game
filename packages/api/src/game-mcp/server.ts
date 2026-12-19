@@ -40,6 +40,7 @@ import { exportCharacterPortrait } from "../services/visual-profile-generation.j
 import { resolveOptionalPublicObjectDeliveryUrl, resolvePublicObjectDeliveryUrl } from "../lib/storage.js";
 import { readVisualProductionExport } from "../services/visual-production-export.js";
 import { createDB, isTransientDatabaseWakeError, type DrizzleDB } from "../db/index.js";
+import { isDynamoAuthUnavailableError } from "../lib/aws-dynamodb-auth-state.js";
 import {
   bearerChallenge,
   GAME_MCP_STEP_UP_DESCRIPTION,
@@ -303,7 +304,7 @@ export class ProductionGameMcpJsonRpcServer {
         result,
       };
     } catch (error) {
-      if (isTransientDatabaseWakeError(error)) {
+      if (isTransientDatabaseWakeError(error) || isDynamoAuthUnavailableError(error)) {
         throw error;
       }
       return {
@@ -427,6 +428,7 @@ export class ProductionGameMcpJsonRpcServer {
         throw new Error(`Unknown resource URI: ${uri}`);
       }
       requireAnyScope(auth, ["games:read", "producer"]);
+      await this.ensureDatabaseReady?.();
       return {
         contents: [{
           uri,
@@ -1079,7 +1081,7 @@ export class ProductionGameMcpJsonRpcServer {
           (toolName !== undefined && gameMcpToolNeedsRetrospectiveRecoveryAccess(toolName)),
       });
     } catch (error) {
-      if (isTransientDatabaseWakeError(error)) {
+      if (isTransientDatabaseWakeError(error) || isDynamoAuthUnavailableError(error)) {
         throw error;
       }
       throw new GameMcpEligibilityDependencyError(error);

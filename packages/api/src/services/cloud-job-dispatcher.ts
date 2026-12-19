@@ -51,6 +51,7 @@ export type AsyncJobKind =
   | "discord_announcement"
   | "wakeup_outbox_recovery"
   | "public_projection_refresh"
+  | "auth_state_snapshot_sync"
   | "web_push_delivery";
 
 export interface CloudJobTransport {

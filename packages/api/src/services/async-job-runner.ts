@@ -77,6 +77,7 @@ import {
   type PublicProjectionTransition,
 } from "./public-read-projections.js";
 import { pruneSignupCredentials } from "./signup-admission.js";
+import { syncUserAuthSnapshotToCloud } from "./auth-state-sync.js";
 import { claimVisualMediaJob, executeVisualMediaJob } from "./visual-media-worker.js";
 
 const VALID_JOB_KINDS = new Set<AsyncJobKind>([
@@ -102,6 +103,7 @@ const VALID_JOB_KINDS = new Set<AsyncJobKind>([
   "discord_announcement",
   "wakeup_outbox_recovery",
   "public_projection_refresh",
+  "auth_state_snapshot_sync",
   "web_push_delivery",
 ]);
 
@@ -1465,6 +1467,24 @@ export async function executeAsyncJob(
         await invalidateStalePublicProjectionsAfterFailure(db, transition);
         throw error;
       }
+    }
+
+    case "auth_state_snapshot_sync": {
+      const revokedBeforeMs = typeof envelope.payload?.revokedBeforeMs === "number"
+        && Number.isFinite(envelope.payload.revokedBeforeMs)
+        ? envelope.payload.revokedBeforeMs
+        : undefined;
+      const clearOwnerLearningMcp = envelope.payload?.clearOwnerLearningMcp === true;
+      const synced = await syncUserAuthSnapshotToCloud(db, envelope.targetId, {
+        ...(revokedBeforeMs !== undefined ? { revokedBeforeMs } : {}),
+        ...(clearOwnerLearningMcp ? { clearOwnerLearningMcp: true } : {}),
+        enqueueReconciliationOnFailure: false,
+      });
+      return {
+        kind: envelope.kind,
+        targetId: envelope.targetId,
+        status: synced ? "synced" : "not_found",
+      };
     }
 
     case "discord_role_sync":

@@ -669,6 +669,32 @@ describe("serverless Aurora database wake middleware", () => {
     });
   });
 
+  test("keeps X-House-Db-State sticky at woken when a deferred request calls ensureReady twice", async () => {
+    let probes = 0;
+    const wake = createDatabaseWakeController(
+      {
+        async execute() {
+          probes += 1;
+          return [{ "?column?": 1 }];
+        },
+      } as unknown as Parameters<typeof createDatabaseWakeController>[0],
+      { enabled: true, initialDelayMs: 1, maxDelayMs: 2, sleep: async () => undefined },
+    );
+    const app = new Hono();
+    app.use("*", wake.middleware);
+    app.get("/api/seasons/:slug", async (c) => {
+      const first = await wake.ensureReady();
+      const second = await wake.ensureReady();
+      return c.json({ first, second });
+    });
+
+    const res = await app.request("http://localhost/api/seasons/cold-double-check");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ first: "woken", second: "warm" });
+    expect(res.headers.get(DATABASE_STATE_HEADER)).toBe("woken");
+    expect(probes).toBe(1);
+  });
+
   test("configures Bun.serve idleTimeout for 60s Aurora cold wakes in api entrypoint", () => {
     const entry = readFileSync(path.resolve(import.meta.dir, "../index.ts"), "utf8");
     expect(entry).toContain("idleTimeout: 60");

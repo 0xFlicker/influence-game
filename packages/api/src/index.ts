@@ -66,9 +66,11 @@ import { createDB, isTransientDatabaseWakeError, schema } from "./db/index.js";
 import { isAwsDbSecretConfigured } from "./lib/aws-db-credentials.js";
 import {
   DATABASE_STATE_HEADER,
+  authStateUnavailableResponse,
   createDatabaseWakeController,
   databaseWakingResponse,
 } from "./middleware/database-wake.js";
+import { isDynamoAuthUnavailableError } from "./lib/aws-dynamodb-auth-state.js";
 import { calculateMigrationSet, runMigrations } from "./db/migrate.js";
 import { seedRBAC } from "./db/rbac-seed.js";
 import { createGameRoutes } from "./routes/games.js";
@@ -713,6 +715,9 @@ app.onError((error, c) => {
   if (isTransientDatabaseWakeError(error)) {
     databaseWake.invalidate();
     return databaseWakingResponse(c, error);
+  }
+  if (isDynamoAuthUnavailableError(error)) {
+    return authStateUnavailableResponse(c, error);
   }
   return c.json({ error: "The House API could not complete the request." }, 500);
 });

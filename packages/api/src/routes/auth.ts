@@ -30,6 +30,7 @@ import { consumeCloudFixedWindowRateLimit } from "../lib/aws-dynamodb-rate-limit
 import { PROJECTION_HEADER } from "../lib/public-projection-http.js";
 import {
   DATABASE_STATE_HEADER,
+  authStateUnavailableResponse,
   databaseWakingResponse,
   type DatabaseWakeStatus,
 } from "../middleware/database-wake.js";
@@ -87,6 +88,7 @@ import {
 } from "../services/web-session-refresh.js";
 import {
   isCloudAuthStateActive,
+  isDynamoAuthUnavailableError,
   type CloudUserAuthSnapshot,
 } from "../lib/aws-dynamodb-auth-state.js";
 import {
@@ -169,6 +171,9 @@ export function createAuthRoutes(
       dependencies.onDatabaseWakeFailure?.();
       return databaseWakingResponse(c, error);
     }
+    if (isDynamoAuthUnavailableError(error)) {
+      return authStateUnavailableResponse(c, error);
+    }
     console.error("[auth] Auth request failed");
     return c.json({ error: "Authentication is temporarily unavailable" }, 500);
   });
@@ -241,39 +246,42 @@ export function createAuthRoutes(
       return { session: projected, refresh: issuedRefresh };
     });
     if (isCloudAuthStateActive()) {
-      if (options?.revokeCookieToken) {
-        await revokeWebSessionRefreshToken(db, options.revokeCookieToken, { now }).catch(() => undefined);
+      try {
+        if (options?.revokeCookieToken) {
+          await revokeWebSessionRefreshToken(db, options.revokeCookieToken, { now });
+        }
+        await mirrorIssuedWebRefreshTokenToCloud(refresh, user.id, {
+          authenticatedAt: new Date(authenticatedAtSeconds * 1000),
+          now,
+        });
+        await putDirectUserAuthSnapshotToCloud({
+          userId: user.id,
+          publicId: user.publicId,
+          handle: user.handle,
+          walletAddress: user.walletAddress,
+          displayName: user.displayName,
+          createdAt: user.createdAt,
+          deletedAt: null,
+          bannedAt: null,
+          isServicePrincipal: false,
+          servicePrincipalEnabled: false,
+          roles: session.user.roles,
+          permissions: session.user.permissions,
+          legalAcceptance: session.user.legal.accepted && session.user.legal.acceptedAt
+            ? {
+              termsVersion: session.user.legal.termsVersion,
+              privacyVersion: session.user.legal.privacyVersion,
+              acceptedAt: session.user.legal.acceptedAt,
+            }
+            : null,
+          loginMethods: session.user.loginMethods,
+          revokedBeforeMs: 0,
+          updatedAtMs: now.getTime(),
+        }, { nowMs: now.getTime() });
+      } catch (err) {
+        console.error("[auth] Failed to persist session to DynamoDB auth state:", err instanceof Error ? err.message : err);
+        return authStateUnavailableResponse(c, err);
       }
-      await mirrorIssuedWebRefreshTokenToCloud(refresh, user.id, {
-        authenticatedAt: new Date(authenticatedAtSeconds * 1000),
-        now,
-      }).catch((err) => {
-        console.error("[auth] Failed to mirror web refresh token to DynamoDB:", err instanceof Error ? err.message : err);
-      });
-      await putDirectUserAuthSnapshotToCloud({
-        userId: user.id,
-        publicId: user.publicId,
-        handle: user.handle,
-        walletAddress: user.walletAddress,
-        displayName: user.displayName,
-        createdAt: user.createdAt,
-        deletedAt: null,
-        bannedAt: null,
-        isServicePrincipal: false,
-        servicePrincipalEnabled: false,
-        roles: session.user.roles,
-        permissions: session.user.permissions,
-        legalAcceptance: session.user.legal.accepted && session.user.legal.acceptedAt
-          ? {
-            termsVersion: session.user.legal.termsVersion,
-            privacyVersion: session.user.legal.privacyVersion,
-            acceptedAt: session.user.legal.acceptedAt,
-          }
-          : null,
-        loginMethods: session.user.loginMethods,
-        revokedBeforeMs: 0,
-        updatedAtMs: now.getTime(),
-      }, { nowMs: now.getTime() });
     }
     c.header("Cache-Control", "private, no-store");
     setWebRefreshCookie(c, refresh.refreshToken, refresh.maxAge);
@@ -1232,11 +1240,19 @@ export function createAuthRoutes(
     }
 
     if (cookieToken) {
-      const rotated = await rotateWebSessionRefreshToken(db, cookieToken, {
-        now,
-        expectedUserId,
-        ensureDatabaseReady: dependencies.ensureDatabaseReady,
-      });
+      let rotated;
+      try {
+        rotated = await rotateWebSessionRefreshToken(db, cookieToken, {
+          nowFn: nowMs,
+          expectedUserId,
+          ensureDatabaseReady: dependencies.ensureDatabaseReady,
+        });
+      } catch (err) {
+        if (isDynamoAuthUnavailableError(err)) {
+          return authStateUnavailableResponse(c, err);
+        }
+        throw err;
+      }
       if (rotated.status === "ok") {
         if (rotated.refreshToken) {
           setWebRefreshCookie(c, rotated.refreshToken, rotated.maxAge);
@@ -1377,7 +1393,14 @@ export function createAuthRoutes(
       "existing_account",
       body.deploymentSha as string,
     );
-    await syncUserAuthSnapshotToCloud(db, user.id);
+    try {
+      await syncUserAuthSnapshotToCloud(db, user.id);
+    } catch (error) {
+      if (isDynamoAuthUnavailableError(error)) {
+        return authStateUnavailableResponse(c, error);
+      }
+      throw error;
+    }
     return c.json(await issueInfluenceSession(db, user, {
       ...(currentSession ? { authenticatedAt: currentSession.authenticatedAt } : {}),
     }));

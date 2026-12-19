@@ -191,6 +191,7 @@ export async function rotateWebSessionRefreshToken(
   rawRefreshToken: unknown,
   options?: {
     now?: Date;
+    nowFn?: () => number;
     /** When provided, refuse to refresh if the cookie belongs to a different account. */
     expectedUserId?: string;
     /** Overridable for testing transactional rollback on projection failure. */
@@ -202,7 +203,13 @@ export async function rotateWebSessionRefreshToken(
     return { status: "invalid", clearCookie: true };
   }
 
-  const now = options?.now ?? new Date();
+  const readNowMs = () =>
+    options?.nowFn
+      ? options.nowFn()
+      : options?.now
+        ? options.now.getTime()
+        : Date.now();
+  const now = new Date(readNowMs());
   const expectedUserId = options?.expectedUserId;
   const projectSession = options?.issueSession ?? issueInfluenceSession;
   const tokenHash = hashWebRefreshToken(rawRefreshToken);
@@ -240,8 +247,9 @@ export async function rotateWebSessionRefreshToken(
 
       const authenticatedAtSeconds = Math.floor(current.authenticatedAtMs / 1000);
       if (current.replacedAtMs !== null) {
-        const elapsedMs = nowMs - current.replacedAtMs;
-        if (elapsedMs >= 0 && elapsedMs <= WEB_SESSION_REFRESH_CONCURRENCY_GRACE_MS) {
+        const checkNowMs = readNowMs();
+        const elapsedMs = checkNowMs - current.replacedAtMs;
+        if (elapsedMs >= -5_000 && elapsedMs <= WEB_SESSION_REFRESH_CONCURRENCY_GRACE_MS) {
           const session = await issueInfluenceSessionFromSnapshot(snapshot, {
             authenticatedAt: authenticatedAtSeconds,
           });
@@ -255,7 +263,7 @@ export async function rotateWebSessionRefreshToken(
         await transport.revokeWebFamily(
           current.tokenFamilyId,
           current.userId,
-          nowIso,
+          new Date(checkNowMs).toISOString(),
           Math.ceil(current.expiresAtMs / 1000) + CLOUD_WEB_REFRESH_TTL_GRACE_SECONDS,
           tokenHash,
         );
@@ -299,14 +307,18 @@ export async function rotateWebSessionRefreshToken(
       if (rotated.reason === "family_revoked") {
         return { status: "revoked", clearCookie: true };
       }
-      // Concurrent rotation or logout raced with us — re-read once to classify accurately.
+      // Concurrent rotation or logout raced with us — re-read once with a fresh
+      // clock reading so an earlier-started request that finishes after a newer
+      // winner never computes a negative elapsedMs and misclassifies grace as reuse.
       const reread = await transport.getWebRefreshTokenBundle(tokenHash);
       if (!reread.family || reread.family.revokedAt !== null || reread.token?.revokedAtMs !== null) {
         return { status: "revoked", clearCookie: true };
       }
       if (reread.token?.replacedAtMs !== null && reread.token?.replacedAtMs !== undefined) {
-        const elapsedMs = nowMs - reread.token.replacedAtMs;
-        if (elapsedMs >= 0 && elapsedMs <= WEB_SESSION_REFRESH_CONCURRENCY_GRACE_MS) {
+        const rereadNowMs = readNowMs();
+        const elapsedMs = rereadNowMs - reread.token.replacedAtMs;
+        // Allow small cross-instance clock skew (up to 5s) when another instance won the race.
+        if (elapsedMs >= -5_000 && elapsedMs <= WEB_SESSION_REFRESH_CONCURRENCY_GRACE_MS) {
           return {
             status: "ok",
             session,
@@ -318,7 +330,7 @@ export async function rotateWebSessionRefreshToken(
       await transport.revokeWebFamily(
         current.tokenFamilyId,
         current.userId,
-        nowIso,
+        new Date(readNowMs()).toISOString(),
         nextTtl,
         tokenHash,
       );

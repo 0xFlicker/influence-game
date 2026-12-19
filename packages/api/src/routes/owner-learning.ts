@@ -332,10 +332,10 @@ async function ownerMcpConnectionState(
   const transport = getCloudAuthStateTransport();
   if (transport) {
     const marker = await transport.getOwnerLearningActiveMcp(ownerUserId);
+    const nowMs = now.getTime();
     if (
       marker
-      && marker.expiresAtMs > now.getTime()
-      && OWNER_LEARNING_MCP_READ_SCOPES.every((scope) => marker.scopes.includes(scope))
+      && Object.values(marker.grants ?? {}).some((exp) => typeof exp === "number" && exp > nowMs)
     ) {
       return "connected";
     }

@@ -12,6 +12,8 @@ import { isCloudAuthStateActive } from "../lib/aws-dynamodb-auth-state.js";
 export const DATABASE_WAKING_ERROR_CODE = "database_waking";
 export const DATABASE_WAKING_RETRY_AFTER_SECONDS = 3;
 export const DATABASE_STATE_HEADER = "X-House-Db-State";
+export const AUTH_STATE_UNAVAILABLE_ERROR_CODE = "AUTH_STATE_UNAVAILABLE";
+export const AUTH_STATE_UNAVAILABLE_RETRY_AFTER_SECONDS = 2;
 
 export type DatabaseWakeState = "warm" | "waking" | "cold";
 export type DatabaseWakeUserAgentClass = "bot" | "ssr" | "browser" | "mcp" | "other";
@@ -360,6 +362,20 @@ export function databaseWakingResponse(c: Context, error: unknown): Response {
   );
 }
 
+export function authStateUnavailableResponse(c: Context, error: unknown): Response {
+  markApiFailure(c, "app_unavailable", error);
+  c.header("Retry-After", String(AUTH_STATE_UNAVAILABLE_RETRY_AFTER_SECONDS));
+  c.header("Cache-Control", "private, no-store");
+  return c.json(
+    {
+      error: "Authentication storage is temporarily unavailable. Please try again.",
+      code: AUTH_STATE_UNAVAILABLE_ERROR_CODE,
+      retryable: true,
+    },
+    503,
+  );
+}
+
 export interface DatabaseWakeControllerOptions {
   enabled?: boolean;
   maxWaitMs?: number;
@@ -516,7 +532,9 @@ export function createDatabaseWakeController(
       const deferredCtx: ActiveWakeRequestContext = {
         ...reqCtx,
         onEnsureReady: (state) => {
-          deferredDbState = state;
+          if (deferredDbState !== "woken") {
+            deferredDbState = state;
+          }
         },
       };
       await activeWakeRequestStorage.run(deferredCtx, () => next());

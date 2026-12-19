@@ -19,9 +19,11 @@ import {
 import {
   isSnapshotActiveUser,
   isTokenIssuedAfterUserRevocation,
+  ownerLearningMcpGrantKey,
   projectSnapshotLegalAcceptance,
   projectSnapshotMcpCapabilities,
-  recordOwnerLearningActiveMcpInCloud,
+  recordOwnerLearningActiveMcpGrantInCloud,
+  removeOwnerLearningActiveMcpGrantInCloud,
   resolveUserAuthSnapshot,
 } from "./auth-state-sync.js";
 import { projectCurrentLegalAcceptance } from "./legal-acceptance.js";
@@ -110,7 +112,7 @@ async function resolveMcpOAuthClientRecord(
 
   if (!client) return null;
   if (transport) {
-    await transport.putMcpClient(client).catch(() => undefined);
+    await transport.putMcpClientIfAbsent(client).catch(() => undefined);
   }
   return client;
 }
@@ -853,7 +855,16 @@ export async function exchangeMcpOAuthCode(
         return invalidGrant("Authorization code has already been used", codeAudit);
       }
 
-      await recordOwnerLearningActiveMcpInCloud(snapshot.userId, codeScopes.scope, expiresAt);
+      await recordOwnerLearningActiveMcpGrantInCloud(
+        snapshot.userId,
+        ownerLearningMcpGrantKey({
+          refreshTokenFamilyId,
+          accessTokenId: accessTokenDoc.id,
+        }),
+        codeScopes.scope,
+        expiresAt,
+        { nowMs },
+      );
 
       return {
         status: 200,
@@ -1077,7 +1088,14 @@ async function refreshMcpOAuthAccessToken(
           Math.ceil(Math.max(currentExpiresAtMs, nowMs) / 1000) + CLOUD_MCP_REFRESH_TTL_GRACE_SECONDS,
           tokenHash,
         );
-        await transport.clearOwnerLearningActiveMcp(tokenRow.userId).catch(() => undefined);
+        await removeOwnerLearningActiveMcpGrantInCloud(
+          tokenRow.userId,
+          ownerLearningMcpGrantKey({
+            refreshTokenFamilyId: tokenRow.tokenFamilyId,
+            accessTokenId: tokenRow.id,
+          }),
+          nowMs,
+        );
         return invalidGrant("Refresh token has already been used", audit);
       }
       if (currentExpiresAtMs <= nowMs) {
@@ -1111,6 +1129,7 @@ async function refreshMcpOAuthAccessToken(
       const rawAccessToken = generateOpaqueSecret();
       const rawRefreshToken = generateOpaqueSecret();
       const refreshTokenId = randomUUID();
+      const newAccessTokenId = randomUUID();
       const accessExpiresAtMs = nowMs + MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS * 1000;
       const refreshExpiresAtMs = nowMs + MCP_OAUTH_REFRESH_TOKEN_TTL_SECONDS * 1000;
       const accessExpiresAt = new Date(accessExpiresAtMs).toISOString();
@@ -1141,7 +1160,7 @@ async function refreshMcpOAuthAccessToken(
         },
         newRefreshTtlEpochSeconds: refreshTtl,
         newAccessToken: {
-          id: randomUUID(),
+          id: newAccessTokenId,
           tokenHash: hashOpaqueSecret(rawAccessToken),
           userId: snapshot.userId,
           walletAddress: snapshot.walletAddress,
@@ -1171,11 +1190,27 @@ async function refreshMcpOAuthAccessToken(
           refreshTtl,
           tokenHash,
         );
-        await transport.clearOwnerLearningActiveMcp(tokenRow.userId).catch(() => undefined);
+        await removeOwnerLearningActiveMcpGrantInCloud(
+          tokenRow.userId,
+          ownerLearningMcpGrantKey({
+            refreshTokenFamilyId: tokenRow.tokenFamilyId,
+            accessTokenId: tokenRow.id,
+          }),
+          nowMs,
+        );
         return invalidGrant("Refresh token has already been used", audit);
       }
 
-      await recordOwnerLearningActiveMcpInCloud(snapshot.userId, tokenScopes.scope, accessExpiresAt);
+      await recordOwnerLearningActiveMcpGrantInCloud(
+        snapshot.userId,
+        ownerLearningMcpGrantKey({
+          refreshTokenFamilyId: tokenRow.tokenFamilyId,
+          accessTokenId: newAccessTokenId,
+        }),
+        tokenScopes.scope,
+        accessExpiresAt,
+        { nowMs },
+      );
 
       return {
         status: 200,
@@ -1383,9 +1418,10 @@ async function refreshMcpOAuthAccessToken(
         ttlEpochSeconds: refreshTtl,
       },
     ).catch(() => undefined);
+    const mirroredAccessTokenId = randomUUID();
     await transport.putMcpAccessToken(
       {
-        id: randomUUID(),
+        id: mirroredAccessTokenId,
         tokenHash: hashOpaqueSecret(rawAccessToken),
         userId: user.id,
         walletAddress: user.walletAddress,
@@ -1402,7 +1438,16 @@ async function refreshMcpOAuthAccessToken(
       },
       accessTtl,
     ).catch(() => undefined);
-    await recordOwnerLearningActiveMcpInCloud(user.id, tokenScopes.scope, accessExpiresAt);
+    await recordOwnerLearningActiveMcpGrantInCloud(
+      user.id,
+      ownerLearningMcpGrantKey({
+        refreshTokenFamilyId: tokenRow.tokenFamilyId,
+        accessTokenId: mirroredAccessTokenId,
+      }),
+      tokenScopes.scope,
+      accessExpiresAt,
+      { nowMs },
+    );
   }
 
   return {
@@ -1455,7 +1500,14 @@ export async function revokeMcpOAuthToken(
         nowIso,
         Math.ceil(expMs / 1000) + CLOUD_MCP_REFRESH_TTL_GRACE_SECONDS,
       );
-      await transport.clearOwnerLearningActiveMcp(rt.userId).catch(() => undefined);
+      await removeOwnerLearningActiveMcpGrantInCloud(
+        rt.userId,
+        ownerLearningMcpGrantKey({
+          refreshTokenFamilyId: rt.tokenFamilyId,
+          accessTokenId: rt.id,
+        }),
+        now.getTime(),
+      );
       const scopes = parseMcpOAuthScopeSet(rt.scope) ?? new Set<McpOAuthScope>();
       return {
         status: 200,
@@ -1475,7 +1527,14 @@ export async function revokeMcpOAuthToken(
     if (accessBundle.token) {
       const at = accessBundle.token;
       await transport.revokeMcpAccessToken(tokenHash, nowIso);
-      await transport.clearOwnerLearningActiveMcp(at.userId).catch(() => undefined);
+      await removeOwnerLearningActiveMcpGrantInCloud(
+        at.userId,
+        ownerLearningMcpGrantKey({
+          refreshTokenFamilyId: at.refreshTokenFamilyId,
+          accessTokenId: at.id,
+        }),
+        now.getTime(),
+      );
       const scopes = parseMcpOAuthScopeSet(at.scope) ?? new Set<McpOAuthScope>();
       return {
         status: 200,

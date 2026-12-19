@@ -14,7 +14,8 @@ import {
   requireAuth,
   type AuthEnv,
 } from "../middleware/auth.js";
-import { databaseWakingResponse } from "../middleware/database-wake.js";
+import { authStateUnavailableResponse, databaseWakingResponse } from "../middleware/database-wake.js";
+import { isDynamoAuthUnavailableError } from "../lib/aws-dynamodb-auth-state.js";
 import { markApiFailure } from "../middleware/request-diagnostics.js";
 import { parseJsonBody } from "../lib/parse-json-body.js";
 import { isInviteRequired } from "../lib/invite-codes.js";
@@ -252,6 +253,9 @@ export function createProfileRoutes(db: DrizzleDB, options: ProfileRoutesOptions
       if (isTransientDatabaseWakeError(error)) {
         options.onDatabaseWakeFailure?.();
         return databaseWakingResponse(c, error);
+      }
+      if (isDynamoAuthUnavailableError(error)) {
+        return authStateUnavailableResponse(c, error);
       }
       if (!isPublicPlayerHandleConflict(error)) {
         throw error;
