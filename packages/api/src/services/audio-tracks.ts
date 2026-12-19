@@ -83,6 +83,7 @@ async function finalizeAudioTrackMetering(
       and(
         eq(clips.trackId, trackId),
         gte(schema.gameAudioAttempts.createdAt, activeHold.createdAt),
+        sql`NOT EXISTS (SELECT 1 FROM audio_clip_retake_jobs rj WHERE rj.id = ${schema.gameAudioAttempts.leaseId})`,
       ),
     );
   const attemptCount = agg?.attemptCount ?? 0;
@@ -339,6 +340,14 @@ export async function queueSparseAudioGenerate(
     };
   });
 
+  const sparseRequestHash = sha256StableJson({
+    gameId,
+    coverage: options.coverage,
+    deliveryMode,
+    momentIds: targetLines.map(line => line.momentId).sort(),
+    sourceThroughEventSequence: source.throughEventSequence,
+  }).replace(/^sha256:/, "").slice(0, 16);
+
   const outcome = await db.transaction(async tx => {
     const [game] = await tx.select().from(schema.games).where(eq(schema.games.id, gameId)).for("update");
     if (!game || game.status !== "completed") {
@@ -385,7 +394,7 @@ export async function queueSparseAudioGenerate(
         })),
       );
       await reserveCreditHold(tx, {
-        idempotencyKey: `${audioTrackHoldKey(track!.id)}:${options.requestId}`,
+        idempotencyKey: `${audioTrackHoldKey(track!.id)}:${options.requestId}#${sparseRequestHash}`,
         userId,
         studioSessionId: options.studioSessionId ?? null,
         gameId,
@@ -408,17 +417,30 @@ export async function queueSparseAudioGenerate(
     const existingClips = await tx.select().from(clips).where(eq(clips.trackId, lockedTrack!.id));
     const clipByMoment = new Map(existingClips.map(clip => [clip.momentId, clip]));
 
-    const expectedHoldKey = `${audioTrackHoldKey(lockedTrack!.id)}:${options.requestId}`;
-    const [existingRequestHold] = await tx
+    const legacyHoldKey = `${audioTrackHoldKey(lockedTrack!.id)}:${options.requestId}`;
+    const holdKeyPrefix = `${legacyHoldKey}#`;
+    const expectedHoldKey = `${holdKeyPrefix}${sparseRequestHash}`;
+    const trackHolds = await tx
       .select()
       .from(schema.creditHolds)
-      .where(eq(schema.creditHolds.idempotencyKey, expectedHoldKey))
-      .limit(1);
+      .where(
+        and(
+          eq(schema.creditHolds.operationKind, "audio_track"),
+          eq(schema.creditHolds.targetId, lockedTrack!.id),
+        ),
+      );
+    const existingRequestHold = trackHolds.find(
+      (hold) =>
+        hold.idempotencyKey === legacyHoldKey
+        || (hold.idempotencyKey.startsWith(holdKeyPrefix)
+          && /^[0-9a-f]{16}$/.test(hold.idempotencyKey.slice(holdKeyPrefix.length))),
+    );
     if (existingRequestHold) {
       if (
         existingRequestHold.operationKind !== "audio_track"
         || existingRequestHold.targetId !== lockedTrack!.id
         || existingRequestHold.userId !== userId
+        || existingRequestHold.idempotencyKey !== expectedHoldKey
       ) {
         throw new AudioTrackConflict("Audio generation requestId was already used for a different operation");
       }
@@ -432,6 +454,19 @@ export async function queueSparseAudioGenerate(
         reusedClipCount: readyCount,
         shouldDispatch: lockedTrack!.status === "queued",
       };
+    }
+
+    // Reject any concurrent mutation (including coverage/status promotion) while a worker is
+    // queued/running or an audio_track credit hold has not yet reached a terminal settlement.
+    const hasUnexpiredRunningLease =
+      lockedTrack!.status === "running"
+      && lockedTrack!.leaseExpiresAt !== null
+      && lockedTrack!.leaseExpiresAt.getTime() > Date.now();
+    const openTrackHold = await findActiveCreditHoldForTarget(tx, "audio_track", lockedTrack!.id);
+    if (hasUnexpiredRunningLease || lockedTrack!.status === "queued" || openTrackHold) {
+      throw new AudioTrackConflict(
+        "An audio generation request is already queued or running for this game. Wait for it to finish before queueing additional clips.",
+      );
     }
 
     // Index any ready versions across all tracks of this game by (sourceHash, recipeHash) for lossless reuse.
@@ -516,19 +551,6 @@ export async function queueSparseAudioGenerate(
         reusedClipCount: reusedExisting.length,
         shouldDispatch: false,
       };
-    }
-
-    if (queuedItems.length > 0 || reusableFromHistory.length > 0) {
-      const hasUnexpiredRunningLease =
-        lockedTrack!.status === "running"
-        && lockedTrack!.leaseExpiresAt !== null
-        && lockedTrack!.leaseExpiresAt.getTime() > Date.now();
-      const openTrackHold = await findActiveCreditHoldForTarget(tx, "audio_track", lockedTrack!.id);
-      if (hasUnexpiredRunningLease || lockedTrack!.status === "queued" || openTrackHold) {
-        throw new AudioTrackConflict(
-          "An audio generation request is already queued or running for this game. Wait for it to finish before queueing additional clips.",
-        );
-      }
     }
 
     let addedClipRows = 0;
@@ -633,7 +655,7 @@ export async function queueSparseAudioGenerate(
       }).where(eq(tracks.id, lockedTrack!.id));
 
       await reserveCreditHold(tx, {
-        idempotencyKey: `${audioTrackHoldKey(lockedTrack!.id)}:${options.requestId}`,
+        idempotencyKey: expectedHoldKey,
         userId,
         studioSessionId: options.studioSessionId ?? null,
         gameId,
@@ -704,8 +726,18 @@ export async function retryAudioTrack(
     const [track] = await tx.select().from(tracks).where(and(eq(tracks.id, trackId), eq(tracks.gameId, gameId))).for("update");
     if (!track || track.status !== "failed") throw new AudioTrackConflict("Only a failed audio track can be retried");
     if (track.mode === "live" && !track.active) throw new AudioTrackConflict("A superseded live track cannot be retried");
+    const [priorHold] = await tx
+      .select({
+        userId: schema.creditHolds.userId,
+        studioSessionId: schema.creditHolds.studioSessionId,
+      })
+      .from(schema.creditHolds)
+      .where(and(eq(schema.creditHolds.operationKind, "audio_track"), eq(schema.creditHolds.targetId, track.id)))
+      .orderBy(desc(schema.creditHolds.createdAt))
+      .limit(1);
+    const isMeteredRetry = track.mode === "backfill" || track.coverage === "partial" || Boolean(priorHold);
     const nextDeliveryMode: GeminiAudioDeliveryMode =
-      track.mode === "backfill" && options?.geminiDeliveryMode
+      isMeteredRetry && options?.geminiDeliveryMode
         ? options.geminiDeliveryMode
         : track.geminiDeliveryMode;
     const missing = await tx.select().from(clips).where(and(eq(clips.trackId, trackId), sql`${clips.activeVersionId} IS NULL`));
@@ -720,49 +752,41 @@ export async function retryAudioTrack(
       track.geminiDeliveryMode === "standard" ? "google" : "xai",
       track.geminiDeliveryMode,
     );
-    if (track.mode === "backfill" && missingRecipes.length > 0) {
+    if (isMeteredRetry && missingRecipes.length > 0) {
       const existingOpenHold = await findActiveCreditHoldForTarget(tx, "audio_track", track.id);
       if (!existingOpenHold) {
-        const [priorHold] = await tx
-          .select({
-            userId: schema.creditHolds.userId,
-            studioSessionId: schema.creditHolds.studioSessionId,
-          })
-          .from(schema.creditHolds)
-          .where(and(eq(schema.creditHolds.operationKind, "audio_track"), eq(schema.creditHolds.targetId, track.id)))
-          .orderBy(desc(schema.creditHolds.createdAt))
-          .limit(1);
         const effectiveUserId = options?.userId ?? priorHold?.userId ?? track.createdById ?? null;
-        if (effectiveUserId) {
-          const effectiveStudioSessionId =
-            options?.studioSessionId !== undefined
-              ? options.studioSessionId
-              : (priorHold?.studioSessionId ?? null);
-          const [existingAccount] = await tx
-            .select({ billingMode: schema.creditAccounts.billingMode })
-            .from(schema.creditAccounts)
-            .where(eq(schema.creditAccounts.userId, effectiveUserId))
-            .limit(1);
-          const effectiveIsProducer =
-            options?.isProducer ?? (existingAccount ? existingAccount.billingMode !== "credit_enforced" : true);
-          const creditQuote = estimateAudioClipsQuote({
-            clips: missingRecipes.map((recipe) => ({
-              characters: audioCharacters(recipe.synthesisText),
-              provider: recipe.voice.provider,
-              deliveryMode: nextDeliveryMode,
-            })),
-          });
-          await reserveCreditHold(tx, {
-            idempotencyKey: `${audioTrackHoldKey(track.id)}:retry:${crypto.randomUUID()}`,
-            userId: effectiveUserId,
-            studioSessionId: effectiveStudioSessionId,
-            gameId,
-            operationKind: "audio_track",
-            targetId: track.id,
-            holdMillicredits: creditQuote.maxHoldMillicredits,
-            isProducer: effectiveIsProducer,
-          });
+        if (!effectiveUserId) {
+          throw new AudioTrackConflict("Retrying a metered audio track requires an operator account");
         }
+        const effectiveStudioSessionId =
+          options?.studioSessionId !== undefined
+            ? options.studioSessionId
+            : (priorHold?.studioSessionId ?? null);
+        const [existingAccount] = await tx
+          .select({ billingMode: schema.creditAccounts.billingMode })
+          .from(schema.creditAccounts)
+          .where(eq(schema.creditAccounts.userId, effectiveUserId))
+          .limit(1);
+        const effectiveIsProducer =
+          options?.isProducer ?? (existingAccount ? existingAccount.billingMode !== "credit_enforced" : true);
+        const creditQuote = estimateAudioClipsQuote({
+          clips: missingRecipes.map((recipe) => ({
+            characters: audioCharacters(recipe.synthesisText),
+            provider: recipe.voice.provider,
+            deliveryMode: nextDeliveryMode,
+          })),
+        });
+        await reserveCreditHold(tx, {
+          idempotencyKey: `${audioTrackHoldKey(track.id)}:retry:${crypto.randomUUID()}`,
+          userId: effectiveUserId,
+          studioSessionId: effectiveStudioSessionId,
+          gameId,
+          operationKind: "audio_track",
+          targetId: track.id,
+          holdMillicredits: creditQuote.maxHoldMillicredits,
+          isProducer: effectiveIsProducer,
+        });
       }
     }
     await tx.update(clips).set({ status: "pending", attempts: 0, rateLimitRetries: 0, error: null }).where(and(eq(clips.trackId, trackId), sql`${clips.activeVersionId} IS NULL`));

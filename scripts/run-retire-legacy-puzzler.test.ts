@@ -10,6 +10,7 @@ describe("run-retire-legacy-puzzler launcher", () => {
     expect(dryRun.environment).toBe("staging");
     expect(dryRun.forwardedArgs).toEqual(["--dry-run"]);
 
+    const digest = `sha256:${"a".repeat(64)}`;
     const apply = parseRetireLegacyPuzzlerLauncherArgs(
       [
         "--env=prod",
@@ -18,6 +19,8 @@ describe("run-retire-legacy-puzzler launcher", () => {
         "game-legacy-1",
         "--expected-games",
         "1",
+        "--expected-inventory-digest",
+        digest,
         "--prune-empty-competitions",
       ],
       {},
@@ -27,6 +30,7 @@ describe("run-retire-legacy-puzzler launcher", () => {
       "--apply",
       "--game-id=game-legacy-1",
       "--expected-games=1",
+      `--expected-inventory-digest=${digest}`,
       "--prune-empty-competitions",
     ]);
     expect(buildRetireLegacyPuzzlerContainerOverrides(apply.forwardedArgs)).toEqual({
@@ -40,6 +44,7 @@ describe("run-retire-legacy-puzzler launcher", () => {
             "--apply",
             "--game-id=game-legacy-1",
             "--expected-games=1",
+            `--expected-inventory-digest=${digest}`,
             "--prune-empty-competitions",
           ],
         },

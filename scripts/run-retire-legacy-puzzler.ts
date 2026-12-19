@@ -86,12 +86,14 @@ export function parseRetireLegacyPuzzlerLauncherArgs(
       || arg.startsWith("--game-id=")
       || arg.startsWith("--created-before=")
       || arg.startsWith("--expected-games=")
+      || arg.startsWith("--expected-inventory-digest=")
     ) {
       forwardedArgs.push(arg);
     } else if (
       arg === "--game-id"
       || arg === "--created-before"
       || arg === "--expected-games"
+      || arg === "--expected-inventory-digest"
     ) {
       const val = argv[i + 1]?.trim();
       if (!val) throw new Error(`${arg} requires a value`);

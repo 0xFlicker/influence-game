@@ -26,6 +26,7 @@ export function parseRetireLegacyPuzzlerArgs(
   let pruneEmptyCompetitions = false;
   let createdBefore: string | undefined;
   let expectedGames: number | undefined;
+  let expectedInventoryDigest: string | undefined;
   const gameIds: string[] = [];
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -66,6 +67,14 @@ export function parseRetireLegacyPuzzlerArgs(
         throw new LegacyPuzzlerRetireError("--expected-games requires a non-negative integer");
       }
       expectedGames = Number.parseInt(raw, 10);
+    } else if (arg === "--expected-inventory-digest") {
+      const value = argv[++i]?.trim();
+      if (!value) throw new LegacyPuzzlerRetireError("--expected-inventory-digest requires a sha256 digest");
+      expectedInventoryDigest = value;
+    } else if (arg.startsWith("--expected-inventory-digest=")) {
+      const value = arg.slice("--expected-inventory-digest=".length).trim();
+      if (!value) throw new LegacyPuzzlerRetireError("--expected-inventory-digest requires a sha256 digest");
+      expectedInventoryDigest = value;
     } else {
       throw new LegacyPuzzlerRetireError(`Unknown argument: ${arg}`);
     }
@@ -82,6 +91,7 @@ export function parseRetireLegacyPuzzlerArgs(
     allLegacyPuzzler,
     pruneEmptyCompetitions,
     expectedGames,
+    expectedInventoryDigest,
   };
 }
 

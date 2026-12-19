@@ -24,6 +24,7 @@ import { parseProductionLibraryQuery, readProductionLibrary } from "../services/
 import { freezeProductionSelection, validateProductionSelection } from "../services/production-export-selection.js";
 import { orderProductionRender, readProductionRenderMedia } from "../services/production-render-order.js";
 import { createRenderJob, renderJob } from "../services/render-jobs.js";
+import { renderJobHoldKey, reserveCreditHold } from "../services/credit-metering.js";
 import { readRenderMonitor, parseRenderMonitorQuery } from "../services/render-job-monitor.js";
 import { storeBinary, storeJson, storeText, setPayloadObjectStoreForTests } from "../services/payload-storage.js";
 import type { PuzzlerSceneSource } from "../services/puzzler/scene-source.js";
@@ -1291,7 +1292,7 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
       revision: 1,
       updatedById: "producer-user",
     });
-    await createRenderJob(db, {
+    const seededRender = await createRenderJob(db, {
       gameId: fixture.gameId,
       userId: "producer-user",
       requestKey: "cleanup-render-1",
@@ -1302,6 +1303,15 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
         selectionHash: `sha256:${"e".repeat(64)}`,
         files: [{ path: "manifest.json", sha256: "d".repeat(64), byteLength: 2 }],
       },
+    });
+    await reserveCreditHold(db, {
+      idempotencyKey: renderJobHoldKey(seededRender.id, seededRender.executionId),
+      userId: "producer-user",
+      gameId: fixture.gameId,
+      operationKind: "render_export",
+      targetId: seededRender.id,
+      holdMillicredits: 2_500,
+      isProducer: true,
     });
     const ownerEpoch = await insertOwner(db, fixture.gameId);
     const manifestId = randomUUID();
@@ -1356,12 +1366,41 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
       lastAttemptId: attemptId,
     });
 
-    // 1. Dry-run reports both Puzzler games without mutating anything
-    const dryRun = await retireLegacyPuzzlerMatches(db, parseRetireLegacyPuzzlerArgs(["--dry-run"]));
-    expect(dryRun.dryRun).toBe(true);
-    expect(dryRun.applied).toBe(false);
-    expect(dryRun.allPuzzlerGameCount).toBe(2);
-    expect(dryRun.matchedGames.map((g) => g.gameId).sort()).toEqual([fixture.gameId, preservedGameId].sort());
+    // Also seed an unrelated unpublished competition version (zero matches) to prove A-1 inventory digest gating
+    const unusedCompId = `comp-unused-${randomUUID().slice(0, 8)}`;
+    const unusedDigest = `sha256:${"5".repeat(64)}`;
+    await db.insert(schema.competitions).values({
+      id: unusedCompId,
+      ownerId: "producer-user",
+      slug: unusedCompId,
+      title: "Unpublished Draft Competition",
+      specification: await storeText("Draft spec"),
+    });
+    await db.insert(schema.competitionVersions).values({
+      digest: unusedDigest,
+      competitionId: unusedCompId,
+      version: 1,
+      status: "candidate",
+      manifest: await storeJson({ version: 1, title: "Draft" } as unknown as CompetitionManifest),
+      files: await storeJson([]),
+      qualification: await storeJson({ status: "pending" }),
+    });
+
+    // 1. Dry-run exposes complete game, version, competition, and blocker inventory + deterministic digest
+    const broadDryRun = await retireLegacyPuzzlerMatches(
+      db,
+      parseRetireLegacyPuzzlerArgs(["--dry-run", "--all-legacy-puzzler"]),
+    );
+    expect(broadDryRun.dryRun).toBe(true);
+    expect(broadDryRun.applied).toBe(false);
+    expect(broadDryRun.allPuzzlerGameCount).toBe(2);
+    expect(broadDryRun.matchedGames.map((g) => g.gameId).sort()).toEqual([fixture.gameId, preservedGameId].sort());
+    expect(broadDryRun.plannedVersionDigests).toContain(unusedDigest);
+    expect(broadDryRun.plannedCompetitionIds).toContain(unusedCompId);
+    expect(broadDryRun.inventoryDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
+    // A-8: Dry-run surfaces active render job + open credit hold blockers
+    expect(broadDryRun.blockers.some((b) => b.kind === "render_job")).toBe(true);
+    expect(broadDryRun.blockers.some((b) => b.kind === "credit_hold")).toBe(true);
 
     // 2. Fail-closed safety checks before deleting anything
     await expect(
@@ -1373,6 +1412,116 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
     await expect(
       retireLegacyPuzzlerMatches(db, { apply: true, gameIds: [fixture.influenceGameId], expectedGames: 1 }),
     ).rejects.toThrow(/non-Puzzler/);
+    // Pruning without --expected-inventory-digest fails closed
+    await expect(
+      retireLegacyPuzzlerMatches(db, {
+        apply: true,
+        gameIds: [fixture.gameId],
+        expectedGames: 1,
+        pruneEmptyCompetitions: true,
+      }),
+    ).rejects.toThrow(/expected-inventory-digest/);
+
+    // Scoped dry-run for ONLY the legacy game (must NOT include unusedCompId!)
+    const scopedDryRun = await retireLegacyPuzzlerMatches(
+      db,
+      parseRetireLegacyPuzzlerArgs([
+        "--dry-run",
+        `--game-id=${fixture.gameId}`,
+        "--prune-empty-competitions",
+      ]),
+    );
+    expect(scopedDryRun.plannedVersionDigests).toEqual([fixture.versionDigest]);
+    expect(scopedDryRun.plannedCompetitionIds).toEqual([fixture.competitionId]);
+    expect(scopedDryRun.plannedVersionDigests).not.toContain(unusedDigest);
+    expect(scopedDryRun.blockers.some((b) => b.kind === "render_job")).toBe(true);
+    expect(scopedDryRun.blockers.some((b) => b.kind === "credit_hold")).toBe(true);
+
+    // A-8: Apply MUST fail closed while the queued metered render job & held credit hold exist
+    await expect(
+      retireLegacyPuzzlerMatches(
+        db,
+        parseRetireLegacyPuzzlerArgs([
+          "--apply",
+          `--game-id=${fixture.gameId}`,
+          "--expected-games=1",
+          `--expected-inventory-digest=${scopedDryRun.inventoryDigest}`,
+          "--prune-empty-competitions",
+        ]),
+      ),
+    ).rejects.toThrow(/active or unreconciled operation/);
+    // Legacy game and its open credit hold must remain untouched after blocked attempt
+    expect((await db.select().from(schema.games).where(eq(schema.games.id, fixture.gameId))).length).toBe(1);
+
+    // Resolve the render job and its hold, then introduce an `uncertain` audio hold -> STILL fails closed!
+    await db
+      .update(schema.renderJobs)
+      .set({ state: "failed", failure: "cancelled for retirement" })
+      .where(eq(schema.renderJobs.gameId, fixture.gameId));
+    await db
+      .update(schema.creditHolds)
+      .set({ state: "released", settledAt: new Date() })
+      .where(eq(schema.creditHolds.gameId, fixture.gameId));
+    await db
+      .update(schema.gameRunOwners)
+      .set({ status: "closed" })
+      .where(eq(schema.gameRunOwners.gameId, fixture.gameId));
+
+    const uncertainHoldId = randomUUID();
+    await db.insert(schema.creditHolds).values({
+      id: uncertainHoldId,
+      idempotencyKey: `audio_track:${trackId}:uncertain-check`,
+      userId: "producer-user",
+      gameId: fixture.gameId,
+      operationKind: "audio_track",
+      targetId: trackId,
+      heldMillicredits: 500,
+      state: "uncertain",
+    });
+    await expect(
+      retireLegacyPuzzlerMatches(db, {
+        apply: true,
+        gameIds: [fixture.gameId],
+        expectedGames: 1,
+        expectedInventoryDigest: scopedDryRun.inventoryDigest,
+        pruneEmptyCompetitions: true,
+      }),
+    ).rejects.toThrow(/Unreconciled uncertain credit hold/);
+
+    // Reconcile the uncertain hold -> blockers now clear
+    await db
+      .update(schema.creditHolds)
+      .set({ state: "captured", settledAt: new Date() })
+      .where(eq(schema.creditHolds.id, uncertainHoldId));
+
+    // A-1: Inventory drift test — insert another unpublished draft version after broadDryRun,
+    // keeping matchedGames unchanged; stale broadDryRun.inventoryDigest MUST fail closed!
+    const driftedCompId = `comp-drift-${randomUUID().slice(0, 8)}`;
+    const driftedDigest = `sha256:${"4".repeat(64)}`;
+    await db.insert(schema.competitions).values({
+      id: driftedCompId,
+      ownerId: "producer-user",
+      slug: driftedCompId,
+      title: "Newly Imported Draft",
+      specification: await storeText("Drift spec"),
+    });
+    await db.insert(schema.competitionVersions).values({
+      digest: driftedDigest,
+      competitionId: driftedCompId,
+      version: 1,
+      status: "candidate",
+      manifest: await storeJson({ version: 1, title: "Drift" } as unknown as CompetitionManifest),
+      files: await storeJson([]),
+      qualification: await storeJson({ status: "pending" }),
+    });
+    await expect(
+      retireLegacyPuzzlerMatches(db, {
+        apply: true,
+        allLegacyPuzzler: true,
+        expectedGames: 2,
+        expectedInventoryDigest: broadDryRun.inventoryDigest,
+      }),
+    ).rejects.toThrow(/Inventory digest mismatch/);
 
     // 3. Apply scoped retirement to ONLY the legacy game + prune its orphaned competition
     const applied = await retireLegacyPuzzlerMatches(
@@ -1381,6 +1530,7 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
         "--apply",
         `--game-id=${fixture.gameId}`,
         "--expected-games=1",
+        `--expected-inventory-digest=${scopedDryRun.inventoryDigest}`,
         "--prune-empty-competitions",
       ]),
     );
@@ -1400,11 +1550,13 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
     expect((await db.select().from(schema.gameRunOwners).where(eq(schema.gameRunOwners.gameId, fixture.gameId))).length).toBe(0);
     expect((await db.select().from(schema.competitions).where(eq(schema.competitions.id, fixture.competitionId))).length).toBe(0);
 
-    // Unrelated dev Puzzler competition, version, and match MUST remain 100% untouched!
+    // Unrelated dev Puzzler competition, version, match, AND unrelated draft competitions MUST remain 100% untouched!
     expect((await db.select().from(schema.games).where(eq(schema.games.id, preservedGameId))).length).toBe(1);
     expect((await db.select().from(schema.puzzlerMatches).where(eq(schema.puzzlerMatches.gameId, preservedGameId))).length).toBe(1);
     expect((await db.select().from(schema.competitionVersions).where(eq(schema.competitionVersions.digest, preservedDigest))).length).toBe(1);
     expect((await db.select().from(schema.competitions).where(eq(schema.competitions.id, preservedCompId))).length).toBe(1);
+    expect((await db.select().from(schema.competitionVersions).where(eq(schema.competitionVersions.digest, unusedDigest))).length).toBe(1);
+    expect((await db.select().from(schema.competitionVersions).where(eq(schema.competitionVersions.digest, driftedDigest))).length).toBe(1);
 
     // Provider health state row is preserved with lastAttemptId cleanly nulled
     const [healthState] = await db
@@ -1419,11 +1571,17 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
     expect(remainingGames.length).toBe(1);
     expect(remainingGames[0]?.gameKind).toBe("influence");
 
-    // Idempotent rerun with expectedGames=0 succeeds cleanly
+    // Idempotent rerun with expectedGames=0 and matching empty inventory digest succeeds cleanly
+    const rerunDry = await retireLegacyPuzzlerMatches(db, {
+      apply: false,
+      gameIds: [fixture.gameId],
+      pruneEmptyCompetitions: true,
+    });
     const rerun = await retireLegacyPuzzlerMatches(db, {
       apply: true,
       gameIds: [fixture.gameId],
       expectedGames: 0,
+      expectedInventoryDigest: rerunDry.inventoryDigest,
       pruneEmptyCompetitions: true,
     });
     expect(rerun.retiredGameIds).toEqual([]);

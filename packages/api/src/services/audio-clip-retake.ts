@@ -72,6 +72,7 @@ export interface AudioClipRetakeItemState {
   momentId: string;
   lineMomentId: string;
   status: "pending" | "ready" | "failed";
+  attemptsConsumed?: number;
   versionId?: string;
   clipId?: string;
   costMicrousd?: number;
@@ -985,14 +986,20 @@ export async function runAudioClipRetakeJob(
         attemptProvider === "gemini" ? (payload.serviceTier ?? "standard") : "standard";
       const characters = audioCharacters(directedRecipe.synthesisText);
 
-      const priorConsumedAttempts = await db.transaction(async tx => {
+      // Count prior dispatched attempts by stable (job.id, line.momentId) across track replacements,
+      // and combine with the item's durable checkpointed counter so active-track replacement never
+      // resets the per-clip attempt allowance.
+      const dbConsumedAttempts = await db.transaction(async tx => {
         await fence(tx);
         const [agg] = await tx
           .select({ count: sql<number>`COUNT(*)::int` })
           .from(attempts)
-          .where(and(eq(attempts.clipId, clipId), eq(attempts.leaseId, job.id)));
+          .innerJoin(clips, eq(clips.id, attempts.clipId))
+          .where(and(eq(attempts.leaseId, job.id), eq(clips.momentId, line.momentId)));
         return agg?.count ?? 0;
       });
+      const priorConsumedAttempts = Math.max(item.attemptsConsumed ?? 0, dbConsumedAttempts);
+      item.attemptsConsumed = priorConsumedAttempts;
 
       let clipDone = false;
       let clipError: string | null =
@@ -1054,6 +1061,8 @@ export async function runAudioClipRetakeJob(
               dispatched: true,
               failure: error instanceof Error ? error.message : "Retake synthesis aborted",
             });
+            item.attemptsConsumed = attempt + 1;
+            const abortCheckpointPayload = await storeJson(payload as unknown as Record<string, unknown>);
             await db.transaction(async tx => {
               await fence(tx);
               await tx
@@ -1065,6 +1074,13 @@ export async function runAudioClipRetakeJob(
                   evidence: abortEvidence,
                 })
                 .where(eq(attempts.id, attemptId));
+              await tx
+                .update(retakeJobs)
+                .set({
+                  requestPayload: abortCheckpointPayload,
+                  updatedAt: new Date(),
+                })
+                .where(guard);
             });
             throw new RequeueRetakeJob(5, "Retake synthesis aborted; requeueing");
           }
@@ -1076,6 +1092,8 @@ export async function runAudioClipRetakeJob(
               ? error.evidence
               : { retakeJobId: job.id, failure: error instanceof Error ? error.message : "Audio retake failed" },
           );
+          item.attemptsConsumed = attempt + 1;
+          const failCheckpointPayload = await storeJson(payload as unknown as Record<string, unknown>);
           await db.transaction(async tx => {
             await fence(tx);
             await tx
@@ -1089,6 +1107,13 @@ export async function runAudioClipRetakeJob(
                 evidence: failEvidence,
               })
               .where(eq(attempts.id, attemptId));
+            await tx
+              .update(retakeJobs)
+              .set({
+                requestPayload: failCheckpointPayload,
+                updatedAt: new Date(),
+              })
+              .where(guard);
           });
           clipError = error instanceof Error ? error.message : "Audio retake failed";
           if (!canRetry) break;

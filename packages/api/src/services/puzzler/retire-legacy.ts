@@ -1,4 +1,5 @@
-import { and, asc, eq, inArray, lt, sql } from "drizzle-orm";
+import { createHash } from "node:crypto";
+import { and, asc, eq, inArray, lt, notInArray, or, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../../db/index.js";
 
 export interface LegacyPuzzlerGameInventoryItem {
@@ -14,6 +15,24 @@ export interface LegacyPuzzlerGameInventoryItem {
   eventHead: number | null;
 }
 
+export interface LegacyPuzzlerRetireBlocker {
+  kind:
+    | "credit_hold"
+    | "active_game"
+    | "active_owner"
+    | "active_match"
+    | "render_job"
+    | "audio_track"
+    | "audio_retake_job"
+    | "house_cut_job"
+    | "visual_repair_job"
+    | "competition_build";
+  id: string;
+  gameId: string | null;
+  status: string;
+  detail: string;
+}
+
 export interface LegacyPuzzlerRetireScope {
   gameIds?: readonly string[];
   createdBefore?: string;
@@ -24,6 +43,7 @@ export interface LegacyPuzzlerRetireScope {
 export interface LegacyPuzzlerRetireOptions extends LegacyPuzzlerRetireScope {
   apply: boolean;
   expectedGames?: number;
+  expectedInventoryDigest?: string;
 }
 
 export interface LegacyPuzzlerRetireSummary {
@@ -36,8 +56,13 @@ export interface LegacyPuzzlerRetireSummary {
     allLegacyPuzzler: boolean;
     pruneEmptyCompetitions: boolean;
   };
+  inventoryDigest: string;
   matchedGames: LegacyPuzzlerGameInventoryItem[];
   allPuzzlerGameCount: number;
+  plannedVersionDigests: string[];
+  plannedBuildIds: string[];
+  plannedCompetitionIds: string[];
+  blockers: LegacyPuzzlerRetireBlocker[];
   retiredGameIds: string[];
   prunedVersionDigests: string[];
   prunedCompetitionIds: string[];
@@ -71,6 +96,33 @@ function normalizeCreatedBefore(createdBefore?: string): string | null {
     throw new LegacyPuzzlerRetireError("--created-before must be a valid ISO-8601 timestamp");
   }
   return new Date(parsedMs).toISOString();
+}
+
+function normalizeInventoryDigest(digest?: string): string | null {
+  if (digest === undefined) return null;
+  const trimmed = digest.trim().toLowerCase();
+  if (!/^sha256:[a-f0-9]{64}$/.test(trimmed)) {
+    throw new LegacyPuzzlerRetireError(
+      "--expected-inventory-digest must be a sha256:<64-hex> digest from --dry-run",
+    );
+  }
+  return trimmed;
+}
+
+function computeInventoryDigest(input: {
+  gameIds: readonly string[];
+  versionDigests: readonly string[];
+  buildIds: readonly string[];
+  competitionIds: readonly string[];
+}): string {
+  const canonical = JSON.stringify({
+    v: 1,
+    gameIds: [...input.gameIds].sort(),
+    versionDigests: [...input.versionDigests].sort(),
+    buildIds: [...input.buildIds].sort(),
+    competitionIds: [...input.competitionIds].sort(),
+  });
+  return `sha256:${createHash("sha256").update(canonical).digest("hex")}`;
 }
 
 async function listPuzzlerInventory(
@@ -125,17 +177,376 @@ async function listPuzzlerInventory(
   }));
 }
 
+type RetireTx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
+
+async function computePruningPlan(
+  tx: RetireTx,
+  input: {
+    matchedGames: readonly LegacyPuzzlerGameInventoryItem[];
+    allLegacyPuzzler: boolean;
+    pruneEmptyCompetitions: boolean;
+  },
+): Promise<{
+  plannedVersionDigests: string[];
+  plannedBuildIds: string[];
+  plannedCompetitionIds: string[];
+}> {
+  if (!input.pruneEmptyCompetitions) {
+    return { plannedVersionDigests: [], plannedBuildIds: [], plannedCompetitionIds: [] };
+  }
+
+  const targetGameIds = input.matchedGames.map((row) => row.gameId);
+  const candidateVersionDigests = new Set<string>(
+    input.matchedGames
+      .map((row) => row.versionDigest)
+      .filter((digest): digest is string => Boolean(digest)),
+  );
+  if (input.allLegacyPuzzler) {
+    const allVersions = await tx
+      .select({ digest: schema.competitionVersions.digest })
+      .from(schema.competitionVersions);
+    for (const row of allVersions) {
+      candidateVersionDigests.add(row.digest);
+    }
+  }
+
+  const candidateList = Array.from(candidateVersionDigests);
+  let orphanDigests: string[] = [];
+  let orphanVersionRows: Array<{ digest: string; competitionId: string }> = [];
+  let plannedBuildIds: string[] = [];
+
+  if (candidateList.length > 0) {
+    // Matches belonging to non-targeted games will survive retirement and keep their version alive.
+    const survivingMatches = await tx
+      .select({ versionDigest: schema.puzzlerMatches.versionDigest })
+      .from(schema.puzzlerMatches)
+      .where(
+        targetGameIds.length > 0
+          ? and(
+              inArray(schema.puzzlerMatches.versionDigest, candidateList),
+              notInArray(schema.puzzlerMatches.gameId, targetGameIds),
+            )
+          : inArray(schema.puzzlerMatches.versionDigest, candidateList),
+      );
+    const inUseDigests = new Set(survivingMatches.map((row) => row.versionDigest));
+    orphanDigests = candidateList.filter((digest) => !inUseDigests.has(digest));
+
+    if (orphanDigests.length > 0) {
+      orphanVersionRows = await tx
+        .select({
+          digest: schema.competitionVersions.digest,
+          competitionId: schema.competitionVersions.competitionId,
+        })
+        .from(schema.competitionVersions)
+        .where(inArray(schema.competitionVersions.digest, orphanDigests));
+
+      const orphanBuildRows = await tx
+        .select({ id: schema.competitionBuilds.id })
+        .from(schema.competitionBuilds)
+        .where(inArray(schema.competitionBuilds.versionDigest, orphanDigests));
+      plannedBuildIds = orphanBuildRows.map((row) => row.id).sort();
+    }
+  }
+
+  const plannedVersionDigests = orphanVersionRows.map((row) => row.digest).sort();
+  const candidateCompetitionIds = Array.from(
+    new Set(orphanVersionRows.map((row) => row.competitionId)),
+  );
+  if (input.allLegacyPuzzler) {
+    const allCompetitions = await tx
+      .select({ id: schema.competitions.id })
+      .from(schema.competitions);
+    for (const row of allCompetitions) {
+      if (!candidateCompetitionIds.includes(row.id)) {
+        candidateCompetitionIds.push(row.id);
+      }
+    }
+  }
+
+  let plannedCompetitionIds: string[] = [];
+  if (candidateCompetitionIds.length > 0) {
+    const remainingVersions = await tx
+      .select({ competitionId: schema.competitionVersions.competitionId })
+      .from(schema.competitionVersions)
+      .where(
+        plannedVersionDigests.length > 0
+          ? and(
+              inArray(schema.competitionVersions.competitionId, candidateCompetitionIds),
+              notInArray(schema.competitionVersions.digest, plannedVersionDigests),
+            )
+          : inArray(schema.competitionVersions.competitionId, candidateCompetitionIds),
+      );
+    const stillReferenced = new Set(remainingVersions.map((row) => row.competitionId));
+    plannedCompetitionIds = candidateCompetitionIds
+      .filter((id) => !stillReferenced.has(id))
+      .sort();
+  }
+
+  return { plannedVersionDigests, plannedBuildIds, plannedCompetitionIds };
+}
+
+async function detectRetirementBlockers(
+  tx: RetireTx,
+  input: {
+    targetGameIds: readonly string[];
+    plannedBuildIds: readonly string[];
+  },
+): Promise<LegacyPuzzlerRetireBlocker[]> {
+  const blockers: LegacyPuzzlerRetireBlocker[] = [];
+  const { targetGameIds, plannedBuildIds } = input;
+
+  if (targetGameIds.length > 0) {
+    const [
+      activeGames,
+      activeOwners,
+      activeMatches,
+      allRenderJobs,
+      allAudioTracks,
+      allRetakeJobs,
+      allHouseCuts,
+      allVisualRepairs,
+    ] = await Promise.all([
+      tx
+        .select({ id: schema.games.id, status: schema.games.status })
+        .from(schema.games)
+        .where(and(inArray(schema.games.id, targetGameIds), eq(schema.games.status, "in_progress"))),
+      tx
+        .select({
+          gameId: schema.gameRunOwners.gameId,
+          id: schema.gameRunOwners.id,
+          status: schema.gameRunOwners.status,
+        })
+        .from(schema.gameRunOwners)
+        .where(
+          and(
+            inArray(schema.gameRunOwners.gameId, targetGameIds),
+            eq(schema.gameRunOwners.status, "active"),
+          ),
+        ),
+      tx
+        .select({ gameId: schema.puzzlerMatches.gameId, status: schema.puzzlerMatches.status })
+        .from(schema.puzzlerMatches)
+        .where(
+          and(
+            inArray(schema.puzzlerMatches.gameId, targetGameIds),
+            eq(schema.puzzlerMatches.status, "running"),
+          ),
+        ),
+      tx
+        .select({ id: schema.renderJobs.id, gameId: schema.renderJobs.gameId, state: schema.renderJobs.state })
+        .from(schema.renderJobs)
+        .where(inArray(schema.renderJobs.gameId, targetGameIds)),
+      tx
+        .select({
+          id: schema.gameAudioTracks.id,
+          gameId: schema.gameAudioTracks.gameId,
+          status: schema.gameAudioTracks.status,
+        })
+        .from(schema.gameAudioTracks)
+        .where(inArray(schema.gameAudioTracks.gameId, targetGameIds)),
+      tx
+        .select({
+          id: schema.audioClipRetakeJobs.id,
+          gameId: schema.audioClipRetakeJobs.gameId,
+          status: schema.audioClipRetakeJobs.status,
+        })
+        .from(schema.audioClipRetakeJobs)
+        .where(inArray(schema.audioClipRetakeJobs.gameId, targetGameIds)),
+      tx
+        .select({
+          id: schema.houseCutJobs.id,
+          gameId: schema.houseCutJobs.gameId,
+          status: schema.houseCutJobs.status,
+        })
+        .from(schema.houseCutJobs)
+        .where(inArray(schema.houseCutJobs.gameId, targetGameIds)),
+      tx
+        .select({
+          id: schema.visualRepairJobs.id,
+          gameId: schema.visualRepairJobs.gameId,
+          status: schema.visualRepairJobs.status,
+        })
+        .from(schema.visualRepairJobs)
+        .where(inArray(schema.visualRepairJobs.gameId, targetGameIds)),
+    ]);
+
+    for (const row of activeGames) {
+      blockers.push({
+        kind: "active_game",
+        id: row.id,
+        gameId: row.id,
+        status: row.status,
+        detail: `Game ${row.id} is still ${row.status}`,
+      });
+    }
+    for (const row of activeOwners) {
+      blockers.push({
+        kind: "active_owner",
+        id: row.id,
+        gameId: row.gameId,
+        status: row.status,
+        detail: `Game ${row.gameId} still has active run owner ${row.id}`,
+      });
+    }
+    for (const row of activeMatches) {
+      blockers.push({
+        kind: "active_match",
+        id: row.gameId,
+        gameId: row.gameId,
+        status: row.status,
+        detail: `Puzzler match ${row.gameId} is still ${row.status}`,
+      });
+    }
+    for (const row of allRenderJobs) {
+      if (
+        row.state !== "succeeded"
+        && row.state !== "failed"
+        && row.state !== "cancelled"
+      ) {
+        blockers.push({
+          kind: "render_job",
+          id: row.id,
+          gameId: row.gameId,
+          status: row.state,
+          detail: `Render job ${row.id} on game ${row.gameId} is ${row.state}`,
+        });
+      }
+    }
+    for (const row of allAudioTracks) {
+      if (row.status === "queued" || row.status === "running") {
+        blockers.push({
+          kind: "audio_track",
+          id: row.id,
+          gameId: row.gameId,
+          status: row.status,
+          detail: `Audio track ${row.id} on game ${row.gameId} is ${row.status}`,
+        });
+      }
+    }
+    for (const row of allRetakeJobs) {
+      if (row.status === "queued" || row.status === "running") {
+        blockers.push({
+          kind: "audio_retake_job",
+          id: row.id,
+          gameId: row.gameId,
+          status: row.status,
+          detail: `Audio retake job ${row.id} on game ${row.gameId} is ${row.status}`,
+        });
+      }
+    }
+    for (const row of allHouseCuts) {
+      if (row.status === "queued" || row.status === "running") {
+        blockers.push({
+          kind: "house_cut_job",
+          id: row.id,
+          gameId: row.gameId,
+          status: row.status,
+          detail: `House cut job ${row.id} on game ${row.gameId} is ${row.status}`,
+        });
+      }
+    }
+    for (const row of allVisualRepairs) {
+      if (
+        row.status === "queued"
+        || row.status === "rendering"
+        || row.status === "verifying"
+        || row.status === "needs_reconciliation"
+      ) {
+        blockers.push({
+          kind: "visual_repair_job",
+          id: row.id,
+          gameId: row.gameId,
+          status: row.status,
+          detail: `Visual repair job ${row.id} on game ${row.gameId} is ${row.status}`,
+        });
+      }
+    }
+
+    const ownedTargetIds = [
+      ...allRenderJobs.map((r) => r.id),
+      ...allAudioTracks.map((r) => r.id),
+      ...allRetakeJobs.map((r) => r.id),
+      ...allHouseCuts.map((r) => r.id),
+      ...allVisualRepairs.map((r) => r.id),
+    ];
+    const openHolds = await tx
+      .select({
+        id: schema.creditHolds.id,
+        gameId: schema.creditHolds.gameId,
+        operationKind: schema.creditHolds.operationKind,
+        targetId: schema.creditHolds.targetId,
+        state: schema.creditHolds.state,
+      })
+      .from(schema.creditHolds)
+      .where(
+        and(
+          inArray(schema.creditHolds.state, ["held", "uncertain"]),
+          ownedTargetIds.length > 0
+            ? or(
+                inArray(schema.creditHolds.gameId, targetGameIds),
+                inArray(schema.creditHolds.targetId, ownedTargetIds),
+              )
+            : inArray(schema.creditHolds.gameId, targetGameIds),
+        ),
+      );
+    for (const hold of openHolds) {
+      blockers.push({
+        kind: "credit_hold",
+        id: hold.id,
+        gameId: hold.gameId,
+        status: hold.state,
+        detail: `Unreconciled ${hold.state} credit hold ${hold.id} (${hold.operationKind}:${hold.targetId})`,
+      });
+    }
+  }
+
+  if (plannedBuildIds.length > 0) {
+    const activeBuilds = await tx
+      .select({
+        id: schema.competitionBuilds.id,
+        trialGameId: schema.competitionBuilds.trialGameId,
+        stage: schema.competitionBuilds.stage,
+      })
+      .from(schema.competitionBuilds)
+      .where(
+        and(
+          inArray(schema.competitionBuilds.id, plannedBuildIds),
+          inArray(schema.competitionBuilds.stage, [
+            "designing",
+            "specifying_tests",
+            "authoring",
+            "compiling",
+            "checking",
+            "trialing",
+          ]),
+        ),
+      );
+    for (const build of activeBuilds) {
+      blockers.push({
+        kind: "competition_build",
+        id: build.id,
+        gameId: build.trialGameId ?? null,
+        status: build.stage,
+        detail: `Competition build ${build.id} is still ${build.stage}`,
+      });
+    }
+  }
+
+  return blockers;
+}
+
 /**
  * Inspect or retire explicitly scoped legacy Puzzler matches (`game_kind = 'puzzler'` only).
  *
  * - Never touches Influence or Werewolf rows (and fails closed if a requested `--game-id`
  *   belongs to another game kind).
- * - Never deletes anything unless `apply: true`, an explicit scope (`gameIds`, `createdBefore`,
- *   or `allLegacyPuzzler`) is supplied, and `expectedGames` matches the exact target inventory
- *   inside the transaction.
- * - Preserves unrelated Puzzler competitions/versions/matches; only prunes competitions/versions
- *   when `pruneEmptyCompetitions` (or `allLegacyPuzzler`) is requested and zero surviving matches
- *   reference them.
+ * - Computes the exact game, version, build, and competition deletion inventory (and its
+ *   deterministic `inventoryDigest`) using the identical selection logic in both dry-run and apply.
+ * - Fails closed before deletion when any targeted game/build has active workers or
+ *   unreconciled (`held` / `uncertain`) credit holds.
+ * - Requires `--expected-games=<N>` on apply, and requires `--expected-inventory-digest=<sha256:...>`
+ *   whenever broad pruning (`--all-legacy-puzzler` or `--prune-empty-competitions`) is active or
+ *   whenever explicitly supplied.
  */
 export async function retireLegacyPuzzlerMatches(
   db: DrizzleDB,
@@ -145,6 +556,7 @@ export async function retireLegacyPuzzlerMatches(
   const createdBefore = normalizeCreatedBefore(options.createdBefore);
   const allLegacyPuzzler = options.allLegacyPuzzler === true;
   const pruneEmptyCompetitions = options.pruneEmptyCompetitions === true || allLegacyPuzzler;
+  const expectedInventoryDigest = normalizeInventoryDigest(options.expectedInventoryDigest);
   const hasExplicitScope = gameIds.length > 0 || createdBefore !== null || allLegacyPuzzler;
 
   if (options.apply) {
@@ -160,6 +572,11 @@ export async function retireLegacyPuzzlerMatches(
     ) {
       throw new LegacyPuzzlerRetireError(
         "Refusing --apply without --expected-games=<N> matching the reviewed --dry-run inventory",
+      );
+    }
+    if ((allLegacyPuzzler || pruneEmptyCompetitions) && !expectedInventoryDigest) {
+      throw new LegacyPuzzlerRetireError(
+        "Refusing --apply with competition/version pruning without --expected-inventory-digest=<sha256:...> from --dry-run",
       );
     }
   }
@@ -178,6 +595,23 @@ export async function retireLegacyPuzzlerMatches(
       }
     }
 
+    // On apply, lock targeted Puzzler game rows (and all Puzzler games when broad scope is active)
+    // before computing inventory & blocker checks so concurrent metered admissions serialize cleanly.
+    if (options.apply) {
+      const lockPredicates = [eq(schema.games.gameKind, "puzzler")];
+      if (!allLegacyPuzzler && gameIds.length > 0) {
+        lockPredicates.push(inArray(schema.games.id, gameIds));
+      }
+      if (!allLegacyPuzzler && createdBefore) {
+        lockPredicates.push(lt(schema.games.createdAt, createdBefore));
+      }
+      await tx
+        .select({ id: schema.games.id })
+        .from(schema.games)
+        .where(and(...lockPredicates))
+        .for("update");
+    }
+
     const allPuzzler = await listPuzzlerInventory(tx);
     const matchedGames = hasExplicitScope
       ? await listPuzzlerInventory(tx, {
@@ -185,6 +619,24 @@ export async function retireLegacyPuzzlerMatches(
           createdBefore,
         })
       : allPuzzler;
+
+    const targetGameIds = matchedGames.map((row) => row.gameId);
+    const { plannedVersionDigests, plannedBuildIds, plannedCompetitionIds } =
+      await computePruningPlan(tx, {
+        matchedGames,
+        allLegacyPuzzler,
+        pruneEmptyCompetitions,
+      });
+    const inventoryDigest = computeInventoryDigest({
+      gameIds: targetGameIds,
+      versionDigests: plannedVersionDigests,
+      buildIds: plannedBuildIds,
+      competitionIds: plannedCompetitionIds,
+    });
+    const blockers = await detectRetirementBlockers(tx, {
+      targetGameIds,
+      plannedBuildIds,
+    });
 
     const scopeSummary = {
       gameIds,
@@ -199,8 +651,13 @@ export async function retireLegacyPuzzlerMatches(
         applied: false,
         dryRun: true,
         scope: scopeSummary,
+        inventoryDigest,
         matchedGames,
         allPuzzlerGameCount: allPuzzler.length,
+        plannedVersionDigests,
+        plannedBuildIds,
+        plannedCompetitionIds,
+        blockers,
         retiredGameIds: [],
         prunedVersionDigests: [],
         prunedCompetitionIds: [],
@@ -209,14 +666,25 @@ export async function retireLegacyPuzzlerMatches(
 
     if (matchedGames.length !== options.expectedGames) {
       throw new LegacyPuzzlerRetireError(
-        `Inventory mismatch: expected ${options.expectedGames} Puzzler game(s), found ${matchedGames.length} (${matchedGames.map((g) => g.gameId).join(", ") || "none"}). Run --dry-run first and verify the target inventory.`,
+        `Inventory mismatch: expected ${options.expectedGames} Puzzler game(s), found ${matchedGames.length} (${targetGameIds.join(", ") || "none"}). Run --dry-run first and verify the target inventory.`,
       );
     }
 
-    const targetGameIds = matchedGames.map((row) => row.gameId);
-    const candidateVersionDigests = new Set<string>(
-      matchedGames.map((row) => row.versionDigest).filter((digest): digest is string => Boolean(digest)),
-    );
+    if (expectedInventoryDigest && expectedInventoryDigest !== inventoryDigest) {
+      throw new LegacyPuzzlerRetireError(
+        `Inventory digest mismatch: expected ${expectedInventoryDigest}, computed ${inventoryDigest} (games=${targetGameIds.length}, versions=${plannedVersionDigests.length}, builds=${plannedBuildIds.length}, competitions=${plannedCompetitionIds.length}). Re-run --dry-run and review the updated inventory.`,
+      );
+    }
+
+    if (blockers.length > 0) {
+      const summary = blockers
+        .slice(0, 5)
+        .map((item) => item.detail)
+        .join("; ");
+      throw new LegacyPuzzlerRetireError(
+        `Refusing retirement while ${blockers.length} active or unreconciled operation(s) remain: ${summary}`,
+      );
+    }
 
     if (targetGameIds.length > 0) {
       const targetTracks = await tx
@@ -430,6 +898,7 @@ export async function retireLegacyPuzzlerMatches(
       await tx
         .delete(schema.gameRunOwners)
         .where(inArray(schema.gameRunOwners.gameId, targetGameIds));
+      // Only reconciled (captured/released) credit holds survive to here; detach their game FK.
       await tx
         .update(schema.creditHolds)
         .set({ gameId: null })
@@ -443,118 +912,42 @@ export async function retireLegacyPuzzlerMatches(
         .where(and(inArray(schema.games.id, targetGameIds), eq(schema.games.gameKind, "puzzler")));
     }
 
-    const prunedVersionDigests: string[] = [];
-    const prunedCompetitionIds: string[] = [];
-
-    if (pruneEmptyCompetitions) {
-      if (allLegacyPuzzler) {
-        const allVersions = await tx
-          .select({ digest: schema.competitionVersions.digest })
-          .from(schema.competitionVersions);
-        for (const row of allVersions) {
-          candidateVersionDigests.add(row.digest);
-        }
+    if (plannedVersionDigests.length > 0) {
+      if (plannedBuildIds.length > 0) {
+        await tx
+          .delete(schema.competitionBuildEvents)
+          .where(inArray(schema.competitionBuildEvents.buildId, plannedBuildIds));
+        await tx
+          .delete(schema.competitionBuilds)
+          .where(inArray(schema.competitionBuilds.id, plannedBuildIds));
       }
+      await tx
+        .delete(schema.puzzlerPackageJobs)
+        .where(inArray(schema.puzzlerPackageJobs.versionDigest, plannedVersionDigests));
+      await tx
+        .delete(schema.puzzlerPresentationFeedback)
+        .where(inArray(schema.puzzlerPresentationFeedback.versionDigest, plannedVersionDigests));
+      await tx
+        .delete(schema.puzzlerReplayJobs)
+        .where(inArray(schema.puzzlerReplayJobs.versionDigest, plannedVersionDigests));
+      await tx
+        .delete(schema.puzzlerVersionPublications)
+        .where(inArray(schema.puzzlerVersionPublications.versionDigest, plannedVersionDigests));
+      await tx
+        .delete(schema.puzzlerVersionPresenters)
+        .where(inArray(schema.puzzlerVersionPresenters.versionDigest, plannedVersionDigests));
+      await tx
+        .delete(schema.competitionPackageOperations)
+        .where(inArray(schema.competitionPackageOperations.versionDigest, plannedVersionDigests));
+      await tx
+        .delete(schema.competitionVersions)
+        .where(inArray(schema.competitionVersions.digest, plannedVersionDigests));
+    }
 
-      const candidateList = Array.from(candidateVersionDigests);
-      if (candidateList.length > 0) {
-        const survivingMatches = await tx
-          .select({ versionDigest: schema.puzzlerMatches.versionDigest })
-          .from(schema.puzzlerMatches)
-          .where(inArray(schema.puzzlerMatches.versionDigest, candidateList));
-        const inUseDigests = new Set(survivingMatches.map((row) => row.versionDigest));
-        const orphanDigests = candidateList.filter((digest) => !inUseDigests.has(digest));
-
-        if (orphanDigests.length > 0) {
-          const orphanVersionRows = await tx
-            .select({
-              digest: schema.competitionVersions.digest,
-              competitionId: schema.competitionVersions.competitionId,
-            })
-            .from(schema.competitionVersions)
-            .where(inArray(schema.competitionVersions.digest, orphanDigests));
-
-          const orphanBuildRows = await tx
-            .select({ id: schema.competitionBuilds.id })
-            .from(schema.competitionBuilds)
-            .where(inArray(schema.competitionBuilds.versionDigest, orphanDigests));
-          const orphanBuildIds = orphanBuildRows.map((row) => row.id);
-          if (orphanBuildIds.length > 0) {
-            await tx
-              .delete(schema.competitionBuildEvents)
-              .where(inArray(schema.competitionBuildEvents.buildId, orphanBuildIds));
-            await tx
-              .delete(schema.competitionBuilds)
-              .where(inArray(schema.competitionBuilds.id, orphanBuildIds));
-          }
-          await tx
-            .delete(schema.puzzlerPackageJobs)
-            .where(inArray(schema.puzzlerPackageJobs.versionDigest, orphanDigests));
-          await tx
-            .delete(schema.puzzlerPresentationFeedback)
-            .where(inArray(schema.puzzlerPresentationFeedback.versionDigest, orphanDigests));
-          await tx
-            .delete(schema.puzzlerReplayJobs)
-            .where(inArray(schema.puzzlerReplayJobs.versionDigest, orphanDigests));
-          await tx
-            .delete(schema.puzzlerVersionPublications)
-            .where(inArray(schema.puzzlerVersionPublications.versionDigest, orphanDigests));
-          await tx
-            .delete(schema.puzzlerVersionPresenters)
-            .where(inArray(schema.puzzlerVersionPresenters.versionDigest, orphanDigests));
-          await tx
-            .delete(schema.competitionPackageOperations)
-            .where(inArray(schema.competitionPackageOperations.versionDigest, orphanDigests));
-          await tx
-            .delete(schema.competitionVersions)
-            .where(inArray(schema.competitionVersions.digest, orphanDigests));
-
-          prunedVersionDigests.push(...orphanVersionRows.map((row) => row.digest));
-
-          const candidateCompetitionIds = Array.from(
-            new Set(orphanVersionRows.map((row) => row.competitionId)),
-          );
-          if (allLegacyPuzzler) {
-            const allCompetitions = await tx
-              .select({ id: schema.competitions.id })
-              .from(schema.competitions);
-            for (const row of allCompetitions) {
-              if (!candidateCompetitionIds.includes(row.id)) {
-                candidateCompetitionIds.push(row.id);
-              }
-            }
-          }
-          if (candidateCompetitionIds.length > 0) {
-            const remainingVersions = await tx
-              .select({ competitionId: schema.competitionVersions.competitionId })
-              .from(schema.competitionVersions)
-              .where(inArray(schema.competitionVersions.competitionId, candidateCompetitionIds));
-            const stillReferenced = new Set(remainingVersions.map((row) => row.competitionId));
-            const emptyCompetitionIds = candidateCompetitionIds.filter((id) => !stillReferenced.has(id));
-            if (emptyCompetitionIds.length > 0) {
-              await tx
-                .delete(schema.competitions)
-                .where(inArray(schema.competitions.id, emptyCompetitionIds));
-              prunedCompetitionIds.push(...emptyCompetitionIds);
-            }
-          }
-        } else if (allLegacyPuzzler) {
-          // Clean up competitions that never had any versions when full legacy wipe was requested
-          const allComps = await tx.select({ id: schema.competitions.id }).from(schema.competitions);
-          const allIds = allComps.map((row) => row.id);
-          if (allIds.length > 0) {
-            const withVersions = await tx
-              .select({ competitionId: schema.competitionVersions.competitionId })
-              .from(schema.competitionVersions);
-            const hasVersion = new Set(withVersions.map((row) => row.competitionId));
-            const emptyIds = allIds.filter((id) => !hasVersion.has(id));
-            if (emptyIds.length > 0) {
-              await tx.delete(schema.competitions).where(inArray(schema.competitions.id, emptyIds));
-              prunedCompetitionIds.push(...emptyIds);
-            }
-          }
-        }
-      }
+    if (plannedCompetitionIds.length > 0) {
+      await tx
+        .delete(schema.competitions)
+        .where(inArray(schema.competitions.id, plannedCompetitionIds));
     }
 
     return {
@@ -562,11 +955,16 @@ export async function retireLegacyPuzzlerMatches(
       applied: true,
       dryRun: false,
       scope: scopeSummary,
+      inventoryDigest,
       matchedGames,
       allPuzzlerGameCount: allPuzzler.length,
+      plannedVersionDigests,
+      plannedBuildIds,
+      plannedCompetitionIds,
+      blockers: [],
       retiredGameIds: targetGameIds,
-      prunedVersionDigests,
-      prunedCompetitionIds,
+      prunedVersionDigests: plannedVersionDigests,
+      prunedCompetitionIds: plannedCompetitionIds,
     };
   });
 }

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { canonicalDigest } from "@influence/engine/competitions/schemas";
 import { createDirector } from "@influence/engine/competitions/communication";
@@ -630,12 +630,12 @@ describe("Puzzler × Neon Producer Studio integration", () => {
     expect(enqueued.sessionSpend?.sessionId).toBe(sessionId);
     expect(enqueued.sessionSpend?.heldMillicredits).toBeGreaterThan(0);
 
-    // Verify hold exists in SQL
-    const sparseHoldKey = `${audioTrackHoldKey(enqueued.audioTrackId!)}:${mediaRequestId}`;
+    // Verify hold exists in SQL (key includes canonical request hash suffix)
+    const sparseHoldPrefix = `${audioTrackHoldKey(enqueued.audioTrackId!)}:${mediaRequestId}#`;
     const [holdBefore] = await db
       .select()
       .from(schema.creditHolds)
-      .where(eq(schema.creditHolds.idempotencyKey, sparseHoldKey));
+      .where(sql`left(${schema.creditHolds.idempotencyKey}, ${sparseHoldPrefix.length}) = ${sparseHoldPrefix}`);
     expect(holdBefore?.state).toBe("held");
     expect(holdBefore?.gameId).toBe(fixture.puzzlerGameId);
 
@@ -646,7 +646,7 @@ describe("Puzzler × Neon Producer Studio integration", () => {
     const [holdAfter] = await db
       .select()
       .from(schema.creditHolds)
-      .where(eq(schema.creditHolds.idempotencyKey, sparseHoldKey));
+      .where(eq(schema.creditHolds.id, holdBefore!.id));
     expect(holdAfter?.state).toBe("captured");
 
     const spendAfter = await readStudioSessionSpend(db, "comp-only-user", sessionId);

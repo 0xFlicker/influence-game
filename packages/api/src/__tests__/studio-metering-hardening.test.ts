@@ -13,8 +13,13 @@ import {
   previewAudioTrack,
   queueAudioBackfill,
   queueSparseAudioGenerate,
+  retryAudioTrack,
   runAudioTrack,
 } from "../services/audio-tracks.js";
+import { AudioProviderFailure } from "../services/audio-provider.js";
+import { readAudioSource } from "../services/audio-source.js";
+import { freezeLiveVoices } from "../services/audio-voices.js";
+import { storeBinary, storeJson } from "../services/payload-storage.js";
 import {
   enqueueAudioClipRetake,
   readAudioClipTakes,
@@ -662,5 +667,382 @@ describe("Pass A metering, render retry, sparse audio, and retake hardening", ()
     expect(takesView.takes).toHaveLength(1);
     expect(takesView.takes[0]!.direction?.vocalCuesApplied).toBe(true);
     expect(takesView.takes[0]!.direction?.vocalCuesText).toBe(vocalCues);
+  });
+
+  test("A-4: retrying a failed metered sparse generation on a live-origin track enforces credit admission and settles", async () => {
+    const { gameId } = await seedCompletedInfluenceGame(db, "a4-live-track");
+    await freezeLiveVoices(db, gameId);
+
+    const [beforeTrack] = await db
+      .select()
+      .from(schema.gameAudioTracks)
+      .where(eq(schema.gameAudioTracks.gameId, gameId));
+    expect(beforeTrack?.id).toBeTruthy();
+    const liveTrackId = beforeTrack!.id;
+    expect(beforeTrack?.mode).toBe("live");
+    expect(beforeTrack?.active).toBe(true);
+
+    const source = await readAudioSource(db, gameId);
+    expect(source.lines.length).toBeGreaterThanOrEqual(2);
+
+    // Queue metered sparse generation onto the active live-origin track
+    const sparse = await queueSparseAudioGenerate(db, gameId, "producer-user", {
+      requestId: "a4-live-sparse-1",
+      coverage: "partial",
+      momentIds: [source.lines[0]!.momentId],
+    });
+    expect(sparse.trackId).toBe(liveTrackId);
+
+    // Fail the track via non-retryable provider failure -> initial hold settles/releases
+    await runAudioTrack(
+      db,
+      async () => {
+        throw new AudioProviderFailure("fatal test error", false, { fatal: true }, { status: 500 });
+      },
+      undefined,
+      liveTrackId,
+    );
+    const [failedTrack] = await db
+      .select()
+      .from(schema.gameAudioTracks)
+      .where(eq(schema.gameAudioTracks.id, liveTrackId));
+    expect(failedTrack?.mode).toBe("live");
+    expect(failedTrack?.status).toBe("failed");
+
+    // Switch operator to credit_enforced with 0 available credits -> retry MUST fail closed without requeueing!
+    await ensureCreditAccount(db, "producer-user", { isProducer: true });
+    await db
+      .update(schema.creditAccounts)
+      .set({ billingMode: "credit_enforced", purchasedMillicredits: 0, grantMillicredits: 0 })
+      .where(eq(schema.creditAccounts.userId, "producer-user"));
+
+    await expect(
+      retryAudioTrack(db, gameId, liveTrackId, { userId: "producer-user" }),
+    ).rejects.toThrow(InsufficientCreditsError);
+
+    const [stillFailed] = await db
+      .select()
+      .from(schema.gameAudioTracks)
+      .where(eq(schema.gameAudioTracks.id, liveTrackId));
+    expect(stillFailed?.status).toBe("failed");
+
+    // Top up credits -> retry reserves a fresh hold, runs worker, and captures a debit entry
+    await db
+      .update(schema.creditAccounts)
+      .set({ grantMillicredits: 500_000 })
+      .where(eq(schema.creditAccounts.userId, "producer-user"));
+    await retryAudioTrack(db, gameId, liveTrackId, { userId: "producer-user" });
+
+    const holdsBeforeRun = await db
+      .select()
+      .from(schema.creditHolds)
+      .where(and(eq(schema.creditHolds.operationKind, "audio_track"), eq(schema.creditHolds.targetId, liveTrackId)));
+    const retryHold = holdsBeforeRun.find((h) => h.state === "held");
+    expect(retryHold).toBeDefined();
+
+    await runAudioTrack(
+      db,
+      async () => ({ bytes: FAKE_MP3, durationMs: 1_200, evidence: { provider: "test-double" } }),
+      undefined,
+      liveTrackId,
+    );
+
+    const [settledRetryHold] = await db
+      .select()
+      .from(schema.creditHolds)
+      .where(eq(schema.creditHolds.id, retryHold!.id));
+    expect(settledRetryHold?.state).toBe("captured");
+
+    const debits = await db
+      .select()
+      .from(schema.creditLedgerEntries)
+      .where(and(eq(schema.creditLedgerEntries.holdId, retryHold!.id), eq(schema.creditLedgerEntries.entryType, "debit")));
+    expect(debits).toHaveLength(1);
+  });
+
+  test("A-5 & A-9: sparse generation rejects coverage promotion during unsettled running track and rejects mismatched requestId replays", async () => {
+    const { gameId } = await seedCompletedInfluenceGame(db, "a5-a9-sparse");
+    const source = await readAudioSource(db, gameId);
+    expect(source.lines.length).toBeGreaterThanOrEqual(2);
+    const m0 = source.lines[0]!.momentId;
+    const m1 = source.lines[1]!.momentId;
+
+    const first = await queueSparseAudioGenerate(db, gameId, "producer-user", {
+      requestId: "a9-req-1",
+      coverage: "partial",
+      momentIds: [m0],
+    });
+    expect(first.queuedClipCount).toBe(1);
+
+    // A-9: Exact replay with identical inputs returns idempotently
+    const exactReplay = await queueSparseAudioGenerate(db, gameId, "producer-user", {
+      requestId: "a9-req-1",
+      coverage: "partial",
+      momentIds: [m0],
+    });
+    expect(exactReplay.trackId).toBe(first.trackId);
+
+    // A-9: Reusing the same requestId with changed momentIds OR coverage MUST fail closed!
+    await expect(
+      queueSparseAudioGenerate(db, gameId, "producer-user", {
+        requestId: "a9-req-1",
+        coverage: "partial",
+        momentIds: [m1],
+      }),
+    ).rejects.toThrow(AudioTrackConflict);
+    await expect(
+      queueSparseAudioGenerate(db, gameId, "producer-user", {
+        requestId: "a9-req-1",
+        coverage: "full",
+      }),
+    ).rejects.toThrow(AudioTrackConflict);
+
+    // Run worker so track completes cleanly, then simulate the A-5 race window:
+    // every clip has activeVersionId set, track is still "running" with an unexpired lease and open hold.
+    await runAudioTrack(
+      db,
+      async () => ({ bytes: FAKE_MP3, durationMs: 1_100, evidence: { provider: "test-double" } }),
+      undefined,
+      first.trackId,
+    );
+    const second = await queueSparseAudioGenerate(db, gameId, "producer-user", {
+      requestId: "a5-req-2",
+      coverage: "partial",
+      momentIds: source.lines.map((l) => l.momentId),
+    });
+    expect(second.trackId).toBe(first.trackId);
+
+    // Put track into running with unexpired lease AND fill activeVersionId on every clip
+    // BEFORE terminal settlement runs (exact window between last clip commit and finalizeAudioTrackMetering).
+    await db
+      .update(schema.gameAudioTracks)
+      .set({
+        status: "running",
+        leaseId: randomUUID(),
+        leaseExpiresAt: new Date(Date.now() + 60_000),
+      })
+      .where(eq(schema.gameAudioTracks.id, first.trackId));
+    const allClips = await db
+      .select()
+      .from(schema.gameAudioClips)
+      .where(eq(schema.gameAudioClips.trackId, first.trackId));
+    for (const clip of allClips) {
+      if (clip.activeVersionId) continue;
+      const [ver] = await db
+        .insert(schema.gameAudioVersions)
+        .values({
+          clipId: clip.id,
+          recipeHash: clip.recipeHash,
+          recipe: clip.recipe,
+          costMicrousd: 1_000,
+          unpriced: false,
+          audio: await storeBinary(FAKE_MP3),
+          durationMs: 1_000,
+          contentType: "audio/mpeg",
+        })
+        .returning({ id: schema.gameAudioVersions.id });
+      await db
+        .update(schema.gameAudioClips)
+        .set({ status: "ready", activeVersionId: ver!.id })
+        .where(eq(schema.gameAudioClips.id, clip.id));
+    }
+
+    // Requesting full coverage during this unsettled window MUST reject instead of flipping status to "ready"!
+    await expect(
+      queueSparseAudioGenerate(db, gameId, "producer-user", {
+        requestId: "a5-promote-race",
+        coverage: "full",
+      }),
+    ).rejects.toThrow(AudioTrackConflict);
+
+    const [trackAfterRace] = await db
+      .select()
+      .from(schema.gameAudioTracks)
+      .where(eq(schema.gameAudioTracks.id, first.trackId));
+    expect(trackAfterRace?.status).toBe("running");
+    expect(trackAfterRace?.coverage).toBe("partial");
+  });
+
+  test("A-6: retake attempt allowance persists across active-track replacement between worker claims", async () => {
+    const { gameId } = await seedCompletedInfluenceGame(db, "a6-track-swap");
+    const source = await readAudioSource(db, gameId);
+    const targetLine = source.lines[0]!;
+
+    const retake = await enqueueAudioClipRetake(db, gameId, "producer-user", {
+      requestId: "a6-swap-req",
+      momentIds: [targetLine.momentId],
+      autoActivate: true,
+    });
+
+    let providerCalls = 0;
+    // Consume 2 in-flight aborted attempts on the initial track (Track A)
+    for (let i = 0; i < 2; i++) {
+      const ctrl = new AbortController();
+      await runAudioClipRetakeJob(db, {
+        onlyJobId: retake.jobId,
+        signal: ctrl.signal,
+        provider: async () => {
+          providerCalls++;
+          ctrl.abort(new Error("SIGTERM on Track A"));
+          throw new Error("aborted on Track A");
+        },
+      });
+    }
+    expect(providerCalls).toBe(2);
+
+    const [jobOnTrackA] = await db
+      .select()
+      .from(schema.audioClipRetakeJobs)
+      .where(eq(schema.audioClipRetakeJobs.id, retake.jobId));
+    const trackAId = jobOnTrackA!.trackId!;
+    const [trackARow] = await db
+      .select()
+      .from(schema.gameAudioTracks)
+      .where(eq(schema.gameAudioTracks.id, trackAId));
+
+    // Simulate a refresh replacing the active track with Track B between claims!
+    await db
+      .update(schema.gameAudioTracks)
+      .set({ active: false })
+      .where(eq(schema.gameAudioTracks.id, trackAId));
+    const [trackB] = await db
+      .insert(schema.gameAudioTracks)
+      .values({
+        gameId,
+        mode: "backfill",
+        coverage: "partial",
+        status: "ready",
+        active: true,
+        voices: trackARow!.voices,
+        manifest: await storeJson(source),
+        budgetUsd: 5,
+        throughEventSequence: source.throughEventSequence,
+        readyEventSequence: source.throughEventSequence,
+        createdById: "producer-user",
+      })
+      .returning();
+    expect(trackB!.id).not.toBe(trackAId);
+
+    // 3rd in-flight abort runs on Track B (new physical clipId) -> consumes 3rd and final attempt
+    const ctrl3 = new AbortController();
+    await runAudioClipRetakeJob(db, {
+      onlyJobId: retake.jobId,
+      signal: ctrl3.signal,
+      provider: async () => {
+        providerCalls++;
+        ctrl3.abort(new Error("SIGTERM on Track B"));
+        throw new Error("aborted on Track B");
+      },
+    });
+    expect(providerCalls).toBe(3);
+
+    // 4th claim on Track B MUST see all 3 attempts consumed across Track A + Track B and fail WITHOUT calling provider!
+    await runAudioClipRetakeJob(db, {
+      onlyJobId: retake.jobId,
+      provider: async () => {
+        providerCalls++;
+        return { bytes: FAKE_MP3, durationMs: 1_000, evidence: { provider: "should-not-run" } };
+      },
+    });
+    expect(providerCalls).toBe(3);
+
+    const [failedJob] = await db
+      .select()
+      .from(schema.audioClipRetakeJobs)
+      .where(eq(schema.audioClipRetakeJobs.id, retake.jobId));
+    expect(failedJob?.status).toBe("failed");
+    expect(failedJob?.failure).toContain("attempt allowance");
+  });
+
+  test("A-10: overlapping track generation and clip retake by separate operators settle strictly their own provider attempts", async () => {
+    const { gameId } = await seedCompletedInfluenceGame(db, "a10-overlap");
+    await db.insert(schema.users).values({ id: "retake-operator", displayName: "Retake Operator" });
+    await grantTestAuthority(db, "retake-operator", [], "producer");
+
+    const source = await readAudioSource(db, gameId);
+    expect(source.lines.length).toBeGreaterThanOrEqual(2);
+    const trackMoment = source.lines[0]!;
+    const retakeMoment = source.lines[1]!;
+
+    // Operator A starts metered sparse generation on moment 0
+    const sparse = await queueSparseAudioGenerate(db, gameId, "producer-user", {
+      requestId: "a10-track-op",
+      coverage: "partial",
+      momentIds: [trackMoment.momentId],
+    });
+    const [trackHold] = await db
+      .select()
+      .from(schema.creditHolds)
+      .where(and(eq(schema.creditHolds.operationKind, "audio_track"), eq(schema.creditHolds.targetId, sparse.trackId)));
+    expect(trackHold?.state).toBe("held");
+
+    // Operator B concurrently runs a clip retake on moment 1 on the SAME track BEFORE Operator A's track settles
+    const retake = await enqueueAudioClipRetake(db, gameId, "retake-operator", {
+      requestId: "a10-retake-op",
+      momentIds: [retakeMoment.momentId],
+      autoActivate: true,
+    });
+    await runAudioClipRetakeJob(db, {
+      onlyJobId: retake.jobId,
+      provider: async () => ({
+        bytes: FAKE_MP3,
+        durationMs: 1_500,
+        evidence: { provider: "xai" },
+      }),
+    });
+
+    // Now Operator A's track worker runs and settles its hold
+    await runAudioTrack(
+      db,
+      async () => ({
+        bytes: FAKE_MP3,
+        durationMs: 1_200,
+        evidence: { provider: "xai" },
+      }),
+      undefined,
+      sparse.trackId,
+    );
+
+    const [retakeHold] = await db
+      .select()
+      .from(schema.creditHolds)
+      .where(and(eq(schema.creditHolds.operationKind, "audio_clip_retake"), eq(schema.creditHolds.targetId, retake.jobId)));
+    const [settledTrackHold] = await db
+      .select()
+      .from(schema.creditHolds)
+      .where(eq(schema.creditHolds.id, trackHold!.id));
+    expect(retakeHold?.state).toBe("captured");
+    expect(settledTrackHold?.state).toBe("captured");
+
+    // Verify exact attempt attribution: track debit equals ONLY trackMoment's attempt cost,
+    // and retake debit equals ONLY retakeMoment's attempt cost (zero double-billing!).
+    const allAttempts = await db
+      .select({
+        leaseId: schema.gameAudioAttempts.leaseId,
+        costMicrousd: schema.gameAudioAttempts.costMicrousd,
+      })
+      .from(schema.gameAudioAttempts);
+    const retakeAttemptCost = allAttempts
+      .filter((a) => a.leaseId === retake.jobId)
+      .reduce((sum, a) => sum + (a.costMicrousd ?? 0), 0);
+    const trackAttemptCost = allAttempts
+      .filter((a) => a.leaseId !== retake.jobId)
+      .reduce((sum, a) => sum + (a.costMicrousd ?? 0), 0);
+    expect(retakeAttemptCost).toBeGreaterThan(0);
+    expect(trackAttemptCost).toBeGreaterThan(0);
+
+    const [trackDebit] = await db
+      .select()
+      .from(schema.creditLedgerEntries)
+      .where(eq(schema.creditLedgerEntries.holdId, trackHold!.id));
+    const [retakeDebit] = await db
+      .select()
+      .from(schema.creditLedgerEntries)
+      .where(eq(schema.creditLedgerEntries.holdId, retakeHold!.id));
+    expect(trackDebit?.providerCostMicrousd).toBe(trackAttemptCost);
+    expect(retakeDebit?.providerCostMicrousd).toBe(retakeAttemptCost);
+    expect(trackDebit!.providerCostMicrousd! + retakeDebit!.providerCostMicrousd!).toBe(
+      trackAttemptCost + retakeAttemptCost,
+    );
   });
 });
