@@ -2490,6 +2490,19 @@ describe("cloud auth state Postgres sync, cutover, revocation, owner-learning, a
     const backfillCPromise = backfillCloudAuthStateFromDb(db);
     await beforeAccessCImport;
 
+    // Before revoking refreshC, the unimported pre-seed PG grant must report "connected" (SEC-12, RUN-23).
+    const orderCOwnerApp = new Hono();
+    orderCOwnerApp.route("/", createOwnerLearningRoutes(db));
+    const orderCJwt = await createSessionToken(userId);
+    const checkOrderCState = async () => {
+      const res = await orderCOwnerApp.request(`${TEST_ORIGIN}/api/agent-learning/eligible-inputs`, {
+        headers: { Authorization: `Bearer ${orderCJwt}` },
+      });
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { mcp: { connectionState: string } }).mcp.connectionState;
+    };
+    expect(await checkOrderCState()).toBe("connected");
+
     // Refresh token + family are already in DynamoDB; accessC is NOT imported yet!
     // Revoking refreshC updates DynamoDB ONLY (because refreshC is found in DynamoDB).
     const revokeC = await revokeMcpOAuthToken(makeUnreachableDb(), {
@@ -2498,13 +2511,16 @@ describe("cloud auth state Postgres sync, cutover, revocation, owner-learning, a
     });
     expect(revokeC.status).toBe(200);
 
-    // Pre-seed PG introspection of unimported accessC MUST honor live DynamoDB family revocation!
+    // Pre-seed PG introspection AND owner-learning connectionState of unimported accessC MUST
+    // both honor live DynamoDB family revocation even before markSeeded completes (RUN-13, SEC-12, RUN-23)!
     const introspectC = await introspectMcpAccessToken(db, accessC);
     expect(introspectC.active).toBe(false);
+    expect(await checkOrderCState()).toBe("not_connected");
 
     releaseAccessCImport();
     await backfillCPromise;
     expect((await introspectMcpAccessToken(makeUnreachableDb(), accessC)).active).toBe(false);
+    expect(await checkOrderCState()).toBe("not_connected");
   });
 
   test("revoking an older access token preserves newer same-family grants (RUN-16), reconciliation preserves live revocations (RUN-17), and unconfigured reconciliation fails closed then recovers via reconcile (WEB-10)", async () => {
@@ -2798,11 +2814,7 @@ describe("cloud auth state Postgres sync, cutover, revocation, owner-learning, a
       authenticatedAt: new Date(clockMs),
       now: new Date(clockMs),
     });
-    const [pgNearRow] = await db
-      .select()
-      .from(schema.userSessionRefreshTokens)
-      .where(eq(schema.userSessionRefreshTokens.userId, userId));
-    const nearFamilyId = pgNearRow!.tokenFamilyId;
+    const nearFamilyId = nearExpiryWeb.tokenFamilyId;
 
     const clockTransport = createInMemoryCloudAuthStateTransport({ nowMs: () => clockMs });
     // Pre-populate the family with a short TTL (+10s) as if an older sibling was imported first.
@@ -3196,6 +3208,176 @@ describe("cloud auth state Postgres sync, cutover, revocation, owner-learning, a
 
     // 5. WEB-13: Verify sentinel HOUSE_AUTH_STATE_TABLE in env is cleared by beforeEach isolation.
     expect(process.env.HOUSE_AUTH_STATE_TABLE).toBeUndefined();
+  });
+
+  test("delayed grant recording respects user ban/watermark across unban (SEC-11, RUN-22), and delayed ban snapshot reconciliation preserves post-unban grants (RUN-24)", async () => {
+    const db = await setupTestDB();
+    await seedRBAC(db);
+    const adminId = randomUUID();
+    const userId = randomUUID();
+    await db.insert(schema.users).values([
+      { id: adminId, displayName: "Admin Guard", handle: "adminguard" },
+      { id: userId, displayName: "Unban Guard", handle: "unbanguard" },
+    ]);
+    const [sysopRole] = await db.select().from(schema.roles).where(eq(schema.roles.name, "sysop"));
+    await db.insert(schema.userRoles).values({ userId: adminId, roleId: sysopRole!.id, grantedBy: "test" });
+    await recordCurrentLegalAcceptance(db, userId, "account_creation", TEST_DEPLOY_SHA);
+
+    const base = createInMemoryCloudAuthStateTransport();
+    let failMarkerWrites = false;
+    let failSnapshotPuts = false;
+    const flaky: CloudAuthStateTransport = {
+      ...base,
+      async setOwnerLearningActiveMcp(marker, ttl, putOptions) {
+        if (failMarkerWrites) throw new DynamoAuthUnavailableError("Simulated marker outage");
+        return base.setOwnerLearningActiveMcp(marker, ttl, putOptions);
+      },
+      async putUserSnapshot(snapshot, putOptions) {
+        if (failSnapshotPuts) throw new DynamoAuthUnavailableError("Simulated snapshot outage");
+        return base.putUserSnapshot(snapshot, putOptions);
+      },
+    };
+    setCloudAuthStateTransportForTests(flaky);
+    await base.markSeeded(Date.now());
+    await syncUserAuthSnapshotToCloud(db, userId);
+
+    const enqueued: Array<{ queueUrl: string; body: string }> = [];
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = TEST_QUEUE_URL;
+    setCloudJobTransportForTests({
+      async send(input) {
+        enqueued.push({ queueUrl: input.queueUrl, body: input.body });
+        return { messageId: `msg-${enqueued.length}` };
+      },
+    });
+
+    const reg = await registerMcpOAuthClient(db, {
+      client_name: "Ban Reconciliation Client",
+      redirect_uris: ["http://127.0.0.1:48888/cb"],
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      token_endpoint_auth_method: "none",
+      scope: "agents:read games:read",
+    });
+    const clientId = reg.body.client_id as string;
+    const verifier = "ban-reconcile-verifier-at-least-43-characters-long-12345";
+    const issueGrantAt = async (state: string, atDate: Date) => {
+      const auth = await authorizeMcpOAuth(
+        db,
+        { id: userId, walletAddress: null, displayName: "Unban Guard" },
+        {
+          response_type: "code",
+          client_id: clientId,
+          redirect_uri: "http://127.0.0.1:48888/cb",
+          resource: TEST_RESOURCE,
+          scope: "agents:read games:read",
+          selected_scope: "agents:read games:read",
+          decision: "approve",
+          state,
+          code_challenge: pkceChallenge(verifier),
+          code_challenge_method: "S256",
+        },
+        atDate,
+      );
+      const code = new URL(auth.body.redirectTo as string).searchParams.get("code")!;
+      const tok = await exchangeMcpOAuthCode(
+        db,
+        {
+          grant_type: "authorization_code",
+          code,
+          redirect_uri: "http://127.0.0.1:48888/cb",
+          resource: TEST_RESOURCE,
+          client_id: clientId,
+          code_verifier: verifier,
+        },
+        atDate,
+      );
+      expect(tok.status).toBe(200);
+      return {
+        accessToken: tok.body.access_token as string,
+        refreshToken: tok.body.refresh_token as string,
+      };
+    };
+
+    const app = new Hono();
+    app.route("/", createOwnerLearningRoutes(db));
+    const checkState = async () => {
+      const jwt = await createSessionToken(userId);
+      const res = await app.request(`${TEST_ORIGIN}/api/agent-learning/eligible-inputs`, {
+        headers: { Authorization: `Bearer ${jwt}` },
+      });
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { mcp: { connectionState: string } }).mcp.connectionState;
+    };
+
+    // 1. SEC-11 & RUN-22: Issue pre-ban grant at T1 while marker writes fail -> queues delayed
+    //    auth_state_owner_learning_sync (action: "record").
+    const t1Ms = Date.now() - 10_000;
+    failMarkerWrites = true;
+    const preBanGrant = await issueGrantAt("pre-ban-delayed-record", new Date(t1Ms));
+    failMarkerWrites = false;
+    const delayedRecordEnvelope = parseAsyncJobEnvelope(enqueued[enqueued.length - 1]!.body);
+    expect(delayedRecordEnvelope).toMatchObject({
+      kind: "auth_state_owner_learning_sync",
+      targetId: userId,
+    });
+
+    // Ban user at T2 (> T1) -> raises revokedBeforeMs >= T2 and clears marker; then unban user!
+    const t2Ms = t1Ms + 2_000;
+    await db.transaction((tx) => banAccountInTransaction(tx, { userId, actorId: adminId, reason: "ban" }));
+    await syncUserAuthSnapshotToCloud(db, userId, {
+      revokedBeforeMs: t2Ms,
+      clearOwnerLearningMcp: true,
+      nowMs: t2Ms,
+    });
+    await db.transaction((tx) => unbanAccountInTransaction(tx, { userId, actorId: adminId }));
+    await syncUserAuthSnapshotToCloud(db, userId, { nowMs: t2Ms + 1_000 });
+
+    // Pre-ban token is rejected by MCP introspection against the retained revokedBeforeMs watermark.
+    expect((await introspectMcpAccessToken(makeUnreachableDb(), preBanGrant.accessToken)).active).toBe(false);
+
+    // Executing the delayed pre-ban record job MUST honor the user's revokedBeforeMs watermark
+    // and keep owner-learning state at "not_connected"!
+    await executeAsyncJob(makeUnreachableDb(), delayedRecordEnvelope!, { runtime: "lambda" });
+    expect(await checkState()).toBe("not_connected");
+
+    // 2. RUN-24: A failed ban sync queues auth_state_snapshot_sync with revokedBeforeMs +
+    //    clearOwnerLearningMcp. User is unbanned and receives a FRESH post-unban grant before
+    //    that delayed ban reconciliation job executes -> executing the delayed job MUST preserve
+    //    the fresh post-unban grant!
+    const tBan2Ms = t2Ms + 2_000;
+    await db.transaction((tx) => banAccountInTransaction(tx, { userId, actorId: adminId, reason: "ban-2" }));
+    failSnapshotPuts = true;
+    await expect(
+      syncUserAuthSnapshotToCloud(db, userId, {
+        revokedBeforeMs: tBan2Ms,
+        clearOwnerLearningMcp: true,
+        nowMs: tBan2Ms,
+      }),
+    ).rejects.toBeInstanceOf(DynamoAuthUnavailableError);
+    failSnapshotPuts = false;
+    const delayedBanEnvelope = parseAsyncJobEnvelope(enqueued[enqueued.length - 1]!.body);
+    expect(delayedBanEnvelope).toMatchObject({
+      kind: "auth_state_snapshot_sync",
+      targetId: userId,
+      payload: { revokedBeforeMs: tBan2Ms, clearOwnerLearningMcp: true },
+    });
+
+    // Unban user and sync active snapshot (preserving revokedBeforeMs >= tBan2Ms), then issue
+    // a brand-new post-unban grant at T3 > tBan2Ms.
+    const tPostUnbanMs = Date.now();
+    await db.transaction((tx) => unbanAccountInTransaction(tx, { userId, actorId: adminId }));
+    await syncUserAuthSnapshotToCloud(db, userId, {
+      revokedBeforeMs: tBan2Ms,
+      nowMs: tPostUnbanMs - 500,
+    });
+    const postUnbanGrant = await issueGrantAt("post-unban-fresh", new Date(tPostUnbanMs));
+    expect((await introspectMcpAccessToken(makeUnreachableDb(), postUnbanGrant.accessToken)).active).toBe(true);
+    expect(await checkState()).toBe("connected");
+
+    // Now execute the delayed ban reconciliation job from tBan2Ms -> MUST preserve postUnbanGrant!
+    await executeAsyncJob(db, delayedBanEnvelope!, { runtime: "lambda" });
+    expect((await introspectMcpAccessToken(makeUnreachableDb(), postUnbanGrant.accessToken)).active).toBe(true);
+    expect(await checkState()).toBe("connected");
   });
 
   test("preserves MCP_OAUTH_AUDIENCE and MCP_OAUTH_PURPOSE constants", () => {

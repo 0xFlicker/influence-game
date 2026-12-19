@@ -276,9 +276,20 @@ async function upsertUserSnapshotWithMonotonicWatermark(
           break;
         }
         if (options.clearOwnerLearningMcp) {
+          // When the authoritative reloaded user is still banned/deleted, clear all grants
+          // unconditionally. When a delayed ban reconciliation runs AFTER an unban (user is
+          // active again), prune only grants issued before the revocation watermark so valid
+          // post-unban connections survive (RUN-24).
+          const cutoffMs = isSnapshotActiveUser(nextWithRevision)
+            ? Math.max(
+              nextWithRevision.revokedBeforeMs,
+              options.revokedBeforeMsForReconciliation ?? 0,
+            )
+            : undefined;
           await clearAllOwnerLearningActiveMcpGrantsInCloud(userId, nextUpdatedAtMs, {
             strict: true,
             enqueueReconciliationOnFailure: false,
+            ...(cutoffMs !== undefined && cutoffMs > 0 ? { revokedBeforeMs: cutoffMs } : {}),
           });
         }
         return nextWithRevision;
@@ -398,23 +409,38 @@ async function verifyMcpAccessGrantLiveInCloud(
   transport: ReturnType<typeof getCloudAuthStateTransport> & object,
   tokenHash: string,
   nowMs: number,
-): Promise<{ active: true; expiresAtMs: number; familyId: string | null } | { active: false }> {
+): Promise<{
+  active: true;
+  expiresAtMs: number;
+  familyId: string | null;
+  createdAtMs: number;
+} | { active: false }> {
   const live = await transport.getMcpAccessTokenBundle({ tokenHash });
   const liveToken = live.token;
   const liveExpMs = liveToken ? Date.parse(liveToken.expiresAt) : NaN;
   const liveFamActive = !liveToken?.refreshTokenFamilyId
     || Boolean(live.family && !live.family.revokedAt);
+  // Apply the same active-user and issuance-watermark checks used by MCP introspection
+  // so delayed grant recording or backfill never restores grants invalidated by a ban,
+  // account deletion, or retained post-unban revocation watermark (SEC-11, RUN-22).
+  const liveUserActive = !live.user
+    || (
+      isSnapshotActiveUser(live.user)
+      && isTokenIssuedAfterUserRevocation(live.user, liveToken?.createdAtMs ?? 0)
+    );
   if (
     liveToken
     && !liveToken.revokedAt
     && Number.isFinite(liveExpMs)
     && liveExpMs > nowMs
     && liveFamActive
+    && liveUserActive
   ) {
     return {
       active: true,
       expiresAtMs: liveExpMs,
       familyId: liveToken.refreshTokenFamilyId,
+      createdAtMs: liveToken.createdAtMs,
     };
   }
   return { active: false };
@@ -554,6 +580,7 @@ export async function recordOwnerLearningActiveMcpGrantInCloud(
       liveGrants[key] = {
         expiresAtMs: Math.max(existingExp, expiresAtMs, verified.expiresAtMs),
         familyId: verified.familyId ?? familyId,
+        createdAtMs: verified.createdAtMs,
       };
       return liveGrants;
     },
@@ -633,12 +660,32 @@ export async function removeOwnerLearningActiveMcpFamilyGrantsInCloud(
 export async function clearAllOwnerLearningActiveMcpGrantsInCloud(
   userId: string,
   nowMs?: number,
-  options: { strict?: boolean; enqueueReconciliationOnFailure?: boolean } = {},
+  options: {
+    strict?: boolean;
+    enqueueReconciliationOnFailure?: boolean;
+    /**
+     * When set (e.g., delayed ban reconciliation running after an unban), prune only
+     * grants issued before `revokedBeforeMs` (or missing `createdAtMs`) so fresh
+     * post-unban grants are preserved (RUN-24).
+     */
+    revokedBeforeMs?: number;
+  } = {},
 ): Promise<void> {
+  const cutoffMs = options.revokedBeforeMs;
   await mutateOwnerLearningActiveMcpGrants(
     userId,
     () => nowMs ?? Date.now(),
-    () => ({}),
+    (liveGrants) => {
+      if (cutoffMs === undefined || cutoffMs <= 0) {
+        return {};
+      }
+      for (const [key, entry] of Object.entries(liveGrants)) {
+        if (entry.createdAtMs === undefined || entry.createdAtMs < cutoffMs) {
+          delete liveGrants[key];
+        }
+      }
+      return liveGrants;
+    },
     {
       strict: options.strict,
       actionLabel: "clear all",
@@ -646,6 +693,7 @@ export async function clearAllOwnerLearningActiveMcpGrantsInCloud(
       enqueueReconciliationOnFailure: options.enqueueReconciliationOnFailure,
       reconciliationPayload: {
         action: "clear_all",
+        ...(cutoffMs !== undefined && cutoffMs > 0 ? { revokedBeforeMs: cutoffMs } : {}),
       },
     },
   );
@@ -939,10 +987,31 @@ export async function backfillCloudAuthStateFromDb(
     }
   });
 
+  // 4b. Sync all user auth-eligibility snapshots BEFORE finalizing owner-learning active MCP
+  //     grants so verifyMcpAccessGrantLiveInCloud always observes authoritative banned/deleted
+  //     and revokedBeforeMs state during initial backfill and --reconcile (SEC-11, RUN-22).
+  const userIds = await db.select({ id: schema.users.id }).from(schema.users);
+  let syncedUsers = 0;
+  await runWithConcurrency(userIds, 10, async ({ id }) => {
+    const result = await upsertUserSnapshotWithMonotonicWatermark(
+      async (existing) => loadUserAuthSnapshotFromDb(db, id, {
+        existingRevokedBeforeMs: existing?.revokedBeforeMs ?? 0,
+        nowMs: Math.max(nowMs, Date.now()),
+      }),
+      id,
+      {
+        skipIfExistingNewerThanMs: nowMs,
+        enqueueReconciliationOnFailure: false,
+      },
+    );
+    if (result) syncedUsers += 1;
+  });
+
   // Merge aggregated owner-learning active MCP grants strictly under version CAS,
-  // re-verifying every candidate token/family bundle INSIDE each CAS attempt AFTER reading
+  // re-verifying every candidate token/family/user bundle INSIDE each CAS attempt AFTER reading
   // the marker so a concurrent live revocation (including when the marker was previously
-  // absent) triggers a version conflict and is never resurrected (SEC-10, RUN-17).
+  // absent) or user ban/watermark triggers a version conflict and is never resurrected
+  // (SEC-10, SEC-11, RUN-17, RUN-22).
   await runWithConcurrency([...ownerLearningGrantsByUser.entries()], 10, async ([userId, grants]) => {
     await mutateOwnerLearningActiveMcpGrants(
       userId,
@@ -959,6 +1028,7 @@ export async function backfillCloudAuthStateFromDb(
             liveGrants[k] = {
               expiresAtMs: Math.max(prev?.expiresAtMs ?? 0, entry.expiresAtMs, verified.expiresAtMs),
               familyId: verified.familyId ?? entry.familyId,
+              createdAtMs: verified.createdAtMs,
             };
           } else {
             delete liveGrants[k];
@@ -1019,24 +1089,6 @@ export async function backfillCloudAuthStateFromDb(
       createdAtMs: row.createdAt.getTime(),
     };
     if (await transport.putWebRefreshTokenIfAbsent(doc, ttl)) importedWebRefresh += 1;
-  });
-
-  // 6. All user auth-eligibility snapshots (non-expiring, preserving higher watermarks & newer snapshots)
-  const userIds = await db.select({ id: schema.users.id }).from(schema.users);
-  let syncedUsers = 0;
-  await runWithConcurrency(userIds, 10, async ({ id }) => {
-    const result = await upsertUserSnapshotWithMonotonicWatermark(
-      async (existing) => loadUserAuthSnapshotFromDb(db, id, {
-        existingRevokedBeforeMs: existing?.revokedBeforeMs ?? 0,
-        nowMs: Math.max(nowMs, Date.now()),
-      }),
-      id,
-      {
-        skipIfExistingNewerThanMs: nowMs,
-        enqueueReconciliationOnFailure: false,
-      },
-    );
-    if (result) syncedUsers += 1;
   });
 
   // 7. Pending owner-learning MCP offers (strict writes before markSeeded!)

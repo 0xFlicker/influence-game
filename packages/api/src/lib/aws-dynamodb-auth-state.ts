@@ -137,6 +137,7 @@ export interface CloudWebRefreshToken {
 export interface CloudOwnerLearningActiveMcpGrant {
   expiresAtMs: number;
   familyId: string | null;
+  createdAtMs?: number;
 }
 
 export interface CloudOwnerLearningActiveMcpMarker {
@@ -490,9 +491,13 @@ function normalizeOwnerLearningActiveMcpMarker(
       && Number.isFinite((value as { expiresAtMs: number }).expiresAtMs)
     ) {
       const fam = (value as { familyId?: unknown }).familyId;
+      const createdAt = (value as { createdAtMs?: unknown }).createdAtMs;
       grants[key] = {
         expiresAtMs: (value as { expiresAtMs: number }).expiresAtMs,
         familyId: typeof fam === "string" ? fam : null,
+        ...(typeof createdAt === "number" && Number.isFinite(createdAt)
+          ? { createdAtMs: createdAt }
+          : {}),
       };
     }
   }

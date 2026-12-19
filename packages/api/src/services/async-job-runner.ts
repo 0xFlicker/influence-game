@@ -1534,10 +1534,18 @@ export async function executeAsyncJob(
           );
         }
       } else if (action === "clear_all") {
+        const revokedBeforeMs = typeof envelope.payload?.revokedBeforeMs === "number"
+          && Number.isFinite(envelope.payload.revokedBeforeMs)
+          ? envelope.payload.revokedBeforeMs
+          : undefined;
         await clearAllOwnerLearningActiveMcpGrantsInCloud(
           envelope.targetId,
           Date.now(),
-          { strict: true, enqueueReconciliationOnFailure: false },
+          {
+            strict: true,
+            enqueueReconciliationOnFailure: false,
+            ...(revokedBeforeMs !== undefined && revokedBeforeMs > 0 ? { revokedBeforeMs } : {}),
+          },
         );
       }
       return {
