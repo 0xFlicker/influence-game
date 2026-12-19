@@ -160,7 +160,7 @@ describe("@influence/engine/durable-kernel", () => {
       code: "malformed_json",
     });
 
-    // Ambiguous multiple JSON objects rejected
+    // Ambiguous multiple JSON objects rejected (including mixed fenced + unfenced in both orders)
     expect(
       evaluateStructuredDecision(contract, '{"targetId":"p1"} {"targetId":"p2"}', 1, 3),
     ).toMatchObject({
@@ -170,6 +170,46 @@ describe("@influence/engine/durable-kernel", () => {
     expect(decodeStrictSingleJsonValue('```json\n{"a":1}\n```\n```json\n{"b":2}\n```')).toMatchObject({
       ok: false,
       code: "ambiguous_json",
+    });
+    expect(decodeStrictSingleJsonValue('{"a":1}\n```json\n{"a":2}\n```')).toMatchObject({
+      ok: false,
+      code: "ambiguous_json",
+    });
+    expect(decodeStrictSingleJsonValue('```json\n{"a":1}\n```\n{"a":2}')).toMatchObject({
+      ok: false,
+      code: "ambiguous_json",
+    });
+
+    // Malformed trailing/leading/mismatched structural delimiters rejected (never silently discarded)
+    expect(decodeStrictSingleJsonValue('{"a":1}}')).toMatchObject({
+      ok: false,
+      code: "malformed_json",
+    });
+    expect(decodeStrictSingleJsonValue('[1,2]]')).toMatchObject({
+      ok: false,
+      code: "malformed_json",
+    });
+    expect(decodeStrictSingleJsonValue(']{"a":1}')).toMatchObject({
+      ok: false,
+      code: "malformed_json",
+    });
+    expect(decodeStrictSingleJsonValue('{"a":1]')).toMatchObject({
+      ok: false,
+      code: "malformed_json",
+    });
+    expect(decodeStrictSingleJsonValue('```json\n{"a":1}\n``` }')).toMatchObject({
+      ok: false,
+      code: "malformed_json",
+    });
+
+    // Nested strings with escaped quotes and structural delimiters parse cleanly
+    expect(
+      decodeStrictSingleJsonValue(
+        'Here\'s my "final" choice:\n```json\n{"msg":"say \\"hi } [ ]\\" {ok}","arr":[1,2]}\n```',
+      ),
+    ).toEqual({
+      ok: true,
+      value: { msg: 'say "hi } [ ]" {ok}', arr: [1, 2] },
     });
 
     // Empty {} rejected distinctly

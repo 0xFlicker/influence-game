@@ -164,6 +164,75 @@ export function evaluateContextAdaptation(
  * surrounding text; never repairs syntax, picks among multiple candidates,
  * invents fields, or accepts plain prose as a structured decision.
  */
+function scanTopLevelJsonCandidates(
+  source: string,
+):
+  | { readonly ok: true; readonly slices: readonly string[] }
+  | { readonly ok: false; readonly code: "malformed_json"; readonly reason: string } {
+  const slices: string[] = [];
+  const stack: Array<"{" | "["> = [];
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i]!;
+    if (stack.length > 0) {
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === "\\") {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+        continue;
+      }
+      if (ch === "{" || ch === "[") {
+        stack.push(ch);
+      } else if (ch === "}" || ch === "]") {
+        const expected = ch === "}" ? "{" : "[";
+        if (stack[stack.length - 1] !== expected) {
+          return {
+            ok: false,
+            code: "malformed_json",
+            reason: "Mismatched JSON closing delimiter",
+          };
+        }
+        stack.pop();
+        if (stack.length === 0 && start >= 0) {
+          slices.push(source.slice(start, i + 1));
+          start = -1;
+        }
+      }
+    } else {
+      if (ch === "{" || ch === "[") {
+        start = i;
+        stack.push(ch);
+      } else if (ch === "}" || ch === "]") {
+        return {
+          ok: false,
+          code: "malformed_json",
+          reason: "Unmatched closing JSON delimiter",
+        };
+      }
+    }
+  }
+
+  if (inString || stack.length > 0) {
+    return {
+      ok: false,
+      code: "malformed_json",
+      reason: "Unclosed JSON object or array",
+    };
+  }
+  return { ok: true, slices };
+}
+
 export function decodeStrictSingleJsonValue(
   raw: unknown,
 ):
@@ -189,73 +258,54 @@ export function decodeStrictSingleJsonValue(
       }
       return { ok: false, code: "non_json", reason: "Decoded JSON was a scalar, not an object or array" };
     } catch {
-      // Fall through to scan for multiple top-level candidates vs broken syntax.
+      // Fall through to strict scanner to distinguish malformed vs ambiguous candidates.
     }
   }
 
-  // Check fenced JSON blocks: reject if multiple candidate blocks exist.
+  // Check fenced JSON blocks without discarding competing candidates outside the fence.
   const fenceMatches = [...trimmed.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)];
   if (fenceMatches.length > 1) {
     return { ok: false, code: "ambiguous_json", reason: "Multiple fenced JSON blocks found" };
   }
-  const source = fenceMatches.length === 1 ? fenceMatches[0]![1]!.trim() : trimmed;
 
-  // Scan top-level balanced JSON object/array slices without repairing syntax.
-  const slices: string[] = [];
-  let depth = 0;
-  let start = -1;
-  let inString = false;
-  let escaped = false;
-  let openChar = "";
-  let closeChar = "";
+  let candidateSlices: readonly string[];
+  if (fenceMatches.length === 1) {
+    const match = fenceMatches[0]!;
+    const matchIndex = match.index ?? 0;
+    const beforeFence = trimmed.slice(0, matchIndex);
+    const insideFence = match[1]!.trim();
+    const afterFence = trimmed.slice(matchIndex + match[0].length);
 
-  for (let i = 0; i < source.length; i += 1) {
-    const ch = source[i]!;
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
+    const beforeScan = scanTopLevelJsonCandidates(beforeFence);
+    if (!beforeScan.ok) return beforeScan;
+    const afterScan = scanTopLevelJsonCandidates(afterFence);
+    if (!afterScan.ok) return afterScan;
+    const insideScan = scanTopLevelJsonCandidates(insideFence);
+    if (!insideScan.ok) return insideScan;
+
+    if (beforeScan.slices.length > 0 || afterScan.slices.length > 0) {
+      return {
+        ok: false,
+        code: "ambiguous_json",
+        reason: "Competing JSON candidate found outside fenced block",
+      };
     }
-    if (ch === '"') {
-      inString = true;
-      continue;
-    }
-    if (depth === 0) {
-      if (ch === "{" || ch === "[") {
-        start = i;
-        openChar = ch;
-        closeChar = ch === "{" ? "}" : "]";
-        depth = 1;
-      }
-    } else {
-      if (ch === openChar) depth += 1;
-      else if (ch === closeChar) {
-        depth -= 1;
-        if (depth === 0 && start >= 0) {
-          slices.push(source.slice(start, i + 1));
-          start = -1;
-        }
-      }
-    }
+    candidateSlices = insideScan.slices;
+  } else {
+    const scanned = scanTopLevelJsonCandidates(trimmed);
+    if (!scanned.ok) return scanned;
+    candidateSlices = scanned.slices;
   }
 
-  if (depth !== 0) {
-    return { ok: false, code: "malformed_json", reason: "Unclosed JSON object or array" };
-  }
-  if (slices.length === 0) {
+  if (candidateSlices.length === 0) {
     return { ok: false, code: "non_json", reason: "No JSON object or array found in response" };
   }
-  if (slices.length > 1) {
+  if (candidateSlices.length > 1) {
     return { ok: false, code: "ambiguous_json", reason: "Multiple JSON objects or arrays found in response" };
   }
 
   try {
-    const parsed: unknown = JSON.parse(slices[0]!);
+    const parsed: unknown = JSON.parse(candidateSlices[0]!);
     if (parsed !== null && typeof parsed === "object") {
       return { ok: true, value: parsed };
     }

@@ -53,6 +53,7 @@ import {
   initializePackageMatch,
   loadPackageAdmission,
   preparePackageDecision,
+  preparePackageStep,
   submitPackageDecision,
 } from "../services/puzzler/package-runtime";
 import { readPuzzlerSceneSource } from "../services/puzzler/scene-source";
@@ -699,8 +700,11 @@ describe("Puzzler host-owned agentic reasoning, thinking capture, and producer t
       expect(toolMessages[1]!.content).toContain("vault-code-77");
 
       // Turn 4: p1 action #2 — test fallback non-tool route (`supportsTools: false`) performing a legacy lookup subcall + final action
-      const plan4Lookup = (await preparePackageDecision(run))!;
+      const step4Lookup = (await preparePackageStep(run))!;
+      const plan4Lookup = step4Lookup.plan;
       expect(plan4Lookup.kind).toBe("action");
+      expect(step4Lookup.baseHead).toBeGreaterThan(0);
+      expect(plan4Lookup.queryCount).toBe(0);
       const fallbackLookupRuntime = makeMockRuntime(
         DEFAULT_MODEL_CATALOG_ID,
         async () => {
@@ -715,7 +719,11 @@ describe("Puzzler host-owned agentic reasoning, thinking capture, and producer t
       const lookupRes = await executePackageProviderDecision(run, plan4Lookup, { runtimes: [fallbackLookupRuntime], traceStorage });
       await submitPackageDecision(run, plan4Lookup, lookupRes.decision, lookupRes.thinking);
 
-      const plan4Final = (await preparePackageDecision(run))!;
+      const step4Final = (await preparePackageStep(run))!;
+      const plan4Final = step4Final.plan;
+      expect(plan4Final.queryCount).toBe(1);
+      // Tool read increments queryCount without advancing accepted event head: baseHead stays identical.
+      expect(step4Final.baseHead).toBe(step4Lookup.baseHead);
       const fallbackFinalRuntime = makeMockRuntime(
         DEFAULT_MODEL_CATALOG_ID,
         async () => {

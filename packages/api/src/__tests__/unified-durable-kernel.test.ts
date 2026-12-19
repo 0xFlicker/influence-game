@@ -4,6 +4,8 @@ import { and, eq } from "drizzle-orm";
 import {
   ProviderDeferredError,
   ProviderUnavailableError,
+  fixtureRetrospectiveCapacity,
+  fixtureWerewolfRetrospective,
   type ProviderLogicalCallCoordinate,
 } from "@influence/engine";
 import {
@@ -32,7 +34,10 @@ import {
   abortAllGames,
   getActiveGameCount,
   isGameRunning,
+  startGame,
+  waitForGameCompletion,
 } from "../services/game-lifecycle.js";
+import { launchExactGameWithOutcome } from "../services/game-launch.js";
 import { relinquishDurableGameRunOwner } from "../services/game-ownership.js";
 import { adoptInProgressDurableGamesOnStartup } from "../services/startup-durable-games.js";
 import {
@@ -41,13 +46,18 @@ import {
   storeText,
 } from "../services/payload-storage.js";
 import {
+  PuzzlerShutdownError,
   activePuzzlerCount,
   isPuzzlerRunning,
+  startPuzzlerRuntime,
+  waitForPuzzlerCompletion,
 } from "../services/puzzler/controller.js";
 import { PuzzlerBudgetError } from "../services/puzzler/failure.js";
 import {
   activeWerewolfCount,
   isWerewolfRunning,
+  startWerewolfRuntime,
+  waitForWerewolfCompletion,
 } from "../services/werewolf-runtime.js";
 import { testPayloadStore } from "./payload-test-store.js";
 import { setupTestDB } from "./test-utils.js";
@@ -146,7 +156,7 @@ async function seedAllThreeGameKinds(db: DrizzleDB): Promise<SeededTripleKernel>
 
   // 3) Puzzler (SDK v3) in_progress game with running puzzler_matches & active owner lease
   const compId = `comp-kernel-${randomUUID().slice(0, 8)}`;
-  const versionDigest = `sha256:${"a".repeat(64)}`;
+  const versionDigest = canonicalDigest({ compId });
   await db.insert(schema.competitions).values({
     id: compId,
     ownerId: userId,
@@ -608,5 +618,314 @@ describe("Unified Durable Game Kernel Contract (Influence × Werewolf × Puzzler
       expect(executedFresh).toEqual([2]);
       expect(adaptations).toEqual(["summarize"]);
     }
+  });
+
+  test("B-1 & B-2: abortAllGames signals all kinds synchronously in one pass, carries PuzzlerShutdownError to mid-shutdown Puzzler registrations, and cancels/awaits starting reservations", async () => {
+    const db = await setupTestDB();
+    const seeded = await seedAllThreeGameKinds(db);
+
+    const events: string[] = [];
+    let releaseBlockedPuzzler!: () => void;
+    const blockedPuzzlerDone = new Promise<void>((resolve) => {
+      releaseBlockedPuzzler = resolve;
+    });
+    const lateReasons: unknown[] = [];
+
+    // Register a blocked Puzzler run and an active Werewolf run
+    const p1Promise = blockedPuzzlerDone.finally(() => {
+      houseGameRunRegistry.unregister(seeded.puzzler.gameId, p1Promise);
+    });
+    houseGameRunRegistry.register({
+      gameId: seeded.puzzler.gameId,
+      gameKind: "puzzler",
+      ownerEpoch: seeded.puzzler.ownerEpoch,
+      startedAt: new Date(),
+      promise: p1Promise,
+      abort: (reason) => {
+        events.push(`puzzler1:${reason instanceof PuzzlerShutdownError ? "shutdown" : "other"}`);
+      },
+    });
+
+    let resolveWerewolf!: () => void;
+    const wwPromise = new Promise<void>((resolve) => {
+      resolveWerewolf = resolve;
+    }).finally(() => {
+      houseGameRunRegistry.unregister(seeded.werewolf.gameId, wwPromise);
+    });
+    houseGameRunRegistry.register({
+      gameId: seeded.werewolf.gameId,
+      gameKind: "werewolf",
+      ownerEpoch: seeded.werewolf.ownerEpoch,
+      startedAt: new Date(),
+      promise: wwPromise,
+      abort: (reason) => {
+        events.push(`werewolf:${reason instanceof DurableShutdownError ? "shutdown" : "other"}`);
+        resolveWerewolf();
+      },
+    });
+
+    // Also create a starting reservation (Influence mid-construction)
+    const reservation = houseGameRunRegistry.beginStarting(seeded.influence.gameId, "influence");
+    expect(isGameRunning(seeded.influence.gameId)).toBe(true);
+    let waitReturnedBeforeFinish = false;
+    const completionWaiter = waitForGameCompletion(seeded.influence.gameId).then(() => {
+      waitReturnedBeforeFinish = true;
+    });
+
+    const shutdownPromise = abortAllGames();
+
+    // Tick 0: BOTH Puzzler AND Werewolf AND the starting Influence reservation must be signaled synchronously
+    // even while Puzzler 1 is still blocked!
+    expect(events).toEqual(["puzzler1:shutdown", "werewolf:shutdown"]);
+    expect(reservation.signal.aborted).toBe(true);
+    expect(reservation.signal.reason).toBeInstanceOf(DurableShutdownError);
+
+    // A second Puzzler run registering mid-shutdown MUST immediately receive PuzzlerShutdownError (never undefined)
+    const latePuzzlerId = `puzzler-late-${randomUUID().slice(0, 8)}`;
+    let resolveLate!: () => void;
+    const latePromise = new Promise<void>((resolve) => {
+      resolveLate = resolve;
+    }).finally(() => {
+      houseGameRunRegistry.unregister(latePuzzlerId, latePromise);
+    });
+    houseGameRunRegistry.register({
+      gameId: latePuzzlerId,
+      gameKind: "puzzler",
+      startedAt: new Date(),
+      promise: latePromise,
+      abort: (reason) => {
+        lateReasons.push(reason);
+        resolveLate();
+      },
+    });
+    expect(lateReasons).toHaveLength(1);
+    expect(lateReasons[0]).toBeInstanceOf(PuzzlerShutdownError);
+
+    // Waiter on starting reservation must NOT resolve before reservation.finish()
+    await Promise.resolve();
+    expect(waitReturnedBeforeFinish).toBe(false);
+    reservation.finish();
+    await completionWaiter;
+    expect(waitReturnedBeforeFinish).toBe(true);
+
+    releaseBlockedPuzzler();
+    await shutdownPromise;
+    expect(getActiveGameCount()).toBe(0);
+
+    // Startup cancellation via launchExactGameWithOutcome / startGame releases claimed owner cleanly
+    const abortCtrl = new AbortController();
+    abortCtrl.abort(new DurableShutdownError("SIGTERM during launch"));
+    await expect(
+      startGame(db, seeded.influence.gameId, seeded.influence.ownerEpoch, {
+        signal: abortCtrl.signal,
+      }),
+    ).rejects.toThrow(DurableShutdownError);
+    const [infOwnerAfterCancel] = await db
+      .select()
+      .from(schema.gameRunOwners)
+      .where(eq(schema.gameRunOwners.ownerEpoch, seeded.influence.ownerEpoch));
+    expect(infOwnerAfterCancel?.status).toBe("expired");
+    expect(infOwnerAfterCancel?.failureReason).toBe("startup_cancelled_before_run");
+
+    // Re-launch with already-aborted signal via launchExactGameWithOutcome rejects before claiming
+    await expect(
+      launchExactGameWithOutcome(db, seeded.influence.gameId, { signal: abortCtrl.signal }),
+    ).rejects.toThrow(DurableShutdownError);
+  });
+
+  test("B-3: Werewolf initialization failure during freezeLiveAudio leaves zero running heartbeat timers", async () => {
+    const db = await setupTestDB();
+    const seeded = await seedAllThreeGameKinds(db);
+    await db
+      .update(schema.games)
+      .set({ config: JSON.stringify({ visibility: "unlisted", rulesVersion: 14, audioMode: true }) })
+      .where(eq(schema.games.id, seeded.werewolf.gameId));
+
+    let renewCalls = 0;
+    await expect(
+      startWerewolfRuntime(
+        db,
+        seeded.werewolf.gameId,
+        seeded.werewolf.ownerEpoch,
+        {
+          async decide() {
+            return { kind: "speech", cue: null, text: null };
+          },
+          getRetrospectiveStatement: fixtureWerewolfRetrospective,
+          prepareRetrospectiveCapacity: fixtureRetrospectiveCapacity,
+        },
+        {
+          heartbeatIntervalMs: 15,
+          renewLease: async () => {
+            renewCalls += 1;
+          },
+          freezeLiveAudioFn: async () => {
+            throw new Error("Simulated live audio freeze failure");
+          },
+        },
+      ),
+    ).rejects.toThrow("Simulated live audio freeze failure");
+
+    expect(isWerewolfRunning(seeded.werewolf.gameId)).toBe(false);
+    expect(activeWerewolfCount()).toBe(0);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(renewCalls).toBe(0);
+  });
+
+  test("B-6: Puzzler transient heartbeat renewal failure aborts promptly and relinquishes owner without suspending match, while stale replacement-owner renewal is a no-op", async () => {
+    const db = await setupTestDB();
+    const seeded = await seedAllThreeGameKinds(db);
+    const seeded2 = await seedAllThreeGameKinds(db);
+
+    let renewalTriggered = false;
+    const prevEnv = process.env.INFLUENCE_API_TEST_MOCK_RUNNER;
+    process.env.INFLUENCE_API_TEST_MOCK_RUNNER = "true";
+    try {
+      // Seed a real replacement-owner case vs transient-renewal case through real startPuzzlerRuntime:
+      // 1) Transient failure while owner is still active: simulate heartbeat firing on interval 1ms
+      await db
+        .update(schema.games)
+        .set({
+          config: JSON.stringify({
+            visibility: "unlisted",
+            puzzlerSdk: 3,
+            executionPolicy: "models",
+            executionDeadlineMs: Date.now() + 60_000,
+          }),
+        })
+        .where(eq(schema.games.id, seeded2.puzzler.gameId));
+      // Insert a competing replacement owner for seeded.puzzler to test stale-owner fencing too
+      const replacementEpoch = randomUUID();
+      await db
+        .update(schema.gameRunOwners)
+        .set({ status: "expired", closedAt: new Date().toISOString() })
+        .where(eq(schema.gameRunOwners.ownerEpoch, seeded.puzzler.ownerEpoch));
+      await db.insert(schema.gameRunOwners).values({
+        id: randomUUID(),
+        gameId: seeded.puzzler.gameId,
+        ownerEpoch: replacementEpoch,
+        processId: "replacement-worker",
+        expiresAt: new Date(Date.now() + 120_000).toISOString(),
+        lastPersistedEventSequence: 0,
+      });
+
+      // Stale epoch relinquishing on lease loss MUST NOT touch replacement owner
+      const staleRelinquished = await relinquishDurableGameRunOwner(
+        db,
+        seeded.puzzler.gameId,
+        seeded.puzzler.ownerEpoch,
+        "owner_heartbeat_failed",
+      );
+      expect(staleRelinquished).toBe(false);
+      const [replacementOwner] = await db
+        .select()
+        .from(schema.gameRunOwners)
+        .where(eq(schema.gameRunOwners.ownerEpoch, replacementEpoch));
+      expect(replacementOwner?.status).toBe("active");
+
+      // Active owner transient lease loss on seeded2: delay payload read slightly so 5ms heartbeat fires first!
+      const slowStore = {
+        async putIfAbsent(key: string, bytes: Uint8Array, contentType: string) {
+          return testPayloadStore.putIfAbsent(key, bytes, contentType);
+        },
+        async get(key: string) {
+          await new Promise((resolve) => setTimeout(resolve, 45));
+          return testPayloadStore.get(key);
+        },
+      };
+      setPayloadObjectStoreForTests(slowStore);
+      startPuzzlerRuntime(db, seeded2.puzzler.gameId, seeded2.puzzler.ownerEpoch, {
+        heartbeatIntervalMs: 5,
+        renewLease: async () => {
+          renewalTriggered = true;
+          throw new Error("Simulated transient DB blip");
+        },
+      });
+      await waitForPuzzlerCompletion(seeded2.puzzler.gameId);
+
+      expect(renewalTriggered).toBe(true);
+      const [game2After] = await db
+        .select()
+        .from(schema.games)
+        .where(eq(schema.games.id, seeded2.puzzler.gameId));
+      const [match2After] = await db
+        .select()
+        .from(schema.puzzlerMatches)
+        .where(eq(schema.puzzlerMatches.gameId, seeded2.puzzler.gameId));
+      const [owner2After] = await db
+        .select()
+        .from(schema.gameRunOwners)
+        .where(eq(schema.gameRunOwners.ownerEpoch, seeded2.puzzler.ownerEpoch));
+
+      // Match and game MUST remain resumable (NOT suspended / interrupted)!
+      expect(game2After?.status).toBe("in_progress");
+      expect(match2After?.status).toBe("running");
+      expect(owner2After?.status).toBe("expired");
+      expect(owner2After?.failureReason).toBe("owner_heartbeat_failed");
+    } finally {
+      setPayloadObjectStoreForTests(testPayloadStore);
+      if (prevEnv === undefined) delete process.env.INFLUENCE_API_TEST_MOCK_RUNNER;
+      else process.env.INFLUENCE_API_TEST_MOCK_RUNNER = prevEnv;
+    }
+  });
+
+  test("B-8: real startWerewolfRuntime handles ProviderDeferredError backoff persistence and clean SIGTERM shutdown via abortAllGames", async () => {
+    const db = await setupTestDB();
+    const seeded = await seedAllThreeGameKinds(db);
+
+    // 1. Real startWerewolfRuntime with a deterministic provider double throwing ProviderDeferredError
+    const deferredError = makeDeferredError(seeded.werewolf.gameId, "rate_limit");
+
+    await startWerewolfRuntime(db, seeded.werewolf.gameId, seeded.werewolf.ownerEpoch, {
+      async decide() {
+        throw deferredError;
+      },
+      getRetrospectiveStatement: fixtureWerewolfRetrospective,
+      prepareRetrospectiveCapacity: fixtureRetrospectiveCapacity,
+    });
+    await waitForWerewolfCompletion(seeded.werewolf.gameId);
+
+    const [wwGameAfterDefer] = await db
+      .select()
+      .from(schema.games)
+      .where(eq(schema.games.id, seeded.werewolf.gameId));
+    const [wwOwnerAfterDefer] = await db
+      .select()
+      .from(schema.gameRunOwners)
+      .where(eq(schema.gameRunOwners.ownerEpoch, seeded.werewolf.ownerEpoch));
+    expect(wwGameAfterDefer?.status).toBe("in_progress");
+    expect(JSON.parse(wwGameAfterDefer!.config).providerRetry).toBeDefined();
+    expect(wwOwnerAfterDefer?.status).toBe("expired");
+    expect(wwOwnerAfterDefer?.failureReason).toBe("provider_execution_deferred");
+
+    // 2. Real startWerewolfRuntime aborted mid-decision by abortAllGames() relinquishes cleanly without suspending
+    const seededSigterm = await seedAllThreeGameKinds(db);
+    let decisionEntered!: () => void;
+    const decisionReady = new Promise<void>((resolve) => {
+      decisionEntered = resolve;
+    });
+    await startWerewolfRuntime(db, seededSigterm.werewolf.gameId, seededSigterm.werewolf.ownerEpoch, {
+      async decide({ signal }) {
+        decisionEntered();
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener("abort", () => reject(signal.reason ?? new Error("aborted")), { once: true });
+        });
+      },
+      getRetrospectiveStatement: fixtureWerewolfRetrospective,
+      prepareRetrospectiveCapacity: fixtureRetrospectiveCapacity,
+    });
+    await decisionReady;
+    await abortAllGames();
+
+    const [wwSigtermGame] = await db
+      .select()
+      .from(schema.games)
+      .where(eq(schema.games.id, seededSigterm.werewolf.gameId));
+    const [wwSigtermOwner] = await db
+      .select()
+      .from(schema.gameRunOwners)
+      .where(eq(schema.gameRunOwners.ownerEpoch, seededSigterm.werewolf.ownerEpoch));
+    expect(wwSigtermGame?.status).toBe("in_progress");
+    expect(wwSigtermOwner?.status).toBe("expired");
   });
 });

@@ -2,6 +2,7 @@ import { and, eq } from "drizzle-orm";
 import { ProviderDeferredError } from "@influence/engine";
 import {
   DurableExecutionWindowError,
+  DurableLeaseLostError,
   DurableShutdownError,
   createDurablePreemptionFence,
   runDurableKernelLoop,
@@ -15,7 +16,9 @@ import {
   handleDurableProviderDeferral,
   houseGameRunRegistry,
   startDurableOwnerLeaseHeartbeat,
+  type StartDurableOwnerLeaseHeartbeatOptions,
 } from "../durable-kernel/index.js";
+import { relinquishDurableGameRunOwner } from "../game-ownership.js";
 import { assertModelMatch } from "./journal";
 import { readPuzzlerSceneSource } from "./scene-source";
 import { interruptPuzzlerMatch, type PuzzlerFailureContext } from "./failure";
@@ -28,17 +31,23 @@ import {
 import {
   initializePackageMatch,
   loadPackageAdmission,
-  preparePackageDecision,
+  preparePackageStep,
   submitPackageDecision,
   verifyPackageHistory,
   type PackageDecisionPlan,
 } from "./package-runtime";
 
-class PuzzlerShutdownError extends DurableShutdownError {
+export class PuzzlerShutdownError extends DurableShutdownError {
   constructor(message = "Puzzler host shutdown; current opportunity retained") {
     super(message);
     this.name = "PuzzlerShutdownError";
   }
+}
+
+export function createPuzzlerShutdownError(
+  message = "Puzzler host shutdown; current opportunity retained",
+): PuzzlerShutdownError {
+  return new PuzzlerShutdownError(message);
 }
 
 export function isPuzzlerRunning(gameId: string): boolean {
@@ -82,11 +91,31 @@ interface PuzzlerKernelDecision {
   readonly thinking?: string;
 }
 
-async function runPuzzlerMatch(db: DrizzleDB, gameId: string, ownerEpoch: string): Promise<void> {
+export interface StartPuzzlerRuntimeOptions {
+  readonly signal?: AbortSignal;
+  readonly heartbeatIntervalMs?: number;
+  readonly renewLease?: StartDurableOwnerLeaseHeartbeatOptions["renew"];
+}
+
+async function runPuzzlerMatch(
+  db: DrizzleDB,
+  gameId: string,
+  ownerEpoch: string,
+  options: StartPuzzlerRuntimeOptions = {},
+): Promise<void> {
   const prior = houseGameRunRegistry.get(gameId, "puzzler");
   if (prior) return prior.promise;
+  if (options.signal?.aborted) {
+    await relinquishDurableGameRunOwner(
+      db,
+      gameId,
+      ownerEpoch,
+      "startup_cancelled_before_run",
+    ).catch(() => false);
+    return;
+  }
   const controller = new AbortController();
-  const promise = execute(db, gameId, controller, ownerEpoch);
+  const promise = execute(db, gameId, controller, ownerEpoch, options);
   houseGameRunRegistry.register({
     gameId,
     gameKind: "puzzler",
@@ -105,7 +134,13 @@ async function runPuzzlerMatch(db: DrizzleDB, gameId: string, ownerEpoch: string
   }
 }
 
-async function execute(db: DrizzleDB, gameId: string, controller: AbortController, epoch: string) {
+async function execute(
+  db: DrizzleDB,
+  gameId: string,
+  controller: AbortController,
+  epoch: string,
+  options: StartPuzzlerRuntimeOptions = {},
+) {
   const { signal } = controller;
   let timeout: ReturnType<typeof setTimeout> | undefined;
   let context: PuzzlerFailureContext = { stage: "load_config" };
@@ -115,8 +150,18 @@ async function execute(db: DrizzleDB, gameId: string, controller: AbortControlle
     ownerEpoch: epoch,
     gameKind: "puzzler",
     leaseMs: 120_000,
-    intervalMs: 20_000,
+    intervalMs: options.heartbeatIntervalMs ?? 20_000,
     signal,
+    ...(options.renewLease ? { renew: options.renewLease } : {}),
+    onLeaseLost: (error) => {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`[puzzler] Lease renewal failed for ${gameId}:`, message);
+      controller.abort(
+        error instanceof DurableLeaseLostError
+          ? error
+          : new DurableLeaseLostError(`Puzzler owner lease renewal failed: ${message}`, error),
+      );
+    },
   });
 
   const fence = createDurablePreemptionFence({
@@ -185,14 +230,14 @@ async function execute(db: DrizzleDB, gameId: string, controller: AbortControlle
 
       async nextStep(state): Promise<PuzzlerKernelStepPlan | null> {
         context = { stage: "prepare_decision" };
-        const plan = await preparePackageDecision(state.run);
-        if (!plan) return null;
+        const step = await preparePackageStep(state.run);
+        if (!step) return null;
         return {
-          slot: plan.slot,
-          action: plan.kind,
-          actorId: plan.actorId,
-          baseEventSequence: plan.queryCount,
-          payload: plan,
+          slot: step.plan.slot,
+          action: step.plan.kind,
+          actorId: step.plan.actorId,
+          baseEventSequence: step.baseHead,
+          payload: step.plan,
         };
       },
 
@@ -259,6 +304,10 @@ async function execute(db: DrizzleDB, gameId: string, controller: AbortControlle
     });
   } catch (error) {
     const shutdown = fence.isShutdown();
+    const leaseLost =
+      heartbeat.leaseLost
+      || signal.reason instanceof DurableLeaseLostError
+      || error instanceof DurableLeaseLostError;
     // Provider cancellation may wrap the original timeout in a transport error.
     const failure = signal.reason instanceof PuzzlerTimeoutError ? signal.reason : error;
     if (failure instanceof ProviderDeferredError) {
@@ -267,7 +316,7 @@ async function execute(db: DrizzleDB, gameId: string, controller: AbortControlle
         ownerEpoch: epoch,
         error: failure,
         aborted: shutdown,
-        leaseLost: heartbeat.leaseLost,
+        leaseLost,
       });
       if (outcome === "deferred") return;
       if (outcome === "suspended") {
@@ -279,6 +328,17 @@ async function execute(db: DrizzleDB, gameId: string, controller: AbortControlle
       if (outcome === "noop") {
         throw error;
       }
+    }
+    if (leaseLost && !shutdown && !(failure instanceof PuzzlerTimeoutError)) {
+      // Preserve the committed frontier and relinquish only our matching active owner
+      // without suspending a valid match solely because lease renewal failed.
+      await relinquishDurableGameRunOwner(
+        db,
+        gameId,
+        epoch,
+        "owner_heartbeat_failed",
+      ).catch(() => false);
+      return;
     }
     await interruptPuzzlerMatch(
       db,
@@ -296,8 +356,13 @@ async function execute(db: DrizzleDB, gameId: string, controller: AbortControlle
   }
 }
 
-export function startPuzzlerRuntime(db: DrizzleDB, gameId: string, ownerEpoch: string): void {
-  void runPuzzlerMatch(db, gameId, ownerEpoch).catch((error) =>
+export function startPuzzlerRuntime(
+  db: DrizzleDB,
+  gameId: string,
+  ownerEpoch: string,
+  options: StartPuzzlerRuntimeOptions = {},
+): void {
+  void runPuzzlerMatch(db, gameId, ownerEpoch, options).catch((error) =>
     console.error("[puzzler] adopted run interrupted", error),
   );
 }

@@ -185,7 +185,12 @@ export function packagePlanAtReadCount(plan: PackageDecisionPlan, queryCount: nu
   return { ...plan, queryCount, schema: lookupSchema(plan.actionSchema, plan.tools, queryCount) };
 }
 
-export async function preparePackageDecision(run: PackageRun): Promise<PackageDecisionPlan | null> {
+export interface PreparedPackageStep {
+  readonly plan: PackageDecisionPlan;
+  readonly baseHead: number;
+}
+
+export async function preparePackageStep(run: PackageRun): Promise<PreparedPackageStep | null> {
   const { db, gameId, epoch, artifact } = run;
   let loaded = await loadPackageMatch(db, gameId, run.input);
   if (loaded.row.status === "completed") return null;
@@ -254,7 +259,7 @@ export async function preparePackageDecision(run: PackageRun): Promise<PackageDe
     if (saved) {
       const plan = await readJson(saved.plan) as PackageDecisionPlan;
       if (canonicalDigest(plan) !== saved.inputHash) throw new Error("Stored decision plan lost its binding");
-      return plan;
+      return { plan, baseHead: saved.baseHead };
     }
     const audience = { kind: "seat" as const, playerId: actorId };
     const observed = await callPackage<PackageObservation>(artifact, "observe", { state, audience, events: [] });
@@ -273,11 +278,16 @@ export async function preparePackageDecision(run: PackageRun): Promise<PackageDe
       await tx.insert(schema.puzzlerTurns).values({ gameId, slot, baseHead: row.head, inputHash, plan: stored, status: "prepared" }).onConflictDoNothing();
       const [turn] = await tx.select().from(schema.puzzlerTurns).where(and(eq(schema.puzzlerTurns.gameId, gameId), eq(schema.puzzlerTurns.slot, slot)));
       if (turn?.inputHash !== inputHash) throw new Error("A prepared turn changed before dispatch");
-      return plan;
+      return { plan, baseHead: turn.baseHead };
     });
     return accepted;
   }
   throw new Error("Package advanced too many automatic steps without a decision");
+}
+
+export async function preparePackageDecision(run: PackageRun): Promise<PackageDecisionPlan | null> {
+  const step = await preparePackageStep(run);
+  return step ? step.plan : null;
 }
 
 export function isPackageLookup(value: unknown): value is LookupDecision {

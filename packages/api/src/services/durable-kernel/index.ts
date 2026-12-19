@@ -1,7 +1,9 @@
 export {
   DurableGameRunRegistry,
   houseGameRunRegistry,
+  type AbortReasonFactory,
   type RegisteredDurableGameRun,
+  type StartingDurableGameReservation,
 } from "./active-run-registry.js";
 
 export {
