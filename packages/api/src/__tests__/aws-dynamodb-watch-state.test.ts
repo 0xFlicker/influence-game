@@ -19,6 +19,7 @@ function createFakeDynamoFetch(
     failFirstBatchOnce?: boolean;
     injectConflictOnFirstTransact?: boolean;
     onBeforeFirstTransact?: (store: Map<string, DdbItem>) => void;
+    failFirstReactionAnonymizeOnce?: boolean;
   } = {},
 ) {
   const store = new Map<string, DdbItem>();
@@ -26,6 +27,7 @@ function createFakeDynamoFetch(
   let failedBatchOnce = false;
   let injectedConflict = false;
   let ranBeforeFirstTransact = false;
+  let failedReactionAnonymizeOnce = false;
 
   const keyOf = (item: DdbItem) => `${item.pk?.S ?? ""}::${item.sk?.S ?? ""}`;
 
@@ -40,6 +42,9 @@ function createFakeDynamoFetch(
     }
     if (cond.includes("attribute_exists(pk) AND attribute_not_exists(#version)")) {
       return Boolean(existing) && existing?.version === undefined;
+    }
+    if (cond.includes("attribute_exists(pk)")) {
+      return Boolean(existing);
     }
     if (cond.includes("#version = :expectedVersion")) {
       if (!existing) return false;
@@ -211,12 +216,28 @@ function createFakeDynamoFetch(
     }
 
     if (target === "DynamoDB_20120810.UpdateItem") {
-      applyUpdate(
-        store,
-        body.Key as DdbItem,
-        String(body.UpdateExpression ?? ""),
-        (body.ExpressionAttributeValues ?? {}) as Record<string, DdbAttr>,
-      );
+      const keyItem = body.Key as DdbItem;
+      const expr = String(body.UpdateExpression ?? "");
+      if (
+        options.failFirstReactionAnonymizeOnce
+        && !failedReactionAnonymizeOnce
+        && expr.includes("REMOVE userId")
+      ) {
+        failedReactionAnonymizeOnce = true;
+        return new Response(
+          JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ProvisionedThroughputExceededException" }),
+          { status: 400 },
+        );
+      }
+      const cond = String(body.ConditionExpression ?? "");
+      const vals = (body.ExpressionAttributeValues ?? {}) as Record<string, DdbAttr>;
+      if (!evaluateCondition(cond, store.get(keyOf(keyItem)), vals)) {
+        return new Response(
+          JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }),
+          { status: 400 },
+        );
+      }
+      applyUpdate(store, keyItem, expr, vals);
       return new Response(JSON.stringify({}), { status: 200 });
     }
 
@@ -519,5 +540,56 @@ describe("DynamoDB watch state transport", () => {
     const getCalls = reactFake.calls.filter((c) => c.target === "DynamoDB_20120810.GetItem" && (c.body.Key as DdbItem).pk?.S === "GAME_REACTIONS#g-race");
     expect(getCalls.length).toBe(2);
     expect(getCalls.every((c) => c.body.ConsistentRead === true)).toBe(true);
+  });
+
+  test("preserves REACTION_REF when anonymization fails transiently and cleans up genuinely absent reaction refs", async () => {
+    const fake = createFakeDynamoFetch({ failFirstReactionAnonymizeOnce: true });
+    const transport = createAwsSigV4WatchStateTransport(
+      { region: "us-west-1", tableName: "HouseWatchState-test" },
+      { resolveCredentials: MOCK_CREDS, fetchFn: fake.fetchFn },
+    );
+
+    await transport.recordMomentReaction({
+      gameId: "g-del",
+      gameKind: "influence",
+      cueHash: "ch-live",
+      viewerKeyHash: "vh-live",
+      userId: "u-del",
+      cueKey: "cue-1",
+      previousCueKey: null,
+      sentiment: "up",
+      tapCount: 1,
+      elapsedMs: 400,
+      cueDurationMs: 4000,
+      boundaryDistanceMs: 400,
+      activePart: "speech",
+      audience: null,
+      playbackMode: "replay",
+      nowMs: 1_000,
+    });
+    // Add an orphan REACTION_REF whose reaction item no longer exists.
+    fake.store.set("USER#u-del::REACTION_REF#g-del#ch-missing#vh-missing", {
+      pk: { S: "USER#u-del" },
+      sk: { S: "REACTION_REF#g-del#ch-missing#vh-missing" },
+      gameId: { S: "g-del" },
+      cueHash: { S: "ch-missing" },
+      viewerKeyHash: { S: "vh-missing" },
+    });
+
+    // First deletion attempt hits simulated throttling on REMOVE userId -> must throw
+    // AND keep the REACTION_REF intact so a retry can discover and anonymize it.
+    await expect(transport.deleteUserWatchData("u-del")).rejects.toThrow("ProvisionedThroughputExceededException");
+    expect(fake.store.has("USER#u-del::REACTION_REF#g-del#ch-live#vh-live")).toBe(true);
+    expect((await transport.listGameReactions("g-del"))[0]?.userId).toBe("u-del");
+
+    // Retry succeeds: anonymizes the live reaction, removes both refs, and does not create a stub for the missing reaction.
+    expect(await transport.deleteUserWatchData("u-del")).toEqual({
+      deletedProgressCount: 0,
+      anonymizedReactionCount: 1,
+    });
+    expect(fake.store.has("USER#u-del::REACTION_REF#g-del#ch-live#vh-live")).toBe(false);
+    expect(fake.store.has("USER#u-del::REACTION_REF#g-del#ch-missing#vh-missing")).toBe(false);
+    expect(fake.store.has("GAME_REACTIONS#g-del::ch-missing#vh-missing")).toBe(false);
+    expect((await transport.listGameReactions("g-del"))[0]?.userId).toBeNull();
   });
 });

@@ -415,7 +415,97 @@ describe("MomentReactions and GameCard progress bar markup", () => {
       expect(afterIdleTick?.cueKey).toBe("cue-0");
       expect(afterIdleTick?.elapsedMs).toBe(6000);
 
-      // WatchProgressProvider re-fetches mounted cards when auth scope changes without remounting.
+      // Boot-time load + programmatic seek(0, 0) must NOT set hasUserSeeked or clobber
+      // a previously completed episode during the 5-second start dead zone.
+      const bootDirector = new PresentationDirector({ policy });
+      const bootTimeline: WatchTimeline = {
+        fps: 30,
+        frameCount: 900,
+        getFrame: () => Math.round((bootDirector.getTimelineElapsedBaseMs() / 1000) * 30),
+        subscribe: () => () => {},
+        target: () => null,
+      };
+      writeLocalWatchProgress(
+        makeRecord({
+          gameId: "g-boot-deadzone",
+          cueKey: null,
+          elapsedMs: 0,
+          progressRatio: 1,
+          completed: true,
+          updatedAtMs: Date.now() - 10_000,
+        }),
+        "anon",
+      );
+      function BootHarness() {
+        useWatchProgressTracking({
+          enabled: true,
+          director: bootDirector,
+          timeline: bootTimeline,
+          gameId: "g-boot-deadzone",
+          gameKind: "influence",
+          live: false,
+          getCueMetadata: () => ({ canonicalSequence: 1, cursor: null, followingLive: false }),
+        });
+        return null;
+      }
+      await act(async () => {
+        root.render(<BootHarness />);
+      });
+      await act(async () => {
+        bootDirector.load(cues);
+        bootDirector.seek(0, 0);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      // Still completed (boot seek did not overwrite completed state with near-zero progress).
+      expect(readLocalWatchProgress("g-boot-deadzone", "anon")?.completed).toBe(true);
+
+      // Mid-episode buffered waitingAtTail (atEpisodeEnd: false) must NOT flush completion.
+      const bufferDirector = new PresentationDirector({ policy });
+      bufferDirector.load(cues, 0);
+      function BufferTailHarness() {
+        useWatchProgressTracking({
+          enabled: true,
+          director: bufferDirector,
+          timeline: {
+            fps: 30,
+            frameCount: 3000,
+            getFrame: () => 600,
+            subscribe: () => () => {},
+            target: () => null,
+          },
+          gameId: "g-buffer-tail",
+          gameKind: "werewolf",
+          live: false,
+          audience: "mystery",
+          getCueMetadata: () => ({
+            canonicalSequence: null,
+            cursor: 32,
+            followingLive: false,
+            atEpisodeEnd: false,
+          }),
+        });
+        return null;
+      }
+      await act(async () => {
+        root.render(<BufferTailHarness />);
+      });
+      await act(async () => {
+        bufferDirector.seekTimeline(1, 3000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await act(async () => {
+        bufferDirector.holdAtTail(1, false);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const bufferedRecord = readLocalWatchProgress("g-buffer-tail", "anon");
+      expect(bufferedRecord?.completed).toBe(false);
+      expect(bufferedRecord?.cueKey).toBe("cue-1");
+      expect(bufferedRecord?.cursor).toBe(32);
+
+      // WatchProgressProvider re-fetches mounted cards on scope change AND chunks >100 cards.
       const batchRequests: Array<{ auth: string | null; gameIds: string[] }> = [];
       globalThis.fetch = Object.assign(
         async (input: string | URL | Request, init?: RequestInit) => {
@@ -424,20 +514,21 @@ describe("MomentReactions and GameCard progress bar markup", () => {
             const headers = (init?.headers ?? {}) as Record<string, string>;
             const auth = headers.Authorization ?? headers.authorization ?? null;
             const parsed = JSON.parse(String(init?.body ?? "{}")) as { gameIds?: string[] };
-            batchRequests.push({ auth, gameIds: parsed.gameIds ?? [] });
+            const ids = parsed.gameIds ?? [];
+            batchRequests.push({ auth, gameIds: ids });
             const isUserB = auth?.includes(makeJwt("user-b"));
+            const items: Record<string, unknown> = {};
+            for (const id of ids) {
+              items[id] = {
+                gameId: id,
+                progressRatio: isUserB ? 0.82 : 0.35,
+                completed: false,
+                audience: null,
+                updatedAtMs: Date.now() + (isUserB ? 2000 : 1000),
+              };
+            }
             return new Response(
-              JSON.stringify({
-                items: {
-                  "g-scope": {
-                    gameId: "g-scope",
-                    progressRatio: isUserB ? 0.82 : 0.35,
-                    completed: false,
-                    audience: null,
-                    updatedAtMs: Date.now() + (isUserB ? 2000 : 1000),
-                  },
-                },
-              }),
+              JSON.stringify({ items }),
               { status: 200, headers: { "Content-Type": "application/json" } },
             );
           }
@@ -446,16 +537,16 @@ describe("MomentReactions and GameCard progress bar markup", () => {
         { preconnect: originalFetch.preconnect },
       ) as typeof fetch;
 
-      function CardProbe() {
-        const progress = useCardWatchProgress("g-scope", true);
-        return <div data-progress={progress ? String(Math.round(progress.progressRatio * 100)) : "none"} />;
+      function CardProbe({ id }: { id: string }) {
+        const progress = useCardWatchProgress(id, true);
+        return <div data-card={id} data-progress={progress ? String(Math.round(progress.progressRatio * 100)) : "none"} />;
       }
 
       setAuthToken(makeJwt("user-a"));
       await act(async () => {
         root.render(
           <WatchProgressProvider>
-            <CardProbe />
+            <CardProbe id="g-scope" />
           </WatchProgressProvider>,
         );
       });
@@ -465,14 +556,14 @@ describe("MomentReactions and GameCard progress bar markup", () => {
       });
       expect(batchRequests.length).toBe(1);
       expect(batchRequests[0]?.gameIds).toEqual(["g-scope"]);
-      expect(container.querySelector("[data-progress]")?.getAttribute("data-progress")).toBe("35");
+      expect(container.querySelector('[data-card="g-scope"]')?.getAttribute("data-progress")).toBe("35");
 
       // Log out without unmounting the card
       await act(async () => {
         clearAuthToken();
         window.dispatchEvent(new Event("auth:session-cleared"));
       });
-      expect(container.querySelector("[data-progress]")?.getAttribute("data-progress")).toBe("none");
+      expect(container.querySelector('[data-card="g-scope"]')?.getAttribute("data-progress")).toBe("none");
 
       // Sign in as user-b without unmounting the card -> fresh batch request fires
       await act(async () => {
@@ -485,7 +576,26 @@ describe("MomentReactions and GameCard progress bar markup", () => {
       });
       expect(batchRequests.length).toBe(2);
       expect(batchRequests[1]?.gameIds).toEqual(["g-scope"]);
-      expect(container.querySelector("[data-progress]")?.getAttribute("data-progress")).toBe("82");
+      expect(container.querySelector('[data-card="g-scope"]')?.getAttribute("data-progress")).toBe("82");
+
+      // Registering 105 cards together splits into 100 + 5 batches so card #105 is not dropped.
+      batchRequests.length = 0;
+      const manyIds = Array.from({ length: 105 }, (_, i) => `g-many-${i}`);
+      await act(async () => {
+        root.render(
+          <WatchProgressProvider>
+            {manyIds.map((id) => (
+              <CardProbe key={id} id={id} />
+            ))}
+          </WatchProgressProvider>,
+        );
+      });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(batchRequests.map((r) => r.gameIds.length)).toEqual([100, 5]);
+      expect(container.querySelector('[data-card="g-many-104"]')?.getAttribute("data-progress")).toBe("82");
 
       await act(async () => {
         root.unmount();

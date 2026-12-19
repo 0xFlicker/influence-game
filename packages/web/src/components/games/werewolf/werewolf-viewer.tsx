@@ -86,22 +86,41 @@ function WerewolfPrepared({gameId, initialStatus, slug, title, audience, onAudie
 }
 function WerewolfSession({gameId: initialGameId, preferenceScope, initialWatchDecision, slug, title, initialAudience, onAudienceChange, cutoff, preferences, startCursor, startStep, startCue, jumpRequest, chromeTheme, readOnlyEmbed, externalMuted, onReady, onPositionChange, embedded, contained, shared}: {gameId?: string; preferenceScope: WatchPreferenceScope; initialWatchDecision: InitialWatchResumeDecision; slug: string; title?: string; initialAudience: WerewolfAudience; onAudienceChange?: (audience:WerewolfAudience)=>void; cutoff: string; preferences: ReturnType<typeof useWatchPreferences>; startCursor?:number; startStep?:number; startCue?:string; jumpRequest?:{ id: number; cursor: number; step?: number; cue?: string }; chromeTheme: "dark" | "light"; readOnlyEmbed: boolean; externalMuted?: { muted: boolean; version: number }; onReady?: () => void; onPositionChange?: (position: { cursor?: number; day?: number; phase?: string }) => void; embedded:boolean; contained:boolean; shared?:ReplayShareState}) {
   const followed=useIsFollowPlayer();
-  const watch = useWerewolfWatch(slug, initialAudience, cutoff, startCursor, title, shared, embedded, followed, startStep, startCue, initialWatchDecision);
+  const {thinking, setThinking} = preferences;
+  const watch = useWerewolfWatch(slug, initialAudience, cutoff, startCursor, title, shared, embedded, followed, startStep, startCue, initialWatchDecision, thinking);
   const {audience} = watch;
   const {director, snapshot, data, active} = watch;
   const frame = useRef<HTMLDivElement>(null);
   const fullscreen = usePlayerFullscreen(frame,followed);
   const [selected, setSelected] = useState<string | null>(null);
-  const {thinking, setThinking} = preferences;
   const timeline = useWatchTimeline(director, watch.timingCues, audience === "omniscient" && thinking);
   const effectiveGameId = data?.gameId ?? initialGameId ?? null;
   const isLiveGame = data?.status === "in_progress";
   const trackingEnabled = !embedded && !readOnlyEmbed && preferenceScope !== "production" && Boolean(effectiveGameId);
   const reactionsEnabled = !embedded && !readOnlyEmbed && preferenceScope !== "production" && Boolean(effectiveGameId);
   const latestCursorRef = useRef(data?.latestCursor ?? 0);
+  const werewolfEndStateRef = useRef<{
+    isTerminalGame: boolean;
+    lastTimelineCueKey: string | null;
+    lastPlayableCursor: number;
+    throughLatest: boolean;
+  }>({
+    isTerminalGame: false,
+    lastTimelineCueKey: null,
+    lastPlayableCursor: 0,
+    throughLatest: false,
+  });
   useEffect(() => {
     latestCursorRef.current = data?.latestCursor ?? 0;
-  }, [data?.latestCursor]);
+    werewolfEndStateRef.current = {
+      isTerminalGame: Boolean(
+        data && data.status !== "in_progress" && data.status !== "suspended" && !data.visualPaused,
+      ),
+      lastTimelineCueKey: watch.timingCues.at(-1)?.key ?? null,
+      lastPlayableCursor: data?.playback.at(-1)?.cursor ?? 0,
+      throughLatest: Boolean(data && data.latestCursor > 0 && data.throughCursor >= data.latestCursor),
+    };
+  }, [data, watch.timingCues]);
   useWatchProgressTracking({
     enabled: trackingEnabled,
     director,
@@ -113,12 +132,26 @@ function WerewolfSession({gameId: initialGameId, preferenceScope, initialWatchDe
     getCueMetadata: (cueItem) => {
       const snap = director.getSnapshot();
       const cueCursor = cueItem && !isOpeningCue(cueItem) ? cueItem.moment.cursor : null;
+      const endState = werewolfEndStateRef.current;
+      const atEpisodeEnd =
+        endState.isTerminalGame
+        && snap.waitingAtTail
+        && (
+          (endState.lastTimelineCueKey !== null && snap.activeKey === endState.lastTimelineCueKey)
+          || (
+            endState.throughLatest
+            && endState.lastPlayableCursor > 0
+            && cueCursor !== null
+            && cueCursor >= endState.lastPlayableCursor
+          )
+        );
       return {
         canonicalSequence: null,
         cursor: cueCursor,
         followingLive:
           isLiveGame
           && (snap.waitingAtTail || (latestCursorRef.current > 0 && cueCursor !== null && cueCursor >= latestCursorRef.current)),
+        atEpisodeEnd,
       };
     },
   });

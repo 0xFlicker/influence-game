@@ -149,6 +149,8 @@ export interface WatchProgressTrackingOptions<C extends WatchCue> {
     canonicalSequence: number | null;
     cursor: number | null;
     followingLive: boolean;
+    /** True only when `waitingAtTail` represents the canonical end of the episode, not a mid-replay buffer tail. */
+    atEpisodeEnd?: boolean;
   };
 }
 
@@ -195,6 +197,7 @@ export function useWatchProgressTracking<C extends WatchCue>({
     let viewSent = false;
     let lastAudience = audienceRef.current;
     let wasAtReplayTail = false;
+    let hadCues = director.getSnapshot().cueKeys.length > 0;
     let pendingSubscribeFlush = false;
     let disposed = false;
 
@@ -205,6 +208,7 @@ export function useWatchProgressTracking<C extends WatchCue>({
       const currentTimeline = timelineRef.current;
       const totalDurationMs =
         currentTimeline.fps > 0 ? (currentTimeline.frameCount / currentTimeline.fps) * 1000 : 0;
+      const atEpisodeTail = snap.waitingAtTail && (meta.atEpisodeEnd ?? true);
       return computeWatchProgressUpdate({
         gameId,
         gameKind,
@@ -218,7 +222,7 @@ export function useWatchProgressTracking<C extends WatchCue>({
         frame: currentTimeline.getFrame(),
         frameCount: currentTimeline.frameCount,
         totalDurationMs,
-        waitingAtTail: snap.waitingAtTail,
+        waitingAtTail: atEpisodeTail,
         live: liveRef.current,
         followingLive: meta.followingLive,
         hasUserSeeked,
@@ -267,7 +271,12 @@ export function useWatchProgressTracking<C extends WatchCue>({
     };
 
     const handleReplayTailTransition = (snap: ReturnType<PresentationDirector<C>["getSnapshot"]>) => {
-      const atReplayTail = !liveRef.current && snap.waitingAtTail && snap.cueKeys.length > 0;
+      const meta = getCueMetadataRef.current(director.getActiveCue());
+      const atReplayTail =
+        !liveRef.current
+        && snap.waitingAtTail
+        && snap.cueKeys.length > 0
+        && (meta.atEpisodeEnd ?? true);
       if (atReplayTail) {
         // Flush completion only once per transition to the terminal tail so a finished
         // idle tab never keeps overwriting newer positions from another tab/device.
@@ -288,6 +297,13 @@ export function useWatchProgressTracking<C extends WatchCue>({
 
       const snap = director.getSnapshot();
       const nav = director.getNavigationRevision();
+      if (!hadCues) {
+        if (snap.cueKeys.length === 0) return;
+        hadCues = true;
+        lastNavigationRevision = nav;
+        lastActiveKey = snap.activeKey;
+        return;
+      }
       const visible = typeof document === "undefined" ? true : !document.hidden;
       const playing = visible && snap.isPlaying && !snap.waitingAtTail && director.isAnimating();
 
@@ -335,6 +351,15 @@ export function useWatchProgressTracking<C extends WatchCue>({
         if (disposed) return;
         const snap = director.getSnapshot();
         const nav = director.getNavigationRevision();
+        if (!hadCues) {
+          if (snap.cueKeys.length === 0) return;
+          // Initial boot load + programmatic seek(0, 0) / resume seek is not user navigation;
+          // preserve the 5-second start dead zone until real playback or a user seek occurs.
+          hadCues = true;
+          lastNavigationRevision = nav;
+          lastActiveKey = snap.activeKey;
+          return;
+        }
         if (nav !== lastNavigationRevision) {
           lastNavigationRevision = nav;
           hasUserSeeked = true;

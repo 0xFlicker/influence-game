@@ -274,6 +274,11 @@ function DramaticReplayTheater({
         followingLive:
           live
           && (snap.waitingAtTail || snap.cursor >= Math.max(0, presentationCueCountRef.current - 1)),
+        atEpisodeEnd:
+          !live
+          && snap.waitingAtTail
+          && snap.cueKeys.length > 0
+          && snap.cursor >= Math.max(0, presentationCueCountRef.current - 1),
       };
     },
   });

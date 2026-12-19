@@ -757,17 +757,25 @@ export function createAwsSigV4WatchStateTransport(
             const cueHash = readStr(item, "cueHash");
             const viewerKeyHash = readStr(item, "viewerKeyHash");
             if (gameId && cueHash && viewerKeyHash) {
-              await ddbRequest("UpdateItem", {
-                TableName: config.tableName,
-                Key: {
-                  pk: { S: `GAME_REACTIONS#${gameId}` },
-                  sk: { S: `${cueHash}#${viewerKeyHash}` },
-                },
-                UpdateExpression: "REMOVE userId",
-              }).catch(() => {
-                // Reaction row may already be absent; continue deleting ref.
-              });
-              anonymizedReactionCount++;
+              try {
+                await ddbRequest("UpdateItem", {
+                  TableName: config.tableName,
+                  Key: {
+                    pk: { S: `GAME_REACTIONS#${gameId}` },
+                    sk: { S: `${cueHash}#${viewerKeyHash}` },
+                  },
+                  UpdateExpression: "REMOVE userId",
+                  ConditionExpression: "attribute_exists(pk)",
+                });
+                anonymizedReactionCount++;
+              } catch (error) {
+                // Only treat a genuinely absent reaction item as safe to clean up.
+                // Propagate throttling/timeouts/transient failures so REACTION_REF
+                // stays intact for durable worker retries.
+                if (!(error instanceof DynamoWatchError && error.isConditionalCheckFailed)) {
+                  throw error;
+                }
+              }
             }
             await ddbRequest("DeleteItem", {
               TableName: config.tableName,

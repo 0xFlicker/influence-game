@@ -10,7 +10,10 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import type { WatchProgressCardSummary } from "@influence/engine/watch-tracking";
+import {
+  WATCH_PROGRESS_BATCH_LIMIT,
+  type WatchProgressCardSummary,
+} from "@influence/engine/watch-tracking";
 import {
   fetchServerWatchProgressBatch,
   hasAuthenticatedWatchSession,
@@ -60,29 +63,32 @@ export function WatchProgressProvider({ children }: { children: ReactNode }) {
       pendingIdsRef.current.clear();
       return;
     }
-    const batch = [...pendingIdsRef.current];
+    const allPending = [...pendingIdsRef.current];
     pendingIdsRef.current.clear();
-    if (batch.length === 0) return;
-    for (const id of batch) requestedIdsRef.current.add(id);
+    if (allPending.length === 0) return;
 
     const requestScope = scopeRef.current;
-    void fetchServerWatchProgressBatch(batch).then((remote) => {
-      if (scopeRef.current !== requestScope) return;
-      const entries = Object.entries(remote);
-      if (entries.length === 0) return;
-      setItems((prev) => {
-        let changed = false;
-        const next = { ...prev };
-        for (const [gameId, summary] of entries) {
-          const existing = next[gameId];
-          if (!existing || summary.updatedAtMs > existing.updatedAtMs) {
-            next[gameId] = summary;
-            changed = true;
+    for (let offset = 0; offset < allPending.length; offset += WATCH_PROGRESS_BATCH_LIMIT) {
+      const chunk = allPending.slice(offset, offset + WATCH_PROGRESS_BATCH_LIMIT);
+      for (const id of chunk) requestedIdsRef.current.add(id);
+      void fetchServerWatchProgressBatch(chunk).then((remote) => {
+        if (scopeRef.current !== requestScope) return;
+        const entries = Object.entries(remote);
+        if (entries.length === 0) return;
+        setItems((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const [gameId, summary] of entries) {
+            const existing = next[gameId];
+            if (!existing || summary.updatedAtMs > existing.updatedAtMs) {
+              next[gameId] = summary;
+              changed = true;
+            }
           }
-        }
-        return changed ? next : prev;
+          return changed ? next : prev;
+        });
       });
-    });
+    }
   }, []);
 
   const scheduleBatch = useCallback(() => {
