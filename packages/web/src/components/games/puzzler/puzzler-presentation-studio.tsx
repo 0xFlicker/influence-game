@@ -217,7 +217,10 @@ export function PuzzlerPresentationStudio({
     retry: false,
   });
 
-  const eligibleModels = buildsListQuery.data?.eligibleModels ?? [];
+  const eligibleModels = useMemo(
+    () => buildsListQuery.data?.eligibleModels ?? [],
+    [buildsListQuery.data?.eligibleModels],
+  );
   const defaultRenderModel = buildsListQuery.data?.defaultModels?.rendering
     ?? eligibleModels.find(m => m.modelId.includes("astra"))?.catalogId
     ?? eligibleModels[0]?.catalogId
