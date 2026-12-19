@@ -70,6 +70,7 @@ export interface CloudMomentReactionRecord {
 export interface CloudDirtyWatchGame {
   gameId: string;
   dirtyAtMs: number;
+  dirtyRevision: number;
   hasViews: boolean;
   hasReactions: boolean;
 }
@@ -94,7 +95,12 @@ export interface CloudWatchStateTransport {
   listDirtyGames(limit?: number): Promise<CloudDirtyWatchGame[]>;
   readGameStats(gameId: string): Promise<CloudWatchGameStats | null>;
   listGameReactions(gameId: string): Promise<CloudMomentReactionRecord[]>;
-  clearDirtyGameIfUnchanged(gameId: string, flushedDirtyAtMs: number): Promise<boolean>;
+  clearDirtyGameIfUnchanged(
+    gameId: string,
+    flushedDirtyAtMs: number,
+    flushedDirtyRevision?: number,
+  ): Promise<boolean>;
+  deleteOrphanGameWatchData(gameId: string): Promise<void>;
   isUserDeleted(userId: string): Promise<boolean>;
   deleteUserWatchData(userId: string): Promise<{
     deletedProgressCount: number;
@@ -498,8 +504,9 @@ export function createAwsSigV4WatchStateTransport(
                     pk: { S: "DIRTY_GAME" },
                     sk: { S: gameId },
                   },
-                  UpdateExpression: "SET dirtyAtMs = :nowMs, hasViews = :true",
+                  UpdateExpression: "ADD dirtyRevision :one SET dirtyAtMs = :nowMs, hasViews = :true",
                   ExpressionAttributeValues: {
+                    ":one": { N: "1" },
                     ":nowMs": { N: String(nowMs) },
                     ":true": { BOOL: true },
                   },
@@ -617,8 +624,9 @@ export function createAwsSigV4WatchStateTransport(
                 pk: { S: "DIRTY_GAME" },
                 sk: { S: record.gameId },
               },
-              UpdateExpression: "SET dirtyAtMs = :nowMs, hasReactions = :true",
+              UpdateExpression: "ADD dirtyRevision :one SET dirtyAtMs = :nowMs, hasReactions = :true",
               ExpressionAttributeValues: {
+                ":one": { N: "1" },
                 ":nowMs": { N: String(record.nowMs) },
                 ":true": { BOOL: true },
               },
@@ -747,6 +755,7 @@ export function createAwsSigV4WatchStateTransport(
         ExpressionAttributeValues: {
           ":pk": { S: "DIRTY_GAME" },
         },
+        ConsistentRead: true,
         Limit: Math.max(1, Math.min(200, limit)),
       });
       const out: CloudDirtyWatchGame[] = [];
@@ -757,6 +766,7 @@ export function createAwsSigV4WatchStateTransport(
         out.push({
           gameId,
           dirtyAtMs,
+          dirtyRevision: Math.max(0, Math.round(readNum(item, "dirtyRevision") ?? 0)),
           hasViews: readBool(item, "hasViews"),
           hasReactions: readBool(item, "hasReactions"),
         });
@@ -771,6 +781,7 @@ export function createAwsSigV4WatchStateTransport(
           pk: { S: `GAME#${gameId}` },
           sk: { S: "STATS" },
         },
+        ConsistentRead: true,
       });
       if (!response.Item) return null;
       return {
@@ -785,7 +796,8 @@ export function createAwsSigV4WatchStateTransport(
     async listGameReactions(gameId) {
       const results: CloudMomentReactionRecord[] = [];
       let exclusiveStartKey: DdbItem | undefined;
-      for (let page = 0; page < 50; page++) {
+      const maxPages = 1_000;
+      for (let page = 0; page < maxPages; page++) {
         const response = await ddbRequest<{
           Items?: DdbItem[];
           LastEvaluatedKey?: DdbItem;
@@ -795,19 +807,23 @@ export function createAwsSigV4WatchStateTransport(
           ExpressionAttributeValues: {
             ":pk": { S: `GAME_REACTIONS#${gameId}` },
           },
+          ConsistentRead: true,
           ...(exclusiveStartKey ? { ExclusiveStartKey: exclusiveStartKey } : {}),
         });
         for (const item of response.Items ?? []) {
           const decoded = decodeReactionItem(item);
           if (decoded) results.push(decoded);
         }
-        if (!response.LastEvaluatedKey) break;
+        if (!response.LastEvaluatedKey) {
+          return results;
+        }
         exclusiveStartKey = response.LastEvaluatedKey;
       }
-      return results;
+      throw new Error(`Reaction pagination for game ${gameId} exceeded ${maxPages} pages; keeping game dirty`);
     },
 
-    async clearDirtyGameIfUnchanged(gameId, flushedDirtyAtMs) {
+    async clearDirtyGameIfUnchanged(gameId, flushedDirtyAtMs, flushedDirtyRevision) {
+      const hasRevision = typeof flushedDirtyRevision === "number" && flushedDirtyRevision > 0;
       try {
         await ddbRequest("DeleteItem", {
           TableName: config.tableName,
@@ -815,10 +831,12 @@ export function createAwsSigV4WatchStateTransport(
             pk: { S: "DIRTY_GAME" },
             sk: { S: gameId },
           },
-          ConditionExpression: "dirtyAtMs <= :flushedDirtyAtMs",
-          ExpressionAttributeValues: {
-            ":flushedDirtyAtMs": { N: String(flushedDirtyAtMs) },
-          },
+          ConditionExpression: hasRevision
+            ? "dirtyRevision = :flushedDirtyRevision"
+            : "attribute_not_exists(dirtyRevision) AND dirtyAtMs <= :flushedDirtyAtMs",
+          ExpressionAttributeValues: hasRevision
+            ? { ":flushedDirtyRevision": { N: String(flushedDirtyRevision) } }
+            : { ":flushedDirtyAtMs": { N: String(flushedDirtyAtMs) } },
         });
         return true;
       } catch (error) {
@@ -827,6 +845,62 @@ export function createAwsSigV4WatchStateTransport(
         }
         throw error;
       }
+    },
+
+    async deleteOrphanGameWatchData(gameId) {
+      await ddbRequest("DeleteItem", {
+        TableName: config.tableName,
+        Key: {
+          pk: { S: `GAME#${gameId}` },
+          sk: { S: "STATS" },
+        },
+      });
+
+      let exclusiveStartKey: DdbItem | undefined;
+      const maxPages = 1_000;
+      for (let page = 0; page < maxPages; page++) {
+        const response = await ddbRequest<{
+          Items?: DdbItem[];
+          LastEvaluatedKey?: DdbItem;
+        }>("Query", {
+          TableName: config.tableName,
+          KeyConditionExpression: "pk = :pk",
+          ExpressionAttributeValues: {
+            ":pk": { S: `GAME_REACTIONS#${gameId}` },
+          },
+          ConsistentRead: true,
+          ...(exclusiveStartKey ? { ExclusiveStartKey: exclusiveStartKey } : {}),
+        });
+
+        for (const item of response.Items ?? []) {
+          const sk = readStr(item, "sk");
+          if (!sk) continue;
+          const userId = readStr(item, "userId");
+          const cueHash = readStr(item, "cueHash");
+          const viewerKeyHash = readStr(item, "viewerKeyHash");
+          if (userId && cueHash && viewerKeyHash) {
+            await ddbRequest("DeleteItem", {
+              TableName: config.tableName,
+              Key: {
+                pk: { S: `USER#${userId}` },
+                sk: { S: `REACTION_REF#${gameId}#${cueHash}#${viewerKeyHash}` },
+              },
+            });
+          }
+          await ddbRequest("DeleteItem", {
+            TableName: config.tableName,
+            Key: {
+              pk: { S: `GAME_REACTIONS#${gameId}` },
+              sk: { S: sk },
+            },
+          });
+        }
+
+        if (!response.LastEvaluatedKey) return;
+        exclusiveStartKey = response.LastEvaluatedKey;
+      }
+
+      throw new Error(`Orphan watch-state cleanup for game ${gameId} exceeded ${maxPages} pages`);
     },
 
     async isUserDeleted(userId) {
@@ -859,8 +933,9 @@ export function createAwsSigV4WatchStateTransport(
       let deletedProgressCount = 0;
       let anonymizedReactionCount = 0;
       let exclusiveStartKey: DdbItem | undefined;
+      const maxPages = 1_000;
 
-      for (let page = 0; page < 50; page++) {
+      for (let page = 0; page < maxPages; page++) {
         const response = await ddbRequest<{
           Items?: DdbItem[];
           LastEvaluatedKey?: DdbItem;
@@ -921,11 +996,13 @@ export function createAwsSigV4WatchStateTransport(
           }
         }
 
-        if (!response.LastEvaluatedKey) break;
+        if (!response.LastEvaluatedKey) {
+          return { deletedProgressCount, anonymizedReactionCount };
+        }
         exclusiveStartKey = response.LastEvaluatedKey;
       }
 
-      return { deletedProgressCount, anonymizedReactionCount };
+      throw new Error(`Account watch-state erasure for ${userId} exceeded ${maxPages} pages; retry cleanup`);
     },
   };
 }

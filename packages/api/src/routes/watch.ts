@@ -131,8 +131,12 @@ function buildViewerIdentity(c: Context<WatchRouteEnv>, session: SessionPayload 
   };
 }
 
+import type { PublicProjectionStore } from "../services/public-read-projections.js";
+
 export interface WatchRouteOptions {
   ensureDatabaseReady?: () => Promise<unknown>;
+  isDatabaseWarm?: () => boolean;
+  projectionStore?: PublicProjectionStore;
   nowMs?: () => number;
   anonymousPeerAggregateLimit?: number;
 }
@@ -247,7 +251,11 @@ export function createWatchRoutes(db: DrizzleDB, options: WatchRouteOptions = {}
       return c.json({ error: "Too many progress updates" }, 429);
     }
     try {
-      const result = await saveUserWatchProgress(db, resolved.session.userId, parsed);
+      const result = await saveUserWatchProgress(db, resolved.session.userId, parsed, {
+        nowMs: nowMs(),
+        isDatabaseWarm: options.isDatabaseWarm,
+        projectionStore: options.projectionStore,
+      });
       return c.json({ ok: true, saved: result.saved });
     } catch (error) {
       if (error instanceof WatchUserDeletedError) {
@@ -290,7 +298,11 @@ export function createWatchRoutes(db: DrizzleDB, options: WatchRouteOptions = {}
       return c.json({ error: "Too many watch view requests" }, 429);
     }
     await ensureFallbackDatabaseReady();
-    const result = await recordWatchView(db, viewer, parsed);
+    const result = await recordWatchView(db, viewer, parsed, {
+      nowMs: nowMs(),
+      isDatabaseWarm: options.isDatabaseWarm,
+      projectionStore: options.projectionStore,
+    });
     return c.json(result);
   });
 
@@ -325,7 +337,11 @@ export function createWatchRoutes(db: DrizzleDB, options: WatchRouteOptions = {}
     }
     await ensureFallbackDatabaseReady();
     try {
-      const result = await recordWatchMomentReaction(db, viewer, parsed);
+      const result = await recordWatchMomentReaction(db, viewer, parsed, {
+        nowMs: nowMs(),
+        isDatabaseWarm: options.isDatabaseWarm,
+        projectionStore: options.projectionStore,
+      });
       if (result.reason === "cap_exceeded") {
         return c.json({ ...result, error: "Reaction limit reached for this game" }, 429);
       }

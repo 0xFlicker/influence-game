@@ -913,7 +913,13 @@ app.route("/", profileRoutes);
 app.route("/", createDiscordRoutes(db));
 app.route("/", createDiscordAgentRoutes(db));
 app.route("/", createNotificationRoutes(db));
-app.route("/", createWatchRoutes(db, { ensureDatabaseReady: databaseWake.ensureReady }));
+app.route(
+  "/",
+  createWatchRoutes(db, {
+    ensureDatabaseReady: databaseWake.ensureReady,
+    isDatabaseWarm: () => databaseWake.status().db === "warm",
+  }),
+);
 if (shouldEnableLambdaSqsEventsRoute({ isLambdaPlatform, apiRuntimeRole })) {
   app.route("/", createLambdaSqsEventRoutes(db, { apiRuntimeRole }));
 }

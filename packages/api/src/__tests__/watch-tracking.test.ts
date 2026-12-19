@@ -19,7 +19,14 @@ import {
   type CloudWatchGameStats,
   type CloudWatchStateTransport,
 } from "../lib/aws-dynamodb-watch-state.js";
-import { flushDirtyWatchStateToPostgres } from "../services/watch-tracking.js";
+import {
+  clearVerifiedWatchGameCacheForTests,
+  flushDirtyWatchStateToPostgres,
+} from "../services/watch-tracking.js";
+import {
+  createMemoryPublicProjectionStore,
+  readPublicGameEntrySnapshot,
+} from "../services/public-read-projections.js";
 import { setupTestDB } from "./test-utils.js";
 
 process.env.JWT_SECRET ??= "test-watch-tracking-jwt-secret-32chars!";
@@ -58,11 +65,13 @@ async function insertGame(gameKind: "influence" | "werewolf" = "influence") {
 
 beforeEach(async () => {
   setCloudWatchStateTransportForTests(null);
+  clearVerifiedWatchGameCacheForTests();
   db = await setupTestDB();
 });
 
 afterEach(() => {
   setCloudWatchStateTransportForTests(null);
+  clearVerifiedWatchGameCacheForTests();
 });
 
 describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", () => {
@@ -336,6 +345,7 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
     const cloudStats = new Map<string, CloudWatchGameStats>();
     const cloudReactions = new Map<string, CloudMomentReactionRecord[]>();
     const cleared: string[] = [];
+    const deletedOrphans: string[] = [];
 
     const mockTransport: CloudWatchStateTransport = {
       readUserProgress: async () => null,
@@ -349,6 +359,9 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
       clearDirtyGameIfUnchanged: async (id) => {
         cleared.push(id);
         return true;
+      },
+      deleteOrphanGameWatchData: async (id) => {
+        deletedOrphans.push(id);
       },
       isUserDeleted: async () => false,
       deleteUserWatchData: async () => ({ deletedProgressCount: 0, anonymizedReactionCount: 0 }),
@@ -367,8 +380,8 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
 
     // Populate one existing game + one missing game ID to prove FK-safe skipping
     dirtyEntries.push(
-      { gameId: game.id, dirtyAtMs: 5_000, hasViews: true, hasReactions: true },
-      { gameId: "missing-game-id", dirtyAtMs: 5_000, hasViews: true, hasReactions: false },
+      { gameId: game.id, dirtyAtMs: 5_000, dirtyRevision: 2, hasViews: true, hasReactions: true },
+      { gameId: "missing-game-id", dirtyAtMs: 5_000, dirtyRevision: 1, hasViews: true, hasReactions: false },
     );
     cloudStats.set(game.id, {
       gameId: game.id,
@@ -419,6 +432,7 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
       dbTouched: true,
     });
     expect(cleared).toEqual([game.id, "missing-game-id"]);
+    expect(deletedOrphans).toEqual(["missing-game-id"]);
 
     const [pgStats] = await db.select().from(schema.gameWatchStats).where(eq(schema.gameWatchStats.gameId, game.id));
     expect(pgStats?.viewCount).toBe(17);
@@ -457,6 +471,7 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
       readGameStats: async () => null,
       listGameReactions: async () => [],
       clearDirtyGameIfUnchanged: async () => true,
+      deleteOrphanGameWatchData: async () => {},
       isUserDeleted: async () => false,
       deleteUserWatchData: async (uid) => {
         deletedUsers.push(uid);
@@ -613,6 +628,7 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
           readGameStats: async () => null,
           listGameReactions: async () => [],
           clearDirtyGameIfUnchanged: async () => true,
+          deleteOrphanGameWatchData: async () => {},
           isUserDeleted: async (uid: string) => uid === userId,
           deleteUserWatchData: async () => ({ deletedProgressCount: 0, anonymizedReactionCount: 0 }),
         } satisfies CloudWatchStateTransport,
@@ -705,7 +721,7 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
         putUserProgress: async () => ({ saved: true }),
         recordUniqueView: async () => ({ counted: true }),
         recordMomentReaction: async () => ({ sentiment: "up", tapCount: 1 }),
-        listDirtyGames: async () => [{ gameId: game.id, dirtyAtMs: 7_000, hasViews: false, hasReactions: true }],
+        listDirtyGames: async () => [{ gameId: game.id, dirtyAtMs: 7_000, dirtyRevision: 1, hasViews: false, hasReactions: true }],
         readGameStats: async () => null,
         listGameReactions: async () => [
           {
@@ -729,6 +745,7 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
           },
         ],
         clearDirtyGameIfUnchanged: async () => true,
+        deleteOrphanGameWatchData: async () => {},
         isUserDeleted: async () => false,
         deleteUserWatchData: async () => ({ deletedProgressCount: 0, anonymizedReactionCount: 0 }),
       },
@@ -818,7 +835,7 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
         putUserProgress: async () => ({ saved: true }),
         recordUniqueView: async () => ({ counted: true }),
         recordMomentReaction: async () => ({ sentiment: "up", tapCount: 1 }),
-        listDirtyGames: async () => [{ gameId: flushGame.id, dirtyAtMs: 500_000, hasViews: false, hasReactions: true }],
+        listDirtyGames: async () => [{ gameId: flushGame.id, dirtyAtMs: 500_000, dirtyRevision: 2, hasViews: false, hasReactions: true }],
         readGameStats: async () => null,
         listGameReactions: async () => [
           {
@@ -861,6 +878,7 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
           },
         ],
         clearDirtyGameIfUnchanged: async () => true,
+        deleteOrphanGameWatchData: async () => {},
         isUserDeleted: async () => false,
         deleteUserWatchData: async () => ({ deletedProgressCount: 0, anonymizedReactionCount: 0 }),
       },
@@ -875,7 +893,7 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
         putUserProgress: async () => ({ saved: true }),
         recordUniqueView: async () => ({ counted: true }),
         recordMomentReaction: async () => ({ sentiment: "up", tapCount: 1 }),
-        listDirtyGames: async () => [{ gameId: flushGame.id, dirtyAtMs: 700_000, hasViews: false, hasReactions: true }],
+        listDirtyGames: async () => [{ gameId: flushGame.id, dirtyAtMs: 700_000, dirtyRevision: 3, hasViews: false, hasReactions: true }],
         readGameStats: async () => null,
         listGameReactions: async () => [
           {
@@ -918,10 +936,147 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
           },
         ],
         clearDirtyGameIfUnchanged: async () => true,
+        deleteOrphanGameWatchData: async () => {},
         isUserDeleted: async () => false,
         deleteUserWatchData: async () => ({ deletedProgressCount: 0, anonymizedReactionCount: 0 }),
       },
     });
     expect(flush2.flushedReactions).toBe(1);
+  });
+
+  test("rotating User-Agent cannot bypass view dedupe or cue cap, and forged gameIds are rejected before cloud writes", async () => {
+    const game = await insertGame("influence");
+    const store = createMemoryPublicProjectionStore();
+    // Populate the zero-DB public projection store for the completed public game.
+    await readPublicGameEntrySnapshot(db, game.slug, { store });
+
+    const cloudViews: string[] = [];
+    const cloudReactions: string[] = [];
+    const cloudTransport: CloudWatchStateTransport = {
+      readUserProgress: async () => null,
+      readUserProgressBatch: async () => ({}),
+      putUserProgress: async () => ({ saved: true }),
+      recordUniqueView: async (gid) => {
+        cloudViews.push(gid);
+        return { counted: true };
+      },
+      recordMomentReaction: async (rec) => {
+        cloudReactions.push(rec.gameId);
+        return { sentiment: rec.sentiment, tapCount: rec.tapCount };
+      },
+      listDirtyGames: async () => [],
+      readGameStats: async () => null,
+      listGameReactions: async () => [],
+      clearDirtyGameIfUnchanged: async () => true,
+      deleteOrphanGameWatchData: async () => {},
+      isUserDeleted: async () => false,
+      deleteUserWatchData: async () => ({ deletedProgressCount: 0, anonymizedReactionCount: 0 }),
+    };
+
+    // (1) Rotating User-Agent from same trusted edge IP must dedupe as the same anonymous viewer.
+    const pgApp = createWatchRoutes(db);
+    const v1 = await pgApp.request("/api/watch/view", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 Chrome/130.0",
+        "cloudfront-viewer-address": "203.0.113.66:40001",
+      },
+      body: JSON.stringify({ gameId: game.id, gameKind: "influence", activeSeconds: 20, playbackMode: "replay" }),
+    });
+    expect(await v1.json()).toEqual({ counted: true });
+
+    const v2 = await pgApp.request("/api/watch/view", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 Firefox/133.0 DifferentUA/99",
+        "cloudfront-viewer-address": "203.0.113.66:40002",
+      },
+      body: JSON.stringify({ gameId: game.id, gameKind: "influence", activeSeconds: 25, playbackMode: "replay" }),
+    });
+    expect(await v2.json()).toEqual({ counted: false, reason: "duplicate" });
+
+    // (2) With cloud watch state active and Aurora cold (isDatabaseWarm: false):
+    //     - Forged gameId is rejected with missing_game and ZERO cloud writes.
+    //     - Published game in zero-DB projection store succeeds with ZERO DB wakeups.
+    setCloudWatchStateTransportForTests(cloudTransport);
+    clearVerifiedWatchGameCacheForTests();
+    const coldCloudApp = createWatchRoutes(db, {
+      isDatabaseWarm: () => false,
+      projectionStore: store,
+    });
+
+    const forgedView = await coldCloudApp.request("/api/watch/view", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 Chrome/131.0",
+        "cloudfront-viewer-address": "203.0.113.67:41000",
+      },
+      body: JSON.stringify({
+        gameId: "00000000-0000-0000-0000-000000000000",
+        gameKind: "influence",
+        activeSeconds: 20,
+        playbackMode: "replay",
+      }),
+    });
+    expect(await forgedView.json()).toEqual({ counted: false, reason: "missing_game" });
+
+    const forgedReact = await coldCloudApp.request("/api/watch/moment-reaction", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 Chrome/131.0",
+        "cloudfront-viewer-address": "203.0.113.67:41000",
+      },
+      body: JSON.stringify({
+        gameId: "00000000-0000-0000-0000-000000000000",
+        gameKind: "influence",
+        cueKey: "r1:fake",
+        sentiment: "up",
+        tapCount: 1,
+        elapsedMs: 100,
+        activePart: "speech",
+        playbackMode: "replay",
+      }),
+    });
+    expect(await forgedReact.json()).toEqual({ recorded: false, reason: "missing_game" });
+    expect(cloudViews).toEqual([]);
+    expect(cloudReactions).toEqual([]);
+
+    // Published completed game passes zero-DB projection verification even while Aurora is cold.
+    const validView = await coldCloudApp.request("/api/watch/view", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 Chrome/131.0",
+        "cloudfront-viewer-address": "203.0.113.67:41000",
+      },
+      body: JSON.stringify({ gameId: game.id, gameKind: "influence", activeSeconds: 20, playbackMode: "replay" }),
+    });
+    expect(await validView.json()).toEqual({ counted: true });
+    expect(cloudViews).toEqual([game.id]);
+
+    const validReact = await coldCloudApp.request("/api/watch/moment-reaction", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 Chrome/131.0",
+        "cloudfront-viewer-address": "203.0.113.67:41000",
+      },
+      body: JSON.stringify({
+        gameId: game.id,
+        gameKind: "influence",
+        cueKey: "r1:real",
+        sentiment: "up",
+        tapCount: 1,
+        elapsedMs: 200,
+        activePart: "speech",
+        playbackMode: "replay",
+      }),
+    });
+    expect(await validReact.json()).toEqual({ recorded: true, sentiment: "up", tapCount: 1 });
+    expect(cloudReactions).toEqual([game.id]);
   });
 });

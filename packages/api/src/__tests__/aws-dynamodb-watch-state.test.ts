@@ -23,6 +23,7 @@ function createFakeDynamoFetch(
     injectConflictOnFirstTransact?: boolean;
     onBeforeFirstTransact?: (store: Map<string, DdbItem>) => void;
     failFirstReactionAnonymizeOnce?: boolean;
+    queryPageSize?: number;
   } = {},
 ) {
   const store = new Map<string, DdbItem>();
@@ -63,7 +64,14 @@ function createFakeDynamoFetch(
       const maxCues = Number(vals[":maxCues"]?.N ?? 0);
       return current < maxCues;
     }
+    if (cond.includes("dirtyRevision = :flushedDirtyRevision")) {
+      if (!existing) return false;
+      return Number(existing.dirtyRevision?.N ?? NaN) === Number(vals[":flushedDirtyRevision"]?.N ?? NaN);
+    }
     if (cond.includes("dirtyAtMs <= :flushedDirtyAtMs") && existing) {
+      if (cond.includes("attribute_not_exists(dirtyRevision)") && existing.dirtyRevision !== undefined) {
+        return false;
+      }
       const currentDirty = Number(existing.dirtyAtMs?.N ?? 0);
       const flushed = Number(vals[":flushedDirtyAtMs"]?.N ?? 0);
       return currentDirty <= flushed;
@@ -81,6 +89,11 @@ function createFakeDynamoFetch(
     const existing: DdbItem = structuredClone(targetStore.get(key) ?? { ...keyItem });
     if (expr.includes("ADD viewCount :one")) {
       existing.viewCount = { N: String(Number(existing.viewCount?.N ?? 0) + Number(vals[":one"]?.N ?? 0)) };
+    }
+    if (expr.includes("ADD dirtyRevision :one")) {
+      existing.dirtyRevision = {
+        N: String(Number(existing.dirtyRevision?.N ?? 0) + Number(vals[":one"]?.N ?? 0)),
+      };
     }
     if (expr.includes("ADD uniqueCueCount :one")) {
       existing.uniqueCueCount = {
@@ -270,8 +283,24 @@ function createFakeDynamoFetch(
 
     if (target === "DynamoDB_20120810.Query") {
       const pk = (body.ExpressionAttributeValues as Record<string, DdbAttr>)[":pk"]?.S ?? "";
-      const items = [...store.values()].filter((item) => item.pk?.S === pk);
-      return new Response(JSON.stringify({ Items: items }), { status: 200 });
+      const allItems = [...store.values()]
+        .filter((item) => item.pk?.S === pk)
+        .sort((a, b) => (a.sk?.S ?? "").localeCompare(b.sk?.S ?? ""));
+      const startKey = body.ExclusiveStartKey as DdbItem | undefined;
+      const startIndex = startKey
+        ? allItems.findIndex((item) => item.sk?.S === startKey.sk?.S) + 1
+        : 0;
+      const pageSize = options.queryPageSize ?? allItems.length;
+      const pageItems = allItems.slice(startIndex, startIndex + Math.max(1, pageSize));
+      const hasMore = startIndex + pageItems.length < allItems.length;
+      const lastItem = pageItems.at(-1);
+      return new Response(
+        JSON.stringify({
+          Items: pageItems,
+          ...(hasMore && lastItem ? { LastEvaluatedKey: { pk: lastItem.pk, sk: lastItem.sk } } : {}),
+        }),
+        { status: 200 },
+      );
     }
 
     if (target === "DynamoDB_20120810.DeleteItem") {
@@ -530,16 +559,21 @@ describe("DynamoDB watch state transport", () => {
     });
 
     const dirty = await transport.listDirtyGames();
-    expect(dirty).toEqual([{ gameId: "g1", dirtyAtMs: 3_000, hasViews: true, hasReactions: true }]);
+    expect(dirty).toEqual([
+      { gameId: "g1", dirtyAtMs: 3_000, dirtyRevision: 5, hasViews: true, hasReactions: true },
+    ]);
 
-    // Stale flush timestamp fails conditional delete so newer writes aren't dropped.
-    expect(await transport.clearDirtyGameIfUnchanged("g1", 2_500)).toBe(false);
-    expect(await transport.clearDirtyGameIfUnchanged("g1", 3_000)).toBe(true);
+    // Stale revision fails conditional delete even when a later write commits with an older/equal timestamp!
+    expect(await transport.clearDirtyGameIfUnchanged("g1", 3_000, 4)).toBe(false);
+    // Out-of-order late write with smaller timestamp (2_500 < 3_000) still bumps dirtyRevision -> 6.
+    expect(await transport.recordUniqueView("g1", "dedupe-late", 9999999, 2_500)).toEqual({ counted: true });
+    expect(await transport.clearDirtyGameIfUnchanged("g1", 3_000, 5)).toBe(false);
+    expect(await transport.clearDirtyGameIfUnchanged("g1", 2_500, 6)).toBe(true);
     expect(await transport.listDirtyGames()).toEqual([]);
 
     // All view and reaction commits happen atomically via TransactWriteItems (never split Put+Update).
     const transactCalls = fake.calls.filter((c) => c.target === "DynamoDB_20120810.TransactWriteItems");
-    expect(transactCalls.length).toBe(6);
+    expect(transactCalls.length).toBe(7);
   });
 
   test("retries optimistic concurrency conflicts on moment reactions and TransactionConflict on views without double-counting", async () => {
@@ -749,5 +783,75 @@ describe("DynamoDB watch state transport", () => {
         nowMs: baseNow + 1_500,
       }),
     ).toEqual({ sentiment: "down", tapCount: 2 });
+  });
+
+  test("exhausts reaction pagination beyond 50 Query pages so dirty flushes never truncate rows", async () => {
+    const fake = createFakeDynamoFetch({ queryPageSize: 1 });
+    const transport = createAwsSigV4WatchStateTransport(
+      { region: "us-west-1", tableName: "HouseWatchState-test" },
+      { resolveCredentials: MOCK_CREDS, fetchFn: fake.fetchFn },
+    );
+
+    // Seed 55 reactions across two viewers -> 55 paginated Query pages.
+    for (let i = 0; i < 55; i++) {
+      await transport.recordMomentReaction({
+        gameId: "g-pages",
+        gameKind: "influence",
+        cueHash: `ch-${String(i).padStart(3, "0")}`,
+        viewerKeyHash: i < 30 ? "vh-a" : "vh-b",
+        userId: null,
+        cueKey: `cue-${i}`,
+        previousCueKey: null,
+        sentiment: "up",
+        tapCount: 1,
+        elapsedMs: 100,
+        cueDurationMs: 4000,
+        boundaryDistanceMs: 100,
+        activePart: "speech",
+        audience: null,
+        playbackMode: "replay",
+        nowMs: 10_000 + i,
+      });
+    }
+
+    const reactions = await transport.listGameReactions("g-pages");
+    expect(reactions).toHaveLength(55);
+  });
+
+  test("deleteOrphanGameWatchData removes STATS, GAME_REACTIONS, and user REACTION_REF rows", async () => {
+    const fake = createFakeDynamoFetch();
+    const transport = createAwsSigV4WatchStateTransport(
+      { region: "us-west-1", tableName: "HouseWatchState-test" },
+      { resolveCredentials: MOCK_CREDS, fetchFn: fake.fetchFn },
+    );
+
+    await transport.recordUniqueView("g-orphan", "dedupe-1", 9999999, 1_000);
+    await transport.recordMomentReaction({
+      gameId: "g-orphan",
+      gameKind: "influence",
+      cueHash: "ch-1",
+      viewerKeyHash: "vh-1",
+      userId: "u-orphan",
+      cueKey: "cue-1",
+      previousCueKey: null,
+      sentiment: "up",
+      tapCount: 1,
+      elapsedMs: 100,
+      cueDurationMs: 4000,
+      boundaryDistanceMs: 100,
+      activePart: "speech",
+      audience: null,
+      playbackMode: "replay",
+      nowMs: 2_000,
+    });
+    expect(await transport.readGameStats("g-orphan")).not.toBeNull();
+    expect(await transport.listGameReactions("g-orphan")).toHaveLength(1);
+    expect(fake.store.has("USER#u-orphan::REACTION_REF#g-orphan#ch-1#vh-1")).toBe(true);
+
+    await transport.deleteOrphanGameWatchData("g-orphan");
+
+    expect(await transport.readGameStats("g-orphan")).toBeNull();
+    expect(await transport.listGameReactions("g-orphan")).toEqual([]);
+    expect(fake.store.has("USER#u-orphan::REACTION_REF#g-orphan#ch-1#vh-1")).toBe(false);
   });
 });

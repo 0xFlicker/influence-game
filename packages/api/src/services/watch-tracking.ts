@@ -4,6 +4,7 @@ import {
   WATCH_MAX_REACTED_CUES_PER_VIEWER_PER_GAME,
   WATCH_MAX_TAPS_PER_CUE,
   requiredActiveSecondsForView,
+  type WatchGameKind,
   type WatchMomentReactionInput,
   type WatchMomentSentiment,
   type WatchProgressCardSummary,
@@ -17,6 +18,11 @@ import {
   WatchUserDeletedError,
   type CloudWatchStateTransport,
 } from "../lib/aws-dynamodb-watch-state.js";
+import {
+  readCompletedGameEntryMetadataProjection,
+  readPublicNonCompletedGameEntryProjection,
+  type PublicProjectionStore,
+} from "./public-read-projections.js";
 
 const AUTOMATED_UA_PATTERN =
   /(?:bot\b|crawler|spider|slurp|bingpreview|facebookexternalhit|whatsapp|headlesschrome|lighthouse|pingdom|uptime|pagespeed|gtmetrix|curl\/|wget\/|python-requests|go-http-client|axios\/|node-fetch|undici)/i;
@@ -63,7 +69,7 @@ export function computeCueHash(cueKey: string): string {
 }
 
 export function computeViewDedupeKey(
-  viewer: Pick<WatchViewerIdentity, "userId" | "clientIp" | "userAgent">,
+  viewer: Pick<WatchViewerIdentity, "userId" | "clientIp">,
   gameId: string,
   nowMs: number,
   env: NodeJS.ProcessEnv = process.env,
@@ -77,17 +83,17 @@ export function computeViewDedupeKey(
       .slice(0, 32);
     return `u:${day}:${digest}`;
   }
-  const normalizedUa = viewer.userAgent.trim().toLowerCase().slice(0, 256);
+  // Key anonymous deduplication solely on trusted edge IP (never attacker-rotatable User-Agent).
   const normalizedIp = viewer.clientIp.trim().slice(0, 128) || "unknown";
   const digest = createHmac("sha256", secret)
-    .update(`view:anon:${day}:${gameId}:${normalizedIp}|${normalizedUa}`)
+    .update(`view:anon:${day}:${gameId}:${normalizedIp}`)
     .digest("hex")
     .slice(0, 32);
   return `a:${day}:${digest}`;
 }
 
 export function computeReactionViewerKeyHash(
-  viewer: Pick<WatchViewerIdentity, "userId" | "clientIp" | "userAgent">,
+  viewer: Pick<WatchViewerIdentity, "userId" | "clientIp">,
   gameId: string,
   nowMs: number,
   env: NodeJS.ProcessEnv = process.env,
@@ -99,13 +105,87 @@ export function computeReactionViewerKeyHash(
       .digest("hex")
       .slice(0, 32);
   }
+  // Key anonymous reaction identity & 50-cue cap solely on trusted edge IP (never rotatable User-Agent).
   const day = utcDayBucket(nowMs);
-  const normalizedUa = viewer.userAgent.trim().toLowerCase().slice(0, 256);
   const normalizedIp = viewer.clientIp.trim().slice(0, 128) || "unknown";
   return createHmac("sha256", secret)
-    .update(`reaction:anon:${day}:${gameId}:${normalizedIp}|${normalizedUa}`)
+    .update(`reaction:anon:${day}:${gameId}:${normalizedIp}`)
     .digest("hex")
     .slice(0, 32);
+}
+
+const VERIFIED_WATCH_GAME_TTL_MS = 10 * 60_000;
+const MAX_VERIFIED_WATCH_GAMES = 2_048;
+const verifiedWatchGames = new Map<string, { gameKind: WatchGameKind; expiresAt: number }>();
+
+export function clearVerifiedWatchGameCacheForTests(): void {
+  verifiedWatchGames.clear();
+}
+
+function rememberVerifiedWatchGame(gameId: string, gameKind: WatchGameKind, nowMs: number): void {
+  if (verifiedWatchGames.size >= MAX_VERIFIED_WATCH_GAMES) {
+    for (const [key, entry] of verifiedWatchGames) {
+      if (entry.expiresAt <= nowMs) verifiedWatchGames.delete(key);
+    }
+    while (verifiedWatchGames.size >= MAX_VERIFIED_WATCH_GAMES) {
+      const oldest = verifiedWatchGames.keys().next().value as string | undefined;
+      if (!oldest) break;
+      verifiedWatchGames.delete(oldest);
+    }
+  }
+  verifiedWatchGames.set(gameId, { gameKind, expiresAt: nowMs + VERIFIED_WATCH_GAME_TTL_MS });
+}
+
+export interface WatchGameValidationOptions {
+  nowMs?: number;
+  isDatabaseWarm?: () => boolean;
+  projectionStore?: PublicProjectionStore;
+}
+
+/**
+ * Verifies that `gameId` refers to an existing House game of `gameKind` before
+ * creating any cloud DynamoDB watch-state rows:
+ * 1. Positive in-memory LRU cache hit (0 S3, 0 DB).
+ * 2. Zero-DB S3 public game projection lookup (0 DB — keeps Aurora at 0 ACU for
+ *    all completed/cancelled public replays).
+ * 3. Warm-only Postgres PK lookup (covers live and unlisted games that already
+ *    woke Aurora to render, while rejecting forged IDs with 0 DB wakeups when cold).
+ */
+export async function verifyWatchableGame(
+  db: DrizzleDB,
+  gameId: string,
+  gameKind: WatchGameKind,
+  options: WatchGameValidationOptions = {},
+): Promise<boolean> {
+  const nowMs = options.nowMs ?? Date.now();
+  const cached = verifiedWatchGames.get(gameId);
+  if (cached && cached.expiresAt > nowMs) {
+    return cached.gameKind === gameKind;
+  }
+
+  const storeOpt = options.projectionStore ? { store: options.projectionStore } : {};
+  const projected =
+    (await readCompletedGameEntryMetadataProjection(gameId, storeOpt))
+    ?? (await readPublicNonCompletedGameEntryProjection(gameId, storeOpt));
+  if (projected && projected.id === gameId && projected.gameKind === gameKind) {
+    rememberVerifiedWatchGame(gameId, gameKind, nowMs);
+    return true;
+  }
+
+  if (options.isDatabaseWarm && !options.isDatabaseWarm()) {
+    return false;
+  }
+
+  const [game] = await db
+    .select({ id: schema.games.id, gameKind: schema.games.gameKind })
+    .from(schema.games)
+    .where(eq(schema.games.id, gameId))
+    .limit(1);
+  if (!game || game.gameKind !== gameKind) {
+    return false;
+  }
+  rememberVerifiedWatchGame(gameId, gameKind, nowMs);
+  return true;
 }
 
 export async function readUserWatchProgress(
@@ -191,12 +271,16 @@ export async function saveUserWatchProgress(
   db: DrizzleDB,
   userId: string,
   progress: WatchProgressRecord,
-  options: { transport?: CloudWatchStateTransport | null } = {},
+  options: WatchGameValidationOptions & { transport?: CloudWatchStateTransport | null } = {},
 ): Promise<{ saved: boolean }> {
   const transport = options.transport !== undefined
     ? options.transport
     : resolveCloudWatchStateTransport();
   if (transport) {
+    const valid = await verifyWatchableGame(db, progress.gameId, progress.gameKind, options);
+    if (!valid) {
+      return { saved: false };
+    }
     return transport.putUserProgress(userId, progress);
   }
 
@@ -265,7 +349,7 @@ export async function recordWatchView(
   db: DrizzleDB,
   viewer: WatchViewerIdentity,
   input: WatchViewInput,
-  options: { nowMs?: number; transport?: CloudWatchStateTransport | null } = {},
+  options: WatchGameValidationOptions & { transport?: CloudWatchStateTransport | null } = {},
 ): Promise<{ counted: boolean; reason?: "bot" | "staff" | "threshold" | "duplicate" | "missing_game" }> {
   if (isAutomatedWatchUserAgent(viewer.userAgent)) {
     return { counted: false, reason: "bot" };
@@ -286,6 +370,10 @@ export async function recordWatchView(
     ? options.transport
     : resolveCloudWatchStateTransport();
   if (transport) {
+    const valid = await verifyWatchableGame(db, input.gameId, input.gameKind, { ...options, nowMs });
+    if (!valid) {
+      return { counted: false, reason: "missing_game" };
+    }
     const result = await transport.recordUniqueView(input.gameId, dedupeKey, ttlEpochSeconds, nowMs);
     return result.counted ? { counted: true } : { counted: false, reason: "duplicate" };
   }
@@ -345,7 +433,7 @@ export async function recordWatchMomentReaction(
   db: DrizzleDB,
   viewer: WatchViewerIdentity,
   input: WatchMomentReactionInput,
-  options: { nowMs?: number; transport?: CloudWatchStateTransport | null } = {},
+  options: WatchGameValidationOptions & { transport?: CloudWatchStateTransport | null } = {},
 ): Promise<{
   recorded: boolean;
   reason?: "bot" | "missing_game" | "cap_exceeded";
@@ -364,6 +452,10 @@ export async function recordWatchMomentReaction(
     ? options.transport
     : resolveCloudWatchStateTransport();
   if (transport) {
+    const valid = await verifyWatchableGame(db, input.gameId, input.gameKind, { ...options, nowMs });
+    if (!valid) {
+      return { recorded: false, reason: "missing_game" };
+    }
     try {
       const result = await transport.recordMomentReaction({
         gameId: input.gameId,
@@ -592,7 +684,12 @@ export async function flushDirtyWatchStateToPostgres(
   for (const dirty of dirtyGames) {
     if (!existingGameIds.has(dirty.gameId)) {
       skippedMissingGames++;
-      const cleared = await transport.clearDirtyGameIfUnchanged(dirty.gameId, dirty.dirtyAtMs);
+      await transport.deleteOrphanGameWatchData(dirty.gameId);
+      const cleared = await transport.clearDirtyGameIfUnchanged(
+        dirty.gameId,
+        dirty.dirtyAtMs,
+        dirty.dirtyRevision,
+      );
       if (!cleared) remainingDirty++;
       continue;
     }
@@ -719,7 +816,11 @@ export async function flushDirtyWatchStateToPostgres(
     });
 
     flushedGames++;
-    const cleared = await transport.clearDirtyGameIfUnchanged(dirty.gameId, dirty.dirtyAtMs);
+    const cleared = await transport.clearDirtyGameIfUnchanged(
+      dirty.gameId,
+      dirty.dirtyAtMs,
+      dirty.dirtyRevision,
+    );
     if (!cleared) remainingDirty++;
   }
 
