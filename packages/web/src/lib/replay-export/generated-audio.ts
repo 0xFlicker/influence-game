@@ -1,34 +1,19 @@
 import type { PublishedAudioTrack } from "@influence/engine/audio-track";
-import { puzzlerNarratorText } from "@influence/engine/puzzler/narrator-text";
 import type { ProductionRecording } from "@influence/engine/production-moments/recordings";
 import type { PresentationMoment } from "./presentation";
 import type { CachedAsset } from "./assets";
 import type { ExportCue } from "./cues";
+import { resolveExportCueIR, withCanonicalIR } from "./presentation-ir";
 
 export function recordingIdentity(cue: ExportCue) {
   if (cue.speech) return cue.speech;
-  if (cue.picture.kind === "thinking" && cue.timing.thinking && cue.momentId) return {
-    messageId: cue.momentId, speakerId: cue.picture.actor.id, text: cue.timing.thinking,
+  const binding = resolveExportCueIR(cue).audioBinding;
+  if (!binding) return null;
+  return {
+    messageId: binding.clipKey,
+    speakerId: binding.speakerId,
+    text: binding.canonicalText,
   };
-  if (cue.picture.kind === "puzzler" && cue.momentId) {
-    if (cue.picture.thoughtOnly && cue.timing.thinking) {
-      const speakerId =
-        cue.picture.moment.thinking?.actorId ??
-        cue.picture.moment.speech?.speakerId ??
-        (cue.picture.moment.scene.kind === "play" ? cue.picture.moment.scene.actorId ?? null : null);
-      if (speakerId) {
-        return { messageId: cue.momentId, speakerId, text: cue.timing.thinking };
-      }
-    }
-    if (!cue.picture.thoughtOnly && cue.picture.moment.scene.kind !== "conversation") {
-      const seatNames = new Map(cue.picture.seats.map((seat) => [seat.id, seat.name]));
-      const text = puzzlerNarratorText(cue.picture.moment, seatNames);
-      if (text) {
-        return { messageId: cue.momentId, speakerId: null, text };
-      }
-    }
-  }
-  return null;
 }
 const DEFAULT_AUDIO_CONCURRENCY = 6;
 const MAX_AUDIO_CONCURRENCY = 8;
@@ -49,7 +34,7 @@ export function attachCueRecording(
     && segment.timing.speech === null
     && segment.picture.kind === "puzzler"
     && !segment.picture.thoughtOnly;
-  return {
+  return withCanonicalIR({
     ...segment,
     ...(needsNarratorSpeechBounds && !segment.speech
       ? {
@@ -75,7 +60,7 @@ export function attachCueRecording(
         : {}),
       recording: { assetId, durationMs },
     },
-  };
+  });
 }
 
 /** Both Studio and CLI bind the exact version to accepted text before preparing media. */

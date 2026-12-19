@@ -31,8 +31,12 @@ import {
   SparklesIcon,
   TagIcon,
 } from "@/components/studio/studio-icons";
+import {
+  resolveCanonicalCueBodyText,
+  resolveCanonicalCueSpeaker,
+} from "@influence/engine/presentation-ir";
 import type { ExportCue } from "@/lib/replay-export/cues";
-import { recordingIdentity } from "@/lib/replay-export/generated-audio";
+import { resolveExportCueIR } from "@/lib/replay-export/presentation-ir";
 import type { PresentationMoment } from "@/lib/replay-export/presentation";
 import {
   buildChapterTree,
@@ -80,20 +84,14 @@ function matchesKindFilter(moment: ProductionMoment, filter: BeatKindFilter, cue
 
 function cueSpeakerName(cue: ExportCue | undefined): string | undefined {
   if (!cue) return undefined;
-  const picture = cue.picture;
-  if (picture.kind === "thinking") return picture.actor.name;
-  if (picture.kind === "puzzler" && picture.thoughtOnly) {
-    return picture.seats.find((seat) => seat.id === picture.moment.thinking?.actorId)?.name ?? cue.label;
-  }
-  if (cue.speech?.speaker) return cue.speech.speaker;
-  if (picture.kind === "puzzler" && recordingIdentity(cue)) return "The House";
-  return cue.label;
+  return resolveCanonicalCueSpeaker(resolveExportCueIR(cue));
 }
 
 function cueBodyText(moment: ProductionMoment, cue: ExportCue | undefined): string | undefined {
   if (!cue) return undefined;
-  if (moment.kind === "thinking") return cue.timing.thinking ?? undefined;
-  return cue.speech?.text ?? recordingIdentity(cue)?.text ?? undefined;
+  const ir = resolveExportCueIR(cue);
+  if (moment.kind === "thinking") return ir.thinking?.text || cue.timing.thinking || undefined;
+  return resolveCanonicalCueBodyText(ir);
 }
 
 function formatClock(frames: number, fps: number): string {

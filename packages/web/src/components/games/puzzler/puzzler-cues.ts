@@ -5,6 +5,7 @@ import type { PuzzlerAudience, PuzzlerSource } from "../../../lib/puzzler-api";
 import type { CachedAsset } from "../../../lib/replay-export/assets";
 import { compileAudio, type AudioSchedule } from "../../../lib/replay-export/audio";
 import type { ExportCue, PuzzlerBoardMode } from "../../../lib/replay-export/cues";
+import { withCanonicalIR } from "../../../lib/replay-export/presentation-ir";
 import type { ReplayManifest } from "../../../lib/replay-export/manifest";
 import type { SpeechAlignment } from "../../../lib/replay-export/speech";
 import {
@@ -463,16 +464,18 @@ export function buildPuzzlerExportCues(
         }),
       );
     }
-    return cues;
+    return cues.map(withCanonicalIR);
   }
 
   return source.moments.map((moment) =>
-    buildMomentCue(source, moment, {
-      allowThinking,
-      boardMode,
-      backgroundUrl: resolvePuzzlerBackgroundUrl(source, moment.scene, fallbackBg),
-      audioManifest: options.audioManifest,
-    }),
+    withCanonicalIR(
+      buildMomentCue(source, moment, {
+        allowThinking,
+        boardMode,
+        backgroundUrl: resolvePuzzlerBackgroundUrl(source, moment.scene, fallbackBg),
+        audioManifest: options.audioManifest,
+      }),
+    ),
   );
 }
 

@@ -1,3 +1,5 @@
+import type { CanonicalPresentationCueIR } from "@influence/engine/presentation-ir";
+import { withCanonicalIR } from "./presentation-ir";
 import { buildPuzzlerExportCues } from "../../components/games/puzzler/puzzler-cues";
 import {werewolfOpening, type WerewolfOpeningCue} from "../../components/games/werewolf/werewolf-opening";
 import {
@@ -129,6 +131,8 @@ export interface ExportCue {
   } | null;
   music: MusicSection | null;
   alignment?: import("./speech").SpeechAlignment[];
+  /** Canonical Presentation & Cue IR shared across Viewer, Studio, and Exports. */
+  ir?: CanonicalPresentationCueIR;
 }
 
 export function buildExportCues(source: ReplaySource, options: {werewolfCatalogVersion?: 1 | 2 | 3} = {}): ExportCue[] {
@@ -179,7 +183,7 @@ export function buildExportCues(source: ReplaySource, options: {werewolfCatalogV
           : null,
         music: werewolfMusic(cue.moment),
       };
-    })];
+    })].map(withCanonicalIR);
   }
   if (source.kind === "puzzler") {
     return buildPuzzlerExportCues(source.puzzlerSource, { thinking: false });
@@ -326,5 +330,5 @@ export function buildExportCues(source: ReplaySource, options: {werewolfCatalogV
       music: influenceMusic(game.id, winners[index] ?? cue, message),
     });
   }
-  return result;
+  return result.map(withCanonicalIR);
 }

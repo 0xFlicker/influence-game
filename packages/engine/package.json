@@ -112,7 +112,8 @@
     "./competitions/communication": "./src/competitions/communication/index.ts",
     "./puzzler/source-read": "./src/puzzler/source-read.ts",
     "./puzzler/narrator-text": "./src/puzzler/narrator-text.ts",
-    "./durable-kernel": "./src/durable-kernel/index.ts"
+    "./durable-kernel": "./src/durable-kernel/index.ts",
+    "./presentation-ir": "./src/presentation-ir/index.ts"
   },
   "scripts": {
     "simulate:werewolf": "bun run src/werewolf/simulate.ts",

@@ -14,8 +14,9 @@ import {
   parseReVoteResolved,
   parseWheelDecides,
   isParseableStructuredMsg,
-  wsEntryToTranscriptEntry,
+  isLegacyClassicTranscriptEligible,
 } from "../app/games/[slug]/components/message-parsing";
+import { wsEntryToTranscriptEntry } from "../app/games/[slug]/components/transcript-entry-adapter";
 
 describe("parseVoteMsg", () => {
   it("parses a standard vote message", () => {
@@ -310,5 +311,38 @@ describe("wsEntryToTranscriptEntry", () => {
     }, "game-rooms", 7);
 
     expect(result.roomMetadata).toEqual(roomMetadata);
+  });
+});
+
+describe("isLegacyClassicTranscriptEligible", () => {
+  it("allows only historical classic Influence entries without canonical structured authority", () => {
+    expect(isLegacyClassicTranscriptEligible({ gameKind: "influence", gameKernel: "classic" })).toBe(true);
+    expect(isLegacyClassicTranscriptEligible({ gameKind: "werewolf" })).toBe(false);
+    expect(isLegacyClassicTranscriptEligible({ gameKind: "puzzler" })).toBe(false);
+    expect(isLegacyClassicTranscriptEligible({ gameKind: "influence", gameKernel: "format" })).toBe(false);
+    expect(
+      isLegacyClassicTranscriptEligible({
+        gameKind: "influence",
+        entry: { phase: "FORMAT_MINGLE" },
+      }),
+    ).toBe(false);
+    expect(
+      isLegacyClassicTranscriptEligible({
+        gameKind: "influence",
+        entry: {
+          phase: "VOTE",
+          houseResult: { eventSequence: 10, authoringRevision: "results-mc-v1" },
+        },
+      }),
+    ).toBe(false);
+    expect(
+      isLegacyClassicTranscriptEligible({
+        gameKind: "influence",
+        entry: {
+          phase: "VOTE",
+          decisionSpeech: { action: "format-pick", actorId: "p1" },
+        },
+      }),
+    ).toBe(false);
   });
 });

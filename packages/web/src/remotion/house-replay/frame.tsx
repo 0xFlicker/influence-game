@@ -28,7 +28,7 @@ import {
 import { WerewolfContentFrame, WerewolfHouseLayout } from "../../components/games/werewolf/werewolf-watch-stage";
 import {WerewolfTransformationStage} from "../../components/games/werewolf/werewolf-transformation-stage";
 import { PuzzlerStage } from "../../components/games/puzzler/puzzler-stage";
-import { puzzlerSeatBadge } from "../../components/games/puzzler/puzzler-svg-board";
+import { resolveExportCueIR } from "../../lib/replay-export/presentation-ir";
 import { VisualPresentationFrame, extractEliminationCardSpec, hasInlineHouseMessage, presentationBeatOwnsBackdrop } from "../../app/games/[slug]/components/visual-presentation";
 import { EliminationOverlayCard } from "../../app/games/[slug]/components/elimination-stage";
 import { eliminationHandoffOpacity } from "../../components/watch/stage-dissolve";
@@ -268,23 +268,10 @@ export function ReplayFrame({
     return result;
   }, [data.assets, preview, effectivePreviewAssets]);
   const picture = displayCue.picture;
-  const houseAudio = displayCue.speech?.speakerId === null && displayRecording;
-  const houseWindow = houseAudio ? narrationWindow(displayTimeMs - displayRecording.startMs, displayRecording.durationMs) : null;
+  const displayIr = resolveExportCueIR(displayCue);
+  const houseAudio = Boolean(displayIr.speech?.isNarrator && displayRecording);
+  const houseWindow = houseAudio ? narrationWindow(displayTimeMs - displayRecording!.startMs, displayRecording!.durationMs) : null;
   const stage = useRef<HTMLDivElement>(null);
-  const thinkingActor = picture.kind === "werewolf" ? picture.cue.moment.snapshot.players.find(player => player.id === displayCue.speech?.speakerId) : null;
-  const puzzlerActorId = picture.kind === "puzzler"
-    ? picture.moment.thinking?.actorId ?? picture.moment.speech?.speakerId ?? (picture.moment.scene.kind === "play" ? picture.moment.scene.actorId : undefined)
-    : undefined;
-  const puzzlerThinkingActor = picture.kind === "puzzler" && puzzlerActorId
-    ? picture.seats.find(seat => seat.id === puzzlerActorId) ?? null
-    : null;
-  const puzzlerThinkingSeatBadge = picture.kind === "puzzler" && puzzlerActorId
-    ? puzzlerSeatBadge(picture.seats, puzzlerActorId, true)
-    : "";
-  const puzzlerThinkingLabel = picture.kind === "puzzler" && puzzlerActorId
-    ? picture.moment.scene.playerLabels?.find(entry => entry.playerId === puzzlerActorId)?.label
-    : undefined;
-  const puzzlerThinkingRole = [puzzlerThinkingSeatBadge, puzzlerThinkingLabel].filter(Boolean).join(" · ") || undefined;
   useLayoutEffect(() => {
     if (stage.current && picture.kind === "influence")
       samplePresentationEntrances(
@@ -299,9 +286,12 @@ export function ReplayFrame({
       <SceneThinkingProvider
         thought={
           displaySample.thought
-            ? { ...displaySample.thought, speaker: picture.kind === "thinking" ? picture.actor.name : picture.kind === "puzzler" ? puzzlerThinkingActor?.name ?? displayCue.speech?.speaker ?? "" : thinkingActor?.name ?? displayCue.speech?.speaker ?? "",
-                roleLabel: picture.kind === "thinking" ? picture.roleLabel : picture.kind === "puzzler" ? puzzlerThinkingRole : picture.kind === "werewolf" && picture.cue.moment.snapshot.audience === "omniscient" ? thinkingActor?.role ?? undefined : undefined,
-                itemLabels: picture.kind === "werewolf" && picture.cue.moment.snapshot.audience === "omniscient" ? thinkingActor?.items : undefined }
+            ? {
+                ...displaySample.thought,
+                speaker: displayIr.thinking?.speakerName ?? displayIr.speech?.speakerName ?? "",
+                roleLabel: displayIr.thinking?.roleLabel,
+                itemLabels: displayIr.thinking?.itemLabels ? [...displayIr.thinking.itemLabels] : undefined,
+              }
             : null
         }
       >
@@ -331,9 +321,9 @@ export function ReplayFrame({
               displayScene.version !== displayPreviousScene.version,
           }}
         >
-          <div className="flex h-full min-h-0 flex-col overflow-hidden bg-black" data-composition-frame={preview ? frame : undefined} data-composition-moment={preview ? cue.momentId : undefined}>
-            {picture.kind !== "werewolf-opening" && picture.kind !== "influence-opening" && <div className="z-20 shrink-0 truncate border-b border-white/10 bg-black/80 px-4 py-2 text-xs text-white/60">
-              {displayCue.label}
+          <div className="flex h-full min-h-0 flex-col overflow-hidden bg-black" data-composition-frame={preview ? frame : undefined} data-composition-moment={preview ? cue.momentId : undefined} data-presentation-anchor={displayIr.anchor.canonicalKey}>
+            {displayIr.chrome.showHeaderBar && <div className="z-20 shrink-0 truncate border-b border-white/10 bg-black/80 px-4 py-2 text-xs text-white/60">
+              {displayIr.chrome.headerLabel}
             </div>}
             <div
               ref={stage}

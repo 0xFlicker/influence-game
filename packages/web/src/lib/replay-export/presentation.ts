@@ -2,6 +2,7 @@ import type { ProductionFrameRange } from "@influence/engine/production-moments/
 import {werewolfPortraitRoom, werewolfBackdrop} from "../../components/games/werewolf/werewolf-room-presentation";
 import {influenceRoomBackground} from "../../app/games/[slug]/components/influence-rooms";
 import type {ExportCue, ExportPicture} from "./cues";
+import {withCanonicalIR} from "./presentation-ir";
 import {compileTiming, type TimingProfile, type CompiledTiming} from "./timing";
 import {compileAudio, type AudioSchedule} from "./audio";
 import type {CachedAsset} from "./assets";
@@ -77,9 +78,9 @@ export function thinkingSegment(cue: ExportCue, id: string, text: string, actorI
     ? picture.sourceElapsedMs : 0;
   const leadIn = transformation?.durationMs ?? huddleEntrance;
   const establishment = transformation ? picture.sourceElapsedMs - transformation.durationMs : !huddleEntrance && picture.room ? 650 : 0;
-  return {momentId:id,label:cue.label,source:cue.source,picture,speech:null,music:cue.music,activeFormatId:cue.activeFormatId,previousRoomSpeakerId:cue.previousRoomSpeakerId,
+  return withCanonicalIR({momentId:id,label:cue.label,source:cue.source,picture,speech:null,music:cue.music,activeFormatId:cue.activeFormatId,previousRoomSpeakerId:cue.previousRoomSpeakerId,
     timing:{key:id,kind:"thinking",baseDurationMs:1,speech:null,thinking:text,sourceElapsedMs:picture.sourceElapsedMs,minimumThinkingMs:cue.timing.minimumThinkingMs,
-      ...(leadIn && {thinkingLeadInMs:leadIn}), ...(establishment && {thinkingEstablishMs:establishment})}};
+      ...(leadIn && {thinkingLeadInMs:leadIn}), ...(establishment && {thinkingEstablishMs:establishment})}});
 }
 
 /** The complete game-owned source is projected before this presentation-only selection. */
@@ -141,7 +142,7 @@ export function compilePresentation(input: {
   const playable = reordered;
   const cues = playable.flatMap(({moment}) => {
     if (!moment.segments.length) throw new Error(`Moment has no presentation: ${moment.id}`);
-    return moment.segments.map((cue,index): ExportCue => ({...cue,momentId:moment.id,
+    return moment.segments.map((cue,index): ExportCue => withCanonicalIR({...cue,momentId:moment.id,
       timing:{...cue.timing,key:moment.segments.length === 1 ? moment.id : `${moment.id}:segment:${index}`}}));
   });
   // The following response keeps its source clock and resumes at speech.

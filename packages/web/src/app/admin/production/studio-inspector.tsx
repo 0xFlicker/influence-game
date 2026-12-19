@@ -27,7 +27,12 @@ import {
   type MomentAnnotation,
   type ProductionLibraryGame,
 } from "@/lib/production-studio";
+import {
+  resolveCanonicalCueBodyText,
+  resolveCanonicalCueSpeaker,
+} from "@influence/engine/presentation-ir";
 import { recordingIdentity } from "@/lib/replay-export/generated-audio";
+import { resolveExportCueIR } from "@/lib/replay-export/presentation-ir";
 import type { PresentationMoment } from "@/lib/replay-export/presentation";
 import type { BrowserSpeechImport } from "@/lib/replay-export/speech-browser";
 import {
@@ -474,15 +479,13 @@ function BeatInspectorBody({
     draft.rows.length !== Object.keys(annotation.tags).length ||
     draft.rows.some(([key, value]) => annotation.tags[key] !== value);
   const cue = loaded.presentation.find((item) => item.id === moment.id)?.segments[0];
-  const cueRec = cue ? recordingIdentity(cue) : null;
-  const cuePicture = cue?.picture;
-  const speaker =
-    cuePicture?.kind === "thinking"
-      ? cuePicture.actor.name
-      : cuePicture?.kind === "puzzler" && cuePicture.thoughtOnly
-        ? cuePicture.seats.find((seat) => seat.id === cuePicture.moment.thinking?.actorId)?.name ?? cue?.label ?? moment.kind
-        : cue?.speech?.speaker ?? (cuePicture?.kind === "puzzler" && cueRec ? "The House" : cue?.label ?? moment.kind);
-  const text = moment.kind === "thinking" ? cue?.timing.thinking : cue?.speech?.text ?? cueRec?.text;
+  const cueIr = cue ? resolveExportCueIR(cue) : null;
+  const speaker = cueIr ? resolveCanonicalCueSpeaker(cueIr) : moment.kind;
+  const text = cueIr
+    ? moment.kind === "thinking"
+      ? cueIr.thinking?.text || cue?.timing.thinking
+      : resolveCanonicalCueBodyText(cueIr)
+    : undefined;
 
   async function save(revision = draft.revision, rows = draft.rows, labelsOnly = false) {
     const current = session.get<Operation>(operationKey);

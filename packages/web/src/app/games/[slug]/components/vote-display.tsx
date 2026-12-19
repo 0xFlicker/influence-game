@@ -20,6 +20,7 @@ import {
   parseReVoteResolved,
   parseWheelDecides,
   isParseableStructuredMsg,
+  isLegacyClassicTranscriptEligible,
 } from "./message-parsing";
 import type { SpectacleMessagePhase } from "./types";
 
@@ -34,6 +35,10 @@ export function VoteTallyOverlay({
   players: GamePlayer[];
   scenePhase: PhaseKey;
 }) {
+  // Guard: never parse canonical format-kernel / non-classic structured entries via legacy regexes.
+  if (sceneMessages.some((msg) => !isLegacyClassicTranscriptEligible({ entry: msg }))) {
+    return null;
+  }
   const visible = sceneMessages.slice(0, upToIndex + 1);
 
   // Parse tallies based on phase type
@@ -681,8 +686,9 @@ export function SpectacleMessageContent({
   rumorMessages?: TranscriptEntry[];
   showThinking?: boolean;
 }) {
-  // For parseable structured messages, skip typewriter and jump to "done"
-  const parseable = isParseableStructuredMsg(message.text);
+  // For parseable legacy classic structured messages, skip typewriter and jump to "done"
+  const legacyEligible = isLegacyClassicTranscriptEligible({ entry: message });
+  const parseable = legacyEligible && isParseableStructuredMsg(message.text);
   useEffect(() => {
     if (messagePhase === "revealing" && parseable) {
       onRevealComplete();

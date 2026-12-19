@@ -10,14 +10,13 @@ import {
   type ProductionTags,
 } from "@influence/engine/production-moments";
 import type { ExportCue } from "@/lib/replay-export/cues";
+import { resolveExportCueIR } from "@/lib/replay-export/presentation-ir";
 
 /** Canonical detector for #531 curated Diary Room highlight beats (Question, Answer, and Thinking). */
 export function isDiaryRoomMoment(moment: ProductionMoment, cue?: ExportCue): boolean {
   if (moment.chapter?.phase === "DIARY_ROOM") return true;
   if (!cue) return false;
-  if (cue.picture.kind === "influence" && cue.picture.beat?.kind === "diary-highlight") return true;
-  if (cue.picture.kind === "thinking" && cue.picture.diaryFraming) return true;
-  return false;
+  return Boolean(resolveExportCueIR(cue).chrome.isDiaryRoom);
 }
 
 export interface ChapterLeafNode {

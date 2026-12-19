@@ -1,6 +1,8 @@
+import { validateCanonicalPresentationCueIR } from "@influence/engine/presentation-ir";
 import type { ProductionFrameRange } from "@influence/engine/production-moments/settings";
 import { assertNoPrivateFields } from "./source";
 import type { ExportCue } from "./cues";
+import { resolveExportCueIR } from "./presentation-ir";
 import type { CompiledTiming, TimingProfile } from "./timing";
 import type { AudioSchedule } from "./audio";
 import type { CachedAsset } from "./assets";
@@ -125,6 +127,7 @@ export function validateManifest(value: ReplayManifest): void {
       throw new Error("Invalid or discontinuous bundle timeline");
     keys.add(time.key);
     boundary = time.endMs;
+    const ir = resolveExportCueIR(cue);
     if (cue.picture.kind !== value.game.kind && !(value.game.kind === "werewolf" && cue.picture.kind === "werewolf-opening")
       && !(value.game.kind === "influence" && cue.picture.kind === "influence-opening")
       && !(cue.picture.kind === "thinking" && cue.picture.gameKind === value.game.kind))
@@ -148,6 +151,7 @@ export function validateManifest(value: ReplayManifest): void {
         (cue.picture.kind === "puzzler" && (cue.picture.thoughtOnly || cue.picture.moment.thinking)))
     )
       throw new Error("Mystery bundle contains private thinking");
+    validateCanonicalPresentationCueIR(ir, { gameKind: value.game.kind, disallowPrivate });
   }
   if (
     !Number.isFinite(value.audio?.durationMs) ||

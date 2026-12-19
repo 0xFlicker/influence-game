@@ -765,3 +765,30 @@ reverse-order sampling, freshly encoded H.264/AAC output duration, and trimmed A
 start/duration alignment. Existing selection JSONs without `settings.range` remain
 byte-identical; adopting a custom frame range requires saving/freezing a selection
 with `settings.range`, re-preparing the bundle, and encoding a fresh MP4.
+
+## Canonical Presentation & Cue IR (Influence, Werewolf, Puzzler)
+
+All three House game kinds (`influence`, `werewolf`, and `puzzler`) compile through one
+typed Canonical Presentation & Cue IR (`@influence/engine/presentation-ir` and
+`packages/web/src/lib/replay-export/presentation-ir.ts`) attached to every `ExportCue`
+feeding `ReplayManifest` (`HouseReplay`), Neon Producer Studio (Beat Browser, Inspector,
+Retake Card, Diary Room filters), `recordingIdentity` / `attachCueRecording`, and Remotion
+`ReplayFrame`. The IR unifies:
+
+- **Stage chrome:** header bar visibility (`showHeaderBar`, false on openings), header label, active format badge, and Diary Room classification.
+- **Thinking focus:** speaker name, role/seat badges, Werewolf item labels (Omniscient only), and standalone vs. inline thought flags.
+- **Speech & audio binding:** canonical speaker ID (`null` for The House / narrator), accepted recording text, and Puzzler narrator speech-window synthesis (`attachCueRecording`).
+- **Moment-sharing anchors & privacy validation:** deterministic `anchor.canonicalKey` (`data-presentation-anchor`) and unified `validateCanonicalPresentationCueIR` enforcement rejecting mixed game kinds or private thinking/evidence in Mystery Werewolf and public Puzzler bundles.
+
+Historical pre-IR `ReplayManifest` bundles without `cue.ir` remain 100% playable and
+valid via on-the-fly derivation in `resolveExportCueIR`, with no history rewriting or
+regeneration required. Legacy classic Influence regex helpers in
+`packages/web/src/app/games/[slug]/components/message-parsing.ts` are isolated behind
+`isLegacyClassicTranscriptEligible` (WebSocket DTO mapping lives in
+`transcript-entry-adapter.ts`), ensuring zero format-kernel Influence, Werewolf, or
+Puzzler cues ever route through transcript-prose parsing.
+
+To adopt the unified IR metadata, `TwoNamesResultStage` compact `sharedBackdrop` portrait
+sizing, or Puzzler narrator audio attachment in previously encoded videos, rebuild the
+prepared bundle from the existing selection/source and re-encode a fresh MP4; accepted
+game history and pinned media remain unchanged.

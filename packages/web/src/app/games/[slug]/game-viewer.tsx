@@ -33,7 +33,7 @@ import {
   POST_REVEAL_BASE_MS,
   POST_REVEAL_PER_CHAR_MS,
 } from "./components/constants";
-import { wsEntryToTranscriptEntry } from "./components/message-parsing";
+import { wsEntryToTranscriptEntry } from "./components/transcript-entry-adapter";
 import { useGameWebSocket } from "./components/use-game-websocket";
 import {
   advancePresentationHydrationFailure,
