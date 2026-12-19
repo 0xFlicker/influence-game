@@ -71,6 +71,7 @@ import {
 import {
   MUTABLE_PUBLIC_CACHE_CONTROL,
   PROJECTION_HEADER,
+  REPLAY_PUBLIC_CACHE_CONTROL,
   respondWithPublicJson,
 } from "../lib/public-projection-http.js";
 import {
@@ -1608,6 +1609,7 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
   // -------------------------------------------------------------------------
 
   app.get("/api/games/:id/presentation", async (c) => {
+    c.header("Cache-Control", "private, no-store");
     const afterSequence = Number(c.req.query("afterSequence") ?? 0);
     if (![afterSequence].every(value => Number.isSafeInteger(value) && value >= 0)) return c.json({ error: "Invalid presentation cursor" }, 400);
     const compact = c.req.query("compact") === "1";
@@ -1651,6 +1653,7 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
           if (cached.payload === null) {
             return c.json({ error: "Game presentation not found" }, 404);
           }
+          c.header("Cache-Control", REPLAY_PUBLIC_CACHE_CONTROL);
           return c.json(formatPresentation(cached.payload));
         }
       }
@@ -1664,6 +1667,7 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
       if (!game || !isViewerGame(game)) return c.json({ error: "Game presentation not found" }, 404);
       if (game.gameKind === "werewolf") return c.json({ error: "Use the Werewolf game endpoint", href: `/api/werewolf/${encodeURIComponent(idOrSlug)}` }, 409);
 
+      let settledCacheable = false;
       const result = afterSequence === 0 && game.status === "completed"
         ? await buildAndWriteCompletedGameViewProjection(
             db,
@@ -1672,12 +1676,14 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
             async (readDb) => {
               const built = await readGamePresentation(readDb, idOrSlug, afterSequence);
               const shouldCache = await isCompletedGameAudioSettled(readDb, game);
+              settledCacheable = Boolean(built) && shouldCache;
               return { payload: built, shouldCache };
             },
             storeOptions,
           )
         : await readGamePresentation(db, idOrSlug, afterSequence);
       if (!result) return c.json({ error: "Game presentation not found" }, 404);
+      if (settledCacheable) c.header("Cache-Control", REPLAY_PUBLIC_CACHE_CONTROL);
       return c.json(formatPresentation(result));
     } catch (error) {
       if (isTransientDatabaseWakeError(error)) {
@@ -1689,12 +1695,35 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
   });
 
   app.get("/api/games/:id/replay-watch-frames", async (c) => {
+    c.header("Cache-Control", "private, no-store");
     const idOrSlug = c.req.param("id");
     const rawLimit = c.req.query("limit");
     const limit = rawLimit === undefined ? undefined : Number(rawLimit);
     if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1 || limit > 256)) return c.json({error: "limit must be an integer from 1 to 256"}, 400);
     const afterSequenceParam = c.req.query("afterSequence");
     const presentationOnlyParam = c.req.query("presentationOnly");
+    const compact = c.req.query("compact") === "1";
+    const formatReplayWatchFrames = <T extends NonNullable<Awaited<ReturnType<typeof getGameWatchReplayFrames>>>>(frames: T): T => {
+      if (!compact || frames.length <= 1 || frames[0]!.players.length === 0) return frames;
+      const staticPlayerIds = new Set(frames[0]!.players.map((player) => player.id));
+      return frames.map((frame, index) => {
+        if (index === 0) return frame;
+        return {
+          ...frame,
+          players: frame.players.map((player) => {
+            if (!staticPlayerIds.has(player.id)) return player;
+            return {
+              id: player.id,
+              name: player.name,
+              status: player.status,
+              shielded: player.shielded,
+              ...(player.pressureStatus !== undefined && { pressureStatus: player.pressureStatus }),
+              ...(player.exposeScore !== undefined && { exposeScore: player.exposeScore }),
+            } as typeof player;
+          }),
+        };
+      }) as T;
+    };
     const afterSequence = afterSequenceParam === undefined
       ? 0
       : Number(afterSequenceParam);
@@ -1726,7 +1755,8 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
           }
           c.header(PROJECTION_HEADER, "hit");
           c.header(DATABASE_STATE_HEADER, "bypassed");
-          return c.json(cached.payload);
+          c.header("Cache-Control", REPLAY_PUBLIC_CACHE_CONTROL);
+          return c.json(formatReplayWatchFrames(cached.payload));
         }
       }
       const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
@@ -1739,6 +1769,7 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
       if (!game || !isViewerGame(game)) return c.json({ error: "Game not found" }, 404);
       if (game.gameKind === "werewolf") return c.json({ error: "Use the Werewolf game endpoint", href: `/api/werewolf/${encodeURIComponent(idOrSlug)}` }, 409);
 
+      let settledCacheable = false;
       const frames = isCacheableQuery && game.status === "completed"
         ? await buildAndWriteCompletedGameViewProjection(
             db,
@@ -1752,6 +1783,7 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
               });
               if (!built) return { payload: null, shouldCache: false };
               const shouldCache = await isCompletedGameAudioSettled(readDb, game);
+              settledCacheable = shouldCache;
               return { payload: built, shouldCache };
             },
             storeOptions,
@@ -1762,7 +1794,8 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
             limit,
           });
       if (!frames) return c.json({ error: "Game not found" }, 404);
-      return c.json(frames);
+      if (settledCacheable) c.header("Cache-Control", REPLAY_PUBLIC_CACHE_CONTROL);
+      return c.json(formatReplayWatchFrames(frames));
     } catch (error) {
       if (isTransientDatabaseWakeError(error)) {
         options.onDatabaseWakeFailure?.();

@@ -11,6 +11,9 @@ export const MUTABLE_PUBLIC_CACHE_CONTROL =
 export const SETTLED_PUBLIC_CACHE_CONTROL =
   "public, max-age=60, s-maxage=3600, stale-while-revalidate=86400";
 
+export const REPLAY_PUBLIC_CACHE_CONTROL =
+  "public, max-age=60, s-maxage=3600";
+
 export function respondWithPublicProjection<T>(
   c: Context,
   result: ProjectionReadResult<T>,

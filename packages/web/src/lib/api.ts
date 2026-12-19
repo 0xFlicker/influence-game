@@ -3862,34 +3862,54 @@ export interface GamePresentation {
   messages: Array<{ id: number; entry: WsTranscriptEntry }>;
 }
 
+function extractStaticWatchPlayerIdentity(player: GameWatchPlayer) {
+  return {
+    persona: player.persona,
+    ...(player.personaKey !== undefined && { personaKey: player.personaKey }),
+    ...(player.avatarUrl !== undefined && { avatarUrl: player.avatarUrl }),
+    ...(player.currentAgent !== undefined && { currentAgent: player.currentAgent }),
+    ...(player.modelPreference !== undefined && { modelPreference: player.modelPreference }),
+  };
+}
+
+function hydrateCompactFramePlayers(
+  frames: GameWatchReplayFrame[],
+  identityPlayers: readonly GameWatchPlayer[],
+): GameWatchReplayFrame[] {
+  if (!frames.length || !identityPlayers.length) return frames;
+  const staticIdentityById = new Map(
+    identityPlayers.map((player) => [player.id, extractStaticWatchPlayerIdentity(player)] as const),
+  );
+  return frames.map((frame) => ({
+    ...frame,
+    players: frame.players.map((player) => {
+      if (player.persona !== undefined) return player;
+      const identity = staticIdentityById.get(player.id);
+      if (!identity) return player;
+      return {
+        ...identity,
+        id: player.id,
+        name: player.name,
+        status: player.status,
+        shielded: player.shielded,
+        ...(player.pressureStatus !== undefined && { pressureStatus: player.pressureStatus }),
+        ...(player.exposeScore !== undefined && { exposeScore: player.exposeScore }),
+      };
+    }),
+  }));
+}
+
 export function hydrateCompactGamePresentation(presentation: GamePresentation): GamePresentation {
   if (!presentation.frames.length || !presentation.watchState?.players?.length) return presentation;
-  const staticIdentityById = new Map(
-    presentation.watchState.players.map((player) => {
-      const { status: _status, shielded: _shielded, pressureStatus: _pressureStatus, exposeScore: _exposeScore, ...identity } = player;
-      return [player.id, identity] as const;
-    }),
-  );
   return {
     ...presentation,
-    frames: presentation.frames.map((frame) => ({
-      ...frame,
-      players: frame.players.map((player) => {
-        if (player.persona !== undefined) return player;
-        const identity = staticIdentityById.get(player.id);
-        if (!identity) return player;
-        return {
-          ...identity,
-          id: player.id,
-          name: player.name,
-          status: player.status,
-          shielded: player.shielded,
-          ...(player.pressureStatus !== undefined && { pressureStatus: player.pressureStatus }),
-          ...(player.exposeScore !== undefined && { exposeScore: player.exposeScore }),
-        };
-      }),
-    })),
+    frames: hydrateCompactFramePlayers(presentation.frames, presentation.watchState.players),
   };
+}
+
+export function hydrateCompactReplayWatchFrames(frames: GameWatchReplayFrame[]): GameWatchReplayFrame[] {
+  if (frames.length <= 1 || !frames[0]?.players?.length) return frames;
+  return hydrateCompactFramePlayers(frames, frames[0].players);
 }
 
 export async function getGamePresentation(id: string, afterSequence: number, signal?: AbortSignal): Promise<GamePresentation> {
@@ -3912,10 +3932,12 @@ export async function getGameReplayWatchFrames(
   if (options.presentationOnly !== undefined) {
     params.set("presentationOnly", String(options.presentationOnly));
   }
+  params.set("compact", "1");
   const query = params.size === 0 ? "" : `?${params.toString()}`;
-  return apiFetch(`/api/games/${id}/replay-watch-frames${query}`, {
+  const frames = await apiFetch<GameWatchReplayFrame[]>(`/api/games/${id}/replay-watch-frames${query}`, {
     signal: options.signal,
   });
+  return hydrateCompactReplayWatchFrames(frames);
 }
 
 // ---------------------------------------------------------------------------
