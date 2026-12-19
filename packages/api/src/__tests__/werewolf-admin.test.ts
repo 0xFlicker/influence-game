@@ -422,7 +422,7 @@ test("admin Werewolf listing reports joinedPlayers for waiting lobbies", async (
     { id: "open-wolf", slug: "open-wolf", gameKind: "werewolf", status: "waiting", maxPlayers: 6, config: "{}" },
     { id: "full-wolf", slug: "full-wolf", gameKind: "werewolf", status: "waiting", maxPlayers: 2, config: "{}" },
   ]);
-  const houseCharacter = (name: string) => ({ name, gender: "nonbinary" as const, personality: "Calm", backstory: "Local", strategy: "Listen" });
+  const houseCharacter = (name: string) => ({ name, personality: "Calm", personaKey: "cautious", backstory: "Local", strategy: "Listen", avatarUrl: null });
   await db.insert(schema.werewolfLobbySeats).values([
     { id: "seat-1", gameId: "open-wolf", houseCharacter: houseCharacter("Alice") },
     { id: "seat-2", gameId: "full-wolf", houseCharacter: houseCharacter("Bob") },
