@@ -5,6 +5,7 @@ import type {
 } from "../api";
 import type { WerewolfWatchWindow } from "@influence/engine/werewolf/watch-contract";
 import type { WerewolfThinking } from "@influence/engine/werewolf/thinking";
+import type { PuzzlerSource } from "../puzzler-api";
 import type { VisualWatchData } from "../../app/games/[slug]/components/visual-watch-model";
 
 export type InfluenceExportGame = Pick<
@@ -14,7 +15,7 @@ export type InfluenceExportGame = Pick<
 export type ReplaySource =
   | {
       kind: "influence";
-      projectionVersion?: 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11;
+      projectionVersion?: 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12;
       game: InfluenceExportGame;
       messages: TranscriptEntry[];
       frames: GameWatchReplayFrame[];
@@ -26,6 +27,11 @@ export type ReplaySource =
       title?: string;
       windows: WerewolfWatchWindow[];
       thoughts: WerewolfThinking["entries"];
+    }
+  | {
+      kind: "puzzler";
+      title?: string;
+      puzzlerSource: PuzzlerSource;
     };
 export interface ReadReplayJsonInit {
   method?: "GET" | "POST";

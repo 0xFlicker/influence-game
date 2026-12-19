@@ -2,7 +2,9 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { stockVoiceById, type VoiceAssignment } from "@influence/engine/voice-catalog";
+import { invalidateStudioTasks } from "@/lib/production-studio-tasks";
 import { useAdminSession } from "../admin-session";
+import { StudioSelect } from "./studio-select";
 import styles from "./workspace.module.css";
 
 type GeminiDeliveryMode = "flex" | "batch" | "flex_fallback" | "standard";
@@ -86,7 +88,13 @@ export function AudioGenerationPanel({ root }: { root: string }) {
   const preview = useQuery({
     queryKey: ["admin", session.scope, `${root}/audio`],
     queryFn: ({ signal }) => session.read<Preview>(`${root}/audio`, signal),
-    refetchInterval: query => query.state.data?.tracks.some(track => ["queued", "running"].includes(track.status)) ? 3000 : false,
+    refetchInterval: (query) =>
+      query.state.error
+        ? false
+        : query.state.data?.tracks.some(track => ["queued", "running"].includes(track.status))
+          ? 3000
+          : false,
+    refetchIntervalInBackground: false,
   });
 
   async function generate(trackId?: string) {
@@ -99,8 +107,11 @@ export function AudioGenerationPanel({ root }: { root: string }) {
         trackId ? `${root}/audio/${trackId}/retry` : `${root}/audio`,
         trackId ? modePayload : { previewHash: preview.data.previewHash, ...modePayload },
       );
-      await client.invalidateQueries({ queryKey: ["admin", session.scope, `${root}/audio`] });
-      await client.invalidateQueries({ predicate: query => query.queryKey[0] === "admin" && query.queryKey[1] === session.scope && String(query.queryKey[2]).endsWith(":generated-audio") });
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ["admin", session.scope, `${root}/audio`] }),
+        client.invalidateQueries({ predicate: query => query.queryKey[0] === "admin" && query.queryKey[1] === session.scope && String(query.queryKey[2]).endsWith(":generated-audio") }),
+        invalidateStudioTasks(client, session.scope),
+      ]);
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Audio request failed"); }
     finally { setBusy(false); }
   }
@@ -110,7 +121,10 @@ export function AudioGenerationPanel({ root }: { root: string }) {
     setBusy(true); setError(null);
     try {
       await session.execute(`operation:${root}/audio:resume`, `${root}/audio/resume`, { ownerEpoch: preview.data.resumeOwnerEpoch });
-      await client.invalidateQueries({ queryKey: ["admin", session.scope, `${root}/audio`] });
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ["admin", session.scope, `${root}/audio`] }),
+        invalidateStudioTasks(client, session.scope),
+      ]);
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Game could not resume"); }
     finally { setBusy(false); }
   }
@@ -138,21 +152,16 @@ export function AudioGenerationPanel({ root }: { root: string }) {
       </p>
       <p>Voices freeze when generation starts. Existing clips are kept when retrying.</p>
       {showModeSelector && (
-        <label className={styles.settingField}>
-          Gemini TTS mode
-          <select
-            aria-label="Gemini TTS delivery mode"
-            value={deliveryMode}
-            disabled={busy}
-            onChange={(event) => setDeliveryMode(event.target.value as GeminiDeliveryMode)}
-          >
-            {(Object.keys(GEMINI_MODE_LABELS) as GeminiDeliveryMode[]).map((mode) => (
-              <option key={mode} value={mode}>
-                {GEMINI_MODE_LABELS[mode]}
-              </option>
-            ))}
-          </select>
-        </label>
+        <StudioSelect
+          label="Gemini TTS delivery mode"
+          value={deliveryMode}
+          disabled={busy}
+          onChange={(value) => setDeliveryMode(value as GeminiDeliveryMode)}
+          options={(Object.keys(GEMINI_MODE_LABELS) as GeminiDeliveryMode[]).map((mode) => ({
+            value: mode,
+            label: GEMINI_MODE_LABELS[mode],
+          }))}
+        />
       )}
       {data.tracks.length ? data.tracks.map(track => {
         const counts = track.clipCounts;

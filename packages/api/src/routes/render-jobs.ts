@@ -13,7 +13,7 @@ import {renderExecutionConfig,isLocalRenderExecution,localRendererDigest,type Re
 import {isAuthorizedPostgameMediaWorker} from "../services/postgame-media-worker-auth.js";
 import {parseJsonBody} from "../lib/parse-json-body.js";
 import {parseRenderMonitorQuery,readRenderMonitor} from "../services/render-job-monitor.js";
-import { cancelRenderJob, claimRenderJob, failRenderJob, heartbeatRenderJob, ordinaryRenderFilter,
+import { cancelRenderJob, claimRenderJob, computeRenderJobAttemptCostMicrousd, failRenderJob, finalizeRenderJobHold, heartbeatRenderJob, ordinaryRenderFilter,
   inputTargets, outputTarget, queueRenderJob, renderExecutionToken, renderJob, RenderJobError, renderJobView,retryRenderJob,requestRenderFinalization,verifyPendingRenderById } from "../services/render-jobs.js";
 
 const CANONICAL_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -55,8 +55,12 @@ export function createRenderJobRoutes(db:DrizzleDB,config:{execution?:RenderExec
     const body:unknown=await parseJsonBody(c,"local-render-assignment");
     if(!body||typeof body!=="object"||Object.keys(body).join()!=="rendererDigest"||!("rendererDigest" in body)||typeof body.rendererDigest!=="string")return c.json({error:"Invalid renderer identity"},400);
     if(body.rendererDigest!==localRendererDigest())return c.json({error:"Local renderer source identity differs"},409);
-    await db.update(schema.renderJobs).set({state:"failed",failure:"renderer_unavailable",updatedAt:new Date().toISOString()}).where(and(
-      ordinaryRenderFilter(db),eq(schema.renderJobs.workload,"studio-export"),eq(schema.renderJobs.state,"queued"),isNull(schema.renderJobs.batchId),ne(schema.renderJobs.rendererDigest,body.rendererDigest)));
+    const obsoleteAt = new Date();
+    const obsoleteRows = await db.update(schema.renderJobs).set({state:"failed",failure:"renderer_unavailable",finishedAt:obsoleteAt,updatedAt:obsoleteAt.toISOString()}).where(and(
+      ordinaryRenderFilter(db),eq(schema.renderJobs.workload,"studio-export"),eq(schema.renderJobs.state,"queued"),isNull(schema.renderJobs.batchId),ne(schema.renderJobs.rendererDigest,body.rendererDigest))).returning();
+    for (const obsolete of obsoleteRows) {
+      await finalizeRenderJobHold(db, obsolete, "failed", obsoleteAt);
+    }
     const [row]=await db.select().from(schema.renderJobs).where(and(ordinaryRenderFilter(db),eq(schema.renderJobs.workload,"studio-export"),eq(schema.renderJobs.state,"queued"),
       eq(schema.renderJobs.rendererDigest,body.rendererDigest),isNull(schema.renderJobs.batchId))).orderBy(asc(schema.renderJobs.createdAt),asc(schema.renderJobs.id)).limit(1);
     return c.json({assignment:row?{jobId:row.id,executionId:row.executionId,rendererDigest:row.rendererDigest,token:renderExecutionToken(row.id,row.executionId)}:null});
@@ -64,9 +68,9 @@ export function createRenderJobRoutes(db:DrizzleDB,config:{execution?:RenderExec
   app.use("/api/admin/renders/*",requireAuth(db),async(c,next)=> {
     c.header("Cache-Control","private, no-store");
     const {roles,permissions}=await getPermissionsForUser(db,c.get("user").id);
-    const isProducer=roles.some(r=>r==="producer"||r==="sysop");
+    const isProducer=roles.includes("producer");
     const hasCompetitions=permissions.includes("manage_competitions");
-    if(!isProducer && !hasCompetitions) return c.json({error:"Producer or Sysop role required"},403);
+    if(!isProducer && !hasCompetitions) return c.json({error:"Producer role required"},403);
     c.set("renderIsProducer",isProducer);
     c.set("renderHasCompetitions",hasCompetitions);
     await next();
@@ -104,7 +108,9 @@ export function createRenderJobRoutes(db:DrizzleDB,config:{execution?:RenderExec
     return c.json(await claimRenderJob(db,c.req.param("id"),String(body.workerId),String(body.rendererDigest),String(body.executionId)));
   });
   app.get("/api/internal/renders/:id/media",async c=> {
-    const row=await renderJob(db,c.req.param("id")),input=await readJson(row.input);
+    const row=await renderJob(db,c.req.param("id"));
+    if(!row.input)throw new RenderJobError("Render media lease is not active");
+    const input=await readJson(row.input);
     if(input.workload==="trailer") {
       if(!["rendering","uploading"].includes(row.state)||!row.leaseExpiresAt||row.leaseExpiresAt<=new Date().toISOString())throw new RenderJobError("Render media lease is not active");
       const media=await readTrailerRenderMedia(db,row.gameId,row.sourceRenderVersion,c.req.query("path")??"");
@@ -135,13 +141,26 @@ export function createRenderJobRoutes(db:DrizzleDB,config:{execution?:RenderExec
     const b=await c.req.json();await failRenderJob(db,c.req.param("id"),String(b.leaseToken));return c.json({ok:true});
   });
   app.post("/api/internal/renders/:id/trailer/:operation",async c=> {
-    const row=await renderJob(db,c.req.param("id")),input=await readJson(row.input),operation=c.req.param("operation");
+    const row=await renderJob(db,c.req.param("id"));
+    if(!row.input)throw new RenderJobError("Trailer execution is not active");
+    const input=await readJson(row.input),operation=c.req.param("operation");
     if(input.workload!=="trailer"||!["rendering","uploading"].includes(row.state)||!row.leaseExpiresAt||row.leaseExpiresAt<new Date().toISOString()
       || !["heartbeat","progress","upload-targets","finalize","failure"].includes(operation)) throw new RenderJobError("Trailer execution is not active");
     const response=await trailers.request(new URL(`/api/internal/postgame-media/${encodeURIComponent(input.gameId)}/${operation}`,c.req.url),{
       method:"POST",headers:{"Content-Type":"application/json",Authorization:`Bearer ${process.env.POSTGAME_MEDIA_WORKER_TOKEN}`},body:await c.req.text()});
-    if(response.ok && operation==="finalize") await db.update(schema.renderJobs).set({state:"succeeded",progress:100,leaseExpiresAt:null,updatedAt:new Date().toISOString()})
-      .where(and(eq(schema.renderJobs.id,row.id),eq(schema.renderJobs.state,"rendering")));
+    if(response.ok && operation==="finalize") {
+      await db.transaction(async tx => {
+        const finishedAt = new Date();
+        const attemptCost = computeRenderJobAttemptCostMicrousd(row, finishedAt);
+        const [updated] = await tx.update(schema.renderJobs).set({
+          state:"succeeded",progress:100,leaseExpiresAt:null,finishedAt,
+          costMicrousd:(row.costMicrousd ?? 0) + attemptCost,updatedAt:finishedAt.toISOString(),
+        }).where(and(eq(schema.renderJobs.id,row.id),eq(schema.renderJobs.state,"rendering"))).returning();
+        if (updated) {
+          await finalizeRenderJobHold(tx, row, "succeeded", finishedAt);
+        }
+      });
+    }
     return new Response(response.body,{status:response.status,headers:response.headers});
   });
   return app;

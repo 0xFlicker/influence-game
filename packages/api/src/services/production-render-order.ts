@@ -5,61 +5,231 @@ import {decodeRenderInput,type RenderFile} from "@influence/engine/render-job";
 import {decodeProductionExport,stableProductionJson,type ProductionExportDescriptor} from "@influence/engine/production-moments/export";
 import {schema,type DrizzleDB} from "../db/index.js";
 import {getPermissionsForUser} from "../db/rbac.js";
-import {readJson,loadPayloads} from "./payload-storage.js";
-import {validateProductionSelection} from "./production-export-selection.js";
+import {readJson,loadPayloads,storeJson} from "./payload-storage.js";
+import {validateProductionSelection,StudioInputError} from "./production-export-selection.js";
 import {readAudioPublication,readPublishedAudioBytes} from "./audio-publication.js";
 import {decodeWerewolfProductionSnapshot,readWerewolfProductionMedia,readWerewolfProductionCharacter} from "./werewolf-production-source.js";
 import {decodePuzzlerProductionSnapshot,readPuzzlerProductionMedia,PuzzlerProductionSourceError} from "./puzzler/production-source.js";
-import {createRenderJob,ordinaryRenderFilter,queueRenderJob,renderJobView,RenderJobError} from "./render-jobs.js";
+import {InfluenceProductionSourceError} from "./influence-production-source.js";
+import {WerewolfGameError} from "./werewolf-games.js";
+import {configuredAsyncJobsQueueUrl,fireAndForgetAsyncJob} from "./cloud-job-dispatcher.js";
+import {createPreparingRenderJob,ordinaryRenderFilter,queueRenderJob,renderJob,renderJobView,RenderJobError} from "./render-jobs.js";
+import {
+  estimateRenderOrderQuote,
+  releaseActiveCreditHoldForTarget,
+  renderJobHoldKey,
+  reserveCreditHold,
+} from "./credit-metering.js";
 
 export const renderOrderHash=(value:unknown)=>createHash("sha256").update(stableProductionJson(value)).digest("hex");
 export async function findProductionRenderOrder(db:DrizzleDB,userId:string,requestKey:string,requestHash:string) {
   const [row]=await db.select().from(schema.renderJobs).where(and(ordinaryRenderFilter(db),eq(schema.renderJobs.requestedBy,userId),eq(schema.renderJobs.requestKey,requestKey)));
   if(!row)return null;
-  const input=await readJson(row.input);
-  if(!("preparation" in input)||input.preparation.requestHash!==requestHash)throw new RenderJobError("Idempotency key already used for a different render");
-  return row;
+  if(row.input) {
+    const input=await readJson(row.input);
+    if(!("preparation" in input)||input.preparation.requestHash!==requestHash)throw new RenderJobError("Idempotency key already used for a different render");
+    return row;
+  }
+  if(row.prepareInput) {
+    const prepare=await readJson(row.prepareInput);
+    if(prepare.requestHash!==requestHash)throw new RenderJobError("Idempotency key already used for a different render");
+    return row;
+  }
+  throw new RenderJobError("Idempotency key already used for a different render");
 }
-/** Freeze all source metadata into the existing private input document before accepting work. */
+
+function sanitizePrepareFailure(error: unknown): string {
+  if (
+    error instanceof StudioInputError
+    || error instanceof WerewolfGameError
+    || error instanceof InfluenceProductionSourceError
+    || error instanceof PuzzlerProductionSourceError
+    || error instanceof RenderJobError
+  ) {
+    return error.message.slice(0, 500) || "preparation_failed";
+  }
+  return "preparation_failed";
+}
+
+export type RenderPrepareOutcome =
+  | { outcome: "idle" }
+  | { outcome: "prepared"; state: "uploading_inputs" | "queued" }
+  | { outcome: "aborted" }
+  | { outcome: "failed"; failure: string };
+
+/**
+ * Durable async render preparation worker (`HouseJobWorker` 15m Lambda or local fallback).
+ * Validates the complete selection, loads audio publication, persists the frozen
+ * `preparation` input document via `payloadColumn`, and transitions `preparing` to
+ * `uploading_inputs` (if local recording files are needed) or `queued` + `render_dispatch`.
+ */
+export async function prepareRenderOrderJob(
+  db: DrizzleDB,
+  jobId: string,
+  options: { signal?: AbortSignal } = {},
+): Promise<RenderPrepareOutcome> {
+  const [row] = await db.select().from(schema.renderJobs).where(and(eq(schema.renderJobs.id, jobId), ordinaryRenderFilter(db)));
+  if (!row || row.state !== "preparing" || !row.prepareInput) {
+    return { outcome: "idle" };
+  }
+  const failJob = async (failure: string): Promise<RenderPrepareOutcome> => {
+    await db.transaction(async tx => {
+      const finishedAt = new Date();
+      const [updated] = await tx.update(schema.renderJobs)
+        .set({
+          state: "failed",
+          failure,
+          finishedAt,
+          costMicrousd: row.costMicrousd ?? 0,
+          updatedAt: finishedAt.toISOString(),
+        })
+        .where(and(
+          eq(schema.renderJobs.id, row.id),
+          eq(schema.renderJobs.executionId, row.executionId),
+          eq(schema.renderJobs.state, "preparing"),
+        ))
+        .returning({ id: schema.renderJobs.id });
+      if (updated) {
+        await releaseActiveCreditHoldForTarget(tx, "render_export", row.id);
+      }
+    });
+    return { outcome: "failed", failure };
+  };
+  try {
+    options.signal?.throwIfAborted();
+    const prepareInput = await readJson(row.prepareInput);
+    const { descriptor, source } = await validateProductionSelection(db, row.gameId, prepareInput.descriptor);
+    options.signal?.throwIfAborted();
+    if (!descriptor.momentIds.length) throw new RenderJobError("Selected cut is empty", 400);
+    const files = prepareInput.files;
+    const imports = descriptor.recordings.filter(r => !r.versionId);
+    const hashes = new Set(imports.map(r => r.sha256));
+    if (files.length !== hashes.size || files.some(f => f.path !== `assets/${f.sha256}` || !hashes.has(f.sha256))) {
+      throw new RenderJobError("Upload files must match the selected imported recordings", 400);
+    }
+    const thinking = typeof descriptor.sourceSnapshot.thinking === "boolean"
+      ? descriptor.sourceSnapshot.thinking
+      : descriptor.selection.thinking;
+    const audio = await readAudioPublication(
+      db,
+      row.gameId,
+      descriptor.audience,
+      thinking,
+      true,
+      descriptor.recordings.flatMap(r => r.versionId ? [r.versionId] : []),
+    );
+    options.signal?.throwIfAborted();
+    // An internal complete page uses the same loader/compiler as the paged CLI.
+    const page = source.snapshot.gameKind === "werewolf" && "window" in source
+      ? { ...source, permittedMedia: undefined, annotations: [], nextCursor: null }
+      : source.snapshot.gameKind === "puzzler" && "puzzlerSource" in source
+        ? { ...source, annotations: [], nextOffset: null }
+        : { ...source, annotations: [], nextSequence: null, nextMessageOffset: null, nextCatalogOffset: null, nextThoughtOffset: null, nextVisualOffset: null };
+    const input = decodeRenderInput({
+      version: 1,
+      workload: "studio-export",
+      selectionHash: descriptor.hash,
+      files,
+      preparation: { descriptor, source: page, audio, requestHash: prepareInput.requestHash },
+    });
+    const storedInput = await storeJson(input);
+    options.signal?.throwIfAborted();
+    const nextState = files.length > 0 ? "uploading_inputs" as const : "queued" as const;
+    const [updated] = await db.update(schema.renderJobs)
+      .set({ input: storedInput, state: nextState, failure: null, updatedAt: new Date().toISOString() })
+      .where(and(
+        eq(schema.renderJobs.id, row.id),
+        eq(schema.renderJobs.executionId, row.executionId),
+        eq(schema.renderJobs.state, "preparing"),
+      ))
+      .returning();
+    if (!updated) {
+      return { outcome: "idle" };
+    }
+    if (nextState === "queued") {
+      fireAndForgetAsyncJob("render_dispatch", updated.id);
+    }
+    return { outcome: "prepared", state: nextState };
+  } catch (error) {
+    if (options.signal?.aborted) {
+      return { outcome: "aborted" };
+    }
+    return failJob(sanitizePrepareFailure(error));
+  }
+}
+
+/**
+ * Admit a render order quickly in `preparing` state (avoiding 60s API Gateway
+ * timeout on large games) and delegate heavy selection/audio preparation to the
+ * durable `render_prepare` async worker (or run inline locally when SQS is not
+ * configured).
+ */
 export async function orderProductionRender(db:DrizzleDB,userId:string,gameId:string,args:{descriptor:unknown;requestKey:string;files?:RenderFile[]},
-  options:{execution?:RenderExecution;requestHash?:string}={}) {
-  const decodedDescriptor=decodeProductionExport(args.descriptor);
+  options:{execution?:RenderExecution;requestHash?:string;studioSessionId?:string}={}) {
+  let descriptor: ProductionExportDescriptor;
+  try { descriptor = decodeProductionExport(args.descriptor); }
+  catch (error) { throw new RenderJobError(error instanceof Error ? error.message : "Invalid production selection", 400); }
   const access=await getPermissionsForUser(db,userId);
-  const isProducer=access.roles.some(r=>r==="producer"||r==="sysop");
+  const isProducer=access.roles.includes("producer");
   const hasCompetitions=access.permissions.includes("manage_competitions");
-  if(decodedDescriptor.gameKind==="puzzler") {
+  if(descriptor.gameKind==="puzzler") {
     if(!hasCompetitions)throw new RenderJobError("Competition management permission required",404);
   } else if(!isProducer) {
     throw new RenderJobError("Current producer access required",404);
   }
-  if(decodedDescriptor.gameId!==gameId)throw new RenderJobError("Selection belongs to another game",400);
+  if(descriptor.gameId!==gameId)throw new RenderJobError("Selection belongs to another game",400);
   const requestHash=options.requestHash ?? renderOrderHash(args);
   const existing=await findProductionRenderOrder(db,userId,args.requestKey,requestHash);
   if(existing) {
-    const input=await readJson(existing.input);
-    return existing.state==="uploading_inputs"&&input.workload==="studio-export"&&!input.files.length?queueRenderJob(db,existing.id):renderJobView(existing);
+    if(existing.state==="preparing") {
+      if(configuredAsyncJobsQueueUrl()) {
+        fireAndForgetAsyncJob("render_prepare", existing.id);
+        return renderJobView(existing);
+      }
+      await prepareRenderOrderJob(db, existing.id);
+      return renderJobView(await renderJob(db, existing.id));
+    }
+    if(existing.state==="uploading_inputs" && existing.input) {
+      const input=await readJson(existing.input);
+      if(input.workload==="studio-export"&&!input.files.length)return queueRenderJob(db,existing.id);
+    }
+    return renderJobView(existing);
   }
   const execution=options.execution ?? renderExecutionConfig();
   if(!studioRenderEnabled(execution))throw new RenderJobError("Cloud exports are not selected for this environment");
   const digest=renderWorkerDigest(execution);
   if(!digest)throw new RenderJobError("Render worker image has not been admitted");
-  const {descriptor,source}=await validateProductionSelection(db,gameId,args.descriptor);
   if(!descriptor.momentIds.length)throw new RenderJobError("Selected cut is empty",400);
   const files=args.files ?? [],imports=descriptor.recordings.filter(r=>!r.versionId);
   const hashes=new Set(imports.map(r=>r.sha256));
   if(files.length!==hashes.size||files.some(f=>f.path!==`assets/${f.sha256}`||!hashes.has(f.sha256)))throw new RenderJobError("Upload files must match the selected imported recordings",400);
-  const thinking=typeof descriptor.sourceSnapshot.thinking==="boolean" ? descriptor.sourceSnapshot.thinking:descriptor.selection.thinking;
-  const audio=await readAudioPublication(db,gameId,descriptor.audience,thinking,true,descriptor.recordings.flatMap(r=>r.versionId?[r.versionId]:[]));
-  // An internal complete page uses the same loader/compiler as the paged CLI.
-  const page=source.snapshot.gameKind==="werewolf"&&"window" in source
-    ? {...source,permittedMedia:undefined,annotations:[],nextCursor:null}
-    : source.snapshot.gameKind==="puzzler"&&"puzzlerSource" in source
-      ? {...source,annotations:[],nextOffset:null}
-      : {...source,annotations:[],nextSequence:null,nextMessageOffset:null,nextCatalogOffset:null,nextThoughtOffset:null,nextVisualOffset:null};
-  const input=decodeRenderInput({version:1,workload:"studio-export",selectionHash:descriptor.hash,files,
-    preparation:{descriptor,source:page,audio,requestHash}});
-  const job=await createRenderJob(db,{gameId,userId,requestKey:args.requestKey,rendererDigest:digest,input});
-  return files.length ? renderJobView(job):queueRenderJob(db,job.id);
+  const quote = estimateRenderOrderQuote({ momentCount: descriptor.momentIds.length, workload: "studio-export" });
+  const job = await db.transaction(async tx => {
+    const created = await createPreparingRenderJob(tx,{
+      gameId,
+      userId,
+      requestKey:args.requestKey,
+      rendererDigest:digest,
+      prepareInput:{version:1,descriptor,files,requestHash},
+    });
+    await reserveCreditHold(tx, {
+      idempotencyKey: renderJobHoldKey(created.id, created.executionId),
+      userId,
+      studioSessionId: options.studioSessionId ?? null,
+      gameId,
+      operationKind: "render_export",
+      targetId: created.id,
+      holdMillicredits: quote.maxHoldMillicredits,
+      isProducer: true,
+    });
+    return created;
+  });
+  if(configuredAsyncJobsQueueUrl()) {
+    fireAndForgetAsyncJob("render_prepare", job.id);
+    return renderJobView(job);
+  }
+  await prepareRenderOrderJob(db, job.id);
+  return renderJobView(await renderJob(db, job.id));
 }
 
 function binaryImageContentType(bytes:Uint8Array) {

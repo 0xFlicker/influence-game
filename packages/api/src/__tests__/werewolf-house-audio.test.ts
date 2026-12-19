@@ -92,7 +92,8 @@ test("refresh retains old publication on failure, reuses players, and atomically
   expect(privateClip).toBeDefined();
   expect(await readPublishedAudioBytes(db,id,privateClip.versionId,"mystery",false)).toBeNull();
   const priorClip=(await db.select().from(schema.gameAudioClips).where(eq(schema.gameAudioClips.activeVersionId,pinned.versionId)))[0]!;
-  await db.update(schema.gameAudioClips).set({recipeHash:"mismatched-recipe"}).where(eq(schema.gameAudioClips.id,priorClip.id));
+  // Phase 2 pin-safety binds versions by immutable sourceHash rather than mutable recipeHash.
+  await db.update(schema.gameAudioClips).set({sourceHash:"mismatched-source"}).where(eq(schema.gameAudioClips.id,priorClip.id));
   expect(await readPublishedAudioBytes(db,id,pinned.versionId,"omniscient",true)).toBeNull();
   expect((await db.select().from(schema.werewolfEvents).orderBy(schema.werewolfEvents.sequence)).map(row => row.event)).toEqual(events);
   expect((await db.select().from(schema.games).where(eq(schema.games.id, id)))[0]!.status).toBe("completed");

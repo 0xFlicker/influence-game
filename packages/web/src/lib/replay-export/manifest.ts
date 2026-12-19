@@ -1,3 +1,4 @@
+import type { ProductionFrameRange } from "@influence/engine/production-moments/settings";
 import { assertNoPrivateFields } from "./source";
 import type { ExportCue } from "./cues";
 import type { CompiledTiming, TimingProfile } from "./timing";
@@ -41,6 +42,27 @@ export interface ReplayManifest {
   revision: string;
   dirty: boolean;
 }
+export function clampPresentationRange(
+  totalFrames: number,
+  range?: ProductionFrameRange,
+): ProductionFrameRange {
+  if (!Number.isSafeInteger(totalFrames) || totalFrames < 1) {
+    throw new Error("Replay timeline must contain at least one frame");
+  }
+  if (!range) return { fromFrame: 0, untilFrame: totalFrames };
+  if (
+    !Number.isSafeInteger(range.fromFrame) ||
+    !Number.isSafeInteger(range.untilFrame) ||
+    range.fromFrame < 0 ||
+    range.untilFrame <= range.fromFrame
+  ) {
+    throw new Error("Invalid presentation frame range");
+  }
+  const untilFrame = Math.min(totalFrames, Math.max(1, range.untilFrame));
+  const fromFrame = Math.min(untilFrame - 1, Math.max(0, range.fromFrame));
+  return { fromFrame, untilFrame };
+}
+
 export function cueIndexAt(
   timeline: readonly CompiledTiming[],
   timeMs: number,
@@ -132,6 +154,16 @@ export function validateManifest(value: ReplayManifest): void {
     value.audio.durationMs < boundary
   )
     throw new Error("Invalid bundle duration");
+  const totalFrames = Math.ceil((value.audio.durationMs * value.fps) / 1000);
+  if (
+    !value.range ||
+    !Number.isSafeInteger(value.range.fromFrame) ||
+    !Number.isSafeInteger(value.range.untilFrame) ||
+    value.range.fromFrame < 0 ||
+    value.range.untilFrame <= value.range.fromFrame ||
+    value.range.untilFrame > totalFrames
+  )
+    throw new Error("Invalid bundle frame range");
   for (const clip of value.audio.clips)
     if (
       !value.assets[clip.asset] ||

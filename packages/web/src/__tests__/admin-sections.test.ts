@@ -35,7 +35,9 @@ describe("admin section routes", () => {
     expect(route.label).toBe("Render jobs");
     expect(permitsAdminEntry(route,{roles:[],permissions:["view_admin"]})).toBeFalse();
     expect(permitsAdminEntry(route,{roles:["producer"],permissions:[]})).toBeTrue();
-    expect(permitsAdminEntry(route,{roles:["sysop"],permissions:[]})).toBeTrue();
+    expect(permitsAdminEntry(route,{roles:["sysop"],permissions:[]})).toBeFalse();
+    expect(permitsAdminEntry({access:"producer"},{roles:["sysop"],permissions:[]})).toBeFalse();
+    expect(permitsAdminEntry({access:"production"},{roles:["sysop"],permissions:[]})).toBeFalse();
     expect(adminRoute("/admin/production")?.label).toBe("Production");
   });
 });

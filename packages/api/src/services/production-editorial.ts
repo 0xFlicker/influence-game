@@ -49,9 +49,9 @@ export async function productionEditorial(db:DrizzleDB,userId:string,name:Editor
       roles = access.roles;
       permissions = access.permissions;
     } catch {return fail("unavailable","Production authorization is temporarily unavailable");}
-    const isProducer = roles.some(role=>role==="producer" || role==="sysop");
+    const isProducer = roles.includes("producer");
     const hasCompetitionAccess = permissions.includes("manage_competitions");
-    if(!isProducer && !hasCompetitionAccess) return fail("unavailable","Current Producer or Sysop role required");
+    if(!isProducer && !hasCompetitionAccess) return fail("unavailable","Current Producer role required");
     // Pre-materialize completed unpinned Puzzler sources (e.g. `public` audience)
     // outside the read-only transaction so freshly completed matches do not fail.
     if (name === "read_production_moments" && args.snapshot === undefined) {
@@ -73,7 +73,7 @@ export async function productionEditorial(db:DrizzleDB,userId:string,name:Editor
         if (source.catalog.gameKind === "puzzler") {
           if (!hasCompetitionAccess) return fail("unavailable","Competition management permission required");
         } else if (!isProducer) {
-          return fail("unavailable","Current Producer or Sysop role required");
+          return fail("unavailable","Current Producer role required");
         }
         const thinking=args.thinking as boolean;
         const catalog={...source.catalog,moments:source.catalog.moments.filter(moment=>thinking || moment.kind!=="thinking")};
@@ -122,7 +122,7 @@ export async function productionEditorial(db:DrizzleDB,userId:string,name:Editor
           for(const moment of moments) {
             const content=productionMomentContent(source,moment),clip=clips.get(moment.id);
             if(!content.text) {
-              if(["speech","thinking","ballot","scene","outcome","result"].includes(moment.kind) || (catalog.gameKind === "puzzler" && moment.kind === "action")) unverifiable++;
+              if(["speech","diary","thinking","ballot","scene","outcome","result"].includes(moment.kind) || (catalog.gameKind === "puzzler" && moment.kind === "action")) unverifiable++;
               continue;
             }
             eligible++;

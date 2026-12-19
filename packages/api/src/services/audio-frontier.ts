@@ -6,7 +6,17 @@ export async function audioReadySequence(
   gameId: string,
   gameConfig?: string | Record<string, unknown>,
 ): Promise<number | null> {
-  const [row] = await db.select({ ready: schema.gameAudioTracks.readyEventSequence }).from(schema.gameAudioTracks).where(and(eq(schema.gameAudioTracks.gameId, gameId), eq(schema.gameAudioTracks.active, true), or(eq(schema.gameAudioTracks.mode, "live"), eq(schema.gameAudioTracks.status, "ready"))));
+  const [row] = await db
+    .select({ ready: schema.gameAudioTracks.readyEventSequence })
+    .from(schema.gameAudioTracks)
+    .where(
+      and(
+        eq(schema.gameAudioTracks.gameId, gameId),
+        eq(schema.gameAudioTracks.active, true),
+        eq(schema.gameAudioTracks.coverage, "full"),
+        or(eq(schema.gameAudioTracks.mode, "live"), eq(schema.gameAudioTracks.status, "ready")),
+      ),
+    );
   if (row) return row.ready;
   if (gameConfig !== undefined) {
     const parsed = typeof gameConfig === "string" ? JSON.parse(gameConfig) : gameConfig;
@@ -25,6 +35,7 @@ export async function hasLiveAudioTrack(db: Pick<DrizzleDB,"select">,gameId:stri
  * Returns true when a completed game's audio publication frontier is settled
  * and safe to persist into S3 completed-game projections (`audio-*`,
  * `transcript`, `presentation`, `replay-frames-*`).
+ * A selective/sparse (`coverage === "partial"`) track NEVER settles full-game audio.
  */
 export async function isCompletedGameAudioSettled(
   db: Pick<DrizzleDB, "select">,
@@ -33,6 +44,7 @@ export async function isCompletedGameAudioSettled(
   const tracks = await db
     .select({
       mode: schema.gameAudioTracks.mode,
+      coverage: schema.gameAudioTracks.coverage,
       status: schema.gameAudioTracks.status,
       active: schema.gameAudioTracks.active,
       readyEventSequence: schema.gameAudioTracks.readyEventSequence,
@@ -47,11 +59,18 @@ export async function isCompletedGameAudioSettled(
 
   const active = tracks.find((t) => t.active);
   if (!active) {
+    if (tracks.some((t) => t.coverage === "partial")) {
+      return false;
+    }
     const parsedConfig =
       typeof game.config === "string"
         ? (JSON.parse(game.config) as { audioMode?: boolean })
         : (game.config as { audioMode?: boolean } | undefined);
     return parsedConfig?.audioMode !== true;
+  }
+
+  if (active.coverage !== "full") {
+    return false;
   }
 
   if (active.status !== "ready" || active.readyEventSequence < active.throughEventSequence) {

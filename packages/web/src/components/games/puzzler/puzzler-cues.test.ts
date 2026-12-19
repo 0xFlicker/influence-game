@@ -332,6 +332,10 @@ describe("puzzler-cues and HouseReplay manifest compilation", () => {
       ],
       timeline: compiled.timeline.slice(0, 1).map((t) => ({ ...t, key: "inf-think" })),
       audio: { clips: [], durationMs: compiled.timeline[0]!.endMs },
+      range: {
+        fromFrame: 0,
+        untilFrame: Math.max(1, Math.ceil((compiled.timeline[0]!.endMs * compiled.manifest.fps) / 1000)),
+      },
     };
     expect(() => validateManifest(influencePublicManifest)).not.toThrow();
     // Puzzler public manifest with thinking IS rejected.

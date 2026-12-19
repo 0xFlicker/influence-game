@@ -1,3 +1,4 @@
+import { buildPuzzlerExportCues } from "../../components/games/puzzler/puzzler-cues";
 import {werewolfOpening, type WerewolfOpeningCue} from "../../components/games/werewolf/werewolf-opening";
 import {
   werewolfCues,
@@ -179,6 +180,9 @@ export function buildExportCues(source: ReplaySource, options: {werewolfCatalogV
         music: werewolfMusic(cue.moment),
       };
     })];
+  }
+  if (source.kind === "puzzler") {
+    return buildPuzzlerExportCues(source.puzzlerSource, { thinking: false });
   }
   const { game, messages, frames, visual } = source;
   const scenes = buildStoryScenes(messages);

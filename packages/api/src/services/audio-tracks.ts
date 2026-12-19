@@ -1,8 +1,13 @@
 import { reserveLocalTaskAudio } from "@influence/engine";
-import { GOOGLE_TTS_MODEL } from "@influence/engine/voice-catalog";
-import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
+import type {
+  AudioClipTakeDirectionMeta,
+  SparseAudioGenerateResponse,
+  StudioAudioCoverage,
+} from "@influence/engine/production-studio-contracts";
+import { GOOGLE_TTS_MODEL, type VoiceProvider } from "@influence/engine/voice-catalog";
+import { and, asc, desc, eq, gte, inArray, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
-import { readAudioSource, audioRecipe, audioSourceHash } from "./audio-source.js";
+import { readAudioSource, audioRecipe, audioSourceHash, type AudioSourceLine } from "./audio-source.js";
 import { previewGameVoices, persistGameVoiceDefaults } from "./audio-voices.js";
 import { mapPayloadBatch, readJson, storeJson, storeBinary, readPayload } from "./payload-storage.js";
 import { sha256StableJson } from "./stable-hash.js";
@@ -33,9 +38,68 @@ import {
 } from "./audio-gemini-batch.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
+import {
+  audioTrackHoldKey,
+  estimateAudioClipsQuote,
+  findActiveCreditHoldForTarget,
+  releaseCreditHold,
+  reserveCreditHold,
+  settleCreditHold,
+  type CreditMeteringTx,
+} from "./credit-metering.js";
+import { StudioInputError } from "./production-export-selection.js";
 
 const tracks = schema.gameAudioTracks, clips = schema.gameAudioClips, versions = schema.gameAudioVersions;
 export class AudioTrackConflict extends Error {}
+
+export function estimateAudioAttemptCostMicrousd(
+  characters: number,
+  provider: VoiceProvider,
+  serviceTier?: "flex" | "standard" | "batch" | null,
+): number {
+  if (characters <= 0) return 0;
+  const deliveryMode: GeminiAudioDeliveryMode =
+    serviceTier === "standard" ? "standard" : serviceTier === "batch" ? "batch" : "flex";
+  return Math.ceil(estimateAudioClipUsd(characters, provider, deliveryMode) * 1_000_000);
+}
+
+async function finalizeAudioTrackMetering(
+  tx: CreditMeteringTx,
+  trackId: string,
+  outcome: "ready" | "failed",
+): Promise<void> {
+  const activeHold = await findActiveCreditHoldForTarget(tx, "audio_track", trackId);
+  if (!activeHold) return;
+  const [agg] = await tx
+    .select({
+      totalCost: sql<string | null>`SUM(${schema.gameAudioAttempts.costMicrousd})::bigint`,
+      pricedCount: sql<number>`COUNT(${schema.gameAudioAttempts.costMicrousd})::int`,
+      billedAttemptCount: sql<number>`COUNT(*) FILTER (WHERE ${schema.gameAudioAttempts.billableCharacters} > 0)::int`,
+      attemptCount: sql<number>`COUNT(*)::int`,
+    })
+    .from(schema.gameAudioAttempts)
+    .innerJoin(clips, eq(clips.id, schema.gameAudioAttempts.clipId))
+    .where(
+      and(
+        eq(clips.trackId, trackId),
+        gte(schema.gameAudioAttempts.createdAt, activeHold.createdAt),
+      ),
+    );
+  const attemptCount = agg?.attemptCount ?? 0;
+  const billedAttemptCount = agg?.billedAttemptCount ?? 0;
+  const pricedCount = agg?.pricedCount ?? 0;
+  const totalCost = pricedCount > 0 ? Number(agg?.totalCost ?? 0) : null;
+  if (outcome === "failed" && (attemptCount === 0 || billedAttemptCount === 0)) {
+    await releaseCreditHold(tx, { holdId: activeHold.id });
+    return;
+  }
+  const providerCostMicrousd = attemptCount === 0 ? 0 : totalCost;
+  await settleCreditHold(tx, {
+    holdId: activeHold.id,
+    providerCostMicrousd,
+    pricingSource: "audio-provider-rates-2027-01",
+  });
+}
 
 export interface AudioTrackRunOptions {
   batchClient?: GeminiBatchClient;
@@ -108,7 +172,7 @@ export async function previewAudioTrack(db: DrizzleDB, gameId: string) {
       : null,
     retryable: status === "failed" && (mode === "backfill" || active),
   }));
-  const existingBackfillId = existingRows.length === 1 && game?.status === "completed" && stored?.mode === "backfill" && stored.manifest ? stored.id : null;
+  const existingBackfillId = existingRows.length === 1 && game?.status === "completed" && stored?.mode === "backfill" && stored.coverage === "full" && stored.manifest ? stored.id : null;
   return {
     gameId,
     source,
@@ -131,7 +195,7 @@ export async function queueAudioBackfill(
   gameId: string,
   userId: string,
   previewHash: string,
-  options?: { geminiDeliveryMode?: GeminiAudioDeliveryMode },
+  options?: { geminiDeliveryMode?: GeminiAudioDeliveryMode; studioSessionId?: string },
 ) {
   const deliveryMode: GeminiAudioDeliveryMode = options?.geminiDeliveryMode ?? "flex";
   if (!isGeminiAudioDeliveryMode(deliveryMode)) {
@@ -148,16 +212,27 @@ export async function queueAudioBackfill(
     return { momentId: line.momentId, sourceHash: audioSourceHash(line), recipeHash: sha256StableJson(recipe), recipe: await storeJson(recipe) };
   });
   const modeEstimate = estimateAudioLinesUsd(preview.source.lines, preview.voices, deliveryMode);
+  const creditQuote = estimateAudioClipsQuote({
+    clips: preview.source.lines.map(line => {
+      const voice = preview.voices[line.speakerId ?? "house"]!;
+      return {
+        characters: audioCharacters(line.synthesisText),
+        provider: voice.provider,
+        deliveryMode,
+      };
+    }),
+  });
   return db.transaction(async tx => {
     const [game] = await tx.select().from(schema.games).where(eq(schema.games.id, gameId)).for("update");
     if (!game || game.status !== "completed") throw new AudioTrackConflict("Historical audio requires a completed game");
     const [prior] = await tx.select().from(tracks).where(eq(tracks.gameId, gameId));
-    if (prior?.mode === "backfill" && prior.manifest?.sha256 === manifest.sha256 && prior.voices.sha256 === voices.sha256) return prior.id;
+    if (prior?.mode === "backfill" && prior.coverage === "full" && prior.manifest?.sha256 === manifest.sha256 && prior.voices.sha256 === voices.sha256) return prior.id;
     if (prior) throw new AudioTrackConflict("A track already exists. Retry its missing clips; replacement is a separate producer action.");
     await persistGameVoiceDefaults(tx, gameId, preview.voices);
     const [track] = await tx.insert(tracks).values({
       gameId,
       mode: "backfill",
+      coverage: "full",
       geminiDeliveryMode: deliveryMode,
       voices,
       manifest,
@@ -166,11 +241,412 @@ export async function queueAudioBackfill(
       createdById: userId,
     }).returning();
     await tx.insert(clips).values(recipes.map(recipe => ({ ...recipe, trackId: track!.id })));
+    await reserveCreditHold(tx, {
+      idempotencyKey: audioTrackHoldKey(track!.id),
+      userId,
+      studioSessionId: options?.studioSessionId ?? null,
+      gameId,
+      operationKind: "audio_track",
+      targetId: track!.id,
+      holdMillicredits: creditQuote.maxHoldMillicredits,
+      isProducer: true,
+    });
     return track!.id;
   }).then((trackId) => {
     fireAndForgetAsyncJob("audio_track", trackId);
     return trackId;
   });
+}
+
+export interface QueueSparseAudioOptions {
+  requestId: string;
+  coverage: StudioAudioCoverage;
+  momentIds?: readonly string[];
+  geminiDeliveryMode?: GeminiAudioDeliveryMode;
+  studioSessionId?: string;
+}
+
+/**
+ * Sparse / selective or full completed-game audio generation.
+ * - `coverage: "partial"` creates or extends an active partial track containing only requested speakable
+ *   moment clips, reusing any already-ready `(sourceHash, recipeHash)` takes without regenerating or double-billing.
+ * - Ready clips on partial tracks publish immediately without marking full-game audio settled.
+ * - `coverage: "full"` backfills all remaining unvoiced lines and upgrades a partial track to full coverage.
+ */
+export async function queueSparseAudioGenerate(
+  db: DrizzleDB,
+  gameId: string,
+  userId: string,
+  options: QueueSparseAudioOptions,
+): Promise<Omit<SparseAudioGenerateResponse, "sessionSpend">> {
+  const deliveryMode: GeminiAudioDeliveryMode = options.geminiDeliveryMode ?? "flex";
+  if (!isGeminiAudioDeliveryMode(deliveryMode)) {
+    throw new StudioInputError("Choose a valid Gemini delivery mode (flex, batch, flex_fallback, or standard)");
+  }
+  if (options.coverage === "partial" && (!options.momentIds || options.momentIds.length === 0)) {
+    throw new StudioInputError("Partial audio coverage requires at least one momentId");
+  }
+
+  const existingPreviewTracks = await db
+    .select()
+    .from(tracks)
+    .where(eq(tracks.gameId, gameId))
+    .orderBy(desc(tracks.active), desc(tracks.createdAt));
+  const previewTrack = existingPreviewTracks[0] ?? null;
+  const source = await readAudioSource(db, gameId);
+  const voices = previewTrack ? await readJson(previewTrack.voices) : await previewGameVoices(db, gameId);
+
+  let targetLines: AudioSourceLine[];
+  if (options.coverage === "full") {
+    targetLines = source.lines;
+    if (targetLines.length === 0) {
+      throw new AudioTrackConflict("This source has no eligible spoken or thinking moments");
+    }
+  } else {
+    const requestedMomentIds = Array.from(new Set(options.momentIds!));
+    const matchedLineIds = new Set<string>();
+    for (const momentId of requestedMomentIds) {
+      const matched = source.lines.filter(
+        line => line.momentId === momentId || line.productionMomentId === momentId,
+      );
+      if (matched.length === 0) {
+        throw new StudioInputError(`Moment ${momentId} is not a speakable audio line for this game`);
+      }
+      for (const line of matched) matchedLineIds.add(line.momentId);
+    }
+    targetLines = source.lines.filter(line => matchedLineIds.has(line.momentId));
+  }
+
+  for (const line of targetLines) {
+    if (!voices[line.speakerId ?? "house"]) {
+      throw new Error("Audio speaker has no frozen game identity");
+    }
+  }
+
+  const voicesPayload = previewTrack ? previewTrack.voices : await storeJson(voices);
+  const manifestPayload = await storeJson(source);
+  const preparedLines = await mapPayloadBatch(targetLines, async line => {
+    const voice = voices[line.speakerId ?? "house"]!;
+    const recipe = audioRecipe(line, voice);
+    const sourceHash = audioSourceHash(line);
+    const recipeHash = sha256StableJson(recipe);
+    return {
+      line,
+      recipe,
+      sourceHash,
+      recipeHash,
+      storedRecipe: await storeJson(recipe),
+    };
+  });
+
+  const outcome = await db.transaction(async tx => {
+    const [game] = await tx.select().from(schema.games).where(eq(schema.games.id, gameId)).for("update");
+    if (!game || game.status !== "completed") {
+      throw new AudioTrackConflict("Selective audio generation requires a completed game");
+    }
+    const existingRows = await tx
+      .select()
+      .from(tracks)
+      .where(eq(tracks.gameId, gameId))
+      .orderBy(desc(tracks.active), desc(tracks.createdAt));
+    const targetTrack = existingRows.find(row => row.active) ?? existingRows[0] ?? null;
+
+    if (!targetTrack) {
+      await persistGameVoiceDefaults(tx, gameId, voices);
+      const modeEstimate = estimateAudioLinesUsd(targetLines, voices, deliveryMode);
+      const creditQuote = estimateAudioClipsQuote({
+        clips: preparedLines.map(item => ({
+          characters: audioCharacters(item.recipe.synthesisText),
+          provider: item.recipe.voice.provider,
+          deliveryMode,
+        })),
+      });
+      const [track] = await tx.insert(tracks).values({
+        gameId,
+        mode: "backfill",
+        coverage: options.coverage,
+        geminiDeliveryMode: deliveryMode,
+        status: "queued",
+        active: options.coverage === "partial",
+        voices: voicesPayload,
+        manifest: manifestPayload,
+        budgetUsd: modeEstimate.retryBudgetUsd,
+        throughEventSequence: source.throughEventSequence,
+        readyEventSequence: options.coverage === "partial" ? source.throughEventSequence : 0,
+        createdById: userId,
+      }).returning();
+      await tx.insert(clips).values(
+        preparedLines.map(item => ({
+          trackId: track!.id,
+          momentId: item.line.momentId,
+          sourceHash: item.sourceHash,
+          recipeHash: item.recipeHash,
+          recipe: item.storedRecipe,
+        })),
+      );
+      await reserveCreditHold(tx, {
+        idempotencyKey: `${audioTrackHoldKey(track!.id)}:${options.requestId}`,
+        userId,
+        studioSessionId: options.studioSessionId ?? null,
+        gameId,
+        operationKind: "audio_track",
+        targetId: track!.id,
+        holdMillicredits: creditQuote.maxHoldMillicredits,
+        isProducer: true,
+      });
+      return {
+        trackId: track!.id,
+        coverage: options.coverage,
+        queuedClipCount: preparedLines.length,
+        totalClipCount: preparedLines.length,
+        reusedClipCount: 0,
+        shouldDispatch: true,
+      };
+    }
+
+    const [lockedTrack] = await tx.select().from(tracks).where(eq(tracks.id, targetTrack.id)).for("update");
+    const existingClips = await tx.select().from(clips).where(eq(clips.trackId, lockedTrack!.id));
+    const clipByMoment = new Map(existingClips.map(clip => [clip.momentId, clip]));
+
+    // Index any ready versions across all tracks of this game by (sourceHash, recipeHash) for lossless reuse.
+    const gameReadyVersions = await tx
+      .select({
+        sourceHash: clips.sourceHash,
+        recipeHash: versions.recipeHash,
+        version: versions,
+      })
+      .from(versions)
+      .innerJoin(clips, eq(clips.id, versions.clipId))
+      .innerJoin(tracks, eq(tracks.id, clips.trackId))
+      .where(eq(tracks.gameId, gameId))
+      .orderBy(desc(versions.createdAt));
+    const reusableByPair = new Map<string, typeof versions.$inferSelect>();
+    for (const row of gameReadyVersions) {
+      const pairKey = `${row.sourceHash}:${row.recipeHash}`;
+      if (!reusableByPair.has(pairKey)) reusableByPair.set(pairKey, row.version);
+    }
+
+    const reusedExisting: typeof preparedLines = [];
+    const reusableFromHistory: Array<{
+      item: (typeof preparedLines)[number];
+      priorVersion: typeof versions.$inferSelect;
+    }> = [];
+    const toReset: Array<{ item: (typeof preparedLines)[number]; clip: typeof existingClips[number] }> = [];
+    const toInsert: typeof preparedLines = [];
+
+    for (const item of preparedLines) {
+      const existing = clipByMoment.get(item.line.momentId);
+      if (existing) {
+        if (existing.activeVersionId !== null && existing.sourceHash === item.sourceHash) {
+          reusedExisting.push(item);
+          continue;
+        }
+        if (existing.status === "generating") {
+          throw new AudioTrackConflict("Prior audio dispatch has an unknown outcome. Inspect and explicitly retry.");
+        }
+        const reusable = reusableByPair.get(`${item.sourceHash}:${item.recipeHash}`);
+        if (reusable) {
+          reusableFromHistory.push({ item, priorVersion: reusable });
+        } else {
+          toReset.push({ item, clip: existing });
+        }
+      } else {
+        const reusable = reusableByPair.get(`${item.sourceHash}:${item.recipeHash}`);
+        if (reusable) {
+          reusableFromHistory.push({ item, priorVersion: reusable });
+        } else {
+          toInsert.push(item);
+        }
+      }
+    }
+
+    const queuedItems = [...toReset.map(entry => entry.item), ...toInsert];
+    const nextCoverage: StudioAudioCoverage =
+      lockedTrack!.coverage === "full" || options.coverage === "full" ? "full" : "partial";
+
+    if (queuedItems.length === 0 && reusableFromHistory.length === 0) {
+      let coverage = lockedTrack!.coverage;
+      if (
+        nextCoverage === "full"
+        && lockedTrack!.coverage === "partial"
+        && source.lines.every(line => clipByMoment.get(line.momentId)?.activeVersionId != null)
+      ) {
+        await tx.update(tracks).set({
+          coverage: "full",
+          status: "ready",
+          active: true,
+          manifest: manifestPayload,
+          throughEventSequence: source.throughEventSequence,
+          readyEventSequence: source.throughEventSequence,
+          updatedAt: new Date(),
+        }).where(eq(tracks.id, lockedTrack!.id));
+        coverage = "full";
+      }
+      return {
+        trackId: lockedTrack!.id,
+        coverage,
+        queuedClipCount: 0,
+        totalClipCount: existingClips.length,
+        reusedClipCount: reusedExisting.length,
+        shouldDispatch: false,
+      };
+    }
+
+    if (
+      queuedItems.length > 0
+      && lockedTrack!.status === "running"
+      && lockedTrack!.leaseExpiresAt
+      && lockedTrack!.leaseExpiresAt.getTime() > Date.now()
+    ) {
+      throw new AudioTrackConflict(
+        "An audio track is currently running for this game. Wait for it to finish before queueing additional clips.",
+      );
+    }
+
+    let addedClipRows = 0;
+    for (const { item, priorVersion } of reusableFromHistory) {
+      let clipId = clipByMoment.get(item.line.momentId)?.id;
+      if (!clipId) {
+        const [inserted] = await tx.insert(clips).values({
+          trackId: lockedTrack!.id,
+          momentId: item.line.momentId,
+          sourceHash: item.sourceHash,
+          recipeHash: item.recipeHash,
+          recipe: item.storedRecipe,
+        }).returning({ id: clips.id });
+        clipId = inserted!.id;
+        addedClipRows++;
+      }
+      const [copiedVersion] = await tx.insert(versions).values({
+        clipId,
+        recipeHash: priorVersion.recipeHash,
+        recipe: priorVersion.recipe ?? item.storedRecipe,
+        directionMeta: priorVersion.directionMeta ?? null,
+        costMicrousd: 0,
+        unpriced: false,
+        audio: priorVersion.audio,
+        durationMs: priorVersion.durationMs,
+        contentType: priorVersion.contentType,
+      }).returning({ id: versions.id });
+      await tx.update(clips).set({
+        status: "ready",
+        activeVersionId: copiedVersion!.id,
+        error: null,
+      }).where(eq(clips.id, clipId));
+    }
+
+    if (toInsert.length > 0) {
+      await tx.insert(clips).values(
+        toInsert.map(item => ({
+          trackId: lockedTrack!.id,
+          momentId: item.line.momentId,
+          sourceHash: item.sourceHash,
+          recipeHash: item.recipeHash,
+          recipe: item.storedRecipe,
+        })),
+      );
+      addedClipRows += toInsert.length;
+    }
+
+    if (toReset.length > 0) {
+      await tx.update(clips).set({
+        status: "pending",
+        attempts: 0,
+        rateLimitRetries: 0,
+        error: null,
+      }).where(inArray(clips.id, toReset.map(entry => entry.clip.id)));
+    }
+
+    const totalClipCount = existingClips.length + addedClipRows;
+    const reusedClipCount = reusedExisting.length + reusableFromHistory.length;
+
+    if (queuedItems.length > 0) {
+      const addedEstimate = estimateAudioLinesUsd(
+        queuedItems.map(item => item.line),
+        voices,
+        deliveryMode,
+      );
+      const creditQuote = estimateAudioClipsQuote({
+        clips: queuedItems.map(item => ({
+          characters: audioCharacters(item.recipe.synthesisText),
+          provider: item.recipe.voice.provider,
+          deliveryMode,
+        })),
+      });
+      const existingReservedFloorUsd = estimateAudioClipUsd(
+        lockedTrack!.reservedCharacters,
+        lockedTrack!.geminiDeliveryMode === "standard" ? "google" : "xai",
+        lockedTrack!.geminiDeliveryMode,
+      );
+      await tx.update(tracks).set({
+        coverage: nextCoverage,
+        geminiDeliveryMode: deliveryMode,
+        manifest: manifestPayload,
+        status: "queued",
+        active: nextCoverage === "partial" ? true : lockedTrack!.active,
+        throughEventSequence: source.throughEventSequence,
+        readyEventSequence: nextCoverage === "partial" ? source.throughEventSequence : lockedTrack!.readyEventSequence,
+        geminiBatchState: null,
+        retryAfterAt: null,
+        error: null,
+        leaseId: null,
+        leaseExpiresAt: null,
+        budgetUsd: Math.max(lockedTrack!.budgetUsd, existingReservedFloorUsd) + addedEstimate.retryBudgetUsd,
+        updatedAt: new Date(),
+      }).where(eq(tracks.id, lockedTrack!.id));
+
+      await reserveCreditHold(tx, {
+        idempotencyKey: `${audioTrackHoldKey(lockedTrack!.id)}:${options.requestId}`,
+        userId,
+        studioSessionId: options.studioSessionId ?? null,
+        gameId,
+        operationKind: "audio_track",
+        targetId: lockedTrack!.id,
+        holdMillicredits: creditQuote.maxHoldMillicredits,
+        isProducer: true,
+      });
+    } else {
+      await tx.update(tracks).set({
+        coverage: nextCoverage,
+        manifest: manifestPayload,
+        status: "ready",
+        active: true,
+        throughEventSequence: source.throughEventSequence,
+        readyEventSequence: source.throughEventSequence,
+        updatedAt: new Date(),
+      }).where(eq(tracks.id, lockedTrack!.id));
+    }
+
+    return {
+      trackId: lockedTrack!.id,
+      coverage: nextCoverage,
+      queuedClipCount: queuedItems.length,
+      totalClipCount,
+      reusedClipCount,
+      shouldDispatch: queuedItems.length > 0,
+    };
+  });
+
+  if (outcome.shouldDispatch) {
+    fireAndForgetAsyncJob("audio_track", outcome.trackId);
+  } else if (outcome.reusedClipCount > 0) {
+    const [reusedGame] = await db.select({ gameKind: schema.games.gameKind }).from(schema.games).where(eq(schema.games.id, gameId));
+    if (reusedGame && reusedGame.gameKind !== "puzzler") {
+      await refreshPublicProjectionsBestEffort(db, {
+        kind: "game_changed",
+        gameId,
+        ...(outcome.coverage === "full" ? { rewarmCompleted: true } : {}),
+      });
+    }
+  }
+
+  return {
+    trackId: outcome.trackId,
+    coverage: outcome.coverage,
+    queuedClipCount: outcome.queuedClipCount,
+    totalClipCount: outcome.totalClipCount,
+    reusedClipCount: outcome.reusedClipCount,
+  };
 }
 
 export async function retryAudioTrack(
@@ -444,6 +920,8 @@ export async function runAudioTrack(
         const geminiTier = clipProvider === "google"
           ? resolveGeminiAttemptTier(track.geminiDeliveryMode, attempt)
           : undefined;
+        const attemptProvider = recipe.voice.provider === "google" ? "gemini" : "xai";
+        const attemptTier = recipe.voice.provider === "google" ? geminiTier! : "standard";
         const requestEvidence = await storeJson({
           recipeHash: clip.recipeHash,
           request: recipe,
@@ -458,7 +936,16 @@ export async function runAudioTrack(
           if (minSpendAfter > budget!.budgetUsd + 1e-8) throw new Error("Audio spending allowance exhausted");
           await tx.update(tracks).set({ reservedCharacters: sql`${tracks.reservedCharacters} + ${characters}`, leaseExpiresAt: new Date(Date.now() + 300_000), updatedAt: new Date() }).where(guard);
           await tx.update(clips).set({ status: "generating", attempts: attempt + 1 }).where(eq(clips.id, clip.id));
-          const [row] = await tx.insert(schema.gameAudioAttempts).values({ clipId: clip.id, leaseId: track.leaseId!, status: "dispatched", billableCharacters: characters, evidence: requestEvidence }).returning({ id: schema.gameAudioAttempts.id });
+          const [row] = await tx.insert(schema.gameAudioAttempts).values({
+            clipId: clip.id,
+            leaseId: track.leaseId!,
+            status: "dispatched",
+            billableCharacters: characters,
+            costMicrousd: null,
+            provider: attemptProvider,
+            serviceTier: attemptTier,
+            evidence: requestEvidence,
+          }).returning({ id: schema.gameAudioAttempts.id });
           return row!.id;
         });
         let result;
@@ -487,6 +974,9 @@ export async function runAudioTrack(
               await tx.update(schema.gameAudioAttempts).set({
                 status: "failed",
                 billableCharacters: providerDispatched ? characters : 0,
+                costMicrousd: providerDispatched
+                  ? estimateAudioAttemptCostMicrousd(characters, recipe.voice.provider, attemptTier)
+                  : 0,
                 evidence,
               }).where(eq(schema.gameAudioAttempts.id, attemptId));
               if (!providerDispatched) {
@@ -531,6 +1021,9 @@ export async function runAudioTrack(
             await tx.update(schema.gameAudioAttempts).set({
               status: "failed",
               ...(isRateLimit429 ? { billableCharacters: 0 } : {}),
+              costMicrousd: isRateLimit429
+                ? 0
+                : estimateAudioAttemptCostMicrousd(characters, clipProvider, attemptTier),
               evidence,
             }).where(eq(schema.gameAudioAttempts.id, attemptId));
             if (isRateLimit429) {
@@ -603,12 +1096,33 @@ export async function runAudioTrack(
           continue;
         }
         stopHeartbeat();
+        const effectiveServiceTier: "flex" | "standard" =
+          clipProvider === "google"
+            ? (result.evidence.effectiveServiceTier === "standard" || result.evidence.effectiveServiceTier === "flex"
+                ? result.evidence.effectiveServiceTier
+                : attemptTier)
+            : "standard";
+        const attemptCostMicrousd = estimateAudioAttemptCostMicrousd(
+          characters,
+          clipProvider,
+          effectiveServiceTier,
+        );
+        const directionMeta: AudioClipTakeDirectionMeta = {
+          voiceId: recipe.voice.voiceId,
+          provider: attemptProvider,
+          serviceTier: effectiveServiceTier,
+        };
         if (!result.bytes.byteLength) {
           const emptyMessage = "Empty audio provider artifact";
           if (!isBackfill) throw new Error(emptyMessage);
           await db.transaction(async tx => {
             await fence(tx, true);
-            await tx.update(schema.gameAudioAttempts).set({ status: "failed" }).where(eq(schema.gameAudioAttempts.id, attemptId));
+            await tx.update(schema.gameAudioAttempts).set({
+              status: "failed",
+              costMicrousd: attemptCostMicrousd,
+              provider: attemptProvider,
+              serviceTier: effectiveServiceTier,
+            }).where(eq(schema.gameAudioAttempts.id, attemptId));
             await tx.update(clips).set({ status: "failed", error: emptyMessage }).where(eq(clips.id, clip.id));
           });
           clipFailures.push(emptyMessage);
@@ -641,7 +1155,12 @@ export async function runAudioTrack(
           const probeMessage = probeError.message;
           await db.transaction(async tx => {
             await fence(tx, true);
-            await tx.update(schema.gameAudioAttempts).set({ status: "failed" }).where(eq(schema.gameAudioAttempts.id, attemptId));
+            await tx.update(schema.gameAudioAttempts).set({
+              status: "failed",
+              costMicrousd: attemptCostMicrousd,
+              provider: attemptProvider,
+              serviceTier: effectiveServiceTier,
+            }).where(eq(schema.gameAudioAttempts.id, attemptId));
             await tx.update(clips).set({ status: "failed", error: probeMessage }).where(eq(clips.id, clip.id));
           });
           clipFailures.push(probeMessage);
@@ -654,9 +1173,24 @@ export async function runAudioTrack(
         }
         await db.transaction(async tx => {
           await fence(tx);
-          const [version] = await tx.insert(versions).values({ clipId: clip.id, recipeHash: clip.recipeHash, audio, durationMs }).returning({ id: versions.id });
+          const [version] = await tx.insert(versions).values({
+            clipId: clip.id,
+            recipeHash: clip.recipeHash,
+            recipe: clip.recipe,
+            directionMeta,
+            costMicrousd: attemptCostMicrousd,
+            unpriced: false,
+            audio,
+            durationMs,
+          }).returning({ id: versions.id });
           await tx.update(clips).set({ status: "ready", activeVersionId: version!.id, error: null }).where(eq(clips.id, clip.id));
-          await tx.update(schema.gameAudioAttempts).set({ status: "succeeded", evidence }).where(eq(schema.gameAudioAttempts.id, attemptId));
+          await tx.update(schema.gameAudioAttempts).set({
+            status: "succeeded",
+            costMicrousd: attemptCostMicrousd,
+            provider: attemptProvider,
+            serviceTier: effectiveServiceTier,
+            evidence,
+          }).where(eq(schema.gameAudioAttempts.id, attemptId));
         });
         consecutiveProviderFailures[clipProvider] = 0;
         succeeded = true;
@@ -722,6 +1256,9 @@ export async function runAudioTrack(
                 leaseId: track.leaseId!,
                 status: "dispatched",
                 billableCharacters: chars,
+                costMicrousd: null,
+                provider: "gemini",
+                serviceTier: "batch",
                 evidence: requestEvidence,
               }).returning({ id: schema.gameAudioAttempts.id });
               attemptIdsByClipId[clip.id] = row!.id;
@@ -764,7 +1301,7 @@ export async function runAudioTrack(
                 if (attemptIds.length > 0) {
                   await tx.update(schema.gameAudioAttempts).set({
                     status: "failed",
-                    ...(batchDispatched ? {} : { billableCharacters: 0 }),
+                    ...(batchDispatched ? {} : { billableCharacters: 0, costMicrousd: 0 }),
                     evidence: abortedEvidence,
                   }).where(inArray(schema.gameAudioAttempts.id, attemptIds));
                 }
@@ -813,7 +1350,7 @@ export async function runAudioTrack(
                 if (attemptIds.length > 0) {
                   await tx.update(schema.gameAudioAttempts).set({
                     status: "failed",
-                    ...(isUncreatedRejection ? { billableCharacters: 0 } : {}),
+                    ...(isUncreatedRejection ? { billableCharacters: 0, costMicrousd: 0 } : {}),
                     evidence: submissionEvidence,
                   }).where(inArray(schema.gameAudioAttempts.id, attemptIds));
                 }
@@ -975,12 +1512,34 @@ export async function runAudioTrack(
               }
               const durationMs = await measureAudio(mp3Bytes);
               if (!Number.isFinite(durationMs) || durationMs <= 0) throw new Error("Invalid audio provider duration");
+              const batchClipChars = audioCharacters(target.recipe.synthesisText);
+              const batchCostMicrousd = estimateAudioAttemptCostMicrousd(batchClipChars, "google", "batch");
+              const batchDirectionMeta: AudioClipTakeDirectionMeta = {
+                voiceId: target.recipe.voice.voiceId,
+                provider: "gemini",
+                serviceTier: "batch",
+              };
               await db.transaction(async tx => {
                 await fence(tx);
-                const [version] = await tx.insert(versions).values({ clipId: target.clip.id, recipeHash: target.clip.recipeHash, audio, durationMs }).returning({ id: versions.id });
+                const [version] = await tx.insert(versions).values({
+                  clipId: target.clip.id,
+                  recipeHash: target.clip.recipeHash,
+                  recipe: target.clip.recipe,
+                  directionMeta: batchDirectionMeta,
+                  costMicrousd: batchCostMicrousd,
+                  unpriced: false,
+                  audio,
+                  durationMs,
+                }).returning({ id: versions.id });
                 await tx.update(clips).set({ status: "ready", activeVersionId: version!.id, error: null }).where(eq(clips.id, target.clip.id));
                 if (attemptId) {
-                  await tx.update(schema.gameAudioAttempts).set({ status: "succeeded", evidence }).where(eq(schema.gameAudioAttempts.id, attemptId));
+                  await tx.update(schema.gameAudioAttempts).set({
+                    status: "succeeded",
+                    costMicrousd: batchCostMicrousd,
+                    provider: "gemini",
+                    serviceTier: "batch",
+                    evidence,
+                  }).where(eq(schema.gameAudioAttempts.id, attemptId));
                 }
               });
             }
@@ -1072,13 +1631,14 @@ export async function runAudioTrack(
       await tx.update(tracks).set({ status: "ready", active: true, readyEventSequence: track.throughEventSequence, geminiBatchState: null, retryAfterAt: null, leaseId: null, leaseExpiresAt: null, updatedAt: new Date(), error: null }).where(guard);
       await tx.update(schema.productionRetrospectiveRetakes).set({ publishedAt: new Date() })
         .where(and(eq(schema.productionRetrospectiveRetakes.trackId, track.id), sql`${schema.productionRetrospectiveRetakes.publishedAt} IS NULL`));
+      await finalizeAudioTrackMetering(tx, track.id, "ready");
     });
     const [completedGame] = await db.select({ gameKind: schema.games.gameKind }).from(schema.games).where(eq(schema.games.id, track.gameId));
     if (completedGame && completedGame.gameKind !== "puzzler") {
       await refreshPublicProjectionsBestEffort(db, {
         kind: "game_changed",
         gameId: track.gameId,
-        rewarmCompleted: true,
+        ...(track.coverage === "full" ? { rewarmCompleted: true } : {}),
       });
     }
   } catch (error) {
@@ -1128,7 +1688,25 @@ export async function runAudioTrack(
       }
       return false;
     }
-    await db.update(tracks).set({ status: "failed", leaseId: null, leaseExpiresAt: null, updatedAt: new Date(), error: error instanceof Error ? error.message : "Audio generation failed" }).where(guard);
+    const failedRow = await db.transaction(async tx => {
+      const [updated] = await tx.update(tracks).set({
+        status: "failed",
+        leaseId: null,
+        leaseExpiresAt: null,
+        updatedAt: new Date(),
+        error: error instanceof Error ? error.message : "Audio generation failed",
+      }).where(guard).returning({ id: tracks.id, coverage: tracks.coverage });
+      if (updated) {
+        await finalizeAudioTrackMetering(tx, track.id, "failed");
+      }
+      return updated ?? null;
+    });
+    if (failedRow?.coverage === "partial") {
+      const [failedGame] = await db.select({ gameKind: schema.games.gameKind }).from(schema.games).where(eq(schema.games.id, track.gameId));
+      if (failedGame && failedGame.gameKind !== "puzzler") {
+        await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: track.gameId });
+      }
+    }
   }
   return true;
 }
@@ -1138,7 +1716,13 @@ export function startAudioWorker(db: DrizzleDB, canClaim: () => boolean) {
   let pending: Promise<unknown> | null = null;
   const tick = () => {
     if (controller.signal.aborted || pending || !canClaim()) return;
-    pending = runAudioTrack(db, generateClipAudio, controller.signal).catch(error => console.error("[audio] Worker unavailable", error instanceof Error ? error.name : "unknown")).finally(() => { pending = null; });
+    pending = (async () => {
+      const processedTrack = await runAudioTrack(db, generateClipAudio, controller.signal);
+      if (!processedTrack && !controller.signal.aborted && canClaim()) {
+        const { runAudioClipRetakeJob } = await import("./audio-clip-retake.js");
+        await runAudioClipRetakeJob(db, { signal: controller.signal });
+      }
+    })().catch(error => console.error("[audio] Worker unavailable", error instanceof Error ? error.name : "unknown")).finally(() => { pending = null; });
   };
   const timer = setInterval(tick, 2000); timer.unref(); tick();
   return { async stop() { clearInterval(timer); controller.abort(); await pending; } };

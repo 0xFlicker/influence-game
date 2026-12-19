@@ -35,7 +35,7 @@ export async function prepareRetrospectiveRetake(db: DB, gameId: string, actorId
   if (!source.definition || !before) throw new AudioTrackConflict("Retrospective source is unavailable");
   const context = materializeRetrospectiveContext({input: source.input, definition: source.definition, speakers: source.speakers}, before);
   const [track] = await db.select().from(schema.gameAudioTracks).where(and(eq(schema.gameAudioTracks.gameId, gameId), eq(schema.gameAudioTracks.active, true)));
-  if (track?.status !== "ready" || !track.manifest) throw new AudioTrackConflict("Retake requires a ready voice track");
+  if (track?.status !== "ready" || !track.manifest || track.coverage !== "full") throw new AudioTrackConflict("Retake requires a ready full voice track");
   const [pending] = await db.select().from(schema.gameAudioTracks).where(and(eq(schema.gameAudioTracks.predecessorId, track.id), inArray(schema.gameAudioTracks.status, ["queued", "running", "failed"])));
   if (pending) throw new AudioTrackConflict("An audio successor already exists; inspect or retry it");
   const manifest = await readJson(track.manifest);

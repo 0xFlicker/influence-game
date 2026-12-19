@@ -18,9 +18,41 @@ import { generateVisualImage, savedVisualImageModel, visualImageSettings, visual
 import { prepareTransparentCharacterImage } from "./transparent-character-image.js";
 import { gameSafetyIdentifier } from "@influence/engine/provider-safety-id";
 import { resolveUserProviderSafetyId } from "./provider-safety-id.js";
+import {
+  findActiveCreditHoldForTarget,
+  settleActiveCreditHoldForTarget,
+  type CreditMeteringTx,
+} from "./credit-metering.js";
 
 const operations = schema.visualRenderOperations;
 const attempts = schema.visualRenderAttempts;
+
+/**
+ * Recompute and persist `visual_repair_jobs.cost_microusd` purely from SQL attempt rows.
+ * Solves the `visual_render_operations` (`game_id XOR user_id`) rollup blind spot.
+ */
+export async function rollupVisualRepairJobCost(
+  tx: CreditMeteringTx,
+  repairJobId: string,
+): Promise<{ costMicrousd: number | null; pricedCount: number; attemptCount: number }> {
+  const [agg] = await tx
+    .select({
+      totalCost: sql<string | null>`SUM(${attempts.costMicrousd})::bigint`,
+      pricedCount: sql<number>`COUNT(${attempts.costMicrousd})::int`,
+      attemptCount: sql<number>`COUNT(*)::int`,
+    })
+    .from(attempts)
+    .innerJoin(operations, eq(attempts.operationId, operations.id))
+    .where(eq(operations.repairJobId, repairJobId));
+  const pricedCount = agg?.pricedCount ?? 0;
+  const attemptCount = agg?.attemptCount ?? 0;
+  const costMicrousd = pricedCount > 0 ? Number(agg?.totalCost ?? 0) : null;
+  await tx
+    .update(schema.visualRepairJobs)
+    .set({ costMicrousd })
+    .where(eq(schema.visualRepairJobs.id, repairJobId));
+  return { costMicrousd, pricedCount, attemptCount };
+}
 type Operation = Hydrated<typeof operations.$inferSelect>;
 type Attempt = Hydrated<typeof attempts.$inferSelect>;
 type VisualAttemptStatus = "pending" | "finished" | "needs_reconciliation" | "reconciled";
@@ -240,6 +272,9 @@ export function visualImageJournal(
           throw new Error("Conflicting visual render completion");
         }
         await tx.update(attempts).set(await storeFields({ receipt, costMicrousd: entry.reconciliation ? entry.costMicrousd : visualReceiptCostMicrousd(receipt), image: image ? Buffer.from(image) : null, imageHash, localization: localization ?? null, finishedAt: new Date().toISOString() }, {"image":"image"})).where(eq(attempts.id, entry.id));
+        if (operation.repairJobId) {
+          await rollupVisualRepairJobCost(tx, operation.repairJobId);
+        }
         if (operation.gameId) await recordVisualOperationEvent(tx, operation.gameId, `${entry.id}:finished`, {
           operationId: operation.id, sceneId: operation.sceneId, kind: "attempt_finished", outcome: receipt.chargeUncertain ? "uncertain" : receipt.failure ? "failed" : image || localization ? "success" : "failed",
           message: `${current.generation !== operation.generation || entry.reconciliation ? "Late completion retained for accounting; no scene publication. " : ""}${receipt.failure?.message ?? `${receipt.provider} HTTP ${receipt.status ?? "unknown"}`}`,
@@ -308,6 +343,37 @@ export async function reconcileVisualAttempt(db: DrizzleDB, input: {
     await tx.update(attempts).set({ costMicrousd: input.costMicrousd, reconciliation: {
       operatorId: input.operatorId, note: input.note, at: new Date().toISOString(),
     } }).where(eq(attempts.id, entry.id));
+    if (operation?.repairJobId) {
+      const rollup = await rollupVisualRepairJobCost(tx, operation.repairJobId);
+      const [repairJob] = await tx
+        .select({ id: schema.visualRepairJobs.id, status: schema.visualRepairJobs.status })
+        .from(schema.visualRepairJobs)
+        .where(eq(schema.visualRepairJobs.id, operation.repairJobId));
+      if (repairJob && !["queued", "rendering", "verifying"].includes(repairJob.status)) {
+        const [remainingUncertain] = await tx
+          .select({ id: attempts.id })
+          .from(attempts)
+          .innerJoin(operations, eq(attempts.operationId, operations.id))
+          .where(
+            and(
+              eq(operations.repairJobId, operation.repairJobId),
+              sql`${attempts.reconciliation} IS NULL AND (${attempts.receipt} IS NULL OR ${attempts.receipt}->>'chargeUncertain' = 'true')`,
+            ),
+          )
+          .limit(1);
+        if (!remainingUncertain) {
+          const activeHold = await findActiveCreditHoldForTarget(tx, "visual_scene", operation.repairJobId);
+          if (activeHold?.state === "uncertain") {
+            await settleActiveCreditHoldForTarget(tx, {
+              operationKind: "visual_scene",
+              targetId: operation.repairJobId,
+              providerCostMicrousd: rollup.costMicrousd,
+              pricingSource: "visual-attempt-reconciliation",
+            });
+          }
+        }
+      }
+    }
   });
 }
 

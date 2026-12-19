@@ -4,11 +4,12 @@ import type {InfluenceProductionThought} from "@influence/engine/production-mome
 import type {ReplaySource,InfluenceExportGame,ReadReplayJson} from "./source";
 import type {WerewolfWatchWindow} from "@influence/engine/werewolf/watch-contract";
 import type {GameWatchReplayFrame,TranscriptEntry} from "../api";
+import type {PuzzlerSource} from "../puzzler-api";
 import type {VisualWatchData} from "../../app/games/[slug]/components/visual-watch-model";
 
 export interface ProductionSnapshot {
   [key:string]:unknown;
-  gameId:string;gameKind:"influence"|"werewolf";audience:ProductionAudience;
+  gameId:string;gameKind:"influence"|"werewolf"|"puzzler";audience:ProductionAudience;
   throughEventSequence:number;throughCursor?:number;publicationCutoff:string;sourceHash:string;
 }
 export interface ProductionAnnotation {momentId:string;tags:ProductionTags;revision:number}
@@ -20,6 +21,9 @@ interface WerewolfPage extends PageHeader {
   window:WerewolfWatchWindow;provenance:{cursor:number;eventSequence:number}[];
   thoughts:WerewolfProductionThought[];nextCursor:number|null;
 }
+interface PuzzlerPage extends PageHeader {
+  puzzlerSource:PuzzlerSource;nextOffset:number|null;totalMoments:number;
+}
 interface InfluencePage extends PageHeader {
   game:InfluenceExportGame;messages:TranscriptEntry[];frames:GameWatchReplayFrame[];visual:VisualWatchData;
   acceptedThoughts:InfluenceProductionThought[];nextSequence:number|null;nextMessageOffset:number|null;
@@ -27,7 +31,7 @@ interface InfluencePage extends PageHeader {
   totalFrames:number;totalMessages:number;totalMoments:number;totalThoughts:number;totalScenes:number;
 }
 export interface ProductionSourceInput {
-  gameId:string;gameKind:"influence"|"werewolf";audience:ProductionAudience;thinking:boolean;
+  gameId:string;gameKind:"influence"|"werewolf"|"puzzler";audience:ProductionAudience;thinking:boolean;
   snapshot?:ProductionSnapshot;refreshVisuals?:boolean;
 }
 export interface LoadedProductionReplay {
@@ -39,6 +43,7 @@ export interface LoadedProductionReplay {
 /** Both hosts use this bounded adapter; no browser, filesystem or credentials live here. */
 export async function loadProductionReplaySource(read:ReadReplayJson,input:ProductionSourceInput):Promise<LoadedProductionReplay> {
   if (input.audience === "mystery" && input.thinking) throw new Error("Mystery cannot include private thinking");
+  if (input.gameKind === "puzzler" && input.audience === "public" && input.thinking) throw new Error("Puzzler public audience excludes private thinking");
   const root = `/api/admin/production/games/${encodeURIComponent(input.gameId)}/source`;
   const moments = new Map<string,ProductionCatalog["moments"][number]>(),annotations = new Map<string,ProductionAnnotation>();
   let snapshot = input.snapshot,status:"completed"|"suspended" = "completed",title:string|undefined;
@@ -85,6 +90,18 @@ export async function loadProductionReplaySource(read:ReadReplayJson,input:Produ
       next = page.nextCursor;
     }
     source = {kind:"werewolf",title,windows,thoughts};
+  } else if (input.gameKind === "puzzler") {
+    let puzzlerSource:PuzzlerSource|undefined;
+    let offset = 0,first = true;
+    while (true) {
+      const page = await read<PuzzlerPage>(root,{method:"POST",body:requestBody(first,{offset,limit:256})});header(page,first);
+      if (first) puzzlerSource = page.puzzlerSource;
+      if (page.nextOffset === null) break;
+      if (!Number.isSafeInteger(page.nextOffset) || page.nextOffset <= offset) throw new Error("Source pagination did not advance");
+      offset = page.nextOffset;first = false;
+    }
+    if (!puzzlerSource) throw new Error("Missing Puzzler production source");
+    source = {kind:"puzzler",title,puzzlerSource};
   } else {
     const messages:TranscriptEntry[] = [],frames:GameWatchReplayFrame[] = [],scenes:VisualWatchData["scenes"] = [];
     const bindings:Record<string,string> = {};
@@ -104,7 +121,7 @@ export async function loadProductionReplaySource(read:ReadReplayJson,input:Produ
     }
     if (!game || !visual) throw new Error("Missing Influence production source");
     if (frames.length !== snapshot!.throughEventSequence) throw new Error("Influence canonical source history is incomplete");
-    source = {kind:"influence",projectionVersion: (snapshot as {projectionVersion?: 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11}).projectionVersion,game,messages,frames,visual:{...visual,scenes,bindings},thoughts:{}};
+    source = {kind:"influence",projectionVersion: (snapshot as {projectionVersion?: 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12}).projectionVersion,game,messages,frames,visual:{...visual,scenes,bindings},thoughts:{}};
   }
   if (!snapshot) throw new Error("Missing fixed source snapshot");
   return {snapshot,status,title,source,catalog:{gameId:input.gameId,gameKind:input.gameKind,audience:input.audience,moments:[...moments.values()],...(werewolfCatalogVersion !== undefined && {werewolfCatalogVersion}),...(werewolfLegacyPassThoughts && {werewolfLegacyPassThoughts})},

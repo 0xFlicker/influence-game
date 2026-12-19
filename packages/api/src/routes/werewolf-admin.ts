@@ -77,7 +77,7 @@ export function createWerewolfAdminRoutes(db: DrizzleDB) {
       }),
       hidden: Boolean(game.hiddenAt), createdAt: game.createdAt, endedAt: game.endedAt,
       snapshot: (() => { const view = projectWerewolfView(state, "omniscient"); return { rulesVersion: view.rulesVersion, day: view.day, phase: view.phase, cursor: view.cursor, players: view.players, outcome: view.outcome }; })(),
-      capabilities: { stop: game.status === "in_progress" && permissions.includes("stop_game"), visibility: permissions.includes("hide_game"), production: roles.some(role => role === "producer" || role === "sysop") } });
+      capabilities: { stop: game.status === "in_progress" && permissions.includes("stop_game"), visibility: permissions.includes("hide_game"), production: roles.includes("producer") } });
   });
   app.get(`${root}/:id/activity`, async c => {
     const [game] = await db.select({ id: schema.games.id }).from(schema.games).where(and(eq(schema.games.gameKind, "werewolf"), eq(schema.games.id, c.req.param("id"))));

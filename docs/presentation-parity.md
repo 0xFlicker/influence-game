@@ -566,8 +566,9 @@ checkboxes, **Ask The House to pick**, **Backfill & publish**, **Match Selected
 cut**, and **Publish canonical Rev N**) via the append-only
 `game_diary_highlight_publications` layer without mutating raw `transcripts`
 rows. Pinned Studio snapshots (`projectionVersion <= 10`) ignore later Diary
-Room publications; fresh/reloaded `projectionVersion: 11` Studio sources and the
-public replay viewer immediately adopt the latest published revision. Existing
+Room publications; fresh/reloaded `projectionVersion: 11+` Studio sources and the
+public replay viewer immediately adopt the latest published revision (`projectionVersion: 12`
+adds canonical chapter metadata while preserving `v3–v11` historical hashes). Existing
 Studio bundles and MP4s do not auto-update and must be re-prepared and re-encoded
 to adopt updates to `DiaryRoomStage`, `diary.jpg`, or newly published Diary Room
 revisions.
@@ -714,7 +715,6 @@ exports:
   without exposing omitted speech or future choices, and `PreviewFrameReady`
   marks images eager so offscreen avatars under camera zoom never stall Studio
   Player buffering.
-
 - **Unified full-body exit announcement, fade-away card, and grayed-out post-farewell summary (`EliminationStage`, `EliminationOverlayCard`):**
   Single-player Influence exit announcements (`format_elimination` outside Two Names, `endgame_elimination`, and classic single-player `council.elimination_resolved`) replace the small top avatar `ResultStage` bar with `EliminationStage` on `INFLUENCE_ROOMS.council`, placing the exiting player at the exact `layoutSoloPresentation` coordinates used by `SoloPresentation` (Farewell thinking and final speech) so the full-body character never changes size or position across beats. On short, narrow stages where stacking speech above would crush a full-body speaker (e.g. `360×240`), `layoutSoloPresentation` keeps the player tall on the floor and anchors the speech bubble underneath their head over their lower body (`above: false`, upward caret) so both `EliminationStage` and `SoloPresentation` preserve a full-height character. The compact voting results card always sits over their feet, smoothly fades away (`eliminationHandoffOpacity`) into Farewell thinking (when present) or final speech without cross-dissolving the character, and on the post-farewell House summary beat (`house-result`) the voting results strip and `HouseMessage` sit on the bottom while the exited player grays out (`grayscale` + gentle dim, smoothly animating from color when immediately following their Farewell and rendering grayed out immediately in isolated cuts or reduced motion).
 
@@ -741,3 +741,27 @@ Existing selection JSONs and frozen sources can be reused directly without
 regenerating game history or pinned media: rebuild prepared bundles from the
 existing selection/source to pick up `nomineeSelection` thinking framing and
 re-encode existing MP4s.
+
+## Cut-level frame In/Out range
+
+Studio selections, local CLI exports (`--from-frame` / `--until-frame` or
+`--from-cue` / `--until-cue`), and cloud batch workers honor optional cut-level
+`settings.range` (`{ fromFrame, untilFrame }`), clamped safely to `[0, totalFrames]`
+with `fromFrame < untilFrame` via `clampPresentationRange` and validated by
+`validateManifest`, `orderCloudReplay`, and `render-batch-job.ts`. Both `ReplayFrame`
+and `placeAudioClip` sample global time `(frame + range.fromFrame) / fps` and trim
+speech/score source offsets deterministically on direct and reverse seeks.
+
+From `packages/web`, run:
+
+```sh
+RANGE_PARITY=1 FORMAT_CONTEXT_STUDIO=1 \
+  bun run src/scripts/verify-presentation-parity.ts ../../.renders/range-parity
+```
+
+The proof verifies a mid-recording cut spanning two recorded cues and an out-of-bounds
+clamped range at 640×360 across Viewer, Studio Source, Studio Selected cut, Export,
+reverse-order sampling, freshly encoded H.264/AAC output duration, and trimmed AAC PCM
+start/duration alignment. Existing selection JSONs without `settings.range` remain
+byte-identical; adopting a custom frame range requires saving/freezing a selection
+with `settings.range`, re-preparing the bundle, and encoding a fresh MP4.

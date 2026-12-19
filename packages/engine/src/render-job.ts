@@ -3,6 +3,41 @@ import type {PublishedAudioTrack} from "./audio-track";
 /** Exact transport contract shared by Batch, the API and the local Docker harness. */
 export type RenderWorkload = "trailer" | "studio-export";
 export type RenderTarget = "existing" | "aws-batch";
+export const RENDER_JOB_STATES = [
+  "preparing",
+  "uploading_inputs",
+  "queued",
+  "rendering",
+  "uploading",
+  "verifying",
+  "succeeded",
+  "failed",
+  "cancelled",
+] as const;
+export type RenderJobState = typeof RENDER_JOB_STATES[number];
+export const ACTIVE_RENDER_JOB_STATES: readonly RenderJobState[] = [
+  "preparing",
+  "uploading_inputs",
+  "queued",
+  "rendering",
+  "uploading",
+  "verifying",
+] as const;
+export const TERMINAL_RENDER_JOB_STATES: readonly RenderJobState[] = [
+  "succeeded",
+  "failed",
+  "cancelled",
+] as const;
+export function isRenderJobState(value: unknown): value is RenderJobState {
+  return typeof value === "string" && (RENDER_JOB_STATES as readonly string[]).includes(value);
+}
+export function isActiveRenderJobState(state: RenderJobState): boolean {
+  return (ACTIVE_RENDER_JOB_STATES as readonly string[]).includes(state);
+}
+export function decodeRenderJobState(value: unknown): RenderJobState {
+  if (!isRenderJobState(value)) throw new Error("Invalid render job state");
+  return value;
+}
 export type RenderFile = { path: string; sha256: string; byteLength: number };
 export type RenderInput =
   | { version: 1; workload: "studio-export"; selectionHash: string; files: RenderFile[] }

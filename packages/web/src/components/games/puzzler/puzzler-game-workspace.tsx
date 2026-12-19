@@ -603,7 +603,7 @@ export function PuzzlerGameWorkspace({
                             </Link>
                           )}
                           {canProduce && (
-                            <Link className="underline hover:text-cyan-100" href={`/admin/production?game=${encodeURIComponent(match.gameId)}`}>
+                            <Link className="underline hover:text-cyan-100" href={`/admin/production/games/${encodeURIComponent(match.gameId)}`}>
                               Production ↗
                             </Link>
                           )}

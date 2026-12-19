@@ -11,6 +11,11 @@ import { recordVisualOperationEvent } from "./visual-diagnostics.js";
 import { visualSceneOperationScope, visualUncertainAttemptScope } from "./visual-render-journal.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
+import {
+  estimateVisualSceneQuote,
+  reserveCreditHold,
+  visualRepairHoldKey,
+} from "./credit-metering.js";
 
 const jobs = schema.visualRepairJobs, versions = schema.visualMediaVersions, publications = schema.visualMediaPublications;
 export type MediaControl = { requestId: string; sceneId: string; expectedVersion: number; previewKey?: string; previewHash?: string } & (
@@ -45,8 +50,15 @@ export function readVisualSceneStaging(db: DrizzleDB, gameId: string) {
   }).from(scenes).where(eq(scenes.gameId, gameId)).orderBy(asc(scenes.boundarySequence), asc(scenes.id));
 }
 
+export interface ControlVisualMediaOptions {
+  oneAtATime?: boolean;
+  studioSessionId?: string;
+  isProducer?: boolean;
+  autoPublishVerified?: boolean;
+}
+
 /** A receipt survives retries and all authorized rejections, without touching game execution. */
-export async function controlVisualMedia(db: DrizzleDB, gameId: string, operatorId: string, input: MediaControl, options: { oneAtATime?: boolean } = {}): Promise<typeof schema.visualMediaRequests.$inferSelect.receipt> {
+export async function controlVisualMedia(db: DrizzleDB, gameId: string, operatorId: string, input: MediaControl, options: ControlVisualMediaOptions = {}): Promise<typeof schema.visualMediaRequests.$inferSelect.receipt> {
   // Preparation copies immutable references only; paid work stays in the queued worker.
   let regeneratedPlan: import("@influence/engine/visual-scene-plan").VisualScenePlan | undefined;
   if (input.action === "regenerate") {
@@ -179,7 +191,22 @@ export async function controlVisualMedia(db: DrizzleDB, gameId: string, operator
         if (plan.direction) renderContext = { ...plan.direction, ...(renderContext.imageModel ? { imageModel: renderContext.imageModel } : {}) };
         if ("imageModel" in input && input.imageModel) renderContext = { ...renderContext, imageModel: input.imageModel };
         const id = randomUUID(), version = input.expectedVersion + 1;
-        await tx.insert(jobs).values(await storeFields({ id, gameId, sceneId: scene.id, version, operatorId, mode: input.action, plan, renderContext, sourceImageId, sourceVersionId, reusePrefix, status: "queued", createdAt: new Date().toISOString() }, {"renderContext":"json-gzip"}));
+        await tx.insert(jobs).values(await storeFields({ id, gameId, sceneId: scene.id, version, operatorId, mode: input.action, plan, renderContext, sourceImageId, sourceVersionId, reusePrefix, autoPublishVerified: options.autoPublishVerified ?? false, status: "queued", createdAt: new Date().toISOString() }, {"renderContext":"json-gzip"}));
+        const quote = estimateVisualSceneQuote({
+          imageModel: renderContext.imageModel,
+          sceneCount: 1,
+          mode: input.action,
+        });
+        await reserveCreditHold(tx, {
+          idempotencyKey: visualRepairHoldKey(id),
+          userId: operatorId,
+          studioSessionId: options.studioSessionId ?? null,
+          gameId,
+          operationKind: "visual_scene",
+          targetId: id,
+          holdMillicredits: quote.maxHoldMillicredits,
+          isProducer: options.isProducer ?? true,
+        });
         receipt = { accepted: true, code: "queued", message: sourceVersionId ? `Version ${version} queued to harmonize saved panels. Review and publish when ready.` : `Version ${version} queued for rendering`, jobId: id, versionId: id, version };
       }
     } catch (error) {

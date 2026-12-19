@@ -178,7 +178,7 @@ export function MatchForm({ version, agents, models, houseDefault, loadingChoice
     {gameId && !busy && <div className="flex flex-wrap gap-5 border-t border-white/10 pt-6">
       {started && <p role="status">Match submitted. Follow its progress in Matches.</p>}
       {started && <Link className="text-cyan-100 underline" href={`/games/${gameId}`}>Watch accepted play ↗</Link>}
-      {started && canProduce && <Link className="text-cyan-100 underline" href={`/admin/production?game=${encodeURIComponent(gameId)}`}>Open in Production Studio ↗</Link>}
+      {started && canProduce && <Link className="text-cyan-100 underline" href={`/admin/production/games/${encodeURIComponent(gameId)}`}>Open in Production Studio ↗</Link>}
       {started ? <button className="underline" onClick={() => { setSubmission(null); setGameId(null); setStarted(false); }}>Set up another match</button>
         : <button className="underline" onClick={() => void launch()}>Retry this match</button>}
     </div>}

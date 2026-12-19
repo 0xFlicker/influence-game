@@ -14,6 +14,7 @@ export interface PickerAgent {
   name: string;
   personaKey: string | null;
   avatarUrl: string | null;
+  transparentAvatarUrl?: string | null;
   modelPreference?: SavedAgent["modelPreference"];
   source?: "saved" | "house";
 }

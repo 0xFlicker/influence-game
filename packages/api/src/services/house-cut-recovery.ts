@@ -2,13 +2,18 @@ import Ajv from "ajv";
 import { and, eq, or } from "drizzle-orm";
 import { cutTrialSpend, newCutTrialJournal } from "@influence/engine/house-cuts/trial";
 import { schema, type DrizzleDB } from "../db/index.js";
-import { userHasAnyRole } from "../db/rbac.js";
+import { getPermissionsForUser } from "../db/rbac.js";
 import { HouseInspectionError } from "./house-game-access.js";
 import { isViewerGame } from "./game-visibility.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 import { loadPayloads, storeFields } from "./payload-storage.js";
 import { loadHouseCutSourceInTx } from "./house-cut-source.js";
+import {
+  estimateHouseCutQuote,
+  houseCutHoldKey,
+  reserveCreditHold,
+} from "./credit-metering.js";
 
 export interface CutRecoveryInput { audience: "public" | "mystery" | "omniscient"; expectedUpdatedAt: string; idempotencyKey: string }
 const validate = new Ajv().compile<CutRecoveryInput>({ type: "object", additionalProperties: false,
@@ -20,7 +25,8 @@ export function assertCutRecoveryInput(value: unknown): asserts value is CutReco
   if (!validate(value)) throw new HouseInspectionError("invalid_input", "Invalid Cuts recovery request");
 }
 async function authorize(db: DrizzleDB, userId: string) {
-  if (!await userHasAnyRole(db, userId, ["admin", "sysop"])) throw new HouseInspectionError("not_accessible", "Cuts diagnostics and recovery require an operator");
+  const { roles } = await getPermissionsForUser(db, userId);
+  if (!roles.includes("producer")) throw new HouseInspectionError("not_accessible", "Cuts diagnostics and recovery require the producer role");
 }
 export async function readCutDiagnostics(db: DrizzleDB, gameIdOrSlug: string, userId: string) {
   await authorize(db, userId);
@@ -50,7 +56,13 @@ export async function readCutDiagnostics(db: DrizzleDB, gameIdOrSlug: string, us
 }
 
 /** Insert only a missing audience. The unique game/audience key makes retries idempotent. */
-export async function backfillHouseCuts(db: DrizzleDB, gameIdOrSlug: string, input: unknown, userId: string) {
+export async function backfillHouseCuts(
+  db: DrizzleDB,
+  gameIdOrSlug: string,
+  input: unknown,
+  userId: string,
+  options: { studioSessionId?: string } = {},
+) {
   await authorize(db, userId);
   if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).length !== 1 || !("audience" in input)
     || typeof input.audience !== "string" || !["public", "mystery", "omniscient"].includes(input.audience)) throw new HouseInspectionError("invalid_input", "A valid audience is required");
@@ -60,7 +72,23 @@ export async function backfillHouseCuts(db: DrizzleDB, gameIdOrSlug: string, inp
     if (!game || !isViewerGame(game) || game.status !== "completed") throw new HouseInspectionError("not_accessible", "Completed game unavailable");
     if (game.gameKind !== "influence" && game.gameKind !== "werewolf") throw new HouseInspectionError("unsupported_game_kind", "House Cuts are not supported for this game");
     if (game.gameKind === "werewolf" ? audience === "public" : audience !== "public") throw new HouseInspectionError("invalid_input", "Audience does not match this game");
-    await tx.insert(schema.houseCutJobs).values({ gameId: game.id, audience }).onConflictDoNothing();
+    const [inserted] = await tx.insert(schema.houseCutJobs).values({ gameId: game.id, audience, requestedBy: userId })
+      .onConflictDoNothing()
+      .returning({ id: schema.houseCutJobs.id, status: schema.houseCutJobs.status });
+    if (inserted) {
+      const quote = estimateHouseCutQuote({ audienceCount: 1, budgetUsd: 1 });
+      await reserveCreditHold(tx, {
+        idempotencyKey: houseCutHoldKey(inserted.id),
+        userId,
+        studioSessionId: options.studioSessionId ?? null,
+        gameId: game.id,
+        operationKind: "house_cut",
+        targetId: inserted.id,
+        holdMillicredits: quote.maxHoldMillicredits,
+        isProducer: true,
+      });
+      return { ...inserted, gameId: game.id };
+    }
     const [job] = await tx.select({ id: schema.houseCutJobs.id, status: schema.houseCutJobs.status }).from(schema.houseCutJobs)
       .where(and(eq(schema.houseCutJobs.gameId, game.id), eq(schema.houseCutJobs.audience, audience)));
     return { ...job!, gameId: game.id };
@@ -76,7 +104,13 @@ export async function backfillHouseCuts(db: DrizzleDB, gameIdOrSlug: string, inp
     return job;
   });
 }
-export async function recoverHouseCuts(db: DrizzleDB, gameIdOrSlug: string, input: CutRecoveryInput, userId: string) {
+export async function recoverHouseCuts(
+  db: DrizzleDB,
+  gameIdOrSlug: string,
+  input: CutRecoveryInput,
+  userId: string,
+  options: { studioSessionId?: string } = {},
+) {
   assertCutRecoveryInput(input);
   await authorize(db, userId);
   return db.transaction(async tx => {
@@ -109,8 +143,20 @@ export async function recoverHouseCuts(db: DrizzleDB, gameIdOrSlug: string, inpu
     }
     journal.recovery = { key: input.idempotencyKey, previous: job.journal ?? null, failure: job.failure,
       requestedBy: userId, requestedAt: new Date().toISOString() };
-    await tx.update(schema.houseCutJobs).set(await storeFields({ source, journal, status: "queued" as const, failure: null,
+    await tx.update(schema.houseCutJobs).set(await storeFields({ source, journal, requestedBy: userId, status: "queued" as const, failure: null,
       leaseToken: null, leaseUntil: null, updatedAt: new Date() }, { source: "json-gzip", journal: "json-gzip" })).where(eq(schema.houseCutJobs.id, job.id));
+    const remainingBudgetUsd = Math.max(0, (job.journal?.budgetUsd ?? 1) - (job.journal ? cutTrialSpend(job.journal) : 0));
+    const quote = estimateHouseCutQuote({ audienceCount: 1, budgetUsd: remainingBudgetUsd });
+    await reserveCreditHold(tx, {
+      idempotencyKey: houseCutHoldKey(job.id, input.idempotencyKey),
+      userId,
+      studioSessionId: options.studioSessionId ?? null,
+      gameId: game.id,
+      operationKind: "house_cut",
+      targetId: job.id,
+      holdMillicredits: quote.maxHoldMillicredits,
+      isProducer: true,
+    });
     return { id: job.id, status: "queued" as const, gameId: game.id };
   }).then(async ({ gameId, ...result }) => {
     if (result.status === "queued") {

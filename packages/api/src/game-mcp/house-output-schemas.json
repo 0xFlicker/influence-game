@@ -231,12 +231,6 @@
                       }
                     ]
                   },
-                  "setup": {
-                    "$ref": "#/definitions/WerewolfSetup"
-                  },
-                  "gameId": {
-                    "type": "string"
-                  },
                   "outcome": {
                     "anyOf": [
                       {
@@ -246,6 +240,12 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "setup": {
+                    "$ref": "#/definitions/WerewolfSetup"
+                  },
+                  "gameId": {
+                    "type": "string"
                   },
                   "rulesVersion": {
                     "enum": [
@@ -471,12 +471,6 @@
                         }
                       ]
                     },
-                    "setup": {
-                      "$ref": "#/definitions/WerewolfSetup"
-                    },
-                    "gameId": {
-                      "type": "string"
-                    },
                     "outcome": {
                       "anyOf": [
                         {
@@ -486,6 +480,12 @@
                           "type": "null"
                         }
                       ]
+                    },
+                    "setup": {
+                      "$ref": "#/definitions/WerewolfSetup"
+                    },
+                    "gameId": {
+                      "type": "string"
                     },
                     "rulesVersion": {
                       "enum": [
@@ -2220,42 +2220,6 @@
           "type": "number"
         }
       },
-      "WerewolfSetup": {
-        "type": "object",
-        "properties": {
-          "playerCount": {
-            "enum": [
-              6,
-              7,
-              8
-            ],
-            "type": "number"
-          },
-          "wolves": {
-            "enum": [
-              1,
-              2
-            ],
-            "type": "number"
-          },
-          "seer": {
-            "type": "boolean"
-          },
-          "doctor": {
-            "type": "boolean"
-          },
-          "hunter": {
-            "type": "boolean"
-          }
-        },
-        "additionalProperties": false,
-        "required": [
-          "doctor",
-          "playerCount",
-          "seer",
-          "wolves"
-        ]
-      },
       "WerewolfOutcome": {
         "type": "object",
         "properties": {
@@ -2293,6 +2257,42 @@
           "faction",
           "reason",
           "winnerIds"
+        ]
+      },
+      "WerewolfSetup": {
+        "type": "object",
+        "properties": {
+          "playerCount": {
+            "enum": [
+              6,
+              7,
+              8
+            ],
+            "type": "number"
+          },
+          "wolves": {
+            "enum": [
+              1,
+              2
+            ],
+            "type": "number"
+          },
+          "seer": {
+            "type": "boolean"
+          },
+          "doctor": {
+            "type": "boolean"
+          },
+          "hunter": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "doctor",
+          "playerCount",
+          "seer",
+          "wolves"
         ]
       },
       "WerewolfPublicEntry": {

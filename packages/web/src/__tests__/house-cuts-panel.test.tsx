@@ -1,10 +1,10 @@
-import { expect, test } from "bun:test";
+import { expect, mock, test } from "bun:test";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Window } from "happy-dom";
 import { fileURLToPath } from "node:url";
 
-test("Studio Cuts backfills, retries exact unknown requests, and refreshes status", async () => {
+test("Studio Cuts backfills, retries exact unknown requests, enforces producer-only access, and refreshes status", async () => {
   if (process.env.HOUSE_CUTS_PANEL_TEST !== "1") {
     const child = Bun.spawn([process.execPath, "test", fileURLToPath(import.meta.url)], { env: { ...process.env, HOUSE_CUTS_PANEL_TEST: "1" }, stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
@@ -14,9 +14,14 @@ test("Studio Cuts backfills, retries exact unknown requests, and refreshes statu
   const keys = ["window", "document", "navigator", "localStorage", "Element", "HTMLElement", "Node", "Event"] as const;
   const saved = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   for (const key of keys) Object.defineProperty(globalThis, key, { configurable: true, value: key === "window" ? dom : dom[key] });
+  let roles = ["producer"];
+  mock.module("@/hooks/use-permissions", () => ({
+    usePermissions: () => ({ loading: false, roles, permissions: [], hasPermission: () => false }),
+  }));
   const { setApiBase } = await import("../lib/api"); setApiBase("");
   const originalFetch = globalThis.fetch;
   let status = "missing", action: string | null = "backfill", failRecovery = true;
+  let diagnosticsReads = 0;
   const requests: { url: string; body: Record<string, unknown> }[] = [];
   globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
     if (init?.method === "POST") {
@@ -25,12 +30,25 @@ test("Studio Cuts backfills, retries exact unknown requests, and refreshes statu
       status = "queued"; action = null;
       return Response.json({ id: "job", status });
     }
+    diagnosticsReads++;
     return Response.json([{ audience: "public", status, action, budgetUsd: 1, spentUsd: .1, expectedUpdatedAt: "2026-11-01T00:00:00.000Z" }]);
   }, { preconnect: originalFetch.preconnect }) as typeof fetch;
   const { AdminSessionProvider } = await import("../app/admin/admin-session");
-  const { AdminHouseCutsDialog, AdminHouseCutsPill, HouseCutsPanel } = await import("../app/admin/production/house-cuts-panel");
+  const { AdminHouseCutsDialog, AdminHouseCutsPill, HouseCutsPanel, hasProducerRole } = await import("../app/admin/production/house-cuts-panel");
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   try {
+    expect(hasProducerRole(["producer"])).toBe(true);
+    expect(hasProducerRole(["sysop"])).toBe(false);
+    expect(hasProducerRole(["admin"])).toBe(false);
+
+    // Non-producer roles (including sysop/admin) cannot read or trigger House Cuts actions.
+    roles = ["sysop", "admin"];
+    const deniedView = render(<QueryClientProvider client={client}><AdminSessionProvider scope="denied"><HouseCutsPanel gameId="game" slug="slug" /></AdminSessionProvider></QueryClientProvider>);
+    expect(deniedView.getByRole("alert").textContent).toContain("Producer access is required");
+    expect(diagnosticsReads).toBe(0);
+    deniedView.unmount();
+
+    roles = ["producer"];
     const view = render(<QueryClientProvider client={client}><AdminSessionProvider scope="test"><HouseCutsPanel gameId="game" slug="slug" /></AdminSessionProvider></QueryClientProvider>);
     fireEvent.click(await view.findByRole("button", { name: "Generate missing Cuts" }));
     await view.findByText("Queued");

@@ -3672,8 +3672,11 @@ describe("ProductionGameMcpJsonRpcServer", () => {
 
   test("uses a developer-sized default raw trace read limit", async () => {
     const calls: Array<Record<string, unknown>> = [];
+    const stubRbacDb = {
+      select: () => ({ from: () => ({ innerJoin: () => ({ where: async () => [] }) }) }),
+    } as unknown as DrizzleDB;
     const readModel = new ProductionGameMcpReadModel(
-      {} as DrizzleDB,
+      stubRbacDb,
       {
         readContent: async (manifestId: string, options: Record<string, unknown>) => {
           calls.push({ manifestId, ...options });
@@ -3698,14 +3701,17 @@ describe("ProductionGameMcpJsonRpcServer", () => {
       purpose: "production_game_mcp_read_trace_content",
       maxBytes: 8 * 1024 * 1024,
       offsetBytes: 0,
-      accessor: { userId: "producer-1", roles: ["producer"] },
+      accessor: { userId: "producer-1", roles: ["producer"], permissions: [] },
     }]);
   });
 
   test("routes provider failure manifests through the existing producer tools with bounded continuation and an untrusted-content marker", async () => {
     const calls: Array<Record<string, unknown>> = [];
+    const stubRbacDb = {
+      select: () => ({ from: () => ({ innerJoin: () => ({ where: async () => [] }) }) }),
+    } as unknown as DrizzleDB;
     const readModel = new ProductionGameMcpReadModel(
-      {} as DrizzleDB,
+      stubRbacDb,
       {
         listManifests: async (gameIdOrSlug: string, options: Record<string, unknown>) => {
           calls.push({ method: "list", gameIdOrSlug, ...options });
@@ -3769,7 +3775,7 @@ describe("ProductionGameMcpJsonRpcServer", () => {
         cursor: undefined,
         cursorBinding: expect.any(String),
         evidenceType: "provider_attempt_failure",
-        accessor: { userId: "producer-1", roles: ["producer"] },
+        accessor: { userId: "producer-1", roles: ["producer"], permissions: [] },
       },
       {
         method: "read",
@@ -3778,7 +3784,7 @@ describe("ProductionGameMcpJsonRpcServer", () => {
         purpose: "production_game_mcp_read_trace_content",
         maxBytes: 32,
         offsetBytes: 32,
-        accessor: { userId: "producer-1", roles: ["producer"] },
+        accessor: { userId: "producer-1", roles: ["producer"], permissions: [] },
       },
     ]);
   });

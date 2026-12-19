@@ -1,7 +1,6 @@
 import { operatorInspectionGameFilter, ordinaryGameFilter } from "./game-visibility";
 import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
-import { hasProductionRole } from "../db/rbac.js";
 import { readInfluenceVisualPause } from "./visual-policy.js";
 import { readWerewolfVisualPause } from "./werewolf-visual-policy.js";
 
@@ -15,7 +14,7 @@ export type ProductionLibraryQuery = {
 };
 
 export function canDiscoverProduction(access: ProductionLibraryAccess) {
-  return hasProductionRole(access.roles)
+  return access.roles.includes("producer")
     || access.permissions.some(permission => permission === "view_admin" || permission === "manage_roles" || permission === "manage_competitions");
 }
 
@@ -51,12 +50,19 @@ export function parseProductionLibraryQuery(query: Record<string, string>): Prod
 /** Metadata allowlist only. No scene plans, provider receipts, cast references or history. */
 export async function readProductionLibrary(db: DrizzleDB, query: ProductionLibraryQuery, access: ProductionLibraryAccess) {
   const games = schema.games, episodes = schema.gameEpisodePresentations, jobs = schema.visualRepairJobs;
+  const audioTracks = schema.gameAudioTracks, renderJobs = schema.renderJobs, houseCutJobs = schema.houseCutJobs;
   const created = sql`${games.createdAt}::timestamptz`;
   const needsAttention = sql<boolean>`(${games.status} = 'suspended' OR EXISTS (
     SELECT 1 FROM ${jobs} WHERE ${jobs.gameId} = ${games.id} AND ${jobs.status} IN ('failed', 'needs_reconciliation')
+  ) OR EXISTS (
+    SELECT 1 FROM ${audioTracks} WHERE ${audioTracks.gameId} = ${games.id} AND ${audioTracks.status} = 'failed'
+  ) OR EXISTS (
+    SELECT 1 FROM ${renderJobs} WHERE ${renderJobs.gameId} = ${games.id} AND ${renderJobs.state} = 'failed'
+  ) OR EXISTS (
+    SELECT 1 FROM ${houseCutJobs} WHERE ${houseCutJobs.gameId} = ${games.id} AND ${houseCutJobs.status} = 'failed'
   ) OR ${episodes.status} = 'failed')`;
   const search = query.search?.replace(/[\\%_]/g, "\\$&");
-  const producer = hasProductionRole(access.roles);
+  const producer = access.roles.includes("producer");
   const permission = (name: string) => access.permissions.includes(name);
   const canSeePuzzler = permission("manage_competitions");
   const canSeeOrdinary = producer || permission("view_admin") || permission("manage_roles");

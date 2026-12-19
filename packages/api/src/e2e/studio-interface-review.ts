@@ -5,14 +5,35 @@ import type { Page, NodeFor } from "puppeteer";
 
 type Bounds = {x: number; y: number; width: number; height: number; bottom: number};
 type Layout = {viewport: {width: number; height: number}; page: {width: number; height: number}; monitor: Bounds; editor: Bounds; timeline: Bounds};
-type StudioDialog = "Presentation" | "Local recordings" | "Export selected cut" | "Selected cut rule" | "Scene versions & production" | "Source settings" | "Workspace";
+export type StudioOpsDialog =
+  | "Presentation & Source"
+  | "Export & Cloud Render"
+  | "Diary Room"
+  | "Episode Copy"
+  | "Trailer & Poster"
+  | "House Cuts"
+  | "Visual Recovery"
+  | "Keyboard Shortcuts";
+export type StudioInspectorTab = "beat" | "rules" | "visual" | "audio";
 
-/** Native clicks stay inside the current top-layer dialog, when one is open. */
+/** Native clicks stay inside the current top-layer dialog, when one is open. Matches visible text or aria-label. */
 export async function clickStudioButton(page: Page, text: string, scope = "") {
   const expression = `(() => {const root = ${scope ? `document.querySelector(${JSON.stringify(scope)})` : "Array.from(document.querySelectorAll('dialog[open]')).at(-1) ?? document"};
-    return Array.from(root?.querySelectorAll('button') ?? []).find(node => node.textContent?.trim() === ${JSON.stringify(text)} && !node.disabled && node.getClientRects().length > 0);})()`;
+    const buttons = Array.from(root?.querySelectorAll('button') ?? []).filter(node => !node.disabled && node.getClientRects().length > 0);
+    return buttons.find(node => node.textContent?.trim() === ${JSON.stringify(text)} || node.getAttribute('aria-label') === ${JSON.stringify(text)});})()`;
   // Re-resolve after media preparation replaces the toolbar. The locator owns
   // readiness and detached-node retries while retaining native pointer input.
+  await page.locator(new Function(`return ${expression}`) as () => NodeFor<"button">).click();
+}
+
+/** Switch between "Source" and "My Cut" in the top command bar. */
+export async function selectStudioView(page: Page, view: "source" | "cut") {
+  const shortcut = view === "source" ? "1" : "2";
+  const expression = `(() => {
+    const group = document.querySelector('[aria-label="Studio monitor view"]');
+    const buttons = Array.from(group?.querySelectorAll('button') ?? []).filter(node => !node.disabled && node.getClientRects().length > 0);
+    return buttons.find(node => node.getAttribute('aria-keyshortcuts') === ${JSON.stringify(shortcut)}) ?? buttons[${view === "source" ? 0 : 1}];
+  })()`;
   await page.locator(new Function(`return ${expression}`) as () => NodeFor<"button">).click();
 }
 
@@ -23,21 +44,143 @@ export async function setStudioInput(page: Page, label: string, value: string) {
     node.dispatchEvent(new Event('input', {bubbles: true}));})()`);
 }
 
-export async function openStudioDialog(page: Page, title: StudioDialog) {
-  if (await page.$(`dialog[open][aria-label="${title}"]`)) return;
-  const trigger = {Presentation: "Presentation", "Local recordings": "Recordings", "Export selected cut": "Export…", "Selected cut rule": "Cut rule", "Scene versions & production": "Scene versions…", "Source settings": "Source settings", "Workspace": "Workspace"}[title];
-  // Use the stable toolbar while source loading replaces the properties pane.
-  if (!await page.$('dialog[open]') && ["Presentation", "Local recordings", "Source settings", "Workspace", "Scene versions & production"].includes(title)) await clickStudioButton(page, "Tools");
-  if (title === "Selected cut rule") {
-    const expression = "Array.from(document.querySelectorAll('button')).find(node => node.textContent?.trim().startsWith('Cut rule') && node.getClientRects().length > 0)";
-    await page.locator(new Function(`return ${expression}`) as () => NodeFor<"button">).click();
-  } else await clickStudioButton(page, trigger);
-  await page.waitForSelector(`dialog[open][aria-label="${title}"]`, {visible: true});
-  if (title === "Scene versions & production") {
-    // The bounded reads expand the comparison pane and can move its action
-    // buttons. Wait for those reads before issuing a real pointer click.
-    await page.waitForFunction("!Array.from(document.querySelectorAll('dialog[open] [aria-label=\"Scene inspector\"] [role=status]')).some(node=>node.textContent?.startsWith('Loading '))");
+/** Ensure a moment row is mounted and scrolled into view inside the virtualized beat browser before interacting with it. */
+export async function ensureStudioMomentVisible(page: Page, id: string) {
+  await page.evaluate(`(async () => {
+    const selector = ${JSON.stringify(`[data-moment-id="${id}"]`)};
+    const existing = document.querySelector(selector);
+    if (existing) { existing.scrollIntoView({ block: 'center' }); return; }
+    const browser = document.querySelector('[aria-label="Source moment browser"]');
+    const firstRow = browser?.querySelector('[data-moment-id]');
+    const list = firstRow?.parentElement?.parentElement?.parentElement
+      ?? Array.from(browser?.querySelectorAll('div') ?? []).find(node => node.querySelector('[data-moment-id]') && node.scrollHeight > node.clientHeight + 4 && getComputedStyle(node).overflowY !== 'visible');
+    if (!list) return;
+    list.scrollTop = 0;
+    list.dispatchEvent(new Event('scroll'));
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const step = Math.max(200, Math.floor(list.clientHeight * 0.7));
+    for (let pos = 0; pos <= list.scrollHeight + step; pos += step) {
+      const found = document.querySelector(selector);
+      if (found) { found.scrollIntoView({ block: 'center' }); return; }
+      list.scrollTop = pos;
+      list.dispatchEvent(new Event('scroll'));
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    }
+  })()`);
+  await page.waitForSelector(`[data-moment-id="${id}"]`, { visible: true });
+}
+
+/** Scroll the virtualized beat browser from top until the first beat of the given kind mounts, returning its ID. */
+export async function findFirstStudioMomentByKind(page: Page, kind: string): Promise<string> {
+  await page.waitForSelector('[aria-label="Source moment browser"]');
+  const id = await page.evaluate(`(async () => {
+    const selector = ${JSON.stringify(`[data-moment-id]:has([data-kind="${kind}"])`)};
+    const browser = document.querySelector('[aria-label="Source moment browser"]');
+    const firstRow = browser?.querySelector('[data-moment-id]');
+    const list = firstRow?.parentElement?.parentElement?.parentElement
+      ?? Array.from(browser?.querySelectorAll('div') ?? []).find(node => node.querySelector('[data-moment-id]') && node.scrollHeight > node.clientHeight + 4 && getComputedStyle(node).overflowY !== 'visible');
+    if (list) {
+      list.scrollTop = 0;
+      list.dispatchEvent(new Event('scroll'));
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    }
+    const existing = document.querySelector(selector);
+    if (existing) return existing.getAttribute('data-moment-id');
+    if (!list) return null;
+    const step = Math.max(200, Math.floor(list.clientHeight * 0.7));
+    for (let pos = 0; pos <= list.scrollHeight + step; pos += step) {
+      list.scrollTop = pos;
+      list.dispatchEvent(new Event('scroll'));
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const found = document.querySelector(selector);
+      if (found) return found.getAttribute('data-moment-id');
+    }
+    return null;
+  })()`) as string | null;
+  if (!id) throw new Error(`No Studio moment found with kind "${kind}"`);
+  return id;
+}
+
+/** Collect every moment ID of the given kind across the full virtualized beat browser in canonical order. */
+export async function findAllStudioMomentsByKind(page: Page, kind: string): Promise<string[]> {
+  await page.waitForSelector('[aria-label="Source moment browser"]');
+  return await page.evaluate(`(async () => {
+    const selector = ${JSON.stringify(`[data-moment-id]:has([data-kind="${kind}"])`)};
+    const seen = new Set();
+    const result = [];
+    const collect = () => {
+      for (const node of document.querySelectorAll(selector)) {
+        const id = node.getAttribute('data-moment-id');
+        if (id && !seen.has(id)) { seen.add(id); result.push(id); }
+      }
+    };
+    const browser = document.querySelector('[aria-label="Source moment browser"]');
+    const firstRow = browser?.querySelector('[data-moment-id]');
+    const list = firstRow?.parentElement?.parentElement?.parentElement
+      ?? Array.from(browser?.querySelectorAll('div') ?? []).find(node => node.querySelector('[data-moment-id]') && node.scrollHeight > node.clientHeight + 4 && getComputedStyle(node).overflowY !== 'visible');
+    if (list) {
+      list.scrollTop = 0;
+      list.dispatchEvent(new Event('scroll'));
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const step = Math.max(200, Math.floor(list.clientHeight * 0.7));
+      for (let pos = 0; pos <= list.scrollHeight + step; pos += step) {
+        list.scrollTop = pos;
+        list.dispatchEvent(new Event('scroll'));
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        collect();
+      }
+      list.scrollTop = 0;
+      list.dispatchEvent(new Event('scroll'));
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    } else {
+      collect();
+    }
+    return result;
+  })()`) as string[];
+}
+
+/** Open one of the right-hand inspector tabs (Beat | Cut | Visual | Audio), expanding Inspector on mobile viewports. */
+export async function openStudioInspectorTab(page: Page, tab: StudioInspectorTab) {
+  const isNarrow = await page.evaluate("window.innerWidth <= 700") as boolean;
+  if (isNarrow) {
+    await page.waitForSelector('nav[aria-label="Editor panels"]', { visible: true });
   }
+  const needsMobileInspector = await page.evaluate(`(() => {
+    const nav = document.querySelector('nav[aria-label="Editor panels"]');
+    if (!nav || nav.getClientRects().length === 0) return false;
+    const btn = Array.from(nav.querySelectorAll('button')).find(node => node.textContent?.trim() === 'Inspector');
+    return Boolean(btn && btn.getAttribute('aria-pressed') !== 'true');
+  })()`);
+  if (needsMobileInspector) {
+    await clickStudioButton(page, "Inspector", 'nav[aria-label="Editor panels"]');
+  }
+  await page.waitForSelector('nav[aria-label="Inspector sections"]', { visible: true });
+  const expression = tab === "rules"
+    ? `document.querySelector('nav[aria-label="Inspector sections"] button[aria-label="Cut rules"]')`
+    : `Array.from(document.querySelectorAll('nav[aria-label="Inspector sections"] button')).find(node => node.textContent?.trim() === ${JSON.stringify({ beat: "Beat", visual: "Visual", audio: "Audio" }[tab])} && node.getClientRects().length > 0)`;
+  await page.locator(new Function(`return ${expression}`) as () => NodeFor<"button">).click();
+  if (tab === "visual") {
+    await page.waitForSelector('[aria-label="Scene inspector"]', { visible: true });
+    await page.waitForFunction("!Array.from(document.querySelectorAll('[aria-label=\"Scene inspector\"] [role=status]')).some(node=>node.textContent?.startsWith('Loading '))");
+  }
+}
+
+export async function openStudioDialog(page: Page, title: StudioOpsDialog) {
+  if (await page.$(`dialog[open][aria-label="${title}"]`)) return;
+  if (!await page.$('dialog[open]')) {
+    if (title === "Export & Cloud Render") {
+      await clickStudioButton(page, "Export");
+    } else if (title === "Keyboard Shortcuts" && await page.$('button[aria-label="Keyboard hints"]')) {
+      await clickStudioButton(page, "Keyboard hints");
+    } else {
+      await clickStudioButton(page, "Publishing & Ops");
+    }
+  }
+  await page.waitForSelector('dialog[open] nav[aria-label="Publishing & Ops"]', { visible: true });
+  if (!await page.$(`dialog[open][aria-label="${title}"]`)) {
+    await clickStudioButton(page, title, 'nav[aria-label="Publishing & Ops"]');
+  }
+  await page.waitForSelector(`dialog[open][aria-label="${title}"]`, { visible: true });
 }
 
 export async function closeStudioDialog(page: Page) {
@@ -46,7 +189,10 @@ export async function closeStudioDialog(page: Page) {
 }
 
 export async function openStudioSelect(page: Page, label: string) {
-  const expression = `Array.from(document.querySelectorAll('button[role="combobox"]')).find(node => document.getElementById(node.getAttribute('aria-labelledby')?.split(' ')[0])?.textContent === ${JSON.stringify(label)} && node.getClientRects().length > 0)`;
+  const expression = `(() => {
+    const root = Array.from(document.querySelectorAll('dialog[open]')).at(-1) ?? document;
+    return Array.from(root.querySelectorAll('button[role="combobox"]')).find(node => document.getElementById(node.getAttribute('aria-labelledby')?.split(' ')[0])?.textContent === ${JSON.stringify(label)} && node.getClientRects().length > 0);
+  })()`;
   await page.waitForFunction(expression);
   const node = await page.evaluateHandle(expression);
   try {await node.asElement()!.click();} finally {await node.dispose();}
@@ -54,13 +200,23 @@ export async function openStudioSelect(page: Page, label: string) {
 }
 
 export async function chooseStudioOption(page: Page, label: string, optionLabel: string) {
-  if (label === "Production audience" && !await page.$('dialog[open][aria-label="Source settings"]')) await openStudioDialog(page,"Source settings");
+  let openedPresentation = false;
+  if (label === "Production audience" && !await page.$('dialog[open][aria-label="Presentation & Source"]')) {
+    const visibleDirect = await page.evaluate(`Boolean(Array.from(document.querySelectorAll('button[role="combobox"]')).find(node => document.getElementById(node.getAttribute('aria-labelledby')?.split(' ')[0])?.textContent === 'Production audience' && node.getClientRects().length > 0))`);
+    if (!visibleDirect) {
+      await openStudioDialog(page, "Presentation & Source");
+      openedPresentation = true;
+    }
+  }
   await openStudioSelect(page, label);
   const expression = `Array.from(document.querySelectorAll('[role="listbox"] [role="option"]')).find(node => node.lastElementChild?.textContent === ${JSON.stringify(optionLabel)})`;
   await page.waitForFunction(expression);
   const node = await page.evaluateHandle(expression);
   try {await node.asElement()!.click();} finally {await node.dispose();}
   await page.waitForFunction("!document.querySelector('[role=\"listbox\"]')");
+  if (openedPresentation && label !== "Production audience" && await page.$('dialog[open][aria-label="Presentation & Source"]')) {
+    await closeStudioDialog(page);
+  }
 }
 
 async function layout(page: Page) {
@@ -83,6 +239,7 @@ async function synchronized(page: Page, following = true) {
 }
 
 async function clickMoment(page: Page, id: string) {
+  await ensureStudioMomentVisible(page, id);
   const row = await page.waitForSelector(`[data-moment-id="${id}"] button[aria-label="Seek to moment"]`, {visible: true});
   await row!.click();
   await page.waitForFunction(`document.querySelector('[data-preview-moment]')?.getAttribute('data-preview-moment') === ${JSON.stringify(id)}`);
@@ -90,6 +247,7 @@ async function clickMoment(page: Page, id: string) {
 }
 
 export async function markStudioLabel(page: Page, name = "Smart", checked = true, waitForSave = true) {
+  await openStudioInspectorTab(page, "beat");
   const expression = `Array.from(document.querySelectorAll('[aria-label="Moment properties"] label')).find(node=>node.textContent?.trim()===${JSON.stringify(name)})?.querySelector('input[type="checkbox"]')`;
   await page.waitForFunction(expression);
   if (await page.evaluate(`${expression}?.checked`) !== checked) {
@@ -100,6 +258,7 @@ export async function markStudioLabel(page: Page, name = "Smart", checked = true
 }
 
 export async function addStudioTag(page: Page) {
+  await openStudioInspectorTab(page, "beat");
   await page.$eval('[aria-label="Moment properties"] details',node=>{(node as unknown as {open:boolean}).open=true;});
   await clickStudioButton(page,"Add tag");
   const count=await page.$$eval('[aria-label="Moment properties"] input[aria-label^="Tag key"]',nodes=>nodes.length);
@@ -113,9 +272,9 @@ export async function addStudioTag(page: Page) {
   } else await setStudioInput(page,`Tag value ${existing+1}`,"true");
 }
 
-/** Build finite cut rules through their real controls, without injecting selection state. */
+/** Build finite cut rules through their real inline Cut inspector controls, without injecting selection state. */
 export async function configureStudioCut(page: Page, thinking: "Smart" | "Mistake" | "None" | "All", speech: "Smart" | "Mistake" | "None" | "All") {
-  await openStudioDialog(page,"Selected cut rule");
+  await openStudioInspectorTab(page, "rules");
   for (const [kind, value] of [["Thinking",thinking],["Speech",speech]]) {
     await chooseStudioOption(page,`${kind} inclusion`,["Smart","Mistake"].includes(value!) ? "Matching labels" : value!);
     if (["Smart","Mistake"].includes(value!)) for (const label of kind === "Thinking" ? ["Smart","4th wall","Mistake"] : ["Smart","Mistake","Aggressive"]) {
@@ -127,7 +286,7 @@ export async function configureStudioCut(page: Page, thinking: "Smart" | "Mistak
     const selector = `[aria-label="${label}"]`;
     if (await page.$eval(selector,node=>(node as unknown as {checked:boolean}).checked)) await page.click(selector);
   }
-  await closeStudioDialog(page);
+  await openStudioInspectorTab(page, "beat");
 }
 
 /** Actual canonical Studio UI against the caller's isolated API and database. */
@@ -146,10 +305,11 @@ export async function proveStudioInterface(page: Page, narrow: Page, fixture: {t
 
   await clickMoment(page,fixture.speechId);
   const speechFrame = Number(await page.$eval("[data-preview-frame]",node=>node.getAttribute("data-preview-frame")));
+  await ensureStudioMomentVisible(page, fixture.thoughtId);
   await page.click(`[data-moment-id="${fixture.thoughtId}"] button:not([aria-label])`);
   await page.waitForFunction(`document.querySelector('[data-selected-moment]')?.getAttribute('data-selected-moment')===${JSON.stringify(fixture.thoughtId)}`);
   await synchronized(page);
-  await page.waitForFunction("Number(getComputedStyle(document.querySelector('[data-preview-frame] [data-in-scene-thinking]')).opacity)===1");
+  await page.waitForFunction("(() => { const el = document.querySelector('[data-preview-frame] [data-in-scene-thinking]'); return Boolean(el && Number(getComputedStyle(el).opacity) === 1); })()");
   const thoughtContent = Number(await page.$eval("[data-preview-frame]",node=>node.getAttribute("data-preview-frame")));
   expect(thoughtContent).not.toBe(speechFrame);
   expect(await page.$('[data-preview-frame] [data-speech-bubble]')).toBeNull();
@@ -162,7 +322,7 @@ export async function proveStudioInterface(page: Page, narrow: Page, fixture: {t
   expect(await page.evaluate("document.body.innerText.includes('Checkbox labels save immediately.')")).toBe(true);
   await setStudioInput(page,"Seek frame",String(speechFrame+1)); await synchronized(page,false);
   expect(await page.$eval("[data-selected-moment]",node=>node.getAttribute("data-selected-moment"))).toBe(fixture.thoughtId);
-  await clickStudioButton(page,"Follow current moment"); await synchronized(page);
+  await clickStudioButton(page,"Follow"); await synchronized(page);
 
   // Content selection and start seeking stay distinct; filtering never seeks.
   const beforeFilter = await page.$eval("[data-preview-frame]",node=>node.getAttribute("data-preview-frame"));
@@ -190,16 +350,16 @@ export async function proveStudioInterface(page: Page, narrow: Page, fixture: {t
   const wheel = await viewport(); expect(wheel.frame).toBe(frameBeforeZoom);
   expect(Math.abs(wheel.frame/wheel.duration*wheel.total-wheel.left-wheel.width/2)).toBeLessThan(4);
   await page.keyboard.down("Shift"); await page.mouse.wheel({deltaY:100}); await page.keyboard.up("Shift");
-  await page.waitForFunction(`document.querySelector('[aria-label="Timeline playhead"]').parentElement.scrollLeft>${wheel.left+50} && !document.querySelector('[aria-label="Auto-scroll timeline"]').checked`);
-  expect(await page.$eval('[aria-label="Auto-scroll timeline"]',node=>(node as unknown as {checked:boolean}).checked)).toBe(false);
+  await page.waitForFunction(`document.querySelector('[aria-label="Timeline playhead"]').parentElement.scrollLeft>${wheel.left+50} && document.querySelector('[aria-label="Auto-scroll timeline"]')?.getAttribute('aria-pressed')==='false'`);
+  expect(await page.$eval('[aria-label="Auto-scroll timeline"]',node=>node.getAttribute('aria-pressed'))).toBe("false");
   const shifted = await viewport(); await page.mouse.wheel({deltaX:-80});
   await page.waitForFunction(`document.querySelector('[aria-label="Timeline playhead"]').parentElement.scrollLeft<${shifted.left-30}`);
   await setStudioInput(page,"Timeline horizontal position","0");
   await page.waitForFunction("document.querySelector('[aria-label=\"Timeline playhead\"]').parentElement.scrollLeft===0");
   expect((await viewport()).frame).toBe(frameBeforeZoom);
-  await clickStudioButton(page,"Recenter"); const recentered=await viewport();
+  await clickStudioButton(page,"Recenter timeline"); const recentered=await viewport();
   expect(recentered.left).toBeGreaterThan(0);
-  expect(await page.$eval('[aria-label="Auto-scroll timeline"]',node=>(node as unknown as {checked:boolean}).checked)).toBe(false);
+  expect(await page.$eval('[aria-label="Auto-scroll timeline"]',node=>node.getAttribute('aria-pressed'))).toBe("false");
 
   // Real captured pointer held at each edge pans and samples continuously.
   const dragFrames: number[] = [];
@@ -217,7 +377,7 @@ export async function proveStudioInterface(page: Page, narrow: Page, fixture: {t
   await page.evaluate("(()=>{const node=document.querySelector('[aria-label=\"Timeline playhead\"]');node.addEventListener('pointerdown',event=>{window.__studioPointer=event.pointerId;},{once:true});node.addEventListener('lostpointercapture',()=>{window.__studioLostCapture=true;},{once:true});})()");
   await page.mouse.move(boxBounds.x+boxBounds.width-2,boxBounds.y+boxBounds.height/2); await page.mouse.down();
   await page.mouse.move(boxBounds.x+boxBounds.width-3,boxBounds.y+boxBounds.height/2);
-  await page.waitForFunction("Array.from(document.querySelectorAll('[aria-label=\"Playback controls\"] button')).some(node=>node.textContent?.trim()==='Play')");
+  await page.waitForFunction("Boolean(document.querySelector('[aria-label=\"Playback controls\"] button[aria-label=\"Play\"]'))");
   await page.evaluate("document.querySelector('[aria-label=\"Timeline playhead\"]').releasePointerCapture(window.__studioPointer)");
   await page.mouse.move(boxBounds.x+boxBounds.width/2,boxBounds.y+boxBounds.height/2);
   await page.waitForFunction("window.__studioLostCapture===true"); await page.mouse.up();
@@ -225,7 +385,7 @@ export async function proveStudioInterface(page: Page, narrow: Page, fixture: {t
   const cancelled=await viewport();
   await page.evaluate("new Promise(resolve=>setTimeout(resolve,150))");
   expect((await viewport()).frame).toBe(cancelled.frame); expect((await viewport()).left).toBe(cancelled.left);
-  expect(await page.evaluate("Array.from(document.querySelectorAll('[aria-label=\"Playback controls\"] button')).some(node=>node.textContent?.trim()==='Play')")).toBe(true);
+  expect(await page.evaluate("Boolean(document.querySelector('[aria-label=\"Playback controls\"] button[aria-label=\"Play\"]'))")).toBe(true);
   await setStudioInput(page,"Timeline horizontal position","0");
   await page.click('[aria-label="Auto-scroll timeline"]');
   for(const start of [0,Math.floor(maximum*.35)]) {
@@ -240,9 +400,9 @@ export async function proveStudioInterface(page: Page, narrow: Page, fixture: {t
     const after=await viewport(); expect(after.frame/after.duration*after.total-after.left).toBeLessThan(after.width*.4);
   }
   await setStudioInput(page,"Seek frame",String(maximum-2)); await clickStudioButton(page,"Play");
-  await page.waitForFunction("Array.from(document.querySelectorAll('[aria-label=\"Playback controls\"] button')).some(node=>node.textContent?.trim()==='Play')");
+  await page.waitForFunction("Boolean(document.querySelector('[aria-label=\"Playback controls\"] button[aria-label=\"Play\"]'))");
   expect((await viewport()).frame).toBe(maximum);
-  await clickStudioButton(page,"Fit"); await page.waitForFunction("document.querySelector('[aria-label=\"Timeline playhead\"]').parentElement.scrollLeft===0");
+  await clickStudioButton(page,"Fit timeline"); await page.waitForFunction("document.querySelector('[aria-label=\"Timeline playhead\"]').parentElement.scrollLeft===0");
 
   // Actual accessible separator resize, native arrow behavior, breakpoint identity.
   await clickMoment(page,fixture.thoughtId); await page.evaluate("window.__studioPlayer=document.querySelector('[data-preview-frame]').firstElementChild");
@@ -251,24 +411,24 @@ export async function proveStudioInterface(page: Page, narrow: Page, fixture: {t
   await page.mouse.move(separator.x+separator.width/2,separator.y+separator.height/2); await page.mouse.down();
   await page.mouse.move(separator.x-130,separator.y+separator.height/2); await page.mouse.up();
   await page.waitForFunction(`document.querySelector('[aria-label="Playable preview"]').getBoundingClientRect().left<${desktop.monitor.x-80}`);
-  expect((await layout(page)).monitor.height).toBeGreaterThan(desktop.monitor.height + 20);
+  expect((await layout(page)).monitor.width).toBeGreaterThan(desktop.monitor.width + 80);
   expect((await viewport()).frame).toBe(preserved);
   await page.focus('[role="separator"]'); await page.keyboard.press("ArrowLeft");
   expect((await viewport()).frame).toBe(preserved);
   expect(await page.evaluate("window.__studioPlayer===document.querySelector('[data-preview-frame]').firstElementChild")).toBe(true);
-  const muteBeforeResize=await page.evaluate("Array.from(document.querySelectorAll('[aria-label=\"Playback controls\"] button')).find(node=>['Mute','Unmute'].includes(node.textContent?.trim()))?.textContent");
+  const muteBeforeResize=await page.evaluate("document.querySelector('[aria-label=\"Playback controls\"] button[aria-keyshortcuts=\"m\"]')?.getAttribute('aria-label')");
   await clickStudioButton(page,"Play");
   const playingSeparator=(await (await page.$('[role="separator"]'))!.boundingBox())!;
   await page.mouse.move(playingSeparator.x+playingSeparator.width/2,playingSeparator.y+playingSeparator.height/2); await page.mouse.down();
   await page.mouse.move(playingSeparator.x+60,playingSeparator.y+playingSeparator.height/2); await page.mouse.up();
   await page.waitForFunction(`Number(document.querySelector('[data-preview-frame]').getAttribute('data-preview-frame'))>${preserved+3}`);
   expect(await page.evaluate("window.__studioPlayer===document.querySelector('[data-preview-frame]').firstElementChild")).toBe(true);
-  expect(await page.evaluate("Array.from(document.querySelectorAll('[aria-label=\"Playback controls\"] button')).some(node=>node.textContent?.trim()==='Pause')")).toBe(true);
-  expect(await page.evaluate("Array.from(document.querySelectorAll('[aria-label=\"Playback controls\"] button')).find(node=>['Mute','Unmute'].includes(node.textContent?.trim()))?.textContent")).toBe(muteBeforeResize);
+  expect(await page.evaluate("Boolean(document.querySelector('[aria-label=\"Playback controls\"] button[aria-label=\"Pause\"]'))")).toBe(true);
+  expect(await page.evaluate("document.querySelector('[aria-label=\"Playback controls\"] button[aria-keyshortcuts=\"m\"]')?.getAttribute('aria-label')")).toBe(muteBeforeResize);
   await clickStudioButton(page,"Pause"); await setStudioInput(page,"Seek frame",String(preserved)); await synchronized(page);
   await page.setViewport({width:390,height:844}); await synchronized(page);
   expect(await page.evaluate("window.__studioPlayer===document.querySelector('[data-preview-frame]').firstElementChild")).toBe(true);
-  await clickStudioButton(page,"Properties");
+  await clickStudioButton(page,"Inspector",'nav[aria-label="Editor panels"]');
   expect((await viewport()).frame).toBe(preserved);
   expect(await page.evaluate("window.__studioPlayer===document.querySelector('[data-preview-frame]').firstElementChild")).toBe(true);
   await page.setViewport({width:1440,height:920}); await synchronized(page);
@@ -280,7 +440,7 @@ export async function proveStudioInterface(page: Page, narrow: Page, fixture: {t
   const saveModifier = await page.evaluate("navigator.platform.toLowerCase().includes('mac')") ? "Meta" : "Control";
   await page.keyboard.down(saveModifier); await page.keyboard.press("Enter"); await page.keyboard.up(saveModifier);
   expect((await saveSpeech).status()).toBe(200);
-  await configureStudioCut(page,"Smart","Smart"); await clickStudioButton(page,"Selected cut");
+  await configureStudioCut(page,"Smart","Smart"); await selectStudioView(page,"cut");
   await page.waitForFunction("document.querySelector('[data-preview-view]')?.getAttribute('data-preview-view')==='cut'");
   expect(await page.$$eval('[data-moment-id]',nodes=>nodes.map(n=>n.getAttribute('data-moment-id')))).toEqual([fixture.thoughtId,fixture.speechId]);
   await clickMoment(page,fixture.speechId); await markStudioLabel(page,"Smart",false);
@@ -288,17 +448,17 @@ export async function proveStudioInterface(page: Page, narrow: Page, fixture: {t
   await clickMoment(page,fixture.thoughtId); await setStudioInput(page,"Seek frame","60"); await synchronized(page);
   expect(await page.$eval('[data-preview-frame]',node=>node.textContent?.includes("I will listen closely"))).toBe(false);
   await page.screenshot({path:join(tmpdir(),"production-studio-revised-desktop.png")});
-  await clickStudioButton(page,"Source"); await synchronized(page);
+  await selectStudioView(page,"source"); await synchronized(page);
 
-  await openStudioDialog(page,"Presentation"); await openStudioSelect(page,"Aspect ratio");
-  const dropdown=await page.evaluate(`(()=>{const menu=document.querySelector('[role="listbox"]').getBoundingClientRect(),trigger=document.querySelector('button[role="combobox"][aria-expanded="true"]').getBoundingClientRect();return {left:menu.left,top:menu.top,triggerLeft:trigger.left,triggerBottom:trigger.bottom,right:menu.right,insideDialog:!!document.querySelector('[role="listbox"]').closest('dialog[open]')};})()`) as {left:number;top:number;triggerLeft:number;triggerBottom:number;right:number;insideDialog:boolean};
+  await openStudioDialog(page,"Presentation & Source"); await openStudioSelect(page,"Aspect ratio");
+  const dropdown=await page.evaluate(`(()=>{const menu=document.querySelector('[role="listbox"]').getBoundingClientRect(),trigger=document.querySelector('dialog[open] button[role="combobox"][aria-expanded="true"]').getBoundingClientRect();return {left:menu.left,top:menu.top,triggerLeft:trigger.left,triggerBottom:trigger.bottom,right:menu.right,insideDialog:!!document.querySelector('[role="listbox"]').closest('dialog[open]')};})()`) as {left:number;top:number;triggerLeft:number;triggerBottom:number;right:number;insideDialog:boolean};
   expect(dropdown.insideDialog).toBe(true); expect(Math.abs(dropdown.left-dropdown.triggerLeft)).toBeLessThan(12);
   await page.keyboard.press("Escape"); expect(await page.$('dialog[open]')).not.toBeNull();
   await chooseStudioOption(page,"Aspect ratio","Portrait · 9:16");
   expect(await page.$eval('[aria-label="readingRate"]',node=>node.getBoundingClientRect().width)).toBeGreaterThanOrEqual(110);
   await closeStudioDialog(page); await synchronized(page); const portrait=await layout(page);
   const beforeFps=(await viewport()).frame;
-  await openStudioDialog(page,"Export selected cut"); await chooseStudioOption(page,"Output size","1920 pixels · full HD"); await chooseStudioOption(page,"Frames per second","60 fps"); await closeStudioDialog(page);
+  await openStudioDialog(page,"Export & Cloud Render"); await chooseStudioOption(page,"Output size","1920 px · Full HD"); await chooseStudioOption(page,"Frames per second","60 fps"); await closeStudioDialog(page);
   await synchronized(page); const fullHd=await layout(page);
   expect(Math.abs((await viewport()).frame-beforeFps*2)).toBeLessThanOrEqual(1); expect(fullHd.monitor.height).toBe(portrait.monitor.height);
 
@@ -306,24 +466,27 @@ export async function proveStudioInterface(page: Page, narrow: Page, fixture: {t
   const phone=await layout(narrow); expect(phone.editor.y).toBe(0);
   expect(phone.page.width).toBeLessThanOrEqual(390); expect(phone.page.height).toBeLessThanOrEqual(844); expect(phone.monitor.height).toBeGreaterThan(180);
   expect(await narrow.$eval('[aria-label="Source moment browser"]',node=>node.getBoundingClientRect().height)).toBeGreaterThan(150);
-  await clickMoment(narrow,fixture.thoughtId); await clickStudioButton(narrow,"Properties");
+  await clickMoment(narrow,fixture.thoughtId); await openStudioInspectorTab(narrow,"beat");
   await narrow.waitForSelector('fieldset input[type="checkbox"]',{visible:true});
   expect((await layout(narrow)).monitor.height).toBeGreaterThanOrEqual(phone.monitor.height);
-  await openStudioDialog(narrow,"Local recordings"); await closeStudioDialog(narrow);
+  await openStudioInspectorTab(narrow,"audio"); await openStudioInspectorTab(narrow,"beat");
   await narrow.screenshot({path:join(tmpdir(),"production-studio-revised-narrow.png")});
   await page.bringToFront(); await page.setViewport({width:1000,height:600}); const short=await layout(page);
   expect(short.page.width).toBeLessThanOrEqual(1000); expect(short.page.height).toBeLessThanOrEqual(600);
   await page.setViewport({width:1440,height:920});
   await clickStudioButton(page,"Fullscreen"); await page.waitForFunction("document.fullscreenElement?.hasAttribute('data-production-workspace')");
-  await openStudioDialog(page,"Source settings"); await closeStudioDialog(page);
+  await openStudioDialog(page,"Presentation & Source"); await closeStudioDialog(page);
   await clickStudioButton(page,"Fullscreen"); await page.waitForFunction("!document.fullscreenElement");
   const mysteryUrl = new URL(fixture.werewolfUrl); mysteryUrl.searchParams.set("audience","mystery");
   await page.goto(mysteryUrl.toString(),{waitUntil:"domcontentloaded"}); await page.waitForSelector("[data-composition-frame]");
   await page.click('[aria-label="Moment type filters"] button:nth-child(2)');
   expect(await page.$$('[data-moment-id]')).toHaveLength(0);
   expect(await page.evaluate("document.body.innerText.includes('Thinking is unavailable in Mystery')")).toBe(true);
-  await openStudioDialog(page,"Source settings"); await chooseStudioOption(page,"Production audience","Omniscient");
-  await page.waitForSelector('[data-moment-id] [data-kind="thinking"]'); await synchronized(page);
+  await openStudioDialog(page,"Presentation & Source");
+  await chooseStudioOption(page,"Production audience","Omniscient");
+  await page.waitForFunction("new URL(location.href).searchParams.get('audience')==='omniscient' && !document.querySelector('dialog[open]') && !!document.querySelector('[data-composition-frame]')");
+  await findFirstStudioMomentByKind(page, "thinking"); await synchronized(page);
+  await page.evaluate("localStorage.removeItem('house.studio.moments-width'); localStorage.removeItem('house.studio.inspector-width');");
   expect(errors).toEqual([]); expect(consoleErrors.filter(s=>s.includes('unique "key"'))).toEqual([]);
   return {desktop,phone,short,portrait,fullHd,dropdown,dragFrames,playheadZoom:true,realWheelPan:true,heldEdgeDragging:true,lostCaptureStopsSeek:true,playbackPaging:true,resizePreservesPlayer:true,playingResizePreservesPlayback:true,
     limitations:"Isolated canonical data and real browser input. Paid providers, live writes and operator acceptance remain separate."};

@@ -104,9 +104,11 @@ export function AdminPostgameMediaPill({
 export function AdminPostgameMediaPanel({
   game,
   canManage,
+  embedded = false,
 }: {
   game: Pick<AdminGameSummary, "id" | "slug">;
   canManage: boolean;
+  embedded?: boolean;
 }) {
   const media = usePostgameMediaOperation(game.id);
   const { data: detail, error, reason, setReason, pending: submitting, confirming, setConfirming, action, actionLabel, notice } = media;
@@ -114,8 +116,9 @@ export function AdminPostgameMediaPanel({
       <section
         aria-label="Trailer media"
         data-testid="admin-postgame-media-panel"
+        data-embedded={embedded || undefined}
       >
-        <p className="text-xs tracking-wide text-white/35">{game.slug}</p>
+        {!embedded && <p className="text-xs tracking-wide text-white/35">{game.slug}</p>}
 
         {!detail && !error ? <p className="mt-8 text-sm text-white/40">Loading media state...</p> : null}
         {error ? <p className="mt-5 rounded-md border border-red-800/40 bg-red-950/30 p-3 text-sm text-red-200" role="alert">{error}</p> : null}

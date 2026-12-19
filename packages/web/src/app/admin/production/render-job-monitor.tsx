@@ -11,15 +11,15 @@ import styles from "./render-job-monitor.module.css";
 
 const route="/admin/production/renders";
 export function RenderJobMonitor() {
-  const session=useAdminSession(),params=useSearchParams(),{roles}=usePermissions();
-  const allowed=roles.includes("producer")||roles.includes("sysop");
+  const session=useAdminSession(),params=useSearchParams(),{roles,hasPermission}=usePermissions();
+  const allowed=roles.includes("producer")||Boolean(hasPermission?.("manage_competitions"));
   const [denied]=useAdminValue("access-denied:/api/admin/renders",false);
   const [error,setError]=useState<string|null>(null);
   const status=params.get("status")??"all",workload=params.get("workload")??"",gameId=params.get("gameId");
   const query=new URLSearchParams(params);query.set("limit","25");
   const url=`/api/admin/renders/jobs?${query}`;
   const jobs=useQuery({queryKey:["admin",session.scope,url],enabled:allowed&&!denied,queryFn:({signal})=>session.read<RenderMonitorPage>(url,signal),
-    retry:false,refetchInterval:query=>(query.state.data?.summary.active??0)>0?15000:false,refetchIntervalInBackground:false});
+    retry:false,refetchInterval:query=>query.state.error?false:(query.state.data?.summary.active??0)>0?15000:false,refetchIntervalInBackground:false});
   function change(values:Record<string,string|null>) {
     const next=new URLSearchParams(window.location.search);next.delete("cursor");
     for(const [key,value] of Object.entries(values))if(value&&value!=="all")next.set(key,value);else next.delete(key);
@@ -38,7 +38,7 @@ export function RenderJobMonitor() {
   const data=denied?undefined:jobs.data,filtered=!!(params.get("status")||workload||gameId||params.get("search"));
   const next=new URLSearchParams(params);if(data?.nextCursor)next.set("cursor",data.nextCursor);
   const scopeName=data?.jobs.find(job=>job.gameId===gameId)?.game.title??data?.jobs.find(job=>job.gameId===gameId)?.game.slug??gameId;
-  if(!allowed)return <p role="alert">Current Producer or Sysop access is required to view render jobs.</p>;
+  if(!allowed)return <p role="alert">Current Producer access is required to view render jobs.</p>;
   return <section className={styles.monitor} aria-label="Global render monitor">
     <header className={styles.header}>
       <div><p className={styles.breadcrumb}><Link href="/admin/production">Production library</Link><span aria-hidden="true"> / </span>Render jobs</p>
@@ -80,7 +80,7 @@ function RenderMonitorRow({job,refresh,onError}:{job:RenderJobRow;refresh:()=>Pr
   const failed=job.failure?(renderFailureLabels[job.failure]??job.failure.replaceAll("_"," ")):null;
   async function copy() {try {await navigator.clipboard.writeText(job.id);setCopied(true);}catch {onError("Clipboard unavailable. Select the full job ID in Details to copy it.");}}
   return <Fragment><tr data-render-job-id={job.id} data-state={job.state}>
-    <td data-label="Game"><Link className={styles.game} href={`/admin/production/games/${encodeURIComponent(job.gameId)}`}>{title}</Link><span className={styles.secondary}>{job.game.kind==="werewolf"?"Werewolf":"Influence"} · {job.game.slug}</span>
+    <td data-label="Game"><Link className={styles.game} href={`/admin/production/games/${encodeURIComponent(job.gameId)}`}>{title}</Link><span className={styles.secondary}>{job.game.kind==="werewolf"?"Werewolf":job.game.kind==="puzzler"?"Puzzler":"Influence"} · {job.game.slug}</span>
       <Link className={styles.scopeLink} href={`${route}?gameId=${encodeURIComponent(job.gameId)}`}>Jobs for this game →</Link></td>
     <td data-label="Output"><strong>{job.workload==="trailer"?"Trailer":"Studio export"}</strong><span className={styles.secondary}>{job.workload==="trailer"?"Public trailer":"Private output"} · {job.requester}</span><code className={styles.shortId} title={job.id}>{job.id.slice(0,8)}</code></td>
     <td data-label="Status"><span className={styles.badge} data-state={job.state}><i aria-hidden="true"/>{state}</span>

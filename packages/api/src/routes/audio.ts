@@ -106,7 +106,7 @@ export function createAudioRoutes(db: DrizzleDB, options: AudioRoutesOptions = {
             const bytes = await readPayload(pointer);
             c.header(PROJECTION_HEADER, "hit");
             c.header(DATABASE_STATE_HEADER, "bypassed");
-            return audioBytesResponse(c, bytes);
+            return audioBytesResponse(c, bytes, { immutable: true });
           }
         }
       }
@@ -138,7 +138,7 @@ export function createAudioRoutes(db: DrizzleDB, options: AudioRoutesOptions = {
         return c.json(publication);
       }
       const bytes = await readPublishedAudioBytes(db, idOrSlug, version, typedAudience, includeThinking);
-      return audioBytesResponse(c, bytes);
+      return audioBytesResponse(c, bytes, { immutable: true });
     } catch (error) {
       if (isTransientDatabaseWakeError(error)) {
         options.onDatabaseWakeFailure?.();
@@ -151,11 +151,12 @@ export function createAudioRoutes(db: DrizzleDB, options: AudioRoutesOptions = {
 }
 
 /** Shared transport only; each route must authorize its exact stored version first. */
-export function audioBytesResponse(c: Context, bytes: Uint8Array | null) {
+export function audioBytesResponse(c: Context, bytes: Uint8Array | null, options: { immutable?: boolean } = {}) {
   if (!bytes) return c.json({ error: "Audio not found" }, 404);
   const requested = c.req.header("Range"), range = audioRange(requested, bytes.length);
   c.header("Accept-Ranges", "bytes");
   if (!range) { c.header("Content-Range", `bytes */${bytes.length}`); return c.body(null, 416); }
+  if (options.immutable) c.header("Cache-Control", "private, max-age=3600, immutable");
   c.header("Content-Type", "audio/mpeg"); c.header("Content-Length", String(range.end - range.start + 1));
   if (requested) c.header("Content-Range", `bytes ${range.start}-${range.end}/${bytes.length}`);
   return c.body(new Uint8Array(bytes.subarray(range.start, range.end + 1)), requested ? 206 : 200);
