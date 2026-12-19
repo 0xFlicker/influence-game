@@ -1,6 +1,8 @@
 import { and, eq } from "drizzle-orm";
+import { ProviderDeferredError } from "@influence/engine";
 import { schema, type DrizzleDB } from "../../db";
 import { renewGameRunOwner } from "../game-ownership";
+import { deferProviderGame } from "../provider-game-retry";
 import { readJson } from "../payload-storage";
 import { restoreCompetitionPackage } from "../competitions/package-storage";
 import { assertModelMatch } from "./journal";
@@ -63,11 +65,19 @@ async function execute(db: DrizzleDB, gameId: string, controller: AbortControlle
       context = { stage: "provider_decision", slot: plan.slot, actorId: plan.actorId };
       const [turn] = await db.select().from(schema.puzzlerTurns).where(and(eq(schema.puzzlerTurns.gameId, gameId), eq(schema.puzzlerTurns.slot, plan.slot)));
       let candidate: unknown;
-      if (turn?.status === "captured" && turn.evidence) candidate = (await readJson(turn.evidence) as { candidate: unknown }).candidate;
-      else candidate = await (await import("./package-provider")).executePackageProviderDecision(run, plan);
+      let thinking: string | undefined;
+      if (turn?.status === "captured" && turn.evidence) {
+        const captured = await readJson(turn.evidence) as { candidate: unknown; thinking?: string };
+        candidate = captured.candidate;
+        thinking = typeof captured.thinking === "string" ? captured.thinking : undefined;
+      } else {
+        const executed = await (await import("./package-provider")).executePackageProviderDecision(run, plan);
+        candidate = executed.decision;
+        thinking = executed.thinking;
+      }
       signal.throwIfAborted(); if (leaseError) throw leaseError;
       context = { stage: "submit_decision", slot: plan.slot, actorId: plan.actorId };
-      await submitPackageDecision(run, plan, candidate);
+      await submitPackageDecision(run, plan, candidate, thinking);
     }
     // The result closed the lease. A projection failure must not replay paid turns.
     clearInterval(heartbeat);
@@ -79,6 +89,14 @@ async function execute(db: DrizzleDB, gameId: string, controller: AbortControlle
     const shutdown = signal.reason instanceof PuzzlerShutdownError;
     // Provider cancellation may wrap the original timeout in a transport error.
     const failure = signal.reason instanceof PuzzlerTimeoutError ? signal.reason : error;
+    if (!shutdown && !leaseError && failure instanceof ProviderDeferredError) {
+      const outcome = await deferProviderGame(db, gameId, epoch, failure);
+      if (outcome === "deferred") return;
+      if (outcome === "suspended") {
+        await interruptPuzzlerMatch(db, gameId, epoch, failure, "failure", context, { allowSuspendedOwner: true });
+      }
+      throw error;
+    }
     await interruptPuzzlerMatch(db, gameId, epoch, failure, shutdown ? "shutdown" : "failure", context);
     // Let the shared worker enqueue its continuation while the game remains in progress.
     if (!shutdown && !(failure instanceof PuzzlerTimeoutError)) throw error;

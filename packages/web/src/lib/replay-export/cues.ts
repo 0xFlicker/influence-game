@@ -42,6 +42,8 @@ import type {
   PresentationCue,
 } from "../../app/games/[slug]/components/types";
 import type { AcceptedVisualScene } from "@influence/engine/visual-mode";
+import type { SceneMoment } from "@influence/engine/competitions/scene";
+import type { PuzzlerCastMember } from "../puzzler-api";
 import type { MusicSection } from "../../components/watch/watch-music";
 import { compileSafetyBounceLobbyLookup } from "../../app/games/[slug]/components/safety-bounce-scene-model";
 import type { ReplaySource } from "./source";
@@ -50,10 +52,12 @@ import {composeInfluencePresentation, influenceCastArt} from "../../app/games/[s
 import {influenceMusic} from "../../app/games/[slug]/components/influence-music";
 import type {InfluenceOpeningCue} from "../../app/games/[slug]/components/types";
 
+export type PuzzlerBoardMode = "auto" | "show" | "hide";
+
 export type ExportPicture =
   | {
       kind: "thinking";
-      gameKind: "influence" | "werewolf";
+      gameKind: "influence" | "werewolf" | "puzzler";
       actor: Extract<VisualPresentationBeat, {kind: "portrait"}>["player"];
       roleLabel?: string;
       scene: AcceptedVisualScene | null;
@@ -83,6 +87,15 @@ export type ExportPicture =
       rooms: AcceptedVisualScene[];
       roster: (FormatPresentationRosterPlayer & {fullBodyReferenceUrl?:string;headRectangle?:import("@influence/engine/character-portrait").HeadRectangle})[];
       ledger: VoteLedgerState | null;
+    }
+  | {
+      kind: "puzzler";
+      gameId: string;
+      moment: SceneMoment;
+      seats: PuzzlerCastMember[];
+      backgroundUrl?: string;
+      boardMode: PuzzlerBoardMode;
+      thoughtOnly?: boolean;
     };
 export interface ExportCue {
   /** Canonical room framing survives an editorial cut without omitted dialogue. */
@@ -97,6 +110,7 @@ export interface ExportCue {
   source:
     | {kind: "opening"}
     | { kind: "werewolf"; cursor: number }
+    | { kind: "puzzler"; momentId: string; ordinal: number }
     | {
         kind: "influence";
         eventSequence: number | null;

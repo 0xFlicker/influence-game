@@ -1,9 +1,9 @@
-import {decodeProductionSelection,validateProductionTags,type ProductionSelection,type ProductionTags} from "./index";
+import {decodeProductionSelection,validateProductionTags,type ProductionGameKind,type ProductionSelection,type ProductionTags} from "./index";
 import {decodeProductionSettings,type ProductionPresentationSettings} from "./settings";
 import {decodeProductionRecordings,type ProductionRecording} from "./recordings";
 
 export interface ProductionExportDescriptor {
-  schema:"house.production-selection";version:1;gameId:string;gameKind:"influence"|"werewolf";
+  schema:"house.production-selection";version:1;gameId:string;gameKind:ProductionGameKind;
   audience:"public"|"mystery"|"omniscient";sourceSnapshot:Record<string,unknown>;momentIds:string[];
   selection:ProductionSelection;settings:ProductionPresentationSettings;copy:{title?:string};
   recordings:ProductionRecording[];
@@ -31,8 +31,8 @@ export function decodeProductionExport(value:unknown):ProductionExportDescriptor
   const input = value as Record<string,unknown>;
   if (Object.keys(input).sort().join() !== "annotations,audience,copy,gameId,gameKind,hash,momentIds,recordings,schema,selection,settings,sourceSnapshot,version"
     || input.schema !== "house.production-selection" || input.version !== 1 || typeof input.gameId !== "string" || !input.gameId || input.gameId.length > 200
-    || !["influence","werewolf"].includes(String(input.gameKind)) || !["public","mystery","omniscient"].includes(String(input.audience))
-    || (input.gameKind === "influence" ? input.audience !== "public" : input.audience === "public")
+    || !["influence","werewolf","puzzler"].includes(String(input.gameKind)) || !["public","mystery","omniscient"].includes(String(input.audience))
+    || (input.gameKind === "influence" ? input.audience !== "public" : input.gameKind === "werewolf" ? input.audience === "public" : input.audience === "mystery")
     || !input.sourceSnapshot || typeof input.sourceSnapshot !== "object" || Array.isArray(input.sourceSnapshot)
     || !Array.isArray(input.momentIds) || input.momentIds.length > 50000 || input.momentIds.some(id => typeof id !== "string" || !id || id.length > 8192)
     || new Set(input.momentIds).size !== input.momentIds.length
@@ -49,7 +49,8 @@ export function decodeProductionExport(value:unknown):ProductionExportDescriptor
     return {momentId:row.momentId,tags:validateProductionTags(row.tags),revision:row.revision};
   });
   if (input.audience === "mystery" && selection.thinking) throw new Error("Mystery cannot select private thinking");
-  return {schema:"house.production-selection",version:1,gameId:input.gameId,gameKind:input.gameKind as "influence"|"werewolf",
+  if (input.gameKind === "puzzler" && input.audience === "public" && selection.thinking) throw new Error("Public Puzzler audience cannot select private thinking");
+  return {schema:"house.production-selection",version:1,gameId:input.gameId,gameKind:input.gameKind as ProductionGameKind,
     audience:input.audience as ProductionExportDescriptor["audience"],sourceSnapshot:input.sourceSnapshot as Record<string,unknown>,
     momentIds:input.momentIds as string[],selection,settings:decodeProductionSettings(input.settings),copy:decodeProductionCopy(input.copy),recordings,annotations,hash:input.hash};
 }

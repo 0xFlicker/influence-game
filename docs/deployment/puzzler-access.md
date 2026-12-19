@@ -58,7 +58,7 @@ Both **Build budget · USD** and **Model budget · USD** are optional. Blank lea
 
 The worker gives Codex the remaining optional build allowance in whole cents rounded up, using [session spend control](https://developers.openai.com/api/docs/guides/agents-api/sessions/manage). The displayed estimate uses returned token usage and the cumulative reported spend when available. Hosted sandbox fees can be separate. The implementation session has 30 minutes across submissions and worker replacements. Cancelling a running build shows **Stopping Codex** until the worker reconciles the turn. Dispatched work may still be billed.
 
-A live match also has a 60-minute execution window starting at launch, including queue time and worker handoffs. Expiry pauses play and cancels an outstanding request. Only an operator can grant another hour with **Resume match**. Resuming retains the match, accepted turns, retry history and cumulative spend. A spent budget cannot be reset by resuming. Choose a new allowance on a new playtest if needed. These operational limits never set a clock for contestant speech or mingling.
+A live match also has a 360-minute execution window starting at launch, including queue time and worker handoffs. Expiry pauses play and cancels an outstanding request. Only an operator can grant another 360 minutes with **Resume match**. Resuming retains the match, accepted turns, retry history and cumulative spend. A spent budget cannot be reset by resuming. Choose a new allowance on a new playtest if needed. These operational limits never set a clock for contestant speech or mingling.
 
 ## First staging playtest
 

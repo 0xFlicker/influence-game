@@ -9,8 +9,23 @@ import { agentNeedsPortraitCrop } from "@/lib/agent-entry";
 import { getPersonaLabel } from "@/lib/personas";
 import "./agent-selector.css";
 
-interface PickerProps {
-  agents: SavedAgent[];
+export interface PickerAgent {
+  id: string;
+  name: string;
+  personaKey: string | null;
+  avatarUrl: string | null;
+  modelPreference?: SavedAgent["modelPreference"];
+  source?: "saved" | "house";
+}
+
+function pickerPersonaLabel(personaKey: string | null | undefined): string {
+  if (!personaKey) return "Agent";
+  if (personaKey === "broker") return "Broker";
+  return getPersonaLabel(personaKey);
+}
+
+interface PickerProps<TAgent extends PickerAgent = SavedAgent> {
+  agents: TAgent[];
   title: ReactNode;
   description: string;
   selectedIds: string[];
@@ -19,19 +34,21 @@ interface PickerProps {
   children: ReactNode;
   empty: ReactNode;
   toolbar?: ReactNode;
+  countNoun?: { singular: string; plural: string };
   multiple?: boolean;
   loading?: boolean;
   disabled?: boolean;
   excludedIds?: string[];
-  record?: (agent: SavedAgent) => string;
+  record?: (agent: TAgent) => string;
   onSubmit?: (event: FormEvent) => void;
 }
 
 /** One searchable portrait grid. Callers own eligibility, submission and any side effects. */
-export function AgentPicker({
+export function AgentPicker<TAgent extends PickerAgent = SavedAgent>({
   agents, title, description, selectedIds, onChoose, onClose, children, empty, toolbar,
+  countNoun = { singular: "saved agent", plural: "saved agents" },
   multiple = false, loading = false, disabled = false, excludedIds = [], record, onSubmit,
-}: PickerProps) {
+}: PickerProps<TAgent>) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const titleId = useId();
@@ -40,7 +57,7 @@ export function AgentPicker({
   const [search, setSearch] = useState("");
   const query = search.trim().toLocaleLowerCase();
   const visibleAgents = query ? agents.filter(agent =>
-    `${agent.name} ${getPersonaLabel(agent.personaKey)} ${agentModelLabel(agent.modelPreference) ?? ""}`.toLocaleLowerCase().includes(query)
+    `${agent.name} ${agent.source === "house" ? "house baseline" : ""} ${pickerPersonaLabel(agent.personaKey)} ${agentModelLabel(agent.modelPreference) ?? ""}`.toLocaleLowerCase().includes(query)
   ) : agents;
   const full = multiple && !selectedIds.includes("");
 
@@ -89,7 +106,7 @@ export function AgentPicker({
             : agents.length === 0 ? empty
             : <fieldset disabled={disabled}>
               <legend className="agent-selector-count">
-                {query ? `${visibleAgents.length} of ${agents.length}` : agents.length} {agents.length === 1 ? "saved agent" : "saved agents"}
+                {query ? `${visibleAgents.length} of ${agents.length}` : agents.length} {agents.length === 1 ? countNoun.singular : countNoun.plural}
                 {!multiple && <span>Choose one for this game</span>}
               </legend>
               {visibleAgents.length === 0
@@ -98,6 +115,7 @@ export function AgentPicker({
                   {visibleAgents.map(agent => {
                     const seat = selectedIds.indexOf(agent.id);
                     const selected = seat >= 0;
+                    const roleLabel = pickerPersonaLabel(agent.personaKey);
                     return (
                       <label key={agent.id} className="agent-selector-card" data-selected={selected}>
                         <input type={multiple ? "checkbox" : "radio"} name={multiple ? undefined : "agent"} value={agent.id}
@@ -108,9 +126,11 @@ export function AgentPicker({
                           <span className="agent-selector-check" aria-hidden="true">{selected ? multiple ? seat + 1 : "✓" : "＋"}</span>
                         </span>
                         <span className="agent-selector-card-copy">
-                          <span className="agent-selector-role">{getPersonaLabel(agent.personaKey)}</span>
+                          <span className="agent-selector-role">{agent.source === "house" ? `House · ${roleLabel}` : roleLabel}</span>
                           <strong>{agent.name}</strong>
-                          <AgentModelLabel preference={agent.modelPreference} className="text-xs text-text-secondary break-all" />
+                          {agent.source === "house"
+                            ? <span className="block text-xs text-text-secondary">House baseline · uses default model</span>
+                            : <AgentModelLabel preference={agent.modelPreference} className="text-xs text-text-secondary break-all" />}
                           {record && <span className="agent-selector-record">{record(agent)}</span>}
                         </span>
                       </label>
@@ -127,14 +147,25 @@ export function AgentPicker({
 
 interface CastPickerProps {
   agents: SavedAgent[];
+  houseAgents?: PickerAgent[];
   selectedIds: string[];
   onClose: () => void;
   onApply: (ids: string[]) => void;
 }
 
-export function CastPicker({ agents, selectedIds, onClose, onApply }: CastPickerProps) {
+export function CastPicker({ agents, houseAgents = [], selectedIds, onClose, onApply }: CastPickerProps) {
   const [draft, setDraft] = useState(selectedIds);
-  const names = new Map(agents.map(agent => [agent.id, agent.name]));
+  const [filter, setFilter] = useState<"all" | "saved" | "house">("all");
+  const allAgents: PickerAgent[] = [
+    ...agents.map(agent => ({ ...agent, source: "saved" as const })),
+    ...houseAgents.map(agent => ({ ...agent, source: "house" as const })),
+  ];
+  const visiblePool = filter === "saved"
+    ? allAgents.filter(agent => agent.source === "saved")
+    : filter === "house"
+      ? allAgents.filter(agent => agent.source === "house")
+      : allAgents;
+  const names = new Map(allAgents.map(agent => [agent.id, agent.name]));
   const seats = draft.map((id, index) => names.has(id) && draft.indexOf(id) === index ? id : "");
   const count = seats.filter(Boolean).length;
   const full = count > 0 && count === seats.length;
@@ -145,16 +176,52 @@ export function CastPicker({ agents, selectedIds, onClose, onApply }: CastPicker
     setDraft(seats.map((value, index) => index === target ? current < 0 ? id : "" : value));
   }
 
+  function fillWithHouse() {
+    const used = new Set(seats.filter(Boolean));
+    const available = houseAgents.filter(agent => !used.has(agent.id));
+    let nextIndex = 0;
+    setDraft(seats.map(value => {
+      if (value) return value;
+      const pick = available[nextIndex++];
+      return pick ? pick.id : "";
+    }));
+  }
+
+  const hasHouse = houseAgents.length > 0;
   return (
-    <AgentPicker
+    <AgentPicker<PickerAgent>
       multiple
-      agents={agents}
+      agents={visiblePool}
       title={<>Choose your <em>cast</em></>}
-      description="Select agents in seat order. Remove one to open their seat for another agent."
+      description={hasHouse
+        ? "Select your agents or baseline House characters in seat order. Assign or override each seat's model after applying."
+        : "Select agents in seat order. Remove one to open their seat for another agent."}
+      countNoun={filter === "house"
+        ? { singular: "House baseline character", plural: "House baseline characters" }
+        : filter === "saved"
+          ? { singular: "saved agent", plural: "saved agents" }
+          : hasHouse
+            ? { singular: "character", plural: "characters" }
+            : { singular: "saved agent", plural: "saved agents" }}
+      toolbar={hasHouse ? (
+        <div className="agent-selector-filters" role="group" aria-label="Filter cast source">
+          <button type="button" className="agent-selector-filter" aria-pressed={filter === "all"} onClick={() => setFilter("all")}>
+            All ({allAgents.length})
+          </button>
+          <button type="button" className="agent-selector-filter" aria-pressed={filter === "saved"} onClick={() => setFilter("saved")}>
+            Your agents ({agents.length})
+          </button>
+          <button type="button" className="agent-selector-filter" aria-pressed={filter === "house"} onClick={() => setFilter("house")}>
+            House baseline ({houseAgents.length})
+          </button>
+        </div>
+      ) : undefined}
       onClose={onClose}
       selectedIds={seats}
       onChoose={toggle}
-      empty={<p className="agent-selector-message" role="status">No agents available.</p>}
+      empty={<p className="agent-selector-message" role="status">
+        {filter === "saved" ? "You have no saved agents yet. Switch to House baseline or All to seat House characters." : "No agents available."}
+      </p>}
     >
       <ol className="agent-selector-seats" aria-label="Cast in seat order">
         {seats.map((id, index) => <li key={index}>
@@ -165,6 +232,11 @@ export function CastPicker({ agents, selectedIds, onClose, onApply }: CastPicker
       </ol>
       <div className="agent-selector-submit-row">
         <p aria-live="polite">{count} of {seats.length} selected</p>
+        {hasHouse && !full && (
+          <button type="button" className="agent-selector-fill" onClick={fillWithHouse}>
+            Fill with House
+          </button>
+        )}
         <button type="button" className="agent-selector-clear" disabled={!count} onClick={() => setDraft(seats.map(() => ""))}>Clear cast</button>
         <button type="button" className="agent-selector-submit" disabled={!full} onClick={() => onApply(seats)}>Apply cast</button>
       </div>

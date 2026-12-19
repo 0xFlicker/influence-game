@@ -136,6 +136,13 @@ export function PuzzlerMatchDiagnosticsPanel({ gameId }: { gameId: string }) {
       {data.failure && (
         <p className="rounded border border-amber-300/25 bg-amber-950/20 px-3 py-2 text-xs text-amber-100">{data.failure}</p>
       )}
+      {data.providerRetry && (
+        <p className="rounded border border-cyan-300/25 bg-cyan-950/25 px-3 py-2 text-xs text-cyan-100">
+          {data.providerRetry.pending ? "Auto-retry scheduled" : "Retry wave ready"} · wave #{data.providerRetry.attempt} after{" "}
+          <span className="font-mono">{data.providerRetry.code}</span> · ready at{" "}
+          <span className="font-mono">{formatTimestamp(data.providerRetry.readyAt)}</span>
+        </p>
+      )}
       {data.admissionError && (
         <p role="alert" className="rounded border border-red-400/30 bg-red-950/25 px-3 py-2 text-xs text-red-200">
           Admission payload unreadable: {data.admissionError}
@@ -162,14 +169,27 @@ export function PuzzlerMatchDiagnosticsPanel({ gameId }: { gameId: string }) {
       </dl>
 
       {data.seats.length > 0 && (
-        <div className="text-xs text-white/70">
-          <span className="text-white/50">Seats: </span>
-          {data.seats.map((seat, index) => (
-            <span key={seat.id}>
-              {index > 0 ? ", " : ""}
-              <span className="font-mono text-white/90">{seat.id}</span> {seat.name} ({seat.model})
-            </span>
-          ))}
+        <div className="space-y-1 text-xs text-white/70">
+          <div>
+            <span className="text-white/50">Seats: </span>
+            {data.seats.map((seat, index) => (
+              <span key={seat.id}>
+                {index > 0 ? ", " : ""}
+                <span className="font-mono text-white/90">{seat.id}</span> {seat.name} ({seat.model}
+                {seat.fallbackModels && seat.fallbackModels.length > 0 ? ` → ${seat.fallbackModels.join(" → ")}` : ""})
+              </span>
+            ))}
+          </div>
+          {(data.reasoningEffort || data.fallbackModel) && (
+            <div className="flex flex-wrap gap-x-4 gap-y-1 text-white/60">
+              {data.reasoningEffort && (
+                <span>Reasoning: <span className="font-mono text-white/85">{data.reasoningEffort}</span></span>
+              )}
+              {data.fallbackModel && (
+                <span>Fallback: <span className="font-mono text-white/85">{data.fallbackModel}</span></span>
+              )}
+            </div>
+          )}
         </div>
       )}
 

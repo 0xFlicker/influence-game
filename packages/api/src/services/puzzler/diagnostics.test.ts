@@ -1,13 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { afterEach, expect, test } from "bun:test";
 import { Hono } from "hono";
-import { DEFAULT_MODEL_CATALOG_ID, resolveProviderManifest } from "@influence/engine";
+import { DEFAULT_MODEL_CATALOG_ID, ProviderCircuitOpenError, ProviderDeferredError, resolveProviderManifest } from "@influence/engine";
 import { canonicalDigest } from "@influence/engine/competitions/schemas";
+import { eq } from "drizzle-orm";
 import { schema } from "../../db";
 import { createSessionToken, type AuthEnv } from "../../middleware/auth";
 import { createPuzzlerRoutes } from "../../routes/puzzler";
 import { SandboxPackageError } from "../../competition-sandbox/vm";
 import { setCloudJobTransportForTests } from "../cloud-job-dispatcher";
+import { deferProviderGame } from "../provider-game-retry";
 import { storeJson, storeText } from "../payload-storage";
 import { setupTestDB } from "../../__tests__/test-utils";
 import { grantTestAuthority } from "../../__tests__/rbac-fixtures";
@@ -219,4 +221,79 @@ test("Puzzler diagnostics endpoint requires manage_competitions and exposes save
   // Recordings list reports head and failureCount.
   const { matches } = await listPresentationRecordings(db, version);
   expect(matches).toMatchObject([{ gameId, status: "interrupted", head: 0, failureCount: 3 }]);
+});
+
+test("transient ProviderDeferredError defers Puzzler matches without suspending, gates re-claim until readyAt, and surfaces retry + fallback details in diagnostics", async () => {
+  const { db, app, operator, version, operatorHeaders } = await setupFixture();
+  const roster = ["p1", "p2"];
+  const primaryModel = DEFAULT_MODEL_CATALOG_ID;
+  const fallbackModel = "openai:gpt-5.6-luna";
+  const routes = resolveProviderManifest([
+    { catalogId: primaryModel },
+    { catalogId: fallbackModel, maxCallsPerGame: 1000 },
+  ]);
+  const seats = roster.map(id => ({
+    id,
+    name: `Player ${id}`,
+    ownerId: null,
+    model: primaryModel,
+    fallbackModel,
+    providerRoute: routes[0]!,
+    providerRoutes: routes,
+    agentProfileId: null,
+    avatarUrl: null,
+    fullBodyReferenceUrl: null,
+    portraitCrop: null,
+    headPosition: null,
+  }));
+  const commission = { outcome: { kind: "ranking" }, consequence: { kind: "record_result" }, criteriaId: "score", tiePolicyId: "order" } as const;
+  const gameId = await persistNewPuzzlerMatch(db, operator, randomUUID(), version, {
+    sdk: 3,
+    purpose: "play",
+    initialize: { commission, roster },
+    seats,
+    maxProviderCostUsd: 5,
+    reasoningEffort: "high",
+    fallbackModel,
+  } as Parameters<typeof persistNewPuzzlerMatch>[4]);
+
+  await startOperatorPuzzlerMatch(db, gameId, "models", operator);
+  const epoch = await claimPuzzler(db, gameId, { processId: "worker-1" });
+  const transientCircuit = new ProviderCircuitOpenError(primaryModel, `entry:${primaryModel}`, 1, false);
+  const deferredError = new ProviderDeferredError(transientCircuit, {
+    gameId,
+    ownerEpoch: epoch,
+    actor: { id: "p1", name: "Player p1", role: "player" },
+    action: "puzzler.speech",
+    semantic: { version: 1, kind: "puzzler_action", packageDigest: version, inputHash: canonicalDigest({ slot: "1:speech" }), slot: "1:speech", subcallOrdinal: 0 },
+  });
+
+  const outcome = await deferProviderGame(db, gameId, epoch, deferredError);
+  expect(outcome).toBe("deferred");
+
+  // Match remains in_progress / running (NOT interrupted), and claimPuzzler respects readyAt backoff.
+  await expect(claimPuzzler(db, gameId, { processId: "worker-2" })).rejects.toThrow("Provider retry backoff is still pending");
+
+  const diagRes = await app.request(`/api/admin/puzzler/matches/${gameId}/diagnostics`, { headers: operatorHeaders });
+  expect(diagRes.status).toBe(200);
+  const diag = await diagRes.json() as PuzzlerMatchDiagnostics;
+  expect(diag.status).toBe("running");
+  expect(diag.gameStatus).toBe("in_progress");
+  expect(diag.reasoningEffort).toBe("high");
+  expect(diag.fallbackModel).toBe(fallbackModel);
+  expect(diag.seats[0]?.fallbackModels).toEqual([fallbackModel]);
+  expect(diag.providerRetry).toMatchObject({
+    attempt: 1,
+    code: "circuit_open",
+    pending: true,
+  });
+
+  // Once readyAt has passed, a worker can cleanly re-claim the running match.
+  const [gameRow] = await db.select({ config: schema.games.config }).from(schema.games).where(eq(schema.games.id, gameId));
+  const parsed = JSON.parse(gameRow!.config) as Record<string, unknown> & { providerRetry?: { readyAt: string } };
+  parsed.providerRetry!.readyAt = new Date(Date.now() - 1_000).toISOString();
+  await db.update(schema.games).set({ config: JSON.stringify(parsed) }).where(eq(schema.games.id, gameId));
+
+  const nextEpoch = await claimPuzzler(db, gameId, { processId: "worker-2" });
+  expect(nextEpoch).not.toBe(epoch);
 });

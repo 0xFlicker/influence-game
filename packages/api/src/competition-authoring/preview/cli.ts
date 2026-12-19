@@ -8,7 +8,21 @@ import { resultFromRanking, type OutcomeRequirement } from "@influence/engine/co
 import { validateSceneMoment, validateSceneRecipe } from "@influence/engine/competitions/scene";
 import { validateValue } from "@influence/engine/competitions/schemas";
 
-type PreviewBrief = { seatCount: number; backgroundId: string; outcome: OutcomeRequirement };
+type PreviewBrief = {
+  seatCount: number;
+  backgroundId: string;
+  outcome: OutcomeRequirement;
+  rooms?: readonly { id: string }[];
+};
+
+export function detectPreviewImageMime(bytes: Uint8Array, fallback: string): string {
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
+    && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) return "image/png";
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+  if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+    && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return "image/webp";
+  return fallback;
+}
 
 /** The workbench supplies example dialogue and standings. Raw 'present' output
  * can also be inspected directly, with a sample lobby or roster order. */
@@ -23,9 +37,13 @@ export function previewSource(input: unknown, brief: PreviewBrief, backgroundUrl
   const sceneList: unknown[] = Array.isArray(input) ? input : [input];
   if (sceneList.length === 0) throw new Error("The presentation returned no scenes for this moment");
   const assetId = "spatial_background";
+  const declaredRoomIds = (brief.rooms ?? [])
+    .map(room => (room && typeof room.id === "string" ? room.id : ""))
+    .filter(Boolean);
+  const allowedAssetIds = Array.from(new Set([assetId, brief.backgroundId, ...declaredRoomIds]));
   const moments = sceneList.map((entry, i) => {
     const wrapper = entry && typeof entry === "object" && "scene" in entry ? entry : { scene: entry };
-    const recipe = validateSceneRecipe(wrapper.scene, roster, [assetId, brief.backgroundId]);
+    const recipe = validateSceneRecipe(wrapper.scene, roster, allowedAssetIds);
     const moment: Record<string, unknown> = { ...wrapper, scene: { ...recipe, backgroundAssetId: assetId }, id: "preview-" + (i + 1), ordinal: i + 1 };
     if (recipe.kind === "conversation" && !("speech" in wrapper)) {
       moment.speech = {
@@ -58,8 +76,10 @@ async function screenshot(html: string, width: number, height: number, destinati
     const input = join(directory, "frame.html");
     const output = join(directory, "frame.png");
     await writeFile(input, html);
-    execFileSync("chromium-headless-shell", [
-      "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking",
+    const browser = process.env.PUZZLER_PREVIEW_BROWSER || "chromium-headless-shell";
+    const headlessFlag = browser.includes("headless-shell") ? "--headless" : "--headless=new";
+    execFileSync(browser, [
+      headlessFlag, "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking",
       "--hide-scrollbars", "--force-device-scale-factor=1", "--virtual-time-budget=1000",
       "--user-data-dir=" + join(directory, "profile"), "--window-size=" + width + "," + height,
       "--screenshot=" + output, pathToFileURL(input).href,
@@ -92,8 +112,9 @@ export async function preview(args: string[], assets: string, render: RenderFram
   if (!sourcePath.startsWith(workspace + "/") || !(outputDirectory + "/").startsWith(workspace + "/")) {
     throw new Error("Use files in the authoring workspace");
   }
+  const mimeType = detectPreviewImageMime(plate, room.mimeType);
   const source = previewSource(JSON.parse(await readFile(sourcePath, "utf8")), brief,
-    "data:" + room.mimeType + ";base64," + plate.toString("base64"));
+    "data:" + mimeType + ";base64," + plate.toString("base64"));
   const frame = render(source, width, height, page);
   const file = join(outputDirectory, basename(output));
   await screenshot(frame.html, width, height, file);

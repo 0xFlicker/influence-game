@@ -1,12 +1,36 @@
 "use client";
 
 import { useState } from "react";
+import { housePortraitUrl } from "@influence/engine/house-character-art";
+import { HOUSE_CAST } from "@influence/engine/house-personas";
 import { AgentAvatar } from "@/components/agent-avatar";
-import { CastPicker } from "@/components/casting/agent-picker";
+import { CastPicker, type PickerAgent } from "@/components/casting/agent-picker";
 import { ModelCombobox } from "@/components/model-combobox";
 import { modelRateLabel } from "@/components/model-pricing";
 import { resolveApiUrl, type ProviderModelInventoryEntry, type SavedAgent } from "@/lib/api";
-import type { PuzzlerCreateInput } from "@/lib/puzzler-api";
+import type { HouseCastPersona, PuzzlerCreateInput } from "@/lib/puzzler-api";
+
+export const HOUSE_SEAT_PREFIX = "house:";
+
+export function houseSeatId(persona: HouseCastPersona): string {
+  return `${HOUSE_SEAT_PREFIX}${persona}`;
+}
+
+export function parseHouseSeatId(id: string): HouseCastPersona | null {
+  if (!id.startsWith(HOUSE_SEAT_PREFIX)) return null;
+  const persona = id.slice(HOUSE_SEAT_PREFIX.length);
+  const member = HOUSE_CAST.find(candidate => candidate.personality === persona);
+  return member ? member.personality : null;
+}
+
+export const HOUSE_CAST_AGENTS: PickerAgent[] = HOUSE_CAST.map(member => ({
+  id: houseSeatId(member.personality),
+  name: member.name,
+  personaKey: member.personality,
+  avatarUrl: housePortraitUrl(member.name, member.personality),
+  modelPreference: "default",
+  source: "house",
+}));
 
 export interface CastSelection {
   seats: { agentId: string; override?: string }[];
@@ -24,8 +48,11 @@ interface CastOptions {
 // Keep the operator's choices separate from the resolved models. A change to the
 // match default should only move the seats that actually follow it.
 function resolveSeat({ agents, models, houseDefault, selection }: CastOptions, { agentId, override }: CastSelection["seats"][number]) {
-  const agent = agents.find(item => item.id === agentId);
-  const preference = agent?.modelPreference;
+  const savedAgent = agents.find(item => item.id === agentId);
+  const agent: PickerAgent | undefined = savedAgent
+    ? { ...savedAgent, source: "saved" }
+    : HOUSE_CAST_AGENTS.find(item => item.id === agentId);
+  const preference = agent?.source === "house" ? "default" : agent?.modelPreference;
   const preferredId = selection.usePreferences && preference && preference !== "default" ? preference.catalogId : undefined;
   const preferred = models.find(item => item.catalogId === preferredId);
   const matchDefault = models.find(item => item.catalogId === (selection.defaultModel ?? houseDefault));
@@ -48,6 +75,8 @@ export function resolveTrialCast(options: CastOptions): PuzzlerCreateInput["seat
     if (!model) throw new Error(seat.override && seat.override !== "default"
       ? `Choose an available model for ${agent.name} or reset their override.`
       : "Choose a default model for agents without an available preference.");
+    const housePersona = parseHouseSeatId(agent.id);
+    if (housePersona) return { housePersona, model: model.catalogId };
     return { agentProfileId: agent.id, model: model.catalogId };
   });
 }
@@ -60,6 +89,7 @@ export function TrialCast({ onChange, disabled, ...options }: CastOptions & {
   const { agents, models, houseDefault, selection } = options;
   const { seats, usePreferences } = selection;
   const filled = seats.some(seat => seat.agentId);
+  const hasOpenSeats = seats.some(seat => !seat.agentId);
   const defaultModel = models.find(model => model.catalogId === (selection.defaultModel ?? houseDefault));
   const choices = models.map(model => ({
     value: model.catalogId, label: model.displayName,
@@ -70,14 +100,35 @@ export function TrialCast({ onChange, disabled, ...options }: CastOptions & {
     onChange({ ...selection, seats: seats.map((seat, i) => i === index ? { ...seat, override } : seat) });
   }
 
+  function fillOpenSeatsWithHouse() {
+    const used = new Set(seats.map(seat => seat.agentId).filter(Boolean));
+    const available = HOUSE_CAST_AGENTS.filter(agent => !used.has(agent.id));
+    let nextIndex = 0;
+    onChange({
+      ...selection,
+      seats: seats.map(seat => {
+        if (seat.agentId) return seat;
+        const pick = available[nextIndex++];
+        return pick ? { agentId: pick.id } : seat;
+      }),
+    });
+  }
+
   return <div className="space-y-4">
     <div className="flex flex-wrap items-center justify-between gap-3">
       <h3 className="font-medium">Cast <span className="ml-2 text-sm font-normal text-white/65">{seats.length} agents</span></h3>
-      <button type="button" className="influence-button-secondary rounded-md px-4 py-2.5 text-sm" onClick={() => setEditing(true)}>
-        {filled ? "Edit cast" : "Choose agents"}
-      </button>
+      <div className="flex flex-wrap items-center gap-2">
+        {hasOpenSeats && (
+          <button type="button" className="influence-button-secondary rounded-md px-3.5 py-2.5 text-sm" disabled={disabled} onClick={fillOpenSeatsWithHouse}>
+            Fill with House
+          </button>
+        )}
+        <button type="button" className="influence-button-secondary rounded-md px-4 py-2.5 text-sm" disabled={disabled} onClick={() => setEditing(true)}>
+          {filled ? "Edit cast" : "Choose agents"}
+        </button>
+      </div>
     </div>
-    {editing && <CastPicker agents={agents} selectedIds={seats.map(seat => seat.agentId)} onClose={() => setEditing(false)}
+    {editing && <CastPicker agents={agents} houseAgents={HOUSE_CAST_AGENTS} selectedIds={seats.map(seat => seat.agentId)} onClose={() => setEditing(false)}
       onApply={ids => {
         if (ids.some((id, i) => id !== seats[i]?.agentId)) {
           onChange({ ...selection, seats: ids.map(agentId => seats.find(seat => seat.agentId === agentId) ?? { agentId }) });
@@ -106,11 +157,18 @@ export function TrialCast({ onChange, disabled, ...options }: CastOptions & {
       {seats.map((seat, index) => {
         const { agent, model, source, preferred } = resolveSeat(options, seat);
         const followsDefault = seat.override === "default";
-        return <li key={seat.agentId} className="flex min-w-0 flex-col justify-between gap-2 border-t border-white/10 pt-3">
+        return <li key={seat.agentId || `open-${index}`} className="flex min-w-0 flex-col justify-between gap-2 border-t border-white/10 pt-3">
           <div className="flex items-center gap-3">
             {agent ? <>
               <AgentAvatar name={agent.name} persona={agent.personaKey ?? ""} avatarUrl={agent.avatarUrl} size="10" />
-              <span className="min-w-0 break-words font-medium">{agent.name}</span>
+              <div className="min-w-0">
+                <span className="block break-words font-medium">{agent.name}</span>
+                {agent.source === "house" && (
+                  <span className="mt-0.5 inline-block rounded border border-amber-300/35 bg-amber-400/10 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wider text-amber-100">
+                    House baseline
+                  </span>
+                )}
+              </div>
             </> : <span role="alert">Agent unavailable. Edit cast to replace.</span>}
             {seat.override && <button type="button" className="ml-auto px-1 py-2 text-xs text-indigo-200 hover:underline"
               aria-label={`Reset model for seat ${index + 1}`} onClick={() => setOverride(index)}>Reset</button>}
@@ -132,6 +190,6 @@ export function ModelSpendNotice({ hasBudget }: { hasBudget: boolean }) {
   return <p className="max-w-xl break-words text-sm text-white/70">
     This match uses paid models{host && <> on <strong>{host}</strong></>}.
     {" "}{hasBudget ? "The last call can take spending over the budget." : "No spending limit is set."}
-    {" "}After 60 minutes, play pauses until you resume it.
+    {" "}After 360 minutes, play pauses until you resume it.
   </p>;
 }

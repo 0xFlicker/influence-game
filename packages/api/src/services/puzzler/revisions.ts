@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, isNull } from "drizzle-orm";
 import { canonicalDigest, digestSchema, objectSchema } from "@influence/engine/competitions/schemas";
 import { schema, type DrizzleDB } from "../../db";
 import type { SourceDraft } from "../competitions/authoring/author-contract";
@@ -29,7 +29,6 @@ export { readFeedbackExample } from "./scene-source";
 const games = schema.puzzlerMatches;
 const originals = schema.puzzlerPresentationSources;
 const pictures = schema.puzzlerPresenterSources;
-const jobs = schema.puzzlerPresentationFeedback;
 const combined = { kind: "combined" } as const;
 type DB = Pick<DrizzleDB, "select">;
 
@@ -62,25 +61,35 @@ export async function readFeedbackSource(
   return source;
 }
 
-export async function registerFeedbackPresenter(
+/**
+ * Validates and registers a new presenter revision produced by a unified
+ * `presentation_edit` build session (`competition_builds`).
+ */
+export async function registerPresentationEditRevision(
   db: DrizzleDB,
   input: {
     actorId: string;
-    jobId: string;
+    buildId: string;
+    attemptNumber: number;
     versionDigest: string;
     gameId: string;
     baseRevision: string;
     sourceDigest: string;
     audience: "combined" | "public";
-    momentId: string;
+    momentIds?: readonly string[];
     draft: SourceDraft;
-    ownerEpoch: string;
   },
 ) {
-  const { actorId, gameId, versionDigest, baseRevision, jobId } = input;
+  const { actorId, gameId, versionDigest, baseRevision, buildId, attemptNumber } = input;
   const source = await readFeedbackSource(db, gameId, baseRevision, input.sourceDigest, input.audience);
-  if (source.versionDigest !== versionDigest || !source.moments.some((m) => m.id === input.momentId))
-    throw new PuzzlerError("Feedback target changed");
+  if (source.versionDigest !== versionDigest) {
+    throw new PuzzlerError("Presentation edit target version changed");
+  }
+  for (const momentId of input.momentIds ?? []) {
+    if (!source.moments.some((m) => m.id === momentId)) {
+      throw new PuzzlerError("Presentation edit target moment changed");
+    }
+  }
   const compiled = await preparePresenter(db, versionDigest, input.draft);
   const preview = await previewPresenter(db, gameId, source.audience, compiled);
   if (
@@ -98,36 +107,22 @@ export async function registerFeedbackPresenter(
   );
   const data = await storePresenter(compiled, baseRevision);
   const prepared = await Promise.all([preview, alternate].map(storeProjection));
-  return db.transaction(async (tx) => {
+  const feedbackKey = attemptNumber <= 1 ? buildId : `${buildId}:r${attemptNumber}`;
+  const registeredId = await db.transaction(async (tx) => {
     await assertCompetitionOperator(tx, actorId);
+    const parent = revisionNumber(baseRevision);
+    if (parent !== null) await requirePresenter(tx, versionDigest, parent);
     const revision = await insertPresenter(tx, {
       ...data,
       versionDigest,
       actorId,
       label: "Presentation edit",
-      feedbackJobId: jobId,
+      feedbackJobId: feedbackKey,
     });
-    const parent = revisionNumber(baseRevision);
-    if (parent !== null) await requirePresenter(tx, versionDigest, parent);
-    const [job] = await tx
-      .update(jobs)
-      .set({ status: "ready", revisionId: revisionId(revision), ownerEpoch: null, leaseExpiresAt: null, failure: null })
-      .where(
-        and(
-          eq(jobs.id, jobId),
-          eq(jobs.versionDigest, versionDigest),
-          eq(jobs.gameId, gameId),
-          eq(jobs.actorId, actorId),
-          eq(jobs.status, "running"),
-          eq(jobs.ownerEpoch, input.ownerEpoch),
-          gt(jobs.leaseExpiresAt, sql`now()`),
-        ),
-      )
-      .returning({ id: jobs.id });
-    if (!job) throw new PuzzlerError("This authoring attempt no longer owns the feedback");
     await tx.insert(pictures).values(prepared.map((picture) => ({ ...picture, revision })));
     return revisionId(revision);
   });
+  return { revisionId: registeredId, previewSource: preview.source };
 }
 
 export async function listPresentationRevisions(db: DB, gameId: string) {
@@ -149,7 +144,12 @@ export async function listPresentationRevisions(db: DB, gameId: string) {
       .orderBy(asc(publications.generation)),
     db.select({ sourceDigest: originals.sourceDigest }).from(originals).where(exact(originals)),
     db
-      .select({ revision: presenters.revision, label: presenters.label, sourceDigest: pictures.sourceDigest })
+      .select({
+        revision: presenters.revision,
+        label: presenters.label,
+        feedbackJobId: presenters.feedbackJobId,
+        sourceDigest: pictures.sourceDigest,
+      })
       .from(presenters)
       .leftJoin(pictures, and(exact(pictures), eq(pictures.revision, presenters.revision)))
       .where(and(eq(presenters.versionDigest, versionDigest), isNull(presenters.discardedAt)))
@@ -158,18 +158,25 @@ export async function listPresentationRevisions(db: DB, gameId: string) {
   const current = history.at(-1);
   const active = revisionId(current?.revision ?? null);
   const published = new Set([null, ...history.map((row) => row.revision)]);
-  const all = [{ revision: null, label: "Original", sourceDigest: base[0]?.sourceDigest ?? null }, ...rows];
+  const all = [
+    { revision: null, label: "Original", feedbackJobId: null as string | null, sourceDigest: base[0]?.sourceDigest ?? null },
+    ...rows,
+  ];
   return {
     versionDigest,
     active,
     generation: current?.generation ?? 0,
-    revisions: all.map(({ revision, sourceDigest, label }) => ({
-      id: revisionId(revision),
-      label: revision === null ? label : label + " " + revision,
-      sourceDigest,
-      published: revisionId(revision) === active,
-      everPublished: published.has(revision),
-    })),
+    revisions: all.map(({ revision, sourceDigest, label, feedbackJobId }) => {
+      const buildId = feedbackJobId ? feedbackJobId.split(":")[0] : undefined;
+      return {
+        id: revisionId(revision),
+        label: revision === null ? label : label + " " + revision,
+        sourceDigest,
+        published: revisionId(revision) === active,
+        everPublished: published.has(revision),
+        ...(buildId ? { buildId } : {}),
+      };
+    }),
   };
 }
 

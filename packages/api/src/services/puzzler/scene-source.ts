@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, lte } from "drizzle-orm";
+import { and, asc, desc, eq, gte, gt, lt, lte } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../../db";
 import { readJson } from "../payload-storage";
 import { canonicalDigest } from "@influence/engine/competitions/schemas";
@@ -10,6 +10,7 @@ import {
   type SceneMoment,
   type SceneRecipe,
   type SceneSpeech,
+  type SceneThinking,
 } from "@influence/engine/competitions/scene";
 import { restoreCompetitionPackage } from "../competitions/package-storage";
 import {
@@ -20,9 +21,15 @@ import {
   readMatchSceneManifest,
   readPackageEvent,
   type PackageCheckpoint,
+  type PackageDecisionPlan,
   type PackageRootEvent,
 } from "./package-runtime";
-import { puzzlerSourceAssets, resolveSceneBackground, type PuzzlerSourceAsset } from "./presentation-assets";
+import {
+  puzzlerSourceAssets,
+  resolvePuzzlerAssetsForCutoff,
+  resolveSceneBackground,
+  type PuzzlerSourceAsset,
+} from "./presentation-assets";
 import { assertPresentationSuffix } from "./presentation-integrity";
 import { PuzzlerError, puzzlerGenesis, verifiedJson, type PuzzlerSeat, type PuzzlerAudience } from "./journal";
 
@@ -168,6 +175,49 @@ async function projectionInput(
   return { request, speech, result };
 }
 
+function audienceIncludesThinking(audience: PuzzlerAudience): boolean {
+  return audience.kind === "combined" || audience.kind === "operator";
+}
+
+async function loadAcceptedThinkingByEventSequence(
+  db: DB,
+  gameId: string,
+  fromSequenceExclusive: number,
+  throughSequenceInclusive: number,
+): Promise<Map<number, SceneThinking>> {
+  const map = new Map<number, SceneThinking>();
+  if (throughSequenceInclusive <= fromSequenceExclusive) return map;
+  const turns = await db
+    .select({
+      baseHead: schema.puzzlerTurns.baseHead,
+      plan: schema.puzzlerTurns.plan,
+      evidence: schema.puzzlerTurns.evidence,
+    })
+    .from(schema.puzzlerTurns)
+    .where(
+      and(
+        eq(schema.puzzlerTurns.gameId, gameId),
+        eq(schema.puzzlerTurns.status, "accepted"),
+        gte(schema.puzzlerTurns.baseHead, fromSequenceExclusive),
+        lt(schema.puzzlerTurns.baseHead, throughSequenceInclusive),
+      ),
+    )
+    .orderBy(asc(schema.puzzlerTurns.baseHead));
+
+  for (const turn of turns) {
+    if (!turn.evidence) continue;
+    const [plan, evidence] = await Promise.all([
+      readJson(turn.plan) as Promise<PackageDecisionPlan>,
+      readJson(turn.evidence) as Promise<{ candidate: unknown; inputHash: string; thinking?: unknown } | null>,
+    ]);
+    const text = typeof evidence?.thinking === "string" ? evidence.thinking.trim() : "";
+    if (text && plan?.actorId) {
+      map.set(turn.baseHead + 1, { actorId: plan.actorId, text });
+    }
+  }
+  return map;
+}
+
 async function projectSceneEvent(
   db: DrizzleDB,
   loaded: Loaded,
@@ -176,11 +226,13 @@ async function projectSceneEvent(
   audience: PuzzlerAudience,
   event: EventRow,
   presenter?: Presenter,
+  eventThinking?: SceneThinking,
 ) {
   const input = await projectionInput(db, loaded, artifact, audience, event);
   if (!input) return [];
   const { request, speech, result } = input;
   const { kind } = request;
+  const allowThinking = audienceIncludesThinking(audience) && Boolean(eventThinking);
   const original = await callPackage<SceneRecipe[]>(artifact, "present", request);
   async function render() {
     const recipes = presenter
@@ -199,6 +251,7 @@ async function projectSceneEvent(
     )
       throw new Error("A presentation must preserve each accepted scene and its actor");
     if (kind !== "play" && recipes.length !== 1) throw new Error(`Package ${kind} moment requires exactly one scene`);
+    let attachedPlayThinking = false;
     return recipes.map((recipe) => {
       if (recipe.kind !== kind) throw new Error("Package scene does not match its accepted moment");
       const scene =
@@ -217,7 +270,26 @@ async function projectSceneEvent(
             }
           : recipe;
       const backgroundAssetId = resolveSceneBackground(manifest.presentation, scene.backgroundAssetId);
-      return { scene: { ...scene, backgroundAssetId }, ...(speech && { speech }), ...(result && { result }) };
+      let thinking: SceneThinking | undefined;
+      if (allowThinking && eventThinking) {
+        if (scene.kind === "conversation" && speech && eventThinking.actorId === speech.speakerId) {
+          thinking = eventThinking;
+        } else if (
+          scene.kind === "play" &&
+          !attachedPlayThinking &&
+          scene.actorId !== undefined &&
+          eventThinking.actorId === scene.actorId
+        ) {
+          thinking = eventThinking;
+          attachedPlayThinking = true;
+        }
+      }
+      return {
+        scene: { ...scene, backgroundAssetId },
+        ...(speech && { speech }),
+        ...(thinking && { thinking }),
+        ...(result && { result }),
+      };
     });
   }
   return presenter ? validatePresenter(render) : render();
@@ -307,13 +379,19 @@ async function resolveRevision(db: DB, loaded: Loaded, audience: PuzzlerAudience
   return revision;
 }
 
+async function withResolvedRegeneratedAssets(db: DB, source: PuzzlerSceneSource): Promise<PuzzlerSceneSource> {
+  if (!source.assets.length) return source;
+  const assets = await resolvePuzzlerAssetsForCutoff(db, source.versionDigest, source.assets);
+  return { ...source, assets };
+}
+
 export async function readFrozenSource(db: DB, gameId: string, audience: PuzzlerAudience, ref: string) {
   const loaded = await loadPackageMatch(db, gameId);
   const revision = await resolveRevision(db, loaded, audience, ref);
   const result = await cachedProjection(db, loaded, audience, revision);
   if (!result || (ref.startsWith("sha256:") && result.source.sourceDigest !== ref))
     throw new PuzzlerError("Preview this presentation before continuing");
-  return result.source;
+  return withResolvedRegeneratedAssets(db, result.source);
 }
 
 /** The API only reads verified private objects or admits an exact worker task. */
@@ -349,7 +427,10 @@ export async function requestScenePage(
   if (!loaded) return { source: undefined, sequence: undefined };
   const snapshot = await snapshotAt(db, loaded, sequence ?? loaded.row.head);
   const projection = await requestSource(db, snapshot, audience, ref);
-  return { source: projection?.source, sequence: snapshot.row.head };
+  return {
+    source: projection ? await withResolvedRegeneratedAssets(db, projection.source) : undefined,
+    sequence: snapshot.row.head,
+  };
 }
 
 export async function readPuzzlerScenePage(db: DrizzleDB, gameId: string, audience: PuzzlerAudience, ref?: string) {
@@ -450,9 +531,21 @@ async function derive(
     });
     return response.observation;
   }
+  const thinkingBySequence = audienceIncludesThinking(audience)
+    ? await loadAcceptedThinkingByEventSequence(db, gameId, cache?.head ?? 0, row.head)
+    : new Map<number, SceneThinking>();
   for (const [index, event] of rows.entries()) {
     signal?.throwIfAborted();
-    const scenes = await projectSceneEvent(db, loaded, artifact, manifest, audience, event, presenter);
+    const scenes = await projectSceneEvent(
+      db,
+      loaded,
+      artifact,
+      manifest,
+      audience,
+      event,
+      presenter,
+      thinkingBySequence.get(event.sequence),
+    );
     for (const [i, moment] of scenes.entries()) {
       const ordinal = moments.length + 1;
       const scene = { ...moment, ordinal, id: `event-${event.sequence}-${i + 1}` };
@@ -521,7 +614,8 @@ export async function readPuzzlerSceneSource(
 ) {
   const loaded = await loadPackageMatch(db, gameId);
   const { revision } = await latestPublication(db, loaded.row.versionDigest);
-  return workerProjection(db, loaded, audience, revision, installed);
+  const source = await workerProjection(db, loaded, audience, revision, installed);
+  return withResolvedRegeneratedAssets(db, source);
 }
 
 export async function readPuzzlerSceneView(
@@ -562,6 +656,78 @@ export async function readFeedbackExample(db: DrizzleDB, source: PuzzlerSceneSou
     const example = event && (await projectionInput(db, loaded, artifact, source.audience, event));
     if (example?.request.kind === selected.scene.kind) return example.request;
     throw new PuzzlerError("This recording does not contain the selected source event");
+  } finally {
+    await artifact.dispose();
+  }
+}
+
+/**
+ * Load sanitized SceneInputs for all operator-annotated moments plus representative
+ * moments across every distinct phase/action in a completed match so Codex can review
+ * the full game arc without accessing real transcripts or cast PII.
+ */
+export async function readFeedbackMatchReviewInputs(
+  db: DrizzleDB,
+  source: PuzzlerSceneSource,
+  annotatedMomentIds: readonly string[],
+  maxExamples = 20,
+) {
+  const annotatedSet = new Set(annotatedMomentIds);
+  const chosenIds = new Set<string>();
+  for (const id of annotatedMomentIds) {
+    if (!source.moments.some((m) => m.id === id)) {
+      throw new PuzzlerError(`Annotated moment ${id} is not in this replay`, 400);
+    }
+    chosenIds.add(id);
+  }
+  // Also include representative moments covering every distinct scene kind & play action.
+  const seenBuckets = new Set<string>();
+  for (const moment of source.moments) {
+    if (chosenIds.size >= maxExamples) break;
+    const bucket = moment.scene.kind === "play"
+      ? `play:${moment.scene.action}`
+      : moment.scene.kind === "conversation"
+        ? `conversation:${moment.speech?.channelKind ?? "lobby"}`
+        : moment.scene.kind;
+    if (!seenBuckets.has(bucket)) {
+      seenBuckets.add(bucket);
+      chosenIds.add(moment.id);
+    }
+  }
+  // Ensure we also include the last play moment before results if space remains.
+  if (chosenIds.size < maxExamples) {
+    const lastPlay = source.moments.findLast((m) => m.scene.kind === "play");
+    if (lastPlay) chosenIds.add(lastPlay.id);
+  }
+  const sequences = new Set<number>();
+  for (const id of chosenIds) {
+    const seq = /^event-([1-9]\d{0,9})-[1-9]\d{0,4}$/.exec(id)?.[1];
+    if (!seq) throw new PuzzlerError("Invalid source event", 400);
+    sequences.add(Number(seq));
+  }
+  const loaded = await loadPackageMatch(db, source.gameId);
+  const artifact = await restoreCompetitionPackage(db, source.versionDigest, loaded.input.purpose);
+  try {
+    const t = schema.puzzlerEvents;
+    const allEvents = await db
+      .select()
+      .from(t)
+      .where(eq(t.gameId, source.gameId))
+      .orderBy(asc(t.sequence));
+    const eventBySeq = new Map(allEvents.map((row) => [row.sequence, row]));
+    const requestsByMomentId = new Map<string, SceneInput>();
+    for (const moment of source.moments) {
+      if (!chosenIds.has(moment.id)) continue;
+      const seq = Number(/^event-([1-9]\d{0,9})-[1-9]\d{0,4}$/.exec(moment.id)![1]);
+      const event = eventBySeq.get(seq);
+      const projected = event && (await projectionInput(db, loaded, artifact, source.audience, event));
+      if (projected?.request.kind === moment.scene.kind) {
+        requestsByMomentId.set(moment.id, projected.request);
+      } else if (annotatedSet.has(moment.id)) {
+        throw new PuzzlerError("This recording does not contain the selected source event");
+      }
+    }
+    return { requestsByMomentId, chosenIds };
   } finally {
     await artifact.dispose();
   }

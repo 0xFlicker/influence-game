@@ -1,6 +1,7 @@
 import Ajv from "ajv";
 import sharp from "sharp";
 import type { DrizzleDB } from "../db/index.js";
+import { getPermissionsForUser } from "../db/rbac.js";
 import { AudioTrackConflict, previewAudioTrack, queueAudioBackfill, retryAudioTrack } from "../services/audio-tracks.js";
 import { GEMINI_AUDIO_DELIVERY_MODES, type GeminiAudioDeliveryMode } from "../services/audio-provider.js";
 import { productionGame } from "../services/production-editorial-source.js";
@@ -138,7 +139,15 @@ export async function executeProductionMedia(db: DrizzleDB, userId: string, name
   if (!inputs.get(name)!(input)) return result({ status: "rejected", code: "invalid_input", message: "Arguments do not match the production media tool schema." });
   const args = input as MediaArgs;
   try {
-    const { id: gameId, status } = await productionGame(db, args.gameIdOrSlug);
+    const access = await getPermissionsForUser(db, userId);
+    const isProducer = access.roles.some(role => role === "producer" || role === "sysop");
+    const hasCompetitions = access.permissions.includes("manage_competitions");
+    const { id: gameId, status, gameKind } = await productionGame(db, args.gameIdOrSlug);
+    if (gameKind === "puzzler") {
+      if (!hasCompetitions) return result({ status: "rejected", code: "forbidden", message: "Competition management permission required." });
+    } else if (!isProducer) {
+      return result({ status: "rejected", code: "forbidden", message: "Current producer access required." });
+    }
     if (status !== "completed") throw new ReplayVisualError("Production media tools require a completed game.", "game_not_completed");
     const ok = { status: "ok", gameId };
     if (name === "read_production_audio") {
@@ -155,6 +164,9 @@ export async function executeProductionMedia(db: DrizzleDB, userId: string, name
       }
       await retryAudioTrack(db, gameId, args.trackId, { geminiDeliveryMode: args.geminiDeliveryMode });
       return result({ ...ok, trackId: args.trackId });
+    }
+    if (gameKind === "puzzler") {
+      throw new ReplayVisualError("Scene image repair is only available for Influence and Werewolf games.", "unsupported_game_kind", 400);
     }
 
     const { audience, offset, limit, sceneKey, versionId, requestId } = args;

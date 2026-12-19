@@ -11,13 +11,18 @@ test("an export needs an authenticated operator before it can prepare a bundle",
     .rejects.toThrow("authenticated operator");
 });
 
-test("a saved cut verifies the accepted source and pinned renderer before freezing selected moments", async () => {
+test("a saved cut verifies the accepted source and compiles a unified HouseReplay manifest for selected moments", async () => {
   const token = "operator";
-  const renderer = "export const rendererProtocolVersion = 1; export const preparePuzzlerTimeline = () => ({durationMs: 1000});";
-  const digest = `sha256:${createHash("sha256").update(renderer).digest("hex")}`;
-  const source = {...puzzlerSceneFixture(digest), seats: [], assets: []};
-  const selection = {gameId: source.gameId, audience: "combined" as const, sourceDigest: source.sourceDigest,
-    selectedIds: [source.moments[1]!.id], width: 640, height: 360};
+  const digest = `sha256:${createHash("sha256").update("unified-house-replay").digest("hex")}`;
+  const source = { ...puzzlerSceneFixture(digest), seats: [], assets: [] };
+  const selection = {
+    gameId: source.gameId,
+    audience: "combined" as const,
+    sourceDigest: source.sourceDigest,
+    selectedIds: [source.moments[1]!.id],
+    width: 640,
+    height: 360,
+  };
   const directory = await mkdtemp(join(tmpdir(), "house-puzzler-selected-"));
   const requests: string[] = [];
   let preparing = true;
@@ -28,26 +33,55 @@ test("a saved cut verifies the accepted source and pinned renderer before freezi
     if (url.pathname.endsWith("/source")) {
       expect(url.searchParams.get("audience")).toBe("combined");
       if (preparing) expect(url.searchParams.get("revision")).toBe(selection.sourceDigest);
-      if (preparing) { preparing = false; return Response.json({ status: "preparing", retryAfterMs: 1, sequence: 9 }, { status: 202 }); }
+      if (preparing) {
+        preparing = false;
+        return Response.json({ status: "preparing", retryAfterMs: 1, sequence: 9 }, { status: 202 });
+      }
       if (requests.length === 2) expect(url.searchParams.get("sequence")).toBe("9");
       return Response.json(source);
     }
-    expect(url.search).toBe("");
-    return new Response(renderer);
+    if (url.pathname.endsWith("/audio/manifest")) {
+      return Response.json(null);
+    }
+    return new Response(null, { status: 404 });
   });
   const realFetch = globalThis.fetch;
   try {
-    globalThis.fetch = Object.assign(read, {preconnect: realFetch.preconnect});
-    const manifest = await preparePuzzlerExport({gameId: source.gameId, directory, token, apiOrigin: "http://localhost",
-      audience: "combined", selection});
-    expect(requests).toEqual([`/api/puzzler/${source.gameId}/source`, `/api/puzzler/${source.gameId}/source`, `/api/puzzler/${source.gameId}/renderer`]);
-    expect(manifest.sourceDigest).toBe(selection.sourceDigest);
-    expect(manifest.rendererDigest).toBe(digest);
-    expect(manifest.input.puzzler.source.moments).toEqual([source.moments[1]!]);
-    await expect(preparePuzzlerExport({ gameId: source.gameId, directory, token, apiOrigin: "http://localhost",
-      audience: "combined", selection: { ...selection, sourceDigest: "other" } })).rejects.toThrow("Selection does not match");
+    globalThis.fetch = Object.assign(read, { preconnect: realFetch.preconnect });
+    const prepared = await preparePuzzlerExport({
+      gameId: source.gameId,
+      directory,
+      token,
+      apiOrigin: "http://localhost",
+      audience: "combined",
+      selection,
+    });
+    expect(requests).toEqual([
+      `/api/puzzler/${source.gameId}/source`,
+      `/api/puzzler/${source.gameId}/source`,
+      `/api/admin/production/games/${source.gameId}/audio/manifest`,
+    ]);
+    expect(prepared.schema).toBe("house.puzzler-export.v2");
+    expect(prepared.sourceDigest).toBe(selection.sourceDigest);
+    expect(prepared.rendererDigest).toBe(digest);
+    expect(prepared.input.manifest.game.kind).toBe("puzzler");
+    expect(prepared.input.manifest.width).toBe(640);
+    expect(prepared.input.manifest.height).toBe(360);
+    expect(prepared.input.manifest.cues.map((cue) => cue.momentId)).toEqual([
+      source.moments[1]!.id,
+    ]);
+    await expect(
+      preparePuzzlerExport({
+        gameId: source.gameId,
+        directory,
+        token,
+        apiOrigin: "http://localhost",
+        audience: "combined",
+        selection: { ...selection, sourceDigest: "other" },
+      }),
+    ).rejects.toThrow("Selection does not match");
   } finally {
     globalThis.fetch = realFetch;
-    await rm(directory, {recursive: true, force: true});
+    await rm(directory, { recursive: true, force: true });
   }
 });

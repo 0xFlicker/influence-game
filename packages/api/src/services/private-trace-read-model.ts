@@ -3,9 +3,10 @@ import { and, desc, eq, inArray, or, sql, type SQL } from "drizzle-orm";
 import { createHash } from "crypto";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
-import { ordinaryGameFilter } from "./game-visibility.js";
+import { operatorInspectionGameFilter, ordinaryGameFilter } from "./game-visibility.js";
 import { acceptedActionDecisionRefs } from "./accepted-action-correlation.js";
 import {
+  hasPuzzlerEvidenceAccess,
   readEvidenceManifest,
   readEvidenceManifestForExperiment,
   type EvidenceAccessor,
@@ -101,6 +102,8 @@ export interface ListPrivateTraceManifestsOptions {
   evidenceType?: typeof PRIVATE_TRACE_EVIDENCE_TYPE | typeof PROVIDER_ATTEMPT_EVIDENCE_TYPE;
   /** Authorization/surface fingerprint supplied by the producer transport. */
   cursorBinding?: string;
+  /** Caller authority used to gate restricted operator-only games such as Puzzler. */
+  accessor?: EvidenceAccessor;
 }
 
 export interface PrivateTraceContentRead {
@@ -164,6 +167,7 @@ export interface PrivateTraceSearchOptions {
   phase?: string;
   limit?: number;
   maxBytes?: number;
+  accessor?: EvidenceAccessor;
 }
 
 function sha256Bytes(body: Uint8Array): string {
@@ -260,12 +264,14 @@ export class PrivateTraceReadModel {
     private readonly cursorSecret?: string,
   ) {}
 
-  async resolveGameId(idOrSlug: string): Promise<string | null> {
+  async resolveGameId(idOrSlug: string, accessor: EvidenceAccessor = LOCAL_PRODUCER_ACCESSOR): Promise<string | null> {
     const row = (await this.db
-      .select({ id: schema.games.id })
+      .select({ id: schema.games.id, gameKind: schema.games.gameKind })
       .from(schema.games)
-      .where(and(ordinaryGameFilter(), or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)))))[0];
-    return row?.id ?? null;
+      .where(and(operatorInspectionGameFilter(), or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)))))[0];
+    if (!row) return null;
+    if (row.gameKind === "puzzler" && !hasPuzzlerEvidenceAccess(accessor)) return null;
+    return row.id;
   }
 
   async listDurableRuns(limit = 20): Promise<Array<{
@@ -328,7 +334,7 @@ export class PrivateTraceReadModel {
     gameIdOrSlug: string,
     options: ListPrivateTraceManifestsOptions = {},
   ): Promise<PrivateTraceManifestIndexResult> {
-    const gameId = await this.resolveGameId(gameIdOrSlug);
+    const gameId = await this.resolveGameId(gameIdOrSlug, options.accessor);
     if (!gameId) {
       if (options.cursor) return invalidManifestCursor();
       return {
@@ -671,7 +677,7 @@ export class PrivateTraceReadModel {
   }
 
   async searchReasoningTraces(options: PrivateTraceSearchOptions): Promise<PrivateTraceSearchResult> {
-    const gameId = await this.resolveGameId(options.gameIdOrSlug);
+    const gameId = await this.resolveGameId(options.gameIdOrSlug, options.accessor);
     if (!gameId) {
       return { gameId: options.gameIdOrSlug, matches: [] };
     }
@@ -707,6 +713,7 @@ export class PrivateTraceReadModel {
         gameId,
         purpose: "local_trace_mcp_search_reasoning_traces",
         maxBytes: options.maxBytes ?? DEFAULT_TRACE_SEARCH_SCAN_BYTES,
+        ...(options.accessor && { accessor: options.accessor }),
       });
       if (!content.ok) {
         skippedManifests.push({

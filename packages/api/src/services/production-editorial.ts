@@ -4,7 +4,8 @@ import {productionReviewPath} from "@influence/engine/production-moments/review"
 import {stableProductionJson} from "@influence/engine/production-moments/export";
 import type {DrizzleDB} from "../db/index.js";
 import {getPermissionsForUser} from "../db/rbac.js";
-import {completeProductionSource,type EditorialSource} from "./production-editorial-source.js";
+import {completeProductionSource,productionGame,productionOptions,type EditorialSource} from "./production-editorial-source.js";
+import {loadPuzzlerSceneSourceForProduction} from "./puzzler/production-source.js";
 import {productionMomentContent} from "./production-moment-content.js";
 import {AnnotationConflict,readMomentAnnotations,replaceMomentAnnotation,type MomentAnnotation} from "./production-annotations.js";
 import {readAudioPublication} from "./audio-publication.js";
@@ -42,12 +43,38 @@ export async function productionEditorial(db:DrizzleDB,userId:string,name:Editor
     try {validateEditorialInput(name,input);} catch(error){return fail("invalid_input",(error as Error).message);}
     const args=input as Record<string,unknown>;
     let roles:string[];
-    try {roles=(await getPermissionsForUser(db,userId)).roles;} catch {return fail("unavailable","Production authorization is temporarily unavailable");}
-    if(!roles.some(role=>role==="producer" || role==="sysop")) return fail("unavailable","Current Producer or Sysop role required");
+    let permissions:string[];
+    try {
+      const access = await getPermissionsForUser(db,userId);
+      roles = access.roles;
+      permissions = access.permissions;
+    } catch {return fail("unavailable","Production authorization is temporarily unavailable");}
+    const isProducer = roles.some(role=>role==="producer" || role==="sysop");
+    const hasCompetitionAccess = permissions.includes("manage_competitions");
+    if(!isProducer && !hasCompetitionAccess) return fail("unavailable","Current Producer or Sysop role required");
+    // Pre-materialize completed unpinned Puzzler sources (e.g. `public` audience)
+    // outside the read-only transaction so freshly completed matches do not fail.
+    if (name === "read_production_moments" && args.snapshot === undefined) {
+      const targetGame = await productionGame(db, String(args.gameIdOrSlug));
+      if (targetGame.gameKind === "puzzler") {
+        if (!hasCompetitionAccess) return fail("unavailable", "Competition management permission required");
+        if (targetGame.status === "completed") {
+          const access = productionOptions(args);
+          if ((access.audience === "public" && !access.thinking) || access.audience === "omniscient") {
+            await loadPuzzlerSceneSourceForProduction(db, targetGame.id, access.audience, true);
+          }
+        }
+      }
+    }
     let authorized:ProductionCatalog|undefined;
     try {
       return await db.transaction(async tx=>{
         const source=await completeProductionSource(tx,String(args.gameIdOrSlug),args);
+        if (source.catalog.gameKind === "puzzler") {
+          if (!hasCompetitionAccess) return fail("unavailable","Competition management permission required");
+        } else if (!isProducer) {
+          return fail("unavailable","Current Producer or Sysop role required");
+        }
         const thinking=args.thinking as boolean;
         const catalog={...source.catalog,moments:source.catalog.moments.filter(moment=>thinking || moment.kind!=="thinking")};
         const annotations=await readMomentAnnotations(tx,catalog),byId=new Map(annotations.map(item=>[item.momentId,item]));
@@ -77,7 +104,7 @@ export async function productionEditorial(db:DrizzleDB,userId:string,name:Editor
         if(args.cursor!==undefined && args.snapshot===undefined) return fail("invalid_cursor","Continue with the returned snapshot",studioPath);
         if(args.momentId!==undefined) try{resolveProductionMomentIds(catalog,[String(args.momentId)]);}catch{return fail("invalid_input","Moment is not in this authorized source",studioPath);}
         let moments=catalog.moments.filter(moment=>(!args.kind || moment.kind===args.kind) && (!args.actorId || moment.actorId===args.actorId) && (!args.momentId || moment.id===args.momentId));
-        const binding=sha256StableJson({tool:name,gameId:catalog.gameId,snapshot:source.snapshot,thinking,kind:args.kind ?? null,actorId:args.actorId ?? null,momentId:args.momentId ?? null,recipe:args.recipe ?? null,music:args.music ?? null,volume:args.volume ?? null});
+        const binding=sha256StableJson({tool:name,gameId:catalog.gameId,snapshot:source.snapshot,thinking,kind:args.kind ?? null,actorId:args.actorId ?? null,momentId:args.momentId ?? null,recipe:args.recipe ?? null,music:args.music ?? null,volume:args.volume ?? null,...(args.boardMode !== undefined ? {boardMode:args.boardMode} : {})});
         let preview:Record<string,unknown>={},fingerprint:string|undefined;
         if(name==="preview_production_cut") {
           const recipe=decodeProductionSelection(args.recipe);
@@ -86,6 +113,7 @@ export async function productionEditorial(db:DrizzleDB,userId:string,name:Editor
           // Stable accepted identity and content, never request-time publication timestamps or media URLs.
           fingerprint=sha256StableJson({gameId:catalog.gameId,gameKind:catalog.gameKind,audience:catalog.audience,throughEventSequence:source.snapshot.throughEventSequence,
             source:catalog.moments.map(moment=>({id:moment.id,order:moment.order,text:productionMomentContent(source,moment).text})),recipe,music:args.music,volume:args.volume,
+            ...(args.boardMode !== undefined ? {boardMode:args.boardMode} : {}),
             selected:moments.map(moment=>byId.get(moment.id) ?? {momentId:moment.id,tags:{},revision:0})});
           const audio=await readAudioPublication(tx,catalog.gameId,catalog.audience,thinking,true);
           const clips=new Map(audio?.clips.map(clip=>[clip.momentId,clip]));
@@ -93,7 +121,10 @@ export async function productionEditorial(db:DrizzleDB,userId:string,name:Editor
           const missingMomentIds:string[]=[];
           for(const moment of moments) {
             const content=productionMomentContent(source,moment),clip=clips.get(moment.id);
-            if(!content.text) {if(["speech","thinking","ballot","scene","outcome","result"].includes(moment.kind)) unverifiable++;continue;}
+            if(!content.text) {
+              if(["speech","thinking","ballot","scene","outcome","result"].includes(moment.kind) || (catalog.gameKind === "puzzler" && moment.kind === "action")) unverifiable++;
+              continue;
+            }
             eligible++;
             if(!clip){missing++;if(missingMomentIds.length<100)missingMomentIds.push(moment.id);}
             else if(clip.speakerId!==content.speakerId || clip.textHash!==createHash("sha256").update(content.text).digest("hex")){mismatched++;if(missingMomentIds.length<100)missingMomentIds.push(moment.id);}
@@ -101,6 +132,7 @@ export async function productionEditorial(db:DrizzleDB,userId:string,name:Editor
           }
           const counts=Object.fromEntries(PRODUCTION_MOMENT_KINDS.map(kind=>[kind,moments.filter(moment=>moment.kind===kind).length]));
           preview={fingerprint,total:moments.length,counts,audio:{eligible,covered,missing,mismatched,unverifiable,durationMs,missingMomentIds},music:args.music,volume:args.volume,
+            ...(args.boardMode !== undefined ? {boardMode:args.boardMode} : {}),
             reviewPath:productionReviewPath(catalog.gameId,{version:1,audience:catalog.audience,thinking,recipe,music:args.music as boolean,volume:args.volume as number,fingerprint})};
         }
         const offset=cursorOffset(args.cursor,binding,fingerprint);

@@ -1,6 +1,7 @@
 import Ajv from "ajv";
+import {eq} from "drizzle-orm";
 import {getPermissionsForUser} from "../db/rbac";
-import type {DrizzleDB} from "../db";
+import {schema,type DrizzleDB} from "../db";
 import {renderJob,renderJobView} from "../services/render-jobs";
 import {renderDownload} from "../services/render-object-storage";
 const object=(properties:Record<string,unknown>)=>({type:"object",additionalProperties:false,properties,required:Object.keys(properties)});
@@ -21,8 +22,18 @@ export async function readProductionRender(db:DrizzleDB,userId:string,name:typeo
   let result:Record<string,unknown>;
   try {
     if(!input(args))throw new Error("Invalid render arguments");
-    if(!(await getPermissionsForUser(db,userId)).roles.some(role=>role==="producer"||role==="sysop"))throw new Error("Current producer access required");
+    const access=await getPermissionsForUser(db,userId);
+    const isProducer=access.roles.some(role=>role==="producer"||role==="sysop");
+    const hasCompetitions=access.permissions.includes("manage_competitions");
+    if(!isProducer&&!hasCompetitions)throw new Error("Current producer access required");
     const row=await renderJob(db,(args as {jobId:string}).jobId);
+    const [game]=await db.select({gameKind:schema.games.gameKind}).from(schema.games).where(eq(schema.games.id,row.gameId));
+    if(!game)throw new Error("Render job game not found");
+    if(game.gameKind==="puzzler") {
+      if(!hasCompetitions)throw new Error("Competition management permission required");
+    } else if(!isProducer) {
+      throw new Error("Current producer access required");
+    }
     if(name==="get_production_render")result={status:"ok",job:renderJobView(row)};
     else {
       if(row.state!=="succeeded"||!row.outputKey||!row.outputHash||!row.outputBytes)throw new Error("Private video output is not ready");

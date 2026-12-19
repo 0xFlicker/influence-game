@@ -465,7 +465,17 @@ export class ProductionGameMcpJsonRpcServer {
           let value:unknown;
           if(name === "list_games") value=await this.readModel.listGames(auth,optionalNumber(args,"limit"),args.collection as HouseCollection|undefined,args.gameKind as "influence"|"werewolf"|undefined);
           else if(name === "read_game") value=await readHouseGame(this.requireManagementDb(),args as unknown as HouseInspectionInput);
-          else if(name === "read_game_thinking") value=await readHouseGameThinking(this.requireManagementDb(),args as unknown as HouseThinkingInput);
+          else if(name === "read_game_thinking") {
+            const verifyLiveProducerRole = hasScope(auth, "producer");
+            const verifyLiveCompetitionAccess = hasScope(auth, "competitions:read");
+            value = await readHouseGameThinking(
+              this.requireManagementDb(),
+              args as unknown as HouseThinkingInput,
+              verifyLiveProducerRole || verifyLiveCompetitionAccess
+                ? { userId: auth.userId, verifyLiveProducerRole, verifyLiveCompetitionAccess }
+                : undefined,
+            );
+          }
           else if(name === "read_game_audio") value=await readHouseGameAudio(this.requireManagementDb(),args as unknown as HouseAudioInput);
           else if(name === "read_game_cuts") {
             value = await readHouseCuts(this.requireManagementDb(), requiredString(args,"gameIdOrSlug"), optionalString(args,"audience"));

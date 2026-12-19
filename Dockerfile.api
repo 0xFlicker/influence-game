@@ -32,7 +32,7 @@ COPY packages/web/package.json packages/web/
 
 # Restore workspace-specific node_modules (bun creates symlinks into root .bun cache)
 COPY packages/web/src/ packages/web/src/
-COPY packages/web/tsconfig.json packages/web/
+COPY packages/web/tsconfig.json packages/web/tailwind.config.ts packages/web/
 COPY packages/web/public/fonts/ packages/web/public/fonts/
 COPY packages/web/public/visual/influence/rooms-v1/ packages/web/public/visual/influence/rooms-v1/
 COPY packages/web/public/visual/werewolf/rooms-v1/ packages/web/public/visual/werewolf/rooms-v1/

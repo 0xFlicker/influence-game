@@ -7,6 +7,7 @@ import { fixtureDesign } from "../../services/competitions/authoring/test-fixtur
 import { openWorkspace, scaffoldWorkspace } from "./workspace";
 import { runScenario } from "./scenario";
 import { sdk } from "../../competition-sandbox/sdk";
+import { sdkTypesJson } from "../../competition-sandbox/sdk-types";
 
 const root = await mkdtemp(join(tmpdir(), "puzzler-workbench-"));
 const script = join(root, "bin", "house.js");
@@ -18,6 +19,7 @@ beforeAll(async () => {
   if (!build.success) throw new AggregateError(build.logs, "Failed to bundle the author workbench");
   await mkdir(join(root, "bin/puzzler"), { recursive: true });
   await writeFile(join(root, "bin/puzzler/sdk.js"), sdk);
+  await writeFile(join(root, "bin/puzzler/sdk-types.json"), sdkTypesJson);
   await Bun.write(script, build.outputs[0]!);
   await writeFile(join(root, "brief.json"), JSON.stringify(brief));
 });
@@ -50,6 +52,11 @@ test("standalone offline CLI scaffolds, checks, probes, previews and submits sou
   expect(() => cli("init")).toThrow("EEXIST");
   expect(() => cli("submit")).toThrow("Invalid initialize input");
   expect(await Bun.file(join(root, "outputs/draft.json")).exists()).toBe(false);
+  // ./house snapshot works even before code passes ./house check or ./house submit
+  const snapOut = JSON.parse(cli("snapshot"));
+  expect(snapOut.file).toBe("outputs/wip-snapshot.json");
+  const wipDraft = JSON.parse(await readFile(join(root, "outputs/wip-snapshot.json"), "utf8"));
+  expect(wipDraft.sourceFiles.map((file: { path: string }) => file.path)).toEqual(["context.ts", "game.ts", "presentation.ts", "rules.ts"]);
   await writeFile(source, counter);
   await mkdir(join(root, "tests"));
   await writeFile(join(root, "tests", "sample.json"), JSON.stringify(scenario));

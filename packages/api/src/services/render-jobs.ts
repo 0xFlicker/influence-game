@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { decodeRenderInput, type RenderInput } from "@influence/engine/render-job";
 import { stableProductionJson } from "@influence/engine/production-moments/export";
@@ -10,7 +10,7 @@ import { claimPostgameMedia } from "./postgame-media-worker.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 import { postgameMediaPublicArtifactLocations, postgameMediaPublicStorageIdentity } from "./postgame-media-uploads.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
-import { ordinaryGameFilter } from "./game-visibility.js";
+import { operatorInspectionGameFilter, ordinaryGameFilter } from "./game-visibility.js";
 type JobDB=Pick<DrizzleDB,"select"|"insert"|"update">;
 
 export class RenderJobError extends Error {
@@ -32,9 +32,18 @@ export function renderExecutionToken(id:string,executionId:string) {
   return createHmac("sha256",secret).update(`render/v1/${id}/${executionId}`).digest("hex");
 }
 export const inputKey=(id:string,path:string)=>`renders/v1/${id}/inputs/${path}`;
-/** Studio export and trailer jobs only accept the ordinary game kinds. */
+/** Studio exports admit Influence, Werewolf, and operator-gated Puzzler; trailers stay ordinary-only. */
 export function ordinaryRenderFilter(db: Pick<DrizzleDB, "select">) {
-  return inArray(schema.renderJobs.gameId, db.select({ id: schema.games.id }).from(schema.games).where(ordinaryGameFilter()));
+  return or(
+    and(
+      eq(schema.renderJobs.workload, "studio-export"),
+      inArray(schema.renderJobs.gameId, db.select({ id: schema.games.id }).from(schema.games).where(operatorInspectionGameFilter())),
+    ),
+    and(
+      eq(schema.renderJobs.workload, "trailer"),
+      inArray(schema.renderJobs.gameId, db.select({ id: schema.games.id }).from(schema.games).where(ordinaryGameFilter())),
+    ),
+  )!;
 }
 export async function renderJob(db:DrizzleDB,id:string) {
   const [row]=await db.select().from(schema.renderJobs).where(and(eq(schema.renderJobs.id,id),ordinaryRenderFilter(db)));
@@ -50,7 +59,8 @@ export async function createRenderJob(db:JobDB,args:{gameId:string;userId:string
   if(!/^[A-Za-z0-9._:-]{1,128}$/.test(args.requestKey) || !/^sha256:[a-f0-9]{64}$/.test(args.rendererDigest)) throw new RenderJobError("Invalid render request identity",400);
   const input=decodeRenderInput(args.input);
   if(input.workload==="trailer"&&input.gameId!==args.gameId)throw new RenderJobError("Trailer game identity mismatch",400);
-  const [game]=await db.select({id:schema.games.id}).from(schema.games).where(and(eq(schema.games.id,args.gameId),ordinaryGameFilter()));
+  const gameFilter = input.workload === "studio-export" ? operatorInspectionGameFilter() : ordinaryGameFilter();
+  const [game]=await db.select({id:schema.games.id}).from(schema.games).where(and(eq(schema.games.id,args.gameId),gameFilter));
   if(!game)throw new RenderJobError("Render game not found",404);
   const requestHash=hash(stableProductionJson({gameId:args.gameId,input:"preparation" in input ? {requestHash:input.preparation.requestHash}:input,rendererDigest:args.rendererDigest}));
   const existing=await db.select().from(schema.renderJobs).where(and(args.userId===null?isNull(schema.renderJobs.requestedBy):eq(schema.renderJobs.requestedBy,args.userId),eq(schema.renderJobs.requestKey,args.requestKey)));

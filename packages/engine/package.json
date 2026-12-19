@@ -8,6 +8,7 @@
   "exports": {
     "./competitions/package-contract": "./src/competitions/package-contract.ts",
     "./competitions/scene": "./src/competitions/scene.ts",
+    "./competitions/scene-svg-limits": "./src/competitions/scene-svg-limits.ts",
     "./competitions/backgrounds": "./src/competitions/backgrounds.ts",
     "./competitions/components": "./src/competitions/components/index.ts",
     "./competitions/context": "./src/competitions/context.ts",
@@ -107,7 +108,8 @@
     "./competitions/package-integrity": "./src/competitions/package-integrity.ts",
     "./competitions/handoff": "./src/competitions/handoff.ts",
     "./competitions/communication": "./src/competitions/communication/index.ts",
-    "./puzzler/source-read": "./src/puzzler/source-read.ts"
+    "./puzzler/source-read": "./src/puzzler/source-read.ts",
+    "./puzzler/narrator-text": "./src/puzzler/narrator-text.ts"
   },
   "scripts": {
     "simulate:werewolf": "bun run src/werewolf/simulate.ts",

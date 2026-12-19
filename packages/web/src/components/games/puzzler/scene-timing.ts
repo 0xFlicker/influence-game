@@ -1,4 +1,4 @@
-import type { SceneBlock, SceneMoment, SceneRecipe } from "@influence/engine/competitions/scene";
+import type { SceneBlock, SceneMoment, SceneRecipe, SceneSpeech } from "@influence/engine/competitions/scene";
 import type { PuzzlerSource } from "../../../lib/puzzler-api";
 import { paginateSpeech } from "../../../app/games/[slug]/components/speech-pages";
 import { fitBubbleText } from "../../watch/bubble-typography";
@@ -6,6 +6,8 @@ import { houseConversationLayout, type HouseConversationBox } from "../../watch/
 import { visualSpeechReadingMs } from "@influence/engine/visual-speech";
 
 const framesPerSecond = 30;
+const framesToMs = (frame: number) => (frame * 1000) / framesPerSecond;
+const msToFrames = (ms: number) => Math.max(1, Math.ceil((ms * framesPerSecond) / 1000));
 const lineHeight = 1.4;
 const rowGap = 4;
 const tableRowGap = 2;
@@ -43,6 +45,30 @@ export type SceneDisplayBlock =
   | { kind: "rows"; rows: { label: string; value: string }[] }
   | { kind: "ranking"; fontSize: number; rows: { playerId: string; label: string; rank: number; selected: boolean }[] };
 
+export interface SceneAudioRecording {
+  durationMs: number;
+}
+
+export type TimedSceneSpeech = SceneSpeech & {
+  recordingDurationMs?: number;
+  recording?: SceneAudioRecording;
+};
+
+export type TimedSceneMoment = Omit<SceneMoment, "speech"> & {
+  speech?: TimedSceneSpeech;
+  recordingDurationMs?: number;
+  recording?: SceneAudioRecording;
+};
+
+export type TimedPuzzlerSource = Omit<PuzzlerSource, "moments"> & {
+  moments: readonly TimedSceneMoment[];
+};
+
+export interface SceneTimelineOptions {
+  /** Optional audio duration (ms) per moment (ID map or resolver), driving beat length directly instead of text reading time. */
+  recordingDurationMs?: Readonly<Record<string, number>> | ((moment: TimedSceneMoment) => number | undefined);
+}
+
 export interface ScenePage {
   momentId: string;
   title: string;
@@ -51,6 +77,7 @@ export interface ScenePage {
   focusId: string | null;
   startMs: number;
   endMs: number;
+  recordingDurationMs?: number;
   primary?: SceneDisplayBlock;
   context?: SceneDisplayBlock;
   board?: Extract<SceneDisplayBlock, { kind: "grid" | "zones" }>;
@@ -559,19 +586,25 @@ function blockPages(block: SceneBlock, box: HouseConversationBox, fontSize: numb
   if (block.kind === "zones") return zonePages(block, box, fontSize, source);
   if (block.kind === "text") return sceneTextPages(block.text, box.width, box.height, fontSize).map(text => ({ kind: "text", text }));
   if (block.kind === "inventory") return inventoryPages(block, box.width, source, scene);
-  const table = tablePages(block, box, fontSize);
-  if (table) return table;
-  const pages: SceneDisplayBlock[] = [];
-  const labelWidth = Math.floor(box.width * .40) - rowGap;
-  const valueWidth = box.width - labelWidth - 2 * rowGap;
-  const rowsPerPage = Math.max(1, Math.floor(box.height / (fontSize * lineHeight + rowGap)));
-  const rows = block.rows.flatMap(row => row.flatMap((value, index) => {
-      const labels = sceneTextPages(block.columns[index]!, labelWidth, fontSize * lineHeight, fontSize);
-      const values = sceneTextPages(value === null ? "—" : String(value), valueWidth, fontSize * lineHeight, fontSize);
-      return Array.from({ length: Math.max(labels.length, values.length) }, (_, lineIndex) => ({ label: labels[lineIndex] ?? "", value: values[lineIndex] ?? "" }));
-  }));
-  for (let index = 0; index < rows.length; index += rowsPerPage) pages.push({ kind: "rows", rows: rows.slice(index, index + rowsPerPage) });
-  return pages;
+  if (block.kind === "table") {
+    const table = tablePages(block, box, fontSize);
+    if (table) return table;
+    const pages: SceneDisplayBlock[] = [];
+    const labelWidth = Math.floor(box.width * .40) - rowGap;
+    const valueWidth = box.width - labelWidth - 2 * rowGap;
+    const rowsPerPage = Math.max(1, Math.floor(box.height / (fontSize * lineHeight + rowGap)));
+    const rows = block.rows.flatMap(row => row.flatMap((value, index) => {
+        const labels = sceneTextPages(block.columns[index]!, labelWidth, fontSize * lineHeight, fontSize);
+        const values = sceneTextPages(value === null ? "—" : String(value), valueWidth, fontSize * lineHeight, fontSize);
+        return Array.from({ length: Math.max(labels.length, values.length) }, (_, lineIndex) => ({ label: labels[lineIndex] ?? "", value: values[lineIndex] ?? "" }));
+    }));
+    for (let index = 0; index < rows.length; index += rowsPerPage) pages.push({ kind: "rows", rows: rows.slice(index, index + rowsPerPage) });
+    return pages;
+  }
+  const fallback: unknown = block;
+  const title = typeof fallback === "object" && fallback !== null && "title" in fallback && typeof fallback.title === "string"
+    ? fallback.title : "";
+  return [{ kind: "text", text: title }];
 }
 
 function rankingPages(moment: SceneMoment, source: PuzzlerSource, width: number, height: number, fontSize: number): SceneDisplayBlock[] {
@@ -600,10 +633,15 @@ function composePages(moment: SceneMoment, source: PuzzlerSource, g: ReturnType<
     const caption = sceneConversationCaption(moment, source);
     const captions = sceneTextPages(caption, layout.caption.width, layout.caption.height, 16);
     const context = slots.context ? blockPages(slots.context, layout.context, 16, source, scene) : [];
-    const count = Math.max(speechPages.length, captions.length, context.length, participantInventories.length);
-    return Array.from({ length: count }, (_, index) => ({ text: speechPages[Math.floor(index * speechPages.length / count)],
-      caption: captions[Math.floor(index * captions.length / count)], context: context[Math.floor(index * context.length / count)],
-      participantInventories: participantInventories[Math.floor(index * participantInventories.length / count)] }));
+    // Conversation beats paginate strictly on spoken speech pages — auxiliary context,
+    // inventories, and captions never multiply beats or repeat a speech bubble.
+    const count = speechPages.length;
+    return speechPages.map((text, index) => ({
+      text,
+      caption: captions[Math.floor(index * captions.length / count)],
+      context: context[Math.floor(index * context.length / count)],
+      participantInventories: participantInventories[Math.floor(index * participantInventories.length / count)],
+    }));
   }
   if (scene.kind === "play" && slots.board && g.board) {
     const { copy, detail, detailFont } = g.board;
@@ -661,20 +699,63 @@ function composePages(moment: SceneMoment, source: PuzzlerSource, g: ReturnType<
   return pages;
 }
 
-export function prepareSceneTimeline(source: PuzzlerSource, width: number, height: number, selectedIds?: readonly string[]): SceneTimeline {
+function resolveMomentRecordingDurationMs(moment: TimedSceneMoment, options?: SceneTimelineOptions): number | undefined {
+  const fromOptions = typeof options?.recordingDurationMs === "function"
+    ? options.recordingDurationMs(moment)
+    : options?.recordingDurationMs?.[moment.id];
+  const durationMs = fromOptions ?? moment.recordingDurationMs ?? moment.recording?.durationMs ?? moment.speech?.recordingDurationMs ?? moment.speech?.recording?.durationMs;
+  if (durationMs === undefined) return undefined;
+  if (!Number.isFinite(durationMs) || durationMs <= 0) {
+    throw new Error(`Recording duration must be a positive finite number: ${moment.id}`);
+  }
+  return durationMs;
+}
+
+function splitFramesAcrossPages(totalFrames: number, pageContents: readonly PageContent[]): number[] {
+  const count = pageContents.length;
+  if (count <= 1) return [Math.max(1, totalFrames)];
+  const safeTotal = Math.max(count, totalFrames);
+  const weights = pageContents.map(page => {
+    const words = (page.text ?? "").trim().split(/\s+/u).filter(Boolean).length;
+    return Math.max(1, words);
+  });
+  const totalWeight = weights.reduce((sum, weight) => sum + weight, 0);
+  const result: number[] = [];
+  let allocated = 0;
+  let cumulativeWeight = 0;
+  for (let index = 0; index < count; index++) {
+    cumulativeWeight += weights[index]!;
+    const remainingPages = count - index - 1;
+    const targetEnd = index === count - 1
+      ? safeTotal
+      : Math.max(allocated + 1, Math.min(safeTotal - remainingPages, Math.round((safeTotal * cumulativeWeight) / totalWeight)));
+    result.push(targetEnd - allocated);
+    allocated = targetEnd;
+  }
+  return result;
+}
+
+export function prepareSceneTimeline(
+  source: TimedPuzzlerSource,
+  width: number,
+  height: number,
+  selectedIds?: readonly string[],
+  options?: SceneTimelineOptions,
+): SceneTimeline {
   const selected = selectedIds ? new Set(selectedIds) : null;
   if (selected && (selected.size !== selectedIds!.length || selectedIds!.some(id => !source.moments.some(moment => moment.id === id)))) {
     throw new Error("Selected cut references unknown or duplicate source moments");
   }
   const moments = source.moments.filter(moment => !selected || selected.has(moment.id));
+  const resolvedSource: PuzzlerSource = { ...source, moments };
   const pages: ScenePage[] = [];
   let frame = 0;
   for (const moment of moments) {
     const participantInventories = prepareParticipantInventories(width, height, moment);
-    const inventories = preparePlayInventories(moment, source, width, height);
-    const g = sceneGeometry(width, height, moment, source, participantInventories.height, inventories[0]?.height);
+    const inventories = preparePlayInventories(moment, resolvedSource, width, height);
+    const g = sceneGeometry(width, height, moment, resolvedSource, participantInventories.height, inventories[0]?.height);
     const scene = moment.scene;
-    const heading = scene.kind === "play" && scene.actorId ? sceneName(source, scene.actorId, scene) : scene.title;
+    const heading = scene.kind === "play" && scene.actorId ? sceneName(resolvedSource, scene.actorId, scene) : scene.title;
     const headlines = g.headline && g.playHeader ? sceneTextPages(g.headline, g.playHeader.width, g.playHeader.height, g.fontSize) : [];
     const titlePages = sceneTextPages(heading, g.header.width, g.header.height, g.fontSize);
     const kicker = scene.kind === "rules" ? "Rules" : scene.kind === "results" ? moment.result?.outcome.kind === "ranking" ? "Ranking" : "Selection" : scene.kind === "play" ? scene.action : "";
@@ -682,39 +763,61 @@ export function prepareSceneTimeline(source: PuzzlerSource, width: number, heigh
     const namePages = g.conversation && moment.speech ? moment.speech.participants.map((id, index) => {
       const box = g.conversation!.seats[index]!.name;
       const label = scene.playerLabels?.find(entry => entry.playerId === id)?.label;
-      return { id, pages: sceneTextPages(boardOwnerName(source, id, moment, false), box.width, box.height, 16),
+      return { id, pages: sceneTextPages(boardOwnerName(resolvedSource, id, moment, false), box.width, box.height, 16),
         badges: label ? sceneTextPages(label, box.width - 4, 17, 12) : [] };
     }) : [];
-    const content = composePages(moment, source, g, participantInventories.pages);
-    const count = Math.max(content.length, inventories.length, titlePages.length, headlines.length, kickerPages.length, ...namePages.map(name => Math.max(name.pages.length, name.badges.length)));
-    const momentStartMs = frame / framesPerSecond * 1000;
+    const content = composePages(moment, resolvedSource, g, participantInventories.pages);
+    const isConversation = scene.kind === "conversation" && Boolean(moment.speech) && Boolean(g.conversation);
+    // Conversations paginate strictly on speech pages; play beats never multiply for
+    // auxiliary inventory shelf overflow or long actor names.
+    const count = isConversation
+      ? content.length
+      : Math.max(content.length, scene.kind === "play" && scene.actorId ? 1 : titlePages.length, headlines.length, kickerPages.length);
+    const resolvedPages = Array.from({ length: count }, (_, index) => content[Math.floor(index * content.length / count)]!);
+    const momentRecordingMs = resolveMomentRecordingDurationMs(moment, options);
+    const audioFrames = momentRecordingMs !== undefined
+      ? splitFramesAcrossPages(msToFrames(momentRecordingMs), resolvedPages)
+      : null;
+    const momentStartMs = framesToMs(frame);
     for (let index = 0; index < count; index++) {
-      const page = content[Math.floor(index * content.length / count)]!;
+      const page = resolvedPages[index]!;
       const playInventories = inventories[Math.floor(index * inventories.length / count)];
       const names = Object.fromEntries(namePages.map(name => [name.id, name.pages[Math.floor(index * name.pages.length / count)]]));
       const playerBadges = Object.fromEntries(namePages.filter(name => name.badges.length).map(name => [name.id, name.badges[Math.floor(index * name.badges.length / count)]]));
       const kicker = kickerPages[Math.floor(index * kickerPages.length / count)];
       const title = titlePages[Math.floor(index * titlePages.length / count)]!;
       const headline = headlines[Math.floor(index * headlines.length / count)];
-      // A persistent board key and hands stay available throughout a play.
-      // Only read an auxiliary block on the clock when it is the content or needs paging.
-      const sameContext = content[0]?.context === content.at(-1)?.context;
-      const readContext = !page.text || !sameContext || (!page.board && !moment.speech);
-      const persistentTable = Boolean(page.text && page.primary?.kind === "table" && content[0]?.primary === content.at(-1)?.primary);
-      const block = page.primary ?? (readContext ? page.context : undefined);
-      const detail = block?.kind === "text" ? block.text : block?.kind === "rows" ? block.rows.map(row => `${row.label} ${row.value}`).join(" ")
-        : block?.kind === "table" && !persistentTable ? [...block.columns, ...block.rows.flat()].join(" ")
-        : block?.kind === "zones" ? block.cards.flatMap(card => card.lines.map(line => [line.text, line.amount].filter(Boolean).join(" "))).join(" ")
-        : block?.kind === "ranking" ? block.rows.map(row => row.label).join(" ") : null;
-      const boardText = page.board?.kind === "zones" ? page.board.cards.flatMap(card => card.lines.map(line => [line.text, line.amount].filter(Boolean).join(" "))).join(" ") : undefined;
-      const read = [headline, title, kicker, page.text, page.caption, detail, boardText, ...Object.values(names)].filter(Boolean).join(" ");
-      const startMs = frame / framesPerSecond * 1000;
-      frame += Math.ceil(Math.max(3500, visualSpeechReadingMs(read) + 650) * .03);
-      pages.push({ ...page, playInventories, momentId: moment.id, startMs, endMs: frame / framesPerSecond * 1000, momentStartMs, names, ...(Object.keys(playerBadges).length && { playerBadges }), kicker, participantInventoryHeight: participantInventories.height,
+      const startMs = framesToMs(frame);
+      let pageRecordingMs: number | undefined;
+      if (audioFrames) {
+        const pageFrameCount = audioFrames[index]!;
+        frame += pageFrameCount;
+        pageRecordingMs = framesToMs(pageFrameCount);
+      } else if (isConversation) {
+        const spokenMs = visualSpeechReadingMs(page.text ?? "");
+        frame += msToFrames(spokenMs > 0 ? spokenMs : 3000);
+      } else {
+        // A persistent board key and hands stay available throughout a play.
+        // Only read an auxiliary block on the clock when it is the content or needs paging.
+        const sameContext = content[0]?.context === content.at(-1)?.context;
+        const readContext = !page.text || !sameContext || !page.board;
+        const persistentTable = Boolean(page.text && page.primary?.kind === "table" && content[0]?.primary === content.at(-1)?.primary);
+        const block = page.primary ?? (readContext ? page.context : undefined);
+        const detail = block?.kind === "text" ? block.text : block?.kind === "rows" ? block.rows.map(row => `${row.label} ${row.value}`).join(" ")
+          : block?.kind === "table" && !persistentTable ? [...block.columns, ...block.rows.flat()].join(" ")
+          : block?.kind === "zones" ? block.cards.flatMap(card => card.lines.map(line => [line.text, line.amount].filter(Boolean).join(" "))).join(" ")
+          : block?.kind === "ranking" ? block.rows.map(row => row.label).join(" ") : null;
+        const boardText = page.board?.kind === "zones" ? page.board.cards.flatMap(card => card.lines.map(line => [line.text, line.amount].filter(Boolean).join(" "))).join(" ") : undefined;
+        // Never bill participant names (neither conversation names nor the play actor's name header).
+        const readableTitle = scene.kind === "play" && scene.actorId ? undefined : title;
+        const read = [headline, readableTitle, kicker, page.text, page.caption, detail, boardText].filter(Boolean).join(" ");
+        frame += msToFrames(Math.max(3500, visualSpeechReadingMs(read)));
+      }
+      pages.push({ ...page, playInventories, momentId: moment.id, startMs, endMs: framesToMs(frame), momentStartMs, ...(pageRecordingMs !== undefined && { recordingDurationMs: pageRecordingMs }), names, ...(Object.keys(playerBadges).length && { playerBadges }), kicker, participantInventoryHeight: participantInventories.height,
         title, ...(headline && {playTitle: headline}), text: page.text ?? "", focusId: moment.speech?.speakerId ?? (scene.kind === "play" ? scene.actorId ?? null : null) });
     }
   }
-  return { width, height, pages, source: { ...source, moments }, durationMs: frame / framesPerSecond * 1000 };
+  return { width, height, pages, source: resolvedSource, durationMs: framesToMs(frame) };
 }
 
 export function sampleScene(timeline: SceneTimeline, elapsedMs: number): { page: ScenePage | null; index: number } {
