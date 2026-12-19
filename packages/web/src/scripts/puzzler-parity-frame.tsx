@@ -1,17 +1,220 @@
 /** Browser fixture uses the same player adapter mounted by watch and both Studio modes. */
 import { createRoot } from "react-dom/client";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { PlayerRef } from "@remotion/player";
-import { PuzzlerPlayer } from "../components/games/puzzler/puzzler-player";
+import { assembleProductionCatalog, type ProductionSource } from "@influence/engine/production-moments";
+import { ProductionPreview } from "../app/admin/production/production-preview";
+import { PuzzlerPlayer, useAuthenticatedPuzzlerAssets } from "../components/games/puzzler/puzzler-player";
+import type { PuzzlerBoardMode } from "../components/games/puzzler/puzzler-cues";
 import type { PuzzlerSource } from "../lib/puzzler-api";
-import {setApiBase} from "../lib/api";
+import { bindPuzzlerProductionPresentation, builtinHouseImageAssets } from "../lib/production-studio";
+import { setApiBase } from "../lib/api";
+import { cueIndexAt, type ReplayManifest } from "../lib/replay-export/manifest";
+import { compilePresentation } from "../lib/replay-export/presentation";
+import { parseTimingProfile } from "../lib/replay-export/timing";
 
-declare global { interface Window { puzzlerSeek: (frame: number) => void; puzzlerReplace: (input: ProofInput) => void; puzzlerState: () => {frame: number | undefined; playing: boolean | undefined; visibility: string} } }
-type ProofInput = { source: PuzzlerSource; selectedIds?: string[]; width: number; height: number; apiOrigin: string; controls?: boolean };
+declare global {
+  interface Window {
+    puzzlerSeek: (frame: number) => void;
+    puzzlerReplace: (input: ProofInput) => void;
+    puzzlerState: () => { frame: number | undefined; playing: boolean | undefined; visibility: string };
+  }
+}
+
+type ProofMode = "viewer" | "studio-source" | "studio-cut";
+
+type ProofInput = {
+  mode?: ProofMode;
+  source: PuzzlerSource;
+  selectedIds?: string[];
+  thinking?: boolean;
+  boardMode?: PuzzlerBoardMode;
+  width: number;
+  height: number;
+  apiOrigin: string;
+  controls?: boolean;
+};
+
+function buildParityCatalog(source: PuzzlerSource) {
+  const sources: ProductionSource[] = source.moments.map((moment) => {
+    const actorId =
+      moment.scene.kind === "conversation"
+        ? moment.speech?.speakerId
+        : moment.scene.kind === "play"
+          ? moment.scene.actorId
+          : undefined;
+    const thinking = moment.thinking?.text.trim() ? moment.thinking.text : null;
+    return {
+      kind: "puzzler-moment",
+      momentId: moment.id,
+      eventSequence: moment.ordinal,
+      momentKind: moment.scene.kind,
+      order: { anchor: moment.ordinal, offset: moment.ordinal },
+      ...(actorId !== undefined ? { actorId } : {}),
+      ...(thinking !== null ? { thinking, defaultThinking: true } : {}),
+    };
+  });
+  return assembleProductionCatalog({
+    gameId: source.gameId,
+    gameKind: "puzzler",
+    audience: "omniscient",
+    sources,
+  });
+}
+
+function StudioProofFrame({ input }: { input: ProofInput }) {
+  const resolvedSource = useAuthenticatedPuzzlerAssets(input.source);
+  const assetsReady = (resolvedSource.assets ?? []).every((asset) => Boolean(asset.url));
+  const [seekFrame, setSeekFrame] = useState(0);
+  const view = input.mode === "studio-source" ? "source" : "cut";
+  const fps = 30;
+
+  const compiledBundle = useMemo(() => {
+    const catalog = buildParityCatalog(resolvedSource);
+    const presentation = bindPuzzlerProductionPresentation(
+      resolvedSource,
+      catalog,
+      input.boardMode ?? "auto",
+    );
+    const selectedIds =
+      view === "source"
+        ? catalog.moments
+            .filter((moment) => Boolean(input.thinking) || moment.kind !== "thinking")
+            .map((moment) => moment.id)
+        : (input.selectedIds ?? catalog.moments.map((moment) => moment.id));
+    const profile = parseTimingProfile({ ending: { holdMs: 1200 } });
+    const assets = builtinHouseImageAssets();
+    const compiled = compilePresentation({
+      source: presentation,
+      selectedIds,
+      profile,
+      fps,
+      assets,
+      music: false,
+    });
+    const totalFrames = Math.max(1, Math.ceil((compiled.audio.durationMs * fps) / 1000));
+    const base: ReplayManifest = {
+      schema: "house.replay-export",
+      version: 2,
+      game: {
+        id: resolvedSource.gameId,
+        slug: resolvedSource.gameId,
+        kind: "puzzler",
+        audience: "omniscient",
+      },
+      width: input.width,
+      height: input.height,
+      fps,
+      reducedMotion: false,
+      thinking: compiled.cues.some(
+        (cue) =>
+          cue.timing.kind === "thinking" ||
+          Boolean(cue.timing.thinking) ||
+          (cue.picture.kind === "puzzler" && Boolean(cue.picture.thoughtOnly)),
+      ),
+      profile,
+      cues: compiled.cues.map((cue) => ({ ...cue, music: null })),
+      timeline: compiled.timeline,
+      assets,
+      staticFiles: {},
+      boundary: {},
+      audio: compiled.audio,
+      range: { fromFrame: 0, untilFrame: totalFrames },
+      revision: resolvedSource.sourceDigest,
+      dirty: false,
+    };
+    return { presentation, selectedIds, compiled, base };
+  }, [resolvedSource, input.boardMode, input.selectedIds, input.thinking, input.width, input.height, view]);
+
+  useEffect(() => {
+    window.puzzlerSeek = (frame: number) => setSeekFrame(frame);
+    window.puzzlerState = () => ({
+      frame: seekFrame,
+      playing: false,
+      visibility: document.visibilityState,
+    });
+  }, [seekFrame]);
+
+  if (!assetsReady) return null;
+
+  const { presentation, selectedIds, compiled, base } = compiledBundle;
+  return (
+    <div
+      className="puzzler-proof-studio"
+      data-puzzler-surface={input.mode}
+      data-puzzler-picture="true"
+      style={{ width: input.width, height: input.height }}
+    >
+      <style>{`.puzzler-proof-studio [data-production-preview],.puzzler-proof-studio [aria-label="Playable preview"]{width:100%;height:100%;display:flex;flex-direction:column;min-height:0;padding:0;border:0}
+        .puzzler-proof-studio [aria-label="Playable preview"] > :first-child,.puzzler-proof-studio [aria-label="Playable preview"] > :last-child{display:none}
+        .puzzler-proof-studio [aria-label="Preview keyboard controls"]{width:100%;height:100%;min-height:0;flex:1;padding:0;border:0;border-radius:0}
+        .puzzler-proof-studio [data-preview-frame]{border:0;border-radius:0;box-shadow:none}`}</style>
+      <ProductionPreview
+        key={`${view}:${seekFrame}`}
+        base={base}
+        source={presentation}
+        compiled={compiled}
+        selectedIds={selectedIds}
+        view={view}
+        onActiveMomentChange={() => {}}
+        onViewChange={() => {}}
+        emptyLabel="Empty"
+        readAnchor={() => {
+          const idx = cueIndexAt(compiled.timeline, (seekFrame * 1000) / fps);
+          const item = compiled.timeline[idx]!;
+          return {
+            momentId: selectedIds[idx]!,
+            offsetMs: ((seekFrame - item.startFrame) * 1000) / fps,
+          };
+        }}
+        onAnchorChange={() => {}}
+        playback={{ muted: true, volume: 1 }}
+        onPlaybackChange={() => {}}
+        renderLayout={(monitor) => monitor}
+        onOpenHints={() => {}}
+        characterShortcuts={false}
+        keyboardAvailable={() => true}
+      />
+    </div>
+  );
+}
+
 function ProofFrame({ initial }: { initial: ProofInput }) {
   const [input, setInput] = useState(initial);
   const ref = useRef<PlayerRef>(null);
-  useEffect(() => { window.puzzlerSeek = frame => { if (!ref.current) throw new Error("Player not mounted"); ref.current.seekTo(frame); }; window.puzzlerReplace = setInput; window.puzzlerState = () => ({frame:ref.current?.getCurrentFrame(),playing:ref.current?.isPlaying(),visibility:document.visibilityState}); }, []);
-  return <div data-puzzler-surface={new URLSearchParams(location.search).get("surface")} style={{ width: input.width, height: input.height }}><PuzzlerPlayer {...input} audioManifest={null} playerRef={ref} controls={input.controls ?? false} /></div>;
+  useEffect(() => {
+    window.puzzlerReplace = setInput;
+    if (!input.mode || input.mode === "viewer") {
+      window.puzzlerSeek = (frame) => {
+        if (!ref.current) throw new Error("Player not mounted");
+        ref.current.seekTo(frame);
+      };
+      window.puzzlerState = () => ({
+        frame: ref.current?.getCurrentFrame(),
+        playing: ref.current?.isPlaying(),
+        visibility: document.visibilityState,
+      });
+    }
+  }, [input.mode]);
+
+  if (input.mode === "studio-source" || input.mode === "studio-cut") {
+    return <StudioProofFrame input={input} />;
+  }
+
+  return (
+    <div
+      data-puzzler-surface={new URLSearchParams(location.search).get("surface") ?? "viewer"}
+      style={{ width: input.width, height: input.height }}
+    >
+      <PuzzlerPlayer {...input} audioManifest={null} playerRef={ref} controls={input.controls ?? false} />
+    </div>
+  );
 }
-void fetch("/case.json").then(response => response.json()).then((input: ProofInput) => {setApiBase(input.apiOrigin); localStorage.setItem("influence_session", "synthetic-proof-only"); createRoot(document.getElementById("root")!).render(<ProofFrame initial={input} />);});
+
+void fetch("/case.json")
+  .then((response) => response.json())
+  .then((input: ProofInput) => {
+    setApiBase(input.apiOrigin);
+    localStorage.setItem("influence_session", "synthetic-proof-only");
+    createRoot(document.getElementById("root")!).render(<ProofFrame initial={input} />);
+  });

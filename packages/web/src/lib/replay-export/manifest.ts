@@ -116,6 +116,9 @@ export function validateManifest(value: ReplayManifest): void {
   for (const hash of [value.boundary.sourceHash,value.boundary.selectionHash])
     if (hash !== undefined && !/^sha256:[a-f0-9]{64}$/.test(hash)) throw new Error("Invalid production source/selection checksum");
   const keys = new Set<string>();
+  const authorizedSpeechClips: Array<{ asset: string; startMs: number; endMs: number }> = [];
+  const authorizedMusicAssets = new Set<string>();
+  const authorizedEffectAssets = new Set<string>();
   let boundary = 0;
   for (const [index, cue] of value.cues.entries()) {
     const time = value.timeline[index]!;
@@ -173,6 +176,39 @@ export function validateManifest(value: ReplayManifest): void {
       ) {
         throw new Error("Mystery bundle timeline contains private thinking");
       }
+      if (time.recording) {
+        if (
+          !cue.timing.recording ||
+          time.recording.assetId !== cue.timing.recording.assetId ||
+          time.recording.durationMs !== cue.timing.recording.durationMs ||
+          !Number.isFinite(time.recording.startMs) ||
+          !Number.isFinite(time.recording.durationMs) ||
+          time.recording.durationMs <= 0 ||
+          time.recording.startMs < time.startMs ||
+          time.recording.startMs + time.recording.durationMs > time.endMs
+        ) {
+          throw new Error("Restricted bundle timeline contains unauthorized recording");
+        }
+        authorizedSpeechClips.push({
+          asset: time.recording.assetId,
+          startMs: time.recording.startMs,
+          endMs: time.recording.startMs + time.recording.durationMs,
+        });
+      } else if (cue.timing.recording) {
+        throw new Error("Restricted bundle timeline is missing cue recording");
+      }
+      if (cue.music?.src) authorizedMusicAssets.add(cue.music.src);
+      if (cue.picture.kind === "influence-opening" && cue.picture.cue.opening.musicUrl) {
+        authorizedMusicAssets.add(cue.picture.cue.opening.musicUrl);
+      }
+      if (cue.picture.kind === "werewolf-opening") {
+        if (cue.picture.cue.opening.musicUrl) {
+          authorizedMusicAssets.add(cue.picture.cue.opening.musicUrl);
+        }
+        if (cue.picture.cue.opening.effectUrl) {
+          authorizedEffectAssets.add(cue.picture.cue.opening.effectUrl);
+        }
+      }
     }
     validateCanonicalPresentationCueIR(expectedIr, { gameKind: value.game.kind, disallowPrivate });
   }
@@ -191,8 +227,12 @@ export function validateManifest(value: ReplayManifest): void {
     value.range.untilFrame > totalFrames
   )
     throw new Error("Invalid bundle frame range");
-  for (const clip of value.audio.clips)
+  if (!Array.isArray(value.audio.clips))
+    throw new Error("Invalid bundle audio schedule");
+  const scheduledSpeechClips: Array<{ asset: string; startMs: number; endMs: number; offsetMs: number }> = [];
+  for (const clip of value.audio.clips) {
     if (
+      (clip.purpose !== "music" && clip.purpose !== "speech" && clip.purpose !== "effects") ||
       !value.assets[clip.asset] ||
       ![
         clip.startMs,
@@ -210,6 +250,44 @@ export function validateManifest(value: ReplayManifest): void {
       clip.gain > 1
     )
       throw new Error("Invalid bundle audio clip");
+    if (disallowPrivate) {
+      if (clip.purpose === "speech") {
+        scheduledSpeechClips.push({
+          asset: clip.asset,
+          startMs: clip.startMs,
+          endMs: clip.endMs,
+          offsetMs: clip.offsetMs,
+        });
+      } else if (clip.purpose === "music" && !authorizedMusicAssets.has(clip.asset)) {
+        throw new Error("Restricted bundle audio schedule contains unauthorized music clip");
+      } else if (clip.purpose === "effects" && !authorizedEffectAssets.has(clip.asset)) {
+        throw new Error("Restricted bundle audio schedule contains unauthorized effects clip");
+      }
+    }
+  }
+  if (disallowPrivate) {
+    if (scheduledSpeechClips.length !== authorizedSpeechClips.length) {
+      throw new Error("Restricted bundle audio schedule contains unauthorized speech clip");
+    }
+    const compareClip = (
+      a: { asset: string; startMs: number; endMs: number },
+      b: { asset: string; startMs: number; endMs: number },
+    ) => a.startMs - b.startMs || a.endMs - b.endMs || a.asset.localeCompare(b.asset);
+    const sortedActual = [...scheduledSpeechClips].sort(compareClip);
+    const sortedExpected = [...authorizedSpeechClips].sort(compareClip);
+    for (let i = 0; i < sortedActual.length; i += 1) {
+      const actual = sortedActual[i]!;
+      const expected = sortedExpected[i]!;
+      if (
+        actual.asset !== expected.asset ||
+        actual.startMs !== expected.startMs ||
+        actual.endMs !== expected.endMs ||
+        actual.offsetMs !== 0
+      ) {
+        throw new Error("Restricted bundle audio schedule does not match authorized speech timeline");
+      }
+    }
+  }
   const walk = (item: unknown, key = "", parent = "") => {
     if (
       typeof item === "string" &&

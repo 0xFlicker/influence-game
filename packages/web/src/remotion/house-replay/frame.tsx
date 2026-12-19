@@ -269,6 +269,7 @@ export function ReplayFrame({
   }, [data.assets, preview, effectivePreviewAssets]);
   const picture = displayCue.picture;
   const displayIr = resolveExportCueIR(displayCue);
+  const cueMomentId = resolveExportCueIR(cue).anchor.momentId ?? cue.momentId;
   const houseAudio = Boolean(displayIr.speech?.isNarrator && displayRecording);
   const houseWindow = houseAudio ? narrationWindow(displayTimeMs - displayRecording!.startMs, displayRecording!.durationMs) : null;
   const stage = useRef<HTMLDivElement>(null);
@@ -321,7 +322,7 @@ export function ReplayFrame({
               displayScene.version !== displayPreviousScene.version,
           }}
         >
-          <div className="flex h-full min-h-0 flex-col overflow-hidden bg-black" data-composition-frame={preview ? frame : undefined} data-composition-moment={preview ? cue.momentId : undefined} data-presentation-anchor={displayIr.anchor.canonicalKey}>
+          <div className="flex h-full min-h-0 flex-col overflow-hidden bg-black" data-composition-frame={preview ? frame : undefined} data-composition-moment={preview ? cueMomentId : undefined} data-presentation-anchor={displayIr.anchor.canonicalKey}>
             {displayIr.chrome.showHeaderBar && <div className="z-20 shrink-0 truncate border-b border-white/10 bg-black/80 px-4 py-2 text-xs text-white/60">
               {displayIr.chrome.headerLabel}
             </div>}

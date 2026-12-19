@@ -142,21 +142,43 @@ export function compilePresentation(input: {
   const playable = reordered;
   const cues = playable.flatMap(({moment}) => {
     if (!moment.segments.length) throw new Error(`Moment has no presentation: ${moment.id}`);
-    return moment.segments.map((cue,index): ExportCue => withCanonicalIR({...cue,momentId:moment.id,
-      timing:{...cue.timing,key:moment.segments.length === 1 ? moment.id : `${moment.id}:segment:${index}`}}));
+    return moment.segments.map((cue,index): ExportCue => {
+      const { speechEstablished: _staleSpeechEstablished, ...cleanTiming } = cue.timing;
+      void _staleSpeechEstablished;
+      return withCanonicalIR({
+        ...cue,
+        momentId: moment.id,
+        timing: {
+          ...cleanTiming,
+          key: moment.segments.length === 1 ? moment.id : `${moment.id}:segment:${index}`,
+        },
+      });
+    });
   });
-  // The following response keeps its source clock and resumes at speech.
+  // Derive speech establishment strictly from the final selected sequence across all game kinds.
   const establishedWolfCursors = new Set<number>();
   for (const [index, cue] of cues.entries()) {
     if (cue.source.kind === "influence" && cue.source.huddleSessionId && cue.timing.speech) {
       const previous = cues[index - 1];
       if (previous?.timing.thinkingLeadInMs && exportContinuedActor(cue, previous))
-        cues[index] = {...cue,timing:{...cue.timing,speechEstablished:true}};
+        cues[index] = withCanonicalIR({...cue,timing:{...cue.timing,speechEstablished:true}});
+      continue;
+    }
+    if (cue.source.kind === "puzzler" && cue.timing.kind === "speech" && cue.timing.speech) {
+      const previous = cues[index - 1];
+      if (
+        previous?.source.kind === "puzzler" &&
+        previous.timing.kind === "thinking" &&
+        previous.source.momentId === cue.source.momentId
+      ) {
+        cues[index] = withCanonicalIR({...cue,timing:{...cue.timing,speechEstablished:true}});
+      }
+      continue;
     }
     if (cue.source.kind !== "werewolf") continue;
     if (cue.picture.kind === "thinking" && cue.picture.transformation) establishedWolfCursors.add(cue.source.cursor);
     else if (cue.picture.kind === "werewolf" && cue.picture.cue.transformation && establishedWolfCursors.has(cue.source.cursor))
-      cues[index] = {...cue,timing:{...cue.timing,speechEstablished:true}};
+      cues[index] = withCanonicalIR({...cue,timing:{...cue.timing,speechEstablished:true}});
   }
   const segmentKeys = new Set(cues.map(cue => cue.timing.key));
   const sourceIds = new Set(input.source.map(moment => moment.id));

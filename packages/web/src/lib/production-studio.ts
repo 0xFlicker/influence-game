@@ -87,17 +87,26 @@ export function bindPuzzlerProductionPresentation(
   puzzlerSource: PuzzlerSource,
   catalog: ProductionCatalog,
   boardMode: "auto" | "show" | "hide" = "auto",
+  fallbackBackgroundUrl?: string,
 ): PresentationMoment[] {
   const ids = catalog.moments.map(moment => moment.id);
   const cues = buildPuzzlerExportCues(puzzlerSource, {
     selectedIds: ids,
     thinking: false,
     boardMode,
+    ...(fallbackBackgroundUrl !== undefined ? { fallbackBackgroundUrl } : {}),
   });
-  return catalog.moments.map((moment, index) => ({
-    id: moment.id,
-    segments: [withCanonicalIR({ ...cues[index]!, momentId: moment.id })],
-  }));
+  return catalog.moments.map((moment, index) => {
+    const cue = cues[index]!;
+    // Strip selection-dependent speechEstablished from unbound source segments;
+    // compilePresentation derives it strictly from the final selected sequence.
+    const { speechEstablished: _selectionDependent, ...cleanTiming } = cue.timing;
+    void _selectionDependent;
+    return {
+      id: moment.id,
+      segments: [withCanonicalIR({ ...cue, momentId: moment.id, timing: cleanTiming })],
+    };
+  });
 }
 
 export interface PreviewMediaCache {

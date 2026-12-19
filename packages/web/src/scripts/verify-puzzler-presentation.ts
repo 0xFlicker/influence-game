@@ -1,14 +1,18 @@
-/** Provider-free picture, thinking, SVG board, and cut parity through unified HouseReplay. */
+/** Provider-free picture, thinking, SVG board, Studio Source, Studio Selected Cut, and export parity through unified HouseReplay. */
 import { cp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { chromium, type Page } from "@playwright/test";
 import { bundle } from "@remotion/bundler";
 import { openBrowser, renderMedia, renderStill, selectComposition } from "@remotion/renderer";
 import type { SceneBlock, SceneMoment } from "@influence/engine/competitions/scene";
+import { assembleProductionCatalog, type ProductionSource } from "@influence/engine/production-moments";
 import { buildPuzzlerReplayManifest, type PuzzlerBoardMode } from "../components/games/puzzler/puzzler-cues";
+import { bindPuzzlerProductionPresentation } from "../lib/production-studio";
 import { runProcess, sha256, type CachedAsset } from "../lib/replay-export/assets";
 import { writeHouseStylesheet } from "../lib/replay-export/house-styles";
 import { validateManifest } from "../lib/replay-export/manifest";
+import { compilePresentation } from "../lib/replay-export/presentation";
+import { parseTimingProfile } from "../lib/replay-export/timing";
 import type { PuzzlerSource } from "../lib/puzzler-api";
 import { puzzlerSceneFixture } from "./puzzler-scene-fixture";
 
@@ -62,7 +66,7 @@ const zonesBoard: SceneBlock = {
   ],
 };
 
-// Enrich fixture with declarative SVG + zones + thinking for full Milestone 2 parity coverage.
+// Enrich fixture with declarative SVG + zones + thinking for full four-consumer parity coverage.
 const augmentedMoments: SceneMoment[] = baseSource.moments.map((moment) => {
   if (moment.id === "moment-3") {
     return {
@@ -108,6 +112,33 @@ const source: PuzzlerSource = {
   ...baseSource,
   moments: augmentedMoments.map((moment, idx) => ({ ...moment, ordinal: idx + 1 })),
 };
+
+function assembleFixtureCatalog(puzzlerSource: PuzzlerSource) {
+  const sources: ProductionSource[] = puzzlerSource.moments.map((moment) => {
+    const actorId =
+      moment.scene.kind === "conversation"
+        ? moment.speech?.speakerId
+        : moment.scene.kind === "play"
+          ? moment.scene.actorId
+          : undefined;
+    const thinking = moment.thinking?.text.trim() ? moment.thinking.text : null;
+    return {
+      kind: "puzzler-moment",
+      momentId: moment.id,
+      eventSequence: moment.ordinal,
+      momentKind: moment.scene.kind,
+      order: { anchor: moment.ordinal, offset: moment.ordinal },
+      ...(actorId !== undefined ? { actorId } : {}),
+      ...(thinking !== null ? { thinking, defaultThinking: true } : {}),
+    };
+  });
+  return assembleProductionCatalog({
+    gameId: puzzlerSource.gameId,
+    gameKind: "puzzler",
+    audience: "omniscient",
+    sources,
+  });
+}
 
 const stylesheet = await writeHouseStylesheet(output);
 const viewerEntry = join(output, "viewer-entry.tsx");
@@ -179,6 +210,10 @@ for (const seat of exportSource.seats) {
   if (seat.headPosition) seat.headPosition.sourceUrl = (await freezePublic(seat.headPosition.sourceUrl))!;
 }
 
+const exportCatalog = assembleFixtureCatalog(exportSource);
+const studioExportPresentation = bindPuzzlerProductionPresentation(exportSource, exportCatalog, "auto");
+const parityProfile = parseTimingProfile({ ending: { holdMs: 1200 } });
+
 const serveUrl = await bundle({
   entryPoint: remotionEntry,
   rootDir: webRoot,
@@ -211,6 +246,7 @@ const api = Bun.serve({
 
 const apiOrigin = `http://127.0.0.1:${api.port}`;
 let input: {
+  mode?: "viewer" | "studio-source" | "studio-cut";
   source: PuzzlerSource;
   width: number;
   height: number;
@@ -218,7 +254,7 @@ let input: {
   selectedIds?: string[];
   thinking?: boolean;
   boardMode?: PuzzlerBoardMode;
-} = { source, width: 640, height: 360, apiOrigin };
+} = { mode: "viewer", source, width: 640, height: 360, apiOrigin };
 
 const web = Bun.serve({
   hostname: "127.0.0.1",
@@ -232,7 +268,7 @@ const web = Bun.serve({
         { headers: { "Content-Type": "text/html" } },
       );
     }
-    const isPublic = path.startsWith("/avatars/") || path.startsWith("/visual/") || path.startsWith("/music/");
+    const isPublic = path === "/logo.png" || path.startsWith("/avatars/") || path.startsWith("/visual/") || path.startsWith("/music/");
     return new Response(Bun.file(join(isPublic ? join(webRoot, "public") : app, path)));
   },
 });
@@ -250,9 +286,9 @@ const browser = await chromium.launch({ executablePath: executable, headless: tr
 const remotion = await openBrowser("chrome", { browserExecutable: executable });
 
 async function auditNoScroll(page: Page) {
-  const problems = await page.locator("[data-puzzler-frame]").evaluate((root) => {
+  const problems = await page.locator("[data-puzzler-frame]").evaluate((rootEl) => {
     const issues: string[] = [];
-    for (const element of root.querySelectorAll("*")) {
+    for (const element of rootEl.querySelectorAll("*")) {
       const style = getComputedStyle(element);
       if (style.overflowX === "auto" || style.overflowX === "scroll" || style.overflowY === "auto" || style.overflowY === "scroll") {
         issues.push(`scrollable container: ${element.tagName}`);
@@ -273,30 +309,183 @@ async function difference(a: string, b: string) {
   return actual!.reduce((sum, value, index) => sum + Math.abs(value - expected![index]!), 0) / actual!.length;
 }
 
-const comparisons: object[] = [];
-const clips: { caseId: string; path: string; difference: number }[] = [];
-
-const cases: {
-  id: string;
+async function captureSurface(options: {
+  caseId: string;
+  surface: "viewer" | "studio-source" | "studio-cut";
+  width: number;
+  height: number;
   selectedIds?: string[];
   thinking?: boolean;
   boardMode?: PuzzlerBoardMode;
+  sampleFrame: number;
+  lastFrame: number;
+  outputPath: string;
+}) {
+  input = {
+    mode: options.surface,
+    source,
+    width: options.width,
+    height: options.height,
+    apiOrigin,
+    selectedIds: options.selectedIds,
+    thinking: options.thinking,
+    boardMode: options.boardMode,
+  };
+  const page = await browser.newPage({ viewport: { width: options.width, height: options.height } });
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(`pageerror: ${error.message}`));
+  page.on("console", (msg) => {
+    if (msg.type() === "error") errors.push(`console: ${msg.text()}`);
+  });
+  try {
+    await page.goto(origin);
+    await page.locator("[data-puzzler-frame]").waitFor({ timeout: 15_000 });
+    await page.waitForFunction(() => {
+      const imgs = [...document.querySelectorAll("img")];
+      return imgs.every((img) => img.complete && img.naturalWidth > 0);
+    }, undefined, { timeout: 15_000 });
+
+    const waitForFrame = async (target: number) => {
+      await page.evaluate((frame) => window.puzzlerSeek(frame), target);
+      if (options.surface !== "viewer") {
+        await page.locator(`[data-composition-frame="${target}"]`).waitFor({ timeout: 10_000 });
+      }
+      await page.waitForFunction(() => {
+        const imgs = [...document.querySelectorAll("img")];
+        return imgs.every((img) => img.complete && img.naturalWidth > 0);
+      }, undefined, { timeout: 10_000 });
+      await page.waitForTimeout(120);
+    };
+
+    // Forward seek to sampleFrame, then endFrame, then reverse seek to 0 and back to sampleFrame
+    await waitForFrame(options.sampleFrame);
+    await auditNoScroll(page);
+    await waitForFrame(options.lastFrame);
+    await waitForFrame(0);
+    await waitForFrame(options.sampleFrame);
+    await auditNoScroll(page);
+
+    await page.locator("[data-puzzler-picture]").screenshot({ path: options.outputPath });
+    if (errors.length) throw new Error(`[${options.caseId}:${options.surface}] ${errors.join("; ")}`);
+  } finally {
+    await page.close();
+  }
+}
+
+const comparisons: object[] = [];
+const clips: { caseId: string; path: string; difference: number }[] = [];
+
+const sourceThinkingOffIds = exportCatalog.moments.filter((m) => m.kind !== "thinking").map((m) => m.id);
+const sourceThinkingOnIds = exportCatalog.moments.map((m) => m.id);
+
+const cases: {
+  id: string;
+  studioSurface: "studio-source" | "studio-cut";
+  selectedIds: string[];
+  viewerSelectedIds?: string[];
+  thinking?: boolean;
+  boardMode?: PuzzlerBoardMode;
+  expectSpeechEstablished?: { cueIndex: number; value: boolean };
+  sampleAtCue?: number;
   geometries: readonly (readonly [number, number])[];
 }[] = [
-  { id: "svg-play", selectedIds: ["svg-play"], thinking: false, boardMode: "auto", geometries: [[1280, 720], [640, 360], [316, 674]] },
-  { id: "conversation-speech", selectedIds: ["moment-3"], thinking: false, boardMode: "auto", geometries: [[1280, 720], [316, 674], [720, 1280]] },
-  { id: "conversation-thought-only", selectedIds: ["moment-3:thinking"], thinking: true, boardMode: "auto", geometries: [[1280, 720], [316, 674]] },
-  { id: "play-thought-only", selectedIds: ["wall-move:thinking"], thinking: true, boardMode: "auto", geometries: [[1280, 720], [640, 360]] },
-  { id: "results-standings", selectedIds: ["moment-6"], thinking: false, boardMode: "auto", geometries: [[1280, 720], [316, 674]] },
+  {
+    id: "studio-source-full",
+    studioSurface: "studio-source",
+    selectedIds: sourceThinkingOffIds,
+    thinking: false,
+    boardMode: "auto",
+    expectSpeechEstablished: { cueIndex: sourceThinkingOffIds.indexOf("moment-3"), value: false },
+    sampleAtCue: sourceThinkingOffIds.indexOf("moment-3"),
+    geometries: [[1280, 720]],
+  },
+  {
+    id: "studio-source-thinking",
+    studioSurface: "studio-source",
+    selectedIds: sourceThinkingOnIds,
+    thinking: true,
+    boardMode: "auto",
+    expectSpeechEstablished: { cueIndex: sourceThinkingOnIds.indexOf("moment-3"), value: true },
+    sampleAtCue: sourceThinkingOnIds.indexOf("moment-3:thinking"),
+    geometries: [[1280, 720]],
+  },
+  {
+    id: "svg-play",
+    studioSurface: "studio-cut",
+    selectedIds: ["svg-play:narrator"],
+    viewerSelectedIds: ["svg-play:narrator"],
+    thinking: false,
+    boardMode: "auto",
+    geometries: [[1280, 720], [640, 360], [316, 674]],
+  },
+  {
+    id: "conversation-response-only-omitted-thought",
+    studioSurface: "studio-cut",
+    selectedIds: ["moment-3"],
+    viewerSelectedIds: ["moment-3"],
+    thinking: false,
+    boardMode: "auto",
+    expectSpeechEstablished: { cueIndex: 0, value: false },
+    geometries: [[1280, 720], [316, 674], [720, 1280]],
+  },
+  {
+    id: "conversation-adjacent-thought-response",
+    studioSurface: "studio-cut",
+    selectedIds: ["moment-3:thinking", "moment-3"],
+    viewerSelectedIds: ["moment-3:thinking", "moment-3"],
+    thinking: false,
+    boardMode: "auto",
+    expectSpeechEstablished: { cueIndex: 1, value: true },
+    sampleAtCue: 1,
+    geometries: [[1280, 720]],
+  },
+  {
+    id: "conversation-thought-only",
+    studioSurface: "studio-cut",
+    selectedIds: ["moment-3:thinking"],
+    viewerSelectedIds: ["moment-3:thinking"],
+    thinking: true,
+    boardMode: "auto",
+    geometries: [[1280, 720], [316, 674]],
+  },
+  {
+    id: "play-thought-only",
+    studioSurface: "studio-cut",
+    selectedIds: ["wall-move:thinking"],
+    viewerSelectedIds: ["wall-move:thinking"],
+    thinking: true,
+    boardMode: "auto",
+    geometries: [[1280, 720], [640, 360]],
+  },
+  {
+    id: "results-standings",
+    studioSurface: "studio-cut",
+    selectedIds: ["moment-6:narrator"],
+    viewerSelectedIds: ["moment-6:narrator"],
+    thinking: false,
+    boardMode: "auto",
+    geometries: [[1280, 720], [316, 674]],
+  },
 ];
 
 try {
   for (const testCase of cases) {
+    // Assert exact Studio compilePresentation vs direct export timeline & speechEstablished parity
+    const studioCompiled = compilePresentation({
+      source: studioExportPresentation,
+      selectedIds: testCase.selectedIds,
+      profile: parityProfile,
+      fps: 30,
+      assets: frozenAssets,
+      music: false,
+    });
+
     for (const [width, height] of testCase.geometries) {
       const compiled = buildPuzzlerReplayManifest(exportSource, {
         selectedIds: testCase.selectedIds,
-        thinking: testCase.thinking,
+        thinking: false,
         boardMode: testCase.boardMode,
+        profile: parityProfile,
         width,
         height,
         fps: 30,
@@ -304,6 +493,29 @@ try {
         assets: frozenAssets,
       });
       validateManifest(compiled.manifest);
+
+      if (JSON.stringify(studioCompiled.timeline) !== JSON.stringify(compiled.manifest.timeline)) {
+        throw new Error(
+          `[${testCase.id}] Studio timeline diverged from direct export:\nStudio=${JSON.stringify(studioCompiled.timeline)}\nExport=${JSON.stringify(compiled.manifest.timeline)}`,
+        );
+      }
+      if (studioCompiled.audio.durationMs !== compiled.manifest.audio.durationMs) {
+        throw new Error(
+          `[${testCase.id}] Studio duration (${studioCompiled.audio.durationMs}ms) != Export (${compiled.manifest.audio.durationMs}ms)`,
+        );
+      }
+      if (testCase.expectSpeechEstablished) {
+        const { cueIndex, value } = testCase.expectSpeechEstablished;
+        const actualStudio = Boolean(studioCompiled.cues[cueIndex]?.timing.speechEstablished);
+        const actualExport = Boolean(compiled.manifest.cues[cueIndex]?.timing.speechEstablished);
+        const firstSeg = studioCompiled.timeline[cueIndex]?.segments[0]?.kind;
+        if (actualStudio !== value || actualExport !== value || firstSeg !== (value ? "entrance" : "establish")) {
+          throw new Error(
+            `[${testCase.id}] speechEstablished mismatch at cue ${cueIndex}: studio=${actualStudio} export=${actualExport} firstSeg=${firstSeg}`,
+          );
+        }
+      }
+
       const composition = await selectComposition({
         serveUrl,
         id: "HouseReplay",
@@ -311,74 +523,100 @@ try {
         puppeteerInstance: remotion,
       });
 
-      input = {
-        source,
+      const targetCueIdx = testCase.sampleAtCue ?? 0;
+      const targetTime = compiled.manifest.timeline[targetCueIdx]!;
+      const cueDurationFrames = Math.max(1, targetTime.endFrame - targetTime.startFrame);
+      const sampleFrame = Math.min(
+        Math.max(0, composition.durationInFrames - 1),
+        targetTime.startFrame +
+          (targetTime.thought
+            ? Math.min(cueDurationFrames - 1, Math.max(35, Math.floor(cueDurationFrames * 0.45)))
+            : Math.min(20, cueDurationFrames - 1)),
+      );
+      const lastFrame = Math.max(0, (compiled.manifest.timeline.at(-1)?.endFrame ?? composition.durationInFrames) - 1);
+      const stem = join(output, `${testCase.id}-${width}x${height}`);
+
+      // Render Export frame via Remotion
+      await renderStill({
+        serveUrl,
+        composition,
+        inputProps: { manifest: compiled.manifest },
+        frame: sampleFrame,
+        output: `${stem}-export.png`,
+        puppeteerInstance: remotion,
+      });
+
+      // Render Studio (Source or Selected Cut) via actual ProductionPreview + compilePresentation
+      await captureSurface({
+        caseId: testCase.id,
+        surface: testCase.studioSurface,
         width,
         height,
-        apiOrigin,
         selectedIds: testCase.selectedIds,
         thinking: testCase.thinking,
         boardMode: testCase.boardMode,
-      };
-      const page = await browser.newPage({ viewport: { width, height } });
-      page.on("pageerror", (error) => console.error(`[parity-pageerror ${testCase.id}]`, error));
-      page.on("console", (msg) => {
-        if (msg.type() === "error") console.error(`[parity-console ${testCase.id}]`, msg.text());
+        sampleFrame,
+        lastFrame,
+        outputPath: `${stem}-${testCase.studioSurface}.png`,
       });
-      try {
-        await page.goto(origin);
-        await page.locator("[data-puzzler-frame]").waitFor({ timeout: 15_000 });
-        await page.waitForFunction(() => {
-          const imgs = [...document.querySelectorAll("img")];
-          return imgs.every((img) => img.complete && img.naturalWidth > 0);
-        }, undefined, { timeout: 15_000 });
-        const sampleFrame = testCase.thinking
-          ? Math.min(Math.max(0, composition.durationInFrames - 1), Math.max(35, Math.floor(composition.durationInFrames * 0.45)))
-          : Math.min(20, Math.max(0, composition.durationInFrames - 1));
-        await page.evaluate((frame) => window.puzzlerSeek(frame), sampleFrame);
-        await page.waitForTimeout(150);
-        await auditNoScroll(page);
+      const studioDelta = await difference(`${stem}-${testCase.studioSurface}.png`, `${stem}-export.png`);
+      if (studioDelta > 4.0) {
+        throw new Error(`[${testCase.id} ${width}x${height}] ${testCase.studioSurface} vs export pixel delta ${studioDelta}`);
+      }
 
-        // Reverse seek back to frame 0 and back to sampleFrame to confirm zero history dependence.
-        await page.evaluate(() => window.puzzlerSeek(0));
-        await page.evaluate((frame) => window.puzzlerSeek(frame), sampleFrame);
-        await page.waitForTimeout(150);
-
-        const stem = join(output, `${testCase.id}-${width}x${height}`);
-        await page.locator("[data-puzzler-picture]").screenshot({ path: `${stem}-viewer.png` });
-        await renderStill({
-          serveUrl,
-          composition,
-          inputProps: { manifest: compiled.manifest },
-          frame: sampleFrame,
-          output: `${stem}-export.png`,
-          puppeteerInstance: remotion,
+      // Render Viewer via PuzzlerPlayer when case has direct viewer selection parity
+      let viewerDelta: number | null = null;
+      if (testCase.viewerSelectedIds || !testCase.thinking) {
+        await captureSurface({
+          caseId: testCase.id,
+          surface: "viewer",
+          width,
+          height,
+          selectedIds: testCase.viewerSelectedIds,
+          thinking: false,
+          boardMode: testCase.boardMode,
+          sampleFrame,
+          lastFrame,
+          outputPath: `${stem}-viewer.png`,
         });
-        const delta = await difference(`${stem}-viewer.png`, `${stem}-export.png`);
-        comparisons.push({ caseId: testCase.id, width, height, frame: sampleFrame, delta });
-
-        if (width === 640 && testCase.id === "svg-play") {
-          const mp4 = `${stem}.mp4`;
-          const decoded = `${stem}-decoded.png`;
-          await renderMedia({
-            composition,
-            serveUrl,
-            inputProps: { manifest: compiled.manifest },
-            outputLocation: mp4,
-            codec: "h264",
-            crf: 15,
-            imageFormat: "png",
-            concurrency: 1,
-            puppeteerInstance: remotion,
-            frameRange: [0, Math.min(29, composition.durationInFrames - 1)],
-          });
-          await runProcess("ffmpeg", ["-y", "-v", "error", "-i", mp4, "-vf", `select=eq(n\\,${sampleFrame})`, "-frames:v", "1", decoded]);
-          const clipDelta = await difference(`${stem}-export.png`, decoded);
-          if (clipDelta > 3.5) throw new Error(`Encoded clip frame differs by ${clipDelta}`);
-          clips.push({ caseId: testCase.id, path: mp4, difference: clipDelta });
+        viewerDelta = await difference(`${stem}-viewer.png`, `${stem}-export.png`);
+        if (viewerDelta > 4.0) {
+          throw new Error(`[${testCase.id} ${width}x${height}] viewer vs export pixel delta ${viewerDelta}`);
         }
-      } finally {
-        await page.close();
+      }
+
+      comparisons.push({
+        caseId: testCase.id,
+        studioSurface: testCase.studioSurface,
+        width,
+        height,
+        frame: sampleFrame,
+        durationInFrames: composition.durationInFrames,
+        studioDurationMs: studioCompiled.audio.durationMs,
+        exportDurationMs: compiled.manifest.audio.durationMs,
+        studioDelta,
+        viewerDelta,
+      });
+
+      if (width === 640 && testCase.id === "svg-play") {
+        const mp4 = `${stem}.mp4`;
+        const decoded = `${stem}-decoded.png`;
+        await renderMedia({
+          composition,
+          serveUrl,
+          inputProps: { manifest: compiled.manifest },
+          outputLocation: mp4,
+          codec: "h264",
+          crf: 15,
+          imageFormat: "png",
+          concurrency: 1,
+          puppeteerInstance: remotion,
+          frameRange: [0, Math.min(29, composition.durationInFrames - 1)],
+        });
+        await runProcess("ffmpeg", ["-y", "-v", "error", "-i", mp4, "-vf", `select=eq(n\\,${sampleFrame})`, "-frames:v", "1", decoded]);
+        const clipDelta = await difference(`${stem}-export.png`, decoded);
+        if (clipDelta > 3.5) throw new Error(`Encoded clip frame differs by ${clipDelta}`);
+        clips.push({ caseId: testCase.id, path: mp4, difference: clipDelta });
       }
     }
   }

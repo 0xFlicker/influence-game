@@ -21,9 +21,9 @@ import {
 import type { CachedAsset } from "../lib/replay-export/assets";
 import { compileAudio } from "../lib/replay-export/audio";
 import { buildExportCues, type ExportCue } from "../lib/replay-export/cues";
-import { recordingIdentity } from "../lib/replay-export/generated-audio";
+import { attachCueRecording, recordingIdentity } from "../lib/replay-export/generated-audio";
 import { validateManifest, type ReplayManifest } from "../lib/replay-export/manifest";
-import { thinkingSegment } from "../lib/replay-export/presentation";
+import { compilePresentation, thinkingSegment } from "../lib/replay-export/presentation";
 import {
   compileExportCueIR,
   hasPuzzlerPublicPrivateEvidence,
@@ -531,6 +531,201 @@ describe("Canonical Presentation & Cue IR unification", () => {
       ),
     };
     expect(() => validateManifest(wwLeakedSeg)).toThrow("timeline contains private thinking");
+
+    // 3) Independent audio.clips private thought recording injection on clean Public Puzzler & Mystery Werewolf
+    const thoughtVoiceAsset: CachedAsset = {
+      path: "assets/private-thought.mp3",
+      sha256: "b".repeat(64),
+      mediaType: "audio",
+      durationMs: 1400,
+    };
+    const publicVoiceAsset: CachedAsset = {
+      path: "assets/public-speech.mp3",
+      sha256: "c".repeat(64),
+      mediaType: "audio",
+      durationMs: 1500,
+    };
+    const combinedThoughtOnly = buildPuzzlerReplayManifest(createPuzzlerSource("combined"), {
+      selectedIds: ["event-2-1:thinking"],
+      thinking: false,
+      width: 640,
+      height: 360,
+      fps: 30,
+      music: false,
+      fallbackBackgroundUrl: "assets/room.png",
+      assets: { ...FROZEN_ROOM_ASSETS, "assets/private-thought.mp3": thoughtVoiceAsset },
+      audioManifest: {
+        clips: {
+          "event-2-1:thinking": { assetId: "assets/private-thought.mp3", durationMs: 1400 },
+        },
+      },
+    });
+    const privateThoughtAudioClip = combinedThoughtOnly.manifest.audio.clips[0]!;
+    expect(privateThoughtAudioClip.purpose).toBe("speech");
+    expect(privateThoughtAudioClip.asset).toBe("assets/private-thought.mp3");
+
+    // 3a) Public Puzzler: smuggled thought clip in audio.clips (purpose "speech", "effects", "music", or invalid purpose)
+    const publicWithSmuggledSpeech: ReplayManifest = {
+      ...publicBuilt.manifest,
+      assets: { ...publicBuilt.manifest.assets, "assets/private-thought.mp3": thoughtVoiceAsset },
+      audio: {
+        ...publicBuilt.manifest.audio,
+        clips: [privateThoughtAudioClip],
+      },
+    };
+    expect(() => validateManifest(publicWithSmuggledSpeech)).toThrow("unauthorized speech clip");
+
+    const publicWithSmuggledEffects: ReplayManifest = {
+      ...publicWithSmuggledSpeech,
+      audio: {
+        ...publicBuilt.manifest.audio,
+        clips: [{ ...privateThoughtAudioClip, purpose: "effects" }],
+      },
+    };
+    expect(() => validateManifest(publicWithSmuggledEffects)).toThrow("unauthorized effects clip");
+
+    const publicWithSmuggledMusic: ReplayManifest = {
+      ...publicWithSmuggledSpeech,
+      audio: {
+        ...publicBuilt.manifest.audio,
+        clips: [{ ...privateThoughtAudioClip, purpose: "music" }],
+      },
+    };
+    expect(() => validateManifest(publicWithSmuggledMusic)).toThrow("unauthorized music clip");
+
+    // 3b) Public Puzzler: unauthorized timeline.recording without matching cue.timing.recording
+    const publicWithForgedTimelineRec: ReplayManifest = {
+      ...publicBuilt.manifest,
+      assets: { ...publicBuilt.manifest.assets, "assets/private-thought.mp3": thoughtVoiceAsset },
+      timeline: publicBuilt.manifest.timeline.map((t, i) =>
+        i === 1
+          ? {
+              ...t,
+              recording: { assetId: "assets/private-thought.mp3", durationMs: 1400, startMs: t.startMs },
+            }
+          : t,
+      ),
+      audio: {
+        ...publicBuilt.manifest.audio,
+        clips: [
+          {
+            ...privateThoughtAudioClip,
+            startMs: publicBuilt.manifest.timeline[1]!.startMs,
+            endMs: publicBuilt.manifest.timeline[1]!.startMs + 1400,
+          },
+        ],
+      },
+    };
+    expect(() => validateManifest(publicWithForgedTimelineRec)).toThrow("unauthorized recording");
+
+    // 3c) Public Puzzler: legitimate voiced speech clip passes, while shifted/swapped/extra clips fail
+    const frozenMusicPaths = {
+      rules: "assets/music-rules.mp3",
+      conversation: "assets/music-conversation.mp3",
+      play: "assets/music-play.mp3",
+      results: "assets/music-results.mp3",
+    };
+    const voicedPublicBuilt = buildPuzzlerReplayManifest(createPuzzlerSource("public"), {
+      width: 640,
+      height: 360,
+      fps: 30,
+      thinking: false,
+      music: true,
+      musicAssetPaths: frozenMusicPaths,
+      fallbackBackgroundUrl: "assets/room.png",
+      assets: { ...FROZEN_ROOM_ASSETS, "assets/public-speech.mp3": publicVoiceAsset },
+      audioManifest: {
+        clips: {
+          "event-2-1": { assetId: "assets/public-speech.mp3", durationMs: 1500 },
+        },
+      },
+    });
+    expect(() => validateManifest(voicedPublicBuilt.manifest)).not.toThrow();
+
+    const voicedPublicShifted: ReplayManifest = {
+      ...voicedPublicBuilt.manifest,
+      audio: {
+        ...voicedPublicBuilt.manifest.audio,
+        clips: voicedPublicBuilt.manifest.audio.clips.map((c) =>
+          c.purpose === "speech" ? { ...c, startMs: c.startMs + 10, endMs: c.endMs + 10 } : c,
+        ),
+      },
+    };
+    expect(() => validateManifest(voicedPublicShifted)).toThrow("does not match authorized speech timeline");
+
+    const voicedPublicSwappedAsset: ReplayManifest = {
+      ...voicedPublicBuilt.manifest,
+      assets: { ...voicedPublicBuilt.manifest.assets, "assets/private-thought.mp3": thoughtVoiceAsset },
+      audio: {
+        ...voicedPublicBuilt.manifest.audio,
+        clips: voicedPublicBuilt.manifest.audio.clips.map((c) =>
+          c.purpose === "speech" ? { ...c, asset: "assets/private-thought.mp3" } : c,
+        ),
+      },
+    };
+    expect(() => validateManifest(voicedPublicSwappedAsset)).toThrow("does not match authorized speech timeline");
+
+    const voicedPublicExtraClip: ReplayManifest = {
+      ...voicedPublicBuilt.manifest,
+      assets: { ...voicedPublicBuilt.manifest.assets, "assets/private-thought.mp3": thoughtVoiceAsset },
+      audio: {
+        ...voicedPublicBuilt.manifest.audio,
+        clips: [...voicedPublicBuilt.manifest.audio.clips, privateThoughtAudioClip],
+      },
+    };
+    expect(() => validateManifest(voicedPublicExtraClip)).toThrow("unauthorized speech clip");
+
+    // 3d) Mystery Werewolf: smuggled thought clip in audio.clips & forged timeline.recording are rejected;
+    // legitimate voiced Mystery Werewolf speech clip passes
+    const wwWithSmuggledSpeech: ReplayManifest = {
+      ...wwManifest,
+      assets: { ...wwManifest.assets, "assets/private-thought.mp3": thoughtVoiceAsset },
+      audio: {
+        ...wwManifest.audio,
+        clips: [privateThoughtAudioClip],
+      },
+    };
+    expect(() => validateManifest(wwWithSmuggledSpeech)).toThrow("unauthorized speech clip");
+
+    const wwWithSmuggledEffects: ReplayManifest = {
+      ...wwWithSmuggledSpeech,
+      audio: {
+        ...wwManifest.audio,
+        clips: [{ ...privateThoughtAudioClip, purpose: "effects" }],
+      },
+    };
+    expect(() => validateManifest(wwWithSmuggledEffects)).toThrow("unauthorized effects clip");
+
+    const wwSpokenCue = mysteryCues.find(
+      (c) => c.picture.kind === "werewolf" && Boolean(c.timing.speech),
+    );
+    expect(wwSpokenCue).toBeDefined();
+    const wwVoicedCue: ExportCue = withCanonicalIR({
+      ...wwSpokenCue!,
+      timing: {
+        ...wwSpokenCue!.timing,
+        recording: { assetId: "assets/public-speech.mp3", durationMs: 1500 },
+      },
+    });
+    const wwVoicedManifest = buildTestManifest({
+      game: { id: "ww-ir-mystery-voiced", slug: "ww-ir-mystery-voiced", kind: "werewolf", audience: "mystery" },
+      cues: [wwVoicedCue],
+      thinking: false,
+    });
+    wwVoicedManifest.assets["assets/public-speech.mp3"] = publicVoiceAsset;
+    expect(() => validateManifest(wwVoicedManifest)).not.toThrow();
+
+    const wwVoicedSwapped: ReplayManifest = {
+      ...wwVoicedManifest,
+      assets: { ...wwVoicedManifest.assets, "assets/private-thought.mp3": thoughtVoiceAsset },
+      audio: {
+        ...wwVoicedManifest.audio,
+        clips: wwVoicedManifest.audio.clips.map((c) =>
+          c.purpose === "speech" ? { ...c, asset: "assets/private-thought.mp3" } : c,
+        ),
+      },
+    };
+    expect(() => validateManifest(wwVoicedSwapped)).toThrow("does not match authorized speech timeline");
   });
 
   test("C-2: Werewolf Mystery privacy predicate rejects every restricted night/role/inventory/cue field independently while preserving post-outcome role reveals", async () => {
@@ -880,7 +1075,7 @@ describe("Canonical Presentation & Cue IR unification", () => {
     );
   });
 
-  test("C-5: Puzzler selected cuts produce identical non-colliding catalog IDs, anchors, audio bindings, and reverse-seek timing across direct export and Studio binding", () => {
+  test("C-5 & C-8: Puzzler Studio Source, Studio Selected Cut, and direct export produce identical cues, speechEstablished, IR, timelines, audio schedules, and reverse-seek samples", () => {
     const source = createPuzzlerSource("combined", { includePlay: true });
     const catalog = assembleProductionCatalog({
       gameId: source.gameId,
@@ -911,85 +1106,157 @@ describe("Canonical Presentation & Cue IR unification", () => {
         { kind: "puzzler-moment", momentId: "event-3-1", eventSequence: 4, momentKind: "results", order: { anchor: 4, offset: 4 } },
       ],
     });
-    const studioBound = bindPuzzlerProductionPresentation(source, catalog, "auto");
+    const studioBound = bindPuzzlerProductionPresentation(source, catalog, "auto", "assets/room.png");
     const studioById = new Map(studioBound.map((m) => [m.id, m.segments[0]!]));
 
-    const cutCases: Array<{ name: string; selectedIds: string[] }> = [
+    // Unbound Studio presentation segments must never carry pre-baked selection-dependent speechEstablished
+    expect(studioById.get("event-2-1")?.timing.speechEstablished).toBeUndefined();
+
+    const voiceAssets: Record<string, CachedAsset> = {
+      ...FROZEN_ROOM_ASSETS,
+      "assets/thought.mp3": { path: "assets/thought.mp3", sha256: "d".repeat(64), mediaType: "audio", durationMs: 1200 },
+      "assets/speech.mp3": { path: "assets/speech.mp3", sha256: "e".repeat(64), mediaType: "audio", durationMs: 1800 },
+      "assets/narrator.mp3": { path: "assets/narrator.mp3", sha256: "f".repeat(64), mediaType: "audio", durationMs: 1600 },
+    };
+    const audioManifest = {
+      clips: {
+        "event-2-1:thinking": { assetId: "assets/thought.mp3", durationMs: 1200 },
+        "event-2-1": { assetId: "assets/speech.mp3", durationMs: 1800 },
+        "event-2-5:narrator": { assetId: "assets/narrator.mp3", durationMs: 1600 },
+      },
+    };
+    const voicedStudioBound = studioBound.map((moment) => {
+      const clip = audioManifest.clips[moment.id as keyof typeof audioManifest.clips];
+      if (!clip) return moment;
+      const seg = moment.segments[0]!;
+      const identity = recordingIdentity(seg);
+      expect(identity, `recordingIdentity:${moment.id}`).not.toBeNull();
+      return {
+        ...moment,
+        segments: [attachCueRecording(seg, identity!, clip.assetId, clip.durationMs)],
+      };
+    });
+
+    const profile = parseTimingProfile(undefined);
+    const allIds = catalog.moments.map((m) => m.id);
+    const sourceNoThinkingIds = catalog.moments.filter((m) => m.kind !== "thinking").map((m) => m.id);
+
+    const cutCases: Array<{
+      name: string;
+      selectedIds: string[];
+      withAudio?: boolean;
+      expectSpeechEstablishedAt?: Record<number, boolean>;
+    }> = [
+      { name: "Studio Source (thinking off)", selectedIds: sourceNoThinkingIds, expectSpeechEstablishedAt: { 1: false } },
+      { name: "Studio Source (thinking on)", selectedIds: allIds, expectSpeechEstablishedAt: { 2: true } },
       { name: "thought-only", selectedIds: ["event-2-1:thinking"] },
-      { name: "response-only", selectedIds: ["event-2-1"] },
+      { name: "response-only (omitted preceding thought)", selectedIds: ["event-2-1"], expectSpeechEstablishedAt: { 0: false } },
+      { name: "response-only voiced", selectedIds: ["event-2-1"], withAudio: true, expectSpeechEstablishedAt: { 0: false } },
       { name: "narrator-only", selectedIds: ["event-2-5:narrator"] },
-      { name: "adjacent thought + response", selectedIds: ["event-2-1:thinking", "event-2-1"] },
+      { name: "narrator-only voiced", selectedIds: ["event-2-5:narrator"], withAudio: true },
+      { name: "adjacent thought + response", selectedIds: ["event-2-1:thinking", "event-2-1"], expectSpeechEstablishedAt: { 1: true } },
+      { name: "adjacent thought + response voiced", selectedIds: ["event-2-1:thinking", "event-2-1"], withAudio: true, expectSpeechEstablishedAt: { 1: true } },
       { name: "adjacent play thought + narrator", selectedIds: ["event-2-5:thinking", "event-2-5:narrator"] },
     ];
 
     for (const cut of cutCases) {
-      const directCues = buildPuzzlerExportCues(source, {
+      // Every selected ID MUST exist in Studio's bound catalog (no silent skipping)
+      for (const id of cut.selectedIds) {
+        expect(studioById.get(id), `${cut.name}:studio-has-${id}`).toBeDefined();
+      }
+
+      const studioCompiled = compilePresentation({
+        source: cut.withAudio ? voicedStudioBound : studioBound,
+        selectedIds: cut.selectedIds,
+        profile,
+        fps: 30,
+        assets: voiceAssets,
+        music: false,
+      });
+
+      const directBuilt = buildPuzzlerReplayManifest(source, {
         selectedIds: cut.selectedIds,
         thinking: false,
         boardMode: "auto",
-        fallbackBackgroundUrl: "assets/room.png",
-      });
-      expect(directCues.length, cut.name).toBe(cut.selectedIds.length);
-
-      const anchors = directCues.map((c) => resolveExportCueIR(c).anchor.canonicalKey);
-      expect(new Set(anchors).size, `${cut.name}:unique-anchors`).toBe(anchors.length);
-
-      for (let i = 0; i < directCues.length; i += 1) {
-        const directCue = directCues[i]!;
-        const id = cut.selectedIds[i]!;
-        const directIr = resolveExportCueIR(directCue);
-        expect(directCue.momentId, `${cut.name}:momentId`).toBe(id);
-        expect(directCue.timing.key, `${cut.name}:timingKey`).toBe(id);
-        expect(directIr.anchor.momentId, `${cut.name}:anchor.momentId`).toBe(id);
-        expect(directIr.anchor.canonicalKey, `${cut.name}:anchorKey`).toBe(`puzzler:moment:${id}`);
-
-        // Original underlying scene ID stays preserved in cue.source
-        const expectedSceneId = id.replace(/:(thinking|narrator)$/, "");
-        expect(directCue.source.kind === "puzzler" ? directCue.source.momentId : null).toBe(
-          expectedSceneId,
-        );
-        expect(directIr.audioBinding?.clipKey, `${cut.name}:clipKey`).toBe(id);
-
-        // Compare directly against Studio binding when the catalog uses the exact same ID
-        const studioCue = studioById.get(id);
-        if (studioCue) {
-          const studioIr = resolveExportCueIR(studioCue);
-          expect(directCue.momentId, `${cut.name}:studio-momentId`).toBe(studioCue.momentId);
-          expect(directIr.anchor.canonicalKey, `${cut.name}:studio-anchor`).toBe(
-            studioIr.anchor.canonicalKey,
-          );
-          expect(directIr.audioBinding, `${cut.name}:studio-audioBinding`).toEqual(
-            studioIr.audioBinding,
-          );
-          expect(recordingIdentity(directCue), `${cut.name}:studio-recordingIdentity`).toEqual(
-            recordingIdentity(studioCue),
-          );
-        }
-      }
-
-      // Direct and reverse seeks produce identical sampled outputs
-      const manifest = buildPuzzlerReplayManifest(source, {
-        selectedIds: cut.selectedIds,
-        thinking: false,
         width: 1280,
         height: 720,
         fps: 30,
+        profile,
         music: false,
         fallbackBackgroundUrl: "assets/room.png",
-        assets: FROZEN_ROOM_ASSETS,
-      }).manifest;
-      expect(() => validateManifest(manifest)).not.toThrow();
+        assets: voiceAssets,
+        audioManifest: cut.withAudio ? audioManifest : null,
+      });
+      const directManifest = directBuilt.manifest;
+      expect(() => validateManifest(directManifest), `${cut.name}:validate-direct`).not.toThrow();
 
-      const probeTimes = manifest.timeline.map((t) => Math.floor((t.startMs + t.endMs) / 2));
-      const forward = probeTimes.map((ms, idx) => sampleTiming(manifest.timeline[idx]!, ms));
-      const reverse = [...probeTimes]
-        .reverse()
-        .map((ms, revIdx) => {
-          const idx = probeTimes.length - 1 - revIdx;
-          return sampleTiming(manifest.timeline[idx]!, ms);
-        })
-        .reverse();
-      expect(reverse, `${cut.name}:reverse-seek`).toEqual(forward);
+      expect(studioCompiled.cues.length, `${cut.name}:cue-count`).toBe(cut.selectedIds.length);
+      expect(directManifest.cues.length, `${cut.name}:direct-cue-count`).toBe(cut.selectedIds.length);
+
+      const anchors = studioCompiled.cues.map((c) => resolveExportCueIR(c).anchor.canonicalKey);
+      expect(new Set(anchors).size, `${cut.name}:unique-anchors`).toBe(anchors.length);
+
+      // Exact segment, boundary, duration, and audio schedule parity between Studio compilePresentation and direct export
+      expect(studioCompiled.timeline, `${cut.name}:timeline-parity`).toEqual(directManifest.timeline);
+      expect(studioCompiled.audio, `${cut.name}:audio-parity`).toEqual(directManifest.audio);
+
+      if (cut.expectSpeechEstablishedAt) {
+        for (const [idxStr, expectedEstablished] of Object.entries(cut.expectSpeechEstablishedAt)) {
+          const idx = Number(idxStr);
+          expect(
+            Boolean(studioCompiled.cues[idx]!.timing.speechEstablished),
+            `${cut.name}:studio-speechEstablished[${idx}]`,
+          ).toBe(expectedEstablished);
+          expect(
+            Boolean(directManifest.cues[idx]!.timing.speechEstablished),
+            `${cut.name}:direct-speechEstablished[${idx}]`,
+          ).toBe(expectedEstablished);
+          expect(
+            studioCompiled.timeline[idx]!.segments[0]!.kind,
+            `${cut.name}:first-segment[${idx}]`,
+          ).toBe(expectedEstablished ? "entrance" : "establish");
+        }
+      }
+
+      for (let i = 0; i < cut.selectedIds.length; i += 1) {
+        const id = cut.selectedIds[i]!;
+        const studioCue = studioCompiled.cues[i]!;
+        const directCue = directManifest.cues[i]!;
+        const studioIr = resolveExportCueIR(studioCue);
+        const directIr = resolveExportCueIR(directCue);
+
+        expect(studioCue.momentId, `${cut.name}:studio-momentId`).toBe(id);
+        expect(directCue.momentId, `${cut.name}:direct-momentId`).toBe(id);
+        expect(studioCue.timing.key, `${cut.name}:studio-timingKey`).toBe(id);
+        expect(directCue.timing.key, `${cut.name}:direct-timingKey`).toBe(id);
+        expect(studioIr, `${cut.name}:ir-parity[${i}]`).toEqual(directIr);
+        expect(studioIr.anchor.canonicalKey, `${cut.name}:anchorKey`).toBe(`puzzler:moment:${id}`);
+
+        const expectedSceneId = id.replace(/:(thinking|narrator)$/, "");
+        expect(studioCue.source.kind === "puzzler" ? studioCue.source.momentId : null).toBe(expectedSceneId);
+        expect(directCue.source.kind === "puzzler" ? directCue.source.momentId : null).toBe(expectedSceneId);
+        expect(studioIr.audioBinding?.clipKey, `${cut.name}:clipKey`).toBe(id);
+        expect(recordingIdentity(studioCue), `${cut.name}:recordingIdentity`).toEqual(recordingIdentity(directCue));
+      }
+
+      // Forward and reverse seeks produce identical sampled outputs across BOTH Studio and direct manifests
+      const probeTimes = studioCompiled.timeline.flatMap((t) => [
+        t.startMs,
+        Math.floor((t.startMs + t.endMs) / 2),
+        Math.max(t.startMs, t.endMs - 1),
+      ]);
+      const sampleAll = (tl: typeof studioCompiled.timeline, times: number[]) =>
+        times.map((ms) => {
+          const idx = tl.findIndex((item) => ms >= item.startMs && ms < item.endMs);
+          return sampleTiming(tl[idx === -1 ? tl.length - 1 : idx]!, ms);
+        });
+      const studioForward = sampleAll(studioCompiled.timeline, probeTimes);
+      const studioReverse = sampleAll(studioCompiled.timeline, [...probeTimes].reverse()).reverse();
+      const directForward = sampleAll(directManifest.timeline, probeTimes);
+      const directReverse = sampleAll(directManifest.timeline, [...probeTimes].reverse()).reverse();
+      expect(studioReverse, `${cut.name}:studio-reverse-seek`).toEqual(studioForward);
+      expect(directForward, `${cut.name}:studio-vs-direct-samples`).toEqual(studioForward);
+      expect(directReverse, `${cut.name}:direct-reverse-seek`).toEqual(directForward);
     }
   });
 
@@ -1101,6 +1368,83 @@ describe("Canonical Presentation & Cue IR unification", () => {
         );
       }
     }
+
+    // Frozen actual 44319056^ pre-IR Puzzler selected cut shape:
+    // bare scene ID in cue.momentId for BOTH :thinking and :narrator while timing.key carries the catalog suffix.
+    const preIrPuzzlerCues = buildPuzzlerExportCues(
+      createPuzzlerSource("combined", { includePlay: true }),
+      {
+        selectedIds: ["event-2-1:thinking", "event-2-1", "event-2-5:thinking", "event-2-5:narrator"],
+        thinking: false,
+        fallbackBackgroundUrl: "assets/room.png",
+      },
+    ).map((cue): ExportCue => {
+      const clone: ExportCue = {
+        ...cue,
+        momentId: cue.source.kind === "puzzler" ? cue.source.momentId : cue.momentId,
+      };
+      delete clone.ir;
+      return clone;
+    });
+    // Verify the fixture faithfully reproduces the legacy 44319056^ bare momentId collision
+    expect(preIrPuzzlerCues.map((c) => c.momentId)).toEqual([
+      "event-2-1",
+      "event-2-1",
+      "event-2-5",
+      "event-2-5",
+    ]);
+    expect(preIrPuzzlerCues.map((c) => c.timing.key)).toEqual([
+      "event-2-1:thinking",
+      "event-2-1",
+      "event-2-5:thinking",
+      "event-2-5:narrator",
+    ]);
+
+    const frozenLegacyPuzzlerManifest: ReplayManifest = JSON.parse(
+      JSON.stringify(
+        buildTestManifest({
+          game: { id: "hist-puz-44319056", slug: "hist-puz-44319056", kind: "puzzler", audience: "combined" },
+          cues: preIrPuzzlerCues,
+          thinking: true,
+          stripIr: true,
+        }),
+      ),
+    );
+    expect(() => validateManifest(frozenLegacyPuzzlerManifest)).not.toThrow();
+
+    const resolvedPreIr = frozenLegacyPuzzlerManifest.cues.map((cue) => resolveExportCueIR(cue));
+    expect(resolvedPreIr.map((ir) => ir.anchor.canonicalKey)).toEqual([
+      "puzzler:moment:event-2-1:thinking",
+      "puzzler:moment:event-2-1",
+      "puzzler:moment:event-2-5:thinking",
+      "puzzler:moment:event-2-5:narrator",
+    ]);
+    expect(resolvedPreIr.map((ir) => ir.anchor.momentId)).toEqual([
+      "event-2-1:thinking",
+      "event-2-1",
+      "event-2-5:thinking",
+      "event-2-5:narrator",
+    ]);
+    expect(resolvedPreIr.map((ir) => ir.anchor.puzzlerMomentId)).toEqual([
+      "event-2-1",
+      "event-2-1",
+      "event-2-5",
+      "event-2-5",
+    ]);
+    expect(resolvedPreIr.map((ir) => ir.audioBinding?.clipKey)).toEqual([
+      "event-2-1:thinking",
+      "event-2-1",
+      "event-2-5:thinking",
+      "event-2-5:narrator",
+    ]);
+    expect(
+      frozenLegacyPuzzlerManifest.cues.map((cue) => recordingIdentity(cue)?.messageId),
+    ).toEqual([
+      "event-2-1:thinking",
+      "event-2-1",
+      "event-2-5:thinking",
+      "event-2-5:narrator",
+    ]);
   });
 
   test("C-6: legacy classic message-parsing.ts is strictly confined to gated historical components across the entire web source tree", () => {

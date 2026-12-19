@@ -3,12 +3,13 @@ import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { Player, type PlayerRef } from "@remotion/player";
 import { Window } from "happy-dom";
 import { createRef } from "react";
+import { assembleProductionCatalog } from "@influence/engine/production-moments";
 import { createFormatKernelViewerScenario } from "@influence/engine/fixtures/format-kernel-viewer";
 import { completedCurrentWerewolfFixture } from "@influence/engine/fixtures/werewolf-results";
 import { projectWerewolfWatch } from "@influence/engine/werewolf/watch";
 import type { GamePlayer, GameWatchReplayFrame, TranscriptEntry } from "../lib/api";
 import type { PuzzlerSource } from "../lib/puzzler-api";
-import { builtinHouseImageAssets } from "../lib/production-studio";
+import { bindPuzzlerProductionPresentation, builtinHouseImageAssets } from "../lib/production-studio";
 import { buildPuzzlerReplayManifest } from "../components/games/puzzler/puzzler-cues";
 import { JuryDMView } from "../app/games/[slug]/components/chat-feeds";
 import {
@@ -20,8 +21,9 @@ import {
 import type { CachedAsset } from "../lib/replay-export/assets";
 import { compileAudio } from "../lib/replay-export/audio";
 import { buildExportCues, type ExportCue } from "../lib/replay-export/cues";
+import { recordingIdentity } from "../lib/replay-export/generated-audio";
 import { validateManifest, type ReplayManifest } from "../lib/replay-export/manifest";
-import { thinkingSegment } from "../lib/replay-export/presentation";
+import { compilePresentation, thinkingSegment } from "../lib/replay-export/presentation";
 import { resolveExportCueIR } from "../lib/replay-export/presentation-ir";
 import { compileTiming, parseTimingProfile } from "../lib/replay-export/timing";
 import { ReplayFrame } from "../remotion/house-replay/frame";
@@ -441,7 +443,7 @@ describe("Canonical Presentation IR consumers & legacy component isolation", () 
       thinking: false,
     });
 
-    // 3) Pre-IR Puzzler adjacent thought + response selected cut
+    // 3) Pre-IR Puzzler adjacent thought + response + narrator selected cut in actual 44319056^ serialized shape
     const puzzlerSource: PuzzlerSource = {
       gameId: "puz-render-1",
       versionDigest: `sha256:${"1".repeat(64)}`,
@@ -473,10 +475,25 @@ describe("Canonical Presentation IR consumers & legacy component isolation", () 
             text: "Hold back three chips for round two.",
           },
         },
+        {
+          id: "m-play",
+          ordinal: 2,
+          scene: {
+            kind: "play",
+            title: "Round Move",
+            action: "Commit",
+            actorId: "p2",
+            text: "Bram raises the stake by one chip.",
+          },
+          thinking: {
+            actorId: "p2",
+            text: "Pressure Aria before the second pass.",
+          },
+        },
       ],
     };
     const puzBuilt = buildPuzzlerReplayManifest(puzzlerSource, {
-      selectedIds: ["m-conv:thinking", "m-conv"],
+      selectedIds: ["m-conv:thinking", "m-conv", "m-play:narrator"],
       thinking: false,
       width: 1280,
       height: 720,
@@ -488,19 +505,94 @@ describe("Canonical Presentation IR consumers & legacy component isolation", () 
     const puzPreIr: ReplayManifest = JSON.parse(
       JSON.stringify({
         ...puzBuilt.manifest,
+        // Reproduce the actual 44319056^ pre-IR serialized shape: bare scene ID in momentId, suffix in timing.key, no ir
         cues: puzBuilt.manifest.cues.map((c) => {
-          const clone = { ...c };
+          const clone: ExportCue = {
+            ...c,
+            momentId: c.source.kind === "puzzler" ? c.source.momentId : c.momentId,
+          };
           delete clone.ir;
           return clone;
         }),
       }),
     );
+    expect(puzPreIr.cues.map((c) => c.momentId)).toEqual(["m-conv", "m-conv", "m-play"]);
+    expect(puzPreIr.cues.map((c) => c.timing.key)).toEqual(["m-conv:thinking", "m-conv", "m-play:narrator"]);
+    expect(puzPreIr.cues.map((c) => recordingIdentity(c)?.messageId)).toEqual([
+      "m-conv:thinking",
+      "m-conv",
+      "m-play:narrator",
+    ]);
     validateManifest(puzPreIr);
+
+    // 4) Studio-compiled Puzzler response-only cut (omitting preceding m-conv:thinking) matches direct export
+    const puzCatalog = assembleProductionCatalog({
+      gameId: puzzlerSource.gameId,
+      gameKind: "puzzler",
+      audience: "omniscient",
+      sources: [
+        {
+          kind: "puzzler-moment",
+          momentId: "m-conv",
+          eventSequence: 1,
+          momentKind: "conversation",
+          order: { anchor: 1, offset: 1 },
+          actorId: "p1",
+          thinking: "Hold back three chips for round two.",
+          defaultThinking: true,
+        },
+        {
+          kind: "puzzler-moment",
+          momentId: "m-play",
+          eventSequence: 2,
+          momentKind: "play",
+          order: { anchor: 2, offset: 2 },
+          actorId: "p2",
+          thinking: "Pressure Aria before the second pass.",
+          defaultThinking: true,
+        },
+      ],
+    });
+    const studioBound = bindPuzzlerProductionPresentation(
+      puzzlerSource,
+      puzCatalog,
+      "auto",
+      "assets/room.png",
+    );
+    const studioCut = compilePresentation({
+      source: studioBound,
+      selectedIds: ["m-conv"],
+      profile: parseTimingProfile(undefined),
+      fps: 30,
+      assets: FROZEN_ASSETS,
+      music: false,
+    });
+    const directResponseOnly = buildPuzzlerReplayManifest(puzzlerSource, {
+      selectedIds: ["m-conv"],
+      thinking: false,
+      width: 1280,
+      height: 720,
+      fps: 30,
+      music: false,
+      fallbackBackgroundUrl: "assets/room.png",
+      assets: FROZEN_ASSETS,
+    });
+    expect(studioCut.timeline).toEqual(directResponseOnly.manifest.timeline);
+    expect(studioCut.timeline[0]!.segments[0]!.kind).toBe("establish");
+    const studioCutManifest: ReplayManifest = {
+      ...directResponseOnly.manifest,
+      cues: studioCut.cues.map((c) => ({ ...c, music: null })),
+      timeline: studioCut.timeline,
+      audio: studioCut.audio,
+      range: { fromFrame: 0, untilFrame: Math.max(1, Math.ceil((studioCut.audio.durationMs * 30) / 1000)) },
+    };
+    validateManifest(studioCutManifest);
 
     for (const [label, manifest] of [
       ["Influence format + standalone thinking", infManifest],
       ["Werewolf Mystery", wwManifest],
-      ["Puzzler adjacent thought + response", puzPreIr],
+      ["Puzzler 44319056^ pre-IR thought + response + narrator", puzPreIr],
+      ["Puzzler Studio Selected Cut response-only", studioCutManifest],
     ] as const) {
       const store = new PreviewAssetStore();
       store.merge(FROZEN_ASSETS);
@@ -525,6 +617,7 @@ describe("Canonical Presentation IR consumers & legacy component isolation", () 
         Math.min(manifest.range.untilFrame - 1, Math.floor((t.startFrame + t.endFrame) / 2)),
       );
       const expectedAnchors = manifest.cues.map((cue) => resolveExportCueIR(cue).anchor.canonicalKey);
+      const expectedMomentIds = manifest.cues.map((cue) => resolveExportCueIR(cue).anchor.momentId);
       expect(new Set(expectedAnchors).size, `${label}:distinct-anchors`).toBe(expectedAnchors.length);
 
       // Forward seek through every cue, then reverse seek back to cue 0
@@ -545,6 +638,11 @@ describe("Canonical Presentation IR consumers & legacy component isolation", () 
           expect(el?.getAttribute("data-presentation-anchor"), `${label}@cue${step.index}`).toBe(
             expectedAnchors[step.index],
           );
+          if (expectedMomentIds[step.index]) {
+            expect(el?.getAttribute("data-composition-moment"), `${label}@moment${step.index}`).toBe(
+              expectedMomentIds[step.index],
+            );
+          }
         });
       }
 

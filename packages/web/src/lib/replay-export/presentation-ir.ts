@@ -81,10 +81,39 @@ function deriveStageKind(cue: ExportCue): PresentationStageKind {
   }
 }
 
+/**
+ * Resolve canonical selection identity for a cue.
+ * Pre-IR Puzzler selected cuts serialized the bare scene ID into `cue.momentId`
+ * while storing the distinct catalog ID (`${sceneId}:thinking` / `${sceneId}:narrator`)
+ * in `cue.timing.key`. Derive the canonical catalog identity from `cue.timing.key`
+ * whenever it matches the cue's semantic role so historical bundles retain unique
+ * anchors and recording identities without mutating `cue.source.momentId`.
+ */
+function resolveCanonicalMomentId(cue: ExportCue): string | undefined {
+  if (cue.picture.kind === "puzzler" && cue.source.kind === "puzzler") {
+    const baseSceneId = cue.source.momentId;
+    if (
+      cue.picture.thoughtOnly &&
+      cue.timing.key === `${baseSceneId}:thinking`
+    ) {
+      return cue.timing.key;
+    }
+    if (
+      !cue.picture.thoughtOnly &&
+      cue.picture.moment.scene.kind !== "conversation" &&
+      cue.timing.key === `${baseSceneId}:narrator`
+    ) {
+      return cue.timing.key;
+    }
+  }
+  return cue.momentId;
+}
+
 function deriveAnchor(cue: ExportCue, gameKind: PresentationGameKind): CanonicalMomentAnchor {
+  const canonicalMomentId = resolveCanonicalMomentId(cue);
   const base: Omit<CanonicalMomentAnchor, "canonicalKey"> = {
     gameKind,
-    ...(cue.momentId ? { momentId: cue.momentId } : {}),
+    ...(canonicalMomentId ? { momentId: canonicalMomentId } : {}),
     ...(cue.source.kind === "influence"
       ? {
           eventSequence: cue.source.eventSequence,
@@ -187,6 +216,7 @@ export function compileExportCueIR(cue: ExportCue): CanonicalPresentationCueIR {
     : null;
 
   // Resolve canonical audio binding (matches recordingIdentity across all 3 game kinds)
+  const canonicalMomentId = resolveCanonicalMomentId(cue);
   let audioBinding: CanonicalAudioBinding | null = null;
   if (speech) {
     audioBinding = {
@@ -196,18 +226,18 @@ export function compileExportCueIR(cue: ExportCue): CanonicalPresentationCueIR {
       canonicalText: speech.recordingText ?? speech.text,
       role: speech.isNarrator ? "narrator" : "speech",
     };
-  } else if (picture.kind === "thinking" && cue.timing.thinking && cue.momentId) {
+  } else if (picture.kind === "thinking" && cue.timing.thinking && canonicalMomentId) {
     audioBinding = {
-      clipKey: cue.momentId,
+      clipKey: canonicalMomentId,
       speakerId: picture.actor.id,
       speakerName: picture.actor.name,
       canonicalText: cue.timing.thinking,
       role: "thinking",
     };
-  } else if (picture.kind === "puzzler" && cue.momentId) {
+  } else if (picture.kind === "puzzler" && canonicalMomentId) {
     if (picture.thoughtOnly && cue.timing.thinking && thinking?.actorId) {
       audioBinding = {
-        clipKey: cue.momentId,
+        clipKey: canonicalMomentId,
         speakerId: thinking.actorId,
         speakerName: thinking.speakerName || cue.label,
         canonicalText: cue.timing.thinking,
@@ -218,7 +248,7 @@ export function compileExportCueIR(cue: ExportCue): CanonicalPresentationCueIR {
       const text = puzzlerNarratorText(picture.moment, seatNames);
       if (text) {
         audioBinding = {
-          clipKey: cue.momentId,
+          clipKey: canonicalMomentId,
           speakerId: null,
           speakerName: "The House",
           canonicalText: text,
