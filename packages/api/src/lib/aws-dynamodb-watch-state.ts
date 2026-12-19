@@ -142,6 +142,7 @@ interface DynamoErrorPayload {
   __type?: string;
   message?: string;
   Message?: string;
+  CancellationReasons?: Array<{ Code?: string; Message?: string }>;
 }
 
 class DynamoWatchError extends Error {
@@ -149,6 +150,7 @@ class DynamoWatchError extends Error {
     readonly action: string,
     readonly status: number,
     readonly errorType: string,
+    readonly cancellationReasons: Array<{ Code?: string; Message?: string }>,
     detail: string,
   ) {
     super(`DynamoDB ${action} failed (${status} ${errorType}): ${detail.slice(0, 240)}`);
@@ -157,6 +159,20 @@ class DynamoWatchError extends Error {
 
   get isConditionalCheckFailed(): boolean {
     return this.errorType.endsWith("ConditionalCheckFailedException");
+  }
+
+  isTransactionConditionalFailureAt(index: number): boolean {
+    return (
+      this.errorType.endsWith("TransactionCanceledException")
+      && this.cancellationReasons[index]?.Code === "ConditionalCheckFailed"
+    );
+  }
+
+  get isTransactionConflict(): boolean {
+    return (
+      this.errorType.endsWith("TransactionCanceledException")
+      && this.cancellationReasons.some((reason) => reason.Code === "TransactionConflict")
+    );
   }
 }
 
@@ -301,6 +317,7 @@ export function createAwsSigV4WatchStateTransport(
         targetAction,
         response.status,
         parsed.__type ?? "UnknownDynamoError",
+        Array.isArray(parsed.CancellationReasons) ? parsed.CancellationReasons : [],
         parsed.message ?? parsed.Message ?? text,
       );
     }
@@ -398,167 +415,222 @@ export function createAwsSigV4WatchStateTransport(
     },
 
     async recordUniqueView(gameId, dedupeKey, ttlEpochSeconds, nowMs) {
-      try {
-        await ddbRequest("PutItem", {
-          TableName: config.tableName,
-          Item: {
-            pk: { S: `VIEW_DEDUPE#${gameId}` },
-            sk: { S: dedupeKey },
-            ttl: { N: String(ttlEpochSeconds) },
-          },
-          ConditionExpression: "attribute_not_exists(pk)",
-        });
-      } catch (error) {
-        if (error instanceof DynamoWatchError && error.isConditionalCheckFailed) {
-          return { counted: false };
+      // Commit dedupe key, viewCount increment, and DIRTY_GAME marker atomically
+      // so a concurrent lazy flush can never observe DIRTY_GAME before STATS commits.
+      const maxAttempts = 4;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        try {
+          await ddbRequest("TransactWriteItems", {
+            TransactItems: [
+              {
+                Put: {
+                  TableName: config.tableName,
+                  Item: {
+                    pk: { S: `VIEW_DEDUPE#${gameId}` },
+                    sk: { S: dedupeKey },
+                    ttl: { N: String(ttlEpochSeconds) },
+                  },
+                  ConditionExpression: "attribute_not_exists(pk)",
+                },
+              },
+              {
+                Update: {
+                  TableName: config.tableName,
+                  Key: {
+                    pk: { S: `GAME#${gameId}` },
+                    sk: { S: "STATS" },
+                  },
+                  UpdateExpression: "ADD viewCount :one SET gameId = :gameId, updatedAtMs = :nowMs",
+                  ExpressionAttributeValues: {
+                    ":one": { N: "1" },
+                    ":gameId": { S: gameId },
+                    ":nowMs": { N: String(nowMs) },
+                  },
+                },
+              },
+              {
+                Update: {
+                  TableName: config.tableName,
+                  Key: {
+                    pk: { S: "DIRTY_GAME" },
+                    sk: { S: gameId },
+                  },
+                  UpdateExpression: "SET dirtyAtMs = :nowMs, hasViews = :true",
+                  ExpressionAttributeValues: {
+                    ":nowMs": { N: String(nowMs) },
+                    ":true": { BOOL: true },
+                  },
+                },
+              },
+            ],
+          });
+          return { counted: true };
+        } catch (error) {
+          if (error instanceof DynamoWatchError && error.isTransactionConditionalFailureAt(0)) {
+            return { counted: false };
+          }
+          if (error instanceof DynamoWatchError && error.isTransactionConflict && attempt < maxAttempts - 1) {
+            await new Promise((resolve) => setTimeout(resolve, 15 + attempt * 20));
+            continue;
+          }
+          throw error;
         }
-        throw error;
       }
-
-      await Promise.all([
-        ddbRequest("UpdateItem", {
-          TableName: config.tableName,
-          Key: {
-            pk: { S: `GAME#${gameId}` },
-            sk: { S: "STATS" },
-          },
-          UpdateExpression: "ADD viewCount :one SET gameId = :gameId, updatedAtMs = :nowMs",
-          ExpressionAttributeValues: {
-            ":one": { N: "1" },
-            ":gameId": { S: gameId },
-            ":nowMs": { N: String(nowMs) },
-          },
-        }),
-        ddbRequest("UpdateItem", {
-          TableName: config.tableName,
-          Key: {
-            pk: { S: "DIRTY_GAME" },
-            sk: { S: gameId },
-          },
-          UpdateExpression: "SET dirtyAtMs = :nowMs, hasViews = :true",
-          ExpressionAttributeValues: {
-            ":nowMs": { N: String(nowMs) },
-            ":true": { BOOL: true },
-          },
-        }),
-      ]);
-
-      return { counted: true };
+      throw new Error("Failed to record unique view after transaction conflict retries");
     },
 
     async recordMomentReaction(record) {
       const reactionPk = `GAME_REACTIONS#${record.gameId}`;
       const reactionSk = `${record.cueHash}#${record.viewerKeyHash}`;
-      const existingResult = await ddbRequest<{ Item?: DdbItem }>("GetItem", {
-        TableName: config.tableName,
-        Key: {
-          pk: { S: reactionPk },
-          sk: { S: reactionSk },
-        },
-      });
-      const existing = decodeReactionItem(existingResult.Item);
-      const previousSentiment = existing?.sentiment ?? null;
-      const nextTapCount = existing && existing.sentiment === record.sentiment
-        ? Math.min(WATCH_MAX_TAPS_PER_CUE, existing.tapCount + record.tapCount)
-        : Math.min(WATCH_MAX_TAPS_PER_CUE, record.tapCount);
-      const firstReactedAtMs = existing?.firstReactedAtMs ?? record.nowMs;
+      const maxAttempts = 5;
 
-      const item: DdbItem = {
-        pk: { S: reactionPk },
-        sk: { S: reactionSk },
-        gameId: { S: record.gameId },
-        gameKind: { S: record.gameKind },
-        cueHash: { S: record.cueHash },
-        viewerKeyHash: { S: record.viewerKeyHash },
-        cueKey: { S: record.cueKey },
-        sentiment: { S: record.sentiment },
-        tapCount: { N: String(nextTapCount) },
-        elapsedMs: { N: String(record.elapsedMs) },
-        boundaryDistanceMs: { N: String(record.boundaryDistanceMs) },
-        activePart: { S: record.activePart },
-        playbackMode: { S: record.playbackMode },
-        firstReactedAtMs: { N: String(firstReactedAtMs) },
-        updatedAtMs: { N: String(record.nowMs) },
-      };
-      if (record.userId) item.userId = { S: record.userId };
-      if (record.previousCueKey) item.previousCueKey = { S: record.previousCueKey };
-      if (record.cueDurationMs !== null) item.cueDurationMs = { N: String(record.cueDurationMs) };
-      if (record.audience) item.audience = { S: record.audience };
-
-      const upDelta =
-        previousSentiment === record.sentiment
-          ? 0
-          : record.sentiment === "up"
-            ? 1
-            : previousSentiment === "up"
-              ? -1
-              : 0;
-      const downDelta =
-        previousSentiment === record.sentiment
-          ? 0
-          : record.sentiment === "down"
-            ? 1
-            : previousSentiment === "down"
-              ? -1
-              : 0;
-
-      const writes: Promise<unknown>[] = [
-        ddbRequest("PutItem", {
-          TableName: config.tableName,
-          Item: item,
-        }),
-        ddbRequest("UpdateItem", {
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const existingResult = await ddbRequest<{ Item?: DdbItem }>("GetItem", {
           TableName: config.tableName,
           Key: {
-            pk: { S: "DIRTY_GAME" },
-            sk: { S: record.gameId },
+            pk: { S: reactionPk },
+            sk: { S: reactionSk },
           },
-          UpdateExpression: "SET dirtyAtMs = :nowMs, hasReactions = :true",
-          ExpressionAttributeValues: {
-            ":nowMs": { N: String(record.nowMs) },
-            ":true": { BOOL: true },
-          },
-        }),
-      ];
+          ConsistentRead: true,
+        });
+        const existing = decodeReactionItem(existingResult.Item);
+        const hasExistingRow = Boolean(existingResult.Item);
+        const existingVersion = readNum(existingResult.Item, "version");
+        const nextVersion = (existingVersion ?? 0) + 1;
+        const previousSentiment = existing?.sentiment ?? null;
+        const nextTapCount = existing && existing.sentiment === record.sentiment
+          ? Math.min(WATCH_MAX_TAPS_PER_CUE, existing.tapCount + record.tapCount)
+          : Math.min(WATCH_MAX_TAPS_PER_CUE, record.tapCount);
+        const firstReactedAtMs = existing?.firstReactedAtMs ?? record.nowMs;
 
-      if (upDelta !== 0 || downDelta !== 0) {
-        writes.push(
-          ddbRequest("UpdateItem", {
-            TableName: config.tableName,
-            Key: {
-              pk: { S: `GAME#${record.gameId}` },
-              sk: { S: "STATS" },
+        const item: DdbItem = {
+          pk: { S: reactionPk },
+          sk: { S: reactionSk },
+          gameId: { S: record.gameId },
+          gameKind: { S: record.gameKind },
+          cueHash: { S: record.cueHash },
+          viewerKeyHash: { S: record.viewerKeyHash },
+          cueKey: { S: record.cueKey },
+          sentiment: { S: record.sentiment },
+          tapCount: { N: String(nextTapCount) },
+          elapsedMs: { N: String(record.elapsedMs) },
+          boundaryDistanceMs: { N: String(record.boundaryDistanceMs) },
+          activePart: { S: record.activePart },
+          playbackMode: { S: record.playbackMode },
+          firstReactedAtMs: { N: String(firstReactedAtMs) },
+          updatedAtMs: { N: String(record.nowMs) },
+          version: { N: String(nextVersion) },
+        };
+        if (record.userId) item.userId = { S: record.userId };
+        if (record.previousCueKey) item.previousCueKey = { S: record.previousCueKey };
+        if (record.cueDurationMs !== null) item.cueDurationMs = { N: String(record.cueDurationMs) };
+        if (record.audience) item.audience = { S: record.audience };
+
+        const upDelta =
+          previousSentiment === record.sentiment
+            ? 0
+            : record.sentiment === "up"
+              ? 1
+              : previousSentiment === "up"
+                ? -1
+                : 0;
+        const downDelta =
+          previousSentiment === record.sentiment
+            ? 0
+            : record.sentiment === "down"
+              ? 1
+              : previousSentiment === "down"
+                ? -1
+                : 0;
+
+        const putReaction: Record<string, unknown> = {
+          TableName: config.tableName,
+          Item: item,
+        };
+        if (!hasExistingRow) {
+          putReaction.ConditionExpression = "attribute_not_exists(pk)";
+        } else if (existingVersion !== null) {
+          putReaction.ConditionExpression = "#version = :expectedVersion";
+          putReaction.ExpressionAttributeNames = { "#version": "version" };
+          putReaction.ExpressionAttributeValues = { ":expectedVersion": { N: String(existingVersion) } };
+        } else {
+          putReaction.ConditionExpression = "attribute_exists(pk) AND attribute_not_exists(#version)";
+          putReaction.ExpressionAttributeNames = { "#version": "version" };
+        }
+
+        const transactItems: Array<Record<string, unknown>> = [
+          { Put: putReaction },
+          {
+            Update: {
+              TableName: config.tableName,
+              Key: {
+                pk: { S: "DIRTY_GAME" },
+                sk: { S: record.gameId },
+              },
+              UpdateExpression: "SET dirtyAtMs = :nowMs, hasReactions = :true",
+              ExpressionAttributeValues: {
+                ":nowMs": { N: String(record.nowMs) },
+                ":true": { BOOL: true },
+              },
             },
-            UpdateExpression:
-              "ADD upReactionCount :upDelta, downReactionCount :downDelta SET gameId = :gameId, updatedAtMs = :nowMs",
-            ExpressionAttributeValues: {
-              ":upDelta": { N: String(upDelta) },
-              ":downDelta": { N: String(downDelta) },
-              ":gameId": { S: record.gameId },
-              ":nowMs": { N: String(record.nowMs) },
+          },
+        ];
+
+        if (upDelta !== 0 || downDelta !== 0) {
+          transactItems.push({
+            Update: {
+              TableName: config.tableName,
+              Key: {
+                pk: { S: `GAME#${record.gameId}` },
+                sk: { S: "STATS" },
+              },
+              UpdateExpression:
+                "ADD upReactionCount :upDelta, downReactionCount :downDelta SET gameId = :gameId, updatedAtMs = :nowMs",
+              ExpressionAttributeValues: {
+                ":upDelta": { N: String(upDelta) },
+                ":downDelta": { N: String(downDelta) },
+                ":gameId": { S: record.gameId },
+                ":nowMs": { N: String(record.nowMs) },
+              },
             },
-          }),
-        );
+          });
+        }
+
+        if (record.userId) {
+          transactItems.push({
+            Put: {
+              TableName: config.tableName,
+              Item: {
+                pk: { S: `USER#${record.userId}` },
+                sk: { S: `REACTION_REF#${record.gameId}#${record.cueHash}#${record.viewerKeyHash}` },
+                gameId: { S: record.gameId },
+                cueHash: { S: record.cueHash },
+                viewerKeyHash: { S: record.viewerKeyHash },
+                updatedAtMs: { N: String(record.nowMs) },
+              },
+            },
+          });
+        }
+
+        try {
+          await ddbRequest("TransactWriteItems", { TransactItems: transactItems });
+          return { sentiment: record.sentiment, tapCount: nextTapCount };
+        } catch (error) {
+          if (
+            error instanceof DynamoWatchError
+            && (error.isTransactionConditionalFailureAt(0) || error.isTransactionConflict)
+            && attempt < maxAttempts - 1
+          ) {
+            if (error.isTransactionConflict) {
+              await new Promise((resolve) => setTimeout(resolve, 15 + attempt * 20));
+            }
+            continue;
+          }
+          throw error;
+        }
       }
 
-      if (record.userId) {
-        writes.push(
-          ddbRequest("PutItem", {
-            TableName: config.tableName,
-            Item: {
-              pk: { S: `USER#${record.userId}` },
-              sk: { S: `REACTION_REF#${record.gameId}#${record.cueHash}#${record.viewerKeyHash}` },
-              gameId: { S: record.gameId },
-              cueHash: { S: record.cueHash },
-              viewerKeyHash: { S: record.viewerKeyHash },
-              updatedAtMs: { N: String(record.nowMs) },
-            },
-          }),
-        );
-      }
-
-      await Promise.all(writes);
-      return { sentiment: record.sentiment, tapCount: nextTapCount };
+      throw new Error("Failed to commit moment reaction after optimistic concurrency retries");
     },
 
     async listDirtyGames(limit = 50) {

@@ -21,7 +21,7 @@ import {
 
 interface WatchProgressContextValue {
   items: Record<string, WatchProgressCardSummary>;
-  registerGameId: (gameId: string) => void;
+  registerGameId: (gameId: string) => () => void;
 }
 
 const WatchProgressContext = createContext<WatchProgressContextValue | null>(null);
@@ -49,6 +49,7 @@ function localToCardSummaries(scope: string): Record<string, WatchProgressCardSu
 export function WatchProgressProvider({ children }: { children: ReactNode }) {
   const [items, setItems] = useState<Record<string, WatchProgressCardSummary>>({});
   const scopeRef = useRef<string>("anon");
+  const mountedCountsRef = useRef<Map<string, number>>(new Map());
   const requestedIdsRef = useRef<Set<string>>(new Set());
   const pendingIdsRef = useRef<Set<string>>(new Set());
   const batchTimerRef = useRef<number | null>(null);
@@ -91,13 +92,23 @@ export function WatchProgressProvider({ children }: { children: ReactNode }) {
 
   const registerGameId = useCallback(
     (gameId: string) => {
-      if (!gameId || requestedIdsRef.current.has(gameId) || pendingIdsRef.current.has(gameId)) {
-        return;
+      if (!gameId) return () => {};
+      mountedCountsRef.current.set(gameId, (mountedCountsRef.current.get(gameId) ?? 0) + 1);
+      if (!requestedIdsRef.current.has(gameId) && !pendingIdsRef.current.has(gameId)) {
+        pendingIdsRef.current.add(gameId);
+        if (typeof window !== "undefined" && hasAuthenticatedWatchSession()) {
+          scheduleBatch();
+        }
       }
-      pendingIdsRef.current.add(gameId);
-      if (typeof window !== "undefined" && hasAuthenticatedWatchSession()) {
-        scheduleBatch();
-      }
+      return () => {
+        const current = mountedCountsRef.current.get(gameId) ?? 0;
+        if (current <= 1) {
+          mountedCountsRef.current.delete(gameId);
+          pendingIdsRef.current.delete(gameId);
+        } else {
+          mountedCountsRef.current.set(gameId, current - 1);
+        }
+      };
     },
     [scheduleBatch],
   );
@@ -110,7 +121,14 @@ export function WatchProgressProvider({ children }: { children: ReactNode }) {
       const localSummaries = localToCardSummaries(nextScope);
       if (scopeChanged) {
         requestedIdsRef.current.clear();
+        pendingIdsRef.current.clear();
+        for (const gameId of mountedCountsRef.current.keys()) {
+          pendingIdsRef.current.add(gameId);
+        }
         setItems(localSummaries);
+        if (pendingIdsRef.current.size > 0 && hasAuthenticatedWatchSession()) {
+          scheduleBatch();
+        }
         return;
       }
       setItems((prev) => {
@@ -170,7 +188,7 @@ export function useCardWatchProgress(
 
   useEffect(() => {
     if (enabled && register && gameId) {
-      register(gameId);
+      return register(gameId);
     }
   }, [enabled, register, gameId]);
 

@@ -14,12 +14,79 @@ const MOCK_CREDS = async () => ({
 type DdbAttr = { S?: string; N?: string; BOOL?: boolean };
 type DdbItem = Record<string, DdbAttr>;
 
-function createFakeDynamoFetch(options: { failFirstBatchOnce?: boolean } = {}) {
+function createFakeDynamoFetch(
+  options: {
+    failFirstBatchOnce?: boolean;
+    injectConflictOnFirstTransact?: boolean;
+    onBeforeFirstTransact?: (store: Map<string, DdbItem>) => void;
+  } = {},
+) {
   const store = new Map<string, DdbItem>();
   const calls: Array<{ target: string; body: Record<string, unknown> }> = [];
   let failedBatchOnce = false;
+  let injectedConflict = false;
+  let ranBeforeFirstTransact = false;
 
   const keyOf = (item: DdbItem) => `${item.pk?.S ?? ""}::${item.sk?.S ?? ""}`;
+
+  const evaluateCondition = (
+    cond: string,
+    existing: DdbItem | undefined,
+    vals: Record<string, DdbAttr>,
+  ): boolean => {
+    if (!cond) return true;
+    if (cond.includes("attribute_not_exists(pk)")) {
+      return !existing;
+    }
+    if (cond.includes("attribute_exists(pk) AND attribute_not_exists(#version)")) {
+      return Boolean(existing) && existing?.version === undefined;
+    }
+    if (cond.includes("#version = :expectedVersion")) {
+      if (!existing) return false;
+      return Number(existing.version?.N ?? NaN) === Number(vals[":expectedVersion"]?.N ?? NaN);
+    }
+    if (cond.includes("updatedAtMs <= :updatedAtMs") && existing) {
+      const existingTs = Number(existing.updatedAtMs?.N ?? 0);
+      const incomingTs = Number(vals[":updatedAtMs"]?.N ?? 0);
+      return existingTs <= incomingTs;
+    }
+    if (cond.includes("dirtyAtMs <= :flushedDirtyAtMs") && existing) {
+      const currentDirty = Number(existing.dirtyAtMs?.N ?? 0);
+      const flushed = Number(vals[":flushedDirtyAtMs"]?.N ?? 0);
+      return currentDirty <= flushed;
+    }
+    return true;
+  };
+
+  const applyUpdate = (
+    targetStore: Map<string, DdbItem>,
+    keyItem: DdbItem,
+    expr: string,
+    vals: Record<string, DdbAttr>,
+  ) => {
+    const key = keyOf(keyItem);
+    const existing: DdbItem = structuredClone(targetStore.get(key) ?? { ...keyItem });
+    if (expr.includes("ADD viewCount :one")) {
+      existing.viewCount = { N: String(Number(existing.viewCount?.N ?? 0) + Number(vals[":one"]?.N ?? 0)) };
+    }
+    if (expr.includes("ADD upReactionCount :upDelta, downReactionCount :downDelta")) {
+      existing.upReactionCount = {
+        N: String(Number(existing.upReactionCount?.N ?? 0) + Number(vals[":upDelta"]?.N ?? 0)),
+      };
+      existing.downReactionCount = {
+        N: String(Number(existing.downReactionCount?.N ?? 0) + Number(vals[":downDelta"]?.N ?? 0)),
+      };
+    }
+    if (vals[":gameId"]) existing.gameId = vals[":gameId"];
+    if (vals[":nowMs"]) {
+      if (expr.includes("dirtyAtMs = :nowMs")) existing.dirtyAtMs = vals[":nowMs"];
+      else existing.updatedAtMs = vals[":nowMs"];
+    }
+    if (expr.includes("hasViews = :true")) existing.hasViews = { BOOL: true };
+    if (expr.includes("hasReactions = :true")) existing.hasReactions = { BOOL: true };
+    if (expr.includes("REMOVE userId")) delete existing.userId;
+    targetStore.set(key, existing);
+  };
 
   const fetchFn = (async (_url: string | URL | Request, init?: RequestInit) => {
     const headers = (init?.headers ?? {}) as Record<string, string>;
@@ -30,25 +97,91 @@ function createFakeDynamoFetch(options: { failFirstBatchOnce?: boolean } = {}) {
     if (target === "DynamoDB_20120810.PutItem") {
       const item = body.Item as DdbItem;
       const cond = String(body.ConditionExpression ?? "");
+      const vals = (body.ExpressionAttributeValues ?? {}) as Record<string, DdbAttr>;
       const key = keyOf(item);
       const existing = store.get(key);
-      if (cond.includes("attribute_not_exists(pk)") && existing) {
+      if (!evaluateCondition(cond, existing, vals)) {
         return new Response(
           JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }),
           { status: 400 },
         );
       }
-      if (cond.includes("updatedAtMs <= :updatedAtMs") && existing) {
-        const existingTs = Number(existing.updatedAtMs?.N ?? 0);
-        const incomingTs = Number((body.ExpressionAttributeValues as Record<string, DdbAttr>)[":updatedAtMs"]?.N ?? 0);
-        if (existingTs > incomingTs) {
-          return new Response(
-            JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }),
-            { status: 400 },
+      store.set(key, structuredClone(item));
+      return new Response(JSON.stringify({}), { status: 200 });
+    }
+
+    if (target === "DynamoDB_20120810.TransactWriteItems") {
+      const transactItems = (body.TransactItems ?? []) as Array<{
+        Put?: { Item: DdbItem; ConditionExpression?: string; ExpressionAttributeValues?: Record<string, DdbAttr> };
+        Update?: {
+          Key: DdbItem;
+          UpdateExpression?: string;
+          ConditionExpression?: string;
+          ExpressionAttributeValues?: Record<string, DdbAttr>;
+        };
+      }>;
+      if (options.onBeforeFirstTransact && !ranBeforeFirstTransact) {
+        ranBeforeFirstTransact = true;
+        options.onBeforeFirstTransact(store);
+      }
+      if (options.injectConflictOnFirstTransact && !injectedConflict) {
+        injectedConflict = true;
+        return new Response(
+          JSON.stringify({
+            __type: "com.amazonaws.dynamodb.v20120810#TransactionCanceledException",
+            CancellationReasons: transactItems.map((_, idx) => ({
+              Code: idx === transactItems.length - 1 ? "TransactionConflict" : "None",
+            })),
+          }),
+          { status: 400 },
+        );
+      }
+
+      const reasons: Array<{ Code: string }> = [];
+      let failed = false;
+      for (const entry of transactItems) {
+        if (entry.Put) {
+          const ok = evaluateCondition(
+            String(entry.Put.ConditionExpression ?? ""),
+            store.get(keyOf(entry.Put.Item)),
+            entry.Put.ExpressionAttributeValues ?? {},
+          );
+          reasons.push({ Code: ok ? "None" : "ConditionalCheckFailed" });
+          if (!ok) failed = true;
+        } else if (entry.Update) {
+          const ok = evaluateCondition(
+            String(entry.Update.ConditionExpression ?? ""),
+            store.get(keyOf(entry.Update.Key)),
+            entry.Update.ExpressionAttributeValues ?? {},
+          );
+          reasons.push({ Code: ok ? "None" : "ConditionalCheckFailed" });
+          if (!ok) failed = true;
+        } else {
+          reasons.push({ Code: "None" });
+        }
+      }
+      if (failed) {
+        return new Response(
+          JSON.stringify({
+            __type: "com.amazonaws.dynamodb.v20120810#TransactionCanceledException",
+            CancellationReasons: reasons,
+          }),
+          { status: 400 },
+        );
+      }
+
+      for (const entry of transactItems) {
+        if (entry.Put) {
+          store.set(keyOf(entry.Put.Item), structuredClone(entry.Put.Item));
+        } else if (entry.Update) {
+          applyUpdate(
+            store,
+            entry.Update.Key,
+            String(entry.Update.UpdateExpression ?? ""),
+            entry.Update.ExpressionAttributeValues ?? {},
           );
         }
       }
-      store.set(key, structuredClone(item));
       return new Response(JSON.stringify({}), { status: 200 });
     }
 
@@ -78,31 +211,12 @@ function createFakeDynamoFetch(options: { failFirstBatchOnce?: boolean } = {}) {
     }
 
     if (target === "DynamoDB_20120810.UpdateItem") {
-      const keyItem = body.Key as DdbItem;
-      const key = keyOf(keyItem);
-      const existing: DdbItem = structuredClone(store.get(key) ?? { ...keyItem });
-      const expr = String(body.UpdateExpression ?? "");
-      const vals = (body.ExpressionAttributeValues ?? {}) as Record<string, DdbAttr>;
-      if (expr.includes("ADD viewCount :one")) {
-        existing.viewCount = { N: String(Number(existing.viewCount?.N ?? 0) + Number(vals[":one"]?.N ?? 0)) };
-      }
-      if (expr.includes("ADD upReactionCount :upDelta, downReactionCount :downDelta")) {
-        existing.upReactionCount = {
-          N: String(Number(existing.upReactionCount?.N ?? 0) + Number(vals[":upDelta"]?.N ?? 0)),
-        };
-        existing.downReactionCount = {
-          N: String(Number(existing.downReactionCount?.N ?? 0) + Number(vals[":downDelta"]?.N ?? 0)),
-        };
-      }
-      if (vals[":gameId"]) existing.gameId = vals[":gameId"];
-      if (vals[":nowMs"]) {
-        if (expr.includes("dirtyAtMs = :nowMs")) existing.dirtyAtMs = vals[":nowMs"];
-        else existing.updatedAtMs = vals[":nowMs"];
-      }
-      if (expr.includes("hasViews = :true")) existing.hasViews = { BOOL: true };
-      if (expr.includes("hasReactions = :true")) existing.hasReactions = { BOOL: true };
-      if (expr.includes("REMOVE userId")) delete existing.userId;
-      store.set(key, existing);
+      applyUpdate(
+        store,
+        body.Key as DdbItem,
+        String(body.UpdateExpression ?? ""),
+        (body.ExpressionAttributeValues ?? {}) as Record<string, DdbAttr>,
+      );
       return new Response(JSON.stringify({}), { status: 200 });
     }
 
@@ -116,15 +230,12 @@ function createFakeDynamoFetch(options: { failFirstBatchOnce?: boolean } = {}) {
       const key = keyOf(body.Key as DdbItem);
       const existing = store.get(key);
       const cond = String(body.ConditionExpression ?? "");
-      if (cond.includes("dirtyAtMs <= :flushedDirtyAtMs") && existing) {
-        const currentDirty = Number(existing.dirtyAtMs?.N ?? 0);
-        const flushed = Number((body.ExpressionAttributeValues as Record<string, DdbAttr>)[":flushedDirtyAtMs"]?.N ?? 0);
-        if (currentDirty > flushed) {
-          return new Response(
-            JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }),
-            { status: 400 },
-          );
-        }
+      const vals = (body.ExpressionAttributeValues ?? {}) as Record<string, DdbAttr>;
+      if (!evaluateCondition(cond, existing, vals)) {
+        return new Response(
+          JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }),
+          { status: 400 },
+        );
       }
       store.delete(key);
       return new Response(JSON.stringify({}), { status: 200 });
@@ -328,5 +439,85 @@ describe("DynamoDB watch state transport", () => {
     expect(await transport.clearDirtyGameIfUnchanged("g1", 2_500)).toBe(false);
     expect(await transport.clearDirtyGameIfUnchanged("g1", 3_000)).toBe(true);
     expect(await transport.listDirtyGames()).toEqual([]);
+
+    // All view and reaction commits happen atomically via TransactWriteItems (never split Put+Update).
+    const transactCalls = fake.calls.filter((c) => c.target === "DynamoDB_20120810.TransactWriteItems");
+    expect(transactCalls.length).toBe(6);
+  });
+
+  test("retries optimistic concurrency conflicts on moment reactions and TransactionConflict on views without double-counting", async () => {
+    const viewFake = createFakeDynamoFetch({ injectConflictOnFirstTransact: true });
+    const viewTransport = createAwsSigV4WatchStateTransport(
+      { region: "us-west-1", tableName: "HouseWatchState-test" },
+      { resolveCredentials: MOCK_CREDS, fetchFn: viewFake.fetchFn },
+    );
+    expect(await viewTransport.recordUniqueView("g-race", "dedupe-1", 9999999, 5_000)).toEqual({ counted: true });
+    expect((await viewTransport.readGameStats("g-race"))?.viewCount).toBe(1);
+
+    // Simulate a concurrent overlapping writer committing version 1 of the same (game, cue, viewer)
+    // right between GetItem and TransactWriteItems. Retry must re-read version 1 (with ConsistentRead)
+    // and merge taps WITHOUT double-incrementing upReactionCount.
+    const reactFake = createFakeDynamoFetch({
+      onBeforeFirstTransact: (store) => {
+        store.set("GAME_REACTIONS#g-race::ch1#vh1", {
+          pk: { S: "GAME_REACTIONS#g-race" },
+          sk: { S: "ch1#vh1" },
+          gameId: { S: "g-race" },
+          gameKind: { S: "influence" },
+          cueHash: { S: "ch1" },
+          viewerKeyHash: { S: "vh1" },
+          cueKey: { S: "cue-1" },
+          sentiment: { S: "up" },
+          tapCount: { N: "2" },
+          elapsedMs: { N: "100" },
+          boundaryDistanceMs: { N: "100" },
+          activePart: { S: "speech" },
+          playbackMode: { S: "replay" },
+          firstReactedAtMs: { N: "4900" },
+          updatedAtMs: { N: "4950" },
+          version: { N: "1" },
+        });
+        store.set("GAME#g-race::STATS", {
+          pk: { S: "GAME#g-race" },
+          sk: { S: "STATS" },
+          gameId: { S: "g-race" },
+          upReactionCount: { N: "1" },
+          downReactionCount: { N: "0" },
+          updatedAtMs: { N: "4950" },
+        });
+      },
+    });
+    const reactTransport = createAwsSigV4WatchStateTransport(
+      { region: "us-west-1", tableName: "HouseWatchState-test" },
+      { resolveCredentials: MOCK_CREDS, fetchFn: reactFake.fetchFn },
+    );
+
+    const res = await reactTransport.recordMomentReaction({
+      gameId: "g-race",
+      gameKind: "influence",
+      cueHash: "ch1",
+      viewerKeyHash: "vh1",
+      userId: null,
+      cueKey: "cue-1",
+      previousCueKey: null,
+      sentiment: "up",
+      tapCount: 3,
+      elapsedMs: 500,
+      cueDurationMs: 4000,
+      boundaryDistanceMs: 500,
+      activePart: "speech",
+      audience: null,
+      playbackMode: "replay",
+      nowMs: 5_000,
+    });
+    expect(res).toEqual({ sentiment: "up", tapCount: 5 });
+
+    const stats = await reactTransport.readGameStats("g-race");
+    expect(stats?.upReactionCount).toBe(1);
+    expect(stats?.downReactionCount).toBe(0);
+
+    const getCalls = reactFake.calls.filter((c) => c.target === "DynamoDB_20120810.GetItem" && (c.body.Key as DdbItem).pk?.S === "GAME_REACTIONS#g-race");
+    expect(getCalls.length).toBe(2);
+    expect(getCalls.every((c) => c.body.ConsistentRead === true)).toBe(true);
   });
 });

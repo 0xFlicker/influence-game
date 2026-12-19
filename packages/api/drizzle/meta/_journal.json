@@ -1506,6 +1506,13 @@
       "when": 1797658000000,
       "tag": "0214_replay_watch_tracking",
       "breakpoints": true
+    },
+    {
+      "idx": 215,
+      "version": "7",
+      "when": 1797659000000,
+      "tag": "0215_watch_state_account_deletion_task",
+      "breakpoints": true
     }
   ]
 }

@@ -358,3 +358,28 @@ test("holding stays false while initial watch windows load and on fetch failure"
   expect(failed.result.current.error).not.toBeNull();
   expect(failed.result.current.holding).toBe(false);
 });
+
+test("initialWatchDecision live_edge rejoins the latest live playable cue even when latestCursor is silent", async () => {
+  const requests = fixture([1, 40], 45, "in_progress");
+  const view = renderHook(() =>
+    useWerewolfWatch(
+      "g",
+      "mystery",
+      "2026-10-06T00:00:00.000Z",
+      undefined,
+      undefined,
+      undefined,
+      false,
+      false,
+      undefined,
+      undefined,
+      { kind: "live_edge", preferredAudience: null },
+    ),
+  );
+  await waitFor(() => expect(view.result.current.preparing).toBe(false));
+  expect(requests).toContain(1);
+  expect(requests).toContain(33);
+  expect(view.result.current.openingCue).toBeNull();
+  expect(view.result.current.director.getActiveCue()?.key).toBe("g:mystery:40");
+  expect(view.result.current.active?.cursor).toBe(40);
+});

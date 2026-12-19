@@ -713,7 +713,7 @@ export async function getGameWatchStatsMap(
 
 export async function purgeCloudWatchDataForDeletedAccount(
   userId: string,
-  options: { transport?: CloudWatchStateTransport | null } = {},
+  options: { transport?: CloudWatchStateTransport | null; throwOnError?: boolean } = {},
 ): Promise<void> {
   const transport = options.transport !== undefined
     ? options.transport
@@ -722,6 +722,9 @@ export async function purgeCloudWatchDataForDeletedAccount(
   try {
     await transport.deleteUserWatchData(userId);
   } catch (error) {
+    if (options.throwOnError) {
+      throw error;
+    }
     console.warn(
       "[watch-tracking] Failed to purge DynamoDB watch data for deleted account:",
       error instanceof Error ? error.message : String(error),

@@ -194,6 +194,9 @@ export function useWatchProgressTracking<C extends WatchCue>({
     let activeViewMs = 0;
     let viewSent = false;
     let lastAudience = audienceRef.current;
+    let wasAtReplayTail = false;
+    let pendingSubscribeFlush = false;
+    let disposed = false;
 
     const buildRecord = (): WatchProgressRecord | null => {
       const snap = director.getSnapshot();
@@ -223,13 +226,13 @@ export function useWatchProgressTracking<C extends WatchCue>({
       });
     };
 
-    const flush = (forceServer: boolean, keepalive: boolean) => {
+    const flush = (forceServer: boolean, keepalive: boolean, forceLocal = false) => {
       if (!dirty) return;
       const record = buildRecord();
       if (!record) return;
       const nowMs = Date.now();
       const scope = resolveWatchViewerScope();
-      if (forceServer || nowMs - lastLocalFlushAt >= LOCAL_FLUSH_INTERVAL_MS) {
+      if (forceServer || forceLocal || nowMs - lastLocalFlushAt >= LOCAL_FLUSH_INTERVAL_MS) {
         writeSessionWatchProgress(record, scope);
         writeLocalWatchProgress(record, scope);
         lastLocalFlushAt = nowMs;
@@ -263,6 +266,21 @@ export function useWatchProgressTracking<C extends WatchCue>({
       });
     };
 
+    const handleReplayTailTransition = (snap: ReturnType<PresentationDirector<C>["getSnapshot"]>) => {
+      const atReplayTail = !liveRef.current && snap.waitingAtTail && snap.cueKeys.length > 0;
+      if (atReplayTail) {
+        // Flush completion only once per transition to the terminal tail so a finished
+        // idle tab never keeps overwriting newer positions from another tab/device.
+        if (!wasAtReplayTail && (dirty || activeViewMs > 0)) {
+          wasAtReplayTail = true;
+          dirty = true;
+          flush(true, false);
+        }
+      } else {
+        wasAtReplayTail = false;
+      }
+    };
+
     const tick = () => {
       const nowPerf = performance.now();
       const deltaMs = nowPerf - lastSamplePerfMs;
@@ -277,7 +295,7 @@ export function useWatchProgressTracking<C extends WatchCue>({
         lastNavigationRevision = nav;
         hasUserSeeked = true;
         dirty = true;
-        flush(false, false);
+        flush(false, false, true);
       }
 
       if (audienceRef.current !== lastAudience) {
@@ -292,10 +310,7 @@ export function useWatchProgressTracking<C extends WatchCue>({
         maybeSendView();
       }
 
-      if (!liveRef.current && snap.waitingAtTail && snap.cueKeys.length > 0 && (dirty || activeViewMs > 0)) {
-        dirty = true;
-        flush(true, false);
-      }
+      handleReplayTailTransition(snap);
 
       if (snap.activeKey !== lastActiveKey) {
         lastActiveKey = snap.activeKey;
@@ -309,19 +324,36 @@ export function useWatchProgressTracking<C extends WatchCue>({
       }
     };
 
+    // Coalesce synchronous director notifications (e.g. seekTimeline emits tail-clear,
+    // cursor change, and elapsed-time updates sequentially) so paused seeks persist
+    // the final settled position rather than an intermediate 0 ms cue boundary.
+    const scheduleSettledSubscribeFlush = () => {
+      if (pendingSubscribeFlush) return;
+      pendingSubscribeFlush = true;
+      queueMicrotask(() => {
+        pendingSubscribeFlush = false;
+        if (disposed) return;
+        const snap = director.getSnapshot();
+        const nav = director.getNavigationRevision();
+        if (nav !== lastNavigationRevision) {
+          lastNavigationRevision = nav;
+          hasUserSeeked = true;
+          dirty = true;
+          handleReplayTailTransition(snap);
+          if (dirty) {
+            flush(!snap.isPlaying, false, true);
+          }
+          return;
+        }
+        handleReplayTailTransition(snap);
+        if (!snap.isPlaying && dirty) {
+          flush(true, false);
+        }
+      });
+    };
+
     const unsubscribe = director.subscribe(() => {
-      const snap = director.getSnapshot();
-      const nav = director.getNavigationRevision();
-      if (nav !== lastNavigationRevision) {
-        lastNavigationRevision = nav;
-        hasUserSeeked = true;
-        dirty = true;
-        flush(false, false);
-      } else if (!snap.isPlaying && dirty) {
-        flush(true, false);
-      } else if (!liveRef.current && snap.waitingAtTail && dirty) {
-        flush(true, false);
-      }
+      scheduleSettledSubscribeFlush();
     });
 
     const intervalId = window.setInterval(tick, 500);
@@ -339,6 +371,7 @@ export function useWatchProgressTracking<C extends WatchCue>({
     window.addEventListener("pagehide", onPageHide);
 
     return () => {
+      disposed = true;
       window.clearInterval(intervalId);
       unsubscribe();
       document.removeEventListener("visibilitychange", onVisibility);
@@ -393,6 +426,7 @@ export function useMomentReactionBatcher<C extends WatchCue>({
   const pendingRef = useRef<PendingReactionBurst | null>(null);
   const flushTimerRef = useRef<number | null>(null);
   const sentTapsByCueRef = useRef<Map<string, number>>(new Map());
+  const flushChainRef = useRef<Promise<void>>(Promise.resolve());
 
   const flushPending = useCallback((keepalive: boolean) => {
     if (flushTimerRef.current !== null) {
@@ -404,7 +438,13 @@ export function useMomentReactionBatcher<C extends WatchCue>({
     pendingRef.current = null;
 
     const { payload } = pending;
-    void sendWatchMomentReaction(payload, { keepalive });
+    if (keepalive) {
+      void sendWatchMomentReaction(payload, { keepalive: true });
+    } else {
+      flushChainRef.current = flushChainRef.current
+        .then(() => sendWatchMomentReaction(payload, { keepalive: false }))
+        .catch(() => {});
+    }
     captureProductEvent("watch_moment_reacted", {
       game_id: payload.gameId,
       game_kind: payload.gameKind,

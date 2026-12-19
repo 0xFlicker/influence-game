@@ -308,7 +308,7 @@ export const users = pgTable("users", {
 export const accountDeletionTasks = pgTable("account_deletion_tasks", {
   id: uuid("id").defaultRandom().primaryKey(),
   userId: text("user_id").notNull().references(() => users.id),
-  provider: text("provider").notNull().$type<"clerk" | "privy" | "posthog">(),
+  provider: text("provider").notNull().$type<"clerk" | "privy" | "posthog" | "watch_state">(),
   target: text("target"),
   attempts: integer("attempts").notNull().default(0),
   lastError: text("last_error"),
@@ -316,7 +316,7 @@ export const accountDeletionTasks = pgTable("account_deletion_tasks", {
   completedAt: timestamp("completed_at", { withTimezone: true }),
 }, table => [
   index("account_deletion_tasks_pending_idx").on(table.nextAttemptAt),
-  check("account_deletion_tasks_provider_check", sql`${table.provider} IN ('clerk', 'privy', 'posthog')`),
+  check("account_deletion_tasks_provider_check", sql`${table.provider} IN ('clerk', 'privy', 'posthog', 'watch_state')`),
 ]);
 
 /** Account-wide purpose permissions, also used by MCP/API conversions. Missing means denied. */

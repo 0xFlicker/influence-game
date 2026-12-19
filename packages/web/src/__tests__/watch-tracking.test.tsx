@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { renderToString } from "react-dom/server";
 import type { WatchProgressRecord } from "@influence/engine/watch-tracking";
@@ -10,8 +11,13 @@ import {
   writeLocalWatchProgress,
   writeSessionWatchProgress,
 } from "../lib/watch-progress";
+import { clearAuthToken, setApiBase, setAuthToken } from "../lib/api";
 import { MomentReactions } from "../components/watch/moment-reactions";
 import { GameCard } from "../components/games/game-card";
+import { PresentationDirector, type WatchCue, type WatchPolicy } from "../components/watch/watch-director";
+import { useWatchProgressTracking } from "../components/watch/use-watch-tracking";
+import { useCardWatchProgress, WatchProgressProvider } from "../components/watch/watch-progress-context";
+import type { WatchTimeline } from "../components/watch/use-watch-timeline";
 
 function makeRecord(overrides: Partial<WatchProgressRecord> = {}): WatchProgressRecord {
   return {
@@ -213,7 +219,24 @@ describe("MomentReactions and GameCard progress bar markup", () => {
     expect(withoutProgress).not.toContain('role="progressbar"');
   });
 
-  test("MomentReactions spawns floating wiggle particles on repeated clicks and storage isolates viewer scopes", async () => {
+  test("DramaticReplayViewer enables watch tracking on normal in-page MatchWatchShell layout and disables it on external embeds/Studio", () => {
+    const dramaticSource = readFileSync(
+      new URL("../app/games/[slug]/components/dramatic-replay-viewer.tsx", import.meta.url),
+      "utf8",
+    );
+    expect(dramaticSource).not.toContain("!props.embedded");
+    expect(dramaticSource).not.toContain("!embedded && !readOnlyEmbed");
+    expect(dramaticSource).toContain('const trackingEnabled = !props.anonymous && !props.readOnlyEmbed && props.preferenceScope !== "production"');
+    expect(dramaticSource).toContain('const reactionsEnabled = !anonymous && !readOnlyEmbed && preferenceScope !== "production"');
+
+    const werewolfSource = readFileSync(
+      new URL("../components/games/werewolf/werewolf-viewer.tsx", import.meta.url),
+      "utf8",
+    );
+    expect(werewolfSource).toContain('const reactionsEnabled = !embedded && !readOnlyEmbed && preferenceScope !== "production" && Boolean(effectiveGameId)');
+  });
+
+  test("MomentReactions spawns floating wiggle particles, paused seeks persist exact elapsedMs, replay tail flushes once, and WatchProgressProvider re-fetches on scope change", async () => {
     if (process.env.WATCH_TRACKING_DOM_TEST !== "1") {
       const child = Bun.spawn([process.execPath, "test", fileURLToPath(import.meta.url)], {
         env: { ...process.env, WATCH_TRACKING_DOM_TEST: "1" },
@@ -242,9 +265,13 @@ describe("MomentReactions and GameCard progress bar markup", () => {
       "Element",
       "Node",
       "Event",
+      "CustomEvent",
       "StorageEvent",
     ] as const;
     const originals = new Map(keys.map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
+    const originalActEnv = (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT;
+    const originalFetch = globalThis.fetch;
+    (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
     for (const k of keys) {
       Object.defineProperty(globalThis, k, {
         configurable: true,
@@ -252,7 +279,17 @@ describe("MomentReactions and GameCard progress bar markup", () => {
       });
     }
 
+    const makeJwt = (sub: string) => {
+      const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
+      const payload = Buffer.from(
+        JSON.stringify({ sub, exp: Math.floor(Date.now() / 1000) + 3600 }),
+      ).toString("base64url");
+      return `${header}.${payload}.sig`;
+    };
+
     try {
+      setApiBase("https://thehouse.game");
+
       // Viewer scope isolation + LWW guard
       writeLocalWatchProgress(makeRecord({ gameId: "g1", cueKey: "u1-cue", updatedAtMs: 5_000 }), "user:u1");
       writeLocalWatchProgress(makeRecord({ gameId: "g1", cueKey: "u1-stale", updatedAtMs: 4_000 }), "user:u1");
@@ -294,10 +331,169 @@ describe("MomentReactions and GameCard progress bar markup", () => {
       expect(upBtn.getAttribute("aria-pressed")).toBeNull();
       expect(downBtn.getAttribute("aria-pressed")).toBeNull();
 
+      // Paused director.seekTimeline(1, 7000) persists settled elapsedMs (7000, not intermediate 0),
+      // and parking idle at replay tail flushes completion only once.
+      const policy: WatchPolicy<WatchCue> = {
+        position: () => null,
+        speech: () => null,
+        isCatchUp: () => false,
+        acceptAtWatermark: () => true,
+        reconcile: (cues) => cues,
+      };
+      const director = new PresentationDirector({ policy });
+      const cues: WatchCue[] = [
+        { key: "cue-0", baseDurationMs: 10_000 },
+        { key: "cue-1", baseDurationMs: 10_000 },
+        { key: "cue-2", baseDurationMs: 10_000 },
+      ];
+      director.load(cues, 0);
+      const timeline: WatchTimeline = {
+        fps: 30,
+        frameCount: 900,
+        getFrame: () => {
+          const snap = director.getSnapshot();
+          const base = snap.cursor * 300;
+          return Math.min(900, Math.round(base + (director.getTimelineElapsedBaseMs() / 1000) * 30));
+        },
+        subscribe: () => () => {},
+        target: () => null,
+      };
+
+      function TrackerHarness() {
+        useWatchProgressTracking({
+          enabled: true,
+          director,
+          timeline,
+          gameId: "g-paused-seek",
+          gameKind: "influence",
+          live: false,
+          getCueMetadata: () => ({ canonicalSequence: 10, cursor: null, followingLive: false }),
+        });
+        return null;
+      }
+
+      clearAuthToken();
+      await act(async () => {
+        root.render(<TrackerHarness />);
+      });
+
+      // Seek while paused to cue-1 at 7000ms
+      await act(async () => {
+        director.seekTimeline(1, 7000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const savedPaused = readLocalWatchProgress("g-paused-seek", "anon");
+      expect(savedPaused?.cueKey).toBe("cue-1");
+      expect(savedPaused?.elapsedMs).toBe(7000);
+      expect(readSessionWatchProgress("g-paused-seek", "anon")?.elapsedMs).toBe(7000);
+
+      // Move to replay tail; completion flushes once and must not clobber a newer write from another tab.
+      await act(async () => {
+        director.holdAtTail(2, false);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const completedRecord = readLocalWatchProgress("g-paused-seek", "anon");
+      expect(completedRecord?.completed).toBe(true);
+      expect(completedRecord?.progressRatio).toBe(1);
+
+      // Another tab rewatches cue-0 at a newer timestamp; parked tail tab ticks must not overwrite it.
+      const newerOtherTab = makeRecord({
+        gameId: "g-paused-seek",
+        cueKey: "cue-0",
+        elapsedMs: 6000,
+        progressRatio: 0.2,
+        completed: false,
+        updatedAtMs: Date.now() + 60_000,
+      });
+      writeLocalWatchProgress(newerOtherTab, "anon");
+      await new Promise((resolve) => setTimeout(resolve, 650));
+      const afterIdleTick = readLocalWatchProgress("g-paused-seek", "anon");
+      expect(afterIdleTick?.completed).toBe(false);
+      expect(afterIdleTick?.cueKey).toBe("cue-0");
+      expect(afterIdleTick?.elapsedMs).toBe(6000);
+
+      // WatchProgressProvider re-fetches mounted cards when auth scope changes without remounting.
+      const batchRequests: Array<{ auth: string | null; gameIds: string[] }> = [];
+      globalThis.fetch = Object.assign(
+        async (input: string | URL | Request, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          if (url.includes("/api/watch/progress/batch")) {
+            const headers = (init?.headers ?? {}) as Record<string, string>;
+            const auth = headers.Authorization ?? headers.authorization ?? null;
+            const parsed = JSON.parse(String(init?.body ?? "{}")) as { gameIds?: string[] };
+            batchRequests.push({ auth, gameIds: parsed.gameIds ?? [] });
+            const isUserB = auth?.includes(makeJwt("user-b"));
+            return new Response(
+              JSON.stringify({
+                items: {
+                  "g-scope": {
+                    gameId: "g-scope",
+                    progressRatio: isUserB ? 0.82 : 0.35,
+                    completed: false,
+                    audience: null,
+                    updatedAtMs: Date.now() + (isUserB ? 2000 : 1000),
+                  },
+                },
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        },
+        { preconnect: originalFetch.preconnect },
+      ) as typeof fetch;
+
+      function CardProbe() {
+        const progress = useCardWatchProgress("g-scope", true);
+        return <div data-progress={progress ? String(Math.round(progress.progressRatio * 100)) : "none"} />;
+      }
+
+      setAuthToken(makeJwt("user-a"));
+      await act(async () => {
+        root.render(
+          <WatchProgressProvider>
+            <CardProbe />
+          </WatchProgressProvider>,
+        );
+      });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(batchRequests.length).toBe(1);
+      expect(batchRequests[0]?.gameIds).toEqual(["g-scope"]);
+      expect(container.querySelector("[data-progress]")?.getAttribute("data-progress")).toBe("35");
+
+      // Log out without unmounting the card
+      await act(async () => {
+        clearAuthToken();
+        window.dispatchEvent(new Event("auth:session-cleared"));
+      });
+      expect(container.querySelector("[data-progress]")?.getAttribute("data-progress")).toBe("none");
+
+      // Sign in as user-b without unmounting the card -> fresh batch request fires
+      await act(async () => {
+        setAuthToken(makeJwt("user-b"));
+        window.dispatchEvent(new Event("auth:session-ready"));
+      });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(batchRequests.length).toBe(2);
+      expect(batchRequests[1]?.gameIds).toEqual(["g-scope"]);
+      expect(container.querySelector("[data-progress]")?.getAttribute("data-progress")).toBe("82");
+
       await act(async () => {
         root.unmount();
       });
     } finally {
+      clearAuthToken();
+      globalThis.fetch = originalFetch;
+      (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = originalActEnv;
       for (const [k, desc] of originals) {
         if (desc) Object.defineProperty(globalThis, k, desc);
         else delete (globalThis as Record<string, unknown>)[k];

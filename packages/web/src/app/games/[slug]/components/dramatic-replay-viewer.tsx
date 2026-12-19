@@ -122,7 +122,8 @@ interface DramaticReplayViewerProps {
 export function DramaticReplayViewer(props: DramaticReplayViewerProps) {
   const shared = useReplayShare(props.preferenceScope !== "production");
   const preferences = useWatchPreferences(props.preferenceScope, shared.preferences, props.anonymous);
-  const trackingEnabled = !props.anonymous && !props.embedded && !props.readOnlyEmbed && props.preferenceScope !== "production";
+  // MatchWatchShell passes `embedded` for normal in-page layout; external embeds pass `anonymous`/`readOnlyEmbed`.
+  const trackingEnabled = !props.anonymous && !props.readOnlyEmbed && props.preferenceScope !== "production";
   const explicitLink = Boolean(shared.state || props.startCue || props.startSequence !== undefined);
   const initialWatch = useInitialWatchProgress(props.game.id, trackingEnabled, Boolean(props.live), explicitLink);
   if (shared.error) return <p role="alert">{shared.error}</p>;
@@ -251,8 +252,8 @@ function DramaticReplayTheater({
   const { fullscreen: nativeFullscreen, theater, theaterButton, toggleTheater, expanded, button: fullscreenButton, error: fullscreenError, toggle: toggleFullscreen } = usePlayerFullscreen(animationScope,followed);
   const {thinking:showThinking, setThinking:setShowThinking} = preferences;
   const timeline = useWatchTimeline(director, presentationCues, showThinking);
-  const trackingEnabled = !anonymous && !embedded && !readOnlyEmbed && preferenceScope !== "production";
-  const reactionsEnabled = !readOnlyEmbed && preferenceScope !== "production";
+  const trackingEnabled = !anonymous && !readOnlyEmbed && preferenceScope !== "production";
+  const reactionsEnabled = !anonymous && !readOnlyEmbed && preferenceScope !== "production";
   const presentationCueCountRef = useRef(presentationCues.length);
   useEffect(() => {
     presentationCueCountRef.current = presentationCues.length;

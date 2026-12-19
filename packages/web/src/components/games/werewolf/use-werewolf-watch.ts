@@ -71,6 +71,8 @@ export function useWerewolfWatch(slug: string, initialAudience: WerewolfAudience
     try {
       let resolvedPosition = position;
       let resolvedGraceful = gracefulResume;
+      let jumpingToLiveEdge = false;
+      let prefetchedHead: WerewolfWatchWindow | null = null;
       if (
         initial
         && !shared
@@ -105,6 +107,23 @@ export function useWerewolfWatch(slug: string, initialAudience: WerewolfAudience
           resolvedPosition = saved.cursor ?? 1;
           resolvedGraceful = { cueKey: saved.cueKey, elapsedMs: saved.elapsedMs };
         }
+      } else if (
+        initial
+        && !shared
+        && bootCursor === undefined
+        && !bootCue
+        && initialWatchDecision?.kind === "live_edge"
+      ) {
+        const head = await getWerewolfWatch(slug, audience, 1, controller.signal, cutoff, anonymous);
+        if (controller.signal.aborted || generation !== intent.current) return;
+        prefetchedHead = head;
+        opening.current = werewolfOpening(head, frozenTitle.current);
+        firstPlayable.current ??= werewolfCues([head])[0]?.moment.cursor ?? null;
+        commitWindow(head, head.latestCursor || 1);
+        if (head.status === "in_progress" && head.latestCursor > 1) {
+          resolvedPosition = head.latestCursor;
+          jumpingToLiveEdge = true;
+        }
       }
       if (!opening.current.length && resolvedPosition > 32) {
         const head = await getWerewolfWatch(slug, audience, 1, controller.signal, cutoff, anonymous);
@@ -112,10 +131,14 @@ export function useWerewolfWatch(slug: string, initialAudience: WerewolfAudience
         opening.current = werewolfOpening(head, frozenTitle.current);
         commitWindow(head, resolvedPosition);
       }
+      const effectivePrevious = previous || jumpingToLiveEdge;
       let next = Math.max(1, resolvedPosition), window: WerewolfWatchWindow;
       for (;;) {
         const start = Math.floor((next - 1) / 32) * 32 + 1;
-        window = await getWerewolfWatch(slug, audience, start, controller.signal, cutoff, anonymous);
+        window = start === 1 && prefetchedHead
+          ? prefetchedHead
+          : await getWerewolfWatch(slug, audience, start, controller.signal, cutoff, anonymous);
+        prefetchedHead = null;
         if (controller.signal.aborted || generation !== intent.current) return;
         if (initial && bootCursor !== undefined && bootCursor > window.latestCursor) throw new Error("This replay moment is not available.");
         if (next > window.latestCursor && window.latestCursor > 0) { next = window.latestCursor; continue; }
@@ -123,14 +146,15 @@ export function useWerewolfWatch(slug: string, initialAudience: WerewolfAudience
         if (!opening.current.length && window.fromCursor === 1) opening.current = werewolfOpening(window, frozenTitle.current);
         if (resolvedPosition === 1) firstPlayable.current ??= werewolfCues([window])[0]?.moment.cursor ?? null;
         const cues = werewolfCues(contiguousWerewolfWindows([...windows.current.values()], next));
-        const selected = previous ? cues.findLastIndex(cue => cue.moment.cursor <= next) : cues.findIndex(cue => cue.moment.cursor >= next);
+        const selected = effectivePrevious ? cues.findLastIndex(cue => cue.moment.cursor <= next) : cues.findIndex(cue => cue.moment.cursor >= next);
         if (selected >= 0) {
           awaitingInitialCue.current = false;
           const offset = Math.min(step, cues.filter(cue => cue.moment.cursor === cues[selected]!.moment.cursor).length - 1);
           director.load(withOpening(cues));
           const isResumingSaved = Boolean(initial && resolvedGraceful);
+          const bypassOpening = isResumingSaved || jumpingToLiveEdge;
           director.seek(openingStep !== undefined ? Math.max(0, Math.min(opening.current.length - 1, openingStep)) :
-            initial && bootCursor === undefined && !isResumingSaved ? 0 : opening.current.length + selected + offset, initial && bootCursor === undefined && !isResumingSaved || openingStep === 0 && play ? 0 : undefined);
+            initial && bootCursor === undefined && !bypassOpening ? 0 : opening.current.length + selected + offset, initial && bootCursor === undefined && !bypassOpening || openingStep === 0 && play ? 0 : undefined);
           if (elapsedMs !== undefined) {
             const exact = seekKey ? director.getSnapshot().cueKeys.indexOf(seekKey) : director.getSnapshot().cursor;
             if (exact < 0) throw new Error("This replay frame is no longer available.");
@@ -161,8 +185,8 @@ export function useWerewolfWatch(slug: string, initialAudience: WerewolfAudience
           if (playIntent.current) director.play();
           break;
         }
-        if (previous && window.fromCursor > 1) {next = window.fromCursor - 1; continue;}
-        if (!previous && window.throughCursor < window.latestCursor) { next = window.throughCursor + 1; continue; }
+        if (effectivePrevious && window.fromCursor > 1) {next = window.fromCursor - 1; continue;}
+        if (!effectivePrevious && window.throughCursor < window.latestCursor) { next = window.throughCursor + 1; continue; }
         director.load(withOpening([])); setTail(window.moments.at(-1) ?? null);
         if (opening.current.length && (openingStep !== undefined || initial && bootCursor === undefined)) {
           director.seek(openingStep ?? 0, play ? 0 : undefined); director.setFollowTail(true); if (playIntent.current) director.play();

@@ -97,7 +97,7 @@ function WerewolfSession({gameId: initialGameId, preferenceScope, initialWatchDe
   const effectiveGameId = data?.gameId ?? initialGameId ?? null;
   const isLiveGame = data?.status === "in_progress";
   const trackingEnabled = !embedded && !readOnlyEmbed && preferenceScope !== "production" && Boolean(effectiveGameId);
-  const reactionsEnabled = !readOnlyEmbed && preferenceScope !== "production" && Boolean(effectiveGameId);
+  const reactionsEnabled = !embedded && !readOnlyEmbed && preferenceScope !== "production" && Boolean(effectiveGameId);
   const latestCursorRef = useRef(data?.latestCursor ?? 0);
   useEffect(() => {
     latestCursorRef.current = data?.latestCursor ?? 0;

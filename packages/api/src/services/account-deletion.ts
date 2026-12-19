@@ -24,6 +24,19 @@ export async function countSysops(db: Pick<DrizzleDB, "execute">) {
   return result?.count ?? 0;
 }
 
+export async function finalizeDeletedAccountPostCommit(
+  db: DrizzleDB,
+  projectionTarget: DeletedAccountProjectionTarget,
+): Promise<void> {
+  await Promise.all([
+    refreshPublicProjectionsBestEffort(db, {
+      kind: "player_visibility_changed",
+      ...projectionTarget,
+    }),
+    purgeCloudWatchDataForDeletedAccount(projectionTarget.userId),
+  ]);
+}
+
 export async function deleteAccount(db: DrizzleDB, userId: string) {
   const outcome = await db.transaction(async tx => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('influence:role-management', 0))`);
@@ -33,11 +46,7 @@ export async function deleteAccount(db: DrizzleDB, userId: string) {
     }
     return deleteAccountInTransactionWithProjectionTarget(tx, userId);
   });
-  await refreshPublicProjectionsBestEffort(db, {
-    kind: "player_visibility_changed",
-    ...outcome.projectionTarget,
-  });
-  await purgeCloudWatchDataForDeletedAccount(userId);
+  await finalizeDeletedAccountPostCommit(db, outcome.projectionTarget);
   return { deletedAt: outcome.deletedAt };
 }
 
@@ -76,6 +85,9 @@ export async function deleteAccountInTransactionWithProjectionTarget(
   // Always enqueue: historical browser tracking can exist even when the
   // account's current analytics preference is disabled.
   await tx.insert(schema.accountDeletionTasks).values({ userId, provider: "posthog", target: user.publicId });
+  // Always enqueue durable DynamoDB watch-state cleanup so transient cloud
+  // errors after commit still converge via the account deletion worker.
+  await tx.insert(schema.accountDeletionTasks).values({ userId, provider: "watch_state", target: userId });
   await tx.update(schema.users).set({ deletedAt, deletedByUserId: operatorId, legacyEmailHash: null, walletAddress: null, displayName: null, handle: null })
     .where(eq(schema.users.id, userId));
 

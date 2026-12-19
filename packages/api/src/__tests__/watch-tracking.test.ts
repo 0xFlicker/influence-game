@@ -10,6 +10,7 @@ import { createAdminRoutes } from "../routes/admin.js";
 import { createWerewolfAdminRoutes } from "../routes/werewolf-admin.js";
 import { createLambdaSqsEventRoutes } from "../routes/lambda-sqs-events.js";
 import { deleteAccount } from "../services/account-deletion.js";
+import { processAccountDeletionTask } from "../services/account-deletion-worker.js";
 import {
   setCloudWatchStateTransportForTests,
   type CloudDirtyWatchGame,
@@ -429,5 +430,91 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
     expect(pgReactions).toHaveLength(1);
     expect(pgReactions[0]?.cueKey).toBe("r4:blindside");
     expect(pgReactions[0]?.tapCount).toBe(5);
+  });
+
+  test("operator account deletion purges cloud watch data and retries durable watch_state task after transient failure", async () => {
+    await seedRBAC(db);
+    const sysopId = await insertUser(randomUUID(), ["sysop"]);
+    const targetId = randomUUID();
+    const targetPublicId = randomUUID();
+    await db.insert(schema.users).values({
+      id: targetId,
+      publicId: targetPublicId,
+      displayName: "Deleted Viewer",
+    });
+
+    const deletedUsers: string[] = [];
+    let failRemaining = 2; // fail initial post-commit best-effort + first worker attempt, then succeed
+    const mockTransport: CloudWatchStateTransport = {
+      readUserProgress: async () => null,
+      readUserProgressBatch: async () => ({}),
+      putUserProgress: async () => ({ saved: true }),
+      recordUniqueView: async () => ({ counted: true }),
+      recordMomentReaction: async () => ({ sentiment: "up", tapCount: 1 }),
+      listDirtyGames: async () => [],
+      readGameStats: async () => null,
+      listGameReactions: async () => [],
+      clearDirtyGameIfUnchanged: async () => true,
+      deleteUserWatchData: async (uid) => {
+        deletedUsers.push(uid);
+        if (failRemaining > 0) {
+          failRemaining--;
+          throw new Error("Simulated transient DynamoDB outage");
+        }
+        return { deletedProgressCount: 2, anonymizedReactionCount: 1 };
+      },
+    };
+    setCloudWatchStateTransportForTests(mockTransport);
+
+    const sysopToken = await createSessionToken(sysopId, {
+      roles: ["sysop"],
+      permissions: ["manage_users", "view_admin"],
+    });
+    const adminAccountApp = createAdminRoutes(db);
+    const delRes = await adminAccountApp.request(`/api/admin/accounts/${targetPublicId}/deletion`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${sysopToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ confirmation: "Deleted Viewer" }),
+    });
+    expect(delRes.status).toBe(202);
+    // Initial post-commit best-effort attempt ran and did not fail the HTTP response.
+    expect(deletedUsers).toEqual([targetId]);
+
+    const tasks = await db
+      .select()
+      .from(schema.accountDeletionTasks)
+      .where(eq(schema.accountDeletionTasks.userId, targetId));
+    const watchTask = tasks.find((t) => t.provider === "watch_state");
+    expect(watchTask).toBeTruthy();
+    expect(watchTask?.completedAt).toBeNull();
+
+    // Mark posthog task completed so worker runs the watch_state task deterministically.
+    await db
+      .update(schema.accountDeletionTasks)
+      .set({ completedAt: new Date(), target: null })
+      .where(eq(schema.accountDeletionTasks.provider, "posthog"));
+
+    // First durable worker attempt fails transiently -> stays pending with attempts=1.
+    expect(await processAccountDeletionTask(db)).toBe(true);
+    const [afterFail] = await db
+      .select()
+      .from(schema.accountDeletionTasks)
+      .where(eq(schema.accountDeletionTasks.id, watchTask!.id));
+    expect(afterFail?.completedAt).toBeNull();
+    expect(afterFail?.attempts).toBe(1);
+
+    // Next retry window succeeds -> DynamoDB watch data purged and task marked complete.
+    await db
+      .update(schema.accountDeletionTasks)
+      .set({ nextAttemptAt: new Date(0) })
+      .where(eq(schema.accountDeletionTasks.id, watchTask!.id));
+    expect(await processAccountDeletionTask(db)).toBe(true);
+    const [afterSuccess] = await db
+      .select()
+      .from(schema.accountDeletionTasks)
+      .where(eq(schema.accountDeletionTasks.id, watchTask!.id));
+    expect(afterSuccess?.completedAt).not.toBeNull();
+    expect(afterSuccess?.target).toBeNull();
+    expect(deletedUsers).toEqual([targetId, targetId, targetId]);
   });
 });
