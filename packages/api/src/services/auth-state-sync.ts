@@ -276,28 +276,27 @@ async function upsertUserSnapshotWithMonotonicWatermark(
           break;
         }
         if (options.clearOwnerLearningMcp) {
-          // When the authoritative reloaded user is still banned/deleted, clear all grants
-          // unconditionally. When a delayed ban reconciliation runs AFTER an unban (user is
-          // active again), prune only grants issued before the revocation watermark so valid
-          // post-unban connections survive (RUN-24).
-          const cutoffMs = isSnapshotActiveUser(nextWithRevision)
-            ? Math.max(
-              nextWithRevision.revokedBeforeMs,
-              options.revokedBeforeMsForReconciliation ?? 0,
-            )
-            : undefined;
+          // Pass the monotonic revocation cutoff; clearAllOwnerLearningActiveMcpGrantsInCloud
+          // re-evaluates live user eligibility on every CAS attempt after reading the marker
+          // so an overlapping unban + fresh post-unban grant is never erased (RUN-24, RUN-25, SEC-13).
+          const cutoffMs = Math.max(
+            nextWithRevision.revokedBeforeMs,
+            options.revokedBeforeMsForReconciliation ?? 0,
+          );
           await clearAllOwnerLearningActiveMcpGrantsInCloud(userId, nextUpdatedAtMs, {
             strict: true,
             enqueueReconciliationOnFailure: false,
-            ...(cutoffMs !== undefined && cutoffMs > 0 ? { revokedBeforeMs: cutoffMs } : {}),
+            ...(cutoffMs > 0 ? { revokedBeforeMs: cutoffMs } : {}),
           });
         }
         return nextWithRevision;
       }
       if (options.clearOwnerLearningMcp) {
+        const cutoffMs = options.revokedBeforeMsForReconciliation;
         await clearAllOwnerLearningActiveMcpGrantsInCloud(userId, Date.now(), {
           strict: true,
           enqueueReconciliationOnFailure: false,
+          ...(cutoffMs !== undefined && cutoffMs > 0 ? { revokedBeforeMs: cutoffMs } : {}),
         });
       }
       return next;
@@ -664,9 +663,12 @@ export async function clearAllOwnerLearningActiveMcpGrantsInCloud(
     strict?: boolean;
     enqueueReconciliationOnFailure?: boolean;
     /**
-     * When set (e.g., delayed ban reconciliation running after an unban), prune only
-     * grants issued before `revokedBeforeMs` (or missing `createdAtMs`) so fresh
-     * post-unban grants are preserved (RUN-24).
+     * Revocation cutoff preserved across retries. On every CAS attempt AFTER reading
+     * the marker, live user eligibility is re-evaluated from DynamoDB: if the user is
+     * currently banned/deleted all grants are cleared; if an overlapping unban made
+     * the user active again, only grants issued before `max(liveUser.revokedBeforeMs,
+     * revokedBeforeMs)` (or missing `createdAtMs`) are pruned so fresh post-unban
+     * grants survive (RUN-24, RUN-25, SEC-13).
      */
     revokedBeforeMs?: number;
   } = {},
@@ -675,16 +677,20 @@ export async function clearAllOwnerLearningActiveMcpGrantsInCloud(
   await mutateOwnerLearningActiveMcpGrants(
     userId,
     () => nowMs ?? Date.now(),
-    (liveGrants) => {
-      if (cutoffMs === undefined || cutoffMs <= 0) {
-        return {};
-      }
-      for (const [key, entry] of Object.entries(liveGrants)) {
-        if (entry.createdAtMs === undefined || entry.createdAtMs < cutoffMs) {
-          delete liveGrants[key];
+    async (liveGrants, activeTransport) => {
+      const liveUser = await activeTransport.getUserSnapshot(userId);
+      if (liveUser && isSnapshotActiveUser(liveUser)) {
+        const effectiveCutoffMs = Math.max(liveUser.revokedBeforeMs, cutoffMs ?? 0);
+        if (effectiveCutoffMs > 0) {
+          for (const [key, entry] of Object.entries(liveGrants)) {
+            if (entry.createdAtMs === undefined || entry.createdAtMs < effectiveCutoffMs) {
+              delete liveGrants[key];
+            }
+          }
         }
+        return liveGrants;
       }
-      return liveGrants;
+      return {};
     },
     {
       strict: options.strict,

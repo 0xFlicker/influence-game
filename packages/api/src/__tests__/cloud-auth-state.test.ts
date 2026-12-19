@@ -3322,15 +3322,15 @@ describe("cloud auth state Postgres sync, cutover, revocation, owner-learning, a
     });
 
     // Ban user at T2 (> T1) -> raises revokedBeforeMs >= T2 and clears marker; then unban user!
-    const t2Ms = t1Ms + 2_000;
     await db.transaction((tx) => banAccountInTransaction(tx, { userId, actorId: adminId, reason: "ban" }));
+    const t2Ms = Date.now();
     await syncUserAuthSnapshotToCloud(db, userId, {
       revokedBeforeMs: t2Ms,
       clearOwnerLearningMcp: true,
       nowMs: t2Ms,
     });
     await db.transaction((tx) => unbanAccountInTransaction(tx, { userId, actorId: adminId }));
-    await syncUserAuthSnapshotToCloud(db, userId, { nowMs: t2Ms + 1_000 });
+    await syncUserAuthSnapshotToCloud(db, userId);
 
     // Pre-ban token is rejected by MCP introspection against the retained revokedBeforeMs watermark.
     expect((await introspectMcpAccessToken(makeUnreachableDb(), preBanGrant.accessToken)).active).toBe(false);
@@ -3344,8 +3344,8 @@ describe("cloud auth state Postgres sync, cutover, revocation, owner-learning, a
     //    clearOwnerLearningMcp. User is unbanned and receives a FRESH post-unban grant before
     //    that delayed ban reconciliation job executes -> executing the delayed job MUST preserve
     //    the fresh post-unban grant!
-    const tBan2Ms = t2Ms + 2_000;
     await db.transaction((tx) => banAccountInTransaction(tx, { userId, actorId: adminId, reason: "ban-2" }));
+    const tBan2Ms = Date.now();
     failSnapshotPuts = true;
     await expect(
       syncUserAuthSnapshotToCloud(db, userId, {
@@ -3363,14 +3363,11 @@ describe("cloud auth state Postgres sync, cutover, revocation, owner-learning, a
     });
 
     // Unban user and sync active snapshot (preserving revokedBeforeMs >= tBan2Ms), then issue
-    // a brand-new post-unban grant at T3 > tBan2Ms.
-    const tPostUnbanMs = Date.now();
+    // a brand-new post-unban grant strictly after tBan2Ms.
     await db.transaction((tx) => unbanAccountInTransaction(tx, { userId, actorId: adminId }));
-    await syncUserAuthSnapshotToCloud(db, userId, {
-      revokedBeforeMs: tBan2Ms,
-      nowMs: tPostUnbanMs - 500,
-    });
-    const postUnbanGrant = await issueGrantAt("post-unban-fresh", new Date(tPostUnbanMs));
+    await syncUserAuthSnapshotToCloud(db, userId, { revokedBeforeMs: tBan2Ms });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    const postUnbanGrant = await issueGrantAt("post-unban-fresh", new Date());
     expect((await introspectMcpAccessToken(makeUnreachableDb(), postUnbanGrant.accessToken)).active).toBe(true);
     expect(await checkState()).toBe("connected");
 
@@ -3378,6 +3375,66 @@ describe("cloud auth state Postgres sync, cutover, revocation, owner-learning, a
     await executeAsyncJob(db, delayedBanEnvelope!, { runtime: "lambda" });
     expect((await introspectMcpAccessToken(makeUnreachableDb(), postUnbanGrant.accessToken)).active).toBe(true);
     expect(await checkState()).toBe("connected");
+
+    // 3. SEC-13 & RUN-25: Overlapping in-flight ban clear paused AFTER publishing its inactive
+    //    snapshot and BEFORE reading/writing the marker while an unban + fresh grant completes!
+    //    When the ban's clear resumes, it re-reads the now-active user snapshot inside the CAS
+    //    attempt, prunes the older grant (postUnbanGrant < tBan3Ms), and PRESERVES the fresh
+    //    post-unban-3 grant!
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    await db.transaction((tx) => banAccountInTransaction(tx, { userId, actorId: adminId, reason: "ban-3" }));
+    const tBan3Ms = Date.now();
+
+    let pauseNextClearRead = true;
+    let signalBanPausedBeforeClear!: () => void;
+    const banPausedBeforeClear = new Promise<void>((resolve) => {
+      signalBanPausedBeforeClear = resolve;
+    });
+    let releaseBanClear!: () => void;
+    const banClearGate = new Promise<void>((resolve) => {
+      releaseBanClear = resolve;
+    });
+    const overlapTransport: CloudAuthStateTransport = {
+      ...base,
+      async getOwnerLearningActiveMcp(uid) {
+        if (pauseNextClearRead && uid === userId) {
+          pauseNextClearRead = false;
+          signalBanPausedBeforeClear();
+          await banClearGate;
+        }
+        return base.getOwnerLearningActiveMcp(uid);
+      },
+    };
+    setCloudAuthStateTransportForTests(overlapTransport);
+
+    // Ban publishes its inactive snapshot (bannedAt != null), then pauses right as its
+    // clearAllOwnerLearningActiveMcpGrantsInCloud begins reading the marker!
+    const inFlightBanSync = syncUserAuthSnapshotToCloud(db, userId, {
+      revokedBeforeMs: tBan3Ms,
+      clearOwnerLearningMcp: true,
+      nowMs: tBan3Ms,
+    });
+    await banPausedBeforeClear;
+    expect((await base.getUserSnapshot(userId))?.bannedAt).not.toBeNull();
+
+    // While the ban writer is paused before clearing the marker, unban the account and issue
+    // a brand-new post-unban grant strictly after tBan3Ms!
+    await db.transaction((tx) => unbanAccountInTransaction(tx, { userId, actorId: adminId }));
+    await syncUserAuthSnapshotToCloud(db, userId, { revokedBeforeMs: tBan3Ms });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    const postUnban3Grant = await issueGrantAt("post-unban-3-overlap", new Date());
+    expect((await introspectMcpAccessToken(makeUnreachableDb(), postUnban3Grant.accessToken)).active).toBe(true);
+    expect(await checkState()).toBe("connected");
+
+    // Resume the original in-flight ban's clear -> MUST prune older pre-tBan3Ms grant while
+    // PRESERVING postUnban3Grant!
+    releaseBanClear();
+    await inFlightBanSync;
+    expect((await introspectMcpAccessToken(makeUnreachableDb(), postUnban3Grant.accessToken)).active).toBe(true);
+    expect(await checkState()).toBe("connected");
+    const finalMarker = await base.getOwnerLearningActiveMcp(userId);
+    expect(Object.keys(finalMarker?.grants ?? {}).length).toBe(1);
+    expect(Object.values(finalMarker?.grants ?? {})[0]?.createdAtMs).toBeGreaterThanOrEqual(tBan3Ms);
   });
 
   test("preserves MCP_OAUTH_AUDIENCE and MCP_OAUTH_PURPOSE constants", () => {
