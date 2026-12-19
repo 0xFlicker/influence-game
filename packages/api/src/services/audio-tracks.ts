@@ -804,31 +804,32 @@ export async function retryAudioTrack(
       const existingOpenHold = await findActiveCreditHoldForTarget(tx, "audio_track", track.id);
       if (!existingOpenHold) {
         const effectiveUserId = options?.userId ?? priorHold?.userId ?? track.createdById ?? null;
-        if (!effectiveUserId) {
-          throw new AudioTrackConflict("Retrying a metered audio track requires an operator account");
+        if (effectiveUserId) {
+          const effectiveStudioSessionId =
+            options?.studioSessionId !== undefined
+              ? options.studioSessionId
+              : (priorHold?.userId === effectiveUserId ? priorHold.studioSessionId : null);
+          const creditQuote = estimateAudioClipsQuote({
+            clips: missingRecipes.map((recipe) => ({
+              characters: audioCharacters(recipe.synthesisText),
+              provider: recipe.voice.provider,
+              deliveryMode: nextDeliveryMode,
+            })),
+          });
+          await reserveCreditHold(tx, {
+            idempotencyKey: `${audioTrackHoldKey(track.id)}:retry:${crypto.randomUUID()}`,
+            userId: effectiveUserId,
+            studioSessionId: effectiveStudioSessionId,
+            gameId,
+            operationKind: "audio_track",
+            targetId: track.id,
+            holdMillicredits: creditQuote.maxHoldMillicredits,
+            isProducer: options?.isProducer ?? true,
+            preserveExistingBillingMode: true,
+          });
+        } else if (track.coverage === "partial") {
+          throw new AudioTrackConflict("Retrying a sparse audio track requires an operator account");
         }
-        const effectiveStudioSessionId =
-          options?.studioSessionId !== undefined
-            ? options.studioSessionId
-            : (priorHold?.userId === effectiveUserId ? priorHold.studioSessionId : null);
-        const creditQuote = estimateAudioClipsQuote({
-          clips: missingRecipes.map((recipe) => ({
-            characters: audioCharacters(recipe.synthesisText),
-            provider: recipe.voice.provider,
-            deliveryMode: nextDeliveryMode,
-          })),
-        });
-        await reserveCreditHold(tx, {
-          idempotencyKey: `${audioTrackHoldKey(track.id)}:retry:${crypto.randomUUID()}`,
-          userId: effectiveUserId,
-          studioSessionId: effectiveStudioSessionId,
-          gameId,
-          operationKind: "audio_track",
-          targetId: track.id,
-          holdMillicredits: creditQuote.maxHoldMillicredits,
-          isProducer: options?.isProducer ?? true,
-          preserveExistingBillingMode: true,
-        });
       }
     }
     await tx.update(clips).set({ status: "pending", attempts: 0, rateLimitRetries: 0, error: null }).where(and(eq(clips.trackId, trackId), sql`${clips.activeVersionId} IS NULL`));
