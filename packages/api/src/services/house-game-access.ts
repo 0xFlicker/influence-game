@@ -1,12 +1,7 @@
-import { and, asc, eq, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
 import {
   canonicalFormatIdForSurface,
-  formatManifestFromCanonicalEvents,
   isLaunchFormatId,
-  LEGACY_FORMAT_MANIFEST,
-  resolveFormatManifest,
-  validateCanonicalGameEvent,
-  type CanonicalGameEvent,
   type LaunchFormatId,
 } from "@influence/engine";
 import { gameHref } from "@influence/engine/game-links";
@@ -14,7 +9,10 @@ import { isOrdinaryGameKind, type HouseGameKind } from "@influence/engine/game-a
 import { schema, type DrizzleDB } from "../db/index.js";
 import type { GameStatus, TrackType } from "../db/schema.js";
 import { modelLabelFromConfig } from "../lib/model-label.js";
-import { hashCanonicalEvent } from "./game-events.js";
+import {
+  getPersistedGameEventsByGameIds,
+  type PersistedGameEventsRead,
+} from "./game-event-read-model.js";
 import {
   gameCreatedAtCursorSelectSql,
   gameCreatedAtSeekSql,
@@ -24,6 +22,7 @@ import {
   safeGameCreatedAtTsSql,
 } from "./game-timestamp-filter.js";
 import { isViewerGame, ordinaryGameFilter, publicGameFilter, storedGameVisibility } from "./game-visibility.js";
+import { resolveInfluenceKernelAndFormatManifest } from "./influence-manifest-authority.js";
 import { resolveSubjectGameAccessClaims } from "./match-access-context.js";
 
 export type HouseReadDB = Pick<DrizzleDB, "select">;
@@ -146,15 +145,10 @@ function parseJsonObjectConfig(raw: string): Record<string, unknown> | null {
   }
 }
 
-interface CanonicalRosterManifestEntry {
-  hasExplicitManifest: boolean;
-  manifest: LaunchFormatId[] | null;
-}
-
-async function loadCanonicalInfluenceRosterManifests(
+async function loadPersistedInfluenceEventsForCatalog(
   db: HouseReadDB,
   games: readonly Pick<HouseGame, "id" | "gameKind" | "gameKernel">[],
-  cache: Map<string, CanonicalRosterManifestEntry | null>,
+  cache: Map<string, PersistedGameEventsRead>,
 ): Promise<void> {
   const missingIds = [
     ...new Set(
@@ -165,74 +159,23 @@ async function loadCanonicalInfluenceRosterManifests(
     ),
   ];
   if (missingIds.length === 0) return;
-  for (const id of missingIds) {
-    cache.set(id, null);
-  }
-  const rows = await db
-    .select({
-      gameId: schema.gameEvents.gameId,
-      sequence: schema.gameEvents.sequence,
-      eventHash: schema.gameEvents.eventHash,
-      envelope: schema.gameEvents.envelope,
-    })
-    .from(schema.gameEvents)
-    .where(
-      and(
-        inArray(schema.gameEvents.gameId, missingIds),
-        eq(schema.gameEvents.eventType, "game.roster_initialized"),
-      ),
-    )
-    .orderBy(asc(schema.gameEvents.sequence), asc(schema.gameEvents.id));
-
-  for (const row of rows) {
-    if (cache.get(row.gameId) !== null) continue;
-    const validated = validateCanonicalGameEvent(row.envelope);
-    if (!validated.ok) continue;
-    const event = row.envelope as unknown as CanonicalGameEvent;
-    if (
-      event.type !== "game.roster_initialized"
-      || event.gameId !== row.gameId
-      || event.sequence !== row.sequence
-      || row.eventHash !== hashCanonicalEvent(event)
-    ) {
-      continue;
-    }
-    const hasExplicitManifest = event.payload.formatManifest !== undefined;
-    let manifest: LaunchFormatId[] | null = null;
-    try {
-      manifest = formatManifestFromCanonicalEvents([event]);
-    } catch {
-      manifest = null;
-    }
-    cache.set(row.gameId, { hasExplicitManifest, manifest });
+  const loaded = await getPersistedGameEventsByGameIds(db, missingIds);
+  for (const [gameId, persisted] of loaded) {
+    cache.set(gameId, persisted);
   }
 }
 
 function resolveHouseGameFormatManifest(
   game: Pick<HouseGame, "id" | "gameKind" | "gameKernel">,
   parsedConfig: Record<string, unknown> | null,
-  canonicalRosterManifests?: ReadonlyMap<string, CanonicalRosterManifestEntry | null>,
+  persistedInfluenceEvents?: ReadonlyMap<string, PersistedGameEventsRead>,
 ): LaunchFormatId[] | null {
   if (game.gameKind !== "influence" || game.gameKernel === "classic") return null;
-  const canonical = canonicalRosterManifests?.get(game.id) ?? null;
-  if (canonical) {
-    if (game.gameKernel === "format" || canonical.hasExplicitManifest) {
-      return canonical.manifest;
-    }
-    return null;
-  }
-  if (!parsedConfig) return null;
-  if (parsedConfig.formatManifest !== undefined) {
-    try {
-      return resolveFormatManifest(parsedConfig.formatManifest);
-    } catch {
-      return null;
-    }
-  }
-  if (game.gameKernel === "format") {
-    return resolveFormatManifest(LEGACY_FORMAT_MANIFEST);
-  }
-  return null;
+  return resolveInfluenceKernelAndFormatManifest({
+    storedGameKernel: game.gameKernel,
+    parsedConfig,
+    persistedEvents: persistedInfluenceEvents?.get(game.id),
+  }).formatManifest;
 }
 
 function resolveHouseGameModelLabel(parsedConfig: Record<string, unknown> | null): string | null {
@@ -676,7 +619,7 @@ export async function listHouseGames(
     input.visibility === "unlisted" ||
     normalizedFormatId !== null;
 
-  const canonicalManifestCache = new Map<string, CanonicalRosterManifestEntry | null>();
+  const persistedInfluenceEventsCache = new Map<string, PersistedGameEventsRead>();
 
   const matchesPostFilter = (row: HouseGame): boolean => {
     // Owner visibility includes Unlisted and still excludes hidden or malformed rows.
@@ -691,7 +634,7 @@ export async function listHouseGames(
       const manifest = resolveHouseGameFormatManifest(
         row,
         parseJsonObjectConfig(row.config),
-        canonicalManifestCache,
+        persistedInfluenceEventsCache,
       );
       if (!manifest || !manifest.includes(normalizedFormatId)) return false;
     }
@@ -731,10 +674,10 @@ export async function listHouseGames(
         .orderBy(sql`${sortCreatedAtTs} DESC`, sql`${schema.games.id} COLLATE "C" DESC`)
         .limit(batchSize);
       if (normalizedFormatId !== null && batch.length > 0) {
-        await loadCanonicalInfluenceRosterManifests(
+        await loadPersistedInfluenceEventsForCatalog(
           db,
           batch.map((entry) => entry.game),
-          canonicalManifestCache,
+          persistedInfluenceEventsCache,
         );
       }
       for (const entry of batch) {
@@ -758,7 +701,7 @@ export async function listHouseGames(
     collection === "producer"
       ? readProducerGameWinners(db, selected)
       : Promise.resolve(null),
-    loadCanonicalInfluenceRosterManifests(db, selected, canonicalManifestCache),
+    loadPersistedInfluenceEventsForCatalog(db, selected, persistedInfluenceEventsCache),
   ]);
 
   const games: HouseCatalogGame[] = selected.map((game) => {
@@ -768,7 +711,7 @@ export async function listHouseGames(
       visibility: houseGameVisibility(game),
       trackType: game.trackType,
       seasonId: game.seasonId ?? null,
-      formatManifest: resolveHouseGameFormatManifest(game, parsedConfig, canonicalManifestCache),
+      formatManifest: resolveHouseGameFormatManifest(game, parsedConfig, persistedInfluenceEventsCache),
       modelLabel: resolveHouseGameModelLabel(parsedConfig),
       playerCount: resolveHouseGamePlayerCount(game, parsedConfig),
       ...(collection === "producer" ? { winner: winners?.get(game.id) ?? null } : {}),

@@ -352,6 +352,55 @@ describe("global agent-name uniqueness repair migration", () => {
     }
   });
 
+  test("0038 and 0214 succeed sequentially inside a single transaction like fresh serialized migrations (F-012)", async () => {
+    const db = await setupTestDB();
+    const testSchema = uniqueSchema("agent_name_same_tx");
+    await createMigrationFixture(db, testSchema);
+
+    try {
+      await db.execute(sql.raw(`
+        INSERT INTO "${testSchema}"."agent_profiles"
+          ("id", "user_id", "name", "created_at", "updated_at")
+        VALUES
+          ('legacy-lyra', 'user-a', 'Lyra', '2025-01-01', '2025-01-01'),
+          ('legacy-vex', 'user-b', 'Vex', '2025-01-02', '2025-01-02');
+      `));
+
+      const repairStatements = (await Bun.file(REPAIR_PATH).text())
+        .replaceAll('"agent_profiles"', `"${testSchema}"."agent_profiles"`)
+        .replaceAll('"game_players"', `"${testSchema}"."game_players"`)
+        .replaceAll('"games"', `"${testSchema}"."games"`)
+        .split("--> statement-breakpoint")
+        .map((statement) => statement.trim())
+        .filter(Boolean);
+      const syncStatements = (await Bun.file(SYNC_RESERVED_NAMES_PATH).text())
+        .replaceAll('"agent_profiles"', `"${testSchema}"."agent_profiles"`)
+        .replaceAll('"game_players"', `"${testSchema}"."game_players"`)
+        .replaceAll('"games"', `"${testSchema}"."games"`)
+        .split("--> statement-breakpoint")
+        .map((statement) => statement.trim())
+        .filter(Boolean);
+
+      await db.transaction(async (tx) => {
+        for (const statement of [...repairStatements, ...syncStatements]) {
+          await tx.execute(sql.raw(statement));
+        }
+      });
+
+      const profiles = await db.execute<{ id: string; name: string }>(sql.raw(`
+        SELECT "id", "name"
+        FROM "${testSchema}"."agent_profiles"
+        ORDER BY "id"
+      `));
+      expect(Object.fromEntries([...profiles].map((row) => [row.id, row.name]))).toEqual({
+        "legacy-lyra": "Lyra II",
+        "legacy-vex": "Vex II",
+      });
+    } finally {
+      await db.execute(sql.raw(`DROP SCHEMA "${testSchema}" CASCADE`));
+    }
+  });
+
   test("converges after an earlier unique index was applied and then deferred", async () => {
     const db = await setupTestDB();
     const testSchema = uniqueSchema("agent_name_migration_state");

@@ -1,16 +1,16 @@
 LOCK TABLE "agent_profiles" IN EXCLUSIVE MODE;
 LOCK TABLE "games", "game_players" IN SHARE ROW EXCLUSIVE MODE;
 --> statement-breakpoint
-CREATE TEMPORARY TABLE "agent_profile_name_occupied" (
+CREATE TEMPORARY TABLE "agent_profile_name_occupied_0214" (
   "normalized_name" text PRIMARY KEY
 ) ON COMMIT DROP;
 --> statement-breakpoint
-CREATE TEMPORARY TABLE "agent_profile_name_repairs" (
+CREATE TEMPORARY TABLE "agent_profile_name_repairs_0214" (
   "profile_id" text PRIMARY KEY,
   "new_name" text NOT NULL
 ) ON COMMIT DROP;
 --> statement-breakpoint
-CREATE OR REPLACE FUNCTION pg_temp.try_parse_agent_persona(value text)
+CREATE OR REPLACE FUNCTION pg_temp.try_parse_agent_persona_0214(value text)
 RETURNS jsonb
 LANGUAGE plpgsql
 IMMUTABLE
@@ -21,7 +21,7 @@ EXCEPTION WHEN others THEN
   RETURN NULL;
 END $$;
 --> statement-breakpoint
-INSERT INTO "agent_profile_name_occupied" ("normalized_name") VALUES
+INSERT INTO "agent_profile_name_occupied_0214" ("normalized_name") VALUES
   ('atlas'), ('vera'), ('finn'), ('mira'), ('rex'),
   ('lyra'), ('kael'), ('echo'), ('sage'), ('jace'),
   ('nyx'), ('orion'), ('zara'), ('riven'), ('luna'),
@@ -29,17 +29,17 @@ INSERT INTO "agent_profile_name_occupied" ("normalized_name") VALUES
   ('rune'), ('vex')
 ON CONFLICT DO NOTHING;
 --> statement-breakpoint
-INSERT INTO "agent_profile_name_occupied" ("normalized_name")
+INSERT INTO "agent_profile_name_occupied_0214" ("normalized_name")
 SELECT DISTINCT lower(btrim("name"))
 FROM "agent_profiles"
 ON CONFLICT DO NOTHING;
 --> statement-breakpoint
-INSERT INTO "agent_profile_name_occupied" ("normalized_name")
+INSERT INTO "agent_profile_name_occupied_0214" ("normalized_name")
 SELECT DISTINCT lower(btrim(parsed.persona->>'name'))
 FROM "game_players" player
 JOIN "games" game ON game."id" = player."game_id"
 CROSS JOIN LATERAL (
-  SELECT pg_temp.try_parse_agent_persona(player."persona") AS persona
+  SELECT pg_temp.try_parse_agent_persona_0214(player."persona") AS persona
 ) parsed
 WHERE player."agent_profile_id" IS NULL
   AND game."status" = 'waiting'
@@ -88,10 +88,10 @@ BEGIN
 
       IF NOT EXISTS (
         SELECT 1
-        FROM "agent_profile_name_occupied"
+        FROM "agent_profile_name_occupied_0214"
         WHERE "normalized_name" = lower(btrim(candidate_name))
       ) THEN
-        INSERT INTO "agent_profile_name_occupied" ("normalized_name")
+        INSERT INTO "agent_profile_name_occupied_0214" ("normalized_name")
         VALUES (lower(btrim(candidate_name)));
         EXIT;
       END IF;
@@ -103,24 +103,24 @@ BEGIN
     SET "name" = candidate_name
     WHERE "id" = profile."id";
 
-    INSERT INTO "agent_profile_name_repairs" ("profile_id", "new_name")
+    INSERT INTO "agent_profile_name_repairs_0214" ("profile_id", "new_name")
     VALUES (profile."id", candidate_name);
   END LOOP;
 END $$;
 --> statement-breakpoint
 UPDATE "game_players" player
 SET "persona" = jsonb_set(
-  pg_temp.try_parse_agent_persona(player."persona"),
+  pg_temp.try_parse_agent_persona_0214(player."persona"),
   '{name}',
   to_jsonb(repair."new_name"),
   true
 )::text
-FROM "agent_profile_name_repairs" repair, "games" game
+FROM "agent_profile_name_repairs_0214" repair, "games" game
 WHERE player."agent_profile_id" = repair."profile_id"
   AND game."id" = player."game_id"
   AND game."status" = 'waiting'
   AND game."started_at" IS NULL
-  AND jsonb_typeof(pg_temp.try_parse_agent_persona(player."persona")) = 'object';
+  AND jsonb_typeof(pg_temp.try_parse_agent_persona_0214(player."persona")) = 'object';
 --> statement-breakpoint
 ALTER TABLE "agent_profiles"
   DROP CONSTRAINT IF EXISTS "agent_profiles_name_not_house_reserved";

@@ -93,18 +93,24 @@ export function isValidCanonicalUtcMicrosTimestamp(value: string): boolean {
 }
 
 /**
- * Safely normalize a games.createdAt text column into timestamptz (NULL for malformed rows).
- * Handles ISO timestamps, space-separated PostgreSQL timestamps, timezone offsets,
- * and historical date-only YYYY-MM-DD rows without ever raising data_exception.
+ * Safely normalize a games.createdAt text column into timestamptz (NULL for malformed
+ * or out-of-range rows outside UTC years 0001..9999 so cursor serialization and
+ * canonical four-digit UTC validation always cover the exact same representable range).
  */
 export function safeGameCreatedAtTsSql(column: typeof schema.games.createdAt): SQL {
-  return sql`public.public_game_sort_time(
+  const parsed = sql`public.public_game_sort_time(
     CASE
       WHEN ${column} ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
       THEN ${column} || 'T00:00:00Z'
       ELSE ${column}
     END
   )`;
+  return sql`CASE
+    WHEN ${parsed} >= '0001-01-01T00:00:00Z'::timestamptz
+      AND ${parsed} < '10000-01-01T00:00:00Z'::timestamptz
+    THEN ${parsed}
+    ELSE NULL
+  END`;
 }
 
 /**

@@ -120,6 +120,7 @@ import {
 } from "../services/eval-seat-identity.js";
 import {
   exportProducerEvalDataset,
+  type ExportProducerEvalDatasetOptions,
   type ExportProducerEvalDatasetResult,
 } from "../services/producer-eval-export.js";
 
@@ -1000,9 +1001,10 @@ export class ProductionGameMcpReadModel {
   async exportProducerEvalDataset(
     rawArgs: Record<string, unknown>,
     access: ProductionGameMcpAccess,
+    options?: ExportProducerEvalDatasetOptions,
   ): Promise<ExportProducerEvalDatasetResult> {
     requireProducerAccess(access);
-    return exportProducerEvalDataset(this.db, rawArgs);
+    return exportProducerEvalDataset(this.db, rawArgs, options);
   }
 
   async inspectDurableRun(gameIdOrSlug: string, access: ProductionGameMcpAccess): Promise<{

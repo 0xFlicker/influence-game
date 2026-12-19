@@ -501,9 +501,9 @@ export async function loadGameEvalSeatsMap(
       const playersById = new Map(players.map((player) => [player.id, player]));
       const rosterPlayers = influenceRosterByGame.get(game.id);
       if (rosterPlayers && rosterPlayers.length > 0) {
-        const seenIds = new Set<string>();
+        // When a validated opening roster exists, construct seats exclusively from its players;
+        // database game_players rows enrich matching IDs without inventing extra seats.
         rosterPlayers.forEach((rosterPlayer, seatOrder) => {
-          seenIds.add(rosterPlayer.id);
           const dbPlayer = playersById.get(rosterPlayer.id);
           if (dbPlayer?.agentProfileId) profileIdSet.add(dbPlayer.agentProfileId);
           const persona = dbPlayer ? parseJsonObject(dbPlayer.persona) : {};
@@ -520,23 +520,6 @@ export async function loadGameEvalSeatsMap(
             personaPersonality: normalizeOptionalString(persona.personality),
           });
         });
-        for (const player of players) {
-          if (seenIds.has(player.id)) continue;
-          if (player.agentProfileId) profileIdSet.add(player.agentProfileId);
-          const persona = parseJsonObject(player.persona);
-          const personaName = normalizeOptionalString(persona.name);
-          rawSeats.push({
-            id: player.id,
-            seatOrder: rawSeats.length,
-            agentProfileId: player.agentProfileId,
-            modelPreference: player.modelPreference,
-            frozenName: personaName,
-            fallbackName: personaName,
-            preferFrozenName: true,
-            personaKey: normalizeOptionalString(persona.personaKey),
-            personaPersonality: normalizeOptionalString(persona.personality),
-          });
-        }
       } else {
         players.forEach((player, seatOrder) => {
           if (player.agentProfileId) profileIdSet.add(player.agentProfileId);

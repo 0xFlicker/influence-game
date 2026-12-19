@@ -213,6 +213,17 @@ export interface JsonRpcRequest {
   params?: unknown;
 }
 
+export const MAX_JSON_RPC_ID_BYTES = 1024;
+
+export function isWithinJsonRpcIdByteLimit(id: unknown): boolean {
+  if (id === undefined || id === null) return true;
+  if (typeof id === "number") return Number.isFinite(id);
+  if (typeof id === "string") {
+    return Buffer.byteLength(JSON.stringify(id), "utf8") <= MAX_JSON_RPC_ID_BYTES;
+  }
+  return false;
+}
+
 export interface JsonRpcResponse {
   jsonrpc: "2.0";
   id: string | number | null;
@@ -251,6 +262,16 @@ export class ProductionGameMcpJsonRpcServer {
     if (request.id === undefined) {
       return null;
     }
+    if (!isWithinJsonRpcIdByteLimit(request.id)) {
+      return {
+        jsonrpc: "2.0",
+        id: null,
+        error: {
+          code: -32600,
+          message: `JSON-RPC id must be null, a finite number, or a string within ${MAX_JSON_RPC_ID_BYTES} bytes`,
+        },
+      };
+    }
 
     try {
       const toolName = request.method === "tools/call"
@@ -267,6 +288,7 @@ export class ProductionGameMcpJsonRpcServer {
         auth,
         eligibility,
         toolName,
+        request.id ?? null,
       );
       if (request.method === "tools/call" && toolName && eligibility) {
         const descriptor = productionGameMcpTools(auth, eligibility).find(tool => tool.name === toolName);
@@ -320,6 +342,7 @@ export class ProductionGameMcpJsonRpcServer {
     auth: GameMcpAuthContext,
     eligibility: GameMcpEligibilitySnapshot | null | undefined,
     toolName: GameMcpToolName | undefined,
+    requestId: string | number | null,
   ): Promise<unknown> {
     const isProducer = hasScope(auth, "producer");
     if (method === "ping") {
@@ -822,7 +845,7 @@ export class ProductionGameMcpJsonRpcServer {
       }
       if (name === EXPORT_PRODUCER_EVAL_DATASET_TOOL) {
         requireScopes(auth, ["producer"]);
-        return compactContent(await this.readModel.exportProducerEvalDataset(args, auth));
+        return compactContent(await this.readModel.exportProducerEvalDataset(args, auth, { requestId }));
       }
       if (name === "read_producer_season_diagnostics") {
         requireScopes(auth, ["producer"]);

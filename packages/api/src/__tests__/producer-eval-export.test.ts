@@ -19,6 +19,8 @@ import { ProductionGameMcpJsonRpcServer } from "../game-mcp/server.js";
 import { hashAccountEmail } from "../lib/verified-email.js";
 import { createSessionToken } from "../middleware/auth.js";
 import { createAdminRoutes } from "../routes/admin.js";
+import { createMcpRoutes } from "../routes/mcp.js";
+import { listHouseGames } from "../services/house-game-access.js";
 import { storeFields } from "../services/payload-storage.js";
 import { recordProviderSpendForTrace } from "../services/provider-cost-accounting.js";
 import {
@@ -916,6 +918,69 @@ describe("P0-4 pre-summed cost, producer analysis seat identity, and export_prod
     await expect(
       exportProducerEvalDataset(db, { limit: 1 }, { maxResponseBytes: 512 }),
     ).rejects.toMatchObject({ code: "entry_too_large" });
+
+    // Empty pages also enforce the byte budget when request framing exceeds the limit.
+    await expect(
+      exportProducerEvalDataset(
+        db,
+        { gameKind: "werewolf" },
+        { maxResponseBytes: 128, requestId: "empty-page-over-budget" },
+      ),
+    ).rejects.toMatchObject({ code: "entry_too_large" });
+
+    // Verify full HTTP MCP route enforces request-ID byte limits and actual-ID 256 KiB response ceiling.
+    const mcpApp = createMcpRoutes(db, {
+      server,
+      tokenValidator: async () => ({ ok: true, context: PRODUCER_AUTH }),
+    });
+
+    // Empty dataset with oversized 270 KiB string JSON-RPC id is rejected cleanly before dispatch.
+    const oversizedIdHttp = await mcpApp.request("http://127.0.0.1:3000/mcp", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer test-producer",
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: "x".repeat(270_000),
+        method: "tools/call",
+        params: { name: "export_producer_eval_dataset", arguments: { gameKind: "werewolf" } },
+      }),
+    });
+    expect(oversizedIdHttp.status).toBe(400);
+    const oversizedText = await oversizedIdHttp.text();
+    expect(Buffer.byteLength(oversizedText, "utf8")).toBeLessThanOrEqual(EXPORT_PRODUCER_EVAL_MAX_BYTES);
+    expect(JSON.parse(oversizedText)).toMatchObject({
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32600 },
+    });
+
+    // Valid long (900-byte) request ID with real games stays strictly under 256 KiB over HTTP.
+    const longValidId = "r".repeat(900);
+    const longValidHttp = await mcpApp.request("http://127.0.0.1:3000/mcp", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer test-producer",
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: longValidId,
+        method: "tools/call",
+        params: {
+          name: "export_producer_eval_dataset",
+          arguments: { limit: 50, includeSeasonReceipts: true },
+        },
+      }),
+    });
+    expect(longValidHttp.status).toBe(200);
+    const longValidText = await longValidHttp.text();
+    expect(Buffer.byteLength(longValidText, "utf8")).toBeLessThanOrEqual(EXPORT_PRODUCER_EVAL_MAX_BYTES);
+    expect(JSON.parse(longValidText).id).toBe(longValidId);
   });
 
   test("exports nonterminal Werewolf roles/eliminations, rejects corrupt Influence logs, honors canonical manifests, preserves microsecond bounds, and survives malformed timestamps (F-003, F-004, F-005, F-007, F-009, F-010)", async () => {
@@ -1094,7 +1159,7 @@ describe("P0-4 pre-summed cost, producer analysis seat identity, and export_prod
     });
     await insertCanonicalEventRows(db, legacyManifestId, lmEpoch, lmEvents);
 
-    // 5. F-010: Malformed historical createdAt rows alongside valid timestamps.
+    // 5. F-010 + F-013: Malformed historical createdAt rows and UTC-year-10000 offset overflow row.
     await db.insert(schema.games).values([
       {
         id: "eval-malformed-ts-1",
@@ -1114,13 +1179,22 @@ describe("P0-4 pre-summed cost, producer analysis seat identity, and export_prod
         config: JSON.stringify({ modelRouting: gameModelPolicy({}) }),
         createdAt: "2026-02-31T00:00:00Z",
       },
+      {
+        id: "eval-malformed-ts-3-overflow",
+        slug: "eval-malformed-ts-3-overflow",
+        gameKind: "influence",
+        gameKernel: "classic",
+        status: "completed",
+        config: JSON.stringify({ modelRouting: gameModelPolicy({}) }),
+        createdAt: "9999-12-31T23:59:59-01:00",
+      },
     ]);
 
-    // Traverse every page with limit=2 (must not abort on malformed timestamps!).
+    // Traverse every page with limit=1 so cursors originating from undated/malformed/overflow rows are decoded & consumed!
     const exported: ExportProducerEvalDatasetResult["games"] = [];
     let cursor: string | undefined;
-    for (let i = 0; i < 10; i++) {
-      const page = await exportProducerEvalDataset(db, { limit: 2, ...(cursor ? { cursor } : {}) });
+    for (let i = 0; i < 15; i++) {
+      const page = await exportProducerEvalDataset(db, { limit: 1, ...(cursor ? { cursor } : {}) });
       exported.push(...page.games);
       if (!page.nextCursor) break;
       cursor = page.nextCursor;
@@ -1130,6 +1204,30 @@ describe("P0-4 pre-summed cost, producer analysis seat identity, and export_prod
       "eval-inf-corrupt",
       "eval-inf-canonical-manifest",
       "eval-inf-legacy-manifest",
+      "eval-malformed-ts-3-overflow",
+      "eval-malformed-ts-2",
+      "eval-malformed-ts-1",
+    ]);
+
+    // Catalog pagination also traverses the UTC-year-10000 overflow and malformed rows cleanly with limit=1 (F-013).
+    const catalogIds: string[] = [];
+    let catalogCursor: string | undefined;
+    for (let i = 0; i < 15; i++) {
+      const page = await listHouseGames(
+        db,
+        { collection: "producer", limit: 1, cursor: catalogCursor },
+        { userId: PRODUCER_USER_ID, producer: true },
+      );
+      catalogIds.push(...page.games.map((g) => g.slug));
+      if (!page.nextCursor) break;
+      catalogCursor = page.nextCursor;
+    }
+    expect(catalogIds).toEqual([
+      "eval-ww-in-progress",
+      "eval-inf-corrupt",
+      "eval-inf-canonical-manifest",
+      "eval-inf-legacy-manifest",
+      "eval-malformed-ts-3-overflow",
       "eval-malformed-ts-2",
       "eval-malformed-ts-1",
     ]);
@@ -1184,5 +1282,177 @@ describe("P0-4 pre-summed cost, producer analysis seat identity, and export_prod
         createdBefore: "2026-10-25T10:00:00.123456Z",
       }),
     ).rejects.toThrow("createdAfter must not be later than createdBefore");
+  });
+
+  test("aligns unstamped historical kernel/manifest authority and invalid-roster handling across catalog and export (F-006, F-007)", async () => {
+    // 1. Unstamped gameKernel=null with format.* events and omitted roster formatManifest -> LEGACY_FORMAT_MANIFEST in BOTH readers.
+    const unstampedFormatId = randomUUID();
+    await db.insert(schema.games).values({
+      id: unstampedFormatId,
+      slug: "parity-unstamped-format",
+      gameKind: "influence",
+      gameKernel: null,
+      status: "in_progress",
+      config: JSON.stringify({ modelRouting: gameModelPolicy({}) }),
+      createdAt: "2026-10-28T10:00:00.000000Z",
+    });
+    const ufEpoch = await insertOwner(db, unstampedFormatId);
+    let ufTick = Date.parse("2026-10-28T10:00:00.000Z");
+    const ufState = new GameState(
+      [
+        { id: "uf-p1", name: "Atlas" },
+        { id: "uf-p2", name: "Vera" },
+      ],
+      { gameId: unstampedFormatId, now: () => ++ufTick },
+    );
+    ufState.startRound();
+    const ufBaseEvents = ufState.getCanonicalEvents().map((event) => {
+      if (event.type !== "game.roster_initialized") return event;
+      const { formatManifest: _omitted, ...restPayload } = event.payload;
+      return { ...event, payload: restPayload };
+    });
+    const ufEvents = [
+      ...ufBaseEvents,
+      {
+        schemaVersion: 1 as const,
+        payloadVersion: 1 as const,
+        sequence: ufBaseEvents.length + 1,
+        gameId: unstampedFormatId,
+        round: 1,
+        phase: Phase.POWER,
+        type: "format.selected" as const,
+        timestamp: new Date(++ufTick).toISOString(),
+        source: "phase" as const,
+        visibility: "public" as const,
+        sourcePointers: [],
+        payload: {
+          empoweredId: "uf-p1",
+          formatId: "save_or_eliminate" as const,
+        },
+      },
+    ];
+    await insertCanonicalEventRows(db, unstampedFormatId, ufEpoch, ufEvents);
+
+    // 2. Unstamped gameKernel=null with explicit roster formatManifest but NO format.* events -> classic (null manifest) in BOTH readers.
+    const unstampedClassicId = randomUUID();
+    await db.insert(schema.games).values({
+      id: unstampedClassicId,
+      slug: "parity-unstamped-classic",
+      gameKind: "influence",
+      gameKernel: null,
+      status: "in_progress",
+      config: JSON.stringify({
+        modelRouting: gameModelPolicy({}),
+        formatManifest: ["vote_bomb"],
+      }),
+      createdAt: "2026-10-27T10:00:00.000000Z",
+    });
+    await db.insert(schema.gamePlayers).values([
+      {
+        id: "uc-p1",
+        gameId: unstampedClassicId,
+        persona: JSON.stringify({ name: "Atlas", personality: "strategic", personaKey: "strategic" }),
+        modelPreference: "default",
+        agentConfig: "{}",
+        joinedAt: "2026-10-27T09:59:00.000Z",
+      },
+      {
+        id: "uc-p2",
+        gameId: unstampedClassicId,
+        persona: JSON.stringify({ name: "Vera", personality: "deceptive", personaKey: "deceptive" }),
+        modelPreference: "default",
+        agentConfig: "{}",
+        joinedAt: "2026-10-27T09:59:00.000Z",
+      },
+      {
+        // Stale extra DB seat absent from canonical roster (F-006).
+        id: "uc-stale",
+        gameId: unstampedClassicId,
+        persona: JSON.stringify({ name: "Ghost", personality: "honest", personaKey: "honest" }),
+        modelPreference: "default",
+        agentConfig: "{}",
+        joinedAt: "2026-10-27T09:59:00.000Z",
+      },
+    ]);
+    const ucEpoch = await insertOwner(db, unstampedClassicId);
+    const ucState = new GameState(
+      [
+        { id: "uc-p2", name: "Vera" },
+        { id: "uc-p1", name: "Atlas" },
+      ],
+      {
+        gameId: unstampedClassicId,
+        formatManifest: ["vote_bomb"],
+        now: () => Date.parse("2026-10-27T10:00:00.000Z"),
+      },
+    );
+    await insertCanonicalEventRows(db, unstampedClassicId, ucEpoch, ucState.getCanonicalEvents());
+
+    // 3. Stamped format game with tampered/invalid canonical event log AND config formatManifest -> null in BOTH readers (never fall back to config!).
+    const invalidRosterId = randomUUID();
+    await db.insert(schema.games).values({
+      id: invalidRosterId,
+      slug: "parity-invalid-roster",
+      gameKind: "influence",
+      gameKernel: "format",
+      status: "in_progress",
+      config: JSON.stringify({
+        modelRouting: gameModelPolicy({}),
+        formatManifest: ["two_names"],
+      }),
+      createdAt: "2026-10-26T10:00:00.000000Z",
+    });
+    const irEpoch = await insertOwner(db, invalidRosterId);
+    const irState = new GameState(
+      [
+        { id: "ir-p1", name: "Atlas" },
+        { id: "ir-p2", name: "Vera" },
+      ],
+      {
+        gameId: invalidRosterId,
+        formatManifest: ["two_names"],
+        now: () => Date.parse("2026-10-26T10:00:00.000Z"),
+      },
+    );
+    await insertCanonicalEventRows(db, invalidRosterId, irEpoch, irState.getCanonicalEvents());
+    await db
+      .update(schema.gameEvents)
+      .set({ eventHash: `sha256:${"f".repeat(64)}` })
+      .where(eq(schema.gameEvents.gameId, invalidRosterId));
+
+    const [catalogAll, catalogLegacyFilter, catalogBombFilter, catalogTwoNamesFilter, exportAll] = await Promise.all([
+      listHouseGames(db, { collection: "producer", limit: 20 }, { userId: PRODUCER_USER_ID, producer: true }),
+      listHouseGames(db, { collection: "producer", formatId: "save_or_eliminate", limit: 20 }, { userId: PRODUCER_USER_ID, producer: true }),
+      listHouseGames(db, { collection: "producer", formatId: "vote_bomb", limit: 20 }, { userId: PRODUCER_USER_ID, producer: true }),
+      listHouseGames(db, { collection: "producer", formatId: "two_names", limit: 20 }, { userId: PRODUCER_USER_ID, producer: true }),
+      exportProducerEvalDataset(db, { limit: 20 }),
+    ]);
+
+    const catalogManifestBySlug = Object.fromEntries(
+      catalogAll.games.map((g) => [g.slug, g.formatManifest]),
+    );
+    const exportManifestBySlug = Object.fromEntries(
+      exportAll.games.map((g) => [g.slug, g.formatManifest]),
+    );
+
+    expect(catalogManifestBySlug).toEqual({
+      "parity-unstamped-format": [...LEGACY_FORMAT_MANIFEST],
+      "parity-unstamped-classic": null,
+      "parity-invalid-roster": null,
+    });
+    expect(exportManifestBySlug).toEqual(catalogManifestBySlug);
+
+    // Format filters in catalog match the exact canonical authority.
+    expect(catalogLegacyFilter.games.map((g) => g.slug)).toEqual(["parity-unstamped-format"]);
+    expect(catalogBombFilter.games.map((g) => g.slug)).toEqual(["parity-unstamped-format"]);
+    expect(catalogTwoNamesFilter.games).toEqual([]);
+
+    // F-006: Exported castSize and seats match canonical roster exclusively (no uc-stale ghost seat).
+    const ucExport = exportAll.games.find((g) => g.slug === "parity-unstamped-classic")!;
+    expect(ucExport.castSize).toBe(2);
+    expect(ucExport.seats.map((s) => ({ id: s.id, seatOrder: s.seatOrder }))).toEqual([
+      { id: "uc-p2", seatOrder: 0 },
+      { id: "uc-p1", seatOrder: 1 },
+    ]);
   });
 });

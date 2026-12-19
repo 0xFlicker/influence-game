@@ -1,10 +1,7 @@
 import { and, asc, eq, inArray, or, sql, type SQL } from "drizzle-orm";
 import {
   buildCompletedGameResultsSummary,
-  formatManifestFromCanonicalEvents,
-  LEGACY_FORMAT_MANIFEST,
   Phase,
-  resolveFormatManifest,
   resolveGameKernel,
   retrospectiveProgress,
   type CanonicalGameEvent,
@@ -27,6 +24,7 @@ import {
   safeGameCreatedAtTsSql,
 } from "./game-timestamp-filter.js";
 import { HouseInspectionError, houseGameVisibility } from "./house-game-access.js";
+import { resolveInfluenceKernelAndFormatManifest } from "./influence-manifest-authority.js";
 import {
   extractInfluenceRosterPlayers,
   loadGameEvalSeatsMap,
@@ -152,6 +150,8 @@ interface EvalExportCursorPayload {
 export interface ExportProducerEvalDatasetOptions {
   /** Override the hard serialized MCP JSON-RPC response byte ceiling (defaults to 256 KiB). */
   maxResponseBytes?: number;
+  /** Actual JSON-RPC request ID to account for exact response envelope framing. */
+  requestId?: string | number | null;
 }
 
 function optionalTrimmedString(
@@ -331,7 +331,7 @@ export function decodeEvalExportCursor(
   };
 }
 
-function parseConfigObject(raw: string): Record<string, unknown> {
+function parseConfigObject(raw: string): Record<string, unknown> | null {
   try {
     const parsed: unknown = JSON.parse(raw);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
@@ -339,43 +339,6 @@ function parseConfigObject(raw: string): Record<string, unknown> {
     }
   } catch {
     // Ignore corrupt legacy config JSON.
-  }
-  return {};
-}
-
-function resolveEvalFormatManifest(input: {
-  gameKind: "influence" | "werewolf";
-  gameKernel: "classic" | "format" | null;
-  status: GameStatus;
-  persistedEventsStatus: PersistedGameEventsRead["status"] | null;
-  canonicalEvents: readonly CanonicalGameEvent[] | null;
-  config: Record<string, unknown>;
-}): LaunchFormatId[] | null {
-  if (input.gameKind !== "influence" || input.gameKernel === "classic") return null;
-  if (
-    input.canonicalEvents
-    && input.canonicalEvents.some((event) => event.type === "game.roster_initialized")
-  ) {
-    try {
-      return formatManifestFromCanonicalEvents(input.canonicalEvents);
-    } catch {
-      return null;
-    }
-  }
-  if (input.persistedEventsStatus === "invalid") {
-    return null;
-  }
-  if (input.status === "waiting" || input.persistedEventsStatus === "empty") {
-    if (input.config.formatManifest !== undefined) {
-      try {
-        return resolveFormatManifest(input.config.formatManifest);
-      } catch {
-        return null;
-      }
-    }
-    if (input.gameKernel === "format") {
-      return resolveFormatManifest(LEGACY_FORMAT_MANIFEST);
-    }
   }
   return null;
 }
@@ -670,16 +633,17 @@ function deriveWerewolfOutcome(
 
 /**
  * Measure the full serialized MCP JSON-RPC response size matching server.ts compactContent,
- * including both structuredContent and the compact text content block plus JSON-RPC framing.
+ * including both structuredContent, the compact text content block, and the actual JSON-RPC ID.
  */
 export function estimateExportMcpResponseBytes(
   payload: ExportProducerEvalDatasetResult,
+  requestId: string | number | null = "00000000-0000-0000-0000-000000000000",
 ): number {
   const compactText = JSON.stringify(payload);
   return Buffer.byteLength(
     JSON.stringify({
       jsonrpc: "2.0",
-      id: "00000000-0000-0000-0000-000000000000",
+      id: requestId,
       result: {
         structuredContent: payload,
         content: [{ type: "text", text: compactText }],
@@ -695,9 +659,17 @@ function fitGamesToByteBudget(
   hasMoreFromQuery: boolean,
   filters: ExportProducerEvalDatasetFilters,
   maxResponseBytes: number,
+  requestId?: string | number | null,
 ): ExportProducerEvalDatasetResult {
+  const effectiveLimit =
+    requestId !== undefined
+      ? maxResponseBytes
+      : maxResponseBytes === EXPORT_PRODUCER_EVAL_MAX_BYTES
+        ? EXPORT_PRODUCER_EVAL_MAX_BYTES - EXPORT_PRODUCER_EVAL_ENVELOPE_HEADROOM_BYTES
+        : maxResponseBytes;
+
   if (candidates.length === 0) {
-    return {
+    const emptyPayload: ExportProducerEvalDatasetResult = {
       schemaVersion: 1,
       games: [],
       nextCursor: null,
@@ -705,11 +677,14 @@ function fitGamesToByteBudget(
       pageCount: 0,
       filters,
     };
+    if (estimateExportMcpResponseBytes(emptyPayload, requestId) > effectiveLimit) {
+      throw new HouseInspectionError(
+        "entry_too_large",
+        `Empty eval dataset response exceeds the ${maxResponseBytes}-byte MCP response ceiling`,
+      );
+    }
+    return emptyPayload;
   }
-
-  const effectiveLimit = maxResponseBytes === EXPORT_PRODUCER_EVAL_MAX_BYTES
-    ? EXPORT_PRODUCER_EVAL_MAX_BYTES - EXPORT_PRODUCER_EVAL_ENVELOPE_HEADROOM_BYTES
-    : maxResponseBytes;
 
   for (let count = candidates.length; count >= 1; count--) {
     const games = candidates.slice(0, count);
@@ -731,7 +706,7 @@ function fitGamesToByteBudget(
       pageCount: games.length,
       filters,
     };
-    if (estimateExportMcpResponseBytes(payload) <= effectiveLimit) {
+    if (estimateExportMcpResponseBytes(payload, requestId) <= effectiveLimit) {
       return payload;
     }
   }
@@ -824,14 +799,7 @@ export async function exportProducerEvalDataset(
   const hasMoreFromQuery = fetchedRows.length > input.limit;
   const pageRows = fetchedRows.slice(0, input.limit);
   if (pageRows.length === 0) {
-    return {
-      schemaVersion: 1,
-      games: [],
-      nextCursor: null,
-      hasMore: false,
-      pageCount: 0,
-      filters,
-    };
+    return fitGamesToByteBudget([], [], false, filters, maxResponseBytes, options.requestId);
   }
 
   const pageGameIds = pageRows.map((row) => row.id);
@@ -1015,10 +983,9 @@ export async function exportProducerEvalDataset(
     const seatNamesById = new Map(loadedSeats.map((seat) => [seat.id, seat.name]));
 
     let gameKernel: "classic" | "format" | null = null;
+    let formatManifest: LaunchFormatId[] | null = null;
     let roundsPlayed: number | null = null;
     let winner: EvalDatasetGameWinner | null = null;
-    let canonicalInfluenceEvents: readonly CanonicalGameEvent[] | null = null;
-    let persistedInfluenceStatus: PersistedGameEventsRead["status"] | null = null;
     let seats: EvalDatasetSeat[];
 
     if (gameKind === "werewolf") {
@@ -1057,17 +1024,21 @@ export async function exportProducerEvalDataset(
     } else {
       const legacyResult = legacyResultByGameId.get(row.id);
       const persisted = persistedInfluenceEventsByGameId.get(row.id);
-      persistedInfluenceStatus = persisted?.status ?? "empty";
       const infOutcome = deriveInfluenceOutcome(
         { status: row.status, gameKernel: row.gameKernel },
         persisted,
         legacyResult,
         seatNamesById,
       );
-      gameKernel = infOutcome.gameKernel;
+      const kernelAndManifest = resolveInfluenceKernelAndFormatManifest({
+        storedGameKernel: row.gameKernel,
+        parsedConfig: config,
+        persistedEvents: persisted,
+      });
+      gameKernel = kernelAndManifest.gameKernel;
+      formatManifest = kernelAndManifest.formatManifest;
       roundsPlayed = infOutcome.roundsPlayed;
       winner = infOutcome.winner;
-      canonicalInfluenceEvents = infOutcome.canonicalEvents;
       seats = loadedSeats.map((seat) => {
         const sOutcome = infOutcome.seatOutcomes.get(seat.id);
         return {
@@ -1161,14 +1132,7 @@ export async function exportProducerEvalDataset(
       visibility: houseGameVisibility(row),
       seasonId: row.seasonId,
       trackType: row.trackType,
-      formatManifest: resolveEvalFormatManifest({
-        gameKind,
-        gameKernel,
-        status: row.status,
-        persistedEventsStatus: persistedInfluenceStatus,
-        canonicalEvents: canonicalInfluenceEvents,
-        config,
-      }),
+      formatManifest,
       castSize: seats.length,
       roundsPlayed,
       createdAt: row.createdAt,
@@ -1189,5 +1153,6 @@ export async function exportProducerEvalDataset(
     hasMoreFromQuery,
     filters,
     maxResponseBytes,
+    options.requestId,
   );
 }

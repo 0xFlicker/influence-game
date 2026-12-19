@@ -764,8 +764,17 @@ describe("readGameModelRouting P0-3 seat identity and Werewolf House-fill integr
         },
       ]);
     }
+    // Insert a stale extra game_players row on the started game that is NOT in the canonical roster.
+    await db.insert(schema.gamePlayers).values({
+      id: `${startedGameId}-seat-stale`,
+      gameId: startedGameId,
+      persona: JSON.stringify({ name: "Stale Ghost", personality: "honest", personaKey: "honest" }),
+      modelPreference: "default",
+      agentConfig: "{}",
+      joinedAt: tiedJoinedAt,
+    });
 
-    // Canonical roster order deliberately reverses DB ID order: c, a, b.
+    // Canonical roster order deliberately reverses DB ID order: c, a, b (and excludes seat-stale).
     const ownerEpoch = await insertOwner(db, startedGameId);
     const state = new GameState(
       [
@@ -787,6 +796,7 @@ describe("readGameModelRouting P0-3 seat identity and Werewolf House-fill integr
       { id: `${startedGameId}-seat-a`, seatOrder: 1 },
       { id: `${startedGameId}-seat-b`, seatOrder: 2 },
     ]);
+    expect(loaded.get(startedGameId)?.seats.some((seat) => seat.id.endsWith("-seat-stale"))).toBe(false);
     expect(loaded.get(waitingGameId)?.seats.map((seat) => ({ id: seat.id, seatOrder: seat.seatOrder }))).toEqual([
       { id: `${waitingGameId}-seat-a`, seatOrder: 0 },
       { id: `${waitingGameId}-seat-b`, seatOrder: 1 },
