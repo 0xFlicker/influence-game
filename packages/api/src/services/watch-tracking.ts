@@ -1044,26 +1044,40 @@ async function runWithConcurrency<T>(
   );
 }
 
-async function withDeadline<T>(promise: Promise<T>, deadlineMs: number): Promise<T> {
+/**
+ * Runs an async/thenable factory under an absolute epoch-ms deadline.
+ *
+ * Checks the deadline before invoking `start()` (0 executions if already expired) and
+ * wraps the returned `PromiseLike` (including lazy Drizzle `QueryPromise` builders whose
+ * `.then()`/`.catch()` re-executes SQL) into a single native `Promise` once so timeout
+ * cleanup can never trigger a second execution.
+ */
+export async function runWithDeadline<T>(
+  start: () => PromiseLike<T>,
+  deadlineMs: number,
+): Promise<T> {
   const remainingMs = deadlineMs - Date.now();
   if (remainingMs <= 0) {
-    // Attach a noop rejection handler so abandoning an already-started promise never triggers unhandledRejection.
-    void promise.catch(() => {});
     throw new WatchBudgetExceededError();
   }
+  const nativePromise = new Promise<T>((resolve, reject) => {
+    try {
+      start().then(resolve, reject);
+    } catch (error) {
+      reject(error);
+    }
+  });
+  // Absorb late rejections on the native Promise itself (never re-invoking the lazy thenable).
+  void nativePromise.catch(() => {});
+
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
-      promise,
+      nativePromise,
       new Promise<never>((_resolve, reject) => {
         timer = setTimeout(() => reject(new WatchBudgetExceededError()), remainingMs);
       }),
     ]);
-  } catch (error) {
-    if (error instanceof WatchBudgetExceededError) {
-      void promise.catch(() => {});
-    }
-    throw error;
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
@@ -1075,10 +1089,9 @@ async function withDeadline<T>(promise: Promise<T>, deadlineMs: number): Promise
  * immediately upon aggregate sync, independent of pending `DIRTY_REACTIONS`), using
  * batched DynamoDB `BatchGetItem` reads, bulk version-fenced PostgreSQL upserts, and
  * bounded-concurrency conditional acknowledgements. Propagates an absolute wall-clock
- * deadline (`deadlineMs = startedAtMs + maxDurationMs`) into every request, retry, and
- * acknowledgement wave so even a single slow/throttled page cannot exceed the HTTP
- * request budget and instead hands off unfinished entries to resumable background
- * `watch_state_flush` jobs.
+ * deadline (`totalDeadlineMs = startedAtMs + maxDurationMs`), reserving dispatch room
+ * for background handoff so every DynamoDB request, SQL query, acknowledgement wave,
+ * and SQS enqueue stays strictly within `maxDurationMs`.
  */
 export async function flushDirtyWatchStatsForAdminBestEffort(
   db: DrizzleDB,
@@ -1110,7 +1123,11 @@ export async function flushDirtyWatchStatsForAdminBestEffort(
   }
 
   const startedAtMs = Date.now();
-  const deadlineMs = startedAtMs + maxDurationMs;
+  const totalDeadlineMs = startedAtMs + maxDurationMs;
+  const enqueueReserveMs = enqueueBackgroundDrain
+    ? Math.min(1_000, Math.floor(maxDurationMs * 0.25))
+    : 0;
+  const deadlineMs = Math.max(startedAtMs + 1, totalDeadlineMs - enqueueReserveMs);
   let flushedGames = 0;
   let clearedStats = 0;
   let drained = true;
@@ -1123,6 +1140,8 @@ export async function flushDirtyWatchStatsForAdminBestEffort(
   try {
     if (transport.listDirtyStatsGames && transport.clearDirtyStatsGameIfUnchanged) {
       let cursor: string | undefined = options.afterGameId?.trim() || undefined;
+      const listDirtyStats = transport.listDirtyStatsGames;
+      const clearDirtyStats = transport.clearDirtyStatsGameIfUnchanged;
       while (true) {
         const pageStartCursor = cursor;
         if (Date.now() >= deadlineMs) {
@@ -1134,8 +1153,8 @@ export async function flushDirtyWatchStatsForAdminBestEffort(
 
         let listed: Awaited<ReturnType<NonNullable<CloudWatchStateTransport["listDirtyStatsGames"]>>>;
         try {
-          listed = await withDeadline(
-            transport.listDirtyStatsGames(pageSize + 1, cursor, { deadlineMs }),
+          listed = await runWithDeadline(
+            () => listDirtyStats(pageSize + 1, cursor, { deadlineMs }),
             deadlineMs,
           );
         } catch (error) {
@@ -1167,11 +1186,12 @@ export async function flushDirtyWatchStatsForAdminBestEffort(
         const ids = pageItems.map((entry) => entry.gameId);
         let existingRows: Array<{ id: string }>;
         try {
-          existingRows = await withDeadline(
-            db
-              .select({ id: schema.games.id })
-              .from(schema.games)
-              .where(inArray(schema.games.id, ids)),
+          existingRows = await runWithDeadline(
+            () =>
+              db
+                .select({ id: schema.games.id })
+                .from(schema.games)
+                .where(inArray(schema.games.id, ids)),
             deadlineMs,
           );
         } catch (error) {
@@ -1193,10 +1213,11 @@ export async function flushDirtyWatchStatsForAdminBestEffort(
         const failedReadIds = new Set<string>();
         if (existingEntries.length > 0) {
           const existingIds = existingEntries.map((entry) => entry.gameId);
-          if (transport.readGameStatsBatch) {
+          const readStatsBatch = transport.readGameStatsBatch;
+          if (readStatsBatch) {
             try {
-              const batched = await withDeadline(
-                transport.readGameStatsBatch(existingIds, { deadlineMs }),
+              const batched = await runWithDeadline(
+                () => readStatsBatch(existingIds, { deadlineMs }),
                 deadlineMs,
               );
               for (const [gameId, stats] of batched) {
@@ -1224,8 +1245,8 @@ export async function flushDirtyWatchStatsForAdminBestEffort(
                 return;
               }
               try {
-                const stats = await withDeadline(
-                  transport.readGameStats(gameId, { deadlineMs }),
+                const stats = await runWithDeadline(
+                  () => transport.readGameStats(gameId, { deadlineMs }),
                   deadlineMs,
                 );
                 if (stats) statsMap.set(gameId, stats);
@@ -1269,21 +1290,22 @@ export async function flushDirtyWatchStatsForAdminBestEffort(
           }
           if (valuesToUpsert.length > 0) {
             try {
-              await withDeadline(
-                db
-                  .insert(schema.gameWatchStats)
-                  .values(valuesToUpsert)
-                  .onConflictDoUpdate({
-                    target: schema.gameWatchStats.gameId,
-                    set: {
-                      viewCount: sql`GREATEST(${schema.gameWatchStats.viewCount}, excluded.view_count)`,
-                      upReactionCount: sql`excluded.up_reaction_count`,
-                      downReactionCount: sql`excluded.down_reaction_count`,
-                      statsVersion: sql`excluded.stats_version`,
-                      updatedAt: sql`GREATEST(${schema.gameWatchStats.updatedAt}, excluded.updated_at)`,
-                    },
-                    where: sql`${schema.gameWatchStats.statsVersion} <= excluded.stats_version`,
-                  }),
+              await runWithDeadline(
+                () =>
+                  db
+                    .insert(schema.gameWatchStats)
+                    .values(valuesToUpsert)
+                    .onConflictDoUpdate({
+                      target: schema.gameWatchStats.gameId,
+                      set: {
+                        viewCount: sql`GREATEST(${schema.gameWatchStats.viewCount}, excluded.view_count)`,
+                        upReactionCount: sql`excluded.up_reaction_count`,
+                        downReactionCount: sql`excluded.down_reaction_count`,
+                        statsVersion: sql`excluded.stats_version`,
+                        updatedAt: sql`GREATEST(${schema.gameWatchStats.updatedAt}, excluded.updated_at)`,
+                      },
+                      where: sql`${schema.gameWatchStats.statsVersion} <= excluded.stats_version`,
+                    }),
                 deadlineMs,
               );
               flushedGames += valuesToUpsert.length;
@@ -1311,7 +1333,6 @@ export async function flushDirtyWatchStatsForAdminBestEffort(
             ]
           : orphanEntries;
 
-        const clearFn = transport.clearDirtyStatsGameIfUnchanged;
         let ackBudgetExpired = false;
         await runWithConcurrency(entriesToAck, ackConcurrency, async (entry) => {
           if (ackBudgetExpired || Date.now() >= deadlineMs) {
@@ -1320,8 +1341,8 @@ export async function flushDirtyWatchStatsForAdminBestEffort(
             return;
           }
           try {
-            const cleared = await withDeadline(
-              clearFn(entry.gameId, entry.dirtyToken, { deadlineMs }),
+            const cleared = await runWithDeadline(
+              () => clearDirtyStats(entry.gameId, entry.dirtyToken, { deadlineMs }),
               deadlineMs,
             );
             if (cleared) clearedStats++;
@@ -1375,13 +1396,14 @@ export async function flushDirtyWatchStatsForAdminBestEffort(
         }
         let outcome: Awaited<ReturnType<typeof flushDirtyWatchStateToPostgres>>;
         try {
-          outcome = await withDeadline(
-            flushDirtyWatchStateToPostgres(db, {
-              limit: pageSize,
-              afterGameId: cursor,
-              includeReactions: false,
-              transport,
-            }),
+          outcome = await runWithDeadline(
+            () =>
+              flushDirtyWatchStateToPostgres(db, {
+                limit: pageSize,
+                afterGameId: cursor,
+                includeReactions: false,
+                transport,
+              }),
             deadlineMs,
           );
         } catch (error) {
@@ -1425,24 +1447,30 @@ export async function flushDirtyWatchStatsForAdminBestEffort(
     const usesDirtyStats = Boolean(
       transport.listDirtyStatsGames && transport.clearDirtyStatsGameIfUnchanged,
     );
-    backgroundDrainScheduled = await enqueueAsyncJobIfConfigured(
-      "watch_state_flush",
-      usesDirtyStats ? "dirty_stats" : "backlog",
-      {
-        delaySeconds: 0,
-        payload: {
-          ...(usesDirtyStats ? { statsOnly: true } : {}),
-          ...(nextCursor ? { afterGameId: nextCursor } : {}),
-          ...(hadRetained ? { wrapRequired: true } : {}),
-        },
-      },
-    ).catch((error) => {
+    try {
+      backgroundDrainScheduled = await runWithDeadline(
+        () =>
+          enqueueAsyncJobIfConfigured(
+            "watch_state_flush",
+            usesDirtyStats ? "dirty_stats" : "backlog",
+            {
+              delaySeconds: 0,
+              payload: {
+                ...(usesDirtyStats ? { statsOnly: true } : {}),
+                ...(nextCursor ? { afterGameId: nextCursor } : {}),
+                ...(hadRetained ? { wrapRequired: true } : {}),
+              },
+            },
+          ),
+        totalDeadlineMs,
+      );
+    } catch (error) {
+      backgroundDrainScheduled = false;
       console.warn(
-        "[watch-tracking] Failed to schedule background dirty stats drain:",
+        "[watch-tracking] Failed to schedule background dirty stats drain within budget:",
         error instanceof Error ? error.message : String(error),
       );
-      return false;
-    });
+    }
   }
 
   return {

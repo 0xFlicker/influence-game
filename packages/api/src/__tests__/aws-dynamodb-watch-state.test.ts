@@ -9,6 +9,7 @@ import {
   WatchReactionCapExceededError,
   WatchUserDeletedError,
 } from "../lib/aws-dynamodb-watch-state.js";
+import { runWithDeadline } from "../services/watch-tracking.js";
 
 const MOCK_CREDS = async () => ({
   accessKeyId: "AKIAIOSFODNN7EXAMPLE",
@@ -1438,5 +1439,38 @@ describe("DynamoDB watch state transport", () => {
       boundedTransport.listDirtyStatsGames!(50, undefined, { deadlineMs: Date.now() - 1 }),
     ).rejects.toThrow(WatchBudgetExceededError);
     expect(slowAttempts).toBe(1);
+  });
+
+  test("runWithDeadline invokes lazy PromiseLike builders at most once on timeout and zero times when expired", async () => {
+    // Mimics Drizzle QueryPromise whose .then() triggers a fresh execute() on every call.
+    let executions = 0;
+    const makeLazyQuery = (delayMs: number, shouldReject = false): PromiseLike<string> => ({
+      then<TResult1 = string, TResult2 = never>(
+        onfulfilled?: ((value: string) => TResult1 | PromiseLike<TResult1>) | null,
+        onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
+      ): PromiseLike<TResult1 | TResult2> {
+        executions += 1;
+        return new Promise<string>((resolve, reject) => {
+          setTimeout(() => {
+            if (shouldReject) reject(new Error("late db failure"));
+            else resolve("ok");
+          }, delayMs);
+        }).then(onfulfilled, onrejected);
+      },
+    });
+
+    // Already expired deadline must never invoke the factory or .then().
+    await expect(
+      runWithDeadline(() => makeLazyQuery(10), Date.now() - 1),
+    ).rejects.toThrow(WatchBudgetExceededError);
+    expect(executions).toBe(0);
+
+    // Timeout on a slow rejecting lazy builder invokes .then() EXACTLY ONCE (no double-execution
+    // from timeout cleanup, and late rejection is absorbed cleanly on the wrapped native Promise).
+    await expect(
+      runWithDeadline(() => makeLazyQuery(60, true), Date.now() + 15),
+    ).rejects.toThrow(WatchBudgetExceededError);
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    expect(executions).toBe(1);
   });
 });
