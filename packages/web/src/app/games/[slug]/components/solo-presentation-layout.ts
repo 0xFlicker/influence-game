@@ -86,12 +86,52 @@ export function layoutSoloPresentation(width: number, height: number, imageWidth
 
     // Portrait / narrow views keep the full-body speaker horizontally centered on the floor
     // with the speech bubble right above their head and a downward caret aimed at their face.
+    // When stacking speech above would crush the character on a short, narrow stage (e.g. 360x240),
+    // keep the player tall on the floor and anchor the speech bubble below their head over their
+    // lower body with an upward caret instead.
     const gap = 12;
     const textWidth = Math.max(0, width - margin * 2);
     const minimumBubble = Math.min(136, Math.max(0, available - 84));
     const reservedBubbleHeight = showSpeech ? Math.max(0, Math.min(speechHeight, Math.max(available * .36, minimumBubble))) : 0;
     const artWidth = Math.max(0, width - margin * 2);
     const artHeight = Math.max(0, available - margin - floorPad - (showSpeech ? reservedBubbleHeight + gap : 0));
+
+    if (showSpeech && artHeight < 120 && fullH > artHeight) {
+      const h = fullH, w = fullW;
+      const image: SceneFrame = { left: (width - w) / 2, top: Math.max(topBound, bottomBound - floorPad - h), width: w, height: h };
+      const headFrame: SceneFrame = {
+        left: image.left + w * measured.x,
+        top: image.top + h * measured.y,
+        width: w * measured.width,
+        height: h * measured.height,
+      };
+      const headX = headFrame.left + headFrame.width / 2;
+      const headY = headFrame.top + headFrame.height / 2;
+      const underBottomMargin = Math.min(margin, 8);
+      const underTopMin = headFrame.top + headFrame.height + 10;
+      const underSpace = bottomBound - underBottomMargin - underTopMin;
+      if (underSpace >= 64) {
+        const bubbleHeight = Math.max(0, Math.min(speechHeight, underSpace));
+        const bubble: SceneFrame = {
+          left: margin,
+          top: bottomBound - underBottomMargin - bubbleHeight,
+          width: textWidth,
+          height: bubbleHeight,
+        };
+        return {
+          image,
+          bubble,
+          above: false,
+          beside: false,
+          headFrame,
+          headCenterX: headX,
+          headCenterY: headY,
+          tailLeft: Math.max(16, Math.min(textWidth - 16, headX - bubble.left)),
+          tailTop: Math.max(16, Math.min(bubbleHeight - 16, headY - bubble.top)),
+        };
+      }
+    }
+
     const h = Math.min(artHeight, artWidth / ratio), w = h * ratio;
     const image: SceneFrame = { left: (width - w) / 2, top: Math.max(topBound, bottomBound - floorPad - h), width: w, height: h };
     const headFrame: SceneFrame = {

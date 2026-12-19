@@ -1,5 +1,6 @@
 import type {ExportCue} from "./cues";
 import {werewolfPortraitRoom} from "../../components/games/werewolf/werewolf-room-presentation";
+import {eliminationStageActorId} from "../../components/watch/stage-dissolve";
 
 /** Context is computed from selected pictures, never mutable React render history. */
 export function exportRoomContext(cue: ExportCue | undefined) {
@@ -54,6 +55,16 @@ export function exportContinuedActor(current: ExportCue, previous?: ExportCue): 
   const formatActor = unifiedFormatSelectionActor(current);
   if (formatActor && formatActor === unifiedFormatSelectionActor(previous)) {
     return formatActor;
+  }
+  const prevEliminationActor = previous?.picture.kind === "influence" ? eliminationStageActorId(previous.picture.beat) : null;
+  if (
+    prevEliminationActor
+    && current.picture.kind === "influence"
+    && current.picture.beat?.kind === "portrait"
+    && current.picture.beat.purpose === "Farewell"
+    && current.picture.beat.player.id === prevEliminationActor
+  ) {
+    return prevEliminationActor;
   }
   if (previous?.picture.kind !== "thinking" || current.picture.kind === "thinking"
     || JSON.stringify(current.source) !== JSON.stringify(previous.source)) return null;

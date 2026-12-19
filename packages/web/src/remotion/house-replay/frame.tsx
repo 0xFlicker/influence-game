@@ -5,6 +5,7 @@ import {resultRoom} from "../../app/games/[slug]/components/influence-rooms";
 import {exportContinuedActor,exportPreviousSpeaker} from "../../lib/replay-export/room-continuity";
 import {HouseNarration, narrationWindow} from "../../components/watch/house-narration";
 import {SafetyChain} from "../../app/games/[slug]/components/safety-chain";
+import {NomineeSelection} from "../../app/games/[slug]/components/nominee-selection";
 import {WerewolfOpeningFrame} from "../../components/games/werewolf/werewolf-opening-frame";
 import {InfluenceOpeningFrame} from "../../app/games/[slug]/components/influence-opening-frame";
 import type {OpeningVideoProps} from "../../components/watch/opening-browser-video";
@@ -24,10 +25,12 @@ import {
 } from "remotion";
 import { WerewolfContentFrame, WerewolfHouseLayout } from "../../components/games/werewolf/werewolf-watch-stage";
 import {WerewolfTransformationStage} from "../../components/games/werewolf/werewolf-transformation-stage";
-import { VisualPresentationFrame, hasInlineHouseMessage, presentationBeatOwnsBackdrop } from "../../app/games/[slug]/components/visual-presentation";
+import { VisualPresentationFrame, extractEliminationCardSpec, hasInlineHouseMessage, presentationBeatOwnsBackdrop } from "../../app/games/[slug]/components/visual-presentation";
+import { EliminationOverlayCard } from "../../app/games/[slug]/components/elimination-stage";
+import { eliminationHandoffOpacity } from "../../components/watch/stage-dissolve";
 import { FormatPresentation, formatPresentationOwnsBackdrop } from "../../app/games/[slug]/components/format-presentation";
 import { FitPresentation } from "../../app/games/[slug]/components/fit-presentation";
-import { SceneThinkingProvider } from "../../components/watch/watch-thinking";
+import { SceneThinkingProvider, useSceneThinking } from "../../components/watch/watch-thinking";
 import { SampledStageProvider } from "../../components/watch/sampled-stage";
 import { sampleTiming } from "../../lib/replay-export/timing";
 import {
@@ -191,7 +194,7 @@ export function ReplayFrame({
             >
               {cue.activeFormatId && <ActiveFormatOverlay formatId={cue.activeFormatId} />}
               {picture.kind === "influence" && picture.cue.resultsPresentation && !(picture.beat ? presentationBeatOwnsBackdrop(picture.beat) : picture.cue.source === "format" ? formatPresentationOwnsBackdrop(picture.cue, false) : false) && <div className="absolute inset-0 -z-10"><RoomBackdrop source={resultRoom(picture.cue.phase)} resilient /></div>}
-              {picture.kind === "influence-opening" ? <InfluenceOpeningFrame {...picture} elapsedMs={sample.elapsedMs} reduced={data.reducedMotion} video={renderOpeningVideo} /> : picture.kind === "thinking" ? <ThinkingFrame picture={picture} elapsedMs={sample.elapsedMs} reduced={data.reducedMotion} /> : picture.kind === "werewolf-opening" ? <WerewolfOpeningFrame cue={picture.cue} elapsedMs={sample.elapsedMs} reduced={data.reducedMotion} video={renderOpeningVideo} /> : picture.kind === "werewolf" ? (
+              {picture.kind === "influence-opening" ? <InfluenceOpeningFrame {...picture} elapsedMs={sample.elapsedMs} reduced={data.reducedMotion} video={renderOpeningVideo} /> : picture.kind === "thinking" ? <ThinkingFrame picture={picture} previous={previous} elapsedMs={sample.elapsedMs} reduced={data.reducedMotion} /> : picture.kind === "werewolf-opening" ? <WerewolfOpeningFrame cue={picture.cue} elapsedMs={sample.elapsedMs} reduced={data.reducedMotion} video={renderOpeningVideo} /> : picture.kind === "werewolf" ? (
                 <WerewolfHouseLayout cue={picture.cue} previousCue={previous?.picture.kind === "werewolf" ? previous.picture.cue : undefined} previousScene={previous?.picture.kind === "werewolf" ? previous.picture.scene : null} elapsed={sample.elapsedMs} reduced={data.reducedMotion} narration={houseWindow} logoUrl={staticFile("logo.png")}>
                 <WerewolfContentFrame
                   compactResults
@@ -275,12 +278,14 @@ export function ReplayFrame({
 }
 
 /** Actor and scene context contain no omitted response payload. */
-function ThinkingFrame({picture, elapsedMs: sourceElapsedMs, reduced}: {
+function ThinkingFrame({picture, previous, elapsedMs: sourceElapsedMs, reduced}: {
   picture: Extract<ExportCue["picture"], {kind: "thinking"}>;
+  previous?: ExportCue;
   elapsedMs: number;
   reduced: boolean;
 }) {
   const actor = picture.actor;
+  const thought = useSceneThinking();
   const soloStage = useRef<HTMLDivElement>(null);
   const [soloHeight,setSoloHeight] = useState(0);
   useLayoutEffect(() => {
@@ -297,6 +302,7 @@ function ThinkingFrame({picture, elapsedMs: sourceElapsedMs, reduced}: {
     return <WerewolfTransformationStage wolves={transformation.wolves} elapsed={sourceElapsedMs} reduced={reduced} />;
   const elapsedMs = sourceElapsedMs - (transformation?.durationMs ?? 0);
   if (picture.chain) return <SafetyChain beat={picture.chain} elapsedMs={elapsedMs} reducedMotion={reduced} />;
+  if (picture.nomineeSelection) return <NomineeSelection beat={picture.nomineeSelection} elapsedMs={elapsedMs} reducedMotion={reduced} controlsInset={0} />;
   if (picture.room) return <PortraitRoom paginateLargeCast={picture.room.paginateLargeCast} beat={{kind:"portrait-room",roomNumber:picture.room.number,roomLabel:picture.room.label,
     participants:picture.room.players,speech:{id:actor.id,playerId:actor.id,speaker:actor.name,text:""}}}
     backgroundUrl={picture.room.backgroundUrl} floorPerspective={picture.room.floorPerspective}
@@ -307,10 +313,26 @@ function ThinkingFrame({picture, elapsedMs: sourceElapsedMs, reduced}: {
   if (picture.scene) return <VisualSceneView scene={picture.scene} speech={null}
     focusPlayerId={actor.id} focusActor={actor} elapsedMs={elapsedMs} reducedMotion={reduced} controlsInset={0} fitShortThought={Boolean(transformation)} />;
   if (picture.diaryFraming) return <StandardDiaryThinkingStage actor={actor} elapsedMs={elapsedMs} reducedMotion={reduced} controlsInset={0} />;
+  const previousElimination = previous?.picture.kind === "influence" ? extractEliminationCardSpec(previous.picture.beat) : null;
+  const outgoingElimination = previousElimination && previousElimination.player.id === actor.id ? previousElimination : null;
+  const outgoingEliminationOpacity = outgoingElimination
+    ? eliminationHandoffOpacity(0, false, reduced, thought, true)
+    : 0;
   return <div ref={soloStage} className="relative flex min-h-0 flex-1 flex-col"><SoloPresentation beat={{kind:"portrait", purpose:"Conversation", player:actor,
     roleLabel:picture.roleLabel, speech:{id:actor.id, playerId:actor.id, speaker:actor.name, text:""}}}
     backgroundUrl={picture.backgroundUrl} reserveSpeechSpace
-    hideSpeech elapsedMs={elapsedMs} imageOpacity={1} reducedMotion={reduced} controlsInset={0} topInset={picture.ballotFraming ? voteLedgerInset(soloHeight) : 0} /></div>;
+    hideSpeech elapsedMs={elapsedMs} imageOpacity={1} reducedMotion={reduced} controlsInset={0} topInset={picture.ballotFraming ? voteLedgerInset(soloHeight) : 0}
+    renderOverlay={outgoingElimination && outgoingEliminationOpacity > 0 ? (stageHeight) => (
+      <EliminationOverlayCard
+        eyebrow={outgoingElimination.eyebrow}
+        headline={outgoingElimination.headline}
+        facts={outgoingElimination.facts}
+        controlsInset={0}
+        opacity={outgoingEliminationOpacity}
+        stageHeight={stageHeight}
+        pointerEventsNone
+      />
+    ) : undefined} /></div>;
 }
 
 /** Player buffers at the requested frame. Stale media completion cannot resume a newer seek. */
@@ -330,6 +352,7 @@ function PreviewFrameReady({frame, stage, content}: {frame: number; stage: RefOb
       for (let pass = 0; pass < 2; pass++) {
         const pictures = Array.from(stage.current?.querySelectorAll("img") ?? []);
         await Promise.all(pictures.map(async image => {
+          image.loading = "eager";
           try {await image.decode();}
           catch (cause) {throw new Error(`Preview image could not load: ${image.currentSrc || image.src}`, {cause});}
         }));

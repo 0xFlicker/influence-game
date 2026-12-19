@@ -7,10 +7,11 @@ import {HouseMessage} from "@/components/watch/house-message";
 
 import { useMemo, useCallback, useEffect, useLayoutEffect, useState, type ComponentProps } from "react";
 import {useSceneThinking} from "@/components/watch/watch-thinking";
-import {FormatPresentation, formatPresentationOwnsBackdrop, isGroundedFormatResult, isUnifiedFormatSelectionCue} from "./format-presentation";
+import {FormatPresentation, formatPresentationOwnsBackdrop, isFullBodyFormatEliminationCue, isGroundedFormatResult, isUnifiedFormatSelectionCue} from "./format-presentation";
 import {FormatMenuStage, type FormatMenuHandoff} from "./format-menu-stage";
+import {EliminationOverlayCard, EliminationStage, formatEliminationFactLines} from "./elimination-stage";
 import {StageCrossDissolve} from "@/components/watch/stage-cross-dissolve";
-import {isEmpowerToFormatHandoff, shouldCrossDissolveInfluence, stageDissolveProgress} from "@/components/watch/stage-dissolve";
+import {eliminationHandoffOpacity, isEliminationToFarewellHandoff, isEmpowerToFormatHandoff, isFarewellToEliminationHandoff, shouldCrossDissolveInfluence, stageDissolveProgress} from "@/components/watch/stage-dissolve";
 import {SceneThinkingProvider} from "@/components/watch/watch-thinking";
 import type {FormatPresentationCue} from "./types";
 import {sampleWatch} from "@/components/watch/watch-sampling";
@@ -59,9 +60,9 @@ export type VisualPresentationBeat =
       speech: VisualSpeech;
     }
   | {kind:"house-result"; result: VisualPresentationBeat; text:string}
-  | {kind:"canonical-result"; headline:string; detail:string; players:FormatPresentationRosterPlayer[]}
+  | {kind:"canonical-result"; headline:string; detail:string; elimination?:boolean; players:Array<FormatPresentationRosterPlayer & {headRectangle?: import("@influence/engine/character-portrait").HeadRectangle}>}
   | {kind:"format-result"; cue:FormatPresentationCue; roster:SafetyChainBeat["roster"]}
-  | {kind:"elimination-result"; player:FormatPresentationRosterPlayer; counts?:Array<{name:string;votes:number}>; juryCounts?:Array<{name:string;votes:number}>}
+  | {kind:"elimination-result"; player:FormatPresentationRosterPlayer & {headRectangle?: import("@influence/engine/character-portrait").HeadRectangle}; counts?:Array<{name:string;votes:number}>; juryCounts?:Array<{name:string;votes:number}>}
   | {kind:"two-names-stage"; cue:FormatPresentationCue; roster:SafetyChainBeat["roster"]}
   | {kind:"two-names-decision"; cue:FormatPresentationCue; roster:SafetyChainBeat["roster"]; player:SafetyChainBeat["roster"][number] & {headRectangle?: import("@influence/engine/character-portrait").HeadRectangle}; speech:VisualSpeech}
   | SafetyChainBeat
@@ -73,6 +74,51 @@ export type VisualPresentationBeat =
   | { kind: "portrait"; thinkingAllowed?: boolean; purpose: "Decision" | "Night decision" | "Introduction" | "Retrospective" | "Ballot" | "Diary" | "Farewell" | "Conversation" | "Plea"; ballotPurpose?: "empower" | "council"; caption?: string; roleLabel?: string; formatOffer?: readonly [import("@influence/engine/format-presentation-metadata").LaunchFormatId, import("@influence/engine/format-presentation-metadata").LaunchFormatId]; player: { headRectangle?: import("@influence/engine/character-portrait").HeadRectangle; fullBodyReferenceUrl?: string | null; id: string; name: string; avatarUrl?: string | null; persona: string; personaKey?: string | null; items?: readonly string[] }; speech: VisualSpeech }
   | { kind: "house"; text: string | null; title?: string; backgroundUrl?:string }
   | { kind: "anonymous"; speech: VisualSpeech };
+
+export function extractEliminationCardSpec(beat: VisualPresentationBeat | null | undefined): {
+  player: FormatPresentationRosterPlayer & { headRectangle?: import("@influence/engine/character-portrait").HeadRectangle };
+  eyebrow: string;
+  headline: string;
+  facts: string[];
+  dataFormatCue?: string;
+  dataResolutionKind?: string;
+} | null {
+  if (!beat) return null;
+  if (beat.kind === "house-result") return extractEliminationCardSpec(beat.result);
+  if (beat.kind === "elimination-result") {
+    return {
+      player: beat.player,
+      eyebrow: "Eliminated",
+      headline: `${beat.player.name} leaves the game`,
+      facts: [
+        ...(beat.counts ? [beat.counts.map(row => `${row.name}: ${row.votes}`).join(" · ")] : []),
+        ...(beat.juryCounts ? [`Jury tiebreak · ${beat.juryCounts.map(row => `${row.name}: ${row.votes}`).join(" · ")}`] : []),
+      ],
+    };
+  }
+  if (beat.kind === "canonical-result" && beat.elimination && beat.players.length === 1) {
+    return {
+      player: beat.players[0]!,
+      eyebrow: "Eliminated",
+      headline: beat.headline,
+      facts: beat.detail ? [beat.detail] : [],
+    };
+  }
+  if (beat.kind === "format-result" && isFullBodyFormatEliminationCue(beat.cue) && beat.cue.kind === "format_elimination") {
+    const { cue } = beat;
+    const eliminated = beat.roster.find(entry => entry.id === cue.eliminatedId)
+      ?? { id: cue.eliminatedId, name: cue.eliminatedId, persona: "" };
+    return {
+      player: eliminated,
+      eyebrow: "Format resolved",
+      headline: `${eliminated.name} is eliminated`,
+      facts: formatEliminationFactLines(cue.after.resolution, cue.eliminatedId),
+      dataFormatCue: "format_elimination",
+      dataResolutionKind: cue.resolutionKind,
+    };
+  }
+  return null;
+}
 
 /**
  * True when the beat paints its own stage background, so a stage root must
@@ -121,7 +167,7 @@ export function VisualPresentation({ director, retainTail = true, ...props }: Om
     if (beat.kind === "house-result") return waitsForFormatMenu(beat.result);
     return false;
   };
-  const waitsForMedia = props.beat.kind === "scene" || props.beat.kind === "portrait" || props.beat.kind === "diary-highlight" || waitsForFormatMenu(props.beat) || props.beat.kind === "portrait-room" && props.beat.participants.length > 0 && props.beat.participants.every(player => player.fullBodyReferenceUrl);
+  const waitsForMedia = props.beat.kind === "scene" || props.beat.kind === "portrait" || props.beat.kind === "diary-highlight" || waitsForFormatMenu(props.beat) || Boolean(extractEliminationCardSpec(props.beat)) || props.beat.kind === "portrait-room" && props.beat.participants.length > 0 && props.beat.participants.every(player => player.fullBodyReferenceUrl);
   useLayoutEffect(() => {
     if (!waitsForMedia) onSceneReadyChange(true);
     return () => onSceneReadyChange(true);
@@ -140,7 +186,7 @@ export function VisualPresentation({ director, retainTail = true, ...props }: Om
   return <VisualPresentationFrame {...props} {...clock} onSceneReadyChange={onSceneReadyChange} holdAtTail={holdAtTail} elapsedMs={elapsedMs} readingElapsedMs={director.getSpeechElapsedBaseMs()} paused={!state.isPlaying && !director.isAnimating()} speechPresentation={director.getActiveCue()?.speechPresentation} navigationRevision={director.getNavigationRevision()} />;
 }
 
-export function VisualPresentationFrame({ beat: sourceBeat, rooms: sourceRooms, retainedScene: sourceRetainedScene, previousSpeakerId = null, previousBeat: sourcePreviousBeat = null, previousRooms: sourcePreviousRooms = [], previousVoteLedger = null, elapsedMs, readingElapsedMs: readingTime = elapsedMs, holdAtTail = false, outgoingDissolve = false, paused = false, reducedMotion = false, status, fullscreen = false, controlsInset = fullscreen ? 140 : 0, navigationRevision = 0, speechPresentation, currentStateEntry = false, voteLedger, roster: sourceRoster = [], onSceneReadyChange, hideHouseNarration = false, naturalHouseMessages = true, houseLogoUrl, focusActor: sourceFocusActor }: {
+export function VisualPresentationFrame({ beat: sourceBeat, rooms: sourceRooms, retainedScene: sourceRetainedScene, previousSpeakerId = null, previousBeat: sourcePreviousBeat = null, previousRooms: sourcePreviousRooms = [], previousVoteLedger = null, elapsedMs, readingElapsedMs: readingTime = elapsedMs, holdAtTail = false, outgoingDissolve = false, thoughtStartsAtCueStart = false, paused = false, reducedMotion = false, status, fullscreen = false, controlsInset = fullscreen ? 140 : 0, navigationRevision = 0, speechPresentation, currentStateEntry = false, voteLedger, roster: sourceRoster = [], onSceneReadyChange, hideHouseNarration = false, naturalHouseMessages = true, houseLogoUrl, focusActor: sourceFocusActor }: {
   beat: VisualPresentationBeat;
   hideHouseNarration?: boolean;
   naturalHouseMessages?: boolean;
@@ -158,6 +204,8 @@ export function VisualPresentationFrame({ beat: sourceBeat, rooms: sourceRooms, 
   holdAtTail?: boolean;
   /** Internal outgoing cross-dissolve layer: keep the settled stage visible without resurrecting faded speech. */
   outgoingDissolve?: boolean;
+  /** Standalone thinking cues begin their focus zoom at frame 0 rather than after speech lead-in. */
+  thoughtStartsAtCueStart?: boolean;
   paused?: boolean;
   currentStateEntry?: boolean;
   reducedMotion?: boolean;
@@ -199,11 +247,31 @@ export function VisualPresentationFrame({ beat: sourceBeat, rooms: sourceRooms, 
     content = <DiaryRoomStage beat={beat} logoUrl={houseLogoUrl} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} paused={paused} reducedMotion={reducedMotion} controlsInset={controlsInset} speechPresentation={speechPresentation} navigationRevision={navigationRevision} previousActorId={previousSpeakerId} hideSpeech={outgoingDissolve} skipEntranceFade={canDissolve} onReadyChange={onSceneReadyChange} />;
   } else if (beat.kind === "house-result") {
     const unifiedFormat = naturalHouseMessages && beat.result.kind === "format-result" && isUnifiedFormatSelectionCue(beat.result.cue, currentStateEntry) ? beat.result : null;
+    const eliminationHouse = naturalHouseMessages ? extractEliminationCardSpec(beat.result) : null;
     if (unifiedFormat) {
       content = <FormatPresentation cue={unifiedFormat.cue} roster={unifiedFormat.roster} currentStateEntry={currentStateEntry} controlsInset={fullscreen ? controlsInset : 0} onReadyChange={onSceneReadyChange} handoff={empowerHandoff}
         houseMessage={{text: beat.text, elapsedMs: readingElapsedMs, logoUrl: houseLogoUrl}} />;
+    } else if (eliminationHouse) {
+      content = <EliminationStage
+        player={eliminationHouse.player}
+        eyebrow={eliminationHouse.eyebrow}
+        headline={eliminationHouse.headline}
+        facts={eliminationHouse.facts}
+        houseMessage={{text: beat.text, elapsedMs: readingElapsedMs, logoUrl: houseLogoUrl}}
+        exited
+        animateExitFromColor={isFarewellToEliminationHandoff(sourcePreviousBeat, sourceBeat)}
+        elapsedMs={clockElapsedMs}
+        paused={paused}
+        reducedMotion={reducedMotion}
+        controlsInset={fullscreen ? controlsInset : 0}
+        dataFormatCue={eliminationHouse.dataFormatCue}
+        dataResolutionKind={eliminationHouse.dataResolutionKind}
+        onReadyChange={onSceneReadyChange}
+      />;
     } else {
-      const groundedResult = naturalHouseMessages && beat.result.kind === "format-result" && isGroundedFormatResult(beat.result.cue) ? beat.result : null;
+      const groundedResult = naturalHouseMessages
+        && (beat.result.kind === "format-result" || beat.result.kind === "two-names-stage")
+        && isGroundedFormatResult(beat.result.cue) ? beat.result : null;
       const result = groundedResult
         ? <FormatPresentation cue={groundedResult.cue} roster={groundedResult.roster} currentStateEntry sharedBackdrop />
         : <VisualPresentationFrame beat={beat.result} naturalHouseMessages={naturalHouseMessages} houseLogoUrl={houseLogoUrl} rooms={rooms}
@@ -217,17 +285,21 @@ export function VisualPresentationFrame({ beat: sourceBeat, rooms: sourceRooms, 
         </div>;
     }
   } else if (beat.kind === "canonical-result") {
-    content = <ResultStage compactCast={naturalHouseMessages} players={beat.players}><h2 className="text-center text-2xl">{beat.headline}</h2><p className="mt-3 text-center text-sm">{beat.detail}</p></ResultStage>;
+    const eliminationSpec = extractEliminationCardSpec(beat);
+    content = eliminationSpec
+      ? <EliminationStage player={eliminationSpec.player} eyebrow={eliminationSpec.eyebrow} headline={eliminationSpec.headline} facts={eliminationSpec.facts} controlsInset={controlsInset} elapsedMs={clockElapsedMs} paused={paused} reducedMotion={reducedMotion} onReadyChange={onSceneReadyChange} />
+      : <ResultStage compactCast={naturalHouseMessages} players={beat.players}><h2 className="text-center text-2xl">{beat.headline}</h2><p className="mt-3 text-center text-sm">{beat.detail}</p></ResultStage>;
   } else if (beat.kind === "elimination-result") {
-    content = <ResultStage players={[beat.player]}><p className="text-center text-sm text-rose-200">Eliminated</p><h2 className="mt-3 text-center text-2xl">{beat.player.name} leaves the game</h2>{beat.counts && <p className="mt-3 text-center text-sm">{beat.counts.map(row => `${row.name}: ${row.votes}`).join(" · ")}</p>}{beat.juryCounts && <p className="mt-2 text-center text-sm">Jury tiebreak · {beat.juryCounts.map(row=>`${row.name}: ${row.votes}`).join(" · ")}</p>}</ResultStage>;
+    const eliminationSpec = extractEliminationCardSpec(beat)!;
+    content = <EliminationStage player={eliminationSpec.player} eyebrow={eliminationSpec.eyebrow} headline={eliminationSpec.headline} facts={eliminationSpec.facts} controlsInset={controlsInset} elapsedMs={clockElapsedMs} paused={paused} reducedMotion={reducedMotion} onReadyChange={onSceneReadyChange} />;
   } else if (beat.kind === "two-names-stage" || beat.kind === "format-result") {
-    content = <FormatPresentation elapsedMs={clockElapsedMs} reducedMotion={reducedMotion} cue={beat.cue} roster={beat.roster} currentStateEntry={currentStateEntry} controlsInset={controlsInset} handoff={empowerHandoff} onReadyChange={onSceneReadyChange} />;
+    content = <FormatPresentation elapsedMs={clockElapsedMs} paused={paused} reducedMotion={reducedMotion} cue={beat.cue} roster={beat.roster} currentStateEntry={currentStateEntry} controlsInset={controlsInset} handoff={empowerHandoff} onReadyChange={onSceneReadyChange} />;
   } else if (beat.kind === "two-names-decision") {
     content = <TwoNamesDecision beat={beat} elapsedMs={clockElapsedMs} reducedMotion={reducedMotion} currentStateEntry={currentStateEntry} controlsInset={controlsInset} />;
   } else if (beat.kind === "safety-chain") {
     content = <SafetyChain beat={beat} elapsedMs={clockElapsedMs} reducedMotion={reducedMotion} currentStateEntry={currentStateEntry} controlsInset={controlsInset} />;
   } else if (beat.kind === "nominee-selection") {
-    content = <NomineeSelection beat={beat} elapsedMs={clockElapsedMs} reducedMotion={reducedMotion} />;
+    content = <NomineeSelection beat={beat} elapsedMs={clockElapsedMs} reducedMotion={reducedMotion} controlsInset={controlsInset} />;
   } else if (beat.kind === "winner") {
     content = <WinnerScene beat={beat} elapsedMs={clockElapsedMs} />;
   } else if (beat.kind === "safety-bounce") {
@@ -235,11 +307,28 @@ export function VisualPresentationFrame({ beat: sourceBeat, rooms: sourceRooms, 
   } else if (beat.kind === "portrait-room") {
     content = <PortraitRoom previousSpeakerId={beat.participants.length>0 && beat.participants.every(player=>player.fullBodyReferenceUrl) ? previousSpeakerId : undefined} navigationRevision={navigationRevision} paused={paused} onReadyChange={onSceneReadyChange} paginateLargeCast={beat.paginateLargeCast} floorPerspective backgroundUrl={backgroundUrl} beat={beat} controlsInset={controlsInset} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} reducedMotion={reducedMotion} speechPresentation={speechPresentation} hideSpeech={outgoingDissolve} />;
   } else if (beat.kind === "portrait") {
+    const outgoingElimination = !outgoingDissolve && isEliminationToFarewellHandoff(sourcePreviousBeat, sourceBeat)
+      ? extractEliminationCardSpec(sourcePreviousBeat)
+      : null;
+    const outgoingEliminationOpacity = outgoingElimination
+      ? eliminationHandoffOpacity(clockElapsedMs, paused, reducedMotion, thought, thoughtStartsAtCueStart)
+      : 0;
     content = voteLedger ? <VotePresentation backgroundUrl={backgroundUrl} beat={beat} ledger={voteLedger} roster={roster} controlsInset={controlsInset} onReadyChange={onSceneReadyChange} continuousImage
       hideSpeech={outgoingDissolve} paused={paused} reducedMotion={reducedMotion} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} />
       : beat.formatOffer ? <FormatMenuStage player={beat.player} offeredFormatIds={beat.formatOffer} backgroundUrl={backgroundUrl} controlsInset={controlsInset} handoff={empowerHandoff}
           speech={outgoingDissolve ? null : {text: beat.speech.text, elapsedMs: clockElapsedMs, readingElapsedMs, paused, reducedMotion, speechPresentation, continuousImage: true, holdTailImage: true, onReadyChange: onSceneReadyChange}} />
-      : <SoloPresentation backgroundUrl={backgroundUrl} beat={beat} controlsInset={controlsInset} paused={paused} reducedMotion={reducedMotion} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} speechPresentation={speechPresentation} hideSpeech={outgoingDissolve} reserveSpeechSpace imageOpacity={outgoingDissolve ? 1 : undefined} onReadyChange={onSceneReadyChange} continuousImage />;
+      : <SoloPresentation backgroundUrl={backgroundUrl} beat={beat} controlsInset={controlsInset} paused={paused} reducedMotion={reducedMotion} elapsedMs={clockElapsedMs} readingElapsedMs={readingElapsedMs} speechPresentation={speechPresentation} hideSpeech={outgoingDissolve} reserveSpeechSpace imageOpacity={outgoingDissolve ? 1 : undefined} onReadyChange={onSceneReadyChange} continuousImage
+          renderOverlay={outgoingElimination && outgoingEliminationOpacity > 0 ? (stageHeight) => (
+            <EliminationOverlayCard
+              eyebrow={outgoingElimination.eyebrow}
+              headline={outgoingElimination.headline}
+              facts={outgoingElimination.facts}
+              controlsInset={controlsInset}
+              opacity={outgoingEliminationOpacity}
+              stageHeight={stageHeight}
+              pointerEventsNone
+            />
+          ) : undefined} />;
   } else if (beat.kind === "anonymous") {
     const opacity = sceneSpeechOpacity(beat.speech.text, clockElapsedMs, reducedMotion);
     content = <section aria-label="Anonymous speech" className={`mx-auto w-full max-w-2xl py-10 ${fullscreen ? "flex min-h-0 flex-1 flex-col px-4" : ""}`}><p className="mb-4 text-xs text-white/50">Anonymous</p>{opacity > 0 && <blockquote data-speech-bubble style={{ opacity }} className={`rounded-2xl border-2 border-white/60 bg-black/85 p-5 ${fullscreen ? "flex min-h-0 flex-1 flex-col" : ""}`}>{fullscreen ? <TimedSpeech advancePart="speech" text={beat.speech.text} elapsedMs={readingElapsedMs - SCENE_SPEECH_START_MS} /> : beat.speech.text}</blockquote>}</section>;
