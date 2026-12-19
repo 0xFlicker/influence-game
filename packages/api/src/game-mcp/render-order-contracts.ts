@@ -42,7 +42,7 @@ export async function writeProductionRender(db:DrizzleDB,userId:string,name:type
     } else if(!isProducer) {
       throw new RenderJobError("Current producer access required",404);
     }
-    job=name==="cancel_production_render"?await cancelRenderJob(db,String(args.jobId)):await retryRenderJob(db,String(args.jobId),String(args.executionId),execution,{isProducer});
+    job=name==="cancel_production_render"?await cancelRenderJob(db,String(args.jobId)):await retryRenderJob(db,String(args.jobId),String(args.executionId),execution,{userId,isProducer});
   } else {
     const game=await productionGame(db,String(args.gameIdOrSlug));
     if(game.gameKind==="puzzler") {

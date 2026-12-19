@@ -810,7 +810,7 @@ export async function retryAudioTrack(
         const effectiveStudioSessionId =
           options?.studioSessionId !== undefined
             ? options.studioSessionId
-            : (priorHold?.studioSessionId ?? null);
+            : (priorHold?.userId === effectiveUserId ? priorHold.studioSessionId : null);
         const creditQuote = estimateAudioClipsQuote({
           clips: missingRecipes.map((recipe) => ({
             characters: audioCharacters(recipe.synthesisText),

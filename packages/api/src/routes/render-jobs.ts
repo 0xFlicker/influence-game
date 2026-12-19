@@ -13,7 +13,13 @@ import {renderExecutionConfig,isLocalRenderExecution,localRendererDigest,type Re
 import {isAuthorizedPostgameMediaWorker} from "../services/postgame-media-worker-auth.js";
 import {parseJsonBody} from "../lib/parse-json-body.js";
 import {parseRenderMonitorQuery,readRenderMonitor} from "../services/render-job-monitor.js";
-import { CreditAccountPausedError, InsufficientCreditsError } from "../services/credit-metering.js";
+import {
+  CreditAccountPausedError,
+  CreditMeteringInputError,
+  extractStudioSessionId,
+  InsufficientCreditsError,
+  STUDIO_SESSION_ID_HEADER,
+} from "../services/credit-metering.js";
 import { cancelRenderJob, claimRenderJob, computeRenderJobAttemptCostMicrousd, failRenderJob, finalizeRenderJobHold, heartbeatRenderJob, ordinaryRenderFilter,
   inputTargets, outputTarget, queueRenderJob, renderExecutionToken, renderJob, RenderJobError, renderJobView,retryRenderJob,requestRenderFinalization,verifyPendingRenderById } from "../services/render-jobs.js";
 
@@ -43,6 +49,7 @@ export function createRenderJobRoutes(db:DrizzleDB,config:{execution?:RenderExec
   }
   app.onError((error,c)=> {
     if(error instanceof RenderJobError) return c.json({error:error.message},error.status);
+    if(error instanceof CreditMeteringInputError) return c.json({error:error.message,code:"invalid_input"},400);
     if(error instanceof InsufficientCreditsError) return c.json({error:error.message,code:"insufficient_credits"},402);
     if(error instanceof CreditAccountPausedError) return c.json({error:error.message,code:"credit_account_paused"},403);
     console.error("[render-jobs] operation failed",error instanceof Error ? error.name : "unknown");
@@ -91,7 +98,7 @@ export function createRenderJobRoutes(db:DrizzleDB,config:{execution?:RenderExec
   app.post("/api/admin/renders/:id/input-targets",async c=>{await assertAdminRenderAccess(c.req.param("id"),c.get("renderIsProducer"),c.get("renderHasCompetitions"));return c.json({files:await inputTargets(db,c.req.param("id"))});});
   app.post("/api/admin/renders/:id/queue",async c=>{await assertAdminRenderAccess(c.req.param("id"),c.get("renderIsProducer"),c.get("renderHasCompetitions"));return c.json(await queueRenderJob(db,c.req.param("id")));});
   app.post("/api/admin/renders/:id/cancel",async c=>{await assertAdminRenderAccess(c.req.param("id"),c.get("renderIsProducer"),c.get("renderHasCompetitions"));return c.json(await cancelRenderJob(db,c.req.param("id")));});
-  app.post("/api/admin/renders/:id/retry",async c=>{await assertAdminRenderAccess(c.req.param("id"),c.get("renderIsProducer"),c.get("renderHasCompetitions"));const body=await c.req.json();return c.json(await retryRenderJob(db,c.req.param("id"),String(body.executionId),config.execution,{isProducer:c.get("renderIsProducer")}));});
+  app.post("/api/admin/renders/:id/retry",async c=>{await assertAdminRenderAccess(c.req.param("id"),c.get("renderIsProducer"),c.get("renderHasCompetitions"));const body=await c.req.json();const studioSessionId=extractStudioSessionId(c.req.header(STUDIO_SESSION_ID_HEADER));return c.json(await retryRenderJob(db,c.req.param("id"),String(body.executionId),config.execution,{userId:c.get("user").id,isProducer:c.get("renderIsProducer"),studioSessionId}));});
   app.post("/api/admin/renders/:id/download",async c=> {
     const row=await assertAdminRenderAccess(c.req.param("id"),c.get("renderIsProducer"),c.get("renderHasCompetitions"));
     if(row.state!=="succeeded"||!row.outputKey) throw new RenderJobError("Render output is not ready");

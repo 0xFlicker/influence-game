@@ -416,7 +416,7 @@ export async function retryRenderJob(
   id: string,
   executionId: string,
   execution: RenderExecution = renderExecutionConfig(),
-  options?: { isProducer?: boolean },
+  options?: { userId?: string; isProducer?: boolean; studioSessionId?: string },
 ) {
   if(!/^[a-f0-9-]{36}$/.test(executionId))throw new RenderJobError("Retry requires the inspected execution ID",400);
   const row=await renderJob(db,id);
@@ -429,17 +429,28 @@ export async function retryRenderJob(
     retried: typeof schema.renderJobs.$inferSelect,
     quote: CreditQuote,
   ) => {
-    if (!retried.requestedBy) return;
-    const [priorHold] = await tx
-      .select({ studioSessionId: schema.creditHolds.studioSessionId })
-      .from(schema.creditHolds)
-      .where(and(eq(schema.creditHolds.operationKind, "render_export"), eq(schema.creditHolds.targetId, retried.id)))
-      .orderBy(desc(schema.creditHolds.createdAt))
-      .limit(1);
+    const billingUserId = options?.userId ?? retried.requestedBy;
+    if (!billingUserId) return;
+    let studioSessionId = options?.studioSessionId ?? null;
+    if (!studioSessionId) {
+      const [priorHold] = await tx
+        .select({ studioSessionId: schema.creditHolds.studioSessionId })
+        .from(schema.creditHolds)
+        .where(
+          and(
+            eq(schema.creditHolds.operationKind, "render_export"),
+            eq(schema.creditHolds.targetId, retried.id),
+            eq(schema.creditHolds.userId, billingUserId),
+          ),
+        )
+        .orderBy(desc(schema.creditHolds.createdAt))
+        .limit(1);
+      studioSessionId = priorHold?.studioSessionId ?? null;
+    }
     await reserveCreditHold(tx, {
       idempotencyKey: renderJobHoldKey(retried.id, retried.executionId),
-      userId: retried.requestedBy,
-      studioSessionId: priorHold?.studioSessionId ?? null,
+      userId: billingUserId,
+      studioSessionId,
       gameId: retried.gameId,
       operationKind: "render_export",
       targetId: retried.id,

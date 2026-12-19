@@ -7,7 +7,9 @@ import type { RenderExecution } from "@influence/engine/render-execution-config"
 import { schema, type DrizzleDB } from "../db/index.js";
 import { createSessionToken, type AuthEnv } from "../middleware/auth.js";
 import { createProductionStudioRoutes } from "../routes/production-studio.js";
+import { createRenderJobRoutes } from "../routes/render-jobs.js";
 import { executeProductionMedia } from "../game-mcp/production-media-contracts.js";
+import { writeProductionRender } from "../game-mcp/render-order-contracts.js";
 import {
   AudioTrackConflict,
   previewAudioTrack,
@@ -1952,5 +1954,312 @@ describe("Pass A metering, render retry, sparse audio, and retake hardening", ()
       .from(schema.creditHolds)
       .where(eq(schema.creditHolds.idempotencyKey, renderJobHoldKey(preparedJob.id, retriedPrepared.executionId)));
     expect(preparedHold?.heldMillicredits).toBe(longQuote.maxHoldMillicredits);
+  });
+
+  test("A-18: cross-operator render retries bill and settle strictly against the retrying operator across both retry branches", async () => {
+    const puzzlerGameId = `a18-puzzler-${randomUUID().slice(0, 8)}`;
+    await db.insert(schema.games).values({
+      id: puzzlerGameId,
+      slug: puzzlerGameId,
+      gameKind: "puzzler",
+      status: "completed",
+      config: JSON.stringify({ visibility: "private" }),
+    });
+
+    // Grant manage_competitions to producer-user (who is producer + manage_competitions),
+    // and create two manage_competitions-only operators (not producers).
+    await grantTestAuthority(db, "producer-user", ["manage_competitions"]);
+    await db.insert(schema.users).values([
+      { id: "comp-retry-a", displayName: "Competition Operator A" },
+      { id: "comp-retry-b", displayName: "Competition Operator B" },
+    ]);
+    await grantTestAuthority(db, "comp-retry-a", ["manage_competitions"]);
+    await grantTestAuthority(db, "comp-retry-b", ["manage_competitions"]);
+    const compAToken = await createSessionToken("comp-retry-a");
+
+    const renderApp = new Hono<AuthEnv>();
+    renderApp.route("/", createRenderJobRoutes(db, { execution: batchExecution }));
+
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-test";
+    setCloudJobTransportForTests({ async send() { return { messageId: "a18-msg" }; } });
+    setRenderObjectStorageForTests({
+      async upload() {
+        return { url: "https://storage.test/upload", headers: {} };
+      },
+      async download() {
+        return "https://storage.test/download";
+      },
+      async verify() {},
+    });
+
+    const momentIds = ["m-1", "m-2", "m-3"];
+    const quote = estimateRenderOrderQuote({ momentCount: momentIds.length, workload: "studio-export" });
+    const descriptor: ProductionExportDescriptor = {
+      schema: "house.production-selection",
+      version: 1,
+      gameKind: "puzzler",
+      gameId: puzzlerGameId,
+      audience: "public",
+      sourceSnapshot: {
+        kind: "puzzler",
+        matchId: puzzlerGameId,
+        revision: 1,
+      },
+      momentIds,
+      selection: { mode: "ids", thinking: false, ids: momentIds },
+      settings: {
+        width: 720,
+        height: 1280,
+        fps: 30,
+        reducedMotion: false,
+        music: true,
+        volume: 0.75,
+        profile: { ending: "finish-score", overrides: {} },
+      },
+      copy: {},
+      recordings: [],
+      annotations: momentIds.map((momentId) => ({ momentId, tags: {}, revision: 0 })),
+      hash: `sha256:${"6".repeat(64)}`,
+    };
+
+    // Provision producer-user as admin_metered.
+    await ensureCreditAccount(db, "producer-user", { isProducer: true });
+
+    // 1. Branch 1 (preparing): producer-user owns failed job; unfunded unprovisioned comp-retry-a retries via HTTP.
+    const prepJob = await createPreparingRenderJob(db, {
+      gameId: puzzlerGameId,
+      userId: "producer-user",
+      requestKey: "a18-prep-by-producer",
+      rendererDigest: WORKER_DIGEST,
+      prepareInput: {
+        version: 1,
+        requestHash: "7".repeat(64),
+        descriptor,
+        files: [],
+      },
+    });
+    await db
+      .update(schema.renderJobs)
+      .set({ state: "failed", failure: "prep_failed" })
+      .where(eq(schema.renderJobs.id, prepJob.id));
+
+    const unfundedHttpRes = await renderApp.request(`/api/admin/renders/${prepJob.id}/retry`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${compAToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ executionId: prepJob.executionId }),
+    });
+    expect(unfundedHttpRes.status).toBe(402);
+
+    const [prepAfterReject] = await db
+      .select()
+      .from(schema.renderJobs)
+      .where(eq(schema.renderJobs.id, prepJob.id));
+    expect(prepAfterReject?.state).toBe("failed");
+    expect(prepAfterReject?.requestedBy).toBe("producer-user");
+    expect(
+      await db.select().from(schema.creditHolds).where(eq(schema.creditHolds.targetId, prepJob.id)),
+    ).toHaveLength(0);
+
+    // Fund comp-retry-a as credit_enforced and retry via HTTP: succeeds and charges comp-retry-a while keeping requestedBy=producer-user.
+    await ensureCreditAccount(db, "comp-retry-a", { isProducer: false });
+    await db
+      .update(schema.creditAccounts)
+      .set({ billingMode: "credit_enforced", grantMillicredits: quote.maxHoldMillicredits * 3, heldMillicredits: 0 })
+      .where(eq(schema.creditAccounts.userId, "comp-retry-a"));
+
+    const fundedHttpRes = await renderApp.request(`/api/admin/renders/${prepJob.id}/retry`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${compAToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ executionId: prepJob.executionId }),
+    });
+    expect(fundedHttpRes.status).toBe(200);
+    const fundedPrepBody = (await fundedHttpRes.json()) as { executionId: string; state: string };
+    expect(fundedPrepBody.state).toBe("preparing");
+    expect(fundedPrepBody.executionId).not.toBe(prepJob.executionId);
+
+    const [prepAfterAccept] = await db
+      .select()
+      .from(schema.renderJobs)
+      .where(eq(schema.renderJobs.id, prepJob.id));
+    expect(prepAfterAccept?.requestedBy).toBe("producer-user");
+
+    const [prepRetryHold] = await db
+      .select()
+      .from(schema.creditHolds)
+      .where(eq(schema.creditHolds.idempotencyKey, renderJobHoldKey(prepJob.id, fundedPrepBody.executionId)));
+    expect(prepRetryHold?.userId).toBe("comp-retry-a");
+    expect(prepRetryHold?.heldMillicredits).toBe(quote.maxHoldMillicredits);
+
+    // 2. Branch 1 reverse direction via MCP: unfunded comp-retry-b owns failed job; admin_metered producer-user retries via MCP.
+    await ensureCreditAccount(db, "comp-retry-b", { isProducer: false });
+    await db
+      .update(schema.creditAccounts)
+      .set({ billingMode: "credit_enforced", grantMillicredits: 0, purchasedMillicredits: 0, heldMillicredits: 0 })
+      .where(eq(schema.creditAccounts.userId, "comp-retry-b"));
+
+    const compBPrepJob = await createPreparingRenderJob(db, {
+      gameId: puzzlerGameId,
+      userId: "comp-retry-b",
+      requestKey: "a18-prep-by-comp-b",
+      rendererDigest: WORKER_DIGEST,
+      prepareInput: {
+        version: 1,
+        requestHash: "8".repeat(64),
+        descriptor,
+        files: [],
+      },
+    });
+    await db
+      .update(schema.renderJobs)
+      .set({ state: "failed", failure: "prep_failed" })
+      .where(eq(schema.renderJobs.id, compBPrepJob.id));
+
+    const mcpProducerRetry = await writeProductionRender(
+      db,
+      "producer-user",
+      "retry_production_render",
+      { jobId: compBPrepJob.id, executionId: compBPrepJob.executionId },
+      batchExecution,
+    );
+    const mcpJob = (mcpProducerRetry.structuredContent as { job: { executionId: string; state: string } }).job;
+    expect(mcpJob.state).toBe("preparing");
+    expect(mcpJob.executionId).not.toBe(compBPrepJob.executionId);
+
+    const [compBJobRow] = await db
+      .select()
+      .from(schema.renderJobs)
+      .where(eq(schema.renderJobs.id, compBPrepJob.id));
+    expect(compBJobRow?.requestedBy).toBe("comp-retry-b");
+
+    const [producerRetryHold] = await db
+      .select()
+      .from(schema.creditHolds)
+      .where(eq(schema.creditHolds.idempotencyKey, renderJobHoldKey(compBPrepJob.id, mcpJob.executionId)));
+    expect(producerRetryHold?.userId).toBe("producer-user");
+    const [compBAcct] = await db
+      .select()
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, "comp-retry-b"));
+    expect(compBAcct?.billingMode).toBe("credit_enforced");
+    expect(compBAcct?.heldMillicredits).toBe(0);
+
+    // 3. Branch 2 (prepared input) + session isolation + settlement attribution:
+    //    producer-user owns failed prepared job (with producer-user's own prior hold/session).
+    const preparedJob = await createRenderJob(db, {
+      gameId: puzzlerGameId,
+      userId: "producer-user",
+      requestKey: "a18-prepared-by-producer",
+      rendererDigest: WORKER_DIGEST,
+      input: {
+        version: 1,
+        workload: "studio-export",
+        selectionHash: descriptor.hash,
+        files: [],
+        preparation: {
+          descriptor,
+          source: { snapshot: descriptor.sourceSnapshot },
+          audio: null,
+          requestHash: "9".repeat(64),
+        },
+      },
+    });
+    const producerSessionId = "11111111-1111-4111-8111-111111111111";
+    await reserveCreditHold(db, {
+      idempotencyKey: renderJobHoldKey(preparedJob.id, preparedJob.executionId),
+      userId: "producer-user",
+      studioSessionId: producerSessionId,
+      gameId: puzzlerGameId,
+      operationKind: "render_export",
+      targetId: preparedJob.id,
+      holdMillicredits: quote.maxHoldMillicredits,
+      isProducer: true,
+      preserveExistingBillingMode: true,
+    });
+    await db
+      .update(schema.renderJobs)
+      .set({ state: "failed", failure: "worker_failed" })
+      .where(eq(schema.renderJobs.id, preparedJob.id));
+
+    // Unfunded comp-retry-b retrying producer-user's prepared job via MCP rejects with InsufficientCreditsError.
+    await expect(
+      writeProductionRender(
+        db,
+        "comp-retry-b",
+        "retry_production_render",
+        { jobId: preparedJob.id, executionId: preparedJob.executionId },
+        batchExecution,
+      ),
+    ).rejects.toThrow(InsufficientCreditsError);
+
+    // Funded comp-retry-a retries producer-user's prepared job via HTTP (without session header):
+    // must charge comp-retry-a, NOT inherit producer-user's studioSessionId, and settle ledger strictly to comp-retry-a.
+    const compABeforePrepared = (
+      await db.select().from(schema.creditAccounts).where(eq(schema.creditAccounts.userId, "comp-retry-a"))
+    )[0]!;
+    const preparedRetryRes = await renderApp.request(`/api/admin/renders/${preparedJob.id}/retry`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${compAToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ executionId: preparedJob.executionId }),
+    });
+    expect(preparedRetryRes.status).toBe(200);
+    const preparedRetryBody = (await preparedRetryRes.json()) as { executionId: string; state: string };
+    expect(preparedRetryBody.state).toBe("queued");
+    expect(preparedRetryBody.executionId).not.toBe(preparedJob.executionId);
+
+    const [preparedRetryHold] = await db
+      .select()
+      .from(schema.creditHolds)
+      .where(eq(schema.creditHolds.idempotencyKey, renderJobHoldKey(preparedJob.id, preparedRetryBody.executionId)));
+    expect(preparedRetryHold?.userId).toBe("comp-retry-a");
+    expect(preparedRetryHold?.studioSessionId).toBeNull();
+
+    // Simulate claim + completion settlement: debit & ledger must belong to comp-retry-a, never producer-user.
+    const claimedAt = new Date(Date.now() - 30_000);
+    const finishedAt = new Date();
+    const settledCostMicrousd = await finalizeRenderJobHold(
+      db,
+      {
+        id: preparedJob.id,
+        executionId: preparedRetryBody.executionId,
+        workload: "studio-export",
+        claimedAt,
+        outputBytes: 12_000_000,
+      },
+      "succeeded",
+      finishedAt,
+    );
+    expect(settledCostMicrousd).toBeGreaterThan(0);
+
+    const ledgerEntries = await db
+      .select()
+      .from(schema.creditLedgerEntries)
+      .where(eq(schema.creditLedgerEntries.targetId, preparedJob.id));
+    expect(ledgerEntries).toHaveLength(1);
+    expect(ledgerEntries[0]?.userId).toBe("comp-retry-a");
+    expect(ledgerEntries[0]?.entryType).toBe("debit");
+    expect(ledgerEntries[0]?.billedMillicredits).toBeGreaterThan(0);
+
+    const [compAAfterSettle] = await db
+      .select()
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, "comp-retry-a"));
+    expect(compAAfterSettle!.grantMillicredits).toBe(
+      compABeforePrepared.grantMillicredits - ledgerEntries[0]!.billedMillicredits,
+    );
+
+    const [preparedFinalRow] = await db
+      .select()
+      .from(schema.renderJobs)
+      .where(eq(schema.renderJobs.id, preparedJob.id));
+    expect(preparedFinalRow?.requestedBy).toBe("producer-user");
   });
 });
