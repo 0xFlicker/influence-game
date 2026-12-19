@@ -28,8 +28,47 @@ type FlowState =
   | { kind: "invalid"; message: string; details?: string; redirectTo?: string }
   | { kind: "ready"; preview: McpOAuthAuthorizePreview }
   | { kind: "denied"; message: string; redirectTo?: string }
-  | { kind: "error"; message: string; redirectTo?: string; waking?: boolean }
+  | { kind: "error"; message: string; redirectTo?: string; waking?: boolean; signOutFailed?: boolean }
   | { kind: "redirecting"; label: string; detail: string; steps: readonly [string, string, string] };
+
+type SignOutTransition =
+  | { status: "pending"; previousUserId: string | null }
+  | { status: "failed"; message: string }
+  | null;
+
+function reconcileSelectedScopes(
+  saved: McpOAuthScope[] | null,
+  preview: McpOAuthAuthorizePreview,
+): McpOAuthScope[] {
+  const fallback = preview.selectedScopes.length > 0
+    ? preview.selectedScopes
+    : preview.defaultSelectedScopes;
+  if (saved === null) return fallback;
+  if (saved.length === 0) return [];
+
+  const grantableByScope = new Map(
+    preview.grantableScopes.map((entry) => [entry.scope, entry]),
+  );
+  const kept = new Set<McpOAuthScope>(
+    saved.filter((scope) => grantableByScope.has(scope)),
+  );
+  // Drop any scope whose prerequisite was dropped from the refreshed grantable set.
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const scope of [...kept]) {
+      const def = grantableByScope.get(scope);
+      if (def && !def.requiredScopes.every((req) => kept.has(req))) {
+        kept.delete(scope);
+        changed = true;
+      }
+    }
+  }
+  const ordered = preview.grantableScopes
+    .map((entry) => entry.scope)
+    .filter((scope) => kept.has(scope));
+  return ordered.length > 0 ? ordered : fallback;
+}
 
 export function McpOAuthAuthorizeClient() {
   const searchParams = useSearchParams();
@@ -45,25 +84,67 @@ export function McpOAuthAuthorizeClient() {
 
   const [flow, setFlow] = useState<FlowState>({ kind: "checking" });
   const [submitting, setSubmitting] = useState<McpOAuthDecision | null>(null);
-  const [signingOut, setSigningOut] = useState(false);
+  const [signOutTransition, setSignOutTransition] = useState<SignOutTransition>(null);
+  const [savedScopeSelection, setSavedScopeSelection] = useState<{
+    key: string;
+    scopes: McpOAuthScope[];
+  } | null>(null);
   const [inspectAttempt, setInspectAttempt] = useState(0);
 
+  const selectionScopeKey = `${searchKey}::${user?.id ?? ""}`;
+  const signingOut = signOutTransition?.status === "pending";
+
   const handleSignOut = useCallback(async () => {
-    if (signingOut || submitting !== null) return;
-    setSigningOut(true);
+    if (signOutTransition?.status === "pending" || submitting !== null) return;
+    const previousUserId = user?.id ?? null;
+    setSavedScopeSelection(null);
+    setSignOutTransition({ status: "pending", previousUserId });
     setFlow({ kind: "signing_out" });
     try {
       await logout();
-      setFlow({ kind: "signin" });
-    } catch {
-      setFlow({ kind: "signin" });
-    } finally {
-      setSigningOut(false);
+    } catch (err) {
+      const message =
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : "Could not sign out of your current account. Please try again.";
+      setSignOutTransition({ status: "failed", message });
+      setFlow({
+        kind: "error",
+        message,
+        signOutFailed: true,
+      });
     }
-  }, [logout, signingOut, submitting]);
+  }, [logout, signOutTransition?.status, submitting, user?.id]);
 
   useEffect(() => {
-    if (signingOut) {
+    if (signOutTransition?.status === "pending") {
+      const signedOutConfirmed =
+        !authenticated
+        || (signOutTransition.previousUserId !== null
+          && user !== null
+          && user.id !== signOutTransition.previousUserId);
+      if (!signedOutConfirmed) {
+        setFlow({ kind: "signing_out" });
+        return;
+      }
+      setSignOutTransition(null);
+      if (!authenticated) {
+        setFlow({ kind: "signin" });
+        return;
+      }
+    }
+
+    if (signOutTransition?.status === "failed") {
+      if (!authenticated) {
+        setSignOutTransition(null);
+        setFlow({ kind: "signin" });
+        return;
+      }
+      setFlow({
+        kind: "error",
+        message: signOutTransition.message,
+        signOutFailed: true,
+      });
       return;
     }
 
@@ -99,8 +180,9 @@ export function McpOAuthAuthorizeClient() {
     }
 
     let cancelled = false;
+    const controller = new AbortController();
     setFlow({ kind: "checking" });
-    authorizeMcpOAuth(parsed.request, "inspect")
+    authorizeMcpOAuth(parsed.request, "inspect", undefined, { signal: controller.signal })
       .then((result) => {
         if (cancelled) return;
         if ("redirectTo" in result) {
@@ -114,7 +196,7 @@ export function McpOAuthAuthorizeClient() {
         setFlow({ kind: "ready", preview: result });
       })
       .catch((err) => {
-        if (cancelled) return;
+        if (cancelled || controller.signal.aborted) return;
         const parsedError = parseApiError(err);
         if (err instanceof ApiError && err.status === 403) {
           setFlow({
@@ -137,6 +219,7 @@ export function McpOAuthAuthorizeClient() {
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [
     parsed,
@@ -146,7 +229,7 @@ export function McpOAuthAuthorizeClient() {
     user,
     authError,
     runtimeConfig.ready,
-    signingOut,
+    signOutTransition,
     inspectAttempt,
   ]);
 
@@ -155,6 +238,9 @@ export function McpOAuthAuthorizeClient() {
     decision: Exclude<McpOAuthDecision, "inspect">,
     selectedScopes?: McpOAuthScope[],
   ) => {
+    if (decision === "approve" && selectedScopes) {
+      setSavedScopeSelection({ key: selectionScopeKey, scopes: selectedScopes });
+    }
     setSubmitting(decision);
     setFlow({
       kind: "redirecting",
@@ -191,7 +277,7 @@ export function McpOAuthAuthorizeClient() {
     } finally {
       setSubmitting(null);
     }
-  }, []);
+  }, [selectionScopeKey]);
 
   const signedInLabel = user?.displayName
     ?? (user?.handle ? `@${user.handle}` : null)
@@ -294,11 +380,21 @@ export function McpOAuthAuthorizeClient() {
 
           {flow.kind === "error" && (
             <ProblemState
-              title={flow.waking ? "The House is still waking up" : "Authorization Error"}
+              title={
+                flow.signOutFailed
+                  ? "Sign-out Failed"
+                  : flow.waking
+                    ? "The House is still waking up"
+                    : "Authorization Error"
+              }
               message={flow.message}
               redirectTo={flow.redirectTo}
-              onRetry={() => setInspectAttempt((count) => count + 1)}
+              onRetry={() => {
+                setSignOutTransition(null);
+                setInspectAttempt((count) => count + 1);
+              }}
               onSwitchAccount={authenticated ? handleSignOut : undefined}
+              switchAccountLabel={flow.signOutFailed ? "Try signing out again" : undefined}
             />
           )}
 
@@ -313,6 +409,12 @@ export function McpOAuthAuthorizeClient() {
           {flow.kind === "ready" && parsed.ok && (
             <ConsentDetails
               preview={flow.preview}
+              selectedScopes={reconcileSelectedScopes(
+                savedScopeSelection?.key === selectionScopeKey ? savedScopeSelection.scopes : null,
+                flow.preview,
+              )}
+              onSelectedScopesChange={(scopes) =>
+                setSavedScopeSelection({ key: selectionScopeKey, scopes })}
               displayName={user?.displayName}
               walletAddress={user?.walletAddress}
               submitting={submitting}
@@ -338,12 +440,16 @@ function isProducerAuthorizationRequest(request: McpOAuthAuthorizeRequest): bool
 
 function ConsentDetails({
   preview,
+  selectedScopes,
+  onSelectedScopesChange,
   displayName,
   walletAddress,
   submitting,
   onDecision,
 }: {
   preview: McpOAuthAuthorizePreview;
+  selectedScopes: McpOAuthScope[];
+  onSelectedScopesChange: (scopes: McpOAuthScope[]) => void;
   displayName?: string | null;
   walletAddress?: string | null;
   submitting: McpOAuthDecision | null;
@@ -352,11 +458,6 @@ function ConsentDetails({
     selectedScopes?: McpOAuthScope[],
   ) => void;
 }) {
-  const [selectedScopes, setSelectedScopes] = useState<McpOAuthScope[]>(
-    preview.selectedScopes.length > 0
-      ? preview.selectedScopes
-      : preview.defaultSelectedScopes,
-  );
   const selectedSet = useMemo(() => new Set(selectedScopes), [selectedScopes]);
   const selectedScopeText = selectedScopes.join(" ");
   const grantableGroups = useMemo(() => ({
@@ -369,27 +470,26 @@ function ConsentDetails({
   }), [preview.grantableScopes]);
 
   const toggleScope = useCallback((scope: McpOAuthScope, checked: boolean) => {
-    setSelectedScopes((current) => {
-      const next = new Set(current);
-      if (checked) {
-        next.add(scope);
-        const definition = preview.grantableScopes.find((entry) => entry.scope === scope);
-        for (const requiredScope of definition?.requiredScopes ?? []) {
-          next.add(requiredScope);
-        }
-      } else {
-        next.delete(scope);
-        for (const entry of preview.grantableScopes) {
-          if (entry.requiredScopes.includes(scope)) {
-            next.delete(entry.scope);
-          }
+    const next = new Set(selectedScopes);
+    if (checked) {
+      next.add(scope);
+      const definition = preview.grantableScopes.find((entry) => entry.scope === scope);
+      for (const requiredScope of definition?.requiredScopes ?? []) {
+        next.add(requiredScope);
+      }
+    } else {
+      next.delete(scope);
+      for (const entry of preview.grantableScopes) {
+        if (entry.requiredScopes.includes(scope)) {
+          next.delete(entry.scope);
         }
       }
-      return preview.grantableScopes
-        .map((entry) => entry.scope)
-        .filter((entry) => next.has(entry));
-    });
-  }, [preview.grantableScopes]);
+    }
+    const ordered = preview.grantableScopes
+      .map((entry) => entry.scope)
+      .filter((entry) => next.has(entry));
+    onSelectedScopesChange(ordered);
+  }, [onSelectedScopesChange, preview.grantableScopes, selectedScopes]);
 
   const canApprove = selectedScopes.length > 0 && submitting === null;
 
@@ -586,6 +686,7 @@ function ProblemState({
   redirectTo,
   onRetry,
   onSwitchAccount,
+  switchAccountLabel,
 }: {
   title: string;
   message: string;
@@ -593,6 +694,7 @@ function ProblemState({
   redirectTo?: string;
   onRetry?: () => void;
   onSwitchAccount?: () => void;
+  switchAccountLabel?: string;
 }) {
   return (
     <div className="space-y-5">
@@ -621,7 +723,7 @@ function ProblemState({
               onClick={onSwitchAccount}
               className="influence-button-secondary rounded-lg px-4 py-2 text-sm font-medium"
             >
-              Sign out and switch account
+              {switchAccountLabel ?? "Sign out and switch account"}
             </button>
           ) : null}
           {redirectTo ? (
