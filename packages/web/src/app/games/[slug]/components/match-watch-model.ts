@@ -75,7 +75,7 @@ export interface PresentationHydrationState {
   retryCount: number;
 }
 
-export const PRESENTATION_HYDRATION_ATTEMPT_TIMEOUT_MS = 10_000;
+export const PRESENTATION_HYDRATION_ATTEMPT_TIMEOUT_MS = 30_000;
 
 export async function withPresentationHydrationDeadline<T>(
   generationSignal: AbortSignal,
