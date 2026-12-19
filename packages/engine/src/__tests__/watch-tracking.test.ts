@@ -249,5 +249,53 @@ describe("watch-tracking contract", () => {
         clientSeq: 0,
       }),
     ).toBeNull();
+
+    // Paired (clientRunId, clientRunTapCount) requires session+seq and runTapCount >= tapCount.
+    const withRun = parseWatchMomentReactionPayload({
+      gameId: "game-1",
+      gameKind: "influence",
+      cueKey: "r1:cue:1",
+      sentiment: "up",
+      tapCount: 2,
+      elapsedMs: 120,
+      activePart: "speech",
+      playbackMode: "replay",
+      clientSessionId: "sess_ok",
+      clientSeq: 2,
+      clientRunId: 1,
+      clientRunTapCount: 5,
+    });
+    expect(withRun?.clientRunId).toBe(1);
+    expect(withRun?.clientRunTapCount).toBe(5);
+    expect(
+      parseWatchMomentReactionPayload({
+        gameId: "game-1",
+        gameKind: "influence",
+        cueKey: "r1:cue:1",
+        sentiment: "up",
+        tapCount: 3,
+        elapsedMs: 120,
+        activePart: "speech",
+        playbackMode: "replay",
+        clientSessionId: "sess_ok",
+        clientSeq: 2,
+        clientRunId: 1,
+        clientRunTapCount: 2,
+      }),
+    ).toBeNull();
+    expect(
+      parseWatchMomentReactionPayload({
+        gameId: "game-1",
+        gameKind: "influence",
+        cueKey: "r1:cue:1",
+        sentiment: "up",
+        tapCount: 1,
+        elapsedMs: 120,
+        activePart: "speech",
+        playbackMode: "replay",
+        clientRunId: 1,
+        clientRunTapCount: 1,
+      }),
+    ).toBeNull();
   });
 });

@@ -2,8 +2,10 @@ import { createHash, createHmac } from "node:crypto";
 import { and, eq, inArray, lte, sql } from "drizzle-orm";
 import {
   WATCH_MAX_REACTED_CUES_PER_VIEWER_PER_GAME,
-  WATCH_MAX_TAPS_PER_CUE,
+  parseReactionSessionsJson,
+  reconcileReactionSessionWrite,
   requiredActiveSecondsForView,
+  serializeReactionSessionsJson,
   type WatchGameKind,
   type WatchMomentReactionInput,
   type WatchMomentSentiment,
@@ -473,7 +475,7 @@ export async function recordWatchView(
         target: schema.gameWatchStats.gameId,
         set: {
           viewCount: sql`${schema.gameWatchStats.viewCount} + 1`,
-          updatedAt: nowIso,
+          updatedAt: sql`GREATEST(${schema.gameWatchStats.updatedAt}, ${nowIso})`,
         },
       });
     return true;
@@ -533,6 +535,8 @@ export async function recordWatchMomentReaction(
         nowMs,
         clientSessionId: input.clientSessionId ?? null,
         clientSeq: input.clientSeq ?? null,
+        clientRunId: input.clientRunId ?? null,
+        clientRunTapCount: input.clientRunTapCount ?? null,
       });
       return { recorded: true, sentiment: result.sentiment, tapCount: result.tapCount };
     } catch (error) {
@@ -592,24 +596,34 @@ export async function recordWatchMomentReaction(
         return { capped: true as const };
       }
     }
-    if (
+    const reconciled = reconcileReactionSessionWrite(
       existing
-      && input.clientSessionId
-      && typeof input.clientSeq === "number"
-      && existing.clientSessionId === input.clientSessionId
-      && existing.clientSeq !== null
-      && input.clientSeq <= existing.clientSeq
-    ) {
+        ? {
+            sentiment: existing.sentiment,
+            tapCount: existing.tapCount,
+            sessions: parseReactionSessionsJson(existing.clientSessionsJson),
+          }
+        : null,
+      {
+        sentiment: input.sentiment,
+        tapCount: input.tapCount,
+        clientSessionId: input.clientSessionId ?? null,
+        clientSeq: typeof input.clientSeq === "number" ? input.clientSeq : null,
+        clientRunId: typeof input.clientRunId === "number" ? input.clientRunId : null,
+        clientRunTapCount: typeof input.clientRunTapCount === "number" ? input.clientRunTapCount : null,
+      },
+    );
+    if (reconciled.ignored) {
       return {
         capped: false as const,
-        sentiment: existing.sentiment,
-        tapCount: existing.tapCount,
+        sentiment: reconciled.sentiment,
+        tapCount: reconciled.tapCount,
       };
     }
     const previousSentiment = existing?.sentiment ?? null;
-    const nextTapCount = existing && existing.sentiment === input.sentiment
-      ? Math.min(WATCH_MAX_TAPS_PER_CUE, existing.tapCount + input.tapCount)
-      : Math.min(WATCH_MAX_TAPS_PER_CUE, input.tapCount);
+    const nextTapCount = reconciled.tapCount;
+    const nextSessionsJson = serializeReactionSessionsJson(reconciled.sessions);
+    const effectiveUpdatedAtMs = Math.max(nowMs, existing?.updatedAtMs ?? 0);
 
     await tx
       .insert(schema.watchMomentReactions)
@@ -630,9 +644,8 @@ export async function recordWatchMomentReaction(
         audience: input.audience ?? null,
         playbackMode: input.playbackMode,
         firstReactedAtMs: existing?.firstReactedAtMs ?? nowMs,
-        updatedAtMs: nowMs,
-        clientSessionId: input.clientSessionId ?? null,
-        clientSeq: input.clientSeq ?? null,
+        updatedAtMs: effectiveUpdatedAtMs,
+        clientSessionsJson: nextSessionsJson,
       })
       .onConflictDoUpdate({
         target: [
@@ -651,9 +664,8 @@ export async function recordWatchMomentReaction(
           activePart: input.activePart,
           audience: input.audience ?? null,
           playbackMode: input.playbackMode,
-          updatedAtMs: nowMs,
-          clientSessionId: input.clientSessionId ?? null,
-          clientSeq: input.clientSeq ?? null,
+          updatedAtMs: effectiveUpdatedAtMs,
+          clientSessionsJson: nextSessionsJson,
         },
       });
 
@@ -689,7 +701,7 @@ export async function recordWatchMomentReaction(
           set: {
             upReactionCount: sql`GREATEST(0, ${schema.gameWatchStats.upReactionCount} + ${upDelta})`,
             downReactionCount: sql`GREATEST(0, ${schema.gameWatchStats.downReactionCount} + ${downDelta})`,
-            updatedAt: nowIso,
+            updatedAt: sql`GREATEST(${schema.gameWatchStats.updatedAt}, ${nowIso})`,
           },
         });
     }
@@ -709,6 +721,7 @@ export interface WatchStateFlushResult {
   flushedReactions: number;
   skippedMissingGames: number;
   clearedGames: number;
+  unclearedGames: number;
   failedGames: number;
   remainingDirty: number;
   hasMore: boolean;
@@ -726,8 +739,9 @@ const MAX_DIRTY_REACTION_PAGES_PER_GAME = 5;
  * immediately with ZERO PostgreSQL queries (preserving 0-ACU Aurora auto-pause).
  *
  * Concurrency & scale invariants:
- * - Stats upserts are fenced by monotonic `statsVersion` so out-of-order flushes
- *   never overwrite newer reaction totals or timestamps.
+ * - Stats upserts are fenced by monotonic `statsVersion` and preserve monotonic
+ *   `updatedAt` via `GREATEST(...)` so out-of-order flushes or delayed mutations
+ *   never overwrite newer reaction totals or regress timestamps.
  * - Reaction flushes read bounded pages from the transactional `DIRTY_REACTIONS#<gameId>`
  *   delta partition (never scanning lifetime reaction history), lock only users in the
  *   current delta page `FOR SHARE`, fence SQL upserts by monotonic `cloudVersion`, and
@@ -741,6 +755,7 @@ export async function flushDirtyWatchStateToPostgres(
   options: {
     limit?: number;
     afterGameId?: string | null;
+    includeReactions?: boolean;
     transport?: CloudWatchStateTransport | null;
   } = {},
 ): Promise<WatchStateFlushResult> {
@@ -753,6 +768,7 @@ export async function flushDirtyWatchStateToPostgres(
       flushedReactions: 0,
       skippedMissingGames: 0,
       clearedGames: 0,
+      unclearedGames: 0,
       failedGames: 0,
       remainingDirty: 0,
       hasMore: false,
@@ -763,6 +779,7 @@ export async function flushDirtyWatchStateToPostgres(
 
   const batchLimit = Math.max(1, Math.min(199, options.limit ?? 50));
   const afterGameId = options.afterGameId?.trim() || undefined;
+  const includeReactions = options.includeReactions !== false;
   const listed = await transport.listDirtyGames(batchLimit + 1, afterGameId);
   if (listed.length === 0) {
     return {
@@ -770,6 +787,7 @@ export async function flushDirtyWatchStateToPostgres(
       flushedReactions: 0,
       skippedMissingGames: 0,
       clearedGames: 0,
+      unclearedGames: 0,
       failedGames: 0,
       remainingDirty: 0,
       hasMore: false,
@@ -831,14 +849,14 @@ export async function flushDirtyWatchStateToPostgres(
               upReactionCount: stats.upReactionCount,
               downReactionCount: stats.downReactionCount,
               statsVersion: stats.statsVersion,
-              updatedAt: updatedAtIso,
+              updatedAt: sql`GREATEST(${schema.gameWatchStats.updatedAt}, ${updatedAtIso})`,
             },
             where: sql`${schema.gameWatchStats.statsVersion} <= ${stats.statsVersion}`,
           });
       }
 
-      let reactionsDrained = true;
-      if (dirty.hasReactions) {
+      let reactionsDrained = !dirty.hasReactions || includeReactions;
+      if (includeReactions && dirty.hasReactions) {
         for (let pageIndex = 0; pageIndex < MAX_DIRTY_REACTION_PAGES_PER_GAME; pageIndex++) {
           const page = await transport.listDirtyGameReactionsPage(
             dirty.gameId,
@@ -973,6 +991,7 @@ export async function flushDirtyWatchStateToPostgres(
     flushedReactions,
     skippedMissingGames,
     clearedGames,
+    unclearedGames: unclearedInBatch,
     failedGames,
     remainingDirty,
     hasMore: remainingDirty > 0,
@@ -981,16 +1000,30 @@ export async function flushDirtyWatchStateToPostgres(
   };
 }
 
-/** Best-effort flush helper used by admin listings before SQL sorting by view count. */
+/**
+ * Best-effort aggregate stats flush used by admin listings before SQL sorting by
+ * view count. Walks paginated `DIRTY_GAME` pages in lightweight stats-only mode so
+ * high-view games past the first 50 dirty markers are still synchronized before
+ * ranking without delaying the admin request on reaction delta pages.
+ */
 export async function flushDirtyWatchStatsForAdminBestEffort(
   db: DrizzleDB,
-  options: { limit?: number; transport?: CloudWatchStateTransport | null } = {},
+  options: { limit?: number; maxPages?: number; transport?: CloudWatchStateTransport | null } = {},
 ): Promise<void> {
+  const pageSize = options.limit ?? 100;
+  const maxPages = Math.max(1, options.maxPages ?? 20);
   try {
-    await flushDirtyWatchStateToPostgres(db, {
-      limit: options.limit ?? 50,
-      transport: options.transport,
-    });
+    let cursor: string | null = null;
+    for (let page = 0; page < maxPages; page++) {
+      const outcome = await flushDirtyWatchStateToPostgres(db, {
+        limit: pageSize,
+        afterGameId: cursor,
+        includeReactions: false,
+        transport: options.transport,
+      });
+      if (!outcome.nextCursor) break;
+      cursor = outcome.nextCursor;
+    }
   } catch (error) {
     console.warn(
       "[watch-tracking] Opportunistic dirty flush failed:",

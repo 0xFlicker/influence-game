@@ -204,6 +204,7 @@ export function createLambdaSqsEventRoutes(
       let flushedReactions = 0;
       let skippedMissingGames = 0;
       let clearedGames = 0;
+      let unclearedGames = 0;
       let failedGames = 0;
       let dbTouched = false;
       let continuationQueued = false;
@@ -214,6 +215,7 @@ export function createLambdaSqsEventRoutes(
         flushedReactions += batch.flushedReactions;
         skippedMissingGames += batch.skippedMissingGames;
         clearedGames += batch.clearedGames;
+        unclearedGames += batch.unclearedGames;
         failedGames += batch.failedGames;
         dbTouched ||= batch.dbTouched;
       };
@@ -221,25 +223,43 @@ export function createLambdaSqsEventRoutes(
       accumulate(result);
       if (result.hasMore) {
         const advancingCursor = result.nextCursor !== null;
+        const batchMadeProgress =
+          result.flushedGames > 0 || result.flushedReactions > 0 || result.skippedMissingGames > 0;
+        const retainedInBatch = result.failedGames > 0 || result.unclearedGames > 0;
         continuationQueued = await enqueueAsyncJobIfConfigured("watch_state_flush", "backlog", {
-          delaySeconds: advancingCursor || result.clearedGames > 0 ? 2 : 15,
+          delaySeconds: batchMadeProgress ? 2 : advancingCursor ? 5 : 15,
           payload: {
             ...(result.nextCursor ? { afterGameId: result.nextCursor } : {}),
-            ...(result.failedGames > 0 && result.nextCursor ? { retryFailedOnWrap: true } : {}),
-            stalledAttempts: advancingCursor || result.clearedGames > 0 ? 0 : 1,
+            ...(retainedInBatch && result.nextCursor ? { wrapRequired: true } : {}),
+            ...(advancingCursor && batchMadeProgress ? { passProgress: true } : {}),
+            stalledAttempts: advancingCursor || batchMadeProgress ? 0 : 1,
           },
         });
         // When no async SQS queue is configured (e.g. standalone/local runtime),
         // drain bounded batches inline while advancing cursor or making progress.
         let cursor = result.nextCursor;
-        for (
-          let pass = 1;
-          !continuationQueued && result.hasMore && (cursor !== null || result.clearedGames > 0) && pass < 20;
-          pass++
-        ) {
+        let wrapRequired = retainedInBatch && cursor !== null;
+        let passProgress = batchMadeProgress;
+        for (let pass = 1; !continuationQueued && pass < 20; pass++) {
+          const canAdvance = cursor !== null;
+          const shouldWrap = !canAdvance && (result.hasMore || wrapRequired) && passProgress;
+          if (!canAdvance && !shouldWrap) break;
+          if (shouldWrap) {
+            wrapRequired = false;
+            passProgress = false;
+          }
           result = await flushDirtyWatchStateToPostgres(db, { afterGameId: cursor });
           accumulate(result);
+          const stepProgress =
+            result.flushedGames > 0 || result.flushedReactions > 0 || result.skippedMissingGames > 0;
+          passProgress ||= stepProgress;
+          const stepRetained = result.failedGames > 0 || result.unclearedGames > 0;
           cursor = result.nextCursor;
+          if (cursor !== null) {
+            wrapRequired ||= stepRetained;
+          } else if (!stepRetained && !wrapRequired) {
+            break;
+          }
         }
       }
 
@@ -249,6 +269,7 @@ export function createLambdaSqsEventRoutes(
         flushedReactions,
         skippedMissingGames,
         clearedGames,
+        unclearedGames,
         failedGames,
         remainingDirty: result.remainingDirty,
         hasMore: result.hasMore,

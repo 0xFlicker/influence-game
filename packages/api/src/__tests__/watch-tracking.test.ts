@@ -9,8 +9,9 @@ import { createDatabaseWakeController, isDeferredDatabaseWakePath } from "../mid
 import { createWatchRoutes } from "../routes/watch.js";
 import { createAdminRoutes } from "../routes/admin.js";
 import { createWerewolfAdminRoutes } from "../routes/werewolf-admin.js";
+import { createWerewolfRoutes } from "../routes/werewolf.js";
 import { createLambdaSqsEventRoutes } from "../routes/lambda-sqs-events.js";
-import { executeAsyncJob } from "../services/async-job-runner.js";
+import { executeAsyncJob, parseAsyncJobEnvelope, type AsyncJobEnvelope } from "../services/async-job-runner.js";
 import { setCloudJobTransportForTests } from "../services/cloud-job-dispatcher.js";
 import { deleteAccount } from "../services/account-deletion.js";
 import { processAccountDeletionTask } from "../services/account-deletion-worker.js";
@@ -391,6 +392,7 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
       flushedReactions: 0,
       skippedMissingGames: 0,
       clearedGames: 0,
+      unclearedGames: 0,
       failedGames: 0,
       remainingDirty: 0,
       hasMore: false,
@@ -1783,5 +1785,473 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
       .where(eq(schema.gameWatchStats.gameId, game.id));
     expect(stats?.downReactionCount).toBe(1);
     expect(stats?.upReactionCount).toBe(0);
+
+    // UC-08 / AC-05: Reverse-order same-sentiment bursts (seq=2 run=5 arrives before seq=1 run=3)
+    // and duplicate delivery converge to tapCount=5; up->down->up and A2->B1->A1 interleaving hold.
+    const resRunSeq2 = await app.request("/api/watch/moment-reaction", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0",
+      },
+      body: JSON.stringify({
+        gameId: game.id,
+        gameKind: "influence",
+        cueKey: "r2:turn:9",
+        sentiment: "up",
+        tapCount: 2,
+        elapsedMs: 400,
+        activePart: "speech",
+        playbackMode: "replay",
+        clientSessionId: "pg-run-A",
+        clientSeq: 2,
+        clientRunId: 1,
+        clientRunTapCount: 5,
+      }),
+    });
+    expect(await resRunSeq2.json()).toMatchObject({ recorded: true, sentiment: "up", tapCount: 5 });
+
+    const resRunSeq1 = await app.request("/api/watch/moment-reaction", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0",
+      },
+      body: JSON.stringify({
+        gameId: game.id,
+        gameKind: "influence",
+        cueKey: "r2:turn:9",
+        sentiment: "up",
+        tapCount: 3,
+        elapsedMs: 200,
+        activePart: "speech",
+        playbackMode: "replay",
+        clientSessionId: "pg-run-A",
+        clientSeq: 1,
+        clientRunId: 1,
+        clientRunTapCount: 3,
+      }),
+    });
+    expect(await resRunSeq1.json()).toMatchObject({ recorded: true, sentiment: "up", tapCount: 5 });
+
+    // Interleaved session B writes down, then delayed session A seq=1 arrives -> B's down MUST survive!
+    const resTabB = await app.request("/api/watch/moment-reaction", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0",
+      },
+      body: JSON.stringify({
+        gameId: game.id,
+        gameKind: "influence",
+        cueKey: "r2:turn:9",
+        sentiment: "down",
+        tapCount: 1,
+        elapsedMs: 500,
+        activePart: "speech",
+        playbackMode: "replay",
+        clientSessionId: "pg-run-B",
+        clientSeq: 1,
+        clientRunId: 1,
+        clientRunTapCount: 1,
+      }),
+    });
+    expect(await resTabB.json()).toMatchObject({ recorded: true, sentiment: "down", tapCount: 1 });
+
+    const resStaleA = await app.request("/api/watch/moment-reaction", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0",
+      },
+      body: JSON.stringify({
+        gameId: game.id,
+        gameKind: "influence",
+        cueKey: "r2:turn:9",
+        sentiment: "up",
+        tapCount: 1,
+        elapsedMs: 100,
+        activePart: "speech",
+        playbackMode: "replay",
+        clientSessionId: "pg-run-A",
+        clientSeq: 1,
+        clientRunId: 1,
+        clientRunTapCount: 1,
+      }),
+    });
+    expect(await resStaleA.json()).toMatchObject({ recorded: true, sentiment: "down", tapCount: 1 });
+  });
+
+  test("scheduled worker wraps back to partially drained early games (>1000 deltas), stops multi-page persistent failures cleanly, preserves monotonic stats updatedAt, ranks >50 dirty games accurately, and registers immediate Werewolf creation for cold instances", async () => {
+    await seedRBAC(db);
+    const adminId = await insertUser(randomUUID(), ["admin"]);
+    const adminToken = await createSessionToken(adminId, {
+      roles: ["admin"],
+      permissions: ["view_admin", "create_game", "start_game"],
+    });
+    const viewerId = await insertUser();
+    const viewerToken = await createSessionToken(viewerId);
+
+    // (1) SF-10: 51 dirty games where game 0 has 6 pages of reaction deltas (>5 page budget per pass).
+    //     Scheduled sweep + SQS continuation must drain games 1..50, wrap back to game 0, and clear all 51.
+    const sf10Ids = Array.from({ length: 51 }, (_, i) => `sf10-${String(i).padStart(3, "0")}-${randomUUID().slice(0, 8)}`);
+    await db.insert(schema.games).values(
+      sf10Ids.map((id, i) => ({
+        id,
+        slug: `sf10-game-${i}`,
+        gameKind: "influence" as const,
+        status: "completed" as const,
+        config: "{}",
+        minPlayers: 6,
+        maxPlayers: 6,
+      })),
+    );
+    const dirtyMap10 = new Map<string, CloudDirtyWatchGame>(
+      sf10Ids.map((id, i) => [
+        id,
+        {
+          gameId: id,
+          dirtyAtMs: 50_000 + i,
+          dirtyRevision: 1,
+          dirtyToken: `tok-${i}`,
+          hasViews: true,
+          hasReactions: i === 0,
+        },
+      ]),
+    );
+    let game0RemainingPages = 6;
+    const queuedJobs: AsyncJobEnvelope[] = [];
+    const origAsyncQueueUrl = process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = "https://sqs.us-west-1.amazonaws.com/123456789012/test-watch-async";
+    setCloudJobTransportForTests({
+      send: async (input) => {
+        const parsed = parseAsyncJobEnvelope(input.body);
+        if (parsed) queuedJobs.push(parsed);
+        return { messageId: randomUUID() };
+      },
+    });
+    try {
+    const sf10Transport: CloudWatchStateTransport = {
+      readUserProgress: async () => null,
+      readUserProgressBatch: async () => ({}),
+      putUserProgress: async () => ({ saved: true }),
+      recordUniqueView: async () => ({ counted: true }),
+      recordMomentReaction: async () => ({ sentiment: "up", tapCount: 1 }),
+      listDirtyGames: async (limit = 50, afterGameId) =>
+        [...dirtyMap10.values()]
+          .sort((a, b) => a.gameId.localeCompare(b.gameId))
+          .filter((e) => (!afterGameId ? true : e.gameId > afterGameId))
+          .slice(0, limit),
+      readGameStats: async (gid) => ({
+        gameId: gid,
+        viewCount: 3,
+        upReactionCount: gid === sf10Ids[0] ? 1 : 0,
+        downReactionCount: 0,
+        statsVersion: 1,
+        updatedAtMs: 60_000,
+      }),
+      listGameReactions: async () => [],
+      listDirtyGameReactionsPage: async (gid) => {
+        if (gid !== sf10Ids[0] || game0RemainingPages <= 0) {
+          return { items: [], hasMore: false };
+        }
+        const pageNum = 7 - game0RemainingPages;
+        game0RemainingPages -= 1;
+        return {
+          items: [
+            {
+              gameId: gid,
+              gameKind: "influence",
+              cueHash: `h-${pageNum}`,
+              viewerKeyHash: `v-${pageNum}`,
+              userId: null,
+              cueKey: `cue-${pageNum}`,
+              previousCueKey: null,
+              sentiment: "up",
+              tapCount: 1,
+              elapsedMs: 100,
+              cueDurationMs: 4000,
+              boundaryDistanceMs: 100,
+              activePart: "speech",
+              audience: null,
+              playbackMode: "replay",
+              firstReactedAtMs: 50_000,
+              updatedAtMs: 50_000,
+              version: 1,
+            },
+          ],
+          hasMore: game0RemainingPages > 0,
+        };
+      },
+      clearDirtyGameReactionIfUnchanged: async () => true,
+      clearDirtyGameIfUnchanged: async (gid) => dirtyMap10.delete(gid),
+      deleteOrphanGameWatchData: async () => {},
+      isUserDeleted: async () => false,
+      deleteUserWatchData: async () => ({ deletedProgressCount: 0, anonymizedReactionCount: 0 }),
+    };
+    setCloudWatchStateTransportForTests(sf10Transport);
+    const sqsApp = createLambdaSqsEventRoutes(db, { apiRuntimeRole: "job-worker" });
+    const trig10 = await sqsApp.request(
+      "/api/internal/lambda-sqs-events",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source: "house.watch-state-flush" }),
+      },
+      { clientAddress: "127.0.0.1" },
+    );
+    expect(trig10.status).toBe(200);
+    const trig10Body = (await trig10.json()) as { continuationQueued: boolean };
+    expect(trig10Body.continuationQueued).toBe(true);
+    expect(queuedJobs).toHaveLength(1);
+    expect(queuedJobs[0]?.payload?.wrapRequired).toBe(true);
+    // Drain all queued SQS continuation envelopes (page 2 clears game 51, then wraps back to finish game 0!).
+    let guard10 = 0;
+    while (queuedJobs.length > 0 && guard10 < 10) {
+      guard10 += 1;
+      const next = queuedJobs.shift()!;
+      await executeAsyncJob(db, next);
+    }
+    expect(guard10).toBe(2);
+    expect(dirtyMap10.size).toBe(0);
+    expect(game0RemainingPages).toBe(0);
+    const game0Reactions = await db
+      .select()
+      .from(schema.watchMomentReactions)
+      .where(eq(schema.watchMomentReactions.gameId, sf10Ids[0]!));
+    expect(game0Reactions).toHaveLength(6);
+
+    // (2) SF-15: Flushing a newer statsVersion with an older updatedAtMs preserves max updatedAt in Postgres.
+    const olderIso = new Date(10_000).toISOString();
+    const newerIso = new Date(90_000).toISOString();
+    await db
+      .update(schema.gameWatchStats)
+      .set({ statsVersion: 1, updatedAt: newerIso })
+      .where(eq(schema.gameWatchStats.gameId, sf10Ids[0]!));
+    dirtyMap10.set(sf10Ids[0]!, {
+      gameId: sf10Ids[0]!,
+      dirtyAtMs: 10_000,
+      dirtyRevision: 2,
+      dirtyToken: "tok-mono",
+      hasViews: true,
+      hasReactions: false,
+    });
+    await flushDirtyWatchStateToPostgres(db, {
+      transport: {
+        ...sf10Transport,
+        readGameStats: async (gid) => ({
+          gameId: gid,
+          viewCount: 4,
+          upReactionCount: 1,
+          downReactionCount: 0,
+          statsVersion: 2,
+          updatedAtMs: 10_000,
+        }),
+      },
+    });
+    const [monoRow] = await db
+      .select()
+      .from(schema.gameWatchStats)
+      .where(eq(schema.gameWatchStats.gameId, sf10Ids[0]!));
+    expect(monoRow?.statsVersion).toBe(2);
+    expect(monoRow?.updatedAt).toBe(newerIso);
+    expect(monoRow?.updatedAt).not.toBe(olderIso);
+
+    // (3) SF-11: 51 permanently failing games across 2 pages MUST hit the stalled-pass cap and stop scheduling.
+    const sf11Ids = Array.from({ length: 51 }, (_, i) => `sf11-${String(i).padStart(3, "0")}-${randomUUID().slice(0, 8)}`);
+    await db.insert(schema.games).values(
+      sf11Ids.map((id, i) => ({
+        id,
+        slug: `sf11-fail-${i}`,
+        gameKind: "influence" as const,
+        status: "completed" as const,
+        config: "{}",
+        minPlayers: 6,
+        maxPlayers: 6,
+      })),
+    );
+    const dirtyMap11 = new Map<string, CloudDirtyWatchGame>(
+      sf11Ids.map((id, i) => [
+        id,
+        {
+          gameId: id,
+          dirtyAtMs: 1_000,
+          dirtyRevision: 1,
+          dirtyToken: `f-${i}`,
+          hasViews: true,
+          hasReactions: false,
+        },
+      ]),
+    );
+    queuedJobs.length = 0;
+    setCloudWatchStateTransportForTests({
+      ...sf10Transport,
+      listDirtyGames: async (limit = 50, afterGameId) =>
+        [...dirtyMap11.values()]
+          .sort((a, b) => a.gameId.localeCompare(b.gameId))
+          .filter((e) => (!afterGameId ? true : e.gameId > afterGameId))
+          .slice(0, limit),
+      readGameStats: async () => {
+        throw new Error("persistent storage error");
+      },
+    });
+    const trig11 = await sqsApp.request(
+      "/api/internal/lambda-sqs-events",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source: "house.watch-state-flush" }),
+      },
+      { clientAddress: "127.0.0.1" },
+    );
+    expect(trig11.status).toBe(200);
+    expect(((await trig11.json()) as { continuationQueued: boolean }).continuationQueued).toBe(true);
+    let processedJobs = 0;
+    while (queuedJobs.length > 0 && processedJobs < 30) {
+      processedJobs += 1;
+      const next = queuedJobs.shift()!;
+      await executeAsyncJob(db, next);
+    }
+    expect(queuedJobs).toHaveLength(0);
+    // 6 traversals * 2 pages - 1 initial trigger = 11 continuation jobs, strictly bounded!
+    expect(processedJobs).toBe(11);
+
+    // (4) AC-04: >50 dirty games where the highest-view Werewolf game is past page 1 (>50):
+    //     GET /api/admin/werewolf?sort=most_watched flushes all dirty pages and ranks it #1.
+    const baseMs = Date.UTC(2026, 1, 1, 0, 0, 0);
+    const wolfOverflowIds = Array.from({ length: 105 }, (_, i) => `zzzz-${String(i).padStart(3, "0")}-${randomUUID().slice(0, 8)}`);
+    await db.insert(schema.games).values(
+      wolfOverflowIds.map((id, i) => ({
+        id,
+        slug: `wolf-dirty-page-${String(i).padStart(3, "0")}`,
+        gameKind: "werewolf" as const,
+        status: "completed" as const,
+        config: "{}",
+        minPlayers: 6,
+        maxPlayers: 6,
+        createdAt: new Date(baseMs + i * 60_000).toISOString(),
+      })),
+    );
+    // Put 105 dirty games (> default 100-item admin flush page); oldest game sits at item #105 with 77 views.
+    const highViewWolfId = wolfOverflowIds[0]!;
+    const ac04Dirty = new Map<string, CloudDirtyWatchGame>();
+    for (let i = 1; i <= 104; i++) {
+      const id = wolfOverflowIds[i]!;
+      ac04Dirty.set(id, {
+        gameId: id,
+        dirtyAtMs: 70_000 + i,
+        dirtyRevision: 1,
+        dirtyToken: `ac04-${i}`,
+        hasViews: true,
+        hasReactions: false,
+      });
+    }
+    ac04Dirty.set(highViewWolfId, {
+      gameId: highViewWolfId,
+      dirtyAtMs: 70_999,
+      dirtyRevision: 1,
+      dirtyToken: "ac04-top",
+      hasViews: true,
+      hasReactions: true,
+    });
+    // Sort key puts highViewWolfId AFTER the first 104 dirty games (past a 100-item page).
+    const ac04Order = [...ac04Dirty.keys()].filter((k) => k !== highViewWolfId).sort();
+    ac04Order.push(highViewWolfId);
+    setCloudWatchStateTransportForTests({
+      ...sf10Transport,
+      listDirtyGames: async (limit = 50, afterGameId) => {
+        const startIdx = afterGameId ? ac04Order.indexOf(afterGameId) + 1 : 0;
+        return ac04Order
+          .slice(startIdx, startIdx + limit)
+          .map((id) => ac04Dirty.get(id))
+          .filter((entry): entry is CloudDirtyWatchGame => Boolean(entry));
+      },
+      readGameStats: async (gid) => ({
+        gameId: gid,
+        viewCount: gid === highViewWolfId ? 77 : 2,
+        upReactionCount: 0,
+        downReactionCount: 0,
+        statsVersion: 1,
+        updatedAtMs: 80_000,
+      }),
+      clearDirtyGameIfUnchanged: async (gid) => ac04Dirty.delete(gid),
+    });
+    const wolfAdminApp = createWerewolfAdminRoutes(db);
+    const rankedRes = await wolfAdminApp.request("/api/admin/werewolf?sort=most_watched", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    expect(rankedRes.status).toBe(200);
+    const rankedRows = (await rankedRes.json()) as Array<{ id: string; viewCount: number }>;
+    expect(rankedRows[0]).toMatchObject({ id: highViewWolfId, viewCount: 77 });
+    // Because highViewWolfId had pending reactions, stats-only admin flush left its DIRTY_GAME marker intact.
+    expect(ac04Dirty.has(highViewWolfId)).toBe(true);
+
+    // (5) AC-01: Immediate POST /api/werewolf registers GAME_ELIGIBLE#<id> BEFORE returning 201,
+    //     so a cold API instance accepts watch writes immediately without a spectator read.
+    const eligibleMarkers = new Map<string, string>();
+    const savedProgress: Array<{ userId: string; gameId: string }> = [];
+    setCloudWatchStateTransportForTests({
+      ...sf10Transport,
+      markWatchableGame: async (gid, kind) => {
+        eligibleMarkers.set(gid, kind);
+      },
+      isWatchableGameMarked: async (gid, kind) => eligibleMarkers.get(gid) === kind,
+      putUserProgress: async (uid, progress) => {
+        savedProgress.push({ userId: uid, gameId: progress.gameId });
+        return { saved: true };
+      },
+    });
+    const werewolfApp = createWerewolfRoutes(db);
+    const createRes = await werewolfApp.request("/api/werewolf", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        preset: "one_wolf",
+        agentProfileIds: [],
+        maxDays: 1,
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as { id: string; slug: string };
+    expect(eligibleMarkers.get(created.id)).toBe("werewolf");
+
+    // Simulate a completely cold sibling Lambda instance: empty in-process cache + cold DB + empty projection store.
+    clearVerifiedWatchGameCacheForTests();
+    const coldWatchApp = createWatchRoutes(db, {
+      isDatabaseWarm: () => false,
+      projectionStore: createMemoryPublicProjectionStore(),
+    });
+    const coldWrite = await coldWatchApp.request(`/api/watch/progress/${created.id}`, {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${viewerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        gameKind: "werewolf",
+        cueKey: `${created.id}:mystery:1`,
+        elapsedMs: 1200,
+        cursor: 1,
+        audience: "mystery",
+        progressRatio: 0.1,
+        completed: false,
+        followingLive: true,
+        updatedAtMs: Date.now(),
+      }),
+    });
+    expect(coldWrite.status).toBe(200);
+    expect(await coldWrite.json()).toMatchObject({ saved: true });
+    expect(savedProgress).toEqual([{ userId: viewerId, gameId: created.id }]);
+    } finally {
+      if (origAsyncQueueUrl === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+      else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = origAsyncQueueUrl;
+    }
   });
 });

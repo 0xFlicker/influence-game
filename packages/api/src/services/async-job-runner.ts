@@ -1485,30 +1485,42 @@ export async function executeAsyncJob(
         typeof envelope.payload?.afterGameId === "string" && envelope.payload.afterGameId.trim().length > 0
           ? envelope.payload.afterGameId.trim()
           : null;
-      const retryFailedOnWrap = envelope.payload?.retryFailedOnWrap === true;
+      const prevWrapRequired =
+        envelope.payload?.wrapRequired === true || envelope.payload?.retryFailedOnWrap === true;
+      const prevPassProgress = envelope.payload?.passProgress === true;
+
       const outcome = await flushDirtyWatchStateToPostgres(db, { afterGameId });
       const advancingCursor = outcome.nextCursor !== null;
-      const shouldWrapRetry = !advancingCursor && !outcome.hasMore && retryFailedOnWrap && afterGameId !== null;
-      if (outcome.hasMore || shouldWrapRetry) {
-        const madeProgress = advancingCursor || outcome.clearedGames > 0;
-        const nextStalled = shouldWrapRetry
-          ? prevStalled + 1
-          : madeProgress
-            ? 0
-            : prevStalled + 1;
+      const batchMadeProgress =
+        outcome.flushedGames > 0 || outcome.flushedReactions > 0 || outcome.skippedMissingGames > 0;
+      const retainedInBatch = outcome.failedGames > 0 || outcome.unclearedGames > 0;
+      const passProgress = prevPassProgress || batchMadeProgress;
+      const needsWrap = !advancingCursor && prevWrapRequired && afterGameId !== null;
+
+      if (advancingCursor) {
+        // Mid-pass cursor advance: preserve stalledAttempts unchanged so a multi-page
+        // failing backlog cannot reset the stall counter simply by moving across pages.
+        const delaySeconds = batchMadeProgress ? 2 : 5;
+        await enqueueAsyncJobIfConfigured("watch_state_flush", "backlog", {
+          delaySeconds,
+          payload: {
+            afterGameId: outcome.nextCursor,
+            ...(prevWrapRequired || retainedInBatch ? { wrapRequired: true } : {}),
+            ...(passProgress ? { passProgress: true } : {}),
+            stalledAttempts: prevStalled,
+          },
+        });
+      } else if (outcome.hasMore || needsWrap) {
+        // End of a full cursor traversal: reset stalledAttempts only if this traversal
+        // made real progress; otherwise increment and stop after 5 stalled full passes.
+        const nextStalled = passProgress ? 0 : prevStalled + 1;
         if (nextStalled <= 5) {
-          const delaySeconds = shouldWrapRetry
-            ? clampDelaySeconds(15 * 2 ** Math.min(nextStalled - 1, 3), 15, 120)
-            : madeProgress
-              ? 2
-              : clampDelaySeconds(15 * 2 ** Math.min(nextStalled - 1, 3), 15, 120);
+          const delaySeconds = passProgress
+            ? 2
+            : clampDelaySeconds(15 * 2 ** Math.min(nextStalled - 1, 3), 15, 120);
           await enqueueAsyncJobIfConfigured("watch_state_flush", "backlog", {
             delaySeconds,
             payload: {
-              ...(outcome.nextCursor ? { afterGameId: outcome.nextCursor } : {}),
-              ...((retryFailedOnWrap || outcome.failedGames > 0) && outcome.nextCursor
-                ? { retryFailedOnWrap: true }
-                : {}),
               stalledAttempts: nextStalled,
             },
           });
@@ -1517,7 +1529,10 @@ export async function executeAsyncJob(
       return {
         kind: envelope.kind,
         targetId: envelope.targetId,
-        status: outcome.flushedGames > 0 || outcome.skippedMissingGames > 0 ? "flushed" : "clean",
+        status:
+          outcome.flushedGames > 0 || outcome.flushedReactions > 0 || outcome.skippedMissingGames > 0
+            ? "flushed"
+            : "clean",
       };
     }
   }

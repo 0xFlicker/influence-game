@@ -24,6 +24,7 @@ export const WATCH_MAX_CUE_KEY_LENGTH = 512;
 export const WATCH_GAME_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
 export const WATCH_CLIENT_SESSION_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
 export const WATCH_MAX_CLIENT_SEQ = 1_000_000;
+export const WATCH_MAX_TRACKED_REACTION_SESSIONS = 16;
 
 export interface WatchProgressRecord {
   gameId: string;
@@ -69,6 +70,175 @@ export interface WatchMomentReactionInput {
   playbackMode: WatchPlaybackMode;
   clientSessionId?: string | null;
   clientSeq?: number | null;
+  clientRunId?: number | null;
+  clientRunTapCount?: number | null;
+}
+
+export interface WatchReactionSessionCursor {
+  seq: number;
+  runId: number | null;
+  runCount: number;
+  runSentiment: WatchMomentSentiment;
+}
+
+export type WatchReactionSessionMap = Record<string, WatchReactionSessionCursor>;
+
+export function parseReactionSessionsJson(raw: string | null | undefined): WatchReactionSessionMap {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: WatchReactionSessionMap = {};
+    for (const [sessionId, entry] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!WATCH_CLIENT_SESSION_ID_PATTERN.test(sessionId)) continue;
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const obj = entry as Record<string, unknown>;
+      const seq = obj.seq;
+      const runId = obj.runId;
+      const runCount = obj.runCount;
+      const runSentiment = obj.runSentiment;
+      if (
+        typeof seq !== "number"
+        || !Number.isInteger(seq)
+        || seq < 1
+        || seq > WATCH_MAX_CLIENT_SEQ
+        || (runId !== null && runId !== undefined && (typeof runId !== "number" || !Number.isInteger(runId) || runId < 1 || runId > WATCH_MAX_CLIENT_SEQ))
+        || typeof runCount !== "number"
+        || !Number.isInteger(runCount)
+        || runCount < 0
+        || runCount > WATCH_MAX_TAPS_PER_CUE
+        || !isValidWatchSentiment(runSentiment)
+      ) {
+        continue;
+      }
+      out[sessionId] = {
+        seq,
+        runId: typeof runId === "number" ? runId : null,
+        runCount,
+        runSentiment,
+      };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function serializeReactionSessionsJson(sessions: WatchReactionSessionMap): string | null {
+  const entries = Object.entries(sessions);
+  if (entries.length === 0) return null;
+  const trimmed = entries.slice(-WATCH_MAX_TRACKED_REACTION_SESSIONS);
+  return JSON.stringify(Object.fromEntries(trimmed));
+}
+
+/**
+ * Applies a moment-reaction write with bounded per-session sequence fencing and
+ * idempotent cumulative run-count reconciliation so out-of-order teardown bursts
+ * (both same-sentiment and opposite-sentiment), retries, and interleaved browser
+ * tabs converge to the exact intended sentiment and tap count.
+ */
+export function reconcileReactionSessionWrite(
+  existing: {
+    sentiment: WatchMomentSentiment;
+    tapCount: number;
+    sessions: WatchReactionSessionMap;
+  } | null,
+  incoming: {
+    sentiment: WatchMomentSentiment;
+    tapCount: number;
+    clientSessionId: string | null;
+    clientSeq: number | null;
+    clientRunId: number | null;
+    clientRunTapCount: number | null;
+  },
+): {
+  ignored: boolean;
+  sentiment: WatchMomentSentiment;
+  tapCount: number;
+  sessions: WatchReactionSessionMap;
+} {
+  const sessions: WatchReactionSessionMap = { ...(existing?.sessions ?? {}) };
+  const sessionId = incoming.clientSessionId;
+  const seq = incoming.clientSeq;
+  const prevSession = sessionId ? sessions[sessionId] : undefined;
+
+  if (existing && sessionId !== null && seq !== null && prevSession && seq <= prevSession.seq) {
+    return {
+      ignored: true,
+      sentiment: existing.sentiment,
+      tapCount: existing.tapCount,
+      sessions,
+    };
+  }
+
+  let nextTapCount: number;
+  if (sessionId !== null && seq !== null && incoming.clientRunTapCount !== null) {
+    const runTapCount = Math.max(1, Math.min(WATCH_MAX_TAPS_PER_CUE, Math.round(incoming.clientRunTapCount)));
+    const sameActiveRun = Boolean(
+      existing
+      && prevSession
+      && existing.sentiment === incoming.sentiment
+      && prevSession.runSentiment === incoming.sentiment
+      && prevSession.runId !== null
+      && prevSession.runId === incoming.clientRunId,
+    );
+    const flippedInSameSession = Boolean(
+      prevSession
+      && prevSession.runId !== null
+      && incoming.clientRunId !== null
+      && prevSession.runId !== incoming.clientRunId,
+    );
+
+    if (sameActiveRun && existing && prevSession) {
+      const delta = Math.max(0, runTapCount - prevSession.runCount);
+      nextTapCount = Math.min(WATCH_MAX_TAPS_PER_CUE, existing.tapCount + delta);
+    } else if (flippedInSameSession) {
+      // A sentiment change occurred within this session between prevSession and this burst
+      // (even if the intermediate opposite-sentiment burst was delayed or dropped), so
+      // this run starts cleanly from zero.
+      nextTapCount = runTapCount;
+    } else if (existing && existing.sentiment === incoming.sentiment) {
+      nextTapCount = Math.min(WATCH_MAX_TAPS_PER_CUE, existing.tapCount + runTapCount);
+    } else {
+      nextTapCount = runTapCount;
+    }
+
+    // Delete before re-inserting so Object.entries preserves LRU recency order.
+    delete sessions[sessionId];
+    sessions[sessionId] = {
+      seq,
+      runId: incoming.clientRunId,
+      runCount: runTapCount,
+      runSentiment: incoming.sentiment,
+    };
+  } else {
+    nextTapCount = existing && existing.sentiment === incoming.sentiment
+      ? Math.min(WATCH_MAX_TAPS_PER_CUE, existing.tapCount + incoming.tapCount)
+      : Math.min(WATCH_MAX_TAPS_PER_CUE, incoming.tapCount);
+    if (sessionId !== null && seq !== null) {
+      delete sessions[sessionId];
+      sessions[sessionId] = {
+        seq,
+        runId: null,
+        runCount: nextTapCount,
+        runSentiment: incoming.sentiment,
+      };
+    }
+  }
+
+  const keys = Object.keys(sessions);
+  if (keys.length > WATCH_MAX_TRACKED_REACTION_SESSIONS) {
+    for (const staleKey of keys.slice(0, keys.length - WATCH_MAX_TRACKED_REACTION_SESSIONS)) {
+      delete sessions[staleKey];
+    }
+  }
+
+  return {
+    ignored: false,
+    sentiment: incoming.sentiment,
+    tapCount: nextTapCount,
+    sessions,
+  };
 }
 
 export function isValidWatchGameId(value: unknown): value is string {
@@ -297,9 +467,19 @@ export function parseWatchMomentReactionPayload(raw: unknown): WatchMomentReacti
 
   let clientSessionId: string | null = null;
   let clientSeq: number | null = null;
+  let clientRunId: number | null = null;
+  let clientRunTapCount: number | null = null;
   const hasSessionId = body.clientSessionId !== null && body.clientSessionId !== undefined;
   const hasClientSeq = body.clientSeq !== null && body.clientSeq !== undefined;
+  const hasRunId = body.clientRunId !== null && body.clientRunId !== undefined;
+  const hasRunTapCount = body.clientRunTapCount !== null && body.clientRunTapCount !== undefined;
   if (hasSessionId !== hasClientSeq) {
+    return null;
+  }
+  if (hasRunId !== hasRunTapCount) {
+    return null;
+  }
+  if ((hasRunId || hasRunTapCount) && !hasSessionId) {
     return null;
   }
   if (hasSessionId && hasClientSeq) {
@@ -317,6 +497,29 @@ export function parseWatchMomentReactionPayload(raw: unknown): WatchMomentReacti
     clientSessionId = body.clientSessionId;
     clientSeq = body.clientSeq;
   }
+  if (hasRunId && hasRunTapCount) {
+    if (
+      typeof body.clientRunId !== "number"
+      || !Number.isInteger(body.clientRunId)
+      || body.clientRunId < 1
+      || body.clientRunId > WATCH_MAX_CLIENT_SEQ
+    ) {
+      return null;
+    }
+    if (
+      typeof body.clientRunTapCount !== "number"
+      || !Number.isInteger(body.clientRunTapCount)
+      || body.clientRunTapCount < 1
+    ) {
+      return null;
+    }
+    const clampedRunTapCount = Math.min(WATCH_MAX_TAPS_PER_CUE, body.clientRunTapCount);
+    if (clampedRunTapCount < tapCount) {
+      return null;
+    }
+    clientRunId = body.clientRunId;
+    clientRunTapCount = clampedRunTapCount;
+  }
 
   return {
     gameId: body.gameId,
@@ -331,5 +534,6 @@ export function parseWatchMomentReactionPayload(raw: unknown): WatchMomentReacti
     audience,
     playbackMode: body.playbackMode,
     ...(clientSessionId !== null && clientSeq !== null ? { clientSessionId, clientSeq } : {}),
+    ...(clientRunId !== null && clientRunTapCount !== null ? { clientRunId, clientRunTapCount } : {}),
   };
 }

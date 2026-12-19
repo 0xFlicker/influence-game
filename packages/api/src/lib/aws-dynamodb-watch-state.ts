@@ -2,6 +2,9 @@ import { randomUUID } from "node:crypto";
 import {
   WATCH_MAX_REACTED_CUES_PER_VIEWER_PER_GAME,
   WATCH_MAX_TAPS_PER_CUE,
+  parseReactionSessionsJson,
+  reconcileReactionSessionWrite,
+  serializeReactionSessionsJson,
   type WatchAudience,
   type WatchGameKind,
   type WatchMomentActivePart,
@@ -49,6 +52,8 @@ export interface CloudMomentReactionWrite {
   nowMs: number;
   clientSessionId?: string | null;
   clientSeq?: number | null;
+  clientRunId?: number | null;
+  clientRunTapCount?: number | null;
 }
 
 export interface CloudMomentReactionRecord {
@@ -70,8 +75,7 @@ export interface CloudMomentReactionRecord {
   firstReactedAtMs: number;
   updatedAtMs: number;
   version: number;
-  clientSessionId?: string | null;
-  clientSeq?: number | null;
+  clientSessionsJson?: string | null;
 }
 
 export interface CloudDirtyWatchGame {
@@ -318,11 +322,8 @@ function decodeReactionItem(item: DdbItem | undefined): CloudMomentReactionRecor
     firstReactedAtMs,
     updatedAtMs,
     version: Math.max(0, Math.round(readNum(item, "version") ?? 0)),
-    ...(readStr(item, "clientSessionId") !== null && readNum(item, "clientSeq") !== null
-      ? {
-          clientSessionId: readStr(item, "clientSessionId"),
-          clientSeq: Math.max(1, Math.round(readNum(item, "clientSeq")!)),
-        }
+    ...(readStr(item, "clientSessionsJson") !== null
+      ? { clientSessionsJson: readStr(item, "clientSessionsJson") }
       : {}),
   };
 }
@@ -509,7 +510,10 @@ export function createAwsSigV4WatchStateTransport(
       // Commit dedupe key, viewCount/statsVersion increment, and DIRTY_GAME marker
       // with a non-reusable dirtyToken atomically so concurrent flushes can never
       // observe DIRTY_GAME before STATS commits or clear a recreated marker via ABA.
-      const maxAttempts = 4;
+      // Condition the STATS updatedAtMs monotonically so delayed older requests never
+      // move aggregate updatedAtMs backwards.
+      const maxAttempts = 5;
+      let statsUpdatedAtMs = nowMs;
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
         const dirtyToken = randomUUID();
         try {
@@ -534,11 +538,12 @@ export function createAwsSigV4WatchStateTransport(
                     sk: { S: "STATS" },
                   },
                   UpdateExpression:
-                    "ADD viewCount :one, statsVersion :one SET gameId = :gameId, updatedAtMs = :nowMs",
+                    "ADD viewCount :one, statsVersion :one SET gameId = :gameId, updatedAtMs = :updatedAtMs",
+                  ConditionExpression: "attribute_not_exists(updatedAtMs) OR updatedAtMs <= :updatedAtMs",
                   ExpressionAttributeValues: {
                     ":one": { N: "1" },
                     ":gameId": { S: gameId },
-                    ":nowMs": { N: String(nowMs) },
+                    ":updatedAtMs": { N: String(statsUpdatedAtMs) },
                   },
                 },
               },
@@ -553,7 +558,7 @@ export function createAwsSigV4WatchStateTransport(
                     "ADD dirtyRevision :one SET dirtyAtMs = :nowMs, dirtyToken = :dirtyToken, hasViews = :true",
                   ExpressionAttributeValues: {
                     ":one": { N: "1" },
-                    ":nowMs": { N: String(nowMs) },
+                    ":nowMs": { N: String(statsUpdatedAtMs) },
                     ":dirtyToken": { S: dirtyToken },
                     ":true": { BOOL: true },
                   },
@@ -565,6 +570,20 @@ export function createAwsSigV4WatchStateTransport(
         } catch (error) {
           if (error instanceof DynamoWatchError && error.isTransactionConditionalFailureAt(0)) {
             return { counted: false };
+          }
+          if (
+            error instanceof DynamoWatchError
+            && error.isTransactionConditionalFailureAt(1)
+            && attempt < maxAttempts - 1
+          ) {
+            const currentStats = await ddbRequest<{ Item?: DdbItem }>("GetItem", {
+              TableName: config.tableName,
+              Key: { pk: { S: `GAME#${gameId}` }, sk: { S: "STATS" } },
+              ConsistentRead: true,
+            });
+            const existingStatsTs = readNum(currentStats.Item, "updatedAtMs") ?? 0;
+            statsUpdatedAtMs = Math.max(statsUpdatedAtMs, existingStatsTs);
+            continue;
           }
           if (error instanceof DynamoWatchError && error.isTransactionConflict && attempt < maxAttempts - 1) {
             await sleepMs(15 + attempt * 20);
@@ -580,7 +599,8 @@ export function createAwsSigV4WatchStateTransport(
       const reactionPk = `GAME_REACTIONS#${record.gameId}`;
       const dirtyReactionPk = `DIRTY_REACTIONS#${record.gameId}`;
       const reactionSk = `${record.cueHash}#${record.viewerKeyHash}`;
-      const maxAttempts = 5;
+      const maxAttempts = 6;
+      let statsUpdatedAtFloorMs = record.nowMs;
 
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
         const existingResult = await ddbRequest<{ Item?: DdbItem }>("GetItem", {
@@ -592,33 +612,39 @@ export function createAwsSigV4WatchStateTransport(
           ConsistentRead: true,
         });
         const existing = decodeReactionItem(existingResult.Item);
-        const incomingSessionId = record.clientSessionId ?? null;
-        const incomingSeq = typeof record.clientSeq === "number" ? record.clientSeq : null;
-        if (
+        const reconciled = reconcileReactionSessionWrite(
           existing
-          && incomingSessionId !== null
-          && incomingSeq !== null
-          && existing.clientSessionId === incomingSessionId
-          && typeof existing.clientSeq === "number"
-          && incomingSeq <= existing.clientSeq
-        ) {
-          // Ignore stale out-of-order request from the same browser mount (e.g., delayed
-          // in-flight burst arriving after a newer teardown keepalive burst).
+            ? {
+                sentiment: existing.sentiment,
+                tapCount: existing.tapCount,
+                sessions: parseReactionSessionsJson(existing.clientSessionsJson),
+              }
+            : null,
+          {
+            sentiment: record.sentiment,
+            tapCount: record.tapCount,
+            clientSessionId: record.clientSessionId ?? null,
+            clientSeq: typeof record.clientSeq === "number" ? record.clientSeq : null,
+            clientRunId: typeof record.clientRunId === "number" ? record.clientRunId : null,
+            clientRunTapCount: typeof record.clientRunTapCount === "number" ? record.clientRunTapCount : null,
+          },
+        );
+        if (reconciled.ignored) {
           return {
-            sentiment: existing.sentiment,
-            tapCount: existing.tapCount,
+            sentiment: reconciled.sentiment,
+            tapCount: reconciled.tapCount,
           };
         }
         const hasExistingRow = Boolean(existingResult.Item);
         const existingVersion = readNum(existingResult.Item, "version");
         const nextVersion = (existingVersion ?? 0) + 1;
         const previousSentiment = existing?.sentiment ?? null;
-        const nextTapCount = existing && existing.sentiment === record.sentiment
-          ? Math.min(WATCH_MAX_TAPS_PER_CUE, existing.tapCount + record.tapCount)
-          : Math.min(WATCH_MAX_TAPS_PER_CUE, record.tapCount);
+        const nextTapCount = reconciled.tapCount;
+        const nextSessionsJson = serializeReactionSessionsJson(reconciled.sessions);
         const firstReactedAtMs = existing?.firstReactedAtMs ?? record.nowMs;
         // Never regress updatedAtMs across optimistic retries of an older wall-clock request.
         const effectiveUpdatedAtMs = Math.max(record.nowMs, existing?.updatedAtMs ?? 0);
+        const statsUpdatedAtMs = Math.max(statsUpdatedAtFloorMs, effectiveUpdatedAtMs);
         const dirtyToken = randomUUID();
 
         const item: DdbItem = {
@@ -644,19 +670,21 @@ export function createAwsSigV4WatchStateTransport(
         } else {
           // Anonymous viewerKeyHash rotates every UTC day, so a 7-day TTL outlives
           // the day bucket + daily PostgreSQL flush while preventing permanent
-          // unbounded accumulation of anonymous DynamoDB reaction rows.
+          // unbounded accumulation of anonymous canonical DynamoDB reaction rows.
           item.ttl = { N: String(Math.floor(effectiveUpdatedAtMs / 1000) + 7 * 86_400) };
         }
         if (record.previousCueKey) item.previousCueKey = { S: record.previousCueKey };
         if (record.cueDurationMs !== null) item.cueDurationMs = { N: String(record.cueDurationMs) };
         if (record.audience) item.audience = { S: record.audience };
-        if (incomingSessionId !== null && incomingSeq !== null) {
-          item.clientSessionId = { S: incomingSessionId };
-          item.clientSeq = { N: String(incomingSeq) };
+        if (nextSessionsJson !== null) {
+          item.clientSessionsJson = { S: nextSessionsJson };
         }
 
+        // Pending dirty reaction deltas MUST NOT inherit anonymous TTL so a prolonged
+        // flush outage never drops uncommitted reaction detail before durable PG ack.
+        const { ttl: _omitTtl, clientSessionsJson: _omitSessions, ...dirtyReactionBase } = item;
         const dirtyReactionItem: DdbItem = {
-          ...item,
+          ...dirtyReactionBase,
           pk: { S: dirtyReactionPk },
           sk: { S: reactionSk },
         };
@@ -712,7 +740,7 @@ export function createAwsSigV4WatchStateTransport(
                 "ADD dirtyRevision :one SET dirtyAtMs = :nowMs, dirtyToken = :dirtyToken, hasReactions = :true",
               ExpressionAttributeValues: {
                 ":one": { N: "1" },
-                ":nowMs": { N: String(effectiveUpdatedAtMs) },
+                ":nowMs": { N: String(statsUpdatedAtMs) },
                 ":dirtyToken": { S: dirtyToken },
                 ":true": { BOOL: true },
               },
@@ -720,7 +748,9 @@ export function createAwsSigV4WatchStateTransport(
           },
         ];
 
+        let statsUpdateIndex = -1;
         if (upDelta !== 0 || downDelta !== 0) {
+          statsUpdateIndex = transactItems.length;
           transactItems.push({
             Update: {
               TableName: config.tableName,
@@ -729,13 +759,14 @@ export function createAwsSigV4WatchStateTransport(
                 sk: { S: "STATS" },
               },
               UpdateExpression:
-                "ADD upReactionCount :upDelta, downReactionCount :downDelta, statsVersion :one SET gameId = :gameId, updatedAtMs = :nowMs",
+                "ADD upReactionCount :upDelta, downReactionCount :downDelta, statsVersion :one SET gameId = :gameId, updatedAtMs = :updatedAtMs",
+              ConditionExpression: "attribute_not_exists(updatedAtMs) OR updatedAtMs <= :updatedAtMs",
               ExpressionAttributeValues: {
                 ":upDelta": { N: String(upDelta) },
                 ":downDelta": { N: String(downDelta) },
                 ":one": { N: "1" },
                 ":gameId": { S: record.gameId },
-                ":nowMs": { N: String(effectiveUpdatedAtMs) },
+                ":updatedAtMs": { N: String(statsUpdatedAtMs) },
               },
             },
           });
@@ -819,12 +850,27 @@ export function createAwsSigV4WatchStateTransport(
             throw new WatchReactionCapExceededError(record.gameId);
           }
           if (
+            statsUpdateIndex >= 0
+            && error instanceof DynamoWatchError
+            && error.isTransactionConditionalFailureAt(statsUpdateIndex)
+            && attempt < maxAttempts - 1
+          ) {
+            const currentStats = await ddbRequest<{ Item?: DdbItem }>("GetItem", {
+              TableName: config.tableName,
+              Key: { pk: { S: `GAME#${record.gameId}` }, sk: { S: "STATS" } },
+              ConsistentRead: true,
+            });
+            const existingStatsTs = readNum(currentStats.Item, "updatedAtMs") ?? 0;
+            statsUpdatedAtFloorMs = Math.max(statsUpdatedAtFloorMs, existingStatsTs);
+            continue;
+          }
+          if (
             error instanceof DynamoWatchError
             && (error.isTransactionConditionalFailureAt(0) || error.isTransactionConflict)
             && attempt < maxAttempts - 1
           ) {
             if (error.isTransactionConflict) {
-              await new Promise((resolve) => setTimeout(resolve, 15 + attempt * 20));
+              await sleepMs(15 + attempt * 20);
             }
             continue;
           }
@@ -1085,6 +1131,7 @@ export function createAwsSigV4WatchStateTransport(
           pk: { S: `GAME_ELIGIBLE#${gameId}` },
           sk: { S: "META" },
         },
+        ConsistentRead: true,
       });
       return readStr(response.Item, "gameKind") === gameKind;
     },

@@ -64,8 +64,7 @@ CREATE TABLE IF NOT EXISTS "watch_moment_reactions" (
   "first_reacted_at_ms" bigint NOT NULL,
   "updated_at_ms" bigint NOT NULL,
   "cloud_version" integer NOT NULL DEFAULT 0,
-  "client_session_id" text,
-  "client_seq" integer,
+  "client_sessions_json" text,
   CONSTRAINT "watch_moment_reactions_pkey" PRIMARY KEY ("game_id", "cue_hash", "viewer_key_hash"),
   CONSTRAINT "watch_moment_reactions_game_kind_check" CHECK ("game_kind" IN ('influence', 'werewolf')),
   CONSTRAINT "watch_moment_reactions_sentiment_check" CHECK ("sentiment" IN ('up', 'down')),
@@ -73,8 +72,7 @@ CREATE TABLE IF NOT EXISTS "watch_moment_reactions" (
   CONSTRAINT "watch_moment_reactions_active_part_check" CHECK ("active_part" IN ('opening', 'thinking', 'speech', 'scene')),
   CONSTRAINT "watch_moment_reactions_audience_check" CHECK ("audience" IS NULL OR "audience" IN ('mystery', 'omniscient')),
   CONSTRAINT "watch_moment_reactions_playback_mode_check" CHECK ("playback_mode" IN ('live', 'replay')),
-  CONSTRAINT "watch_moment_reactions_cloud_version_check" CHECK ("cloud_version" >= 0),
-  CONSTRAINT "watch_moment_reactions_client_seq_check" CHECK ("client_seq" IS NULL OR "client_seq" >= 1)
+  CONSTRAINT "watch_moment_reactions_cloud_version_check" CHECK ("cloud_version" >= 0)
 );
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "watch_moment_reactions_game_cue_idx"

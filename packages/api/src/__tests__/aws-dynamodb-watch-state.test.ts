@@ -137,6 +137,9 @@ function createFakeDynamoFetch(
       if (expr.includes("dirtyAtMs = :nowMs")) existing.dirtyAtMs = vals[":nowMs"];
       else existing.updatedAtMs = vals[":nowMs"];
     }
+    if (vals[":updatedAtMs"] && expr.includes("updatedAtMs = :updatedAtMs")) {
+      existing.updatedAtMs = vals[":updatedAtMs"];
+    }
     if (expr.includes("hasViews = :true")) existing.hasViews = { BOOL: true };
     if (expr.includes("hasReactions = :true")) existing.hasReactions = { BOOL: true };
     if (expr.includes("REMOVE userId")) delete existing.userId;
@@ -613,8 +616,9 @@ describe("DynamoDB watch state transport", () => {
     expect(await transport.clearDirtyGameIfUnchanged("g1", 3_000, 5, tokenAt5)).toBe(false);
     const dirtyAt6 = (await transport.listDirtyGames())[0]!;
     expect(dirtyAt6.dirtyRevision).toBe(6);
+    expect(dirtyAt6.dirtyAtMs).toBe(3_000);
     expect(dirtyAt6.dirtyToken).not.toBe(tokenAt5);
-    expect(await transport.clearDirtyGameIfUnchanged("g1", 2_500, 6, dirtyAt6.dirtyToken)).toBe(true);
+    expect(await transport.clearDirtyGameIfUnchanged("g1", 3_000, 6, dirtyAt6.dirtyToken)).toBe(true);
     expect(await transport.listDirtyGames()).toEqual([]);
 
     // ABA protection: after clearing DIRTY_GAME, a new view recreates dirtyRevision=1 with a fresh token;
@@ -636,9 +640,9 @@ describe("DynamoDB watch state transport", () => {
     expect(await transport.clearDirtyGameIfUnchanged("g1", recreatedMarker.dirtyAtMs, recreatedMarker.dirtyRevision, recreatedMarker.dirtyToken)).toBe(true);
     expect(await transport.listDirtyGames()).toEqual([]);
 
-    // All view and reaction commits happen atomically via TransactWriteItems (never split Put+Update).
+    // All view and reaction commits happen atomically via TransactWriteItems (9 commits + 1 monotonic-ts retry on dedupe-late).
     const transactCalls = fake.calls.filter((c) => c.target === "DynamoDB_20120810.TransactWriteItems");
-    expect(transactCalls.length).toBe(9);
+    expect(transactCalls.length).toBe(10);
   });
 
   test("retries optimistic concurrency conflicts on moment reactions and TransactionConflict on views without double-counting", async () => {
@@ -1105,5 +1109,196 @@ describe("DynamoDB watch state transport", () => {
     const statsAfterNewMount = await transport.readGameStats("g-order");
     expect(statsAfterNewMount?.upReactionCount).toBe(1);
     expect(statsAfterNewMount?.downReactionCount).toBe(0);
+  });
+
+  test("preserves same-sentiment cumulative taps under reverse/duplicate delivery, handles A2/B1/A1 interleaving, omits TTL on anonymous DIRTY_REACTIONS, uses ConsistentRead on GAME_ELIGIBLE, and keeps STATS updatedAtMs monotonic", async () => {
+    const fake = createFakeDynamoFetch();
+    const transport = createAwsSigV4WatchStateTransport(
+      { region: "us-west-1", tableName: "HouseWatchState-test" },
+      { resolveCredentials: MOCK_CREDS, fetchFn: fake.fetchFn, sleepMs: async () => {} },
+    );
+
+    // (1) SF-12: Anonymous reaction canonical row has TTL, while pending DIRTY_REACTIONS delta has NO TTL.
+    await transport.recordMomentReaction({
+      gameId: "g-anon-ttl",
+      gameKind: "influence",
+      cueHash: "ch-anon",
+      viewerKeyHash: "vh-anon",
+      userId: null,
+      cueKey: "r1:1",
+      previousCueKey: null,
+      sentiment: "up",
+      tapCount: 1,
+      elapsedMs: 100,
+      cueDurationMs: 4000,
+      boundaryDistanceMs: 100,
+      activePart: "speech",
+      audience: null,
+      playbackMode: "replay",
+      nowMs: 10_000,
+    });
+    const canonicalAnon = fake.store.get("GAME_REACTIONS#g-anon-ttl::ch-anon#vh-anon");
+    const dirtyAnon = fake.store.get("DIRTY_REACTIONS#g-anon-ttl::ch-anon#vh-anon");
+    expect(canonicalAnon?.ttl?.N).toBeDefined();
+    expect(dirtyAnon).toBeDefined();
+    expect(dirtyAnon?.ttl).toBeUndefined();
+
+    // (2) SF-14: Eligibility marker lookup uses ConsistentRead: true.
+    await transport.markWatchableGame!("g-live-cr", "werewolf", 12_000);
+    expect(await transport.isWatchableGameMarked!("g-live-cr", "werewolf")).toBe(true);
+    const eligibleGet = fake.calls.find(
+      (c) =>
+        c.target === "DynamoDB_20120810.GetItem"
+        && (c.body.Key as DdbItem)?.pk?.S === "GAME_ELIGIBLE#g-live-cr",
+    );
+    expect(eligibleGet?.body.ConsistentRead).toBe(true);
+
+    // (3) SF-15: View at T=200 followed by delayed reaction on a fresh cue at T=100 must NOT move STATS updatedAtMs backwards.
+    await transport.recordUniqueView("g-mono-ts", "dedupe-1", 99999999, 200);
+    await transport.recordMomentReaction({
+      gameId: "g-mono-ts",
+      gameKind: "influence",
+      cueHash: "ch-other",
+      viewerKeyHash: "vh-1",
+      userId: "u1",
+      cueKey: "r2:5",
+      previousCueKey: null,
+      sentiment: "up",
+      tapCount: 1,
+      elapsedMs: 100,
+      cueDurationMs: 4000,
+      boundaryDistanceMs: 100,
+      activePart: "speech",
+      audience: null,
+      playbackMode: "replay",
+      nowMs: 100,
+    });
+    const monoStats = await transport.readGameStats("g-mono-ts");
+    expect(monoStats?.viewCount).toBe(1);
+    expect(monoStats?.upReactionCount).toBe(1);
+    expect(monoStats?.statsVersion).toBe(2);
+    expect(monoStats?.updatedAtMs).toBe(200);
+
+    // Delayed older unique view at T=50 must also preserve updatedAtMs=200.
+    await transport.recordUniqueView("g-mono-ts", "dedupe-2", 99999999, 50);
+    const monoStats2 = await transport.readGameStats("g-mono-ts");
+    expect(monoStats2?.viewCount).toBe(2);
+    expect(monoStats2?.statsVersion).toBe(3);
+    expect(monoStats2?.updatedAtMs).toBe(200);
+
+    // (4) UC-08 / AC-05: Reverse-order same-sentiment bursts (seq 2 run=5 arrives before seq 1 run=3)
+    //     and duplicate delivery of seq 2 both converge to tapCount=5.
+    const baseRx = {
+      gameId: "g-run",
+      gameKind: "influence" as const,
+      cueHash: "ch-run",
+      viewerKeyHash: "vh-run",
+      userId: "u1",
+      cueKey: "r1:2",
+      previousCueKey: null,
+      elapsedMs: 200,
+      cueDurationMs: 4000,
+      boundaryDistanceMs: 200,
+      activePart: "speech" as const,
+      audience: null,
+      playbackMode: "replay" as const,
+      nowMs: 20_000,
+    };
+    expect(
+      await transport.recordMomentReaction({
+        ...baseRx,
+        sentiment: "up",
+        tapCount: 2,
+        clientSessionId: "sess-A",
+        clientSeq: 2,
+        clientRunId: 1,
+        clientRunTapCount: 5,
+      }),
+    ).toEqual({ sentiment: "up", tapCount: 5 });
+    // Delayed seq=1 (3 taps) ignored -> stays 5
+    expect(
+      await transport.recordMomentReaction({
+        ...baseRx,
+        sentiment: "up",
+        tapCount: 3,
+        clientSessionId: "sess-A",
+        clientSeq: 1,
+        clientRunId: 1,
+        clientRunTapCount: 3,
+      }),
+    ).toEqual({ sentiment: "up", tapCount: 5 });
+    // Duplicate seq=2 ignored -> stays 5
+    expect(
+      await transport.recordMomentReaction({
+        ...baseRx,
+        sentiment: "up",
+        tapCount: 2,
+        clientSessionId: "sess-A",
+        clientSeq: 2,
+        clientRunId: 1,
+        clientRunTapCount: 5,
+      }),
+    ).toEqual({ sentiment: "up", tapCount: 5 });
+
+    // Up -> Down -> Up with seq 1, then seq 4 (skipping seq 3 down), then delayed seq 3 down => sentiment up, tapCount 2.
+    expect(
+      await transport.recordMomentReaction({
+        ...baseRx,
+        sentiment: "up",
+        tapCount: 2,
+        clientSessionId: "sess-A",
+        clientSeq: 4,
+        clientRunId: 3,
+        clientRunTapCount: 2,
+      }),
+    ).toEqual({ sentiment: "up", tapCount: 2 });
+    expect(
+      await transport.recordMomentReaction({
+        ...baseRx,
+        sentiment: "down",
+        tapCount: 1,
+        clientSessionId: "sess-A",
+        clientSeq: 3,
+        clientRunId: 2,
+        clientRunTapCount: 1,
+      }),
+    ).toEqual({ sentiment: "up", tapCount: 2 });
+
+    // (5) SF-13: Interleaved browser sessions A2 -> B1 -> delayed A1 MUST NOT let A1 overwrite B1.
+    const interleaveRx = { ...baseRx, gameId: "g-interleave", cueHash: "ch-int" };
+    expect(
+      await transport.recordMomentReaction({
+        ...interleaveRx,
+        sentiment: "up",
+        tapCount: 2,
+        clientSessionId: "tab-A",
+        clientSeq: 2,
+        clientRunId: 1,
+        clientRunTapCount: 2,
+      }),
+    ).toEqual({ sentiment: "up", tapCount: 2 });
+    expect(
+      await transport.recordMomentReaction({
+        ...interleaveRx,
+        sentiment: "down",
+        tapCount: 1,
+        clientSessionId: "tab-B",
+        clientSeq: 1,
+        clientRunId: 1,
+        clientRunTapCount: 1,
+      }),
+    ).toEqual({ sentiment: "down", tapCount: 1 });
+    // Delayed tab-A seq=1 (up) arrives AFTER tab-B seq=1 (down) -> MUST be rejected by tab-A's stored seq=2!
+    expect(
+      await transport.recordMomentReaction({
+        ...interleaveRx,
+        sentiment: "up",
+        tapCount: 1,
+        clientSessionId: "tab-A",
+        clientSeq: 1,
+        clientRunId: 1,
+        clientRunTapCount: 1,
+      }),
+    ).toEqual({ sentiment: "down", tapCount: 1 });
   });
 });
