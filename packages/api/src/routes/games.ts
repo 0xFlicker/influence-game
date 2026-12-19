@@ -1610,6 +1610,28 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
   app.get("/api/games/:id/presentation", async (c) => {
     const afterSequence = Number(c.req.query("afterSequence") ?? 0);
     if (![afterSequence].every(value => Number.isSafeInteger(value) && value >= 0)) return c.json({ error: "Invalid presentation cursor" }, 400);
+    const compact = c.req.query("compact") === "1";
+    const formatPresentation = <T extends NonNullable<Awaited<ReturnType<typeof readGamePresentation>>>>(payload: T): T => {
+      if (!compact || payload.frames.length === 0 || payload.watchState.players.length === 0) return payload;
+      const staticPlayerIds = new Set(payload.watchState.players.map((player) => player.id));
+      return {
+        ...payload,
+        frames: payload.frames.map((frame) => ({
+          ...frame,
+          players: frame.players.map((player) => {
+            if (!staticPlayerIds.has(player.id)) return player;
+            return {
+              id: player.id,
+              name: player.name,
+              status: player.status,
+              shielded: player.shielded,
+              ...(player.pressureStatus !== undefined && { pressureStatus: player.pressureStatus }),
+              ...(player.exposeScore !== undefined && { exposeScore: player.exposeScore }),
+            } as typeof player;
+          }),
+        })),
+      };
+    };
     const idOrSlug = c.req.param("id");
     try {
       if (afterSequence === 0) {
@@ -1629,7 +1651,7 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
           if (cached.payload === null) {
             return c.json({ error: "Game presentation not found" }, 404);
           }
-          return c.json(cached.payload);
+          return c.json(formatPresentation(cached.payload));
         }
       }
       const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
@@ -1656,7 +1678,7 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
           )
         : await readGamePresentation(db, idOrSlug, afterSequence);
       if (!result) return c.json({ error: "Game presentation not found" }, 404);
-      return c.json(result);
+      return c.json(formatPresentation(result));
     } catch (error) {
       if (isTransientDatabaseWakeError(error)) {
         options.onDatabaseWakeFailure?.();

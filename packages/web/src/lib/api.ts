@@ -3862,8 +3862,39 @@ export interface GamePresentation {
   messages: Array<{ id: number; entry: WsTranscriptEntry }>;
 }
 
-export function getGamePresentation(id: string, afterSequence: number, signal?: AbortSignal): Promise<GamePresentation> {
-  return apiFetch(`/api/games/${id}/presentation?afterSequence=${afterSequence}`, { signal });
+export function hydrateCompactGamePresentation(presentation: GamePresentation): GamePresentation {
+  if (!presentation.frames.length || !presentation.watchState?.players?.length) return presentation;
+  const staticIdentityById = new Map(
+    presentation.watchState.players.map((player) => {
+      const { status: _status, shielded: _shielded, pressureStatus: _pressureStatus, exposeScore: _exposeScore, ...identity } = player;
+      return [player.id, identity] as const;
+    }),
+  );
+  return {
+    ...presentation,
+    frames: presentation.frames.map((frame) => ({
+      ...frame,
+      players: frame.players.map((player) => {
+        if (player.persona !== undefined) return player;
+        const identity = staticIdentityById.get(player.id);
+        if (!identity) return player;
+        return {
+          ...identity,
+          id: player.id,
+          name: player.name,
+          status: player.status,
+          shielded: player.shielded,
+          ...(player.pressureStatus !== undefined && { pressureStatus: player.pressureStatus }),
+          ...(player.exposeScore !== undefined && { exposeScore: player.exposeScore }),
+        };
+      }),
+    })),
+  };
+}
+
+export async function getGamePresentation(id: string, afterSequence: number, signal?: AbortSignal): Promise<GamePresentation> {
+  const presentation = await apiFetch<GamePresentation>(`/api/games/${id}/presentation?afterSequence=${afterSequence}&compact=1`, { signal });
+  return hydrateCompactGamePresentation(presentation);
 }
 
 export async function getGameReplayWatchFrames(

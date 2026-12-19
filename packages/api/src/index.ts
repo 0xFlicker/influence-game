@@ -59,6 +59,7 @@ import { startVisualMediaWorker } from "./services/visual-media-worker.js";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { Hono } from "hono";
+import { compress } from "hono/compress";
 import { cors } from "hono/cors";
 import { eq, or } from "drizzle-orm";
 import { createDB, isTransientDatabaseWakeError, schema } from "./db/index.js";
@@ -738,6 +739,16 @@ app.use(
     ],
   }),
 );
+const compressApiResponse = compress();
+app.use("/api/*", async (c, next) => {
+  await compressApiResponse(c, next);
+  if (c.res.headers.has("Content-Encoding")) {
+    const vary = c.res.headers.get("Vary");
+    if (!vary || !/\baccept-encoding\b/i.test(vary)) {
+      c.res.headers.append("Vary", "Accept-Encoding");
+    }
+  }
+});
 app.use("*", databaseWake.middleware);
 
 // Health check (both paths: /health for direct access, /api/health for reverse-proxy)
