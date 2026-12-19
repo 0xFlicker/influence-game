@@ -1477,11 +1477,28 @@ export async function executeAsyncJob(
       return { kind: envelope.kind, targetId: envelope.targetId, status: outcome.status };
     }
     case "watch_state_flush": {
+      const prevStalled =
+        typeof envelope.payload?.stalledAttempts === "number"
+          ? Math.max(0, Math.floor(envelope.payload.stalledAttempts))
+          : 0;
       const outcome = await flushDirtyWatchStateToPostgres(db);
+      if (outcome.hasMore) {
+        const madeProgress = outcome.clearedGames > 0;
+        const nextStalled = madeProgress ? 0 : prevStalled + 1;
+        if (nextStalled <= 5) {
+          const delaySeconds = madeProgress
+            ? 2
+            : clampDelaySeconds(15 * 2 ** Math.min(nextStalled - 1, 3), 15, 120);
+          await enqueueAsyncJobIfConfigured("watch_state_flush", "backlog", {
+            delaySeconds,
+            payload: { stalledAttempts: nextStalled },
+          });
+        }
+      }
       return {
         kind: envelope.kind,
         targetId: envelope.targetId,
-        status: outcome.flushedGames > 0 ? "flushed" : "clean",
+        status: outcome.flushedGames > 0 || outcome.skippedMissingGames > 0 ? "flushed" : "clean",
       };
     }
   }

@@ -4,6 +4,7 @@ import type { DrizzleDB } from "../db/index.js";
 import { executeAsyncJob, parseAsyncJobEnvelope } from "../services/async-job-runner.js";
 import {
   drainCloudWakeupOutbox,
+  enqueueAsyncJobIfConfigured,
   flushPendingCloudDispatches,
 } from "../services/cloud-job-dispatcher.js";
 import { flushDirtyWatchStateToPostgres } from "../services/watch-tracking.js";
@@ -199,8 +200,46 @@ export function createLambdaSqsEventRoutes(
     }
 
     if (payload.source === "house.watch-state-flush") {
-      const result = await flushDirtyWatchStateToPostgres(db);
-      return c.json({ ok: true, ...result });
+      let flushedGames = 0;
+      let flushedReactions = 0;
+      let skippedMissingGames = 0;
+      let clearedGames = 0;
+      let dbTouched = false;
+      let continuationQueued = false;
+      let result = await flushDirtyWatchStateToPostgres(db);
+
+      const accumulate = (batch: typeof result) => {
+        flushedGames += batch.flushedGames;
+        flushedReactions += batch.flushedReactions;
+        skippedMissingGames += batch.skippedMissingGames;
+        clearedGames += batch.clearedGames;
+        dbTouched ||= batch.dbTouched;
+      };
+
+      accumulate(result);
+      if (result.hasMore) {
+        continuationQueued = await enqueueAsyncJobIfConfigured("watch_state_flush", "backlog", {
+          delaySeconds: result.clearedGames > 0 ? 2 : 15,
+        });
+        // When no async SQS queue is configured (e.g. standalone/local runtime),
+        // drain bounded batches inline while progress continues.
+        for (let pass = 1; !continuationQueued && result.hasMore && result.clearedGames > 0 && pass < 20; pass++) {
+          result = await flushDirtyWatchStateToPostgres(db);
+          accumulate(result);
+        }
+      }
+
+      return c.json({
+        ok: true,
+        flushedGames,
+        flushedReactions,
+        skippedMissingGames,
+        clearedGames,
+        remainingDirty: result.remainingDirty,
+        hasMore: result.hasMore,
+        dbTouched,
+        continuationQueued,
+      });
     }
 
     const records = Array.isArray(payload.Records) ? payload.Records : [];

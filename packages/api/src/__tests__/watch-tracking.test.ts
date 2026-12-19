@@ -10,6 +10,8 @@ import { createWatchRoutes } from "../routes/watch.js";
 import { createAdminRoutes } from "../routes/admin.js";
 import { createWerewolfAdminRoutes } from "../routes/werewolf-admin.js";
 import { createLambdaSqsEventRoutes } from "../routes/lambda-sqs-events.js";
+import { executeAsyncJob } from "../services/async-job-runner.js";
+import { setCloudJobTransportForTests } from "../services/cloud-job-dispatcher.js";
 import { deleteAccount } from "../services/account-deletion.js";
 import { processAccountDeletionTask } from "../services/account-deletion-worker.js";
 import {
@@ -374,7 +376,9 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
       flushedGames: 0,
       flushedReactions: 0,
       skippedMissingGames: 0,
+      clearedGames: 0,
       remainingDirty: 0,
+      hasMore: false,
       dbTouched: false,
     });
 
@@ -1078,5 +1082,95 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
     });
     expect(await validReact.json()).toEqual({ recorded: true, sentiment: "up", tapCount: 1 });
     expect(cloudReactions).toEqual([game.id]);
+  });
+
+  test("scheduled flush and watch_state_flush job schedule durable continuations until >50 dirty games drain", async () => {
+    const dirtyBacklog = new Map<string, CloudDirtyWatchGame>();
+    for (let i = 0; i < 65; i++) {
+      const gid = `missing-backlog-${String(i).padStart(3, "0")}`;
+      dirtyBacklog.set(gid, {
+        gameId: gid,
+        dirtyAtMs: 10_000 + i,
+        dirtyRevision: 1,
+        hasViews: true,
+        hasReactions: false,
+      });
+    }
+
+    const mockTransport: CloudWatchStateTransport = {
+      readUserProgress: async () => null,
+      readUserProgressBatch: async () => ({}),
+      putUserProgress: async () => ({ saved: true }),
+      recordUniqueView: async () => ({ counted: true }),
+      recordMomentReaction: async () => ({ sentiment: "up", tapCount: 1 }),
+      listDirtyGames: async (limit = 50) => [...dirtyBacklog.values()].slice(0, limit),
+      readGameStats: async () => null,
+      listGameReactions: async () => [],
+      clearDirtyGameIfUnchanged: async (id) => dirtyBacklog.delete(id),
+      deleteOrphanGameWatchData: async () => {},
+      isUserDeleted: async () => false,
+      deleteUserWatchData: async () => ({ deletedProgressCount: 0, anonymizedReactionCount: 0 }),
+    };
+    setCloudWatchStateTransportForTests(mockTransport);
+
+    const queued: Array<{ delaySeconds?: number; body: Record<string, unknown> }> = [];
+    const prevQueueUrl = process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = "https://sqs.us-west-1.amazonaws.com/000000000000/house-async-jobs";
+    setCloudJobTransportForTests({
+      async send(input) {
+        queued.push({
+          delaySeconds: input.delaySeconds,
+          body: JSON.parse(input.body) as Record<string, unknown>,
+        });
+        return { messageId: `msg-${queued.length}` };
+      },
+    });
+
+    try {
+      const sqsApp = createLambdaSqsEventRoutes(db, { apiRuntimeRole: "job-worker" });
+      const res = await sqsApp.request(
+        "/api/internal/lambda-sqs-events",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ source: "house.watch-state-flush" }),
+        },
+        { clientAddress: "127.0.0.1" },
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        skippedMissingGames: number;
+        clearedGames: number;
+        remainingDirty: number;
+        hasMore: boolean;
+        continuationQueued: boolean;
+      };
+      expect(body).toMatchObject({
+        skippedMissingGames: 50,
+        clearedGames: 50,
+        remainingDirty: 1,
+        hasMore: true,
+        continuationQueued: true,
+      });
+      expect(dirtyBacklog.size).toBe(15);
+      expect(queued).toHaveLength(1);
+      expect(queued[0]?.body.kind).toBe("watch_state_flush");
+      expect(queued[0]?.delaySeconds).toBe(2);
+
+      // Executing the queued continuation drains the final 15 games and schedules no more jobs.
+      queued.length = 0;
+      const followUp = await executeAsyncJob(db, {
+        schema: "house.async-job.v1",
+        kind: "watch_state_flush",
+        targetId: "backlog",
+      });
+      expect(followUp.status).toBe("flushed");
+      expect(dirtyBacklog.size).toBe(0);
+      expect(queued).toHaveLength(0);
+    } finally {
+      setCloudJobTransportForTests(null);
+      if (prevQueueUrl === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+      else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueueUrl;
+    }
   });
 });

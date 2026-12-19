@@ -631,7 +631,9 @@ export interface WatchStateFlushResult {
   flushedGames: number;
   flushedReactions: number;
   skippedMissingGames: number;
+  clearedGames: number;
   remainingDirty: number;
+  hasMore: boolean;
   dbTouched: boolean;
 }
 
@@ -653,21 +655,28 @@ export async function flushDirtyWatchStateToPostgres(
       flushedGames: 0,
       flushedReactions: 0,
       skippedMissingGames: 0,
+      clearedGames: 0,
       remainingDirty: 0,
+      hasMore: false,
       dbTouched: false,
     };
   }
 
-  const dirtyGames = await transport.listDirtyGames(options.limit ?? 50);
-  if (dirtyGames.length === 0) {
+  const batchLimit = Math.max(1, Math.min(199, options.limit ?? 50));
+  const listed = await transport.listDirtyGames(batchLimit + 1);
+  if (listed.length === 0) {
     return {
       flushedGames: 0,
       flushedReactions: 0,
       skippedMissingGames: 0,
+      clearedGames: 0,
       remainingDirty: 0,
+      hasMore: false,
       dbTouched: false,
     };
   }
+  const overflowCount = Math.max(0, listed.length - batchLimit);
+  const dirtyGames = listed.slice(0, batchLimit);
 
   const candidateIds = dirtyGames.map((entry) => entry.gameId);
   const existingGames = await db
@@ -679,7 +688,8 @@ export async function flushDirtyWatchStateToPostgres(
   let flushedGames = 0;
   let flushedReactions = 0;
   let skippedMissingGames = 0;
-  let remainingDirty = 0;
+  let clearedGames = 0;
+  let unclearedInBatch = 0;
 
   for (const dirty of dirtyGames) {
     if (!existingGameIds.has(dirty.gameId)) {
@@ -690,7 +700,8 @@ export async function flushDirtyWatchStateToPostgres(
         dirty.dirtyAtMs,
         dirty.dirtyRevision,
       );
-      if (!cleared) remainingDirty++;
+      if (cleared) clearedGames++;
+      else unclearedInBatch++;
       continue;
     }
 
@@ -821,14 +832,18 @@ export async function flushDirtyWatchStateToPostgres(
       dirty.dirtyAtMs,
       dirty.dirtyRevision,
     );
-    if (!cleared) remainingDirty++;
+    if (cleared) clearedGames++;
+    else unclearedInBatch++;
   }
 
+  const remainingDirty = unclearedInBatch + overflowCount;
   return {
     flushedGames,
     flushedReactions,
     skippedMissingGames,
+    clearedGames,
     remainingDirty,
+    hasMore: remainingDirty > 0,
     dbTouched: true,
   };
 }
