@@ -177,21 +177,21 @@ function scanTopLevelJsonCandidates(
 
   for (let i = 0; i < source.length; i += 1) {
     const ch = source[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
     if (stack.length > 0) {
-      if (inString) {
-        if (escaped) {
-          escaped = false;
-        } else if (ch === "\\") {
-          escaped = true;
-        } else if (ch === '"') {
-          inString = false;
-        }
-        continue;
-      }
-      if (ch === '"') {
-        inString = true;
-        continue;
-      }
       if (ch === "{" || ch === "[") {
         stack.push(ch);
       } else if (ch === "}" || ch === "]") {

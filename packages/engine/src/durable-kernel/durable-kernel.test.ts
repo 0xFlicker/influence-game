@@ -212,7 +212,8 @@ describe("@influence/engine/durable-kernel", () => {
       value: { msg: 'say "hi } [ ]" {ok}', arr: [1, 2] },
     });
 
-    // Valid JSON scalars (including quoted arrays/objects like `"[1,2]"`) rejected immediately (B-11)
+    // Valid JSON scalars (including quoted arrays/objects like `"[1,2]"`) and prose-wrapped / fenced / unterminated
+    // quoted strings MUST be rejected without extracting candidates from inside quotes (B-11)
     expect(decodeStrictSingleJsonValue(JSON.stringify("[1,2]"))).toMatchObject({ ok: false, code: "non_json" });
     expect(decodeStrictSingleJsonValue(JSON.stringify("{}"))).toMatchObject({ ok: false, code: "non_json" });
     expect(decodeStrictSingleJsonValue(JSON.stringify('{"targetId":"p1"}'))).toMatchObject({
@@ -225,6 +226,30 @@ describe("@influence/engine/durable-kernel", () => {
     expect(decodeStrictSingleJsonValue("null")).toMatchObject({ ok: false, code: "non_json" });
     expect(decodeStrictSingleJsonValue('```json\n"[1,2]"\n```')).toMatchObject({ ok: false, code: "non_json" });
     expect(decodeStrictSingleJsonValue('```json\n"{}"\n```')).toMatchObject({ ok: false, code: "non_json" });
+    expect(decodeStrictSingleJsonValue('Answer: "[1,2]"')).toMatchObject({ ok: false, code: "non_json" });
+    expect(decodeStrictSingleJsonValue('Answer: "{}"')).toMatchObject({ ok: false, code: "non_json" });
+    expect(decodeStrictSingleJsonValue('Answer: "{\\"targetId\\":\\"p1\\"}"')).toMatchObject({
+      ok: false,
+      code: "non_json",
+    });
+    expect(decodeStrictSingleJsonValue('Answer: "[1,2]')).toMatchObject({ ok: false, code: "malformed_json" });
+    expect(decodeStrictSingleJsonValue('```json\nAnswer: "[1,2]"\n```')).toMatchObject({
+      ok: false,
+      code: "non_json",
+    });
+    expect(decodeStrictSingleJsonValue('```json\nAnswer: "{}"\n```')).toMatchObject({
+      ok: false,
+      code: "non_json",
+    });
+    expect(decodeStrictSingleJsonValue('```json\nAnswer: "[1,2]\n```')).toMatchObject({
+      ok: false,
+      code: "malformed_json",
+    });
+    // Legitimate prose with balanced quoted words before a real top-level JSON object still unwraps cleanly
+    expect(decodeStrictSingleJsonValue('Here is the "final" decision: {"targetId":"p1"}')).toEqual({
+      ok: true,
+      value: { targetId: "p1" },
+    });
 
     // Empty {} rejected distinctly
     expect(evaluateStructuredDecision(contract, "{}", 1, 3)).toMatchObject({

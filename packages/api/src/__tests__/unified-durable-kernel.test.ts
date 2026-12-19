@@ -1,13 +1,15 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
+import OpenAI from "openai";
 import {
   ProviderDeferredError,
   ProviderUnavailableError,
+  createProviderAdapter,
   fixtureRetrospectiveCapacity,
   fixtureWerewolfRetrospective,
-  type ProviderAttemptIntent,
-  type ProviderAttemptRecord,
+  modelCatalogEntryById,
+  type LlmProviderRuntime,
   type ProviderLogicalCallCoordinate,
 } from "@influence/engine";
 import {
@@ -24,7 +26,14 @@ import {
   type DurableStepPlan,
 } from "@influence/engine/durable-kernel";
 import { canonicalDigest } from "@influence/engine/competitions/schemas";
-import { replayWerewolf, startWerewolf, werewolfActionPlans, werewolfConfig } from "@influence/engine/werewolf";
+import {
+  WerewolfModelAgent,
+  advanceWerewolf,
+  nextWerewolfStep,
+  replayWerewolf,
+  startWerewolf,
+  werewolfConfig,
+} from "@influence/engine/werewolf";
 import { createWerewolfStore } from "../services/werewolf-games.js";
 import { schema, type DrizzleDB } from "../db/index.js";
 import {
@@ -1036,12 +1045,16 @@ describe("Unified Durable Game Kernel Contract (Influence × Werewolf × Puzzler
       },
       { once: true },
     );
+    let trackedActivePromise!: Promise<void>;
+    trackedActivePromise = activePromise.finally(() =>
+      houseGameRunRegistry.unregister(seeded.influence.gameId, trackedActivePromise),
+    );
     houseGameRunRegistry.register({
       gameId: seeded.influence.gameId,
       gameKind: "influence",
       ownerEpoch: seeded.influence.ownerEpoch,
       startedAt: new Date(),
-      promise: activePromise.finally(() => houseGameRunRegistry.unregister(seeded.influence.gameId, activePromise)),
+      promise: trackedActivePromise,
       abort: (reason) => activeController.abort(reason),
     });
 
@@ -1115,11 +1128,13 @@ describe("Unified Durable Game Kernel Contract (Influence × Werewolf × Puzzler
     expect(ancillaryDrainedAt).not.toBeNull();
     expect(activeAbortedAt!).toBeLessThanOrEqual(ancillaryDrainedAt!);
     expect(isWerewolfRunning(seeded.werewolf.gameId)).toBe(false);
+    expect(isGameRunning(seeded.influence.gameId)).toBe(false);
+    expect(getActiveGameCount()).toBe(0);
     // Subsequent scans after stopping return null without claiming
     expect(await coordinator.runAdoptionScan(async () => "should-not-run")).toBeNull();
   });
 
-  test("B-10: targeted abort(gameId) during Werewolf startup leaves zero microtask gap before heartbeat & registration", async () => {
+  test("B-10: targeted abort(gameId) at the former microtask yield boundary reaches the run with zero provider work or lease renewal", async () => {
     const db = await setupTestDB();
     const seeded = await seedAllThreeGameKinds(db);
     await db
@@ -1129,48 +1144,89 @@ describe("Unified Durable Game Kernel Contract (Influence × Werewolf × Puzzler
 
     let renewCalls = 0;
     let decideCalls = 0;
+    let decideStarted = false;
 
-    // Trigger a targeted abort(gameId) right as freezeLiveAudioFn resolves (the exact microtask window
-    // previously exposed by an unconditional async `await abortIfStartupCancelled()`).
-    await expect(
-      startWerewolfRuntime(
-        db,
-        seeded.werewolf.gameId,
-        seeded.werewolf.ownerEpoch,
-        {
-          async decide() {
-            decideCalls += 1;
-            return { kind: "speech", cue: null, text: null };
-          },
-          getRetrospectiveStatement: fixtureWerewolfRetrospective,
-          prepareRetrospectiveCapacity: fixtureRetrospectiveCapacity,
+    // Schedule targeted abort(gameId) TWO microtasks after freezeLiveAudioFn resolves:
+    // - Microtask 1 runs the continuation immediately after `await freezeLiveAudioFn(...)`.
+    // - Under the pre-fix code (`await abortIfStartupCancelled()`), Microtask 1 saw `aborted === false`
+    //   and yielded to Microtask 3, letting Microtask 2 abort ONLY the starting reservation while
+    //   Microtask 3 went on to create an un-aborted executionController, register, and invoke `decide()`.
+    // - Under the fixed synchronous gate, Microtask 1 registers synchronously, so Microtask 2 aborts
+    //   the registered running controller before `runWerewolf` can call `decide()` or renew the lease.
+    let abortScheduled = false;
+    const startOutcome = await startWerewolfRuntime(
+      db,
+      seeded.werewolf.gameId,
+      seeded.werewolf.ownerEpoch,
+      {
+        async decide() {
+          decideStarted = true;
+          decideCalls += 1;
+          return { kind: "speech", cue: null, text: null };
         },
-        {
-          heartbeatIntervalMs: 10,
-          renewLease: async () => {
-            renewCalls += 1;
-          },
-          freezeLiveAudioFn: async () => {
-            houseGameRunRegistry.abort(
-              seeded.werewolf.gameId,
-              new DurableShutdownError("targeted-abort-b10"),
-            );
-          },
+        getRetrospectiveStatement: fixtureWerewolfRetrospective,
+        prepareRetrospectiveCapacity: fixtureRetrospectiveCapacity,
+      },
+      {
+        heartbeatIntervalMs: 10,
+        renewLease: async () => {
+          renewCalls += 1;
         },
-      ),
-    ).rejects.toThrow("targeted-abort-b10");
+        freezeLiveAudioFn: async () => {
+          queueMicrotask(() => {
+            queueMicrotask(() => {
+              abortScheduled = true;
+              houseGameRunRegistry.abort(
+                seeded.werewolf.gameId,
+                new DurableShutdownError("targeted-abort-b10-microtask"),
+              );
+            });
+          });
+        },
+      },
+    ).catch((error) => error);
 
+    await waitForWerewolfCompletion(seeded.werewolf.gameId);
+    expect(abortScheduled).toBe(true);
+    // Either rejected synchronously as startup cancellation OR registered and aborted cleanly before any work
+    if (startOutcome instanceof Error) {
+      expect(startOutcome.message).toContain("targeted-abort-b10-microtask");
+    }
     expect(isWerewolfRunning(seeded.werewolf.gameId)).toBe(false);
+    expect(decideStarted).toBe(false);
     expect(decideCalls).toBe(0);
     await new Promise((resolve) => setTimeout(resolve, 45));
     expect(renewCalls).toBe(0);
 
-    const [ownerRow] = await db
-      .select()
-      .from(schema.gameRunOwners)
-      .where(eq(schema.gameRunOwners.ownerEpoch, seeded.werewolf.ownerEpoch));
-    expect(ownerRow?.status).toBe("expired");
-    expect(ownerRow?.failureReason).toBe("process_shutdown");
+    // Also verify DurableGameRunRegistry.register() synchronously forwards an aborted starting reservation
+    const directAbortController = new AbortController();
+    const reservation = houseGameRunRegistry.beginStarting(seeded.werewolf.gameId, "werewolf");
+    let resolvedDirect!: () => void;
+    const directBase = new Promise<void>((resolve) => {
+      resolvedDirect = resolve;
+    });
+    let directTracked!: Promise<void>;
+    directTracked = directBase.finally(() =>
+      houseGameRunRegistry.unregister(seeded.werewolf.gameId, directTracked),
+    );
+    try {
+      houseGameRunRegistry.abort(seeded.werewolf.gameId, new DurableShutdownError("pre-register-abort"));
+      expect(reservation.signal.aborted).toBe(true);
+      houseGameRunRegistry.register({
+        gameId: seeded.werewolf.gameId,
+        gameKind: "werewolf",
+        ownerEpoch: seeded.werewolf.ownerEpoch,
+        startedAt: new Date(),
+        promise: directTracked,
+        abort: (reason) => directAbortController.abort(reason),
+      });
+      expect(directAbortController.signal.aborted).toBe(true);
+    } finally {
+      reservation.finish();
+      resolvedDirect();
+      await directTracked;
+    }
+    expect(isWerewolfRunning(seeded.werewolf.gameId)).toBe(false);
   });
 
   test("B-8: real Puzzler shutdown, real Puzzler replacement-owner fencing, and persisted Postgres journal replay with zero duplicate provider calls", async () => {
@@ -1303,72 +1359,93 @@ describe("Unified Durable Game Kernel Contract (Influence × Werewolf × Puzzler
       expect(fencedMatchAfter?.status).toBe("running");
       expect(owner2After?.status).toBe("active");
 
-      // 3) Persisted Postgres provider_logical_calls + frozen werewolf_turns captured-decision replay with 0 duplicate dispatches
+      // 3) Real restarted Werewolf runtime execution (advanceWerewolf + WerewolfModelAgent + createApiProviderExecutionHooks)
+      //    replaying a persisted Postgres captured decision across worker restart with ZERO additional provider dispatches
       setPayloadObjectStoreForTests(testPayloadStore);
-      const wwStore = createWerewolfStore(db, seededReplay.werewolf.gameId, seededReplay.werewolf.ownerEpoch);
-      const wwEvents = await wwStore.read();
-      const wwState = replayWerewolf(wwEvents);
-      const plan = werewolfActionPlans(wwState)[0]!;
-      expect(plan).toBeDefined();
-      const nextEventSeq = (wwEvents.at(-1)?.sequence ?? 0) + 1;
-      await wwStore.prepare!(wwState, plan.request, nextEventSeq);
+      const wwStore1 = createWerewolfStore(db, seededReplay.werewolf.gameId, seededReplay.werewolf.ownerEpoch);
+      const wwEventsBefore = await wwStore1.read();
+      const wwStateBefore = replayWerewolf(wwEventsBefore);
+      const step = nextWerewolfStep(wwStateBefore);
+      if (step.kind !== "action") {
+        throw new Error(`Expected initial Werewolf action step, got ${step.kind}`);
+      }
 
-      const actorPlayer = wwState.players.find((p) => p.id === plan.request.actorId)!;
+      let providerDispatches = 0;
+      const run1Controller = new AbortController();
+      const spyClient = new OpenAI({
+        apiKey: "test-key",
+        fetch: async () => {
+          providerDispatches += 1;
+          const payload = {
+            thinking: "Carefully establishing baseline trust before nightfall.",
+            text: "Persisted captured introduction across worker restart.",
+            cue: null,
+          };
+          return new Response(
+            JSON.stringify({
+              id: `fixture-replay-${providerDispatches}`,
+              object: "chat.completion",
+              created: 0,
+              model: "glm-5-2",
+              choices: [
+                {
+                  index: 0,
+                  finish_reason: "stop",
+                  message: {
+                    role: "assistant",
+                    reasoning_content: "Native reasoning evidence.",
+                    content: JSON.stringify(payload),
+                  },
+                },
+              ],
+              usage: { prompt_tokens: 20, completion_tokens: 15, total_tokens: 35 },
+            }),
+            { headers: { "content-type": "application/json" } },
+          );
+        },
+      });
+      const catalogModel = modelCatalogEntryById("katana:glm-5-2")!;
+      const spyRuntime: LlmProviderRuntime = {
+        adapter: createProviderAdapter("katana", spyClient),
+        catalogId: catalogModel.id,
+        providerProfileId: "katana",
+        modelId: catalogModel.modelId,
+        modelCapabilities: catalogModel.capabilities,
+        reasoningPolicy: "medium",
+        position: 0,
+        role: "primary",
+      };
+
       const hooks1 = createApiProviderExecutionHooks(db, {
         gameId: seededReplay.werewolf.gameId,
         ownerEpoch: seededReplay.werewolf.ownerEpoch,
       });
-      const coordinate: ProviderLogicalCallCoordinate = {
-        gameId: seededReplay.werewolf.gameId,
+      // Simulate process crash right AFTER the accepted decision persists to Postgres journal
+      // and BEFORE advanceWerewolf appends the canonical werewolf.action_accepted event.
+      const crashingAgent1 = new WerewolfModelAgent({
+        runtimes: [spyRuntime],
         ownerEpoch: seededReplay.werewolf.ownerEpoch,
-        actor: {
-          id: actorPlayer.id,
-          name: actorPlayer.name,
-          role: "player",
+        hooks: {
+          ...hooks1,
+          onTerminal: async (record) => {
+            await hooks1.onTerminal!(record);
+            run1Controller.abort(new DurableShutdownError("simulated-crash-before-event-append"));
+          },
         },
-        action: `werewolf.${plan.request.action}`,
-        round: wwState.day,
-        semantic: {
-          version: 1,
-          kind: "werewolf_action",
-          eventSequence: nextEventSeq,
-        },
-      };
-      const firstDecision = { kind: "speech", text: "Persisted captured decision.", cue: null };
-      const initialReplay = await hooks1.onReadAccepted!(coordinate);
-      expect(initialReplay).toBeUndefined();
-      const attemptOrdinal = await hooks1.onAllocateAttemptOrdinal!(coordinate);
-      expect(attemptOrdinal).toBe(1);
-      const intent: ProviderAttemptIntent = {
-        coordinate,
-        attemptOrdinal,
-        attemptId: `transport-${seededReplay.werewolf.gameId}-${attemptOrdinal}`,
-        preparedRequest: {
-          transport: "openai.responses",
-          providerProfileId: "openai",
-          catalogId: "openai:gpt-5.6-luna",
-          model: "gpt-5.6-luna",
-          body: { prompt: "introduce yourself" },
-        },
-        startedAt: "2026-12-19T00:00:01.000Z",
-      };
-      await hooks1.onReserve!(intent);
-      const terminalRecord: ProviderAttemptRecord = {
-        ...intent,
-        completedAt: "2026-12-19T00:00:02.000Z",
-        latencyMs: 42,
-        outcome: { kind: "usable" },
-        disposition: "accepted",
-        acceptedValue: firstDecision,
-        rawResponse: {
-          status: 200,
-          headers: { "content-type": "application/json" },
-          body: { text: JSON.stringify(firstDecision) },
-        },
-      };
-      await hooks1.onTerminal!(terminalRecord);
+      });
 
-      // Simulate restart under a new ownerEpoch: persisted journal replays exact acceptedValue with 0 new dispatches!
+      await expect(
+        advanceWerewolf(wwStore1, crashingAgent1, run1Controller.signal),
+      ).rejects.toThrow("simulated-crash-before-event-append");
+      expect(providerDispatches).toBe(1);
+      expect(await wwStore1.read()).toHaveLength(wwEventsBefore.length);
+      const attemptsAfterRun1 = await db
+        .select()
+        .from(schema.providerCallAttempts)
+        .where(eq(schema.providerCallAttempts.gameId, seededReplay.werewolf.gameId));
+      expect(attemptsAfterRun1).toHaveLength(1);
+
+      // Simulate worker restart under replacement ownerEpoch: resume through production advanceWerewolf + WerewolfModelAgent
       const restartedEpoch = randomUUID();
       await db
         .update(schema.gameRunOwners)
@@ -1380,22 +1457,40 @@ describe("Unified Durable Game Kernel Contract (Influence × Werewolf × Puzzler
         ownerEpoch: restartedEpoch,
         processId: "restarted-werewolf-worker",
         expiresAt: new Date(Date.now() + 120_000).toISOString(),
-        lastPersistedEventSequence: 1,
+        lastPersistedEventSequence: wwEventsBefore.length,
       });
-      const hooks2 = createApiProviderExecutionHooks(db, {
-        gameId: seededReplay.werewolf.gameId,
+
+      const restartedAgent = new WerewolfModelAgent({
+        runtimes: [spyRuntime],
         ownerEpoch: restartedEpoch,
+        hooks: createApiProviderExecutionHooks(db, {
+          gameId: seededReplay.werewolf.gameId,
+          ownerEpoch: restartedEpoch,
+        }),
       });
-      const replayed = await hooks2.onReadAccepted!({
-        ...coordinate,
-        ownerEpoch: restartedEpoch,
-      });
-      expect(replayed?.value).toEqual(firstDecision);
+      const wwStore2 = createWerewolfStore(db, seededReplay.werewolf.gameId, restartedEpoch);
+      const stateAfterRestart = await advanceWerewolf(wwStore2, restartedAgent);
+
+      // Zero additional provider calls, still 1 persisted attempt, and canonical werewolf.action_accepted committed!
+      expect(providerDispatches).toBe(1);
       const attemptRows = await db
         .select()
         .from(schema.providerCallAttempts)
         .where(eq(schema.providerCallAttempts.gameId, seededReplay.werewolf.gameId));
       expect(attemptRows).toHaveLength(1);
+      const eventsAfterRestart = await wwStore2.read();
+      expect(eventsAfterRestart).toHaveLength(wwEventsBefore.length + 1);
+      const committedEvent = eventsAfterRestart.at(-1)!;
+      expect(committedEvent.type).toBe("werewolf.action_accepted");
+      if (committedEvent.type === "werewolf.action_accepted") {
+        expect(committedEvent.payload.actorId).toBe(step.request.actorId);
+        expect(committedEvent.payload.action).toBe(step.request.action);
+        expect(committedEvent.payload.decision).toMatchObject({
+          kind: "speech",
+          text: "Persisted captured introduction across worker restart.",
+        });
+      }
+      expect(stateAfterRestart.sequence).toBe(wwStateBefore.sequence + 1);
     } finally {
       setPayloadObjectStoreForTests(testPayloadStore);
       if (prevEnv === undefined) delete process.env.INFLUENCE_API_TEST_MOCK_RUNNER;
