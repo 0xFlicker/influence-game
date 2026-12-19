@@ -6,7 +6,7 @@ tags: [seasons, playback, lazy-loading]
 
 # Watch-first Seasons
 
-The selected season controls a lightweight public game feed, the watch surface, and standings. `GET /api/seasons/:seasonIdOrSlug/games` filters the exact season and public/non-hidden games before limiting discovery to 24 rows. It returns identity, kind, status and timestamps only; it does not load game transcripts, media or private evidence. Championship games retain their independent event relation and remain on the championship surface.
+The selected season controls a lightweight public game feed, the watch surface, and standings. `GET /api/seasons/:seasonIdOrSlug/games` filters the exact season and public/non-hidden games, returning 24 rows by default (with optional `limit` 1..100 and opaque `cursor` / `nextCursor` pagination so callers can traverse all season games without truncation). It returns identity, kind, status and timestamps only; it does not load game transcripts, media or private evidence. Championship games retain their independent event relation and remain on the championship surface.
 
 Discovery prefers a live game, then the newest completed replay, then a waiting game. Waiting, suspended and cancelled games do not offer playback. The all-season-games link opens the existing full shelf. Selecting a playable sidebar item starts it directly. Playback pins the selected game object and identity so background discovery refreshes cannot interrupt it; changing seasons unmounts the old player.
 

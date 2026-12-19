@@ -7,12 +7,15 @@ import { isPostgresUniqueViolation } from "../lib/postgres-errors.js";
 import { requireAuth, requirePermission, type AuthEnv } from "../middleware/auth.js";
 import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
 import {
+  InvalidSeasonGamesQueryError,
+  PUBLIC_SEASON_GAME_PAGE_SIZE,
   exportOwnedSeasonReceipts,
   getOwnedAgentSeasonAnalysis,
   getProducerSeasonDiagnostics,
   getPublicGameCompetitionReceipts,
   getPublicSeasonDashboard,
   getPublicSeasonGames,
+  parsePublicSeasonGamesQuery,
   readSeasonEnrollment,
 } from "../services/season-read-model.js";
 import {
@@ -238,21 +241,45 @@ export function createSeasonRoutes(db: DrizzleDB, options: SeasonRoutesOptions =
   app.get("/api/seasons/:seasonIdOrSlug/games", async c => {
     c.header("Cache-Control", "private, no-store");
     const param = c.req.param("seasonIdOrSlug").trim();
+    let query: ReturnType<typeof parsePublicSeasonGamesQuery>;
     try {
-      if (isValidProjectionSlug(param)) {
+      // Validate query shape before touching S3 or waking PostgreSQL.
+      query = parsePublicSeasonGamesQuery(new URL(c.req.url).searchParams);
+    } catch (error) {
+      if (error instanceof InvalidSeasonGamesQueryError) {
+        return c.json({ error: error.message }, 400);
+      }
+      throw error;
+    }
+    try {
+      if (!query.cursor && query.limit === PUBLIC_SEASON_GAME_PAGE_SIZE && isValidProjectionSlug(param)) {
         const bundle = await readPublicSeasonBundleSnapshot(db, param, readOptions);
         if (bundle.data.dashboard && bundle.data.dashboard.season.slug === param) {
-          c.header(PROJECTION_HEADER, bundle.source);
-          c.header(DATABASE_STATE_HEADER, bundle.dbState);
-          return c.json({ seasonId: bundle.data.dashboard.season.id, games: bundle.data.games });
+          const nextCursor = bundle.data.gamesNextCursor !== undefined
+            ? bundle.data.gamesNextCursor
+            : bundle.data.games.length < PUBLIC_SEASON_GAME_PAGE_SIZE
+              ? null
+              : undefined;
+          if (nextCursor !== undefined) {
+            c.header(PROJECTION_HEADER, bundle.source);
+            c.header(DATABASE_STATE_HEADER, bundle.dbState);
+            return c.json({
+              seasonId: bundle.data.dashboard.season.id,
+              games: bundle.data.games,
+              nextCursor,
+            });
+          }
         }
       }
       const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
       c.header(PROJECTION_HEADER, "miss");
       c.header(DATABASE_STATE_HEADER, dbState);
-      const result = await getPublicSeasonGames(db, param);
+      const result = await getPublicSeasonGames(db, param, query);
       return result ? c.json(result) : c.json({ error: "Season not found" }, 404);
     } catch (error) {
+      if (error instanceof InvalidSeasonGamesQueryError) {
+        return c.json({ error: error.message }, 400);
+      }
       return handleWakeError(c, error);
     }
   });

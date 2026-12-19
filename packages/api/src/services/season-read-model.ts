@@ -28,6 +28,18 @@ import {
 const DEFAULT_EXPORT_LIMIT = 1_000;
 const MAX_EXPORT_LIMIT = 5_000;
 export const PUBLIC_SEASON_GAME_PAGE_SIZE = 24;
+export const PUBLIC_SEASON_GAMES_MAX_LIMIT = 100;
+
+const SEASON_GAMES_CURSOR_VERSION = 1;
+const SEASON_GAMES_QUERY_FIELDS = new Set(["limit", "cursor"]);
+const UNPAIRED_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+export class InvalidSeasonGamesQueryError extends Error {
+  constructor(message = "Invalid season games query") {
+    super(message);
+    this.name = "InvalidSeasonGamesQueryError";
+  }
+}
 
 export interface SeasonGamePosition {
   rank: number;
@@ -35,12 +47,132 @@ export interface SeasonGamePosition {
   id: string;
 }
 
+function isValidSeasonGamePosition(value: unknown): value is SeasonGamePosition {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  if (Object.keys(value).sort().join(",") !== "createdAt,id,rank") return false;
+  const row = value as Record<string, unknown>;
+  if (!Number.isInteger(row.rank) || (row.rank as number) < 0 || (row.rank as number) > 3) return false;
+  if (
+    typeof row.createdAt !== "string"
+    || !row.createdAt
+    || Buffer.byteLength(row.createdAt) > 128
+    || row.createdAt.includes("\0")
+    || UNPAIRED_SURROGATE_RE.test(row.createdAt)
+  ) {
+    return false;
+  }
+  if (
+    typeof row.id !== "string"
+    || !row.id
+    || Buffer.byteLength(row.id) > 4096
+    || row.id.includes("\0")
+    || UNPAIRED_SURROGATE_RE.test(row.id)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function encodePublicSeasonGamesCursor(seasonId: string, position: SeasonGamePosition): string {
+  if (!seasonId || Buffer.byteLength(seasonId) > 512 || seasonId.includes("\0") || !isValidSeasonGamePosition(position)) {
+    throw new Error("Invalid season games cursor");
+  }
+  return Buffer.from(JSON.stringify([SEASON_GAMES_CURSOR_VERSION, seasonId, position])).toString("base64url");
+}
+
+export function decodePublicSeasonGamesCursorEnvelope(
+  cursor: string,
+): { seasonId: string; position: SeasonGamePosition } | null {
+  if (!cursor || cursor.length > 8192 || !/^[A-Za-z0-9_-]+$/.test(cursor)) return null;
+  try {
+    const bytes = Buffer.from(cursor, "base64url");
+    if (bytes.toString("base64url") !== cursor) return null;
+    const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    if (
+      !Array.isArray(value)
+      || value.length !== 3
+      || value[0] !== SEASON_GAMES_CURSOR_VERSION
+      || typeof value[1] !== "string"
+      || !value[1]
+      || Buffer.byteLength(value[1]) > 512
+      || value[1].includes("\0")
+      || !isValidSeasonGamePosition(value[2])
+    ) {
+      return null;
+    }
+    return { seasonId: value[1], position: value[2] };
+  } catch {
+    return null;
+  }
+}
+
+export function decodePublicSeasonGamesCursor(seasonId: string, cursor: string): SeasonGamePosition | null {
+  const envelope = decodePublicSeasonGamesCursorEnvelope(cursor);
+  return envelope && envelope.seasonId === seasonId ? envelope.position : null;
+}
+
+export function parsePublicSeasonGamesQuery(
+  query: URLSearchParams,
+): { limit: number; cursor: string | null } {
+  for (const key of query.keys()) {
+    if (!SEASON_GAMES_QUERY_FIELDS.has(key) || query.getAll(key).length !== 1) {
+      throw new InvalidSeasonGamesQueryError("Invalid season games query");
+    }
+  }
+  const rawLimit = query.get("limit") ?? String(PUBLIC_SEASON_GAME_PAGE_SIZE);
+  if (!/^[1-9][0-9]*$/.test(rawLimit)) {
+    throw new InvalidSeasonGamesQueryError(
+      `Invalid season games query: limit must be an integer between 1 and ${PUBLIC_SEASON_GAMES_MAX_LIMIT}`,
+    );
+  }
+  const limit = Number(rawLimit);
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > PUBLIC_SEASON_GAMES_MAX_LIMIT) {
+    throw new InvalidSeasonGamesQueryError(
+      `Invalid season games query: limit must be an integer between 1 and ${PUBLIC_SEASON_GAMES_MAX_LIMIT}`,
+    );
+  }
+  const cursor = query.get("cursor");
+  if (cursor !== null && !decodePublicSeasonGamesCursorEnvelope(cursor)) {
+    throw new InvalidSeasonGamesQueryError("Invalid season games cursor");
+  }
+  return { limit, cursor };
+}
+
 /** Small discovery projection: no transcripts, media, provider inputs or results spoilers. */
-export async function getPublicSeasonGames(db: DrizzleDB, idOrSlug: string) {
+export async function getPublicSeasonGames(
+  db: DrizzleDB,
+  idOrSlug: string,
+  options: { limit?: number; cursor?: string | null } = {},
+) {
   const season = await resolveSeason(db, idOrSlug);
   if (!season) return null;
-  const { games } = await readSeasonGamePage(db, season.id);
-  return { seasonId: season.id, games };
+  let after: SeasonGamePosition | undefined;
+  if (options.cursor) {
+    const decoded = decodePublicSeasonGamesCursor(season.id, options.cursor);
+    if (!decoded) {
+      throw new InvalidSeasonGamesQueryError("Invalid season games cursor");
+    }
+    after = decoded;
+  }
+  const rawLimit = options.limit ?? PUBLIC_SEASON_GAME_PAGE_SIZE;
+  if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > PUBLIC_SEASON_GAMES_MAX_LIMIT) {
+    throw new InvalidSeasonGamesQueryError(
+      `Invalid season games query: limit must be an integer between 1 and ${PUBLIC_SEASON_GAMES_MAX_LIMIT}`,
+    );
+  }
+  const { games, nextPosition } = await readSeasonGamePage(
+    db,
+    season.id,
+    after,
+    undefined,
+    undefined,
+    rawLimit,
+  );
+  return {
+    seasonId: season.id,
+    games,
+    nextCursor: nextPosition ? encodePublicSeasonGamesCursor(season.id, nextPosition) : null,
+  };
 }
 
 export async function readSeasonGamePage(
@@ -49,7 +181,9 @@ export async function readSeasonGamePage(
   after?: SeasonGamePosition,
   allowedGameIds?: string[],
   gameKinds?: ReadonlyArray<typeof schema.games.$inferSelect.gameKind>,
+  limit = PUBLIC_SEASON_GAME_PAGE_SIZE,
 ) {
+  const pageLimit = Math.max(1, Math.min(Math.trunc(limit), PUBLIC_SEASON_GAMES_MAX_LIMIT));
   const game = schema.games;
   const rank = sql<number>`CASE ${game.status} WHEN 'in_progress' THEN 0 WHEN 'completed' THEN 1 WHEN 'waiting' THEN 2 ELSE 3 END`;
   // Keep discovery's live status ordering and compare the exact stored sort values.
@@ -63,13 +197,13 @@ export async function readSeasonGamePage(
   }).from(game).where(and(eq(game.seasonId, seasonId), publicGameFilter(),
     allowedGameIds ? inArray(game.id, allowedGameIds) : undefined,
     gameKinds ? inArray(game.gameKind, gameKinds) : undefined, seek))
-    .orderBy(asc(rank), desc(game.createdAt), desc(game.id)).limit(PUBLIC_SEASON_GAME_PAGE_SIZE + 1);
-  const page = rows.slice(0, PUBLIC_SEASON_GAME_PAGE_SIZE);
+    .orderBy(asc(rank), desc(game.createdAt), desc(game.id)).limit(pageLimit + 1);
+  const page = rows.slice(0, pageLimit);
   const last = page.at(-1);
   return {
     games: page.map(({ rank: _rank, ...game }) => game),
-    nextPosition: last && rows.length > PUBLIC_SEASON_GAME_PAGE_SIZE
-      ? { rank: last.rank, createdAt: last.createdAt, id: last.id }
+    nextPosition: last && rows.length > pageLimit
+      ? { rank: Number(last.rank), createdAt: last.createdAt, id: last.id }
       : null,
   };
 }
