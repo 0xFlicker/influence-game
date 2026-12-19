@@ -77,7 +77,13 @@ import {
   type PublicProjectionTransition,
 } from "./public-read-projections.js";
 import { pruneSignupCredentials } from "./signup-admission.js";
-import { syncUserAuthSnapshotToCloud } from "./auth-state-sync.js";
+import {
+  clearAllOwnerLearningActiveMcpGrantsInCloud,
+  recordOwnerLearningActiveMcpGrantInCloud,
+  removeOwnerLearningActiveMcpAccessGrantInCloud,
+  removeOwnerLearningActiveMcpFamilyGrantsInCloud,
+  syncUserAuthSnapshotToCloud,
+} from "./auth-state-sync.js";
 import { claimVisualMediaJob, executeVisualMediaJob } from "./visual-media-worker.js";
 
 const VALID_JOB_KINDS = new Set<AsyncJobKind>([
@@ -104,6 +110,7 @@ const VALID_JOB_KINDS = new Set<AsyncJobKind>([
   "wakeup_outbox_recovery",
   "public_projection_refresh",
   "auth_state_snapshot_sync",
+  "auth_state_owner_learning_sync",
   "web_push_delivery",
 ]);
 
@@ -1484,6 +1491,59 @@ export async function executeAsyncJob(
         kind: envelope.kind,
         targetId: envelope.targetId,
         status: synced ? "synced" : "not_found",
+      };
+    }
+
+    case "auth_state_owner_learning_sync": {
+      const action = typeof envelope.payload?.action === "string" ? envelope.payload.action : "";
+      if (action === "record") {
+        const accessTokenId = typeof envelope.payload?.accessTokenId === "string" ? envelope.payload.accessTokenId : "";
+        const tokenHash = typeof envelope.payload?.tokenHash === "string" ? envelope.payload.tokenHash : "";
+        const familyId = typeof envelope.payload?.familyId === "string" ? envelope.payload.familyId : null;
+        const scope = typeof envelope.payload?.scope === "string" ? envelope.payload.scope : "";
+        const expiresAtIso = typeof envelope.payload?.expiresAtIso === "string" ? envelope.payload.expiresAtIso : "";
+        if (accessTokenId && tokenHash && scope && expiresAtIso) {
+          await recordOwnerLearningActiveMcpGrantInCloud(
+            envelope.targetId,
+            accessTokenId,
+            tokenHash,
+            familyId,
+            scope,
+            expiresAtIso,
+            { strict: true, enqueueReconciliationOnFailure: false },
+          );
+        }
+      } else if (action === "remove_access") {
+        const accessTokenId = typeof envelope.payload?.accessTokenId === "string" ? envelope.payload.accessTokenId : "";
+        if (accessTokenId) {
+          await removeOwnerLearningActiveMcpAccessGrantInCloud(
+            envelope.targetId,
+            accessTokenId,
+            Date.now(),
+            { strict: true, enqueueReconciliationOnFailure: false },
+          );
+        }
+      } else if (action === "remove_family") {
+        const familyId = typeof envelope.payload?.familyId === "string" ? envelope.payload.familyId : "";
+        if (familyId) {
+          await removeOwnerLearningActiveMcpFamilyGrantsInCloud(
+            envelope.targetId,
+            familyId,
+            Date.now(),
+            { strict: true, enqueueReconciliationOnFailure: false },
+          );
+        }
+      } else if (action === "clear_all") {
+        await clearAllOwnerLearningActiveMcpGrantsInCloud(
+          envelope.targetId,
+          Date.now(),
+          { strict: true, enqueueReconciliationOnFailure: false },
+        );
+      }
+      return {
+        kind: envelope.kind,
+        targetId: envelope.targetId,
+        status: `reconciled:${action || "noop"}`,
       };
     }
 

@@ -36,6 +36,7 @@ const AUTH_CODE_TTL_GRACE_SECONDS = 60 * 60;
 const OWNER_LEARNING_PENDING_TTL_SECONDS = 30 * 24 * 60 * 60;
 const SYNC_RETRY_DELAYS_MS = [25, 75, 175] as const;
 const GRANT_CAS_RETRY_DELAYS_MS = [15, 35, 75, 125, 200] as const;
+const OWNER_LEARNING_EMPTY_MARKER_TTL_SECONDS = 60 * 60;
 
 export function ownerLearningMcpAccessGrantKey(accessTokenId: string): string {
   return `at:${accessTokenId}`;
@@ -275,12 +276,18 @@ async function upsertUserSnapshotWithMonotonicWatermark(
           break;
         }
         if (options.clearOwnerLearningMcp) {
-          await transport.clearOwnerLearningActiveMcp(userId);
+          await clearAllOwnerLearningActiveMcpGrantsInCloud(userId, nextUpdatedAtMs, {
+            strict: true,
+            enqueueReconciliationOnFailure: false,
+          });
         }
         return nextWithRevision;
       }
       if (options.clearOwnerLearningMcp) {
-        await transport.clearOwnerLearningActiveMcp(userId);
+        await clearAllOwnerLearningActiveMcpGrantsInCloud(userId, Date.now(), {
+          strict: true,
+          enqueueReconciliationOnFailure: false,
+        });
       }
       return next;
     } catch (error) {
@@ -387,13 +394,47 @@ export async function recordOwnerLearningPendingOfferInCloud(
   }
 }
 
+async function verifyMcpAccessGrantLiveInCloud(
+  transport: ReturnType<typeof getCloudAuthStateTransport> & object,
+  tokenHash: string,
+  nowMs: number,
+): Promise<{ active: true; expiresAtMs: number; familyId: string | null } | { active: false }> {
+  const live = await transport.getMcpAccessTokenBundle({ tokenHash });
+  const liveToken = live.token;
+  const liveExpMs = liveToken ? Date.parse(liveToken.expiresAt) : NaN;
+  const liveFamActive = !liveToken?.refreshTokenFamilyId
+    || Boolean(live.family && !live.family.revokedAt);
+  if (
+    liveToken
+    && !liveToken.revokedAt
+    && Number.isFinite(liveExpMs)
+    && liveExpMs > nowMs
+    && liveFamActive
+  ) {
+    return {
+      active: true,
+      expiresAtMs: liveExpMs,
+      familyId: liveToken.refreshTokenFamilyId,
+    };
+  }
+  return { active: false };
+}
+
 async function mutateOwnerLearningActiveMcpGrants(
   userId: string,
-  nowMs: number,
+  readNowMs: () => number,
   mutate: (
     liveGrants: Record<string, CloudOwnerLearningActiveMcpGrant>,
-  ) => Record<string, CloudOwnerLearningActiveMcpGrant>,
-  options: { strict?: boolean; actionLabel: string },
+    transport: ReturnType<typeof getCloudAuthStateTransport> & object,
+    checkNowMs: number,
+  ) => Promise<Record<string, CloudOwnerLearningActiveMcpGrant>> | Record<string, CloudOwnerLearningActiveMcpGrant>,
+  options: {
+    strict?: boolean;
+    actionLabel: string;
+    writeEmptyVersionTombstone?: boolean;
+    reconciliationPayload?: Record<string, unknown>;
+    enqueueReconciliationOnFailure?: boolean;
+  },
 ): Promise<void> {
   const transport = getCloudAuthStateTransport();
   if (!transport) return;
@@ -401,38 +442,45 @@ async function mutateOwnerLearningActiveMcpGrants(
   let lastError: unknown = null;
   for (let attempt = 0; attempt <= GRANT_CAS_RETRY_DELAYS_MS.length; attempt += 1) {
     try {
+      const checkNowMs = readNowMs();
       const existing = await transport.getOwnerLearningActiveMcp(userId);
       const liveGrants: Record<string, CloudOwnerLearningActiveMcpGrant> = {};
       for (const [key, entry] of Object.entries(existing?.grants ?? {})) {
-        if (entry && typeof entry.expiresAtMs === "number" && entry.expiresAtMs > nowMs) {
+        if (entry && typeof entry.expiresAtMs === "number" && entry.expiresAtMs > checkNowMs) {
           liveGrants[key] = { ...entry };
         }
       }
-      const nextGrants = mutate(liveGrants);
+      const nextGrants = await mutate(liveGrants, transport, checkNowMs);
       const activeEntries = Object.entries(nextGrants).filter(
-        ([, entry]) => entry && typeof entry.expiresAtMs === "number" && entry.expiresAtMs > nowMs,
+        ([, entry]) => entry && typeof entry.expiresAtMs === "number" && entry.expiresAtMs > checkNowMs,
       );
 
       if (activeEntries.length === 0) {
-        if (!existing) return;
-        const deleted = await transport.clearOwnerLearningActiveMcpIfRevision(
-          userId,
-          existing.revision,
+        if (!existing && !options.writeEmptyVersionTombstone) {
+          return;
+        }
+        // Retain a versioned empty marker with a fresh unique UUID version (never reusing
+        // revision numbers across delete/recreate, and blocking concurrent stale writers
+        // that previously observed an absent or older marker — SEC-8, SEC-10, RUN-15, RUN-17, RUN-21).
+        const emptyTtl = Math.floor(checkNowMs / 1000) + OWNER_LEARNING_EMPTY_MARKER_TTL_SECONDS;
+        const written = await transport.setOwnerLearningActiveMcp(
+          { userId, version: randomUUID(), grants: {} },
+          emptyTtl,
+          { expectedVersion: existing ? existing.version : null },
         );
-        if (deleted) return;
+        if (written) return;
       } else {
         const sanitized: Record<string, CloudOwnerLearningActiveMcpGrant> = Object.fromEntries(activeEntries);
         const maxExpMs = Math.max(...activeEntries.map(([, entry]) => entry.expiresAtMs));
-        const nextRevision = existing ? existing.revision + 1 : 1;
         const written = await transport.setOwnerLearningActiveMcp(
-          { userId, revision: nextRevision, grants: sanitized },
+          { userId, version: randomUUID(), grants: sanitized },
           Math.ceil(maxExpMs / 1000) + ACCESS_TOKEN_TTL_GRACE_SECONDS,
-          { expectedRevision: existing ? existing.revision : null },
+          { expectedVersion: existing ? existing.version : null },
         );
         if (written) return;
       }
 
-      lastError = new Error(`Revision conflict updating owner-learning MCP grants for ${userId}`);
+      lastError = new Error(`Version conflict updating owner-learning MCP grants for ${userId}`);
     } catch (error) {
       lastError = error;
     }
@@ -449,6 +497,18 @@ async function mutateOwnerLearningActiveMcpGrants(
     userId,
     lastError instanceof Error ? lastError.message : lastError,
   );
+  if (options.reconciliationPayload && options.enqueueReconciliationOnFailure !== false) {
+    try {
+      await enqueueAsyncJobWithOutboxFallback("auth_state_owner_learning_sync", userId, {
+        payload: options.reconciliationPayload,
+      });
+    } catch (enqueueError) {
+      console.error(
+        `[auth-state-sync] Failed to enqueue owner-learning grant reconciliation for ${userId}:`,
+        enqueueError instanceof Error ? enqueueError.message : enqueueError,
+      );
+    }
+  }
   if (options.strict) {
     throw new DynamoAuthUnavailableError(
       `Failed to ${options.actionLabel} active owner-learning MCP grant for user ${userId}`,
@@ -460,60 +520,95 @@ async function mutateOwnerLearningActiveMcpGrants(
 export async function recordOwnerLearningActiveMcpGrantInCloud(
   userId: string,
   accessTokenId: string,
+  tokenHash: string,
   familyId: string | null,
   scope: string,
   expiresAtIso: string,
-  options: { nowMs?: number; strict?: boolean } = {},
+  options: {
+    nowMs?: number;
+    strict?: boolean;
+    enqueueReconciliationOnFailure?: boolean;
+  } = {},
 ): Promise<void> {
   const parsed = parseMcpOAuthScopeSet(scope);
   if (!parsed || !OWNER_LEARNING_MCP_READ_SCOPES.every((required) => parsed.has(required))) {
     return;
   }
-  const nowMs = options.nowMs ?? Date.now();
+  const initialNowMs = options.nowMs ?? Date.now();
   const expiresAtMs = Date.parse(expiresAtIso);
-  if (!Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs) return;
+  if (!Number.isFinite(expiresAtMs) || expiresAtMs <= initialNowMs) return;
 
   const key = ownerLearningMcpAccessGrantKey(accessTokenId);
   await mutateOwnerLearningActiveMcpGrants(
     userId,
-    nowMs,
-    (liveGrants) => {
+    () => options.nowMs ?? Date.now(),
+    async (liveGrants, transport, checkNowMs) => {
+      // Re-verify live DynamoDB token + family state AFTER reading the marker on every
+      // CAS attempt so a concurrent family/token revocation cannot be overwritten (RUN-21).
+      const verified = await verifyMcpAccessGrantLiveInCloud(transport, tokenHash, checkNowMs);
+      if (!verified.active) {
+        delete liveGrants[key];
+        return liveGrants;
+      }
       const existingExp = liveGrants[key]?.expiresAtMs ?? 0;
       liveGrants[key] = {
-        expiresAtMs: Math.max(existingExp, expiresAtMs),
-        familyId,
+        expiresAtMs: Math.max(existingExp, expiresAtMs, verified.expiresAtMs),
+        familyId: verified.familyId ?? familyId,
       };
       return liveGrants;
     },
-    { strict: options.strict, actionLabel: "record" },
+    {
+      strict: options.strict,
+      actionLabel: "record",
+      enqueueReconciliationOnFailure: options.enqueueReconciliationOnFailure,
+      reconciliationPayload: {
+        action: "record",
+        accessTokenId,
+        tokenHash,
+        familyId,
+        scope,
+        expiresAtIso,
+      },
+    },
   );
 }
 
 export async function removeOwnerLearningActiveMcpAccessGrantInCloud(
   userId: string,
   accessTokenId: string,
-  nowMs = Date.now(),
+  nowMs?: number,
+  options: { strict?: boolean; enqueueReconciliationOnFailure?: boolean } = {},
 ): Promise<void> {
   const key = ownerLearningMcpAccessGrantKey(accessTokenId);
   await mutateOwnerLearningActiveMcpGrants(
     userId,
-    nowMs,
+    () => nowMs ?? Date.now(),
     (liveGrants) => {
       delete liveGrants[key];
       return liveGrants;
     },
-    { actionLabel: "remove" },
+    {
+      strict: options.strict,
+      actionLabel: "remove",
+      writeEmptyVersionTombstone: true,
+      enqueueReconciliationOnFailure: options.enqueueReconciliationOnFailure,
+      reconciliationPayload: {
+        action: "remove_access",
+        accessTokenId,
+      },
+    },
   );
 }
 
 export async function removeOwnerLearningActiveMcpFamilyGrantsInCloud(
   userId: string,
   familyId: string,
-  nowMs = Date.now(),
+  nowMs?: number,
+  options: { strict?: boolean; enqueueReconciliationOnFailure?: boolean } = {},
 ): Promise<void> {
   await mutateOwnerLearningActiveMcpGrants(
     userId,
-    nowMs,
+    () => nowMs ?? Date.now(),
     (liveGrants) => {
       for (const [key, entry] of Object.entries(liveGrants)) {
         if (entry.familyId === familyId) {
@@ -522,7 +617,37 @@ export async function removeOwnerLearningActiveMcpFamilyGrantsInCloud(
       }
       return liveGrants;
     },
-    { actionLabel: "remove family" },
+    {
+      strict: options.strict,
+      actionLabel: "remove family",
+      writeEmptyVersionTombstone: true,
+      enqueueReconciliationOnFailure: options.enqueueReconciliationOnFailure,
+      reconciliationPayload: {
+        action: "remove_family",
+        familyId,
+      },
+    },
+  );
+}
+
+export async function clearAllOwnerLearningActiveMcpGrantsInCloud(
+  userId: string,
+  nowMs?: number,
+  options: { strict?: boolean; enqueueReconciliationOnFailure?: boolean } = {},
+): Promise<void> {
+  await mutateOwnerLearningActiveMcpGrants(
+    userId,
+    () => nowMs ?? Date.now(),
+    () => ({}),
+    {
+      strict: options.strict,
+      actionLabel: "clear all",
+      writeEmptyVersionTombstone: true,
+      enqueueReconciliationOnFailure: options.enqueueReconciliationOnFailure,
+      reconciliationPayload: {
+        action: "clear_all",
+      },
+    },
   );
 }
 
@@ -814,46 +939,38 @@ export async function backfillCloudAuthStateFromDb(
     }
   });
 
-  // Merge aggregated owner-learning active MCP grants strictly under revision CAS,
-  // re-verifying live token/family state right before merge so a concurrent live
-  // revocation during the scan cannot be resurrected.
+  // Merge aggregated owner-learning active MCP grants strictly under version CAS,
+  // re-verifying every candidate token/family bundle INSIDE each CAS attempt AFTER reading
+  // the marker so a concurrent live revocation (including when the marker was previously
+  // absent) triggers a version conflict and is never resurrected (SEC-10, RUN-17).
   await runWithConcurrency([...ownerLearningGrantsByUser.entries()], 10, async ([userId, grants]) => {
-    const verifiedGrants: Record<string, CloudOwnerLearningActiveMcpGrant> = {};
-    const checkNowMs = Math.max(nowMs, Date.now());
-    for (const [k, entry] of Object.entries(grants)) {
-      const live = await transport.getMcpAccessTokenBundle({ tokenHash: entry.tokenHash });
-      const liveToken = live.token;
-      const liveExpMs = liveToken ? Date.parse(liveToken.expiresAt) : NaN;
-      const liveFamActive = !liveToken?.refreshTokenFamilyId
-        || Boolean(live.family && !live.family.revokedAt);
-      if (
-        liveToken
-        && !liveToken.revokedAt
-        && Number.isFinite(liveExpMs)
-        && liveExpMs > checkNowMs
-        && liveFamActive
-      ) {
-        verifiedGrants[k] = {
-          expiresAtMs: Math.max(entry.expiresAtMs, liveExpMs),
-          familyId: liveToken.refreshTokenFamilyId,
-        };
-      }
-    }
-    if (Object.keys(verifiedGrants).length === 0) return;
     await mutateOwnerLearningActiveMcpGrants(
       userId,
-      checkNowMs,
-      (liveGrants) => {
-        for (const [k, entry] of Object.entries(verifiedGrants)) {
-          const prev = liveGrants[k];
-          liveGrants[k] = {
-            expiresAtMs: Math.max(prev?.expiresAtMs ?? 0, entry.expiresAtMs),
-            familyId: entry.familyId,
-          };
+      () => Math.max(nowMs, Date.now()),
+      async (liveGrants, activeTransport, checkNowMs) => {
+        for (const [k, entry] of Object.entries(grants)) {
+          const verified = await verifyMcpAccessGrantLiveInCloud(
+            activeTransport,
+            entry.tokenHash,
+            checkNowMs,
+          );
+          if (verified.active) {
+            const prev = liveGrants[k];
+            liveGrants[k] = {
+              expiresAtMs: Math.max(prev?.expiresAtMs ?? 0, entry.expiresAtMs, verified.expiresAtMs),
+              familyId: verified.familyId ?? entry.familyId,
+            };
+          } else {
+            delete liveGrants[k];
+          }
         }
         return liveGrants;
       },
-      { strict: true, actionLabel: "backfill" },
+      {
+        strict: true,
+        actionLabel: "backfill",
+        enqueueReconciliationOnFailure: false,
+      },
     );
   });
 

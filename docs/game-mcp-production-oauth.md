@@ -564,10 +564,14 @@ zero Aurora Serverless v2 wakes (`X-House-Db-State: bypassed`).
   setting unpersisted refresh cookies). When `HOUSE_ASYNC_JOBS_QUEUE_URL` is
   configured (as in staging and production AWS deployments), the failure path
   awaits durable `auth_state_snapshot_sync` dispatch to SQS (with S3
-  `wakeup-outbox/v1/` fallback if SQS is unavailable) before returning `503` so
-  committed PostgreSQL changes converge automatically once DynamoDB recovers.
-  When `HOUSE_ASYNC_JOBS_QUEUE_URL` is unset or both SQS and the S3 outbox are
-  unavailable, callers recover by retrying the mutation or running
+  `wakeup-outbox/v1/` fallback if SQS is unavailable, failing strictly if
+  neither durable destination accepts the job) before returning `503`.
+  Committed PostgreSQL changes then converge automatically as long as DynamoDB
+  recovers within the async queue's delivery retry budget; after an extended
+  outage that dead-letters reconciliation messages, or when
+  `HOUSE_ASYNC_JOBS_QUEUE_URL` is unset or both SQS and the S3 outbox are
+  unavailable, callers recover by retrying the mutation, replaying dead-letter
+  messages, or running
   `bun run --cwd packages/api auth:backfill-state --reconcile`. Exhausted
   `BatchGetItem` `UnprocessedKeys` and unresolved `TransactionConflict`
   contention also return retryable `503` without clearing browser cookies or
@@ -579,13 +583,16 @@ zero Aurora Serverless v2 wakes (`X-House-Db-State: bypassed`).
   present (and `bun run --cwd packages/api auth:backfill-state` runs the same
   backfill on demand, skipping once `meta:seeded:v1` is set). During the
   pre-seed cutover window before `meta:seeded:v1` is published, PostgreSQL
-  fallback exchanges, rotations, and revocations claim/mirror items
-  monotonically in DynamoDB before returning so concurrent traffic and backfill
-  cannot double-consume authorization codes or drop freshly issued credentials.
-  Passing `--reconcile` re-runs a conditional, monotonic import (clients,
-  unexpired authorization codes, aggregated families, tokens, user snapshots,
-  and live-state-verified owner-learning markers) that never overwrites newer
-  live DynamoDB rotations, revocations, or revocation watermarks.
+  fallback exchanges and refresh rotations lazily import the unmodified
+  PostgreSQL credential and family (monotonically preserving revocations and
+  extending TTLs) and delegate to DynamoDB's atomic `TransactWriteItems` path,
+  while lookups repeat once if `meta:seeded:v1` flips to seeded mid-read and
+  pre-seed access-token validation consults live DynamoDB family and user
+  revocations. Passing `--reconcile` re-runs a conditional, monotonic import
+  (clients, unexpired authorization codes, aggregated families, tokens, user
+  snapshots, and live-state-verified owner-learning markers) that never
+  overwrites newer live DynamoDB rotations, revocations, or revocation
+  watermarks.
 - **OAuth consent UX:** `/oauth/mcp/authorize` uses `HouseActionWakeStatus`
   during session/scope checks, sign-out, and redirect handoffs, automatically
   retries only `decision: "inspect"` on transient retryable `503

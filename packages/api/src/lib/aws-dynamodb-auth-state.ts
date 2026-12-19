@@ -141,7 +141,8 @@ export interface CloudOwnerLearningActiveMcpGrant {
 
 export interface CloudOwnerLearningActiveMcpMarker {
   userId: string;
-  revision: number;
+  /** Unique write-generation UUID replaced on every mutation (prevents ABA revision reuse). */
+  version: string;
   grants: Record<string, CloudOwnerLearningActiveMcpGrant>;
 }
 
@@ -285,11 +286,11 @@ export interface CloudAuthStateTransport {
   setOwnerLearningActiveMcp(
     marker: CloudOwnerLearningActiveMcpMarker,
     ttlEpochSeconds: number,
-    options?: { expectedRevision?: number | null },
+    options?: { expectedVersion?: string | null },
   ): Promise<boolean>;
-  clearOwnerLearningActiveMcpIfRevision(
+  clearOwnerLearningActiveMcpIfVersion(
     userId: string,
-    expectedRevision: number,
+    expectedVersion: string,
   ): Promise<boolean>;
   clearOwnerLearningActiveMcp(userId: string): Promise<void>;
 
@@ -372,6 +373,30 @@ export function getCloudAuthStateTransport(
   return createAwsSigV4AuthStateTransport(config);
 }
 
+/**
+ * Execute a cloud-auth lookup cleanly across the pre-seed -> seeded cutover boundary (RUN-18).
+ * - Checks `isSeeded()` BEFORE the lookup (0 DynamoDB calls once cached seeded).
+ * - If the lookup hits, returns `{ hit: true, value }`.
+ * - If the lookup misses while `seededBefore === true`, returns `{ hit: false, authoritativeMiss: true }` (0 DB).
+ * - If the lookup misses while `seededBefore === false`, checks `isSeeded()` again:
+ *   if backfill completed `markSeeded()` during our lookup, re-runs `lookup()` ONCE before deciding.
+ */
+export async function lookupAcrossSeedBoundary<T>(
+  transport: CloudAuthStateTransport,
+  lookup: () => Promise<T | null>,
+): Promise<{ hit: true; value: T } | { hit: false; authoritativeMiss: boolean }> {
+  const seededBefore = await transport.isSeeded();
+  const first = await lookup();
+  if (first !== null) return { hit: true, value: first };
+  if (seededBefore) return { hit: false, authoritativeMiss: true };
+  if (await transport.isSeeded()) {
+    const retry = await lookup();
+    if (retry !== null) return { hit: true, value: retry };
+    return { hit: false, authoritativeMiss: true };
+  }
+  return { hit: false, authoritativeMiss: false };
+}
+
 interface DynamoAttributeValue {
   S?: string;
   N?: string;
@@ -445,12 +470,12 @@ function isItemExpired(item: DynamoItem | undefined, nowSeconds: number): boolea
 
 function normalizeOwnerLearningActiveMcpMarker(
   raw: unknown,
-  itemRevision?: number,
+  itemVersion?: string,
 ): CloudOwnerLearningActiveMcpMarker | null {
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as {
     userId?: unknown;
-    revision?: unknown;
+    version?: unknown;
     grants?: Record<string, unknown>;
   };
   if (typeof obj.userId !== "string") return null;
@@ -471,12 +496,12 @@ function normalizeOwnerLearningActiveMcpMarker(
       };
     }
   }
-  const revision = typeof itemRevision === "number" && Number.isFinite(itemRevision)
-    ? itemRevision
-    : typeof obj.revision === "number" && Number.isFinite(obj.revision)
-      ? obj.revision
-      : 0;
-  return { userId: obj.userId, revision, grants };
+  const version = typeof itemVersion === "string"
+    ? itemVersion
+    : typeof obj.version === "string"
+      ? obj.version
+      : "";
+  return { userId: obj.userId, version, grants };
 }
 
 function overlayUserSnapshot(item: DynamoItem | undefined): CloudUserAuthSnapshot | null {
@@ -1011,11 +1036,13 @@ export function createAwsSigV4AuthStateTransport(
 
     async putFamilyMonotonic(kind, family, ttlEpochSeconds): Promise<{ revokedAt: string | null }> {
       const pk = kind === "mcp" ? mcpFamPk(family.familyId) : webFamPk(family.familyId);
-      const inserted = await putItemIfAbsent(buildFamilyItem(pk, family, ttlEpochSeconds));
+      const nextTtl = Math.floor(ttlEpochSeconds);
+      const inserted = await putItemIfAbsent(buildFamilyItem(pk, family, nextTtl));
       if (inserted) return { revokedAt: family.revokedAt ?? null };
       // Family already exists in DynamoDB: never clear an existing revokedAt or shrink TTL.
-      // Propagate PostgreSQL revocation forward monotonically if DynamoDB wasn't revoked yet,
-      // and return the effective DynamoDB revokedAt state so callers honor live revocations.
+      // Propagate PostgreSQL revocation forward monotonically AND conditionally extend TTL
+      // when a newer rotation/import requires a longer expiration (RUN-19).
+      let effectiveRevokedAt: string | null = null;
       if (family.revokedAt) {
         const res = await ddbRequest<{ Attributes?: DynamoItem }>("UpdateItem", {
           TableName: config.tableName,
@@ -1024,11 +1051,37 @@ export function createAwsSigV4AuthStateTransport(
           ExpressionAttributeValues: { ":revokedAt": { S: family.revokedAt } },
           ReturnValues: "ALL_NEW",
         });
-        const effective = overlayFamily(res.Attributes);
-        return { revokedAt: effective?.revokedAt ?? family.revokedAt };
+        effectiveRevokedAt = overlayFamily(res.Attributes)?.revokedAt ?? family.revokedAt;
       }
-      const existing = overlayFamily(await getItem(pk));
-      return { revokedAt: existing?.revokedAt ?? null };
+      try {
+        const ttlRes = await ddbRequest<{ Attributes?: DynamoItem }>("UpdateItem", {
+          TableName: config.tableName,
+          Key: { pk: { S: pk } },
+          UpdateExpression: "SET #ttl = :ttl",
+          ConditionExpression: "attribute_exists(pk) AND (attribute_not_exists(#ttl) OR #ttl < :ttl)",
+          ExpressionAttributeNames: { "#ttl": "ttl" },
+          ExpressionAttributeValues: { ":ttl": { N: String(nextTtl) } },
+          ReturnValues: "ALL_NEW",
+        });
+        if (!family.revokedAt) {
+          effectiveRevokedAt = overlayFamily(ttlRes.Attributes)?.revokedAt ?? null;
+        }
+        return { revokedAt: effectiveRevokedAt };
+      } catch (error) {
+        if (!(error instanceof DynamoAuthRequestError && error.isConditionalCheckFailed)) {
+          throw error;
+        }
+      }
+      if (!family.revokedAt) {
+        const existingItem = await getItem(pk);
+        if (!existingItem) {
+          await putItemIfAbsent(buildFamilyItem(pk, family, nextTtl));
+          const refreshed = overlayFamily(await getItem(pk));
+          return { revokedAt: refreshed?.revokedAt ?? null };
+        }
+        effectiveRevokedAt = overlayFamily(existingItem)?.revokedAt ?? null;
+      }
+      return { revokedAt: effectiveRevokedAt };
     },
 
     async revokeMcpAccessToken(tokenHash, revokedAtIso): Promise<void> {
@@ -1253,20 +1306,23 @@ export function createAwsSigV4AuthStateTransport(
       userId: string,
     ): Promise<CloudOwnerLearningActiveMcpMarker | null> {
       const item = await getItem(mcpOlActivePk(userId));
-      const rev = item?.markerRevision?.N !== undefined ? Number(item.markerRevision.N) : undefined;
-      return normalizeOwnerLearningActiveMcpMarker(parseJsonPayload<unknown>(item), rev);
+      const version = item?.markerVersion?.S;
+      return normalizeOwnerLearningActiveMcpMarker(parseJsonPayload<unknown>(item), version);
     },
 
     async setOwnerLearningActiveMcp(marker, ttlEpochSeconds, putOptions): Promise<boolean> {
-      const nextRev = Math.max(0, Math.floor(marker.revision));
-      const stored: CloudOwnerLearningActiveMcpMarker = { ...marker, revision: nextRev };
+      const stored: CloudOwnerLearningActiveMcpMarker = {
+        userId: marker.userId,
+        version: marker.version,
+        grants: marker.grants,
+      };
       const item: DynamoItem = {
         pk: { S: mcpOlActivePk(stored.userId) },
         payload: { S: JSON.stringify(stored) },
-        markerRevision: { N: String(nextRev) },
+        markerVersion: { S: stored.version },
         ttl: { N: String(Math.floor(ttlEpochSeconds)) },
       };
-      const expected = putOptions?.expectedRevision;
+      const expected = putOptions?.expectedVersion;
       if (expected === undefined) {
         await putItem(item);
         return true;
@@ -1282,15 +1338,19 @@ export function createAwsSigV4AuthStateTransport(
               ":nowSeconds": { N: String(Math.floor(Date.now() / 1000)) },
             },
           });
+        } else if (expected === "") {
+          await ddbRequest("PutItem", {
+            TableName: config.tableName,
+            Item: item,
+            ConditionExpression: "attribute_exists(pk) AND attribute_not_exists(markerVersion)",
+          });
         } else {
           await ddbRequest("PutItem", {
             TableName: config.tableName,
             Item: item,
-            ConditionExpression: expected === 0
-              ? "attribute_exists(pk) AND (attribute_not_exists(markerRevision) OR markerRevision = :expectedRev)"
-              : "attribute_exists(pk) AND markerRevision = :expectedRev",
+            ConditionExpression: "attribute_exists(pk) AND markerVersion = :expectedVersion",
             ExpressionAttributeValues: {
-              ":expectedRev": { N: String(Math.floor(expected)) },
+              ":expectedVersion": { S: expected },
             },
           });
         }
@@ -1303,20 +1363,24 @@ export function createAwsSigV4AuthStateTransport(
       }
     },
 
-    async clearOwnerLearningActiveMcpIfRevision(
+    async clearOwnerLearningActiveMcpIfVersion(
       userId: string,
-      expectedRevision: number,
+      expectedVersion: string,
     ): Promise<boolean> {
       try {
         await ddbRequest("DeleteItem", {
           TableName: config.tableName,
           Key: { pk: { S: mcpOlActivePk(userId) } },
-          ConditionExpression: expectedRevision === 0
-            ? "attribute_not_exists(markerRevision) OR markerRevision = :expectedRev"
-            : "markerRevision = :expectedRev",
-          ExpressionAttributeValues: {
-            ":expectedRev": { N: String(Math.floor(expectedRevision)) },
-          },
+          ConditionExpression: expectedVersion === ""
+            ? "attribute_not_exists(markerVersion)"
+            : "markerVersion = :expectedVersion",
+          ...(expectedVersion === ""
+            ? {}
+            : {
+              ExpressionAttributeValues: {
+                ":expectedVersion": { S: expectedVersion },
+              },
+            }),
         });
         return true;
       } catch (error) {
@@ -1635,16 +1699,15 @@ export function createInMemoryCloudAuthStateTransport(
         setLive(pk, family, ttlEpochSeconds);
         return { revokedAt: family.revokedAt ?? null };
       }
-      if (family.revokedAt && !existing.revokedAt) {
-        const entry = items.get(pk);
-        setLive(
-          pk,
-          { ...existing, revokedAt: family.revokedAt },
-          Math.max(entry?.ttlEpochSeconds ?? 0, ttlEpochSeconds),
-        );
-        return { revokedAt: family.revokedAt };
-      }
-      return { revokedAt: existing.revokedAt ?? null };
+      const entry = items.get(pk);
+      const mergedTtl = Math.max(entry?.ttlEpochSeconds ?? 0, ttlEpochSeconds);
+      const mergedRevokedAt = existing.revokedAt ?? family.revokedAt ?? null;
+      setLive(
+        pk,
+        { ...existing, revokedAt: mergedRevokedAt },
+        mergedTtl,
+      );
+      return { revokedAt: mergedRevokedAt };
     },
 
     async revokeMcpAccessToken(tokenHash, revokedAtIso) {
@@ -1769,28 +1832,28 @@ export function createInMemoryCloudAuthStateTransport(
       const existing = normalizeOwnerLearningActiveMcpMarker(
         getLive<unknown>(mcpOlActivePk(marker.userId)),
       );
-      const expected = putOptions?.expectedRevision;
+      const expected = putOptions?.expectedVersion;
       if (expected !== undefined) {
         if (expected === null) {
           if (existing !== null) return false;
-        } else if (existing === null || existing.revision !== expected) {
+        } else if (existing === null || existing.version !== expected) {
           return false;
         }
       }
       setLive(
         mcpOlActivePk(marker.userId),
-        { ...marker, revision: Math.max(0, Math.floor(marker.revision)) },
+        { userId: marker.userId, version: marker.version, grants: marker.grants },
         ttlEpochSeconds,
       );
       return true;
     },
 
-    async clearOwnerLearningActiveMcpIfRevision(userId, expectedRevision) {
+    async clearOwnerLearningActiveMcpIfVersion(userId, expectedVersion) {
       const existing = normalizeOwnerLearningActiveMcpMarker(
         getLive<unknown>(mcpOlActivePk(userId)),
       );
       if (!existing) return true;
-      if (existing.revision !== expectedRevision) return false;
+      if (existing.version !== expectedVersion) return false;
       items.delete(mcpOlActivePk(userId));
       return true;
     },

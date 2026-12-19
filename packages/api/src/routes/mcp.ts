@@ -4,6 +4,7 @@ import { isTransientDatabaseWakeError, type DrizzleDB } from "../db/index.js";
 import {
   getCloudAuthStateTransport,
   isDynamoAuthUnavailableError,
+  lookupAcrossSeedBoundary,
 } from "../lib/aws-dynamodb-auth-state.js";
 import {
   bearerChallenge,
@@ -354,8 +355,12 @@ async function recordMcpConnectionAfterOffer(
   const transport = getCloudAuthStateTransport();
   let observedPendingVersion: string | null = null;
   if (transport) {
-    observedPendingVersion = await transport.getOwnerLearningPendingOfferVersion(auth.userId);
-    if (!observedPendingVersion && await transport.isSeeded()) {
+    const lookup = await lookupAcrossSeedBoundary(transport, () =>
+      transport.getOwnerLearningPendingOfferVersion(auth.userId),
+    );
+    if (lookup.hit) {
+      observedPendingVersion = lookup.value;
+    } else if (lookup.authoritativeMiss) {
       return;
     }
   }

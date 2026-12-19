@@ -3,7 +3,10 @@ import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { and, eq, gt, sql } from "drizzle-orm";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
-import { getCloudAuthStateTransport } from "../lib/aws-dynamodb-auth-state.js";
+import {
+  getCloudAuthStateTransport,
+  lookupAcrossSeedBoundary,
+} from "../lib/aws-dynamodb-auth-state.js";
 import { parseJsonBody } from "../lib/parse-json-body.js";
 import { requireAuth, type AuthEnv } from "../middleware/auth.js";
 import {
@@ -331,19 +334,21 @@ async function ownerMcpConnectionState(
 ): Promise<"connected" | "not_connected"> {
   const transport = getCloudAuthStateTransport();
   if (transport) {
-    const marker = await transport.getOwnerLearningActiveMcp(ownerUserId);
     const nowMs = now.getTime();
-    if (
-      marker
-      && Object.values(marker.grants ?? {}).some(
-        (grant) => grant && typeof grant.expiresAtMs === "number" && grant.expiresAtMs > nowMs,
-      )
-    ) {
-      return "connected";
-    }
-    if (await transport.isSeeded()) {
-      return "not_connected";
-    }
+    const lookup = await lookupAcrossSeedBoundary(transport, async () => {
+      const marker = await transport.getOwnerLearningActiveMcp(ownerUserId);
+      if (
+        marker
+        && Object.values(marker.grants ?? {}).some(
+          (grant) => grant && typeof grant.expiresAtMs === "number" && grant.expiresAtMs > nowMs,
+        )
+      ) {
+        return "connected" as const;
+      }
+      return null;
+    });
+    if (lookup.hit) return lookup.value;
+    if (lookup.authoritativeMiss) return "not_connected";
   }
   const tokens = await db.select({ scope: schema.mcpOauthAccessTokens.scope })
     .from(schema.mcpOauthAccessTokens).where(and(

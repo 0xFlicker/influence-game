@@ -2,13 +2,14 @@ import { canAccessPuzzler } from "./puzzler/access.js";
 import { hasModerationAccess } from "./moderation-intake.js";
 import { hasRetrospectiveRecoveryAccess } from "./retrospective-recovery-policy.js";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import { getPermissionsForUser, hasProductionRole } from "../db/rbac.js";
 import type { AuthUser } from "../middleware/auth.js";
 import {
   getCloudAuthStateTransport,
+  lookupAcrossSeedBoundary,
   type CloudAuthStateTransport,
   type CloudMcpOAuthAccessToken,
   type CloudMcpOAuthAuthorizationCode,
@@ -87,9 +88,9 @@ async function resolveMcpOAuthClientRecord(
 ): Promise<CloudMcpOAuthClient | null> {
   const transport = getCloudAuthStateTransport();
   if (transport) {
-    const cached = await transport.getMcpClient(clientId);
-    if (cached) return cached;
-    if (await transport.isSeeded()) return null;
+    const lookup = await lookupAcrossSeedBoundary(transport, () => transport.getMcpClient(clientId));
+    if (lookup.hit) return lookup.value;
+    if (lookup.authoritativeMiss) return null;
     await options?.ensureDatabaseReady?.();
   }
 
@@ -848,6 +849,7 @@ async function exchangeCloudMcpAuthorizationCode(
   await recordOwnerLearningActiveMcpGrantInCloud(
     snapshot.userId,
     accessTokenDoc.id,
+    accessTokenDoc.tokenHash,
     refreshTokenFamilyId,
     codeScopes.scope,
     expiresAt,
@@ -892,10 +894,60 @@ export async function exchangeMcpOAuthCode(
     return refreshMcpOAuthAccessToken(db, parsed.request, now, options);
   }
 
-  const codeHash = hashOpaqueSecret(parsed.request.code);
+  const authCodeRequest = parsed.request;
+  const codeHash = hashOpaqueSecret(authCodeRequest.code);
   const transport = getCloudAuthStateTransport();
   if (transport) {
-    const cloudResult = await exchangeCloudMcpAuthorizationCode(
+    const lookup = await lookupAcrossSeedBoundary(transport, () =>
+      exchangeCloudMcpAuthorizationCode(
+        db,
+        transport,
+        authCodeRequest,
+        codeHash,
+        now,
+        options,
+      ),
+    );
+    if (lookup.hit) return lookup.value;
+    if (lookup.authoritativeMiss) {
+      return invalidGrant("Authorization code is invalid");
+    }
+    await options?.ensureDatabaseReady?.();
+
+    // Pre-seed cutover (RUN-13, RUN-20, SEC-9): conditionally import the unmodified PG
+    // authorization code (and its client) into DynamoDB, then delegate to DynamoDB's
+    // atomic TransactWriteItems exchange so transient projection/write failures never
+    // permanently burn an unused code and concurrent backfill cannot double-consume it.
+    const pgCodeRow = (await db
+      .select()
+      .from(schema.mcpOauthAuthorizationCodes)
+      .where(eq(schema.mcpOauthAuthorizationCodes.codeHash, codeHash)))[0];
+    if (!pgCodeRow) {
+      return invalidGrant("Authorization code is invalid");
+    }
+    await resolveMcpOAuthClientRecord(db, pgCodeRow.clientId, options);
+    const nowMs = now.getTime();
+    const codeExpMs = Math.max(Date.parse(pgCodeRow.expiresAt) || nowMs, nowMs);
+    const codeTtl = Math.ceil(codeExpMs / 1000) + CLOUD_MCP_CODE_TTL_GRACE_SECONDS;
+    await transport.putMcpAuthorizationCodeIfAbsent(
+      {
+        id: pgCodeRow.id,
+        codeHash,
+        userId: pgCodeRow.userId,
+        walletAddress: pgCodeRow.walletAddress,
+        clientId: pgCodeRow.clientId,
+        redirectUri: pgCodeRow.redirectUri,
+        resourceUri: pgCodeRow.resourceUri,
+        scope: pgCodeRow.scope,
+        codeChallenge: pgCodeRow.codeChallenge,
+        codeChallengeMethod: pgCodeRow.codeChallengeMethod,
+        expiresAt: pgCodeRow.expiresAt,
+        usedAt: pgCodeRow.usedAt,
+        createdAt: pgCodeRow.createdAt,
+      },
+      codeTtl,
+    );
+    const delegated = await exchangeCloudMcpAuthorizationCode(
       db,
       transport,
       parsed.request,
@@ -903,12 +955,7 @@ export async function exchangeMcpOAuthCode(
       now,
       options,
     );
-    if (cloudResult) return cloudResult;
-
-    if (await transport.isSeeded()) {
-      return invalidGrant("Authorization code is invalid");
-    }
-    await options?.ensureDatabaseReady?.();
+    return delegated ?? invalidGrant("Authorization code is invalid");
   }
 
   const codeRow = (await db
@@ -982,44 +1029,6 @@ export async function exchangeMcpOAuthCode(
   const refreshExpiresAt = new Date(refreshExpiresAtMs).toISOString();
   const nowIso = now.toISOString();
 
-  // Coordinated pre-seed cutover barrier (RUN-13): claim the code in DynamoDB FIRST
-  // as already used before committing PostgreSQL. If backfill already inserted it into
-  // DynamoDB, delegate immediately to DynamoDB's atomic consumption so a code can never
-  // be exchanged twice and no stale unused copy can be imported afterward.
-  if (transport) {
-    const codeExpMs = Math.max(Date.parse(codeRow.expiresAt) || nowMs, nowMs);
-    const codeTtl = Math.ceil(codeExpMs / 1000) + CLOUD_MCP_CODE_TTL_GRACE_SECONDS;
-    const claimedInCloud = await transport.putMcpAuthorizationCodeIfAbsent(
-      {
-        id: codeRow.id,
-        codeHash,
-        userId: codeRow.userId,
-        walletAddress: codeRow.walletAddress,
-        clientId: codeRow.clientId,
-        redirectUri: codeRow.redirectUri,
-        resourceUri: codeRow.resourceUri,
-        scope: codeRow.scope,
-        codeChallenge: codeRow.codeChallenge,
-        codeChallengeMethod: codeRow.codeChallengeMethod,
-        expiresAt: codeRow.expiresAt,
-        usedAt: nowIso,
-        createdAt: codeRow.createdAt,
-      },
-      codeTtl,
-    );
-    if (!claimedInCloud) {
-      const delegated = await exchangeCloudMcpAuthorizationCode(
-        db,
-        transport,
-        parsed.request,
-        codeHash,
-        now,
-        options,
-      );
-      return delegated ?? invalidGrant("Authorization code has already been used", codeAudit);
-    }
-  }
-
   const issued = await db.transaction(async (tx) => {
     const updated = await tx
       .update(schema.mcpOauthAuthorizationCodes)
@@ -1071,70 +1080,6 @@ export async function exchangeMcpOAuthCode(
 
   if (!issued) {
     return invalidGrant("Authorization code has already been used", codeAudit);
-  }
-
-  if (transport) {
-    const accessTtl = Math.ceil(expiresAtMs / 1000) + CLOUD_MCP_ACCESS_TTL_GRACE_SECONDS;
-    const refreshTtl = Math.ceil(refreshExpiresAtMs / 1000) + CLOUD_MCP_REFRESH_TTL_GRACE_SECONDS;
-    if (rawRefreshToken && refreshTokenId && refreshTokenFamilyId) {
-      await transport.putFamilyMonotonic(
-        "mcp",
-        {
-          familyId: refreshTokenFamilyId,
-          userId: user.id,
-          revokedAt: null,
-          createdAtMs: nowMs,
-        },
-        refreshTtl,
-      );
-      await transport.putMcpRefreshToken(
-        {
-          id: refreshTokenId,
-          tokenHash: hashOpaqueSecret(rawRefreshToken),
-          tokenFamilyId: refreshTokenFamilyId,
-          userId: user.id,
-          walletAddress: user.walletAddress,
-          clientId: codeRow.clientId,
-          resourceUri: codeRow.resourceUri,
-          scope: codeScopes.scope,
-          audience: MCP_OAUTH_AUDIENCE,
-          purpose: MCP_OAUTH_PURPOSE,
-          expiresAt: refreshExpiresAt,
-          replacedAt: null,
-          revokedAt: null,
-          reusedAt: null,
-          createdAtMs: nowMs,
-        },
-        refreshTtl,
-      );
-    }
-    await transport.putMcpAccessToken(
-      {
-        id: accessTokenId,
-        tokenHash: hashOpaqueSecret(rawToken),
-        userId: user.id,
-        walletAddress: user.walletAddress,
-        clientId: codeRow.clientId,
-        resourceUri: codeRow.resourceUri,
-        scope: codeScopes.scope,
-        audience: MCP_OAUTH_AUDIENCE,
-        purpose: MCP_OAUTH_PURPOSE,
-        refreshTokenId: refreshTokenId ?? null,
-        refreshTokenFamilyId: refreshTokenFamilyId ?? null,
-        expiresAt,
-        revokedAt: null,
-        createdAtMs: nowMs,
-      },
-      accessTtl,
-    );
-    await recordOwnerLearningActiveMcpGrantInCloud(
-      user.id,
-      accessTokenId,
-      refreshTokenFamilyId ?? null,
-      codeScopes.scope,
-      expiresAt,
-      { nowMs },
-    );
   }
 
   return {
@@ -1318,6 +1263,7 @@ async function refreshCloudMcpOAuthAccessToken(
   await recordOwnerLearningActiveMcpGrantInCloud(
     snapshot.userId,
     newAccessTokenId,
+    hashOpaqueSecret(rawAccessToken),
     tokenRow.tokenFamilyId,
     tokenScopes.scope,
     accessExpiresAt,
@@ -1352,7 +1298,86 @@ async function refreshMcpOAuthAccessToken(
   const tokenHash = hashOpaqueSecret(request.refreshToken);
   const transport = getCloudAuthStateTransport();
   if (transport) {
-    const cloudResult = await refreshCloudMcpOAuthAccessToken(
+    const lookup = await lookupAcrossSeedBoundary(transport, () =>
+      refreshCloudMcpOAuthAccessToken(
+        db,
+        transport,
+        request,
+        tokenHash,
+        now,
+        options,
+      ),
+    );
+    if (lookup.hit) return lookup.value;
+    if (lookup.authoritativeMiss) {
+      return invalidGrant("Refresh token is invalid", { grantType: "refresh_token" });
+    }
+    await options?.ensureDatabaseReady?.();
+
+    // Pre-seed cutover (RUN-13, RUN-19, RUN-20, SEC-9): lazily import the unmodified PG
+    // refresh token + family (monotonically preserving revocations and extending TTL),
+    // then delegate atomically to DynamoDB's TransactWriteItems rotation.
+    const pgTokenRow = (await db
+      .select()
+      .from(schema.mcpOauthRefreshTokens)
+      .where(eq(schema.mcpOauthRefreshTokens.tokenHash, tokenHash)))[0];
+    if (!pgTokenRow) {
+      return invalidGrant("Refresh token is invalid", { grantType: "refresh_token" });
+    }
+    const nowMs = now.getTime();
+    const pgFamilyRows = await db
+      .select({
+        revokedAt: schema.mcpOauthRefreshTokens.revokedAt,
+        expiresAt: schema.mcpOauthRefreshTokens.expiresAt,
+        createdAt: schema.mcpOauthRefreshTokens.createdAt,
+      })
+      .from(schema.mcpOauthRefreshTokens)
+      .where(eq(schema.mcpOauthRefreshTokens.tokenFamilyId, pgTokenRow.tokenFamilyId));
+    let pgFamilyRevokedAt: string | null = pgTokenRow.revokedAt;
+    let minCreatedAtMs = Date.parse(pgTokenRow.createdAt) || nowMs;
+    let maxFamilyExpMs = Math.max(
+      nowMs + MCP_OAUTH_REFRESH_TOKEN_TTL_SECONDS * 1000,
+      Date.parse(pgTokenRow.expiresAt) || nowMs,
+    );
+    for (const row of pgFamilyRows) {
+      if (!pgFamilyRevokedAt && row.revokedAt) pgFamilyRevokedAt = row.revokedAt;
+      const cMs = Date.parse(row.createdAt);
+      if (Number.isFinite(cMs) && cMs < minCreatedAtMs) minCreatedAtMs = cMs;
+      const eMs = Date.parse(row.expiresAt);
+      if (Number.isFinite(eMs) && eMs > maxFamilyExpMs) maxFamilyExpMs = eMs;
+    }
+    await transport.putFamilyMonotonic(
+      "mcp",
+      {
+        familyId: pgTokenRow.tokenFamilyId,
+        userId: pgTokenRow.userId,
+        revokedAt: pgFamilyRevokedAt,
+        createdAtMs: minCreatedAtMs,
+      },
+      Math.ceil(maxFamilyExpMs / 1000) + CLOUD_MCP_REFRESH_TTL_GRACE_SECONDS,
+    );
+    const oldExpMs = Math.max(Date.parse(pgTokenRow.expiresAt) || nowMs, nowMs);
+    await transport.putMcpRefreshTokenIfAbsent(
+      {
+        id: pgTokenRow.id,
+        tokenHash,
+        tokenFamilyId: pgTokenRow.tokenFamilyId,
+        userId: pgTokenRow.userId,
+        walletAddress: pgTokenRow.walletAddress,
+        clientId: pgTokenRow.clientId,
+        resourceUri: pgTokenRow.resourceUri,
+        scope: pgTokenRow.scope,
+        audience: pgTokenRow.audience,
+        purpose: pgTokenRow.purpose,
+        expiresAt: pgTokenRow.expiresAt,
+        replacedAt: pgTokenRow.replacedAt,
+        revokedAt: pgTokenRow.revokedAt,
+        reusedAt: pgTokenRow.reusedAt,
+        createdAtMs: Date.parse(pgTokenRow.createdAt) || nowMs,
+      },
+      Math.ceil(oldExpMs / 1000) + CLOUD_MCP_REFRESH_TTL_GRACE_SECONDS,
+    );
+    const delegated = await refreshCloudMcpOAuthAccessToken(
       db,
       transport,
       request,
@@ -1360,12 +1385,7 @@ async function refreshMcpOAuthAccessToken(
       now,
       options,
     );
-    if (cloudResult) return cloudResult;
-
-    if (await transport.isSeeded()) {
-      return invalidGrant("Refresh token is invalid", { grantType: "refresh_token" });
-    }
-    await options?.ensureDatabaseReady?.();
+    return delegated ?? invalidGrant("Refresh token is invalid", { grantType: "refresh_token" });
   }
 
   const tokenRow = (await db
@@ -1406,21 +1426,6 @@ async function refreshMcpOAuthAccessToken(
   }
   if (tokenRow.replacedAt) {
     await markMcpRefreshTokenReuse(db, tokenRow.id, tokenRow.tokenFamilyId, now);
-    if (transport) {
-      const expMs = Math.max(Date.parse(tokenRow.expiresAt) || now.getTime(), now.getTime());
-      await transport.revokeMcpFamily(
-        tokenRow.tokenFamilyId,
-        tokenRow.userId,
-        now.toISOString(),
-        Math.ceil(expMs / 1000) + CLOUD_MCP_REFRESH_TTL_GRACE_SECONDS,
-        tokenHash,
-      );
-      await removeOwnerLearningActiveMcpFamilyGrantsInCloud(
-        tokenRow.userId,
-        tokenRow.tokenFamilyId,
-        now.getTime(),
-      );
-    }
     return invalidGrant("Refresh token has already been used", audit);
   }
   if (new Date(tokenRow.expiresAt).getTime() <= now.getTime()) {
@@ -1457,55 +1462,6 @@ async function refreshMcpOAuthAccessToken(
   const refreshExpMs = nowMs + MCP_OAUTH_REFRESH_TOKEN_TTL_SECONDS * 1000;
   const accessExpiresAt = new Date(accessExpMs).toISOString();
   const refreshExpiresAt = new Date(refreshExpMs).toISOString();
-
-  if (transport) {
-    const oldExpMs = Math.max(Date.parse(tokenRow.expiresAt) || nowMs, nowMs);
-    const oldTtl = Math.ceil(oldExpMs / 1000) + CLOUD_MCP_REFRESH_TTL_GRACE_SECONDS;
-    const claimedInCloud = await transport.putMcpRefreshTokenIfAbsent(
-      {
-        id: tokenRow.id,
-        tokenHash,
-        tokenFamilyId: tokenRow.tokenFamilyId,
-        userId: tokenRow.userId,
-        walletAddress: tokenRow.walletAddress,
-        clientId: tokenRow.clientId,
-        resourceUri: tokenRow.resourceUri,
-        scope: tokenRow.scope,
-        audience: tokenRow.audience,
-        purpose: tokenRow.purpose,
-        expiresAt: tokenRow.expiresAt,
-        replacedAt: nowIso,
-        revokedAt: null,
-        reusedAt: null,
-        createdAtMs: Date.parse(tokenRow.createdAt) || nowMs,
-      },
-      oldTtl,
-    );
-    if (!claimedInCloud) {
-      const delegated = await refreshCloudMcpOAuthAccessToken(
-        db,
-        transport,
-        request,
-        tokenHash,
-        now,
-        options,
-      );
-      return delegated ?? invalidGrant("Refresh token has already been used", audit);
-    }
-    const effectiveFamily = await transport.putFamilyMonotonic(
-      "mcp",
-      {
-        familyId: tokenRow.tokenFamilyId,
-        userId: user.id,
-        revokedAt: null,
-        createdAtMs: Date.parse(tokenRow.createdAt) || nowMs,
-      },
-      Math.ceil(refreshExpMs / 1000) + CLOUD_MCP_REFRESH_TTL_GRACE_SECONDS,
-    );
-    if (effectiveFamily.revokedAt) {
-      return invalidGrant("Refresh token has been revoked", audit);
-    }
-  }
 
   const rotated = await db.transaction(async (tx) => {
     const updated = await tx
@@ -1574,75 +1530,7 @@ async function refreshMcpOAuthAccessToken(
   });
 
   if (!rotated) {
-    if (transport) {
-      const refreshTtl = Math.ceil(refreshExpMs / 1000) + CLOUD_MCP_REFRESH_TTL_GRACE_SECONDS;
-      await transport.revokeMcpFamily(
-        tokenRow.tokenFamilyId,
-        tokenRow.userId,
-        nowIso,
-        refreshTtl,
-        tokenHash,
-      );
-      await removeOwnerLearningActiveMcpFamilyGrantsInCloud(
-        tokenRow.userId,
-        tokenRow.tokenFamilyId,
-        nowMs,
-      );
-    }
     return invalidGrant("Refresh token has already been used", audit);
-  }
-
-  if (transport) {
-    // Pre-seed migration: strictly mirror rotated Postgres MCP tokens into DynamoDB.
-    const accessTtl = Math.ceil(accessExpMs / 1000) + CLOUD_MCP_ACCESS_TTL_GRACE_SECONDS;
-    const refreshTtl = Math.ceil(refreshExpMs / 1000) + CLOUD_MCP_REFRESH_TTL_GRACE_SECONDS;
-    await transport.putMcpRefreshToken(
-      {
-        id: refreshTokenId,
-        tokenHash: hashOpaqueSecret(rawRefreshToken),
-        tokenFamilyId: tokenRow.tokenFamilyId,
-        userId: user.id,
-        walletAddress: user.walletAddress,
-        clientId: tokenRow.clientId,
-        resourceUri: tokenRow.resourceUri,
-        scope: tokenScopes.scope,
-        audience: MCP_OAUTH_AUDIENCE,
-        purpose: MCP_OAUTH_PURPOSE,
-        expiresAt: refreshExpiresAt,
-        replacedAt: null,
-        revokedAt: null,
-        reusedAt: null,
-        createdAtMs: nowMs,
-      },
-      refreshTtl,
-    );
-    await transport.putMcpAccessToken(
-      {
-        id: newAccessTokenId,
-        tokenHash: hashOpaqueSecret(rawAccessToken),
-        userId: user.id,
-        walletAddress: user.walletAddress,
-        clientId: tokenRow.clientId,
-        resourceUri: tokenRow.resourceUri,
-        scope: tokenScopes.scope,
-        audience: MCP_OAUTH_AUDIENCE,
-        purpose: MCP_OAUTH_PURPOSE,
-        refreshTokenId,
-        refreshTokenFamilyId: tokenRow.tokenFamilyId,
-        expiresAt: accessExpiresAt,
-        revokedAt: null,
-        createdAtMs: nowMs,
-      },
-      accessTtl,
-    );
-    await recordOwnerLearningActiveMcpGrantInCloud(
-      user.id,
-      newAccessTokenId,
-      tokenRow.tokenFamilyId,
-      tokenScopes.scope,
-      accessExpiresAt,
-      { nowMs },
-    );
   }
 
   return {
@@ -1685,39 +1573,47 @@ export async function revokeMcpOAuthToken(
   const nowIso = now.toISOString();
   const transport = getCloudAuthStateTransport();
   if (transport) {
-    const refreshBundle = await transport.getMcpRefreshTokenBundle(tokenHash);
-    if (refreshBundle.token) {
-      const rt = refreshBundle.token;
-      const expMs = Math.max(Date.parse(rt.expiresAt) || now.getTime(), now.getTime());
-      await transport.revokeMcpFamily(
-        rt.tokenFamilyId,
-        rt.userId,
-        nowIso,
-        Math.ceil(expMs / 1000) + CLOUD_MCP_REFRESH_TTL_GRACE_SECONDS,
-      );
-      await removeOwnerLearningActiveMcpFamilyGrantsInCloud(
-        rt.userId,
-        rt.tokenFamilyId,
-        now.getTime(),
-      );
-      const scopes = parseMcpOAuthScopeSet(rt.scope) ?? new Set<McpOAuthScope>();
-      return {
-        status: 200,
-        body: {},
-        audit: {
-          userId: rt.userId,
-          walletAddress: rt.walletAddress ?? undefined,
-          clientId: rt.clientId,
-          resource: rt.resourceUri,
-          scope: rt.scope,
-          authProfile: authProfileForScopeSet(scopes),
-        },
-      };
-    }
+    const cloudRevoke = await lookupAcrossSeedBoundary<
+      | { kind: "refresh"; token: CloudMcpOAuthRefreshToken }
+      | { kind: "access"; token: CloudMcpOAuthAccessToken }
+    >(transport, async () => {
+      const refreshBundle = await transport.getMcpRefreshTokenBundle(tokenHash);
+      if (refreshBundle.token) return { kind: "refresh", token: refreshBundle.token };
+      const accessBundle = await transport.getMcpAccessTokenBundle({ tokenHash });
+      if (accessBundle.token) return { kind: "access", token: accessBundle.token };
+      return null;
+    });
 
-    const accessBundle = await transport.getMcpAccessTokenBundle({ tokenHash });
-    if (accessBundle.token) {
-      const at = accessBundle.token;
+    if (cloudRevoke.hit) {
+      if (cloudRevoke.value.kind === "refresh") {
+        const rt = cloudRevoke.value.token;
+        const expMs = Math.max(Date.parse(rt.expiresAt) || now.getTime(), now.getTime());
+        await transport.revokeMcpFamily(
+          rt.tokenFamilyId,
+          rt.userId,
+          nowIso,
+          Math.ceil(expMs / 1000) + CLOUD_MCP_REFRESH_TTL_GRACE_SECONDS,
+        );
+        await removeOwnerLearningActiveMcpFamilyGrantsInCloud(
+          rt.userId,
+          rt.tokenFamilyId,
+          now.getTime(),
+        );
+        const scopes = parseMcpOAuthScopeSet(rt.scope) ?? new Set<McpOAuthScope>();
+        return {
+          status: 200,
+          body: {},
+          audit: {
+            userId: rt.userId,
+            walletAddress: rt.walletAddress ?? undefined,
+            clientId: rt.clientId,
+            resource: rt.resourceUri,
+            scope: rt.scope,
+            authProfile: authProfileForScopeSet(scopes),
+          },
+        };
+      }
+      const at = cloudRevoke.value.token;
       await transport.revokeMcpAccessToken(tokenHash, nowIso);
       await removeOwnerLearningActiveMcpAccessGrantInCloud(
         at.userId,
@@ -1739,7 +1635,7 @@ export async function revokeMcpOAuthToken(
       };
     }
 
-    if (await transport.isSeeded()) {
+    if (cloudRevoke.authoritativeMiss) {
       return { status: 200, body: {} };
     }
     await options?.ensureDatabaseReady?.();
@@ -1847,9 +1743,13 @@ export async function introspectMcpAccessTokenWithSnapshot(
   const tokenHash = hashOpaqueSecret(token);
   const transport = getCloudAuthStateTransport();
   if (transport) {
-    const bundle = await transport.getMcpAccessTokenBundle({ tokenHash });
-    if (bundle.token) {
-      const tokenRow = bundle.token;
+    const lookup = await lookupAcrossSeedBoundary(transport, async () => {
+      const bundle = await transport.getMcpAccessTokenBundle({ tokenHash });
+      return bundle.token ? bundle : null;
+    });
+    if (lookup.hit) {
+      const bundle = lookup.value;
+      const tokenRow = bundle.token!;
       if (tokenRow.revokedAt) {
         return { introspection: { active: false }, userSnapshot: null };
       }
@@ -1908,7 +1808,7 @@ export async function introspectMcpAccessTokenWithSnapshot(
       };
     }
 
-    if (await transport.isSeeded()) {
+    if (lookup.authoritativeMiss) {
       return { introspection: { active: false }, userSnapshot: null };
     }
     await options?.ensureDatabaseReady?.();
@@ -1933,6 +1833,47 @@ export async function introspectMcpAccessTokenWithSnapshot(
   }
   if (new Date(tokenRow.expiresAt).getTime() <= now.getTime()) {
     return { introspection: { active: false }, userSnapshot: null };
+  }
+
+  // Pre-seed cutover consistency (RUN-13): an access token awaiting import while its
+  // refresh family or user was already revoked live in DynamoDB must immediately fail
+  // closed instead of trusting stale unrevoked PostgreSQL rows.
+  if (transport) {
+    const nowMs = now.getTime();
+    if (tokenRow.refreshTokenFamilyId) {
+      const [pgRevokedSibling] = await db
+        .select({ revokedAt: schema.mcpOauthRefreshTokens.revokedAt })
+        .from(schema.mcpOauthRefreshTokens)
+        .where(and(
+          eq(schema.mcpOauthRefreshTokens.tokenFamilyId, tokenRow.refreshTokenFamilyId),
+          sql`${schema.mcpOauthRefreshTokens.revokedAt} IS NOT NULL`,
+        ))
+        .limit(1);
+      const effectiveFamily = await transport.putFamilyMonotonic(
+        "mcp",
+        {
+          familyId: tokenRow.refreshTokenFamilyId,
+          userId: tokenRow.userId,
+          revokedAt: pgRevokedSibling?.revokedAt ?? null,
+          createdAtMs: Date.parse(tokenRow.createdAt) || nowMs,
+        },
+        Math.ceil(Math.max(Date.parse(tokenRow.expiresAt) || nowMs, nowMs) / 1000)
+          + CLOUD_MCP_ACCESS_TTL_GRACE_SECONDS,
+      );
+      if (effectiveFamily.revokedAt) {
+        return { introspection: { active: false }, userSnapshot: null };
+      }
+    }
+    const cloudUser = await transport.getUserSnapshot(tokenRow.userId);
+    if (
+      cloudUser
+      && (
+        !isSnapshotActiveUser(cloudUser)
+        || !isTokenIssuedAfterUserRevocation(cloudUser, Date.parse(tokenRow.createdAt) || 0)
+      )
+    ) {
+      return { introspection: { active: false }, userSnapshot: null };
+    }
   }
 
   const user = (await db

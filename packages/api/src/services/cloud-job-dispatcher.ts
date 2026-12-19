@@ -52,6 +52,7 @@ export type AsyncJobKind =
   | "wakeup_outbox_recovery"
   | "public_projection_refresh"
   | "auth_state_snapshot_sync"
+  | "auth_state_owner_learning_sync"
   | "web_push_delivery";
 
 export interface CloudJobTransport {
@@ -711,6 +712,7 @@ export async function enqueueAsyncJobWithOutboxFallback(
     "Async job SQS wakeup",
     { kind, targetId },
     env,
+    true,
   );
   return "queued";
 }

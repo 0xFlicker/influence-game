@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { DrizzleQueryError } from "drizzle-orm";
@@ -163,6 +163,20 @@ function createTestApp(options: {
 }
 
 describe("serverless Aurora database wake middleware", () => {
+  let savedAuthStateTable: string | undefined;
+
+  beforeEach(() => {
+    savedAuthStateTable = process.env.HOUSE_AUTH_STATE_TABLE;
+    delete process.env.HOUSE_AUTH_STATE_TABLE;
+  });
+
+  afterEach(() => {
+    if (savedAuthStateTable === undefined) {
+      delete process.env.HOUSE_AUTH_STATE_TABLE;
+    } else {
+      process.env.HOUSE_AUTH_STATE_TABLE = savedAuthStateTable;
+    }
+  });
   test("classifies Aurora pause, idle-session timeout, and reset errors as transient while rejecting permanent SQL errors", () => {
     for (const code of ["57P01", "57P03", "57P05", "53300", "08000", "08004", "08006", "CONNECT_TIMEOUT", "CONNECTION_CLOSED", "CONNECTION_ENDED", "ECONNRESET", "EPIPE"]) {
       const wrapped = new DrizzleQueryError("SELECT 1", [], Object.assign(new Error(`pg ${code}`), { code }));

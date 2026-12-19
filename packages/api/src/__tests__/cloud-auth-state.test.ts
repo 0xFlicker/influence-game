@@ -49,16 +49,21 @@ import {
   authorizeMcpOAuth,
   exchangeMcpOAuthCode,
   hashOpaqueSecret,
+  introspectMcpAccessToken,
   MCP_OAUTH_AUDIENCE,
   MCP_OAUTH_CLIENT_ID,
   MCP_OAUTH_PURPOSE,
   registerMcpOAuthClient,
+  revokeMcpOAuthToken,
 } from "../services/mcp-oauth.js";
 import { banAccountInTransaction, unbanAccountInTransaction } from "../services/account-bans.js";
 import { deleteAccount } from "../services/account-deletion.js";
 import {
+  enqueueAsyncJobWithOutboxFallback,
   flushPendingCloudDispatches,
   setCloudJobTransportForTests,
+  setCloudWakeupOutboxStoreForTests,
+  type PersistedCloudWakeup,
 } from "../services/cloud-job-dispatcher.js";
 import { executeAsyncJob, parseAsyncJobEnvelope } from "../services/async-job-runner.js";
 import { issueInfluenceSession } from "../services/session-issuance.js";
@@ -144,11 +149,13 @@ describe("zero-wake DynamoDB auth state (unit & HTTP routes)", () => {
       "MCP_OAUTH_RESOURCE_URI",
       "INFLUENCE_MCP_INTROSPECTION_SECRET",
       "HOUSE_ASYNC_JOBS_QUEUE_URL",
+      "HOUSE_AUTH_STATE_TABLE",
       "GIT_SHA",
       "INFLUENCE_DEPLOYMENT_SHA",
     ]) {
       savedEnv[key] = process.env[key];
     }
+    delete process.env.HOUSE_AUTH_STATE_TABLE;
     process.env.JWT_SECRET = "test-cloud-auth-secret-minimum-32-chars!!";
     process.env.PUBLIC_URL = TEST_ORIGIN;
     process.env.WEB_BASE_URL = TEST_ORIGIN;
@@ -161,6 +168,7 @@ describe("zero-wake DynamoDB auth state (unit & HTTP routes)", () => {
   afterEach(() => {
     setCloudAuthStateTransportForTests(null);
     setCloudJobTransportForTests(null);
+    setCloudWakeupOutboxStoreForTests(null);
     for (const [key, value] of Object.entries(savedEnv)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
@@ -956,11 +964,13 @@ describe("cloud auth state Postgres sync, cutover, revocation, owner-learning, a
       "WEB_BASE_URL",
       "MCP_OAUTH_RESOURCE_URI",
       "HOUSE_ASYNC_JOBS_QUEUE_URL",
+      "HOUSE_AUTH_STATE_TABLE",
       "GIT_SHA",
       "INFLUENCE_DEPLOYMENT_SHA",
     ]) {
       savedEnv[key] = process.env[key];
     }
+    delete process.env.HOUSE_AUTH_STATE_TABLE;
     process.env.JWT_SECRET = "test-cloud-auth-pg-secret-minimum-32-chars!";
     process.env.PUBLIC_URL = TEST_ORIGIN;
     process.env.WEB_BASE_URL = TEST_ORIGIN;
@@ -972,6 +982,7 @@ describe("cloud auth state Postgres sync, cutover, revocation, owner-learning, a
   afterEach(() => {
     setCloudAuthStateTransportForTests(null);
     setCloudJobTransportForTests(null);
+    setCloudWakeupOutboxStoreForTests(null);
     for (const [key, value] of Object.entries(savedEnv)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
@@ -2061,11 +2072,43 @@ describe("cloud auth state Postgres sync, cutover, revocation, owner-learning, a
     expect(followUp.status).toBe("ok");
   });
 
-  test("owner-learning grant revision CAS preserves concurrent additions, protects against concurrent removal, and uses TTL-aware conditional insert (SEC-8, RUN-15)", async () => {
+  test("owner-learning grant version CAS preserves concurrent additions, prevents ABA delete-recreate overwrites, and uses TTL-aware conditional insert (SEC-8, RUN-15)", async () => {
     const base = createInMemoryCloudAuthStateTransport();
     const userId = randomUUID();
     const nowMs = Date.now();
     const expIso = new Date(nowMs + 3_600_000).toISOString();
+    const expTtl = Math.ceil((nowMs + 3_600_000) / 1000) + 3600;
+
+    const seedLiveAccessToken = async (uid: string, id: string, familyId: string) => {
+      const tokenHash = hashOpaqueSecret(`raw-${uid}-${id}`);
+      await base.putMcpFamily(
+        { familyId, userId: uid, revokedAt: null, createdAtMs: nowMs },
+        expTtl,
+      );
+      await base.putMcpAccessToken(
+        {
+          id,
+          tokenHash,
+          userId: uid,
+          walletAddress: null,
+          clientId: "client-cas",
+          resourceUri: TEST_RESOURCE,
+          scope: "agents:read games:read",
+          audience: MCP_OAUTH_AUDIENCE,
+          purpose: MCP_OAUTH_PURPOSE,
+          refreshTokenId: null,
+          refreshTokenFamilyId: familyId,
+          expiresAt: expIso,
+          revokedAt: null,
+          createdAtMs: nowMs,
+        },
+        expTtl,
+      );
+      return tokenHash;
+    };
+
+    const hash1 = await seedLiveAccessToken(userId, "grant-1", "fam-1");
+    const hash2 = await seedLiveAccessToken(userId, "grant-2", "fam-2");
 
     // (a) Simultaneous additions: both read null at a 2-party barrier before either writes!
     let reads = 0;
@@ -2088,69 +2131,102 @@ describe("cloud auth state Postgres sync, cutover, revocation, owner-learning, a
     setCloudAuthStateTransportForTests(concurrentAddTransport);
 
     await Promise.all([
-      recordOwnerLearningActiveMcpGrantInCloud(userId, "grant-1", "fam-1", "agents:read games:read", expIso, {
+      recordOwnerLearningActiveMcpGrantInCloud(userId, "grant-1", hash1, "fam-1", "agents:read games:read", expIso, {
         nowMs,
         strict: true,
       }),
-      recordOwnerLearningActiveMcpGrantInCloud(userId, "grant-2", "fam-2", "agents:read games:read", expIso, {
+      recordOwnerLearningActiveMcpGrantInCloud(userId, "grant-2", hash2, "fam-2", "agents:read games:read", expIso, {
         nowMs,
         strict: true,
       }),
     ]);
 
     const afterConcurrentAdds = await base.getOwnerLearningActiveMcp(userId);
-    expect(afterConcurrentAdds?.revision).toBe(2);
+    expect(afterConcurrentAdds?.version.length).toBeGreaterThan(0);
     expect(Object.keys(afterConcurrentAdds?.grants ?? {}).sort()).toEqual(["at:grant-1", "at:grant-2"]);
 
-    // (b) Concurrent remove-vs-add: remove sees only grant-1 (rev 1) and pauses right before
-    //     conditional delete while add commits grant-3 (rev 2). Delete MUST fail CAS and retry,
-    //     keeping grant-3 alive while removing grant-1!
+    // (b) Concurrent remove-vs-add + ABA delete-and-recreate test (SEC-8, RUN-15):
+    //     Writer 1 reads version vA containing grant-1 and pauses right before conditional write.
+    //     Meanwhile, grant-1 is removed AND the marker is physically deleted & recreated with grant-3
+    //     under a brand-new unique UUID version vC !== vA. Writer 1 resumes -> conditional write
+    //     for vA MUST fail, retry against vC, and keep grant-3 alive without restoring grant-1!
     const userId2 = randomUUID();
+    const u2Hash1 = await seedLiveAccessToken(userId2, "grant-1", "fam-1");
+    const u2Hash2 = await seedLiveAccessToken(userId2, "grant-2", "fam-2");
+    const u2Hash3 = await seedLiveAccessToken(userId2, "grant-3", "fam-3");
+
     setCloudAuthStateTransportForTests(base);
-    await recordOwnerLearningActiveMcpGrantInCloud(userId2, "grant-1", "fam-1", "agents:read games:read", expIso, {
+    await recordOwnerLearningActiveMcpGrantInCloud(userId2, "grant-1", u2Hash1, "fam-1", "agents:read games:read", expIso, {
       nowMs,
       strict: true,
     });
-    expect((await base.getOwnerLearningActiveMcp(userId2))?.revision).toBe(1);
+    const versionA = (await base.getOwnerLearningActiveMcp(userId2))!.version;
+    expect(versionA.length).toBeGreaterThan(0);
 
-    let signalBeforeDelete!: () => void;
-    const beforeDelete = new Promise<void>((resolve) => {
-      signalBeforeDelete = resolve;
+    let signalWriter1BeforePut!: () => void;
+    const writer1BeforePut = new Promise<void>((resolve) => {
+      signalWriter1BeforePut = resolve;
     });
-    let releaseDelete!: () => void;
-    const deleteGate = new Promise<void>((resolve) => {
-      releaseDelete = resolve;
+    let releaseWriter1!: () => void;
+    const writer1Gate = new Promise<void>((resolve) => {
+      releaseWriter1 = resolve;
     });
-    let pausedDeleteOnce = false;
-    const removeRaceTransport: CloudAuthStateTransport = {
+    let pausedWriter1Once = false;
+    const abaTransport: CloudAuthStateTransport = {
       ...base,
-      async clearOwnerLearningActiveMcpIfRevision(uid, expectedRev) {
-        if (!pausedDeleteOnce && uid === userId2 && expectedRev === 1) {
-          pausedDeleteOnce = true;
-          signalBeforeDelete();
-          await deleteGate;
+      async setOwnerLearningActiveMcp(marker, ttl, putOptions) {
+        if (!pausedWriter1Once && marker.userId === userId2 && putOptions?.expectedVersion === versionA && marker.grants["at:grant-2"]) {
+          pausedWriter1Once = true;
+          signalWriter1BeforePut();
+          await writer1Gate;
         }
-        return base.clearOwnerLearningActiveMcpIfRevision(uid, expectedRev);
+        return base.setOwnerLearningActiveMcp(marker, ttl, putOptions);
       },
     };
-    setCloudAuthStateTransportForTests(removeRaceTransport);
+    setCloudAuthStateTransportForTests(abaTransport);
 
-    const removePromise = removeOwnerLearningActiveMcpAccessGrantInCloud(userId2, "grant-1", nowMs);
-    await beforeDelete;
+    // Start Writer 1 adding grant-2 (which observed versionA with grant-1).
+    const writer1Promise = recordOwnerLearningActiveMcpGrantInCloud(
+      userId2,
+      "grant-2",
+      u2Hash2,
+      "fam-2",
+      "agents:read games:read",
+      expIso,
+      { nowMs, strict: true },
+    );
+    await writer1BeforePut;
 
-    // Add grant-3 while remove is paused right before clearOwnerLearningActiveMcpIfRevision(1)
-    await recordOwnerLearningActiveMcpGrantInCloud(userId2, "grant-3", "fam-3", "agents:read games:read", expIso, {
-      nowMs,
-      strict: true,
-    });
-    releaseDelete();
-    await removePromise;
+    // Remove grant-1 (writing an empty versioned marker), ALSO force physical item delete to prove
+    // recreate cannot reuse versionA, then add grant-3!
+    await removeOwnerLearningActiveMcpAccessGrantInCloud(userId2, "grant-1", nowMs, { strict: true });
+    const afterRemove = await base.getOwnerLearningActiveMcp(userId2);
+    expect(afterRemove).not.toBeNull();
+    expect(afterRemove!.grants).toEqual({});
+    expect(afterRemove!.version).not.toBe(versionA);
 
-    const afterRemoveRace = await base.getOwnerLearningActiveMcp(userId2);
-    expect(afterRemoveRace?.revision).toBe(3);
-    expect(Object.keys(afterRemoveRace?.grants ?? {})).toEqual(["at:grant-3"]);
+    await base.clearOwnerLearningActiveMcp(userId2);
+    await recordOwnerLearningActiveMcpGrantInCloud(
+      userId2,
+      "grant-3",
+      u2Hash3,
+      "fam-3",
+      "agents:read games:read",
+      expIso,
+      { nowMs, strict: true },
+    );
+    const versionC = (await base.getOwnerLearningActiveMcp(userId2))!.version;
+    expect(versionC).not.toBe(versionA);
 
-    // (c) SigV4 transport emits TTL-aware ConditionExpression for expectedRevision: null so
+    // Release Writer 1: its stale expectedVersion=versionA MUST fail CAS, retry on versionC,
+    // and preserve grant-3 alongside grant-2 without restoring grant-1!
+    releaseWriter1();
+    await writer1Promise;
+
+    const afterAba = await base.getOwnerLearningActiveMcp(userId2);
+    expect(Object.keys(afterAba?.grants ?? {}).sort()).toEqual(["at:grant-2", "at:grant-3"]);
+
+    // (c) SigV4 transport emits TTL-aware ConditionExpression for expectedVersion: null so
     //     unreaped expired DynamoDB TTL items never block fresh grants.
     const capturedBodies: Array<Record<string, unknown>> = [];
     const sigv4 = createAwsSigV4AuthStateTransport(
@@ -2166,11 +2242,11 @@ describe("cloud auth state Postgres sync, cutover, revocation, owner-learning, a
     const created = await sigv4.setOwnerLearningActiveMcp(
       {
         userId: userId2,
-        revision: 1,
+        version: "ver-fresh-1",
         grants: { "at:grant-3": { expiresAtMs: nowMs + 3_600_000, familyId: "fam-3" } },
       },
       Math.floor(nowMs / 1000) + 3600,
-      { expectedRevision: null },
+      { expectedVersion: null },
     );
     expect(created).toBe(true);
     expect(capturedBodies[0]?.ConditionExpression).toBe("attribute_not_exists(pk) OR #ttl <= :nowSeconds");
@@ -2217,9 +2293,9 @@ describe("cloud auth state Postgres sync, cutover, revocation, owner-learning, a
       return new URL(auth.body.redirectTo as string).searchParams.get("code")!;
     };
 
-    // Order A: Backfill reads unused codeA from PG and pauses BEFORE putMcpAuthorizationCodeIfAbsent.
-    // While paused, live pre-seed exchangeMcpOAuthCode claims codeA as used in DynamoDB, commits PG,
-    // and mirrors its tokens. Backfill then resumes and calls markSeeded().
+    // Order A: Backfill reads unused codeA from PG and pauses BEFORE its putMcpAuthorizationCodeIfAbsent.
+    // While paused, live pre-seed exchangeMcpOAuthCode lazily imports codeA and atomically consumes it
+    // in DynamoDB. Backfill then resumes and calls markSeeded().
     const codeA = await issuePgOnlyCode("order-a");
     const codeAHash = hashOpaqueSecret(codeA);
 
@@ -2232,11 +2308,13 @@ describe("cloud auth state Postgres sync, cutover, revocation, owner-learning, a
     const backfillGateA = new Promise<void>((resolve) => {
       releaseBackfillA = resolve;
     });
+    let pausedOrderAOnce = false;
 
     const transportA: CloudAuthStateTransport = {
       ...baseA,
       async putMcpAuthorizationCodeIfAbsent(code, ttl) {
-        if (code.codeHash === codeAHash && code.usedAt === null) {
+        if (!pausedOrderAOnce && code.codeHash === codeAHash) {
+          pausedOrderAOnce = true;
           signalBackfillAtCodeA();
           await backfillGateA;
         }
@@ -2298,9 +2376,9 @@ describe("cloud auth state Postgres sync, cutover, revocation, owner-learning, a
     });
     expect(rotateA.status).toBe(200);
 
-    // Order B: Live exchange passes initial DynamoDB miss and pauses BEFORE putMcpAuthorizationCodeIfAbsent,
-    // while backfill inserts the unused codeB into DynamoDB. Live exchange resumes, sees claimedInCloud === false,
-    // and delegates atomically to DynamoDB!
+    // Order B: Live exchange passes initial DynamoDB miss and pauses BEFORE its putMcpAuthorizationCodeIfAbsent,
+    // while backfill inserts unused codeB into DynamoDB and marks seeded. Live exchange resumes and
+    // delegates atomically to DynamoDB!
     setCloudAuthStateTransportForTests(null);
     const codeB = await issuePgOnlyCode("order-b");
     const codeBHash = hashOpaqueSecret(codeB);
@@ -2314,11 +2392,13 @@ describe("cloud auth state Postgres sync, cutover, revocation, owner-learning, a
     const exchangeClaimGateB = new Promise<void>((resolve) => {
       releaseExchangeClaimB = resolve;
     });
+    let pausedOrderBOnce = false;
 
     const transportB: CloudAuthStateTransport = {
       ...baseB,
       async putMcpAuthorizationCodeIfAbsent(code, ttl) {
-        if (code.codeHash === codeBHash && code.usedAt !== null) {
+        if (!pausedOrderBOnce && code.codeHash === codeBHash) {
+          pausedOrderBOnce = true;
           signalExchangeClaimB();
           await exchangeClaimGateB;
         }
@@ -2367,6 +2447,64 @@ describe("cloud auth state Postgres sync, cutover, revocation, owner-learning, a
       body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
     });
     expect(pingB.status).toBe(200);
+
+    // Order C (RUN-13 pre-seed introspection vs live family revocation):
+    // Pause backfill BETWEEN refresh-token import and access-token import, revoke the refresh
+    // token live in DynamoDB, and assert introspectMcpAccessToken immediately returns active:false!
+    setCloudAuthStateTransportForTests(null);
+    const codeC = await issuePgOnlyCode("order-c");
+    const pgExchangeC = await exchangeMcpOAuthCode(db, {
+      grant_type: "authorization_code",
+      code: codeC,
+      redirect_uri: "http://127.0.0.1:44444/cb",
+      resource: TEST_RESOURCE,
+      client_id: clientId,
+      code_verifier: verifier,
+    });
+    expect(pgExchangeC.status).toBe(200);
+    const accessC = pgExchangeC.body.access_token as string;
+    const refreshC = pgExchangeC.body.refresh_token as string;
+    const accessCHash = hashOpaqueSecret(accessC);
+
+    const baseC = createInMemoryCloudAuthStateTransport();
+    let signalBeforeAccessCImport!: () => void;
+    const beforeAccessCImport = new Promise<void>((resolve) => {
+      signalBeforeAccessCImport = resolve;
+    });
+    let releaseAccessCImport!: () => void;
+    const accessCImportGate = new Promise<void>((resolve) => {
+      releaseAccessCImport = resolve;
+    });
+    const transportC: CloudAuthStateTransport = {
+      ...baseC,
+      async putMcpAccessTokenIfAbsent(token, ttl) {
+        if (token.tokenHash === accessCHash) {
+          signalBeforeAccessCImport();
+          await accessCImportGate;
+        }
+        return baseC.putMcpAccessTokenIfAbsent(token, ttl);
+      },
+    };
+    setCloudAuthStateTransportForTests(transportC);
+
+    const backfillCPromise = backfillCloudAuthStateFromDb(db);
+    await beforeAccessCImport;
+
+    // Refresh token + family are already in DynamoDB; accessC is NOT imported yet!
+    // Revoking refreshC updates DynamoDB ONLY (because refreshC is found in DynamoDB).
+    const revokeC = await revokeMcpOAuthToken(makeUnreachableDb(), {
+      token: refreshC,
+      client_id: clientId,
+    });
+    expect(revokeC.status).toBe(200);
+
+    // Pre-seed PG introspection of unimported accessC MUST honor live DynamoDB family revocation!
+    const introspectC = await introspectMcpAccessToken(db, accessC);
+    expect(introspectC.active).toBe(false);
+
+    releaseAccessCImport();
+    await backfillCPromise;
+    expect((await introspectMcpAccessToken(makeUnreachableDb(), accessC)).active).toBe(false);
   });
 
   test("revoking an older access token preserves newer same-family grants (RUN-16), reconciliation preserves live revocations (RUN-17), and unconfigured reconciliation fails closed then recovers via reconcile (WEB-10)", async () => {
@@ -2518,6 +2656,546 @@ describe("cloud auth state Postgres sync, cutover, revocation, owner-learning, a
     const recoveredSnap = await base.getUserSnapshot(userId);
     expect(recoveredSnap?.displayName).toBe("Recovered Name");
     expect(recoveredSnap?.handle).toBe("recoveredname");
+  });
+
+  test("seed-boundary lookup retries across markSeeded (RUN-18), monotonic family TTL extends near-expiry imports (RUN-19), and pre-seed projection/write failures never burn credentials (SEC-9, RUN-20)", async () => {
+    const db = await setupTestDB();
+    await seedRBAC(db);
+    const userId = randomUUID();
+    await db.insert(schema.users).values({
+      id: userId,
+      displayName: "Boundary User",
+      handle: "boundaryuser",
+    });
+    await recordCurrentLegalAcceptance(db, userId, "account_creation", TEST_DEPLOY_SHA);
+
+    // Prepare PG-only MCP + web refresh tokens while DynamoDB is inactive.
+    setCloudAuthStateTransportForTests(null);
+    const reg = await registerMcpOAuthClient(db, {
+      client_name: "Boundary Client",
+      redirect_uris: ["http://127.0.0.1:46666/cb"],
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      token_endpoint_auth_method: "none",
+      scope: "agents:read games:read",
+    });
+    const clientId = reg.body.client_id as string;
+    const verifier = "boundary-verifier-at-least-43-characters-long-1234567890";
+    const issuePgTokens = async (state: string) => {
+      const auth = await authorizeMcpOAuth(db, { id: userId, walletAddress: null, displayName: "Boundary User" }, {
+        response_type: "code",
+        client_id: clientId,
+        redirect_uri: "http://127.0.0.1:46666/cb",
+        resource: TEST_RESOURCE,
+        scope: "agents:read games:read",
+        selected_scope: "agents:read games:read",
+        decision: "approve",
+        state,
+        code_challenge: pkceChallenge(verifier),
+        code_challenge_method: "S256",
+      });
+      const code = new URL(auth.body.redirectTo as string).searchParams.get("code")!;
+      const tok = await exchangeMcpOAuthCode(db, {
+        grant_type: "authorization_code",
+        code,
+        redirect_uri: "http://127.0.0.1:46666/cb",
+        resource: TEST_RESOURCE,
+        client_id: clientId,
+        code_verifier: verifier,
+      });
+      return {
+        accessToken: tok.body.access_token as string,
+        refreshToken: tok.body.refresh_token as string,
+      };
+    };
+
+    const mcp1 = await issuePgTokens("run18-mcp");
+    const web1 = await issueWebSessionRefreshToken(db, userId);
+
+    // 1. RUN-18: Revocation & web rotation miss immediately before markSeeded -> backfill imports
+    //    items and marks seeded -> lookupAcrossSeedBoundary repeats cloud lookup ONCE and succeeds
+    //    with ZERO PostgreSQL calls!
+    const base18 = createInMemoryCloudAuthStateTransport();
+    let signalRevokeAfterMiss!: () => void;
+    const revokeAfterMiss = new Promise<void>((resolve) => {
+      signalRevokeAfterMiss = resolve;
+    });
+    let releaseRevoke!: () => void;
+    const revokeGate = new Promise<void>((resolve) => {
+      releaseRevoke = resolve;
+    });
+    let pausedRevokeMiss = false;
+
+    let signalWebAfterMiss!: () => void;
+    const webAfterMiss = new Promise<void>((resolve) => {
+      signalWebAfterMiss = resolve;
+    });
+    let releaseWeb!: () => void;
+    const webGate = new Promise<void>((resolve) => {
+      releaseWeb = resolve;
+    });
+    let pausedWebMiss = false;
+
+    const transport18: CloudAuthStateTransport = {
+      ...base18,
+      async getMcpAccessTokenBundle(params) {
+        const res = await base18.getMcpAccessTokenBundle(params);
+        if (!pausedRevokeMiss && !res.token) {
+          pausedRevokeMiss = true;
+          signalRevokeAfterMiss();
+          await revokeGate;
+        }
+        return res;
+      },
+      async getWebRefreshTokenBundle(tokenHash) {
+        const res = await base18.getWebRefreshTokenBundle(tokenHash);
+        if (!pausedWebMiss && !res.token) {
+          pausedWebMiss = true;
+          signalWebAfterMiss();
+          await webGate;
+        }
+        return res;
+      },
+    };
+    setCloudAuthStateTransportForTests(transport18);
+
+    // Pass makeUnreachableDb() to PROVE neither operation touches PostgreSQL once markSeeded flips!
+    const revoke18Promise = revokeMcpOAuthToken(makeUnreachableDb(), {
+      token: mcp1.refreshToken,
+      client_id: clientId,
+    });
+    const web18Promise = rotateWebSessionRefreshToken(makeUnreachableDb(), web1.refreshToken);
+
+    await Promise.all([revokeAfterMiss, webAfterMiss]);
+
+    // Backfill imports mcp1 & web1 and calls markSeeded() while both operations are sitting
+    // right between their initial cloud miss and their second isSeeded() check!
+    await backfillCloudAuthStateFromDb(db);
+    expect(await base18.isSeeded()).toBe(true);
+
+    releaseRevoke();
+    releaseWeb();
+    const [revoke18Res, web18Res] = await Promise.all([revoke18Promise, web18Promise]);
+    expect(revoke18Res.status).toBe(200);
+    expect(web18Res.status).toBe("ok");
+    if (web18Res.status !== "ok" || !web18Res.refreshToken) {
+      throw new Error("Expected web rotation across seed boundary to succeed");
+    }
+    // Verify mcp1 really was revoked in DynamoDB (not silently dropped as a 200 no-op!)
+    expect((await introspectMcpAccessToken(makeUnreachableDb(), mcp1.accessToken)).active).toBe(false);
+    expect(
+      (await exchangeMcpOAuthCode(makeUnreachableDb(), {
+        grant_type: "refresh_token",
+        refresh_token: mcp1.refreshToken,
+        client_id: clientId,
+      })).status,
+    ).toBe(400);
+
+    // 2. RUN-19: Pre-seed rotation against an already-imported near-expiry family extends family TTL!
+    setCloudAuthStateTransportForTests(null);
+    let clockMs = Date.now();
+    const nearExpiryWeb = await issueWebSessionRefreshToken(db, userId, {
+      authenticatedAt: new Date(clockMs),
+      now: new Date(clockMs),
+    });
+    const [pgNearRow] = await db
+      .select()
+      .from(schema.userSessionRefreshTokens)
+      .where(eq(schema.userSessionRefreshTokens.userId, userId));
+    const nearFamilyId = pgNearRow!.tokenFamilyId;
+
+    const clockTransport = createInMemoryCloudAuthStateTransport({ nowMs: () => clockMs });
+    // Pre-populate the family with a short TTL (+10s) as if an older sibling was imported first.
+    await clockTransport.putFamilyMonotonic(
+      "web",
+      { familyId: nearFamilyId, userId, revokedAt: null, createdAtMs: clockMs - 60_000 },
+      Math.floor(clockMs / 1000) + 10,
+    );
+    setCloudAuthStateTransportForTests(clockTransport);
+
+    const rotatedNear = await rotateWebSessionRefreshToken(db, nearExpiryWeb.refreshToken, {
+      nowFn: () => clockMs,
+    });
+    expect(rotatedNear.status).toBe("ok");
+    if (rotatedNear.status !== "ok" || !rotatedNear.refreshToken) {
+      throw new Error("Expected near-expiry family rotation to succeed");
+    }
+    // Advance clock +30s (well past the old +10s family TTL): the replacement token MUST still work!
+    clockMs += 30_000;
+    const afterOldFamilyTtl = await rotateWebSessionRefreshToken(makeUnreachableDb(), rotatedNear.refreshToken, {
+      nowFn: () => clockMs,
+    });
+    expect(afterOldFamilyTtl.status).toBe("ok");
+
+    // Also verify SigV4 putFamilyMonotonic emits conditional TTL extension (#ttl < :ttl).
+    const sigv4Calls: Array<{ target: string; body: Record<string, unknown> }> = [];
+    const sigv4Fam = createAwsSigV4AuthStateTransport(
+      { tableName: "HouseAuthState-test", region: "us-west-1" },
+      {
+        resolveCredentials: TEST_AWS_CREDENTIALS,
+        fetchFn: (async (_input: unknown, init?: RequestInit) => {
+          const headers = new Headers(init?.headers);
+          const target = headers.get("x-amz-target") ?? "";
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          sigv4Calls.push({ target, body });
+          if (target.endsWith(".PutItem")) {
+            return new Response(
+              JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }),
+              { status: 400 },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              Attributes: {
+                pk: { S: "web:fam:fam-sigv4" },
+                payload: { S: JSON.stringify({ familyId: "fam-sigv4", userId, revokedAt: null, createdAtMs: clockMs }) },
+                ttl: { N: String(Math.floor(clockMs / 1000) + 9999) },
+              },
+            }),
+            { status: 200 },
+          );
+        }) as unknown as typeof fetch,
+      },
+    );
+    const sigv4FamRes = await sigv4Fam.putFamilyMonotonic(
+      "web",
+      { familyId: "fam-sigv4", userId, revokedAt: null, createdAtMs: clockMs },
+      Math.floor(clockMs / 1000) + 9999,
+    );
+    expect(sigv4FamRes.revokedAt).toBeNull();
+    expect(sigv4Calls[1]?.target).toContain("UpdateItem");
+    expect(sigv4Calls[1]?.body.UpdateExpression).toBe("SET #ttl = :ttl");
+    expect(sigv4Calls[1]?.body.ConditionExpression).toBe(
+      "attribute_exists(pk) AND (attribute_not_exists(#ttl) OR #ttl < :ttl)",
+    );
+
+    // 3. SEC-9 & RUN-20: Pre-seed projection / transient failures NEVER prematurely consume
+    //    web refresh tokens, MCP refresh tokens, or MCP auth codes — retrying succeeds cleanly!
+    setCloudAuthStateTransportForTests(null);
+    const rollbackWeb = await issueWebSessionRefreshToken(db, userId);
+    const rollbackMcp = await issuePgTokens("run20-mcp");
+    const rollbackAuth = await authorizeMcpOAuth(db, { id: userId, walletAddress: null, displayName: "Boundary User" }, {
+      response_type: "code",
+      client_id: clientId,
+      redirect_uri: "http://127.0.0.1:46666/cb",
+      resource: TEST_RESOURCE,
+      scope: "agents:read games:read",
+      selected_scope: "agents:read games:read",
+      decision: "approve",
+      state: "run20-code",
+      code_challenge: pkceChallenge(verifier),
+      code_challenge_method: "S256",
+    });
+    const rollbackCode = new URL(rollbackAuth.body.redirectTo as string).searchParams.get("code")!;
+
+    const base20 = createInMemoryCloudAuthStateTransport();
+    let failNextMcpRotate = false;
+    let failNextCodeConsume = false;
+    const flaky20: CloudAuthStateTransport = {
+      ...base20,
+      async rotateMcpRefreshToken(params) {
+        if (failNextMcpRotate) {
+          failNextMcpRotate = false;
+          throw new DynamoAuthUnavailableError("Simulated transient MCP rotation failure");
+        }
+        return base20.rotateMcpRefreshToken(params);
+      },
+      async consumeMcpAuthorizationCodeAndIssueTokens(params) {
+        if (failNextCodeConsume) {
+          failNextCodeConsume = false;
+          throw new DynamoAuthUnavailableError("Simulated transient MCP code exchange failure");
+        }
+        return base20.consumeMcpAuthorizationCodeAndIssueTokens(params);
+      },
+    };
+    setCloudAuthStateTransportForTests(flaky20);
+
+    // (a) Web refresh projection error -> retry succeeds AND returns a usable replacement cookie!
+    await expect(
+      rotateWebSessionRefreshToken(db, rollbackWeb.refreshToken, {
+        projectCloudSession: async () => {
+          throw new Error("Simulated cloud session projection failure");
+        },
+      }),
+    ).rejects.toThrow("Simulated cloud session projection failure");
+    const webRetry = await rotateWebSessionRefreshToken(db, rollbackWeb.refreshToken);
+    expect(webRetry.status).toBe("ok");
+    if (webRetry.status !== "ok" || !webRetry.refreshToken) {
+      throw new Error("Expected web retry after projection failure to return a replacement token");
+    }
+    expect((await rotateWebSessionRefreshToken(db, webRetry.refreshToken)).status).toBe("ok");
+
+    // (b) MCP refresh transient failure before commit -> retry succeeds 200!
+    failNextMcpRotate = true;
+    await expect(
+      exchangeMcpOAuthCode(db, {
+        grant_type: "refresh_token",
+        refresh_token: rollbackMcp.refreshToken,
+        client_id: clientId,
+      }),
+    ).rejects.toBeInstanceOf(DynamoAuthUnavailableError);
+    const mcpRetry = await exchangeMcpOAuthCode(db, {
+      grant_type: "refresh_token",
+      refresh_token: rollbackMcp.refreshToken,
+      client_id: clientId,
+    });
+    expect(mcpRetry.status).toBe(200);
+
+    // (c) MCP auth code transient failure before commit -> retry succeeds 200!
+    failNextCodeConsume = true;
+    await expect(
+      exchangeMcpOAuthCode(db, {
+        grant_type: "authorization_code",
+        code: rollbackCode,
+        redirect_uri: "http://127.0.0.1:46666/cb",
+        resource: TEST_RESOURCE,
+        client_id: clientId,
+        code_verifier: verifier,
+      }),
+    ).rejects.toBeInstanceOf(DynamoAuthUnavailableError);
+    const codeRetry = await exchangeMcpOAuthCode(db, {
+      grant_type: "authorization_code",
+      code: rollbackCode,
+      redirect_uri: "http://127.0.0.1:46666/cb",
+      resource: TEST_RESOURCE,
+      client_id: clientId,
+      code_verifier: verifier,
+    });
+    expect(codeRetry.status).toBe(200);
+  });
+
+  test("revocation between verification and marker write never resurrects grants during backfill (SEC-10, RUN-17) or live rotation (RUN-21), and durable outbox rejects memory-only fallback (WEB-12, WEB-13)", async () => {
+    const db = await setupTestDB();
+    await seedRBAC(db);
+    const userId = randomUUID();
+    await db.insert(schema.users).values({
+      id: userId,
+      displayName: "Race Guard User",
+      handle: "raceguarduser",
+    });
+    await recordCurrentLegalAcceptance(db, userId, "account_creation", TEST_DEPLOY_SHA);
+
+    // Issue PG-only MCP grant before backfill.
+    setCloudAuthStateTransportForTests(null);
+    const reg = await registerMcpOAuthClient(db, {
+      client_name: "Race Guard Client",
+      redirect_uris: ["http://127.0.0.1:47777/cb"],
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      token_endpoint_auth_method: "none",
+      scope: "agents:read games:read",
+    });
+    const clientId = reg.body.client_id as string;
+    const verifier = "race-guard-verifier-at-least-43-characters-long-12345678";
+    const issueGrant = async (state: string) => {
+      const auth = await authorizeMcpOAuth(db, { id: userId, walletAddress: null, displayName: "Race Guard User" }, {
+        response_type: "code",
+        client_id: clientId,
+        redirect_uri: "http://127.0.0.1:47777/cb",
+        resource: TEST_RESOURCE,
+        scope: "agents:read games:read",
+        selected_scope: "agents:read games:read",
+        decision: "approve",
+        state,
+        code_challenge: pkceChallenge(verifier),
+        code_challenge_method: "S256",
+      });
+      const code = new URL(auth.body.redirectTo as string).searchParams.get("code")!;
+      const tok = await exchangeMcpOAuthCode(db, {
+        grant_type: "authorization_code",
+        code,
+        redirect_uri: "http://127.0.0.1:47777/cb",
+        resource: TEST_RESOURCE,
+        client_id: clientId,
+        code_verifier: verifier,
+      });
+      return {
+        accessToken: tok.body.access_token as string,
+        refreshToken: tok.body.refresh_token as string,
+      };
+    };
+
+    const pgGrant = await issueGrant("sec10-backfill");
+
+    // 1. SEC-10 & RUN-17: Backfill verifies grant against absent marker (expectedVersion === null)
+    //    and pauses BEFORE setOwnerLearningActiveMcp. Concurrent revoke revokes token + writes
+    //    empty versioned tombstone -> backfill MUST fail CAS, re-verify live bundle, and NOT
+    //    resurrect the revoked grant!
+    const base = createInMemoryCloudAuthStateTransport();
+    let signalBackfillBeforeMarkerWrite!: () => void;
+    const backfillBeforeMarkerWrite = new Promise<void>((resolve) => {
+      signalBackfillBeforeMarkerWrite = resolve;
+    });
+    let releaseBackfillMarkerWrite!: () => void;
+    const backfillMarkerGate = new Promise<void>((resolve) => {
+      releaseBackfillMarkerWrite = resolve;
+    });
+    let pauseBackfillNonEmptyWrite = true;
+
+    let pauseLiveNonEmptyWrite = false;
+    let signalLiveBeforeMarkerWrite!: () => void;
+    let liveBeforeMarkerWrite = new Promise<void>((resolve) => {
+      signalLiveBeforeMarkerWrite = resolve;
+    });
+    let releaseLiveMarkerWrite!: () => void;
+    let liveMarkerGate = new Promise<void>((resolve) => {
+      releaseLiveMarkerWrite = resolve;
+    });
+    let failAllMarkerWrites = false;
+
+    const raceTransport: CloudAuthStateTransport = {
+      ...base,
+      async setOwnerLearningActiveMcp(marker, ttl, putOptions) {
+        if (failAllMarkerWrites) {
+          throw new DynamoAuthUnavailableError("Simulated marker outage");
+        }
+        if (pauseBackfillNonEmptyWrite && Object.keys(marker.grants).length > 0) {
+          pauseBackfillNonEmptyWrite = false;
+          signalBackfillBeforeMarkerWrite();
+          await backfillMarkerGate;
+        } else if (pauseLiveNonEmptyWrite && Object.keys(marker.grants).length > 0) {
+          pauseLiveNonEmptyWrite = false;
+          signalLiveBeforeMarkerWrite();
+          await liveMarkerGate;
+        }
+        return base.setOwnerLearningActiveMcp(marker, ttl, putOptions);
+      },
+    };
+    setCloudAuthStateTransportForTests(raceTransport);
+
+    const backfillPromise = backfillCloudAuthStateFromDb(db);
+    await backfillBeforeMarkerWrite;
+
+    // Revoke pgGrant while backfill is paused right between bundle verification and marker write!
+    await revokeMcpOAuthToken(db, { token: pgGrant.accessToken, client_id: clientId });
+    releaseBackfillMarkerWrite();
+    await backfillPromise;
+
+    const app = new Hono();
+    app.route("/", createOwnerLearningRoutes(db));
+    app.route("/", createProfileRoutes(db, {
+      moderatePublicIdentity: async () => ({ status: "allowed" }),
+    }));
+    const userJwt = await createSessionToken(userId);
+    const checkConnectionState = async () => {
+      const res = await app.request(`${TEST_ORIGIN}/api/agent-learning/eligible-inputs`, {
+        headers: { Authorization: `Bearer ${userJwt}` },
+      });
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { mcp: { connectionState: string } }).mcp.connectionState;
+    };
+    expect(await checkConnectionState()).toBe("not_connected");
+
+    // 2. RUN-21 (a): Live rotation family revocation between rotateMcpRefreshToken and
+    //    recordOwnerLearningActiveMcpGrantInCloud never recreates the revoked grant!
+    const liveGrant = await issueGrant("run21-live");
+    expect(await checkConnectionState()).toBe("connected");
+
+    liveBeforeMarkerWrite = new Promise<void>((resolve) => {
+      signalLiveBeforeMarkerWrite = resolve;
+    });
+    liveMarkerGate = new Promise<void>((resolve) => {
+      releaseLiveMarkerWrite = resolve;
+    });
+    pauseLiveNonEmptyWrite = true;
+
+    const rotatePromise = exchangeMcpOAuthCode(db, {
+      grant_type: "refresh_token",
+      refresh_token: liveGrant.refreshToken,
+      client_id: clientId,
+    });
+    await liveBeforeMarkerWrite;
+
+    // Revoke the refresh family while rotation is paused before recording the new grant!
+    await revokeMcpOAuthToken(db, { token: liveGrant.refreshToken, client_id: clientId });
+    releaseLiveMarkerWrite();
+    const rotateRes = await rotatePromise;
+    expect(rotateRes.status).toBe(200);
+    expect(await checkConnectionState()).toBe("not_connected");
+
+    // 3. RUN-21 (b): Exhausted live marker retries enqueue durable auth_state_owner_learning_sync
+    //    reconciliation job, which heals owner-learning state with 0 DB calls!
+    const sqsEnqueued: Array<{ queueUrl: string; body: string }> = [];
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = TEST_QUEUE_URL;
+    setCloudJobTransportForTests({
+      async send(input) {
+        sqsEnqueued.push({ queueUrl: input.queueUrl, body: input.body });
+        return { messageId: `ol-msg-${sqsEnqueued.length}` };
+      },
+    });
+    failAllMarkerWrites = true;
+    await issueGrant("run21-reconcile");
+    expect(await checkConnectionState()).toBe("not_connected");
+    expect(sqsEnqueued.length).toBeGreaterThanOrEqual(1);
+    const olEnvelope = parseAsyncJobEnvelope(sqsEnqueued[sqsEnqueued.length - 1]!.body);
+    expect(olEnvelope).toMatchObject({
+      kind: "auth_state_owner_learning_sync",
+      targetId: userId,
+    });
+
+    failAllMarkerWrites = false;
+    await executeAsyncJob(makeUnreachableDb(), olEnvelope!, { runtime: "lambda" });
+    expect(await checkConnectionState()).toBe("connected");
+
+    // 4. WEB-12: enqueueAsyncJobWithOutboxFallback uses requireDurable:true -> persists to S3
+    //    outbox when SQS fails, and REJECTS when BOTH SQS and S3 fail (never silent memory-only
+    //    "queued"!), while PATCH /api/profile still returns HTTP 503 AUTH_STATE_UNAVAILABLE!
+    setCloudJobTransportForTests({
+      async send() {
+        throw new Error("Simulated SQS outage");
+      },
+    });
+    const outboxEntries: PersistedCloudWakeup[] = [];
+    setCloudWakeupOutboxStoreForTests({
+      async put(entry) {
+        outboxEntries.push(entry);
+      },
+      async list() {
+        return outboxEntries;
+      },
+      async delete() {},
+    });
+    const s3FallbackRes = await enqueueAsyncJobWithOutboxFallback("auth_state_snapshot_sync", userId);
+    expect(s3FallbackRes).toBe("queued");
+    expect(outboxEntries.length).toBe(1);
+
+    setCloudWakeupOutboxStoreForTests({
+      async put() {
+        throw new Error("Simulated S3 outbox outage");
+      },
+      async list() {
+        return [];
+      },
+      async delete() {},
+    });
+    await expect(
+      enqueueAsyncJobWithOutboxFallback("auth_state_snapshot_sync", userId),
+    ).rejects.toThrow("both SQS and the recovery outbox");
+
+    // Also verify rejecting both SQS and S3 outbox still yields HTTP 503 on PATCH /api/profile!
+    const failingSnapTransport: CloudAuthStateTransport = {
+      ...base,
+      async putUserSnapshot() {
+        throw new DynamoAuthUnavailableError("Simulated DynamoDB snapshot failure");
+      },
+    };
+    setCloudAuthStateTransportForTests(failingSnapTransport);
+    const profile503 = await app.request(`${TEST_ORIGIN}/api/profile`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${userJwt}`,
+      },
+      body: JSON.stringify({ displayName: "Still 503", handle: "still503" }),
+    });
+    expect(profile503.status).toBe(503);
+    expect(await profile503.json()).toMatchObject({
+      code: "AUTH_STATE_UNAVAILABLE",
+      retryable: true,
+    });
+
+    // 5. WEB-13: Verify sentinel HOUSE_AUTH_STATE_TABLE in env is cleared by beforeEach isolation.
+    expect(process.env.HOUSE_AUTH_STATE_TABLE).toBeUndefined();
   });
 
   test("preserves MCP_OAUTH_AUDIENCE and MCP_OAUTH_PURPOSE constants", () => {
