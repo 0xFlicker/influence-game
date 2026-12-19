@@ -16,6 +16,7 @@ import type { GameMcpAuthContext } from "./auth.js";
 import { productionMediaScopes, productionMediaToolNames, type ProductionMediaToolName } from "./production-media-contracts.js";
 import {
   APPLY_LEARNING_REVIEW_TOOL,
+  EXPORT_PRODUCER_EVAL_DATASET_TOOL,
   LIST_LEARNING_REVIEW_INPUTS_TOOL,
   LIST_OPEN_LEARNING_REVIEWS_TOOL,
   PREFLIGHT_LEARNING_REVIEW_TOOL,
@@ -233,6 +234,7 @@ const PRODUCER_TOOLS = [
   "inspect_durable_run",
   "read_producer_game_analysis",
   READ_PRODUCER_GAME_COST_DETAIL_TOOL,
+  EXPORT_PRODUCER_EVAL_DATASET_TOOL,
   "read_producer_match_narrative",
   "list_trace_manifests",
   "read_trace_content",

@@ -24,7 +24,7 @@ Supported scopes:
 | `competitions:read` | Inspect Puzzler games, source submissions, rules, recordings, feedback and previews. | Current `manage_competitions` grant |
 | `competitions:edit` | Request paid presentation changes, publish, restore, discard, check and release. | Requires `competitions:read` |
 | `competitions:run` | Choose a cast and run paid contestant games. Authoring a game requires both edit and run. | Requires `competitions:read` |
-| `producer` | Read global producer/debug views, producer evidence, private trace tooling, Admin Cost Detail through `read_producer_game_cost_detail`, and `read_producer_match_narrative`. | requires the logged-in subject to currently hold the `producer` role |
+| `producer` | Read global producer/debug views, producer evidence, private trace tooling, Admin Cost Detail through `read_producer_game_cost_detail` (including pre-summed `totalCostMicrousd` / `totalCostUsd` / `costSource`), bulk transcript-free evaluation exports through `export_producer_eval_dataset` (cursor-paginated Influence + Werewolf only, 0-based `seatOrder`, 3-tier seat identity, and fallback-purity stats), and `read_producer_match_narrative`. | requires the logged-in subject to currently hold the `producer` role |
 | `producer:edit` | Edit Studio moment tags. Does not authorize model routing changes. | Requires `producer` and explicit consent |
 | `producer:media` | Generate and retry Studio audio and replay images, inspect versions, and explicitly publish scene images through MCP. | Requires `producer`, explicit consent, and the current Producer role |
 | `producer:render` | Order, cancel and retry Studio exports through MCP. | Requires `producer`, explicit consent, and the current Producer role |

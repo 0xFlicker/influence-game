@@ -114,6 +114,14 @@ import {
   projectDailyProviderAdmissionImpact,
 } from "../services/provider-health.js";
 import { resolveDailyFreeProviderManifest } from "../services/daily-provider-manifest.js";
+import {
+  loadGameEvalSeatsMap,
+  type EvalSeatIdentity,
+} from "../services/eval-seat-identity.js";
+import {
+  exportProducerEvalDataset,
+  type ExportProducerEvalDatasetResult,
+} from "../services/producer-eval-export.js";
 
 const DEFAULT_EVENT_LIMIT = 50;
 const MAX_EVENT_LIMIT = 200;
@@ -941,7 +949,7 @@ export class ProductionGameMcpReadModel {
       includeEvidence: options.includeEvidence ?? true,
     });
     if (!result.ok) return result;
-    const [cognitiveArtifacts, traceManifests, decisionRepairs] = await Promise.all([
+    const [cognitiveArtifacts, traceManifests, decisionRepairs, loadedSeatsMap] = await Promise.all([
       this.cognitiveArtifacts.listArtifacts({
         gameIdOrSlug: row.id,
         limit: 50,
@@ -951,12 +959,25 @@ export class ProductionGameMcpReadModel {
         cursorBinding: producerTraceCursorBinding(access),
       }),
       readProducerDecisionRepairLedger(this.db, row.id),
+      this.db
+        .select({ config: schema.games.config })
+        .from(schema.games)
+        .where(eq(schema.games.id, row.id))
+        .limit(1)
+        .then(([gameConfigRow]) => loadGameEvalSeatsMap(this.db, [{
+          id: row.id,
+          gameKind: row.gameKind === "werewolf" ? "werewolf" : "influence",
+          config: gameConfigRow?.config ?? "{}",
+        }], { includeSpendInReport: false })),
     ]);
+    const evalSeats: EvalSeatIdentity[] = (loadedSeatsMap.get(row.id)?.seats ?? []).map(
+      ({ preference: _preference, source: _source, manifest: _manifest, ...seatIdentity }) => seatIdentity,
+    );
     return {
       schemaVersion: 3,
       ok: true,
       game: result.game,
-      producerAnalysis: toGameMcpFormatSurface(buildProducerPostgameAnalysis(result.analysis)),
+      producerAnalysis: toGameMcpFormatSurface(buildProducerPostgameAnalysis(result.analysis, evalSeats)),
       developerEvidence: {
         cognitiveArtifacts,
         traceManifests,
@@ -973,6 +994,14 @@ export class ProductionGameMcpReadModel {
     const result = await getAdminGameCostDetail(this.db, gameIdOrSlug);
     if (!result.ok) throw new Error(result.error);
     return result.detail;
+  }
+
+  async exportProducerEvalDataset(
+    rawArgs: Record<string, unknown>,
+    access: ProductionGameMcpAccess,
+  ): Promise<ExportProducerEvalDatasetResult> {
+    requireProducerAccess(access);
+    return exportProducerEvalDataset(this.db, rawArgs);
   }
 
   async inspectDurableRun(gameIdOrSlug: string, access: ProductionGameMcpAccess): Promise<{
@@ -1819,7 +1848,11 @@ function parseStringArray(value: string | null): string[] {
   }
 }
 
-function buildProducerPostgameAnalysis(analysis: PostgameAnalysisProjection) {
+function buildProducerPostgameAnalysis(
+  analysis: PostgameAnalysisProjection,
+  evalSeats: readonly EvalSeatIdentity[] = [],
+) {
+  const seatById = new Map(evalSeats.map((seat) => [seat.id, seat]));
   return {
     executiveSummary: analysis.executiveSummary,
     gameMomentum: analysis.gameMomentum,
@@ -1850,7 +1883,29 @@ function buildProducerPostgameAnalysis(analysis: PostgameAnalysisProjection) {
       narrativeHints: analysis.jury.narrativeHints,
       nonWinnerSupporters: analysis.jury.nonWinnerSupporters,
     },
-    playerByPlayerStrategicGrades: analysis.playerSummaries.map(strategicGradeForPlayer),
+    seats: [...evalSeats],
+    playerByPlayerStrategicGrades: analysis.playerSummaries.map((player) => {
+      const grade = strategicGradeForPlayer(player);
+      const seat = seatById.get(player.player.id);
+      return seat
+        ? {
+          ...grade,
+          seatOrder: seat.seatOrder,
+          agentTier: seat.agentTier,
+          isBareArchetype: seat.isBareArchetype,
+          agentProfileId: seat.agentProfileId,
+          ownerHandle: seat.ownerHandle,
+          personaKey: seat.personaKey,
+          backstorySource: seat.backstorySource,
+          requestedModelId: seat.requestedModelId,
+          actualPrimaryModel: seat.actualPrimaryModel,
+          totalCalls: seat.totalCalls,
+          fallbackCalls: seat.fallbackCalls,
+          fallbackRate: seat.fallbackRate,
+          fallbackPure: seat.fallbackPure,
+        }
+        : grade;
+    }),
     modelAgentBehaviorObservations: {
       status: "derived_from_postgame_projection",
       diagnostics: analysis.diagnostics,

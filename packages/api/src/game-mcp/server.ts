@@ -162,6 +162,9 @@ import {
   READ_OWNED_MATCH_NARRATIVE_INPUT_SCHEMA,
   READ_OWNED_MATCH_NARRATIVE_OUTPUT_SCHEMA,
   READ_OWNED_MATCH_NARRATIVE_TOOL,
+  EXPORT_PRODUCER_EVAL_DATASET_DESCRIPTION,
+  EXPORT_PRODUCER_EVAL_DATASET_INPUT_SCHEMA,
+  EXPORT_PRODUCER_EVAL_DATASET_TOOL,
   READ_PRODUCER_GAME_COST_DETAIL_DESCRIPTION,
   READ_PRODUCER_GAME_COST_DETAIL_INPUT_SCHEMA,
   READ_PRODUCER_GAME_COST_DETAIL_TOOL,
@@ -816,6 +819,10 @@ export class ProductionGameMcpJsonRpcServer {
           requiredString(args, "gameIdOrSlug"),
           auth,
         ));
+      }
+      if (name === EXPORT_PRODUCER_EVAL_DATASET_TOOL) {
+        requireScopes(auth, ["producer"]);
+        return content(await this.readModel.exportProducerEvalDataset(args, auth));
       }
       if (name === "read_producer_season_diagnostics") {
         requireScopes(auth, ["producer"]);
@@ -1731,6 +1738,14 @@ function productionGameMcpTools(
       title: "Inspect provider costs for a game",
       description: READ_PRODUCER_GAME_COST_DETAIL_DESCRIPTION,
       inputSchema: READ_PRODUCER_GAME_COST_DETAIL_INPUT_SCHEMA,
+      scopes: ["producer"],
+      readOnlyHint: true,
+    }),
+    tool({
+      name: EXPORT_PRODUCER_EVAL_DATASET_TOOL,
+      title: "Export paginated producer evaluation dataset",
+      description: EXPORT_PRODUCER_EVAL_DATASET_DESCRIPTION,
+      inputSchema: EXPORT_PRODUCER_EVAL_DATASET_INPUT_SCHEMA,
       scopes: ["producer"],
       readOnlyHint: true,
     }),
