@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import {
   hydrateCompactGamePresentation,
+  hydrateCompactReplayWatchFrames,
   type GameDetail,
   type GamePresentation,
   type GameWatchReplayFrame,
@@ -694,6 +695,63 @@ describe("match watch model", () => {
       avatarUrl: "/api/agent-profiles/images/bob",
       currentAgent: null,
     });
+  });
+
+  it("rehydrates compact replay watch frames from frame[0] without leaking frame[0] dynamic status", () => {
+    const frames: GameWatchReplayFrame[] = [
+      {
+        schemaVersion: 3,
+        gameId: "game-1",
+        slug: "public-game",
+        sequence: 1,
+        eventType: "game.phase_entered",
+        timestamp: 100,
+        round: 1,
+        phase: "INTRODUCTION",
+        counts: { totalPlayers: 2, alivePlayers: 2, eliminatedPlayers: 0, unknownPlayers: 0 },
+        players: [
+          {
+            id: "p1",
+            name: "Alice",
+            persona: "Long persona text for Alice",
+            personaKey: "strategic",
+            status: "alive",
+            shielded: true,
+            pressureStatus: "empowered",
+            exposeScore: 2,
+            avatarUrl: "/api/agent-profiles/images/alice",
+            currentAgent: null,
+          },
+        ],
+      },
+      {
+        schemaVersion: 3,
+        gameId: "game-1",
+        slug: "public-game",
+        sequence: 2,
+        eventType: "format.resolved",
+        timestamp: 200,
+        round: 1,
+        phase: "FORMAT_RESOLVE",
+        counts: { totalPlayers: 2, alivePlayers: 1, eliminatedPlayers: 1, unknownPlayers: 0 },
+        players: [
+          { id: "p1", name: "Alice", status: "eliminated", shielded: false } as GameWatchReplayFrame["players"][number],
+        ],
+      },
+    ];
+    const hydrated = hydrateCompactReplayWatchFrames(frames);
+    expect(hydrated[1]!.players[0]).toEqual({
+      id: "p1",
+      name: "Alice",
+      persona: "Long persona text for Alice",
+      personaKey: "strategic",
+      status: "eliminated",
+      shielded: false,
+      avatarUrl: "/api/agent-profiles/images/alice",
+      currentAgent: null,
+    });
+    expect("pressureStatus" in hydrated[1]!.players[0]!).toBe(false);
+    expect("exposeScore" in hydrated[1]!.players[0]!).toBe(false);
   });
 
   it("bounds each presentation hydration attempt with an aborting deadline", async () => {
