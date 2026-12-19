@@ -67,11 +67,14 @@ type WerewolfViewerProps = {
   externalMuted?: { muted: boolean; version: number };
   onReady?: () => void;
   onPositionChange?: (position: { cursor?: number; day?: number; phase?: string }) => void;
+  /** Pre-resolved entry share state from parent WerewolfEntry so account switches never reread history.replaceState URLs. */
+  initialShare?: { ready: boolean; state?: ReplayShareState; preferences?: ReplayShareState; error?: string };
   embedded?:boolean;
   contained?:boolean;
 };
 export function WerewolfViewer(props:WerewolfViewerProps) {
-  const shared = useReplayShare(props.preferenceScope !== "production");
+  const hookShare = useReplayShare(props.preferenceScope !== "production" && !props.initialShare);
+  const shared = props.initialShare ?? hookShare;
   if (!shared.ready) return <WatchWaiting label="Preparing the player…" />;
   return <WerewolfPrepared key={props.slug} {...props} share={{state:shared.state,preferences:shared.preferences,error:shared.error}} />;
 }

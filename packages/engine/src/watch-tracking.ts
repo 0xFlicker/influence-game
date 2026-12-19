@@ -174,27 +174,32 @@ export function reconcileReactionSessionWrite(
   let nextTapCount: number;
   if (sessionId !== null && seq !== null && incoming.clientRunTapCount !== null) {
     const runTapCount = Math.max(1, Math.min(WATCH_MAX_TAPS_PER_CUE, Math.round(incoming.clientRunTapCount)));
-    const sameActiveRun = Boolean(
-      existing
-      && prevSession
-      && existing.sentiment === incoming.sentiment
-      && prevSession.runSentiment === incoming.sentiment
-      && prevSession.runId !== null
-      && prevSession.runId === incoming.clientRunId,
-    );
-    const flippedInSameSession = Boolean(
+    const continuingSameRun = Boolean(
       prevSession
       && prevSession.runId !== null
-      && incoming.clientRunId !== null
-      && prevSession.runId !== incoming.clientRunId,
+      && prevSession.runId === incoming.clientRunId
+      && prevSession.runSentiment === incoming.sentiment,
+    );
+    const flippedInSameSession = Boolean(
+      (prevSession
+        && prevSession.runId !== null
+        && incoming.clientRunId !== null
+        && prevSession.runId !== incoming.clientRunId)
+      || (!prevSession && incoming.clientRunId !== null && incoming.clientRunId > 1),
     );
 
-    if (sameActiveRun && existing && prevSession) {
+    if (continuingSameRun && prevSession) {
       const delta = Math.max(0, runTapCount - prevSession.runCount);
-      nextTapCount = Math.min(WATCH_MAX_TAPS_PER_CUE, existing.tapCount + delta);
+      if (existing && existing.sentiment === incoming.sentiment) {
+        nextTapCount = Math.min(WATCH_MAX_TAPS_PER_CUE, existing.tapCount + delta);
+      } else {
+        // Another session flipped the aggregate sentiment away since prevSession; start the
+        // restored sentiment with only the unseen new taps (never restoring pre-flip taps).
+        nextTapCount = Math.max(1, Math.min(WATCH_MAX_TAPS_PER_CUE, delta));
+      }
     } else if (flippedInSameSession) {
-      // A sentiment change occurred within this session between prevSession and this burst
-      // (even if the intermediate opposite-sentiment burst was delayed or dropped), so
+      // A sentiment change occurred within this session before this run (either tracked
+      // by prevSession.runId or established by a first-observed clientRunId > 1), so
       // this run starts cleanly from zero.
       nextTapCount = runTapCount;
     } else if (existing && existing.sentiment === incoming.sentiment) {

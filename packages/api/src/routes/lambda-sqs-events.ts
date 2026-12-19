@@ -223,8 +223,9 @@ export function createLambdaSqsEventRoutes(
       accumulate(result);
       if (result.hasMore) {
         const advancingCursor = result.nextCursor !== null;
-        const batchMadeProgress =
-          result.flushedGames > 0 || result.flushedReactions > 0 || result.skippedMissingGames > 0;
+        // Count only actual backlog reduction (cleared game markers or acknowledged reaction deltas)
+        // so persistent late-stage failures cannot reset stall tracking across traversals.
+        const batchMadeProgress = result.clearedGames > 0 || result.clearedReactions > 0;
         const retainedInBatch = result.failedGames > 0 || result.unclearedGames > 0;
         continuationQueued = await enqueueAsyncJobIfConfigured("watch_state_flush", "backlog", {
           delaySeconds: batchMadeProgress ? 2 : advancingCursor ? 5 : 15,
@@ -250,8 +251,7 @@ export function createLambdaSqsEventRoutes(
           }
           result = await flushDirtyWatchStateToPostgres(db, { afterGameId: cursor });
           accumulate(result);
-          const stepProgress =
-            result.flushedGames > 0 || result.flushedReactions > 0 || result.skippedMissingGames > 0;
+          const stepProgress = result.clearedGames > 0 || result.clearedReactions > 0;
           passProgress ||= stepProgress;
           const stepRetained = result.failedGames > 0 || result.unclearedGames > 0;
           cursor = result.nextCursor;

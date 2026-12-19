@@ -304,7 +304,15 @@ export function useWatchProgressTracking<C extends WatchCue>({
     const flush = (forceServer: boolean, keepalive: boolean, forceLocal = false) => {
       if (!dirty) return;
       const record = buildRecord();
-      if (!record) return;
+      if (!record) {
+        // Consume dirty state when a forced settlement intentionally produces no record
+        // (e.g. hiding a tab during the 5-second opening dead zone), so hidden playback
+        // reaching the end later cannot flush a stale completion on tick/pagehide/unmount.
+        if (forceServer) {
+          dirty = false;
+        }
+        return;
+      }
       const nowMs = Date.now();
       if (forceServer || forceLocal || nowMs - lastLocalFlushAt >= LOCAL_FLUSH_INTERVAL_MS) {
         writeSessionWatchProgress(record, sessionScope);
@@ -484,8 +492,11 @@ export function useWatchProgressTracking<C extends WatchCue>({
     const intervalId = window.setInterval(tick, 500);
     const onVisibility = () => {
       settleActivePlayback(performance.now(), !document.hidden);
-      if (document.hidden && dirty) {
-        flush(true, true);
+      if (document.hidden) {
+        if (dirty) {
+          flush(true, true);
+        }
+        dirty = false;
       }
     };
     const onPageHide = () => {

@@ -31,6 +31,13 @@ export interface CloudWatchGameStats {
   downReactionCount: number;
   statsVersion: number;
   updatedAtMs: number;
+  statsDirtyToken?: string | null;
+}
+
+export interface CloudDirtyStatsGame {
+  gameId: string;
+  dirtyAtMs: number;
+  dirtyToken: string;
 }
 
 export interface CloudMomentReactionWrite {
@@ -105,6 +112,8 @@ export interface CloudWatchStateTransport {
     tapCount: number;
   }>;
   listDirtyGames(limit?: number, afterGameId?: string): Promise<CloudDirtyWatchGame[]>;
+  listDirtyStatsGames?(limit?: number, afterGameId?: string): Promise<CloudDirtyStatsGame[]>;
+  clearDirtyStatsGameIfUnchanged?(gameId: string, flushedDirtyToken: string): Promise<boolean>;
   readGameStats(gameId: string): Promise<CloudWatchGameStats | null>;
   listGameReactions(gameId: string): Promise<CloudMomentReactionRecord[]>;
   listDirtyGameReactionsPage(
@@ -538,12 +547,13 @@ export function createAwsSigV4WatchStateTransport(
                     sk: { S: "STATS" },
                   },
                   UpdateExpression:
-                    "ADD viewCount :one, statsVersion :one SET gameId = :gameId, updatedAtMs = :updatedAtMs",
+                    "ADD viewCount :one, statsVersion :one SET gameId = :gameId, updatedAtMs = :updatedAtMs, statsDirtyToken = :dirtyToken",
                   ConditionExpression: "attribute_not_exists(updatedAtMs) OR updatedAtMs <= :updatedAtMs",
                   ExpressionAttributeValues: {
                     ":one": { N: "1" },
                     ":gameId": { S: gameId },
                     ":updatedAtMs": { N: String(statsUpdatedAtMs) },
+                    ":dirtyToken": { S: dirtyToken },
                   },
                 },
               },
@@ -561,6 +571,20 @@ export function createAwsSigV4WatchStateTransport(
                     ":nowMs": { N: String(statsUpdatedAtMs) },
                     ":dirtyToken": { S: dirtyToken },
                     ":true": { BOOL: true },
+                  },
+                },
+              },
+              {
+                Update: {
+                  TableName: config.tableName,
+                  Key: {
+                    pk: { S: "DIRTY_STATS" },
+                    sk: { S: gameId },
+                  },
+                  UpdateExpression: "SET dirtyAtMs = :nowMs, dirtyToken = :dirtyToken",
+                  ExpressionAttributeValues: {
+                    ":nowMs": { N: String(statsUpdatedAtMs) },
+                    ":dirtyToken": { S: dirtyToken },
                   },
                 },
               },
@@ -751,25 +775,42 @@ export function createAwsSigV4WatchStateTransport(
         let statsUpdateIndex = -1;
         if (upDelta !== 0 || downDelta !== 0) {
           statsUpdateIndex = transactItems.length;
-          transactItems.push({
-            Update: {
-              TableName: config.tableName,
-              Key: {
-                pk: { S: `GAME#${record.gameId}` },
-                sk: { S: "STATS" },
-              },
-              UpdateExpression:
-                "ADD upReactionCount :upDelta, downReactionCount :downDelta, statsVersion :one SET gameId = :gameId, updatedAtMs = :updatedAtMs",
-              ConditionExpression: "attribute_not_exists(updatedAtMs) OR updatedAtMs <= :updatedAtMs",
-              ExpressionAttributeValues: {
-                ":upDelta": { N: String(upDelta) },
-                ":downDelta": { N: String(downDelta) },
-                ":one": { N: "1" },
-                ":gameId": { S: record.gameId },
-                ":updatedAtMs": { N: String(statsUpdatedAtMs) },
+          transactItems.push(
+            {
+              Update: {
+                TableName: config.tableName,
+                Key: {
+                  pk: { S: `GAME#${record.gameId}` },
+                  sk: { S: "STATS" },
+                },
+                UpdateExpression:
+                  "ADD upReactionCount :upDelta, downReactionCount :downDelta, statsVersion :one SET gameId = :gameId, updatedAtMs = :updatedAtMs, statsDirtyToken = :dirtyToken",
+                ConditionExpression: "attribute_not_exists(updatedAtMs) OR updatedAtMs <= :updatedAtMs",
+                ExpressionAttributeValues: {
+                  ":upDelta": { N: String(upDelta) },
+                  ":downDelta": { N: String(downDelta) },
+                  ":one": { N: "1" },
+                  ":gameId": { S: record.gameId },
+                  ":updatedAtMs": { N: String(statsUpdatedAtMs) },
+                  ":dirtyToken": { S: dirtyToken },
+                },
               },
             },
-          });
+            {
+              Update: {
+                TableName: config.tableName,
+                Key: {
+                  pk: { S: "DIRTY_STATS" },
+                  sk: { S: record.gameId },
+                },
+                UpdateExpression: "SET dirtyAtMs = :nowMs, dirtyToken = :dirtyToken",
+                ExpressionAttributeValues: {
+                  ":nowMs": { N: String(statsUpdatedAtMs) },
+                  ":dirtyToken": { S: dirtyToken },
+                },
+              },
+            },
+          );
         }
 
         let capCheckIndex = -1;
@@ -916,6 +957,57 @@ export function createAwsSigV4WatchStateTransport(
       return out;
     },
 
+    async listDirtyStatsGames(limit = 100, afterGameId) {
+      const response = await ddbRequest<{ Items?: DdbItem[] }>("Query", {
+        TableName: config.tableName,
+        KeyConditionExpression: "pk = :pk",
+        ExpressionAttributeValues: {
+          ":pk": { S: "DIRTY_STATS" },
+        },
+        ConsistentRead: true,
+        Limit: Math.max(1, Math.min(200, limit)),
+        ...(afterGameId
+          ? {
+              ExclusiveStartKey: {
+                pk: { S: "DIRTY_STATS" },
+                sk: { S: afterGameId },
+              },
+            }
+          : {}),
+      });
+      const out: CloudDirtyStatsGame[] = [];
+      for (const item of response.Items ?? []) {
+        const gameId = readStr(item, "sk");
+        const dirtyAtMs = readNum(item, "dirtyAtMs");
+        const dirtyToken = readStr(item, "dirtyToken");
+        if (!gameId || dirtyAtMs === null || !dirtyToken) continue;
+        out.push({ gameId, dirtyAtMs, dirtyToken });
+      }
+      return out;
+    },
+
+    async clearDirtyStatsGameIfUnchanged(gameId, flushedDirtyToken) {
+      try {
+        await ddbRequest("DeleteItem", {
+          TableName: config.tableName,
+          Key: {
+            pk: { S: "DIRTY_STATS" },
+            sk: { S: gameId },
+          },
+          ConditionExpression: "dirtyToken = :flushedDirtyToken",
+          ExpressionAttributeValues: {
+            ":flushedDirtyToken": { S: flushedDirtyToken },
+          },
+        });
+        return true;
+      } catch (error) {
+        if (error instanceof DynamoWatchError && error.isConditionalCheckFailed) {
+          return false;
+        }
+        throw error;
+      }
+    },
+
     async readGameStats(gameId) {
       const response = await ddbRequest<{ Item?: DdbItem }>("GetItem", {
         TableName: config.tableName,
@@ -926,6 +1018,7 @@ export function createAwsSigV4WatchStateTransport(
         ConsistentRead: true,
       });
       if (!response.Item) return null;
+      const statsDirtyToken = readStr(response.Item, "statsDirtyToken");
       return {
         gameId,
         viewCount: Math.max(0, Math.round(readNum(response.Item, "viewCount") ?? 0)),
@@ -933,6 +1026,7 @@ export function createAwsSigV4WatchStateTransport(
         downReactionCount: Math.max(0, Math.round(readNum(response.Item, "downReactionCount") ?? 0)),
         statsVersion: Math.max(0, Math.round(readNum(response.Item, "statsVersion") ?? 0)),
         updatedAtMs: Math.max(0, Math.round(readNum(response.Item, "updatedAtMs") ?? 0)),
+        ...(statsDirtyToken !== null ? { statsDirtyToken } : {}),
       };
     },
 
@@ -1048,6 +1142,13 @@ export function createAwsSigV4WatchStateTransport(
         Key: {
           pk: { S: `GAME#${gameId}` },
           sk: { S: "STATS" },
+        },
+      });
+      await ddbRequest("DeleteItem", {
+        TableName: config.tableName,
+        Key: {
+          pk: { S: "DIRTY_STATS" },
+          sk: { S: gameId },
         },
       });
       await ddbRequest("DeleteItem", {

@@ -1229,14 +1229,15 @@ describe("MomentReactions and GameCard progress bar markup", () => {
         ["up", 2, 3, 5],
       ]);
 
-      // WP-09: Hidden replay reaching natural completion MUST NOT overwrite newer progress from another tab,
-      // and restoring visibility MUST NOT replay that hidden terminal transition as a fresh completion.
-      clearAuthToken();
+      // WP-09: Authenticated tab hidden during the opening 5-second dead zone (where forced visibility
+      // flush intentionally returns null) MUST consume dirty state so hidden playback advancing to
+      // natural end NEVER overwrites Tab 2's foreground progress on visible tick, pagehide, or unmount.
+      setAuthToken(userAJwt);
       let hiddenPutCount = 0;
       globalThis.fetch = Object.assign(
-        async (input: string | URL | Request) => {
+        async (input: string | URL | Request, init?: RequestInit) => {
           const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-          if (url.includes("/api/watch/progress/g-hidden-end")) {
+          if (url.includes("/api/watch/progress/g-hidden-end") && init?.method === "PUT") {
             hiddenPutCount += 1;
           }
           return new Response(JSON.stringify({ ok: true }), { status: 200 });
@@ -1283,10 +1284,11 @@ describe("MomentReactions and GameCard progress bar markup", () => {
       await act(async () => {
         root.render(<HiddenEndHarness />);
       });
-      // Visible playback for 2 seconds, then switch away (hide Tab 1).
+      // Visible playback for 1.5s inside the 5s opening dead zone (dirty via cue-0 playback, buildRecord() -> null),
+      // then switch away (hide Tab 1).
       await act(async () => {
         hiddenDir.play();
-        advanceClock(2000);
+        advanceClock(1500);
         await Promise.resolve();
       });
       Object.defineProperty(document, "hidden", { configurable: true, value: true });
@@ -1294,8 +1296,8 @@ describe("MomentReactions and GameCard progress bar markup", () => {
         document.dispatchEvent(new Event("visibilitychange"));
         await Promise.resolve();
       });
-      // Tab 2 (foreground) writes newer resumable progress while Tab 1 is hidden.
-      const tab2Timestamp = Date.now() + 5_000;
+      // Tab 2 (foreground) writes realistic resumable progress at Date.now() while Tab 1 is hidden.
+      const tab2Timestamp = Date.now();
       writeLocalWatchProgress(
         makeRecord({
           gameId: "g-hidden-end",
@@ -1306,7 +1308,7 @@ describe("MomentReactions and GameCard progress bar markup", () => {
           progressRatio: 0.15,
           updatedAtMs: tab2Timestamp,
         }),
-        "anon",
+        "user:user-a",
       );
       hiddenPutCount = 0;
       // Tab 1's hidden director reaches natural completion.
@@ -1317,26 +1319,30 @@ describe("MomentReactions and GameCard progress bar markup", () => {
       });
       expect(hiddenDir.getSnapshot().endedNaturally).toBe(true);
       expect(hiddenPutCount).toBe(0);
-      expect(readLocalWatchProgress("g-hidden-end", "anon")).toMatchObject({
+      expect(readLocalWatchProgress("g-hidden-end", "user:user-a")).toMatchObject({
         cueKey: "hc-0",
         elapsedMs: 1234,
         completed: false,
         updatedAtMs: tab2Timestamp,
       });
-      // Returning to Tab 1 MUST NOT replay the hidden completion as a fresh write.
+      // Returning to Tab 1 + waiting past a visible 500ms interval tick + pagehide + unmount
+      // MUST NOT overwrite local or server progress with a stale hidden completion.
       Object.defineProperty(document, "hidden", { configurable: true, value: false });
       await act(async () => {
         document.dispatchEvent(new Event("visibilitychange"));
-        await Promise.resolve();
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        window.dispatchEvent(new Event("pagehide"));
+        root.render(<div />);
         await Promise.resolve();
       });
       expect(hiddenPutCount).toBe(0);
-      expect(readLocalWatchProgress("g-hidden-end", "anon")).toMatchObject({
+      expect(readLocalWatchProgress("g-hidden-end", "user:user-a")).toMatchObject({
         cueKey: "hc-0",
         elapsedMs: 1234,
         completed: false,
         updatedAtMs: tab2Timestamp,
       });
+      clearAuthToken();
 
       // WP-03: Mounted DramaticReplayViewer remounts and applies the next viewer's resume target
       // on A -> B switch (with existing sessionStorage progress) AND A -> anonymous logout so
@@ -1611,6 +1617,273 @@ describe("MomentReactions and GameCard progress bar markup", () => {
           assert.equal(wolfReaction.properties.audience, "mystery");
           assert.equal(wolfReaction.properties.watch_mode, "live");
 
+          await dom.close();
+          process.exit(0);
+        `,
+      ],
+      { cwd: resolve(import.meta.dir, "../.."), stdout: "pipe", stderr: "pipe" },
+    );
+    expect(result.stderr.toString()).toBe("");
+    expect(result.exitCode).toBe(0);
+  });
+
+  test("Werewolf account switch ignores previous account's audience-switch history.replaceState URL and resumes incoming account's saved position", () => {
+    const result = Bun.spawnSync(
+      [
+        process.execPath,
+        "-e",
+        `
+          import { mock } from "bun:test";
+          import { strict as assert } from "node:assert";
+          import { Window } from "happy-dom";
+
+          const dom = new Window({ url: "http://localhost/games/wolf-switch-slug/replay" });
+          for (const name of ["window", "document", "navigator", "localStorage", "sessionStorage", "HTMLElement", "Element", "Node", "Event", "CustomEvent", "history", "location", "matchMedia", "ResizeObserver", "IntersectionObserver"]) {
+            Object.defineProperty(globalThis, name, { configurable: true, value: name === "window" ? dom : dom[name] });
+          }
+          globalThis.requestAnimationFrame = (cb) => setTimeout(() => cb(Date.now()), 16);
+          globalThis.cancelAnimationFrame = (id) => clearTimeout(id);
+
+          mock.module("next/navigation", () => ({
+            useRouter: () => ({ push: () => {}, replace: () => {} }),
+            usePathname: () => "/games/wolf-switch-slug/replay",
+            useSearchParams: () => new URLSearchParams(""),
+          }));
+          mock.module("next/link", () => ({
+            default: ({ href, children, ...rest }) => createElement("a", { href, ...rest }, children),
+            useLinkStatus: () => ({ pending: false }),
+          }));
+          mock.module("@/lib/product-analytics", () => ({
+            analyticsActive: () => false,
+            analyticsTelemetryActive: () => false,
+            getConversionSessionId: () => undefined,
+            captureRequestFailure: () => {},
+            markReportedRequest: () => {},
+            analyticsOperation: () => null,
+            measureProductRequest: (_op, request) => request(),
+            subscribeAnalyticsActivity: () => () => {},
+            captureProductEvent: () => {},
+          }));
+
+          const makeJwt = (sub) => {
+            const h = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
+            const p = Buffer.from(JSON.stringify({ sub, exp: Math.floor(Date.now() / 1000) + 3600 })).toString("base64url");
+            return h + "." + p + ".sig";
+          };
+          const jwtA = makeJwt("wolf-user-a");
+          const jwtB = makeJwt("wolf-user-b");
+
+          const players = [{ id: "p1", name: "Ada", avatarUrl: null, personaKey: null, alive: true }];
+          const makeWindow = (audience, fromCursor) => {
+            const moments = [1, 2].map((cursor) => ({
+              cursor,
+              entry: {
+                kind: "speech",
+                day: cursor,
+                actorId: "p1",
+                audience: "public",
+                text: audience.toUpperCase() + "_SPEECH_CURSOR_" + cursor,
+                cue: null,
+              },
+              snapshot: {
+                gameId: "wolf-switch-id",
+                rulesVersion: 14,
+                preset: "one_wolf",
+                audience,
+                day: cursor,
+                maxDays: 5,
+                phase: "day",
+                discussion: null,
+                cursor,
+                players,
+                outcome: null,
+              },
+              chapterId: "day:" + cursor,
+              sceneId: "scene:" + cursor,
+              mediaKey: null,
+            }));
+            return {
+              gameId: "wolf-switch-id",
+              slug: "wolf-switch-slug",
+              status: "completed",
+              audience,
+              rulesVersion: 14,
+              publicationCutoff: "2026-10-06T00:00:00.000Z",
+              latestCursor: 2,
+              fromCursor,
+              throughCursor: 2,
+              players: players.map((p) => ({ ...p, personality: "", backstory: "" })),
+              moments,
+              navigation: [],
+              playback: [1, 2].map((cursor) => ({
+                cursor,
+                steps: 1,
+                durationsMs: [4000],
+                keys: ["wolf-switch-id:" + audience + ":" + cursor],
+              })),
+              media: {},
+            };
+          };
+
+          const watchRequests = [];
+          globalThis.fetch = async (input) => {
+            const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            if (url.includes("/api/watch/progress/wolf-switch-id")) {
+              // Simulate Account B's server-saved progress (no local/session storage so
+              // WerewolfEntryLoaded transitions through GameEntryLoading and remounts WerewolfViewer).
+              return new Response(JSON.stringify({
+                progress: {
+                  gameId: "wolf-switch-id",
+                  gameKind: "werewolf",
+                  cueKey: "wolf-switch-id:mystery:1",
+                  elapsedMs: 1500,
+                  canonicalSequence: null,
+                  cursor: 1,
+                  audience: "mystery",
+                  progressRatio: 0.1,
+                  completed: false,
+                  followingLive: false,
+                  updatedAtMs: Date.now(),
+                },
+              }), {
+                status: 200,
+                headers: { "Content-Type": "application/json" },
+              });
+            }
+            if (url.includes("/audio") || url.includes("/voice")) {
+              return new Response(JSON.stringify({ status: "none", segments: [] }), {
+                status: 200,
+                headers: { "Content-Type": "application/json" },
+              });
+            }
+            if (url.includes("/watch")) {
+              watchRequests.push(url);
+              const parsed = new URL(url, "http://localhost");
+              const aud = parsed.searchParams.get("audience") || "mystery";
+              const from = Number(parsed.searchParams.get("fromCursor") || "1");
+              return new Response(JSON.stringify(makeWindow(aud, from)), {
+                status: 200,
+                headers: { "Content-Type": "application/json" },
+              });
+            }
+            if (url.includes("/position")) {
+              return new Response(JSON.stringify({ cursor: 2, key: "wolf-switch-id:omniscient:2" }), {
+                status: 200,
+                headers: { "Content-Type": "application/json" },
+              });
+            }
+            return new Response(JSON.stringify({ ok: true }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          };
+
+          const { createElement } = await import("react");
+          const { render, act, cleanup, waitFor } = await import("@testing-library/react");
+          const { QueryClient, QueryClientProvider } = await import("@tanstack/react-query");
+          const { setAuthToken } = await import("./src/lib/api");
+          const { writeSessionWatchProgress } = await import("./src/lib/watch-progress");
+          const { InfluenceAuthContext } = await import("./src/hooks/use-auth");
+          const { WerewolfEntry } = await import("./src/components/games/werewolf/werewolf-entry");
+
+          // Account A saved at cursor 2 (mystery); Account B has ONLY server-saved progress
+          // at cursor 1 (mystery) so switching to B forces WerewolfViewer unmount + remount.
+          writeSessionWatchProgress({
+            gameId: "wolf-switch-id",
+            gameKind: "werewolf",
+            cueKey: "wolf-switch-id:mystery:2",
+            elapsedMs: 1500,
+            canonicalSequence: null,
+            cursor: 2,
+            audience: "mystery",
+            progressRatio: 0.7,
+            completed: false,
+            followingLive: false,
+            updatedAtMs: Date.now() - 1000,
+          }, "user:wolf-user-a");
+
+          const testAuth = {
+            ready: true,
+            authenticated: true,
+            account: null,
+            tokenClaims: null,
+            hydrationError: false,
+            refresh: async () => {},
+            openSignIn: () => {},
+            signOut: async () => {},
+          };
+
+          setAuthToken(jwtA);
+          const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+          const initialGame = {
+            id: "wolf-switch-id",
+            slug: "wolf-switch-slug",
+            gameKind: "werewolf",
+            status: "completed",
+            visibility: "public",
+            started: true,
+            playerCount: 6,
+            modelLabel: "test",
+            preset: "one_wolf",
+            players: [],
+            episode: { title: "Wolf Test", description: "desc" },
+          };
+
+          // Mount WerewolfEntry (generic replay without ?audience=) as Account A.
+          let view;
+          await act(async () => {
+            view = render(
+              createElement(
+                QueryClientProvider,
+                { client: queryClient },
+                createElement(
+                  InfluenceAuthContext.Provider,
+                  { value: testAuth },
+                  createElement(WerewolfEntry, {
+                    slug: "wolf-switch-slug",
+                    replay: true,
+                    initialGame,
+                  }),
+                ),
+              ),
+            );
+          });
+          await waitFor(() => {
+            const text = view.container.textContent || "";
+            assert.ok(text.includes("MYSTERY_SPEECH_CURSOR_2"), "Expected Account A cursor 2, got: " + text);
+          });
+          // Simulate Account A switching audiences (which mutates window.location.search via history.replaceState
+          // with Account A's cursor 2 cue URL).
+          window.history.replaceState(
+            window.history.state,
+            "",
+            "/games/wolf-switch-slug/replay/omniscient?cursor=2&cue=wolf-switch-id%3Aomniscient%3A2&t=1.5",
+          );
+          assert.ok(window.location.search.includes("cue=wolf-switch-id"));
+
+          // Switch to Account B -> WerewolfEntry keeps frozen original entryShare (no explicit cue link)
+          // even across WerewolfViewer unmount/remount while loading Account B's server progress,
+          // and mounts Account B's session at Account B's saved cursor 1 (mystery), NOT Account A's cursor 2 omniscient URL!
+          watchRequests.length = 0;
+          await act(async () => {
+            setAuthToken(jwtB);
+            window.dispatchEvent(new dom.Event("auth:session-ready"));
+            await Promise.resolve();
+            await Promise.resolve();
+          });
+          await waitFor(() => {
+            const text = view.container.textContent || "";
+            assert.ok(text.includes("MYSTERY_SPEECH_CURSOR_1"), "Expected Account B cursor 1, got: " + text);
+          });
+          const stage = view.container.querySelector("[data-werewolf-stage]");
+          assert.equal(stage?.getAttribute("data-cursor"), "1");
+          assert.ok(watchRequests.some((u) => u.includes("audience=mystery")));
+          assert.ok(!watchRequests.some((u) => u.includes("audience=omniscient")));
+          assert.ok(!(view.container.textContent || "").includes("OMNISCIENT_SPEECH_CURSOR_2"));
+          assert.ok(!(view.container.textContent || "").includes("MYSTERY_SPEECH_CURSOR_2"));
+
+          await act(async () => cleanup());
+          queryClient.clear();
           await dom.close();
           process.exit(0);
         `,

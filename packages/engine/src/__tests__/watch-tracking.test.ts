@@ -5,6 +5,7 @@ import {
   parseWatchMomentReactionPayload,
   parseWatchProgressPayload,
   parseWatchViewPayload,
+  reconcileReactionSessionWrite,
   requiredActiveSecondsForView,
 } from "../watch-tracking";
 
@@ -297,5 +298,77 @@ describe("watch-tracking contract", () => {
         clientRunTapCount: 1,
       }),
     ).toBeNull();
+  });
+
+  test("reconciles cross-session sentiment flips in forward/reverse order and prevents post-flip tap resurrection", () => {
+    // SF-16 / UC-11: Pre-existing session A up x4; session B flips down (run 1) -> up (run 2, 1 tap).
+    const initialA = reconcileReactionSessionWrite(null, {
+      sentiment: "up",
+      tapCount: 4,
+      clientSessionId: "sess-A",
+      clientSeq: 1,
+      clientRunId: 1,
+      clientRunTapCount: 4,
+    });
+    expect(initialA).toMatchObject({ ignored: false, sentiment: "up", tapCount: 4 });
+
+    // Forward order: B seq 1 (down, run 1) -> B seq 2 (up, run 2, 1 tap) => up x1
+    const fwdB1 = reconcileReactionSessionWrite(initialA, {
+      sentiment: "down",
+      tapCount: 1,
+      clientSessionId: "sess-B",
+      clientSeq: 1,
+      clientRunId: 1,
+      clientRunTapCount: 1,
+    });
+    const fwdB2 = reconcileReactionSessionWrite(fwdB1, {
+      sentiment: "up",
+      tapCount: 1,
+      clientSessionId: "sess-B",
+      clientSeq: 2,
+      clientRunId: 2,
+      clientRunTapCount: 1,
+    });
+    expect(fwdB2).toMatchObject({ ignored: false, sentiment: "up", tapCount: 1 });
+
+    // Reverse order: B seq 2 (up, run 2, 1 tap) arrives first, then delayed B seq 1 => MUST ALSO be up x1!
+    const revB2 = reconcileReactionSessionWrite(initialA, {
+      sentiment: "up",
+      tapCount: 1,
+      clientSessionId: "sess-B",
+      clientSeq: 2,
+      clientRunId: 2,
+      clientRunTapCount: 1,
+    });
+    expect(revB2).toMatchObject({ ignored: false, sentiment: "up", tapCount: 1 });
+    const revB1 = reconcileReactionSessionWrite(revB2, {
+      sentiment: "down",
+      tapCount: 1,
+      clientSessionId: "sess-B",
+      clientSeq: 1,
+      clientRunId: 1,
+      clientRunTapCount: 1,
+    });
+    expect(revB1).toMatchObject({ ignored: true, sentiment: "up", tapCount: 1 });
+
+    // SF-17 / UC-12 / AC-05: A up x4 (run 1, seq 1) -> B down x1 (run 1, seq 1) -> A +1 up (run 1, runTapCount 5, seq 2)
+    // MUST result in up x1 (only the unseen delta after B's flip, never restoring A's pre-flip 4 taps).
+    const afterBFlip = reconcileReactionSessionWrite(initialA, {
+      sentiment: "down",
+      tapCount: 1,
+      clientSessionId: "sess-B",
+      clientSeq: 1,
+      clientRunId: 1,
+      clientRunTapCount: 1,
+    });
+    const afterAContinue = reconcileReactionSessionWrite(afterBFlip, {
+      sentiment: "up",
+      tapCount: 1,
+      clientSessionId: "sess-A",
+      clientSeq: 2,
+      clientRunId: 1,
+      clientRunTapCount: 5,
+    });
+    expect(afterAContinue).toMatchObject({ ignored: false, sentiment: "up", tapCount: 1 });
   });
 });

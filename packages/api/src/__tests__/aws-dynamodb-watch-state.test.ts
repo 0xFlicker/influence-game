@@ -123,7 +123,10 @@ function createFakeDynamoFetch(
       };
     }
     if (vals[":capTtl"]) existing.ttl = vals[":capTtl"];
-    if (vals[":dirtyToken"]) existing.dirtyToken = vals[":dirtyToken"];
+    if (vals[":dirtyToken"]) {
+      if (expr.includes("statsDirtyToken = :dirtyToken")) existing.statsDirtyToken = vals[":dirtyToken"];
+      else existing.dirtyToken = vals[":dirtyToken"];
+    }
     if (expr.includes("ADD upReactionCount :upDelta, downReactionCount :downDelta")) {
       existing.upReactionCount = {
         N: String(Number(existing.upReactionCount?.N ?? 0) + Number(vals[":upDelta"]?.N ?? 0)),
@@ -587,7 +590,7 @@ describe("DynamoDB watch state transport", () => {
     ).toEqual({ sentiment: "down", tapCount: 2 });
 
     const stats = await transport.readGameStats("g1");
-    expect(stats).toEqual({
+    expect(stats).toMatchObject({
       gameId: "g1",
       viewCount: 2,
       upReactionCount: 0,
@@ -1300,5 +1303,49 @@ describe("DynamoDB watch state transport", () => {
         clientRunTapCount: 1,
       }),
     ).toEqual({ sentiment: "down", tapCount: 1 });
+
+    // SF-17 / AC-05: tab-A sends 1 new up tap (run 1, runTapCount 3, seq 3) AFTER tab-B flipped to down -> up x1 (delta only!).
+    expect(
+      await transport.recordMomentReaction({
+        ...interleaveRx,
+        sentiment: "up",
+        tapCount: 1,
+        clientSessionId: "tab-A",
+        clientSeq: 3,
+        clientRunId: 1,
+        clientRunTapCount: 3,
+      }),
+    ).toEqual({ sentiment: "up", tapCount: 1 });
+
+    // SF-16 / UC-11: Reverse delivery of tab-C's flip (down run 1 -> up run 2 tap 1) against pre-existing up x3 -> up x1!
+    const revFlipRx = { ...baseRx, gameId: "g-revflip", cueHash: "ch-rf" };
+    await transport.recordMomentReaction({
+      ...revFlipRx,
+      sentiment: "up",
+      tapCount: 3,
+      clientSessionId: "tab-init",
+      clientSeq: 1,
+      clientRunId: 1,
+      clientRunTapCount: 3,
+    });
+    expect(
+      await transport.recordMomentReaction({
+        ...revFlipRx,
+        sentiment: "up",
+        tapCount: 1,
+        clientSessionId: "tab-C",
+        clientSeq: 2,
+        clientRunId: 2,
+        clientRunTapCount: 1,
+      }),
+    ).toEqual({ sentiment: "up", tapCount: 1 });
+
+    // AC-04: DIRTY_STATS partition tracks aggregate mutations independently and clears conditionally by token.
+    const dirtyStats = await transport.listDirtyStatsGames!(50);
+    const monoDirtyStats = dirtyStats.find((d) => d.gameId === "g-mono-ts");
+    expect(monoDirtyStats).toBeDefined();
+    expect(await transport.clearDirtyStatsGameIfUnchanged!("g-mono-ts", "wrong-token")).toBe(false);
+    expect(await transport.clearDirtyStatsGameIfUnchanged!("g-mono-ts", monoDirtyStats!.dirtyToken)).toBe(true);
+    expect((await transport.listDirtyStatsGames!(50)).some((d) => d.gameId === "g-mono-ts")).toBe(false);
   });
 });

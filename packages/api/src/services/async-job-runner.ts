@@ -1491,8 +1491,9 @@ export async function executeAsyncJob(
 
       const outcome = await flushDirtyWatchStateToPostgres(db, { afterGameId });
       const advancingCursor = outcome.nextCursor !== null;
-      const batchMadeProgress =
-        outcome.flushedGames > 0 || outcome.flushedReactions > 0 || outcome.skippedMissingGames > 0;
+      // Count only actual backlog reduction (cleared game markers or acknowledged reaction deltas)
+      // so persistent late-stage cleanup/acknowledgement failures never reset stall tracking.
+      const batchMadeProgress = outcome.clearedGames > 0 || outcome.clearedReactions > 0;
       const retainedInBatch = outcome.failedGames > 0 || outcome.unclearedGames > 0;
       const passProgress = prevPassProgress || batchMadeProgress;
       const needsWrap = !advancingCursor && prevWrapRequired && afterGameId !== null;

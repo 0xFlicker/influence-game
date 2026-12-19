@@ -30,18 +30,12 @@ import { getPersonaLabel } from "@/lib/personas";
 import { agentProfileHref } from "@/components/agent-profile-link";
 import { getWerewolfLobby, fillWerewolfLobby, joinWerewolfLobby, leaveWerewolfLobby, startWerewolfLobby, stopWerewolf, type WerewolfLobbyData } from "@/lib/werewolf-api";
 import { WerewolfWatchChoices } from "./werewolf-watch-choices";
-import { useInitialWatchProgress, useWatchViewerScope } from "@/components/watch/use-watch-tracking";
+import { useInitialWatchProgress } from "@/components/watch/use-watch-tracking";
+import { useReplayShare } from "@/components/watch/use-replay-share";
 
 const WerewolfViewer = dynamic(() => import("./werewolf-viewer").then(module => module.WerewolfViewer), { loading: () => <GameEntryLoading /> });
 
-export function WerewolfEntry({
-  slug,
-  audience,
-  replay = false,
-  startCursor,
-  initialGame,
-  initialMedia,
-}: {
+export function WerewolfEntry(props: {
   slug: string;
   audience?: WerewolfAudience;
   replay?: boolean;
@@ -49,6 +43,29 @@ export function WerewolfEntry({
   initialGame?: WerewolfLobbyData;
   initialMedia?: PublicPostgameMediaResponse;
 }) {
+  const entryShare = useReplayShare(Boolean(props.replay));
+  if (props.replay && !entryShare.ready) return <GameEntryLoading />;
+  return <WerewolfEntryLoaded key={`${props.slug}:${Boolean(props.replay)}:${props.audience ?? ""}`} {...props} entryShare={entryShare} />;
+}
+
+function WerewolfEntryLoaded({
+  slug,
+  audience,
+  replay = false,
+  startCursor,
+  initialGame,
+  initialMedia,
+  entryShare,
+}: {
+  slug: string;
+  audience?: WerewolfAudience;
+  replay?: boolean;
+  startCursor?: number;
+  initialGame?: WerewolfLobbyData;
+  initialMedia?: PublicPostgameMediaResponse;
+  entryShare: ReturnType<typeof useReplayShare>;
+}) {
+  const [frozenEntryShare] = useState(() => entryShare);
   const query = useQuery({ queryKey: ["werewolf-lobby", slug], queryFn: ({ signal }) => getWerewolfLobby(slug, signal),
     initialData: initialGame, staleTime: initialGame ? 5_000 : 0,
     refetchInterval: state => state.state.data?.status === "waiting" ? 5_000 : false, retry: false });
@@ -60,7 +77,6 @@ export function WerewolfEntry({
   const intent = useRef<boolean | null>(null);
   const [autoplay, setAutoplay] = useState(false);
 
-  const viewerScope = useWatchViewerScope();
   const shouldResolveSavedAudience = Boolean(
     replay && !audience && game && game.status !== "waiting" && !(game.status === "cancelled" && !game.started),
   );
@@ -68,7 +84,7 @@ export function WerewolfEntry({
     game?.id,
     shouldResolveSavedAudience,
     game?.status === "in_progress",
-    false,
+    Boolean(frozenEntryShare.state || startCursor !== undefined),
   );
   const preferredSavedAudience: WerewolfAudience | null =
     savedWatchPreference.decision.kind === "session" || savedWatchPreference.decision.kind === "singleton"
@@ -113,13 +129,14 @@ export function WerewolfEntry({
     : <GameEntryLoading />;
   if (game.status === "waiting") return <WerewolfWaitingGame game={game} refresh={async () => { const result = await query.refetch(); if (result.error) throw result.error; }} refreshError={query.error?.message} />;
   if (game.status === "cancelled" && !game.started) return <GameSiteEntry><div className="mx-auto max-w-3xl p-8"><Link href="/games">← All games</Link><h1 className="mt-8 text-3xl">This game was stopped.</h1></div></GameSiteEntry>;
-  if (replay && audience) return <WerewolfViewer key={`${slug}:${viewerScope}`} gameId={game.id} initialStatus={game.status} slug={slug} title={game.episode?.title} audience={audience} startCursor={startCursor} />;
+  if (replay && audience) return <WerewolfViewer key={slug} initialShare={frozenEntryShare} gameId={game.id} initialStatus={game.status} slug={slug} title={game.episode?.title} audience={audience} startCursor={startCursor} />;
   if (replay && !audience) {
     if (!savedWatchPreference.ready) return <GameEntryLoading />;
     if (preferredSavedAudience) {
       return (
         <WerewolfViewer
-          key={`${slug}:${viewerScope}:${preferredSavedAudience}`}
+          key={slug}
+          initialShare={frozenEntryShare}
           gameId={game.id}
           initialStatus={game.status}
           initialWatchDecision={savedWatchPreference.decision}

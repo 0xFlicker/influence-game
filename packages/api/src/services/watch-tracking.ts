@@ -721,6 +721,7 @@ export interface WatchStateFlushResult {
   flushedReactions: number;
   skippedMissingGames: number;
   clearedGames: number;
+  clearedReactions: number;
   unclearedGames: number;
   failedGames: number;
   remainingDirty: number;
@@ -768,6 +769,7 @@ export async function flushDirtyWatchStateToPostgres(
       flushedReactions: 0,
       skippedMissingGames: 0,
       clearedGames: 0,
+      clearedReactions: 0,
       unclearedGames: 0,
       failedGames: 0,
       remainingDirty: 0,
@@ -787,6 +789,7 @@ export async function flushDirtyWatchStateToPostgres(
       flushedReactions: 0,
       skippedMissingGames: 0,
       clearedGames: 0,
+      clearedReactions: 0,
       unclearedGames: 0,
       failedGames: 0,
       remainingDirty: 0,
@@ -810,13 +813,13 @@ export async function flushDirtyWatchStateToPostgres(
   let flushedReactions = 0;
   let skippedMissingGames = 0;
   let clearedGames = 0;
+  let clearedReactions = 0;
   let failedGames = 0;
   let unclearedInBatch = 0;
 
   for (const dirty of dirtyGames) {
     try {
       if (!existingGameIds.has(dirty.gameId)) {
-        skippedMissingGames++;
         await transport.deleteOrphanGameWatchData(dirty.gameId);
         const cleared = await transport.clearDirtyGameIfUnchanged(
           dirty.gameId,
@@ -824,6 +827,7 @@ export async function flushDirtyWatchStateToPostgres(
           dirty.dirtyRevision,
           dirty.dirtyToken,
         );
+        skippedMissingGames++;
         if (cleared) clearedGames++;
         else unclearedInBatch++;
         continue;
@@ -853,6 +857,9 @@ export async function flushDirtyWatchStateToPostgres(
             },
             where: sql`${schema.gameWatchStats.statsVersion} <= ${stats.statsVersion}`,
           });
+        if (stats.statsDirtyToken && transport.clearDirtyStatsGameIfUnchanged) {
+          await transport.clearDirtyStatsGameIfUnchanged(dirty.gameId, stats.statsDirtyToken);
+        }
       }
 
       let reactionsDrained = !dirty.hasReactions || includeReactions;
@@ -938,9 +945,9 @@ export async function flushDirtyWatchStateToPostgres(
                   },
                   where: sql`${schema.watchMomentReactions.cloudVersion} < ${reaction.version} OR (${schema.watchMomentReactions.cloudVersion} = ${reaction.version} AND ${schema.watchMomentReactions.updatedAtMs} <= ${reaction.updatedAtMs})`,
                 });
-              flushedReactions++;
             }
           });
+          flushedReactions += page.items.length;
 
           for (const reaction of page.items) {
             const removed = await transport.clearDirtyGameReactionIfUnchanged(
@@ -949,7 +956,9 @@ export async function flushDirtyWatchStateToPostgres(
               reaction.viewerKeyHash,
               reaction.version,
             );
-            if (!removed) {
+            if (removed) {
+              clearedReactions++;
+            } else {
               reactionsDrained = false;
             }
           }
@@ -991,6 +1000,7 @@ export async function flushDirtyWatchStateToPostgres(
     flushedReactions,
     skippedMissingGames,
     clearedGames,
+    clearedReactions,
     unclearedGames: unclearedInBatch,
     failedGames,
     remainingDirty,
@@ -1002,24 +1012,89 @@ export async function flushDirtyWatchStateToPostgres(
 
 /**
  * Best-effort aggregate stats flush used by admin listings before SQL sorting by
- * view count. Walks paginated `DIRTY_GAME` pages in lightweight stats-only mode so
- * high-view games past the first 50 dirty markers are still synchronized before
- * ranking without delaying the admin request on reaction delta pages.
+ * view count. Prefers the dedicated `DIRTY_STATS` partition (which clears per game
+ * immediately upon aggregate sync, independent of pending `DIRTY_REACTIONS`), and
+ * walks all remaining pages with no arbitrary 2,000-game cutoff so every pending
+ * aggregate is synchronized before authoritative SQL ranking.
  */
 export async function flushDirtyWatchStatsForAdminBestEffort(
   db: DrizzleDB,
-  options: { limit?: number; maxPages?: number; transport?: CloudWatchStateTransport | null } = {},
+  options: { limit?: number; transport?: CloudWatchStateTransport | null } = {},
 ): Promise<void> {
-  const pageSize = options.limit ?? 100;
-  const maxPages = Math.max(1, options.maxPages ?? 20);
+  const pageSize = Math.max(1, Math.min(199, options.limit ?? 100));
+  const transport = options.transport !== undefined
+    ? options.transport
+    : resolveCloudWatchStateTransport();
+  if (!transport) return;
+
   try {
+    if (transport.listDirtyStatsGames && transport.clearDirtyStatsGameIfUnchanged) {
+      let cursor: string | undefined;
+      while (true) {
+        const listed = await transport.listDirtyStatsGames(pageSize + 1, cursor);
+        if (listed.length === 0) break;
+        const pageItems = listed.slice(0, pageSize);
+        const hasMore = listed.length > pageSize;
+        const ids = pageItems.map((entry) => entry.gameId);
+        const existingRows = await db
+          .select({ id: schema.games.id })
+          .from(schema.games)
+          .where(inArray(schema.games.id, ids));
+        const existingSet = new Set(existingRows.map((row) => row.id));
+
+        for (const entry of pageItems) {
+          try {
+            if (!existingSet.has(entry.gameId)) {
+              await transport.clearDirtyStatsGameIfUnchanged(entry.gameId, entry.dirtyToken);
+              continue;
+            }
+            const stats = await transport.readGameStats(entry.gameId);
+            if (stats) {
+              const updatedAtIso = new Date(stats.updatedAtMs || entry.dirtyAtMs).toISOString();
+              await db
+                .insert(schema.gameWatchStats)
+                .values({
+                  gameId: entry.gameId,
+                  viewCount: stats.viewCount,
+                  upReactionCount: stats.upReactionCount,
+                  downReactionCount: stats.downReactionCount,
+                  statsVersion: stats.statsVersion,
+                  updatedAt: updatedAtIso,
+                })
+                .onConflictDoUpdate({
+                  target: schema.gameWatchStats.gameId,
+                  set: {
+                    viewCount: sql`GREATEST(${schema.gameWatchStats.viewCount}, ${stats.viewCount})`,
+                    upReactionCount: stats.upReactionCount,
+                    downReactionCount: stats.downReactionCount,
+                    statsVersion: stats.statsVersion,
+                    updatedAt: sql`GREATEST(${schema.gameWatchStats.updatedAt}, ${updatedAtIso})`,
+                  },
+                  where: sql`${schema.gameWatchStats.statsVersion} <= ${stats.statsVersion}`,
+                });
+            }
+            await transport.clearDirtyStatsGameIfUnchanged(entry.gameId, entry.dirtyToken);
+          } catch (error) {
+            console.warn(
+              "[watch-tracking] Failed to flush dirty stats for game:",
+              entry.gameId,
+              error instanceof Error ? error.message : String(error),
+            );
+          }
+        }
+        if (!hasMore) break;
+        cursor = pageItems[pageItems.length - 1]!.gameId;
+      }
+      return;
+    }
+
     let cursor: string | null = null;
-    for (let page = 0; page < maxPages; page++) {
+    while (true) {
       const outcome = await flushDirtyWatchStateToPostgres(db, {
         limit: pageSize,
         afterGameId: cursor,
         includeReactions: false,
-        transport: options.transport,
+        transport,
       });
       if (!outcome.nextCursor) break;
       cursor = outcome.nextCursor;

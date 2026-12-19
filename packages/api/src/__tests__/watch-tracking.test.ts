@@ -392,6 +392,7 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
       flushedReactions: 0,
       skippedMissingGames: 0,
       clearedGames: 0,
+      clearedReactions: 0,
       unclearedGames: 0,
       failedGames: 0,
       remainingDirty: 0,
@@ -1884,6 +1885,56 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
       }),
     });
     expect(await resStaleA.json()).toMatchObject({ recorded: true, sentiment: "down", tapCount: 1 });
+
+    // SF-17 / AC-05 in Postgres: pg-run-A sends 1 new up tap (run 1, runTapCount 6, seq 3) after pg-run-B flipped to down -> up x1 (not 6!).
+    const resContinueA = await app.request("/api/watch/moment-reaction", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0",
+      },
+      body: JSON.stringify({
+        gameId: game.id,
+        gameKind: "influence",
+        cueKey: "r2:turn:9",
+        sentiment: "up",
+        tapCount: 1,
+        elapsedMs: 600,
+        activePart: "speech",
+        playbackMode: "replay",
+        clientSessionId: "pg-run-A",
+        clientSeq: 3,
+        clientRunId: 1,
+        clientRunTapCount: 6,
+      }),
+    });
+    expect(await resContinueA.json()).toMatchObject({ recorded: true, sentiment: "up", tapCount: 1 });
+
+    // SF-16 / UC-11 in Postgres: Reverse-delivered flip from unseen session pg-run-C (runId 2, tap 1) against existing up -> up x1!
+    const resRevFlipC = await app.request("/api/watch/moment-reaction", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0",
+      },
+      body: JSON.stringify({
+        gameId: game.id,
+        gameKind: "influence",
+        cueKey: "r2:turn:9",
+        sentiment: "up",
+        tapCount: 1,
+        elapsedMs: 650,
+        activePart: "speech",
+        playbackMode: "replay",
+        clientSessionId: "pg-run-C",
+        clientSeq: 2,
+        clientRunId: 2,
+        clientRunTapCount: 1,
+      }),
+    });
+    expect(await resRevFlipC.json()).toMatchObject({ recorded: true, sentiment: "up", tapCount: 1 });
   });
 
   test("scheduled worker wraps back to partially drained early games (>1000 deltas), stops multi-page persistent failures cleanly, preserves monotonic stats updatedAt, ranks >50 dirty games accurately, and registers immediate Werewolf creation for cold instances", async () => {
@@ -2120,10 +2171,94 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
     // 6 traversals * 2 pages - 1 initial trigger = 11 continuation jobs, strictly bounded!
     expect(processedJobs).toBe(11);
 
-    // (4) AC-04: >50 dirty games where the highest-view Werewolf game is past page 1 (>50):
-    //     GET /api/admin/werewolf?sort=most_watched flushes all dirty pages and ranks it #1.
+    // (3b) SF-11 / AC-06: Persistent late-stage cleanup failure (clearDirtyGameIfUnchanged throws AFTER stats upsert,
+    //      and orphan deleteOrphanGameWatchData throws) MUST NOT reset stalledAttempts and MUST terminate at stall limit.
+    for (const mode of ["marker_delete_throws", "orphan_delete_throws", "reaction_ack_false"] as const) {
+      queuedJobs.length = 0;
+      const singleFailId = mode === "orphan_delete_throws" ? `orphan-fail-${randomUUID()}` : sf11Ids[0]!;
+      const singleDirty: CloudDirtyWatchGame = {
+        gameId: singleFailId,
+        dirtyAtMs: 2_000,
+        dirtyRevision: 1,
+        dirtyToken: `tok-${mode}`,
+        hasViews: true,
+        hasReactions: mode === "reaction_ack_false",
+      };
+      setCloudWatchStateTransportForTests({
+        ...sf10Transport,
+        listDirtyGames: async (_limit, afterGameId) => (afterGameId ? [] : [singleDirty]),
+        readGameStats: async (gid) => ({
+          gameId: gid,
+          viewCount: 5,
+          upReactionCount: 0,
+          downReactionCount: 0,
+          statsVersion: 1,
+          updatedAtMs: 5_000,
+        }),
+        listDirtyGameReactionsPage: async (gid) =>
+          mode === "reaction_ack_false"
+            ? {
+                items: [
+                  {
+                    gameId: gid,
+                    gameKind: "influence",
+                    cueHash: "ch-fail",
+                    viewerKeyHash: "vh-fail",
+                    userId: null,
+                    cueKey: "cue-fail",
+                    previousCueKey: null,
+                    sentiment: "up",
+                    tapCount: 1,
+                    elapsedMs: 100,
+                    cueDurationMs: 4000,
+                    boundaryDistanceMs: 100,
+                    activePart: "speech",
+                    audience: null,
+                    playbackMode: "replay",
+                    firstReactedAtMs: 4_000,
+                    updatedAtMs: 4_000,
+                    version: 1,
+                  },
+                ],
+                hasMore: false,
+              }
+            : { items: [], hasMore: false },
+        clearDirtyGameReactionIfUnchanged: async () => false,
+        deleteOrphanGameWatchData: async () => {
+          if (mode === "orphan_delete_throws") throw new Error("orphan delete unavailable");
+        },
+        clearDirtyGameIfUnchanged: async () => {
+          if (mode === "marker_delete_throws") throw new Error("marker delete unavailable");
+          return false;
+        },
+      });
+      await sqsApp.request(
+        "/api/internal/lambda-sqs-events",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ source: "house.watch-state-flush" }),
+        },
+        { clientAddress: "127.0.0.1" },
+      );
+      let steps = 0;
+      while (queuedJobs.length > 0 && steps < 15) {
+        steps += 1;
+        await executeAsyncJob(db, queuedJobs.shift()!);
+      }
+      expect(queuedJobs).toHaveLength(0);
+      expect(steps).toBe(5);
+    }
+
+    // (4) AC-04: >2,000 retained dirty markers where the highest-view Werewolf game is at position #2,051:
+    //     GET /api/admin/werewolf?sort=most_watched flushes past 2,000 games via DIRTY_STATS (and clears DIRTY_STATS)
+    //     and ranks the #2,051 game #1.
     const baseMs = Date.UTC(2026, 1, 1, 0, 0, 0);
-    const wolfOverflowIds = Array.from({ length: 105 }, (_, i) => `zzzz-${String(i).padStart(3, "0")}-${randomUUID().slice(0, 8)}`);
+    const highViewWolfId = `zzzz-top-${randomUUID().slice(0, 8)}`;
+    const wolfOverflowIds = [
+      highViewWolfId,
+      ...Array.from({ length: 104 }, (_, i) => `zzzz-${String(i).padStart(3, "0")}-${randomUUID().slice(0, 8)}`),
+    ];
     await db.insert(schema.games).values(
       wolfOverflowIds.map((id, i) => ({
         id,
@@ -2136,39 +2271,42 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
         createdAt: new Date(baseMs + i * 60_000).toISOString(),
       })),
     );
-    // Put 105 dirty games (> default 100-item admin flush page); oldest game sits at item #105 with 77 views.
-    const highViewWolfId = wolfOverflowIds[0]!;
-    const ac04Dirty = new Map<string, CloudDirtyWatchGame>();
-    for (let i = 1; i <= 104; i++) {
-      const id = wolfOverflowIds[i]!;
-      ac04Dirty.set(id, {
-        gameId: id,
-        dirtyAtMs: 70_000 + i,
-        dirtyRevision: 1,
-        dirtyToken: `ac04-${i}`,
-        hasViews: true,
-        hasReactions: false,
-      });
-    }
-    ac04Dirty.set(highViewWolfId, {
-      gameId: highViewWolfId,
-      dirtyAtMs: 70_999,
-      dirtyRevision: 1,
-      dirtyToken: "ac04-top",
-      hasViews: true,
-      hasReactions: true,
-    });
-    // Sort key puts highViewWolfId AFTER the first 104 dirty games (past a 100-item page).
-    const ac04Order = [...ac04Dirty.keys()].filter((k) => k !== highViewWolfId).sort();
-    ac04Order.push(highViewWolfId);
+    // Simulate 2,050 retained DIRTY_GAME + DIRTY_STATS entries preceding highViewWolfId (item #2,051).
+    const ac04DirtyStatsOrder = [
+      ...Array.from({ length: 2_050 }, (_, i) => `a-retained-${String(i).padStart(4, "0")}`),
+      highViewWolfId,
+    ];
+    const ac04DirtyStats = new Map<string, { gameId: string; dirtyAtMs: number; dirtyToken: string }>(
+      ac04DirtyStatsOrder.map((id, i) => [id, { gameId: id, dirtyAtMs: 70_000 + i, dirtyToken: `st-${i}` }]),
+    );
+    const ac04DirtyGames = new Map<string, CloudDirtyWatchGame>([
+      [
+        highViewWolfId,
+        {
+          gameId: highViewWolfId,
+          dirtyAtMs: 90_000,
+          dirtyRevision: 1,
+          dirtyToken: "ac04-top",
+          hasViews: true,
+          hasReactions: true,
+        },
+      ],
+    ]);
     setCloudWatchStateTransportForTests({
       ...sf10Transport,
-      listDirtyGames: async (limit = 50, afterGameId) => {
-        const startIdx = afterGameId ? ac04Order.indexOf(afterGameId) + 1 : 0;
-        return ac04Order
+      listDirtyGames: async () => [...ac04DirtyGames.values()],
+      listDirtyStatsGames: async (limit = 100, afterGameId) => {
+        const startIdx = afterGameId ? ac04DirtyStatsOrder.indexOf(afterGameId) + 1 : 0;
+        return ac04DirtyStatsOrder
           .slice(startIdx, startIdx + limit)
-          .map((id) => ac04Dirty.get(id))
-          .filter((entry): entry is CloudDirtyWatchGame => Boolean(entry));
+          .map((id) => ac04DirtyStats.get(id))
+          .filter((entry): entry is { gameId: string; dirtyAtMs: number; dirtyToken: string } => Boolean(entry));
+      },
+      clearDirtyStatsGameIfUnchanged: async (gid, token) => {
+        const current = ac04DirtyStats.get(gid);
+        if (!current || current.dirtyToken !== token) return false;
+        ac04DirtyStats.delete(gid);
+        return true;
       },
       readGameStats: async (gid) => ({
         gameId: gid,
@@ -2178,7 +2316,7 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
         statsVersion: 1,
         updatedAtMs: 80_000,
       }),
-      clearDirtyGameIfUnchanged: async (gid) => ac04Dirty.delete(gid),
+      clearDirtyGameIfUnchanged: async (gid) => ac04DirtyGames.delete(gid),
     });
     const wolfAdminApp = createWerewolfAdminRoutes(db);
     const rankedRes = await wolfAdminApp.request("/api/admin/werewolf?sort=most_watched", {
@@ -2187,8 +2325,9 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
     expect(rankedRes.status).toBe(200);
     const rankedRows = (await rankedRes.json()) as Array<{ id: string; viewCount: number }>;
     expect(rankedRows[0]).toMatchObject({ id: highViewWolfId, viewCount: 77 });
-    // Because highViewWolfId had pending reactions, stats-only admin flush left its DIRTY_GAME marker intact.
-    expect(ac04Dirty.has(highViewWolfId)).toBe(true);
+    // DIRTY_STATS was completely drained across all 21 pages while DIRTY_GAME stayed intact for pending reactions!
+    expect(ac04DirtyStats.size).toBe(0);
+    expect(ac04DirtyGames.has(highViewWolfId)).toBe(true);
 
     // (5) AC-01: Immediate POST /api/werewolf registers GAME_ELIGIBLE#<id> BEFORE returning 201,
     //     so a cold API instance accepts watch writes immediately without a spectator read.
