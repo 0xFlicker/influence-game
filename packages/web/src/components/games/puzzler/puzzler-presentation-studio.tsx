@@ -128,10 +128,16 @@ export function PuzzlerPresentationStudio({
   const [confirmAction, setConfirmAction] = useState<"publish" | "discard" | null>(null);
   const [startFrame, setStartFrame] = useState<{ key: string; frame: number } | undefined>();
   const playerRef = useRef<PlayerRef | null>(null);
+  const appliedRequestedMatchRef = useRef<string>("");
 
-  // Sync match selection when URL params or completedMatches load.
+  // Sync match selection when URL params change or completedMatches first loads.
   useEffect(() => {
-    if (requestedMatchId && completedMatches.some(m => m.gameId === requestedMatchId)) {
+    if (
+      requestedMatchId
+      && requestedMatchId !== appliedRequestedMatchRef.current
+      && completedMatches.some(m => m.gameId === requestedMatchId)
+    ) {
+      appliedRequestedMatchRef.current = requestedMatchId;
       setSelectedMatchId(requestedMatchId);
     } else if (!selectedMatchId && completedMatches[0]) {
       setSelectedMatchId(completedMatches[0].gameId);
@@ -193,6 +199,9 @@ export function PuzzlerPresentationStudio({
   const activeSource: PuzzlerSource | undefined = showingPublished
     ? publishedSourceQuery.data
     : (proposedSourceQuery.data ?? publishedSourceQuery.data);
+  const displayedRevision = showingPublished
+    ? (editions?.active ?? "original")
+    : (proposedSourceQuery.data ? effectiveRevision : (editions?.active ?? "original"));
 
   const differences = useMemo(
     () => findChangedMoments(publishedSourceQuery.data, proposedSourceQuery.data),
@@ -295,7 +304,7 @@ export function PuzzlerPresentationStudio({
         requestId: crypto.randomUUID(),
         gameId: selectedMatchId,
         versionDigest: version.digest,
-        baseRevision: effectiveRevision,
+        baseRevision: displayedRevision,
         sourceDigest: activeSource.sourceDigest,
         audience: "combined",
         ...(trimmedGeneral ? { generalFeedback: trimmedGeneral } : {}),

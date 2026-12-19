@@ -1,4 +1,4 @@
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, sql } from "drizzle-orm";
 import type { CompetitionManifest, CompetitionMediaAsset, ScenePresentationManifest } from "@influence/engine/competitions/manifest";
 import { byteDigest, packageDigest } from "@influence/engine/competitions/package-integrity";
 import type { PuzzlerAudience } from "./journal";
@@ -88,60 +88,62 @@ async function findRegeneratedRoomMetadata(
   const expectedHex = options?.expectedSha256?.startsWith("sha256:")
     ? options.expectedSha256.slice("sha256:".length)
     : undefined;
-  const candidates = await db
+  const rows = await db
     .select({
       operationId: schema.visualRenderOperations.id,
-      generation: schema.visualRenderOperations.generation,
+      image: schema.visualRenderAttempts.image,
+      imageHash: schema.visualRenderAttempts.imageHash,
+      receipt: schema.visualRenderAttempts.receipt,
+      requestHash: schema.visualRenderAttempts.requestHash,
     })
     .from(schema.visualRenderOperations)
+    .innerJoin(
+      schema.visualRenderAttempts,
+      and(
+        eq(schema.visualRenderAttempts.operationId, schema.visualRenderOperations.id),
+        eq(schema.visualRenderAttempts.generation, schema.visualRenderOperations.generation),
+      ),
+    )
     .where(
       and(
         sql`starts_with(${schema.visualRenderOperations.operationKey}, ${prefix})`,
         options?.publicationCutoff
           ? sql`${schema.visualRenderOperations.createdAt}::timestamptz <= ${options.publicationCutoff}::timestamptz`
           : undefined,
+        isNotNull(schema.visualRenderAttempts.image),
+        isNotNull(schema.visualRenderAttempts.receipt),
+        sql`${schema.visualRenderAttempts.receipt}->>'failure' IS NULL`,
+        sql`COALESCE((${schema.visualRenderAttempts.receipt}->>'chargeUncertain')::boolean, false) = false`,
+        expectedHex ? eq(schema.visualRenderAttempts.imageHash, expectedHex) : undefined,
       ),
     )
-    .orderBy(desc(sql`${schema.visualRenderOperations.createdAt}::timestamptz`), desc(schema.visualRenderOperations.id))
-    .limit(expectedHex ? 50 : 5);
-  for (const op of candidates) {
-    const rows = await db
-      .select({
-        image: schema.visualRenderAttempts.image,
-        imageHash: schema.visualRenderAttempts.imageHash,
-        receipt: schema.visualRenderAttempts.receipt,
-        requestHash: schema.visualRenderAttempts.requestHash,
-      })
-      .from(schema.visualRenderAttempts)
-      .where(
-        and(
-          eq(schema.visualRenderAttempts.operationId, op.operationId),
-          eq(schema.visualRenderAttempts.generation, op.generation),
-          expectedHex ? eq(schema.visualRenderAttempts.imageHash, expectedHex) : undefined,
-        ),
-      );
-    const completed = rows.find(
-      entry => entry.image !== null && entry.receipt !== null && !entry.receipt.failure && !entry.receipt.chargeUncertain,
-    );
-    if (completed?.image && completed.receipt) {
-      const digest: `sha256:${string}` = `sha256:${completed.image.sha256}`;
-      if (completed.imageHash && completed.image.sha256 !== completed.imageHash) continue;
-      if (options?.expectedSha256 && digest !== options.expectedSha256) continue;
-      return {
-        imageRef: completed.image,
-        sha256: digest,
-        byteLength: completed.image.byteLength,
-        ...(completed.receipt.imageMeta
-          ? {
-              mimeType: completed.receipt.imageMeta.mimeType,
-              width: completed.receipt.imageMeta.width,
-              height: completed.receipt.imageMeta.height,
-            }
-          : {}),
-        operationId: op.operationId,
-        requestHash: completed.requestHash,
-      };
+    .orderBy(
+      desc(sql`${schema.visualRenderOperations.createdAt}::timestamptz`),
+      desc(schema.visualRenderOperations.id),
+      desc(schema.visualRenderAttempts.id),
+    )
+    .limit(5);
+  for (const completed of rows) {
+    if (!completed.image || !completed.receipt || completed.receipt.failure || completed.receipt.chargeUncertain) {
+      continue;
     }
+    const digest: `sha256:${string}` = `sha256:${completed.image.sha256}`;
+    if (completed.imageHash && completed.image.sha256 !== completed.imageHash) continue;
+    if (options?.expectedSha256 && digest !== options.expectedSha256) continue;
+    return {
+      imageRef: completed.image,
+      sha256: digest,
+      byteLength: completed.image.byteLength,
+      ...(completed.receipt.imageMeta
+        ? {
+            mimeType: completed.receipt.imageMeta.mimeType,
+            width: completed.receipt.imageMeta.width,
+            height: completed.receipt.imageMeta.height,
+          }
+        : {}),
+      operationId: completed.operationId,
+      requestHash: completed.requestHash,
+    };
   }
   return null;
 }

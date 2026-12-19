@@ -8,10 +8,11 @@ import type { PuzzlerBuildList, PuzzlerRecordingSummary, PuzzlerSource, PuzzlerV
 import { PuzzlerPresentationStudio } from "@/components/games/puzzler/puzzler-presentation-studio";
 
 const routerCalls: string[] = [];
+let mockSearchParams = new URLSearchParams();
 
 mock.module("next/navigation", () => ({
   useRouter: () => ({ push: (href: string) => { routerCalls.push(href); }, replace: (href: string) => { routerCalls.push(href); } }),
-  useSearchParams: () => new URLSearchParams(),
+  useSearchParams: () => mockSearchParams,
   usePathname: () => "/admin/puzzler/games/poisoned-chalice/presentation",
 }));
 
@@ -27,6 +28,7 @@ let client: QueryClient;
 
 beforeEach(() => {
   routerCalls.length = 0;
+  mockSearchParams = new URLSearchParams();
   dom = new Window({ url: "http://localhost:3001/admin/puzzler/games/poisoned-chalice/presentation" });
   const bindings = {
     getComputedStyle: dom.getComputedStyle.bind(dom),
@@ -204,4 +206,118 @@ test("PuzzlerPresentationStudio uses zero native selects, collects editable/remo
     reasoning: "medium",
   });
   expect(routerCalls).toContain("/admin/puzzler/builds/edit-build-42");
+});
+
+test("PuzzlerPresentationStudio lets dropdown override initial ?match= param and binds edit requests to displayed revision when comparing Published", async () => {
+  mockSearchParams = new URLSearchParams("match=game-1&revision=r1");
+  const match2: PuzzlerRecordingSummary = { ...match, gameId: "game-2", name: "Match 2" };
+  const proposalSource: PuzzlerSource = {
+    ...source,
+    sourceDigest: "sha256:" + "d".repeat(64),
+  };
+  const match2Source: PuzzlerSource = {
+    ...source,
+    gameId: "game-2",
+    sourceDigest: "sha256:" + "e".repeat(64),
+  };
+  const postedBodies: unknown[] = [];
+
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/game-1/presentation-revisions")) {
+      return Response.json({
+        versionDigest: version.digest,
+        active: "original",
+        generation: 0,
+        revisions: [
+          { id: "original", label: "Original", sourceDigest: source.sourceDigest, published: true, everPublished: true },
+          { id: "r1", label: "Presentation edit 1", sourceDigest: proposalSource.sourceDigest, published: false, everPublished: false },
+        ],
+      });
+    }
+    if (url.includes("/game-2/presentation-revisions")) {
+      return Response.json({
+        versionDigest: version.digest,
+        active: "original",
+        generation: 0,
+        revisions: [
+          { id: "original", label: "Original", sourceDigest: match2Source.sourceDigest, published: true, everPublished: true },
+        ],
+      });
+    }
+    if (url.includes("/api/puzzler/game-1/source") && url.includes("revision=r1")) {
+      return Response.json(proposalSource);
+    }
+    if (url.includes("/api/puzzler/game-1/source")) {
+      return Response.json(source);
+    }
+    if (url.includes("/api/puzzler/game-2/source")) {
+      return Response.json(match2Source);
+    }
+    if (url.includes("/api/admin/puzzler/builds")) {
+      const list: PuzzlerBuildList = {
+        builds: [],
+        available: true,
+        model: "openai:gpt-6.3-astra",
+        eligibleModels: [
+          { catalogId: "openai:gpt-6.3-astra", modelId: "gpt-6.3-astra", displayName: "OpenAI gpt-6.3-astra", providerProfileId: "openai", supportsImageInput: true },
+        ],
+        defaultModels: {
+          planning: "openai:gpt-6.3-astra",
+          engine: "openai:gpt-6.3-astra",
+          rendering: "openai:gpt-6.3-astra",
+          validator: "openai:gpt-6.3-astra",
+        },
+        defaultReasoning: { planning: "medium", engine: "medium", rendering: "medium", validator: "medium" },
+      };
+      return Response.json(list);
+    }
+    if (url.includes("/api/admin/puzzler/presentation-edits") && init?.method === "POST") {
+      postedBodies.push(JSON.parse(String(init.body)));
+      return Response.json({
+        id: "edit-build-43",
+        kind: "presentation_edit",
+        stage: "authoring",
+        createdAt: new Date().toISOString(),
+        versionDigest: version.digest,
+        brief: "Edit published",
+        seatCount: 2,
+        outcome: { kind: "ranking" },
+        backgroundId: "influence/rooms-v1/lobby",
+        maxBuildAttempts: 3,
+        attempt: 0,
+        estimatedCostUsd: 0,
+        unpricedAttempts: 0,
+      }, { status: 202 });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  }, { preconnect: originalFetch.preconnect });
+
+  const mounted = render(
+    <QueryClientProvider client={client}>
+      <AdminSessionProvider scope="op-1">
+        <PuzzlerPresentationStudio slug="poisoned-chalice" version={version} matches={[match, match2]} builds={[]} />
+      </AdminSessionProvider>
+    </QueryClientProvider>,
+  );
+
+  // Comparison bar appears for proposal r1; switch view to Published and submit -> must bind baseRevision: "original" with published sourceDigest!
+  await waitFor(() => expect(mounted.getByRole("button", { name: "Published" })).toBeDefined());
+  fireEvent.click(mounted.getByRole("button", { name: "Published" }));
+  const composer = mounted.container.querySelector("textarea")!;
+  fireEvent.focus(composer);
+  fireEvent.input(composer, { target: { value: "Refine published board layout." } });
+  fireEvent.click(mounted.getByRole("button", { name: /Update presentation/i }));
+  await waitFor(() => expect(postedBodies).toHaveLength(1));
+  expect(postedBodies[0]).toMatchObject({
+    gameId: "game-1",
+    baseRevision: "original",
+    sourceDigest: source.sourceDigest,
+  });
+
+  // Switching match dropdown to Match 2 must stick rather than reverting to ?match=game-1!
+  fireEvent.click(mounted.getByRole("combobox", { name: "Completed match" }));
+  const match2Option = await waitFor(() => mounted.getByRole("option", { name: /Match 2/i }));
+  fireEvent.click(match2Option);
+  await waitFor(() => expect(mounted.getByRole("combobox", { name: "Completed match" }).textContent).toContain("Match 2"));
 });
