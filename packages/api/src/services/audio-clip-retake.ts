@@ -350,29 +350,37 @@ export async function readAudioClipTakes(
         .from(versions)
         .where(eq(versions.clipId, clip.id))
         .orderBy(asc(versions.createdAt), asc(versions.id));
-      takes = versionRows.map((version, index) => {
-        const direction = version.directionMeta ?? null;
-        const hasDirectionOverrides = Boolean(direction?.style || direction?.vocalCuesApplied);
-        return {
-          versionId: version.id,
-          clipId: clip.id,
-          momentId,
-          sourceHash: clip.sourceHash,
-          active: clip.activeVersionId === version.id,
-          isOriginal: index === 0 && !hasDirectionOverrides,
-          createdAt: version.createdAt.toISOString(),
-          durationMs: version.durationMs,
-          contentType: version.contentType,
-          audioUrl: studioAudioUrlForTake(game.id, game.gameKind, line, version.id),
-          direction,
-          costMicrousd: version.costMicrousd ?? null,
-          billedMillicredits:
-            version.costMicrousd !== null && version.costMicrousd !== undefined
-              ? microusdToMillicredits(version.costMicrousd)
-              : null,
-          unpriced: version.unpriced,
-        };
-      });
+      takes = await Promise.all(
+        versionRows.map(async (version, index) => {
+          let direction: AudioClipTakeDirectionMeta | null = version.directionMeta ?? null;
+          if (direction?.vocalCuesApplied && !direction.vocalCuesText && version.recipe) {
+            const storedRecipe = await readJson(version.recipe);
+            if (storedRecipe.direction?.vocalCuesText) {
+              direction = { ...direction, vocalCuesText: storedRecipe.direction.vocalCuesText };
+            }
+          }
+          const hasDirectionOverrides = Boolean(direction?.style || direction?.vocalCuesApplied);
+          return {
+            versionId: version.id,
+            clipId: clip.id,
+            momentId,
+            sourceHash: clip.sourceHash,
+            active: clip.activeVersionId === version.id,
+            isOriginal: index === 0 && !hasDirectionOverrides,
+            createdAt: version.createdAt.toISOString(),
+            durationMs: version.durationMs,
+            contentType: version.contentType,
+            audioUrl: studioAudioUrlForTake(game.id, game.gameKind, line, version.id),
+            direction,
+            costMicrousd: version.costMicrousd ?? null,
+            billedMillicredits:
+              version.costMicrousd !== null && version.costMicrousd !== undefined
+                ? microusdToMillicredits(version.costMicrousd)
+                : null,
+            unpriced: version.unpriced,
+          };
+        }),
+      );
     }
   }
 
@@ -977,10 +985,22 @@ export async function runAudioClipRetakeJob(
         attemptProvider === "gemini" ? (payload.serviceTier ?? "standard") : "standard";
       const characters = audioCharacters(directedRecipe.synthesisText);
 
-      let clipDone = false;
-      let clipError: string | null = null;
+      const priorConsumedAttempts = await db.transaction(async tx => {
+        await fence(tx);
+        const [agg] = await tx
+          .select({ count: sql<number>`COUNT(*)::int` })
+          .from(attempts)
+          .where(and(eq(attempts.clipId, clipId), eq(attempts.leaseId, job.id)));
+        return agg?.count ?? 0;
+      });
 
-      for (let attempt = 0; attempt < MAX_RETAKE_ATTEMPTS_PER_CLIP; attempt++) {
+      let clipDone = false;
+      let clipError: string | null =
+        priorConsumedAttempts >= MAX_RETAKE_ATTEMPTS_PER_CLIP
+          ? `Audio retake attempt allowance (${MAX_RETAKE_ATTEMPTS_PER_CLIP}) exhausted across worker interruptions`
+          : null;
+
+      for (let attempt = priorConsumedAttempts; attempt < MAX_RETAKE_ATTEMPTS_PER_CLIP; attempt++) {
         if (signal?.aborted) {
           throw new RequeueRetakeJob(5, "Retake aborted before provider dispatch");
         }
@@ -1020,10 +1040,18 @@ export async function runAudioClipRetakeJob(
           );
         } catch (error) {
           if (signal?.aborted) {
+            if (!providerDispatched) {
+              // Confirmed pre-dispatch abort: remove the unused row so no attempt allowance is consumed.
+              await db.transaction(async tx => {
+                await fence(tx);
+                await tx.delete(attempts).where(eq(attempts.id, attemptId));
+              });
+              throw new RequeueRetakeJob(5, "Retake aborted before provider dispatch; requeueing");
+            }
             const abortEvidence = await storeJson({
               retakeJobId: job.id,
               aborted: true,
-              dispatched: providerDispatched,
+              dispatched: true,
               failure: error instanceof Error ? error.message : "Retake synthesis aborted",
             });
             await db.transaction(async tx => {
@@ -1032,10 +1060,8 @@ export async function runAudioClipRetakeJob(
                 .update(attempts)
                 .set({
                   status: "failed",
-                  billableCharacters: providerDispatched ? characters : 0,
-                  costMicrousd: providerDispatched
-                    ? estimateAudioAttemptCostMicrousd(characters, effectiveVoice.provider, attemptTier)
-                    : 0,
+                  billableCharacters: characters,
+                  costMicrousd: estimateAudioAttemptCostMicrousd(characters, effectiveVoice.provider, attemptTier),
                   evidence: abortEvidence,
                 })
                 .where(eq(attempts.id, attemptId));
@@ -1113,11 +1139,11 @@ export async function runAudioClipRetakeJob(
           effectiveVoice.provider,
           effectiveTier,
         );
+        // Keep only operational direction flags and identifiers in Postgres SQL JSONB;
+        // full vocal-cue text lives exclusively in the private payload recipe object.
         const directionMeta: AudioClipTakeDirectionMeta = {
           ...(normalizedDirection?.style ? { style: normalizedDirection.style } : {}),
-          ...(normalizedDirection?.vocalCuesText
-            ? { vocalCuesApplied: true, vocalCuesText: normalizedDirection.vocalCuesText }
-            : {}),
+          ...(normalizedDirection?.vocalCuesText ? { vocalCuesApplied: true } : {}),
           voiceId: effectiveVoice.voiceId,
           provider: attemptProvider,
           serviceTier: effectiveTier,

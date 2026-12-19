@@ -29,7 +29,8 @@
     "voices:prepare-samples": "bun run src/scripts/prepare-voice-samples.ts",
     "cutouts:backfill": "bun run src/scripts/backfill-character-cutouts.ts",
     "avatars:backfill-transparent": "bun run src/scripts/backfill-transparent-avatars.ts",
-    "traces:purge": "bun run src/scripts/purge-private-traces.ts"
+    "traces:purge": "bun run src/scripts/purge-private-traces.ts",
+    "puzzler:retire-legacy": "bun run src/scripts/retire-legacy-puzzler.ts"
   },
   "dependencies": {
     "@aws-sdk/client-batch": "3.1078.0",

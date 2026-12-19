@@ -15,12 +15,12 @@ import { configuredAsyncJobsQueueUrl, fireAndForgetAsyncJob } from "./cloud-job-
 import { operatorInspectionGameFilter, ordinaryGameFilter } from "./game-visibility.js";
 import {
   estimateRenderOrderQuote,
-  findActiveCreditHoldForTarget,
-  releaseActiveCreditHoldForTarget,
+  releaseCreditHold,
   renderJobHoldKey,
   reserveCreditHold,
-  settleActiveCreditHoldForTarget,
+  settleCreditHold,
   type CreditMeteringDb,
+  type CreditMeteringTx,
 } from "./credit-metering.js";
 type JobDB=Pick<DrizzleDB,"select"|"insert"|"update">;
 
@@ -42,31 +42,56 @@ export function computeRenderJobAttemptCostMicrousd(
   return computeRenderCostMicrousd({ wallSeconds, egressBytes });
 }
 
+async function findOpenRenderExecutionHold(
+  dbOrTx: CreditMeteringDb,
+  opKind: ReturnType<typeof renderJobOperationKind>,
+  jobId: string,
+  executionId: string,
+) {
+  const candidateKeys = [renderJobHoldKey(jobId, executionId), renderJobHoldKey(jobId)];
+  const rows = await dbOrTx
+    .select()
+    .from(schema.creditHolds)
+    .where(
+      and(
+        eq(schema.creditHolds.operationKind, opKind),
+        eq(schema.creditHolds.targetId, jobId),
+        inArray(schema.creditHolds.idempotencyKey, candidateKeys),
+        inArray(schema.creditHolds.state, ["held", "uncertain"]),
+      ),
+    );
+  return (
+    rows.find((hold) => hold.idempotencyKey === candidateKeys[0])
+    ?? rows.find((hold) => hold.idempotencyKey === candidateKeys[1])
+    ?? null
+  );
+}
+
 export async function finalizeRenderJobHold(
   dbOrTx: CreditMeteringDb,
-  row: Pick<typeof schema.renderJobs.$inferSelect, "id" | "workload" | "claimedAt" | "outputBytes">,
+  row: Pick<typeof schema.renderJobs.$inferSelect, "id" | "executionId" | "workload" | "claimedAt" | "outputBytes">,
   outcome: "succeeded" | "failed" | "cancelled",
   finishedAt: Date,
 ): Promise<number> {
   const opKind = renderJobOperationKind(row.workload);
+  const activeHold = await findOpenRenderExecutionHold(dbOrTx, opKind, row.id, row.executionId);
   if (!row.claimedAt) {
-    await releaseActiveCreditHoldForTarget(dbOrTx, opKind, row.id);
+    if (activeHold) {
+      await releaseCreditHold(dbOrTx, { holdId: activeHold.id });
+    }
     return 0;
   }
   const attemptCostMicrousd = computeRenderJobAttemptCostMicrousd(row, finishedAt);
-  if (outcome === "succeeded") {
-    await settleActiveCreditHoldForTarget(dbOrTx, {
-      operationKind: opKind,
-      targetId: row.id,
-      providerCostMicrousd: attemptCostMicrousd,
-      pricingSource: RENDER_PRICING_SOURCE,
-    });
-  } else {
-    const activeHold = await findActiveCreditHoldForTarget(dbOrTx, opKind, row.id);
-    if (activeHold) {
-      await settleActiveCreditHoldForTarget(dbOrTx, {
-        operationKind: opKind,
-        targetId: row.id,
+  if (activeHold) {
+    if (outcome === "succeeded") {
+      await settleCreditHold(dbOrTx, {
+        holdId: activeHold.id,
+        providerCostMicrousd: attemptCostMicrousd,
+        pricingSource: RENDER_PRICING_SOURCE,
+      });
+    } else {
+      await settleCreditHold(dbOrTx, {
+        holdId: activeHold.id,
         providerCostMicrousd: attemptCostMicrousd,
         pricingSource: RENDER_PRICING_SOURCE,
         maxBilledMillicredits: activeHold.heldMillicredits,
@@ -366,23 +391,35 @@ export async function failAssignedTrailer(db:DrizzleDB,row:typeof schema.renderJ
     });
   }
 }
-export async function retryRenderJob(db:DrizzleDB,id:string,executionId:string,execution:RenderExecution=renderExecutionConfig()) {
+export async function retryRenderJob(
+  db: DrizzleDB,
+  id: string,
+  executionId: string,
+  execution: RenderExecution = renderExecutionConfig(),
+  options?: { isProducer?: boolean },
+) {
   if(!/^[a-f0-9-]{36}$/.test(executionId))throw new RenderJobError("Retry requires the inspected execution ID",400);
   const row=await renderJob(db,id);
   if(row.workload!=="studio-export")throw new RenderJobError("Use the game-owned trailer rerender operation");
   if(row.executionId!==executionId)return renderJobView(row);
   if(!studioRenderEnabled(execution))throw new RenderJobError("Cloud exports are not selected for this environment");
   if(row.rendererDigest!==renderWorkerDigest(execution))throw new RenderJobError("Pinned renderer is unavailable; prepare a new export");
-  const reserveRetryHold = async (retried: typeof schema.renderJobs.$inferSelect) => {
+  const reserveRetryHold = async (tx: CreditMeteringTx, retried: typeof schema.renderJobs.$inferSelect) => {
     if (!retried.requestedBy) return;
-    const [priorHold] = await db
+    const [priorHold] = await tx
       .select({ studioSessionId: schema.creditHolds.studioSessionId })
       .from(schema.creditHolds)
       .where(and(eq(schema.creditHolds.operationKind, "render_export"), eq(schema.creditHolds.targetId, retried.id)))
       .orderBy(desc(schema.creditHolds.createdAt))
       .limit(1);
+    const [existingAccount] = await tx
+      .select({ billingMode: schema.creditAccounts.billingMode })
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, retried.requestedBy))
+      .limit(1);
+    const effectiveIsProducer = options?.isProducer ?? (existingAccount ? existingAccount.billingMode !== "credit_enforced" : true);
     const quote = estimateRenderOrderQuote({ workload: "studio-export" });
-    await reserveCreditHold(db, {
+    await reserveCreditHold(tx, {
       idempotencyKey: renderJobHoldKey(retried.id, retried.executionId),
       userId: retried.requestedBy,
       studioSessionId: priorHold?.studioSessionId ?? null,
@@ -390,39 +427,83 @@ export async function retryRenderJob(db:DrizzleDB,id:string,executionId:string,e
       operationKind: "render_export",
       targetId: retried.id,
       holdMillicredits: quote.maxHoldMillicredits,
-      isProducer: true,
+      isProducer: effectiveIsProducer,
     });
   };
   if(!row.input) {
     if(!row.prepareInput)throw new RenderJobError("Frozen input files are unavailable; prepare a new render order");
-    const [retried]=await db.update(schema.renderJobs).set({state:"preparing",executionId:crypto.randomUUID(),batchId:null,workerId:null,
-      leaseHash:null,leaseExpiresAt:null,claimedAt:null,finishedAt:null,progress:0,failure:null,outputKey:null,outputHash:null,outputBytes:null,receipt:null,updatedAt:time()})
-      .where(and(eq(schema.renderJobs.id,id),eq(schema.renderJobs.executionId,executionId),sql`${schema.renderJobs.state} IN ('failed','cancelled')`)).returning();
-    if(!retried) {
-      const current=await renderJob(db,id);if(current.executionId!==executionId)return renderJobView(current);
-      throw new RenderJobError("Only failed or cancelled exports can be retried");
-    }
-    await reserveRetryHold(retried);
+    const outcome = await db.transaction(async (tx) => {
+      const [retried] = await tx.update(schema.renderJobs).set({
+        state: "preparing",
+        executionId: crypto.randomUUID(),
+        batchId: null,
+        workerId: null,
+        leaseHash: null,
+        leaseExpiresAt: null,
+        claimedAt: null,
+        finishedAt: null,
+        progress: 0,
+        failure: null,
+        outputKey: null,
+        outputHash: null,
+        outputBytes: null,
+        receipt: null,
+        updatedAt: time(),
+      })
+        .where(and(eq(schema.renderJobs.id, id), eq(schema.renderJobs.executionId, executionId), sql`${schema.renderJobs.state} IN ('failed','cancelled')`))
+        .returning();
+      if (!retried) {
+        const [current] = await tx.select().from(schema.renderJobs).where(and(eq(schema.renderJobs.id, id), ordinaryRenderFilter(tx)));
+        if (!current) throw new RenderJobError("Render job not found", 404);
+        if (current.executionId !== executionId) return { transitioned: false as const, row: current };
+        throw new RenderJobError("Only failed or cancelled exports can be retried");
+      }
+      await reserveRetryHold(tx, retried);
+      return { transitioned: true as const, row: retried };
+    });
+    if (!outcome.transitioned) return renderJobView(outcome.row);
     if(configuredAsyncJobsQueueUrl()) {
-      fireAndForgetAsyncJob("render_prepare",retried.id);
-      return renderJobView(retried);
+      fireAndForgetAsyncJob("render_prepare", outcome.row.id);
+      return renderJobView(outcome.row);
     }
     const {prepareRenderOrderJob}=await import("./production-render-order.js");
-    await prepareRenderOrderJob(db,retried.id);
-    return renderJobView(await renderJob(db,retried.id));
+    await prepareRenderOrderJob(db, outcome.row.id);
+    return renderJobView(await renderJob(db, outcome.row.id));
   }
   const input=await readJson(row.input);
   if(input.workload==="studio-export")try {
     for(const file of input.files)await verifyRenderObject(inputKey(id,file.path),file);
   }catch {throw new RenderJobError("Frozen input files are unavailable; prepare a new render order");}
-  const [retried]=await db.update(schema.renderJobs).set({state:"queued",executionId:crypto.randomUUID(),batchId:null,workerId:null,
-    leaseHash:null,leaseExpiresAt:null,claimedAt:null,finishedAt:null,progress:0,failure:null,outputKey:null,outputHash:null,outputBytes:null,receipt:null,updatedAt:time()})
-    .where(and(eq(schema.renderJobs.id,id),eq(schema.renderJobs.executionId,executionId),sql`${schema.renderJobs.state} IN ('failed','cancelled')`)).returning();
-  if(!retried) {
-    const current=await renderJob(db,id);if(current.executionId!==executionId)return renderJobView(current);
-    throw new RenderJobError("Only failed or cancelled exports can be retried");
-  }
-  await reserveRetryHold(retried);
-  fireAndForgetAsyncJob("render_dispatch",retried.id);
-  return renderJobView(retried);
+  const outcome = await db.transaction(async (tx) => {
+    const [retried] = await tx.update(schema.renderJobs).set({
+      state: "queued",
+      executionId: crypto.randomUUID(),
+      batchId: null,
+      workerId: null,
+      leaseHash: null,
+      leaseExpiresAt: null,
+      claimedAt: null,
+      finishedAt: null,
+      progress: 0,
+      failure: null,
+      outputKey: null,
+      outputHash: null,
+      outputBytes: null,
+      receipt: null,
+      updatedAt: time(),
+    })
+      .where(and(eq(schema.renderJobs.id, id), eq(schema.renderJobs.executionId, executionId), sql`${schema.renderJobs.state} IN ('failed','cancelled')`))
+      .returning();
+    if (!retried) {
+      const [current] = await tx.select().from(schema.renderJobs).where(and(eq(schema.renderJobs.id, id), ordinaryRenderFilter(tx)));
+      if (!current) throw new RenderJobError("Render job not found", 404);
+      if (current.executionId !== executionId) return { transitioned: false as const, row: current };
+      throw new RenderJobError("Only failed or cancelled exports can be retried");
+    }
+    await reserveRetryHold(tx, retried);
+    return { transitioned: true as const, row: retried };
+  });
+  if (!outcome.transitioned) return renderJobView(outcome.row);
+  fireAndForgetAsyncJob("render_dispatch", outcome.row.id);
+  return renderJobView(outcome.row);
 }

@@ -1,8 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
-import path from "node:path";
-import { eq, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { canonicalDigest } from "@influence/engine/competitions/schemas";
 import { createDirector } from "@influence/engine/competitions/communication";
@@ -35,6 +33,8 @@ import { executeProductionMedia } from "../game-mcp/production-media-contracts.j
 import { readProductionRender } from "../game-mcp/render-contracts.js";
 import { productionEditorial } from "../services/production-editorial.js";
 import { readPuzzlerProductionMedia, readPuzzlerProductionSource } from "../services/puzzler/production-source.js";
+import { LegacyPuzzlerRetireError, retireLegacyPuzzlerMatches } from "../services/puzzler/retire-legacy.js";
+import { parseRetireLegacyPuzzlerArgs } from "../scripts/retire-legacy-puzzler.js";
 import { generateBuildRoomBackgrounds } from "../services/competitions/authoring/room-generator.js";
 import type { CompetitionDesign } from "../services/competitions/authoring/types.js";
 import { competitionRepositoryRoot } from "../services/competitions/portable-jobs.js";
@@ -1223,10 +1223,54 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
     expect(badDigestRes.status).toBe(400);
   });
 
-  test("0214_retire_legacy_puzzler_pre_unification.sql retires all Puzzler data (including TTS tracks/clips/versions, provider attempts/health refs, evidence, annotations & render jobs) without touching Influence and reruns idempotently", async () => {
+  test("retireLegacyPuzzlerMatches enforces dry-run/inventory gates, retires only scoped Puzzler games, preserves unrelated dev Puzzler and Influence data, and reruns idempotently", async () => {
     const fixture = await seedPuzzlerMatchFixture(db);
 
-    // Seed real Studio/TTS, render, owner, evidence, provider attempt, and provider health artifacts
+    // Seed a second unrelated dev/unified Puzzler competition + match that MUST survive retirement
+    const preservedCompId = `comp-keep-${randomUUID().slice(0, 8)}`;
+    const preservedDigest = `sha256:${"9".repeat(64)}`;
+    const preservedGameId = `puzzler-keep-${randomUUID().slice(0, 8)}`;
+    await db.insert(schema.competitions).values({
+      id: preservedCompId,
+      ownerId: "producer-user",
+      slug: `keep-vault-${randomUUID().slice(0, 6)}`,
+      title: "Preserved Dev Puzzler",
+      specification: await storeText("Preserved Dev Puzzler spec"),
+    });
+    await db.insert(schema.competitionVersions).values({
+      digest: preservedDigest,
+      competitionId: preservedCompId,
+      version: 1,
+      status: "qualified",
+      manifest: await storeJson({
+        version: 1,
+        title: "Preserved Dev Puzzler",
+      } as unknown as CompetitionManifest),
+      files: await storeJson([]),
+      qualification: await storeJson({ status: "passed" }),
+    });
+    await db.insert(schema.games).values({
+      id: preservedGameId,
+      slug: `keep-${preservedGameId}`,
+      gameKind: "puzzler",
+      status: "completed",
+      config: JSON.stringify({ visibility: "private", puzzler: { versionDigest: preservedDigest } }),
+    });
+    await db.insert(schema.puzzlerMatches).values({
+      gameId: preservedGameId,
+      versionDigest: preservedDigest,
+      requestId: `req-keep-${randomUUID().slice(0, 8)}`,
+      requestHash: `sha256:${"8".repeat(64)}`,
+      ownerId: "producer-user",
+      head: 0,
+      headHash: `sha256:${"7".repeat(64)}`,
+      commissionHash: `sha256:${"6".repeat(64)}`,
+      status: "completed",
+      input: await storeJson({ seed: "keep" }),
+      checkpoint: await storeJson({ state: "done" }),
+    });
+
+    // Seed real Studio/TTS, render, owner, evidence, provider attempt, and provider health artifacts on the legacy match
     const audioPreview = await previewAudioTrack(db, fixture.gameId);
     const trackId = await queueAudioBackfill(db, fixture.gameId, "producer-user", audioPreview.previewHash);
     const audioRan = await runAudioTrack(
@@ -1312,47 +1356,55 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
       lastAttemptId: attemptId,
     });
 
-    const migrationPath = path.resolve(
-      import.meta.dir,
-      "../../drizzle/0214_retire_legacy_puzzler_pre_unification.sql",
+    // 1. Dry-run reports both Puzzler games without mutating anything
+    const dryRun = await retireLegacyPuzzlerMatches(db, parseRetireLegacyPuzzlerArgs(["--dry-run"]));
+    expect(dryRun.dryRun).toBe(true);
+    expect(dryRun.applied).toBe(false);
+    expect(dryRun.allPuzzlerGameCount).toBe(2);
+    expect(dryRun.matchedGames.map((g) => g.gameId).sort()).toEqual([fixture.gameId, preservedGameId].sort());
+
+    // 2. Fail-closed safety checks before deleting anything
+    await expect(
+      retireLegacyPuzzlerMatches(db, { apply: true, expectedGames: 1 }),
+    ).rejects.toThrow(LegacyPuzzlerRetireError);
+    await expect(
+      retireLegacyPuzzlerMatches(db, { apply: true, gameIds: [fixture.gameId], expectedGames: 2 }),
+    ).rejects.toThrow(/Inventory mismatch/);
+    await expect(
+      retireLegacyPuzzlerMatches(db, { apply: true, gameIds: [fixture.influenceGameId], expectedGames: 1 }),
+    ).rejects.toThrow(/non-Puzzler/);
+
+    // 3. Apply scoped retirement to ONLY the legacy game + prune its orphaned competition
+    const applied = await retireLegacyPuzzlerMatches(
+      db,
+      parseRetireLegacyPuzzlerArgs([
+        "--apply",
+        `--game-id=${fixture.gameId}`,
+        "--expected-games=1",
+        "--prune-empty-competitions",
+      ]),
     );
-    const statements = readFileSync(migrationPath, "utf8")
-      .split("--> statement-breakpoint")
-      .map((statement) => statement.trim())
-      .filter((statement) => statement.length > 0);
+    expect(applied.applied).toBe(true);
+    expect(applied.retiredGameIds).toEqual([fixture.gameId]);
+    expect(applied.prunedVersionDigests).toEqual([fixture.versionDigest]);
+    expect(applied.prunedCompetitionIds).toEqual([fixture.competitionId]);
 
-    const runRetirementMigration = async () => {
-      await db.transaction(async (tx) => {
-        for (const statement of statements) {
-          await tx.execute(sql.raw(statement));
-        }
-      });
-    };
+    // Legacy Puzzler game & all dependent rows are cleanly removed
+    expect((await db.select().from(schema.puzzlerMatches).where(eq(schema.puzzlerMatches.gameId, fixture.gameId))).length).toBe(0);
+    expect((await db.select().from(schema.gameAudioTracks).where(eq(schema.gameAudioTracks.gameId, fixture.gameId))).length).toBe(0);
+    expect((await db.select().from(schema.productionMomentAnnotations).where(eq(schema.productionMomentAnnotations.gameId, fixture.gameId))).length).toBe(0);
+    expect((await db.select().from(schema.renderJobs).where(eq(schema.renderJobs.gameId, fixture.gameId))).length).toBe(0);
+    expect((await db.select().from(schema.providerCallAttempts).where(eq(schema.providerCallAttempts.gameId, fixture.gameId))).length).toBe(0);
+    expect((await db.select().from(schema.providerLogicalCalls).where(eq(schema.providerLogicalCalls.gameId, fixture.gameId))).length).toBe(0);
+    expect((await db.select().from(schema.gameEvidenceManifests).where(eq(schema.gameEvidenceManifests.gameId, fixture.gameId))).length).toBe(0);
+    expect((await db.select().from(schema.gameRunOwners).where(eq(schema.gameRunOwners.gameId, fixture.gameId))).length).toBe(0);
+    expect((await db.select().from(schema.competitions).where(eq(schema.competitions.id, fixture.competitionId))).length).toBe(0);
 
-    // Execute the real Drizzle migration SQL transactionally with zero FK errors
-    await runRetirementMigration();
-
-    // Verify all Puzzler, audio, annotation, render, provider & competition tables are cleared
-    expect((await db.select().from(schema.puzzlerMatches)).length).toBe(0);
-    expect((await db.select().from(schema.puzzlerSeats)).length).toBe(0);
-    expect((await db.select().from(schema.puzzlerEvents)).length).toBe(0);
-    expect((await db.select().from(schema.puzzlerTurns)).length).toBe(0);
-    expect((await db.select().from(schema.puzzlerQueries)).length).toBe(0);
-    expect((await db.select().from(schema.puzzlerResults)).length).toBe(0);
-    expect((await db.select().from(schema.puzzlerFailures)).length).toBe(0);
-    expect((await db.select().from(schema.puzzlerPresentationSources)).length).toBe(0);
-    expect((await db.select().from(schema.puzzlerReplayJobs)).length).toBe(0);
-    expect((await db.select().from(schema.gameAudioTracks)).length).toBe(0);
-    expect((await db.select().from(schema.gameAudioClips)).length).toBe(0);
-    expect((await db.select().from(schema.gameAudioVersions)).length).toBe(0);
-    expect((await db.select().from(schema.productionMomentAnnotations)).length).toBe(0);
-    expect((await db.select().from(schema.renderJobs)).length).toBe(0);
-    expect((await db.select().from(schema.providerCallAttempts)).length).toBe(0);
-    expect((await db.select().from(schema.providerLogicalCalls)).length).toBe(0);
-    expect((await db.select().from(schema.gameEvidenceManifests)).length).toBe(0);
-    expect((await db.select().from(schema.gameRunOwners)).length).toBe(0);
-    expect((await db.select().from(schema.competitionVersions)).length).toBe(0);
-    expect((await db.select().from(schema.competitions)).length).toBe(0);
+    // Unrelated dev Puzzler competition, version, and match MUST remain 100% untouched!
+    expect((await db.select().from(schema.games).where(eq(schema.games.id, preservedGameId))).length).toBe(1);
+    expect((await db.select().from(schema.puzzlerMatches).where(eq(schema.puzzlerMatches.gameId, preservedGameId))).length).toBe(1);
+    expect((await db.select().from(schema.competitionVersions).where(eq(schema.competitionVersions.digest, preservedDigest))).length).toBe(1);
+    expect((await db.select().from(schema.competitions).where(eq(schema.competitions.id, preservedCompId))).length).toBe(1);
 
     // Provider health state row is preserved with lastAttemptId cleanly nulled
     const [healthState] = await db
@@ -1367,10 +1419,16 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
     expect(remainingGames.length).toBe(1);
     expect(remainingGames[0]?.gameKind).toBe("influence");
 
-    // Idempotent second run on empty Puzzler state
-    await runRetirementMigration();
-    const stillRemainingGames = await db.select().from(schema.games).where(eq(schema.games.id, fixture.influenceGameId));
-    expect(stillRemainingGames.length).toBe(1);
+    // Idempotent rerun with expectedGames=0 succeeds cleanly
+    const rerun = await retireLegacyPuzzlerMatches(db, {
+      apply: true,
+      gameIds: [fixture.gameId],
+      expectedGames: 0,
+      pruneEmptyCompetitions: true,
+    });
+    expect(rerun.retiredGameIds).toEqual([]);
+    expect((await db.select().from(schema.games).where(eq(schema.games.id, preservedGameId))).length).toBe(1);
+    expect((await db.select().from(schema.games).where(eq(schema.games.id, fixture.influenceGameId))).length).toBe(1);
   });
 
   test("generateBuildRoomBackgrounds reconciles failed post-dispatch priced and uncertain charges against build budgets", async () => {

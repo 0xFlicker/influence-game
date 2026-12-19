@@ -13,6 +13,7 @@ import {renderExecutionConfig,isLocalRenderExecution,localRendererDigest,type Re
 import {isAuthorizedPostgameMediaWorker} from "../services/postgame-media-worker-auth.js";
 import {parseJsonBody} from "../lib/parse-json-body.js";
 import {parseRenderMonitorQuery,readRenderMonitor} from "../services/render-job-monitor.js";
+import { CreditAccountPausedError, InsufficientCreditsError } from "../services/credit-metering.js";
 import { cancelRenderJob, claimRenderJob, computeRenderJobAttemptCostMicrousd, failRenderJob, finalizeRenderJobHold, heartbeatRenderJob, ordinaryRenderFilter,
   inputTargets, outputTarget, queueRenderJob, renderExecutionToken, renderJob, RenderJobError, renderJobView,retryRenderJob,requestRenderFinalization,verifyPendingRenderById } from "../services/render-jobs.js";
 
@@ -42,6 +43,8 @@ export function createRenderJobRoutes(db:DrizzleDB,config:{execution?:RenderExec
   }
   app.onError((error,c)=> {
     if(error instanceof RenderJobError) return c.json({error:error.message},error.status);
+    if(error instanceof InsufficientCreditsError) return c.json({error:error.message,code:"insufficient_credits"},402);
+    if(error instanceof CreditAccountPausedError) return c.json({error:error.message,code:"credit_account_paused"},403);
     console.error("[render-jobs] operation failed",error instanceof Error ? error.name : "unknown");
     return c.json({error:"Render operation failed"},500);
   });
@@ -55,12 +58,15 @@ export function createRenderJobRoutes(db:DrizzleDB,config:{execution?:RenderExec
     const body:unknown=await parseJsonBody(c,"local-render-assignment");
     if(!body||typeof body!=="object"||Object.keys(body).join()!=="rendererDigest"||!("rendererDigest" in body)||typeof body.rendererDigest!=="string")return c.json({error:"Invalid renderer identity"},400);
     if(body.rendererDigest!==localRendererDigest())return c.json({error:"Local renderer source identity differs"},409);
+    const rendererDigest = body.rendererDigest;
     const obsoleteAt = new Date();
-    const obsoleteRows = await db.update(schema.renderJobs).set({state:"failed",failure:"renderer_unavailable",finishedAt:obsoleteAt,updatedAt:obsoleteAt.toISOString()}).where(and(
-      ordinaryRenderFilter(db),eq(schema.renderJobs.workload,"studio-export"),eq(schema.renderJobs.state,"queued"),isNull(schema.renderJobs.batchId),ne(schema.renderJobs.rendererDigest,body.rendererDigest))).returning();
-    for (const obsolete of obsoleteRows) {
-      await finalizeRenderJobHold(db, obsolete, "failed", obsoleteAt);
-    }
+    await db.transaction(async (tx) => {
+      const obsoleteRows = await tx.update(schema.renderJobs).set({state:"failed",failure:"renderer_unavailable",finishedAt:obsoleteAt,updatedAt:obsoleteAt.toISOString()}).where(and(
+        ordinaryRenderFilter(tx),eq(schema.renderJobs.workload,"studio-export"),eq(schema.renderJobs.state,"queued"),isNull(schema.renderJobs.batchId),ne(schema.renderJobs.rendererDigest,rendererDigest))).returning();
+      for (const obsolete of obsoleteRows) {
+        await finalizeRenderJobHold(tx, obsolete, "failed", obsoleteAt);
+      }
+    });
     const [row]=await db.select().from(schema.renderJobs).where(and(ordinaryRenderFilter(db),eq(schema.renderJobs.workload,"studio-export"),eq(schema.renderJobs.state,"queued"),
       eq(schema.renderJobs.rendererDigest,body.rendererDigest),isNull(schema.renderJobs.batchId))).orderBy(asc(schema.renderJobs.createdAt),asc(schema.renderJobs.id)).limit(1);
     return c.json({assignment:row?{jobId:row.id,executionId:row.executionId,rendererDigest:row.rendererDigest,token:renderExecutionToken(row.id,row.executionId)}:null});

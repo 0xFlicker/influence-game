@@ -318,8 +318,13 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
       }
     }
     const game = await kind(db,c.req.param("id"));
+    const studioSessionId = extractStudioSessionId(c.req.header(STUDIO_SESSION_ID_HEADER));
     c.env?.allowAudioPreparation?.();
-    await retryAudioTrack(db,game.id,c.req.param("track"),{geminiDeliveryMode});
+    await retryAudioTrack(db,game.id,c.req.param("track"),{
+      geminiDeliveryMode,
+      userId: c.get("user").id,
+      studioSessionId,
+    });
     return c.json({queued:true},202);
   });
   app.get(`${root}/recovery`,async c => {

@@ -93,11 +93,18 @@ export async function dispatchRenderJobs(db:DrizzleDB) {
     if(receipt.state!=="submitted"||typeof receipt.batchId!=="string"||!/^[a-f0-9-]{36}$/.test(receipt.batchId))throw new Error("Invalid Batch submission receipt");
     const exitedBeforeClaim = ["FAILED","SUCCEEDED"].includes(receipt.executionStatus??"");
     const updateAt = new Date();
-    const updated=await db.update(schema.renderJobs).set({batchId:receipt.batchId,updatedAt:updateAt.toISOString(),
-      ...(exitedBeforeClaim?{state:"failed",failure:"worker_exited_before_claim",finishedAt:updateAt,costMicrousd:job.costMicrousd ?? 0}:{})})
-      .where(and(eq(schema.renderJobs.id,job.id),eq(schema.renderJobs.executionId,job.executionId),eq(schema.renderJobs.state,"queued"))).returning();
+    const updated = await db.transaction(async (tx) => {
+      const rows = await tx.update(schema.renderJobs).set({batchId:receipt.batchId,updatedAt:updateAt.toISOString(),
+        ...(exitedBeforeClaim?{state:"failed",failure:"worker_exited_before_claim",finishedAt:updateAt,costMicrousd:job.costMicrousd ?? 0}:{})})
+        .where(and(eq(schema.renderJobs.id,job.id),eq(schema.renderJobs.executionId,job.executionId),eq(schema.renderJobs.state,"queued"))).returning();
+      for (const row of rows) {
+        if (row.state === "failed") {
+          await finalizeRenderJobHold(tx, row, "failed", updateAt);
+        }
+      }
+      return rows;
+    });
     for(const row of updated)if(row.state==="failed") {
-      await finalizeRenderJobHold(db, row, "failed", updateAt);
       await failAssignedTrailer(db,row);
     }
   }

@@ -344,20 +344,11 @@ test.each(["0202_competition_authoring.sql", "0209_puzzler_game_source.sql"])("o
   );
 });
 
-test("allows only the exact reviewed pre-unification Puzzler retirement migration", () => {
-  const migration = path.resolve(
-    import.meta.dir,
-    "../../drizzle/0214_retire_legacy_puzzler_pre_unification.sql",
-  );
-  const sql = readFileSync(migration, "utf8");
-  expect(inspectReleaseMigrationFiles([migration])).toEqual([]);
-  for (const [file, content] of [
-    ["unreviewed.sql", sql],
-    [migration, sql.replace("WHERE \"game_kind\" = 'puzzler'", "")],
-    [migration, `${sql}\nDELETE FROM "games";`],
-  ] as const) {
-    expect(inspectReleaseMigrationSql(file, content)).toContainEqual(
-      expect.objectContaining({ rule: "delete" }),
-    );
-  }
+test("rejects unconditional Puzzler deletion migrations in the release migration chain", () => {
+  expect(
+    inspectReleaseMigrationSql(
+      "0214_retire_legacy_puzzler_pre_unification.sql",
+      'DELETE FROM "games" WHERE "game_kind" = \'puzzler\';',
+    ),
+  ).toContainEqual(expect.objectContaining({ rule: "delete" }));
 });

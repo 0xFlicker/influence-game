@@ -3,6 +3,7 @@ import sharp from "sharp";
 import type { DrizzleDB } from "../db/index.js";
 import { getPermissionsForUser } from "../db/rbac.js";
 import { AudioTrackConflict, previewAudioTrack, queueAudioBackfill, retryAudioTrack } from "../services/audio-tracks.js";
+import { CreditAccountPausedError, InsufficientCreditsError } from "../services/credit-metering.js";
 import { GEMINI_AUDIO_DELIVERY_MODES, type GeminiAudioDeliveryMode } from "../services/audio-provider.js";
 import { productionGame } from "../services/production-editorial-source.js";
 import { readProductionScene, readProductionScenes, type ProductionSceneAudience } from "../services/production-scenes.js";
@@ -162,7 +163,10 @@ export async function executeProductionMedia(db: DrizzleDB, userId: string, name
       if (args.action === "generate") {
         return result({ ...ok, trackId: await queueAudioBackfill(db, gameId, userId, args.previewHash, { geminiDeliveryMode: args.geminiDeliveryMode }) });
       }
-      await retryAudioTrack(db, gameId, args.trackId, { geminiDeliveryMode: args.geminiDeliveryMode });
+      await retryAudioTrack(db, gameId, args.trackId, {
+        geminiDeliveryMode: args.geminiDeliveryMode,
+        userId,
+      });
       return result({ ...ok, trackId: args.trackId });
     }
     if (gameKind === "puzzler") {
@@ -214,6 +218,8 @@ export async function executeProductionMedia(db: DrizzleDB, userId: string, name
   } catch (error) {
     if (error instanceof ReplayVisualError) return result({ status: "rejected", code: error.code, message: error.message });
     if (error instanceof AudioTrackConflict) return result({ status: "rejected", code: "audio_conflict", message: error.message });
+    if (error instanceof InsufficientCreditsError) return result({ status: "rejected", code: "insufficient_credits", message: error.message });
+    if (error instanceof CreditAccountPausedError) return result({ status: "rejected", code: "credit_account_paused", message: error.message });
     if (error instanceof WerewolfGameError) return result({ status: "rejected", code: "game_unavailable", message: error.message });
     throw error;
   }

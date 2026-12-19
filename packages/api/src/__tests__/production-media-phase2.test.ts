@@ -1136,12 +1136,21 @@ describe("Directed audio clip retakes, canonical text lock, pin-safety, A/B audi
     expect(v2Take.costMicrousd).toBeGreaterThan(0);
     expect(v2Take.billedMillicredits).toBeGreaterThan(0);
 
-    // Check S3 recipe_object persisted on v2 DB row
+    // Check S3 recipe_object persisted on v2 DB row and SQL direction_meta contains ZERO dialogue body
     const [v2Row] = await db
       .select()
       .from(schema.gameAudioVersions)
       .where(eq(schema.gameAudioVersions.id, v2Take.versionId));
     expect(v2Row!.recipe?.storage).toBe("private-payload-v1");
+    expect(v2Row!.directionMeta).toEqual({
+      style: "Whispered with quiet menace",
+      vocalCuesApplied: true,
+      voiceId: v2Take.direction!.voiceId,
+      provider: "gemini",
+      serviceTier: "standard",
+    });
+    expect(v2Row!.directionMeta?.vocalCuesText).toBeUndefined();
+    expect(JSON.stringify(v2Row!.directionMeta)).not.toContain("Welcome to the floor");
     const v2StoredRecipe = await readJson(v2Row!.recipe!);
     expect(v2StoredRecipe.direction).toEqual({
       style: "Whispered with quiet menace",

@@ -110,9 +110,9 @@ afterEach(() => {
   }
 });
 
-describe("migration 0215 and append-only ledger invariants", () => {
-  test("0217_studio_metering_and_media.sql passes release migration policy with zero violations", () => {
-    const file = path.resolve(import.meta.dir, "../../drizzle/0217_studio_metering_and_media.sql");
+describe("migration 0216 and append-only ledger invariants", () => {
+  test("0216_studio_metering_and_media.sql passes release migration policy with zero violations", () => {
+    const file = path.resolve(import.meta.dir, "../../drizzle/0216_studio_metering_and_media.sql");
     expect(inspectReleaseMigrationFiles([file])).toEqual([]);
   });
 
