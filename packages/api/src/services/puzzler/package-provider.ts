@@ -40,6 +40,7 @@ import { createApiProviderExecutionHooks } from "../provider-call-journal";
 import { providerRequestTimeoutMs } from "../provider-request-timeout";
 import { sha256StableJson } from "../stable-hash";
 import { formatPuzzlerCorrection, makePuzzlerCorrection } from "./correction";
+import { assertDurableSoftProviderBudget } from "../durable-kernel/index.js";
 import { PuzzlerBudgetError } from "./failure";
 import { seatProviderRoutes } from "./journal";
 import { remainingExecutionTime } from "./execution-window";
@@ -731,8 +732,11 @@ export async function executePackageProviderDecision(
       if (!intent.preparedRequest.catalogId || !allowedCatalogSet.has(intent.preparedRequest.catalogId)) throw new Error("Puzzler model route changed");
       if (input.maxProviderCostUsd !== undefined) {
         // The final admitted call may cross the threshold. Accounting runs for every match.
-        const [cost] = await db.select().from(schema.gameCostRollups).where(and(eq(schema.gameCostRollups.gameId, gameId), eq(schema.gameCostRollups.rollupScope, "game")));
-        if (((cost?.actualCostMicrousd ?? 0) + (cost?.estimatedCostMicrousd ?? 0)) / 1_000_000 >= input.maxProviderCostUsd) throw new PuzzlerBudgetError();
+        await assertDurableSoftProviderBudget(db, {
+          gameId,
+          maxProviderCostUsd: input.maxProviderCostUsd,
+          createError: () => new PuzzlerBudgetError(),
+        });
       }
       remainingExecutionTime(run.deadline);
       await base.onReserve?.(intent);
