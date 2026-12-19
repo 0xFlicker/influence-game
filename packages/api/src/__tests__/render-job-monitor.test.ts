@@ -32,9 +32,15 @@ afterEach(()=>{setPayloadObjectStoreForTests(testPayloadStore);if(oldSecret===un
 type Page={jobs:Array<{id:string;state:string;requester:string;game:{id:string;slug:string;title:string}}>;summary:{total:number;matching:number;active:number;failed:number;succeeded:number};nextCursor:string|null};
 const request=(query="",bearer=token)=>app.request(`/api/admin/renders/jobs${query?`?${query}`:""}`,{headers:{Authorization:`Bearer ${bearer}`}});
 test("ordinary render inventory, downloads and actions skip unsupported trailer jobs for Puzzler while admitting studio-export",async()=> {
-  // Puzzler supports studio-export (ids[3]) for producers/operators, while trailer (ids[1]) stays ordinary-only.
+  // Producer-only users without manage_competitions do not see any Puzzler jobs (neither trailer nor studio-export).
   const gameId="monitor-beta",jobId=ids[1]!,studioExportJobId=ids[3]!;
   await db.update(schema.games).set({gameKind:"puzzler"}).where(eq(schema.games.id,gameId));
+  const ordinaryOnlyPage=await (await request("limit=1")).json() as Page;
+  expect(ordinaryOnlyPage.jobs.map(j=>j.id)).toEqual([ids[0]!]);
+  expect(ordinaryOnlyPage.summary).toEqual({total:3,matching:3,active:1,failed:1,succeeded:0});
+
+  // Once granted manage_competitions, Puzzler studio-export (ids[3]) is admitted while trailer (ids[1]) stays ordinary-only.
+  await grantTestAuthority(db,"monitor-producer",["manage_competitions"],"producer");
   const page=await (await request("limit=1")).json() as Page;
   expect(page.jobs.map(j=>j.id)).toEqual([ids[0]!]);
   expect(page.summary).toEqual({total:4,matching:4,active:1,failed:1,succeeded:1});

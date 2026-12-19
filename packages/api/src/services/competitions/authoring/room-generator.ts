@@ -244,9 +244,34 @@ async function generateOneJournaledRoom(
     bytes = Buffer.from(completed.image);
   } else {
     const safetyIdentifier = await resolveUserProviderSafetyId(db, input.ownerId);
+    const baseJournal = visualImageJournal(db, operation);
+    const roomJournal: typeof baseJournal = {
+      begin: (attempt) => baseJournal.begin(attempt),
+      async finish(receipt, image, localization) {
+        let enriched = receipt;
+        if (image && !receipt.imageMeta) {
+          try {
+            const meta = await sharp(image).metadata();
+            if (meta.width && meta.height) {
+              enriched = {
+                ...receipt,
+                imageMeta: {
+                  width: meta.width,
+                  height: meta.height,
+                  mimeType: mimeFromSharpFormat(meta.format),
+                },
+              };
+            }
+          } catch {
+            // Retain receipt without imageMeta if metadata inspection fails on synthetic bytes.
+          }
+        }
+        return baseJournal.finish(enriched, image, localization);
+      },
+    };
     const result = await generateVisualImage(
       request,
-      visualImageJournal(db, operation),
+      roomJournal,
       input.signal,
       true,
       undefined,

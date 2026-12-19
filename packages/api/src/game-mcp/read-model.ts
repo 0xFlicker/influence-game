@@ -1006,7 +1006,7 @@ export class ProductionGameMcpReadModel {
     contentHandling?: string;
   }> {
     requireProducerAccess(access);
-    const livePermissions = access.userId
+    const livePermissions = access.userId && typeof this.db?.select === "function"
       ? (await getPermissionsForUser(this.db, access.userId)).permissions
       : [];
     const providerEvidence = evidenceType === PROVIDER_ATTEMPT_EVIDENCE_TYPE;
@@ -1023,7 +1023,11 @@ export class ProductionGameMcpReadModel {
           cursor,
           cursorBinding: producerTraceCursorBinding(access),
           evidenceType,
-          accessor: { userId: access.userId, roles: ["producer"], permissions: livePermissions },
+          accessor: {
+            userId: access.userId,
+            roles: ["producer"],
+            ...(livePermissions.length > 0 ? { permissions: livePermissions } : {}),
+          },
         },
       ),
     };
@@ -1043,7 +1047,7 @@ export class ProductionGameMcpReadModel {
     contentHandling?: string;
   }> {
     requireProducerAccess(access);
-    const livePermissions = access.userId
+    const livePermissions = access.userId && typeof this.db?.select === "function"
       ? (await getPermissionsForUser(this.db, access.userId)).permissions
       : [];
     const providerEvidenceRequested = params.evidenceType === PROVIDER_ATTEMPT_EVIDENCE_TYPE;
@@ -1055,7 +1059,7 @@ export class ProductionGameMcpReadModel {
       purpose: params.purpose ?? "production_game_mcp_read_trace_content",
       maxBytes: clamp(params.maxBytes ?? DEFAULT_TRACE_CONTENT_BYTES, 1, MAX_TRACE_CONTENT_BYTES),
       offsetBytes: clamp(params.offsetBytes ?? 0, 0, Number.MAX_SAFE_INTEGER),
-      accessor: { userId: access.userId, roles: ["producer"], permissions: livePermissions },
+      accessor: { userId: access.userId, roles: ["producer"], ...(livePermissions.length > 0 ? { permissions: livePermissions } : {}) },
     });
     if (
       result.ok
@@ -1090,7 +1094,7 @@ export class ProductionGameMcpReadModel {
     privateReasoning: unknown;
   }> {
     requireProducerAccess(access);
-    const livePermissions = access.userId
+    const livePermissions = access.userId && typeof this.db?.select === "function"
       ? (await getPermissionsForUser(this.db, access.userId)).permissions
       : [];
     return {
@@ -1099,7 +1103,7 @@ export class ProductionGameMcpReadModel {
         ...params,
         limit: clamp(params.limit ?? 20, 1, 100),
         maxBytes: clamp(params.maxBytes ?? DEFAULT_TRACE_CONTENT_BYTES, 1, MAX_TRACE_CONTENT_BYTES),
-        accessor: { userId: access.userId, roles: ["producer"], permissions: livePermissions },
+        accessor: { userId: access.userId, roles: ["producer"], ...(livePermissions.length > 0 ? { permissions: livePermissions } : {}) },
       }),
     };
   }
