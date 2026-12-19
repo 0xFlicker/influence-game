@@ -69,7 +69,7 @@ if [ "${#pushed_oids[@]}" -eq 0 ]; then
   exit 0
 fi
 
-changed_files="$(printf '%s' "$changed_files" | LC_ALL=C sort -u)"
+changed_files="$(LC_ALL=C sort -u <<< "$changed_files")"
 
 needs_static_and_unit=0
 needs_postgres=0
@@ -78,18 +78,50 @@ if [ "${PRE_PUSH_ALL:-0}" = "1" ]; then
   needs_static_and_unit=1
   needs_postgres=1
 else
-  if printf '%s\n' "$changed_files" | grep -Eq '^(packages/|scripts/|workers/|\.github/|\.githooks/|e2e/|deployment/|Dockerfile|package\.json$|bun\.lock$|bunfig.*\.toml$|tsconfig\.json$)'; then
+  if grep -Eq '^(packages/|scripts/|workers/|\.github/|\.githooks/|e2e/|deployment/|Dockerfile|package\.json$|bun\.lock$|bunfig.*\.toml$|tsconfig\.json$)' <<< "$changed_files"; then
     needs_static_and_unit=1
   fi
   if [ "${PRE_PUSH_POSTGRES:-0}" = "1" ] || { [ "$pushing_main" -eq 1 ] && [ "$needs_static_and_unit" -eq 1 ]; }; then
     needs_postgres=1
-  elif printf '%s\n' "$changed_files" | grep -Eq '^packages/api/'; then
+  elif grep -Eq '^packages/api/' <<< "$changed_files"; then
     needs_postgres=1
   fi
 fi
 
 if [ "$needs_static_and_unit" -eq 0 ] && [ "$needs_postgres" -eq 0 ]; then
   echo "[pre-push] No code, script, or workflow changes in pushed commits; skipping local test suites."
+  exit 0
+fi
+
+unique_oids=()
+while IFS= read -r oid; do
+  [ -n "$oid" ] && unique_oids+=("$oid")
+done < <(printf '%s\n' "${pushed_oids[@]}" | LC_ALL=C sort -u)
+
+is_oid_cached() {
+  local oid="$1"
+  local lane="$2"
+  [ -f "$cache_file" ] && grep -Fqx "${oid} ${lane}" "$cache_file"
+}
+
+all_required_cached=1
+for oid in "${unique_oids[@]}"; do
+  if [ "$needs_static_and_unit" -eq 1 ]; then
+    if ! is_oid_cached "$oid" "static" || ! is_oid_cached "$oid" "provider-free"; then
+      all_required_cached=0
+      break
+    fi
+  fi
+  if [ "$needs_postgres" -eq 1 ]; then
+    if ! is_oid_cached "$oid" "postgres"; then
+      all_required_cached=0
+      break
+    fi
+  fi
+done
+
+if [ "$all_required_cached" -eq 1 ]; then
+  echo "[pre-push] Required checks already verified for pushed commit(s)."
   exit 0
 fi
 
@@ -100,27 +132,27 @@ if [ ! -d "$repo_root/node_modules" ]; then
 fi
 
 head_oid="$(git rev-parse HEAD)"
-cacheable_oid=""
-if [ "${#pushed_oids[@]}" -eq 1 ] && [ "${pushed_oids[0]}" = "$head_oid" ]; then
-  if git diff --quiet HEAD -- && git diff --cached --quiet HEAD --; then
-    cacheable_oid="$head_oid"
-  else
-    echo "[pre-push] Working tree has uncommitted tracked changes; running checks without recording a SHA cache entry."
-  fi
+if [ "${#unique_oids[@]}" -ne 1 ] || [ "${unique_oids[0]}" != "$head_oid" ]; then
+  echo "[pre-push] Refusing to verify uncached commit(s) that do not match checked-out HEAD (${head_oid:0:8})." >&2
+  echo "[pre-push] Check out the exact branch/commit being pushed and retry (or bypass intentionally with 'git push --no-verify')." >&2
+  exit 1
 fi
 
-is_cached() {
-  local lane="$1"
-  [ -n "$cacheable_oid" ] && [ -f "$cache_file" ] && grep -Fqx "${cacheable_oid} ${lane}" "$cache_file"
-}
+untracked_tested="$(git ls-files --others --exclude-standard -- packages scripts workers e2e deployment)"
+if ! git diff --quiet HEAD -- || ! git diff --cached --quiet HEAD -- || [ -n "$untracked_tested" ]; then
+  echo "[pre-push] Working tree does not match pushed commit ${head_oid:0:8} (uncommitted changes or untracked files in tested paths)." >&2
+  echo "[pre-push] Commit or stash changes so local checks verify the exact pushed snapshot (or bypass intentionally with 'git push --no-verify')." >&2
+  exit 1
+fi
+
+verified_oid="$head_oid"
 
 record_cache() {
   local lane="$1"
-  [ -z "$cacheable_oid" ] && return 0
   mkdir -p "$(dirname "$cache_file")"
   touch "$cache_file"
-  if ! grep -Fqx "${cacheable_oid} ${lane}" "$cache_file"; then
-    printf '%s %s\n' "$cacheable_oid" "$lane" >> "$cache_file"
+  if ! grep -Fqx "${verified_oid} ${lane}" "$cache_file"; then
+    printf '%s %s\n' "$verified_oid" "$lane" >> "$cache_file"
     # Keep the cache file bounded.
     local line_count
     line_count="$(wc -l < "$cache_file" | tr -d ' ')"
@@ -141,14 +173,11 @@ from urllib.parse import urlparse
 parsed = urlparse(sys.argv[1])
 host = parsed.hostname or "127.0.0.1"
 port = parsed.port or 5432
-sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-sock.settimeout(2.0)
 try:
-    sock.connect((host, port))
+    with socket.create_connection((host, port), timeout=2.0):
+        pass
 except OSError:
     sys.exit(1)
-finally:
-    sock.close()
 PY
   then
     echo "[pre-push] Local PostgreSQL is not reachable (${db_url})." >&2
@@ -169,8 +198,8 @@ run_in_clean_git_env() {
 }
 
 if [ "$needs_static_and_unit" -eq 1 ]; then
-  if is_cached "static"; then
-    echo "[pre-push] Static checks already verified for ${cacheable_oid:0:8}."
+  if is_oid_cached "$verified_oid" "static"; then
+    echo "[pre-push] Static checks already verified for ${verified_oid:0:8}."
   else
     echo "[pre-push] Running static checks (typecheck, mcp:schemas:check, lint)..."
     run_in_clean_git_env bun run typecheck
@@ -179,8 +208,8 @@ if [ "$needs_static_and_unit" -eq 1 ]; then
     record_cache "static"
   fi
 
-  if is_cached "provider-free"; then
-    echo "[pre-push] Provider-free tests already verified for ${cacheable_oid:0:8}."
+  if is_oid_cached "$verified_oid" "provider-free"; then
+    echo "[pre-push] Provider-free tests already verified for ${verified_oid:0:8}."
   else
     echo "[pre-push] Running provider-free tests (bun run test)..."
     run_in_clean_git_env bun run test
@@ -189,8 +218,8 @@ if [ "$needs_static_and_unit" -eq 1 ]; then
 fi
 
 if [ "$needs_postgres" -eq 1 ]; then
-  if is_cached "postgres"; then
-    echo "[pre-push] API / PostgreSQL tests already verified for ${cacheable_oid:0:8}."
+  if is_oid_cached "$verified_oid" "postgres"; then
+    echo "[pre-push] API / PostgreSQL tests already verified for ${verified_oid:0:8}."
   else
     check_postgres_reachable
     echo "[pre-push] Running API / PostgreSQL tests (bun run test:postgres)..."

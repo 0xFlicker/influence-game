@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -75,6 +76,7 @@ function createFixtureRepo() {
   return {
     root,
     baseOid,
+    git,
     commitFile,
     runHook,
     cleanup: () => rmSync(root, { recursive: true, force: true }),
@@ -164,5 +166,97 @@ test("pre-push runs postgres tests only for packages/api or main pushes and supp
     ]);
   } finally {
     fixture.cleanup();
+  }
+});
+
+test("pre-push rejects uncached pushes when working tree is dirty or does not match HEAD", () => {
+  const fixture = createFixtureRepo();
+  try {
+    const firstOid = fixture.commitFile("packages/web/src/a.tsx", "export const a = 1;\n");
+    const secondOid = fixture.commitFile("packages/web/src/b.tsx", "export const b = 2;\n");
+
+    // Pushing an uncached non-HEAD commit must fail closed without running tests on HEAD.
+    const wrongHead = fixture.runHook(`refs/heads/other ${firstOid} refs/heads/other ${fixture.baseOid}\n`);
+    expect(wrongHead.result.status).toBe(1);
+    expect(wrongHead.result.stderr).toContain("do not match checked-out HEAD");
+    expect(wrongHead.calls).toEqual([]);
+
+    // Dirty tracked file must fail closed.
+    writeFileSync(join(fixture.root, "packages/web/src/b.tsx"), "export const b = 999;\n");
+    const dirtyTracked = fixture.runHook(`refs/heads/feat ${secondOid} refs/heads/feat ${firstOid}\n`);
+    expect(dirtyTracked.result.status).toBe(1);
+    expect(dirtyTracked.result.stderr).toContain("Working tree does not match pushed commit");
+    expect(dirtyTracked.calls).toEqual([]);
+    fixture.git("checkout", "--", "packages/web/src/b.tsx");
+
+    // Untracked file in a tested path must also fail closed.
+    writeFileSync(join(fixture.root, "packages/web/src/untracked.ts"), "export const u = 1;\n");
+    const dirtyUntracked = fixture.runHook(`refs/heads/feat ${secondOid} refs/heads/feat ${firstOid}\n`);
+    expect(dirtyUntracked.result.status).toBe(1);
+    expect(dirtyUntracked.result.stderr).toContain("Working tree does not match pushed commit");
+    expect(dirtyUntracked.calls).toEqual([]);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("pre-push classifies large diffs (>3000 files) without SIGPIPE under pipefail", () => {
+  const fixture = createFixtureRepo();
+  try {
+    const dir = join(fixture.root, "packages/api/src/many");
+    mkdirSync(dir, { recursive: true });
+    for (let i = 0; i < 3100; i += 1) {
+      writeFileSync(join(dir, `file-${String(i).padStart(4, "0")}.ts`), `export const n = ${i};\n`);
+    }
+    fixture.git("add", "packages/api/src/many");
+    fixture.git("commit", "--quiet", "-m", "add many api files");
+    const largeOid = fixture.git("rev-parse", "HEAD");
+
+    const res = fixture.runHook(`refs/heads/feat ${largeOid} refs/heads/feat ${fixture.baseOid}\n`);
+    expect(res.result.status).toBe(0);
+    expect(res.calls).toEqual([
+      "run typecheck|GIT_DIR=",
+      "run mcp:schemas:check|GIT_DIR=",
+      "run lint|GIT_DIR=",
+      "run test|GIT_DIR=",
+      "run test:postgres|GIT_DIR=",
+    ]);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("pre-push PostgreSQL probe accepts IPv6 loopback URLs", async () => {
+  const server = createServer((socket) => socket.end());
+  let port = 0;
+  try {
+    await new Promise<void>((resolveListen, rejectListen) => {
+      server.once("error", rejectListen);
+      server.listen(0, "::1", () => {
+        port = (server.address() as AddressInfo).port;
+        resolveListen();
+      });
+    });
+  } catch {
+    // Skip only if the host disables IPv6 loopback entirely.
+    server.close();
+    return;
+  }
+
+  const fixture = createFixtureRepo();
+  try {
+    const apiOid = fixture.commitFile("packages/api/src/ipv6.ts", "export const ok = true;\n");
+    const res = fixture.runHook(
+      `refs/heads/feat ${apiOid} refs/heads/feat ${fixture.baseOid}\n`,
+      {
+        PRE_PUSH_SKIP_DB_PROBE: "0",
+        TEST_DATABASE_URL: `postgresql://influence:influence@[::1]:${port}/influence_test`,
+      },
+    );
+    expect(res.result.status).toBe(0);
+    expect(res.calls).toContain("run test:postgres|GIT_DIR=");
+  } finally {
+    fixture.cleanup();
+    await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
   }
 });
