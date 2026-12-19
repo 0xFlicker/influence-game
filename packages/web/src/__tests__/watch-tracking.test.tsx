@@ -1194,6 +1194,13 @@ describe("MomentReactions and GameCard progress bar markup", () => {
         ["rx-cue-0", "down", 2],
         ["rx-cue-1", "up", 3],
       ]);
+      // UC-08: Verify cumulative run tracking (same-sentiment bursts accumulate clientRunTapCount
+      // within a run while tapCount stays incremental, and sentiment flip increments clientRunId).
+      expect(reactionFetches.map((req) => [req.body.clientRunId, req.body.clientRunTapCount, req.body.tapCount])).toEqual([
+        [1, 1, 1],
+        [2, 1, 1],
+        [1, 1, 1],
+      ]);
       // Resolving the delayed first request afterward must not duplicate any already-drained bursts.
       await act(async () => {
         resolveDelayedFirst?.();
@@ -1201,6 +1208,253 @@ describe("MomentReactions and GameCard progress bar markup", () => {
         await Promise.resolve();
       });
       expect(reactionFetches).toHaveLength(3);
+
+      // Same-sentiment consecutive bursts (3 up flushed, then 2 more up flushed) carry cumulative clientRunTapCount=3 then 5
+      // with identical clientRunId=1 while tapCount deltas stay 3 then 2.
+      reactionFetches.length = 0;
+      await act(async () => {
+        rxDirector.seek(0, 0);
+        rxUpBtn.click();
+        rxUpBtn.click();
+        rxUpBtn.click();
+        window.dispatchEvent(new Event("pagehide"));
+      });
+      await act(async () => {
+        rxUpBtn.click();
+        rxUpBtn.click();
+        window.dispatchEvent(new Event("pagehide"));
+      });
+      expect(reactionFetches.map((req) => [req.body.sentiment, req.body.tapCount, req.body.clientRunId, req.body.clientRunTapCount])).toEqual([
+        ["up", 3, 3, 3],
+        ["up", 2, 3, 5],
+      ]);
+
+      // WP-09: Hidden replay reaching natural completion MUST NOT overwrite newer progress from another tab,
+      // and restoring visibility MUST NOT replay that hidden terminal transition as a fresh completion.
+      clearAuthToken();
+      let hiddenPutCount = 0;
+      globalThis.fetch = Object.assign(
+        async (input: string | URL | Request) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          if (url.includes("/api/watch/progress/g-hidden-end")) {
+            hiddenPutCount += 1;
+          }
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        },
+        { preconnect: originalFetch.preconnect },
+      ) as typeof fetch;
+
+      const hiddenDir = new PresentationDirector<WatchCue>({
+        policy,
+        clock: fakeClock,
+        followTail: false,
+      });
+      hiddenDir.load([
+        { key: "hc-0", baseDurationMs: 4000 },
+        { key: "hc-1", baseDurationMs: 4000 },
+      ]);
+      function HiddenEndHarness() {
+        useWatchProgressTracking({
+          enabled: true,
+          director: hiddenDir,
+          timeline: {
+            fps: 30,
+            frameCount: 240,
+            getFrame: () => Math.min(239, Math.round((hiddenDir.getSnapshot().cursor * 4000 + hiddenDir.getElapsedBaseMs()) / 1000 * 30)),
+            subscribe: () => () => {},
+            target: () => null,
+          },
+          gameId: "g-hidden-end",
+          gameKind: "influence",
+          live: false,
+          getCueMetadata: () => {
+            const snap = hiddenDir.getSnapshot();
+            return {
+              canonicalSequence: snap.cursor + 1,
+              cursor: null,
+              followingLive: false,
+              canComplete: true,
+              atEpisodeEnd: snap.endedNaturally && snap.cursor >= 1,
+            };
+          },
+        });
+        return null;
+      }
+      await act(async () => {
+        root.render(<HiddenEndHarness />);
+      });
+      // Visible playback for 2 seconds, then switch away (hide Tab 1).
+      await act(async () => {
+        hiddenDir.play();
+        advanceClock(2000);
+        await Promise.resolve();
+      });
+      Object.defineProperty(document, "hidden", { configurable: true, value: true });
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+        await Promise.resolve();
+      });
+      // Tab 2 (foreground) writes newer resumable progress while Tab 1 is hidden.
+      const tab2Timestamp = Date.now() + 5_000;
+      writeLocalWatchProgress(
+        makeRecord({
+          gameId: "g-hidden-end",
+          gameKind: "influence",
+          cueKey: "hc-0",
+          elapsedMs: 1234,
+          completed: false,
+          progressRatio: 0.15,
+          updatedAtMs: tab2Timestamp,
+        }),
+        "anon",
+      );
+      hiddenPutCount = 0;
+      // Tab 1's hidden director reaches natural completion.
+      await act(async () => {
+        advanceClock(8_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(hiddenDir.getSnapshot().endedNaturally).toBe(true);
+      expect(hiddenPutCount).toBe(0);
+      expect(readLocalWatchProgress("g-hidden-end", "anon")).toMatchObject({
+        cueKey: "hc-0",
+        elapsedMs: 1234,
+        completed: false,
+        updatedAtMs: tab2Timestamp,
+      });
+      // Returning to Tab 1 MUST NOT replay the hidden completion as a fresh write.
+      Object.defineProperty(document, "hidden", { configurable: true, value: false });
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(hiddenPutCount).toBe(0);
+      expect(readLocalWatchProgress("g-hidden-end", "anon")).toMatchObject({
+        cueKey: "hc-0",
+        elapsedMs: 1234,
+        completed: false,
+        updatedAtMs: tab2Timestamp,
+      });
+
+      // WP-03: Mounted DramaticReplayViewer remounts and applies the next viewer's resume target
+      // on A -> B switch (with existing sessionStorage progress) AND A -> anonymous logout so
+      // continued playback never saves account A's position into account B or anonymous.
+      const scopeSwitchGameId = "g-mounted-switch";
+      writeSessionWatchProgress(
+        makeRecord({
+          gameId: scopeSwitchGameId,
+          gameKind: "influence",
+          cueKey: "classic:2:done",
+          canonicalSequence: 2,
+          elapsedMs: 1_800,
+          updatedAtMs: Date.now() + 1_000,
+        }),
+        "user:user-a",
+      );
+      writeSessionWatchProgress(
+        makeRecord({
+          gameId: scopeSwitchGameId,
+          gameKind: "influence",
+          cueKey: "classic:1:done",
+          canonicalSequence: 1,
+          elapsedMs: 600,
+          updatedAtMs: Date.now() + 2_000,
+        }),
+        "user:user-b",
+      );
+      setAuthToken(userAJwt);
+      const switchViewerProps = {
+        live: false,
+        presentationHydrationStatus: "ready" as const,
+        game: {
+          id: scopeSwitchGameId,
+          slug: "mounted-switch",
+          status: "completed" as const,
+          visibility: "public" as const,
+          currentRound: 2,
+          maxRounds: 4,
+          currentPhase: "END" as const,
+          playerCount: 2,
+          players: [],
+          modelLabel: "test",
+          createdAt: "2026-10-06T00:00:00.000Z",
+        },
+        players: [
+          { id: "p1", name: "Alice", persona: "Strategist", status: "alive" as const, shielded: false },
+          { id: "p2", name: "Bob", persona: "Diplomat", status: "alive" as const, shielded: false },
+        ],
+        messages: [
+          {
+            id: 1,
+            gameId: scopeSwitchGameId,
+            round: 1,
+            phase: "INTRODUCTION" as const,
+            fromPlayerId: "p1",
+            fromPlayerName: "Alice",
+            toPlayerIds: null,
+            scope: "public" as const,
+            text: "ACCOUNT_B_ROUND_ONE_LINE",
+            timestamp: 1000,
+          },
+          {
+            id: 2,
+            gameId: scopeSwitchGameId,
+            round: 2,
+            phase: "VOTE" as const,
+            fromPlayerId: "p2",
+            fromPlayerName: "Bob",
+            toPlayerIds: null,
+            scope: "public" as const,
+            text: "ACCOUNT_A_ROUND_TWO_LINE",
+            timestamp: 2000,
+          },
+        ],
+      };
+      await act(async () => {
+        root.render(<DramaticReplayViewer {...switchViewerProps} />);
+      });
+      expect(container.textContent ?? "").toContain("Round 2");
+
+      // Switch to user-b (who already has sessionStorage progress at Round 1) -> viewer MUST remount
+      // and resume Round 1 instead of staying at user-a's Round 2; triggering a flush persists Round 1 only.
+      await act(async () => {
+        setAuthToken(userBJwt);
+        window.dispatchEvent(new Event("auth:session-ready"));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(container.textContent ?? "").toContain("Round 1");
+      await act(async () => {
+        window.dispatchEvent(new Event("pagehide"));
+        await Promise.resolve();
+      });
+      expect(readSessionWatchProgress(scopeSwitchGameId, "user:user-b")?.canonicalSequence).toBe(1);
+
+      // Logout to anonymous -> viewer MUST remount cleanly at the beginning (opening 0:00);
+      // skipping intro into Round 1 and flushing must never inherit or persist user-a's Round 2.
+      await act(async () => {
+        clearAuthToken();
+        window.dispatchEvent(new Event("auth:session-cleared"));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(container.textContent ?? "").toContain("THE HOUSE");
+      expect(container.textContent ?? "").not.toContain("Round 2");
+      expect(container.textContent ?? "").not.toContain("ACCOUNT_A_ROUND_TWO_LINE");
+      const skipIntroBtn = Array.from(container.querySelectorAll("button")).find((b) => b.textContent?.includes("Skip intro"));
+      if (skipIntroBtn) {
+        await act(async () => {
+          skipIntroBtn.click();
+          await Promise.resolve();
+          await Promise.resolve();
+          window.dispatchEvent(new Event("pagehide"));
+          await Promise.resolve();
+        });
+      }
+      expect(readSessionWatchProgress(scopeSwitchGameId, "anon")?.canonicalSequence ?? null).not.toBe(2);
+      expect(readLocalWatchProgress(scopeSwitchGameId, "anon")?.canonicalSequence ?? null).not.toBe(2);
 
       await act(async () => {
         root.unmount();

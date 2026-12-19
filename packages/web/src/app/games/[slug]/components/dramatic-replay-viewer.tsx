@@ -88,6 +88,7 @@ import {
   useInitialWatchProgress,
   useMomentReactionBatcher,
   useWatchProgressTracking,
+  useWatchViewerScope,
 } from "@/components/watch/use-watch-tracking";
 import type { InitialWatchResumeDecision } from "@/lib/watch-progress";
 
@@ -125,12 +126,14 @@ export function DramaticReplayViewer(props: DramaticReplayViewerProps) {
   // MatchWatchShell passes `embedded` for normal in-page layout; external embeds pass `anonymous`/`readOnlyEmbed`.
   const trackingEnabled = !props.anonymous && !props.readOnlyEmbed && props.preferenceScope !== "production";
   const explicitLink = Boolean(shared.state || props.startCue || props.startSequence !== undefined);
+  const viewerScope = useWatchViewerScope();
   const initialWatch = useInitialWatchProgress(props.game.id, trackingEnabled, Boolean(props.live), explicitLink);
   if (shared.error) return <p role="alert">{shared.error}</p>;
   if (!shared.ready || !preferences.ready || !initialWatch.ready) return <WatchWaiting label="Preparing the player…" />;
+  const sessionKey = trackingEnabled ? `${props.game.id}:${viewerScope}` : props.game.id;
   return (
     <MotionConfig reducedMotion="user">
-      <PlaybackContractBoundary key={props.game.id}><DramaticReplayTheater {...props} shared={shared.state} preferences={preferences} initialWatchDecision={initialWatch.decision} /></PlaybackContractBoundary>
+      <PlaybackContractBoundary key={sessionKey}><DramaticReplayTheater {...props} shared={shared.state} preferences={preferences} initialWatchDecision={initialWatch.decision} /></PlaybackContractBoundary>
     </MotionConfig>
   );
 }

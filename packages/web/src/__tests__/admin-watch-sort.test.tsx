@@ -23,6 +23,7 @@ test("Influence AdminPanel keeps recent pagination under Most watched and Werewo
           Object.defineProperty(globalThis, name, { configurable: true, value: name === "window" ? dom : dom[name] });
         }
 
+        let currentPathname = "/admin/werewolf";
         let currentSearch = "sort=most_watched&visibility=visible&q=oldest";
         const routerReplacements = [];
         mock.module("next/navigation", () => ({
@@ -34,7 +35,7 @@ test("Influence AdminPanel keeps recent pagination under Most watched and Werewo
               currentSearch = idx >= 0 ? url.slice(idx + 1) : "";
             },
           }),
-          usePathname: () => "/admin/werewolf",
+          usePathname: () => currentPathname,
           useSearchParams: () => new URLSearchParams(currentSearch),
         }));
         mock.module("next/link", () => ({
@@ -62,7 +63,7 @@ test("Influence AdminPanel keeps recent pagination under Most watched and Werewo
         const { QueryClient, QueryClientProvider } = await import("@tanstack/react-query");
         const { AdminSessionProvider } = await import("./src/app/admin/admin-session");
         const { AdminPanel } = await import("./src/app/admin/admin-panel");
-        const { GameList } = await import("./src/app/admin/werewolf/workspace");
+        const { GameList, GameWorkspace } = await import("./src/app/admin/werewolf/workspace");
 
         const makeCompletedInfluenceGame = (idx, viewCount) => ({
           id: "inf-" + idx,
@@ -121,8 +122,9 @@ test("Influence AdminPanel keeps recent pagination under Most watched and Werewo
           makeCompletedInfluenceGame(7, 40),
         ];
 
+        let hiddenFlag = false;
         const requestedUrls = [];
-        globalThis.fetch = async (input) => {
+        globalThis.fetch = async (input, init) => {
           const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
           requestedUrls.push(url);
           if (url.includes("/api/admin/games")) {
@@ -131,23 +133,56 @@ test("Influence AdminPanel keeps recent pagination under Most watched and Werewo
               headers: { "Content-Type": "application/json" },
             });
           }
+          if (url.includes("/api/admin/werewolf/wolf-oldest-top") && (!init?.method || init.method === "GET")) {
+            return new Response(
+              JSON.stringify({
+                id: "wolf-oldest-top",
+                slug: "wolf-oldest-hit",
+                status: "completed",
+                hidden: hiddenFlag,
+                createdAt: "2026-01-01T00:00:00.000Z",
+                endedAt: "2026-01-01T01:00:00.000Z",
+                snapshot: {
+                  rulesVersion: 14,
+                  day: 3,
+                  phase: "end",
+                  cursor: 20,
+                  players: [],
+                  outcome: { faction: "villagers", reason: "all_wolves_eliminated" },
+                },
+                capabilities: { stop: false, visibility: true, production: false },
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          if (init?.method === "POST" || init?.method === "PATCH") {
+            hiddenFlag = true;
+            return new Response(JSON.stringify({ ok: true, hidden: true }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
           if (url.includes("/api/admin/werewolf")) {
             return new Response(
-              JSON.stringify([
-                {
-                  id: "wolf-oldest-top",
-                  slug: "wolf-oldest-hit",
-                  status: "completed",
-                  createdAt: "2026-01-01T00:00:00.000Z",
-                  playerCount: 6,
-                  hidden: false,
-                  viewCount: 88,
-                  progress: { day: 3, phase: "end" },
-                  error: null,
-                  cost: null,
-                  production: { active: 0, failed: 0 },
-                },
-              ]),
+              JSON.stringify(
+                hiddenFlag
+                  ? []
+                  : [
+                      {
+                        id: "11111111-2222-3333-4444-555555555555",
+                        slug: "wolf-oldest-hit",
+                        status: "completed",
+                        createdAt: "2026-01-01T00:00:00.000Z",
+                        playerCount: 6,
+                        hidden: false,
+                        viewCount: 88,
+                        progress: { day: 3, phase: "end" },
+                        error: null,
+                        cost: null,
+                        production: { active: 0, failed: 0 },
+                      },
+                    ],
+              ),
               { status: 200, headers: { "Content-Type": "application/json" } },
             );
           }
@@ -185,8 +220,9 @@ test("Influence AdminPanel keeps recent pagination under Most watched and Werewo
         assert.equal(panelView.container.querySelectorAll("tbody tr").length, 8);
         await act(async () => cleanup());
 
-        // 2. Werewolf Admin GameList (UC-01): forwards sort=most_watched, visibility, and q to server endpoint.
-        const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+        // 2. Werewolf Admin GameList (UC-01 & UC-09): forwards sort=most_watched, visibility, and trimmed q
+        //    to server endpoint, and renders server-matched UUID and whitespace-padded slug results directly.
+        const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 60_000 } } });
         let wolfView;
         await act(async () => {
           wolfView = render(
@@ -205,7 +241,67 @@ test("Influence AdminPanel keeps recent pagination under Most watched and Werewo
         assert.ok(wolfRequest.includes("q=oldest"), "Expected q=oldest in " + wolfRequest);
         assert.ok(wolfView.container.textContent?.includes("Top 100 by views"));
         await act(async () => cleanup());
+
+        // UC-09a: Searching by full UUID (not present in slug) still renders the server-matched row.
+        currentSearch = "visibility=visible&q=11111111-2222-3333-4444-555555555555";
+        await act(async () => {
+          wolfView = render(
+            createElement(
+              QueryClientProvider,
+              { client: queryClient },
+              createElement(AdminSessionProvider, { scope: "test-wolf" }, createElement(GameList)),
+            ),
+          );
+        });
+        await waitFor(() => assert.ok(wolfView.container.textContent?.includes("wolf-oldest-hit")));
+        await act(async () => cleanup());
+
+        // UC-09b: Whitespace-padded slug search renders the server-matched row and sends trimmed q.
+        currentSearch = "visibility=visible&q=%20%20wolf-oldest-hit%20%20";
+        await act(async () => {
+          wolfView = render(
+            createElement(
+              QueryClientProvider,
+              { client: queryClient },
+              createElement(AdminSessionProvider, { scope: "test-wolf" }, createElement(GameList)),
+            ),
+          );
+        });
+        await waitFor(() => assert.ok(wolfView.container.textContent?.includes("wolf-oldest-hit")));
+        assert.ok(requestedUrls.some((url) => url.includes("q=wolf-oldest-hit") && !url.includes("%20")));
+        await act(async () => cleanup());
+
+        // 3. UC-10: Visibility mutation in GameWorkspace invalidates cached filtered list queries so
+        //    returning immediately to /admin/werewolf?visibility=visible refetches fresh rows.
+        const sharedClient = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 60_000, gcTime: 60_000 } } });
+        const cachedListKey = ["admin", "test-wolf-inv", "/api/admin/werewolf?sort=most_watched&visibility=visible"];
+        sharedClient.setQueryData(cachedListKey, [{ id: "wolf-oldest-top", slug: "wolf-oldest-hit", hidden: false }]);
+        assert.equal(sharedClient.getQueryState(cachedListKey)?.isInvalidated, false);
+
+        currentPathname = "/admin/werewolf/wolf-oldest-top";
+        currentSearch = "sort=most_watched&visibility=visible";
+        let workspaceView;
+        await act(async () => {
+          workspaceView = render(
+            createElement(
+              QueryClientProvider,
+              { client: sharedClient },
+              createElement(
+                AdminSessionProvider,
+                { scope: "test-wolf-inv" },
+                createElement(GameWorkspace, { gameId: "wolf-oldest-top" }, null),
+              ),
+            ),
+          );
+        });
+        await waitFor(() => assert.ok(workspaceView.getByRole("button", { name: "Hide game" })));
+        await act(async () => {
+          fireEvent.click(workspaceView.getByRole("button", { name: "Hide game" }));
+        });
+        await waitFor(() => assert.equal(sharedClient.getQueryState(cachedListKey)?.isInvalidated, true));
+        await act(async () => cleanup());
         queryClient.clear();
+        sharedClient.clear();
         await dom.close();
         process.exit(0);
       `,

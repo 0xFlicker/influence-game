@@ -52,6 +52,21 @@ const clientViewerAuthSnapshot = () =>
   `${resolveWatchViewerScope()}:${hasAuthenticatedWatchSession() ? "1" : "0"}`;
 
 /**
+ * Hydration-safe subscription to the active watch viewer scope (`"anon"` or `"user:<id>"`),
+ * used to key mounted playback sessions so switching accounts or logging out cleanly
+ * unmounts the prior viewer's director and initializes the next viewer's resume target.
+ */
+export function useWatchViewerScope(): string {
+  const hydrated = useSyncExternalStore(subscribeNoop, clientHydrated, serverHydrated);
+  const scope = useSyncExternalStore(
+    subscribeWatchViewerScope,
+    resolveWatchViewerScope,
+    () => "anon",
+  );
+  return hydrated ? scope : "anon";
+}
+
+/**
  * Resolves initial resume target with strict `session -> local -> server` priority.
  * Hydration-safe via `useSyncExternalStore`; zero network wait for explicit links,
  * pre-resolved parent decisions, same-tab reloads (sessionStorage hit), and signed-out
@@ -337,7 +352,10 @@ export function useWatchProgressTracking<C extends WatchCue>({
       activeSegmentStartMs = allowStart && isActivelyPlaying() ? nowPerf : null;
     };
 
-    const handleReplayTailTransition = (snap: ReturnType<PresentationDirector<C>["getSnapshot"]>) => {
+    const handleReplayTailTransition = (
+      snap: ReturnType<PresentationDirector<C>["getSnapshot"]>,
+      fromUserNavigation = false,
+    ) => {
       const meta = getCueMetadataRef.current(director.getActiveCue());
       const canComplete = meta.canComplete ?? !liveRef.current;
       const atReplayTail =
@@ -347,12 +365,17 @@ export function useWatchProgressTracking<C extends WatchCue>({
         && snap.cueKeys.length > 0
         && (meta.atEpisodeEnd ?? true);
       if (atReplayTail) {
-        // Flush completion only once per transition to the terminal end so a finished
-        // idle tab never keeps overwriting newer positions from another tab/device.
-        if (!wasAtReplayTail && (dirty || activeViewMs > 0 || snap.endedNaturally)) {
+        // Record arrival at the terminal end even while hidden so a hidden completion
+        // is never replayed as a fresh completion when the tab later becomes visible.
+        // Only write completed=true when the transition occurs during visible playback
+        // or explicit foreground navigation, preventing background tabs from erasing
+        // newer foreground progress from another tab/device.
+        if (!wasAtReplayTail) {
           wasAtReplayTail = true;
-          dirty = true;
-          flush(true, false);
+          if (!document.hidden && (fromUserNavigation || dirty || activeViewMs > 0 || snap.endedNaturally)) {
+            dirty = true;
+            flush(true, false);
+          }
         }
       } else {
         wasAtReplayTail = false;
@@ -373,6 +396,11 @@ export function useWatchProgressTracking<C extends WatchCue>({
 
       settleActivePlayback();
 
+      if (document.hidden) {
+        handleReplayTailTransition(snap, false);
+        return;
+      }
+
       if (nav !== lastNavigationRevision) {
         lastNavigationRevision = nav;
         hasUserSeeked = true;
@@ -386,7 +414,7 @@ export function useWatchProgressTracking<C extends WatchCue>({
         flush(false, false);
       }
 
-      handleReplayTailTransition(snap);
+      handleReplayTailTransition(snap, false);
 
       if (snap.activeKey !== lastActiveKey) {
         lastActiveKey = snap.activeKey;
@@ -422,17 +450,24 @@ export function useWatchProgressTracking<C extends WatchCue>({
           return;
         }
         settleActivePlayback();
+        if (document.hidden) {
+          if (nav !== lastNavigationRevision) {
+            lastNavigationRevision = nav;
+          }
+          handleReplayTailTransition(snap, false);
+          return;
+        }
         if (nav !== lastNavigationRevision) {
           lastNavigationRevision = nav;
           hasUserSeeked = true;
           dirty = true;
-          handleReplayTailTransition(snap);
+          handleReplayTailTransition(snap, true);
           if (dirty) {
             flush(!snap.isPlaying, false, true);
           }
           return;
         }
-        handleReplayTailTransition(snap);
+        handleReplayTailTransition(snap, false);
         if (!snap.isPlaying && dirty) {
           flush(true, false);
         }
@@ -548,6 +583,9 @@ export function useMomentReactionBatcher<C extends WatchCue>({
   const drainingRef = useRef(false);
   const flushTimerRef = useRef<number | null>(null);
   const sentTapsByCueRef = useRef<Map<string, number>>(new Map());
+  const cueRunStateRef = useRef<
+    Map<string, { sentiment: WatchMomentSentiment; runId: number; runTapCount: number }>
+  >(new Map());
   const sessionIdRef = useRef<string>(createReactionSessionId());
   const nextClientSeqRef = useRef(0);
 
@@ -621,6 +659,7 @@ export function useMomentReactionBatcher<C extends WatchCue>({
 
   useEffect(() => {
     sentTapsByCueRef.current.clear();
+    cueRunStateRef.current.clear();
     previousCueKeyRef.current = null;
     currentCueKeyRef.current = director.getSnapshot().activeKey;
     sessionIdRef.current = createReactionSessionId();
@@ -687,9 +726,25 @@ export function useMomentReactionBatcher<C extends WatchCue>({
       const isThinking = director.getThinkingFrame() !== null;
       const activePart = getActivePartRef.current(cue, isThinking);
 
+      const prevRun = cueRunStateRef.current.get(cueKey);
+      const nextRun =
+        prevRun && prevRun.sentiment === sentiment
+          ? {
+              sentiment,
+              runId: prevRun.runId,
+              runTapCount: Math.min(WATCH_MAX_TAPS_PER_CUE, prevRun.runTapCount + 1),
+            }
+          : {
+              sentiment,
+              runId: (prevRun?.runId ?? 0) + 1,
+              runTapCount: 1,
+            };
+      cueRunStateRef.current.set(cueKey, nextRun);
+
       if (samePending && pendingRef.current) {
         const nextCount = Math.min(WATCH_MAX_TAPS_PER_CUE, pendingRef.current.payload.tapCount + 1);
         pendingRef.current.payload.tapCount = nextCount;
+        pendingRef.current.payload.clientRunTapCount = nextRun.runTapCount;
         sentTapsByCueRef.current.set(cueKey, sentAlready + 1);
       } else {
         sentTapsByCueRef.current.set(cueKey, sentAlready + 1);
@@ -712,6 +767,8 @@ export function useMomentReactionBatcher<C extends WatchCue>({
             playbackMode: playbackModeRef.current,
             clientSessionId: sessionIdRef.current,
             clientSeq,
+            clientRunId: nextRun.runId,
+            clientRunTapCount: nextRun.runTapCount,
           },
           analyticsGameId: analyticsGameIdRef.current ?? gameId,
           watchId: getWatchIdRef.current?.() ?? null,
