@@ -3,7 +3,7 @@ import { and, asc, eq, inArray, isNull, not, or, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { processAccountDeletionTask } from "./account-deletion-worker.js";
 import { processBrowserNotificationDelivery } from "./browser-notifications.js";
-import { flushDirtyWatchStateToPostgres } from "./watch-tracking.js";
+import { flushDirtyWatchStateToPostgres, flushDirtyWatchStatsForAdminBestEffort } from "./watch-tracking.js";
 import {
   expiredCharacterReferenceQueue,
   recoverAgentGenerationSlots,
@@ -1488,6 +1488,52 @@ export async function executeAsyncJob(
       const prevWrapRequired =
         envelope.payload?.wrapRequired === true || envelope.payload?.retryFailedOnWrap === true;
       const prevPassProgress = envelope.payload?.passProgress === true;
+
+      if (envelope.payload?.statsOnly === true) {
+        const statsOutcome = await flushDirtyWatchStatsForAdminBestEffort(db, {
+          afterGameId,
+          maxDurationMs: 25_000,
+          enqueueBackgroundDrain: false,
+        });
+        const advancingCursor = statsOutcome.nextCursor !== null;
+        const batchMadeProgress = statsOutcome.clearedStats > 0;
+        const retainedInBatch = statsOutcome.hadRetained;
+        const passProgress = prevPassProgress || batchMadeProgress;
+        const needsWrap = !advancingCursor && prevWrapRequired && afterGameId !== null;
+
+        if (advancingCursor) {
+          const delaySeconds = batchMadeProgress ? 2 : 5;
+          await enqueueAsyncJobIfConfigured("watch_state_flush", "dirty_stats", {
+            delaySeconds,
+            payload: {
+              statsOnly: true,
+              afterGameId: statsOutcome.nextCursor,
+              ...(prevWrapRequired || retainedInBatch ? { wrapRequired: true } : {}),
+              ...(passProgress ? { passProgress: true } : {}),
+              stalledAttempts: prevStalled,
+            },
+          });
+        } else if (!statsOutcome.drained || needsWrap) {
+          const nextStalled = passProgress ? 0 : prevStalled + 1;
+          if (nextStalled <= 5) {
+            const delaySeconds = passProgress
+              ? 2
+              : clampDelaySeconds(15 * 2 ** Math.min(nextStalled - 1, 3), 15, 120);
+            await enqueueAsyncJobIfConfigured("watch_state_flush", "dirty_stats", {
+              delaySeconds,
+              payload: {
+                statsOnly: true,
+                stalledAttempts: nextStalled,
+              },
+            });
+          }
+        }
+        return {
+          kind: envelope.kind,
+          targetId: envelope.targetId,
+          status: statsOutcome.flushedGames > 0 || statsOutcome.clearedStats > 0 ? "flushed" : "clean",
+        };
+      }
 
       const outcome = await flushDirtyWatchStateToPostgres(db, { afterGameId });
       const advancingCursor = outcome.nextCursor !== null;

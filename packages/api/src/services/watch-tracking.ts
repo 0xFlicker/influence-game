@@ -18,8 +18,10 @@ import {
   resolveCloudWatchStateTransport,
   WatchReactionCapExceededError,
   WatchUserDeletedError,
+  type CloudWatchGameStats,
   type CloudWatchStateTransport,
 } from "../lib/aws-dynamodb-watch-state.js";
+import { enqueueAsyncJobIfConfigured } from "./cloud-job-dispatcher.js";
 import {
   readCompletedGameEntryMetadataProjection,
   readPublicNonCompletedGameEntryProjection,
@@ -1010,31 +1012,102 @@ export async function flushDirtyWatchStateToPostgres(
   };
 }
 
+export interface AdminWatchStatsFlushOutcome {
+  flushedGames: number;
+  clearedStats: number;
+  drained: boolean;
+  hadRetained: boolean;
+  nextCursor: string | null;
+  backgroundDrainScheduled: boolean;
+}
+
+const DEFAULT_ADMIN_STATS_FLUSH_MAX_DURATION_MS = 8_000;
+const DEFAULT_ADMIN_STATS_ACK_CONCURRENCY = 25;
+
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  let nextIndex = 0;
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const index = nextIndex++;
+        if (index >= items.length) return;
+        await worker(items[index]!);
+      }
+    }),
+  );
+}
+
 /**
  * Best-effort aggregate stats flush used by admin listings before SQL sorting by
  * view count. Prefers the dedicated `DIRTY_STATS` partition (which clears per game
- * immediately upon aggregate sync, independent of pending `DIRTY_REACTIONS`), and
- * walks all remaining pages with no arbitrary 2,000-game cutoff so every pending
- * aggregate is synchronized before authoritative SQL ranking.
+ * immediately upon aggregate sync, independent of pending `DIRTY_REACTIONS`), using
+ * batched DynamoDB `BatchGetItem` reads, bulk version-fenced PostgreSQL upserts, and
+ * bounded-concurrency conditional acknowledgements. Enforces a wall-clock budget
+ * (`maxDurationMs`) so oversized backlogs never exhaust an HTTP request deadline and
+ * instead hand off remaining pages to resumable background `watch_state_flush` jobs.
  */
 export async function flushDirtyWatchStatsForAdminBestEffort(
   db: DrizzleDB,
-  options: { limit?: number; transport?: CloudWatchStateTransport | null } = {},
-): Promise<void> {
-  const pageSize = Math.max(1, Math.min(199, options.limit ?? 100));
+  options: {
+    limit?: number;
+    afterGameId?: string | null;
+    maxDurationMs?: number;
+    ackConcurrency?: number;
+    enqueueBackgroundDrain?: boolean;
+    transport?: CloudWatchStateTransport | null;
+  } = {},
+): Promise<AdminWatchStatsFlushOutcome> {
+  const pageSize = Math.max(1, Math.min(100, options.limit ?? 100));
+  const maxDurationMs = Math.max(1, options.maxDurationMs ?? DEFAULT_ADMIN_STATS_FLUSH_MAX_DURATION_MS);
+  const ackConcurrency = Math.max(1, Math.min(50, options.ackConcurrency ?? DEFAULT_ADMIN_STATS_ACK_CONCURRENCY));
+  const enqueueBackgroundDrain = options.enqueueBackgroundDrain ?? true;
   const transport = options.transport !== undefined
     ? options.transport
     : resolveCloudWatchStateTransport();
-  if (!transport) return;
+  if (!transport) {
+    return {
+      flushedGames: 0,
+      clearedStats: 0,
+      drained: true,
+      hadRetained: false,
+      nextCursor: null,
+      backgroundDrainScheduled: false,
+    };
+  }
+
+  const startedAtMs = Date.now();
+  let flushedGames = 0;
+  let clearedStats = 0;
+  let drained = true;
+  let nextCursor: string | null = null;
+  let anyPageHadFailure = false;
+  let anyUncleared = false;
+  let backgroundDrainScheduled = false;
 
   try {
     if (transport.listDirtyStatsGames && transport.clearDirtyStatsGameIfUnchanged) {
-      let cursor: string | undefined;
+      let cursor: string | undefined = options.afterGameId?.trim() || undefined;
       while (true) {
         const listed = await transport.listDirtyStatsGames(pageSize + 1, cursor);
         if (listed.length === 0) break;
-        const pageItems = listed.slice(0, pageSize);
+        const rawPageItems = listed.slice(0, pageSize);
         const hasMore = listed.length > pageSize;
+
+        // Dedupe defensive guard so bulk PostgreSQL ON CONFLICT DO UPDATE never sees
+        // duplicate game_id rows in a single INSERT even under custom transport doubles.
+        const seenIds = new Set<string>();
+        const pageItems = rawPageItems.filter((entry) => {
+          if (seenIds.has(entry.gameId)) return false;
+          seenIds.add(entry.gameId);
+          return true;
+        });
+
         const ids = pageItems.map((entry) => entry.gameId);
         const existingRows = await db
           .select({ id: schema.games.id })
@@ -1042,69 +1115,193 @@ export async function flushDirtyWatchStatsForAdminBestEffort(
           .where(inArray(schema.games.id, ids));
         const existingSet = new Set(existingRows.map((row) => row.id));
 
-        for (const entry of pageItems) {
-          try {
-            if (!existingSet.has(entry.gameId)) {
-              await transport.clearDirtyStatsGameIfUnchanged(entry.gameId, entry.dirtyToken);
-              continue;
+        const orphanEntries = pageItems.filter((entry) => !existingSet.has(entry.gameId));
+        const existingEntries = pageItems.filter((entry) => existingSet.has(entry.gameId));
+
+        let readSucceeded = true;
+        const statsMap = new Map<string, CloudWatchGameStats>();
+        const failedReadIds = new Set<string>();
+        if (existingEntries.length > 0) {
+          const existingIds = existingEntries.map((entry) => entry.gameId);
+          if (transport.readGameStatsBatch) {
+            try {
+              const batched = await transport.readGameStatsBatch(existingIds);
+              for (const [gameId, stats] of batched) {
+                statsMap.set(gameId, stats);
+              }
+            } catch (error) {
+              readSucceeded = false;
+              anyPageHadFailure = true;
+              console.warn(
+                "[watch-tracking] Failed batched dirty stats read:",
+                error instanceof Error ? error.message : String(error),
+              );
             }
-            const stats = await transport.readGameStats(entry.gameId);
-            if (stats) {
-              const updatedAtIso = new Date(stats.updatedAtMs || entry.dirtyAtMs).toISOString();
+          } else {
+            await runWithConcurrency(existingIds, ackConcurrency, async (gameId) => {
+              try {
+                const stats = await transport.readGameStats(gameId);
+                if (stats) statsMap.set(gameId, stats);
+              } catch (error) {
+                failedReadIds.add(gameId);
+                anyPageHadFailure = true;
+                console.warn(
+                  "[watch-tracking] Failed to read dirty stats for game:",
+                  gameId,
+                  error instanceof Error ? error.message : String(error),
+                );
+              }
+            });
+          }
+        }
+
+        let upsertSucceeded = true;
+        if (readSucceeded && existingEntries.length > 0) {
+          const valuesToUpsert: Array<typeof schema.gameWatchStats.$inferInsert> = [];
+          for (const entry of existingEntries) {
+            if (failedReadIds.has(entry.gameId)) continue;
+            const stats = statsMap.get(entry.gameId);
+            if (!stats) continue;
+            valuesToUpsert.push({
+              gameId: entry.gameId,
+              viewCount: stats.viewCount,
+              upReactionCount: stats.upReactionCount,
+              downReactionCount: stats.downReactionCount,
+              statsVersion: stats.statsVersion,
+              updatedAt: new Date(stats.updatedAtMs || entry.dirtyAtMs).toISOString(),
+            });
+          }
+          if (valuesToUpsert.length > 0) {
+            try {
               await db
                 .insert(schema.gameWatchStats)
-                .values({
-                  gameId: entry.gameId,
-                  viewCount: stats.viewCount,
-                  upReactionCount: stats.upReactionCount,
-                  downReactionCount: stats.downReactionCount,
-                  statsVersion: stats.statsVersion,
-                  updatedAt: updatedAtIso,
-                })
+                .values(valuesToUpsert)
                 .onConflictDoUpdate({
                   target: schema.gameWatchStats.gameId,
                   set: {
-                    viewCount: sql`GREATEST(${schema.gameWatchStats.viewCount}, ${stats.viewCount})`,
-                    upReactionCount: stats.upReactionCount,
-                    downReactionCount: stats.downReactionCount,
-                    statsVersion: stats.statsVersion,
-                    updatedAt: sql`GREATEST(${schema.gameWatchStats.updatedAt}, ${updatedAtIso})`,
+                    viewCount: sql`GREATEST(${schema.gameWatchStats.viewCount}, excluded.view_count)`,
+                    upReactionCount: sql`excluded.up_reaction_count`,
+                    downReactionCount: sql`excluded.down_reaction_count`,
+                    statsVersion: sql`excluded.stats_version`,
+                    updatedAt: sql`GREATEST(${schema.gameWatchStats.updatedAt}, excluded.updated_at)`,
                   },
-                  where: sql`${schema.gameWatchStats.statsVersion} <= ${stats.statsVersion}`,
+                  where: sql`${schema.gameWatchStats.statsVersion} <= excluded.stats_version`,
                 });
+              flushedGames += valuesToUpsert.length;
+            } catch (error) {
+              upsertSucceeded = false;
+              anyPageHadFailure = true;
+              console.warn(
+                "[watch-tracking] Failed bulk dirty stats upsert:",
+                error instanceof Error ? error.message : String(error),
+              );
             }
-            await transport.clearDirtyStatsGameIfUnchanged(entry.gameId, entry.dirtyToken);
+          }
+        }
+
+        const entriesToAck = readSucceeded && upsertSucceeded
+          ? [
+              ...orphanEntries,
+              ...existingEntries.filter((entry) => !failedReadIds.has(entry.gameId)),
+            ]
+          : orphanEntries;
+
+        const clearFn = transport.clearDirtyStatsGameIfUnchanged;
+        await runWithConcurrency(entriesToAck, ackConcurrency, async (entry) => {
+          try {
+            const cleared = await clearFn(entry.gameId, entry.dirtyToken);
+            if (cleared) clearedStats++;
+            else anyUncleared = true;
           } catch (error) {
+            anyPageHadFailure = true;
             console.warn(
-              "[watch-tracking] Failed to flush dirty stats for game:",
+              "[watch-tracking] Failed to clear dirty stats marker for game:",
               entry.gameId,
               error instanceof Error ? error.message : String(error),
             );
           }
-        }
-        if (!hasMore) break;
-        cursor = pageItems[pageItems.length - 1]!.gameId;
-      }
-      return;
-    }
+        });
 
-    let cursor: string | null = null;
-    while (true) {
-      const outcome = await flushDirtyWatchStateToPostgres(db, {
-        limit: pageSize,
-        afterGameId: cursor,
-        includeReactions: false,
-        transport,
-      });
-      if (!outcome.nextCursor) break;
-      cursor = outcome.nextCursor;
+        if (!hasMore) {
+          drained = !anyPageHadFailure && !anyUncleared;
+          nextCursor = null;
+          break;
+        }
+        cursor = rawPageItems[rawPageItems.length - 1]!.gameId;
+        if (Date.now() - startedAtMs >= maxDurationMs) {
+          drained = false;
+          nextCursor = cursor;
+          break;
+        }
+      }
+    } else {
+      let cursor: string | null = options.afterGameId?.trim() || null;
+      while (true) {
+        const outcome = await flushDirtyWatchStateToPostgres(db, {
+          limit: pageSize,
+          afterGameId: cursor,
+          includeReactions: false,
+          transport,
+        });
+        flushedGames += outcome.flushedGames;
+        clearedStats += outcome.clearedGames;
+        if (outcome.failedGames > 0) anyPageHadFailure = true;
+        if (outcome.unclearedGames > 0) anyUncleared = true;
+        if (!outcome.nextCursor) {
+          drained = !anyPageHadFailure && !anyUncleared;
+          nextCursor = null;
+          break;
+        }
+        cursor = outcome.nextCursor;
+        if (Date.now() - startedAtMs >= maxDurationMs) {
+          drained = false;
+          nextCursor = cursor;
+          break;
+        }
+      }
     }
   } catch (error) {
+    drained = false;
+    anyPageHadFailure = true;
     console.warn(
       "[watch-tracking] Opportunistic dirty flush failed:",
       error instanceof Error ? error.message : String(error),
     );
   }
+
+  const hadRetained = anyPageHadFailure || anyUncleared;
+  if (!drained && enqueueBackgroundDrain) {
+    const usesDirtyStats = Boolean(
+      transport.listDirtyStatsGames && transport.clearDirtyStatsGameIfUnchanged,
+    );
+    backgroundDrainScheduled = await enqueueAsyncJobIfConfigured(
+      "watch_state_flush",
+      usesDirtyStats ? "dirty_stats" : "backlog",
+      {
+        delaySeconds: 0,
+        payload: {
+          ...(usesDirtyStats ? { statsOnly: true } : {}),
+          ...(nextCursor ? { afterGameId: nextCursor } : {}),
+          ...(hadRetained ? { wrapRequired: true } : {}),
+        },
+      },
+    ).catch((error) => {
+      console.warn(
+        "[watch-tracking] Failed to schedule background dirty stats drain:",
+        error instanceof Error ? error.message : String(error),
+      );
+      return false;
+    });
+  }
+
+  return {
+    flushedGames,
+    clearedStats,
+    drained,
+    hadRetained,
+    nextCursor,
+    backgroundDrainScheduled,
+  };
 }
 
 /**
@@ -1123,7 +1320,7 @@ export async function getGameWatchStatsMap(
 
   if (options.flushDirty !== false) {
     await flushDirtyWatchStatsForAdminBestEffort(db, {
-      limit: 50,
+      limit: 100,
       transport: options.transport,
     });
   }

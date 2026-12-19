@@ -1627,7 +1627,7 @@ describe("MomentReactions and GameCard progress bar markup", () => {
     expect(result.exitCode).toBe(0);
   });
 
-  test("Werewolf account switch ignores previous account's audience-switch history.replaceState URL and resumes incoming account's saved position", () => {
+  test("HouseGameEntry + Werewolf account switch preserves original entry share across client-resolved identity unmount and resumes incoming account's saved position", () => {
     const result = Bun.spawnSync(
       [
         process.execPath,
@@ -1725,12 +1725,46 @@ describe("MomentReactions and GameCard progress bar markup", () => {
             };
           };
 
+          const lobbyPayload = {
+            id: "wolf-switch-id",
+            slug: "wolf-switch-slug",
+            gameKind: "werewolf",
+            status: "completed",
+            visibility: "public",
+            started: true,
+            playerCount: 6,
+            modelLabel: "test",
+            preset: "one_wolf",
+            players: [],
+            episode: { title: "Wolf Test", description: "desc" },
+          };
+
           const watchRequests = [];
+          let entryFetchCount = 0;
+          let resolveAccountBEntry = null;
           globalThis.fetch = async (input) => {
             const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            if (url.includes("/api/game-entries/wolf-switch-slug")) {
+              entryFetchCount += 1;
+              if (entryFetchCount === 2) {
+                // Delay Account B's client identity lookup so HouseGameEntry renders GameEntryLoading
+                // and unmounts WerewolfEntry completely while window.location.search holds A's URL.
+                await new Promise((resolve) => {
+                  resolveAccountBEntry = resolve;
+                });
+              }
+              return new Response(JSON.stringify({
+                id: "wolf-switch-id",
+                slug: "wolf-switch-slug",
+                gameKind: "werewolf",
+                visibility: "public",
+              }), {
+                status: 200,
+                headers: { "Content-Type": "application/json" },
+              });
+            }
             if (url.includes("/api/watch/progress/wolf-switch-id")) {
-              // Simulate Account B's server-saved progress (no local/session storage so
-              // WerewolfEntryLoaded transitions through GameEntryLoading and remounts WerewolfViewer).
+              // Account B has server-only progress at cursor 1 (mystery).
               return new Response(JSON.stringify({
                 progress: {
                   gameId: "wolf-switch-id",
@@ -1766,6 +1800,12 @@ describe("MomentReactions and GameCard progress bar markup", () => {
                 headers: { "Content-Type": "application/json" },
               });
             }
+            if (url.includes("/api/werewolf/wolf-switch-slug")) {
+              return new Response(JSON.stringify(lobbyPayload), {
+                status: 200,
+                headers: { "Content-Type": "application/json" },
+              });
+            }
             if (url.includes("/position")) {
               return new Response(JSON.stringify({ cursor: 2, key: "wolf-switch-id:omniscient:2" }), {
                 status: 200,
@@ -1784,10 +1824,8 @@ describe("MomentReactions and GameCard progress bar markup", () => {
           const { setAuthToken } = await import("./src/lib/api");
           const { writeSessionWatchProgress } = await import("./src/lib/watch-progress");
           const { InfluenceAuthContext } = await import("./src/hooks/use-auth");
-          const { WerewolfEntry } = await import("./src/components/games/werewolf/werewolf-entry");
+          const { HouseGameEntry } = await import("./src/components/games/house-game-entry");
 
-          // Account A saved at cursor 2 (mystery); Account B has ONLY server-saved progress
-          // at cursor 1 (mystery) so switching to B forces WerewolfViewer unmount + remount.
           writeSessionWatchProgress({
             gameId: "wolf-switch-id",
             gameKind: "werewolf",
@@ -1802,58 +1840,46 @@ describe("MomentReactions and GameCard progress bar markup", () => {
             updatedAtMs: Date.now() - 1000,
           }, "user:wolf-user-a");
 
-          const testAuth = {
+          const makeAuthState = (userId) => ({
             ready: true,
             authenticated: true,
-            account: null,
+            account: { id: userId, publicId: userId, roles: ["gamer"], permissions: [] },
             tokenClaims: null,
             hydrationError: false,
             refresh: async () => {},
             openSignIn: () => {},
             signOut: async () => {},
-          };
+          });
 
           setAuthToken(jwtA);
           const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-          const initialGame = {
-            id: "wolf-switch-id",
-            slug: "wolf-switch-slug",
-            gameKind: "werewolf",
-            status: "completed",
-            visibility: "public",
-            started: true,
-            playerCount: 6,
-            modelLabel: "test",
-            preset: "one_wolf",
-            players: [],
-            episode: { title: "Wolf Test", description: "desc" },
-          };
 
-          // Mount WerewolfEntry (generic replay without ?audience=) as Account A.
+          // Mount HouseGameEntry WITHOUT initial identity (client-resolved metadata bootstrap fallback).
           let view;
-          await act(async () => {
-            view = render(
+          const renderTree = (authValue) =>
+            createElement(
+              QueryClientProvider,
+              { client: queryClient },
               createElement(
-                QueryClientProvider,
-                { client: queryClient },
-                createElement(
-                  InfluenceAuthContext.Provider,
-                  { value: testAuth },
-                  createElement(WerewolfEntry, {
-                    slug: "wolf-switch-slug",
-                    replay: true,
-                    initialGame,
-                  }),
-                ),
+                InfluenceAuthContext.Provider,
+                { value: authValue },
+                createElement(HouseGameEntry, {
+                  slug: "wolf-switch-slug",
+                  mode: "replay",
+                  initialStatus: 503,
+                }),
               ),
             );
+
+          await act(async () => {
+            view = render(renderTree(makeAuthState("wolf-user-a")));
           });
           await waitFor(() => {
             const text = view.container.textContent || "";
             assert.ok(text.includes("MYSTERY_SPEECH_CURSOR_2"), "Expected Account A cursor 2, got: " + text);
           });
-          // Simulate Account A switching audiences (which mutates window.location.search via history.replaceState
-          // with Account A's cursor 2 cue URL).
+
+          // Simulate Account A switching audiences (mutates window.location.search via history.replaceState).
           window.history.replaceState(
             window.history.state,
             "",
@@ -1861,14 +1887,25 @@ describe("MomentReactions and GameCard progress bar markup", () => {
           );
           assert.ok(window.location.search.includes("cue=wolf-switch-id"));
 
-          // Switch to Account B -> WerewolfEntry keeps frozen original entryShare (no explicit cue link)
-          // even across WerewolfViewer unmount/remount while loading Account B's server progress,
-          // and mounts Account B's session at Account B's saved cursor 1 (mystery), NOT Account A's cursor 2 omniscient URL!
+          // Switch to Account B -> HouseGameEntry re-queries client identity (delayed) and unmounts WerewolfEntry!
           watchRequests.length = 0;
           await act(async () => {
             setAuthToken(jwtB);
+            view.rerender(renderTree(makeAuthState("wolf-user-b")));
             window.dispatchEvent(new dom.Event("auth:session-ready"));
             await Promise.resolve();
+          });
+          // Confirm WerewolfEntry + stage actually unmounted into GameEntryLoading while B's identity fetch is pending.
+          await waitFor(() => {
+            assert.equal(entryFetchCount, 2);
+            assert.equal(view.container.querySelector("[data-werewolf-stage]"), null);
+          });
+          assert.ok(resolveAccountBEntry, "Expected delayed Account B identity resolver");
+
+          // Release Account B's identity fetch -> HouseGameEntry remounts WerewolfEntry with frozen original share
+          // so Account B resumes at Account B's saved cursor 1 (mystery), NOT Account A's cursor 2 omniscient URL!
+          await act(async () => {
+            resolveAccountBEntry();
             await Promise.resolve();
           });
           await waitFor(() => {

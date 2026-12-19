@@ -1348,4 +1348,57 @@ describe("DynamoDB watch state transport", () => {
     expect(await transport.clearDirtyStatsGameIfUnchanged!("g-mono-ts", monoDirtyStats!.dirtyToken)).toBe(true);
     expect((await transport.listDirtyStatsGames!(50)).some((d) => d.gameId === "g-mono-ts")).toBe(false);
   });
+
+  test("readGameStatsBatch chunks >100 keys with ConsistentRead, retries UnprocessedKeys, and throws WatchBatchReadIncompleteError when exhausted", async () => {
+    const fake = createFakeDynamoFetch({ failFirstBatchOnce: true });
+    const transport = createAwsSigV4WatchStateTransport(
+      { region: "us-west-1", tableName: "watch-test" },
+      {
+        fetchFn: fake.fetchFn,
+        resolveCredentials: MOCK_CREDS,
+      },
+    );
+
+    const gameIds = Array.from({ length: 105 }, (_, i) => `g-batch-${String(i).padStart(3, "0")}`);
+    for (const [idx, gameId] of gameIds.entries()) {
+      fake.store.set(`GAME#${gameId}::STATS`, {
+        pk: { S: `GAME#${gameId}` },
+        sk: { S: "STATS" },
+        gameId: { S: gameId },
+        viewCount: { N: String(idx + 1) },
+        upReactionCount: { N: "0" },
+        downReactionCount: { N: "0" },
+        statsVersion: { N: "1" },
+        updatedAtMs: { N: String(10_000 + idx) },
+        statsDirtyToken: { S: `tok-${idx}` },
+      });
+    }
+
+    const batched = await transport.readGameStatsBatch!(gameIds);
+    expect(batched.size).toBe(105);
+    expect(batched.get("g-batch-000")?.viewCount).toBe(1);
+    expect(batched.get("g-batch-104")?.viewCount).toBe(105);
+    expect(batched.get("g-batch-104")?.statsDirtyToken).toBe("tok-104");
+
+    const batchReqs = fake.calls.filter((r) => r.target === "DynamoDB_20120810.BatchGetItem");
+    // 1 initial chunk (100 keys) -> partial unprocessed retry (99 keys) + 1 second chunk (5 keys) = 3 calls
+    expect(batchReqs).toHaveLength(3);
+    for (const req of batchReqs) {
+      const reqItems = req.body.RequestItems as Record<string, { ConsistentRead?: boolean }>;
+      expect(reqItems["watch-test"]?.ConsistentRead).toBe(true);
+    }
+
+    // Exhausting UnprocessedKeys retries throws WatchBatchReadIncompleteError instead of returning partial results.
+    const stuckFake = createFakeDynamoFetch({ alwaysLeaveUnprocessedBatchKey: true });
+    const stuckTransport = createAwsSigV4WatchStateTransport(
+      { region: "us-west-1", tableName: "watch-test" },
+      {
+        fetchFn: stuckFake.fetchFn,
+        resolveCredentials: MOCK_CREDS,
+      },
+    );
+    await expect(stuckTransport.readGameStatsBatch!(["g-stuck-1", "g-stuck-2"])).rejects.toThrow(
+      WatchBatchReadIncompleteError,
+    );
+  });
 });

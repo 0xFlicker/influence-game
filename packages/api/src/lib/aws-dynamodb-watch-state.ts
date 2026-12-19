@@ -115,6 +115,7 @@ export interface CloudWatchStateTransport {
   listDirtyStatsGames?(limit?: number, afterGameId?: string): Promise<CloudDirtyStatsGame[]>;
   clearDirtyStatsGameIfUnchanged?(gameId: string, flushedDirtyToken: string): Promise<boolean>;
   readGameStats(gameId: string): Promise<CloudWatchGameStats | null>;
+  readGameStatsBatch?(gameIds: readonly string[]): Promise<Map<string, CloudWatchGameStats>>;
   listGameReactions(gameId: string): Promise<CloudMomentReactionRecord[]>;
   listDirtyGameReactionsPage(
     gameId: string,
@@ -254,6 +255,30 @@ function readNum(item: DdbItem | undefined, key: string): number | null {
 function readBool(item: DdbItem | undefined, key: string): boolean {
   const attr = item?.[key];
   return Boolean(attr && "BOOL" in attr && attr.BOOL);
+}
+
+function decodeGameStatsItem(
+  item: DdbItem | undefined,
+  fallbackGameId?: string,
+): CloudWatchGameStats | null {
+  if (!item) return null;
+  const pk = readStr(item, "pk");
+  const gameId =
+    readStr(item, "gameId")
+    ?? (pk?.startsWith("GAME#") ? pk.slice("GAME#".length) : null)
+    ?? fallbackGameId
+    ?? null;
+  if (!gameId) return null;
+  const statsDirtyToken = readStr(item, "statsDirtyToken");
+  return {
+    gameId,
+    viewCount: Math.max(0, Math.round(readNum(item, "viewCount") ?? 0)),
+    upReactionCount: Math.max(0, Math.round(readNum(item, "upReactionCount") ?? 0)),
+    downReactionCount: Math.max(0, Math.round(readNum(item, "downReactionCount") ?? 0)),
+    statsVersion: Math.max(0, Math.round(readNum(item, "statsVersion") ?? 0)),
+    updatedAtMs: Math.max(0, Math.round(readNum(item, "updatedAtMs") ?? 0)),
+    ...(statsDirtyToken !== null ? { statsDirtyToken } : {}),
+  };
 }
 
 function decodeProgressItem(item: DdbItem | undefined): WatchProgressRecord | null {
@@ -1017,17 +1042,49 @@ export function createAwsSigV4WatchStateTransport(
         },
         ConsistentRead: true,
       });
-      if (!response.Item) return null;
-      const statsDirtyToken = readStr(response.Item, "statsDirtyToken");
-      return {
-        gameId,
-        viewCount: Math.max(0, Math.round(readNum(response.Item, "viewCount") ?? 0)),
-        upReactionCount: Math.max(0, Math.round(readNum(response.Item, "upReactionCount") ?? 0)),
-        downReactionCount: Math.max(0, Math.round(readNum(response.Item, "downReactionCount") ?? 0)),
-        statsVersion: Math.max(0, Math.round(readNum(response.Item, "statsVersion") ?? 0)),
-        updatedAtMs: Math.max(0, Math.round(readNum(response.Item, "updatedAtMs") ?? 0)),
-        ...(statsDirtyToken !== null ? { statsDirtyToken } : {}),
-      };
+      return decodeGameStatsItem(response.Item, gameId);
+    },
+
+    async readGameStatsBatch(gameIds) {
+      const uniqueIds = [...new Set(gameIds)];
+      const output = new Map<string, CloudWatchGameStats>();
+      if (uniqueIds.length === 0) return output;
+
+      for (let offset = 0; offset < uniqueIds.length; offset += 100) {
+        let pendingKeys: DdbItem[] = uniqueIds.slice(offset, offset + 100).map((gameId) => ({
+          pk: { S: `GAME#${gameId}` },
+          sk: { S: "STATS" },
+        }));
+
+        const maxBatchAttempts = 5;
+        for (let attempt = 0; attempt < maxBatchAttempts && pendingKeys.length > 0; attempt++) {
+          if (attempt > 0) {
+            await sleepMs(25 * 2 ** (attempt - 1));
+          }
+          const response = await ddbRequest<{
+            Responses?: Record<string, DdbItem[]>;
+            UnprocessedKeys?: Record<string, { Keys?: DdbItem[] }>;
+          }>("BatchGetItem", {
+            RequestItems: {
+              [config.tableName]: {
+                Keys: pendingKeys,
+                ConsistentRead: true,
+              },
+            },
+          });
+          const rows = response.Responses?.[config.tableName] ?? [];
+          for (const row of rows) {
+            const decoded = decodeGameStatsItem(row);
+            if (!decoded) continue;
+            output.set(decoded.gameId, decoded);
+          }
+          pendingKeys = response.UnprocessedKeys?.[config.tableName]?.Keys ?? [];
+        }
+        if (pendingKeys.length > 0) {
+          throw new WatchBatchReadIncompleteError(pendingKeys.length);
+        }
+      }
+      return output;
     },
 
     async listGameReactions(gameId) {

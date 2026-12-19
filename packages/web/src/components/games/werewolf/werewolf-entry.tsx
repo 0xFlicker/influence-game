@@ -42,8 +42,11 @@ export function WerewolfEntry(props: {
   startCursor?: number;
   initialGame?: WerewolfLobbyData;
   initialMedia?: PublicPostgameMediaResponse;
+  /** Pre-resolved entry share frozen above HouseGameEntry's account-scoped identity query. */
+  initialEntryShare?: ReturnType<typeof useReplayShare>;
 }) {
-  const entryShare = useReplayShare(Boolean(props.replay));
+  const hookEntryShare = useReplayShare(Boolean(props.replay) && !props.initialEntryShare);
+  const entryShare = props.initialEntryShare ?? hookEntryShare;
   if (props.replay && !entryShare.ready) return <GameEntryLoading />;
   return <WerewolfEntryLoaded key={`${props.slug}:${Boolean(props.replay)}:${props.audience ?? ""}`} {...props} entryShare={entryShare} />;
 }
