@@ -5063,5 +5063,97 @@ export const gameDiaryHighlightPublications = pgTable("game_diary_highlight_publ
   check("game_diary_highlight_publications_source_check", sql`${table.source} IN ('producer', 'house_backfill')`),
 ]);
 
+export const userWatchProgress = pgTable("user_watch_progress", {
+  userId: text("user_id")
+    .notNull()
+    .references(() => users.id, { onDelete: "cascade" }),
+  gameId: text("game_id")
+    .notNull()
+    .references(() => games.id, { onDelete: "cascade" }),
+  gameKind: text("game_kind").notNull().$type<"influence" | "werewolf">(),
+  cueKey: text("cue_key"),
+  elapsedMs: integer("elapsed_ms").notNull().default(0),
+  canonicalSequence: integer("canonical_sequence"),
+  cursor: integer("cursor"),
+  audience: text("audience").$type<"mystery" | "omniscient" | null>(),
+  progressRatio: doublePrecision("progress_ratio").notNull().default(0),
+  completed: boolean("completed").notNull().default(false),
+  followingLive: boolean("following_live").notNull().default(false),
+  updatedAtMs: bigint("updated_at_ms", { mode: "number" }).notNull(),
+  updatedAt: text("updated_at")
+    .notNull()
+    .default(sql`now()::text`),
+}, (table) => [
+  primaryKey({ name: "user_watch_progress_pkey", columns: [table.userId, table.gameId] }),
+  index("user_watch_progress_user_updated_idx").on(table.userId, table.updatedAtMs),
+  check("user_watch_progress_game_kind_check", sql`${table.gameKind} IN ('influence', 'werewolf')`),
+  check("user_watch_progress_audience_check", sql`${table.audience} IS NULL OR ${table.audience} IN ('mystery', 'omniscient')`),
+  check("user_watch_progress_ratio_check", sql`${table.progressRatio} >= 0 AND ${table.progressRatio} <= 1`),
+  check("user_watch_progress_elapsed_check", sql`${table.elapsedMs} >= 0`),
+]);
+
+export const gameWatchStats = pgTable("game_watch_stats", {
+  gameId: text("game_id")
+    .primaryKey()
+    .references(() => games.id, { onDelete: "cascade" }),
+  viewCount: integer("view_count").notNull().default(0),
+  upReactionCount: integer("up_reaction_count").notNull().default(0),
+  downReactionCount: integer("down_reaction_count").notNull().default(0),
+  updatedAt: text("updated_at")
+    .notNull()
+    .default(sql`now()::text`),
+}, (table) => [
+  index("game_watch_stats_view_count_idx").on(table.viewCount),
+  check(
+    "game_watch_stats_counts_nonnegative_check",
+    sql`${table.viewCount} >= 0 AND ${table.upReactionCount} >= 0 AND ${table.downReactionCount} >= 0`,
+  ),
+]);
+
+export const gameWatchViewDedupes = pgTable("game_watch_view_dedupes", {
+  gameId: text("game_id")
+    .notNull()
+    .references(() => games.id, { onDelete: "cascade" }),
+  dedupeKey: text("dedupe_key").notNull(),
+  expiresAt: text("expires_at").notNull(),
+}, (table) => [
+  primaryKey({ name: "game_watch_view_dedupes_pkey", columns: [table.gameId, table.dedupeKey] }),
+  index("game_watch_view_dedupes_expires_idx").on(table.expiresAt),
+]);
+
+export const watchMomentReactions = pgTable("watch_moment_reactions", {
+  gameId: text("game_id")
+    .notNull()
+    .references(() => games.id, { onDelete: "cascade" }),
+  cueHash: text("cue_hash").notNull(),
+  viewerKeyHash: text("viewer_key_hash").notNull(),
+  userId: text("user_id").references(() => users.id, { onDelete: "set null" }),
+  gameKind: text("game_kind").notNull().$type<"influence" | "werewolf">(),
+  cueKey: text("cue_key").notNull(),
+  previousCueKey: text("previous_cue_key"),
+  sentiment: text("sentiment").notNull().$type<"up" | "down">(),
+  tapCount: integer("tap_count").notNull().default(1),
+  elapsedMs: integer("elapsed_ms").notNull().default(0),
+  cueDurationMs: integer("cue_duration_ms"),
+  boundaryDistanceMs: integer("boundary_distance_ms"),
+  activePart: text("active_part").notNull().$type<"opening" | "thinking" | "speech" | "scene">().default("scene"),
+  audience: text("audience").$type<"mystery" | "omniscient" | null>(),
+  playbackMode: text("playback_mode").notNull().$type<"live" | "replay">().default("replay"),
+  firstReactedAtMs: bigint("first_reacted_at_ms", { mode: "number" }).notNull(),
+  updatedAtMs: bigint("updated_at_ms", { mode: "number" }).notNull(),
+}, (table) => [
+  primaryKey({ name: "watch_moment_reactions_pkey", columns: [table.gameId, table.cueHash, table.viewerKeyHash] }),
+  index("watch_moment_reactions_game_cue_idx").on(table.gameId, table.cueKey),
+  index("watch_moment_reactions_user_idx")
+    .on(table.userId)
+    .where(sql`${table.userId} IS NOT NULL`),
+  check("watch_moment_reactions_game_kind_check", sql`${table.gameKind} IN ('influence', 'werewolf')`),
+  check("watch_moment_reactions_sentiment_check", sql`${table.sentiment} IN ('up', 'down')`),
+  check("watch_moment_reactions_tap_count_check", sql`${table.tapCount} >= 1 AND ${table.tapCount} <= 10`),
+  check("watch_moment_reactions_active_part_check", sql`${table.activePart} IN ('opening', 'thinking', 'speech', 'scene')`),
+  check("watch_moment_reactions_audience_check", sql`${table.audience} IS NULL OR ${table.audience} IN ('mystery', 'omniscient')`),
+  check("watch_moment_reactions_playback_mode_check", sql`${table.playbackMode} IN ('live', 'replay')`),
+]);
+
 export * from "./puzzler-schema";
 export * from "./puzzler-package-jobs";

@@ -1,0 +1,433 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
+import { schema, type DrizzleDB } from "../db/index.js";
+import { seedRBAC } from "../db/rbac-seed.js";
+import { createSessionToken } from "../middleware/auth.js";
+import { createDatabaseWakeController, isDeferredDatabaseWakePath } from "../middleware/database-wake.js";
+import { createWatchRoutes } from "../routes/watch.js";
+import { createAdminRoutes } from "../routes/admin.js";
+import { createWerewolfAdminRoutes } from "../routes/werewolf-admin.js";
+import { createLambdaSqsEventRoutes } from "../routes/lambda-sqs-events.js";
+import { deleteAccount } from "../services/account-deletion.js";
+import {
+  setCloudWatchStateTransportForTests,
+  type CloudDirtyWatchGame,
+  type CloudMomentReactionRecord,
+  type CloudWatchGameStats,
+  type CloudWatchStateTransport,
+} from "../lib/aws-dynamodb-watch-state.js";
+import { flushDirtyWatchStateToPostgres } from "../services/watch-tracking.js";
+import { setupTestDB } from "./test-utils.js";
+
+process.env.JWT_SECRET ??= "test-watch-tracking-jwt-secret-32chars!";
+
+let db: DrizzleDB;
+
+async function insertUser(id = randomUUID(), roles: string[] = []) {
+  await db.insert(schema.users).values({
+    id,
+    publicId: randomUUID(),
+    displayName: `Viewer ${id.slice(0, 6)}`,
+  });
+  for (const roleName of roles) {
+    const [role] = await db.select().from(schema.roles).where(eq(schema.roles.name, roleName));
+    if (role) {
+      await db.insert(schema.userRoles).values({ userId: id, roleId: role.id }).onConflictDoNothing();
+    }
+  }
+  return id;
+}
+
+async function insertGame(gameKind: "influence" | "werewolf" = "influence") {
+  const id = randomUUID();
+  const slug = `${gameKind}-${id.slice(0, 8)}`;
+  await db.insert(schema.games).values({
+    id,
+    slug,
+    gameKind,
+    status: "completed",
+    maxPlayers: 6,
+    config: JSON.stringify({ maxPlayers: 6, maxRounds: 6, visibility: "public" }),
+    createdAt: new Date().toISOString(),
+  });
+  return { id, slug };
+}
+
+beforeEach(async () => {
+  setCloudWatchStateTransportForTests(null);
+  db = await setupTestDB();
+});
+
+afterEach(() => {
+  setCloudWatchStateTransportForTests(null);
+});
+
+describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", () => {
+  test("zero-DB wake paths cover all /api/watch/* endpoints and onDatabaseWoken fires once per cold wake", async () => {
+    expect(isDeferredDatabaseWakePath("/api/watch/progress/game-1", null, "GET", true)).toBe(true);
+    expect(isDeferredDatabaseWakePath("/api/watch/progress/game-1", null, "PUT", true)).toBe(true);
+    expect(isDeferredDatabaseWakePath("/api/watch/progress/game-1", null, "POST", true)).toBe(true);
+    expect(isDeferredDatabaseWakePath("/api/watch/progress/batch", null, "POST", true)).toBe(true);
+    expect(isDeferredDatabaseWakePath("/api/watch/view", null, "POST", false)).toBe(true);
+    expect(isDeferredDatabaseWakePath("/api/watch/moment-reaction", null, "POST", false)).toBe(true);
+
+    let wokenCalls = 0;
+    let clock = 10_000;
+    const wake = createDatabaseWakeController(db, {
+      enabled: true,
+      now: () => clock,
+      waitForReady: async () => {},
+      onDatabaseWoken: () => {
+        wokenCalls++;
+      },
+    });
+    expect(await wake.ensureReady()).toBe("woken");
+    expect(wokenCalls).toBe(1);
+    clock += 1_000;
+    expect(await wake.ensureReady()).toBe("warm");
+    expect(wokenCalls).toBe(1);
+  });
+
+  test("saves and batch-reads authenticated progress with LWW semantics", async () => {
+    const userId = await insertUser();
+    const g1 = await insertGame("influence");
+    const g2 = await insertGame("werewolf");
+    const token = await createSessionToken(userId);
+    const app = createWatchRoutes(db);
+
+    const unauth = await app.request(`/api/watch/progress/${g1.id}`);
+    expect(unauth.status).toBe(401);
+
+    const nowMs = Date.now();
+    const save1 = await app.request(`/api/watch/progress/${g1.id}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        gameKind: "influence",
+        cueKey: "r2:speech:4",
+        elapsedMs: 2500,
+        canonicalSequence: 14,
+        progressRatio: 0.42,
+        completed: false,
+        followingLive: false,
+        updatedAtMs: nowMs,
+      }),
+    });
+    expect(save1.status).toBe(200);
+    expect(await save1.json()).toEqual({ ok: true, saved: true });
+
+    // Stale write is ignored by LWW guard.
+    const stale = await app.request(`/api/watch/progress/${g1.id}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        gameKind: "influence",
+        cueKey: "r1:speech:1",
+        elapsedMs: 100,
+        canonicalSequence: 2,
+        progressRatio: 0.05,
+        completed: false,
+        followingLive: false,
+        updatedAtMs: nowMs - 5_000,
+      }),
+    });
+    expect(await stale.json()).toEqual({ ok: true, saved: false });
+
+    // Save completed Werewolf replay.
+    await app.request(`/api/watch/progress/${g2.id}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        gameKind: "werewolf",
+        cueKey: "ending:result",
+        elapsedMs: 9000,
+        cursor: 48,
+        audience: "mystery",
+        progressRatio: 0.99,
+        completed: true,
+        followingLive: false,
+        updatedAtMs: nowMs,
+      }),
+    });
+
+    const fetched = await app.request(`/api/watch/progress/${g1.id}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(fetched.status).toBe(200);
+    const fetchedBody = (await fetched.json()) as { progress: { cueKey: string; elapsedMs: number } };
+    expect(fetchedBody.progress.cueKey).toBe("r2:speech:4");
+    expect(fetchedBody.progress.elapsedMs).toBe(2500);
+
+    const batch = await app.request("/api/watch/progress/batch", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ gameIds: [g1.id, g2.id] }),
+    });
+    expect(batch.status).toBe(200);
+    const batchBody = (await batch.json()) as {
+      items: Record<string, { progressRatio: number; completed: boolean; audience: string | null }>;
+    };
+    expect(batchBody.items[g1.id]?.progressRatio).toBe(0.42);
+    expect(batchBody.items[g2.id]).toMatchObject({ progressRatio: 1, completed: true, audience: "mystery" });
+  });
+
+  test("counts deduped active views, excludes bots and staff, records moment reactions, and exposes views to admin", async () => {
+    await seedRBAC(db);
+    const viewerId = await insertUser();
+    const adminId = await insertUser(randomUUID(), ["admin"]);
+
+    const influenceGame = await insertGame("influence");
+    const werewolfGame = await insertGame("werewolf");
+    const viewerToken = await createSessionToken(viewerId);
+    const adminToken = await createSessionToken(adminId, { roles: ["admin"], permissions: ["view_admin"] });
+
+    const watchApp = createWatchRoutes(db);
+    const browserHeaders = {
+      "Content-Type": "application/json",
+      "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0",
+      "x-forwarded-for": "203.0.113.42",
+    };
+
+    // Bot excluded
+    const botRes = await watchApp.request("/api/watch/view", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "User-Agent": "Googlebot/2.1" },
+      body: JSON.stringify({ gameId: influenceGame.id, gameKind: "influence", activeSeconds: 20, playbackMode: "replay" }),
+    });
+    expect(await botRes.json()).toEqual({ counted: false, reason: "bot" });
+
+    // Staff excluded
+    const staffRes = await watchApp.request("/api/watch/view", {
+      method: "POST",
+      headers: { ...browserHeaders, Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ gameId: influenceGame.id, gameKind: "influence", activeSeconds: 20, playbackMode: "replay" }),
+    });
+    expect(await staffRes.json()).toEqual({ counted: false, reason: "staff" });
+
+    // Below threshold excluded
+    const shortRes = await watchApp.request("/api/watch/view", {
+      method: "POST",
+      headers: browserHeaders,
+      body: JSON.stringify({
+        gameId: influenceGame.id,
+        gameKind: "influence",
+        activeSeconds: 4,
+        totalDurationSeconds: 180,
+        playbackMode: "replay",
+      }),
+    });
+    expect(await shortRes.json()).toEqual({ counted: false, reason: "threshold" });
+
+    // Valid anonymous view counts once, then dedupes
+    const anon1 = await watchApp.request("/api/watch/view", {
+      method: "POST",
+      headers: browserHeaders,
+      body: JSON.stringify({ gameId: influenceGame.id, gameKind: "influence", activeSeconds: 16, playbackMode: "replay" }),
+    });
+    expect(await anon1.json()).toEqual({ counted: true });
+
+    const anonDup = await watchApp.request("/api/watch/view", {
+      method: "POST",
+      headers: browserHeaders,
+      body: JSON.stringify({ gameId: influenceGame.id, gameKind: "influence", activeSeconds: 30, playbackMode: "replay" }),
+    });
+    expect(await anonDup.json()).toEqual({ counted: false, reason: "duplicate" });
+
+    // Signed-in viewer counts separately on both Influence and Werewolf
+    const userView = await watchApp.request("/api/watch/view", {
+      method: "POST",
+      headers: { ...browserHeaders, Authorization: `Bearer ${viewerToken}` },
+      body: JSON.stringify({ gameId: influenceGame.id, gameKind: "influence", activeSeconds: 18, playbackMode: "replay" }),
+    });
+    expect(await userView.json()).toEqual({ counted: true });
+
+    const wolfView = await watchApp.request("/api/watch/view", {
+      method: "POST",
+      headers: { ...browserHeaders, Authorization: `Bearer ${viewerToken}` },
+      body: JSON.stringify({ gameId: werewolfGame.id, gameKind: "werewolf", activeSeconds: 20, playbackMode: "replay" }),
+    });
+    expect(await wolfView.json()).toEqual({ counted: true });
+
+    // Moment reactions capture intensity + boundary metadata + flip accurately
+    const reactUp = await watchApp.request("/api/watch/moment-reaction", {
+      method: "POST",
+      headers: { ...browserHeaders, Authorization: `Bearer ${viewerToken}` },
+      body: JSON.stringify({
+        gameId: influenceGame.id,
+        gameKind: "influence",
+        cueKey: "r3:betrayal",
+        previousCueKey: "r3:promise",
+        sentiment: "up",
+        tapCount: 4,
+        elapsedMs: 650,
+        cueDurationMs: 5200,
+        activePart: "speech",
+        playbackMode: "replay",
+      }),
+    });
+    expect(await reactUp.json()).toEqual({ recorded: true, sentiment: "up", tapCount: 4 });
+
+    const reactionsInDb = await db
+      .select()
+      .from(schema.watchMomentReactions)
+      .where(eq(schema.watchMomentReactions.gameId, influenceGame.id));
+    expect(reactionsInDb).toHaveLength(1);
+    expect(reactionsInDb[0]).toMatchObject({
+      userId: viewerId,
+      cueKey: "r3:betrayal",
+      previousCueKey: "r3:promise",
+      sentiment: "up",
+      tapCount: 4,
+      boundaryDistanceMs: 650,
+      activePart: "speech",
+    });
+
+    // Admin Influence & Werewolf list endpoints return accurate viewCount
+    const adminApp = createAdminRoutes(db);
+    const adminGamesRes = await adminApp.request("/api/admin/games", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    expect(adminGamesRes.status).toBe(200);
+    const adminGames = (await adminGamesRes.json()) as Array<{ id: string; viewCount: number }>;
+    expect(adminGames.find((g) => g.id === influenceGame.id)?.viewCount).toBe(2);
+
+    const werewolfAdminApp = createWerewolfAdminRoutes(db);
+    const adminWolfRes = await werewolfAdminApp.request("/api/admin/werewolf", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    expect(adminWolfRes.status).toBe(200);
+    const adminWolfGames = (await adminWolfRes.json()) as Array<{ id: string; viewCount: number }>;
+    expect(adminWolfGames.find((g) => g.id === werewolfGame.id)?.viewCount).toBe(1);
+
+    // Account deletion removes watch progress and anonymizes personal reaction links
+    await watchApp.request(`/api/watch/progress/${influenceGame.id}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${viewerToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        gameKind: "influence",
+        cueKey: "r3:betrayal",
+        elapsedMs: 650,
+        progressRatio: 0.6,
+        completed: false,
+        followingLive: false,
+        updatedAtMs: Date.now(),
+      }),
+    });
+    await deleteAccount(db, viewerId);
+    const remainingProgress = await db
+      .select()
+      .from(schema.userWatchProgress)
+      .where(eq(schema.userWatchProgress.userId, viewerId));
+    expect(remainingProgress).toHaveLength(0);
+    const anonymizedReactions = await db
+      .select()
+      .from(schema.watchMomentReactions)
+      .where(eq(schema.watchMomentReactions.gameId, influenceGame.id));
+    expect(anonymizedReactions).toHaveLength(1);
+    expect(anonymizedReactions[0]?.userId).toBeNull();
+  });
+
+  test("lazy flush skips DB when clean, flushes dirty cloud views/reactions to Postgres, and wires lambda scheduled event", async () => {
+    const game = await insertGame("influence");
+    const dirtyEntries: CloudDirtyWatchGame[] = [];
+    const cloudStats = new Map<string, CloudWatchGameStats>();
+    const cloudReactions = new Map<string, CloudMomentReactionRecord[]>();
+    const cleared: string[] = [];
+
+    const mockTransport: CloudWatchStateTransport = {
+      readUserProgress: async () => null,
+      readUserProgressBatch: async () => ({}),
+      putUserProgress: async () => ({ saved: true }),
+      recordUniqueView: async () => ({ counted: true }),
+      recordMomentReaction: async () => ({ sentiment: "up", tapCount: 1 }),
+      listDirtyGames: async () => [...dirtyEntries],
+      readGameStats: async (id) => cloudStats.get(id) ?? null,
+      listGameReactions: async (id) => cloudReactions.get(id) ?? [],
+      clearDirtyGameIfUnchanged: async (id) => {
+        cleared.push(id);
+        return true;
+      },
+      deleteUserWatchData: async () => ({ deletedProgressCount: 0, anonymizedReactionCount: 0 }),
+    };
+    setCloudWatchStateTransportForTests(mockTransport);
+
+    // Clean pass touches zero SQL
+    const clean = await flushDirtyWatchStateToPostgres(db);
+    expect(clean).toEqual({
+      flushedGames: 0,
+      flushedReactions: 0,
+      skippedMissingGames: 0,
+      remainingDirty: 0,
+      dbTouched: false,
+    });
+
+    // Populate one existing game + one missing game ID to prove FK-safe skipping
+    dirtyEntries.push(
+      { gameId: game.id, dirtyAtMs: 5_000, hasViews: true, hasReactions: true },
+      { gameId: "missing-game-id", dirtyAtMs: 5_000, hasViews: true, hasReactions: false },
+    );
+    cloudStats.set(game.id, {
+      gameId: game.id,
+      viewCount: 17,
+      upReactionCount: 3,
+      downReactionCount: 1,
+      updatedAtMs: 5_000,
+    });
+    cloudReactions.set(game.id, [
+      {
+        gameId: game.id,
+        gameKind: "influence",
+        cueHash: "hash1",
+        viewerKeyHash: "vh1",
+        userId: null,
+        cueKey: "r4:blindside",
+        previousCueKey: "r4:vote",
+        sentiment: "up",
+        tapCount: 5,
+        elapsedMs: 300,
+        cueDurationMs: 4000,
+        boundaryDistanceMs: 300,
+        activePart: "scene",
+        audience: null,
+        playbackMode: "replay",
+        firstReactedAtMs: 4_800,
+        updatedAtMs: 5_000,
+      },
+    ]);
+
+    const sqsApp = createLambdaSqsEventRoutes(db, { apiRuntimeRole: "job-worker" });
+    const res = await sqsApp.request(
+      "/api/internal/lambda-sqs-events",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source: "house.watch-state-flush" }),
+      },
+      { clientAddress: "127.0.0.1" },
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { ok: boolean; flushedGames: number; flushedReactions: number; skippedMissingGames: number; dbTouched: boolean };
+    expect(body).toMatchObject({
+      ok: true,
+      flushedGames: 1,
+      flushedReactions: 1,
+      skippedMissingGames: 1,
+      dbTouched: true,
+    });
+    expect(cleared).toEqual([game.id, "missing-game-id"]);
+
+    const [pgStats] = await db.select().from(schema.gameWatchStats).where(eq(schema.gameWatchStats.gameId, game.id));
+    expect(pgStats?.viewCount).toBe(17);
+    expect(pgStats?.upReactionCount).toBe(3);
+    expect(pgStats?.downReactionCount).toBe(1);
+
+    const pgReactions = await db
+      .select()
+      .from(schema.watchMomentReactions)
+      .where(eq(schema.watchMomentReactions.gameId, game.id));
+    expect(pgReactions).toHaveLength(1);
+    expect(pgReactions[0]?.cueKey).toBe("r4:blindside");
+    expect(pgReactions[0]?.tapCount).toBe(5);
+  });
+});

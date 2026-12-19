@@ -1,0 +1,717 @@
+import {
+  WATCH_MAX_TAPS_PER_CUE,
+  type WatchAudience,
+  type WatchGameKind,
+  type WatchMomentActivePart,
+  type WatchMomentSentiment,
+  type WatchPlaybackMode,
+  type WatchProgressCardSummary,
+  type WatchProgressRecord,
+} from "@influence/engine/watch-tracking";
+import {
+  resolveAwsRuntimeCredentials,
+  signAwsV4Request,
+  type AwsCredentialResolver,
+} from "./aws-sigv4.js";
+
+export interface WatchStateTableConfig {
+  region: string;
+  tableName: string;
+}
+
+export interface CloudWatchGameStats {
+  gameId: string;
+  viewCount: number;
+  upReactionCount: number;
+  downReactionCount: number;
+  updatedAtMs: number;
+}
+
+export interface CloudMomentReactionWrite {
+  gameId: string;
+  gameKind: WatchGameKind;
+  cueHash: string;
+  viewerKeyHash: string;
+  userId: string | null;
+  cueKey: string;
+  previousCueKey: string | null;
+  sentiment: WatchMomentSentiment;
+  tapCount: number;
+  elapsedMs: number;
+  cueDurationMs: number | null;
+  boundaryDistanceMs: number;
+  activePart: WatchMomentActivePart;
+  audience: WatchAudience | null;
+  playbackMode: WatchPlaybackMode;
+  nowMs: number;
+}
+
+export interface CloudMomentReactionRecord {
+  gameId: string;
+  gameKind: WatchGameKind;
+  cueHash: string;
+  viewerKeyHash: string;
+  userId: string | null;
+  cueKey: string;
+  previousCueKey: string | null;
+  sentiment: WatchMomentSentiment;
+  tapCount: number;
+  elapsedMs: number;
+  cueDurationMs: number | null;
+  boundaryDistanceMs: number;
+  activePart: WatchMomentActivePart;
+  audience: WatchAudience | null;
+  playbackMode: WatchPlaybackMode;
+  firstReactedAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface CloudDirtyWatchGame {
+  gameId: string;
+  dirtyAtMs: number;
+  hasViews: boolean;
+  hasReactions: boolean;
+}
+
+export interface CloudWatchStateTransport {
+  readUserProgress(userId: string, gameId: string): Promise<WatchProgressRecord | null>;
+  readUserProgressBatch(
+    userId: string,
+    gameIds: readonly string[],
+  ): Promise<Record<string, WatchProgressCardSummary>>;
+  putUserProgress(userId: string, progress: WatchProgressRecord): Promise<{ saved: boolean }>;
+  recordUniqueView(
+    gameId: string,
+    dedupeKey: string,
+    ttlEpochSeconds: number,
+    nowMs: number,
+  ): Promise<{ counted: boolean }>;
+  recordMomentReaction(record: CloudMomentReactionWrite): Promise<{
+    sentiment: WatchMomentSentiment;
+    tapCount: number;
+  }>;
+  listDirtyGames(limit?: number): Promise<CloudDirtyWatchGame[]>;
+  readGameStats(gameId: string): Promise<CloudWatchGameStats | null>;
+  listGameReactions(gameId: string): Promise<CloudMomentReactionRecord[]>;
+  clearDirtyGameIfUnchanged(gameId: string, flushedDirtyAtMs: number): Promise<boolean>;
+  deleteUserWatchData(userId: string): Promise<{
+    deletedProgressCount: number;
+    anonymizedReactionCount: number;
+  }>;
+}
+
+let customWatchStateTransport: CloudWatchStateTransport | null = null;
+
+export function setCloudWatchStateTransportForTests(
+  transport: CloudWatchStateTransport | null,
+): void {
+  customWatchStateTransport = transport;
+}
+
+export function configuredWatchStateEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): WatchStateTableConfig | null {
+  const tableName = env.HOUSE_WATCH_STATE_TABLE?.trim();
+  if (!tableName) return null;
+  const region = (env.AWS_REGION ?? env.AWS_DEFAULT_REGION ?? "us-west-1").trim();
+  return { region, tableName };
+}
+
+export function isCloudWatchStateActive(env: NodeJS.ProcessEnv = process.env): boolean {
+  return Boolean(customWatchStateTransport || configuredWatchStateEnv(env));
+}
+
+export function resolveCloudWatchStateTransport(
+  env: NodeJS.ProcessEnv = process.env,
+): CloudWatchStateTransport | null {
+  if (customWatchStateTransport) return customWatchStateTransport;
+  const config = configuredWatchStateEnv(env);
+  if (!config) return null;
+  return createAwsSigV4WatchStateTransport(config);
+}
+
+type DdbAttr =
+  | { S: string }
+  | { N: string }
+  | { BOOL: boolean }
+  | { NULL: true };
+
+type DdbItem = Record<string, DdbAttr>;
+
+interface DynamoErrorPayload {
+  __type?: string;
+  message?: string;
+  Message?: string;
+}
+
+class DynamoWatchError extends Error {
+  constructor(
+    readonly action: string,
+    readonly status: number,
+    readonly errorType: string,
+    detail: string,
+  ) {
+    super(`DynamoDB ${action} failed (${status} ${errorType}): ${detail.slice(0, 240)}`);
+    this.name = "DynamoWatchError";
+  }
+
+  get isConditionalCheckFailed(): boolean {
+    return this.errorType.endsWith("ConditionalCheckFailedException");
+  }
+}
+
+function readStr(item: DdbItem | undefined, key: string): string | null {
+  const attr = item?.[key];
+  return attr && "S" in attr ? attr.S : null;
+}
+
+function readNum(item: DdbItem | undefined, key: string): number | null {
+  const attr = item?.[key];
+  if (!attr || !("N" in attr)) return null;
+  const parsed = Number(attr.N);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function readBool(item: DdbItem | undefined, key: string): boolean {
+  const attr = item?.[key];
+  return Boolean(attr && "BOOL" in attr && attr.BOOL);
+}
+
+function decodeProgressItem(item: DdbItem | undefined): WatchProgressRecord | null {
+  if (!item) return null;
+  const gameId = readStr(item, "gameId");
+  const gameKind = readStr(item, "gameKind");
+  const updatedAtMs = readNum(item, "updatedAtMs");
+  if (!gameId || (gameKind !== "influence" && gameKind !== "werewolf") || updatedAtMs === null) {
+    return null;
+  }
+  const audienceRaw = readStr(item, "audience");
+  const audience: WatchAudience | null =
+    audienceRaw === "mystery" || audienceRaw === "omniscient" ? audienceRaw : null;
+  const completed = readBool(item, "completed");
+  return {
+    gameId,
+    gameKind,
+    cueKey: completed ? null : readStr(item, "cueKey"),
+    elapsedMs: completed ? 0 : Math.max(0, Math.round(readNum(item, "elapsedMs") ?? 0)),
+    canonicalSequence: completed ? null : readNum(item, "canonicalSequence"),
+    cursor: completed ? null : readNum(item, "cursor"),
+    audience,
+    progressRatio: completed ? 1 : Math.max(0, Math.min(1, readNum(item, "progressRatio") ?? 0)),
+    completed,
+    followingLive: completed ? false : readBool(item, "followingLive"),
+    updatedAtMs,
+  };
+}
+
+function decodeReactionItem(item: DdbItem | undefined): CloudMomentReactionRecord | null {
+  if (!item) return null;
+  const gameId = readStr(item, "gameId");
+  const gameKind = readStr(item, "gameKind");
+  const cueHash = readStr(item, "cueHash");
+  const viewerKeyHash = readStr(item, "viewerKeyHash");
+  const cueKey = readStr(item, "cueKey");
+  const sentiment = readStr(item, "sentiment");
+  const activePart = readStr(item, "activePart");
+  const playbackMode = readStr(item, "playbackMode");
+  const firstReactedAtMs = readNum(item, "firstReactedAtMs");
+  const updatedAtMs = readNum(item, "updatedAtMs");
+  if (
+    !gameId
+    || (gameKind !== "influence" && gameKind !== "werewolf")
+    || !cueHash
+    || !viewerKeyHash
+    || !cueKey
+    || (sentiment !== "up" && sentiment !== "down")
+    || (activePart !== "opening" && activePart !== "thinking" && activePart !== "speech" && activePart !== "scene")
+    || (playbackMode !== "live" && playbackMode !== "replay")
+    || firstReactedAtMs === null
+    || updatedAtMs === null
+  ) {
+    return null;
+  }
+  const audienceRaw = readStr(item, "audience");
+  const audience: WatchAudience | null =
+    audienceRaw === "mystery" || audienceRaw === "omniscient" ? audienceRaw : null;
+  return {
+    gameId,
+    gameKind,
+    cueHash,
+    viewerKeyHash,
+    userId: readStr(item, "userId"),
+    cueKey,
+    previousCueKey: readStr(item, "previousCueKey"),
+    sentiment,
+    tapCount: Math.max(1, Math.min(WATCH_MAX_TAPS_PER_CUE, Math.round(readNum(item, "tapCount") ?? 1))),
+    elapsedMs: Math.max(0, Math.round(readNum(item, "elapsedMs") ?? 0)),
+    cueDurationMs: readNum(item, "cueDurationMs"),
+    boundaryDistanceMs: Math.max(0, Math.round(readNum(item, "boundaryDistanceMs") ?? 0)),
+    activePart,
+    audience,
+    playbackMode,
+    firstReactedAtMs,
+    updatedAtMs,
+  };
+}
+
+export function createAwsSigV4WatchStateTransport(
+  config: WatchStateTableConfig,
+  options: {
+    fetchFn?: typeof fetch;
+    resolveCredentials?: AwsCredentialResolver;
+  } = {},
+): CloudWatchStateTransport {
+  const fetchFn = options.fetchFn ?? fetch;
+  const resolveCredentials = options.resolveCredentials ?? resolveAwsRuntimeCredentials;
+  const ddbEndpoint = `https://dynamodb.${config.region}.amazonaws.com/`;
+
+  async function ddbRequest<T>(
+    targetAction: string,
+    bodyObj: Record<string, unknown>,
+  ): Promise<T> {
+    const body = JSON.stringify(bodyObj);
+    const credentials = await resolveCredentials(config.region);
+    const signed = signAwsV4Request({
+      method: "POST",
+      url: ddbEndpoint,
+      region: config.region,
+      service: "dynamodb",
+      headers: {
+        "content-type": "application/x-amz-json-1.0",
+        "x-amz-target": `DynamoDB_20120810.${targetAction}`,
+      },
+      body,
+      credentials,
+    });
+    const response = await fetchFn(signed.url, {
+      method: "POST",
+      headers: signed.headers,
+      body,
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!response.ok) {
+      const text = await response.text().catch(() => "");
+      let parsed: DynamoErrorPayload = {};
+      try {
+        parsed = JSON.parse(text) as DynamoErrorPayload;
+      } catch {
+        // Non-JSON response
+      }
+      throw new DynamoWatchError(
+        targetAction,
+        response.status,
+        parsed.__type ?? "UnknownDynamoError",
+        parsed.message ?? parsed.Message ?? text,
+      );
+    }
+    return (await response.json()) as T;
+  }
+
+  return {
+    async readUserProgress(userId, gameId) {
+      const result = await ddbRequest<{ Item?: DdbItem }>("GetItem", {
+        TableName: config.tableName,
+        Key: {
+          pk: { S: `USER#${userId}` },
+          sk: { S: `EPISODE#${gameId}` },
+        },
+      });
+      return decodeProgressItem(result.Item);
+    },
+
+    async readUserProgressBatch(userId, gameIds) {
+      const uniqueIds = [...new Set(gameIds)];
+      const output: Record<string, WatchProgressCardSummary> = {};
+      if (uniqueIds.length === 0) return output;
+
+      for (let offset = 0; offset < uniqueIds.length; offset += 100) {
+        let pendingKeys: DdbItem[] = uniqueIds.slice(offset, offset + 100).map((gameId) => ({
+          pk: { S: `USER#${userId}` },
+          sk: { S: `EPISODE#${gameId}` },
+        }));
+
+        for (let attempt = 0; attempt < 3 && pendingKeys.length > 0; attempt++) {
+          const response = await ddbRequest<{
+            Responses?: Record<string, DdbItem[]>;
+            UnprocessedKeys?: Record<string, { Keys?: DdbItem[] }>;
+          }>("BatchGetItem", {
+            RequestItems: {
+              [config.tableName]: {
+                Keys: pendingKeys,
+              },
+            },
+          });
+          const rows = response.Responses?.[config.tableName] ?? [];
+          for (const row of rows) {
+            const decoded = decodeProgressItem(row);
+            if (!decoded) continue;
+            output[decoded.gameId] = {
+              gameId: decoded.gameId,
+              progressRatio: decoded.progressRatio,
+              completed: decoded.completed,
+              audience: decoded.audience,
+              updatedAtMs: decoded.updatedAtMs,
+            };
+          }
+          pendingKeys = response.UnprocessedKeys?.[config.tableName]?.Keys ?? [];
+        }
+      }
+      return output;
+    },
+
+    async putUserProgress(userId, progress) {
+      const userPk = `USER#${userId}`;
+      const item: DdbItem = {
+        pk: { S: userPk },
+        sk: { S: `EPISODE#${progress.gameId}` },
+        userPk: { S: userPk },
+        updatedAtIso: { S: new Date(progress.updatedAtMs).toISOString() },
+        gameId: { S: progress.gameId },
+        gameKind: { S: progress.gameKind },
+        elapsedMs: { N: String(progress.elapsedMs) },
+        progressRatio: { N: String(progress.progressRatio) },
+        completed: { BOOL: progress.completed },
+        followingLive: { BOOL: progress.followingLive },
+        updatedAtMs: { N: String(progress.updatedAtMs) },
+      };
+      if (progress.cueKey !== null) item.cueKey = { S: progress.cueKey };
+      if (progress.canonicalSequence !== null) item.canonicalSequence = { N: String(progress.canonicalSequence) };
+      if (progress.cursor !== null) item.cursor = { N: String(progress.cursor) };
+      if (progress.audience !== null) item.audience = { S: progress.audience };
+
+      try {
+        await ddbRequest("PutItem", {
+          TableName: config.tableName,
+          Item: item,
+          ConditionExpression: "attribute_not_exists(updatedAtMs) OR updatedAtMs <= :updatedAtMs",
+          ExpressionAttributeValues: {
+            ":updatedAtMs": { N: String(progress.updatedAtMs) },
+          },
+        });
+        return { saved: true };
+      } catch (error) {
+        if (error instanceof DynamoWatchError && error.isConditionalCheckFailed) {
+          return { saved: false };
+        }
+        throw error;
+      }
+    },
+
+    async recordUniqueView(gameId, dedupeKey, ttlEpochSeconds, nowMs) {
+      try {
+        await ddbRequest("PutItem", {
+          TableName: config.tableName,
+          Item: {
+            pk: { S: `VIEW_DEDUPE#${gameId}` },
+            sk: { S: dedupeKey },
+            ttl: { N: String(ttlEpochSeconds) },
+          },
+          ConditionExpression: "attribute_not_exists(pk)",
+        });
+      } catch (error) {
+        if (error instanceof DynamoWatchError && error.isConditionalCheckFailed) {
+          return { counted: false };
+        }
+        throw error;
+      }
+
+      await Promise.all([
+        ddbRequest("UpdateItem", {
+          TableName: config.tableName,
+          Key: {
+            pk: { S: `GAME#${gameId}` },
+            sk: { S: "STATS" },
+          },
+          UpdateExpression: "ADD viewCount :one SET gameId = :gameId, updatedAtMs = :nowMs",
+          ExpressionAttributeValues: {
+            ":one": { N: "1" },
+            ":gameId": { S: gameId },
+            ":nowMs": { N: String(nowMs) },
+          },
+        }),
+        ddbRequest("UpdateItem", {
+          TableName: config.tableName,
+          Key: {
+            pk: { S: "DIRTY_GAME" },
+            sk: { S: gameId },
+          },
+          UpdateExpression: "SET dirtyAtMs = :nowMs, hasViews = :true",
+          ExpressionAttributeValues: {
+            ":nowMs": { N: String(nowMs) },
+            ":true": { BOOL: true },
+          },
+        }),
+      ]);
+
+      return { counted: true };
+    },
+
+    async recordMomentReaction(record) {
+      const reactionPk = `GAME_REACTIONS#${record.gameId}`;
+      const reactionSk = `${record.cueHash}#${record.viewerKeyHash}`;
+      const existingResult = await ddbRequest<{ Item?: DdbItem }>("GetItem", {
+        TableName: config.tableName,
+        Key: {
+          pk: { S: reactionPk },
+          sk: { S: reactionSk },
+        },
+      });
+      const existing = decodeReactionItem(existingResult.Item);
+      const previousSentiment = existing?.sentiment ?? null;
+      const nextTapCount = existing && existing.sentiment === record.sentiment
+        ? Math.min(WATCH_MAX_TAPS_PER_CUE, existing.tapCount + record.tapCount)
+        : Math.min(WATCH_MAX_TAPS_PER_CUE, record.tapCount);
+      const firstReactedAtMs = existing?.firstReactedAtMs ?? record.nowMs;
+
+      const item: DdbItem = {
+        pk: { S: reactionPk },
+        sk: { S: reactionSk },
+        gameId: { S: record.gameId },
+        gameKind: { S: record.gameKind },
+        cueHash: { S: record.cueHash },
+        viewerKeyHash: { S: record.viewerKeyHash },
+        cueKey: { S: record.cueKey },
+        sentiment: { S: record.sentiment },
+        tapCount: { N: String(nextTapCount) },
+        elapsedMs: { N: String(record.elapsedMs) },
+        boundaryDistanceMs: { N: String(record.boundaryDistanceMs) },
+        activePart: { S: record.activePart },
+        playbackMode: { S: record.playbackMode },
+        firstReactedAtMs: { N: String(firstReactedAtMs) },
+        updatedAtMs: { N: String(record.nowMs) },
+      };
+      if (record.userId) item.userId = { S: record.userId };
+      if (record.previousCueKey) item.previousCueKey = { S: record.previousCueKey };
+      if (record.cueDurationMs !== null) item.cueDurationMs = { N: String(record.cueDurationMs) };
+      if (record.audience) item.audience = { S: record.audience };
+
+      const upDelta =
+        previousSentiment === record.sentiment
+          ? 0
+          : record.sentiment === "up"
+            ? 1
+            : previousSentiment === "up"
+              ? -1
+              : 0;
+      const downDelta =
+        previousSentiment === record.sentiment
+          ? 0
+          : record.sentiment === "down"
+            ? 1
+            : previousSentiment === "down"
+              ? -1
+              : 0;
+
+      const writes: Promise<unknown>[] = [
+        ddbRequest("PutItem", {
+          TableName: config.tableName,
+          Item: item,
+        }),
+        ddbRequest("UpdateItem", {
+          TableName: config.tableName,
+          Key: {
+            pk: { S: "DIRTY_GAME" },
+            sk: { S: record.gameId },
+          },
+          UpdateExpression: "SET dirtyAtMs = :nowMs, hasReactions = :true",
+          ExpressionAttributeValues: {
+            ":nowMs": { N: String(record.nowMs) },
+            ":true": { BOOL: true },
+          },
+        }),
+      ];
+
+      if (upDelta !== 0 || downDelta !== 0) {
+        writes.push(
+          ddbRequest("UpdateItem", {
+            TableName: config.tableName,
+            Key: {
+              pk: { S: `GAME#${record.gameId}` },
+              sk: { S: "STATS" },
+            },
+            UpdateExpression:
+              "ADD upReactionCount :upDelta, downReactionCount :downDelta SET gameId = :gameId, updatedAtMs = :nowMs",
+            ExpressionAttributeValues: {
+              ":upDelta": { N: String(upDelta) },
+              ":downDelta": { N: String(downDelta) },
+              ":gameId": { S: record.gameId },
+              ":nowMs": { N: String(record.nowMs) },
+            },
+          }),
+        );
+      }
+
+      if (record.userId) {
+        writes.push(
+          ddbRequest("PutItem", {
+            TableName: config.tableName,
+            Item: {
+              pk: { S: `USER#${record.userId}` },
+              sk: { S: `REACTION_REF#${record.gameId}#${record.cueHash}#${record.viewerKeyHash}` },
+              gameId: { S: record.gameId },
+              cueHash: { S: record.cueHash },
+              viewerKeyHash: { S: record.viewerKeyHash },
+              updatedAtMs: { N: String(record.nowMs) },
+            },
+          }),
+        );
+      }
+
+      await Promise.all(writes);
+      return { sentiment: record.sentiment, tapCount: nextTapCount };
+    },
+
+    async listDirtyGames(limit = 50) {
+      const response = await ddbRequest<{ Items?: DdbItem[] }>("Query", {
+        TableName: config.tableName,
+        KeyConditionExpression: "pk = :pk",
+        ExpressionAttributeValues: {
+          ":pk": { S: "DIRTY_GAME" },
+        },
+        Limit: Math.max(1, Math.min(200, limit)),
+      });
+      const out: CloudDirtyWatchGame[] = [];
+      for (const item of response.Items ?? []) {
+        const gameId = readStr(item, "sk");
+        const dirtyAtMs = readNum(item, "dirtyAtMs");
+        if (!gameId || dirtyAtMs === null) continue;
+        out.push({
+          gameId,
+          dirtyAtMs,
+          hasViews: readBool(item, "hasViews"),
+          hasReactions: readBool(item, "hasReactions"),
+        });
+      }
+      return out;
+    },
+
+    async readGameStats(gameId) {
+      const response = await ddbRequest<{ Item?: DdbItem }>("GetItem", {
+        TableName: config.tableName,
+        Key: {
+          pk: { S: `GAME#${gameId}` },
+          sk: { S: "STATS" },
+        },
+      });
+      if (!response.Item) return null;
+      return {
+        gameId,
+        viewCount: Math.max(0, Math.round(readNum(response.Item, "viewCount") ?? 0)),
+        upReactionCount: Math.max(0, Math.round(readNum(response.Item, "upReactionCount") ?? 0)),
+        downReactionCount: Math.max(0, Math.round(readNum(response.Item, "downReactionCount") ?? 0)),
+        updatedAtMs: Math.max(0, Math.round(readNum(response.Item, "updatedAtMs") ?? 0)),
+      };
+    },
+
+    async listGameReactions(gameId) {
+      const results: CloudMomentReactionRecord[] = [];
+      let exclusiveStartKey: DdbItem | undefined;
+      for (let page = 0; page < 50; page++) {
+        const response = await ddbRequest<{
+          Items?: DdbItem[];
+          LastEvaluatedKey?: DdbItem;
+        }>("Query", {
+          TableName: config.tableName,
+          KeyConditionExpression: "pk = :pk",
+          ExpressionAttributeValues: {
+            ":pk": { S: `GAME_REACTIONS#${gameId}` },
+          },
+          ...(exclusiveStartKey ? { ExclusiveStartKey: exclusiveStartKey } : {}),
+        });
+        for (const item of response.Items ?? []) {
+          const decoded = decodeReactionItem(item);
+          if (decoded) results.push(decoded);
+        }
+        if (!response.LastEvaluatedKey) break;
+        exclusiveStartKey = response.LastEvaluatedKey;
+      }
+      return results;
+    },
+
+    async clearDirtyGameIfUnchanged(gameId, flushedDirtyAtMs) {
+      try {
+        await ddbRequest("DeleteItem", {
+          TableName: config.tableName,
+          Key: {
+            pk: { S: "DIRTY_GAME" },
+            sk: { S: gameId },
+          },
+          ConditionExpression: "dirtyAtMs <= :flushedDirtyAtMs",
+          ExpressionAttributeValues: {
+            ":flushedDirtyAtMs": { N: String(flushedDirtyAtMs) },
+          },
+        });
+        return true;
+      } catch (error) {
+        if (error instanceof DynamoWatchError && error.isConditionalCheckFailed) {
+          return false;
+        }
+        throw error;
+      }
+    },
+
+    async deleteUserWatchData(userId) {
+      let deletedProgressCount = 0;
+      let anonymizedReactionCount = 0;
+      let exclusiveStartKey: DdbItem | undefined;
+
+      for (let page = 0; page < 50; page++) {
+        const response = await ddbRequest<{
+          Items?: DdbItem[];
+          LastEvaluatedKey?: DdbItem;
+        }>("Query", {
+          TableName: config.tableName,
+          KeyConditionExpression: "pk = :pk",
+          ExpressionAttributeValues: {
+            ":pk": { S: `USER#${userId}` },
+          },
+          ...(exclusiveStartKey ? { ExclusiveStartKey: exclusiveStartKey } : {}),
+        });
+
+        for (const item of response.Items ?? []) {
+          const sk = readStr(item, "sk");
+          if (!sk) continue;
+          if (sk.startsWith("EPISODE#")) {
+            await ddbRequest("DeleteItem", {
+              TableName: config.tableName,
+              Key: {
+                pk: { S: `USER#${userId}` },
+                sk: { S: sk },
+              },
+            });
+            deletedProgressCount++;
+          } else if (sk.startsWith("REACTION_REF#")) {
+            const gameId = readStr(item, "gameId");
+            const cueHash = readStr(item, "cueHash");
+            const viewerKeyHash = readStr(item, "viewerKeyHash");
+            if (gameId && cueHash && viewerKeyHash) {
+              await ddbRequest("UpdateItem", {
+                TableName: config.tableName,
+                Key: {
+                  pk: { S: `GAME_REACTIONS#${gameId}` },
+                  sk: { S: `${cueHash}#${viewerKeyHash}` },
+                },
+                UpdateExpression: "REMOVE userId",
+              }).catch(() => {
+                // Reaction row may already be absent; continue deleting ref.
+              });
+              anonymizedReactionCount++;
+            }
+            await ddbRequest("DeleteItem", {
+              TableName: config.tableName,
+              Key: {
+                pk: { S: `USER#${userId}` },
+                sk: { S: sk },
+              },
+            });
+          }
+        }
+
+        if (!response.LastEvaluatedKey) break;
+        exclusiveStartKey = response.LastEvaluatedKey;
+      }
+
+      return { deletedProgressCount, anonymizedReactionCount };
+    },
+  };
+}

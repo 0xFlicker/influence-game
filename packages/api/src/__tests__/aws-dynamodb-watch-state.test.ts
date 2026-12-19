@@ -1,0 +1,332 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+  createAwsSigV4WatchStateTransport,
+  isCloudWatchStateActive,
+  setCloudWatchStateTransportForTests,
+} from "../lib/aws-dynamodb-watch-state.js";
+
+const MOCK_CREDS = async () => ({
+  accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+  secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+  sessionToken: "session-token",
+});
+
+type DdbAttr = { S?: string; N?: string; BOOL?: boolean };
+type DdbItem = Record<string, DdbAttr>;
+
+function createFakeDynamoFetch(options: { failFirstBatchOnce?: boolean } = {}) {
+  const store = new Map<string, DdbItem>();
+  const calls: Array<{ target: string; body: Record<string, unknown> }> = [];
+  let failedBatchOnce = false;
+
+  const keyOf = (item: DdbItem) => `${item.pk?.S ?? ""}::${item.sk?.S ?? ""}`;
+
+  const fetchFn = (async (_url: string | URL | Request, init?: RequestInit) => {
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    const target = headers["x-amz-target"] ?? "";
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    calls.push({ target, body });
+
+    if (target === "DynamoDB_20120810.PutItem") {
+      const item = body.Item as DdbItem;
+      const cond = String(body.ConditionExpression ?? "");
+      const key = keyOf(item);
+      const existing = store.get(key);
+      if (cond.includes("attribute_not_exists(pk)") && existing) {
+        return new Response(
+          JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }),
+          { status: 400 },
+        );
+      }
+      if (cond.includes("updatedAtMs <= :updatedAtMs") && existing) {
+        const existingTs = Number(existing.updatedAtMs?.N ?? 0);
+        const incomingTs = Number((body.ExpressionAttributeValues as Record<string, DdbAttr>)[":updatedAtMs"]?.N ?? 0);
+        if (existingTs > incomingTs) {
+          return new Response(
+            JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }),
+            { status: 400 },
+          );
+        }
+      }
+      store.set(key, structuredClone(item));
+      return new Response(JSON.stringify({}), { status: 200 });
+    }
+
+    if (target === "DynamoDB_20120810.GetItem") {
+      const key = keyOf(body.Key as DdbItem);
+      const existing = store.get(key);
+      return new Response(JSON.stringify(existing ? { Item: existing } : {}), { status: 200 });
+    }
+
+    if (target === "DynamoDB_20120810.BatchGetItem") {
+      const reqItems = body.RequestItems as Record<string, { Keys: DdbItem[] }>;
+      const tableName = Object.keys(reqItems)[0]!;
+      const keys = reqItems[tableName]!.Keys;
+      if (options.failFirstBatchOnce && !failedBatchOnce && keys.length > 1) {
+        failedBatchOnce = true;
+        const first = store.get(keyOf(keys[0]!));
+        return new Response(
+          JSON.stringify({
+            Responses: { [tableName]: first ? [first] : [] },
+            UnprocessedKeys: { [tableName]: { Keys: keys.slice(1) } },
+          }),
+          { status: 200 },
+        );
+      }
+      const found = keys.map((k) => store.get(keyOf(k))).filter((v): v is DdbItem => Boolean(v));
+      return new Response(JSON.stringify({ Responses: { [tableName]: found } }), { status: 200 });
+    }
+
+    if (target === "DynamoDB_20120810.UpdateItem") {
+      const keyItem = body.Key as DdbItem;
+      const key = keyOf(keyItem);
+      const existing: DdbItem = structuredClone(store.get(key) ?? { ...keyItem });
+      const expr = String(body.UpdateExpression ?? "");
+      const vals = (body.ExpressionAttributeValues ?? {}) as Record<string, DdbAttr>;
+      if (expr.includes("ADD viewCount :one")) {
+        existing.viewCount = { N: String(Number(existing.viewCount?.N ?? 0) + Number(vals[":one"]?.N ?? 0)) };
+      }
+      if (expr.includes("ADD upReactionCount :upDelta, downReactionCount :downDelta")) {
+        existing.upReactionCount = {
+          N: String(Number(existing.upReactionCount?.N ?? 0) + Number(vals[":upDelta"]?.N ?? 0)),
+        };
+        existing.downReactionCount = {
+          N: String(Number(existing.downReactionCount?.N ?? 0) + Number(vals[":downDelta"]?.N ?? 0)),
+        };
+      }
+      if (vals[":gameId"]) existing.gameId = vals[":gameId"];
+      if (vals[":nowMs"]) {
+        if (expr.includes("dirtyAtMs = :nowMs")) existing.dirtyAtMs = vals[":nowMs"];
+        else existing.updatedAtMs = vals[":nowMs"];
+      }
+      if (expr.includes("hasViews = :true")) existing.hasViews = { BOOL: true };
+      if (expr.includes("hasReactions = :true")) existing.hasReactions = { BOOL: true };
+      if (expr.includes("REMOVE userId")) delete existing.userId;
+      store.set(key, existing);
+      return new Response(JSON.stringify({}), { status: 200 });
+    }
+
+    if (target === "DynamoDB_20120810.Query") {
+      const pk = (body.ExpressionAttributeValues as Record<string, DdbAttr>)[":pk"]?.S ?? "";
+      const items = [...store.values()].filter((item) => item.pk?.S === pk);
+      return new Response(JSON.stringify({ Items: items }), { status: 200 });
+    }
+
+    if (target === "DynamoDB_20120810.DeleteItem") {
+      const key = keyOf(body.Key as DdbItem);
+      const existing = store.get(key);
+      const cond = String(body.ConditionExpression ?? "");
+      if (cond.includes("dirtyAtMs <= :flushedDirtyAtMs") && existing) {
+        const currentDirty = Number(existing.dirtyAtMs?.N ?? 0);
+        const flushed = Number((body.ExpressionAttributeValues as Record<string, DdbAttr>)[":flushedDirtyAtMs"]?.N ?? 0);
+        if (currentDirty > flushed) {
+          return new Response(
+            JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }),
+            { status: 400 },
+          );
+        }
+      }
+      store.delete(key);
+      return new Response(JSON.stringify({}), { status: 200 });
+    }
+
+    return new Response(JSON.stringify({}), { status: 200 });
+  }) as typeof fetch;
+
+  return { fetchFn, store, calls };
+}
+
+afterEach(() => {
+  setCloudWatchStateTransportForTests(null);
+});
+
+describe("DynamoDB watch state transport", () => {
+  test("enforces LWW progress writes, batches reads with UnprocessedKeys retry, and deletes user data on closure", async () => {
+    const fake = createFakeDynamoFetch({ failFirstBatchOnce: true });
+    const transport = createAwsSigV4WatchStateTransport(
+      { region: "us-west-1", tableName: "HouseWatchState-test" },
+      { resolveCredentials: MOCK_CREDS, fetchFn: fake.fetchFn },
+    );
+    setCloudWatchStateTransportForTests(transport);
+    expect(isCloudWatchStateActive({})).toBe(true);
+
+    expect(
+      await transport.putUserProgress("u1", {
+        gameId: "g1",
+        gameKind: "influence",
+        cueKey: "cue-2",
+        elapsedMs: 1200,
+        canonicalSequence: 12,
+        cursor: null,
+        audience: null,
+        progressRatio: 0.4,
+        completed: false,
+        followingLive: false,
+        updatedAtMs: 2_000,
+      }),
+    ).toEqual({ saved: true });
+
+    // Stale write from an older tab must not overwrite newer progress.
+    expect(
+      await transport.putUserProgress("u1", {
+        gameId: "g1",
+        gameKind: "influence",
+        cueKey: "cue-1",
+        elapsedMs: 300,
+        canonicalSequence: 5,
+        cursor: null,
+        audience: null,
+        progressRatio: 0.1,
+        completed: false,
+        followingLive: false,
+        updatedAtMs: 1_500,
+      }),
+    ).toEqual({ saved: false });
+
+    expect(
+      await transport.putUserProgress("u1", {
+        gameId: "g2",
+        gameKind: "werewolf",
+        cueKey: null,
+        elapsedMs: 0,
+        canonicalSequence: null,
+        cursor: null,
+        audience: "omniscient",
+        progressRatio: 1,
+        completed: true,
+        followingLive: false,
+        updatedAtMs: 3_000,
+      }),
+    ).toEqual({ saved: true });
+
+    const single = await transport.readUserProgress("u1", "g1");
+    expect(single?.cueKey).toBe("cue-2");
+    expect(single?.elapsedMs).toBe(1200);
+
+    const batch = await transport.readUserProgressBatch("u1", ["g1", "g2"]);
+    expect(batch.g1?.progressRatio).toBe(0.4);
+    expect(batch.g2?.completed).toBe(true);
+    expect(batch.g2?.audience).toBe("omniscient");
+
+    // Record a signed-in moment reaction so account deletion verifies anonymization too.
+    await transport.recordMomentReaction({
+      gameId: "g1",
+      gameKind: "influence",
+      cueHash: "ch1",
+      viewerKeyHash: "vh1",
+      userId: "u1",
+      cueKey: "cue-2",
+      previousCueKey: "cue-1",
+      sentiment: "up",
+      tapCount: 3,
+      elapsedMs: 600,
+      cueDurationMs: 5000,
+      boundaryDistanceMs: 600,
+      activePart: "speech",
+      audience: null,
+      playbackMode: "replay",
+      nowMs: 4_000,
+    });
+
+    const deleted = await transport.deleteUserWatchData("u1");
+    expect(deleted).toEqual({ deletedProgressCount: 2, anonymizedReactionCount: 1 });
+    expect(await transport.readUserProgress("u1", "g1")).toBeNull();
+    const reactions = await transport.listGameReactions("g1");
+    expect(reactions).toHaveLength(1);
+    expect(reactions[0]?.userId).toBeNull();
+  });
+
+  test("dedupes unique views, tracks reaction flips & tap caps, and clears dirty markers conditionally", async () => {
+    const fake = createFakeDynamoFetch();
+    const transport = createAwsSigV4WatchStateTransport(
+      { region: "us-west-1", tableName: "HouseWatchState-test" },
+      { resolveCredentials: MOCK_CREDS, fetchFn: fake.fetchFn },
+    );
+
+    expect(await transport.recordUniqueView("g1", "dedupe-a", 9999999, 1_000)).toEqual({ counted: true });
+    expect(await transport.recordUniqueView("g1", "dedupe-a", 9999999, 1_100)).toEqual({ counted: false });
+    expect(await transport.recordUniqueView("g1", "dedupe-b", 9999999, 1_200)).toEqual({ counted: true });
+
+    expect(
+      await transport.recordMomentReaction({
+        gameId: "g1",
+        gameKind: "influence",
+        cueHash: "ch1",
+        viewerKeyHash: "vh1",
+        userId: null,
+        cueKey: "cue-1",
+        previousCueKey: null,
+        sentiment: "up",
+        tapCount: 6,
+        elapsedMs: 400,
+        cueDurationMs: 4000,
+        boundaryDistanceMs: 400,
+        activePart: "speech",
+        audience: null,
+        playbackMode: "replay",
+        nowMs: 2_000,
+      }),
+    ).toEqual({ sentiment: "up", tapCount: 6 });
+
+    // Accumulate taps up to cap 10 without double-counting unique upReactionCount.
+    expect(
+      await transport.recordMomentReaction({
+        gameId: "g1",
+        gameKind: "influence",
+        cueHash: "ch1",
+        viewerKeyHash: "vh1",
+        userId: null,
+        cueKey: "cue-1",
+        previousCueKey: null,
+        sentiment: "up",
+        tapCount: 7,
+        elapsedMs: 900,
+        cueDurationMs: 4000,
+        boundaryDistanceMs: 900,
+        activePart: "speech",
+        audience: null,
+        playbackMode: "replay",
+        nowMs: 2_500,
+      }),
+    ).toEqual({ sentiment: "up", tapCount: 10 });
+
+    // Flipping sentiment adjusts up -> down cleanly.
+    expect(
+      await transport.recordMomentReaction({
+        gameId: "g1",
+        gameKind: "influence",
+        cueHash: "ch1",
+        viewerKeyHash: "vh1",
+        userId: null,
+        cueKey: "cue-1",
+        previousCueKey: null,
+        sentiment: "down",
+        tapCount: 2,
+        elapsedMs: 1200,
+        cueDurationMs: 4000,
+        boundaryDistanceMs: 1200,
+        activePart: "speech",
+        audience: null,
+        playbackMode: "replay",
+        nowMs: 3_000,
+      }),
+    ).toEqual({ sentiment: "down", tapCount: 2 });
+
+    const stats = await transport.readGameStats("g1");
+    expect(stats).toEqual({
+      gameId: "g1",
+      viewCount: 2,
+      upReactionCount: 0,
+      downReactionCount: 1,
+      updatedAtMs: 3_000,
+    });
+
+    const dirty = await transport.listDirtyGames();
+    expect(dirty).toEqual([{ gameId: "g1", dirtyAtMs: 3_000, hasViews: true, hasReactions: true }]);
+
+    // Stale flush timestamp fails conditional delete so newer writes aren't dropped.
+    expect(await transport.clearDirtyGameIfUnchanged("g1", 2_500)).toBe(false);
+    expect(await transport.clearDirtyGameIfUnchanged("g1", 3_000)).toBe(true);
+    expect(await transport.listDirtyGames()).toEqual([]);
+  });
+});

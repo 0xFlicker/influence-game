@@ -30,6 +30,7 @@ import { getPersonaLabel } from "@/lib/personas";
 import { agentProfileHref } from "@/components/agent-profile-link";
 import { getWerewolfLobby, fillWerewolfLobby, joinWerewolfLobby, leaveWerewolfLobby, startWerewolfLobby, stopWerewolf, type WerewolfLobbyData } from "@/lib/werewolf-api";
 import { WerewolfWatchChoices } from "./werewolf-watch-choices";
+import { useInitialWatchProgress } from "@/components/watch/use-watch-tracking";
 
 const WerewolfViewer = dynamic(() => import("./werewolf-viewer").then(module => module.WerewolfViewer), { loading: () => <GameEntryLoading /> });
 
@@ -58,6 +59,22 @@ export function WerewolfEntry({
   const [mediaPlaybackError, setMediaPlaybackError] = useState(false);
   const intent = useRef<boolean | null>(null);
   const [autoplay, setAutoplay] = useState(false);
+
+  const shouldResolveSavedAudience = Boolean(
+    replay && !audience && game && game.status !== "waiting" && !(game.status === "cancelled" && !game.started),
+  );
+  const savedWatchPreference = useInitialWatchProgress(
+    game?.id,
+    shouldResolveSavedAudience,
+    game?.status === "in_progress",
+    false,
+  );
+  const preferredSavedAudience: WerewolfAudience | null =
+    savedWatchPreference.decision.kind === "session" || savedWatchPreference.decision.kind === "singleton"
+      ? savedWatchPreference.decision.record.audience
+      : savedWatchPreference.decision.kind === "beginning" || savedWatchPreference.decision.kind === "live_edge"
+        ? savedWatchPreference.decision.preferredAudience
+        : null;
 
   const isCompletedEntry = !replay && game?.status === "completed";
   useEffect(() => {
@@ -95,7 +112,13 @@ export function WerewolfEntry({
     : <GameEntryLoading />;
   if (game.status === "waiting") return <WerewolfWaitingGame game={game} refresh={async () => { const result = await query.refetch(); if (result.error) throw result.error; }} refreshError={query.error?.message} />;
   if (game.status === "cancelled" && !game.started) return <GameSiteEntry><div className="mx-auto max-w-3xl p-8"><Link href="/games">← All games</Link><h1 className="mt-8 text-3xl">This game was stopped.</h1></div></GameSiteEntry>;
-  if (replay && audience) return <WerewolfViewer key={slug} slug={slug} title={game.episode?.title} audience={audience} startCursor={startCursor} />;
+  if (replay && audience) return <WerewolfViewer key={slug} gameId={game.id} initialStatus={game.status} slug={slug} title={game.episode?.title} audience={audience} startCursor={startCursor} />;
+  if (replay && !audience) {
+    if (!savedWatchPreference.ready) return <GameEntryLoading />;
+    if (preferredSavedAudience) {
+      return <WerewolfViewer key={slug} gameId={game.id} initialStatus={game.status} slug={slug} title={game.episode?.title} audience={preferredSavedAudience} startCursor={startCursor} />;
+    }
+  }
   if (!replay) {
     const title = game.episode?.title ?? game.slug;
     const description = game.episode?.description ?? "A village of agents. A pack hiding in plain sight. Choose how much of the story you want to know.";

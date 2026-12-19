@@ -3,6 +3,7 @@ import { schema, type DrizzleDB } from "../db/index.js";
 import { getPermissionsForUser } from "../db/rbac.js";
 import { fireAndForgetAsyncJob, fireAndForgetDiscordRoleSync } from "./cloud-job-dispatcher.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
+import { purgeCloudWatchDataForDeletedAccount } from "./watch-tracking.js";
 
 /** Close the account without archiving characters or changing accepted entries. */
 type Transaction = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
@@ -36,6 +37,7 @@ export async function deleteAccount(db: DrizzleDB, userId: string) {
     kind: "player_visibility_changed",
     ...outcome.projectionTarget,
   });
+  await purgeCloudWatchDataForDeletedAccount(userId);
   return { deletedAt: outcome.deletedAt };
 }
 
@@ -106,6 +108,8 @@ export async function deleteAccountInTransactionWithProjectionTarget(
   await tx.delete(schema.notificationDeliveries).where(eq(schema.notificationDeliveries.userId, userId));
   await tx.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.userId, userId));
   await tx.delete(schema.userNotificationPreferences).where(eq(schema.userNotificationPreferences.userId, userId));
+  await tx.delete(schema.userWatchProgress).where(eq(schema.userWatchProgress.userId, userId));
+  await tx.update(schema.watchMomentReactions).set({ userId: null }).where(eq(schema.watchMomentReactions.userId, userId));
   // Attribution is not game authority. Do not touch accepted events, character
   // snapshots, ratings, frozen artwork, queues, seats, or championship entries.
   await tx.update(schema.competitionReceipts).set({ ownerDisplayNameSnapshot: null }).where(eq(schema.competitionReceipts.ownerId, userId));

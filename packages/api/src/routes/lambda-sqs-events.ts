@@ -6,6 +6,7 @@ import {
   drainCloudWakeupOutbox,
   flushPendingCloudDispatches,
 } from "../services/cloud-job-dispatcher.js";
+import { flushDirtyWatchStateToPostgres } from "../services/watch-tracking.js";
 import {
   readApiRuntimeRole,
   type ApiRuntimeRole,
@@ -195,6 +196,11 @@ export function createLambdaSqsEventRoutes(
         );
       }
       return c.json({ ok: true, ...outbox });
+    }
+
+    if (payload.source === "house.watch-state-flush") {
+      const result = await flushDirtyWatchStateToPostgres(db);
+      return c.json({ ok: true, ...result });
     }
 
     const records = Array.isArray(payload.Records) ? payload.Records : [];

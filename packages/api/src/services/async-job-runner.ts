@@ -3,6 +3,7 @@ import { and, asc, eq, inArray, isNull, not, or, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { processAccountDeletionTask } from "./account-deletion-worker.js";
 import { processBrowserNotificationDelivery } from "./browser-notifications.js";
+import { flushDirtyWatchStateToPostgres } from "./watch-tracking.js";
 import {
   expiredCharacterReferenceQueue,
   recoverAgentGenerationSlots,
@@ -103,6 +104,7 @@ const VALID_JOB_KINDS = new Set<AsyncJobKind>([
   "wakeup_outbox_recovery",
   "public_projection_refresh",
   "web_push_delivery",
+  "watch_state_flush",
 ]);
 
 export interface AsyncJobEnvelope {
@@ -1473,6 +1475,14 @@ export async function executeAsyncJob(
     case "web_push_delivery": {
       const outcome = await processBrowserNotificationDelivery(db, envelope.targetId);
       return { kind: envelope.kind, targetId: envelope.targetId, status: outcome.status };
+    }
+    case "watch_state_flush": {
+      const outcome = await flushDirtyWatchStateToPostgres(db);
+      return {
+        kind: envelope.kind,
+        targetId: envelope.targetId,
+        status: outcome.flushedGames > 0 ? "flushed" : "clean",
+      };
     }
   }
   } finally {

@@ -11,6 +11,7 @@ import { PagedOverview } from "./paged-overview";
 import { PagedCollection } from "./paged-collection";
 import { GameLibrarySkeleton } from "./game-library-loading";
 import type { OverviewPages } from "./paged-overview-queries";
+import { WatchProgressProvider } from "@/components/watch/watch-progress-context";
 
 type GameKind = "all" | "influence" | "werewolf";
 
@@ -31,7 +32,7 @@ export function HybridGamesBrowser({ collection, initialSeasons, initialPage, in
   const showWerewolf = !collection || collection.kind === "open" || (collection.kind === "game" && collection.game === "werewolf");
   const selectedKind = collection?.kind === "game" ? collection.game : kind;
   const seed = hasInteracted ? undefined : initialPage;
-  return <div>
+  return <WatchProgressProvider><div>
     <div className="episode-library-toolbar">
       <input aria-label="Search games" value={filters.search} placeholder="Search titles, Agents, or code words…" onChange={event => { const search = event.target.value; if (search) setHasInteracted(true); setFilters(current => ({ ...current, search })); }} />
       {(!collection || collection.kind === "open") && <select aria-label="Game type" value={kind} onChange={event => { setHasInteracted(true); setKind(event.target.value as GameKind); }}><option value="all">All types</option>{enabled.map(game => <option key={game} value={game}>{game === "werewolf" ? "Werewolf" : "Influence"}</option>)}</select>}
@@ -45,5 +46,5 @@ export function HybridGamesBrowser({ collection, initialSeasons, initialPage, in
       : collection?.kind === "season" && seasons === undefined ? null
       : collection ? <PagedCollection collection={collection} seasons={seasons ?? []} status={filters.status} category={filters.category} kind={selectedKind} initialPage={seed} />
       : <PagedOverview seasons={seasons ?? []} initialPages={hasInteracted ? undefined : initialOverview} filters={{ kind, status: filters.status, category: filters.category }} />}
-  </div>;
+  </div></WatchProgressProvider>;
 }

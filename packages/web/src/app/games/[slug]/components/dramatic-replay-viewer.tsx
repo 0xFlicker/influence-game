@@ -84,6 +84,12 @@ import {useOpeningAudio} from "@/components/watch/use-opening-audio";
 import {useReplayShare} from "@/components/watch/use-replay-share";
 import {replayShareHref, type ReplayShareState} from "@/lib/replay-share";
 import {gameReplayHref} from "@/lib/game-links";
+import {
+  useInitialWatchProgress,
+  useMomentReactionBatcher,
+  useWatchProgressTracking,
+} from "@/components/watch/use-watch-tracking";
+import type { InitialWatchResumeDecision } from "@/lib/watch-progress";
 
 interface DramaticReplayViewerProps {
   anonymous?: boolean;
@@ -116,11 +122,14 @@ interface DramaticReplayViewerProps {
 export function DramaticReplayViewer(props: DramaticReplayViewerProps) {
   const shared = useReplayShare(props.preferenceScope !== "production");
   const preferences = useWatchPreferences(props.preferenceScope, shared.preferences, props.anonymous);
+  const trackingEnabled = !props.anonymous && !props.embedded && !props.readOnlyEmbed && props.preferenceScope !== "production";
+  const explicitLink = Boolean(shared.state || props.startCue || props.startSequence !== undefined);
+  const initialWatch = useInitialWatchProgress(props.game.id, trackingEnabled, Boolean(props.live), explicitLink);
   if (shared.error) return <p role="alert">{shared.error}</p>;
-  if (!shared.ready || !preferences.ready) return <WatchWaiting label="Preparing the player…" />;
+  if (!shared.ready || !preferences.ready || !initialWatch.ready) return <WatchWaiting label="Preparing the player…" />;
   return (
     <MotionConfig reducedMotion="user">
-      <PlaybackContractBoundary key={props.game.id}><DramaticReplayTheater {...props} shared={shared.state} preferences={preferences} /></PlaybackContractBoundary>
+      <PlaybackContractBoundary key={props.game.id}><DramaticReplayTheater {...props} shared={shared.state} preferences={preferences} initialWatchDecision={initialWatch.decision} /></PlaybackContractBoundary>
     </MotionConfig>
   );
 }
@@ -153,8 +162,10 @@ function DramaticReplayTheater({
   onPlaybackStateChange,
   preferences,
   anonymous = false,
+  preferenceScope = "viewer",
   shared,
-}: DramaticReplayViewerProps & {shared?:ReplayShareState; preferences: ReturnType<typeof useWatchPreferences>}) {
+  initialWatchDecision,
+}: DramaticReplayViewerProps & {shared?:ReplayShareState; preferences: ReturnType<typeof useWatchPreferences>; initialWatchDecision: InitialWatchResumeDecision}) {
   const visualSnapshot=useVisualWatchSnapshot(game.id,true,live,anonymous);
   const composeRooms=players.length>0 && players.every(player=>visualSnapshot?.fullBodies?.[player.id]);
   const initialSequenceSeekAppliedRef = useRef(false);
@@ -240,6 +251,45 @@ function DramaticReplayTheater({
   const { fullscreen: nativeFullscreen, theater, theaterButton, toggleTheater, expanded, button: fullscreenButton, error: fullscreenError, toggle: toggleFullscreen } = usePlayerFullscreen(animationScope,followed);
   const {thinking:showThinking, setThinking:setShowThinking} = preferences;
   const timeline = useWatchTimeline(director, presentationCues, showThinking);
+  const trackingEnabled = !anonymous && !embedded && !readOnlyEmbed && preferenceScope !== "production";
+  const reactionsEnabled = !readOnlyEmbed && preferenceScope !== "production";
+  const presentationCueCountRef = useRef(presentationCues.length);
+  useEffect(() => {
+    presentationCueCountRef.current = presentationCues.length;
+  }, [presentationCues.length]);
+  useWatchProgressTracking({
+    enabled: trackingEnabled,
+    director,
+    timeline,
+    gameId: game.id,
+    gameKind: "influence",
+    live,
+    audience: null,
+    getCueMetadata: (cue) => {
+      const snap = director.getSnapshot();
+      return {
+        canonicalSequence: cue?.canonicalSequence ?? null,
+        cursor: null,
+        followingLive:
+          live
+          && (snap.waitingAtTail || snap.cursor >= Math.max(0, presentationCueCountRef.current - 1)),
+      };
+    },
+  });
+  const handleMomentReaction = useMomentReactionBatcher({
+    enabled: reactionsEnabled,
+    director,
+    gameId: game.id,
+    gameKind: "influence",
+    playbackMode: live ? "live" : "replay",
+    audience: null,
+    getActivePart: (cue, isThinking) => {
+      if (cue?.source === "opening") return "opening";
+      if (isThinking) return "thinking";
+      if (cue && influencePresentationPolicy.speech(cue)) return "speech";
+      return "scene";
+    },
+  });
   const controlsRef = useRef<HTMLDivElement>(null);
   const controlsHovered = useRef(false);
   const [controlsVisible, setControlsVisible] = useState(true);
@@ -540,6 +590,38 @@ function DramaticReplayTheater({
       if (!followed) director.play();
       return;
     }
+    if (
+      !initialSequenceSeekAppliedRef.current
+      && director.getSnapshot().cueKeys.length === 0
+      && (initialWatchDecision.kind === "session" || initialWatchDecision.kind === "singleton")
+    ) {
+      const saved = initialWatchDecision.record;
+      const keyIndex = saved.cueKey
+        ? presentationCues.findIndex(
+            (cue) =>
+              cue.key === saved.cueKey
+              || (cue.source === "classic" && cue.joinsPreviousResult && cue.houseResultCue?.key === saved.cueKey),
+          )
+        : -1;
+      const seqIndex =
+        keyIndex < 0 && saved.canonicalSequence !== null
+          ? findPresentationCueIndexForSequence(presentationCues, saved.canonicalSequence)
+          : -1;
+      const targetIndex = keyIndex >= 0 ? keyIndex : seqIndex;
+      if (targetIndex >= 0) {
+        director.setThinkingEnabled(showThinking);
+        director.load(presentationCues, targetIndex);
+        if (keyIndex >= 0 && saved.elapsedMs > 0) {
+          director.seekTimeline(targetIndex, saved.elapsedMs, showThinking);
+        } else {
+          director.seek(targetIndex, 0);
+        }
+        initialSequenceSeekAppliedRef.current = true;
+        if (!followed) director.play();
+        return;
+      }
+      initialSequenceSeekAppliedRef.current = true;
+    }
     if (live && director.getSnapshot().cueKeys.length === 0) {
       if (isFormatGame) {
         director.load(presentationCues, latestPhaseIndex);
@@ -581,6 +663,7 @@ function DramaticReplayTheater({
     shared,
     sharedCueIndex,
     showThinking,
+    initialWatchDecision,
   ]);
 
   useEffect(() => {
@@ -998,7 +1081,8 @@ function DramaticReplayTheater({
           onScrubEnd={() => {ambient.endScrub(); openingAudio.endScrub();}}
           goToBeginning={goToBeginning} goToPrevScene={goToPrevScene} onSeek={frame => {const target = timeline.target(frame); if (target) {suspendMusic(); director.seekTimeline(target.index, target.elapsedMs);}}} timeline={timeline} goToNextScene={goToNextScene} goToEnd={goToEnd}
           live={live} cursor={directorSnapshot.cursor} count={presentationCues.length}
-          thinking={{enabled:showThinking,onChange:setShowThinking}} />
+          thinking={{enabled:showThinking,onChange:setShowThinking}}
+          onMomentReaction={reactionsEnabled ? handleMomentReaction : undefined} />
       </div>
       {rulesFormatId && <FormatRulesDialog formatId={rulesFormatId} onClose={closeFormatRules} />}
     </div>
