@@ -249,17 +249,16 @@ export function decodeStrictSingleJsonValue(
     return { ok: false, code: "non_json", reason: "Model response was empty" };
   }
 
-  // Fast path: raw trimmed string is exact JSON.
-  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
-    try {
-      const parsed: unknown = JSON.parse(trimmed);
-      if (parsed !== null && typeof parsed === "object") {
-        return { ok: true, value: parsed };
-      }
-      return { ok: false, code: "non_json", reason: "Decoded JSON was a scalar, not an object or array" };
-    } catch {
-      // Fall through to strict scanner to distinguish malformed vs ambiguous candidates.
+  // Exact JSON check first: valid JSON scalars (including quoted arrays/objects like `"[1,2]"`)
+  // MUST be rejected immediately rather than falling through to prose candidate extraction.
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (parsed !== null && typeof parsed === "object") {
+      return { ok: true, value: parsed };
     }
+    return { ok: false, code: "non_json", reason: "Decoded JSON was a scalar, not an object or array" };
+  } catch {
+    // Fall through to strict scanner to unwrap at most one object/array from surrounding prose/fences.
   }
 
   // Check fenced JSON blocks without discarding competing candidates outside the fence.
@@ -280,9 +279,6 @@ export function decodeStrictSingleJsonValue(
     if (!beforeScan.ok) return beforeScan;
     const afterScan = scanTopLevelJsonCandidates(afterFence);
     if (!afterScan.ok) return afterScan;
-    const insideScan = scanTopLevelJsonCandidates(insideFence);
-    if (!insideScan.ok) return insideScan;
-
     if (beforeScan.slices.length > 0 || afterScan.slices.length > 0) {
       return {
         ok: false,
@@ -290,6 +286,20 @@ export function decodeStrictSingleJsonValue(
         reason: "Competing JSON candidate found outside fenced block",
       };
     }
+
+    // Reject fenced JSON scalars (e.g. ```json\n"[1,2]"\n```) before scanning inside strings.
+    try {
+      const parsedInside: unknown = JSON.parse(insideFence);
+      if (parsedInside !== null && typeof parsedInside === "object") {
+        return { ok: true, value: parsedInside };
+      }
+      return { ok: false, code: "non_json", reason: "Decoded fenced JSON was a scalar, not an object or array" };
+    } catch {
+      // Fall through to strict scanner inside fence.
+    }
+
+    const insideScan = scanTopLevelJsonCandidates(insideFence);
+    if (!insideScan.ok) return insideScan;
     candidateSlices = insideScan.slices;
   } else {
     const scanned = scanTopLevelJsonCandidates(trimmed);

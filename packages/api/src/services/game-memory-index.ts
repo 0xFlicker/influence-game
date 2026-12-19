@@ -189,6 +189,7 @@ export async function indexGameDialogueEntries(
   options: IndexGameDialogueOptions,
 ): Promise<{ indexedCount: number; embeddedCount: number }> {
   const { db, gameId, entries, roster, signal } = options;
+  signal?.throwIfAborted();
   const extracted: SeatMemoryRecord[] = [];
   for (const entry of entries) {
     const record = extractSeatMemoryRecord(entry, roster, null);

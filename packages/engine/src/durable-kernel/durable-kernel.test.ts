@@ -212,6 +212,20 @@ describe("@influence/engine/durable-kernel", () => {
       value: { msg: 'say "hi } [ ]" {ok}', arr: [1, 2] },
     });
 
+    // Valid JSON scalars (including quoted arrays/objects like `"[1,2]"`) rejected immediately (B-11)
+    expect(decodeStrictSingleJsonValue(JSON.stringify("[1,2]"))).toMatchObject({ ok: false, code: "non_json" });
+    expect(decodeStrictSingleJsonValue(JSON.stringify("{}"))).toMatchObject({ ok: false, code: "non_json" });
+    expect(decodeStrictSingleJsonValue(JSON.stringify('{"targetId":"p1"}'))).toMatchObject({
+      ok: false,
+      code: "non_json",
+    });
+    expect(decodeStrictSingleJsonValue('"plain string"')).toMatchObject({ ok: false, code: "non_json" });
+    expect(decodeStrictSingleJsonValue("42")).toMatchObject({ ok: false, code: "non_json" });
+    expect(decodeStrictSingleJsonValue("true")).toMatchObject({ ok: false, code: "non_json" });
+    expect(decodeStrictSingleJsonValue("null")).toMatchObject({ ok: false, code: "non_json" });
+    expect(decodeStrictSingleJsonValue('```json\n"[1,2]"\n```')).toMatchObject({ ok: false, code: "non_json" });
+    expect(decodeStrictSingleJsonValue('```json\n"{}"\n```')).toMatchObject({ ok: false, code: "non_json" });
+
     // Empty {} rejected distinctly
     expect(evaluateStructuredDecision(contract, "{}", 1, 3)).toMatchObject({
       status: "retry",

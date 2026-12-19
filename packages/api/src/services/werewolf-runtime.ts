@@ -385,6 +385,7 @@ export async function startWerewolfRuntime(
     };
   }
   if (config.audioMode === true) {
+    if (startupSignal.aborted) await abortIfStartupCancelled();
     await (options.freezeLiveAudioFn ?? freezeLiveAudio)(db, gameId);
     const append = store.append;
     store.append = async (event, retrospectiveInput) => {
@@ -392,7 +393,11 @@ export async function startWerewolfRuntime(
       await ensureLiveAudio(db, gameId, ownerEpoch, controller.signal);
     };
   }
-  await abortIfStartupCancelled();
+  // Final cancellation gate MUST be synchronous on the non-cancelled path so no microtask
+  // window exists between checking `startupSignal.aborted`, starting the heartbeat, and registering.
+  if (startupSignal.aborted) {
+    await abortIfStartupCancelled();
+  }
 
   // Start the renewal heartbeat only after all fallible initialization completes,
   // and guarantee immediate teardown if registration itself throws.

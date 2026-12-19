@@ -24,3 +24,9 @@ export {
   type DurableAdoptionSkipReason,
   type DurableGameAdoptionClaimResult,
 } from "./adoption.js";
+
+export {
+  createSharedGameWorkerLifecycleCoordinator,
+  type SharedGameWorkerLifecycleCoordinator,
+  type SharedGameWorkerShutdownInput,
+} from "./worker-shutdown.js";

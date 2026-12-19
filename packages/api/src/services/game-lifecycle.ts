@@ -609,11 +609,18 @@ export async function validateGameStartReadiness(
   return {};
 }
 
+export type StartGameOptions = Pick<GameRunnerOptions, "durableUpgradeFrom"> & {
+  signal?: AbortSignal;
+  /** Optional seam for deterministic tests verifying startup cancellation before provider work. */
+  freezeLiveAudioFn?: typeof freezeLiveAudio;
+  indexGameDialogueEntriesFn?: typeof indexGameDialogueEntries;
+};
+
 export async function startGame(
   db: DrizzleDB,
   gameId: string,
   ownerEpoch?: string,
-  options: Pick<GameRunnerOptions, "durableUpgradeFrom"> & { signal?: AbortSignal } = {},
+  options: StartGameOptions = {},
 ): Promise<{ error?: string }> {
   if (isGameRunning(gameId)) {
     return { error: "Game is already running" };
@@ -651,7 +658,7 @@ async function startGameWithOwner(
   db: DrizzleDB,
   gameId: string,
   ownerEpoch: string | undefined,
-  options: Pick<GameRunnerOptions, "durableUpgradeFrom"> & { signal?: AbortSignal },
+  options: StartGameOptions,
   reservation: StartingDurableGameReservation,
 ): Promise<{ error?: string }> {
   if (!ownerEpoch) {
@@ -1064,8 +1071,19 @@ async function startGameWithOwner(
   // Close the owner-claim-to-runner-init crash window before returning to the
   // request or startup reconciler. This is idempotent for adopted games and
   // commits the explicit roster bootstrap for a new game.
-  if (gameConfig.audioMode === true) await freezeLiveAudio(db, gameId);
+  if (reservation.signal.aborted) {
+    await cancelStartingGameBeforeRun(db, gameId, ownerEpoch, reservation.signal);
+  }
+  if (gameConfig.audioMode === true) {
+    await (options.freezeLiveAudioFn ?? freezeLiveAudio)(db, gameId);
+  }
+  if (reservation.signal.aborted) {
+    await cancelStartingGameBeforeRun(db, gameId, ownerEpoch, reservation.signal);
+  }
   await runner.prepareDurableExecution();
+  if (reservation.signal.aborted) {
+    await cancelStartingGameBeforeRun(db, gameId, ownerEpoch, reservation.signal);
+  }
   const committedDialogueHead = runner.transcriptLog.reduce(
     (max, entry) => Math.max(max, entry.entrySequence ?? 0),
     0,
@@ -1085,8 +1103,14 @@ async function startGameWithOwner(
   // Defer backfilling unindexed rows when an unfinished turn (`status = "planned"`) is
   // already in flight so legacy unfrozen turns cannot observe newly enriched vectors mid-turn.
   if (!useTestMockRunner && !hasPlannedTurn && committedDialogueHead > 0) {
+    if (reservation.signal.aborted) {
+      await cancelStartingGameBeforeRun(db, gameId, ownerEpoch, reservation.signal);
+    }
     try {
       const indexedSequences = await loadIndexedGameMemorySequences(db, gameId);
+      if (reservation.signal.aborted) {
+        await cancelStartingGameBeforeRun(db, gameId, ownerEpoch, reservation.signal);
+      }
       const unindexedEntries = runner.transcriptLog.filter(
         (entry) =>
           entry.entrySequence !== undefined
@@ -1094,15 +1118,19 @@ async function startGameWithOwner(
           && !indexedSequences.has(entry.entrySequence),
       );
       if (unindexedEntries.length > 0) {
-        await indexGameDialogueEntries({
+        await (options.indexGameDialogueEntriesFn ?? indexGameDialogueEntries)({
           db,
           gameId,
           ownerEpoch,
           entries: unindexedEntries,
           roster: seatMemoryRoster,
+          signal: reservation.signal,
         });
       }
     } catch (indexError) {
+      if (reservation.signal.aborted) {
+        await cancelStartingGameBeforeRun(db, gameId, ownerEpoch, reservation.signal);
+      }
       if (indexError instanceof MemoryReceiptPersistenceError) {
         await markDurableContextConflict(db, gameId, ownerEpoch).catch(() => false);
         throw indexError;
@@ -1115,6 +1143,9 @@ async function startGameWithOwner(
   }
 
   if (committedDialogueHead > 0 || requiredDocSequences.size > 0) {
+    if (reservation.signal.aborted) {
+      await cancelStartingGameBeforeRun(db, gameId, ownerEpoch, reservation.signal);
+    }
     try {
       const initialEmbeddings = await loadGameMemoryEmbeddingsBySequence(
         db,
@@ -1132,6 +1163,9 @@ async function startGameWithOwner(
         runner.setMemoryEmbeddings(initialEmbeddings);
       }
     } catch (loadError) {
+      if (reservation.signal.aborted) {
+        await cancelStartingGameBeforeRun(db, gameId, ownerEpoch, reservation.signal);
+      }
       if (loadError instanceof MemoryReceiptPersistenceError) {
         await markDurableContextConflict(db, gameId, ownerEpoch).catch(() => false);
         throw loadError;

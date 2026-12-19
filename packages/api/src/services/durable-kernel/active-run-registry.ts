@@ -157,6 +157,12 @@ export class DurableGameRunRegistry {
 
   register(entry: RegisteredDurableGameRun): void {
     this.active.set(entry.gameId, entry);
+    // Transfer any targeted or external startup cancellation synchronously before returning.
+    const startingReservation = this.starting.get(entry.gameId);
+    if (startingReservation?.controller.signal.aborted) {
+      entry.abort(startingReservation.controller.signal.reason);
+      return;
+    }
     // Any run registering while a matching shutdown is draining inherits that exact shutdown reason.
     const pendingShutdown = this.findMatchingShutdown(entry.gameKind);
     if (pendingShutdown) {
