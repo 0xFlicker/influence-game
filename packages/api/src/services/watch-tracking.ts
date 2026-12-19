@@ -711,6 +711,25 @@ export async function getGameWatchStatsMap(
   return map;
 }
 
+export async function isWatchUserDeleted(
+  db: DrizzleDB,
+  userId: string,
+  options: { transport?: CloudWatchStateTransport | null } = {},
+): Promise<boolean> {
+  const transport = options.transport !== undefined
+    ? options.transport
+    : resolveCloudWatchStateTransport();
+  if (transport) {
+    return transport.isUserDeleted(userId);
+  }
+  const [user] = await db
+    .select({ deletedAt: schema.users.deletedAt })
+    .from(schema.users)
+    .where(eq(schema.users.id, userId))
+    .limit(1);
+  return !user || Boolean(user.deletedAt);
+}
+
 export async function purgeCloudWatchDataForDeletedAccount(
   userId: string,
   options: { transport?: CloudWatchStateTransport | null; throwOnError?: boolean } = {},

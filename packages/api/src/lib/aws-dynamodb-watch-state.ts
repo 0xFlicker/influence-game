@@ -94,10 +94,18 @@ export interface CloudWatchStateTransport {
   readGameStats(gameId: string): Promise<CloudWatchGameStats | null>;
   listGameReactions(gameId: string): Promise<CloudMomentReactionRecord[]>;
   clearDirtyGameIfUnchanged(gameId: string, flushedDirtyAtMs: number): Promise<boolean>;
+  isUserDeleted(userId: string): Promise<boolean>;
   deleteUserWatchData(userId: string): Promise<{
     deletedProgressCount: number;
     anonymizedReactionCount: number;
   }>;
+}
+
+export class WatchUserDeletedError extends Error {
+  constructor(readonly userId: string) {
+    super("Account has been deleted");
+    this.name = "WatchUserDeletedError";
+  }
 }
 
 let customWatchStateTransport: CloudWatchStateTransport | null = null;
@@ -396,22 +404,49 @@ export function createAwsSigV4WatchStateTransport(
       if (progress.cursor !== null) item.cursor = { N: String(progress.cursor) };
       if (progress.audience !== null) item.audience = { S: progress.audience };
 
-      try {
-        await ddbRequest("PutItem", {
-          TableName: config.tableName,
-          Item: item,
-          ConditionExpression: "attribute_not_exists(updatedAtMs) OR updatedAtMs <= :updatedAtMs",
-          ExpressionAttributeValues: {
-            ":updatedAtMs": { N: String(progress.updatedAtMs) },
-          },
-        });
-        return { saved: true };
-      } catch (error) {
-        if (error instanceof DynamoWatchError && error.isConditionalCheckFailed) {
-          return { saved: false };
+      const maxAttempts = 4;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        try {
+          await ddbRequest("TransactWriteItems", {
+            TransactItems: [
+              {
+                ConditionCheck: {
+                  TableName: config.tableName,
+                  Key: {
+                    pk: { S: userPk },
+                    sk: { S: "DELETED" },
+                  },
+                  ConditionExpression: "attribute_not_exists(pk)",
+                },
+              },
+              {
+                Put: {
+                  TableName: config.tableName,
+                  Item: item,
+                  ConditionExpression: "attribute_not_exists(updatedAtMs) OR updatedAtMs <= :updatedAtMs",
+                  ExpressionAttributeValues: {
+                    ":updatedAtMs": { N: String(progress.updatedAtMs) },
+                  },
+                },
+              },
+            ],
+          });
+          return { saved: true };
+        } catch (error) {
+          if (error instanceof DynamoWatchError && error.isTransactionConditionalFailureAt(0)) {
+            throw new WatchUserDeletedError(userId);
+          }
+          if (error instanceof DynamoWatchError && error.isTransactionConditionalFailureAt(1)) {
+            return { saved: false };
+          }
+          if (error instanceof DynamoWatchError && error.isTransactionConflict && attempt < maxAttempts - 1) {
+            await new Promise((resolve) => setTimeout(resolve, 15 + attempt * 20));
+            continue;
+          }
+          throw error;
         }
-        throw error;
       }
+      throw new Error("Failed to save user watch progress after transaction conflict retries");
     },
 
     async recordUniqueView(gameId, dedupeKey, ttlEpochSeconds, nowMs) {
@@ -596,7 +631,19 @@ export function createAwsSigV4WatchStateTransport(
           });
         }
 
+        let deletedCheckIndex = -1;
         if (record.userId) {
+          deletedCheckIndex = transactItems.length;
+          transactItems.push({
+            ConditionCheck: {
+              TableName: config.tableName,
+              Key: {
+                pk: { S: `USER#${record.userId}` },
+                sk: { S: "DELETED" },
+              },
+              ConditionExpression: "attribute_not_exists(pk)",
+            },
+          });
           transactItems.push({
             Put: {
               TableName: config.tableName,
@@ -616,6 +663,13 @@ export function createAwsSigV4WatchStateTransport(
           await ddbRequest("TransactWriteItems", { TransactItems: transactItems });
           return { sentiment: record.sentiment, tapCount: nextTapCount };
         } catch (error) {
+          if (
+            deletedCheckIndex >= 0
+            && error instanceof DynamoWatchError
+            && error.isTransactionConditionalFailureAt(deletedCheckIndex)
+          ) {
+            throw new WatchUserDeletedError(record.userId!);
+          }
           if (
             error instanceof DynamoWatchError
             && (error.isTransactionConditionalFailureAt(0) || error.isTransactionConflict)
@@ -722,7 +776,33 @@ export function createAwsSigV4WatchStateTransport(
       }
     },
 
+    async isUserDeleted(userId) {
+      const response = await ddbRequest<{ Item?: DdbItem }>("GetItem", {
+        TableName: config.tableName,
+        Key: {
+          pk: { S: `USER#${userId}` },
+          sk: { S: "DELETED" },
+        },
+        ConsistentRead: true,
+      });
+      return Boolean(response.Item);
+    },
+
     async deleteUserWatchData(userId) {
+      // Write a zero-DB deletion tombstone first (14-day TTL outlives the 7-day JWT max lifetime)
+      // so stale tokens cannot resurrect USER# progress or REACTION_REF rows during or after purge.
+      const nowMs = Date.now();
+      const tombstoneTtl = Math.floor(nowMs / 1000) + 14 * 86_400;
+      await ddbRequest("PutItem", {
+        TableName: config.tableName,
+        Item: {
+          pk: { S: `USER#${userId}` },
+          sk: { S: "DELETED" },
+          deletedAtMs: { N: String(nowMs) },
+          ttl: { N: String(tombstoneTtl) },
+        },
+      });
+
       let deletedProgressCount = 0;
       let anonymizedReactionCount = 0;
       let exclusiveStartKey: DdbItem | undefined;

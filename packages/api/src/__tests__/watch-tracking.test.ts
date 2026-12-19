@@ -187,7 +187,7 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
     const browserHeaders = {
       "Content-Type": "application/json",
       "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0",
-      "x-forwarded-for": "203.0.113.42",
+      "cloudfront-viewer-address": "203.0.113.42:54321",
     };
 
     // Bot excluded
@@ -349,6 +349,7 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
         cleared.push(id);
         return true;
       },
+      isUserDeleted: async () => false,
       deleteUserWatchData: async () => ({ deletedProgressCount: 0, anonymizedReactionCount: 0 }),
     };
     setCloudWatchStateTransportForTests(mockTransport);
@@ -455,6 +456,7 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
       readGameStats: async () => null,
       listGameReactions: async () => [],
       clearDirtyGameIfUnchanged: async () => true,
+      isUserDeleted: async () => false,
       deleteUserWatchData: async (uid) => {
         deletedUsers.push(uid);
         if (failRemaining > 0) {
@@ -516,5 +518,155 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
     expect(afterSuccess?.completedAt).not.toBeNull();
     expect(afterSuccess?.target).toBeNull();
     expect(deletedUsers).toEqual([targetId, targetId, targetId]);
+  });
+
+  test("ignores spoofed cf-connecting-ip / x-forwarded-for headers, enforces peer aggregate breaker, and rejects deleted users' stale JWTs", async () => {
+    const game = await insertGame("influence");
+    const userId = await insertUser();
+    const staleJwt = await createSessionToken(userId);
+    const watchApp = createWatchRoutes(db, { anonymousPeerAggregateLimit: 3 });
+
+    // Rotating spoofed x-forwarded-for & cf-connecting-ip from the same peer must NOT create new identities.
+    const ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0";
+    const r1 = await watchApp.request(
+      "/api/watch/view",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "User-Agent": ua,
+          "cf-connecting-ip": "198.51.100.1",
+          "x-forwarded-for": "198.51.100.1",
+        },
+        body: JSON.stringify({ gameId: game.id, gameKind: "influence", activeSeconds: 20, playbackMode: "replay" }),
+      },
+      { clientAddress: "10.0.0.5" },
+    );
+    expect(r1.status).toBe(200);
+    expect(await r1.json()).toEqual({ counted: true });
+
+    const r2 = await watchApp.request(
+      "/api/watch/view",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "User-Agent": ua,
+          "cf-connecting-ip": "198.51.100.99",
+          "x-forwarded-for": "203.0.113.99, 10.0.0.1",
+        },
+        body: JSON.stringify({ gameId: game.id, gameKind: "influence", activeSeconds: 25, playbackMode: "replay" }),
+      },
+      { clientAddress: "10.0.0.5" },
+    );
+    expect(r2.status).toBe(200);
+    expect(await r2.json()).toEqual({ counted: false, reason: "duplicate" });
+
+    // Trusted CloudFront-Viewer-Address creates distinct viewer identity, while peer aggregate breaker still caps volume.
+    const r3 = await watchApp.request(
+      "/api/watch/view",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "User-Agent": ua,
+          "cloudfront-viewer-address": "203.0.113.77:41000",
+        },
+        body: JSON.stringify({ gameId: game.id, gameKind: "influence", activeSeconds: 20, playbackMode: "replay" }),
+      },
+      { clientAddress: "10.0.0.5" },
+    );
+    expect(r3.status).toBe(200);
+    expect(await r3.json()).toEqual({ counted: true });
+
+    // 4th request from same peer trips the non-spoofable peer aggregate limit (3/min) even with a new viewer IP.
+    const r4 = await watchApp.request(
+      "/api/watch/view",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "User-Agent": ua,
+          "cloudfront-viewer-address": "203.0.113.88:42000",
+        },
+        body: JSON.stringify({ gameId: game.id, gameKind: "influence", activeSeconds: 20, playbackMode: "replay" }),
+      },
+      { clientAddress: "10.0.0.5" },
+    );
+    expect(r4.status).toBe(429);
+
+    // Delete account and verify stale JWT is rejected on ALL watch endpoints in both Postgres fallback and cloud tombstone mode.
+    await deleteAccount(db, userId);
+
+    for (const [label, transport] of [
+      ["postgres-fallback", null],
+      [
+        "cloud-tombstone",
+        {
+          readUserProgress: async () => null,
+          readUserProgressBatch: async () => ({}),
+          putUserProgress: async () => ({ saved: true }),
+          recordUniqueView: async () => ({ counted: true }),
+          recordMomentReaction: async () => ({ sentiment: "up" as const, tapCount: 1 }),
+          listDirtyGames: async () => [],
+          readGameStats: async () => null,
+          listGameReactions: async () => [],
+          clearDirtyGameIfUnchanged: async () => true,
+          isUserDeleted: async (uid: string) => uid === userId,
+          deleteUserWatchData: async () => ({ deletedProgressCount: 0, anonymizedReactionCount: 0 }),
+        } satisfies CloudWatchStateTransport,
+      ],
+    ] as const) {
+      setCloudWatchStateTransportForTests(transport);
+      const getRes = await watchApp.request(`/api/watch/progress/${game.id}`, {
+        headers: { Authorization: `Bearer ${staleJwt}` },
+      });
+      expect({ label, status: getRes.status }).toEqual({ label, status: 401 });
+
+      const batchRes = await watchApp.request("/api/watch/progress/batch", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${staleJwt}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ gameIds: [game.id] }),
+      });
+      expect({ label, status: batchRes.status }).toEqual({ label, status: 401 });
+
+      const putRes = await watchApp.request(`/api/watch/progress/${game.id}`, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${staleJwt}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          gameKind: "influence",
+          cueKey: "r1:speech:1",
+          elapsedMs: 1000,
+          progressRatio: 0.2,
+          completed: false,
+          followingLive: false,
+          updatedAtMs: Date.now(),
+        }),
+      });
+      expect({ label, status: putRes.status }).toEqual({ label, status: 401 });
+
+      const viewRes = await watchApp.request("/api/watch/view", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${staleJwt}`, "Content-Type": "application/json", "User-Agent": ua },
+        body: JSON.stringify({ gameId: game.id, gameKind: "influence", activeSeconds: 20, playbackMode: "replay" }),
+      });
+      expect({ label, status: viewRes.status }).toEqual({ label, status: 401 });
+
+      const reactRes = await watchApp.request("/api/watch/moment-reaction", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${staleJwt}`, "Content-Type": "application/json", "User-Agent": ua },
+        body: JSON.stringify({
+          gameId: game.id,
+          gameKind: "influence",
+          cueKey: "r1:speech:1",
+          sentiment: "up",
+          tapCount: 1,
+          elapsedMs: 500,
+          activePart: "speech",
+          playbackMode: "replay",
+        }),
+      });
+      expect({ label, status: reactRes.status }).toEqual({ label, status: 401 });
+    }
   });
 });

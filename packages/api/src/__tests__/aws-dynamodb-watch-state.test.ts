@@ -3,6 +3,7 @@ import {
   createAwsSigV4WatchStateTransport,
   isCloudWatchStateActive,
   setCloudWatchStateTransportForTests,
+  WatchUserDeletedError,
 } from "../lib/aws-dynamodb-watch-state.js";
 
 const MOCK_CREDS = async () => ({
@@ -117,6 +118,11 @@ function createFakeDynamoFetch(
 
     if (target === "DynamoDB_20120810.TransactWriteItems") {
       const transactItems = (body.TransactItems ?? []) as Array<{
+        ConditionCheck?: {
+          Key: DdbItem;
+          ConditionExpression?: string;
+          ExpressionAttributeValues?: Record<string, DdbAttr>;
+        };
         Put?: { Item: DdbItem; ConditionExpression?: string; ExpressionAttributeValues?: Record<string, DdbAttr> };
         Update?: {
           Key: DdbItem;
@@ -145,7 +151,15 @@ function createFakeDynamoFetch(
       const reasons: Array<{ Code: string }> = [];
       let failed = false;
       for (const entry of transactItems) {
-        if (entry.Put) {
+        if (entry.ConditionCheck) {
+          const ok = evaluateCondition(
+            String(entry.ConditionCheck.ConditionExpression ?? ""),
+            store.get(keyOf(entry.ConditionCheck.Key)),
+            entry.ConditionCheck.ExpressionAttributeValues ?? {},
+          );
+          reasons.push({ Code: ok ? "None" : "ConditionalCheckFailed" });
+          if (!ok) failed = true;
+        } else if (entry.Put) {
           const ok = evaluateCondition(
             String(entry.Put.ConditionExpression ?? ""),
             store.get(keyOf(entry.Put.Item)),
@@ -362,10 +376,52 @@ describe("DynamoDB watch state transport", () => {
 
     const deleted = await transport.deleteUserWatchData("u1");
     expect(deleted).toEqual({ deletedProgressCount: 2, anonymizedReactionCount: 1 });
+    expect(await transport.isUserDeleted("u1")).toBe(true);
+    expect(await transport.isUserDeleted("u-active")).toBe(false);
     expect(await transport.readUserProgress("u1", "g1")).toBeNull();
     const reactions = await transport.listGameReactions("g1");
     expect(reactions).toHaveLength(1);
     expect(reactions[0]?.userId).toBeNull();
+
+    // Tombstone atomically rejects post-deletion progress and reaction writes for u1.
+    await expect(
+      transport.putUserProgress("u1", {
+        gameId: "g1",
+        gameKind: "influence",
+        cueKey: "cue-3",
+        elapsedMs: 1000,
+        canonicalSequence: 20,
+        cursor: null,
+        audience: null,
+        progressRatio: 0.5,
+        completed: false,
+        followingLive: false,
+        updatedAtMs: 9_000,
+      }),
+    ).rejects.toBeInstanceOf(WatchUserDeletedError);
+    await expect(
+      transport.recordMomentReaction({
+        gameId: "g1",
+        gameKind: "influence",
+        cueHash: "ch2",
+        viewerKeyHash: "vh1",
+        userId: "u1",
+        cueKey: "cue-3",
+        previousCueKey: null,
+        sentiment: "up",
+        tapCount: 1,
+        elapsedMs: 200,
+        cueDurationMs: 4000,
+        boundaryDistanceMs: 200,
+        activePart: "speech",
+        audience: null,
+        playbackMode: "replay",
+        nowMs: 9_500,
+      }),
+    ).rejects.toBeInstanceOf(WatchUserDeletedError);
+    expect(await transport.readUserProgress("u1", "g1")).toBeNull();
+    expect(fake.store.has("USER#u1::REACTION_REF#g1#ch2#vh1")).toBe(false);
+    expect(fake.store.has("USER#u1::DELETED")).toBe(true);
   });
 
   test("dedupes unique views, tracks reaction flips & tap caps, and clears dirty markers conditionally", async () => {
