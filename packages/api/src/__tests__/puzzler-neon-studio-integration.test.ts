@@ -969,6 +969,30 @@ describe("Puzzler × Neon Producer Studio integration", () => {
       },
     });
 
+    // A-14: Unfunded competition-only operator MUST be rejected with 402 (never upgraded to admin_metered)
+    const unfundedOrderRes = await apiRequest(`/api/admin/production/games/${fixture.puzzlerGameId}/render-orders`, {
+      token: compOnlyToken,
+      sessionId,
+      body: {
+        descriptor,
+        requestKey: `puzzler-async-unfunded-${randomUUID()}`,
+        files: [],
+      },
+    });
+    expect(unfundedOrderRes.status).toBe(402);
+    const [unfundedAcct] = await db
+      .select()
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, "comp-only-user"));
+    expect(unfundedAcct).toBeUndefined();
+
+    // Provision & fund comp-only-user as credit_enforced -> render order succeeds and PRESERVES credit_enforced
+    await ensureCreditAccount(db, "comp-only-user", { isProducer: false });
+    await db
+      .update(schema.creditAccounts)
+      .set({ grantMillicredits: 500_000 })
+      .where(eq(schema.creditAccounts.userId, "comp-only-user"));
+
     const orderRes = await apiRequest(`/api/admin/production/games/${fixture.puzzlerGameId}/render-orders`, {
       token: compOnlyToken,
       sessionId,
@@ -979,6 +1003,12 @@ describe("Puzzler × Neon Producer Studio integration", () => {
       },
     });
     expect(orderRes.status).toBe(202);
+    const [acctAfterRenderOrder] = await db
+      .select()
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, "comp-only-user"));
+    expect(acctAfterRenderOrder?.billingMode).toBe("credit_enforced");
+
     const ordered = (await orderRes.json()) as {
       id: string;
       executionId: string;
@@ -987,6 +1017,31 @@ describe("Puzzler × Neon Producer Studio integration", () => {
     };
     expect(ordered.state).toBe("preparing");
     expect(ordered.sessionSpend?.heldMillicredits).toBeGreaterThan(0);
+
+    // Subsequent sparse audio request MUST still see credit_enforced (rejecting 402 when balance is 0)
+    await db
+      .update(schema.creditAccounts)
+      .set({ grantMillicredits: 0, purchasedMillicredits: 0 })
+      .where(eq(schema.creditAccounts.userId, "comp-only-user"));
+    const postRenderAudioRes = await apiRequest(
+      `/api/admin/production/games/${fixture.puzzlerGameId}/audio/generate`,
+      {
+        token: compOnlyToken,
+        sessionId,
+        body: {
+          requestId: `post-render-audio-${randomUUID()}`,
+          coverage: "partial",
+          momentIds: ["event-2-1"],
+          geminiDeliveryMode: "standard",
+        },
+      },
+    );
+    expect(postRenderAudioRes.status).toBe(402);
+    const [acctAfterPostAudio] = await db
+      .select()
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, "comp-only-user"));
+    expect(acctAfterPostAudio?.billingMode).toBe("credit_enforced");
 
     // Verify SQS received render_prepare
     await new Promise((resolve) => setTimeout(resolve, 20));

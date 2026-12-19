@@ -220,7 +220,8 @@ export async function orderProductionRender(db:DrizzleDB,userId:string,gameId:st
       operationKind: "render_export",
       targetId: created.id,
       holdMillicredits: quote.maxHoldMillicredits,
-      isProducer: true,
+      isProducer,
+      preserveExistingBillingMode: true,
     });
     return created;
   });

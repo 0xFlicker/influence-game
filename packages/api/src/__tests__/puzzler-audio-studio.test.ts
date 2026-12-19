@@ -1832,4 +1832,102 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
       else process.env.OPENAI_API_KEY = savedOpenAi;
     }
   });
+
+  test("A-8: version pruning locks competition_versions FOR UPDATE so concurrent qualification admission serializes instead of being silently deleted", async () => {
+    const ownerId = `a8-race-owner-${randomUUID().slice(0, 8)}`;
+    await db.insert(schema.users).values({ id: ownerId, displayName: "A-8 Race Owner" });
+    const compId = `comp-a8-race-${randomUUID().slice(0, 8)}`;
+    const versionDigest = `sha256:${"6".repeat(64)}`;
+    await db.insert(schema.competitions).values({
+      id: compId,
+      ownerId,
+      slug: compId,
+      title: "Concurrent Qualification Race Competition",
+      specification: await storeText("Race test spec"),
+    });
+    await db.insert(schema.competitionVersions).values({
+      digest: versionDigest,
+      competitionId: compId,
+      version: 1,
+      status: "candidate",
+      manifest: await storeJson({ version: 1, title: "Race Candidate" } as unknown as CompetitionManifest),
+      files: await storeJson([]),
+      qualification: await storeJson({ status: "pending" }),
+    });
+
+    const dryRun = await retireLegacyPuzzlerMatches(db, {
+      apply: false,
+      allLegacyPuzzler: true,
+    });
+    expect(dryRun.plannedVersionDigests).toContain(versionDigest);
+    expect(dryRun.blockers).toEqual([]);
+
+    let reachedDeleteBoundary!: () => void;
+    const atDeleteBoundary = new Promise<void>((resolve) => {
+      reachedDeleteBoundary = resolve;
+    });
+    let releaseDelete!: () => void;
+    const allowDelete = new Promise<void>((resolve) => {
+      releaseDelete = resolve;
+    });
+
+    const tx1 = retireLegacyPuzzlerMatches(db, {
+      apply: true,
+      allLegacyPuzzler: true,
+      expectedGames: dryRun.matchedGames.length,
+      expectedInventoryDigest: dryRun.inventoryDigest,
+      onAfterBlockerCheckForTests: async () => {
+        reachedDeleteBoundary();
+        await allowDelete;
+      },
+    });
+
+    await atDeleteBoundary;
+
+    // Transaction 2 attempts to admit a version-only qualification job while Tx1 sits between
+    // blocker inspection and deletion. Because Tx1 holds FOR UPDATE on competition_versions(digest),
+    // Postgres FK FOR KEY SHARE MUST block Tx2 until Tx1 commits, then reject Tx2 with FK violation.
+    let tx2Settled = false;
+    const archivePayload = await storeBinary(Buffer.from("qualify-zip"));
+    const tx2 = db
+      .transaction(async (tx) => {
+        await tx.insert(schema.puzzlerPackageJobs).values({
+          id: randomUUID(),
+          kind: "qualify",
+          stage: "queued",
+          actorId: ownerId,
+          sourceDigest: `sha256:${"7".repeat(64)}`,
+          baseDigest: `sha256:${"8".repeat(64)}`,
+          archive: archivePayload,
+          versionDigest,
+          gameId: null,
+        });
+      })
+      .then(
+        () => {
+          tx2Settled = true;
+          return { ok: true as const };
+        },
+        (error: unknown) => {
+          tx2Settled = true;
+          return { ok: false as const, error };
+        },
+      );
+
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(tx2Settled).toBe(false);
+
+    releaseDelete();
+    const retired = await tx1;
+    expect(retired.applied).toBe(true);
+    expect(retired.prunedVersionDigests).toContain(versionDigest);
+
+    const tx2Result = await tx2;
+    expect(tx2Result.ok).toBe(false);
+    const remainingJobs = await db
+      .select()
+      .from(schema.puzzlerPackageJobs)
+      .where(eq(schema.puzzlerPackageJobs.versionDigest, versionDigest));
+    expect(remainingJobs).toHaveLength(0);
+  });
 });

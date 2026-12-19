@@ -1377,4 +1377,72 @@ describe("Pass A metering, render retry, sparse audio, and retake hardening", ()
     expect(batchAttempts.length).toBeGreaterThanOrEqual(1);
     expect(batchAttempts[0]?.provider).toBe("gemini");
   });
+
+  test("A-15: concurrent credit_enforced provisioning cannot be upgraded by a racing producer reservation with preserveExistingBillingMode", async () => {
+    const raceUserId = `race-a15-${randomUUID().slice(0, 8)}`;
+    await db.insert(schema.users).values({ id: raceUserId, displayName: "Concurrent Provisioning User" });
+
+    let tx1Inserted!: () => void;
+    const waitTx1Inserted = new Promise<void>((resolve) => {
+      tx1Inserted = resolve;
+    });
+    let commitTx1!: () => void;
+    const waitCommitTx1 = new Promise<void>((resolve) => {
+      commitTx1 = resolve;
+    });
+
+    // Tx1 inserts the credit_enforced row and holds its transaction open while Tx2 races in.
+    const tx1 = db.transaction(async (tx) => {
+      await ensureCreditAccount(tx, raceUserId, { isProducer: false, lockForUpdate: true });
+      tx1Inserted();
+      await waitCommitTx1;
+    });
+    await waitTx1Inserted;
+
+    // Tx2 concurrently runs reserveCreditHold with isProducer=true + preserveExistingBillingMode=true.
+    // Postgres blocks Tx2 on the unique index/row lock until Tx1 commits, then Tx2 evaluates the
+    // committed credit_enforced mode under FOR UPDATE without upgrading it and rejects with InsufficientCreditsError.
+    let tx2Settled = false;
+    const tx2 = reserveCreditHold(db, {
+      idempotencyKey: `a15-race-hold-${randomUUID()}`,
+      userId: raceUserId,
+      operationKind: "audio_track",
+      targetId: randomUUID(),
+      holdMillicredits: 5_000,
+      isProducer: true,
+      preserveExistingBillingMode: true,
+    }).then(
+      (res) => {
+        tx2Settled = true;
+        return { ok: true as const, res };
+      },
+      (error: unknown) => {
+        tx2Settled = true;
+        return { ok: false as const, error };
+      },
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(tx2Settled).toBe(false);
+
+    commitTx1();
+    await tx1;
+    const tx2Outcome = await tx2;
+    expect(tx2Outcome.ok).toBe(false);
+    if (!tx2Outcome.ok) {
+      expect(tx2Outcome.error).toBeInstanceOf(InsufficientCreditsError);
+    }
+
+    const [persistedAccount] = await db
+      .select()
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, raceUserId));
+    expect(persistedAccount?.billingMode).toBe("credit_enforced");
+    expect(persistedAccount?.heldMillicredits).toBe(0);
+    const holds = await db
+      .select()
+      .from(schema.creditHolds)
+      .where(eq(schema.creditHolds.userId, raceUserId));
+    expect(holds).toHaveLength(0);
+  });
 });

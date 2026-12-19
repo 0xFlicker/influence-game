@@ -48,6 +48,8 @@ export interface LegacyPuzzlerRetireOptions extends LegacyPuzzlerRetireScope {
   apply: boolean;
   expectedGames?: number;
   expectedInventoryDigest?: string;
+  /** Test-only synchronization hook invoked after all locks and blocker checks pass, right before deletion. */
+  onAfterBlockerCheckForTests?: () => Promise<void>;
 }
 
 export interface LegacyPuzzlerRetireSummary {
@@ -727,8 +729,8 @@ export async function retireLegacyPuzzlerMatches(
       }
     }
 
-    // On apply, lock targeted Puzzler game rows (and all Puzzler games when broad scope is active)
-    // before computing inventory & blocker checks so concurrent metered admissions serialize cleanly.
+    // On apply, lock targeted Puzzler game rows (in deterministic ID order) before computing
+    // inventory & blocker checks so concurrent metered admissions serialize cleanly.
     if (options.apply) {
       const lockPredicates = [eq(schema.games.gameKind, "puzzler")];
       if (!allLegacyPuzzler && gameIds.length > 0) {
@@ -741,24 +743,75 @@ export async function retireLegacyPuzzlerMatches(
         .select({ id: schema.games.id })
         .from(schema.games)
         .where(and(...lockPredicates))
+        .orderBy(asc(schema.games.id))
         .for("update");
     }
 
-    const allPuzzler = await listPuzzlerInventory(tx);
-    const matchedGames = hasExplicitScope
+    let allPuzzler = await listPuzzlerInventory(tx);
+    let matchedGames = hasExplicitScope
       ? await listPuzzlerInventory(tx, {
           gameIds: gameIds.length > 0 ? gameIds : undefined,
           createdBefore,
         })
       : allPuzzler;
 
-    const targetGameIds = matchedGames.map((row) => row.gameId);
-    const { plannedVersionDigests, plannedBuildIds, plannedCompetitionIds } =
+    let targetGameIds = matchedGames.map((row) => row.gameId);
+    let { plannedVersionDigests, plannedBuildIds, plannedCompetitionIds } =
       await computePruningPlan(tx, {
         matchedGames,
         allLegacyPuzzler,
         pruneEmptyCompetitions,
       });
+
+    // On apply with version/competition pruning, acquire FOR UPDATE locks on every planned
+    // competition_versions parent row (and every competition_versions row under --all-legacy-puzzler)
+    // BEFORE revalidating the pruning plan and checking dependent jobs. Because PostgreSQL FK
+    // inserts into puzzler_package_jobs / puzzler_replay_jobs / puzzler_presentation_feedback /
+    // competition_builds take FOR KEY SHARE on competition_versions(digest), FOR UPDATE strictly
+    // serializes version pruning against concurrent qualification/replay/build admissions.
+    if (options.apply && pruneEmptyCompetitions) {
+      if (allLegacyPuzzler) {
+        await tx
+          .select({ digest: schema.competitionVersions.digest })
+          .from(schema.competitionVersions)
+          .orderBy(asc(schema.competitionVersions.digest))
+          .for("update");
+      } else if (plannedVersionDigests.length > 0) {
+        await tx
+          .select({ digest: schema.competitionVersions.digest })
+          .from(schema.competitionVersions)
+          .where(inArray(schema.competitionVersions.digest, plannedVersionDigests))
+          .orderBy(asc(schema.competitionVersions.digest))
+          .for("update");
+      }
+      // Re-read inventory & pruning plan under BOTH games and competition_versions FOR UPDATE locks
+      // so any concurrent match or version committed before lock acquisition is reflected in the digest.
+      allPuzzler = await listPuzzlerInventory(tx);
+      matchedGames = hasExplicitScope
+        ? await listPuzzlerInventory(tx, {
+            gameIds: gameIds.length > 0 ? gameIds : undefined,
+            createdBefore,
+          })
+        : allPuzzler;
+      targetGameIds = matchedGames.map((row) => row.gameId);
+      const revalidatedPlan = await computePruningPlan(tx, {
+        matchedGames,
+        allLegacyPuzzler,
+        pruneEmptyCompetitions,
+      });
+      plannedVersionDigests = revalidatedPlan.plannedVersionDigests;
+      plannedBuildIds = revalidatedPlan.plannedBuildIds;
+      plannedCompetitionIds = revalidatedPlan.plannedCompetitionIds;
+      if (plannedCompetitionIds.length > 0) {
+        await tx
+          .select({ id: schema.competitions.id })
+          .from(schema.competitions)
+          .where(inArray(schema.competitions.id, plannedCompetitionIds))
+          .orderBy(asc(schema.competitions.id))
+          .for("update");
+      }
+    }
+
     const inventoryDigest = computeInventoryDigest({
       gameIds: targetGameIds,
       versionDigests: plannedVersionDigests,
@@ -818,6 +871,10 @@ export async function retireLegacyPuzzlerMatches(
       throw new LegacyPuzzlerRetireError(
         `Refusing retirement while ${blockers.length} active or unreconciled operation(s) remain: ${summary}`,
       );
+    }
+
+    if (options.onAfterBlockerCheckForTests) {
+      await options.onAfterBlockerCheckForTests();
     }
 
     if (targetGameIds.length > 0) {

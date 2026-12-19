@@ -44,7 +44,6 @@ import {
   findActiveCreditHoldForTarget,
   releaseCreditHold,
   reserveCreditHold,
-  resolveCreditAdmissionIsProducer,
   settleCreditHold,
   type CreditMeteringTx,
 } from "./credit-metering.js";
@@ -243,7 +242,6 @@ export async function queueAudioBackfill(
       createdById: userId,
     }).returning();
     await tx.insert(clips).values(recipes.map(recipe => ({ ...recipe, trackId: track!.id })));
-    const effectiveIsProducer = await resolveCreditAdmissionIsProducer(tx, userId, options?.isProducer);
     await reserveCreditHold(tx, {
       idempotencyKey: audioTrackHoldKey(track!.id),
       userId,
@@ -252,7 +250,8 @@ export async function queueAudioBackfill(
       operationKind: "audio_track",
       targetId: track!.id,
       holdMillicredits: creditQuote.maxHoldMillicredits,
-      isProducer: effectiveIsProducer,
+      isProducer: options?.isProducer ?? true,
+      preserveExistingBillingMode: true,
     });
     return track!.id;
   }).then((trackId) => {
@@ -370,7 +369,7 @@ export async function queueSparseAudioGenerate(
       .where(eq(tracks.gameId, gameId))
       .orderBy(desc(tracks.active), desc(tracks.createdAt));
     const targetTrack = existingRows.find(row => row.active) ?? existingRows[0] ?? null;
-    const effectiveIsProducer = await resolveCreditAdmissionIsProducer(tx, userId, options.isProducer);
+    const initialIsProducer = options.isProducer ?? true;
 
     if (!targetTrack) {
       await persistGameVoiceDefaults(tx, gameId, voices);
@@ -413,7 +412,8 @@ export async function queueSparseAudioGenerate(
         operationKind: "audio_track",
         targetId: track!.id,
         holdMillicredits: creditQuote.maxHoldMillicredits,
-        isProducer: effectiveIsProducer,
+        isProducer: initialIsProducer,
+        preserveExistingBillingMode: true,
       });
       return {
         trackId: track!.id,
@@ -566,7 +566,8 @@ export async function queueSparseAudioGenerate(
         operationKind: "audio_track",
         targetId: lockedTrack!.id,
         holdMillicredits: 0,
-        isProducer: effectiveIsProducer,
+        isProducer: initialIsProducer,
+        preserveExistingBillingMode: true,
       });
       if (zeroHold.created) {
         await releaseCreditHold(tx, { holdId: zeroHold.hold.id });
@@ -690,7 +691,8 @@ export async function queueSparseAudioGenerate(
         operationKind: "audio_track",
         targetId: lockedTrack!.id,
         holdMillicredits: creditQuote.maxHoldMillicredits,
-        isProducer: effectiveIsProducer,
+        isProducer: initialIsProducer,
+        preserveExistingBillingMode: true,
       });
     } else {
       await tx.update(tracks).set({
@@ -711,7 +713,8 @@ export async function queueSparseAudioGenerate(
         operationKind: "audio_track",
         targetId: lockedTrack!.id,
         holdMillicredits: 0,
-        isProducer: effectiveIsProducer,
+        isProducer: initialIsProducer,
+        preserveExistingBillingMode: true,
       });
       if (zeroHold.created) {
         await releaseCreditHold(tx, { holdId: zeroHold.hold.id });
@@ -808,11 +811,6 @@ export async function retryAudioTrack(
           options?.studioSessionId !== undefined
             ? options.studioSessionId
             : (priorHold?.studioSessionId ?? null);
-        const effectiveIsProducer = await resolveCreditAdmissionIsProducer(
-          tx,
-          effectiveUserId,
-          options?.isProducer,
-        );
         const creditQuote = estimateAudioClipsQuote({
           clips: missingRecipes.map((recipe) => ({
             characters: audioCharacters(recipe.synthesisText),
@@ -828,7 +826,8 @@ export async function retryAudioTrack(
           operationKind: "audio_track",
           targetId: track.id,
           holdMillicredits: creditQuote.maxHoldMillicredits,
-          isProducer: effectiveIsProducer,
+          isProducer: options?.isProducer ?? true,
+          preserveExistingBillingMode: true,
         });
       }
     }

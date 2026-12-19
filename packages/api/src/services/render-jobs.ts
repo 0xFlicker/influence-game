@@ -412,12 +412,6 @@ export async function retryRenderJob(
       .where(and(eq(schema.creditHolds.operationKind, "render_export"), eq(schema.creditHolds.targetId, retried.id)))
       .orderBy(desc(schema.creditHolds.createdAt))
       .limit(1);
-    const [existingAccount] = await tx
-      .select({ billingMode: schema.creditAccounts.billingMode })
-      .from(schema.creditAccounts)
-      .where(eq(schema.creditAccounts.userId, retried.requestedBy))
-      .limit(1);
-    const effectiveIsProducer = options?.isProducer ?? (existingAccount ? existingAccount.billingMode !== "credit_enforced" : true);
     const quote = estimateRenderOrderQuote({ workload: "studio-export" });
     await reserveCreditHold(tx, {
       idempotencyKey: renderJobHoldKey(retried.id, retried.executionId),
@@ -427,7 +421,8 @@ export async function retryRenderJob(
       operationKind: "render_export",
       targetId: retried.id,
       holdMillicredits: quote.maxHoldMillicredits,
-      isProducer: effectiveIsProducer,
+      isProducer: options?.isProducer ?? true,
+      preserveExistingBillingMode: true,
     });
   };
   if(!row.input) {

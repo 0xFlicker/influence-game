@@ -148,6 +148,11 @@ export interface EnsureCreditAccountOptions {
   isProducer?: boolean;
   /** Lock the account row `FOR UPDATE` (requires active transaction). */
   lockForUpdate?: boolean;
+  /**
+   * When true, `isProducer` applies only to initial row creation (when no account exists yet)
+   * and NEVER automatically upgrades an existing `credit_enforced` account under the row lock.
+   */
+  preserveExistingBillingMode?: boolean;
 }
 
 /**
@@ -184,7 +189,11 @@ export async function ensureCreditAccount(
     throw new Error(`Failed to provision credit account for user ${normalizedUserId}`);
   }
 
-  if (options.isProducer && account.billingMode === "credit_enforced") {
+  if (
+    options.isProducer
+    && account.billingMode === "credit_enforced"
+    && !options.preserveExistingBillingMode
+  ) {
     const [upgraded] = await dbOrTx
       .update(schema.creditAccounts)
       .set({
@@ -196,7 +205,11 @@ export async function ensureCreditAccount(
       .where(eq(schema.creditAccounts.userId, normalizedUserId))
       .returning();
     if (upgraded) return upgraded;
-  } else if (options.isProducer && account.tier !== "producer") {
+  } else if (
+    options.isProducer
+    && account.tier !== "producer"
+    && !options.preserveExistingBillingMode
+  ) {
     const [upgraded] = await dbOrTx
       .update(schema.creditAccounts)
       .set({
@@ -212,29 +225,6 @@ export async function ensureCreditAccount(
   return account;
 }
 
-/**
- * Determine `isProducer` for metered Studio admission without ever overriding an explicitly
- * configured `credit_enforced` account into `admin_metered`. When no account row exists yet,
- * derives initial billing eligibility from the caller's verified entitlement (`requestedIsProducer`,
- * defaulting to `true` for legacy direct producer service calls).
- */
-export async function resolveCreditAdmissionIsProducer(
-  dbOrTx: CreditMeteringDb,
-  userId: string,
-  requestedIsProducer?: boolean,
-): Promise<boolean> {
-  const normalizedUserId = assertNonEmptyString(userId, "userId", 200);
-  const [existing] = await dbOrTx
-    .select({ billingMode: schema.creditAccounts.billingMode })
-    .from(schema.creditAccounts)
-    .where(eq(schema.creditAccounts.userId, normalizedUserId))
-    .limit(1);
-  if (existing?.billingMode === "credit_enforced") {
-    return false;
-  }
-  return requestedIsProducer ?? true;
-}
-
 // ---------------------------------------------------------------------------
 // Two-Phase Reserve -> Settle / Release / Uncertain Lifecycle
 // ---------------------------------------------------------------------------
@@ -248,6 +238,11 @@ export interface ReserveCreditHoldInput {
   targetId: string;
   holdMillicredits: number;
   isProducer?: boolean;
+  /**
+   * When true, `isProducer` applies only to initial row creation and never upgrades an
+   * existing `credit_enforced` account (evaluated atomically under the account row lock).
+   */
+  preserveExistingBillingMode?: boolean;
   /** Default true: enforces `PRO_VIEWER_MIN_BILLABLE_MILLICREDITS` on billable `credit_enforced` holds. */
   enforceMinBillable?: boolean;
 }
@@ -280,6 +275,7 @@ export async function reserveCreditHold(
     const account = await ensureCreditAccount(tx, userId, {
       isProducer: input.isProducer,
       lockForUpdate: true,
+      preserveExistingBillingMode: input.preserveExistingBillingMode,
     });
 
     const [existing] = await tx
@@ -731,6 +727,7 @@ export interface RecordDirectLedgerEntryInput {
   unpriced?: boolean;
   pricingSource: string;
   isProducer?: boolean;
+  preserveExistingBillingMode?: boolean;
   /** Which balance bucket `refund` or `adjustment` modifies (defaults to `"purchased"`). */
   bucket?: "purchased" | "grant";
 }
@@ -768,6 +765,7 @@ export async function recordDirectLedgerEntry(
     const account = await ensureCreditAccount(tx, userId, {
       isProducer: input.isProducer,
       lockForUpdate: true,
+      preserveExistingBillingMode: input.preserveExistingBillingMode,
     });
 
     let nextPurchased = account.purchasedMillicredits;
