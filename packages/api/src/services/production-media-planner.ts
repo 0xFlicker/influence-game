@@ -965,7 +965,7 @@ export async function enqueueStudioMedia(
   gameIdOrSlug: string,
   operatorId: string,
   request: StudioMediaEnqueueRequest,
-  options: { studioSessionId?: string } = {},
+  options: { studioSessionId?: string; isProducer?: boolean } = {},
 ): Promise<StudioMediaEnqueueResponse> {
   const game = await resolveProductionGame(db, gameIdOrSlug);
   const currentPlan = await planStudioMedia(db, game.id, {
@@ -1038,6 +1038,7 @@ export async function enqueueStudioMedia(
       momentIds: currentPlan.audio.unvoicedMomentIds,
       geminiDeliveryMode: request.geminiDeliveryMode ?? "standard",
       studioSessionId: options.studioSessionId,
+      isProducer: options.isProducer,
     });
     audioTrackId = audioResult.trackId;
     audioCoverage = audioResult.coverage;

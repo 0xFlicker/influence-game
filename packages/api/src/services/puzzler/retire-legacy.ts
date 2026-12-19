@@ -26,7 +26,11 @@ export interface LegacyPuzzlerRetireBlocker {
     | "audio_retake_job"
     | "house_cut_job"
     | "visual_repair_job"
-    | "competition_build";
+    | "competition_build"
+    | "puzzler_package_job"
+    | "puzzler_replay_job"
+    | "puzzler_presentation_feedback"
+    | "competition_package_operation";
   id: string;
   gameId: string | null;
   status: string;
@@ -290,10 +294,12 @@ async function detectRetirementBlockers(
   input: {
     targetGameIds: readonly string[];
     plannedBuildIds: readonly string[];
+    plannedVersionDigests: readonly string[];
+    lockForUpdate: boolean;
   },
 ): Promise<LegacyPuzzlerRetireBlocker[]> {
   const blockers: LegacyPuzzlerRetireBlocker[] = [];
-  const { targetGameIds, plannedBuildIds } = input;
+  const { targetGameIds, plannedBuildIds, plannedVersionDigests, lockForUpdate } = input;
 
   if (targetGameIds.length > 0) {
     const [
@@ -500,35 +506,161 @@ async function detectRetirementBlockers(
     }
   }
 
-  if (plannedBuildIds.length > 0) {
-    const activeBuilds = await tx
+  // Check & lock active competition builds referencing EITHER plannedBuildIds (version pruning)
+  // OR targeted trial games (game-only retirement clears competitionBuilds.trialGameId).
+  const activeBuildStages = [
+    "designing",
+    "specifying_tests",
+    "authoring",
+    "compiling",
+    "checking",
+    "trialing",
+  ] as const;
+  if (plannedBuildIds.length > 0 || targetGameIds.length > 0) {
+    const buildFilter =
+      plannedBuildIds.length > 0 && targetGameIds.length > 0
+        ? or(
+            inArray(schema.competitionBuilds.id, plannedBuildIds),
+            inArray(schema.competitionBuilds.trialGameId, targetGameIds),
+          )
+        : plannedBuildIds.length > 0
+          ? inArray(schema.competitionBuilds.id, plannedBuildIds)
+          : inArray(schema.competitionBuilds.trialGameId, targetGameIds);
+    const buildQuery = tx
       .select({
         id: schema.competitionBuilds.id,
         trialGameId: schema.competitionBuilds.trialGameId,
         stage: schema.competitionBuilds.stage,
       })
       .from(schema.competitionBuilds)
-      .where(
-        and(
-          inArray(schema.competitionBuilds.id, plannedBuildIds),
-          inArray(schema.competitionBuilds.stage, [
-            "designing",
-            "specifying_tests",
-            "authoring",
-            "compiling",
-            "checking",
-            "trialing",
-          ]),
-        ),
-      );
-    for (const build of activeBuilds) {
-      blockers.push({
-        kind: "competition_build",
-        id: build.id,
-        gameId: build.trialGameId ?? null,
-        status: build.stage,
-        detail: `Competition build ${build.id} is still ${build.stage}`,
-      });
+      .where(buildFilter);
+    const referencedBuilds = lockForUpdate ? await buildQuery.for("update") : await buildQuery;
+    for (const build of referencedBuilds) {
+      if ((activeBuildStages as readonly string[]).includes(build.stage)) {
+        blockers.push({
+          kind: "competition_build",
+          id: build.id,
+          gameId: build.trialGameId ?? null,
+          status: build.stage,
+          detail: `Competition build ${build.id} is still ${build.stage}`,
+        });
+      }
+    }
+  }
+
+  // Check & lock active Puzzler library jobs (package, replay, presentation feedback) matched
+  // by EITHER targeted gameId (game-only retirement deletes them) OR plannedVersionDigests (version pruning deletes them).
+  if (targetGameIds.length > 0 || plannedVersionDigests.length > 0) {
+    const pkgFilter =
+      targetGameIds.length > 0 && plannedVersionDigests.length > 0
+        ? or(
+            inArray(schema.puzzlerPackageJobs.gameId, targetGameIds),
+            inArray(schema.puzzlerPackageJobs.versionDigest, plannedVersionDigests),
+          )
+        : targetGameIds.length > 0
+          ? inArray(schema.puzzlerPackageJobs.gameId, targetGameIds)
+          : inArray(schema.puzzlerPackageJobs.versionDigest, plannedVersionDigests);
+    const pkgQuery = tx
+      .select({
+        id: schema.puzzlerPackageJobs.id,
+        gameId: schema.puzzlerPackageJobs.gameId,
+        stage: schema.puzzlerPackageJobs.stage,
+      })
+      .from(schema.puzzlerPackageJobs)
+      .where(pkgFilter);
+    const pkgJobs = lockForUpdate ? await pkgQuery.for("update") : await pkgQuery;
+    for (const job of pkgJobs) {
+      if (job.stage === "queued" || job.stage === "running") {
+        blockers.push({
+          kind: "puzzler_package_job",
+          id: job.id,
+          gameId: job.gameId ?? null,
+          status: job.stage,
+          detail: `Puzzler package job ${job.id} is ${job.stage}`,
+        });
+      }
+    }
+
+    const replayFilter =
+      targetGameIds.length > 0 && plannedVersionDigests.length > 0
+        ? or(
+            inArray(schema.puzzlerReplayJobs.gameId, targetGameIds),
+            inArray(schema.puzzlerReplayJobs.versionDigest, plannedVersionDigests),
+          )
+        : targetGameIds.length > 0
+          ? inArray(schema.puzzlerReplayJobs.gameId, targetGameIds)
+          : inArray(schema.puzzlerReplayJobs.versionDigest, plannedVersionDigests);
+    const replayQuery = tx
+      .select({
+        id: schema.puzzlerReplayJobs.id,
+        gameId: schema.puzzlerReplayJobs.gameId,
+        stage: schema.puzzlerReplayJobs.stage,
+      })
+      .from(schema.puzzlerReplayJobs)
+      .where(replayFilter);
+    const replayJobs = lockForUpdate ? await replayQuery.for("update") : await replayQuery;
+    for (const job of replayJobs) {
+      if (job.stage === "queued" || job.stage === "running") {
+        blockers.push({
+          kind: "puzzler_replay_job",
+          id: job.id,
+          gameId: job.gameId,
+          status: job.stage,
+          detail: `Puzzler replay job ${job.id} on game ${job.gameId} is ${job.stage}`,
+        });
+      }
+    }
+
+    const feedbackFilter =
+      targetGameIds.length > 0 && plannedVersionDigests.length > 0
+        ? or(
+            inArray(schema.puzzlerPresentationFeedback.gameId, targetGameIds),
+            inArray(schema.puzzlerPresentationFeedback.versionDigest, plannedVersionDigests),
+          )
+        : targetGameIds.length > 0
+          ? inArray(schema.puzzlerPresentationFeedback.gameId, targetGameIds)
+          : inArray(schema.puzzlerPresentationFeedback.versionDigest, plannedVersionDigests);
+    const feedbackQuery = tx
+      .select({
+        id: schema.puzzlerPresentationFeedback.id,
+        gameId: schema.puzzlerPresentationFeedback.gameId,
+        status: schema.puzzlerPresentationFeedback.status,
+      })
+      .from(schema.puzzlerPresentationFeedback)
+      .where(feedbackFilter);
+    const feedbackJobs = lockForUpdate ? await feedbackQuery.for("update") : await feedbackQuery;
+    for (const job of feedbackJobs) {
+      if (job.status === "queued" || job.status === "running") {
+        blockers.push({
+          kind: "puzzler_presentation_feedback",
+          id: job.id,
+          gameId: job.gameId,
+          status: job.status,
+          detail: `Puzzler presentation feedback job ${job.id} on game ${job.gameId} is ${job.status}`,
+        });
+      }
+    }
+  }
+
+  if (plannedVersionDigests.length > 0) {
+    const pkgOpQuery = tx
+      .select({
+        id: schema.competitionPackageOperations.id,
+        stage: schema.competitionPackageOperations.stage,
+      })
+      .from(schema.competitionPackageOperations)
+      .where(inArray(schema.competitionPackageOperations.versionDigest, plannedVersionDigests));
+    const pkgOps = lockForUpdate ? await pkgOpQuery.for("update") : await pkgOpQuery;
+    for (const op of pkgOps) {
+      if (op.stage === "building" || op.stage === "checking") {
+        blockers.push({
+          kind: "competition_package_operation",
+          id: op.id,
+          gameId: null,
+          status: op.stage,
+          detail: `Competition package operation ${op.id} is ${op.stage}`,
+        });
+      }
     }
   }
 
@@ -636,6 +768,8 @@ export async function retireLegacyPuzzlerMatches(
     const blockers = await detectRetirementBlockers(tx, {
       targetGameIds,
       plannedBuildIds,
+      plannedVersionDigests,
+      lockForUpdate: options.apply,
     });
 
     const scopeSummary = {

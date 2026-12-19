@@ -33,9 +33,11 @@ import { setCloudJobTransportForTests } from "../services/cloud-job-dispatcher.j
 import {
   audioRetakeHoldKey,
   audioTrackHoldKey,
+  ensureCreditAccount,
   readStudioSessionSpend,
   renderJobHoldKey,
 } from "../services/credit-metering.js";
+import { sha256StableJson } from "../services/stable-hash.js";
 import {
   readJson,
   setPayloadObjectStoreForTests,
@@ -605,7 +607,38 @@ describe("Puzzler × Neon Producer Studio integration", () => {
     });
     expect(visualBatchRes.status).toBe(400);
 
-    // 5. Enqueue sparse Puzzler audio → reserves credit hold + piggybacks sessionSpend
+    // 5a. Competition-only operator without producer role and with 0 credits gets 402 & stays credit_enforced (A-11)
+    const unfundedMediaRequestId = `puzzler-media-unfunded-${randomUUID()}`;
+    const unfundedRes = await apiRequest(`/api/admin/production/games/${fixture.puzzlerGameId}/media/enqueue`, {
+      token: compOnlyToken,
+      sessionId,
+      body: {
+        planHash: plan.planHash,
+        requestId: unfundedMediaRequestId,
+        momentIds: ["event-1-1:narrator", "event-2-1:thinking", "event-2-1"],
+        audience: "omniscient",
+        thinking: true,
+        visuals: true,
+        audio: true,
+        geminiDeliveryMode: "standard",
+      },
+    });
+    expect(unfundedRes.status).toBe(402);
+    // Failed credit admission must roll back cleanly without creating an admin_metered account or track
+    const [compAccountBefore] = await db
+      .select()
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, "comp-only-user"));
+    expect(compAccountBefore).toBeUndefined();
+
+    // Provision & fund competition-only operator as credit_enforced so metering covers sparse audio + retakes
+    await ensureCreditAccount(db, "comp-only-user", { isProducer: false });
+    await db
+      .update(schema.creditAccounts)
+      .set({ grantMillicredits: 500_000 })
+      .where(eq(schema.creditAccounts.userId, "comp-only-user"));
+
+    // 5b. Enqueue sparse Puzzler audio → reserves credit hold + piggybacks sessionSpend
     const mediaRequestId = `puzzler-media-${randomUUID()}`;
     const enqueueRes = await apiRequest(`/api/admin/production/games/${fixture.puzzlerGameId}/media/enqueue`, {
       token: compOnlyToken,
@@ -630,8 +663,9 @@ describe("Puzzler × Neon Producer Studio integration", () => {
     expect(enqueued.sessionSpend?.sessionId).toBe(sessionId);
     expect(enqueued.sessionSpend?.heldMillicredits).toBeGreaterThan(0);
 
-    // Verify hold exists in SQL (key includes canonical request hash suffix)
-    const sparseHoldPrefix = `${audioTrackHoldKey(enqueued.audioTrackId!)}:${mediaRequestId}#`;
+    // Verify hold exists in SQL (fixed-length requestId digest + canonical request hash suffix)
+    const requestIdDigest = sha256StableJson(mediaRequestId).replace(/^sha256:/, "").slice(0, 32);
+    const sparseHoldPrefix = `${audioTrackHoldKey(enqueued.audioTrackId!)}:req:${requestIdDigest}#`;
     const [holdBefore] = await db
       .select()
       .from(schema.creditHolds)

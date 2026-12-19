@@ -49,6 +49,7 @@ import {
   readStudioSessionSpend,
   releaseActiveCreditHoldForTarget,
   reserveCreditHold,
+  resolveCreditAdmissionIsProducer,
   settleActiveCreditHoldForTarget,
 } from "./credit-metering.js";
 import { operatorInspectionGameFilter } from "./game-visibility.js";
@@ -435,7 +436,7 @@ export async function enqueueAudioClipRetake(
   gameIdOrSlug: string,
   operatorId: string,
   request: AudioClipRetakeRequest,
-  options: { studioSessionId?: string } = {},
+  options: { studioSessionId?: string; isProducer?: boolean } = {},
 ): Promise<AudioClipRetakeResponse> {
   const game = await resolveProductionGame(db, gameIdOrSlug);
   if (game.status !== "completed") {
@@ -576,6 +577,11 @@ export async function enqueueAudioClipRetake(
     }
 
     const [inserted] = await tx.insert(retakeJobs).values(storedValues).returning();
+    const effectiveIsProducer = await resolveCreditAdmissionIsProducer(
+      tx,
+      operatorId,
+      options.isProducer,
+    );
     await reserveCreditHold(tx, {
       idempotencyKey: audioRetakeHoldKey(inserted!.id),
       userId: operatorId,
@@ -584,7 +590,7 @@ export async function enqueueAudioClipRetake(
       operationKind: "audio_clip_retake",
       targetId: inserted!.id,
       holdMillicredits: quote.maxHoldMillicredits,
-      isProducer: true,
+      isProducer: effectiveIsProducer,
     });
     return { job: inserted!, created: true };
   });

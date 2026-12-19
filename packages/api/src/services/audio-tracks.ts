@@ -44,6 +44,7 @@ import {
   findActiveCreditHoldForTarget,
   releaseCreditHold,
   reserveCreditHold,
+  resolveCreditAdmissionIsProducer,
   settleCreditHold,
   type CreditMeteringTx,
 } from "./credit-metering.js";
@@ -196,7 +197,7 @@ export async function queueAudioBackfill(
   gameId: string,
   userId: string,
   previewHash: string,
-  options?: { geminiDeliveryMode?: GeminiAudioDeliveryMode; studioSessionId?: string },
+  options?: { geminiDeliveryMode?: GeminiAudioDeliveryMode; studioSessionId?: string; isProducer?: boolean },
 ) {
   const deliveryMode: GeminiAudioDeliveryMode = options?.geminiDeliveryMode ?? "flex";
   if (!isGeminiAudioDeliveryMode(deliveryMode)) {
@@ -242,6 +243,7 @@ export async function queueAudioBackfill(
       createdById: userId,
     }).returning();
     await tx.insert(clips).values(recipes.map(recipe => ({ ...recipe, trackId: track!.id })));
+    const effectiveIsProducer = await resolveCreditAdmissionIsProducer(tx, userId, options?.isProducer);
     await reserveCreditHold(tx, {
       idempotencyKey: audioTrackHoldKey(track!.id),
       userId,
@@ -250,7 +252,7 @@ export async function queueAudioBackfill(
       operationKind: "audio_track",
       targetId: track!.id,
       holdMillicredits: creditQuote.maxHoldMillicredits,
-      isProducer: true,
+      isProducer: effectiveIsProducer,
     });
     return track!.id;
   }).then((trackId) => {
@@ -265,6 +267,7 @@ export interface QueueSparseAudioOptions {
   momentIds?: readonly string[];
   geminiDeliveryMode?: GeminiAudioDeliveryMode;
   studioSessionId?: string;
+  isProducer?: boolean;
 }
 
 /**
@@ -340,6 +343,7 @@ export async function queueSparseAudioGenerate(
     };
   });
 
+  const requestIdDigest = sha256StableJson(options.requestId).replace(/^sha256:/, "").slice(0, 32);
   const sparseRequestHash = sha256StableJson({
     gameId,
     coverage: options.coverage,
@@ -347,6 +351,13 @@ export async function queueSparseAudioGenerate(
     momentIds: targetLines.map(line => line.momentId).sort(),
     sourceThroughEventSequence: source.throughEventSequence,
   }).replace(/^sha256:/, "").slice(0, 16);
+
+  const sparseHoldKeyForTrack = (trackId: string) => ({
+    prefix: `${audioTrackHoldKey(trackId)}:req:${requestIdDigest}#`,
+    expected: `${audioTrackHoldKey(trackId)}:req:${requestIdDigest}#${sparseRequestHash}`,
+    legacy: `${audioTrackHoldKey(trackId)}:${options.requestId}`,
+    legacyPrefix: `${audioTrackHoldKey(trackId)}:${options.requestId}#`,
+  });
 
   const outcome = await db.transaction(async tx => {
     const [game] = await tx.select().from(schema.games).where(eq(schema.games.id, gameId)).for("update");
@@ -359,6 +370,7 @@ export async function queueSparseAudioGenerate(
       .where(eq(tracks.gameId, gameId))
       .orderBy(desc(tracks.active), desc(tracks.createdAt));
     const targetTrack = existingRows.find(row => row.active) ?? existingRows[0] ?? null;
+    const effectiveIsProducer = await resolveCreditAdmissionIsProducer(tx, userId, options.isProducer);
 
     if (!targetTrack) {
       await persistGameVoiceDefaults(tx, gameId, voices);
@@ -394,14 +406,14 @@ export async function queueSparseAudioGenerate(
         })),
       );
       await reserveCreditHold(tx, {
-        idempotencyKey: `${audioTrackHoldKey(track!.id)}:${options.requestId}#${sparseRequestHash}`,
+        idempotencyKey: sparseHoldKeyForTrack(track!.id).expected,
         userId,
         studioSessionId: options.studioSessionId ?? null,
         gameId,
         operationKind: "audio_track",
         targetId: track!.id,
         holdMillicredits: creditQuote.maxHoldMillicredits,
-        isProducer: true,
+        isProducer: effectiveIsProducer,
       });
       return {
         trackId: track!.id,
@@ -417,30 +429,32 @@ export async function queueSparseAudioGenerate(
     const existingClips = await tx.select().from(clips).where(eq(clips.trackId, lockedTrack!.id));
     const clipByMoment = new Map(existingClips.map(clip => [clip.momentId, clip]));
 
-    const legacyHoldKey = `${audioTrackHoldKey(lockedTrack!.id)}:${options.requestId}`;
-    const holdKeyPrefix = `${legacyHoldKey}#`;
-    const expectedHoldKey = `${holdKeyPrefix}${sparseRequestHash}`;
+    const keys = sparseHoldKeyForTrack(lockedTrack!.id);
     const trackHolds = await tx
       .select()
       .from(schema.creditHolds)
       .where(
         and(
           eq(schema.creditHolds.operationKind, "audio_track"),
-          eq(schema.creditHolds.targetId, lockedTrack!.id),
+          eq(schema.creditHolds.gameId, gameId),
         ),
       );
-    const existingRequestHold = trackHolds.find(
-      (hold) =>
-        hold.idempotencyKey === legacyHoldKey
-        || (hold.idempotencyKey.startsWith(holdKeyPrefix)
-          && /^[0-9a-f]{16}$/.test(hold.idempotencyKey.slice(holdKeyPrefix.length))),
-    );
+    const existingRequestHold = trackHolds.find((hold) => {
+      const k = hold.idempotencyKey;
+      const reqMatch = new RegExp(`^audio_track:[^:]+:req:${requestIdDigest}#[0-9a-f]{16}$`);
+      if (reqMatch.test(k)) return true;
+      return (
+        k === keys.legacy
+        || (k.startsWith(keys.legacyPrefix)
+          && /^[0-9a-f]{16}$/.test(k.slice(keys.legacyPrefix.length)))
+      );
+    });
     if (existingRequestHold) {
       if (
         existingRequestHold.operationKind !== "audio_track"
         || existingRequestHold.targetId !== lockedTrack!.id
         || existingRequestHold.userId !== userId
-        || existingRequestHold.idempotencyKey !== expectedHoldKey
+        || existingRequestHold.idempotencyKey !== keys.expected
       ) {
         throw new AudioTrackConflict("Audio generation requestId was already used for a different operation");
       }
@@ -542,6 +556,20 @@ export async function queueSparseAudioGenerate(
           updatedAt: new Date(),
         }).where(eq(tracks.id, lockedTrack!.id));
         coverage = "full";
+      }
+      // Record zero-cost replay identity so mismatched replays of this requestId fail closed.
+      const zeroHold = await reserveCreditHold(tx, {
+        idempotencyKey: keys.expected,
+        userId,
+        studioSessionId: options.studioSessionId ?? null,
+        gameId,
+        operationKind: "audio_track",
+        targetId: lockedTrack!.id,
+        holdMillicredits: 0,
+        isProducer: effectiveIsProducer,
+      });
+      if (zeroHold.created) {
+        await releaseCreditHold(tx, { holdId: zeroHold.hold.id });
       }
       return {
         trackId: lockedTrack!.id,
@@ -655,14 +683,14 @@ export async function queueSparseAudioGenerate(
       }).where(eq(tracks.id, lockedTrack!.id));
 
       await reserveCreditHold(tx, {
-        idempotencyKey: expectedHoldKey,
+        idempotencyKey: keys.expected,
         userId,
         studioSessionId: options.studioSessionId ?? null,
         gameId,
         operationKind: "audio_track",
         targetId: lockedTrack!.id,
         holdMillicredits: creditQuote.maxHoldMillicredits,
-        isProducer: true,
+        isProducer: effectiveIsProducer,
       });
     } else {
       await tx.update(tracks).set({
@@ -674,6 +702,20 @@ export async function queueSparseAudioGenerate(
         readyEventSequence: source.throughEventSequence,
         updatedAt: new Date(),
       }).where(eq(tracks.id, lockedTrack!.id));
+      // Record zero-cost history-reuse replay identity so mismatched replays fail closed.
+      const zeroHold = await reserveCreditHold(tx, {
+        idempotencyKey: keys.expected,
+        userId,
+        studioSessionId: options.studioSessionId ?? null,
+        gameId,
+        operationKind: "audio_track",
+        targetId: lockedTrack!.id,
+        holdMillicredits: 0,
+        isProducer: effectiveIsProducer,
+      });
+      if (zeroHold.created) {
+        await releaseCreditHold(tx, { holdId: zeroHold.hold.id });
+      }
     }
 
     return {
@@ -736,6 +778,9 @@ export async function retryAudioTrack(
       .orderBy(desc(schema.creditHolds.createdAt))
       .limit(1);
     const isMeteredRetry = track.mode === "backfill" || track.coverage === "partial" || Boolean(priorHold);
+    if (!isMeteredRetry && options?.geminiDeliveryMode === "batch") {
+      throw new AudioTrackConflict("Gemini batch delivery requires a metered backfill or sparse audio track");
+    }
     const nextDeliveryMode: GeminiAudioDeliveryMode =
       isMeteredRetry && options?.geminiDeliveryMode
         ? options.geminiDeliveryMode
@@ -763,13 +808,11 @@ export async function retryAudioTrack(
           options?.studioSessionId !== undefined
             ? options.studioSessionId
             : (priorHold?.studioSessionId ?? null);
-        const [existingAccount] = await tx
-          .select({ billingMode: schema.creditAccounts.billingMode })
-          .from(schema.creditAccounts)
-          .where(eq(schema.creditAccounts.userId, effectiveUserId))
-          .limit(1);
-        const effectiveIsProducer =
-          options?.isProducer ?? (existingAccount ? existingAccount.billingMode !== "credit_enforced" : true);
+        const effectiveIsProducer = await resolveCreditAdmissionIsProducer(
+          tx,
+          effectiveUserId,
+          options?.isProducer,
+        );
         const creditQuote = estimateAudioClipsQuote({
           clips: missingRecipes.map((recipe) => ({
             characters: audioCharacters(recipe.synthesisText),
@@ -913,10 +956,12 @@ export async function runAudioTrack(
     });
 
     const isBackfill = track.mode === "backfill";
-    const maxRateLimitRetries = isBackfill
+    const activeTrackHold = await findActiveCreditHoldForTarget(db, "audio_track", track.id);
+    const isCompletedMeteredRun = isBackfill || track.coverage === "partial" || Boolean(activeTrackHold);
+    const maxRateLimitRetries = isCompletedMeteredRun
       ? MAX_BACKFILL_RATE_LIMIT_RETRIES_PER_CLIP
       : MAX_LIVE_RATE_LIMIT_RETRIES_PER_CLIP;
-    const useGeminiBatch = isBackfill && track.geminiDeliveryMode === "batch";
+    const useGeminiBatch = isCompletedMeteredRun && track.geminiDeliveryMode === "batch";
     const syncQueue = useGeminiBatch
       ? loadedPending.filter(({ recipe }) => recipe.voice.provider !== "google")
       : loadedPending;

@@ -198,7 +198,13 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
     try { request = decodeStudioMediaEnqueueRequest(rawBody); }
     catch (error) { throw new StudioInputError(error instanceof Error ? error.message : "Invalid media enqueue request"); }
     c.env?.allowAudioPreparation?.();
-    return c.json(await enqueueStudioMedia(db, c.req.param("id"), c.get("user").id, request, { studioSessionId }), 202);
+    return c.json(
+      await enqueueStudioMedia(db, c.req.param("id"), c.get("user").id, request, {
+        studioSessionId,
+        isProducer: c.get("productionIsProducer"),
+      }),
+      202,
+    );
   });
   app.post(`${root}/visual/batch`, async c => {
     const studioSessionId = extractStudioSessionId(c.req.header(STUDIO_SESSION_ID_HEADER));
@@ -224,6 +230,7 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
       momentIds: request.momentIds,
       geminiDeliveryMode: request.geminiDeliveryMode,
       studioSessionId,
+      isProducer: c.get("productionIsProducer"),
     });
     if (studioSessionId) {
       const sessionSpend = await readStudioSessionSpend(db, c.get("user").id, studioSessionId);
@@ -242,7 +249,13 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
     try { request = decodeAudioClipRetakeRequest(rawBody); }
     catch (error) { throw new StudioInputError(error instanceof Error ? error.message : "Invalid audio retake request"); }
     c.env?.allowAudioPreparation?.();
-    return c.json(await enqueueAudioClipRetake(db, c.req.param("id"), c.get("user").id, request, { studioSessionId }), 202);
+    return c.json(
+      await enqueueAudioClipRetake(db, c.req.param("id"), c.get("user").id, request, {
+        studioSessionId,
+        isProducer: c.get("productionIsProducer"),
+      }),
+      202,
+    );
   });
   app.post(`${root}/audio/clips/:momentId/activate`, async c => {
     const studioSessionId = extractStudioSessionId(c.req.header(STUDIO_SESSION_ID_HEADER));
@@ -297,7 +310,16 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
     }
     const game = await kind(db,c.req.param("id"));
     c.env?.allowAudioPreparation?.();
-    return c.json({trackId:await queueAudioBackfill(db,game.id,c.get("user").id,body.previewHash,{geminiDeliveryMode,studioSessionId})},202);
+    return c.json(
+      {
+        trackId: await queueAudioBackfill(db, game.id, c.get("user").id, body.previewHash, {
+          geminiDeliveryMode,
+          studioSessionId,
+          isProducer: c.get("productionIsProducer"),
+        }),
+      },
+      202,
+    );
   });
   app.post(`${root}/audio/resume`,async c => {
     const body=object(await c.req.json());fields(body,["ownerEpoch"]);
@@ -324,6 +346,7 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
       geminiDeliveryMode,
       userId: c.get("user").id,
       studioSessionId,
+      isProducer: c.get("productionIsProducer"),
     });
     return c.json({queued:true},202);
   });

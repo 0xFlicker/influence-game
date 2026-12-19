@@ -17,9 +17,16 @@ import {
   runAudioTrack,
 } from "../services/audio-tracks.js";
 import { AudioProviderFailure } from "../services/audio-provider.js";
+import type { GeminiBatchClient } from "../services/audio-gemini-batch.js";
 import { readAudioSource } from "../services/audio-source.js";
 import { freezeLiveVoices } from "../services/audio-voices.js";
-import { storeBinary, storeJson } from "../services/payload-storage.js";
+import {
+  GOOGLE_TTS_MODEL,
+  VOICE_ASSIGNMENT_VERSION,
+  VOICE_CATALOG_VERSION,
+  type VoiceAssignment,
+} from "@influence/engine/voice-catalog";
+import { readJson, storeBinary, storeJson } from "../services/payload-storage.js";
 import {
   enqueueAudioClipRetake,
   readAudioClipTakes,
@@ -1044,5 +1051,330 @@ describe("Pass A metering, render retry, sparse audio, and retake hardening", ()
     expect(trackDebit!.providerCostMicrousd! + retakeDebit!.providerCostMicrousd!).toBe(
       trackAttemptCost + retakeAttemptCost,
     );
+  });
+
+  test("A-11: sparse generation preserves explicitly configured credit_enforced accounts in both new-track and existing-track admission", async () => {
+    const { gameId } = await seedCompletedInfluenceGame(db, "a11-credit-enforced");
+    const source = await readAudioSource(db, gameId);
+    expect(source.lines.length).toBeGreaterThanOrEqual(2);
+    const lineA = source.lines[0]!;
+    const lineB = source.lines[1]!;
+
+    await db.insert(schema.users).values({ id: "enforced-op", displayName: "Enforced Operator" });
+    await ensureCreditAccount(db, "enforced-op", { isProducer: false });
+
+    // 1) New-track sparse admission MUST fail with InsufficientCreditsError and NOT flip billingMode to admin_metered!
+    await expect(
+      queueSparseAudioGenerate(db, gameId, "enforced-op", {
+        requestId: "a11-new-track-unfunded",
+        coverage: "partial",
+        momentIds: [lineA.momentId],
+        isProducer: true,
+      }),
+    ).rejects.toBeInstanceOf(InsufficientCreditsError);
+
+    const [acctAfterNewTrack] = await db
+      .select()
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, "enforced-op"));
+    expect(acctAfterNewTrack?.billingMode).toBe("credit_enforced");
+
+    // Fund enough for lineA, let it succeed & settle, then deplete remaining credits so existing-track admission fails!
+    await db
+      .update(schema.creditAccounts)
+      .set({ grantMillicredits: 50_000 })
+      .where(eq(schema.creditAccounts.userId, "enforced-op"));
+    const first = await queueSparseAudioGenerate(db, gameId, "enforced-op", {
+      requestId: "a11-new-track-funded",
+      coverage: "partial",
+      momentIds: [lineA.momentId],
+      isProducer: true,
+    });
+    await runAudioTrack(
+      db,
+      async () => ({ bytes: FAKE_MP3, durationMs: 1_200, evidence: { provider: "xai" } }),
+      undefined,
+      first.trackId,
+    );
+
+    // Zero out balance on the credit_enforced account
+    await db
+      .update(schema.creditAccounts)
+      .set({ purchasedMillicredits: 0, grantMillicredits: 0, heldMillicredits: 0, billingMode: "credit_enforced" })
+      .where(eq(schema.creditAccounts.userId, "enforced-op"));
+
+    // 2) Existing-track sparse admission MUST also reject with InsufficientCreditsError and preserve credit_enforced!
+    await expect(
+      queueSparseAudioGenerate(db, gameId, "enforced-op", {
+        requestId: "a11-existing-track-unfunded",
+        coverage: "partial",
+        momentIds: [lineB.momentId],
+        isProducer: true,
+      }),
+    ).rejects.toBeInstanceOf(InsufficientCreditsError);
+
+    const [acctAfterExistingTrack] = await db
+      .select()
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, "enforced-op"));
+    expect(acctAfterExistingTrack?.billingMode).toBe("credit_enforced");
+  });
+
+  test("A-9 & A-12: zero-cost reuse paths persist replay identity against mismatched reuse, and 256-char requestIds succeed in both admission branches", async () => {
+    const { gameId } = await seedCompletedInfluenceGame(db, "a9-a12-replay");
+    const source = await readAudioSource(db, gameId);
+    expect(source.lines.length).toBeGreaterThanOrEqual(2);
+    const lineA = source.lines[0]!;
+    const lineB = source.lines[1]!;
+
+    // A-12: Maximum public contract requestId length (256 chars) in NEW-TRACK branch
+    const maxReqIdNew = "n".repeat(256);
+    const created = await queueSparseAudioGenerate(db, gameId, "producer-user", {
+      requestId: maxReqIdNew,
+      coverage: "partial",
+      momentIds: [lineA.momentId],
+    });
+    expect(created.queuedClipCount).toBe(1);
+    // Exact replay with 256-char requestId succeeds idempotently
+    const exactReplayNew = await queueSparseAudioGenerate(db, gameId, "producer-user", {
+      requestId: maxReqIdNew,
+      coverage: "partial",
+      momentIds: [lineA.momentId],
+    });
+    expect(exactReplayNew.trackId).toBe(created.trackId);
+    // Mismatched replay with 256-char requestId rejects with AudioTrackConflict
+    await expect(
+      queueSparseAudioGenerate(db, gameId, "producer-user", {
+        requestId: maxReqIdNew,
+        coverage: "partial",
+        momentIds: [lineB.momentId],
+      }),
+    ).rejects.toBeInstanceOf(AudioTrackConflict);
+
+    await runAudioTrack(
+      db,
+      async () => ({ bytes: FAKE_MP3, durationMs: 1_200, evidence: { provider: "xai" } }),
+      undefined,
+      created.trackId,
+    );
+
+    // A-9 (Branch 1 — all-reused zero-cost request): must persist replay identity!
+    const allReusedReqId = "z".repeat(256);
+    const allReused = await queueSparseAudioGenerate(db, gameId, "producer-user", {
+      requestId: allReusedReqId,
+      coverage: "partial",
+      momentIds: [lineA.momentId],
+    });
+    expect(allReused.queuedClipCount).toBe(0);
+    expect(allReused.reusedClipCount).toBe(1);
+
+    // Exact replay of zero-cost all-reused request succeeds idempotently
+    const exactAllReusedReplay = await queueSparseAudioGenerate(db, gameId, "producer-user", {
+      requestId: allReusedReqId,
+      coverage: "partial",
+      momentIds: [lineA.momentId],
+    });
+    expect(exactAllReusedReplay.queuedClipCount).toBe(0);
+
+    // Mismatched replay reusing allReusedReqId for an unvoiced clip MUST throw AudioTrackConflict instead of queueing paid work!
+    await expect(
+      queueSparseAudioGenerate(db, gameId, "producer-user", {
+        requestId: allReusedReqId,
+        coverage: "partial",
+        momentIds: [lineB.momentId],
+      }),
+    ).rejects.toBeInstanceOf(AudioTrackConflict);
+
+    // A-12: Maximum 256-char requestId in EXISTING-TRACK paid branch
+    const maxReqIdExisting = "e".repeat(256);
+    const queuedExisting = await queueSparseAudioGenerate(db, gameId, "producer-user", {
+      requestId: maxReqIdExisting,
+      coverage: "partial",
+      momentIds: [lineB.momentId],
+    });
+    expect(queuedExisting.queuedClipCount).toBe(1);
+    await runAudioTrack(
+      db,
+      async () => ({ bytes: FAKE_MP3, durationMs: 1_200, evidence: { provider: "xai" } }),
+      undefined,
+      queuedExisting.trackId,
+    );
+
+    // A-9 (Branch 2 — history-reuse-only zero-cost request):
+    // Replace active track with a fresh empty track so lineA is reused from history without paid work.
+    const [priorTrack] = await db
+      .select()
+      .from(schema.gameAudioTracks)
+      .where(eq(schema.gameAudioTracks.id, created.trackId));
+    await db
+      .update(schema.gameAudioTracks)
+      .set({ active: false })
+      .where(eq(schema.gameAudioTracks.id, created.trackId));
+    const [freshTrack] = await db
+      .insert(schema.gameAudioTracks)
+      .values({
+        gameId,
+        mode: "backfill",
+        coverage: "partial",
+        geminiDeliveryMode: "flex",
+        status: "ready",
+        active: true,
+        voices: priorTrack!.voices,
+        manifest: priorTrack!.manifest,
+        budgetUsd: 5,
+        throughEventSequence: priorTrack!.throughEventSequence,
+        readyEventSequence: priorTrack!.readyEventSequence,
+        createdById: "producer-user",
+      })
+      .returning();
+
+    const historyReuseReqId = "h".repeat(256);
+    const historyReused = await queueSparseAudioGenerate(db, gameId, "producer-user", {
+      requestId: historyReuseReqId,
+      coverage: "partial",
+      momentIds: [lineA.momentId],
+    });
+    expect(historyReused.trackId).toBe(freshTrack!.id);
+    expect(historyReused.queuedClipCount).toBe(0);
+    expect(historyReused.reusedClipCount).toBe(1);
+
+    // Mismatched replay reusing historyReuseReqId for different moments MUST fail closed with AudioTrackConflict!
+    await expect(
+      queueSparseAudioGenerate(db, gameId, "producer-user", {
+        requestId: historyReuseReqId,
+        coverage: "partial",
+        momentIds: [lineB.momentId],
+      }),
+    ).rejects.toBeInstanceOf(AudioTrackConflict);
+  });
+
+  test("A-13: metered live-origin sparse retry with geminiDeliveryMode=batch dispatches via Gemini Batch API with serviceTier=batch", async () => {
+    const { gameId } = await seedCompletedInfluenceGame(db, "a13-live-batch");
+    const source = await readAudioSource(db, gameId);
+    const firstLine = source.lines[0]!;
+
+    // Create an active live-origin track whose speaker uses Google Gemini voice
+    await freezeLiveVoices(db, gameId);
+    const [liveTrack] = await db
+      .select()
+      .from(schema.gameAudioTracks)
+      .where(eq(schema.gameAudioTracks.gameId, gameId));
+    expect(liveTrack?.mode).toBe("live");
+
+    // Ensure the target speaker uses a Google Gemini voice so batch dispatch applies
+    const existingVoices = await readJson(liveTrack!.voices);
+    const voicesMap: Record<string, VoiceAssignment> = {
+      ...existingVoices,
+      [firstLine.speakerId ?? "house"]: {
+        provider: "google",
+        model: GOOGLE_TTS_MODEL,
+        voiceId: "google-kore",
+        providerVoiceId: "Kore",
+        catalogVersion: VOICE_CATALOG_VERSION,
+        assignmentVersion: VOICE_ASSIGNMENT_VERSION,
+        seedIdentity: "a13-test-speaker",
+        origin: "selected",
+      },
+    };
+    await db
+      .update(schema.gameAudioTracks)
+      .set({ voices: await storeJson(voicesMap) })
+      .where(eq(schema.gameAudioTracks.id, liveTrack!.id));
+
+    // Queue sparse generation on the live-origin track and fail it so retryAudioTrack runs
+    await queueSparseAudioGenerate(db, gameId, "producer-user", {
+      requestId: "a13-sparse-live-fail",
+      coverage: "partial",
+      momentIds: [firstLine.momentId],
+      geminiDeliveryMode: "flex",
+    });
+    await runAudioTrack(
+      db,
+      async () => {
+        throw new AudioProviderFailure("Simulated sync failure", false, { status: 400 }, { status: 400 });
+      },
+      undefined,
+      liveTrack!.id,
+    );
+    const [failedLive] = await db
+      .select()
+      .from(schema.gameAudioTracks)
+      .where(eq(schema.gameAudioTracks.id, liveTrack!.id));
+    expect(failedLive?.status).toBe("failed");
+
+    // Retry the metered live-origin track explicitly requesting Gemini batch delivery!
+    await retryAudioTrack(db, gameId, liveTrack!.id, {
+      userId: "producer-user",
+      geminiDeliveryMode: "batch",
+    });
+
+    let syncProviderCalls = 0;
+    let batchUploadCalls = 0;
+    let batchCreateCalls = 0;
+    let capturedClipKey = "";
+    const spyBatchClient: GeminiBatchClient = {
+      uploadJsonl: async (_displayName, jsonl) => {
+        batchUploadCalls += 1;
+        const parsed = JSON.parse(jsonl.trim()) as { key: string };
+        capturedClipKey = parsed.key;
+        return { name: "files/a13-input" };
+      },
+      createBatch: async () => {
+        batchCreateCalls += 1;
+        return { name: "batches/a13-job", state: "JOB_STATE_PENDING", raw: {} };
+      },
+      getBatch: async () => ({
+        name: "batches/a13-job",
+        state: "JOB_STATE_SUCCEEDED",
+        destFileName: "files/a13-output",
+        raw: {},
+      }),
+      downloadFile: async () =>
+        JSON.stringify({
+          key: capturedClipKey,
+          response: {
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      inlineData: {
+                        mimeType: "audio/mp3",
+                        data: FAKE_MP3.toString("base64"),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        }),
+    };
+
+    await runAudioTrack(
+      db,
+      async () => {
+        syncProviderCalls += 1;
+        return { bytes: FAKE_MP3, durationMs: 1_200, evidence: { provider: "google" } };
+      },
+      undefined,
+      liveTrack!.id,
+      {
+        batchClient: spyBatchClient,
+        batchPollDelaySeconds: () => 0,
+      },
+    );
+
+    // Must dispatch to Gemini Batch API (0 synchronous provider calls) with service_tier = 'batch'!
+    expect(syncProviderCalls).toBe(0);
+    expect(batchUploadCalls).toBe(1);
+    expect(batchCreateCalls).toBe(1);
+
+    const batchAttempts = await db
+      .select()
+      .from(schema.gameAudioAttempts)
+      .where(eq(schema.gameAudioAttempts.serviceTier, "batch"));
+    expect(batchAttempts.length).toBeGreaterThanOrEqual(1);
+    expect(batchAttempts[0]?.provider).toBe("gemini");
   });
 });

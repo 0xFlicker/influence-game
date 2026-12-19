@@ -212,6 +212,29 @@ export async function ensureCreditAccount(
   return account;
 }
 
+/**
+ * Determine `isProducer` for metered Studio admission without ever overriding an explicitly
+ * configured `credit_enforced` account into `admin_metered`. When no account row exists yet,
+ * derives initial billing eligibility from the caller's verified entitlement (`requestedIsProducer`,
+ * defaulting to `true` for legacy direct producer service calls).
+ */
+export async function resolveCreditAdmissionIsProducer(
+  dbOrTx: CreditMeteringDb,
+  userId: string,
+  requestedIsProducer?: boolean,
+): Promise<boolean> {
+  const normalizedUserId = assertNonEmptyString(userId, "userId", 200);
+  const [existing] = await dbOrTx
+    .select({ billingMode: schema.creditAccounts.billingMode })
+    .from(schema.creditAccounts)
+    .where(eq(schema.creditAccounts.userId, normalizedUserId))
+    .limit(1);
+  if (existing?.billingMode === "credit_enforced") {
+    return false;
+  }
+  return requestedIsProducer ?? true;
+}
+
 // ---------------------------------------------------------------------------
 // Two-Phase Reserve -> Settle / Release / Uncertain Lifecycle
 // ---------------------------------------------------------------------------

@@ -1494,6 +1494,142 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
       .set({ state: "captured", settledAt: new Date() })
       .where(eq(schema.creditHolds.id, uncertainHoldId));
 
+    // A-8 (Round 3): Active Puzzler library work (builds referencing trialGameId, replay jobs,
+    // presentation feedback, package jobs, and package operations) MUST block BOTH game-only
+    // retirement AND version-pruning retirement until they reach terminal states!
+    const activeBuildId = randomUUID();
+    await db.insert(schema.competitionBuilds).values({
+      id: activeBuildId,
+      ownerId: "producer-user",
+      requestId: `req-build-${randomUUID().slice(0, 8)}`,
+      requestHash: `sha256:${"7".repeat(64)}`,
+      stage: "authoring",
+      versionDigest: fixture.versionDigest,
+      trialGameId: fixture.gameId,
+      input: await storeJson({ prompt: "Authoring build referencing trial game" }),
+      checkpoint: await storeJson({}),
+    });
+    const activeReplayId = randomUUID();
+    await db.insert(schema.puzzlerReplayJobs).values({
+      id: activeReplayId,
+      gameId: fixture.gameId,
+      versionDigest: fixture.versionDigest,
+      head: 1,
+      headHash: `sha256:${"8".repeat(64)}`,
+      audience: "combined",
+      stage: "running",
+      ownerEpoch: randomUUID(),
+      leaseUntil: new Date(Date.now() + 60_000),
+    });
+    const activeFeedbackId = randomUUID();
+    await db.insert(schema.puzzlerPresentationFeedback).values({
+      id: activeFeedbackId,
+      actorId: "producer-user",
+      requestId: `req-fb-${randomUUID().slice(0, 8)}`,
+      requestHash: `sha256:${"9".repeat(64)}`,
+      versionDigest: fixture.versionDigest,
+      gameId: fixture.gameId,
+      input: await storeJson({ note: "polish stage" }),
+      status: "queued",
+    });
+    const activeGamePkgId = randomUUID();
+    await db.insert(schema.puzzlerPackageJobs).values({
+      id: activeGamePkgId,
+      kind: "qualify",
+      stage: "running",
+      actorId: "producer-user",
+      sourceDigest: `sha256:${"a".repeat(64)}`,
+      baseDigest: `sha256:${"b".repeat(64)}`,
+      archive: await storeBinary(Buffer.from("zip")),
+      versionDigest: fixture.versionDigest,
+      gameId: fixture.gameId,
+    });
+
+    // Game-only retirement (pruneEmptyCompetitions: false) MUST report and fail closed on ALL 4 active library workers!
+    const gameOnlyBlockedDryRun = await retireLegacyPuzzlerMatches(db, {
+      apply: false,
+      gameIds: [fixture.gameId],
+      pruneEmptyCompetitions: false,
+    });
+    expect(gameOnlyBlockedDryRun.blockers.map((b) => b.kind).sort()).toEqual([
+      "competition_build",
+      "puzzler_package_job",
+      "puzzler_presentation_feedback",
+      "puzzler_replay_job",
+    ]);
+    await expect(
+      retireLegacyPuzzlerMatches(db, {
+        apply: true,
+        gameIds: [fixture.gameId],
+        expectedGames: 1,
+        pruneEmptyCompetitions: false,
+      }),
+    ).rejects.toThrow(/active or unreconciled operation/);
+
+    // Also test version-pruning blocker with a version-only package job (gameId: null) + active package operation on unusedDigest
+    const activeVersionPkgId = randomUUID();
+    await db.insert(schema.puzzlerPackageJobs).values({
+      id: activeVersionPkgId,
+      kind: "install",
+      stage: "queued",
+      actorId: "producer-user",
+      sourceDigest: `sha256:${"c".repeat(64)}`,
+      baseDigest: `sha256:${"d".repeat(64)}`,
+      archive: await storeBinary(Buffer.from("zip")),
+      versionDigest: unusedDigest,
+      gameId: null,
+    });
+    const activePkgOpId = randomUUID();
+    await db.insert(schema.competitionPackageOperations).values({
+      id: activePkgOpId,
+      actorId: "producer-user",
+      fingerprint: `sha256:${"e".repeat(64)}`,
+      stage: "building",
+      versionDigest: unusedDigest,
+    });
+    const versionPruneBlockedDryRun = await retireLegacyPuzzlerMatches(db, {
+      apply: false,
+      allLegacyPuzzler: true,
+    });
+    expect(
+      versionPruneBlockedDryRun.blockers.some(
+        (b) => b.kind === "puzzler_package_job" && b.id === activeVersionPkgId,
+      ),
+    ).toBe(true);
+    expect(
+      versionPruneBlockedDryRun.blockers.some(
+        (b) => b.kind === "competition_package_operation" && b.id === activePkgOpId,
+      ),
+    ).toBe(true);
+    await expect(
+      retireLegacyPuzzlerMatches(db, {
+        apply: true,
+        allLegacyPuzzler: true,
+        expectedGames: 2,
+        expectedInventoryDigest: versionPruneBlockedDryRun.inventoryDigest,
+      }),
+    ).rejects.toThrow(/active or unreconciled operation/);
+
+    // Transition all active Puzzler library jobs on fixture.gameId to terminal states so scoped retirement can proceed
+    await db.update(schema.competitionBuilds).set({ stage: "failed" }).where(eq(schema.competitionBuilds.id, activeBuildId));
+    await db
+      .update(schema.puzzlerReplayJobs)
+      .set({ stage: "ready", ownerEpoch: null, leaseUntil: null })
+      .where(eq(schema.puzzlerReplayJobs.id, activeReplayId));
+    await db.update(schema.puzzlerPresentationFeedback).set({ status: "ready" }).where(eq(schema.puzzlerPresentationFeedback.id, activeFeedbackId));
+    await db.update(schema.puzzlerPackageJobs).set({ stage: "ready" }).where(eq(schema.puzzlerPackageJobs.id, activeGamePkgId));
+    // Recompute scopedDryRun because activeBuildId is now part of fixture.versionDigest's plannedBuildIds
+    const freshScopedDryRun = await retireLegacyPuzzlerMatches(
+      db,
+      parseRetireLegacyPuzzlerArgs([
+        "--dry-run",
+        `--game-id=${fixture.gameId}`,
+        "--prune-empty-competitions",
+      ]),
+    );
+    expect(freshScopedDryRun.blockers).toEqual([]);
+    expect(freshScopedDryRun.plannedBuildIds).toEqual([activeBuildId]);
+
     // A-1: Inventory drift test — insert another unpublished draft version after broadDryRun,
     // keeping matchedGames unchanged; stale broadDryRun.inventoryDigest MUST fail closed!
     const driftedCompId = `comp-drift-${randomUUID().slice(0, 8)}`;
@@ -1530,7 +1666,7 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
         "--apply",
         `--game-id=${fixture.gameId}`,
         "--expected-games=1",
-        `--expected-inventory-digest=${scopedDryRun.inventoryDigest}`,
+        `--expected-inventory-digest=${freshScopedDryRun.inventoryDigest}`,
         "--prune-empty-competitions",
       ]),
     );
