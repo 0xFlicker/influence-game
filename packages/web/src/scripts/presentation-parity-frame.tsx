@@ -380,6 +380,9 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
         if (houseCopy && houseCopy.getBoundingClientRect().bottom > houseCopy.parentElement!.getBoundingClientRect().bottom + 1) {
           throw new Error(`Elimination House summary text leaves its reading area at frame ${frame}`);
         }
+        if (houseCopy && Number(houseCopy.dataset.speechPageCount ?? "1") > 1 && (houseCopy.textContent?.trim().length ?? 0) <= 2) {
+          throw new Error(`Elimination House summary collapsed into single-character pages at frame ${frame}`);
+        }
       }
       const soloPortraitNode = activeRoot.querySelector<HTMLElement>("[data-solo-portrait]");
       const thinkingCamera = activeRoot.querySelector<HTMLElement>("[data-thinking-camera]");
