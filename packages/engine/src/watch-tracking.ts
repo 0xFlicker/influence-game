@@ -1,0 +1,307 @@
+/**
+ * Shared contract for replay/live watch progress, view counting, and moment reactions.
+ *
+ * Used by both `@influence/api` (zero-DB DynamoDB hot store + Postgres flush) and
+ * `@influence/web` (sessionStorage -> localStorage -> server resume + card progress bars).
+ */
+
+export type WatchGameKind = "influence" | "werewolf";
+export type WatchAudience = "mystery" | "omniscient";
+export type WatchMomentSentiment = "up" | "down";
+export type WatchMomentActivePart = "opening" | "thinking" | "speech" | "scene";
+export type WatchPlaybackMode = "live" | "replay";
+
+export const WATCH_START_DEAD_ZONE_MS = 5_000;
+export const WATCH_COMPLETION_RATIO = 0.95;
+export const WATCH_VIEW_MIN_ACTIVE_SECONDS = 15;
+export const WATCH_VIEW_SHORT_MIN_SECONDS = 3;
+export const WATCH_VIEW_SHORT_RATIO = 0.5;
+export const WATCH_MAX_TAPS_PER_CUE = 10;
+export const WATCH_MAX_REACTED_CUES_PER_VIEWER_PER_GAME = 50;
+export const WATCH_PROGRESS_BATCH_LIMIT = 100;
+export const WATCH_MAX_CUE_KEY_LENGTH = 512;
+
+export const WATCH_GAME_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
+
+export interface WatchProgressRecord {
+  gameId: string;
+  gameKind: WatchGameKind;
+  cueKey: string | null;
+  elapsedMs: number;
+  canonicalSequence: number | null;
+  cursor: number | null;
+  audience: WatchAudience | null;
+  progressRatio: number;
+  completed: boolean;
+  followingLive: boolean;
+  updatedAtMs: number;
+}
+
+export interface WatchProgressCardSummary {
+  gameId: string;
+  progressRatio: number;
+  completed: boolean;
+  audience: WatchAudience | null;
+  updatedAtMs: number;
+}
+
+export interface WatchViewInput {
+  gameId: string;
+  gameKind: WatchGameKind;
+  activeSeconds: number;
+  totalDurationSeconds?: number | null;
+  playbackMode: WatchPlaybackMode;
+}
+
+export interface WatchMomentReactionInput {
+  gameId: string;
+  gameKind: WatchGameKind;
+  cueKey: string;
+  previousCueKey?: string | null;
+  sentiment: WatchMomentSentiment;
+  tapCount: number;
+  elapsedMs: number;
+  cueDurationMs?: number | null;
+  activePart: WatchMomentActivePart;
+  audience?: WatchAudience | null;
+  playbackMode: WatchPlaybackMode;
+}
+
+export function isValidWatchGameId(value: unknown): value is string {
+  return typeof value === "string" && WATCH_GAME_ID_PATTERN.test(value);
+}
+
+export function isValidWatchGameKind(value: unknown): value is WatchGameKind {
+  return value === "influence" || value === "werewolf";
+}
+
+export function isValidWatchAudience(value: unknown): value is WatchAudience {
+  return value === "mystery" || value === "omniscient";
+}
+
+export function isValidWatchSentiment(value: unknown): value is WatchMomentSentiment {
+  return value === "up" || value === "down";
+}
+
+export function isValidWatchActivePart(value: unknown): value is WatchMomentActivePart {
+  return value === "opening" || value === "thinking" || value === "speech" || value === "scene";
+}
+
+export function isValidWatchPlaybackMode(value: unknown): value is WatchPlaybackMode {
+  return value === "live" || value === "replay";
+}
+
+export function isValidWatchCueKey(value: unknown): value is string {
+  return (
+    typeof value === "string"
+    && value.length > 0
+    && value.length <= WATCH_MAX_CUE_KEY_LENGTH
+    && !/[\x00-\x1f]/.test(value)
+  );
+}
+
+export function clampWatchRatio(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(1, value));
+}
+
+export function clampWatchElapsedMs(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(86_400_000, Math.round(value)));
+}
+
+/**
+ * Active-playback seconds required to count a YouTube-style view.
+ * Standard episodes require 15s of real active playback; very short clips
+ * require 50% of their duration (minimum 3s).
+ */
+export function requiredActiveSecondsForView(totalDurationSeconds?: number | null): number {
+  if (
+    typeof totalDurationSeconds === "number"
+    && Number.isFinite(totalDurationSeconds)
+    && totalDurationSeconds > 0
+    && totalDurationSeconds < WATCH_VIEW_MIN_ACTIVE_SECONDS / WATCH_VIEW_SHORT_RATIO
+  ) {
+    return Math.min(
+      WATCH_VIEW_MIN_ACTIVE_SECONDS,
+      Math.max(WATCH_VIEW_SHORT_MIN_SECONDS, totalDurationSeconds * WATCH_VIEW_SHORT_RATIO),
+    );
+  }
+  return WATCH_VIEW_MIN_ACTIVE_SECONDS;
+}
+
+export function parseWatchProgressPayload(
+  gameId: string,
+  raw: unknown,
+  fallbackNowMs: number,
+): WatchProgressRecord | null {
+  if (!isValidWatchGameId(gameId) || !raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const body = raw as Record<string, unknown>;
+  if (!isValidWatchGameKind(body.gameKind)) return null;
+  const completed = body.completed === true;
+  const followingLive = body.followingLive === true;
+  const cueKey = body.cueKey === null || body.cueKey === undefined
+    ? null
+    : isValidWatchCueKey(body.cueKey)
+      ? body.cueKey
+      : "__invalid__";
+  if (cueKey === "__invalid__") return null;
+
+  const elapsedMs = typeof body.elapsedMs === "number" && Number.isFinite(body.elapsedMs)
+    ? clampWatchElapsedMs(body.elapsedMs)
+    : 0;
+
+  let canonicalSequence: number | null = null;
+  if (body.canonicalSequence !== null && body.canonicalSequence !== undefined) {
+    if (
+      typeof body.canonicalSequence !== "number"
+      || !Number.isInteger(body.canonicalSequence)
+      || body.canonicalSequence < 0
+      || body.canonicalSequence > 1_000_000_000
+    ) {
+      return null;
+    }
+    canonicalSequence = body.canonicalSequence;
+  }
+
+  let cursor: number | null = null;
+  if (body.cursor !== null && body.cursor !== undefined) {
+    if (
+      typeof body.cursor !== "number"
+      || !Number.isInteger(body.cursor)
+      || body.cursor < 0
+      || body.cursor > 1_000_000_000
+    ) {
+      return null;
+    }
+    cursor = body.cursor;
+  }
+
+  let audience: WatchAudience | null = null;
+  if (body.audience !== null && body.audience !== undefined) {
+    if (!isValidWatchAudience(body.audience)) return null;
+    audience = body.audience;
+  }
+
+  const progressRatio = completed
+    ? 1
+    : typeof body.progressRatio === "number" && Number.isFinite(body.progressRatio)
+      ? clampWatchRatio(body.progressRatio)
+      : 0;
+
+  const rawUpdatedAtMs =
+    typeof body.updatedAtMs === "number" && Number.isFinite(body.updatedAtMs)
+      ? Math.round(body.updatedAtMs)
+      : fallbackNowMs;
+  // Bound clock skew to +/- 5 minutes around server time to prevent rogue future timestamps locking LWW.
+  const maxAllowedMs = fallbackNowMs + 5 * 60 * 1000;
+  const minAllowedMs = 1_577_836_800_000; // 2020-01-01T00:00:00Z
+  const updatedAtMs = Math.max(minAllowedMs, Math.min(maxAllowedMs, rawUpdatedAtMs));
+
+  return {
+    gameId,
+    gameKind: body.gameKind,
+    cueKey: completed ? null : cueKey,
+    elapsedMs: completed ? 0 : elapsedMs,
+    canonicalSequence: completed ? null : canonicalSequence,
+    cursor: completed ? null : cursor,
+    audience,
+    progressRatio,
+    completed,
+    followingLive: completed ? false : followingLive,
+    updatedAtMs,
+  };
+}
+
+export function parseWatchViewPayload(raw: unknown): WatchViewInput | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const body = raw as Record<string, unknown>;
+  if (!isValidWatchGameId(body.gameId) || !isValidWatchGameKind(body.gameKind)) return null;
+  if (!isValidWatchPlaybackMode(body.playbackMode)) return null;
+  if (typeof body.activeSeconds !== "number" || !Number.isFinite(body.activeSeconds) || body.activeSeconds < 0) {
+    return null;
+  }
+  let totalDurationSeconds: number | null = null;
+  if (body.totalDurationSeconds !== null && body.totalDurationSeconds !== undefined) {
+    if (
+      typeof body.totalDurationSeconds !== "number"
+      || !Number.isFinite(body.totalDurationSeconds)
+      || body.totalDurationSeconds < 0
+      || body.totalDurationSeconds > 86_400
+    ) {
+      return null;
+    }
+    totalDurationSeconds = body.totalDurationSeconds;
+  }
+  return {
+    gameId: body.gameId,
+    gameKind: body.gameKind,
+    activeSeconds: Math.min(86_400, body.activeSeconds),
+    totalDurationSeconds,
+    playbackMode: body.playbackMode,
+  };
+}
+
+export function parseWatchMomentReactionPayload(raw: unknown): WatchMomentReactionInput | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const body = raw as Record<string, unknown>;
+  if (!isValidWatchGameId(body.gameId) || !isValidWatchGameKind(body.gameKind)) return null;
+  if (!isValidWatchCueKey(body.cueKey)) return null;
+  if (!isValidWatchSentiment(body.sentiment)) return null;
+  if (!isValidWatchActivePart(body.activePart)) return null;
+  if (!isValidWatchPlaybackMode(body.playbackMode)) return null;
+
+  const previousCueKey =
+    body.previousCueKey === null || body.previousCueKey === undefined
+      ? null
+      : isValidWatchCueKey(body.previousCueKey)
+        ? body.previousCueKey
+        : "__invalid__";
+  if (previousCueKey === "__invalid__") return null;
+
+  let audience: WatchAudience | null = null;
+  if (body.audience !== null && body.audience !== undefined) {
+    if (!isValidWatchAudience(body.audience)) return null;
+    audience = body.audience;
+  }
+
+  const rawTaps = typeof body.tapCount === "number" && Number.isFinite(body.tapCount)
+    ? Math.round(body.tapCount)
+    : 1;
+  if (rawTaps < 1) return null;
+  const tapCount = Math.min(WATCH_MAX_TAPS_PER_CUE, rawTaps);
+
+  if (typeof body.elapsedMs !== "number" || !Number.isFinite(body.elapsedMs) || body.elapsedMs < 0) {
+    return null;
+  }
+  const elapsedMs = clampWatchElapsedMs(body.elapsedMs);
+
+  let cueDurationMs: number | null = null;
+  if (body.cueDurationMs !== null && body.cueDurationMs !== undefined) {
+    if (
+      typeof body.cueDurationMs !== "number"
+      || !Number.isFinite(body.cueDurationMs)
+      || body.cueDurationMs < 0
+      || body.cueDurationMs > 86_400_000
+    ) {
+      return null;
+    }
+    cueDurationMs = Math.round(body.cueDurationMs);
+  }
+
+  return {
+    gameId: body.gameId,
+    gameKind: body.gameKind,
+    cueKey: body.cueKey,
+    previousCueKey,
+    sentiment: body.sentiment,
+    tapCount,
+    elapsedMs,
+    cueDurationMs,
+    activePart: body.activePart,
+    audience,
+    playbackMode: body.playbackMode,
+  };
+}

@@ -16,6 +16,7 @@ interface GameCardProps extends Omit<ComponentProps<"article">, "title" | "child
   artwork: ReactNode;
   actions?: ReactNode;
   management?: ReactNode;
+  watchProgress?: { progressRatio: number; completed: boolean } | null;
   onOpen?: ComponentProps<typeof Link>["onNavigate"];
 }
 
@@ -24,7 +25,12 @@ function GameCardPending() {
   return pending ? <span className="episode-card-pending" role="status">Opening game…</span> : null;
 }
 
-export function GameCard({ title, href, status, statusLabel, gameKind, description, meta, artwork, actions, management, onOpen, ...article }: GameCardProps) {
+export function GameCard({ title, href, status, statusLabel, gameKind, description, meta, artwork, actions, management, watchProgress, onOpen, ...article }: GameCardProps) {
+  const progressPct = watchProgress
+    ? watchProgress.completed
+      ? 100
+      : Math.max(2, Math.min(100, Math.round(watchProgress.progressRatio * 100)))
+    : null;
   return <article {...article} className={`episode-card ${article.className ?? ""}`}>
     <Link className="episode-card-link" href={href} onNavigate={onOpen}>
       <div className="episode-card-media">
@@ -32,6 +38,19 @@ export function GameCard({ title, href, status, statusLabel, gameKind, descripti
         <span className={`episode-status episode-status-${status}`}>{statusLabel}</span>
         <GameLogo game={gameKind} className="episode-card-logo" />
         <GameCardPending />
+        {progressPct !== null && (
+          <div
+            className="episode-watch-progress"
+            role="progressbar"
+            aria-label="Watch progress"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={progressPct}
+            data-watch-progress={progressPct}
+          >
+            <div className="episode-watch-progress-fill" style={{ width: `${progressPct}%` }} />
+          </div>
+        )}
       </div>
       <div className="episode-copy">
         <h2>{title}</h2>

@@ -14,6 +14,7 @@ import { episodeSoundEnabled, playEpisodeVideo, rememberEpisodeSound, requestEpi
 import { formatDurationLabel } from "@/lib/trailer-seo";
 import "./episodes.css";
 import {WerewolfWatchChoices} from "@/components/games/werewolf/werewolf-watch-choices";
+import { useCardWatchProgress } from "@/components/watch/watch-progress-context";
 
 type LibraryGame = GameSummary | WerewolfGameSummary;
 const INFLUENCE_CARD_ART = "/house-highlights/generated/alliance-formation.jpg";
@@ -231,6 +232,7 @@ export function EpisodeCard({ game, management, onJoin }: { game: LibraryGame; m
   const werewolf = "gameKind" in game && game.gameKind === "werewolf";
   const waiting = game.status === "waiting";
   const live = game.status === "in_progress";
+  const watchProgress = useCardWatchProgress(game.id, !waiting);
   const season = "season" in game ? game.season : undefined;
   const joined = "joinedPlayers" in game ? game.joinedPlayers : game.alivePlayers;
   const full = waiting && joined >= game.playerCount;
@@ -247,6 +249,7 @@ export function EpisodeCard({ game, management, onJoin }: { game: LibraryGame; m
       meta={<>{season && <span className="episode-season">{season.name}{game.episode?.episodeNumber != null ? ` · Ep ${game.episode.episodeNumber}` : ""}</span>}
         <span>{waiting ? `${Math.min(joined, game.playerCount)}/${game.playerCount} joined` : `${game.playerCount} agents`}</span></>}
       artwork={<EpisodeArtwork frames={frames} title={title} backgroundUrl={backgroundUrl} />}
+      watchProgress={watchProgress}
       actions={actions}
       management={management}
       onMouseEnter={() => { if (!waiting && matchMedia("(hover: hover) and (pointer: fine)").matches) load(); }}

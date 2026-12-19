@@ -1499,6 +1499,20 @@
       "when": 1797400000000,
       "tag": "0213_upgrade_muse_spark_1_3_contributor_to_ember_1_1",
       "breakpoints": true
+    },
+    {
+      "idx": 214,
+      "version": "7",
+      "when": 1797658000000,
+      "tag": "0214_replay_watch_tracking",
+      "breakpoints": true
+    },
+    {
+      "idx": 215,
+      "version": "7",
+      "when": 1797659000000,
+      "tag": "0215_watch_state_account_deletion_task",
+      "breakpoints": true
     }
   ]
 }

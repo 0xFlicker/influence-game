@@ -1,0 +1,209 @@
+"use client";
+
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import {
+  WATCH_PROGRESS_BATCH_LIMIT,
+  type WatchProgressCardSummary,
+} from "@influence/engine/watch-tracking";
+import {
+  fetchServerWatchProgressBatch,
+  hasAuthenticatedWatchSession,
+  readAllLocalWatchProgress,
+  resolveWatchViewerScope,
+  subscribeLocalWatchProgress,
+} from "@/lib/watch-progress";
+
+interface WatchProgressContextValue {
+  items: Record<string, WatchProgressCardSummary>;
+  registerGameId: (gameId: string) => () => void;
+}
+
+const WatchProgressContext = createContext<WatchProgressContextValue | null>(null);
+
+function localToCardSummaries(scope: string): Record<string, WatchProgressCardSummary> {
+  const local = readAllLocalWatchProgress(scope);
+  const out: Record<string, WatchProgressCardSummary> = {};
+  for (const [gameId, record] of Object.entries(local)) {
+    out[gameId] = {
+      gameId,
+      progressRatio: record.completed ? 1 : record.progressRatio,
+      completed: record.completed,
+      audience: record.audience,
+      updatedAtMs: record.updatedAtMs,
+    };
+  }
+  return out;
+}
+
+/**
+ * Client-only hydration layer for YouTube-style progress bars on `/games` cards.
+ * Keeps SSR HTML 100% global & edge-cacheable while painting localStorage state
+ * immediately on mount and issuing a single batched DynamoDB lookup when signed in.
+ */
+export function WatchProgressProvider({ children }: { children: ReactNode }) {
+  const [items, setItems] = useState<Record<string, WatchProgressCardSummary>>({});
+  const scopeRef = useRef<string>("anon");
+  const mountedCountsRef = useRef<Map<string, number>>(new Map());
+  const requestedIdsRef = useRef<Set<string>>(new Set());
+  const pendingIdsRef = useRef<Set<string>>(new Set());
+  const batchTimerRef = useRef<number | null>(null);
+
+  const flushBatch = useCallback(() => {
+    batchTimerRef.current = null;
+    if (!hasAuthenticatedWatchSession()) {
+      pendingIdsRef.current.clear();
+      return;
+    }
+    const allPending = [...pendingIdsRef.current];
+    pendingIdsRef.current.clear();
+    if (allPending.length === 0) return;
+
+    const requestScope = scopeRef.current;
+    for (let offset = 0; offset < allPending.length; offset += WATCH_PROGRESS_BATCH_LIMIT) {
+      const chunk = allPending.slice(offset, offset + WATCH_PROGRESS_BATCH_LIMIT);
+      for (const id of chunk) requestedIdsRef.current.add(id);
+      void fetchServerWatchProgressBatch(chunk).then((remote) => {
+        if (scopeRef.current !== requestScope) return;
+        const entries = Object.entries(remote);
+        if (entries.length === 0) return;
+        setItems((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const [gameId, summary] of entries) {
+            const existing = next[gameId];
+            if (!existing || summary.updatedAtMs > existing.updatedAtMs) {
+              next[gameId] = summary;
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      });
+    }
+  }, []);
+
+  const scheduleBatch = useCallback(() => {
+    if (batchTimerRef.current !== null) return;
+    batchTimerRef.current = window.setTimeout(flushBatch, 50);
+  }, [flushBatch]);
+
+  const registerGameId = useCallback(
+    (gameId: string) => {
+      if (!gameId) return () => {};
+      mountedCountsRef.current.set(gameId, (mountedCountsRef.current.get(gameId) ?? 0) + 1);
+      if (!requestedIdsRef.current.has(gameId) && !pendingIdsRef.current.has(gameId)) {
+        pendingIdsRef.current.add(gameId);
+        if (typeof window !== "undefined" && hasAuthenticatedWatchSession()) {
+          scheduleBatch();
+        }
+      }
+      return () => {
+        const current = mountedCountsRef.current.get(gameId) ?? 0;
+        if (current <= 1) {
+          mountedCountsRef.current.delete(gameId);
+          pendingIdsRef.current.delete(gameId);
+        } else {
+          mountedCountsRef.current.set(gameId, current - 1);
+        }
+      };
+    },
+    [scheduleBatch],
+  );
+
+  useEffect(() => {
+    const syncLocal = () => {
+      const nextScope = resolveWatchViewerScope();
+      const scopeChanged = scopeRef.current !== nextScope;
+      scopeRef.current = nextScope;
+      const localSummaries = localToCardSummaries(nextScope);
+      if (scopeChanged) {
+        requestedIdsRef.current.clear();
+        pendingIdsRef.current.clear();
+        for (const gameId of mountedCountsRef.current.keys()) {
+          pendingIdsRef.current.add(gameId);
+        }
+        setItems(localSummaries);
+        if (pendingIdsRef.current.size > 0 && hasAuthenticatedWatchSession()) {
+          scheduleBatch();
+        }
+        return;
+      }
+      setItems((prev) => {
+        const next = { ...prev };
+        for (const [gameId, summary] of Object.entries(localSummaries)) {
+          const existing = next[gameId];
+          if (!existing || summary.updatedAtMs >= existing.updatedAtMs) {
+            next[gameId] = summary;
+          }
+        }
+        return next;
+      });
+    };
+
+    syncLocal();
+    const unsubStorage = subscribeLocalWatchProgress(syncLocal);
+    const onAuthChange = () => {
+      syncLocal();
+      if (pendingIdsRef.current.size > 0 && hasAuthenticatedWatchSession()) {
+        scheduleBatch();
+      }
+    };
+    window.addEventListener("auth:session-ready", onAuthChange);
+    window.addEventListener("auth:session-cleared", onAuthChange);
+    window.addEventListener("auth:expired", onAuthChange);
+
+    return () => {
+      unsubStorage();
+      window.removeEventListener("auth:session-ready", onAuthChange);
+      window.removeEventListener("auth:session-cleared", onAuthChange);
+      window.removeEventListener("auth:expired", onAuthChange);
+      if (batchTimerRef.current !== null) {
+        window.clearTimeout(batchTimerRef.current);
+        batchTimerRef.current = null;
+      }
+    };
+  }, [scheduleBatch]);
+
+  const value = useMemo(
+    () => ({ items, registerGameId }),
+    [items, registerGameId],
+  );
+
+  return (
+    <WatchProgressContext.Provider value={value}>
+      {children}
+    </WatchProgressContext.Provider>
+  );
+}
+
+export function useCardWatchProgress(
+  gameId: string,
+  enabled: boolean,
+): { progressRatio: number; completed: boolean } | null {
+  const ctx = useContext(WatchProgressContext);
+  const register = ctx?.registerGameId;
+
+  useEffect(() => {
+    if (enabled && register && gameId) {
+      return register(gameId);
+    }
+  }, [enabled, register, gameId]);
+
+  if (!enabled || !ctx) return null;
+  const entry = ctx.items[gameId];
+  if (!entry) return null;
+  if (!entry.completed && entry.progressRatio <= 0.01) return null;
+  return {
+    progressRatio: entry.completed ? 1 : entry.progressRatio,
+    completed: entry.completed,
+  };
+}

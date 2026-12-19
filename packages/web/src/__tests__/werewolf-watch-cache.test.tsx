@@ -358,3 +358,79 @@ test("holding stays false while initial watch windows load and on fetch failure"
   expect(failed.result.current.error).not.toBeNull();
   expect(failed.result.current.holding).toBe(false);
 });
+
+test("initialWatchDecision live_edge rejoins the latest live playable cue even when latestCursor is silent", async () => {
+  const requests = fixture([1, 40], 45, "in_progress");
+  const view = renderHook(() =>
+    useWerewolfWatch(
+      "g",
+      "mystery",
+      "2026-10-06T00:00:00.000Z",
+      undefined,
+      undefined,
+      undefined,
+      false,
+      false,
+      undefined,
+      undefined,
+      { kind: "live_edge", preferredAudience: null },
+    ),
+  );
+  await waitFor(() => expect(view.result.current.preparing).toBe(false));
+  expect(requests).toContain(1);
+  expect(requests).toContain(33);
+  expect(view.result.current.openingCue).toBeNull();
+  expect(view.result.current.director.getActiveCue()?.key).toBe("g:mystery:40");
+  expect(view.result.current.active?.cursor).toBe(40);
+});
+
+test("Omniscient saved progress resume preserves thinking-inclusive elapsedMs after thought loads", async () => {
+  const events = await completedCurrentWerewolfFixture("omni-resume", 10);
+  const projection = projectWerewolfProductionWatch(events, "omniscient");
+  const targetRow = projection.playback.find((row) => row.keys[0] && row.durationsMs[0]! > 0)!;
+  const cueKey = targetRow.keys[0]!;
+  canonicalFixture(events, undefined, "completed");
+
+  const view = renderHook(() =>
+    useWerewolfWatch(
+      "omni-resume",
+      "omniscient",
+      "2026-10-06T00:00:00.000Z",
+      undefined,
+      undefined,
+      undefined,
+      false,
+      true,
+      undefined,
+      undefined,
+      {
+        kind: "singleton",
+        record: {
+          gameId: "omni-resume",
+          gameKind: "werewolf",
+          cueKey,
+          elapsedMs: 7_000,
+          canonicalSequence: null,
+          cursor: targetRow.cursor,
+          audience: "omniscient",
+          progressRatio: 0.4,
+          completed: false,
+          followingLive: false,
+          updatedAtMs: 1_797_600_000_000,
+        },
+      },
+      true,
+    ),
+  );
+  await waitFor(() => expect(view.result.current.preparing).toBe(false));
+  expect(view.result.current.director.getActiveCue()?.key).toBe(cueKey);
+
+  // Simulate WatchThinking asynchronously delivering thought text after boot seek.
+  await act(async () => {
+    view.result.current.director.setThinking(
+      cueKey,
+      "I suspect seat three is hiding their real night role and trying to steer the vote.",
+    );
+  });
+  expect(view.result.current.director.getTimelineElapsedBaseMs()).toBe(7_000);
+});

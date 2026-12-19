@@ -11,6 +11,7 @@ import { requireAuth, requirePermission, type AuthEnv } from "../middleware/auth
 import { readWerewolfEvents } from "../services/werewolf-games.js";
 import { getAdminGameCostDetail } from "../services/admin-game-cost-detail.js";
 import { getGameCostSummaryMap } from "../services/provider-cost-accounting.js";
+import { getGameWatchStatsMap } from "../services/watch-tracking.js";
 import { isProviderSuspendedGame } from "../services/game-resume.js";
 import { readVisualRenderAccounting } from "../services/visual-render-journal.js";
 
@@ -35,8 +36,12 @@ export function createWerewolfAdminRoutes(db: DrizzleDB) {
     const games = await db.select().from(schema.games).where(eq(schema.games.gameKind, "werewolf")).orderBy(desc(schema.games.createdAt)).limit(100);
     const ids = games.map(g => g.id);
     const waitingIds = games.filter(g => g.status === "waiting").map(g => g.id);
-    const [[costs, jobs], seats] = await Promise.all([
-      loadPayloads(Promise.all([getGameCostSummaryMap(db, ids), ids.length ? db.select().from(schema.visualRepairJobs).where(inArray(schema.visualRepairJobs.gameId, ids)) : []])),
+    const [[costs, jobs, watchStats], seats] = await Promise.all([
+      loadPayloads(Promise.all([
+        getGameCostSummaryMap(db, ids),
+        ids.length ? db.select().from(schema.visualRepairJobs).where(inArray(schema.visualRepairJobs.gameId, ids)) : [],
+        getGameWatchStatsMap(db, ids),
+      ])),
       waitingIds.length
         ? db.select({ gameId: schema.werewolfLobbySeats.gameId, total: count() }).from(schema.werewolfLobbySeats).where(inArray(schema.werewolfLobbySeats.gameId, waitingIds)).groupBy(schema.werewolfLobbySeats.gameId)
         : Promise.resolve([]),
@@ -47,7 +52,9 @@ export function createWerewolfAdminRoutes(db: DrizzleDB) {
       let error: string | null = null;
       try { if (!game.startedAt) progress = { day: 0, phase: game.status }; else { const state = replayWerewolf(await readWerewolfEvents(db, game.id)); progress = { day: state.day, phase: state.phase }; } }
       catch (cause) { error = cause instanceof Error ? cause.message : "Game state unavailable"; }
+      const watch = watchStats.get(game.id);
       return { id: game.id, slug: game.slug, status: game.status, createdAt: game.createdAt, playerCount: game.maxPlayers, joinedPlayers: game.status === "waiting" ? joined.get(game.id) ?? 0 : game.maxPlayers, hidden: Boolean(game.hiddenAt), progress, error,
+        viewCount: watch?.viewCount ?? 0,
         cost: costs.get(game.id) ?? null, production: { active: jobs.filter(j => j.gameId === game.id && ["queued", "rendering", "verifying"].includes(j.status)).length,
           failed: jobs.filter(j => j.gameId === game.id && j.status === "failed").length } };
     }));

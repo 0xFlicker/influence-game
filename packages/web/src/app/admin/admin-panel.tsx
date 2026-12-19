@@ -21,6 +21,7 @@ import {
 import {
   AdminGameFilterBar,
   DEFAULT_ADMIN_GAME_FILTERS,
+  compareAdminGames,
   filterAdminGames,
   hasNarrowedAdminGameFilters,
   type AdminGameFilters,
@@ -136,6 +137,7 @@ function GameCard({
         <div className="flex items-center gap-4 text-xs text-white/40">
           <span>👥 {game.alivePlayers} alive</span>
           <span>💀 {game.eliminatedPlayers} elim</span>
+          <span>{(game.viewCount ?? 0).toLocaleString()} {game.viewCount === 1 ? "view" : "views"}</span>
           {game.phaseTimeRemaining != null && (
             <span>⏱ {Math.round(game.phaseTimeRemaining / 1000)}s remain</span>
           )}
@@ -493,6 +495,7 @@ function RecentGameRow({
         <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs tabular-nums text-white/35">
           <span>{game.playerCount} players</span>
           <span>{game.currentRound > 0 ? `${game.currentRound} rounds` : "Rounds unavailable"}</span>
+          <span>{(game.viewCount ?? 0).toLocaleString()} {game.viewCount === 1 ? "view" : "views"}</span>
           <span>{date}</span>
         </div>
         <p className="mt-1 line-clamp-1 text-xs text-white/30" title={game.modelLabel}>{game.modelLabel}</p>
@@ -677,16 +680,16 @@ export function AdminPanel() {
   }, [fetchGames, hasActiveAdminGames]);
 
   const filteredGames = filterAdminGames(games, filters);
-  const byMostRecent = (left: AdminGameSummary, right: AdminGameSummary) =>
-    new Date(right.completedAt ?? right.createdAt).getTime()
-      - new Date(left.completedAt ?? left.createdAt).getTime();
-  const activeGames = filteredGames.filter((game) => game.status === "in_progress");
-  const suspendedGames = filteredGames.filter((game) => game.status === "suspended").sort(byMostRecent);
+  const sortMode = filters.sort ?? "recent";
+  const sortGames = (left: AdminGameSummary, right: AdminGameSummary) =>
+    compareAdminGames(left, right, sortMode);
+  const activeGames = filteredGames.filter((game) => game.status === "in_progress").sort(sortGames);
+  const suspendedGames = filteredGames.filter((game) => game.status === "suspended").sort(sortGames);
   const waitingGames = filteredGames.filter((game) => game.status === "waiting");
   const recentGames = filteredGames
     .filter((game) => game.status === "completed" || game.status === "cancelled")
-    .sort(byMostRecent);
-  const narrowed = hasNarrowedAdminGameFilters(filters);
+    .sort(sortGames);
+  const narrowed = hasNarrowedAdminGameFilters(filters) || sortMode === "most_watched";
   const displayedRecentGames = narrowed ? recentGames : recentGames.slice(0, recentLimit);
   const hiddenCount = games.filter((game) => game.hidden).length;
   const statusAllows = (...statuses: AdminGameSummary["status"][]) =>
