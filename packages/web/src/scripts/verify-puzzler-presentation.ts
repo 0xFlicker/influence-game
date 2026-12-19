@@ -347,26 +347,46 @@ async function captureSurface(options: {
 
     const waitForFrame = async (target: number) => {
       await page.evaluate((frame) => window.puzzlerSeek(frame), target);
-      if (options.surface !== "viewer") {
-        await page.locator(`[data-composition-frame="${target}"]`).waitFor({ timeout: 10_000 });
-      }
-      await page.waitForFunction(() => {
-        const imgs = [...document.querySelectorAll("img")];
-        return imgs.every((img) => img.complete && img.naturalWidth > 0);
-      }, undefined, { timeout: 10_000 });
+      await page.locator(`[data-composition-frame="${target}"]`).waitFor({ timeout: 10_000 });
+      await page.waitForFunction(
+        (expected) => {
+          const imgs = [...document.querySelectorAll("img")];
+          const ready = imgs.every((img) => img.complete && img.naturalWidth > 0);
+          const state = window.puzzlerState();
+          return ready && state.frame === expected;
+        },
+        target,
+        { timeout: 10_000 },
+      );
       await page.waitForTimeout(120);
     };
 
-    // Forward seek to sampleFrame, then endFrame, then reverse seek to 0 and back to sampleFrame
+    // Keep the player mounted across forward seek, tail seek, backward seek to 0, and return to sampleFrame;
+    // compare pixels before and after the backward seek to detect any history-dependent state drift.
+    const beforePath = options.outputPath.replace(/\.png$/, "-before-reverse.png");
     await waitForFrame(options.sampleFrame);
     await auditNoScroll(page);
+    await page.locator("[data-puzzler-picture]").screenshot({ path: beforePath });
+
     await waitForFrame(options.lastFrame);
     await waitForFrame(0);
     await waitForFrame(options.sampleFrame);
     await auditNoScroll(page);
-
     await page.locator("[data-puzzler-picture]").screenshot({ path: options.outputPath });
+
+    const state = await page.evaluate(() => window.puzzlerState());
+    if (state.mountCount !== 1) {
+      throw new Error(`[${options.caseId}:${options.surface}] Remounted during seek sequence (mountCount=${state.mountCount})`);
+    }
+    if (state.frame !== options.sampleFrame) {
+      throw new Error(`[${options.caseId}:${options.surface}] Displayed frame ${state.frame} != expected ${options.sampleFrame}`);
+    }
+    const reverseSeekDelta = await difference(beforePath, options.outputPath);
+    if (reverseSeekDelta > 0.05) {
+      throw new Error(`[${options.caseId}:${options.surface}] Reverse-seek pixel drift ${reverseSeekDelta}`);
+    }
     if (errors.length) throw new Error(`[${options.caseId}:${options.surface}] ${errors.join("; ")}`);
+    return { reverseSeekDelta, mountCount: state.mountCount };
   } finally {
     await page.close();
   }
@@ -393,6 +413,7 @@ const cases: {
     id: "studio-source-full",
     studioSurface: "studio-source",
     selectedIds: sourceThinkingOffIds,
+    viewerSelectedIds: sourceThinkingOffIds,
     thinking: false,
     boardMode: "auto",
     expectSpeechEstablished: { cueIndex: sourceThinkingOffIds.indexOf("moment-3"), value: false },
@@ -403,6 +424,7 @@ const cases: {
     id: "studio-source-thinking",
     studioSurface: "studio-source",
     selectedIds: sourceThinkingOnIds,
+    viewerSelectedIds: sourceThinkingOnIds,
     thinking: true,
     boardMode: "auto",
     expectSpeechEstablished: { cueIndex: sourceThinkingOnIds.indexOf("moment-3"), value: true },
@@ -546,8 +568,8 @@ try {
         puppeteerInstance: remotion,
       });
 
-      // Render Studio (Source or Selected Cut) via actual ProductionPreview + compilePresentation
-      await captureSurface({
+      // Render Studio (Source or Selected Cut) via actual ProductionPreview + compilePresentation (single mount across reverse seek)
+      const studioProof = await captureSurface({
         caseId: testCase.id,
         surface: testCase.studioSurface,
         width,
@@ -564,25 +586,22 @@ try {
         throw new Error(`[${testCase.id} ${width}x${height}] ${testCase.studioSurface} vs export pixel delta ${studioDelta}`);
       }
 
-      // Render Viewer via PuzzlerPlayer when case has direct viewer selection parity
-      let viewerDelta: number | null = null;
-      if (testCase.viewerSelectedIds || !testCase.thinking) {
-        await captureSurface({
-          caseId: testCase.id,
-          surface: "viewer",
-          width,
-          height,
-          selectedIds: testCase.viewerSelectedIds,
-          thinking: false,
-          boardMode: testCase.boardMode,
-          sampleFrame,
-          lastFrame,
-          outputPath: `${stem}-viewer.png`,
-        });
-        viewerDelta = await difference(`${stem}-viewer.png`, `${stem}-export.png`);
-        if (viewerDelta > 4.0) {
-          throw new Error(`[${testCase.id} ${width}x${height}] viewer vs export pixel delta ${viewerDelta}`);
-        }
+      // Render Viewer via PuzzlerPlayer (single mount across reverse seek)
+      const viewerProof = await captureSurface({
+        caseId: testCase.id,
+        surface: "viewer",
+        width,
+        height,
+        selectedIds: testCase.viewerSelectedIds,
+        thinking: false,
+        boardMode: testCase.boardMode,
+        sampleFrame,
+        lastFrame,
+        outputPath: `${stem}-viewer.png`,
+      });
+      const viewerDelta = await difference(`${stem}-viewer.png`, `${stem}-export.png`);
+      if (viewerDelta > 4.0) {
+        throw new Error(`[${testCase.id} ${width}x${height}] viewer vs export pixel delta ${viewerDelta}`);
       }
 
       comparisons.push({
@@ -595,7 +614,11 @@ try {
         studioDurationMs: studioCompiled.audio.durationMs,
         exportDurationMs: compiled.manifest.audio.durationMs,
         studioDelta,
+        studioReverseSeekDelta: studioProof.reverseSeekDelta,
+        studioMountCount: studioProof.mountCount,
         viewerDelta,
+        viewerReverseSeekDelta: viewerProof.reverseSeekDelta,
+        viewerMountCount: viewerProof.mountCount,
       });
 
       if (width === 640 && testCase.id === "svg-play") {

@@ -66,6 +66,7 @@ import { STUDIO_ASPECT_RATIOS, studioAspectRatio, type StudioAspectRatio } from 
 
 export type ProductionPreviewHandle = {
   pauseAndRetainAnchor: () => void;
+  seekFrame: (frame: number) => void;
   seekMoment: (id: string, at?: "start" | "content") => void;
   runShortcut: (command: PreviewCommand) => boolean;
   getCurrentFrame: () => number;
@@ -774,6 +775,7 @@ export const ProductionPreview = forwardRef<ProductionPreviewHandle, ProductionP
 
   useImperativeHandle(ref, () => ({
     pauseAndRetainAnchor,
+    seekFrame: seek,
     seekMoment,
     runShortcut,
     getCurrentFrame: currentLocalFrame,

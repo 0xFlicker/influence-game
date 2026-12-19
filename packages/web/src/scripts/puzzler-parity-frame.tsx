@@ -1,15 +1,18 @@
 /** Browser fixture uses the same player adapter mounted by watch and both Studio modes. */
 import { createRoot } from "react-dom/client";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { PlayerRef } from "@remotion/player";
 import { assembleProductionCatalog, type ProductionSource } from "@influence/engine/production-moments";
-import { ProductionPreview } from "../app/admin/production/production-preview";
+import {
+  ProductionPreview,
+  type ProductionPreviewHandle,
+} from "../app/admin/production/production-preview";
 import { PuzzlerPlayer, useAuthenticatedPuzzlerAssets } from "../components/games/puzzler/puzzler-player";
 import type { PuzzlerBoardMode } from "../components/games/puzzler/puzzler-cues";
 import type { PuzzlerSource } from "../lib/puzzler-api";
 import { bindPuzzlerProductionPresentation, builtinHouseImageAssets } from "../lib/production-studio";
 import { setApiBase } from "../lib/api";
-import { cueIndexAt, type ReplayManifest } from "../lib/replay-export/manifest";
+import type { ReplayManifest } from "../lib/replay-export/manifest";
 import { compilePresentation } from "../lib/replay-export/presentation";
 import { parseTimingProfile } from "../lib/replay-export/timing";
 
@@ -17,7 +20,12 @@ declare global {
   interface Window {
     puzzlerSeek: (frame: number) => void;
     puzzlerReplace: (input: ProofInput) => void;
-    puzzlerState: () => { frame: number | undefined; playing: boolean | undefined; visibility: string };
+    puzzlerState: () => {
+      frame: number | undefined;
+      playing: boolean | undefined;
+      visibility: string;
+      mountCount: number;
+    };
   }
 }
 
@@ -65,9 +73,15 @@ function buildParityCatalog(source: PuzzlerSource) {
 function StudioProofFrame({ input }: { input: ProofInput }) {
   const resolvedSource = useAuthenticatedPuzzlerAssets(input.source);
   const assetsReady = (resolvedSource.assets ?? []).every((asset) => Boolean(asset.url));
-  const [seekFrame, setSeekFrame] = useState(0);
+  const previewRef = useRef<ProductionPreviewHandle>(null);
+  const mountCountRef = useRef(0);
   const view = input.mode === "studio-source" ? "source" : "cut";
   const fps = 30;
+
+  useEffect(() => {
+    if (!assetsReady) return;
+    mountCountRef.current += 1;
+  }, [assetsReady, view]);
 
   const compiledBundle = useMemo(() => {
     const catalog = buildParityCatalog(resolvedSource);
@@ -126,14 +140,27 @@ function StudioProofFrame({ input }: { input: ProofInput }) {
     return { presentation, selectedIds, compiled, base };
   }, [resolvedSource, input.boardMode, input.selectedIds, input.thinking, input.width, input.height, view]);
 
+  const readInitialAnchor = useCallback(
+    () => ({ momentId: compiledBundle.selectedIds[0]!, offsetMs: 0 }),
+    [compiledBundle.selectedIds],
+  );
+  const noop = useCallback(() => {}, []);
+  const keyboardAvailable = useCallback(() => true, []);
+  const renderLayout = useCallback((monitor: ReactNode) => monitor, []);
+  const playback = useMemo(() => ({ muted: true, volume: 1 }), []);
+
   useEffect(() => {
-    window.puzzlerSeek = (frame: number) => setSeekFrame(frame);
+    window.puzzlerSeek = (frame: number) => {
+      if (!previewRef.current) throw new Error("Studio preview not mounted");
+      previewRef.current.seekFrame(frame);
+    };
     window.puzzlerState = () => ({
-      frame: seekFrame,
+      frame: previewRef.current?.getCurrentFrame(),
       playing: false,
       visibility: document.visibilityState,
+      mountCount: mountCountRef.current,
     });
-  }, [seekFrame]);
+  }, []);
 
   if (!assetsReady) return null;
 
@@ -150,30 +177,24 @@ function StudioProofFrame({ input }: { input: ProofInput }) {
         .puzzler-proof-studio [aria-label="Preview keyboard controls"]{width:100%;height:100%;min-height:0;flex:1;padding:0;border:0;border-radius:0}
         .puzzler-proof-studio [data-preview-frame]{border:0;border-radius:0;box-shadow:none}`}</style>
       <ProductionPreview
-        key={`${view}:${seekFrame}`}
+        key={view}
+        ref={previewRef}
         base={base}
         source={presentation}
         compiled={compiled}
         selectedIds={selectedIds}
         view={view}
-        onActiveMomentChange={() => {}}
-        onViewChange={() => {}}
+        onActiveMomentChange={noop}
+        onViewChange={noop}
         emptyLabel="Empty"
-        readAnchor={() => {
-          const idx = cueIndexAt(compiled.timeline, (seekFrame * 1000) / fps);
-          const item = compiled.timeline[idx]!;
-          return {
-            momentId: selectedIds[idx]!,
-            offsetMs: ((seekFrame - item.startFrame) * 1000) / fps,
-          };
-        }}
-        onAnchorChange={() => {}}
-        playback={{ muted: true, volume: 1 }}
-        onPlaybackChange={() => {}}
-        renderLayout={(monitor) => monitor}
-        onOpenHints={() => {}}
+        readAnchor={readInitialAnchor}
+        onAnchorChange={noop}
+        playback={playback}
+        onPlaybackChange={noop}
+        renderLayout={renderLayout}
+        onOpenHints={noop}
         characterShortcuts={false}
-        keyboardAvailable={() => true}
+        keyboardAvailable={keyboardAvailable}
       />
     </div>
   );
@@ -182,9 +203,11 @@ function StudioProofFrame({ input }: { input: ProofInput }) {
 function ProofFrame({ initial }: { initial: ProofInput }) {
   const [input, setInput] = useState(initial);
   const ref = useRef<PlayerRef>(null);
+  const viewerMountsRef = useRef(0);
   useEffect(() => {
     window.puzzlerReplace = setInput;
     if (!input.mode || input.mode === "viewer") {
+      viewerMountsRef.current += 1;
       window.puzzlerSeek = (frame) => {
         if (!ref.current) throw new Error("Player not mounted");
         ref.current.seekTo(frame);
@@ -193,6 +216,7 @@ function ProofFrame({ initial }: { initial: ProofInput }) {
         frame: ref.current?.getCurrentFrame(),
         playing: ref.current?.isPlaying(),
         visibility: document.visibilityState,
+        mountCount: viewerMountsRef.current,
       });
     }
   }, [input.mode]);
