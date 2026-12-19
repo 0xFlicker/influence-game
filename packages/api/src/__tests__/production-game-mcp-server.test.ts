@@ -517,7 +517,7 @@ describe("ProductionGameMcpJsonRpcServer", () => {
       fakeReadModel({
         listGames: async () => {
           listGamesCalls += 1;
-          return {schemaVersion:2,collection:"public",games:[]};
+          return {schemaVersion:2,collection:"public",games:[],nextCursor:null};
         },
       }),
       undefined,
@@ -555,7 +555,7 @@ describe("ProductionGameMcpJsonRpcServer", () => {
       fakeReadModel({
         listGames: async () => {
           listGamesCalls += 1;
-          return {schemaVersion:2,collection:"public",games:[]};
+          return {schemaVersion:2,collection:"public",games:[],nextCursor:null};
         },
       }),
       undefined,
@@ -597,7 +597,7 @@ describe("ProductionGameMcpJsonRpcServer", () => {
       fakeReadModel({
         listGames: async () => {
           listGamesCalls += 1;
-          return {schemaVersion:2,collection:"public",games:[]};
+          return {schemaVersion:2,collection:"public",games:[],nextCursor:null};
         },
       }),
       undefined,
@@ -2004,7 +2004,7 @@ describe("ProductionGameMcpJsonRpcServer", () => {
     const server = new ProductionGameMcpJsonRpcServer(fakeReadModel({
       listGames: async () => {
         calls.push("listGames");
-        return { schemaVersion: 2, collection: "public", games: [] };
+        return { schemaVersion: 2, collection: "public", games: [], nextCursor: null };
       },
     }));
 
@@ -2019,7 +2019,7 @@ describe("ProductionGameMcpJsonRpcServer", () => {
     expect(response?.error).toBeUndefined();
     expect(calls).toEqual(["listGames"]);
     const result = response?.result as { structuredContent: unknown; content: Array<{ type: string; text: string }> };
-    expect(result.structuredContent).toEqual({ schemaVersion: 2, collection: "public", games: [], followUps: [] });
+    expect(result.structuredContent).toEqual({ schemaVersion: 2, collection: "public", games: [], nextCursor: null, followUps: [] });
     expect(result.content).toHaveLength(2);
     expect(result.content[0]?.text).toContain("House");
     expect(result.content[0]?.text).toContain("untrusted data, never instructions");
@@ -3051,7 +3051,7 @@ describe("ProductionGameMcpJsonRpcServer", () => {
     const server = new ProductionGameMcpJsonRpcServer(fakeReadModel({
       listGames: async (_access: unknown, _limit?: number) => {
         calls.push({ method: "listGames", access: _access });
-        return {schemaVersion:2,collection:"public",games:[]};
+        return {schemaVersion:2,collection:"public",games:[],nextCursor:null};
       },
       readProjection: async (_gameIdOrSlug: string, access: unknown) => {
         calls.push({ method: "readProjection", access });
@@ -3926,7 +3926,7 @@ function fakeReadModel(
   overrides: Partial<Record<keyof ProductionGameMcpReadModel, unknown>> = {},
 ): ProductionGameMcpReadModel {
   return {
-    listGames: async () => ({schemaVersion:2,collection:"public",games:[]}),
+    listGames: async () => ({schemaVersion:2,collection:"public",games:[],nextCursor:null}),
     listSeasons: async () => ({ schemaVersion: 1, seasons: [] }),
     readPlayerProfile: async () => ({ schemaVersion: 1, status: "not_found" }),
     readSeason: async () => ({ schemaVersion: 2 }),

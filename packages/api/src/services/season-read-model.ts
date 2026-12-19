@@ -444,6 +444,7 @@ export async function getPublicGameCompetitionReceipts(
   seasonIdOrSlug: string,
   gameIdOrSlug: string,
   preloadedGame?: Pick<typeof schema.games.$inferSelect, "id" | "gameKind" | "config" | "hiddenAt" | "seasonId">,
+  options?: { includeHidden?: boolean },
 ): Promise<{ season: PublicSeasonIdentity; receipts: PublicGameCompetitionReceipt[] } | null> {
   const [season, game] = await Promise.all([
     resolveSeason(db, seasonIdOrSlug),
@@ -452,7 +453,13 @@ export async function getPublicGameCompetitionReceipts(
       : db.select({ id: schema.games.id, gameKind: schema.games.gameKind, config: schema.games.config, hiddenAt: schema.games.hiddenAt, seasonId: schema.games.seasonId }).from(schema.games)
           .where(or(eq(schema.games.id, gameIdOrSlug), eq(schema.games.slug, gameIdOrSlug))).limit(1).then((rows) => rows[0]),
   ]);
-  if (!season || !game || !isViewerGame(game) || game.seasonId !== season.id) return null;
+  const includeHidden = options?.includeHidden === true;
+  if (
+    !season ||
+    !game ||
+    !isViewerGame(includeHidden ? { ...game, hiddenAt: null } : game) ||
+    game.seasonId !== season.id
+  ) return null;
   const gameReceipts = await loadReceiptRows(db, season.id, { gameId: game.id });
   if (gameReceipts.length === 0) {
     return { season: publicSeasonIdentity(season), receipts: [] };

@@ -1,4 +1,5 @@
 import { houseFollowUps, type HouseFollowUp } from "./house-follow-ups.js";
+import { FORMAT_SURFACE_IDS, LAUNCH_FORMAT_IDS } from "@influence/engine";
 import { retrospectiveResumeInputSchema } from "../services/house-retrospective-recovery.js";
 import {
   houseJsonBytes,
@@ -13,6 +14,9 @@ const kind = { type: "string", enum: ["influence", "werewolf"] };
 const audience = { type: "string", enum: ["public", "mystery", "omniscient"] };
 const limit = { type: "integer", minimum: 1, maximum: 20 };
 const cursor = { type: "string", minLength: 1, maxLength: 4096 };
+const listFormatIds = [
+  ...new Set<string>([...LAUNCH_FORMAT_IDS, ...Object.values(FORMAT_SURFACE_IDS)]),
+];
 function object(properties: Record<string, unknown>, required: string[] = []) {
   return { type: "object", additionalProperties: false, properties, required };
 }
@@ -21,6 +25,17 @@ export const houseInputSchemas = {
     collection: { type: "string", enum: ["public", "mine", "producer"] },
     gameKind: kind,
     limit: { type: "integer", minimum: 1, maximum: 100 },
+    cursor,
+    status: {
+      type: "string",
+      enum: ["waiting", "in_progress", "completed", "cancelled", "suspended"],
+    },
+    seasonId: string,
+    trackType: { type: "string", enum: ["custom", "free"] },
+    formatId: { type: "string", enum: listFormatIds },
+    visibility: { type: "string", enum: ["public", "unlisted", "hidden"] },
+    createdAfter: string,
+    createdBefore: string,
   }),
   read_game: object(
     {

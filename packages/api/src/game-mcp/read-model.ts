@@ -1,5 +1,10 @@
 import { guardInfluenceInspection } from "../services/house-game-kind-guard.js";
-import { listHouseGames, normalizeGameTitle, type HouseCollection } from "../services/house-game-access.js";
+import {
+  listHouseGames,
+  normalizeGameTitle,
+  type HouseCollection,
+  type ListHouseGamesInput,
+} from "../services/house-game-access.js";
 import { and, asc, eq, or } from "drizzle-orm";
 import {
   buildRevealedRoundFacts,
@@ -383,8 +388,18 @@ export class ProductionGameMcpReadModel {
     return season;
   }
 
-  async readSeasonGameReceipts(seasonIdOrSlug: string, gameIdOrSlug: string) {
-    const result = await getPublicGameCompetitionReceipts(this.db, seasonIdOrSlug, gameIdOrSlug);
+  async readSeasonGameReceipts(
+    seasonIdOrSlug: string,
+    gameIdOrSlug: string,
+    options?: { includeHidden?: boolean },
+  ) {
+    const result = await getPublicGameCompetitionReceipts(
+      this.db,
+      seasonIdOrSlug,
+      gameIdOrSlug,
+      undefined,
+      options,
+    );
     if (!result) throw new Error("Season or game not found");
     return { schemaVersion: 2 as const, ...result };
   }
@@ -564,8 +579,22 @@ export class ProductionGameMcpReadModel {
     return gameIdentity(row, events.events.map((rowEvent) => rowEvent.envelope));
   }
 
-  async listGames(access: ProductionGameMcpAccess, limit = 20, collection: HouseCollection = "public", gameKind?: "influence" | "werewolf") {
-    return this.db.transaction(tx => listHouseGames(tx,{limit,collection,gameKind},{userId:access.userId,producer:!isGamesSubjectAccess(access)}), {isolationLevel:"repeatable read",accessMode:"read only"});
+  async listGames(
+    access: ProductionGameMcpAccess,
+    limit = 20,
+    collection: HouseCollection = "public",
+    gameKind?: "influence" | "werewolf",
+    filters?: Omit<ListHouseGamesInput, "limit" | "collection" | "gameKind">,
+  ) {
+    return this.db.transaction(
+      (tx) =>
+        listHouseGames(
+          tx,
+          { ...filters, limit, collection, gameKind },
+          { userId: access.userId, producer: !isGamesSubjectAccess(access) },
+        ),
+      { isolationLevel: "repeatable read", accessMode: "read only" },
+    );
   }
 
   async readProjection(gameIdOrSlug: string, access: ProductionGameMcpAccess): Promise<{
