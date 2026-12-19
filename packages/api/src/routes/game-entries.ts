@@ -23,6 +23,7 @@ import { readWerewolfCharacter } from "../services/werewolf-presentation.js";
 import { readGameCardCutout, readGameCardCutoutSourceSignatures } from "../services/game-card-cutout.js";
 import sharp from "sharp";
 import { PublicArtworkOverloadedError, withPublicArtworkCapacity } from "../services/public-artwork-admission.js";
+import { registerWatchableGameBestEffort } from "../services/watch-tracking.js";
 
 export async function renderGameCardPortraitPng(
   db: DrizzleDB,
@@ -79,6 +80,9 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
       c.header(PROJECTION_HEADER, result.source);
       c.header(DATABASE_STATE_HEADER, result.dbState);
       const { id, slug, gameKind, visibility } = result.data;
+      if (result.source === "miss" && (gameKind === "influence" || gameKind === "werewolf")) {
+        await registerWatchableGameBestEffort(id, gameKind);
+      }
       return c.json({ id, slug, gameKind, visibility });
     } catch (error) {
       if (isTransientDatabaseWakeError(error)) {

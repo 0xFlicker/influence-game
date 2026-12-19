@@ -142,12 +142,11 @@ export function parseWatchProgressPayload(
   if (!isValidWatchGameKind(body.gameKind)) return null;
   const completed = body.completed === true;
   const followingLive = body.followingLive === true;
-  const cueKey = body.cueKey === null || body.cueKey === undefined
-    ? null
-    : isValidWatchCueKey(body.cueKey)
-      ? body.cueKey
-      : "__invalid__";
-  if (cueKey === "__invalid__") return null;
+  let cueKey: string | null = null;
+  if (body.cueKey !== null && body.cueKey !== undefined) {
+    if (!isValidWatchCueKey(body.cueKey)) return null;
+    cueKey = body.cueKey;
+  }
 
   const elapsedMs = typeof body.elapsedMs === "number" && Number.isFinite(body.elapsedMs)
     ? clampWatchElapsedMs(body.elapsedMs)
@@ -253,13 +252,11 @@ export function parseWatchMomentReactionPayload(raw: unknown): WatchMomentReacti
   if (!isValidWatchActivePart(body.activePart)) return null;
   if (!isValidWatchPlaybackMode(body.playbackMode)) return null;
 
-  const previousCueKey =
-    body.previousCueKey === null || body.previousCueKey === undefined
-      ? null
-      : isValidWatchCueKey(body.previousCueKey)
-        ? body.previousCueKey
-        : "__invalid__";
-  if (previousCueKey === "__invalid__") return null;
+  let previousCueKey: string | null = null;
+  if (body.previousCueKey !== null && body.previousCueKey !== undefined) {
+    if (!isValidWatchCueKey(body.previousCueKey)) return null;
+    previousCueKey = body.previousCueKey;
+  }
 
   let audience: WatchAudience | null = null;
   if (body.audience !== null && body.audience !== undefined) {
@@ -267,11 +264,14 @@ export function parseWatchMomentReactionPayload(raw: unknown): WatchMomentReacti
     audience = body.audience;
   }
 
-  const rawTaps = typeof body.tapCount === "number" && Number.isFinite(body.tapCount)
-    ? Math.round(body.tapCount)
-    : 1;
-  if (rawTaps < 1) return null;
-  const tapCount = Math.min(WATCH_MAX_TAPS_PER_CUE, rawTaps);
+  if (
+    typeof body.tapCount !== "number"
+    || !Number.isInteger(body.tapCount)
+    || body.tapCount < 1
+  ) {
+    return null;
+  }
+  const tapCount = Math.min(WATCH_MAX_TAPS_PER_CUE, body.tapCount);
 
   if (typeof body.elapsedMs !== "number" || !Number.isFinite(body.elapsedMs) || body.elapsedMs < 0) {
     return null;

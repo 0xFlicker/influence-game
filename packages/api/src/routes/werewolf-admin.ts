@@ -2,7 +2,7 @@ import { loadPayloads } from "../services/payload-storage.js";
 import { werewolfVisualPause } from "../services/werewolf-visual-policy.js";
 import { Hono } from "hono";
 import { createMiddleware } from "hono/factory";
-import { and, count, desc, eq, inArray, or } from "drizzle-orm";
+import { and, count, desc, eq, ilike, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
 import { replayWerewolf, projectWerewolfView, WerewolfRulesVersionError } from "@influence/engine/werewolf";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { refreshPublicProjectionsBestEffort } from "../services/public-read-projections.js";
@@ -11,7 +11,7 @@ import { requireAuth, requirePermission, type AuthEnv } from "../middleware/auth
 import { readWerewolfEvents } from "../services/werewolf-games.js";
 import { getAdminGameCostDetail } from "../services/admin-game-cost-detail.js";
 import { getGameCostSummaryMap } from "../services/provider-cost-accounting.js";
-import { getGameWatchStatsMap } from "../services/watch-tracking.js";
+import { flushDirtyWatchStatsForAdminBestEffort, getGameWatchStatsMap } from "../services/watch-tracking.js";
 import { isProviderSuspendedGame } from "../services/game-resume.js";
 import { readVisualRenderAccounting } from "../services/visual-render-journal.js";
 
@@ -33,14 +33,59 @@ export function createWerewolfAdminRoutes(db: DrizzleDB) {
     return c.json({ error: "Werewolf administration could not complete this request. Refresh to check saved state." }, 500);
   });
   app.get(root, async c => {
-    const games = await db.select().from(schema.games).where(eq(schema.games.gameKind, "werewolf")).orderBy(desc(schema.games.createdAt)).limit(100);
+    const sortParam = c.req.query("sort") === "most_watched" ? "most_watched" : "newest";
+    const statusParam = c.req.query("status")?.trim() ?? "";
+    const visibilityParam = c.req.query("visibility")?.trim() ?? "";
+    const queryParam = c.req.query("q")?.trim() ?? "";
+
+    // Flush pending cloud view counts before SQL ordering when sorting by views so
+    // older high-view games rank accurately prior to pagination.
+    if (sortParam === "most_watched") {
+      await flushDirtyWatchStatsForAdminBestEffort(db);
+    }
+
+    const conditions: SQL[] = [eq(schema.games.gameKind, "werewolf")];
+    if (statusParam && statusParam !== "all" && ["waiting", "in_progress", "suspended", "completed", "cancelled"].includes(statusParam)) {
+      conditions.push(eq(schema.games.status, statusParam as typeof schema.games.$inferSelect.status));
+    }
+    if (visibilityParam === "hidden") {
+      conditions.push(isNotNull(schema.games.hiddenAt));
+    } else if (visibilityParam === "visible") {
+      conditions.push(isNull(schema.games.hiddenAt));
+    }
+    if (queryParam.length > 0) {
+      const escaped = queryParam.replace(/[\\%_]/g, "\\$&");
+      const pattern = `%${escaped}%`;
+      conditions.push(or(ilike(schema.games.slug, pattern), ilike(schema.games.id, pattern))!);
+    }
+
+    const games = sortParam === "most_watched"
+      ? (
+          await db
+            .select({ game: schema.games })
+            .from(schema.games)
+            .leftJoin(schema.gameWatchStats, eq(schema.gameWatchStats.gameId, schema.games.id))
+            .where(and(...conditions))
+            .orderBy(
+              desc(sql<number>`coalesce(${schema.gameWatchStats.viewCount}, 0)`),
+              desc(schema.games.createdAt),
+              desc(schema.games.id),
+            )
+            .limit(100)
+        ).map((row) => row.game)
+      : await db
+          .select()
+          .from(schema.games)
+          .where(and(...conditions))
+          .orderBy(desc(schema.games.createdAt), desc(schema.games.id))
+          .limit(100);
     const ids = games.map(g => g.id);
     const waitingIds = games.filter(g => g.status === "waiting").map(g => g.id);
     const [[costs, jobs, watchStats], seats] = await Promise.all([
       loadPayloads(Promise.all([
         getGameCostSummaryMap(db, ids),
         ids.length ? db.select().from(schema.visualRepairJobs).where(inArray(schema.visualRepairJobs.gameId, ids)) : [],
-        getGameWatchStatsMap(db, ids),
+        getGameWatchStatsMap(db, ids, { flushDirty: sortParam !== "most_watched" }),
       ])),
       waitingIds.length
         ? db.select({ gameId: schema.werewolfLobbySeats.gameId, total: count() }).from(schema.werewolfLobbySeats).where(inArray(schema.werewolfLobbySeats.gameId, waitingIds)).groupBy(schema.werewolfLobbySeats.gameId)

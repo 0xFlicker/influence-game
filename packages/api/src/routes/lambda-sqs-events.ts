@@ -204,6 +204,7 @@ export function createLambdaSqsEventRoutes(
       let flushedReactions = 0;
       let skippedMissingGames = 0;
       let clearedGames = 0;
+      let failedGames = 0;
       let dbTouched = false;
       let continuationQueued = false;
       let result = await flushDirtyWatchStateToPostgres(db);
@@ -213,19 +214,32 @@ export function createLambdaSqsEventRoutes(
         flushedReactions += batch.flushedReactions;
         skippedMissingGames += batch.skippedMissingGames;
         clearedGames += batch.clearedGames;
+        failedGames += batch.failedGames;
         dbTouched ||= batch.dbTouched;
       };
 
       accumulate(result);
       if (result.hasMore) {
+        const advancingCursor = result.nextCursor !== null;
         continuationQueued = await enqueueAsyncJobIfConfigured("watch_state_flush", "backlog", {
-          delaySeconds: result.clearedGames > 0 ? 2 : 15,
+          delaySeconds: advancingCursor || result.clearedGames > 0 ? 2 : 15,
+          payload: {
+            ...(result.nextCursor ? { afterGameId: result.nextCursor } : {}),
+            ...(result.failedGames > 0 && result.nextCursor ? { retryFailedOnWrap: true } : {}),
+            stalledAttempts: advancingCursor || result.clearedGames > 0 ? 0 : 1,
+          },
         });
         // When no async SQS queue is configured (e.g. standalone/local runtime),
-        // drain bounded batches inline while progress continues.
-        for (let pass = 1; !continuationQueued && result.hasMore && result.clearedGames > 0 && pass < 20; pass++) {
-          result = await flushDirtyWatchStateToPostgres(db);
+        // drain bounded batches inline while advancing cursor or making progress.
+        let cursor = result.nextCursor;
+        for (
+          let pass = 1;
+          !continuationQueued && result.hasMore && (cursor !== null || result.clearedGames > 0) && pass < 20;
+          pass++
+        ) {
+          result = await flushDirtyWatchStateToPostgres(db, { afterGameId: cursor });
           accumulate(result);
+          cursor = result.nextCursor;
         }
       }
 
@@ -235,8 +249,10 @@ export function createLambdaSqsEventRoutes(
         flushedReactions,
         skippedMissingGames,
         clearedGames,
+        failedGames,
         remainingDirty: result.remainingDirty,
         hasMore: result.hasMore,
+        nextCursor: result.nextCursor,
         dbTouched,
         continuationQueued,
       });

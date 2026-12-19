@@ -142,5 +142,42 @@ describe("watch-tracking contract", () => {
         playbackMode: "replay",
       }),
     ).toBeNull();
+
+    // Malformed tapCount values must be rejected rather than defaulting to 1.
+    for (const badTapCount of [undefined, null, "oops", "2", 0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(
+        parseWatchMomentReactionPayload({
+          gameId: "game-1",
+          gameKind: "influence",
+          cueKey: "r1:cue:1",
+          sentiment: "up",
+          tapCount: badTapCount,
+          elapsedMs: 100,
+          activePart: "speech",
+          playbackMode: "replay",
+        }),
+      ).toBeNull();
+    }
+
+    // Valid cue keys including literal "__invalid__" round-trip cleanly without sentinel collision.
+    const sentinelProgress = parseWatchProgressPayload(
+      "game-1",
+      { gameKind: "influence", cueKey: "__invalid__", updatedAtMs: 1_797_500_000_000 },
+      1_797_500_000_000,
+    );
+    expect(sentinelProgress?.cueKey).toBe("__invalid__");
+    const sentinelReaction = parseWatchMomentReactionPayload({
+      gameId: "game-1",
+      gameKind: "influence",
+      cueKey: "__invalid__",
+      previousCueKey: "__invalid__",
+      sentiment: "down",
+      tapCount: 2,
+      elapsedMs: 50,
+      activePart: "scene",
+      playbackMode: "replay",
+    });
+    expect(sentinelReaction?.cueKey).toBe("__invalid__");
+    expect(sentinelReaction?.previousCueKey).toBe("__invalid__");
   });
 });

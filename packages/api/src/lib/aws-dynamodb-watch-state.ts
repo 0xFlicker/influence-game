@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   WATCH_MAX_REACTED_CUES_PER_VIEWER_PER_GAME,
   WATCH_MAX_TAPS_PER_CUE,
@@ -25,6 +26,7 @@ export interface CloudWatchGameStats {
   viewCount: number;
   upReactionCount: number;
   downReactionCount: number;
+  statsVersion: number;
   updatedAtMs: number;
 }
 
@@ -65,12 +67,14 @@ export interface CloudMomentReactionRecord {
   playbackMode: WatchPlaybackMode;
   firstReactedAtMs: number;
   updatedAtMs: number;
+  version: number;
 }
 
 export interface CloudDirtyWatchGame {
   gameId: string;
   dirtyAtMs: number;
   dirtyRevision: number;
+  dirtyToken: string | null;
   hasViews: boolean;
   hasReactions: boolean;
 }
@@ -92,20 +96,40 @@ export interface CloudWatchStateTransport {
     sentiment: WatchMomentSentiment;
     tapCount: number;
   }>;
-  listDirtyGames(limit?: number): Promise<CloudDirtyWatchGame[]>;
+  listDirtyGames(limit?: number, afterGameId?: string): Promise<CloudDirtyWatchGame[]>;
   readGameStats(gameId: string): Promise<CloudWatchGameStats | null>;
   listGameReactions(gameId: string): Promise<CloudMomentReactionRecord[]>;
+  listDirtyGameReactionsPage(
+    gameId: string,
+    limit?: number,
+  ): Promise<{ items: CloudMomentReactionRecord[]; hasMore: boolean }>;
+  clearDirtyGameReactionIfUnchanged(
+    gameId: string,
+    cueHash: string,
+    viewerKeyHash: string,
+    flushedVersion: number,
+  ): Promise<boolean>;
   clearDirtyGameIfUnchanged(
     gameId: string,
     flushedDirtyAtMs: number,
     flushedDirtyRevision?: number,
+    flushedDirtyToken?: string | null,
   ): Promise<boolean>;
   deleteOrphanGameWatchData(gameId: string): Promise<void>;
+  markWatchableGame?(gameId: string, gameKind: WatchGameKind, nowMs?: number): Promise<void>;
+  isWatchableGameMarked?(gameId: string, gameKind: WatchGameKind): Promise<boolean>;
   isUserDeleted(userId: string): Promise<boolean>;
   deleteUserWatchData(userId: string): Promise<{
     deletedProgressCount: number;
     anonymizedReactionCount: number;
   }>;
+}
+
+export class WatchBatchReadIncompleteError extends Error {
+  constructor(readonly unprocessedCount: number) {
+    super(`Watch progress batch read left ${unprocessedCount} unprocessed key(s) after retries`);
+    this.name = "WatchBatchReadIncompleteError";
+  }
 }
 
 export class WatchUserDeletedError extends Error {
@@ -289,6 +313,7 @@ function decodeReactionItem(item: DdbItem | undefined): CloudMomentReactionRecor
     playbackMode,
     firstReactedAtMs,
     updatedAtMs,
+    version: Math.max(0, Math.round(readNum(item, "version") ?? 0)),
   };
 }
 
@@ -297,10 +322,12 @@ export function createAwsSigV4WatchStateTransport(
   options: {
     fetchFn?: typeof fetch;
     resolveCredentials?: AwsCredentialResolver;
+    sleepMs?: (ms: number) => Promise<void>;
   } = {},
 ): CloudWatchStateTransport {
   const fetchFn = options.fetchFn ?? fetch;
   const resolveCredentials = options.resolveCredentials ?? resolveAwsRuntimeCredentials;
+  const sleepMs = options.sleepMs ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const ddbEndpoint = `https://dynamodb.${config.region}.amazonaws.com/`;
 
   async function ddbRequest<T>(
@@ -369,7 +396,11 @@ export function createAwsSigV4WatchStateTransport(
           sk: { S: `EPISODE#${gameId}` },
         }));
 
-        for (let attempt = 0; attempt < 3 && pendingKeys.length > 0; attempt++) {
+        const maxBatchAttempts = 5;
+        for (let attempt = 0; attempt < maxBatchAttempts && pendingKeys.length > 0; attempt++) {
+          if (attempt > 0) {
+            await sleepMs(25 * 2 ** (attempt - 1));
+          }
           const response = await ddbRequest<{
             Responses?: Record<string, DdbItem[]>;
             UnprocessedKeys?: Record<string, { Keys?: DdbItem[] }>;
@@ -394,6 +425,9 @@ export function createAwsSigV4WatchStateTransport(
           }
           pendingKeys = response.UnprocessedKeys?.[config.tableName]?.Keys ?? [];
         }
+        if (pendingKeys.length > 0) {
+          throw new WatchBatchReadIncompleteError(pendingKeys.length);
+        }
       }
       return output;
     },
@@ -403,8 +437,6 @@ export function createAwsSigV4WatchStateTransport(
       const item: DdbItem = {
         pk: { S: userPk },
         sk: { S: `EPISODE#${progress.gameId}` },
-        userPk: { S: userPk },
-        updatedAtIso: { S: new Date(progress.updatedAtMs).toISOString() },
         gameId: { S: progress.gameId },
         gameKind: { S: progress.gameKind },
         elapsedMs: { N: String(progress.elapsedMs) },
@@ -464,10 +496,12 @@ export function createAwsSigV4WatchStateTransport(
     },
 
     async recordUniqueView(gameId, dedupeKey, ttlEpochSeconds, nowMs) {
-      // Commit dedupe key, viewCount increment, and DIRTY_GAME marker atomically
-      // so a concurrent lazy flush can never observe DIRTY_GAME before STATS commits.
+      // Commit dedupe key, viewCount/statsVersion increment, and DIRTY_GAME marker
+      // with a non-reusable dirtyToken atomically so concurrent flushes can never
+      // observe DIRTY_GAME before STATS commits or clear a recreated marker via ABA.
       const maxAttempts = 4;
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const dirtyToken = randomUUID();
         try {
           await ddbRequest("TransactWriteItems", {
             TransactItems: [
@@ -489,7 +523,8 @@ export function createAwsSigV4WatchStateTransport(
                     pk: { S: `GAME#${gameId}` },
                     sk: { S: "STATS" },
                   },
-                  UpdateExpression: "ADD viewCount :one SET gameId = :gameId, updatedAtMs = :nowMs",
+                  UpdateExpression:
+                    "ADD viewCount :one, statsVersion :one SET gameId = :gameId, updatedAtMs = :nowMs",
                   ExpressionAttributeValues: {
                     ":one": { N: "1" },
                     ":gameId": { S: gameId },
@@ -504,10 +539,12 @@ export function createAwsSigV4WatchStateTransport(
                     pk: { S: "DIRTY_GAME" },
                     sk: { S: gameId },
                   },
-                  UpdateExpression: "ADD dirtyRevision :one SET dirtyAtMs = :nowMs, hasViews = :true",
+                  UpdateExpression:
+                    "ADD dirtyRevision :one SET dirtyAtMs = :nowMs, dirtyToken = :dirtyToken, hasViews = :true",
                   ExpressionAttributeValues: {
                     ":one": { N: "1" },
                     ":nowMs": { N: String(nowMs) },
+                    ":dirtyToken": { S: dirtyToken },
                     ":true": { BOOL: true },
                   },
                 },
@@ -520,7 +557,7 @@ export function createAwsSigV4WatchStateTransport(
             return { counted: false };
           }
           if (error instanceof DynamoWatchError && error.isTransactionConflict && attempt < maxAttempts - 1) {
-            await new Promise((resolve) => setTimeout(resolve, 15 + attempt * 20));
+            await sleepMs(15 + attempt * 20);
             continue;
           }
           throw error;
@@ -531,6 +568,7 @@ export function createAwsSigV4WatchStateTransport(
 
     async recordMomentReaction(record) {
       const reactionPk = `GAME_REACTIONS#${record.gameId}`;
+      const dirtyReactionPk = `DIRTY_REACTIONS#${record.gameId}`;
       const reactionSk = `${record.cueHash}#${record.viewerKeyHash}`;
       const maxAttempts = 5;
 
@@ -552,6 +590,9 @@ export function createAwsSigV4WatchStateTransport(
           ? Math.min(WATCH_MAX_TAPS_PER_CUE, existing.tapCount + record.tapCount)
           : Math.min(WATCH_MAX_TAPS_PER_CUE, record.tapCount);
         const firstReactedAtMs = existing?.firstReactedAtMs ?? record.nowMs;
+        // Never regress updatedAtMs across optimistic retries of an older wall-clock request.
+        const effectiveUpdatedAtMs = Math.max(record.nowMs, existing?.updatedAtMs ?? 0);
+        const dirtyToken = randomUUID();
 
         const item: DdbItem = {
           pk: { S: reactionPk },
@@ -568,7 +609,7 @@ export function createAwsSigV4WatchStateTransport(
           activePart: { S: record.activePart },
           playbackMode: { S: record.playbackMode },
           firstReactedAtMs: { N: String(firstReactedAtMs) },
-          updatedAtMs: { N: String(record.nowMs) },
+          updatedAtMs: { N: String(effectiveUpdatedAtMs) },
           version: { N: String(nextVersion) },
         };
         if (record.userId) {
@@ -577,11 +618,17 @@ export function createAwsSigV4WatchStateTransport(
           // Anonymous viewerKeyHash rotates every UTC day, so a 7-day TTL outlives
           // the day bucket + daily PostgreSQL flush while preventing permanent
           // unbounded accumulation of anonymous DynamoDB reaction rows.
-          item.ttl = { N: String(Math.floor(record.nowMs / 1000) + 7 * 86_400) };
+          item.ttl = { N: String(Math.floor(effectiveUpdatedAtMs / 1000) + 7 * 86_400) };
         }
         if (record.previousCueKey) item.previousCueKey = { S: record.previousCueKey };
         if (record.cueDurationMs !== null) item.cueDurationMs = { N: String(record.cueDurationMs) };
         if (record.audience) item.audience = { S: record.audience };
+
+        const dirtyReactionItem: DdbItem = {
+          ...item,
+          pk: { S: dirtyReactionPk },
+          sk: { S: reactionSk },
+        };
 
         const upDelta =
           previousSentiment === record.sentiment
@@ -618,16 +665,24 @@ export function createAwsSigV4WatchStateTransport(
         const transactItems: Array<Record<string, unknown>> = [
           { Put: putReaction },
           {
+            Put: {
+              TableName: config.tableName,
+              Item: dirtyReactionItem,
+            },
+          },
+          {
             Update: {
               TableName: config.tableName,
               Key: {
                 pk: { S: "DIRTY_GAME" },
                 sk: { S: record.gameId },
               },
-              UpdateExpression: "ADD dirtyRevision :one SET dirtyAtMs = :nowMs, hasReactions = :true",
+              UpdateExpression:
+                "ADD dirtyRevision :one SET dirtyAtMs = :nowMs, dirtyToken = :dirtyToken, hasReactions = :true",
               ExpressionAttributeValues: {
                 ":one": { N: "1" },
-                ":nowMs": { N: String(record.nowMs) },
+                ":nowMs": { N: String(effectiveUpdatedAtMs) },
+                ":dirtyToken": { S: dirtyToken },
                 ":true": { BOOL: true },
               },
             },
@@ -643,12 +698,13 @@ export function createAwsSigV4WatchStateTransport(
                 sk: { S: "STATS" },
               },
               UpdateExpression:
-                "ADD upReactionCount :upDelta, downReactionCount :downDelta SET gameId = :gameId, updatedAtMs = :nowMs",
+                "ADD upReactionCount :upDelta, downReactionCount :downDelta, statsVersion :one SET gameId = :gameId, updatedAtMs = :nowMs",
               ExpressionAttributeValues: {
                 ":upDelta": { N: String(upDelta) },
                 ":downDelta": { N: String(downDelta) },
+                ":one": { N: "1" },
                 ":gameId": { S: record.gameId },
-                ":nowMs": { N: String(record.nowMs) },
+                ":nowMs": { N: String(effectiveUpdatedAtMs) },
               },
             },
           });
@@ -748,7 +804,7 @@ export function createAwsSigV4WatchStateTransport(
       throw new Error("Failed to commit moment reaction after optimistic concurrency retries");
     },
 
-    async listDirtyGames(limit = 50) {
+    async listDirtyGames(limit = 50, afterGameId) {
       const response = await ddbRequest<{ Items?: DdbItem[] }>("Query", {
         TableName: config.tableName,
         KeyConditionExpression: "pk = :pk",
@@ -757,6 +813,14 @@ export function createAwsSigV4WatchStateTransport(
         },
         ConsistentRead: true,
         Limit: Math.max(1, Math.min(200, limit)),
+        ...(afterGameId
+          ? {
+              ExclusiveStartKey: {
+                pk: { S: "DIRTY_GAME" },
+                sk: { S: afterGameId },
+              },
+            }
+          : {}),
       });
       const out: CloudDirtyWatchGame[] = [];
       for (const item of response.Items ?? []) {
@@ -767,6 +831,7 @@ export function createAwsSigV4WatchStateTransport(
           gameId,
           dirtyAtMs,
           dirtyRevision: Math.max(0, Math.round(readNum(item, "dirtyRevision") ?? 0)),
+          dirtyToken: readStr(item, "dirtyToken"),
           hasViews: readBool(item, "hasViews"),
           hasReactions: readBool(item, "hasReactions"),
         });
@@ -789,6 +854,7 @@ export function createAwsSigV4WatchStateTransport(
         viewCount: Math.max(0, Math.round(readNum(response.Item, "viewCount") ?? 0)),
         upReactionCount: Math.max(0, Math.round(readNum(response.Item, "upReactionCount") ?? 0)),
         downReactionCount: Math.max(0, Math.round(readNum(response.Item, "downReactionCount") ?? 0)),
+        statsVersion: Math.max(0, Math.round(readNum(response.Item, "statsVersion") ?? 0)),
         updatedAtMs: Math.max(0, Math.round(readNum(response.Item, "updatedAtMs") ?? 0)),
       };
     },
@@ -822,7 +888,55 @@ export function createAwsSigV4WatchStateTransport(
       throw new Error(`Reaction pagination for game ${gameId} exceeded ${maxPages} pages; keeping game dirty`);
     },
 
-    async clearDirtyGameIfUnchanged(gameId, flushedDirtyAtMs, flushedDirtyRevision) {
+    async listDirtyGameReactionsPage(gameId, limit = 200) {
+      const response = await ddbRequest<{
+        Items?: DdbItem[];
+        LastEvaluatedKey?: DdbItem;
+      }>("Query", {
+        TableName: config.tableName,
+        KeyConditionExpression: "pk = :pk",
+        ExpressionAttributeValues: {
+          ":pk": { S: `DIRTY_REACTIONS#${gameId}` },
+        },
+        ConsistentRead: true,
+        Limit: Math.max(1, Math.min(200, limit)),
+      });
+      const items: CloudMomentReactionRecord[] = [];
+      for (const item of response.Items ?? []) {
+        const decoded = decodeReactionItem(item);
+        if (decoded) items.push(decoded);
+      }
+      return {
+        items,
+        hasMore: Boolean(response.LastEvaluatedKey),
+      };
+    },
+
+    async clearDirtyGameReactionIfUnchanged(gameId, cueHash, viewerKeyHash, flushedVersion) {
+      try {
+        await ddbRequest("DeleteItem", {
+          TableName: config.tableName,
+          Key: {
+            pk: { S: `DIRTY_REACTIONS#${gameId}` },
+            sk: { S: `${cueHash}#${viewerKeyHash}` },
+          },
+          ConditionExpression: "attribute_not_exists(#version) OR #version <= :flushedVersion",
+          ExpressionAttributeNames: { "#version": "version" },
+          ExpressionAttributeValues: {
+            ":flushedVersion": { N: String(flushedVersion) },
+          },
+        });
+        return true;
+      } catch (error) {
+        if (error instanceof DynamoWatchError && error.isConditionalCheckFailed) {
+          return false;
+        }
+        throw error;
+      }
+    },
+
+    async clearDirtyGameIfUnchanged(gameId, flushedDirtyAtMs, flushedDirtyRevision, flushedDirtyToken) {
+      const hasToken = typeof flushedDirtyToken === "string" && flushedDirtyToken.length > 0;
       const hasRevision = typeof flushedDirtyRevision === "number" && flushedDirtyRevision > 0;
       try {
         await ddbRequest("DeleteItem", {
@@ -831,12 +945,16 @@ export function createAwsSigV4WatchStateTransport(
             pk: { S: "DIRTY_GAME" },
             sk: { S: gameId },
           },
-          ConditionExpression: hasRevision
-            ? "dirtyRevision = :flushedDirtyRevision"
-            : "attribute_not_exists(dirtyRevision) AND dirtyAtMs <= :flushedDirtyAtMs",
-          ExpressionAttributeValues: hasRevision
-            ? { ":flushedDirtyRevision": { N: String(flushedDirtyRevision) } }
-            : { ":flushedDirtyAtMs": { N: String(flushedDirtyAtMs) } },
+          ConditionExpression: hasToken
+            ? "dirtyToken = :flushedDirtyToken"
+            : hasRevision
+              ? "attribute_not_exists(dirtyToken) AND dirtyRevision = :flushedDirtyRevision"
+              : "attribute_not_exists(dirtyToken) AND attribute_not_exists(dirtyRevision) AND dirtyAtMs <= :flushedDirtyAtMs",
+          ExpressionAttributeValues: hasToken
+            ? { ":flushedDirtyToken": { S: flushedDirtyToken } }
+            : hasRevision
+              ? { ":flushedDirtyRevision": { N: String(flushedDirtyRevision) } }
+              : { ":flushedDirtyAtMs": { N: String(flushedDirtyAtMs) } },
         });
         return true;
       } catch (error) {
@@ -855,52 +973,89 @@ export function createAwsSigV4WatchStateTransport(
           sk: { S: "STATS" },
         },
       });
+      await ddbRequest("DeleteItem", {
+        TableName: config.tableName,
+        Key: {
+          pk: { S: `GAME_ELIGIBLE#${gameId}` },
+          sk: { S: "META" },
+        },
+      });
 
-      let exclusiveStartKey: DdbItem | undefined;
-      const maxPages = 1_000;
-      for (let page = 0; page < maxPages; page++) {
-        const response = await ddbRequest<{
-          Items?: DdbItem[];
-          LastEvaluatedKey?: DdbItem;
-        }>("Query", {
-          TableName: config.tableName,
-          KeyConditionExpression: "pk = :pk",
-          ExpressionAttributeValues: {
-            ":pk": { S: `GAME_REACTIONS#${gameId}` },
-          },
-          ConsistentRead: true,
-          ...(exclusiveStartKey ? { ExclusiveStartKey: exclusiveStartKey } : {}),
-        });
-
-        for (const item of response.Items ?? []) {
-          const sk = readStr(item, "sk");
-          if (!sk) continue;
-          const userId = readStr(item, "userId");
-          const cueHash = readStr(item, "cueHash");
-          const viewerKeyHash = readStr(item, "viewerKeyHash");
-          if (userId && cueHash && viewerKeyHash) {
+      const deletePartition = async (pk: string, onItem?: (item: DdbItem) => Promise<void>) => {
+        let exclusiveStartKey: DdbItem | undefined;
+        const maxPages = 1_000;
+        for (let page = 0; page < maxPages; page++) {
+          const response = await ddbRequest<{
+            Items?: DdbItem[];
+            LastEvaluatedKey?: DdbItem;
+          }>("Query", {
+            TableName: config.tableName,
+            KeyConditionExpression: "pk = :pk",
+            ExpressionAttributeValues: {
+              ":pk": { S: pk },
+            },
+            ConsistentRead: true,
+            ...(exclusiveStartKey ? { ExclusiveStartKey: exclusiveStartKey } : {}),
+          });
+          for (const item of response.Items ?? []) {
+            const sk = readStr(item, "sk");
+            if (!sk) continue;
+            if (onItem) await onItem(item);
             await ddbRequest("DeleteItem", {
               TableName: config.tableName,
               Key: {
-                pk: { S: `USER#${userId}` },
-                sk: { S: `REACTION_REF#${gameId}#${cueHash}#${viewerKeyHash}` },
+                pk: { S: pk },
+                sk: { S: sk },
               },
             });
           }
+          if (!response.LastEvaluatedKey) return;
+          exclusiveStartKey = response.LastEvaluatedKey;
+        }
+        throw new Error(`Orphan watch-state cleanup for partition ${pk} exceeded ${maxPages} pages`);
+      };
+
+      await deletePartition(`GAME_REACTIONS#${gameId}`, async (item) => {
+        const userId = readStr(item, "userId");
+        const cueHash = readStr(item, "cueHash");
+        const viewerKeyHash = readStr(item, "viewerKeyHash");
+        if (userId && cueHash && viewerKeyHash) {
           await ddbRequest("DeleteItem", {
             TableName: config.tableName,
             Key: {
-              pk: { S: `GAME_REACTIONS#${gameId}` },
-              sk: { S: sk },
+              pk: { S: `USER#${userId}` },
+              sk: { S: `REACTION_REF#${gameId}#${cueHash}#${viewerKeyHash}` },
             },
           });
         }
+      });
+      await deletePartition(`DIRTY_REACTIONS#${gameId}`);
+      await deletePartition(`REACTION_CAP#${gameId}`);
+    },
 
-        if (!response.LastEvaluatedKey) return;
-        exclusiveStartKey = response.LastEvaluatedKey;
-      }
+    async markWatchableGame(gameId, gameKind, nowMs = Date.now()) {
+      await ddbRequest("PutItem", {
+        TableName: config.tableName,
+        Item: {
+          pk: { S: `GAME_ELIGIBLE#${gameId}` },
+          sk: { S: "META" },
+          gameId: { S: gameId },
+          gameKind: { S: gameKind },
+          updatedAtMs: { N: String(nowMs) },
+          ttl: { N: String(Math.floor(nowMs / 1000) + 30 * 86_400) },
+        },
+      });
+    },
 
-      throw new Error(`Orphan watch-state cleanup for game ${gameId} exceeded ${maxPages} pages`);
+    async isWatchableGameMarked(gameId, gameKind) {
+      const response = await ddbRequest<{ Item?: DdbItem }>("GetItem", {
+        TableName: config.tableName,
+        Key: {
+          pk: { S: `GAME_ELIGIBLE#${gameId}` },
+          sk: { S: "META" },
+        },
+      });
+      return readStr(response.Item, "gameKind") === gameKind;
     },
 
     async isUserDeleted(userId) {
@@ -981,6 +1136,21 @@ export function createAwsSigV4WatchStateTransport(
                 // Only treat a genuinely absent reaction item as safe to clean up.
                 // Propagate throttling/timeouts/transient failures so REACTION_REF
                 // stays intact for durable worker retries.
+                if (!(error instanceof DynamoWatchError && error.isConditionalCheckFailed)) {
+                  throw error;
+                }
+              }
+              try {
+                await ddbRequest("UpdateItem", {
+                  TableName: config.tableName,
+                  Key: {
+                    pk: { S: `DIRTY_REACTIONS#${gameId}` },
+                    sk: { S: `${cueHash}#${viewerKeyHash}` },
+                  },
+                  UpdateExpression: "REMOVE userId",
+                  ConditionExpression: "attribute_exists(pk)",
+                });
+              } catch (error) {
                 if (!(error instanceof DynamoWatchError && error.isConditionalCheckFailed)) {
                   throw error;
                 }

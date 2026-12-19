@@ -143,19 +143,51 @@ export interface WatchGameValidationOptions {
 }
 
 /**
+ * Records a durable zero-DB DynamoDB eligibility marker (`GAME_ELIGIBLE#<id>`)
+ * when a live/non-completed game starts or is served, so cold Lambda instances
+ * can accept `/api/watch/*` writes for in-progress and suspended games without
+ * waking Aurora or risking forged-ID writes.
+ */
+export async function registerWatchableGameBestEffort(
+  gameId: string,
+  gameKind: WatchGameKind,
+  options: { nowMs?: number; transport?: CloudWatchStateTransport | null } = {},
+): Promise<void> {
+  const nowMs = options.nowMs ?? Date.now();
+  const cached = verifiedWatchGames.get(gameId);
+  if (cached && cached.gameKind === gameKind && cached.expiresAt - nowMs > VERIFIED_WATCH_GAME_TTL_MS / 2) {
+    return;
+  }
+  const transport = options.transport !== undefined
+    ? options.transport
+    : resolveCloudWatchStateTransport();
+  if (!transport?.markWatchableGame) return;
+  try {
+    await transport.markWatchableGame(gameId, gameKind, nowMs);
+    rememberVerifiedWatchGame(gameId, gameKind, nowMs);
+  } catch (error) {
+    console.warn(
+      "[watch-tracking] Best-effort watchable game marker write failed:",
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+}
+
+/**
  * Verifies that `gameId` refers to an existing House game of `gameKind` before
  * creating any cloud DynamoDB watch-state rows:
- * 1. Positive in-memory LRU cache hit (0 S3, 0 DB).
- * 2. Zero-DB S3 public game projection lookup (0 DB — keeps Aurora at 0 ACU for
- *    all completed/cancelled public replays).
- * 3. Warm-only Postgres PK lookup (covers live and unlisted games that already
- *    woke Aurora to render, while rejecting forged IDs with 0 DB wakeups when cold).
+ * 1. Positive in-memory LRU cache hit (0 S3, 0 DDB, 0 DB).
+ * 2. Zero-DB S3 public game projection lookup (0 DB — completed/waiting/cancelled replays).
+ * 3. Zero-DB DynamoDB `GAME_ELIGIBLE#<gameId>` marker lookup (0 DB — live & suspended
+ *    games served on any Lambda instance).
+ * 4. Warm-only Postgres PK lookup (fallback when Aurora is already warm on this instance;
+ *    backfills the DynamoDB eligibility marker when found).
  */
 export async function verifyWatchableGame(
   db: DrizzleDB,
   gameId: string,
   gameKind: WatchGameKind,
-  options: WatchGameValidationOptions = {},
+  options: WatchGameValidationOptions & { transport?: CloudWatchStateTransport | null } = {},
 ): Promise<boolean> {
   const nowMs = options.nowMs ?? Date.now();
   const cached = verifiedWatchGames.get(gameId);
@@ -172,6 +204,17 @@ export async function verifyWatchableGame(
     return true;
   }
 
+  const transport = options.transport !== undefined
+    ? options.transport
+    : resolveCloudWatchStateTransport();
+  if (transport?.isWatchableGameMarked) {
+    const marked = await transport.isWatchableGameMarked(gameId, gameKind);
+    if (marked) {
+      rememberVerifiedWatchGame(gameId, gameKind, nowMs);
+      return true;
+    }
+  }
+
   if (options.isDatabaseWarm && !options.isDatabaseWarm()) {
     return false;
   }
@@ -179,12 +222,15 @@ export async function verifyWatchableGame(
   const [game] = await db
     .select({ id: schema.games.id, gameKind: schema.games.gameKind })
     .from(schema.games)
-    .where(eq(schema.games.id, gameId))
+    .where(and(eq(schema.games.id, gameId), eq(schema.games.gameKind, gameKind)))
     .limit(1);
-  if (!game || game.gameKind !== gameKind) {
+  if (!game) {
     return false;
   }
   rememberVerifiedWatchGame(gameId, gameKind, nowMs);
+  if (transport?.markWatchableGame) {
+    void transport.markWatchableGame(gameId, gameKind, nowMs).catch(() => {});
+  }
   return true;
 }
 
@@ -277,7 +323,10 @@ export async function saveUserWatchProgress(
     ? options.transport
     : resolveCloudWatchStateTransport();
   if (transport) {
-    const valid = await verifyWatchableGame(db, progress.gameId, progress.gameKind, options);
+    const valid = await verifyWatchableGame(db, progress.gameId, progress.gameKind, {
+      ...options,
+      transport,
+    });
     if (!valid) {
       return { saved: false };
     }
@@ -289,7 +338,7 @@ export async function saveUserWatchProgress(
   const [game] = await db
     .select({ id: schema.games.id })
     .from(schema.games)
-    .where(eq(schema.games.id, progress.gameId));
+    .where(and(eq(schema.games.id, progress.gameId), eq(schema.games.gameKind, progress.gameKind)));
   if (!game) {
     return { saved: false };
   }
@@ -370,7 +419,11 @@ export async function recordWatchView(
     ? options.transport
     : resolveCloudWatchStateTransport();
   if (transport) {
-    const valid = await verifyWatchableGame(db, input.gameId, input.gameKind, { ...options, nowMs });
+    const valid = await verifyWatchableGame(db, input.gameId, input.gameKind, {
+      ...options,
+      nowMs,
+      transport,
+    });
     if (!valid) {
       return { counted: false, reason: "missing_game" };
     }
@@ -381,7 +434,7 @@ export async function recordWatchView(
   const [game] = await db
     .select({ id: schema.games.id })
     .from(schema.games)
-    .where(eq(schema.games.id, input.gameId));
+    .where(and(eq(schema.games.id, input.gameId), eq(schema.games.gameKind, input.gameKind)));
   if (!game) return { counted: false, reason: "missing_game" };
 
   const nowIso = new Date(nowMs).toISOString();
@@ -452,7 +505,11 @@ export async function recordWatchMomentReaction(
     ? options.transport
     : resolveCloudWatchStateTransport();
   if (transport) {
-    const valid = await verifyWatchableGame(db, input.gameId, input.gameKind, { ...options, nowMs });
+    const valid = await verifyWatchableGame(db, input.gameId, input.gameKind, {
+      ...options,
+      nowMs,
+      transport,
+    });
     if (!valid) {
       return { recorded: false, reason: "missing_game" };
     }
@@ -487,7 +544,7 @@ export async function recordWatchMomentReaction(
   const [game] = await db
     .select({ id: schema.games.id })
     .from(schema.games)
-    .where(eq(schema.games.id, input.gameId));
+    .where(and(eq(schema.games.id, input.gameId), eq(schema.games.gameKind, input.gameKind)));
   if (!game) return { recorded: false, reason: "missing_game" };
 
   const nowIso = new Date(nowMs).toISOString();
@@ -632,20 +689,40 @@ export interface WatchStateFlushResult {
   flushedReactions: number;
   skippedMissingGames: number;
   clearedGames: number;
+  failedGames: number;
   remainingDirty: number;
   hasMore: boolean;
+  nextCursor: string | null;
   dbTouched: boolean;
 }
+
+const DIRTY_REACTION_PAGE_LIMIT = 200;
+const MAX_DIRTY_REACTION_PAGES_PER_GAME = 5;
 
 /**
  * Lazy flush from DynamoDB hot store into PostgreSQL.
  *
  * Queries DynamoDB `DIRTY_GAME` first so when nothing is dirty, this returns
  * immediately with ZERO PostgreSQL queries (preserving 0-ACU Aurora auto-pause).
+ *
+ * Concurrency & scale invariants:
+ * - Stats upserts are fenced by monotonic `statsVersion` so out-of-order flushes
+ *   never overwrite newer reaction totals or timestamps.
+ * - Reaction flushes read bounded pages from the transactional `DIRTY_REACTIONS#<gameId>`
+ *   delta partition (never scanning lifetime reaction history), lock only users in the
+ *   current delta page `FOR SHARE`, fence SQL upserts by monotonic `cloudVersion`, and
+ *   conditionally delete each acknowledged delta item.
+ * - Each game is isolated in its own try/catch and `afterGameId` pagination advances
+ *   past failing early games so one poison game cannot starve the backlog.
+ * - `DIRTY_GAME` deletion is conditioned on the non-reusable `dirtyToken` to prevent ABA.
  */
 export async function flushDirtyWatchStateToPostgres(
   db: DrizzleDB,
-  options: { limit?: number; transport?: CloudWatchStateTransport | null } = {},
+  options: {
+    limit?: number;
+    afterGameId?: string | null;
+    transport?: CloudWatchStateTransport | null;
+  } = {},
 ): Promise<WatchStateFlushResult> {
   const transport = options.transport !== undefined
     ? options.transport
@@ -656,27 +733,33 @@ export async function flushDirtyWatchStateToPostgres(
       flushedReactions: 0,
       skippedMissingGames: 0,
       clearedGames: 0,
+      failedGames: 0,
       remainingDirty: 0,
       hasMore: false,
+      nextCursor: null,
       dbTouched: false,
     };
   }
 
   const batchLimit = Math.max(1, Math.min(199, options.limit ?? 50));
-  const listed = await transport.listDirtyGames(batchLimit + 1);
+  const afterGameId = options.afterGameId?.trim() || undefined;
+  const listed = await transport.listDirtyGames(batchLimit + 1, afterGameId);
   if (listed.length === 0) {
     return {
       flushedGames: 0,
       flushedReactions: 0,
       skippedMissingGames: 0,
       clearedGames: 0,
+      failedGames: 0,
       remainingDirty: 0,
       hasMore: false,
+      nextCursor: null,
       dbTouched: false,
     };
   }
   const overflowCount = Math.max(0, listed.length - batchLimit);
   const dirtyGames = listed.slice(0, batchLimit);
+  const nextCursor = overflowCount > 0 ? dirtyGames[dirtyGames.length - 1]?.gameId ?? null : null;
 
   const candidateIds = dirtyGames.map((entry) => entry.gameId);
   const existingGames = await db
@@ -689,63 +772,36 @@ export async function flushDirtyWatchStateToPostgres(
   let flushedReactions = 0;
   let skippedMissingGames = 0;
   let clearedGames = 0;
+  let failedGames = 0;
   let unclearedInBatch = 0;
 
   for (const dirty of dirtyGames) {
-    if (!existingGameIds.has(dirty.gameId)) {
-      skippedMissingGames++;
-      await transport.deleteOrphanGameWatchData(dirty.gameId);
-      const cleared = await transport.clearDirtyGameIfUnchanged(
-        dirty.gameId,
-        dirty.dirtyAtMs,
-        dirty.dirtyRevision,
-      );
-      if (cleared) clearedGames++;
-      else unclearedInBatch++;
-      continue;
-    }
+    try {
+      if (!existingGameIds.has(dirty.gameId)) {
+        skippedMissingGames++;
+        await transport.deleteOrphanGameWatchData(dirty.gameId);
+        const cleared = await transport.clearDirtyGameIfUnchanged(
+          dirty.gameId,
+          dirty.dirtyAtMs,
+          dirty.dirtyRevision,
+          dirty.dirtyToken,
+        );
+        if (cleared) clearedGames++;
+        else unclearedInBatch++;
+        continue;
+      }
 
-    const [stats, reactions] = await Promise.all([
-      transport.readGameStats(dirty.gameId),
-      dirty.hasReactions ? transport.listGameReactions(dirty.gameId) : Promise.resolve([]),
-    ]);
-
-    const userIds = [
-      ...new Set(
-        reactions
-          .map((reaction) => reaction.userId)
-          .filter((id): id is string => Boolean(id)),
-      ),
-    ].sort();
-
-    await db.transaction(async (tx) => {
-      // Lock referenced user rows FOR SHARE inside the flush transaction so concurrent
-      // account deletion (FOR NO KEY UPDATE) either commits first (forcing safeUserId = null)
-      // or blocks until after this upsert commits and then anonymizes the newly written row.
-      const validUserIds = userIds.length > 0
-        ? new Set(
-            (
-              await tx
-                .select({ id: schema.users.id, deletedAt: schema.users.deletedAt })
-                .from(schema.users)
-                .where(inArray(schema.users.id, userIds))
-                .orderBy(schema.users.id)
-                .for("share")
-            )
-              .filter((row) => row.deletedAt === null)
-              .map((row) => row.id),
-          )
-        : new Set<string>();
-
+      const stats = await transport.readGameStats(dirty.gameId);
       if (stats) {
         const updatedAtIso = new Date(stats.updatedAtMs || dirty.dirtyAtMs).toISOString();
-        await tx
+        await db
           .insert(schema.gameWatchStats)
           .values({
             gameId: dirty.gameId,
             viewCount: stats.viewCount,
             upReactionCount: stats.upReactionCount,
             downReactionCount: stats.downReactionCount,
+            statsVersion: stats.statsVersion,
             updatedAt: updatedAtIso,
           })
           .onConflictDoUpdate({
@@ -754,98 +810,173 @@ export async function flushDirtyWatchStateToPostgres(
               viewCount: sql`GREATEST(${schema.gameWatchStats.viewCount}, ${stats.viewCount})`,
               upReactionCount: stats.upReactionCount,
               downReactionCount: stats.downReactionCount,
+              statsVersion: stats.statsVersion,
               updatedAt: updatedAtIso,
             },
+            where: sql`${schema.gameWatchStats.statsVersion} <= ${stats.statsVersion}`,
           });
       }
 
-      if (reactions.length > 0) {
-        // Skip historical reactions already committed in an earlier flush (keeping a
-        // 60-second safety overlap) so dirty flushes scale with recent deltas, not
-        // lifetime reaction cardinality on the game.
-        const [watermark] = await tx
-          .select({
-            maxUpdatedAtMs: sql<number | null>`max(${schema.watchMomentReactions.updatedAtMs})`,
-          })
-          .from(schema.watchMomentReactions)
-          .where(eq(schema.watchMomentReactions.gameId, dirty.gameId));
-        const cutoffMs =
-          watermark?.maxUpdatedAtMs !== null && watermark?.maxUpdatedAtMs !== undefined
-            ? Number(watermark.maxUpdatedAtMs) - 60_000
-            : null;
-        const deltaReactions = cutoffMs === null
-          ? reactions
-          : reactions.filter((reaction) => reaction.updatedAtMs >= cutoffMs);
+      let reactionsDrained = true;
+      if (dirty.hasReactions) {
+        for (let pageIndex = 0; pageIndex < MAX_DIRTY_REACTION_PAGES_PER_GAME; pageIndex++) {
+          const page = await transport.listDirtyGameReactionsPage(
+            dirty.gameId,
+            DIRTY_REACTION_PAGE_LIMIT,
+          );
+          if (page.items.length === 0) {
+            break;
+          }
 
-        for (const reaction of deltaReactions) {
-          const safeUserId = reaction.userId && validUserIds.has(reaction.userId) ? reaction.userId : null;
-          await tx
-            .insert(schema.watchMomentReactions)
-            .values({
-              gameId: reaction.gameId,
-              cueHash: reaction.cueHash,
-              viewerKeyHash: reaction.viewerKeyHash,
-              userId: safeUserId,
-              gameKind: reaction.gameKind,
-              cueKey: reaction.cueKey,
-              previousCueKey: reaction.previousCueKey,
-              sentiment: reaction.sentiment,
-              tapCount: reaction.tapCount,
-              elapsedMs: reaction.elapsedMs,
-              cueDurationMs: reaction.cueDurationMs,
-              boundaryDistanceMs: reaction.boundaryDistanceMs,
-              activePart: reaction.activePart,
-              audience: reaction.audience,
-              playbackMode: reaction.playbackMode,
-              firstReactedAtMs: reaction.firstReactedAtMs,
-              updatedAtMs: reaction.updatedAtMs,
-            })
-            .onConflictDoUpdate({
-              target: [
-                schema.watchMomentReactions.gameId,
-                schema.watchMomentReactions.cueHash,
-                schema.watchMomentReactions.viewerKeyHash,
-              ],
-              set: {
-                userId: safeUserId,
-                previousCueKey: reaction.previousCueKey,
-                sentiment: reaction.sentiment,
-                tapCount: reaction.tapCount,
-                elapsedMs: reaction.elapsedMs,
-                cueDurationMs: reaction.cueDurationMs,
-                boundaryDistanceMs: reaction.boundaryDistanceMs,
-                activePart: reaction.activePart,
-                audience: reaction.audience,
-                playbackMode: reaction.playbackMode,
-                updatedAtMs: reaction.updatedAtMs,
-              },
-              where: sql`${schema.watchMomentReactions.updatedAtMs} <= ${reaction.updatedAtMs}`,
-            });
-          flushedReactions++;
+          const pageUserIds = [
+            ...new Set(
+              page.items
+                .map((reaction) => reaction.userId)
+                .filter((id): id is string => Boolean(id)),
+            ),
+          ].sort();
+
+          await db.transaction(async (tx) => {
+            // Lock only users referenced in this bounded delta page FOR SHARE so
+            // concurrent account deletion (FOR NO KEY UPDATE) serializes strictly.
+            const validUserIds = pageUserIds.length > 0
+              ? new Set(
+                  (
+                    await tx
+                      .select({ id: schema.users.id, deletedAt: schema.users.deletedAt })
+                      .from(schema.users)
+                      .where(inArray(schema.users.id, pageUserIds))
+                      .orderBy(schema.users.id)
+                      .for("share")
+                  )
+                    .filter((row) => row.deletedAt === null)
+                    .map((row) => row.id),
+                )
+              : new Set<string>();
+
+            for (const reaction of page.items) {
+              const safeUserId = reaction.userId && validUserIds.has(reaction.userId) ? reaction.userId : null;
+              await tx
+                .insert(schema.watchMomentReactions)
+                .values({
+                  gameId: reaction.gameId,
+                  cueHash: reaction.cueHash,
+                  viewerKeyHash: reaction.viewerKeyHash,
+                  userId: safeUserId,
+                  gameKind: reaction.gameKind,
+                  cueKey: reaction.cueKey,
+                  previousCueKey: reaction.previousCueKey,
+                  sentiment: reaction.sentiment,
+                  tapCount: reaction.tapCount,
+                  elapsedMs: reaction.elapsedMs,
+                  cueDurationMs: reaction.cueDurationMs,
+                  boundaryDistanceMs: reaction.boundaryDistanceMs,
+                  activePart: reaction.activePart,
+                  audience: reaction.audience,
+                  playbackMode: reaction.playbackMode,
+                  firstReactedAtMs: reaction.firstReactedAtMs,
+                  updatedAtMs: reaction.updatedAtMs,
+                  cloudVersion: reaction.version,
+                })
+                .onConflictDoUpdate({
+                  target: [
+                    schema.watchMomentReactions.gameId,
+                    schema.watchMomentReactions.cueHash,
+                    schema.watchMomentReactions.viewerKeyHash,
+                  ],
+                  set: {
+                    userId: safeUserId,
+                    previousCueKey: reaction.previousCueKey,
+                    sentiment: reaction.sentiment,
+                    tapCount: reaction.tapCount,
+                    elapsedMs: reaction.elapsedMs,
+                    cueDurationMs: reaction.cueDurationMs,
+                    boundaryDistanceMs: reaction.boundaryDistanceMs,
+                    activePart: reaction.activePart,
+                    audience: reaction.audience,
+                    playbackMode: reaction.playbackMode,
+                    updatedAtMs: reaction.updatedAtMs,
+                    cloudVersion: reaction.version,
+                  },
+                  where: sql`${schema.watchMomentReactions.cloudVersion} < ${reaction.version} OR (${schema.watchMomentReactions.cloudVersion} = ${reaction.version} AND ${schema.watchMomentReactions.updatedAtMs} <= ${reaction.updatedAtMs})`,
+                });
+              flushedReactions++;
+            }
+          });
+
+          for (const reaction of page.items) {
+            const removed = await transport.clearDirtyGameReactionIfUnchanged(
+              dirty.gameId,
+              reaction.cueHash,
+              reaction.viewerKeyHash,
+              reaction.version,
+            );
+            if (!removed) {
+              reactionsDrained = false;
+            }
+          }
+
+          if (!page.hasMore) {
+            break;
+          }
+          if (pageIndex === MAX_DIRTY_REACTION_PAGES_PER_GAME - 1) {
+            reactionsDrained = false;
+          }
         }
       }
-    });
 
-    flushedGames++;
-    const cleared = await transport.clearDirtyGameIfUnchanged(
-      dirty.gameId,
-      dirty.dirtyAtMs,
-      dirty.dirtyRevision,
-    );
-    if (cleared) clearedGames++;
-    else unclearedInBatch++;
+      flushedGames++;
+      if (!reactionsDrained) {
+        unclearedInBatch++;
+        continue;
+      }
+      const cleared = await transport.clearDirtyGameIfUnchanged(
+        dirty.gameId,
+        dirty.dirtyAtMs,
+        dirty.dirtyRevision,
+        dirty.dirtyToken,
+      );
+      if (cleared) clearedGames++;
+      else unclearedInBatch++;
+    } catch (error) {
+      failedGames++;
+      console.error("[watch-tracking] Failed to flush dirty watch state for game:", {
+        gameId: dirty.gameId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
-  const remainingDirty = unclearedInBatch + overflowCount;
+  const remainingDirty = failedGames + unclearedInBatch + overflowCount;
   return {
     flushedGames,
     flushedReactions,
     skippedMissingGames,
     clearedGames,
+    failedGames,
     remainingDirty,
     hasMore: remainingDirty > 0,
+    nextCursor,
     dbTouched: true,
   };
+}
+
+/** Best-effort flush helper used by admin listings before SQL sorting by view count. */
+export async function flushDirtyWatchStatsForAdminBestEffort(
+  db: DrizzleDB,
+  options: { limit?: number; transport?: CloudWatchStateTransport | null } = {},
+): Promise<void> {
+  try {
+    await flushDirtyWatchStateToPostgres(db, {
+      limit: options.limit ?? 50,
+      transport: options.transport,
+    });
+  } catch (error) {
+    console.warn(
+      "[watch-tracking] Opportunistic dirty flush failed:",
+      error instanceof Error ? error.message : String(error),
+    );
+  }
 }
 
 /**
@@ -863,17 +994,10 @@ export async function getGameWatchStatsMap(
   if (uniqueIds.length === 0) return map;
 
   if (options.flushDirty !== false) {
-    try {
-      await flushDirtyWatchStateToPostgres(db, {
-        limit: 50,
-        transport: options.transport,
-      });
-    } catch (error) {
-      console.warn(
-        "[watch-tracking] Opportunistic dirty flush failed:",
-        error instanceof Error ? error.message : String(error),
-      );
-    }
+    await flushDirtyWatchStatsForAdminBestEffort(db, {
+      limit: 50,
+      transport: options.transport,
+    });
   }
 
   const rows = await db
@@ -922,7 +1046,12 @@ export async function purgeCloudWatchDataForDeletedAccount(
   const transport = options.transport !== undefined
     ? options.transport
     : resolveCloudWatchStateTransport();
-  if (!transport) return;
+  if (!transport) {
+    if (options.throwOnError) {
+      throw new Error("Cloud watch state transport is not configured; keeping watch_state erasure pending");
+    }
+    return;
+  }
   try {
     await transport.deleteUserWatchData(userId);
   } catch (error) {

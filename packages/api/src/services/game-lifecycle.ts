@@ -82,6 +82,7 @@ import { appendGameEvents } from "./game-events.js";
 import { getGameWatchState, type GameWatchState } from "./game-watch-state.js";
 import { tryRefreshGameWatchStateSummary } from "./game-watch-state-summary.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
+import { registerWatchableGameBestEffort } from "./watch-tracking.js";
 import {
   assertOwnerActive,
   GameOwnerTransitionError,
@@ -746,10 +747,12 @@ async function startGameWithOwner(
     return {};
   }
   if (game.gameKind === "werewolf") {
+    void registerWatchableGameBestEffort(gameId, "werewolf");
     await startWerewolfRuntime(db, gameId, ownerEpoch);
     return {};
   }
   if (game.gameKind !== "influence") return { error: "Unsupported game kind" };
+  void registerWatchableGameBestEffort(gameId, "influence");
 
   // Load players
   const players = await db

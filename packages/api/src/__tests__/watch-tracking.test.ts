@@ -16,6 +16,7 @@ import { deleteAccount } from "../services/account-deletion.js";
 import { processAccountDeletionTask } from "../services/account-deletion-worker.js";
 import {
   setCloudWatchStateTransportForTests,
+  WatchBatchReadIncompleteError,
   type CloudDirtyWatchGame,
   type CloudMomentReactionRecord,
   type CloudWatchGameStats,
@@ -24,6 +25,7 @@ import {
 import {
   clearVerifiedWatchGameCacheForTests,
   flushDirtyWatchStateToPostgres,
+  registerWatchableGameBestEffort,
 } from "../services/watch-tracking.js";
 import {
   createMemoryPublicProjectionStore,
@@ -358,6 +360,18 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
       listDirtyGames: async () => [...dirtyEntries],
       readGameStats: async (id) => cloudStats.get(id) ?? null,
       listGameReactions: async (id) => cloudReactions.get(id) ?? [],
+      listDirtyGameReactionsPage: async (id) => ({
+        items: [...(cloudReactions.get(id) ?? [])],
+        hasMore: false,
+      }),
+      clearDirtyGameReactionIfUnchanged: async (id, cueHash, viewerKeyHash) => {
+        const list = cloudReactions.get(id) ?? [];
+        cloudReactions.set(
+          id,
+          list.filter((r) => !(r.cueHash === cueHash && r.viewerKeyHash === viewerKeyHash)),
+        );
+        return true;
+      },
       clearDirtyGameIfUnchanged: async (id) => {
         cleared.push(id);
         return true;
@@ -377,21 +391,24 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
       flushedReactions: 0,
       skippedMissingGames: 0,
       clearedGames: 0,
+      failedGames: 0,
       remainingDirty: 0,
       hasMore: false,
+      nextCursor: null,
       dbTouched: false,
     });
 
     // Populate one existing game + one missing game ID to prove FK-safe skipping
     dirtyEntries.push(
-      { gameId: game.id, dirtyAtMs: 5_000, dirtyRevision: 2, hasViews: true, hasReactions: true },
-      { gameId: "missing-game-id", dirtyAtMs: 5_000, dirtyRevision: 1, hasViews: true, hasReactions: false },
+      { gameId: game.id, dirtyAtMs: 5_000, dirtyRevision: 2, dirtyToken: "tok-g", hasViews: true, hasReactions: true },
+      { gameId: "missing-game-id", dirtyAtMs: 5_000, dirtyRevision: 1, dirtyToken: "tok-m", hasViews: true, hasReactions: false },
     );
     cloudStats.set(game.id, {
       gameId: game.id,
       viewCount: 17,
       upReactionCount: 3,
       downReactionCount: 1,
+      statsVersion: 4,
       updatedAtMs: 5_000,
     });
     cloudReactions.set(game.id, [
@@ -413,6 +430,7 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
         playbackMode: "replay",
         firstReactedAtMs: 4_800,
         updatedAtMs: 5_000,
+        version: 1,
       },
     ]);
 
@@ -474,6 +492,8 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
       listDirtyGames: async () => [],
       readGameStats: async () => null,
       listGameReactions: async () => [],
+      listDirtyGameReactionsPage: async () => ({ items: [], hasMore: false }),
+      clearDirtyGameReactionIfUnchanged: async () => true,
       clearDirtyGameIfUnchanged: async () => true,
       deleteOrphanGameWatchData: async () => {},
       isUserDeleted: async () => false,
@@ -631,6 +651,8 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
           listDirtyGames: async () => [],
           readGameStats: async () => null,
           listGameReactions: async () => [],
+          listDirtyGameReactionsPage: async () => ({ items: [], hasMore: false }),
+          clearDirtyGameReactionIfUnchanged: async () => true,
           clearDirtyGameIfUnchanged: async () => true,
           deleteOrphanGameWatchData: async () => {},
           isUserDeleted: async (uid: string) => uid === userId,
@@ -725,29 +747,37 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
         putUserProgress: async () => ({ saved: true }),
         recordUniqueView: async () => ({ counted: true }),
         recordMomentReaction: async () => ({ sentiment: "up", tapCount: 1 }),
-        listDirtyGames: async () => [{ gameId: game.id, dirtyAtMs: 7_000, dirtyRevision: 1, hasViews: false, hasReactions: true }],
-        readGameStats: async () => null,
-        listGameReactions: async () => [
-          {
-            gameId: game.id,
-            gameKind: "influence",
-            cueHash: "race-cue",
-            viewerKeyHash: "race-viewer",
-            userId,
-            cueKey: "r2:speech:1",
-            previousCueKey: null,
-            sentiment: "up",
-            tapCount: 2,
-            elapsedMs: 500,
-            cueDurationMs: 4000,
-            boundaryDistanceMs: 500,
-            activePart: "speech",
-            audience: null,
-            playbackMode: "replay",
-            firstReactedAtMs: 6_500,
-            updatedAtMs: 7_000,
-          },
+        listDirtyGames: async () => [
+          { gameId: game.id, dirtyAtMs: 7_000, dirtyRevision: 1, dirtyToken: "tok-race", hasViews: false, hasReactions: true },
         ],
+        readGameStats: async () => null,
+        listGameReactions: async () => [],
+        listDirtyGameReactionsPage: async () => ({
+          items: [
+            {
+              gameId: game.id,
+              gameKind: "influence",
+              cueHash: "race-cue",
+              viewerKeyHash: "race-viewer",
+              userId,
+              cueKey: "r2:speech:1",
+              previousCueKey: null,
+              sentiment: "up",
+              tapCount: 2,
+              elapsedMs: 500,
+              cueDurationMs: 4000,
+              boundaryDistanceMs: 500,
+              activePart: "speech",
+              audience: null,
+              playbackMode: "replay",
+              firstReactedAtMs: 6_500,
+              updatedAtMs: 7_000,
+              version: 1,
+            },
+          ],
+          hasMore: false,
+        }),
+        clearDirtyGameReactionIfUnchanged: async () => true,
         clearDirtyGameIfUnchanged: async () => true,
         deleteOrphanGameWatchData: async () => {},
         isUserDeleted: async () => false,
@@ -830,122 +860,111 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
     });
     expect(existingRes.status).toBe(200);
 
-    // Incremental flush skips reactions older than committed watermark - 60s.
+    // Delta reaction flush processes ONLY pending DIRTY_REACTIONS pages without scanning lifetime history.
     const flushGame = await insertGame("influence");
-    const flush1 = await flushDirtyWatchStateToPostgres(db, {
-      transport: {
-        readUserProgress: async () => null,
-        readUserProgressBatch: async () => ({}),
-        putUserProgress: async () => ({ saved: true }),
-        recordUniqueView: async () => ({ counted: true }),
-        recordMomentReaction: async () => ({ sentiment: "up", tapCount: 1 }),
-        listDirtyGames: async () => [{ gameId: flushGame.id, dirtyAtMs: 500_000, dirtyRevision: 2, hasViews: false, hasReactions: true }],
-        readGameStats: async () => null,
-        listGameReactions: async () => [
-          {
-            gameId: flushGame.id,
-            gameKind: "influence",
-            cueHash: "old-cue",
-            viewerKeyHash: "v1",
-            userId: null,
-            cueKey: "r1:old",
-            previousCueKey: null,
-            sentiment: "up",
-            tapCount: 1,
-            elapsedMs: 100,
-            cueDurationMs: 4000,
-            boundaryDistanceMs: 100,
-            activePart: "speech",
-            audience: null,
-            playbackMode: "replay",
-            firstReactedAtMs: 100_000,
-            updatedAtMs: 100_000,
-          },
-          {
-            gameId: flushGame.id,
-            gameKind: "influence",
-            cueHash: "new-cue",
-            viewerKeyHash: "v1",
-            userId: null,
-            cueKey: "r2:new",
-            previousCueKey: null,
-            sentiment: "up",
-            tapCount: 2,
-            elapsedMs: 200,
-            cueDurationMs: 4000,
-            boundaryDistanceMs: 200,
-            activePart: "speech",
-            audience: null,
-            playbackMode: "replay",
-            firstReactedAtMs: 500_000,
-            updatedAtMs: 500_000,
-          },
-        ],
-        clearDirtyGameIfUnchanged: async () => true,
-        deleteOrphanGameWatchData: async () => {},
-        isUserDeleted: async () => false,
-        deleteUserWatchData: async () => ({ deletedProgressCount: 0, anonymizedReactionCount: 0 }),
+    let fullHistoryScanCalls = 0;
+    const pendingDirtyReactions: CloudMomentReactionRecord[] = [
+      {
+        gameId: flushGame.id,
+        gameKind: "influence",
+        cueHash: "old-cue",
+        viewerKeyHash: "v1",
+        userId: null,
+        cueKey: "r1:old",
+        previousCueKey: null,
+        sentiment: "up",
+        tapCount: 1,
+        elapsedMs: 100,
+        cueDurationMs: 4000,
+        boundaryDistanceMs: 100,
+        activePart: "speech",
+        audience: null,
+        playbackMode: "replay",
+        firstReactedAtMs: 100_000,
+        updatedAtMs: 100_000,
+        version: 1,
       },
+      {
+        gameId: flushGame.id,
+        gameKind: "influence",
+        cueHash: "new-cue",
+        viewerKeyHash: "v1",
+        userId: null,
+        cueKey: "r2:new",
+        previousCueKey: null,
+        sentiment: "up",
+        tapCount: 2,
+        elapsedMs: 200,
+        cueDurationMs: 4000,
+        boundaryDistanceMs: 200,
+        activePart: "speech",
+        audience: null,
+        playbackMode: "replay",
+        firstReactedAtMs: 500_000,
+        updatedAtMs: 500_000,
+        version: 1,
+      },
+    ];
+    const makeDeltaTransport = (): CloudWatchStateTransport => ({
+      readUserProgress: async () => null,
+      readUserProgressBatch: async () => ({}),
+      putUserProgress: async () => ({ saved: true }),
+      recordUniqueView: async () => ({ counted: true }),
+      recordMomentReaction: async () => ({ sentiment: "up", tapCount: 1 }),
+      listDirtyGames: async () => [
+        { gameId: flushGame.id, dirtyAtMs: 700_000, dirtyRevision: 3, dirtyToken: "tok-delta", hasViews: false, hasReactions: true },
+      ],
+      readGameStats: async () => null,
+      listGameReactions: async () => {
+        fullHistoryScanCalls++;
+        return [];
+      },
+      listDirtyGameReactionsPage: async () => ({
+        items: [...pendingDirtyReactions],
+        hasMore: false,
+      }),
+      clearDirtyGameReactionIfUnchanged: async (_gid, cueHash, viewerKeyHash, version) => {
+        const idx = pendingDirtyReactions.findIndex(
+          (r) => r.cueHash === cueHash && r.viewerKeyHash === viewerKeyHash && r.version <= version,
+        );
+        if (idx >= 0) pendingDirtyReactions.splice(idx, 1);
+        return true;
+      },
+      clearDirtyGameIfUnchanged: async () => true,
+      deleteOrphanGameWatchData: async () => {},
+      isUserDeleted: async () => false,
+      deleteUserWatchData: async () => ({ deletedProgressCount: 0, anonymizedReactionCount: 0 }),
     });
-    expect(flush1.flushedReactions).toBe(2);
 
-    // Second flush with only 1 newer reaction skips the historical 100_000ms row.
-    const flush2 = await flushDirtyWatchStateToPostgres(db, {
-      transport: {
-        readUserProgress: async () => null,
-        readUserProgressBatch: async () => ({}),
-        putUserProgress: async () => ({ saved: true }),
-        recordUniqueView: async () => ({ counted: true }),
-        recordMomentReaction: async () => ({ sentiment: "up", tapCount: 1 }),
-        listDirtyGames: async () => [{ gameId: flushGame.id, dirtyAtMs: 700_000, dirtyRevision: 3, hasViews: false, hasReactions: true }],
-        readGameStats: async () => null,
-        listGameReactions: async () => [
-          {
-            gameId: flushGame.id,
-            gameKind: "influence",
-            cueHash: "old-cue",
-            viewerKeyHash: "v1",
-            userId: null,
-            cueKey: "r1:old",
-            previousCueKey: null,
-            sentiment: "up",
-            tapCount: 1,
-            elapsedMs: 100,
-            cueDurationMs: 4000,
-            boundaryDistanceMs: 100,
-            activePart: "speech",
-            audience: null,
-            playbackMode: "replay",
-            firstReactedAtMs: 100_000,
-            updatedAtMs: 100_000,
-          },
-          {
-            gameId: flushGame.id,
-            gameKind: "influence",
-            cueHash: "newest-cue",
-            viewerKeyHash: "v1",
-            userId: null,
-            cueKey: "r3:newest",
-            previousCueKey: null,
-            sentiment: "down",
-            tapCount: 1,
-            elapsedMs: 300,
-            cueDurationMs: 4000,
-            boundaryDistanceMs: 300,
-            activePart: "speech",
-            audience: null,
-            playbackMode: "replay",
-            firstReactedAtMs: 700_000,
-            updatedAtMs: 700_000,
-          },
-        ],
-        clearDirtyGameIfUnchanged: async () => true,
-        deleteOrphanGameWatchData: async () => {},
-        isUserDeleted: async () => false,
-        deleteUserWatchData: async () => ({ deletedProgressCount: 0, anonymizedReactionCount: 0 }),
-      },
+    const flush1 = await flushDirtyWatchStateToPostgres(db, { transport: makeDeltaTransport() });
+    expect(flush1.flushedReactions).toBe(2);
+    expect(pendingDirtyReactions).toHaveLength(0);
+    expect(fullHistoryScanCalls).toBe(0);
+
+    // Second flush with only 1 new delta reaction processes ONLY that 1 row (never rescans historical rows).
+    pendingDirtyReactions.push({
+      gameId: flushGame.id,
+      gameKind: "influence",
+      cueHash: "newest-cue",
+      viewerKeyHash: "v1",
+      userId: null,
+      cueKey: "r3:newest",
+      previousCueKey: null,
+      sentiment: "down",
+      tapCount: 1,
+      elapsedMs: 300,
+      cueDurationMs: 4000,
+      boundaryDistanceMs: 300,
+      activePart: "speech",
+      audience: null,
+      playbackMode: "replay",
+      firstReactedAtMs: 700_000,
+      updatedAtMs: 700_000,
+      version: 1,
     });
+    const flush2 = await flushDirtyWatchStateToPostgres(db, { transport: makeDeltaTransport() });
     expect(flush2.flushedReactions).toBe(1);
+    expect(fullHistoryScanCalls).toBe(0);
   });
 
   test("rotating User-Agent cannot bypass view dedupe or cue cap, and forged gameIds are rejected before cloud writes", async () => {
@@ -971,6 +990,8 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
       listDirtyGames: async () => [],
       readGameStats: async () => null,
       listGameReactions: async () => [],
+      listDirtyGameReactionsPage: async () => ({ items: [], hasMore: false }),
+      clearDirtyGameReactionIfUnchanged: async () => true,
       clearDirtyGameIfUnchanged: async () => true,
       deleteOrphanGameWatchData: async () => {},
       isUserDeleted: async () => false,
@@ -1092,6 +1113,7 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
         gameId: gid,
         dirtyAtMs: 10_000 + i,
         dirtyRevision: 1,
+        dirtyToken: `tok-${i}`,
         hasViews: true,
         hasReactions: false,
       });
@@ -1103,9 +1125,15 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
       putUserProgress: async () => ({ saved: true }),
       recordUniqueView: async () => ({ counted: true }),
       recordMomentReaction: async () => ({ sentiment: "up", tapCount: 1 }),
-      listDirtyGames: async (limit = 50) => [...dirtyBacklog.values()].slice(0, limit),
+      listDirtyGames: async (limit = 50, afterGameId) => {
+        const sorted = [...dirtyBacklog.values()].sort((a, b) => a.gameId.localeCompare(b.gameId));
+        const filtered = afterGameId ? sorted.filter((g) => g.gameId > afterGameId) : sorted;
+        return filtered.slice(0, limit);
+      },
       readGameStats: async () => null,
       listGameReactions: async () => [],
+      listDirtyGameReactionsPage: async () => ({ items: [], hasMore: false }),
+      clearDirtyGameReactionIfUnchanged: async () => true,
       clearDirtyGameIfUnchanged: async (id) => dirtyBacklog.delete(id),
       deleteOrphanGameWatchData: async () => {},
       isUserDeleted: async () => false,
@@ -1265,5 +1293,433 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
     });
     expect(okRes.status).toBe(200);
     expect(await okRes.json()).toEqual({ counted: true });
+  });
+
+  test("out-of-order flushes cannot regress stats totals and delayed higher-version reaction retries still apply", async () => {
+    const game = await insertGame("influence");
+
+    const baseTransport = (
+      stats: CloudWatchGameStats,
+      dirtyReactions: CloudMomentReactionRecord[],
+    ): CloudWatchStateTransport => ({
+      readUserProgress: async () => null,
+      readUserProgressBatch: async () => ({}),
+      putUserProgress: async () => ({ saved: true }),
+      recordUniqueView: async () => ({ counted: true }),
+      recordMomentReaction: async () => ({ sentiment: "up", tapCount: 1 }),
+      listDirtyGames: async () => [
+        {
+          gameId: game.id,
+          dirtyAtMs: stats.updatedAtMs,
+          dirtyRevision: 1,
+          dirtyToken: `tok-${stats.statsVersion}`,
+          hasViews: true,
+          hasReactions: dirtyReactions.length > 0,
+        },
+      ],
+      readGameStats: async () => stats,
+      listGameReactions: async () => [],
+      listDirtyGameReactionsPage: async () => ({ items: dirtyReactions, hasMore: false }),
+      clearDirtyGameReactionIfUnchanged: async () => true,
+      clearDirtyGameIfUnchanged: async () => true,
+      deleteOrphanGameWatchData: async () => {},
+      isUserDeleted: async () => false,
+      deleteUserWatchData: async () => ({ deletedProgressCount: 0, anonymizedReactionCount: 0 }),
+    });
+
+    // Newer flush (statsVersion=2 after sentiment flip up->down) commits first.
+    await flushDirtyWatchStateToPostgres(db, {
+      transport: baseTransport(
+        {
+          gameId: game.id,
+          viewCount: 3,
+          upReactionCount: 0,
+          downReactionCount: 1,
+          statsVersion: 2,
+          updatedAtMs: 20_000,
+        },
+        [
+          {
+            gameId: game.id,
+            gameKind: "influence",
+            cueHash: "ch-retry",
+            viewerKeyHash: "vh-retry",
+            userId: null,
+            cueKey: "r1:1",
+            previousCueKey: null,
+            sentiment: "up",
+            tapCount: 1,
+            elapsedMs: 200,
+            cueDurationMs: 4000,
+            boundaryDistanceMs: 200,
+            activePart: "speech",
+            audience: null,
+            playbackMode: "replay",
+            firstReactedAtMs: 19_000,
+            updatedAtMs: 20_000,
+            version: 1,
+          },
+        ],
+      ),
+    });
+
+    // Stale older flush (statsVersion=1, up=1/down=0) commits later -> MUST NOT overwrite totals or updatedAt.
+    await flushDirtyWatchStateToPostgres(db, {
+      transport: baseTransport(
+        {
+          gameId: game.id,
+          viewCount: 3,
+          upReactionCount: 1,
+          downReactionCount: 0,
+          statsVersion: 1,
+          updatedAtMs: 10_000,
+        },
+        [],
+      ),
+    });
+
+    const [statsRow] = await db
+      .select()
+      .from(schema.gameWatchStats)
+      .where(eq(schema.gameWatchStats.gameId, game.id));
+    expect(statsRow?.upReactionCount).toBe(0);
+    expect(statsRow?.downReactionCount).toBe(1);
+    expect(statsRow?.statsVersion).toBe(2);
+    expect(statsRow?.updatedAt).toBe(new Date(20_000).toISOString());
+
+    // Delayed reaction retry commits version=2 even with an earlier wall-clock updatedAtMs (18_000 < 20_000).
+    await flushDirtyWatchStateToPostgres(db, {
+      transport: baseTransport(
+        {
+          gameId: game.id,
+          viewCount: 3,
+          upReactionCount: 0,
+          downReactionCount: 1,
+          statsVersion: 2,
+          updatedAtMs: 20_000,
+        },
+        [
+          {
+            gameId: game.id,
+            gameKind: "influence",
+            cueHash: "ch-retry",
+            viewerKeyHash: "vh-retry",
+            userId: null,
+            cueKey: "r1:1",
+            previousCueKey: null,
+            sentiment: "down",
+            tapCount: 3,
+            elapsedMs: 450,
+            cueDurationMs: 4000,
+            boundaryDistanceMs: 450,
+            activePart: "speech",
+            audience: null,
+            playbackMode: "replay",
+            firstReactedAtMs: 19_000,
+            updatedAtMs: 18_000,
+            version: 2,
+          },
+        ],
+      ),
+    });
+
+    const [reactionRow] = await db
+      .select()
+      .from(schema.watchMomentReactions)
+      .where(eq(schema.watchMomentReactions.gameId, game.id));
+    expect(reactionRow?.sentiment).toBe("down");
+    expect(reactionRow?.tapCount).toBe(3);
+    expect(reactionRow?.cloudVersion).toBe(2);
+  });
+
+  test("a permanently failing first game cannot starve healthy games across paginated flush continuations", async () => {
+    const poisonedId = "000-poison-game";
+    const healthyGame1 = await insertGame("influence");
+    const healthyGame2 = await insertGame("influence");
+    const dirtyBacklog = new Map<string, CloudDirtyWatchGame>([
+      [
+        poisonedId,
+        {
+          gameId: poisonedId,
+          dirtyAtMs: 1_000,
+          dirtyRevision: 1,
+          dirtyToken: "tok-poison",
+          hasViews: true,
+          hasReactions: false,
+        },
+      ],
+      [
+        `100-${healthyGame1.id}`,
+        {
+          gameId: healthyGame1.id,
+          dirtyAtMs: 2_000,
+          dirtyRevision: 1,
+          dirtyToken: "tok-h1",
+          hasViews: true,
+          hasReactions: false,
+        },
+      ],
+      [
+        `200-${healthyGame2.id}`,
+        {
+          gameId: healthyGame2.id,
+          dirtyAtMs: 3_000,
+          dirtyRevision: 1,
+          dirtyToken: "tok-h2",
+          hasViews: true,
+          hasReactions: false,
+        },
+      ],
+    ]);
+    // Insert poisonedId into games table so it exercises readGameStats failure rather than orphan cleanup.
+    await db.insert(schema.games).values({
+      id: poisonedId,
+      slug: "poison-game",
+      gameKind: "influence",
+      status: "completed",
+      config: "{}",
+      minPlayers: 4,
+      maxPlayers: 4,
+    });
+
+    const sortedAll = () => [...dirtyBacklog.values()].sort((a, b) => a.gameId.localeCompare(b.gameId));
+    const transport: CloudWatchStateTransport = {
+      readUserProgress: async () => null,
+      readUserProgressBatch: async () => ({}),
+      putUserProgress: async () => ({ saved: true }),
+      recordUniqueView: async () => ({ counted: true }),
+      recordMomentReaction: async () => ({ sentiment: "up", tapCount: 1 }),
+      listDirtyGames: async (limit = 50, afterGameId) => {
+        const list = sortedAll();
+        const filtered = afterGameId ? list.filter((entry) => entry.gameId > afterGameId) : list;
+        return filtered.slice(0, limit);
+      },
+      readGameStats: async (gid) => {
+        if (gid === poisonedId) {
+          throw new Error("Simulated permanent DynamoDB read failure on poison game");
+        }
+        return {
+          gameId: gid,
+          viewCount: 9,
+          upReactionCount: 0,
+          downReactionCount: 0,
+          statsVersion: 1,
+          updatedAtMs: 5_000,
+        };
+      },
+      listGameReactions: async () => [],
+      listDirtyGameReactionsPage: async () => ({ items: [], hasMore: false }),
+      clearDirtyGameReactionIfUnchanged: async () => true,
+      clearDirtyGameIfUnchanged: async (gid) => {
+        for (const [key, entry] of dirtyBacklog.entries()) {
+          if (entry.gameId === gid) {
+            dirtyBacklog.delete(key);
+            return true;
+          }
+        }
+        return false;
+      },
+      deleteOrphanGameWatchData: async () => {},
+      isUserDeleted: async () => false,
+      deleteUserWatchData: async () => ({ deletedProgressCount: 0, anonymizedReactionCount: 0 }),
+    };
+
+    // Pass 1 with limit=2 encounters poisonedId (fails) + first healthy game (succeeds) and returns nextCursor.
+    const pass1 = await flushDirtyWatchStateToPostgres(db, { limit: 2, transport });
+    expect(pass1.failedGames).toBe(1);
+    expect(pass1.clearedGames).toBe(1);
+    expect(pass1.hasMore).toBe(true);
+    expect(pass1.nextCursor).not.toBeNull();
+
+    // Pass 2 advances past nextCursor and flushes the remaining healthy game despite poisonedId staying dirty.
+    const pass2 = await flushDirtyWatchStateToPostgres(db, {
+      limit: 2,
+      afterGameId: pass1.nextCursor,
+      transport,
+    });
+    expect(pass2.failedGames).toBe(0);
+    expect(pass2.clearedGames).toBe(1);
+    expect(pass2.nextCursor).toBeNull();
+
+    const [s1] = await db.select().from(schema.gameWatchStats).where(eq(schema.gameWatchStats.gameId, healthyGame1.id));
+    const [s2] = await db.select().from(schema.gameWatchStats).where(eq(schema.gameWatchStats.gameId, healthyGame2.id));
+    expect(s1?.viewCount).toBe(9);
+    expect(s2?.viewCount).toBe(9);
+  });
+
+  test("unconfigured worker keeps cloud watch_state deletion task pending, batch read incomplete returns 503, mismatched gameKind fails in Postgres, and cold live games use durable eligibility", async () => {
+    const influenceGame = await insertGame("influence");
+    const liveWerewolfId = randomUUID();
+    await db.insert(schema.games).values({
+      id: liveWerewolfId,
+      slug: `live-wolf-${liveWerewolfId.slice(0, 6)}`,
+      gameKind: "werewolf",
+      status: "in_progress",
+      config: "{}",
+      minPlayers: 6,
+      maxPlayers: 6,
+    });
+    const userId = await insertUser();
+    const token = await createSessionToken(userId, { roles: ["gamer"], permissions: [] });
+    const ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0";
+
+    // (1) SA-01: PostgreSQL fallback rejects mismatched gameKind on progress, view, and reaction.
+    const pgApp = createWatchRoutes(db);
+    const badProgress = await pgApp.request(`/api/watch/progress/${influenceGame.id}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ gameKind: "werewolf", cueKey: "w1", elapsedMs: 1000, updatedAtMs: Date.now() }),
+    });
+    expect(await badProgress.json()).toEqual({ ok: true, saved: false });
+
+    const badView = await pgApp.request("/api/watch/view", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "User-Agent": ua, "cloudfront-viewer-address": "203.0.113.91:40000" },
+      body: JSON.stringify({ gameId: influenceGame.id, gameKind: "werewolf", activeSeconds: 20, playbackMode: "replay" }),
+    });
+    expect(await badView.json()).toEqual({ counted: false, reason: "missing_game" });
+
+    const badReaction = await pgApp.request("/api/watch/moment-reaction", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "User-Agent": ua, "cloudfront-viewer-address": "203.0.113.91:40000" },
+      body: JSON.stringify({
+        gameId: influenceGame.id,
+        gameKind: "werewolf",
+        cueKey: "r1:1",
+        sentiment: "up",
+        tapCount: 1,
+        elapsedMs: 100,
+        activePart: "speech",
+        playbackMode: "replay",
+      }),
+    });
+    expect(await badReaction.json()).toEqual({ recorded: false, reason: "missing_game" });
+
+    // (2) AC-01 & SF-07: Durable DynamoDB live-game marker verifies in-progress games on a cold API instance;
+    // incomplete BatchGetItem returns HTTP 503 with Retry-After instead of empty 200.
+    const markedGames = new Map<string, string>();
+    const cloudTransport: CloudWatchStateTransport = {
+      readUserProgress: async () => null,
+      readUserProgressBatch: async () => {
+        throw new WatchBatchReadIncompleteError(2);
+      },
+      putUserProgress: async () => ({ saved: true }),
+      recordUniqueView: async () => ({ counted: true }),
+      recordMomentReaction: async (rec) => ({ sentiment: rec.sentiment, tapCount: rec.tapCount }),
+      listDirtyGames: async () => [],
+      readGameStats: async () => null,
+      listGameReactions: async () => [],
+      listDirtyGameReactionsPage: async () => ({ items: [], hasMore: false }),
+      clearDirtyGameReactionIfUnchanged: async () => true,
+      clearDirtyGameIfUnchanged: async () => true,
+      deleteOrphanGameWatchData: async () => {},
+      markWatchableGame: async (gid, kind) => {
+        markedGames.set(gid, kind);
+      },
+      isWatchableGameMarked: async (gid, kind) => markedGames.get(gid) === kind,
+      isUserDeleted: async () => false,
+      deleteUserWatchData: async () => ({ deletedProgressCount: 0, anonymizedReactionCount: 0 }),
+    };
+    setCloudWatchStateTransportForTests(cloudTransport);
+    clearVerifiedWatchGameCacheForTests();
+    await registerWatchableGameBestEffort(liveWerewolfId, "werewolf");
+    // Simulate routing to a second cold Lambda instance with an empty in-memory cache and cold DB controller.
+    clearVerifiedWatchGameCacheForTests();
+    const coldApp = createWatchRoutes(db, {
+      isDatabaseWarm: () => false,
+      projectionStore: createMemoryPublicProjectionStore(),
+    });
+    const liveViewRes = await coldApp.request("/api/watch/view", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "User-Agent": ua, "cloudfront-viewer-address": "203.0.113.92:40000" },
+      body: JSON.stringify({ gameId: liveWerewolfId, gameKind: "werewolf", activeSeconds: 20, playbackMode: "live" }),
+    });
+    expect(liveViewRes.status).toBe(200);
+    expect(await liveViewRes.json()).toEqual({ counted: true });
+
+    const incompleteBatchRes = await coldApp.request("/api/watch/progress/batch", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ gameIds: [liveWerewolfId] }),
+    });
+    expect(incompleteBatchRes.status).toBe(503);
+    expect(incompleteBatchRes.headers.get("Retry-After")).toBe("1");
+
+    // (3) SF-06: Cloud-configured producer enqueues watch_state task; unconfigured worker MUST fail closed and keep it pending.
+    const cloudDeletedUser = await insertUser();
+    await deleteAccount(db, cloudDeletedUser);
+    const createdTasks = await db
+      .select()
+      .from(schema.accountDeletionTasks)
+      .where(eq(schema.accountDeletionTasks.userId, cloudDeletedUser));
+    const watchTask = createdTasks.find((t) => t.provider === "watch_state");
+    expect(watchTask).toBeDefined();
+    expect(watchTask?.completedAt).toBeNull();
+
+    // Remove cloud transport on worker -> default eraseProviderAccount must NOT mark watch_state completed.
+    setCloudWatchStateTransportForTests(null);
+    // Delete the sibling posthog task so processAccountDeletionTask claims watch_state deterministically.
+    await db
+      .delete(schema.accountDeletionTasks)
+      .where(eq(schema.accountDeletionTasks.provider, "posthog"));
+    expect(await processAccountDeletionTask(db)).toBe(true);
+    const [afterUnconfiguredWorker] = await db
+      .select()
+      .from(schema.accountDeletionTasks)
+      .where(eq(schema.accountDeletionTasks.id, watchTask!.id));
+    expect(afterUnconfiguredWorker?.completedAt).toBeNull();
+    expect(afterUnconfiguredWorker?.attempts).toBe(1);
+    expect(afterUnconfiguredWorker?.lastError).toBe("provider_cleanup_failed");
+  });
+
+  test("GET /api/admin/werewolf?sort=most_watched ranks games older than the newest 100 before pagination", async () => {
+    await seedRBAC(db);
+    const adminId = await insertUser(randomUUID(), ["admin"]);
+    const adminToken = await createSessionToken(adminId, {
+      roles: ["admin"],
+      permissions: ["view_admin"],
+    });
+
+    // Insert 101 Werewolf games; the oldest game has the highest viewCount (42).
+    const baseMs = Date.UTC(2026, 0, 1, 0, 0, 0);
+    const oldestId = randomUUID();
+    const rows = Array.from({ length: 101 }, (_, idx) => {
+      const id = idx === 0 ? oldestId : randomUUID();
+      return {
+        id,
+        slug: `wolf-rank-${String(idx).padStart(3, "0")}`,
+        gameKind: "werewolf" as const,
+        status: "completed" as const,
+        config: "{}",
+        minPlayers: 6,
+        maxPlayers: 6,
+        createdAt: new Date(baseMs + idx * 60_000).toISOString(),
+      };
+    });
+    await db.insert(schema.games).values(rows);
+    await db.insert(schema.gameWatchStats).values({
+      gameId: oldestId,
+      viewCount: 42,
+      upReactionCount: 5,
+      downReactionCount: 0,
+      statsVersion: 1,
+    });
+
+    const wolfAdminApp = createWerewolfAdminRoutes(db);
+    const newestRes = await wolfAdminApp.request("/api/admin/werewolf?sort=newest", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    expect(newestRes.status).toBe(200);
+    const newestRows = (await newestRes.json()) as Array<{ id: string; viewCount: number }>;
+    expect(newestRows).toHaveLength(100);
+    expect(newestRows.some((r) => r.id === oldestId)).toBe(false);
+
+    const mostWatchedRes = await wolfAdminApp.request("/api/admin/werewolf?sort=most_watched", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    expect(mostWatchedRes.status).toBe(200);
+    const mostWatchedRows = (await mostWatchedRes.json()) as Array<{ id: string; viewCount: number }>;
+    expect(mostWatchedRows).toHaveLength(100);
+    expect(mostWatchedRows[0]).toMatchObject({ id: oldestId, viewCount: 42 });
   });
 });

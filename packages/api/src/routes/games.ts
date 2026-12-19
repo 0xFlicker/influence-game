@@ -19,6 +19,7 @@ import { enabledGameKinds } from "@influence/engine/game-availability";
 import { createEpisodeRoutes } from "./episodes.js";
 import { readEpisodePresentations } from "../services/episode-presentation.js";
 import { purgeGameMemoryIndex } from "../services/game-memory-index.js";
+import { registerWatchableGameBestEffort } from "../services/watch-tracking.js";
 import {
   DEFAULT_VISUAL_IMAGE_MODEL,
   parseVisualFallbackImageModelId,
@@ -256,6 +257,9 @@ export async function buildInfluenceGameDetailProjection(
     completedAt: game.endedAt ?? undefined,
   };
   const shouldCache = !episode || (episode.status !== "queued" && episode.status !== "generating");
+  if (game.status === "in_progress" || game.status === "suspended") {
+    await registerWatchableGameBestEffort(game.id, "influence");
+  }
   return { payload: detail, shouldCache };
 }
 
@@ -973,6 +977,7 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
       gameSlug: game.slug,
       seasonId: game.seasonId,
     });
+    await registerWatchableGameBestEffort(gameId, "influence");
 
     return c.json({ status: "in_progress", players: currentPlayers.length });
   });

@@ -4,6 +4,7 @@ import {
   createAwsSigV4WatchStateTransport,
   isCloudWatchStateActive,
   setCloudWatchStateTransportForTests,
+  WatchBatchReadIncompleteError,
   WatchReactionCapExceededError,
   WatchUserDeletedError,
 } from "../lib/aws-dynamodb-watch-state.js";
@@ -20,6 +21,7 @@ type DdbItem = Record<string, DdbAttr>;
 function createFakeDynamoFetch(
   options: {
     failFirstBatchOnce?: boolean;
+    alwaysLeaveUnprocessedBatchKey?: boolean;
     injectConflictOnFirstTransact?: boolean;
     onBeforeFirstTransact?: (store: Map<string, DdbItem>) => void;
     failFirstReactionAnonymizeOnce?: boolean;
@@ -54,6 +56,11 @@ function createFakeDynamoFetch(
       if (!existing) return false;
       return Number(existing.version?.N ?? NaN) === Number(vals[":expectedVersion"]?.N ?? NaN);
     }
+    if (cond.includes("#version <= :flushedVersion")) {
+      if (!existing) return true;
+      if (existing.version === undefined) return true;
+      return Number(existing.version.N ?? NaN) <= Number(vals[":flushedVersion"]?.N ?? NaN);
+    }
     if (cond.includes("updatedAtMs <= :updatedAtMs") && existing) {
       const existingTs = Number(existing.updatedAtMs?.N ?? 0);
       const incomingTs = Number(vals[":updatedAtMs"]?.N ?? 0);
@@ -64,11 +71,21 @@ function createFakeDynamoFetch(
       const maxCues = Number(vals[":maxCues"]?.N ?? 0);
       return current < maxCues;
     }
+    if (cond.includes("dirtyToken = :flushedDirtyToken")) {
+      if (!existing) return false;
+      return existing.dirtyToken?.S === vals[":flushedDirtyToken"]?.S;
+    }
     if (cond.includes("dirtyRevision = :flushedDirtyRevision")) {
       if (!existing) return false;
+      if (cond.includes("attribute_not_exists(dirtyToken)") && existing.dirtyToken !== undefined) {
+        return false;
+      }
       return Number(existing.dirtyRevision?.N ?? NaN) === Number(vals[":flushedDirtyRevision"]?.N ?? NaN);
     }
     if (cond.includes("dirtyAtMs <= :flushedDirtyAtMs") && existing) {
+      if (cond.includes("attribute_not_exists(dirtyToken)") && existing.dirtyToken !== undefined) {
+        return false;
+      }
       if (cond.includes("attribute_not_exists(dirtyRevision)") && existing.dirtyRevision !== undefined) {
         return false;
       }
@@ -90,6 +107,11 @@ function createFakeDynamoFetch(
     if (expr.includes("ADD viewCount :one")) {
       existing.viewCount = { N: String(Number(existing.viewCount?.N ?? 0) + Number(vals[":one"]?.N ?? 0)) };
     }
+    if (expr.includes("statsVersion :one")) {
+      existing.statsVersion = {
+        N: String(Number(existing.statsVersion?.N ?? 0) + Number(vals[":one"]?.N ?? 0)),
+      };
+    }
     if (expr.includes("ADD dirtyRevision :one")) {
       existing.dirtyRevision = {
         N: String(Number(existing.dirtyRevision?.N ?? 0) + Number(vals[":one"]?.N ?? 0)),
@@ -101,6 +123,7 @@ function createFakeDynamoFetch(
       };
     }
     if (vals[":capTtl"]) existing.ttl = vals[":capTtl"];
+    if (vals[":dirtyToken"]) existing.dirtyToken = vals[":dirtyToken"];
     if (expr.includes("ADD upReactionCount :upDelta, downReactionCount :downDelta")) {
       existing.upReactionCount = {
         N: String(Number(existing.upReactionCount?.N ?? 0) + Number(vals[":upDelta"]?.N ?? 0)),
@@ -240,6 +263,15 @@ function createFakeDynamoFetch(
       const reqItems = body.RequestItems as Record<string, { Keys: DdbItem[] }>;
       const tableName = Object.keys(reqItems)[0]!;
       const keys = reqItems[tableName]!.Keys;
+      if (options.alwaysLeaveUnprocessedBatchKey) {
+        return new Response(
+          JSON.stringify({
+            Responses: { [tableName]: [] },
+            UnprocessedKeys: { [tableName]: { Keys: keys } },
+          }),
+          { status: 200 },
+        );
+      }
       if (options.failFirstBatchOnce && !failedBatchOnce && keys.length > 1) {
         failedBatchOnce = true;
         const first = store.get(keyOf(keys[0]!));
@@ -288,11 +320,13 @@ function createFakeDynamoFetch(
         .sort((a, b) => (a.sk?.S ?? "").localeCompare(b.sk?.S ?? ""));
       const startKey = body.ExclusiveStartKey as DdbItem | undefined;
       const startIndex = startKey
-        ? allItems.findIndex((item) => item.sk?.S === startKey.sk?.S) + 1
+        ? allItems.findIndex((item) => (item.sk?.S ?? "") > (startKey.sk?.S ?? ""))
         : 0;
-      const pageSize = options.queryPageSize ?? allItems.length;
-      const pageItems = allItems.slice(startIndex, startIndex + Math.max(1, pageSize));
-      const hasMore = startIndex + pageItems.length < allItems.length;
+      const effectiveStart = startIndex === -1 ? allItems.length : startIndex;
+      const reqLimit = typeof body.Limit === "number" ? body.Limit : allItems.length;
+      const pageSize = Math.min(options.queryPageSize ?? allItems.length, reqLimit);
+      const pageItems = allItems.slice(effectiveStart, effectiveStart + Math.max(1, pageSize));
+      const hasMore = effectiveStart + pageItems.length < allItems.length;
       const lastItem = pageItems.at(-1);
       return new Response(
         JSON.stringify({
@@ -555,25 +589,56 @@ describe("DynamoDB watch state transport", () => {
       viewCount: 2,
       upReactionCount: 0,
       downReactionCount: 1,
+      statsVersion: 4,
       updatedAtMs: 3_000,
     });
 
     const dirty = await transport.listDirtyGames();
-    expect(dirty).toEqual([
-      { gameId: "g1", dirtyAtMs: 3_000, dirtyRevision: 5, hasViews: true, hasReactions: true },
-    ]);
+    expect(dirty).toHaveLength(1);
+    expect(dirty[0]).toMatchObject({
+      gameId: "g1",
+      dirtyAtMs: 3_000,
+      dirtyRevision: 5,
+      hasViews: true,
+      hasReactions: true,
+    });
+    const tokenAt5 = dirty[0]!.dirtyToken;
+    expect(typeof tokenAt5).toBe("string");
+    expect(tokenAt5!.length).toBeGreaterThan(8);
 
-    // Stale revision fails conditional delete even when a later write commits with an older/equal timestamp!
-    expect(await transport.clearDirtyGameIfUnchanged("g1", 3_000, 4)).toBe(false);
-    // Out-of-order late write with smaller timestamp (2_500 < 3_000) still bumps dirtyRevision -> 6.
+    // Stale token fails conditional delete even when a later write commits with an older/equal timestamp!
+    expect(await transport.clearDirtyGameIfUnchanged("g1", 3_000, 4, "stale-token")).toBe(false);
+    // Out-of-order late write with smaller timestamp (2_500 < 3_000) rotates dirtyToken and bumps dirtyRevision -> 6.
     expect(await transport.recordUniqueView("g1", "dedupe-late", 9999999, 2_500)).toEqual({ counted: true });
-    expect(await transport.clearDirtyGameIfUnchanged("g1", 3_000, 5)).toBe(false);
-    expect(await transport.clearDirtyGameIfUnchanged("g1", 2_500, 6)).toBe(true);
+    expect(await transport.clearDirtyGameIfUnchanged("g1", 3_000, 5, tokenAt5)).toBe(false);
+    const dirtyAt6 = (await transport.listDirtyGames())[0]!;
+    expect(dirtyAt6.dirtyRevision).toBe(6);
+    expect(dirtyAt6.dirtyToken).not.toBe(tokenAt5);
+    expect(await transport.clearDirtyGameIfUnchanged("g1", 2_500, 6, dirtyAt6.dirtyToken)).toBe(true);
+    expect(await transport.listDirtyGames()).toEqual([]);
+
+    // ABA protection: after clearing DIRTY_GAME, a new view recreates dirtyRevision=1 with a fresh token;
+    // a slow overlapping flusher holding the old token MUST NOT clear the recreated marker.
+    expect(await transport.recordUniqueView("g1", "dedupe-aba-1", 9999999, 4_000)).toEqual({ counted: true });
+    const firstMarker = (await transport.listDirtyGames())[0]!;
+    expect(firstMarker.dirtyRevision).toBe(1);
+    // Flush A clears it cleanly.
+    expect(await transport.clearDirtyGameIfUnchanged("g1", firstMarker.dirtyAtMs, firstMarker.dirtyRevision, firstMarker.dirtyToken)).toBe(true);
+    // New view recreates DIRTY_GAME with dirtyRevision=1 again, but a fresh non-reusable dirtyToken.
+    expect(await transport.recordUniqueView("g1", "dedupe-aba-2", 9999999, 5_000)).toEqual({ counted: true });
+    const recreatedMarker = (await transport.listDirtyGames())[0]!;
+    expect(recreatedMarker.dirtyRevision).toBe(1);
+    expect(recreatedMarker.dirtyToken).not.toBe(firstMarker.dirtyToken);
+    // Stale Flush B holding firstMarker's revision=1 and token MUST fail conditional delete.
+    expect(await transport.clearDirtyGameIfUnchanged("g1", firstMarker.dirtyAtMs, firstMarker.dirtyRevision, firstMarker.dirtyToken)).toBe(false);
+    expect(await transport.listDirtyGames()).toHaveLength(1);
+    // Current Flush C holding recreatedMarker's token succeeds.
+    expect(await transport.clearDirtyGameIfUnchanged("g1", recreatedMarker.dirtyAtMs, recreatedMarker.dirtyRevision, recreatedMarker.dirtyToken)).toBe(true);
     expect(await transport.listDirtyGames()).toEqual([]);
 
     // All view and reaction commits happen atomically via TransactWriteItems (never split Put+Update).
     const transactCalls = fake.calls.filter((c) => c.target === "DynamoDB_20120810.TransactWriteItems");
-    expect(transactCalls.length).toBe(7);
+    expect(transactCalls.length).toBe(9);
   });
 
   test("retries optimistic concurrency conflicts on moment reactions and TransactionConflict on views without double-counting", async () => {
@@ -818,13 +883,14 @@ describe("DynamoDB watch state transport", () => {
     expect(reactions).toHaveLength(55);
   });
 
-  test("deleteOrphanGameWatchData removes STATS, GAME_REACTIONS, and user REACTION_REF rows", async () => {
+  test("deleteOrphanGameWatchData removes STATS, GAME_ELIGIBLE, GAME_REACTIONS, DIRTY_REACTIONS, REACTION_CAP, and user REACTION_REF rows", async () => {
     const fake = createFakeDynamoFetch();
     const transport = createAwsSigV4WatchStateTransport(
       { region: "us-west-1", tableName: "HouseWatchState-test" },
       { resolveCredentials: MOCK_CREDS, fetchFn: fake.fetchFn },
     );
 
+    await transport.markWatchableGame?.("g-orphan", "influence", 900);
     await transport.recordUniqueView("g-orphan", "dedupe-1", 9999999, 1_000);
     await transport.recordMomentReaction({
       gameId: "g-orphan",
@@ -844,14 +910,116 @@ describe("DynamoDB watch state transport", () => {
       playbackMode: "replay",
       nowMs: 2_000,
     });
+    expect(await transport.isWatchableGameMarked?.("g-orphan", "influence")).toBe(true);
     expect(await transport.readGameStats("g-orphan")).not.toBeNull();
     expect(await transport.listGameReactions("g-orphan")).toHaveLength(1);
+    expect((await transport.listDirtyGameReactionsPage("g-orphan")).items).toHaveLength(1);
     expect(fake.store.has("USER#u-orphan::REACTION_REF#g-orphan#ch-1#vh-1")).toBe(true);
+    expect(fake.store.has("REACTION_CAP#g-orphan::vh-1")).toBe(true);
 
     await transport.deleteOrphanGameWatchData("g-orphan");
 
+    expect(await transport.isWatchableGameMarked?.("g-orphan", "influence")).toBe(false);
     expect(await transport.readGameStats("g-orphan")).toBeNull();
     expect(await transport.listGameReactions("g-orphan")).toEqual([]);
+    expect((await transport.listDirtyGameReactionsPage("g-orphan")).items).toEqual([]);
     expect(fake.store.has("USER#u-orphan::REACTION_REF#g-orphan#ch-1#vh-1")).toBe(false);
+    expect(fake.store.has("REACTION_CAP#g-orphan::vh-1")).toBe(false);
+  });
+
+  test("readUserWatchProgressBatch backs off and throws WatchBatchReadIncompleteError after exhausting unprocessed key retries", async () => {
+    const fake = createFakeDynamoFetch({ alwaysLeaveUnprocessedBatchKey: true });
+    const sleepCalls: number[] = [];
+    const transport = createAwsSigV4WatchStateTransport(
+      { region: "us-west-1", tableName: "HouseWatchState-test" },
+      {
+        resolveCredentials: MOCK_CREDS,
+        fetchFn: fake.fetchFn,
+        sleepMs: async (ms) => {
+          sleepCalls.push(ms);
+        },
+      },
+    );
+
+    await expect(transport.readUserProgressBatch("u1", ["g1", "g2"])).rejects.toBeInstanceOf(
+      WatchBatchReadIncompleteError,
+    );
+    expect(sleepCalls).toEqual([25, 50, 100, 200]);
+  });
+
+  test("putUserProgress omits unused GSI attributes and delayed reaction retries never regress updatedAtMs or lose dirty deltas", async () => {
+    const fake = createFakeDynamoFetch();
+    const transport = createAwsSigV4WatchStateTransport(
+      { region: "us-west-1", tableName: "HouseWatchState-test" },
+      { resolveCredentials: MOCK_CREDS, fetchFn: fake.fetchFn, sleepMs: async () => {} },
+    );
+
+    await transport.putUserProgress("u1", {
+      gameId: "g-gsi",
+      gameKind: "influence",
+      cueKey: "r1:1",
+      elapsedMs: 500,
+      canonicalSequence: 2,
+      cursor: null,
+      audience: null,
+      progressRatio: 0.2,
+      completed: false,
+      followingLive: false,
+      updatedAtMs: 10_000,
+    });
+    const storedProgress = fake.store.get("USER#u1::EPISODE#g-gsi");
+    expect(storedProgress).toBeDefined();
+    expect(storedProgress?.userPk).toBeUndefined();
+    expect(storedProgress?.updatedAtIso).toBeUndefined();
+
+    // Commit version 1 at ts=5_000, then a delayed write with older nowMs=4_000 commits version 2:
+    // updatedAtMs must not regress below 5_000 and version must increment to 2 in DIRTY_REACTIONS.
+    await transport.recordMomentReaction({
+      gameId: "g-retry",
+      gameKind: "influence",
+      cueHash: "ch-1",
+      viewerKeyHash: "vh-1",
+      userId: "u1",
+      cueKey: "r1:1",
+      previousCueKey: null,
+      sentiment: "up",
+      tapCount: 1,
+      elapsedMs: 200,
+      cueDurationMs: 4000,
+      boundaryDistanceMs: 200,
+      activePart: "speech",
+      audience: null,
+      playbackMode: "replay",
+      nowMs: 5_000,
+    });
+    await transport.recordMomentReaction({
+      gameId: "g-retry",
+      gameKind: "influence",
+      cueHash: "ch-1",
+      viewerKeyHash: "vh-1",
+      userId: "u1",
+      cueKey: "r1:1",
+      previousCueKey: null,
+      sentiment: "down",
+      tapCount: 2,
+      elapsedMs: 300,
+      cueDurationMs: 4000,
+      boundaryDistanceMs: 300,
+      activePart: "speech",
+      audience: null,
+      playbackMode: "replay",
+      nowMs: 4_000,
+    });
+
+    const page = await transport.listDirtyGameReactionsPage("g-retry");
+    expect(page.items).toHaveLength(1);
+    expect(page.items[0]?.version).toBe(2);
+    expect(page.items[0]?.sentiment).toBe("down");
+    expect(page.items[0]?.updatedAtMs).toBe(5_000);
+
+    // Clearing version 1 does NOT remove version 2; clearing version 2 drains it.
+    expect(await transport.clearDirtyGameReactionIfUnchanged("g-retry", "ch-1", "vh-1", 1)).toBe(false);
+    expect(await transport.clearDirtyGameReactionIfUnchanged("g-retry", "ch-1", "vh-1", 2)).toBe(true);
+    expect((await transport.listDirtyGameReactionsPage("g-retry")).items).toEqual([]);
   });
 });

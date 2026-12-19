@@ -91,7 +91,7 @@ describe("account deletion", () => {
   test("retries provider cleanup without retaining credentials or reattaching the former account", async () => {
     await deleteAccount(db, "owner");
     await deleteAccount(db, "owner");
-    expect(await db.select().from(schema.accountDeletionTasks)).toHaveLength(3);
+    expect(await db.select().from(schema.accountDeletionTasks)).toHaveLength(2);
     const evidence = { provider: "clerk" as const, subject: "user_former", owner: { kind: "email" as const, normalizedEmail: "former@example.test" }, productWalletAddress: null };
     expect(await resolveAccountAuthentication(db, { provider: "clerk", subject: evidence.subject, evidence })).toEqual({ status: "support_blocked" });
     await processAccountDeletionTask(db, async () => { throw new Error("secret provider details"); });

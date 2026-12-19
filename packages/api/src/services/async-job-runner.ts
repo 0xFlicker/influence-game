@@ -1481,17 +1481,36 @@ export async function executeAsyncJob(
         typeof envelope.payload?.stalledAttempts === "number"
           ? Math.max(0, Math.floor(envelope.payload.stalledAttempts))
           : 0;
-      const outcome = await flushDirtyWatchStateToPostgres(db);
-      if (outcome.hasMore) {
-        const madeProgress = outcome.clearedGames > 0;
-        const nextStalled = madeProgress ? 0 : prevStalled + 1;
+      const afterGameId =
+        typeof envelope.payload?.afterGameId === "string" && envelope.payload.afterGameId.trim().length > 0
+          ? envelope.payload.afterGameId.trim()
+          : null;
+      const retryFailedOnWrap = envelope.payload?.retryFailedOnWrap === true;
+      const outcome = await flushDirtyWatchStateToPostgres(db, { afterGameId });
+      const advancingCursor = outcome.nextCursor !== null;
+      const shouldWrapRetry = !advancingCursor && !outcome.hasMore && retryFailedOnWrap && afterGameId !== null;
+      if (outcome.hasMore || shouldWrapRetry) {
+        const madeProgress = advancingCursor || outcome.clearedGames > 0;
+        const nextStalled = shouldWrapRetry
+          ? prevStalled + 1
+          : madeProgress
+            ? 0
+            : prevStalled + 1;
         if (nextStalled <= 5) {
-          const delaySeconds = madeProgress
-            ? 2
-            : clampDelaySeconds(15 * 2 ** Math.min(nextStalled - 1, 3), 15, 120);
+          const delaySeconds = shouldWrapRetry
+            ? clampDelaySeconds(15 * 2 ** Math.min(nextStalled - 1, 3), 15, 120)
+            : madeProgress
+              ? 2
+              : clampDelaySeconds(15 * 2 ** Math.min(nextStalled - 1, 3), 15, 120);
           await enqueueAsyncJobIfConfigured("watch_state_flush", "backlog", {
             delaySeconds,
-            payload: { stalledAttempts: nextStalled },
+            payload: {
+              ...(outcome.nextCursor ? { afterGameId: outcome.nextCursor } : {}),
+              ...((retryFailedOnWrap || outcome.failedGames > 0) && outcome.nextCursor
+                ? { retryFailedOnWrap: true }
+                : {}),
+              stalledAttempts: nextStalled,
+            },
           });
         }
       }

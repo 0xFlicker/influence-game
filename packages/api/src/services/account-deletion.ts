@@ -3,6 +3,7 @@ import { schema, type DrizzleDB } from "../db/index.js";
 import { getPermissionsForUser } from "../db/rbac.js";
 import { fireAndForgetAsyncJob, fireAndForgetDiscordRoleSync } from "./cloud-job-dispatcher.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
+import { isCloudWatchStateActive } from "../lib/aws-dynamodb-watch-state.js";
 import { purgeCloudWatchDataForDeletedAccount } from "./watch-tracking.js";
 
 /** Close the account without archiving characters or changing accepted entries. */
@@ -85,9 +86,13 @@ export async function deleteAccountInTransactionWithProjectionTarget(
   // Always enqueue: historical browser tracking can exist even when the
   // account's current analytics preference is disabled.
   await tx.insert(schema.accountDeletionTasks).values({ userId, provider: "posthog", target: user.publicId });
-  // Always enqueue durable DynamoDB watch-state cleanup so transient cloud
-  // errors after commit still converge via the account deletion worker.
-  await tx.insert(schema.accountDeletionTasks).values({ userId, provider: "watch_state", target: userId });
+  // Enqueue durable DynamoDB watch-state cleanup only when cloud watch storage
+  // is active; local-only installations erase PostgreSQL watch tables directly
+  // in this transaction, while cloud erasure tasks must fail closed if a worker
+  // lacks HOUSE_WATCH_STATE_TABLE.
+  if (isCloudWatchStateActive()) {
+    await tx.insert(schema.accountDeletionTasks).values({ userId, provider: "watch_state", target: userId });
+  }
   await tx.update(schema.users).set({ deletedAt, deletedByUserId: operatorId, legacyEmailHash: null, walletAddress: null, displayName: null, handle: null })
     .where(eq(schema.users.id, userId));
 

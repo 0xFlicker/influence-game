@@ -5099,6 +5099,7 @@ export const gameWatchStats = pgTable("game_watch_stats", {
   viewCount: integer("view_count").notNull().default(0),
   upReactionCount: integer("up_reaction_count").notNull().default(0),
   downReactionCount: integer("down_reaction_count").notNull().default(0),
+  statsVersion: bigint("stats_version", { mode: "number" }).notNull().default(0),
   updatedAt: text("updated_at")
     .notNull()
     .default(sql`now()::text`),
@@ -5106,7 +5107,7 @@ export const gameWatchStats = pgTable("game_watch_stats", {
   index("game_watch_stats_view_count_idx").on(table.viewCount),
   check(
     "game_watch_stats_counts_nonnegative_check",
-    sql`${table.viewCount} >= 0 AND ${table.upReactionCount} >= 0 AND ${table.downReactionCount} >= 0`,
+    sql`${table.viewCount} >= 0 AND ${table.upReactionCount} >= 0 AND ${table.downReactionCount} >= 0 AND ${table.statsVersion} >= 0`,
   ),
 ]);
 
@@ -5141,6 +5142,7 @@ export const watchMomentReactions = pgTable("watch_moment_reactions", {
   playbackMode: text("playback_mode").notNull().$type<"live" | "replay">().default("replay"),
   firstReactedAtMs: bigint("first_reacted_at_ms", { mode: "number" }).notNull(),
   updatedAtMs: bigint("updated_at_ms", { mode: "number" }).notNull(),
+  cloudVersion: integer("cloud_version").notNull().default(0),
 }, (table) => [
   primaryKey({ name: "watch_moment_reactions_pkey", columns: [table.gameId, table.cueHash, table.viewerKeyHash] }),
   index("watch_moment_reactions_game_cue_idx").on(table.gameId, table.cueKey),
@@ -5153,6 +5155,7 @@ export const watchMomentReactions = pgTable("watch_moment_reactions", {
   check("watch_moment_reactions_active_part_check", sql`${table.activePart} IN ('opening', 'thinking', 'speech', 'scene')`),
   check("watch_moment_reactions_audience_check", sql`${table.audience} IS NULL OR ${table.audience} IN ('mystery', 'omniscient')`),
   check("watch_moment_reactions_playback_mode_check", sql`${table.playbackMode} IN ('live', 'replay')`),
+  check("watch_moment_reactions_cloud_version_check", sql`${table.cloudVersion} >= 0`),
 ]);
 
 export * from "./puzzler-schema";

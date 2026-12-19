@@ -14,6 +14,7 @@ import {
 } from "../lib/aws-dynamodb-rate-limits.js";
 import {
   isCloudWatchStateActive,
+  WatchBatchReadIncompleteError,
   WatchUserDeletedError,
 } from "../lib/aws-dynamodb-watch-state.js";
 import { verifySessionToken, type SessionPayload } from "../middleware/auth.js";
@@ -319,8 +320,16 @@ export function createWatchRoutes(db: DrizzleDB, options: WatchRouteOptions = {}
       }
       validIds.push(candidate);
     }
-    const items = await readUserWatchProgressBatch(db, resolved.session.userId, validIds);
-    return c.json({ items });
+    try {
+      const items = await readUserWatchProgressBatch(db, resolved.session.userId, validIds);
+      return c.json({ items });
+    } catch (error) {
+      if (error instanceof WatchBatchReadIncompleteError) {
+        c.header("Retry-After", "1");
+        return c.json({ error: "Watch progress batch temporarily incomplete; retry shortly" }, 503);
+      }
+      throw error;
+    }
   });
 
   app.get("/api/watch/progress/:gameId", async (c) => {
