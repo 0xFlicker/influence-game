@@ -767,6 +767,7 @@ export async function planStudioMedia(
 
 export interface BatchVisualEnqueueOptions {
   studioSessionId?: string;
+  isProducer?: boolean;
 }
 
 /**
@@ -865,6 +866,7 @@ export async function enqueueBatchVisuals(
           {
             studioSessionId: options.studioSessionId,
             autoPublishVerified,
+            isProducer: options.isProducer,
           },
         );
         if (receipt.accepted && receipt.jobId) {
@@ -927,6 +929,7 @@ export async function enqueueBatchVisuals(
       {
         studioSessionId: options.studioSessionId,
         autoPublishVerified,
+        isProducer: options.isProducer,
       },
     );
     if (receipt.accepted && receipt.jobId) {
@@ -1008,7 +1011,10 @@ export async function enqueueStudioMedia(
           ...(request.imageModel !== undefined ? { imageModel: request.imageModel } : {}),
           autoPublishVerified: request.autoPublishVerified ?? false,
         },
-        { studioSessionId: options.studioSessionId },
+        {
+          studioSessionId: options.studioSessionId,
+          isProducer: options.isProducer,
+        },
       );
       for (const item of batchResult.queued) {
         queuedVisualJobs.push({

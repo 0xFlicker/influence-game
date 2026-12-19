@@ -86,6 +86,7 @@ export async function backfillHouseCuts(
         targetId: inserted.id,
         holdMillicredits: quote.maxHoldMillicredits,
         isProducer: true,
+        preserveExistingBillingMode: true,
       });
       return { ...inserted, gameId: game.id };
     }
@@ -156,6 +157,7 @@ export async function recoverHouseCuts(
       targetId: job.id,
       holdMillicredits: quote.maxHoldMillicredits,
       isProducer: true,
+      preserveExistingBillingMode: true,
     });
     return { id: job.id, status: "queued" as const, gameId: game.id };
   }).then(async ({ gameId, ...result }) => {

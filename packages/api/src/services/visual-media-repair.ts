@@ -206,6 +206,7 @@ export async function controlVisualMedia(db: DrizzleDB, gameId: string, operator
           targetId: id,
           holdMillicredits: quote.maxHoldMillicredits,
           isProducer: options.isProducer ?? true,
+          preserveExistingBillingMode: true,
         });
         receipt = { accepted: true, code: "queued", message: sourceVersionId ? `Version ${version} queued to harmonize saved panels. Review and publish when ready.` : `Version ${version} queued for rendering`, jobId: id, versionId: id, version };
       }

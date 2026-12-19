@@ -1,6 +1,6 @@
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { computeRenderCostMicrousd } from "@influence/engine/credit-metering";
+import { computeRenderCostMicrousd, type CreditQuote } from "@influence/engine/credit-metering";
 import { decodeRenderInput, type RenderInput } from "@influence/engine/render-job";
 import { stableProductionJson } from "@influence/engine/production-moments/export";
 import {renderExecutionConfig,isLocalRenderExecution,studioRenderEnabled,renderWorkerDigest,type RenderExecution} from "@influence/engine/render-execution-config";
@@ -391,6 +391,26 @@ export async function failAssignedTrailer(db:DrizzleDB,row:typeof schema.renderJ
     });
   }
 }
+async function resolveRetryRenderQuote(
+  row: Pick<typeof schema.renderJobs.$inferSelect, "prepareInput">,
+  loadedInput?: RenderInput,
+): Promise<CreditQuote> {
+  if (loadedInput && "preparation" in loadedInput) {
+    return estimateRenderOrderQuote({
+      momentCount: loadedInput.preparation.descriptor.momentIds.length,
+      workload: "studio-export",
+    });
+  }
+  if (row.prepareInput) {
+    const prepareInput = await readJson(row.prepareInput);
+    return estimateRenderOrderQuote({
+      momentCount: prepareInput.descriptor.momentIds.length,
+      workload: "studio-export",
+    });
+  }
+  return estimateRenderOrderQuote({ workload: "studio-export" });
+}
+
 export async function retryRenderJob(
   db: DrizzleDB,
   id: string,
@@ -404,7 +424,11 @@ export async function retryRenderJob(
   if(row.executionId!==executionId)return renderJobView(row);
   if(!studioRenderEnabled(execution))throw new RenderJobError("Cloud exports are not selected for this environment");
   if(row.rendererDigest!==renderWorkerDigest(execution))throw new RenderJobError("Pinned renderer is unavailable; prepare a new export");
-  const reserveRetryHold = async (tx: CreditMeteringTx, retried: typeof schema.renderJobs.$inferSelect) => {
+  const reserveRetryHold = async (
+    tx: CreditMeteringTx,
+    retried: typeof schema.renderJobs.$inferSelect,
+    quote: CreditQuote,
+  ) => {
     if (!retried.requestedBy) return;
     const [priorHold] = await tx
       .select({ studioSessionId: schema.creditHolds.studioSessionId })
@@ -412,7 +436,6 @@ export async function retryRenderJob(
       .where(and(eq(schema.creditHolds.operationKind, "render_export"), eq(schema.creditHolds.targetId, retried.id)))
       .orderBy(desc(schema.creditHolds.createdAt))
       .limit(1);
-    const quote = estimateRenderOrderQuote({ workload: "studio-export" });
     await reserveCreditHold(tx, {
       idempotencyKey: renderJobHoldKey(retried.id, retried.executionId),
       userId: retried.requestedBy,
@@ -427,6 +450,7 @@ export async function retryRenderJob(
   };
   if(!row.input) {
     if(!row.prepareInput)throw new RenderJobError("Frozen input files are unavailable; prepare a new render order");
+    const retryQuote = await resolveRetryRenderQuote(row);
     const outcome = await db.transaction(async (tx) => {
       const [retried] = await tx.update(schema.renderJobs).set({
         state: "preparing",
@@ -453,7 +477,7 @@ export async function retryRenderJob(
         if (current.executionId !== executionId) return { transitioned: false as const, row: current };
         throw new RenderJobError("Only failed or cancelled exports can be retried");
       }
-      await reserveRetryHold(tx, retried);
+      await reserveRetryHold(tx, retried, retryQuote);
       return { transitioned: true as const, row: retried };
     });
     if (!outcome.transitioned) return renderJobView(outcome.row);
@@ -469,6 +493,7 @@ export async function retryRenderJob(
   if(input.workload==="studio-export")try {
     for(const file of input.files)await verifyRenderObject(inputKey(id,file.path),file);
   }catch {throw new RenderJobError("Frozen input files are unavailable; prepare a new render order");}
+  const retryQuote = await resolveRetryRenderQuote(row, input);
   const outcome = await db.transaction(async (tx) => {
     const [retried] = await tx.update(schema.renderJobs).set({
       state: "queued",
@@ -495,7 +520,7 @@ export async function retryRenderJob(
       if (current.executionId !== executionId) return { transitioned: false as const, row: current };
       throw new RenderJobError("Only failed or cancelled exports can be retried");
     }
-    await reserveRetryHold(tx, retried);
+    await reserveRetryHold(tx, retried, retryQuote);
     return { transitioned: true as const, row: retried };
   });
   if (!outcome.transitioned) return renderJobView(outcome.row);

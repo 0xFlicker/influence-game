@@ -213,7 +213,13 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
     let request;
     try { request = decodeBatchVisualEnqueueRequest(rawBody); }
     catch (error) { throw new StudioInputError(error instanceof Error ? error.message : "Invalid batch visual request"); }
-    return c.json(await enqueueBatchVisuals(db, c.req.param("id"), c.get("user").id, request, { studioSessionId }), 202);
+    return c.json(
+      await enqueueBatchVisuals(db, c.req.param("id"), c.get("user").id, request, {
+        studioSessionId,
+        isProducer: c.get("productionIsProducer"),
+      }),
+      202,
+    );
   });
   app.post(`${root}/audio/generate`, async c => {
     const studioSessionId = extractStudioSessionId(c.req.header(STUDIO_SESSION_ID_HEADER));

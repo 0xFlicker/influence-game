@@ -26,6 +26,10 @@ import {
   VOICE_CATALOG_VERSION,
   type VoiceAssignment,
 } from "@influence/engine/voice-catalog";
+import { planVisualScene } from "@influence/engine/visual-scene-plan";
+import { cutSource } from "@influence/engine/house-cuts/source";
+import { newCutTrialJournal } from "@influence/engine/house-cuts/trial";
+import type { ProductionExportDescriptor } from "@influence/engine/production-moments/export";
 import { readJson, storeBinary, storeJson } from "../services/payload-storage.js";
 import {
   enqueueAudioClipRetake,
@@ -36,6 +40,7 @@ import {
   CreditAccountPausedError,
   InsufficientCreditsError,
   ensureCreditAccount,
+  estimateRenderOrderQuote,
   recordDirectLedgerEntry,
   renderJobHoldKey,
   reserveCreditHold,
@@ -47,7 +52,15 @@ import {
   finalizeRenderJobHold,
   retryRenderJob,
 } from "../services/render-jobs.js";
+import { orderProductionRender } from "../services/production-render-order.js";
 import { dispatchRenderJobs } from "../services/render-job-dispatch.js";
+import { setCloudJobTransportForTests } from "../services/cloud-job-dispatcher.js";
+import { controlVisualMedia } from "../services/visual-media-repair.js";
+import { planStudioMedia } from "../services/production-media-planner.js";
+import { backfillHouseCuts, recoverHouseCuts } from "../services/house-cut-recovery.js";
+import { buildInfluenceProductionSourceSnapshot } from "../services/influence-production-source.js";
+import { freezeProductionSelection } from "../services/production-export-selection.js";
+import { sha256StableJson } from "../services/stable-hash.js";
 import { createInitialGameExecutionStateV1 } from "../services/game-turn-commit.js";
 import { setRenderObjectStorageForTests } from "../services/render-object-storage.js";
 import { setPayloadObjectStoreForTests, storeFields } from "../services/payload-storage.js";
@@ -81,6 +94,7 @@ const savedEnv = {
   INFLUENCE_DEPLOYMENT_ENVIRONMENT: process.env.INFLUENCE_DEPLOYMENT_ENVIRONMENT,
   RENDER_OBJECT_BUCKET: process.env.RENDER_OBJECT_BUCKET,
   AWS_ASYNC_JOBS_QUEUE_URL: process.env.AWS_ASYNC_JOBS_QUEUE_URL,
+  HOUSE_ASYNC_JOBS_QUEUE_URL: process.env.HOUSE_ASYNC_JOBS_QUEUE_URL,
 };
 
 async function seedCompletedInfluenceGame(
@@ -200,9 +214,11 @@ beforeEach(async () => {
   db = await setupTestDB();
   setPayloadObjectStoreForTests(new MemoryPayloadStore());
   setRenderObjectStorageForTests(undefined);
+  setCloudJobTransportForTests(null);
   process.env.JWT_SECRET = "studio-metering-hardening-test-secret-0123456789";
   process.env.RENDER_JOB_WORKER_DIGEST = WORKER_DIGEST;
   delete process.env.AWS_ASYNC_JOBS_QUEUE_URL;
+  delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
 
   await db.insert(schema.users).values({
     id: "producer-user",
@@ -219,6 +235,7 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
   setPayloadObjectStoreForTests(testPayloadStore);
   setRenderObjectStorageForTests(undefined);
+  setCloudJobTransportForTests(null);
   for (const [key, value] of Object.entries(savedEnv)) {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
@@ -1444,5 +1461,496 @@ describe("Pass A metering, render retry, sparse audio, and retake hardening", ()
       .from(schema.creditHolds)
       .where(eq(schema.creditHolds.userId, raceUserId));
     expect(holds).toHaveLength(0);
+  });
+
+  test("A-16: visual repair, combined visual+audio enqueue, House Cuts, and subsequent render preserve credit_enforced billing", async () => {
+    const { gameId } = await seedCompletedInfluenceGame(db, "a16-billing-preserve");
+    await db
+      .update(schema.transcripts)
+      .set({ dialogueKind: "public_speech" })
+      .where(eq(schema.transcripts.gameId, gameId));
+
+    const p1 = `${gameId}-p1`;
+    const p2 = `${gameId}-p2`;
+    const sceneId = randomUUID();
+    const scenePlan = planVisualScene({
+      roomId: "lobby",
+      backgroundArtifactId: null,
+      cast: [
+        { id: p1, name: "Alice", referenceArtifactId: "ref-p1", performanceInstructions: "Composed and attentive." },
+        { id: p2, name: "Bob", referenceArtifactId: "ref-p2", performanceInstructions: "Measured and watchful." },
+      ],
+      roles: {},
+      allianceGroups: [],
+      cues: [],
+    });
+    await db.insert(schema.visualScenes).values({
+      id: sceneId,
+      gameId,
+      roomId: "lobby",
+      boundarySequence: 0,
+      afterDialogueSequence: 0,
+      status: "preparing",
+      plan: scenePlan,
+      planHash: sha256StableJson(scenePlan),
+    });
+
+    // Explicitly configure the producer operator as credit_enforced with zero balance.
+    await ensureCreditAccount(db, "producer-user", { isProducer: false });
+    await db
+      .update(schema.creditAccounts)
+      .set({ billingMode: "credit_enforced", grantMillicredits: 0, purchasedMillicredits: 0, heldMillicredits: 0 })
+      .where(eq(schema.creditAccounts.userId, "producer-user"));
+
+    const source = await buildInfluenceProductionSourceSnapshot(db, gameId, {});
+    const momentIds = source.catalog.moments.filter((m) => m.kind === "speech").map((m) => m.id);
+    expect(momentIds.length).toBeGreaterThanOrEqual(2);
+
+    const mediaPlan = await planStudioMedia(db, gameId, {
+      momentIds,
+      audience: "public",
+      thinking: false,
+      visuals: true,
+      audio: true,
+    });
+    expect(mediaPlan.visuals.missingScenes).toHaveLength(1);
+    expect(mediaPlan.visuals.missingScenes[0]?.sceneId).toBe(sceneId);
+    expect(mediaPlan.audio.unvoicedMomentIds.length).toBeGreaterThanOrEqual(2);
+
+    // 1. Direct visual repair at zero balance rejects with 402 and preserves credit_enforced.
+    await expect(
+      controlVisualMedia(db, gameId, "producer-user", {
+        requestId: "a16-direct-visual-zero",
+        sceneId,
+        expectedVersion: 0,
+        action: "regenerate",
+      }),
+    ).rejects.toThrow(InsufficientCreditsError);
+
+    let [account] = await db
+      .select()
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, "producer-user"));
+    expect(account?.billingMode).toBe("credit_enforced");
+
+    // 2. Combined visual+audio enqueue (visuals run before sparse audio) rejects 402 without upgrading billingMode.
+    const zeroCombinedRes = await app.request(`/api/admin/production/games/${gameId}/media/enqueue`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${producerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        requestId: "a16-combined-zero",
+        planHash: mediaPlan.planHash,
+        momentIds,
+        audience: "public",
+        thinking: false,
+        visuals: true,
+        audio: true,
+      }),
+    });
+    expect(zeroCombinedRes.status).toBe(402);
+    [account] = await db
+      .select()
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, "producer-user"));
+    expect(account?.billingMode).toBe("credit_enforced");
+    const zeroVisualJobs = await db
+      .select()
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.gameId, gameId));
+    const zeroAudioTracks = await db
+      .select()
+      .from(schema.gameAudioTracks)
+      .where(eq(schema.gameAudioTracks.gameId, gameId));
+    expect(zeroVisualJobs).toHaveLength(0);
+    expect(zeroAudioTracks).toHaveLength(0);
+
+    // 3. House Cut backfill at zero balance rejects and preserves credit_enforced.
+    await expect(
+      backfillHouseCuts(db, gameId, { audience: "public" }, "producer-user"),
+    ).rejects.toThrow(InsufficientCreditsError);
+    [account] = await db
+      .select()
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, "producer-user"));
+    expect(account?.billingMode).toBe("credit_enforced");
+    expect(
+      await db.select().from(schema.houseCutJobs).where(eq(schema.houseCutJobs.gameId, gameId)),
+    ).toHaveLength(0);
+
+    // 4. Fund enough for combined visual+audio + House Cut backfill + House Cut recovery,
+    //    leaving strictly LESS than one render export quote so subsequent render admission MUST still enforce credits.
+    const renderQuote = estimateRenderOrderQuote({ momentCount: momentIds.length, workload: "studio-export" });
+    const houseCutReserveBudget = 300_000; // generous headroom for 1 visual + 2 clips + 1 house-cut backfill hold (200,000 mCr)
+    await db
+      .update(schema.creditAccounts)
+      .set({ grantMillicredits: houseCutReserveBudget, heldMillicredits: 0 })
+      .where(eq(schema.creditAccounts.userId, "producer-user"));
+
+    const fundedCombinedRes = await app.request(`/api/admin/production/games/${gameId}/media/enqueue`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${producerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        requestId: "a16-combined-funded",
+        planHash: mediaPlan.planHash,
+        momentIds,
+        audience: "public",
+        thinking: false,
+        visuals: true,
+        audio: true,
+      }),
+    });
+    expect(fundedCombinedRes.status).toBe(202);
+    const fundedCombinedBody = (await fundedCombinedRes.json()) as {
+      queuedVisualJobs: Array<{ jobId: string }>;
+      audioQueuedClipCount: number;
+    };
+    expect(fundedCombinedBody.queuedVisualJobs).toHaveLength(1);
+    expect(fundedCombinedBody.audioQueuedClipCount).toBeGreaterThanOrEqual(2);
+
+    [account] = await db
+      .select()
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, "producer-user"));
+    expect(account?.billingMode).toBe("credit_enforced");
+    expect(account!.heldMillicredits).toBeGreaterThan(0);
+
+    // 5. Funded House Cut backfill succeeds while preserving credit_enforced.
+    const cutJob = await backfillHouseCuts(db, gameId, { audience: "public" }, "producer-user");
+    expect(cutJob.status).toBe("queued");
+    [account] = await db
+      .select()
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, "producer-user"));
+    expect(account?.billingMode).toBe("credit_enforced");
+
+    // 6. Seed a failed House Cut job with saved source/journal; recoverHouseCuts rejects when available balance is zero,
+    //    then succeeds when funded, always preserving credit_enforced.
+    const recoverGameId = `${gameId}-recover`;
+    await db.insert(schema.games).values({
+      id: recoverGameId,
+      slug: recoverGameId,
+      gameKind: "influence",
+      status: "completed",
+      config: JSON.stringify({ visibility: "public" }),
+    });
+    const recoverSource = cutSource({
+      game: { id: recoverGameId, slug: recoverGameId, kind: "influence" },
+      audience: "public",
+      cast: [{ id: p1, name: "Alice" }],
+      evidence: [],
+      limitations: [],
+    });
+    const recoverJournal = newCutTrialJournal(recoverSource, 1);
+    const failedAt = new Date();
+    await db.insert(schema.houseCutJobs).values(
+      await storeFields(
+        {
+          gameId: recoverGameId,
+          audience: "public" as const,
+          status: "failed" as const,
+          failure: "simulated_failure",
+          source: recoverSource,
+          journal: recoverJournal,
+          updatedAt: failedAt,
+        },
+        { source: "json-gzip", journal: "json-gzip" },
+      ),
+    );
+
+    await db
+      .update(schema.creditAccounts)
+      .set({ grantMillicredits: account!.heldMillicredits })
+      .where(eq(schema.creditAccounts.userId, "producer-user"));
+
+    await expect(
+      recoverHouseCuts(
+        db,
+        recoverGameId,
+        {
+          audience: "public",
+          expectedUpdatedAt: failedAt.toISOString(),
+          idempotencyKey: "a16-recover-zero",
+        },
+        "producer-user",
+      ),
+    ).rejects.toThrow(InsufficientCreditsError);
+    [account] = await db
+      .select()
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, "producer-user"));
+    expect(account?.billingMode).toBe("credit_enforced");
+
+    await db
+      .update(schema.creditAccounts)
+      .set({ grantMillicredits: account!.heldMillicredits + 250_000 })
+      .where(eq(schema.creditAccounts.userId, "producer-user"));
+
+    const recoveredCut = await recoverHouseCuts(
+      db,
+      recoverGameId,
+      {
+        audience: "public",
+        expectedUpdatedAt: failedAt.toISOString(),
+        idempotencyKey: "a16-recover-funded",
+      },
+      "producer-user",
+    );
+    expect(recoveredCut.status).toBe("queued");
+    [account] = await db
+      .select()
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, "producer-user"));
+    expect(account?.billingMode).toBe("credit_enforced");
+
+    // 7. Subsequent render admission with available balance below renderQuote MUST still reject under credit_enforced.
+    await db
+      .update(schema.creditAccounts)
+      .set({ grantMillicredits: account!.heldMillicredits + Math.max(0, renderQuote.maxHoldMillicredits - 1) })
+      .where(eq(schema.creditAccounts.userId, "producer-user"));
+
+    const descriptor = await freezeProductionSelection(db, gameId, {
+      snapshot: source.snapshot,
+      audience: "public",
+      thinking: false,
+      selection: { mode: "ids", thinking: false, ids: momentIds },
+      expectedMomentIds: momentIds,
+      settings: {
+        width: 720,
+        height: 1280,
+        fps: 30,
+        reducedMotion: false,
+        music: true,
+        volume: 0.75,
+        profile: { ending: "finish-score", overrides: {} },
+      },
+      copy: {},
+      recordings: [],
+    });
+
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-test";
+    setCloudJobTransportForTests({ async send() { return { messageId: "a16-render-msg" }; } });
+
+    await expect(
+      orderProductionRender(
+        db,
+        "producer-user",
+        gameId,
+        { descriptor, requestKey: "a16-render-after-media" },
+        { execution: batchExecution },
+      ),
+    ).rejects.toThrow(InsufficientCreditsError);
+
+    [account] = await db
+      .select()
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, "producer-user"));
+    expect(account?.billingMode).toBe("credit_enforced");
+
+    // Funding to cover renderQuote admits the render while still preserving credit_enforced.
+    await db
+      .update(schema.creditAccounts)
+      .set({ grantMillicredits: account!.heldMillicredits + renderQuote.maxHoldMillicredits })
+      .where(eq(schema.creditAccounts.userId, "producer-user"));
+
+    const renderOrdered = await orderProductionRender(
+      db,
+      "producer-user",
+      gameId,
+      { descriptor, requestKey: "a16-render-after-media" },
+      { execution: batchExecution },
+    );
+    expect(renderOrdered.state).toBe("preparing");
+    [account] = await db
+      .select()
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, "producer-user"));
+    expect(account?.billingMode).toBe("credit_enforced");
+  });
+
+  test("A-17: retryRenderJob quotes actual frozen export moment count across preparing and prepared retry branches", async () => {
+    const { gameId } = await seedCompletedInfluenceGame(db, "a17-retry-length-quote");
+    const defaultQuote = estimateRenderOrderQuote({ workload: "studio-export" });
+    const longMomentIds = Array.from({ length: 100 }, (_, i) => `m-${i + 1}`);
+    const longQuote = estimateRenderOrderQuote({ momentCount: longMomentIds.length, workload: "studio-export" });
+    expect(longQuote.maxHoldMillicredits).toBeGreaterThan(defaultQuote.maxHoldMillicredits);
+
+    // Pick a credit balance strictly between the 30-moment default quote and the 100-moment actual quote.
+    const betweenBalance = defaultQuote.maxHoldMillicredits + 1_000;
+    expect(betweenBalance).toBeGreaterThan(defaultQuote.maxHoldMillicredits);
+    expect(betweenBalance).toBeLessThan(longQuote.maxHoldMillicredits);
+
+    await ensureCreditAccount(db, "producer-user", { isProducer: false });
+    await db
+      .update(schema.creditAccounts)
+      .set({
+        billingMode: "credit_enforced",
+        grantMillicredits: betweenBalance,
+        purchasedMillicredits: 0,
+        heldMillicredits: 0,
+      })
+      .where(eq(schema.creditAccounts.userId, "producer-user"));
+
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-test";
+    setCloudJobTransportForTests({ async send() { return { messageId: "a17-msg" }; } });
+
+    const longDescriptor: ProductionExportDescriptor = {
+      schema: "house.production-selection",
+      version: 1,
+      gameKind: "influence",
+      gameId,
+      audience: "public",
+      sourceSnapshot: {
+        kind: "influence",
+        eventSequence: 1,
+        dialogueSequence: 1,
+        publicationSequence: 0,
+      },
+      momentIds: longMomentIds,
+      selection: { mode: "ids", thinking: false, ids: longMomentIds },
+      settings: {
+        width: 720,
+        height: 1280,
+        fps: 30,
+        reducedMotion: false,
+        music: true,
+        volume: 0.75,
+        profile: { ending: "finish-score", overrides: {} },
+      },
+      copy: {},
+      recordings: [],
+      annotations: longMomentIds.map((momentId) => ({ momentId, tags: {}, revision: 0 })),
+      hash: `sha256:${"3".repeat(64)}`,
+    };
+
+    // 1. Branch 1 (preparing: input = null, prepareInput has 100 moments)
+    const prepJob = await createPreparingRenderJob(db, {
+      gameId,
+      userId: "producer-user",
+      requestKey: "a17-prep-100",
+      rendererDigest: WORKER_DIGEST,
+      prepareInput: {
+        version: 1,
+        requestHash: "4".repeat(64),
+        descriptor: longDescriptor,
+        files: [],
+      },
+    });
+    await db
+      .update(schema.renderJobs)
+      .set({ state: "failed", failure: "prep_failed" })
+      .where(eq(schema.renderJobs.id, prepJob.id));
+
+    let prepErr: unknown;
+    try {
+      await retryRenderJob(db, prepJob.id, prepJob.executionId, batchExecution);
+    } catch (error) {
+      prepErr = error;
+    }
+    expect(prepErr).toBeInstanceOf(InsufficientCreditsError);
+    expect((prepErr as InsufficientCreditsError).requiredMillicredits).toBe(longQuote.maxHoldMillicredits);
+
+    const [prepStillFailed] = await db
+      .select()
+      .from(schema.renderJobs)
+      .where(eq(schema.renderJobs.id, prepJob.id));
+    expect(prepStillFailed?.state).toBe("failed");
+    expect(prepStillFailed?.executionId).toBe(prepJob.executionId);
+
+    // Fund to the exact 100-moment quote: preparing retry succeeds and holds the full 100-moment amount.
+    await db
+      .update(schema.creditAccounts)
+      .set({ grantMillicredits: longQuote.maxHoldMillicredits, heldMillicredits: 0 })
+      .where(eq(schema.creditAccounts.userId, "producer-user"));
+
+    const retriedPrep = await retryRenderJob(db, prepJob.id, prepJob.executionId, batchExecution);
+    expect(retriedPrep.state).toBe("preparing");
+    expect(retriedPrep.executionId).not.toBe(prepJob.executionId);
+
+    const [prepHold] = await db
+      .select()
+      .from(schema.creditHolds)
+      .where(eq(schema.creditHolds.idempotencyKey, renderJobHoldKey(prepJob.id, retriedPrep.executionId)));
+    expect(prepHold?.heldMillicredits).toBe(longQuote.maxHoldMillicredits);
+
+    // 2. Branch 2 (prepared: input.preparation.descriptor has 100 moments)
+    setRenderObjectStorageForTests({
+      async upload() {
+        return { url: "https://storage.test/upload", headers: {} };
+      },
+      async download() {
+        return "https://storage.test/download";
+      },
+      async verify() {},
+    });
+    const preparedJob = await createRenderJob(db, {
+      gameId,
+      userId: "producer-user",
+      requestKey: "a17-prepared-100",
+      rendererDigest: WORKER_DIGEST,
+      input: {
+        version: 1,
+        workload: "studio-export",
+        selectionHash: longDescriptor.hash,
+        files: [],
+        preparation: {
+          descriptor: longDescriptor,
+          source: { snapshot: longDescriptor.sourceSnapshot },
+          audio: null,
+          requestHash: "5".repeat(64),
+        },
+      },
+    });
+    await db
+      .update(schema.renderJobs)
+      .set({ state: "cancelled" })
+      .where(eq(schema.renderJobs.id, preparedJob.id));
+
+    // Reset available balance strictly between default 30-moment quote and actual 100-moment quote.
+    const [acctBeforePrepared] = await db
+      .select()
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, "producer-user"));
+    await db
+      .update(schema.creditAccounts)
+      .set({ grantMillicredits: acctBeforePrepared!.heldMillicredits + betweenBalance })
+      .where(eq(schema.creditAccounts.userId, "producer-user"));
+
+    let preparedErr: unknown;
+    try {
+      await retryRenderJob(db, preparedJob.id, preparedJob.executionId, batchExecution);
+    } catch (error) {
+      preparedErr = error;
+    }
+    expect(preparedErr).toBeInstanceOf(InsufficientCreditsError);
+    expect((preparedErr as InsufficientCreditsError).requiredMillicredits).toBe(longQuote.maxHoldMillicredits);
+
+    const [preparedStillCancelled] = await db
+      .select()
+      .from(schema.renderJobs)
+      .where(eq(schema.renderJobs.id, preparedJob.id));
+    expect(preparedStillCancelled?.state).toBe("cancelled");
+    expect(preparedStillCancelled?.executionId).toBe(preparedJob.executionId);
+
+    // Fund available balance to the exact 100-moment quote: prepared retry succeeds and reserves the full 100-moment hold.
+    await db
+      .update(schema.creditAccounts)
+      .set({ grantMillicredits: acctBeforePrepared!.heldMillicredits + longQuote.maxHoldMillicredits })
+      .where(eq(schema.creditAccounts.userId, "producer-user"));
+
+    const retriedPrepared = await retryRenderJob(db, preparedJob.id, preparedJob.executionId, batchExecution);
+    expect(retriedPrepared.state).toBe("queued");
+    expect(retriedPrepared.executionId).not.toBe(preparedJob.executionId);
+
+    const [preparedHold] = await db
+      .select()
+      .from(schema.creditHolds)
+      .where(eq(schema.creditHolds.idempotencyKey, renderJobHoldKey(preparedJob.id, retriedPrepared.executionId)));
+    expect(preparedHold?.heldMillicredits).toBe(longQuote.maxHoldMillicredits);
   });
 });

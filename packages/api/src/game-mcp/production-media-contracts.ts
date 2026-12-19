@@ -161,11 +161,12 @@ export async function executeProductionMedia(db: DrizzleDB, userId: string, name
     }
     if (name === "generate_production_audio") {
       if (args.action === "generate") {
-        return result({ ...ok, trackId: await queueAudioBackfill(db, gameId, userId, args.previewHash, { geminiDeliveryMode: args.geminiDeliveryMode }) });
+        return result({ ...ok, trackId: await queueAudioBackfill(db, gameId, userId, args.previewHash, { geminiDeliveryMode: args.geminiDeliveryMode, isProducer }) });
       }
       await retryAudioTrack(db, gameId, args.trackId, {
         geminiDeliveryMode: args.geminiDeliveryMode,
         userId,
+        isProducer,
       });
       return result({ ...ok, trackId: args.trackId });
     }
@@ -198,13 +199,13 @@ export async function executeProductionMedia(db: DrizzleDB, userId: string, name
       }, preview);
     }
     if (name === "generate_production_image" && args.action === "missing") {
-      return result({ ...ok, receipt: await renderMissingReplayScene(db, gameId, userId, { key: sceneKey, previewHash: args.previewHash, requestId }) });
+      return result({ ...ok, receipt: await renderMissingReplayScene(db, gameId, userId, { key: sceneKey, previewHash: args.previewHash, requestId }, { isProducer }) });
     }
     const { sceneId } = detail.scene;
     if (!sceneId) throw new ReplayVisualError("Generate the missing scene first.", "scene_missing");
     const control = { sceneId, requestId, expectedVersion: args.expectedVersion };
     if (name === "generate_production_image") {
-      return result({ ...ok, receipt: await controlVisualMedia(db, gameId, userId, { ...control, action: "regenerate" }) });
+      return result({ ...ok, receipt: await controlVisualMedia(db, gameId, userId, { ...control, action: "regenerate" }, { isProducer }) });
     }
     if ("purpose" in detail.scene && args.publicationAudience === "public" &&
       (detail.scene.purpose !== "village" || detail.scene.audience !== "public")) {

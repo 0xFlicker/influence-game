@@ -91,7 +91,7 @@ export function createRenderJobRoutes(db:DrizzleDB,config:{execution?:RenderExec
   app.post("/api/admin/renders/:id/input-targets",async c=>{await assertAdminRenderAccess(c.req.param("id"),c.get("renderIsProducer"),c.get("renderHasCompetitions"));return c.json({files:await inputTargets(db,c.req.param("id"))});});
   app.post("/api/admin/renders/:id/queue",async c=>{await assertAdminRenderAccess(c.req.param("id"),c.get("renderIsProducer"),c.get("renderHasCompetitions"));return c.json(await queueRenderJob(db,c.req.param("id")));});
   app.post("/api/admin/renders/:id/cancel",async c=>{await assertAdminRenderAccess(c.req.param("id"),c.get("renderIsProducer"),c.get("renderHasCompetitions"));return c.json(await cancelRenderJob(db,c.req.param("id")));});
-  app.post("/api/admin/renders/:id/retry",async c=>{await assertAdminRenderAccess(c.req.param("id"),c.get("renderIsProducer"),c.get("renderHasCompetitions"));const body=await c.req.json();return c.json(await retryRenderJob(db,c.req.param("id"),String(body.executionId),config.execution));});
+  app.post("/api/admin/renders/:id/retry",async c=>{await assertAdminRenderAccess(c.req.param("id"),c.get("renderIsProducer"),c.get("renderHasCompetitions"));const body=await c.req.json();return c.json(await retryRenderJob(db,c.req.param("id"),String(body.executionId),config.execution,{isProducer:c.get("renderIsProducer")}));});
   app.post("/api/admin/renders/:id/download",async c=> {
     const row=await assertAdminRenderAccess(c.req.param("id"),c.get("renderIsProducer"),c.get("renderHasCompetitions"));
     if(row.state!=="succeeded"||!row.outputKey) throw new RenderJobError("Render output is not ready");
