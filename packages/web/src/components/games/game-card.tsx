@@ -14,7 +14,7 @@ interface GameCardProps extends Omit<ComponentProps<"article">, "title" | "child
   description: string;
   meta: ReactNode;
   artwork: ReactNode;
-  actions: ReactNode;
+  actions?: ReactNode;
   management?: ReactNode;
   onOpen?: ComponentProps<typeof Link>["onNavigate"];
 }
@@ -39,7 +39,7 @@ export function GameCard({ title, href, status, statusLabel, gameKind, descripti
       </div>
     </Link>
     <div className="episode-card-footer">
-      <div className="episode-desktop-actions">{actions}</div>
+      {actions && <div className="episode-desktop-actions">{actions}</div>}
       <div className="episode-meta">{meta}</div>
     </div>
     {management && <div className="episode-management">{management}</div>}

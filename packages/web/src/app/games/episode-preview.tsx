@@ -233,15 +233,15 @@ export function EpisodeCard({ game, management, onJoin }: { game: LibraryGame; m
   const live = game.status === "in_progress";
   const season = "season" in game ? game.season : undefined;
   const joined = "joinedPlayers" in game ? game.joinedPlayers : game.alivePlayers;
+  const full = waiting && joined >= game.playerCount;
   const backgroundUrl = game.episode?.coverUrl ? resolveApiUrl(game.episode.coverUrl) : werewolf ? WEREWOLF_CARD_ART : INFLUENCE_CARD_ART;
   const frames = useMemo(() => preview?.frames.length ? castSlideshowFrames(preview.frames) : episodeFallbackFrames(game), [game, preview]);
-  const label = waiting ? "Casting open" : live ? "Live" : game.status === "completed" ? "Completed" : "visualPaused" in game && game.visualPaused ? "Paused" : game.status === "cancelled" ? "Cancelled" : "Failed";
+  const label = waiting ? (full ? "Cast complete" : "Casting open") : live ? "Live" : game.status === "completed" ? "Completed" : "visualPaused" in game && game.visualPaused ? "Paused" : game.status === "cancelled" ? "Cancelled" : "Failed";
   const replayHref = gameReplayHref(game.slug);
   const links = <>{werewolf ? <div className="episode-watch-actions"><WerewolfWatchChoices slug={game.slug}/></div> : <Link className="influence-button-primary" href={replayHref}>{live ? "Watch live" : "Watch replay"} ↗</Link>}<Link className="influence-button-secondary" href={gameResultsHref(game.slug)}>Details</Link></>;
-  const actions = <>
-    {waiting ? onJoin ? <button type="button" className="influence-button-primary" onClick={onJoin}>Join game</button> : <Link className="influence-button-primary" href={gameHref(game.slug)}>Join game</Link>
-      : live || game.status === "completed" ? links : <Link className="influence-button-primary" href={gameHref(game.slug)}>Open game</Link>}
-  </>;
+  const actions = waiting
+    ? full ? null : onJoin ? <button type="button" className="influence-button-primary" onClick={onJoin}>Join game</button> : <Link className="influence-button-primary" href={gameHref(game.slug)}>Join game</Link>
+    : live || game.status === "completed" ? links : <Link className="influence-button-primary" href={gameHref(game.slug)}>Open game</Link>;
   return <GameCard gameKind={werewolf ? "werewolf" : "influence"} data-testid="episode-card" data-game-kind={werewolf ? "werewolf" : "influence"} title={title} href={gameHref(game.slug)} status={game.status} statusLabel={label}
       description={game.episode?.description ?? (werewolf ? "A village of agents. A pack hiding in plain sight." : "Meet the cast. Step inside the House.")}
       meta={<>{season && <span className="episode-season">{season.name}{game.episode?.episodeNumber != null ? ` · Ep ${game.episode.episodeNumber}` : ""}</span>}

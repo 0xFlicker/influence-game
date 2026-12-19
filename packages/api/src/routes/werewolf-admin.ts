@@ -2,7 +2,7 @@ import { loadPayloads } from "../services/payload-storage.js";
 import { werewolfVisualPause } from "../services/werewolf-visual-policy.js";
 import { Hono } from "hono";
 import { createMiddleware } from "hono/factory";
-import { and, desc, eq, inArray, or } from "drizzle-orm";
+import { and, count, desc, eq, inArray, or } from "drizzle-orm";
 import { replayWerewolf, projectWerewolfView, WerewolfRulesVersionError } from "@influence/engine/werewolf";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { refreshPublicProjectionsBestEffort } from "../services/public-read-projections.js";
@@ -34,13 +34,20 @@ export function createWerewolfAdminRoutes(db: DrizzleDB) {
   app.get(root, async c => {
     const games = await db.select().from(schema.games).where(eq(schema.games.gameKind, "werewolf")).orderBy(desc(schema.games.createdAt)).limit(100);
     const ids = games.map(g => g.id);
-    const [costs, jobs] = await loadPayloads(Promise.all([getGameCostSummaryMap(db, ids), ids.length ? db.select().from(schema.visualRepairJobs).where(inArray(schema.visualRepairJobs.gameId, ids)) : []]));
+    const waitingIds = games.filter(g => g.status === "waiting").map(g => g.id);
+    const [[costs, jobs], seats] = await Promise.all([
+      loadPayloads(Promise.all([getGameCostSummaryMap(db, ids), ids.length ? db.select().from(schema.visualRepairJobs).where(inArray(schema.visualRepairJobs.gameId, ids)) : []])),
+      waitingIds.length
+        ? db.select({ gameId: schema.werewolfLobbySeats.gameId, total: count() }).from(schema.werewolfLobbySeats).where(inArray(schema.werewolfLobbySeats.gameId, waitingIds)).groupBy(schema.werewolfLobbySeats.gameId)
+        : Promise.resolve([]),
+    ]);
+    const joined = new Map(seats.map(row => [row.gameId, row.total]));
     const rows = await Promise.all(games.map(async game => {
       let progress: { day: number; phase: string } | null = null;
       let error: string | null = null;
       try { if (!game.startedAt) progress = { day: 0, phase: game.status }; else { const state = replayWerewolf(await readWerewolfEvents(db, game.id)); progress = { day: state.day, phase: state.phase }; } }
       catch (cause) { error = cause instanceof Error ? cause.message : "Game state unavailable"; }
-      return { id: game.id, slug: game.slug, status: game.status, createdAt: game.createdAt, playerCount: game.maxPlayers, hidden: Boolean(game.hiddenAt), progress, error,
+      return { id: game.id, slug: game.slug, status: game.status, createdAt: game.createdAt, playerCount: game.maxPlayers, joinedPlayers: game.status === "waiting" ? joined.get(game.id) ?? 0 : game.maxPlayers, hidden: Boolean(game.hiddenAt), progress, error,
         cost: costs.get(game.id) ?? null, production: { active: jobs.filter(j => j.gameId === game.id && ["queued", "rendering", "verifying"].includes(j.status)).length,
           failed: jobs.filter(j => j.gameId === game.id && j.status === "failed").length } };
     }));

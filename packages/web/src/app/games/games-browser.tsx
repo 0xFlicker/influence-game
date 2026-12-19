@@ -161,7 +161,7 @@ export function GameCard({
 
   return (
     <>
-      <EpisodeCard game={game} onJoin={onJoin && "alivePlayers" in game ? () => onJoin(game) : undefined} management={canManage ? <div>
+      <EpisodeCard game={game} onJoin={onJoin && !isReadyToStart && "alivePlayers" in game ? () => onJoin(game) : undefined} management={canManage ? <div>
           <div className="flex items-center gap-2 flex-shrink-0 flex-wrap">
             {isJoinable && canStart && (
               <button

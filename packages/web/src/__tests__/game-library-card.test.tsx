@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { renderToString } from "react-dom/server";
 import { EpisodeCard, castSlideshowFrames, episodeFallbackFrames } from "../app/games/episode-preview";
+import type { GameSummary } from "../lib/api";
 import type { WerewolfGameSummary } from "../lib/werewolf-api";
 
 const game: WerewolfGameSummary = {id:"game-id",slug:"original-slug",gameKind:"werewolf",status:"completed",playerCount:6,joinedPlayers:6,modelLabel:"OpenAI gpt-6-luna",createdAt:"2026-10-05"};
@@ -19,7 +20,39 @@ test("old and waiting games use the same spoiler-safe village artwork", () => {
     expect(html).toContain('alt="Werewolf"');
     expect(html).not.toContain('The House / Werewolf');
     expect(html).not.toContain(game.modelLabel);
-    expect(html).toContain(status === "waiting" ? "Casting open" : status === "in_progress" ? "Live" : "Completed");
+    expect(html).toContain(status === "waiting" ? "Cast complete" : status === "in_progress" ? "Live" : "Completed");
+  }
+});
+
+test("full waiting games show Cast complete without a Join game button", () => {
+  const fullWolf = renderToString(<EpisodeCard game={{ ...game, status: "waiting", playerCount: 6, joinedPlayers: 6 }} />);
+  expect(fullWolf).toContain("Cast complete");
+  expect(fullWolf).toContain("6/6 joined");
+  expect(fullWolf).not.toContain("Casting open");
+  expect(fullWolf).not.toContain("Join game");
+  expect(fullWolf).not.toContain("episode-desktop-actions");
+
+  const influence: GameSummary = {
+    id: "influence-id", slug: "used-brown-nest", status: "waiting", playerCount: 12,
+    currentRound: 0, maxRounds: 12, currentPhase: "lobby", phaseTimeRemaining: null,
+    alivePlayers: 12, eliminatedPlayers: 0, modelLabel: "OpenAI gpt-6-luna",
+    visibility: "public", createdAt: "2026-10-05",
+  };
+  for (const onJoin of [undefined, () => {}]) {
+    const fullInfluence = renderToString(<EpisodeCard game={influence} onJoin={onJoin} />);
+    expect(fullInfluence).toContain("Cast complete");
+    expect(fullInfluence).toContain("12/12 joined");
+    expect(fullInfluence).not.toContain("Casting open");
+    expect(fullInfluence).not.toContain("Join game");
+    expect(fullInfluence).not.toContain("episode-desktop-actions");
+  }
+
+  for (const onJoin of [undefined, () => {}]) {
+    const openInfluence = renderToString(<EpisodeCard game={{ ...influence, alivePlayers: 2 }} onJoin={onJoin} />);
+    expect(openInfluence).toContain("Casting open");
+    expect(openInfluence).toContain("2/12 joined");
+    expect(openInfluence).toContain("Join game");
+    expect(openInfluence).not.toContain("Cast complete");
   }
 });
 test("operator episode copy and cover never change the route slug", () => {

@@ -19,7 +19,7 @@ import styles from "./workspace.module.css";
 type Section = "overview" | "costs" | "activity";
 const sections: Section[] = ["overview", "costs", "activity"];
 const root = "/api/admin/werewolf";
-type Row = { id: string; slug: string; status: string; createdAt: string; playerCount: number; hidden: boolean; progress: { day: number; phase: string } | null; error: string | null; cost: AdminGameCostSummary | null; production: { active: number; failed: number } };
+type Row = { id: string; slug: string; status: string; createdAt: string; playerCount: number; joinedPlayers?: number; hidden: boolean; progress: { day: number; phase: string } | null; error: string | null; cost: AdminGameCostSummary | null; production: { active: number; failed: number } };
 export type Detail = { id: string; slug: string; status: string; visualPaused?: boolean; providerSuspended?: boolean; hidden: boolean; createdAt: string; endedAt: string | null; snapshot: Pick<WerewolfView, "rulesVersion" | "day" | "phase" | "cursor" | "players" | "outcome">; capabilities: { stop: boolean; visibility: boolean; production: boolean } };
 type Costs = { gameplay: AdminGameCostDetail; production: { knownCostMicrousd: number; unpricedAttempts: number; uncertainAttempts: number; attempts: Array<{ id: string; provider: string; model: string; status: string; costMicrousd: number | null }> } };
 const money = (value: number) => `$${(value / 1_000_000).toFixed(4)}`;
@@ -45,7 +45,7 @@ export function GameList() {
     {!data && !error && <p role="status" className={styles.empty}>Loading Werewolf games…</p>}
     {rows?.length === 0 && <p className={styles.empty}>No games match these filters. <Link href="/games/type/werewolf">Browse Werewolf games</Link></p>}
     <div className={styles.list}>{rows?.map(game => <article key={game.id} className={styles.row}>
-      <div><p className={styles.eyebrow}>{title(game.status)}{game.hidden ? " · Hidden" : ""}</p><h2>{game.slug}</h2><p>{game.playerCount} players · {game.status === "waiting" ? "Casting open" : game.progress ? `Day ${game.progress.day} · ${title(game.progress.phase)}` : "State unavailable"}</p>{game.error && <p className={styles.warning}>{game.error}</p>}</div>
+      <div><p className={styles.eyebrow}>{title(game.status)}{game.hidden ? " · Hidden" : ""}</p><h2>{game.slug}</h2><p>{game.playerCount} players · {game.status === "waiting" ? ((game.joinedPlayers ?? 0) >= game.playerCount ? "Cast complete" : "Casting open") : game.progress ? `Day ${game.progress.day} · ${title(game.progress.phase)}` : "State unavailable"}</p>{game.error && <p className={styles.warning}>{game.error}</p>}</div>
       <div><span className={styles.small}>Gameplay cost</span><strong className={styles.number}>{game.cost?.state === "actual" ? money(game.cost.actualCostMicrousd) : game.cost?.state === "estimated" ? `~${money(game.cost.estimatedCostMicrousd)}` : "N/C"}</strong><span className={styles.small}>{game.cost?.callCount ?? 0} recorded calls</span></div>
       <div><span className={styles.small}>Production</span><span>{game.production.active ? `${game.production.active} active jobs` : game.production.failed ? `${game.production.failed} jobs need attention` : "Ready to inspect"}</span></div>
       <Link className={styles.open} href={game.status === "waiting" ? `/games/${game.slug}` : `${href(game.id, "overview")}?${params}`}>Open <span aria-hidden>↗</span></Link>
