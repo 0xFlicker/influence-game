@@ -397,13 +397,19 @@ describe("puzzler-cues and HouseReplay manifest compilation", () => {
       "m-results:narrator",
     ]);
     expect(compiled.cues.map((c) => c.momentId)).toEqual([
-      "m-rules",
+      "m-rules:narrator",
+      "m-conv:thinking",
       "m-conv",
-      "m-conv",
-      "m-play",
-      "m-play",
-      "m-results",
+      "m-play:thinking",
+      "m-play:narrator",
+      "m-results:narrator",
     ]);
+    expect(
+      compiled.cues.map((c) => (c.source.kind === "puzzler" ? c.source.momentId : null)),
+    ).toEqual(["m-rules", "m-conv", "m-conv", "m-play", "m-play", "m-results"]);
+    expect(new Set(compiled.cues.map((c) => c.ir?.anchor.canonicalKey)).size).toBe(
+      compiled.cues.length,
+    );
     // Play narrator preceded by its own thought cue does not duplicate inline thinking.
     expect(compiled.cues[4]!.timing.thinking).toBeNull();
     expect(compiled.cues[4]!.timing.recording?.assetId).toBe("assets/play-narr.mp3");

@@ -9,6 +9,7 @@ import type { ProductionCatalog } from "@influence/engine/production-moments";
 import type { ProductionRecording } from "@influence/engine/production-moments/recordings";
 import type { PublishedAudioClip, PublishedAudioTrack } from "@influence/engine/audio-track";
 import type { CachedAsset } from "./replay-export/assets";
+import { withCanonicalIR } from "./replay-export/presentation-ir";
 import type { ExportCue } from "./replay-export/cues";
 import { attachCueRecording, recordingIdentity } from "./replay-export/generated-audio";
 import { resolveApiUrl, type GameStatus } from "./api";
@@ -95,7 +96,7 @@ export function bindPuzzlerProductionPresentation(
   });
   return catalog.moments.map((moment, index) => ({
     id: moment.id,
-    segments: [{ ...cues[index]!, momentId: moment.id }],
+    segments: [withCanonicalIR({ ...cues[index]!, momentId: moment.id })],
   }));
 }
 

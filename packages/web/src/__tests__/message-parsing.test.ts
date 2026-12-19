@@ -315,20 +315,33 @@ describe("wsEntryToTranscriptEntry", () => {
 });
 
 describe("isLegacyClassicTranscriptEligible", () => {
-  it("allows only historical classic Influence entries without canonical structured authority", () => {
+  it("allows only explicit historical classic Influence entries without canonical structured authority", () => {
     expect(isLegacyClassicTranscriptEligible({ gameKind: "influence", gameKernel: "classic" })).toBe(true);
-    expect(isLegacyClassicTranscriptEligible({ gameKind: "werewolf" })).toBe(false);
-    expect(isLegacyClassicTranscriptEligible({ gameKind: "puzzler" })).toBe(false);
+    // Missing context fails closed so callers cannot bypass format/cross-game isolation.
+    expect(isLegacyClassicTranscriptEligible({})).toBe(false);
+    expect(isLegacyClassicTranscriptEligible({ gameKind: "influence" })).toBe(false);
+    expect(isLegacyClassicTranscriptEligible({ gameKernel: "classic" })).toBe(false);
+    expect(isLegacyClassicTranscriptEligible({ gameKind: "werewolf", gameKernel: "classic" })).toBe(false);
+    expect(isLegacyClassicTranscriptEligible({ gameKind: "puzzler", gameKernel: "classic" })).toBe(false);
     expect(isLegacyClassicTranscriptEligible({ gameKind: "influence", gameKernel: "format" })).toBe(false);
     expect(
       isLegacyClassicTranscriptEligible({
         gameKind: "influence",
+        gameKernel: "format",
+        entry: { phase: "JURY_QUESTIONS" },
+      }),
+    ).toBe(false);
+    expect(
+      isLegacyClassicTranscriptEligible({
+        gameKind: "influence",
+        gameKernel: "classic",
         entry: { phase: "FORMAT_MINGLE" },
       }),
     ).toBe(false);
     expect(
       isLegacyClassicTranscriptEligible({
         gameKind: "influence",
+        gameKernel: "classic",
         entry: {
           phase: "VOTE",
           houseResult: { eventSequence: 10, authoringRevision: "results-mc-v1" },
@@ -338,9 +351,20 @@ describe("isLegacyClassicTranscriptEligible", () => {
     expect(
       isLegacyClassicTranscriptEligible({
         gameKind: "influence",
+        gameKernel: "classic",
         entry: {
           phase: "VOTE",
           decisionSpeech: { action: "format-pick", actorId: "p1" },
+        },
+      }),
+    ).toBe(false);
+    expect(
+      isLegacyClassicTranscriptEligible({
+        gameKind: "influence",
+        gameKernel: "classic",
+        entry: {
+          phase: "JURY_QUESTIONS",
+          formalSpeech: { kind: "jury_question", targetId: "p2", text: "Why did you vote that way?" },
         },
       }),
     ).toBe(false);

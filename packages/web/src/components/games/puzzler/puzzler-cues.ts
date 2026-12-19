@@ -158,11 +158,12 @@ function buildThoughtOnlyCue(
 ): ExportCue {
   const actorId = moment.thinking?.actorId ?? moment.speech?.speakerId ?? (moment.scene.kind === "play" ? moment.scene.actorId : undefined);
   const actorName = actorId ? sceneName(source, actorId, moment.scene) : "Contestant";
+  const thoughtCatalogId = puzzlerThinkingClipKey(moment.id);
   return {
-    momentId: moment.id,
+    momentId: thoughtCatalogId,
     ...(moment.speech ? { previousRoomSpeakerId: moment.speech.previousSpeakerId } : {}),
     timing: {
-      key: puzzlerThinkingClipKey(moment.id),
+      key: thoughtCatalogId,
       baseDurationMs: 1,
       kind: "thinking",
       speech: null,
@@ -241,7 +242,7 @@ function buildMomentCue(
     const caption = sceneConversationCaption(moment, source);
 
     return {
-      momentId: moment.id,
+      momentId: timingKey,
       previousRoomSpeakerId: moment.speech.previousSpeakerId,
       timing: {
         key: timingKey,
@@ -283,7 +284,7 @@ function buildMomentCue(
       : null;
 
     return {
-      momentId: moment.id,
+      momentId: timingKey,
       timing: {
         key: timingKey,
         baseDurationMs: readingMs,
@@ -323,7 +324,7 @@ function buildMomentCue(
     const hasNarratorAudio = Boolean(narratorClip);
 
     return {
-      momentId: moment.id,
+      momentId: timingKey,
       timing: {
         key: timingKey,
         baseDurationMs: readingMs,
@@ -365,7 +366,7 @@ function buildMomentCue(
   const hasNarratorAudio = Boolean(narratorClip);
 
   return {
-    momentId: moment.id,
+    momentId: timingKey,
     timing: {
       key: timingKey,
       baseDurationMs: readingMs,

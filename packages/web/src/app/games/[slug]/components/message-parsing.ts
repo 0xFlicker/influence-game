@@ -25,8 +25,8 @@ export function isLegacyClassicTranscriptEligible(context: {
     >
   > | null;
 }): boolean {
-  if (context.gameKind && context.gameKind !== "influence") return false;
-  if (context.gameKernel === "format") return false;
+  if (context.gameKind !== "influence") return false;
+  if (context.gameKernel !== "classic") return false;
   const entry = context.entry;
   if (entry) {
     if (typeof entry.phase === "string" && entry.phase.startsWith("FORMAT_")) return false;

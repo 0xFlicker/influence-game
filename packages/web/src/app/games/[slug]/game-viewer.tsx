@@ -1196,7 +1196,12 @@ export function GameViewer({
         {mobileTab === "chat" &&
           replayGame.currentPhase === "JURY_QUESTIONS" &&
           !isReplay && (
-            <JuryDMView messages={currentJuryMessages} players={game.players} />
+            <JuryDMView
+              messages={currentJuryMessages}
+              players={game.players}
+              gameKind="influence"
+              gameKernel={game.gameKernel ?? game.watchState?.gameKernel ?? "classic"}
+            />
           )}
         {mobileTab === "chat" &&
           (replayGame.currentPhase === "REVEAL" ||
@@ -1439,6 +1444,8 @@ export function GameViewer({
               <JuryDMView
                 messages={currentJuryMessages}
                 players={game.players}
+                gameKind="influence"
+                gameKernel={game.gameKernel ?? game.watchState?.gameKernel ?? "classic"}
               />
             )}
 

@@ -2,7 +2,12 @@ import { validateCanonicalPresentationCueIR } from "@influence/engine/presentati
 import type { ProductionFrameRange } from "@influence/engine/production-moments/settings";
 import { assertNoPrivateFields } from "./source";
 import type { ExportCue } from "./cues";
-import { resolveExportCueIR } from "./presentation-ir";
+import {
+  canonicalCueIREquals,
+  compileExportCueIR,
+  hasPuzzlerPublicPrivateEvidence,
+  hasWerewolfCueMysteryPrivateEvidence,
+} from "./presentation-ir";
 import type { CompiledTiming, TimingProfile } from "./timing";
 import type { AudioSchedule } from "./audio";
 import type { CachedAsset } from "./assets";
@@ -127,31 +132,49 @@ export function validateManifest(value: ReplayManifest): void {
       throw new Error("Invalid or discontinuous bundle timeline");
     keys.add(time.key);
     boundary = time.endMs;
-    const ir = resolveExportCueIR(cue);
+    const expectedIr = compileExportCueIR(cue);
+    if (cue.ir !== undefined && !canonicalCueIREquals(cue.ir, expectedIr)) {
+      throw new Error("Manifest cue IR does not match current cue fields");
+    }
     if (cue.picture.kind !== value.game.kind && !(value.game.kind === "werewolf" && cue.picture.kind === "werewolf-opening")
       && !(value.game.kind === "influence" && cue.picture.kind === "influence-opening")
       && !(cue.picture.kind === "thinking" && cue.picture.gameKind === value.game.kind))
       throw new Error("Mixed game kinds in bundle");
     if (value.game.audience === "mystery" && cue.picture.kind === "werewolf") {
-      const moment = cue.picture.cue.moment;
       if (
         cue.timing.thinking ||
-        moment.night ||
-        Object.keys(moment.wolfForms ?? {}).length ||
-        moment.transformWolfIds?.length ||
-        moment.entry.kind === "pack_vote" ||
-        (moment.entry.kind === "speech" && moment.entry.audience === "pack")
+        cue.timing.thinkingRecording ||
+        hasWerewolfCueMysteryPrivateEvidence(cue.picture.cue)
       )
         throw new Error("Mystery bundle contains private evidence");
     }
     if (
-      disallowPrivate &&
-      (cue.picture.kind === "thinking" ||
+      value.game.kind === "puzzler" &&
+      value.game.audience === "public" &&
+      cue.picture.kind === "puzzler" &&
+      (cue.picture.thoughtOnly ||
+        hasPuzzlerPublicPrivateEvidence(cue.picture.moment, cue.picture.seats))
+    ) {
+      throw new Error("Public Puzzler bundle contains private evidence");
+    }
+    if (disallowPrivate) {
+      if (
+        cue.picture.kind === "thinking" ||
         cue.timing.thinking ||
-        (cue.picture.kind === "puzzler" && (cue.picture.thoughtOnly || cue.picture.moment.thinking)))
-    )
-      throw new Error("Mystery bundle contains private thinking");
-    validateCanonicalPresentationCueIR(ir, { gameKind: value.game.kind, disallowPrivate });
+        cue.timing.thinkingRecording ||
+        (cue.picture.kind === "puzzler" && (cue.picture.thoughtOnly || cue.picture.moment.thinking))
+      ) {
+        throw new Error("Mystery bundle contains private thinking");
+      }
+      if (
+        (time.thought !== null && time.thought !== undefined) ||
+        time.thinkingRecording !== undefined ||
+        time.segments.some((segment) => segment.kind === "thinking")
+      ) {
+        throw new Error("Mystery bundle timeline contains private thinking");
+      }
+    }
+    validateCanonicalPresentationCueIR(expectedIr, { gameKind: value.game.kind, disallowPrivate });
   }
   if (
     !Number.isFinite(value.audio?.durationMs) ||

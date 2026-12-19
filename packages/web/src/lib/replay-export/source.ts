@@ -39,25 +39,36 @@ export interface ReadReplayJsonInit {
 }
 export type ReadReplayJson = <T>(path: string, init?: ReadReplayJsonInit) => Promise<T>;
 
+/**
+ * Shared Werewolf Mystery privacy predicate enforced identically across source
+ * windows, Canonical Presentation IR compilation, and serialized manifest checks.
+ * Legitimate terminal post-outcome role reveals remain allowed.
+ */
+export function hasWerewolfMysteryPrivateEvidence(
+  moment: WerewolfWatchWindow["moments"][number],
+): boolean {
+  return Boolean(
+    moment.night ||
+    (moment.wolfForms && Object.keys(moment.wolfForms).length > 0) ||
+    moment.transformWolfIds?.length ||
+    moment.entry.kind === "pack_vote" ||
+    (moment.entry.kind === "speech" && moment.entry.audience === "pack") ||
+    (moment.entry.kind === "night" &&
+      (moment.entry.attackTargetId !== undefined ||
+        moment.entry.protectedId !== undefined ||
+        moment.entry.investigation !== undefined ||
+        moment.entry.snipe !== undefined)) ||
+    moment.snapshot.players.some((p) => Boolean(p.items?.length)) ||
+    (!moment.snapshot.outcome &&
+      moment.snapshot.players.some((p) => p.role !== undefined)),
+  );
+}
+
 /** Defense in depth on the serialized boundary; terminal public cast roles remain allowed. */
 export function assertMysteryWindow(window: WerewolfWatchWindow) {
   assertNoPrivateFields(window);
   for (const moment of window.moments) {
-    if (
-      moment.night ||
-      (moment.wolfForms && Object.keys(moment.wolfForms).length) ||
-      moment.transformWolfIds?.length ||
-      moment.entry.kind === "pack_vote" ||
-      (moment.entry.kind === "speech" && moment.entry.audience === "pack") ||
-      (moment.entry.kind === "night" &&
-        (moment.entry.attackTargetId !== undefined ||
-          moment.entry.protectedId !== undefined ||
-          moment.entry.investigation !== undefined ||
-          moment.entry.snipe !== undefined)) ||
-      moment.snapshot.players.some((p) => p.items?.length) ||
-      (!moment.snapshot.outcome &&
-        moment.snapshot.players.some((p) => p.role !== undefined))
-    )
+    if (hasWerewolfMysteryPrivateEvidence(moment))
       throw new Error("Mystery export contains private night or role evidence");
   }
 }

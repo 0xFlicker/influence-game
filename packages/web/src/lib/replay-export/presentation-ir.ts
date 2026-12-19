@@ -10,8 +10,45 @@ import {
   type PresentationStageKind,
 } from "@influence/engine/presentation-ir";
 import { puzzlerNarratorText } from "@influence/engine/puzzler/narrator-text";
+import { stableProductionJson } from "@influence/engine/production-moments/export";
+import type { SceneMoment } from "@influence/engine/competitions/scene";
 import { puzzlerSeatBadge } from "../../components/games/puzzler/puzzler-svg-board";
 import type { ExportCue } from "./cues";
+import type { WerewolfWatchCue } from "../../components/games/werewolf/werewolf-watch-model";
+import { hasWerewolfMysteryPrivateEvidence } from "./source";
+
+/**
+ * Shared Werewolf cue-level Mystery privacy predicate covering both the underlying
+ * canonical moment and cue-level omniscient night/transformation staging fields.
+ */
+export function hasWerewolfCueMysteryPrivateEvidence(cue: WerewolfWatchCue): boolean {
+  return Boolean(
+    cue.nightAction ||
+      cue.nightDecision ||
+      cue.transformation ||
+      hasWerewolfMysteryPrivateEvidence(cue.moment),
+  );
+}
+
+/**
+ * Shared Puzzler Public privacy predicate: rejects thinking and any conversation
+ * whose audience does not include every seat in the match roster (matching
+ * `acceptedSpeech` in `packages/api/src/services/puzzler/scene-source.ts`).
+ */
+export function hasPuzzlerPublicPrivateEvidence(
+  moment: Pick<SceneMoment, "thinking" | "speech">,
+  seats: ReadonlyArray<{ readonly id: string }>,
+): boolean {
+  if (moment.thinking) return true;
+  if (moment.speech) {
+    if (seats.length === 0) return true;
+    const participants = new Set(moment.speech.participants);
+    if (!seats.every((seat) => participants.has(seat.id))) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function deriveGameKind(cue: ExportCue): PresentationGameKind {
   switch (cue.picture.kind) {
@@ -192,15 +229,17 @@ export function compileExportCueIR(cue: ExportCue): CanonicalPresentationCueIR {
   }
 
   // Determine canonical privacy flag
-  let containsPrivateEvidence = Boolean(thinking || cue.timing.thinking);
+  let containsPrivateEvidence = Boolean(
+    thinking || cue.timing.thinking || cue.timing.thinkingRecording,
+  );
   if (picture.kind === "werewolf") {
-    const moment = picture.cue.moment;
+    if (hasWerewolfCueMysteryPrivateEvidence(picture.cue)) {
+      containsPrivateEvidence = true;
+    }
+  } else if (picture.kind === "puzzler") {
     if (
-      moment.night ||
-      Object.keys(moment.wolfForms ?? {}).length > 0 ||
-      Boolean(moment.transformWolfIds?.length) ||
-      moment.entry.kind === "pack_vote" ||
-      (moment.entry.kind === "speech" && moment.entry.audience === "pack")
+      picture.thoughtOnly ||
+      hasPuzzlerPublicPrivateEvidence(picture.moment, picture.seats)
     ) {
       containsPrivateEvidence = true;
     }
@@ -237,12 +276,20 @@ export function withCanonicalIR<T extends ExportCue>(cue: T): T {
 }
 
 /**
- * Resolve canonical IR for any cue, compiling on-the-fly when reading
- * historical pre-IR `ReplayManifest` bundles or unattached cues.
+ * Exact structural comparison between two `CanonicalPresentationCueIR` objects
+ * used by manifest validation to reject stale or tampered serialized IR.
+ */
+export function canonicalCueIREquals(
+  a: CanonicalPresentationCueIR,
+  b: CanonicalPresentationCueIR,
+): boolean {
+  return stableProductionJson(a) === stableProductionJson(b);
+}
+
+/**
+ * Resolve canonical IR for any cue directly from its current fields so spreads,
+ * post-compilation edits, and pre-IR historical manifests always agree.
  */
 export function resolveExportCueIR(cue: ExportCue): CanonicalPresentationCueIR {
-  if (cue.ir && cue.ir.anchor.momentId === cue.momentId) {
-    return cue.ir;
-  }
   return compileExportCueIR(cue);
 }
