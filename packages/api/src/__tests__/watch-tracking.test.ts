@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
+import { WATCH_MAX_REACTED_CUES_PER_VIEWER_PER_GAME } from "@influence/engine/watch-tracking";
 import { eq } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { seedRBAC } from "../db/rbac-seed.js";
@@ -668,5 +669,259 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
       });
       expect({ label, status: reactRes.status }).toEqual({ label, status: 401 });
     }
+  });
+
+  test("flushDirtyWatchStateToPostgres serializes reaction userId checks with concurrent account deletion", async () => {
+    const game = await insertGame("influence");
+    const userId = await insertUser();
+
+    // Hold a FOR NO KEY UPDATE lock on the user row (mirroring deleteAccountInTransactionWithProjectionTarget)
+    // and mark deleted_at before committing, while a flush transaction starts concurrently with stale userId.
+    let releaseDeletion!: () => void;
+    const deletionLocked = new Promise<void>((resolve) => {
+      void db.transaction(async (tx) => {
+        await tx.select().from(schema.users).where(eq(schema.users.id, userId)).for("no key update");
+        resolve();
+        await new Promise<void>((done) => {
+          releaseDeletion = done;
+        });
+        await tx
+          .update(schema.users)
+          .set({ deletedAt: new Date().toISOString(), displayName: null, handle: null })
+          .where(eq(schema.users.id, userId));
+        await tx
+          .update(schema.watchMomentReactions)
+          .set({ userId: null })
+          .where(eq(schema.watchMomentReactions.userId, userId));
+      });
+    });
+
+    await deletionLocked;
+
+    const flushPromise = flushDirtyWatchStateToPostgres(db, {
+      transport: {
+        readUserProgress: async () => null,
+        readUserProgressBatch: async () => ({}),
+        putUserProgress: async () => ({ saved: true }),
+        recordUniqueView: async () => ({ counted: true }),
+        recordMomentReaction: async () => ({ sentiment: "up", tapCount: 1 }),
+        listDirtyGames: async () => [{ gameId: game.id, dirtyAtMs: 7_000, hasViews: false, hasReactions: true }],
+        readGameStats: async () => null,
+        listGameReactions: async () => [
+          {
+            gameId: game.id,
+            gameKind: "influence",
+            cueHash: "race-cue",
+            viewerKeyHash: "race-viewer",
+            userId,
+            cueKey: "r2:speech:1",
+            previousCueKey: null,
+            sentiment: "up",
+            tapCount: 2,
+            elapsedMs: 500,
+            cueDurationMs: 4000,
+            boundaryDistanceMs: 500,
+            activePart: "speech",
+            audience: null,
+            playbackMode: "replay",
+            firstReactedAtMs: 6_500,
+            updatedAtMs: 7_000,
+          },
+        ],
+        clearDirtyGameIfUnchanged: async () => true,
+        isUserDeleted: async () => false,
+        deleteUserWatchData: async () => ({ deletedProgressCount: 0, anonymizedReactionCount: 0 }),
+      },
+    });
+
+    // Give flush time to block on FOR SHARE, then commit deletion.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    releaseDeletion();
+    await flushPromise;
+
+    const rows = await db
+      .select()
+      .from(schema.watchMomentReactions)
+      .where(eq(schema.watchMomentReactions.gameId, game.id));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.userId).toBeNull();
+  });
+
+  test("enforces durable per-viewer/game cue cap on /api/watch/moment-reaction and skips already-flushed historical reactions", async () => {
+    const game = await insertGame("influence");
+    const watchApp = createWatchRoutes(db);
+    const headers = {
+      "Content-Type": "application/json",
+      "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0",
+      "cloudfront-viewer-address": "203.0.113.55:44000",
+    };
+
+    for (let i = 0; i < WATCH_MAX_REACTED_CUES_PER_VIEWER_PER_GAME; i++) {
+      const res = await watchApp.request("/api/watch/moment-reaction", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          gameId: game.id,
+          gameKind: "influence",
+          cueKey: `r1:cue:${i}`,
+          sentiment: "up",
+          tapCount: 1,
+          elapsedMs: 250,
+          activePart: "speech",
+          playbackMode: "replay",
+        }),
+      });
+      expect(res.status).toBe(200);
+    }
+
+    // 51st distinct cue returns HTTP 429 cap_exceeded.
+    const cappedRes = await watchApp.request("/api/watch/moment-reaction", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        gameId: game.id,
+        gameKind: "influence",
+        cueKey: "r1:cue:overflow",
+        sentiment: "up",
+        tapCount: 1,
+        elapsedMs: 250,
+        activePart: "speech",
+        playbackMode: "replay",
+      }),
+    });
+    expect(cappedRes.status).toBe(429);
+    expect(await cappedRes.json()).toMatchObject({ recorded: false, reason: "cap_exceeded" });
+
+    // Re-tapping an already-reacted cue still succeeds.
+    const existingRes = await watchApp.request("/api/watch/moment-reaction", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        gameId: game.id,
+        gameKind: "influence",
+        cueKey: "r1:cue:0",
+        sentiment: "down",
+        tapCount: 1,
+        elapsedMs: 300,
+        activePart: "speech",
+        playbackMode: "replay",
+      }),
+    });
+    expect(existingRes.status).toBe(200);
+
+    // Incremental flush skips reactions older than committed watermark - 60s.
+    const flushGame = await insertGame("influence");
+    const flush1 = await flushDirtyWatchStateToPostgres(db, {
+      transport: {
+        readUserProgress: async () => null,
+        readUserProgressBatch: async () => ({}),
+        putUserProgress: async () => ({ saved: true }),
+        recordUniqueView: async () => ({ counted: true }),
+        recordMomentReaction: async () => ({ sentiment: "up", tapCount: 1 }),
+        listDirtyGames: async () => [{ gameId: flushGame.id, dirtyAtMs: 500_000, hasViews: false, hasReactions: true }],
+        readGameStats: async () => null,
+        listGameReactions: async () => [
+          {
+            gameId: flushGame.id,
+            gameKind: "influence",
+            cueHash: "old-cue",
+            viewerKeyHash: "v1",
+            userId: null,
+            cueKey: "r1:old",
+            previousCueKey: null,
+            sentiment: "up",
+            tapCount: 1,
+            elapsedMs: 100,
+            cueDurationMs: 4000,
+            boundaryDistanceMs: 100,
+            activePart: "speech",
+            audience: null,
+            playbackMode: "replay",
+            firstReactedAtMs: 100_000,
+            updatedAtMs: 100_000,
+          },
+          {
+            gameId: flushGame.id,
+            gameKind: "influence",
+            cueHash: "new-cue",
+            viewerKeyHash: "v1",
+            userId: null,
+            cueKey: "r2:new",
+            previousCueKey: null,
+            sentiment: "up",
+            tapCount: 2,
+            elapsedMs: 200,
+            cueDurationMs: 4000,
+            boundaryDistanceMs: 200,
+            activePart: "speech",
+            audience: null,
+            playbackMode: "replay",
+            firstReactedAtMs: 500_000,
+            updatedAtMs: 500_000,
+          },
+        ],
+        clearDirtyGameIfUnchanged: async () => true,
+        isUserDeleted: async () => false,
+        deleteUserWatchData: async () => ({ deletedProgressCount: 0, anonymizedReactionCount: 0 }),
+      },
+    });
+    expect(flush1.flushedReactions).toBe(2);
+
+    // Second flush with only 1 newer reaction skips the historical 100_000ms row.
+    const flush2 = await flushDirtyWatchStateToPostgres(db, {
+      transport: {
+        readUserProgress: async () => null,
+        readUserProgressBatch: async () => ({}),
+        putUserProgress: async () => ({ saved: true }),
+        recordUniqueView: async () => ({ counted: true }),
+        recordMomentReaction: async () => ({ sentiment: "up", tapCount: 1 }),
+        listDirtyGames: async () => [{ gameId: flushGame.id, dirtyAtMs: 700_000, hasViews: false, hasReactions: true }],
+        readGameStats: async () => null,
+        listGameReactions: async () => [
+          {
+            gameId: flushGame.id,
+            gameKind: "influence",
+            cueHash: "old-cue",
+            viewerKeyHash: "v1",
+            userId: null,
+            cueKey: "r1:old",
+            previousCueKey: null,
+            sentiment: "up",
+            tapCount: 1,
+            elapsedMs: 100,
+            cueDurationMs: 4000,
+            boundaryDistanceMs: 100,
+            activePart: "speech",
+            audience: null,
+            playbackMode: "replay",
+            firstReactedAtMs: 100_000,
+            updatedAtMs: 100_000,
+          },
+          {
+            gameId: flushGame.id,
+            gameKind: "influence",
+            cueHash: "newest-cue",
+            viewerKeyHash: "v1",
+            userId: null,
+            cueKey: "r3:newest",
+            previousCueKey: null,
+            sentiment: "down",
+            tapCount: 1,
+            elapsedMs: 300,
+            cueDurationMs: 4000,
+            boundaryDistanceMs: 300,
+            activePart: "speech",
+            audience: null,
+            playbackMode: "replay",
+            firstReactedAtMs: 700_000,
+            updatedAtMs: 700_000,
+          },
+        ],
+        clearDirtyGameIfUnchanged: async () => true,
+        isUserDeleted: async () => false,
+        deleteUserWatchData: async () => ({ deletedProgressCount: 0, anonymizedReactionCount: 0 }),
+      },
+    });
+    expect(flush2.flushedReactions).toBe(1);
   });
 });

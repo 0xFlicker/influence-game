@@ -1,4 +1,5 @@
 import {
+  WATCH_MAX_REACTED_CUES_PER_VIEWER_PER_GAME,
   WATCH_MAX_TAPS_PER_CUE,
   type WatchAudience,
   type WatchGameKind,
@@ -105,6 +106,13 @@ export class WatchUserDeletedError extends Error {
   constructor(readonly userId: string) {
     super("Account has been deleted");
     this.name = "WatchUserDeletedError";
+  }
+}
+
+export class WatchReactionCapExceededError extends Error {
+  constructor(readonly gameId: string) {
+    super("Reaction limit reached for this game");
+    this.name = "WatchReactionCapExceededError";
   }
 }
 
@@ -556,7 +564,14 @@ export function createAwsSigV4WatchStateTransport(
           updatedAtMs: { N: String(record.nowMs) },
           version: { N: String(nextVersion) },
         };
-        if (record.userId) item.userId = { S: record.userId };
+        if (record.userId) {
+          item.userId = { S: record.userId };
+        } else {
+          // Anonymous viewerKeyHash rotates every UTC day, so a 7-day TTL outlives
+          // the day bucket + daily PostgreSQL flush while preventing permanent
+          // unbounded accumulation of anonymous DynamoDB reaction rows.
+          item.ttl = { N: String(Math.floor(record.nowMs / 1000) + 7 * 86_400) };
+        }
         if (record.previousCueKey) item.previousCueKey = { S: record.previousCueKey };
         if (record.cueDurationMs !== null) item.cueDurationMs = { N: String(record.cueDurationMs) };
         if (record.audience) item.audience = { S: record.audience };
@@ -631,6 +646,37 @@ export function createAwsSigV4WatchStateTransport(
           });
         }
 
+        let capCheckIndex = -1;
+        if (!hasExistingRow) {
+          capCheckIndex = transactItems.length;
+          const capUpdate: Record<string, unknown> = {
+            TableName: config.tableName,
+            Key: {
+              pk: { S: `REACTION_CAP#${record.gameId}` },
+              sk: { S: record.viewerKeyHash },
+            },
+            ConditionExpression: "attribute_not_exists(uniqueCueCount) OR uniqueCueCount < :maxCues",
+          };
+          if (!record.userId) {
+            capUpdate.UpdateExpression = "ADD uniqueCueCount :one SET updatedAtMs = :nowMs, #ttl = :capTtl";
+            capUpdate.ExpressionAttributeNames = { "#ttl": "ttl" };
+            capUpdate.ExpressionAttributeValues = {
+              ":one": { N: "1" },
+              ":nowMs": { N: String(record.nowMs) },
+              ":maxCues": { N: String(WATCH_MAX_REACTED_CUES_PER_VIEWER_PER_GAME) },
+              ":capTtl": { N: String(Math.floor(record.nowMs / 1000) + 48 * 3_600) },
+            };
+          } else {
+            capUpdate.UpdateExpression = "ADD uniqueCueCount :one SET updatedAtMs = :nowMs";
+            capUpdate.ExpressionAttributeValues = {
+              ":one": { N: "1" },
+              ":nowMs": { N: String(record.nowMs) },
+              ":maxCues": { N: String(WATCH_MAX_REACTED_CUES_PER_VIEWER_PER_GAME) },
+            };
+          }
+          transactItems.push({ Update: capUpdate });
+        }
+
         let deletedCheckIndex = -1;
         if (record.userId) {
           deletedCheckIndex = transactItems.length;
@@ -669,6 +715,13 @@ export function createAwsSigV4WatchStateTransport(
             && error.isTransactionConditionalFailureAt(deletedCheckIndex)
           ) {
             throw new WatchUserDeletedError(record.userId!);
+          }
+          if (
+            capCheckIndex >= 0
+            && error instanceof DynamoWatchError
+            && error.isTransactionConditionalFailureAt(capCheckIndex)
+          ) {
+            throw new WatchReactionCapExceededError(record.gameId);
           }
           if (
             error instanceof DynamoWatchError
@@ -817,6 +870,7 @@ export function createAwsSigV4WatchStateTransport(
           ExpressionAttributeValues: {
             ":pk": { S: `USER#${userId}` },
           },
+          ConsistentRead: true,
           ...(exclusiveStartKey ? { ExclusiveStartKey: exclusiveStartKey } : {}),
         });
 

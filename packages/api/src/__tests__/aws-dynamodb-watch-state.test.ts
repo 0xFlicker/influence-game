@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { WATCH_MAX_REACTED_CUES_PER_VIEWER_PER_GAME } from "@influence/engine/watch-tracking";
 import {
   createAwsSigV4WatchStateTransport,
   isCloudWatchStateActive,
   setCloudWatchStateTransportForTests,
+  WatchReactionCapExceededError,
   WatchUserDeletedError,
 } from "../lib/aws-dynamodb-watch-state.js";
 
@@ -56,6 +58,11 @@ function createFakeDynamoFetch(
       const incomingTs = Number(vals[":updatedAtMs"]?.N ?? 0);
       return existingTs <= incomingTs;
     }
+    if (cond.includes("uniqueCueCount < :maxCues")) {
+      const current = Number(existing?.uniqueCueCount?.N ?? 0);
+      const maxCues = Number(vals[":maxCues"]?.N ?? 0);
+      return current < maxCues;
+    }
     if (cond.includes("dirtyAtMs <= :flushedDirtyAtMs") && existing) {
       const currentDirty = Number(existing.dirtyAtMs?.N ?? 0);
       const flushed = Number(vals[":flushedDirtyAtMs"]?.N ?? 0);
@@ -75,6 +82,12 @@ function createFakeDynamoFetch(
     if (expr.includes("ADD viewCount :one")) {
       existing.viewCount = { N: String(Number(existing.viewCount?.N ?? 0) + Number(vals[":one"]?.N ?? 0)) };
     }
+    if (expr.includes("ADD uniqueCueCount :one")) {
+      existing.uniqueCueCount = {
+        N: String(Number(existing.uniqueCueCount?.N ?? 0) + Number(vals[":one"]?.N ?? 0)),
+      };
+    }
+    if (vals[":capTtl"]) existing.ttl = vals[":capTtl"];
     if (expr.includes("ADD upReactionCount :upDelta, downReactionCount :downDelta")) {
       existing.upReactionCount = {
         N: String(Number(existing.upReactionCount?.N ?? 0) + Number(vals[":upDelta"]?.N ?? 0)),
@@ -376,6 +389,13 @@ describe("DynamoDB watch state transport", () => {
 
     const deleted = await transport.deleteUserWatchData("u1");
     expect(deleted).toEqual({ deletedProgressCount: 2, anonymizedReactionCount: 1 });
+    const erasureQueries = fake.calls.filter(
+      (c) =>
+        c.target === "DynamoDB_20120810.Query"
+        && (c.body.ExpressionAttributeValues as Record<string, DdbAttr>)[":pk"]?.S === "USER#u1",
+    );
+    expect(erasureQueries.length).toBeGreaterThanOrEqual(1);
+    expect(erasureQueries.every((c) => c.body.ConsistentRead === true)).toBe(true);
     expect(await transport.isUserDeleted("u1")).toBe(true);
     expect(await transport.isUserDeleted("u-active")).toBe(false);
     expect(await transport.readUserProgress("u1", "g1")).toBeNull();
@@ -647,5 +667,87 @@ describe("DynamoDB watch state transport", () => {
     expect(fake.store.has("USER#u-del::REACTION_REF#g-del#ch-missing#vh-missing")).toBe(false);
     expect(fake.store.has("GAME_REACTIONS#g-del::ch-missing#vh-missing")).toBe(false);
     expect((await transport.listGameReactions("g-del"))[0]?.userId).toBeNull();
+  });
+
+  test("enforces durable per-viewer/game unique-cue cap with anonymous TTL while allowing updates to already-reacted cues", async () => {
+    const fake = createFakeDynamoFetch();
+    const transport = createAwsSigV4WatchStateTransport(
+      { region: "us-west-1", tableName: "HouseWatchState-test" },
+      { resolveCredentials: MOCK_CREDS, fetchFn: fake.fetchFn },
+    );
+
+    const baseNow = 1_797_700_000_000;
+    for (let i = 0; i < WATCH_MAX_REACTED_CUES_PER_VIEWER_PER_GAME; i++) {
+      await transport.recordMomentReaction({
+        gameId: "g-cap",
+        gameKind: "influence",
+        cueHash: `ch-${i}`,
+        viewerKeyHash: "vh-anon",
+        userId: null,
+        cueKey: `cue-${i}`,
+        previousCueKey: null,
+        sentiment: "up",
+        tapCount: 1,
+        elapsedMs: 300,
+        cueDurationMs: 4000,
+        boundaryDistanceMs: 300,
+        activePart: "speech",
+        audience: null,
+        playbackMode: "replay",
+        nowMs: baseNow + i,
+      });
+    }
+
+    // Anonymous reaction items carry a 7-day TTL and the cap counter carries a 48h TTL.
+    const firstReactionItem = fake.store.get("GAME_REACTIONS#g-cap::ch-0#vh-anon");
+    expect(Number(firstReactionItem?.ttl?.N)).toBe(Math.floor(baseNow / 1000) + 7 * 86_400);
+    const capItem = fake.store.get("REACTION_CAP#g-cap::vh-anon");
+    expect(Number(capItem?.uniqueCueCount?.N)).toBe(WATCH_MAX_REACTED_CUES_PER_VIEWER_PER_GAME);
+    expect(Number(capItem?.ttl?.N)).toBeGreaterThanOrEqual(Math.floor(baseNow / 1000) + 48 * 3_600);
+
+    // 51st distinct cue for the same (game, viewer) is rejected atomically.
+    await expect(
+      transport.recordMomentReaction({
+        gameId: "g-cap",
+        gameKind: "influence",
+        cueHash: "ch-overflow",
+        viewerKeyHash: "vh-anon",
+        userId: null,
+        cueKey: "cue-overflow",
+        previousCueKey: null,
+        sentiment: "up",
+        tapCount: 1,
+        elapsedMs: 300,
+        cueDurationMs: 4000,
+        boundaryDistanceMs: 300,
+        activePart: "speech",
+        audience: null,
+        playbackMode: "replay",
+        nowMs: baseNow + 999,
+      }),
+    ).rejects.toBeInstanceOf(WatchReactionCapExceededError);
+    expect(fake.store.has("GAME_REACTIONS#g-cap::ch-overflow#vh-anon")).toBe(false);
+
+    // Updating or flipping sentiment on an ALREADY reacted cue still succeeds.
+    expect(
+      await transport.recordMomentReaction({
+        gameId: "g-cap",
+        gameKind: "influence",
+        cueHash: "ch-0",
+        viewerKeyHash: "vh-anon",
+        userId: null,
+        cueKey: "cue-0",
+        previousCueKey: null,
+        sentiment: "down",
+        tapCount: 2,
+        elapsedMs: 400,
+        cueDurationMs: 4000,
+        boundaryDistanceMs: 400,
+        activePart: "speech",
+        audience: null,
+        playbackMode: "replay",
+        nowMs: baseNow + 1_500,
+      }),
+    ).toEqual({ sentiment: "down", tapCount: 2 });
   });
 });

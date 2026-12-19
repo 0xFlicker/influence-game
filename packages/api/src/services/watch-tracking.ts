@@ -1,6 +1,7 @@
 import { createHash, createHmac } from "node:crypto";
-import { and, eq, inArray, isNull, lte, sql } from "drizzle-orm";
+import { and, eq, inArray, lte, sql } from "drizzle-orm";
 import {
+  WATCH_MAX_REACTED_CUES_PER_VIEWER_PER_GAME,
   WATCH_MAX_TAPS_PER_CUE,
   requiredActiveSecondsForView,
   type WatchMomentReactionInput,
@@ -12,6 +13,8 @@ import {
 import { schema, type DrizzleDB } from "../db/index.js";
 import {
   resolveCloudWatchStateTransport,
+  WatchReactionCapExceededError,
+  WatchUserDeletedError,
   type CloudWatchStateTransport,
 } from "../lib/aws-dynamodb-watch-state.js";
 
@@ -197,42 +200,32 @@ export async function saveUserWatchProgress(
     return transport.putUserProgress(userId, progress);
   }
 
-  // Local Postgres fallback: confirm user & game exist so FK constraints remain clean.
-  const [[user], [game]] = await Promise.all([
-    db
-      .select({ id: schema.users.id })
-      .from(schema.users)
-      .where(and(eq(schema.users.id, userId), isNull(schema.users.deletedAt))),
-    db
-      .select({ id: schema.games.id })
-      .from(schema.games)
-      .where(eq(schema.games.id, progress.gameId)),
-  ]);
-  if (!user || !game) {
+  // Local Postgres fallback: lock user row FOR SHARE inside the write transaction so
+  // concurrent account deletion (FOR NO KEY UPDATE) strictly serializes with progress writes.
+  const [game] = await db
+    .select({ id: schema.games.id })
+    .from(schema.games)
+    .where(eq(schema.games.id, progress.gameId));
+  if (!game) {
     return { saved: false };
   }
 
   const nowIso = new Date(progress.updatedAtMs).toISOString();
-  const inserted = await db
-    .insert(schema.userWatchProgress)
-    .values({
-      userId,
-      gameId: progress.gameId,
-      gameKind: progress.gameKind,
-      cueKey: progress.cueKey,
-      elapsedMs: progress.elapsedMs,
-      canonicalSequence: progress.canonicalSequence,
-      cursor: progress.cursor,
-      audience: progress.audience,
-      progressRatio: progress.progressRatio,
-      completed: progress.completed,
-      followingLive: progress.followingLive,
-      updatedAtMs: progress.updatedAtMs,
-      updatedAt: nowIso,
-    })
-    .onConflictDoUpdate({
-      target: [schema.userWatchProgress.userId, schema.userWatchProgress.gameId],
-      set: {
+  return db.transaction(async (tx) => {
+    const [user] = await tx
+      .select({ id: schema.users.id, deletedAt: schema.users.deletedAt })
+      .from(schema.users)
+      .where(eq(schema.users.id, userId))
+      .for("share");
+    if (!user || user.deletedAt) {
+      throw new WatchUserDeletedError(userId);
+    }
+
+    const inserted = await tx
+      .insert(schema.userWatchProgress)
+      .values({
+        userId,
+        gameId: progress.gameId,
         gameKind: progress.gameKind,
         cueKey: progress.cueKey,
         elapsedMs: progress.elapsedMs,
@@ -244,12 +237,28 @@ export async function saveUserWatchProgress(
         followingLive: progress.followingLive,
         updatedAtMs: progress.updatedAtMs,
         updatedAt: nowIso,
-      },
-      where: sql`${schema.userWatchProgress.updatedAtMs} <= ${progress.updatedAtMs}`,
-    })
-    .returning({ gameId: schema.userWatchProgress.gameId });
+      })
+      .onConflictDoUpdate({
+        target: [schema.userWatchProgress.userId, schema.userWatchProgress.gameId],
+        set: {
+          gameKind: progress.gameKind,
+          cueKey: progress.cueKey,
+          elapsedMs: progress.elapsedMs,
+          canonicalSequence: progress.canonicalSequence,
+          cursor: progress.cursor,
+          audience: progress.audience,
+          progressRatio: progress.progressRatio,
+          completed: progress.completed,
+          followingLive: progress.followingLive,
+          updatedAtMs: progress.updatedAtMs,
+          updatedAt: nowIso,
+        },
+        where: sql`${schema.userWatchProgress.updatedAtMs} <= ${progress.updatedAtMs}`,
+      })
+      .returning({ gameId: schema.userWatchProgress.gameId });
 
-  return { saved: inserted.length > 0 };
+    return { saved: inserted.length > 0 };
+  });
 }
 
 export async function recordWatchView(
@@ -339,7 +348,7 @@ export async function recordWatchMomentReaction(
   options: { nowMs?: number; transport?: CloudWatchStateTransport | null } = {},
 ): Promise<{
   recorded: boolean;
-  reason?: "bot" | "missing_game";
+  reason?: "bot" | "missing_game" | "cap_exceeded";
   sentiment?: WatchMomentSentiment;
   tapCount?: number;
 }> {
@@ -355,25 +364,32 @@ export async function recordWatchMomentReaction(
     ? options.transport
     : resolveCloudWatchStateTransport();
   if (transport) {
-    const result = await transport.recordMomentReaction({
-      gameId: input.gameId,
-      gameKind: input.gameKind,
-      cueHash,
-      viewerKeyHash,
-      userId: viewer.userId,
-      cueKey: input.cueKey,
-      previousCueKey: input.previousCueKey ?? null,
-      sentiment: input.sentiment,
-      tapCount: input.tapCount,
-      elapsedMs: input.elapsedMs,
-      cueDurationMs: input.cueDurationMs ?? null,
-      boundaryDistanceMs,
-      activePart: input.activePart,
-      audience: input.audience ?? null,
-      playbackMode: input.playbackMode,
-      nowMs,
-    });
-    return { recorded: true, sentiment: result.sentiment, tapCount: result.tapCount };
+    try {
+      const result = await transport.recordMomentReaction({
+        gameId: input.gameId,
+        gameKind: input.gameKind,
+        cueHash,
+        viewerKeyHash,
+        userId: viewer.userId,
+        cueKey: input.cueKey,
+        previousCueKey: input.previousCueKey ?? null,
+        sentiment: input.sentiment,
+        tapCount: input.tapCount,
+        elapsedMs: input.elapsedMs,
+        cueDurationMs: input.cueDurationMs ?? null,
+        boundaryDistanceMs,
+        activePart: input.activePart,
+        audience: input.audience ?? null,
+        playbackMode: input.playbackMode,
+        nowMs,
+      });
+      return { recorded: true, sentiment: result.sentiment, tapCount: result.tapCount };
+    } catch (error) {
+      if (error instanceof WatchReactionCapExceededError) {
+        return { recorded: false, reason: "cap_exceeded" };
+      }
+      throw error;
+    }
   }
 
   const [game] = await db
@@ -382,17 +398,25 @@ export async function recordWatchMomentReaction(
     .where(eq(schema.games.id, input.gameId));
   if (!game) return { recorded: false, reason: "missing_game" };
 
-  let persistedUserId: string | null = null;
-  if (viewer.userId) {
-    const [user] = await db
-      .select({ id: schema.users.id })
-      .from(schema.users)
-      .where(and(eq(schema.users.id, viewer.userId), isNull(schema.users.deletedAt)));
-    persistedUserId = user?.id ?? null;
-  }
-
   const nowIso = new Date(nowMs).toISOString();
   const outcome = await db.transaction(async (tx) => {
+    let persistedUserId: string | null = null;
+    if (viewer.userId) {
+      const [user] = await tx
+        .select({ id: schema.users.id, deletedAt: schema.users.deletedAt })
+        .from(schema.users)
+        .where(eq(schema.users.id, viewer.userId))
+        .for("share");
+      if (!user || user.deletedAt) {
+        throw new WatchUserDeletedError(viewer.userId);
+      }
+      persistedUserId = user.id;
+    }
+
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtextextended(${`watch:rcap:${input.gameId}:${viewerKeyHash}`}, 0))`,
+    );
+
     const [existing] = await tx
       .select()
       .from(schema.watchMomentReactions)
@@ -403,6 +427,20 @@ export async function recordWatchMomentReaction(
           eq(schema.watchMomentReactions.viewerKeyHash, viewerKeyHash),
         ),
       );
+    if (!existing) {
+      const [capRow] = await tx
+        .select({ count: sql<number>`count(*)::int` })
+        .from(schema.watchMomentReactions)
+        .where(
+          and(
+            eq(schema.watchMomentReactions.gameId, input.gameId),
+            eq(schema.watchMomentReactions.viewerKeyHash, viewerKeyHash),
+          ),
+        );
+      if ((capRow?.count ?? 0) >= WATCH_MAX_REACTED_CUES_PER_VIEWER_PER_GAME) {
+        return { capped: true as const };
+      }
+    }
     const previousSentiment = existing?.sentiment ?? null;
     const nextTapCount = existing && existing.sentiment === input.sentiment
       ? Math.min(WATCH_MAX_TAPS_PER_CUE, existing.tapCount + input.tapCount)
@@ -487,10 +525,14 @@ export async function recordWatchMomentReaction(
         });
     }
 
-    return { sentiment: input.sentiment, tapCount: nextTapCount };
+    return { capped: false as const, sentiment: input.sentiment, tapCount: nextTapCount };
   });
 
-  return { recorded: true, ...outcome };
+  if (outcome.capped) {
+    return { recorded: false, reason: "cap_exceeded" };
+  }
+
+  return { recorded: true, sentiment: outcome.sentiment, tapCount: outcome.tapCount };
 }
 
 export interface WatchStateFlushResult {
@@ -566,19 +608,27 @@ export async function flushDirtyWatchStateToPostgres(
           .map((reaction) => reaction.userId)
           .filter((id): id is string => Boolean(id)),
       ),
-    ];
-    const validUserIds = userIds.length > 0
-      ? new Set(
-          (
-            await db
-              .select({ id: schema.users.id })
-              .from(schema.users)
-              .where(and(inArray(schema.users.id, userIds), isNull(schema.users.deletedAt)))
-          ).map((row) => row.id),
-        )
-      : new Set<string>();
+    ].sort();
 
     await db.transaction(async (tx) => {
+      // Lock referenced user rows FOR SHARE inside the flush transaction so concurrent
+      // account deletion (FOR NO KEY UPDATE) either commits first (forcing safeUserId = null)
+      // or blocks until after this upsert commits and then anonymizes the newly written row.
+      const validUserIds = userIds.length > 0
+        ? new Set(
+            (
+              await tx
+                .select({ id: schema.users.id, deletedAt: schema.users.deletedAt })
+                .from(schema.users)
+                .where(inArray(schema.users.id, userIds))
+                .orderBy(schema.users.id)
+                .for("share")
+            )
+              .filter((row) => row.deletedAt === null)
+              .map((row) => row.id),
+          )
+        : new Set<string>();
+
       if (stats) {
         const updatedAtIso = new Date(stats.updatedAtMs || dirty.dirtyAtMs).toISOString();
         await tx
@@ -601,37 +651,35 @@ export async function flushDirtyWatchStateToPostgres(
           });
       }
 
-      for (const reaction of reactions) {
-        const safeUserId = reaction.userId && validUserIds.has(reaction.userId) ? reaction.userId : null;
-        await tx
-          .insert(schema.watchMomentReactions)
-          .values({
-            gameId: reaction.gameId,
-            cueHash: reaction.cueHash,
-            viewerKeyHash: reaction.viewerKeyHash,
-            userId: safeUserId,
-            gameKind: reaction.gameKind,
-            cueKey: reaction.cueKey,
-            previousCueKey: reaction.previousCueKey,
-            sentiment: reaction.sentiment,
-            tapCount: reaction.tapCount,
-            elapsedMs: reaction.elapsedMs,
-            cueDurationMs: reaction.cueDurationMs,
-            boundaryDistanceMs: reaction.boundaryDistanceMs,
-            activePart: reaction.activePart,
-            audience: reaction.audience,
-            playbackMode: reaction.playbackMode,
-            firstReactedAtMs: reaction.firstReactedAtMs,
-            updatedAtMs: reaction.updatedAtMs,
+      if (reactions.length > 0) {
+        // Skip historical reactions already committed in an earlier flush (keeping a
+        // 60-second safety overlap) so dirty flushes scale with recent deltas, not
+        // lifetime reaction cardinality on the game.
+        const [watermark] = await tx
+          .select({
+            maxUpdatedAtMs: sql<number | null>`max(${schema.watchMomentReactions.updatedAtMs})`,
           })
-          .onConflictDoUpdate({
-            target: [
-              schema.watchMomentReactions.gameId,
-              schema.watchMomentReactions.cueHash,
-              schema.watchMomentReactions.viewerKeyHash,
-            ],
-            set: {
+          .from(schema.watchMomentReactions)
+          .where(eq(schema.watchMomentReactions.gameId, dirty.gameId));
+        const cutoffMs =
+          watermark?.maxUpdatedAtMs !== null && watermark?.maxUpdatedAtMs !== undefined
+            ? Number(watermark.maxUpdatedAtMs) - 60_000
+            : null;
+        const deltaReactions = cutoffMs === null
+          ? reactions
+          : reactions.filter((reaction) => reaction.updatedAtMs >= cutoffMs);
+
+        for (const reaction of deltaReactions) {
+          const safeUserId = reaction.userId && validUserIds.has(reaction.userId) ? reaction.userId : null;
+          await tx
+            .insert(schema.watchMomentReactions)
+            .values({
+              gameId: reaction.gameId,
+              cueHash: reaction.cueHash,
+              viewerKeyHash: reaction.viewerKeyHash,
               userId: safeUserId,
+              gameKind: reaction.gameKind,
+              cueKey: reaction.cueKey,
               previousCueKey: reaction.previousCueKey,
               sentiment: reaction.sentiment,
               tapCount: reaction.tapCount,
@@ -641,11 +689,32 @@ export async function flushDirtyWatchStateToPostgres(
               activePart: reaction.activePart,
               audience: reaction.audience,
               playbackMode: reaction.playbackMode,
+              firstReactedAtMs: reaction.firstReactedAtMs,
               updatedAtMs: reaction.updatedAtMs,
-            },
-            where: sql`${schema.watchMomentReactions.updatedAtMs} <= ${reaction.updatedAtMs}`,
-          });
-        flushedReactions++;
+            })
+            .onConflictDoUpdate({
+              target: [
+                schema.watchMomentReactions.gameId,
+                schema.watchMomentReactions.cueHash,
+                schema.watchMomentReactions.viewerKeyHash,
+              ],
+              set: {
+                userId: safeUserId,
+                previousCueKey: reaction.previousCueKey,
+                sentiment: reaction.sentiment,
+                tapCount: reaction.tapCount,
+                elapsedMs: reaction.elapsedMs,
+                cueDurationMs: reaction.cueDurationMs,
+                boundaryDistanceMs: reaction.boundaryDistanceMs,
+                activePart: reaction.activePart,
+                audience: reaction.audience,
+                playbackMode: reaction.playbackMode,
+                updatedAtMs: reaction.updatedAtMs,
+              },
+              where: sql`${schema.watchMomentReactions.updatedAtMs} <= ${reaction.updatedAtMs}`,
+            });
+          flushedReactions++;
+        }
       }
     });
 

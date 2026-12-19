@@ -326,6 +326,9 @@ export function createWatchRoutes(db: DrizzleDB, options: WatchRouteOptions = {}
     await ensureFallbackDatabaseReady();
     try {
       const result = await recordWatchMomentReaction(db, viewer, parsed);
+      if (result.reason === "cap_exceeded") {
+        return c.json({ ...result, error: "Reaction limit reached for this game" }, 429);
+      }
       return c.json(result);
     } catch (error) {
       if (error instanceof WatchUserDeletedError) {
