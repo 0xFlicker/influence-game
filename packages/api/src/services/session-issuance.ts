@@ -4,6 +4,8 @@ import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import { getPermissionsForUser } from "../db/rbac.js";
 import { createSessionToken } from "../middleware/auth.js";
+import type { CloudUserAuthSnapshot } from "../lib/aws-dynamodb-auth-state.js";
+import { projectSnapshotLegalAcceptance } from "./auth-state-sync.js";
 import { projectAuthenticatedPublicIdentity } from "./authenticated-public-identity.js";
 import type { AuthenticatedAccount } from "./account-authentication.js";
 import { projectCurrentLegalAcceptance } from "./legal-acceptance.js";
@@ -26,6 +28,49 @@ export async function projectLoginMethods(
     privy: providers.has("privy"),
     emailPassword: providers.has("clerk"),
     farcaster: providers.has("farcaster"),
+  };
+}
+
+/**
+ * Zero-DB session projection directly from a verified `CloudUserAuthSnapshot`
+ * (used on zero-wake DynamoDB refresh rotations without touching Aurora).
+ */
+export async function issueInfluenceSessionFromSnapshot(
+  snapshot: CloudUserAuthSnapshot,
+  options?: { authenticatedAt?: number },
+) {
+  const legal = projectSnapshotLegalAcceptance(snapshot);
+  const token = await createSessionToken(snapshot.userId, {
+    roles: snapshot.roles,
+    permissions: snapshot.permissions,
+    legalAcceptance: legal.accepted
+      ? {
+        termsVersion: legal.termsVersion,
+        privacyVersion: legal.privacyVersion,
+      }
+      : null,
+    ...(options?.authenticatedAt !== undefined
+      ? { authenticatedAt: options.authenticatedAt }
+      : {}),
+  });
+
+  return {
+    token,
+    user: {
+      id: snapshot.userId,
+      walletAddress: snapshot.walletAddress,
+      ...projectAuthenticatedPublicIdentity({
+        publicId: snapshot.publicId,
+        handle: snapshot.handle,
+        displayName: snapshot.displayName,
+        walletAddress: snapshot.walletAddress,
+        createdAt: snapshot.createdAt,
+      }),
+      roles: snapshot.roles,
+      permissions: snapshot.permissions,
+      loginMethods: snapshot.loginMethods,
+      legal,
+    },
   };
 }
 

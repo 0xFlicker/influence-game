@@ -6,6 +6,7 @@ import { schema } from "../db/index.js";
 import { getOwnerLearningEligibleInputs } from "./owner-learning-eligibility.js";
 import { createOwnerLearningEvent } from "./owner-learning-events.js";
 import type { OwnerLearningEvent } from "./owner-learning-events.js";
+import { recordOwnerLearningPendingOfferInCloud } from "./auth-state-sync.js";
 
 type AnalyticsTransaction = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 
@@ -221,7 +222,7 @@ export async function recordOwnerLearningMcpOfferViewed(
     now?: Date;
   },
 ): Promise<{ recorded: boolean }> {
-  return recordOwnedReviewEvent(
+  const result = await recordOwnedReviewEvent(
     db,
     input,
     (identity) => createOwnerLearningEvent("mcp_offer_viewed", identity, {
@@ -236,6 +237,10 @@ export async function recordOwnerLearningMcpOfferViewed(
       }
     },
   );
+  if (result.recorded && input.connectionState === "not_connected") {
+    await recordOwnerLearningPendingOfferInCloud(input.ownerUserId, (input.now ?? new Date()).getTime());
+  }
+  return result;
 }
 
 export async function recordOwnerLearningMcpConnected(

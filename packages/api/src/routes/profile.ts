@@ -30,6 +30,7 @@ import {
   validatePublicPlayerHandle,
 } from "../lib/public-player-identity.js";
 import { projectAuthenticatedPublicIdentity } from "../services/authenticated-public-identity.js";
+import { syncUserAuthSnapshotToCloud } from "../services/auth-state-sync.js";
 import {
   readPublicLeaderboardProjection,
   refreshPublicProjectionsBestEffort,
@@ -239,6 +240,7 @@ export function createProfileRoutes(db: DrizzleDB, options: ProfileRoutesOptions
       if (!updated) {
         return c.json({ error: "User not found" }, 404);
       }
+      await syncUserAuthSnapshotToCloud(db, user.id);
       await refreshPublicProjectionsBestEffort(db, {
         kind: "player_profile_updated",
         userId: user.id,

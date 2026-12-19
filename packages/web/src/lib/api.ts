@@ -496,7 +496,13 @@ async function unmeasuredApiFetch<T>(
     method === "GET"
     || method === "HEAD"
     || (method === "PATCH" && path === "/api/profile")
-    || (method === "POST" && /^\/api\/admin\/production\/games\/[^/]+\/source$/.test(path));
+    || (method === "POST" && /^\/api\/admin\/production\/games\/[^/]+\/source$/.test(path))
+    || (
+      method === "POST"
+      && path === "/api/oauth/mcp/authorize"
+      && typeof options?.body === "string"
+      && options.body.includes('"decision":"inspect"')
+    );
 
   let res!: Response;
   let retriedAfterRefresh = false;

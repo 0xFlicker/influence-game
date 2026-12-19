@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { Hono, type Context } from "hono";
-import type { DrizzleDB } from "../db/index.js";
+import { isTransientDatabaseWakeError, type DrizzleDB } from "../db/index.js";
+import { getCloudAuthStateTransport } from "../lib/aws-dynamodb-auth-state.js";
 import {
   bearerChallenge,
   extractBearerToken,
@@ -96,6 +97,7 @@ export interface CreateMcpRoutesOptions {
   auditLogger?: GameMcpAuditLogger;
   tokenValidator?: GameMcpTokenValidator;
   ownerLearningConnectionRecorder?: OwnerLearningMcpConnectionRecorder;
+  ensureDatabaseReady?: () => Promise<unknown>;
   maxPostBytes?: number;
 }
 
@@ -106,13 +108,23 @@ export function createMcpRoutes(
   options: CreateMcpRoutesOptions = {},
 ) {
   const app = new Hono<McpEnv>();
-  const server = options.server ?? createProductionGameMcpServer(db);
+  const server = options.server ?? createProductionGameMcpServer(
+    db,
+    undefined,
+    undefined,
+    options.ensureDatabaseReady ? { ensureDatabaseReady: options.ensureDatabaseReady } : undefined,
+  );
   const auditLogger = options.auditLogger ?? defaultAuditLogger;
   const tokenValidator = options.tokenValidator ?? ((token) =>
-    validateGameMcpBearerToken(db, token)
+    validateGameMcpBearerToken(
+      db,
+      token,
+      options.ensureDatabaseReady ? { ensureDatabaseReady: options.ensureDatabaseReady } : undefined,
+    )
   );
   const ownerLearningConnectionRecorder = options.ownerLearningConnectionRecorder
-    ?? ((auth: GameMcpAuthContext) => recordMcpConnectionAfterOffer(db, auth));
+    ?? ((auth: GameMcpAuthContext) =>
+      recordMcpConnectionAfterOffer(db, auth, options.ensureDatabaseReady));
   const maxPostBytes = options.maxPostBytes ?? DEFAULT_MAX_POST_BYTES;
 
   registerMcpResource(app, {
@@ -330,12 +342,24 @@ function registerMcpResource(
 async function recordMcpConnectionAfterOffer(
   db: DrizzleDB,
   auth: GameMcpAuthContext,
+  ensureDatabaseReady?: () => Promise<unknown>,
 ): Promise<void> {
   const grantedScopes = new Set(auth.scopes);
   if (!mcpOAuthScopeSetIncludesAll(grantedScopes, OWNER_LEARNING_MCP_READ_SCOPES)) {
     return;
   }
-  const clientScopes = await resolveMcpOAuthClientScopeEnvelope(db, auth.clientId);
+  const transport = getCloudAuthStateTransport();
+  if (transport) {
+    const hasPending = await transport.hasOwnerLearningPendingOffer(auth.userId);
+    if (!hasPending) {
+      return;
+    }
+  }
+  const clientScopes = await resolveMcpOAuthClientScopeEnvelope(
+    db,
+    auth.clientId,
+    ensureDatabaseReady ? { ensureDatabaseReady } : undefined,
+  );
   if (
     !clientScopes
     || !mcpOAuthScopeSetIncludesAll(
@@ -345,10 +369,14 @@ async function recordMcpConnectionAfterOffer(
   ) {
     return;
   }
+  await ensureDatabaseReady?.();
   await recordOwnerLearningMcpConnected(db, {
     ownerUserId: auth.userId,
     requiredScopesVersion: OWNER_LEARNING_MCP_REQUIRED_SCOPES_VERSION,
   });
+  if (transport) {
+    await transport.clearOwnerLearningPendingOffer(auth.userId).catch(() => undefined);
+  }
 }
 
 async function preflight(
@@ -417,7 +445,10 @@ async function preflight(
   let auth: GameMcpAuthResult;
   try {
     auth = await tokenValidator(token);
-  } catch {
+  } catch (error) {
+    if (isTransientDatabaseWakeError(error)) {
+      throw error;
+    }
     c.header("WWW-Authenticate", bearerChallenge());
     emitAudit(auditLogger, {
       event: "mcp.http.request",

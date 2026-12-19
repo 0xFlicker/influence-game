@@ -819,11 +819,11 @@ const authRoutes = createAuthRoutes(db, wakeRouteOptions);
 app.route("/", authRoutes);
 
 // MCP OAuth routes
-const mcpOAuthRoutes = createMcpOAuthRoutes(db);
+const mcpOAuthRoutes = createMcpOAuthRoutes(db, undefined, wakeRouteOptions);
 app.route("/", mcpOAuthRoutes);
 
 // Production Game MCP route
-const mcpRoutes = createMcpRoutes(db);
+const mcpRoutes = createMcpRoutes(db, wakeRouteOptions);
 app.route("/", mcpRoutes);
 
 // Game routes

@@ -3,6 +3,7 @@ import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { and, eq, gt, sql } from "drizzle-orm";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
+import { getCloudAuthStateTransport } from "../lib/aws-dynamodb-auth-state.js";
 import { parseJsonBody } from "../lib/parse-json-body.js";
 import { requireAuth, type AuthEnv } from "../middleware/auth.js";
 import {
@@ -328,6 +329,20 @@ async function ownerMcpConnectionState(
   ownerUserId: string,
   now: Date,
 ): Promise<"connected" | "not_connected"> {
+  const transport = getCloudAuthStateTransport();
+  if (transport) {
+    const marker = await transport.getOwnerLearningActiveMcp(ownerUserId);
+    if (
+      marker
+      && marker.expiresAtMs > now.getTime()
+      && OWNER_LEARNING_MCP_READ_SCOPES.every((scope) => marker.scopes.includes(scope))
+    ) {
+      return "connected";
+    }
+    if (await transport.isSeeded()) {
+      return "not_connected";
+    }
+  }
   const tokens = await db.select({ scope: schema.mcpOauthAccessTokens.scope })
     .from(schema.mcpOauthAccessTokens).where(and(
       eq(schema.mcpOauthAccessTokens.userId, ownerUserId),

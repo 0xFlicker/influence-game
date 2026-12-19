@@ -527,3 +527,32 @@ operational outcomes internal, without campaign attribution or external delivery
 re-enabling never backfills suppressed events. Change the preference through the
 website's privacy controls (the authenticated attribution endpoint synchronizes
 the effective choice).
+
+## Zero-wake DynamoDB auth state
+
+When `HOUSE_AUTH_STATE_TABLE` is configured (`HouseAuthState-{env}` on AWS),
+MCP OAuth (`register`, `authorize`, `token`, `revoke`, `introspect`), MCP
+Bearer validation, JSON-RPC handshake/discovery/static tools (`initialize`,
+`ping`, `tools/list`, `resources/list`, `resources/read`, `get_rules`,
+`search_rules`, `list_archetypes`, `list_agent_voices`), and browser auth
+(`requireAuth`, `optionalAuth`, `GET /api/auth/me`, `POST /api/auth/refresh`,
+`POST /api/auth/logout`) run against strongly consistent DynamoDB items with
+zero Aurora Serverless v2 wakes (`X-House-Db-State: bypassed`).
+
+- **Authority & revocation:** PostgreSQL remains the source of truth for users,
+  roles, permissions, bans, deletions, and legal acceptance. Every mutation
+  synchronously refreshes `user:<userId>` in DynamoDB (with `revokedBeforeMs`
+  preserved across ban → unban so pre-ban JWTs, refresh cookies, and MCP tokens
+  stay permanently revoked). Token refresh rotation uses DynamoDB
+  `TransactWriteItems` with conditional checks for single-use enforcement and
+  O(1) family-wide reuse revocation.
+- **Cutover & backfill:** `deploy-migrate` runs `ensureCloudAuthStateSeeded`
+  idempotently once `HOUSE_AUTH_STATE_TABLE` is present (and
+  `bun run --cwd packages/api auth:backfill-state` runs the same backfill on
+  demand). Once `meta:seeded:v1` is written, unknown or forged tokens fail
+  closed at 0 ACU without touching PostgreSQL.
+- **OAuth consent UX:** `/oauth/mcp/authorize` uses `HouseActionWakeStatus`
+  during session/scope checks, sign-out, and redirect handoffs, automatically
+  retries `decision: "inspect"` on transient `503 database_waking`, and offers
+  in-place **Sign out** / **Sign out and switch account** without losing the
+  pending OAuth parameters.

@@ -7,6 +7,7 @@ import {
   type DrizzleDB,
 } from "../db/index.js";
 import { markApiFailure } from "./request-diagnostics.js";
+import { isCloudAuthStateActive } from "../lib/aws-dynamodb-auth-state.js";
 
 export const DATABASE_WAKING_ERROR_CODE = "database_waking";
 export const DATABASE_WAKING_RETRY_AFTER_SECONDS = 3;
@@ -34,6 +35,7 @@ interface ActiveWakeRequestContext {
   hasAuth: boolean;
   hasRefreshCookie: boolean;
   uaClass: DatabaseWakeUserAgentClass;
+  onEnsureReady?: (state: "warm" | "woken") => void;
 }
 
 const activeWakeRequestStorage = new AsyncLocalStorage<ActiveWakeRequestContext>();
@@ -72,6 +74,27 @@ export function isDeferredDatabaseWakePath(
   hasCursor = false,
   hasCampaignCookie = false,
 ): boolean {
+  // When DynamoDB auth state is configured, browser auth validation/refresh/logout,
+  // MCP OAuth token/authorize/register/revoke/introspect, and MCP JSON-RPC
+  // handshake/static tools run at 0 ACU and wake Aurora lazily only on cache miss
+  // or DB-backed tool execution.
+  if (isCloudAuthStateActive()) {
+    if (
+      (method === "GET" && path === "/api/auth/me")
+      || (method === "POST" && (
+        path === "/api/auth/refresh"
+        || path === "/api/auth/logout"
+        || path === "/api/oauth/mcp/register"
+        || path === "/api/oauth/mcp/authorize"
+        || path === "/api/oauth/mcp/token"
+        || path === "/api/oauth/mcp/revoke"
+        || path === "/api/oauth/mcp/introspect"
+      ))
+      || ((method === "GET" || method === "POST") && (path === "/mcp" || path === "/mcp/"))
+    ) {
+      return true;
+    }
+  }
   // Anonymous agent creation checks input validity, Turnstile human
   // verification, LLM config, and DynamoDB cooldown before touching
   // PostgreSQL; wake DB only when explicitly needed (or asynchronously via visual-design).
@@ -198,7 +221,7 @@ function hasAuthorizationHeader(c: Context): boolean {
 
 function hasRefreshCookieHeader(c: Context): boolean {
   const cookie = c.req.header("Cookie");
-  return typeof cookie === "string" && /\bhouse_web_refresh=/.test(cookie);
+  return typeof cookie === "string" && /\b(?:house_session_refresh|house_web_refresh)=/.test(cookie);
 }
 
 function hasSignupCampaignCookie(c: Context): boolean {
@@ -460,7 +483,10 @@ export function createDatabaseWakeController(
   };
 
   const ensureReady = async (): Promise<"warm" | "woken"> => {
-    return runEnsureReady("deferred_miss", activeWakeRequestStorage.getStore());
+    const ctx = activeWakeRequestStorage.getStore();
+    const state = await runEnsureReady("deferred_miss", ctx);
+    ctx?.onEnsureReady?.(state);
+    return state;
   };
 
   const middleware: MiddlewareHandler = async (c, next) => {
@@ -486,7 +512,22 @@ export function createDatabaseWakeController(
         hasSignupCampaignCookie(c),
       )
     ) {
-      await activeWakeRequestStorage.run(reqCtx, () => next());
+      let deferredDbState: "warm" | "woken" | null = null;
+      const deferredCtx: ActiveWakeRequestContext = {
+        ...reqCtx,
+        onEnsureReady: (state) => {
+          deferredDbState = state;
+        },
+      };
+      await activeWakeRequestStorage.run(deferredCtx, () => next());
+      if (!c.res.headers.has(DATABASE_STATE_HEADER)) {
+        c.header(DATABASE_STATE_HEADER, deferredDbState ?? "bypassed");
+      }
+      if (c.error && isTransientDatabaseWakeError(c.error)) {
+        invalidate();
+      } else if (enabled && deferredDbState && !c.error && c.res.status < 500) {
+        markReady();
+      }
       return;
     }
 

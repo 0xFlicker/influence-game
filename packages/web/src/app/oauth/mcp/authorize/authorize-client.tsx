@@ -3,11 +3,13 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { AuthenticationWrapper } from "@/components/authentication-wrapper";
+import { HouseActionWakeStatus } from "@/components/cold-start/house-cold-start";
 import { useAuth } from "@/hooks/use-auth";
 import { usePermissions } from "@/hooks/use-permissions";
 import {
   ApiError,
   authorizeMcpOAuth,
+  isDatabaseWakingError,
   type McpOAuthAuthorizePreview,
   type McpOAuthDecision,
   type McpOAuthScope,
@@ -21,12 +23,13 @@ import {
 
 type FlowState =
   | { kind: "checking" }
+  | { kind: "signing_out" }
   | { kind: "signin" }
   | { kind: "invalid"; message: string; details?: string; redirectTo?: string }
   | { kind: "ready"; preview: McpOAuthAuthorizePreview }
   | { kind: "denied"; message: string; redirectTo?: string }
-  | { kind: "error"; message: string; redirectTo?: string }
-  | { kind: "redirecting"; label: string };
+  | { kind: "error"; message: string; redirectTo?: string; waking?: boolean }
+  | { kind: "redirecting"; label: string; detail: string; steps: readonly [string, string, string] };
 
 export function McpOAuthAuthorizeClient() {
   const searchParams = useSearchParams();
@@ -36,14 +39,34 @@ export function McpOAuthAuthorizeClient() {
     [searchKey],
   );
 
-  const { ready, authenticated, openSignIn } = useAuth();
+  const { ready, authenticated, openSignIn, logout } = useAuth();
   const runtimeConfig = useRuntimeConfig();
   const { loading: permissionsLoading, user, authError } = usePermissions();
 
   const [flow, setFlow] = useState<FlowState>({ kind: "checking" });
   const [submitting, setSubmitting] = useState<McpOAuthDecision | null>(null);
+  const [signingOut, setSigningOut] = useState(false);
+  const [inspectAttempt, setInspectAttempt] = useState(0);
+
+  const handleSignOut = useCallback(async () => {
+    if (signingOut || submitting !== null) return;
+    setSigningOut(true);
+    setFlow({ kind: "signing_out" });
+    try {
+      await logout();
+      setFlow({ kind: "signin" });
+    } catch {
+      setFlow({ kind: "signin" });
+    } finally {
+      setSigningOut(false);
+    }
+  }, [logout, signingOut, submitting]);
 
   useEffect(() => {
+    if (signingOut) {
+      return;
+    }
+
     if (!parsed.ok) {
       setFlow({
         kind: "invalid",
@@ -101,10 +124,14 @@ export function McpOAuthAuthorizeClient() {
           });
           return;
         }
+        const waking = isDatabaseWakingError(err);
         setFlow({
           kind: err instanceof ApiError && err.status === 400 ? "invalid" : "error",
-          message: parsedError.message,
+          message: waking
+            ? "The House is still waking up. Try again in a moment."
+            : parsedError.message,
           redirectTo: parsedError.redirectTo,
+          waking,
         });
       });
 
@@ -119,6 +146,8 @@ export function McpOAuthAuthorizeClient() {
     user,
     authError,
     runtimeConfig.ready,
+    signingOut,
+    inspectAttempt,
   ]);
 
   const submitDecision = useCallback(async (
@@ -129,7 +158,13 @@ export function McpOAuthAuthorizeClient() {
     setSubmitting(decision);
     setFlow({
       kind: "redirecting",
-      label: decision === "approve" ? "Approving..." : "Returning...",
+      label: decision === "approve" ? "Approving access…" : "Returning to client…",
+      detail: decision === "approve"
+        ? "Issuing your authorization code and redirecting back to the client."
+        : "Closing the request and redirecting back to the client.",
+      steps: decision === "approve"
+        ? ["Recording grant", "Minting code", "Returning to client"]
+        : ["Closing request", "Preparing redirect", "Returning to client"],
     });
 
     try {
@@ -144,28 +179,76 @@ export function McpOAuthAuthorizeClient() {
       window.location.assign(result.redirectTo);
     } catch (err) {
       const parsedError = parseApiError(err);
+      const waking = isDatabaseWakingError(err);
       setFlow({
         kind: "error",
-        message: parsedError.message,
+        message: waking
+          ? "The House is still waking up. Try again in a moment."
+          : parsedError.message,
         redirectTo: parsedError.redirectTo,
+        waking,
       });
     } finally {
       setSubmitting(null);
     }
   }, []);
 
+  const signedInLabel = user?.displayName
+    ?? (user?.handle ? `@${user.handle}` : null)
+    ?? user?.walletAddress
+    ?? null;
+  const showHeaderAccountBar =
+    ready
+    && authenticated
+    && !signingOut
+    && flow.kind !== "redirecting"
+    && flow.kind !== "signing_out";
+
   return (
     <main className="min-h-screen bg-[rgb(var(--void))] px-4 py-10 text-[rgb(var(--text-primary))]">
       <section className="mx-auto flex min-h-[72vh] max-w-2xl items-center justify-center">
         <div className="influence-panel w-full rounded-lg p-6 shadow-2xl sm:p-8">
-          <div className="mb-6 border-b border-[rgb(var(--border-active)/0.5)] pb-5">
-            <p className="influence-section-title">OAuth Authorization</p>
-            <h1 className="mt-3 text-2xl font-semibold tracking-normal text-[rgb(var(--text-primary))]">
-              Game MCP Access
-            </h1>
+          <div className="mb-6 flex flex-wrap items-start justify-between gap-4 border-b border-[rgb(var(--border-active)/0.5)] pb-5">
+            <div>
+              <p className="influence-section-title">OAuth Authorization</p>
+              <h1 className="mt-3 text-2xl font-semibold tracking-normal text-[rgb(var(--text-primary))]">
+                Game MCP Access
+              </h1>
+            </div>
+            {showHeaderAccountBar && (
+              <div className="flex flex-wrap items-center gap-2.5 self-end sm:self-center">
+                {signedInLabel && (
+                  <span className="max-w-[14rem] truncate text-xs text-[rgb(var(--text-secondary))]">
+                    {signedInLabel}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  disabled={signingOut || submitting !== null}
+                  className="influence-button-quiet rounded-lg px-3 py-1.5 text-xs font-medium"
+                >
+                  Sign out
+                </button>
+              </div>
+            )}
           </div>
 
-          {flow.kind === "checking" && <StatusMessage message="Checking authorization..." />}
+          {flow.kind === "checking" && (
+            <StatusActivity
+              steps={["Checking session", "Verifying client", "Preparing scopes"]}
+              title="Checking authorization…"
+              detail="Verifying your account and loading the requested permissions."
+            />
+          )}
+
+          {flow.kind === "signing_out" && (
+            <StatusActivity
+              steps={["Ending session", "Clearing credentials", "Ready to sign in"]}
+              title="Signing out…"
+              detail="Ending your current session so you can sign in with another account."
+            />
+          )}
 
           {flow.kind === "signin" && (
             <div className="space-y-5">
@@ -205,18 +288,27 @@ export function McpOAuthAuthorizeClient() {
                 : "Authorization Denied"}
               message={flow.message}
               redirectTo={flow.redirectTo}
+              onSwitchAccount={authenticated ? handleSignOut : undefined}
             />
           )}
 
           {flow.kind === "error" && (
             <ProblemState
-              title="Authorization Error"
+              title={flow.waking ? "The House is still waking up" : "Authorization Error"}
               message={flow.message}
               redirectTo={flow.redirectTo}
+              onRetry={() => setInspectAttempt((count) => count + 1)}
+              onSwitchAccount={authenticated ? handleSignOut : undefined}
             />
           )}
 
-          {flow.kind === "redirecting" && <StatusMessage message={flow.label} />}
+          {flow.kind === "redirecting" && (
+            <StatusActivity
+              steps={flow.steps}
+              title={flow.label}
+              detail={flow.detail}
+            />
+          )}
 
           {flow.kind === "ready" && parsed.ok && (
             <ConsentDetails
@@ -464,10 +556,25 @@ function Detail({
   );
 }
 
-function StatusMessage({ message }: { message: string }) {
+function StatusActivity({
+  steps,
+  title,
+  detail,
+}: {
+  steps: readonly [string, string, string];
+  title: string;
+  detail: string;
+}) {
   return (
-    <div className="flex min-h-40 items-center justify-center">
-      <p className="influence-copy-muted text-sm">{message}</p>
+    <div className="py-4">
+      <HouseActionWakeStatus
+        active
+        steps={steps}
+        initialTitle={title}
+        initialDetail={detail}
+        wakingTitle="Waking The House…"
+        wakingDetail="The House rests between visits. Preparing your authorization screen — usually ready in about 15 seconds."
+      />
     </div>
   );
 }
@@ -477,11 +584,15 @@ function ProblemState({
   message,
   details,
   redirectTo,
+  onRetry,
+  onSwitchAccount,
 }: {
   title: string;
   message: string;
   details?: string;
   redirectTo?: string;
+  onRetry?: () => void;
+  onSwitchAccount?: () => void;
 }) {
   return (
     <div className="space-y-5">
@@ -493,14 +604,36 @@ function ProblemState({
         {details ? <p className="mt-2 influence-copy-muted text-xs">{details}</p> : null}
       </div>
 
-      {redirectTo ? (
-        <button
-          type="button"
-          onClick={() => window.location.assign(redirectTo)}
-          className="influence-button-secondary rounded-lg px-4 py-2 text-sm font-medium"
-        >
-          Return
-        </button>
+      {(onRetry || onSwitchAccount || redirectTo) ? (
+        <div className="flex flex-wrap gap-3">
+          {onRetry ? (
+            <button
+              type="button"
+              onClick={onRetry}
+              className="influence-button-primary rounded-lg px-4 py-2 text-sm font-medium"
+            >
+              Try again
+            </button>
+          ) : null}
+          {onSwitchAccount ? (
+            <button
+              type="button"
+              onClick={onSwitchAccount}
+              className="influence-button-secondary rounded-lg px-4 py-2 text-sm font-medium"
+            >
+              Sign out and switch account
+            </button>
+          ) : null}
+          {redirectTo ? (
+            <button
+              type="button"
+              onClick={() => window.location.assign(redirectTo)}
+              className="influence-button-quiet rounded-lg px-4 py-2 text-sm font-medium"
+            >
+              Return
+            </button>
+          ) : null}
+        </div>
       ) : null}
     </div>
   );
