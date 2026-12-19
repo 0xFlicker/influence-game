@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import { and, eq } from "drizzle-orm";
-import { MODEL_CATALOG } from "@influence/engine";
+import { GameState, MODEL_CATALOG } from "@influence/engine";
 import { completedWerewolfResultsFixture } from "@influence/engine/fixtures/werewolf-results";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { seedRBAC } from "../db/rbac-seed.js";
@@ -831,5 +831,206 @@ describe("P0-5: producer scope parity on hidden games", () => {
       isError: true,
       structuredContent: { status: "not_accessible" },
     });
+  });
+
+  test("sorts mixed timestamp formats chronologically, preserves microsecond filter precision, honors canonical format manifests, and aligns hidden visibility filtering", async () => {
+    const db = await setupTestDB();
+    const ownerId = randomUUID();
+    const producerId = randomUUID();
+    await db.insert(schema.users).values([
+      { id: ownerId, handle: "edgeowner" },
+      { id: producerId, handle: "edgeproducer" },
+    ]);
+
+    const canonicalManifestGameId = "g-canonical-manifest";
+    await db.insert(schema.games).values([
+      {
+        id: "g-ts-space-later",
+        slug: "ts-space-later",
+        gameKind: "influence",
+        gameKernel: "classic",
+        status: "completed",
+        config: JSON.stringify(DEFAULT_MODEL_CONFIG),
+        createdAt: "2026-07-10 15:30:00+00",
+      },
+      {
+        id: "g-ts-offset-tie",
+        slug: "ts-offset-tie",
+        gameKind: "influence",
+        gameKernel: "classic",
+        status: "completed",
+        config: JSON.stringify(DEFAULT_MODEL_CONFIG),
+        createdAt: "2026-07-10T17:30:00+02:00",
+      },
+      {
+        id: "g-ts-iso-earlier",
+        slug: "ts-iso-earlier",
+        gameKind: "influence",
+        gameKernel: "classic",
+        status: "completed",
+        config: JSON.stringify(DEFAULT_MODEL_CONFIG),
+        createdAt: "2026-07-10T09:00:00.123456Z",
+      },
+      {
+        id: "g-ts-date-only",
+        slug: "ts-date-only",
+        gameKind: "influence",
+        gameKernel: "classic",
+        status: "completed",
+        config: JSON.stringify(DEFAULT_MODEL_CONFIG),
+        createdAt: "2026-07-10",
+      },
+      {
+        id: canonicalManifestGameId,
+        slug: "canonical-manifest-game",
+        gameKind: "influence",
+        gameKernel: "format",
+        status: "completed",
+        // Config deliberately differs from canonical game.roster_initialized manifest.
+        config: JSON.stringify({
+          ...DEFAULT_MODEL_CONFIG,
+          formatManifest: ["two_names"],
+        }),
+        createdAt: "2026-07-09T12:00:00Z",
+      },
+      {
+        id: "g-malformed-config",
+        slug: "malformed-config-hidden",
+        gameKind: "influence",
+        gameKernel: "classic",
+        status: "completed",
+        config: '{"visibility":"private"}',
+        hiddenAt: null,
+        createdAt: "2026-07-08T12:00:00Z",
+        createdById: ownerId,
+      },
+      {
+        id: "g-ts-malformed",
+        slug: "ts-malformed-historical",
+        gameKind: "influence",
+        gameKernel: "classic",
+        status: "completed",
+        config: JSON.stringify(DEFAULT_MODEL_CONFIG),
+        createdAt: "not-a-timestamp",
+      },
+    ]);
+
+    // Seed canonical game.roster_initialized with ["vote_bomb"] for canonicalManifestGameId.
+    const ownerEpoch = await insertOwner(db, canonicalManifestGameId);
+    const state = new GameState(
+      [
+        { id: "p-a", name: "Atlas" },
+        { id: "p-b", name: "Vera" },
+      ],
+      {
+        gameId: canonicalManifestGameId,
+        formatManifest: ["vote_bomb"],
+        now: () => 1_752_062_400_000,
+      },
+    );
+    await insertCanonicalEventRows(db, canonicalManifestGameId, ownerEpoch, state.getCanonicalEvents());
+
+    // F-008: Multi-page chronological traversal across mixed timestamp formats & malformed timestamps.
+    const traversed: string[] = [];
+    let cursor: string | undefined;
+    for (let i = 0; i < 10; i++) {
+      const page = await listHouseGames(
+        db,
+        { collection: "producer", limit: 2, cursor },
+        { userId: producerId, producer: true },
+      );
+      traversed.push(...page.games.map((g) => g.id));
+      if (!page.nextCursor) break;
+      cursor = page.nextCursor;
+    }
+    expect(traversed).toEqual([
+      "g-ts-space-later", // 2026-07-10T15:30:00Z (id > g-ts-offset-tie in C collation)
+      "g-ts-offset-tie",  // 2026-07-10T15:30:00Z
+      "g-ts-iso-earlier", // 2026-07-10T09:00:00.123456Z
+      "g-ts-date-only",   // 2026-07-10T00:00:00Z
+      canonicalManifestGameId, // 2026-07-09T12:00:00Z
+      "g-malformed-config", // 2026-07-08T12:00:00Z
+      "g-ts-malformed",   // undated -> -infinity
+    ]);
+
+    // F-009: Microsecond precision inclusive createdBefore / createdAfter & timezone offset.
+    const exactMicro = await listHouseGames(
+      db,
+      {
+        collection: "public",
+        createdAfter: "2026-07-10T11:00:00.123456+02:00",
+        createdBefore: "2026-07-10T09:00:00.123456Z",
+      },
+      { userId: ownerId, producer: false },
+    );
+    expect(exactMicro.games.map((g) => g.id)).toEqual(["g-ts-iso-earlier"]);
+
+    const oneMicroEarlier = await listHouseGames(
+      db,
+      {
+        collection: "public",
+        createdAfter: "2026-07-10T09:00:00.123450Z",
+        createdBefore: "2026-07-10T09:00:00.123455Z",
+      },
+      { userId: ownerId, producer: false },
+    );
+    expect(oneMicroEarlier.games).toEqual([]);
+
+    await expect(
+      listHouseGames(
+        db,
+        {
+          collection: "public",
+          createdAfter: "2026-07-10T09:00:00.123457Z",
+          createdBefore: "2026-07-10T09:00:00.123456Z",
+        },
+        { userId: ownerId, producer: false },
+      ),
+    ).rejects.toMatchObject({ code: "invalid_input" });
+
+    // F-007: Canonical formatManifest authority overrides config in both projection and formatId filter.
+    const byCanonicalBomb = await listHouseGames(
+      db,
+      { collection: "public", formatId: "vote_bomb" },
+      { userId: ownerId, producer: false },
+    );
+    expect(byCanonicalBomb.games.map((g) => ({ id: g.id, formatManifest: g.formatManifest }))).toEqual([
+      { id: canonicalManifestGameId, formatManifest: ["vote_bomb"] },
+    ]);
+    const byStaleConfigFormat = await listHouseGames(
+      db,
+      { collection: "public", formatId: "two_names" },
+      { userId: ownerId, producer: false },
+    );
+    expect(byStaleConfigFormat.games).toEqual([]);
+
+    // F-011: Malformed config with hiddenAt=null is labeled "hidden" AND returned by visibility="hidden",
+    // while excluded from unlisted, public, and mine collections.
+    const producerHidden = await listHouseGames(
+      db,
+      { collection: "producer", visibility: "hidden" },
+      { userId: producerId, producer: true },
+    );
+    expect(producerHidden.games.map((g) => ({ id: g.id, visibility: g.visibility }))).toEqual([
+      { id: "g-malformed-config", visibility: "hidden" },
+    ]);
+    const producerUnlisted = await listHouseGames(
+      db,
+      { collection: "producer", visibility: "unlisted" },
+      { userId: producerId, producer: true },
+    );
+    expect(producerUnlisted.games).toEqual([]);
+    const ownerMine = await listHouseGames(
+      db,
+      { collection: "mine" },
+      { userId: ownerId, producer: false },
+    );
+    expect(ownerMine.games.some((g) => g.id === "g-malformed-config")).toBe(false);
+    const publicList = await listHouseGames(
+      db,
+      { collection: "public" },
+      { userId: ownerId, producer: false },
+    );
+    expect(publicList.games.some((g) => g.id === "g-malformed-config")).toBe(false);
   });
 });

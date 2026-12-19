@@ -1,19 +1,38 @@
-import { and, asc, desc, eq, inArray, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, inArray, or, sql, type SQL } from "drizzle-orm";
 import {
   buildCompletedGameResultsSummary,
+  formatManifestFromCanonicalEvents,
   LEGACY_FORMAT_MANIFEST,
+  Phase,
   resolveFormatManifest,
   resolveGameKernel,
+  retrospectiveProgress,
   type CanonicalGameEvent,
   type LaunchFormatId,
 } from "@influence/engine";
-import { replayWerewolf, type WerewolfEvent, type WerewolfPlayer } from "@influence/engine/werewolf";
+import type { WerewolfEvent, WerewolfPlayer } from "@influence/engine/werewolf";
 import { replayWerewolfForResults } from "@influence/engine/werewolf/results";
 import type { WerewolfResultPlayer } from "@influence/engine/werewolf/results-contract";
 import { schema, type DrizzleDB } from "../db/index.js";
 import type { GameStatus } from "../db/schema.js";
-import { ordinaryGameFilter, storedGameVisibility } from "./game-visibility.js";
-import { loadGameEvalSeatsMap, type EvalSeatIdentity } from "./eval-seat-identity.js";
+import { getPersistedGameEventsByGameIds, type PersistedGameEventsRead } from "./game-event-read-model.js";
+import { replayPersistedGameProjection } from "./game-projection-read-model.js";
+import { ordinaryGameFilter } from "./game-visibility.js";
+import {
+  gameCreatedAtCursorSelectSql,
+  gameCreatedAtSeekSql,
+  gameCreatedAtSortSql,
+  isValidCanonicalUtcMicrosTimestamp,
+  parseStrictIsoTimestampFilter,
+  safeGameCreatedAtTsSql,
+} from "./game-timestamp-filter.js";
+import { HouseInspectionError, houseGameVisibility } from "./house-game-access.js";
+import {
+  extractInfluenceRosterPlayers,
+  loadGameEvalSeatsMap,
+  type EvalSeatIdentity,
+  type InfluenceRosterPlayer,
+} from "./eval-seat-identity.js";
 import {
   ledgerCostSourceFor,
   microusdToUsd,
@@ -23,8 +42,10 @@ import {
 
 export const EXPORT_PRODUCER_EVAL_DEFAULT_LIMIT = 25;
 export const EXPORT_PRODUCER_EVAL_MAX_LIMIT = 50;
-/** Keep responses safely below the 256 KB MCP ceiling after JSON-RPC framing. */
-export const EXPORT_PRODUCER_EVAL_MAX_BYTES = 240 * 1024;
+/** Hard 256 KiB MCP JSON-RPC response ceiling. */
+export const EXPORT_PRODUCER_EVAL_MAX_BYTES = 256 * 1024;
+/** Safety headroom for JSON-RPC id / transport framing when using the default 256 KiB ceiling. */
+const EXPORT_PRODUCER_EVAL_ENVELOPE_HEADROOM_BYTES = 2048;
 
 const ALLOWED_GAME_KINDS = new Set(["influence", "werewolf"]);
 const ALLOWED_STATUSES = new Set<GameStatus>([
@@ -123,9 +144,14 @@ export interface ExportProducerEvalDatasetResult {
 
 interface EvalExportCursorPayload {
   version: 1;
-  createdAtTs: string;
+  createdAtTs: string | null;
   id: string;
   filters: ExportProducerEvalDatasetFilters;
+}
+
+export interface ExportProducerEvalDatasetOptions {
+  /** Override the hard serialized MCP JSON-RPC response byte ceiling (defaults to 256 KiB). */
+  maxResponseBytes?: number;
 }
 
 function optionalTrimmedString(
@@ -148,14 +174,17 @@ function optionalTrimmedString(
   return trimmed;
 }
 
-function optionalTimestampIso(args: Record<string, unknown>, key: string): string | null {
+function optionalTimestampIso(
+  args: Record<string, unknown>,
+  key: string,
+): { isoUtcMicros: string; epochMicros: bigint } | null {
   const raw = optionalTrimmedString(args, key, 128);
   if (raw === null) return null;
-  const parsed = Date.parse(raw);
-  if (!Number.isFinite(parsed)) {
+  const parsed = parseStrictIsoTimestampFilter(raw);
+  if (!parsed) {
     throw new Error(`${key} must be a valid ISO-8601 timestamp`);
   }
-  return new Date(parsed).toISOString();
+  return parsed;
 }
 
 export function parseExportProducerEvalDatasetInput(
@@ -210,11 +239,17 @@ export function parseExportProducerEvalDatasetInput(
   }
   const status = statusRaw as GameStatus | null;
 
-  const createdAfter = optionalTimestampIso(rawArgs, "createdAfter");
-  const createdBefore = optionalTimestampIso(rawArgs, "createdBefore");
-  if (createdAfter && createdBefore && Date.parse(createdAfter) > Date.parse(createdBefore)) {
+  const createdAfterParsed = optionalTimestampIso(rawArgs, "createdAfter");
+  const createdBeforeParsed = optionalTimestampIso(rawArgs, "createdBefore");
+  if (
+    createdAfterParsed
+    && createdBeforeParsed
+    && createdAfterParsed.epochMicros > createdBeforeParsed.epochMicros
+  ) {
     throw new Error("createdAfter must not be later than createdBefore");
   }
+  const createdAfter = createdAfterParsed?.isoUtcMicros ?? null;
+  const createdBefore = createdBeforeParsed?.isoUtcMicros ?? null;
 
   let includeSeasonReceipts = false;
   if (rawArgs.includeSeasonReceipts !== undefined) {
@@ -263,10 +298,12 @@ export function decodeEvalExportCursor(
     throw invalidCursorError();
   }
   const value = parsed as Record<string, unknown>;
+  const validCreatedAtTs =
+    value.createdAtTs === null
+    || (typeof value.createdAtTs === "string" && isValidCanonicalUtcMicrosTimestamp(value.createdAtTs));
   if (
     value.version !== 1
-    || typeof value.createdAtTs !== "string"
-    || !Number.isFinite(Date.parse(value.createdAtTs))
+    || !validCreatedAtTs
     || typeof value.id !== "string"
     || value.id.trim().length === 0
     || !value.filters
@@ -288,7 +325,7 @@ export function decodeEvalExportCursor(
   }
   return {
     version: 1,
-    createdAtTs: value.createdAtTs,
+    createdAtTs: value.createdAtTs as string | null,
     id: value.id,
     filters: expectedFilters,
   };
@@ -306,30 +343,39 @@ function parseConfigObject(raw: string): Record<string, unknown> {
   return {};
 }
 
-function resolveVisibility(game: { hiddenAt: string | null; config: string }): "public" | "unlisted" | "hidden" {
-  if (game.hiddenAt) return "hidden";
-  try {
-    return storedGameVisibility(game.config);
-  } catch {
-    return "unlisted";
-  }
-}
-
-function resolveEvalFormatManifest(
-  gameKind: "influence" | "werewolf",
-  gameKernel: "classic" | "format" | null,
-  config: Record<string, unknown>,
-): LaunchFormatId[] | null {
-  if (gameKind !== "influence") return null;
-  if (config.formatManifest !== undefined) {
+function resolveEvalFormatManifest(input: {
+  gameKind: "influence" | "werewolf";
+  gameKernel: "classic" | "format" | null;
+  status: GameStatus;
+  persistedEventsStatus: PersistedGameEventsRead["status"] | null;
+  canonicalEvents: readonly CanonicalGameEvent[] | null;
+  config: Record<string, unknown>;
+}): LaunchFormatId[] | null {
+  if (input.gameKind !== "influence" || input.gameKernel === "classic") return null;
+  if (
+    input.canonicalEvents
+    && input.canonicalEvents.some((event) => event.type === "game.roster_initialized")
+  ) {
     try {
-      return resolveFormatManifest(config.formatManifest);
+      return formatManifestFromCanonicalEvents(input.canonicalEvents);
     } catch {
       return null;
     }
   }
-  if (gameKernel === "format") {
-    return resolveFormatManifest(LEGACY_FORMAT_MANIFEST);
+  if (input.persistedEventsStatus === "invalid") {
+    return null;
+  }
+  if (input.status === "waiting" || input.persistedEventsStatus === "empty") {
+    if (input.config.formatManifest !== undefined) {
+      try {
+        return resolveFormatManifest(input.config.formatManifest);
+      } catch {
+        return null;
+      }
+    }
+    if (input.gameKernel === "format") {
+      return resolveFormatManifest(LEGACY_FORMAT_MANIFEST);
+    }
   }
   return null;
 }
@@ -338,6 +384,7 @@ interface InfluenceGameOutcomeSummary {
   gameKernel: "classic" | "format";
   roundsPlayed: number | null;
   winner: EvalDatasetGameWinner | null;
+  canonicalEvents: readonly CanonicalGameEvent[] | null;
   seatOutcomes: Map<
     string,
     {
@@ -354,11 +401,10 @@ function deriveInfluenceOutcome(
     status: GameStatus;
     gameKernel: "classic" | "format" | null;
   },
-  events: readonly CanonicalGameEvent[],
+  persistedEvents: PersistedGameEventsRead | undefined,
   legacyResult: { winnerId: string | null; roundsPlayed: number } | undefined,
   seatNamesById: ReadonlyMap<string, string>,
 ): InfluenceGameOutcomeSummary {
-  const resolvedKernel = resolveGameKernel({ stored: game.gameKernel, events }).kernel;
   const seatOutcomes = new Map<
     string,
     {
@@ -369,53 +415,132 @@ function deriveInfluenceOutcome(
     }
   >();
 
-  if (events.length > 0 && game.status === "completed") {
-    try {
-      const winnerName = legacyResult?.winnerId
-        ? seatNamesById.get(legacyResult.winnerId) ?? legacyResult.winnerId
-        : null;
-      const summary = buildCompletedGameResultsSummary({
-        events,
-        gameKernel: resolvedKernel,
-        terminalResult: legacyResult
-          ? {
-            winnerId: legacyResult.winnerId,
-            winnerName,
-            roundsPlayed: legacyResult.roundsPlayed,
-          }
-          : undefined,
-      });
-      const eliminatedRoundById = new Map<string, number>();
-      for (const entry of summary.eliminationOrder) {
-        if (!eliminatedRoundById.has(entry.player.id)) {
-          eliminatedRoundById.set(entry.player.id, entry.round);
-        }
-      }
-      for (const player of summary.players) {
-        seatOutcomes.set(player.id, {
-          placement: player.placement,
-          outcome: player.status,
-          won: player.status === "winner",
-          eliminatedRound: eliminatedRoundById.get(player.id) ?? null,
-        });
-      }
-      const winner = summary.summary.winner
-        ? { id: summary.summary.winner.id, name: summary.summary.winner.name }
-        : null;
-      const roundsPlayed = summary.summary.roundsPlayed > 0
-        ? summary.summary.roundsPlayed
-        : legacyResult?.roundsPlayed ?? null;
-      return {
-        gameKernel: resolvedKernel,
-        roundsPlayed,
-        winner,
-        seatOutcomes,
-      };
-    } catch {
-      // Fall through to legacy game_results fallback if canonical replay fails.
-    }
+  // Corrupt or inconsistent canonical event logs must never fall back to legacy game_results.
+  if (persistedEvents?.status === "invalid") {
+    return {
+      gameKernel: resolveGameKernel({ stored: game.gameKernel, events: [] }).kernel,
+      roundsPlayed: null,
+      winner: null,
+      canonicalEvents: null,
+      seatOutcomes,
+    };
   }
 
+  if (persistedEvents && persistedEvents.status === "complete") {
+    const events = persistedEvents.events.map((entry) => entry.envelope);
+    const resolvedKernel = resolveGameKernel({ stored: game.gameKernel, events }).kernel;
+    const replayed = replayPersistedGameProjection(persistedEvents, {
+      collectRoundSnapshots: false,
+    });
+    if (replayed.status === "failed") {
+      return {
+        gameKernel: resolvedKernel,
+        roundsPlayed: null,
+        winner: null,
+        canonicalEvents: null,
+        seatOutcomes,
+      };
+    }
+
+    if (game.status === "completed") {
+      const canonical = replayed.projection;
+      if (!canonical?.retrospectiveOutcomeSource) {
+        return {
+          gameKernel: resolvedKernel,
+          roundsPlayed: null,
+          winner: null,
+          canonicalEvents: events,
+          seatOutcomes,
+        };
+      }
+      const enteredRetrospective =
+        Boolean(canonical.retrospective)
+        || events.some((event) => event.phase === Phase.RETROSPECTIVE);
+      const retrospective = retrospectiveProgress(
+        canonical.retrospectiveOutcomeSource,
+        canonical.retrospective,
+        canonical.playerOrder.length,
+        !enteredRetrospective,
+      );
+      if (
+        enteredRetrospective
+        && (retrospective.status !== "completed" || canonical.phase !== Phase.END)
+      ) {
+        return {
+          gameKernel: resolvedKernel,
+          roundsPlayed: null,
+          winner: null,
+          canonicalEvents: events,
+          seatOutcomes,
+        };
+      }
+      try {
+        const summary = buildCompletedGameResultsSummary({
+          events,
+          eventLogStatus: persistedEvents.status,
+          projectionStatus: replayed.status,
+          gameKernel: resolvedKernel,
+          validatedReplay: replayed.roundReplay ?? undefined,
+        });
+        if (summary.availability.status === "unavailable") {
+          return {
+            gameKernel: resolvedKernel,
+            roundsPlayed: null,
+            winner: null,
+            canonicalEvents: events,
+            seatOutcomes,
+          };
+        }
+        const eliminatedRoundById = new Map<string, number>();
+        for (const entry of summary.eliminationOrder) {
+          if (!eliminatedRoundById.has(entry.player.id)) {
+            eliminatedRoundById.set(entry.player.id, entry.round);
+          }
+        }
+        for (const player of summary.players) {
+          seatOutcomes.set(player.id, {
+            placement: player.placement,
+            outcome: player.status,
+            won: player.status === "winner",
+            eliminatedRound: eliminatedRoundById.get(player.id) ?? null,
+          });
+        }
+        const winner = summary.summary.winner
+          ? { id: summary.summary.winner.id, name: summary.summary.winner.name }
+          : null;
+        const roundsPlayed = summary.summary.roundsPlayed > 0
+          ? summary.summary.roundsPlayed
+          : legacyResult?.roundsPlayed ?? null;
+        return {
+          gameKernel: resolvedKernel,
+          roundsPlayed,
+          winner,
+          canonicalEvents: events,
+          seatOutcomes,
+        };
+      } catch {
+        return {
+          gameKernel: resolvedKernel,
+          roundsPlayed: null,
+          winner: null,
+          canonicalEvents: events,
+          seatOutcomes,
+        };
+      }
+    }
+
+    const maxEventRound = events.reduce((max, event) => Math.max(max, event.round ?? 0), 0);
+    return {
+      gameKernel: resolvedKernel,
+      roundsPlayed: maxEventRound > 0 ? maxEventRound : null,
+      winner: null,
+      canonicalEvents: events,
+      seatOutcomes,
+    };
+  }
+
+  // Only genuinely absent historical pre-event-log games may fall back to legacy game_results.
+  const resolvedKernel = resolveGameKernel({ stored: game.gameKernel, events: [] }).kernel;
   if (legacyResult) {
     const winnerId = legacyResult.winnerId;
     const winner = winnerId
@@ -433,15 +558,16 @@ function deriveInfluenceOutcome(
       gameKernel: resolvedKernel,
       roundsPlayed: legacyResult.roundsPlayed,
       winner,
+      canonicalEvents: null,
       seatOutcomes,
     };
   }
 
-  const maxEventRound = events.reduce((max, event) => Math.max(max, event.round ?? 0), 0);
   return {
     gameKernel: resolvedKernel,
-    roundsPlayed: maxEventRound > 0 ? maxEventRound : null,
+    roundsPlayed: null,
     winner: null,
+    canonicalEvents: null,
     seatOutcomes,
   };
 }
@@ -461,7 +587,9 @@ interface WerewolfGameOutcomeSummary {
   >;
 }
 
-function deriveWerewolfOutcome(events: readonly WerewolfEvent[]): WerewolfGameOutcomeSummary {
+function deriveWerewolfOutcome(
+  events: readonly WerewolfEvent[] | null,
+): WerewolfGameOutcomeSummary {
   const seatOutcomes = new Map<
     string,
     {
@@ -473,7 +601,7 @@ function deriveWerewolfOutcome(events: readonly WerewolfEvent[]): WerewolfGameOu
     }
   >();
 
-  if (events.length === 0) {
+  if (!events || events.length === 0) {
     return { roundsPlayed: null, winner: null, seatOutcomes };
   }
 
@@ -484,61 +612,89 @@ function deriveWerewolfOutcome(events: readonly WerewolfEvent[]): WerewolfGameOu
       return { roundsPlayed: null, winner: null, seatOutcomes };
     }
     const outcome = state.outcome;
-    const players: readonly WerewolfResultPlayer[] = projected.players;
-    for (const player of players) {
-      seatOutcomes.set(player.id, {
-        outcome: outcome
-          ? (player.won ? "winner" : player.alive ? "alive" : "eliminated")
-          : (player.alive ? "alive" : "eliminated"),
-        won: outcome ? player.won : null,
-        eliminatedRound: player.elimination?.day ?? null,
-        role: player.role,
-        faction: player.faction,
-      });
-    }
-    return {
-      roundsPlayed: state.day,
-      winner: outcome
-        ? {
-          id: null,
-          name: null,
-          faction: outcome.faction,
-          winnerIds: [...outcome.winnerIds],
-        }
-        : null,
-      seatOutcomes,
-    };
-  } catch {
-    try {
-      const state = replayWerewolf(events);
-      const aliveSet = new Set(state.aliveIds);
-      for (const player of state.players) {
-        const role = state.roles[player.id] ?? null;
-        const faction = role === "werewolf" ? "wolves" : role ? "village" : null;
+    if (outcome) {
+      const players: readonly WerewolfResultPlayer[] = projected.players;
+      for (const player of players) {
         seatOutcomes.set(player.id, {
-          outcome: aliveSet.has(player.id) ? "alive" : "eliminated",
-          won: null,
-          eliminatedRound: null,
-          role,
-          faction,
+          outcome: player.won ? "winner" : player.alive ? "alive" : "eliminated",
+          won: player.won,
+          eliminatedRound: player.elimination?.day ?? null,
+          role: player.role,
+          faction: player.faction,
         });
       }
       return {
         roundsPlayed: state.day,
-        winner: null,
+        winner: {
+          id: null,
+          name: null,
+          faction: outcome.faction,
+          winnerIds: [...outcome.winnerIds],
+        },
         seatOutcomes,
       };
-    } catch {
-      return { roundsPlayed: null, winner: null, seatOutcomes };
     }
+
+    // Nonterminal Werewolf games (in_progress, suspended, cancelled): derive roles,
+    // factions, alive/eliminated status, and elimination rounds from validated replay state.
+    const eliminatedRoundById = new Map<string, number>();
+    for (const round of projected.rounds) {
+      if (round.eliminatedId && !eliminatedRoundById.has(round.eliminatedId)) {
+        eliminatedRoundById.set(round.eliminatedId, round.day);
+      }
+      if (round.snipeKilledId && !eliminatedRoundById.has(round.snipeKilledId)) {
+        eliminatedRoundById.set(round.snipeKilledId, round.day);
+      }
+    }
+    const aliveSet = new Set(state.aliveIds);
+    for (const player of state.players) {
+      const role = state.roles[player.id] ?? null;
+      const faction = role === "werewolf" ? "wolves" : role ? "village" : null;
+      seatOutcomes.set(player.id, {
+        outcome: aliveSet.has(player.id) ? "alive" : "eliminated",
+        won: null,
+        eliminatedRound: eliminatedRoundById.get(player.id) ?? null,
+        role,
+        faction,
+      });
+    }
+    return {
+      roundsPlayed: state.day,
+      winner: null,
+      seatOutcomes,
+    };
+  } catch {
+    return { roundsPlayed: null, winner: null, seatOutcomes };
   }
+}
+
+/**
+ * Measure the full serialized MCP JSON-RPC response size matching server.ts compactContent,
+ * including both structuredContent and the compact text content block plus JSON-RPC framing.
+ */
+export function estimateExportMcpResponseBytes(
+  payload: ExportProducerEvalDatasetResult,
+): number {
+  const compactText = JSON.stringify(payload);
+  return Buffer.byteLength(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: "00000000-0000-0000-0000-000000000000",
+      result: {
+        structuredContent: payload,
+        content: [{ type: "text", text: compactText }],
+      },
+    }),
+    "utf8",
+  );
 }
 
 function fitGamesToByteBudget(
   candidates: readonly EvalDatasetGame[],
-  rowMeta: ReadonlyArray<{ id: string; createdAtTs: string }>,
+  rowMeta: ReadonlyArray<{ id: string; createdAtTs: string | null }>,
   hasMoreFromQuery: boolean,
   filters: ExportProducerEvalDatasetFilters,
+  maxResponseBytes: number,
 ): ExportProducerEvalDatasetResult {
   if (candidates.length === 0) {
     return {
@@ -550,6 +706,10 @@ function fitGamesToByteBudget(
       filters,
     };
   }
+
+  const effectiveLimit = maxResponseBytes === EXPORT_PRODUCER_EVAL_MAX_BYTES
+    ? EXPORT_PRODUCER_EVAL_MAX_BYTES - EXPORT_PRODUCER_EVAL_ENVELOPE_HEADROOM_BYTES
+    : maxResponseBytes;
 
   for (let count = candidates.length; count >= 1; count--) {
     const games = candidates.slice(0, count);
@@ -571,21 +731,24 @@ function fitGamesToByteBudget(
       pageCount: games.length,
       filters,
     };
-    if (
-      count === 1
-      || Buffer.byteLength(JSON.stringify(payload), "utf8") <= EXPORT_PRODUCER_EVAL_MAX_BYTES
-    ) {
+    if (estimateExportMcpResponseBytes(payload) <= effectiveLimit) {
       return payload;
     }
   }
 
-  throw new Error("Unable to fit eval dataset page within byte budget");
+  const offending = candidates[0]!;
+  throw new HouseInspectionError(
+    "entry_too_large",
+    `Single game '${offending.slug}' (${offending.id}) exceeds the ${maxResponseBytes}-byte MCP response ceiling`,
+  );
 }
 
 export async function exportProducerEvalDataset(
   db: DrizzleDB,
   rawArgs: Record<string, unknown> = {},
+  options: ExportProducerEvalDatasetOptions = {},
 ): Promise<ExportProducerEvalDatasetResult> {
+  const maxResponseBytes = options.maxResponseBytes ?? EXPORT_PRODUCER_EVAL_MAX_BYTES;
   const input = parseExportProducerEvalDatasetInput(rawArgs);
   const { filters } = input;
   const decodedCursor = input.cursor
@@ -609,6 +772,9 @@ export async function exportProducerEvalDataset(
     }
   }
 
+  const safeCreatedAtTs = safeGameCreatedAtTsSql(schema.games.createdAt);
+  const sortCreatedAtTs = gameCreatedAtSortSql(schema.games.createdAt);
+
   // Always enforce the ordinary Influence + Werewolf boundary BEFORE pagination.
   const conditions: SQL[] = [ordinaryGameFilter()];
   if (filters.gameKind) {
@@ -621,18 +787,17 @@ export async function exportProducerEvalDataset(
     conditions.push(eq(schema.games.status, filters.status));
   }
   if (filters.createdAfter) {
-    conditions.push(
-      sql`(${schema.games.createdAt}::timestamptz) >= ${filters.createdAfter}::timestamptz`,
-    );
+    conditions.push(sql`${safeCreatedAtTs} >= ${filters.createdAfter}::timestamptz`);
   }
   if (filters.createdBefore) {
-    conditions.push(
-      sql`(${schema.games.createdAt}::timestamptz) <= ${filters.createdBefore}::timestamptz`,
-    );
+    conditions.push(sql`${safeCreatedAtTs} <= ${filters.createdBefore}::timestamptz`);
   }
   if (decodedCursor) {
     conditions.push(
-      sql`((${schema.games.createdAt}::timestamptz) < ${decodedCursor.createdAtTs}::timestamptz OR ((${schema.games.createdAt}::timestamptz) = ${decodedCursor.createdAtTs}::timestamptz AND ${schema.games.id} < ${decodedCursor.id}))`,
+      gameCreatedAtSeekSql(schema.games.createdAt, schema.games.id, {
+        createdAtTs: decodedCursor.createdAtTs,
+        id: decodedCursor.id,
+      }),
     );
   }
 
@@ -649,11 +814,11 @@ export async function exportProducerEvalDataset(
       hiddenAt: schema.games.hiddenAt,
       createdAt: schema.games.createdAt,
       endedAt: schema.games.endedAt,
-      createdAtTs: sql<string>`to_char((${schema.games.createdAt}::timestamptz) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+      createdAtTs: gameCreatedAtCursorSelectSql(schema.games.createdAt),
     })
     .from(schema.games)
     .where(and(...conditions))
-    .orderBy(sql`(${schema.games.createdAt}::timestamptz) DESC`, desc(schema.games.id))
+    .orderBy(sql`${sortCreatedAtTs} DESC`, sql`${schema.games.id} COLLATE "C" DESC`)
     .limit(input.limit + 1);
 
   const hasMoreFromQuery = fetchedRows.length > input.limit;
@@ -680,7 +845,7 @@ export async function exportProducerEvalDataset(
   const [
     rollupRows,
     legacyResultRows,
-    influenceEventRows,
+    persistedInfluenceEventsByGameId,
     werewolfEventRows,
     receiptRows,
   ] = await Promise.all([
@@ -706,19 +871,13 @@ export async function exportProducerEvalDataset(
         .where(inArray(schema.gameResults.gameId, influenceIds))
       : Promise.resolve([]),
     influenceIds.length > 0
-      ? db
-        .select({
-          gameId: schema.gameEvents.gameId,
-          envelope: schema.gameEvents.envelope,
-        })
-        .from(schema.gameEvents)
-        .where(inArray(schema.gameEvents.gameId, influenceIds))
-        .orderBy(asc(schema.gameEvents.sequence))
-      : Promise.resolve([]),
+      ? getPersistedGameEventsByGameIds(db, influenceIds)
+      : Promise.resolve(new Map<string, PersistedGameEventsRead>()),
     werewolfIds.length > 0
       ? db
         .select({
           gameId: schema.werewolfEvents.gameId,
+          sequence: schema.werewolfEvents.sequence,
           event: schema.werewolfEvents.event,
         })
         .from(schema.werewolfEvents)
@@ -751,14 +910,30 @@ export async function exportProducerEvalDataset(
   const rollupByGameId = new Map(rollupRows.map((row) => [row.gameId, row]));
   const unrolledGameIds = pageGameIds.filter((id) => !rollupByGameId.has(id));
 
-  const werewolfEventsByGameId = new Map<string, WerewolfEvent[]>();
+  const werewolfEventsByGameId = new Map<string, WerewolfEvent[] | null>();
   const werewolfStartedPlayersByGameId = new Map<string, readonly WerewolfPlayer[]>();
   for (const row of werewolfEventRows) {
-    const list = werewolfEventsByGameId.get(row.gameId) ?? [];
+    const existing = werewolfEventsByGameId.get(row.gameId);
+    if (existing === null) continue;
+    if (row.event.gameId !== row.gameId || row.sequence !== row.event.sequence) {
+      werewolfEventsByGameId.set(row.gameId, null);
+      werewolfStartedPlayersByGameId.delete(row.gameId);
+      continue;
+    }
+    const list = existing ?? [];
     list.push(row.event);
     werewolfEventsByGameId.set(row.gameId, list);
     if (row.event.type === "werewolf.started") {
       werewolfStartedPlayersByGameId.set(row.gameId, row.event.payload.players);
+    }
+  }
+
+  const influenceRosterPlayersByGameId = new Map<string, readonly InfluenceRosterPlayer[]>();
+  for (const [gameId, persisted] of persistedInfluenceEventsByGameId) {
+    if (persisted.events.length === 0) continue;
+    const roster = extractInfluenceRosterPlayers(persisted.events.map((entry) => entry.envelope));
+    if (roster) {
+      influenceRosterPlayersByGameId.set(gameId, roster);
     }
   }
 
@@ -787,9 +962,11 @@ export async function exportProducerEvalDataset(
         id: row.id,
         gameKind: row.gameKind === "werewolf" ? "werewolf" : "influence",
         config: row.config,
+        status: row.status,
       })),
       {
         werewolfStartedPlayersByGameId,
+        influenceRosterPlayersByGameId,
         includeSpendInReport: false,
       },
     ),
@@ -813,13 +990,6 @@ export async function exportProducerEvalDataset(
   );
 
   const legacyResultByGameId = new Map(legacyResultRows.map((row) => [row.gameId, row]));
-
-  const influenceEventsByGameId = new Map<string, CanonicalGameEvent[]>();
-  for (const row of influenceEventRows) {
-    const list = influenceEventsByGameId.get(row.gameId) ?? [];
-    list.push(row.envelope as unknown as CanonicalGameEvent);
-    influenceEventsByGameId.set(row.gameId, list);
-  }
 
   const receiptsByGameId = new Map<string, EvalDatasetSeasonReceipt[]>();
   for (const row of receiptRows) {
@@ -847,10 +1017,15 @@ export async function exportProducerEvalDataset(
     let gameKernel: "classic" | "format" | null = null;
     let roundsPlayed: number | null = null;
     let winner: EvalDatasetGameWinner | null = null;
+    let canonicalInfluenceEvents: readonly CanonicalGameEvent[] | null = null;
+    let persistedInfluenceStatus: PersistedGameEventsRead["status"] | null = null;
     let seats: EvalDatasetSeat[];
 
     if (gameKind === "werewolf") {
-      const wwOutcome = deriveWerewolfOutcome(werewolfEventsByGameId.get(row.id) ?? []);
+      const wwEvents = werewolfEventsByGameId.has(row.id)
+        ? werewolfEventsByGameId.get(row.id)!
+        : [];
+      const wwOutcome = deriveWerewolfOutcome(wwEvents);
       roundsPlayed = wwOutcome.roundsPlayed;
       winner = wwOutcome.winner;
       seats = loadedSeats.map((seat) => {
@@ -881,15 +1056,18 @@ export async function exportProducerEvalDataset(
       });
     } else {
       const legacyResult = legacyResultByGameId.get(row.id);
+      const persisted = persistedInfluenceEventsByGameId.get(row.id);
+      persistedInfluenceStatus = persisted?.status ?? "empty";
       const infOutcome = deriveInfluenceOutcome(
         { status: row.status, gameKernel: row.gameKernel },
-        influenceEventsByGameId.get(row.id) ?? [],
+        persisted,
         legacyResult,
         seatNamesById,
       );
       gameKernel = infOutcome.gameKernel;
       roundsPlayed = infOutcome.roundsPlayed;
       winner = infOutcome.winner;
+      canonicalInfluenceEvents = infOutcome.canonicalEvents;
       seats = loadedSeats.map((seat) => {
         const sOutcome = infOutcome.seatOutcomes.get(seat.id);
         return {
@@ -980,10 +1158,17 @@ export async function exportProducerEvalDataset(
       gameKind,
       gameKernel,
       status: row.status,
-      visibility: resolveVisibility(row),
+      visibility: houseGameVisibility(row),
       seasonId: row.seasonId,
       trackType: row.trackType,
-      formatManifest: resolveEvalFormatManifest(gameKind, gameKernel, config),
+      formatManifest: resolveEvalFormatManifest({
+        gameKind,
+        gameKernel,
+        status: row.status,
+        persistedEventsStatus: persistedInfluenceStatus,
+        canonicalEvents: canonicalInfluenceEvents,
+        config,
+      }),
       castSize: seats.length,
       roundsPlayed,
       createdAt: row.createdAt,
@@ -1003,5 +1188,6 @@ export async function exportProducerEvalDataset(
     pageRows.map((row) => ({ id: row.id, createdAtTs: row.createdAtTs })),
     hasMoreFromQuery,
     filters,
+    maxResponseBytes,
   );
 }

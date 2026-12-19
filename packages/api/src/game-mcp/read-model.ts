@@ -960,7 +960,7 @@ export class ProductionGameMcpReadModel {
       }),
       readProducerDecisionRepairLedger(this.db, row.id),
       this.db
-        .select({ config: schema.games.config })
+        .select({ config: schema.games.config, status: schema.games.status })
         .from(schema.games)
         .where(eq(schema.games.id, row.id))
         .limit(1)
@@ -968,6 +968,7 @@ export class ProductionGameMcpReadModel {
           id: row.id,
           gameKind: row.gameKind === "werewolf" ? "werewolf" : "influence",
           config: gameConfigRow?.config ?? "{}",
+          status: gameConfigRow?.status,
         }], { includeSpendInReport: false })),
     ]);
     const evalSeats: EvalSeatIdentity[] = (loadedSeatsMap.get(row.id)?.seats ?? []).map(

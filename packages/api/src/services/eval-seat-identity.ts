@@ -6,11 +6,15 @@ import {
   HOUSE_CAST,
   HOUSE_PERSONA_KEYS,
   summarizeModelRouting,
+  validateCanonicalGameEvent,
+  type CanonicalGameEvent,
   type GameModelRouting,
   type ModelPreference,
 } from "@influence/engine";
 import type { WerewolfPlayer } from "@influence/engine/werewolf";
 import { schema, type DrizzleDB } from "../db/index.js";
+import type { GameStatus } from "../db/schema.js";
+import { hashCanonicalEvent } from "./game-events.js";
 
 /** Canonical account handle for official House showcase profiles (@thehouse). */
 export const OFFICIAL_HOUSE_OWNER_HANDLE = "thehouse" as const;
@@ -39,7 +43,7 @@ export interface EvalSeatFallbackStats {
 export interface EvalSeatIdentity extends EvalSeatFallbackStats {
   id: string;
   name: string;
-  /** 0-based canonical seat index (roster order for started Werewolf, joinedAt+id order otherwise). */
+  /** 0-based canonical seat index (canonical opening roster order for started games, joinedAt+id order for waiting lobbies). */
   seatOrder: number;
   agentTier: EvalAgentTier;
   isBareArchetype: boolean;
@@ -67,7 +71,24 @@ export interface EvalSeatGameInput {
   id: string;
   gameKind: "influence" | "werewolf";
   config: string;
+  status?: GameStatus;
   policyOverride?: GameModelRouting;
+}
+
+export interface InfluenceRosterPlayer {
+  id: string;
+  name: string;
+}
+
+export function extractInfluenceRosterPlayers(
+  events: readonly CanonicalGameEvent[],
+): readonly InfluenceRosterPlayer[] | null {
+  const roster = events.find((event) => event.type === "game.roster_initialized");
+  if (!roster || roster.type !== "game.roster_initialized") return null;
+  return roster.payload.players.map((player) => ({
+    id: player.id,
+    name: player.name,
+  }));
 }
 
 const HOUSE_CAST_NAMES = new Set<string>(HOUSE_CAST.map((member) => member.name));
@@ -206,7 +227,9 @@ interface RawSeatRecord {
   seatOrder: number;
   agentProfileId: string | null;
   modelPreference: ModelPreference;
+  frozenName: string | null;
   fallbackName: string | null;
+  preferFrozenName: boolean;
   personaKey: string | null;
   personaPersonality: string | null;
 }
@@ -214,6 +237,8 @@ interface RawSeatRecord {
 export interface LoadGameEvalSeatsOptions {
   /** Optional preloaded werewolf.started player rosters keyed by gameId. */
   werewolfStartedPlayersByGameId?: ReadonlyMap<string, readonly WerewolfPlayer[]>;
+  /** Optional preloaded Influence game.roster_initialized player rosters keyed by gameId. */
+  influenceRosterPlayersByGameId?: ReadonlyMap<string, readonly InfluenceRosterPlayer[]>;
   /** Include spend-entry costs when building routing report entries (default true). */
   includeSpendInReport?: boolean;
 }
@@ -242,10 +267,19 @@ export async function loadGameEvalSeatsMap(
   const missingStartedWerewolfIds = werewolfIds.filter(
     (id) => !options.werewolfStartedPlayersByGameId?.has(id),
   );
+  const missingInfluenceRosterIds = influenceIds.filter(
+    (id) => !options.influenceRosterPlayersByGameId?.has(id),
+  );
 
   const includeSpend = options.includeSpendInReport !== false;
 
-  const [influencePlayerRows, werewolfLobbyRows, werewolfStartRows, attemptRows] = await Promise.all([
+  const [
+    influencePlayerRows,
+    influenceRosterRows,
+    werewolfLobbyRows,
+    werewolfStartRows,
+    attemptRows,
+  ] = await Promise.all([
     influenceIds.length > 0
       ? db
         .select({
@@ -259,6 +293,23 @@ export async function loadGameEvalSeatsMap(
         .from(schema.gamePlayers)
         .where(inArray(schema.gamePlayers.gameId, influenceIds))
         .orderBy(asc(schema.gamePlayers.joinedAt), asc(schema.gamePlayers.id))
+      : Promise.resolve([]),
+    missingInfluenceRosterIds.length > 0
+      ? db
+        .select({
+          gameId: schema.gameEvents.gameId,
+          sequence: schema.gameEvents.sequence,
+          eventHash: schema.gameEvents.eventHash,
+          envelope: schema.gameEvents.envelope,
+        })
+        .from(schema.gameEvents)
+        .where(
+          and(
+            inArray(schema.gameEvents.gameId, missingInfluenceRosterIds),
+            eq(schema.gameEvents.eventType, "game.roster_initialized"),
+          ),
+        )
+        .orderBy(asc(schema.gameEvents.sequence), asc(schema.gameEvents.id))
       : Promise.resolve([]),
     werewolfIds.length > 0
       ? db
@@ -352,6 +403,33 @@ export async function loadGameEvalSeatsMap(
     werewolfLobbyByGame.set(row.gameId, list);
   }
 
+  const influenceRosterByGame = new Map<string, readonly InfluenceRosterPlayer[]>();
+  if (options.influenceRosterPlayersByGameId) {
+    for (const [gameId, players] of options.influenceRosterPlayersByGameId) {
+      influenceRosterByGame.set(gameId, players);
+    }
+  }
+  for (const row of influenceRosterRows) {
+    if (influenceRosterByGame.has(row.gameId)) continue;
+    const validated = validateCanonicalGameEvent(row.envelope);
+    if (!validated.ok) continue;
+    const event = row.envelope as unknown as CanonicalGameEvent;
+    if (
+      event.type === "game.roster_initialized"
+      && event.gameId === row.gameId
+      && event.sequence === row.sequence
+      && row.eventHash === hashCanonicalEvent(event)
+    ) {
+      influenceRosterByGame.set(
+        row.gameId,
+        event.payload.players.map((player) => ({
+          id: player.id,
+          name: player.name,
+        })),
+      );
+    }
+  }
+
   const werewolfStartedByGame = new Map<string, readonly WerewolfPlayer[]>();
   if (options.werewolfStartedPlayersByGameId) {
     for (const [gameId, players] of options.werewolfStartedPlayersByGameId) {
@@ -376,6 +454,7 @@ export async function loadGameEvalSeatsMap(
 
   for (const game of games) {
     const rawSeats: RawSeatRecord[] = [];
+    const isStartedByStatus = game.status !== undefined && game.status !== "waiting";
     if (game.gameKind === "werewolf") {
       const lobbySeats = werewolfLobbyByGame.get(game.id) ?? [];
       const lobbyById = new Map(lobbySeats.map((seat) => [seat.id, seat]));
@@ -385,13 +464,16 @@ export async function loadGameEvalSeatsMap(
           const lobbySeat = lobbyById.get(player.id);
           const agentProfileId = player.agentProfileId ?? lobbySeat?.agentProfileId ?? null;
           if (agentProfileId) profileIdSet.add(agentProfileId);
+          const frozenName = normalizeOptionalString(player.name)
+            ?? normalizeOptionalString(lobbySeat?.houseCharacter?.name);
           rawSeats.push({
             id: player.id,
             seatOrder,
             agentProfileId,
             modelPreference: lobbySeat?.modelPreference ?? "default",
-            fallbackName: normalizeOptionalString(player.name)
-              ?? normalizeOptionalString(lobbySeat?.houseCharacter?.name),
+            frozenName,
+            fallbackName: frozenName,
+            preferFrozenName: true,
             personaKey: normalizeOptionalString(player.personaKey)
               ?? normalizeOptionalString(lobbySeat?.houseCharacter?.personaKey),
             personaPersonality: null,
@@ -400,12 +482,15 @@ export async function loadGameEvalSeatsMap(
       } else {
         lobbySeats.forEach((seat, seatOrder) => {
           if (seat.agentProfileId) profileIdSet.add(seat.agentProfileId);
+          const houseName = normalizeOptionalString(seat.houseCharacter?.name);
           rawSeats.push({
             id: seat.id,
             seatOrder,
             agentProfileId: seat.agentProfileId,
             modelPreference: seat.modelPreference,
-            fallbackName: normalizeOptionalString(seat.houseCharacter?.name),
+            frozenName: isStartedByStatus ? houseName : null,
+            fallbackName: houseName,
+            preferFrozenName: isStartedByStatus,
             personaKey: normalizeOptionalString(seat.houseCharacter?.personaKey),
             personaPersonality: null,
           });
@@ -413,19 +498,63 @@ export async function loadGameEvalSeatsMap(
       }
     } else {
       const players = influenceRowsByGame.get(game.id) ?? [];
-      players.forEach((player, seatOrder) => {
-        if (player.agentProfileId) profileIdSet.add(player.agentProfileId);
-        const persona = parseJsonObject(player.persona);
-        rawSeats.push({
-          id: player.id,
-          seatOrder,
-          agentProfileId: player.agentProfileId,
-          modelPreference: player.modelPreference,
-          fallbackName: normalizeOptionalString(persona.name),
-          personaKey: normalizeOptionalString(persona.personaKey),
-          personaPersonality: normalizeOptionalString(persona.personality),
+      const playersById = new Map(players.map((player) => [player.id, player]));
+      const rosterPlayers = influenceRosterByGame.get(game.id);
+      if (rosterPlayers && rosterPlayers.length > 0) {
+        const seenIds = new Set<string>();
+        rosterPlayers.forEach((rosterPlayer, seatOrder) => {
+          seenIds.add(rosterPlayer.id);
+          const dbPlayer = playersById.get(rosterPlayer.id);
+          if (dbPlayer?.agentProfileId) profileIdSet.add(dbPlayer.agentProfileId);
+          const persona = dbPlayer ? parseJsonObject(dbPlayer.persona) : {};
+          const personaName = normalizeOptionalString(persona.name);
+          rawSeats.push({
+            id: rosterPlayer.id,
+            seatOrder,
+            agentProfileId: dbPlayer?.agentProfileId ?? null,
+            modelPreference: dbPlayer?.modelPreference ?? "default",
+            frozenName: normalizeOptionalString(rosterPlayer.name) ?? personaName,
+            fallbackName: personaName,
+            preferFrozenName: true,
+            personaKey: normalizeOptionalString(persona.personaKey),
+            personaPersonality: normalizeOptionalString(persona.personality),
+          });
         });
-      });
+        for (const player of players) {
+          if (seenIds.has(player.id)) continue;
+          if (player.agentProfileId) profileIdSet.add(player.agentProfileId);
+          const persona = parseJsonObject(player.persona);
+          const personaName = normalizeOptionalString(persona.name);
+          rawSeats.push({
+            id: player.id,
+            seatOrder: rawSeats.length,
+            agentProfileId: player.agentProfileId,
+            modelPreference: player.modelPreference,
+            frozenName: personaName,
+            fallbackName: personaName,
+            preferFrozenName: true,
+            personaKey: normalizeOptionalString(persona.personaKey),
+            personaPersonality: normalizeOptionalString(persona.personality),
+          });
+        }
+      } else {
+        players.forEach((player, seatOrder) => {
+          if (player.agentProfileId) profileIdSet.add(player.agentProfileId);
+          const persona = parseJsonObject(player.persona);
+          const personaName = normalizeOptionalString(persona.name);
+          rawSeats.push({
+            id: player.id,
+            seatOrder,
+            agentProfileId: player.agentProfileId,
+            modelPreference: player.modelPreference,
+            frozenName: isStartedByStatus ? personaName : null,
+            fallbackName: personaName,
+            preferFrozenName: isStartedByStatus,
+            personaKey: normalizeOptionalString(persona.personaKey),
+            personaPersonality: normalizeOptionalString(persona.personality),
+          });
+        });
+      }
     }
     rawSeatsByGame.set(game.id, rawSeats);
   }
@@ -479,13 +608,15 @@ export async function loadGameEvalSeatsMap(
         rawSeat.agentProfileId,
         ownerHandle,
       );
-      const seatName = normalizeOptionalString(profile?.name)
-        ?? rawSeat.fallbackName
-        ?? rawSeat.id;
+      const profileName = normalizeOptionalString(profile?.name);
+      const resolvedName = rawSeat.preferFrozenName
+        ? (rawSeat.frozenName ?? profileName ?? rawSeat.fallbackName)
+        : (profileName ?? rawSeat.fallbackName);
+      const seatName = resolvedName ?? rawSeat.id;
       const backstorySource = resolveBackstorySource({
         gameKind: game.gameKind,
         agentProfileId: rawSeat.agentProfileId,
-        seatName: normalizeOptionalString(profile?.name) ?? rawSeat.fallbackName,
+        seatName: resolvedName,
       });
       const personaKey = resolveSeatPersonaKey({
         personaKey: rawSeat.personaKey,

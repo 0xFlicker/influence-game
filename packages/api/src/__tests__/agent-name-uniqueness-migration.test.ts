@@ -255,26 +255,96 @@ describe("global agent-name uniqueness repair migration", () => {
     }
   });
 
-  test("0214 adds Rune and Vex with NOT VALID so pre-existing rows survive while new writes are blocked", async () => {
+  test("0214 repairs legacy Rune and Vex profiles while preserving frozen history and unblocking settlement updates", async () => {
     const db = await setupTestDB();
-    const testSchema = uniqueSchema("agent_name_sync_not_valid");
+    const testSchema = uniqueSchema("agent_name_sync_repair");
     await createMigrationFixture(db, testSchema);
 
     try {
       await applyRepairMigration(db, testSchema);
       await db.execute(sql.raw(`
         INSERT INTO "${testSchema}"."agent_profiles"
-          ("id", "user_id", "name", "created_at", "updated_at")
-        VALUES ('legacy-vex', 'user-legacy', 'Vex', '2025-01-01', '2025-01-01')
+          ("id", "user_id", "name", "games_played", "games_won", "created_at", "updated_at")
+        VALUES
+          ('legacy-vex', 'user-legacy-a', 'Vex', 3, 1, '2025-01-01', '2025-01-01'),
+          ('existing-vex-ii', 'user-legacy-b', 'Vex II', 0, 0, '2025-01-02', '2025-01-02'),
+          ('legacy-rune', 'user-legacy-c', '  rune  ', 2, 0, '2025-01-03', '2025-01-03');
+
+        INSERT INTO "${testSchema}"."games" ("id", "status", "started_at") VALUES
+          ('waiting-vex-game', 'waiting', NULL),
+          ('completed-vex-game', 'completed', '2025-02-01T00:00:00Z');
+
+        INSERT INTO "${testSchema}"."game_players"
+          ("id", "game_id", "agent_profile_id", "agent_revision_id", "persona", "joined_at")
+        VALUES
+          ('seat-waiting', 'waiting-vex-game', 'legacy-vex', NULL, '{"name":"Vex","personality":"Bold"}', '2025-01-10T00:00:00Z'),
+          ('seat-completed', 'completed-vex-game', 'legacy-vex', NULL, '{"name":"Vex","personality":"Bold"}', '2025-01-10T00:00:00Z');
       `));
 
       await applyReservedNameSyncMigration(db, testSchema);
+
+      const profiles = await db.execute<{ id: string; name: string }>(sql.raw(`
+        SELECT "id", "name"
+        FROM "${testSchema}"."agent_profiles"
+        ORDER BY "id"
+      `));
+      expect(Object.fromEntries([...profiles].map((row) => [row.id, row.name]))).toEqual({
+        "existing-vex-ii": "Vex II",
+        "legacy-rune": "Rune II",
+        "legacy-vex": "Vex III",
+      });
+
+      const seats = await db.execute<{ id: string; persona: string }>(sql.raw(`
+        SELECT "id", "persona"
+        FROM "${testSchema}"."game_players"
+        ORDER BY "id"
+      `));
+      expect(Object.fromEntries([...seats].map((row) => [row.id, JSON.parse(row.persona).name]))).toEqual({
+        "seat-completed": "Vex",
+        "seat-waiting": "Vex III",
+      });
+
+      // Settlement increments and profile archiving must succeed without tripping the check constraint.
+      await db.execute(sql.raw(`
+        UPDATE "${testSchema}"."agent_profiles"
+        SET "games_played" = "games_played" + 1, "games_won" = "games_won" + 1, "updated_at" = '2026-01-01T00:00:00Z'
+        WHERE "id" IN ('legacy-vex', 'legacy-rune');
+        UPDATE "${testSchema}"."agent_profiles"
+        SET "archived_at" = '2026-01-02T00:00:00Z'
+        WHERE "id" = 'legacy-vex';
+      `));
+
+      const updated = await db.execute<{ id: string; games_played: number; archived_at: string | null }>(sql.raw(`
+        SELECT "id", "games_played", "archived_at"
+        FROM "${testSchema}"."agent_profiles"
+        WHERE "id" IN ('legacy-vex', 'legacy-rune')
+        ORDER BY "id"
+      `));
+      expect([...updated]).toEqual([
+        { id: "legacy-rune", games_played: 3, archived_at: null },
+        { id: "legacy-vex", games_played: 4, archived_at: "2026-01-02T00:00:00Z" },
+      ]);
+
+      const constraintValidity = await db.execute<{ convalidated: boolean }>(sql.raw(`
+        SELECT constraint_record.convalidated
+        FROM pg_constraint constraint_record
+        JOIN pg_namespace namespace_record
+          ON namespace_record.oid = constraint_record.connamespace
+        WHERE namespace_record.nspname = '${testSchema}'
+          AND constraint_record.conname = 'agent_profiles_name_not_house_reserved'
+      `));
+      expect(constraintValidity[0]).toEqual({ convalidated: true });
 
       for (const candidate of ["Rune", " rune ", "VEX", " vex "]) {
         await expectRejected(db, `
           INSERT INTO "${testSchema}"."agent_profiles"
             ("id", "user_id", "name", "created_at", "updated_at")
           VALUES ('reject-${randomUUID()}', 'user-new', '${candidate}', '2025-01-02', '2025-01-02')
+        `);
+        await expectRejected(db, `
+          UPDATE "${testSchema}"."agent_profiles"
+          SET "name" = '${candidate}'
+          WHERE "id" = 'legacy-vex'
         `);
       }
     } finally {
@@ -366,6 +436,7 @@ async function createMigrationFixture(db: DrizzleDB, testSchema: string): Promis
       "user_id" text NOT NULL,
       "name" text NOT NULL,
       "current_revision_id" text,
+      "archived_at" text,
       "games_played" integer NOT NULL DEFAULT 0,
       "games_won" integer NOT NULL DEFAULT 0,
       "created_at" text NOT NULL,
@@ -429,7 +500,9 @@ async function applyRepairMigration(db: DrizzleDB, testSchema: string): Promise<
 
 async function applyReservedNameSyncMigration(db: DrizzleDB, testSchema: string): Promise<void> {
   const scopedMigration = (await Bun.file(SYNC_RESERVED_NAMES_PATH).text())
-    .replaceAll('"agent_profiles"', `"${testSchema}"."agent_profiles"`);
+    .replaceAll('"agent_profiles"', `"${testSchema}"."agent_profiles"`)
+    .replaceAll('"game_players"', `"${testSchema}"."game_players"`)
+    .replaceAll('"games"', `"${testSchema}"."games"`);
   const statements = scopedMigration
     .split("--> statement-breakpoint")
     .map((statement) => statement.trim())

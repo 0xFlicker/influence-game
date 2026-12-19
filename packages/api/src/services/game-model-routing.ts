@@ -112,7 +112,7 @@ export async function readGameModelRouting(db: DrizzleDB, userId: string, gameId
     }
     const loaded = (await loadGameEvalSeatsMap(
       tx,
-      [{ id: game.id, gameKind, config: configJson, policyOverride: policy }],
+      [{ id: game.id, gameKind, config: configJson, status: game.status, policyOverride: policy }],
       {
         werewolfStartedPlayersByGameId: startedWerewolfPlayers
           ? new Map([[game.id, startedWerewolfPlayers]])

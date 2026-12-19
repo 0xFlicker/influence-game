@@ -600,6 +600,7 @@ export type { MingleInboxReplaySession } from "./mingle-inbox-replay";
 export {
   buildFormatKernelStateForResume,
   currentRoundFromEvents,
+  formatManifestFromCanonicalEvents,
   isFormatResumeCoordinate,
   resolveEmpoweredIdForRound,
   validateFormatResumePrerequisites,

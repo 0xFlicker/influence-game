@@ -1,15 +1,16 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { gameModelPolicy } from "@influence/engine";
+import { gameModelPolicy, GameState } from "@influence/engine";
 import { startWerewolf, werewolfConfig, type WerewolfPlayer } from "@influence/engine/werewolf";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { seedRBAC } from "../db/rbac-seed.js";
 import { setupTestDB } from "../__tests__/test-utils.js";
-import { insertOwner } from "../__tests__/durable-run-test-utils.js";
+import { insertCanonicalEventRows, insertOwner } from "../__tests__/durable-run-test-utils.js";
 import {
   classifyAgentTier,
   computeSeatFallbackStats,
+  loadGameEvalSeatsMap,
   OFFICIAL_HOUSE_OWNER_HANDLE,
   resolveBackstorySource,
   resolveSeatPersonaKey,
@@ -587,5 +588,209 @@ describe("readGameModelRouting P0-3 seat identity and Werewolf House-fill integr
       totalCalls: 0,
       fallbackPure: null,
     });
+  });
+
+  test("preserves frozen seat names after profile rename for started games and reflects renames for waiting lobbies", async () => {
+    const ownerId = randomUUID();
+    const profileId = randomUUID();
+    const completedInfId = randomUUID();
+    const waitingInfId = randomUUID();
+    const completedWwId = randomUUID();
+
+    await db.insert(schema.users).values({ id: ownerId, handle: "renamer", displayName: "Renamer" });
+    await db.insert(schema.agentProfiles).values({
+      id: profileId,
+      userId: ownerId,
+      name: "Original Champion",
+      personality: "Sharp and composed",
+      strategyStyle: "Play smart.",
+      personaKey: "strategic",
+    });
+
+    await db.insert(schema.games).values([
+      {
+        id: completedInfId,
+        slug: "rename-inf-completed",
+        gameKind: "influence",
+        gameKernel: "format",
+        status: "completed",
+        config: JSON.stringify({ modelRouting: gameModelPolicy({}) }),
+      },
+      {
+        id: waitingInfId,
+        slug: "rename-inf-waiting",
+        gameKind: "influence",
+        gameKernel: "format",
+        status: "waiting",
+        config: JSON.stringify({ modelRouting: gameModelPolicy({}) }),
+      },
+      {
+        id: completedWwId,
+        slug: "rename-ww-completed",
+        gameKind: "werewolf",
+        status: "completed",
+        config: JSON.stringify({ modelRouting: gameModelPolicy({}) }),
+      },
+    ]);
+
+    await db.insert(schema.gamePlayers).values([
+      {
+        id: "inf-comp-seat",
+        gameId: completedInfId,
+        userId: ownerId,
+        agentProfileId: profileId,
+        persona: JSON.stringify({ name: "Original Champion", personality: "Sharp", personaKey: "strategic" }),
+        modelPreference: "default",
+        agentConfig: "{}",
+        joinedAt: "2026-10-01T00:00:01Z",
+      },
+      {
+        id: "inf-wait-seat",
+        gameId: waitingInfId,
+        userId: ownerId,
+        agentProfileId: profileId,
+        persona: JSON.stringify({ name: "Original Champion", personality: "Sharp", personaKey: "strategic" }),
+        modelPreference: "default",
+        agentConfig: "{}",
+        joinedAt: "2026-10-01T00:00:01Z",
+      },
+    ]);
+
+    const infEpoch = await insertOwner(db, completedInfId);
+    const infState = new GameState([{ id: "inf-comp-seat", name: "Original Champion" }], {
+      gameId: completedInfId,
+      now: () => 1_760_000_000_000,
+    });
+    await insertCanonicalEventRows(db, completedInfId, infEpoch, infState.getCanonicalEvents());
+
+    const wwPlayers: WerewolfPlayer[] = [
+      { id: "ww-comp-seat", name: "Original Champion", agentProfileId: profileId, personality: "Sharp", backstory: "", strategy: "Lead", avatarUrl: null, personaKey: "strategic" },
+      ...createWerewolfHousePlayers([{ name: "Original Champion", personaKey: "strategic" }], 7).map((house, index) => ({
+        id: `ww-house-${index}`,
+        name: house.name,
+        personality: house.personality,
+        backstory: house.backstory,
+        strategy: house.strategy,
+        avatarUrl: null,
+        personaKey: house.personaKey,
+      })),
+    ];
+    await db.insert(schema.werewolfLobbySeats).values({
+      id: "ww-comp-seat",
+      gameId: completedWwId,
+      agentProfileId: profileId,
+      modelPreference: "default",
+      joinedAt: "2026-10-01T00:00:01Z",
+    });
+    const wwStart = startWerewolf(
+      completedWwId,
+      wwPlayers,
+      werewolfConfig("two_wolves", 10),
+      "rename-ww-seed",
+    );
+    await db.insert(schema.werewolfEvents).values({
+      gameId: completedWwId,
+      sequence: wwStart.sequence,
+      event: wwStart,
+    });
+
+    // Rename the profile after completion.
+    await db
+      .update(schema.agentProfiles)
+      .set({ name: "Renamed Later" })
+      .where(eq(schema.agentProfiles.id, profileId));
+
+    const loaded = await loadGameEvalSeatsMap(db, [
+      { id: completedInfId, gameKind: "influence", status: "completed", config: JSON.stringify({ modelRouting: gameModelPolicy({}) }) },
+      { id: waitingInfId, gameKind: "influence", status: "waiting", config: JSON.stringify({ modelRouting: gameModelPolicy({}) }) },
+      { id: completedWwId, gameKind: "werewolf", status: "completed", config: JSON.stringify({ modelRouting: gameModelPolicy({}) }) },
+    ]);
+
+    expect(loaded.get(completedInfId)?.seats[0]?.name).toBe("Original Champion");
+    expect(loaded.get(completedWwId)?.seats[0]?.name).toBe("Original Champion");
+    expect(loaded.get(waitingInfId)?.seats[0]?.name).toBe("Renamed Later");
+  });
+
+  test("orders started Influence seats by canonical game.roster_initialized order even when joinedAt timestamps tie", async () => {
+    const startedGameId = randomUUID();
+    const waitingGameId = randomUUID();
+    const tiedJoinedAt = "2026-10-02T00:00:00.000Z";
+
+    await db.insert(schema.games).values([
+      {
+        id: startedGameId,
+        slug: "roster-order-started",
+        gameKind: "influence",
+        gameKernel: "format",
+        status: "in_progress",
+        config: JSON.stringify({ modelRouting: gameModelPolicy({}) }),
+      },
+      {
+        id: waitingGameId,
+        slug: "roster-order-waiting",
+        gameKind: "influence",
+        gameKernel: "format",
+        status: "waiting",
+        config: JSON.stringify({ modelRouting: gameModelPolicy({}) }),
+      },
+    ]);
+
+    // Insert DB rows with identical joinedAt where lexicographic ID order is a < b < c.
+    for (const gameId of [startedGameId, waitingGameId]) {
+      await db.insert(schema.gamePlayers).values([
+        {
+          id: `${gameId}-seat-a`,
+          gameId,
+          persona: JSON.stringify({ name: "Atlas", personality: "strategic", personaKey: "strategic" }),
+          modelPreference: "default",
+          agentConfig: "{}",
+          joinedAt: tiedJoinedAt,
+        },
+        {
+          id: `${gameId}-seat-b`,
+          gameId,
+          persona: JSON.stringify({ name: "Vera", personality: "deceptive", personaKey: "deceptive" }),
+          modelPreference: "default",
+          agentConfig: "{}",
+          joinedAt: tiedJoinedAt,
+        },
+        {
+          id: `${gameId}-seat-c`,
+          gameId,
+          persona: JSON.stringify({ name: "Finn", personality: "honest", personaKey: "honest" }),
+          modelPreference: "default",
+          agentConfig: "{}",
+          joinedAt: tiedJoinedAt,
+        },
+      ]);
+    }
+
+    // Canonical roster order deliberately reverses DB ID order: c, a, b.
+    const ownerEpoch = await insertOwner(db, startedGameId);
+    const state = new GameState(
+      [
+        { id: `${startedGameId}-seat-c`, name: "Finn" },
+        { id: `${startedGameId}-seat-a`, name: "Atlas" },
+        { id: `${startedGameId}-seat-b`, name: "Vera" },
+      ],
+      { gameId: startedGameId, now: () => 1_760_000_000_000 },
+    );
+    await insertCanonicalEventRows(db, startedGameId, ownerEpoch, state.getCanonicalEvents());
+
+    const loaded = await loadGameEvalSeatsMap(db, [
+      { id: startedGameId, gameKind: "influence", status: "in_progress", config: JSON.stringify({ modelRouting: gameModelPolicy({}) }) },
+      { id: waitingGameId, gameKind: "influence", status: "waiting", config: JSON.stringify({ modelRouting: gameModelPolicy({}) }) },
+    ]);
+
+    expect(loaded.get(startedGameId)?.seats.map((seat) => ({ id: seat.id, seatOrder: seat.seatOrder }))).toEqual([
+      { id: `${startedGameId}-seat-c`, seatOrder: 0 },
+      { id: `${startedGameId}-seat-a`, seatOrder: 1 },
+      { id: `${startedGameId}-seat-b`, seatOrder: 2 },
+    ]);
+    expect(loaded.get(waitingGameId)?.seats.map((seat) => ({ id: seat.id, seatOrder: seat.seatOrder }))).toEqual([
+      { id: `${waitingGameId}-seat-a`, seatOrder: 0 },
+      { id: `${waitingGameId}-seat-b`, seatOrder: 1 },
+      { id: `${waitingGameId}-seat-c`, seatOrder: 2 },
+    ]);
   });
 });

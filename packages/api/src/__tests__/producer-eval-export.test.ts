@@ -1,9 +1,11 @@
 import { beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
 import { Hono } from "hono";
 import {
   gameModelPolicy,
   GameState,
+  LEGACY_FORMAT_MANIFEST,
   Phase,
   type PrivateDecisionTrace,
 } from "@influence/engine";
@@ -19,7 +21,11 @@ import { createSessionToken } from "../middleware/auth.js";
 import { createAdminRoutes } from "../routes/admin.js";
 import { storeFields } from "../services/payload-storage.js";
 import { recordProviderSpendForTrace } from "../services/provider-cost-accounting.js";
-import type { ExportProducerEvalDatasetResult } from "../services/producer-eval-export.js";
+import {
+  EXPORT_PRODUCER_EVAL_MAX_BYTES,
+  exportProducerEvalDataset,
+  type ExportProducerEvalDatasetResult,
+} from "../services/producer-eval-export.js";
 import {
   insertCanonicalEventRows,
   insertGame,
@@ -202,7 +208,11 @@ async function insertCanonicalInfluenceGame(
         strategyHints: "Play smart.",
       },
     })),
-    { gameId: options.id, now: () => ++tick },
+    {
+      gameId: options.id,
+      formatManifest: ["majority_elimination", "two_names"],
+      now: () => ++tick,
+    },
   );
 
   const nonWinners = options.players.filter((player) => player.id !== options.winnerId);
@@ -791,5 +801,388 @@ describe("P0-4 pre-summed cost, producer analysis seat identity, and export_prod
       gameKind: "puzzler",
     }, PRODUCER_AUTH);
     expect(puzzlerFilter?.error?.message).toContain("influence");
+  });
+
+  test("enforces full JSON-RPC 256 KiB response ceiling, compact content, and single-game entry_too_large error (F-002)", async () => {
+    // Seed 40 games with 8 seats + receipts each so a limit=50 page forces byte-budget splitting.
+    const bulkProfileId = "prof-bulk-receipt";
+    const bulkRevisionId = randomUUID();
+    const bulkUserId = randomUUID();
+    await db.insert(schema.users).values({ id: bulkUserId, handle: "bulkowner" });
+    await db.insert(schema.agentProfiles).values({
+      id: bulkProfileId,
+      userId: bulkUserId,
+      name: "Bulk Runner",
+      personality: "Steady",
+      strategyStyle: "Play smart.",
+      personaKey: "strategic",
+    });
+    await db.insert(schema.agentRevisions).values(
+      await storeFields({
+        id: bulkRevisionId,
+        agentProfileId: bulkProfileId,
+        ordinal: 1,
+        trigger: "profile_create",
+        magnitude: "initial",
+        fingerprint: `fp-${bulkRevisionId}`,
+        behaviorSnapshot: {},
+        effectiveRuntimeSnapshot: {},
+        revisionPolicyVersion: "agent-revision-v2",
+      }, { behaviorSnapshot: "json-gzip", effectiveRuntimeSnapshot: "json-gzip" }),
+    );
+    const seasonId = randomUUID();
+    await db.insert(schema.seasons).values({
+      id: seasonId,
+      slug: "season-bulk-budget",
+      name: "Season Bulk Budget",
+      status: "active",
+      admissionStartsAt: "2026-01-01T00:00:00.000Z",
+      admissionClosesAt: "2026-12-31T00:00:00.000Z",
+    });
+
+    for (let g = 0; g < 35; g++) {
+      const gameId = randomUUID();
+      const createdAt = `2026-11-${String(Math.floor(g / 24) + 1).padStart(2, "0")}T${String(g % 24).padStart(2, "0")}:00:00.000000Z`;
+      await db.insert(schema.games).values({
+        id: gameId,
+        slug: `bulk-budget-game-${String(g).padStart(2, "0")}-${"x".repeat(40)}`,
+        gameKind: "influence",
+        gameKernel: "format",
+        status: "completed",
+        seasonId,
+        config: JSON.stringify({ modelRouting: gameModelPolicy({}) }),
+        createdAt,
+        endedAt: createdAt,
+      });
+      await db.insert(schema.gamePlayers).values(
+        Array.from({ length: 12 }, (_, idx) => ({
+          id: `${gameId}-seat-${idx}`,
+          gameId,
+          userId: idx === 0 ? bulkUserId : null,
+          agentProfileId: idx === 0 ? bulkProfileId : null,
+          persona: JSON.stringify({
+            name: `Seat_${g}_${idx}_${"LongName".repeat(4)}`,
+            personality: "strategic",
+            personaKey: "strategic",
+          }),
+          modelPreference: "default" as const,
+          agentConfig: "{}",
+          joinedAt: createdAt,
+        })),
+      );
+      await db.insert(schema.competitionReceipts).values({
+        id: randomUUID(),
+        seasonId,
+        gameId,
+        ownerId: bulkUserId,
+        ownerDisplayNameSnapshot: "Bulk Owner",
+        agentProfileId: bulkProfileId,
+        agentRevisionId: bulkRevisionId,
+        agentNameSnapshot: "Bulk Runner",
+        eligibilityStatus: "eligible",
+        placement: 1,
+        lobbySize: 12,
+        basePoints: 100,
+        fieldBonus: 10,
+        totalPoints: 110,
+        accountRatingDelta: 8,
+        scoringPolicyVersion: "v1",
+        earnedAt: createdAt,
+      });
+    }
+
+    const rpcResponse = await callTool(
+      server,
+      "export_producer_eval_dataset",
+      { limit: 50, includeSeasonReceipts: true },
+      PRODUCER_AUTH,
+    );
+    expect(rpcResponse?.error).toBeUndefined();
+    const fullRpcBytes = Buffer.byteLength(JSON.stringify(rpcResponse), "utf8");
+    expect(fullRpcBytes).toBeLessThanOrEqual(EXPORT_PRODUCER_EVAL_MAX_BYTES);
+
+    const result = rpcResponse?.result as {
+      structuredContent: ExportProducerEvalDatasetResult;
+      content: Array<{ type: string; text: string }>;
+    };
+    expect(result.structuredContent.hasMore).toBe(true);
+    expect(result.structuredContent.games.length).toBeGreaterThan(0);
+    expect(result.structuredContent.games.length).toBeLessThan(35);
+    // Compact JSON text matches structuredContent without pretty-print bloat.
+    expect(result.content[0]!.text).not.toContain("\n  ");
+    expect(JSON.parse(result.content[0]!.text)).toEqual(result.structuredContent);
+
+    // Explicitly reject when even a single game exceeds the byte ceiling.
+    await expect(
+      exportProducerEvalDataset(db, { limit: 1 }, { maxResponseBytes: 512 }),
+    ).rejects.toMatchObject({ code: "entry_too_large" });
+  });
+
+  test("exports nonterminal Werewolf roles/eliminations, rejects corrupt Influence logs, honors canonical manifests, preserves microsecond bounds, and survives malformed timestamps (F-003, F-004, F-005, F-007, F-009, F-010)", async () => {
+    // 1. F-003: In-progress Werewolf game with an eliminated player on Day 1.
+    const wwActiveId = randomUUID();
+    const wwFixtureEvents = await completedWerewolfResultsFixture("village", wwActiveId);
+    const firstElimIndex = wwFixtureEvents.findIndex(
+      (event) =>
+        (event.type === "werewolf.night_resolved" && Boolean(event.payload.killedId))
+        || (event.type === "werewolf.day_vote_resolved" && Boolean(event.payload.eliminatedId)),
+    );
+    expect(firstElimIndex).toBeGreaterThan(0);
+    const activeWwEvents = wwFixtureEvents
+      .slice(0, firstElimIndex + 1)
+      .filter((event) => event.type !== "werewolf.completed");
+    const elimEvent = activeWwEvents[activeWwEvents.length - 1]!;
+    const eliminatedId = elimEvent.type === "werewolf.night_resolved"
+      ? elimEvent.payload.killedId!
+      : elimEvent.type === "werewolf.day_vote_resolved"
+        ? elimEvent.payload.eliminatedId!
+        : "";
+    expect(eliminatedId.length).toBeGreaterThan(0);
+
+    await db.insert(schema.games).values({
+      id: wwActiveId,
+      slug: "eval-ww-in-progress",
+      gameKind: "werewolf",
+      status: "in_progress",
+      config: JSON.stringify({ modelRouting: gameModelPolicy({}) }),
+      createdAt: "2026-10-25T10:00:00.123456Z",
+    });
+    await db.insert(schema.werewolfEvents).values(
+      activeWwEvents.map((event) => ({
+        gameId: wwActiveId,
+        sequence: event.sequence,
+        event,
+      })),
+    );
+
+    // 2. F-005: Completed Influence game with tampered canonical eventHash AND a legacy game_results row.
+    const corruptInfId = randomUUID();
+    await insertCanonicalInfluenceGame(db, {
+      id: corruptInfId,
+      slug: "eval-inf-corrupt",
+      seasonId: null,
+      createdAt: "2026-10-24T10:00:00.000000Z",
+      players: [
+        { id: "c-p1", name: "Atlas", userId: null, agentProfileId: null, personaKey: "strategic" },
+        { id: "c-p2", name: "Vera", userId: null, agentProfileId: null, personaKey: "deceptive" },
+        { id: "c-p3", name: "Finn", userId: null, agentProfileId: null, personaKey: "honest" },
+      ],
+      winnerId: "c-p1",
+    });
+    await db.insert(schema.gameResults).values({
+      id: randomUUID(),
+      gameId: corruptInfId,
+      winnerId: "c-p1",
+      roundsPlayed: 4,
+      tokenUsage: "{}",
+      finishedAt: "2026-10-24T11:00:00.000000Z",
+    });
+    // Tamper eventHash on sequence 1 to simulate persisted log corruption.
+    await db
+      .update(schema.gameEvents)
+      .set({ eventHash: `sha256:${"0".repeat(64)}` })
+      .where(eq(schema.gameEvents.gameId, corruptInfId));
+
+    // 3. F-004 + F-007: Completed Influence game with profile rename + config/canonical manifest disagreement.
+    const canonicalOwnerId = randomUUID();
+    const canonicalProfileId = randomUUID();
+    await db.insert(schema.users).values({ id: canonicalOwnerId, handle: "histowner" });
+    await db.insert(schema.agentProfiles).values({
+      id: canonicalProfileId,
+      userId: canonicalOwnerId,
+      name: "Historical Hero",
+      personality: "Sharp and composed",
+      strategyStyle: "Play smart.",
+      personaKey: "strategic",
+    });
+    const canonicalManifestId = randomUUID();
+    await db.insert(schema.games).values({
+      id: canonicalManifestId,
+      slug: "eval-inf-canonical-manifest",
+      gameKind: "influence",
+      gameKernel: "format",
+      status: "completed",
+      // Config deliberately has a stale/different manifest.
+      config: JSON.stringify({
+        modelRouting: gameModelPolicy({}),
+        formatManifest: ["two_names"],
+      }),
+      createdAt: "2026-10-23T10:00:00.000000Z",
+      startedAt: "2026-10-23T10:00:00.000000Z",
+      endedAt: "2026-10-23T11:00:00.000000Z",
+    });
+    await db.insert(schema.gamePlayers).values([
+      {
+        id: "cm-p1",
+        gameId: canonicalManifestId,
+        userId: canonicalOwnerId,
+        agentProfileId: canonicalProfileId,
+        persona: JSON.stringify({ name: "Historical Hero", personality: "Sharp", personaKey: "strategic" }),
+        modelPreference: "default",
+        agentConfig: "{}",
+        joinedAt: "2026-10-23T09:59:01.000Z",
+      },
+      {
+        id: "cm-p2",
+        gameId: canonicalManifestId,
+        persona: JSON.stringify({ name: "Vera", personality: "deceptive", personaKey: "deceptive" }),
+        modelPreference: "default",
+        agentConfig: "{}",
+        joinedAt: "2026-10-23T09:59:02.000Z",
+      },
+      {
+        id: "cm-p3",
+        gameId: canonicalManifestId,
+        persona: JSON.stringify({ name: "Finn", personality: "honest", personaKey: "honest" }),
+        modelPreference: "default",
+        agentConfig: "{}",
+        joinedAt: "2026-10-23T09:59:03.000Z",
+      },
+    ]);
+    const cmEpoch = await insertOwner(db, canonicalManifestId);
+    let cmTick = Date.parse("2026-10-23T10:00:00.000Z");
+    const cmState = new GameState(
+      [
+        { id: "cm-p1", name: "Historical Hero" },
+        { id: "cm-p2", name: "Vera" },
+        { id: "cm-p3", name: "Finn" },
+      ],
+      {
+        gameId: canonicalManifestId,
+        formatManifest: ["vote_bomb"],
+        now: () => ++cmTick,
+      },
+    );
+    cmState.startRound();
+    cmState.eliminatePlayer("cm-p3");
+    await insertCanonicalEventRows(
+      db,
+      canonicalManifestId,
+      cmEpoch,
+      withRetrospective(withJuryWinner(cmState.getCanonicalEvents(), "cm-p1")),
+    );
+    // Rename the winning profile AFTER completion.
+    await db
+      .update(schema.agentProfiles)
+      .set({ name: "Renamed Post-Match" })
+      .where(eq(schema.agentProfiles.id, canonicalProfileId));
+
+    // 4. F-007 historical format manifest (omitted formatManifest in roster_initialized -> LEGACY_FORMAT_MANIFEST).
+    const legacyManifestId = randomUUID();
+    await db.insert(schema.games).values({
+      id: legacyManifestId,
+      slug: "eval-inf-legacy-manifest",
+      gameKind: "influence",
+      gameKernel: "format",
+      status: "in_progress",
+      config: JSON.stringify({ modelRouting: gameModelPolicy({}) }),
+      createdAt: "2026-10-22T10:00:00.000000Z",
+    });
+    const lmEpoch = await insertOwner(db, legacyManifestId);
+    let lmTick = Date.parse("2026-10-22T10:00:00.000Z");
+    const lmState = new GameState(
+      [
+        { id: "lm-p1", name: "Atlas" },
+        { id: "lm-p2", name: "Vera" },
+      ],
+      { gameId: legacyManifestId, now: () => ++lmTick },
+    );
+    const lmEvents = lmState.getCanonicalEvents().map((event) => {
+      if (event.type !== "game.roster_initialized") return event;
+      const { formatManifest: _omitted, ...restPayload } = event.payload;
+      return { ...event, payload: restPayload };
+    });
+    await insertCanonicalEventRows(db, legacyManifestId, lmEpoch, lmEvents);
+
+    // 5. F-010: Malformed historical createdAt rows alongside valid timestamps.
+    await db.insert(schema.games).values([
+      {
+        id: "eval-malformed-ts-1",
+        slug: "eval-malformed-ts-1",
+        gameKind: "influence",
+        gameKernel: "classic",
+        status: "completed",
+        config: JSON.stringify({ modelRouting: gameModelPolicy({}) }),
+        createdAt: "not-a-timestamp",
+      },
+      {
+        id: "eval-malformed-ts-2",
+        slug: "eval-malformed-ts-2",
+        gameKind: "influence",
+        gameKernel: "classic",
+        status: "completed",
+        config: JSON.stringify({ modelRouting: gameModelPolicy({}) }),
+        createdAt: "2026-02-31T00:00:00Z",
+      },
+    ]);
+
+    // Traverse every page with limit=2 (must not abort on malformed timestamps!).
+    const exported: ExportProducerEvalDatasetResult["games"] = [];
+    let cursor: string | undefined;
+    for (let i = 0; i < 10; i++) {
+      const page = await exportProducerEvalDataset(db, { limit: 2, ...(cursor ? { cursor } : {}) });
+      exported.push(...page.games);
+      if (!page.nextCursor) break;
+      cursor = page.nextCursor;
+    }
+    expect(exported.map((g) => g.slug)).toEqual([
+      "eval-ww-in-progress",
+      "eval-inf-corrupt",
+      "eval-inf-canonical-manifest",
+      "eval-inf-legacy-manifest",
+      "eval-malformed-ts-2",
+      "eval-malformed-ts-1",
+    ]);
+
+    // Verify F-003: nonterminal Werewolf has known roles, factions, alive/eliminated, won=null.
+    const wwActive = exported.find((g) => g.slug === "eval-ww-in-progress")!;
+    expect(wwActive.winner).toBeNull();
+    const elimSeat = wwActive.seats.find((s) => s.id === eliminatedId)!;
+    expect(elimSeat.outcome).toBe("eliminated");
+    expect(elimSeat.won).toBeNull();
+    expect(elimSeat.eliminatedRound).toBeGreaterThanOrEqual(1);
+    expect(elimSeat.role).not.toBeNull();
+    expect(elimSeat.faction).not.toBeNull();
+    const aliveSeats = wwActive.seats.filter((s) => s.id !== eliminatedId);
+    expect(aliveSeats.length).toBeGreaterThan(0);
+    expect(aliveSeats.every((s) => s.outcome === "alive" && s.won === null && s.role !== null)).toBe(true);
+
+    // Verify F-005: corrupt canonical event log does NOT fall back to legacy game_results.
+    const corruptGame = exported.find((g) => g.slug === "eval-inf-corrupt")!;
+    expect(corruptGame.winner).toBeNull();
+    expect(corruptGame.roundsPlayed).toBeNull();
+    expect(corruptGame.seats.every((s) => s.outcome === "unknown" && s.won === null && s.placement === null)).toBe(true);
+
+    // Verify F-004 + F-007: frozen seat name matches winner, canonical manifest wins over config.
+    const canonicalGame = exported.find((g) => g.slug === "eval-inf-canonical-manifest")!;
+    expect(canonicalGame.formatManifest).toEqual(["vote_bomb"]);
+    expect(canonicalGame.winner).toEqual({ id: "cm-p1", name: "Historical Hero" });
+    expect(canonicalGame.seats.find((s) => s.id === "cm-p1")?.name).toBe("Historical Hero");
+
+    const legacyManifestGame = exported.find((g) => g.slug === "eval-inf-legacy-manifest")!;
+    expect(legacyManifestGame.formatManifest).toEqual([...LEGACY_FORMAT_MANIFEST]);
+
+    // Verify F-009: microsecond inclusive bounds, timezone offset, and invalid calendar date rejection.
+    const microMatch = await exportProducerEvalDataset(db, {
+      createdAfter: "2026-10-25T12:00:00.123456+02:00",
+      createdBefore: "2026-10-25T10:00:00.123456Z",
+    });
+    expect(microMatch.games.map((g) => g.slug)).toEqual(["eval-ww-in-progress"]);
+
+    const microMiss = await exportProducerEvalDataset(db, {
+      createdAfter: "2026-10-25T10:00:00.123450Z",
+      createdBefore: "2026-10-25T10:00:00.123455Z",
+    });
+    expect(microMiss.games).toEqual([]);
+
+    await expect(
+      exportProducerEvalDataset(db, { createdAfter: "2026-02-30T00:00:00Z" }),
+    ).rejects.toThrow("valid ISO-8601 timestamp");
+    await expect(
+      exportProducerEvalDataset(db, {
+        createdAfter: "2026-10-25T10:00:00.123457Z",
+        createdBefore: "2026-10-25T10:00:00.123456Z",
+      }),
+    ).rejects.toThrow("createdAfter must not be later than createdBefore");
   });
 });

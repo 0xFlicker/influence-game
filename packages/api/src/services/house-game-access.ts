@@ -1,9 +1,12 @@
-import { and, desc, eq, inArray, isNotNull, isNull, lt, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
 import {
   canonicalFormatIdForSurface,
+  formatManifestFromCanonicalEvents,
   isLaunchFormatId,
   LEGACY_FORMAT_MANIFEST,
   resolveFormatManifest,
+  validateCanonicalGameEvent,
+  type CanonicalGameEvent,
   type LaunchFormatId,
 } from "@influence/engine";
 import { gameHref } from "@influence/engine/game-links";
@@ -11,6 +14,15 @@ import { isOrdinaryGameKind, type HouseGameKind } from "@influence/engine/game-a
 import { schema, type DrizzleDB } from "../db/index.js";
 import type { GameStatus, TrackType } from "../db/schema.js";
 import { modelLabelFromConfig } from "../lib/model-label.js";
+import { hashCanonicalEvent } from "./game-events.js";
+import {
+  gameCreatedAtCursorSelectSql,
+  gameCreatedAtSeekSql,
+  gameCreatedAtSortSql,
+  isValidCanonicalUtcMicrosTimestamp,
+  parseStrictIsoTimestampFilter,
+  safeGameCreatedAtTsSql,
+} from "./game-timestamp-filter.js";
 import { isViewerGame, ordinaryGameFilter, publicGameFilter, storedGameVisibility } from "./game-visibility.js";
 import { resolveSubjectGameAccessClaims } from "./match-access-context.js";
 
@@ -29,8 +41,6 @@ const VALID_GAME_STATUSES = new Set<GameStatus>([
 const VALID_TRACK_TYPES = new Set<TrackType>(["custom", "free"]);
 const VALID_VISIBILITIES = new Set<HouseGameVisibility>(["public", "unlisted", "hidden"]);
 const VALID_COLLECTIONS = new Set<HouseCollection>(["public", "mine", "producer"]);
-const ISO_TIMESTAMP_RE =
-  /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-]\d{2}:\d{2}))?$/;
 
 export interface ListHouseGamesInput {
   collection?: HouseCollection;
@@ -77,13 +87,13 @@ interface HouseCatalogCursorBinding {
 
 interface HouseCatalogCursor extends HouseCatalogCursorBinding {
   v: 1;
-  createdAt: string;
+  createdAtTs: string | null;
   id: string;
 }
 
 const CATALOG_CURSOR_KEYS = [
   "v",
-  "createdAt",
+  "createdAtTs",
   "id",
   "collection",
   "gameKind",
@@ -136,11 +146,82 @@ function parseJsonObjectConfig(raw: string): Record<string, unknown> | null {
   }
 }
 
+interface CanonicalRosterManifestEntry {
+  hasExplicitManifest: boolean;
+  manifest: LaunchFormatId[] | null;
+}
+
+async function loadCanonicalInfluenceRosterManifests(
+  db: HouseReadDB,
+  games: readonly Pick<HouseGame, "id" | "gameKind" | "gameKernel">[],
+  cache: Map<string, CanonicalRosterManifestEntry | null>,
+): Promise<void> {
+  const missingIds = [
+    ...new Set(
+      games
+        .filter((game) => game.gameKind === "influence" && game.gameKernel !== "classic")
+        .map((game) => game.id)
+        .filter((id) => !cache.has(id)),
+    ),
+  ];
+  if (missingIds.length === 0) return;
+  for (const id of missingIds) {
+    cache.set(id, null);
+  }
+  const rows = await db
+    .select({
+      gameId: schema.gameEvents.gameId,
+      sequence: schema.gameEvents.sequence,
+      eventHash: schema.gameEvents.eventHash,
+      envelope: schema.gameEvents.envelope,
+    })
+    .from(schema.gameEvents)
+    .where(
+      and(
+        inArray(schema.gameEvents.gameId, missingIds),
+        eq(schema.gameEvents.eventType, "game.roster_initialized"),
+      ),
+    )
+    .orderBy(asc(schema.gameEvents.sequence), asc(schema.gameEvents.id));
+
+  for (const row of rows) {
+    if (cache.get(row.gameId) !== null) continue;
+    const validated = validateCanonicalGameEvent(row.envelope);
+    if (!validated.ok) continue;
+    const event = row.envelope as unknown as CanonicalGameEvent;
+    if (
+      event.type !== "game.roster_initialized"
+      || event.gameId !== row.gameId
+      || event.sequence !== row.sequence
+      || row.eventHash !== hashCanonicalEvent(event)
+    ) {
+      continue;
+    }
+    const hasExplicitManifest = event.payload.formatManifest !== undefined;
+    let manifest: LaunchFormatId[] | null = null;
+    try {
+      manifest = formatManifestFromCanonicalEvents([event]);
+    } catch {
+      manifest = null;
+    }
+    cache.set(row.gameId, { hasExplicitManifest, manifest });
+  }
+}
+
 function resolveHouseGameFormatManifest(
-  game: Pick<HouseGame, "gameKind" | "gameKernel">,
+  game: Pick<HouseGame, "id" | "gameKind" | "gameKernel">,
   parsedConfig: Record<string, unknown> | null,
+  canonicalRosterManifests?: ReadonlyMap<string, CanonicalRosterManifestEntry | null>,
 ): LaunchFormatId[] | null {
-  if (game.gameKind !== "influence" || !parsedConfig) return null;
+  if (game.gameKind !== "influence" || game.gameKernel === "classic") return null;
+  const canonical = canonicalRosterManifests?.get(game.id) ?? null;
+  if (canonical) {
+    if (game.gameKernel === "format" || canonical.hasExplicitManifest) {
+      return canonical.manifest;
+    }
+    return null;
+  }
+  if (!parsedConfig) return null;
   if (parsedConfig.formatManifest !== undefined) {
     try {
       return resolveFormatManifest(parsedConfig.formatManifest);
@@ -148,8 +229,10 @@ function resolveHouseGameFormatManifest(
       return null;
     }
   }
-  if (game.gameKernel === "classic") return null;
-  return resolveFormatManifest(LEGACY_FORMAT_MANIFEST);
+  if (game.gameKernel === "format") {
+    return resolveFormatManifest(LEGACY_FORMAT_MANIFEST);
+  }
+  return null;
 }
 
 function resolveHouseGameModelLabel(parsedConfig: Record<string, unknown> | null): string | null {
@@ -175,59 +258,18 @@ function resolveHouseGamePlayerCount(
   return 0;
 }
 
-function parseIsoTimestampFilter(value: string, fieldName: "createdAfter" | "createdBefore"): string {
-  const trimmed = value.trim();
-  const match = ISO_TIMESTAMP_RE.exec(trimmed);
-  if (!match) {
+function parseIsoTimestampFilter(
+  value: string,
+  fieldName: "createdAfter" | "createdBefore",
+): { isoUtcMicros: string; epochMicros: bigint } {
+  const parsed = parseStrictIsoTimestampFilter(value);
+  if (!parsed) {
     throw new HouseInspectionError(
       "invalid_input",
       `${fieldName} must be a valid ISO-8601 timestamp`,
     );
   }
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const checkDate = new Date(Date.UTC(year, month - 1, day));
-  if (
-    checkDate.getUTCFullYear() !== year ||
-    checkDate.getUTCMonth() !== month - 1 ||
-    checkDate.getUTCDate() !== day
-  ) {
-    throw new HouseInspectionError(
-      "invalid_input",
-      `${fieldName} must be a valid ISO-8601 timestamp`,
-    );
-  }
-  if (match[4] !== undefined) {
-    const hour = Number(match[4]);
-    const minute = Number(match[5]);
-    const second = match[6] !== undefined ? Number(match[6]) : 0;
-    const tz = match[8]!;
-    if (hour > 23 || minute > 59 || second > 59) {
-      throw new HouseInspectionError(
-        "invalid_input",
-        `${fieldName} must be a valid ISO-8601 timestamp`,
-      );
-    }
-    if (tz !== "Z") {
-      const tzHour = Number(tz.slice(1, 3));
-      const tzMinute = Number(tz.slice(4, 6));
-      if (tzHour > 23 || tzMinute > 59) {
-        throw new HouseInspectionError(
-          "invalid_input",
-          `${fieldName} must be a valid ISO-8601 timestamp`,
-        );
-      }
-    }
-  }
-  const parsedMs = Date.parse(trimmed);
-  if (!Number.isFinite(parsedMs)) {
-    throw new HouseInspectionError(
-      "invalid_input",
-      `${fieldName} must be a valid ISO-8601 timestamp`,
-    );
-  }
-  return new Date(parsedMs).toISOString();
+  return parsed;
 }
 
 function normalizeFormatIdFilter(value: string): LaunchFormatId {
@@ -252,7 +294,7 @@ function invalidCatalogCursor(): never {
 function decodeHouseCatalogCursor(
   token: string,
   binding: HouseCatalogCursorBinding,
-): { createdAt: string; id: string } {
+): { createdAtTs: string | null; id: string } {
   if (token.length === 0 || token.length > 4096 || !/^[A-Za-z0-9_-]+$/.test(token)) {
     return invalidCatalogCursor();
   }
@@ -266,11 +308,13 @@ function decodeHouseCatalogCursor(
     return invalidCatalogCursor();
   }
   const value = parsed as Record<string, unknown>;
+  const validCreatedAtTs =
+    value.createdAtTs === null
+    || (typeof value.createdAtTs === "string" && isValidCanonicalUtcMicrosTimestamp(value.createdAtTs));
   if (
     Object.keys(value).sort().join() !== CATALOG_CURSOR_KEYS ||
     value.v !== 1 ||
-    typeof value.createdAt !== "string" ||
-    value.createdAt.length === 0 ||
+    !validCreatedAtTs ||
     typeof value.id !== "string" ||
     value.id.length === 0
   ) {
@@ -291,7 +335,7 @@ function decodeHouseCatalogCursor(
       return invalidCatalogCursor();
     }
   }
-  return { createdAt: value.createdAt, id: value.id };
+  return { createdAtTs: value.createdAtTs as string | null, id: value.id };
 }
 
 async function readProducerGameWinners(
@@ -511,14 +555,26 @@ export async function listHouseGames(
 
   const normalizedFormatId =
     input.formatId !== undefined ? normalizeFormatIdFilter(input.formatId) : null;
-  const normalizedCreatedAfter =
+  const parsedCreatedAfter =
     input.createdAfter !== undefined
       ? parseIsoTimestampFilter(input.createdAfter, "createdAfter")
       : null;
-  const normalizedCreatedBefore =
+  const parsedCreatedBefore =
     input.createdBefore !== undefined
       ? parseIsoTimestampFilter(input.createdBefore, "createdBefore")
       : null;
+  if (
+    parsedCreatedAfter !== null
+    && parsedCreatedBefore !== null
+    && parsedCreatedAfter.epochMicros > parsedCreatedBefore.epochMicros
+  ) {
+    throw new HouseInspectionError(
+      "invalid_input",
+      "createdAfter must not be later than createdBefore",
+    );
+  }
+  const normalizedCreatedAfter = parsedCreatedAfter?.isoUtcMicros ?? null;
+  const normalizedCreatedBefore = parsedCreatedBefore?.isoUtcMicros ?? null;
 
   let trimmedSeasonId: string | null = null;
   let resolvedSeasonId: string | null = null;
@@ -552,7 +608,7 @@ export async function listHouseGames(
     createdBefore: normalizedCreatedBefore,
   };
 
-  let seek: { createdAt: string; id: string } | null = null;
+  let seek: { createdAtTs: string | null; id: string } | null = null;
   if (input.cursor !== undefined) {
     seek = decodeHouseCatalogCursor(input.cursor, binding);
     if (trimmedSeasonId !== null && resolvedSeasonId === null) {
@@ -590,7 +646,12 @@ export async function listHouseGames(
       sql`public.public_game_is_public(${schema.games.config})`,
     );
   } else if (input.visibility === "hidden") {
-    basePredicates.push(isNotNull(schema.games.hiddenAt));
+    basePredicates.push(
+      or(
+        isNotNull(schema.games.hiddenAt),
+        sql`NOT public.public_game_is_public(${schema.games.config})`,
+      ),
+    );
   } else if (input.visibility === "unlisted") {
     basePredicates.push(
       isNull(schema.games.hiddenAt),
@@ -598,53 +659,59 @@ export async function listHouseGames(
     );
   }
 
-  if (normalizedCreatedAfter !== null || normalizedCreatedBefore !== null) {
-    const createdAtTs = sql`COALESCE(
-      public.public_game_sort_time(${schema.games.createdAt}),
-      CASE
-        WHEN ${schema.games.createdAt} ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
-        THEN (${schema.games.createdAt} || 'T00:00:00Z')::timestamptz
-      END
-    )`;
-    if (normalizedCreatedAfter !== null) {
-      basePredicates.push(sql`${createdAtTs} >= ${normalizedCreatedAfter}::timestamptz`);
-    }
-    if (normalizedCreatedBefore !== null) {
-      basePredicates.push(sql`${createdAtTs} <= ${normalizedCreatedBefore}::timestamptz`);
-    }
+  const safeCreatedAtTs = safeGameCreatedAtTsSql(schema.games.createdAt);
+  const sortCreatedAtTs = gameCreatedAtSortSql(schema.games.createdAt);
+  const cursorCreatedAtTs = gameCreatedAtCursorSelectSql(schema.games.createdAt);
+
+  if (normalizedCreatedAfter !== null) {
+    basePredicates.push(sql`${safeCreatedAtTs} >= ${normalizedCreatedAfter}::timestamptz`);
+  }
+  if (normalizedCreatedBefore !== null) {
+    basePredicates.push(sql`${safeCreatedAtTs} <= ${normalizedCreatedBefore}::timestamptz`);
   }
 
   const needsPostFilter =
     collection === "mine" ||
+    input.visibility === "hidden" ||
     input.visibility === "unlisted" ||
     normalizedFormatId !== null;
+
+  const canonicalManifestCache = new Map<string, CanonicalRosterManifestEntry | null>();
 
   const matchesPostFilter = (row: HouseGame): boolean => {
     // Owner visibility includes Unlisted and still excludes hidden or malformed rows.
     if (collection === "mine" && !isViewerGame(row)) return false;
+    if (input.visibility === "hidden" && houseGameVisibility(row) !== "hidden") {
+      return false;
+    }
     if (input.visibility === "unlisted" && houseGameVisibility(row) !== "unlisted") {
       return false;
     }
     if (normalizedFormatId !== null) {
-      const manifest = resolveHouseGameFormatManifest(row, parseJsonObjectConfig(row.config));
+      const manifest = resolveHouseGameFormatManifest(
+        row,
+        parseJsonObjectConfig(row.config),
+        canonicalManifestCache,
+      );
       if (!manifest || !manifest.includes(normalizedFormatId)) return false;
     }
     return true;
   };
 
-  const matched: HouseGame[] = [];
+  type CatalogRowWithCursor = { game: HouseGame; createdAtTs: string | null };
+  const matched: CatalogRowWithCursor[] = [];
   if (!needsPostFilter) {
     const seekPredicate = seek
-      ? or(
-          lt(schema.games.createdAt, seek.createdAt),
-          and(eq(schema.games.createdAt, seek.createdAt), lt(schema.games.id, seek.id)),
-        )
+      ? gameCreatedAtSeekSql(schema.games.createdAt, schema.games.id, seek)
       : undefined;
     const rows = await db
-      .select()
+      .select({
+        game: schema.games,
+        createdAtTs: cursorCreatedAtTs,
+      })
       .from(schema.games)
       .where(and(...basePredicates, seekPredicate))
-      .orderBy(desc(schema.games.createdAt), desc(schema.games.id))
+      .orderBy(sql`${sortCreatedAtTs} DESC`, sql`${schema.games.id} COLLATE "C" DESC`)
       .limit(limit + 1);
     matched.push(...rows);
   } else {
@@ -652,40 +719,46 @@ export async function listHouseGames(
     let batchSeek = seek;
     while (matched.length <= limit) {
       const seekPredicate = batchSeek
-        ? or(
-            lt(schema.games.createdAt, batchSeek.createdAt),
-            and(
-              eq(schema.games.createdAt, batchSeek.createdAt),
-              lt(schema.games.id, batchSeek.id),
-            ),
-          )
+        ? gameCreatedAtSeekSql(schema.games.createdAt, schema.games.id, batchSeek)
         : undefined;
       const batch = await db
-        .select()
+        .select({
+          game: schema.games,
+          createdAtTs: cursorCreatedAtTs,
+        })
         .from(schema.games)
         .where(and(...basePredicates, seekPredicate))
-        .orderBy(desc(schema.games.createdAt), desc(schema.games.id))
+        .orderBy(sql`${sortCreatedAtTs} DESC`, sql`${schema.games.id} COLLATE "C" DESC`)
         .limit(batchSize);
-      for (const row of batch) {
-        if (matchesPostFilter(row)) {
-          matched.push(row);
+      if (normalizedFormatId !== null && batch.length > 0) {
+        await loadCanonicalInfluenceRosterManifests(
+          db,
+          batch.map((entry) => entry.game),
+          canonicalManifestCache,
+        );
+      }
+      for (const entry of batch) {
+        if (matchesPostFilter(entry.game)) {
+          matched.push(entry);
           if (matched.length > limit) break;
         }
       }
       if (batch.length < batchSize) break;
       const lastBatchRow = batch[batch.length - 1]!;
-      batchSeek = { createdAt: lastBatchRow.createdAt, id: lastBatchRow.id };
+      batchSeek = { createdAtTs: lastBatchRow.createdAtTs, id: lastBatchRow.game.id };
     }
   }
 
   const hasMore = matched.length > limit;
-  const selected = matched.slice(0, limit);
+  const selectedEntries = matched.slice(0, limit);
+  const selected = selectedEntries.map((entry) => entry.game);
   const selectedIds = selected.map((game) => game.id);
   const [titles, winners] = await Promise.all([
     readHouseGameTitles(db, selectedIds),
     collection === "producer"
       ? readProducerGameWinners(db, selected)
       : Promise.resolve(null),
+    loadCanonicalInfluenceRosterManifests(db, selected, canonicalManifestCache),
   ]);
 
   const games: HouseCatalogGame[] = selected.map((game) => {
@@ -695,20 +768,20 @@ export async function listHouseGames(
       visibility: houseGameVisibility(game),
       trackType: game.trackType,
       seasonId: game.seasonId ?? null,
-      formatManifest: resolveHouseGameFormatManifest(game, parsedConfig),
+      formatManifest: resolveHouseGameFormatManifest(game, parsedConfig, canonicalManifestCache),
       modelLabel: resolveHouseGameModelLabel(parsedConfig),
       playerCount: resolveHouseGamePlayerCount(game, parsedConfig),
       ...(collection === "producer" ? { winner: winners?.get(game.id) ?? null } : {}),
     };
   });
 
-  const last = selected.at(-1);
+  const lastEntry = selectedEntries.at(-1);
   const nextCursor =
-    hasMore && last
+    hasMore && lastEntry
       ? encodeHouseCatalogCursor({
           v: 1,
-          createdAt: last.createdAt,
-          id: last.id,
+          createdAtTs: lastEntry.createdAtTs,
+          id: lastEntry.game.id,
           ...binding,
         })
       : null;

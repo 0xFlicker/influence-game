@@ -822,7 +822,7 @@ export class ProductionGameMcpJsonRpcServer {
       }
       if (name === EXPORT_PRODUCER_EVAL_DATASET_TOOL) {
         requireScopes(auth, ["producer"]);
-        return content(await this.readModel.exportProducerEvalDataset(args, auth));
+        return compactContent(await this.readModel.exportProducerEvalDataset(args, auth));
       }
       if (name === "read_producer_season_diagnostics") {
         requireScopes(auth, ["producer"]);
@@ -3078,6 +3078,18 @@ function content(value: unknown): { structuredContent: unknown; content: Array<{
       {
         type: "text",
         text: JSON.stringify(value, null, 2),
+      },
+    ],
+  };
+}
+
+function compactContent(value: unknown): { structuredContent: unknown; content: Array<{ type: "text"; text: string }> } {
+  return {
+    structuredContent: value,
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify(value),
       },
     ],
   };
