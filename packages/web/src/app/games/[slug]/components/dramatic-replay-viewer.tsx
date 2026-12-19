@@ -144,11 +144,13 @@ class PlaybackContractBoundary extends Component<{children: ReactNode}, {error: 
   }
 }
 
+const EMPTY_REPLAY_FRAMES: GameWatchReplayFrame[] = [];
+
 function DramaticReplayTheater({
   game,
   messages,
   players,
-  replayFrames = [],
+  replayFrames = EMPTY_REPLAY_FRAMES,
   live = false,
   connStatus,
   presentationHydrationStatus,
@@ -258,6 +260,11 @@ function DramaticReplayTheater({
   useEffect(() => {
     presentationCueCountRef.current = presentationCues.length;
   }, [presentationCues.length]);
+  const canCompleteInfluence = !live && game.status !== "in_progress" && game.status !== "suspended";
+  const canCompleteInfluenceRef = useRef(canCompleteInfluence);
+  useEffect(() => {
+    canCompleteInfluenceRef.current = canCompleteInfluence;
+  }, [canCompleteInfluence]);
   useWatchProgressTracking({
     enabled: trackingEnabled,
     director,
@@ -268,15 +275,17 @@ function DramaticReplayTheater({
     audience: null,
     getCueMetadata: (cue) => {
       const snap = director.getSnapshot();
+      const terminal = canCompleteInfluenceRef.current;
       return {
         canonicalSequence: cue?.canonicalSequence ?? null,
         cursor: null,
         followingLive:
           live
           && (snap.waitingAtTail || snap.cursor >= Math.max(0, presentationCueCountRef.current - 1)),
+        canComplete: terminal,
         atEpisodeEnd:
-          !live
-          && snap.waitingAtTail
+          terminal
+          && (snap.endedNaturally || snap.waitingAtTail)
           && snap.cueKeys.length > 0
           && snap.cursor >= Math.max(0, presentationCueCountRef.current - 1),
       };
@@ -318,10 +327,54 @@ function DramaticReplayTheater({
   const reconnectHydrationPendingRef = useRef(false);
   // Scroll ref for stacked diary/mingle content (INF-93)
 
-  const fallbackCue = presentationCues[startSequence !== undefined
-    ? findPresentationCueIndexForSequence(presentationCues, startSequence)
-    : live ? isFormatGame ? latestPhaseIndex : presentationCues.length - 1 : 0] ?? null;
+  const savedResumeCueIndex = useMemo(() => {
+    if (
+      shared
+      || startCue
+      || startSequence !== undefined
+      || (initialWatchDecision.kind !== "session" && initialWatchDecision.kind !== "singleton")
+    ) {
+      return -1;
+    }
+    const saved = initialWatchDecision.record;
+    const keyIndex = saved.cueKey
+      ? presentationCues.findIndex(
+          (cue) =>
+            cue.key === saved.cueKey
+            || (cue.source === "classic" && cue.joinsPreviousResult && cue.houseResultCue?.key === saved.cueKey),
+        )
+      : -1;
+    if (keyIndex >= 0) return keyIndex;
+    if (saved.canonicalSequence !== null) {
+      return findPresentationCueIndexForSequence(presentationCues, saved.canonicalSequence);
+    }
+    return -1;
+  }, [shared, startCue, startSequence, initialWatchDecision, presentationCues]);
+  const hasBehindLiveSavedTarget =
+    !shared
+    && !startCue
+    && startSequence === undefined
+    && (initialWatchDecision.kind === "session" || initialWatchDecision.kind === "singleton");
+  const fallbackCueIndex =
+    shared || startCue
+      ? (effectiveStartCue
+          ? (sharedCueIndex >= 0 ? sharedCueIndex : (!shared?.cue && startSequence !== undefined ? findPresentationCueIndexForSequence(presentationCues, startSequence) : -1))
+          : startSequence === undefined ? 0 : findPresentationCueIndexForSequence(presentationCues, startSequence))
+      : startSequence !== undefined
+        ? findPresentationCueIndexForSequence(presentationCues, startSequence)
+        : savedResumeCueIndex >= 0
+          ? savedResumeCueIndex
+          : hasBehindLiveSavedTarget && live && presentationHydrationStatus !== "ready"
+            ? -1
+            : live
+              ? (isFormatGame ? latestPhaseIndex : presentationCues.length - 1)
+              : 0;
+  const fallbackCue = fallbackCueIndex >= 0 ? presentationCues[fallbackCueIndex] ?? null : null;
   const activeCue = director.getActiveCue() ?? fallbackCue;
+  const effectivePresentationCursor =
+    directorSnapshot.cueKeys.length > 0
+      ? directorSnapshot.cursor
+      : Math.max(0, fallbackCueIndex);
   const openingCue = activeCue?.source === "opening" ? activeCue : null;
   const openingPlayer = openingCue?.opening.player ? players.find(player => player.id === openingCue.opening.player?.id) : undefined;
   const classicCue = activeCue?.source === "classic" ? activeCue : null;
@@ -341,10 +394,10 @@ function DramaticReplayTheater({
       && !(live && directorSnapshot.hydrationWatermark !== null && activeCue.canonicalSequence <= directorSnapshot.hydrationWatermark)) return activeCue.before;
     return formatSnapshotForPresentationCursor(
       presentationCues,
-      directorSnapshot.cursor,
+      effectivePresentationCursor,
       activeCue.round,
     );
-  }, [activeCue, isFormatGame, directorSnapshot.cursor, directorSnapshot.hydrationWatermark, presentationCues, chainReveal, live]);
+  }, [activeCue, isFormatGame, effectivePresentationCursor, directorSnapshot.hydrationWatermark, presentationCues, chainReveal, live]);
   const activeFormatIdForSocialScene = classicCue?.phase === "FORMAT_MINGLE" ? presentedFormatSnapshot?.activeFormatId ?? null : null;
   const [rulesFormatId, setRulesFormatId] = useState<typeof activeFormatIdForSocialScene>(null);
   const messageIndex = classicCue?.messageIndex ?? 0;
@@ -357,7 +410,7 @@ function DramaticReplayTheater({
   const allVisibleMessages = useMemo(() => {
     const msgs: TranscriptEntry[] = [];
     const seenMessages = new Set<string>();
-    const visibleCues = presentationCues.slice(0, directorSnapshot.cursor + 1);
+    const visibleCues = presentationCues.slice(0, effectivePresentationCursor + 1);
     for (const cue of visibleCues) {
       if (cue.source !== "classic") continue;
       const message = scenes[cue.sceneIndex]?.messages[cue.messageIndex];
@@ -370,7 +423,7 @@ function DramaticReplayTheater({
       msgs.push(message);
     }
     return msgs;
-  }, [directorSnapshot.cursor, isFormatGame, presentationCues, scenes]);
+  }, [effectivePresentationCursor, isFormatGame, presentationCues, scenes]);
 
   const canonicalReplayFrame = useMemo(() => {
     if (openingCue) return null;

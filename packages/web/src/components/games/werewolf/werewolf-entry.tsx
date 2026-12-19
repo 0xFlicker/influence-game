@@ -116,7 +116,18 @@ export function WerewolfEntry({
   if (replay && !audience) {
     if (!savedWatchPreference.ready) return <GameEntryLoading />;
     if (preferredSavedAudience) {
-      return <WerewolfViewer key={slug} gameId={game.id} initialStatus={game.status} slug={slug} title={game.episode?.title} audience={preferredSavedAudience} startCursor={startCursor} />;
+      return (
+        <WerewolfViewer
+          key={slug}
+          gameId={game.id}
+          initialStatus={game.status}
+          initialWatchDecision={savedWatchPreference.decision}
+          slug={slug}
+          title={game.episode?.title}
+          audience={preferredSavedAudience}
+          startCursor={startCursor}
+        />
+      );
     }
   }
   if (!replay) {

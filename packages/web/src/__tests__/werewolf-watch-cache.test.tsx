@@ -434,3 +434,59 @@ test("Omniscient saved progress resume preserves thinking-inclusive elapsedMs af
   });
   expect(view.result.current.director.getTimelineElapsedBaseMs()).toBe(7_000);
 });
+
+test("mid-history live window tail keeps atLiveFrontier false so reopening stays spoiler-safe", async () => {
+  // Block window 33+ so the first window (cursors 1..32 of a 97-cursor live game) stalls at its local tail.
+  let releaseSecondWindow!: () => void;
+  const secondWindowGate = new Promise<void>((resolve) => {
+    releaseSecondWindow = resolve;
+  });
+  const players = [{ id: "p", name: "Player", avatarUrl: null, personaKey: null, alive: true }];
+  globalThis.fetch = Object.assign(async (input: string | URL | Request) => {
+    const start = Number(new URL(typeof input === "string" ? input : String(input), "http://localhost").searchParams.get("fromCursor") ?? 1);
+    if (start > 1) {
+      await secondWindowGate;
+    }
+    const moments = Array.from({ length: Math.min(32, 97 - start + 1) }, (_, i) => {
+      const cursor = start + i;
+      return {
+        cursor,
+        entry: cursor === 1 || cursor === 32 || cursor === 97
+          ? { kind: "speech", day: 1, actorId: "p", audience: "public", text: `Speech ${cursor}`, cue: null }
+          : { kind: "conversation", day: 1, id: cursor, actorId: "p", text: null, cue: null, recipientId: null, replyToContributionId: null, unavailable: false, remainingBytes: 2000 },
+        snapshot: { gameId: "g-live", rulesVersion: 8, preset: "one_wolf", audience: "mystery", day: 1, maxDays: 5, phase: "day", discussion: null, cursor, players, outcome: null },
+        chapterId: "day:1",
+        sceneId: `scene:${cursor}`,
+        mediaKey: null,
+      };
+    });
+    return Response.json({
+      gameId: "g-live",
+      slug: "g-live",
+      status: "in_progress",
+      audience: "mystery",
+      rulesVersion: 8,
+      publicationCutoff: "2026-10-06T00:00:00.000Z",
+      latestCursor: 97,
+      fromCursor: start,
+      throughCursor: moments.at(-1)?.cursor ?? 32,
+      players: players.map((p) => ({ ...p, personality: "", backstory: "" })),
+      moments,
+      navigation: [],
+      playback: [1, 32, 97].map((cursor) => ({ cursor, steps: 1, durationsMs: [4450], keys: [`g-live:mystery:${cursor}`] })),
+      media: {},
+    });
+  }, { preconnect: originalFetch.preconnect }) as typeof fetch;
+
+  const view = renderHook(() => useWerewolfWatch("g-live", "mystery", "2026-10-06T00:00:00.000Z", 32));
+  await waitFor(() => expect(view.result.current.preparing).toBe(false));
+  // Stall at the end of window 1 (cursor 32 of 97): waitingAtTail is true, yet throughCursor (32) < latestCursor (97).
+  await act(async () => {
+    view.result.current.director.holdAtTail(view.result.current.director.getSnapshot().cursor, true);
+  });
+  expect(view.result.current.snapshot.waitingAtTail).toBe(true);
+  expect(view.result.current.atLiveFrontier).toBe(false);
+
+  // Cleanly release the pending background window fetch before teardown.
+  releaseSecondWindow();
+});

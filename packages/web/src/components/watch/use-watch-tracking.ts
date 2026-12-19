@@ -13,6 +13,7 @@ import {
   type WatchProgressRecord,
 } from "@influence/engine/watch-tracking";
 import { captureProductEvent } from "@/lib/product-analytics";
+import { getAuthToken } from "@/lib/api";
 import {
   computeWatchProgressUpdate,
   fetchServerWatchProgress,
@@ -24,6 +25,7 @@ import {
   saveServerWatchProgress,
   sendWatchMomentReaction,
   sendWatchView,
+  subscribeWatchViewerScope,
   writeLocalWatchProgress,
   writeSessionWatchProgress,
   type InitialWatchResumeDecision,
@@ -45,25 +47,38 @@ export interface InitialWatchProgressResult {
   decision: InitialWatchResumeDecision;
 }
 
+const serverViewerAuthSnapshot = () => "anon:0";
+const clientViewerAuthSnapshot = () =>
+  `${resolveWatchViewerScope()}:${hasAuthenticatedWatchSession() ? "1" : "0"}`;
+
 /**
  * Resolves initial resume target with strict `session -> local -> server` priority.
  * Hydration-safe via `useSyncExternalStore`; zero network wait for explicit links,
- * same-tab reloads (sessionStorage hit), and signed-out visitors; bounded 450ms
- * DynamoDB lookup for signed-in fresh tabs.
+ * pre-resolved parent decisions, same-tab reloads (sessionStorage hit), and signed-out
+ * visitors; bounded 450ms DynamoDB lookup for signed-in fresh tabs.
+ * Subscribes to viewer-scope / auth changes so account switches abort stale lookups.
  */
 export function useInitialWatchProgress(
   gameId: string | null | undefined,
   enabled: boolean,
   live: boolean,
   explicitLink: boolean,
+  preResolvedDecision?: InitialWatchResumeDecision | null,
 ): InitialWatchProgressResult {
   const hydrated = useSyncExternalStore(subscribeNoop, clientHydrated, serverHydrated);
-  const currentKey = `${gameId ?? ""}:${enabled}:${live}:${explicitLink}`;
-  const active = hydrated && enabled && Boolean(gameId) && !explicitLink;
+  const viewerAuthSnapshot = useSyncExternalStore(
+    subscribeWatchViewerScope,
+    clientViewerAuthSnapshot,
+    serverViewerAuthSnapshot,
+  );
+  const hasPreResolved = Boolean(preResolvedDecision && enabled && gameId && !explicitLink);
+  const active = hydrated && enabled && Boolean(gameId) && !explicitLink && !hasPreResolved;
   const scope = active ? resolveWatchViewerScope() : "anon";
+  const authenticated = active ? hasAuthenticatedWatchSession() : false;
+  const currentKey = `${gameId ?? ""}:${enabled}:${live}:${explicitLink}:${viewerAuthSnapshot}`;
   const session = active && gameId ? readSessionWatchProgress(gameId, scope) : null;
   const local = active && gameId ? readLocalWatchProgress(gameId, scope) : null;
-  const needsServer = Boolean(active && gameId && !session && hasAuthenticatedWatchSession());
+  const needsServer = Boolean(active && gameId && !session && authenticated);
 
   const [serverResult, setServerResult] = useState<{
     key: string;
@@ -73,11 +88,16 @@ export function useInitialWatchProgress(
   useEffect(() => {
     if (!needsServer || !gameId) return;
 
+    const capturedToken = getAuthToken();
     const controller = new AbortController();
     const timeoutId = window.setTimeout(() => controller.abort(), SERVER_RESUME_TIMEOUT_MS);
     let cancelled = false;
 
-    void fetchServerWatchProgress(gameId, controller.signal)
+    const lookupPromise = capturedToken
+      ? fetchServerWatchProgress(gameId, controller.signal, capturedToken)
+      : Promise.resolve(null);
+
+    void lookupPromise
       .then((server) => {
         if (!cancelled) {
           setServerResult({ key: currentKey, server });
@@ -109,6 +129,13 @@ export function useInitialWatchProgress(
         server: null,
         live,
       }),
+    };
+  }
+
+  if (hasPreResolved && preResolvedDecision) {
+    return {
+      ready: true,
+      decision: preResolvedDecision,
     };
   }
 
@@ -149,7 +176,9 @@ export interface WatchProgressTrackingOptions<C extends WatchCue> {
     canonicalSequence: number | null;
     cursor: number | null;
     followingLive: boolean;
-    /** True only when `waitingAtTail` represents the canonical end of the episode, not a mid-replay buffer tail. */
+    /** True only when the episode is canonically terminal (not live, suspended, or visually paused). */
+    canComplete?: boolean;
+    /** True only when tail/natural-end represents the canonical end of the episode, not a mid-replay buffer tail. */
     atEpisodeEnd?: boolean;
   };
 }
@@ -159,8 +188,13 @@ export interface WatchProgressTrackingOptions<C extends WatchCue> {
  * and fires a single YouTube-style counted view once real active playback reaches
  * the view threshold.
  *
- * Cross-tab guarantee: idle/background tabs never overwrite newer progress on
- * visibilitychange/pagehide — only tabs that actively played or seeked mark dirty.
+ * Guarantees:
+ * - Cross-tab: idle/background tabs never overwrite newer progress on
+ *   visibilitychange/pagehide — only tabs that actively played or seeked mark dirty.
+ * - Account isolation: binds dirty progress and token snapshot to the originating
+ *   viewer scope so A->B account switches or logouts never cross-contaminate progress.
+ * - Transition-accurate view accounting: accumulates active playback across play,
+ *   pause, tail, and visibility transitions rather than crediting whole ticks.
  */
 export function useWatchProgressTracking<C extends WatchCue>({
   enabled,
@@ -172,6 +206,11 @@ export function useWatchProgressTracking<C extends WatchCue>({
   audience = null,
   getCueMetadata,
 }: WatchProgressTrackingOptions<C>) {
+  const viewerAuthSnapshot = useSyncExternalStore(
+    subscribeWatchViewerScope,
+    clientViewerAuthSnapshot,
+    serverViewerAuthSnapshot,
+  );
   const getCueMetadataRef = useRef(getCueMetadata);
   const timelineRef = useRef(timeline);
   const liveRef = useRef(live);
@@ -186,12 +225,15 @@ export function useWatchProgressTracking<C extends WatchCue>({
   useEffect(() => {
     if (!enabled || !gameId) return;
 
+    const rawToken = getAuthToken();
+    const sessionScope = resolveWatchViewerScope(rawToken);
+    const sessionToken = rawToken && hasAuthenticatedWatchSession(rawToken) ? rawToken : null;
+
     let dirty = false;
     let hasUserSeeked = false;
     let lastLocalFlushAt = 0;
     let lastServerFlushAt = 0;
     let lastNavigationRevision = director.getNavigationRevision();
-    let lastSamplePerfMs = performance.now();
     let lastActiveKey: string | null = director.getSnapshot().activeKey;
     let activeViewMs = 0;
     let viewSent = false;
@@ -201,6 +243,15 @@ export function useWatchProgressTracking<C extends WatchCue>({
     let pendingSubscribeFlush = false;
     let disposed = false;
 
+    const isActivelyPlaying = (): boolean => {
+      if (!hadCues) return false;
+      const visible = typeof document === "undefined" ? true : !document.hidden;
+      const snap = director.getSnapshot();
+      return visible && snap.isPlaying && !snap.waitingAtTail && !snap.endedNaturally && director.isAnimating();
+    };
+
+    let activeSegmentStartMs: number | null = isActivelyPlaying() ? performance.now() : null;
+
     const buildRecord = (): WatchProgressRecord | null => {
       const snap = director.getSnapshot();
       const activeCue = director.getActiveCue();
@@ -208,7 +259,11 @@ export function useWatchProgressTracking<C extends WatchCue>({
       const currentTimeline = timelineRef.current;
       const totalDurationMs =
         currentTimeline.fps > 0 ? (currentTimeline.frameCount / currentTimeline.fps) * 1000 : 0;
-      const atEpisodeTail = snap.waitingAtTail && (meta.atEpisodeEnd ?? true);
+      const canComplete = meta.canComplete ?? !liveRef.current;
+      const atEpisodeTail =
+        canComplete
+        && (snap.waitingAtTail || snap.endedNaturally)
+        && (meta.atEpisodeEnd ?? true);
       return computeWatchProgressUpdate({
         gameId,
         gameKind,
@@ -223,6 +278,7 @@ export function useWatchProgressTracking<C extends WatchCue>({
         frameCount: currentTimeline.frameCount,
         totalDurationMs,
         waitingAtTail: atEpisodeTail,
+        canComplete,
         live: liveRef.current,
         followingLive: meta.followingLive,
         hasUserSeeked,
@@ -235,15 +291,14 @@ export function useWatchProgressTracking<C extends WatchCue>({
       const record = buildRecord();
       if (!record) return;
       const nowMs = Date.now();
-      const scope = resolveWatchViewerScope();
       if (forceServer || forceLocal || nowMs - lastLocalFlushAt >= LOCAL_FLUSH_INTERVAL_MS) {
-        writeSessionWatchProgress(record, scope);
-        writeLocalWatchProgress(record, scope);
+        writeSessionWatchProgress(record, sessionScope);
+        writeLocalWatchProgress(record, sessionScope);
         lastLocalFlushAt = nowMs;
       }
-      if (forceServer || nowMs - lastServerFlushAt >= SERVER_FLUSH_INTERVAL_MS) {
+      if (sessionToken && (forceServer || nowMs - lastServerFlushAt >= SERVER_FLUSH_INTERVAL_MS)) {
         lastServerFlushAt = nowMs;
-        void saveServerWatchProgress(record, { keepalive });
+        void saveServerWatchProgress(record, { keepalive, tokenOverride: sessionToken });
       }
       if (forceServer) {
         dirty = false;
@@ -270,17 +325,31 @@ export function useWatchProgressTracking<C extends WatchCue>({
       });
     };
 
+    const settleActivePlayback = (nowPerf = performance.now(), allowStart = true) => {
+      if (activeSegmentStartMs !== null) {
+        const deltaMs = nowPerf - activeSegmentStartMs;
+        if (deltaMs > 0 && deltaMs <= 5_000) {
+          activeViewMs += deltaMs;
+          dirty = true;
+          maybeSendView();
+        }
+      }
+      activeSegmentStartMs = allowStart && isActivelyPlaying() ? nowPerf : null;
+    };
+
     const handleReplayTailTransition = (snap: ReturnType<PresentationDirector<C>["getSnapshot"]>) => {
       const meta = getCueMetadataRef.current(director.getActiveCue());
+      const canComplete = meta.canComplete ?? !liveRef.current;
       const atReplayTail =
-        !liveRef.current
-        && snap.waitingAtTail
+        canComplete
+        && !liveRef.current
+        && (snap.waitingAtTail || snap.endedNaturally)
         && snap.cueKeys.length > 0
         && (meta.atEpisodeEnd ?? true);
       if (atReplayTail) {
-        // Flush completion only once per transition to the terminal tail so a finished
+        // Flush completion only once per transition to the terminal end so a finished
         // idle tab never keeps overwriting newer positions from another tab/device.
-        if (!wasAtReplayTail && (dirty || activeViewMs > 0)) {
+        if (!wasAtReplayTail && (dirty || activeViewMs > 0 || snap.endedNaturally)) {
           wasAtReplayTail = true;
           dirty = true;
           flush(true, false);
@@ -291,10 +360,6 @@ export function useWatchProgressTracking<C extends WatchCue>({
     };
 
     const tick = () => {
-      const nowPerf = performance.now();
-      const deltaMs = nowPerf - lastSamplePerfMs;
-      lastSamplePerfMs = nowPerf;
-
       const snap = director.getSnapshot();
       const nav = director.getNavigationRevision();
       if (!hadCues) {
@@ -302,10 +367,11 @@ export function useWatchProgressTracking<C extends WatchCue>({
         hadCues = true;
         lastNavigationRevision = nav;
         lastActiveKey = snap.activeKey;
+        activeSegmentStartMs = isActivelyPlaying() ? performance.now() : null;
         return;
       }
-      const visible = typeof document === "undefined" ? true : !document.hidden;
-      const playing = visible && snap.isPlaying && !snap.waitingAtTail && director.isAnimating();
+
+      settleActivePlayback();
 
       if (nav !== lastNavigationRevision) {
         lastNavigationRevision = nav;
@@ -320,17 +386,11 @@ export function useWatchProgressTracking<C extends WatchCue>({
         flush(false, false);
       }
 
-      if (playing && deltaMs > 0 && deltaMs <= 1_500) {
-        activeViewMs += deltaMs;
-        dirty = true;
-        maybeSendView();
-      }
-
       handleReplayTailTransition(snap);
 
       if (snap.activeKey !== lastActiveKey) {
         lastActiveKey = snap.activeKey;
-        if (playing) {
+        if (isActivelyPlaying()) {
           dirty = true;
         }
       }
@@ -358,8 +418,10 @@ export function useWatchProgressTracking<C extends WatchCue>({
           hadCues = true;
           lastNavigationRevision = nav;
           lastActiveKey = snap.activeKey;
+          activeSegmentStartMs = isActivelyPlaying() ? performance.now() : null;
           return;
         }
+        settleActivePlayback();
         if (nav !== lastNavigationRevision) {
           lastNavigationRevision = nav;
           hasUserSeeked = true;
@@ -378,16 +440,21 @@ export function useWatchProgressTracking<C extends WatchCue>({
     };
 
     const unsubscribe = director.subscribe(() => {
+      if (hadCues) {
+        settleActivePlayback();
+      }
       scheduleSettledSubscribeFlush();
     });
 
     const intervalId = window.setInterval(tick, 500);
     const onVisibility = () => {
+      settleActivePlayback(performance.now(), !document.hidden);
       if (document.hidden && dirty) {
         flush(true, true);
       }
     };
     const onPageHide = () => {
+      settleActivePlayback(performance.now(), false);
       if (dirty) {
         flush(true, true);
       }
@@ -397,6 +464,7 @@ export function useWatchProgressTracking<C extends WatchCue>({
 
     return () => {
       disposed = true;
+      settleActivePlayback(performance.now(), false);
       window.clearInterval(intervalId);
       unsubscribe();
       document.removeEventListener("visibilitychange", onVisibility);
@@ -405,7 +473,7 @@ export function useWatchProgressTracking<C extends WatchCue>({
         flush(true, true);
       }
     };
-  }, [enabled, director, gameId, gameKind]);
+  }, [enabled, director, gameId, gameKind, viewerAuthSnapshot]);
 }
 
 export interface MomentReactionBatcherOptions<C extends WatchCue> {

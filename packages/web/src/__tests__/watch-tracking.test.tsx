@@ -15,7 +15,11 @@ import { clearAuthToken, setApiBase, setAuthToken } from "../lib/api";
 import { MomentReactions } from "../components/watch/moment-reactions";
 import { GameCard } from "../components/games/game-card";
 import { PresentationDirector, type WatchCue, type WatchPolicy } from "../components/watch/watch-director";
-import { useWatchProgressTracking } from "../components/watch/use-watch-tracking";
+import {
+  useInitialWatchProgress,
+  useWatchProgressTracking,
+} from "../components/watch/use-watch-tracking";
+import { DramaticReplayViewer } from "../app/games/[slug]/components/dramatic-replay-viewer";
 import { useCardWatchProgress, WatchProgressProvider } from "../components/watch/watch-progress-context";
 import type { WatchTimeline } from "../components/watch/use-watch-timeline";
 
@@ -267,15 +271,40 @@ describe("MomentReactions and GameCard progress bar markup", () => {
       "Event",
       "CustomEvent",
       "StorageEvent",
+      "requestAnimationFrame",
+      "cancelAnimationFrame",
+      "matchMedia",
+      "ResizeObserver",
     ] as const;
     const originals = new Map(keys.map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
     const originalActEnv = (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT;
     const originalFetch = globalThis.fetch;
     (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+    const rafIds = new Set<ReturnType<typeof setTimeout>>();
     for (const k of keys) {
+      let value: unknown;
+      if (k === "window") value = dom;
+      else if (k === "requestAnimationFrame") {
+        value = (cb: FrameRequestCallback) => {
+          const handle = setTimeout(() => {
+            rafIds.delete(handle);
+            cb(performance.now());
+          }, 16);
+          rafIds.add(handle);
+          return Number(handle);
+        };
+      }
+      else if (k === "cancelAnimationFrame") {
+        value = (id: number) => {
+          clearTimeout(id);
+        };
+      }
+      else if (k === "matchMedia") value = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      else if (k === "ResizeObserver") value = class { observe() {} disconnect() {} };
+      else value = dom[k];
       Object.defineProperty(globalThis, k, {
         configurable: true,
-        value: k === "window" ? dom : dom[k],
+        value,
       });
     }
 
@@ -304,7 +333,7 @@ describe("MomentReactions and GameCard progress bar markup", () => {
 
       // Interactive MomentReactions click & floating particle check
       const { createRoot } = await import("react-dom/client");
-      const { act } = await import("react");
+      const { act, useEffect } = await import("react");
       const container = document.createElement("div");
       document.body.appendChild(container);
       const root = createRoot(container);
@@ -506,6 +535,8 @@ describe("MomentReactions and GameCard progress bar markup", () => {
       expect(bufferedRecord?.cursor).toBe(32);
 
       // WatchProgressProvider re-fetches mounted cards on scope change AND chunks >100 cards.
+      const userAJwt = makeJwt("user-a");
+      const userBJwt = makeJwt("user-b");
       const batchRequests: Array<{ auth: string | null; gameIds: string[] }> = [];
       globalThis.fetch = Object.assign(
         async (input: string | URL | Request, init?: RequestInit) => {
@@ -516,7 +547,7 @@ describe("MomentReactions and GameCard progress bar markup", () => {
             const parsed = JSON.parse(String(init?.body ?? "{}")) as { gameIds?: string[] };
             const ids = parsed.gameIds ?? [];
             batchRequests.push({ auth, gameIds: ids });
-            const isUserB = auth?.includes(makeJwt("user-b"));
+            const isUserB = auth?.includes(userBJwt);
             const items: Record<string, unknown> = {};
             for (const id of ids) {
               items[id] = {
@@ -542,7 +573,7 @@ describe("MomentReactions and GameCard progress bar markup", () => {
         return <div data-card={id} data-progress={progress ? String(Math.round(progress.progressRatio * 100)) : "none"} />;
       }
 
-      setAuthToken(makeJwt("user-a"));
+      setAuthToken(userAJwt);
       await act(async () => {
         root.render(
           <WatchProgressProvider>
@@ -567,7 +598,7 @@ describe("MomentReactions and GameCard progress bar markup", () => {
 
       // Sign in as user-b without unmounting the card -> fresh batch request fires
       await act(async () => {
-        setAuthToken(makeJwt("user-b"));
+        setAuthToken(userBJwt);
         window.dispatchEvent(new Event("auth:session-ready"));
       });
       await new Promise((resolve) => setTimeout(resolve, 100));
@@ -597,10 +628,461 @@ describe("MomentReactions and GameCard progress bar markup", () => {
       expect(batchRequests.map((r) => r.gameIds.length)).toEqual([100, 5]);
       expect(container.querySelector('[data-card="g-many-104"]')?.getAttribute("data-progress")).toBe("82");
 
+      // WP-05: Suspended (non-terminal) game at >=95% MUST NOT mark completed=true.
+      const suspendedProgress = computeWatchProgressUpdate({
+        gameId: "g-suspended",
+        gameKind: "werewolf",
+        cueKey: "w:96",
+        elapsedMs: 1200,
+        canonicalSequence: null,
+        cursor: 96,
+        audience: "mystery",
+        cueIndex: 95,
+        cueCount: 100,
+        frame: 960,
+        frameCount: 1000,
+        totalDurationMs: 60_000,
+        waitingAtTail: false,
+        canComplete: false,
+        live: false,
+        followingLive: false,
+        hasUserSeeked: false,
+        nowMs: 1_797_600_000_000,
+      });
+      expect(suspendedProgress?.completed).toBe(false);
+      expect(suspendedProgress?.cueKey).toBe("w:96");
+      expect(suspendedProgress?.cursor).toBe(96);
+
+      // WP-02 & WP-07: Deterministic clock proves:
+      //  (a) Unmount after director.dispose() preserves exact mid-cue elapsedMs (not 0 ms)
+      //  (b) Short (<20s) non-following Influence director reaching natural end flushes completed=true,
+      //      while a paused seek near the end stays resumable.
+      let fakeNow = 10_000;
+      let nextTimerId = 1;
+      const timers = new Map<number, { fireAt: number; cb: () => void }>();
+      const fakeClock = {
+        now: () => fakeNow,
+        setTimeout: (cb: () => void, delayMs: number) => {
+          const id = nextTimerId++;
+          timers.set(id, { fireAt: fakeNow + delayMs, cb });
+          return id;
+        },
+        clearTimeout: (id: number) => {
+          timers.delete(id);
+        },
+      };
+      const advanceClock = (ms: number) => {
+        const target = fakeNow + ms;
+        while (true) {
+          let soonestId: number | null = null;
+          let soonestAt = target + 1;
+          for (const [id, entry] of timers.entries()) {
+            if (entry.fireAt <= target && entry.fireAt < soonestAt) {
+              soonestAt = entry.fireAt;
+              soonestId = id;
+            }
+          }
+          if (soonestId === null) break;
+          const entry = timers.get(soonestId)!;
+          timers.delete(soonestId);
+          fakeNow = entry.fireAt;
+          entry.cb();
+        }
+        fakeNow = target;
+      };
+
+      const shortDirector = new PresentationDirector<WatchCue>({
+        policy,
+        clock: fakeClock,
+        followTail: false,
+      });
+      shortDirector.load(
+        [
+          { key: "short-0", baseDurationMs: 6_000 },
+          { key: "short-1", baseDurationMs: 6_000 },
+        ],
+        0,
+      );
+
+      clearAuthToken();
+      function ShortEndHarness({ dir, gid }: { dir: PresentationDirector<WatchCue>; gid: string }) {
+        useEffect(() => () => dir.dispose(), [dir]);
+        useWatchProgressTracking({
+          enabled: true,
+          director: dir,
+          timeline: {
+            fps: 30,
+            frameCount: 360, // 12 seconds (<20s)
+            getFrame: () => Math.round((dir.getSnapshot().cursor * 6000 + dir.getTimelineElapsedBaseMs()) * 0.03),
+            subscribe: () => () => {},
+            target: () => null,
+          },
+          gameId: gid,
+          gameKind: "influence",
+          live: false,
+          getCueMetadata: () => ({
+            canonicalSequence: dir.getSnapshot().cursor + 1,
+            cursor: null,
+            followingLive: false,
+            canComplete: true,
+            atEpisodeEnd:
+              (dir.getSnapshot().endedNaturally || dir.getSnapshot().waitingAtTail)
+              && dir.getSnapshot().cursor >= 1,
+          }),
+        });
+        return null;
+      }
+
+      // First: seek while paused near the end -> must remain resumable (NOT completed).
+      await act(async () => {
+        root.render(<ShortEndHarness dir={shortDirector} gid="g-short-paused" />);
+      });
+      await act(async () => {
+        shortDirector.seekTimeline(1, 5_500);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const pausedNearEnd = readLocalWatchProgress("g-short-paused", "anon");
+      expect(pausedNearEnd?.completed).toBe(false);
+      expect(pausedNearEnd?.cueKey).toBe("short-1");
+      expect(pausedNearEnd?.elapsedMs).toBe(5_500);
+
+      // Second: play to natural end on <20s non-following director -> endedNaturally flushes completed=true.
+      await act(async () => {
+        shortDirector.play();
+        advanceClock(700);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(shortDirector.getSnapshot().endedNaturally).toBe(true);
+      expect(readLocalWatchProgress("g-short-paused", "anon")?.completed).toBe(true);
+
+      // Third (WP-02): unmount during active mid-cue playback after director.dispose() runs first ->
+      // preserves exact 4,500 ms offset instead of rewinding to 0 ms.
+      const unmountDirector = new PresentationDirector<WatchCue>({
+        policy,
+        clock: fakeClock,
+        followTail: false,
+      });
+      unmountDirector.load(
+        [
+          { key: "um-0", baseDurationMs: 10_000 },
+          { key: "um-1", baseDurationMs: 10_000 },
+        ],
+        0,
+      );
+      await act(async () => {
+        root.render(<ShortEndHarness dir={unmountDirector} gid="g-unmount-offset" />);
+      });
+      await act(async () => {
+        unmountDirector.seek(1, 0);
+        unmountDirector.play();
+        advanceClock(4_500);
+        await Promise.resolve();
+      });
+      await act(async () => {
+        root.render(<div />);
+      });
+      const unmountedRecord = readLocalWatchProgress("g-unmount-offset", "anon");
+      expect(unmountedRecord?.cueKey).toBe("um-1");
+      expect(unmountedRecord?.elapsedMs).toBe(4_500);
+      expect(readSessionWatchProgress("g-unmount-offset", "anon")?.elapsedMs).toBe(4_500);
+
+      // WP-03 & WP-06: Account switch during in-flight initial progress lookup aborts User A and loads User B;
+      // switching during active playback never writes User A's progress into User B's scope;
+      // preResolvedDecision skips duplicate server lookups.
+      let resolveUserAFetch!: (res: Response) => void;
+      const serverProgressSaves: Array<{ auth: string | null; cueKey: string | null }> = [];
+      let progressFetchCount = 0;
+      globalThis.fetch = Object.assign(
+        async (input: string | URL | Request, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          const headers = (init?.headers ?? {}) as Record<string, string>;
+          const auth = headers.Authorization ?? headers.authorization ?? null;
+          if (url.includes("/api/watch/progress/") && (init?.method ?? "GET") === "GET") {
+            progressFetchCount++;
+            if (auth?.includes(userAJwt)) {
+              return new Promise<Response>((resolve) => {
+                resolveUserAFetch = resolve;
+              });
+            }
+            return new Response(
+              JSON.stringify({
+                progress: makeRecord({
+                  gameId: "g-switch",
+                  cueKey: "user-b-cue",
+                  elapsedMs: 3_300,
+                  updatedAtMs: Date.now() + 5_000,
+                }),
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          if (url.includes("/api/watch/progress/") && init?.method === "POST") {
+            const body = JSON.parse(String(init.body ?? "{}")) as { cueKey?: string | null };
+            serverProgressSaves.push({ auth, cueKey: body.cueKey ?? null });
+            return new Response(JSON.stringify({ ok: true, saved: true }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        },
+        { preconnect: originalFetch.preconnect },
+      ) as typeof fetch;
+
+      function InitialProbe({
+        gid,
+        preResolved,
+      }: {
+        gid: string;
+        preResolved?: ReturnType<typeof resolveInitialWatchTarget> | null;
+      }) {
+        const res = useInitialWatchProgress(gid, true, false, false, preResolved);
+        const cue =
+          res.decision.kind === "session" || res.decision.kind === "singleton"
+            ? res.decision.record.cueKey
+            : res.decision.kind;
+        return <div data-init-ready={String(res.ready)} data-init-cue={cue ?? ""} />;
+      }
+
+      setAuthToken(userAJwt);
+      await act(async () => {
+        root.render(<InitialProbe gid="g-switch" />);
+      });
+      expect(container.querySelector("[data-init-ready]")?.getAttribute("data-init-ready")).toBe("false");
+      // Switch to User B while User A's lookup is still pending.
+      await act(async () => {
+        setAuthToken(makeJwt("user-b"));
+        window.dispatchEvent(new Event("auth:session-ready"));
+      });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      await act(async () => {
+        resolveUserAFetch(
+          new Response(
+            JSON.stringify({
+              progress: makeRecord({ gameId: "g-switch", cueKey: "user-a-stale-cue", elapsedMs: 900 }),
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(container.querySelector("[data-init-ready]")?.getAttribute("data-init-ready")).toBe("true");
+      expect(container.querySelector("[data-init-cue]")?.getAttribute("data-init-cue")).toBe("user-b-cue");
+
+      // WP-06: preResolvedDecision resolves immediately without a second server lookup.
+      const fetchesBeforePreResolved = progressFetchCount;
+      const preResolved = resolveInitialWatchTarget({
+        explicitLink: false,
+        session: null,
+        local: null,
+        server: makeRecord({ gameId: "g-preresolved", cueKey: "pre-cue", audience: "omniscient" }),
+        live: false,
+      });
+      await act(async () => {
+        root.render(<InitialProbe gid="g-preresolved" preResolved={preResolved} />);
+      });
+      expect(progressFetchCount).toBe(fetchesBeforePreResolved);
+      expect(container.querySelector("[data-init-ready]")?.getAttribute("data-init-ready")).toBe("true");
+      expect(container.querySelector("[data-init-cue]")?.getAttribute("data-init-cue")).toBe("pre-cue");
+
+      // WP-03: Active playback under User A switched to User B flushes User A's dirty spot strictly to User A.
+      const scopeDir = new PresentationDirector<WatchCue>({
+        policy,
+        clock: fakeClock,
+        followTail: false,
+      });
+      scopeDir.load([{ key: "uA-0", baseDurationMs: 10_000 }, { key: "uA-1", baseDurationMs: 10_000 }], 0);
+      setAuthToken(userAJwt);
+      await act(async () => {
+        root.render(<ShortEndHarness dir={scopeDir} gid="g-acct-switch" />);
+      });
+      await act(async () => {
+        scopeDir.seekTimeline(1, 2_500);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await act(async () => {
+        setAuthToken(makeJwt("user-b"));
+        window.dispatchEvent(new Event("auth:session-ready"));
+        await Promise.resolve();
+      });
+      expect(readLocalWatchProgress("g-acct-switch", "user:user-a")?.cueKey).toBe("uA-1");
+      expect(readLocalWatchProgress("g-acct-switch", "user:user-b")).toBeNull();
+      expect(serverProgressSaves.every((entry) => entry.auth?.includes(userAJwt))).toBe(true);
+
+      // WP-08: Transition-based active view timer does not inflate brief bursts across 500ms ticks
+      // and respects hidden tab transitions accurately.
+      const origPerfNow = performance.now.bind(performance);
+      let mockPerfNow = 100_000;
+      Object.defineProperty(performance, "now", { configurable: true, value: () => mockPerfNow });
+      const sentViews: Array<{ activeSeconds: number }> = [];
+      globalThis.fetch = Object.assign(
+        async (input: string | URL | Request, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          if (url.includes("/api/watch/view")) {
+            sentViews.push(JSON.parse(String(init?.body ?? "{}")) as { activeSeconds: number });
+          }
+          return new Response(JSON.stringify({ counted: true }), { status: 200 });
+        },
+        { preconnect: originalFetch.preconnect },
+      ) as typeof fetch;
+
+      try {
+        clearAuthToken();
+        const viewDir = new PresentationDirector<WatchCue>({
+          policy,
+          clock: fakeClock,
+          followTail: false,
+        });
+        viewDir.load([{ key: "v-0", baseDurationMs: 20_000 }], 0);
+        function ViewTimerHarness() {
+          useWatchProgressTracking({
+            enabled: true,
+            director: viewDir,
+            timeline: {
+              fps: 30,
+              frameCount: 180, // 6s short clip -> requiredActiveSecondsForView = 3s
+              getFrame: () => 10,
+              subscribe: () => () => {},
+              target: () => null,
+            },
+            gameId: "g-view-timer",
+            gameKind: "influence",
+            live: false,
+            getCueMetadata: () => ({ canonicalSequence: 1, cursor: null, followingLive: false }),
+          });
+          return null;
+        }
+        await act(async () => {
+          root.render(<ViewTimerHarness />);
+        });
+        // 4 brief play/pause bursts of 200ms each (0.8s total) with long paused gaps MUST NOT reach 3s threshold.
+        for (let i = 0; i < 4; i++) {
+          await act(async () => {
+            mockPerfNow += 2_000; // paused gap
+            viewDir.play();
+            mockPerfNow += 200; // brief play
+            viewDir.pause();
+            await Promise.resolve();
+          });
+        }
+        expect(sentViews).toHaveLength(0);
+
+        // Hidden tab playback for 5,000ms MUST NOT count toward active view time.
+        Object.defineProperty(document, "hidden", { configurable: true, value: true });
+        document.dispatchEvent(new Event("visibilitychange"));
+        await act(async () => {
+          viewDir.play();
+          mockPerfNow += 5_000;
+          viewDir.pause();
+          await Promise.resolve();
+        });
+        expect(sentViews).toHaveLength(0);
+
+        // Visible continuous playback for 2,300ms (total 0.8 + 2.3 = 3.1s >= 3.0s) triggers exactly one view.
+        Object.defineProperty(document, "hidden", { configurable: true, value: false });
+        document.dispatchEvent(new Event("visibilitychange"));
+        await act(async () => {
+          viewDir.play();
+          mockPerfNow += 2_300;
+          viewDir.pause();
+          await Promise.resolve();
+        });
+        expect(sentViews).toHaveLength(1);
+        expect(sentViews[0]!.activeSeconds).toBeGreaterThanOrEqual(3);
+        expect(sentViews[0]!.activeSeconds).toBeLessThan(3.5);
+      } finally {
+        Object.defineProperty(document, "hidden", { configurable: true, value: false });
+        Object.defineProperty(performance, "now", { configurable: true, value: origPerfNow });
+      }
+
+      // WP-01: Behind-live Influence resume MUST NOT render the live-edge spoiler on first paint
+      // (client mount before or after passive effects).
+      clearAuthToken();
+      const liveGameId = "g-live-nosp";
+      writeSessionWatchProgress(
+        makeRecord({
+          gameId: liveGameId,
+          gameKind: "influence",
+          cueKey: "classic:1:done",
+          canonicalSequence: 1,
+          elapsedMs: 1_500,
+          followingLive: false,
+          updatedAtMs: Date.now(),
+        }),
+        "anon",
+      );
+      const seenDomSnapshots: string[] = [];
+      const observer = new dom.MutationObserver(() => {
+        seenDomSnapshots.push(container.textContent ?? "");
+      });
+      observer.observe(container as unknown as Parameters<typeof observer.observe>[0], {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+      await act(async () => {
+        root.render(
+          <DramaticReplayViewer
+            live
+            presentationHydrationStatus="ready"
+            game={{
+              id: liveGameId,
+              slug: "live-nosp",
+              status: "in_progress",
+              visibility: "public",
+              currentRound: 2,
+              maxRounds: 4,
+              currentPhase: "VOTE",
+              playerCount: 2,
+              players: [],
+              modelLabel: "test",
+              createdAt: "2026-10-06T00:00:00.000Z",
+            }}
+            players={[
+              { id: "p1", name: "Alice", persona: "Strategist", status: "alive", shielded: false },
+              { id: "p2", name: "Bob", persona: "Diplomat", status: "alive", shielded: false },
+            ]}
+            messages={[
+              {
+                id: 1,
+                gameId: liveGameId,
+                round: 1,
+                phase: "INTRODUCTION",
+                fromPlayerId: "p1",
+                fromPlayerName: "Alice",
+                toPlayerIds: null,
+                scope: "public",
+                text: "EARLY_SAFE_OPENING_LINE",
+                timestamp: 1000,
+              },
+              {
+                id: 2,
+                gameId: liveGameId,
+                round: 2,
+                phase: "VOTE",
+                fromPlayerId: "p2",
+                fromPlayerName: "Bob",
+                toPlayerIds: null,
+                scope: "public",
+                text: "LATE_LIVE_SPOILER_ELIMINATION",
+                timestamp: 2000,
+              },
+            ]}
+          />,
+        );
+      });
+      observer.disconnect();
+      seenDomSnapshots.push(container.textContent ?? "");
+      expect(seenDomSnapshots.some((text) => text.includes("LATE_LIVE_SPOILER_ELIMINATION") || text.includes("VOTE PHASE"))).toBe(false);
+      expect(container.textContent ?? "").toContain("Round 1");
+
       await act(async () => {
         root.unmount();
       });
     } finally {
+      for (const handle of rafIds) clearTimeout(handle);
+      rafIds.clear();
       clearAuthToken();
       globalThis.fetch = originalFetch;
       (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = originalActEnv;

@@ -399,7 +399,18 @@ export function useWerewolfWatch(slug: string, initialAudience: WerewolfAudience
     if (openingIndex >= 0) return seek(1, playIntent.current, false, false, 0, openingIndex, elapsedMs);
     if ("cursor" in stop) await seek(stop.cursor, playIntent.current, false, false, stop.step, undefined, elapsedMs, key);
   };
-  return {...clock, audience, switchAudience, previousCue, nextCue, timingCues, seekTiming, openingCue, openingCount: opening.current.length, seekOpening, data, active, media, preparing, error, follow, holding, seek, navigationRevision, activeStep, scrubPosition: openingCue ? opening.current.findIndex(c => c.key === openingCue.key) : opening.current.length + gameScrubPosition, scrubCount: opening.current.length + scrubStops.length,
+  const latestPlayableCursor = playback.at(-1)?.cursor ?? 0;
+  const latestWindowLoaded = Boolean(data && data.latestCursor > 0 && data.throughCursor >= data.latestCursor);
+  const atLiveFrontier = Boolean(
+    data
+    && data.status === "in_progress"
+    && data.latestCursor > 0
+    && (
+      activeCursor >= data.latestCursor
+      || (latestWindowLoaded && clock.snapshot.waitingAtTail && (latestPlayableCursor === 0 || activeCursor >= latestPlayableCursor))
+    ),
+  );
+  return {...clock, audience, switchAudience, previousCue, nextCue, timingCues, seekTiming, openingCue, openingCount: opening.current.length, seekOpening, data, active, activeCursor, atLiveFrontier, media, preparing, error, follow, holding, seek, navigationRevision, activeStep, scrubPosition: openingCue ? opening.current.findIndex(c => c.key === openingCue.key) : opening.current.length + gameScrubPosition, scrubCount: opening.current.length + scrubStops.length,
     retry: () => void seek(target.current,playIntent.current,false,awaitingInitialCue.current),
     pause: () => {playIntent.current = false;setFollow(false);director.pause();},
     toggle: () => { playIntent.current = !playIntent.current; setFollow(playIntent.current); if (!playIntent.current) director.pause(); else if (!preparing) director.play(); },

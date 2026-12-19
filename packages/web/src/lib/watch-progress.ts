@@ -37,6 +37,21 @@ export function hasAuthenticatedWatchSession(token: string | null = getAuthToken
   return inspected.kind === "valid" || inspected.kind === "opaque";
 }
 
+export function subscribeWatchViewerScope(listener: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  const onAuth = () => listener();
+  window.addEventListener("auth:session-ready", onAuth);
+  window.addEventListener("auth:session-cleared", onAuth);
+  window.addEventListener("auth:expired", onAuth);
+  window.addEventListener("storage", onAuth);
+  return () => {
+    window.removeEventListener("auth:session-ready", onAuth);
+    window.removeEventListener("auth:session-cleared", onAuth);
+    window.removeEventListener("auth:expired", onAuth);
+    window.removeEventListener("storage", onAuth);
+  };
+}
+
 function sanitizeStoredRecord(raw: unknown): WatchProgressRecord | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
@@ -267,6 +282,8 @@ export interface ComputeWatchProgressSnapshotInput {
   frameCount: number;
   totalDurationMs: number;
   waitingAtTail: boolean;
+  /** True only when the episode is canonically terminal (not live, suspended, or visually paused). */
+  canComplete?: boolean;
   live: boolean;
   followingLive: boolean;
   hasUserSeeked: boolean;
@@ -287,8 +304,11 @@ export function computeWatchProgressUpdate(
 
   // Replay completion dead zone: mark completed and clear resume pointer so
   // reopening starts cleanly from the beginning while cards show 100% watched.
+  // Never complete non-terminal episodes (live, suspended, or visually paused).
+  const canComplete = input.canComplete ?? !input.live;
   const reachedReplayEnd =
-    !input.live
+    canComplete
+    && !input.live
     && input.cueCount > 0
     && (
       input.waitingAtTail
@@ -354,9 +374,10 @@ function buildAuthHeaders(includeAuth: boolean): Record<string, string> {
 export async function fetchServerWatchProgress(
   gameId: string,
   signal?: AbortSignal,
+  tokenOverride?: string | null,
 ): Promise<WatchProgressRecord | null> {
-  if (!isValidWatchGameId(gameId) || !hasAuthenticatedWatchSession()) return null;
-  const token = getAuthToken();
+  const token = tokenOverride !== undefined ? tokenOverride : getAuthToken();
+  if (!isValidWatchGameId(gameId) || !hasAuthenticatedWatchSession(token)) return null;
   if (!token) return null;
   try {
     const res = await fetch(resolveApiUrl(`/api/watch/progress/${encodeURIComponent(gameId)}`), {
@@ -375,11 +396,10 @@ export async function fetchServerWatchProgress(
 
 export async function saveServerWatchProgress(
   record: WatchProgressRecord,
-  options: { keepalive?: boolean } = {},
+  options: { keepalive?: boolean; tokenOverride?: string | null } = {},
 ): Promise<void> {
-  if (!hasAuthenticatedWatchSession()) return;
-  const token = getAuthToken();
-  if (!token) return;
+  const token = options.tokenOverride !== undefined ? options.tokenOverride : getAuthToken();
+  if (!hasAuthenticatedWatchSession(token) || !token) return;
   try {
     await fetch(resolveApiUrl(`/api/watch/progress/${encodeURIComponent(record.gameId)}`), {
       method: "POST",
