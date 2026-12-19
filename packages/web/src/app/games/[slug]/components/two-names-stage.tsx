@@ -165,25 +165,25 @@ export function TwoNamesResultStage({cue, roster, controlsInset = 0, sharedBackd
   const tied = ids && totals[ids[0]] === totals[ids[1]];
   return <section data-format-cue={cue.kind} data-resolution-kind={cue.kind === "format_elimination" ? cue.resolutionKind : undefined}
     style={{paddingBottom:controlsInset}}
-    className={`relative flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden px-4 pt-3 pb-0 text-[#f5f1ea] sm:pt-4 md:px-8 [@media(max-height:320px)]:pt-1 ${sharedBackdrop ? "" : "bg-[#0b0b0d]"}`} aria-live="polite">
+    className={`relative flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden px-4 pt-3 pb-0 text-[#f5f1ea] sm:pt-4 md:px-8 ${sharedBackdrop ? "[@media(max-height:420px)]:pt-1" : "bg-[#0b0b0d] [@media(max-height:320px)]:pt-1"}`} aria-live="polite">
     {!sharedBackdrop && <RoomBackdrop source={INFLUENCE_ROOMS.council} />}
     <div className="relative z-10 flex min-h-0 flex-1 flex-col items-center">
-      <div className={`mb-2 flex min-h-12 w-full shrink-0 items-center justify-center sm:mb-3 md:min-h-9 [@media(max-height:320px)]:mb-1 [@media(max-height:320px)]:min-h-8 ${sharedBackdrop ? "[@media(max-height:320px)]:hidden" : ""}`}>
+      <div className={`mb-2 flex min-h-12 w-full shrink-0 items-center justify-center sm:mb-3 md:min-h-9 ${sharedBackdrop ? "[@media(max-height:420px)]:hidden" : "[@media(max-height:320px)]:mb-1 [@media(max-height:320px)]:min-h-8"}`}>
         <h2 className="max-w-full break-words text-center text-lg font-semibold leading-tight [text-shadow:0_1px_12px_black] sm:text-xl md:text-3xl [overflow-wrap:anywhere] [@media(max-height:320px)]:text-sm [@media(max-height:320px)]:leading-4">
           {eliminatedId ? `${name(eliminatedId, roster)} is eliminated` : tied ? "Tie · Empowered decides" : "Result locked"}
         </h2>
       </div>
-      <dl aria-label="Two Names vote totals" className="mx-auto mb-2 grid w-full max-w-6xl shrink-0 grid-cols-2 items-stretch gap-3 text-center sm:gap-4 md:gap-12 [@media(max-height:320px)]:mb-1">
+      <dl aria-label="Two Names vote totals" className={`mx-auto mb-2 grid w-full max-w-6xl shrink-0 grid-cols-2 items-stretch gap-3 text-center sm:gap-4 md:gap-12 ${sharedBackdrop ? "[@media(max-height:420px)]:mb-1" : "[@media(max-height:320px)]:mb-1"}`}>
         {ids?.map(id => <div key={id} className="flex min-w-0 justify-center">
-          <div data-two-names-nominee-header={id} className="flex w-full max-w-xs flex-col items-center justify-center rounded-lg bg-black/45 px-2.5 py-1.5 sm:px-3 [text-shadow:0_1px_8px_black] [@media(max-height:320px)]:px-1.5 [@media(max-height:320px)]:py-0.5">
-            <dt className="max-w-full break-words font-serif text-lg leading-tight sm:text-xl md:text-3xl [overflow-wrap:anywhere] [@media(max-height:320px)]:text-xs">{name(id, roster)}</dt>
-            <dd className="mt-1 flex flex-wrap items-baseline justify-center gap-x-1.5 text-xl font-semibold leading-tight sm:text-2xl [@media(max-height:320px)]:mt-0 [@media(max-height:320px)]:text-xs" aria-label={`${name(id, roster)}: ${totals[id] ?? 0} exit vote${totals[id] === 1 ? "" : "s"}`}>
-              <span>{totals[id] ?? 0}</span><span className="text-xs font-normal text-white/70 sm:text-sm [@media(max-height:320px)]:text-[10px]">Exit votes</span>
+          <div data-two-names-nominee-header={id} className={`flex w-full max-w-xs flex-col items-center justify-center rounded-lg bg-black/45 px-2.5 py-1.5 sm:px-3 [text-shadow:0_1px_8px_black] ${sharedBackdrop ? "[@media(max-height:420px)]:px-1.5 [@media(max-height:420px)]:py-0.5" : "[@media(max-height:320px)]:px-1.5 [@media(max-height:320px)]:py-0.5"}`}>
+            <dt className={`max-w-full break-words font-serif text-lg leading-tight sm:text-xl md:text-3xl [overflow-wrap:anywhere] ${sharedBackdrop ? "[@media(max-height:420px)]:text-xs" : "[@media(max-height:320px)]:text-xs"}`}>{name(id, roster)}</dt>
+            <dd className={`mt-1 flex flex-wrap items-baseline justify-center gap-x-1.5 text-xl font-semibold leading-tight sm:text-2xl ${sharedBackdrop ? "[@media(max-height:420px)]:mt-0 [@media(max-height:420px)]:text-xs" : "[@media(max-height:320px)]:mt-0 [@media(max-height:320px)]:text-xs"}`} aria-label={`${name(id, roster)}: ${totals[id] ?? 0} exit vote${totals[id] === 1 ? "" : "s"}`}>
+              <span>{totals[id] ?? 0}</span><span className={`text-xs font-normal text-white/70 sm:text-sm ${sharedBackdrop ? "[@media(max-height:420px)]:text-[10px]" : "[@media(max-height:320px)]:text-[10px]"}`}>Exit votes</span>
             </dd>
             <p
               aria-hidden={!eliminatedId || undefined}
               data-two-names-status={eliminatedId ? (id === eliminatedId ? "eliminated" : "safe") : "pending"}
-              className={`mt-1 min-h-4 text-xs font-semibold uppercase leading-4 tracking-widest [@media(max-height:320px)]:mt-0 [@media(max-height:320px)]:min-h-3 [@media(max-height:320px)]:text-[9px] [@media(max-height:320px)]:leading-3 ${
+              className={`mt-1 min-h-4 text-xs font-semibold uppercase leading-4 tracking-widest ${sharedBackdrop ? "[@media(max-height:420px)]:mt-0 [@media(max-height:420px)]:min-h-3 [@media(max-height:420px)]:text-[9px] [@media(max-height:420px)]:leading-3" : "[@media(max-height:320px)]:mt-0 [@media(max-height:320px)]:min-h-3 [@media(max-height:320px)]:text-[9px] [@media(max-height:320px)]:leading-3"} ${
                 eliminatedId
                   ? id === eliminatedId ? "text-[#ff7b91]" : "text-[#e7bd70]"
                   : "invisible select-none"

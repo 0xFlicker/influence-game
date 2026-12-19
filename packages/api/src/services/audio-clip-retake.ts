@@ -168,9 +168,11 @@ async function resolveSpeakerName(
       .from(schema.puzzlerSeats)
       .where(and(eq(schema.puzzlerSeats.gameId, gameId), eq(schema.puzzlerSeats.seatId, speakerId)))
       .limit(1);
-    if (seat?.frozen && typeof seat.frozen === "object" && "name" in seat.frozen) {
-      const name = (seat.frozen as { name?: unknown }).name;
-      if (typeof name === "string" && name.trim()) return name.trim();
+    if (seat?.frozen) {
+      const frozen = await readJson(seat.frozen);
+      if (frozen && typeof frozen === "object" && "name" in frozen && typeof frozen.name === "string" && frozen.name.trim()) {
+        return frozen.name.trim();
+      }
     }
     return speakerId;
   }

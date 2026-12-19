@@ -94,7 +94,7 @@ export async function loadProductionReplaySource(read:ReadReplayJson,input:Produ
     let puzzlerSource:PuzzlerSource|undefined;
     let offset = 0,first = true;
     while (true) {
-      const page = await read<PuzzlerPage>(root,{method:"POST",body:requestBody(first,{offset,limit:256})});header(page,first);
+      const page = await read<PuzzlerPage>(root,{method:"POST",body:requestBody(first,{offset,limit:100})});header(page,first);
       if (first) puzzlerSource = page.puzzlerSource;
       if (page.nextOffset === null) break;
       if (!Number.isSafeInteger(page.nextOffset) || page.nextOffset <= offset) throw new Error("Source pagination did not advance");

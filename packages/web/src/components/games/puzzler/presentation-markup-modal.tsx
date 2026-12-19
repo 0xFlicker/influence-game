@@ -3,11 +3,13 @@
 
 import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type PointerEvent } from "react";
 import type { SceneMoment } from "@influence/engine/competitions/scene";
+import { apiFetch } from "@/lib/api";
 import {
   momentSnapshotUrl,
   uploadPresentationAttachment,
   type PuzzlerSource,
 } from "@/lib/puzzler-api";
+import { useAuthenticatedPuzzlerAssets } from "./puzzler-player";
 import { PuzzlerStage } from "./puzzler-stage";
 import { resolvePuzzlerBackgroundUrl } from "./puzzler-cues";
 
@@ -300,6 +302,7 @@ export function PresentationMarkupModal({
   onSave: (draft: MomentAnnotationDraft) => void;
   onClose: () => void;
 }) {
+  const authenticatedSource = useAuthenticatedPuzzlerAssets(source);
   const [tool, setTool] = useState<MarkupTool>("arrow");
   const [color, setColor] = useState<string>(COLORS[0].value);
   const [strokeWidth, setStrokeWidth] = useState<number>(5);
@@ -322,6 +325,7 @@ export function PresentationMarkupModal({
   // Fetch pixel-exact server snapshot when no custom pasted base image exists.
   useEffect(() => {
     if (initial?.customBaseDataUrl) return;
+    const controller = new AbortController();
     let cancelled = false;
     const url = momentSnapshotUrl(gameId, {
       momentId: moment.id,
@@ -332,10 +336,13 @@ export function PresentationMarkupModal({
     });
     (async () => {
       try {
-        const res = await fetch(url, { credentials: "include" });
+        const blob = await apiFetch<Blob | null>(
+          url,
+          { signal: controller.signal },
+          async (res) => (res.status === 200 ? res.blob() : null),
+        );
         if (cancelled) return;
-        if (res.status === 200) {
-          const blob = await res.blob();
+        if (blob) {
           const dataUrl = await readBlobAsDataUrl(blob);
           if (!cancelled) {
             setSnapshotUrl(dataUrl);
@@ -348,7 +355,10 @@ export function PresentationMarkupModal({
         if (!cancelled) setSnapshotState("fallback");
       }
     })();
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
   }, [gameId, moment.id, revision, audience, initial?.customBaseDataUrl]);
 
   // Repaint vector overlay canvas whenever shapes change.
@@ -507,7 +517,7 @@ export function PresentationMarkupModal({
           const h = baseImg.height * scale;
           ctx.drawImage(baseImg, (CANVAS_W - w) / 2, (CANVAS_H - h) / 2, w, h);
         } else {
-          await compositeLiveStageFallback(ctx, liveStageRef.current, source, moment);
+          await compositeLiveStageFallback(ctx, liveStageRef.current, authenticatedSource, moment);
         }
         drawMarkupShapes(ctx, shapes);
         const blob = await new Promise<Blob | null>(resolve => out.toBlob(resolve, "image/png"));
@@ -662,10 +672,10 @@ export function PresentationMarkupModal({
                 <PuzzlerStage
                   picture={{
                     kind: "puzzler",
-                    gameId: source.gameId,
+                    gameId: authenticatedSource.gameId,
                     moment,
-                    seats: source.seats,
-                    backgroundUrl: resolvePuzzlerBackgroundUrl(source, moment.scene),
+                    seats: authenticatedSource.seats,
+                    backgroundUrl: resolvePuzzlerBackgroundUrl(authenticatedSource, moment.scene),
                     boardMode: "auto",
                   }}
                   elapsedMs={1500}

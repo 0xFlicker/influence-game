@@ -298,7 +298,7 @@ export function StudioInspector({
       {tab === "visual" && (
         <div className={styles.propertiesBody}>
           {game.gameKind === "puzzler" ? (
-            <div className={styles.inlineCard}>
+            <section aria-label="Scene inspector" className={styles.inlineCard}>
               <h4>Puzzler stage &amp; board</h4>
               <p className={styles.ruleHint}>
                 Puzzler room artwork and presenter overlays are authored per game version in Puzzler Presentation Studio.
@@ -321,7 +321,7 @@ export function StudioInspector({
                   <RefreshIcon size={13} /> Refresh pinned presentation
                 </button>
               </div>
-            </div>
+            </section>
           ) : (
             <>
               <ProductionSceneInspector

@@ -38,6 +38,46 @@ function clampConcurrency(value?: number): number {
   return Math.max(1, Math.min(MAX_AUDIO_CONCURRENCY, Math.trunc(value)));
 }
 
+export function attachCueRecording(
+  segment: ExportCue,
+  identity: NonNullable<ReturnType<typeof recordingIdentity>>,
+  assetId: string,
+  durationMs: number,
+): ExportCue {
+  const needsNarratorSpeechBounds =
+    segment.timing.kind !== "thinking"
+    && segment.timing.speech === null
+    && segment.picture.kind === "puzzler"
+    && !segment.picture.thoughtOnly;
+  return {
+    ...segment,
+    ...(needsNarratorSpeechBounds && !segment.speech
+      ? {
+          speech: {
+            messageId: identity.messageId,
+            speakerId: identity.speakerId,
+            speaker: "The House",
+            text: identity.text,
+          },
+        }
+      : {}),
+    timing: {
+      ...segment.timing,
+      ...(needsNarratorSpeechBounds
+        ? {
+            speech: {
+              showAtMs: 0,
+              readAtMs: 0,
+              hideAtMs: segment.timing.baseDurationMs,
+              hiddenAtMs: segment.timing.baseDurationMs,
+            },
+          }
+        : {}),
+      recording: { assetId, durationMs },
+    },
+  };
+}
+
 /** Both Studio and CLI bind the exact version to accepted text before preparing media. */
 export async function attachGeneratedAudio(input: {
   source: readonly PresentationMoment[]; selectedIds: readonly string[]; publication: PublishedAudioTrack | null;
@@ -114,10 +154,9 @@ export async function attachGeneratedAudio(input: {
     });
     return {
       ...moment,
-      segments: moment.segments.map(segment => segment === cue ? {
-        ...segment,
-        timing: { ...segment.timing, recording: { assetId: asset.path, durationMs: clip.durationMs } },
-      } : segment),
+      segments: moment.segments.map(segment =>
+        segment === cue ? attachCueRecording(segment, identity, asset.path, clip.durationMs) : segment,
+      ),
     };
   });
   return { source, assets, recordings };

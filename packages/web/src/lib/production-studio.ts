@@ -10,7 +10,7 @@ import type { ProductionRecording } from "@influence/engine/production-moments/r
 import type { PublishedAudioClip, PublishedAudioTrack } from "@influence/engine/audio-track";
 import type { CachedAsset } from "./replay-export/assets";
 import type { ExportCue } from "./replay-export/cues";
-import { recordingIdentity } from "./replay-export/generated-audio";
+import { attachCueRecording, recordingIdentity } from "./replay-export/generated-audio";
 import { resolveApiUrl, type GameStatus } from "./api";
 import { resolvePublicMediaUrl, type PublicMediaDelivery } from "./public-media-delivery";
 import { bindInfluenceProductionPresentation, bindWerewolfProductionPresentation } from "./replay-export/production-presentation";
@@ -596,10 +596,9 @@ export function buildPreviewAudioMetadata(
     });
     return {
       ...moment,
-      segments: moment.segments.map(segment => segment === cue ? {
-        ...segment,
-        timing: { ...segment.timing, recording: { assetId: clip.url, durationMs: clip.durationMs } },
-      } : segment),
+      segments: moment.segments.map(segment =>
+        segment === cue ? attachCueRecording(segment, identity, clip.url, clip.durationMs) : segment,
+      ),
     };
   });
 

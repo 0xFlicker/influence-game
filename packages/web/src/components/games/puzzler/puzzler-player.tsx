@@ -44,7 +44,7 @@ function needsAuthenticatedFetch(url: string): boolean {
   }
 }
 
-function useAuthenticatedPuzzlerAssets(source: PuzzlerSource): PuzzlerSource {
+export function useAuthenticatedPuzzlerAssets(source: PuzzlerSource): PuzzlerSource {
   const [resolvedUrls, setResolvedUrls] = useState<Record<string, string>>({});
 
   const authAssets = useMemo(

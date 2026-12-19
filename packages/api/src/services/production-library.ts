@@ -51,7 +51,9 @@ export function parseProductionLibraryQuery(query: Record<string, string>): Prod
 export async function readProductionLibrary(db: DrizzleDB, query: ProductionLibraryQuery, access: ProductionLibraryAccess) {
   const games = schema.games, episodes = schema.gameEpisodePresentations, jobs = schema.visualRepairJobs;
   const audioTracks = schema.gameAudioTracks, renderJobs = schema.renderJobs, houseCutJobs = schema.houseCutJobs;
+  const puzzlerMatches = schema.puzzlerMatches, competitionVersions = schema.competitionVersions, competitions = schema.competitions;
   const created = sql`${games.createdAt}::timestamptz`;
+  const resolvedTitle = sql<string | null>`COALESCE(${episodes.title}, ${competitions.title})`;
   const needsAttention = sql<boolean>`(${games.status} = 'suspended' OR EXISTS (
     SELECT 1 FROM ${jobs} WHERE ${jobs.gameId} = ${games.id} AND ${jobs.status} IN ('failed', 'needs_reconciliation')
   ) OR EXISTS (
@@ -74,8 +76,13 @@ export async function readProductionLibrary(db: DrizzleDB, query: ProductionLibr
         : ordinaryGameFilter();
   const rows = await db.select({ id: games.id, slug: games.slug, gameKind: games.gameKind, status: games.status,
     createdAt: games.createdAt, hiddenAt: games.hiddenAt, playerCount: games.maxPlayers,
-    title: episodes.title, namingStatus: episodes.status, needsAttention })
-    .from(games).leftJoin(episodes, eq(episodes.gameId, games.id)).where(and(
+    title: resolvedTitle, namingStatus: episodes.status, needsAttention })
+    .from(games)
+    .leftJoin(episodes, eq(episodes.gameId, games.id))
+    .leftJoin(puzzlerMatches, eq(puzzlerMatches.gameId, games.id))
+    .leftJoin(competitionVersions, eq(competitionVersions.digest, puzzlerMatches.versionDigest))
+    .leftJoin(competitions, eq(competitions.id, competitionVersions.competitionId))
+    .where(and(
       gameScopeFilter,
       query.id && access.permissions.includes("view_admin")
         ? or(inArray(games.status, ["completed", "suspended"]),eq(games.gameKind,"influence"))
@@ -84,7 +91,11 @@ export async function readProductionLibrary(db: DrizzleDB, query: ProductionLibr
       query.kind ? eq(games.gameKind, query.kind) : undefined,
       query.status ? eq(games.status, query.status) : undefined,
       query.attention ? needsAttention : undefined,
-      search ? or(sql`${games.slug} ILIKE ${`%${search}%`} ESCAPE '\\'`, sql`${episodes.title} ILIKE ${`%${search}%`} ESCAPE '\\'`) : undefined,
+      search ? or(
+        sql`${games.slug} ILIKE ${`%${search}%`} ESCAPE '\\'`,
+        sql`${episodes.title} ILIKE ${`%${search}%`} ESCAPE '\\'`,
+        sql`${competitions.title} ILIKE ${`%${search}%`} ESCAPE '\\'`,
+      ) : undefined,
       query.cursor ? or(sql`${created} < ${query.cursor.createdAt}::timestamptz`,
         and(sql`${created} = ${query.cursor.createdAt}::timestamptz`, sql`${games.id} < ${query.cursor.id}`)) : undefined,
     )).orderBy(desc(created), desc(games.id)).limit(query.limit + 1);
