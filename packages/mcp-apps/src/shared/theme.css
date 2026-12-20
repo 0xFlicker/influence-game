@@ -1706,3 +1706,249 @@ a:focus-visible {
     opacity: 1;
   }
 }
+
+/* Producer Studio scenes, live job progress, and hydrated moments */
+.episode-card.is-clickable {
+  cursor: pointer;
+}
+
+.scene-participants {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.scene-participant-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px 2px 3px;
+  border-radius: 999px;
+  background: var(--house-surface-alt);
+  border: 1px solid var(--house-border-subtle);
+  font-size: 11.5px;
+  color: var(--house-text-muted);
+}
+
+.scene-key-chip {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10.5px;
+  color: var(--house-text-subtle);
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--house-surface-alt);
+  border: 1px solid var(--house-border-subtle);
+}
+
+.scene-hero-preview {
+  position: relative;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--house-border);
+  background: var(--house-void);
+}
+
+.scene-hero-img {
+  display: block;
+  width: 100%;
+  max-height: 360px;
+  object-fit: contain;
+  background: var(--house-void);
+}
+
+.scene-hero-badge {
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  backdrop-filter: blur(8px);
+}
+
+.scene-thumb-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 96px;
+  border-radius: 8px;
+  border: 1px dashed var(--house-border);
+  background: var(--house-surface-alt);
+}
+
+.job-progress-card {
+  border-color: var(--house-wake-card-border);
+  background:
+    radial-gradient(480px 140px at 0% 0%, var(--house-wake-card-radial), transparent 70%),
+    var(--house-surface-alt);
+}
+
+.job-step-label {
+  font-weight: 600;
+  color: var(--house-text);
+}
+
+.job-progress-bar {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--house-border-subtle);
+  overflow: hidden;
+}
+
+.job-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--house-accent), var(--house-accent-strong));
+  transition: width 320ms ease;
+}
+
+.job-progress-fill.is-active {
+  background: linear-gradient(
+    90deg,
+    var(--house-accent) 0%,
+    var(--house-accent-strong) 50%,
+    var(--house-accent) 100%
+  );
+  background-size: 200% 100%;
+  animation: house-job-shimmer 1.8s linear infinite;
+}
+
+.job-progress-fill.is-failed {
+  background: var(--house-danger-text);
+}
+
+@keyframes house-job-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.job-stepper {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.job-step {
+  font-size: 11px;
+  color: var(--house-text-subtle);
+  text-align: center;
+  padding: 3px 4px;
+  border-radius: 6px;
+  background: transparent;
+  border: 1px solid transparent;
+}
+
+.job-step.is-done {
+  color: var(--house-success-text);
+  background: var(--house-success-bg);
+}
+
+.job-step.is-current {
+  color: var(--house-wake-badge-text);
+  background: var(--house-wake-badge-bg);
+  border-color: var(--house-wake-badge-border);
+  font-weight: 600;
+}
+
+.moment-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.moment-row {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 11px 13px;
+  border-radius: var(--house-radius);
+  background: var(--house-surface);
+  border: 1px solid var(--house-border-subtle);
+}
+
+.moment-row-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.moment-actor-block {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.moment-chapter-line {
+  font-size: 11.5px;
+  color: var(--house-text-subtle);
+}
+
+.moment-house-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  font-family: var(--house-font-display);
+  font-weight: 700;
+  font-size: 13px;
+  color: var(--house-accent-strong);
+  background: var(--house-wake-badge-bg);
+  border: 1px solid var(--house-wake-badge-border);
+}
+
+.moment-body {
+  margin: 0;
+  color: var(--house-text);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.moment-summary {
+  margin: 0;
+  color: var(--house-text-muted);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.moment-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--house-border-subtle);
+}
+
+.btn-link {
+  border: 0;
+  background: transparent;
+  padding: 2px 4px;
+  font-size: 11.5px;
+  text-decoration: none;
+}
+
+.btn-link:hover {
+  color: var(--house-accent-strong);
+  text-decoration: underline;
+}
+
+.btn-sm {
+  padding: 4px 9px;
+  font-size: 11.5px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .job-progress-fill,
+  .job-progress-fill.is-active {
+    animation: none;
+    transition: none;
+  }
+}

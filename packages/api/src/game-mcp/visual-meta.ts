@@ -1,9 +1,12 @@
 import { and, desc, eq, inArray, or } from "drizzle-orm";
+import sharp from "sharp";
 import { isOrdinaryGameKind } from "@influence/engine/game-availability";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { resolvePublicObjectDeliveryUrl } from "../lib/storage.js";
 import { readEpisodeCast } from "../services/episode-presentation.js";
 import { isViewerGame } from "../services/game-visibility.js";
+import { readVisualArtifact } from "../services/visual-scene-store.js";
+import type { ProducerMomentDisplayMeta } from "../services/production-editorial.js";
 import {
   isGamesOverviewSnapshot,
   tryReadPublicGamesCatalogFromStore,
@@ -41,6 +44,12 @@ export interface HouseVisualsMeta {
   backdropUrl?: string;
   players?: Record<string, HouseVisualPlayer>;
   games?: Record<string, HouseVisualGameCard>;
+  /** Producer scene preview URLs or compact JPEG data URIs keyed by scene.key. */
+  sceneImages?: Record<string, string>;
+  /** Producer scene version preview URLs or compact JPEG data URIs keyed by version.id. */
+  versionImages?: Record<string, string>;
+  /** Producer moment display metadata keyed by momentId. */
+  moments?: Record<string, ProducerMomentDisplayMeta>;
 }
 
 export interface ResolveHouseVisualsOptions {
@@ -669,6 +678,346 @@ export async function resolveSeasonStandingsVisuals(
   };
 }
 
+const PRODUCER_VISUAL_TOOLS = new Set([
+  "list_production_scenes",
+  "read_production_scene",
+  "generate_production_image",
+  "publish_production_image",
+  "read_production_moments",
+  "preview_production_cut",
+]);
+
+const MAX_LIST_SCENE_INLINE_BYTES = 320_000;
+const MAX_DETAIL_VERSION_INLINE_BYTES = 420_000;
+
+async function encodeCompactJpegDataUrl(
+  db: DrizzleDB,
+  gameId: string,
+  artifactId: string,
+  maxWidth: number,
+  maxHeight: number,
+  quality: number,
+): Promise<string | undefined> {
+  try {
+    const raw = await readVisualArtifact(db, gameId, artifactId);
+    const resized = await sharp(raw)
+      .resize({ width: maxWidth, height: maxHeight, fit: "inside", withoutEnlargement: true })
+      .jpeg({ quality })
+      .toBuffer();
+    return `data:image/jpeg;base64,${resized.toString("base64")}`;
+  } catch {
+    return undefined;
+  }
+}
+
+async function resolveProducerBaseVisuals(
+  gameIdOrSlug: string,
+  options: ResolveHouseVisualsOptions & { audience?: string },
+): Promise<{
+  visuals: HouseVisualsMeta;
+  gameRow?: {
+    id: string;
+    gameKind: string;
+    status: string;
+    hiddenAt: string | null;
+    config: string;
+  };
+} | null> {
+  const base = await resolveGameVisuals(gameIdOrSlug, {
+    ...options,
+    audience: options.audience,
+  });
+  if (!options.db) {
+    return base ? { visuals: base } : null;
+  }
+  const db = options.db;
+  const [gameRow] = await db
+    .select({
+      id: schema.games.id,
+      slug: schema.games.slug,
+      seasonId: schema.games.seasonId,
+      gameKind: schema.games.gameKind,
+      status: schema.games.status,
+      config: schema.games.config,
+      hiddenAt: schema.games.hiddenAt,
+    })
+    .from(schema.games)
+    .where(or(eq(schema.games.id, gameIdOrSlug), eq(schema.games.slug, gameIdOrSlug)))
+    .limit(1);
+
+  if (!gameRow) {
+    return base ? { visuals: base } : null;
+  }
+  if (base && base.players && Object.keys(base.players).length > 0) {
+    return { visuals: base, gameRow };
+  }
+
+  // Producer tools may inspect unlisted/hidden or unprojected games: hydrate cast portraits directly.
+  const players: Record<string, HouseVisualPlayer> = { ...(base?.players ?? {}) };
+  const canUsePublicArtifactUrls = gameRow.gameKind === "influence" && isViewerGame(gameRow);
+  const [castMap, visualAssetsRows] = await Promise.all([
+    isOrdinaryGameKind(gameRow.gameKind) ? readEpisodeCast(db, [gameRow]) : Promise.resolve(new Map()),
+    canUsePublicArtifactUrls
+      ? db
+          .select({ portraits: schema.visualGameAssets.portraits })
+          .from(schema.visualGameAssets)
+          .where(eq(schema.visualGameAssets.gameId, gameRow.id))
+          .limit(1)
+      : Promise.resolve([]),
+  ]);
+  const portraitByPlayer = visualAssetsRows[0]?.portraits ?? {};
+  for (const member of castMap.get(gameRow.id) ?? []) {
+    const artifactPortrait = canUsePublicArtifactUrls && portraitByPlayer[member.id]
+      ? `/api/games/${encodeURIComponent(gameRow.id)}/visual/artifacts/${encodeURIComponent(portraitByPlayer[member.id]!)}`
+      : undefined;
+    registerPlayerVisual(players, {
+      id: member.id,
+      name: member.name,
+      personaKey: member.personaKey ?? undefined,
+      avatarUrl: artifactPortrait ?? isPublicSafeAssetUrl(member.avatarUrl),
+    });
+  }
+
+  const gameKind = isOrdinaryGameKind(gameRow.gameKind) ? gameRow.gameKind : undefined;
+  const backdropUrl = base?.backdropUrl
+    ?? (gameKind === "werewolf" ? DEFAULT_WEREWOLF_BACKDROP : DEFAULT_INFLUENCE_BACKDROP);
+  return {
+    visuals: {
+      schemaVersion: 1,
+      ...(gameKind ? { gameKind } : {}),
+      backdropUrl,
+      ...(Object.keys(players).length > 0 ? { players } : {}),
+    },
+    gameRow,
+  };
+}
+
+async function hydrateProducerSceneMedia(
+  db: DrizzleDB,
+  gameRow: { id: string; gameKind: string; status: string; hiddenAt: string | null; config: string },
+  toolName: string,
+  structuredContent: unknown,
+): Promise<{
+  sceneImages?: Record<string, string>;
+  versionImages?: Record<string, string>;
+}> {
+  const rec = asRecord(structuredContent);
+  if (!rec || rec.status !== "ok") return {};
+  const gameId = gameRow.id;
+  const canUsePublicArtifactUrls = gameRow.gameKind === "influence" && isViewerGame(gameRow);
+  const publicArtifactUrl = (artifactId: string) =>
+    `/api/games/${encodeURIComponent(gameId)}/visual/artifacts/${encodeURIComponent(artifactId)}`;
+
+  if (toolName === "list_production_scenes") {
+    const items = asArray(rec.items)
+      .map(asRecord)
+      .filter((item): item is Record<string, unknown> => item !== null);
+    const candidateScenes = items
+      .map(item => ({
+        key: asString(item.key),
+        sceneId: asString(item.sceneId),
+        available: item.available === true,
+        latestVersion: typeof item.latestVersion === "number" ? item.latestVersion : null,
+      }))
+      .filter((s): s is { key: string; sceneId: string; available: boolean; latestVersion: number | null } =>
+        Boolean(s.key && s.sceneId && (s.available || s.latestVersion !== null)),
+      );
+    if (candidateScenes.length === 0) return {};
+
+    const sceneIds = [...new Set(candidateScenes.map(s => s.sceneId))];
+    const [sceneRows, versionRows, pubRows] = await Promise.all([
+      db
+        .select({
+          id: schema.visualScenes.id,
+          status: schema.visualScenes.status,
+          imageArtifactId: schema.visualScenes.imageArtifactId,
+        })
+        .from(schema.visualScenes)
+        .where(and(eq(schema.visualScenes.gameId, gameId), inArray(schema.visualScenes.id, sceneIds))),
+      db
+        .select({
+          sceneId: schema.visualMediaVersions.sceneId,
+          id: schema.visualMediaVersions.id,
+          version: schema.visualMediaVersions.version,
+          imageArtifactId: schema.visualMediaVersions.imageArtifactId,
+        })
+        .from(schema.visualMediaVersions)
+        .where(and(eq(schema.visualMediaVersions.gameId, gameId), inArray(schema.visualMediaVersions.sceneId, sceneIds)))
+        .orderBy(desc(schema.visualMediaVersions.version), desc(schema.visualMediaVersions.id)),
+      db
+        .select({
+          sceneId: schema.visualMediaPublications.sceneId,
+          versionId: schema.visualMediaPublications.versionId,
+          audience: schema.visualMediaPublications.audience,
+          revision: schema.visualMediaPublications.revision,
+        })
+        .from(schema.visualMediaPublications)
+        .where(and(eq(schema.visualMediaPublications.gameId, gameId), inArray(schema.visualMediaPublications.sceneId, sceneIds)))
+        .orderBy(desc(schema.visualMediaPublications.revision), desc(schema.visualMediaPublications.id)),
+    ]);
+
+    const sceneById = new Map(sceneRows.map(r => [r.id, r]));
+    const latestVersionByScene = new Map<string, typeof versionRows[number]>();
+    const versionById = new Map<string, typeof versionRows[number]>();
+    for (const v of versionRows) {
+      versionById.set(v.id, v);
+      if (!latestVersionByScene.has(v.sceneId)) latestVersionByScene.set(v.sceneId, v);
+    }
+    const pubByScene = new Map<string, typeof pubRows[number]>();
+    for (const p of pubRows) {
+      if (!pubByScene.has(p.sceneId)) pubByScene.set(p.sceneId, p);
+    }
+
+    const sceneImages: Record<string, string> = {};
+    let inlineBytes = 0;
+    for (const s of candidateScenes) {
+      const pub = pubByScene.get(s.sceneId);
+      const pubVersion = pub ? versionById.get(pub.versionId) : undefined;
+      const latestVersion = latestVersionByScene.get(s.sceneId);
+      const orig = sceneById.get(s.sceneId);
+
+      const chosenArtifactId =
+        pubVersion?.imageArtifactId
+        ?? latestVersion?.imageArtifactId
+        ?? (orig?.status === "ready" ? orig.imageArtifactId : null);
+      if (!chosenArtifactId) continue;
+
+      const isPubliclyServed =
+        canUsePublicArtifactUrls
+        && (
+          (pub && pubVersion && chosenArtifactId === pubVersion.imageArtifactId)
+          || (orig?.status === "ready" && chosenArtifactId === orig.imageArtifactId)
+        );
+      if (isPubliclyServed) {
+        sceneImages[s.key] = publicArtifactUrl(chosenArtifactId);
+        continue;
+      }
+      if (inlineBytes >= MAX_LIST_SCENE_INLINE_BYTES) continue;
+      const dataUrl = await encodeCompactJpegDataUrl(db, gameId, chosenArtifactId, 360, 240, 68);
+      if (dataUrl && inlineBytes + dataUrl.length <= MAX_LIST_SCENE_INLINE_BYTES) {
+        sceneImages[s.key] = dataUrl;
+        inlineBytes += dataUrl.length;
+      }
+    }
+    return Object.keys(sceneImages).length > 0 ? { sceneImages } : {};
+  }
+
+  if (toolName === "read_production_scene") {
+    const sceneRec = asRecord(rec.scene);
+    const sceneKey = asString(sceneRec?.key);
+    const sceneId = asString(sceneRec?.sceneId);
+    if (!sceneKey || !sceneId) return {};
+
+    const versionsList = asArray(rec.versions)
+      .map(asRecord)
+      .filter((v): v is Record<string, unknown> => v !== null);
+    const publicationsList = asArray(rec.publications)
+      .map(asRecord)
+      .filter((p): p is Record<string, unknown> => p !== null);
+    const publicVersionIds = new Set(
+      publicationsList
+        .filter(p => asString(p.audience) === "public")
+        .map(p => asString(p.versionId))
+        .filter((id): id is string => Boolean(id)),
+    );
+    const activeJobRec = asRecord(sceneRec?.activeJob);
+    const activeJobId = asString(activeJobRec?.id);
+
+    const versionIds = versionsList
+      .map(v => asString(v.id))
+      .filter((id): id is string => Boolean(id && !id.startsWith("original:")));
+
+    const [origRows, versionRows, activeJobRows] = await Promise.all([
+      db
+        .select({
+          status: schema.visualScenes.status,
+          imageArtifactId: schema.visualScenes.imageArtifactId,
+        })
+        .from(schema.visualScenes)
+        .where(and(eq(schema.visualScenes.gameId, gameId), eq(schema.visualScenes.id, sceneId)))
+        .limit(1),
+      versionIds.length > 0
+        ? db
+            .select({
+              id: schema.visualMediaVersions.id,
+              imageArtifactId: schema.visualMediaVersions.imageArtifactId,
+            })
+            .from(schema.visualMediaVersions)
+            .where(and(eq(schema.visualMediaVersions.gameId, gameId), inArray(schema.visualMediaVersions.id, versionIds)))
+        : Promise.resolve([]),
+      activeJobId
+        ? db
+            .select({
+              id: schema.visualRepairJobs.id,
+              candidateArtifactId: schema.visualRepairJobs.candidateArtifactId,
+            })
+            .from(schema.visualRepairJobs)
+            .where(and(eq(schema.visualRepairJobs.gameId, gameId), eq(schema.visualRepairJobs.id, activeJobId)))
+            .limit(1)
+        : Promise.resolve([]),
+    ]);
+
+    const orig = origRows[0];
+    const artifactByVersionId = new Map<string, string>();
+    for (const v of versionRows) {
+      if (v.imageArtifactId) artifactByVersionId.set(v.id, v.imageArtifactId);
+    }
+    if (orig?.status === "ready" && orig.imageArtifactId) {
+      artifactByVersionId.set(`original:${sceneId}`, orig.imageArtifactId);
+    }
+
+    const versionImages: Record<string, string> = {};
+    const sceneImages: Record<string, string> = {};
+    let inlineBytes = 0;
+
+    for (const v of versionsList) {
+      const vid = asString(v.id);
+      if (!vid) continue;
+      const artifactId = artifactByVersionId.get(vid);
+      if (!artifactId) continue;
+      const isPublic = canUsePublicArtifactUrls && (vid.startsWith("original:") || publicVersionIds.has(vid));
+      if (isPublic) {
+        versionImages[vid] = publicArtifactUrl(artifactId);
+        continue;
+      }
+      if (inlineBytes >= MAX_DETAIL_VERSION_INLINE_BYTES) continue;
+      const dataUrl = await encodeCompactJpegDataUrl(db, gameId, artifactId, 480, 320, 72);
+      if (dataUrl && inlineBytes + dataUrl.length <= MAX_DETAIL_VERSION_INLINE_BYTES) {
+        versionImages[vid] = dataUrl;
+        inlineBytes += dataUrl.length;
+      }
+    }
+
+    // Pick primary scene preview: published version > latest version > active job candidate
+    const publishedVid = publicationsList.map(p => asString(p.versionId)).find(id => id && versionImages[id]);
+    const firstVid = versionsList.map(v => asString(v.id)).find(id => id && versionImages[id]);
+    if (publishedVid && versionImages[publishedVid]) {
+      sceneImages[sceneKey] = versionImages[publishedVid]!;
+    } else if (firstVid && versionImages[firstVid]) {
+      sceneImages[sceneKey] = versionImages[firstVid]!;
+    } else if (activeJobRows[0]?.candidateArtifactId && inlineBytes < MAX_DETAIL_VERSION_INLINE_BYTES) {
+      const candidateDataUrl = await encodeCompactJpegDataUrl(
+        db,
+        gameId,
+        activeJobRows[0].candidateArtifactId,
+        480,
+        320,
+        70,
+      );
+      if (candidateDataUrl) {
+        sceneImages[sceneKey] = candidateDataUrl;
+      }
+    }
+
+    return {
+      ...(Object.keys(sceneImages).length > 0 ? { sceneImages } : {}),
+      ...(Object.keys(versionImages).length > 0 ? { versionImages } : {}),
+    };
+  }
+
+  return {};
+}
+
 const MATCH_VISUAL_TOOLS = new Set([
   "read_game",
   "read_game_results",
@@ -733,6 +1082,28 @@ export async function resolveToolHouseVisuals(
     }
     if (toolName === "read_season_standings") {
       return await resolveSeasonStandingsVisuals(structuredContent, options);
+    }
+    if (PRODUCER_VISUAL_TOOLS.has(toolName)) {
+      const hints = extractMatchHints(args, structuredContent);
+      const snapshotGameId = asString(asRecord(asRecord(structuredContent)?.snapshot)?.gameId);
+      const gameIdOrSlug = hints.gameIdOrSlug ?? snapshotGameId;
+      if (!gameIdOrSlug) return null;
+      const resolved = await resolveProducerBaseVisuals(gameIdOrSlug, {
+        ...options,
+        audience: hints.audience,
+      });
+      if (!resolved) return null;
+      const media =
+        options.db
+        && resolved.gameRow
+        && (toolName === "list_production_scenes" || toolName === "read_production_scene")
+          ? await hydrateProducerSceneMedia(options.db, resolved.gameRow, toolName, structuredContent)
+          : {};
+      return {
+        ...resolved.visuals,
+        ...(media.sceneImages ? { sceneImages: media.sceneImages } : {}),
+        ...(media.versionImages ? { versionImages: media.versionImages } : {}),
+      };
     }
     if (MATCH_VISUAL_TOOLS.has(toolName)) {
       const hints = extractMatchHints(args, structuredContent);

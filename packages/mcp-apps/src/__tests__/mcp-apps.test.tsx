@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { Window } from "happy-dom";
 import { EXPLORER_APP_HTML, PLAYBACK_APP_HTML } from "../index.js";
@@ -2342,5 +2342,251 @@ describe("MCP App wake & loading activity indicator", () => {
     } finally {
       timers.restore();
     }
+  });
+});
+
+describe("Producer Studio hydrated visuals, live job progress, and moments", () => {
+  test("resolveSafeImageUrl allows raster data URIs and rejects SVG data URIs", () => {
+    expect(resolveSafeImageUrl("data:image/jpeg;base64,/9j/4AAQSkZJRg==")).toBe(
+      "data:image/jpeg;base64,/9j/4AAQSkZJRg==",
+    );
+    expect(resolveSafeImageUrl("data:image/png;base64,iVBORw0KGgo=")).toBe(
+      "data:image/png;base64,iVBORw0KGgo=",
+    );
+    expect(resolveSafeImageUrl("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=")).toBeUndefined();
+    expect(resolveSafeImageUrl("javascript:alert(1)")).toBeUndefined();
+  });
+
+  test("ProducerScenesView renders hydrated scene images, unpublished badge, participant chips, and short keys", () => {
+    const openProductionScene = mock(async () => {});
+    const nav: ExplorerNav = {
+      ...fakeNav(),
+      openProductionScene,
+      toolArgs: { gameIdOrSlug: "g-1", audience: "public" },
+      visuals: parseHouseVisualsMeta({
+        houseVisuals: {
+          schemaVersion: 1,
+          gameKind: "influence",
+          players: {
+            sage: { id: "p-sage", name: "Sage", avatarUrl: "/api/public/agents/a1/art?kind=portrait" },
+            lyra: { id: "p-lyra", name: "Lyra", personaKey: "lyra" },
+          },
+          sceneImages: {
+            "sha256:8f75c3dce510b99de7cf9bebb9225d3600000000000000000000000000000001":
+              "data:image/jpeg;base64,/9j/4AAQSkZJRg==",
+          },
+        },
+      }),
+    };
+
+    const view = render(
+      <ProducerScenesView
+        data={{
+          status: "ok",
+          gameId: "g-1",
+          total: 2,
+          items: [
+            {
+              key: "sha256:8f75c3dce510b99de7cf9bebb9225d3600000000000000000000000000000001",
+              roomName: "Diary Room · Sage",
+              round: 1,
+              available: false,
+              latestVersion: 1,
+              participants: [{ id: "p-sage", name: "Sage" }],
+              activeJob: null,
+            },
+            {
+              key: "sha256:dfc32ce67358ae26c0257001358d882000000000000000000000000000000002",
+              roomName: "Diary Room · Lyra",
+              round: 1,
+              available: false,
+              latestVersion: null,
+              participants: [{ id: "p-lyra", name: "Lyra" }],
+              activeJob: null,
+            },
+          ],
+        }}
+        nav={nav}
+      />,
+    );
+
+    const imgs = view.container.querySelectorAll("img.episode-card-bg");
+    expect(imgs.length).toBe(1);
+    expect((imgs[0] as HTMLImageElement).src).toContain("data:image/jpeg;base64,");
+    expect(view.getByText("unpublished")).toBeTruthy();
+    expect(view.getByText("missing")).toBeTruthy();
+    expect(view.getByText("8f75c3dc…")).toBeTruthy();
+    expect(view.container.textContent).not.toContain("sha256:8f75c3dce510b99de7cf9bebb9225d36");
+    expect(view.getByText("Lyra")).toBeTruthy();
+
+    fireEvent.click(view.getByText("Diary Room · Sage"));
+    expect(openProductionScene).toHaveBeenCalledWith({
+      gameIdOrSlug: "g-1",
+      audience: "public",
+      sceneKey: "sha256:8f75c3dce510b99de7cf9bebb9225d3600000000000000000000000000000001",
+    });
+    view.unmount();
+  });
+
+  test("ProducerScenesView shows live progress stepper, candidate image, and ready versions", () => {
+    const refreshCurrentTool = mock(async () => true);
+    const nav: ExplorerNav = {
+      ...fakeNav(),
+      refreshCurrentTool,
+      toolArgs: {
+        gameIdOrSlug: "g-1",
+        audience: "public",
+        sceneKey: "sha256:46cf1798830f463fc4b399c96fbaf3b215eda4800f559258c6d5542a666a8efc",
+      },
+      visuals: parseHouseVisualsMeta({
+        houseVisuals: {
+          schemaVersion: 1,
+          gameKind: "influence",
+          sceneImages: {
+            "sha256:46cf1798830f463fc4b399c96fbaf3b215eda4800f559258c6d5542a666a8efc":
+              "data:image/jpeg;base64,/9j/4AAQSkZJRg==",
+          },
+        },
+      }),
+    };
+
+    const view = render(
+      <ProducerScenesView
+        data={{
+          status: "ok",
+          gameId: "g-1",
+          scene: {
+            key: "sha256:46cf1798830f463fc4b399c96fbaf3b215eda4800f559258c6d5542a666a8efc",
+            roomName: "Tribunal",
+            round: 6,
+            available: false,
+            latestVersion: null,
+            participants: [{ id: "p-1", name: "Sage" }],
+            activeJob: { id: "j-1", status: "verifying", step: "verifying:identities", version: 1 },
+          },
+          jobs: [{ id: "j-1", status: "verifying", step: "verifying:identities", version: 1 }],
+          versions: [],
+          publications: [],
+        }}
+        nav={nav}
+      />,
+    );
+
+    expect(view.getByText("Tribunal")).toBeTruthy();
+    expect(view.getByText("verifying")).toBeTruthy();
+    expect(view.getByText("Verifying cast identities")).toBeTruthy();
+    expect(view.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("76");
+    expect(view.container.querySelector("img.scene-hero-img")).toBeTruthy();
+
+    fireEvent.click(view.getByRole("button", { name: "Refresh" }));
+    expect(refreshCurrentTool).toHaveBeenCalledWith("read_production_scene", {
+      gameIdOrSlug: "g-1",
+      audience: "public",
+      sceneKey: "sha256:46cf1798830f463fc4b399c96fbaf3b215eda4800f559258c6d5542a666a8efc",
+    });
+    view.unmount();
+
+    // Also verify generate_production_image receipt routes to producer_scenes
+    expect(
+      detectExplorerView({
+        status: "ok",
+        gameId: "g-1",
+        receipt: { accepted: true, code: "queued", message: "Queued", jobId: "j-2", version: 1 },
+      }),
+    ).toBe("producer_scenes");
+  });
+
+  test("ProducerMomentsView hydrates chapters, canonical tally summaries, portraits, and hides raw pm1 IDs", () => {
+    const tallyId =
+      "pm1:%5B%228b46f3b2-db1f-4d14-8be1-28f0e54e21f6%22%2C%5B%22influence-event%22%2C14%5D%2C%5B%22influence-presentation%22%2C%22ballot_tally%22%2C%22empower%22%2Cfalse%2Cfalse%5D%5D";
+    const ballotId =
+      "pm1:%5B%228b46f3b2-db1f-4d14-8be1-28f0e54e21f6%22%2C%5B%22influence-event%22%2C14%5D%2C%5B%22influence-presentation%22%2C%22empower_ballot%22%2C%22p-rex%22%2Cfalse%2Cfalse%5D%5D";
+    const fallbackId =
+      "pm1:%5B%228b46f3b2-db1f-4d14-8be1-28f0e54e21f6%22%2C%5B%22influence-event%22%2C39%5D%2C%5B%22influence-presentation%22%2C%22format_aggregate%22%5D%5D";
+
+    const nav: ExplorerNav = {
+      ...fakeNav(),
+      visuals: parseHouseVisualsMeta({
+        houseVisuals: {
+          schemaVersion: 1,
+          gameKind: "influence",
+          players: {
+            "p-rex": { id: "p-rex", name: "Rex", avatarUrl: "/api/public/agents/rex/art?kind=portrait" },
+          },
+          moments: {
+            [tallyId]: {
+              chapterLabel: "Round 1 · Empower",
+              roundLabel: "R1",
+              phase: "VOTE",
+              subtypeLabel: "Empower Tally",
+              summary: "Sage empowered (Sage 4, Lyra 2)",
+            },
+            [ballotId]: {
+              chapterLabel: "Round 1 · Empower",
+              roundLabel: "R1",
+              phase: "VOTE",
+              subtypeLabel: "Empower Ballot",
+            },
+          },
+        },
+      }),
+    };
+
+    const view = render(
+      <ProducerMomentsView
+        data={{
+          version: 1,
+          status: "ok",
+          snapshot: { throughEventSequence: 241, sourceHash: "sha256:7cd0000000" },
+          studioPath: "/admin/production/games/g-1?audience=public&thinking=on",
+          labels: [{ name: "Highlight", key: "label.highlight", value: "true" }],
+          moments: [
+            {
+              momentId: tallyId,
+              kind: "tally",
+              actorId: null,
+              actorName: null,
+              eventSequence: 14,
+              text: null,
+              tags: {},
+              studioPath: "/admin/production/games/g-1?moment=1",
+            },
+            {
+              momentId: ballotId,
+              kind: "ballot",
+              actorId: "p-rex",
+              actorName: "Rex",
+              eventSequence: 14,
+              text: "I empower Sage — she asked widely first.",
+              tags: { "label.highlight": "true" },
+              studioPath: "/admin/production/games/g-1?moment=2",
+            },
+            {
+              momentId: fallbackId,
+              kind: "tally",
+              actorId: null,
+              actorName: null,
+              eventSequence: 39,
+              text: null,
+              tags: {},
+              studioPath: "/admin/production/games/g-1?moment=3",
+            },
+          ],
+        }}
+        nav={nav}
+      />,
+    );
+
+    expect(view.container.textContent).not.toContain("pm1:%5B");
+    expect(view.getByText("Empower Tally")).toBeTruthy();
+    expect(view.getByText("Sage empowered (Sage 4, Lyra 2)")).toBeTruthy();
+    expect(view.getAllByText("Round 1 · Empower").length).toBe(2);
+    expect(view.getByText("Rex")).toBeTruthy();
+    expect(view.getByText("I empower Sage — she asked widely first.")).toBeTruthy();
+    expect(view.getByText("Highlight")).toBeTruthy();
+    expect(view.getAllByText("Format Aggregate").length).toBeGreaterThanOrEqual(1);
+    const rexAvatar = view.container.querySelector('img[src*="agents/rex/art"]');
+    expect(rexAvatar).toBeTruthy();
+    view.unmount();
   });
 });

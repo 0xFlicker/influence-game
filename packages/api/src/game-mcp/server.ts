@@ -3,7 +3,7 @@ import { isPuzzlerTool, puzzlerToolNames, puzzlerInputs, puzzlerOutputs, puzzler
 import { listAgentGenerations, cancelAgentGeneration } from "../services/agent-generations.js";
 import { requestCharacterReference, readCharacterReference, retryCharacterReference, decideCharacterReference } from "../services/character-reference-jobs.js";
 import { PLAYER_VOICES, voiceSamplePath } from "@influence/engine/voice-catalog";
-import {productionEditorial} from "../services/production-editorial.js";
+import {productionEditorialWithMeta} from "../services/production-editorial.js";
 import {renderReadTools,renderReadInput,renderReadOutputs,readProductionRender} from "./render-contracts.js";
 import {renderOrderTools,renderOrderInputs,writeProductionRender} from "./render-order-contracts.js";
 import {
@@ -359,9 +359,13 @@ export class ProductionGameMcpJsonRpcServer {
           );
           if (houseVisuals) {
             const existingMeta = asRecord(resultRecord._meta);
+            const existingVisuals = asRecord(existingMeta?.houseVisuals);
             resultRecord._meta = {
               ...(existingMeta ?? {}),
-              houseVisuals,
+              houseVisuals: {
+                ...(existingVisuals ?? {}),
+                ...houseVisuals,
+              },
             };
           }
         }
@@ -781,7 +785,11 @@ export class ProductionGameMcpJsonRpcServer {
       if (isPuzzlerTool(name)) return (await import("./puzzler-actions")).executePuzzlerTool(this.requireManagementDb(), auth.userId, name, request.arguments);
       if ((editorialToolNames as readonly string[]).includes(name)) {
         const editorialName=name as EditorialToolName;
-        return editorialContent(editorialName,await productionEditorial(this.requireManagementDb(),auth.userId,editorialName,request.arguments));
+        const { payload, momentMeta } = await productionEditorialWithMeta(this.requireManagementDb(),auth.userId,editorialName,request.arguments);
+        const contentResult = editorialContent(editorialName, payload);
+        return momentMeta
+          ? { ...contentResult, _meta: { houseVisuals: { schemaVersion: 1, moments: momentMeta } } }
+          : contentResult;
       }
       if((renderReadTools as readonly string[]).includes(name))return readProductionRender(this.requireManagementDb(),auth.userId,name as typeof renderReadTools[number],request.arguments);
       if((renderOrderTools as readonly string[]).includes(name))return writeProductionRender(this.requireManagementDb(),auth.userId,name as typeof renderOrderTools[number],request.arguments,this.renderExecution);
@@ -1817,6 +1825,7 @@ function productionGameMcpTools(
       outputSchema: productionMediaOutputs.generate_production_image,
       scopes: productionMediaScopes,
       readOnlyHint: false, destructiveHint: false, idempotentHint: true,
+      appMeta: createInfluenceMcpExplorerInlineToolMeta(),
     }),
     tool({
       name: "publish_production_image",

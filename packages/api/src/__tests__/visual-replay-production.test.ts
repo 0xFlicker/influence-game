@@ -349,6 +349,9 @@ test("producer MCP generates and reviews media, publishes the exact version, and
   const versionArgs = { ...sceneArgs, versionId: job.id };
   const detail = await call<{expectedVersion: number; expectedPublication: number; selectedVersion: {id: string}}>("read_production_scene", versionArgs);
   expect(detail.body.result?.structuredContent).toMatchObject({expectedVersion: 1, expectedPublication: 0, selectedVersion: {id: job.id}});
+  const detailVisuals = (detail.body.result as { _meta?: { houseVisuals?: { versionImages?: Record<string, string>; sceneImages?: Record<string, string> } } } | undefined)?._meta?.houseVisuals;
+  expect(detailVisuals?.versionImages?.[job.id]).toMatch(/^data:image\/jpeg;base64,/);
+  expect(detailVisuals?.sceneImages?.[scene!.key]).toMatch(/^data:image\/jpeg;base64,/);
   const previewImage = detail.body.result?.content?.find(block => block.type === "image");
   expect(previewImage?.mimeType).toBe("image/jpeg");
   expect(await sharp(Buffer.from(previewImage!.data!, "base64")).metadata()).toMatchObject({width: 640, height: 360});
@@ -363,6 +366,9 @@ test("producer MCP generates and reviews media, publishes the exact version, and
   expect(published).toMatchObject({receipt: { accepted: true, code: "published", publicationId: expect.any(String) }});
   expect(await read<typeof published>("publish_production_image", publish)).toEqual(published);
   expect((await app.request(publicImage)).status).toBe(200);
+  const listedAfterPublish = await call("list_production_scenes", audience);
+  const listVisuals = (listedAfterPublish.body.result as { _meta?: { houseVisuals?: { sceneImages?: Record<string, string> } } } | undefined)?._meta?.houseVisuals;
+  expect(listVisuals?.sceneImages?.[scene!.key]).toBe(publicImage);
 
   const moments = await read<{snapshot: unknown; moments: {momentId: string}[]}>("read_production_moments", { ...audience, thinking: true, kind: "speech", limit: 1 });
   const order = { ...audience, thinking: true, snapshot: moments.snapshot, momentIds: [moments.moments[0]!.momentId],

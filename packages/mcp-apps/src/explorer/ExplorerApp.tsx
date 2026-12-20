@@ -1,5 +1,6 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import {
+  extractImageDataUrls,
   extractTextSummary,
   useHouseMcpApp,
   type McpToolCallResult,
@@ -45,6 +46,8 @@ interface HistoryEntry {
   data: Record<string, unknown>;
   fallbackText: string;
   visuals?: HouseVisualsMeta;
+  toolArgs?: Record<string, unknown>;
+  contentImages?: string[];
 }
 
 const DEFAULT_WEB_ORIGIN = "https://thehouse.game";
@@ -69,40 +72,63 @@ export function ExplorerApp({
   const [loadingLabel, setLoadingLabel] = useState<string | null>("Connecting to The House…");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const lastToolArgsRef = useRef<Record<string, unknown> | undefined>(undefined);
 
-  const pushResult = useCallback((result: McpToolCallResult, replace = false) => {
-    setLoadingLabel(null);
-    setNotice(null);
-    const text = extractTextSummary(result);
-    if (result.isError) {
-      setErrorMessage(text || "Tool call failed.");
-      return;
-    }
-    const err = extractErrorMessage(result.structuredContent, text);
-    if (err) {
-      setErrorMessage(err);
-      return;
-    }
-    const rec = asRecord(result.structuredContent);
-    if (!rec) {
-      setErrorMessage(text || "Received non-structured tool response.");
-      return;
-    }
-    setErrorMessage(null);
-    const view = detectExplorerView(rec);
-    const visuals = parseHouseVisualsMeta(result._meta);
-    const entry: HistoryEntry = { view, data: rec, fallbackText: text, visuals };
-    setHistory(prev => (replace || prev.length === 0 ? [entry] : [...prev.slice(-15), entry]));
-  }, []);
+  const pushResult = useCallback(
+    (
+      result: McpToolCallResult,
+      replace = false,
+      toolArgsOverride?: Record<string, unknown>,
+      replaceTopOnly = false,
+    ) => {
+      setLoadingLabel(null);
+      setNotice(null);
+      const text = extractTextSummary(result);
+      if (result.isError) {
+        setErrorMessage(text || "Tool call failed.");
+        return;
+      }
+      const err = extractErrorMessage(result.structuredContent, text);
+      if (err) {
+        setErrorMessage(err);
+        return;
+      }
+      const rec = asRecord(result.structuredContent);
+      if (!rec) {
+        setErrorMessage(text || "Received non-structured tool response.");
+        return;
+      }
+      setErrorMessage(null);
+      const view = detectExplorerView(rec);
+      const visuals = parseHouseVisualsMeta(result._meta);
+      const contentImages = extractImageDataUrls(result);
+      const toolArgs = toolArgsOverride ?? lastToolArgsRef.current;
+      const entry: HistoryEntry = {
+        view,
+        data: rec,
+        fallbackText: text,
+        visuals,
+        ...(toolArgs ? { toolArgs } : {}),
+        ...(contentImages.length > 0 ? { contentImages } : {}),
+      };
+      setHistory(prev => {
+        if (replace || prev.length === 0) return [entry];
+        if (replaceTopOnly) return [...prev.slice(0, -1), entry];
+        return [...prev.slice(-15), entry];
+      });
+    },
+    [],
+  );
 
   const mcp = useMcpApp({
     appName: "The House Explorer",
-    onToolInput: () => {
+    onToolInput: args => {
+      lastToolArgsRef.current = args;
       setLoadingLabel("Loading House data…");
       setErrorMessage(null);
     },
     onToolResult: result => {
-      pushResult(result, true);
+      pushResult(result, true, lastToolArgsRef.current);
     },
     onToolCancelled: reason => {
       setLoadingLabel(null);
@@ -116,7 +142,7 @@ export function ExplorerApp({
       setErrorMessage(null);
       try {
         const result = await mcp.callTool(name, args);
-        pushResult(result, false);
+        pushResult(result, false, args);
       } catch (err) {
         setLoadingLabel(null);
         setErrorMessage(err instanceof Error ? err.message : `Failed to call ${name}.`);
@@ -133,6 +159,8 @@ export function ExplorerApp({
       webOrigin,
       features: mcp.features,
       visuals: current?.visuals,
+      toolArgs: current?.toolArgs,
+      contentImages: current?.contentImages,
       openCatalog: async (collection = "public", gameKind) => {
         await runTool("Loading games…", "list_games", {
           collection,
@@ -205,6 +233,27 @@ export function ExplorerApp({
       openAgentDetail: async agentId => {
         await runTool("Loading agent details…", "get_agent", { agentId });
       },
+      openProductionScene: async sceneArgs => {
+        await runTool("Loading scene details…", "read_production_scene", {
+          gameIdOrSlug: sceneArgs.gameIdOrSlug,
+          audience: sceneArgs.audience,
+          sceneKey: sceneArgs.sceneKey,
+          ...(sceneArgs.versionId ? { versionId: sceneArgs.versionId } : {}),
+        });
+      },
+      refreshCurrentTool: async (toolName, args) => {
+        if (!mcp.features.canCallTools) return false;
+        try {
+          const result = await mcp.callTool(toolName, args);
+          if (result.isError || extractErrorMessage(result.structuredContent)) {
+            return false;
+          }
+          pushResult(result, false, args, true);
+          return true;
+        } catch {
+          return false;
+        }
+      },
       openReplay: async (opts: ReplayHandoffOptions) => {
         const canonical =
           opts.canonicalUrl
@@ -262,7 +311,7 @@ export function ExplorerApp({
       },
       openExternal: url => mcp.openLink(url),
     }),
-    [mcp, runTool, pushResult, webOrigin, current?.visuals],
+    [mcp, runTool, pushResult, webOrigin, current?.visuals, current?.toolArgs, current?.contentImages],
   );
 
   const activeLoadingLabel = mcp.connectionError ? null : loadingLabel;

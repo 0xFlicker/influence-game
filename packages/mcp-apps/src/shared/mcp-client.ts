@@ -8,7 +8,7 @@ import {
 } from "@modelcontextprotocol/ext-apps/react-with-deps";
 
 export interface McpToolCallResult {
-  content?: Array<{ type: string; text?: string }>;
+  content?: Array<{ type: string; text?: string; mimeType?: string; data?: string }>;
   structuredContent?: unknown;
   _meta?: Record<string, unknown>;
   isError?: boolean;
@@ -60,6 +60,25 @@ export function extractTextSummary(result: McpToolCallResult | undefined): strin
     .map(block => block.text ?? "")
     .join("\n")
     .trim();
+}
+
+const SAFE_IMAGE_MIMES = new Set(["image/jpeg", "image/png", "image/webp"]);
+
+export function extractImageDataUrls(result: McpToolCallResult | undefined): string[] {
+  if (!result?.content) return [];
+  const urls: string[] = [];
+  for (const block of result.content) {
+    if (
+      block.type === "image"
+      && typeof block.mimeType === "string"
+      && SAFE_IMAGE_MIMES.has(block.mimeType)
+      && typeof block.data === "string"
+      && /^[A-Za-z0-9+/=]+$/.test(block.data)
+    ) {
+      urls.push(`data:${block.mimeType};base64,${block.data}`);
+    }
+  }
+  return urls;
 }
 
 export function useHouseMcpApp(options: UseHouseMcpAppOptions): HouseMcpAppHandle {

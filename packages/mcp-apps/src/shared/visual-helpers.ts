@@ -17,6 +17,15 @@ export interface HouseVisualGameCard {
   cast: HouseVisualPlayer[];
 }
 
+export interface HouseVisualMomentMeta {
+  chapterLabel?: string;
+  roundLabel?: string;
+  phase?: string;
+  roomName?: string;
+  subtypeLabel?: string;
+  summary?: string;
+}
+
 export interface HouseVisualsMeta {
   schemaVersion: 1;
   gameKind?: "influence" | "werewolf";
@@ -24,6 +33,9 @@ export interface HouseVisualsMeta {
   backdropUrl?: string;
   players?: Record<string, HouseVisualPlayer>;
   games?: Record<string, HouseVisualGameCard>;
+  sceneImages?: Record<string, string>;
+  versionImages?: Record<string, string>;
+  moments?: Record<string, HouseVisualMomentMeta>;
 }
 
 const HOUSE_AGENT_ACCENTS = [
@@ -132,6 +144,42 @@ export function parseHouseVisualsMeta(meta: unknown): HouseVisualsMeta | undefin
     }
   }
 
+  const sceneImagesRec = asRecord(hv.sceneImages);
+  const sceneImages: Record<string, string> = {};
+  if (sceneImagesRec) {
+    for (const [key, val] of Object.entries(sceneImagesRec)) {
+      const url = asString(val);
+      if (url) sceneImages[key] = url;
+    }
+  }
+
+  const versionImagesRec = asRecord(hv.versionImages);
+  const versionImages: Record<string, string> = {};
+  if (versionImagesRec) {
+    for (const [key, val] of Object.entries(versionImagesRec)) {
+      const url = asString(val);
+      if (url) versionImages[key] = url;
+    }
+  }
+
+  const momentsRec = asRecord(hv.moments);
+  const moments: Record<string, HouseVisualMomentMeta> = {};
+  if (momentsRec) {
+    for (const [key, val] of Object.entries(momentsRec)) {
+      const m = asRecord(val);
+      if (!m) continue;
+      const entry: HouseVisualMomentMeta = {
+        ...(asString(m.chapterLabel) ? { chapterLabel: asString(m.chapterLabel) } : {}),
+        ...(asString(m.roundLabel) ? { roundLabel: asString(m.roundLabel) } : {}),
+        ...(asString(m.phase) ? { phase: asString(m.phase) } : {}),
+        ...(asString(m.roomName) ? { roomName: asString(m.roomName) } : {}),
+        ...(asString(m.subtypeLabel) ? { subtypeLabel: asString(m.subtypeLabel) } : {}),
+        ...(asString(m.summary) ? { summary: asString(m.summary) } : {}),
+      };
+      if (Object.keys(entry).length > 0) moments[key] = entry;
+    }
+  }
+
   const rawKind = asString(hv.gameKind);
   const gameKind = rawKind === "werewolf" ? "werewolf" : rawKind === "influence" ? "influence" : undefined;
 
@@ -142,6 +190,9 @@ export function parseHouseVisualsMeta(meta: unknown): HouseVisualsMeta | undefin
     ...(asString(hv.backdropUrl) ? { backdropUrl: asString(hv.backdropUrl) } : {}),
     ...(Object.keys(players).length > 0 ? { players } : {}),
     ...(Object.keys(games).length > 0 ? { games } : {}),
+    ...(Object.keys(sceneImages).length > 0 ? { sceneImages } : {}),
+    ...(Object.keys(versionImages).length > 0 ? { versionImages } : {}),
+    ...(Object.keys(moments).length > 0 ? { moments } : {}),
   };
 }
 
