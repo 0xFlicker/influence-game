@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { eq, gt } from "drizzle-orm";
+import { asc, eq, gt } from "drizzle-orm";
 import { completedWerewolfResultsFixture } from "@influence/engine/fixtures/werewolf-results";
 import { schema } from "../db/index.js";
 import { setupTestDB } from "./test-utils.js";
@@ -107,7 +107,7 @@ test("post-outcome stop pauses both games and preserves the result and committed
   expect(response.status).toBe(200);
   expect(await response.json()).toMatchObject({ status: "suspended", reasonCode: "retrospective_paused" });
   expect(await readHouseGameResults(db, influence)).toMatchObject({ ok: true, results: { summary: { winner: { id: "atlas" } } } });
-  expect((await db.select().from(schema.gameEvents)).at(-1)?.sequence).toBe(winner.sequence);
+  expect((await db.select().from(schema.gameEvents).orderBy(asc(schema.gameEvents.sequence))).at(-1)?.sequence).toBe(winner.sequence);
   expect((await db.select().from(schema.games).where(eq(schema.games.id, influence)))[0]?.endedAt).toBeNull();
   const wolf = "pause-wolf", events = await completedWerewolfResultsFixture("village", wolf), outcome = events.find(event => event.type === "werewolf.completed")!;
   await db.insert(schema.games).values({ id: wolf, slug: wolf, gameKind: "werewolf", status: "in_progress", config: '{"visibility":"public"}' });
@@ -116,6 +116,6 @@ test("post-outcome stop pauses both games and preserves the result and committed
   expect(stopped.status).toBe(200);
   expect(await stopped.json()).toMatchObject({ status: "suspended" });
   expect(await readHouseGameResults(db, wolf)).toMatchObject({ ok: true, game: { status: "suspended" } });
-  expect((await db.select().from(schema.werewolfEvents)).at(-1)?.sequence).toBe(outcome.sequence);
+  expect((await db.select().from(schema.werewolfEvents).orderBy(asc(schema.werewolfEvents.sequence))).at(-1)?.sequence).toBe(outcome.sequence);
   expect((await db.select().from(schema.games).where(eq(schema.games.id, wolf)))[0]?.endedAt).toBeNull();
 });

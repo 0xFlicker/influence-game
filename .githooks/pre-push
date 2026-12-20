@@ -150,15 +150,29 @@ verified_oid="$head_oid"
 record_cache() {
   local lane="$1"
   mkdir -p "$(dirname "$cache_file")"
-  touch "$cache_file"
-  if ! grep -Fqx "${verified_oid} ${lane}" "$cache_file"; then
-    printf '%s %s\n' "$verified_oid" "$lane" >> "$cache_file"
-    # Keep the cache file bounded.
-    local line_count
-    line_count="$(wc -l < "$cache_file" | tr -d ' ')"
-    if [ "$line_count" -gt 200 ]; then
-      tail -n 200 "$cache_file" > "${cache_file}.tmp" && mv "${cache_file}.tmp" "$cache_file"
-    fi
+  # Use an OS-enforced advisory file lock (fcntl.flock) so concurrent worktree
+  # pushes never lose records during append+trim and crashed holders never leave
+  # stale locks behind.
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$cache_file" "$verified_oid" "$lane" <<'PY'
+import fcntl, os, sys
+cache_path, oid, lane = sys.argv[1], sys.argv[2], sys.argv[3]
+entry = f"{oid} {lane}"
+lock_path = f"{cache_path}.lock"
+with open(lock_path, "a+", encoding="utf-8") as lock_file:
+    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+    lines = []
+    if os.path.exists(cache_path):
+        with open(cache_path, "r", encoding="utf-8") as existing:
+            lines = [line.rstrip("\n") for line in existing if line.strip()]
+    if entry not in lines:
+        lines.append(entry)
+    lines = lines[-200:]
+    tmp_path = f"{cache_path}.tmp.{os.getpid()}"
+    with open(tmp_path, "w", encoding="utf-8") as out:
+        out.write("\n".join(lines) + "\n")
+    os.replace(tmp_path, cache_path)
+PY
   fi
 }
 

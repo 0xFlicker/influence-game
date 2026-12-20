@@ -11,6 +11,10 @@ import {
   type ExplorerViewKind,
 } from "../shared/data-helpers.js";
 import { parseHouseVisualsMeta, type HouseVisualsMeta } from "../shared/visual-helpers.js";
+import {
+  HouseWakeActivity,
+  type HouseWakeThresholds,
+} from "../shared/HouseWakeActivity.js";
 import type { ExplorerNav, ReplayHandoffOptions } from "./types.js";
 import { GamesCatalogView } from "./views/GamesCatalogView.js";
 import { ReplayView } from "./views/ReplayView.js";
@@ -51,7 +55,15 @@ function resolveInjectedWebOrigin(): string {
   return meta && /^https?:\/\//i.test(meta) ? meta.replace(/\/+$/, "") : DEFAULT_WEB_ORIGIN;
 }
 
-export function ExplorerApp() {
+export interface ExplorerAppProps {
+  useMcpApp?: typeof useHouseMcpApp;
+  wakeThresholds?: HouseWakeThresholds;
+}
+
+export function ExplorerApp({
+  useMcpApp = useHouseMcpApp,
+  wakeThresholds,
+}: ExplorerAppProps = {}) {
   const webOrigin = useMemo(resolveInjectedWebOrigin, []);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [loadingLabel, setLoadingLabel] = useState<string | null>("Connecting to The House…");
@@ -83,7 +95,7 @@ export function ExplorerApp() {
     setHistory(prev => (replace || prev.length === 0 ? [entry] : [...prev.slice(-15), entry]));
   }, []);
 
-  const mcp = useHouseMcpApp({
+  const mcp = useMcpApp({
     appName: "The House Explorer",
     onToolInput: () => {
       setLoadingLabel("Loading House data…");
@@ -253,12 +265,27 @@ export function ExplorerApp() {
     [mcp, runTool, pushResult, webOrigin, current?.visuals],
   );
 
+  const activeLoadingLabel = mcp.connectionError ? null : loadingLabel;
+
   const renderCurrentView = () => {
     if (!current) {
+      if (activeLoadingLabel) {
+        return (
+          <div className="empty-state empty-state-loading">
+            <HouseWakeActivity
+              variant="panel"
+              label={activeLoadingLabel}
+              thresholds={wakeThresholds}
+            />
+          </div>
+        );
+      }
       return (
         <div className="empty-state">
           <span className="brand-mark">The House</span>
-          <p className="muted">{loadingLabel ?? "Ready for House game data."}</p>
+          <p className="muted">
+            {mcp.connectionError ? "Unable to connect to the MCP host." : "Ready for House game data."}
+          </p>
         </div>
       );
     }
@@ -378,8 +405,12 @@ export function ExplorerApp() {
         ) : null}
         {errorMessage ? <div className="banner banner-error">{errorMessage}</div> : null}
         {notice ? <div className="banner banner-info">{notice}</div> : null}
-        {loadingLabel && current ? (
-          <div className="subtle" role="status">{loadingLabel}</div>
+        {activeLoadingLabel && current ? (
+          <HouseWakeActivity
+            variant="inline"
+            label={activeLoadingLabel}
+            thresholds={wakeThresholds}
+          />
         ) : null}
         {renderCurrentView()}
       </main>

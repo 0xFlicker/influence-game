@@ -24,7 +24,7 @@ const TEST_DATABASE_URL =
   process.env.TEST_DATABASE_URL ??
   "postgresql://influence:influence@127.0.0.1:54320/influence_test";
 
-let migrated = false;
+let migrated = process.env.INFLUENCE_TEST_DB_PREMIGRATED === "1";
 
 const TEST_DB_LOCK_NAMESPACE = 0x494e464c; // "INFL"
 const DEFAULT_TEST_DB_LOCK_ID = 0x54455354; // "TEST"
@@ -84,8 +84,10 @@ async function createTestDatabaseProcessLock(): Promise<TestDbLockLease> {
 
 /**
  * Set up a test database connection.
- * Serializes Bun processes with a PostgreSQL session advisory lock, runs migrations
- * once per process, then truncates all Influence tables for isolation.
+ * Serializes Bun processes with a PostgreSQL session advisory lock (unless already
+ * exclusively leased by the isolated shard runner), runs migrations once per process
+ * (unless pre-migrated from the cached template database), then resets all dirty
+ * Influence tables for isolation.
  */
 export async function setupTestDB(): Promise<DrizzleDB> {
   await acquireTestDatabaseProcessLock();
@@ -103,11 +105,7 @@ export async function setupTestDB(): Promise<DrizzleDB> {
     migrated = true;
   }
   const db = createDB(TEST_DATABASE_URL);
-  await truncateAll(db);
-  await db.insert(schema.inferencePlans).values([
-    {id:'free',name:'Free',policy:{text:100,image:25,renewal:'none',textBurst:5,imageDaily:5,textConcurrency:1,imageConcurrency:1}},
-    {id:'faf',name:'Friends and Family',policy:{text:100,image:25,renewal:'monthly',textBurst:5,imageDaily:5,textConcurrency:1,imageConcurrency:1}},
-  ]);
+  await resetAndSeedTestDB(db);
   return db;
 }
 
@@ -117,9 +115,79 @@ const INFLUENCE_TABLES = Object.values(schema)
   .filter((value) => is(value, PgTable))
   .map((table) => getTableName(table));
 
-async function truncateAll(db: DrizzleDB): Promise<void> {
-  const tableList = INFLUENCE_TABLES.map((t) => `"${t}"`).join(", ");
-  await db.execute(sql.raw(`TRUNCATE TABLE ${tableList} CASCADE`));
+const NON_PLAN_INFLUENCE_TABLES_SQL_ARRAY = INFLUENCE_TABLES
+  .filter((name) => name !== "inference_plans")
+  .map((name) => `'${name.replaceAll("'", "''")}'`)
+  .join(", ");
+
+const DEFAULT_FREE_PLAN_POLICY =
+  '{"text":100,"image":25,"renewal":"none","textBurst":5,"imageDaily":5,"textConcurrency":1,"imageConcurrency":1}';
+const DEFAULT_FAF_PLAN_POLICY =
+  '{"text":100,"image":25,"renewal":"monthly","textBurst":5,"imageDaily":5,"textConcurrency":1,"imageConcurrency":1}';
+
+const RESET_AND_SEED_SQL = sql.raw(`
+DO $influence_reset$
+DECLARE
+  tbl text;
+  has_row boolean;
+  dirty text[] := ARRAY[]::text[];
+  used_replica_delete boolean := false;
+  plans_clean boolean := false;
+BEGIN
+  PERFORM set_config('client_min_messages', 'warning', true);
+
+  BEGIN
+    PERFORM set_config('session_replication_role', 'replica', true);
+    used_replica_delete := true;
+  EXCEPTION WHEN insufficient_privilege THEN
+    used_replica_delete := false;
+  END;
+
+  IF used_replica_delete THEN
+    FOREACH tbl IN ARRAY ARRAY[${NON_PLAN_INFLUENCE_TABLES_SQL_ARRAY}] LOOP
+      EXECUTE format('SELECT EXISTS (SELECT 1 FROM public.%I LIMIT 1)', tbl) INTO has_row;
+      IF has_row THEN
+        EXECUTE format('DELETE FROM public.%I', tbl);
+      END IF;
+    END LOOP;
+    PERFORM set_config('session_replication_role', 'origin', true);
+  ELSE
+    FOREACH tbl IN ARRAY ARRAY[${NON_PLAN_INFLUENCE_TABLES_SQL_ARRAY}] LOOP
+      EXECUTE format('SELECT EXISTS (SELECT 1 FROM public.%I LIMIT 1)', tbl) INTO has_row;
+      IF has_row THEN
+        dirty := array_append(dirty, format('public.%I', tbl));
+      END IF;
+    END LOOP;
+    IF array_length(dirty, 1) > 0 THEN
+      EXECUTE 'TRUNCATE TABLE ' || array_to_string(dirty, ', ') || ' CASCADE';
+    END IF;
+  END IF;
+
+  SELECT
+    count(*) = 2
+    AND bool_or(id = 'free' AND name = 'Free' AND version = 1 AND policy = '${DEFAULT_FREE_PLAN_POLICY}'::jsonb)
+    AND bool_or(id = 'faf' AND name = 'Friends and Family' AND version = 1 AND policy = '${DEFAULT_FAF_PLAN_POLICY}'::jsonb)
+  INTO plans_clean
+  FROM public.inference_plans;
+
+  IF NOT COALESCE(plans_clean, false) THEN
+    IF used_replica_delete THEN
+      PERFORM set_config('session_replication_role', 'replica', true);
+      DELETE FROM public.inference_plans;
+      PERFORM set_config('session_replication_role', 'origin', true);
+    ELSE
+      TRUNCATE TABLE public.inference_plans CASCADE;
+    END IF;
+    INSERT INTO public.inference_plans (id, name, policy)
+    VALUES
+      ('free', 'Free', '${DEFAULT_FREE_PLAN_POLICY}'::jsonb),
+      ('faf', 'Friends and Family', '${DEFAULT_FAF_PLAN_POLICY}'::jsonb);
+  END IF;
+END $influence_reset$;
+`);
+
+async function resetAndSeedTestDB(db: DrizzleDB): Promise<void> {
+  await db.execute(RESET_AND_SEED_SQL);
   invalidateInfluenceProductionSnapshotCache();
   invalidateWerewolfProductionSnapshotCache();
   clearAudioClipAuthCache();

@@ -71,6 +71,27 @@ import type {
 } from "../db/schema.js";
 import { resolveToolHouseVisuals } from "./visual-meta.js";
 import {
+  buildWatchGameReplayFeaturedResponse,
+  buildWatchGameReplayGameResponse,
+  buildWatchGameReplayRecentGames,
+  tryZeroWakeListPublicGames,
+  tryZeroWakeListSeasons,
+  tryZeroWakeProducerGameBrief,
+  tryZeroWakeProducerGameTurningPoints,
+  tryZeroWakeProducerJuryBreakdown,
+  tryZeroWakeProducerPlayerGameSummary,
+  tryZeroWakeReadGameCuts,
+  tryZeroWakeReadGameResults,
+  tryZeroWakeReadGameRetrospective,
+  tryZeroWakeReadPlayerProfile,
+  tryZeroWakeReadSeasonGameReceipts,
+  tryZeroWakeReadSeasonStandings,
+  tryZeroWakeWatchGameReplay,
+  type WatchGameReplayArgs,
+  type ZeroWakeMcpReadOptions,
+} from "./zero-wake-reads.js";
+import type { PublicProjectionStore } from "../services/public-read-projections.js";
+import {
   INFLUENCE_MCP_APP_MIME_TYPE,
   INFLUENCE_MCP_APP_RESOURCE_URI,
   INFLUENCE_MCP_PLAYBACK_RESOURCE_URI,
@@ -248,11 +269,15 @@ const ZERO_DB_MCP_TOOLS = new Set<string>([
 
 export interface ProductionGameMcpServerOptions {
   ensureDatabaseReady?: () => Promise<unknown>;
+  publicProjectionStore?: PublicProjectionStore;
+  now?: () => Date;
 }
 
 export class ProductionGameMcpJsonRpcServer {
   private readonly ownerLearning: OwnerLearningMcpAdapter | null;
   private readonly ensureDatabaseReady?: () => Promise<unknown>;
+  private readonly publicProjectionStore?: PublicProjectionStore;
+  private readonly now?: () => Date;
 
   constructor(
     private readonly readModel: ProductionGameMcpReadModel,
@@ -263,11 +288,20 @@ export class ProductionGameMcpJsonRpcServer {
     options?: ProductionGameMcpServerOptions,
   ) {
     this.ensureDatabaseReady = options?.ensureDatabaseReady;
+    this.publicProjectionStore = options?.publicProjectionStore;
+    this.now = options?.now;
     this.ownerLearning = db
       ? new OwnerLearningMcpAdapter(db, ownerLearningDependencies ?? {
           generationEnabled: ownerLearningGenerationEnabled(),
         })
       : null;
+  }
+
+  private zeroWakeOptions(): ZeroWakeMcpReadOptions {
+    return {
+      ...(this.publicProjectionStore ? { store: this.publicProjectionStore } : {}),
+      ...(this.now ? { now: this.now } : {}),
+    };
   }
 
   async handle(
@@ -297,6 +331,7 @@ export class ProductionGameMcpJsonRpcServer {
         auth,
         toolName,
       );
+      const requestState = { usedDatabase: false };
       const result = await this.route(
         request.method,
         request.params,
@@ -304,6 +339,7 @@ export class ProductionGameMcpJsonRpcServer {
         eligibility,
         toolName,
         request.id ?? null,
+        requestState,
       );
       if (request.method === "tools/call" && toolName && eligibility) {
         const descriptor = productionGameMcpTools(auth, eligibility).find(tool => tool.name === toolName);
@@ -315,7 +351,11 @@ export class ProductionGameMcpJsonRpcServer {
             toolName,
             callArgs,
             resultRecord.structuredContent,
-            { db: ZERO_DB_MCP_TOOLS.has(toolName) ? undefined : this.db },
+            {
+              ...(this.publicProjectionStore ? { store: this.publicProjectionStore } : {}),
+              ...(this.now ? { now: this.now } : {}),
+              db: !requestState.usedDatabase || ZERO_DB_MCP_TOOLS.has(toolName) ? undefined : this.db,
+            },
           );
           if (houseVisuals) {
             const existingMeta = asRecord(resultRecord._meta);
@@ -361,7 +401,12 @@ export class ProductionGameMcpJsonRpcServer {
     eligibility: GameMcpEligibilitySnapshot | null | undefined,
     toolName: GameMcpToolName | undefined,
     requestId: string | number | null,
+    requestState: { usedDatabase: boolean },
   ): Promise<unknown> {
+    const wakeDb = async () => {
+      requestState.usedDatabase = true;
+      await this.ensureDatabaseReady?.();
+    };
     const isProducer = hasScope(auth, "producer");
     if (method === "ping") {
       return {};
@@ -457,7 +502,20 @@ export class ProductionGameMcpJsonRpcServer {
         throw new Error(`Unknown resource URI: ${uri}`);
       }
       requireAnyScope(auth, ["games:read", "producer"]);
-      await this.ensureDatabaseReady?.();
+      const zeroWakeGames = await tryZeroWakeListPublicGames(
+        { collection: "public", limit: 20 },
+        this.zeroWakeOptions(),
+      );
+      if (zeroWakeGames) {
+        return {
+          contents: [{
+            uri,
+            mimeType: "application/json",
+            text: JSON.stringify(zeroWakeGames, null, 2),
+          }],
+        };
+      }
+      await wakeDb();
       return {
         contents: [{
           uri,
@@ -497,15 +555,228 @@ export class ProductionGameMcpJsonRpcServer {
         throw new Error("Unknown or unauthorized MCP tool");
       }
 
-      if (!ZERO_DB_MCP_TOOLS.has(name)) {
-        await this.ensureDatabaseReady?.();
-      }
-
       const activeProducer = hasActiveProducerAccess(auth, eligibility);
       const effectiveAccess: GameMcpAuthContext =
         activeProducer || auth.authProfile === "subject"
           ? auth
           : { ...auth, authProfile: "subject" };
+
+      if (isHouseTool(name)) {
+        try {
+          validateHouseInput(name, request.arguments ?? {});
+          let value: unknown;
+          if (name === "get_rules") {
+            value = getGameMcpRules(args.gameKind as "influence" | "werewolf");
+          } else if (name === "search_rules") {
+            value = searchGameMcpRules({
+              gameKind: args.gameKind as "influence" | "werewolf",
+              query: requiredString(args, "query"),
+              limit: optionalNumber(args, "limit"),
+            });
+          } else if (name === "list_archetypes") {
+            value = listGameMcpArchetypes({
+              includeStrategyHints: optionalBoolean(args, "includeStrategyHints"),
+              includeHouseOnly: optionalBoolean(args, "includeHouseOnly"),
+            });
+          } else if (name === "list_games") {
+            const limit = optionalNumber(args, "limit");
+            const collection = args.collection as HouseCollection | undefined;
+            const gameKind = args.gameKind as "influence" | "werewolf" | undefined;
+            const filters = {
+              cursor: optionalString(args, "cursor"),
+              status: optionalString(args, "status") as GameStatus | undefined,
+              seasonId: optionalString(args, "seasonId"),
+              trackType: optionalString(args, "trackType") as TrackType | undefined,
+              formatId: optionalString(args, "formatId"),
+              visibility: optionalString(args, "visibility") as HouseGameVisibility | undefined,
+              createdAfter: optionalString(args, "createdAfter"),
+              createdBefore: optionalString(args, "createdBefore"),
+            };
+            const zeroWake = await tryZeroWakeListPublicGames(
+              { limit, collection, gameKind, ...filters },
+              this.zeroWakeOptions(),
+            );
+            if (zeroWake) {
+              value = zeroWake;
+            } else {
+              await wakeDb();
+              value = await this.readModel.listGames(
+                effectiveAccess,
+                limit,
+                collection,
+                gameKind,
+                filters,
+              );
+            }
+          } else if (name === "read_game_results") {
+            const gameIdOrSlug = requiredString(args, "gameIdOrSlug");
+            const zeroWake = await tryZeroWakeReadGameResults(gameIdOrSlug, this.zeroWakeOptions());
+            if (zeroWake) {
+              value = zeroWake;
+            } else {
+              await wakeDb();
+              value = await readHouseInspectionResults(
+                this.requireManagementDb(),
+                gameIdOrSlug,
+                { includeHidden: activeProducer },
+              );
+            }
+          } else if (name === "read_game_cuts") {
+            const gameIdOrSlug = requiredString(args, "gameIdOrSlug");
+            const audience = optionalString(args, "audience");
+            const zeroWake = await tryZeroWakeReadGameCuts(
+              gameIdOrSlug,
+              audience,
+              this.zeroWakeOptions(),
+            );
+            if (zeroWake.hit) {
+              if (!zeroWake.value) {
+                throw new HouseInspectionError("not_accessible", "Game or Cut audience is unavailable");
+              }
+              value = zeroWake.value;
+            } else {
+              await wakeDb();
+              value = await readHouseCuts(this.requireManagementDb(), gameIdOrSlug, audience);
+              if (!value) throw new HouseInspectionError("not_accessible", "Game or Cut audience is unavailable");
+            }
+          } else if (name === "read_game_retrospective") {
+            const input = args as unknown as RetrospectiveReadInput;
+            const zeroWake = await tryZeroWakeReadGameRetrospective(input, this.zeroWakeOptions());
+            if (zeroWake) {
+              value = zeroWake;
+            } else {
+              await wakeDb();
+              value = await readHouseGameRetrospective(this.requireManagementDb(), input);
+            }
+          } else if (name === "read_game") {
+            await wakeDb();
+            value = await readHouseGame(this.requireManagementDb(), args as unknown as HouseInspectionInput);
+          } else if (name === "read_game_thinking") {
+            await wakeDb();
+            const verifyLiveProducerRole = hasScope(auth, "producer");
+            const verifyLiveCompetitionAccess = hasScope(auth, "competitions:read");
+            value = await readHouseGameThinking(
+              this.requireManagementDb(),
+              args as unknown as HouseThinkingInput,
+              verifyLiveProducerRole || verifyLiveCompetitionAccess
+                ? { userId: auth.userId, verifyLiveProducerRole, verifyLiveCompetitionAccess }
+                : undefined,
+            );
+          } else if (name === "read_game_audio") {
+            await wakeDb();
+            value = await readHouseGameAudio(this.requireManagementDb(), args as unknown as HouseAudioInput);
+          } else {
+            await wakeDb();
+            value = await resumeHouseGameRetrospective(this.requireManagementDb(), args as unknown as HouseRetrospectiveResumeInput, auth.userId);
+          }
+          return houseContent(name, value, name === "read_game_thinking" ? thinkingFollowUp(value as HouseThinkingRead, args as unknown as HouseThinkingInput) : undefined);
+        } catch (error) {
+          if (error instanceof HouseInspectionError) return houseContent(name, { schemaVersion: 1, status: error.code, message: error.message });
+          throw error;
+        }
+      }
+      if (name === "list_agent_voices") {
+        requireScopes(auth, ["agents:read"]);
+        return content({ voices: PLAYER_VOICES.map(voice => ({ ...voice, samplePath: voiceSamplePath(voice) })) });
+      }
+      if (name === "watch_game_replay") {
+        requireAnyScope(auth, ["games:read", "producer"]);
+        return await this.executeWatchGameReplay(auth, args, wakeDb);
+      }
+      if (name === "list_seasons") {
+        requireAnyScope(auth, ["games:read", "producer"]);
+        const zeroWake = await tryZeroWakeListSeasons(this.zeroWakeOptions());
+        if (zeroWake) return content(zeroWake);
+        await wakeDb();
+        return content(await this.readModel.listSeasons());
+      }
+      if (name === "read_player_profile") {
+        requireAnyScope(auth, ["games:read", "producer"]);
+        const input = parsePublicPlayerProfileToolInput(request.arguments);
+        const zeroWake = await tryZeroWakeReadPlayerProfile(input.identifier, this.zeroWakeOptions());
+        if (zeroWake) return publicPlayerProfileContent(zeroWake);
+        await wakeDb();
+        return publicPlayerProfileContent(
+          await this.readModel.readPlayerProfile(input.identifier),
+        );
+      }
+      if (name === "read_season_standings") {
+        requireAnyScope(auth, ["games:read", "producer"]);
+        const seasonIdOrSlug = requiredString(args, "seasonIdOrSlug");
+        const zeroWake = await tryZeroWakeReadSeasonStandings(seasonIdOrSlug, this.zeroWakeOptions());
+        if (zeroWake) return content(zeroWake);
+        await wakeDb();
+        return content(await this.readModel.readSeason(seasonIdOrSlug));
+      }
+      if (name === "read_season_game_receipts") {
+        requireAnyScope(auth, ["games:read", "producer"]);
+        const seasonIdOrSlug = requiredString(args, "seasonIdOrSlug");
+        const gameIdOrSlug = requiredString(args, "gameIdOrSlug");
+        const zeroWake = await tryZeroWakeReadSeasonGameReceipts(
+          seasonIdOrSlug,
+          gameIdOrSlug,
+          this.zeroWakeOptions(),
+        );
+        if (zeroWake) return content(zeroWake);
+        await wakeDb();
+        return content(await this.readModel.readSeasonGameReceipts(
+          seasonIdOrSlug,
+          gameIdOrSlug,
+          { includeHidden: activeProducer },
+        ));
+      }
+      if (name === "read_game_brief") {
+        requireAnyScope(auth, ["games:read", "producer"]);
+        const parsed = postgameArgs(args);
+        const zeroWake = await tryZeroWakeProducerGameBrief(
+          effectiveAccess.authProfile,
+          parsed,
+          this.zeroWakeOptions(),
+        );
+        if (zeroWake) return postgameContent(zeroWake);
+        await wakeDb();
+        return postgameContent(await this.readModel.readGameBrief(parsed, effectiveAccess));
+      }
+      if (name === "read_jury_breakdown") {
+        requireAnyScope(auth, ["games:read", "producer"]);
+        const parsed = postgameArgs(args, { allowDetailLevel: false });
+        const zeroWake = await tryZeroWakeProducerJuryBreakdown(
+          effectiveAccess.authProfile,
+          parsed,
+          this.zeroWakeOptions(),
+        );
+        if (zeroWake) return postgameContent(zeroWake);
+        await wakeDb();
+        return postgameContent(await this.readModel.readJuryBreakdown(parsed, effectiveAccess));
+      }
+      if (name === "read_player_game_summary") {
+        requireAnyScope(auth, ["games:read", "producer"]);
+        const parsed = playerGameSummaryArgs(args);
+        const zeroWake = await tryZeroWakeProducerPlayerGameSummary(
+          effectiveAccess.authProfile,
+          parsed,
+          this.zeroWakeOptions(),
+        );
+        if (zeroWake) return postgameContent(zeroWake);
+        await wakeDb();
+        return postgameContent(await this.readModel.readPlayerGameSummary(parsed, effectiveAccess));
+      }
+      if (name === "read_game_turning_points") {
+        requireAnyScope(auth, ["games:read", "producer"]);
+        const parsed = postgameArgs(args, { allowDetailLevel: false });
+        const zeroWake = await tryZeroWakeProducerGameTurningPoints(
+          effectiveAccess.authProfile,
+          parsed,
+          this.zeroWakeOptions(),
+        );
+        if (zeroWake) return postgameContent(zeroWake);
+        await wakeDb();
+        return postgameContent(await this.readModel.readGameTurningPoints(parsed, effectiveAccess));
+      }
+
+      if (!ZERO_DB_MCP_TOOLS.has(name)) {
+        await wakeDb();
+      }
 
       if (isPuzzlerTool(name)) return (await import("./puzzler-actions")).executePuzzlerTool(this.requireManagementDb(), auth.userId, name, request.arguments);
       if ((editorialToolNames as readonly string[]).includes(name)) {
@@ -517,103 +788,9 @@ export class ProductionGameMcpJsonRpcServer {
       if ((productionMediaToolNames as readonly string[]).includes(name)) {
         return executeProductionMedia(this.requireManagementDb(), auth.userId, name as ProductionMediaToolName, request.arguments);
       }
-      if (isHouseTool(name)) {
-        try {
-          validateHouseInput(name,request.arguments ?? {});
-          let value:unknown;
-          if(name === "list_games") {
-            value = await this.readModel.listGames(
-              effectiveAccess,
-              optionalNumber(args, "limit"),
-              args.collection as HouseCollection | undefined,
-              args.gameKind as "influence" | "werewolf" | undefined,
-              {
-                cursor: optionalString(args, "cursor"),
-                status: optionalString(args, "status") as GameStatus | undefined,
-                seasonId: optionalString(args, "seasonId"),
-                trackType: optionalString(args, "trackType") as TrackType | undefined,
-                formatId: optionalString(args, "formatId"),
-                visibility: optionalString(args, "visibility") as HouseGameVisibility | undefined,
-                createdAfter: optionalString(args, "createdAfter"),
-                createdBefore: optionalString(args, "createdBefore"),
-              },
-            );
-          }
-          else if(name === "read_game") value=await readHouseGame(this.requireManagementDb(),args as unknown as HouseInspectionInput);
-          else if(name === "read_game_thinking") {
-            const verifyLiveProducerRole = hasScope(auth, "producer");
-            const verifyLiveCompetitionAccess = hasScope(auth, "competitions:read");
-            value = await readHouseGameThinking(
-              this.requireManagementDb(),
-              args as unknown as HouseThinkingInput,
-              verifyLiveProducerRole || verifyLiveCompetitionAccess
-                ? { userId: auth.userId, verifyLiveProducerRole, verifyLiveCompetitionAccess }
-                : undefined,
-            );
-          }
-          else if(name === "read_game_audio") value=await readHouseGameAudio(this.requireManagementDb(),args as unknown as HouseAudioInput);
-          else if(name === "read_game_cuts") {
-            value = await readHouseCuts(this.requireManagementDb(), requiredString(args,"gameIdOrSlug"), optionalString(args,"audience"));
-            if (!value) throw new HouseInspectionError("not_accessible", "Game or Cut audience is unavailable");
-          }
-          else if(name === "read_game_results") value=await readHouseInspectionResults(this.requireManagementDb(),requiredString(args,"gameIdOrSlug"),{includeHidden:activeProducer});
-          else if(name === "read_game_retrospective") value=await readHouseGameRetrospective(this.requireManagementDb(),args as unknown as RetrospectiveReadInput);
-          else if(name === "resume_game_retrospective") value=await resumeHouseGameRetrospective(this.requireManagementDb(),args as unknown as HouseRetrospectiveResumeInput,auth.userId);
-          else if(name === "get_rules") value=getGameMcpRules(args.gameKind as "influence"|"werewolf");
-          else if(name === "search_rules") value=searchGameMcpRules({gameKind:args.gameKind as "influence"|"werewolf",query:requiredString(args,"query"),limit:optionalNumber(args,"limit")});
-          else value=listGameMcpArchetypes({includeStrategyHints:optionalBoolean(args,"includeStrategyHints"),includeHouseOnly:optionalBoolean(args,"includeHouseOnly")});
-          return houseContent(name,value,name === "read_game_thinking" ? thinkingFollowUp(value as HouseThinkingRead,args as unknown as HouseThinkingInput) : undefined);
-        } catch(error) {
-          if(error instanceof HouseInspectionError) return houseContent(name,{schemaVersion:1,status:error.code,message:error.message});
-          throw error;
-        }
-      }
-      if (name === "watch_game_replay") {
-        requireAnyScope(auth, ["games:read", "producer"]);
-        return await this.executeWatchGameReplay(auth, args);
-      }
-      if (name === "list_seasons") {
-        requireAnyScope(auth, ["games:read", "producer"]);
-        return content(await this.readModel.listSeasons());
-      }
-      if (name === "read_player_profile") {
-        requireAnyScope(auth, ["games:read", "producer"]);
-        const input = parsePublicPlayerProfileToolInput(request.arguments);
-        return publicPlayerProfileContent(
-          await this.readModel.readPlayerProfile(input.identifier),
-        );
-      }
-      if (name === "read_season_standings") {
-        requireAnyScope(auth, ["games:read", "producer"]);
-        return content(await this.readModel.readSeason(requiredString(args, "seasonIdOrSlug")));
-      }
-      if (name === "read_season_game_receipts") {
-        requireAnyScope(auth, ["games:read", "producer"]);
-        return content(await this.readModel.readSeasonGameReceipts(
-          requiredString(args, "seasonIdOrSlug"),
-          requiredString(args, "gameIdOrSlug"),
-          { includeHidden: activeProducer },
-        ));
-      }
       if (name === "list_agent_games") {
         requireAnyScope(auth, ["games:read", "producer"]);
         return postgameContent(await this.readModel.listAgentGames(agentGamesArgs(args), auth));
-      }
-      if (name === "read_game_brief") {
-        requireAnyScope(auth, ["games:read", "producer"]);
-        return postgameContent(await this.readModel.readGameBrief(postgameArgs(args), auth));
-      }
-      if (name === "read_jury_breakdown") {
-        requireAnyScope(auth, ["games:read", "producer"]);
-        return postgameContent(await this.readModel.readJuryBreakdown(postgameArgs(args, { allowDetailLevel: false }), auth));
-      }
-      if (name === "read_player_game_summary") {
-        requireAnyScope(auth, ["games:read", "producer"]);
-        return postgameContent(await this.readModel.readPlayerGameSummary(playerGameSummaryArgs(args), auth));
-      }
-      if (name === "read_game_turning_points") {
-        requireAnyScope(auth, ["games:read", "producer"]);
-        return postgameContent(await this.readModel.readGameTurningPoints(postgameArgs(args, { allowDetailLevel: false }), auth));
       }
       if (name === "read_projection") {
         requireAnyScope(auth, ["games:read", "producer"]);
@@ -816,7 +993,6 @@ export class ProductionGameMcpJsonRpcServer {
       if(name === "read_agent_artwork") {requireScopes(auth,["agents:read"]);return content(deliverCharacterReferenceJob(await readCharacterReference(this.requireManagementDb(),auth.userId,requiredString(args,"requestId"))));}
       if(name === "retry_agent_artwork") {requireScopes(auth,["agents:read","agents:write"]);return content(deliverCharacterReferenceJob(await retryCharacterReference(this.requireManagementDb(),auth.userId,requiredString(args,"requestId"))));}
       if(name === "decide_agent_artwork") {requireScopes(auth,["agents:read","agents:write"]);if(args.decision!=="selected"&&args.decision!=="discarded")throw new Error("Choose selected or discarded");await decideCharacterReference(this.requireManagementDb(),auth.userId,requiredString(args,"requestId"),args.decision);return content({ok:true});}
-      if(name === "list_agent_voices") {requireScopes(auth,["agents:read"]);return content({voices:PLAYER_VOICES.map(voice=>({...voice,samplePath:voiceSamplePath(voice)}))});}
       if (name === "create_agent") {
         requireScopes(auth, ["agents:read", "agents:write"]);
         const db = this.requireManagementDb();
@@ -929,47 +1105,38 @@ export class ProductionGameMcpJsonRpcServer {
   private async executeWatchGameReplay(
     auth: GameMcpAuthContext,
     args: Record<string, unknown>,
+    wakeDb: () => Promise<void>,
   ): Promise<{ structuredContent: unknown; content: Array<{ type: "text"; text: string }> }> {
     const webOrigin = resolveMcpAppWebOrigin();
-    const gameIdOrSlug = optionalString(args, "gameIdOrSlug");
-    const requestedAudience = optionalString(args, "audience");
-    const cutId = optionalString(args, "cutId");
-    const sequence = optionalNumber(args, "sequence");
-    const cursor = optionalNumber(args, "cursor");
-    const step = optionalNumber(args, "step");
-    const cue = optionalString(args, "cue");
-    const thinking = optionalBoolean(args, "thinking");
+    const watchArgs: WatchGameReplayArgs = {
+      gameIdOrSlug: optionalString(args, "gameIdOrSlug"),
+      audience: optionalString(args, "audience"),
+      cutId: optionalString(args, "cutId"),
+      sequence: optionalNumber(args, "sequence"),
+      cursor: optionalNumber(args, "cursor"),
+      step: optionalNumber(args, "step"),
+      cue: optionalString(args, "cue"),
+      thinking: optionalBoolean(args, "thinking"),
+    };
 
+    const zeroWake = await tryZeroWakeWatchGameReplay(
+      watchArgs,
+      webOrigin,
+      this.zeroWakeOptions(),
+    );
+    if (zeroWake) {
+      return zeroWake;
+    }
+
+    await wakeDb();
+
+    const { gameIdOrSlug, audience: requestedAudience } = watchArgs;
     const catalog = await this.readModel.listGames(auth, 8, "public");
     const playable = (catalog.games ?? []).filter(g => isOrdinaryGameKind(g.gameKind));
-    const recentGames = playable
-      .filter((g) => g.status !== "waiting")
-      .slice(0, 8)
-      .map((g) => ({
-        slug: g.slug,
-        title: g.title ?? g.slug,
-        gameKind: g.gameKind,
-        status: g.status,
-      }));
+    const recentGames = buildWatchGameReplayRecentGames(playable);
 
     if (!gameIdOrSlug) {
-      const embedUrl = `${webOrigin}/embed/mcp/featured`;
-      const canonicalUrl = `${webOrigin}/games`;
-      const payload = {
-        mode: "featured" as const,
-        webOrigin,
-        embedUrl,
-        canonicalUrl,
-        cuts: [],
-        recentGames,
-      };
-      return {
-        structuredContent: payload,
-        content: [{
-          type: "text",
-          text: `Featured House replays ready (${recentGames.length} recent matches). Browse on The House: ${canonicalUrl}`,
-        }],
-      };
+      return buildWatchGameReplayFeaturedResponse(webOrigin, recentGames);
     }
 
     let resolvedGame: {
@@ -1034,46 +1201,6 @@ export class ProductionGameMcpJsonRpcServer {
         ? (requestedAudience === "omniscient" ? "omniscient" : "mystery")
         : "public";
 
-    const embedParams = new URLSearchParams();
-    if (resolvedGame.gameKind === "werewolf") {
-      embedParams.set("audience", audience);
-      if (cursor !== undefined) embedParams.set("cursor", String(cursor));
-      if (step !== undefined) embedParams.set("step", String(step));
-    } else if (sequence !== undefined) {
-      embedParams.set("sequence", String(sequence));
-    } else if (step !== undefined) {
-      embedParams.set("step", String(step));
-    }
-    if (cutId) embedParams.set("cut", cutId);
-    if (cue) embedParams.set("cue", cue);
-    if (thinking !== undefined) embedParams.set("thinking", thinking ? "1" : "0");
-
-    const encodedSlug = encodeURIComponent(resolvedGame.slug);
-    const querySuffix = embedParams.toString() ? `?${embedParams.toString()}` : "";
-    const embedUrl = `${webOrigin}/embed/mcp/games/${encodedSlug}/replay${querySuffix}`;
-    const canonicalUrl =
-      resolvedGame.gameKind === "werewolf"
-        ? `${webOrigin}/games/${encodedSlug}/replay?audience=${audience}${cursor !== undefined ? `&cursor=${cursor}` : ""}${cue ? `&cue=${encodeURIComponent(cue)}` : ""}`
-        : `${webOrigin}/games/${encodedSlug}/replay${sequence !== undefined ? `/${sequence}` : ""}${cue ? `?cue=${encodeURIComponent(cue)}` : ""}`;
-
-    if (resolvedGame.status === "waiting") {
-      const payload = {
-        mode: "unavailable" as const,
-        webOrigin,
-        embedUrl,
-        canonicalUrl: `${webOrigin}/games/${encodedSlug}`,
-        message: `Match "${resolvedGame.title}" has not started yet.`,
-        game: resolvedGame,
-        audience,
-        cuts: [],
-        recentGames,
-      };
-      return {
-        structuredContent: payload,
-        content: [{ type: "text", text: `${payload.message} ${payload.canonicalUrl}` }],
-      };
-    }
-
     let cuts: Array<{ id: string; title: string; angle?: string }> = [];
     if (this.db && resolvedGame.status === "completed") {
       try {
@@ -1088,25 +1215,13 @@ export class ProductionGameMcpJsonRpcServer {
       }
     }
 
-    const payload = {
-      mode: "game" as const,
+    return buildWatchGameReplayGameResponse({
       webOrigin,
-      embedUrl,
-      canonicalUrl,
-      game: resolvedGame,
-      audience,
-      ...(cutId ? { activeCutId: cutId } : {}),
+      resolvedGame,
+      args: watchArgs,
       cuts,
       recentGames,
-    };
-
-    return {
-      structuredContent: payload,
-      content: [{
-        type: "text",
-        text: `Replay ready for ${resolvedGame.title}${resolvedGame.title !== resolvedGame.slug ? ` (${resolvedGame.slug})` : ""} (${resolvedGame.gameKind}, ${resolvedGame.status}). Watch on The House: ${canonicalUrl}`,
-      }],
-    };
+    });
   }
 
   private requireManagementDb(): DrizzleDB {

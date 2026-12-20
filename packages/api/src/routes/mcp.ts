@@ -56,6 +56,7 @@ import {
   isSupportedMcpProtocolVersion,
   unsupportedProtocolVersionMessage,
 } from "../game-mcp/protocol.js";
+import type { PublicProjectionStore } from "../services/public-read-projections.js";
 
 const DEFAULT_MAX_POST_BYTES = 1024 * 1024;
 const UNKNOWN_TOOL_AUDIT_NAME = "unknown_tool";
@@ -104,6 +105,8 @@ export interface CreateMcpRoutesOptions {
   tokenValidator?: GameMcpTokenValidator;
   ownerLearningConnectionRecorder?: OwnerLearningMcpConnectionRecorder;
   ensureDatabaseReady?: () => Promise<unknown>;
+  publicProjectionStore?: PublicProjectionStore;
+  now?: () => Date;
   maxPostBytes?: number;
 }
 
@@ -114,11 +117,19 @@ export function createMcpRoutes(
   options: CreateMcpRoutesOptions = {},
 ) {
   const app = new Hono<McpEnv>();
+  const serverOptions =
+    options.ensureDatabaseReady || options.publicProjectionStore || options.now
+      ? {
+          ...(options.ensureDatabaseReady ? { ensureDatabaseReady: options.ensureDatabaseReady } : {}),
+          ...(options.publicProjectionStore ? { publicProjectionStore: options.publicProjectionStore } : {}),
+          ...(options.now ? { now: options.now } : {}),
+        }
+      : undefined;
   const server = options.server ?? createProductionGameMcpServer(
     db,
     undefined,
     undefined,
-    options.ensureDatabaseReady ? { ensureDatabaseReady: options.ensureDatabaseReady } : undefined,
+    serverOptions,
   );
   const auditLogger = options.auditLogger ?? defaultAuditLogger;
   const tokenValidator = options.tokenValidator ?? ((token) =>

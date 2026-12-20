@@ -333,12 +333,9 @@ export async function readHouseGame(
     { isolationLevel: "repeatable read", accessMode: "read only" },
   );
 }
-export async function readHouseInspectionResults(
-  db: DrizzleDB,
-  id: string,
-  options?: { includeHidden?: boolean },
+export function formatHouseInspectionResults(
+  result: Awaited<ReturnType<typeof readHouseGameResults>>,
 ) {
-  const result = await readHouseGameResults(db, id, options);
   if (!result.ok)
     throw new HouseInspectionError(
       result.status === "not_found" ? "not_accessible" : result.status,
@@ -357,6 +354,13 @@ export async function readHouseInspectionResults(
       "Complete results exceed the response budget",
     );
   return value;
+}
+export async function readHouseInspectionResults(
+  db: DrizzleDB,
+  id: string,
+  options?: { includeHidden?: boolean },
+) {
+  return formatHouseInspectionResults(await readHouseGameResults(db, id, options));
 }
 export async function readHouseGameThinking(
   db: DrizzleDB,
