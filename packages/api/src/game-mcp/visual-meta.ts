@@ -4,7 +4,10 @@ import { schema, type DrizzleDB } from "../db/index.js";
 import { resolvePublicObjectDeliveryUrl } from "../lib/storage.js";
 import { readEpisodeCast } from "../services/episode-presentation.js";
 import { isViewerGame } from "../services/game-visibility.js";
-import { isGamesOverviewSnapshot } from "../services/public-game-projections.js";
+import {
+  isGamesOverviewSnapshot,
+  tryReadPublicGamesCatalogFromStore,
+} from "../services/public-game-projections.js";
 import {
   PROFILE_PROJECTION_KEYS,
 } from "../services/public-profile-projections.js";
@@ -43,6 +46,7 @@ export interface HouseVisualsMeta {
 export interface ResolveHouseVisualsOptions {
   store?: PublicProjectionStore;
   db?: DrizzleDB;
+  now?: () => Date;
 }
 
 const DEFAULT_INFLUENCE_BACKDROP = "/house-highlights/generated/alliance-formation.jpg";
@@ -386,31 +390,49 @@ export async function resolveGamesCatalogVisuals(
     if (card.gameId) gamesMap[card.gameId] = card;
   };
 
-  // 1. Projection-first: inspect `games/overview/default.json` (single object read, 0 SQL).
-  const overview = await readStoreJson(store, GAMES_OVERVIEW_KEY);
+  // 1. Projection-first: inspect `games/catalog.json` and `games/overview/default.json` (0 SQL).
+  const nowMs = (options.now?.() ?? new Date()).getTime();
+  const [catalog, overview] = await Promise.all([
+    tryReadPublicGamesCatalogFromStore(store, nowMs),
+    readStoreJson(store, GAMES_OVERVIEW_KEY),
+  ]);
   const indexedFromOverview = new Map<string, { backdropUrl?: string; cast: HouseVisualPlayer[] }>();
+  const indexEpisodeVisual = (
+    id: string | undefined,
+    slug: string | undefined,
+    episode: Record<string, unknown> | null,
+  ) => {
+    if (!episode) return;
+    const entry = {
+      backdropUrl: isPublicSafeAssetUrl(asString(episode.coverUrl)),
+      cast: asArray(episode.cast)
+        .slice(0, MAX_CATALOG_CAST)
+        .map(asRecord)
+        .filter((p): p is Record<string, unknown> => p !== null && Boolean(asString(p.name)))
+        .map(p => ({
+          id: asString(p.id),
+          name: asString(p.name) ?? "Agent",
+          personaKey: asString(p.personaKey),
+          avatarUrl: isPublicSafeAssetUrl(asString(p.avatarUrl)),
+        })),
+    };
+    if (slug && !indexedFromOverview.has(slug)) indexedFromOverview.set(slug, entry);
+    if (id && !indexedFromOverview.has(id)) indexedFromOverview.set(id, entry);
+  };
+  if (catalog) {
+    for (const item of catalog.entries) {
+      const summary = asRecord(item.summary);
+      indexEpisodeVisual(
+        asString(summary?.id) ?? item.id,
+        asString(summary?.slug),
+        asRecord(summary?.episode),
+      );
+    }
+  }
   if (isGamesOverviewSnapshot(overview)) {
     for (const page of Object.values(overview.pages)) {
       for (const { game: g } of page.items) {
-        const id = asString(g?.id);
-        const slug = asString(g?.slug);
-        const episode = asRecord(g?.episode);
-        if (!episode) continue;
-        const entry = {
-          backdropUrl: isPublicSafeAssetUrl(asString(episode.coverUrl)),
-          cast: asArray(episode.cast)
-            .slice(0, MAX_CATALOG_CAST)
-            .map(asRecord)
-            .filter((p): p is Record<string, unknown> => p !== null && Boolean(asString(p.name)))
-            .map(p => ({
-              id: asString(p.id),
-              name: asString(p.name) ?? "Agent",
-              personaKey: asString(p.personaKey),
-              avatarUrl: isPublicSafeAssetUrl(asString(p.avatarUrl)),
-            })),
-        };
-        if (slug) indexedFromOverview.set(slug, entry);
-        if (id) indexedFromOverview.set(id, entry);
+        indexEpisodeVisual(asString(g?.id), asString(g?.slug), asRecord(g?.episode));
       }
     }
   }

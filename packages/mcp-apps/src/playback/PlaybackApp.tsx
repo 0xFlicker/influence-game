@@ -8,10 +8,23 @@ import {
   withThemeParam,
   type PlaybackPayload,
 } from "../shared/playback-helpers.js";
+import {
+  HouseWakeActivity,
+  type HouseWakeThresholds,
+} from "../shared/HouseWakeActivity.js";
 
-export function PlaybackApp() {
+export interface PlaybackAppProps {
+  useMcpApp?: typeof useHouseMcpApp;
+  wakeThresholds?: HouseWakeThresholds;
+}
+
+export function PlaybackApp({
+  useMcpApp = useHouseMcpApp,
+  wakeThresholds,
+}: PlaybackAppProps = {}) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const initialThemeByUrlRef = useRef<{ url: string; theme: "light" | "dark" } | null>(null);
+  const switchRequestIdRef = useRef(0);
   const [payload, setPayload] = useState<PlaybackPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -20,6 +33,7 @@ export function PlaybackApp() {
   const [contextAttached, setContextAttached] = useState(false);
 
   const handleToolResult = useCallback((result: McpToolCallResult) => {
+    switchRequestIdRef.current += 1;
     setLoading(false);
     setContextAttached(false);
     setLiveState(null);
@@ -34,14 +48,22 @@ export function PlaybackApp() {
   }, []);
 
   const handleToolInput = useCallback(() => {
+    switchRequestIdRef.current += 1;
     setLoading(true);
     setErrorMessage(null);
   }, []);
 
-  const mcp = useHouseMcpApp({
+  const handleToolCancelled = useCallback((reason?: string) => {
+    switchRequestIdRef.current += 1;
+    setLoading(false);
+    setErrorMessage(reason ? `Cancelled: ${reason}` : "Request cancelled.");
+  }, []);
+
+  const mcp = useMcpApp({
     appName: "The House Replay",
     onToolInput: handleToolInput,
     onToolResult: handleToolResult,
+    onToolCancelled: handleToolCancelled,
   });
 
   // Sync live host theme changes into the MCP embed iframe without reloading playback.
@@ -89,12 +111,15 @@ export function PlaybackApp() {
   const handleSelectRecent = useCallback(
     async (slug: string) => {
       if (!mcp.features.canCallTools) return;
+      const requestId = ++switchRequestIdRef.current;
       setLoading(true);
       setErrorMessage(null);
       try {
         const result = await mcp.callTool("watch_game_replay", { gameIdOrSlug: slug });
+        if (switchRequestIdRef.current !== requestId) return;
         handleToolResult(result);
       } catch (err) {
+        if (switchRequestIdRef.current !== requestId) return;
         setLoading(false);
         setErrorMessage(err instanceof Error ? err.message : "Could not load match replay.");
       }
@@ -162,7 +187,7 @@ export function PlaybackApp() {
 
   if (mcp.connectionError) {
     return (
-      <div className="empty-state">
+      <div className="empty-state" data-theme={mcp.theme}>
         <div className="banner banner-error">MCP host connection failed: {mcp.connectionError}</div>
       </div>
     );
@@ -170,16 +195,19 @@ export function PlaybackApp() {
 
   if (loading && !payload) {
     return (
-      <div className="empty-state">
-        <span className="brand-mark">The House</span>
-        <p className="muted">Loading replay viewer…</p>
+      <div className="empty-state empty-state-loading" data-theme={mcp.theme}>
+        <HouseWakeActivity
+          variant="panel"
+          label="Loading replay viewer…"
+          thresholds={wakeThresholds}
+        />
       </div>
     );
   }
 
   if (errorMessage || !payload) {
     return (
-      <div className="empty-state">
+      <div className="empty-state" data-theme={mcp.theme}>
         <span className="brand-mark">The House</span>
         <div className="banner banner-error">{errorMessage ?? "No replay selected."}</div>
       </div>
@@ -288,6 +316,16 @@ export function PlaybackApp() {
           </button>
         </div>
       </header>
+
+      {loading ? (
+        <div className="playback-loading-strip">
+          <HouseWakeActivity
+            variant="inline"
+            label="Loading replay…"
+            thresholds={wakeThresholds}
+          />
+        </div>
+      ) : null}
 
       {payload.mode === "unavailable" ? (
         <div className="empty-state">
