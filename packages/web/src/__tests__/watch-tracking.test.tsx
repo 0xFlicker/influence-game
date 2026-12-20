@@ -244,11 +244,20 @@ describe("MomentReactions and GameCard progress bar markup", () => {
 
   test("MomentReactions spawns floating wiggle particles, paused seeks persist exact elapsedMs, replay tail flushes once, and WatchProgressProvider re-fetches on scope change", async () => {
     if (process.env.WATCH_TRACKING_DOM_TEST !== "1") {
-      const child = Bun.spawn([process.execPath, "test", fileURLToPath(import.meta.url)], {
-        env: { ...process.env, WATCH_TRACKING_DOM_TEST: "1" },
-        stdout: "pipe",
-        stderr: "pipe",
-      });
+      const child = Bun.spawn(
+        [
+          process.execPath,
+          "test",
+          fileURLToPath(import.meta.url),
+          "-t",
+          "MomentReactions spawns floating wiggle particles",
+        ],
+        {
+          env: { ...process.env, WATCH_TRACKING_DOM_TEST: "1" },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
       const [stdout, stderr, code] = await Promise.all([
         new Response(child.stdout).text(),
         new Response(child.stderr).text(),
@@ -1921,6 +1930,154 @@ describe("MomentReactions and GameCard progress bar markup", () => {
 
           await act(async () => cleanup());
           queryClient.clear();
+          await dom.close();
+          process.exit(0);
+        `,
+      ],
+      { cwd: resolve(import.meta.dir, "../.."), stdout: "pipe", stderr: "pipe" },
+    );
+    expect(result.stderr.toString()).toBe("");
+    expect(result.exitCode).toBe(0);
+  });
+
+  test("WatchProgressProvider requeues failed card batches with bounded retry/backoff and allows remount recovery after exhaustion", () => {
+    const result = Bun.spawnSync(
+      [
+        process.execPath,
+        "-e",
+        `
+          import { strict as assert } from "node:assert";
+          import { Window } from "happy-dom";
+
+          const dom = new Window({ url: "http://localhost/games" });
+          for (const name of ["window", "document", "navigator", "localStorage", "sessionStorage", "HTMLElement", "Element", "Node", "Event", "CustomEvent"]) {
+            Object.defineProperty(globalThis, name, { configurable: true, value: name === "window" ? dom : dom[name] });
+          }
+
+          const makeJwt = (sub) => {
+            const h = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
+            const p = Buffer.from(JSON.stringify({ sub, exp: Math.floor(Date.now() / 1000) + 3600 })).toString("base64url");
+            return h + "." + p + ".sig";
+          };
+
+          const { createElement } = await import("react");
+          const { render, act, cleanup, waitFor } = await import("@testing-library/react");
+          const { setAuthToken } = await import("./src/lib/api");
+          const { WatchProgressProvider, useCardWatchProgress } = await import("./src/components/watch/watch-progress-context");
+
+          setAuthToken(makeJwt("batch-retry-user"));
+
+          let transientCalls = 0;
+          let exhaustedCalls = 0;
+          let allowExhaustedRecover = false;
+          globalThis.fetch = async (_input, init) => {
+            const parsed = JSON.parse(String(init?.body ?? "{}"));
+            const ids = parsed.gameIds || [];
+            if (ids.includes("game-transient-503")) {
+              transientCalls += 1;
+              if (transientCalls === 1) {
+                return new Response(JSON.stringify({ error: "incomplete" }), {
+                  status: 503,
+                  headers: { "Content-Type": "application/json", "Retry-After": "0" },
+                });
+              }
+              return new Response(JSON.stringify({
+                items: {
+                  "game-transient-503": {
+                    gameId: "game-transient-503",
+                    progressRatio: 0.65,
+                    completed: false,
+                    audience: null,
+                    updatedAtMs: Date.now(),
+                  },
+                },
+              }), { status: 200, headers: { "Content-Type": "application/json" } });
+            }
+            if (ids.includes("game-exhausted-503")) {
+              exhaustedCalls += 1;
+              if (!allowExhaustedRecover) {
+                return new Response(JSON.stringify({ error: "still failing" }), {
+                  status: 503,
+                  headers: { "Content-Type": "application/json", "Retry-After": "0" },
+                });
+              }
+              return new Response(JSON.stringify({
+                items: {
+                  "game-exhausted-503": {
+                    gameId: "game-exhausted-503",
+                    progressRatio: 0.8,
+                    completed: false,
+                    audience: null,
+                    updatedAtMs: Date.now(),
+                  },
+                },
+              }), { status: 200, headers: { "Content-Type": "application/json" } });
+            }
+            return new Response(JSON.stringify({ items: {} }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          };
+
+          function CardProbe({ gameId }) {
+            const summary = useCardWatchProgress(gameId, true);
+            return createElement("div", { "data-card": gameId }, summary ? String(Math.round(summary.progressRatio * 100)) : "none");
+          }
+
+          // (1) Transient 503 retries automatically with backoff and hydrates 65%.
+          let view;
+          await act(async () => {
+            view = render(
+              createElement(
+                WatchProgressProvider,
+                null,
+                createElement(CardProbe, { gameId: "game-transient-503" }),
+              ),
+            );
+          });
+          await waitFor(() => {
+            assert.equal(view.container.querySelector("[data-card='game-transient-503']")?.textContent, "65");
+          }, { timeout: 2500 });
+          assert.equal(transientCalls, 2);
+
+          // (2) Persistent 503 stops after bounded retry limit (1 initial + 3 retries = 4 calls),
+          //     and does NOT leave the ID stuck in requestedIdsRef so remounting recovers cleanly!
+          await act(async () => {
+            view.rerender(
+              createElement(
+                WatchProgressProvider,
+                null,
+                createElement(CardProbe, { gameId: "game-exhausted-503" }),
+              ),
+            );
+          });
+          await waitFor(() => {
+            assert.equal(exhaustedCalls, 4);
+          }, { timeout: 4000 });
+          // Wait briefly to verify no unbounded 5th attempt fires.
+          await new Promise((r) => setTimeout(r, 400));
+          assert.equal(exhaustedCalls, 4);
+
+          // Unmount the card while keeping the same WatchProgressProvider mounted, recover server, and remount card!
+          allowExhaustedRecover = true;
+          await act(async () => {
+            view.rerender(createElement(WatchProgressProvider, null, createElement("span", null, "idle")));
+          });
+          await act(async () => {
+            view.rerender(
+              createElement(
+                WatchProgressProvider,
+                null,
+                createElement(CardProbe, { gameId: "game-exhausted-503" }),
+              ),
+            );
+          });
+          await waitFor(() => {
+            assert.equal(view.container.querySelector("[data-card='game-exhausted-503']")?.textContent, "80");
+          }, { timeout: 2000 });
+          assert.equal(exhaustedCalls, 5);
+
+          await act(async () => cleanup());
           await dom.close();
           process.exit(0);
         `,

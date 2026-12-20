@@ -15,12 +15,16 @@ import {
   type WatchProgressCardSummary,
 } from "@influence/engine/watch-tracking";
 import {
-  fetchServerWatchProgressBatch,
+  fetchServerWatchProgressBatchResult,
   hasAuthenticatedWatchSession,
   readAllLocalWatchProgress,
   resolveWatchViewerScope,
   subscribeLocalWatchProgress,
 } from "@/lib/watch-progress";
+
+const MAX_BATCH_RETRY_ATTEMPTS = 3;
+const BASE_BATCH_RETRY_DELAY_MS = 250;
+const MAX_BATCH_RETRY_DELAY_MS = 5_000;
 
 interface WatchProgressContextValue {
   items: Record<string, WatchProgressCardSummary>;
@@ -52,10 +56,28 @@ function localToCardSummaries(scope: string): Record<string, WatchProgressCardSu
 export function WatchProgressProvider({ children }: { children: ReactNode }) {
   const [items, setItems] = useState<Record<string, WatchProgressCardSummary>>({});
   const scopeRef = useRef<string>("anon");
+  const scopeGenerationRef = useRef<number>(0);
   const mountedCountsRef = useRef<Map<string, number>>(new Map());
   const requestedIdsRef = useRef<Set<string>>(new Set());
   const pendingIdsRef = useRef<Set<string>>(new Set());
+  const retryAttemptsRef = useRef<Map<string, number>>(new Map());
+  const retryTimersRef = useRef<Set<number>>(new Set());
   const batchTimerRef = useRef<number | null>(null);
+  const flushBatchRef = useRef<() => void>(() => {});
+
+  const clearRetryTimers = useCallback(() => {
+    for (const timerId of retryTimersRef.current) {
+      window.clearTimeout(timerId);
+    }
+    retryTimersRef.current.clear();
+  }, []);
+
+  const scheduleBatch = useCallback(() => {
+    if (batchTimerRef.current !== null) return;
+    batchTimerRef.current = window.setTimeout(() => {
+      flushBatchRef.current();
+    }, 50);
+  }, []);
 
   const flushBatch = useCallback(() => {
     batchTimerRef.current = null;
@@ -67,13 +89,58 @@ export function WatchProgressProvider({ children }: { children: ReactNode }) {
     pendingIdsRef.current.clear();
     if (allPending.length === 0) return;
 
-    const requestScope = scopeRef.current;
+    const requestGen = scopeGenerationRef.current;
     for (let offset = 0; offset < allPending.length; offset += WATCH_PROGRESS_BATCH_LIMIT) {
       const chunk = allPending.slice(offset, offset + WATCH_PROGRESS_BATCH_LIMIT);
       for (const id of chunk) requestedIdsRef.current.add(id);
-      void fetchServerWatchProgressBatch(chunk).then((remote) => {
-        if (scopeRef.current !== requestScope) return;
-        const entries = Object.entries(remote);
+      void fetchServerWatchProgressBatchResult(chunk).then((result) => {
+        if (scopeGenerationRef.current !== requestGen) return;
+        if (!result.ok) {
+          for (const id of chunk) requestedIdsRef.current.delete(id);
+          if (!result.retryable || !hasAuthenticatedWatchSession()) return;
+
+          const retryIds: string[] = [];
+          let maxAttempt = 0;
+          for (const id of chunk) {
+            if ((mountedCountsRef.current.get(id) ?? 0) <= 0) continue;
+            const prevAttempts = retryAttemptsRef.current.get(id) ?? 0;
+            if (prevAttempts >= MAX_BATCH_RETRY_ATTEMPTS) continue;
+            const nextAttempt = prevAttempts + 1;
+            retryAttemptsRef.current.set(id, nextAttempt);
+            if (nextAttempt > maxAttempt) maxAttempt = nextAttempt;
+            retryIds.push(id);
+          }
+          if (retryIds.length === 0) return;
+
+          const backoffMs = Math.min(
+            MAX_BATCH_RETRY_DELAY_MS,
+            Math.max(
+              result.retryAfterMs ?? 0,
+              BASE_BATCH_RETRY_DELAY_MS * 2 ** Math.max(0, maxAttempt - 1),
+            ),
+          );
+          const timerId = window.setTimeout(() => {
+            retryTimersRef.current.delete(timerId);
+            if (scopeGenerationRef.current !== requestGen || !hasAuthenticatedWatchSession()) return;
+            let requeued = false;
+            for (const id of retryIds) {
+              if (
+                (mountedCountsRef.current.get(id) ?? 0) > 0
+                && !requestedIdsRef.current.has(id)
+                && !pendingIdsRef.current.has(id)
+              ) {
+                pendingIdsRef.current.add(id);
+                requeued = true;
+              }
+            }
+            if (requeued) scheduleBatch();
+          }, backoffMs);
+          retryTimersRef.current.add(timerId);
+          return;
+        }
+
+        for (const id of chunk) retryAttemptsRef.current.delete(id);
+        const entries = Object.entries(result.items);
         if (entries.length === 0) return;
         setItems((prev) => {
           let changed = false;
@@ -89,11 +156,10 @@ export function WatchProgressProvider({ children }: { children: ReactNode }) {
         });
       });
     }
-  }, []);
+  }, [scheduleBatch]);
 
-  const scheduleBatch = useCallback(() => {
-    if (batchTimerRef.current !== null) return;
-    batchTimerRef.current = window.setTimeout(flushBatch, 50);
+  useEffect(() => {
+    flushBatchRef.current = flushBatch;
   }, [flushBatch]);
 
   const registerGameId = useCallback(
@@ -111,6 +177,7 @@ export function WatchProgressProvider({ children }: { children: ReactNode }) {
         if (current <= 1) {
           mountedCountsRef.current.delete(gameId);
           pendingIdsRef.current.delete(gameId);
+          retryAttemptsRef.current.delete(gameId);
         } else {
           mountedCountsRef.current.set(gameId, current - 1);
         }
@@ -126,8 +193,11 @@ export function WatchProgressProvider({ children }: { children: ReactNode }) {
       scopeRef.current = nextScope;
       const localSummaries = localToCardSummaries(nextScope);
       if (scopeChanged) {
+        scopeGenerationRef.current += 1;
+        clearRetryTimers();
         requestedIdsRef.current.clear();
         pendingIdsRef.current.clear();
+        retryAttemptsRef.current.clear();
         for (const gameId of mountedCountsRef.current.keys()) {
           pendingIdsRef.current.add(gameId);
         }
@@ -153,8 +223,16 @@ export function WatchProgressProvider({ children }: { children: ReactNode }) {
     const unsubStorage = subscribeLocalWatchProgress(syncLocal);
     const onAuthChange = () => {
       syncLocal();
-      if (pendingIdsRef.current.size > 0 && hasAuthenticatedWatchSession()) {
-        scheduleBatch();
+      if (hasAuthenticatedWatchSession()) {
+        for (const gameId of mountedCountsRef.current.keys()) {
+          if (!requestedIdsRef.current.has(gameId) && !pendingIdsRef.current.has(gameId)) {
+            retryAttemptsRef.current.delete(gameId);
+            pendingIdsRef.current.add(gameId);
+          }
+        }
+        if (pendingIdsRef.current.size > 0) {
+          scheduleBatch();
+        }
       }
     };
     window.addEventListener("auth:session-ready", onAuthChange);
@@ -166,12 +244,13 @@ export function WatchProgressProvider({ children }: { children: ReactNode }) {
       window.removeEventListener("auth:session-ready", onAuthChange);
       window.removeEventListener("auth:session-cleared", onAuthChange);
       window.removeEventListener("auth:expired", onAuthChange);
+      clearRetryTimers();
       if (batchTimerRef.current !== null) {
         window.clearTimeout(batchTimerRef.current);
         batchTimerRef.current = null;
       }
     };
-  }, [scheduleBatch]);
+  }, [clearRetryTimers, scheduleBatch]);
 
   const value = useMemo(
     () => ({ items, registerGameId }),

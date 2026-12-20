@@ -415,15 +415,31 @@ export async function saveServerWatchProgress(
   }
 }
 
-export async function fetchServerWatchProgressBatch(
+export type WatchProgressBatchFetchResult =
+  | { ok: true; items: Record<string, WatchProgressCardSummary> }
+  | { ok: false; retryable: boolean; retryAfterMs?: number };
+
+function parseRetryAfterMs(headerValue: string | null): number | undefined {
+  if (!headerValue) return undefined;
+  const trimmed = headerValue.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number.parseInt(trimmed, 10);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(30_000, seconds * 1_000);
+    }
+  }
+  return undefined;
+}
+
+export async function fetchServerWatchProgressBatchResult(
   gameIds: readonly string[],
   signal?: AbortSignal,
-): Promise<Record<string, WatchProgressCardSummary>> {
-  if (!hasAuthenticatedWatchSession()) return {};
+): Promise<WatchProgressBatchFetchResult> {
+  if (!hasAuthenticatedWatchSession()) return { ok: false, retryable: false };
   const token = getAuthToken();
-  if (!token) return {};
+  if (!token) return { ok: false, retryable: false };
   const uniqueIds = [...new Set(gameIds.filter(isValidWatchGameId))].slice(0, WATCH_PROGRESS_BATCH_LIMIT);
-  if (uniqueIds.length === 0) return {};
+  if (uniqueIds.length === 0) return { ok: true, items: {} };
   try {
     const res = await fetch(resolveApiUrl("/api/watch/progress/batch"), {
       method: "POST",
@@ -435,7 +451,15 @@ export async function fetchServerWatchProgressBatch(
       cache: "no-store",
       signal,
     });
-    if (!res.ok) return {};
+    if (!res.ok) {
+      const retryAfterMs = parseRetryAfterMs(res.headers.get("Retry-After"));
+      const retryable = res.status === 429 || res.status >= 500;
+      return {
+        ok: false,
+        retryable,
+        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      };
+    }
     const data = (await res.json()) as { items?: Record<string, unknown> };
     const out: Record<string, WatchProgressCardSummary> = {};
     if (data.items && typeof data.items === "object") {
@@ -453,10 +477,18 @@ export async function fetchServerWatchProgressBatch(
         };
       }
     }
-    return out;
+    return { ok: true, items: out };
   } catch {
-    return {};
+    return { ok: false, retryable: !signal?.aborted };
   }
+}
+
+export async function fetchServerWatchProgressBatch(
+  gameIds: readonly string[],
+  signal?: AbortSignal,
+): Promise<Record<string, WatchProgressCardSummary>> {
+  const result = await fetchServerWatchProgressBatchResult(gameIds, signal);
+  return result.ok ? result.items : {};
 }
 
 export async function sendWatchView(payload: WatchViewInput): Promise<void> {
