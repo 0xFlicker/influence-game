@@ -1,0 +1,529 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import Anthropic from "@anthropic-ai/sdk";
+import {
+  DEFAULT_ANTHROPIC_OIDC_AUDIENCE,
+  DEFAULT_GEMINI_OIDC_AUDIENCE,
+  DEFAULT_OPENAI_OIDC_AUDIENCE,
+  GEMINI_WIF_SENTINEL_API_KEY,
+  OPENAI_WIF_SENTINEL_API_KEY,
+  createAnthropicOidcAccessTokenProvider,
+  createGeminiOidcFetch,
+  createOpenAIOidcFetch,
+  fetchAwsWebIdentityToken,
+  fetchWithGeminiAuth,
+  fetchWithOpenAIAuth,
+  getAnthropicAuthSource,
+  getGeminiAuthSource,
+  getOpenAIAuthSource,
+  isAnthropicAuthConfigured,
+  isGeminiAuthConfigured,
+  isOpenAIAuthConfigured,
+  mintAnthropicOidcToken,
+  mintGeminiOidcToken,
+  mintOpenAIOidcToken,
+  resetAwsOidcTokenCacheForTests,
+  resolveAnthropicOidcConfig,
+  resolveDefaultAwsRuntimeCredentials,
+  resolveGeminiOidcConfig,
+  resolveOpenAIOidcConfig,
+} from "../aws-oidc-auth";
+import { createLlmClientFromEnv } from "../llm-client";
+
+const FAKE_JWT = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJhcm46YXdzOmlhbTo6OTc4MzU1NjA3NjU4OnJvbGUvdGVzdCJ9.c2ln";
+
+const FAKE_AWS_ENV: NodeJS.ProcessEnv = {
+  AWS_REGION: "us-west-1",
+  AWS_ACCESS_KEY_ID: "ASIATESTACCESSKEY",
+  AWS_SECRET_ACCESS_KEY: "test-secret-access-key-never-leak",
+  AWS_SESSION_TOKEN: "test-session-token-never-leak",
+};
+
+function stsSuccessXml(token = FAKE_JWT, expiration = "2027-01-01T00:05:00.000Z"): string {
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<GetWebIdentityTokenResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+  <GetWebIdentityTokenResult>
+    <WebIdentityToken>${token}</WebIdentityToken>
+    <Expiration>${expiration}</Expiration>
+  </GetWebIdentityTokenResult>
+</GetWebIdentityTokenResponse>`;
+}
+
+afterEach(() => {
+  resetAwsOidcTokenCacheForTests();
+});
+
+describe("aws-oidc-auth", () => {
+  test("mints signed regional STS GetWebIdentityToken with SigV4 headers and never leaks secrets on failure", async () => {
+    const calls: Array<{ url: string; method: string; headers: Record<string, string>; body: string }> = [];
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = Object.fromEntries(new Headers(init?.headers).entries());
+      calls.push({ url, method: init?.method ?? "GET", headers, body: String(init?.body ?? "") });
+      return new Response(stsSuccessXml(), { status: 200 });
+    }) as typeof fetch;
+
+    const result = await fetchAwsWebIdentityToken({
+      audience: DEFAULT_OPENAI_OIDC_AUDIENCE,
+      region: "us-west-1",
+      signingAlgorithm: "RS256",
+      durationSeconds: 300,
+      env: FAKE_AWS_ENV,
+      fetchFn: mockFetch,
+      nowMs: () => Date.parse("2027-01-01T00:00:00.000Z"),
+    });
+
+    expect(result.webIdentityToken).toBe(FAKE_JWT);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe("https://sts.us-west-1.amazonaws.com/");
+    expect(calls[0]!.method).toBe("POST");
+    expect(calls[0]!.headers.authorization).toContain(
+      "AWS4-HMAC-SHA256 Credential=ASIATESTACCESSKEY/20270101/us-west-1/sts/aws4_request",
+    );
+    expect(calls[0]!.headers["x-amz-security-token"]).toBe("test-session-token-never-leak");
+
+    const params = new URLSearchParams(calls[0]!.body);
+    expect(params.get("Action")).toBe("GetWebIdentityToken");
+    expect(params.get("Version")).toBe("2011-06-15");
+    expect(params.get("Audience.member.1")).toBe("https://api.openai.com/v1");
+    expect(params.get("DurationSeconds")).toBe("300");
+    expect(params.get("SigningAlgorithm")).toBe("RS256");
+
+    // Error path must include safe STS code/message without leaking credentials
+    const failingFetch = (async () =>
+      new Response(
+        `<ErrorResponse><Error><Code>AccessDenied</Code><Message>Not authorized to call sts:GetWebIdentityToken</Message></Error></ErrorResponse>`,
+        { status: 403 },
+      )) as unknown as typeof fetch;
+
+    let caughtError: unknown;
+    try {
+      await fetchAwsWebIdentityToken({
+        audience: DEFAULT_OPENAI_OIDC_AUDIENCE,
+        region: "us-west-1",
+        signingAlgorithm: "RS256",
+        durationSeconds: 300,
+        env: FAKE_AWS_ENV,
+        fetchFn: failingFetch,
+      });
+    } catch (error) {
+      caughtError = error;
+    }
+    expect(caughtError).toBeInstanceOf(Error);
+    const errMsg = (caughtError as Error).message;
+    expect(errMsg).toContain("AccessDenied");
+    expect(errMsg).not.toContain("test-secret-access-key");
+    expect(errMsg).not.toContain("test-session-token");
+  });
+
+  test("resolves ECS container task credentials and caches until refresh window", async () => {
+    let now = Date.parse("2027-01-01T00:00:00.000Z");
+    let fetchCount = 0;
+    const mockFetch = (async (input: string | URL | Request) => {
+      fetchCount += 1;
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      expect(url).toBe("http://169.254.170.2/v2/credentials/task-uuid");
+      return new Response(
+        JSON.stringify({
+          AccessKeyId: `ASIAECS${fetchCount}`,
+          SecretAccessKey: `ecs-secret-${fetchCount}`,
+          Token: `ecs-token-${fetchCount}`,
+          Expiration: new Date(now + 300_000).toISOString(),
+        }),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+
+    const ecsEnv: NodeJS.ProcessEnv = {
+      AWS_CONTAINER_CREDENTIALS_RELATIVE_URI: "/v2/credentials/task-uuid",
+    };
+
+    const first = await resolveDefaultAwsRuntimeCredentials("us-west-1", ecsEnv, mockFetch, () => now);
+    const second = await resolveDefaultAwsRuntimeCredentials("us-west-1", ecsEnv, mockFetch, () => now);
+    expect(first.accessKeyId).toBe("ASIAECS1");
+    expect(second.accessKeyId).toBe("ASIAECS1");
+    expect(fetchCount).toBe(1);
+
+    // Advance into refresh margin (< 60s before expiry)
+    now += 250_000;
+    const third = await resolveDefaultAwsRuntimeCredentials("us-west-1", ecsEnv, mockFetch, () => now);
+    expect(third.accessKeyId).toBe("ASIAECS2");
+    expect(fetchCount).toBe(2);
+  });
+
+  test("OpenAI WIF exchanges AWS OIDC JWT, deduplicates concurrent mints, caches, and retries once on 401", async () => {
+    let now = Date.parse("2027-01-01T00:00:00.000Z");
+    let stsCalls = 0;
+    let tokenCalls = 0;
+
+    const exchangeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://sts.us-west-1.amazonaws.com/") {
+        stsCalls += 1;
+        return new Response(stsSuccessXml(), { status: 200 });
+      }
+      if (url === "https://auth.openai.com/oauth/token") {
+        tokenCalls += 1;
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        expect(body).toEqual({
+          grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+          subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
+          subject_token: FAKE_JWT,
+          identity_provider_id: "idp_staging_123",
+          service_account_id: "sa_staging_456",
+        });
+        return new Response(
+          JSON.stringify({
+            access_token: `openai-access-token-${tokenCalls}`,
+            token_type: "Bearer",
+            expires_in: 1800,
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const env: NodeJS.ProcessEnv = {
+      ...FAKE_AWS_ENV,
+      OPENAI_IDENTITY_PROVIDER_ID: "idp_staging_123",
+      OPENAI_SERVICE_ACCOUNT_ID: "sa_staging_456",
+    };
+    const config = resolveOpenAIOidcConfig(env)!;
+    expect(config.audience).toBe(DEFAULT_OPENAI_OIDC_AUDIENCE);
+
+    // Concurrent calls share a single in-flight STS + OAuth exchange
+    const [t1, t2] = await Promise.all([
+      mintOpenAIOidcToken(config, { env, fetchFn: exchangeFetch, nowMs: () => now }),
+      mintOpenAIOidcToken(config, { env, fetchFn: exchangeFetch, nowMs: () => now }),
+    ]);
+    expect(t1.token).toBe("openai-access-token-1");
+    expect(t2.token).toBe("openai-access-token-1");
+    expect(stsCalls).toBe(1);
+    expect(tokenCalls).toBe(1);
+
+    // 401 on API call invalidates token and retries once with a fresh token
+    const seenAuthHeaders: string[] = [];
+    const apiFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const headers = input instanceof Request ? input.headers : new Headers(init?.headers);
+      seenAuthHeaders.push(headers.get("authorization") ?? "");
+      if (seenAuthHeaders.length === 1) {
+        return new Response(JSON.stringify({ error: { message: "Token expired" } }), { status: 401 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as typeof fetch;
+
+    const authedFetch = createOpenAIOidcFetch(config, apiFetch, {
+      env,
+      fetchFn: exchangeFetch,
+      nowMs: () => now,
+    });
+    const res = await authedFetch("https://api.openai.com/v1/responses", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${OPENAI_WIF_SENTINEL_API_KEY}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6-luna", input: "hi" }),
+    });
+    expect(res.status).toBe(200);
+    expect(seenAuthHeaders).toEqual([
+      "Bearer openai-access-token-1",
+      "Bearer openai-access-token-2",
+    ]);
+    expect(tokenCalls).toBe(2);
+
+    // Proactive refresh triggers when inside 90s margin
+    now += 1720 * 1_000;
+    const t3 = await mintOpenAIOidcToken(config, { env, fetchFn: exchangeFetch, nowMs: () => now });
+    expect(t3.token).toBe("openai-access-token-3");
+    expect(tokenCalls).toBe(3);
+  });
+
+  test("Anthropic WIF exchanges JWT with beta headers and integrates cleanly with Anthropic SDK credentials", async () => {
+    const now = Date.parse("2027-01-01T00:00:00.000Z");
+    const exchangeRequests: Array<{ url: string; headers: Record<string, string>; body: unknown }> = [];
+
+    const exchangeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://sts.us-west-1.amazonaws.com/") {
+        const params = new URLSearchParams(String(init?.body ?? ""));
+        expect(params.get("Audience.member.1")).toBe(DEFAULT_ANTHROPIC_OIDC_AUDIENCE);
+        return new Response(stsSuccessXml(), { status: 200 });
+      }
+      if (url === "https://api.anthropic.com/v1/oauth/token") {
+        exchangeRequests.push({
+          url,
+          headers: Object.fromEntries(new Headers(init?.headers).entries()),
+          body: JSON.parse(String(init?.body ?? "{}")),
+        });
+        return new Response(
+          JSON.stringify({
+            access_token: "sk-ant-oat01-federated-token",
+            token_type: "Bearer",
+            expires_in: 3600,
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const env: NodeJS.ProcessEnv = {
+      ...FAKE_AWS_ENV,
+      ANTHROPIC_FEDERATION_RULE_ID: "fdrl_staging_01",
+      ANTHROPIC_ORGANIZATION_ID: "00000000-0000-0000-0000-000000000001",
+      ANTHROPIC_SERVICE_ACCOUNT_ID: "svac_staging_01",
+      ANTHROPIC_WORKSPACE_ID: "wrkspc_staging_01",
+    };
+    const config = resolveAnthropicOidcConfig(env)!;
+    const token = await mintAnthropicOidcToken(config, { env, fetchFn: exchangeFetch, nowMs: () => now });
+    expect(token.token).toBe("sk-ant-oat01-federated-token");
+    expect(exchangeRequests).toHaveLength(1);
+    expect(exchangeRequests[0]!.headers["anthropic-beta"]).toBe("oauth-2025-04-20,oidc-federation-2026-04-01");
+    expect(exchangeRequests[0]!.body).toEqual({
+      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+      assertion: FAKE_JWT,
+      federation_rule_id: "fdrl_staging_01",
+      organization_id: "00000000-0000-0000-0000-000000000001",
+      service_account_id: "svac_staging_01",
+      workspace_id: "wrkspc_staging_01",
+    });
+
+    // Verify official Anthropic SDK sends Bearer token + oauth-2025-04-20 beta header and NO x-api-key
+    let capturedHeaders: Headers | null = null;
+    const sdkFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      capturedHeaders = new Headers(init?.headers);
+      return new Response(
+        JSON.stringify({
+          id: "msg_1",
+          type: "message",
+          role: "assistant",
+          model: "claude-haiku-5-5",
+          content: [{ type: "text", text: "ok" }],
+          stop_reason: "end_turn",
+          usage: { input_tokens: 1, output_tokens: 1 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    const credentials = createAnthropicOidcAccessTokenProvider(config, {
+      env,
+      fetchFn: exchangeFetch,
+      nowMs: () => now,
+    });
+    const client = new Anthropic({
+      apiKey: null,
+      credentials,
+      baseURL: config.baseUrl,
+      defaultHeaders: { "anthropic-version": "2026-10-21" },
+      fetch: sdkFetch,
+      maxRetries: 0,
+      logLevel: "off",
+    });
+    await client.messages.create({
+      model: "claude-haiku-5-5",
+      max_tokens: 16,
+      messages: [{ role: "user", content: "hi" }],
+    });
+    expect(capturedHeaders).not.toBeNull();
+    expect(capturedHeaders!.get("authorization")).toBe("Bearer sk-ant-oat01-federated-token");
+    expect(capturedHeaders!.get("anthropic-beta")).toContain("oauth-2025-04-20");
+    expect(capturedHeaders!.get("x-api-key")).toBeNull();
+    expect(capturedHeaders!.get("anthropic-workspace-id")).toBeNull();
+  });
+
+  test("Gemini WIF exchanges AWS OIDC JWT via GCP STS + SA impersonation, strips sentinel API key, and injects x-goog-user-project", async () => {
+    const now = Date.parse("2027-01-01T00:00:00.000Z");
+    let stsExchangeCount = 0;
+    let impersonationCount = 0;
+
+    const exchangeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://sts.us-west-1.amazonaws.com/") {
+        const params = new URLSearchParams(String(init?.body ?? ""));
+        expect(params.get("Audience.member.1")).toBe(DEFAULT_GEMINI_OIDC_AUDIENCE);
+        return new Response(stsSuccessXml(), { status: 200 });
+      }
+      if (url === "https://sts.googleapis.com/v1/token") {
+        stsExchangeCount += 1;
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        expect(body).toEqual({
+          grantType: "urn:ietf:params:oauth:grant-type:token-exchange",
+          audience: "//iam.googleapis.com/projects/123456789/locations/global/workloadIdentityPools/house-aws/providers/aws-oidc",
+          scope: "https://www.googleapis.com/auth/cloud-platform",
+          requestedTokenType: "urn:ietf:params:oauth:token-type:access_token",
+          subjectToken: FAKE_JWT,
+          subjectTokenType: "urn:ietf:params:oauth:token-type:jwt",
+        });
+        return new Response(
+          JSON.stringify({ access_token: `gcp-sts-token-${stsExchangeCount}`, expires_in: 3600 }),
+          { status: 200 },
+        );
+      }
+      if (url.startsWith("https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/")) {
+        impersonationCount += 1;
+        const headers = new Headers(init?.headers);
+        expect(headers.get("authorization")).toBe(`Bearer gcp-sts-token-${stsExchangeCount}`);
+        return new Response(
+          JSON.stringify({
+            accessToken: `ya29.gcp-sa-token-${impersonationCount}`,
+            expireTime: "2027-01-01T01:00:00Z",
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const env: NodeJS.ProcessEnv = {
+      ...FAKE_AWS_ENV,
+      GEMINI_WIF_AUDIENCE: "//iam.googleapis.com/projects/123456789/locations/global/workloadIdentityPools/house-aws/providers/aws-oidc",
+      GEMINI_WIF_PROJECT_ID: "house-gemini-staging",
+      GEMINI_WIF_SERVICE_ACCOUNT_EMAIL: "house-staging@house-gemini-staging.iam.gserviceaccount.com",
+    };
+    const config = resolveGeminiOidcConfig(env)!;
+    const minted = await mintGeminiOidcToken(config, { env, fetchFn: exchangeFetch, nowMs: () => now });
+    expect(minted.token).toBe("ya29.gcp-sa-token-1");
+
+    const seenRequests: Array<{ url: string; auth: string | null; project: string | null; apiKey: string | null }> = [];
+    const apiFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = input instanceof Request ? input.headers : new Headers(init?.headers);
+      seenRequests.push({
+        url,
+        auth: headers.get("authorization"),
+        project: headers.get("x-goog-user-project"),
+        apiKey: headers.get("x-goog-api-key"),
+      });
+      if (seenRequests.length === 1) {
+        return new Response(JSON.stringify({ error: { code: 401, message: "UNAUTHENTICATED" } }), { status: 401 });
+      }
+      return new Response(JSON.stringify({ id: "int_1" }), { status: 200 });
+    }) as typeof fetch;
+
+    const geminiFetch = createGeminiOidcFetch(config, apiFetch, {
+      env,
+      fetchFn: exchangeFetch,
+      nowMs: () => now,
+    });
+    const res = await geminiFetch(
+      `https://generativelanguage.googleapis.com/v1beta/interactions?key=${GEMINI_WIF_SENTINEL_API_KEY}`,
+      {
+        method: "POST",
+        headers: {
+          "x-goog-api-key": GEMINI_WIF_SENTINEL_API_KEY,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ model: "gemini-3.5-flash", input: "hello" }),
+      },
+    );
+    expect(res.status).toBe(200);
+    expect(seenRequests).toEqual([
+      {
+        url: "https://generativelanguage.googleapis.com/v1beta/interactions",
+        auth: "Bearer ya29.gcp-sa-token-1",
+        project: "house-gemini-staging",
+        apiKey: null,
+      },
+      {
+        url: "https://generativelanguage.googleapis.com/v1beta/interactions",
+        auth: "Bearer ya29.gcp-sa-token-2",
+        project: "house-gemini-staging",
+        apiKey: null,
+      },
+    ]);
+  });
+
+  test("precedence: WIF wins over static API keys, static keys remain fallback, and custom baseURL never uses OpenAI WIF", () => {
+    const wifAndKeysEnv: NodeJS.ProcessEnv = {
+      OPENAI_API_KEY: "sk-static-fallback",
+      OPENAI_IDENTITY_PROVIDER_ID: "idp_1",
+      OPENAI_SERVICE_ACCOUNT_ID: "sa_1",
+      ANTHROPIC_API_KEY: "sk-ant-static-fallback",
+      ANTHROPIC_FEDERATION_RULE_ID: "fdrl_1",
+      ANTHROPIC_ORGANIZATION_ID: "org-uuid-1",
+      GEMINI_API_KEY: "AIza-static-fallback",
+      GEMINI_WIF_AUDIENCE: "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/a",
+      GEMINI_WIF_PROJECT_ID: "proj-1",
+    };
+
+    expect(isOpenAIAuthConfigured(wifAndKeysEnv)).toBe(true);
+    expect(isAnthropicAuthConfigured(wifAndKeysEnv)).toBe(true);
+    expect(isGeminiAuthConfigured(wifAndKeysEnv)).toBe(true);
+    expect(getOpenAIAuthSource(wifAndKeysEnv)).toBe("aws-oidc-wif");
+    expect(getAnthropicAuthSource(wifAndKeysEnv)).toBe("aws-oidc-wif");
+    expect(getGeminiAuthSource(wifAndKeysEnv)).toBe("aws-oidc-wif");
+
+    expect(createLlmClientFromEnv(wifAndKeysEnv, { providerProfileId: "openai" })?.apiKeySource).toBe("aws-oidc-wif");
+    expect(createLlmClientFromEnv(wifAndKeysEnv, { providerProfileId: "anthropic" })?.apiKeySource).toBe("aws-oidc-wif");
+    expect(createLlmClientFromEnv(wifAndKeysEnv, { providerProfileId: "google" })?.apiKeySource).toBe("aws-oidc-wif");
+
+    // Keyless AWS runtime (no static API keys at all)
+    const keylessEnv: NodeJS.ProcessEnv = {
+      OPENAI_IDENTITY_PROVIDER_ID: "idp_1",
+      OPENAI_SERVICE_ACCOUNT_ID: "sa_1",
+      ANTHROPIC_FEDERATION_RULE_ID: "fdrl_1",
+      ANTHROPIC_ORGANIZATION_ID: "org-uuid-1",
+      GEMINI_WIF_AUDIENCE: "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/a",
+      GEMINI_WIF_PROJECT_ID: "proj-1",
+    };
+    expect(createLlmClientFromEnv(keylessEnv, { providerProfileId: "openai" })?.apiKeySource).toBe("aws-oidc-wif");
+    expect(createLlmClientFromEnv(keylessEnv, { providerProfileId: "anthropic" })?.apiKeySource).toBe("aws-oidc-wif");
+    expect(createLlmClientFromEnv(keylessEnv, { providerProfileId: "google" })?.apiKeySource).toBe("aws-oidc-wif");
+
+    // Local LM Studio must NOT use OpenAI WIF
+    const lmStudioEnv: NodeJS.ProcessEnv = {
+      ...keylessEnv,
+      INFLUENCE_LLM_BASE_URL: "http://127.0.0.1:1234/v1",
+    };
+    const lmClient = createLlmClientFromEnv(lmStudioEnv);
+    expect(lmClient?.providerProfileId).toBe("lm-studio");
+    expect(lmClient?.apiKeySource).toBe("local-default");
+
+    // Local dev static-key fallback without WIF env vars
+    const staticOnlyEnv: NodeJS.ProcessEnv = {
+      OPENAI_API_KEY: "sk-local",
+      ANTHROPIC_API_KEY: "sk-ant-local",
+      GEMINI_API_KEY: "AIza-local",
+    };
+    expect(createLlmClientFromEnv(staticOnlyEnv, { providerProfileId: "openai" })?.apiKeySource).toBe("OPENAI_API_KEY");
+    expect(createLlmClientFromEnv(staticOnlyEnv, { providerProfileId: "anthropic" })?.apiKeySource).toBe("ANTHROPIC_API_KEY");
+    expect(createLlmClientFromEnv(staticOnlyEnv, { providerProfileId: "google" })?.apiKeySource).toBe("GEMINI_API_KEY");
+  });
+
+  test("rejects insecure non-HTTPS token endpoints and supports fetchWithOpenAIAuth / fetchWithGeminiAuth static fallback", async () => {
+    expect(() =>
+      resolveOpenAIOidcConfig({
+        OPENAI_IDENTITY_PROVIDER_ID: "idp_1",
+        OPENAI_SERVICE_ACCOUNT_ID: "sa_1",
+        OPENAI_OAUTH_TOKEN_URL: "http://evil.example.com/oauth/token",
+      }),
+    ).toThrow(/non-HTTPS/i);
+
+    let capturedOpenAIAuth = "";
+    await fetchWithOpenAIAuth(
+      "https://api.openai.com/v1/moderations",
+      { method: "POST", body: "{}" },
+      {
+        env: { OPENAI_API_KEY: "sk-local-test" },
+        baseFetch: (async (_input: string | URL | Request, init?: RequestInit) => {
+          capturedOpenAIAuth = new Headers(init?.headers).get("authorization") ?? "";
+          return new Response("{}", { status: 200 });
+        }) as unknown as typeof fetch,
+      },
+    );
+    expect(capturedOpenAIAuth).toBe("Bearer sk-local-test");
+
+    let capturedGeminiKey = "";
+    await fetchWithGeminiAuth(
+      "https://generativelanguage.googleapis.com/v1beta/interactions",
+      { method: "POST", body: "{}" },
+      {
+        env: { GEMINI_API_KEY: "AIza-local-test" },
+        baseFetch: (async (_input: string | URL | Request, init?: RequestInit) => {
+          capturedGeminiKey = new Headers(init?.headers).get("x-goog-api-key") ?? "";
+          return new Response("{}", { status: 200 });
+        }) as unknown as typeof fetch,
+      },
+    );
+    expect(capturedGeminiKey).toBe("AIza-local-test");
+  });
+});

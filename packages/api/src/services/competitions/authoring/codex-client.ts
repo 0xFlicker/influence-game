@@ -1,6 +1,11 @@
 import OpenAI from "openai-agents-sdk";
 import type { AgentSessionEvent, AgentSessionItem } from "openai-agents-sdk/resources/beta/agents/agents";
 import type { Turn } from "openai-agents-sdk/resources/beta/agents/sessions/turns/turns";
+import {
+  OPENAI_WIF_SENTINEL_API_KEY,
+  createOpenAIOidcFetch,
+  resolveOpenAIOidcConfig,
+} from "@influence/engine/aws-oidc-auth";
 import { maxPackageBytes } from "../portable-package";
 import { decodeDraft, type SourceDraft } from "./author-contract";
 import { authorModel, type BuildReasoningEffort } from "./build-provider";
@@ -84,6 +89,15 @@ export interface CodexWorkspace {
 }
 
 export function codexSessions() {
+  const oidcConfig = resolveOpenAIOidcConfig();
+  if (oidcConfig) {
+    return new OpenAI({
+      apiKey: OPENAI_WIF_SENTINEL_API_KEY,
+      fetch: createOpenAIOidcFetch(oidcConfig, fetch),
+      maxRetries: 2,
+      timeout: 45_000,
+    }).beta.agents.sessions;
+  }
   return new OpenAI({ apiKey: process.env.OPENAI_API_KEY, maxRetries: 2, timeout: 45_000 }).beta.agents.sessions;
 }
 type Sessions = ReturnType<typeof codexSessions>;

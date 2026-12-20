@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, isNull, sql } from "drizzle-orm";
 import sharp from "sharp";
+import { isGeminiAuthConfigured, isOpenAIAuthConfigured } from "@influence/engine/aws-oidc-auth";
 import type { CompetitionBackgroundId } from "@influence/engine/competitions/backgrounds";
 import type { CompetitionMediaAsset } from "@influence/engine/competitions/manifest";
 import { byteDigest } from "@influence/engine/competitions/package-integrity";
@@ -257,9 +258,9 @@ async function generateOneJournaledRoom(
     hooksForTests?: RoomGeneratorTestHooks;
   },
 ): Promise<StoredRoomAsset | null> {
-  const imageModel = process.env.GEMINI_API_KEY?.trim()
+  const imageModel = isGeminiAuthConfigured()
     ? undefined
-    : process.env.OPENAI_API_KEY?.trim()
+    : isOpenAIAuthConfigured()
       ? ("openai:gpt-image-2.6" as const)
       : undefined;
   const request: VisualImageRequest = {

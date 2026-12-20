@@ -1,4 +1,5 @@
 import sharp from "sharp";
+import { isOpenAIAuthConfigured } from "@influence/engine/aws-oidc-auth";
 import { VisualIdentityFailure } from "@influence/engine/visual-localization";
 import { recordVisualOperationEvent, visualFailureEvidence } from "./visual-diagnostics.js";
 import { and, eq } from "drizzle-orm";
@@ -58,8 +59,7 @@ export async function renderVisualCandidate(db: DrizzleDB, scene: StoredVisualSc
   operationPrefix?: string; reusePrefix?: string; jobId?: string;
   onStep?: (step: string) => Promise<void>; onImage?: (id: string) => Promise<void>;
 } = {}) {
-    const apiKey = process.env.OPENAI_API_KEY;
-    if (!apiKey) throw new Error("Missing OpenAI scene verification credential");
+    if (!isOpenAIAuthConfigured()) throw new Error("Missing OpenAI scene verification credential");
     const { plan, gameId } = scene;
     const gameVisualConfig = await readGameVisualImageConfig(db, gameId);
     const imageModel = options.renderContext?.imageModel ?? gameVisualConfig.imageModel;
@@ -98,7 +98,7 @@ export async function renderVisualCandidate(db: DrizzleDB, scene: StoredVisualSc
       operationKey: `${renderKey}:${suffix}:${VISUAL_LOCALIZATION_VERSION}${allowMissing ? ":partial-v1" : ""}`,
       reuseOperationKey: reuse(`${suffix}:${VISUAL_LOCALIZATION_VERSION}${allowMissing ? ":partial-v1" : ""}`), scene: image,
       references: members.map(({ member, image }) => ({ image, players: [{ id: member.id, name: member.name }] })),
-      allowMissing: allowMissing && members.length > 0, apiKey, signal, beforeDispatch,
+      allowMissing: allowMissing && members.length > 0, signal, beforeDispatch,
     });
     const shot = async (image: Buffer, ids: string[], localization: Awaited<ReturnType<typeof localize>>): Promise<StoredVisualShot> => ({
       imageArtifactId: await storeVisualArtifact(db, gameId, image),

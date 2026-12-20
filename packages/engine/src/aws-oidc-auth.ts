@@ -1,0 +1,1301 @@
+import { createHash, createHmac } from "node:crypto";
+import { readFileSync } from "node:fs";
+import type { AccessToken, AccessTokenProvider } from "@anthropic-ai/sdk/lib/credentials";
+
+export const DEFAULT_OPENAI_OIDC_AUDIENCE = "https://api.openai.com/v1";
+export const DEFAULT_OPENAI_OAUTH_TOKEN_URL = "https://auth.openai.com/oauth/token";
+
+export const DEFAULT_ANTHROPIC_OIDC_AUDIENCE = "https://api.anthropic.com";
+export const DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com";
+const ANTHROPIC_TOKEN_PATH = "/v1/oauth/token";
+const ANTHROPIC_OAUTH_API_BETA_HEADER = "oauth-2025-04-20";
+const ANTHROPIC_FEDERATION_BETA_HEADER = "oidc-federation-2026-04-01";
+
+export const DEFAULT_GEMINI_OIDC_AUDIENCE = "https://generativelanguage.googleapis.com";
+export const DEFAULT_GEMINI_WIF_STS_URL = "https://sts.googleapis.com/v1/token";
+export const DEFAULT_GEMINI_WIF_IAM_CREDENTIALS_URL = "https://iamcredentials.googleapis.com";
+export const DEFAULT_GEMINI_WIF_SCOPE =
+  "https://www.googleapis.com/auth/generative-language https://www.googleapis.com/auth/cloud-platform";
+const GCP_STS_IMPERSONATION_SCOPE = "https://www.googleapis.com/auth/cloud-platform";
+
+export const OPENAI_WIF_SENTINEL_API_KEY = "aws-oidc-wif-openai";
+export const GEMINI_WIF_SENTINEL_API_KEY = "aws-oidc-wif-gemini";
+
+const DEFAULT_AWS_REGION = "us-west-1";
+const DEFAULT_OIDC_DURATION_SECONDS = 300;
+const MIN_OIDC_DURATION_SECONDS = 60;
+const MAX_OIDC_DURATION_SECONDS = 300;
+const DEFAULT_REFRESH_MARGIN_MS = 90_000;
+const AWS_CREDENTIAL_REFRESH_MARGIN_MS = 60_000;
+const TOKEN_EXCHANGE_TIMEOUT_MS = 15_000;
+const METADATA_TIMEOUT_MS = 3_000;
+
+export type AwsOidcSigningAlgorithm = "RS256" | "ES384";
+
+export interface AwsRuntimeCredentials {
+  accessKeyId: string;
+  secretAccessKey: string;
+  sessionToken?: string;
+}
+
+export type AwsRuntimeCredentialResolver = (
+  region: string,
+  env: NodeJS.ProcessEnv,
+  fetchFn: typeof fetch,
+) => Promise<AwsRuntimeCredentials>;
+
+export interface OpenAIOidcConfig {
+  identityProviderId: string;
+  serviceAccountId: string;
+  audience: string;
+  tokenUrl: string;
+  region: string;
+  signingAlgorithm: AwsOidcSigningAlgorithm;
+  durationSeconds: number;
+}
+
+export interface AnthropicOidcConfig {
+  federationRuleId: string;
+  organizationId: string;
+  serviceAccountId?: string;
+  workspaceId?: string;
+  audience: string;
+  baseUrl: string;
+  region: string;
+  signingAlgorithm: AwsOidcSigningAlgorithm;
+  durationSeconds: number;
+}
+
+export interface GeminiOidcConfig {
+  wifAudience: string;
+  projectId: string;
+  serviceAccountEmail?: string;
+  oidcAudience: string;
+  stsUrl: string;
+  iamCredentialsUrl: string;
+  scope: string;
+  region: string;
+  signingAlgorithm: AwsOidcSigningAlgorithm;
+  durationSeconds: number;
+}
+
+export interface AwsOidcAuthRuntimeOptions {
+  env?: NodeJS.ProcessEnv;
+  fetchFn?: typeof fetch;
+  resolveCredentials?: AwsRuntimeCredentialResolver;
+  nowMs?: () => number;
+}
+
+export interface ProviderAuthResolution {
+  mode: "aws-oidc-wif" | "api-key";
+  source: string;
+  headers: Record<string, string>;
+  secretValues: string[];
+  token?: string;
+}
+
+export class AwsOidcAuthError extends Error {
+  readonly status?: number;
+  constructor(message: string, options?: { status?: number; cause?: unknown }) {
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = "AwsOidcAuthError";
+    if (options?.status !== undefined) this.status = options.status;
+  }
+}
+
+interface CachedProviderToken {
+  token: string;
+  expiresAtMs: number;
+  refreshAtMs: number;
+}
+
+interface CachedAwsCredentials {
+  credentials: AwsRuntimeCredentials;
+  expiresAtMs: number;
+}
+
+const providerTokenCache = new Map<string, CachedProviderToken>();
+const providerTokenInFlight = new Map<string, Promise<CachedProviderToken>>();
+const awsCredentialCache = new Map<string, CachedAwsCredentials>();
+
+export function resetAwsOidcTokenCacheForTests(): void {
+  providerTokenCache.clear();
+  providerTokenInFlight.clear();
+  awsCredentialCache.clear();
+}
+
+function resolveAwsRegion(env: NodeJS.ProcessEnv): string {
+  return (
+    env.AWS_REGION?.trim()
+    || env.HOUSE_SSM_REGION?.trim()
+    || env.AWS_DEFAULT_REGION?.trim()
+    || DEFAULT_AWS_REGION
+  );
+}
+
+function resolveSigningAlgorithm(env: NodeJS.ProcessEnv): AwsOidcSigningAlgorithm {
+  const raw = env.HOUSE_AWS_OIDC_SIGNING_ALGORITHM?.trim().toUpperCase();
+  if (raw === "ES384") return "ES384";
+  return "RS256";
+}
+
+function resolveDurationSeconds(env: NodeJS.ProcessEnv): number {
+  const raw = env.HOUSE_AWS_OIDC_DURATION_SECONDS?.trim();
+  if (!raw) return DEFAULT_OIDC_DURATION_SECONDS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return DEFAULT_OIDC_DURATION_SECONDS;
+  return Math.max(MIN_OIDC_DURATION_SECONDS, Math.min(MAX_OIDC_DURATION_SECONDS, Math.floor(parsed)));
+}
+
+function assertSecureEndpointUrl(rawUrl: string, label: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new AwsOidcAuthError(`Invalid ${label} URL`);
+  }
+  if (parsed.protocol === "https:") return parsed;
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (parsed.protocol === "http:" && (host === "localhost" || host === "127.0.0.1" || host === "::1")) {
+    return parsed;
+  }
+  throw new AwsOidcAuthError(`Refusing insecure non-HTTPS ${label} endpoint`);
+}
+
+function assertAllowedContainerCredentialsUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new AwsOidcAuthError("Invalid AWS_CONTAINER_CREDENTIALS_FULL_URI");
+  }
+  if (parsed.protocol === "https:") return parsed;
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    parsed.protocol === "http:"
+    && (
+      host === "127.0.0.1"
+      || host === "localhost"
+      || host === "::1"
+      || host === "169.254.170.2"
+      || host === "169.254.170.23"
+    )
+  ) {
+    return parsed;
+  }
+  throw new AwsOidcAuthError("Disallowed host for AWS_CONTAINER_CREDENTIALS_FULL_URI");
+}
+
+function sha256Hex(value: string | Uint8Array): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function hmacSha256(key: string | Buffer, data: string): Buffer {
+  return createHmac("sha256", key).update(data, "utf8").digest();
+}
+
+function formatAmzDate(now: Date): { amzDate: string; dateStamp: string } {
+  const iso = now.toISOString().replace(/[:-]|\.\d{3}/g, "");
+  return { amzDate: iso, dateStamp: iso.slice(0, 8) };
+}
+
+function canonicalUriPath(pathname: string): string {
+  return pathname
+    .split("/")
+    .map((segment) =>
+      encodeURIComponent(segment).replace(
+        /[!'()*]/g,
+        (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+      ),
+    )
+    .join("/");
+}
+
+function canonicalQueryString(searchParams: URLSearchParams): string {
+  const entries = [...searchParams.entries()].map(
+    ([k, v]) => [encodeURIComponent(k), encodeURIComponent(v)] as const,
+  );
+  entries.sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
+  return entries.map(([k, v]) => `${k}=${v}`).join("&");
+}
+
+function signAwsStsRequest(input: {
+  url: string;
+  region: string;
+  body: string;
+  headers: Record<string, string>;
+  credentials: AwsRuntimeCredentials;
+  now: Date;
+}): Record<string, string> {
+  const parsed = new URL(input.url);
+  const { amzDate, dateStamp } = formatAmzDate(input.now);
+  const payloadHash = sha256Hex(input.body);
+
+  const lowerHeaders = new Map<string, string>();
+  for (const [k, v] of Object.entries(input.headers)) {
+    lowerHeaders.set(k.toLowerCase(), v.trim());
+  }
+  lowerHeaders.set("host", parsed.host);
+  lowerHeaders.set("x-amz-date", amzDate);
+  lowerHeaders.set("x-amz-content-sha256", payloadHash);
+  if (input.credentials.sessionToken) {
+    lowerHeaders.set("x-amz-security-token", input.credentials.sessionToken);
+  }
+
+  const sortedHeaderKeys = [...lowerHeaders.keys()].sort();
+  const canonicalHeaders = sortedHeaderKeys.map((k) => `${k}:${lowerHeaders.get(k)}\n`).join("");
+  const signedHeaders = sortedHeaderKeys.join(";");
+
+  const canonicalRequest = [
+    "POST",
+    canonicalUriPath(parsed.pathname || "/"),
+    canonicalQueryString(parsed.searchParams),
+    canonicalHeaders,
+    signedHeaders,
+    payloadHash,
+  ].join("\n");
+
+  const credentialScope = `${dateStamp}/${input.region}/sts/aws4_request`;
+  const stringToSign = [
+    "AWS4-HMAC-SHA256",
+    amzDate,
+    credentialScope,
+    sha256Hex(canonicalRequest),
+  ].join("\n");
+
+  const kDate = hmacSha256(`AWS4${input.credentials.secretAccessKey}`, dateStamp);
+  const kRegion = hmacSha256(kDate, input.region);
+  const kService = hmacSha256(kRegion, "sts");
+  const kSigning = hmacSha256(kService, "aws4_request");
+  const signature = createHmac("sha256", kSigning).update(stringToSign, "utf8").digest("hex");
+
+  const outHeaders: Record<string, string> = {};
+  for (const k of sortedHeaderKeys) {
+    if (k === "host") continue;
+    outHeaders[k] = lowerHeaders.get(k)!;
+  }
+  outHeaders.authorization = `AWS4-HMAC-SHA256 Credential=${input.credentials.accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
+  return outHeaders;
+}
+
+function parseAwsCredentialsPayload(raw: unknown): CachedAwsCredentials {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new AwsOidcAuthError("AWS metadata credential response was not a JSON object");
+  }
+  const record = raw as Record<string, unknown>;
+  const accessKeyId = typeof record.AccessKeyId === "string" ? record.AccessKeyId.trim() : "";
+  const secretAccessKey = typeof record.SecretAccessKey === "string" ? record.SecretAccessKey.trim() : "";
+  const sessionToken = typeof record.Token === "string" ? record.Token.trim() : undefined;
+  if (!accessKeyId || !secretAccessKey) {
+    throw new AwsOidcAuthError("AWS metadata credential response missed required keys");
+  }
+  const parsedExpiry = typeof record.Expiration === "string" ? Date.parse(record.Expiration) : Number.NaN;
+  const expiresAtMs = Number.isFinite(parsedExpiry) ? parsedExpiry : Date.now() + 5 * 60_000;
+  return {
+    credentials: {
+      accessKeyId,
+      secretAccessKey,
+      ...(sessionToken ? { sessionToken } : {}),
+    },
+    expiresAtMs,
+  };
+}
+
+export async function resolveDefaultAwsRuntimeCredentials(
+  _region: string,
+  env: NodeJS.ProcessEnv = process.env,
+  fetchFn: typeof fetch = fetch,
+  nowMs: () => number = Date.now,
+): Promise<AwsRuntimeCredentials> {
+  // 1. Ambient environment credentials (standard on AWS Lambda and local overrides)
+  const accessKeyId = env.AWS_ACCESS_KEY_ID?.trim();
+  const secretAccessKey = env.AWS_SECRET_ACCESS_KEY?.trim();
+  if (accessKeyId && secretAccessKey) {
+    const sessionToken = env.AWS_SESSION_TOKEN?.trim();
+    return {
+      accessKeyId,
+      secretAccessKey,
+      ...(sessionToken ? { sessionToken } : {}),
+    };
+  }
+
+  // 2. ECS Fargate / container task role credentials
+  const relativeUri = env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI?.trim();
+  const fullUri = env.AWS_CONTAINER_CREDENTIALS_FULL_URI?.trim();
+  if (relativeUri || fullUri) {
+    let url: string;
+    if (relativeUri) {
+      if (!relativeUri.startsWith("/")) {
+        throw new AwsOidcAuthError("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI must start with /");
+      }
+      url = `http://169.254.170.2${relativeUri}`;
+    } else {
+      url = assertAllowedContainerCredentialsUrl(fullUri!).toString();
+    }
+
+    const cached = awsCredentialCache.get(url);
+    if (cached && nowMs() < cached.expiresAtMs - AWS_CREDENTIAL_REFRESH_MARGIN_MS) {
+      return cached.credentials;
+    }
+
+    const headers: Record<string, string> = {};
+    const authToken = env.AWS_CONTAINER_AUTHORIZATION_TOKEN?.trim();
+    const authTokenFile = env.AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE?.trim();
+    if (authToken) {
+      headers.Authorization = authToken;
+    } else if (authTokenFile) {
+      headers.Authorization = readFileSync(authTokenFile, "utf8").trim();
+    }
+
+    const res = await fetchFn(url, {
+      method: "GET",
+      headers,
+      signal: AbortSignal.timeout(METADATA_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      throw new AwsOidcAuthError(`ECS container credential endpoint failed with HTTP ${res.status}`, {
+        status: res.status,
+      });
+    }
+    const parsed = parseAwsCredentialsPayload(await res.json());
+    awsCredentialCache.set(url, parsed);
+    return parsed.credentials;
+  }
+
+  // 3. EC2 IMDSv2 fallback
+  const imdsCacheKey = "ec2-imds-v2";
+  const cachedImds = awsCredentialCache.get(imdsCacheKey);
+  if (cachedImds && nowMs() < cachedImds.expiresAtMs - AWS_CREDENTIAL_REFRESH_MARGIN_MS) {
+    return cachedImds.credentials;
+  }
+  try {
+    const tokenRes = await fetchFn("http://169.254.169.254/latest/api/token", {
+      method: "PUT",
+      headers: { "X-aws-ec2-metadata-token-ttl-seconds": "21600" },
+      signal: AbortSignal.timeout(METADATA_TIMEOUT_MS),
+    });
+    if (!tokenRes.ok) {
+      throw new AwsOidcAuthError(`IMDSv2 token request failed with HTTP ${tokenRes.status}`, {
+        status: tokenRes.status,
+      });
+    }
+    const imdsToken = (await tokenRes.text()).trim();
+    const roleRes = await fetchFn("http://169.254.169.254/latest/meta-data/iam/security-credentials/", {
+      method: "GET",
+      headers: { "X-aws-ec2-metadata-token": imdsToken },
+      signal: AbortSignal.timeout(METADATA_TIMEOUT_MS),
+    });
+    if (!roleRes.ok) {
+      throw new AwsOidcAuthError(`IMDSv2 role lookup failed with HTTP ${roleRes.status}`, {
+        status: roleRes.status,
+      });
+    }
+    const roleName = (await roleRes.text()).trim().split(/\r?\n/)[0]?.trim();
+    if (!roleName) {
+      throw new AwsOidcAuthError("IMDSv2 returned no IAM role name");
+    }
+    const credsRes = await fetchFn(
+      `http://169.254.169.254/latest/meta-data/iam/security-credentials/${encodeURIComponent(roleName)}`,
+      {
+        method: "GET",
+        headers: { "X-aws-ec2-metadata-token": imdsToken },
+        signal: AbortSignal.timeout(METADATA_TIMEOUT_MS),
+      },
+    );
+    if (!credsRes.ok) {
+      throw new AwsOidcAuthError(`IMDSv2 credential fetch failed with HTTP ${credsRes.status}`, {
+        status: credsRes.status,
+      });
+    }
+    const parsed = parseAwsCredentialsPayload(await credsRes.json());
+    awsCredentialCache.set(imdsCacheKey, parsed);
+    return parsed.credentials;
+  } catch (error) {
+    if (error instanceof AwsOidcAuthError) throw error;
+    throw new AwsOidcAuthError("AWS runtime credentials are unavailable for OIDC federation", {
+      cause: error,
+    });
+  }
+}
+
+function unescapeXml(value: string): string {
+  return value
+    .replaceAll("&amp;", "&")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", "\"")
+    .replaceAll("&apos;", "'");
+}
+
+function extractXmlTag(xml: string, tagName: string): string | null {
+  const match = new RegExp(`<${tagName}>([\\s\\S]*?)</${tagName}>`).exec(xml);
+  return match?.[1] ? unescapeXml(match[1].trim()) : null;
+}
+
+function sanitizeOAuthErrorSummary(status: number, bodyText: string): string {
+  try {
+    const parsed = JSON.parse(bodyText) as Record<string, unknown>;
+    const errCode = typeof parsed.error === "string" ? parsed.error : null;
+    const errDesc = typeof parsed.error_description === "string" ? parsed.error_description : null;
+    const nestedErr = parsed.error && typeof parsed.error === "object" && !Array.isArray(parsed.error)
+      ? parsed.error as Record<string, unknown>
+      : null;
+    const nestedMessage = typeof nestedErr?.message === "string" ? nestedErr.message : null;
+    const parts = [errCode, errDesc, nestedMessage].filter((v): v is string => Boolean(v));
+    if (parts.length > 0) return `HTTP ${status}: ${parts.join(" — ").slice(0, 300)}`;
+  } catch {
+    // Non-JSON response; do not echo raw bodies that might reflect assertions.
+  }
+  return `HTTP ${status}`;
+}
+
+export async function fetchAwsWebIdentityToken(input: {
+  audience: string;
+  region: string;
+  signingAlgorithm: AwsOidcSigningAlgorithm;
+  durationSeconds: number;
+  env?: NodeJS.ProcessEnv;
+  fetchFn?: typeof fetch;
+  resolveCredentials?: AwsRuntimeCredentialResolver;
+  nowMs?: () => number;
+}): Promise<{ webIdentityToken: string; expiresAtMs: number }> {
+  const env = input.env ?? process.env;
+  const fetchFn = input.fetchFn ?? fetch;
+  const nowMs = input.nowMs ?? Date.now;
+  const resolveCredentials = input.resolveCredentials
+    ?? ((region, targetEnv, targetFetch) =>
+      resolveDefaultAwsRuntimeCredentials(region, targetEnv, targetFetch, nowMs));
+
+  const credentials = await resolveCredentials(input.region, env, fetchFn);
+  const stsUrl = `https://sts.${input.region}.amazonaws.com/`;
+  const params = new URLSearchParams({
+    Action: "GetWebIdentityToken",
+    Version: "2011-06-15",
+    "Audience.member.1": input.audience,
+    DurationSeconds: String(input.durationSeconds),
+    SigningAlgorithm: input.signingAlgorithm,
+  });
+  const body = params.toString();
+  const headers = signAwsStsRequest({
+    url: stsUrl,
+    region: input.region,
+    body,
+    headers: { "content-type": "application/x-www-form-urlencoded; charset=utf-8" },
+    credentials,
+    now: new Date(nowMs()),
+  });
+
+  const response = await fetchFn(stsUrl, {
+    method: "POST",
+    headers,
+    body,
+    signal: AbortSignal.timeout(TOKEN_EXCHANGE_TIMEOUT_MS),
+  });
+  const xml = await response.text();
+  if (!response.ok) {
+    const code = extractXmlTag(xml, "Code");
+    const message = extractXmlTag(xml, "Message");
+    const detail = [code, message].filter(Boolean).join(": ");
+    throw new AwsOidcAuthError(
+      `AWS STS GetWebIdentityToken failed (HTTP ${response.status}${detail ? ` — ${detail}` : ""})`,
+      { status: response.status },
+    );
+  }
+
+  const webIdentityToken = extractXmlTag(xml, "WebIdentityToken");
+  if (!webIdentityToken || webIdentityToken.split(".").length !== 3) {
+    throw new AwsOidcAuthError("AWS STS GetWebIdentityToken response missing valid WebIdentityToken JWT");
+  }
+  const expirationRaw = extractXmlTag(xml, "Expiration");
+  const parsedExpiration = expirationRaw ? Date.parse(expirationRaw) : Number.NaN;
+  const expiresAtMs = Number.isFinite(parsedExpiration)
+    ? parsedExpiration
+    : nowMs() + input.durationSeconds * 1_000;
+  return { webIdentityToken, expiresAtMs };
+}
+
+export function resolveOpenAIOidcConfig(env: NodeJS.ProcessEnv = process.env): OpenAIOidcConfig | null {
+  const identityProviderId = env.OPENAI_IDENTITY_PROVIDER_ID?.trim();
+  const serviceAccountId = env.OPENAI_SERVICE_ACCOUNT_ID?.trim();
+  if (!identityProviderId || !serviceAccountId) return null;
+  const tokenUrl = env.OPENAI_OAUTH_TOKEN_URL?.trim() || DEFAULT_OPENAI_OAUTH_TOKEN_URL;
+  assertSecureEndpointUrl(tokenUrl, "OpenAI OAuth token");
+  return {
+    identityProviderId,
+    serviceAccountId,
+    audience: env.OPENAI_OIDC_AUDIENCE?.trim() || DEFAULT_OPENAI_OIDC_AUDIENCE,
+    tokenUrl,
+    region: resolveAwsRegion(env),
+    signingAlgorithm: resolveSigningAlgorithm(env),
+    durationSeconds: resolveDurationSeconds(env),
+  };
+}
+
+export function resolveAnthropicOidcConfig(env: NodeJS.ProcessEnv = process.env): AnthropicOidcConfig | null {
+  const federationRuleId = env.ANTHROPIC_FEDERATION_RULE_ID?.trim();
+  const organizationId = env.ANTHROPIC_ORGANIZATION_ID?.trim();
+  if (!federationRuleId || !organizationId) return null;
+  const baseUrl = (env.ANTHROPIC_BASE_URL?.trim() || DEFAULT_ANTHROPIC_BASE_URL).replace(/\/+$/, "");
+  assertSecureEndpointUrl(baseUrl, "Anthropic token");
+  const serviceAccountId = env.ANTHROPIC_SERVICE_ACCOUNT_ID?.trim() || undefined;
+  const workspaceId = env.ANTHROPIC_WORKSPACE_ID?.trim() || undefined;
+  return {
+    federationRuleId,
+    organizationId,
+    ...(serviceAccountId ? { serviceAccountId } : {}),
+    ...(workspaceId ? { workspaceId } : {}),
+    audience: env.ANTHROPIC_OIDC_AUDIENCE?.trim() || DEFAULT_ANTHROPIC_OIDC_AUDIENCE,
+    baseUrl,
+    region: resolveAwsRegion(env),
+    signingAlgorithm: resolveSigningAlgorithm(env),
+    durationSeconds: resolveDurationSeconds(env),
+  };
+}
+
+export function resolveGeminiOidcConfig(env: NodeJS.ProcessEnv = process.env): GeminiOidcConfig | null {
+  const wifAudience = env.GEMINI_WIF_AUDIENCE?.trim();
+  const projectId = env.GEMINI_WIF_PROJECT_ID?.trim();
+  if (!wifAudience || !projectId) return null;
+  const stsUrl = env.GEMINI_WIF_STS_URL?.trim() || DEFAULT_GEMINI_WIF_STS_URL;
+  const iamCredentialsUrl = (
+    env.GEMINI_WIF_IAM_CREDENTIALS_URL?.trim() || DEFAULT_GEMINI_WIF_IAM_CREDENTIALS_URL
+  ).replace(/\/+$/, "");
+  assertSecureEndpointUrl(stsUrl, "Google STS");
+  assertSecureEndpointUrl(iamCredentialsUrl, "Google IAM Credentials");
+  const serviceAccountEmail = env.GEMINI_WIF_SERVICE_ACCOUNT_EMAIL?.trim() || undefined;
+  return {
+    wifAudience,
+    projectId,
+    ...(serviceAccountEmail ? { serviceAccountEmail } : {}),
+    oidcAudience: env.GEMINI_OIDC_AUDIENCE?.trim() || DEFAULT_GEMINI_OIDC_AUDIENCE,
+    stsUrl,
+    iamCredentialsUrl,
+    scope: env.GEMINI_WIF_SCOPE?.trim() || DEFAULT_GEMINI_WIF_SCOPE,
+    region: resolveAwsRegion(env),
+    signingAlgorithm: resolveSigningAlgorithm(env),
+    durationSeconds: resolveDurationSeconds(env),
+  };
+}
+
+export function isOpenAIOidcConfigured(env: NodeJS.ProcessEnv = process.env): boolean {
+  return Boolean(env.OPENAI_IDENTITY_PROVIDER_ID?.trim() && env.OPENAI_SERVICE_ACCOUNT_ID?.trim());
+}
+
+export function isAnthropicOidcConfigured(env: NodeJS.ProcessEnv = process.env): boolean {
+  return Boolean(env.ANTHROPIC_FEDERATION_RULE_ID?.trim() && env.ANTHROPIC_ORGANIZATION_ID?.trim());
+}
+
+export function isGeminiOidcConfigured(env: NodeJS.ProcessEnv = process.env): boolean {
+  return Boolean(env.GEMINI_WIF_AUDIENCE?.trim() && env.GEMINI_WIF_PROJECT_ID?.trim());
+}
+
+export function isOpenAIAuthConfigured(env: NodeJS.ProcessEnv = process.env): boolean {
+  return isOpenAIOidcConfigured(env) || Boolean(env.OPENAI_API_KEY?.trim());
+}
+
+export function isAnthropicAuthConfigured(env: NodeJS.ProcessEnv = process.env): boolean {
+  return isAnthropicOidcConfigured(env) || Boolean(env.ANTHROPIC_API_KEY?.trim());
+}
+
+export function isGeminiAuthConfigured(env: NodeJS.ProcessEnv = process.env): boolean {
+  return isGeminiOidcConfigured(env) || Boolean(env.GEMINI_API_KEY?.trim());
+}
+
+export function getOpenAIAuthSource(env: NodeJS.ProcessEnv = process.env): string | null {
+  if (isOpenAIOidcConfigured(env)) return "aws-oidc-wif";
+  if (env.OPENAI_API_KEY?.trim()) return "OPENAI_API_KEY";
+  return null;
+}
+
+export function getAnthropicAuthSource(env: NodeJS.ProcessEnv = process.env): string | null {
+  if (isAnthropicOidcConfigured(env)) return "aws-oidc-wif";
+  if (env.ANTHROPIC_API_KEY?.trim()) return "ANTHROPIC_API_KEY";
+  return null;
+}
+
+export function getGeminiAuthSource(env: NodeJS.ProcessEnv = process.env): string | null {
+  if (isGeminiOidcConfigured(env)) return "aws-oidc-wif";
+  if (env.GEMINI_API_KEY?.trim()) return "GEMINI_API_KEY";
+  return null;
+}
+
+function buildCachedToken(token: string, expiresAtMs: number, nowMs: number): CachedProviderToken {
+  const ttlMs = Math.max(0, expiresAtMs - nowMs);
+  const marginMs = Math.min(DEFAULT_REFRESH_MARGIN_MS, Math.floor(ttlMs / 2));
+  return {
+    token,
+    expiresAtMs,
+    refreshAtMs: expiresAtMs - marginMs,
+  };
+}
+
+async function getOrMintCachedToken(
+  cacheKey: string,
+  mint: () => Promise<CachedProviderToken>,
+  nowMs: () => number,
+  forceRefresh = false,
+): Promise<CachedProviderToken> {
+  if (!forceRefresh) {
+    const cached = providerTokenCache.get(cacheKey);
+    if (cached && nowMs() < cached.refreshAtMs) {
+      return cached;
+    }
+  }
+  const existingFlight = providerTokenInFlight.get(cacheKey);
+  if (existingFlight && !forceRefresh) {
+    return existingFlight;
+  }
+
+  const flight = (async () => {
+    const minted = await mint();
+    providerTokenCache.set(cacheKey, minted);
+    return minted;
+  })();
+  providerTokenInFlight.set(cacheKey, flight);
+  try {
+    return await flight;
+  } finally {
+    if (providerTokenInFlight.get(cacheKey) === flight) {
+      providerTokenInFlight.delete(cacheKey);
+    }
+  }
+}
+
+function invalidateCachedTokenIfMatching(cacheKey: string, failedToken: string): void {
+  const current = providerTokenCache.get(cacheKey);
+  if (current?.token === failedToken) {
+    providerTokenCache.delete(cacheKey);
+  }
+}
+
+function openAICacheKey(config: OpenAIOidcConfig): string {
+  return `openai:${config.region}:${config.tokenUrl}:${config.audience}:${config.identityProviderId}:${config.serviceAccountId}`;
+}
+
+function anthropicCacheKey(config: AnthropicOidcConfig): string {
+  return `anthropic:${config.region}:${config.baseUrl}:${config.audience}:${config.organizationId}:${config.federationRuleId}:${config.serviceAccountId ?? ""}:${config.workspaceId ?? ""}`;
+}
+
+function geminiCacheKey(config: GeminiOidcConfig): string {
+  return `gemini:${config.region}:${config.stsUrl}:${config.oidcAudience}:${config.wifAudience}:${config.projectId}:${config.serviceAccountEmail ?? ""}:${config.scope}`;
+}
+
+export async function mintOpenAIOidcToken(
+  config: OpenAIOidcConfig,
+  options: AwsOidcAuthRuntimeOptions & { forceRefresh?: boolean } = {},
+): Promise<CachedProviderToken> {
+  const env = options.env ?? process.env;
+  const fetchFn = options.fetchFn ?? fetch;
+  const nowMs = options.nowMs ?? Date.now;
+  const cacheKey = openAICacheKey(config);
+
+  return getOrMintCachedToken(
+    cacheKey,
+    async () => {
+      const { webIdentityToken } = await fetchAwsWebIdentityToken({
+        audience: config.audience,
+        region: config.region,
+        signingAlgorithm: config.signingAlgorithm,
+        durationSeconds: config.durationSeconds,
+        env,
+        fetchFn,
+        resolveCredentials: options.resolveCredentials,
+        nowMs,
+      });
+
+      const response = await fetchFn(config.tokenUrl, {
+        method: "POST",
+        redirect: "manual",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+          subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
+          subject_token: webIdentityToken,
+          identity_provider_id: config.identityProviderId,
+          service_account_id: config.serviceAccountId,
+        }),
+        signal: AbortSignal.timeout(TOKEN_EXCHANGE_TIMEOUT_MS),
+      });
+
+      const bodyText = await response.text();
+      if (!response.ok) {
+        throw new AwsOidcAuthError(
+          `OpenAI OIDC token exchange failed (${sanitizeOAuthErrorSummary(response.status, bodyText)})`,
+          { status: response.status },
+        );
+      }
+
+      let parsed: Record<string, unknown>;
+      try {
+        const value = JSON.parse(bodyText) as unknown;
+        if (!value || typeof value !== "object" || Array.isArray(value)) {
+          throw new Error("Non-object JSON");
+        }
+        parsed = value as Record<string, unknown>;
+      } catch {
+        throw new AwsOidcAuthError("OpenAI OIDC token exchange returned invalid JSON");
+      }
+
+      const accessToken = typeof parsed.access_token === "string" ? parsed.access_token.trim() : "";
+      const expiresIn = Number(parsed.expires_in);
+      if (!accessToken || !Number.isFinite(expiresIn) || expiresIn <= 0) {
+        throw new AwsOidcAuthError("OpenAI OIDC token exchange response missing access_token or expires_in");
+      }
+
+      const currentMs = nowMs();
+      return buildCachedToken(accessToken, currentMs + Math.min(expiresIn, 3600) * 1_000, currentMs);
+    },
+    nowMs,
+    options.forceRefresh ?? false,
+  );
+}
+
+export async function mintAnthropicOidcToken(
+  config: AnthropicOidcConfig,
+  options: AwsOidcAuthRuntimeOptions & { forceRefresh?: boolean } = {},
+): Promise<CachedProviderToken> {
+  const env = options.env ?? process.env;
+  const fetchFn = options.fetchFn ?? fetch;
+  const nowMs = options.nowMs ?? Date.now;
+  const cacheKey = anthropicCacheKey(config);
+
+  return getOrMintCachedToken(
+    cacheKey,
+    async () => {
+      const { webIdentityToken } = await fetchAwsWebIdentityToken({
+        audience: config.audience,
+        region: config.region,
+        signingAlgorithm: config.signingAlgorithm,
+        durationSeconds: config.durationSeconds,
+        env,
+        fetchFn,
+        resolveCredentials: options.resolveCredentials,
+        nowMs,
+      });
+
+      const payload: Record<string, string> = {
+        grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        assertion: webIdentityToken,
+        federation_rule_id: config.federationRuleId,
+        organization_id: config.organizationId,
+      };
+      if (config.serviceAccountId) payload.service_account_id = config.serviceAccountId;
+      if (config.workspaceId) payload.workspace_id = config.workspaceId;
+
+      const response = await fetchFn(`${config.baseUrl}${ANTHROPIC_TOKEN_PATH}`, {
+        method: "POST",
+        redirect: "manual",
+        headers: {
+          "Content-Type": "application/json",
+          "anthropic-beta": `${ANTHROPIC_OAUTH_API_BETA_HEADER},${ANTHROPIC_FEDERATION_BETA_HEADER}`,
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(TOKEN_EXCHANGE_TIMEOUT_MS),
+      });
+
+      const bodyText = await response.text();
+      if (!response.ok) {
+        throw new AwsOidcAuthError(
+          `Anthropic OIDC token exchange failed (${sanitizeOAuthErrorSummary(response.status, bodyText)})`,
+          { status: response.status },
+        );
+      }
+
+      let parsed: Record<string, unknown>;
+      try {
+        const value = JSON.parse(bodyText) as unknown;
+        if (!value || typeof value !== "object" || Array.isArray(value)) {
+          throw new Error("Non-object JSON");
+        }
+        parsed = value as Record<string, unknown>;
+      } catch {
+        throw new AwsOidcAuthError("Anthropic OIDC token exchange returned invalid JSON");
+      }
+
+      const accessToken = typeof parsed.access_token === "string" ? parsed.access_token.trim() : "";
+      const expiresIn = Number(parsed.expires_in);
+      if (!accessToken || !Number.isFinite(expiresIn) || expiresIn <= 0) {
+        throw new AwsOidcAuthError("Anthropic OIDC token exchange response missing access_token or expires_in");
+      }
+
+      const currentMs = nowMs();
+      return buildCachedToken(accessToken, currentMs + expiresIn * 1_000, currentMs);
+    },
+    nowMs,
+    options.forceRefresh ?? false,
+  );
+}
+
+export async function mintGeminiOidcToken(
+  config: GeminiOidcConfig,
+  options: AwsOidcAuthRuntimeOptions & { forceRefresh?: boolean } = {},
+): Promise<CachedProviderToken> {
+  const env = options.env ?? process.env;
+  const fetchFn = options.fetchFn ?? fetch;
+  const nowMs = options.nowMs ?? Date.now;
+  const cacheKey = geminiCacheKey(config);
+
+  return getOrMintCachedToken(
+    cacheKey,
+    async () => {
+      const { webIdentityToken } = await fetchAwsWebIdentityToken({
+        audience: config.oidcAudience,
+        region: config.region,
+        signingAlgorithm: config.signingAlgorithm,
+        durationSeconds: config.durationSeconds,
+        env,
+        fetchFn,
+        resolveCredentials: options.resolveCredentials,
+        nowMs,
+      });
+
+      const parsedScopes = config.scope
+        .split(/[\s,]+/)
+        .map((entry) => entry.trim())
+        .filter(Boolean);
+      const effectiveScopes = parsedScopes.length > 0
+        ? parsedScopes
+        : [GCP_STS_IMPERSONATION_SCOPE];
+
+      const stsResponse = await fetchFn(config.stsUrl, {
+        method: "POST",
+        redirect: "manual",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          grantType: "urn:ietf:params:oauth:grant-type:token-exchange",
+          audience: config.wifAudience,
+          scope: config.serviceAccountEmail ? GCP_STS_IMPERSONATION_SCOPE : effectiveScopes.join(" "),
+          requestedTokenType: "urn:ietf:params:oauth:token-type:access_token",
+          subjectToken: webIdentityToken,
+          subjectTokenType: "urn:ietf:params:oauth:token-type:jwt",
+        }),
+        signal: AbortSignal.timeout(TOKEN_EXCHANGE_TIMEOUT_MS),
+      });
+
+      const stsBodyText = await stsResponse.text();
+      if (!stsResponse.ok) {
+        throw new AwsOidcAuthError(
+          `Google Cloud STS token exchange failed (${sanitizeOAuthErrorSummary(stsResponse.status, stsBodyText)})`,
+          { status: stsResponse.status },
+        );
+      }
+
+      let stsParsed: Record<string, unknown>;
+      try {
+        const value = JSON.parse(stsBodyText) as unknown;
+        if (!value || typeof value !== "object" || Array.isArray(value)) {
+          throw new Error("Non-object JSON");
+        }
+        stsParsed = value as Record<string, unknown>;
+      } catch {
+        throw new AwsOidcAuthError("Google Cloud STS token exchange returned invalid JSON");
+      }
+
+      const federatedToken = typeof stsParsed.access_token === "string" ? stsParsed.access_token.trim() : "";
+      const stsExpiresIn = Number(stsParsed.expires_in);
+      if (!federatedToken || !Number.isFinite(stsExpiresIn) || stsExpiresIn <= 0) {
+        throw new AwsOidcAuthError("Google Cloud STS response missing access_token or expires_in");
+      }
+
+      if (!config.serviceAccountEmail) {
+        const currentMs = nowMs();
+        return buildCachedToken(federatedToken, currentMs + stsExpiresIn * 1_000, currentMs);
+      }
+
+      const impersonationUrl = `${config.iamCredentialsUrl}/v1/projects/-/serviceAccounts/${encodeURIComponent(config.serviceAccountEmail)}:generateAccessToken`;
+      const saResponse = await fetchFn(impersonationUrl, {
+        method: "POST",
+        redirect: "manual",
+        headers: {
+          Authorization: `Bearer ${federatedToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          scope: effectiveScopes,
+          lifetime: "3600s",
+        }),
+        signal: AbortSignal.timeout(TOKEN_EXCHANGE_TIMEOUT_MS),
+      });
+
+      const saBodyText = await saResponse.text();
+      if (!saResponse.ok) {
+        throw new AwsOidcAuthError(
+          `Google IAM Credentials generateAccessToken failed (${sanitizeOAuthErrorSummary(saResponse.status, saBodyText)})`,
+          { status: saResponse.status },
+        );
+      }
+
+      let saParsed: Record<string, unknown>;
+      try {
+        const value = JSON.parse(saBodyText) as unknown;
+        if (!value || typeof value !== "object" || Array.isArray(value)) {
+          throw new Error("Non-object JSON");
+        }
+        saParsed = value as Record<string, unknown>;
+      } catch {
+        throw new AwsOidcAuthError("Google IAM Credentials generateAccessToken returned invalid JSON");
+      }
+
+      const accessToken = typeof saParsed.accessToken === "string" ? saParsed.accessToken.trim() : "";
+      const expireTime = typeof saParsed.expireTime === "string" ? Date.parse(saParsed.expireTime) : Number.NaN;
+      if (!accessToken) {
+        throw new AwsOidcAuthError("Google IAM Credentials response missing accessToken");
+      }
+      const currentMs = nowMs();
+      const expiresAtMs = Number.isFinite(expireTime) ? expireTime : currentMs + 3600 * 1_000;
+      return buildCachedToken(accessToken, expiresAtMs, currentMs);
+    },
+    nowMs,
+    options.forceRefresh ?? false,
+  );
+}
+
+/**
+ * Returns an `@anthropic-ai/sdk` AccessTokenProvider backed by AWS STS
+ * GetWebIdentityToken + Anthropic OIDC federation. Pass as `credentials` with
+ * `apiKey: null` so the SDK natively handles `Authorization: Bearer`,
+ * `anthropic-beta: oauth-2025-04-20`, caching, and 401 refresh.
+ */
+export function createAnthropicOidcAccessTokenProvider(
+  config: AnthropicOidcConfig,
+  options: AwsOidcAuthRuntimeOptions = {},
+): AccessTokenProvider {
+  const cacheKey = anthropicCacheKey(config);
+  return async (opts): Promise<AccessToken> => {
+    if (opts?.forceRefresh) {
+      providerTokenCache.delete(cacheKey);
+    }
+    const cached = await mintAnthropicOidcToken(config, {
+      ...options,
+      forceRefresh: opts?.forceRefresh ?? false,
+    });
+    return {
+      token: cached.token,
+      expiresAt: Math.floor(cached.expiresAtMs / 1_000),
+    };
+  };
+}
+
+export async function resolveOpenAIAuthHeaders(
+  options: AwsOidcAuthRuntimeOptions & { apiKey?: string; forceRefresh?: boolean } = {},
+): Promise<ProviderAuthResolution | null> {
+  const explicitKey = options.apiKey?.trim();
+  if (explicitKey && explicitKey !== OPENAI_WIF_SENTINEL_API_KEY) {
+    return {
+      mode: "api-key",
+      source: "explicit",
+      headers: { Authorization: `Bearer ${explicitKey}` },
+      secretValues: [explicitKey],
+      token: explicitKey,
+    };
+  }
+  const env = options.env ?? process.env;
+  const oidcConfig = resolveOpenAIOidcConfig(env);
+  if (oidcConfig) {
+    const minted = await mintOpenAIOidcToken(oidcConfig, options);
+    return {
+      mode: "aws-oidc-wif",
+      source: "aws-oidc-wif",
+      headers: { Authorization: `Bearer ${minted.token}` },
+      secretValues: [minted.token],
+      token: minted.token,
+    };
+  }
+  const envKey = env.OPENAI_API_KEY?.trim();
+  if (!envKey) return null;
+  return {
+    mode: "api-key",
+    source: "OPENAI_API_KEY",
+    headers: { Authorization: `Bearer ${envKey}` },
+    secretValues: [envKey],
+    token: envKey,
+  };
+}
+
+export async function resolveGeminiAuthHeaders(
+  options: AwsOidcAuthRuntimeOptions & { apiKey?: string; forceRefresh?: boolean } = {},
+): Promise<ProviderAuthResolution | null> {
+  const explicitKey = options.apiKey?.trim();
+  if (explicitKey && explicitKey !== GEMINI_WIF_SENTINEL_API_KEY) {
+    return {
+      mode: "api-key",
+      source: "explicit",
+      headers: { "x-goog-api-key": explicitKey },
+      secretValues: [explicitKey],
+      token: explicitKey,
+    };
+  }
+  const env = options.env ?? process.env;
+  const oidcConfig = resolveGeminiOidcConfig(env);
+  if (oidcConfig) {
+    const minted = await mintGeminiOidcToken(oidcConfig, options);
+    return {
+      mode: "aws-oidc-wif",
+      source: "aws-oidc-wif",
+      headers: {
+        Authorization: `Bearer ${minted.token}`,
+        "x-goog-user-project": oidcConfig.projectId,
+      },
+      secretValues: [minted.token],
+      token: minted.token,
+    };
+  }
+  const envKey = env.GEMINI_API_KEY?.trim();
+  if (!envKey) return null;
+  return {
+    mode: "api-key",
+    source: "GEMINI_API_KEY",
+    headers: { "x-goog-api-key": envKey },
+    secretValues: [envKey],
+    token: envKey,
+  };
+}
+
+function isReplayableInitBody(body: RequestInit["body"]): boolean {
+  if (body === undefined || body === null) return true;
+  if (typeof ReadableStream !== "undefined" && body instanceof ReadableStream) return false;
+  return true;
+}
+
+function cloneRequestHeaders(
+  input: Parameters<typeof fetch>[0],
+  init: RequestInit | undefined,
+): Headers {
+  if (init?.headers !== undefined) {
+    return new Headers(init.headers);
+  }
+  if (input instanceof Request) {
+    return new Headers(input.headers);
+  }
+  return new Headers();
+}
+
+function mergePlainHeaders(
+  existing: RequestInit["headers"],
+  updates: Record<string, string>,
+  deletes: readonly string[] = [],
+): Record<string, string> {
+  const result: Record<string, string> = {};
+  const deleteSet = new Set(deletes.map((k) => k.toLowerCase()));
+  const updateLowerSet = new Set(Object.keys(updates).map((k) => k.toLowerCase()));
+  const addEntry = (key: string, value: string) => {
+    const lower = key.toLowerCase();
+    if (deleteSet.has(lower) || updateLowerSet.has(lower)) return;
+    result[key] = value;
+  };
+  if (existing instanceof Headers) {
+    existing.forEach((value, key) => addEntry(key, value));
+  } else if (Array.isArray(existing)) {
+    for (const [key, value] of existing) {
+      if (key !== undefined && value !== undefined) addEntry(key, value);
+    }
+  } else if (existing && typeof existing === "object") {
+    for (const [key, value] of Object.entries(existing)) {
+      if (typeof value === "string") addEntry(key, value);
+    }
+  }
+  for (const [key, value] of Object.entries(updates)) {
+    result[key] = value;
+  }
+  return result;
+}
+
+function stripSentinelQueryKey(urlString: string, sentinel: string): string {
+  try {
+    const parsed = new URL(urlString);
+    if (parsed.searchParams.get("key") === sentinel) {
+      parsed.searchParams.delete("key");
+      return parsed.toString();
+    }
+  } catch {
+    // Preserve unparseable URL strings as-is.
+  }
+  return urlString;
+}
+
+/**
+ * Wraps `fetch` so every outgoing OpenAI request carries a fresh short-lived
+ * AWS OIDC-exchanged Bearer token (with single 401 refresh retry).
+ */
+export function createOpenAIOidcFetch(
+  config: OpenAIOidcConfig,
+  baseFetch: typeof fetch = fetch,
+  options: AwsOidcAuthRuntimeOptions & { onTokenUsed?: (token: string) => void } = {},
+): typeof fetch {
+  const cacheKey = openAICacheKey(config);
+  const authFetch = async (
+    input: Parameters<typeof fetch>[0],
+    init?: Parameters<typeof fetch>[1],
+  ): Promise<Response> => {
+    const canRetry = input instanceof Request
+      ? input.body === null || !input.bodyUsed
+      : isReplayableInitBody(init?.body);
+    const retryClone: Parameters<typeof fetch>[0] | null =
+      canRetry && input instanceof Request
+        ? (input.clone() as unknown as Parameters<typeof fetch>[0])
+        : null;
+
+    const sendWithToken = async (
+      reqInput: Parameters<typeof fetch>[0],
+      forceRefresh: boolean,
+    ): Promise<{ response: Response; token: string }> => {
+      const minted = await mintOpenAIOidcToken(config, { ...options, forceRefresh });
+      options.onTokenUsed?.(minted.token);
+      if (reqInput instanceof Request) {
+        const headers = cloneRequestHeaders(reqInput, init);
+        headers.set("Authorization", `Bearer ${minted.token}`);
+        const nextReq = new Request(reqInput, { ...init, headers });
+        return { response: await baseFetch(nextReq), token: minted.token };
+      }
+      const headers = mergePlainHeaders(init?.headers, { Authorization: `Bearer ${minted.token}` });
+      return {
+        response: await baseFetch(reqInput, { ...init, headers }),
+        token: minted.token,
+      };
+    };
+
+    const first = await sendWithToken(input, false);
+    if (first.response.status !== 401 || !canRetry) {
+      return first.response;
+    }
+
+    await first.response.body?.cancel().catch(() => undefined);
+    invalidateCachedTokenIfMatching(cacheKey, first.token);
+    const secondInput = retryClone ?? input;
+    const second = await sendWithToken(secondInput, true);
+    return second.response;
+  };
+  return authFetch as typeof fetch;
+}
+
+/**
+ * Wraps `fetch` so every outgoing Gemini request carries a fresh GCP OAuth
+ * Bearer token + `x-goog-user-project` header (stripping any sentinel
+ * `x-goog-api-key` header or `?key=` param, with single 401 refresh retry).
+ */
+export function createGeminiOidcFetch(
+  config: GeminiOidcConfig,
+  baseFetch: typeof fetch = fetch,
+  options: AwsOidcAuthRuntimeOptions & { onTokenUsed?: (token: string) => void } = {},
+): typeof fetch {
+  const cacheKey = geminiCacheKey(config);
+  const authFetch = async (
+    input: Parameters<typeof fetch>[0],
+    init?: Parameters<typeof fetch>[1],
+  ): Promise<Response> => {
+    const canRetry = input instanceof Request
+      ? input.body === null || !input.bodyUsed
+      : isReplayableInitBody(init?.body);
+    const retryClone: Parameters<typeof fetch>[0] | null =
+      canRetry && input instanceof Request
+        ? (input.clone() as unknown as Parameters<typeof fetch>[0])
+        : null;
+
+    const sendWithToken = async (
+      reqInput: Parameters<typeof fetch>[0],
+      forceRefresh: boolean,
+    ): Promise<{ response: Response; token: string }> => {
+      const minted = await mintGeminiOidcToken(config, { ...options, forceRefresh });
+      options.onTokenUsed?.(minted.token);
+
+      if (reqInput instanceof Request) {
+        const headers = cloneRequestHeaders(reqInput, init);
+        headers.delete("x-goog-api-key");
+        headers.set("Authorization", `Bearer ${minted.token}`);
+        headers.set("x-goog-user-project", config.projectId);
+        const cleanedUrl = stripSentinelQueryKey(reqInput.url, GEMINI_WIF_SENTINEL_API_KEY);
+        const nextReq = cleanedUrl === reqInput.url
+          ? new Request(reqInput, { ...init, headers })
+          : new Request(cleanedUrl, {
+              method: init?.method ?? reqInput.method,
+              headers,
+              body: init?.body !== undefined ? init.body : reqInput.body,
+              signal: init?.signal ?? reqInput.signal,
+            });
+        return { response: await baseFetch(nextReq), token: minted.token };
+      }
+
+      const headers = mergePlainHeaders(
+        init?.headers,
+        {
+          Authorization: `Bearer ${minted.token}`,
+          "x-goog-user-project": config.projectId,
+        },
+        ["x-goog-api-key"],
+      );
+      const rawUrl = reqInput instanceof URL ? reqInput.toString() : reqInput;
+      const cleanedUrl = stripSentinelQueryKey(rawUrl, GEMINI_WIF_SENTINEL_API_KEY);
+      return {
+        response: await baseFetch(cleanedUrl, { ...init, headers }),
+        token: minted.token,
+      };
+    };
+
+    const first = await sendWithToken(input, false);
+    if (first.response.status !== 401 || !canRetry) {
+      return first.response;
+    }
+
+    await first.response.body?.cancel().catch(() => undefined);
+    invalidateCachedTokenIfMatching(cacheKey, first.token);
+    const secondInput = retryClone ?? input;
+    const second = await sendWithToken(secondInput, true);
+    return second.response;
+  };
+  return authFetch as typeof fetch;
+}
+
+/**
+ * Executes a single HTTP request to OpenAI with either explicit API key,
+ * AWS OIDC WIF (with single 401 token refresh), or `OPENAI_API_KEY` env fallback.
+ */
+export async function fetchWithOpenAIAuth(
+  input: string | URL,
+  init: RequestInit,
+  options: AwsOidcAuthRuntimeOptions & { apiKey?: string; baseFetch?: typeof fetch } = {},
+): Promise<Response> {
+  const baseFetch = options.baseFetch ?? fetch;
+  const explicitKey = options.apiKey?.trim();
+  const env = options.env ?? process.env;
+  if (!explicitKey || explicitKey === OPENAI_WIF_SENTINEL_API_KEY) {
+    const oidcConfig = resolveOpenAIOidcConfig(env);
+    if (oidcConfig) {
+      const authFetch = createOpenAIOidcFetch(oidcConfig, baseFetch, options);
+      return authFetch(input, init);
+    }
+  }
+  const auth = await resolveOpenAIAuthHeaders(options);
+  if (!auth) {
+    throw new AwsOidcAuthError("OpenAI credentials are not configured");
+  }
+  const headers = mergePlainHeaders(init.headers, auth.headers);
+  return baseFetch(input, { ...init, headers });
+}
+
+/**
+ * Executes a single HTTP request to Gemini (`generativelanguage.googleapis.com`)
+ * with either explicit API key, AWS OIDC WIF (with single 401 token refresh),
+ * or `GEMINI_API_KEY` env fallback.
+ */
+export async function fetchWithGeminiAuth(
+  input: string | URL,
+  init: RequestInit,
+  options: AwsOidcAuthRuntimeOptions & { apiKey?: string; baseFetch?: typeof fetch } = {},
+): Promise<Response> {
+  const baseFetch = options.baseFetch ?? fetch;
+  const explicitKey = options.apiKey?.trim();
+  const env = options.env ?? process.env;
+  if (!explicitKey || explicitKey === GEMINI_WIF_SENTINEL_API_KEY) {
+    const oidcConfig = resolveGeminiOidcConfig(env);
+    if (oidcConfig) {
+      const authFetch = createGeminiOidcFetch(oidcConfig, baseFetch, options);
+      return authFetch(input, init);
+    }
+  }
+  const auth = await resolveGeminiAuthHeaders(options);
+  if (!auth) {
+    throw new AwsOidcAuthError("Gemini credentials are not configured");
+  }
+  const headers = mergePlainHeaders(init.headers, auth.headers);
+  return baseFetch(input, { ...init, headers });
+}

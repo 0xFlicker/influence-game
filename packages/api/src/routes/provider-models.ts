@@ -2,6 +2,9 @@ import { GameModelRoutingError, readGameModelRouting, saveModelPreference } from
 import { Hono } from "hono";
 import {
   createLlmClientFromEnv,
+  isAnthropicAuthConfigured,
+  isGeminiAuthConfigured,
+  isOpenAIAuthConfigured,
   listLlmClientModelIds,
   MODEL_REASONING_POLICIES,
   MODEL_CATALOG, FREE_MODEL_CATALOG_IDS, PROVIDER_PROFILES,
@@ -18,9 +21,9 @@ function providerConfigured(
   providerProfileId: string,
   env: NodeJS.ProcessEnv,
 ): boolean {
-  if (providerProfileId === "openai") return Boolean(env.OPENAI_API_KEY?.trim());
-  if (providerProfileId === "anthropic") return Boolean(env.ANTHROPIC_API_KEY?.trim());
-  if (providerProfileId === "google") return Boolean(env.GEMINI_API_KEY?.trim());
+  if (providerProfileId === "openai") return isOpenAIAuthConfigured(env);
+  if (providerProfileId === "anthropic") return isAnthropicAuthConfigured(env);
+  if (providerProfileId === "google") return isGeminiAuthConfigured(env);
   if (providerProfileId === "xai") return Boolean(env.XAI_API_KEY?.trim());
   if (providerProfileId === "katana") {
     return Boolean(

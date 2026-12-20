@@ -1,5 +1,11 @@
 import { visualFailureEvidence, type VisualFailureEvidence } from "./visual-diagnostics.js";
 import { createHash } from "node:crypto";
+import {
+  fetchWithGeminiAuth,
+  fetchWithOpenAIAuth,
+  isGeminiAuthConfigured,
+  isOpenAIAuthConfigured,
+} from "@influence/engine/aws-oidc-auth";
 import sharp from "sharp";
 import { hasCharacterTransparency } from "./character-transparency.js";
 import type { VisualLocalization } from "@influence/engine/visual-localization";
@@ -211,8 +217,8 @@ function modelForProvider(provider: "openai" | "google", targetModel: VisualImag
 
 async function attempt(targetModel: VisualImageModelId, request: VisualImageRequest, journal: VisualImageJournal, signal?: AbortSignal, safetyIdentifier?: string) {
   const provider = visualImageModelProvider(targetModel);
-  const key = process.env[provider === "openai" ? "OPENAI_API_KEY" : "GEMINI_API_KEY"]?.trim();
-  if (!key) throw new VisualImageFailure(`Missing ${provider} image credential`, false);
+  const configured = provider === "openai" ? isOpenAIAuthConfigured() : isGeminiAuthConfigured();
+  if (!configured) throw new VisualImageFailure(`Missing ${provider} image credential`, false);
   const normalizedSafetyId = normalizeProviderSafetyId(safetyIdentifier);
   const settings = visualImageSettings({ ...request, imageModel: targetModel });
   const model = modelForProvider(provider, targetModel, request);
@@ -224,7 +230,6 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
   const headers: Record<string, string> = {};
   let body: string | FormData;
   if (provider === "openai") {
-    headers.Authorization = `Bearer ${key}`;
     const route = request.references.length ? "edits" : "generations";
     url = `https://api.openai.com/v1/images/${route}`;
     if (request.references.length) {
@@ -241,7 +246,6 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
     url = usesV1Beta
       ? "https://generativelanguage.googleapis.com/v1beta/interactions"
       : "https://generativelanguage.googleapis.com/v1/interactions";
-    headers["x-goog-api-key"] = key;
     headers["Content-Type"] = "application/json";
     if (usesV1Beta) {
       headers["Api-Revision"] = GOOGLE_V1BETA_API_REVISION;
@@ -274,10 +278,13 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
   const start = Date.now();
   let response: Response;
   try {
-    response = await fetch(url, {
+    const requestInit: RequestInit = {
       method: "POST", headers, body,
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(300_000)]) : AbortSignal.timeout(300_000),
-    });
+    };
+    response = provider === "openai"
+      ? await fetchWithOpenAIAuth(url, requestInit)
+      : await fetchWithGeminiAuth(url, requestInit);
   } catch (error) {
     await journal.finish({ provider, model, requestHash, requestId: null, status: null, elapsedMs: Date.now() - start, usage: null, chargeUncertain: true, availabilityFailure: false, moderationBlocked: false, ...(signal?.aborted ? { aborted: true } : {}), failure: visualFailureEvidence(error, "transport") });
     throw new VisualImageFailure(`${provider} image request did not return a response; payment outcome is uncertain`, false);

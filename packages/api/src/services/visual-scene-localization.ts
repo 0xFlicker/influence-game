@@ -4,6 +4,7 @@ import sharp from "sharp";
 import { createHash } from "node:crypto";
 import type { VisualImageJournal, VisualImageReceipt } from "./visual-image-provider.js";
 import { decodePartialVisualLocalization, partialVisualLocalizationSchema, decodeVisualLocalization, visualLocalizationSchema, decodeVisualIdentities, visualIdentitySchema } from "@influence/engine/visual-localization";
+import { fetchWithOpenAIAuth } from "@influence/engine/aws-oidc-auth";
 import { normalizeProviderSafetyId } from "@influence/engine/provider-safety-id";
 import type { VisualPlayerAnchor } from "@influence/engine/visual-mode";
 
@@ -19,7 +20,7 @@ export interface VisualReferenceImage {
 export async function localizeVisualScene(input: {
   scene: Uint8Array;
   references: readonly VisualReferenceImage[];
-  apiKey: string;
+  apiKey?: string;
   signal?: AbortSignal;
   journal?: VisualImageJournal;
   candidateAnchors?: readonly VisualPlayerAnchor[];
@@ -55,10 +56,16 @@ export async function localizeVisualScene(input: {
   const receipt: VisualImageReceipt = { ...reservation, requestId: null, status: null, elapsedMs: 0, usage: null, chargeUncertain: true };
   let response: Response;
   try {
-    response = await fetch("https://api.openai.com/v1/responses", {
-      method: "POST", headers: { Authorization: `Bearer ${input.apiKey}`, "Content-Type": "application/json" }, body,
-      signal: input.signal ? AbortSignal.any([input.signal, AbortSignal.timeout(120_000)]) : AbortSignal.timeout(120_000),
-    });
+    response = await fetchWithOpenAIAuth(
+      "https://api.openai.com/v1/responses",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body,
+        signal: input.signal ? AbortSignal.any([input.signal, AbortSignal.timeout(120_000)]) : AbortSignal.timeout(120_000),
+      },
+      ...(input.apiKey?.trim() ? [{ apiKey: input.apiKey.trim() }] : []),
+    );
   } catch (error) {
     receipt.elapsedMs = Date.now() - startedAt;
     receipt.failure = visualFailureEvidence(error, "transport");

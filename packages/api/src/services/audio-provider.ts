@@ -5,6 +5,7 @@ import {
   buildGeminiInteractionsSpeechPart,
   compileGeminiAudioDelivery,
 } from "@influence/engine/audio-delivery";
+import { fetchWithGeminiAuth, isGeminiAuthConfigured } from "@influence/engine/aws-oidc-auth";
 import { GOOGLE_TTS_MODEL, type VoiceAssignment, type VoiceProvider } from "@influence/engine/voice-catalog";
 import type { AudioClipRecipe, AudioSourceLine } from "./audio-source.js";
 
@@ -379,8 +380,7 @@ export const generateXaiAudio: AudioProvider = async (recipe, signal, options) =
 };
 
 export const generateGeminiAudio: AudioProvider = async (recipe, signal, options) => {
-  const key = process.env.GEMINI_API_KEY?.trim();
-  if (!key) throw new AudioProviderFailure("GEMINI_API_KEY is unavailable", false, { provider: "google" });
+  if (!isGeminiAuthConfigured()) throw new AudioProviderFailure("GEMINI_API_KEY is unavailable", false, { provider: "google" });
   if (recipe.voice.provider !== "google") {
     throw new AudioProviderFailure("Gemini audio provider requires a Google voice assignment", false, { voice: recipe.voice });
   }
@@ -404,16 +404,19 @@ export const generateGeminiAudio: AudioProvider = async (recipe, signal, options
   const timeoutMs = serviceTier === "flex" ? 240_000 : 120_000;
   let response: Response;
   try {
-    response = await fetchImpl(GOOGLE_INTERACTIONS_URL, {
-      method: "POST",
-      headers: {
-        "x-goog-api-key": key,
-        "Content-Type": "application/json",
-        "Api-Revision": GOOGLE_API_REVISION,
+    response = await fetchWithGeminiAuth(
+      GOOGLE_INTERACTIONS_URL,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Api-Revision": GOOGLE_API_REVISION,
+        },
+        body: JSON.stringify(request),
+        signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])]),
       },
-      body: JSON.stringify(request),
-      signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])]),
-    });
+      { baseFetch: fetchImpl },
+    );
   } catch (error) {
     throw new AudioProviderFailure(
       "Gemini audio response unavailable; inspect before retrying",

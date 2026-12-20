@@ -1769,9 +1769,11 @@ export function createProviderEvidenceFetch(
 
     let currentExchange: SanitizedProviderTransportExchange | undefined;
     if (capture) {
+      const bearerMatch = /^Bearer\s+(\S+)$/i.exec(outgoingHeaders.get("authorization") ?? "");
       const actualCredentialValues = uniqueCredentialValues([
         ...credentialValues,
         ...capture.credentialValues,
+        ...(bearerMatch?.[1] ? [bearerMatch[1]] : []),
       ]);
       capture.credentialValues = actualCredentialValues;
       capture.response = undefined;

@@ -3,6 +3,7 @@ import {
   compileGeminiAudioDelivery,
 } from "@influence/engine/audio-delivery";
 import { GOOGLE_TTS_MODEL } from "@influence/engine/voice-catalog";
+import { fetchWithGeminiAuth, isGeminiAuthConfigured } from "@influence/engine/aws-oidc-auth";
 import type { AudioClipRecipe } from "./audio-source.js";
 import { AudioProviderFailure, extractAudioProviderErrorDetail, parseRetryAfterMs } from "./audio-provider.js";
 
@@ -136,23 +137,31 @@ function normalizeBatchState(raw: Record<string, unknown>): GeminiBatchJobState 
 }
 
 export function createGeminiBatchClient(
-  apiKey: string | undefined = process.env.GEMINI_API_KEY?.trim(),
+  apiKey?: string,
   fetchImpl: typeof fetch = fetch,
 ): GeminiBatchClient {
-  const requireKey = () => {
-    if (!apiKey) throw new AudioProviderFailure("GEMINI_API_KEY is unavailable", false, { provider: "google", mode: "batch" });
-    return apiKey;
+  const explicitKey = apiKey?.trim();
+  const assertConfigured = () => {
+    if (!explicitKey && !isGeminiAuthConfigured()) {
+      throw new AudioProviderFailure("GEMINI_API_KEY is unavailable", false, { provider: "google", mode: "batch" });
+    }
+  };
+  const authedFetch = (url: string, init: RequestInit) => {
+    assertConfigured();
+    return fetchWithGeminiAuth(url, init, {
+      ...(explicitKey ? { apiKey: explicitKey } : {}),
+      baseFetch: fetchImpl,
+    });
   };
 
   return {
     async uploadJsonl(displayName, jsonl, signal) {
-      const key = requireKey();
+      assertConfigured();
       const bodyBytes = Buffer.from(jsonl, "utf8");
       try {
-        const startRes = await fetchImpl(`${GEMINI_API_BASE}/upload/v1beta/files`, {
+        const startRes = await authedFetch(`${GEMINI_API_BASE}/upload/v1beta/files`, {
           method: "POST",
           headers: {
-            "x-goog-api-key": key,
             "X-Goog-Upload-Protocol": "resumable",
             "X-Goog-Upload-Command": "start",
             "X-Goog-Upload-Header-Content-Length": String(bodyBytes.byteLength),
@@ -217,10 +226,9 @@ export function createGeminiBatchClient(
     },
 
     async createBatch({ model = GOOGLE_TTS_MODEL, inputFileName, displayName }, signal) {
-      const key = requireKey();
-      const res = await fetchImpl(`${GEMINI_API_BASE}/v1beta/models/${encodeURIComponent(model)}:batchGenerateContent`, {
+      const res = await authedFetch(`${GEMINI_API_BASE}/v1beta/models/${encodeURIComponent(model)}:batchGenerateContent`, {
         method: "POST",
-        headers: { "x-goog-api-key": key, "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           batch: {
             display_name: displayName,
@@ -249,14 +257,14 @@ export function createGeminiBatchClient(
     },
 
     async getBatch(jobName, signal) {
-      const key = requireKey();
+      assertConfigured();
       const normalized = jobName.replace(/^\/+/, "");
       let res: Response;
       let raw: Record<string, unknown>;
       try {
-        res = await fetchImpl(`${GEMINI_API_BASE}/v1beta/${normalized}`, {
+        res = await authedFetch(`${GEMINI_API_BASE}/v1beta/${normalized}`, {
           method: "GET",
-          headers: { "x-goog-api-key": key },
+          headers: {},
           signal: AbortSignal.any([AbortSignal.timeout(60_000), ...(signal ? [signal] : [])]),
         });
         if (!res.ok) {
@@ -304,12 +312,12 @@ export function createGeminiBatchClient(
     },
 
     async downloadFile(fileName, signal) {
-      const key = requireKey();
+      assertConfigured();
       const normalized = fileName.replace(/^\/+/, "");
       try {
-        const res = await fetchImpl(`${GEMINI_API_BASE}/download/v1beta/${normalized}:download?alt=media`, {
+        const res = await authedFetch(`${GEMINI_API_BASE}/download/v1beta/${normalized}:download?alt=media`, {
           method: "GET",
-          headers: { "x-goog-api-key": key },
+          headers: {},
           signal: AbortSignal.any([AbortSignal.timeout(120_000), ...(signal ? [signal] : [])]),
         });
         if (!res.ok) {

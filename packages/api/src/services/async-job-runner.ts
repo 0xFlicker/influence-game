@@ -9,6 +9,7 @@ import {
   recoverAgentGenerationSlots,
 } from "./agent-generations.js";
 import { SCREENING_POLICY_VERSION } from "./agent-screening-policy.js";
+import { isOpenAIAuthConfigured } from "@influence/engine/aws-oidc-auth";
 import { createAgentScreeningProvider } from "./agent-screening-provider.js";
 import { reconcileScreenedAgents } from "./agent-screening-publication.js";
 import { claimAgentScreening, executeAgentScreening } from "./agent-screening-worker.js";
@@ -401,7 +402,7 @@ export async function executeAsyncJob(
     }
 
     case "house_cut": {
-      if (!process.env.OPENAI_API_KEY?.trim()) {
+      if (!isOpenAIAuthConfigured()) {
         return { kind: envelope.kind, targetId: envelope.targetId, status: "skipped_no_api_key" };
       }
       const claimed = await runHouseCutJob(db, undefined, signal);
@@ -991,8 +992,7 @@ export async function executeAsyncJob(
 
     case "agent_screening": {
       await reconcileScreenedAgents(db);
-      const apiKey = process.env.OPENAI_API_KEY?.trim();
-      if (!apiKey) {
+      if (!isOpenAIAuthConfigured()) {
         return { kind: envelope.kind, targetId: envelope.targetId, status: "skipped_no_api_key" };
       }
       const job = await claimAgentScreening(db);
@@ -1019,7 +1019,7 @@ export async function executeAsyncJob(
         }, 15_000);
         heartbeat.unref();
         try {
-          await executeAgentScreening(db, job, createAgentScreeningProvider(apiKey), combinedSignal);
+          await executeAgentScreening(db, job, createAgentScreeningProvider(), combinedSignal);
         } finally {
           clearInterval(heartbeat);
         }
@@ -1485,11 +1485,10 @@ export async function executeAsyncJob(
       return { kind: envelope.kind, targetId: envelope.targetId, status: await runNamedPuzzlerLibraryJob(db, envelope.kind, envelope.targetId, options.signal) };
     }
     case "owner_learning_review": {
-      const apiKey = process.env.OPENAI_API_KEY?.trim();
-      if (!apiKey || !ownerLearningDeploymentEnabled() || !ownerLearningGenerationEnabled()) {
+      if (!isOpenAIAuthConfigured() || !ownerLearningDeploymentEnabled() || !ownerLearningGenerationEnabled()) {
         return { kind: envelope.kind, targetId: envelope.targetId, status: "disabled_or_unconfigured" };
       }
-      const provider = createOwnerLearningOpenAIProvider({ apiKey });
+      const provider = createOwnerLearningOpenAIProvider();
       let processed = 0;
       const claim = await claimOwnerLearningReview(db, { targetReviewId: envelope.targetId });
       if (claim) {
