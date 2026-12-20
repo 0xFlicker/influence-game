@@ -32,7 +32,7 @@ import {
 } from "./critics";
 import { FuzzRolloutFailure, runAdversarialFuzzRollout } from "./fuzz-runner";
 import { authoredCommission, buildDesignedPackage, competitionHandoff, saveDesignedPackage } from "./package";
-import { generateBuildRoomBackgrounds } from "./room-generator";
+import { generateBuildRoomBackgrounds, RoomBuildLeaseLostError } from "./room-generator";
 
 const MAX_ENGINE_CRITIC_PASSES = 2;
 const MAX_VISUAL_CRITIC_PASSES = 2;
@@ -724,6 +724,7 @@ async function work(db: DrizzleDB, claimed: BuildRow, signal: AbortSignal) {
           const roomOutcome = await generateBuildRoomBackgrounds(db, {
             buildId: claimed.id,
             ownerId: claimed.ownerId,
+            ownerEpoch: claimed.ownerEpoch ?? undefined,
             repositoryRoot: competitionRepositoryRoot,
             backgroundId: input.backgroundId,
             design,
@@ -831,7 +832,7 @@ async function work(db: DrizzleDB, claimed: BuildRow, signal: AbortSignal) {
       }
     }
   } catch (error) {
-    if (signal.aborted || !session.current().ownerEpoch) return;
+    if (signal.aborted || !session.current().ownerEpoch || error instanceof RoomBuildLeaseLostError) return;
     console.error("[puzzler] build step failed", claimed.id, session.current().stage, error instanceof Error ? error.name : "unknown");
     if (claimed.stage === "interrupted") return; // Keep retrying cleanup, including across worker loss.
     // Keep diagnostics with operator-restricted evidence. Never log a provider request or source.

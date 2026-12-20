@@ -34,13 +34,19 @@ import { executeProductionMedia } from "../game-mcp/production-media-contracts.j
 import { readProductionRender } from "../game-mcp/render-contracts.js";
 import { productionEditorial } from "../services/production-editorial.js";
 import {
+  decodePuzzlerProductionSnapshot,
   PuzzlerProductionSourceError,
   readPuzzlerProductionMedia,
   readPuzzlerProductionSource,
 } from "../services/puzzler/production-source.js";
+import { validateEditorialInput } from "../game-mcp/production-editorial-contracts.js";
+import { visualImageJournal } from "../services/visual-render-journal.js";
 import { LegacyPuzzlerRetireError, retireLegacyPuzzlerMatches } from "../services/puzzler/retire-legacy.js";
 import { parseRetireLegacyPuzzlerArgs } from "../scripts/retire-legacy-puzzler.js";
-import { generateBuildRoomBackgrounds } from "../services/competitions/authoring/room-generator.js";
+import {
+  generateBuildRoomBackgrounds,
+  RoomBuildLeaseLostError,
+} from "../services/competitions/authoring/room-generator.js";
 import type { CompetitionDesign } from "../services/competitions/authoring/types.js";
 import { competitionRepositoryRoot } from "../services/competitions/portable-jobs.js";
 import type { GameMcpAuthContext } from "../game-mcp/auth.js";
@@ -2329,6 +2335,478 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
       expect(crashOutcome.calls).toBe(2);
       expect(crashOutcome.unpricedCalls).toBe(1);
       expect(crashOutcome.estimatedCostUsd).toBeCloseTo(0.0665, 6);
+
+      // Case 8 (F-001): Controlled pre-dispatch cancellations during request storage, after lock
+      // acquisition, and immediately before reservation commit MUST roll back atomically with
+      // zero provider calls, zero blank operations, and unchanged generation/attempt counts.
+      const preStoreBuildId = `build-cancel-pre-store-${randomUUID().slice(0, 8)}`;
+      const preStoreAbort = new AbortController();
+      let preStoreCalls = 0;
+      globalThis.fetch = Object.assign(
+        async () => {
+          preStoreCalls++;
+          throw new Error("No provider call expected on pre-store cancellation");
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      await expect(
+        generateBuildRoomBackgrounds(db, {
+          buildId: preStoreBuildId,
+          ownerId: "room-owner",
+          repositoryRoot: competitionRepositoryRoot,
+          backgroundId: "influence/rooms-v1/lobby",
+          design: { ...design, communication: [] },
+          signal: preStoreAbort.signal,
+          hooksForTests: {
+            beforeRequestStore: async () => {
+              preStoreAbort.abort(new Error("cancel before request store"));
+            },
+          },
+        }),
+      ).rejects.toThrow("cancel before request store");
+      expect(preStoreCalls).toBe(0);
+      expect(
+        await db
+          .select({ id: schema.visualRenderOperations.id })
+          .from(schema.visualRenderOperations)
+          .where(
+            and(
+              eq(schema.visualRenderOperations.userId, "room-owner"),
+              eq(schema.visualRenderOperations.operationKey, `puzzler-room:${preStoreBuildId}:main_arena`),
+            ),
+          ),
+      ).toHaveLength(0);
+
+      // Seed an interrupted gen-1 op, then abort (a) after lock acquisition and (b) before commit.
+      const rollbackBuildId = `build-cancel-rollback-${randomUUID().slice(0, 8)}`;
+      const seedAbort = new AbortController();
+      globalThis.fetch = Object.assign(
+        async () => {
+          seedAbort.abort(new Error("initial preemption"));
+          throw seedAbort.signal.reason;
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      await expect(
+        generateBuildRoomBackgrounds(db, {
+          buildId: rollbackBuildId,
+          ownerId: "room-owner",
+          repositoryRoot: competitionRepositoryRoot,
+          backgroundId: "influence/rooms-v1/lobby",
+          design: { ...design, communication: [] },
+          signal: seedAbort.signal,
+        }),
+      ).rejects.toThrow("initial preemption");
+
+      for (const hookName of ["afterLockAcquired", "beforeReserveCommit"] as const) {
+        const cancelCtrl = new AbortController();
+        let hookFetchCalls = 0;
+        globalThis.fetch = Object.assign(
+          async () => {
+            hookFetchCalls++;
+            throw new Error(`No provider call expected when cancelled at ${hookName}`);
+          },
+          { preconnect: originalFetch.preconnect },
+        );
+        await expect(
+          generateBuildRoomBackgrounds(db, {
+            buildId: rollbackBuildId,
+            ownerId: "room-owner",
+            repositoryRoot: competitionRepositoryRoot,
+            backgroundId: "influence/rooms-v1/lobby",
+            design: { ...design, communication: [] },
+            signal: cancelCtrl.signal,
+            hooksForTests: {
+              [hookName]: async () => {
+                cancelCtrl.abort(new Error(`cancelled at ${hookName}`));
+              },
+            },
+          }),
+        ).rejects.toThrow(`cancelled at ${hookName}`);
+        expect(hookFetchCalls).toBe(0);
+        const [rbOp] = await db
+          .select({ id: schema.visualRenderOperations.id, generation: schema.visualRenderOperations.generation })
+          .from(schema.visualRenderOperations)
+          .where(
+            and(
+              eq(schema.visualRenderOperations.userId, "room-owner"),
+              eq(schema.visualRenderOperations.operationKey, `puzzler-room:${rollbackBuildId}:main_arena`),
+            ),
+          );
+        expect(rbOp?.generation).toBe(1);
+        const rbAttempts = await db
+          .select({ id: schema.visualRenderAttempts.id })
+          .from(schema.visualRenderAttempts)
+          .where(eq(schema.visualRenderAttempts.operationId, rbOp!.id));
+        expect(rbAttempts).toHaveLength(1);
+      }
+
+      // Case 9 (F-002): Late successful gen-1 completion arriving between initial read and reservation
+      // lock MUST be reclaimed under lock with ZERO new provider calls; and a stale/expired build lease
+      // MUST fail with RoomBuildLeaseLostError without superseding a live attempt.
+      const raceBuildId = `build-late-finish-race-${randomUUID().slice(0, 8)}`;
+      const raceOpId = randomUUID();
+      await db.insert(schema.visualRenderOperations).values(
+        await storeFields(
+          {
+            id: raceOpId,
+            gameId: null,
+            userId: "room-owner",
+            operationKey: `puzzler-room:${raceBuildId}:main_arena`,
+            inputHash: "race-input-hash",
+            generation: 1,
+            request: {
+              operation: "edit",
+              background: "opaque",
+              model: "gpt-image-2.6-sunburst",
+              imageModel: "openai:gpt-image-2.6",
+            },
+          },
+          { request: "json-gzip" },
+        ),
+      );
+      await db.insert(schema.visualRenderAttempts).values({
+        id: randomUUID(),
+        operationId: raceOpId,
+        generation: 1,
+        provider: "openai",
+        model: "gpt-image-2.6-sunburst",
+        requestHash: "race-req-hash",
+        receipt: null,
+        finishedAt: null,
+      });
+      let lateFinishFetchCalls = 0;
+      globalThis.fetch = Object.assign(
+        async () => {
+          lateFinishFetchCalls++;
+          throw new Error("No provider dispatch permitted when late gen-1 finish completes before lock");
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      const [raceOpRow] = await db
+        .select()
+        .from(schema.visualRenderOperations)
+        .where(eq(schema.visualRenderOperations.id, raceOpId));
+      const lateFinishOutcome = await generateBuildRoomBackgrounds(db, {
+        buildId: raceBuildId,
+        ownerId: "room-owner",
+        repositoryRoot: competitionRepositoryRoot,
+        backgroundId: "influence/rooms-v1/lobby",
+        design: { ...design, communication: [] },
+        hooksForTests: {
+          beforeReserveTransaction: async () => {
+            await visualImageJournal(db, { ...raceOpRow!, request: null }).finish(
+              {
+                provider: "openai",
+                model: "gpt-image-2.6-sunburst",
+                requestHash: "race-req-hash",
+                requestId: "req-late-win-1",
+                status: 200,
+                elapsedMs: 120,
+                usage: {
+                  input_tokens: 1000,
+                  output_tokens: 2000,
+                  input_tokens_details: { text_tokens: 500, image_tokens: 500, cached_tokens: 0 },
+                },
+                chargeUncertain: false,
+              },
+              validPng,
+            );
+          },
+        },
+      });
+      expect(lateFinishFetchCalls).toBe(0);
+      expect(lateFinishOutcome.rooms).toHaveLength(1);
+      expect(lateFinishOutcome.calls).toBe(1);
+      expect(lateFinishOutcome.estimatedCostUsd).toBeCloseTo(0.0665, 6);
+      const [raceOpAfter] = await db
+        .select({ generation: schema.visualRenderOperations.generation })
+        .from(schema.visualRenderOperations)
+        .where(eq(schema.visualRenderOperations.id, raceOpId));
+      expect(raceOpAfter?.generation).toBe(1);
+
+      // Overlapping resume with stale build lease must fail closed without touching an active attempt.
+      const leaseBuildId = `build-lease-fence-${randomUUID().slice(0, 8)}`;
+      const leaseOpId = randomUUID();
+      await db.insert(schema.competitionBuilds).values({
+        id: leaseBuildId,
+        ownerId: "room-owner",
+        requestId: `req-${leaseBuildId}`,
+        requestHash: canonicalDigest({ buildId: leaseBuildId }),
+        stage: "authoring",
+        ownerEpoch: "active-epoch-2",
+        leaseExpiresAt: new Date(Date.now() + 60_000),
+        input: await storeJson({ kind: "new" }),
+        checkpoint: await storeJson({}),
+      });
+      await db.insert(schema.visualRenderOperations).values(
+        await storeFields(
+          {
+            id: leaseOpId,
+            gameId: null,
+            userId: "room-owner",
+            operationKey: `puzzler-room:${leaseBuildId}:main_arena`,
+            inputHash: "lease-input-hash",
+            generation: 1,
+            request: {
+              operation: "edit",
+              background: "opaque",
+              model: "gpt-image-2.6-sunburst",
+              imageModel: "openai:gpt-image-2.6",
+            },
+          },
+          { request: "json-gzip" },
+        ),
+      );
+      await db.insert(schema.visualRenderAttempts).values({
+        id: randomUUID(),
+        operationId: leaseOpId,
+        generation: 1,
+        provider: "openai",
+        model: "gpt-image-2.6-sunburst",
+        requestHash: "lease-req-hash",
+        receipt: null,
+        finishedAt: null,
+      });
+      let staleLeaseFetchCalls = 0;
+      globalThis.fetch = Object.assign(
+        async () => {
+          staleLeaseFetchCalls++;
+          throw new Error("Stale lease worker must never dispatch");
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      await expect(
+        generateBuildRoomBackgrounds(db, {
+          buildId: leaseBuildId,
+          ownerId: "room-owner",
+          ownerEpoch: "stale-epoch-1",
+          repositoryRoot: competitionRepositoryRoot,
+          backgroundId: "influence/rooms-v1/lobby",
+          design: { ...design, communication: [] },
+        }),
+      ).rejects.toBeInstanceOf(RoomBuildLeaseLostError);
+      expect(staleLeaseFetchCalls).toBe(0);
+      const [leaseOpAfter] = await db
+        .select({ generation: schema.visualRenderOperations.generation })
+        .from(schema.visualRenderOperations)
+        .where(eq(schema.visualRenderOperations.id, leaseOpId));
+      expect(leaseOpAfter?.generation).toBe(1);
+
+      // Case 10 (F-003): Cumulative 2-call provider ceiling holds across BOTH multi-provider fallback
+      // sequences when both GEMINI_API_KEY and OPENAI_API_KEY are configured:
+      // (a) Gen 1 primary 503 + fallback aborted -> resume MUST NOT issue a 3rd call.
+      // (b) Gen 1 primary aborted -> resume gen 2 primary 503 -> fallback MUST NOT issue a 3rd call.
+      process.env.GEMINI_API_KEY = "sk-test-gemini-f003";
+      process.env.OPENAI_API_KEY = "sk-test-openai-f003";
+
+      const fallbackSeqA = `build-f003-a-${randomUUID().slice(0, 8)}`;
+      const fallbackAbortA = new AbortController();
+      let callsA = 0;
+      globalThis.fetch = Object.assign(
+        async () => {
+          callsA++;
+          if (callsA === 1) {
+            return new Response("Service unavailable", { status: 503 });
+          }
+          fallbackAbortA.abort(new Error("fallback preempted"));
+          throw fallbackAbortA.signal.reason;
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      await expect(
+        generateBuildRoomBackgrounds(db, {
+          buildId: fallbackSeqA,
+          ownerId: "room-owner",
+          repositoryRoot: competitionRepositoryRoot,
+          backgroundId: "influence/rooms-v1/lobby",
+          design: { ...design, communication: [] },
+          signal: fallbackAbortA.signal,
+        }),
+      ).rejects.toThrow("fallback preempted");
+      expect(callsA).toBe(2);
+
+      const resumedA = await generateBuildRoomBackgrounds(db, {
+        buildId: fallbackSeqA,
+        ownerId: "room-owner",
+        repositoryRoot: competitionRepositoryRoot,
+        backgroundId: "influence/rooms-v1/lobby",
+        design: { ...design, communication: [] },
+      });
+      expect(callsA).toBe(2);
+      expect(resumedA.rooms).toHaveLength(0);
+      expect(resumedA.calls).toBe(2);
+      expect(resumedA.failures[0]).toContain("preemption recovery limit exhausted");
+
+      const fallbackSeqB = `build-f003-b-${randomUUID().slice(0, 8)}`;
+      const primaryAbortB = new AbortController();
+      let callsB = 0;
+      globalThis.fetch = Object.assign(
+        async () => {
+          callsB++;
+          if (callsB === 1) {
+            primaryAbortB.abort(new Error("primary preempted"));
+            throw primaryAbortB.signal.reason;
+          }
+          return new Response("Service unavailable", { status: 503 });
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      await expect(
+        generateBuildRoomBackgrounds(db, {
+          buildId: fallbackSeqB,
+          ownerId: "room-owner",
+          repositoryRoot: competitionRepositoryRoot,
+          backgroundId: "influence/rooms-v1/lobby",
+          design: { ...design, communication: [] },
+          signal: primaryAbortB.signal,
+        }),
+      ).rejects.toThrow("primary preempted");
+      expect(callsB).toBe(1);
+
+      const resumedB = await generateBuildRoomBackgrounds(db, {
+        buildId: fallbackSeqB,
+        ownerId: "room-owner",
+        repositoryRoot: competitionRepositoryRoot,
+        backgroundId: "influence/rooms-v1/lobby",
+        design: { ...design, communication: [] },
+      });
+      // Gen 2 primary ran (callsB === 2) and returned 503; fallback MUST be blocked by the 2-call ceiling.
+      expect(callsB).toBe(2);
+      expect(resumedB.rooms).toHaveLength(0);
+      expect(resumedB.calls).toBe(2);
+      expect(resumedB.failures[0]).toContain("preemption recovery limit exhausted");
+
+      // Case 11 (F-004): response.text() interruption qualifies for preemption recovery ONLY on
+      // non-definitive responses (e.g. HTTP 200), NEVER on definitive HTTP 400 rejections, and an
+      // AbortError thrown while the caller signal is still active MUST NOT qualify as preemption.
+      delete process.env.GEMINI_API_KEY;
+      process.env.OPENAI_API_KEY = "sk-test-room-reconcile";
+
+      const makeBodyAbortResponse = (status: number, controller: AbortController) =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(streamController) {
+              controller.abort(new Error(`body stream aborted on HTTP ${status}`));
+              streamController.error(controller.signal.reason);
+            },
+          }),
+          { status, headers: { "content-type": "application/json" } },
+        );
+
+      // (a) HTTP 200 response.text() aborted -> recovers on resume!
+      const body200BuildId = `build-f004-200-${randomUUID().slice(0, 8)}`;
+      const body200Abort = new AbortController();
+      globalThis.fetch = Object.assign(
+        async () => makeBodyAbortResponse(200, body200Abort),
+        { preconnect: originalFetch.preconnect },
+      );
+      await expect(
+        generateBuildRoomBackgrounds(db, {
+          buildId: body200BuildId,
+          ownerId: "room-owner",
+          repositoryRoot: competitionRepositoryRoot,
+          backgroundId: "influence/rooms-v1/lobby",
+          design: { ...design, communication: [] },
+          signal: body200Abort.signal,
+        }),
+      ).rejects.toThrow("body stream aborted on HTTP 200");
+      let body200ResumeCalls = 0;
+      globalThis.fetch = Object.assign(
+        async () => {
+          body200ResumeCalls++;
+          return new Response(
+            JSON.stringify({
+              data: [{ b64_json: validPng.toString("base64") }],
+              usage: { input_tokens: 100, output_tokens: 200, input_tokens_details: { text_tokens: 50, image_tokens: 50, cached_tokens: 0 } },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      const body200Outcome = await generateBuildRoomBackgrounds(db, {
+        buildId: body200BuildId,
+        ownerId: "room-owner",
+        repositoryRoot: competitionRepositoryRoot,
+        backgroundId: "influence/rooms-v1/lobby",
+        design: { ...design, communication: [] },
+      });
+      expect(body200ResumeCalls).toBe(1);
+      expect(body200Outcome.rooms).toHaveLength(1);
+
+      // (b) HTTP 400 response.text() aborted -> stays fenced on resume!
+      const body400BuildId = `build-f004-400-${randomUUID().slice(0, 8)}`;
+      const body400Abort = new AbortController();
+      globalThis.fetch = Object.assign(
+        async () => makeBodyAbortResponse(400, body400Abort),
+        { preconnect: originalFetch.preconnect },
+      );
+      await expect(
+        generateBuildRoomBackgrounds(db, {
+          buildId: body400BuildId,
+          ownerId: "room-owner",
+          repositoryRoot: competitionRepositoryRoot,
+          backgroundId: "influence/rooms-v1/lobby",
+          design: { ...design, communication: [] },
+          signal: body400Abort.signal,
+        }),
+      ).rejects.toThrow("body stream aborted on HTTP 400");
+      let body400ResumeCalls = 0;
+      globalThis.fetch = Object.assign(
+        async () => {
+          body400ResumeCalls++;
+          throw new Error("Definitive HTTP 400 must not retry as preemption");
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      const body400Outcome = await generateBuildRoomBackgrounds(db, {
+        buildId: body400BuildId,
+        ownerId: "room-owner",
+        repositoryRoot: competitionRepositoryRoot,
+        backgroundId: "influence/rooms-v1/lobby",
+        design: { ...design, communication: [] },
+      });
+      expect(body400ResumeCalls).toBe(0);
+      expect(body400Outcome.rooms).toHaveLength(0);
+      expect(body400Outcome.failures[0]).toContain("needs recovery before another paid request");
+
+      // (c) DOMException AbortError while caller signal is still active -> stays fenced on resume!
+      const activeSignalBuildId = `build-f004-active-abort-${randomUUID().slice(0, 8)}`;
+      const activeSignalCtrl = new AbortController();
+      globalThis.fetch = Object.assign(
+        async () => {
+          throw new DOMException("Provider transport aborted", "AbortError");
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      const activeAbortFirst = await generateBuildRoomBackgrounds(db, {
+        buildId: activeSignalBuildId,
+        ownerId: "room-owner",
+        repositoryRoot: competitionRepositoryRoot,
+        backgroundId: "influence/rooms-v1/lobby",
+        design: { ...design, communication: [] },
+        signal: activeSignalCtrl.signal,
+      });
+      expect(activeAbortFirst.rooms).toHaveLength(0);
+      let activeAbortResumeCalls = 0;
+      globalThis.fetch = Object.assign(
+        async () => {
+          activeAbortResumeCalls++;
+          throw new Error("AbortError with active caller signal must not retry as preemption");
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      const activeAbortResumed = await generateBuildRoomBackgrounds(db, {
+        buildId: activeSignalBuildId,
+        ownerId: "room-owner",
+        repositoryRoot: competitionRepositoryRoot,
+        backgroundId: "influence/rooms-v1/lobby",
+        design: { ...design, communication: [] },
+      });
+      expect(activeAbortResumeCalls).toBe(0);
+      expect(activeAbortResumed.rooms).toHaveLength(0);
+      expect(activeAbortResumed.failures[0]).toContain("needs recovery before another paid request");
     } finally {
       globalThis.fetch = originalFetch;
       if (savedGemini === undefined) delete process.env.GEMINI_API_KEY;
@@ -2434,5 +2912,80 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
       .from(schema.puzzlerPackageJobs)
       .where(eq(schema.puzzlerPackageJobs.versionDigest, versionDigest));
     expect(remainingJobs).toHaveLength(0);
+  });
+
+  test("F-005: Puzzler assetDigests MCP snapshot schema matches decodePuzzlerProductionSnapshot exactly across all three editorial tools", () => {
+    const digest = `sha256:${"a".repeat(64)}`;
+    const baseSnapshot = {
+      projectionVersion: 1,
+      gameId: "puzzler-game-1",
+      gameKind: "puzzler",
+      audience: "omniscient",
+      thinking: true,
+      throughEventSequence: 5,
+      versionDigest: digest,
+      sourceDigest: digest,
+      publicationCutoff: new Date(Date.now() - 1_000).toISOString(),
+      sourceHash: digest,
+    };
+
+    const assertParity = (snapshot: Record<string, unknown>, shouldAccept: boolean) => {
+      const toolInputs: Array<[Parameters<typeof validateEditorialInput>[0], Record<string, unknown>]> = [
+        ["read_production_moments", { gameIdOrSlug: "puzzler-game-1", audience: "omniscient", thinking: true, snapshot }],
+        [
+          "update_production_moment_tags",
+          { gameIdOrSlug: "puzzler-game-1", audience: "omniscient", thinking: true, snapshot, momentId: "event-1-1", expectedRevision: 0, set: {}, remove: [] },
+        ],
+        [
+          "preview_production_cut",
+          {
+            gameIdOrSlug: "puzzler-game-1",
+            audience: "omniscient",
+            thinking: true,
+            snapshot,
+            recipe: { mode: "recipe", thinking: true, base: "full", policies: {} },
+            music: false,
+            volume: 0.5,
+          },
+        ],
+      ];
+
+      if (shouldAccept) {
+        expect(() => decodePuzzlerProductionSnapshot(snapshot)).not.toThrow();
+        for (const [tool, input] of toolInputs) {
+          expect(() => validateEditorialInput(tool, input)).not.toThrow();
+        }
+      } else {
+        expect(() => decodePuzzlerProductionSnapshot(snapshot)).toThrow(PuzzlerProductionSourceError);
+        for (const [tool, input] of toolInputs) {
+          expect(() => validateEditorialInput(tool, input)).toThrow();
+        }
+      }
+    };
+
+    // Accepted cases: omitted, empty map, 32 entries, 128-char key
+    assertParity(baseSnapshot, true);
+    assertParity({ ...baseSnapshot, assetDigests: {} }, true);
+    assertParity(
+      {
+        ...baseSnapshot,
+        assetDigests: Object.fromEntries(Array.from({ length: 32 }, (_, idx) => [`asset_${idx}`, digest])),
+      },
+      true,
+    );
+    assertParity({ ...baseSnapshot, assetDigests: { ["a".repeat(128)]: digest } }, true);
+
+    // Rejected cases: 33 entries, empty key, 129-char key, malformed digest, unknown snapshot field
+    assertParity(
+      {
+        ...baseSnapshot,
+        assetDigests: Object.fromEntries(Array.from({ length: 33 }, (_, idx) => [`asset_${idx}`, digest])),
+      },
+      false,
+    );
+    assertParity({ ...baseSnapshot, assetDigests: { "": digest } }, false);
+    assertParity({ ...baseSnapshot, assetDigests: { ["a".repeat(129)]: digest } }, false);
+    assertParity({ ...baseSnapshot, assetDigests: { main_arena: "not-a-digest" } }, false);
+    assertParity({ ...baseSnapshot, unknownExtraField: true }, false);
   });
 });

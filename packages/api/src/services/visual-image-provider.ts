@@ -290,7 +290,8 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
     const availability = availabilityFailure(response.status);
     receipt.availabilityFailure = availability;
     receipt.moderationBlocked = false;
-    if (signal?.aborted) receipt.aborted = true;
+    const isDefinitiveClientRejection = response.status >= 400 && response.status < 500 && response.status !== 429;
+    if (signal?.aborted && !isDefinitiveClientRejection) receipt.aborted = true;
     receipt.failure = visualFailureEvidence(error, response.ok ? "response" : "http", responseBody);
     receipt.elapsedMs = Date.now() - start;
     await journal.finish(receipt);
