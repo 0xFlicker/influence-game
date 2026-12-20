@@ -40,7 +40,8 @@ import { executeModerationRead, executeModerationWrite } from "../services/moder
 import { exportCharacterPortrait } from "../services/visual-profile-generation.js";
 import { resolveOptionalPublicObjectDeliveryUrl, resolvePublicObjectDeliveryUrl } from "../lib/storage.js";
 import { readVisualProductionExport } from "../services/visual-production-export.js";
-import { createDB, type DrizzleDB } from "../db/index.js";
+import { createDB, isTransientDatabaseWakeError, type DrizzleDB } from "../db/index.js";
+import { isDynamoAuthUnavailableError } from "../lib/aws-dynamodb-auth-state.js";
 import {
   bearerChallenge,
   GAME_MCP_STEP_UP_DESCRIPTION,
@@ -238,8 +239,20 @@ function oauthSecurityScheme(scopes: readonly McpOAuthScope[]) {
   };
 }
 
+const ZERO_DB_MCP_TOOLS = new Set<string>([
+  "get_rules",
+  "search_rules",
+  "list_archetypes",
+  "list_agent_voices",
+]);
+
+export interface ProductionGameMcpServerOptions {
+  ensureDatabaseReady?: () => Promise<unknown>;
+}
+
 export class ProductionGameMcpJsonRpcServer {
   private readonly ownerLearning: OwnerLearningMcpAdapter | null;
+  private readonly ensureDatabaseReady?: () => Promise<unknown>;
 
   constructor(
     private readonly readModel: ProductionGameMcpReadModel,
@@ -247,7 +260,9 @@ export class ProductionGameMcpJsonRpcServer {
     private readonly eligibilityResolver: GameMcpEligibilityResolver,
     ownerLearningDependencies?: OwnerLearningMcpDependencies,
     private readonly renderExecution?:RenderExecution,
+    options?: ProductionGameMcpServerOptions,
   ) {
+    this.ensureDatabaseReady = options?.ensureDatabaseReady;
     this.ownerLearning = db
       ? new OwnerLearningMcpAdapter(db, ownerLearningDependencies ?? {
           generationEnabled: ownerLearningGenerationEnabled(),
@@ -300,7 +315,7 @@ export class ProductionGameMcpJsonRpcServer {
             toolName,
             callArgs,
             resultRecord.structuredContent,
-            { db: this.db },
+            { db: ZERO_DB_MCP_TOOLS.has(toolName) ? undefined : this.db },
           );
           if (houseVisuals) {
             const existingMeta = asRecord(resultRecord._meta);
@@ -317,6 +332,9 @@ export class ProductionGameMcpJsonRpcServer {
         result,
       };
     } catch (error) {
+      if (isTransientDatabaseWakeError(error) || isDynamoAuthUnavailableError(error)) {
+        throw error;
+      }
       return {
         jsonrpc: "2.0",
         id: request.id ?? null,
@@ -439,6 +457,7 @@ export class ProductionGameMcpJsonRpcServer {
         throw new Error(`Unknown resource URI: ${uri}`);
       }
       requireAnyScope(auth, ["games:read", "producer"]);
+      await this.ensureDatabaseReady?.();
       return {
         contents: [{
           uri,
@@ -476,6 +495,10 @@ export class ProductionGameMcpJsonRpcServer {
       }
       if (invocation.outcome === "unavailable") {
         throw new Error("Unknown or unauthorized MCP tool");
+      }
+
+      if (!ZERO_DB_MCP_TOOLS.has(name)) {
+        await this.ensureDatabaseReady?.();
       }
 
       const activeProducer = hasActiveProducerAccess(auth, eligibility);
@@ -1115,6 +1138,9 @@ export class ProductionGameMcpJsonRpcServer {
           (toolName !== undefined && gameMcpToolNeedsRetrospectiveRecoveryAccess(toolName)),
       });
     } catch (error) {
+      if (isTransientDatabaseWakeError(error) || isDynamoAuthUnavailableError(error)) {
+        throw error;
+      }
       throw new GameMcpEligibilityDependencyError(error);
     }
   }
@@ -1124,13 +1150,15 @@ export function createProductionGameMcpServer(
   db: DrizzleDB = createDB(),
   ownerLearningDependencies?: OwnerLearningMcpDependencies,
   renderExecution?:RenderExecution,
+  options?: ProductionGameMcpServerOptions,
 ): ProductionGameMcpJsonRpcServer {
   return new ProductionGameMcpJsonRpcServer(
     new ProductionGameMcpReadModel(db),
     db,
-    createGameMcpEligibilityResolver(db),
+    createGameMcpEligibilityResolver(db, options),
     ownerLearningDependencies,
     renderExecution,
+    options,
   );
 }
 

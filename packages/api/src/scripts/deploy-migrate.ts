@@ -7,6 +7,7 @@ import {
 import { seedRBAC } from "../db/rbac-seed.js";
 import { isAwsDbSecretConfigured } from "../lib/aws-db-credentials.js";
 import { loadSsmEnvironmentIfConfigured } from "../lib/ssm-env-bootstrap.js";
+import { ensureCloudAuthStateSeeded } from "../services/auth-state-sync.js";
 
 export interface DeployMigrateDependencies {
   loadSsmEnvironment?: typeof loadSsmEnvironmentIfConfigured;
@@ -18,6 +19,7 @@ export interface DeployMigrateDependencies {
   ensurePublicBrowseIndexesFn?: typeof ensurePublicBrowseIndexes;
   checkPublicBrowseIndexesFn?: typeof checkPublicBrowseIndexes;
   seedRBACFn?: typeof seedRBAC;
+  ensureCloudAuthStateSeededFn?: typeof ensureCloudAuthStateSeeded;
   calculateMigrationSetFn?: typeof calculateMigrationSet;
   closeDBFn?: typeof closeDB;
 }
@@ -34,6 +36,7 @@ export async function runDeployMigrations(
   const ensureIndexes = deps.ensurePublicBrowseIndexesFn ?? ensurePublicBrowseIndexes;
   const checkIndexes = deps.checkPublicBrowseIndexesFn ?? checkPublicBrowseIndexes;
   const seed = deps.seedRBACFn ?? seedRBAC;
+  const seedCloudAuthState = deps.ensureCloudAuthStateSeededFn ?? ensureCloudAuthStateSeeded;
   const calcSet = deps.calculateMigrationSetFn ?? calculateMigrationSet;
   const close = deps.closeDBFn ?? closeDB;
 
@@ -50,6 +53,7 @@ export async function runDeployMigrations(
     await ensureIndexes(databaseUrl);
     await checkIndexes(databaseUrl);
     await seed(db);
+    await seedCloudAuthState(db);
     return { migrationSet: calcSet() };
   } finally {
     await close(databaseUrl);

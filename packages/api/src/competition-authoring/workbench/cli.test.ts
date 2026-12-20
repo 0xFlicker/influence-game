@@ -15,14 +15,14 @@ const brief = { design: fixtureDesign, outcome: { kind: "selection", direction: 
 
 beforeAll(async () => {
   await mkdir(join(root, "bin/puzzler"), { recursive: true });
-  // Bundle in a fresh subprocess to avoid Bun's in-process Bun.build cache
-  // corruption when co-sharded with other tests that invoke Bun.build.
+  // Run `bun build` in a child process (matching codex-workspace.ts) so prior
+  // in-process Bun.build calls in the same test shard cannot poison resolver state.
   const build = Bun.spawnSync(
     [process.execPath, "build", join(import.meta.dir, "cli.ts"), "--target=bun", "--outfile", script],
     { stdout: "pipe", stderr: "pipe" },
   );
   if (build.exitCode !== 0) {
-    throw new Error(`Failed to bundle the author workbench: ${build.stderr.toString()}`);
+    throw new Error(`Failed to bundle the author workbench: ${build.stderr.toString() || build.stdout.toString()}`);
   }
   await writeFile(join(root, "bin/puzzler/sdk.js"), sdk);
   await writeFile(join(root, "brief.json"), JSON.stringify(brief));

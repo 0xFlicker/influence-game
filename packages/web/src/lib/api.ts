@@ -349,7 +349,11 @@ export async function anonymousApiFetch<T>(path: string, options?: RequestInit):
   }
 }
 
-export function apiFetch<T>(path: string, options?: RequestInit, decode?: (response: Response) => Promise<T>): Promise<T> {
+export interface ApiFetchOptions extends RequestInit {
+  retryOnDatabaseWaking?: boolean;
+}
+
+export function apiFetch<T>(path: string, options?: ApiFetchOptions, decode?: (response: Response) => Promise<T>): Promise<T> {
   const operation = analyticsOperation(path, options?.method ?? "GET");
   return measureProductRequest(operation, attemptId =>
     observeApiRequest(path, options, attemptId, observation => unmeasuredApiFetch(path, options, decode, observation)),
@@ -421,7 +425,7 @@ function waitForRetryDelay(ms: number, signal?: AbortSignal | null): Promise<voi
 
 async function unmeasuredApiFetch<T>(
   path: string,
-  options: RequestInit | undefined,
+  options: ApiFetchOptions | undefined,
   decode: ((response: Response) => Promise<T>) | undefined,
   observation: RequestObservation,
 ): Promise<T> {
@@ -489,14 +493,17 @@ async function unmeasuredApiFetch<T>(
     window.sessionStorage.setItem(requestIdentity,id);
     headers['Idempotency-Key']=id;
   }
+  const { retryOnDatabaseWaking, ...fetchOptions } = options ?? {};
   const url = resolveApiUrl(path);
   Object.assign(headers, stagingGateHeaders(url));
-  const method = (options?.method ?? "GET").toUpperCase();
+  const method = (fetchOptions.method ?? "GET").toUpperCase();
   const canRetryDatabaseWake =
-    method === "GET"
-    || method === "HEAD"
-    || (method === "PATCH" && path === "/api/profile")
-    || (method === "POST" && /^\/api\/admin\/production\/games\/[^/]+\/source$/.test(path));
+    retryOnDatabaseWaking !== undefined
+      ? retryOnDatabaseWaking
+      : method === "GET"
+        || method === "HEAD"
+        || (method === "PATCH" && path === "/api/profile")
+        || (method === "POST" && /^\/api\/admin\/production\/games\/[^/]+\/source$/.test(path));
 
   let res!: Response;
   let retriedAfterRefresh = false;
@@ -505,7 +512,7 @@ async function unmeasuredApiFetch<T>(
     for (let attempt = 0; ; attempt += 1) {
       observation.stage = "transport";
       res = await fetch(url, {
-        ...options,
+        ...fetchOptions,
         headers,
       });
       observation.response = res;
@@ -515,7 +522,7 @@ async function unmeasuredApiFetch<T>(
       if (isDatabaseWakingResponse(res.status, text)) {
         markHouseWaking();
         if (canRetryDatabaseWake && attempt < MAX_DATABASE_WAKE_RETRIES) {
-          await waitForRetryDelay(databaseWakeRetryDelayMs(res), options?.signal);
+          await waitForRetryDelay(databaseWakeRetryDelayMs(res), fetchOptions.signal);
           continue;
         }
       }
@@ -2600,9 +2607,12 @@ export async function authorizeMcpOAuth(
   request: McpOAuthAuthorizeRequest,
   decision: McpOAuthDecision,
   selectedScopes?: string[],
+  options?: { signal?: AbortSignal },
 ): Promise<McpOAuthAuthorizeResponse> {
   return apiFetch("/api/oauth/mcp/authorize", {
     method: "POST",
+    signal: options?.signal,
+    retryOnDatabaseWaking: decision === "inspect",
     body: JSON.stringify({
       ...request,
       decision,
