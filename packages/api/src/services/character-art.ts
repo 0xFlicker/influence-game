@@ -4,7 +4,7 @@ import { validHeadRectangle, type CharacterHeadPosition } from "@influence/engin
 import { loadPayloads } from "./payload-storage.js";
 
 /** Select the game's frozen picture, then its derivative. Never read today's profile. */
-export async function readCharacterArtwork(db: Pick<DrizzleDB, "select">, gameId: string, artifactUrl = (id: string) => `/api/games/${gameId}/visual/artifacts/${id}`) {
+export async function readCharacterArtworkWithMeta(db: Pick<DrizzleDB, "select">, gameId: string, artifactUrl = (id: string) => `/api/games/${gameId}/visual/artifacts/${id}`) {
   const players = await db.select().from(schema.gamePlayers).where(eq(schema.gamePlayers.gameId, gameId));
   const [prepared] = await db.select().from(schema.visualGameAssets).where(eq(schema.visualGameAssets.gameId, gameId));
   const personas = players.map(player => ({ player, persona: JSON.parse(player.persona) as {
@@ -30,12 +30,20 @@ export async function readCharacterArtwork(db: Pick<DrizzleDB, "select">, gameId
     const headRectangle = member?.headRectangle ?? (confirmedHead ? headPosition.rect : undefined);
     return { id: player.id, fullBodyReferenceUrl: url, headPosition, headRectangle, hash, sourceArtifactId: member?.referenceArtifactId };
   });
-  const hashes = originals.flatMap(art => art.hash ? [art.hash] : []);
-  const assets = hashes.length ? await db.select({ hash: schema.agentContentAssets.hash, transparentUrl: schema.agentContentAssets.transparentUrl })
-    .from(schema.agentContentAssets).where(inArray(schema.agentContentAssets.hash, hashes)) : [];
-  return originals.map(({ hash, ...art }) => {
-    const transparent = assets.find(asset => asset.hash === hash)?.transparentUrl;
+  const assetHashes = [...new Set(originals.flatMap(art => art.hash ? [art.hash] : []))].sort();
+  const assets = assetHashes.length ? await db.select({ hash: schema.agentContentAssets.hash, transparentUrl: schema.agentContentAssets.transparentUrl })
+    .from(schema.agentContentAssets).where(inArray(schema.agentContentAssets.hash, assetHashes)) : [];
+  const transparentUrls: Record<string, string | null> = Object.fromEntries(
+    assetHashes.map(hash => [hash, assets.find(asset => asset.hash === hash)?.transparentUrl ?? null]),
+  );
+  const artwork = originals.map(({ hash, ...art }) => {
+    const transparent = hash ? transparentUrls[hash] : null;
     return transparent ? { ...art, sourceArtifactId: undefined, fullBodyReferenceUrl: transparent,
       headPosition: art.headPosition ? { ...art.headPosition, sourceUrl: transparent } : null } : art;
   });
+  return { artwork, assetHashes, transparentUrls };
+}
+
+export async function readCharacterArtwork(db: Pick<DrizzleDB, "select">, gameId: string, artifactUrl = (id: string) => `/api/games/${gameId}/visual/artifacts/${id}`) {
+  return (await readCharacterArtworkWithMeta(db, gameId, artifactUrl)).artwork;
 }

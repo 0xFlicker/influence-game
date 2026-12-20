@@ -55,6 +55,7 @@ export interface CompiledTiming {
   thought: ThoughtTiming | null;
   speech: SpeechBoundaries | null;
   recording?: SpeechRecording & { startMs: number };
+  thinkingRecording?: SpeechRecording & { startMs: number };
 }
 
 /** Compile absolute boundaries before rounding. No drift from per-cue frame rounding. */
@@ -94,6 +95,14 @@ export function compileTiming(
     )
       throw new Error(
         `Recording requires a spoken cue and positive duration: ${input.key}`,
+      );
+    if (
+      input.thinkingRecording &&
+      (!Number.isFinite(input.thinkingRecording.durationMs) ||
+        input.thinkingRecording.durationMs <= 0)
+    )
+      throw new Error(
+        `Thinking recording requires a positive duration: ${input.key}`,
       );
     if (input.kind === "thinking" && (!input.thinking?.trim() || speech))
       throw new Error(`Thinking moment requires thought text without speech: ${input.key}`);
@@ -230,6 +239,14 @@ export function compileTiming(
             recording: {
               ...input.recording,
               startMs: startMs + (compiledSpeech?.readAtMs ?? actualThought!.insertAt + actualThought!.readAtMs),
+            },
+          }
+        : {}),
+      ...(input.thinkingRecording && input.kind !== "thinking" && actualThought
+        ? {
+            thinkingRecording: {
+              ...input.thinkingRecording,
+              startMs: startMs + actualThought.insertAt + actualThought.readAtMs,
             },
           }
         : {}),

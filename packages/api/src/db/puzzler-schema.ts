@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { check, foreignKey, index, integer, pgTable, primaryKey, text, timestamp, unique } from "drizzle-orm/pg-core";
+import { bigint, check, foreignKey, index, integer, pgTable, primaryKey, text, timestamp, unique } from "drizzle-orm/pg-core";
 import { games, users, agentProfiles } from "./schema";
 import { payloadColumn, payloadChecks } from "./payload-column";
 
@@ -276,6 +276,51 @@ export const competitionBuildEvents = pgTable("competition_build_events", {
   body: payloadColumn("body_object", "json-gzip").notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 }, t => [...payloadChecks("competition_build_events", { body: [t.body, "json-gzip"] }), primaryKey({ columns: [t.buildId, t.sequence] })]);
+
+export type CompetitionBuildWorkspaceStatus = "active" | "warm_paused" | "warm_timeout" | "closed" | "expired";
+
+/**
+ * Operational live telemetry, live-extendable workspace controls, and object-storage pointers
+ * for an active or parked Puzzler build. Decoupled from `competition_builds.head` CAS so
+ * operator controls and live worker telemetry never collide with stage checkpoints.
+ */
+export const competitionBuildRuntime = pgTable("competition_build_runtime", {
+  buildId: text("build_id").primaryKey().references(() => competitionBuilds.id, { onDelete: "cascade" }),
+  sessionTitle: text("session_title"),
+  workspaceId: text("workspace_id"),
+  workspaceStatus: text("workspace_status").$type<CompetitionBuildWorkspaceStatus>(),
+  workspaceDeadlineAt: timestamp("workspace_deadline_at", { withTimezone: true }),
+  workspaceExpiresAt: timestamp("workspace_expires_at", { withTimezone: true }),
+  maxBuildCostMicrousd: bigint("max_build_cost_microusd", { mode: "number" }),
+  pauseRequestedAt: timestamp("pause_requested_at", { withTimezone: true }),
+  activeModel: text("active_model"),
+  activeReasoning: text("active_reasoning"),
+  liveStep: text("live_step"),
+  liveLastCommand: text("live_last_command"),
+  liveItemCount: integer("live_item_count").notNull().default(0),
+  liveSpendMicrousd: bigint("live_spend_microusd", { mode: "number" }).notNull().default(0),
+  livePromptTokens: integer("live_prompt_tokens").notNull().default(0),
+  liveCachedTokens: integer("live_cached_tokens").notNull().default(0),
+  liveCompletionTokens: integer("live_completion_tokens").notNull().default(0),
+  liveReasoningTokens: integer("live_reasoning_tokens").notNull().default(0),
+  lastActivityAt: timestamp("last_activity_at", { withTimezone: true }),
+  activity: payloadColumn("activity_object", "json-gzip"),
+  trace: payloadColumn("trace_object", "json-gzip"),
+  wipSnapshot: payloadColumn("wip_snapshot_object", "json-gzip"),
+  wipSnapshotAt: timestamp("wip_snapshot_at", { withTimezone: true }),
+  controls: payloadColumn("controls_object", "json-gzip"),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, t => [
+  ...payloadChecks("competition_build_runtime", {
+    activity: [t.activity, "json-gzip"],
+    trace: [t.trace, "json-gzip"],
+    wipSnapshot: [t.wipSnapshot, "json-gzip"],
+    controls: [t.controls, "json-gzip"],
+  }),
+  check("competition_build_runtime_workspace_status_check", sql`${t.workspaceStatus} IS NULL OR ${t.workspaceStatus} IN ('active','warm_paused','warm_timeout','closed','expired')`),
+  check("competition_build_runtime_item_count_check", sql`${t.liveItemCount} >= 0`),
+  check("competition_build_runtime_spend_check", sql`${t.liveSpendMicrousd} >= 0`),
+]);
 
 export type PresentationFeedbackStatus = "queued" | "running" | "ready" | "failed";
 export const puzzlerPresentationFeedback = pgTable("puzzler_presentation_feedback", {

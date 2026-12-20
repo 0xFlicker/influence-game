@@ -4,7 +4,7 @@ import { providerRequestTimeoutMs } from "./provider-request-timeout.js";
 import { readModelLifecycle } from "./model-lifecycle-settings.js";
 import type { HouseModelCutoffs } from "@influence/engine/model-route-metadata";
 import { ProviderDeferredError } from "@influence/engine";
-import { deferProviderGame } from "./provider-game-retry.js";
+import { DurableShutdownError, type OwnerLeaseHeartbeatHandle } from "@influence/engine/durable-kernel";
 
 import { resolveInfluenceGameDecisionVersion, resolveInfluenceGameSchemaVersion } from "@influence/engine/influence-game-schema";
 import { freezeLiveAudio, ensureLiveAudio, pauseLiveAudio, LiveAudioBlocked } from "./audio-live.js";
@@ -17,8 +17,15 @@ import { RetrospectiveExecutionError } from "@influence/engine";
 import { pauseRetrospectiveExecution } from "./game-retrospective-recovery.js";
 import { ContextSourceConflictError } from "@influence/engine";
 import { markDurableContextConflict } from "./durable-game-runner-store.js";
-import { abortAllWerewolf, abortWerewolf, activeWerewolfCount, isWerewolfRunning, startWerewolfRuntime, waitForWerewolfCompletion } from "./werewolf-runtime.js";
-import { isPuzzlerRunning, activePuzzlerCount, stopPuzzler, stopAllPuzzler, startPuzzlerRuntime, waitForPuzzlerCompletion } from "./puzzler/controller";
+import { startWerewolfRuntime } from "./werewolf-runtime.js";
+import { createPuzzlerShutdownError, startPuzzlerRuntime } from "./puzzler/controller";
+import {
+  createDurablePrivateTraceSink,
+  handleDurableProviderDeferral,
+  houseGameRunRegistry,
+  startDurableOwnerLeaseHeartbeat,
+  type StartingDurableGameReservation,
+} from "./durable-kernel/index.js";
 import { VisualPreparationBlocked, pauseForVisualRepair } from "./visual-policy.js";
 import { createVisualGameRuntime } from "./visual-game-runtime.js";
 /**
@@ -62,8 +69,6 @@ import type {
   PlayerContinuityCapsule,
   ProviderProfileId,
   ResolvedProviderManifestEntry,
-  PrivateDecisionTrace,
-  PrivateTraceSink,
   PowerAction,
   TargetDecision,
   UUID,
@@ -88,13 +93,9 @@ import {
   GameOwnerTransitionError,
   markOwnerStartupFailed,
   relinquishDurableGameRunOwner,
-  renewGameRunOwner,
   type OwnerStartupFailureResult,
 } from "./game-ownership.js";
-import { writePrivateDecisionTrace } from "./private-trace-writer.js";
 import { recordGameDecisionRepair } from "./decision-repair-ledger.js";
-import { writeCognitiveArtifactsForTrace } from "./cognitive-artifact-writer.js";
-import { recordPromptReuseForTrace } from "./prompt-reuse-accounting.js";
 import { isUserSelectableAgentArchetype } from "./agent-archetypes.js";
 import { reconcilePostgameMediaForGame } from "./postgame-media-coordinator.js";
 import { CompetitionSettlementRepairRequiredError } from "./competition-completion.js";
@@ -123,161 +124,68 @@ import { getDueGamePublicationHead } from "./game-publications.js";
 export { serializeTranscriptEntry } from "./transcript-serialization.js";
 
 // ---------------------------------------------------------------------------
-// Active game tracking
+// Active game tracking (backed by unified DurableGameRunRegistry)
 // ---------------------------------------------------------------------------
-
-interface ActiveGame {
-  gameId: string;
-  runner: GameRunner;
-  ownerEpoch?: string;
-  heartbeat?: OwnerHeartbeat;
-  startedAt: Date;
-  promise: Promise<void>;
-}
 
 const OWNER_LEASE_MS = 10 * 60 * 1000;
 const OWNER_HEARTBEAT_MS = 2 * 60 * 1000;
-
-interface OwnerHeartbeat {
-  stop: () => void;
-}
 
 function startOwnerHeartbeat(
   db: DrizzleDB,
   gameId: string,
   ownerEpoch: string,
   runner: GameRunner,
-): OwnerHeartbeat {
-  let stopped = false;
-  const interval = setInterval(() => {
-    if (stopped) return;
-    renewGameRunOwner(db, gameId, ownerEpoch, { leaseMs: OWNER_LEASE_MS })
-      .catch(async (error) => {
-        if (stopped) return;
-        const message = error instanceof Error ? error.message : String(error);
-        console.error(`[game-lifecycle] Owner heartbeat failed for game ${gameId}:`, message);
-        stopped = true;
-        clearInterval(interval);
-        runner.abort();
-        await relinquishDurableGameRunOwner(
-          db,
-          gameId,
-          ownerEpoch,
-          "owner_heartbeat_failed",
-        ).catch(() => false);
-        await tryRefreshGameWatchStateSummary(db, gameId, "owner_heartbeat_failed");
-        broadcastRaw(gameId, {
-          type: "error",
-          message: "The game runner disconnected; committed play remains available for restart.",
-        });
-      });
-  }, OWNER_HEARTBEAT_MS);
-
-  return {
-    stop: () => {
-      stopped = true;
-      clearInterval(interval);
-    },
-  };
-}
-
-function createPrivateTraceSink(
-  db: DrizzleDB,
-  gameId: string,
-  ownerEpoch: string,
-  cognitiveArtifactCaptureVersion: number,
-): PrivateTraceSink {
-  return async (trace) => {
-    const enrichedTrace: PrivateDecisionTrace = {
-      ...trace,
-      gameId,
-      ownerEpoch,
-    };
-    try {
-      const cognitiveResult = await writeCognitiveArtifactsForTrace(db, {
-        gameId,
-        trace: enrichedTrace,
-        captureVersion: cognitiveArtifactCaptureVersion,
-        eventSequence: trace.boundary?.finalEventSequence,
-      });
-      if (!cognitiveResult.ok) {
-        console.warn(`[game-lifecycle] Cognitive artifact capture failed for game ${gameId}: ${cognitiveResult.error}`);
-      } else if (cognitiveResult.degradedArtifactIds.length > 0) {
-        console.warn(`[game-lifecycle] Cognitive artifact capture degraded for game ${gameId}: ${cognitiveResult.degradedArtifactIds.length} oversized artifact(s)`);
-      }
-    } catch (error) {
-      console.warn(`[game-lifecycle] Cognitive artifact capture failed for game ${gameId}:`, error);
-    }
-
-    try {
-      const result = await writePrivateDecisionTrace(db, {
+): OwnerLeaseHeartbeatHandle {
+  return startDurableOwnerLeaseHeartbeat(db, {
+    gameId,
+    ownerEpoch,
+    gameKind: "influence",
+    leaseMs: OWNER_LEASE_MS,
+    intervalMs: OWNER_HEARTBEAT_MS,
+    onLeaseLost: async (error) => {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`[game-lifecycle] Owner heartbeat failed for game ${gameId}:`, message);
+      runner.abort();
+      await relinquishDurableGameRunOwner(
+        db,
         gameId,
         ownerEpoch,
-        trace: enrichedTrace,
-        eventSequence: trace.boundary?.finalEventSequence,
+        "owner_heartbeat_failed",
+      ).catch(() => false);
+      await tryRefreshGameWatchStateSummary(db, gameId, "owner_heartbeat_failed");
+      broadcastRaw(gameId, {
+        type: "error",
+        message: "The game runner disconnected; committed play remains available for restart.",
       });
-      if (!result.ok) {
-        console.warn(`[game-lifecycle] Private trace degraded for game ${gameId}: ${result.error}`);
-      }
-    } catch (error) {
-      console.warn(`[game-lifecycle] Private trace sink failed for game ${gameId}:`, error);
-    }
-
-    try {
-      await recordPromptReuseForTrace(db, { gameId, ownerEpoch, trace: enrichedTrace, eventSequence: trace.boundary?.finalEventSequence });
-    } catch (error) {
-      console.warn(`[game-lifecycle] Prompt reuse capture failed for game ${gameId}:`, error);
-    }
-
-  };
+    },
+  });
 }
 
-/** Map of gameId → active game. Prevents double-starts and enables status queries. */
-const activeGames = new Map<string, ActiveGame>();
-/** Games establishing their initial durable frontier before background execution. */
-const startingGames = new Set<string>();
-
 export function isGameRunning(gameId: string): boolean {
-  return startingGames.has(gameId) || activeGames.has(gameId) || isWerewolfRunning(gameId) || isPuzzlerRunning(gameId);
+  return houseGameRunRegistry.isRunning(gameId);
 }
 
 export function getActiveGameCount(): number {
-  return activeGames.size + startingGames.size + activeWerewolfCount() + activePuzzlerCount();
+  return houseGameRunRegistry.count();
 }
 
 export function abortGame(gameId: string): boolean {
-  if (isPuzzlerRunning(gameId)) { stopPuzzler(gameId); return true; }
-  if (abortWerewolf(gameId)) return true;
-  const active = activeGames.get(gameId);
-  if (!active) return false;
-  active.runner.abort();
-  return true;
+  return houseGameRunRegistry.abort(gameId);
 }
 
-/** Abort and await all active games — used by tests to prevent cross-file pollution. */
+/** Abort and await all active and starting games synchronously in one pass. */
 export async function abortAllGames(): Promise<void> {
-  await stopAllPuzzler();
-  await abortAllWerewolf();
-  for (const game of activeGames.values()) {
-    game.runner.abort();
-  }
-  const promises = [...activeGames.values()].map((g) =>
-    g.promise.catch(() => {}),
-  );
-  await Promise.all(promises);
+  await houseGameRunRegistry.abortAll({
+    reason: ({ gameKind }) =>
+      gameKind === "puzzler"
+        ? createPuzzlerShutdownError()
+        : new DurableShutdownError("House host shutdown; accepted state retained"),
+  });
 }
 
 /** Await natural completion or deferral of a single running House game. */
 export async function waitForGameCompletion(gameId: string): Promise<void> {
-  if (isPuzzlerRunning(gameId)) return waitForPuzzlerCompletion(gameId);
-  if (isWerewolfRunning(gameId)) {
-    await waitForWerewolfCompletion(gameId);
-    return;
-  }
-  const active = activeGames.get(gameId);
-  if (active) {
-    await active.promise;
-  }
+  await houseGameRunRegistry.waitForCompletion(gameId);
 }
 
 export async function appendDurableEventsAndPublishWatchState(
@@ -702,31 +610,63 @@ export async function validateGameStartReadiness(
   return {};
 }
 
+export type StartGameOptions = Pick<GameRunnerOptions, "durableUpgradeFrom"> & {
+  signal?: AbortSignal;
+  /** Optional seam for deterministic tests verifying startup cancellation before provider work. */
+  freezeLiveAudioFn?: typeof freezeLiveAudio;
+  indexGameDialogueEntriesFn?: typeof indexGameDialogueEntries;
+};
+
 export async function startGame(
   db: DrizzleDB,
   gameId: string,
   ownerEpoch?: string,
-  options: Pick<GameRunnerOptions, "durableUpgradeFrom"> = {},
+  options: StartGameOptions = {},
 ): Promise<{ error?: string }> {
   if (isGameRunning(gameId)) {
     return { error: "Game is already running" };
   }
-  startingGames.add(gameId);
+  const reservation = houseGameRunRegistry.beginStarting(gameId, "influence", {
+    signal: options.signal,
+  });
   try {
-    return await startGameWithOwner(db, gameId, ownerEpoch, options);
+    return await startGameWithOwner(db, gameId, ownerEpoch, options, reservation);
   } finally {
-    startingGames.delete(gameId);
+    reservation.finish();
   }
+}
+
+async function cancelStartingGameBeforeRun(
+  db: DrizzleDB,
+  gameId: string,
+  ownerEpoch: string | undefined,
+  signal: AbortSignal,
+): Promise<never> {
+  if (ownerEpoch) {
+    await relinquishDurableGameRunOwner(
+      db,
+      gameId,
+      ownerEpoch,
+      "startup_cancelled_before_run",
+    ).catch(() => false);
+  }
+  throw signal.reason instanceof Error
+    ? signal.reason
+    : new DurableShutdownError("Game startup cancelled before execution");
 }
 
 async function startGameWithOwner(
   db: DrizzleDB,
   gameId: string,
-  ownerEpoch?: string,
-  options: Pick<GameRunnerOptions, "durableUpgradeFrom"> = {},
+  ownerEpoch: string | undefined,
+  options: StartGameOptions,
+  reservation: StartingDurableGameReservation,
 ): Promise<{ error?: string }> {
   if (!ownerEpoch) {
     return { error: "Durable game owner is required" };
+  }
+  if (reservation.signal.aborted) {
+    await cancelStartingGameBeforeRun(db, gameId, ownerEpoch, reservation.signal);
   }
   // Load game record
   const game = (await db
@@ -743,12 +683,23 @@ async function startGameWithOwner(
   }
 
   if (game.gameKind === "puzzler") {
-    startPuzzlerRuntime(db, gameId, ownerEpoch);
+    reservation.setGameKind("puzzler");
+    if (reservation.signal.aborted) {
+      await cancelStartingGameBeforeRun(db, gameId, ownerEpoch, reservation.signal);
+    }
+    startPuzzlerRuntime(db, gameId, ownerEpoch, { signal: reservation.signal });
     return {};
   }
   if (game.gameKind === "werewolf") {
+    reservation.setGameKind("werewolf");
+    if (reservation.signal.aborted) {
+      await cancelStartingGameBeforeRun(db, gameId, ownerEpoch, reservation.signal);
+    }
     void registerWatchableGameBestEffort(gameId, "werewolf");
-    await startWerewolfRuntime(db, gameId, ownerEpoch);
+    await startWerewolfRuntime(db, gameId, ownerEpoch, undefined, {
+      signal: reservation.signal,
+      reservation,
+    });
     return {};
   }
   if (game.gameKind !== "influence") return { error: "Unsupported game kind" };
@@ -782,7 +733,14 @@ async function startGameWithOwner(
   // Create token tracker
   const tokenTracker = new TokenTracker();
   const privateTraceSink = ownerEpoch
-    ? createPrivateTraceSink(db, gameId, ownerEpoch, game.cognitiveArtifactCaptureVersion)
+    ? createDurablePrivateTraceSink(db, {
+        gameId,
+        ownerEpoch,
+        gameKind: "influence",
+        cognitiveArtifactCaptureVersion: game.cognitiveArtifactCaptureVersion,
+        logPrefix: "[game-lifecycle]",
+        includeEventSequenceInCognitiveWrite: true,
+      })
     : undefined;
   const providerExecutionHooks = ownerEpoch
     ? withEvaluationBudget(createApiProviderExecutionHooks(db, { gameId, ownerEpoch }), process.env, "INFLUENCE")
@@ -1116,8 +1074,19 @@ async function startGameWithOwner(
   // Close the owner-claim-to-runner-init crash window before returning to the
   // request or startup reconciler. This is idempotent for adopted games and
   // commits the explicit roster bootstrap for a new game.
-  if (gameConfig.audioMode === true) await freezeLiveAudio(db, gameId);
+  if (reservation.signal.aborted) {
+    await cancelStartingGameBeforeRun(db, gameId, ownerEpoch, reservation.signal);
+  }
+  if (gameConfig.audioMode === true) {
+    await (options.freezeLiveAudioFn ?? freezeLiveAudio)(db, gameId);
+  }
+  if (reservation.signal.aborted) {
+    await cancelStartingGameBeforeRun(db, gameId, ownerEpoch, reservation.signal);
+  }
   await runner.prepareDurableExecution();
+  if (reservation.signal.aborted) {
+    await cancelStartingGameBeforeRun(db, gameId, ownerEpoch, reservation.signal);
+  }
   const committedDialogueHead = runner.transcriptLog.reduce(
     (max, entry) => Math.max(max, entry.entrySequence ?? 0),
     0,
@@ -1137,8 +1106,14 @@ async function startGameWithOwner(
   // Defer backfilling unindexed rows when an unfinished turn (`status = "planned"`) is
   // already in flight so legacy unfrozen turns cannot observe newly enriched vectors mid-turn.
   if (!useTestMockRunner && !hasPlannedTurn && committedDialogueHead > 0) {
+    if (reservation.signal.aborted) {
+      await cancelStartingGameBeforeRun(db, gameId, ownerEpoch, reservation.signal);
+    }
     try {
       const indexedSequences = await loadIndexedGameMemorySequences(db, gameId);
+      if (reservation.signal.aborted) {
+        await cancelStartingGameBeforeRun(db, gameId, ownerEpoch, reservation.signal);
+      }
       const unindexedEntries = runner.transcriptLog.filter(
         (entry) =>
           entry.entrySequence !== undefined
@@ -1146,15 +1121,19 @@ async function startGameWithOwner(
           && !indexedSequences.has(entry.entrySequence),
       );
       if (unindexedEntries.length > 0) {
-        await indexGameDialogueEntries({
+        await (options.indexGameDialogueEntriesFn ?? indexGameDialogueEntries)({
           db,
           gameId,
           ownerEpoch,
           entries: unindexedEntries,
           roster: seatMemoryRoster,
+          signal: reservation.signal,
         });
       }
     } catch (indexError) {
+      if (reservation.signal.aborted) {
+        await cancelStartingGameBeforeRun(db, gameId, ownerEpoch, reservation.signal);
+      }
       if (indexError instanceof MemoryReceiptPersistenceError) {
         await markDurableContextConflict(db, gameId, ownerEpoch).catch(() => false);
         throw indexError;
@@ -1167,6 +1146,9 @@ async function startGameWithOwner(
   }
 
   if (committedDialogueHead > 0 || requiredDocSequences.size > 0) {
+    if (reservation.signal.aborted) {
+      await cancelStartingGameBeforeRun(db, gameId, ownerEpoch, reservation.signal);
+    }
     try {
       const initialEmbeddings = await loadGameMemoryEmbeddingsBySequence(
         db,
@@ -1184,6 +1166,9 @@ async function startGameWithOwner(
         runner.setMemoryEmbeddings(initialEmbeddings);
       }
     } catch (loadError) {
+      if (reservation.signal.aborted) {
+        await cancelStartingGameBeforeRun(db, gameId, ownerEpoch, reservation.signal);
+      }
       if (loadError instanceof MemoryReceiptPersistenceError) {
         await markDurableContextConflict(db, gameId, ownerEpoch).catch(() => false);
         throw loadError;
@@ -1198,20 +1183,33 @@ async function startGameWithOwner(
     }
   }
 
+  if (reservation.signal.aborted) {
+    await cancelStartingGameBeforeRun(db, gameId, ownerEpoch, reservation.signal);
+  }
+
   // Run game asynchronously
   const heartbeat = ownerEpoch
     ? startOwnerHeartbeat(db, gameId, ownerEpoch, runner)
     : undefined;
-  const promise = runGameAsync(db, gameId, runner, tokenTracker, gameConfig, ownerEpoch, heartbeat);
+  let promise!: Promise<void>;
+  try {
+    promise = runGameAsync(db, gameId, runner, tokenTracker, gameConfig, ownerEpoch, heartbeat)
+      .finally(() => {
+        houseGameRunRegistry.unregister(gameId, promise);
+      });
 
-  activeGames.set(gameId, {
-    gameId,
-    runner,
-    ...(ownerEpoch && { ownerEpoch }),
-    ...(heartbeat && { heartbeat }),
-    startedAt: new Date(),
-    promise,
-  });
+    houseGameRunRegistry.register({
+      gameId,
+      gameKind: "influence",
+      ...(ownerEpoch && { ownerEpoch }),
+      startedAt: new Date(),
+      promise,
+      abort: () => runner.abort(),
+    });
+  } catch (error) {
+    heartbeat?.stop();
+    throw error;
+  }
 
   return {};
 }
@@ -1322,7 +1320,7 @@ async function runGameAsync(
   tokenTracker: TokenTracker,
   gameConfig: Record<string, unknown>,
   ownerEpoch?: string,
-  heartbeat?: OwnerHeartbeat,
+  heartbeat?: OwnerLeaseHeartbeatHandle,
 ): Promise<void> {
   try {
     if (gameConfig.audioMode === true && ownerEpoch) await ensureLiveAudio(db, gameId, ownerEpoch);
@@ -1338,7 +1336,16 @@ async function runGameAsync(
     await refreshPublicProjectionsBestEffort(db, { kind: "game_completed", gameId });
     await reconcilePostgameMediaAfterCompletion(db, gameId);
   } catch (err) {
-    if (err instanceof ProviderDeferredError && ownerEpoch && !runner.aborted) { await deferProviderGame(db, gameId, ownerEpoch, err); return; }
+    if (err instanceof ProviderDeferredError) {
+      const outcome = await handleDurableProviderDeferral(db, {
+        gameId,
+        ownerEpoch,
+        error: err,
+        aborted: runner.aborted,
+        leaseLost: heartbeat?.leaseLost,
+      });
+      if (outcome !== "skipped") return;
+    }
     if (err instanceof LiveAudioBlocked && ownerEpoch) { await pauseLiveAudio(db, gameId, ownerEpoch); return; }
     if (err instanceof ContextSourceConflictError && ownerEpoch && !runner.aborted) {
       console.error("[worker-error]", operationalError("game-worker", "context_source_conflict",
@@ -1431,6 +1438,5 @@ async function runGameAsync(
     }
   } finally {
     heartbeat?.stop();
-    activeGames.delete(gameId);
   }
 }

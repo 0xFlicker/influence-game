@@ -1,12 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
-import { eq } from "drizzle-orm";
+import sharp from "sharp";
 import { schema } from "../db";
 import { setCloudJobTransportForTests } from "../services/cloud-job-dispatcher";
-import { readJson, storeJson } from "../services/payload-storage";
-import { cancelPresentationFeedback, createPresentationFeedback, listPresentationFeedback,
-  readPresentationFeedback, runFeedbackJob } from "../services/puzzler/feedback";
+import { applyBuildControl, readBuildActivity, readBuildImage } from "../services/competitions/authoring/build-controls";
+import { cancelBuild, createPresentationEditBuild, listBuilds, readBuild } from "../services/competitions/authoring/build-store";
+import { runAuthorBuild } from "../services/competitions/authoring/build-worker";
 import { runNamedPuzzlerLibraryJob } from "../services/puzzler/library-worker";
-import { listPresentationRevisions } from "../services/puzzler/revisions";
+import { uploadPresentationAttachment, verifyPresentationAttachmentToken } from "../services/puzzler/presentation-attachments";
+import { listPresentationRevisions, registerPresentationEditRevision } from "../services/puzzler/revisions";
 import { createRecordedGame, updatedDraft } from "./puzzler-presenter-fixture";
 import { hostedTransport } from "./puzzler-codex-fixture";
 import { grantTestAuthority } from "./rbac-fixtures";
@@ -15,6 +16,7 @@ import { setupTestDB } from "./test-utils";
 const settings = { OPENAI_API_KEY: "fixture", HOUSE_GAME_LAUNCH_QUEUE_URL: "https://sqs.example.test/game-launch" };
 const prior = Object.fromEntries(Object.keys(settings).map(key => [key, process.env[key]]));
 const originalFetch = globalThis.fetch;
+
 afterEach(() => {
   globalThis.fetch = originalFetch;
   setCloudJobTransportForTests(null);
@@ -24,212 +26,213 @@ afterEach(() => {
   }
 });
 
-const kind = "puzzler_presentation_feedback";
+async function makeTinyPng(): Promise<Buffer> {
+  return sharp({
+    create: { width: 64, height: 36, channels: 4, background: { r: 220, g: 40, b: 60, alpha: 1 } },
+  }).png().toBuffer();
+}
+
 async function setup() {
   const db = await setupTestDB();
   const actorId = crypto.randomUUID();
   await db.insert(schema.users).values({ id: actorId });
   await grantTestAuthority(db, actorId, ["manage_competitions"]);
   const { gameId, versionDigest, source, draft } = await createRecordedGame(db, actorId);
-  const input = { requestId: "edit-1", gameId, versionDigest, sourceDigest: source.sourceDigest,
-    momentId: source.moments[0]!.id, feedback: "Show the token count in the title.", baseRevision: "original" };
+  const baseInput = {
+    requestId: "edit-1",
+    gameId,
+    versionDigest,
+    sourceDigest: source.sourceDigest,
+    baseRevision: "original",
+    generalFeedback: "Show the token count in the title.",
+    annotations: [{ momentId: source.moments[0]!.id, ordinal: 1, label: "Rules", note: "Highlight the token counter." }],
+  };
   Object.assign(process.env, settings);
   const messages: object[] = [];
-  setCloudJobTransportForTests({ async send({ body }) {
-    messages.push(JSON.parse(body));
-    return { messageId: String(messages.length) };
-  } });
+  setCloudJobTransportForTests({
+    async send({ body }) {
+      messages.push(JSON.parse(body));
+      return { messageId: String(messages.length) };
+    },
+  });
   const drafts: unknown[] = [];
   const hosted = hostedTransport(drafts);
   const hooks: { submitted: () => void | Promise<void> } = { submitted: () => {} };
-  globalThis.fetch = Object.assign(async (url: Request | URL | string, options?: RequestInit) => {
-    const req = url instanceof Request ? url : new Request(String(url), options);
-    if (!req.url.includes("/agents/sessions")) throw new Error("No contestant or other model requests are permitted");
-    const response = await hosted.respond(req);
-    if (req.url.endsWith("/events")) await hooks.submitted();
-    return response;
-  }, { preconnect: originalFetch.preconnect });
-  const create = (patch: object = {}) => createPresentationFeedback(db, actorId, { ...input, ...patch });
-  const run = (id: string, signal?: AbortSignal) => runNamedPuzzlerLibraryJob(db, kind, id, signal);
-  const read = (id: string) => readPresentationFeedback(db, id);
-  const cancel = (id: string) => cancelPresentationFeedback(db, actorId, id);
-  return { actorId, db, input, drafts, draft, hosted, hooks, messages, create, run, read, cancel };
+  globalThis.fetch = Object.assign(
+    async (url: Request | URL | string, options?: RequestInit) => {
+      const req = url instanceof Request ? url : new Request(String(url), options);
+      if (!req.url.includes("/agents/sessions")) {
+        throw new Error("No contestant or other model requests are permitted");
+      }
+      const response = await hosted.respond(req);
+      if (req.url.endsWith("/events")) await hooks.submitted();
+      return response;
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+  const create = (patch: object = {}) => createPresentationEditBuild(db, actorId, { ...baseInput, ...patch });
+  const run = (id: string, signal?: AbortSignal) => runNamedPuzzlerLibraryJob(db, "puzzler_build", id, signal);
+  const read = (id: string) => readBuild(db, actorId, id);
+  const cancel = (id: string) => cancelBuild(db, actorId, id);
+  return { actorId, db, source, baseInput, drafts, draft, hosted, hooks, messages, create, run, read, cancel };
 }
 
-test("feedback pins the exact recording before enqueue and rejects stale, blank or expanded input without charges", async () => {
-  const { db, create, cancel, run, input, messages, hosted } = await setup();
-  for (const change of [{ feedback: " " }, { hidden: true }, { baseRevision: "published" }, { audience: "operator" },
-    { audience: "public" }, { gameId: "different" }, { momentId: "absent" }, { sourceDigest: input.versionDigest },
-    { versionDigest: input.sourceDigest }, { maxBuildCostUsd: 0 }]) {
+test("presentation edit validates recording, annotations, and attachment tokens before enqueue", async () => {
+  const { db, create, cancel, run, baseInput, messages, hosted, actorId } = await setup();
+  for (const change of [
+    { generalFeedback: "   ", annotations: [] },
+    { baseRevision: "published" },
+    { audience: "operator" },
+    { audience: "public" },
+    { gameId: "different" },
+    { annotations: [{ momentId: "absent", note: "Missing" }] },
+    { sourceDigest: baseInput.versionDigest },
+    { versionDigest: baseInput.sourceDigest },
+    { maxBuildCostUsd: 0 },
+  ]) {
     await expect(create(change)).rejects.toThrow();
   }
   expect(messages).toHaveLength(0);
+
+  // Attachment tokens are strictly owner-scoped and tamper-proof.
+  const png = await makeTinyPng();
+  const uploaded = await uploadPresentationAttachment(db, actorId, png, "image/png");
+  expect(verifyPresentationAttachmentToken(actorId, uploaded.token)).toMatchObject({
+    mimeType: "image/png",
+    width: 64,
+    height: 36,
+  });
+  expect(() => verifyPresentationAttachmentToken("other-operator", uploaded.token)).toThrow();
+  expect(() => verifyPresentationAttachmentToken(actorId, uploaded.token + "x")).toThrow();
+
   const job = await create();
+  expect(job.kind).toBe("presentation_edit");
   expect(await create({ audience: "combined" })).toEqual(job);
-  await expect(create({ feedback: "something else" })).rejects.toThrow("already used");
-  expect(messages).toMatchObject([{ jobKind: kind, targetId: job.id }]);
-  expect(await cancel(job.id)).toMatchObject({ status: "cancelled", submissions: 0 });
-  expect(await cancel(job.id)).toMatchObject({ status: "cancelled" });
+  await expect(create({ generalFeedback: "something else" })).rejects.toThrow("already used");
+  expect(messages).toMatchObject([{ jobKind: "puzzler_build", targetId: job.id }]);
+  expect(await cancel(job.id)).toMatchObject({ stage: "cancelled" });
   await run(job.id);
   expect(hosted.workspaces).toHaveLength(0);
   expect(await db.select().from(schema.puzzlerVersionPresenters)).toHaveLength(0);
 });
 
-test("an illegal gameplay edit gets a repair in the same isolated session, retaining the receipt and a reviewable proposal", async () => {
-  const { db, create, run, read, input, draft, drafts, hosted, actorId } = await setup();
+test("unified presentation edit sends multimodal markup images + match review, repairs invalid edits, and supports warm follow-up steering", async () => {
+  const { db, create, run, read, source, baseInput, draft, drafts, hosted, actorId } = await setup();
+  const png = await makeTinyPng();
+  const uploaded = await uploadPresentationAttachment(db, actorId, png, "image/png");
+
   const invalid = updatedDraft(structuredClone(draft), "Broken");
-  invalid.sourceFiles[0]!.content += "\n// changed game";
+  invalid.sourceFiles[0]!.content += "\n// illegal gameplay change";
   drafts.push(invalid, updatedDraft(draft, "Token count"));
-  const job = await create();
-  expect(await run(job.id)).toBe("ready");
-  const result = await read(job.id);
-  expect(result).toMatchObject({ revisionId: "r1", submissions: 2, unpricedAttempts: 0, failure: null });
-  expect(result.estimatedCostUsd).toBeGreaterThan(0);
+
+  const job = await create({
+    annotations: [
+      {
+        momentId: source.moments[0]!.id,
+        ordinal: 1,
+        label: "Rules",
+        note: "Pin 1: add token count badge.",
+        markupToken: uploaded.token,
+      },
+    ],
+  });
+  expect(await run(job.id)).toBe("review_ready");
+  const ready = await read(job.id);
+  expect(ready.stage).toBe("review_ready");
+  expect(ready.presentationEdit?.revisionId).toBe("r1");
+  expect(ready.estimatedCostUsd).toBeGreaterThan(0);
+
+  // Verify workspace received match-review.json, annotations/, and NO forbidden PII/IDs.
   expect(hosted.workspaces).toHaveLength(1);
   const workspace = hosted.workspaces[0]!;
-  expect(workspace.instructions).toContain("./house example");
-  expect(workspace.brief.brief).toBe(input.feedback);
-  expect(workspace.files).toContain("source/presenter.ts");
+  expect(workspace.instructions).toContain("./house review");
+  expect(workspace.files).toContain("match-review.json");
+  expect(workspace.files).toContain("annotations/manifest.json");
+  expect(workspace.files.some(f => f.startsWith("annotations/01-") && f.endsWith(".png"))).toBe(true);
   expect(workspace.files).not.toContain("fixtures.json");
-  expect(workspace.example).toMatchObject({ previousScene: { kind: "rules" },
-    request: { kind: "rules", observation: { tokens: 2 }, events: [] } });
-  for (const forbidden of [actorId, input.gameId, input.sourceDigest, "ownerId", "agentProfileId", "cannot-steal-turn"]) {
+  expect(workspace.matchReview).toMatchObject({
+    audience: "combined",
+    totalMoments: source.moments.length,
+    annotations: [{ index: 1, momentId: source.moments[0]!.id, note: "Pin 1: add token count badge." }],
+  });
+  for (const forbidden of [actorId, baseInput.gameId, baseInput.sourceDigest, "ownerId", "agentProfileId", "cannot-steal-turn"]) {
     expect(JSON.stringify(workspace)).not.toContain(forbidden);
   }
+
+  // First turn sent the operator's markup PNG directly as a multimodal input_image!
+  expect(hosted.messages[0]?.body).toContain('"type":"input_image"');
+  expect(hosted.messages[0]?.body).toContain("data:image/png;base64,");
+  // Second turn repaired the illegal gameplay edit automatically in the same workspace!
   expect(hosted.messages[1]?.body).toContain("Repair the previous submission");
   expect(new Set(hosted.messages.map(m => m.key)).size).toBe(2);
-  expect(hosted.closed).toEqual(["session_0"]);
-  expect(await run(job.id)).toBe("ready");
-  expect(hosted.messages).toHaveLength(2);
-  const [row] = await db.select().from(schema.puzzlerPresentationFeedback);
-  expect(await readJson(row!.evidence!)).toMatchObject({ history: [
-    { receipt: expect.any(Object), diagnostic: expect.any(String) }, { receipt: expect.any(Object) },
-  ] });
-  const revisions = await listPresentationRevisions(db, input.gameId);
-  expect(revisions.active).toBe("original");
-  expect(revisions.generation).toBe(0);
-  const base = revisions.revisions.find(r => r.id === result.revisionId)!;
-  drafts.push(updatedDraft(draft, "Balances"));
-  const edit = await create({ requestId: "edit-2", feedback: "Rename it.", baseRevision: base.id, sourceDigest: base.sourceDigest });
-  expect(await run(edit.id)).toBe("ready");
-  expect(hosted.workspaces[1]?.presenter).toContain("Token count");
-  expect(await listPresentationFeedback(db, input.versionDigest)).toMatchObject({ jobs: [{ revisionId: "r2" }, { revisionId: "r1" }] });
-  expect(await db.select().from(schema.puzzlerMatches)).toHaveLength(1);
-  expect(await db.select().from(schema.puzzlerEvents)).toHaveLength(2);
-  expect(await db.select().from(schema.puzzlerVersionPublications)).toHaveLength(0);
-});
 
-test("preemption after a paid submission reattaches instead of dispatching another turn", async () => {
-  const { db, create, run, read, draft, drafts, hosted, hooks } = await setup();
-  drafts.push(updatedDraft(draft, "Reconnected"));
-  const { id } = await create();
-  const stopped = new AbortController();
-  hooks.submitted = () => stopped.abort();
-  expect(await run(id, stopped.signal)).toBe("queued");
-  expect(await read(id)).toMatchObject({ submissions: 1, status: "queued" });
+  // Operator markup image is also served cleanly from the build's activity gallery!
+  const activity = await readBuildActivity(db, actorId, job.id);
+  const turnImg = activity.entries.flatMap(e => e.images ?? []).find(img => img.id.startsWith("annotation-1-"));
+  expect(turnImg).toBeDefined();
+  const served = await readBuildImage(db, actorId, job.id, turnImg!.id);
+  expect(served.mimeType).toBe("image/png");
+  expect(served.bytes.byteLength).toBe(png.byteLength);
+
+  // Workspace stayed warm after review_ready so operator can refine r1 -> r2 in the same session!
   expect(hosted.closed).toHaveLength(0);
-  expect(await run(id)).toBe("ready");
-  expect(await read(id)).toMatchObject({ submissions: 1, revisionId: "r1" });
-  expect(hosted.messages).toHaveLength(1);
-  expect(hosted.workspaces).toHaveLength(1);
-  expect(await runFeedbackJob(db, id)).toBe(false);
-});
+  drafts.push(updatedDraft(draft, "Refined balances"));
+  const continued = await applyBuildControl(db, actorId, job.id, {
+    action: "continue",
+    steeringNote: "Also make the score header gold.",
+  });
+  expect(continued.stage).toBe("authoring");
+  expect(await run(job.id)).toBe("review_ready");
+  const refined = await read(job.id);
+  expect(refined.presentationEdit?.revisionId).toBe("r2");
+  expect(hosted.workspaces).toHaveLength(1); // Reused warm workspace!
 
-test("a cancelled in-flight request reconciles the charge and cannot publish its draft", async () => {
-  const { db, create, run, read, cancel, draft, drafts, hosted, hooks } = await setup();
-  drafts.push(updatedDraft(draft, "Unused"));
-  const { id } = await create();
-  const stopped = new AbortController();
-  hooks.submitted = () => stopped.abort();
-  await run(id, stopped.signal);
-  expect(await cancel(id)).toMatchObject({ status: "running", cancelling: true });
-  await run(id);
-  const cancelled = await read(id);
-  expect(cancelled).toMatchObject({ status: "cancelled", submissions: 1, cancelling: false, revisionId: null });
-  expect(cancelled.estimatedCostUsd).toBeGreaterThan(0);
-  expect(hosted.closed).toHaveLength(1);
-  expect(hosted.messages).toHaveLength(1);
-  expect(await db.select().from(schema.puzzlerVersionPresenters)).toHaveLength(0);
-});
+  const revisions = await listPresentationRevisions(db, baseInput.gameId);
+  expect(revisions.revisions.map(r => r.id)).toEqual(["original", "r1", "r2"]);
+  expect(revisions.revisions.find(r => r.id === "r2")?.buildId).toBe(job.id);
 
-test("repairs stop at the optional soft spend threshold and the maximum number of submissions", async () => {
-  const { db, create, run, read, draft, drafts, hosted } = await setup();
-  drafts.push(draft, draft, draft, draft);
-  const { id } = await create({ maxBuildCostUsd: 0.000001 });
-  expect(await run(id)).toBe("failed");
-  expect(await read(id)).toMatchObject({ failure: expect.stringContaining("budget"), submissions: 1 });
-  const again = await create({ requestId: "again" });
-  expect(await run(again.id)).toBe("failed");
-  expect(await read(again.id)).toMatchObject({ submissions: 3 });
-  expect(hosted.messages).toHaveLength(4);
-  expect(hosted.workspaces).toHaveLength(2);
-  expect(await db.select().from(schema.puzzlerVersionPresenters)).toHaveLength(0);
-});
+  // Appears in unified listBuilds cleanly
+  const listed = await listBuilds(db, actorId);
+  expect(listed.builds[0]).toMatchObject({ id: job.id, kind: "presentation_edit" });
+  expect(await runAuthorBuild(db, job.id)).toBe(false);
+}, 30_000);
 
-test("permission revocation before worker admission prevents creating a paid workspace", async () => {
-  const { db, actorId, create, run, hosted } = await setup();
-  const { id } = await create();
-  await db.delete(schema.userRoles).where(eq(schema.userRoles.userId, actorId));
-  expect(await run(id)).toBe("failed");
-  expect(hosted.workspaces).toHaveLength(0);
-});
+test("registerPresentationEditRevision recovers an already-registered proposal after crash before review_ready and rejects mismatched code", async () => {
+  const { db, create, source, baseInput, draft, actorId } = await setup();
+  const job = await create();
+  const revisedDraft = updatedDraft(draft, "Recovered title after crash");
+  const baseRegistration = {
+    actorId,
+    buildId: job.id,
+    attemptNumber: 1,
+    versionDigest: baseInput.versionDigest,
+    gameId: baseInput.gameId,
+    baseRevision: baseInput.baseRevision,
+    sourceDigest: baseInput.sourceDigest,
+    audience: "combined" as const,
+    momentIds: [source.moments[0]!.id],
+  };
 
-test("cancellation during a paid call fences the old owner before it can register a proposal", async () => {
-  const { db, create, run, read, cancel, draft, drafts, hosted, hooks } = await setup();
-  drafts.push(updatedDraft(draft, "Superseded"));
-  const { id } = await create();
-  hooks.submitted = async () => { await cancel(id); };
-  expect(await run(id)).toBe("queued");
-  expect(hosted.closed).toHaveLength(0);
-  expect(await run(id)).toBe("failed");
-  expect(await read(id)).toMatchObject({ status: "cancelled", submissions: 1, unpricedAttempts: 0, revisionId: null });
-  expect(hosted.messages).toHaveLength(1);
-  expect(hosted.closed).toHaveLength(1);
-  expect(await db.select().from(schema.puzzlerVersionPresenters)).toHaveLength(0);
-});
+  const first = await registerPresentationEditRevision(db, {
+    ...baseRegistration,
+    draft: revisedDraft,
+  });
+  expect(first.revisionId).toBe("r1");
 
-test("revocation during the first submission prevents a paid repair without reserving another attempt", async () => {
-  const { db, actorId, create, run, read, draft, drafts, hosted, hooks } = await setup();
-  drafts.push(draft);
-  const { id } = await create();
-  hooks.submitted = async () => { await db.delete(schema.userRoles).where(eq(schema.userRoles.userId, actorId)); };
-  expect(await run(id)).toBe("failed");
-  expect(await read(id)).toMatchObject({ status: "failed", submissions: 1, unpricedAttempts: 0, revisionId: null });
-  expect(hosted.messages).toHaveLength(1);
-  expect(hosted.closed).toHaveLength(1);
-});
+  // Re-running registration for the same build attempt (e.g. after preemption before session.save("review_ready"))
+  // must recover r1 cleanly instead of crashing on puzzler_version_presenter_feedback_unique.
+  const recovered = await registerPresentationEditRevision(db, {
+    ...baseRegistration,
+    draft: revisedDraft,
+  });
+  expect(recovered.revisionId).toBe("r1");
+  expect(await db.select().from(schema.puzzlerVersionPresenters)).toHaveLength(1);
 
-test("a corrupt checkpoint cannot keep spending or prevent other requests from loading", async () => {
-  const { db, input, create, run, hosted } = await setup();
-  const broken = await create();
-  const healthy = await create({ requestId: "another request" });
-  const jobs = schema.puzzlerPresentationFeedback;
-  await db.update(jobs).set({ evidence: null }).where(eq(jobs.id, broken.id));
-  expect(await run(broken.id)).toBe("failed");
-  expect(await runFeedbackJob(db, broken.id)).toBe(false);
-  expect(hosted.workspaces).toHaveLength(0);
-  expect(await listPresentationFeedback(db, input.versionDigest)).toMatchObject({ jobs: [healthy], unreadable: 1 });
-});
-
-test("an unreachable hosted workspace cannot cause infinite deliveries after the final reconciliation window", async () => {
-  const { db, create, run, read, hosted } = await setup();
-  const { id } = await create();
-  const jobs = schema.puzzlerPresentationFeedback;
-  const [job] = await db.select().from(jobs).where(eq(jobs.id,id));
-  const progress = await readJson(job!.evidence!) as object;
-  const codex = { id:"lost_session", pending:"outstanding", deadline:Date.now()-120_000, accounted:0, tokenEstimate:0 };
-  await db.update(jobs).set({evidence:await storeJson({...progress,codex,calls:{implement:1}})}).where(eq(jobs.id,id));
-  const respond = globalThis.fetch;
-  globalThis.fetch = Object.assign(async (url:Request | URL | string, init?:RequestInit) => {
-    const req = url instanceof Request ? url : new Request(String(url),init);
-    if (new URL(req.url).pathname.endsWith("/turns")) {
-      return Response.json({error:{message:"Unavailable"}},{status:503,headers:{"x-should-retry":"false"}});
-    }
-    return respond(req);
-  }, { preconnect: originalFetch.preconnect });
-  expect(await run(id)).toBe("failed");
-  expect(await read(id)).toMatchObject({ submissions:1, unpricedAttempts:1, failure:expect.stringContaining("timed out") });
-  expect(await runFeedbackJob(db,id)).toBe(false);
-  expect(hosted.messages).toHaveLength(0);
-  expect(hosted.closed).toEqual(["lost_session"]);
+  // Supplying different presenter code for the same (buildId, attemptNumber) fails closed with 409.
+  await expect(
+    registerPresentationEditRevision(db, {
+      ...baseRegistration,
+      draft: updatedDraft(draft, "Conflicting presenter code"),
+    }),
+  ).rejects.toThrow("different presenter code");
 });

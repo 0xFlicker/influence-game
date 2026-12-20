@@ -653,7 +653,15 @@ export class ProductionGameMcpJsonRpcServer {
             value = await readHouseGame(this.requireManagementDb(), args as unknown as HouseInspectionInput);
           } else if (name === "read_game_thinking") {
             await wakeDb();
-            value = await readHouseGameThinking(this.requireManagementDb(), args as unknown as HouseThinkingInput);
+            const verifyLiveProducerRole = hasScope(auth, "producer");
+            const verifyLiveCompetitionAccess = hasScope(auth, "competitions:read");
+            value = await readHouseGameThinking(
+              this.requireManagementDb(),
+              args as unknown as HouseThinkingInput,
+              verifyLiveProducerRole || verifyLiveCompetitionAccess
+                ? { userId: auth.userId, verifyLiveProducerRole, verifyLiveCompetitionAccess }
+                : undefined,
+            );
           } else if (name === "read_game_audio") {
             await wakeDb();
             value = await readHouseGameAudio(this.requireManagementDb(), args as unknown as HouseAudioInput);

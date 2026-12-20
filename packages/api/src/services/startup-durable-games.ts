@@ -1,17 +1,10 @@
-import { claimWerewolfGame } from "./werewolf-games.js";
-import { claimPuzzler } from "./puzzler/journal";
 import { and, asc, eq } from "drizzle-orm";
 import type { GameExecutionStateV1 } from "@influence/engine";
 import type { SupportedRecoveryResumeInput } from "./game-recovery-support.js";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
-import {
-  adoptDurableGameRunOwner,
-  adoptPreDurableGameRunOwner,
-  adoptUninitializedDurableGameRunOwner,
-  relinquishDurableGameRunOwner,
-} from "./game-ownership.js";
-import { getSupportedDurableActiveGameUpgrade } from "./game-recovery.js";
+import { relinquishDurableGameRunOwner } from "./game-ownership.js";
+import { claimAdoptedDurableGame } from "./durable-kernel/index.js";
 
 export interface StartAdoptedDurableGameInput {
   gameId: string;
@@ -45,9 +38,9 @@ export interface DurableGameStartupResult {
 }
 
 /**
- * Restart every current-contract in-progress game from its committed program
- * counter. Ordinary reloads never change the game to suspended and never ask a
- * phase-coordinate allowlist whether the game may continue.
+ * Restart every current-contract in-progress game (Influence, Werewolf, and
+ * Puzzler) from its committed frontier via the unified durable kernel adoption
+ * dispatcher. Ordinary reloads never change the game to suspended.
  */
 export async function adoptInProgressDurableGamesOnStartup(
   db: DrizzleDB,
@@ -63,55 +56,30 @@ export async function adoptInProgressDurableGamesOnStartup(
     onStartFailed?: (gameId: string) => void;
   },
 ): Promise<DurableGameStartupResult> {
-  const rows = await db.select({
-    gameId: schema.games.id,
-    gameKind: schema.games.gameKind,
-    config: schema.games.config,
-    executionGameId: schema.gameExecutionStates.gameId,
-    executionStatus: schema.gameExecutionStates.status,
-  }).from(schema.games)
+  const rows = await db
+    .select({
+      gameId: schema.games.id,
+      gameKind: schema.games.gameKind,
+      config: schema.games.config,
+      executionGameId: schema.gameExecutionStates.gameId,
+      executionStatus: schema.gameExecutionStates.status,
+    })
+    .from(schema.games)
     .leftJoin(
       schema.gameExecutionStates,
       eq(schema.gameExecutionStates.gameId, schema.games.id),
     )
-    .where(and(eq(schema.games.status, "in_progress"), options.gameId ? eq(schema.games.id, options.gameId) : undefined))
+    .where(
+      and(
+        eq(schema.games.status, "in_progress"),
+        options.gameId ? eq(schema.games.id, options.gameId) : undefined,
+      ),
+    )
     .orderBy(asc(schema.games.id));
 
   const adopted: string[] = [];
   const skipped: DurableGameStartupResult["skipped"] = [];
-  const startClaimedGame = async (
-    gameId: string,
-    claim: { ownerEpoch: string; executionState: GameExecutionStateV1 | null },
-    upgradeFrom?: SupportedRecoveryResumeInput,
-  ): Promise<void> => {
-    try {
-      // A signal can arrive while the ownership transaction is in flight.
-      // Release that claim through the normal failure path before construction.
-      options.signal?.throwIfAborted();
-      await options.start({
-        gameId,
-        ownerEpoch: claim.ownerEpoch,
-        executionState: claim.executionState,
-        ...(upgradeFrom && { upgradeFrom }),
-        ...(options.signal && { signal: options.signal }),
-      });
-      adopted.push(gameId);
-      options.onStartSucceeded?.(gameId);
-    } catch (error) {
-      await relinquishDurableGameRunOwner(
-        db,
-        gameId,
-        claim.ownerEpoch,
-        "restart_start_failed",
-      );
-      skipped.push({
-        gameId,
-        reason: "start_failed",
-        detail: error instanceof Error ? error.message : String(error),
-      });
-      options.onStartFailed?.(gameId);
-    }
-  };
+
   for (const row of rows) {
     options.signal?.throwIfAborted();
     if (options.isAlreadyRunning?.(row.gameId)) {
@@ -122,81 +90,47 @@ export async function adoptInProgressDurableGamesOnStartup(
       skipped.push({ gameId: row.gameId, reason: "start_backoff" });
       continue;
     }
-    if (row.gameKind === "puzzler") {
-      try {
-        if (JSON.parse(row.config)?.puzzlerSdk !== 3) continue;
-        const ownerEpoch = await claimPuzzler(db, row.gameId, { processId: options.processId });
-        await startClaimedGame(row.gameId, { ownerEpoch, executionState: null });
-      }
-      catch (error) { skipped.push({ gameId: row.gameId, reason: "adoption_conflict", detail: error instanceof Error ? error.message : "Puzzler adoption failed" }); }
-      continue;
-    }
-    if (row.gameKind === "werewolf") {
-      const claim = await claimWerewolfGame(db, row.gameId, options.processId);
-      if (claim.ok) await startClaimedGame(row.gameId, claim.claim);
-      else skipped.push({ gameId: row.gameId, reason: "adoption_conflict", detail: claim.error });
-      continue;
-    }
-    if (row.gameKind !== "influence") continue;
-    if (!row.executionGameId) {
-      const claim = await adoptUninitializedDurableGameRunOwner(db, row.gameId, {
-        ...(options.processId && { processId: options.processId }),
-      });
-      if (!claim.ok) {
-        if (claim.code === "nonempty_frontier") {
-          const upgrade = await getSupportedDurableActiveGameUpgrade(db, row.gameId);
-          if (upgrade.ok) {
-            const upgradeClaim = await adoptPreDurableGameRunOwner(
-              db,
-              row.gameId,
-              upgrade.resumeFrom.lastEventSequence,
-              { ...(options.processId && { processId: options.processId }) },
-            );
-            if (upgradeClaim.ok) {
-              await startClaimedGame(row.gameId, upgradeClaim.claim, upgrade.resumeFrom);
-              continue;
-            }
-            skipped.push({
-              gameId: row.gameId,
-              reason: "adoption_conflict",
-              detail: upgradeClaim.error,
-            });
-            continue;
-          }
-        }
-        skipped.push({
-          gameId: row.gameId,
-          reason: claim.code === "game_owned" || claim.code === "execution_state_exists" ? "adoption_conflict" : "missing_execution_state",
-          detail: claim.error,
-        });
-        continue;
-      }
-      await startClaimedGame(row.gameId, claim.claim);
-      continue;
-    }
-    if (row.executionStatus === "repair_required") {
-      skipped.push({ gameId: row.gameId, reason: "repair_required" });
-      continue;
-    }
-    const claim = await adoptDurableGameRunOwner(db, row.gameId, {
+
+    const claim = await claimAdoptedDurableGame(db, row, {
       ...(options.processId && { processId: options.processId }),
     });
-    if (!claim.ok) {
+    if (claim.kind === "ignore") continue;
+    if (claim.kind === "skip") {
       skipped.push({
         gameId: row.gameId,
-        reason: claim.code === "missing_execution_state"
-          ? "missing_execution_state"
-          : claim.code === "legacy_engine_drained_cutover"
-            ? "legacy_engine_drained_cutover"
-            : claim.code === "invalid_execution_state"
-              ? "repair_required"
-              : "adoption_conflict",
-        detail: claim.error,
+        reason: claim.reason,
+        ...(claim.detail !== undefined ? { detail: claim.detail } : {}),
       });
       continue;
     }
 
-    await startClaimedGame(row.gameId, claim.claim);
+    try {
+      // A signal can arrive while the ownership transaction is in flight.
+      // Release that claim through the normal failure path before construction.
+      options.signal?.throwIfAborted();
+      await options.start({
+        gameId: row.gameId,
+        ownerEpoch: claim.ownerEpoch,
+        executionState: claim.executionState,
+        ...(claim.upgradeFrom && { upgradeFrom: claim.upgradeFrom }),
+        ...(options.signal && { signal: options.signal }),
+      });
+      adopted.push(row.gameId);
+      options.onStartSucceeded?.(row.gameId);
+    } catch (error) {
+      await relinquishDurableGameRunOwner(
+        db,
+        row.gameId,
+        claim.ownerEpoch,
+        "restart_start_failed",
+      );
+      skipped.push({
+        gameId: row.gameId,
+        reason: "start_failed",
+        detail: error instanceof Error ? error.message : String(error),
+      });
+      options.onStartFailed?.(row.gameId);
+    }
   }
 
   return { scanned: rows.length, adopted, skipped };

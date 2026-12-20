@@ -26,18 +26,18 @@ import {portraitRoomPageCount} from "../app/games/[slug]/components/portrait-roo
 import {WINNER_PAGE_MS, WINNER_PAGE_SIZE} from "../app/games/[slug]/components/winner-scene-timing";
 import {buildExportCues, type ExportCue} from "../lib/replay-export/cues";
 import {compilePresentation, thinkingSegment} from "../lib/replay-export/presentation";
-import {compileTiming, parseTimingProfile, sampleTiming} from "../lib/replay-export/timing";
-import {cueIndexAt} from "../lib/replay-export/manifest";
+import {compileTiming, parseTimingProfile, sampleTiming, type CompiledTiming} from "../lib/replay-export/timing";
+import {clampPresentationRange, cueIndexAt} from "../lib/replay-export/manifest";
 import {wolfTransformationFrame} from "../components/games/werewolf/werewolf-night-motion";
 import {compileAudio} from "../lib/replay-export/audio";
 import {compareRecordingPcm} from "./recording-alignment";
 import type {ReplayManifest} from "../lib/replay-export/manifest";
-import {runProcess, sha256} from "../lib/replay-export/assets";
+import {probe, runProcess, sha256} from "../lib/replay-export/assets";
 
 const webRoot = resolve(import.meta.dir,"../.."), repoRoot = resolve(webRoot,"../..");
 const output = resolve(process.argv[2] ?? join(repoRoot,".renders",`presentation-parity-${Date.now()}`));
 await mkdir(output,{recursive:true});
-const cases:{name:string;cue:ExportCue;reference:ExportCue;reducedMotion?:boolean;sequence?:ExportCue[];references?:ExportCue[]}[] = [];
+const cases:{name:string;cue:ExportCue;reference:ExportCue;reducedMotion?:boolean;sequence?:ExportCue[];references?:ExportCue[];range?:(timeline:readonly CompiledTiming[],totalFrames:number,fps:number)=>{fromFrame:number;untilFrame:number}}[] = [];
 const fixture = createFormatKernelViewerScenario("safety_bounce_tie");
 const players = fixture.roster.map(player => ({...player,persona:"",status:"alive" as const,shielded:false,avatarUrl:"/avatars/personas/strategic.png"}));
 const frames:GameWatchReplayFrame[] = fixture.decisions.map(event => ({schemaVersion:3,gameId:"g",slug:"g",sequence:event.sequence,eventType:event.type,timestamp:Date.parse(event.timestamp),round:event.round,phase:event.phase ?? "INIT",players,viewerDecisionEvent:event,
@@ -193,6 +193,60 @@ if (process.env.FORMAL_SPEECH_PARITY === "1") {
   }]},asset:async clip=>({path:clip.url,sha256:clip.sha256,mediaType:"audio",durationMs:clip.durationMs})});
   cases.push({name:"formal-speech-answer-recorded",reference:reference(3),cue:recorded.find(moment=>moment.id===answer.id)!.segments[0]!,reducedMotion:true});
   await writeFile(join(output,"formal-speech-source.json"),JSON.stringify({source,catalog,selectedIds:moments.map(moment=>moment.id)},null,2));
+}
+if (process.env.RANGE_PARITY === "1") {
+  const roster = players.map((player, index) => index === 1 ? {...player, name:"Lyra", avatarUrl:"/avatars/personas/loyalist.png"} : player);
+  const [atlas, lyra] = roster;
+  const fullBodies = Object.fromEntries(roster.map((player, index) => [player.id, index === 1 ? "/avatars/personas/full-body-v1/loyalist.webp" : "/avatars/personas/full-body-v1/strategic.webp"]));
+  const rangeMessages: TranscriptEntry[] = [
+    {id:3001,entrySequence:3001,firstDurableEventSequence:1,gameId:"g",round:1,phase:Phase.LOBBY,scope:"public",dialogueKind:"public_speech",speakerPlayerId:atlas!.id,fromPlayerId:atlas!.id,fromPlayerName:atlas!.name,toPlayerIds:null,timestamp:3001,text:"Opening statement recorded before the range cut-in point."},
+    {id:3002,entrySequence:3002,firstDurableEventSequence:2,gameId:"g",round:1,phase:Phase.DIARY_ROOM,scope:"system",dialogueKind:"system_announcement",speakerPlayerId:lyra!.id,fromPlayerId:lyra!.id,fromPlayerName:lyra!.name,toPlayerIds:null,timestamp:3002,text:"Confessional response continuing past the mid-cut transition.",diaryHighlight:{highlightId:"diary:1:LOBBY:lyra:1",role:"answer",playerId:lyra!.id,precedingPhase:Phase.LOBBY,exchangeIndex:1}},
+  ];
+  const rangeFrames: GameWatchReplayFrame[] = [
+    {...frames[0]!,sequence:1,round:1,phase:Phase.LOBBY,timestamp:3000,eventType:"game.phase_entered",players:roster,viewerDecisionEvent:undefined},
+    {...frames[0]!,sequence:2,round:1,phase:Phase.DIARY_ROOM,timestamp:3001,eventType:"game.phase_entered",players:roster,viewerDecisionEvent:undefined},
+  ];
+  const rangeSource: Extract<ReplaySource,{kind:"influence"}> = {
+    kind:"influence",projectionVersion:12,
+    game:{id:"g",slug:"range-cut-parity",status:"completed",gameKernel:"format",players:roster},
+    messages:rangeMessages,frames:rangeFrames,thoughts:{},
+    visual:{enabled:false,status:null,portraits:{},fullBodies,scenes:[]},
+  };
+  const rangeCatalog = assembleProductionCatalog({gameId:"g",gameKind:"influence",audience:"public",
+    sources:buildInfluenceProductionSources({gameId:"g",gameKernel:"format",transcripts:rangeMessages,frames:rangeFrames,includeChapters:true})});
+  const rangeBound = await bindInfluenceProductionPresentation({source:rangeSource,catalog:rangeCatalog,thoughts:[]});
+  const rangeRefs = buildExportCues(rangeSource);
+  const selectedRangeMoments = rangeMessages.map(msg =>
+    rangeBound.find(m => m.segments.some(c => c.speech?.messageId === String(msg.id)))!,
+  );
+  const selectedRangeIds = selectedRangeMoments.map(m => m.id);
+  const {source:recordedRangeSource} = await attachGeneratedAudio({
+    source:rangeBound,selectedIds:selectedRangeIds,hash:sha256,
+    publication:{id:"range-audio",clips:selectedRangeMoments.map((moment, idx)=>({
+      momentId:moment.id,speakerId:moment.segments[0]!.speech!.speakerId,textHash:sha256(rangeMessages[idx]!.text),
+      sha256:"fixture",versionId:`fixture-range-${idx}`,durationMs:2000,url:"assets/format-context-voice.wav",
+    }))},
+    asset:async clip=>({path:clip.url,sha256:clip.sha256,mediaType:"audio",durationMs:clip.durationMs}),
+  });
+  const rangeSequence = selectedRangeIds.map(id => recordedRangeSource.find(m => m.id === id)!.segments[0]!);
+  const rangeRefSequence = rangeMessages.map(msg => rangeRefs.find(c => c.speech?.messageId === String(msg.id))!);
+  cases.push({
+    name:"range-cut-mid-recorded",
+    cue:rangeSequence[0]!,reference:rangeRefSequence[0]!,sequence:rangeSequence,references:rangeRefSequence,reducedMotion:true,
+    range:(timeline,_totalFrames,fps)=>({
+      fromFrame:Math.floor(((timeline[0]!.recording!.startMs + 500) * fps) / 1000),
+      untilFrame:Math.ceil(((timeline[1]!.recording!.startMs + 1000) * fps) / 1000),
+    }),
+  });
+  cases.push({
+    name:"range-cut-clamped-recorded",
+    cue:rangeSequence[0]!,reference:rangeRefSequence[0]!,sequence:rangeSequence,references:rangeRefSequence,reducedMotion:true,
+    range:(timeline,totalFrames)=>({
+      fromFrame:timeline[1]!.startFrame + 10,
+      untilFrame:totalFrames + 500,
+    }),
+  });
+  await writeFile(join(output,"range-source.json"),JSON.stringify({source:rangeSource,catalog:rangeCatalog,selectedIds:selectedRangeIds},null,2));
 }
 if (process.env.RESULT_PARITY === "1") {
   const roster = players.map(player => ({...player, name:player.id === "lyra" ? "Lyra of the Northern Observatory" : player.name}));
@@ -1199,6 +1253,7 @@ try {
   };
   try {
     const formalSpeech = process.env.FORMAL_SPEECH_PARITY === "1";
+    const rangeParity = process.env.RANGE_PARITY === "1";
     const winnerPlacements = process.env.WINNER_PLACEMENT_PARITY === "1";
     const diaryRoomParity = process.env.DIARY_ROOM_PARITY === "1";
     const nomineeTiebreakParity = process.env.NOMINEE_TIEBREAK_PARITY === "1";
@@ -1207,6 +1262,7 @@ try {
     const formatOnly = process.env.FORMAT_CONTEXT_ONLY === "1";
     const customGeometries = process.env.PARITY_GEOMETRIES?.split(",").map(pair => pair.split("x").map(Number) as [number, number]);
     const geometries: readonly (readonly [number, number])[] = customGeometries?.length ? customGeometries
+      : rangeParity ? [[640,360]]
       : process.env.FORMAT_CONTEXT_MEDIUM === "1" ? [[640,700]] : process.env.FORMAT_CONTEXT_COMPACT === "1" || process.env.WINNER_AUDIO === "1" ? [[640,360]] : narrow ? [[360,240]] : portrait ? (formalSpeech || winnerPlacements || dialogLayout || process.env.COMPOSED_ROOM_REAL_ART || process.env.COMPOSED_HISTORICAL_SOURCE) ? [[390,700]] : [[320,480]]
       : dialogLayout ? [[1280,720],[900,500],[640,360],[390,700],[320,480]]
       : process.env.DIARY_ROOM_PARITY === "1" ? [[1280,720],[640,360],[390,700]]
@@ -1214,10 +1270,10 @@ try {
       : winnerPlacements ? [[390,700],[1280,720],[640,360],[360,240]]
       : [[1280,720],[640,360],...(process.env.FORMAT_CONTEXT_CASE === "page-werewolf-ballot" ? [[320,480] as const] : []),...(formalSpeech || process.env.RESULT_PARITY === "1" || process.env.COMPOSED_ROOM_PARITY === "1" || process.env.HUNTER_PARITY === "1" || process.env.PACK_STRATEGY_PARITY === "1" || suppliedCases || process.env.FORMAT_CONTEXT_CASE === "influence-winner" ? [[360,240] as const, [390,700] as const] : [])];
     const geometryCases = process.env.FORMAT_WALKTHROUGH_PARITY === "1" ? cases.filter(item => item.name.startsWith("format-rules"))
-      : (narrow || portrait) && !suppliedCases ? cases.filter(item => item.name.startsWith("composed-") || item.name.startsWith("hunter-") || item.name.startsWith("pack-") || item.name.startsWith("format-huddle-published") || item.name.startsWith("format-result-") || ["page-werewolf-ballot","influence-winner","format-mingle","format-huddle","format-huddle-five","format-huddle-large","format-huddle-large-reduced","format-huddle-large-thought","format-rules"].includes(item.name))
+      : (narrow || portrait) && !suppliedCases ? cases.filter(item => item.name.startsWith("composed-") || item.name.startsWith("hunter-") || item.name.startsWith("pack-") || item.name.startsWith("diary-") || item.name.startsWith("format-huddle-published") || item.name.startsWith("format-result-") || ["page-werewolf-ballot","influence-winner","format-mingle","format-huddle","format-huddle-five","format-huddle-large","format-huddle-large-reduced","format-huddle-large-thought","format-rules"].includes(item.name))
       : formatOnly ? cases.filter(item => item.name.startsWith("format-")) : cases;
     const requestedCases = process.env.FORMAT_CONTEXT_CASE?.split(",");
-    const selectedCases = nomineeTiebreakParity ? cases.filter(item => (item.name.startsWith("two-names-") || item.name.startsWith("tiebreak-thinking-") || item.name.startsWith("elimination-exit-")) && (!requestedCases || requestedCases.includes(item.name))) : winnerPlacements ? cases.filter(item=>item.name.startsWith("influence-winner") && (!requestedCases || requestedCases.includes(item.name))) : formalSpeech ? cases.filter(item => item.name.startsWith("formal-speech-") && (!requestedCases || requestedCases.includes(item.name))) : process.env.COMPOSED_ROOM_PARITY === "1" ? geometryCases.filter(item => item.name.startsWith("composed-") && (!requestedCases || requestedCases.includes(item.name))) : process.env.WINNER_SEQUENCE_ONLY === "1" ? [] : requestedCases ? geometryCases.filter(item => requestedCases.includes(item.name)) : geometryCases;
+    const selectedCases = nomineeTiebreakParity ? cases.filter(item => (item.name.startsWith("two-names-") || item.name.startsWith("tiebreak-thinking-") || item.name.startsWith("elimination-exit-")) && (!requestedCases || requestedCases.includes(item.name))) : winnerPlacements ? cases.filter(item=>item.name.startsWith("influence-winner") && (!requestedCases || requestedCases.includes(item.name))) : formalSpeech ? cases.filter(item => item.name.startsWith("formal-speech-") && (!requestedCases || requestedCases.includes(item.name))) : rangeParity ? cases.filter(item => item.name.startsWith("range-") && (!requestedCases || requestedCases.includes(item.name))) : process.env.COMPOSED_ROOM_PARITY === "1" ? geometryCases.filter(item => item.name.startsWith("composed-") && (!requestedCases || requestedCases.includes(item.name))) : process.env.WINNER_SEQUENCE_ONLY === "1" ? [] : requestedCases ? geometryCases.filter(item => requestedCases.includes(item.name)) : geometryCases;
     if (process.env.COMPOSED_ROOM_PARITY === "1" && !selectedCases.length) throw new Error("No composed-room proof cases selected");
     for(const [width,height] of geometries) for(const item of selectedCases) {
       if(item.name.startsWith("composed-lobby-fallback") && height<360)continue;
@@ -1233,9 +1289,15 @@ try {
       const musicDuration = musicPath ? Math.round(Number(await runProcess("ffprobe",["-v","error","-show_entries","format=duration","-of","default=nw=1:nk=1",musicPath]))*1000) : 0;
       const musicAssets = musicPath && item.cue.music ? {[item.cue.music.src]:{path:musicPath,sha256:sha256(await readFile(musicPath)),mediaType:"audio" as const,durationMs:musicDuration}} : {};
       if (winnerAudio && !musicPath) throw new Error("Winner fixture is missing its closing music");
+      const compiledAudio = compileAudio(preparedCues,timeline,musicAssets,profile,winnerAudio);
+      const totalFrames = Math.ceil((compiledAudio.durationMs * fps) / 1000);
+      const manifestRange = item.range
+        ? clampPresentationRange(totalFrames, item.range(timeline, totalFrames, fps))
+        : { fromFrame: 0, untilFrame: timeline.at(-1)!.endFrame };
+      const rangeDuration = manifestRange.untilFrame - manifestRange.fromFrame;
       let manifest:ReplayManifest={schema:"house.replay-export",version:2,game:{id:"fixture",slug:item.name,kind:item.cue.picture.kind === "thinking" ? item.cue.picture.gameKind : item.cue.picture.kind === "influence" || item.cue.picture.kind === "influence-opening" ? "influence" : "werewolf"},
-        width,height,fps,reducedMotion:item.reducedMotion === true,thinking:preparedCues.some(cue=>cue.picture.kind === "thinking"),profile,cues:preparedCues,timeline,assets:musicAssets,staticFiles:{},boundary:{},audio:compileAudio(preparedCues,timeline,musicAssets,profile,winnerAudio),
-        range:{fromFrame:0,untilFrame:timeline.at(-1)!.endFrame},revision:"fixture",dirty:true};
+        width,height,fps,reducedMotion:item.reducedMotion === true,thinking:preparedCues.some(cue=>cue.picture.kind === "thinking"),profile,cues:preparedCues,timeline,assets:musicAssets,staticFiles:{},boundary:{},audio:compiledAudio,
+        range:manifestRange,revision:"fixture",dirty:true};
       const prefix=join(output,`${item.name}-${width}`);
       // The same layout prepass used by the local exporter freezes typography before encoding.
       const preparation={manifest,reference:item.reference,references:item.references,prepare:true};
@@ -1248,8 +1310,13 @@ try {
       const inputProps={manifest,reference:item.reference,references:item.references};
       const exported=await selectComposition({serveUrl,id:"Export",inputProps,puppeteerInstance:browser});
       const viewer=await selectComposition({serveUrl,id:"Viewer",inputProps,puppeteerInstance:browser});
-      const studio = process.env.FORMAT_CONTEXT_STUDIO === "1" ? await Promise.all(["source","cut"].map(async view=>({view,
-        composition:await selectComposition({serveUrl,id:view === "source" ? "StudioSource" : "StudioCut",inputProps:{...inputProps,view},puppeteerInstance:browser})}))) : [];
+      const studioViews: readonly ("source" | "cut")[] = process.env.FORMAT_CONTEXT_STUDIO === "1"
+        ? ["source","cut"]
+        : rangeParity ? ["cut"] : [];
+      const parsedStudioScale = Number(process.env.STUDIO_MONITOR_SCALE);
+      const studioScale = Number.isFinite(parsedStudioScale) && parsedStudioScale > 0 && parsedStudioScale < 1 ? parsedStudioScale : undefined;
+      const studio = studioViews.length ? await Promise.all(studioViews.map(async view=>({view,
+        composition:await selectComposition({serveUrl,id:view === "source" ? "StudioSource" : "StudioCut",inputProps:{...inputProps,view,studioScale},puppeteerInstance:browser})}))) : [];
       const thought=timeline[0]!.thought;
       let rulesSamples:number[]|null = null;
       const formatCue = item.cue.picture.kind === "influence" && item.cue.picture.cue.kind === "format_selected" ? item.cue.picture.cue : null;
@@ -1318,7 +1385,7 @@ try {
           return Math.floor((segment.startMs+(source-segment.sourceStartMs)/(segment.sourceEndMs-segment.sourceStartMs)*(segment.endMs-segment.startMs))*fps/1000);
         });
       }
-      if ((item.name.startsWith("pack-") || item.name.startsWith("lone-wolf-") || item.name.startsWith("composed-")) && !item.sequence && (item.cue.speech?.speakerId || item.cue.timing.thinking)) {
+      if ((item.name.startsWith("pack-") || item.name.startsWith("lone-wolf-") || item.name.startsWith("composed-") || item.name.startsWith("diary-")) && !item.sequence && (item.cue.speech?.speakerId || item.cue.timing.thinking)) {
         const text = item.cue.timing.thinking ?? item.cue.speech!.text;
         const measuredPages = [...Object.values(pages),...Object.values(layouts).map(layout=>layout.pages)].findLast(value=>value.join("") === text);
         if (!measuredPages?.length || measuredPages.some(page=>!page.trim())) throw new Error("Pack pagination did not preserve all accepted text");
@@ -1357,7 +1424,16 @@ try {
       const huddleEntrance = item.name.startsWith("format-huddle-published") ? thought?.insertAt ?? 0 : 0;
       const entranceSamples = packEntrance ? [0,800,packEntrance-40,packEntrance+40].map(ms=>Math.round(ms*fps/1000))
         : huddleEntrance ? [0, Math.ceil(huddleEntrance*fps/1000)-1] : [];
-      const samples=[...new Set([...(rulesSamples ?? (thought ? [Math.round((thought.insertAt+thought.enterMs*.5)*fps/1000),Math.round((thought.insertAt+thought.readAtMs+500)*fps/1000),Math.round((thought.insertAt+thought.returnAtMs+450)*fps/1000)] : item.cue.picture.kind === "werewolf-opening" || item.cue.picture.kind === "werewolf" && (item.cue.picture.cue.reprise || item.cue.picture.cue.transformation) ? [0,15,60,120,manifest.range.untilFrame-1].map(frame=>Math.min(frame,manifest.range.untilFrame-1)) : (item.name.startsWith("composed-") || item.name.startsWith("hunter-") || item.name.startsWith("pack-") || item.name.startsWith("format-") && item.name !== "format-menu") ? [0,Math.min(60,manifest.range.untilFrame-1),manifest.range.untilFrame-1] : [Math.min(60,manifest.range.untilFrame-1)])),...(item.name.startsWith("lone-wolf-") ? [Math.floor(manifest.range.untilFrame*.65)] : []),...entranceSamples,...castSamples,...dialogueSamples,...roomSamples,...winnerSamples,...cameraSamples,...(item.sequence ? timeline.flatMap(row=>[row.startFrame,Math.min(row.endFrame-1,row.startFrame+60),row.endFrame-1]) : [])])];
+      const rangeSamples = item.range ? [
+        0,
+        Math.min(15, rangeDuration - 1),
+        Math.floor(rangeDuration / 2),
+        ...timeline.flatMap(row => [row.startFrame - manifestRange.fromFrame, row.startFrame - manifestRange.fromFrame + 30]),
+        rangeDuration - 1,
+      ].filter(frame => frame >= 0 && frame < rangeDuration) : [];
+      const ballotFlightSamples = (item.name === "dialog-werewolf-ballot" || item.name === "page-werewolf-ballot")
+        ? [Math.round((timeline[0]!.endMs - 375) * fps / 1000)] : [];
+      const samples=[...new Set((item.range ? rangeSamples : [...(rulesSamples ?? (thought ? [Math.round((thought.insertAt+thought.enterMs*.5)*fps/1000),Math.round((thought.insertAt+thought.readAtMs+500)*fps/1000),Math.round((thought.insertAt+thought.returnAtMs+450)*fps/1000)] : item.cue.picture.kind === "werewolf-opening" || item.cue.picture.kind === "werewolf" && (item.cue.picture.cue.reprise || item.cue.picture.cue.transformation) ? [0,15,60,120,rangeDuration-1].map(frame=>Math.min(frame,rangeDuration-1)) : (item.name.startsWith("composed-") || item.name.startsWith("hunter-") || item.name.startsWith("pack-") || item.name.startsWith("diary-") || item.name.startsWith("format-") && item.name !== "format-menu") ? [0,Math.min(60,rangeDuration-1),rangeDuration-1] : [Math.min(60,rangeDuration-1)])),...(item.name.startsWith("lone-wolf-") ? [Math.floor(rangeDuration*.65)] : []),...ballotFlightSamples,...entranceSamples,...castSamples,...dialogueSamples,...roomSamples,...winnerSamples,...cameraSamples,...(item.sequence ? timeline.flatMap(row=>[row.startFrame,Math.min(row.endFrame-1,row.startFrame+60),row.endFrame-1]) : [])]).filter(frame=>frame>=0 && frame<rangeDuration))];
       const observedCast = new Set<string>();
       const observedWinnerCast = new Set<string>();
       const observedDialoguePages = new Set<string>(), observedRoomPages = new Set<string>();
@@ -1425,7 +1501,7 @@ try {
           }
         }
         if (formalSpeech) {
-          const cue = preparedCues[cueIndexAt(timeline,frame*1000/fps)]!;
+          const cue = preparedCues[cueIndexAt(timeline,(frame+manifestRange.fromFrame)*1000/fps)]!;
           const audit = frameAudits[0] as {formalLabel?:string;visibleCopy?:string};
           const beat = cue.picture.kind === "influence" ? cue.picture.beat : null;
           const expected = beat && "speech" in beat ? beat.speech?.formalLabel : undefined;
@@ -1535,10 +1611,21 @@ try {
         if(meanDifference>1) throw new Error(`Viewer/export mismatch: ${item.name} ${width} frame ${frame}: ${meanDifference}`);
         for(const {view,composition} of studio) {
           const path=`${prefix}-${frame}-studio-${view}.png`;
-          await renderStill({serveUrl,composition,inputProps:{...inputProps,view},frame,output:path,imageFormat:"png",puppeteerInstance:browser,timeoutInMilliseconds:60000});
-          const delta=difference(await pixels(paths.export),await pixels(path));
-          studioResults.push({name:item.name,width,height,frame,view,meanDifference:delta,path});
-          if(delta>1) throw new Error(`Studio ${view} mismatch: ${item.name} ${width} frame ${frame}: ${delta}`);
+          await renderStill({serveUrl,composition,inputProps:{...inputProps,view,studioScale},frame,output:path,imageFormat:"png",puppeteerInstance:browser,timeoutInMilliseconds:60000});
+          let referenceExportPath = paths.export;
+          let actualStudioPath = path;
+          const studioW = studioScale ? Math.round(width * studioScale) : width;
+          const studioH = studioScale ? Math.round(height * studioScale) : height;
+          if (studioScale) {
+            referenceExportPath = join(scratch, `export-scaled-${studioW}x${studioH}.png`);
+            actualStudioPath = join(scratch, `studio-cropped-${view}-${studioW}x${studioH}.png`);
+            await runProcess("ffmpeg",["-y","-v","error","-i",paths.export,"-vf",`scale=${studioW}:${studioH}:flags=area`,referenceExportPath]);
+            await runProcess("ffmpeg",["-y","-v","error","-i",path,"-vf",`crop=${studioW}:${studioH}:0:0`,actualStudioPath]);
+          }
+          const delta=difference(await pixels(referenceExportPath),await pixels(actualStudioPath));
+          studioResults.push({name:item.name,width:studioW,height:studioH,frame,view,meanDifference:delta,path});
+          const studioTolerance = studioScale ? 5 : 1;
+          if(delta>studioTolerance) throw new Error(`Studio ${view} mismatch: ${item.name} ${width} (scale=${studioScale ?? 1}) frame ${frame}: ${delta}`);
         }
       }
       if (nomineeTiebreakParity && (item.name === "elimination-exit-sequence" || item.name === "elimination-exit-no-thinking")) {
@@ -1576,10 +1663,10 @@ try {
         throw new Error(`Not every huddle page appeared: room ${observedRoomPages.size}/${expectedRoomPages}, dialogue ${observedDialoguePages.size}/${expectedDialoguePages}`);
       pageCoverage.push({name:item.name,width,height,expectedDialoguePages,observedDialoguePages:[...observedDialoguePages],samples});
       await writeFile(join(output,"page-coverage.json"),JSON.stringify(pageCoverage,null,2));
-      if (expectedDialoguePages > 0 && (item.name === "page-werewolf-ballot" || item.name.startsWith("hunter-") || item.name.startsWith("pack-") || item.name.startsWith("lone-wolf-") || item.name.startsWith("composed-")) && observedDialoguePages.size !== expectedDialoguePages)
+      if (expectedDialoguePages > 0 && (item.name === "page-werewolf-ballot" || item.name.startsWith("hunter-") || item.name.startsWith("pack-") || item.name.startsWith("lone-wolf-") || item.name.startsWith("composed-") || item.name.startsWith("diary-")) && observedDialoguePages.size !== expectedDialoguePages)
         throw new Error(`Not every measured dialogue page appeared: ${observedDialoguePages.size}/${expectedDialoguePages}`);
       // Verify random-access stability independently of prior React/browser state.
-      if (process.env.COMPOSED_ROOM_PARITY === "1" || packEntrance || formalSpeech || winnerPlacements || diaryRoomParity) await resetComparisonBrowser();
+      if (process.env.COMPOSED_ROOM_PARITY === "1" || packEntrance || formalSpeech || rangeParity || winnerPlacements || diaryRoomParity) await resetComparisonBrowser();
       for(const frame of samples.toReversed()) {
         const path=join(scratch,"reverse.png");
         const winnerAudit = (data: {winnerMembers?:unknown;winnerHeadings?:unknown;winnerRecap?:unknown;winnerLayout?:unknown}) =>
@@ -1616,9 +1703,9 @@ try {
       const encodeWinnerGallery = (width === 1280 || width === 390) && item.name === "influence-winner-recap";
       const encodeDiaryRoom = diaryRoomParity && width === 640 && ["diary-standard-question", "diary-standard-answer", "diary-standard-question-recorded", "diary-standard-sequence", "diary-visual-question", "diary-visual-answer"].includes(item.name);
       const encodeNomineeTiebreak = nomineeTiebreakParity && (width === 640 || width === 390) && ["two-names-resolution-sequence", "tiebreak-thinking-sequence", "tiebreak-thinking-fullbody", "elimination-exit-sequence", "elimination-exit-no-thinking"].includes(item.name);
-      if (encodeWinnerGallery || encodeDiaryRoom || encodeNomineeTiebreak || packEntrance && width === 360 || (dialogLayout && (width === 640 || width === 390) && ["dialog-formal-speech", "dialog-werewolf-ballot", "dialog-werewolf-intro", "dialog-safety-chain-speech"].includes(item.name)) || width===640 && (item.name.startsWith("influence-winner-recap") || formalSpeech || resultCase || encodeWalkthrough || item.name.startsWith("format-huddle-published") || (process.env.COMPOSED_ROOM_PARITY === "1" && ["composed-room-handoff","composed-phase-handoff","composed-intro-sequence","composed-intro-thought","composed-real-lobby","composed-real-lobby-recorded","composed-lobby-fallback","composed-lobby-fallback-thought","composed-lobby-short","composed-lobby-short-thought","composed-large-reduced","composed-hunter-held-omniscient","composed-camera-sequence","composed-eight","composed-eight-thought","composed-thought","composed-pair-recorded","composed-werewolf-omniscient","composed-pack-thought"].includes(item.name)) || process.env.HUNTER_PARITY === "1" || process.env.PACK_STRATEGY_PARITY === "1" || suppliedCases || ["page-werewolf-ballot",...(!winnerPlacements || winnerAudio ? ["influence-winner"] : []),"format-menu","format-selection-sequence","format-mingle","format-huddle-thought","format-huddle-large-recorded","format-huddle-large-thought-recorded","chain-0","winner-mystery-vote"].includes(item.name))) {
+      if (encodeWinnerGallery || encodeDiaryRoom || encodeNomineeTiebreak || packEntrance && width === 360 || (dialogLayout && (width === 640 || width === 390) && ["dialog-formal-speech", "dialog-werewolf-ballot", "dialog-werewolf-intro", "dialog-safety-chain-speech"].includes(item.name)) || width===640 && (item.name.startsWith("influence-winner-recap") || formalSpeech || rangeParity || resultCase || encodeWalkthrough || item.name.startsWith("format-huddle-published") || (process.env.COMPOSED_ROOM_PARITY === "1" && ["composed-room-handoff","composed-phase-handoff","composed-intro-sequence","composed-intro-thought","composed-real-lobby","composed-real-lobby-recorded","composed-lobby-fallback","composed-lobby-fallback-thought","composed-lobby-short","composed-lobby-short-thought","composed-large-reduced","composed-hunter-held-omniscient","composed-camera-sequence","composed-eight","composed-eight-thought","composed-thought","composed-pair-recorded","composed-werewolf-omniscient","composed-pack-thought"].includes(item.name)) || process.env.HUNTER_PARITY === "1" || process.env.PACK_STRATEGY_PARITY === "1" || suppliedCases || ["page-werewolf-ballot",...(!winnerPlacements || winnerAudio ? ["influence-winner"] : []),"format-menu","format-selection-sequence","format-mingle","format-huddle-thought","format-huddle-large-recorded","format-huddle-large-thought-recorded","chain-0","winner-mystery-vote"].includes(item.name))) {
         const recorded = item.name.endsWith("-recorded");
-        const losslessFrames = item.name.startsWith("influence-winner-recap") || formalSpeech || resultCase || item.name.startsWith("composed-") || dialogLayout || encodeDiaryRoom || encodeNomineeTiebreak;
+        const losslessFrames = item.name.startsWith("influence-winner-recap") || formalSpeech || rangeParity || resultCase || item.name.startsWith("composed-") || dialogLayout || encodeDiaryRoom || encodeNomineeTiebreak;
         if (process.env.COMPOSED_ROOM_PARITY === "1" || encodeDiaryRoom || encodeNomineeTiebreak) await resetComparisonBrowser();
         const galleryEndFrame = Math.min(exported.durationInFrames - 1, fps * 6 - 1);
         const boundedClip = encodeWinnerGallery || item.name === "composed-real-lobby-recorded";
@@ -1633,15 +1720,41 @@ try {
           if(meanDifference>4) throw new Error(`Encoded/viewer mismatch: ${item.name}: ${meanDifference}`);
         }
         if (recorded) {
-          const pcm = async(path:string,destination:string,startMs=0) => {
-            await runProcess("ffmpeg",["-y","-v","error","-ss",String(startMs/1000),"-i",path,"-t","2","-ar","2000","-ac","1","-f","f32le",destination]);
+          const pcm = async(path:string,destination:string,startMs=0,durationMs=2000) => {
+            await runProcess("ffmpeg",["-y","-v","error","-ss",String(startMs/1000),"-i",path,"-t",String(durationMs/1000),"-ar","2000","-ac","1","-f","f32le",destination]);
             const buffer=await readFile(destination);return new Float32Array(buffer.buffer.slice(buffer.byteOffset,buffer.byteOffset+buffer.byteLength));
           };
-          const expected=await pcm(join(serveUrl,"assets/format-context-voice.wav"),join(scratch,"expected.pcm"));
-          const actual=await pcm(`${prefix}.mp4`,join(scratch,"actual.pcm"),timeline[0]!.recording!.startMs);
-          const alignment=compareRecordingPcm(expected,Array.from(actual),2000,50);
-          if(alignment.correlation<.98 || alignment.relativeError>.25) throw new Error(`Recorded audio differs: ${JSON.stringify(alignment)}`);
-          audioResults.push({name:item.name,alignment});
+          if (item.range) {
+            const mediaMeta = await probe(`${prefix}.mp4`);
+            const videoStream = mediaMeta.streams.find(stream => stream.codec_type === "video");
+            const audioStream = mediaMeta.streams.find(stream => stream.codec_type === "audio" && stream.codec_name === "aac");
+            const expectedSeconds = rangeDuration / fps;
+            if (!videoStream || videoStream.codec_name !== "h264" || Math.abs(Number(videoStream.duration) - expectedSeconds) > 1 / fps + .02)
+              throw new Error(`Range encoded video duration mismatch: got ${videoStream?.duration}s, expected ${expectedSeconds}s`);
+            if (!audioStream) throw new Error(`Range encoded video is missing AAC audio stream`);
+            const rangeStartMs = (manifestRange.fromFrame * 1000) / fps;
+            const rangeEndMs = (manifestRange.untilFrame * 1000) / fps;
+            const overlappingSpeech = manifest.audio.clips.filter(clip => clip.purpose === "speech" && clip.endMs > rangeStartMs && clip.startMs < rangeEndMs);
+            if (!overlappingSpeech.length) throw new Error(`Range fixture ${item.name} must overlap at least one speech recording`);
+            for (const [clipIndex, clip] of overlappingSpeech.entries()) {
+              const clippedStartMs = Math.max(clip.startMs, rangeStartMs);
+              const clippedEndMs = Math.min(clip.endMs, rangeEndMs);
+              const clippedDurationMs = clippedEndMs - clippedStartMs;
+              const sourceOffsetMs = clippedStartMs - clip.startMs;
+              const encodedOffsetMs = clippedStartMs - rangeStartMs;
+              const expected=await pcm(join(serveUrl,"assets/format-context-voice.wav"),join(scratch,`expected-range-${clipIndex}.pcm`),sourceOffsetMs,clippedDurationMs);
+              const actual=await pcm(`${prefix}.mp4`,join(scratch,`actual-range-${clipIndex}.pcm`),encodedOffsetMs,clippedDurationMs);
+              const alignment=compareRecordingPcm(expected,Array.from(actual),2000,50);
+              if(alignment.correlation<.97 || alignment.relativeError>.28) throw new Error(`Range recorded audio differs for clip ${clipIndex}: ${JSON.stringify({alignment,sourceOffsetMs,encodedOffsetMs,clippedDurationMs})}`);
+              audioResults.push({name:`${item.name}:clip-${clipIndex}`,alignment});
+            }
+          } else {
+            const expected=await pcm(join(serveUrl,"assets/format-context-voice.wav"),join(scratch,"expected.pcm"));
+            const actual=await pcm(`${prefix}.mp4`,join(scratch,"actual.pcm"),timeline[0]!.recording!.startMs);
+            const alignment=compareRecordingPcm(expected,Array.from(actual),2000,50);
+            if(alignment.correlation<.98 || alignment.relativeError>.25) throw new Error(`Recorded audio differs: ${JSON.stringify(alignment)}`);
+            audioResults.push({name:item.name,alignment});
+          }
         }
         if (winnerAudio && musicPath) {
           for (const startMs of [2000, 25000]) {

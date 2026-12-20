@@ -12,6 +12,9 @@ import { PgTable } from "drizzle-orm/pg-core";
 import postgres from "postgres";
 import { createDB, schema, type DrizzleDB } from "../db/index.js";
 import { runMigrations } from "../db/migrate.js";
+import { invalidateInfluenceProductionSnapshotCache } from "../services/influence-production-source.js";
+import { invalidateWerewolfProductionSnapshotCache } from "../services/werewolf-production-source.js";
+import { clearAudioClipAuthCache } from "../services/audio-publication.js";
 
 // Deterministic key for disposable account fixtures only.
 process.env.ACCOUNT_EMAIL_HMAC_KEY ??= Buffer.alloc(32, 7).toString("base64");
@@ -185,6 +188,9 @@ END $influence_reset$;
 
 async function resetAndSeedTestDB(db: DrizzleDB): Promise<void> {
   await db.execute(RESET_AND_SEED_SQL);
+  invalidateInfluenceProductionSnapshotCache();
+  invalidateWerewolfProductionSnapshotCache();
+  clearAudioClipAuthCache();
 }
 
 export const TEST_DISCORD_ANNOUNCEMENT_CHANNEL_ID = "1555555555555555555";

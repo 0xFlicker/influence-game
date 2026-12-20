@@ -444,35 +444,39 @@ test("House backfill and producer revision publishing update public viewer & Stu
   });
 
   // Capture a pinned v10 snapshot BEFORE any diary publication exists
-  const preBackfillV11 = await buildInfluenceProductionSourceSnapshot(db, "diary-vis");
-  expect(preBackfillV11.snapshot.projectionVersion).toBe(11);
-  expect(preBackfillV11.messages.some((m) => Boolean(m.diaryHighlight))).toBe(false);
+  const preBackfill = await buildInfluenceProductionSourceSnapshot(db, "diary-vis");
+  expect(preBackfill.snapshot.projectionVersion).toBe(12);
+  expect(preBackfill.messages.some((m) => Boolean(m.diaryHighlight))).toBe(false);
+  const preBackfillLegacyCatalog = {
+    ...preBackfill.catalog,
+    moments: preBackfill.catalog.moments.map(({ chapter: _chapter, ...moment }) => { void _chapter; return moment; }),
+  };
   const v10Boundary = {
-    gameId: preBackfillV11.snapshot.gameId,
+    gameId: preBackfill.snapshot.gameId,
     gameKind: "influence" as const,
     audience: "public" as const,
     projectionVersion: 10 as const,
-    throughEventSequence: preBackfillV11.snapshot.throughEventSequence,
-    throughTurnSequence: preBackfillV11.snapshot.throughTurnSequence,
-    transcriptPrefix: preBackfillV11.snapshot.transcriptPrefix,
-    acceptedCutoff: preBackfillV11.snapshot.acceptedCutoff,
+    throughEventSequence: preBackfill.snapshot.throughEventSequence,
+    throughTurnSequence: preBackfill.snapshot.throughTurnSequence,
+    transcriptPrefix: preBackfill.snapshot.transcriptPrefix,
+    acceptedCutoff: preBackfill.snapshot.acceptedCutoff,
   };
   const v10AcceptedHash = sha256StableJson({
     acceptedBoundary: v10Boundary,
-    game: { ...preBackfillV11.game, status: undefined },
-    messages: preBackfillV11.messages,
-    frames: preBackfillV11.frames,
-    acceptedThoughts: preBackfillV11.acceptedThoughts,
-    catalog: preBackfillV11.catalog,
+    game: { ...preBackfill.game, status: undefined },
+    messages: preBackfill.messages,
+    frames: preBackfill.frames,
+    acceptedThoughts: preBackfill.acceptedThoughts,
+    catalog: preBackfillLegacyCatalog,
   });
-  const { fullBodies: _fb, fullBodyHeads: _fbh, ...v10MediaFacts } = preBackfillV11.snapshot.mediaReferences;
-  const { fullBodies: _vfb, fullBodyHeads: _vfbh, ...v10VisualFacts } = preBackfillV11.visual;
+  const { fullBodies: _fb, fullBodyHeads: _fbh, ...v10MediaFacts } = preBackfill.snapshot.mediaReferences;
+  const { fullBodies: _vfb, fullBodyHeads: _vfbh, ...v10VisualFacts } = preBackfill.visual;
   void _fb; void _fbh; void _vfb; void _vfbh;
   const v10Base = {
     ...v10Boundary,
     acceptedSourceHash: v10AcceptedHash,
-    publicationCutoff: preBackfillV11.snapshot.publicationCutoff,
-    mediaReferences: preBackfillV11.snapshot.mediaReferences,
+    publicationCutoff: preBackfill.snapshot.publicationCutoff,
+    mediaReferences: preBackfill.snapshot.mediaReferences,
   };
   const pinnedV10 = {
     ...v10Base,
@@ -746,6 +750,10 @@ test("pinned Visual Mode Studio sources preserve diary media bindings after a la
   expect(pinnedV11.visual.bindings).toEqual({ 1: acceptedP2.id, 2: acceptedP2.id });
 
   // Also construct a pinned v10 snapshot (projectionVersion < 11: no diary publication overlay)
+  const pinnedLegacyCatalog = {
+    ...pinnedV11.catalog,
+    moments: pinnedV11.catalog.moments.map(({ chapter: _chapter, ...moment }) => { void _chapter; return moment; }),
+  };
   const v10Boundary = {
     gameId: pinnedV11.snapshot.gameId,
     gameKind: "influence" as const,
@@ -762,7 +770,7 @@ test("pinned Visual Mode Studio sources preserve diary media bindings after a la
     messages: pinnedV11.messages,
     frames: pinnedV11.frames,
     acceptedThoughts: pinnedV11.acceptedThoughts,
-    catalog: pinnedV11.catalog,
+    catalog: pinnedLegacyCatalog,
   });
   const { fullBodies: _fb, fullBodyHeads: _fbh, ...v10MediaFacts } = pinnedV11.snapshot.mediaReferences;
   const { fullBodies: _vfb, fullBodyHeads: _vfbh, ...v10VisualFacts } = pinnedV11.visual;

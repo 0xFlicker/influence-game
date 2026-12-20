@@ -1,5 +1,6 @@
 "use client";
 import { usePermissions } from "@/hooks/use-permissions";
+import { invalidateStudioTasks } from "@/lib/production-studio-tasks";
 import { VisualFailurePolicyControl, VisualFallbackConfigControl } from "./visual-failure-policy-control";
 import { useQueryClient } from "@tanstack/react-query";
 import { useAdminRead, useAdminSession, useAdminValue, type Operation } from "./admin-session";
@@ -12,10 +13,10 @@ import type { MediaAttempt } from "./games/[id]/visual/scene-repair-panel";
 const root = "/api/admin/production/games";
 const button = "influence-button-secondary min-h-10 rounded-lg px-3 py-2 text-sm disabled:opacity-40";
 
-/** Exact-request owner for the studio's missing-scene inspector. */
-export function useMissingProductionScene(gameId: string, refresh: () => Promise<void>) {
+/** Exact-request owner for the studio's missing-scene inspector. Scoped per sceneKey when provided so multiple scenes can queue concurrently. */
+export function useMissingProductionScene(gameId: string, refresh: () => Promise<void>, sceneKey?: string) {
   const session = useAdminSession(), client = useQueryClient();
-  const resource = `${root}/${gameId}/visual`, key = `operation:${resource}/missing`;
+  const resource = `${root}/${gameId}/visual`, key = sceneKey ? `operation:${resource}/missing:${sceneKey}` : `operation:${resource}/missing`;
   const [operation] = useAdminValue<Operation | undefined>(key, undefined);
   const render = async (scene?: {key: string; previewHash: string; imageModel?: VisualImageModelId}) => {
     const body = operation?.phase === "unknown"
@@ -25,7 +26,10 @@ export function useMissingProductionScene(gameId: string, refresh: () => Promise
         : null;
     if (!body) return;
     await session.execute(key, `${resource}/missing`, body);
-    await client.invalidateQueries({queryKey: ["admin", session.scope, `/api/admin/werewolf/${gameId}/costs`]});
+    await Promise.all([
+      client.invalidateQueries({queryKey: ["admin", session.scope, `/api/admin/werewolf/${gameId}/costs`]}),
+      invalidateStudioTasks(client, session.scope, gameId),
+    ]);
     await refresh();
   };
   return {operation, render};
@@ -71,7 +75,11 @@ export function GameProductionRecovery({gameId}:{gameId:string}) {
       : {action};
     try {
       await session.execute(key,`${resource}/${action==="forms" ? "forms" : "control"}`,body,false);
-      await client.invalidateQueries({queryKey:["admin",session.scope,`/api/admin/werewolf/${gameId}`]});await refresh();
+      await Promise.all([
+        client.invalidateQueries({queryKey:["admin",session.scope,`/api/admin/werewolf/${gameId}`]}),
+        invalidateStudioTasks(client, session.scope, gameId),
+      ]);
+      await refresh();
     } catch { /* Session retains rejection and unknown outcomes. */ }
   }
   async function check() {

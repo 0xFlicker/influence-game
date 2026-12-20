@@ -1,11 +1,12 @@
 import {and,asc,desc,eq,ilike,or,sql,type SQL} from "drizzle-orm";
 import {createHash} from "node:crypto";
+import {ACTIVE_RENDER_JOB_STATES,RENDER_JOB_STATES,type RenderJobState} from "@influence/engine/render-job";
 import {schema,type DrizzleDB} from "../db";
 import {renderJobView,RenderJobError} from "./render-jobs";
-import {ordinaryGameFilter} from "./game-visibility";
+import {operatorInspectionGameFilter,ordinaryGameFilter} from "./game-visibility";
 
-const states=["uploading_inputs","queued","rendering","uploading","verifying","succeeded","failed","cancelled"];
-const activeStates=["uploading_inputs","queued","rendering","uploading","verifying"];
+const states:readonly string[]=RENDER_JOB_STATES;
+const activeStates:readonly string[]=ACTIVE_RENDER_JOB_STATES;
 type Cursor={version:1;binding:string;rank:0|1;createdAt:string;id:string};
 export interface RenderMonitorQuery {gameId?:string;workload?:"trailer"|"studio-export";status:string;search?:string;limit:number;cursor?:Cursor}
 function binding(query:Omit<RenderMonitorQuery,"cursor"|"limit">) {
@@ -32,14 +33,30 @@ export function parseRenderMonitorQuery(raw:Record<string,string>):RenderMonitor
 }
 
 /** Indexed metadata only: never fetch frozen input documents to draw a queue. */
-export async function readRenderMonitor(db:DrizzleDB,query:RenderMonitorQuery) {
+export async function readRenderMonitor(
+  db: DrizzleDB,
+  query: RenderMonitorQuery,
+  options?: { includeOrdinary?: boolean; includePuzzler?: boolean },
+) {
   const jobs=schema.renderJobs,games=schema.games,episodes=schema.gameEpisodePresentations;
-  const active=sql`${jobs.state} IN ('uploading_inputs','queued','rendering','uploading','verifying')`;
+  const active=sql`${jobs.state} IN ('preparing','uploading_inputs','queued','rendering','uploading','verifying')`;
   const rank=sql<number>`CASE WHEN ${active} THEN 0 ELSE 1 END`,created=sql`${jobs.createdAt}::timestamptz`;
   const pattern=query.search?`%${query.search.replace(/[\\%_]/g,"\\$&")}%`:undefined;
-  const scope=and(ordinaryGameFilter(),query.gameId?eq(jobs.gameId,query.gameId):undefined,query.workload?eq(jobs.workload,query.workload):undefined,
+  const includeOrdinary = options?.includeOrdinary ?? true;
+  const includePuzzler = options?.includePuzzler ?? false;
+  const gameFilter = includeOrdinary && includePuzzler
+    ? or(
+        and(eq(jobs.workload,"studio-export"),operatorInspectionGameFilter()),
+        and(eq(jobs.workload,"trailer"),ordinaryGameFilter()),
+      )
+    : includePuzzler
+      ? and(eq(games.gameKind,"puzzler"),eq(jobs.workload,"studio-export"))
+      : includeOrdinary
+        ? ordinaryGameFilter()
+        : sql`false`;
+  const scope=and(gameFilter,query.gameId?eq(jobs.gameId,query.gameId):undefined,query.workload?eq(jobs.workload,query.workload):undefined,
     pattern?or(ilike(games.slug,pattern),ilike(episodes.title,pattern),ilike(sql`${jobs.id}::text`,pattern)):undefined);
-  const status=query.status==="all"?sql`true`:query.status==="active"?active:eq(jobs.state,query.status);
+  const status=query.status==="all"?sql`true`:query.status==="active"?active:eq(jobs.state,query.status as RenderJobState);
   const cursor=query.cursor;
   let after:SQL|undefined;
   if(cursor)after=sql`(${rank}>${cursor.rank} OR (${rank}=${cursor.rank} AND (${created}<${cursor.createdAt}::timestamptz OR (${created}=${cursor.createdAt}::timestamptz AND ${jobs.id}<${cursor.id}::uuid))))`;

@@ -14,6 +14,7 @@ import { reconcileScreenedAgents } from "./agent-screening-publication.js";
 import { claimAgentScreening, executeAgentScreening } from "./agent-screening-worker.js";
 import { processAgentVisualUpdate } from "./agent-visual-updates.js";
 import { runAudioTrack } from "./audio-tracks.js";
+import { runAudioClipRetakeJob } from "./audio-clip-retake.js";
 import {
   createGeminiBatchClient,
   nextBatchPollDelaySeconds,
@@ -66,6 +67,7 @@ import {
   type ProviderSpendReconciliationResult,
 } from "./provider-call-journal.js";
 import { dispatchRenderJobs } from "./render-job-dispatch.js";
+import { prepareRenderOrderJob } from "./production-render-order.js";
 import { ordinaryRenderFilter } from "./render-jobs.js";
 import {
   COMPLETED_GAME_VIEW_NAMES,
@@ -95,10 +97,12 @@ const VALID_JOB_KINDS = new Set<AsyncJobKind>([
   "character_cutout_dispatch",
   "visual_repair",
   "audio_track",
+  "audio_clip_retake",
   "agent_screening",
   "championship_artwork",
   "account_deletion",
   "conversion_delivery",
+  "render_prepare",
   "render_dispatch",
   "agent_visual_update",
   "avatar_generation",
@@ -346,6 +350,7 @@ export async function executeAsyncJob(
     signal?: AbortSignal;
     runtime?: "lambda" | "fargate";
     geminiBatchClient?: GeminiBatchClient;
+    executeVisualMedia?: typeof executeVisualMediaJob;
   } = {},
 ): Promise<{ kind: AsyncJobKind; targetId: string; status: string }> {
   const signal = options.signal ?? new AbortController().signal;
@@ -594,7 +599,7 @@ export async function executeAsyncJob(
         }, 15_000);
         heartbeat.unref();
         try {
-          await executeVisualMediaJob(db, job, combinedSignal);
+          await (options.executeVisualMedia ?? executeVisualMediaJob)(db, job, combinedSignal);
         } finally {
           clearInterval(heartbeat);
         }
@@ -623,6 +628,7 @@ export async function executeAsyncJob(
           .where(
             sql`${schema.visualRepairJobs.status} = 'queued' OR (${schema.visualRepairJobs.status} IN ('rendering', 'verifying') AND (${schema.visualRepairJobs.leaseUntil} IS NULL OR ${schema.visualRepairJobs.leaseUntil}::timestamptz <= now()))`,
           )
+          .orderBy(asc(schema.visualRepairJobs.createdAt), asc(schema.visualRepairJobs.id))
           .limit(1);
         if (remaining) {
           await enqueueAsyncJobIfConfigured("visual_repair", remaining.id, {
@@ -931,6 +937,58 @@ export async function executeAsyncJob(
       };
     }
 
+    case "audio_clip_retake": {
+      const targetJobId = UUID_RE.test(envelope.targetId) ? envelope.targetId : undefined;
+      const outcome = await runAudioClipRetakeJob(db, {
+        onlyJobId: targetJobId,
+        signal,
+      });
+      if (outcome === "interrupted" || outcome === "requeued") {
+        return {
+          kind: envelope.kind,
+          targetId: envelope.targetId,
+          status: outcome,
+        };
+      }
+      const [remaining] = await db
+        .select({ id: schema.audioClipRetakeJobs.id })
+        .from(schema.audioClipRetakeJobs)
+        .where(
+          sql`${schema.audioClipRetakeJobs.status} = 'queued' OR (${schema.audioClipRetakeJobs.status} = 'running' AND (${schema.audioClipRetakeJobs.leaseUntil} IS NULL OR ${schema.audioClipRetakeJobs.leaseUntil} <= now()))`,
+        )
+        .orderBy(asc(schema.audioClipRetakeJobs.createdAt), asc(schema.audioClipRetakeJobs.id))
+        .limit(1);
+      if (remaining) {
+        await enqueueAsyncJobIfConfigured("audio_clip_retake", remaining.id, {
+          delaySeconds: outcome === "processed" ? 1 : 2,
+        });
+      } else {
+        const [activeLease] = await db
+          .select({
+            id: schema.audioClipRetakeJobs.id,
+            leaseUntil: schema.audioClipRetakeJobs.leaseUntil,
+          })
+          .from(schema.audioClipRetakeJobs)
+          .where(
+            and(
+              eq(schema.audioClipRetakeJobs.status, "running"),
+              sql`${schema.audioClipRetakeJobs.leaseUntil} IS NOT NULL AND ${schema.audioClipRetakeJobs.leaseUntil} > now()`,
+            ),
+          )
+          .orderBy(asc(schema.audioClipRetakeJobs.leaseUntil))
+          .limit(1);
+        if (activeLease) {
+          const delaySeconds = leaseFollowUpDelaySeconds(activeLease.leaseUntil) ?? 2;
+          await enqueueAsyncJobIfConfigured("audio_clip_retake", activeLease.id, { delaySeconds });
+        }
+      }
+      return {
+        kind: envelope.kind,
+        targetId: envelope.targetId,
+        status: outcome,
+      };
+    }
+
     case "agent_screening": {
       await reconcileScreenedAgents(db);
       const apiKey = process.env.OPENAI_API_KEY?.trim();
@@ -1176,6 +1234,18 @@ export async function executeAsyncJob(
       return { kind: envelope.kind, targetId: envelope.targetId, status: "processed" };
     }
 
+    case "render_prepare": {
+      const outcome = await prepareRenderOrderJob(db, envelope.targetId, { signal });
+      if (outcome.outcome === "aborted") {
+        await enqueueAsyncJobIfConfigured("render_prepare", envelope.targetId, { delaySeconds: 2 });
+      }
+      return {
+        kind: envelope.kind,
+        targetId: envelope.targetId,
+        status: outcome.outcome === "idle" ? "idle" : "processed",
+      };
+    }
+
     case "render_dispatch": {
       const prevRetryAttempt =
         typeof envelope.payload?.retryAttempt === "number" ? envelope.payload.retryAttempt : 0;
@@ -1404,7 +1474,6 @@ export async function executeAsyncJob(
     }
 
     case "puzzler_build":
-    case "puzzler_presentation_feedback":
     case "puzzler_replay":
     case "puzzler_portable_package": {
       const runtime = options.runtime ?? (process.env.HOUSE_RUNTIME_PLATFORM === "aws-lambda" ? "lambda" : "fargate");

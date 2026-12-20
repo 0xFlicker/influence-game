@@ -358,3 +358,21 @@ test.each(["0202_competition_authoring.sql", "0209_puzzler_game_source.sql"])("o
     expect.objectContaining({ rule: "drop-constraint" }),
   );
 });
+
+test("rejects unconditional Puzzler deletion migrations in the release migration chain", () => {
+  expect(
+    inspectReleaseMigrationSql(
+      "0214_retire_legacy_puzzler_pre_unification.sql",
+      'DELETE FROM "games" WHERE "game_kind" = \'puzzler\';',
+    ),
+  ).toContainEqual(expect.objectContaining({ rule: "delete" }));
+});
+
+test("branch migrations 0217-0219 pass release migration policy with zero violations", () => {
+  const migrations = [
+    "0217_puzzler_build_runtime.sql",
+    "0218_render_jobs_preparing.sql",
+    "0219_studio_metering_and_media.sql",
+  ].map((file) => path.resolve(import.meta.dir, "../../drizzle", file));
+  expect(inspectReleaseMigrationFiles(migrations)).toEqual([]);
+});

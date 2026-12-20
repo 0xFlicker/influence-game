@@ -52,7 +52,7 @@ export const ADMIN_ENTRIES: readonly AdminEntry[] = [
 ];
 export function permitsAdminEntry(entry: Pick<AdminEntry, "access">, user: AdminAccess): boolean {
   const permission = (name: string) => user.permissions.includes(name);
-  const producer = user.roles.some(role => role === "producer" || role === "sysop");
+  const producer = user.roles.includes("producer");
   const competitions = user.puzzlerAllowed === true && permission("manage_competitions");
   switch (entry.access) {
     case "championship": return permission("manage_championships");

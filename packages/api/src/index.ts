@@ -109,6 +109,7 @@ import { createPublicPlayerRoutes } from "./routes/public-players.js";
 import { createDeploymentControlRoutes } from "./routes/deployment-control.js";
 import { getStorageStatus } from "./lib/storage.js";
 import { getGameWatchState } from "./services/game-watch-state.js";
+import { createSharedGameWorkerLifecycleCoordinator } from "./services/durable-kernel/worker-shutdown.js";
 import { abortAllGames, isGameRunning, startGame } from "./services/game-lifecycle.js";
 import { adoptInProgressDurableGamesOnStartup } from "./services/startup-durable-games.js";
 import { preparePendingCompletionSettlementsOnStartup } from "./services/game-completion-settlement.js";
@@ -442,10 +443,11 @@ async function finishBackgroundRuntimeStartup(
   // classify, claim, or recover durable game ownership. Lease completion
   // atomically enqueues the same DB-backed recovery reconciliation consumed
   // below after admission reopens.
-  let stopping = false;
-  const scanDurableGames = async () => {
-    if (stopping) return { attempted: 0, recovered: 0, skipped: [] };
-    assertNotAborted();
+  const workerLifecycle = createSharedGameWorkerLifecycleCoordinator(context.signal);
+  const isStopping = () => workerLifecycle.isStopping();
+  const scanDurableGames = async (scanSignal: AbortSignal) => {
+    if (isStopping()) return { attempted: 0, recovered: 0, skipped: [] };
+    scanSignal.throwIfAborted();
     if (!gameExecutionWorker) {
       throw new Error("Durable game adoption requires INFLUENCE_API_ROLE=game-worker");
     }
@@ -483,16 +485,17 @@ async function finishBackgroundRuntimeStartup(
     }
     if (admission.admissionBlocked) return { attempted: 0, recovered: 0, skipped: [] };
     const result = await adoptInProgressDurableGamesOnStartup(db, {
-      signal: context.signal,
+      signal: scanSignal,
       processId: gameExecutionWorker.workerId,
       isAlreadyRunning: isGameRunning,
       canAttemptStart: gameExecutionWorker.canAttemptGameStart,
       onStartSucceeded: gameExecutionWorker.recordGameStartSucceeded,
       onStartFailed: gameExecutionWorker.recordGameStartFailed,
       start: async ({ gameId, ownerEpoch, upgradeFrom }) => {
-        assertNotAborted();
-        if (stopping) throw new Error("Game worker is stopping");
+        scanSignal.throwIfAborted();
+        if (isStopping()) throw new Error("Game worker is stopping");
         const started = await startGame(db, gameId, ownerEpoch, {
+          signal: scanSignal,
           ...(upgradeFrom && { durableUpgradeFrom: upgradeFrom }),
         });
         if (started.error) throw new Error(started.error);
@@ -507,12 +510,11 @@ async function finishBackgroundRuntimeStartup(
       })),
     };
   };
-  // Both timers and terminal reconciliation share one scan. Shutdown waits for
-  // claims/construction to settle before aborting the registered game set.
-  let executionScan: ReturnType<typeof scanDurableGames> | null = null;
-  const adoptDurableGames = () => {
-    executionScan ??= scanDurableGames().finally(() => { executionScan = null; });
-    return executionScan;
+  // Both timers and terminal reconciliation share one scan. Shutdown signals
+  // cancellation synchronously across both active games and any in-flight adoption.
+  const adoptDurableGames = async () => {
+    const res = await workerLifecycle.runAdoptionScan(scanDurableGames);
+    return res ?? { attempted: 0, recovered: 0, skipped: [] };
   };
   if (!activationFence && gameExecutionWorker) {
     assertNotAborted();
@@ -592,7 +594,7 @@ async function finishBackgroundRuntimeStartup(
   const gamePublicationRuntime = apiRuntimeRole === "gateway"
     ? await startDueGamePublicationRuntime(db, { broadcast: broadcastGamePublication })
     : null;
-  const puzzlerLibraryWorker = gameExecutionWorker ? startPuzzlerLibraryWorker(db, () => !stopping && runtimeActivation.canClaimWork() && gameExecutionWorker.canClaimGames(), context.signal) : null;
+  const puzzlerLibraryWorker = gameExecutionWorker ? startPuzzlerLibraryWorker(db, () => !isStopping() && runtimeActivation.canClaimWork() && gameExecutionWorker.canClaimGames(), workerLifecycle.signal) : null;
   const reconciliationTimer = gameExecutionWorker
     ? setInterval(() => { void reconcilePendingRecovery(); }, 5_000)
     : null;
@@ -600,7 +602,7 @@ async function finishBackgroundRuntimeStartup(
   const executionScanTimer = gameExecutionWorker
     ? setInterval(() => {
       void adoptDurableGames().catch((error) => {
-        if (!context.signal.aborted) console.warn("[worker-error]", operationalError("game-worker", "game_scan_failed", "The durable game scan will retry.", error));
+        if (!workerLifecycle.signal.aborted) console.warn("[worker-error]", operationalError("game-worker", "game_scan_failed", "The durable game scan will retry.", error));
       });
     }, 2_000)
     : null;
@@ -611,7 +613,7 @@ async function finishBackgroundRuntimeStartup(
   let conversionDeliveryWork: Promise<unknown> | null = null;
   const conversionDeliveryTimer = gameExecutionWorker
     ? setInterval(() => {
-      if (stopping || conversionDeliveryWork || !gameExecutionWorker.canClaimGames()) return;
+      if (isStopping() || conversionDeliveryWork || !gameExecutionWorker.canClaimGames()) return;
       conversionDeliveryWork = reconcileSignupConversions(db)
         .then(() => deliverPendingConversions(db, conversionDeliveryEnvFromProcess()))
         .catch(error => console.warn("[worker-error]", operationalError("game-worker", "conversion_delivery_failed", "Conversion delivery will retry.", error)))
@@ -621,7 +623,7 @@ async function finishBackgroundRuntimeStartup(
   conversionDeliveryTimer?.unref();
   let accountDeletionWork: Promise<unknown> | null = null;
   const accountDeletionTimer = gameExecutionWorker && !localEvaluation && process.env.INFLUENCE_API_TEST_MOCK_RUNNER !== "true" ? setInterval(() => {
-    if (stopping || accountDeletionWork || !runtimeActivation.canClaimWork()) return;
+    if (isStopping() || accountDeletionWork || !runtimeActivation.canClaimWork()) return;
     accountDeletionWork = Promise.all([
       processAccountDeletionTask(db),
       pruneSignupCredentials(db),
@@ -635,7 +637,7 @@ async function finishBackgroundRuntimeStartup(
   if (!gameExecutionWorker) await restoreLocalChampionshipSchedules(db);
   let championshipArtworkWork: Promise<unknown> | null = null;
   const championshipArtworkTimer = gameExecutionWorker ? setInterval(() => {
-    if (stopping || championshipArtworkWork || !gameExecutionWorker.canClaimGames()) return;
+    if (isStopping() || championshipArtworkWork || !gameExecutionWorker.canClaimGames()) return;
     championshipArtworkWork = processChampionshipArtwork(db).then(results => { if (results.some(result => result.error)) console.warn("[championship-artwork] Retry diagnostics", results); }).catch(error => console.warn("[championship-artwork] Preparation deferred", error))
       .finally(() => { championshipArtworkWork = null; });
   }, 30_000) : null;
@@ -644,37 +646,43 @@ async function finishBackgroundRuntimeStartup(
 
 
   const renderWakeDispatcher = gameExecutionWorker
-    ? startRenderWakeDispatcher(db, () => !stopping && runtimeActivation.canClaimWork())
+    ? startRenderWakeDispatcher(db, () => !isStopping() && runtimeActivation.canClaimWork())
     : null;
 
   return {
     async stop() {
-      stopping = true;
-      await renderWakeDispatcher?.stop();
-      await audioWorker?.stop();
-      await houseCutWorker?.stop();
-      await characterReferenceWorker?.stop();
-      await characterCutoutDispatcher?.stop();
-      await episodeWorker?.stop();
-      await visualMediaWorker?.stop();
-      await agentScreeningWorker?.stop();
-      if (reconciliationTimer) clearInterval(reconciliationTimer);
-      if (executionScanTimer) clearInterval(executionScanTimer);
-      await puzzlerLibraryWorker?.stop();
-      if (accountDeletionTimer) clearInterval(accountDeletionTimer);
-      if (accountDeletionWork) await accountDeletionWork;
-      if (conversionDeliveryTimer) clearInterval(conversionDeliveryTimer);
-      if (conversionDeliveryWork) await conversionDeliveryWork;
-      stopLocalChampionshipTimers();
-      if (championshipArtworkTimer) clearInterval(championshipArtworkTimer);
-      if (championshipArtworkWork) await championshipArtworkWork;
-      if (executionScan) {
-        try { await executionScan; } catch (error) {
+      // Initiate game cancellation synchronously on tick 0 via workerLifecycle.stop(...)
+      // while draining the adoption scan and ancillary workers concurrently.
+      await workerLifecycle.stop({
+        abortAllGames,
+        stopSyncTimers: () => {
+          if (reconciliationTimer) clearInterval(reconciliationTimer);
+          if (executionScanTimer) clearInterval(executionScanTimer);
+          if (accountDeletionTimer) clearInterval(accountDeletionTimer);
+          if (conversionDeliveryTimer) clearInterval(conversionDeliveryTimer);
+          stopLocalChampionshipTimers();
+          if (championshipArtworkTimer) clearInterval(championshipArtworkTimer);
+        },
+        onScanError: (error) => {
           console.warn("[game-worker] Scan ended during shutdown", error);
-        }
-      }
-      // Local explicit retries may run in the gateway; drain every game owned by this process.
-      await abortAllGames();
+        },
+        stopAncillaryWorkers: async () => {
+          await Promise.all([
+            renderWakeDispatcher?.stop(),
+            audioWorker?.stop(),
+            houseCutWorker?.stop(),
+            characterReferenceWorker?.stop(),
+            characterCutoutDispatcher?.stop(),
+            episodeWorker?.stop(),
+            visualMediaWorker?.stop(),
+            agentScreeningWorker?.stop(),
+            puzzlerLibraryWorker?.stop(),
+            accountDeletionWork ?? Promise.resolve(),
+            conversionDeliveryWork ?? Promise.resolve(),
+            championshipArtworkWork ?? Promise.resolve(),
+          ]);
+        },
+      });
       providerHealthProbeRuntime?.stop();
       await gamePublicationRuntime?.stop();
       await providerAttemptReconciliation.stop();

@@ -6,7 +6,7 @@ import {useSampledStage} from "@/components/watch/sampled-stage";
 import {useBubbleTypography} from "@/components/watch/use-bubble-typography";
 import {useSceneThinking} from "@/components/watch/watch-thinking";
 import {thinkingFocus, ThinkingFocusOverlay} from "@/components/watch/thinking-focus";
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { resolveAgentAvatarUrl } from "@/components/agent-avatar";
 import {SpeechBubble} from "@/components/watch/speech-bubble";
 import type { VisualPresentationBeat } from "./visual-presentation";
@@ -58,13 +58,19 @@ export function SoloPresentation({ beat, elapsedMs, readingElapsedMs = elapsedMs
   const [loaded, setLoaded] = useState({ source: "", width: 0, height: 0 });
   const [missing,setMissing] = useState<string|null>(null);
   if (missing === source) throw new Error(`Character image could not be loaded: ${source}`);
-  const imageKnown=loaded.source === source && loaded.width > 0 && loaded.height > 0;
+  const known = sampled?.images[source];
+  const effectiveLoaded = loaded.source === source && loaded.width > 0 && loaded.height > 0
+    ? loaded
+    : known && known.width > 0 && known.height > 0
+      ? { source, width: known.width, height: known.height }
+      : loaded;
+  const imageKnown = effectiveLoaded.source === source && effectiveLoaded.width > 0 && effectiveLoaded.height > 0;
   useLayoutEffect(()=>{onReadyChange?.(imageKnown);},[imageKnown,onReadyChange]);
-  // A retained image does not fire another load event when the next cue uses it.
-  // Reannounce only the current successfully loaded source to the new cue.
-  useEffect(() => {
-    if (loaded.source === source && loaded.width > 0 && loaded.height > 0) onImageReady?.(source);
-  }, [loaded, source, onImageReady]);
+  // A retained or sampled-stage image may not fire a fresh load event on mount or cue change.
+  // Announce the resolved source synchronously before paint so ballot flights and readiness match frame 0.
+  useLayoutEffect(() => {
+    if (imageKnown) onImageReady?.(source);
+  }, [imageKnown, source, onImageReady]);
   useLayoutEffect(() => {
     const element = frame.current;
     if (!element) return;
@@ -76,8 +82,8 @@ export function SoloPresentation({ beat, elapsedMs, readingElapsedMs = elapsedMs
     return () => observer.disconnect();
   }, []);
   const thought = useSceneThinking();
-  const geometry = layoutSoloPresentation(size.width, size.height, loaded.source === source ? loaded.width : 0,
-    loaded.source === source ? loaded.height : 0, Boolean(fullBody), controlsInset, 440, player.headRectangle, reserveSpeechSpace, compactSideBySide, topInset);
+  const geometry = layoutSoloPresentation(size.width, size.height, imageKnown ? effectiveLoaded.width : 0,
+    imageKnown ? effectiveLoaded.height : 0, Boolean(fullBody), controlsInset, 440, player.headRectangle, reserveSpeechSpace, compactSideBySide, topInset);
   const headRect = validHeadRectangle(player.headRectangle) ? player.headRectangle : {x:.38, y:.05, width:.24, height:.16};
   const topBound = Math.max(0, topInset);
   const stageAvailable = Math.max(0, size.height - controlsInset);

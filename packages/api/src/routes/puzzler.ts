@@ -48,9 +48,18 @@ export function createPuzzlerRoutes(db: DrizzleDB) {
   app.get("/api/puzzler/:id/assets/:assetId", async c => {
     c.header("Cache-Control", "private, no-store");
     requestedAudience(c);
+    const expectedSha256 = c.req.query("sha256");
+    if (expectedSha256 !== undefined && !/^sha256:[a-f0-9]{64}$/.test(expectedSha256)) {
+      throw new PuzzlerError("Invalid asset digest", 400);
+    }
     const game = await resolvePuzzlerGame(db, c.req.param("id"));
     await readMatchSceneManifest(db, game.id);
-    const { bytes, mimeType } = await readPuzzlerMedia(db, game.id, c.req.param("assetId"));
+    const { bytes, mimeType } = await readPuzzlerMedia(
+      db,
+      game.id,
+      c.req.param("assetId"),
+      expectedSha256 ? { expectedSha256 } : undefined,
+    );
     return new Response(bytes, { headers: { "Content-Type": mimeType, "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" } });
   });
   app.get("/api/puzzler/:id/:resource", async c => {

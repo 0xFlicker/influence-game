@@ -28,7 +28,7 @@ export function SampledStageProvider({
   children,
 }: {
   value: SampledStage;
-  children: ReactNode;
+  children?: ReactNode;
 }) {
   return (
     <SampledStageContext.Provider value={value}>

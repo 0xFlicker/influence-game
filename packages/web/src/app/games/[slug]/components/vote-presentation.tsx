@@ -13,6 +13,24 @@ import { SILENT_BALLOT_DURATION_MS, VOTE_LEDGER_HEIGHT, votePresentationTiming }
 import type { SceneFrame } from "./visual-scene-layout";
 import backdropStyles from "./stage-backdrop.module.css";
 
+/**
+ * Measure `element` in `root`'s untransformed logical CSS pixel space so
+ * ancestor transforms (such as Studio's scaled Remotion `<Player>`) do not
+ * double-scale absolute overlays positioned inside `root`.
+ */
+export function measureRelativeStageRect(root: HTMLElement, element: Element): SceneFrame {
+  const origin = root.getBoundingClientRect();
+  const box = element.getBoundingClientRect();
+  const scaleX = root.clientWidth > 0 && origin.width > 0 ? origin.width / root.clientWidth : 1;
+  const scaleY = root.clientHeight > 0 && origin.height > 0 ? origin.height / root.clientHeight : 1;
+  return {
+    left: (box.left - origin.left) / scaleX,
+    top: (box.top - origin.top) / scaleY,
+    width: box.width / scaleX,
+    height: box.height / scaleY,
+  };
+}
+
 export function VotePresentation({ beat, ledger, roster, elapsedMs, controlsInset = 0, silent = false, hideSpeech = false, staticSpeech = true, onImageReady, ...props }: {
   beat: Extract<VisualPresentationBeat, { kind: "portrait" }>;
   ledger: VoteLedgerState;
@@ -72,22 +90,20 @@ export function VotePresentation({ beat, ledger, roster, elapsedMs, controlsInse
     const image = root?.querySelector<HTMLImageElement>("[data-solo-portrait]");
     const destination = root?.querySelector<HTMLElement>('[data-ledger-current="true"] [data-voter-portrait]');
     if (!root || !image || !destination) return;
-    const observer = new ResizeObserver(() => {
-      const origin = root.getBoundingClientRect();
-      const rect = (element: Element): SceneFrame => {
-        const box = element.getBoundingClientRect();
-        return { left: box.left - origin.left, top: box.top - origin.top, width: box.width, height: box.height };
-      };
-      const from = rect(image), to = rect(destination);
-      if (from.width <= 0 || to.width <= 0) return;
+    const measure = () => {
+      const from = measureRelativeStageRect(root, image);
+      const to = measureRelativeStageRect(root, destination);
+      if (from.width <= 0 || from.height <= 0 || to.width <= 0 || to.height <= 0) return;
       const next = { key: beat.speech.id, source: image.getAttribute("src") ?? image.src, from, to };
       setFlight(previous => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
-    });
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
     observer.observe(root);
     observer.observe(image);
     observer.observe(destination);
     return () => observer.disconnect();
-  }, [revealed, beat.speech.id, imageSource, ledgerLayout.scale, ledgerLayout.top]);
+  }, [revealed, beat.speech.id, imageSource, ledgerLayout.scale, ledgerLayout.top, ledgerTop, topInset, controlsInset, ledger.current.voterId]);
   const votes = revealed ? ledger.votes : ledger.votes.slice(0, -1);
   const portrait = resolveAgentAvatarUrl(beat.player.avatarUrl, beat.player.persona, beat.player.name, beat.player.personaKey);
   const blend = Math.max(0, Math.min(1, (progress - .65) / .25));

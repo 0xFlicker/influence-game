@@ -1,3 +1,6 @@
+import type { CanonicalPresentationCueIR } from "@influence/engine/presentation-ir";
+import { withCanonicalIR } from "./presentation-ir";
+import { buildPuzzlerExportCues } from "../../components/games/puzzler/puzzler-cues";
 import {werewolfOpening, type WerewolfOpeningCue} from "../../components/games/werewolf/werewolf-opening";
 import {
   werewolfCues,
@@ -42,6 +45,8 @@ import type {
   PresentationCue,
 } from "../../app/games/[slug]/components/types";
 import type { AcceptedVisualScene } from "@influence/engine/visual-mode";
+import type { SceneMoment } from "@influence/engine/competitions/scene";
+import type { PuzzlerCastMember } from "../puzzler-api";
 import type { MusicSection } from "../../components/watch/watch-music";
 import { compileSafetyBounceLobbyLookup } from "../../app/games/[slug]/components/safety-bounce-scene-model";
 import type { ReplaySource } from "./source";
@@ -50,10 +55,12 @@ import {composeInfluencePresentation, influenceCastArt} from "../../app/games/[s
 import {influenceMusic} from "../../app/games/[slug]/components/influence-music";
 import type {InfluenceOpeningCue} from "../../app/games/[slug]/components/types";
 
+export type PuzzlerBoardMode = "auto" | "show" | "hide";
+
 export type ExportPicture =
   | {
       kind: "thinking";
-      gameKind: "influence" | "werewolf";
+      gameKind: "influence" | "werewolf" | "puzzler";
       actor: Extract<VisualPresentationBeat, {kind: "portrait"}>["player"];
       roleLabel?: string;
       scene: AcceptedVisualScene | null;
@@ -83,6 +90,15 @@ export type ExportPicture =
       rooms: AcceptedVisualScene[];
       roster: (FormatPresentationRosterPlayer & {fullBodyReferenceUrl?:string;headRectangle?:import("@influence/engine/character-portrait").HeadRectangle})[];
       ledger: VoteLedgerState | null;
+    }
+  | {
+      kind: "puzzler";
+      gameId: string;
+      moment: SceneMoment;
+      seats: PuzzlerCastMember[];
+      backgroundUrl?: string;
+      boardMode: PuzzlerBoardMode;
+      thoughtOnly?: boolean;
     };
 export interface ExportCue {
   /** Canonical room framing survives an editorial cut without omitted dialogue. */
@@ -97,6 +113,7 @@ export interface ExportCue {
   source:
     | {kind: "opening"}
     | { kind: "werewolf"; cursor: number }
+    | { kind: "puzzler"; momentId: string; ordinal: number }
     | {
         kind: "influence";
         eventSequence: number | null;
@@ -114,6 +131,8 @@ export interface ExportCue {
   } | null;
   music: MusicSection | null;
   alignment?: import("./speech").SpeechAlignment[];
+  /** Canonical Presentation & Cue IR shared across Viewer, Studio, and Exports. */
+  ir?: CanonicalPresentationCueIR;
 }
 
 export function buildExportCues(source: ReplaySource, options: {werewolfCatalogVersion?: 1 | 2 | 3} = {}): ExportCue[] {
@@ -164,7 +183,10 @@ export function buildExportCues(source: ReplaySource, options: {werewolfCatalogV
           : null,
         music: werewolfMusic(cue.moment),
       };
-    })];
+    })].map(withCanonicalIR);
+  }
+  if (source.kind === "puzzler") {
+    return buildPuzzlerExportCues(source.puzzlerSource, { thinking: false });
   }
   const { game, messages, frames, visual } = source;
   const scenes = buildStoryScenes(messages);
@@ -308,5 +330,5 @@ export function buildExportCues(source: ReplaySource, options: {werewolfCatalogV
       music: influenceMusic(game.id, winners[index] ?? cue, message),
     });
   }
-  return result;
+  return result.map(withCanonicalIR);
 }

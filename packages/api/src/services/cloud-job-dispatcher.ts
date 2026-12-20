@@ -22,7 +22,7 @@ export type GameLaunchTrigger =
   | "retrospective_resume"
   | "exact_launch";
 
-export const puzzlerLibraryJobKinds = ["puzzler_portable_package", "puzzler_build", "puzzler_presentation_feedback", "puzzler_replay"] as const;
+export const puzzlerLibraryJobKinds = ["puzzler_portable_package", "puzzler_build", "puzzler_replay"] as const;
 export type PuzzlerLibraryJobKind = (typeof puzzlerLibraryJobKinds)[number];
 export function isPuzzlerLibraryJob(kind: string): kind is PuzzlerLibraryJobKind {
   return puzzlerLibraryJobKinds.some(value => value === kind);
@@ -36,10 +36,12 @@ export type AsyncJobKind =
   | "character_cutout_dispatch"
   | "visual_repair"
   | "audio_track"
+  | "audio_clip_retake"
   | "agent_screening"
   | "championship_artwork"
   | "account_deletion"
   | "conversion_delivery"
+  | "render_prepare"
   | "render_dispatch"
   | "agent_visual_update"
   | "avatar_generation"

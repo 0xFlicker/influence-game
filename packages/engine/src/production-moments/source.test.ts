@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
-import { buildInfluenceProductionSources, type InfluenceProductionFrame } from "./influence-source";
+import {
+  buildInfluenceProductionSources,
+  isInfluenceProductionStoryDialogue,
+  type InfluenceProductionFrame,
+} from "./influence-source";
 import { buildWerewolfProductionSources } from "./werewolf-source";
 import { assembleProductionCatalog, selectProductionMoments } from "./index";
 import { createFormatKernelViewerScenario } from "../fixtures/format-kernel-viewer";
@@ -173,4 +177,104 @@ test("Werewolf source keeps each released thought and never serializes Mystery p
   expect(JSON.stringify(publicSources)).not.toContain("SECRET_THINKING");
   expect(publicSources.some(s => s.kind === "werewolf-action" || s.kind === "werewolf-event" && s.entry.kind === "pack_vote")).toBe(false);
   expect(() => buildWerewolfProductionSources({ gameId: "source-inventory", audience: "omniscient", moments: watch.moments, provenance: [], thoughts: [], opening: true })).toThrow("lacks accepted provenance");
+});
+
+test("Influence chapters derive strictly from canonical coordinates and curated Diary Room highlights carry DIARY_ROOM chapters while raw diary rows stay excluded", () => {
+  const players = [{ id: "atlas", name: "Atlas" }, { id: "lyra", name: "Lyra" }];
+  const frames: InfluenceProductionFrame[] = [
+    { sequence: 1, timestamp: 10, round: 1, phase: "LOBBY", players },
+    { sequence: 2, timestamp: 20, round: 3, phase: "FORMAT_MINGLE", players },
+    { sequence: 3, timestamp: 30, round: 3, phase: "DIARY_ROOM", players },
+    { sequence: 4, timestamp: 40, round: 4, phase: "LOBBY", players },
+  ];
+  const transcripts = [
+    { id: 1, timestamp: 11, round: 1, phase: "LOBBY", scope: "public", speakerPlayerId: "atlas", fromPlayerId: "atlas", firstDurableEventSequence: 1 },
+    { id: 2, timestamp: 21, round: 3, phase: "FORMAT_MINGLE", scope: "mingle", roomId: 2, speakerPlayerId: "atlas", fromPlayerId: "atlas", firstDurableEventSequence: 2 },
+    { id: 3, timestamp: 22, round: 3, phase: "FORMAT_MINGLE", scope: "huddle", speakerPlayerId: "lyra", fromPlayerId: "lyra", firstDurableEventSequence: 2,
+      allianceSession: { sessionId: "hud-r3", allianceId: "al-1", allianceName: "Night Shift", memberIds: ["atlas", "lyra"] } },
+    { id: 4, timestamp: 25, round: 3, phase: "FORMAT_MINGLE", scope: "system", dialogueKind: "house_summary", speakerPlayerId: null, fromPlayerId: null, firstDurableEventSequence: 2 },
+    { id: 5, timestamp: 31, round: 3, phase: "DIARY_ROOM", scope: "system", dialogueKind: "system_announcement", speakerPlayerId: null, fromPlayerId: null, firstDurableEventSequence: 3,
+      diaryHighlight: { highlightId: "diary:3:FORMAT_MINGLE:atlas:1", role: "question" as const, playerId: "atlas", precedingPhase: Phase.FORMAT_MINGLE, exchangeIndex: 1 } },
+    { id: 6, timestamp: 32, round: 3, phase: "DIARY_ROOM", scope: "system", dialogueKind: "system_announcement", speakerPlayerId: "atlas", fromPlayerId: "atlas", thinking: "My real target is Lyra.", firstDurableEventSequence: 3,
+      diaryHighlight: { highlightId: "diary:3:FORMAT_MINGLE:atlas:1", role: "answer" as const, playerId: "atlas", precedingPhase: Phase.FORMAT_MINGLE, exchangeIndex: 1 } },
+    { id: 7, timestamp: 33, round: 3, phase: "DIARY_ROOM", scope: "diary", speakerPlayerId: "lyra", fromPlayerId: "lyra", firstDurableEventSequence: 3 },
+    { id: 8, timestamp: 41, round: 4, phase: "LOBBY", scope: "public", speakerPlayerId: "lyra", fromPlayerId: "lyra", firstDurableEventSequence: 4 },
+  ];
+  expect(isInfluenceProductionStoryDialogue(transcripts[4]!)).toBe(true);
+  expect(isInfluenceProductionStoryDialogue(transcripts[5]!)).toBe(true);
+  expect(isInfluenceProductionStoryDialogue(transcripts[6]!)).toBe(false);
+
+  const currentSources = buildInfluenceProductionSources({ gameId: "g-chap", gameKernel: "format", transcripts, frames });
+  const currentCatalog = assembleProductionCatalog({ gameId: "g-chap", gameKind: "influence", audience: "public", sources: currentSources });
+
+  const legacySources = buildInfluenceProductionSources({ gameId: "g-chap", gameKernel: "format", transcripts, frames, includeChapters: false });
+  const legacyCatalog = assembleProductionCatalog({ gameId: "g-chap", gameKind: "influence", audience: "public", sources: legacySources });
+
+  // Full cuts and moment IDs are 100% identical to v11 (only canonical chapter metadata is added on v12).
+  expect(currentCatalog.moments.map(m => m.id)).toEqual(legacyCatalog.moments.map(m => m.id));
+  expect(legacyCatalog.moments.every(m => m.chapter === undefined)).toBe(true);
+  expect(currentCatalog.moments.some(m => m.source.kind === "influence-transcript" && m.source.transcriptId === "7")).toBe(false);
+
+  // Curated Diary Room Question -> scene (no actorId), Answer -> speech (actorId) + thinking.
+  const diaryQuestion = currentCatalog.moments.find(m => m.source.kind === "influence-transcript" && m.source.transcriptId === "5")!;
+  const diaryAnswer = currentCatalog.moments.find(m => m.source.kind === "influence-transcript" && m.source.transcriptId === "6" && m.kind === "speech")!;
+  const diaryThought = currentCatalog.moments.find(m => m.source.kind === "influence-transcript" && m.source.transcriptId === "6" && m.kind === "thinking")!;
+  expect(diaryQuestion).toMatchObject({ kind: "scene", defaultIncluded: true });
+  expect(diaryQuestion.actorId).toBeUndefined();
+  expect(diaryAnswer).toMatchObject({ kind: "speech", actorId: "atlas", defaultIncluded: true });
+  expect(diaryThought).toMatchObject({ kind: "thinking", actorId: "atlas", defaultIncluded: true });
+
+  // Canonical chapter coordinates are populated accurately across rooms, huddles, and diary.
+  const roomMoment = currentCatalog.moments.find(m => m.source.kind === "influence-transcript" && m.source.transcriptId === "2")!;
+  const huddleMoment = currentCatalog.moments.find(m => m.source.kind === "influence-transcript" && m.source.transcriptId === "3")!;
+  expect(roomMoment.chapter).toEqual({ unit: "round", index: 3, phase: "FORMAT_MINGLE", roomId: "2", label: "Round 3 · Mingle · Room 2" });
+  expect(huddleMoment.chapter).toEqual({ unit: "round", index: 3, phase: "FORMAT_MINGLE", huddleSessionId: "hud-r3", label: "Round 3 · Mingle · Night Shift" });
+  expect(diaryAnswer.chapter).toEqual({ unit: "round", index: 3, phase: "DIARY_ROOM", label: "Round 3 · Diary Room" });
+
+  // Scoped recipe for Round 3 Mingle + Round 3 Diary selects the exact requested cut.
+  const r3Cut = selectProductionMoments(currentCatalog, {
+    mode: "recipe",
+    thinking: true,
+    base: "full",
+    policies: { thinking: { mode: "all" } },
+    scopes: [{ unit: "round", index: 3, phase: "FORMAT_MINGLE" }, { unit: "round", index: 3, phase: "DIARY_ROOM" }],
+  });
+  expect(r3Cut.some(m => m.id === diaryQuestion.id)).toBe(true);
+  expect(r3Cut.some(m => m.id === diaryAnswer.id)).toBe(true);
+  expect(r3Cut.some(m => m.id === diaryThought.id)).toBe(true);
+  expect(r3Cut.every(m => m.chapter?.index === 3)).toBe(true);
+});
+
+test("Werewolf chapters derive from canonical day, phase, chapterId, and sceneId and support scoped recipes", async () => {
+  const events = await completedWerewolfResultsFixture("village", "wolf-chapters");
+  const window = projectWerewolfWatch(events, "omniscient");
+  const provenance = projectWerewolfProductionProvenance(events, "omniscient");
+  const thoughts = werewolfThinkingActions(events, 99999).flatMap(row =>
+    row.event.payload.decision.kind === "target"
+      ? [{ eventSequence: row.event.sequence, cursor: row.cursor, day: row.day, actorId: row.event.payload.actorId, action: row.event.payload.action, thinking: row.event.payload.decision.thinking }]
+      : []);
+  const sources = buildWerewolfProductionSources({ gameId: window.gameId, audience: "omniscient", moments: window.moments, provenance, thoughts, opening: true });
+  const catalog = assembleProductionCatalog({ gameId: window.gameId, gameKind: "werewolf", audience: "omniscient", sources });
+  const legacySources = buildWerewolfProductionSources({ gameId: window.gameId, audience: "omniscient", moments: window.moments, provenance, thoughts, opening: true, includeChapters: false });
+  const legacyCatalog = assembleProductionCatalog({ gameId: window.gameId, gameKind: "werewolf", audience: "omniscient", sources: legacySources });
+
+  expect(catalog.moments.map(m => m.id)).toEqual(legacyCatalog.moments.map(m => m.id));
+  expect(legacyCatalog.moments.every(m => m.chapter === undefined)).toBe(true);
+  expect(catalog.moments.every(m => m.chapter?.unit === "day")).toBe(true);
+  expect(catalog.moments[0]!.chapter).toEqual({ unit: "day", index: 0, phase: "opening", label: "Opening" });
+  expect(catalog.moments.some(m => m.chapter?.phase === "introduction" && m.chapter.index === 0)).toBe(true);
+  expect(catalog.moments.some(m => m.chapter?.phase === "night" && m.chapter.index === 1)).toBe(true);
+  expect(catalog.moments.some(m => m.chapter?.phase === "vote" && m.chapter.index === 1)).toBe(true);
+  expect(catalog.moments.find(m => m.kind === "result")?.chapter).toMatchObject({ unit: "day", phase: "ending", label: "Ending" });
+  expect(catalog.moments.filter(m => m.purpose === "retrospective").every(m => m.chapter?.phase === "retrospective")).toBe(true);
+
+  const night1Cut = selectProductionMoments(catalog, {
+    mode: "recipe",
+    thinking: true,
+    base: "full",
+    policies: {},
+    scopes: [{ unit: "day", index: 1, phase: "night" }],
+  });
+  expect(night1Cut.length).toBeGreaterThan(0);
+  expect(night1Cut.every(m => m.chapter?.unit === "day" && m.chapter.index === 1 && m.chapter.phase === "night")).toBe(true);
 });

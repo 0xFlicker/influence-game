@@ -2,7 +2,7 @@ import { HouseInspectionError } from "./house-game-access.js";
 export interface HouseCursor {
   version: 1;
   gameId: string;
-  gameKind: "influence" | "werewolf";
+  gameKind: "influence" | "werewolf" | "puzzler";
   audience: "public" | "mystery" | "omniscient";
   lane: "history" | "thinking";
   after: number[];

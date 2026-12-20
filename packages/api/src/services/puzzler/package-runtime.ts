@@ -16,7 +16,17 @@ import { puzzlerCharacterContext, type PuzzlerCharacter } from "./character";
 
 type DB = Pick<DrizzleDB, "select">;
 export type SceneManifest = CompetitionManifest & { game: CompetitionGameConfiguration; presentation: ScenePresentationManifest };
-export interface PackageMatchInput { sdk: 3; purpose: "play" | "qualification"; initialize: PackageInput; seats: PuzzlerSeat[]; maxProviderCostUsd?: number; checkDigest?: string }
+export type PuzzlerReasoningEffort = "low" | "medium" | "high";
+export interface PackageMatchInput {
+  sdk: 3;
+  purpose: "play" | "qualification";
+  initialize: PackageInput;
+  seats: PuzzlerSeat[];
+  maxProviderCostUsd?: number;
+  reasoningEffort?: PuzzlerReasoningEffort;
+  fallbackModel?: string;
+  checkDigest?: string;
+}
 /** One installed artifact per owner lease. Every call still runs in a new sandbox. */
 export interface PackageRun {
   db: DrizzleDB;
@@ -175,7 +185,12 @@ export function packagePlanAtReadCount(plan: PackageDecisionPlan, queryCount: nu
   return { ...plan, queryCount, schema: lookupSchema(plan.actionSchema, plan.tools, queryCount) };
 }
 
-export async function preparePackageDecision(run: PackageRun): Promise<PackageDecisionPlan | null> {
+export interface PreparedPackageStep {
+  readonly plan: PackageDecisionPlan;
+  readonly baseHead: number;
+}
+
+export async function preparePackageStep(run: PackageRun): Promise<PreparedPackageStep | null> {
   const { db, gameId, epoch, artifact } = run;
   let loaded = await loadPackageMatch(db, gameId, run.input);
   if (loaded.row.status === "completed") return null;
@@ -244,7 +259,7 @@ export async function preparePackageDecision(run: PackageRun): Promise<PackageDe
     if (saved) {
       const plan = await readJson(saved.plan) as PackageDecisionPlan;
       if (canonicalDigest(plan) !== saved.inputHash) throw new Error("Stored decision plan lost its binding");
-      return plan;
+      return { plan, baseHead: saved.baseHead };
     }
     const audience = { kind: "seat" as const, playerId: actorId };
     const observed = await callPackage<PackageObservation>(artifact, "observe", { state, audience, events: [] });
@@ -253,7 +268,7 @@ export async function preparePackageDecision(run: PackageRun): Promise<PackageDe
     const authored = await callPackage<{ kind: "context"; value: CompetitionContext }>(artifact, "compose_context", { kind: "context", ...contextInput });
     if (authored.kind !== "context") throw new Error("Package context operation returned a different variant");
     const boardImage = role === "action" && observed.board && await freezePackageBoardImage(observed.board, input.initialize.roster);
-    const { context, character } = puzzlerCharacterContext(authored.value, actorId, input.seats);
+    const { context, character } = puzzlerCharacterContext(authored.value, actorId, input.seats, input.initialize.commission);
     const plan: PackageDecisionPlan = { sdk: 3, slot, actorId, opportunityId, kind: role, input: contextInput, context,
       tools, actionSchema, schema: lookupSchema(actionSchema, tools, 0), queryCount: 0, ...(boardImage && { boardImage }), ...(character && { character }) };
     const inputHash = canonicalDigest(plan);
@@ -263,11 +278,16 @@ export async function preparePackageDecision(run: PackageRun): Promise<PackageDe
       await tx.insert(schema.puzzlerTurns).values({ gameId, slot, baseHead: row.head, inputHash, plan: stored, status: "prepared" }).onConflictDoNothing();
       const [turn] = await tx.select().from(schema.puzzlerTurns).where(and(eq(schema.puzzlerTurns.gameId, gameId), eq(schema.puzzlerTurns.slot, slot)));
       if (turn?.inputHash !== inputHash) throw new Error("A prepared turn changed before dispatch");
-      return plan;
+      return { plan, baseHead: turn.baseHead };
     });
     return accepted;
   }
   throw new Error("Package advanced too many automatic steps without a decision");
+}
+
+export async function preparePackageDecision(run: PackageRun): Promise<PackageDecisionPlan | null> {
+  const step = await preparePackageStep(run);
+  return step ? step.plan : null;
 }
 
 export function isPackageLookup(value: unknown): value is LookupDecision {
@@ -308,7 +328,7 @@ export async function validatePackageDecision(run: PackageRun, plan: PackageDeci
   await evaluatePackageDecision(artifact, checkpoint, plan, candidate);
 }
 
-export async function submitPackageDecision(run: PackageRun, original: PackageDecisionPlan, candidate: unknown) {
+export async function submitPackageDecision(run: PackageRun, original: PackageDecisionPlan, candidate: unknown, thinking?: string) {
   const { db, gameId, epoch, artifact } = run;
   const { row, input, checkpoint } = await loadPackageMatch(db, gameId, run.input);
   const slot = original.slot, inputHash = canonicalDigest(original);
@@ -344,7 +364,12 @@ export async function submitPackageDecision(run: PackageRun, original: PackageDe
     return;
   }
   const identity = { slot, inputHash, candidateHash };
-  if (await captureDecision(db, gameId, epoch, row.head, identity, await verifiedJson({ candidate, inputHash }))) return;
+  const trimmedThinking = typeof thinking === "string" && thinking.trim().length > 0 ? thinking.trim() : undefined;
+  if (await captureDecision(db, gameId, epoch, row.head, identity, await verifiedJson({
+    candidate,
+    inputHash,
+    ...(trimmedThinking && { thinking: trimmedThinking }),
+  }))) return;
   if (accepted.kind === "speech") {
     await commit(db, gameId, epoch, row.head, { ...checkpoint, director: accepted.director }, { kind: "communication", operation: "contribute", input: accepted.submission }, identity);
   } else {

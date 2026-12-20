@@ -6,7 +6,7 @@ import { unzipSync, strFromU8 } from "fflate";
 export function hostedTransport(drafts: unknown[]) {
   const workspaces: {
     id: string; brief: Record<string, unknown>; files: string[]; instructions: string;
-    example?: unknown; presenter?: string;
+    example?: unknown; matchReview?: unknown; presenter?: string;
   }[] = [];
   const messages: { session: string; key: string | null; body: string }[] = [];
   const closed: string[] = [];
@@ -32,6 +32,7 @@ export function hostedTransport(drafts: unknown[]) {
       const session = {
         id: "session_" + workspaces.length, brief, files: Object.keys(project), instructions: agent.instructions,
         example: project["example.json"] ? JSON.parse(strFromU8(project["example.json"])) : undefined,
+        matchReview: project["match-review.json"] ? JSON.parse(strFromU8(project["match-review.json"])) : undefined,
         presenter: manifest ? strFromU8(project["source/" + manifest.entries.presentation]!) : undefined,
       };
       workspaces.push(session);
@@ -43,6 +44,9 @@ export function hostedTransport(drafts: unknown[]) {
       return Response.json({ deleted: true });
     }
     if (!kind) return Response.json({ status: "idle", agent: { model: "gpt-6.1-terra" }, spend_control: { consumed: null } });
+    if (kind === "events" && req.method === "GET") {
+      return new Response("", { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    }
     if (kind === "events") {
       messages.push({ session: id, key: req.headers.get("Idempotency-Key"), body: await req.text() });
       const turn = { id: "turn_" + messages.length, session_id: id, status: "completed",
@@ -53,6 +57,7 @@ export function hostedTransport(drafts: unknown[]) {
     }
     const turn = turns.get(id);
     if (kind === "turns") return turn && url.searchParams.get("after") !== turn.id ? page(turn) : page();
+    if (kind === "items" || kind === "traces") return page();
     if (turn && kind === "artifacts") {
       if (!results.has(turn.id) || results.get(turn.id) === undefined) return page();
       if (artifact) return Response.json(results.get(artifact));

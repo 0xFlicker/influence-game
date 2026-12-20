@@ -2128,7 +2128,7 @@ describe("MCP OAuth routes", () => {
     const reader = await obtain("competitions:read"), editor = await obtain(grant);
     const { createRecordedGame, updatedDraft } = await import("./puzzler-presenter-fixture");
     const { hostedTransport } = await import("./puzzler-codex-fixture");
-    const { runFeedbackJob } = await import("../services/puzzler/feedback");
+    const { runAuthorBuild } = await import("../services/competitions/authoring/build-worker");
     const { source, draft } = await createRecordedGame(db, userId);
     const rpc = (bearer: string, method: string, params?: object) => app.request("/mcp", {
       method: "POST", headers: { Authorization: "Bearer " + bearer, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
@@ -2154,7 +2154,7 @@ describe("MCP OAuth routes", () => {
     const target = { versionRef, recordingRef };
     const feedback = { ...target, requestId: "first", momentId: source.moments[0]!.id, baseRevision: "original", feedback: "Show the token count." };
     expect((await call(reader, "submit_puzzler_feedback", feedback)).error).toMatchObject({ message: "Unknown or unauthorized MCP tool" });
-    expect(await db.select().from(schema.puzzlerPresentationFeedback)).toHaveLength(0);
+    expect(await db.select().from(schema.competitionBuilds)).toHaveLength(0);
     const originalFetch = globalThis.fetch;
     const previousKey = process.env.OPENAI_API_KEY;
     try {
@@ -2164,9 +2164,9 @@ describe("MCP OAuth routes", () => {
         hosted.respond(url instanceof Request ? url : new Request(String(url), options)),
         { preconnect: originalFetch.preconnect });
       const submitted = (await call(editor, "submit_puzzler_feedback", feedback)).result?.structuredContent;
-      expect(submitted).toMatchObject({ status: "queued", momentId: feedback.momentId });
+      expect(submitted).toMatchObject({ status: "running", momentId: feedback.momentId });
       expect((await call(editor, "submit_puzzler_feedback", feedback)).result?.structuredContent).toEqual(submitted);
-      expect(await runFeedbackJob(db)).toBe(true);
+      expect(await runAuthorBuild(db)).toBe(true);
     } finally {
       globalThis.fetch = originalFetch;
       restoreOptionalEnv("OPENAI_API_KEY", previousKey);

@@ -1,3 +1,5 @@
+import {BUILTIN_HOUSE_IMAGE_DIMENSIONS} from "../../lib/builtin-house-images";
+import {usePreviewAssetSnapshot} from "./preview-asset-context";
 import {RoomBackdrop} from "../../app/games/[slug]/components/stage-backdrop";
 import {publicMediaDeliveryView} from "../../lib/public-media-delivery";
 import {usePublicMediaDelivery} from "../../lib/public-media-delivery-context";
@@ -25,6 +27,8 @@ import {
 } from "remotion";
 import { WerewolfContentFrame, WerewolfHouseLayout } from "../../components/games/werewolf/werewolf-watch-stage";
 import {WerewolfTransformationStage} from "../../components/games/werewolf/werewolf-transformation-stage";
+import { PuzzlerStage } from "../../components/games/puzzler/puzzler-stage";
+import { resolveExportCueIR } from "../../lib/replay-export/presentation-ir";
 import { VisualPresentationFrame, extractEliminationCardSpec, hasInlineHouseMessage, presentationBeatOwnsBackdrop } from "../../app/games/[slug]/components/visual-presentation";
 import { EliminationOverlayCard } from "../../app/games/[slug]/components/elimination-stage";
 import { eliminationHandoffOpacity } from "../../components/watch/stage-dissolve";
@@ -59,6 +63,75 @@ function sceneFor(cue?: ExportCue) {
       ? beat.scene ?? null
       : null;
 }
+function isPrivateProductionMediaUrl(url: string): boolean {
+  if (!url || url.startsWith("blob:") || url.startsWith("data:") || url.startsWith("assets/")) return false;
+  try {
+    const origin = typeof window !== "undefined" && window.location?.origin ? window.location.origin : "http://localhost";
+    const pathname = new URL(url, origin).pathname;
+    return pathname.startsWith("/api/admin/production/") || pathname.startsWith("/api/puzzler/");
+  } catch {
+    return false;
+  }
+}
+
+function buildPreviewUrlLookup(assets: ReplayManifest["assets"]): Map<string, string> {
+  const lookup = new Map<string, string>();
+  const origin = typeof window !== "undefined" && window.location?.origin ? window.location.origin : "http://localhost";
+  for (const [key, asset] of Object.entries(assets)) {
+    if (!asset?.path || asset.path === key || isPrivateProductionMediaUrl(asset.path)) continue;
+    lookup.set(key, asset.path);
+    if (isPrivateProductionMediaUrl(key)) {
+      try {
+        const parsed = new URL(key, origin);
+        lookup.set(`${parsed.pathname}${parsed.search}`, asset.path);
+      } catch {
+        // Ignore unparseable keys; exact match still applies.
+      }
+    }
+  }
+  return lookup;
+}
+
+function substitutePreviewUrls<T>(value: T, lookup: ReadonlyMap<string, string>): T {
+  if (!lookup.size) return value;
+  const origin = typeof window !== "undefined" && window.location?.origin ? window.location.origin : "http://localhost";
+  const walk = (item: unknown): unknown => {
+    if (typeof item === "string") {
+      const direct = lookup.get(item);
+      if (direct) return direct;
+      if (isPrivateProductionMediaUrl(item)) {
+        try {
+          const parsed = new URL(item, origin);
+          return lookup.get(`${parsed.pathname}${parsed.search}`) ?? item;
+        } catch {
+          return item;
+        }
+      }
+      return item;
+    }
+    if (Array.isArray(item)) return item.map(walk);
+    if (item && typeof item === "object") {
+      return Object.fromEntries(Object.entries(item).map(([k, v]) => [k, walk(v)]));
+    }
+    return item;
+  };
+  return walk(value) as T;
+}
+
+function hasUnresolvedPrivateMedia(value: unknown, key = "", parent = ""): boolean {
+  if (typeof value === "string") {
+    if ((/url$|^src$/i.test(key) || /wolfForms|portraits|fullBodies|fullBodyReferences/.test(parent)) && isPrivateProductionMediaUrl(value)) {
+      return true;
+    }
+    return false;
+  }
+  if (Array.isArray(value)) return value.some((child) => hasUnresolvedPrivateMedia(child, key, parent));
+  if (value && typeof value === "object") {
+    return Object.entries(value).some(([name, child]) => hasUnresolvedPrivateMedia(child, name, key));
+  }
+  return false;
+}
+
 /** All URL-bearing data is local to the verified bundle before Chromium starts. */
 function localize<T>(value: T): T {
   return JSON.parse(JSON.stringify(value), (_key, item: unknown) =>
@@ -112,98 +185,175 @@ export function ReplayFrame({
     [capture],
   );
   const captureLayout = useMemo(() => capture.add.bind(capture), [capture]);
-  const index = cueIndexAt(data.timeline, timeMs),
-    cue = data.cues[index]!;
+  const livePreviewAssets = usePreviewAssetSnapshot(preview);
+  const effectivePreviewAssets = useMemo(() => {
+    if (!preview || livePreviewAssets.version === 0) return data.assets;
+    return { ...data.assets, ...livePreviewAssets.assets };
+  }, [preview, data.assets, livePreviewAssets]);
+  const previewUrls = useMemo(
+    () => (preview ? buildPreviewUrlLookup(effectivePreviewAssets) : new Map<string, string>()),
+    [preview, effectivePreviewAssets],
+  );
+  const index = cueIndexAt(data.timeline, timeMs);
+  const rawCue = data.cues[index]!;
+  const rawPrevious = data.cues[index - 1];
+  const cue = useMemo(() => (preview ? substitutePreviewUrls(rawCue, previewUrls) : rawCue), [preview, rawCue, previewUrls]);
+  const previous = useMemo(() => (preview && rawPrevious ? substitutePreviewUrls(rawPrevious, previewUrls) : rawPrevious), [preview, rawPrevious, previewUrls]);
+  const effectivePrevious = useMemo(
+    () => (preview && previous && hasUnresolvedPrivateMedia(previous.picture) ? undefined : previous),
+    [preview, previous],
+  );
+  const pendingPrivateMedia = preview && hasUnresolvedPrivateMedia(cue.picture);
   const sample = sampleTiming(data.timeline[index]!, timeMs);
-  const previous = data.cues[index - 1];
   const nextPicture = data.cues[index + 1]?.picture;
   const scene = sceneFor(cue),
-    previousScene = sceneFor(previous);
-  const images = useMemo(
-    () =>
-      Object.fromEntries(
-        Object.values(data.assets)
-          .filter((asset) => asset.mediaType === "image")
-          .map((asset) => [
-            asset.path,
-            { width: asset.width!, height: asset.height! },
-          ]),
-      ),
-    [data],
-  );
-  const picture = cue.picture;
+    previousScene = sceneFor(effectivePrevious);
+  const [retainedStage, setRetainedStage] = useState<{
+    data: ReplayManifest;
+    cueKey: string;
+    cue: ExportCue;
+    previous: ExportCue | undefined;
+    nextPicture: ExportCue["picture"] | undefined;
+    sample: ReturnType<typeof sampleTiming>;
+    scene: ReturnType<typeof sceneFor>;
+    previousScene: ReturnType<typeof sceneFor>;
+    recording: ReplayManifest["timeline"][number]["recording"];
+    timeMs: number;
+    cueStartMs: number;
+  } | null>(null);
   const recording = data.timeline[index]!.recording;
-  const houseAudio = cue.speech?.speakerId === null && recording;
-  const houseWindow = houseAudio ? narrationWindow(timeMs - recording.startMs, recording.durationMs) : null;
+  const cueStartMs = data.timeline[index]!.startMs;
+  if (
+    preview &&
+    !pendingPrivateMedia &&
+    (retainedStage?.data !== data || retainedStage.cueKey !== cue.timing.key)
+  ) {
+    setRetainedStage({
+      data,
+      cueKey: cue.timing.key,
+      cue,
+      previous: effectivePrevious,
+      nextPicture,
+      sample,
+      scene,
+      previousScene,
+      recording,
+      timeMs,
+      cueStartMs,
+    });
+  }
+  const holdingPreviousStage = Boolean(
+    preview && pendingPrivateMedia && retainedStage && retainedStage.data === data,
+  );
+  const displayCue = holdingPreviousStage ? retainedStage!.cue : cue;
+  const displayPrevious = holdingPreviousStage ? retainedStage!.previous : effectivePrevious;
+  const displayNextPicture = holdingPreviousStage ? retainedStage!.nextPicture : nextPicture;
+  const displaySample = holdingPreviousStage ? retainedStage!.sample : sample;
+  const displayScene = holdingPreviousStage ? retainedStage!.scene : scene;
+  const displayPreviousScene = holdingPreviousStage ? retainedStage!.previousScene : previousScene;
+  const displayRecording = holdingPreviousStage ? retainedStage!.recording : recording;
+  const displayTimeMs = holdingPreviousStage ? retainedStage!.timeMs : timeMs;
+  const displayCueStartMs = holdingPreviousStage ? retainedStage!.cueStartMs : cueStartMs;
+  const images = useMemo(() => {
+    const result: Record<string, { width: number; height: number }> = {
+      ...BUILTIN_HOUSE_IMAGE_DIMENSIONS,
+    };
+    const sourceAssets = preview ? effectivePreviewAssets : data.assets;
+    for (const [key, asset] of Object.entries(sourceAssets)) {
+      if (asset.mediaType !== "image" || asset.width === undefined || asset.height === undefined) continue;
+      const dimensions = { width: asset.width, height: asset.height };
+      result[asset.path] = dimensions;
+      if (key !== asset.path) result[key] = dimensions;
+    }
+    return result;
+  }, [data.assets, preview, effectivePreviewAssets]);
+  const picture = displayCue.picture;
+  const displayIr = resolveExportCueIR(displayCue);
+  const cueMomentId = resolveExportCueIR(cue).anchor.momentId ?? cue.momentId;
+  const houseAudio = Boolean(displayIr.speech?.isNarrator && displayRecording);
+  const houseWindow = houseAudio ? narrationWindow(displayTimeMs - displayRecording!.startMs, displayRecording!.durationMs) : null;
   const stage = useRef<HTMLDivElement>(null);
-  const thinkingActor = picture.kind === "werewolf" ? picture.cue.moment.snapshot.players.find(player => player.id === cue.speech?.speakerId) : null;
   useLayoutEffect(() => {
     if (stage.current && picture.kind === "influence")
       samplePresentationEntrances(
         stage.current,
         picture.cue,
-        sample.elapsedMs,
+        displaySample.elapsedMs,
         data.reducedMotion,
       );
-  }, [picture, sample.elapsedMs, data.reducedMotion]);
+  }, [picture, displaySample.elapsedMs, data.reducedMotion]);
   return (
     <AbsoluteFill style={{ background: "black", color: "white" }}>
       <SceneThinkingProvider
         thought={
-          sample.thought
-            ? { ...sample.thought, speaker: picture.kind === "thinking" ? picture.actor.name : thinkingActor?.name ?? cue.speech?.speaker ?? "",
-                roleLabel: picture.kind === "thinking" ? picture.roleLabel : picture.kind === "werewolf" && picture.cue.moment.snapshot.audience === "omniscient" ? thinkingActor?.role ?? undefined : undefined,
-                itemLabels: picture.kind === "werewolf" && picture.cue.moment.snapshot.audience === "omniscient" ? thinkingActor?.items : undefined }
+          displaySample.thought
+            ? {
+                ...displaySample.thought,
+                speaker: displayIr.thinking?.speakerName ?? displayIr.speech?.speakerName ?? "",
+                roleLabel: displayIr.thinking?.roleLabel,
+                itemLabels: displayIr.thinking?.itemLabels ? [...displayIr.thinking.itemLabels] : undefined,
+              }
             : null
         }
       >
         <SampledStageProvider
           value={{
             images,
-            previousScene,
+            previousScene: displayPreviousScene,
             pages: data.pages,
             capturePages: prepare ? capturePages : undefined,
             layouts: data.layouts,
             captureLayout: prepare ? captureLayout : undefined,
-            ...(cue.alignment && cue.speech
+            ...(displayCue.alignment && displayCue.speech
               ? {
                   speech: {
-                    text: cue.speech.text,
-                    alignment: cue.alignment,
+                    text: displayCue.speech.text,
+                    alignment: displayCue.alignment,
                     elapsedMs:
-                      timeMs - (data.timeline[index]!.recording?.startMs ?? 0),
+                      displayTimeMs - (displayRecording?.startMs ?? 0),
                   },
                 }
               : {}),
-            previousSpeaker: exportPreviousSpeaker(cue, previous),
-            continuedActorId: exportContinuedActor(cue, previous),
+            previousSpeaker: exportPreviousSpeaker(displayCue, displayPrevious),
+            continuedActorId: exportContinuedActor(displayCue, displayPrevious),
             firstInScene:
-              !scene ||
-              scene.id !== previousScene?.id ||
-              scene.version !== previousScene.version,
+              !displayScene ||
+              displayScene.id !== displayPreviousScene?.id ||
+              displayScene.version !== displayPreviousScene.version,
           }}
         >
-          <div className="flex h-full min-h-0 flex-col overflow-hidden bg-black" data-composition-frame={preview ? frame : undefined} data-composition-moment={preview ? cue.momentId : undefined}>
-            {picture.kind !== "werewolf-opening" && picture.kind !== "influence-opening" && <div className="z-20 shrink-0 truncate border-b border-white/10 bg-black/80 px-4 py-2 text-xs text-white/60">
-              {cue.label}
+          <div className="flex h-full min-h-0 flex-col overflow-hidden bg-black" data-composition-frame={preview ? frame : undefined} data-composition-moment={preview ? cueMomentId : undefined} data-presentation-anchor={displayIr.anchor.canonicalKey}>
+            {displayIr.chrome.showHeaderBar && <div className="z-20 shrink-0 truncate border-b border-white/10 bg-black/80 px-4 py-2 text-xs text-white/60">
+              {displayIr.chrome.headerLabel}
             </div>}
             <div
               ref={stage}
               data-influence-stage
+              data-scene-loading={pendingPrivateMedia || undefined}
               className="relative isolate flex min-h-0 flex-1 flex-col overflow-hidden"
             >
-              {cue.activeFormatId && <ActiveFormatOverlay formatId={cue.activeFormatId} />}
+              {displayCue.activeFormatId && <ActiveFormatOverlay formatId={displayCue.activeFormatId} />}
               {picture.kind === "influence" && picture.cue.resultsPresentation && !(picture.beat ? presentationBeatOwnsBackdrop(picture.beat) : picture.cue.source === "format" ? formatPresentationOwnsBackdrop(picture.cue, false) : false) && <div className="absolute inset-0 -z-10"><RoomBackdrop source={resultRoom(picture.cue.phase)} resilient /></div>}
-              {picture.kind === "influence-opening" ? <InfluenceOpeningFrame {...picture} elapsedMs={sample.elapsedMs} reduced={data.reducedMotion} video={renderOpeningVideo} /> : picture.kind === "thinking" ? <ThinkingFrame picture={picture} previous={previous} elapsedMs={sample.elapsedMs} reduced={data.reducedMotion} /> : picture.kind === "werewolf-opening" ? <WerewolfOpeningFrame cue={picture.cue} elapsedMs={sample.elapsedMs} reduced={data.reducedMotion} video={renderOpeningVideo} /> : picture.kind === "werewolf" ? (
-                <WerewolfHouseLayout cue={picture.cue} previousCue={previous?.picture.kind === "werewolf" ? previous.picture.cue : undefined} previousScene={previous?.picture.kind === "werewolf" ? previous.picture.scene : null} elapsed={sample.elapsedMs} reduced={data.reducedMotion} narration={houseWindow} logoUrl={staticFile("logo.png")}>
+              {(!pendingPrivateMedia || holdingPreviousStage) && (picture.kind === "influence-opening" ? <InfluenceOpeningFrame {...picture} elapsedMs={displaySample.elapsedMs} reduced={data.reducedMotion} video={renderOpeningVideo} /> : picture.kind === "thinking" ? <ThinkingFrame picture={picture} previous={displayPrevious} elapsedMs={displaySample.elapsedMs} reduced={data.reducedMotion} /> : picture.kind === "werewolf-opening" ? <WerewolfOpeningFrame cue={picture.cue} elapsedMs={displaySample.elapsedMs} reduced={data.reducedMotion} video={renderOpeningVideo} /> : picture.kind === "puzzler" ? (
+                <PuzzlerStage
+                  picture={picture}
+                  previousPicture={displayPrevious?.picture.kind === "puzzler" ? displayPrevious.picture : null}
+                  elapsedMs={displaySample.elapsedMs}
+                  cueElapsedMs={Math.max(0, displayTimeMs - displayCueStartMs)}
+                  durationMs={Math.max(1, displayCue.timing.baseDurationMs)}
+                  reducedMotion={data.reducedMotion}
+                  viewport={{ width: data.width, height: Math.max(200, data.height - 34) }}
+                />
+              ) : picture.kind === "werewolf" ? (
+                <WerewolfHouseLayout cue={picture.cue} previousCue={displayPrevious?.picture.kind === "werewolf" ? displayPrevious.picture.cue : undefined} previousScene={displayPrevious?.picture.kind === "werewolf" ? displayPrevious.picture.scene : null} elapsed={displaySample.elapsedMs} reduced={data.reducedMotion} narration={houseWindow} logoUrl={staticFile("logo.png")}>
                 <WerewolfContentFrame
                   compactResults
                   hideHouseCaption
                   cue={picture.cue}
-                  previousCue={previous?.picture.kind === "werewolf" && !previous.picture.scene ? previous.picture.cue : undefined}
-                  nextCue={nextPicture?.kind === "werewolf" && !nextPicture.scene ? nextPicture.cue : undefined}
+                  previousCue={displayPrevious?.picture.kind === "werewolf" && !displayPrevious.picture.scene ? displayPrevious.picture.cue : undefined}
+                  nextCue={displayNextPicture?.kind === "werewolf" && !displayNextPicture.scene ? displayNextPicture.cue : undefined}
                   scene={picture.scene}
-                  elapsed={sample.elapsedMs}
+                  elapsed={displaySample.elapsedMs}
                   reduced={data.reducedMotion}
                 />
                 </WerewolfHouseLayout>
@@ -214,10 +364,10 @@ export function ReplayFrame({
                   hideHouseNarration={Boolean(houseAudio)}
                   beat={picture.beat}
                   rooms={picture.rooms}
-                  previousBeat={previous?.picture.kind === "influence" ? previous.picture.beat ?? null : null}
-                  previousRooms={previous?.picture.kind === "influence" ? previous.picture.rooms : []}
-                  previousVoteLedger={previous?.picture.kind === "influence" ? previous.picture.ledger ?? null : null}
-                  elapsedMs={sample.elapsedMs}
+                  previousBeat={displayPrevious?.picture.kind === "influence" ? displayPrevious.picture.beat ?? null : null}
+                  previousRooms={displayPrevious?.picture.kind === "influence" ? displayPrevious.picture.rooms : []}
+                  previousVoteLedger={displayPrevious?.picture.kind === "influence" ? displayPrevious.picture.ledger ?? null : null}
+                  elapsedMs={displaySample.elapsedMs}
                   reducedMotion={data.reducedMotion}
                   fullscreen
                   controlsInset={0}
@@ -231,11 +381,11 @@ export function ReplayFrame({
                     cue={picture.cue}
                     roster={picture.roster}
                     currentStateEntry={false}
-                    elapsedMs={sample.elapsedMs}
+                    elapsedMs={displaySample.elapsedMs}
                   />
                 </FitPresentation>
-              ) : null}
-              {picture.kind !== "werewolf" && !(picture.kind === "influence" && (picture.beat?.kind === "alliance-introduction" || picture.beat?.kind === "diary-highlight" || picture.cue.compactEmpower && hasInlineHouseMessage(picture.beat))) && <HouseNarration readable={picture.kind === "influence" && picture.cue.resultsPresentation} text={cue.speech?.text ?? ""} window={houseWindow} logoUrl={staticFile("logo.png")} />}
+              ) : null)}
+              {picture.kind !== "werewolf" && picture.kind !== "puzzler" && !(picture.kind === "influence" && (picture.beat?.kind === "alliance-introduction" || picture.beat?.kind === "diary-highlight" || picture.cue.compactEmpower && hasInlineHouseMessage(picture.beat))) && <HouseNarration readable={picture.kind === "influence" && picture.cue.resultsPresentation} text={displayCue.speech?.text ?? ""} window={houseWindow} logoUrl={staticFile("logo.png")} />}
             </div>
           </div>
         </SampledStageProvider>
@@ -244,6 +394,8 @@ export function ReplayFrame({
         data.audio.clips.map((clip, index) => {
           const placement = placeAudioClip(clip, data.range, data.fps);
           if (!placement) return null;
+          const audioSrc = preview ? (previewUrls.get(clip.asset) ?? effectivePreviewAssets[clip.asset]?.path ?? clip.asset) : clip.asset;
+          if (preview && isPrivateProductionMediaUrl(audioSrc)) return null;
           return (
             <Sequence
               key={index}
@@ -252,7 +404,8 @@ export function ReplayFrame({
               layout="none"
             >
               <Audio
-                src={clip.asset}
+                key={preview ? audioSrc : undefined}
+                src={audioSrc}
                 startFrom={placement.sourceOffsetFrames}
                 volume={
                   clip.purpose === "speech"
@@ -268,7 +421,7 @@ export function ReplayFrame({
             </Sequence>
           );
         })}
-      {preview && <PreviewFrameReady frame={frame} stage={stage} content={data} />}
+      {preview && <PreviewFrameReady frame={frame} stage={stage} content={data} pendingPrivateMedia={pendingPrivateMedia} />}
       {!preview && <PreparedFrame
         frame={frame}
         capture={prepare ? capture.values : undefined}
@@ -335,27 +488,52 @@ function ThinkingFrame({picture, previous, elapsedMs: sourceElapsedMs, reduced}:
     ) : undefined} /></div>;
 }
 
+/** Collect images that contribute visible pixels (plus preload markers only while a scene is still loading). */
+function previewStageImages(root: HTMLDivElement | null, includePreloads: boolean): HTMLImageElement[] {
+  return Array.from(root?.querySelectorAll("img") ?? []).filter((image) => {
+    if (
+      !includePreloads &&
+      (image.hasAttribute("data-composed-preload") ||
+        image.hasAttribute("data-scene-preload") ||
+        image.classList.contains("hidden"))
+    ) {
+      return false;
+    }
+    return true;
+  });
+}
+
 /** Player buffers at the requested frame. Stale media completion cannot resume a newer seek. */
-function PreviewFrameReady({frame, stage, content}: {frame: number; stage: RefObject<HTMLDivElement | null>; content: ReplayManifest}) {
+function PreviewFrameReady({frame, stage, content, pendingPrivateMedia = false}: {frame: number; stage: RefObject<HTMLDivElement | null>; content: ReplayManifest; pendingPrivateMedia?: boolean}) {
   const {delayPlayback} = useBufferState();
   const [failure, setFailure] = useState<{frame: number; content: ReplayManifest; error: Error} | null>(null);
   useLayoutEffect(() => {
-    const currentPictures = Array.from(stage.current?.querySelectorAll("img") ?? []);
-    // Ready frames are sampled immediately. A readiness wait must not throttle normal playback,
-    // but a scene still settling its preload dimensions (`data-scene-loading`) must complete first.
-    if (document.fonts.status === "loaded" && !stage.current?.querySelector("[data-scene-loading]") && currentPictures.every(image => image.complete && image.naturalWidth > 0)) return;
+    if (pendingPrivateMedia) {
+      const waiting = delayPlayback();
+      return () => {waiting.unblock();};
+    }
+    const hasSceneLoading = Boolean(stage.current?.querySelector("[data-scene-loading]"));
+    const currentPictures = previewStageImages(stage.current, hasSceneLoading);
+    // Ready frames are sampled immediately so smooth playback never stalls between beats,
+    // while scenes still settling preload dimensions (`data-scene-loading`) or undecoded images buffer cleanly.
+    if (document.fonts.status === "loaded" && !hasSceneLoading && currentPictures.every(image => image.complete && image.naturalWidth > 0)) return;
     const waiting = delayPlayback();
     let active = true;
     void (async () => {
       await document.fonts.ready;
-      // Pagination/portrait layout can settle after the first image decode.
       for (let pass = 0; pass < 2; pass++) {
-        const pictures = Array.from(stage.current?.querySelectorAll("img") ?? []);
+        const sceneLoading = Boolean(stage.current?.querySelector("[data-scene-loading]"));
+        const pictures = previewStageImages(stage.current, sceneLoading);
         await Promise.all(pictures.map(async image => {
+          if (image.complete && image.naturalWidth > 0) return;
           image.loading = "eager";
           try {await image.decode();}
           catch (cause) {throw new Error(`Preview image could not load: ${image.currentSrc || image.src}`, {cause});}
         }));
+        if (!active) return;
+        const stillLoading = Boolean(stage.current?.querySelector("[data-scene-loading]"));
+        const visibleReady = previewStageImages(stage.current, stillLoading).every(image => image.complete && image.naturalWidth > 0);
+        if (!sceneLoading && !stillLoading && visibleReady) break;
         await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
         if (!active) return;
       }
@@ -366,7 +544,7 @@ function PreviewFrameReady({frame, stage, content}: {frame: number; stage: RefOb
       waiting.unblock();
     });
     return () => {active = false; waiting.unblock();};
-  }, [frame, stage, content, delayPlayback]);
+  }, [frame, stage, content, delayPlayback, pendingPrivateMedia]);
   if (failure?.frame === frame && failure.content === content) throw failure.error;
   return null;
 }

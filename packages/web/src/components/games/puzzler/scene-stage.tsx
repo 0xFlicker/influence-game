@@ -1,9 +1,10 @@
 /* eslint-disable @next/next/no-img-element -- The same frozen image bytes render in offline movies. */
 import type { CSSProperties } from "react";
-import type { SceneCell } from "@influence/engine/competitions/scene";
+import type { SceneBlock, SceneCell, SceneSvgBlock } from "@influence/engine/competitions/scene";
 import type { PuzzlerSource } from "../../../lib/puzzler-api";
 import { HouseConversation, HousePortrait, type HouseConversationBox } from "../../watch/house-conversation";
 import { HouseSpeechFrame } from "../../watch/house-speech-frame";
+import { PuzzlerSvgBoard } from "./puzzler-svg-board";
 import { boardSeatSymbol, conversationInventoryFontSize, conversationInventoryRowHeight, sampleScene, sceneGeometry, sceneInventoryCount, sceneName, type SceneDisplayBlock, type ScenePage, type SceneTimeline } from "./scene-timing";
 
 const seatColors = ["#f0bd76", "#91bff5", "#c4a1ed", "#8ed6ad", "#f5a4ae", "#8ce0dd"];
@@ -124,7 +125,18 @@ function ZonePortrait({ source, playerId, size }: { source: PuzzlerSource; playe
   </span>;
 }
 
-function Block({ block, source, fontSize }: { block: SceneDisplayBlock; source: PuzzlerSource; fontSize: number }) {
+function asSvgBlock(block: SceneBlock | undefined): SceneSvgBlock | undefined {
+  return block?.kind === "svg" ? block : undefined;
+}
+
+function Block({ block, source, fontSize, svgOverride, playerLabels }: {
+  block: SceneDisplayBlock;
+  source: PuzzlerSource;
+  fontSize: number;
+  svgOverride?: SceneSvgBlock;
+  playerLabels?: { playerId: string; label: string }[];
+}) {
+  if (svgOverride) return <PuzzlerSvgBoard block={svgOverride} seats={source.seats} playerLabels={playerLabels} />;
   if (block.kind === "text") return <div data-scene-block-text style={{ ...frameText, fontSize }}>{block.text}</div>;
   if (block.kind === "grid") return <Grid block={block} source={source} />;
   if (block.kind === "zones") return <div data-scene-zones role="group" aria-label="Game board" style={{ display: "grid",
@@ -177,6 +189,8 @@ export function SceneStage({ timeline, elapsedMs }: { timeline: SceneTimeline; e
   const g = sceneGeometry(width, height, moment, source, page.participantInventoryHeight, page.playInventories?.height);
   const actor = page.focusId ? source.seats.find(seat => seat.id === page.focusId) : null;
   const background = source.assets?.find(asset => asset.id === scene.backgroundAssetId);
+  const rawPrimarySvg = scene.kind === "play" ? asSvgBlock(scene.main) : scene.kind === "results" ? asSvgBlock(scene.details) : undefined;
+  const rawContextSvg = scene.kind !== "results" ? asSvgBlock(scene.context) : undefined;
   return <div data-puzzler-frame data-scene-kind={scene.kind} data-scene-id={moment.id} data-page-index={index}
     style={{ position: "relative", width, height, color: "#f7f4ee", background: "#090911", fontFamily: "HousePuzzlerInterV2, sans-serif" }}>
     {background && <img src={background.url} alt="" data-scene-background style={{ position: "absolute", inset: 0, width, height, objectFit: "cover" }} />}
@@ -192,7 +206,7 @@ export function SceneStage({ timeline, elapsedMs }: { timeline: SceneTimeline; e
       })}
       speakerId={speech.speakerId} previousSpeakerId={speech.previousSpeakerId} elapsedMs={Math.max(0, elapsedMs - page.momentStartMs)}
       text={page.text} caption={page.caption ?? ""} renderLabel={participant => page.names[participant.id] ?? participant.name}
-      context={page.context && <div data-scene-context style={boxStyle(g.conversation.context)}><Block block={page.context} source={source} fontSize={16} /></div>}
+      context={page.context && <div data-scene-context style={boxStyle(g.conversation.context)}><Block block={page.context} source={source} fontSize={16} svgOverride={rawContextSvg} playerLabels={scene.playerLabels} /></div>}
       renderParticipantDetails={({ id, name, color }, box) => {
         const inventory = page.participantInventories?.find(owner => owner.playerId === id);
         const badge = page.playerBadges?.[id];
@@ -209,22 +223,22 @@ export function SceneStage({ timeline, elapsedMs }: { timeline: SceneTimeline; e
         </>;
       }}
     /> : page.board && g.board ? <>
-      <div style={boxStyle(g.board.grid)}><Block block={page.board} source={source} fontSize={g.fontSize} /></div>
+      <div style={boxStyle(g.board.grid)}><Block block={page.board} source={source} fontSize={g.fontSize} playerLabels={scene.playerLabels} /></div>
       {actor && g.board.portrait && <aside aria-label={actor.name} style={boxStyle(g.board.portrait)}><HousePortrait source={actor} /></aside>}
       <div data-scene-action style={{ ...boxStyle(g.board.action), ...frameText, fontSize: g.fontSize }}>
         <span style={{ color: actor ? seatColor(source, actor.id) : "#efdaa7", border: "1px solid currentColor", borderRadius: 999, padding: "0 6px" }}>{page.kicker}</span>
       </div>
       {page.text && <div data-scene-copy style={{ ...boxStyle(g.board.copy), ...frameText, fontSize: g.fontSize, fontWeight: 550 }}>{page.text}</div>}
-      {page.context && <div data-scene-context style={boxStyle(g.board.detail)}><Block block={page.context} source={source} fontSize={g.board.detailFont} /></div>}
+      {page.context && <div data-scene-context style={boxStyle(g.board.detail)}><Block block={page.context} source={source} fontSize={g.board.detailFont} svgOverride={rawContextSvg ?? rawPrimarySvg} playerLabels={scene.playerLabels} /></div>}
     </> : <>
-      {page.context && g.context && <div data-scene-context style={boxStyle(g.context)}><Block block={page.context} source={source} fontSize={16} /></div>}
+      {page.context && g.context && <div data-scene-context style={boxStyle(g.context)}><Block block={page.context} source={source} fontSize={16} svgOverride={rawContextSvg} playerLabels={scene.playerLabels} /></div>}
       {actor && g.art && <aside data-scene-fullbody aria-label={actor.name} style={boxStyle(g.art)}><HousePortrait source={actor} body /></aside>}
       <HouseSpeechFrame style={{ ...boxStyle(g.primary), padding: g.inset, boxSizing: "border-box" }}>
         <div data-scene-action style={{ fontSize: g.fontSize, lineHeight: 1.4, marginBottom: 8, flexShrink: 0, ...frameText }}>
           <span style={{ color: actor ? seatColor(source, actor.id) : "#efdaa7", border: "1px solid currentColor", borderRadius: 999, padding: "0 8px" }}>{page.kicker}</span>
         </div>
         {page.text && <div data-scene-copy style={{ ...frameText, fontSize: g.fontSize }}>{page.text}</div>}
-        {page.primary && <div style={{ flex: 1, minHeight: 0, marginTop: page.text ? 4 : 0 }}><Block block={page.primary} source={source} fontSize={g.fontSize} /></div>}
+        {page.primary && <div style={{ flex: 1, minHeight: 0, marginTop: page.text ? 4 : 0 }}><Block block={page.primary} source={source} fontSize={g.fontSize} svgOverride={rawPrimarySvg ?? (!g.context ? rawContextSvg : undefined)} playerLabels={scene.playerLabels} /></div>}
       </HouseSpeechFrame>
     </>}
     {page.playInventories && <InventoryShelf box={g.footer} inventory={page.playInventories} source={source} />}

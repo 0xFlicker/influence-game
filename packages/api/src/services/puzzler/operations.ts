@@ -5,7 +5,9 @@ import { assertCompetitionOperator } from "./access";
 import { canonicalDigest, objectSchema, validateValue } from "@influence/engine/competitions/schemas";
 import { houseCommissionSchema, type HouseCommission } from "@influence/engine/competitions/result";
 import { validateCommission } from "@influence/engine/competitions/result";
-import { createLlmClientFromEnv, resolveProviderManifest, type ResolvedProviderManifestEntry } from "@influence/engine";
+import { createLlmClientFromEnv, resolveProviderManifest, type Personality, type ResolvedProviderManifestEntry } from "@influence/engine";
+import { getHousePersonaDetails, HOUSE_CAST, HOUSE_PERSONA_KEYS } from "@influence/engine/house-personas";
+import { houseFullBodyUrl, housePortraitUrl } from "@influence/engine/house-character-art";
 import { packageDigest } from "@influence/engine/competitions/package-integrity";
 import type { CompetitionManifest } from "@influence/engine/competitions/manifest";
 import { eligibleAgentContent } from "../agent-content-eligibility";
@@ -16,17 +18,29 @@ import { currentRulesCheck, requireRulesCheck } from "../competitions/qualificat
 import { assertModelMatch, PuzzlerError, type PuzzlerSeat } from "./journal";
 import { withCloudGameLaunch } from "../cloud-job-dispatcher";
 import { checkGameStartAdmissionInTransaction } from "../deployment-admission";
-import { createPackageMatch, loadPackageAdmission, sceneManifest } from "./package-runtime";
+import { createPackageMatch, loadPackageAdmission, sceneManifest, type PuzzlerReasoningEffort } from "./package-runtime";
 import { readPuzzlerSceneView } from "./scene-source";
 import { executionDeadline, PUZZLER_EXECUTION_WINDOW_MS } from "./execution-window";
 
 const id = { type: "string", minLength: 1, maxLength: 200 };
+const reasoningEffortSchema = { enum: ["low", "medium", "high"] };
+const puzzlerSeatChoiceSchema = {
+  oneOf: [
+    objectSchema({ model: id, agentProfileId: id }),
+    objectSchema({ model: id, housePersona: { enum: [...HOUSE_PERSONA_KEYS] } }),
+  ],
+};
 export const createPuzzlerInputSchema = objectSchema({ requestId: id, versionDigest: id, seed: id, commission: houseCommissionSchema,
-  seats: { type: "array", ...competitionRosterBounds, items: objectSchema({ model: id, agentProfileId: id }) },
+  seats: { type: "array", ...competitionRosterBounds, items: puzzlerSeatChoiceSchema },
   maxProviderCostUsd: { type: "number", exclusiveMinimum: 0 }, qualification: { type: "boolean" },
-}, ["maxProviderCostUsd", "qualification"]);
+  reasoningEffort: reasoningEffortSchema,
+  fallbackModel: id,
+}, ["maxProviderCostUsd", "qualification", "reasoningEffort", "fallbackModel"]);
 export const runPuzzlerInputSchema = objectSchema({ policy: { const: "models" } });
-export interface CreatePuzzlerInput { requestId: string; versionDigest: string; seed: string; commission: HouseCommission; seats: Array<{ model: string; agentProfileId: string }>; maxProviderCostUsd?: number; qualification?: boolean }
+export type CreatePuzzlerSeatInput =
+  | { model: string; agentProfileId: string }
+  | { model: string; housePersona: Personality };
+export interface CreatePuzzlerInput { requestId: string; versionDigest: string; seed: string; commission: HouseCommission; seats: CreatePuzzlerSeatInput[]; maxProviderCostUsd?: number; qualification?: boolean; reasoningEffort?: PuzzlerReasoningEffort; fallbackModel?: string }
 export function decodePuzzlerRequest<T>(schema: object, value: unknown, label: string): T {
   try { return validateValue<T>(schema, value, label); }
   catch (error) { throw new PuzzlerError(error instanceof Error ? error.message : `Invalid ${label}`, 400); }
@@ -48,19 +62,70 @@ export async function readPuzzlerAudienceView(db: DrizzleDB, gameId: string, aud
   return audience === "operator" ? { ...view, source, head } : view;
 }
 export async function listCompetitionLibrary(db: DrizzleDB, digestPrefix?: string) {
-  const rows = await db.select({ digest: schema.competitionVersions.digest, competitionId: schema.competitions.id, title: schema.competitions.title, version: schema.competitionVersions.version, status: schema.competitionVersions.status, manifest: schema.competitionVersions.manifest,
-    qualification: schema.competitionVersions.qualification, portableSourceDigest: schema.competitionVersions.portableSourceDigest }).from(schema.competitionVersions)
+  const rows = await db.select({
+    digest: schema.competitionVersions.digest,
+    competitionId: schema.competitions.id,
+    slug: schema.competitions.slug,
+    title: schema.competitions.title,
+    version: schema.competitionVersions.version,
+    status: schema.competitionVersions.status,
+    createdAt: schema.competitionVersions.createdAt,
+    manifest: schema.competitionVersions.manifest,
+    qualification: schema.competitionVersions.qualification,
+    portableSourceDigest: schema.competitionVersions.portableSourceDigest,
+  }).from(schema.competitionVersions)
     .innerJoin(schema.competitions, eq(schema.competitions.id, schema.competitionVersions.competitionId))
     .where(digestPrefix ? sql`starts_with(${schema.competitionVersions.digest}, ${digestPrefix})` : undefined);
-  const versions = await Promise.all(rows.map(async ({ manifest: reference, qualification, portableSourceDigest, ...row }) => {
+  const digests = rows.map(row => row.digest);
+  const matchStatRows = digests.length > 0
+    ? await db.select({
+        versionDigest: schema.puzzlerMatches.versionDigest,
+        status: schema.puzzlerMatches.status,
+        total: sql<number>`count(*)::int`,
+      })
+        .from(schema.puzzlerMatches)
+        .where(inArray(schema.puzzlerMatches.versionDigest, digests))
+        .groupBy(schema.puzzlerMatches.versionDigest, schema.puzzlerMatches.status)
+    : [];
+  const statsByDigest = new Map<string, { total: number; running: number; interrupted: number; completed: number }>();
+  for (const stat of matchStatRows) {
+    const entry = statsByDigest.get(stat.versionDigest) ?? { total: 0, running: 0, interrupted: 0, completed: 0 };
+    const count = Number(stat.total) || 0;
+    entry.total += count;
+    if (stat.status === "running") entry.running += count;
+    else if (stat.status === "interrupted") entry.interrupted += count;
+    else if (stat.status === "completed") entry.completed += count;
+    statsByDigest.set(stat.versionDigest, entry);
+  }
+  const versions = await Promise.all(rows.map(async ({ manifest: reference, qualification, portableSourceDigest, createdAt, ...row }) => {
     const saved = await readJson(reference) as CompetitionManifest;
     if (saved.sdkVersion !== "3") return null;
     const manifest = sceneManifest(saved);
     if (packageDigest(manifest) !== row.digest) throw new Error("Competition library manifest identity mismatch");
     const { criteriaId, tiePolicyId, seatCount } = manifest.game;
     const check = await currentRulesCheck({ ...row, qualification, portableSourceDigest });
-    return { ...row, title: manifest.title, playerCount: seatCount, criteriaId, tiePolicyId,
-      checked: row.status === "qualified" || !!check, checkedOutcome: check?.commission.outcome ?? null };
+    const rooms = manifest.presentation.assets
+      .filter(asset => asset.role === "background")
+      .map(asset => ({
+        id: asset.id,
+        mimeType: asset.mimeType,
+        width: asset.width,
+        height: asset.height,
+        provenance: asset.provenance,
+        url: `/api/admin/puzzler/versions/${encodeURIComponent(row.digest)}/rooms/${encodeURIComponent(asset.id)}`,
+      }));
+    return {
+      ...row,
+      createdAt: createdAt instanceof Date ? createdAt.toISOString() : String(createdAt),
+      title: manifest.title,
+      playerCount: seatCount,
+      criteriaId,
+      tiePolicyId,
+      checked: row.status === "qualified" || !!check,
+      checkedOutcome: check?.commission.outcome ?? null,
+      rooms,
+      matchStats: statsByDigest.get(row.digest) ?? { total: 0, running: 0, interrupted: 0, completed: 0 },
+    };
   }));
   return { versions: versions.filter(row => row !== null) };
 }
@@ -72,8 +137,12 @@ async function existingOperatorPuzzlerMatch(db: DrizzleDB, ownerId: string, inpu
     .where(and(eq(schema.puzzlerMatches.ownerId, ownerId), eq(schema.puzzlerMatches.requestId, input.requestId)));
   if (!previous) return null;
   const { row, input: frozen } = await loadPackageAdmission(db, previous.gameId);
-  const choices = frozen.seats.map(({ model, agentProfileId }) => ({ model, agentProfileId }));
+  const choices = frozen.seats.map(({ model, agentProfileId, housePersona }) => (
+    housePersona ? { model, housePersona } : { model, agentProfileId }
+  ));
   if (input.maxProviderCostUsd !== frozen.maxProviderCostUsd ||
+      input.reasoningEffort !== frozen.reasoningEffort ||
+      input.fallbackModel !== frozen.fallbackModel ||
       canonicalDigest(input.seats) !== canonicalDigest(choices)) throw new PuzzlerError("Request ID has different frozen inputs");
   const initialize = { ...frozen.initialize, seed: input.seed, commission: input.commission };
   const retryInput = { ...frozen, initialize, purpose: input.qualification ? "qualification" : "play" };
@@ -88,36 +157,83 @@ export async function createOperatorPuzzlerMatch(db: DrizzleDB, ownerId: string,
   if (input.maxProviderCostUsd !== undefined && !Number.isFinite(input.maxProviderCostUsd)) throw new PuzzlerError("A model budget must be finite", 400);
   const existing = await existingOperatorPuzzlerMatch(db, ownerId, input);
   if (existing) return existing;
-  const profileIds = input.seats.map(seat => seat.agentProfileId);
-  if (new Set(profileIds).size !== profileIds.length) throw new PuzzlerError("Pick a different agent for each seat", 400);
+  const profileIds = input.seats.flatMap(seat => ("agentProfileId" in seat ? [seat.agentProfileId] : []));
+  const housePersonas = input.seats.flatMap(seat => ("housePersona" in seat ? [seat.housePersona] : []));
+  if (new Set(profileIds).size !== profileIds.length || new Set(housePersonas).size !== housePersonas.length) {
+    throw new PuzzlerError("Pick a different agent for each seat", 400);
+  }
   const roster = competitionRoster(input.seats.length);
   try { validateCommission(input.commission, roster); }
   catch (error) { throw new PuzzlerError(error instanceof Error ? error.message : "Invalid House commission", 400); }
   const check = input.qualification ? await requireRulesCheck(db, input.versionDigest, input.commission) : null;
   const [profiles, { cutoffs }] = await Promise.all([
-    db.select().from(schema.agentProfiles).where(and(eq(schema.agentProfiles.userId, ownerId),
-      inArray(schema.agentProfiles.id, profileIds), eligibleAgentContent())),
+    profileIds.length > 0
+      ? db.select().from(schema.agentProfiles).where(and(eq(schema.agentProfiles.userId, ownerId),
+        inArray(schema.agentProfiles.id, profileIds), eligibleAgentContent()))
+      : Promise.resolve([]),
     readModelLifecycle(db),
   ]);
   const routes = new Map<string, ResolvedProviderManifestEntry>();
+  const resolveSeatModelRoute = (catalogId: string, label: string): ResolvedProviderManifestEntry => {
+    let providerRoute = routes.get(catalogId);
+    if (!providerRoute) {
+      try { providerRoute = resolveProviderManifest([{ catalogId }])[0]; }
+      catch { throw new PuzzlerError(`${label} must select an available catalog model`, 400); }
+      const metadata = modelRouteMetadata(catalogId);
+      if (!providerRoute || catalogId !== providerRoute.catalogId || !providerRoute.model.capabilities.supportsStructuredOutput
+        || !metadata.rateCard || isModelRetired(metadata.documented)
+        || isHouseModelCutoffActive(cutoffs[catalogId]) || !createLlmClientFromEnv(process.env, { providerProfileId: providerRoute.providerProfile.id, coordinated: true })) {
+        throw new PuzzlerError(`${label} needs a configured model with structured output and known pricing`, 400);
+      }
+      routes.set(catalogId, providerRoute);
+    }
+    return providerRoute;
+  };
+  const fallbackRoute = input.fallbackModel
+    ? resolveSeatModelRoute(input.fallbackModel, "Fallback model")
+    : undefined;
   const seats: PuzzlerSeat[] = input.seats.map((seat, index) => {
     const playerId = roster[index]!;
+    const providerRoute = resolveSeatModelRoute(seat.model, `Seat ${playerId}`);
+    const fallbackFields = fallbackRoute && fallbackRoute.catalogId !== providerRoute.catalogId
+      ? {
+          fallbackModel: fallbackRoute.catalogId,
+          providerRoutes: resolveProviderManifest([
+            { catalogId: providerRoute.catalogId },
+            { catalogId: fallbackRoute.catalogId, maxCallsPerGame: 1000 },
+          ]),
+        }
+      : {};
+    if ("housePersona" in seat) {
+      const member = HOUSE_CAST.find(candidate => candidate.personality === seat.housePersona);
+      if (!member) throw new PuzzlerError(`Seat ${playerId} references an unknown House character`, 400);
+      const { personalityBlurb } = getHousePersonaDetails(member.personality);
+      return {
+        id: playerId,
+        model: seat.model,
+        agentProfileId: null,
+        ownerId: null,
+        housePersona: member.personality,
+        name: member.name,
+        avatarUrl: housePortraitUrl(member.name, member.personality),
+        fullBodyReferenceUrl: houseFullBodyUrl(member.name, member.personality),
+        portraitCrop: null,
+        headPosition: null,
+        providerRoute,
+        ...fallbackFields,
+        character: {
+          name: member.name,
+          personality: personalityBlurb,
+          backstory: "",
+          performanceInstructions: null,
+          gender: member.gender,
+        },
+      };
+    }
     const profile = profiles.find(item => item.id === seat.agentProfileId);
     if (!profile) throw new PuzzlerError("Choose one of your published agents for each seat", 400);
-    let providerRoute = routes.get(seat.model);
-    if (!providerRoute) {
-      try { providerRoute = resolveProviderManifest([{ catalogId: seat.model }])[0]; }
-      catch { throw new PuzzlerError(`Seat ${playerId} must select an available catalog model`, 400); }
-      const metadata = modelRouteMetadata(seat.model);
-      if (!providerRoute || seat.model !== providerRoute.catalogId || !providerRoute.model.capabilities.supportsStructuredOutput
-        || !metadata.rateCard || isModelRetired(metadata.documented)
-        || isHouseModelCutoffActive(cutoffs[seat.model]) || !createLlmClientFromEnv(process.env, { providerProfileId: providerRoute.providerProfile.id, coordinated: true })) {
-        throw new PuzzlerError(`Seat ${playerId} needs a configured model with structured output and known pricing`, 400);
-      }
-      routes.set(seat.model, providerRoute);
-    }
     const { name, avatarUrl, fullBodyReferenceUrl, portraitCrop, headPosition, personality, backstory, performanceInstructions, gender } = profile;
-    return { ...seat, id: playerId, ownerId: profile.userId, name, avatarUrl, fullBodyReferenceUrl, portraitCrop, headPosition, providerRoute,
+    return { ...seat, id: playerId, ownerId: profile.userId, name, avatarUrl, fullBodyReferenceUrl, portraitCrop, headPosition, providerRoute, ...fallbackFields,
       character: { name, personality, backstory: backstory ?? "", performanceInstructions, gender } };
   });
   const purpose = input.qualification ? "qualification" : "play";
@@ -135,6 +251,8 @@ export async function createOperatorPuzzlerMatch(db: DrizzleDB, ownerId: string,
     const initialize = { roster, seed: input.seed, config: game.config, commission: input.commission };
     const gameId = await createPackageMatch(db, ownerId, input.requestId, { packageDigest: digest, manifest }, { sdk: 3, purpose, initialize, seats,
       ...(input.maxProviderCostUsd !== undefined && { maxProviderCostUsd: input.maxProviderCostUsd }),
+      ...(input.reasoningEffort !== undefined && { reasoningEffort: input.reasoningEffort }),
+      ...(input.fallbackModel !== undefined && { fallbackModel: input.fallbackModel }),
       ...(check && { checkDigest: check.reference.sha256 }) });
     return { gameId };
   } catch (error) {
@@ -176,6 +294,7 @@ export async function startOperatorPuzzlerMatch(db: DrizzleDB, gameId: string, p
       if (match.status === "ready" || (match.status === "interrupted" && executionDeadline(config.executionDeadlineMs) <= now)) {
         config.executionDeadlineMs = now + PUZZLER_EXECUTION_WINDOW_MS;
       }
+      delete config.providerRetry;
       await tx.update(schema.games).set({ status: "in_progress",
         config: JSON.stringify(config), startedAt: game.startedAt ?? new Date(now).toISOString() }).where(eq(schema.games.id, gameId));
       await tx.update(schema.puzzlerMatches).set({ status: "running", failure: null }).where(eq(schema.puzzlerMatches.gameId, gameId));

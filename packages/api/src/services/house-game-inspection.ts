@@ -1,6 +1,12 @@
+import { and, asc, eq, lt, or } from "drizzle-orm";
 import { getPublicPostgameMedia } from "./postgame-media.js";
 import { readWerewolfCastingPlayers } from "./werewolf-cast.js";
-import type { DrizzleDB } from "../db/index.js";
+import { schema, type DrizzleDB } from "../db/index.js";
+import { isViewerGame, operatorInspectionGameFilter } from "./game-visibility.js";
+import { hasPuzzlerEvidenceAccess } from "./evidence-access.js";
+import { canAccessPuzzler } from "./puzzler/access.js";
+import { loadPackageAdmission, type PackageDecisionPlan } from "./puzzler/package-runtime.js";
+import { readJson } from "./payload-storage.js";
 import {
   gameHref,
   gameReplayHref,
@@ -57,6 +63,14 @@ export interface HouseThinkingInput {
   actorId?: string;
   cursor?: string;
   limit?: number;
+}
+export interface HouseThinkingAccess {
+  userId?: string;
+  producer?: boolean;
+  verifyLiveProducerRole?: boolean;
+  verifyLiveCompetitionAccess?: boolean;
+  roles?: readonly string[];
+  permissions?: readonly string[];
 }
 function audienceFor(
   game: HouseGame,
@@ -351,9 +365,167 @@ export async function readHouseInspectionResults(
 export async function readHouseGameThinking(
   db: DrizzleDB,
   input: HouseThinkingInput,
+  access?: HouseThinkingAccess,
 ) {
   return db.transaction(
     async (tx) => {
+      const [candidate] = await tx
+        .select()
+        .from(schema.games)
+        .where(
+          and(
+            operatorInspectionGameFilter(),
+            or(eq(schema.games.id, input.gameIdOrSlug), eq(schema.games.slug, input.gameIdOrSlug)),
+          ),
+        )
+        .limit(1);
+      if (!candidate) {
+        throw new HouseInspectionError("not_accessible", "Game is unavailable");
+      }
+      if (candidate.gameKind === "puzzler") {
+        let authorized = false;
+        if (access?.verifyLiveProducerRole || access?.verifyLiveCompetitionAccess) {
+          // Puzzler always requires the current live House `manage_competitions` permission;
+          // Producer role alone never grants access to Puzzler.
+          if ((access.verifyLiveCompetitionAccess || access.verifyLiveProducerRole) && (await canAccessPuzzler(tx, access.userId))) {
+            authorized = true;
+          }
+        } else {
+          authorized =
+            hasPuzzlerEvidenceAccess({
+              userId: access?.userId,
+              roles: access?.roles,
+              permissions: access?.permissions,
+            }) ||
+            Boolean(access?.userId && (await canAccessPuzzler(tx, access.userId)));
+        }
+        if (!authorized) {
+          throw new HouseInspectionError("not_accessible", "Game is unavailable");
+        }
+        if (input.audience !== "omniscient") {
+          throw new HouseInspectionError("invalid_input", "Thinking requires Omniscient viewing");
+        }
+        if (
+          input.position.length !== 1 ||
+          !Number.isSafeInteger(input.position[0]) ||
+          input.position[0]! < 0 ||
+          !Number.isSafeInteger(input.limit ?? 10) ||
+          (input.limit ?? 10) < 1 ||
+          (input.limit ?? 10) > 20
+        ) {
+          throw new HouseInspectionError("invalid_input", "Invalid thinking position or limit");
+        }
+        const { row: matchRow, input: matchInput } = await loadPackageAdmission(tx, candidate.id);
+        const throughSequence = input.position[0]!;
+        if (throughSequence > matchRow.head) {
+          throw new HouseInspectionError("invalid_cursor", "Invalid thinking position");
+        }
+        const seatNameById = new Map(matchInput.seats.map((seat) => [seat.id, seat.name] as const));
+        const turns = throughSequence === 0
+          ? []
+          : await tx
+              .select({
+                slot: schema.puzzlerTurns.slot,
+                baseHead: schema.puzzlerTurns.baseHead,
+                plan: schema.puzzlerTurns.plan,
+                evidence: schema.puzzlerTurns.evidence,
+              })
+              .from(schema.puzzlerTurns)
+              .where(
+                and(
+                  eq(schema.puzzlerTurns.gameId, candidate.id),
+                  eq(schema.puzzlerTurns.status, "accepted"),
+                  lt(schema.puzzlerTurns.baseHead, throughSequence),
+                ),
+              )
+              .orderBy(asc(schema.puzzlerTurns.baseHead));
+
+        const entries: Array<{
+          sequence: number;
+          slot: string;
+          kind: "speech" | "action";
+          actorId: string;
+          actorName: string;
+          text: string;
+        }> = [];
+        for (const turn of turns) {
+          if (!turn.evidence) continue;
+          const [plan, evidence] = await Promise.all([
+            readJson(turn.plan) as Promise<PackageDecisionPlan>,
+            readJson(turn.evidence) as Promise<{ candidate: unknown; inputHash: string; thinking?: unknown } | null>,
+          ]);
+          const text = typeof evidence?.thinking === "string" ? evidence.thinking.trim() : "";
+          if (!text) continue;
+          if (input.actorId && plan.actorId !== input.actorId) continue;
+          entries.push({
+            sequence: turn.baseHead + 1,
+            slot: turn.slot,
+            kind: plan.kind,
+            actorId: plan.actorId,
+            actorName: seatNameById.get(plan.actorId) ?? plan.actorId,
+            text,
+          });
+        }
+
+        const binding = {
+          gameId: candidate.id,
+          gameKind: "puzzler" as const,
+          audience: "omniscient" as const,
+          lane: "thinking" as const,
+          actorId: input.actorId ?? null,
+        };
+        const c = input.cursor
+          ? decodeHouseCursor(input.cursor, binding)
+          : {
+              version: 1 as const,
+              ...binding,
+              after: [0],
+              through: [entries.length],
+              poll: false,
+              cutoff: input.position,
+            };
+        assertHouseCursorHead(c, [entries.length]);
+        if (c.poll || JSON.stringify(c.cutoff) !== JSON.stringify(input.position)) {
+          throw new HouseInspectionError("invalid_cursor", "Thinking cutoff changed");
+        }
+        const title = (await readHouseGameTitles(tx, [candidate.id])).get(candidate.id);
+        return fitHousePage(
+          (count) => {
+            const page = entries.slice(
+              c.after[0],
+              Math.min(c.through[0]!, c.after[0]! + count),
+            );
+            return {
+              schemaVersion: 1 as const,
+              game: {
+                id: candidate.id,
+                slug: candidate.slug,
+                ...(title ? { title } : {}),
+                gameKind: "puzzler" as const,
+                status: candidate.status,
+                createdAt: candidate.createdAt,
+                href: `/puzzler/${candidate.id}`,
+              },
+              audience: "omniscient" as const,
+              contentTrust: "untrusted_game_authored" as const,
+              gameKind: "puzzler" as const,
+              position: input.position,
+              entries: page,
+              availability: entries.length ? ("available" as const) : ("not_captured" as const),
+              effectiveLimit: 20,
+              nextCursor: continuations(
+                { ...c, after: [c.after[0]! + page.length] },
+                false,
+              ).nextCursor,
+            };
+          },
+          Math.min(input.limit ?? 10, c.through[0]! - c.after[0]!),
+        );
+      }
+
+      if (!isViewerGame(candidate)) {
+        throw new HouseInspectionError("not_accessible", "Game is unavailable");
+      }
       const game = await resolveHouseSpectatorGame(tx, input.gameIdOrSlug),
         audience = audienceFor(game, input.audience);
       if (

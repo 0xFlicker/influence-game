@@ -46,13 +46,15 @@ test("current builds retain alliance presentation and pinned v6–v8 source iden
     audiencePlayerIds: ["atlas", "echo"], toPlayerIds: '["echo"]', captureVersion: 1, dialogueKind: "huddle_speech",
     safeContext: { version: 1, allianceId: "ae", allianceName: "Night Shift", sessionId: "meeting-ae", sessionAudiencePlayerIds: ["atlas", "echo"] } });
   const current = await buildInfluenceProductionSourceSnapshot(db, gameId);
-  expect(current.snapshot.projectionVersion).toBe(11);
+  expect(current.snapshot.projectionVersion).toBe(12);
   expect(current.messages.find(row => row.entrySequence === 1)?.allianceSession?.allianceName).toBe("Night Shift");
+  expect(current.catalog.moments.every(moment => moment.chapter !== undefined)).toBe(true);
+  const legacyCatalog = { ...current.catalog, moments: current.catalog.moments.map(({ chapter: _chapter, ...moment }) => { void _chapter; return moment; }) };
   const { gameKind, audience, throughEventSequence, throughTurnSequence, transcriptPrefix, acceptedCutoff } = current.snapshot;
   for (const projectionVersion of [6, 7, 8] as const) {
   const acceptedBoundary = { gameId, gameKind, audience, projectionVersion, throughEventSequence, throughTurnSequence, transcriptPrefix, acceptedCutoff };
   const messages = projectionVersion >= 8 ? current.messages : current.messages.map(({ allianceSession: _session, allianceIntroduction: _intro, ...row }) => { void _session; void _intro; return row; });
-  const acceptedSourceHash = sha256StableJson({ acceptedBoundary, game: { ...current.game, status: undefined }, messages, frames: current.frames, acceptedThoughts: current.acceptedThoughts, catalog: current.catalog });
+  const acceptedSourceHash = sha256StableJson({ acceptedBoundary, game: { ...current.game, status: undefined }, messages, frames: current.frames, acceptedThoughts: current.acceptedThoughts, catalog: legacyCatalog });
   const { fullBodies: _bodies, fullBodyHeads: _heads, ...mediaFacts } = current.snapshot.mediaReferences;
   const { fullBodies: _images, fullBodyHeads: _imageHeads, ...visualFacts } = current.visual;
   void _bodies; void _heads; void _images; void _imageHeads;
@@ -61,6 +63,7 @@ test("current builds retain alliance presentation and pinned v6–v8 source iden
   const frozen = await buildInfluenceProductionSourceSnapshot(db, gameId, { snapshot });
   expect(frozen.snapshot).toEqual(snapshot);
   expect(frozen.messages.some(row => "allianceSession" in row || "allianceIntroduction" in row)).toBe(projectionVersion >= 8);
+  expect(frozen.catalog.moments.every(moment => moment.chapter === undefined)).toBe(true);
   expect(frozen.catalog.moments.map(moment => moment.id)).toEqual(current.catalog.moments.map(moment => moment.id));
   }
 });
@@ -106,16 +109,17 @@ test("public formal captions and synthesis use the exact canonical speech while 
 
   const { acceptedSourceHash: _accepted, sourceHash: _source, publicationCutoff, mediaReferences, ...acceptedBoundary } = current.snapshot;
   const messages = current.messages.map(({ formalSpeech: _formal, ...row }) => row);
+  const legacyCatalog = { ...current.catalog, moments: current.catalog.moments.map(({ chapter: _chapter, ...moment }) => { void _chapter; return moment; }) };
   const boundary = { ...acceptedBoundary, projectionVersion: 9 as const,
     acceptedSourceHash: sha256StableJson({ acceptedBoundary: { ...acceptedBoundary, projectionVersion: 9 },
-      game: { ...current.game, status: undefined }, messages, frames: current.frames, acceptedThoughts: current.acceptedThoughts, catalog: current.catalog }),
+      game: { ...current.game, status: undefined }, messages, frames: current.frames, acceptedThoughts: current.acceptedThoughts, catalog: legacyCatalog }),
     publicationCutoff, mediaReferences };
   const { fullBodies: _bodies, fullBodyHeads: _heads, ...mediaFacts } = mediaReferences;
   const { fullBodies: _images, fullBodyHeads: _imageHeads, ...visualFacts } = current.visual;
   const pinned = await buildInfluenceProductionSourceSnapshot(db, gameId, { snapshot: { ...boundary,
     sourceHash: sha256StableJson({ boundary: { ...boundary, mediaReferences: mediaFacts }, visual: visualFacts }) } });
   expect(pinned.messages).toEqual(messages);
-  expect(pinned.catalog).toEqual(current.catalog);
+  expect(pinned.catalog).toEqual(legacyCatalog);
 });
 async function fixture(id = "production-influence", resolved = true, duplicatePointer = false) {
   const gameId = await insertGame(db, { id, slug: id, status: "completed", config: { visualMode: true, privateConfig: "CONFIG_SENTINEL" } });

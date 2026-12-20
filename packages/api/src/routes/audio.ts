@@ -43,6 +43,9 @@ export async function buildCompletedGameAudioViewProjection(
   audience: ProductionAudience,
   includeThinking: boolean,
 ): Promise<{ payload: AudioViewPayload; shouldCache: boolean }> {
+  if (game.gameKind === "puzzler") {
+    return { payload: { publication: null, versionPayloads: {} }, shouldCache: false };
+  }
   const publication = await readAudioPublication(readDb, game.id, audience, includeThinking);
   const settled = game.status === "completed" && (await isCompletedGameAudioSettled(readDb, game));
   const versionPayloads: Record<string, StoredPayload<Buffer>> = {};
@@ -103,7 +106,7 @@ export function createAudioRoutes(db: DrizzleDB, options: AudioRoutesOptions = {
             const bytes = await readPayload(pointer);
             c.header(PROJECTION_HEADER, "hit");
             c.header(DATABASE_STATE_HEADER, "bypassed");
-            return audioBytesResponse(c, bytes);
+            return audioBytesResponse(c, bytes, { immutable: true });
           }
         }
       }
@@ -111,29 +114,31 @@ export function createAudioRoutes(db: DrizzleDB, options: AudioRoutesOptions = {
       const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
       c.header(PROJECTION_HEADER, "miss");
       c.header(DATABASE_STATE_HEADER, dbState);
+      const [game] = await db
+        .select({ id: schema.games.id, slug: schema.games.slug, gameKind: schema.games.gameKind, status: schema.games.status, hiddenAt: schema.games.hiddenAt, config: schema.games.config })
+        .from(schema.games)
+        .where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)))
+        .limit(1);
+      // Puzzler remains operator/producer-only and must always fail closed on public routes.
+      if (game?.gameKind === "puzzler") {
+        return c.json({ error: "Audio not found" }, 404);
+      }
       if (!version) {
-        if (viewName) {
-          const [game] = await db
-            .select({ id: schema.games.id, slug: schema.games.slug, gameKind: schema.games.gameKind, status: schema.games.status, hiddenAt: schema.games.hiddenAt, config: schema.games.config })
-            .from(schema.games)
-            .where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)))
-            .limit(1);
-          if (game && game.status === "completed") {
-            const audioView = await buildAndWriteCompletedGameViewProjection(
-              db,
-              game,
-              viewName,
-              async (readDb) => buildCompletedGameAudioViewProjection(readDb, game, typedAudience, includeThinking),
-              storeOptions,
-            );
-            return c.json(audioView.publication);
-          }
+        if (viewName && game && game.status === "completed") {
+          const audioView = await buildAndWriteCompletedGameViewProjection(
+            db,
+            game,
+            viewName,
+            async (readDb) => buildCompletedGameAudioViewProjection(readDb, game, typedAudience, includeThinking),
+            storeOptions,
+          );
+          return c.json(audioView.publication);
         }
         const publication = await readAudioPublication(db, idOrSlug, typedAudience, includeThinking);
         return c.json(publication);
       }
       const bytes = await readPublishedAudioBytes(db, idOrSlug, version, typedAudience, includeThinking);
-      return audioBytesResponse(c, bytes);
+      return audioBytesResponse(c, bytes, { immutable: true });
     } catch (error) {
       if (isTransientDatabaseWakeError(error)) {
         options.onDatabaseWakeFailure?.();
@@ -146,11 +151,12 @@ export function createAudioRoutes(db: DrizzleDB, options: AudioRoutesOptions = {
 }
 
 /** Shared transport only; each route must authorize its exact stored version first. */
-export function audioBytesResponse(c: Context, bytes: Uint8Array | null) {
+export function audioBytesResponse(c: Context, bytes: Uint8Array | null, options: { immutable?: boolean } = {}) {
   if (!bytes) return c.json({ error: "Audio not found" }, 404);
   const requested = c.req.header("Range"), range = audioRange(requested, bytes.length);
   c.header("Accept-Ranges", "bytes");
   if (!range) { c.header("Content-Range", `bytes */${bytes.length}`); return c.body(null, 416); }
+  if (options.immutable) c.header("Cache-Control", "private, max-age=3600, immutable");
   c.header("Content-Type", "audio/mpeg"); c.header("Content-Length", String(range.end - range.start + 1));
   if (requested) c.header("Content-Range", `bytes ${range.start}-${range.end}/${bytes.length}`);
   return c.body(new Uint8Array(bytes.subarray(range.start, range.end + 1)), requested ? 206 : 200);

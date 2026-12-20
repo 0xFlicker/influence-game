@@ -98,6 +98,7 @@ try {
     const bytes=await Bun.file(path).bytes(),hash=createHash("sha256").update(bytes).digest("hex");
     if(hash!==download.sha256||bytes.length!==download.byteLength)throw new Error("Download identity mismatch");
     const browserDownload=monitor?await monitor.download(job.id,download):undefined;
+    if(!job.input)throw new Error("Missing selected input");
     const input=await readJson(job.input);if(!("preparation" in input))throw new Error("Missing selected input");
     await Bun.write(join(directory,`${game.audience}-selection.json`),JSON.stringify(input.preparation.descriptor,null,2));
     proofs.push({gameId:game.id,jobId:job.id,state:final.job.state,selectionHash:input.selectionHash,momentIds:[id],output:{sha256:hash,byteLength:bytes.length},...(browserDownload?{browserDownload}:{})});

@@ -11,13 +11,21 @@ import { VisualSceneView } from "../app/games/[slug]/components/visual-scene-vie
 const globals = ["window", "document", "navigator", "Element", "HTMLElement", "Node", "Event", "ResizeObserver", "requestAnimationFrame", "cancelAnimationFrame", "getComputedStyle"] as const;
 const original = new Map(globals.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
 let dom: HappyDOMWindow;
+let originalClientDims: Map<string, PropertyDescriptor | undefined>;
 beforeEach(() => {
   dom = new HappyDOMWindow({ url: "http://localhost:3000" });
+  originalClientDims = new Map(
+    ["clientWidth", "clientHeight"].map((key) => [key, Object.getOwnPropertyDescriptor(dom.HTMLElement.prototype, key)]),
+  );
   Object.defineProperty(dom.document, "fonts", { value: { ready: Promise.resolve() } });
   for (const key of globals) Object.defineProperty(globalThis, key, { configurable: true, value: key === "window" ? dom : key === "getComputedStyle" ? dom.getComputedStyle.bind(dom) : key === "requestAnimationFrame" ? () => 0 : key === "cancelAnimationFrame" ? () => {} : dom[key] });
 });
 afterEach(() => {
   cleanup();
+  for (const [key, descriptor] of originalClientDims) {
+    if (descriptor) Object.defineProperty(dom.HTMLElement.prototype, key, descriptor);
+    else Reflect.deleteProperty(dom.HTMLElement.prototype, key);
+  }
   dom.close();
   for (const key of globals) {
     const descriptor = original.get(key);

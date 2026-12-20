@@ -1,7 +1,7 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
-import { ordinaryGameFilter } from "./game-visibility.js";
+import { operatorInspectionGameFilter } from "./game-visibility.js";
 
 export interface EvidenceAccessor {
   userId?: string;
@@ -60,6 +60,11 @@ export function hasPrivateEvidenceAccess(accessor: EvidenceAccessor): boolean {
     roles.has("producer");
 }
 
+export function hasPuzzlerEvidenceAccess(accessor: EvidenceAccessor): boolean {
+  const permissions = new Set(accessor.permissions ?? []);
+  return permissions.has("manage_competitions");
+}
+
 function unavailableStatus(row: {
   redactionStatus: string;
   expiresAt: string | null;
@@ -116,17 +121,24 @@ async function readEvidenceManifestInternal(
       )
     : eq(schema.gameEvidenceManifests.id, request.manifestId);
 
-  const row = (await db
-    .select()
+  const matched = (await db
+    .select({
+      manifest: schema.gameEvidenceManifests,
+      gameKind: schema.games.gameKind,
+    })
     .from(schema.gameEvidenceManifests)
-    .where(and(conditions, inArray(schema.gameEvidenceManifests.gameId,
-      db.select({ id: schema.games.id }).from(schema.games).where(ordinaryGameFilter())))))[0];
+    .innerJoin(schema.games, eq(schema.games.id, schema.gameEvidenceManifests.gameId))
+    .where(and(conditions, operatorInspectionGameFilter())))[0];
 
-  if (!row) {
+  if (!matched) {
     return { ok: false, status: "not_found", error: "Evidence manifest not found" };
   }
+  const row = matched.manifest;
+  const authorized = matched.gameKind === "puzzler"
+    ? hasPuzzlerEvidenceAccess(request.accessor)
+    : hasPrivateEvidenceAccess(request.accessor);
 
-  if (!hasPrivateEvidenceAccess(request.accessor)) {
+  if (!authorized) {
     if (options.audit) {
       await auditEvidenceManifestRead(db, {
         manifestId: row.id,

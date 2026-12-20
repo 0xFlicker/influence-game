@@ -10,8 +10,16 @@ import { readHouseGameRetrospective } from "../services/house-game-retrospective
 import { HouseInspectionError } from "../services/house-game-access.js";
 import { assertRetrospectiveResumeInput, resumeHouseGameRetrospective } from "../services/house-retrospective-recovery.js";
 import { requireAuth, type AuthEnv } from "../middleware/auth.js";
+import { getPermissionsForUser } from "../db/rbac.js";
 import { DATABASE_STATE_HEADER, databaseWakingResponse } from "../middleware/database-wake.js";
 import { assertCutRecoveryInput, backfillHouseCuts, readCutDiagnostics, recoverHouseCuts } from "../services/house-cut-recovery.js";
+import {
+  CreditAccountPausedError,
+  CreditMeteringInputError,
+  extractStudioSessionId,
+  InsufficientCreditsError,
+  STUDIO_SESSION_ID_HEADER,
+} from "../services/credit-metering.js";
 import {
   buildAndWriteCompletedGameViewProjection,
   isCacheableCompletedGameResults,
@@ -67,9 +75,12 @@ export function createGameResultsRoutes(db: DrizzleDB, options: GameResultsRoute
   app.post("/api/games/:id/cuts/backfill", requireAuth(db), async c => {
     c.header("Cache-Control", "private, no-store");
     try {
+      const { roles } = await getPermissionsForUser(db, c.get("user").id);
+      if (!roles.includes("producer")) return c.json({ error: "Producer role required" }, 403);
       let input: unknown;
       try { input = await c.req.json(); } catch { throw new HouseInspectionError("invalid_input", "A JSON backfill body is required"); }
-      const result = await backfillHouseCuts(db, c.req.param("id"), input, c.get("user").id);
+      const studioSessionId = extractStudioSessionId(c.req.header(STUDIO_SESSION_ID_HEADER));
+      const result = await backfillHouseCuts(db, c.req.param("id"), input, c.get("user").id, { studioSessionId });
       await refreshPublicProjectionsBestEffort(db, {
         kind: "game_changed",
         gameId: c.req.param("id"),
@@ -77,13 +88,20 @@ export function createGameResultsRoutes(db: DrizzleDB, options: GameResultsRoute
       });
       return c.json(result);
     } catch (error) {
+      if (error instanceof InsufficientCreditsError) return c.json({ error: error.message, availableMillicredits: error.availableMillicredits, requiredMillicredits: error.requiredMillicredits }, 402);
+      if (error instanceof CreditAccountPausedError) return c.json({ error: error.message }, 403);
+      if (error instanceof CreditMeteringInputError) return c.json({ error: error.message }, 400);
       if (error instanceof HouseInspectionError) return c.json({ error: error.message }, error.code === "not_accessible" ? 403 : error.code === "invalid_input" ? 400 : 409);
       throw error;
     }
   });
   app.get("/api/games/:id/cuts/diagnostics", requireAuth(db), async c => {
     c.header("Cache-Control", "private, no-store");
-    try { return c.json(await readCutDiagnostics(db, c.req.param("id"), c.get("user").id)); }
+    try {
+      const { roles } = await getPermissionsForUser(db, c.get("user").id);
+      if (!roles.includes("producer")) return c.json({ error: "Producer role required" }, 403);
+      return c.json(await readCutDiagnostics(db, c.req.param("id"), c.get("user").id));
+    }
     catch (error) {
       if (error instanceof HouseInspectionError) return c.json({ error: error.message }, error.code === "not_accessible" ? 403 : 409);
       throw error;
@@ -92,10 +110,13 @@ export function createGameResultsRoutes(db: DrizzleDB, options: GameResultsRoute
   app.post("/api/games/:id/cuts/recover", requireAuth(db), async c => {
     c.header("Cache-Control", "private, no-store");
     try {
+      const { roles } = await getPermissionsForUser(db, c.get("user").id);
+      if (!roles.includes("producer")) return c.json({ error: "Producer role required" }, 403);
       let input: unknown;
       try { input = await c.req.json(); } catch { throw new HouseInspectionError("invalid_input", "A JSON recovery body is required"); }
       assertCutRecoveryInput(input);
-      const result = await recoverHouseCuts(db, c.req.param("id"), input, c.get("user").id);
+      const studioSessionId = extractStudioSessionId(c.req.header(STUDIO_SESSION_ID_HEADER));
+      const result = await recoverHouseCuts(db, c.req.param("id"), input, c.get("user").id, { studioSessionId });
       await refreshPublicProjectionsBestEffort(db, {
         kind: "game_changed",
         gameId: c.req.param("id"),
@@ -103,6 +124,9 @@ export function createGameResultsRoutes(db: DrizzleDB, options: GameResultsRoute
       });
       return c.json(result);
     } catch (error) {
+      if (error instanceof InsufficientCreditsError) return c.json({ error: error.message, availableMillicredits: error.availableMillicredits, requiredMillicredits: error.requiredMillicredits }, 402);
+      if (error instanceof CreditAccountPausedError) return c.json({ error: error.message }, 403);
+      if (error instanceof CreditMeteringInputError) return c.json({ error: error.message }, 400);
       if (error instanceof HouseInspectionError) return c.json({ error: error.message }, error.code === "not_accessible" ? 403 : error.code === "invalid_input" ? 400 : 409);
       throw error;
     }

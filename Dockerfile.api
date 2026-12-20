@@ -32,7 +32,7 @@ COPY packages/web/package.json packages/web/
 
 # Restore workspace-specific node_modules (bun creates symlinks into root .bun cache)
 COPY packages/web/src/ packages/web/src/
-COPY packages/web/tsconfig.json packages/web/
+COPY packages/web/tsconfig.json packages/web/tailwind.config.ts packages/web/
 COPY packages/web/public/fonts/ packages/web/public/fonts/
 COPY packages/web/public/visual/influence/rooms-v1/ packages/web/public/visual/influence/rooms-v1/
 COPY packages/web/public/visual/werewolf/rooms-v1/ packages/web/public/visual/werewolf/rooms-v1/
@@ -68,7 +68,8 @@ RUN bun build src/index.ts --target=bun --external sharp --outdir=dist --sourcem
   && bun build src/scripts/restore-database-from-s3.ts --target=bun --outdir=dist --entry-naming=restore-database-from-s3.js --sourcemap=external \
   && bun build src/scripts/run-single-game.ts --target=bun --external sharp --outdir=dist --entry-naming=run-single-game.js --sourcemap=external \
   && bun build src/scripts/run-job.ts --target=bun --external sharp --outdir=dist --entry-naming=run-job.js --sourcemap=external \
-  && bun build src/scripts/purge-private-traces.ts --target=bun --outdir=dist --entry-naming=purge-private-traces.js --sourcemap=external
+  && bun build src/scripts/purge-private-traces.ts --target=bun --outdir=dist --entry-naming=purge-private-traces.js --sourcemap=external \
+  && bun build src/scripts/retire-legacy-puzzler.ts --target=bun --outdir=dist --entry-naming=retire-legacy-puzzler.js --sourcemap=external
 
 # Slim runtime base — shared by ECS Fargate, Docker Compose, and AWS Lambda
 FROM oven/bun:1-slim AS runtime-base

@@ -2,8 +2,7 @@ import {generateWerewolfHouseNarration} from "@influence/engine/werewolf/house-n
 import { sanitizeOwnerLearningFailureExceptionForLog } from "./owner-learning-failure-evidence.js";
 import { notifyChampionshipGameCompletion } from "./championship-runtime.js";
 import { providerRequestTimeoutMs } from "./provider-request-timeout.js";
-import { MemoryReceiptPersistenceError, ProviderDeferredError, type PrivateDecisionTrace } from "@influence/engine";
-import { deferProviderGame } from "./provider-game-retry.js";
+import { MemoryReceiptPersistenceError, ProviderDeferredError } from "@influence/engine";
 import { freezeLiveAudio, ensureLiveAudio, pauseLiveAudio, LiveAudioBlocked } from "./audio-live.js";
 import { actorProviderManifest, type GameModelRouting } from "@influence/engine";
 import { fixtureWerewolfRetrospective, fixtureRetrospectiveCapacity, RetrospectiveExecutionError, ProviderUnavailableError } from "@influence/engine";
@@ -27,7 +26,16 @@ import {
 } from "@influence/engine/werewolf";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { createApiProviderExecutionHooks } from "./provider-call-journal.js";
-import { renewGameRunOwner } from "./game-ownership.js";
+import { DurableShutdownError } from "@influence/engine/durable-kernel";
+import {
+  createDurablePrivateTraceSink,
+  handleDurableProviderDeferral,
+  houseGameRunRegistry,
+  startDurableOwnerLeaseHeartbeat,
+  type StartDurableOwnerLeaseHeartbeatOptions,
+  type StartingDurableGameReservation,
+} from "./durable-kernel/index.js";
+import { relinquishDurableGameRunOwner } from "./game-ownership.js";
 import {
   lockWerewolfOwner,
   createWerewolfStore,
@@ -36,12 +44,7 @@ import {
   releaseWerewolfOwner,
 } from "./werewolf-games.js";
 import { loadPayloads } from "./payload-storage.js";
-import {
-  COGNITIVE_ARTIFACT_CAPTURE_VERSION,
-  writeCognitiveArtifactsForTrace,
-} from "./cognitive-artifact-writer.js";
-import { writePrivateDecisionTrace } from "./private-trace-writer.js";
-import { recordPromptReuseForTrace } from "./prompt-reuse-accounting.js";
+import { COGNITIVE_ARTIFACT_CAPTURE_VERSION } from "./cognitive-artifact-writer.js";
 import {
   createHouseGameMemoryEmbedder,
   indexWerewolfDialogueEvents,
@@ -142,84 +145,65 @@ export async function loadWerewolfSeatContinuity(
   return result;
 }
 
-function createWerewolfPrivateTraceSink(
-  db: DrizzleDB,
-  gameId: string,
-  ownerEpoch: string,
-): (trace: PrivateDecisionTrace) => Promise<void> {
-  return async (trace: PrivateDecisionTrace) => {
-    const enrichedTrace: PrivateDecisionTrace = {
-      ...trace,
-      gameId,
-      ownerEpoch,
-    };
-    const werewolfEventSequence = trace.boundary?.finalEventSequence;
-
-    try {
-      const artifactResult = await writeCognitiveArtifactsForTrace(db, {
-        gameId,
-        trace: enrichedTrace,
-        captureVersion: COGNITIVE_ARTIFACT_CAPTURE_VERSION,
-      });
-      if (!artifactResult.ok) {
-        console.warn(`[werewolf] Cognitive artifact capture degraded for ${gameId}: ${artifactResult.error}`);
-      }
-    } catch (error) {
-      console.warn(`[werewolf] Cognitive artifact capture failed for ${gameId}:`, error);
-    }
-
-    try {
-      const traceResult = await writePrivateDecisionTrace(db, {
-        gameId,
-        ownerEpoch,
-        trace: enrichedTrace,
-      });
-      if (!traceResult.ok) {
-        console.warn(`[werewolf] Private trace degraded for ${gameId}: ${traceResult.error}`);
-      }
-    } catch (error) {
-      console.warn(`[werewolf] Private trace sink failed for ${gameId}:`, error);
-    }
-
-    try {
-      await recordPromptReuseForTrace(db, {
-        gameId,
-        ownerEpoch,
-        trace: enrichedTrace,
-        eventSequence: werewolfEventSequence,
-      });
-    } catch (error) {
-      console.warn(`[werewolf] Prompt reuse capture failed for ${gameId}:`, error);
-    }
-  };
-}
-
-const active = new Map<string, { controller: AbortController; promise: Promise<void> }>();
-export const isWerewolfRunning = (gameId: string) => active.has(gameId);
-export const activeWerewolfCount = () => active.size;
+export const isWerewolfRunning = (gameId: string) =>
+  houseGameRunRegistry.isRunning(gameId, "werewolf");
+export const activeWerewolfCount = () => houseGameRunRegistry.count("werewolf");
 export function abortWerewolf(gameId: string) {
-  const game = active.get(gameId);
-  game?.controller.abort();
-  return Boolean(game);
+  return houseGameRunRegistry.abort(gameId, undefined, "werewolf");
 }
 export async function abortAllWerewolf() {
-  const games = [...active.values()];
-  for (const game of games) game.controller.abort();
-  await Promise.all(games.map((game) => game.promise));
+  await houseGameRunRegistry.abortAll({ gameKind: "werewolf" });
 }
 
 export async function waitForWerewolfCompletion(gameId: string): Promise<void> {
-  const running = active.get(gameId);
-  if (running) {
-    await running.promise;
-  }
+  await houseGameRunRegistry.waitForCompletion(gameId, "werewolf");
 }
 
-export async function startWerewolfRuntime(db: DrizzleDB, gameId: string, ownerEpoch: string, agentOverride?: WerewolfAgent) {
-  if (active.has(gameId)) throw new Error("Werewolf is already running");
-  const [game] = await db.select().from(schema.games).where(eq(schema.games.id, gameId));
-  if (!game || game.gameKind !== "werewolf" || game.status !== "in_progress") throw new Error("Werewolf is not running");
-  const controller = new AbortController();
+export interface StartWerewolfRuntimeOptions {
+  readonly signal?: AbortSignal;
+  readonly reservation?: StartingDurableGameReservation;
+  readonly heartbeatIntervalMs?: number;
+  readonly renewLease?: StartDurableOwnerLeaseHeartbeatOptions["renew"];
+  readonly freezeLiveAudioFn?: typeof freezeLiveAudio;
+}
+
+export async function startWerewolfRuntime(
+  db: DrizzleDB,
+  gameId: string,
+  ownerEpoch: string,
+  agentOverride?: WerewolfAgent,
+  options: StartWerewolfRuntimeOptions = {},
+) {
+  const ownsReservation = !options.reservation;
+  if (ownsReservation) {
+    if (houseGameRunRegistry.isRunning(gameId, "werewolf")) throw new Error("Werewolf is already running");
+  } else if (houseGameRunRegistry.get(gameId, "werewolf")) {
+    throw new Error("Werewolf is already running");
+  }
+
+  const reservation = options.reservation ?? houseGameRunRegistry.beginStarting(gameId, "werewolf", {
+    signal: options.signal,
+  });
+  const startupSignal = reservation.signal;
+  const abortIfStartupCancelled = async () => {
+    if (!startupSignal.aborted) return;
+    await relinquishDurableGameRunOwner(
+      db,
+      gameId,
+      ownerEpoch,
+      "startup_cancelled_before_run",
+    ).catch(() => false);
+    throw startupSignal.reason instanceof Error
+      ? startupSignal.reason
+      : new DurableShutdownError("Werewolf startup cancelled before execution");
+  };
+
+  try {
+    await abortIfStartupCancelled();
+    const [game] = await db.select().from(schema.games).where(eq(schema.games.id, gameId));
+    if (!game || game.gameKind !== "werewolf" || game.status !== "in_progress") throw new Error("Werewolf is not running");
+    await abortIfStartupCancelled();
+    const controller = new AbortController();
   const config = JSON.parse(game.config) as Record<string, unknown>;
   const mockAgent: WerewolfAgent = { prepareRetrospectiveCapacity: fixtureRetrospectiveCapacity, getRetrospectiveStatement: fixtureWerewolfRetrospective, async decide({ request, observation }) {
     if (request.action === "snipe") return {kind: "item_use", itemId: null, targetId: null, text: "I am holding my shot tonight for better information.", cue: null};
@@ -304,18 +288,15 @@ export async function startWerewolfRuntime(db: DrizzleDB, gameId: string, ownerE
           signal,
         });
       },
-      privateTraceSink: createWerewolfPrivateTraceSink(db, gameId, ownerEpoch),
+      privateTraceSink: createDurablePrivateTraceSink(db, {
+        gameId,
+        ownerEpoch,
+        gameKind: "werewolf",
+        cognitiveArtifactCaptureVersion: COGNITIVE_ARTIFACT_CAPTURE_VERSION,
+        logPrefix: "[werewolf]",
+      }),
     },
   }));
-  let heartbeatFailure = false;
-  const heartbeat = setInterval(() => {
-    void renewGameRunOwner(db, gameId, ownerEpoch).catch((error) => {
-      console.error(`[werewolf] Lease renewal failed for ${gameId}`, error);
-      heartbeatFailure = true;
-      controller.abort();
-    });
-  }, 30_000);
-  heartbeat.unref();
   const store = createWerewolfStore(db, gameId, ownerEpoch, config.audioMode === true);
   let prepareIntroduction = async () => {};
   if (isRealModelRun) {
@@ -404,40 +385,87 @@ export async function startWerewolfRuntime(db: DrizzleDB, gameId: string, ownerE
     };
   }
   if (config.audioMode === true) {
-    await freezeLiveAudio(db, gameId);
+    if (startupSignal.aborted) await abortIfStartupCancelled();
+    await (options.freezeLiveAudioFn ?? freezeLiveAudio)(db, gameId);
     const append = store.append;
     store.append = async (event, retrospectiveInput) => {
       await append(event, retrospectiveInput);
       await ensureLiveAudio(db, gameId, ownerEpoch, controller.signal);
     };
   }
-  const promise = prepareIntroduction().then(recoverVisuals).then(async () => {
-    if (config.audioMode === true && (await store.read()).length) await ensureLiveAudio(db, gameId, ownerEpoch, controller.signal);
-    return runWerewolf(store, agent, controller.signal);
-  })
-    .then(async () => { if (config.audioMode === true) await completeWerewolfAudioGame(db,gameId,ownerEpoch); })
-    .then(() => notifyChampionshipGameCompletion(db, gameId))
-    .catch(async (error) => {
-      if (error instanceof ProviderDeferredError && !controller.signal.aborted && !heartbeatFailure) { await deferProviderGame(db, gameId, ownerEpoch, error); return; }
-      if (error instanceof LiveAudioBlocked) { await pauseLiveAudio(db, gameId, ownerEpoch); return; }
-      if (error instanceof RetrospectiveExecutionError && !controller.signal.aborted && !heartbeatFailure) {
-        await pauseRetrospectiveExecution(db, gameId, ownerEpoch, error);
-        return;
-      }
-      if (error instanceof WerewolfVisualBlocked) return;
-      // A circuit cooldown is recoverable. Release ownership without advancing the
-      // frozen turn or suspending the game; the worker can reclaim after health recovery.
-      const circuitOpen = error instanceof ProviderUnavailableError && error.outcome.kind === "circuit_open";
-      if (!controller.signal.aborted) {
-        if (circuitOpen) console.warn(`[werewolf] Waiting for provider health recovery for ${gameId}; frozen turn preserved`);
-        else console.error(`[werewolf] Execution failed for ${gameId}`, error);
-      }
-      let diagnostic = sanitizeOwnerLearningFailureExceptionForLog(error);
-      while (diagnostic.cause) diagnostic = diagnostic.cause;
-      try { await releaseWerewolfOwner(db, gameId, ownerEpoch, !circuitOpen && !controller.signal.aborted && !heartbeatFailure,
-        { message: diagnostic.message.slice(0, 2048), code: diagnostic.code ?? null }); }
-      catch (releaseError) { console.error(`[werewolf] Owner release failed for ${gameId}; lease expiry will fence recovery`, releaseError); }
+  // Final cancellation gate MUST be synchronous on the non-cancelled path so no microtask
+  // window exists between checking `startupSignal.aborted`, starting the heartbeat, and registering.
+  if (startupSignal.aborted) {
+    await abortIfStartupCancelled();
+  }
+
+  // Start the renewal heartbeat only after all fallible initialization completes,
+  // and guarantee immediate teardown if registration itself throws.
+  const heartbeat = startDurableOwnerLeaseHeartbeat(db, {
+    gameId,
+    ownerEpoch,
+    gameKind: "werewolf",
+    intervalMs: options.heartbeatIntervalMs ?? 30_000,
+    signal: controller.signal,
+    ...(options.renewLease ? { renew: options.renewLease } : {}),
+    onLeaseLost: (error) => {
+      console.error(`[werewolf] Lease renewal failed for ${gameId}`, error);
+      controller.abort();
+    },
+  });
+  try {
+    const promise = prepareIntroduction().then(recoverVisuals).then(async () => {
+      if (config.audioMode === true && (await store.read()).length) await ensureLiveAudio(db, gameId, ownerEpoch, controller.signal);
+      return runWerewolf(store, agent, controller.signal);
     })
-    .finally(() => { clearInterval(heartbeat); active.delete(gameId); });
-  active.set(gameId, { controller, promise });
+      .then(async () => { if (config.audioMode === true) await completeWerewolfAudioGame(db,gameId,ownerEpoch); })
+      .then(() => notifyChampionshipGameCompletion(db, gameId))
+      .catch(async (error) => {
+        if (error instanceof ProviderDeferredError) {
+          const outcome = await handleDurableProviderDeferral(db, {
+            gameId,
+            ownerEpoch,
+            error,
+            aborted: controller.signal.aborted,
+            leaseLost: heartbeat.leaseLost,
+          });
+          if (outcome !== "skipped") return;
+        }
+        if (error instanceof LiveAudioBlocked) { await pauseLiveAudio(db, gameId, ownerEpoch); return; }
+        if (error instanceof RetrospectiveExecutionError && !controller.signal.aborted && !heartbeat.leaseLost) {
+          await pauseRetrospectiveExecution(db, gameId, ownerEpoch, error);
+          return;
+        }
+        if (error instanceof WerewolfVisualBlocked) return;
+        // A circuit cooldown is recoverable. Release ownership without advancing the
+        // frozen turn or suspending the game; the worker can reclaim after health recovery.
+        const circuitOpen = error instanceof ProviderUnavailableError && error.outcome.kind === "circuit_open";
+        if (!controller.signal.aborted) {
+          if (circuitOpen) console.warn(`[werewolf] Waiting for provider health recovery for ${gameId}; frozen turn preserved`);
+          else console.error(`[werewolf] Execution failed for ${gameId}`, error);
+        }
+        let diagnostic = sanitizeOwnerLearningFailureExceptionForLog(error);
+        while (diagnostic.cause) diagnostic = diagnostic.cause;
+        try { await releaseWerewolfOwner(db, gameId, ownerEpoch, !circuitOpen && !controller.signal.aborted && !heartbeat.leaseLost,
+          { message: diagnostic.message.slice(0, 2048), code: diagnostic.code ?? null }); }
+        catch (releaseError) { console.error(`[werewolf] Owner release failed for ${gameId}; lease expiry will fence recovery`, releaseError); }
+      })
+      .finally(() => { heartbeat.stop(); houseGameRunRegistry.unregister(gameId, promise); });
+    houseGameRunRegistry.register({
+      gameId,
+      gameKind: "werewolf",
+      ownerEpoch,
+      startedAt: new Date(),
+      promise,
+      abort: () => controller.abort(),
+    });
+  } catch (error) {
+    heartbeat.stop();
+    throw error;
+  }
+  } finally {
+    if (ownsReservation) {
+      reservation.finish();
+    }
+  }
 }
