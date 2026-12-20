@@ -793,6 +793,8 @@ describe("owner learning provider", () => {
 
   test("reconciles an unsent dispatch intent if cancellation arrives while onDispatchIntent is persisting", async () => {
     const controller = new AbortController();
+    let markDispatchEntered!: () => void;
+    const dispatchEntered = new Promise<void>((resolve) => { markDispatchEntered = resolve; });
     let releaseDispatchWrite!: () => void;
     const dispatchWriteGate = new Promise<void>((resolve) => { releaseDispatchWrite = resolve; });
     let rawCalls = 0;
@@ -814,6 +816,7 @@ describe("owner learning provider", () => {
       signal: controller.signal,
       observer: {
         async onDispatchIntent() {
+          markDispatchEntered();
           await dispatchWriteGate;
         },
         async onTerminalOutcome(event) {
@@ -828,12 +831,18 @@ describe("owner learning provider", () => {
       },
     });
 
-    // Wait a tick for onDispatchIntent to start, abort while the DB write is pending, then release it.
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await dispatchEntered;
     controller.abort(new Error("SIGTERM"));
     releaseDispatchWrite();
 
-    await expect(invokePromise).rejects.toThrow();
+    let caught: unknown;
+    try {
+      await invokePromise;
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeDefined();
+    expect(caught).not.toBeInstanceOf(OwnerLearningProviderError);
     expect(rawCalls).toBe(0);
     expect(terminalOutcomes).toEqual([{ transportOrdinal: 1, httpStatus: 0 }]);
   });

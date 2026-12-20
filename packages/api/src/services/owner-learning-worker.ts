@@ -2246,6 +2246,31 @@ export async function runClaimedOwnerLearningReview(
         });
         return false;
       }
+      if (activeCall.current) {
+        const requeuedUnsent = await db.transaction(async (tx) => {
+          await lockReview(tx, review.id);
+          const nowIso = now().toISOString();
+          const lockedReview = await requireActiveLease(tx, review.id, claim.leaseToken, nowIso);
+          const latestCall = (await loadPayloads(tx.select().from(schema.agentLearningReviewCalls)
+            .where(eq(schema.agentLearningReviewCalls.id, activeCall.current!.id)).limit(1)))[0];
+          const lastReceipt = latestCall?.transportReceipts.at(-1);
+          if (
+            latestCall?.state === "dispatched"
+            && lastReceipt?.terminalOutcomeAt != null
+            && lastReceipt.terminalHttpStatus === 0
+          ) {
+            await tx.update(schema.agentLearningReviews).set({
+              analysisStatus: lockedReview.ownerRetryCount > 0 ? "retry_queued" : "queued",
+              leaseTokenHash: null,
+              leaseExpiresAt: null,
+              updatedAt: nowIso,
+            }).where(activeLeaseWhere(review.id, claim.leaseToken, nowIso));
+            return true;
+          }
+          return false;
+        }).catch(() => false);
+        if (requeuedUnsent) return false;
+      }
       const diagnostic = createOwnerLearningFailureDiagnostic({
         phase: executionPhase.current,
         failureCode: "worker_interrupted",

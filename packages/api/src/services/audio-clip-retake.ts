@@ -1183,6 +1183,7 @@ export async function runAudioClipRetakeJob(
       }
 
       let clipDone = false;
+      let terminalFailureCommitted = false;
       let clipError: string | null =
         priorConsumedAttempts >= MAX_RETAKE_ATTEMPTS_PER_CLIP
           ? `Audio retake attempt allowance (${MAX_RETAKE_ATTEMPTS_PER_CLIP}) exhausted across worker interruptions`
@@ -1291,12 +1292,19 @@ export async function runAudioClipRetakeJob(
               ? error.evidence
               : { retakeJobId: job.id, failure: error instanceof Error ? error.message : "Audio retake failed" },
           );
+          const clipFailureMessage = error instanceof Error ? error.message : "Audio retake failed";
           const authBackoffAttempt = undispatchedAuthRetries;
           if (canRetryUndispatchedAuth) {
             undispatchedAuthRetries++;
             item.undispatchedAuthRetries = undispatchedAuthRetries;
           } else if (!isUndispatchedAuth) {
             item.attemptsConsumed = attempt + 1;
+          }
+          const commitTerminalAuthFailure = isUndispatchedAuth && !canRetry;
+          if (commitTerminalAuthFailure) {
+            item.status = "failed";
+            item.error = clipFailureMessage;
+            failedCount++;
           }
           const failCheckpointPayload = await storeJson(payload as unknown as Record<string, unknown>);
           await db.transaction(async tx => {
@@ -1312,15 +1320,30 @@ export async function runAudioClipRetakeJob(
                 evidence: failEvidence,
               })
               .where(eq(attempts.id, attemptId));
+            const costPatch = commitTerminalAuthFailure
+              ? await tx
+                  .select({ totalCost: sql<string | null>`SUM(${attempts.costMicrousd})::bigint` })
+                  .from(attempts)
+                  .where(eq(attempts.leaseId, job.id))
+                  .then(([agg]) => ({
+                    completedCount,
+                    failedCount,
+                    costMicrousd: agg?.totalCost !== null && agg?.totalCost !== undefined ? Number(agg.totalCost) : null,
+                  }))
+              : {};
             await tx
               .update(retakeJobs)
               .set({
+                ...costPatch,
                 requestPayload: failCheckpointPayload,
                 updatedAt: new Date(),
               })
               .where(guard);
           });
-          clipError = error instanceof Error ? error.message : "Audio retake failed";
+          clipError = clipFailureMessage;
+          if (commitTerminalAuthFailure) {
+            terminalFailureCommitted = true;
+          }
           if (!canRetry) break;
           const delayMs = backoffFor(
             canRetryUndispatchedAuth ? authBackoffAttempt : attempt,
@@ -1504,7 +1527,7 @@ export async function runAudioClipRetakeJob(
         break;
       }
 
-      if (!clipDone) {
+      if (!clipDone && !terminalFailureCommitted) {
         item.status = "failed";
         item.error = clipError ?? "Audio retake failed";
         failedCount++;

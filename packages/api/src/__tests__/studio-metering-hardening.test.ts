@@ -4215,9 +4215,41 @@ describe("Pass A metering, render retry, sparse audio, and retake hardening", ()
     expect(exhaustedJob?.status).toBe("failed");
     expect(exhaustedJob?.failedCount).toBe(1);
     const exhaustedPayload = await readJson(exhaustedJob!.requestPayload!) as {
-      items: Array<{ undispatchedAuthRetries?: number; attemptsConsumed?: number }>;
+      items: Array<{ status: string; undispatchedAuthRetries?: number; attemptsConsumed?: number }>;
     };
+    expect(exhaustedPayload.items[0]?.status).toBe("failed");
     expect(exhaustedPayload.items[0]?.undispatchedAuthRetries).toBe(3);
     expect(exhaustedPayload.items[0]?.attemptsConsumed ?? 0).toBe(0);
+
+    // Part C (F-006 crash between exhausted attempt commit and job finalization):
+    // Simulate a worker crash immediately after the 4th undispatched auth failure commits
+    // (job still running with expired lease, terminal item failure atomically persisted in requestPayload).
+    // Reclaiming the job must finalize it as failed with ZERO additional provider calls.
+    await db
+      .update(schema.audioClipRetakeJobs)
+      .set({
+        status: "running",
+        leaseUntil: new Date(Date.now() - 60_000),
+        failure: null,
+        finishedAt: null,
+      })
+      .where(eq(schema.audioClipRetakeJobs.id, boundedRetake.jobId));
+    let postCrashCalls = 0;
+    const postCrashOutcome = await runAudioClipRetakeJob(db, {
+      onlyJobId: boundedRetake.jobId,
+      backoffMs: () => 0,
+      provider: async () => {
+        postCrashCalls += 1;
+        throw new Error("Provider must not be invoked after exhausted auth item committed");
+      },
+    });
+    expect(postCrashOutcome).toBe("processed");
+    expect(postCrashCalls).toBe(0);
+    const [reclaimedExhausted] = await db
+      .select()
+      .from(schema.audioClipRetakeJobs)
+      .where(eq(schema.audioClipRetakeJobs.id, boundedRetake.jobId));
+    expect(reclaimedExhausted?.status).toBe("failed");
+    expect(reclaimedExhausted?.failedCount).toBe(1);
   });
 });

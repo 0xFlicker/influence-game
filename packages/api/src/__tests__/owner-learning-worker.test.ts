@@ -4461,100 +4461,148 @@ describe("owner learning worker durability", () => {
     expect(link?.gameEvidenceId).not.toBeNull();
   });
 
-  test("PR #593 F-003: cancellation during dispatch-intent persistence leaves unsent call resumable across lease expiry without consuming an attempt", async () => {
+  test("PR #593 F-003: cancellation during dispatch-intent persistence leaves unsent call automatically reclaimable via runClaimedOwnerLearningReview without consuming an attempt or owner retry", async () => {
     const db = await setupTestDB();
     const fixture = await insertPlayedOwnerLearningAgent(db);
     const reviewId = await startFixtureOwnerLearningReview(db, fixture);
-    const t0 = new Date("2026-08-04T03:00:00.000Z");
+    let clockMs = Date.parse("2026-08-04T03:00:00.000Z");
+
+    // Part A: graceful cancellation under active lease through runClaimedOwnerLearningReview
     const firstClaim = await claimOwnerLearningReview(db, {
       targetReviewId: reviewId,
-      now: t0,
+      now: new Date(clockMs),
     });
     expect(firstClaim).not.toBeNull();
 
-    const reservation = await reserveOwnerLearningCall(db, {
-      reviewId,
-      leaseToken: firstClaim!.leaseToken,
-      stage: "scanning_narratives",
-      inputPolicyHash: "hash-cancel-intent-recovery",
-      requestEvidence: { instructions: "Review.", games: [{ gameId: "g-1" }] },
-      now: new Date("2026-08-04T03:00:01.000Z"),
-    });
-    expect(reservation.reused).toBe(false);
-    expect(reservation.ordinal).toBe(1);
-    expect(reservation.attemptOrdinal).toBe(1);
-
-    const realObserver = createOwnerLearningTransportObserver(db, {
-      reviewId,
-      callId: reservation.callId,
-      leaseToken: firstClaim!.leaseToken,
-    });
     const controller = new AbortController();
+    let markIntentEntered!: () => void;
+    const intentEntered = new Promise<void>((resolve) => { markIntentEntered = resolve; });
     let releaseIntentWrite!: () => void;
     const intentWriteGate = new Promise<void>((resolve) => { releaseIntentWrite = resolve; });
     let rawFetchCalls = 0;
+    let firstInvokeError: unknown;
 
-    const provider = createOwnerLearningOpenAIProvider({
+    const realProvider = createOwnerLearningOpenAIProvider({
       apiKey: "sk-test-worker-cancel-intent",
       fetch: async () => {
         rawFetchCalls += 1;
         return new Response("{}", { status: 200 });
       },
       wait: async () => undefined,
-      now: () => new Date("2026-08-04T03:00:02.000Z"),
+      now: () => new Date(clockMs += 100),
     });
 
-    const invokePromise = provider.invoke({
-      input: { instructions: "Review.", games: [{ gameId: "g-1" }] },
-      responseSchema: { type: "object", additionalProperties: false },
-      serviceTier: "auto",
+    const projector = async (_db: unknown, selection: Parameters<typeof fakeOwnerLearningProjection>[0]) =>
+      fakeOwnerLearningProjection(selection, new Map([[fixture.gameId, fixture.gameEvidenceId]]));
+
+    const firstRunPromise = runClaimedOwnerLearningReview(db, firstClaim!, {
+      projector,
       signal: controller.signal,
-      observer: {
-        async onDispatchIntent(event) {
-          await realObserver.onDispatchIntent(event);
-          await intentWriteGate;
+      provider: {
+        async invoke(request) {
+          try {
+            return await realProvider.invoke({
+              ...request,
+              observer: {
+                async onDispatchIntent(event) {
+                  await request.observer.onDispatchIntent(event);
+                  markIntentEntered();
+                  await intentWriteGate;
+                },
+                onTerminalOutcome: (event) => request.observer.onTerminalOutcome(event),
+              },
+            });
+          } catch (error) {
+            firstInvokeError = error;
+            throw error;
+          }
         },
-        onTerminalOutcome: (event) => realObserver.onTerminalOutcome(event),
       },
-      resumeTransport: reservation.resumeTransport,
+      now: () => new Date(clockMs += 100),
     });
 
-    await new Promise((resolve) => setTimeout(resolve, 15));
+    await Promise.race([
+      intentEntered,
+      firstRunPromise.then((res) => {
+        throw new Error(`firstRunPromise exited early (${res}) before onDispatchIntent`);
+      }),
+    ]);
     controller.abort(new Error("SIGTERM during dispatch intent persistence"));
     releaseIntentWrite();
-    await expect(invokePromise).rejects.toThrow();
+    const firstCompleted = await firstRunPromise;
+    expect(firstCompleted).toBe(false);
     expect(rawFetchCalls).toBe(0);
+    expect(firstInvokeError).toBeDefined();
+    expect(firstInvokeError).not.toBeInstanceOf(OwnerLearningProviderError);
 
-    // After lease expiry, worker-2 claims the review: reconcileExpiredReviewCalls must treat the
-    // confirmed unsent receipt (httpStatus=0) as resumable instead of failing as worker_interrupted/ambiguous.
-    const tExpired = new Date("2026-08-04T03:10:00.000Z");
+    const [reviewAfterCancel] = await db.select().from(schema.agentLearningReviews)
+      .where(eq(schema.agentLearningReviews.id, reviewId));
+    expect(reviewAfterCancel?.analysisStatus).toBe("queued");
+    expect(reviewAfterCancel?.ownerRetryCount).toBe(0);
+    expect(reviewAfterCancel?.leaseTokenHash).toBeNull();
+
+    // Worker 2 automatically reclaims the queued review without any owner retry and reuses call #1
     const secondClaim = await claimOwnerLearningReview(db, {
       targetReviewId: reviewId,
-      now: tExpired,
+      now: new Date(clockMs += 1_000),
     });
     expect(secondClaim).not.toBeNull();
 
-    const resumed = await reserveOwnerLearningCall(db, {
-      reviewId,
-      leaseToken: secondClaim!.leaseToken,
-      stage: "scanning_narratives",
-      inputPolicyHash: "hash-cancel-intent-recovery",
-      requestEvidence: { instructions: "Review.", games: [{ gameId: "g-1" }] },
-      now: new Date("2026-08-04T03:10:01.000Z"),
+    const observedResumes: Array<{ nextTransportOrdinal: number }> = [];
+    const secondCompleted = await runClaimedOwnerLearningReview(db, secondClaim!, {
+      projector,
+      provider: {
+        async invoke(request) {
+          observedResumes.push({ nextTransportOrdinal: request.resumeTransport.nextTransportOrdinal });
+          await request.observer.onDispatchIntent({
+            transportOrdinal: request.resumeTransport.nextTransportOrdinal,
+            attemptedTier: "auto",
+            dispatchedAtMs: clockMs += 100,
+          });
+          await request.observer.onTerminalOutcome({
+            transportOrdinal: request.resumeTransport.nextTransportOrdinal,
+            attemptedTier: "auto",
+            httpStatus: 200,
+            latencyMs: 80,
+            completedAtMs: clockMs += 80,
+          });
+          return successfulProviderTurn({
+            provisionalThemes: ["vote timing"],
+            selectedMomentHandles: [],
+            findings: [],
+            finalResult: {
+              diagnosis: "Recovered cleanly after pre-transmission cancellation.",
+              analysisTrack: "evidence_rich",
+              strategyHealthClassification: null,
+              scorecard: [{ dimension: "Social read", rating: "solid", summary: "Steady play." }],
+              strengths: [],
+              profileConflicts: [],
+              recommendations: [],
+              proposal: null,
+              noChange: { rationale: "Keep the standing strategy." },
+            },
+          });
+        },
+      },
+      now: () => new Date(clockMs += 100),
     });
-    expect(resumed.reused).toBe(true);
-    expect(resumed.callId).toBe(reservation.callId);
-    expect(resumed.ordinal).toBe(1);
-    expect(resumed.attemptOrdinal).toBe(1);
-    expect(resumed.resumeTransport.nextTransportOrdinal).toBe(2);
+    expect(secondCompleted).toBe(true);
+    expect(observedResumes).toEqual([{ nextTransportOrdinal: 2 }]);
 
     const calls = await db.select().from(schema.agentLearningReviewCalls)
       .where(eq(schema.agentLearningReviewCalls.reviewId, reviewId));
     expect(calls).toHaveLength(1);
-    expect(calls[0]!.state).toBe("dispatched");
-    expect(calls[0]!.transportReceipts).toHaveLength(1);
+    expect(calls[0]!.ordinal).toBe(1);
+    expect(calls[0]!.attemptOrdinal).toBe(1);
+    expect(calls[0]!.state).toBe("succeeded");
+    expect(calls[0]!.transportReceipts).toHaveLength(2);
     expect(calls[0]!.transportReceipts[0]!.terminalHttpStatus).toBe(0);
     expect(calls[0]!.transportReceipts[0]!.terminalOutcomeAt).not.toBeNull();
+    expect(calls[0]!.transportReceipts[1]!.terminalHttpStatus).toBe(200);
+    const [finalReview] = await db.select().from(schema.agentLearningReviews)
+      .where(eq(schema.agentLearningReviews.id, reviewId));
+    expect(finalReview?.ownerRetryCount).toBe(0);
+    expect(finalReview?.analysisStatus).toBe("no_change");
   });
 });
 
