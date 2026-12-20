@@ -82,6 +82,7 @@ import {
   resolveGameProfileParticipants,
   resolveSeasonProfileParticipants,
   tryReadPublicAgentArtworkSource,
+  tryReadPublicPlayerProfileFromStore,
   type PublicAgentArtworkSourceSnapshot,
   type PublicAgentCardEnvelope,
   type PublicAgentProfileSnapshot,
@@ -134,8 +135,10 @@ import {
   refreshPublicChampionshipSnapshots,
   refreshPublicGamesCatalogSnapshot,
   refreshPublicGamesCollectionSnapshots,
+  slicePublicGamesCatalogForHouseList,
   slicePublicGamesCatalogForInfluenceList,
   slicePublicGamesCatalogForWerewolfList,
+  tryReadPublicGamesCatalogFromStore,
   withGameProjectionLock,
   withSnapshotProjectionLock,
   writeCompletedGameIdIndexToStore,
@@ -178,8 +181,10 @@ export {
   PUBLIC_NON_COMPLETED_GAME_VIEW_NAMES,
   purgeCompletedGameViewProjections,
   purgePublicNonCompletedGameProjections,
+  slicePublicGamesCatalogForHouseList,
   slicePublicGamesCatalogForInfluenceList,
   slicePublicGamesCatalogForWerewolfList,
+  tryReadPublicGamesCatalogFromStore,
   type CompletedGameViewEnvelope,
   type CompletedGameViewName,
   type PublicAgentArtworkSourceSnapshot,
@@ -1174,7 +1179,7 @@ function applyFreshSeasonBundleClock(
   };
 }
 
-function isSeasonBundleExpiredByAdmissionBoundary(
+export function isSeasonBundleExpiredByAdmissionBoundary(
   snapshot: PublicSeasonBundleSnapshot,
   nowMs: number,
 ): boolean {
@@ -1345,12 +1350,19 @@ export async function readPublicPostgameTrailersSnapshot(
   };
 }
 
+export async function tryReadPublicSeasonsIndexFromStore(
+  options: Pick<ReadProjectionOptions, "store"> = {},
+): Promise<PublicSeasonsIndexSnapshot | null> {
+  const store = options.store ?? activePublicProjectionStore();
+  return tryStoreGetJson(store, PROJECTION_KEYS.seasonsIndex, isSeasonsIndexSnapshot);
+}
+
 export async function readPublicSeasonsIndexSnapshot(
   db: DrizzleDB,
   options: ReadProjectionOptions = {},
 ): Promise<ProjectionReadResult<PublicSeasonsIndexSnapshot>> {
   const store = options.store ?? activePublicProjectionStore();
-  const cached = await tryStoreGetJson(store, PROJECTION_KEYS.seasonsIndex, isSeasonsIndexSnapshot);
+  const cached = await tryReadPublicSeasonsIndexFromStore({ store });
   if (cached) {
     const body = JSON.stringify(cached);
     return {
@@ -1761,6 +1773,14 @@ export async function readPublicGamesCatalogProjection(
   return readGamesCatalogFromStore(db, { ...options, store });
 }
 
+export async function tryReadPublicGamesCatalogProjectionZeroDb(
+  options: Pick<ReadProjectionOptions, "store" | "now"> = {},
+): Promise<PublicGamesCatalogSnapshot | null> {
+  const store = options.store ?? activePublicProjectionStore();
+  const nowMs = (options.now?.() ?? new Date()).getTime();
+  return tryReadPublicGamesCatalogFromStore(store, nowMs);
+}
+
 export async function readPublicGamesPageProjection(
   db: DrizzleDB,
   searchParams: URLSearchParams,
@@ -2129,6 +2149,15 @@ export async function readPublicPlayerProfileSnapshot(
     ...options,
     store,
   });
+}
+
+export async function tryReadPublicPlayerProfileProjectionZeroDb(
+  identifier: string,
+  gameKind: ParticipationFilter = "all",
+  options: Pick<ReadProjectionOptions, "store"> = {},
+) {
+  const store = options.store ?? activePublicProjectionStore();
+  return tryReadPublicPlayerProfileFromStore(store, identifier, gameKind);
 }
 
 export async function readPublicPlayerHistoryPageSnapshot(

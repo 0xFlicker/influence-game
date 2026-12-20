@@ -34,15 +34,15 @@ export type HouseGame = typeof schema.games.$inferSelect;
 export type HouseCollection = "public" | "mine" | "producer";
 export type HouseGameVisibility = "public" | "unlisted" | "hidden";
 
-const VALID_GAME_STATUSES = new Set<GameStatus>([
+export const VALID_GAME_STATUSES = new Set<GameStatus>([
   "waiting",
   "in_progress",
   "completed",
   "cancelled",
   "suspended",
 ]);
-const VALID_TRACK_TYPES = new Set<TrackType>(["custom", "free"]);
-const VALID_VISIBILITIES = new Set<HouseGameVisibility>(["public", "unlisted", "hidden"]);
+export const VALID_TRACK_TYPES = new Set<TrackType>(["custom", "free"]);
+export const VALID_VISIBILITIES = new Set<HouseGameVisibility>(["public", "unlisted", "hidden"]);
 const VALID_COLLECTIONS = new Set<HouseCollection>(["public", "mine", "producer"]);
 
 export interface ListHouseGamesInput {
@@ -76,7 +76,7 @@ export interface HouseCatalogGame {
   winner?: string | null;
 }
 
-interface HouseCatalogCursorBinding {
+export interface HouseCatalogCursorBinding {
   collection: HouseCollection;
   gameKind: HouseGameKind | null;
   status: GameStatus | null;
@@ -139,7 +139,7 @@ export function houseGameVisibility(
   }
 }
 
-function parseJsonObjectConfig(raw: string): Record<string, unknown> | null {
+export function parseJsonObjectConfig(raw: string): Record<string, unknown> | null {
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
@@ -153,7 +153,7 @@ function parseJsonObjectConfig(raw: string): Record<string, unknown> | null {
  * Resolve compact format manifests for one batch of Influence games, releasing
  * full persisted event histories immediately before returning.
  */
-async function resolveBatchInfluenceFormatManifests(
+export async function resolveBatchInfluenceFormatManifests(
   db: HouseReadDB,
   games: readonly Pick<HouseGame, "id" | "gameKind" | "gameKernel" | "config">[],
 ): Promise<Map<string, LaunchFormatId[] | null>> {
@@ -180,7 +180,7 @@ async function resolveBatchInfluenceFormatManifests(
   return manifests;
 }
 
-function resolveHouseGameModelLabel(parsedConfig: Record<string, unknown> | null): string | null {
+export function resolveHouseGameModelLabel(parsedConfig: Record<string, unknown> | null): string | null {
   if (!parsedConfig) return null;
   try {
     return modelLabelFromConfig(parsedConfig);
@@ -189,7 +189,7 @@ function resolveHouseGameModelLabel(parsedConfig: Record<string, unknown> | null
   }
 }
 
-function resolveHouseGamePlayerCount(
+export function resolveHouseGamePlayerCount(
   game: Pick<HouseGame, "maxPlayers">,
   parsedConfig: Record<string, unknown> | null,
 ): number {
@@ -203,7 +203,7 @@ function resolveHouseGamePlayerCount(
   return 0;
 }
 
-function parseIsoTimestampFilter(
+export function parseIsoTimestampFilter(
   value: string,
   fieldName: "createdAfter" | "createdBefore",
 ): { isoUtcMicros: string; epochMicros: bigint } {
@@ -217,7 +217,7 @@ function parseIsoTimestampFilter(
   return parsed;
 }
 
-function normalizeFormatIdFilter(value: string): LaunchFormatId {
+export function normalizeFormatIdFilter(value: string): LaunchFormatId {
   const trimmed = value.trim();
   if (isLaunchFormatId(trimmed)) return trimmed;
   const canonical = canonicalFormatIdForSurface(trimmed);
@@ -225,7 +225,7 @@ function normalizeFormatIdFilter(value: string): LaunchFormatId {
   throw new HouseInspectionError("invalid_input", `Unsupported formatId: ${value}`);
 }
 
-function encodeHouseCatalogCursor(cursor: HouseCatalogCursor): string {
+export function encodeHouseCatalogCursor(cursor: HouseCatalogCursor): string {
   return Buffer.from(JSON.stringify(cursor)).toString("base64url");
 }
 
@@ -236,7 +236,7 @@ function invalidCatalogCursor(): never {
   );
 }
 
-function decodeHouseCatalogCursor(
+export function decodeHouseCatalogCursor(
   token: string,
   binding: HouseCatalogCursorBinding,
 ): { createdAtTs: string | null; id: string } {
