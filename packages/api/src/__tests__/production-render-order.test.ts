@@ -42,6 +42,8 @@ import {MCP_OAUTH_CLIENT_ID,MCP_OAUTH_AUDIENCE,MCP_OAUTH_PURPOSE,hashOpaqueSecre
 import {CURRENT_PRIVACY_VERSION,CURRENT_TERMS_VERSION} from "../services/legal-acceptance";
 import {freezeProductionSelection} from "../services/production-export-selection";
 import {localRendererDigest,type RenderExecution} from "@influence/engine/render-execution-config";
+import {assembleProductionCatalog} from "@influence/engine/production-moments";
+import {buildInfluenceProductionSources,type InfluenceProductionFrame,type InfluenceProductionThought,type InfluenceProductionTranscript} from "@influence/engine/production-moments/influence-source";
 import type {ProductionExportDescriptor} from "@influence/engine/production-moments/export";
 const execution:RenderExecution={environment:"staging",mode:"remote",network:"direct",configDigest:`sha256:${"a".repeat(64)}`,targets:{trailer:"aws-batch","studio-export":"aws-batch"}};
 const settings={width:640,height:360,fps:24,reducedMotion:false,music:false,volume:1,profile:{ending:"finish-score" as const,overrides:{}}};
@@ -756,7 +758,8 @@ test("R37 (F-006): media allowlist matches exact selected presentation framing a
   const img = (ch: string) => `/api/agent-profiles/images/${hashOf(ch)}`;
   const art = (gameId: string, id: string) => `/api/admin/production/games/${gameId}/visual/artifacts/${id}`;
 
-  // 1. Influence isolated thought-only cut (actor-only portrait beat) MUST exclude unrelated roster portraits/fullBodies and scenes.
+  // 1. Build REAL Influence catalog via `assembleProductionCatalog(buildInfluenceProductionSources(...))`
+  //    so `part` carries the exact `{ kind: "influence-presentation", presentation: { kind: ... } }` envelope.
   const infGameId = "00000000-0000-4000-8000-000000000101";
   const infBaseDescriptor = (momentIds: string[]): ProductionExportDescriptor => ({
     schema: "house.production-selection",
@@ -773,6 +776,142 @@ test("R37 (F-006): media allowlist matches exact selected presentation framing a
     copy: {},
     hash: `sha256:${"2".repeat(64)}`,
   });
+  const infFrames: InfluenceProductionFrame[] = [
+    {
+      sequence: 5,
+      timestamp: 5000,
+      round: 1,
+      phase: "LOBBY",
+      players: [
+        { id: "p1", name: "Aria", status: "alive" },
+        { id: "p2", name: "Bram", status: "alive" },
+        { id: "p3", name: "Cora", status: "alive" },
+        { id: "p4", name: "Dax", status: "alive" },
+      ],
+    },
+    {
+      sequence: 11,
+      timestamp: 11000,
+      round: 1,
+      phase: "FORMAT_RESOLVE",
+      players: [
+        { id: "p1", name: "Aria", status: "alive" },
+        { id: "p2", name: "Bram", status: "alive" },
+        { id: "p3", name: "Cora", status: "alive" },
+        { id: "p4", name: "Dax", status: "alive" },
+      ],
+      viewerDecisionEvent: {
+        sequence: 11,
+        timestamp: 11000,
+        round: 1,
+        phase: "FORMAT_RESOLVE",
+        type: "format.safety_bounce_pointer",
+        payload: {
+          formatId: "safety_bounce",
+          actorId: "p1",
+          targetId: "p2",
+          classification: "vulnerable",
+          pointerIndex: 1,
+        },
+      } as unknown as InfluenceProductionFrame["viewerDecisionEvent"],
+    },
+    {
+      sequence: 12,
+      timestamp: 12000,
+      round: 1,
+      phase: "FORMAT_RESOLVE",
+      players: [
+        { id: "p1", name: "Aria", status: "alive" },
+        { id: "p2", name: "Bram", status: "alive" },
+        { id: "p3", name: "Cora", status: "eliminated" },
+        { id: "p4", name: "Dax", status: "alive" },
+      ],
+      viewerDecisionEvent: {
+        sequence: 12,
+        timestamp: 12000,
+        round: 1,
+        phase: "FORMAT_RESOLVE",
+        type: "format.resolved",
+        payload: {
+          formatId: "safety_bounce",
+          empoweredId: "p1",
+          eliminatedId: "p3",
+          resolutionKind: "clear",
+          tiedPlayerIds: [],
+          tiebreakerId: null,
+          aggregate: { capability: "public_chain", starterId: "p1", safePlayerIds: ["p1", "p4"], vulnerablePlayerIds: ["p2", "p3"], pointers: [], finalBallotCounts: {} },
+        },
+      } as unknown as InfluenceProductionFrame["viewerDecisionEvent"],
+    },
+    {
+      sequence: 13,
+      timestamp: 13000,
+      round: 1,
+      phase: "FORMAT_RESOLVE",
+      players: [
+        { id: "p1", name: "Aria", status: "alive" },
+        { id: "p2", name: "Bram", status: "alive" },
+        { id: "p3", name: "Cora", status: "alive" },
+        { id: "p4", name: "Dax", status: "alive" },
+      ],
+      viewerDecisionEvent: {
+        sequence: 13,
+        timestamp: 13000,
+        round: 1,
+        phase: "FORMAT_RESOLVE",
+        type: "format.resolved",
+        payload: {
+          formatId: "safety_bounce",
+          empoweredId: "p1",
+          eliminatedId: "p3",
+          resolutionKind: "clear",
+          tiedPlayerIds: ["p2", "p3"],
+          tiebreakerId: "p1",
+          aggregate: { capability: "public_chain", starterId: "p1", safePlayerIds: ["p1", "p4"], vulnerablePlayerIds: ["p2", "p3"], pointers: [], finalBallotCounts: {} },
+        },
+      } as unknown as InfluenceProductionFrame["viewerDecisionEvent"],
+    },
+  ];
+  const infMessages: InfluenceProductionTranscript[] = [
+    { id: 101, timestamp: 2000, round: 1, phase: "INTRODUCTION", scope: "public", entrySequence: 2, firstDurableEventSequence: 5, speakerPlayerId: "p1", thinking: "My intro strategy" },
+    { id: 102, timestamp: 6000, round: 1, phase: "LOBBY", scope: "public", entrySequence: 10, firstDurableEventSequence: 5, speakerPlayerId: "p2" },
+    // Real games attach `safety_bounce_pointer` thinking via `decisionSpeech: { action: "bounce-pointer" }` so
+    // `assembleProductionCatalog` emits the thinking moment immediately before the `safety_bounce_pointer` event.
+    { id: 104, timestamp: 11000, round: 1, phase: "FORMAT_RESOLVE", scope: "public", entrySequence: 11, firstDurableEventSequence: 11, speakerPlayerId: "p1", decisionSpeech: { action: "bounce-pointer", actorId: "p1" }, thinking: "Pointing to Bram" },
+    { id: 103, timestamp: 18000, round: 2, phase: "LOBBY", scope: "public", entrySequence: 20, firstDurableEventSequence: 18, speakerPlayerId: "p1" },
+  ];
+  const infThoughts: InfluenceProductionThought[] = [
+    { eventSequence: 13, actorId: "p1", thinking: "Breaking tie between Bram and Cora", defaultThinking: true },
+  ];
+  const realInfCatalog = assembleProductionCatalog({
+    gameId: infGameId,
+    gameKind: "influence",
+    audience: "public",
+    sources: buildInfluenceProductionSources({
+      gameId: infGameId,
+      gameKernel: "format",
+      transcripts: infMessages,
+      frames: infFrames,
+      thoughts: infThoughts,
+    }),
+  });
+  const introThink = realInfCatalog.moments.find((m) => m.kind === "thinking" && m.source.kind === "influence-transcript" && m.source.transcriptId === "101")!;
+  const pointerThink = realInfCatalog.moments.find((m) => m.kind === "thinking" && m.source.kind === "influence-event" && m.source.eventSequence === 11)!;
+  const tiebreakThink = realInfCatalog.moments.find((m) => m.kind === "thinking" && m.source.kind === "influence-event" && m.source.eventSequence === 13)!;
+  const sbAggMoment = realInfCatalog.moments.find((m) => m.source.kind === "influence-event" && m.source.eventSequence === 12 && m.part.kind === "influence-presentation" && m.part.presentation.kind === "format_aggregate")!;
+  const sbTieChooserMoment = realInfCatalog.moments.find((m) => m.source.kind === "influence-event" && m.source.eventSequence === 13 && m.part.kind === "influence-presentation" && m.part.presentation.kind === "format_tiebreak")!;
+  // Synthetic fall-through tiebreak carrying the exact real engine `influence-presentation` shape.
+  const sbTieFallthroughMoment = {
+    ...sbTieChooserMoment,
+    id: `${sbTieChooserMoment.id}:fallthrough`,
+    source: { kind: "influence-event", eventSequence: 12 },
+  };
+  expect(introThink).toBeDefined();
+  expect(pointerThink).toBeDefined();
+  expect(tiebreakThink).toBeDefined();
+  expect(sbAggMoment).toBeDefined();
+  expect(sbTieChooserMoment).toBeDefined();
+
   const infSource = {
     game: {
       id: infGameId,
@@ -782,117 +921,68 @@ test("R37 (F-006): media allowlist matches exact selected presentation framing a
         { id: "p1", name: "Aria", avatarUrl: img("1") },
         { id: "p2", name: "Bram", avatarUrl: img("2") },
         { id: "p3", name: "Cora", avatarUrl: img("3") },
+        { id: "p4", name: "Dax", avatarUrl: img("4") },
       ],
     },
     visual: {
-      portraits: { p1: img("a"), p2: img("b"), p3: img("c") },
-      fullBodies: { p1: img("d"), p2: img("e"), p3: img("f") },
+      portraits: { p1: img("a"), p2: img("b"), p3: img("c"), p4: img("7") },
+      fullBodies: { p1: img("d"), p2: img("e"), p3: img("f"), p4: img("8") },
       bindings: { "10": "scene-r1-lobby", "20": "scene-r2-lobby" },
       scenes: [
-        { id: "scene-r1-lobby", roomId: "lobby", afterDialogueSequence: 1, version: 1, participantIds: ["p1", "p2", "p3"], imageUrl: art(infGameId, "r1-lobby") },
-        { id: "scene-r2-lobby", roomId: "lobby", afterDialogueSequence: 15, version: 1, participantIds: ["p1", "p2"], imageUrl: art(infGameId, "r2-lobby") },
+        { id: "scene-r1-lobby", roomId: "lobby", afterDialogueSequence: 1, version: 1, participantIds: ["p1", "p2", "p3", "p4"], imageUrl: art(infGameId, "r1-lobby") },
+        { id: "scene-r2-lobby", roomId: "lobby", afterDialogueSequence: 15, version: 1, participantIds: ["p1", "p2", "p4"], imageUrl: art(infGameId, "r2-lobby") },
       ],
     },
-    frames: [
-      {
-        sequence: 5,
-        round: 1,
-        phase: "LOBBY",
-        players: [
-          { id: "p1", status: "alive" },
-          { id: "p2", status: "alive" },
-          { id: "p3", status: "alive" },
-        ],
-      },
-      {
-        sequence: 12,
-        round: 1,
-        phase: "FORMAT_RESOLVE",
-        players: [
-          { id: "p1", status: "alive" },
-          { id: "p2", status: "alive" },
-          { id: "p3", status: "eliminated" },
-        ],
-        viewerDecisionEvent: {
-          sequence: 12,
-          round: 1,
-          phase: "FORMAT_RESOLVE",
-          type: "format.resolved",
-          payload: {
-            formatId: "safety_bounce",
-            empoweredId: "p1",
-            eliminatedId: "p3",
-            resolutionKind: "clear",
-            tiedPlayerIds: [],
-            tiebreakerId: null,
-            aggregate: { capability: "public_chain" },
-          },
-        },
-      },
-      {
-        sequence: 13,
-        round: 1,
-        phase: "FORMAT_RESOLVE",
-        players: [
-          { id: "p1", status: "alive" },
-          { id: "p2", status: "alive" },
-          { id: "p3", status: "alive" },
-        ],
-        viewerDecisionEvent: {
-          sequence: 13,
-          round: 1,
-          phase: "FORMAT_RESOLVE",
-          type: "format.resolved",
-          payload: {
-            formatId: "safety_bounce",
-            empoweredId: "p1",
-            eliminatedId: "p3",
-            resolutionKind: "clear",
-            tiedPlayerIds: ["p2", "p3"],
-            tiebreakerId: "p1",
-            aggregate: { capability: "public_chain" },
-          },
-        },
-      },
-    ],
-    messages: [
-      { id: 101, round: 1, phase: "INTRODUCTION", scope: "public", entrySequence: 2, firstDurableEventSequence: 2, speakerPlayerId: "p1", text: "Hello" },
-      { id: 102, round: 1, phase: "LOBBY", scope: "public", entrySequence: 10, firstDurableEventSequence: 6, speakerPlayerId: "p2", text: "Lobby line" },
-      { id: 103, round: 2, phase: "LOBBY", scope: "public", entrySequence: 20, firstDurableEventSequence: 18, speakerPlayerId: "p1", text: "Round 2 lobby" },
-    ],
+    frames: infFrames,
+    messages: infMessages.map((m) => ({ ...m, text: "Line" })),
     catalog: {
-      moments: [
-        { id: "m-intro-think", kind: "thinking", actorId: "p1", source: { kind: "influence-transcript", transcriptId: "101" } },
-        { id: "m-intro-speech", kind: "speech", actorId: "p1", source: { kind: "influence-transcript", transcriptId: "101" } },
-        { id: "m-sb-agg", kind: "result", part: { kind: "format_aggregate" }, source: { kind: "influence-event", eventSequence: 12 } },
-        { id: "m-sb-tiebreak-fallthrough", kind: "result", part: { kind: "format_tiebreak" }, source: { kind: "influence-event", eventSequence: 12 } },
-        { id: "m-sb-tiebreak-chooser", kind: "result", part: { kind: "format_tiebreak" }, source: { kind: "influence-event", eventSequence: 13 } },
-      ],
+      ...realInfCatalog,
+      moments: [...realInfCatalog.moments, sbTieFallthroughMoment],
     },
   };
 
-  // Actor-only portrait thought: includes ONLY p1 art; excludes p2/p3 art and all lobby scenes!
-  const actorOnlyAllowed = allowedProductionRenderMediaPaths(infBaseDescriptor(["m-intro-think"]), infSource, null);
+  // (1a) Actor-only portrait thought: includes ONLY p1 art; excludes p2/p3/p4 art and all lobby scenes!
+  const actorOnlyAllowed = allowedProductionRenderMediaPaths(infBaseDescriptor([introThink.id]), infSource, null);
   expect(actorOnlyAllowed.has(img("1"))).toBe(true);
   expect(actorOnlyAllowed.has(img("a"))).toBe(true);
   expect(actorOnlyAllowed.has(img("d"))).toBe(true);
   expect(actorOnlyAllowed.has(img("2"))).toBe(false);
   expect(actorOnlyAllowed.has(img("b"))).toBe(false);
   expect(actorOnlyAllowed.has(img("e"))).toBe(false);
-  expect(actorOnlyAllowed.has(img("3"))).toBe(false);
+  expect(actorOnlyAllowed.has(img("4"))).toBe(false);
   expect(actorOnlyAllowed.has(art(infGameId, "r1-lobby"))).toBe(false);
   expect(actorOnlyAllowed.has(art(infGameId, "r2-lobby"))).toBe(false);
 
-  // Isolated Safety Bounce `format_aggregate` cut MUST include round 1's preceding lobby scene, NOT round 2's!
-  const sbAggAllowed = allowedProductionRenderMediaPaths(infBaseDescriptor(["m-sb-agg"]), infSource, null);
+  // (1b) Isolated `safety_bounce_pointer` thought (framed by real engine `influence-presentation` part)
+  //      MUST include the full chain roster (`p1..p4` portraits + fullBodies)!
+  const pointerThinkAllowed = allowedProductionRenderMediaPaths(infBaseDescriptor([pointerThink.id]), infSource, null);
+  expect(pointerThinkAllowed.has(img("a"))).toBe(true);
+  expect(pointerThinkAllowed.has(img("b"))).toBe(true);
+  expect(pointerThinkAllowed.has(img("c"))).toBe(true);
+  expect(pointerThinkAllowed.has(img("7"))).toBe(true);
+  expect(pointerThinkAllowed.has(img("8"))).toBe(true);
+
+  // (1c) Isolated `format_tiebreak` (`nominee-selection`) thought MUST include chooser p1 (with fullBody)
+  //      and tied nominees p2/p3 portraits, while EXCLUDING untied player p4 and nominees' fullBodies!
+  const tiebreakThinkAllowed = allowedProductionRenderMediaPaths(infBaseDescriptor([tiebreakThink.id]), infSource, null);
+  expect(tiebreakThinkAllowed.has(img("a"))).toBe(true); // chooser p1 portrait
+  expect(tiebreakThinkAllowed.has(img("d"))).toBe(true); // chooser p1 fullBody
+  expect(tiebreakThinkAllowed.has(img("b"))).toBe(true); // nominee p2 portrait
+  expect(tiebreakThinkAllowed.has(img("c"))).toBe(true); // nominee p3 portrait
+  expect(tiebreakThinkAllowed.has(img("e"))).toBe(false); // nominee p2 fullBody excluded
+  expect(tiebreakThinkAllowed.has(img("7"))).toBe(false); // untied p4 portrait excluded
+  expect(tiebreakThinkAllowed.has(img("8"))).toBe(false); // untied p4 fullBody excluded
+
+  // (1d) Isolated Safety Bounce `format_aggregate` cut (real engine catalog part!) MUST include round 1 lobby scene!
+  const sbAggAllowed = allowedProductionRenderMediaPaths(infBaseDescriptor([sbAggMoment.id]), infSource, null);
   expect(sbAggAllowed.has(art(infGameId, "r1-lobby"))).toBe(true);
   expect(sbAggAllowed.has(art(infGameId, "r2-lobby"))).toBe(false);
 
-  // Isolated Safety Bounce fall-through `format_tiebreak` (no chooser/tiedIds) includes round 1 lobby scene,
-  // whereas chooser `format_tiebreak` renders `nominee-selection` and excludes the lobby scene.
-  const sbTieFallthrough = allowedProductionRenderMediaPaths(infBaseDescriptor(["m-sb-tiebreak-fallthrough"]), infSource, null);
+  // (1e) Isolated Safety Bounce fall-through `format_tiebreak` includes round 1 lobby scene,
+  //      whereas chooser `format_tiebreak` renders `nominee-selection` and excludes the lobby scene.
+  const sbTieFallthrough = allowedProductionRenderMediaPaths(infBaseDescriptor([sbTieFallthroughMoment.id]), infSource, null);
   expect(sbTieFallthrough.has(art(infGameId, "r1-lobby"))).toBe(true);
-  const sbTieChooser = allowedProductionRenderMediaPaths(infBaseDescriptor(["m-sb-tiebreak-chooser"]), infSource, null);
+  const sbTieChooser = allowedProductionRenderMediaPaths(infBaseDescriptor([sbTieChooserMoment.id]), infSource, null);
   expect(sbTieChooser.has(art(infGameId, "r1-lobby"))).toBe(false);
 
   // 2. Werewolf isolated cuts:

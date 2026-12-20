@@ -94,8 +94,9 @@ test("accepted Influence House summaries retain exact audio identity across phas
  const driftedCompiled=compilePresentation({source:drifted.source,selectedIds,profile:{ending:{holdMs:0},overrides:{}},fps:30,assets:drifted.assets,music:false});
  expect(driftedCompiled.audio).toEqual(compiled.audio);
  expect(driftedCompiled.timeline.filter(cue=>cue.recording).map(cue=>cue.speech!.hideAtMs-cue.speech!.readAtMs)).toEqual(publication.clips.map(clip=>clip.durationMs));
- // Corrupted bytes, non-audio media, or undecodable duration still fail integrity validation.
+ // Corrupted bytes, non-audio media, undecodable duration, or materially truncated probed duration fail integrity validation.
  await expect(attachGeneratedAudio({source,selectedIds,publication,hash,asset:async(clip)=>({path:clip.url,sha256:"wrong",mediaType:"audio",durationMs:clip.durationMs} as CachedAsset)})).rejects.toThrow("Generated audio failed integrity validation");
  await expect(attachGeneratedAudio({source,selectedIds,publication,hash,asset:async(clip)=>({path:clip.url,sha256:clip.sha256,mediaType:"image",durationMs:clip.durationMs} as CachedAsset)})).rejects.toThrow("Generated audio failed integrity validation");
  await expect(attachGeneratedAudio({source,selectedIds,publication,hash,asset:async(clip)=>({path:clip.url,sha256:clip.sha256,mediaType:"audio",durationMs:0} as CachedAsset)})).rejects.toThrow("Generated audio failed integrity validation");
+ await expect(attachGeneratedAudio({source,selectedIds,publication,hash,asset:async(clip)=>({path:clip.url,sha256:clip.sha256,mediaType:"audio",durationMs:Math.max(1,clip.durationMs-500)} as CachedAsset)})).rejects.toThrow("Generated audio failed integrity validation");
 });

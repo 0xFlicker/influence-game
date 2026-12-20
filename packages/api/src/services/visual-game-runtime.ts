@@ -11,7 +11,7 @@ import { GameState, selectActiveJury, type GameRunnerOptions, type DurableGameTu
 import { planVisualScene, sameVisualArrangement, type VisualPlacement } from "@influence/engine/visual-scene-plan";
 import type { VisualRoomId } from "@influence/engine/visual-mode";
 import type { DrizzleDB } from "../db/index.js";
-import { prepareVisualGameAssets } from "./visual-game-assets.js";
+import { prepareVisualGameAssets, requiredVisualRoomVersion } from "./visual-game-assets.js";
 import { visualExecutionBoundaryGuard } from "./visual-execution-boundary.js";
 import { prepareCommittedMingleScenes } from "./visual-mingle-boundary.js";
 import { prepareVisualScene, readCurrentVisualScene } from "./visual-scene-store.js";
@@ -32,9 +32,30 @@ export function createVisualGameRuntime(db: DrizzleDB, gameId: string, ownerEpoc
       const guard = visualExecutionBoundaryGuard(db, { gameId, ownerEpoch, heads: execution.heads, cursor: execution.cursor });
       const prepare = async () => {
       try {
-        const assets = await prepareVisualGameAssets(db, gameId, guard);
+        // Resolve the active room and any already-persisted boundary scene BEFORE preparing game
+        // assets so resuming a frozen v1 Tribunal boundary never triggers unrelated v2 generation.
+        const coordinate = execution.xstateSnapshot.value;
+        const roomId: VisualRoomId | null = execution.cursor.kind === "huddle_conversation" || execution.cursor.kind === "mingle"
+          ? null
+          : coordinate === "lobby" || coordinate === "reckoning_lobby" || coordinate === "reckoning_plea" ? "lobby"
+          : ["tribunal_lobby", "tribunal_accusation", "tribunal_defense"].includes(String(coordinate)) ? "tribunal"
+          : ["judgment_opening", "judgment_jury_questions", "judgment_closing"].includes(String(coordinate)) ? "finals" : null;
+        const previous = roomId ? await applyPublishedVisualScene(db, await readCurrentVisualScene(db, gameId, roomId)) : null;
+        const persistedAtBoundary = previous?.boundarySequence === execution.heads.turnSequence ? previous : null;
+        const activeRoom = roomId
+          ? { roomId, version: persistedAtBoundary ? persistedAtBoundary.plan.roomVersion : VISUAL_ROOMS[roomId].version }
+          : undefined;
+        const assets = await prepareVisualGameAssets(db, gameId, guard, { activeRoom });
         readContext = createVisualTurnContextReader(db, { gameId, ownerEpoch, requireVisuals, frozenCast: assets.cast });
-        if (requireVisuals && (assets.cast.some((member) => member.portraitFallback === true) || Object.values(VISUAL_ROOMS).some((room) => !resolveVisualRoomBackground(assets.backgrounds, room.id, room.version)))) throw new Error("Required character references or room backgrounds are unavailable");
+        if (
+          requireVisuals
+          && (
+            assets.cast.some((member) => member.portraitFallback === true)
+            || Object.values(VISUAL_ROOMS).some((room) => !resolveVisualRoomBackground(assets.backgrounds, room.id, requiredVisualRoomVersion(assets, room.id, activeRoom)))
+          )
+        ) {
+          throw new Error("Required character references or room backgrounds are unavailable");
+        }
         await prepareCommittedDiaryScenes(db, { snapshot, frozenCast: assets.cast, backgrounds: assets.backgrounds, requireVisuals });
         if (execution.cursor.kind === "huddle_conversation") {
           const huddleScene = await prepareCommittedHuddleScene(db, { snapshot, frozenCast: assets.cast, backgrounds: assets.backgrounds, requireVisuals });
@@ -45,20 +66,14 @@ export function createVisualGameRuntime(db: DrizzleDB, gameId: string, ownerEpoc
           await prepareCommittedMingleScenes(db, { snapshot, frozenCast: assets.cast, backgrounds: assets.backgrounds, requireVisuals });
           return;
         }
-        const coordinate = execution.xstateSnapshot.value;
-        const state = GameState.fromCanonicalEvents(snapshot.canonicalEvents);
-        const roomId: VisualRoomId | null = coordinate === "lobby" || coordinate === "reckoning_lobby" || coordinate === "reckoning_plea" ? "lobby"
-          : ["tribunal_lobby", "tribunal_accusation", "tribunal_defense"].includes(String(coordinate)) ? "tribunal"
-          : ["judgment_opening", "judgment_jury_questions", "judgment_closing"].includes(String(coordinate)) ? "finals" : null;
         if (!roomId) return;
+        const state = GameState.fromCanonicalEvents(snapshot.canonicalEvents);
         const ids = [...new Set([...state.getAlivePlayerIds(), ...(roomId === "finals" ? selectActiveJury(state.jury, state.getAllPlayers().length).map((member) => member.playerId) : [])])];
         const cast = ids.map((id) => {
           const member = assets.cast.find((entry) => entry.id === id);
           if (!member) throw new Error("Scene participant lacks a frozen reference");
           return member;
         });
-        const previous = await applyPublishedVisualScene(db, await readCurrentVisualScene(db, gameId, roomId));
-        const persistedAtBoundary = previous?.boundarySequence === execution.heads.turnSequence ? previous : null;
         const roles: Record<string, VisualPlacement["role"]> = {};
         if (roomId === "finals") for (const id of ids) roles[id] = state.getAlivePlayerIds().includes(id) ? "finalist" : "juror";
         const cues = snapshot.canonicalEvents.filter((event): event is Extract<CanonicalGameEvent, { type: "visual.cue_recorded" }> => event.type === "visual.cue_recorded" && event.payload.sceneId === previous?.id)

@@ -666,6 +666,18 @@ function mediaPaths(value:unknown,key="",parent="",found=new Set<string>()):Set<
   return found;
 }
 
+function influencePresentationKind(part: unknown): string | null {
+  if (!isRecordObject(part)) return null;
+  if (
+    part.kind === "influence-presentation"
+    && isRecordObject(part.presentation)
+    && typeof part.presentation.kind === "string"
+  ) {
+    return part.presentation.kind;
+  }
+  return null;
+}
+
 function isRecordObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -949,9 +961,9 @@ export function allowedProductionRenderMediaPaths(
         for (const msg of messagesByEventSeq.get(mSource.eventSequence) ?? []) {
           recordMessageScene(msg);
         }
-        const momentPart = isRecordObject(moment.part) ? moment.part : null;
-        if (typeof momentPart?.kind === "string") {
-          includeSafetyBounceLobbyForEvent(mSource.eventSequence, momentPart.kind);
+        const presentationKind = influencePresentationKind(moment.part);
+        if (presentationKind) {
+          includeSafetyBounceLobbyForEvent(mSource.eventSequence, presentationKind);
         }
       }
     }
@@ -1017,11 +1029,11 @@ export function allowedProductionRenderMediaPaths(
           }
         }
       } else if (!hasNonThinkingSelected && cSource.kind === "influence-event" && typeof cSource.eventSequence === "number") {
-        const ctxPart = isRecordObject(context?.part) ? context.part : null;
-        if (ctxPart?.kind === "safety_bounce_pointer") {
+        const ctxPresentationKind = influencePresentationKind(context?.part);
+        if (ctxPresentationKind === "safety_bounce_pointer") {
           // `thinkingPicture` embeds `chain.roster` for Safety Bounce pointer thoughts.
           includeFullRoster();
-        } else if (ctxPart?.kind === "format_tiebreak" || ctxPart?.kind === "format_deciding_vote") {
+        } else if (ctxPresentationKind === "format_tiebreak" || ctxPresentationKind === "format_deciding_vote") {
           const frame = framesBySeq.get(cSource.eventSequence);
           const vde = frame && isRecordObject(frame.viewerDecisionEvent) ? frame.viewerDecisionEvent : null;
           const payload = vde && isRecordObject(vde.payload) ? vde.payload : null;

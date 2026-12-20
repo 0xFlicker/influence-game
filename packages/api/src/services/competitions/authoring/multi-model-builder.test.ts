@@ -1632,4 +1632,134 @@ test("synthesizeFromSchema preserves required values beyond depth 8 and terminat
     expect(value).toBe("valid");
     expect(() => validateValue(unsatisfiableEnumBranchSchema, value)).not.toThrow();
   }
+
+  // F-001 (Round 3): Overlapping acyclic allOf object DAGs with optional l/r sibling references
+  // must memoize completed intersection pairs instead of re-intersecting 2^depth times.
+  let dualDagLookups = 0;
+  const rawDualDagDefs: Record<string, unknown> = {
+    a12: { type: "object", properties: { tag: { const: "leaf" } }, additionalProperties: false },
+    b12: { type: "object", properties: { tag: { type: "string" } }, additionalProperties: false },
+  };
+  for (let level = 11; level >= 0; level--) {
+    rawDualDagDefs[`a${level}`] = {
+      type: "object",
+      properties: {
+        l: { $ref: `#/$defs/a${level + 1}` },
+        r: { $ref: `#/$defs/a${level + 1}` },
+      },
+      additionalProperties: false,
+    };
+    rawDualDagDefs[`b${level}`] = {
+      type: "object",
+      properties: {
+        l: { $ref: `#/$defs/b${level + 1}` },
+        r: { $ref: `#/$defs/b${level + 1}` },
+      },
+      additionalProperties: false,
+    };
+  }
+  const dualDagRaw = {
+    allOf: [{ $ref: "#/$defs/a0" }, { $ref: "#/$defs/b0" }],
+    $defs: rawDualDagDefs,
+  };
+  expect(() => assertConcreteSchema(dualDagRaw)).not.toThrow();
+  const dualDag = {
+    ...dualDagRaw,
+    $defs: new Proxy(rawDualDagDefs, {
+      get(target, prop, receiver) {
+        if (typeof prop === "string" && Object.hasOwn(target, prop)) dualDagLookups++;
+        return Reflect.get(target, prop, receiver);
+      },
+    }),
+  };
+  for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
+    dualDagLookups = 0;
+    const value = synthesizeFromSchema(dualDag, strategy, rng);
+    expect(dualDagLookups).toBeLessThan(200);
+    expect(() => validateValue(dualDagRaw, value)).not.toThrow();
+  }
+
+  // F-015 (Round 3): A repeated acyclic union chain above a leaf union containing BOTH a recursive
+  // alternative (which hits the cycle cap) and a finite constant-valued object (cost 1, not 0)
+  // must stay strictly linear in lookups instead of disabling memoization across ancestors.
+  let recLeafChainLookups = 0;
+  const rawRecLeafDefs: Record<string, unknown> = {
+    recLeaf: {
+      type: "object",
+      properties: { next: { $ref: "#/$defs/leaf" } },
+      required: ["next"],
+      additionalProperties: false,
+    },
+    leaf: {
+      anyOf: [
+        { $ref: "#/$defs/recLeaf" },
+        {
+          type: "object",
+          properties: { ok: { const: 1 } },
+          required: ["ok"],
+          additionalProperties: false,
+        },
+      ],
+    },
+  };
+  for (let level = 1; level <= 15; level++) {
+    const prev = level === 1 ? "#/$defs/leaf" : `#/$defs/c${level - 1}`;
+    rawRecLeafDefs[`c${level}`] = {
+      anyOf: [{ $ref: prev }, { $ref: prev }],
+    };
+  }
+  const recLeafChainRaw = {
+    required: [] as string[],
+    anyOf: [{ const: "not-an-object" }, { $ref: "#/$defs/c15" }],
+    $defs: rawRecLeafDefs,
+  };
+  expect(() => assertConcreteSchema(recLeafChainRaw)).not.toThrow();
+  const recLeafChain = {
+    ...recLeafChainRaw,
+    $defs: new Proxy(rawRecLeafDefs, {
+      get(target, prop, receiver) {
+        if (typeof prop === "string" && Object.hasOwn(target, prop)) recLeafChainLookups++;
+        return Reflect.get(target, prop, receiver);
+      },
+    }),
+  };
+  for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
+    recLeafChainLookups = 0;
+    const value = synthesizeFromSchema(recLeafChain, strategy, rng);
+    expect(recLeafChainLookups).toBeLessThan(200);
+    expect(() => validateValue(recLeafChainRaw, value)).not.toThrow();
+  }
+
+  // F-016 (Round 3): Nested object property, additionalProperties, and array item constraints must
+  // filter incompatible enum candidates across every strategy and candidate ordering.
+  for (const objEnum of [
+    [null, { x: 42 }, { x: "ok", extra: 1 }, { x: "ok" }],
+    [{ x: "ok" }, { x: 42 }, null],
+  ]) {
+    const nestedObjEnumSchema = {
+      type: "object",
+      properties: { x: { type: "string" } },
+      required: ["x"],
+      additionalProperties: false,
+      anyOf: [{ enum: objEnum }, { const: 1 }],
+    };
+    expect(() => assertConcreteSchema(nestedObjEnumSchema)).not.toThrow();
+    for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
+      const value = synthesizeFromSchema(nestedObjEnumSchema, strategy, rng);
+      expect(value).toEqual({ x: "ok" });
+      expect(() => validateValue(nestedObjEnumSchema, value)).not.toThrow();
+    }
+  }
+  const nestedArrayEnumSchema = {
+    type: "array",
+    items: { type: "string" },
+    minItems: 1,
+    anyOf: [{ enum: [[1], [], ["ok"]] }, { const: "nope" }],
+  };
+  expect(() => assertConcreteSchema(nestedArrayEnumSchema)).not.toThrow();
+  for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
+    const value = synthesizeFromSchema(nestedArrayEnumSchema, strategy, rng);
+    expect(value).toEqual(["ok"]);
+    expect(() => validateValue(nestedArrayEnumSchema, value)).not.toThrow();
+  }
 });

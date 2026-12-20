@@ -75,7 +75,42 @@ export function visualProfileImageSource(url: string | null, profile: VisualProf
   return { kind: "public", key, url: resolvePublicObjectDeliveryUrl(url) } as const;
 }
 
-export async function prepareVisualGameAssets(db: DrizzleDB, gameId: string, assertBoundary: VisualBoundaryGuard) {
+export interface ActiveVisualRoomRequirement {
+  roomId: import("@influence/engine/visual-mode").VisualRoomId;
+  version: number;
+}
+
+/**
+ * Determine which room-background version a game boundary requires:
+ * - An explicit active room boundary (such as resuming a persisted v1 Tribunal scene) pins its exact version.
+ * - Already-ready historical games keep their frozen v1 room backgrounds for inactive rooms instead of
+ *   eagerly triggering paid v2 room generation before a new boundary actually needs the upgrade.
+ * - Brand-new games and rooms with no saved background yet require the current room definition version.
+ */
+export function requiredVisualRoomVersion(
+  assets: { status: string; backgrounds: Partial<Record<import("@influence/engine/visual-mode").VisualRoomBackgroundKey, string>> },
+  roomId: import("@influence/engine/visual-mode").VisualRoomId,
+  activeRoom?: ActiveVisualRoomRequirement,
+): number {
+  if (activeRoom?.roomId === roomId) return activeRoom.version;
+  const currentVersion = VISUAL_ROOMS[roomId].version;
+  if (
+    assets.status === "ready"
+    && currentVersion > 1
+    && !resolveVisualRoomBackground(assets.backgrounds, roomId, currentVersion)
+    && resolveVisualRoomBackground(assets.backgrounds, roomId, 1)
+  ) {
+    return 1;
+  }
+  return currentVersion;
+}
+
+export async function prepareVisualGameAssets(
+  db: DrizzleDB,
+  gameId: string,
+  assertBoundary: VisualBoundaryGuard,
+  options: { activeRoom?: ActiveVisualRoomRequirement } = {},
+) {
   const write = async (mutation: (tx: VisualTransaction) => Promise<unknown>) => db.transaction(async (tx) => { await assertBoundary(tx); await mutation(tx); });
   await assertBoundary();
   let [assets] = await db.select().from(schema.visualGameAssets).where(eq(schema.visualGameAssets.gameId, gameId));
@@ -93,7 +128,7 @@ export async function prepareVisualGameAssets(db: DrizzleDB, gameId: string, ass
   if (!assets) throw new Error("Visual profiles were not frozen");
   
   const allRoomsReady = Object.values(VISUAL_ROOMS).every((room) =>
-    Boolean(resolveVisualRoomBackground(assets!.backgrounds, room.id, room.version)),
+    Boolean(resolveVisualRoomBackground(assets!.backgrounds, room.id, requiredVisualRoomVersion(assets!, room.id, options.activeRoom))),
   );
   if (assets.status === "ready" && allRoomsReady) return assets;
   const { imageModel: gameImageModel, fallback: gameFallback } = await readGameVisualImageConfig(db, gameId);
@@ -156,22 +191,23 @@ export async function prepareVisualGameAssets(db: DrizzleDB, gameId: string, ass
       }
     }
     for (const room of Object.values(VISUAL_ROOMS)) {
-      const backgroundKey = visualRoomBackgroundKey(room.id, room.version);
-      if (assets.backgrounds[backgroundKey]) continue;
-      const [saved] = await loadPayloads(db.select().from(schema.visualRoomLibrary).where(and(eq(schema.visualRoomLibrary.roomId, room.id), eq(schema.visualRoomLibrary.version, room.version))));
-      const roomOpKey = `background:${room.id}:v${room.version}`;
+      const targetVersion = requiredVisualRoomVersion(assets, room.id, options.activeRoom);
+      const backgroundKey = visualRoomBackgroundKey(room.id, targetVersion);
+      if (resolveVisualRoomBackground(assets.backgrounds, room.id, targetVersion)) continue;
+      const [saved] = await loadPayloads(db.select().from(schema.visualRoomLibrary).where(and(eq(schema.visualRoomLibrary.roomId, room.id), eq(schema.visualRoomLibrary.version, targetVersion))));
+      const roomOpKey = `background:${room.id}:v${targetVersion}`;
       const roomConfig = operationConfig(roomOpKey);
       const roomPrompt = room.id === "diary"
         ? `${VISUAL_HOUSE_STYLE}. Empty setting: ${room.name}. ${room.direction}. Close, personal, quiet eye-level confessional camera view with zero people and no text. Center one inviting empty high-backed confessional armchair facing the camera with deep purple velvet curtains framing the left and right sides and generous headroom above the chair. No microphones, cameras, or clutter.`
-        : room.id === "tribunal"
+        : room.id === "tribunal" && targetVersion >= 2
           ? `${VISUAL_HOUSE_STYLE}. Empty setting: ${room.name}. ${room.direction}. Wide room view, zero people, no text. Show three matching dark wood and charcoal upholstered armchairs arranged in one open semicircular arc against a calm neutral matte charcoal plaster wall with subtle dark wood trim, generous headroom, unobstructed floor space in front of the chairs, and explicitly no coffee table, center table, podium, windows, or busy doorways behind the seats.`
           : `${VISUAL_HOUSE_STYLE}. Empty setting: ${room.name}. ${room.direction}. Wide room view, no people, no text. Preserve uncluttered conversational furniture sections with generous headroom: ${JSON.stringify(room.sections)}. This is a lived-in social strategy game house, not a clinical studio.`;
       const image = saved?.image ?? (await renderVisualAssetBestEffort(db, { gameId, operationKey: roomOpKey, beforeDispatch: assertBoundary, fallback: roomConfig.fallback,
         request: { operation: "create", background: "opaque", width: 1536, height: 864, references: [], imageModel: roomConfig.imageModel, prompt: roomPrompt } }))?.image;
       if (!image) continue;
       await assertBoundary();
-      await write(async (tx) => tx.insert(schema.visualRoomLibrary).values(await storeFields({ roomId: room.id, version: room.version, image: Buffer.from(image) }, {"image":"image"})).onConflictDoNothing());
-      const [accepted] = await loadPayloads(db.select().from(schema.visualRoomLibrary).where(and(eq(schema.visualRoomLibrary.roomId, room.id), eq(schema.visualRoomLibrary.version, room.version))));
+      await write(async (tx) => tx.insert(schema.visualRoomLibrary).values(await storeFields({ roomId: room.id, version: targetVersion, image: Buffer.from(image) }, {"image":"image"})).onConflictDoNothing());
+      const [accepted] = await loadPayloads(db.select().from(schema.visualRoomLibrary).where(and(eq(schema.visualRoomLibrary.roomId, room.id), eq(schema.visualRoomLibrary.version, targetVersion))));
       assets.backgrounds[backgroundKey] = await storeVisualArtifact(db, gameId, accepted!.image);
       await save();
     }

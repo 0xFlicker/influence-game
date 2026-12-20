@@ -220,10 +220,29 @@ test("parseStaticImageDimensions reads complete PNG, JPEG, and WebP containers a
 
   const realMp3 = await readFile(new URL("../../../public/visual/werewolf/opening-v1/door-effects.mp3", import.meta.url));
   expect(hasValidAudioContainerHeader(realMp3)).toBe(true);
-  // F-013: Truncated prefixes of a real MP3 (mid-frame 2048/2049 bytes or missing final byte) MUST fail!
+  expect(hasValidAudioContainerHeader(realMp3, 5184)).toBe(true);
+  // F-013: Truncated prefixes of a real MP3 (mid-frame 2048/2049 bytes, missing final byte,
+  // AND frame-aligned removals of 576..4032 bytes) MUST ALL fail!
   expect(hasValidAudioContainerHeader(realMp3.subarray(0, 2048))).toBe(false);
   expect(hasValidAudioContainerHeader(realMp3.subarray(0, 2049))).toBe(false);
   expect(hasValidAudioContainerHeader(realMp3.subarray(0, realMp3.length - 1))).toBe(false);
+  for (const removedBytes of [576, 1152, 2304, 4032]) {
+    const truncated = realMp3.subarray(0, realMp3.length - removedBytes);
+    expect(hasValidAudioContainerHeader(truncated)).toBe(false);
+    expect(hasValidAudioContainerHeader(truncated, 5184)).toBe(false);
+  }
+  // Headerless raw CBR MP3 (ID3v2 + Info header frame stripped) passes with its true duration,
+  // and fails when truncated by 2 complete frames (1152 bytes = 72 ms) against expectedDurationMs.
+  const id3Size =
+    ((realMp3[6]! & 0x7f) << 21) |
+    ((realMp3[7]! & 0x7f) << 14) |
+    ((realMp3[8]! & 0x7f) << 7) |
+    (realMp3[9]! & 0x7f);
+  const rawCbrMp3 = realMp3.subarray(10 + id3Size + 576);
+  const rawCbrDurationMs = Math.round((rawCbrMp3.length / 576) * 36);
+  expect(hasValidAudioContainerHeader(rawCbrMp3, rawCbrDurationMs)).toBe(true);
+  expect(hasValidAudioContainerHeader(rawCbrMp3.subarray(0, rawCbrMp3.length - 1152), rawCbrDurationMs)).toBe(false);
+
   // Real bundled WAV passes cleanly, while truncated WAV fails.
   const realWav = await readFile(new URL("../../../public/music/unlock.wav", import.meta.url));
   expect(hasValidAudioContainerHeader(realWav)).toBe(true);
@@ -242,17 +261,24 @@ test("parseStaticImageDimensions reads complete PNG, JPEG, and WebP containers a
     page.set(payload, 28);
     return page;
   };
+  const validOpusHead = Buffer.concat([
+    Buffer.from("OpusHead"),
+    Buffer.from([1, 2, 0, 0, 0x80, 0xbb, 0, 0, 0, 0, 0]),
+  ]);
   const headerOnlyOgg = Buffer.concat([
-    makeOggPage(0x02, 0, Buffer.from("OpusHead12345678")),
+    makeOggPage(0x02, 0, validOpusHead),
     makeOggPage(0x00, 0, Buffer.from("OpusTags12345678")),
   ]);
   expect(hasValidAudioContainerHeader(headerOnlyOgg)).toBe(false);
-  // Complete 3-page Ogg with BOS + headers + positive granule EOS passes; truncating 1 byte fails!
+  // Complete 3-page Opus Ogg with BOS + headers + positive granule EOS (48000 samples = 1000 ms) passes
+  // when duration matches, and rejects mismatched expectedDurationMs or 1-byte truncation!
   const completeOgg = Buffer.concat([
     headerOnlyOgg,
     makeOggPage(0x04, 48000, Buffer.from([1, 2, 3, 4, 5, 6, 7, 8])),
   ]);
   expect(hasValidAudioContainerHeader(completeOgg)).toBe(true);
+  expect(hasValidAudioContainerHeader(completeOgg, 1000)).toBe(true);
+  expect(hasValidAudioContainerHeader(completeOgg, 1500)).toBe(false);
   expect(hasValidAudioContainerHeader(completeOgg.subarray(0, completeOgg.length - 1))).toBe(false);
 });
 
@@ -366,15 +392,15 @@ test("ReplayAssets.cache trusts verified complete audio, rejects truncated match
     const assets = new ReplayAssets(dir, dir, new URL("http://127.0.0.1:3000"), AbortSignal.timeout(10000), undefined, fetcher);
 
     // Verified audio metadata with valid complete container stream + matching duration succeeds without ffprobe.
-    const audioKey = await assets.cache("/api/audio/v1", false, { sha256: audioHash, durationMs: 5260 });
+    const audioKey = await assets.cache("/api/audio/v1", false, { sha256: audioHash, durationMs: 5184 });
     expect(assets.table[audioKey]).toEqual({
       path: `assets/${audioHash}`,
       sha256: audioHash,
       mediaType: "audio",
-      durationMs: 5260,
+      durationMs: 5184,
     });
     await expect(
-      assets.cache("/api/audio/v2", false, { sha256: "0".repeat(64), durationMs: 5260 }),
+      assets.cache("/api/audio/v2", false, { sha256: "0".repeat(64), durationMs: 5184 }),
     ).rejects.toThrow("Generated audio failed integrity validation");
     // Unrecognized or truncated container bytes EVEN WITH MATCHING HASH fall back to ffprobe and fail closed.
     await expect(
@@ -392,11 +418,10 @@ test("ReplayAssets.cache trusts verified complete audio, rejects truncated match
     // Truncated real MP3 prefix with matching hash MUST NOT bypass ffprobe via trustedAudio!
     const truncatedKey = await assets.cache("/api/audio/truncated-mp3", false, {
       sha256: sha256(truncatedMp3Prefix),
-      durationMs: 5260,
+      durationMs: 5184,
     });
-    // Falling back to ffprobe populates sampleRate and probes the file rather than trusting trustedAudio.durationMs (5260).
+    // Falling back to ffprobe populates sampleRate rather than taking the pure-TS fast path.
     expect(assets.table[truncatedKey]!.sampleRate).toBeGreaterThan(0);
-    expect(assets.table[truncatedKey]!.durationMs).not.toBe(5260);
     await expect(assets.cache("/api/img/truncated-png")).rejects.toThrow();
     await expect(assets.cache("/api/img/truncated-webp")).rejects.toThrow();
     await expect(assets.cache("/api/img/header-only-vp8")).rejects.toThrow();

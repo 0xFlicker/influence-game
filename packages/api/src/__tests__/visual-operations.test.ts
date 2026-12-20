@@ -2,7 +2,7 @@ import { grantTestAuthority } from "./rbac-fixtures.js";
 import { adoptDurableGameRunOwner } from "../services/game-ownership.js";
 import { createSessionToken } from "../middleware/auth.js";
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import sharp from "sharp";
 import { GameState, Phase, type DurableGameTurnSnapshotV1 } from "@influence/engine";
 import { planVisualScene } from "@influence/engine/visual-scene-plan";
@@ -515,4 +515,74 @@ test("resuming an interrupted v1 Tribunal boundary reuses its frozen v1 plan, v1
   expect(updatedAssets?.backgrounds["tribunal:v2"]).toBe(v2Scene?.plan.backgroundArtifactId ?? undefined);
   expect(prompts).toHaveLength(2);
   expect(prompts[1]).toContain("three-chair semicircular arc");
+});
+
+test("F-020: resuming a ready frozen v1 Tribunal boundary under Require visuals succeeds on a cold v2 library with zero image generation dispatches", async () => {
+  const [assets] = await db.select().from(schema.visualGameAssets);
+  const v1BgPng = await sharp({ create: { width: 256, height: 144, channels: 3, background: "#443322" } }).png().toBuffer();
+  const v1BgArtifact = await storeVisualArtifact(db, "visual-ops", v1BgPng);
+
+  // Remove any v2 Tribunal background from BOTH visual_room_library (cold v2 library) AND visual_game_assets,
+  // leaving ONLY the legacy v1 "tribunal" background.
+  await db.delete(schema.visualRoomLibrary).where(and(eq(schema.visualRoomLibrary.roomId, "tribunal"), eq(schema.visualRoomLibrary.version, 2)));
+  const legacyBackgrounds: NonNullable<typeof assets>["backgrounds"] = { ...assets!.backgrounds, tribunal: v1BgArtifact };
+  delete legacyBackgrounds["tribunal:v2"];
+
+  const cast = [
+    { id: "p1", name: "Arden", referenceArtifactId: assets!.cast[0]!.referenceArtifactId, performanceInstructions: "Quiet" },
+    { id: "p2", name: "Bram", referenceArtifactId: assets!.cast[0]!.referenceArtifactId, performanceInstructions: "Tense" },
+    { id: "p3", name: "Cora", referenceArtifactId: assets!.cast[0]!.referenceArtifactId, performanceInstructions: "Composed" },
+  ];
+  const gameState = new GameState(cast, { gameId: "visual-ops" });
+  gameState.setEndgameStage("tribunal");
+  snapshot.canonicalEvents = [...gameState.getCanonicalEvents()];
+  snapshot.execution.xstateSnapshot = { value: "tribunal_accusation" };
+  snapshot.execution.cursor = { version: 1, kind: "phase_enter", actor: "tribunal_accusation" };
+  await db.update(schema.gameExecutionStates).set({ xstateSnapshot: snapshot.execution.xstateSnapshot, executionCursor: snapshot.execution.cursor }).where(eq(schema.gameExecutionStates.gameId, "visual-ops"));
+  await db.update(schema.visualGameAssets).set({ cast, backgrounds: legacyBackgrounds, status: "ready" }).where(eq(schema.visualGameAssets.gameId, "visual-ops"));
+  await setVisualFailurePolicy(db, "visual-ops", "require_visuals", "operator");
+
+  // Pre-seed a READY frozen v1 Tribunal scene at boundarySequence 0 with complete anchors.
+  const v1Plan = {
+    version: 1 as const,
+    roomId: "tribunal" as const,
+    roomVersion: 1,
+    backgroundArtifactId: v1BgArtifact,
+    cast,
+    placements: [
+      { playerId: "p1", sectionId: "listeners", position: "left seat", role: "participant" as const },
+      { playerId: "p2", sectionId: "listeners", position: "center seat", role: "participant" as const },
+      { playerId: "p3", sectionId: "address", position: "left seat", role: "addressing" as const },
+    ],
+    allianceGroups: [],
+    cues: [],
+  };
+  const v1Scene = await prepareVisualScene(db, { gameId: "visual-ops", boundarySequence: 0, plan: v1Plan });
+  await acceptVisualScene(db, {
+    sceneId: v1Scene.id,
+    planHash: v1Scene.planHash,
+    imageArtifactId: v1BgArtifact,
+    verifiedParticipantIds: cast.map((member) => member.id),
+    anchors: cast.map((member, index) => ({
+      playerId: member.id,
+      label: index + 1,
+      head: { x: 0.1 + index * 0.3, y: 0.15, width: 0.15, height: 0.2 },
+      confidence: "clear" as const,
+    })),
+  });
+
+  // Image provider is completely unavailable (throws on ANY call) — resuming the ready v1 boundary
+  // MUST perform ZERO generation dispatches and MUST NOT block under Require visuals!
+  let generationDispatches = 0;
+  globalThis.fetch = Object.assign(async () => {
+    generationDispatches++;
+    throw new Error("provider unavailable");
+  }, { preconnect: fetch.preconnect });
+
+  await runtime().prepareVisualBoundary!(snapshot);
+
+  expect(generationDispatches).toBe(0);
+  const [afterAssets] = await db.select().from(schema.visualGameAssets).where(eq(schema.visualGameAssets.gameId, "visual-ops"));
+  expect(afterAssets?.backgrounds.tribunal).toBe(v1BgArtifact);
+  expect(afterAssets?.backgrounds["tribunal:v2"]).toBeUndefined();
 });
