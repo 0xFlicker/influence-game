@@ -100,10 +100,25 @@ ensure_database() {
 ensure_database "$DEV_DB"
 ensure_database "$TEST_DB"
 
-# Scope asynchronous commits strictly to disposable test databases; keep
-# synchronous commits intact on influence_dev.
-docker exec "$CONTAINER_NAME" psql -U "$POSTGRES_USER" -d postgres \
-  -c "ALTER DATABASE \"${TEST_DB}\" SET synchronous_commit = off;" >/dev/null
+# Restore synchronous commits on DEV_DB if a previous container setup disabled
+# it globally (pg_reload_conf applies without restarting or dropping sessions).
+dev_sync_commit="$(
+  docker exec "$CONTAINER_NAME" \
+    psql -U "$POSTGRES_USER" -d "$DEV_DB" -tAc "SHOW synchronous_commit" \
+    | tr -d '[:space:]'
+)"
+if [[ "$dev_sync_commit" == "off" ]]; then
+  docker exec "$CONTAINER_NAME" psql -U "$POSTGRES_USER" -d postgres \
+    -c "ALTER SYSTEM RESET synchronous_commit;" \
+    -c "SELECT pg_reload_conf();" >/dev/null
+fi
+
+# Scope asynchronous commits strictly to a distinct disposable *_test database;
+# never weaken durability on the development database.
+if [[ "$TEST_DB" != "$DEV_DB" && "$TEST_DB" == *_test ]]; then
+  docker exec "$CONTAINER_NAME" psql -U "$POSTGRES_USER" -d postgres \
+    -c "ALTER DATABASE \"${TEST_DB}\" SET synchronous_commit = off;" >/dev/null
+fi
 
 current_max_connections="$(
   docker exec "$CONTAINER_NAME" \

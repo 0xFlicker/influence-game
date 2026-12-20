@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { resolve } from "node:path";
+import { classifyTestFile } from "./check-test-classification.js";
+import { discoverApiTestFiles } from "../packages/api/src/scripts/postgres-test-runner-lib.js";
 
 interface Job {
   name: string;
@@ -53,6 +56,13 @@ test("PostgreSQL tests stay off automatic CI and manual Linux gate covers every 
   expect(runner).toContain('"--max-concurrency"');
   expect(runner).toContain("TEMPLATE template0");
   expect(runner).toContain("Promise.all(shardRuns)");
+
+  const apiRoot = resolve(import.meta.dir, "../packages/api");
+  const discovered = discoverApiTestFiles(apiRoot);
+  expect(discovered.length).toBeGreaterThan(250);
+  for (const rel of discovered) {
+    expect(classifyTestFile(`packages/api/${rel}`)).toEqual(["api-postgres"]);
+  }
 });
 
 for (const result of ["success", "failure", "cancelled", "skipped", ""]) {

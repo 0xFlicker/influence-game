@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { eq } from "drizzle-orm";
@@ -9,6 +9,7 @@ import {
   discoverApiTestFiles,
   isManagedTestDatabaseName,
   isStaleManagedTestDatabase,
+  MAX_SHARD_POOL_MAX,
   parseRunnerArgs,
   quoteIdentifier,
   resolveClusterSlotBudget,
@@ -18,6 +19,8 @@ import {
 import { setupTestDB } from "./test-utils.js";
 
 const API_ROOT = resolve(import.meta.dir, "../..");
+const RUNNER_SCRIPT = resolve(API_ROOT, "src/scripts/run-postgres-tests.ts");
+const BASE_TEST_DB_URL = "postgresql://influence:influence@127.0.0.1:54320/influence_test";
 
 describe("PostgreSQL test runner library", () => {
   test("strictly validates managed database names and rejects unrelated names", () => {
@@ -28,58 +31,75 @@ describe("PostgreSQL test runner library", () => {
     expect(isManagedTestDatabaseName(`influence_test_tpl_${hashA}_init_12345_abcdef`)).toBe(true);
     expect(isManagedTestDatabaseName(`influence_test_slot_${hashA}_0`)).toBe(true);
     expect(isManagedTestDatabaseName(`influence_test_slot_${hashA}_42`)).toBe(true);
+    expect(isManagedTestDatabaseName(`influence_test_dirty_${hashA}_deadbeef`)).toBe(true);
 
     // Unrelated databases with similar prefixes or wildcards must never match.
     expect(isManagedTestDatabaseName("influence_test_slot_backup")).toBe(false);
     expect(isManagedTestDatabaseName("influence_test_tpl_backup")).toBe(false);
+    expect(isManagedTestDatabaseName("influence_test_dirty_backup")).toBe(false);
     expect(isManagedTestDatabaseName("influence_test_slot_0123456789abcdef_extra")).toBe(false);
     expect(isManagedTestDatabaseName("influence_dev")).toBe(false);
     expect(isManagedTestDatabaseName("influence_test")).toBe(false);
     expect(isManagedTestDatabaseName(`influenceXtestXslotX${hashA}_0`)).toBe(false);
 
-    // Current hash databases and live init staging databases are never stale.
+    // Current hash template/slot DBs and live init staging DBs are never stale.
     expect(isStaleManagedTestDatabase(`influence_test_tpl_${hashA}`, hashA, () => false)).toBe(false);
     expect(isStaleManagedTestDatabase(`influence_test_slot_${hashA}_3`, hashA, () => false)).toBe(false);
     expect(isStaleManagedTestDatabase(`influence_test_tpl_${hashB}_init_999_abcdef`, hashA, (pid) => pid === 999)).toBe(false);
 
-    // Old hash databases and dead init staging databases are stale.
+    // Old hash databases, retired dirty databases, and dead init staging DBs are stale.
     expect(isStaleManagedTestDatabase(`influence_test_tpl_${hashB}`, hashA, () => false)).toBe(true);
     expect(isStaleManagedTestDatabase(`influence_test_slot_${hashB}_0`, hashA, () => false)).toBe(true);
+    expect(isStaleManagedTestDatabase(`influence_test_dirty_${hashA}_deadbeef`, hashA, () => false)).toBe(true);
     expect(isStaleManagedTestDatabase(`influence_test_tpl_${hashB}_init_999_abcdef`, hashA, () => false)).toBe(true);
 
     expect(quoteIdentifier('weird"name')).toBe('"weird""name"');
   });
 
-  test("enforces connection budgeting using effective DB_POOL_MAX and rejects undersized clusters", () => {
-    expect(resolveEffectivePoolMax({})).toBe(6);
-    expect(resolveEffectivePoolMax({ DB_POOL_MAX: "10" })).toBe(10);
+  test("enforces a uniform cluster-wide connection budget across mixed DB_POOL_MAX overrides", () => {
+    expect(resolveEffectivePoolMax({})).toBe(MAX_SHARD_POOL_MAX);
+    expect(resolveEffectivePoolMax({ DB_POOL_MAX: "4" })).toBe(4);
+    expect(resolveEffectivePoolMax({ DB_POOL_MAX: "40" })).toBe(MAX_SHARD_POOL_MAX);
     expect(() => resolveEffectivePoolMax({ DB_POOL_MAX: "0" })).toThrow();
     expect(() => resolveEffectivePoolMax({ DB_POOL_MAX: "101" })).toThrow();
 
-    // 100 connections with DB_POOL_MAX=10 -> 12 connections/shard, 16 reserved -> floor(84/12) = 7 slots
-    const tight = resolveClusterSlotBudget({ maxConnections: 100, effectivePoolMax: 10, cpuCount: 18 });
-    expect(tight.connectionSlots).toBe(7);
-    expect(tight.maxClusterSlots).toBe(7);
+    // Mixed runners with DB_POOL_MAX=40 vs default share the exact same cluster slot budget.
+    const defaultBudget = resolveClusterSlotBudget({
+      maxConnections: 100,
+      effectivePoolMax: resolveEffectivePoolMax({}),
+      cpuCount: 18,
+    });
+    const overrideBudget = resolveClusterSlotBudget({
+      maxConnections: 100,
+      effectivePoolMax: resolveEffectivePoolMax({ DB_POOL_MAX: "40" }),
+      cpuCount: 18,
+    });
+    expect(overrideBudget).toEqual(defaultBudget);
+    expect(defaultBudget.connectionsPerShard).toBe(MAX_SHARD_POOL_MAX + 2);
+    expect(defaultBudget.connectionSlots).toBe(10);
+    expect(defaultBudget.maxClusterSlots).toBe(10);
 
-    // 400 connections with DB_POOL_MAX=6 on 18 CPUs -> capped by CPU slots (15)
+    // 400 connections on 18 CPUs -> capped by CPU slots (15)
     const wide = resolveClusterSlotBudget({ maxConnections: 400, effectivePoolMax: 6, cpuCount: 18 });
     expect(wide.connectionSlots).toBeGreaterThan(wide.cpuSlots);
     expect(wide.maxClusterSlots).toBe(15);
 
-    // Undersized cluster that cannot safely fit even 1 shard must fail closed
+    // Undersized cluster that cannot safely fit even 1 shard must fail closed.
     expect(() =>
-      resolveClusterSlotBudget({ maxConnections: 12, effectivePoolMax: 10, cpuCount: 4 }),
+      resolveClusterSlotBudget({ maxConnections: 12, effectivePoolMax: 6, cpuCount: 4 }),
     ).toThrow(/too small/);
   });
 
-  test("discovers all supported Bun test file patterns and excludes e2e/live/external suites", () => {
+  test("discovers all supported Bun test file patterns with exact classifier parity", () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "pg-runner-discovery-"));
     try {
       mkdirSync(join(tempRoot, "src/__tests__"), { recursive: true });
       mkdirSync(join(tempRoot, "src/e2e"), { recursive: true });
+      mkdirSync(join(tempRoot, "drizzle"), { recursive: true });
       mkdirSync(join(tempRoot, "node_modules/pkg"), { recursive: true });
 
       const expected = [
+        "drizzle/example.test.ts",
         "root_spec.js",
         "src/__tests__/a.test.ts",
         "src/__tests__/b.spec.tsx",
@@ -98,7 +118,8 @@ describe("PostgreSQL test runner library", () => {
         writeFileSync(join(tempRoot, rel), "// fixture\n");
       }
 
-      expect(discoverApiTestFiles(tempRoot)).toEqual(expected.sort());
+      const discovered = discoverApiTestFiles(tempRoot);
+      expect(discovered).toEqual(expected.sort());
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }
@@ -115,7 +136,6 @@ describe("PostgreSQL test runner library", () => {
     expect(new Set(flattened).size).toBe(files.length);
     expect(flattened.length).toBe(files.length);
 
-    // Heavy championship & retry files should land in distinct shards.
     const heavyFiles = [
       "src/__tests__/championship-execution.test.ts",
       "src/__tests__/game-retry.test.ts",
@@ -161,4 +181,81 @@ describe("PostgreSQL test runner library", () => {
       { id: "free", version: 1 },
     ]);
   });
+
+  test("overlapping runner subprocesses lease distinct slot databases and rebuild dirty slots", async () => {
+    const workDir = mkdtempSync(join(tmpdir(), "pg-runner-lifecycle-"));
+    try {
+      const postgresModulePath = Bun.resolveSync("postgres", API_ROOT);
+      const probePath = join(workDir, "slot-probe.test.ts");
+      writeFileSync(
+        probePath,
+        `import { test, expect } from "bun:test";
+import { writeFileSync } from "node:fs";
+import postgres from ${JSON.stringify(postgresModulePath)};
+
+test("probe slot database", async () => {
+  const url = process.env.TEST_DATABASE_URL!;
+  const outFile = process.env.PROBE_OUT_FILE!;
+  const mode = process.env.PROBE_MODE ?? "record";
+  const sql = postgres(url, { max: 1, onnotice: () => {} });
+  try {
+    const [row] = await sql\`SELECT current_database() AS db\`;
+    const dbName = String(row?.db ?? "");
+    const [sentinel] = await sql\`SELECT to_regclass('public.__runner_dirty_sentinel') AS reg\`;
+    writeFileSync(outFile, JSON.stringify({ dbName, hasSentinel: sentinel?.reg !== null }));
+    if (mode === "hold") {
+      await Bun.sleep(600);
+    } else if (mode === "contaminate-and-fail") {
+      await sql.unsafe("CREATE TABLE IF NOT EXISTS public.__runner_dirty_sentinel (id int)");
+      expect(false).toBe(true);
+    }
+  } finally {
+    await sql.end({ timeout: 2 });
+  }
+});
+`,
+      );
+
+      const spawnRunner = (outFile: string, mode: string) =>
+        Bun.spawn([process.execPath, "run", RUNNER_SCRIPT, probePath], {
+          cwd: API_ROOT,
+          env: {
+            ...process.env,
+            TEST_DATABASE_URL: BASE_TEST_DB_URL,
+            PROBE_OUT_FILE: outFile,
+            PROBE_MODE: mode,
+          },
+          stdout: "ignore",
+          stderr: "pipe",
+        });
+
+      // 1. Two overlapping runner subprocesses must lease distinct slot databases.
+      const outA = join(workDir, "run-a.json");
+      const outB = join(workDir, "run-b.json");
+      const procA = spawnRunner(outA, "hold");
+      const procB = spawnRunner(outB, "hold");
+      const [exitA, exitB] = await Promise.all([procA.exited, procB.exited]);
+      expect(exitA).toBe(0);
+      expect(exitB).toBe(0);
+
+      const resultA = JSON.parse(readFileSync(outA, "utf8")) as { dbName: string; hasSentinel: boolean };
+      const resultB = JSON.parse(readFileSync(outB, "utf8")) as { dbName: string; hasSentinel: boolean };
+      expect(isManagedTestDatabaseName(resultA.dbName)).toBe(true);
+      expect(isManagedTestDatabaseName(resultB.dbName)).toBe(true);
+      expect(resultA.dbName).not.toBe(resultB.dbName);
+
+      // 2. A failing shard that contaminates schema must have its slot rebuilt before reuse.
+      const outFail = join(workDir, "run-fail.json");
+      const procFail = spawnRunner(outFail, "contaminate-and-fail");
+      expect(await procFail.exited).toBe(1);
+
+      const outClean = join(workDir, "run-clean.json");
+      const procClean = spawnRunner(outClean, "record");
+      expect(await procClean.exited).toBe(0);
+      const resultClean = JSON.parse(readFileSync(outClean, "utf8")) as { dbName: string; hasSentinel: boolean };
+      expect(resultClean.hasSentinel).toBe(false);
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

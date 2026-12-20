@@ -265,13 +265,13 @@ async function pruneStaleDatabasesIfIdle(
     `;
     if (Number(activeSlots?.count ?? "0") > 0) return;
 
-    const [activeTestConns] = await conn<{ count: string }[]>`
+    const [activeLegacyShards] = await conn<{ count: string }[]>`
       SELECT count(*)::text AS count
       FROM pg_stat_activity
-      WHERE datname LIKE 'influence\_test%' ESCAPE '\'
+      WHERE datname ~ '^influence_test_[0-9]+_[a-f0-9]+_s[0-9]+$'
         AND pid <> pg_backend_pid()
     `;
-    if (Number(activeTestConns?.count ?? "0") > 0) return;
+    if (Number(activeLegacyShards?.count ?? "0") > 0) return;
 
     const candidates = await conn<{ datname: string }[]>`
       SELECT d.datname
@@ -284,20 +284,30 @@ async function pruneStaleDatabasesIfIdle(
       AND NOT EXISTS (
         SELECT 1 FROM pg_stat_activity a WHERE a.datname = d.datname
       )
-      ORDER BY d.datname
+      ORDER BY
+        CASE WHEN d.datname LIKE 'influence\_test\_dirty\_%' ESCAPE '\' THEN 0 ELSE 1 END,
+        d.datname
     `;
 
-    let dropped = 0;
-    const maxDropsPerRun = 2;
+    // Reclaim retired dirty databases promptly (up to a full cluster pool) so
+    // repeated interrupted runs cannot accumulate unboundedly; keep old-hash
+    // template/slot cleanup bounded per run.
+    let droppedDirty = 0;
+    let droppedOldHash = 0;
+    const maxDirtyDropsPerRun = 32;
+    const maxOldHashDropsPerRun = 4;
     for (const { datname } of candidates) {
-      if (dropped >= maxDropsPerRun) break;
       if (!isStaleManagedTestDatabase(datname, currentTemplateKey, isProcessAlive)) {
         continue;
       }
+      const isDirty = datname.startsWith("influence_test_dirty_");
+      if (isDirty && droppedDirty >= maxDirtyDropsPerRun) continue;
+      if (!isDirty && droppedOldHash >= maxOldHashDropsPerRun) continue;
 
       try {
         await conn.unsafe(`DROP DATABASE IF EXISTS ${quoteIdentifier(datname)}`);
-        dropped += 1;
+        if (isDirty) droppedDirty += 1;
+        else droppedOldHash += 1;
       } catch {
         // Ignore if another process connected concurrently.
       }

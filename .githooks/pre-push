@@ -150,19 +150,36 @@ verified_oid="$head_oid"
 record_cache() {
   local lane="$1"
   local lock_dir="${cache_file}.lock"
+  local pid_file="${lock_dir}/pid"
   local acquired=0
   mkdir -p "$(dirname "$cache_file")"
 
-  # Serialize append + trim across concurrent worktree pushes with a portable mkdir lock.
+  # Serialize append + trim across concurrent worktree pushes with a portable
+  # mkdir lock, recovering stale locks left behind by dead processes.
   for _ in $(seq 1 50); do
     if mkdir "$lock_dir" 2>/dev/null; then
+      printf '%s\n' "$$" > "$pid_file" 2>/dev/null || true
       acquired=1
       break
+    fi
+    if [ -f "$pid_file" ]; then
+      local owner_pid
+      owner_pid="$(cat "$pid_file" 2>/dev/null || true)"
+      if [[ "$owner_pid" =~ ^[0-9]+$ ]] && ! kill -0 "$owner_pid" 2>/dev/null; then
+        rm -rf "$lock_dir" 2>/dev/null || true
+        continue
+      fi
     fi
     sleep 0.1
   done
 
-  if [ "$acquired" -eq 1 ]; then
+  if [ "$acquired" -ne 1 ]; then
+    # Never mutate the shared cache file unlocked; skipping cache leaves correctness intact.
+    return 0
+  fi
+
+  (
+    trap 'rm -rf "$lock_dir" 2>/dev/null || true' EXIT
     touch "$cache_file"
     if ! grep -Fqx "${verified_oid} ${lane}" "$cache_file"; then
       printf '%s %s\n' "$verified_oid" "$lane" >> "$cache_file"
@@ -173,14 +190,7 @@ record_cache() {
         tail -n 200 "$cache_file" > "$tmp_file" && mv "$tmp_file" "$cache_file"
       fi
     fi
-    rmdir "$lock_dir" 2>/dev/null || true
-  else
-    # Fall back to lock-free append without trimming so we never clobber concurrent writers.
-    touch "$cache_file"
-    if ! grep -Fqx "${verified_oid} ${lane}" "$cache_file"; then
-      printf '%s %s\n' "$verified_oid" "$lane" >> "$cache_file"
-    fi
-  fi
+  )
 }
 
 check_postgres_reachable() {

@@ -24,10 +24,11 @@ export const MANAGED_DIRTY_DB_PATTERN =
 const IGNORED_DISCOVERY_DIRS = new Set([
   "node_modules",
   ".git",
-  "dist",
-  "drizzle",
-  "e2e",
 ]);
+
+// Enforce a uniform upper bound on per-shard pooled connections so concurrent
+// worktree runners share one consistent connection budget per slot.
+export const MAX_SHARD_POOL_MAX = 6;
 
 // Known heavy test files (weighted so LPT scheduling places them in distinct shards).
 export const HEAVY_FILE_WEIGHTS: Record<string, number> = {
@@ -104,18 +105,18 @@ export function resolveDefaultShardCount(
 export function resolveEffectivePoolMax(env: NodeJS.ProcessEnv = process.env): number {
   const rawOverride = env.DB_POOL_MAX;
   if (rawOverride === undefined || rawOverride.trim() === "") {
-    return 6;
+    return MAX_SHARD_POOL_MAX;
   }
   const parsed = Number(rawOverride);
   if (!Number.isInteger(parsed) || parsed < 1 || parsed > 100) {
     throw new Error("DB_POOL_MAX must be an integer between 1 and 100");
   }
-  return parsed;
+  return Math.min(parsed, MAX_SHARD_POOL_MAX);
 }
 
 export function resolveClusterSlotBudget(params: {
   maxConnections: number;
-  effectivePoolMax: number;
+  effectivePoolMax?: number;
   cpuCount?: number;
 }): {
   reservedConnections: number;
@@ -124,19 +125,24 @@ export function resolveClusterSlotBudget(params: {
   cpuSlots: number;
   maxClusterSlots: number;
 } {
-  const { maxConnections, effectivePoolMax } = params;
+  const { maxConnections } = params;
+  const effectivePoolMax = params.effectivePoolMax ?? MAX_SHARD_POOL_MAX;
   if (!Number.isInteger(maxConnections) || maxConnections < 1) {
     throw new Error(`Invalid PostgreSQL max_connections setting: ${maxConnections}`);
   }
-  // Account for the shard's Drizzle pool, its dedicated process-lock connection,
-  // and 1 auxiliary client connection (e.g., observer/migration clients in tests).
-  const connectionsPerShard = effectivePoolMax + 2;
+  if (!Number.isInteger(effectivePoolMax) || effectivePoolMax < 1 || effectivePoolMax > MAX_SHARD_POOL_MAX) {
+    throw new Error(`Effective shard pool size must be between 1 and ${MAX_SHARD_POOL_MAX}`);
+  }
+  // Budget using the fixed cluster-wide ceiling (MAX_SHARD_POOL_MAX + 2: pool,
+  // process-lock connection, and 1 auxiliary client) so concurrent runners with
+  // different DB_POOL_MAX overrides never overcommit max_connections.
+  const connectionsPerShard = MAX_SHARD_POOL_MAX + 2;
   const reservedConnections = Math.min(24, Math.max(10, Math.floor(maxConnections * 0.16)));
   const availableConnections = maxConnections - reservedConnections;
   const connectionSlots = Math.floor(availableConnections / connectionsPerShard);
   if (connectionSlots < 1) {
     throw new Error(
-      `PostgreSQL max_connections (${maxConnections}) is too small for DB_POOL_MAX=${effectivePoolMax} `
+      `PostgreSQL max_connections (${maxConnections}) is too small for shard pool budget `
       + `(requires at least ${reservedConnections + connectionsPerShard} connections for 1 isolated shard)`,
     );
   }
@@ -198,10 +204,13 @@ export function discoverApiTestFiles(apiRoot: string): string[] {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       if (IGNORED_DISCOVERY_DIRS.has(entry.name)) continue;
       const fullPath = join(dir, entry.name);
+      const rel = relative(apiRoot, fullPath).split("\\").join("/");
       if (entry.isDirectory()) {
+        // Match scripts/check-test-classification.ts: only packages/api/src/e2e/
+        // belongs to the browser-coverage lane.
+        if (rel === "src/e2e") continue;
         walk(fullPath);
       } else if (entry.isFile()) {
-        const rel = relative(apiRoot, fullPath).split("\\").join("/");
         if (
           API_BUN_TEST_FILE.test(rel)
           && !rel.includes("live-provider")
