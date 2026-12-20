@@ -43,7 +43,7 @@ import { renderExecutionConfig } from "@influence/engine/render-execution-config
 import { startRenderWakeDispatcher } from "./services/postgame-media-execution.js";
 import { startHouseCutWorker } from "./services/house-cut-worker.js";
 import { startAgentScreeningWorker } from "./services/agent-screening-worker.js";
-import { isOpenAIAuthConfigured } from "@influence/engine/aws-oidc-auth";
+import { checkLocalAwsOidcProfileOnStartup, isOpenAIAuthConfigured } from "@influence/engine/aws-oidc-auth";
 import { createAgentScreeningProvider } from "./services/agent-screening-provider.js";
 import { isViewerGame, viewerGameAvailable } from "./services/game-visibility.js";
 import { createWerewolfAdminRoutes } from "./routes/werewolf-admin.js";
@@ -1116,5 +1116,6 @@ const shutdown = createServerShutdownController({
 installServerShutdownSignalHandlers(process, shutdown);
 
 console.log(`Influence API listening on http://${server.hostname}:${server.port}`);
+void checkLocalAwsOidcProfileOnStartup(process.env);
 
 export default server;

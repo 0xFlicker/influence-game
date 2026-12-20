@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { AccessToken, AccessTokenProvider } from "@anthropic-ai/sdk/lib/credentials";
@@ -29,8 +30,25 @@ const DEFAULT_REFRESH_MARGIN_MS = 90_000;
 const AWS_CREDENTIAL_REFRESH_MARGIN_MS = 60_000;
 const TOKEN_EXCHANGE_TIMEOUT_MS = 15_000;
 const METADATA_TIMEOUT_MS = 3_000;
+const PROFILE_EXPORT_TIMEOUT_MS = 10_000;
+const PROFILE_WARN_COOLDOWN_MS = 60_000;
+const VALID_AWS_PROFILE_RE = /^[A-Za-z0-9][A-Za-z0-9._@:/+=,-]{0,127}$/;
 
 export type AwsOidcSigningAlgorithm = "RS256" | "ES384";
+
+export type AwsProfileCredentialExporter = (
+  profile: string,
+  env: NodeJS.ProcessEnv,
+) => Promise<string>;
+
+export interface LocalAwsOidcStartupStatus {
+  checked: boolean;
+  ok: boolean;
+  providers: Array<"openai" | "anthropic" | "gemini">;
+  profile?: string;
+  expiresAtMs?: number;
+  detail: string;
+}
 
 export interface AwsRuntimeCredentials {
   accessKeyId: string;
@@ -83,6 +101,7 @@ export interface AwsOidcAuthRuntimeOptions {
   env?: NodeJS.ProcessEnv;
   fetchFn?: typeof fetch;
   resolveCredentials?: AwsRuntimeCredentialResolver;
+  exportProfileCredentials?: AwsProfileCredentialExporter;
   nowMs?: () => number;
 }
 
@@ -117,11 +136,15 @@ interface CachedAwsCredentials {
 const providerTokenCache = new Map<string, CachedProviderToken>();
 const providerTokenInFlight = new Map<string, Promise<CachedProviderToken>>();
 const awsCredentialCache = new Map<string, CachedAwsCredentials>();
+const awsCredentialInFlight = new Map<string, Promise<CachedAwsCredentials>>();
+const awsProfileWarnedAtMs = new Map<string, number>();
 
 export function resetAwsOidcTokenCacheForTests(): void {
   providerTokenCache.clear();
   providerTokenInFlight.clear();
   awsCredentialCache.clear();
+  awsCredentialInFlight.clear();
+  awsProfileWarnedAtMs.clear();
 }
 
 function resolveAwsRegion(env: NodeJS.ProcessEnv): string {
@@ -278,19 +301,28 @@ function signAwsStsRequest(input: {
   return outHeaders;
 }
 
-function parseAwsCredentialsPayload(raw: unknown): CachedAwsCredentials {
+function parseAwsCredentialsPayload(
+  raw: unknown,
+  nowMs: () => number = Date.now,
+): CachedAwsCredentials {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new AwsOidcAuthError("AWS metadata credential response was not a JSON object");
+    throw new AwsOidcAuthError("AWS credential response was not a JSON object");
   }
   const record = raw as Record<string, unknown>;
   const accessKeyId = typeof record.AccessKeyId === "string" ? record.AccessKeyId.trim() : "";
   const secretAccessKey = typeof record.SecretAccessKey === "string" ? record.SecretAccessKey.trim() : "";
-  const sessionToken = typeof record.Token === "string" ? record.Token.trim() : undefined;
+  const rawSessionToken =
+    typeof record.SessionToken === "string"
+      ? record.SessionToken.trim()
+      : typeof record.Token === "string"
+        ? record.Token.trim()
+        : "";
+  const sessionToken = rawSessionToken || undefined;
   if (!accessKeyId || !secretAccessKey) {
-    throw new AwsOidcAuthError("AWS metadata credential response missed required keys");
+    throw new AwsOidcAuthError("AWS credential response missed required keys");
   }
   const parsedExpiry = typeof record.Expiration === "string" ? Date.parse(record.Expiration) : Number.NaN;
-  const expiresAtMs = Number.isFinite(parsedExpiry) ? parsedExpiry : Date.now() + 5 * 60_000;
+  const expiresAtMs = Number.isFinite(parsedExpiry) ? parsedExpiry : nowMs() + 5 * 60_000;
   return {
     credentials: {
       accessKeyId,
@@ -301,13 +333,143 @@ function parseAwsCredentialsPayload(raw: unknown): CachedAwsCredentials {
   };
 }
 
+function buildProfileChildEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  if (env === process.env) return process.env;
+  const childEnv: NodeJS.ProcessEnv = {};
+  if (process.env.PATH !== undefined) childEnv.PATH = process.env.PATH;
+  if (process.env.HOME !== undefined) childEnv.HOME = process.env.HOME;
+  if (process.env.USERPROFILE !== undefined) childEnv.USERPROFILE = process.env.USERPROFILE;
+  if (process.env.AWS_CONFIG_FILE !== undefined) childEnv.AWS_CONFIG_FILE = process.env.AWS_CONFIG_FILE;
+  if (process.env.AWS_SHARED_CREDENTIALS_FILE !== undefined) {
+    childEnv.AWS_SHARED_CREDENTIALS_FILE = process.env.AWS_SHARED_CREDENTIALS_FILE;
+  }
+  if (process.env.AWS_SSO_CACHE_DIR !== undefined) childEnv.AWS_SSO_CACHE_DIR = process.env.AWS_SSO_CACHE_DIR;
+  Object.assign(childEnv, env);
+  return childEnv;
+}
+
+function defaultExportAwsProfileCredentials(
+  profile: string,
+  env: NodeJS.ProcessEnv,
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      "aws",
+      ["configure", "export-credentials", "--profile", profile, "--format", "process"],
+      {
+        timeout: PROFILE_EXPORT_TIMEOUT_MS,
+        maxBuffer: 64 * 1024,
+        env: buildProfileChildEnv(env),
+        windowsHide: true,
+      },
+      (error, stdout, stderr) => {
+        if (error) {
+          const enriched = Object.assign(new Error(error.message), {
+            code: (error as NodeJS.ErrnoException).code,
+            killed: (error as { killed?: boolean }).killed,
+            stderr: typeof stderr === "string" ? stderr : "",
+          });
+          reject(enriched);
+          return;
+        }
+        resolve(typeof stdout === "string" ? stdout : "");
+      },
+    );
+  });
+}
+
+function classifyAwsProfileExportError(profile: string, error: unknown): {
+  message: string;
+  needsSsoLogin: boolean;
+} {
+  const errObj = (error && typeof error === "object" ? error : {}) as {
+    code?: unknown;
+    killed?: unknown;
+    stderr?: unknown;
+    message?: unknown;
+  };
+  const code = typeof errObj.code === "string" ? errObj.code : "";
+  const stderr = typeof errObj.stderr === "string" ? errObj.stderr : "";
+  const message = typeof errObj.message === "string" ? errObj.message : "";
+  const combined = `${stderr}\n${message}`;
+
+  if (code === "ENOENT") {
+    return {
+      message: `AWS_PROFILE "${profile}" is configured for AWS OIDC auth, but the "aws" CLI was not found in PATH. Install AWS CLI v2 or export AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY/AWS_SESSION_TOKEN.`,
+      needsSsoLogin: false,
+    };
+  }
+  if (/could not be found|profile\s+.*\s+not found/i.test(combined)) {
+    return {
+      message: `AWS_PROFILE "${profile}" was not found in ~/.aws/config. Check your AWS CLI profile configuration.`,
+      needsSsoLogin: false,
+    };
+  }
+  if (code === "ETIMEDOUT" || errObj.killed === true) {
+    return {
+      message: `Timed out loading AWS credentials for AWS_PROFILE "${profile}". Run: aws sso login --profile ${profile}`,
+      needsSsoLogin: true,
+    };
+  }
+  return {
+    message: `AWS SSO session for profile "${profile}" is expired or not signed in. Run: aws sso login --profile ${profile}`,
+    needsSsoLogin: true,
+  };
+}
+
+function formatRemainingDuration(ms: number): string {
+  const totalMinutes = Math.floor(ms / 60_000);
+  if (totalMinutes < 1) return "<1m";
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours <= 0) return `${minutes}m`;
+  return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+}
+
+async function getOrFetchCachedAwsCredentials(
+  cacheKey: string,
+  loader: () => Promise<CachedAwsCredentials>,
+  nowMs: () => number,
+  forceRefresh = false,
+): Promise<CachedAwsCredentials> {
+  if (!forceRefresh) {
+    const cached = awsCredentialCache.get(cacheKey);
+    if (cached && nowMs() < cached.expiresAtMs - AWS_CREDENTIAL_REFRESH_MARGIN_MS) {
+      return cached;
+    }
+    const existingFlight = awsCredentialInFlight.get(cacheKey);
+    if (existingFlight) {
+      return existingFlight;
+    }
+  }
+
+  const flight = (async () => {
+    const loaded = await loader();
+    awsCredentialCache.set(cacheKey, loaded);
+    return loaded;
+  })();
+  awsCredentialInFlight.set(cacheKey, flight);
+  try {
+    return await flight;
+  } finally {
+    if (awsCredentialInFlight.get(cacheKey) === flight) {
+      awsCredentialInFlight.delete(cacheKey);
+    }
+  }
+}
+
 export async function resolveDefaultAwsRuntimeCredentials(
   _region: string,
   env: NodeJS.ProcessEnv = process.env,
   fetchFn: typeof fetch = fetch,
   nowMs: () => number = Date.now,
+  options: {
+    exportProfileCredentials?: AwsProfileCredentialExporter;
+    forceRefresh?: boolean;
+    quiet?: boolean;
+  } = {},
 ): Promise<AwsRuntimeCredentials> {
-  // 1. Ambient environment credentials (standard on AWS Lambda and local overrides)
+  // 1. Ambient environment credentials (standard on AWS Lambda and explicit env exports)
   const accessKeyId = env.AWS_ACCESS_KEY_ID?.trim();
   const secretAccessKey = env.AWS_SECRET_ACCESS_KEY?.trim();
   if (accessKeyId && secretAccessKey) {
@@ -333,83 +495,136 @@ export async function resolveDefaultAwsRuntimeCredentials(
       url = assertAllowedContainerCredentialsUrl(fullUri!).toString();
     }
 
-    const cached = awsCredentialCache.get(url);
-    if (cached && nowMs() < cached.expiresAtMs - AWS_CREDENTIAL_REFRESH_MARGIN_MS) {
-      return cached.credentials;
-    }
+    const loaded = await getOrFetchCachedAwsCredentials(
+      url,
+      async () => {
+        const headers: Record<string, string> = {};
+        const authToken = env.AWS_CONTAINER_AUTHORIZATION_TOKEN?.trim();
+        const authTokenFile = env.AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE?.trim();
+        if (authToken) {
+          headers.Authorization = authToken;
+        } else if (authTokenFile) {
+          headers.Authorization = readFileSync(authTokenFile, "utf8").trim();
+        }
 
-    const headers: Record<string, string> = {};
-    const authToken = env.AWS_CONTAINER_AUTHORIZATION_TOKEN?.trim();
-    const authTokenFile = env.AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE?.trim();
-    if (authToken) {
-      headers.Authorization = authToken;
-    } else if (authTokenFile) {
-      headers.Authorization = readFileSync(authTokenFile, "utf8").trim();
-    }
-
-    const res = await fetchFn(url, {
-      method: "GET",
-      headers,
-      signal: AbortSignal.timeout(METADATA_TIMEOUT_MS),
-    });
-    if (!res.ok) {
-      throw new AwsOidcAuthError(`ECS container credential endpoint failed with HTTP ${res.status}`, {
-        status: res.status,
-      });
-    }
-    const parsed = parseAwsCredentialsPayload(await res.json());
-    awsCredentialCache.set(url, parsed);
-    return parsed.credentials;
-  }
-
-  // 3. EC2 IMDSv2 fallback
-  const imdsCacheKey = "ec2-imds-v2";
-  const cachedImds = awsCredentialCache.get(imdsCacheKey);
-  if (cachedImds && nowMs() < cachedImds.expiresAtMs - AWS_CREDENTIAL_REFRESH_MARGIN_MS) {
-    return cachedImds.credentials;
-  }
-  try {
-    const tokenRes = await fetchFn("http://169.254.169.254/latest/api/token", {
-      method: "PUT",
-      headers: { "X-aws-ec2-metadata-token-ttl-seconds": "21600" },
-      signal: AbortSignal.timeout(METADATA_TIMEOUT_MS),
-    });
-    if (!tokenRes.ok) {
-      throw new AwsOidcAuthError(`IMDSv2 token request failed with HTTP ${tokenRes.status}`, {
-        status: tokenRes.status,
-      });
-    }
-    const imdsToken = (await tokenRes.text()).trim();
-    const roleRes = await fetchFn("http://169.254.169.254/latest/meta-data/iam/security-credentials/", {
-      method: "GET",
-      headers: { "X-aws-ec2-metadata-token": imdsToken },
-      signal: AbortSignal.timeout(METADATA_TIMEOUT_MS),
-    });
-    if (!roleRes.ok) {
-      throw new AwsOidcAuthError(`IMDSv2 role lookup failed with HTTP ${roleRes.status}`, {
-        status: roleRes.status,
-      });
-    }
-    const roleName = (await roleRes.text()).trim().split(/\r?\n/)[0]?.trim();
-    if (!roleName) {
-      throw new AwsOidcAuthError("IMDSv2 returned no IAM role name");
-    }
-    const credsRes = await fetchFn(
-      `http://169.254.169.254/latest/meta-data/iam/security-credentials/${encodeURIComponent(roleName)}`,
-      {
-        method: "GET",
-        headers: { "X-aws-ec2-metadata-token": imdsToken },
-        signal: AbortSignal.timeout(METADATA_TIMEOUT_MS),
+        const res = await fetchFn(url, {
+          method: "GET",
+          headers,
+          signal: AbortSignal.timeout(METADATA_TIMEOUT_MS),
+        });
+        if (!res.ok) {
+          throw new AwsOidcAuthError(`ECS container credential endpoint failed with HTTP ${res.status}`, {
+            status: res.status,
+          });
+        }
+        return parseAwsCredentialsPayload(await res.json(), nowMs);
       },
+      nowMs,
+      options.forceRefresh ?? false,
     );
-    if (!credsRes.ok) {
-      throw new AwsOidcAuthError(`IMDSv2 credential fetch failed with HTTP ${credsRes.status}`, {
-        status: credsRes.status,
-      });
+    return loaded.credentials;
+  }
+
+  // 3. Local development AWS CLI / AWS SSO profile (`AWS_PROFILE`, e.g. from Doppler dev or shell)
+  const profile = env.AWS_PROFILE?.trim();
+  if (profile && !env.AWS_LAMBDA_FUNCTION_NAME && !env.AWS_EXECUTION_ENV) {
+    if (!VALID_AWS_PROFILE_RE.test(profile)) {
+      throw new AwsOidcAuthError(`Invalid AWS_PROFILE name "${profile}"`);
     }
-    const parsed = parseAwsCredentialsPayload(await credsRes.json());
-    awsCredentialCache.set(imdsCacheKey, parsed);
-    return parsed.credentials;
+    const cacheKey = `aws-profile:${profile}`;
+    const exporter = options.exportProfileCredentials ?? defaultExportAwsProfileCredentials;
+    const emitConsoleLogs = !options.quiet && !options.exportProfileCredentials;
+
+    try {
+      const loaded = await getOrFetchCachedAwsCredentials(
+        cacheKey,
+        async () => {
+          const rawJson = await exporter(profile, env);
+          let parsedJson: unknown;
+          try {
+            parsedJson = JSON.parse(rawJson);
+          } catch {
+            throw new AwsOidcAuthError(
+              `AWS_PROFILE "${profile}" returned invalid JSON from aws configure export-credentials`,
+            );
+          }
+          return parseAwsCredentialsPayload(parsedJson, nowMs);
+        },
+        nowMs,
+        options.forceRefresh ?? false,
+      );
+      if (awsProfileWarnedAtMs.has(profile)) {
+        awsProfileWarnedAtMs.delete(profile);
+        if (emitConsoleLogs) {
+          console.info(`[aws-oidc] Local AWS_PROFILE="${profile}" session restored.`);
+        }
+      }
+      return loaded.credentials;
+    } catch (error) {
+      if (error instanceof AwsOidcAuthError) throw error;
+      const classified = classifyAwsProfileExportError(profile, error);
+      if (emitConsoleLogs) {
+        const now = nowMs();
+        const lastWarned = awsProfileWarnedAtMs.get(profile);
+        if (lastWarned === undefined || now - lastWarned >= PROFILE_WARN_COOLDOWN_MS) {
+          awsProfileWarnedAtMs.set(profile, now);
+          console.warn(`[aws-oidc] ${classified.message}`);
+        }
+      }
+      throw new AwsOidcAuthError(classified.message);
+    }
+  }
+
+  // 4. EC2 IMDSv2 fallback
+  const imdsCacheKey = "ec2-imds-v2";
+  try {
+    const loaded = await getOrFetchCachedAwsCredentials(
+      imdsCacheKey,
+      async () => {
+        const tokenRes = await fetchFn("http://169.254.169.254/latest/api/token", {
+          method: "PUT",
+          headers: { "X-aws-ec2-metadata-token-ttl-seconds": "21600" },
+          signal: AbortSignal.timeout(METADATA_TIMEOUT_MS),
+        });
+        if (!tokenRes.ok) {
+          throw new AwsOidcAuthError(`IMDSv2 token request failed with HTTP ${tokenRes.status}`, {
+            status: tokenRes.status,
+          });
+        }
+        const imdsToken = (await tokenRes.text()).trim();
+        const roleRes = await fetchFn("http://169.254.169.254/latest/meta-data/iam/security-credentials/", {
+          method: "GET",
+          headers: { "X-aws-ec2-metadata-token": imdsToken },
+          signal: AbortSignal.timeout(METADATA_TIMEOUT_MS),
+        });
+        if (!roleRes.ok) {
+          throw new AwsOidcAuthError(`IMDSv2 role lookup failed with HTTP ${roleRes.status}`, {
+            status: roleRes.status,
+          });
+        }
+        const roleName = (await roleRes.text()).trim().split(/\r?\n/)[0]?.trim();
+        if (!roleName) {
+          throw new AwsOidcAuthError("IMDSv2 returned no IAM role name");
+        }
+        const credsRes = await fetchFn(
+          `http://169.254.169.254/latest/meta-data/iam/security-credentials/${encodeURIComponent(roleName)}`,
+          {
+            method: "GET",
+            headers: { "X-aws-ec2-metadata-token": imdsToken },
+            signal: AbortSignal.timeout(METADATA_TIMEOUT_MS),
+          },
+        );
+        if (!credsRes.ok) {
+          throw new AwsOidcAuthError(`IMDSv2 credential fetch failed with HTTP ${credsRes.status}`, {
+            status: credsRes.status,
+          });
+        }
+        return parseAwsCredentialsPayload(await credsRes.json(), nowMs);
+      },
+      nowMs,
+      options.forceRefresh ?? false,
+    );
+    return loaded.credentials;
   } catch (error) {
     if (error instanceof AwsOidcAuthError) throw error;
     throw new AwsOidcAuthError("AWS runtime credentials are unavailable for OIDC federation", {
@@ -449,6 +664,21 @@ function sanitizeOAuthErrorSummary(status: number, bodyText: string): string {
   return `HTTP ${status}`;
 }
 
+function isStsExpiredCredentialError(status: number, code: string | null): boolean {
+  if (status !== 400 && status !== 403) return false;
+  return code === "ExpiredToken" || code === "ExpiredTokenException" || code === "InvalidClientTokenId";
+}
+
+function hasRefreshableDefaultAwsCredentials(env: NodeJS.ProcessEnv): boolean {
+  const hasAmbient = Boolean(env.AWS_ACCESS_KEY_ID?.trim() && env.AWS_SECRET_ACCESS_KEY?.trim());
+  if (hasAmbient) return false;
+  return Boolean(
+    env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI?.trim()
+    || env.AWS_CONTAINER_CREDENTIALS_FULL_URI?.trim()
+    || (env.AWS_PROFILE?.trim() && !env.AWS_LAMBDA_FUNCTION_NAME && !env.AWS_EXECUTION_ENV),
+  );
+}
+
 export async function fetchAwsWebIdentityToken(input: {
   audience: string;
   region: string;
@@ -457,16 +687,12 @@ export async function fetchAwsWebIdentityToken(input: {
   env?: NodeJS.ProcessEnv;
   fetchFn?: typeof fetch;
   resolveCredentials?: AwsRuntimeCredentialResolver;
+  exportProfileCredentials?: AwsProfileCredentialExporter;
   nowMs?: () => number;
 }): Promise<{ webIdentityToken: string; expiresAtMs: number }> {
   const env = input.env ?? process.env;
   const fetchFn = input.fetchFn ?? fetch;
   const nowMs = input.nowMs ?? Date.now;
-  const resolveCredentials = input.resolveCredentials
-    ?? ((region, targetEnv, targetFetch) =>
-      resolveDefaultAwsRuntimeCredentials(region, targetEnv, targetFetch, nowMs));
-
-  const credentials = await resolveCredentials(input.region, env, fetchFn);
   const stsUrl = `https://sts.${input.region}.amazonaws.com/`;
   const params = new URLSearchParams({
     Action: "GetWebIdentityToken",
@@ -476,22 +702,44 @@ export async function fetchAwsWebIdentityToken(input: {
     SigningAlgorithm: input.signingAlgorithm,
   });
   const body = params.toString();
-  const headers = signAwsStsRequest({
-    url: stsUrl,
-    region: input.region,
-    body,
-    headers: { "content-type": "application/x-www-form-urlencoded; charset=utf-8" },
-    credentials,
-    now: new Date(nowMs()),
-  });
 
-  const response = await fetchFn(stsUrl, {
-    method: "POST",
-    headers,
-    body,
-    signal: AbortSignal.timeout(TOKEN_EXCHANGE_TIMEOUT_MS),
-  });
-  const xml = await response.text();
+  const sendAttempt = async (forceRefresh: boolean) => {
+    const credentials = input.resolveCredentials
+      ? await input.resolveCredentials(input.region, env, fetchFn)
+      : await resolveDefaultAwsRuntimeCredentials(input.region, env, fetchFn, nowMs, {
+          ...(input.exportProfileCredentials ? { exportProfileCredentials: input.exportProfileCredentials } : {}),
+          forceRefresh,
+        });
+    const headers = signAwsStsRequest({
+      url: stsUrl,
+      region: input.region,
+      body,
+      headers: { "content-type": "application/x-www-form-urlencoded; charset=utf-8" },
+      credentials,
+      now: new Date(nowMs()),
+    });
+    const response = await fetchFn(stsUrl, {
+      method: "POST",
+      headers,
+      body,
+      signal: AbortSignal.timeout(TOKEN_EXCHANGE_TIMEOUT_MS),
+    });
+    return { response, xml: await response.text() };
+  };
+
+  let attempt = await sendAttempt(false);
+  if (!attempt.response.ok) {
+    const code = extractXmlTag(attempt.xml, "Code");
+    if (
+      !input.resolveCredentials
+      && hasRefreshableDefaultAwsCredentials(env)
+      && isStsExpiredCredentialError(attempt.response.status, code)
+    ) {
+      attempt = await sendAttempt(true);
+    }
+  }
+
+  const { response, xml } = attempt;
   if (!response.ok) {
     const code = extractXmlTag(xml, "Code");
     const message = extractXmlTag(xml, "Message");
@@ -700,6 +948,7 @@ export async function mintOpenAIOidcToken(
         env,
         fetchFn,
         resolveCredentials: options.resolveCredentials,
+        exportProfileCredentials: options.exportProfileCredentials,
         nowMs,
       });
 
@@ -770,6 +1019,7 @@ export async function mintAnthropicOidcToken(
         env,
         fetchFn,
         resolveCredentials: options.resolveCredentials,
+        exportProfileCredentials: options.exportProfileCredentials,
         nowMs,
       });
 
@@ -846,6 +1096,7 @@ export async function mintGeminiOidcToken(
         env,
         fetchFn,
         resolveCredentials: options.resolveCredentials,
+        exportProfileCredentials: options.exportProfileCredentials,
         nowMs,
       });
 
@@ -1298,4 +1549,111 @@ export async function fetchWithGeminiAuth(
   }
   const headers = mergePlainHeaders(init.headers, auth.headers);
   return baseFetch(input, { ...init, headers });
+}
+
+/**
+ * Best-effort startup check for local development using `AWS_PROFILE` (e.g. AWS SSO).
+ * No-op on AWS Lambda / ECS / ambient key runtimes or when no WIF providers are configured.
+ * Never throws; logs a concise ready status or an actionable `aws sso login` prompt.
+ */
+export async function checkLocalAwsOidcProfileOnStartup(
+  env: NodeJS.ProcessEnv = process.env,
+  options: {
+    exportProfileCredentials?: AwsProfileCredentialExporter;
+    fetchFn?: typeof fetch;
+    nowMs?: () => number;
+    logger?: Pick<Console, "info" | "warn">;
+  } = {},
+): Promise<LocalAwsOidcStartupStatus> {
+  const logger = options.logger ?? console;
+  const nowMs = options.nowMs ?? Date.now;
+  const providers: Array<"openai" | "anthropic" | "gemini"> = [];
+
+  try {
+    if (resolveOpenAIOidcConfig(env)) providers.push("openai");
+  } catch {
+    // Ignore invalid endpoint config during advisory startup check.
+  }
+  try {
+    if (resolveAnthropicOidcConfig(env)) providers.push("anthropic");
+  } catch {
+    // Ignore invalid endpoint config during advisory startup check.
+  }
+  try {
+    if (resolveGeminiOidcConfig(env)) providers.push("gemini");
+  } catch {
+    // Ignore invalid endpoint config during advisory startup check.
+  }
+
+  if (providers.length === 0) {
+    return {
+      checked: false,
+      ok: true,
+      providers,
+      detail: "No AWS OIDC WIF providers configured",
+    };
+  }
+
+  const hasRuntimeAwsCreds = Boolean(
+    (env.AWS_ACCESS_KEY_ID?.trim() && env.AWS_SECRET_ACCESS_KEY?.trim())
+    || env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI?.trim()
+    || env.AWS_CONTAINER_CREDENTIALS_FULL_URI?.trim()
+    || env.AWS_LAMBDA_FUNCTION_NAME?.trim()
+    || env.AWS_EXECUTION_ENV?.trim(),
+  );
+  if (hasRuntimeAwsCreds) {
+    return {
+      checked: false,
+      ok: true,
+      providers,
+      detail: "Using ambient AWS runtime credentials",
+    };
+  }
+
+  const profile = env.AWS_PROFILE?.trim();
+  if (!profile) {
+    const detail = `WIF is configured (${providers.join(", ")}) without AWS_PROFILE or ambient AWS credentials. Set AWS_PROFILE=<profile> (e.g. in Doppler) and run 'aws sso login' for localhost.`;
+    if (process.platform === "darwin" || env.NODE_ENV !== "production") {
+      logger.warn(`[aws-oidc] ${detail}`);
+    }
+    return { checked: true, ok: false, providers, detail };
+  }
+
+  try {
+    await resolveDefaultAwsRuntimeCredentials(
+      resolveAwsRegion(env),
+      env,
+      options.fetchFn ?? fetch,
+      nowMs,
+      {
+        ...(options.exportProfileCredentials ? { exportProfileCredentials: options.exportProfileCredentials } : {}),
+        quiet: true,
+      },
+    );
+    const cached = awsCredentialCache.get(`aws-profile:${profile}`);
+    const expiresAtMs = cached?.expiresAtMs;
+    const remaining = expiresAtMs !== undefined ? formatRemainingDuration(Math.max(0, expiresAtMs - nowMs())) : "active";
+    const detail = `Local AWS_PROFILE="${profile}" ready for WIF (${providers.join(", ")}; session expires in ${remaining})`;
+    logger.info(`[aws-oidc] ${detail}`);
+    return {
+      checked: true,
+      ok: true,
+      providers,
+      profile,
+      ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
+      detail,
+    };
+  } catch (error) {
+    awsProfileWarnedAtMs.set(profile, nowMs());
+    const message = error instanceof Error ? error.message : String(error);
+    const detail = `Local AWS_PROFILE="${profile}" needs attention for WIF (${providers.join(", ")}): ${message} (no server restart needed after login)`;
+    logger.warn(`[aws-oidc] ${detail}`);
+    return {
+      checked: true,
+      ok: false,
+      providers,
+      profile,
+      detail,
+    };
+  }
 }

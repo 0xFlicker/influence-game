@@ -3,8 +3,8 @@
  * Opt-in live verification script for AWS OIDC Workload Identity Federation
  * across OpenAI, Anthropic, and Google Gemini (`generativelanguage.googleapis.com`).
  *
- * Usage (inside an AWS ECS task / Lambda, or locally after exporting AWS creds
- * for a federated IAM role):
+ * Usage (inside an AWS ECS task / Lambda, or locally with AWS_PROFILE set —
+ * e.g. from Doppler dev after `aws sso login --profile <profile>`):
  *   bun run packages/engine/src/scripts/verify-aws-oidc-auth.ts
  *   bun run packages/engine/src/scripts/verify-aws-oidc-auth.ts --provider=gemini
  *   bun run packages/engine/src/scripts/verify-aws-oidc-auth.ts --provider=openai --provider=anthropic
@@ -14,6 +14,7 @@
 import {
   createGeminiOidcFetch,
   createOpenAIOidcFetch,
+  fetchWithOpenAIAuth,
   mintAnthropicOidcToken,
   mintGeminiOidcToken,
   mintOpenAIOidcToken,
@@ -78,6 +79,30 @@ async function verifyOpenAI() {
     const res = await authFetch("https://api.openai.com/v1/models?limit=1", { method: "GET" });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return { status: res.status, detail: "GET /v1/models succeeded with WIF Bearer token" };
+  });
+
+  await runCheck("openai", "responses", async () => {
+    const llm = createLlmClientFromEnv(process.env, { providerProfileId: "openai" });
+    if (!llm || llm.apiKeySource !== "aws-oidc-wif") {
+      throw new Error("createLlmClientFromEnv did not resolve aws-oidc-wif for OpenAI");
+    }
+    const resp = await llm.client.responses.create({
+      model: "gpt-5.4-nano",
+      input: "Reply with the single word OK.",
+      max_output_tokens: 16,
+    });
+    return { status: 200, detail: `POST /v1/responses (${resp.model}) succeeded via SDK WIF` };
+  });
+
+  await runCheck("openai", "moderations", async () => {
+    const res = await fetchWithOpenAIAuth("https://api.openai.com/v1/moderations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "omni-moderation-latest", input: "House OIDC auth check" }),
+    });
+    const text = await res.text();
+    if (!res.ok) throw new Error(`HTTP ${res.status}: ${text.slice(0, 240)}`);
+    return { status: res.status, detail: "POST /v1/moderations succeeded with WIF Bearer token" };
   });
 }
 

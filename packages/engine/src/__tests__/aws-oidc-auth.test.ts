@@ -6,6 +6,7 @@ import {
   DEFAULT_OPENAI_OIDC_AUDIENCE,
   GEMINI_WIF_SENTINEL_API_KEY,
   OPENAI_WIF_SENTINEL_API_KEY,
+  checkLocalAwsOidcProfileOnStartup,
   createAnthropicOidcAccessTokenProvider,
   createGeminiOidcFetch,
   createOpenAIOidcFetch,
@@ -525,5 +526,214 @@ describe("aws-oidc-auth", () => {
       },
     );
     expect(capturedGeminiKey).toBe("AIza-local-test");
+  });
+
+  test("resolves local AWS_PROFILE credentials with single-flight caching and crisp SSO login errors without IMDSv2 fallback", async () => {
+    let now = Date.parse("2027-01-01T00:00:00.000Z");
+    let exportCalls = 0;
+    let imdsCalls = 0;
+    const mockFetch = (async () => {
+      imdsCalls += 1;
+      return new Response("unexpected imds", { status: 500 });
+    }) as unknown as typeof fetch;
+
+    const exporter = async (profile: string) => {
+      exportCalls += 1;
+      expect(profile).toBe("falsefloor-agents");
+      return JSON.stringify({
+        Version: 1,
+        AccessKeyId: "ASIAPROFILEKEY",
+        SecretAccessKey: "profile-secret",
+        SessionToken: "profile-session-token",
+        Expiration: "2027-01-01T01:00:00+00:00",
+      });
+    };
+
+    const profileEnv: NodeJS.ProcessEnv = { AWS_PROFILE: "falsefloor-agents" };
+
+    // Concurrent calls should share one single-flight export
+    const [first, second] = await Promise.all([
+      resolveDefaultAwsRuntimeCredentials("us-west-1", profileEnv, mockFetch, () => now, {
+        exportProfileCredentials: exporter,
+      }),
+      resolveDefaultAwsRuntimeCredentials("us-west-1", profileEnv, mockFetch, () => now, {
+        exportProfileCredentials: exporter,
+      }),
+    ]);
+    expect(first).toEqual({
+      accessKeyId: "ASIAPROFILEKEY",
+      secretAccessKey: "profile-secret",
+      sessionToken: "profile-session-token",
+    });
+    expect(second).toEqual(first);
+    expect(exportCalls).toBe(1);
+    expect(imdsCalls).toBe(0);
+
+    // Cached until 60s refresh window
+    now = Date.parse("2027-01-01T00:58:00.000Z");
+    await resolveDefaultAwsRuntimeCredentials("us-west-1", profileEnv, mockFetch, () => now, {
+      exportProfileCredentials: exporter,
+    });
+    expect(exportCalls).toBe(1);
+
+    // Inside refresh window -> re-exports
+    now = Date.parse("2027-01-01T00:59:30.000Z");
+    await resolveDefaultAwsRuntimeCredentials("us-west-1", profileEnv, mockFetch, () => now, {
+      exportProfileCredentials: exporter,
+    });
+    expect(exportCalls).toBe(2);
+
+    // Expired SSO session -> crisp login prompt and NO fallthrough to IMDSv2
+    resetAwsOidcTokenCacheForTests();
+    await expect(
+      resolveDefaultAwsRuntimeCredentials("us-west-1", profileEnv, mockFetch, () => now, {
+        exportProfileCredentials: async () => {
+          throw Object.assign(new Error("Command failed"), {
+            stderr: "Error loading SSO Token: Token for falsefloor has expired",
+          });
+        },
+      }),
+    ).rejects.toThrow("aws sso login --profile falsefloor-agents");
+    expect(imdsCalls).toBe(0);
+
+    // Missing aws CLI -> clear ENOENT guidance
+    await expect(
+      resolveDefaultAwsRuntimeCredentials("us-west-1", profileEnv, mockFetch, () => now, {
+        exportProfileCredentials: async () => {
+          throw Object.assign(new Error("spawn aws ENOENT"), { code: "ENOENT" });
+        },
+      }),
+    ).rejects.toThrow(/was not found in PATH/);
+
+    // Invalid profile name (flag injection) -> rejected before invoking exporter
+    let calledForBadProfile = false;
+    await expect(
+      resolveDefaultAwsRuntimeCredentials("us-west-1", { AWS_PROFILE: "--malicious" }, mockFetch, () => now, {
+        exportProfileCredentials: async () => {
+          calledForBadProfile = true;
+          return "{}";
+        },
+      }),
+    ).rejects.toThrow(/Invalid AWS_PROFILE/);
+    expect(calledForBadProfile).toBe(false);
+  });
+
+  test("refreshes cached AWS_PROFILE credentials once when STS rejects an expired token", async () => {
+    const now = Date.parse("2027-01-01T00:00:00.000Z");
+    let exportCalls = 0;
+    let stsCalls = 0;
+
+    const exporter = async () => {
+      exportCalls += 1;
+      return JSON.stringify({
+        Version: 1,
+        AccessKeyId: exportCalls === 1 ? "ASIASTALEKEY" : "ASIAFRESHKEY",
+        SecretAccessKey: "profile-secret",
+        SessionToken: exportCalls === 1 ? "stale-token" : "fresh-token",
+        Expiration: "2027-01-01T02:00:00+00:00",
+      });
+    };
+
+    const mockFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      stsCalls += 1;
+      const auth = new Headers(init?.headers).get("authorization") ?? "";
+      if (auth.includes("ASIASTALEKEY")) {
+        return new Response(
+          "<ErrorResponse><Error><Code>ExpiredToken</Code><Message>The security token included in the request is expired</Message></Error></ErrorResponse>",
+          { status: 400 },
+        );
+      }
+      return new Response(stsSuccessXml(), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const result = await fetchAwsWebIdentityToken({
+      audience: DEFAULT_OPENAI_OIDC_AUDIENCE,
+      region: "us-west-1",
+      signingAlgorithm: "RS256",
+      durationSeconds: 300,
+      env: { AWS_PROFILE: "falsefloor-agents" },
+      fetchFn: mockFetch,
+      exportProfileCredentials: exporter,
+      nowMs: () => now,
+    });
+
+    expect(result.webIdentityToken).toBe(FAKE_JWT);
+    expect(exportCalls).toBe(2);
+    expect(stsCalls).toBe(2);
+  });
+
+  test("checkLocalAwsOidcProfileOnStartup logs clean ready/relogin prompts and stays silent on AWS runtimes", async () => {
+    const now = Date.parse("2027-01-01T00:00:00.000Z");
+    const infoLogs: string[] = [];
+    const warnLogs: string[] = [];
+    const logger = {
+      info: (msg?: unknown) => infoLogs.push(String(msg)),
+      warn: (msg?: unknown) => warnLogs.push(String(msg)),
+    };
+
+    // 1. No WIF configured -> no-op
+    const noWif = await checkLocalAwsOidcProfileOnStartup({ AWS_PROFILE: "falsefloor-agents" }, { logger });
+    expect(noWif.checked).toBe(false);
+    expect(infoLogs).toHaveLength(0);
+    expect(warnLogs).toHaveLength(0);
+
+    // 2. ECS/Lambda runtime -> no-op even if AWS_PROFILE is set
+    const ecsStatus = await checkLocalAwsOidcProfileOnStartup(
+      {
+        OPENAI_IDENTITY_PROVIDER_ID: "idp_1",
+        OPENAI_SERVICE_ACCOUNT_ID: "sa_1",
+        AWS_PROFILE: "falsefloor-agents",
+        AWS_CONTAINER_CREDENTIALS_RELATIVE_URI: "/v2/credentials/abc",
+      },
+      { logger },
+    );
+    expect(ecsStatus.checked).toBe(false);
+    expect(infoLogs).toHaveLength(0);
+    expect(warnLogs).toHaveLength(0);
+
+    // 3. Active local AWS_PROFILE -> logs concise ready message with remaining session time
+    const readyStatus = await checkLocalAwsOidcProfileOnStartup(
+      {
+        OPENAI_IDENTITY_PROVIDER_ID: "idp_1",
+        OPENAI_SERVICE_ACCOUNT_ID: "sa_1",
+        AWS_PROFILE: "falsefloor-agents",
+      },
+      {
+        logger,
+        nowMs: () => now,
+        exportProfileCredentials: async () =>
+          JSON.stringify({
+            Version: 1,
+            AccessKeyId: "ASIAPROFILEKEY",
+            SecretAccessKey: "profile-secret",
+            SessionToken: "profile-session-token",
+            Expiration: "2027-01-01T02:30:00+00:00",
+          }),
+      },
+    );
+    expect(readyStatus.checked).toBe(true);
+    expect(readyStatus.ok).toBe(true);
+    expect(infoLogs[0]).toContain('Local AWS_PROFILE="falsefloor-agents" ready for WIF (openai; session expires in 2h 30m)');
+
+    // 4. Expired local AWS_PROFILE -> non-fatal warning with exact login command
+    resetAwsOidcTokenCacheForTests();
+    const expiredStatus = await checkLocalAwsOidcProfileOnStartup(
+      {
+        OPENAI_IDENTITY_PROVIDER_ID: "idp_1",
+        OPENAI_SERVICE_ACCOUNT_ID: "sa_1",
+        AWS_PROFILE: "falsefloor-agents",
+      },
+      {
+        logger,
+        nowMs: () => now,
+        exportProfileCredentials: async () => {
+          throw Object.assign(new Error("expired"), { stderr: "Token has expired" });
+        },
+      },
+    );
+    expect(expiredStatus.checked).toBe(true);
+    expect(expiredStatus.ok).toBe(false);
+    expect(warnLogs[0]).toContain("aws sso login --profile falsefloor-agents");
+    expect(warnLogs[0]).toContain("no server restart needed after login");
   });
 });
