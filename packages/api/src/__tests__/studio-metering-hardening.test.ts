@@ -17,6 +17,7 @@ import {
   queueSparseAudioGenerate,
   retryAudioTrack,
   runAudioTrack,
+  selectSparseAudioSourceLines,
 } from "../services/audio-tracks.js";
 import { AudioProviderFailure } from "../services/audio-provider.js";
 import type { GeminiBatchClient } from "../services/audio-gemini-batch.js";
@@ -59,7 +60,7 @@ import { orderProductionRender } from "../services/production-render-order.js";
 import { dispatchRenderJobs } from "../services/render-job-dispatch.js";
 import { setCloudJobTransportForTests } from "../services/cloud-job-dispatcher.js";
 import { controlVisualMedia } from "../services/visual-media-repair.js";
-import { planStudioMedia } from "../services/production-media-planner.js";
+import { enqueueBatchVisuals, planStudioMedia } from "../services/production-media-planner.js";
 import { backfillHouseCuts, recoverHouseCuts } from "../services/house-cut-recovery.js";
 import { buildInfluenceProductionSourceSnapshot } from "../services/influence-production-source.js";
 import { freezeProductionSelection } from "../services/production-export-selection.js";
@@ -2597,5 +2598,423 @@ describe("Pass A metering, render retry, sparse audio, and retake hardening", ()
     expect(takes.activeVersionId).toBe(publishedClip!.versionId);
     expect(takes.takes).toHaveLength(1);
     expect(takes.takes[0]?.active).toBe(true);
+  });
+
+  test("Codex R1 F-002/F-004/F-005/F-006/F-007: audience-scoped sparse audio selection, mismatched replay preflight, exact SHA retake recovery, malformed MP3 accounting, and pending-scene batch preflight", async () => {
+    // F-002: selectSparseAudioSourceLines respects audience & thinking so shared productionMomentIds never over-expand.
+    const syntheticLines = [
+      {
+        momentId: "pm-shared:mystery",
+        productionMomentId: "pm-shared",
+        eventSequence: 1,
+        context: "speech" as const,
+        speakerId: null,
+        text: "Mystery narration.",
+        synthesisText: "Mystery narration.",
+        audiences: ["mystery" as const],
+      },
+      {
+        momentId: "pm-shared:omniscient",
+        productionMomentId: "pm-shared",
+        eventSequence: 1,
+        context: "speech" as const,
+        speakerId: null,
+        text: "Omniscient narration.",
+        synthesisText: "Omniscient narration.",
+        audiences: ["omniscient" as const],
+      },
+    ];
+    const mysteryOnly = selectSparseAudioSourceLines(syntheticLines, {
+      coverage: "partial",
+      momentIds: ["pm-shared"],
+      audience: "mystery",
+      thinking: false,
+    });
+    expect(mysteryOnly.map(l => l.momentId)).toEqual(["pm-shared:mystery"]);
+
+    // F-005: recovery selects exact responseAudio SHA-256 even after >10 newer versions with the same recipeHash.
+    const { gameId } = await seedCompletedInfluenceGame(db, "codex-r1-fixes");
+    const source = await readAudioSource(db, gameId);
+    const line0 = source.lines[0]!;
+    const moment0 = line0.productionMomentId ?? line0.momentId;
+    const retakeSeed = await enqueueAudioClipRetake(
+      db,
+      gameId,
+      "producer-user",
+      { requestId: "f005-seed", momentIds: [moment0], autoActivate: true },
+      { isProducer: true },
+    );
+    expect(
+      await runAudioClipRetakeJob(db, {
+        onlyJobId: retakeSeed.jobId,
+        provider: async (recipe) => ({
+          bytes: FAKE_MP3,
+          durationMs: 1_200,
+          evidence: { provider: recipe.voice.provider, model: "test-tts", status: 200, requestId: "seed", elapsedMs: 5 },
+        }),
+      }),
+    ).toBe("processed");
+
+    const [activeTrack] = await db
+      .select()
+      .from(schema.gameAudioTracks)
+      .where(and(eq(schema.gameAudioTracks.gameId, gameId), eq(schema.gameAudioTracks.active, true)));
+    const [clipRow] = await db
+      .select()
+      .from(schema.gameAudioClips)
+      .where(and(eq(schema.gameAudioClips.trackId, activeTrack!.id), eq(schema.gameAudioClips.momentId, line0.momentId)));
+    const voices = await readJson(activeTrack!.voices);
+    const defaultVoice = voices[line0.speakerId ?? "house"]!;
+    const directedRecipe = audioRecipe(line0, defaultVoice, { style: "measured" });
+    const directedRecipeHash = sha256StableJson(directedRecipe);
+    const storedRecipe = await storeJson(directedRecipe);
+    const targetBytes = Buffer.concat([FAKE_MP3, Buffer.from("exact-original-take")]);
+    const targetStoredAudio = await storeBinary(targetBytes);
+    const targetVersionId = randomUUID();
+    const baseTime = Date.now() - 60_000;
+
+    await db.insert(schema.gameAudioVersions).values({
+      id: targetVersionId,
+      clipId: clipRow!.id,
+      recipeHash: directedRecipeHash,
+      recipe: storedRecipe,
+      directionMeta: { style: "measured", voiceId: defaultVoice.voiceId, provider: defaultVoice.provider === "google" ? "gemini" : "xai", serviceTier: "standard" },
+      costMicrousd: 900,
+      unpriced: false,
+      audio: targetStoredAudio,
+      durationMs: 1_500,
+      createdAt: new Date(baseTime),
+    });
+    // Insert 12 newer versions with the SAME recipeHash but different audio bytes.
+    for (let i = 1; i <= 12; i++) {
+      await db.insert(schema.gameAudioVersions).values({
+        id: randomUUID(),
+        clipId: clipRow!.id,
+        recipeHash: directedRecipeHash,
+        recipe: storedRecipe,
+        directionMeta: { style: "measured", voiceId: defaultVoice.voiceId, provider: defaultVoice.provider === "google" ? "gemini" : "xai", serviceTier: "standard" },
+        costMicrousd: 900,
+        unpriced: false,
+        audio: await storeBinary(Buffer.concat([FAKE_MP3, Buffer.from(`newer-${i}`)])),
+        durationMs: 1_500,
+        createdAt: new Date(baseTime + i * 1_000),
+      });
+    }
+    const f005Retake = await enqueueAudioClipRetake(
+      db,
+      gameId,
+      "producer-user",
+      { requestId: "f005-exact-sha", momentIds: [moment0], autoActivate: true, direction: { style: "measured" } },
+      { isProducer: true },
+    );
+    await db.insert(schema.gameAudioAttempts).values({
+      clipId: clipRow!.id,
+      leaseId: f005Retake.jobId,
+      status: "succeeded",
+      billableCharacters: 40,
+      costMicrousd: 900,
+      provider: defaultVoice.provider === "google" ? "gemini" : "xai",
+      serviceTier: "standard",
+      responseAudio: targetStoredAudio,
+      evidence: await storeJson({ simulated: true }),
+    });
+    expect(
+      await runAudioClipRetakeJob(db, {
+        onlyJobId: f005Retake.jobId,
+        provider: async () => {
+          throw new Error("Must not re-synthesize when exact responseAudio version exists");
+        },
+      }),
+    ).toBe("processed");
+    const [clipAfterF005] = await db.select().from(schema.gameAudioClips).where(eq(schema.gameAudioClips.id, clipRow!.id));
+    expect(clipAfterF005?.activeVersionId).toBe(targetVersionId);
+
+    // F-006: malformed MP3 bytes without durationMs throw InvalidAudioArtifactError inside measureAudio,
+    // which must be captured as a failed attempt with provider evidence and effectiveServiceTier pricing.
+    const f006Retake = await enqueueAudioClipRetake(
+      db,
+      gameId,
+      "producer-user",
+      { requestId: "f006-malformed-mp3", momentIds: [moment0], provider: "gemini", serviceTier: "flex", autoActivate: false },
+      { isProducer: true },
+    );
+    expect(
+      await runAudioClipRetakeJob(db, {
+        onlyJobId: f006Retake.jobId,
+        provider: async () => ({
+          bytes: Buffer.from("not-a-valid-mp3-payload-at-all"),
+          evidence: {
+            provider: "google",
+            model: GOOGLE_TTS_MODEL,
+            status: 200,
+            requestId: "req-malformed-mp3",
+            elapsedMs: 15,
+            effectiveServiceTier: "standard",
+          },
+        }),
+      }),
+    ).toBe("processed");
+    const [f006Job] = await db
+      .select()
+      .from(schema.audioClipRetakeJobs)
+      .where(eq(schema.audioClipRetakeJobs.id, f006Retake.jobId));
+    expect(f006Job?.status).toBe("failed");
+    const f006Attempts = await db
+      .select()
+      .from(schema.gameAudioAttempts)
+      .where(eq(schema.gameAudioAttempts.leaseId, f006Retake.jobId));
+    expect(f006Attempts).toHaveLength(1);
+    expect(f006Attempts[0]?.status).toBe("failed");
+    expect(f006Attempts[0]?.serviceTier).toBe("standard");
+    expect(f006Attempts[0]?.costMicrousd).toBeGreaterThan(0);
+
+    // F-004 & F-007: deterministic 2-scene game for (a) mismatched audio replay preflight conflict
+    // before visual dispatch and (b) batch visual preflight skipping already_pending scenes.
+    const visualGameId = `codex-r1-visual-${randomUUID().slice(0, 8)}`;
+    await db.insert(schema.games).values({
+      id: visualGameId,
+      slug: visualGameId,
+      gameKind: "influence",
+      status: "completed",
+      maxPlayers: 2,
+      config: JSON.stringify({ visibility: "public" }),
+    });
+    const visualOwnerEpoch = await insertOwner(db, visualGameId);
+    const vPlayers = [
+      { id: `${visualGameId}-p1`, name: "Alice" },
+      { id: `${visualGameId}-p2`, name: "Bob" },
+    ];
+    const vState = new GameState(vPlayers, { gameId: visualGameId });
+    vState.startRound();
+    await db.insert(schema.gamePlayers).values(
+      vPlayers.map(player => ({
+        id: player.id,
+        gameId: visualGameId,
+        persona: JSON.stringify({ name: player.name, personaKey: "honest" }),
+        agentConfig: "{}",
+      })),
+    );
+    const vEvents = vState.getCanonicalEvents();
+    await insertCanonicalEventRows(db, visualGameId, visualOwnerEpoch, vEvents);
+    const vExecution = createInitialGameExecutionStateV1({
+      gameId: visualGameId,
+      ownerEpoch: visualOwnerEpoch,
+      xstateSnapshot: { value: "lobby" },
+      cursor: { version: 1, kind: "phase_enter", actor: "lobby" },
+    });
+    const vHash = `sha256:${"b".repeat(64)}`;
+    const vNow = new Date().toISOString();
+    const vBeats = [
+      { seq: 1, phase: Phase.LOBBY, speaker: vPlayers[0]!.id, text: "Opening floor statement in the lobby.", audience: [] as string[], safeContext: { version: 1 as const } },
+      { seq: 2, phase: Phase.FORMAT_MINGLE, speaker: vPlayers[1]!.id, text: "Private mingle room check-in.", audience: [vPlayers[0]!.id], safeContext: { version: 1 as const, roomId: 1 } },
+    ];
+    for (const beat of vBeats) {
+      const turnId = `${visualGameId}-turn-${beat.seq}`;
+      const intent: GameTurnIntentV1 = {
+        version: 1,
+        gameId: visualGameId,
+        turnId,
+        turnSequence: beat.seq,
+        seed: "r1-visual-seed",
+        baseHeads: vExecution.heads,
+        branch: { version: 1, kind: "engine", action: "round_start" },
+        actorIds: [],
+        targetIds: [],
+        handles: [],
+        participantIds: [],
+        providerSubcalls: [],
+      };
+      await db.insert(schema.gameTurns).values(
+        await storeFields(
+          {
+            id: turnId,
+            gameId: visualGameId,
+            turnSequence: beat.seq,
+            plannedOwnerEpoch: visualOwnerEpoch,
+            committedOwnerEpoch: visualOwnerEpoch,
+            baseEventSequence: vEvents.length,
+            baseDialogueSequence: beat.seq - 1,
+            basePublicationSequence: 0,
+            intent,
+            intentHash: vHash,
+            effectHash: vHash,
+            status: "committed" as const,
+            committedAt: vNow,
+            commitResult: {
+              version: 1 as const,
+              gameId: visualGameId,
+              turnId,
+              turnSequence: beat.seq,
+              intentHash: vHash,
+              effectHash: vHash,
+              committedAt: vNow,
+              state: vExecution,
+              canonicalEvents: [],
+              dialogueSequences: [],
+              publications: [],
+              alreadyCommitted: false,
+            },
+          },
+          { intent: "json-gzip", commitResult: "json-gzip" },
+        ),
+      );
+      await db.insert(schema.transcripts).values({
+        gameId: visualGameId,
+        gameTurnId: turnId,
+        gameTurnTranscriptOrdinal: 1,
+        entrySequence: beat.seq,
+        round: 1,
+        phase: beat.phase,
+        scope: beat.phase === Phase.FORMAT_MINGLE ? "whisper" : "public",
+        fromPlayerId: beat.speaker,
+        speakerPlayerId: beat.speaker,
+        audiencePlayerIds: beat.audience,
+        text: beat.text,
+        thinking: null,
+        timestamp: beat.seq * 1_000,
+        safeContext: beat.safeContext,
+      });
+    }
+
+    const catBefore = await (await import("../services/visual-replay-production.js")).readReplayVisualSceneCatalog(db, visualGameId);
+    expect(catBefore.scenes.length).toBeGreaterThanOrEqual(2);
+    const visualSceneId1 = randomUUID();
+    const visualSceneId2 = randomUUID();
+    const plan1 = planVisualScene({ roomId: catBefore.scenes[0]!.roomId, backgroundArtifactId: null, cast: [], roles: {}, allianceGroups: [], cues: [] });
+    const plan2 = planVisualScene({ roomId: catBefore.scenes[1]!.roomId, backgroundArtifactId: null, cast: [], roles: {}, allianceGroups: [], cues: [] });
+    await db.insert(schema.visualScenes).values([
+      {
+        id: visualSceneId1,
+        gameId: visualGameId,
+        roomId: catBefore.scenes[0]!.roomId,
+        boundarySequence: catBefore.scenes[0]!.boundarySequence,
+        afterDialogueSequence: catBefore.scenes[0]!.afterDialogueSequence,
+        plan: plan1,
+        planHash: sha256StableJson(plan1),
+        status: "failed",
+      },
+      {
+        id: visualSceneId2,
+        gameId: visualGameId,
+        roomId: catBefore.scenes[1]!.roomId,
+        boundarySequence: catBefore.scenes[1]!.boundarySequence,
+        afterDialogueSequence: catBefore.scenes[1]!.afterDialogueSequence,
+        plan: plan2,
+        planHash: sha256StableJson(plan2),
+        status: "failed",
+      },
+    ]);
+
+    // F-004: queue sparse audio with requestId "f004-reused-id" on moment 1, then settle the track;
+    // reusing "f004-reused-id" on /media/enqueue with a DIFFERENT moment selection + visuals: true
+    // MUST reject 409 upfront with ZERO new visual jobs and ZERO new visual credit holds!
+    const vAudioSource = await readAudioSource(db, visualGameId);
+    const vMoment1 = vAudioSource.lines[0]!.productionMomentId ?? vAudioSource.lines[0]!.momentId;
+    const vMoment2 = vAudioSource.lines[1]!.productionMomentId ?? vAudioSource.lines[1]!.momentId;
+    const firstSparse = await queueSparseAudioGenerate(db, visualGameId, "producer-user", {
+      requestId: "f004-reused-id",
+      coverage: "partial",
+      momentIds: [vMoment1],
+      audience: "public",
+      thinking: false,
+      geminiDeliveryMode: "standard",
+      isProducer: true,
+    });
+    expect(firstSparse.queuedClipCount).toBe(1);
+    await db
+      .update(schema.gameAudioTracks)
+      .set({ status: "ready" })
+      .where(eq(schema.gameAudioTracks.id, firstSparse.trackId));
+    await db
+      .update(schema.creditHolds)
+      .set({ state: "released" })
+      .where(and(eq(schema.creditHolds.gameId, visualGameId), eq(schema.creditHolds.operationKind, "audio_track")));
+
+    const mismatchPlan = await planStudioMedia(db, visualGameId, {
+      momentIds: [vMoment2],
+      audience: "public",
+      thinking: false,
+      visuals: true,
+      audio: true,
+    });
+    expect(mismatchPlan.audio.unvoicedMomentIds).toContain(vMoment2);
+    const mismatchRes = await app.request(`/api/admin/production/games/${visualGameId}/media/enqueue`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${producerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        requestId: "f004-reused-id",
+        planHash: mismatchPlan.planHash,
+        momentIds: [vMoment2],
+        audience: "public",
+        thinking: false,
+        visuals: true,
+        audio: true,
+      }),
+    });
+    expect(mismatchRes.status).toBe(409);
+    const visualJobsAfterMismatch = await db
+      .select()
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.gameId, visualGameId));
+    expect(visualJobsAfterMismatch).toHaveLength(0);
+
+    // F-007: queue an active repair job on scene 1 (so scene 1 is deterministically already_pending),
+    // fund credit_enforced operator for strictly ONE scene, and verify enqueueBatchVisuals queues
+    // scene 2 while skipping scene 1 as already_pending instead of over-counting both scenes.
+    await db.insert(schema.visualRepairJobs).values(
+      await storeFields(
+        {
+          id: randomUUID(),
+          gameId: visualGameId,
+          sceneId: visualSceneId1,
+          version: 1,
+          operatorId: "producer-user",
+          mode: "regenerate",
+          plan: plan1,
+          renderContext: { style: "house", roomName: "Lobby", roomDirection: "wide" },
+          status: "queued",
+          createdAt: new Date().toISOString(),
+        },
+        { renderContext: "json-gzip" },
+      ),
+    );
+    const cat = await (await import("../services/visual-replay-production.js")).readReplayVisualSceneCatalog(db, visualGameId);
+    const s1Cat = cat.scenes.find(s => s.sceneId === visualSceneId1);
+    const s2Cat = cat.scenes.find(s => s.sceneId === visualSceneId2);
+    expect(s1Cat).toBeTruthy();
+    expect(s2Cat).toBeTruthy();
+    await ensureCreditAccount(db, "producer-user", { isProducer: false });
+    const singleSceneHold = (await import("../services/credit-metering.js")).estimateVisualSceneQuote({
+      sceneCount: 1,
+      mode: "regenerate",
+    }).maxHoldMillicredits;
+    await db
+      .update(schema.creditAccounts)
+      .set({
+        billingMode: "credit_enforced",
+        grantMillicredits: Math.max(singleSceneHold, 1_000),
+        purchasedMillicredits: 0,
+        heldMillicredits: 0,
+      })
+      .where(eq(schema.creditAccounts.userId, "producer-user"));
+    const batchRes = await enqueueBatchVisuals(
+      db,
+      visualGameId,
+      "producer-user",
+      {
+        requestId: "f007-one-pending-one-eligible",
+        scenes: [
+          { key: s1Cat!.key, previewHash: s1Cat!.previewHash, sceneId: visualSceneId1 },
+          { key: s2Cat!.key, previewHash: s2Cat!.previewHash, sceneId: visualSceneId2 },
+        ],
+      },
+      { isProducer: true },
+    );
+    expect(batchRes.queued).toHaveLength(1);
+    expect(batchRes.queued[0]?.sceneId).toBe(visualSceneId2);
+    expect(batchRes.skipped.some(s => s.sceneKey === s1Cat!.key && s.code === "already_pending")).toBe(true);
   });
 });

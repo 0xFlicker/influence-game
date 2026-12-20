@@ -1258,6 +1258,8 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
     });
 
     // Re-validating snapshot S2 MUST succeed with its original sourceHash and still serve regenBytes2!
+    // Test BOTH pinned-assetDigests S2 AND a legacy snapshot (without assetDigests) relying on finishedAt cutoff.
+    expect(s2.snapshot.assetDigests?.main_arena).toBe(byteDigest(regenBytes2));
     const s2Revalidated = await readPuzzlerProductionSource(db, fixture.gameId, {
       audience: "omniscient",
       thinking: true,
@@ -1265,10 +1267,36 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
     });
     expect(s2Revalidated.snapshot.sourceHash).toBe(s2.snapshot.sourceHash);
     expect(s2Revalidated.puzzlerSource.assets[0]?.sha256).toBe(byteDigest(regenBytes2));
+    const { assetDigests: _legacyStrip, ...legacyS2Snapshot } = s2.snapshot;
+    const legacyS2Revalidated = await readPuzzlerProductionSource(db, fixture.gameId, {
+      audience: "omniscient",
+      thinking: true,
+      snapshot: legacyS2Snapshot,
+    });
+    expect(legacyS2Revalidated.snapshot.sourceHash).toBe(s2.snapshot.sourceHash);
     const s2MediaAfterInFlight = await readPuzzlerProductionMedia(db, fixture.gameId, "main_arena", {
       snapshot: s2.snapshot,
     });
     expect(Buffer.from(s2MediaAfterInFlight.bytes)).toEqual(regenBytes2);
+
+    // F-003 regression: even if a delayed commit lands AFTER S2 was captured with a backdated finishedAt
+    // earlier than S2's publicationCutoff, S2's pinned assetDigests still keep S2 immutable on regenBytes2!
+    const delayedBackdatedFinish = new Date(Date.parse(s2.snapshot.publicationCutoff) - 500).toISOString();
+    await db
+      .update(schema.visualRenderAttempts)
+      .set({ finishedAt: delayedBackdatedFinish })
+      .where(eq(schema.visualRenderAttempts.operationId, opIdInFlight));
+    const s2AfterDelayedBackdatedCommit = await readPuzzlerProductionSource(db, fixture.gameId, {
+      audience: "omniscient",
+      thinking: true,
+      snapshot: s2.snapshot,
+    });
+    expect(s2AfterDelayedBackdatedCommit.snapshot.sourceHash).toBe(s2.snapshot.sourceHash);
+    expect(s2AfterDelayedBackdatedCommit.puzzlerSource.assets[0]?.sha256).toBe(byteDigest(regenBytes2));
+    const s2MediaAfterDelayedCommit = await readPuzzlerProductionMedia(db, fixture.gameId, "main_arena", {
+      snapshot: s2.snapshot,
+    });
+    expect(Buffer.from(s2MediaAfterDelayedCommit.bytes)).toEqual(regenBytes2);
 
     // Once finishedAt is in the past relative to a fresh snapshot, the new read sees regenBytesInFlight,
     // while pinned S2 STILL returns regenBytes2.

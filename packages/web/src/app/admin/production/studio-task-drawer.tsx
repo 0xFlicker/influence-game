@@ -61,6 +61,8 @@ export interface StudioTaskDrawerProps {
   data: StudioTaskQueueResponse | undefined;
   isFetching: boolean;
   error: Error | null;
+  warningBanner?: string | null;
+  onDismissWarning?: () => void;
   refreshingPins: boolean;
   onRefreshQueue: () => Promise<unknown>;
   onRefreshPins: () => Promise<void>;
@@ -94,6 +96,8 @@ export function StudioTaskDrawer({
   data,
   isFetching,
   error,
+  warningBanner,
+  onDismissWarning,
   refreshingPins,
   onRefreshQueue,
   onRefreshPins,
@@ -224,6 +228,27 @@ export function StudioTaskDrawer({
           </button>
         </div>
       </header>
+
+      {/* Partial-Success / Enqueue Warning Banner */}
+      {warningBanner && (
+        <div className={styles.staleBanner} role="alert" data-studio-task-warning>
+          <AlertIcon size={15} className={styles.staleIcon} />
+          <div>
+            <strong>Partial media queue notice</strong>
+            <p>{warningBanner}</p>
+          </div>
+          {onDismissWarning && (
+            <button
+              type="button"
+              className={styles.iconBtnSmall}
+              aria-label="Dismiss notice"
+              onClick={onDismissWarning}
+            >
+              <CloseIcon size={12} />
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Stale Pins Banner */}
       {hasStalePins && (

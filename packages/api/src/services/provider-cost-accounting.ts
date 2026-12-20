@@ -797,6 +797,56 @@ export async function recordProviderSpendForTrace(
 }
 
 /** Idempotent projection from the authoritative provider-attempt journal. */
+export interface AttemptBudgetCostEstimate {
+  actualCostMicrousd: number;
+  estimatedCostMicrousd: number;
+  missingCostEvidenceCount: number;
+}
+
+/**
+ * Pure mirror of `recordProviderSpendForAttempt` pricing logic for in-flight intra-turn
+ * checkpointed rounds before `onTerminal` flushes the attempt into `game_cost_rollups`.
+ */
+export function estimateAttemptCostForBudget(input: {
+  providerProfileId: string;
+  catalogId?: string | null;
+  modelName: string;
+  accounting?: ProviderAttemptAccountingFacts | null;
+  rateCard?: ModelRateCard | null;
+}): AttemptBudgetCostEstimate {
+  const usage = input.accounting?.usage ?? {};
+  const hasReportedUsage = Object.values(usage).some((value) => value !== undefined);
+  const frozenCard =
+    input.rateCard === undefined
+      ? modelRateCard(
+          input.catalogId ?? `${input.providerProfileId}:${input.modelName}`,
+          input.accounting?.effectiveServiceTier,
+        )
+      : input.rateCard;
+  const unknownTier =
+    input.accounting?.effectiveServiceTier
+    && ((input.providerProfileId === "anthropic" && input.accounting.effectiveServiceTier !== "standard")
+      || (input.providerProfileId === "google" && !["default", "standard", "flex"].includes(input.accounting.effectiveServiceTier))
+      || (input.providerProfileId === "xai" && input.accounting.effectiveServiceTier !== "default"));
+  const card = unknownTier ? null : frozenCard;
+  const actualCostMicrousd = input.accounting?.actualCostMicrousd;
+  if (actualCostMicrousd !== undefined) {
+    return { actualCostMicrousd, estimatedCostMicrousd: 0, missingCostEvidenceCount: 0 };
+  }
+  if (hasReportedUsage && card) {
+    return {
+      actualCostMicrousd: 0,
+      estimatedCostMicrousd: Math.round(estimateRouteCost(usage, card) * 1_000_000),
+      missingCostEvidenceCount: 0,
+    };
+  }
+  return {
+    actualCostMicrousd: 0,
+    estimatedCostMicrousd: 0,
+    missingCostEvidenceCount: input.accounting ? 1 : 0,
+  };
+}
+
 export async function recordProviderSpendForAttempt(
   db: DrizzleDB,
   input: RecordProviderSpendForAttemptInput,

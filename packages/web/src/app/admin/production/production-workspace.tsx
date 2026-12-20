@@ -562,6 +562,7 @@ function MomentWorkspace({
 
   const [opsSection, setOpsSection] = useState<OpsSection | null>(null);
   const [taskDrawerOpen, setTaskDrawerOpen] = useState(false);
+  const [taskDrawerWarning, setTaskDrawerWarning] = useState<string | null>(null);
   const [navigationOpen, setNavigationOpen] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("beat");
   const [mediaPlanner, setMediaPlanner] = useState<{ momentIds: readonly string[]; label?: string } | null>(null);
@@ -1879,12 +1880,13 @@ function MomentWorkspace({
         ? ` (${result.skippedVisualScenes.length} skipped)`
         : "";
     const audioWarning = result.audioError
-      ? ` Voice audio was not queued: ${result.audioError.message}`
-      : "";
+      ? `Voice audio was not queued: ${result.audioError.message}`
+      : null;
+    setTaskDrawerWarning(audioWarning);
     setNotice(
       parts.length > 0
-        ? `Queued ${parts.join(" and ")}${skippedNote}.${audioWarning} Tracking live in Task Queue.`
-        : `Media generation processed${skippedNote}.${audioWarning} Check Task Queue for status.`,
+        ? `Queued ${parts.join(" and ")}${skippedNote}.${audioWarning ? ` ${audioWarning}` : ""} Tracking live in Task Queue.`
+        : `Media generation processed${skippedNote}.${audioWarning ? ` ${audioWarning}` : ""} Check Task Queue for status.`,
     );
   }
 
@@ -2730,6 +2732,8 @@ function MomentWorkspace({
         data={taskQueue.data}
         isFetching={taskQueue.isFetching}
         error={taskQueue.error}
+        warningBanner={taskDrawerWarning}
+        onDismissWarning={() => setTaskDrawerWarning(null)}
         refreshingPins={refreshing}
         onRefreshQueue={() => taskQueue.refetch()}
         onRefreshPins={refreshPublished}

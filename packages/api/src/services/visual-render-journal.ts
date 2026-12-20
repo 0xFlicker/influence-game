@@ -260,6 +260,11 @@ export function visualImageJournal(
     async finish(receipt, image, localization) {
       if (image && localization) throw new Error("A visual attempt cannot contain two output types");
       const imageHash = image ? hash(image) : null;
+      // Upload image payload to object storage BEFORE opening the DB transaction so
+      // `finishedAt` reflects actual commit time rather than pre-upload wall clock.
+      const storedImage = image
+        ? (await storeFields({ image: Buffer.from(image) }, { image: "image" })).image
+        : null;
       await db.transaction(async (tx) => {
         const [current] = await loadPayloads(tx.select().from(operations).where(eq(operations.id, operation.id)).for("update"));
         if (!current) throw new Error("Visual render operation disappeared before completion");
@@ -271,7 +276,14 @@ export function visualImageJournal(
             && stableJson(entry.localization) === stableJson(localization ?? null)) return;
           throw new Error("Conflicting visual render completion");
         }
-        await tx.update(attempts).set(await storeFields({ receipt, costMicrousd: entry.reconciliation ? entry.costMicrousd : visualReceiptCostMicrousd(receipt), image: image ? Buffer.from(image) : null, imageHash, localization: localization ?? null, finishedAt: new Date().toISOString() }, {"image":"image"})).where(eq(attempts.id, entry.id));
+        await tx.update(attempts).set({
+          receipt,
+          costMicrousd: entry.reconciliation ? entry.costMicrousd : visualReceiptCostMicrousd(receipt),
+          image: storedImage,
+          imageHash,
+          localization: localization ?? null,
+          finishedAt: new Date().toISOString(),
+        }).where(eq(attempts.id, entry.id));
         if (operation.repairJobId) {
           await rollupVisualRepairJobCost(tx, operation.repairJobId);
         }

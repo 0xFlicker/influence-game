@@ -38,6 +38,8 @@ export interface PuzzlerProductionSnapshot {
   versionDigest: string;
   sourceDigest: string;
   publicationCutoff: string;
+  /** Exact room asset digests selected when this snapshot was captured (pins historical reads against delayed commits). */
+  assetDigests?: Record<string, `sha256:${string}`>;
   sourceHash: string;
 }
 
@@ -87,8 +89,10 @@ export function decodePuzzlerProductionSnapshot(value: unknown): PuzzlerProducti
     "publicationCutoff",
     "sourceHash",
   ];
+  const allowedKeys = new Set([...requiredKeys, "assetDigests"]);
+  const keys = Object.keys(snapshot);
   if (
-    Object.keys(snapshot).length !== requiredKeys.length ||
+    keys.some((key) => !allowedKeys.has(key)) ||
     requiredKeys.some((key) => !Object.hasOwn(snapshot, key)) ||
     snapshot.projectionVersion !== 1 ||
     typeof snapshot.gameId !== "string" ||
@@ -114,6 +118,34 @@ export function decodePuzzlerProductionSnapshot(value: unknown): PuzzlerProducti
   ) {
     throw new PuzzlerProductionSourceError("Invalid Puzzler production source snapshot", 400);
   }
+  let assetDigests: Record<string, `sha256:${string}`> | undefined;
+  if (snapshot.assetDigests !== undefined) {
+    const rawDigests = snapshot.assetDigests;
+    if (
+      !rawDigests ||
+      typeof rawDigests !== "object" ||
+      Array.isArray(rawDigests) ||
+      ![Object.prototype, null].includes(Object.getPrototypeOf(rawDigests))
+    ) {
+      throw new PuzzlerProductionSourceError("Invalid Puzzler production source snapshot", 400);
+    }
+    const entries = Object.entries(rawDigests as Record<string, unknown>);
+    if (entries.length > 32) {
+      throw new PuzzlerProductionSourceError("Invalid Puzzler production source snapshot", 400);
+    }
+    assetDigests = {};
+    for (const [assetId, digest] of entries) {
+      if (
+        !assetId ||
+        assetId.length > 128 ||
+        typeof digest !== "string" ||
+        !/^sha256:[a-f0-9]{64}$/.test(digest)
+      ) {
+        throw new PuzzlerProductionSourceError("Invalid Puzzler production source snapshot", 400);
+      }
+      assetDigests[assetId] = digest as `sha256:${string}`;
+    }
+  }
   return {
     projectionVersion: 1,
     gameId: snapshot.gameId,
@@ -124,6 +156,7 @@ export function decodePuzzlerProductionSnapshot(value: unknown): PuzzlerProducti
     versionDigest: snapshot.versionDigest,
     sourceDigest: snapshot.sourceDigest,
     publicationCutoff: snapshot.publicationCutoff,
+    ...(assetDigests !== undefined ? { assetDigests } : {}),
     sourceHash: snapshot.sourceHash,
   };
 }
@@ -388,12 +421,27 @@ export async function buildPuzzlerProductionSourceSnapshot(
     puzzlerSource,
   );
   const publicationCutoff = options.snapshot?.publicationCutoff ?? new Date().toISOString();
-  const resolvedAssets = await resolvePuzzlerAssetsForCutoff(
-    tx,
-    match.versionDigest,
-    puzzlerSource.assets,
-    publicationCutoff,
-  );
+  let resolvedAssets;
+  try {
+    resolvedAssets = await resolvePuzzlerAssetsForCutoff(
+      tx,
+      match.versionDigest,
+      puzzlerSource.assets,
+      publicationCutoff,
+      options.snapshot?.assetDigests,
+    );
+  } catch (error) {
+    if (options.snapshot?.assetDigests) {
+      throw new PuzzlerProductionSourceError(
+        error instanceof Error ? error.message : "Pinned Puzzler room asset is unavailable",
+        409,
+      );
+    }
+    throw error;
+  }
+  const assetDigests = Object.fromEntries(
+    resolvedAssets.map((asset) => [asset.id, asset.sha256] as const),
+  ) as Record<string, `sha256:${string}`>;
   const pinnedAssetMeta = resolvedAssets.map((asset) => ({
     id: asset.id,
     sha256: asset.sha256,
@@ -429,6 +477,7 @@ export async function buildPuzzlerProductionSourceSnapshot(
     versionDigest: match.versionDigest,
     sourceDigest: rawSceneSource.sourceDigest,
     publicationCutoff,
+    assetDigests: options.snapshot?.assetDigests ?? assetDigests,
     sourceHash,
   };
 
@@ -533,7 +582,7 @@ export async function readPuzzlerProductionMedia(
       }
       const media = await readPuzzlerMedia(tx, source.snapshot.gameId, assetId, {
         expectedSha256: pinnedAsset.sha256,
-        publicationCutoff: source.snapshot.publicationCutoff,
+        ...(source.snapshot.assetDigests ? {} : { publicationCutoff: source.snapshot.publicationCutoff }),
       });
       return { bytes: new Uint8Array(media.bytes), contentType: media.mimeType };
     },

@@ -50,6 +50,11 @@ export async function assertDurableSoftProviderBudget(
   input: {
     readonly gameId: string;
     readonly maxProviderCostUsd: number;
+    readonly pending?: {
+      readonly actualCostMicrousd?: number;
+      readonly estimatedCostMicrousd?: number;
+      readonly missingCostEvidenceCount?: number;
+    };
     readonly createError?: (evaluation: SoftBudgetEvaluation) => Error;
   },
 ): Promise<SoftBudgetEvaluation> {
@@ -70,9 +75,9 @@ export async function assertDurableSoftProviderBudget(
   return assertSoftBudgetAdmitted(
     {
       maxProviderCostUsd: input.maxProviderCostUsd,
-      recordedActualMicrousd: cost?.actualCostMicrousd ?? 0,
-      recordedEstimatedMicrousd: cost?.estimatedCostMicrousd ?? 0,
-      missingCostEvidenceCount: cost?.unpricedCallCount ?? 0,
+      recordedActualMicrousd: (cost?.actualCostMicrousd ?? 0) + (input.pending?.actualCostMicrousd ?? 0),
+      recordedEstimatedMicrousd: (cost?.estimatedCostMicrousd ?? 0) + (input.pending?.estimatedCostMicrousd ?? 0),
+      missingCostEvidenceCount: (cost?.unpricedCallCount ?? 0) + (input.pending?.missingCostEvidenceCount ?? 0),
     },
     input.createError,
   );

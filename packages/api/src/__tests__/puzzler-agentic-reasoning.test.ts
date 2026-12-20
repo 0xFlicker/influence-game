@@ -1210,6 +1210,60 @@ describe("Puzzler host-owned agentic reasoning, thinking capture, and producer t
       // RETRIEVAL_DOCUMENT call ran (the subsequent RETRIEVAL_QUERY call was blocked before dispatch!).
       expect(p4Rounds).toBe(1);
       expect(embedCalls.slice(embedCallsBeforeP4).map(c => c.taskType)).toEqual(["RETRIEVAL_DOCUMENT"]);
+
+      // F-001 regression: if the FIRST tool-calling LLM response alone crosses maxProviderCostUsd,
+      // checkpointed in-flight spend blocks BOTH document and query embeddings (0 embed calls) AND
+      // continuation before dispatch, while onTerminal settles the LLM spend exactly once.
+      clearPuzzlerMemoryEmbeddingCache();
+      const gameId2 = await createPackageMatch(db, operatorId, randomUUID(), artifact, {
+        sdk: 3,
+        purpose: "play",
+        seats,
+        maxProviderCostUsd: 0.0005,
+        initialize: { roster, seed: "embed-checkpoint-seed", commission, config: { tokenValue: 2 } },
+      });
+      const { input: input2 } = await loadPackageAdmission(db, gameId2);
+      const [gameRow2] = await db.select({ config: schema.games.config }).from(schema.games).where(eq(schema.games.id, gameId2));
+      await db.update(schema.games).set({
+        status: "in_progress",
+        config: JSON.stringify({ ...JSON.parse(gameRow2!.config), executionDeadlineMs: deadline }),
+      }).where(eq(schema.games.id, gameId2));
+      await db.update(schema.puzzlerMatches).set({ status: "running" }).where(eq(schema.puzzlerMatches.gameId, gameId2));
+      const epoch2 = await claimPuzzler(db, gameId2, {});
+      const run2 = { db, gameId: gameId2, epoch: epoch2, input: input2, artifact, deadline, signal: new AbortController().signal };
+      await initializePackageMatch(run2);
+      const planCheckpoint = (await preparePackageDecision(run2))!;
+      const embedCallsBeforeCheckpoint = embedCalls.length;
+      let checkpointRounds = 0;
+      const expensiveFirstRoundRuntime = makeMockRuntime(DEFAULT_MODEL_CATALOG_ID, async () => {
+        checkpointRounds++;
+        return {
+          transport: "openai.responses",
+          text: "",
+          toolCalls: [{ id: "tc_mem_over", name: "search_memory", arguments: JSON.stringify({ query: "vault" }) }],
+          nativeResponse: { id: "resp_expensive_r1", output: [] },
+          // Explicit actualCostMicrousd of 1_000 ($0.001 > $0.0005 maxProviderCostUsd) on round 1 alone!
+          accounting: {
+            usage: { promptTokens: 500, completionTokens: 200, cachedTokens: 0, totalTokens: 700 },
+            actualCostMicrousd: 1_000,
+          },
+        };
+      });
+      await expect(
+        executePackageProviderDecision(run2, planCheckpoint, {
+          runtimes: [expensiveFirstRoundRuntime],
+          embeddingClient: fakeEmbeddingClient,
+          traceStorage,
+        }),
+      ).rejects.toThrow(PuzzlerBudgetError);
+      expect(checkpointRounds).toBe(1);
+      expect(embedCalls.slice(embedCallsBeforeCheckpoint)).toHaveLength(0);
+      const llmSpendEntries = await db
+        .select()
+        .from(schema.gameProviderSpendEntries)
+        .where(eq(schema.gameProviderSpendEntries.gameId, gameId2));
+      expect(llmSpendEntries).toHaveLength(1);
+      expect(llmSpendEntries[0]?.actualCostMicrousd).toBe(1_000);
     } finally {
       clearPuzzlerMemoryEmbeddingCache();
       await artifact.dispose();

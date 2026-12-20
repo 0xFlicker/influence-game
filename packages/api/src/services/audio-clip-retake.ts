@@ -36,6 +36,7 @@ import {
   audioCharacters,
   AudioProviderFailure,
   generateClipAudio,
+  InvalidAudioArtifactError,
   measureAudio,
   type AudioProvider,
 } from "./audio-provider.js";
@@ -1056,18 +1057,30 @@ export async function runAudioClipRetakeJob(
           .limit(1);
         let recoveredVersion: typeof versions.$inferSelect | null = null;
         if (succeededAttempt) {
-          const candidateVersions = await tx
+          const responseSha = succeededAttempt.responseAudio?.sha256;
+          if (!responseSha) {
+            throw new Error(
+              `Retake recovery found succeeded attempt ${succeededAttempt.attemptId} without retained response audio identity`,
+            );
+          }
+          const [matchedVersion] = await tx
             .select()
             .from(versions)
-            .where(and(eq(versions.clipId, succeededAttempt.clipId), eq(versions.recipeHash, directedRecipeHash)))
+            .where(
+              and(
+                eq(versions.clipId, succeededAttempt.clipId),
+                eq(versions.recipeHash, directedRecipeHash),
+                sql`${versions.audio}->>'sha256' = ${responseSha}`,
+              ),
+            )
             .orderBy(desc(versions.createdAt), desc(versions.id))
-            .limit(10);
-          recoveredVersion =
-            (succeededAttempt.responseAudio
-              ? candidateVersions.find(v => v.audio.sha256 === succeededAttempt.responseAudio?.sha256)
-              : undefined)
-            ?? candidateVersions[0]
-            ?? null;
+            .limit(1);
+          if (!matchedVersion) {
+            throw new Error(
+              `Retake recovery found succeeded attempt ${succeededAttempt.attemptId} without its matching retained audio version`,
+            );
+          }
+          recoveredVersion = matchedVersion;
         }
         return {
           dbConsumedAttempts: agg?.count ?? 0,
@@ -1287,53 +1300,6 @@ export async function runAudioClipRetakeJob(
           continue;
         }
 
-        if (!result.bytes.byteLength) {
-          const invalidEvidence = await storeJson({
-            retakeJobId: job.id,
-            failure: "Empty audio provider artifact",
-          });
-          item.attemptsConsumed = attempt + 1;
-          await db.transaction(async tx => {
-            await fence(tx);
-            await tx
-              .update(attempts)
-              .set({
-                status: "failed",
-                billableCharacters: characters,
-                costMicrousd: estimateAudioAttemptCostMicrousd(characters, effectiveVoice.provider, attemptTier),
-                evidence: invalidEvidence,
-              })
-              .where(eq(attempts.id, attemptId));
-          });
-          clipError = "Empty audio provider artifact";
-          break;
-        }
-        const audio = await storeBinary(result.bytes);
-        await readPayload(audio);
-        const evidence = await storeJson(result.evidence);
-        const durationMs = result.durationMs ?? (await measureAudio(result.bytes));
-        if (!Number.isFinite(durationMs) || durationMs <= 0) {
-          const invalidEvidence = await storeJson({
-            retakeJobId: job.id,
-            failure: "Invalid audio provider duration",
-          });
-          item.attemptsConsumed = attempt + 1;
-          await db.transaction(async tx => {
-            await fence(tx);
-            await tx
-              .update(attempts)
-              .set({
-                status: "failed",
-                billableCharacters: characters,
-                costMicrousd: estimateAudioAttemptCostMicrousd(characters, effectiveVoice.provider, attemptTier),
-                evidence: invalidEvidence,
-              })
-              .where(eq(attempts.id, attemptId));
-          });
-          clipError = "Invalid audio provider duration";
-          break;
-        }
-
         const effectiveTier: AudioRetakeServiceTier =
           attemptProvider === "gemini"
             ? result.evidence.effectiveServiceTier === "flex" || result.evidence.effectiveServiceTier === "standard"
@@ -1345,6 +1311,60 @@ export async function runAudioClipRetakeJob(
           effectiveVoice.provider,
           effectiveTier,
         );
+
+        const recordInvalidArtifactFailure = async (failureMessage: string) => {
+          const invalidEvidence = await storeJson({
+            retakeJobId: job.id,
+            providerEvidence: result.evidence,
+            validationFailure: failureMessage,
+          });
+          item.attemptsConsumed = attempt + 1;
+          const failCheckpointPayload = await storeJson(payload as unknown as Record<string, unknown>);
+          await db.transaction(async tx => {
+            await fence(tx);
+            await tx
+              .update(attempts)
+              .set({
+                status: "failed",
+                billableCharacters: characters,
+                costMicrousd: attemptCostMicrousd,
+                provider: attemptProvider,
+                serviceTier: effectiveTier,
+                evidence: invalidEvidence,
+              })
+              .where(eq(attempts.id, attemptId));
+            await tx
+              .update(retakeJobs)
+              .set({
+                requestPayload: failCheckpointPayload,
+                updatedAt: new Date(),
+              })
+              .where(guard);
+          });
+          clipError = failureMessage;
+        };
+
+        if (!result.bytes.byteLength) {
+          await recordInvalidArtifactFailure("Empty audio provider artifact");
+          break;
+        }
+        let durationMs: number;
+        try {
+          durationMs = result.durationMs ?? (await measureAudio(result.bytes));
+        } catch (measureError) {
+          if (measureError instanceof InvalidAudioArtifactError) {
+            await recordInvalidArtifactFailure(measureError.message);
+            break;
+          }
+          throw measureError;
+        }
+        if (!Number.isFinite(durationMs) || durationMs <= 0) {
+          await recordInvalidArtifactFailure("Invalid audio provider duration");
+          break;
+        }
+        const audio = await storeBinary(result.bytes);
+        await readPayload(audio);
+        const evidence = await storeJson(result.evidence);
         // Keep only operational direction flags and identifiers in Postgres SQL JSONB;
         // full vocal-cue text lives exclusively in the private payload recipe object.
         const directionMeta: AudioClipTakeDirectionMeta = {

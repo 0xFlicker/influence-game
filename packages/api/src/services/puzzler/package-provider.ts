@@ -42,6 +42,7 @@ import { BoundedLruCache } from "../production-snapshot-cache";
 import { writePrivateDecisionTrace } from "../private-trace-writer";
 import type { PrivateTraceStorageAdapter } from "../private-trace-storage";
 import { createApiProviderExecutionHooks } from "../provider-call-journal";
+import { estimateAttemptCostForBudget } from "../provider-cost-accounting";
 import { providerRequestTimeoutMs } from "../provider-request-timeout";
 import { sha256StableJson } from "../stable-hash";
 import { formatPuzzlerCorrection, makePuzzlerCorrection } from "./correction";
@@ -793,12 +794,19 @@ export async function executePackageProviderDecision(
   const currentBaseHead = turnRow?.baseHead;
 
   const base = createApiProviderExecutionHooks(db, { gameId, ownerEpoch: epoch, captureBeforeValidation: true });
+  let inFlightCheckpointCost = { actualCostMicrousd: 0, estimatedCostMicrousd: 0, missingCostEvidenceCount: 0 };
+  const resetInFlightCheckpointCost = () => {
+    inFlightCheckpointCost = { actualCostMicrousd: 0, estimatedCostMicrousd: 0, missingCostEvidenceCount: 0 };
+  };
   const assertPuzzlerAdmission = async () => {
     if (input.maxProviderCostUsd !== undefined) {
-      // The final admitted call may cross the threshold. Accounting runs for every match.
+      // The final admitted call may cross the threshold. Include the current attempt's
+      // cumulative checkpointed tool-round cost so embeddings and continuations never
+      // bypass maxProviderCostUsd before onTerminal flushes the attempt into rollups.
       await assertDurableSoftProviderBudget(db, {
         gameId,
         maxProviderCostUsd: input.maxProviderCostUsd,
+        pending: inFlightCheckpointCost,
         createError: () => new PuzzlerBudgetError(),
       });
     }
@@ -807,13 +815,29 @@ export async function executePackageProviderDecision(
   const call = new ProviderExecutionCoordinator({ hooks: { ...base,
     onReserve: async intent => {
       if (!intent.preparedRequest.catalogId || !allowedCatalogSet.has(intent.preparedRequest.catalogId)) throw new Error("Puzzler model route changed");
+      resetInFlightCheckpointCost();
       await assertPuzzlerAdmission();
       await base.onReserve?.(intent);
+    },
+    onCheckpoint: async checkpoint => {
+      await base.onCheckpoint?.(checkpoint);
+      if (checkpoint.accounting) {
+        inFlightCheckpointCost = estimateAttemptCostForBudget({
+          providerProfileId: checkpoint.preparedRequest.providerProfileId,
+          catalogId: checkpoint.preparedRequest.catalogId,
+          modelName: checkpoint.preparedRequest.model,
+          accounting: checkpoint.accounting,
+        });
+      }
     },
     onReserveContinuation: async continuation => {
       if (!continuation.preparedRequest.catalogId || !allowedCatalogSet.has(continuation.preparedRequest.catalogId)) throw new Error("Puzzler model route changed");
       await assertPuzzlerAdmission();
       await base.onReserveContinuation?.(continuation);
+    },
+    onTerminal: async record => {
+      resetInFlightCheckpointCost();
+      return base.onTerminal?.(record);
     },
   } }).startCall({ gameId, ownerEpoch: epoch, actor: { id: seat.id, name: seat.name, role: "player" }, action: `puzzler.${plan.kind}`,
     semantic: { version: 1, kind: "puzzler_action", packageDigest: competition.packageDigest, inputHash: canonicalDigest(plan), slot: plan.slot, subcallOrdinal: plan.queryCount } });

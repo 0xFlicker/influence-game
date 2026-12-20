@@ -30,14 +30,13 @@ import { projectWerewolfProductionWatch } from "@influence/engine/werewolf/watch
 import { schema, type DrizzleDB } from "../db/index.js";
 import { audioCharacters } from "./audio-provider.js";
 import { audioRecipe, audioSourceHash, readAudioSource, type AudioSourceLine } from "./audio-source.js";
-import { AudioTrackConflict, queueSparseAudioGenerate } from "./audio-tracks.js";
+import { AudioTrackConflict, preflightSparseAudioGenerate, queueSparseAudioGenerate } from "./audio-tracks.js";
 import { previewGameVoices } from "./audio-voices.js";
 import {
   combineCreditQuotes,
   CreditAccountPausedError,
   estimateAudioClipsQuote,
   estimateVisualSceneQuote,
-  findActiveCreditHoldForTarget,
   InsufficientCreditsError,
   readStudioSessionSpend,
 } from "./credit-metering.js";
@@ -858,6 +857,51 @@ export async function enqueueBatchVisuals(
     : [];
   const priorByRequestId = new Map(existingRequestRows.map(row => [row.requestId, row]));
 
+  // Exclude scenes with deterministically active visual repairs or preparing original renders
+  // (`controlVisualMedia` rejects these as `already_pending` before reserving a credit hold).
+  const candidateSceneIds = new Set<string>();
+  for (let i = 0; i < request.scenes.length; i++) {
+    const sceneInput = request.scenes[i]!;
+    const sceneRequestId = sceneRequestIds[i]!;
+    if (priorByRequestId.has(sceneRequestId)) continue;
+    const catalogScene = catalogByKey.get(sceneInput.key);
+    if (!catalogScene || catalogScene.previewHash !== sceneInput.previewHash) continue;
+    const effectiveSceneId = catalogScene.sceneId ?? sceneInput.sceneId ?? null;
+    if (effectiveSceneId) candidateSceneIds.add(effectiveSceneId);
+  }
+  const pendingSceneIds = new Set<string>();
+  if (candidateSceneIds.size > 0) {
+    const candidateIdList = Array.from(candidateSceneIds);
+    const [activeJobs, preparingScenes] = await Promise.all([
+      db
+        .select({ sceneId: schema.visualRepairJobs.sceneId })
+        .from(schema.visualRepairJobs)
+        .where(
+          and(
+            eq(schema.visualRepairJobs.gameId, game.id),
+            inArray(schema.visualRepairJobs.sceneId, candidateIdList),
+            inArray(schema.visualRepairJobs.status, ["queued", "rendering", "verifying"]),
+          ),
+        ),
+      game.status === "in_progress"
+        ? db
+            .select({ id: schema.visualScenes.id })
+            .from(schema.visualScenes)
+            .where(
+              and(
+                eq(schema.visualScenes.gameId, game.id),
+                inArray(schema.visualScenes.id, candidateIdList),
+                eq(schema.visualScenes.status, "preparing"),
+              ),
+            )
+        : Promise.resolve([]),
+    ]);
+    for (const row of activeJobs) {
+      if (row.sceneId) pendingSceneIds.add(row.sceneId);
+    }
+    for (const row of preparingScenes) pendingSceneIds.add(row.id);
+  }
+
   let newBillableSceneCount = 0;
   for (let i = 0; i < request.scenes.length; i++) {
     const sceneInput = request.scenes[i]!;
@@ -865,6 +909,8 @@ export async function enqueueBatchVisuals(
     if (priorByRequestId.has(sceneRequestId)) continue;
     const catalogScene = catalogByKey.get(sceneInput.key);
     if (!catalogScene || catalogScene.previewHash !== sceneInput.previewHash) continue;
+    const effectiveSceneId = catalogScene.sceneId ?? sceneInput.sceneId ?? null;
+    if (effectiveSceneId && pendingSceneIds.has(effectiveSceneId)) continue;
     newBillableSceneCount++;
   }
   if (newBillableSceneCount > 0) {
@@ -1099,55 +1145,23 @@ export async function enqueueStudioMedia(
     : [];
   const willQueueAudio = request.audio && currentPlan.audio.unvoicedMomentIds.length > 0;
 
-  // Pre-flight admission: validate audio readiness and combined visual + audio credit headroom
-  // BEFORE committing or dispatching any visual scene job.
-  let audioHasExistingRequestHold = false;
+  // Pre-flight admission: validate audio readiness, exact replay identity, and combined visual + audio
+  // credit headroom BEFORE committing or dispatching any visual scene job.
+  let requiredAudioMillicredits = 0;
   if (willQueueAudio) {
-    if (game.status !== "completed") {
-      throw new AudioTrackConflict("Selective audio generation requires a completed game");
-    }
-    const requestIdDigest = sha256StableJson(request.requestId).replace(/^sha256:/, "").slice(0, 32);
-    const [trackHolds, existingTracks] = await Promise.all([
-      db
-        .select({ idempotencyKey: schema.creditHolds.idempotencyKey })
-        .from(schema.creditHolds)
-        .where(
-          and(
-            eq(schema.creditHolds.operationKind, "audio_track"),
-            eq(schema.creditHolds.gameId, game.id),
-          ),
-        ),
-      db
-        .select()
-        .from(schema.gameAudioTracks)
-        .where(eq(schema.gameAudioTracks.gameId, game.id))
-        .orderBy(desc(schema.gameAudioTracks.active), desc(schema.gameAudioTracks.createdAt)),
-    ]);
-    const reqMatch = new RegExp(`^audio_track:[^:]+:req:${requestIdDigest}#[0-9a-f]{16}$`);
-    const targetTrack = existingTracks.find(row => row.active) ?? existingTracks[0] ?? null;
-    audioHasExistingRequestHold = trackHolds.some(hold => {
-      if (reqMatch.test(hold.idempotencyKey)) return true;
-      if (!targetTrack) return false;
-      const legacy = `audio_track:${targetTrack.id}:${request.requestId}`;
-      const legacyPrefix = `${legacy}#`;
-      return (
-        hold.idempotencyKey === legacy
-        || (hold.idempotencyKey.startsWith(legacyPrefix)
-          && /^[0-9a-f]{16}$/.test(hold.idempotencyKey.slice(legacyPrefix.length)))
-      );
+    const audioPreflight = await preflightSparseAudioGenerate(db, game.id, operatorId, {
+      requestId: request.requestId,
+      coverage: "partial",
+      momentIds: currentPlan.audio.unvoicedMomentIds,
+      audience: request.audience,
+      thinking: request.thinking,
+      geminiDeliveryMode: request.geminiDeliveryMode ?? "standard",
+      studioSessionId: options.studioSessionId,
+      isProducer: options.isProducer,
     });
-    if (!audioHasExistingRequestHold && targetTrack) {
-      const hasUnexpiredRunningLease =
-        targetTrack.status === "running"
-        && targetTrack.leaseExpiresAt !== null
-        && targetTrack.leaseExpiresAt.getTime() > Date.now();
-      const openTrackHold = await findActiveCreditHoldForTarget(db, "audio_track", targetTrack.id);
-      if (hasUnexpiredRunningLease || targetTrack.status === "queued" || openTrackHold) {
-        throw new AudioTrackConflict(
-          "An audio generation request is already queued or running for this game. Wait for it to finish before queueing additional clips.",
-        );
-      }
-    }
+    requiredAudioMillicredits = audioPreflight.hasExactReplayHold
+      ? 0
+      : effectiveEnforcedHoldMillicredits(audioPreflight.requiredRawHoldMillicredits);
   }
 
   let requiredVisualMillicredits = 0;
@@ -1176,11 +1190,6 @@ export async function enqueueStudioMedia(
       requiredVisualMillicredits = perSceneHold * newSceneCount;
     }
   }
-
-  const requiredAudioMillicredits =
-    willQueueAudio && !audioHasExistingRequestHold
-      ? effectiveEnforcedHoldMillicredits(currentPlan.audio.quote.maxHoldMillicredits)
-      : 0;
 
   await assertOperatorCreditHeadroom(
     db,
@@ -1239,6 +1248,8 @@ export async function enqueueStudioMedia(
         requestId: request.requestId,
         coverage: "partial",
         momentIds: currentPlan.audio.unvoicedMomentIds,
+        audience: request.audience,
+        thinking: request.thinking,
         geminiDeliveryMode: request.geminiDeliveryMode ?? "standard",
         studioSessionId: options.studioSessionId,
         isProducer: options.isProducer,

@@ -1357,8 +1357,9 @@ describe("Phase 2 Studio UI — Task Drawer Retakes, Credit Pills & Spend Piggyb
     expect(getStudioSessionSpendSnapshot().summary.settledMillicredits).toBe(16_000);
     expect(getStudioSessionSpendSnapshot().summary.heldMillicredits).toBe(4_000);
 
-    // Render StudioTaskDrawer and verify audio_clip_retake card, credit pills, and jump callback
+    // Render StudioTaskDrawer and verify audio_clip_retake card, credit pills, warning banner, and jump callback
     let jumpedMomentId: string | undefined;
+    let dismissedWarning = false;
     const { Wrapper } = makeWrapper("task-drawer");
     const view = render(
       <Wrapper>
@@ -1368,6 +1369,10 @@ describe("Phase 2 Studio UI — Task Drawer Retakes, Credit Pills & Spend Piggyb
           data={decoded}
           isFetching={false}
           error={null}
+          warningBanner="Voice audio was not queued: Insufficient credits"
+          onDismissWarning={() => {
+            dismissedWarning = true;
+          }}
           refreshingPins={false}
           onRefreshQueue={async () => {}}
           onRefreshPins={async () => {}}
@@ -1378,6 +1383,11 @@ describe("Phase 2 Studio UI — Task Drawer Retakes, Credit Pills & Spend Piggyb
         />
       </Wrapper>,
     );
+
+    expect(view.getByText("Partial media queue notice")).toBeTruthy();
+    expect(view.getByText("Voice audio was not queued: Insufficient credits")).toBeTruthy();
+    fireEvent.click(view.getByRole("button", { name: "Dismiss notice" }));
+    expect(dismissedWarning).toBe(true);
 
     expect(view.getByText("Audio Retake")).toBeTruthy();
     expect(view.getByText("1/3 clips · 33% · synthesizing take")).toBeTruthy();

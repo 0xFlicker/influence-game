@@ -1,4 +1,5 @@
 import { reserveLocalTaskAudio } from "@influence/engine";
+import type { ProductionAudience } from "@influence/engine/production-moments";
 import type {
   AudioClipTakeDirectionMeta,
   SparseAudioGenerateResponse,
@@ -264,9 +265,232 @@ export interface QueueSparseAudioOptions {
   requestId: string;
   coverage: StudioAudioCoverage;
   momentIds?: readonly string[];
+  /** Optional audience/thinking scope matching Studio Media Planner so shared productionMomentIds never over-expand across audiences. */
+  audience?: ProductionAudience;
+  thinking?: boolean;
   geminiDeliveryMode?: GeminiAudioDeliveryMode;
   studioSessionId?: string;
   isProducer?: boolean;
+}
+
+export function selectSparseAudioSourceLines(
+  lines: readonly AudioSourceLine[],
+  options: Pick<QueueSparseAudioOptions, "coverage" | "momentIds" | "audience" | "thinking">,
+): AudioSourceLine[] {
+  const scopedLines =
+    options.audience !== undefined
+      ? lines.filter(
+          line =>
+            line.audiences.includes(options.audience!)
+            && (options.thinking !== false || !line.context.endsWith("thinking")),
+        )
+      : lines;
+  if (options.coverage === "full") {
+    if (scopedLines.length === 0) {
+      throw new AudioTrackConflict("This source has no eligible spoken or thinking moments");
+    }
+    return [...scopedLines];
+  }
+  const requestedMomentIds = Array.from(new Set(options.momentIds ?? []));
+  const matchedLineIds = new Set<string>();
+  for (const momentId of requestedMomentIds) {
+    const matched = scopedLines.filter(
+      line => line.momentId === momentId || line.productionMomentId === momentId,
+    );
+    if (matched.length === 0) {
+      throw new StudioInputError(`Moment ${momentId} is not a speakable audio line for this game`);
+    }
+    for (const line of matched) matchedLineIds.add(line.momentId);
+  }
+  return scopedLines.filter(line => matchedLineIds.has(line.momentId));
+}
+
+function buildSparseAudioHoldIdentity(params: {
+  gameId: string;
+  requestId: string;
+  coverage: StudioAudioCoverage;
+  deliveryMode: GeminiAudioDeliveryMode;
+  targetLines: readonly AudioSourceLine[];
+  sourceThroughEventSequence: number;
+}) {
+  const requestIdDigest = sha256StableJson(params.requestId).replace(/^sha256:/, "").slice(0, 32);
+  const sparseRequestHash = sha256StableJson({
+    gameId: params.gameId,
+    coverage: params.coverage,
+    deliveryMode: params.deliveryMode,
+    momentIds: params.targetLines.map(line => line.momentId).sort(),
+    sourceThroughEventSequence: params.sourceThroughEventSequence,
+  }).replace(/^sha256:/, "").slice(0, 16);
+  const reqMatch = new RegExp(`^audio_track:[^:]+:req:${requestIdDigest}#[0-9a-f]{16}$`);
+
+  return {
+    requestIdDigest,
+    sparseRequestHash,
+    reqMatch,
+    keysForTrack: (trackId: string) => ({
+      prefix: `${audioTrackHoldKey(trackId)}:req:${requestIdDigest}#`,
+      expected: `${audioTrackHoldKey(trackId)}:req:${requestIdDigest}#${sparseRequestHash}`,
+      legacy: `${audioTrackHoldKey(trackId)}:${params.requestId}`,
+      legacyPrefix: `${audioTrackHoldKey(trackId)}:${params.requestId}#`,
+    }),
+  };
+}
+
+/**
+ * Read-only preflight mirroring `queueSparseAudioGenerate`'s exact line selection, replay-key
+ * validation, conflict checks, and billable clip quote so combined Studio enqueue rejects
+ * predictable conflicts or insufficient credits BEFORE dispatching paid visual jobs.
+ */
+export async function preflightSparseAudioGenerate(
+  db: DrizzleDB,
+  gameId: string,
+  userId: string,
+  options: QueueSparseAudioOptions,
+): Promise<{ hasExactReplayHold: boolean; requiredRawHoldMillicredits: number }> {
+  const deliveryMode: GeminiAudioDeliveryMode = options.geminiDeliveryMode ?? "flex";
+  if (!isGeminiAudioDeliveryMode(deliveryMode)) {
+    throw new StudioInputError("Choose a valid Gemini delivery mode (flex, batch, flex_fallback, or standard)");
+  }
+  if (options.coverage === "partial" && (!options.momentIds || options.momentIds.length === 0)) {
+    throw new StudioInputError("Partial audio coverage requires at least one momentId");
+  }
+
+  const [gameRows, existingTracks, source, trackHolds] = await Promise.all([
+    db.select({ id: schema.games.id, status: schema.games.status }).from(schema.games).where(eq(schema.games.id, gameId)).limit(1),
+    db
+      .select()
+      .from(tracks)
+      .where(eq(tracks.gameId, gameId))
+      .orderBy(desc(tracks.active), desc(tracks.createdAt)),
+    readAudioSource(db, gameId),
+    db
+      .select({
+        idempotencyKey: schema.creditHolds.idempotencyKey,
+        operationKind: schema.creditHolds.operationKind,
+        targetId: schema.creditHolds.targetId,
+        userId: schema.creditHolds.userId,
+      })
+      .from(schema.creditHolds)
+      .where(
+        and(
+          eq(schema.creditHolds.operationKind, "audio_track"),
+          eq(schema.creditHolds.gameId, gameId),
+        ),
+      ),
+  ]);
+  const game = gameRows[0];
+  if (!game || game.status !== "completed") {
+    throw new AudioTrackConflict("Selective audio generation requires a completed game");
+  }
+
+  const targetTrack = existingTracks.find(row => row.active) ?? existingTracks[0] ?? null;
+  const voices = targetTrack ? await readJson(targetTrack.voices) : await previewGameVoices(db, gameId);
+  const targetLines = selectSparseAudioSourceLines(source.lines, options);
+  for (const line of targetLines) {
+    if (!voices[line.speakerId ?? "house"]) {
+      throw new Error("Audio speaker has no frozen game identity");
+    }
+  }
+
+  const identity = buildSparseAudioHoldIdentity({
+    gameId,
+    requestId: options.requestId,
+    coverage: options.coverage,
+    deliveryMode,
+    targetLines,
+    sourceThroughEventSequence: source.throughEventSequence,
+  });
+
+  if (!targetTrack) {
+    // Reject if this requestId was already used on a prior track for this game.
+    if (trackHolds.some(hold => identity.reqMatch.test(hold.idempotencyKey))) {
+      throw new AudioTrackConflict("Audio generation requestId was already used for a different operation");
+    }
+    const quote = estimateAudioClipsQuote({
+      clips: targetLines.map(line => {
+        const recipe = audioRecipe(line, voices[line.speakerId ?? "house"]!);
+        return {
+          characters: audioCharacters(recipe.synthesisText),
+          provider: recipe.voice.provider,
+          deliveryMode,
+        };
+      }),
+    });
+    return { hasExactReplayHold: false, requiredRawHoldMillicredits: quote.maxHoldMillicredits };
+  }
+
+  const keys = identity.keysForTrack(targetTrack.id);
+  const existingRequestHold = trackHolds.find((hold) => {
+    const k = hold.idempotencyKey;
+    if (identity.reqMatch.test(k)) return true;
+    return (
+      k === keys.legacy
+      || (k.startsWith(keys.legacyPrefix)
+        && /^[0-9a-f]{16}$/.test(k.slice(keys.legacyPrefix.length)))
+    );
+  });
+  if (existingRequestHold) {
+    if (
+      existingRequestHold.operationKind !== "audio_track"
+      || existingRequestHold.targetId !== targetTrack.id
+      || existingRequestHold.userId !== userId
+      || existingRequestHold.idempotencyKey !== keys.expected
+    ) {
+      throw new AudioTrackConflict("Audio generation requestId was already used for a different operation");
+    }
+    return { hasExactReplayHold: true, requiredRawHoldMillicredits: 0 };
+  }
+
+  const hasUnexpiredRunningLease =
+    targetTrack.status === "running"
+    && targetTrack.leaseExpiresAt !== null
+    && targetTrack.leaseExpiresAt.getTime() > Date.now();
+  const openTrackHold = await findActiveCreditHoldForTarget(db, "audio_track", targetTrack.id);
+  if (hasUnexpiredRunningLease || targetTrack.status === "queued" || openTrackHold) {
+    throw new AudioTrackConflict(
+      "An audio generation request is already queued or running for this game. Wait for it to finish before queueing additional clips.",
+    );
+  }
+
+  const [existingClips, gameReadyVersions] = await Promise.all([
+    db.select().from(clips).where(eq(clips.trackId, targetTrack.id)),
+    db
+      .select({
+        sourceHash: clips.sourceHash,
+        recipeHash: versions.recipeHash,
+      })
+      .from(versions)
+      .innerJoin(clips, eq(clips.id, versions.clipId))
+      .innerJoin(tracks, eq(tracks.id, clips.trackId))
+      .where(eq(tracks.gameId, gameId)),
+  ]);
+  const clipByMoment = new Map(existingClips.map(clip => [clip.momentId, clip]));
+  const readyPairKeys = new Set(gameReadyVersions.map(row => `${row.sourceHash}:${row.recipeHash}`));
+
+  const billableLines: Array<{ characters: number; provider: VoiceProvider; deliveryMode: GeminiAudioDeliveryMode }> = [];
+  for (const line of targetLines) {
+    const voice = voices[line.speakerId ?? "house"]!;
+    const recipe = audioRecipe(line, voice);
+    const sourceHash = audioSourceHash(line);
+    const recipeHash = sha256StableJson(recipe);
+    const existing = clipByMoment.get(line.momentId);
+    if (existing) {
+      if (existing.activeVersionId !== null && existing.sourceHash === sourceHash) continue;
+      if (existing.status === "generating") {
+        throw new AudioTrackConflict("Prior audio dispatch has an unknown outcome. Inspect and explicitly retry.");
+      }
+      if (readyPairKeys.has(`${sourceHash}:${recipeHash}`)) continue;
+    } else if (readyPairKeys.has(`${sourceHash}:${recipeHash}`)) {
+      continue;
+    }
+    billableLines.push({
+      characters: audioCharacters(recipe.synthesisText),
+      provider: recipe.voice.provider,
+      deliveryMode,
+    });
+  }
+  const quote = estimateAudioClipsQuote({ clips: billableLines });
+  return { hasExactReplayHold: false, requiredRawHoldMillicredits: quote.maxHoldMillicredits };
 }
 
 /**
@@ -299,26 +523,7 @@ export async function queueSparseAudioGenerate(
   const source = await readAudioSource(db, gameId);
   const voices = previewTrack ? await readJson(previewTrack.voices) : await previewGameVoices(db, gameId);
 
-  let targetLines: AudioSourceLine[];
-  if (options.coverage === "full") {
-    targetLines = source.lines;
-    if (targetLines.length === 0) {
-      throw new AudioTrackConflict("This source has no eligible spoken or thinking moments");
-    }
-  } else {
-    const requestedMomentIds = Array.from(new Set(options.momentIds!));
-    const matchedLineIds = new Set<string>();
-    for (const momentId of requestedMomentIds) {
-      const matched = source.lines.filter(
-        line => line.momentId === momentId || line.productionMomentId === momentId,
-      );
-      if (matched.length === 0) {
-        throw new StudioInputError(`Moment ${momentId} is not a speakable audio line for this game`);
-      }
-      for (const line of matched) matchedLineIds.add(line.momentId);
-    }
-    targetLines = source.lines.filter(line => matchedLineIds.has(line.momentId));
-  }
+  const targetLines = selectSparseAudioSourceLines(source.lines, options);
 
   for (const line of targetLines) {
     if (!voices[line.speakerId ?? "house"]) {
@@ -342,21 +547,15 @@ export async function queueSparseAudioGenerate(
     };
   });
 
-  const requestIdDigest = sha256StableJson(options.requestId).replace(/^sha256:/, "").slice(0, 32);
-  const sparseRequestHash = sha256StableJson({
+  const holdIdentity = buildSparseAudioHoldIdentity({
     gameId,
+    requestId: options.requestId,
     coverage: options.coverage,
     deliveryMode,
-    momentIds: targetLines.map(line => line.momentId).sort(),
+    targetLines,
     sourceThroughEventSequence: source.throughEventSequence,
-  }).replace(/^sha256:/, "").slice(0, 16);
-
-  const sparseHoldKeyForTrack = (trackId: string) => ({
-    prefix: `${audioTrackHoldKey(trackId)}:req:${requestIdDigest}#`,
-    expected: `${audioTrackHoldKey(trackId)}:req:${requestIdDigest}#${sparseRequestHash}`,
-    legacy: `${audioTrackHoldKey(trackId)}:${options.requestId}`,
-    legacyPrefix: `${audioTrackHoldKey(trackId)}:${options.requestId}#`,
   });
+  const sparseHoldKeyForTrack = holdIdentity.keysForTrack;
 
   const outcome = await db.transaction(async tx => {
     const [game] = await tx.select().from(schema.games).where(eq(schema.games.id, gameId)).for("update");
@@ -441,8 +640,7 @@ export async function queueSparseAudioGenerate(
       );
     const existingRequestHold = trackHolds.find((hold) => {
       const k = hold.idempotencyKey;
-      const reqMatch = new RegExp(`^audio_track:[^:]+:req:${requestIdDigest}#[0-9a-f]{16}$`);
-      if (reqMatch.test(k)) return true;
+      if (holdIdentity.reqMatch.test(k)) return true;
       return (
         k === keys.legacy
         || (k.startsWith(keys.legacyPrefix)

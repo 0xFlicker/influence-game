@@ -144,10 +144,56 @@ export async function resolvePuzzlerAssetsForCutoff(
   versionDigest: string,
   assets: readonly PuzzlerSourceAsset[],
   publicationCutoff?: string,
+  pinnedAssetDigests?: Readonly<Record<string, `sha256:${string}`>>,
 ): Promise<PuzzlerSourceAsset[]> {
   const resolved: PuzzlerSourceAsset[] = [];
   for (const asset of assets) {
     const regenAssetId = asset.id === "spatial_background" ? "main_arena" : asset.id;
+    if (pinnedAssetDigests !== undefined) {
+      const pinnedSha = pinnedAssetDigests[asset.id];
+      if (!pinnedSha) {
+        throw new Error(`Pinned Puzzler room asset ${asset.id} is missing from snapshot`);
+      }
+      if (pinnedSha === asset.sha256) {
+        resolved.push({ ...asset, url: pinPuzzlerAssetUrl(asset.url, asset.sha256) });
+        continue;
+      }
+      const pinnedRegen = (await findRegeneratedRoom(db, versionDigest, asset.id, { expectedSha256: pinnedSha }))
+        ?? (regenAssetId !== asset.id ? await findRegeneratedRoom(db, versionDigest, regenAssetId, { expectedSha256: pinnedSha }) : null);
+      if (!pinnedRegen) {
+        throw new Error(`Pinned Puzzler room asset ${asset.id} (${pinnedSha}) is unavailable`);
+      }
+      let width = asset.width;
+      let height = asset.height;
+      try {
+        const meta = await sharp(pinnedRegen.bytes).metadata();
+        if (meta.width && meta.height) {
+          width = meta.width;
+          height = meta.height;
+        }
+      } catch {
+        // Retain declared dimensions if image metadata inspection fails on synthetic test fixtures.
+      }
+      const provenance: CompetitionMediaAsset["provenance"] = /^[a-f0-9]{64}$/.test(pinnedRegen.requestHash)
+        ? {
+            kind: "generated",
+            jobId: pinnedRegen.operationId,
+            requestDigest: `sha256:${pinnedRegen.requestHash}`,
+          }
+        : asset.provenance;
+      resolved.push({
+        ...asset,
+        url: pinPuzzlerAssetUrl(asset.url, pinnedRegen.sha256),
+        sha256: pinnedRegen.sha256,
+        byteLength: pinnedRegen.byteLength,
+        mimeType: pinnedRegen.mimeType,
+        width,
+        height,
+        provenance,
+      });
+      continue;
+    }
+
     const regenerated = (await findRegeneratedRoom(db, versionDigest, asset.id, { publicationCutoff }))
       ?? (regenAssetId !== asset.id ? await findRegeneratedRoom(db, versionDigest, regenAssetId, { publicationCutoff }) : null);
     if (!regenerated) {
