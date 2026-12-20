@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { Hono } from "hono";
 import { canonicalDigest } from "@influence/engine/competitions/schemas";
 import { createDirector } from "@influence/engine/competitions/communication";
@@ -2091,7 +2091,31 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
       expect(recoveredOutcome.rooms[0]?.asset.id).toBe("main_arena");
       expect(recoveredOutcome.calls).toBe(1);
       expect(recoveredOutcome.estimatedCostUsd).toBeCloseTo(0.0665, 6);
-      expect(recoveredOutcome.failures).toEqual(["Skipped side_lounge: build budget reached"]);
+      expect(recoveredOutcome.failures).toEqual([
+        "Skipped side_lounge: build budget reached",
+        "Skipped whisper_alcove: build budget reached",
+      ]);
+
+      // Verify budget-skipped rooms left zero blank visual_render_operations rows.
+      const recoveryOps = await db
+        .select({ id: schema.visualRenderOperations.id, operationKey: schema.visualRenderOperations.operationKey })
+        .from(schema.visualRenderOperations)
+        .where(
+          and(
+            eq(schema.visualRenderOperations.userId, "room-owner"),
+            inArray(schema.visualRenderOperations.operationKey, [
+              `puzzler-room:${recoveryBuildId}:main_arena`,
+              `puzzler-room:${recoveryBuildId}:side_lounge`,
+              `puzzler-room:${recoveryBuildId}:whisper_alcove`,
+            ]),
+          ),
+        );
+      expect(recoveryOps).toHaveLength(1);
+      expect(recoveryOps[0]?.operationKey).toBe(`puzzler-room:${recoveryBuildId}:main_arena`);
+      expect(recoveredOutcome.rooms[0]?.asset.provenance).toMatchObject({
+        kind: "generated",
+        jobId: recoveryOps[0]!.id,
+      });
     } finally {
       globalThis.fetch = originalFetch;
       if (savedGemini === undefined) delete process.env.GEMINI_API_KEY;
