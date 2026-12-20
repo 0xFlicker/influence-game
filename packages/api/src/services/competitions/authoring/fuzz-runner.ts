@@ -198,6 +198,18 @@ function removeJsonSchemaType(currentType: unknown, forbiddenType: string): unkn
   return currentType;
 }
 
+function isProvablyUnsatisfiable(schema: unknown, root: unknown): boolean {
+  if (schema === false) return true;
+  if (!isRecord(schema)) return false;
+  if (Array.isArray(schema.type) && schema.type.length === 0) return true;
+  if (Array.isArray(schema.enum) && schema.enum.length === 0) return true;
+  if ("const" in schema) {
+    const { const: constVal, ...rest } = schema;
+    if (!matchesEnclosingSchema(constVal, rest, root)) return true;
+  }
+  return false;
+}
+
 function unorderedPairKey(leftKey: string, rightKey: string): string {
   return leftKey <= rightKey ? `${leftKey}|${rightKey}` : `${rightKey}|${leftKey}`;
 }
@@ -673,10 +685,7 @@ function intersectSchemasTracked(
       (aClosed && [...req].some((key) => !isRecord(a.properties) || !Object.hasOwn(a.properties, key)))
       || (bClosed && [...req].some((key) => !isRecord(b.properties) || !Object.hasOwn(b.properties, key)))
       || (merged.additionalProperties === false && [...req].some((key) => !Object.hasOwn(mergedProps, key)))
-      || [...req].some((key) => {
-        const propSchema = mergedProps[key];
-        return propSchema === false || (isRecord(propSchema) && Array.isArray(propSchema.type) && propSchema.type.length === 0);
-      })
+      || [...req].some((key) => isProvablyUnsatisfiable(mergedProps[key], root))
     ) {
       // Object-only keyword conflicts only eliminate `"object"`, preserving valid non-object types.
       merged.type = removeJsonSchemaType(merged.type, "object");
@@ -684,9 +693,13 @@ function intersectSchemasTracked(
   }
 
   if (Array.isArray(merged.enum)) {
-    merged.enum = (compatibleEnumValues(merged, root) ?? []).filter(
+    const filteredEnum = (compatibleEnumValues(merged, root) ?? []).filter(
       (item) => matchesEnclosingSchema(item, a, root) && matchesEnclosingSchema(item, b, root),
     );
+    merged.enum = filteredEnum;
+    if (filteredEnum.length === 0) {
+      merged.type = [];
+    }
   }
 
   return finalizeIntersection(merged, derefPair);
@@ -1622,13 +1635,13 @@ export function synthesizeFromSchema(
   if (Array.isArray(schema.type)) {
     const validTypes = schema.type.filter((item): item is string => typeof item === "string");
     let candidateTypes = validTypes;
-    if (blockedRefs.size > 0 && validTypes.length > 1) {
+    if (validTypes.length > 1 && (blockedRefs.size > 0 || validTypes.includes("object") || validTypes.includes("array"))) {
       const scored = validTypes.map(candidateType => ({
         candidateType,
         cost: schemaTerminationCost({ ...schema, type: candidateType }, root, blockedRefs, new Map(), unblockedCostMemo),
       }));
       const terminating = scored.filter(item => Number.isFinite(item.cost));
-      // Only bias away from types that actually cycle through a blocked reference.
+      // Prune types that are provably unsatisfiable or cycle through a blocked reference.
       if (terminating.length > 0 && terminating.length < validTypes.length) {
         candidateTypes = terminating.map(item => item.candidateType);
       }

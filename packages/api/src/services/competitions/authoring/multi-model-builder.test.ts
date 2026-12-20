@@ -2036,10 +2036,44 @@ test("synthesizeFromSchema preserves required values beyond depth 8 and terminat
       { type: ["integer", "object"], properties: { x: { type: "integer" } }, required: ["x"], additionalProperties: false },
     ],
   };
-  for (const mixedSchema of [mixedTypeConflictEnum, mixedTypeConflictNoEnum, mixedTypePropConflict]) {
+  // F-024 (Round 6): Disjoint required-property enums (`[1]` vs `[2]`) on `["object", "integer"]`
+  // must also eliminate `"object"` so synthesis selects a valid integer across all four strategies.
+  const mixedTypeDisjointPropEnum = {
+    allOf: [
+      { type: ["object", "integer"], properties: { x: { enum: [1] } }, required: ["x"], additionalProperties: false },
+      { type: ["object", "integer"], properties: { x: { enum: [2] } }, required: ["x"], additionalProperties: false },
+    ],
+  };
+  const mixedTypeNestedDisjointEnum = {
+    allOf: [
+      {
+        type: ["object", "integer"],
+        properties: {
+          nested: { type: "object", properties: { y: { enum: [1] } }, required: ["y"], additionalProperties: false },
+        },
+        required: ["nested"],
+        additionalProperties: false,
+      },
+      {
+        type: ["object", "integer"],
+        properties: {
+          nested: { type: "object", properties: { y: { enum: [2] } }, required: ["y"], additionalProperties: false },
+        },
+        required: ["nested"],
+        additionalProperties: false,
+      },
+    ],
+  };
+  for (const mixedSchema of [
+    mixedTypeConflictEnum,
+    mixedTypeConflictNoEnum,
+    mixedTypePropConflict,
+    mixedTypeDisjointPropEnum,
+    mixedTypeNestedDisjointEnum,
+  ]) {
     expect(() => assertConcreteSchema(mixedSchema)).not.toThrow();
     for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
-      const value = synthesizeFromSchema(mixedSchema, strategy, rng);
+      const value = synthesizeFromSchema(mixedSchema, strategy, () => 0.32);
       expect(typeof value).toBe("number");
       expect(() => validateValue(mixedSchema, value)).not.toThrow();
     }

@@ -224,33 +224,24 @@ function inspectMpegAudioStream(
     skippedZeros++;
   }
   const audioStart = offset;
-  // Identify structurally valid trailing ID3v1 and/or APEv2 metadata boundaries so complete
-  // streams carrying trailing tags stop cleanly without misclassifying metadata as truncation.
+  // Establish any validated trailing metadata boundary (APEv2 and/or ID3v1) BEFORE walking frames
+  // so an equal-length trailing tag replacing missing tail audio bytes can never be crossed as frame data.
   const id3v1Start =
     len - 128 >= audioStart && matchesAscii(bytes, len - 128, "TAG") ? len - 128 : null;
   const apeBeforeId3Start =
     id3v1Start !== null ? findTrailingApeTagStart(bytes, view, id3v1Start, audioStart) : null;
   const apeAtEofStart = findTrailingApeTagStart(bytes, view, len, audioStart);
-  const validTrailingTagStarts = new Set<number>();
-  if (id3v1Start !== null) validTrailingTagStarts.add(id3v1Start);
-  if (apeBeforeId3Start !== null) validTrailingTagStarts.add(apeBeforeId3Start);
-  if (apeAtEofStart !== null) validTrailingTagStarts.add(apeAtEofStart);
+  const audioLimit = apeBeforeId3Start ?? apeAtEofStart ?? id3v1Start ?? len;
 
   let frames = 0;
   let totalDurationMs = 0;
   let firstFrameDurationMs = 0;
   let vbrHeader: { kind: "xing_info" | "vbri"; declaredFrames: number | null; declaredBytes: number | null } | null = null;
-  let audioEnd = len;
 
-  while (offset < len) {
-    // Allow an exact structurally valid trailing ID3v1 and/or APEv2 tag once at least one MPEG frame was parsed.
-    if (frames >= 1 && validTrailingTagStarts.has(offset)) {
-      audioEnd = offset;
-      break;
-    }
+  while (offset < audioLimit) {
     const frame = parseMpegFrame(bytes, offset);
-    if (!frame || frame.frameLen < 24 || offset + frame.frameLen > len) {
-      // A partial/truncated tail after at least one valid MPEG frame proves truncation.
+    if (!frame || frame.frameLen < 24 || offset + frame.frameLen > audioLimit) {
+      // A partial/truncated tail (or a frame crossing into a trailing tag boundary) proves truncation.
       return frames >= 1 ? "corrupt" : "unsupported";
     }
     const frameDurationMs = (frame.samples / frame.sampleRate) * 1000;
@@ -262,10 +253,10 @@ function inspectMpegAudioStream(
     totalDurationMs += frameDurationMs;
     frames++;
   }
-  if (frames < 1 || offset !== audioEnd) return "corrupt";
+  if (frames < 1 || offset !== audioLimit) return "corrupt";
   if (vbrHeader && frames < 2) return "corrupt";
 
-  const streamBytes = audioEnd - audioStart;
+  const streamBytes = audioLimit - audioStart;
   if (vbrHeader) {
     if (vbrHeader.declaredBytes !== null && streamBytes !== vbrHeader.declaredBytes) {
       return "corrupt";
