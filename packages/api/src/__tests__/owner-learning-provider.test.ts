@@ -831,8 +831,15 @@ describe("owner learning provider", () => {
       },
     });
 
-    await dispatchEntered;
-    controller.abort(new Error("SIGTERM"));
+    const abortReason = new Error("SIGTERM");
+    await Promise.race([
+      dispatchEntered,
+      invokePromise.then(
+        () => { throw new Error("invokePromise resolved before onDispatchIntent"); },
+        (err) => { throw new Error(`invokePromise rejected before onDispatchIntent: ${String(err)}`); },
+      ),
+    ]);
+    controller.abort(abortReason);
     releaseDispatchWrite();
 
     let caught: unknown;
@@ -843,6 +850,7 @@ describe("owner learning provider", () => {
     }
     expect(caught).toBeDefined();
     expect(caught).not.toBeInstanceOf(OwnerLearningProviderError);
+    expect(caught instanceof Error && (caught.name === "AbortError" || caught === abortReason || caught.message.includes("aborted"))).toBe(true);
     expect(rawCalls).toBe(0);
     expect(terminalOutcomes).toEqual([{ transportOrdinal: 1, httpStatus: 0 }]);
   });
