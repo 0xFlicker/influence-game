@@ -6,6 +6,7 @@ import { renderToString } from "react-dom/server";
 import type { WatchProgressRecord } from "@influence/engine/watch-tracking";
 import {
   computeWatchProgressUpdate,
+  parseRetryAfterMs,
   readLocalWatchProgress,
   readSessionWatchProgress,
   resolveInitialWatchTarget,
@@ -2076,6 +2077,166 @@ describe("MomentReactions and GameCard progress bar markup", () => {
             assert.equal(view.container.querySelector("[data-card='game-exhausted-503']")?.textContent, "80");
           }, { timeout: 2000 });
           assert.equal(exhaustedCalls, 5);
+
+          await act(async () => cleanup());
+          await dom.close();
+          process.exit(0);
+        `,
+      ],
+      { cwd: resolve(import.meta.dir, "../.."), stdout: "pipe", stderr: "pipe" },
+    );
+    expect(result.stderr.toString()).toBe("");
+    expect(result.exitCode).toBe(0);
+  });
+
+  test("parseRetryAfterMs preserves minute-long quota resets and parses HTTP-date headers", () => {
+    const now = Date.UTC(2026, 11, 20, 2, 0, 0);
+    expect(parseRetryAfterMs("0", now)).toBe(0);
+    expect(parseRetryAfterMs("45", now)).toBe(45_000);
+    expect(parseRetryAfterMs("60", now)).toBe(60_000);
+    expect(parseRetryAfterMs("600", now)).toBe(120_000);
+    expect(parseRetryAfterMs(new Date(now + 55_000).toUTCString(), now)).toBe(55_000);
+    expect(parseRetryAfterMs(new Date(now - 5_000).toUTCString(), now)).toBe(0);
+    expect(parseRetryAfterMs("not-a-date", now)).toBeUndefined();
+    expect(parseRetryAfterMs(null, now)).toBeUndefined();
+  });
+
+  test("WatchProgressProvider honors long 429 Retry-After resets instead of capping retries at 5s", () => {
+    const result = Bun.spawnSync(
+      [
+        process.execPath,
+        "-e",
+        `
+          import { strict as assert } from "node:assert";
+          import { Window } from "happy-dom";
+
+          const dom = new Window({ url: "http://localhost/games" });
+          for (const name of ["window", "document", "navigator", "localStorage", "sessionStorage", "HTMLElement", "Element", "Node", "Event", "CustomEvent"]) {
+            Object.defineProperty(globalThis, name, { configurable: true, value: name === "window" ? dom : dom[name] });
+          }
+
+          let fakeNow = 1_800_000_000_000;
+          Date.now = () => fakeNow;
+
+          const scheduledTimers = [];
+          let nextTimerId = 1;
+          dom.setTimeout = (cb, ms = 0) => {
+            const id = nextTimerId++;
+            scheduledTimers.push({ id, cb, delay: Number(ms), cleared: false });
+            return id;
+          };
+          dom.clearTimeout = (id) => {
+            const entry = scheduledTimers.find((t) => t.id === id);
+            if (entry) entry.cleared = true;
+          };
+
+          const makeJwt = (sub) => {
+            const h = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
+            const p = Buffer.from(JSON.stringify({ sub, exp: Math.floor(fakeNow / 1000) + 3600 })).toString("base64url");
+            return h + "." + p + ".sig";
+          };
+
+          const { createElement } = await import("react");
+          const { render, act, cleanup } = await import("@testing-library/react");
+          const { setAuthToken } = await import("./src/lib/api");
+          const { WatchProgressProvider, useCardWatchProgress } = await import("./src/components/watch/watch-progress-context");
+
+          setAuthToken(makeJwt("quota-retry-user"));
+
+          const calls = [];
+          globalThis.fetch = async (_input, init) => {
+            const parsed = JSON.parse(String(init?.body ?? "{}"));
+            calls.push(parsed.gameIds);
+            if (calls.length === 1) {
+              return new Response(JSON.stringify({ error: "Too many watch progress read requests" }), {
+                status: 429,
+                headers: { "Content-Type": "application/json", "Retry-After": "45" },
+              });
+            }
+            const items = {};
+            for (const id of parsed.gameIds) {
+              items[id] = {
+                gameId: id,
+                progressRatio: id === "game-quota-1" ? 0.72 : 0.34,
+                completed: false,
+                audience: null,
+                updatedAtMs: fakeNow,
+              };
+            }
+            return new Response(JSON.stringify({ items }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          };
+
+          function CardProbe({ gameId }) {
+            const summary = useCardWatchProgress(gameId, true);
+            return createElement("div", { "data-card": gameId }, summary ? String(Math.round(summary.progressRatio * 100)) : "none");
+          }
+
+          let view;
+          await act(async () => {
+            view = render(
+              createElement(
+                WatchProgressProvider,
+                null,
+                createElement(CardProbe, { gameId: "game-quota-1" }),
+              ),
+            );
+          });
+
+          // Initial active 50ms debounce timer fires first batch -> receives 429 with Retry-After: 45.
+          const activeInitial = scheduledTimers.filter((t) => !t.cleared);
+          assert.equal(activeInitial.length, 1);
+          assert.equal(activeInitial[0].delay, 50);
+          await act(async () => {
+            fakeNow += 50;
+            activeInitial[0].cleared = true;
+            activeInitial[0].cb();
+            await Promise.resolve();
+            await Promise.resolve();
+          });
+          assert.equal(calls.length, 1);
+
+          // Retry timer MUST honor the full 45_000ms Retry-After delay (not capped to 5_000ms).
+          const activeAfter429 = scheduledTimers.filter((t) => !t.cleared);
+          assert.equal(activeAfter429.length, 1);
+          const retryTimer = activeAfter429[0];
+          assert.equal(retryTimer.delay, 45_000);
+
+          // Mounting another card while rate-limited schedules against the active cooldown,
+          // instead of firing an immediate 50ms request that burns quota/retries.
+          fakeNow += 2_000;
+          await act(async () => {
+            view.rerender(
+              createElement(
+                WatchProgressProvider,
+                null,
+                createElement(CardProbe, { gameId: "game-quota-1" }),
+                createElement(CardProbe, { gameId: "game-quota-2" }),
+              ),
+            );
+          });
+          const activeAfterSecond = scheduledTimers.filter((t) => !t.cleared);
+          assert.equal(activeAfterSecond.length, 2);
+          const secondCardTimer = activeAfterSecond[1];
+          assert.equal(secondCardTimer.delay, 43_000);
+          assert.equal(calls.length, 1);
+
+          // Advance past the 45s quota reset and fire timers -> both cards hydrate in one batch!
+          fakeNow += 43_000;
+          await act(async () => {
+            retryTimer.cleared = true;
+            retryTimer.cb();
+            secondCardTimer.cleared = true;
+            secondCardTimer.cb();
+            await Promise.resolve();
+            await Promise.resolve();
+          });
+          assert.equal(calls.length, 2);
+          assert.deepEqual([...calls[1]].sort(), ["game-quota-1", "game-quota-2"]);
+          assert.equal(view.container.querySelector("[data-card='game-quota-1']")?.textContent, "72");
+          assert.equal(view.container.querySelector("[data-card='game-quota-2']")?.textContent, "34");
 
           await act(async () => cleanup());
           await dom.close();

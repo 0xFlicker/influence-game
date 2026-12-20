@@ -62,6 +62,7 @@ export function WatchProgressProvider({ children }: { children: ReactNode }) {
   const pendingIdsRef = useRef<Set<string>>(new Set());
   const retryAttemptsRef = useRef<Map<string, number>>(new Map());
   const retryTimersRef = useRef<Set<number>>(new Set());
+  const rateLimitUntilMsRef = useRef<number>(0);
   const batchTimerRef = useRef<number | null>(null);
   const flushBatchRef = useRef<() => void>(() => {});
 
@@ -74,15 +75,23 @@ export function WatchProgressProvider({ children }: { children: ReactNode }) {
 
   const scheduleBatch = useCallback(() => {
     if (batchTimerRef.current !== null) return;
+    const cooldownMs = Math.max(0, rateLimitUntilMsRef.current - Date.now());
+    const delayMs = cooldownMs > 0 ? cooldownMs : 50;
     batchTimerRef.current = window.setTimeout(() => {
       flushBatchRef.current();
-    }, 50);
+    }, delayMs);
   }, []);
 
   const flushBatch = useCallback(() => {
     batchTimerRef.current = null;
     if (!hasAuthenticatedWatchSession()) {
       pendingIdsRef.current.clear();
+      return;
+    }
+    if (rateLimitUntilMsRef.current > Date.now()) {
+      if (pendingIdsRef.current.size > 0) {
+        scheduleBatch();
+      }
       return;
     }
     const allPending = [...pendingIdsRef.current];
@@ -99,6 +108,14 @@ export function WatchProgressProvider({ children }: { children: ReactNode }) {
           for (const id of chunk) requestedIdsRef.current.delete(id);
           if (!result.retryable || !hasAuthenticatedWatchSession()) return;
 
+          const retryAfterMs = result.retryAfterMs ?? 0;
+          if (retryAfterMs > 0) {
+            rateLimitUntilMsRef.current = Math.max(
+              rateLimitUntilMsRef.current,
+              Date.now() + retryAfterMs,
+            );
+          }
+
           const retryIds: string[] = [];
           let maxAttempt = 0;
           for (const id of chunk) {
@@ -112,13 +129,11 @@ export function WatchProgressProvider({ children }: { children: ReactNode }) {
           }
           if (retryIds.length === 0) return;
 
-          const backoffMs = Math.min(
+          const exponentialBackoffMs = Math.min(
             MAX_BATCH_RETRY_DELAY_MS,
-            Math.max(
-              result.retryAfterMs ?? 0,
-              BASE_BATCH_RETRY_DELAY_MS * 2 ** Math.max(0, maxAttempt - 1),
-            ),
+            BASE_BATCH_RETRY_DELAY_MS * 2 ** Math.max(0, maxAttempt - 1),
           );
+          const retryDelayMs = Math.max(retryAfterMs, exponentialBackoffMs);
           const timerId = window.setTimeout(() => {
             retryTimersRef.current.delete(timerId);
             if (scopeGenerationRef.current !== requestGen || !hasAuthenticatedWatchSession()) return;
@@ -134,7 +149,7 @@ export function WatchProgressProvider({ children }: { children: ReactNode }) {
               }
             }
             if (requeued) scheduleBatch();
-          }, backoffMs);
+          }, retryDelayMs);
           retryTimersRef.current.add(timerId);
           return;
         }
@@ -194,7 +209,12 @@ export function WatchProgressProvider({ children }: { children: ReactNode }) {
       const localSummaries = localToCardSummaries(nextScope);
       if (scopeChanged) {
         scopeGenerationRef.current += 1;
+        rateLimitUntilMsRef.current = 0;
         clearRetryTimers();
+        if (batchTimerRef.current !== null) {
+          window.clearTimeout(batchTimerRef.current);
+          batchTimerRef.current = null;
+        }
         requestedIdsRef.current.clear();
         pendingIdsRef.current.clear();
         retryAttemptsRef.current.clear();

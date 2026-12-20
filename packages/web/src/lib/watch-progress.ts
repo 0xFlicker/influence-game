@@ -419,14 +419,20 @@ export type WatchProgressBatchFetchResult =
   | { ok: true; items: Record<string, WatchProgressCardSummary> }
   | { ok: false; retryable: boolean; retryAfterMs?: number };
 
-function parseRetryAfterMs(headerValue: string | null): number | undefined {
+const MAX_RETRY_AFTER_MS = 120_000;
+
+export function parseRetryAfterMs(headerValue: string | null, nowMs = Date.now()): number | undefined {
   if (!headerValue) return undefined;
   const trimmed = headerValue.trim();
   if (/^\d+$/.test(trimmed)) {
     const seconds = Number.parseInt(trimmed, 10);
     if (Number.isFinite(seconds) && seconds >= 0) {
-      return Math.min(30_000, seconds * 1_000);
+      return Math.min(MAX_RETRY_AFTER_MS, seconds * 1_000);
     }
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, dateMs - nowMs));
   }
   return undefined;
 }
