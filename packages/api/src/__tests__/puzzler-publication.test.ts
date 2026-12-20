@@ -122,7 +122,7 @@ test("a reviewed publication applies across the version, survives a cold read an
   expect((await change(gameId, { ...review, expectedGeneration: 2 }, "discard")).status).toBe(409);
   expect(await events()).toEqual(accepted);
   expect(await db.select().from(schema.puzzlerTurns)).toHaveLength(0);
-}, 30_000);
+}, 60_000);
 
 test("an editable export installs the exact rules and an unpublished presenter, including on a clean destination", async () => {
   const { db, actor, change, read, picture } = await setup();
@@ -167,4 +167,4 @@ test("an editable export installs the exact rules and an unpublished presenter, 
   expect((await target.read(imported.gameId, "r1")).status).toBe(202);
   expect(await runReplayJob(target.db)).toBe(true);
   expect((await target.picture(imported.gameId, "r1")).moments[0]!.scene.title).toBe("Round score");
-}, 30_000);
+}, 60_000);

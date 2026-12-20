@@ -49,21 +49,41 @@ collect_changed_files() {
   git diff-tree --no-commit-id --name-only -r --root "$local_oid"
 }
 
-while read -r local_ref local_oid remote_ref remote_oid; do
-  [ -z "${local_ref:-}" ] && continue
-  # Skip branch/ref deletions and tag-only pushes.
-  if [ "$local_oid" = "$zero_oid" ] || [[ "$local_ref" == refs/tags/* ]]; then
-    continue
+if [ "${1:-}" = "--verify-head" ]; then
+  head_oid="$(git rev-parse HEAD)"
+  local_ref="$(git symbolic-ref -q HEAD || echo "HEAD")"
+  remote_oid="$zero_oid"
+  target_ref=""
+  if target_ref="$(git rev-parse --symbolic-full-name '@{push}' 2>/dev/null)"; then
+    remote_oid="$(git rev-parse --verify --quiet "$target_ref" || echo "$zero_oid")"
+  elif target_ref="$(git rev-parse --symbolic-full-name '@{upstream}' 2>/dev/null)"; then
+    remote_oid="$(git rev-parse --verify --quiet "$target_ref" || echo "$zero_oid")"
   fi
-  if [ "$remote_ref" = "refs/heads/main" ]; then
+  if [ "$local_ref" = "refs/heads/main" ] || [[ "$target_ref" == refs/remotes/*/main ]]; then
     pushing_main=1
   fi
-  pushed_oids+=("$local_oid")
-  ref_files="$(collect_changed_files "$local_oid" "$remote_oid")"
+  pushed_oids+=("$head_oid")
+  ref_files="$(collect_changed_files "$head_oid" "$remote_oid")"
   if [ -n "$ref_files" ]; then
     changed_files+="${ref_files}"$'\n'
   fi
-done
+else
+  while read -r local_ref local_oid remote_ref remote_oid; do
+    [ -z "${local_ref:-}" ] && continue
+    # Skip branch/ref deletions and tag-only pushes.
+    if [ "$local_oid" = "$zero_oid" ] || [[ "$local_ref" == refs/tags/* ]]; then
+      continue
+    fi
+    if [ "$remote_ref" = "refs/heads/main" ]; then
+      pushing_main=1
+    fi
+    pushed_oids+=("$local_oid")
+    ref_files="$(collect_changed_files "$local_oid" "$remote_oid")"
+    if [ -n "$ref_files" ]; then
+      changed_files+="${ref_files}"$'\n'
+    fi
+  done
+fi
 
 if [ "${#pushed_oids[@]}" -eq 0 ]; then
   exit 0

@@ -53,9 +53,10 @@ function createFixtureRepo() {
   const runHook = (
     stdin: string,
     extraEnv: Record<string, string> = {},
+    hookArgs: string[] = ["origin", "https://example.invalid/repo.git"],
   ) => {
     writeFileSync(logFile, "");
-    const result = spawnSync("bash", [hookPath, "origin", "https://example.invalid/repo.git"], {
+    const result = spawnSync("bash", [hookPath, ...hookArgs], {
       cwd: root,
       input: stdin,
       env: {
@@ -258,5 +259,53 @@ test("pre-push PostgreSQL probe accepts IPv6 loopback URLs", async () => {
   } finally {
     fixture.cleanup();
     await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+  }
+});
+
+test("pre-push --verify-head warms the cache for feature, main-tracking, and detached HEAD paths", () => {
+  const fixture = createFixtureRepo();
+  try {
+    // 1. Untracked feature branch with API change warms all lanes
+    fixture.git("checkout", "-b", "feat");
+    const apiOid = fixture.commitFile("packages/api/src/warm.ts", "export const warm = true;\n");
+
+    const warmed = fixture.runHook("", {}, ["--verify-head"]);
+    expect(warmed.result.status).toBe(0);
+    expect(warmed.calls).toContain("run typecheck|GIT_DIR=");
+    expect(warmed.calls).toContain("run test:postgres|GIT_DIR=");
+
+    const pushed = fixture.runHook(`refs/heads/feat ${apiOid} refs/heads/feat ${fixture.baseOid}\n`);
+    expect(pushed.result.status).toBe(0);
+    expect(pushed.calls).toEqual([]);
+
+    // 2. Local branch tracking refs/remotes/origin/main with web-only change warms postgres lane too
+    fixture.git("remote", "add", "origin", "https://example.invalid/repo.git");
+    fixture.git("update-ref", "refs/remotes/origin/main", fixture.baseOid);
+    fixture.git("checkout", "-b", "release-prep", fixture.baseOid);
+    fixture.git("config", "branch.release-prep.remote", "origin");
+    fixture.git("config", "branch.release-prep.merge", "refs/heads/main");
+    fixture.git("config", "push.default", "upstream");
+    const webMainOid = fixture.commitFile("packages/web/src/release.tsx", "export const r = 1;\n");
+
+    const warmedMain = fixture.runHook("", {}, ["--verify-head"]);
+    expect(warmedMain.result.status).toBe(0);
+    expect(warmedMain.calls).toContain("run test:postgres|GIT_DIR=");
+
+    const pushedMain = fixture.runHook(`refs/heads/release-prep ${webMainOid} refs/heads/main ${fixture.baseOid}\n`);
+    expect(pushedMain.result.status).toBe(0);
+    expect(pushedMain.calls).toEqual([]);
+
+    // 3. Detached HEAD with web-only change runs static + provider-free (no postgres)
+    fixture.git("checkout", "--detach", fixture.baseOid);
+    const detachedOid = fixture.commitFile("packages/web/src/detached.tsx", "export const d = 1;\n");
+    const warmedDetached = fixture.runHook("", {}, ["--verify-head"]);
+    expect(warmedDetached.result.status).toBe(0);
+    expect(warmedDetached.calls).toContain("run test|GIT_DIR=");
+    expect(warmedDetached.calls).not.toContain("run test:postgres|GIT_DIR=");
+    const pushedDetached = fixture.runHook(`HEAD ${detachedOid} refs/heads/other ${fixture.baseOid}\n`);
+    expect(pushedDetached.result.status).toBe(0);
+    expect(pushedDetached.calls).toEqual([]);
+  } finally {
+    fixture.cleanup();
   }
 });
