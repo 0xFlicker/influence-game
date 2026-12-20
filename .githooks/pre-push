@@ -149,17 +149,36 @@ verified_oid="$head_oid"
 
 record_cache() {
   local lane="$1"
+  local lock_dir="${cache_file}.lock"
+  local acquired=0
   mkdir -p "$(dirname "$cache_file")"
-  touch "$cache_file"
-  if ! grep -Fqx "${verified_oid} ${lane}" "$cache_file"; then
-    printf '%s %s\n' "$verified_oid" "$lane" >> "$cache_file"
-    # Keep the cache file bounded using a PID-scoped temp file so concurrent
-    # worktree pushes do not clobber each other's rename target.
-    local line_count
-    line_count="$(wc -l < "$cache_file" | tr -d ' ')"
-    if [ "$line_count" -gt 200 ]; then
-      local tmp_file="${cache_file}.tmp.$$"
-      tail -n 200 "$cache_file" > "$tmp_file" && mv "$tmp_file" "$cache_file"
+
+  # Serialize append + trim across concurrent worktree pushes with a portable mkdir lock.
+  for _ in $(seq 1 50); do
+    if mkdir "$lock_dir" 2>/dev/null; then
+      acquired=1
+      break
+    fi
+    sleep 0.1
+  done
+
+  if [ "$acquired" -eq 1 ]; then
+    touch "$cache_file"
+    if ! grep -Fqx "${verified_oid} ${lane}" "$cache_file"; then
+      printf '%s %s\n' "$verified_oid" "$lane" >> "$cache_file"
+      local line_count
+      line_count="$(wc -l < "$cache_file" | tr -d ' ')"
+      if [ "$line_count" -gt 200 ]; then
+        local tmp_file="${cache_file}.tmp.$$"
+        tail -n 200 "$cache_file" > "$tmp_file" && mv "$tmp_file" "$cache_file"
+      fi
+    fi
+    rmdir "$lock_dir" 2>/dev/null || true
+  else
+    # Fall back to lock-free append without trimming so we never clobber concurrent writers.
+    touch "$cache_file"
+    if ! grep -Fqx "${verified_oid} ${lane}" "$cache_file"; then
+      printf '%s %s\n' "$verified_oid" "$lane" >> "$cache_file"
     fi
   fi
 }

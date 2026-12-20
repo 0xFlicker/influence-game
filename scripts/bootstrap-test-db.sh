@@ -18,7 +18,6 @@ POSTGRES_CONFIG_FLAGS=(
   -c max_connections=400
   -c max_locks_per_transaction=256
   -c shared_buffers=512MB
-  -c synchronous_commit=off
   -c max_wal_size=4GB
   -c checkpoint_timeout=30min
 )
@@ -101,30 +100,38 @@ ensure_database() {
 ensure_database "$DEV_DB"
 ensure_database "$TEST_DB"
 
+# Scope asynchronous commits strictly to disposable test databases; keep
+# synchronous commits intact on influence_dev.
+docker exec "$CONTAINER_NAME" psql -U "$POSTGRES_USER" -d postgres \
+  -c "ALTER DATABASE \"${TEST_DB}\" SET synchronous_commit = off;" >/dev/null
+
 current_max_connections="$(
   docker exec "$CONTAINER_NAME" \
     psql -U "$POSTGRES_USER" -d postgres -tAc "SHOW max_connections" \
     | tr -d '[:space:]'
 )"
 if [[ "$current_max_connections" =~ ^[0-9]+$ ]] && (( current_max_connections < 400 )); then
-  echo "Tuning existing local Postgres container '$CONTAINER_NAME' for parallel test runs (max_connections=${current_max_connections} -> 400)..." >&2
-  docker exec "$CONTAINER_NAME" psql -U "$POSTGRES_USER" -d postgres \
-    -c "ALTER SYSTEM SET max_connections = 400;" \
-    -c "ALTER SYSTEM SET max_locks_per_transaction = 256;" \
-    -c "ALTER SYSTEM SET shared_buffers = '512MB';" \
-    -c "ALTER SYSTEM SET synchronous_commit = off;" \
-    -c "ALTER SYSTEM SET max_wal_size = '4GB';" \
-    -c "ALTER SYSTEM SET checkpoint_timeout = '30min';" >/dev/null
-  docker restart "$CONTAINER_NAME" >/dev/null
-  for _ in {1..30}; do
-    if docker exec "$CONTAINER_NAME" pg_isready -U "$POSTGRES_USER" -d postgres >/dev/null 2>&1; then
-      break
+  if [[ "${INFLUENCE_TUNE_POSTGRES:-0}" == "1" ]]; then
+    echo "Tuning existing local Postgres container '$CONTAINER_NAME' for parallel test runs (max_connections=${current_max_connections} -> 400)..." >&2
+    docker exec "$CONTAINER_NAME" psql -U "$POSTGRES_USER" -d postgres \
+      -c "ALTER SYSTEM SET max_connections = 400;" \
+      -c "ALTER SYSTEM SET max_locks_per_transaction = 256;" \
+      -c "ALTER SYSTEM SET shared_buffers = '512MB';" \
+      -c "ALTER SYSTEM SET max_wal_size = '4GB';" \
+      -c "ALTER SYSTEM SET checkpoint_timeout = '30min';" >/dev/null
+    docker restart "$CONTAINER_NAME" >/dev/null
+    for _ in {1..30}; do
+      if docker exec "$CONTAINER_NAME" pg_isready -U "$POSTGRES_USER" -d postgres >/dev/null 2>&1; then
+        break
+      fi
+      sleep 1
+    done
+    if ! docker exec "$CONTAINER_NAME" pg_isready -U "$POSTGRES_USER" -d postgres >/dev/null 2>&1; then
+      echo "Postgres container '$CONTAINER_NAME' did not become ready after tuning restart." >&2
+      exit 1
     fi
-    sleep 1
-  done
-  if ! docker exec "$CONTAINER_NAME" pg_isready -U "$POSTGRES_USER" -d postgres >/dev/null 2>&1; then
-    echo "Postgres container '$CONTAINER_NAME' did not become ready after tuning restart." >&2
-    exit 1
+  else
+    echo "Note: '$CONTAINER_NAME' currently has max_connections=${current_max_connections}. For higher multi-worktree concurrency, run 'INFLUENCE_TUNE_POSTGRES=1 bun run db:bootstrap' when idle." >&2
   fi
 fi
 

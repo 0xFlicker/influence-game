@@ -26,9 +26,6 @@ let migrated = process.env.INFLUENCE_TEST_DB_PREMIGRATED === "1";
 const TEST_DB_LOCK_NAMESPACE = 0x494e464c; // "INFL"
 const DEFAULT_TEST_DB_LOCK_ID = 0x54455354; // "TEST"
 const TEST_DB_LOCK_ID = readTestDatabaseLockId();
-const SKIP_PROCESS_LOCK =
-  process.env.INFLUENCE_TEST_DB_ISOLATED === "1"
-  && process.env.INFLUENCE_TEST_DB_ADVISORY_LOCK_ID === undefined;
 
 type TestDbLockClient = ReturnType<typeof postgres>;
 type TestDbLockConnection = Awaited<ReturnType<TestDbLockClient["reserve"]>>;
@@ -51,7 +48,6 @@ function readTestDatabaseLockId(): number {
 }
 
 async function acquireTestDatabaseProcessLock(): Promise<void> {
-  if (SKIP_PROCESS_LOCK) return;
   const lockPromise = processLockPromise ??= createTestDatabaseProcessLock();
   try {
     await lockPromise;
@@ -166,8 +162,8 @@ BEGIN
 
   SELECT
     count(*) = 2
-    AND bool_or(id = 'free' AND name = 'Free' AND policy = '${DEFAULT_FREE_PLAN_POLICY}'::jsonb)
-    AND bool_or(id = 'faf' AND name = 'Friends and Family' AND policy = '${DEFAULT_FAF_PLAN_POLICY}'::jsonb)
+    AND bool_or(id = 'free' AND name = 'Free' AND version = 1 AND policy = '${DEFAULT_FREE_PLAN_POLICY}'::jsonb)
+    AND bool_or(id = 'faf' AND name = 'Friends and Family' AND version = 1 AND policy = '${DEFAULT_FAF_PLAN_POLICY}'::jsonb)
   INTO plans_clean
   FROM public.inference_plans;
 

@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
-import { readdirSync, rmSync, statSync } from "node:fs";
-import { availableParallelism, tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import postgres from "postgres";
 import { calculateMigrationSet } from "../db/migrate.js";
 import { applyMigrationsSerialized } from "../db/serialized-migrations.js";
@@ -11,6 +11,18 @@ import {
   readDeferredPostgresCleanupEntries,
   type DeferredPostgresCleanupEntry,
 } from "./postgres-test-cleanup.js";
+import {
+  buildBalancedShards,
+  discoverApiTestFiles,
+  hasExplicitPositionalArgs,
+  isStaleManagedTestDatabase,
+  parseRunnerArgs,
+  quoteIdentifier,
+  resolveClusterSlotBudget,
+  resolveDefaultShardCount,
+  resolveEffectivePoolMax,
+  type ShardTask,
+} from "./postgres-test-runner-lib.js";
 
 const DEFAULT_TEST_DATABASE_URL =
   "postgresql://influence:influence@127.0.0.1:54320/influence_test";
@@ -20,94 +32,11 @@ const MIGRATIONS_DIR = resolve(API_ROOT, "drizzle");
 // Advisory lock namespaces (distinct 32-bit integers)
 const TEMPLATE_LOCK_NS = 0x494e4654; // "INFT" — template creation & cloning
 const SLOT_LOCK_NS = 0x494e4653; // "INFS" — per-slot exclusive lease across worktrees
-const GC_LOCK_NS = 0x494e4647; // "INFG" — idle-only stale database cleanup
+const GC_LOCK_NS = 0x494e4647; // "INFG" — shared while active, exclusive during stale-DB GC
 
 const DEFAULT_ACCOUNT_EMAIL_HMAC_KEY = Buffer.alloc(32, 7).toString("base64");
-
-// Known heavy test files (weighted so LPT scheduling places them in distinct shards).
-const HEAVY_FILE_WEIGHTS: Record<string, number> = {
-  "src/__tests__/championship-execution.test.ts": 350_000,
-  "src/__tests__/championship-execution-finale.test.ts": 140_000,
-  "src/__tests__/game-retry.test.ts": 150_000,
-  "src/__tests__/game-durable-run.test.ts": 120_000,
-  "src/__tests__/werewolf-house-audio.test.ts": 70_000,
-  "src/__tests__/puzzler-feedback.test.ts": 50_000,
-  "src/__tests__/puzzler-authoring.test.ts": 50_000,
-  "src/__tests__/public-game-projections.test.ts": 45_000,
-  "src/__tests__/owner-learning-worker.test.ts": 45_000,
-  "src/__tests__/postgame-media.test.ts": 35_000,
-  "src/__tests__/house-cut-recovery.test.ts": 35_000,
-  "src/__tests__/visual-operations.test.ts": 30_000,
-  "src/__tests__/werewolf-house-owner-learning.test.ts": 30_000,
-  "src/__tests__/mixed-model-runtime.test.ts": 25_000,
-  "src/__tests__/cloud-auth-state.test.ts": 25_000,
-  "src/__tests__/influence-retrospective-settlement.test.ts": 25_000,
-  "src/__tests__/house-cut-worker.test.ts": 25_000,
-  "src/__tests__/serialized-migrations.test.ts": 25_000,
-  "src/__tests__/storage-payload-migration.test.ts": 20_000,
-  "src/__tests__/serverless-runtime-foundations.test.ts": 20_000,
-  "src/__tests__/aws-hardening-fargate-continuity.test.ts": 20_000,
-};
-
-type Shard = { index: number; total: number };
-type ShardTask = {
-  label: string;
-  bunArgs: string[];
-};
-
-function resolveDefaultShardCount(): number {
-  const envOverride = process.env.POSTGRES_TEST_SHARDS;
-  if (envOverride !== undefined && envOverride.trim() !== "") {
-    const parsed = Number(envOverride);
-    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 32) {
-      throw new Error("POSTGRES_TEST_SHARDS must be an integer between 1 and 32");
-    }
-    return parsed;
-  }
-  const cpus = typeof availableParallelism === "function" ? availableParallelism() : 4;
-  return Math.min(12, Math.max(4, Math.floor((cpus * 2) / 3)));
-}
-
-function parseArgs(args: string[]): { shard?: Shard; bunArgs: string[] } {
-  let shard: Shard | undefined;
-  const bunArgs: string[] = [];
-
-  for (let index = 0; index < args.length; index += 1) {
-    const argument = args[index]!;
-    if (argument === "--shard" || argument.startsWith("--shard=")) {
-      if (shard) throw new Error("Pass --shard only once");
-      const value = argument === "--shard" ? args[++index] : argument.slice("--shard=".length);
-      if (!value) throw new Error("--shard requires a value in the form index/total");
-      shard = parseShard(value);
-      continue;
-    }
-
-    if (
-      argument === "--max-concurrency"
-      || argument.startsWith("--max-concurrency=")
-      || argument === "--parallel"
-      || argument === "--concurrent"
-    ) {
-      throw new Error("PostgreSQL tests must run serially inside each isolated database");
-    }
-
-    bunArgs.push(argument);
-  }
-
-  return { shard, bunArgs };
-}
-
-function parseShard(value: string): Shard {
-  const match = /^(\d+)\/(\d+)$/.exec(value);
-  if (!match) throw new Error("--shard must use the form index/total");
-
-  const index = Number(match[1]);
-  const total = Number(match[2]);
-  if (!Number.isSafeInteger(index) || !Number.isSafeInteger(total) || total < 1 || index < 1 || index > total) {
-    throw new Error("--shard index must be between 1 and its positive total");
-  }
-  return { index, total };
-}
+const SLOT_STATE_CLEAN = "influence-slot:clean";
+const SLOT_STATE_DIRTY = "influence-slot:dirty";
 
 function isolatedTestDatabaseBaseUrl(): URL {
   const rawUrl = process.env.TEST_DATABASE_URL ?? DEFAULT_TEST_DATABASE_URL;
@@ -145,93 +74,26 @@ function computeTemplateKey(): { templateKey: string; templateLockId: number } {
   return { templateKey, templateLockId };
 }
 
-function discoverApiTestFiles(rootDir: string): string[] {
-  const files: string[] = [];
-  const walk = (dir: string) => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (entry.name === "node_modules" || entry.name === "e2e") continue;
-      const fullPath = join(dir, entry.name);
-      if (entry.isDirectory()) {
-        walk(fullPath);
-      } else if (entry.isFile()) {
-        if (
-          entry.name.endsWith(".test.ts")
-          && !entry.name.includes("live-provider")
-          && !entry.name.includes("external-smoke")
-        ) {
-          files.push(relative(API_ROOT, fullPath).split("\\").join("/"));
-        }
-      }
-    }
-  };
-  walk(join(rootDir, "src"));
-  files.sort();
-  return files;
-}
-
-function hasExplicitPositionalArgs(bunArgs: string[]): boolean {
-  for (let i = 0; i < bunArgs.length; i += 1) {
-    const arg = bunArgs[i]!;
-    if (arg === "--") return i + 1 < bunArgs.length;
-    if (arg.startsWith("-")) {
-      // Skip value for known flags that take a separate argument.
-      if (
-        arg === "-t"
-        || arg === "--test-name-pattern"
-        || arg === "--timeout"
-        || arg === "--rerun-each"
-        || arg === "--preload"
-        || arg === "--config"
-      ) {
-        i += 1;
-      }
-      continue;
-    }
-    return true;
-  }
-  return false;
-}
-
-function buildBalancedShards(files: string[], shardCount: number, bunArgs: string[]): ShardTask[] {
-  const actualShards = Math.min(shardCount, Math.max(1, files.length));
-  const weighted = files.map((file) => {
-    const fileBytes = statSync(join(API_ROOT, file)).size;
-    const weight = HEAVY_FILE_WEIGHTS[file] ?? Math.max(500, Math.round(fileBytes / 8));
-    return { file, weight };
-  });
-  weighted.sort((a, b) => b.weight - a.weight || (a.file < b.file ? -1 : 1));
-
-  const buckets: Array<{ files: string[]; load: number }> = Array.from(
-    { length: actualShards },
-    () => ({ files: [], load: 0 }),
-  );
-
-  for (const item of weighted) {
-    let lightest = buckets[0]!;
-    for (let i = 1; i < buckets.length; i += 1) {
-      if (buckets[i]!.load < lightest.load) {
-        lightest = buckets[i]!;
-      }
-    }
-    lightest.files.push(item.file);
-    lightest.load += item.weight;
-  }
-
-  return buckets
-    .filter((bucket) => bucket.files.length > 0)
-    .map((bucket, index, list) => ({
-      label: `${index + 1}/${list.length}`,
-      bunArgs: [...bunArgs, ...bucket.files],
-    }));
-}
-
 type AdminConn = Awaited<ReturnType<ReturnType<typeof postgres>["reserve"]>>;
 
-async function databaseExists(conn: AdminConn, databaseName: string): Promise<boolean> {
-  const rows = await conn<{ exists: boolean }[]>`
-    SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = ${databaseName}) AS exists
+async function getDatabaseInfo(
+  conn: AdminConn,
+  databaseName: string,
+): Promise<{ exists: boolean; comment: string | null; activeConnections: number }> {
+  const rows = await conn<{ comment: string | null; active_connections: string }[]>`
+    SELECT
+      shobj_description(d.oid, 'pg_database') AS comment,
+      (SELECT count(*)::text FROM pg_stat_activity a WHERE a.datname = d.datname) AS active_connections
+    FROM pg_database d
+    WHERE d.datname = ${databaseName}
   `;
-  return Boolean(rows[0]?.exists);
+  const row = rows[0];
+  if (!row) return { exists: false, comment: null, activeConnections: 0 };
+  return {
+    exists: true,
+    comment: row.comment,
+    activeConnections: Number(row.active_connections),
+  };
 }
 
 async function ensureTemplateDatabase(
@@ -240,18 +102,17 @@ async function ensureTemplateDatabase(
   templateDbName: string,
   templateLockId: number,
 ): Promise<void> {
-  // Fast path without taking the template creation lock.
-  if (await databaseExists(conn, templateDbName)) return;
+  if ((await getDatabaseInfo(conn, templateDbName)).exists) return;
 
   await conn`SELECT pg_advisory_lock(${TEMPLATE_LOCK_NS}, ${templateLockId})`;
   try {
-    if (await databaseExists(conn, templateDbName)) return;
+    if ((await getDatabaseInfo(conn, templateDbName)).exists) return;
 
     const stagingName = `${templateDbName}_init_${process.pid}_${randomBytes(3).toString("hex")}`;
-    await conn.unsafe(`DROP DATABASE IF EXISTS "${stagingName}" WITH (FORCE)`);
-    await conn.unsafe(`CREATE DATABASE "${stagingName}" TEMPLATE template0`);
+    await conn.unsafe(`DROP DATABASE IF EXISTS ${quoteIdentifier(stagingName)} WITH (FORCE)`);
+    await conn.unsafe(`CREATE DATABASE ${quoteIdentifier(stagingName)} TEMPLATE template0`);
     try {
-      await conn.unsafe(`ALTER DATABASE "${stagingName}" SET synchronous_commit = off`);
+      await conn.unsafe(`ALTER DATABASE ${quoteIdentifier(stagingName)} SET synchronous_commit = off`);
       await applyMigrationsSerialized(
         databaseUrlFor(baseUrl, stagingName),
         MIGRATIONS_DIR,
@@ -262,10 +123,12 @@ async function ensureTemplateDatabase(
         FROM pg_stat_activity
         WHERE datname = ${stagingName} AND pid <> pg_backend_pid()
       `;
-      await conn.unsafe(`ALTER DATABASE "${stagingName}" RENAME TO "${templateDbName}"`);
+      await conn.unsafe(
+        `ALTER DATABASE ${quoteIdentifier(stagingName)} RENAME TO ${quoteIdentifier(templateDbName)}`,
+      );
     } catch (error) {
       try {
-        await conn.unsafe(`DROP DATABASE IF EXISTS "${stagingName}" WITH (FORCE)`);
+        await conn.unsafe(`DROP DATABASE IF EXISTS ${quoteIdentifier(stagingName)} WITH (FORCE)`);
       } catch {
         // Ignore secondary cleanup error.
       }
@@ -276,26 +139,68 @@ async function ensureTemplateDatabase(
   }
 }
 
-async function ensureSlotDatabase(
+/**
+ * Prepare a leased slot database for a shard:
+ * - If a surviving child from a previously killed runner is still connected,
+ *   return `false` so the caller tries another slot without interfering.
+ * - If the slot exists and is marked clean, mark it dirty and reuse it (0ms).
+ * - If the slot is missing or was left dirty (e.g., interrupted/failed shard
+ *   that may have installed test triggers or schema fixtures), rebuild it fresh
+ *   from the pre-migrated template database.
+ */
+async function prepareSlotDatabase(
   conn: AdminConn,
   slotDbName: string,
   templateDbName: string,
+  templateKey: string,
   templateLockId: number,
-): Promise<void> {
-  if (await databaseExists(conn, slotDbName)) {
-    return;
+): Promise<boolean> {
+  const info = await getDatabaseInfo(conn, slotDbName);
+  if (info.exists && info.activeConnections > 0) {
+    return false;
+  }
+
+  if (info.exists && info.comment === SLOT_STATE_CLEAN) {
+    await conn.unsafe(
+      `COMMENT ON DATABASE ${quoteIdentifier(slotDbName)} IS '${SLOT_STATE_DIRTY}'`,
+    );
+    return true;
   }
 
   await conn`SELECT pg_advisory_lock(${TEMPLATE_LOCK_NS}, ${templateLockId})`;
   try {
-    if (await databaseExists(conn, slotDbName)) {
-      return;
+    const freshInfo = await getDatabaseInfo(conn, slotDbName);
+    if (freshInfo.exists && freshInfo.activeConnections > 0) {
+      return false;
     }
-    await conn.unsafe(`CREATE DATABASE "${slotDbName}" TEMPLATE "${templateDbName}"`);
-    await conn.unsafe(`ALTER DATABASE "${slotDbName}" SET synchronous_commit = off`);
+    if (freshInfo.exists) {
+      // Move the dirty/interrupted slot aside via an instant catalog rename
+      // (avoiding a mid-run DROP DATABASE checkpoint stall) so idle GC can
+      // drop it later, then clone a fresh slot from the pristine template.
+      const retiredName = `influence_test_dirty_${templateKey}_${randomBytes(4).toString("hex")}`;
+      await conn.unsafe(
+        `ALTER DATABASE ${quoteIdentifier(slotDbName)} RENAME TO ${quoteIdentifier(retiredName)}`,
+      );
+    }
+    await conn.unsafe(
+      `CREATE DATABASE ${quoteIdentifier(slotDbName)} TEMPLATE ${quoteIdentifier(templateDbName)}`,
+    );
+    await conn.unsafe(
+      `ALTER DATABASE ${quoteIdentifier(slotDbName)} SET synchronous_commit = off`,
+    );
+    await conn.unsafe(
+      `COMMENT ON DATABASE ${quoteIdentifier(slotDbName)} IS '${SLOT_STATE_DIRTY}'`,
+    );
+    return true;
   } finally {
     await conn`SELECT pg_advisory_unlock(${TEMPLATE_LOCK_NS}, ${templateLockId})`;
   }
+}
+
+async function markSlotClean(conn: AdminConn, slotDbName: string): Promise<void> {
+  await conn.unsafe(
+    `COMMENT ON DATABASE ${quoteIdentifier(slotDbName)} IS '${SLOT_STATE_CLEAN}'`,
+  );
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -320,14 +225,14 @@ async function cleanupDeferredResources(
   const failures: unknown[] = [];
   for (const databaseName of allDatabases) {
     try {
-      await conn.unsafe(`DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`);
+      await conn.unsafe(`DROP DATABASE IF EXISTS ${quoteIdentifier(databaseName)} WITH (FORCE)`);
     } catch (error) {
       failures.push(error);
     }
   }
   for (const roleName of allRoles) {
     try {
-      await conn.unsafe(`DROP ROLE IF EXISTS "${roleName}"`);
+      await conn.unsafe(`DROP ROLE IF EXISTS ${quoteIdentifier(roleName)}`);
     } catch (error) {
       failures.push(error);
     }
@@ -338,9 +243,9 @@ async function cleanupDeferredResources(
 }
 
 /**
- * Opportunistically prune stale template/slot/legacy test databases ONLY when no
- * other test runner holds any active slot lock, so `DROP DATABASE` checkpoints
- * never stall concurrent worktrees.
+ * Opportunistically prune stale template/slot databases ONLY under the exclusive
+ * GC advisory lock (which cannot be acquired while any runner holds the shared
+ * GC lock), and only for strictly validated generated database names.
  */
 async function pruneStaleDatabasesIfIdle(
   conn: AdminConn,
@@ -360,12 +265,21 @@ async function pruneStaleDatabasesIfIdle(
     `;
     if (Number(activeSlots?.count ?? "0") > 0) return;
 
+    const [activeTestConns] = await conn<{ count: string }[]>`
+      SELECT count(*)::text AS count
+      FROM pg_stat_activity
+      WHERE datname LIKE 'influence\_test%' ESCAPE '\'
+        AND pid <> pg_backend_pid()
+    `;
+    if (Number(activeTestConns?.count ?? "0") > 0) return;
+
     const candidates = await conn<{ datname: string }[]>`
       SELECT d.datname
       FROM pg_database d
       WHERE (
-        d.datname LIKE 'influence_test_tpl_%'
-        OR d.datname LIKE 'influence_test_slot_%'
+        d.datname ~ '^influence_test_tpl_[0-9a-f]{16}(?:_init_[0-9]+_[0-9a-f]{6})?$'
+        OR d.datname ~ '^influence_test_slot_[0-9a-f]{16}_[0-9]+$'
+        OR d.datname ~ '^influence_test_dirty_[0-9a-f]{16}_[0-9a-f]{8}$'
       )
       AND NOT EXISTS (
         SELECT 1 FROM pg_stat_activity a WHERE a.datname = d.datname
@@ -377,26 +291,12 @@ async function pruneStaleDatabasesIfIdle(
     const maxDropsPerRun = 2;
     for (const { datname } of candidates) {
       if (dropped >= maxDropsPerRun) break;
-
-      if (
-        datname === `influence_test_tpl_${currentTemplateKey}`
-        || datname.startsWith(`influence_test_slot_${currentTemplateKey}_`)
-      ) {
-        continue;
-      }
-
-      const legacyMatch = /^influence_test_(\d+)_[a-f0-9]+_s\d+$/.exec(datname);
-      if (legacyMatch && isProcessAlive(Number(legacyMatch[1]))) {
-        continue;
-      }
-
-      const initMatch = /^influence_test_tpl_[a-f0-9]+_init_(\d+)_[a-f0-9]+$/.exec(datname);
-      if (initMatch && isProcessAlive(Number(initMatch[1]))) {
+      if (!isStaleManagedTestDatabase(datname, currentTemplateKey, isProcessAlive)) {
         continue;
       }
 
       try {
-        await conn.unsafe(`DROP DATABASE IF EXISTS "${datname}"`);
+        await conn.unsafe(`DROP DATABASE IF EXISTS ${quoteIdentifier(datname)}`);
         dropped += 1;
       } catch {
         // Ignore if another process connected concurrently.
@@ -411,7 +311,7 @@ function runShardProcess(
   task: ShardTask,
   databaseUrl: string,
   deferredCleanupFile: string,
-  poolMax: number,
+  effectivePoolMax: number,
   accountEmailHmacKey: string,
 ): Bun.Subprocess {
   return Bun.spawn(
@@ -436,8 +336,7 @@ function runShardProcess(
         TEST_DATABASE_URL: databaseUrl,
         ACCOUNT_EMAIL_HMAC_KEY: accountEmailHmacKey,
         INFLUENCE_TEST_DB_PREMIGRATED: "1",
-        INFLUENCE_TEST_DB_ISOLATED: "1",
-        DB_POOL_MAX: process.env.DB_POOL_MAX ?? String(poolMax),
+        DB_POOL_MAX: String(effectivePoolMax),
         DB_IDLE_TIMEOUT_SECONDS: process.env.DB_IDLE_TIMEOUT_SECONDS ?? "5",
         [DEFERRED_POSTGRES_CLEANUP_ENV]: deferredCleanupFile,
       },
@@ -452,7 +351,7 @@ function runShardProcess(
 // ---------------------------------------------------------------------------
 
 const accountEmailHmacKey = (process.env.ACCOUNT_EMAIL_HMAC_KEY ??= DEFAULT_ACCOUNT_EMAIL_HMAC_KEY);
-const { shard: requestedShard, bunArgs } = parseArgs(process.argv.slice(2));
+const { shard: requestedShard, bunArgs } = parseRunnerArgs(process.argv.slice(2));
 const baseUrl = isolatedTestDatabaseBaseUrl();
 const adminUrl = databaseUrlFor(baseUrl, "postgres");
 const runId = `${process.pid}_${randomBytes(6).toString("hex")}`;
@@ -462,17 +361,19 @@ const shardTasks: ShardTask[] = requestedShard
   ? [{ label: `${requestedShard.index}/${requestedShard.total}`, bunArgs: [".", ...bunArgs, `--shard=${requestedShard.index}/${requestedShard.total}`] }]
   : hasExplicitPositionalArgs(bunArgs)
     ? [{ label: "1/1", bunArgs }]
-    : buildBalancedShards(discoverApiTestFiles(API_ROOT), resolveDefaultShardCount(), bunArgs);
+    : buildBalancedShards(API_ROOT, discoverApiTestFiles(API_ROOT), resolveDefaultShardCount(), bunArgs);
 
 const { templateKey, templateLockId } = computeTemplateKey();
 const templateDbName = `influence_test_tpl_${templateKey}`;
 
 const childProcesses = new Set<Bun.Subprocess>();
 let receivedSignal: NodeJS.Signals | undefined;
+let aborted = false;
 let exitCode = 0;
 
-const stopChildren = (signal: NodeJS.Signals) => {
-  receivedSignal ??= signal;
+const stopChildren = (signal?: NodeJS.Signals) => {
+  if (signal) receivedSignal ??= signal;
+  aborted = true;
   for (const child of childProcesses) {
     if (child.exitCode === null) child.kill("SIGTERM");
   }
@@ -490,6 +391,7 @@ const adminClient = postgres(adminUrl, {
 });
 
 let adminConn: AdminConn | null = null;
+let holdsSharedGcLock = false;
 const inProcessLeasedSlots = new Set<number>();
 let leaseQueue: Promise<unknown> = Promise.resolve();
 
@@ -504,95 +406,115 @@ let shardRuns: Promise<number>[] = [];
 try {
   adminConn = await adminClient.reserve();
 
+  // Hold the shared GC lock from before template validation through all shard
+  // execution so another runner's idle GC can never race template/slot startup.
+  await adminConn`SELECT pg_advisory_lock_shared(${GC_LOCK_NS}, 1)`;
+  holdsSharedGcLock = true;
+
   const [maxConnRow] = await adminConn<{ setting: string }[]>`
     SELECT setting FROM pg_settings WHERE name = 'max_connections'
   `;
   const maxConnections = Number(maxConnRow?.setting ?? "100");
-  // Concurrency tests can hold up to 4-5 simultaneous transactions/queries on one
-  // shard pool, so keep at least 6 pooled connections per shard while bounding the
-  // cluster-wide active shard count by both max_connections and host CPU cores so
-  // concurrent worktree pushes never exhaust connections or thrash CPU/Docker I/O.
-  const poolMax = 6;
-  const reservedConnections = Math.min(24, Math.max(16, Math.floor(maxConnections * 0.16)));
-  const connectionSlots = Math.max(2, Math.floor((maxConnections - reservedConnections) / (poolMax + 1)));
-  const cpus = typeof availableParallelism === "function" ? availableParallelism() : 4;
-  const cpuSlots = Math.max(4, Math.floor(cpus * 0.85));
-  const maxClusterSlots = Math.min(connectionSlots, cpuSlots);
+  const effectivePoolMax = resolveEffectivePoolMax();
+  const { maxClusterSlots } = resolveClusterSlotBudget({ maxConnections, effectivePoolMax });
 
   await ensureTemplateDatabase(adminConn, baseUrl, templateDbName, templateLockId);
-  if (receivedSignal) throw new Error("PostgreSQL test run was interrupted before shard startup");
+  if (aborted) throw new Error("PostgreSQL test run was interrupted before shard startup");
 
   const acquireSlot = async (): Promise<{ slotId: number; dbName: string }> => {
     for (;;) {
-      if (receivedSignal) throw new Error("PostgreSQL test run was interrupted while waiting for a database slot");
+      if (aborted) throw new Error("PostgreSQL test run was interrupted while waiting for a database slot");
       const leased = await serializeAdmin(async () => {
+        if (aborted) return null;
         for (let slotId = 0; slotId < maxClusterSlots; slotId += 1) {
           if (inProcessLeasedSlots.has(slotId)) continue;
           const [row] = await adminConn!<{ acquired: boolean }[]>`
             SELECT pg_try_advisory_lock(${SLOT_LOCK_NS}, ${slotId}) AS acquired
           `;
-          if (row?.acquired) {
-            inProcessLeasedSlots.add(slotId);
-            const dbName = `influence_test_slot_${templateKey}_${slotId}`;
-            try {
-              await ensureSlotDatabase(adminConn!, dbName, templateDbName, templateLockId);
-            } catch (error) {
+          if (!row?.acquired) continue;
+
+          inProcessLeasedSlots.add(slotId);
+          const dbName = `influence_test_slot_${templateKey}_${slotId}`;
+          try {
+            const ready = await prepareSlotDatabase(
+              adminConn!,
+              dbName,
+              templateDbName,
+              templateKey,
+              templateLockId,
+            );
+            if (!ready) {
               inProcessLeasedSlots.delete(slotId);
               await adminConn!`SELECT pg_advisory_unlock(${SLOT_LOCK_NS}, ${slotId})`;
-              throw error;
+              continue;
             }
-            return { slotId, dbName };
+          } catch (error) {
+            inProcessLeasedSlots.delete(slotId);
+            await adminConn!`SELECT pg_advisory_unlock(${SLOT_LOCK_NS}, ${slotId})`;
+            throw error;
           }
+          return { slotId, dbName };
         }
         return null;
       });
       if (leased) return leased;
+      if (aborted) throw new Error("PostgreSQL test run was interrupted while waiting for a database slot");
       await Bun.sleep(150);
     }
   };
 
-  const releaseSlot = async (slotId: number): Promise<void> => {
+  const releaseSlot = async (slotId: number, dbName: string, cleanExit: boolean): Promise<void> => {
     await serializeAdmin(async () => {
       if (!inProcessLeasedSlots.has(slotId)) return;
-      inProcessLeasedSlots.delete(slotId);
-      await adminConn!`SELECT pg_advisory_unlock(${SLOT_LOCK_NS}, ${slotId})`;
+      try {
+        if (cleanExit && !aborted) {
+          await markSlotClean(adminConn!, dbName);
+        }
+      } finally {
+        inProcessLeasedSlots.delete(slotId);
+        await adminConn!`SELECT pg_advisory_unlock(${SLOT_LOCK_NS}, ${slotId})`;
+      }
     });
   };
 
   shardRuns = shardTasks.map(async (task) => {
     const { slotId, dbName } = await acquireSlot();
+    let cleanExit = false;
     try {
-      if (receivedSignal) return 1;
+      if (aborted) return 1;
       const child = runShardProcess(
         task,
         databaseUrlFor(baseUrl, dbName),
         deferredCleanupFile,
-        poolMax,
+        effectivePoolMax,
         accountEmailHmacKey,
       );
       childProcesses.add(child);
       try {
         const result = await child.exited;
+        cleanExit = result === 0 && !aborted;
         console.log(`[PostgreSQL tests ${task.label}] exited with status ${result}`);
         return result;
       } finally {
         childProcesses.delete(child);
       }
     } finally {
-      await releaseSlot(slotId);
+      await releaseSlot(slotId, dbName, cleanExit);
     }
   });
 
   const results = await Promise.all(shardRuns);
   if (results.some((result) => result !== 0)) exitCode = 1;
 } catch (error) {
+  stopChildren();
   console.error(error instanceof Error ? error.message : "PostgreSQL test runner failed");
   exitCode = 1;
 } finally {
-  if (childProcesses.size > 0) {
-    stopChildren("SIGTERM");
+  stopChildren();
+  if (shardRuns.length > 0) {
     await Promise.allSettled(shardRuns);
   }
+  await leaseQueue;
 
   let deferredEntries: DeferredPostgresCleanupEntry[] = [];
   try {
@@ -610,6 +532,15 @@ try {
     } catch (error) {
       console.error(error instanceof Error ? `Could not clean up deferred PostgreSQL resources: ${error.message}` : error);
       exitCode = 1;
+    }
+
+    if (holdsSharedGcLock) {
+      try {
+        await adminConn`SELECT pg_advisory_unlock_shared(${GC_LOCK_NS}, 1)`;
+      } catch {
+        // Released automatically when connection closes.
+      }
+      holdsSharedGcLock = false;
     }
 
     try {
