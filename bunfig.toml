@@ -6,7 +6,7 @@ minimumReleaseAge = 604800
 timeout = 120000
 pathIgnorePatterns = [
   "**/docs/simulations/**", # Preserved evaluation source snapshots are evidence, not executable suites.
-  "**/e2e/**",
+  "**/src/e2e/**",
   "**/*live-provider*",
   "**/*external-smoke*",
 ]

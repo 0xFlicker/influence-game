@@ -101,7 +101,7 @@ ensure_database "$DEV_DB"
 ensure_database "$TEST_DB"
 
 # Restore synchronous commits on DEV_DB if a previous container setup disabled
-# it globally (pg_reload_conf applies without restarting or dropping sessions).
+# it globally or at the database level, then verify via a fresh connection.
 dev_sync_commit="$(
   docker exec "$CONTAINER_NAME" \
     psql -U "$POSTGRES_USER" -d "$DEV_DB" -tAc "SHOW synchronous_commit" \
@@ -110,7 +110,17 @@ dev_sync_commit="$(
 if [[ "$dev_sync_commit" == "off" ]]; then
   docker exec "$CONTAINER_NAME" psql -U "$POSTGRES_USER" -d postgres \
     -c "ALTER SYSTEM RESET synchronous_commit;" \
-    -c "SELECT pg_reload_conf();" >/dev/null
+    -c "SELECT pg_reload_conf();" \
+    -c "ALTER DATABASE \"${DEV_DB}\" SET synchronous_commit = on;" >/dev/null
+  dev_sync_commit="$(
+    docker exec "$CONTAINER_NAME" \
+      psql -U "$POSTGRES_USER" -d "$DEV_DB" -tAc "SHOW synchronous_commit" \
+      | tr -d '[:space:]'
+  )"
+  if [[ "$dev_sync_commit" != "on" ]]; then
+    echo "Failed to restore synchronous_commit=on on development database '$DEV_DB' (current: ${dev_sync_commit})." >&2
+    exit 1
+  fi
 fi
 
 # Scope asynchronous commits strictly to a distinct disposable *_test database;

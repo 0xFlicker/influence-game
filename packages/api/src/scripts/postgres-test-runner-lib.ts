@@ -19,7 +19,7 @@ export const MANAGED_TEMPLATE_INIT_DB_PATTERN =
 export const MANAGED_SLOT_DB_PATTERN =
   /^influence_test_slot_[0-9a-f]{16}_\d+$/;
 export const MANAGED_DIRTY_DB_PATTERN =
-  /^influence_test_dirty_[0-9a-f]{16}_[0-9a-f]{8}$/;
+  /^influence_test_dirty_[0-9a-f]{16}_\d+$/;
 
 const IGNORED_DISCOVERY_DIRS = new Set([
   "node_modules",

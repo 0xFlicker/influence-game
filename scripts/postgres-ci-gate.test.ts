@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
-import { classifyTestFile } from "./check-test-classification.js";
+import { classifyTestFile, isRepositoryTestFile } from "./check-test-classification.js";
 import { discoverApiTestFiles } from "../packages/api/src/scripts/postgres-test-runner-lib.js";
 
 interface Job {
@@ -57,12 +58,29 @@ test("PostgreSQL tests stay off automatic CI and manual Linux gate covers every 
   expect(runner).toContain("TEMPLATE template0");
   expect(runner).toContain("Promise.all(shardRuns)");
 
-  const apiRoot = resolve(import.meta.dir, "../packages/api");
+  const repoRoot = resolve(import.meta.dir, "..");
+  const apiRoot = resolve(repoRoot, "packages/api");
   const discovered = discoverApiTestFiles(apiRoot);
   expect(discovered.length).toBeGreaterThan(250);
-  for (const rel of discovered) {
-    expect(classifyTestFile(`packages/api/${rel}`)).toEqual(["api-postgres"]);
-  }
+
+  // Two-way parity: the runner's discovered files must exactly match the
+  // complete repository api-postgres inventory from check-test-classification.ts.
+  const gitFiles = spawnSync(
+    "git",
+    ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "packages/api"],
+    { cwd: repoRoot, encoding: "utf8" },
+  );
+  expect(gitFiles.status).toBe(0);
+  const classifiedApiPostgres = gitFiles.stdout
+    .split("\0")
+    .filter((file) => file && isRepositoryTestFile(file))
+    .filter((file) => {
+      const lanes = classifyTestFile(file);
+      return !(lanes instanceof Error) && lanes.includes("api-postgres");
+    })
+    .map((file) => file.slice("packages/api/".length))
+    .sort();
+  expect(discovered).toEqual(classifiedApiPostgres);
 });
 
 for (const result of ["success", "failure", "cancelled", "skipped", ""]) {

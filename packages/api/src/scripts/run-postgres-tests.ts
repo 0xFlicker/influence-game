@@ -151,6 +151,7 @@ async function ensureTemplateDatabase(
 async function prepareSlotDatabase(
   conn: AdminConn,
   slotDbName: string,
+  slotId: number,
   templateDbName: string,
   templateKey: string,
   templateLockId: number,
@@ -174,10 +175,16 @@ async function prepareSlotDatabase(
       return false;
     }
     if (freshInfo.exists) {
-      // Move the dirty/interrupted slot aside via an instant catalog rename
-      // (avoiding a mid-run DROP DATABASE checkpoint stall) so idle GC can
-      // drop it later, then clone a fresh slot from the pristine template.
-      const retiredName = `influence_test_dirty_${templateKey}_${randomBytes(4).toString("hex")}`;
+      // Bound retired dirty databases to at most 1 per slot: if a previous
+      // retired database for this slot still exists (e.g., repeated interruptions
+      // without an idle GC pass), reclaim it first, then retire the current slot
+      // via an instant catalog rename and clone fresh from the template.
+      const retiredName = `influence_test_dirty_${templateKey}_${slotId}`;
+      const retiredInfo = await getDatabaseInfo(conn, retiredName);
+      if (retiredInfo.exists) {
+        if (retiredInfo.activeConnections > 0) return false;
+        await conn.unsafe(`DROP DATABASE IF EXISTS ${quoteIdentifier(retiredName)}`);
+      }
       await conn.unsafe(
         `ALTER DATABASE ${quoteIdentifier(slotDbName)} RENAME TO ${quoteIdentifier(retiredName)}`,
       );
@@ -279,7 +286,7 @@ async function pruneStaleDatabasesIfIdle(
       WHERE (
         d.datname ~ '^influence_test_tpl_[0-9a-f]{16}(?:_init_[0-9]+_[0-9a-f]{6})?$'
         OR d.datname ~ '^influence_test_slot_[0-9a-f]{16}_[0-9]+$'
-        OR d.datname ~ '^influence_test_dirty_[0-9a-f]{16}_[0-9a-f]{8}$'
+        OR d.datname ~ '^influence_test_dirty_[0-9a-f]{16}_[0-9]+$'
       )
       AND NOT EXISTS (
         SELECT 1 FROM pg_stat_activity a WHERE a.datname = d.datname
@@ -320,6 +327,7 @@ async function pruneStaleDatabasesIfIdle(
 function runShardProcess(
   task: ShardTask,
   databaseUrl: string,
+  baseDatabaseUrl: string,
   deferredCleanupFile: string,
   effectivePoolMax: number,
   accountEmailHmacKey: string,
@@ -334,7 +342,7 @@ function runShardProcess(
       "1",
       "--timeout",
       "60000",
-      "--path-ignore-patterns=**/e2e/**",
+      "--path-ignore-patterns=src/e2e/**",
       "--path-ignore-patterns=**/*live-provider*",
       "--path-ignore-patterns=**/*external-smoke*",
     ],
@@ -344,6 +352,7 @@ function runShardProcess(
         ...process.env,
         DRIZZLE_MIGRATIONS_DIR: "./drizzle",
         TEST_DATABASE_URL: databaseUrl,
+        INFLUENCE_TEST_DATABASE_BASE_URL: baseDatabaseUrl,
         ACCOUNT_EMAIL_HMAC_KEY: accountEmailHmacKey,
         INFLUENCE_TEST_DB_PREMIGRATED: "1",
         DB_POOL_MAX: String(effectivePoolMax),
@@ -449,6 +458,7 @@ try {
             const ready = await prepareSlotDatabase(
               adminConn!,
               dbName,
+              slotId,
               templateDbName,
               templateKey,
               templateLockId,
@@ -495,6 +505,7 @@ try {
       const child = runShardProcess(
         task,
         databaseUrlFor(baseUrl, dbName),
+        baseUrl.toString(),
         deferredCleanupFile,
         effectivePoolMax,
         accountEmailHmacKey,
