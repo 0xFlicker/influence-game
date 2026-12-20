@@ -281,7 +281,7 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
   // - A provider 401 followed by a failed/aborted WIF refresh closes the journal with chargeUncertain=false.
   signal?.throwIfAborted();
   let journalBeginStarted = false;
-  let abortedBeforeBegin = false;
+  let abortedDuringAuth = false;
   let abortedBeforeDispatch = false;
   let journalOpened = false;
   let reservationError: unknown = null;
@@ -298,7 +298,7 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
   };
   const dispatchFetch = (async (reqInput: Parameters<typeof fetch>[0], reqInit?: Parameters<typeof fetch>[1]) => {
     if (!journalOpened) {
-      if (abortedBeforeBegin) {
+      if (abortedDuringAuth) {
         throw signal?.reason ?? new DOMException("Aborted", "AbortError");
       }
       abortedSignal(reqInput, reqInit)?.throwIfAborted();
@@ -311,6 +311,9 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
       }
       journalOpened = true;
       start = Date.now();
+    }
+    if (abortedDuringAuth) {
+      throw signal?.reason ?? new DOMException("Aborted", "AbortError");
     }
     const postBeginAbort = abortedSignal(reqInput, reqInit);
     if (postBeginAbort) {
@@ -334,11 +337,11 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
     const authFetchPromise = provider === "openai"
       ? fetchWithOpenAIAuth(url, requestInit, { baseFetch: dispatchFetch })
       : fetchWithGeminiAuth(url, requestInit, { baseFetch: dispatchFetch });
-    response = await awaitAbortableBeforeJournal(
+    response = await awaitAbortableDuringAuth(
       authFetchPromise,
       signal,
-      () => journalBeginStarted,
-      () => { abortedBeforeBegin = true; },
+      () => !journalBeginStarted || lastDispatchedStatus === 401,
+      () => { abortedDuringAuth = true; },
     );
   } catch (error) {
     if (reservationError !== null) throw reservationError;
@@ -351,7 +354,8 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
       await journal.finish({
         provider, model, requestHash, requestId: null, status: 0,
         elapsedMs: Date.now() - start, usage: null, chargeUncertain: false,
-        availabilityFailure: false, moderationBlocked: false, aborted: true,
+        availabilityFailure: false, moderationBlocked: false,
+        ...(signal?.aborted ? { aborted: true } : {}),
         failure: visualFailureEvidence(error, "transport"),
       });
       throw error;
@@ -527,22 +531,22 @@ function sanitizeRawError(raw: Record<string, unknown>, fallbackBody: string): s
 }
 
 function availabilityFailure(status: number): boolean { return status === 429 || status >= 500 && status <= 599; }
-export function awaitAbortableBeforeJournal<T>(
+export function awaitAbortableDuringAuth<T>(
   promise: Promise<T>,
   signal: AbortSignal | undefined,
-  isJournalBeginStarted: () => boolean,
-  onPreBeginAbort: () => void,
+  canAbortNow: () => boolean,
+  onAuthAbort: () => void,
 ): Promise<T> {
   if (!signal) return promise;
-  if (signal.aborted && !isJournalBeginStarted()) {
-    onPreBeginAbort();
+  if (signal.aborted && canAbortNow()) {
+    onAuthAbort();
     promise.catch(() => undefined);
     return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
   }
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => {
-      if (isJournalBeginStarted()) return;
-      onPreBeginAbort();
+      if (!canAbortNow()) return;
+      onAuthAbort();
       promise.catch(() => undefined);
       reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
     };

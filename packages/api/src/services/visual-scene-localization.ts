@@ -2,7 +2,7 @@ import { visualFailureEvidence } from "./visual-diagnostics.js";
 import { VisualIdentityFailure } from "@influence/engine/visual-localization";
 import sharp from "sharp";
 import { createHash } from "node:crypto";
-import { awaitAbortableBeforeJournal, type VisualImageJournal, type VisualImageReceipt } from "./visual-image-provider.js";
+import { awaitAbortableDuringAuth, type VisualImageJournal, type VisualImageReceipt } from "./visual-image-provider.js";
 import { decodePartialVisualLocalization, partialVisualLocalizationSchema, decodeVisualLocalization, visualLocalizationSchema, decodeVisualIdentities, visualIdentitySchema } from "@influence/engine/visual-localization";
 import { fetchWithOpenAIAuth } from "@influence/engine/aws-oidc-auth";
 import { normalizeProviderSafetyId } from "@influence/engine/provider-safety-id";
@@ -53,7 +53,7 @@ export async function localizeVisualScene(input: {
   const reservation = { provider: "openai" as const, model, requestHash: createHash("sha256").update(body).digest("hex") };
   input.signal?.throwIfAborted();
   let journalBeginStarted = false;
-  let abortedBeforeBegin = false;
+  let abortedDuringAuth = false;
   let abortedBeforeDispatch = false;
   let journalOpened = false;
   let reservationError: unknown = null;
@@ -70,7 +70,7 @@ export async function localizeVisualScene(input: {
   };
   const dispatchFetch = (async (reqInput: Parameters<typeof fetch>[0], reqInit?: Parameters<typeof fetch>[1]) => {
     if (!journalOpened) {
-      if (abortedBeforeBegin) {
+      if (abortedDuringAuth) {
         throw input.signal?.reason ?? new DOMException("Aborted", "AbortError");
       }
       abortedSignal(reqInput, reqInit)?.throwIfAborted();
@@ -83,6 +83,9 @@ export async function localizeVisualScene(input: {
       }
       journalOpened = true;
       startedAt = Date.now();
+    }
+    if (abortedDuringAuth) {
+      throw input.signal?.reason ?? new DOMException("Aborted", "AbortError");
     }
     const postBeginAbort = abortedSignal(reqInput, reqInit);
     if (postBeginAbort) {
@@ -113,11 +116,11 @@ export async function localizeVisualScene(input: {
         ...(input.apiKey?.trim() ? { apiKey: input.apiKey.trim() } : {}),
       },
     );
-    response = await awaitAbortableBeforeJournal(
+    response = await awaitAbortableDuringAuth(
       authFetchPromise,
       input.signal,
-      () => journalBeginStarted,
-      () => { abortedBeforeBegin = true; },
+      () => !journalBeginStarted || lastDispatchedStatus === 401,
+      () => { abortedDuringAuth = true; },
     );
   } catch (error) {
     if (reservationError !== null) throw reservationError;
@@ -126,7 +129,7 @@ export async function localizeVisualScene(input: {
     if (abortedBeforeDispatch) {
       receipt.status = 0;
       receipt.chargeUncertain = false;
-      receipt.aborted = true;
+      if (input.signal?.aborted) receipt.aborted = true;
       receipt.failure = visualFailureEvidence(error, "transport");
     } else if (lastDispatchedStatus === 401) {
       receipt.status = 401;
