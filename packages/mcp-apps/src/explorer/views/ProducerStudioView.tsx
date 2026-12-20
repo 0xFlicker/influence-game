@@ -330,7 +330,9 @@ export function ProducerScenesView({
   } else if (scenePrimaryImageUrl) {
     verifiedHeroUrl = resolveSafeImageUrl(scenePrimaryImageUrl, nav.webOrigin);
     const primaryRec =
-      (primaryPubVersionId ? versionById.get(primaryPubVersionId) : undefined)
+      (primaryPubVersionId && nav.visuals?.versionImages?.[primaryPubVersionId] === scenePrimaryImageUrl
+        ? versionById.get(primaryPubVersionId)
+        : undefined)
       ?? (selectedVersionId && nav.visuals?.versionImages?.[selectedVersionId] === scenePrimaryImageUrl
         ? selectedVersion ?? undefined
         : undefined)
@@ -338,7 +340,7 @@ export function ProducerScenesView({
         const vid = asString(v.id);
         return Boolean(vid && nav.visuals?.versionImages?.[vid] === scenePrimaryImageUrl);
       });
-    heroVersionId = asString(primaryRec?.id) ?? primaryPubVersionId;
+    heroVersionId = asString(primaryRec?.id);
     heroVersionNum = asNumber(primaryRec?.version);
   } else if (selectedVersionImageUrl) {
     verifiedHeroUrl = resolveSafeImageUrl(selectedVersionImageUrl, nav.webOrigin);

@@ -2670,6 +2670,49 @@ describe("Producer Studio hydrated visuals, live job progress, and moments", () 
     expect(heroMismatchView.container.textContent).not.toContain("v3 preview");
     heroMismatchView.unmount();
 
+    // F-015 (partial hydration): when published v2 thumbnail is missing and fallback v3 is shown,
+    // label must reflect v3 preview rather than Published v2.
+    const partialHeroView = render(
+      <ProducerScenesView
+        data={{
+          status: "ok",
+          gameId: "g-1",
+          scene: {
+            key: "sha256:hero-partial",
+            roomName: "Diary Room",
+            round: 1,
+            available: true,
+            latestVersion: 3,
+            participants: [],
+            activeJob: null,
+          },
+          selectedVersion: { id: "v-3", version: 3, groupCount: 0 },
+          jobs: [],
+          versions: [
+            { id: "v-3", version: 3, groupCount: 0 },
+            { id: "v-2", version: 2, groupCount: 0 },
+          ],
+          publications: [{ id: "p-2", versionId: "v-2", revision: 2, audience: "public" }],
+        }}
+        nav={{
+          ...fakeNav(),
+          toolArgs: { gameIdOrSlug: "g-1", audience: "public", sceneKey: "sha256:hero-partial" },
+          visuals: parseHouseVisualsMeta({
+            houseVisuals: {
+              schemaVersion: 1,
+              sceneImages: { "sha256:hero-partial": "data:image/jpeg;base64,/9j/4AAQSkZJRg==" },
+              versionImages: {
+                "v-3": "data:image/jpeg;base64,/9j/4AAQSkZJRg==",
+              },
+            },
+          }),
+        }}
+      />,
+    );
+    expect(partialHeroView.getByText("v3 preview")).toBeTruthy();
+    expect(partialHeroView.container.textContent).not.toContain("Published v2");
+    partialHeroView.unmount();
+
     // F-013: Queued receipt displays refresh error banner and pauses auto-checks on permanent rejection
     const queuedRejectRefresh = mock(async () => ({
       status: "rejected" as const,
@@ -2826,6 +2869,99 @@ describe("Producer Studio hydrated visuals, live job progress, and moments", () 
       });
     });
     expect(view.container.textContent).not.toContain("Stale Tribunal Overwrite");
+    view.unmount();
+  });
+
+  test("ExplorerApp discards superseded out-of-order scene inspection responses (F-017)", async () => {
+    let onToolResultCb: ((result: McpToolCallResult) => void) | undefined;
+    const pending = new Map<string, (result: McpToolCallResult) => void>();
+    const callTool = mock(async (_name: string, args?: Record<string, unknown>) => {
+      const key = String(args?.sceneKey ?? "");
+      return await new Promise<McpToolCallResult>(resolve => {
+        pending.set(key, resolve);
+      });
+    });
+
+    const useStubMcpApp = (opts: UseHouseMcpAppOptions): HouseMcpAppHandle => {
+      onToolResultCb = opts.onToolResult;
+      return {
+        app: null,
+        isConnected: true,
+        connectionError: null,
+        theme: "dark",
+        hostContext: undefined,
+        features: {
+          canCallTools: true,
+          canSendMessage: true,
+          canUpdateModelContext: true,
+          canOpenLinks: true,
+          canToggleFullscreen: false,
+          isFixedHeight: false,
+          isInline: false,
+        },
+        callTool,
+        sendMessage: async () => true,
+        updateContext: async () => true,
+        openLink: async () => true,
+        requestDisplayMode: async () => null,
+      };
+    };
+
+    const view = render(<ExplorerApp useMcpApp={useStubMcpApp} />);
+    await act(async () => {
+      onToolResultCb?.({
+        structuredContent: {
+          status: "ok",
+          gameId: "g-1",
+          total: 2,
+          items: [
+            { key: "sha256:a", roomName: "Scene Alpha", round: 1, available: false, latestVersion: null, participants: [], activeJob: null },
+            { key: "sha256:b", roomName: "Scene Beta", round: 2, available: false, latestVersion: null, participants: [], activeJob: null },
+          ],
+        },
+      });
+    });
+
+    // Click Alpha then Beta before either resolves
+    await act(async () => {
+      fireEvent.click(view.getByText("Scene Alpha"));
+    });
+    await act(async () => {
+      fireEvent.click(view.getByText("Scene Beta"));
+    });
+    expect(pending.has("sha256:a")).toBe(true);
+    expect(pending.has("sha256:b")).toBe(true);
+
+    // Beta resolves first
+    await act(async () => {
+      pending.get("sha256:b")?.({
+        structuredContent: {
+          status: "ok",
+          gameId: "g-1",
+          scene: { key: "sha256:b", roomName: "Scene Beta Detail", round: 2, available: true, latestVersion: 1, participants: [], activeJob: null },
+          jobs: [],
+          versions: [],
+          publications: [],
+        },
+      });
+    });
+    expect(view.getByText("Scene Beta Detail")).toBeTruthy();
+
+    // Superseded Alpha resolves late — must NOT overwrite Beta
+    await act(async () => {
+      pending.get("sha256:a")?.({
+        structuredContent: {
+          status: "ok",
+          gameId: "g-1",
+          scene: { key: "sha256:a", roomName: "Scene Alpha Detail", round: 1, available: true, latestVersion: 1, participants: [], activeJob: null },
+          jobs: [],
+          versions: [],
+          publications: [],
+        },
+      });
+    });
+    expect(view.getByText("Scene Beta Detail")).toBeTruthy();
+    expect(view.container.textContent).not.toContain("Scene Alpha Detail");
     view.unmount();
   });
 

@@ -161,14 +161,16 @@ export function ExplorerApp({
 
   const runTool = useCallback(
     async (label: string, name: string, args: Record<string, unknown> = {}) => {
-      // Invalidate any in-flight poll from the previous view without disabling refresh if navigation fails.
-      navGenerationRef.current += 1;
+      // Invalidate any in-flight poll or earlier navigation without disabling refresh if this fails.
+      const requestGen = ++navGenerationRef.current;
       setLoadingLabel(label);
       setErrorMessage(null);
       try {
         const result = await mcp.callTool(name, args);
+        if (!isMountedRef.current || navGenerationRef.current !== requestGen) return;
         pushResult(result, false, args);
       } catch (err) {
+        if (!isMountedRef.current || navGenerationRef.current !== requestGen) return;
         setLoadingLabel(null);
         setErrorMessage(err instanceof Error ? err.message : `Failed to call ${name}.`);
       }
