@@ -131,6 +131,19 @@ async function verifyAnthropic() {
     const page = await llm.client.models.list({ limit: 1 });
     return { status: 200, detail: `Listed ${page.data.length} Anthropic model(s) via SDK WIF` };
   });
+
+  await runCheck("anthropic", "messages", async () => {
+    const llm = createLlmClientFromEnv(process.env, { providerProfileId: "anthropic" });
+    if (!llm || llm.apiKeySource !== "aws-oidc-wif") {
+      throw new Error("createLlmClientFromEnv did not resolve aws-oidc-wif for Anthropic");
+    }
+    const msg = await llm.client.messages.create({
+      model: "claude-haiku-4-5-20251001",
+      max_tokens: 16,
+      messages: [{ role: "user", content: "Reply with the single word OK." }],
+    });
+    return { status: 200, detail: `POST /v1/messages (${msg.model}) succeeded via SDK WIF` };
+  });
 }
 
 async function verifyGemini() {
