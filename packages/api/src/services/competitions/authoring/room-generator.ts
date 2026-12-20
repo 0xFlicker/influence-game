@@ -336,9 +336,35 @@ async function generateOneJournaledRoom(
     }
 
     const savedModel = operation ? savedVisualImageModel(operation.request) : undefined;
-    const dispatchRequest: VisualImageRequest = savedModel
-      ? { ...request, imageModel: savedModel }
-      : request;
+    const existingPrimaryProvider = operation ? visualPrimaryProvider(operation.request) : null;
+    const currentGenInitial = operation
+      ? initialAttempts.filter(entry => entry.generation === operation!.generation)
+      : [];
+    const primaryInitial = existingPrimaryProvider
+      ? currentGenInitial.find(entry => entry.provider === existingPrimaryProvider)
+      : undefined;
+    const primaryModelForFallback = savedModel
+      ?? (existingPrimaryProvider === "openai"
+        ? "openai:gpt-image-2.6"
+        : resolveVisualImageModelId(operation?.request?.imageModel));
+    const resolvedInitialFallback = resolveVisualFallbackConfig({ visualImageModel: primaryModelForFallback });
+    const resumeFallbackOnly = Boolean(
+      input.allowPreemptionRecovery
+      && operation
+      && initialAttempts.length === 1
+      && currentGenInitial.length === 1
+      && primaryInitial?.receipt
+      && primaryInitial.receipt.aborted !== true
+      && !currentGenInitial.some(entry => entry.reconciliation !== null)
+      && resolvedInitialFallback.model !== "none"
+      && isVisualFallbackPermitted(primaryInitial.receipt, resolvedInitialFallback),
+    );
+    const dispatchRequest: VisualImageRequest = resumeFallbackOnly && resolvedInitialFallback.model !== "none"
+      ? { ...request, imageModel: resolvedInitialFallback.model }
+      : savedModel
+        ? { ...request, imageModel: savedModel }
+        : request;
+    const allowFallback = !resumeFallbackOnly;
 
     let reservedOperation: VisualRenderOperationRow | null = operation ?? null;
     const releaseUndispatchedReservation = async (reservation: {
@@ -568,24 +594,35 @@ async function generateOneJournaledRoom(
             ...beginInput,
           });
 
-          // Final pre-commit guards: re-verify build ownership, eligible stage, and actual
-          // wall-clock expiry under FOR SHARE right before COMMIT, and check cancellation so
-          // Postgres rolls back operation creation, generation bump, and attempt reservation atomically.
+          // Final pre-commit guards: acquire FOR SHARE on the build row FIRST, then evaluate
+          // wall-clock expiry via a separate clock_timestamp() query strictly AFTER the lock is held
+          // so lock-wait delays on an unchanged row can never bypass expiry.
           await input.hooksForTests?.beforeReserveCommit?.();
           if (input.buildLease) {
-            const [activeLease] = await tx
-              .select({ id: schema.competitionBuilds.id })
+            const [lockedBuild] = await tx
+              .select({
+                ownerEpoch: schema.competitionBuilds.ownerEpoch,
+                stage: schema.competitionBuilds.stage,
+                leaseExpiresAt: schema.competitionBuilds.leaseExpiresAt,
+              })
               .from(schema.competitionBuilds)
-              .where(
-                and(
-                  eq(schema.competitionBuilds.id, input.buildLease.buildId),
-                  eq(schema.competitionBuilds.ownerEpoch, input.buildLease.ownerEpoch),
-                  eq(schema.competitionBuilds.stage, "authoring"),
-                  gt(schema.competitionBuilds.leaseExpiresAt, sql`clock_timestamp()`),
-                ),
-              )
+              .where(eq(schema.competitionBuilds.id, input.buildLease.buildId))
               .for("share");
-            if (!activeLease) {
+            if (
+              !lockedBuild
+              || lockedBuild.ownerEpoch !== input.buildLease.ownerEpoch
+              || lockedBuild.stage !== "authoring"
+              || !lockedBuild.leaseExpiresAt
+            ) {
+              throw new RoomBuildLeaseLostError(input.buildLease.buildId);
+            }
+            const [clockCheck] = await tx
+              .select({
+                stillValid: sql<boolean>`${lockedBuild.leaseExpiresAt.toISOString()}::timestamptz > clock_timestamp()`,
+              })
+              .from(schema.competitionBuilds)
+              .where(eq(schema.competitionBuilds.id, input.buildLease.buildId));
+            if (!clockCheck?.stillValid) {
               throw new RoomBuildLeaseLostError(input.buildLease.buildId);
             }
           }
@@ -599,18 +636,41 @@ async function generateOneJournaledRoom(
           };
         });
 
-        // Post-COMMIT, pre-dispatch check: if cancellation arrived during COMMIT before any network
-        // request was issued, release the confirmed undispatched reservation and restore prior state.
+        // Post-COMMIT, pre-dispatch guards: if cancellation OR lease/stage loss occurred during
+        // COMMIT before any network request was issued, release the confirmed undispatched
+        // reservation and restore prior operation state.
+        const reservationMeta = {
+          attemptId: reservation.attemptId,
+          operationId: reservation.operation.id,
+          createdOperation: reservation.createdOperation,
+          priorGeneration: reservation.priorGeneration,
+          reservedGeneration: reservation.reservedGeneration,
+        };
         await input.hooksForTests?.afterReserveCommit?.();
         if (input.signal?.aborted) {
-          await releaseUndispatchedReservation({
-            attemptId: reservation.attemptId,
-            operationId: reservation.operation.id,
-            createdOperation: reservation.createdOperation,
-            priorGeneration: reservation.priorGeneration,
-            reservedGeneration: reservation.reservedGeneration,
-          });
+          await releaseUndispatchedReservation(reservationMeta);
           input.signal.throwIfAborted();
+        }
+        if (input.buildLease) {
+          const [postCommitLease] = await db
+            .select({ id: schema.competitionBuilds.id })
+            .from(schema.competitionBuilds)
+            .where(
+              and(
+                eq(schema.competitionBuilds.id, input.buildLease.buildId),
+                eq(schema.competitionBuilds.ownerEpoch, input.buildLease.ownerEpoch),
+                eq(schema.competitionBuilds.stage, "authoring"),
+                gt(schema.competitionBuilds.leaseExpiresAt, sql`clock_timestamp()`),
+              ),
+            );
+          if (!postCommitLease) {
+            await releaseUndispatchedReservation(reservationMeta);
+            throw new RoomBuildLeaseLostError(input.buildLease.buildId);
+          }
+          if (input.signal?.aborted) {
+            await releaseUndispatchedReservation(reservationMeta);
+            input.signal.throwIfAborted();
+          }
         }
 
         storedOperationValues = null;
@@ -629,7 +689,7 @@ async function generateOneJournaledRoom(
         dispatchRequest,
         roomJournal,
         input.signal,
-        true,
+        allowFallback,
         undefined,
         safetyIdentifier,
       );

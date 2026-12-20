@@ -2720,6 +2720,120 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
           ),
       ).toHaveLength(0);
 
+      // F-002 (c): Lease expiring during COMMIT (without aborting signal) MUST release the
+      // undispatched reservation and reject with RoomBuildLeaseLostError before fetch.
+      const postCommitExpiryBuildId = `build-lease-post-commit-exp-${randomUUID().slice(0, 8)}`;
+      await db.insert(schema.competitionBuilds).values({
+        id: postCommitExpiryBuildId,
+        ownerId: "room-owner",
+        requestId: `req-${postCommitExpiryBuildId}`,
+        requestHash: canonicalDigest({ buildId: postCommitExpiryBuildId }),
+        stage: "authoring",
+        ownerEpoch: "post-commit-epoch-1",
+        leaseExpiresAt: new Date(Date.now() + 60_000),
+        input: await storeJson({ kind: "new" }),
+        checkpoint: await storeJson({}),
+      });
+      let postCommitExpiryCalls = 0;
+      globalThis.fetch = Object.assign(
+        async () => {
+          postCommitExpiryCalls++;
+          throw new Error("Post-COMMIT expired lease must never dispatch fetch");
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      await expect(
+        generateBuildRoomBackgrounds(db, {
+          buildId: postCommitExpiryBuildId,
+          ownerId: "room-owner",
+          ownerEpoch: "post-commit-epoch-1",
+          repositoryRoot: competitionRepositoryRoot,
+          backgroundId: "influence/rooms-v1/lobby",
+          design: { ...design, communication: [] },
+          hooksForTests: {
+            afterReserveCommit: async () => {
+              await db
+                .update(schema.competitionBuilds)
+                .set({ leaseExpiresAt: new Date(Date.now() - 5_000) })
+                .where(eq(schema.competitionBuilds.id, postCommitExpiryBuildId));
+            },
+          },
+        }),
+      ).rejects.toBeInstanceOf(RoomBuildLeaseLostError);
+      expect(postCommitExpiryCalls).toBe(0);
+      expect(
+        await db
+          .select({ id: schema.visualRenderOperations.id })
+          .from(schema.visualRenderOperations)
+          .where(
+            and(
+              eq(schema.visualRenderOperations.userId, "room-owner"),
+              eq(schema.visualRenderOperations.operationKey, `puzzler-room:${postCommitExpiryBuildId}:main_arena`),
+            ),
+          ),
+      ).toHaveLength(0);
+
+      // F-002 (d): Waiting on a concurrent FOR UPDATE lock on an UNCHANGED build row past
+      // wall-clock expiry MUST still fail closed after the lock is acquired.
+      const lockWaitBuildId = `build-lease-lock-wait-${randomUUID().slice(0, 8)}`;
+      await db.insert(schema.competitionBuilds).values({
+        id: lockWaitBuildId,
+        ownerId: "room-owner",
+        requestId: `req-${lockWaitBuildId}`,
+        requestHash: canonicalDigest({ buildId: lockWaitBuildId }),
+        stage: "authoring",
+        ownerEpoch: "lock-wait-epoch-1",
+        leaseExpiresAt: new Date(Date.now() + 350),
+        input: await storeJson({ kind: "new" }),
+        checkpoint: await storeJson({}),
+      });
+      let lockWaitCalls = 0;
+      globalThis.fetch = Object.assign(
+        async () => {
+          lockWaitCalls++;
+          throw new Error("Lease expired during FOR SHARE lock wait must never dispatch fetch");
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      let lockerAcquired!: () => void;
+      const lockerReady = new Promise<void>((resolve) => {
+        lockerAcquired = resolve;
+      });
+      const blockerTx = db.transaction(async (tx) => {
+        await tx
+          .select({ id: schema.competitionBuilds.id })
+          .from(schema.competitionBuilds)
+          .where(eq(schema.competitionBuilds.id, lockWaitBuildId))
+          .for("update");
+        lockerAcquired();
+        // Hold lock without modifying the row until wall-clock expiry has elapsed.
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      });
+      await lockerReady;
+      await expect(
+        generateBuildRoomBackgrounds(db, {
+          buildId: lockWaitBuildId,
+          ownerId: "room-owner",
+          ownerEpoch: "lock-wait-epoch-1",
+          repositoryRoot: competitionRepositoryRoot,
+          backgroundId: "influence/rooms-v1/lobby",
+          design: { ...design, communication: [] },
+        }),
+      ).rejects.toBeInstanceOf(RoomBuildLeaseLostError);
+      await blockerTx;
+      expect(lockWaitCalls).toBe(0);
+      expect(
+        await db
+          .select({ id: schema.visualRenderOperations.id })
+          .from(schema.visualRenderOperations)
+          .where(
+            and(
+              eq(schema.visualRenderOperations.userId, "room-owner"),
+              eq(schema.visualRenderOperations.operationKey, `puzzler-room:${lockWaitBuildId}:main_arena`),
+            ),
+          ),
+      ).toHaveLength(0);
+
       // Case 10 (F-003): Cumulative 2-call provider ceiling holds across BOTH multi-provider fallback
       // sequences when both GEMINI_API_KEY and OPENAI_API_KEY are configured:
       // (a) Gen 1 primary 503 + fallback aborted -> resume MUST NOT issue a 3rd call.
@@ -2845,6 +2959,95 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
       expect(modFallbackOutcome.rooms[0]?.asset.id).toBe("main_arena");
       expect(modFallbackOutcome.failures).toEqual([]);
       expect(modFallbackOutcome.calls).toBe(2);
+
+      // Case 10c (F-007): When primary returns an eligible 503 and shutdown cancels the fallback
+      // reservation during COMMIT (2nd afterReserveCommit), cleanup deletes the undispatched fallback
+      // attempt leaving 1 primary attempt; resuming MUST run the permitted fallback directly without
+      // redispatching primary and succeed with exactly 2 cumulative provider calls.
+      const fallbackResumeBuildId = `build-f007-fb-resume-${randomUUID().slice(0, 8)}`;
+      const fallbackResumeAbort = new AbortController();
+      let afterCommitCount = 0;
+      let run1FetchCalls = 0;
+      globalThis.fetch = Object.assign(
+        async () => {
+          run1FetchCalls++;
+          return new Response("Service unavailable", { status: 503 });
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      await expect(
+        generateBuildRoomBackgrounds(db, {
+          buildId: fallbackResumeBuildId,
+          ownerId: "room-owner",
+          repositoryRoot: competitionRepositoryRoot,
+          backgroundId: "influence/rooms-v1/lobby",
+          design: { ...design, communication: [] },
+          signal: fallbackResumeAbort.signal,
+          hooksForTests: {
+            afterReserveCommit: async () => {
+              afterCommitCount++;
+              if (afterCommitCount === 2) {
+                fallbackResumeAbort.abort(new Error("shutdown during fallback COMMIT"));
+              }
+            },
+          },
+        }),
+      ).rejects.toThrow("shutdown during fallback COMMIT");
+      expect(run1FetchCalls).toBe(1);
+      const [fbResumeOp] = await db
+        .select({ id: schema.visualRenderOperations.id, generation: schema.visualRenderOperations.generation })
+        .from(schema.visualRenderOperations)
+        .where(
+          and(
+            eq(schema.visualRenderOperations.userId, "room-owner"),
+            eq(schema.visualRenderOperations.operationKey, `puzzler-room:${fallbackResumeBuildId}:main_arena`),
+          ),
+        );
+      expect(fbResumeOp?.generation).toBe(1);
+      const fbAttemptsAfterCancel = await db
+        .select({ provider: schema.visualRenderAttempts.provider })
+        .from(schema.visualRenderAttempts)
+        .where(eq(schema.visualRenderAttempts.operationId, fbResumeOp!.id));
+      expect(fbAttemptsAfterCancel.map((row) => row.provider)).toEqual(["google"]);
+
+      let run2FetchUrls: string[] = [];
+      globalThis.fetch = Object.assign(
+        async (url: unknown) => {
+          run2FetchUrls.push(String(url));
+          return new Response(
+            JSON.stringify({
+              data: [{ b64_json: validPng.toString("base64") }],
+              usage: {
+                input_tokens: 1000,
+                output_tokens: 2000,
+                input_tokens_details: { text_tokens: 500, image_tokens: 500, cached_tokens: 0 },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json", "x-request-id": "req-fb-resume-2" } },
+          );
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      const fbResumedOutcome = await generateBuildRoomBackgrounds(db, {
+        buildId: fallbackResumeBuildId,
+        ownerId: "room-owner",
+        repositoryRoot: competitionRepositoryRoot,
+        backgroundId: "influence/rooms-v1/lobby",
+        design: { ...design, communication: [] },
+      });
+      expect(run2FetchUrls).toHaveLength(1);
+      expect(run2FetchUrls[0]).toContain("api.openai.com");
+      expect(fbResumedOutcome.rooms).toHaveLength(1);
+      expect(fbResumedOutcome.rooms[0]?.asset.id).toBe("main_arena");
+      expect(fbResumedOutcome.failures).toEqual([]);
+      expect(fbResumedOutcome.calls).toBe(2);
+      expect(fbResumedOutcome.estimatedCostUsd).toBeCloseTo(0.0665, 6);
+      const fbAttemptsAfterResume = await db
+        .select({ provider: schema.visualRenderAttempts.provider, generation: schema.visualRenderAttempts.generation })
+        .from(schema.visualRenderAttempts)
+        .where(eq(schema.visualRenderAttempts.operationId, fbResumeOp!.id));
+      expect(fbAttemptsAfterResume).toHaveLength(2);
+      expect(fbAttemptsAfterResume.map((row) => row.provider).sort()).toEqual(["google", "openai"]);
 
       // Case 11 (F-004): response.text() interruption qualifies for preemption recovery ONLY on
       // non-definitive responses (e.g. HTTP 200), NEVER on definitive HTTP 400 rejections, and an
