@@ -113,6 +113,7 @@ const savedEnv = {
 async function seedCompletedInfluenceGame(
   dbConn: DrizzleDB,
   slugPrefix: string,
+  options?: { extraLines?: number },
 ) {
   const gameId = `${slugPrefix}-${randomUUID().slice(0, 8)}`;
   await dbConn.insert(schema.games).values({
@@ -151,6 +152,10 @@ async function seedCompletedInfluenceGame(
   const lines = [
     { speaker: players[0]!.id, text: "Welcome to the floor, everyone. Let us set the pace." },
     { speaker: players[1]!.id, text: "I hear you clearly. Let us see who holds their nerve." },
+    ...Array.from({ length: options?.extraLines ?? 0 }, (_, idx) => ({
+      speaker: players[idx % players.length]!.id,
+      text: `Extra studio moment ${idx + 1} for sparse selection verification.`,
+    })),
   ];
   for (let i = 0; i < lines.length; i += 1) {
     const seq = i + 1;
@@ -2889,8 +2894,32 @@ describe("Pass A metering, render retry, sparse audio, and retake hardening", ()
     expect(catBefore.scenes.length).toBeGreaterThanOrEqual(2);
     const visualSceneId1 = randomUUID();
     const visualSceneId2 = randomUUID();
-    const plan1 = planVisualScene({ roomId: catBefore.scenes[0]!.roomId, backgroundArtifactId: null, cast: [], roles: {}, allianceGroups: [], cues: [] });
-    const plan2 = planVisualScene({ roomId: catBefore.scenes[1]!.roomId, backgroundArtifactId: null, cast: [], roles: {}, allianceGroups: [], cues: [] });
+    const plan1 = planVisualScene({
+      roomId: catBefore.scenes[0]!.roomId,
+      backgroundArtifactId: null,
+      cast: catBefore.scenes[0]!.participants.map((p) => ({
+        id: p.id,
+        name: p.name,
+        referenceArtifactId: `ref-${p.id}`,
+        performanceInstructions: "",
+      })),
+      roles: catBefore.scenes[0]!.roles,
+      allianceGroups: catBefore.scenes[0]!.allianceGroups,
+      cues: [],
+    });
+    const plan2 = planVisualScene({
+      roomId: catBefore.scenes[1]!.roomId,
+      backgroundArtifactId: null,
+      cast: catBefore.scenes[1]!.participants.map((p) => ({
+        id: p.id,
+        name: p.name,
+        referenceArtifactId: `ref-${p.id}`,
+        performanceInstructions: "",
+      })),
+      roles: catBefore.scenes[1]!.roles,
+      allianceGroups: catBefore.scenes[1]!.allianceGroups,
+      cues: [],
+    });
     await db.insert(schema.visualScenes).values([
       {
         id: visualSceneId1,
@@ -3028,7 +3057,7 @@ describe("Pass A metering, render retry, sparse audio, and retake hardening", ()
   });
 
   test("PR #583 R2 Finding 1: partial sparse audio isolates from inactive failed full backfill, reuses ready clips at zero cost, and publishes cleanly", async () => {
-    const { gameId } = await seedCompletedInfluenceGame(db, "sparse-failed-backfill");
+    const { gameId } = await seedCompletedInfluenceGame(db, "sparse-failed-backfill", { extraLines: 1 });
     const source = await readAudioSource(db, gameId);
     expect(source.lines.length).toBeGreaterThanOrEqual(3);
     const [line0, line1, line2] = [source.lines[0]!, source.lines[1]!, source.lines[2]!];

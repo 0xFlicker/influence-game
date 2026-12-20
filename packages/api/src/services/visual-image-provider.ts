@@ -93,6 +93,7 @@ export interface VisualImageReceipt {
   chargeUncertain: boolean;
   availabilityFailure?: boolean;
   moderationBlocked?: boolean;
+  aborted?: boolean;
   failure?: VisualFailureEvidence;
 }
 export interface VisualImageJournal {
@@ -273,7 +274,7 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(300_000)]) : AbortSignal.timeout(300_000),
     });
   } catch (error) {
-    await journal.finish({ provider, model, requestHash, requestId: null, status: null, elapsedMs: Date.now() - start, usage: null, chargeUncertain: true, availabilityFailure: false, moderationBlocked: false, failure: visualFailureEvidence(error, "transport") });
+    await journal.finish({ provider, model, requestHash, requestId: null, status: null, elapsedMs: Date.now() - start, usage: null, chargeUncertain: true, availabilityFailure: false, moderationBlocked: false, ...(signal?.aborted ? { aborted: true } : {}), failure: visualFailureEvidence(error, "transport") });
     throw new VisualImageFailure(`${provider} image request did not return a response; payment outcome is uncertain`, false);
   }
   const receipt: VisualImageReceipt = { provider, model, requestHash, requestId: response.headers.get("x-request-id"), status: response.status,
@@ -289,6 +290,7 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
     const availability = availabilityFailure(response.status);
     receipt.availabilityFailure = availability;
     receipt.moderationBlocked = false;
+    if (signal?.aborted) receipt.aborted = true;
     receipt.failure = visualFailureEvidence(error, response.ok ? "response" : "http", responseBody);
     receipt.elapsedMs = Date.now() - start;
     await journal.finish(receipt);

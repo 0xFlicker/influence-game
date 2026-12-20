@@ -26,7 +26,7 @@ import { orderProductionRender, readProductionRenderMedia } from "../services/pr
 import { createRenderJob, renderJob } from "../services/render-jobs.js";
 import { renderJobHoldKey, reserveCreditHold } from "../services/credit-metering.js";
 import { readRenderMonitor, parseRenderMonitorQuery } from "../services/render-job-monitor.js";
-import { storeBinary, storeJson, storeText, setPayloadObjectStoreForTests } from "../services/payload-storage.js";
+import { storeBinary, storeFields, storeJson, storeText, setPayloadObjectStoreForTests } from "../services/payload-storage.js";
 import type { PuzzlerSceneSource } from "../services/puzzler/scene-source.js";
 import { ProductionGameMcpReadModel } from "../game-mcp/read-model.js";
 import { ProductionGameMcpJsonRpcServer } from "../game-mcp/server.js";
@@ -1960,8 +1960,9 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
         { preconnect: originalFetch.preconnect },
       );
 
+      const uncertainBuildId = `build-uncertain-fail-${randomUUID().slice(0, 8)}`;
       const uncertainOutcome = await generateBuildRoomBackgrounds(db, {
-        buildId: `build-uncertain-fail-${randomUUID().slice(0, 8)}`,
+        buildId: uncertainBuildId,
         ownerId: "room-owner",
         repositoryRoot: competitionRepositoryRoot,
         backgroundId: "influence/rooms-v1/lobby",
@@ -1975,9 +1976,44 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
       expect(uncertainOutcome.unpricedCalls).toBe(1);
       expect(uncertainOutcome.failures).toHaveLength(1);
 
-      // Case 3 (PR #583 R3 Finding 1): Shutdown abort during a single-room build MUST rethrow
-      // rather than converting cancellation into an optional failure so build-worker does not
-      // mark roomGenerationAttempted = true and permanently skip recovery.
+      // Re-running a non-abort transport failure (signal was NOT aborted) MUST stay fenced
+      // rather than silently retrying an uncertain paid dispatch.
+      let nonAbortRetryCalls = 0;
+      globalThis.fetch = Object.assign(
+        async () => {
+          nonAbortRetryCalls++;
+          throw new Error("Non-abort transport failure must not auto-retry as preemption");
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      const nonAbortRetryOutcome = await generateBuildRoomBackgrounds(db, {
+        buildId: uncertainBuildId,
+        ownerId: "room-owner",
+        repositoryRoot: competitionRepositoryRoot,
+        backgroundId: "influence/rooms-v1/lobby",
+        design: { ...design, communication: [] },
+      });
+      expect(nonAbortRetryCalls).toBe(0);
+      expect(nonAbortRetryOutcome.rooms).toHaveLength(0);
+      expect(nonAbortRetryOutcome.calls).toBe(1);
+      expect(nonAbortRetryOutcome.unpricedCalls).toBe(1);
+      expect(nonAbortRetryOutcome.failures[0]).toContain("needs recovery before another paid request");
+      const [uncertainOp] = await db
+        .select({ generation: schema.visualRenderOperations.generation })
+        .from(schema.visualRenderOperations)
+        .where(
+          and(
+            eq(schema.visualRenderOperations.userId, "room-owner"),
+            eq(schema.visualRenderOperations.operationKey, `puzzler-room:${uncertainBuildId}:main_arena`),
+          ),
+        );
+      expect(uncertainOp?.generation).toBe(1);
+
+      // Case 3 (PR #583 R3 Finding 1 + R5 P1): Shutdown abort during a single-room build MUST
+      // rethrow rather than converting cancellation into an optional failure, AND resuming the
+      // SAME buildId MUST self-heal via bounded preemption recovery (generation 1 -> 2) while
+      // preserving cumulative call/cost/unpriced accounting across both generations.
+      const abortBuildId = `build-abort-${randomUUID().slice(0, 8)}`;
       const abortController = new AbortController();
       globalThis.fetch = Object.assign(
         async () => {
@@ -1988,23 +2024,75 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
       );
       await expect(
         generateBuildRoomBackgrounds(db, {
-          buildId: `build-abort-${randomUUID().slice(0, 8)}`,
+          buildId: abortBuildId,
           ownerId: "room-owner",
           repositoryRoot: competitionRepositoryRoot,
           backgroundId: "influence/rooms-v1/lobby",
           design: { ...design, communication: [] },
+          remainingBudgetUsd: 0.25,
           signal: abortController.signal,
         }),
       ).rejects.toThrow("worker shutdown");
+
+      const validPng = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2m8AAAAASUVORK5CYII=",
+        "base64",
+      );
+      let abortResumedCalls = 0;
+      globalThis.fetch = Object.assign(
+        async () => {
+          abortResumedCalls++;
+          return new Response(
+            JSON.stringify({
+              data: [{ b64_json: validPng.toString("base64") }],
+              usage: {
+                input_tokens: 1000,
+                output_tokens: 2000,
+                input_tokens_details: { text_tokens: 500, image_tokens: 500, cached_tokens: 0 },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json", "x-request-id": "req-abort-recover-2" } },
+          );
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      const abortResumedOutcome = await generateBuildRoomBackgrounds(db, {
+        buildId: abortBuildId,
+        ownerId: "room-owner",
+        repositoryRoot: competitionRepositoryRoot,
+        backgroundId: "influence/rooms-v1/lobby",
+        design: { ...design, communication: [] },
+        remainingBudgetUsd: 0.25,
+      });
+      expect(abortResumedCalls).toBe(1);
+      expect(abortResumedOutcome.rooms).toHaveLength(1);
+      expect(abortResumedOutcome.rooms[0]?.asset.id).toBe("main_arena");
+      expect(abortResumedOutcome.failures).toEqual([]);
+      expect(abortResumedOutcome.calls).toBe(2);
+      expect(abortResumedOutcome.unpricedCalls).toBe(1);
+      expect(abortResumedOutcome.estimatedCostUsd).toBeCloseTo(0.0665, 6);
+      const [abortOp] = await db
+        .select({ id: schema.visualRenderOperations.id, generation: schema.visualRenderOperations.generation })
+        .from(schema.visualRenderOperations)
+        .where(
+          and(
+            eq(schema.visualRenderOperations.userId, "room-owner"),
+            eq(schema.visualRenderOperations.operationKey, `puzzler-room:${abortBuildId}:main_arena`),
+          ),
+        );
+      expect(abortOp?.generation).toBe(2);
+      const abortAttempts = await db
+        .select({ generation: schema.visualRenderAttempts.generation, receipt: schema.visualRenderAttempts.receipt })
+        .from(schema.visualRenderAttempts)
+        .where(eq(schema.visualRenderAttempts.operationId, abortOp!.id));
+      expect(abortAttempts).toHaveLength(2);
+      expect(abortAttempts.find((row) => row.generation === 1)?.receipt?.aborted).toBe(true);
+      expect(abortAttempts.find((row) => row.generation === 2)?.receipt?.chargeUncertain).toBe(false);
 
       // Case 4 (F-006): Late abort occurring AFTER provider image generation resolves (during
       // post-provider metadata/storage) MUST also propagate cancellation instead of returning
       // generated rooms with skipped cost reconciliation.
       const lateAbort = new AbortController();
-      const validPng = Buffer.from(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2m8AAAAASUVORK5CYII=",
-        "base64",
-      );
       globalThis.fetch = Object.assign(
         async () => {
           lateAbort.abort(new Error("late shutdown after provider response"));
@@ -2116,6 +2204,131 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
         kind: "generated",
         jobId: recoveryOps[0]!.id,
       });
+
+      // Case 6 (PR #583 R5 P1 bounded ceiling): When preemption interrupts BOTH generation 1 and
+      // generation 2, a third resume MUST fail closed without advancing to generation 3 or issuing
+      // a third paid provider call, while retaining cumulative attempt accounting.
+      const exhaustedBuildId = `build-preempt-exhausted-${randomUUID().slice(0, 8)}`;
+      for (const pass of [1, 2]) {
+        const preempt = new AbortController();
+        globalThis.fetch = Object.assign(
+          async () => {
+            preempt.abort(new Error(`worker preemption ${pass}`));
+            throw preempt.signal.reason;
+          },
+          { preconnect: originalFetch.preconnect },
+        );
+        await expect(
+          generateBuildRoomBackgrounds(db, {
+            buildId: exhaustedBuildId,
+            ownerId: "room-owner",
+            repositoryRoot: competitionRepositoryRoot,
+            backgroundId: "influence/rooms-v1/lobby",
+            design: { ...design, communication: [] },
+            remainingBudgetUsd: 0.25,
+            signal: preempt.signal,
+          }),
+        ).rejects.toThrow(`worker preemption ${pass}`);
+      }
+      let thirdAttemptCalls = 0;
+      globalThis.fetch = Object.assign(
+        async () => {
+          thirdAttemptCalls++;
+          throw new Error("Bounded preemption ceiling exhausted; third dispatch must not happen");
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      const exhaustedOutcome = await generateBuildRoomBackgrounds(db, {
+        buildId: exhaustedBuildId,
+        ownerId: "room-owner",
+        repositoryRoot: competitionRepositoryRoot,
+        backgroundId: "influence/rooms-v1/lobby",
+        design: { ...design, communication: [] },
+        remainingBudgetUsd: 0.25,
+      });
+      expect(thirdAttemptCalls).toBe(0);
+      expect(exhaustedOutcome.rooms).toHaveLength(0);
+      expect(exhaustedOutcome.calls).toBe(2);
+      expect(exhaustedOutcome.unpricedCalls).toBe(2);
+      expect(exhaustedOutcome.estimatedCostUsd).toBe(0);
+      expect(exhaustedOutcome.failures[0]).toContain("preemption recovery limit exhausted");
+      const [exhaustedOp] = await db
+        .select({ generation: schema.visualRenderOperations.generation })
+        .from(schema.visualRenderOperations)
+        .where(
+          and(
+            eq(schema.visualRenderOperations.userId, "room-owner"),
+            eq(schema.visualRenderOperations.operationKey, `puzzler-room:${exhaustedBuildId}:main_arena`),
+          ),
+        );
+      expect(exhaustedOp?.generation).toBe(2);
+
+      // Case 7 (Hard SIGKILL preemption): An unfinished generation-1 attempt row (receipt = null,
+      // finishedAt = null) left by an abrupt worker crash MUST also self-heal via generation 1 -> 2.
+      const crashBuildId = `build-crash-recover-${randomUUID().slice(0, 8)}`;
+      const crashOpId = randomUUID();
+      await db.insert(schema.visualRenderOperations).values(
+        await storeFields(
+          {
+            id: crashOpId,
+            gameId: null,
+            userId: "room-owner",
+            operationKey: `puzzler-room:${crashBuildId}:main_arena`,
+            inputHash: "crash-input-hash",
+            generation: 1,
+            request: {
+              operation: "edit",
+              background: "opaque",
+              model: "gpt-image-2.6-sunburst",
+              imageModel: "openai:gpt-image-2.6",
+            },
+          },
+          { request: "json-gzip" },
+        ),
+      );
+      await db.insert(schema.visualRenderAttempts).values({
+        id: randomUUID(),
+        operationId: crashOpId,
+        generation: 1,
+        provider: "openai",
+        model: "gpt-image-2.6-sunburst",
+        requestHash: "crash-req-hash",
+        receipt: null,
+        finishedAt: null,
+      });
+      let crashResumedCalls = 0;
+      globalThis.fetch = Object.assign(
+        async () => {
+          crashResumedCalls++;
+          return new Response(
+            JSON.stringify({
+              data: [{ b64_json: validPng.toString("base64") }],
+              usage: {
+                input_tokens: 1000,
+                output_tokens: 2000,
+                input_tokens_details: { text_tokens: 500, image_tokens: 500, cached_tokens: 0 },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json", "x-request-id": "req-crash-recover-2" } },
+          );
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      const crashOutcome = await generateBuildRoomBackgrounds(db, {
+        buildId: crashBuildId,
+        ownerId: "room-owner",
+        repositoryRoot: competitionRepositoryRoot,
+        backgroundId: "influence/rooms-v1/lobby",
+        design: { ...design, communication: [] },
+        remainingBudgetUsd: 0.25,
+      });
+      expect(crashResumedCalls).toBe(1);
+      expect(crashOutcome.rooms).toHaveLength(1);
+      expect(crashOutcome.rooms[0]?.asset.id).toBe("main_arena");
+      expect(crashOutcome.failures).toEqual([]);
+      expect(crashOutcome.calls).toBe(2);
+      expect(crashOutcome.unpricedCalls).toBe(1);
+      expect(crashOutcome.estimatedCostUsd).toBeCloseTo(0.0665, 6);
     } finally {
       globalThis.fetch = originalFetch;
       if (savedGemini === undefined) delete process.env.GEMINI_API_KEY;

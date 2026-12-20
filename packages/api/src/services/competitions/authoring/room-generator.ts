@@ -1,18 +1,18 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, desc, eq } from "drizzle-orm";
 import sharp from "sharp";
 import type { CompetitionBackgroundId } from "@influence/engine/competitions/backgrounds";
 import type { CompetitionMediaAsset } from "@influence/engine/competitions/manifest";
 import { byteDigest } from "@influence/engine/competitions/package-integrity";
 import { schema, type DrizzleDB } from "../../../db";
-import { loadPayloads, storeFields, storePayload, type StoredPayload } from "../../payload-storage";
+import { type Hydrated, loadPayloads, storeFields, storePayload, type StoredPayload } from "../../payload-storage";
 import { assertCompetitionOperator } from "../../puzzler/access";
 import { PuzzlerError } from "../../puzzler/journal";
 import { versionSource } from "../../puzzler/presenters";
 import { resolveUserProviderSafetyId } from "../../provider-safety-id";
 import { stableJson } from "../../stable-hash";
-import { generateVisualImage, visualImageSettings, type VisualImageRequest } from "../../visual-image-provider";
-import { visualImageJournal } from "../../visual-render-journal";
+import { generateVisualImage, savedVisualImageModel, visualImageSettings, type VisualImageRequest } from "../../visual-image-provider";
+import { visualImageJournal, VisualRenderRecoveryRequired } from "../../visual-render-journal";
 import { visualReceiptCostMicrousd } from "../../visual-pricing";
 import { competitionRepositoryRoot } from "../portable-jobs";
 import { readCompetitionBackground, resolveCompetitionBackground } from "./background";
@@ -44,6 +44,34 @@ export interface RoomGenerationOutcome {
 
 const ROOM_WIDTH = 1536;
 const ROOM_HEIGHT = 864;
+const MAX_ROOM_PREEMPTION_GENERATIONS = 2;
+
+type VisualRenderAttemptRow = Hydrated<typeof schema.visualRenderAttempts.$inferSelect>;
+
+function isCompletedRoomAttempt(entry: Pick<VisualRenderAttemptRow, "image" | "receipt">): boolean {
+  return entry.image !== null && entry.receipt !== null && !entry.receipt.failure && !entry.receipt.chargeUncertain;
+}
+
+function isInterruptedRoomAttempt(
+  entry: Pick<VisualRenderAttemptRow, "image" | "localization" | "receipt" | "reconciliation">,
+): boolean {
+  if (entry.image !== null || entry.localization !== null || entry.reconciliation !== null) {
+    return false;
+  }
+  // Worker crashed/preempted after journal.begin() committed before journal.finish() ran.
+  if (entry.receipt === null) {
+    return true;
+  }
+  // Graceful shutdown / in-flight abort recorded when the caller's AbortSignal fired.
+  if (entry.receipt.aborted === true) {
+    return true;
+  }
+  return Boolean(
+    entry.receipt.chargeUncertain
+      && !entry.receipt.moderationBlocked
+      && entry.receipt.failure?.name === "AbortError",
+  );
+}
 
 /**
  * Derive bounded custom rooms from the frozen CompetitionDesign:
@@ -177,6 +205,7 @@ async function generateOneJournaledRoom(
     referenceBytes: Uint8Array;
     metadata?: Record<string, unknown>;
     canDispatch?: () => boolean;
+    allowPreemptionRecovery?: boolean;
     signal?: AbortSignal;
   },
 ): Promise<StoredRoomAsset | null> {
@@ -203,8 +232,8 @@ async function generateOneJournaledRoom(
   };
   const inputHash = sha256Hex(stableJson(savedRequest));
 
-  // Check for an already-completed journaled room asset BEFORE enforcing any soft budget gate
-  // or inserting a new operation row, so preemption recovery always reclaims paid work.
+  // Check for an already-completed journaled room asset across all generations BEFORE enforcing
+  // any soft budget gate or inserting a new operation row, so preemption recovery always reclaims paid work.
   let [operation] = await loadPayloads(
     db.select().from(schema.visualRenderOperations).where(
       and(
@@ -213,25 +242,27 @@ async function generateOneJournaledRoom(
       ),
     ),
   );
-  const prior = operation
+  let allAttempts = operation
     ? await loadPayloads(
-        db.select().from(schema.visualRenderAttempts).where(
-          and(
-            eq(schema.visualRenderAttempts.operationId, operation.id),
-            eq(schema.visualRenderAttempts.generation, operation.generation),
+        db
+          .select()
+          .from(schema.visualRenderAttempts)
+          .where(eq(schema.visualRenderAttempts.operationId, operation.id))
+          .orderBy(
+            desc(schema.visualRenderAttempts.generation),
+            desc(schema.visualRenderAttempts.createdAt),
+            desc(schema.visualRenderAttempts.id),
           ),
-        ),
       )
     : [];
-  const completed = prior.find(
-    entry => entry.image !== null && entry.receipt !== null && !entry.receipt.failure && !entry.receipt.chargeUncertain,
-  );
+  const completed = allAttempts.find(isCompletedRoomAttempt);
 
   let bytes: Buffer;
 
   if (completed?.image && completed.receipt && operation) {
     bytes = Buffer.from(completed.image);
   } else {
+    input.signal?.throwIfAborted();
     if (input.canDispatch && !input.canDispatch()) {
       return null;
     }
@@ -258,17 +289,115 @@ async function generateOneJournaledRoom(
         ),
       );
       if (!operation) throw new Error("Visual render operation could not be reserved for Puzzler room");
+      allAttempts = await loadPayloads(
+        db
+          .select()
+          .from(schema.visualRenderAttempts)
+          .where(eq(schema.visualRenderAttempts.operationId, operation.id))
+          .orderBy(
+            desc(schema.visualRenderAttempts.generation),
+            desc(schema.visualRenderAttempts.createdAt),
+            desc(schema.visualRenderAttempts.id),
+          ),
+      );
     }
-    const safetyIdentifier = await resolveUserProviderSafetyId(db, input.ownerId);
-    const result = await generateVisualImage(
-      request,
-      visualImageJournal(db, operation),
-      input.signal,
-      true,
-      undefined,
-      safetyIdentifier,
-    );
-    bytes = Buffer.from(result.image);
+
+    let recoveredBytes: Buffer | null = null;
+    if (allAttempts.length > 0) {
+      const targetOperationId = operation.id;
+      const recovery = await db.transaction(async (tx) => {
+        const [locked] = await loadPayloads(
+          tx
+            .select()
+            .from(schema.visualRenderOperations)
+            .where(eq(schema.visualRenderOperations.id, targetOperationId))
+            .for("update"),
+        );
+        if (!locked) {
+          throw new Error("Visual render operation disappeared before preemption recovery");
+        }
+        // Re-check attempts under the operation row lock so a late completion is reclaimed
+        // instead of advancing generation or issuing a duplicate paid dispatch.
+        const lockedAttempts = await loadPayloads(
+          tx
+            .select()
+            .from(schema.visualRenderAttempts)
+            .where(eq(schema.visualRenderAttempts.operationId, locked.id))
+            .orderBy(
+              desc(schema.visualRenderAttempts.generation),
+              desc(schema.visualRenderAttempts.createdAt),
+              desc(schema.visualRenderAttempts.id),
+            ),
+        );
+        const lockedCompleted = lockedAttempts.find(isCompletedRoomAttempt);
+        if (lockedCompleted?.image && lockedCompleted.receipt) {
+          return { operation: locked, recoveredBytes: Buffer.from(lockedCompleted.image) };
+        }
+        const lockedCurrent = lockedAttempts.filter(entry => entry.generation === locked.generation);
+        if (lockedCurrent.length === 0) {
+          return { operation: locked, recoveredBytes: null };
+        }
+        input.signal?.throwIfAborted();
+        const hasInterruptedAttempt = lockedCurrent.some(isInterruptedRoomAttempt);
+        const hasReconciliation = lockedCurrent.some(entry => entry.reconciliation !== null);
+        if (
+          input.allowPreemptionRecovery
+          && hasInterruptedAttempt
+          && !hasReconciliation
+          && locked.generation < MAX_ROOM_PREEMPTION_GENERATIONS
+        ) {
+          const [advanced] = await loadPayloads(
+            tx
+              .update(schema.visualRenderOperations)
+              .set({ generation: locked.generation + 1 })
+              .where(
+                and(
+                  eq(schema.visualRenderOperations.id, locked.id),
+                  eq(schema.visualRenderOperations.generation, locked.generation),
+                ),
+              )
+              .returning(),
+          );
+          if (!advanced) {
+            throw new Error("Visual render operation generation changed during preemption recovery");
+          }
+          return { operation: advanced, recoveredBytes: null };
+        }
+        throw new VisualRenderRecoveryRequired(
+          locked.id,
+          hasInterruptedAttempt
+            ? "Visual room preemption recovery limit exhausted; retain attempt for reconciliation"
+            : "Visual room rendering needs recovery before another paid request",
+        );
+      });
+      operation = recovery.operation;
+      recoveredBytes = recovery.recoveredBytes;
+    }
+
+    if (recoveredBytes) {
+      bytes = recoveredBytes;
+    } else {
+      input.signal?.throwIfAborted();
+      const savedModel = savedVisualImageModel(operation.request);
+      const dispatchRequest: VisualImageRequest = savedModel
+        ? { ...request, imageModel: savedModel }
+        : request;
+      const beforeDispatch = input.signal
+        ? async () => {
+            input.signal?.throwIfAborted();
+          }
+        : undefined;
+      const safetyIdentifier = await resolveUserProviderSafetyId(db, input.ownerId);
+      const result = await generateVisualImage(
+        dispatchRequest,
+        visualImageJournal(db, operation, beforeDispatch),
+        input.signal,
+        true,
+        undefined,
+        safetyIdentifier,
+      );
+      bytes = Buffer.from(result.image);
+    }
   }
 
   const imageMeta = await sharp(bytes).metadata();
@@ -365,6 +494,7 @@ export async function generateBuildRoomBackgrounds(
         referenceBytes: stock.bytes,
         metadata: { buildId: input.buildId, roomId: room.id, roomLabel: room.label },
         canDispatch: () => input.remainingBudgetUsd === undefined || outcome.estimatedCostUsd < input.remainingBudgetUsd,
+        allowPreemptionRecovery: true,
         signal: input.signal,
       });
       input.signal?.throwIfAborted();
