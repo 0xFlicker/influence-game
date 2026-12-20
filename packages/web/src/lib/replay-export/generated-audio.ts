@@ -1,7 +1,7 @@
 import type { PublishedAudioTrack } from "@influence/engine/audio-track";
 import type { ProductionRecording } from "@influence/engine/production-moments/recordings";
 import type { PresentationMoment } from "./presentation";
-import type { CachedAsset } from "./assets";
+import { runWithConcurrency, type CachedAsset } from "./assets";
 import type { ExportCue } from "./cues";
 import { resolveExportCueIR, withCanonicalIR } from "./presentation-ir";
 
@@ -67,7 +67,7 @@ export function attachCueRecording(
 export async function attachGeneratedAudio(input: {
   source: readonly PresentationMoment[]; selectedIds: readonly string[]; publication: PublishedAudioTrack | null;
   hash: (text: string) => string | Promise<string>;
-  asset: (clip: PublishedAudioTrack["clips"][number]) => Promise<CachedAsset>;
+  asset: (clip: PublishedAudioTrack["clips"][number], signal?: AbortSignal) => Promise<CachedAsset>;
   signal?: AbortSignal; frozen?: readonly ProductionRecording[];
   concurrency?: number;
 }) {
@@ -97,31 +97,24 @@ export async function attachGeneratedAudio(input: {
   }
   const results: Array<{ asset: CachedAsset; task: AudioBindingTask } | undefined> = new Array(tasks.length);
   if (tasks.length > 0) {
-    const workerCount = Math.min(clampConcurrency(input.concurrency), tasks.length);
-    let nextIndex = 0;
-    let failed = false;
-    const worker = async () => {
-      while (!failed) {
-        input.signal?.throwIfAborted();
-        const taskIndex = nextIndex++;
-        if (taskIndex >= tasks.length) return;
-        const task = tasks[taskIndex]!;
+    await runWithConcurrency(
+      tasks,
+      clampConcurrency(input.concurrency),
+      async (task, taskIndex, workerSignal) => {
         const { cue, identity, clip } = task;
         if (await input.hash(cue.speech?.recordingText ?? identity.text) !== clip.textHash) {
-          failed = true;
           throw new Error("Generated audio text or speaker changed");
         }
-        input.signal?.throwIfAborted();
-        const asset = await input.asset(clip);
-        input.signal?.throwIfAborted();
+        workerSignal.throwIfAborted();
+        const asset = await input.asset(clip, workerSignal);
+        workerSignal.throwIfAborted();
         if (asset.sha256 !== clip.sha256 || asset.mediaType !== "audio" || !asset.durationMs) {
-          failed = true;
           throw new Error("Generated audio failed integrity validation");
         }
         results[taskIndex] = { asset, task };
-      }
-    };
-    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+      },
+      input.signal,
+    );
   }
   const boundBySourceIndex = new Map<number, { asset: CachedAsset; task: AudioBindingTask }>();
   for (const item of results) {

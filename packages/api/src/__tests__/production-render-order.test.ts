@@ -12,15 +12,25 @@ import {readFile} from "node:fs/promises";
 import {readJson,setPayloadObjectStoreForTests,storeImage,type PayloadObjectStore} from "../services/payload-storage";
 import {testPayloadStore} from "./payload-test-store";
 import {previewAudioTrack,queueAudioBackfill,runAudioTrack} from "../services/audio-tracks";
-import {readAudioPublication} from "../services/audio-publication";
+import {readAudioPublication,readPublishedAudioBytes,resolveEligiblePublishedAudioVersions} from "../services/audio-publication";
 import {createRenderJob,queueRenderJob,renderExecutionToken,renderJob} from "../services/render-jobs";
 import {
+  CLAIM_INLINE_MEDIA_LIMIT,
   clearRenderMediaIndexCache,
+  MAX_RENDER_MEDIA_PRESIGN_BATCH,
   MAX_RENDER_PREPARE_ATTEMPTS,
   prepareRenderOrderJob,
+  presignProductionRenderMedia,
   registerLocalRenderPrepareDispatcher,
   RENDER_PREPARE_LEASE_MS,
+  resolveProductionRenderMediaIndex,
+  sweepStalePreparingRenderJobs,
 } from "../services/production-render-order";
+import {acceptVisualScene,prepareVisualScene,storeVisualArtifact} from "../services/visual-scene-store";
+import {planVisualScene} from "@influence/engine/visual-scene-plan";
+import {Phase} from "@influence/engine";
+import {sql} from "drizzle-orm";
+import sharp from "sharp";
 import {dispatchRenderJobs} from "../services/render-job-dispatch";
 import {parseAsyncJobEnvelope} from "../services/async-job-runner";
 import {setCloudJobTransportForTests} from "../services/cloud-job-dispatcher";
@@ -46,10 +56,10 @@ beforeEach(async()=> {
 afterEach(()=>{setRenderObjectStorageForTests(undefined);for(const [k,v] of Object.entries(saved))if(v===undefined)delete process.env[k];else process.env[k]=v;});
 const root=()=>`/api/admin/production/games/${f.influence.id}`;
 function request(path:string,body?:unknown,bearer=token) {return app.request(path,{method:body===undefined?"GET":"POST",headers:{Authorization:`Bearer ${bearer}`,"Content-Type":"application/json"},...(body!==undefined?{body:JSON.stringify(body)}:{})});}
-async function frozen() {
+async function frozen(momentIds: string[] = [f.influence.speechId]) {
   const page=await (await request(`${root()}/source?audience=public&thinking=on&limit=256`)).json() as {snapshot:unknown};
-  return freezeProductionSelection(db,f.influence.id,{snapshot:page.snapshot,audience:"public",thinking:true,selection:{mode:"ids",thinking:true,ids:[f.influence.speechId]},
-    expectedMomentIds:[f.influence.speechId],settings,copy:{},recordings:[]});
+  return freezeProductionSelection(db,f.influence.id,{snapshot:page.snapshot,audience:"public",thinking:true,selection:{mode:"ids",thinking:true,ids:momentIds},
+    expectedMomentIds:momentIds,settings,copy:{},recordings:[]});
 }
 test("localhost orders and retries use native source identity; competing workers claim exactly once",async()=> {
   const descriptor=await frozen(),local:RenderExecution={environment:"development",mode:"local",network:"direct",configDigest:execution.configDigest};
@@ -119,7 +129,7 @@ test("assigned selection worker gets private frozen source and only referenced m
   const [seat]=await db.select().from(schema.gamePlayers).where(eq(schema.gamePlayers.gameId,f.influence.id)).limit(1);
   const avatarPath=`/api/agent-profiles/images/${avatarRef.sha256}`;
   await db.update(schema.gamePlayers).set({persona:JSON.stringify({...JSON.parse(seat!.persona),avatarUrl:avatarPath})}).where(eq(schema.gamePlayers.id,seat!.id));
-  const descriptor=await frozen(),job=await (await request(`${root()}/render-orders`,{descriptor,requestKey:"media",files:[]})).json() as {id:string};
+  const descriptor=await frozen([f.influence.roomSpeechId]),job=await (await request(`${root()}/render-orders`,{descriptor,requestKey:"media",files:[]})).json() as {id:string};
   const row=await renderJob(db,job.id),bearer=renderExecutionToken(row.id,row.executionId);
   const claim=await request(`/api/internal/renders/${job.id}/claim`,{workerId:"assigned",executionId:row.executionId,rendererDigest:row.rendererDigest},bearer);
   expect(claim.status).toBe(200);const value=await claim.json() as {input?:unknown;inputDownload?:unknown};expect(value.input).toBeUndefined();expect(value.inputDownload).toBeDefined();
@@ -408,6 +418,333 @@ test("R37: prepareRenderOrderJob prunes audio.clips to selected moments and excl
     expect((await request(`/api/internal/renders/${job.id}/media?path=${encodeURIComponent(selectedClip!.url)}`, undefined, bearer)).status).toBe(200);
     expect((await request(`/api/internal/renders/${job.id}/media?path=${encodeURIComponent(unselectedClip!.url)}`, undefined, bearer)).status).toBe(404);
   } finally {
+    if (prevQueue === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+    else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueue;
+  }
+});
+
+test("R37 (F-006): same-game selective cut excludes unselected visual scenes from claim, /media-urls, and /media", async () => {
+  const prevQueue = process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+  delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+  clearRenderMediaIndexCache();
+  const spyStore: PayloadObjectStore = {
+    putIfAbsent: (key, bytes, contentType) => testPayloadStore.putIfAbsent(key, bytes, contentType),
+    get: (key) => testPayloadStore.get(key),
+    presignDownload: async (key, options) => ({
+      url: `https://s3.isolation.invalid/${encodeURIComponent(key)}`,
+      expiresInSeconds: options.expiresInSeconds ?? 900,
+    }),
+  };
+  setPayloadObjectStoreForTests(spyStore);
+  try {
+    // Seed a SECOND distinct visual scene (scene B) and lobby message in the SAME Influence game.
+    const [assets] = await db.select().from(schema.visualGameAssets).where(eq(schema.visualGameAssets.gameId, f.influence.id));
+    const pngB = await sharp({ create: { width: 32, height: 32, channels: 4, background: "#334455" } }).png().toBuffer();
+    const artifactB = await storeVisualArtifact(db, f.influence.id, pngB);
+    const existingTranscripts = await db.select({ entrySequence: schema.transcripts.entrySequence }).from(schema.transcripts).where(eq(schema.transcripts.gameId, f.influence.id));
+    const nextEntrySeq = Math.max(0, ...existingTranscripts.map((t) => t.entrySequence ?? 0)) + 1;
+    const planB = planVisualScene({ roomId: "tribunal", backgroundArtifactId: artifactB, cast: assets!.cast.slice(0, 2) });
+    const plannedB = await prepareVisualScene(db, { gameId: f.influence.id, boundarySequence: 1, afterDialogueSequence: nextEntrySeq - 1, plan: planB });
+    const anchorsB = plannedB.plan.cast.map((member, index) => ({
+      playerId: member.id,
+      label: index + 1,
+      confidence: "clear" as const,
+      head: { x: 0.25 + index * 0.35, y: 0.3, width: 0.1, height: 0.15 },
+    }));
+    const sceneB = await acceptVisualScene(db, {
+      sceneId: plannedB.id,
+      planHash: plannedB.planHash,
+      imageArtifactId: artifactB,
+      anchors: anchorsB,
+      verifiedParticipantIds: plannedB.plan.cast.map(m => m.id),
+    });
+    const atlas = assets!.cast[0]!.id;
+    await db.insert(schema.transcripts).values({
+      gameId: f.influence.id,
+      round: 1,
+      phase: Phase.ACCUSATION,
+      scope: "public",
+      fromPlayerId: atlas,
+      speakerPlayerId: atlas,
+      entrySequence: nextEntrySeq,
+      captureVersion: 1,
+      audiencePlayerIds: [],
+      firstDurableEventSequence: 1,
+      safeContext: { version: 1, visualScene: { id: sceneB.id, roomId: "tribunal" } },
+      text: "Scene B should not leak into a Scene A selective cut.",
+      thinking: null,
+      timestamp: Date.now(),
+    });
+
+    // Freeze a cut selecting ONLY roomSpeechId (bound to scene A, NOT scene B).
+    const descriptor = await frozen([f.influence.roomSpeechId]);
+    const orderRes = await request(`${root()}/render-orders`, { descriptor, requestKey: "r37-scene-isolation", files: [] });
+    expect(orderRes.status).toBe(202);
+    const job = (await orderRes.json()) as { id: string };
+    const row = await renderJob(db, job.id);
+    const input = await readJson(row.input!);
+    if (!("preparation" in input)) throw new Error("Missing preparation");
+    const visual = input.preparation.source.visual as { scenes: Array<{ id: string; imageUrl: string }> };
+    const sceneAEntry = visual.scenes.find((s) => s.id === f.influence.sceneId)!;
+    const sceneBEntry = visual.scenes.find((s) => s.id === sceneB.id)!;
+    expect(sceneAEntry).toBeDefined();
+    expect(sceneBEntry).toBeDefined();
+    expect(sceneAEntry.imageUrl).not.toBe(sceneBEntry.imageUrl);
+
+    const bearer = renderExecutionToken(row.id, row.executionId);
+    const claimRes = await request(
+      `/api/internal/renders/${job.id}/claim`,
+      { workerId: "scene-iso-worker", executionId: row.executionId, rendererDigest: row.rendererDigest },
+      bearer,
+    );
+    expect(claimRes.status).toBe(200);
+    const claimBody = (await claimRes.json()) as { mediaDownloads?: Record<string, { url?: string }> };
+    // Scene A is included in claim downloads; Scene B is strictly absent.
+    expect(claimBody.mediaDownloads?.[sceneAEntry.imageUrl]?.url).toStartWith("https://s3.isolation.invalid/");
+    expect(claimBody.mediaDownloads?.[sceneBEntry.imageUrl]).toBeUndefined();
+
+    // POST /media-urls and GET /media allow Scene A (200) and reject Scene B (404).
+    expect((await request(`/api/internal/renders/${job.id}/media-urls`, { paths: [sceneAEntry.imageUrl] }, bearer)).status).toBe(200);
+    expect((await request(`/api/internal/renders/${job.id}/media-urls`, { paths: [sceneBEntry.imageUrl] }, bearer)).status).toBe(404);
+    expect((await request(`/api/internal/renders/${job.id}/media?path=${encodeURIComponent(sceneAEntry.imageUrl)}`, undefined, bearer)).status).toBe(200);
+    expect((await request(`/api/internal/renders/${job.id}/media?path=${encodeURIComponent(sceneBEntry.imageUrl)}`, undefined, bearer)).status).toBe(404);
+  } finally {
+    setPayloadObjectStoreForTests(testPayloadStore);
+    clearRenderMediaIndexCache();
+    if (prevQueue === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+    else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueue;
+  }
+});
+
+test("R37 (F-007): direct audio signing enforces identical recipe sourceHash, audience, and thinking eligibility as proxy delivery", async () => {
+  const prevQueue = process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+  delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+  clearRenderMediaIndexCache();
+  const spyStore: PayloadObjectStore = {
+    putIfAbsent: (key, bytes, contentType) => testPayloadStore.putIfAbsent(key, bytes, contentType),
+    get: (key) => testPayloadStore.get(key),
+    presignDownload: async (key, options) => ({
+      url: `https://s3.audio-parity.invalid/${encodeURIComponent(key)}`,
+      expiresInSeconds: options.expiresInSeconds ?? 900,
+    }),
+  };
+  setPayloadObjectStoreForTests(spyStore);
+  try {
+    const preview = await previewAudioTrack(db, f.influence.id);
+    const trackId = await queueAudioBackfill(db, f.influence.id, f.producer.userId, preview.previewHash, { isProducer: true });
+    const mp3Bytes = await readFile(new URL("../../../web/public/visual/werewolf/opening-v1/door-effects.mp3", import.meta.url));
+    await runAudioTrack(db, async () => ({ bytes: mp3Bytes, evidence: { fixture: true } }), undefined, trackId);
+
+    const fullAudio = await readAudioPublication(db, f.influence.id, "public", true, true);
+    const speechClip = fullAudio!.clips.find((c) => c.momentId === f.influence.speechId)!;
+    const thoughtClip = fullAudio!.clips.find((c) => c.momentId === f.influence.thoughtId)!;
+    expect(speechClip).toBeDefined();
+    expect(thoughtClip).toBeDefined();
+
+    // 1. Thinking clip exclusion parity: thinking=false rejects both proxy and direct eligibility!
+    expect(await readPublishedAudioBytes(db, f.influence.id, thoughtClip.versionId, "public", false, true)).toBeNull();
+    expect((await resolveEligiblePublishedAudioVersions(db, f.influence.id, [thoughtClip.versionId], "public", false, true)).size).toBe(0);
+    // Audience mismatch parity: Influence clips are never eligible for "mystery" audience.
+    expect(await readPublishedAudioBytes(db, f.influence.id, speechClip.versionId, "mystery", false, true)).toBeNull();
+    expect((await resolveEligiblePublishedAudioVersions(db, f.influence.id, [speechClip.versionId], "mystery", false, true)).size).toBe(0);
+
+    // 2. Historical recipe sourceHash mismatch parity between direct signing and proxy.
+    const page = await (await request(`${root()}/source?audience=public&thinking=on&limit=256`)).json() as { snapshot: unknown };
+    const descriptor = await freezeProductionSelection(db, f.influence.id, {
+      snapshot: page.snapshot,
+      audience: "public",
+      thinking: true,
+      selection: { mode: "ids", thinking: true, ids: [f.influence.speechId] },
+      expectedMomentIds: [f.influence.speechId],
+      settings,
+      copy: {},
+      recordings: [{
+        momentId: speechClip.momentId,
+        messageId: speechClip.momentId,
+        speakerId: speechClip.speakerId,
+        textHash: speechClip.textHash,
+        sha256: speechClip.sha256,
+        durationMs: speechClip.durationMs,
+        versionId: speechClip.versionId,
+      }],
+    });
+    const orderRes = await request(`${root()}/render-orders`, { descriptor, requestKey: "r37-audio-parity", files: [] });
+    expect(orderRes.status).toBe(202);
+    const job = (await orderRes.json()) as { id: string };
+    const row = await renderJob(db, job.id);
+    const index = (await resolveProductionRenderMediaIndex(row.input!))!;
+
+    // While valid, direct signing returns a presigned URL.
+    const beforeMutate = await presignProductionRenderMedia(db, index, [speechClip.url]);
+    expect(beforeMutate[speechClip.url]?.url).toStartWith("https://s3.audio-parity.invalid/");
+
+    // Corrupt clip sourceHash (simulating historical recipe drift): BOTH proxy and direct signing reject it!
+    const [versionRow] = await db.select({ clipId: schema.gameAudioVersions.clipId }).from(schema.gameAudioVersions).where(eq(schema.gameAudioVersions.id, speechClip.versionId));
+    await db.update(schema.gameAudioClips).set({ sourceHash: "stale-mismatch-hash" }).where(eq(schema.gameAudioClips.id, versionRow!.clipId));
+
+    expect(await readPublishedAudioBytes(db, f.influence.id, speechClip.versionId, "public", true, true)).toBeNull();
+    const afterMutate = await presignProductionRenderMedia(db, index, [speechClip.url]);
+    expect(afterMutate[speechClip.url]).toBeUndefined();
+  } finally {
+    setPayloadObjectStoreForTests(testPayloadStore);
+    clearRenderMediaIndexCache();
+    if (prevQueue === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+    else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueue;
+  }
+});
+
+test("R37 (F-008 & F-009): expired preparing leases cannot renew or finalize, live exhausted leases are not prematurely failed, and fresh unclaimed jobs are never swept stale", async () => {
+  const prevQueue = process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+  process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = "https://sqs.us-west-1.amazonaws.com/123456789012/r37-lease-test";
+  setCloudJobTransportForTests({
+    async send() {
+      return { messageId: "msg-lease" };
+    },
+  });
+  let putCount = 0;
+  const spyStore: PayloadObjectStore = {
+    putIfAbsent: async (key, bytes, contentType) => {
+      putCount++;
+      return testPayloadStore.putIfAbsent(key, bytes, contentType);
+    },
+    get: (key) => testPayloadStore.get(key),
+  };
+  setPayloadObjectStoreForTests(spyStore);
+  try {
+    const descriptor = await frozen();
+    // 1. F-009: Fresh unclaimed preparing job (both ISO updatedAt and Postgres now()::text space-separated format)
+    //    must NOT be treated as stale seconds after admission.
+    const freshRes = await request(`${root()}/render-orders`, { descriptor, requestKey: "r37-fresh-unclaimed", files: [] });
+    expect(freshRes.status).toBe(202);
+    const freshJob = (await freshRes.json()) as { id: string };
+    const freshRow = await renderJob(db, freshJob.id);
+    expect(freshRow.updatedAt).toContain("T"); // Explicitly ISO-8601 on insert
+    expect(await sweepStalePreparingRenderJobs(db, new Date(Date.now() + 2000))).toEqual({ requeued: [], failed: [] });
+
+    // Even if a legacy/manual row used PostgreSQL's `now()::text` space separator, timestamptz cast prevents false stale detection!
+    await db.update(schema.renderJobs).set({ updatedAt: sql`now()::text` }).where(eq(schema.renderJobs.id, freshJob.id));
+    expect(await sweepStalePreparingRenderJobs(db, new Date(Date.now() + 2000))).toEqual({ requeued: [], failed: [] });
+
+    // 2. F-008: Paused worker returning after its lease expires (before any sweep or second worker runs)
+    //    cannot store row.input, cannot renew its lease, and cannot finalize the job.
+    putCount = 0;
+    const pausedOutcome = await prepareRenderOrderJob(db, freshJob.id, {
+      leaseMs: 60,
+      heartbeatIntervalMs: 5000,
+      beforeStore: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 140));
+      },
+    });
+    expect(pausedOutcome).toEqual({ outcome: "idle" });
+    expect(putCount).toBe(0);
+    const afterExpiredPause = await renderJob(db, freshJob.id);
+    expect(afterExpiredPause.state).toBe("preparing");
+    expect(afterExpiredPause.input).toBeNull();
+
+    // 3. F-008: A live lease on attempt === MAX_RENDER_PREPARE_ATTEMPTS must NOT be failed by a concurrent caller
+    //    while its lease has not expired.
+    await db.update(schema.renderJobs).set({
+      attempt: MAX_RENDER_PREPARE_ATTEMPTS,
+      workerId: "prepare:still-alive",
+      leaseHash: "live-lease-hash",
+      leaseExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+    }).where(eq(schema.renderJobs.id, freshJob.id));
+    expect(await prepareRenderOrderJob(db, freshJob.id)).toEqual({ outcome: "idle" });
+    expect((await renderJob(db, freshJob.id)).state).toBe("preparing");
+
+    // Once that final attempt lease actually expires, a caller atomically fails closed.
+    await db.update(schema.renderJobs).set({
+      leaseExpiresAt: new Date(Date.now() - 5_000).toISOString(),
+    }).where(eq(schema.renderJobs.id, freshJob.id));
+    expect(await prepareRenderOrderJob(db, freshJob.id)).toEqual({ outcome: "failed", failure: "prepare_attempts_exhausted" });
+    expect((await renderJob(db, freshJob.id)).state).toBe("failed");
+  } finally {
+    setCloudJobTransportForTests(null);
+    setPayloadObjectStoreForTests(testPayloadStore);
+    if (prevQueue === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+    else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueue;
+  }
+});
+
+test("R37 (F-010): large manifests keep /claim bounded and resolve presigned URLs via chunked POST /media-urls", async () => {
+  const prevQueue = process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+  delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+  clearRenderMediaIndexCache();
+  let presignCalls = 0;
+  const spyStore: PayloadObjectStore = {
+    putIfAbsent: (key, bytes, contentType) => testPayloadStore.putIfAbsent(key, bytes, contentType),
+    get: (key) => testPayloadStore.get(key),
+    presignDownload: async (key, options) => {
+      presignCalls++;
+      return {
+        url: `https://s3.large-manifest.invalid/${encodeURIComponent(key)}`,
+        expiresInSeconds: options.expiresInSeconds ?? 900,
+      };
+    },
+  };
+  setPayloadObjectStoreForTests(spyStore);
+  try {
+    const descriptor = await frozen([f.influence.roomSpeechId]);
+    const orderRes = await request(`${root()}/render-orders`, { descriptor, requestKey: "r37-large-claim", files: [] });
+    expect(orderRes.status).toBe(202);
+    const job = (await orderRes.json()) as { id: string };
+    const row = await renderJob(db, job.id);
+    const input = await readJson(row.input!);
+    if (!("preparation" in input)) throw new Error("Missing preparation");
+
+    // Inject 225 synthetic authorized agent image assets (> CLAIM_INLINE_MEDIA_LIMIT = 64) into the cached media index
+    // and insert matching agentContentAssets rows to verify bounded claim + chunked /media-urls continuation.
+    const pngBytes = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=",
+      "base64",
+    );
+    const syntheticPaths: string[] = [];
+    const assetRows: Array<typeof schema.agentContentAssets.$inferInsert> = [];
+    for (let i = 0; i < CLAIM_INLINE_MEDIA_LIMIT + 161; i++) {
+      const ref = await storeImage(Buffer.concat([pngBytes, Buffer.from([i & 0xff, (i >> 8) & 0xff])]));
+      assetRows.push({ hash: ref.sha256, bytes: ref, isPublic: false });
+      syntheticPaths.push(`/api/agent-profiles/images/${ref.sha256}`);
+    }
+    await db.insert(schema.agentContentAssets).values(assetRows);
+
+    const mediaIndex = (await resolveProductionRenderMediaIndex(row.input!, input))!;
+    const mutableAllowed = mediaIndex.allowed as Set<string>;
+    for (const path of syntheticPaths) mutableAllowed.add(path);
+
+    const bearer = renderExecutionToken(row.id, row.executionId);
+    presignCalls = 0;
+    const claimRes = await request(
+      `/api/internal/renders/${job.id}/claim`,
+      { workerId: "large-manifest-worker", executionId: row.executionId, rendererDigest: row.rendererDigest },
+      bearer,
+    );
+    expect(claimRes.status).toBe(200);
+    const claimBody = (await claimRes.json()) as {
+      mediaDownloads?: Record<string, { url?: string }>;
+      mediaDownloadsTruncated?: boolean;
+    };
+    expect(claimBody.mediaDownloadsTruncated).toBe(true);
+    expect(claimBody.mediaDownloads).toEqual({});
+    expect(presignCalls).toBe(0); // /claim performed ZERO unbounded signing
+
+    // Over-limit batch (> MAX_RENDER_MEDIA_PRESIGN_BATCH) is rejected 400.
+    const tooMany = Array.from({ length: MAX_RENDER_MEDIA_PRESIGN_BATCH + 1 }, (_, i) => syntheticPaths[i % syntheticPaths.length]!);
+    expect((await request(`/api/internal/renders/${job.id}/media-urls`, { paths: tooMany }, bearer)).status).toBe(400);
+
+    // Bounded chunked resolution (200 + 25) succeeds and signs all 225 paths cleanly.
+    const chunk1Res = await request(`/api/internal/renders/${job.id}/media-urls`, { paths: syntheticPaths.slice(0, 200) }, bearer);
+    expect(chunk1Res.status).toBe(200);
+    const chunk1 = (await chunk1Res.json()) as { downloads: Record<string, { url?: string }> };
+    expect(Object.keys(chunk1.downloads)).toHaveLength(200);
+
+    const chunk2Res = await request(`/api/internal/renders/${job.id}/media-urls`, { paths: syntheticPaths.slice(200) }, bearer);
+    expect(chunk2Res.status).toBe(200);
+    const chunk2 = (await chunk2Res.json()) as { downloads: Record<string, { url?: string }> };
+    expect(Object.keys(chunk2.downloads)).toHaveLength(syntheticPaths.length - 200);
+    expect(presignCalls).toBe(syntheticPaths.length);
+  } finally {
+    setPayloadObjectStoreForTests(testPayloadStore);
+    clearRenderMediaIndexCache();
     if (prevQueue === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
     else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueue;
   }

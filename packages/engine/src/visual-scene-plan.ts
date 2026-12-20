@@ -1,4 +1,4 @@
-import { VISUAL_ROOMS, type PerformanceCue, type VisualRoomId } from "./visual-mode";
+import { VISUAL_ROOMS, visualRoomDefinition, type PerformanceCue, type VisualRoomId } from "./visual-mode";
 
 export interface VisualCastMember {
   id: string;
@@ -128,18 +128,17 @@ export function sameVisualArrangement(left: VisualScenePlan, right: VisualSceneP
 }
 
 function orderedPlacementsByRoomSections(plan: VisualScenePlan): VisualPlacement[][] {
-  const currentSections = VISUAL_ROOMS[plan.roomId].sections;
-  const knownSectionIds = new Set(currentSections.map((section) => section.id));
+  const versionedSections = visualRoomDefinition(plan.roomId, plan.roomVersion).sections;
+  const knownSectionIds = new Set(versionedSections.map((section) => section.id));
   const buckets: VisualPlacement[][] = [];
-  for (const section of currentSections) {
+  for (const section of versionedSections) {
     const members = plan.placements.filter((placement) => placement.sectionId === section.id);
     if (members.length) buckets.push(members);
   }
-  // Preserve historical persisted plans whose section IDs predate a room version bump
-  // (e.g., v1 Tribunal scenes with "address" / "listeners" placements).
-  const legacySections = [...new Set(plan.placements.map((placement) => placement.sectionId).filter((id) => !knownSectionIds.has(id)))];
-  for (const legacySectionId of legacySections) {
-    const members = plan.placements.filter((placement) => placement.sectionId === legacySectionId);
+  // Preserve any additional legacy section IDs in deterministic placement order.
+  const extraSections = [...new Set(plan.placements.map((placement) => placement.sectionId).filter((id) => !knownSectionIds.has(id)))];
+  for (const sectionId of extraSections) {
+    const members = plan.placements.filter((placement) => placement.sectionId === sectionId);
     if (members.length) buckets.push(members);
   }
   return buckets;

@@ -86,17 +86,33 @@ async function readTrackPublication(db: Pick<DrizzleDB,"select">, gameId: string
       url: `${producer ? "/api/admin/production/games" : "/api/games"}/${encodeURIComponent(gameId)}/audio/${row.version.id}?audience=${audience}&thinking=${thinking ? "on" : "off"}` }];
   }) };
 }
+export interface EligiblePublishedAudioVersion {
+  versionId: string;
+  audio: typeof schema.gameAudioVersions.$inferSelect["audio"];
+  durationMs: number;
+}
+
 /**
- * Producer access is granted by the calling route's current-role check, never a request flag.
- * Resolves the exact clip via indexed SQL without fetching or parsing the full track manifest
- * or querying game transcripts on every clip byte request.
- * Producers may audition any valid immutable version for the game/audience (including non-active
- * candidate retakes and historically pinned versions); public viewers only receive published active versions.
+ * Shared publication eligibility authority for both proxy byte streaming (`readPublishedAudioBytes`)
+ * and direct S3 presigning (`presignProductionRenderMedia`). Enforces game visibility, audience,
+ * thinking scope, track manifest presence, active version / ready frontier (for public viewers),
+ * and immutable recipe `sourceHash` integrity.
  */
-export async function readPublishedAudioBytes(db: DrizzleDB, gameId: string, versionId: string, audience: ProductionAudience, thinking: boolean, producer = false) {
-  if (audience === "mystery" && thinking) return null;
-  const [row] = await db
+export async function resolveEligiblePublishedAudioVersions(
+  db: Pick<DrizzleDB, "select">,
+  gameId: string,
+  versionIds: readonly string[],
+  audience: ProductionAudience,
+  thinking: boolean,
+  producer = false,
+): Promise<Map<string, EligiblePublishedAudioVersion>> {
+  const result = new Map<string, EligiblePublishedAudioVersion>();
+  if (versionIds.length === 0 || (audience === "mystery" && thinking)) return result;
+  const uniqueVersionIds = [...new Set(versionIds)];
+  const rows = await db
     .select({
+      versionId: schema.gameAudioVersions.id,
+      durationMs: schema.gameAudioVersions.durationMs,
       game: {
         id: schema.games.id,
         gameKind: schema.games.gameKind,
@@ -121,44 +137,72 @@ export async function readPublishedAudioBytes(db: DrizzleDB, gameId: string, ver
     .innerJoin(schema.gameAudioTracks, eq(schema.gameAudioClips.trackId, schema.gameAudioTracks.id))
     .innerJoin(schema.games, eq(schema.gameAudioTracks.gameId, schema.games.id))
     .where(and(
-      eq(schema.gameAudioVersions.id, versionId),
+      inArray(schema.gameAudioVersions.id, uniqueVersionIds),
       or(eq(schema.games.id, gameId), eq(schema.games.slug, gameId)),
-    ))
-    .limit(1);
-  if (!row) return null;
-  if (row.game.gameKind === "puzzler") {
-    if (!producer) return null;
-    if ((audience !== "public" && audience !== "omniscient") || (audience === "public" && thinking)) return null;
-  } else {
-    if (!isViewerGame(producer ? { ...row.game, hiddenAt: null } : row.game)) return null;
-    if (row.game.gameKind === "werewolf" ? audience === "public" : audience !== "public") return null;
-  }
-  if (!row.trackManifest) return null;
-  if (!producer) {
-    if (row.trackMode !== "live" && row.trackStatus !== "ready" && row.trackCoverage !== "partial") return null;
-    if (row.clipActiveVersionId !== versionId) return null;
-  }
+    ));
 
-  const authRecipeRef = row.versionRecipe ?? row.clipRecipe;
-  let meta = clipAuthMetaCache.get(authRecipeRef.sha256);
-  if (!meta) {
-    const recipe = await readJson(authRecipeRef);
-    meta = {
-      eventSequence: recipe.eventSequence,
-      audiences: recipe.audiences,
-      context: recipe.context,
-      sourceHash: audioSourceHash(recipe),
-    };
-    clipAuthMetaCache.set(authRecipeRef.sha256, meta, row.game.id);
-  }
-  if (meta.sourceHash !== row.clipSourceHash) return null;
-  if (!producer) {
-    const frontier = row.trackCoverage === "partial" ? row.trackThroughEventSequence : row.trackReadyEventSequence;
-    if (meta.eventSequence > frontier) return null;
-  }
-  if (!meta.audiences.includes(audience)) return null;
-  if (!thinking && meta.context.endsWith("thinking")) return null;
-  return readPayload(row.audio);
+  const candidates = rows.filter(row => {
+    if (row.game.gameKind === "puzzler") {
+      if (!producer) return false;
+      if ((audience !== "public" && audience !== "omniscient") || (audience === "public" && thinking)) return false;
+    } else {
+      if (!isViewerGame(producer ? { ...row.game, hiddenAt: null } : row.game)) return false;
+      if (row.game.gameKind === "werewolf" ? audience === "public" : audience !== "public") return false;
+    }
+    if (!row.trackManifest) return false;
+    if (!producer) {
+      if (row.trackMode !== "live" && row.trackStatus !== "ready" && row.trackCoverage !== "partial") return false;
+      if (row.clipActiveVersionId !== row.versionId) return false;
+    }
+    return true;
+  });
+
+  // Load uncached clip recipes with bounded concurrency to preserve recipe/audience/thinking parity.
+  const concurrency = Math.min(16, candidates.length);
+  let cursor = 0;
+  await Promise.all(Array.from({ length: concurrency }, async () => {
+    while (cursor < candidates.length) {
+      const row = candidates[cursor++]!;
+      const authRecipeRef = row.versionRecipe ?? row.clipRecipe;
+      let meta = clipAuthMetaCache.get(authRecipeRef.sha256);
+      if (!meta) {
+        const recipe = await readJson(authRecipeRef);
+        meta = {
+          eventSequence: recipe.eventSequence,
+          audiences: recipe.audiences,
+          context: recipe.context,
+          sourceHash: audioSourceHash(recipe),
+        };
+        clipAuthMetaCache.set(authRecipeRef.sha256, meta, row.game.id);
+      }
+      if (meta.sourceHash !== row.clipSourceHash) continue;
+      if (!producer) {
+        const frontier = row.trackCoverage === "partial" ? row.trackThroughEventSequence : row.trackReadyEventSequence;
+        if (meta.eventSequence > frontier) continue;
+      }
+      if (!meta.audiences.includes(audience)) continue;
+      if (!thinking && meta.context.endsWith("thinking")) continue;
+      result.set(row.versionId, {
+        versionId: row.versionId,
+        audio: row.audio,
+        durationMs: row.durationMs,
+      });
+    }
+  }));
+  return result;
+}
+
+/**
+ * Producer access is granted by the calling route's current-role check, never a request flag.
+ * Resolves the exact clip via indexed SQL without fetching or parsing the full track manifest
+ * or querying game transcripts on every clip byte request.
+ * Producers may audition any valid immutable version for the game/audience (including non-active
+ * candidate retakes and historically pinned versions); public viewers only receive published active versions.
+ */
+export async function readPublishedAudioBytes(db: DrizzleDB, gameId: string, versionId: string, audience: ProductionAudience, thinking: boolean, producer = false) {
+  const eligible = await resolveEligiblePublishedAudioVersions(db, gameId, [versionId], audience, thinking, producer);
+  const match = eligible.get(versionId);
+  return match ? readPayload(match.audio) : null;
 }
 /** Single HTTP byte ranges support movie scrubbing. Unsatisfiable ranges are explicit. */
 export function audioRange(range: string | undefined, length: number): { start: number; end: number } | null {

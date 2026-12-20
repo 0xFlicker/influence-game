@@ -1,8 +1,19 @@
 import { test, expect } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { bundlePath, fetchReplay, parseStaticImageDimensions, ReplayAssets, sha256 } from "./assets";
+import {
+  bundlePath,
+  fetchReplay,
+  hasValidAudioContainerHeader,
+  parseStaticImageDimensions,
+  ReplayAssets,
+  runWithConcurrency,
+  sha256,
+  snapshotStageArt,
+} from "./assets";
+import { attachGeneratedAudio } from "./generated-audio";
+import { workerMediaFetch } from "./worker-media-fetch";
 import {influenceOpening} from "../../app/games/[slug]/components/influence-opening";
 test("bundle paths cannot escape into arbitrary local files", () => {
   for (const path of ["../secret", "/etc/passwd", "."])
@@ -111,12 +122,16 @@ test("fetchReplay sends POST JSON bodies to the API origin and refuses redirects
   }
 });
 
-test("parseStaticImageDimensions reads PNG, JPEG, and WebP headers and skips animated PNG/WebP", () => {
+test("parseStaticImageDimensions reads complete PNG, JPEG, and WebP containers and rejects truncated or animated payloads", async () => {
   const png1x1 = Buffer.from(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=",
     "base64",
   );
   expect(parseStaticImageDimensions(png1x1)).toEqual({ width: 1, height: 1 });
+  // Truncated 24-byte PNG (incomplete IHDR, no IDAT/IEND) must return null and fall back to ffprobe.
+  expect(parseStaticImageDimensions(png1x1.subarray(0, 24))).toBeNull();
+  // PNG missing IEND must return null.
+  expect(parseStaticImageDimensions(png1x1.subarray(0, png1x1.length - 12))).toBeNull();
 
   // Synthetic APNG carrying acTL before IDAT must return null (falls back to ffprobe).
   const apng = Buffer.concat([
@@ -126,7 +141,7 @@ test("parseStaticImageDimensions reads PNG, JPEG, and WebP headers and skips ani
   ]);
   expect(parseStaticImageDimensions(apng)).toBeNull();
 
-  // Minimal JPEG with SOF0 (width=320, height=180)
+  // Complete JPEG with SOF0 (width=320, height=180), SOS scan payload, and EOI.
   const jpeg = Buffer.from([
     0xff, 0xd8,
     0xff, 0xe0, 0x00, 0x04, 0x00, 0x00,
@@ -134,37 +149,84 @@ test("parseStaticImageDimensions reads PNG, JPEG, and WebP headers and skips ani
     0x00, 0xb4, // height 180
     0x01, 0x40, // width 320
     0x01, 0x01, 0x11, 0x00,
+    0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00,
+    0xaa, 0xbb, 0xcc,
     0xff, 0xd9,
   ]);
   expect(parseStaticImageDimensions(jpeg)).toEqual({ width: 320, height: 180 });
+  // Truncated JPEG missing SOS/EOI must return null.
+  expect(parseStaticImageDimensions(jpeg.subarray(0, 21))).toBeNull();
+  expect(parseStaticImageDimensions(jpeg.subarray(0, jpeg.length - 2))).toBeNull();
 
-  // WebP VP8X static vs animated
-  const webpStatic = Buffer.alloc(30);
+  // WebP VP8X static (with complete RIFF size + VP8L bitstream chunk) vs truncated/animated WebP.
+  const vp8lPayload = Buffer.from([0x2f, 0x00, 0x00, 0x00, 0x00, 0x00]); // 6-byte VP8L payload
+  const webpStatic = Buffer.alloc(30 + 8 + vp8lPayload.length);
   webpStatic.write("RIFF", 0, "ascii");
+  webpStatic.writeUInt32LE(webpStatic.length - 8, 4);
   webpStatic.write("WEBP", 8, "ascii");
   webpStatic.write("VP8X", 12, "ascii");
+  webpStatic.writeUInt32LE(10, 16);
   webpStatic[20] = 0x10; // alpha only, no animation
   webpStatic[24] = 0x7f; webpStatic[25] = 0x02; webpStatic[26] = 0x00; // width = 640 (639 + 1)
   webpStatic[27] = 0x67; webpStatic[28] = 0x01; webpStatic[29] = 0x00; // height = 360 (359 + 1)
+  webpStatic.write("VP8L", 30, "ascii");
+  webpStatic.writeUInt32LE(vp8lPayload.length, 34);
+  vp8lPayload.copy(webpStatic, 38);
   expect(parseStaticImageDimensions(webpStatic)).toEqual({ width: 640, height: 360 });
+
+  // Truncated WebP (missing bitstream chunk or shorter than RIFF length) must return null.
+  expect(parseStaticImageDimensions(webpStatic.subarray(0, 30))).toBeNull();
+  expect(parseStaticImageDimensions(webpStatic.subarray(0, webpStatic.length - 2))).toBeNull();
 
   const webpAnimated = Buffer.from(webpStatic);
   webpAnimated[20] = 0x02; // ANIM bit set
   expect(parseStaticImageDimensions(webpAnimated)).toBeNull();
+
+  // Real bundled repo media files still take the pure-TS fast paths.
+  const realPng = await readFile(new URL("../../../public/logo.png", import.meta.url));
+  const realPngDims = parseStaticImageDimensions(realPng);
+  expect(realPngDims).not.toBeNull();
+  expect(realPngDims!.width).toBeGreaterThan(0);
+  const realMp3 = await readFile(new URL("../../../public/visual/werewolf/opening-v1/door-effects.mp3", import.meta.url));
+  expect(hasValidAudioContainerHeader(realMp3)).toBe(true);
 });
 
-test("ReplayAssets.cache trusts verified audio metadata, parses static images without ffprobe, and prefetches concurrently", async () => {
+test("ReplayAssets.cache trusts verified complete audio, rejects truncated matching-hash containers via ffprobe, and prefetches concurrently", async () => {
   const dir = await mkdtemp(join(tmpdir(), "replay-assets-r37-"));
   const pngBytes = Buffer.from(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=",
     "base64",
   );
-  const audioBytes = Buffer.concat([
-    // Valid ID3v2.3 header (tagSize = 0) + MPEG1 Layer3 128kbps 44.1kHz frame sync header + payload bytes
-    Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xfb, 0x90, 0x00]),
-    Buffer.alloc(32, 0x55),
-  ]);
+  // Real bundled MP3 file so complete frame sync & length checks pass cleanly.
+  const audioBytes = await readFile(new URL("../../../public/visual/werewolf/opening-v1/door-effects.mp3", import.meta.url));
   const audioHash = sha256(audioBytes);
+  // Truncated ID3v2 header + 4 arbitrary non-MPEG bytes (must NOT pass hasValidAudioContainerHeader).
+  const truncatedId3 = Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xde, 0xad, 0xbe, 0xef]);
+  // Truncated RIFF WAVE header claiming 1000 bytes of data with none present.
+  const truncatedWav = Buffer.alloc(44);
+  truncatedWav.write("RIFF", 0, "ascii");
+  truncatedWav.writeUInt32LE(1036, 4);
+  truncatedWav.write("WAVE", 8, "ascii");
+  truncatedWav.write("fmt ", 12, "ascii");
+  truncatedWav.writeUInt32LE(16, 16);
+  truncatedWav.writeUInt16LE(1, 20);
+  truncatedWav.writeUInt16LE(1, 22);
+  truncatedWav.writeUInt32LE(24000, 24);
+  truncatedWav.writeUInt16LE(2, 32);
+  truncatedWav.write("data", 36, "ascii");
+  truncatedWav.writeUInt32LE(1000, 40);
+  // Truncated 24-byte PNG & 30-byte WebP.
+  const truncatedPng = pngBytes.subarray(0, 24);
+  const truncatedWebp = Buffer.alloc(30);
+  truncatedWebp.write("RIFF", 0, "ascii");
+  truncatedWebp.writeUInt32LE(200, 4);
+  truncatedWebp.write("WEBP", 8, "ascii");
+  truncatedWebp.write("VP8X", 12, "ascii");
+  truncatedWebp.writeUInt32LE(10, 16);
+
+  expect(hasValidAudioContainerHeader(truncatedId3)).toBe(false);
+  expect(hasValidAudioContainerHeader(truncatedWav)).toBe(false);
+
   const garbageAudioBytes = Buffer.from("not-valid-audio-bytes");
   const garbageAudioHash = sha256(garbageAudioBytes);
   let activeFetches = 0;
@@ -179,6 +241,18 @@ test("ReplayAssets.cache trusts verified audio metadata, parses static images wi
     if (url.pathname === "/api/audio/corrupt-container") {
       return new Response(garbageAudioBytes, { status: 200, headers: { "Content-Type": "audio/mpeg" } });
     }
+    if (url.pathname === "/api/audio/truncated-id3") {
+      return new Response(truncatedId3, { status: 200, headers: { "Content-Type": "audio/mpeg" } });
+    }
+    if (url.pathname === "/api/audio/truncated-wav") {
+      return new Response(truncatedWav, { status: 200, headers: { "Content-Type": "audio/wav" } });
+    }
+    if (url.pathname === "/api/img/truncated-png") {
+      return new Response(truncatedPng, { status: 200, headers: { "Content-Type": "image/png" } });
+    }
+    if (url.pathname === "/api/img/truncated-webp") {
+      return new Response(truncatedWebp, { status: 200, headers: { "Content-Type": "image/webp" } });
+    }
     if (url.pathname.startsWith("/api/audio/")) {
       return new Response(audioBytes, { status: 200, headers: { "Content-Type": "audio/mpeg" } });
     }
@@ -188,7 +262,7 @@ test("ReplayAssets.cache trusts verified audio metadata, parses static images wi
   try {
     const assets = new ReplayAssets(dir, dir, new URL("http://127.0.0.1:3000"), AbortSignal.timeout(10000), undefined, fetcher);
 
-    // Verified audio metadata with valid container header succeeds without ffprobe and fails closed on hash mismatch.
+    // Verified audio metadata with valid container stream succeeds without ffprobe and fails closed on hash mismatch.
     const audioKey = await assets.cache("/api/audio/v1", false, { sha256: audioHash, durationMs: 2450 });
     expect(assets.table[audioKey]).toEqual({
       path: `assets/${audioHash}`,
@@ -199,10 +273,18 @@ test("ReplayAssets.cache trusts verified audio metadata, parses static images wi
     await expect(
       assets.cache("/api/audio/v2", false, { sha256: "0".repeat(64), durationMs: 2450 }),
     ).rejects.toThrow("Generated audio failed integrity validation");
-    // Unrecognized container bytes even with matching hash fall back to ffprobe and fail closed.
+    // Unrecognized or truncated container bytes EVEN WITH MATCHING HASH fall back to ffprobe and fail closed.
     await expect(
       assets.cache("/api/audio/corrupt-container", false, { sha256: garbageAudioHash, durationMs: 2450 }),
     ).rejects.toThrow();
+    await expect(
+      assets.cache("/api/audio/truncated-id3", false, { sha256: sha256(truncatedId3), durationMs: 2450 }),
+    ).rejects.toThrow();
+    await expect(
+      assets.cache("/api/audio/truncated-wav", false, { sha256: sha256(truncatedWav), durationMs: 2450 }),
+    ).rejects.toThrow();
+    await expect(assets.cache("/api/img/truncated-png")).rejects.toThrow();
+    await expect(assets.cache("/api/img/truncated-webp")).rejects.toThrow();
 
     // Static PNGs prefetch concurrently without ffprobe.
     await assets.prefetch(["/api/img/1", "/api/img/2", "/api/img/3", "/api/img/4", "/api/img/5"], 5);
@@ -217,4 +299,186 @@ test("ReplayAssets.cache trusts verified audio metadata, parses static images wi
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("snapshotStageArt creates independent immutable copies whose digests survive subsequent public edits", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "replay-stage-art-immutable-"));
+  const publicDir = join(dir, "public");
+  const bundleDir = join(dir, "bundle");
+  try {
+    for (const sub of ["avatars/personas", "visual", "house-highlights"]) {
+      await mkdir(join(publicDir, sub), { recursive: true });
+    }
+    const originalLogo = Buffer.from("original-logo-bytes-v1");
+    const originalPersona = Buffer.from("original-persona-bytes-v1");
+    await writeFile(join(publicDir, "logo.png"), originalLogo);
+    await writeFile(join(publicDir, "avatars/personas/p1.png"), originalPersona);
+    await writeFile(join(publicDir, "visual/bg.png"), Buffer.from("bg-v1"));
+    await writeFile(join(publicDir, "house-highlights/card.png"), Buffer.from("card-v1"));
+
+    const snapshot = await snapshotStageArt(publicDir, bundleDir);
+    expect(snapshot["static/logo.png"]).toBe(sha256(originalLogo));
+    expect(snapshot["static/avatars/personas/p1.png"]).toBe(sha256(originalPersona));
+
+    // Mutate source files in-place inside publicDir -> saved bundle copies must remain unchanged!
+    await writeFile(join(publicDir, "logo.png"), Buffer.from("MUTATED-IN-PLACE-LOGO"));
+    await writeFile(join(publicDir, "avatars/personas/p1.png"), Buffer.from("MUTATED-IN-PLACE-PERSONA"));
+
+    const frozenLogo = await readFile(join(bundleDir, "static/logo.png"));
+    const frozenPersona = await readFile(join(bundleDir, "static/avatars/personas/p1.png"));
+    expect(frozenLogo).toEqual(originalLogo);
+    expect(sha256(frozenLogo)).toBe(snapshot["static/logo.png"]);
+    expect(frozenPersona).toEqual(originalPersona);
+    expect(sha256(frozenPersona)).toBe(snapshot["static/avatars/personas/p1.png"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("runWithConcurrency and attachGeneratedAudio cancel and await active sibling workers before rejecting", async () => {
+  let siblingSettled = false;
+  let siblingSawAbort = false;
+  let startedCount = 0;
+
+  await expect(
+    runWithConcurrency([0, 1, 2, 3], 2, async (item, _index, workerSignal) => {
+      startedCount++;
+      if (item === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        throw new Error("worker-0-boom");
+      }
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          siblingSettled = true;
+          resolve();
+        }, 60);
+        workerSignal.addEventListener("abort", () => {
+          siblingSawAbort = true;
+          setTimeout(() => {
+            clearTimeout(timer);
+            siblingSettled = true;
+            resolve();
+          }, 25);
+        }, { once: true });
+      });
+    }),
+  ).rejects.toThrow("worker-0-boom");
+
+  // Sibling MUST have completely settled BEFORE runWithConcurrency rejected, and items 2..3 must never start.
+  expect(siblingSettled).toBe(true);
+  expect(siblingSawAbort).toBe(true);
+  expect(startedCount).toBe(2);
+
+  // Verify attachGeneratedAudio obeys the same completion discipline.
+  let audioSiblingDone = false;
+  let audioSiblingAborted = false;
+  const makeMoment = (id: string) => ({
+    id,
+    segments: [{
+      momentId: id,
+      label: id,
+      music: null,
+      source: { kind: "puzzler" as const, momentId: id, ordinal: 0 },
+      timing: { key: id, kind: "speech" as const, baseDurationMs: 1000, speech: null, thinking: null },
+      speech: { messageId: id, speakerId: "p1", speaker: "P1", text: `Line ${id}` },
+      picture: {
+        kind: "puzzler" as const,
+        gameId: "g1",
+        moment: {
+          id,
+          ordinal: 0,
+          scene: { kind: "conversation" as const, title: "T" },
+          speech: {
+            speakerId: "p1",
+            previousSpeakerId: null,
+            channelKind: "lobby" as const,
+            participants: ["p1"],
+            text: `Line ${id}`,
+            addressedPlayerId: null,
+            replyToPlayerId: null,
+          },
+        },
+        seats: [],
+        boardMode: "auto" as const,
+      },
+    }],
+  });
+  await expect(
+    attachGeneratedAudio({
+      source: [makeMoment("m1"), makeMoment("m2")],
+      selectedIds: ["m1", "m2"],
+      publication: {
+        id: "t1",
+        clips: [
+          { momentId: "m1", speakerId: "p1", textHash: sha256("Line m1"), versionId: "v1", sha256: "a".repeat(64), durationMs: 1000, url: "/api/a1" },
+          { momentId: "m2", speakerId: "p1", textHash: sha256("Line m2"), versionId: "v2", sha256: "b".repeat(64), durationMs: 1000, url: "/api/a2" },
+        ],
+      },
+      hash: sha256,
+      concurrency: 2,
+      asset: async (clip, workerSignal) => {
+        if (clip.momentId === "m1") {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          throw new Error("clip-m1-failed");
+        }
+        await new Promise<void>((resolve) => {
+          workerSignal?.addEventListener("abort", () => {
+            audioSiblingAborted = true;
+            setTimeout(() => {
+              audioSiblingDone = true;
+              resolve();
+            }, 25);
+          }, { once: true });
+        });
+        return { path: "assets/x", sha256: clip.sha256, mediaType: "audio", durationMs: 1000 };
+      },
+    }),
+  ).rejects.toThrow("clip-m1-failed");
+  expect(audioSiblingAborted).toBe(true);
+  expect(audioSiblingDone).toBe(true);
+});
+
+test("workerMediaFetch resolves large capability URL batches in chunks of 200 via POST /media-urls and propagates request signals", async () => {
+  const batchSizes: number[] = [];
+  const directHits: string[] = [];
+  let sawSignalAbortedOnFetch = false;
+
+  const mockFetcher = Object.assign(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/api/internal/renders/job-1/media-urls" && init?.method === "POST") {
+      const parsed = JSON.parse(String(init.body)) as { paths: string[] };
+      batchSizes.push(parsed.paths.length);
+      const downloads = Object.fromEntries(
+        parsed.paths.map((p, idx) => [p, { url: `https://s3.mock.invalid/${batchSizes.length}/${idx}`, contentType: "audio/mpeg" }]),
+      );
+      return Response.json({ downloads });
+    }
+    if (url.origin === "https://s3.mock.invalid") {
+      if (init?.signal?.aborted) sawSignalAbortedOnFetch = true;
+      directHits.push(url.pathname);
+      return new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { "Content-Type": "audio/mpeg" } });
+    }
+    return new Response("Not found", { status: 404 });
+  }, { preconnect: fetch.preconnect });
+
+  const jobAbort = new AbortController();
+  const scopedFetch = workerMediaFetch(
+    new URL("http://127.0.0.1:3001"),
+    "job-1",
+    "a".repeat(64),
+    jobAbort.signal,
+    undefined,
+    mockFetcher,
+    {},
+  );
+  const paths = Array.from({ length: 245 }, (_, i) => `/api/admin/production/games/g1/audio/v-${i}?audience=public&thinking=off`);
+  await scopedFetch.prefetchUrls!(paths);
+  expect(batchSizes).toEqual([200, 45]);
+
+  // Subsequent fetch uses the resolved direct S3 URL and preserves caller-supplied init.signal.
+  const callAbort = new AbortController();
+  callAbort.abort();
+  await scopedFetch("http://127.0.0.1:3001/api/admin/production/games/g1/audio/v-0?audience=public&thinking=off", { signal: callAbort.signal });
+  expect(directHits).toEqual(["/1/0"]);
+  expect(sawSignalAbortedOnFetch).toBe(true);
 });

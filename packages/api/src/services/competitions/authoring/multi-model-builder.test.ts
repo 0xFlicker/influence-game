@@ -1315,4 +1315,143 @@ test("synthesizeFromSchema preserves required values beyond depth 8 and terminat
     const value = synthesizeFromSchema(mutualRecursionSchema, strategy, rng);
     expect(() => validateValue(mutualRecursionSchema, value)).not.toThrow();
   }
+
+  // Overlapping recursive allOf tree definitions (same ref and distinct mutually overlapping trees) must terminate without exponential blowup.
+  const sameRefRecursiveTrees = {
+    allOf: [{ $ref: "#/$defs/tree" }, { $ref: "#/$defs/tree" }],
+    $defs: {
+      tree: {
+        type: "object",
+        properties: {
+          left: { $ref: "#/$defs/tree" },
+          right: { $ref: "#/$defs/tree" },
+        },
+        additionalProperties: false,
+      },
+    },
+  };
+  expect(() => assertConcreteSchema(sameRefRecursiveTrees)).not.toThrow();
+  for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
+    const started = performance.now();
+    const value = synthesizeFromSchema(sameRefRecursiveTrees, strategy, rng);
+    expect(performance.now() - started).toBeLessThan(250);
+    expect(() => validateValue(sameRefRecursiveTrees, value)).not.toThrow();
+  }
+
+  const overlappingRecursiveTrees = {
+    allOf: [{ $ref: "#/$defs/treeA" }, { $ref: "#/$defs/treeB" }],
+    $defs: {
+      treeA: {
+        type: "object",
+        properties: {
+          tag: { const: "ok" },
+          left: { $ref: "#/$defs/treeA" },
+          right: { $ref: "#/$defs/treeA" },
+        },
+        required: ["tag"],
+        additionalProperties: false,
+      },
+      treeB: {
+        type: "object",
+        properties: {
+          tag: { type: "string" },
+          left: { $ref: "#/$defs/treeB" },
+          right: { $ref: "#/$defs/treeB" },
+        },
+        required: ["tag"],
+        additionalProperties: false,
+      },
+    },
+  };
+  expect(() => assertConcreteSchema(overlappingRecursiveTrees)).not.toThrow();
+  for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
+    const started = performance.now();
+    const value = synthesizeFromSchema(overlappingRecursiveTrees, strategy, rng);
+    expect(performance.now() - started).toBeLessThan(250);
+    expect(() => validateValue(overlappingRecursiveTrees, value)).not.toThrow();
+  }
+
+  // Recursive anyOf/oneOf with enclosing description metadata or enclosing type constraint must preserve variant $ref termination.
+  const describedRecursiveUnion = {
+    $ref: "#/$defs/node",
+    $defs: {
+      node: {
+        type: "object",
+        properties: {
+          next: {
+            description: "Next linked node or terminal leaf",
+            anyOf: [{ const: "leaf" }, { $ref: "#/$defs/node" }],
+          },
+        },
+        required: ["next"],
+        additionalProperties: false,
+      },
+    },
+  };
+  expect(() => assertConcreteSchema(describedRecursiveUnion)).not.toThrow();
+  for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
+    const value = synthesizeFromSchema(describedRecursiveUnion, strategy, rng);
+    expect(() => validateValue(describedRecursiveUnion, value)).not.toThrow();
+  }
+
+  const constrainedRecursiveUnion = {
+    $ref: "#/$defs/node",
+    $defs: {
+      node: {
+        type: "object",
+        properties: {
+          kind: { const: "branch" },
+          next: {
+            required: ["kind"],
+            anyOf: [
+              {
+                type: "object",
+                properties: { kind: { const: "leaf" } },
+                required: ["kind"],
+                additionalProperties: false,
+              },
+              { $ref: "#/$defs/node" },
+            ],
+          },
+        },
+        required: ["kind", "next"],
+        additionalProperties: false,
+      },
+    },
+  };
+  expect(() => assertConcreteSchema(constrainedRecursiveUnion)).not.toThrow();
+  for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
+    const started = performance.now();
+    const value = synthesizeFromSchema(constrainedRecursiveUnion, strategy, rng);
+    expect(performance.now() - started).toBeLessThan(250);
+    expect(() => validateValue(constrainedRecursiveUnion, value)).not.toThrow();
+  }
+
+  // Duplicate parallel allOf references must not falsely trigger recursion blocking on non-recursive uniqueItems object/null unions.
+  const duplicateAllOfUniqueList = {
+    allOf: [{ $ref: "#/$defs/list" }, { $ref: "#/$defs/list" }],
+    $defs: {
+      list: {
+        type: "array",
+        minItems: 3,
+        maxItems: 3,
+        uniqueItems: true,
+        items: {
+          type: ["object", "null"],
+          properties: {
+            flag: { type: "boolean" },
+          },
+          required: ["flag"],
+          additionalProperties: false,
+        },
+      },
+    },
+  };
+  expect(() => assertConcreteSchema(duplicateAllOfUniqueList)).not.toThrow();
+  for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
+    const value = synthesizeFromSchema(duplicateAllOfUniqueList, strategy, rng);
+    expect(() => validateValue(duplicateAllOfUniqueList, value)).not.toThrow();
+    expect(Array.isArray(value)).toBe(true);
+    expect((value as unknown[]).length).toBe(3);
+  }
 });

@@ -401,3 +401,103 @@ test("visual control updates fallback configuration, rejects same-provider fallb
     if (previousSecret === undefined) delete process.env.JWT_SECRET; else process.env.JWT_SECRET = previousSecret;
   }
 });
+
+test("resuming an interrupted v1 Tribunal boundary reuses its frozen v1 plan and framing, while new boundaries adopt v2", async () => {
+  const [assets] = await db.select().from(schema.visualGameAssets);
+  const artifact = assets!.backgrounds.tribunal!;
+  const cast = [
+    { id: "p1", name: "Arden", referenceArtifactId: artifact, performanceInstructions: "Quiet" },
+    { id: "p2", name: "Bram", referenceArtifactId: artifact, performanceInstructions: "Tense" },
+    { id: "p3", name: "Cora", referenceArtifactId: artifact, performanceInstructions: "Composed" },
+  ];
+  const gameState = new GameState(cast, { gameId: "visual-ops" });
+  gameState.setEndgameStage("tribunal");
+  snapshot.canonicalEvents = [...gameState.getCanonicalEvents()];
+  snapshot.execution.xstateSnapshot = { value: "tribunal_accusation" };
+  snapshot.execution.cursor = { version: 1, kind: "phase_enter", actor: "tribunal_accusation" };
+  await db.update(schema.gameExecutionStates).set({ xstateSnapshot: snapshot.execution.xstateSnapshot, executionCursor: snapshot.execution.cursor }).where(eq(schema.gameExecutionStates.gameId, "visual-ops"));
+  await db.update(schema.visualGameAssets).set({ cast }).where(eq(schema.visualGameAssets.gameId, "visual-ops"));
+  await setVisualFailurePolicy(db, "visual-ops", "require_visuals", "operator");
+
+  // Persist an interrupted (preparing) roomVersion: 1 Tribunal scene at boundarySequence 0 with listener-first placements.
+  const v1Plan = {
+    version: 1 as const,
+    roomId: "tribunal" as const,
+    roomVersion: 1,
+    backgroundArtifactId: artifact,
+    cast,
+    placements: [
+      { playerId: "p1", sectionId: "listeners", position: "left seat", role: "participant" as const },
+      { playerId: "p2", sectionId: "listeners", position: "center seat", role: "participant" as const },
+      { playerId: "p3", sectionId: "address", position: "left seat", role: "addressing" as const },
+    ],
+    allianceGroups: [],
+    cues: [],
+  };
+  const persistedV1 = await prepareVisualScene(db, { gameId: "visual-ops", boundarySequence: 0, plan: v1Plan });
+  expect(persistedV1.status).toBe("preparing");
+
+  const prompts: string[] = [];
+  const pngBase64 = png.toString("base64");
+  globalThis.fetch = Object.assign(async (url: string | URL | Request, init?: RequestInit) => {
+    calls++;
+    const bodyText = typeof init?.body === "string" ? init.body : "";
+    if (String(url).includes("/v1beta/interactions") || String(url).includes("/v1/interactions")) {
+      const collectText = (value: unknown): string => {
+        if (typeof value === "string") return value;
+        if (Array.isArray(value)) return value.map(collectText).join("\n");
+        if (value && typeof value === "object") {
+          return Object.entries(value)
+            .filter(([key]) => key !== "data")
+            .map(([, val]) => collectText(val))
+            .join("\n");
+        }
+        return "";
+      };
+      prompts.push(collectText(JSON.parse(bodyText)));
+      return Response.json({
+        id: `int_tribunal_${calls}`,
+        status: "completed",
+        steps: [{ type: "model_output", content: [{ type: "image", mime_type: "image/png", data: pngBase64 }] }],
+        usage: { total_output_tokens: 1680 },
+      });
+    }
+    if (String(url).includes("/images/")) return Response.json({ data: [{ b64_json: pngBase64 }] });
+    const properties = JSON.parse(bodyText).text.format.schema.properties;
+    const groupIds: string[] = (properties.identities ?? properties.matches ?? properties.anchors).items.properties.playerId.enum;
+    const output = properties.identities
+      ? { count: groupIds.length, identities: groupIds.map((playerId) => ({ playerId, confidence: "clear" })) }
+      : properties.matches
+        ? { count: groupIds.length, matches: groupIds.map((playerId, index) => ({ playerId, label: index + 1, confidence: "clear" })) }
+        : { count: groupIds.length, anchors: groupIds.map((playerId, index) => ({ playerId, label: index + 1, confidence: "clear", head: { x: 0.15 + index * 0.25, y: 0.2, width: 0.1, height: 0.1 } })) };
+    return Response.json({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify(output) }] }] });
+  }, { preconnect: originalFetch.preconnect });
+
+  // Resuming at boundarySequence 0 must NOT throw "Visual plan changed at a committed boundary"
+  // and must preserve v1 framing + address-before-listeners crop order ("p3", "p1", "p2").
+  const visual = runtime();
+  await visual.prepareVisualBoundary!(snapshot);
+  const [resumedScene] = await db.select().from(schema.visualScenes).where(eq(schema.visualScenes.id, persistedV1.id));
+  expect(resumedScene?.status).toBe("ready");
+  expect(resumedScene?.plan.roomVersion).toBe(1);
+  expect(prompts).toHaveLength(1);
+  expect(prompts[0]).toContain("Show the whole conversation in one wide view.");
+  expect(prompts[0]).not.toContain("three-chair semicircular arc");
+  expect(prompts[0]!.indexOf("\"id\":\"p3\"")).toBeLessThan(prompts[0]!.indexOf("\"id\":\"p1\""));
+
+  // Re-entering the same ready v1 boundary again must reuse it with zero additional provider calls.
+  const callsAfterV1 = calls;
+  await visual.prepareVisualBoundary!(snapshot);
+  expect(calls).toBe(callsAfterV1);
+
+  // Advancing to a NEW boundarySequence (1) admits a fresh v2 Tribunal scene with three-chair framing.
+  snapshot.execution.heads.turnSequence = 1;
+  await db.update(schema.gameExecutionStates).set({ committedTurnSequence: 1 }).where(eq(schema.gameExecutionStates.gameId, "visual-ops"));
+  await visual.prepareVisualBoundary!(snapshot);
+  const allScenes = await db.select().from(schema.visualScenes).where(eq(schema.visualScenes.gameId, "visual-ops"));
+  const v2Scene = allScenes.find((row) => row.boundarySequence === 1);
+  expect(v2Scene?.status).toBe("ready");
+  expect(v2Scene?.plan.roomVersion).toBe(2);
+  expect(prompts).toHaveLength(2);
+  expect(prompts[1]).toContain("three-chair semicircular arc");
+});

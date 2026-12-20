@@ -160,7 +160,7 @@ export async function createRenderJob(db:JobDB,args:{gameId:string;userId:string
   }
   const stored=await storeJson(input);
   const [row]=await db.insert(schema.renderJobs).values({gameId:args.gameId,requestedBy:args.userId,requestKey:args.requestKey,
-    requestHash,workload:input.workload,sourceRenderVersion:input.workload==="trailer"?input.renderVersion:null,input:stored,rendererDigest:args.rendererDigest})
+    requestHash,workload:input.workload,sourceRenderVersion:input.workload==="trailer"?input.renderVersion:null,input:stored,rendererDigest:args.rendererDigest,updatedAt:time()})
     .onConflictDoNothing({target:[schema.renderJobs.requestedBy,schema.renderJobs.requestKey]}).returning();
   if(row) return row;
   return createRenderJob(db,args);
@@ -195,6 +195,7 @@ export async function createPreparingRenderJob(
     prepareInput: storedPrepare,
     state: "preparing",
     rendererDigest: args.rendererDigest,
+    updatedAt: time(),
   }).onConflictDoNothing({ target: [schema.renderJobs.requestedBy, schema.renderJobs.requestKey] }).returning();
   if (row) return row;
   return createPreparingRenderJob(db, args);
@@ -281,14 +282,21 @@ export async function claimRenderJob(db:DrizzleDB,id:string,workerId:string,rend
   }
   const files=input.workload==="studio-export" ? await Promise.all(input.files.map(async f=>({...f,url:await renderDownload(inputKey(id,f.path))}))) : [];
   let mediaDownloads: Record<string, { url?: string; contentType?: string; sha256?: string; durationMs?: number }> | undefined;
+  let mediaDownloadsTruncated = false;
   if (input.workload === "studio-export" && "preparation" in input) {
-    const { resolveProductionRenderMediaIndex, presignProductionRenderMedia } = await import("./production-render-order.js");
+    const { CLAIM_INLINE_MEDIA_LIMIT, resolveProductionRenderMediaIndex, presignProductionRenderMedia } = await import("./production-render-order.js");
     const mediaIndex = await resolveProductionRenderMediaIndex(row.input, input);
     if (mediaIndex) {
-      mediaDownloads = await presignProductionRenderMedia(db, mediaIndex);
+      if (mediaIndex.allowed.size <= CLAIM_INLINE_MEDIA_LIMIT) {
+        mediaDownloads = await presignProductionRenderMedia(db, mediaIndex);
+      } else {
+        // Keep /claim responses strictly bounded for large manifests; workers fetch presigned URLs in chunks via POST /media-urls.
+        mediaDownloads = {};
+        mediaDownloadsTruncated = true;
+      }
     }
   }
-  return {job:renderJobView(row),...("preparation" in input ? {inputDownload:{url:await renderDownload(row.input.key),sha256:row.input.storedSha256,byteLength:row.input.storedByteLength},...(mediaDownloads ? {mediaDownloads} : {})}:{input}),files,leaseToken:token,leaseExpiresAt:row.leaseExpiresAt,
+  return {job:renderJobView(row),...("preparation" in input ? {inputDownload:{url:await renderDownload(row.input.key),sha256:row.input.storedSha256,byteLength:row.input.storedByteLength},...(mediaDownloads ? {mediaDownloads,mediaDownloadsTruncated} : {})}:{input}),files,leaseToken:token,leaseExpiresAt:row.leaseExpiresAt,
     trailer:trailer ? {...trailer,publicArtifacts:postgameMediaPublicArtifactLocations(trailer.gameId,trailer.artifactVersion),storage:postgameMediaPublicStorageIdentity()}:null};
 }
 function active(id:string,token:string) {

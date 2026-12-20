@@ -29,7 +29,7 @@ import {fileIdentity,rendererProvenance} from "./provenance";
 const webRoot = resolve(import.meta.dir, "../../.."),
   repoRoot = resolve(webRoot, "../..");
 
-const HOUSE_REPLAY_BUNDLE_SCHEMA = "house.replay-base-bundle.v1";
+const HOUSE_REPLAY_BUNDLE_SCHEMA = "house.replay-base-bundle.v2";
 
 interface BaseBundleMeta {
   schema: typeof HOUSE_REPLAY_BUNDLE_SCHEMA;
@@ -126,11 +126,23 @@ export async function computeHouseReplayBundleDigest(rootDir = webRoot): Promise
     }
   };
   const baseRepoRoot = resolve(rootDir, "../..");
+  await addFileIfPresent(join(baseRepoRoot, "bun.lock"));
+  await addFileIfPresent(join(baseRepoRoot, "package.json"));
+  await addFileIfPresent(join(baseRepoRoot, "tsconfig.json"));
   await addFileIfPresent(join(rootDir, "package.json"));
+  await addFileIfPresent(join(rootDir, "tsconfig.json"));
   await addFileIfPresent(join(rootDir, "tailwind.config.ts"));
+  await addFileIfPresent(join(rootDir, "postcss.config.mjs"));
+  await addFileIfPresent(join(rootDir, "postcss.config.js"));
+  await addFileIfPresent(join(rootDir, "postcss.config.cjs"));
+  await addFileIfPresent(join(rootDir, "remotion.config.ts"));
   await addFileIfPresent(join(baseRepoRoot, "packages/engine/package.json"));
+  await addFileIfPresent(join(baseRepoRoot, "packages/engine/tsconfig.json"));
+  await addFileIfPresent(join(baseRepoRoot, "packages/prompt-lab-protocol/package.json"));
+  await addFileIfPresent(join(baseRepoRoot, "packages/prompt-lab-protocol/tsconfig.json"));
   await collectTree(join(rootDir, "src"));
   await collectTree(join(baseRepoRoot, "packages/engine/src"));
+  await collectTree(join(baseRepoRoot, "packages/prompt-lab-protocol/src"));
   files.sort();
   for (const file of files) {
     hash.update("\0");
@@ -171,36 +183,40 @@ const inProcessBundleCache = new Map<string, Promise<{ bundleDir: string; digest
 export async function ensureHouseReplayBaseBundle(options: {
   rootDir?: string;
   outDir?: string;
+  prebundledDir?: string;
+  cacheRoot?: string;
   signal?: AbortSignal;
   forceRebuild?: boolean;
 } = {}): Promise<{ bundleDir: string; digest: string; source: "prebundled" | "cached" | "built" }> {
   const rootDir = options.rootDir ?? webRoot;
-  const prebundledDir = process.env.HOUSE_REPLAY_PREBUNDLED_DIR?.trim() || join(rootDir, ".house-replay-bundle");
-
-  // Fast path in clean packaged containers: trust the immutable image's matching GIT_SHA prebundle.
-  if (
-    !options.forceRebuild &&
-    !options.outDir &&
+  const prebundledDir = options.prebundledDir ?? (process.env.HOUSE_REPLAY_PREBUNDLED_DIR?.trim() || join(rootDir, ".house-replay-bundle"));
+  const packagedCleanSha =
     process.env.INFLUENCE_RENDER_CONFIG_PACKAGED === "1" &&
     process.env.SOURCE_DIRTY !== "1" &&
-    process.env.GIT_SHA &&
-    /^[a-f0-9]{7,40}$/.test(process.env.GIT_SHA)
-  ) {
+    Boolean(process.env.GIT_SHA && /^[a-f0-9]{7,40}$/.test(process.env.GIT_SHA));
+
+  // Fast path in clean packaged containers: trust the immutable image's matching GIT_SHA prebundle,
+  // and refuse digest-only fallback if a packaged prebundle carries a mismatched/dirty Git SHA.
+  let allowPrebundledDigestFallback = true;
+  if (!options.forceRebuild && !options.outDir && packagedCleanSha) {
     const preMeta = await readValidBaseBundleMeta(prebundledDir);
-    if (preMeta && preMeta.gitSha === process.env.GIT_SHA && preMeta.dirty === false) {
-      return { bundleDir: prebundledDir, digest: preMeta.digest, source: "prebundled" };
+    if (preMeta) {
+      if (preMeta.gitSha === process.env.GIT_SHA && preMeta.dirty === false) {
+        return { bundleDir: prebundledDir, digest: preMeta.digest, source: "prebundled" };
+      }
+      allowPrebundledDigestFallback = false;
     }
   }
 
   const digest = await computeHouseReplayBundleDigest(rootDir);
-  if (!options.forceRebuild && !options.outDir) {
+  if (!options.forceRebuild && !options.outDir && allowPrebundledDigestFallback) {
     const preMeta = await readValidBaseBundleMeta(prebundledDir);
     if (preMeta && preMeta.digest === digest) {
       return { bundleDir: prebundledDir, digest, source: "prebundled" };
     }
   }
 
-  const cacheRoot = join(tmpdir(), "house-replay-bundle-cache");
+  const cacheRoot = options.cacheRoot ?? join(tmpdir(), "house-replay-bundle-cache");
   const targetDir = options.outDir ?? join(cacheRoot, digest);
   if (!options.forceRebuild) {
     const cachedMeta = await readValidBaseBundleMeta(targetDir);

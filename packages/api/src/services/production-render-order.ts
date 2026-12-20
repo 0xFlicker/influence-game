@@ -7,7 +7,7 @@ import {schema,type DrizzleDB} from "../db/index.js";
 import {getPermissionsForUser} from "../db/rbac.js";
 import {readJson,loadPayloads,presignBinaryPayloadDownload,storeJson,type StoredPayload} from "./payload-storage.js";
 import {validateProductionSelection,StudioInputError} from "./production-export-selection.js";
-import {readAudioPublication,readPublishedAudioBytes} from "./audio-publication.js";
+import {readAudioPublication,readPublishedAudioBytes,resolveEligiblePublishedAudioVersions} from "./audio-publication.js";
 import {decodeWerewolfProductionSnapshot,readWerewolfProductionMedia,readWerewolfProductionCharacter} from "./werewolf-production-source.js";
 import {decodePuzzlerProductionSnapshot,readPuzzlerProductionMedia,PuzzlerProductionSourceError} from "./puzzler/production-source.js";
 import {InfluenceProductionSourceError} from "./influence-production-source.js";
@@ -24,8 +24,15 @@ import {
 
 export const RENDER_PREPARE_LEASE_MS = 5 * 60_000;
 export const MAX_RENDER_PREPARE_ATTEMPTS = 3;
+export const CLAIM_INLINE_MEDIA_LIMIT = 64;
+export const MAX_RENDER_MEDIA_PRESIGN_BATCH = 500;
 const RENDER_PREPARE_HEARTBEAT_MS = 30_000;
 const RENDER_MEDIA_PRESIGN_TTL_SECONDS = 900;
+const RENDER_MEDIA_PRESIGN_CONCURRENCY = 16;
+
+const dbNowIsoSql = sql`to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
+const dbFutureIsoSql = (ms: number) =>
+  sql`to_char((now() + (${ms} * interval '1 millisecond')) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
 
 export interface RenderMediaDownload {
   url?: string;
@@ -164,6 +171,7 @@ export async function prepareRenderOrderJob(
     heartbeatIntervalMs?: number;
     workerId?: string;
     beforeStore?: () => Promise<void>;
+    onHeartbeatError?: (error: unknown) => void;
   } = {},
 ): Promise<RenderPrepareOutcome> {
   // Pre-claim abort must not consume a preparation attempt or acquire a lease.
@@ -174,40 +182,34 @@ export async function prepareRenderOrderJob(
   const leaseToken = randomBytes(32).toString("hex");
   const leaseHash = createHash("sha256").update(leaseToken).digest("hex");
   const leaseMs = options.leaseMs ?? RENDER_PREPARE_LEASE_MS;
-  const claimNow = new Date();
-  const leaseExpiresAt = new Date(claimNow.getTime() + leaseMs).toISOString();
 
   const [row] = await db.update(schema.renderJobs)
     .set({
       workerId,
       leaseHash,
-      leaseExpiresAt,
+      leaseExpiresAt: dbFutureIsoSql(leaseMs),
       attempt: sql`${schema.renderJobs.attempt} + 1`,
-      updatedAt: claimNow.toISOString(),
+      updatedAt: dbNowIsoSql,
     })
     .where(and(
       eq(schema.renderJobs.id, jobId),
       ordinaryRenderFilter(db),
       eq(schema.renderJobs.state, "preparing"),
       sql`${schema.renderJobs.prepareInput} IS NOT NULL`,
-      sql`(${schema.renderJobs.leaseExpiresAt} IS NULL OR ${schema.renderJobs.leaseExpiresAt} <= ${claimNow.toISOString()})`,
+      sql`(${schema.renderJobs.leaseExpiresAt} IS NULL OR (${schema.renderJobs.leaseExpiresAt})::timestamptz <= now())`,
       sql`${schema.renderJobs.attempt} < ${MAX_RENDER_PREPARE_ATTEMPTS}`,
     ))
     .returning();
 
   if (!row || !row.prepareInput) {
-    // Check if an expired preparing row has exhausted its bounded attempts and fail closed.
+    // Atomically fail closed only if the expired preparing row still holds the exhausted attempt/lease.
     const [existing] = await db.select().from(schema.renderJobs).where(and(
       eq(schema.renderJobs.id, jobId),
       ordinaryRenderFilter(db),
       eq(schema.renderJobs.state, "preparing"),
     ));
-    if (
-      existing
-      && existing.attempt >= MAX_RENDER_PREPARE_ATTEMPTS
-      && (!existing.leaseExpiresAt || existing.leaseExpiresAt <= claimNow.toISOString())
-    ) {
-      await db.transaction(async (tx) => {
+    if (existing && existing.attempt >= MAX_RENDER_PREPARE_ATTEMPTS) {
+      const exhausted = await db.transaction(async (tx) => {
         const finishedAt = new Date();
         const [failed] = await tx.update(schema.renderJobs)
           .set({
@@ -218,19 +220,28 @@ export async function prepareRenderOrderJob(
             leaseExpiresAt: null,
             finishedAt,
             costMicrousd: existing.costMicrousd ?? 0,
-            updatedAt: finishedAt.toISOString(),
+            updatedAt: dbNowIsoSql,
           })
           .where(and(
             eq(schema.renderJobs.id, existing.id),
             eq(schema.renderJobs.executionId, existing.executionId),
             eq(schema.renderJobs.state, "preparing"),
+            sql`${schema.renderJobs.attempt} >= ${MAX_RENDER_PREPARE_ATTEMPTS}`,
+            existing.leaseHash === null
+              ? sql`${schema.renderJobs.leaseHash} IS NULL`
+              : eq(schema.renderJobs.leaseHash, existing.leaseHash),
+            sql`(${schema.renderJobs.leaseExpiresAt} IS NULL OR (${schema.renderJobs.leaseExpiresAt})::timestamptz <= now())`,
           ))
           .returning({ id: schema.renderJobs.id });
         if (failed) {
           await releaseActiveCreditHoldForTarget(tx, "render_export", existing.id);
+          return true;
         }
+        return false;
       });
-      return { outcome: "failed", failure: "prepare_attempts_exhausted" };
+      if (exhausted) {
+        return { outcome: "failed", failure: "prepare_attempts_exhausted" };
+      }
     }
     return { outcome: "idle" };
   }
@@ -240,16 +251,32 @@ export async function prepareRenderOrderJob(
     eq(schema.renderJobs.executionId, row.executionId),
     eq(schema.renderJobs.state, "preparing"),
     eq(schema.renderJobs.leaseHash, leaseHash),
+    sql`${schema.renderJobs.leaseExpiresAt} IS NOT NULL`,
+    sql`(${schema.renderJobs.leaseExpiresAt})::timestamptz > now()`,
   );
+
+  const leaseAbort = new AbortController();
+  const effectiveSignal = options.signal
+    ? AbortSignal.any([options.signal, leaseAbort.signal])
+    : leaseAbort.signal;
 
   const heartbeatMs = options.heartbeatIntervalMs ?? RENDER_PREPARE_HEARTBEAT_MS;
   const heartbeat = setInterval(() => {
-    if (options.signal?.aborted) return;
-    const nextExpiry = new Date(Date.now() + leaseMs).toISOString();
+    if (effectiveSignal.aborted) return;
     void db.update(schema.renderJobs)
-      .set({ leaseExpiresAt: nextExpiry, updatedAt: new Date().toISOString() })
+      .set({ leaseExpiresAt: dbFutureIsoSql(leaseMs), updatedAt: dbNowIsoSql })
       .where(leaseGuard)
-      .catch(() => {});
+      .returning({ id: schema.renderJobs.id })
+      .then((renewed) => {
+        if (renewed.length === 0) {
+          clearInterval(heartbeat);
+          leaseAbort.abort(new Error("Render preparation lease expired or lost"));
+        }
+      })
+      .catch((error) => {
+        console.warn("[render-prepare] lease heartbeat failed", row.id, error instanceof Error ? error.message : error);
+        options.onHeartbeatError?.(error);
+      });
   }, heartbeatMs);
   heartbeat.unref();
 
@@ -259,14 +286,14 @@ export async function prepareRenderOrderJob(
         workerId: null,
         leaseHash: null,
         leaseExpiresAt: null,
-        updatedAt: new Date().toISOString(),
+        updatedAt: dbNowIsoSql,
       })
       .where(leaseGuard)
       .catch(() => {});
   };
 
   const failJob = async (failure: string): Promise<RenderPrepareOutcome> => {
-    await db.transaction(async tx => {
+    const failed = await db.transaction(async tx => {
       const finishedAt = new Date();
       const [updated] = await tx.update(schema.renderJobs)
         .set({
@@ -277,19 +304,21 @@ export async function prepareRenderOrderJob(
           leaseExpiresAt: null,
           finishedAt,
           costMicrousd: row.costMicrousd ?? 0,
-          updatedAt: finishedAt.toISOString(),
+          updatedAt: dbNowIsoSql,
         })
         .where(leaseGuard)
         .returning({ id: schema.renderJobs.id });
       if (updated) {
         await releaseActiveCreditHoldForTarget(tx, "render_export", row.id);
+        return true;
       }
+      return false;
     });
-    return { outcome: "failed", failure };
+    return failed ? { outcome: "failed", failure } : { outcome: "idle" };
   };
 
   try {
-    options.signal?.throwIfAborted();
+    effectiveSignal.throwIfAborted();
     const prepareInput = await readJson(row.prepareInput);
     const prepDescriptor = prepareInput.descriptor;
     const prepThinking = typeof prepDescriptor.sourceSnapshot.thinking === "boolean"
@@ -304,7 +333,7 @@ export async function prepareRenderOrderJob(
         ? readAudioPublication(db, row.gameId, prepDescriptor.audience, prepThinking, true, prepVersionIds)
         : Promise.resolve(null),
     ]);
-    options.signal?.throwIfAborted();
+    effectiveSignal.throwIfAborted();
     if (!descriptor.momentIds.length) throw new RenderJobError("Selected cut is empty", 400);
     const files = prepareInput.files;
     const imports = descriptor.recordings.filter(r => !r.versionId);
@@ -343,15 +372,15 @@ export async function prepareRenderOrderJob(
     if (options.beforeStore) {
       await options.beforeStore();
     }
-    options.signal?.throwIfAborted();
-    // Verify preparation lease is still held before writing the immutable S3 input object.
+    effectiveSignal.throwIfAborted();
+    // Verify preparation lease is still active (unexpired) before writing the immutable S3 input object.
     const [stillOwned] = await db.select({ id: schema.renderJobs.id }).from(schema.renderJobs).where(leaseGuard).limit(1);
     if (!stillOwned) {
       return { outcome: "idle" };
     }
 
     const storedInput = await storeJson(input);
-    options.signal?.throwIfAborted();
+    effectiveSignal.throwIfAborted();
     const nextState = files.length > 0 ? "uploading_inputs" as const : "queued" as const;
     const [updated] = await db.update(schema.renderJobs)
       .set({
@@ -362,7 +391,7 @@ export async function prepareRenderOrderJob(
         workerId: null,
         leaseHash: null,
         leaseExpiresAt: null,
-        updatedAt: new Date().toISOString(),
+        updatedAt: dbNowIsoSql,
       })
       .where(leaseGuard)
       .returning();
@@ -377,6 +406,9 @@ export async function prepareRenderOrderJob(
     }
     return { outcome: "prepared", state: nextState };
   } catch (error) {
+    if (leaseAbort.signal.aborted && !options.signal?.aborted) {
+      return { outcome: "idle" };
+    }
     if (options.signal?.aborted) {
       await releaseLease();
       return { outcome: "aborted" };
@@ -402,7 +434,7 @@ export async function sweepStalePreparingRenderJobs(db: DrizzleDB, now = new Dat
       .where(and(
         ordinaryRenderFilter(tx),
         eq(schema.renderJobs.state, "preparing"),
-        sql`((${schema.renderJobs.leaseExpiresAt} IS NOT NULL AND ${schema.renderJobs.leaseExpiresAt} <= ${nowIso}) OR (${schema.renderJobs.leaseExpiresAt} IS NULL AND ${schema.renderJobs.updatedAt} <= ${unclaimedCutoffIso}))`,
+        sql`((${schema.renderJobs.leaseExpiresAt} IS NOT NULL AND (${schema.renderJobs.leaseExpiresAt})::timestamptz <= ${nowIso}::timestamptz) OR (${schema.renderJobs.leaseExpiresAt} IS NULL AND (${schema.renderJobs.updatedAt})::timestamptz <= ${unclaimedCutoffIso}::timestamptz))`,
       ))
       .for("update");
     const requeued: string[] = [];
@@ -535,14 +567,304 @@ function mediaPaths(value:unknown,key="",parent="",found=new Set<string>()):Set<
   return found;
 }
 
+function isRecordObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+interface CatalogMomentLike {
+  id: string;
+  kind?: string;
+  purpose?: string;
+  source?: Record<string, unknown>;
+}
+
+/**
+ * Derive the exact media allowlist from ONLY the selected moments and their required framing
+ * dependencies (never walking unselected scenes, wolf forms, room backgrounds, or audio clips).
+ */
+export function allowedProductionRenderMediaPaths(
+  descriptor: ProductionExportDescriptor,
+  source: unknown,
+  audio: unknown,
+): Set<string> {
+  const allowed = new Set<string>();
+  const selectedMomentIds = new Set(descriptor.momentIds);
+  const pinnedVersionIds = new Set(descriptor.recordings.flatMap(r => r.versionId ? [r.versionId] : []));
+
+  // 1. Pruned selected audio clips only.
+  if (isRecordObject(audio) && Array.isArray(audio.clips)) {
+    for (const clip of audio.clips) {
+      if (!isRecordObject(clip)) continue;
+      if (typeof clip.momentId === "string" && !selectedMomentIds.has(clip.momentId)) continue;
+      if (pinnedVersionIds.size > 0 && typeof clip.versionId === "string" && !pinnedVersionIds.has(clip.versionId)) continue;
+      mediaPaths(clip, "", "", allowed);
+    }
+  }
+
+  if (!isRecordObject(source)) return allowed;
+  const catalog = isRecordObject(source.catalog) ? source.catalog : null;
+  const catalogMoments = catalog && Array.isArray(catalog.moments)
+    ? catalog.moments.filter((m): m is CatalogMomentLike => isRecordObject(m) && typeof m.id === "string")
+    : [];
+
+  if (descriptor.gameKind === "influence") {
+    // Influence cues attach the game roster to every compiled cue for portrait/stage layout.
+    if (isRecordObject(source.game)) {
+      mediaPaths(source.game.players, "", "", allowed);
+    }
+    const visual = isRecordObject(source.visual) ? source.visual : null;
+    if (visual) {
+      mediaPaths(visual.portraits, "portraits", "", allowed);
+      mediaPaths(visual.fullBodies, "fullBodies", "", allowed);
+    }
+
+    // Selected thinking moments inherit framing from the nearest next (or else prior) non-thinking moment.
+    const nextNonThinking: Array<CatalogMomentLike | undefined> = new Array(catalogMoments.length);
+    let nextPicture: CatalogMomentLike | undefined;
+    for (let i = catalogMoments.length - 1; i >= 0; i--) {
+      nextNonThinking[i] = nextPicture;
+      if (catalogMoments[i]!.kind !== "thinking") nextPicture = catalogMoments[i];
+    }
+    const activeMoments: CatalogMomentLike[] = [];
+    const activeIds = new Set<string>();
+    const addActive = (moment: CatalogMomentLike | undefined) => {
+      if (!moment || activeIds.has(moment.id)) return;
+      activeIds.add(moment.id);
+      activeMoments.push(moment);
+    };
+    let priorPicture: CatalogMomentLike | undefined;
+    for (let i = 0; i < catalogMoments.length; i++) {
+      const moment = catalogMoments[i]!;
+      if (selectedMomentIds.has(moment.id)) {
+        addActive(moment);
+        if (moment.kind === "thinking") {
+          addActive(nextNonThinking[i] ?? priorPicture);
+        }
+      }
+      if (moment.kind !== "thinking") priorPicture = moment;
+    }
+
+    const messagesById = new Map<string, Record<string, unknown>>();
+    const messagesByEventSeq = new Map<number, Record<string, unknown>[]>();
+    if (Array.isArray(source.messages)) {
+      for (const msg of source.messages) {
+        if (!isRecordObject(msg)) continue;
+        if (msg.id !== undefined) messagesById.set(String(msg.id), msg);
+        if (typeof msg.firstDurableEventSequence === "number") {
+          const list = messagesByEventSeq.get(msg.firstDurableEventSequence) ?? [];
+          list.push(msg);
+          messagesByEventSeq.set(msg.firstDurableEventSequence, list);
+        }
+        if (isRecordObject(msg.houseResult) && typeof msg.houseResult.eventSequence === "number") {
+          const list = messagesByEventSeq.get(msg.houseResult.eventSequence) ?? [];
+          list.push(msg);
+          messagesByEventSeq.set(msg.houseResult.eventSequence, list);
+        }
+      }
+    }
+
+    const bindings = visual && isRecordObject(visual.bindings) ? visual.bindings : null;
+    const scenes = visual && Array.isArray(visual.scenes)
+      ? visual.scenes.filter(isRecordObject)
+      : [];
+    const usedSceneIds = new Set<string>();
+    const recordMessageScenes = (msg: Record<string, unknown>) => {
+      const entrySeq = msg.entrySequence;
+      const boundId = (typeof entrySeq === "number" || typeof entrySeq === "string") && bindings
+        ? bindings[String(entrySeq)]
+        : undefined;
+      if (typeof boundId === "string" && boundId) {
+        usedSceneIds.add(boundId);
+      }
+      if (isRecordObject(msg.visualScene) && typeof msg.visualScene.id === "string") {
+        usedSceneIds.add(msg.visualScene.id);
+      }
+      const diaryPlayerId = isRecordObject(msg.diaryHighlight) && typeof msg.diaryHighlight.playerId === "string"
+        ? msg.diaryHighlight.playerId
+        : null;
+      if (diaryPlayerId && typeof boundId !== "string") {
+        const diaryScene = scenes.find(
+          scene => scene.roomId === "diary"
+            && Array.isArray(scene.participantIds)
+            && scene.participantIds.length === 1
+            && scene.participantIds[0] === diaryPlayerId,
+        );
+        if (diaryScene && typeof diaryScene.id === "string") {
+          usedSceneIds.add(diaryScene.id);
+        }
+      }
+    };
+
+    for (const moment of activeMoments) {
+      const mSource = moment.source;
+      if (!mSource) continue;
+      if (mSource.kind === "influence-transcript" && typeof mSource.transcriptId === "string") {
+        const msg = messagesById.get(mSource.transcriptId);
+        if (msg) recordMessageScenes(msg);
+      } else if (mSource.kind === "influence-event" && typeof mSource.eventSequence === "number") {
+        for (const msg of messagesByEventSeq.get(mSource.eventSequence) ?? []) {
+          recordMessageScenes(msg);
+        }
+      }
+    }
+
+    for (const scene of scenes) {
+      if (typeof scene.id === "string" && usedSceneIds.has(scene.id)) {
+        mediaPaths(scene, "", "", allowed);
+      }
+    }
+    return allowed;
+  }
+
+  if (descriptor.gameKind === "werewolf") {
+    const win = isRecordObject(source.window) ? source.window : null;
+    if (!win) return allowed;
+    const windowMoments = Array.isArray(win.moments) ? win.moments.filter(isRecordObject) : [];
+    const momentsByCursor = new Map<number, Record<string, unknown>>();
+    for (const wm of windowMoments) {
+      if (typeof wm.cursor === "number") momentsByCursor.set(wm.cursor, wm);
+    }
+    const allCursors = [...momentsByCursor.keys()].sort((a, b) => a - b);
+    const provenanceByEvent = new Map<number, number>();
+    if (Array.isArray(source.provenance)) {
+      for (const row of source.provenance) {
+        if (isRecordObject(row) && typeof row.eventSequence === "number" && typeof row.cursor === "number") {
+          provenanceByEvent.set(row.eventSequence, row.cursor);
+        }
+      }
+    }
+    const thoughtCursorByEvent = new Map<number, number>();
+    if (Array.isArray(source.thoughts)) {
+      for (const thought of source.thoughts) {
+        if (isRecordObject(thought) && typeof thought.eventSequence === "number" && typeof thought.cursor === "number") {
+          thoughtCursorByEvent.set(thought.eventSequence, thought.cursor);
+        }
+      }
+    }
+    const framingCursorFor = (cursor: number): number | undefined => {
+      if (momentsByCursor.has(cursor)) return cursor;
+      let low = 0;
+      let high = allCursors.length;
+      while (low < high) {
+        const mid = Math.floor((low + high) / 2);
+        if (allCursors[mid]! < cursor) low = mid + 1;
+        else high = mid;
+      }
+      return allCursors[low] ?? allCursors.at(-1);
+    };
+
+    let hasOpening = false;
+    const selectedCursors = new Set<number>();
+    const lastMoment = catalogMoments.at(-1);
+    for (const moment of catalogMoments) {
+      if (!selectedMomentIds.has(moment.id)) continue;
+      const mSource = moment.source;
+      if (!mSource) continue;
+      if (mSource.kind === "opening") {
+        hasOpening = true;
+      } else if (mSource.kind === "werewolf-event" && typeof mSource.eventSequence === "number") {
+        const cursor = provenanceByEvent.get(mSource.eventSequence);
+        if (cursor !== undefined) selectedCursors.add(cursor);
+      } else if (mSource.kind === "werewolf-action" && typeof mSource.eventSequence === "number") {
+        const thoughtCursor = thoughtCursorByEvent.get(mSource.eventSequence);
+        if (thoughtCursor !== undefined) {
+          const frameCursor = framingCursorFor(thoughtCursor);
+          if (frameCursor !== undefined) selectedCursors.add(frameCursor);
+        }
+      }
+      if (lastMoment && moment.id === lastMoment.id && moment.purpose === "retrospective" && catalog?.werewolfCatalogVersion !== 1) {
+        for (const wm of windowMoments) {
+          if (isRecordObject(wm.entry) && wm.entry.kind === "result" && typeof wm.cursor === "number") {
+            selectedCursors.add(wm.cursor);
+          }
+        }
+      }
+    }
+
+    if (hasOpening) {
+      mediaPaths(win.players, "", "", allowed);
+    }
+    const winMedia = isRecordObject(win.media) ? win.media : null;
+    for (const cursor of selectedCursors) {
+      const wm = momentsByCursor.get(cursor);
+      if (!wm) continue;
+      mediaPaths(wm, "", "", allowed);
+      if (typeof wm.mediaKey === "string" && winMedia && winMedia[wm.mediaKey]) {
+        mediaPaths(winMedia[wm.mediaKey], "", "", allowed);
+      }
+    }
+    return allowed;
+  }
+
+  if (descriptor.gameKind === "puzzler") {
+    const puzzlerSource = isRecordObject(source.puzzlerSource) ? source.puzzlerSource : null;
+    if (!puzzlerSource) return allowed;
+    // Puzzler cues embed the seat roster on every frame.
+    mediaPaths(puzzlerSource.seats, "", "", allowed);
+    const sceneMoments = Array.isArray(puzzlerSource.moments) ? puzzlerSource.moments.filter(isRecordObject) : [];
+    const sceneMomentsById = new Map<string, Record<string, unknown>>();
+    for (const sm of sceneMoments) {
+      if (typeof sm.id === "string") sceneMomentsById.set(sm.id, sm);
+    }
+    const assets = Array.isArray(puzzlerSource.assets) ? puzzlerSource.assets.filter(isRecordObject) : [];
+    const assetIds = new Set(assets.flatMap(asset => typeof asset.id === "string" ? [asset.id] : []));
+    const usedAssetIds = new Set<string>();
+    let needsFallbackAsset = false;
+
+    const selectedSceneMomentIds = new Set<string>();
+    if (catalogMoments.length > 0) {
+      for (const moment of catalogMoments) {
+        if (!selectedMomentIds.has(moment.id)) continue;
+        const mSource = moment.source;
+        if (mSource?.kind === "puzzler-moment" && typeof mSource.momentId === "string") {
+          selectedSceneMomentIds.add(mSource.momentId);
+        }
+      }
+    } else {
+      for (const id of descriptor.momentIds) {
+        const baseId = id.replace(/:(?:thinking|narrator)$/, "");
+        if (sceneMomentsById.has(baseId)) {
+          selectedSceneMomentIds.add(baseId);
+        }
+      }
+    }
+
+    for (const sceneMomentId of selectedSceneMomentIds) {
+      const sm = sceneMomentsById.get(sceneMomentId);
+      if (!sm) continue;
+      mediaPaths(sm, "", "", allowed);
+      const bgId = isRecordObject(sm.scene) && typeof sm.scene.backgroundAssetId === "string"
+        ? sm.scene.backgroundAssetId
+        : undefined;
+      if (bgId && assetIds.has(bgId)) {
+        usedAssetIds.add(bgId);
+      } else {
+        needsFallbackAsset = true;
+      }
+    }
+    for (let i = 0; i < assets.length; i++) {
+      const asset = assets[i]!;
+      if ((typeof asset.id === "string" && usedAssetIds.has(asset.id)) || (needsFallbackAsset && i === 0)) {
+        mediaPaths(asset, "", "", allowed);
+      }
+    }
+    return allowed;
+  }
+
+  return allowed;
+}
+
 export function cachePreparedRenderMediaIndex(
   inputStoredSha256: string,
   preparation: Extract<RenderInput, { preparation: unknown }>["preparation"],
 ): PreparedRenderMediaIndex {
   const existing = renderMediaIndexCache.get(inputStoredSha256);
   if (existing) return existing;
-  const allowed = mediaPaths(preparation.source);
-  mediaPaths(preparation.audio, "", "", allowed);
+  const allowed = allowedProductionRenderMediaPaths(
+    preparation.descriptor,
+    preparation.source,
+    preparation.audio,
+  );
   const entry: PreparedRenderMediaIndex = {
     workload: "studio-export",
     descriptor: preparation.descriptor,
@@ -570,20 +892,27 @@ export async function resolveProductionRenderMediaIndex(
 /**
  * Batch-resolve short-lived direct S3 presigned download URLs and verified storage metadata
  * for authorized media paths belonging to a frozen render job. Rejects any out-of-cut path
- * with HTTP 404.
+ * with HTTP 404 and applies full audio publication eligibility parity.
  */
 export async function presignProductionRenderMedia(
   db: DrizzleDB,
   index: PreparedRenderMediaIndex,
   requestedPaths?: readonly string[],
 ): Promise<Record<string, RenderMediaDownload>> {
-  const paths = requestedPaths ?? [...index.allowed];
+  const rawPaths = requestedPaths ?? [...index.allowed];
+  const paths = [...new Set(rawPaths)];
+  if (paths.length > MAX_RENDER_MEDIA_PRESIGN_BATCH) {
+    throw new RenderJobError(`Media URL batch exceeds limit of ${MAX_RENDER_MEDIA_PRESIGN_BATCH}`, 400);
+  }
   for (const path of paths) {
     if (!index.allowed.has(path)) {
       throw new RenderJobError("Media is outside this frozen render", 404);
     }
   }
   const { descriptor } = index;
+  const thinking = typeof descriptor.sourceSnapshot.thinking === "boolean"
+    ? descriptor.sourceSnapshot.thinking
+    : descriptor.selection.thinking;
   const root = `/api/admin/production/games/${encodeURIComponent(descriptor.gameId)}`;
   const agentPathsByHash = new Map<string, string[]>();
   const visualPathsById = new Map<string, string[]>();
@@ -616,7 +945,7 @@ export async function presignProductionRenderMedia(
   const visualIds = [...visualPathsById.keys()];
   const audioVersionIds = [...audioPathsByVersionId.keys()];
 
-  const [agentRows, visualRows, audioRows] = await Promise.all([
+  const [agentRows, visualRows, eligibleAudio] = await Promise.all([
     agentHashes.length
       ? db.select({ hash: schema.agentContentAssets.hash, bytes: schema.agentContentAssets.bytes })
           .from(schema.agentContentAssets)
@@ -628,26 +957,15 @@ export async function presignProductionRenderMedia(
           .where(and(eq(schema.visualArtifacts.gameId, descriptor.gameId), inArray(schema.visualArtifacts.id, visualIds)))
       : Promise.resolve([]),
     audioVersionIds.length
-      ? db.select({
-            id: schema.gameAudioVersions.id,
-            audio: schema.gameAudioVersions.audio,
-            durationMs: schema.gameAudioVersions.durationMs,
-          })
-          .from(schema.gameAudioVersions)
-          .innerJoin(schema.gameAudioClips, eq(schema.gameAudioVersions.clipId, schema.gameAudioClips.id))
-          .innerJoin(schema.gameAudioTracks, eq(schema.gameAudioClips.trackId, schema.gameAudioTracks.id))
-          .where(and(
-            eq(schema.gameAudioTracks.gameId, descriptor.gameId),
-            inArray(schema.gameAudioVersions.id, audioVersionIds),
-          ))
-      : Promise.resolve([]),
+      ? resolveEligiblePublishedAudioVersions(db, descriptor.gameId, audioVersionIds, descriptor.audience, thinking, true)
+      : Promise.resolve(new Map()),
   ]);
 
   const downloads: Record<string, RenderMediaDownload> = {};
-  const tasks: Array<Promise<void>> = [];
+  const signOps: Array<() => Promise<void>> = [];
 
   for (const row of agentRows) {
-    tasks.push((async () => {
+    signOps.push(async () => {
       const signed = await presignBinaryPayloadDownload(row.bytes, {
         expiresInSeconds: RENDER_MEDIA_PRESIGN_TTL_SECONDS,
       });
@@ -658,11 +976,11 @@ export async function presignProductionRenderMedia(
       for (const path of agentPathsByHash.get(row.hash) ?? []) {
         downloads[path] = entry;
       }
-    })());
+    });
   }
 
   for (const row of visualRows) {
-    tasks.push((async () => {
+    signOps.push(async () => {
       const signed = await presignBinaryPayloadDownload(row.image, {
         contentType: "image/png",
         expiresInSeconds: RENDER_MEDIA_PRESIGN_TTL_SECONDS,
@@ -675,11 +993,11 @@ export async function presignProductionRenderMedia(
       for (const path of visualPathsById.get(row.id) ?? []) {
         downloads[path] = entry;
       }
-    })());
+    });
   }
 
-  for (const row of audioRows) {
-    tasks.push((async () => {
+  for (const [versionId, row] of eligibleAudio) {
+    signOps.push(async () => {
       const signed = await presignBinaryPayloadDownload(row.audio, {
         contentType: "audio/mpeg",
         expiresInSeconds: RENDER_MEDIA_PRESIGN_TTL_SECONDS,
@@ -690,13 +1008,19 @@ export async function presignProductionRenderMedia(
         durationMs: row.durationMs,
         ...(signed ? { url: signed.url } : {}),
       };
-      for (const path of audioPathsByVersionId.get(row.id) ?? []) {
+      for (const path of audioPathsByVersionId.get(versionId) ?? []) {
         downloads[path] = entry;
       }
-    })());
+    });
   }
 
-  await Promise.all(tasks);
+  const concurrency = Math.min(RENDER_MEDIA_PRESIGN_CONCURRENCY, signOps.length);
+  let cursor = 0;
+  await Promise.all(Array.from({ length: concurrency }, async () => {
+    while (cursor < signOps.length) {
+      await signOps[cursor++]!();
+    }
+  }));
   return downloads;
 }
 
@@ -748,9 +1072,9 @@ async function readProductionRenderMediaAllowed(db:DrizzleDB,descriptor:Producti
   throw new RenderJobError("Frozen media is unavailable",404);
 }
 
-/** A job capability can read only exact media references retained in its frozen input. */
+/** A job capability can read only exact media references required by its frozen selection. */
 export async function readProductionRenderMedia(db:DrizzleDB,descriptor:ProductionExportDescriptor,source:unknown,audio:unknown,path:string) {
-  const allowed=mediaPaths(source);mediaPaths(audio,"","",allowed);
+  const allowed=allowedProductionRenderMediaPaths(descriptor,source,audio);
   return readProductionRenderMediaAllowed(db,descriptor,allowed,path);
 }
 

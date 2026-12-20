@@ -58,13 +58,27 @@ export function createVisualGameRuntime(db: DrizzleDB, gameId: string, ownerEpoc
           return member;
         });
         const previous = await applyPublishedVisualScene(db, await readCurrentVisualScene(db, gameId, roomId));
+        const persistedAtBoundary = previous?.boundarySequence === execution.heads.turnSequence ? previous : null;
         const roles: Record<string, VisualPlacement["role"]> = {};
         if (roomId === "finals") for (const id of ids) roles[id] = state.getAlivePlayerIds().includes(id) ? "finalist" : "juror";
         const cues = snapshot.canonicalEvents.filter((event): event is Extract<CanonicalGameEvent, { type: "visual.cue_recorded" }> => event.type === "visual.cue_recorded" && event.payload.sceneId === previous?.id)
           .map((event) => ({ playerId: event.payload.playerId, cue: event.payload.cue }));
-        const plan = roomId === "finals" ? planFinalsScene(state, assets.cast, assets.backgrounds.finals ?? null, previous ?? undefined) : planVisualScene({ roomId, backgroundArtifactId: assets.backgrounds[roomId] ?? null, cast, roles, previous: previous?.plan,
-          allianceGroups: state.getHuddleEligibleAlliances().map((alliance) => alliance.memberIds), cues });
-        if (previous?.status === "ready" && sameVisualArrangement(previous.plan, plan)) {
+        // Reuse the frozen scene plan when resuming an already-admitted boundary (e.g., a v1 Tribunal
+        // boundary persisted prior to a roomVersion upgrade). Apply new layouts only to new boundaries.
+        const plan = persistedAtBoundary
+          ? persistedAtBoundary.plan
+          : roomId === "finals"
+            ? planFinalsScene(state, assets.cast, assets.backgrounds.finals ?? null, previous ?? undefined)
+            : planVisualScene({
+                roomId,
+                backgroundArtifactId: assets.backgrounds[roomId] ?? null,
+                cast,
+                roles,
+                previous: previous?.plan,
+                allianceGroups: state.getHuddleEligibleAlliances().map((alliance) => alliance.memberIds),
+                cues,
+              });
+        if (previous?.status === "ready" && (persistedAtBoundary !== null || sameVisualArrangement(previous.plan, plan))) {
           if (requireVisuals && !hasCompleteVisualHeads(previous, plan.cast.map(m => m.id))) throw new Error("Required agent annotations are unavailable");
           return;
         }

@@ -54,6 +54,22 @@ export const VISUAL_ROOMS: Readonly<Record<VisualRoomId, VisualRoomDefinition>> 
   ]),
 };
 
+/** Frozen historical room definitions retained for faithful replay, crop ordering, and v1 scene regeneration. */
+const LEGACY_VISUAL_ROOMS: Partial<Record<VisualRoomId, Readonly<Record<number, VisualRoomDefinition>>>> = {
+  tribunal: {
+    1: room("tribunal", "Tribunal", "Charcoal walls, dark wood and restrained overhead lighting. A tense contemporary house setting, never a courtroom.", [
+      seating("address", "separate chairs for the person addressing the room and the responding player"),
+      seating("listeners", "dark upholstered listener benches"),
+    ], 1),
+  },
+};
+
+export function visualRoomDefinition(roomId: VisualRoomId, roomVersion?: number): VisualRoomDefinition {
+  const current = VISUAL_ROOMS[roomId];
+  if (roomVersion === undefined || roomVersion === current.version) return current;
+  return LEGACY_VISUAL_ROOMS[roomId]?.[roomVersion] ?? current;
+}
+
 export const VISUAL_HOUSE_STYLE = "Contemporary social-strategy house, photorealistic, simple architectural forms, warm lighting, recognizable furniture, minimal clutter, believable conversation staging. Stable materials and camera; no text or watermarks.";
 
 export function mingleVisualRoom(roomId: number): VisualRoomId {

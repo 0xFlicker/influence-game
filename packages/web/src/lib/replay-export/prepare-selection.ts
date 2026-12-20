@@ -125,11 +125,19 @@ async function preparePuzzlerSelectedReplay(
   const clipsByMomentId = new Map(input.audio?.clips.map(clip => [clip.momentId, clip]));
   const audioClips: Record<string, PuzzlerAudioClipEntry> = {};
 
+  await assets.prefetchUrls(
+    descriptor.recordings.flatMap(recording => {
+      if (!recording.versionId) return [];
+      const clip = clipsByMomentId.get(recording.momentId);
+      return clip ? [clip.url] : [];
+    }),
+  );
+
   await runWithConcurrency(
     descriptor.recordings,
     10,
-    async (recording) => {
-      signal.throwIfAborted();
+    async (recording, _index, workerSignal) => {
+      workerSignal.throwIfAborted();
       const prodMoment = resolvedById.get(recording.momentId);
       const sceneMoment = prodMoment?.source.kind === "puzzler-moment"
         ? sceneMomentsById.get(prodMoment.source.momentId)
@@ -154,8 +162,8 @@ async function preparePuzzlerSelectedReplay(
         const key = await assets.cache(clip.url, false, {
           sha256: clip.sha256,
           durationMs: clip.durationMs,
-        });
-        signal.throwIfAborted();
+        }, workerSignal);
+        workerSignal.throwIfAborted();
         const asset = assets.table[key]!;
         if (asset.sha256 !== clip.sha256 || asset.mediaType !== "audio" || !asset.durationMs) {
           throw new Error("Generated audio failed integrity validation");
@@ -172,8 +180,8 @@ async function preparePuzzlerSelectedReplay(
           identity.messageId !== recording.messageId ||
           sha256(identity.text) !== recording.textHash
         ) throw new Error("Imported recording identity changed");
-        const key = await assets.cache(join(directory, `assets/${recording.sha256}`), true);
-        signal.throwIfAborted();
+        const key = await assets.cache(join(directory, `assets/${recording.sha256}`), true, undefined, workerSignal);
+        workerSignal.throwIfAborted();
         const asset = assets.table[key]!;
         if (asset.sha256 !== recording.sha256 || asset.mediaType !== "audio" || !asset.durationMs || Math.abs(asset.durationMs - recording.durationMs) > 50) {
           throw new Error("Imported recording failed integrity validation");
@@ -275,8 +283,9 @@ export async function prepareSelectedReplay(input:Extract<RenderInput,{preparati
   if(selectedIds.some((id,index)=>id!==descriptor.momentIds[index]))throw new Error("Frozen selection order changed");
   const selected=new Set(selectedIds),assets=new ReplayAssets(directory,join(webRoot,"public"),api,signal,undefined,fetcher);
   let selectedMoments=moments.filter(m=>selected.has(m.id));
+  await assets.prefetchUrls(input.audio?.clips.map(clip => clip.url) ?? []);
   const attached=await attachGeneratedAudio({source:selectedMoments,selectedIds,publication:input.audio,hash:sha256,frozen:descriptor.recordings,signal,
-    asset:async clip=>{const key=await assets.cache(clip.url,false,{sha256:clip.sha256,durationMs:clip.durationMs});return assets.table[key]!;}});
+    asset:async(clip,clipSignal)=>{const key=await assets.cache(clip.url,false,{sha256:clip.sha256,durationMs:clip.durationMs},clipSignal);return assets.table[key]!;}});
   selectedMoments=attached.source;
   for(const recording of descriptor.recordings.filter(r=>!r.versionId)) {
     const moment=selectedMoments.find(m=>m.id===recording.momentId),candidates=moment?.segments.filter(c=>recordingIdentity(c))??[];

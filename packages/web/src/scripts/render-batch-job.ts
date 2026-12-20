@@ -44,7 +44,7 @@ export async function runBatchRender(env:NodeJS.ProcessEnv=process.env) {
     if(!response.ok) throw new Error(`render_${operation}_${response.status}`);
     return response.json() as Promise<T>;
   }
-  const claim=await post<{input?:unknown;inputDownload?:{url:string;sha256:string;byteLength:number};mediaDownloads?:Record<string,WorkerMediaDownload>;files:Array<RenderFile & {url:string}>;leaseToken:string;trailer:WorkerClaim|null}>("claim",{
+  const claim=await post<{input?:unknown;inputDownload?:{url:string;sha256:string;byteLength:number};mediaDownloads?:Record<string,WorkerMediaDownload>;mediaDownloadsTruncated?:boolean;files:Array<RenderFile & {url:string}>;leaseToken:string;trailer:WorkerClaim|null}>("claim",{
     workerId:env.AWS_BATCH_JOB_ID ?? crypto.randomUUID(),rendererDigest:env.RENDER_JOB_WORKER_DIGEST,executionId});
   let progress=0, lastHeartbeat=Date.now(), beating=false;
   const heartbeat=setInterval(async()=> {
