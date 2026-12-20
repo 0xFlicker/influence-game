@@ -150,7 +150,7 @@ test("dispatches Google Nano Banana Interactions requests with aspect/size mappi
   const single = await generateVisualImage({ ...request, width: 1536, height: 864, references: [webpRef], imageModel: "google:gemini-nano-banana-2.1" }, journal);
   const singleMeta = await sharp(single.image).metadata();
   expect([singleMeta.format, singleMeta.width, singleMeta.height]).toEqual(["png", 1536, 864]);
-  // 2:1 harmonization edit omits aspect_ratio so Gemini can inherit the assembly ratio
+  // 2:1 harmonization edit pins 21:9 so Gemini cannot drift to ultra-wide ratios
   await generateVisualImage({ ...request, operation: "edit", width: 3072, height: 1536, references: [ref], imageModel: "google:gemini-3-pro-image" }, journal);
   // 2:1 empty panorama uses 21:9
   await generateVisualImage({ ...request, operation: "create", width: 3072, height: 1536, references: [], imageModel: "google:gemini-nano-banana-2.1" }, journal);
@@ -192,12 +192,43 @@ test("dispatches Google Nano Banana Interactions requests with aspect/size mappi
         ],
       },
     ],
-    response_format: { type: "image", image_size: "2K" },
+    response_format: { type: "image", image_size: "2K", aspect_ratio: "21:9" },
   });
   expect(seen[1]!.body.response_format).not.toHaveProperty("mime_type");
   expect(seen[1]!.body.response_format).not.toHaveProperty("delivery");
-  expect(seen[1]!.body.response_format).not.toHaveProperty("aspect_ratio");
   expect(seen[2]!.body.response_format).toMatchObject({ aspect_ratio: "21:9", image_size: "2K" });
+});
+
+test("Google opaque wide edits pin 21:9 and preserve natural aspect without baking #161616 letterbox bars", async () => {
+  const seen: Array<Record<string, unknown>> = [];
+  const panorama21x9 = (await sharp({ create: { width: 2688, height: 1152, channels: 3, background: "#c8b89a" } }).png().toBuffer()).toString("base64");
+  const ref = Buffer.from(png, "base64");
+  globalThis.fetch = Object.assign(async (_url: unknown, init?: RequestInit) => {
+    seen.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+    return googleSuccess(panorama21x9);
+  }, { preconnect: originalFetch.preconnect });
+
+  const result = await generateVisualImage({
+    operation: "edit",
+    background: "opaque",
+    prompt: "Harmonize wide lobby panels",
+    width: 3072,
+    height: 1536,
+    references: [ref],
+  }, journal);
+
+  expect(seen[0]?.response_format).toMatchObject({
+    type: "image",
+    image_size: "2K",
+    aspect_ratio: "21:9",
+  });
+  const meta = await sharp(result.image).metadata();
+  expect([meta.width, meta.height]).toEqual([3072, 1317]);
+  const { data, info } = await sharp(result.image).raw().toBuffer({ resolveWithObject: true });
+  // Top row must contain scene pixels (#c8b89a), never #161616 letterbox bars.
+  expect([data[0], data[1], data[2]]).toEqual([0xc8, 0xb8, 0x9a]);
+  const bottomOffset = ((info.height - 1) * info.width) * info.channels;
+  expect([data[bottomOffset], data[bottomOffset + 1], data[bottomOffset + 2]]).toEqual([0xc8, 0xb8, 0x9a]);
 });
 
 test("Google primary falls back to OpenAI on 503/429 and strips base64 from incomplete error evidence", async () => {
