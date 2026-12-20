@@ -2032,6 +2032,66 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
           signal: lateAbort.signal,
         }),
       ).rejects.toThrow("late shutdown after provider response");
+
+      // Case 5 (PR #583 R4 P1): When preemption occurs after room 1 succeeded and crossed the
+      // soft remaining budget, resuming with the same buildId MUST recover the already-journaled
+      // room 1 asset with ZERO new provider dispatches while still skipping room 2 on budget.
+      const recoveryBuildId = `build-budget-recover-${randomUUID().slice(0, 8)}`;
+      const preemptAfterRoom1 = new AbortController();
+      let initialDispatches = 0;
+      globalThis.fetch = Object.assign(
+        async () => {
+          initialDispatches++;
+          preemptAfterRoom1.abort(new Error("preempted after room 1 journaled"));
+          return new Response(
+            JSON.stringify({
+              data: [{ b64_json: validPng.toString("base64") }],
+              usage: {
+                input_tokens: 1000,
+                output_tokens: 2000,
+                input_tokens_details: { text_tokens: 500, image_tokens: 500, cached_tokens: 0 },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json", "x-request-id": "req-recover-room-1" } },
+          );
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      await expect(
+        generateBuildRoomBackgrounds(db, {
+          buildId: recoveryBuildId,
+          ownerId: "room-owner",
+          repositoryRoot: competitionRepositoryRoot,
+          backgroundId: "influence/rooms-v1/lobby",
+          design,
+          remainingBudgetUsd: 0.05,
+          signal: preemptAfterRoom1.signal,
+        }),
+      ).rejects.toThrow("preempted after room 1 journaled");
+      expect(initialDispatches).toBe(1);
+
+      let resumedDispatches = 0;
+      globalThis.fetch = Object.assign(
+        async () => {
+          resumedDispatches++;
+          throw new Error("No provider dispatch permitted when recovering completed room or budget-skipped room");
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      const recoveredOutcome = await generateBuildRoomBackgrounds(db, {
+        buildId: recoveryBuildId,
+        ownerId: "room-owner",
+        repositoryRoot: competitionRepositoryRoot,
+        backgroundId: "influence/rooms-v1/lobby",
+        design,
+        remainingBudgetUsd: 0.05,
+      });
+      expect(resumedDispatches).toBe(0);
+      expect(recoveredOutcome.rooms).toHaveLength(1);
+      expect(recoveredOutcome.rooms[0]?.asset.id).toBe("main_arena");
+      expect(recoveredOutcome.calls).toBe(1);
+      expect(recoveredOutcome.estimatedCostUsd).toBeCloseTo(0.0665, 6);
+      expect(recoveredOutcome.failures).toEqual(["Skipped side_lounge: build budget reached"]);
     } finally {
       globalThis.fetch = originalFetch;
       if (savedGemini === undefined) delete process.env.GEMINI_API_KEY;

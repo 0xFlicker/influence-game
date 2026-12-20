@@ -176,9 +176,10 @@ async function generateOneJournaledRoom(
     prompt: string;
     referenceBytes: Uint8Array;
     metadata?: Record<string, unknown>;
+    canDispatch?: () => boolean;
     signal?: AbortSignal;
   },
-): Promise<StoredRoomAsset> {
+): Promise<StoredRoomAsset | null> {
   const imageModel = process.env.GEMINI_API_KEY?.trim()
     ? undefined
     : process.env.OPENAI_API_KEY?.trim()
@@ -202,21 +203,9 @@ async function generateOneJournaledRoom(
   };
   const inputHash = sha256Hex(stableJson(savedRequest));
 
-  await db.insert(schema.visualRenderOperations).values(
-    await storeFields(
-      {
-        id: randomUUID(),
-        gameId: null,
-        userId: input.ownerId,
-        operationKey: input.operationKey,
-        inputHash,
-        request: savedRequest,
-      },
-      { request: "json-gzip" },
-    ),
-  ).onConflictDoNothing();
-
-  const [operation] = await loadPayloads(
+  // Check for an already-completed journaled room asset BEFORE enforcing any soft budget gate
+  // or inserting a new operation row, so preemption recovery always reclaims paid work.
+  let [operation] = await loadPayloads(
     db.select().from(schema.visualRenderOperations).where(
       and(
         eq(schema.visualRenderOperations.userId, input.ownerId),
@@ -224,25 +213,52 @@ async function generateOneJournaledRoom(
       ),
     ),
   );
-  if (!operation) throw new Error("Visual render operation could not be reserved for Puzzler room");
-
-  const prior = await loadPayloads(
-    db.select().from(schema.visualRenderAttempts).where(
-      and(
-        eq(schema.visualRenderAttempts.operationId, operation.id),
-        eq(schema.visualRenderAttempts.generation, operation.generation),
-      ),
-    ),
-  );
+  const prior = operation
+    ? await loadPayloads(
+        db.select().from(schema.visualRenderAttempts).where(
+          and(
+            eq(schema.visualRenderAttempts.operationId, operation.id),
+            eq(schema.visualRenderAttempts.generation, operation.generation),
+          ),
+        ),
+      )
+    : [];
   const completed = prior.find(
     entry => entry.image !== null && entry.receipt !== null && !entry.receipt.failure && !entry.receipt.chargeUncertain,
   );
 
   let bytes: Buffer;
 
-  if (completed?.image && completed.receipt) {
+  if (completed?.image && completed.receipt && operation) {
     bytes = Buffer.from(completed.image);
   } else {
+    if (input.canDispatch && !input.canDispatch()) {
+      return null;
+    }
+    if (!operation) {
+      await db.insert(schema.visualRenderOperations).values(
+        await storeFields(
+          {
+            id: randomUUID(),
+            gameId: null,
+            userId: input.ownerId,
+            operationKey: input.operationKey,
+            inputHash,
+            request: savedRequest,
+          },
+          { request: "json-gzip" },
+        ),
+      ).onConflictDoNothing();
+      [operation] = await loadPayloads(
+        db.select().from(schema.visualRenderOperations).where(
+          and(
+            eq(schema.visualRenderOperations.userId, input.ownerId),
+            eq(schema.visualRenderOperations.operationKey, input.operationKey),
+          ),
+        ),
+      );
+      if (!operation) throw new Error("Visual render operation could not be reserved for Puzzler room");
+    }
     const safetyIdentifier = await resolveUserProviderSafetyId(db, input.ownerId);
     const result = await generateVisualImage(
       request,
@@ -339,10 +355,6 @@ export async function generateBuildRoomBackgrounds(
 
   for (const room of planned) {
     input.signal?.throwIfAborted();
-    if (input.remainingBudgetUsd !== undefined && outcome.estimatedCostUsd >= input.remainingBudgetUsd) {
-      outcome.failures.push(`Skipped ${room.id}: build budget reached`);
-      break;
-    }
     const prompt = buildRoomPrompt(input.design, room, selection.label);
     try {
       const generated = await generateOneJournaledRoom(db, {
@@ -352,10 +364,15 @@ export async function generateBuildRoomBackgrounds(
         prompt,
         referenceBytes: stock.bytes,
         metadata: { buildId: input.buildId, roomId: room.id, roomLabel: room.label },
+        canDispatch: () => input.remainingBudgetUsd === undefined || outcome.estimatedCostUsd < input.remainingBudgetUsd,
         signal: input.signal,
       });
       input.signal?.throwIfAborted();
-      outcome.rooms.push(generated);
+      if (generated === null) {
+        outcome.failures.push(`Skipped ${room.id}: build budget reached`);
+      } else {
+        outcome.rooms.push(generated);
+      }
     } catch (error) {
       if (input.signal?.aborted) {
         input.signal.throwIfAborted();
@@ -420,6 +437,7 @@ export async function regenerateVersionRooms(
         signal: options.signal,
       });
       options.signal?.throwIfAborted();
+      if (!result) continue;
       const { asset } = result;
       generatedRooms.push({
         id: asset.id,
