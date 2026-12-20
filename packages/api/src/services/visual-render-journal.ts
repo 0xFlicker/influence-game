@@ -304,11 +304,12 @@ function isAvailabilityFailure(receipt: VisualImageReceipt): boolean {
 function isModerationBlocked(receipt: VisualImageReceipt): boolean {
   return !receipt.chargeUncertain && receipt.moderationBlocked === true;
 }
-function isFallbackPermitted(receipt: VisualImageReceipt, fallback: VisualFallbackConfig): boolean {
+export function isVisualFallbackPermitted(receipt: VisualImageReceipt, fallback: VisualFallbackConfig): boolean {
   if (fallback.model === "none") return false;
   if (isAvailabilityFailure(receipt)) return true;
   return fallback.trigger === "availability_and_moderation" && isModerationBlocked(receipt);
 }
+const isFallbackPermitted = isVisualFallbackPermitted;
 export function isNonRetryableVisualReceipt(receipt: VisualImageReceipt | null | undefined): boolean {
   if (!receipt) return false;
   if (receipt.moderationBlocked === true) return true;

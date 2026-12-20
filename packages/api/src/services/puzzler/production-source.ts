@@ -139,9 +139,10 @@ export function decodePuzzlerProductionSnapshot(value: unknown): PuzzlerProducti
     }
     assetDigests = {};
     for (const [assetId, digest] of entries) {
+      const codePointLength = Array.from(assetId).length;
       if (
-        !assetId ||
-        assetId.length > 128 ||
+        codePointLength < 1 ||
+        codePointLength > 128 ||
         typeof digest !== "string" ||
         !/^sha256:[a-f0-9]{64}$/.test(digest)
       ) {

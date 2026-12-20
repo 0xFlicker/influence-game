@@ -2398,7 +2398,7 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
         }),
       ).rejects.toThrow("initial preemption");
 
-      for (const hookName of ["afterLockAcquired", "beforeReserveCommit"] as const) {
+      for (const hookName of ["afterLockAcquired", "beforeReserveCommit", "afterReserveCommit"] as const) {
         const cancelCtrl = new AbortController();
         let hookFetchCalls = 0;
         globalThis.fetch = Object.assign(
@@ -2440,6 +2440,46 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
           .where(eq(schema.visualRenderAttempts.operationId, rbOp!.id));
         expect(rbAttempts).toHaveLength(1);
       }
+
+      // Also verify afterReserveCommit cancellation on a brand-new operation cleans up both
+      // the undispatched attempt and the newly inserted blank operation row.
+      const postCommitNewBuildId = `build-cancel-post-commit-new-${randomUUID().slice(0, 8)}`;
+      const postCommitNewAbort = new AbortController();
+      let postCommitNewCalls = 0;
+      globalThis.fetch = Object.assign(
+        async () => {
+          postCommitNewCalls++;
+          throw new Error("No provider call expected on post-commit pre-fetch cancellation");
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      await expect(
+        generateBuildRoomBackgrounds(db, {
+          buildId: postCommitNewBuildId,
+          ownerId: "room-owner",
+          repositoryRoot: competitionRepositoryRoot,
+          backgroundId: "influence/rooms-v1/lobby",
+          design: { ...design, communication: [] },
+          signal: postCommitNewAbort.signal,
+          hooksForTests: {
+            afterReserveCommit: async () => {
+              postCommitNewAbort.abort(new Error("cancelled after COMMIT before fetch"));
+            },
+          },
+        }),
+      ).rejects.toThrow("cancelled after COMMIT before fetch");
+      expect(postCommitNewCalls).toBe(0);
+      expect(
+        await db
+          .select({ id: schema.visualRenderOperations.id })
+          .from(schema.visualRenderOperations)
+          .where(
+            and(
+              eq(schema.visualRenderOperations.userId, "room-owner"),
+              eq(schema.visualRenderOperations.operationKey, `puzzler-room:${postCommitNewBuildId}:main_arena`),
+            ),
+          ),
+      ).toHaveLength(0);
 
       // Case 9 (F-002): Late successful gen-1 completion arriving between initial read and reservation
       // lock MUST be reclaimed under lock with ZERO new provider calls; and a stale/expired build lease
@@ -2593,6 +2633,93 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
         .where(eq(schema.visualRenderOperations.id, leaseOpId));
       expect(leaseOpAfter?.generation).toBe(1);
 
+      // F-002 (a): Cancelled build retaining matching ownerEpoch and future leaseExpiresAt MUST be rejected.
+      const cancelledBuildId = `build-lease-cancelled-${randomUUID().slice(0, 8)}`;
+      await db.insert(schema.competitionBuilds).values({
+        id: cancelledBuildId,
+        ownerId: "room-owner",
+        requestId: `req-${cancelledBuildId}`,
+        requestHash: canonicalDigest({ buildId: cancelledBuildId }),
+        stage: "cancelled",
+        ownerEpoch: "matching-epoch-1",
+        leaseExpiresAt: new Date(Date.now() + 60_000),
+        input: await storeJson({ kind: "new" }),
+        checkpoint: await storeJson({}),
+      });
+      let cancelledBuildCalls = 0;
+      globalThis.fetch = Object.assign(
+        async () => {
+          cancelledBuildCalls++;
+          throw new Error("Cancelled build must never dispatch room generation");
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      await expect(
+        generateBuildRoomBackgrounds(db, {
+          buildId: cancelledBuildId,
+          ownerId: "room-owner",
+          ownerEpoch: "matching-epoch-1",
+          repositoryRoot: competitionRepositoryRoot,
+          backgroundId: "influence/rooms-v1/lobby",
+          design: { ...design, communication: [] },
+        }),
+      ).rejects.toBeInstanceOf(RoomBuildLeaseLostError);
+      expect(cancelledBuildCalls).toBe(0);
+
+      // F-002 (b): Lease expiring in wall-clock time while reservation is in-flight before COMMIT
+      // MUST fail closed via clock_timestamp() revalidation and roll back cleanly.
+      const expiringBuildId = `build-lease-expiring-${randomUUID().slice(0, 8)}`;
+      await db.insert(schema.competitionBuilds).values({
+        id: expiringBuildId,
+        ownerId: "room-owner",
+        requestId: `req-${expiringBuildId}`,
+        requestHash: canonicalDigest({ buildId: expiringBuildId }),
+        stage: "authoring",
+        ownerEpoch: "expiring-epoch-1",
+        leaseExpiresAt: new Date(Date.now() + 60_000),
+        input: await storeJson({ kind: "new" }),
+        checkpoint: await storeJson({}),
+      });
+      let expiringLeaseCalls = 0;
+      globalThis.fetch = Object.assign(
+        async () => {
+          expiringLeaseCalls++;
+          throw new Error("Expired lease must never dispatch room generation");
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      await expect(
+        generateBuildRoomBackgrounds(db, {
+          buildId: expiringBuildId,
+          ownerId: "room-owner",
+          ownerEpoch: "expiring-epoch-1",
+          repositoryRoot: competitionRepositoryRoot,
+          backgroundId: "influence/rooms-v1/lobby",
+          design: { ...design, communication: [] },
+          hooksForTests: {
+            beforeReserveCommit: async () => {
+              // Expire lease out-of-band on a separate connection while reservation tx is open.
+              await db
+                .update(schema.competitionBuilds)
+                .set({ leaseExpiresAt: new Date(Date.now() - 5_000) })
+                .where(eq(schema.competitionBuilds.id, expiringBuildId));
+            },
+          },
+        }),
+      ).rejects.toBeInstanceOf(RoomBuildLeaseLostError);
+      expect(expiringLeaseCalls).toBe(0);
+      expect(
+        await db
+          .select({ id: schema.visualRenderOperations.id })
+          .from(schema.visualRenderOperations)
+          .where(
+            and(
+              eq(schema.visualRenderOperations.userId, "room-owner"),
+              eq(schema.visualRenderOperations.operationKey, `puzzler-room:${expiringBuildId}:main_arena`),
+            ),
+          ),
+      ).toHaveLength(0);
+
       // Case 10 (F-003): Cumulative 2-call provider ceiling holds across BOTH multi-provider fallback
       // sequences when both GEMINI_API_KEY and OPENAI_API_KEY are configured:
       // (a) Gen 1 primary 503 + fallback aborted -> resume MUST NOT issue a 3rd call.
@@ -2676,6 +2803,48 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
       expect(resumedB.rooms).toHaveLength(0);
       expect(resumedB.calls).toBe(2);
       expect(resumedB.failures[0]).toContain("preemption recovery limit exhausted");
+
+      // Case 10b (F-006): Confirmed primary moderation block MUST still permit cross-provider fallback
+      // under the engine's default availability_and_moderation fallback policy (matching visualImageJournal).
+      const moderationFallbackBuildId = `build-f006-mod-${randomUUID().slice(0, 8)}`;
+      let modFallbackCalls = 0;
+      globalThis.fetch = Object.assign(
+        async () => {
+          modFallbackCalls++;
+          if (modFallbackCalls === 1) {
+            return new Response(
+              JSON.stringify({
+                error: { code: 400, message: "Request blocked by safety policy", status: "INVALID_ARGUMENT" },
+              }),
+              { status: 400, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              data: [{ b64_json: validPng.toString("base64") }],
+              usage: {
+                input_tokens: 1000,
+                output_tokens: 2000,
+                input_tokens_details: { text_tokens: 500, image_tokens: 500, cached_tokens: 0 },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json", "x-request-id": "req-mod-fallback-2" } },
+          );
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      const modFallbackOutcome = await generateBuildRoomBackgrounds(db, {
+        buildId: moderationFallbackBuildId,
+        ownerId: "room-owner",
+        repositoryRoot: competitionRepositoryRoot,
+        backgroundId: "influence/rooms-v1/lobby",
+        design: { ...design, communication: [] },
+      });
+      expect(modFallbackCalls).toBe(2);
+      expect(modFallbackOutcome.rooms).toHaveLength(1);
+      expect(modFallbackOutcome.rooms[0]?.asset.id).toBe("main_arena");
+      expect(modFallbackOutcome.failures).toEqual([]);
+      expect(modFallbackOutcome.calls).toBe(2);
 
       // Case 11 (F-004): response.text() interruption qualifies for preemption recovery ONLY on
       // non-definitive responses (e.g. HTTP 200), NEVER on definitive HTTP 400 rejections, and an
@@ -2963,7 +3132,7 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
       }
     };
 
-    // Accepted cases: omitted, empty map, 32 entries, 128-char key
+    // Accepted cases: omitted, empty map, 32 entries, 128-char ASCII key, 64/65/128 supplementary Unicode code points
     assertParity(baseSnapshot, true);
     assertParity({ ...baseSnapshot, assetDigests: {} }, true);
     assertParity(
@@ -2974,8 +3143,11 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
       true,
     );
     assertParity({ ...baseSnapshot, assetDigests: { ["a".repeat(128)]: digest } }, true);
+    assertParity({ ...baseSnapshot, assetDigests: { ["🎭".repeat(64)]: digest } }, true);
+    assertParity({ ...baseSnapshot, assetDigests: { ["🎭".repeat(65)]: digest } }, true);
+    assertParity({ ...baseSnapshot, assetDigests: { ["🎭".repeat(128)]: digest } }, true);
 
-    // Rejected cases: 33 entries, empty key, 129-char key, malformed digest, unknown snapshot field
+    // Rejected cases: 33 entries, empty key, 129-char ASCII key, 129 Unicode code points, malformed digest, unknown snapshot field
     assertParity(
       {
         ...baseSnapshot,
@@ -2985,6 +3157,7 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
     );
     assertParity({ ...baseSnapshot, assetDigests: { "": digest } }, false);
     assertParity({ ...baseSnapshot, assetDigests: { ["a".repeat(129)]: digest } }, false);
+    assertParity({ ...baseSnapshot, assetDigests: { ["🎭".repeat(129)]: digest } }, false);
     assertParity({ ...baseSnapshot, assetDigests: { main_arena: "not-a-digest" } }, false);
     assertParity({ ...baseSnapshot, unknownExtraField: true }, false);
   });

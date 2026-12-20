@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { and, asc, desc, eq, gt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, isNull, sql } from "drizzle-orm";
 import sharp from "sharp";
 import type { CompetitionBackgroundId } from "@influence/engine/competitions/backgrounds";
 import type { CompetitionMediaAsset } from "@influence/engine/competitions/manifest";
@@ -23,11 +23,11 @@ import {
   visualImageSettings,
   visualPrimaryProvider,
   type VisualImageJournal,
-  type VisualImageReceipt,
   type VisualImageRequest,
 } from "../../visual-image-provider";
 import {
   isNonRetryableVisualReceipt,
+  isVisualFallbackPermitted,
   visualImageJournal,
   VisualRenderRecoveryRequired,
 } from "../../visual-render-journal";
@@ -77,10 +77,12 @@ export interface RoomGeneratorTestHooks {
   beforeReserveTransaction?: () => Promise<void>;
   afterLockAcquired?: () => Promise<void>;
   beforeReserveCommit?: () => Promise<void>;
+  afterReserveCommit?: () => Promise<void>;
 }
 
 type VisualRenderOperationRow = Hydrated<typeof schema.visualRenderOperations.$inferSelect>;
 type VisualRenderAttemptRow = Hydrated<typeof schema.visualRenderAttempts.$inferSelect>;
+type RawVisualRenderAttemptRow = typeof schema.visualRenderAttempts.$inferSelect;
 
 class ReclaimedCompletedRoomError extends Error {
   constructor(
@@ -92,17 +94,14 @@ class ReclaimedCompletedRoomError extends Error {
   }
 }
 
-function isCompletedRoomAttempt(entry: Pick<VisualRenderAttemptRow, "image" | "receipt">): boolean {
+function isCompletedRoomAttempt(
+  entry: Pick<VisualRenderAttemptRow | RawVisualRenderAttemptRow, "image" | "receipt">,
+): boolean {
   return entry.image !== null && entry.receipt !== null && !entry.receipt.failure && !entry.receipt.chargeUncertain;
 }
 
-function isAvailabilityFailureReceipt(receipt: VisualImageReceipt): boolean {
-  if (typeof receipt.availabilityFailure === "boolean") return receipt.availabilityFailure;
-  return receipt.status === 429 || (receipt.status !== null && receipt.status >= 500 && receipt.status <= 599);
-}
-
 function isInterruptedRoomAttempt(
-  entry: Pick<VisualRenderAttemptRow, "image" | "localization" | "receipt" | "reconciliation">,
+  entry: Pick<VisualRenderAttemptRow | RawVisualRenderAttemptRow, "image" | "localization" | "receipt" | "reconciliation">,
 ): boolean {
   if (entry.image !== null || entry.localization !== null || entry.reconciliation !== null) {
     return false;
@@ -342,26 +341,89 @@ async function generateOneJournaledRoom(
       : request;
 
     let reservedOperation: VisualRenderOperationRow | null = operation ?? null;
+    const releaseUndispatchedReservation = async (reservation: {
+      attemptId: string;
+      operationId: string;
+      createdOperation: boolean;
+      priorGeneration: number | null;
+      reservedGeneration: number;
+    }) => {
+      await db.transaction(async (tx) => {
+        const [lockedOp] = await tx
+          .select({ id: schema.visualRenderOperations.id, generation: schema.visualRenderOperations.generation })
+          .from(schema.visualRenderOperations)
+          .where(eq(schema.visualRenderOperations.id, reservation.operationId))
+          .for("update");
+        if (!lockedOp) return;
+        const deleted = await tx
+          .delete(schema.visualRenderAttempts)
+          .where(
+            and(
+              eq(schema.visualRenderAttempts.id, reservation.attemptId),
+              isNull(schema.visualRenderAttempts.receipt),
+              isNull(schema.visualRenderAttempts.finishedAt),
+            ),
+          )
+          .returning({ id: schema.visualRenderAttempts.id });
+        if (deleted.length === 0) return;
+
+        if (reservation.priorGeneration !== null && lockedOp.generation === reservation.reservedGeneration) {
+          const remainingOnReservedGen = await tx
+            .select({ id: schema.visualRenderAttempts.id })
+            .from(schema.visualRenderAttempts)
+            .where(
+              and(
+                eq(schema.visualRenderAttempts.operationId, reservation.operationId),
+                eq(schema.visualRenderAttempts.generation, reservation.reservedGeneration),
+              ),
+            )
+            .limit(1);
+          if (remainingOnReservedGen.length === 0) {
+            await tx
+              .update(schema.visualRenderOperations)
+              .set({ generation: reservation.priorGeneration })
+              .where(
+                and(
+                  eq(schema.visualRenderOperations.id, reservation.operationId),
+                  eq(schema.visualRenderOperations.generation, reservation.reservedGeneration),
+                ),
+              );
+          }
+        } else if (reservation.createdOperation) {
+          const remainingAny = await tx
+            .select({ id: schema.visualRenderAttempts.id })
+            .from(schema.visualRenderAttempts)
+            .where(eq(schema.visualRenderAttempts.operationId, reservation.operationId))
+            .limit(1);
+          if (remainingAny.length === 0) {
+            await tx
+              .delete(schema.visualRenderOperations)
+              .where(eq(schema.visualRenderOperations.id, reservation.operationId));
+          }
+        }
+      });
+    };
+
     const roomJournal: VisualImageJournal = {
       async begin(beginInput) {
         await input.hooksForTests?.beforeReserveTransaction?.();
         input.signal?.throwIfAborted();
 
-        const reserved = await db.transaction(async (tx) => {
-          // 1. Fence build lease ownership so a preempted/expired worker cannot supersede a live dispatch.
+        const reservation = await db.transaction(async (tx) => {
+          // 1. Fast pre-check of build lease & eligible stage without holding a lock across S3 reads.
           if (input.buildLease) {
-            const [activeLease] = await tx
+            const [eligibleBuild] = await tx
               .select({ id: schema.competitionBuilds.id })
               .from(schema.competitionBuilds)
               .where(
                 and(
                   eq(schema.competitionBuilds.id, input.buildLease.buildId),
                   eq(schema.competitionBuilds.ownerEpoch, input.buildLease.ownerEpoch),
-                  gt(schema.competitionBuilds.leaseExpiresAt, sql`now()`),
+                  eq(schema.competitionBuilds.stage, "authoring"),
+                  gt(schema.competitionBuilds.leaseExpiresAt, sql`clock_timestamp()`),
                 ),
-              )
-              .for("share");
-            if (!activeLease) {
+              );
+            if (!eligibleBuild) {
               throw new RoomBuildLeaseLostError(input.buildLease.buildId);
             }
           }
@@ -370,8 +432,14 @@ async function generateOneJournaledRoom(
 
           // 2. Create the operation (if absent) and acquire its row lock atomically inside the
           //    same transaction as attempt reservation so pre-dispatch aborts roll back cleanly.
+          let createdOperation = false;
           if (storedOperationValues) {
-            await tx.insert(schema.visualRenderOperations).values(storedOperationValues).onConflictDoNothing();
+            const inserted = await tx
+              .insert(schema.visualRenderOperations)
+              .values(storedOperationValues)
+              .onConflictDoNothing()
+              .returning({ id: schema.visualRenderOperations.id });
+            createdOperation = inserted.length > 0;
           }
           const [locked] = await loadPayloads(
             tx
@@ -392,22 +460,23 @@ async function generateOneJournaledRoom(
           await input.hooksForTests?.afterLockAcquired?.();
           input.signal?.throwIfAborted();
 
-          // 3. Re-check ALL attempts across ALL generations under the operation lock so a late
-          //    successful completion is immediately reclaimed with zero duplicate provider calls.
-          const lockedAttempts = await loadPayloads(
-            tx
-              .select()
-              .from(schema.visualRenderAttempts)
-              .where(eq(schema.visualRenderAttempts.operationId, locked.id))
-              .orderBy(
-                desc(schema.visualRenderAttempts.generation),
-                desc(schema.visualRenderAttempts.createdAt),
-                desc(schema.visualRenderAttempts.id),
-              ),
-          );
-          const lockedCompleted = lockedAttempts.find(isCompletedRoomAttempt);
-          if (lockedCompleted?.image && lockedCompleted.receipt) {
-            throw new ReclaimedCompletedRoomError(locked, Buffer.from(lockedCompleted.image));
+          // 3. Re-check ALL attempts across ALL generations under the operation lock without
+          //    downloading attempt image bytes unless an accepted completed image exists.
+          const lockedAttempts = await tx
+            .select()
+            .from(schema.visualRenderAttempts)
+            .where(eq(schema.visualRenderAttempts.operationId, locked.id))
+            .orderBy(
+              desc(schema.visualRenderAttempts.generation),
+              desc(schema.visualRenderAttempts.createdAt),
+              desc(schema.visualRenderAttempts.id),
+            );
+          const lockedCompletedRef = lockedAttempts.find(isCompletedRoomAttempt);
+          if (lockedCompletedRef) {
+            const [hydratedCompleted] = await loadPayloads([lockedCompletedRef]);
+            if (hydratedCompleted?.image && hydratedCompleted.receipt) {
+              throw new ReclaimedCompletedRoomError(locked, Buffer.from(hydratedCompleted.image));
+            }
           }
 
           // 4. Enforce the cumulative provider-dispatch ceiling across all generations AND fallbacks.
@@ -424,6 +493,7 @@ async function generateOneJournaledRoom(
           const primaryProvider = visualPrimaryProvider(locked.request);
           const isFallback = beginInput.provider !== primaryProvider;
           let activeOperation = locked;
+          let priorGeneration: number | null = null;
           let currentGenAttempts = lockedAttempts.filter(entry => entry.generation === locked.generation);
 
           // 5. If the current generation has a prior attempt and we are starting a primary attempt,
@@ -447,6 +517,7 @@ async function generateOneJournaledRoom(
               if (!advanced) {
                 throw new Error("Visual render operation generation changed during preemption recovery");
               }
+              priorGeneration = locked.generation;
               activeOperation = advanced;
               currentGenAttempts = [];
             } else {
@@ -459,7 +530,7 @@ async function generateOneJournaledRoom(
             }
           }
 
-          // 6. Validate provider/fallback rules on the active generation before reserving the attempt.
+          // 6. Validate provider/fallback rules using the shared journal fallback policy.
           const primary = currentGenAttempts.find(entry => entry.provider === primaryProvider);
           const primaryModel = savedVisualImageModel(activeOperation.request)
             ?? (primaryProvider === "openai"
@@ -480,7 +551,7 @@ async function generateOneJournaledRoom(
               || primary.receipt.aborted === true
               || resolvedFallback.model === "none"
               || beginInput.provider !== allowedFallbackProvider
-              || !isAvailabilityFailureReceipt(primary.receipt)
+              || !isVisualFallbackPermitted(primary.receipt, resolvedFallback)
             ))
           ) {
             throw new VisualRenderRecoveryRequired(
@@ -489,21 +560,61 @@ async function generateOneJournaledRoom(
             );
           }
 
+          const attemptId = randomUUID();
           await tx.insert(schema.visualRenderAttempts).values({
-            id: randomUUID(),
+            id: attemptId,
             operationId: activeOperation.id,
             generation: activeOperation.generation,
             ...beginInput,
           });
 
-          // Final pre-commit cancellation guard: rolls back operation creation, generation bump,
-          // and attempt reservation atomically if shutdown fired during reservation.
+          // Final pre-commit guards: re-verify build ownership, eligible stage, and actual
+          // wall-clock expiry under FOR SHARE right before COMMIT, and check cancellation so
+          // Postgres rolls back operation creation, generation bump, and attempt reservation atomically.
           await input.hooksForTests?.beforeReserveCommit?.();
+          if (input.buildLease) {
+            const [activeLease] = await tx
+              .select({ id: schema.competitionBuilds.id })
+              .from(schema.competitionBuilds)
+              .where(
+                and(
+                  eq(schema.competitionBuilds.id, input.buildLease.buildId),
+                  eq(schema.competitionBuilds.ownerEpoch, input.buildLease.ownerEpoch),
+                  eq(schema.competitionBuilds.stage, "authoring"),
+                  gt(schema.competitionBuilds.leaseExpiresAt, sql`clock_timestamp()`),
+                ),
+              )
+              .for("share");
+            if (!activeLease) {
+              throw new RoomBuildLeaseLostError(input.buildLease.buildId);
+            }
+          }
           input.signal?.throwIfAborted();
-          return activeOperation;
+          return {
+            operation: activeOperation,
+            attemptId,
+            createdOperation,
+            priorGeneration,
+            reservedGeneration: activeOperation.generation,
+          };
         });
 
-        reservedOperation = reserved;
+        // Post-COMMIT, pre-dispatch check: if cancellation arrived during COMMIT before any network
+        // request was issued, release the confirmed undispatched reservation and restore prior state.
+        await input.hooksForTests?.afterReserveCommit?.();
+        if (input.signal?.aborted) {
+          await releaseUndispatchedReservation({
+            attemptId: reservation.attemptId,
+            operationId: reservation.operation.id,
+            createdOperation: reservation.createdOperation,
+            priorGeneration: reservation.priorGeneration,
+            reservedGeneration: reservation.reservedGeneration,
+          });
+          input.signal.throwIfAborted();
+        }
+
+        storedOperationValues = null;
+        reservedOperation = reservation.operation;
       },
       async finish(receipt, image, localization) {
         if (!reservedOperation) {
