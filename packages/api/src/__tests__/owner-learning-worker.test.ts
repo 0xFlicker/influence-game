@@ -25,6 +25,7 @@ import {
   startOwnerLearningFailureReconciliationLoop,
 } from "../services/owner-learning-worker.js";
 import {
+  createOwnerLearningOpenAIProvider,
   OwnerLearningAttemptPersistenceError,
   OwnerLearningProviderError,
   type OwnerLearningProvider,
@@ -4458,6 +4459,102 @@ describe("owner learning worker durability", () => {
     const [link] = await db.select().from(schema.agentLearningReviewGames)
       .where(eq(schema.agentLearningReviewGames.reviewId, started.reviewId!));
     expect(link?.gameEvidenceId).not.toBeNull();
+  });
+
+  test("PR #593 F-003: cancellation during dispatch-intent persistence leaves unsent call resumable across lease expiry without consuming an attempt", async () => {
+    const db = await setupTestDB();
+    const fixture = await insertPlayedOwnerLearningAgent(db);
+    const reviewId = await startFixtureOwnerLearningReview(db, fixture);
+    const t0 = new Date("2026-08-04T03:00:00.000Z");
+    const firstClaim = await claimOwnerLearningReview(db, {
+      targetReviewId: reviewId,
+      now: t0,
+    });
+    expect(firstClaim).not.toBeNull();
+
+    const reservation = await reserveOwnerLearningCall(db, {
+      reviewId,
+      leaseToken: firstClaim!.leaseToken,
+      stage: "scanning_narratives",
+      inputPolicyHash: "hash-cancel-intent-recovery",
+      requestEvidence: { instructions: "Review.", games: [{ gameId: "g-1" }] },
+      now: new Date("2026-08-04T03:00:01.000Z"),
+    });
+    expect(reservation.reused).toBe(false);
+    expect(reservation.ordinal).toBe(1);
+    expect(reservation.attemptOrdinal).toBe(1);
+
+    const realObserver = createOwnerLearningTransportObserver(db, {
+      reviewId,
+      callId: reservation.callId,
+      leaseToken: firstClaim!.leaseToken,
+    });
+    const controller = new AbortController();
+    let releaseIntentWrite!: () => void;
+    const intentWriteGate = new Promise<void>((resolve) => { releaseIntentWrite = resolve; });
+    let rawFetchCalls = 0;
+
+    const provider = createOwnerLearningOpenAIProvider({
+      apiKey: "sk-test-worker-cancel-intent",
+      fetch: async () => {
+        rawFetchCalls += 1;
+        return new Response("{}", { status: 200 });
+      },
+      wait: async () => undefined,
+      now: () => new Date("2026-08-04T03:00:02.000Z"),
+    });
+
+    const invokePromise = provider.invoke({
+      input: { instructions: "Review.", games: [{ gameId: "g-1" }] },
+      responseSchema: { type: "object", additionalProperties: false },
+      serviceTier: "auto",
+      signal: controller.signal,
+      observer: {
+        async onDispatchIntent(event) {
+          await realObserver.onDispatchIntent(event);
+          await intentWriteGate;
+        },
+        onTerminalOutcome: (event) => realObserver.onTerminalOutcome(event),
+      },
+      resumeTransport: reservation.resumeTransport,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    controller.abort(new Error("SIGTERM during dispatch intent persistence"));
+    releaseIntentWrite();
+    await expect(invokePromise).rejects.toThrow();
+    expect(rawFetchCalls).toBe(0);
+
+    // After lease expiry, worker-2 claims the review: reconcileExpiredReviewCalls must treat the
+    // confirmed unsent receipt (httpStatus=0) as resumable instead of failing as worker_interrupted/ambiguous.
+    const tExpired = new Date("2026-08-04T03:10:00.000Z");
+    const secondClaim = await claimOwnerLearningReview(db, {
+      targetReviewId: reviewId,
+      now: tExpired,
+    });
+    expect(secondClaim).not.toBeNull();
+
+    const resumed = await reserveOwnerLearningCall(db, {
+      reviewId,
+      leaseToken: secondClaim!.leaseToken,
+      stage: "scanning_narratives",
+      inputPolicyHash: "hash-cancel-intent-recovery",
+      requestEvidence: { instructions: "Review.", games: [{ gameId: "g-1" }] },
+      now: new Date("2026-08-04T03:10:01.000Z"),
+    });
+    expect(resumed.reused).toBe(true);
+    expect(resumed.callId).toBe(reservation.callId);
+    expect(resumed.ordinal).toBe(1);
+    expect(resumed.attemptOrdinal).toBe(1);
+    expect(resumed.resumeTransport.nextTransportOrdinal).toBe(2);
+
+    const calls = await db.select().from(schema.agentLearningReviewCalls)
+      .where(eq(schema.agentLearningReviewCalls.reviewId, reviewId));
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.state).toBe("dispatched");
+    expect(calls[0]!.transportReceipts).toHaveLength(1);
+    expect(calls[0]!.transportReceipts[0]!.terminalHttpStatus).toBe(0);
+    expect(calls[0]!.transportReceipts[0]!.terminalOutcomeAt).not.toBeNull();
   });
 });
 

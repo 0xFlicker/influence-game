@@ -393,7 +393,7 @@ export function createOwnerLearningOpenAIProvider(options: {
       } catch (error) {
         if (attemptPersistenceError !== undefined) throw attemptPersistenceError;
         if (providerTransportError !== undefined) throw providerTransportError;
-        if (isAbortError(error)) throw error;
+        if (isAbortError(error) || request.signal?.aborted) throw error;
         const diagnostic = ownerLearningProviderDiagnostic(
           error,
           request.diagnosticContext,

@@ -75,6 +75,7 @@ export interface AudioClipRetakeItemState {
   lineMomentId: string;
   status: "pending" | "ready" | "failed";
   attemptsConsumed?: number;
+  undispatchedAuthRetries?: number;
   versionId?: string;
   clipId?: string;
   costMicrousd?: number;
@@ -1186,7 +1187,7 @@ export async function runAudioClipRetakeJob(
         priorConsumedAttempts >= MAX_RETAKE_ATTEMPTS_PER_CLIP
           ? `Audio retake attempt allowance (${MAX_RETAKE_ATTEMPTS_PER_CLIP}) exhausted across worker interruptions`
           : null;
-      let undispatchedAuthRetries = 0;
+      let undispatchedAuthRetries = item.undispatchedAuthRetries ?? 0;
       const MAX_UNDISPATCHED_AUTH_RETRIES = 3;
 
       for (let attempt = priorConsumedAttempts; attempt < MAX_RETAKE_ATTEMPTS_PER_CLIP; attempt++) {
@@ -1290,7 +1291,11 @@ export async function runAudioClipRetakeJob(
               ? error.evidence
               : { retakeJobId: job.id, failure: error instanceof Error ? error.message : "Audio retake failed" },
           );
-          if (!isUndispatchedAuth) {
+          const authBackoffAttempt = undispatchedAuthRetries;
+          if (canRetryUndispatchedAuth) {
+            undispatchedAuthRetries++;
+            item.undispatchedAuthRetries = undispatchedAuthRetries;
+          } else if (!isUndispatchedAuth) {
             item.attemptsConsumed = attempt + 1;
           }
           const failCheckpointPayload = await storeJson(payload as unknown as Record<string, unknown>);
@@ -1318,12 +1323,11 @@ export async function runAudioClipRetakeJob(
           clipError = error instanceof Error ? error.message : "Audio retake failed";
           if (!canRetry) break;
           const delayMs = backoffFor(
-            canRetryUndispatchedAuth ? undispatchedAuthRetries : attempt,
+            canRetryUndispatchedAuth ? authBackoffAttempt : attempt,
             effectiveVoice.provider,
             error instanceof AudioProviderFailure ? error.retryAfterMs : undefined,
           );
           if (canRetryUndispatchedAuth) {
-            undispatchedAuthRetries++;
             attempt--;
           }
           await new Promise<void>((resolve, reject) => {

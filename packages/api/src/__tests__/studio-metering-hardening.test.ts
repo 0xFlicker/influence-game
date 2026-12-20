@@ -4157,5 +4157,67 @@ describe("Pass A metering, render retry, sparse audio, and retake hardening", ()
     expect(unbilledFailed).toHaveLength(2);
     expect(billedFailed).toHaveLength(2);
     expect(succeeded).toHaveLength(1);
+
+    // Part B (F-006): interrupting during undispatched auth backoff checkpoints undispatchedAuthRetries
+    // so worker restarts only receive the remaining auth retry allowance (never resetting to 3).
+    const boundedRetake = await enqueueAudioClipRetake(
+      db,
+      gameId,
+      "producer-user",
+      {
+        requestId: "retake-wif-auth-bound-restart-1",
+        momentIds: [momentId],
+        autoActivate: false,
+        direction: { style: "urgent" },
+      },
+      { isProducer: true },
+    );
+
+    const backoffAbort = new AbortController();
+    let boundedRun1Calls = 0;
+    const boundedFirst = await runAudioClipRetakeJob(db, {
+      onlyJobId: boundedRetake.jobId,
+      signal: backoffAbort.signal,
+      backoffMs: (attemptIndex) => {
+        if (attemptIndex === 1) {
+          // Interrupt during backoff right after the 2nd undispatched auth failure.
+          backoffAbort.abort(new Error("SIGTERM during auth retry backoff"));
+          return 5_000;
+        }
+        return 0;
+      },
+      provider: async () => {
+        boundedRun1Calls += 1;
+        throw new AudioProviderFailure("Gemini auth failed before dispatch", true, { stage: "auth" }, { dispatched: false });
+      },
+    });
+    expect(boundedFirst).toBe("interrupted");
+    expect(boundedRun1Calls).toBe(2);
+
+    // Worker 2 resumes with only 1 remaining retry allowance (2 already consumed out of 3):
+    // 1 retryable attempt + 1 final failure = 2 calls total before failing cleanly.
+    let boundedRun2Calls = 0;
+    const boundedSecond = await runAudioClipRetakeJob(db, {
+      onlyJobId: boundedRetake.jobId,
+      backoffMs: () => 0,
+      provider: async () => {
+        boundedRun2Calls += 1;
+        throw new AudioProviderFailure("Gemini auth still unavailable", true, { stage: "auth" }, { dispatched: false });
+      },
+    });
+    expect(boundedSecond).toBe("processed");
+    expect(boundedRun2Calls).toBe(2);
+
+    const [exhaustedJob] = await db
+      .select()
+      .from(schema.audioClipRetakeJobs)
+      .where(eq(schema.audioClipRetakeJobs.id, boundedRetake.jobId));
+    expect(exhaustedJob?.status).toBe("failed");
+    expect(exhaustedJob?.failedCount).toBe(1);
+    const exhaustedPayload = await readJson(exhaustedJob!.requestPayload!) as {
+      items: Array<{ undispatchedAuthRetries?: number; attemptsConsumed?: number }>;
+    };
+    expect(exhaustedPayload.items[0]?.undispatchedAuthRetries).toBe(3);
+    expect(exhaustedPayload.items[0]?.attemptsConsumed ?? 0).toBe(0);
   });
 });
