@@ -7,6 +7,13 @@ import { buildPlaybackMatchContext, parseLiveEmbedStateMessage } from "../shared
 import { withThemeParam } from "../shared/playback-helpers.js";
 import { parseHouseVisualsMeta, resolveTurningPointPlateUrl } from "../shared/visual-helpers.js";
 import { CharacterStandee, ContestantAvatar } from "../shared/visual-components.js";
+import {
+  DEFAULT_HOUSE_WAKE_THRESHOLDS,
+  HouseWakeActivity,
+} from "../shared/HouseWakeActivity.js";
+import type { HouseMcpAppHandle, McpToolCallResult, UseHouseMcpAppOptions } from "../shared/mcp-client.js";
+import { ExplorerApp } from "../explorer/ExplorerApp.js";
+import { PlaybackApp } from "../playback/PlaybackApp.js";
 import type { ExplorerNav } from "../explorer/types.js";
 import { RoundFactsView } from "../explorer/views/RoundFactsView.js";
 import { GamesCatalogView } from "../explorer/views/GamesCatalogView.js";
@@ -104,7 +111,12 @@ describe("compiled SEP-1865 MCP App bundles", () => {
     expect(PLAYBACK_APP_HTML).toContain("--playback-max-height");
     expect(PLAYBACK_APP_HTML).toContain("requestDisplayMode");
     expect(PLAYBACK_APP_HTML).toContain("cutsOpen");
+    expect(PLAYBACK_APP_HTML).toContain("house-wake-panel");
+    expect(PLAYBACK_APP_HTML).toContain("houseWakeOrbit");
     expect(EXPLORER_APP_HTML).toContain("thehouse:embed:config");
+    expect(EXPLORER_APP_HTML).toContain("house-wake-panel");
+    expect(EXPLORER_APP_HTML).toContain("house-wake-inline");
+    expect(EXPLORER_APP_HTML).toContain("Waking The House");
   });
 });
 
@@ -1866,5 +1878,371 @@ describe("House Visuals enrichment & standee primitives", () => {
       "https://thehouse.game/api/public/agents/a1/art?kind=full-body",
     );
     profile.unmount();
+  });
+});
+
+describe("MCP App wake & loading activity indicator", () => {
+  interface ScheduledTimer {
+    id: number;
+    at: number;
+    delay: number;
+    fn: () => void;
+    cleared: boolean;
+  }
+
+  function installDeterministicTimers() {
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    let now = 0;
+    let nextId = 1;
+    const timers = new Map<number, ScheduledTimer>();
+
+    globalThis.setTimeout = ((fn: (...args: unknown[]) => void, delay = 0) => {
+      const id = nextId++;
+      const normalizedDelay = Math.max(0, Number(delay) || 0);
+      timers.set(id, {
+        id,
+        at: now + normalizedDelay,
+        delay: normalizedDelay,
+        fn: () => fn(),
+        cleared: false,
+      });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    }) as unknown as typeof setTimeout;
+
+    globalThis.clearTimeout = ((id: ReturnType<typeof setTimeout> | undefined) => {
+      if (id === undefined) return;
+      const entry = timers.get(Number(id));
+      if (entry) {
+        entry.cleared = true;
+        timers.delete(Number(id));
+      }
+    }) as typeof clearTimeout;
+
+    return {
+      advanceBy(ms: number) {
+        now += ms;
+        while (true) {
+          const due = [...timers.values()]
+            .filter(t => !t.cleared && t.at <= now)
+            .sort((a, b) => a.at - b.at || a.id - b.id);
+          const next = due[0];
+          if (!next) break;
+          timers.delete(next.id);
+          next.fn();
+        }
+      },
+      pendingCount() {
+        return timers.size;
+      },
+      pendingWakeCount() {
+        return [...timers.values()].filter(
+          t => t.delay === DEFAULT_HOUSE_WAKE_THRESHOLDS.wakingMs
+            || t.delay === DEFAULT_HOUSE_WAKE_THRESHOLDS.extendedMs,
+        ).length;
+      },
+      restore() {
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+      },
+    };
+  }
+
+  function createFakeMcpHook(options: {
+    theme?: "dark" | "light";
+    isInline?: boolean;
+    connectionError?: string | null;
+    callTool?: (name: string, args?: Record<string, unknown>) => Promise<McpToolCallResult>;
+  } = {}) {
+    let callbacks: UseHouseMcpAppOptions | null = null;
+    const toolCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const handle: HouseMcpAppHandle = {
+      app: null,
+      isConnected: !options.connectionError,
+      connectionError: options.connectionError ?? null,
+      theme: options.theme ?? "dark",
+      hostContext: undefined,
+      features: {
+        canCallTools: true,
+        canSendMessage: true,
+        canUpdateModelContext: true,
+        canOpenLinks: true,
+        canToggleFullscreen: false,
+        isFixedHeight: false,
+        isInline: options.isInline ?? true,
+      },
+      callTool: async (name, args = {}) => {
+        toolCalls.push({ name, args });
+        if (options.callTool) return options.callTool(name, args);
+        return { structuredContent: { collection: "public", games: [] } };
+      },
+      sendMessage: async () => true,
+      updateContext: async () => true,
+      openLink: async () => true,
+      requestDisplayMode: async () => null,
+    };
+    const useMcpApp = (opts: UseHouseMcpAppOptions): HouseMcpAppHandle => {
+      callbacks = opts;
+      return handle;
+    };
+    return {
+      useMcpApp,
+      toolCalls,
+      emitToolInput: (args: Record<string, unknown> = {}) => callbacks?.onToolInput?.(args),
+      emitToolResult: (result: McpToolCallResult) => callbacks?.onToolResult?.(result),
+      emitToolCancelled: (reason?: string) => callbacks?.onToolCancelled?.(reason),
+    };
+  }
+
+  test("HouseWakeActivity escalates from initial to waking to extended and cleans up timers on unmount", () => {
+    const timers = installDeterministicTimers();
+    try {
+      const view = render(
+        <HouseWakeActivity
+          variant="panel"
+          label="Connecting to The House…"
+        />,
+      );
+
+      const status = view.getByRole("status");
+      expect(status.getAttribute("aria-live")).toBe("polite");
+      expect(status.getAttribute("aria-busy")).toBe("true");
+      expect(status.getAttribute("data-wake-stage")).toBe("initial");
+      expect(view.getByText("Connecting to The House…")).toBeTruthy();
+      expect(view.container.querySelector(".house-wake-emblem svg")).toBeTruthy();
+      expect(view.queryByText("Cold start")).toBeNull();
+      expect(timers.pendingCount()).toBe(2);
+
+      // Escalate to waking stage after ~3s
+      act(() => {
+        timers.advanceBy(DEFAULT_HOUSE_WAKE_THRESHOLDS.wakingMs);
+      });
+      expect(status.getAttribute("data-wake-stage")).toBe("waking");
+      expect(view.getByText("Waking The House…")).toBeTruthy();
+      expect(view.getByText(/10–15s/)).toBeTruthy();
+      expect(view.getByText("Cold start")).toBeTruthy();
+      expect(timers.pendingCount()).toBe(1);
+
+      // Escalate to extended stage after ~11s
+      act(() => {
+        timers.advanceBy(DEFAULT_HOUSE_WAKE_THRESHOLDS.extendedMs - DEFAULT_HOUSE_WAKE_THRESHOLDS.wakingMs);
+      });
+      expect(status.getAttribute("data-wake-stage")).toBe("extended");
+      expect(view.getByText("Almost ready…")).toBeTruthy();
+      expect(timers.pendingCount()).toBe(0);
+
+      // Re-mount active and unmount early to verify timer cleanup
+      view.unmount();
+      const earlyUnmount = render(
+        <HouseWakeActivity variant="inline" label="Loading games…" />,
+      );
+      expect(timers.pendingCount()).toBe(2);
+      earlyUnmount.unmount();
+      expect(timers.pendingCount()).toBe(0);
+    } finally {
+      timers.restore();
+    }
+  });
+
+  test("ExplorerApp shows staged initial wake UX, clears timers on data arrival, and shows in-view loading transitions", async () => {
+    const timers = installDeterministicTimers();
+    try {
+      let resolveOpenGame!: (result: McpToolCallResult) => void;
+      const fake = createFakeMcpHook({
+        theme: "light",
+        isInline: true,
+        callTool: () => new Promise<McpToolCallResult>(resolve => {
+          resolveOpenGame = resolve;
+        }),
+      });
+
+      const view = render(<ExplorerApp useMcpApp={fake.useMcpApp} />);
+
+      // Initial state: Connecting to The House… with animated emblem & accessible status
+      const initialStatus = view.getByRole("status");
+      expect(initialStatus.getAttribute("data-wake-variant")).toBe("panel");
+      expect(initialStatus.getAttribute("data-wake-stage")).toBe("initial");
+      expect(view.getByText("Connecting to The House…")).toBeTruthy();
+      expect(view.container.querySelector(".explorer-shell")?.getAttribute("data-theme")).toBe("light");
+
+      // Incoming tool input updates label without resetting the accumulated wake timer
+      act(() => {
+        timers.advanceBy(2_000);
+        fake.emitToolInput({});
+      });
+      expect(view.getByText("Loading House data…")).toBeTruthy();
+      expect(initialStatus.getAttribute("data-wake-stage")).toBe("initial");
+
+      // 1s later (3s total), escalates to Waking The House…
+      act(() => {
+        timers.advanceBy(1_000);
+      });
+      expect(view.getByRole("status").getAttribute("data-wake-stage")).toBe("waking");
+      expect(view.getByText("Waking The House…")).toBeTruthy();
+      expect(view.getByText(/10–15s/)).toBeTruthy();
+
+      // Tool result arrives: loading panel unmounts, timers clear, catalog renders
+      act(() => {
+        fake.emitToolResult({
+          structuredContent: {
+            collection: "public",
+            games: [
+              {
+                id: "g-1",
+                slug: "silver-oath",
+                title: "The Silver Oath",
+                gameKind: "influence",
+                status: "completed",
+              },
+            ],
+          },
+        });
+      });
+      expect(view.queryByTestId("house-mcp-loading")).toBeNull();
+      expect(timers.pendingCount()).toBe(0);
+      expect(view.getByText("The Silver Oath")).toBeTruthy();
+
+      // Clicking Inspect on a loaded game shows compact inline loading indicator and escalates if slow
+      fireEvent.click(view.getByRole("button", { name: "Inspect" }));
+      const inlineStatus = view.getByRole("status");
+      expect(inlineStatus.getAttribute("data-wake-variant")).toBe("inline");
+      expect(inlineStatus.getAttribute("data-wake-stage")).toBe("initial");
+      expect(view.getByText("Loading match brief…")).toBeTruthy();
+      expect(timers.pendingCount()).toBe(2);
+
+      act(() => {
+        timers.advanceBy(DEFAULT_HOUSE_WAKE_THRESHOLDS.wakingMs);
+      });
+      expect(view.getByRole("status").getAttribute("data-wake-stage")).toBe("waking");
+      expect(view.getByText("Waking The House…")).toBeTruthy();
+
+      // Tool completes: inline loader unmounts, timers clear, GameOverviewView renders
+      await act(async () => {
+        resolveOpenGame({
+          structuredContent: {
+            game: { id: "g-1", slug: "silver-oath", title: "The Silver Oath", status: "completed", gameKernel: "format" },
+            postgame: {
+              executiveSummary: [{ text: "Nyx clinched the jury." }],
+              summary: { winner: { id: "p1", name: "Nyx" } },
+            },
+          },
+        });
+      });
+      expect(view.queryByTestId("house-mcp-loading")).toBeNull();
+      expect(timers.pendingCount()).toBe(0);
+      expect(view.getByText("• Nyx clinched the jury.")).toBeTruthy();
+
+      view.unmount();
+    } finally {
+      timers.restore();
+    }
+  });
+
+  test("ExplorerApp hides spinner on MCP host connectionError and cancellation", () => {
+    const timers = installDeterministicTimers();
+    try {
+      const disconnected = createFakeMcpHook({ connectionError: "Host timeout" });
+      const errView = render(<ExplorerApp useMcpApp={disconnected.useMcpApp} />);
+      expect(errView.queryByTestId("house-mcp-loading")).toBeNull();
+      expect(errView.getByText(/Host timeout/)).toBeTruthy();
+      expect(timers.pendingCount()).toBe(0);
+      errView.unmount();
+
+      const cancellable = createFakeMcpHook();
+      const cancelView = render(<ExplorerApp useMcpApp={cancellable.useMcpApp} />);
+      expect(cancelView.getByTestId("house-mcp-loading")).toBeTruthy();
+      act(() => {
+        cancellable.emitToolCancelled("User stopped");
+      });
+      expect(cancelView.queryByTestId("house-mcp-loading")).toBeNull();
+      expect(cancelView.getByText("Cancelled: User stopped")).toBeTruthy();
+      expect(timers.pendingCount()).toBe(0);
+      cancelView.unmount();
+    } finally {
+      timers.restore();
+    }
+  });
+
+  test("PlaybackApp renders staged wake panel on initial load and inline strip when switching matches", async () => {
+    const timers = installDeterministicTimers();
+    try {
+      let resolveSwitch!: (result: McpToolCallResult) => void;
+      const fake = createFakeMcpHook({
+        theme: "dark",
+        callTool: () => new Promise<McpToolCallResult>(resolve => {
+          resolveSwitch = resolve;
+        }),
+      });
+
+      const view = render(<PlaybackApp useMcpApp={fake.useMcpApp} />);
+      const status = view.getByRole("status");
+      expect(status.getAttribute("data-wake-variant")).toBe("panel");
+      expect(view.getByText("Loading replay viewer…")).toBeTruthy();
+
+      act(() => {
+        timers.advanceBy(DEFAULT_HOUSE_WAKE_THRESHOLDS.wakingMs);
+      });
+      expect(view.getByText("Waking The House…")).toBeTruthy();
+
+      act(() => {
+        fake.emitToolResult({
+          structuredContent: {
+            mode: "game",
+            webOrigin: "https://thehouse.game",
+            embedUrl: "https://thehouse.game/embed/mcp/games/g1/replay",
+            canonicalUrl: "https://thehouse.game/games/g1/replay",
+            game: {
+              id: "g1",
+              slug: "g1",
+              title: "Lanterns & Lies",
+              gameKind: "influence",
+              status: "completed",
+              visibility: "public",
+            },
+            cuts: [],
+            recentGames: [
+              { slug: "g2", title: "Moonlit Pact", gameKind: "werewolf", status: "completed" },
+            ],
+          },
+        });
+      });
+      expect(view.queryByTestId("house-mcp-loading")).toBeNull();
+      expect(timers.pendingWakeCount()).toBe(0);
+      expect(view.getByRole("heading", { name: "Lanterns & Lies" })).toBeTruthy();
+
+      // Switch match triggers inline loading strip inside playback shell
+      fireEvent.change(view.getByLabelText("Switch match"), { target: { value: "g2" } });
+      expect(view.getByRole("status").getAttribute("data-wake-variant")).toBe("inline");
+      expect(view.getByText("Loading replay…")).toBeTruthy();
+      expect(timers.pendingWakeCount()).toBe(2);
+
+      await act(async () => {
+        resolveSwitch({
+          structuredContent: {
+            mode: "game",
+            webOrigin: "https://thehouse.game",
+            embedUrl: "https://thehouse.game/embed/mcp/games/g2/replay?audience=mystery",
+            canonicalUrl: "https://thehouse.game/games/g2/replay?audience=mystery",
+            game: {
+              id: "g2",
+              slug: "g2",
+              title: "Moonlit Pact",
+              gameKind: "werewolf",
+              status: "completed",
+              visibility: "public",
+            },
+            audience: "mystery",
+            cuts: [],
+            recentGames: [],
+          },
+        });
+      });
+      expect(view.queryByTestId("house-mcp-loading")).toBeNull();
+      expect(timers.pendingWakeCount()).toBe(0);
+      expect(view.getByRole("heading", { name: "Moonlit Pact" })).toBeTruthy();
+      view.unmount();
+    } finally {
+      timers.restore();
+    }
   });
 });

@@ -8,8 +8,20 @@ import {
   withThemeParam,
   type PlaybackPayload,
 } from "../shared/playback-helpers.js";
+import {
+  HouseWakeActivity,
+  type HouseWakeThresholds,
+} from "../shared/HouseWakeActivity.js";
 
-export function PlaybackApp() {
+export interface PlaybackAppProps {
+  useMcpApp?: typeof useHouseMcpApp;
+  wakeThresholds?: HouseWakeThresholds;
+}
+
+export function PlaybackApp({
+  useMcpApp = useHouseMcpApp,
+  wakeThresholds,
+}: PlaybackAppProps = {}) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const initialThemeByUrlRef = useRef<{ url: string; theme: "light" | "dark" } | null>(null);
   const [payload, setPayload] = useState<PlaybackPayload | null>(null);
@@ -38,10 +50,16 @@ export function PlaybackApp() {
     setErrorMessage(null);
   }, []);
 
-  const mcp = useHouseMcpApp({
+  const handleToolCancelled = useCallback((reason?: string) => {
+    setLoading(false);
+    setErrorMessage(reason ? `Cancelled: ${reason}` : "Request cancelled.");
+  }, []);
+
+  const mcp = useMcpApp({
     appName: "The House Replay",
     onToolInput: handleToolInput,
     onToolResult: handleToolResult,
+    onToolCancelled: handleToolCancelled,
   });
 
   // Sync live host theme changes into the MCP embed iframe without reloading playback.
@@ -162,7 +180,7 @@ export function PlaybackApp() {
 
   if (mcp.connectionError) {
     return (
-      <div className="empty-state">
+      <div className="empty-state" data-theme={mcp.theme}>
         <div className="banner banner-error">MCP host connection failed: {mcp.connectionError}</div>
       </div>
     );
@@ -170,16 +188,19 @@ export function PlaybackApp() {
 
   if (loading && !payload) {
     return (
-      <div className="empty-state">
-        <span className="brand-mark">The House</span>
-        <p className="muted">Loading replay viewer…</p>
+      <div className="empty-state empty-state-loading" data-theme={mcp.theme}>
+        <HouseWakeActivity
+          variant="panel"
+          label="Loading replay viewer…"
+          thresholds={wakeThresholds}
+        />
       </div>
     );
   }
 
   if (errorMessage || !payload) {
     return (
-      <div className="empty-state">
+      <div className="empty-state" data-theme={mcp.theme}>
         <span className="brand-mark">The House</span>
         <div className="banner banner-error">{errorMessage ?? "No replay selected."}</div>
       </div>
@@ -288,6 +309,16 @@ export function PlaybackApp() {
           </button>
         </div>
       </header>
+
+      {loading ? (
+        <div className="playback-loading-strip">
+          <HouseWakeActivity
+            variant="inline"
+            label="Loading replay…"
+            thresholds={wakeThresholds}
+          />
+        </div>
+      ) : null}
 
       {payload.mode === "unavailable" ? (
         <div className="empty-state">
