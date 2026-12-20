@@ -335,16 +335,21 @@ function parseAwsCredentialsPayload(
 
 function buildProfileChildEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   if (env === process.env) return process.env;
-  const childEnv: NodeJS.ProcessEnv = {};
-  if (process.env.PATH !== undefined) childEnv.PATH = process.env.PATH;
-  if (process.env.HOME !== undefined) childEnv.HOME = process.env.HOME;
-  if (process.env.USERPROFILE !== undefined) childEnv.USERPROFILE = process.env.USERPROFILE;
-  if (process.env.AWS_CONFIG_FILE !== undefined) childEnv.AWS_CONFIG_FILE = process.env.AWS_CONFIG_FILE;
-  if (process.env.AWS_SHARED_CREDENTIALS_FILE !== undefined) {
+  const childEnv: NodeJS.ProcessEnv = { ...env };
+  if (childEnv.PATH === undefined && process.env.PATH !== undefined) childEnv.PATH = process.env.PATH;
+  if (childEnv.HOME === undefined && process.env.HOME !== undefined) childEnv.HOME = process.env.HOME;
+  if (childEnv.USERPROFILE === undefined && process.env.USERPROFILE !== undefined) {
+    childEnv.USERPROFILE = process.env.USERPROFILE;
+  }
+  if (childEnv.AWS_CONFIG_FILE === undefined && process.env.AWS_CONFIG_FILE !== undefined) {
+    childEnv.AWS_CONFIG_FILE = process.env.AWS_CONFIG_FILE;
+  }
+  if (childEnv.AWS_SHARED_CREDENTIALS_FILE === undefined && process.env.AWS_SHARED_CREDENTIALS_FILE !== undefined) {
     childEnv.AWS_SHARED_CREDENTIALS_FILE = process.env.AWS_SHARED_CREDENTIALS_FILE;
   }
-  if (process.env.AWS_SSO_CACHE_DIR !== undefined) childEnv.AWS_SSO_CACHE_DIR = process.env.AWS_SSO_CACHE_DIR;
-  Object.assign(childEnv, env);
+  if (childEnv.AWS_SSO_CACHE_DIR === undefined && process.env.AWS_SSO_CACHE_DIR !== undefined) {
+    childEnv.AWS_SSO_CACHE_DIR = process.env.AWS_SSO_CACHE_DIR;
+  }
   return childEnv;
 }
 
