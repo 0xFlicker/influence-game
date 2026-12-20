@@ -6,7 +6,7 @@ import { and, eq } from "drizzle-orm";
 import sharp from "sharp";
 import { GameState, Phase, type DurableGameTurnSnapshotV1 } from "@influence/engine";
 import { planVisualScene } from "@influence/engine/visual-scene-plan";
-import { VISUAL_ROOMS, visualRoomBackgroundKey } from "@influence/engine/visual-mode";
+import { VISUAL_HOUSE_STYLE, VISUAL_ROOMS, visualRoomBackgroundKey, visualRoomDefinition } from "@influence/engine/visual-mode";
 import { storeFields } from "../services/payload-storage.js";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { setupTestDB } from "./test-utils.js";
@@ -16,7 +16,10 @@ import { hashCanonicalEvent } from "../services/game-events.js";
 import { initialGameTranscriptStateValues } from "../services/transcript-capture.js";
 import { createInitialGameExecutionStateV1, initializeGameExecutionAuthority } from "../services/game-turn-commit.js";
 import { createVisualGameRuntime } from "../services/visual-game-runtime.js";
-import { pauseForVisualRepair, resumeVisualGame, setVisualFailurePolicy, VisualPreparationBlocked } from "../services/visual-policy.js";
+import { prepareVisualGameAssets } from "../services/visual-game-assets.js";
+import { visualExecutionBoundaryGuard } from "../services/visual-execution-boundary.js";
+import { reserveVisualRender } from "../services/visual-render-journal.js";
+import { pauseForVisualRepair, readGameVisualImageConfig, resumeVisualGame, setVisualFailurePolicy, VisualPreparationBlocked } from "../services/visual-policy.js";
 import { readVisualOperationEvents, recordVisualOperationEvent } from "../services/visual-diagnostics.js";
 import { readVisualProductionExport } from "../services/visual-production-export.js";
 import { acceptVisualScene, prepareVisualScene, storeVisualArtifact } from "../services/visual-scene-store.js";
@@ -408,9 +411,8 @@ test("resuming an interrupted v1 Tribunal boundary reuses its frozen v1 plan, v1
   const v1BgPng = await sharp({ create: { width: 256, height: 144, channels: 3, background: "#443322" } }).png().toBuffer();
   const v2BgPng = await sharp({ create: { width: 256, height: 144, channels: 3, background: "#1f2428" } }).png().toBuffer();
   const v1BgArtifact = await storeVisualArtifact(db, "visual-ops", v1BgPng);
-  await db.insert(schema.visualRoomLibrary).values(
-    await storeFields({ roomId: "tribunal", version: 2, image: v2BgPng }, { image: "image" }),
-  ).onConflictDoNothing();
+  // Start with a COLD v2 library so resuming boundary 0 proves zero v2 dispatches occur before advancing.
+  await db.delete(schema.visualRoomLibrary).where(and(eq(schema.visualRoomLibrary.roomId, "tribunal"), eq(schema.visualRoomLibrary.version, 2)));
   // Simulate an upgraded game whose visual_game_assets only has the frozen v1 "tribunal" key (no "tribunal:v2" yet).
   const legacyBackgrounds: NonNullable<typeof assets>["backgrounds"] = { ...assets!.backgrounds, tribunal: v1BgArtifact };
   delete legacyBackgrounds["tribunal:v2"];
@@ -501,6 +503,9 @@ test("resuming an interrupted v1 Tribunal boundary reuses its frozen v1 plan, v1
   expect(calls).toBe(callsAfterV1);
 
   // Advancing to a NEW boundarySequence (1) admits a fresh v2 Tribunal scene using the v2 background artifact (NOT v1BgArtifact).
+  await db.insert(schema.visualRoomLibrary).values(
+    await storeFields({ roomId: "tribunal", version: 2, image: v2BgPng }, { image: "image" }),
+  ).onConflictDoNothing();
   snapshot.execution.heads.turnSequence = 1;
   await db.update(schema.gameExecutionStates).set({ committedTurnSequence: 1 }).where(eq(schema.gameExecutionStates.gameId, "visual-ops"));
   await visual.prepareVisualBoundary!(snapshot);
@@ -585,4 +590,133 @@ test("F-020: resuming a ready frozen v1 Tribunal boundary under Require visuals 
   const [afterAssets] = await db.select().from(schema.visualGameAssets).where(eq(schema.visualGameAssets.gameId, "visual-ops"));
   expect(afterAssets?.backgrounds.tribunal).toBe(v1BgArtifact);
   expect(afterAssets?.backgrounds["tribunal:v2"]).toBeUndefined();
+});
+
+test("F-021: frozen v1 Tribunal boundary with absent backdrop preserves null under best effort, and missing v1 background generation uses v1 room definition & matches prior v1 journal prompt hash", async () => {
+  const [assets] = await db.select().from(schema.visualGameAssets);
+  // Remove BOTH v1 and v2 Tribunal backgrounds from library and game assets.
+  await db.delete(schema.visualRoomLibrary).where(eq(schema.visualRoomLibrary.roomId, "tribunal"));
+  const noTribunalBackgrounds: NonNullable<typeof assets>["backgrounds"] = { ...assets!.backgrounds };
+  delete noTribunalBackgrounds.tribunal;
+  delete noTribunalBackgrounds["tribunal:v2"];
+
+  const cast = [
+    { id: "p1", name: "Arden", referenceArtifactId: assets!.cast[0]!.referenceArtifactId, performanceInstructions: "Quiet" },
+    { id: "p2", name: "Bram", referenceArtifactId: assets!.cast[0]!.referenceArtifactId, performanceInstructions: "Tense" },
+    { id: "p3", name: "Cora", referenceArtifactId: assets!.cast[0]!.referenceArtifactId, performanceInstructions: "Composed" },
+  ];
+  const gameState = new GameState(cast, { gameId: "visual-ops" });
+  gameState.setEndgameStage("tribunal");
+  snapshot.canonicalEvents = [...gameState.getCanonicalEvents()];
+  snapshot.execution.xstateSnapshot = { value: "tribunal_accusation" };
+  snapshot.execution.cursor = { version: 1, kind: "phase_enter", actor: "tribunal_accusation" };
+  await db.update(schema.gameExecutionStates).set({ xstateSnapshot: snapshot.execution.xstateSnapshot, executionCursor: snapshot.execution.cursor }).where(eq(schema.gameExecutionStates.gameId, "visual-ops"));
+  await db.update(schema.visualGameAssets).set({ cast, backgrounds: noTribunalBackgrounds, status: "ready" }).where(eq(schema.visualGameAssets.gameId, "visual-ops"));
+  await setVisualFailurePolicy(db, "visual-ops", "best_effort", "operator");
+
+  // (1) Frozen READY v1 Tribunal boundary admitted with intentionally absent backdrop (`backgroundArtifactId: null`)
+  //     under best_effort MUST resume with ZERO background-generation dispatches.
+  const absentBackdropPlan = {
+    version: 1 as const,
+    roomId: "tribunal" as const,
+    roomVersion: 1,
+    backgroundArtifactId: null,
+    cast,
+    placements: [
+      { playerId: "p1", sectionId: "listeners", position: "left seat", role: "participant" as const },
+      { playerId: "p2", sectionId: "listeners", position: "center seat", role: "participant" as const },
+      { playerId: "p3", sectionId: "address", position: "left seat", role: "addressing" as const },
+    ],
+    allianceGroups: [],
+    cues: [],
+  };
+  const persistedScene = await prepareVisualScene(db, { gameId: "visual-ops", boundarySequence: 0, plan: absentBackdropPlan });
+  await acceptVisualScene(db, {
+    sceneId: persistedScene.id,
+    planHash: persistedScene.planHash,
+    imageArtifactId: assets!.cast[0]!.referenceArtifactId,
+    verifiedParticipantIds: cast.map((m) => m.id),
+    anchors: cast.map((m, idx) => ({
+      playerId: m.id,
+      label: idx + 1,
+      head: { x: 0.1 + idx * 0.3, y: 0.15, width: 0.15, height: 0.2 },
+      confidence: "clear" as const,
+    })),
+  });
+
+  let bgDispatches = 0;
+  globalThis.fetch = Object.assign(async () => {
+    bgDispatches++;
+    throw new Error("should not dispatch background generation for absent best-effort backdrop");
+  }, { preconnect: originalFetch.preconnect });
+
+  await runtime().prepareVisualBoundary!(snapshot);
+  expect(bgDispatches).toBe(0);
+  const [assetsAfterBestEffort] = await db.select().from(schema.visualGameAssets).where(eq(schema.visualGameAssets.gameId, "visual-ops"));
+  expect(assetsAfterBestEffort?.backgrounds.tribunal).toBeUndefined();
+  expect(assetsAfterBestEffort?.backgrounds["tribunal:v2"]).toBeUndefined();
+
+  // (2) When a missing v1 Tribunal background IS generated (e.g., activeRoom version: 1 without allowMissingBackground),
+  //     it MUST build the prompt from `visualRoomDefinition("tribunal", 1)` — matching any previously recorded
+  //     `background:tribunal:v1` operation journal entry instead of injecting v2 seating or failing prompt-hash checks.
+  const v1Def = visualRoomDefinition("tribunal", 1);
+  const guard = visualExecutionBoundaryGuard(db, {
+    gameId: "visual-ops",
+    ownerEpoch,
+    heads: snapshot.execution.heads,
+    cursor: snapshot.execution.cursor,
+  });
+
+  // Record an earlier reserved v1 `background:tribunal:v1` operation using the canonical v1 room prompt.
+  const seenPrompts: string[] = [];
+  const pngBase64 = png.toString("base64");
+  globalThis.fetch = Object.assign(async (url: string | URL | Request, init?: RequestInit) => {
+    const bodyText = typeof init?.body === "string" ? init.body : "";
+    const collectText = (value: unknown): string => {
+      if (typeof value === "string") return value;
+      if (Array.isArray(value)) return value.map(collectText).join("\n");
+      if (value && typeof value === "object") {
+        return Object.entries(value)
+          .filter(([key]) => key !== "data")
+          .map(([, val]) => collectText(val))
+          .join("\n");
+      }
+      return "";
+    };
+    if (bodyText) seenPrompts.push(collectText(JSON.parse(bodyText)));
+    if (String(url).includes("/v1beta/interactions") || String(url).includes("/v1/interactions")) {
+      return Response.json({
+        id: "int_tribunal_v1_bg",
+        status: "completed",
+        steps: [{ type: "model_output", content: [{ type: "image", mime_type: "image/png", data: pngBase64 }] }],
+        usage: { total_output_tokens: 1680 },
+      });
+    }
+    return Response.json({ data: [{ b64_json: pngBase64 }] });
+  }, { preconnect: originalFetch.preconnect });
+
+  // Reserve an existing `background:tribunal:v1` operation with the canonical v1 room prompt.
+  const { imageModel: gameImageModel } = await readGameVisualImageConfig(db, "visual-ops");
+  await reserveVisualRender(db, "visual-ops", "background:tribunal:v1", {
+    operation: "create",
+    background: "opaque",
+    width: 1536,
+    height: 864,
+    references: [],
+    imageModel: gameImageModel,
+    prompt: `${VISUAL_HOUSE_STYLE}. Empty setting: ${v1Def.name}. ${v1Def.direction}. Wide room view, no people, no text. Preserve uncluttered conversational furniture sections with generous headroom: ${JSON.stringify(v1Def.sections)}. This is a lived-in social strategy game house, not a clinical studio.`,
+  });
+
+  // prepareVisualGameAssets for v1 MUST match the exact reserved v1 prompt hash (no "Visual operation
+  // inputs changed at an existing boundary" error!) and generate using v1's room definition (NOT v2's).
+  const preparedV1 = await prepareVisualGameAssets(db, "visual-ops", guard, {
+    activeRoom: { roomId: "tribunal", version: 1 },
+  });
+  expect(preparedV1.backgrounds.tribunal).toBeTruthy();
+  expect(preparedV1.backgrounds["tribunal:v2"]).toBeUndefined();
+  expect(seenPrompts.length).toBeGreaterThanOrEqual(1);
+  const v1Prompt = seenPrompts.at(-1)!;
+  expect(v1Prompt).toContain(v1Def.direction);
+  expect(v1Prompt).not.toContain("three-chair semicircular arc");
+  expect(v1Prompt).not.toContain("no coffee table");
 });

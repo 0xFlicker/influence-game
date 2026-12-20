@@ -206,6 +206,7 @@ export async function ensureHouseReplayBaseBundle(options: {
   signal?: AbortSignal;
   forceRebuild?: boolean;
   buildBundle?: (params: { rootDir: string; outDir: string; signal?: AbortSignal }) => Promise<void>;
+  renameDir?: (from: string, to: string) => Promise<void>;
 } = {}): Promise<{ bundleDir: string; digest: string; source: "prebundled" | "cached" | "built" }> {
   const rootDir = options.rootDir ?? webRoot;
   const prebundledDir = options.prebundledDir ?? (process.env.HOUSE_REPLAY_PREBUNDLED_DIR?.trim() || join(rootDir, ".house-replay-bundle"));
@@ -314,13 +315,37 @@ export async function ensureHouseReplayBaseBundle(options: {
         }
         await rm(targetDir, { recursive: true, force: true });
       }
+      const moveDir = options.renameDir ?? rename;
       try {
-        await rename(stagedOutDir, targetDir);
+        await moveDir(stagedOutDir, targetDir);
       } catch (error) {
         const code = error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code) : "";
         if (code === "EXDEV") {
-          await mkdir(targetDir, { recursive: true });
-          await linkTreesConcurrently([{ sourceDir: stagedOutDir, targetDir }], { signal: options.signal });
+          // Cross-device fallback: stage inside the destination parent directory first, then
+          // atomically rename into `targetDir` so concurrent readers never see partial files.
+          const exdevStaging = await mkdtemp(join(dirname(targetDir), ".house-replay-stage-"));
+          try {
+            await linkTreesConcurrently([{ sourceDir: stagedOutDir, targetDir: exdevStaging }], { signal: options.signal });
+            try {
+              await moveDir(exdevStaging, targetDir);
+            } catch (exdevRenameError) {
+              const exdevCode = exdevRenameError && typeof exdevRenameError === "object" && "code" in exdevRenameError
+                ? String((exdevRenameError as { code?: unknown }).code)
+                : "";
+              const raceMeta = await readValidBaseBundleMeta(targetDir);
+              if (raceMeta && raceMeta.digest === digest) {
+                return { bundleDir: targetDir, digest, source: "cached" };
+              }
+              if (exdevCode === "EEXIST" || exdevCode === "ENOTEMPTY" || exdevCode === "EISDIR" || exdevCode === "EPERM") {
+                await rm(targetDir, { recursive: true, force: true });
+                await moveDir(exdevStaging, targetDir);
+              } else {
+                throw exdevRenameError;
+              }
+            }
+          } finally {
+            await rm(exdevStaging, { recursive: true, force: true });
+          }
         } else {
           // Concurrent process may have populated the identical digest directory first.
           const raceMeta = await readValidBaseBundleMeta(targetDir);
@@ -330,7 +355,7 @@ export async function ensureHouseReplayBaseBundle(options: {
           if (code === "EEXIST" || code === "ENOTEMPTY" || code === "EISDIR" || code === "EPERM") {
             await rm(targetDir, { recursive: true, force: true });
             try {
-              await rename(stagedOutDir, targetDir);
+              await moveDir(stagedOutDir, targetDir);
               return { bundleDir: targetDir, digest, source: "built" };
             } catch (retryError) {
               const postRetryMeta = await readValidBaseBundleMeta(targetDir);

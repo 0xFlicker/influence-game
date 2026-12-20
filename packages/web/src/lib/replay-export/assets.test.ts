@@ -6,6 +6,7 @@ import {
   bundlePath,
   fetchReplay,
   hasValidAudioContainerHeader,
+  inspectAudioContainer,
   parseStaticImageDimensions,
   ReplayAssets,
   runWithConcurrency,
@@ -230,14 +231,34 @@ test("parseStaticImageDimensions reads complete PNG, JPEG, and WebP containers a
     const truncated = realMp3.subarray(0, realMp3.length - removedBytes);
     expect(hasValidAudioContainerHeader(truncated)).toBe(false);
     expect(hasValidAudioContainerHeader(truncated, 5184)).toBe(false);
+    expect(inspectAudioContainer(truncated, 5184)).toBe("corrupt");
   }
-  // Headerless raw CBR MP3 (ID3v2 + Info header frame stripped) passes with its true duration,
-  // and fails when truncated by 2 complete frames (1152 bytes = 72 ms) against expectedDurationMs.
+  // F-013 (Round 4): A frames-only Info header (byte-count flag cleared) missing even 1 final frame
+  // (576 bytes = 36 ms, inside 45 ms duration tolerance) MUST be classified as "corrupt".
+  const infoTagOffset = realMp3.indexOf(Buffer.from("Info", "ascii"));
+  expect(infoTagOffset).toBeGreaterThan(0);
+  const framesOnlyMp3 = Buffer.from(realMp3);
+  const origInfoFlags = framesOnlyMp3.readUInt32BE(infoTagOffset + 4);
+  framesOnlyMp3.writeUInt32BE(origInfoFlags & ~0x02, infoTagOffset + 4);
+  expect(inspectAudioContainer(framesOnlyMp3, 5184)).toBe("valid");
+  const framesOnlyMissingOneFrame = framesOnlyMp3.subarray(0, framesOnlyMp3.length - 576);
+  expect(hasValidAudioContainerHeader(framesOnlyMissingOneFrame, 5184)).toBe(false);
+  expect(inspectAudioContainer(framesOnlyMissingOneFrame, 5184)).toBe("corrupt");
+  // An Info-only MP3 with zero audio frames (only frame 0) MUST be "corrupt".
   const id3Size =
     ((realMp3[6]! & 0x7f) << 21) |
     ((realMp3[7]! & 0x7f) << 14) |
     ((realMp3[8]! & 0x7f) << 7) |
     (realMp3[9]! & 0x7f);
+  const infoFrameOnly = Buffer.from(realMp3.subarray(0, 10 + id3Size + 576));
+  infoFrameOnly.writeUInt32BE(0, infoTagOffset + 8); // declaredFrames = 0
+  infoFrameOnly.writeUInt32BE(576, infoTagOffset + 12); // declaredBytes = 576
+  expect(inspectAudioContainer(infoFrameOnly)).toBe("corrupt");
+  // Missing 90 of 145 audio frames (55 audio frames + 1 Info frame remaining) MUST be "corrupt".
+  const missing90FramesMp3 = realMp3.subarray(0, 10 + id3Size + 56 * 576);
+  expect(inspectAudioContainer(missing90FramesMp3, 5184)).toBe("corrupt");
+  // Headerless raw CBR MP3 (ID3v2 + Info header frame stripped) passes with its true duration,
+  // and fails when truncated by 2 complete frames (1152 bytes = 72 ms) against expectedDurationMs.
   const rawCbrMp3 = realMp3.subarray(10 + id3Size + 576);
   const rawCbrDurationMs = Math.round((rawCbrMp3.length / 576) * 36);
   expect(hasValidAudioContainerHeader(rawCbrMp3, rawCbrDurationMs)).toBe(true);
@@ -326,6 +347,18 @@ test("ReplayAssets.cache trusts verified complete audio, rejects truncated match
   headerOnlyVp8.writeUInt16LE(1, 26);
   headerOnlyVp8.writeUInt16LE(1, 28);
   const truncatedMp3Prefix = audioBytes.subarray(0, 2048);
+  const mp3InfoTagOffset = audioBytes.indexOf(Buffer.from("Info", "ascii"));
+  const framesOnlyTruncatedMp3 = Buffer.from(audioBytes.subarray(0, audioBytes.length - 576));
+  framesOnlyTruncatedMp3.writeUInt32BE(
+    framesOnlyTruncatedMp3.readUInt32BE(mp3InfoTagOffset + 4) & ~0x02,
+    mp3InfoTagOffset + 4,
+  );
+  const mp3Id3Size =
+    ((audioBytes[6]! & 0x7f) << 21) |
+    ((audioBytes[7]! & 0x7f) << 14) |
+    ((audioBytes[8]! & 0x7f) << 7) |
+    (audioBytes[9]! & 0x7f);
+  const missing90FramesMp3 = audioBytes.subarray(0, 10 + mp3Id3Size + 56 * 576);
   const makeHeaderOnlyOgg = () => {
     const mk = (ht: number, body: string) => {
       const b = Buffer.from(body);
@@ -382,6 +415,12 @@ test("ReplayAssets.cache trusts verified complete audio, rejects truncated match
     if (url.pathname === "/api/audio/truncated-mp3") {
       return new Response(truncatedMp3Prefix, { status: 200, headers: { "Content-Type": "audio/mpeg" } });
     }
+    if (url.pathname === "/api/audio/frames-only-truncated-mp3") {
+      return new Response(framesOnlyTruncatedMp3, { status: 200, headers: { "Content-Type": "audio/mpeg" } });
+    }
+    if (url.pathname === "/api/audio/missing-90-frames-mp3") {
+      return new Response(missing90FramesMp3, { status: 200, headers: { "Content-Type": "audio/mpeg" } });
+    }
     if (url.pathname.startsWith("/api/audio/")) {
       return new Response(audioBytes, { status: 200, headers: { "Content-Type": "audio/mpeg" } });
     }
@@ -415,13 +454,27 @@ test("ReplayAssets.cache trusts verified complete audio, rejects truncated match
     await expect(
       assets.cache("/api/audio/header-only-ogg", false, { sha256: sha256(headerOnlyOgg), durationMs: 2450 }),
     ).rejects.toThrow();
-    // Truncated real MP3 prefix with matching hash MUST NOT bypass ffprobe via trustedAudio!
-    const truncatedKey = await assets.cache("/api/audio/truncated-mp3", false, {
-      sha256: sha256(truncatedMp3Prefix),
-      durationMs: 5184,
-    });
-    // Falling back to ffprobe populates sampleRate rather than taking the pure-TS fast path.
-    expect(assets.table[truncatedKey]!.sampleRate).toBeGreaterThan(0);
+    // F-013 (Round 4): Proven truncated MP3s (mid-frame prefix, frames-only Info missing 1 frame,
+    // AND 55/145-frame copy whose stale Info header still fools ffprobe's format.duration into 5.184s)
+    // MUST ALL fail closed outright with "Generated audio failed integrity validation".
+    await expect(
+      assets.cache("/api/audio/truncated-mp3", false, {
+        sha256: sha256(truncatedMp3Prefix),
+        durationMs: 5184,
+      }),
+    ).rejects.toThrow("Generated audio failed integrity validation");
+    await expect(
+      assets.cache("/api/audio/frames-only-truncated-mp3", false, {
+        sha256: sha256(framesOnlyTruncatedMp3),
+        durationMs: 5184,
+      }),
+    ).rejects.toThrow("Generated audio failed integrity validation");
+    await expect(
+      assets.cache("/api/audio/missing-90-frames-mp3", false, {
+        sha256: sha256(missing90FramesMp3),
+        durationMs: 5184,
+      }),
+    ).rejects.toThrow("Generated audio failed integrity validation");
     await expect(assets.cache("/api/img/truncated-png")).rejects.toThrow();
     await expect(assets.cache("/api/img/truncated-webp")).rejects.toThrow();
     await expect(assets.cache("/api/img/header-only-vp8")).rejects.toThrow();

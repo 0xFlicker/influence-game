@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { houseStylesheetContentGlobs, writeHouseStylesheet } from "./house-styles";
@@ -303,6 +303,54 @@ test("F-019: ensureHouseReplayBaseBundle evicts settled promises so deleted or c
     expect(buildCount).toBe(3);
     expect(rebuiltAfterCorrupt.source).toBe("built");
     expect(await readFile(join(rebuiltAfterCorrupt.bundleDir, "index.html"), "utf8")).toBe("<html>build-3</html>");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("F-023: cross-device EXDEV bundle publication stages into destination parent before atomic rename and cleans up staging dirs", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "replay-bundle-exdev-"));
+  const repo = join(dir, "repo");
+  const webRoot = join(repo, "packages/web");
+  const prebundledDir = join(dir, "missing-prebundled");
+  const cacheRoot = join(dir, "cache");
+  try {
+    await mkdir(join(webRoot, "src"), { recursive: true });
+    await writeFile(join(webRoot, "src/index.ts"), "export const exdev = 1;\n");
+
+    const observedRenames: Array<{ from: string; to: string; stagedEntries?: string[] }> = [];
+    let firstAttempt = true;
+    const result = await ensureHouseReplayBaseBundle({
+      rootDir: webRoot,
+      prebundledDir,
+      cacheRoot,
+      buildBundle: async ({ outDir }) => {
+        await writeFile(join(outDir, "index.html"), "<html>exdev-ok</html>");
+        await writeFile(join(outDir, "chunk-0.js"), "console.log('chunk');");
+      },
+      renameDir: async (from, to) => {
+        if (firstAttempt) {
+          firstAttempt = false;
+          observedRenames.push({ from, to });
+          const exdevErr = Object.assign(new Error("cross-device link not permitted"), { code: "EXDEV" });
+          throw exdevErr;
+        }
+        // On the atomic publish rename, ALL files (including chunks and metadata) must already exist
+        // inside the sibling staging directory under `cacheRoot`, while `targetDir` does not yet exist!
+        const stagedEntries = (await readdir(from)).sort();
+        observedRenames.push({ from, to, stagedEntries });
+        await rename(from, to);
+      },
+    });
+
+    expect(result.source).toBe("built");
+    expect(observedRenames).toHaveLength(2);
+    expect(observedRenames[1]!.from.startsWith(join(cacheRoot, ".house-replay-stage-"))).toBe(true);
+    expect(observedRenames[1]!.stagedEntries).toEqual([".bundle-meta.json", "chunk-0.js", "index.html"]);
+    expect(await readFile(join(result.bundleDir, "chunk-0.js"), "utf8")).toBe("console.log('chunk');");
+    // No leftover `.house-replay-stage-*` staging directories in cacheRoot.
+    const cacheEntries = await readdir(cacheRoot);
+    expect(cacheEntries.some((name) => name.startsWith(".house-replay-stage-"))).toBe(false);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

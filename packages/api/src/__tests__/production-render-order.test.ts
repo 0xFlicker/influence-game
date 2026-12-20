@@ -1155,3 +1155,87 @@ test("R37 (F-008): lock-first clock_timestamp() prevents finalization when a row
     else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueue;
   }
 });
+
+test("R37 (F-022): production stale-lease sweep uses PostgreSQL clock_timestamp() for both active-lease preservation and expiry recovery", async () => {
+  const prevQueue = process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+  process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = "https://sqs.us-west-1.amazonaws.com/123456789012/r37-sweep-clock";
+  setCloudJobTransportForTests({
+    async send() {
+      return { messageId: "msg-sweep-clock" };
+    },
+  });
+  try {
+    await ensureCreditAccount(db, f.producer.userId, { isProducer: false });
+    await db
+      .update(schema.creditAccounts)
+      .set({ billingMode: "credit_enforced", grantMillicredits: 200_000, purchasedMillicredits: 0, heldMillicredits: 0 })
+      .where(eq(schema.creditAccounts.userId, f.producer.userId));
+    const descriptor = await frozen();
+    const orderRes = await request(`${root()}/render-orders`, { descriptor, requestKey: "r37-sweep-db-clock", files: [] });
+    expect(orderRes.status).toBe(202);
+    const job = (await orderRes.json()) as { id: string; executionId: string };
+
+    // Simulate a live worker lease expiring 60s in the future according to PostgreSQL `clock_timestamp()`.
+    await db
+      .update(schema.renderJobs)
+      .set({
+        workerId: "live-worker",
+        leaseHash: "live-lease-hash",
+        attempt: 1,
+        leaseExpiresAt: sql`to_char((clock_timestamp() + interval '60 seconds') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`,
+      })
+      .where(eq(schema.renderJobs.id, job.id));
+
+    // Omitting `now` (production path used by dispatchRenderJobs) compares against DB clock_timestamp()
+    // and MUST NOT revoke the live lease.
+    const liveSweep = await sweepStalePreparingRenderJobs(db);
+    expect(liveSweep.requeued).not.toContain(job.id);
+    expect(liveSweep.failed).not.toContain(job.id);
+    const stillLeased = await renderJob(db, job.id);
+    expect(stillLeased.state).toBe("preparing");
+    expect(stillLeased.workerId).toBe("live-worker");
+
+    // Once DB `clock_timestamp()` passes `leaseExpiresAt`, omitting `now` requeues cleanly.
+    await db
+      .update(schema.renderJobs)
+      .set({
+        leaseExpiresAt: sql`to_char((clock_timestamp() - interval '5 seconds') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`,
+      })
+      .where(eq(schema.renderJobs.id, job.id));
+
+    const expiredSweep = await sweepStalePreparingRenderJobs(db);
+    expect(expiredSweep.requeued).toContain(job.id);
+    expect(expiredSweep.failed).not.toContain(job.id);
+    const afterRequeue = await renderJob(db, job.id);
+    expect(afterRequeue.state).toBe("preparing");
+    expect(afterRequeue.workerId).toBeNull();
+    expect(afterRequeue.leaseExpiresAt).toBeNull();
+
+    // At final attempt (`attempt === MAX_RENDER_PREPARE_ATTEMPTS`) with expired DB lease,
+    // omitting `now` fails the job with DB `clock_timestamp()` finishedAt and releases its credit hold.
+    await db
+      .update(schema.renderJobs)
+      .set({
+        workerId: "final-worker",
+        leaseHash: "final-lease-hash",
+        attempt: MAX_RENDER_PREPARE_ATTEMPTS,
+        leaseExpiresAt: sql`to_char((clock_timestamp() - interval '5 seconds') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`,
+      })
+      .where(eq(schema.renderJobs.id, job.id));
+
+    const terminalSweep = await sweepStalePreparingRenderJobs(db);
+    expect(terminalSweep.failed).toContain(job.id);
+    const afterFail = await renderJob(db, job.id);
+    expect(afterFail.state).toBe("failed");
+    expect(afterFail.finishedAt).toBeInstanceOf(Date);
+    const [hold] = await db
+      .select()
+      .from(schema.creditHolds)
+      .where(eq(schema.creditHolds.idempotencyKey, renderJobHoldKey(job.id, job.executionId)));
+    expect(hold?.state).toBe("released");
+  } finally {
+    setCloudJobTransportForTests(null);
+    if (prevQueue === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+    else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueue;
+  }
+});

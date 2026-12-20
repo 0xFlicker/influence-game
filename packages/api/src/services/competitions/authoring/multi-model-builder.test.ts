@@ -1762,4 +1762,198 @@ test("synthesizeFromSchema preserves required values beyond depth 8 and terminat
     expect(value).toEqual(["ok"]);
     expect(() => validateValue(nestedArrayEnumSchema, value)).not.toThrow();
   }
+
+  // F-001 (Round 4): Adding `enum: [{}]` onto the depth-12 overlapping allOf DAG MUST NOT
+  // exponentially re-expand the memoized intersection graph during enum candidate validation.
+  const dualDagWithEnumRaw = {
+    ...dualDagRaw,
+    enum: [{}],
+  };
+  expect(() => assertConcreteSchema(dualDagWithEnumRaw)).not.toThrow();
+  const dualDagWithEnum = {
+    ...dualDagWithEnumRaw,
+    $defs: new Proxy(rawDualDagDefs, {
+      get(target, prop, receiver) {
+        if (typeof prop === "string" && Object.hasOwn(target, prop)) dualDagLookups++;
+        return Reflect.get(target, prop, receiver);
+      },
+    }),
+  };
+  for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
+    dualDagLookups = 0;
+    const started = performance.now();
+    const value = synthesizeFromSchema(dualDagWithEnum, strategy, rng);
+    expect(performance.now() - started).toBeLessThan(100);
+    expect(dualDagLookups).toBeLessThan(200);
+    expect(value).toEqual({});
+    expect(() => validateValue(dualDagWithEnumRaw, value)).not.toThrow();
+  }
+
+  // F-015 (Round 4): Repeated union chains AND diamond DAGs whose recursive leaf points all the way
+  // back to the outermost union (`c12` / `d12`) must remain linear in definition lookups.
+  let outerCycleChainLookups = 0;
+  const rawOuterCycleDefs: Record<string, unknown> = {
+    leaf: {
+      anyOf: [
+        {
+          type: "object",
+          properties: { next: { $ref: "#/$defs/c12" } },
+          required: ["next"],
+          additionalProperties: false,
+        },
+        {
+          type: "object",
+          properties: { ok: { const: 1 } },
+          required: ["ok"],
+          additionalProperties: false,
+        },
+      ],
+    },
+  };
+  for (let level = 1; level <= 12; level++) {
+    const prev = level === 1 ? "#/$defs/leaf" : `#/$defs/c${level - 1}`;
+    rawOuterCycleDefs[`c${level}`] = {
+      anyOf: [{ $ref: prev }, { $ref: prev }],
+    };
+  }
+  const outerCycleChainRaw = {
+    required: ["ok"],
+    anyOf: [{ const: {} }, { $ref: "#/$defs/c12" }],
+    $defs: rawOuterCycleDefs,
+  };
+  expect(() => assertConcreteSchema(outerCycleChainRaw)).not.toThrow();
+  const outerCycleChain = {
+    ...outerCycleChainRaw,
+    $defs: new Proxy(rawOuterCycleDefs, {
+      get(target, prop, receiver) {
+        if (typeof prop === "string" && Object.hasOwn(target, prop)) outerCycleChainLookups++;
+        return Reflect.get(target, prop, receiver);
+      },
+    }),
+  };
+  for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
+    outerCycleChainLookups = 0;
+    const started = performance.now();
+    const value = synthesizeFromSchema(outerCycleChain, strategy, rng);
+    expect(performance.now() - started).toBeLessThan(150);
+    expect(outerCycleChainLookups).toBeLessThan(350);
+    expect(() => validateValue(outerCycleChainRaw, value)).not.toThrow();
+  }
+
+  // Diamond union DAG with distinct intermediate nodes (`lN`/`rN`) above an outer-cycle leaf (`leaf -> d12`).
+  let diamondOuterCycleLookups = 0;
+  const rawDiamondOuterDefs: Record<string, unknown> = {
+    leaf: {
+      anyOf: [
+        {
+          type: "object",
+          properties: { next: { $ref: "#/$defs/d12" } },
+          required: ["next"],
+          additionalProperties: false,
+        },
+        {
+          type: "object",
+          properties: { ok: { const: 1 } },
+          required: ["ok"],
+          additionalProperties: false,
+        },
+      ],
+    },
+  };
+  for (let level = 1; level <= 12; level++) {
+    const prev = level === 1 ? "#/$defs/leaf" : `#/$defs/d${level - 1}`;
+    rawDiamondOuterDefs[`l${level}`] = { anyOf: [{ $ref: prev }] };
+    rawDiamondOuterDefs[`r${level}`] = { anyOf: [{ $ref: prev }] };
+    rawDiamondOuterDefs[`d${level}`] = {
+      anyOf: [{ $ref: `#/$defs/l${level}` }, { $ref: `#/$defs/r${level}` }],
+    };
+  }
+  const diamondOuterCycleRaw = {
+    required: ["ok"],
+    anyOf: [{ const: {} }, { $ref: "#/$defs/d12" }],
+    $defs: rawDiamondOuterDefs,
+  };
+  expect(() => assertConcreteSchema(diamondOuterCycleRaw)).not.toThrow();
+  const diamondOuterCycle = {
+    ...diamondOuterCycleRaw,
+    $defs: new Proxy(rawDiamondOuterDefs, {
+      get(target, prop, receiver) {
+        if (typeof prop === "string" && Object.hasOwn(target, prop)) diamondOuterCycleLookups++;
+        return Reflect.get(target, prop, receiver);
+      },
+    }),
+  };
+  for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
+    diamondOuterCycleLookups = 0;
+    const started = performance.now();
+    const value = synthesizeFromSchema(diamondOuterCycle, strategy, rng);
+    expect(performance.now() - started).toBeLessThan(150);
+    expect(diamondOuterCycleLookups).toBeLessThan(2000);
+    expect(() => validateValue(diamondOuterCycleRaw, value)).not.toThrow();
+  }
+
+  // F-016 (Round 4): (a) Nested enum validation must resolve non-$defs root JSON pointers
+  // such as `#/properties/base` in the full root scope instead of failing compilation and returning null.
+  const rootPointerNestedEnum = {
+    type: "object",
+    properties: {
+      base: { type: "integer" },
+      pick: {
+        type: "array",
+        items: { $ref: "#/properties/base" },
+        enum: [["bad"], [1]],
+      },
+    },
+    required: ["pick"],
+    additionalProperties: false,
+  };
+  expect(() => assertConcreteSchema(rootPointerNestedEnum)).not.toThrow();
+  for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
+    const value = synthesizeFromSchema(rootPointerNestedEnum, strategy, rng) as Record<string, unknown>;
+    expect(value.pick).toEqual([1]);
+    expect(() => validateValue(rootPointerNestedEnum, value)).not.toThrow();
+  }
+
+  // F-016 (Round 4): (b) Intersecting two closed object shapes (`additionalProperties: false`)
+  // must reject keys forbidden by EITHER operand across both `allOf` and enclosing+`anyOf` enums.
+  const closedIntersectAllOf = {
+    allOf: [
+      {
+        type: "object",
+        properties: { a: { type: "string" } },
+        required: ["a"],
+        additionalProperties: false,
+      },
+      {
+        type: "object",
+        properties: { a: { type: "string" }, extra: { type: "number" } },
+        required: ["a"],
+        additionalProperties: false,
+        enum: [{ a: "ok", extra: 1 }, { a: "ok" }],
+      },
+    ],
+  };
+  const closedIntersectAnyOf = {
+    type: "object",
+    properties: { a: { type: "string" } },
+    required: ["a"],
+    additionalProperties: false,
+    anyOf: [
+      {
+        type: "object",
+        properties: { a: { type: "string" }, extra: { type: "number" } },
+        required: ["a"],
+        additionalProperties: false,
+        enum: [{ a: "ok", extra: 1 }, { a: "ok" }],
+      },
+    ],
+  };
+  for (const closedSchema of [closedIntersectAllOf, closedIntersectAnyOf]) {
+    expect(() => assertConcreteSchema(closedSchema)).not.toThrow();
+    for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
+      const value = synthesizeFromSchema(closedSchema, strategy, rng);
+      expect(value).toEqual({ a: "ok" });
+      expect(() => validateValue(closedSchema, value)).not.toThrow();
+    }
+  }
 });

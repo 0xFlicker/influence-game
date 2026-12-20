@@ -36,7 +36,7 @@ export async function dispatchRenderJobs(db:DrizzleDB) {
   // Public publication is the trailer's completion authority, even if the
   // worker/bridge loses its response or a newer rerender has already started.
   const now = new Date();
-  await sweepStalePreparingRenderJobs(db, now);
+  await sweepStalePreparingRenderJobs(db);
   await db.transaction(async (tx) => {
     const autoSucceededCandidates = await tx
       .select()

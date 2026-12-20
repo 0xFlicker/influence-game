@@ -523,9 +523,16 @@ export async function prepareRenderOrderJob(
  * unclaimed past `RENDER_PREPARE_LEASE_MS`. Runs inside `dispatchRenderJobs()` so recovery
  * stays purely event-driven with zero idle Aurora wakeups.
  */
-export async function sweepStalePreparingRenderJobs(db: DrizzleDB, now = new Date()): Promise<{ requeued: string[]; failed: string[] }> {
-  const nowIso = now.toISOString();
-  const unclaimedCutoffIso = new Date(now.getTime() - RENDER_PREPARE_LEASE_MS).toISOString();
+export async function sweepStalePreparingRenderJobs(db: DrizzleDB, now?: Date): Promise<{ requeued: string[]; failed: string[] }> {
+  // Production calls omit `now` so stale-lease recovery uses the exact same PostgreSQL
+  // `clock_timestamp()` source as claim/heartbeat/finalization leases (avoiding host clock skew).
+  const nowSql = now ? sql`${now.toISOString()}::timestamptz` : sql`clock_timestamp()`;
+  const unclaimedCutoffSql = now
+    ? sql`${new Date(now.getTime() - RENDER_PREPARE_LEASE_MS).toISOString()}::timestamptz`
+    : sql`(clock_timestamp() - (${RENDER_PREPARE_LEASE_MS} * interval '1 millisecond'))`;
+  const updatedAtSql = now ? sql`${now.toISOString()}` : dbClockIsoSql;
+  const finishedAtValue = now ?? sql`clock_timestamp()`;
+  const staleLeasePredicate = sql`((${schema.renderJobs.leaseExpiresAt} IS NOT NULL AND (${schema.renderJobs.leaseExpiresAt})::timestamptz <= ${nowSql}) OR (${schema.renderJobs.leaseExpiresAt} IS NULL AND (${schema.renderJobs.updatedAt})::timestamptz <= ${unclaimedCutoffSql}))`;
   const outcome = await db.transaction(async (tx) => {
     const stale = await tx
       .select()
@@ -533,7 +540,7 @@ export async function sweepStalePreparingRenderJobs(db: DrizzleDB, now = new Dat
       .where(and(
         ordinaryRenderFilter(tx),
         eq(schema.renderJobs.state, "preparing"),
-        sql`((${schema.renderJobs.leaseExpiresAt} IS NOT NULL AND (${schema.renderJobs.leaseExpiresAt})::timestamptz <= ${nowIso}::timestamptz) OR (${schema.renderJobs.leaseExpiresAt} IS NULL AND (${schema.renderJobs.updatedAt})::timestamptz <= ${unclaimedCutoffIso}::timestamptz))`,
+        staleLeasePredicate,
       ))
       .for("update");
     const requeued: string[] = [];
@@ -547,11 +554,15 @@ export async function sweepStalePreparingRenderJobs(db: DrizzleDB, now = new Dat
             workerId: null,
             leaseHash: null,
             leaseExpiresAt: null,
-            finishedAt: now,
+            finishedAt: finishedAtValue,
             costMicrousd: row.costMicrousd ?? 0,
-            updatedAt: nowIso,
+            updatedAt: updatedAtSql,
           })
-          .where(and(eq(schema.renderJobs.id, row.id), eq(schema.renderJobs.state, "preparing")))
+          .where(and(
+            eq(schema.renderJobs.id, row.id),
+            eq(schema.renderJobs.state, "preparing"),
+            staleLeasePredicate,
+          ))
           .returning({ id: schema.renderJobs.id });
         if (updated) {
           await releaseActiveCreditHoldForTarget(tx, "render_export", row.id);
@@ -563,9 +574,13 @@ export async function sweepStalePreparingRenderJobs(db: DrizzleDB, now = new Dat
             workerId: null,
             leaseHash: null,
             leaseExpiresAt: null,
-            updatedAt: nowIso,
+            updatedAt: updatedAtSql,
           })
-          .where(and(eq(schema.renderJobs.id, row.id), eq(schema.renderJobs.state, "preparing")))
+          .where(and(
+            eq(schema.renderJobs.id, row.id),
+            eq(schema.renderJobs.state, "preparing"),
+            staleLeasePredicate,
+          ))
           .returning({ id: schema.renderJobs.id });
         if (updated) {
           requeued.push(row.id);

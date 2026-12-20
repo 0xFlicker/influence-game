@@ -43,7 +43,13 @@ export function createVisualGameRuntime(db: DrizzleDB, gameId: string, ownerEpoc
         const previous = roomId ? await applyPublishedVisualScene(db, await readCurrentVisualScene(db, gameId, roomId)) : null;
         const persistedAtBoundary = previous?.boundarySequence === execution.heads.turnSequence ? previous : null;
         const activeRoom = roomId
-          ? { roomId, version: persistedAtBoundary ? persistedAtBoundary.plan.roomVersion : VISUAL_ROOMS[roomId].version }
+          ? {
+              roomId,
+              version: persistedAtBoundary ? persistedAtBoundary.plan.roomVersion : VISUAL_ROOMS[roomId].version,
+              ...(persistedAtBoundary && persistedAtBoundary.plan.backgroundArtifactId === null && !requireVisuals
+                ? { allowMissingBackground: true }
+                : {}),
+            }
           : undefined;
         const assets = await prepareVisualGameAssets(db, gameId, guard, { activeRoom });
         readContext = createVisualTurnContextReader(db, { gameId, ownerEpoch, requireVisuals, frozenCast: assets.cast });

@@ -7,7 +7,7 @@ import type { VisualBoundaryGuard, VisualTransaction } from "./visual-execution-
 import { join } from "node:path";
 import { readFile } from "node:fs/promises";
 import { and, eq } from "drizzle-orm";
-import { resolveVisualFallbackConfig, resolveVisualRoomBackground, VISUAL_HOUSE_STYLE, VISUAL_ROOMS, visualRoomBackgroundKey, type FrozenVisualProfile, type VisualImageModelId } from "@influence/engine/visual-mode";
+import { resolveVisualFallbackConfig, resolveVisualRoomBackground, VISUAL_HOUSE_STYLE, VISUAL_ROOMS, visualRoomBackgroundKey, visualRoomDefinition, type FrozenVisualProfile, type VisualImageModelId } from "@influence/engine/visual-mode";
 import { readGameVisualImageConfig } from "./visual-policy.js";
 import { savedVisualImageModel } from "./visual-image-provider.js";
 import { schema, type DrizzleDB } from "../db/index.js";
@@ -78,6 +78,8 @@ export function visualProfileImageSource(url: string | null, profile: VisualProf
 export interface ActiveVisualRoomRequirement {
   roomId: import("@influence/engine/visual-mode").VisualRoomId;
   version: number;
+  /** True when resuming a frozen boundary admitted with an intentionally absent backdrop (best effort). */
+  allowMissingBackground?: boolean;
 }
 
 /**
@@ -127,9 +129,19 @@ export async function prepareVisualGameAssets(
   }
   if (!assets) throw new Error("Visual profiles were not frozen");
   
-  const allRoomsReady = Object.values(VISUAL_ROOMS).every((room) =>
-    Boolean(resolveVisualRoomBackground(assets!.backgrounds, room.id, requiredVisualRoomVersion(assets!, room.id, options.activeRoom))),
-  );
+  const isRoomSatisfied = (room: (typeof VISUAL_ROOMS)[keyof typeof VISUAL_ROOMS]) => {
+    if (options.activeRoom?.roomId === room.id && options.activeRoom.allowMissingBackground) {
+      return true;
+    }
+    return Boolean(
+      resolveVisualRoomBackground(
+        assets!.backgrounds,
+        room.id,
+        requiredVisualRoomVersion(assets!, room.id, options.activeRoom),
+      ),
+    );
+  };
+  const allRoomsReady = Object.values(VISUAL_ROOMS).every(isRoomSatisfied);
   if (assets.status === "ready" && allRoomsReady) return assets;
   const { imageModel: gameImageModel, fallback: gameFallback } = await readGameVisualImageConfig(db, gameId);
   const existingOperationModels = new Map<string, VisualImageModelId>();
@@ -191,17 +203,19 @@ export async function prepareVisualGameAssets(
       }
     }
     for (const room of Object.values(VISUAL_ROOMS)) {
+      if (options.activeRoom?.roomId === room.id && options.activeRoom.allowMissingBackground) continue;
       const targetVersion = requiredVisualRoomVersion(assets, room.id, options.activeRoom);
+      const roomDef = visualRoomDefinition(room.id, targetVersion);
       const backgroundKey = visualRoomBackgroundKey(room.id, targetVersion);
       if (resolveVisualRoomBackground(assets.backgrounds, room.id, targetVersion)) continue;
       const [saved] = await loadPayloads(db.select().from(schema.visualRoomLibrary).where(and(eq(schema.visualRoomLibrary.roomId, room.id), eq(schema.visualRoomLibrary.version, targetVersion))));
       const roomOpKey = `background:${room.id}:v${targetVersion}`;
       const roomConfig = operationConfig(roomOpKey);
       const roomPrompt = room.id === "diary"
-        ? `${VISUAL_HOUSE_STYLE}. Empty setting: ${room.name}. ${room.direction}. Close, personal, quiet eye-level confessional camera view with zero people and no text. Center one inviting empty high-backed confessional armchair facing the camera with deep purple velvet curtains framing the left and right sides and generous headroom above the chair. No microphones, cameras, or clutter.`
+        ? `${VISUAL_HOUSE_STYLE}. Empty setting: ${roomDef.name}. ${roomDef.direction}. Close, personal, quiet eye-level confessional camera view with zero people and no text. Center one inviting empty high-backed confessional armchair facing the camera with deep purple velvet curtains framing the left and right sides and generous headroom above the chair. No microphones, cameras, or clutter.`
         : room.id === "tribunal" && targetVersion >= 2
-          ? `${VISUAL_HOUSE_STYLE}. Empty setting: ${room.name}. ${room.direction}. Wide room view, zero people, no text. Show three matching dark wood and charcoal upholstered armchairs arranged in one open semicircular arc against a calm neutral matte charcoal plaster wall with subtle dark wood trim, generous headroom, unobstructed floor space in front of the chairs, and explicitly no coffee table, center table, podium, windows, or busy doorways behind the seats.`
-          : `${VISUAL_HOUSE_STYLE}. Empty setting: ${room.name}. ${room.direction}. Wide room view, no people, no text. Preserve uncluttered conversational furniture sections with generous headroom: ${JSON.stringify(room.sections)}. This is a lived-in social strategy game house, not a clinical studio.`;
+          ? `${VISUAL_HOUSE_STYLE}. Empty setting: ${roomDef.name}. ${roomDef.direction}. Wide room view, zero people, no text. Show three matching dark wood and charcoal upholstered armchairs arranged in one open semicircular arc against a calm neutral matte charcoal plaster wall with subtle dark wood trim, generous headroom, unobstructed floor space in front of the chairs, and explicitly no coffee table, center table, podium, windows, or busy doorways behind the seats.`
+          : `${VISUAL_HOUSE_STYLE}. Empty setting: ${roomDef.name}. ${roomDef.direction}. Wide room view, no people, no text. Preserve uncluttered conversational furniture sections with generous headroom: ${JSON.stringify(roomDef.sections)}. This is a lived-in social strategy game house, not a clinical studio.`;
       const image = saved?.image ?? (await renderVisualAssetBestEffort(db, { gameId, operationKey: roomOpKey, beforeDispatch: assertBoundary, fallback: roomConfig.fallback,
         request: { operation: "create", background: "opaque", width: 1536, height: 864, references: [], imageModel: roomConfig.imageModel, prompt: roomPrompt } }))?.image;
       if (!image) continue;

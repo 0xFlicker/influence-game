@@ -95,12 +95,14 @@ function durationMatchesExpected(parsedMs: number, expectedDurationMs?: number, 
   return Math.abs(parsedMs - expectedDurationMs) <= maxDriftMs;
 }
 
+type AudioContainerVerdict = "valid" | "corrupt" | "unsupported";
+
 function readMpegVbrHeader(
   bytes: Uint8Array,
   view: DataView,
   frameStart: number,
   frame: ParsedMpegFrame,
-): { declaredFrames: number | null; declaredBytes: number | null } | null {
+): { kind: "xing_info" | "vbri"; declaredFrames: number | null; declaredBytes: number | null } | null {
   const frameEnd = frameStart + frame.frameLen;
   const sideInfo = frame.versionBits === 3
     ? (frame.channelMode === 3 ? 17 : 32)
@@ -127,7 +129,7 @@ function readMpegVbrHeader(
         if (cursor + 4 > frameEnd) return null;
         declaredBytes = view.getUint32(cursor, false);
       }
-      return { declaredFrames, declaredBytes };
+      return { kind: "xing_info", declaredFrames, declaredBytes };
     }
   }
   const vbriOffset = frameStart + 4 + 32;
@@ -140,6 +142,7 @@ function readMpegVbrHeader(
     );
     if (tag === "VBRI") {
       return {
+        kind: "vbri",
         declaredBytes: view.getUint32(vbriOffset + 10, false),
         declaredFrames: view.getUint32(vbriOffset + 14, false),
       };
@@ -148,12 +151,12 @@ function readMpegVbrHeader(
   return null;
 }
 
-function hasCompleteMpegAudioStream(
+function inspectMpegAudioStream(
   bytes: Uint8Array,
   view: DataView,
   startOffset: number,
   expectedDurationMs?: number,
-): boolean {
+): AudioContainerVerdict {
   const len = bytes.byteLength;
   let offset = startOffset;
   let skippedZeros = 0;
@@ -165,7 +168,7 @@ function hasCompleteMpegAudioStream(
   let frames = 0;
   let totalDurationMs = 0;
   let firstFrameDurationMs = 0;
-  let vbrHeader: { declaredFrames: number | null; declaredBytes: number | null } | null = null;
+  let vbrHeader: { kind: "xing_info" | "vbri"; declaredFrames: number | null; declaredBytes: number | null } | null = null;
   let audioEnd = len;
 
   while (offset < len) {
@@ -181,7 +184,10 @@ function hasCompleteMpegAudioStream(
       break;
     }
     const frame = parseMpegFrame(bytes, offset);
-    if (!frame || frame.frameLen < 24 || offset + frame.frameLen > len) return false;
+    if (!frame || frame.frameLen < 24 || offset + frame.frameLen > len) {
+      // A partial/truncated tail after at least one valid MPEG frame proves truncation.
+      return frames >= 1 ? "corrupt" : "unsupported";
+    }
     const frameDurationMs = (frame.samples / frame.sampleRate) * 1000;
     if (frames === 0) {
       firstFrameDurationMs = frameDurationMs;
@@ -191,36 +197,51 @@ function hasCompleteMpegAudioStream(
     totalDurationMs += frameDurationMs;
     frames++;
   }
-  if (frames < 1 || offset !== audioEnd) return false;
+  if (frames < 1 || offset !== audioEnd) return "corrupt";
+  if (vbrHeader && frames < 2) return "corrupt";
 
   const streamBytes = audioEnd - audioStart;
   if (vbrHeader) {
     if (vbrHeader.declaredBytes !== null && streamBytes !== vbrHeader.declaredBytes) {
-      return false;
+      return "corrupt";
     }
-    if (
-      vbrHeader.declaredFrames !== null &&
-      frames - 1 !== vbrHeader.declaredFrames &&
-      frames !== vbrHeader.declaredFrames
-    ) {
-      return false;
+    if (vbrHeader.declaredFrames !== null) {
+      const audioFrames = frames - 1;
+      // Xing/Info and VBRI frame 0 is a non-audio metadata frame (`audioFrames === declaredFrames`).
+      // Only accept `frames === declaredFrames` when declaredBytes is ALSO present and matched exact byte length.
+      const frameCountMatches =
+        audioFrames === vbrHeader.declaredFrames ||
+        (vbrHeader.declaredBytes !== null && frames === vbrHeader.declaredFrames);
+      if (!frameCountMatches) {
+        return "corrupt";
+      }
     }
   }
-  const audioDurationMs = vbrHeader && frames > 1 ? totalDurationMs - firstFrameDurationMs : totalDurationMs;
-  return durationMatchesExpected(audioDurationMs, expectedDurationMs, 45);
+  const audioDurationMs = vbrHeader ? totalDurationMs - firstFrameDurationMs : totalDurationMs;
+  if (expectedDurationMs !== undefined) {
+    if (Math.abs(audioDurationMs - expectedDurationMs) > 250) {
+      return "corrupt";
+    }
+    if (!durationMatchesExpected(audioDurationMs, expectedDurationMs, 45)) {
+      return "unsupported";
+    }
+  }
+  return "valid";
 }
 
 /**
- * Pure-TS container & stream structure check for verified internal audio assets (MP3, WAV, Ogg, M4A).
- * Walks the complete container/stream through a valid end boundary before bypassing `ffprobe`;
- * truncated, ambiguous, or variable-entropy streams (such as FLAC) return false so callers fall back to `ffprobe`.
+ * Inspect container & stream completeness for verified internal audio assets:
+ * - `"valid"`: full container/stream verified to EOF with consistent header declarations and duration.
+ * - `"corrupt"`: proven truncation or contradictory header/byte/frame declarations (fail closed immediately
+ *   without falling back to `ffprobe`, which can trust stale Xing/Info metadata on truncated MP3s).
+ * - `"unsupported"`: unrecognized or variable-entropy format (e.g. FLAC) that must defer to `ffprobe`.
  */
-export function hasValidAudioContainerHeader(
+export function inspectAudioContainer(
   bytes: Uint8Array,
   expectedDurationMs?: number,
-): boolean {
+): AudioContainerVerdict {
   const len = bytes.byteLength;
-  if (len < 24) return false;
+  if (len < 24) return "unsupported";
   const view = new DataView(bytes.buffer, bytes.byteOffset, len);
 
   // MP3 with ID3v2 tag -> require valid complete MPEG frame chain through EOF (or ID3v1 footer).
@@ -242,13 +263,30 @@ export function hasValidAudioContainerHeader(
       (bytes[9]! & 0x7f);
     const footerSize = (bytes[5]! & 0x10) !== 0 ? 10 : 0;
     const audioOffset = 10 + tagSize + footerSize;
-    return hasCompleteMpegAudioStream(bytes, view, audioOffset, expectedDurationMs);
+    return inspectMpegAudioStream(bytes, view, audioOffset, expectedDurationMs);
   }
 
   // Raw MPEG audio frame stream (MP3 / MP2)
   if (bytes[0] === 0xff && (bytes[1]! & 0xe0) === 0xe0) {
-    return hasCompleteMpegAudioStream(bytes, view, 0, expectedDurationMs);
+    return inspectMpegAudioStream(bytes, view, 0, expectedDurationMs);
   }
+
+  return inspectNonMpegAudioContainer(bytes, view, expectedDurationMs);
+}
+
+export function hasValidAudioContainerHeader(
+  bytes: Uint8Array,
+  expectedDurationMs?: number,
+): boolean {
+  return inspectAudioContainer(bytes, expectedDurationMs) === "valid";
+}
+
+function inspectNonMpegAudioContainer(
+  bytes: Uint8Array,
+  view: DataView,
+  expectedDurationMs?: number,
+): AudioContainerVerdict {
+  const len = bytes.byteLength;
 
   // RIFF WAVE -> require exact complete RIFF container, valid `fmt ` chunk, and complete aligned `data` chunk.
   if (
@@ -264,7 +302,7 @@ export function hasValidAudioContainerHeader(
   ) {
     const riffSize = view.getUint32(4, true);
     const limit = 8 + riffSize;
-    if (riffSize < 36 || limit > len || (limit !== len && limit + (riffSize & 1) !== len)) return false;
+    if (riffSize < 36 || limit > len || (limit !== len && limit + (riffSize & 1) !== len)) return "corrupt";
     let offset = 12;
     let validFmt = false;
     let blockAlign = 0;
@@ -274,7 +312,7 @@ export function hasValidAudioContainerHeader(
       const id = String.fromCharCode(bytes[offset]!, bytes[offset + 1]!, bytes[offset + 2]!, bytes[offset + 3]!);
       const chunkSize = view.getUint32(offset + 4, true);
       const dataStart = offset + 8;
-      if (dataStart + chunkSize > limit) return false;
+      if (dataStart + chunkSize > limit) return "corrupt";
       if (id === "fmt " && chunkSize >= 16) {
         const channels = view.getUint16(dataStart + 2, true);
         const sampleRate = view.getUint32(dataStart + 4, true);
@@ -287,8 +325,13 @@ export function hasValidAudioContainerHeader(
       const paddedNext = dataStart + chunkSize + (chunkSize & 1);
       offset = paddedNext <= limit ? paddedNext : dataStart + chunkSize;
     }
-    if (!validFmt || dataSize === 0 || offset !== limit || dataSize % blockAlign !== 0) return false;
-    return durationMatchesExpected((dataSize / byteRate) * 1000, expectedDurationMs, 25);
+    if (!validFmt || dataSize === 0 || offset !== limit || dataSize % blockAlign !== 0) return "corrupt";
+    const wavDurationMs = (dataSize / byteRate) * 1000;
+    if (expectedDurationMs !== undefined) {
+      if (Math.abs(wavDurationMs - expectedDurationMs) > 250) return "corrupt";
+      if (!durationMatchesExpected(wavDurationMs, expectedDurationMs, 25)) return "unsupported";
+    }
+    return "valid";
   }
 
   // Ogg / Opus / Vorbis -> walk every OggS page to EOF, requiring BOS first page, EOS final page,
@@ -303,7 +346,7 @@ export function hasValidAudioContainerHeader(
     let codecSampleRate = 0;
     let opusPreSkip = 0;
     while (offset < len) {
-      if (offset + 27 > len) return false;
+      if (offset + 27 > len) return "corrupt";
       if (
         bytes[offset] !== 0x4f ||
         bytes[offset + 1] !== 0x67 ||
@@ -311,13 +354,13 @@ export function hasValidAudioContainerHeader(
         bytes[offset + 3] !== 0x53 ||
         bytes[offset + 4] !== 0
       ) {
-        return false;
+        return "corrupt";
       }
       const headerType = bytes[offset + 5]!;
       const granuleLo = view.getUint32(offset + 6, true);
       const granuleHi = view.getUint32(offset + 10, true);
       if (pages === 0) {
-        if ((headerType & 0x02) === 0) return false;
+        if ((headerType & 0x02) === 0) return "corrupt";
         sawBos = true;
       }
       lastWasEos = (headerType & 0x04) !== 0;
@@ -328,11 +371,11 @@ export function hasValidAudioContainerHeader(
       }
       const segmentCount = bytes[offset + 26]!;
       const tableEnd = offset + 27 + segmentCount;
-      if (segmentCount === 0 || tableEnd > len) return false;
+      if (segmentCount === 0 || tableEnd > len) return "corrupt";
       let bodySize = 0;
       for (let i = 0; i < segmentCount; i++) bodySize += bytes[offset + 27 + i]!;
-      if (tableEnd + bodySize > len) return false;
-      if (bodySize === 0 && !lastWasEos) return false;
+      if (tableEnd + bodySize > len) return "corrupt";
+      if (bodySize === 0 && !lastWasEos) return "corrupt";
       if (pages === 0) {
         // Parse OpusHead (48 kHz + preSkip) or Vorbis identification header (sampleRate).
         if (
@@ -352,18 +395,20 @@ export function hasValidAudioContainerHeader(
       offset = tableEnd + bodySize;
       pages++;
     }
-    if (!(sawBos && lastWasEos && sawPositiveGranule && pages >= 3 && offset === len)) return false;
+    if (!(sawBos && lastWasEos && sawPositiveGranule && pages >= 3 && offset === len)) return "corrupt";
     if (expectedDurationMs !== undefined) {
-      if (codecSampleRate <= 0 || maxGranule <= opusPreSkip) return false;
+      if (codecSampleRate <= 0) return "unsupported";
+      if (maxGranule <= opusPreSkip) return "corrupt";
       const oggDurationMs = ((maxGranule - opusPreSkip) / codecSampleRate) * 1000;
-      return durationMatchesExpected(oggDurationMs, expectedDurationMs, 45);
+      if (Math.abs(oggDurationMs - expectedDurationMs) > 250) return "corrupt";
+      if (!durationMatchesExpected(oggDurationMs, expectedDurationMs, 45)) return "unsupported";
     }
-    return true;
+    return "valid";
   }
 
   // FLAC frames are variable-length entropy-coded without frame-size headers; always defer to `ffprobe`.
   if (bytes[0] === 0x66 && bytes[1] === 0x4c && bytes[2] === 0x61 && bytes[3] === 0x43) {
-    return false;
+    return "unsupported";
   }
 
   // MP4 / M4A -> require complete top-level box structure to EOF with `ftyp`, valid `moov` (`mvhd` + `trak`),
@@ -379,7 +424,7 @@ export function hasValidAudioContainerHeader(
       const boxType = String.fromCharCode(bytes[offset + 4]!, bytes[offset + 5]!, bytes[offset + 6]!, bytes[offset + 7]!);
       let headerSize = 8;
       if (boxSize === 1) {
-        if (offset + 16 > len) return false;
+        if (offset + 16 > len) return "corrupt";
         const hi = view.getUint32(offset + 8, false);
         const lo = view.getUint32(offset + 12, false);
         boxSize = hi * 4294967296 + lo;
@@ -387,7 +432,7 @@ export function hasValidAudioContainerHeader(
       } else if (boxSize === 0) {
         boxSize = len - offset;
       }
-      if (boxSize < headerSize || offset + boxSize > len) return false;
+      if (boxSize < headerSize || offset + boxSize > len) return "corrupt";
       if (boxType === "ftyp" && boxSize >= headerSize + 8) {
         sawFtyp = true;
       } else if (boxType === "moov" && boxSize > headerSize) {
@@ -405,13 +450,13 @@ export function hasValidAudioContainerHeader(
           );
           let childHeader = 8;
           if (childSize === 1) {
-            if (childOffset + 16 > moovEnd) return false;
+            if (childOffset + 16 > moovEnd) return "corrupt";
             childSize = view.getUint32(childOffset + 8, false) * 4294967296 + view.getUint32(childOffset + 12, false);
             childHeader = 16;
           } else if (childSize === 0) {
             childSize = moovEnd - childOffset;
           }
-          if (childSize < childHeader || childOffset + childSize > moovEnd) return false;
+          if (childSize < childHeader || childOffset + childSize > moovEnd) return "corrupt";
           if (childType === "mvhd" && childSize > childHeader) {
             sawMvhd = true;
             const mvhdData = childOffset + childHeader;
@@ -433,21 +478,23 @@ export function hasValidAudioContainerHeader(
           }
           childOffset += childSize;
         }
-        if (childOffset !== moovEnd) return false;
+        if (childOffset !== moovEnd) return "corrupt";
         if (sawMvhd && sawTrak) sawValidMoov = true;
       } else if (boxType === "mdat" && boxSize > headerSize) {
         sawMdat = true;
       }
       offset += boxSize;
     }
-    if (!(sawFtyp && sawValidMoov && sawMdat && offset === len)) return false;
+    if (!(sawFtyp && sawValidMoov && sawMdat && offset === len)) return "corrupt";
     if (expectedDurationMs !== undefined) {
-      return mp4DurationMs !== null && durationMatchesExpected(mp4DurationMs, expectedDurationMs, 45);
+      if (mp4DurationMs === null) return "unsupported";
+      if (Math.abs(mp4DurationMs - expectedDurationMs) > 250) return "corrupt";
+      if (!durationMatchesExpected(mp4DurationMs, expectedDurationMs, 45)) return "unsupported";
     }
-    return true;
+    return "valid";
   }
 
-  return false;
+  return "unsupported";
 }
 
 function parseVp8Keyframe(
@@ -807,6 +854,39 @@ export async function probe(
     ),
   );
 }
+/** Measure actual audio packet duration to EOF rather than trusting container header metadata alone. */
+async function probeMeasuredAudioDurationMs(
+  path: string,
+  signal?: AbortSignal,
+): Promise<number | null> {
+  const output = await runProcess(
+    "ffprobe",
+    [
+      "-v",
+      "error",
+      "-select_streams",
+      "a:0",
+      "-show_entries",
+      "packet=duration_time",
+      "-of",
+      "csv=p=0",
+      path,
+    ],
+    signal,
+  );
+  let totalSec = 0;
+  let packets = 0;
+  for (const rawLine of output.split(/\r?\n/)) {
+    const token = rawLine.trim().split(",")[0]?.trim();
+    if (!token) continue;
+    const sec = Number(token);
+    if (Number.isFinite(sec) && sec > 0) {
+      totalSec += sec;
+      packets++;
+    }
+  }
+  return packets > 0 && totalSec > 0 ? totalSec * 1000 : null;
+}
 export function bundlePath(root: string, path: string) {
   const resolved = resolve(root, path),
     inside = relative(root, resolved);
@@ -978,7 +1058,11 @@ export class ReplayAssets {
       if (hash !== trustedAudio.sha256) {
         throw new Error("Generated audio failed integrity validation");
       }
-      if (hasValidAudioContainerHeader(bytes, trustedAudio.durationMs)) {
+      const inspection = inspectAudioContainer(bytes, trustedAudio.durationMs);
+      if (inspection === "corrupt") {
+        throw new Error("Generated audio failed integrity validation");
+      }
+      if (inspection === "valid") {
         this.table[path] = {
           path,
           sha256: hash,
@@ -1007,13 +1091,21 @@ export class ReplayAssets {
       }
     }
 
-    const info = await probe(
-      absolute,
-      AbortSignal.any([effectiveSignal, AbortSignal.timeout(30000)]),
-    );
+    const probeSignal = AbortSignal.any([effectiveSignal, AbortSignal.timeout(30000)]);
+    const info = await probe(absolute, probeSignal);
     const image = info.streams.find((s) => s.codec_type === "video");
     const audio = info.streams.find((s) => s.codec_type === "audio");
-    const durationMs = Number(info.format.duration) * 1000;
+    let durationMs = Number(info.format.duration) * 1000;
+    if (!image && audio && !local && trustedAudio) {
+      const measuredDurationMs = await probeMeasuredAudioDurationMs(absolute, probeSignal);
+      if (
+        measuredDurationMs === null ||
+        Math.abs(measuredDurationMs - trustedAudio.durationMs) > 250
+      ) {
+        throw new Error("Generated audio failed integrity validation");
+      }
+      durationMs = measuredDurationMs;
+    }
     const movingImage = image && Number.isFinite(durationMs) && durationMs > 0;
     const asset: CachedAsset = image
       ? {
