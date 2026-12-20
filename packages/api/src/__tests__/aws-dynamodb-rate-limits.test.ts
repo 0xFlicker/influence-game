@@ -542,4 +542,103 @@ describe("DynamoDB rate limits transport", () => {
     await transport.decrementAnonymousVisitorCount("legacy-bool", now);
     expect(await transport.readAnonymousVisitorCount("legacy-bool", now)).toBe(1);
   });
+
+  test("consumeFixedWindow and consumeMultiFixedWindow enforce weighted costs atomically", async () => {
+    const now = 1_700_000_000_000;
+    const counts = new Map<string, number>();
+    let requestsSent = 0;
+
+    const transport = createAwsSigV4RateLimitsTransport(
+      { region: "us-west-1", tableName: "HouseRateLimits-test" },
+      {
+        resolveCredentials: MOCK_CREDS,
+        fetchFn: (async (_url: string | URL | Request, init?: RequestInit) => {
+          requestsSent += 1;
+          const target = ((init?.headers ?? {}) as Record<string, string>)["x-amz-target"] ?? "";
+          const body = JSON.parse(String(init?.body ?? "{}")) as {
+            Key?: { pk?: { S?: string } };
+            ConditionExpression?: string;
+            ExpressionAttributeValues?: Record<string, { N?: string }>;
+            TransactItems?: Array<{
+              Update: {
+                Key: { pk: { S: string } };
+                ConditionExpression: string;
+                ExpressionAttributeValues: Record<string, { N?: string }>;
+              };
+            }>;
+          };
+
+          const checkUpdate = (
+            pk: string,
+            cond: string,
+            vals: Record<string, { N?: string }>,
+          ): { ok: boolean; next: number } => {
+            const cur = counts.get(pk) ?? 0;
+            if (cond.includes("#count <= :maxExisting")) {
+              const cost = Number(vals[":cost"]?.N ?? "1");
+              const maxExisting = Number(vals[":maxExisting"]?.N ?? "0");
+              return cur <= maxExisting ? { ok: true, next: cur + cost } : { ok: false, next: cur };
+            }
+            const lim = Number(vals[":limit"]?.N ?? "0");
+            return cur < lim ? { ok: true, next: cur + 1 } : { ok: false, next: cur };
+          };
+
+          if (target.endsWith(".UpdateItem") && body.Key?.pk?.S) {
+            const check = checkUpdate(body.Key.pk.S, body.ConditionExpression ?? "", body.ExpressionAttributeValues ?? {});
+            if (!check.ok) {
+              return new Response(
+                JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }),
+                { status: 400 },
+              );
+            }
+            counts.set(body.Key.pk.S, check.next);
+            return new Response(JSON.stringify({}), { status: 200 });
+          }
+
+          if (target.endsWith(".TransactWriteItems") && body.TransactItems) {
+            const planned: Array<{ pk: string; next: number }> = [];
+            for (const item of body.TransactItems) {
+              const check = checkUpdate(
+                item.Update.Key.pk.S,
+                item.Update.ConditionExpression,
+                item.Update.ExpressionAttributeValues,
+              );
+              if (!check.ok) {
+                return new Response(
+                  JSON.stringify({
+                    __type: "com.amazonaws.dynamodb.v20120810#TransactionCanceledException",
+                    CancellationReasons: [{ Code: "ConditionalCheckFailed" }],
+                  }),
+                  { status: 400 },
+                );
+              }
+              planned.push({ pk: item.Update.Key.pk.S, next: check.next });
+            }
+            for (const p of planned) counts.set(p.pk, p.next);
+            return new Response(JSON.stringify({}), { status: 200 });
+          }
+          return new Response(JSON.stringify({}), { status: 200 });
+        }) as typeof fetch,
+      },
+    );
+
+    // Weighted cost=40 against limit=100 succeeds twice (40, 80) and rejects a 3rd cost=40 atomically.
+    const spec = (cost: number) => [
+      { key: "watch:progress-read:user:u1", limit: 100, windowMs: 60_000, cost },
+      { key: "watch:progress-read:peer:p1", limit: 150, windowMs: 60_000, cost },
+    ];
+    expect(await transport.consumeMultiFixedWindow(spec(40), now)).toEqual({ allowed: true });
+    expect(await transport.consumeMultiFixedWindow(spec(40), now)).toEqual({ allowed: true });
+    const rejected = await transport.consumeMultiFixedWindow(spec(40), now);
+    expect(rejected.allowed).toBe(false);
+    // Remaining 20 units are still available (the rejected 40 did not consume user or peer quota!).
+    expect(await transport.consumeMultiFixedWindow(spec(20), now)).toEqual({ allowed: true });
+    expect((await transport.consumeMultiFixedWindow(spec(1), now)).allowed).toBe(false);
+
+    // Single request whose cost exceeds limit short-circuits before issuing any DynamoDB write.
+    const beforeShortCircuit = requestsSent;
+    const overflow = await transport.consumeMultiFixedWindow(spec(101), now);
+    expect(overflow.allowed).toBe(false);
+    expect(requestsSent).toBe(beforeShortCircuit);
+  });
 });

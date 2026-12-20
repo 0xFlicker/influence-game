@@ -1,6 +1,8 @@
 "use client";
 import {ReplayScrubber} from "./replay-scrubber";
 import {ShareMoment} from "./share-moment";
+import {MomentReactions} from "./moment-reactions";
+import type {WatchMomentSentiment} from "@influence/engine/watch-tracking";
 import {useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject} from "react";
 import type {WatchTimeline} from "./use-watch-timeline";
 import {autoUpdate, flip, FloatingFocusManager, FloatingPortal, offset, shift, size, useDismiss, useFloating, useInteractions, useListNavigation, useMergeRefs, useRole} from "@floating-ui/react";
@@ -22,8 +24,9 @@ interface WatchTransportProps {
  theme?: "dark" | "light";
  hideTheater?: boolean;
  touchTargets?: boolean;
+ onMomentReaction?: (sentiment: WatchMomentSentiment) => void;
 }
-export function WatchTransport({theater, theaterButton, toggleTheater, audio, voice, fullscreen, fullscreenButton, toggleFullscreen, fullscreenError, header, isPlaying, togglePlay, speed, onSpeed, goToBeginning, goToPrevScene, onSeek, goToNextScene, goToEnd, live, cursor, count, timeline, thinking, audience, settings, shareHref, getShareHref, music, onScrubStart, onScrubEnd, theme = "dark", hideTheater = false, touchTargets = false}: WatchTransportProps) {
+export function WatchTransport({theater, theaterButton, toggleTheater, audio, voice, fullscreen, fullscreenButton, toggleFullscreen, fullscreenError, header, isPlaying, togglePlay, speed, onSpeed, goToBeginning, goToPrevScene, onSeek, goToNextScene, goToEnd, live, cursor, count, timeline, thinking, audience, settings, shareHref, getShareHref, music, onScrubStart, onScrubEnd, theme = "dark", hideTheater = false, touchTargets = false, onMomentReaction}: WatchTransportProps) {
  const isLight = theme === "light";
  const {frameCount, fps} = timeline;
  const [frame, setFrame] = useState(timeline.getFrame);
@@ -108,12 +111,17 @@ export function WatchTransport({theater, theaterButton, toggleTheater, audio, vo
       <svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="square"><path d={fullscreen ? "M9 3v6H3m12-6v6h6M3 15h6v6m12-6h-6v6" : "M9 3H3v6m12-6h6v6M3 15v6h6m12-6v6h-6"} /></svg>
     </button>
   </div>
-  <ReplayScrubber theme={theme} touchFriendly={touchTargets} frame={frame} frameCount={frameCount} fps={fps} onSeek={async position => {
-    await onSeek(position);
-    // Commit the director's destination with the preview release, rather than
-    // flashing the pre-seek sampled frame until the next animation callback.
-    setFrame(timeline.getFrame());
-  }} onScrubStart={onScrubStart} onScrubEnd={onScrubEnd} />
+  <div className="mt-1 flex min-w-0 items-center gap-1.5 overflow-visible" onClick={event => event.stopPropagation()}>
+    <div className="min-w-0 flex-1">
+      <ReplayScrubber theme={theme} touchFriendly={touchTargets} frame={frame} frameCount={frameCount} fps={fps} onSeek={async position => {
+        await onSeek(position);
+        // Commit the director's destination with the preview release, rather than
+        // flashing the pre-seek sampled frame until the next animation callback.
+        setFrame(timeline.getFrame());
+      }} onScrubStart={onScrubStart} onScrubEnd={onScrubEnd} />
+    </div>
+    {onMomentReaction && <MomentReactions theme={theme} disabled={frameCount === 0} onReact={onMomentReaction} />}
+  </div>
   {fullscreenError && <p role="alert" className={`text-xs ${isLight ? "text-amber-800" : "text-amber-200"}`}>{fullscreenError}</p>}
   {modeOpen && audience && <FloatingPortal root={portalRoot}>
     <FloatingFocusManager context={modeContext} modal={false} returnFocus={modeButton}>

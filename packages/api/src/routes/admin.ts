@@ -38,6 +38,7 @@ import {
   backfillGameCostAccounting,
   getGameCostSummaryMap,
 } from "../services/provider-cost-accounting.js";
+import { getGameWatchStatsMap } from "../services/watch-tracking.js";
 import { getAdminGameCostDetail } from "../services/admin-game-cost-detail.js";
 import { readProducerDecisionRepairLedger } from "../services/decision-repair-ledger.js";
 import { isProviderSuspendedGame } from "../services/game-resume.js";
@@ -1089,7 +1090,7 @@ export function createAdminRoutes(
       c.header("Pragma", "no-cache");
     }
     const suspendedIds = rows.filter((game) => game.status === "suspended").map((game) => game.id);
-    const [kernelHealthByGameId, costSummaryByGameId, seasonById, settlementByGameId, providerFailureResult, episodes, houseCutJobRows, suspendedOwners, suspendedExecutions] = await Promise.all([
+    const [kernelHealthByGameId, costSummaryByGameId, seasonById, settlementByGameId, providerFailureResult, episodes, houseCutJobRows, suspendedOwners, suspendedExecutions, watchStatsByGameId] = await Promise.all([
       getRedactedKernelHealthByGameId(db, gameIds),
       getGameCostSummaryMap(db, gameIds),
       getGameSeasonIdentityMap(db, rows.map((game) => game.seasonId)),
@@ -1124,6 +1125,7 @@ export function createAdminRoutes(
             .from(schema.gameExecutionStates)
             .where(inArray(schema.gameExecutionStates.gameId, suspendedIds))
         : Promise.resolve([]),
+      getGameWatchStatsMap(db, gameIds),
     ]);
 
     const latestFailureBySuspendedGameId = new Map<string, string | null>();
@@ -1231,6 +1233,7 @@ export function createAdminRoutes(
         hiddenAt: game.hiddenAt ?? undefined,
         kernelHealth: kernelHealthByGameId.get(game.id),
         cost: costSummaryByGameId.get(game.id) ?? null,
+        viewCount: watchStatsByGameId.get(game.id)?.viewCount ?? 0,
         completionSettlement,
         ...(houseCuts && { houseCuts }),
         ...((canReadProviderFailures || providerFailureAccessUnavailable) && {

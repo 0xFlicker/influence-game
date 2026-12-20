@@ -12,14 +12,14 @@ import { werewolfReportEntry } from "@influence/engine/werewolf/report";
 import type { AdminGameCostSummary, AdminGameCostDetail } from "@/lib/api";
 import { setWerewolfHidden, stopWerewolf } from "@/lib/werewolf-api";
 import "../../games/episodes.css";
-import { adminReadOptions, useAdminRead, useAdminSession } from "../admin-session";
+import { adminAccessResource, adminReadOptions, useAdminRead, useAdminSession } from "../admin-session";
 import { CostEvidence } from "../cost-evidence";
 import styles from "./workspace.module.css";
 
 type Section = "overview" | "costs" | "activity";
 const sections: Section[] = ["overview", "costs", "activity"];
 const root = "/api/admin/werewolf";
-type Row = { id: string; slug: string; status: string; createdAt: string; playerCount: number; joinedPlayers?: number; hidden: boolean; progress: { day: number; phase: string } | null; error: string | null; cost: AdminGameCostSummary | null; production: { active: number; failed: number } };
+type Row = { id: string; slug: string; status: string; createdAt: string; playerCount: number; joinedPlayers?: number; hidden: boolean; viewCount?: number; progress: { day: number; phase: string } | null; error: string | null; cost: AdminGameCostSummary | null; production: { active: number; failed: number } };
 export type Detail = { id: string; slug: string; status: string; visualPaused?: boolean; providerSuspended?: boolean; hidden: boolean; createdAt: string; endedAt: string | null; snapshot: Pick<WerewolfView, "rulesVersion" | "day" | "phase" | "cursor" | "players" | "outcome">; capabilities: { stop: boolean; visibility: boolean; production: boolean } };
 type Costs = { gameplay: AdminGameCostDetail; production: { knownCostMicrousd: number; unpricedAttempts: number; uncertainAttempts: number; attempts: Array<{ id: string; provider: string; model: string; status: string; costMicrousd: number | null }> } };
 const money = (value: number) => `$${(value / 1_000_000).toFixed(4)}`;
@@ -27,30 +27,38 @@ const title = (value: string) => value.charAt(0).toUpperCase() + value.slice(1).
 const href = (id: string, section: Section) => `/admin/werewolf/${id}${section === "overview" ? "" : `/${section}`}`;
 function Notice({ children }: { children: React.ReactNode }) { return <div role="alert" className={styles.notice}>{children}</div>; }
 export function GameList() {
+  const router = useRouter(), params = useSearchParams();
+  const query = params.get("q") ?? "", filter = params.get("status") ?? "all", visibility = params.get("visibility") ?? "visible", sort = params.get("sort") === "most_watched" ? "most_watched" : "recent";
+  const apiParams = new URLSearchParams();
+  if (sort === "most_watched") apiParams.set("sort", "most_watched");
+  if (filter !== "all") apiParams.set("status", filter);
+  if (visibility !== "all") apiParams.set("visibility", visibility);
+  const trimmedQuery = query.trim();
+  if (trimmedQuery) apiParams.set("q", trimmedQuery);
+  const listUrl = apiParams.size > 0 ? `${root}?${apiParams}` : root;
   const { data, error, refresh } = useAdminRead<Row[]>(
-    root,
+    listUrl,
     (games) => games?.some(g => g.status === "waiting" || g.status === "in_progress" || g.production.active > 0) ? 10_000 : false,
   );
-  const router = useRouter(), params = useSearchParams();
-  const query = params.get("q") ?? "", filter = params.get("status") ?? "all", visibility = params.get("visibility") ?? "visible";
   function change(key: string, value: string) { const next = new URLSearchParams(params); next.set(key, value); router.replace(`/admin/werewolf?${next}`, { scroll: false }); }
-  const rows = data?.filter(g => g.slug.toLowerCase().includes(query.toLowerCase()) && (filter === "all" || g.status === filter) && (visibility === "all" || (visibility === "hidden") === g.hidden));
+  const rows = data;
   return <div className={styles.main}>
     <Link href="/admin/games" className={styles.back}>← Administration</Link>
     <header className={styles.heading}><div><p className={styles.eyebrow}>Game operations & production</p><h1>Werewolf</h1><p>Follow the game. Inspect the spend. Prepare the scene.</p></div><button onClick={() => void refresh()}>Refresh</button></header>
     <div className={styles.filters}><label>Find a game<input value={query} onChange={e => change("q", e.target.value)} placeholder="Search by game name" /></label>
       <label>Status<select value={filter} onChange={e => change("status", e.target.value)}>{["all", "waiting", "in_progress", "completed", "suspended", "cancelled"].map(v => <option key={v} value={v}>{title(v)}</option>)}</select></label>
-      <label>Visibility<select value={visibility} onChange={e => change("visibility", e.target.value)}>{["visible", "hidden", "all"].map(v => <option key={v} value={v}>{title(v)}</option>)}</select></label></div>
+      <label>Visibility<select value={visibility} onChange={e => change("visibility", e.target.value)}>{["visible", "hidden", "all"].map(v => <option key={v} value={v}>{title(v)}</option>)}</select></label>
+      <label>Sort<select value={sort} onChange={e => change("sort", e.target.value)}><option value="recent">Newest first</option><option value="most_watched">Most watched</option></select></label></div>
     {error && <Notice>{error}</Notice>}
     {!data && !error && <p role="status" className={styles.empty}>Loading Werewolf games…</p>}
     {rows?.length === 0 && <p className={styles.empty}>No games match these filters. <Link href="/games/type/werewolf">Browse Werewolf games</Link></p>}
     <div className={styles.list}>{rows?.map(game => <article key={game.id} className={styles.row}>
-      <div><p className={styles.eyebrow}>{title(game.status)}{game.hidden ? " · Hidden" : ""}</p><h2>{game.slug}</h2><p>{game.playerCount} players · {game.status === "waiting" ? ((game.joinedPlayers ?? 0) >= game.playerCount ? "Cast complete" : "Casting open") : game.progress ? `Day ${game.progress.day} · ${title(game.progress.phase)}` : "State unavailable"}</p>{game.error && <p className={styles.warning}>{game.error}</p>}</div>
+      <div><p className={styles.eyebrow}>{title(game.status)}{game.hidden ? " · Hidden" : ""}</p><h2>{game.slug}</h2><p>{game.playerCount} players · {(game.viewCount ?? 0).toLocaleString()} {game.viewCount === 1 ? "view" : "views"} · {game.status === "waiting" ? ((game.joinedPlayers ?? 0) >= game.playerCount ? "Cast complete" : "Casting open") : game.progress ? `Day ${game.progress.day} · ${title(game.progress.phase)}` : "State unavailable"}</p>{game.error && <p className={styles.warning}>{game.error}</p>}</div>
       <div><span className={styles.small}>Gameplay cost</span><strong className={styles.number}>{game.cost?.state === "actual" ? money(game.cost.actualCostMicrousd) : game.cost?.state === "estimated" ? `~${money(game.cost.estimatedCostMicrousd)}` : "N/C"}</strong><span className={styles.small}>{game.cost?.callCount ?? 0} recorded calls</span></div>
       <div><span className={styles.small}>Production</span><span>{game.production.active ? `${game.production.active} active jobs` : game.production.failed ? `${game.production.failed} jobs need attention` : "Ready to inspect"}</span></div>
       <Link className={styles.open} href={game.status === "waiting" ? `/games/${game.slug}` : `${href(game.id, "overview")}?${params}`}>Open <span aria-hidden>↗</span></Link>
     </article>)}</div>
-    <p className={styles.footnote}>Latest 100 games · N/C means no collected price, not zero spend.</p>
+    <p className={styles.footnote}>{sort === "most_watched" ? "Top 100 by views" : "Latest 100 games"} · N/C means no collected price, not zero spend.</p>
   </div>;
 }
 
@@ -131,13 +139,20 @@ export function GameWorkspace({ gameId, children }: { gameId: string; children: 
     pane.current?.querySelector<HTMLElement>("h2")?.focus({ preventScroll: true });
   }, [displayed]);
   useEffect(() => () => { intent.current++; }, []);
+  const invalidateWerewolfLists = () =>
+    client.invalidateQueries({
+      predicate: (query) =>
+        query.queryKey[0] === "admin"
+        && query.queryKey[1] === session.scope
+        && adminAccessResource(String(query.queryKey[2])) === root,
+    });
   async function action(kind: "visibility" | "stop") {
     if (!data) return;
     setBusy(true); setActionError(null);
     try {
       await (kind === "stop" ? stopWerewolf(data.id) : setWerewolfHidden(data.id, !data.hidden));
       if (!session.active) return;
-      setConfirm(false); await client.invalidateQueries({ queryKey: ["admin", session.scope, root] }); await refresh();
+      setConfirm(false); await invalidateWerewolfLists(); await refresh();
     } catch (cause) { setActionError(cause instanceof Error ? cause.message : "Action failed"); } finally { setBusy(false); }
   }
   if (!valid) return <>{children}</>;
@@ -157,7 +172,7 @@ export function GameWorkspace({ gameId, children }: { gameId: string; children: 
           {displayed === "overview" && <>
           <section className={styles.surface}><h2 tabIndex={-1}>Game overview</h2><p>{data.snapshot.outcome ? `${title(data.snapshot.outcome.faction ?? "Draw")} · ${title(data.snapshot.outcome.reason)}` : "The game has not reached a result."}</p><p className={styles.small}>Created {new Date(data.createdAt).toLocaleString()}</p>
           {replacementId && <p role="status">Replacement started. <Link href={href(replacementId, "overview")}>View replacement</Link></p>}
-          <div className={styles.actions}>{data.providerSuspended && !data.snapshot.outcome && hasPermission("start_game") && hasPermission("stop_game") && <ResumeGameButton gameId={data.id} disabled={busy} onResumed={async () => { await client.invalidateQueries({ queryKey: ["admin", session.scope, root] }); await refresh(); }} />}{["suspended", "cancelled"].includes(data.status) && !data.snapshot.outcome && hasPermission("start_game") && hasPermission("stop_game") && hasPermission("hide_game") && <RetryGameButton gameId={data.id} disabled={busy} onRetried={async id => { setReplacementId(id); await client.invalidateQueries({ queryKey: ["admin", session.scope, root] }); await refresh(); }} />}{!data.hidden && <Link href={`/games/${data.slug}`}>Open spectator view ↗</Link>}{data.capabilities.visibility && <button disabled={busy} onClick={() => void action("visibility")}>{data.hidden ? "Restore listing" : "Hide game"}</button>}{data.capabilities.stop && <button disabled={busy} onClick={() => setConfirm(true)}>Stop game</button>}</div>
+          <div className={styles.actions}>{data.providerSuspended && !data.snapshot.outcome && hasPermission("start_game") && hasPermission("stop_game") && <ResumeGameButton gameId={data.id} disabled={busy} onResumed={async () => { await invalidateWerewolfLists(); await refresh(); }} />}{["suspended", "cancelled"].includes(data.status) && !data.snapshot.outcome && hasPermission("start_game") && hasPermission("stop_game") && hasPermission("hide_game") && <RetryGameButton gameId={data.id} disabled={busy} onRetried={async id => { setReplacementId(id); await invalidateWerewolfLists(); await refresh(); }} />}{!data.hidden && <Link href={`/games/${data.slug}`}>Open spectator view ↗</Link>}{data.capabilities.visibility && <button disabled={busy} onClick={() => void action("visibility")}>{data.hidden ? "Restore listing" : "Hide game"}</button>}{data.capabilities.stop && <button disabled={busy} onClick={() => setConfirm(true)}>Stop game</button>}</div>
           {confirm && <div className={styles.notice}><p>Stop this game? Accepted history is retained. A stopped game cannot resume.</p><button disabled={busy} onClick={() => void action("stop")}>Confirm stop</button><button onClick={() => setConfirm(false)}>Keep running</button></div>}
           <p className={styles.footnote}>Hiding removes public discovery and direct viewing. Admin records remain available.</p></section>
           <section className={styles.surface}><h2>Cast</h2><p className={styles.small}>Omniscient operations view · original roles</p><div className={styles.cast}>{data.snapshot.players.map(p => <div key={p.id}><strong>{p.name}</strong><span>{title(p.role ?? "unknown")} · {p.alive ? "Alive" : "Eliminated"}</span></div>)}</div></section>

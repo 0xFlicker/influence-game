@@ -41,8 +41,18 @@ import {isOpeningCue} from "./werewolf-opening";
 import {useOpeningAudio} from "./use-opening-audio";
 import {werewolfCueMoment} from "./werewolf-watch-model";
 import {replayMoment} from "./replay-moment";
+import {
+  useInitialWatchProgress,
+  useMomentReactionBatcher,
+  useWatchProgressTracking,
+  useWatchViewerScope,
+} from "@/components/watch/use-watch-tracking";
+import type {InitialWatchResumeDecision} from "@/lib/watch-progress";
 
 type WerewolfViewerProps = {
+  gameId?: string;
+  initialStatus?: string;
+  initialWatchDecision?: InitialWatchResumeDecision | null;
   slug: string;
   title?: string;
   audience: WerewolfAudience;
@@ -57,32 +67,140 @@ type WerewolfViewerProps = {
   externalMuted?: { muted: boolean; version: number };
   onReady?: () => void;
   onPositionChange?: (position: { cursor?: number; day?: number; phase?: string }) => void;
+  /** Pre-resolved entry share state from parent WerewolfEntry so account switches never reread history.replaceState URLs. */
+  initialShare?: { ready: boolean; state?: ReplayShareState; preferences?: ReplayShareState; error?: string };
   embedded?:boolean;
   contained?:boolean;
 };
 export function WerewolfViewer(props:WerewolfViewerProps) {
-  const shared = useReplayShare(props.preferenceScope !== "production");
+  const hookShare = useReplayShare(props.preferenceScope !== "production" && !props.initialShare);
+  const shared = props.initialShare ?? hookShare;
   if (!shared.ready) return <WatchWaiting label="Preparing the player…" />;
   return <WerewolfPrepared key={props.slug} {...props} share={{state:shared.state,preferences:shared.preferences,error:shared.error}} />;
 }
-function WerewolfPrepared({slug, title, audience, onAudienceChange, preferenceScope = "viewer", startCursor, startStep, startCue, jumpRequest, chromeTheme = "dark", readOnlyEmbed = false, externalMuted, onReady, onPositionChange, embedded = false, contained = false, share}:WerewolfViewerProps & {share:{state?:ReplayShareState;preferences?:ReplayShareState;error?:string}}) {
+function WerewolfPrepared({gameId, initialStatus, initialWatchDecision, slug, title, audience, onAudienceChange, preferenceScope = "viewer", startCursor, startStep, startCue, jumpRequest, chromeTheme = "dark", readOnlyEmbed = false, externalMuted, onReady, onPositionChange, embedded = false, contained = false, share}:WerewolfViewerProps & {share:{state?:ReplayShareState;preferences?:ReplayShareState;error?:string}}) {
   const [initialShare] = useState(() => share);
   const preferences = useWatchPreferences(preferenceScope, initialShare.preferences, embedded);
+  const trackingEnabled = !embedded && !readOnlyEmbed && preferenceScope !== "production";
+  const explicitLink = Boolean(initialShare.state || startCursor !== undefined || startCue !== undefined);
+  const viewerScope = useWatchViewerScope();
+  const initialWatch = useInitialWatchProgress(
+    gameId,
+    trackingEnabled,
+    initialStatus === "in_progress",
+    explicitLink,
+    initialWatchDecision,
+  );
   const [publication] = useState(() => new Date().toISOString());
   if (initialShare.error) return <p role="alert">{initialShare.error}</p>;
-  if (!preferences.ready) return <WatchWaiting label="Preparing the player…" />;
-  return <WerewolfSession contained={contained} embedded={embedded} readOnlyEmbed={readOnlyEmbed} chromeTheme={chromeTheme} externalMuted={externalMuted} onReady={onReady} onPositionChange={onPositionChange} jumpRequest={jumpRequest} shared={initialShare.state} startCursor={startCursor} startStep={startStep} startCue={startCue} preferences={preferences} slug={slug} title={title} initialAudience={audience} onAudienceChange={onAudienceChange} cutoff={publication} />;
+  if (!preferences.ready || !initialWatch.ready) return <WatchWaiting label="Preparing the player…" />;
+  const sessionKey = trackingEnabled ? `${slug}:${viewerScope}` : slug;
+  return <WerewolfSession key={sessionKey} gameId={gameId} preferenceScope={preferenceScope} initialWatchDecision={initialWatch.decision} contained={contained} embedded={embedded} readOnlyEmbed={readOnlyEmbed} chromeTheme={chromeTheme} externalMuted={externalMuted} onReady={onReady} onPositionChange={onPositionChange} jumpRequest={jumpRequest} shared={initialShare.state} startCursor={startCursor} startStep={startStep} startCue={startCue} preferences={preferences} slug={slug} title={title} initialAudience={audience} onAudienceChange={onAudienceChange} cutoff={publication} />;
 }
-function WerewolfSession({slug, title, initialAudience, onAudienceChange, cutoff, preferences, startCursor, startStep, startCue, jumpRequest, chromeTheme, readOnlyEmbed, externalMuted, onReady, onPositionChange, embedded, contained, shared}: {slug: string; title?: string; initialAudience: WerewolfAudience; onAudienceChange?: (audience:WerewolfAudience)=>void; cutoff: string; preferences: ReturnType<typeof useWatchPreferences>; startCursor?:number; startStep?:number; startCue?:string; jumpRequest?:{ id: number; cursor: number; step?: number; cue?: string }; chromeTheme: "dark" | "light"; readOnlyEmbed: boolean; externalMuted?: { muted: boolean; version: number }; onReady?: () => void; onPositionChange?: (position: { cursor?: number; day?: number; phase?: string }) => void; embedded:boolean; contained:boolean; shared?:ReplayShareState}) {
+function WerewolfSession({gameId: initialGameId, preferenceScope, initialWatchDecision, slug, title, initialAudience, onAudienceChange, cutoff, preferences, startCursor, startStep, startCue, jumpRequest, chromeTheme, readOnlyEmbed, externalMuted, onReady, onPositionChange, embedded, contained, shared}: {gameId?: string; preferenceScope: WatchPreferenceScope; initialWatchDecision: InitialWatchResumeDecision; slug: string; title?: string; initialAudience: WerewolfAudience; onAudienceChange?: (audience:WerewolfAudience)=>void; cutoff: string; preferences: ReturnType<typeof useWatchPreferences>; startCursor?:number; startStep?:number; startCue?:string; jumpRequest?:{ id: number; cursor: number; step?: number; cue?: string }; chromeTheme: "dark" | "light"; readOnlyEmbed: boolean; externalMuted?: { muted: boolean; version: number }; onReady?: () => void; onPositionChange?: (position: { cursor?: number; day?: number; phase?: string }) => void; embedded:boolean; contained:boolean; shared?:ReplayShareState}) {
   const followed=useIsFollowPlayer();
-  const watch = useWerewolfWatch(slug, initialAudience, cutoff, startCursor, title, shared, embedded, followed, startStep, startCue);
+  const {thinking, setThinking} = preferences;
+  const watch = useWerewolfWatch(slug, initialAudience, cutoff, startCursor, title, shared, embedded, followed, startStep, startCue, initialWatchDecision, thinking);
   const {audience} = watch;
   const {director, snapshot, data, active} = watch;
   const frame = useRef<HTMLDivElement>(null);
   const fullscreen = usePlayerFullscreen(frame,followed);
   const [selected, setSelected] = useState<string | null>(null);
-  const {thinking, setThinking} = preferences;
   const timeline = useWatchTimeline(director, watch.timingCues, audience === "omniscient" && thinking);
+  const effectiveGameId = data?.gameId ?? initialGameId ?? null;
+  const isLiveGame = data?.status === "in_progress";
+  const trackingEnabled = !embedded && !readOnlyEmbed && preferenceScope !== "production" && Boolean(effectiveGameId);
+  const reactionsEnabled = !embedded && !readOnlyEmbed && preferenceScope !== "production" && Boolean(effectiveGameId);
+  const werewolfEndStateRef = useRef<{
+    isTerminalGame: boolean;
+    lastTimelineCueKey: string | null;
+    lastPlayableCursor: number;
+    latestCursor: number;
+    throughLatest: boolean;
+    activeCursor: number;
+  }>({
+    isTerminalGame: false,
+    lastTimelineCueKey: null,
+    lastPlayableCursor: 0,
+    latestCursor: 0,
+    throughLatest: false,
+    activeCursor: 1,
+  });
+  useEffect(() => {
+    werewolfEndStateRef.current = {
+      isTerminalGame: Boolean(
+        data && data.status !== "in_progress" && data.status !== "suspended" && !data.visualPaused,
+      ),
+      lastTimelineCueKey: watch.timingCues.at(-1)?.key ?? null,
+      lastPlayableCursor: data?.playback.at(-1)?.cursor ?? 0,
+      latestCursor: data?.latestCursor ?? 0,
+      throughLatest: Boolean(data && data.latestCursor > 0 && data.throughCursor >= data.latestCursor),
+      activeCursor: watch.activeCursor,
+    };
+  }, [data, watch.timingCues, watch.activeCursor]);
+  useWatchProgressTracking({
+    enabled: trackingEnabled,
+    director,
+    timeline,
+    gameId: effectiveGameId,
+    gameKind: "werewolf",
+    live: isLiveGame,
+    audience,
+    getCueMetadata: (cueItem) => {
+      const snap = director.getSnapshot();
+      const cueCursor = cueItem && !isOpeningCue(cueItem) ? cueItem.moment.cursor : null;
+      const endState = werewolfEndStateRef.current;
+      const frontierCursor = snap.waitingAtTail
+        ? Math.max(cueCursor ?? 0, endState.activeCursor)
+        : (cueCursor ?? 0);
+      const atEpisodeEnd =
+        endState.isTerminalGame
+        && (snap.waitingAtTail || snap.endedNaturally)
+        && (
+          (endState.lastTimelineCueKey !== null && snap.activeKey === endState.lastTimelineCueKey)
+          || (
+            endState.throughLatest
+            && endState.lastPlayableCursor > 0
+            && frontierCursor >= endState.lastPlayableCursor
+          )
+        );
+      const atLiveFrontier =
+        isLiveGame
+        && endState.latestCursor > 0
+        && (
+          frontierCursor >= endState.latestCursor
+          || (
+            endState.throughLatest
+            && snap.waitingAtTail
+            && (endState.lastPlayableCursor === 0 || frontierCursor >= endState.lastPlayableCursor)
+          )
+        );
+      return {
+        canonicalSequence: null,
+        cursor: cueCursor,
+        followingLive: atLiveFrontier,
+        canComplete: endState.isTerminalGame,
+        atEpisodeEnd,
+      };
+    },
+  });
+  const handleMomentReaction = useMomentReactionBatcher({
+    enabled: reactionsEnabled,
+    director,
+    gameId: effectiveGameId,
+    analyticsGameId: slug,
+    getWatchId: watch.getWatchId,
+    gameKind: "werewolf",
+    playbackMode: data?.status === "in_progress" || data?.status === "suspended" ? "live" : "replay",
+    audience,
+    getActivePart: (cueItem, isThinking) => {
+      if (!cueItem) return "scene";
+      if (isOpeningCue(cueItem)) return "opening";
+      if (isThinking) return "thinking";
+      if (werewolfCueMoment(cueItem).spoken) return "speech";
+      return "scene";
+    },
+  });
   const [transcript, setTranscript] = useState(false);
   const [stopping, setStopping] = useState(false), [stopError, setStopError] = useState<string | null>(null);
   const cursor = active?.cursor ?? 1;
@@ -229,7 +347,7 @@ function WerewolfSession({slug, title, initialAudience, onAudienceChange, cutoff
           catch (cause) { setStopError(cause instanceof Error ? cause.message : "Could not stop game."); }
           finally { setStopping(false); }
         }} />}
-      </div>} thinking={audience === "omniscient" ? {enabled:thinking,onChange:setThinking} : undefined} />
+      </div>} thinking={audience === "omniscient" ? {enabled:thinking,onChange:setThinking} : undefined} onMomentReaction={reactionsEnabled ? handleMomentReaction : undefined} />
         </div>
       {transcript && <div role="dialog" aria-modal="true" aria-label="Game transcript" className="absolute inset-4 z-40 flex flex-col overflow-hidden rounded-xl border border-white/20 bg-black p-4"><button className="self-end" onClick={() => setTranscript(false)}>Close transcript</button><RawTranscript key={`${cursor}`} slug={slug} audience={audience} cutoff={cutoff} cursor={cursor} /></div>}
       </div>

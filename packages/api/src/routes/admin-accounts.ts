@@ -22,7 +22,11 @@ import {
   unbanAccountInTransaction,
 } from "../services/account-bans.js";
 import type { AuthenticationProviderName } from "../services/authentication-providers.js";
-import { countSysops, deleteAccountInTransactionWithProjectionTarget } from "../services/account-deletion.js";
+import {
+  countSysops,
+  deleteAccountInTransactionWithProjectionTarget,
+  finalizeDeletedAccountPostCommit,
+} from "../services/account-deletion.js";
 import { parseHistoryCursor, readHouseParticipationPage } from "../services/house-participation.js";
 import { saveSignupCampaignShareLink } from "../services/house-share-links.js";
 import { refreshPublicProjectionsBestEffort } from "../services/public-read-projections.js";
@@ -434,14 +438,7 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
       return { ok: true as const, removed };
     });
     if (!outcome.ok) return outcome.response;
-    await syncUserAuthSnapshotToCloud(db, outcome.removed.projectionTarget.userId, {
-      revokedBeforeMs: Date.now(),
-      clearOwnerLearningMcp: true,
-    });
-    await refreshPublicProjectionsBestEffort(db, {
-      kind: "player_visibility_changed",
-      ...outcome.removed.projectionTarget,
-    });
+    await finalizeDeletedAccountPostCommit(db, outcome.removed.projectionTarget);
     return c.json({ deletedAt: outcome.removed.deletedAt, status: "deleted", providerCleanup: "pending" }, 202);
   });
 

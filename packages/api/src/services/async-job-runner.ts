@@ -3,6 +3,7 @@ import { and, asc, eq, inArray, isNull, not, or, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { processAccountDeletionTask } from "./account-deletion-worker.js";
 import { processBrowserNotificationDelivery } from "./browser-notifications.js";
+import { flushDirtyWatchStateToPostgres, flushDirtyWatchStatsForAdminBestEffort } from "./watch-tracking.js";
 import {
   expiredCharacterReferenceQueue,
   recoverAgentGenerationSlots,
@@ -116,6 +117,7 @@ const VALID_JOB_KINDS = new Set<AsyncJobKind>([
   "auth_state_snapshot_sync",
   "auth_state_owner_learning_sync",
   "web_push_delivery",
+  "watch_state_flush",
 ]);
 
 export interface AsyncJobEnvelope {
@@ -1630,6 +1632,117 @@ export async function executeAsyncJob(
     case "web_push_delivery": {
       const outcome = await processBrowserNotificationDelivery(db, envelope.targetId);
       return { kind: envelope.kind, targetId: envelope.targetId, status: outcome.status };
+    }
+    case "watch_state_flush": {
+      const prevStalled =
+        typeof envelope.payload?.stalledAttempts === "number"
+          ? Math.max(0, Math.floor(envelope.payload.stalledAttempts))
+          : 0;
+      const afterGameId =
+        typeof envelope.payload?.afterGameId === "string" && envelope.payload.afterGameId.trim().length > 0
+          ? envelope.payload.afterGameId.trim()
+          : null;
+      const prevWrapRequired =
+        envelope.payload?.wrapRequired === true || envelope.payload?.retryFailedOnWrap === true;
+      const prevPassProgress = envelope.payload?.passProgress === true;
+
+      if (envelope.payload?.statsOnly === true) {
+        const statsOutcome = await flushDirtyWatchStatsForAdminBestEffort(db, {
+          afterGameId,
+          maxDurationMs: 25_000,
+          enqueueBackgroundDrain: false,
+        });
+        const advancingCursor =
+          statsOutcome.nextCursor !== null && statsOutcome.nextCursor !== afterGameId;
+        const batchMadeProgress = statsOutcome.clearedStats > 0;
+        const retainedInBatch = statsOutcome.hadRetained;
+        const passProgress = prevPassProgress || batchMadeProgress;
+        const needsWrap = !advancingCursor && prevWrapRequired && afterGameId !== null;
+
+        if (advancingCursor) {
+          const delaySeconds = batchMadeProgress ? 2 : 5;
+          await enqueueAsyncJobIfConfigured("watch_state_flush", "dirty_stats", {
+            delaySeconds,
+            payload: {
+              statsOnly: true,
+              afterGameId: statsOutcome.nextCursor,
+              ...(prevWrapRequired || retainedInBatch ? { wrapRequired: true } : {}),
+              ...(passProgress ? { passProgress: true } : {}),
+              stalledAttempts: prevStalled,
+            },
+          });
+        } else if (!statsOutcome.drained || needsWrap) {
+          const nextStalled = passProgress ? 0 : prevStalled + 1;
+          if (nextStalled <= 5) {
+            const delaySeconds = passProgress
+              ? 2
+              : clampDelaySeconds(15 * 2 ** Math.min(nextStalled - 1, 3), 15, 120);
+            const resumeCursor =
+              statsOutcome.nextCursor !== null && batchMadeProgress ? statsOutcome.nextCursor : null;
+            await enqueueAsyncJobIfConfigured("watch_state_flush", "dirty_stats", {
+              delaySeconds,
+              payload: {
+                statsOnly: true,
+                ...(resumeCursor ? { afterGameId: resumeCursor } : {}),
+                ...(resumeCursor && prevWrapRequired ? { wrapRequired: true } : {}),
+                stalledAttempts: nextStalled,
+              },
+            });
+          }
+        }
+        return {
+          kind: envelope.kind,
+          targetId: envelope.targetId,
+          status: statsOutcome.flushedGames > 0 || statsOutcome.clearedStats > 0 ? "flushed" : "clean",
+        };
+      }
+
+      const outcome = await flushDirtyWatchStateToPostgres(db, { afterGameId });
+      const advancingCursor = outcome.nextCursor !== null;
+      // Count only actual backlog reduction (cleared game markers or acknowledged reaction deltas)
+      // so persistent late-stage cleanup/acknowledgement failures never reset stall tracking.
+      const batchMadeProgress = outcome.clearedGames > 0 || outcome.clearedReactions > 0;
+      const retainedInBatch = outcome.failedGames > 0 || outcome.unclearedGames > 0;
+      const passProgress = prevPassProgress || batchMadeProgress;
+      const needsWrap = !advancingCursor && prevWrapRequired && afterGameId !== null;
+
+      if (advancingCursor) {
+        // Mid-pass cursor advance: preserve stalledAttempts unchanged so a multi-page
+        // failing backlog cannot reset the stall counter simply by moving across pages.
+        const delaySeconds = batchMadeProgress ? 2 : 5;
+        await enqueueAsyncJobIfConfigured("watch_state_flush", "backlog", {
+          delaySeconds,
+          payload: {
+            afterGameId: outcome.nextCursor,
+            ...(prevWrapRequired || retainedInBatch ? { wrapRequired: true } : {}),
+            ...(passProgress ? { passProgress: true } : {}),
+            stalledAttempts: prevStalled,
+          },
+        });
+      } else if (outcome.hasMore || needsWrap) {
+        // End of a full cursor traversal: reset stalledAttempts only if this traversal
+        // made real progress; otherwise increment and stop after 5 stalled full passes.
+        const nextStalled = passProgress ? 0 : prevStalled + 1;
+        if (nextStalled <= 5) {
+          const delaySeconds = passProgress
+            ? 2
+            : clampDelaySeconds(15 * 2 ** Math.min(nextStalled - 1, 3), 15, 120);
+          await enqueueAsyncJobIfConfigured("watch_state_flush", "backlog", {
+            delaySeconds,
+            payload: {
+              stalledAttempts: nextStalled,
+            },
+          });
+        }
+      }
+      return {
+        kind: envelope.kind,
+        targetId: envelope.targetId,
+        status:
+          outcome.flushedGames > 0 || outcome.flushedReactions > 0 || outcome.skippedMissingGames > 0
+            ? "flushed"
+            : "clean",
+      };
     }
   }
   } finally {

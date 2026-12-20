@@ -33,6 +33,7 @@ import { decodeContentSnapshot } from "./agent-content-submissions.js";
 import { generateUniqueSlug } from "../lib/slug.js";
 import { sha256StableJson } from "./stable-hash.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
+import { registerWatchableGameBestEffort } from "./watch-tracking.js";
 
 type Tx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 export class WerewolfGameError extends Error {
@@ -186,6 +187,7 @@ export async function createWerewolfGame(db: DrizzleDB, userId: string, input: {
     if (input.audioMode === true) await freezeLiveVoices(tx,gameId);
     await queueEpisodeCopy(tx, gameId);
   }));
+  await registerWatchableGameBestEffort(gameId, "werewolf");
   return { id: gameId, slug };
 }
 

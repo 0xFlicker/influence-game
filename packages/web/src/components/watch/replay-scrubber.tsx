@@ -65,5 +65,5 @@ export function ReplayScrubber({frame, frameCount, fps, onSeek, onScrubStart, on
       else void seek(value);
     }}
     onClick={event => event.stopPropagation()}
-    className={`mt-1 block ${touchFriendly ? "h-6" : "h-4"} w-full cursor-pointer touch-none ${theme === "light" ? "accent-zinc-900" : "accent-white"} disabled:cursor-default`} />;
+    className={`block ${touchFriendly ? "h-6" : "h-4"} w-full cursor-pointer touch-none ${theme === "light" ? "accent-zinc-900" : "accent-white"} disabled:cursor-default`} />;
 }

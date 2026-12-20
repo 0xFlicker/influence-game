@@ -11,6 +11,7 @@ import { requestGameStart } from "./game-ownership.js";
 import { currentCaptureVersionFields, initialGameTranscriptStateValues } from "./transcript-capture.js";
 import { queueEpisodeCopy } from "./episode-presentation.js";
 import { enqueueDiscordAnnouncement } from "./discord-announcement-jobs.js";
+import { registerWatchableGameBestEffort } from "./watch-tracking.js";
 
 export async function activateChampionship(db: DrizzleDB, eventId: string, actorId: string, requestId: string) {
   if (!requestId.trim()) throw new ChampionshipError("Idempotency key required");
@@ -130,6 +131,9 @@ export async function dispatchChampionshipMatch(db: DrizzleDB, eventId: string, 
   }
   if (game && (game.status !== "waiting" || game.gameKind === "influence")) {
     await db.update(schema.championshipMatches).set({ status: "running" }).where(and(eq(schema.championshipMatches.gameId, game.id), eq(schema.championshipMatches.status, "scheduled")));
+  }
+  if (game && (game.gameKind === "influence" || game.gameKind === "werewolf")) {
+    await registerWatchableGameBestEffort(game.id, game.gameKind);
   }
   return prepared;
 }
