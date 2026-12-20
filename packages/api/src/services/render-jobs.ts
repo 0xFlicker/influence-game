@@ -280,7 +280,15 @@ export async function claimRenderJob(db:DrizzleDB,id:string,workerId:string,rend
     throw new RenderJobError("Assigned trailer version is unavailable");
   }
   const files=input.workload==="studio-export" ? await Promise.all(input.files.map(async f=>({...f,url:await renderDownload(inputKey(id,f.path))}))) : [];
-  return {job:renderJobView(row),...("preparation" in input ? {inputDownload:{url:await renderDownload(row.input.key),sha256:row.input.storedSha256,byteLength:row.input.storedByteLength}}:{input}),files,leaseToken:token,leaseExpiresAt:row.leaseExpiresAt,
+  let mediaDownloads: Record<string, { url?: string; contentType?: string; sha256?: string; durationMs?: number }> | undefined;
+  if (input.workload === "studio-export" && "preparation" in input) {
+    const { resolveProductionRenderMediaIndex, presignProductionRenderMedia } = await import("./production-render-order.js");
+    const mediaIndex = await resolveProductionRenderMediaIndex(row.input, input);
+    if (mediaIndex) {
+      mediaDownloads = await presignProductionRenderMedia(db, mediaIndex);
+    }
+  }
+  return {job:renderJobView(row),...("preparation" in input ? {inputDownload:{url:await renderDownload(row.input.key),sha256:row.input.storedSha256,byteLength:row.input.storedByteLength},...(mediaDownloads ? {mediaDownloads} : {})}:{input}),files,leaseToken:token,leaseExpiresAt:row.leaseExpiresAt,
     trailer:trailer ? {...trailer,publicArtifacts:postgameMediaPublicArtifactLocations(trailer.gameId,trailer.artifactVersion),storage:postgameMediaPublicStorageIdentity()}:null};
 }
 function active(id:string,token:string) {
@@ -528,6 +536,7 @@ export async function retryRenderJob(
       const [retried] = await tx.update(schema.renderJobs).set({
         state: "preparing",
         executionId: crypto.randomUUID(),
+        attempt: 0,
         batchId: null,
         workerId: null,
         leaseHash: null,
@@ -554,13 +563,8 @@ export async function retryRenderJob(
       return { transitioned: true as const, row: retried };
     });
     if (!outcome.transitioned) return renderJobView(outcome.row);
-    if(configuredAsyncJobsQueueUrl()) {
-      fireAndForgetAsyncJob("render_prepare", outcome.row.id);
-      return renderJobView(outcome.row);
-    }
-    const {prepareRenderOrderJob}=await import("./production-render-order.js");
-    await prepareRenderOrderJob(db, outcome.row.id);
-    return renderJobView(await renderJob(db, outcome.row.id));
+    const { dispatchRenderPrepare } = await import("./production-render-order.js");
+    return dispatchRenderPrepare(db, outcome.row);
   }
   const input=await readJson(row.input);
   if(input.workload==="studio-export")try {

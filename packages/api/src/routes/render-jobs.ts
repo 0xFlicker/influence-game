@@ -7,7 +7,12 @@ import { getPermissionsForUser } from "../db/rbac.js";
 import { renderDownload } from "../services/render-object-storage.js";
 import {createPostgameMediaWorkerRoutes} from "./postgame-media-worker.js";
 import {readJson} from "../services/payload-storage.js";
-import {readProductionRenderMedia,readTrailerRenderMedia} from "../services/production-render-order.js";
+import {
+  presignProductionRenderMedia,
+  readProductionRenderMediaByIndex,
+  readTrailerRenderMedia,
+  resolveProductionRenderMediaIndex,
+} from "../services/production-render-order.js";
 import {fireAndForgetAsyncJob} from "../services/cloud-job-dispatcher.js";
 import {renderExecutionConfig,isLocalRenderExecution,localRendererDigest,type RenderExecution} from "@influence/engine/render-execution-config";
 import {isAuthorizedPostgameMediaWorker} from "../services/postgame-media-worker-auth.js";
@@ -123,15 +128,31 @@ export function createRenderJobRoutes(db:DrizzleDB,config:{execution?:RenderExec
   app.get("/api/internal/renders/:id/media",async c=> {
     const row=await renderJob(db,c.req.param("id"));
     if(!row.input)throw new RenderJobError("Render media lease is not active");
-    const input=await readJson(row.input);
-    if(input.workload==="trailer") {
+    if(row.workload==="trailer") {
       if(!["rendering","uploading"].includes(row.state)||!row.leaseExpiresAt||row.leaseExpiresAt<=new Date().toISOString())throw new RenderJobError("Render media lease is not active");
       const media=await readTrailerRenderMedia(db,row.gameId,row.sourceRenderVersion,c.req.query("path")??"");
       c.header("Content-Type",media.contentType);return c.body(media.bytes);
     }
-    if(!("preparation" in input)||row.state!=="rendering"||!row.leaseExpiresAt||row.leaseExpiresAt<=new Date().toISOString())throw new RenderJobError("Render media lease is not active");
-    const media=await readProductionRenderMedia(db,input.preparation.descriptor,input.preparation.source,input.preparation.audio,c.req.query("path")??"");
+    if(row.state!=="rendering"||!row.leaseExpiresAt||row.leaseExpiresAt<=new Date().toISOString())throw new RenderJobError("Render media lease is not active");
+    const mediaIndex=await resolveProductionRenderMediaIndex(row.input);
+    if(!mediaIndex)throw new RenderJobError("Render media lease is not active");
+    const media=await readProductionRenderMediaByIndex(db,mediaIndex,c.req.query("path")??"");
     c.header("Content-Type",media.contentType);return c.body(media.bytes);
+  });
+  app.post("/api/internal/renders/:id/media-urls",async c=> {
+    const row=await renderJob(db,c.req.param("id"));
+    if(!row.input||row.workload!=="studio-export"||row.state!=="rendering"||!row.leaseExpiresAt||row.leaseExpiresAt<=new Date().toISOString()) {
+      throw new RenderJobError("Render media lease is not active");
+    }
+    const body=await parseJsonBody(c,"render-media-urls");
+    if(!body||typeof body!=="object"||Array.isArray(body)||!("paths" in body)||!Array.isArray(body.paths)
+      ||body.paths.length>2000||body.paths.some(item=>typeof item!=="string"||!item.startsWith("/api/")||item.length>2048)) {
+      throw new RenderJobError("Invalid media path list",400);
+    }
+    const mediaIndex=await resolveProductionRenderMediaIndex(row.input);
+    if(!mediaIndex)throw new RenderJobError("Render media lease is not active");
+    const downloads=await presignProductionRenderMedia(db,mediaIndex,body.paths as string[]);
+    return c.json({downloads});
   });
   app.post("/api/internal/renders/:id/heartbeat",async c=> {
     const b=await c.req.json();await heartbeatRenderJob(db,c.req.param("id"),String(b.leaseToken),b.progress);return c.json({ok:true});

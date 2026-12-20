@@ -15,8 +15,8 @@ export function recordingIdentity(cue: ExportCue) {
     text: binding.canonicalText,
   };
 }
-const DEFAULT_AUDIO_CONCURRENCY = 6;
-const MAX_AUDIO_CONCURRENCY = 8;
+const DEFAULT_AUDIO_CONCURRENCY = 10;
+const MAX_AUDIO_CONCURRENCY = 12;
 
 function clampConcurrency(value?: number): number {
   if (value === undefined || !Number.isFinite(value)) return DEFAULT_AUDIO_CONCURRENCY;

@@ -3,6 +3,7 @@ import {renderExecutionConfig,type RenderExecution} from "@influence/engine/rend
 import {schema,type DrizzleDB} from "../db";
 import {signedRenderWake} from "./postgame-media-execution";
 import {computeRenderJobAttemptCostMicrousd,createRenderJob,finalizeRenderJobHold,ordinaryRenderFilter,verifyPendingRenders,failAssignedTrailer} from "./render-jobs";
+import {sweepStalePreparingRenderJobs} from "./production-render-order.js";
 import {ordinaryGameFilter} from "./game-visibility";
 
 export async function reconcileBatchTrailers(db:DrizzleDB,execution:RenderExecution=renderExecutionConfig()) {
@@ -35,6 +36,7 @@ export async function dispatchRenderJobs(db:DrizzleDB) {
   // Public publication is the trailer's completion authority, even if the
   // worker/bridge loses its response or a newer rerender has already started.
   const now = new Date();
+  await sweepStalePreparingRenderJobs(db, now);
   await db.transaction(async (tx) => {
     const autoSucceededCandidates = await tx
       .select()

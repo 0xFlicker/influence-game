@@ -20,7 +20,7 @@ export interface StoredPayload<T = unknown> {
 }
 
 export interface PayloadDownloadOptions {
-  contentType: string;
+  contentType?: string;
   filename?: string;
   expiresInSeconds?: number;
 }
@@ -130,7 +130,7 @@ export class S3PayloadObjectStore implements PayloadObjectStore {
       new GetObjectCommand({
         Bucket: bucket,
         Key: key,
-        ResponseContentType: options.contentType,
+        ...(options.contentType ? { ResponseContentType: options.contentType } : {}),
         ResponseCacheControl: "private, no-store",
         ...(safeFilename ? { ResponseContentDisposition: `attachment; filename="${safeFilename}"` } : {}),
       }),

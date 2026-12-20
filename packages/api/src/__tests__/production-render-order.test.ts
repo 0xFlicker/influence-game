@@ -8,8 +8,23 @@ import {createProductionGameMcpServer} from "../game-mcp/server";
 import {setupTestDB} from "./test-utils";
 import {seedProductionStudioFixture} from "./production-studio-fixtures";
 import {schema,type DrizzleDB} from "../db";
-import {readJson,storeImage} from "../services/payload-storage";
+import {readFile} from "node:fs/promises";
+import {readJson,setPayloadObjectStoreForTests,storeImage,type PayloadObjectStore} from "../services/payload-storage";
+import {testPayloadStore} from "./payload-test-store";
+import {previewAudioTrack,queueAudioBackfill,runAudioTrack} from "../services/audio-tracks";
+import {readAudioPublication} from "../services/audio-publication";
 import {createRenderJob,queueRenderJob,renderExecutionToken,renderJob} from "../services/render-jobs";
+import {
+  clearRenderMediaIndexCache,
+  MAX_RENDER_PREPARE_ATTEMPTS,
+  prepareRenderOrderJob,
+  registerLocalRenderPrepareDispatcher,
+  RENDER_PREPARE_LEASE_MS,
+} from "../services/production-render-order";
+import {dispatchRenderJobs} from "../services/render-job-dispatch";
+import {parseAsyncJobEnvelope} from "../services/async-job-runner";
+import {setCloudJobTransportForTests} from "../services/cloud-job-dispatcher";
+import {ensureCreditAccount,renderJobHoldKey} from "../services/credit-metering";
 import {setRenderObjectStorageForTests} from "../services/render-object-storage";
 import {createSessionToken,type AuthEnv} from "../middleware/auth";
 import {MCP_OAUTH_CLIENT_ID,MCP_OAUTH_AUDIENCE,MCP_OAUTH_PURPOSE,hashOpaqueSecret} from "../services/mcp-oauth";
@@ -141,4 +156,261 @@ test("HTTP MCP render consent is separate from tags; orders survive exact replay
   await db.delete(schema.userRoles).where(eq(schema.userRoles.userId,f.producer.userId));
   const denied=await rpc(render,"retry_production_render",{jobId:job.id,executionId:(await renderJob(db,job.id)).executionId});expect(denied.status===401||Boolean(denied.body.error)).toBe(true);
   expect((await renderJob(db,job.id)).state).toBe("cancelled");
+});
+
+test("R37: claim presigns media in batch, media endpoints do zero row.input reads and enforce 404 scope isolation",async()=> {
+  const prevQueue = process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+  delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+  clearRenderMediaIndexCache();
+  let inputGetCount = 0;
+  let trackedInputKey = "";
+  const presignedKeys: string[] = [];
+  const spyStore: PayloadObjectStore = {
+    putIfAbsent: (key, bytes, contentType) => testPayloadStore.putIfAbsent(key, bytes, contentType),
+    get: async (key) => {
+      if (trackedInputKey && key === trackedInputKey) inputGetCount++;
+      return testPayloadStore.get(key);
+    },
+    head: (key) => testPayloadStore.head!(key),
+    presignDownload: async (key, options) => {
+      presignedKeys.push(key);
+      return { url: `https://s3.r37.invalid/${encodeURIComponent(key)}`, expiresInSeconds: options.expiresInSeconds ?? 900 };
+    },
+  };
+  setPayloadObjectStoreForTests(spyStore);
+  try {
+    const descriptor = await frozen();
+    const orderRes = await request(`${root()}/render-orders`, { descriptor, requestKey: "r37-zero-input-reads", files: [] });
+    expect(orderRes.status).toBe(202);
+    const job = (await orderRes.json()) as { id: string };
+    const row = await renderJob(db, job.id);
+    trackedInputKey = row.input!.key;
+    const bearer = renderExecutionToken(row.id, row.executionId);
+
+    // Clear cache before claim to verify claim populates it once and subsequent media endpoints read row.input 0 times.
+    clearRenderMediaIndexCache();
+    inputGetCount = 0;
+    const claimRes = await request(
+      `/api/internal/renders/${job.id}/claim`,
+      { workerId: "r37-worker", executionId: row.executionId, rendererDigest: row.rendererDigest },
+      bearer,
+    );
+    expect(claimRes.status).toBe(200);
+    const claimBody = (await claimRes.json()) as {
+      mediaDownloads?: Record<string, { url?: string; contentType?: string; sha256?: string }>;
+    };
+    expect(inputGetCount).toBe(1); // claim itself read row.input once
+    expect(claimBody.mediaDownloads).toBeDefined();
+    const signedEntries = Object.entries(claimBody.mediaDownloads!).filter(([, value]) => Boolean(value.url));
+    expect(signedEntries.length).toBeGreaterThan(0);
+    expect(presignedKeys.length).toBeGreaterThan(0);
+
+    // Reset counter: ALL subsequent media-urls + media proxy calls must do ZERO row.input S3 reads!
+    inputGetCount = 0;
+    const samplePath = signedEntries[0]![0];
+    const batchRes = await request(`/api/internal/renders/${job.id}/media-urls`, { paths: [samplePath] }, bearer);
+    expect(batchRes.status).toBe(200);
+    const batchBody = (await batchRes.json()) as { downloads: Record<string, { url?: string }> };
+    expect(batchBody.downloads[samplePath]?.url).toStartWith("https://s3.r37.invalid/");
+
+    // Repeated GET /media calls also perform zero row.input reads.
+    for (let i = 0; i < 4; i++) {
+      expect((await request(`/api/internal/renders/${job.id}/media?path=${encodeURIComponent(samplePath)}`, undefined, bearer)).status).toBe(200);
+    }
+    expect(inputGetCount).toBe(0);
+
+    // Out-of-cut paths are strictly rejected 404 on both batch /media-urls and /media.
+    const secretPath = "/api/admin/production/games/other/visual/artifacts/secret";
+    expect((await request(`/api/internal/renders/${job.id}/media-urls`, { paths: [secretPath] }, bearer)).status).toBe(404);
+    expect((await request(`/api/internal/renders/${job.id}/media?path=${encodeURIComponent(secretPath)}`, undefined, bearer)).status).toBe(404);
+    expect(inputGetCount).toBe(0);
+  } finally {
+    setPayloadObjectStoreForTests(testPayloadStore);
+    clearRenderMediaIndexCache();
+    if (prevQueue === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+    else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueue;
+  }
+});
+
+test("R37: preparing lease fences duplicate SQS deliveries with zero orphan objects, recovers stale SIGKILL leases, and supports non-blocking local dispatch",async()=> {
+  const prevQueue = process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+  const sent: Array<{ body: string; delaySeconds: number }> = [];
+  process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = "https://sqs.us-west-1.amazonaws.com/123456789012/r37-test";
+  setCloudJobTransportForTests({
+    async send(spec) {
+      sent.push({ body: spec.body, delaySeconds: spec.delaySeconds ?? 0 });
+      return { messageId: `msg-${sent.length}` };
+    },
+  });
+  let putCount = 0;
+  const spyStore: PayloadObjectStore = {
+    putIfAbsent: async (key, bytes, contentType) => {
+      putCount++;
+      return testPayloadStore.putIfAbsent(key, bytes, contentType);
+    },
+    get: (key) => testPayloadStore.get(key),
+    head: (key) => testPayloadStore.head!(key),
+  };
+  setPayloadObjectStoreForTests(spyStore);
+  try {
+    const descriptor = await frozen();
+    // 1. Duplicate SQS render_prepare deliveries race while worker #1 holds lease -> worker #2 exits idle with zero orphan S3 puts!
+    const orderRes = await request(`${root()}/render-orders`, { descriptor, requestKey: "r37-lease-fence", files: [] });
+    expect(orderRes.status).toBe(202);
+    const job = (await orderRes.json()) as { id: string; state: string };
+    expect(job.state).toBe("preparing");
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    const envelopes = sent.map((m) => ({ env: parseAsyncJobEnvelope(m.body), delaySeconds: m.delaySeconds }));
+    expect(envelopes.some((e) => e.env?.kind === "render_prepare" && e.env.targetId === job.id)).toBe(true);
+    expect(envelopes.some((e) => e.env?.kind === "render_dispatch" && e.env.targetId === job.id && e.delaySeconds >= 300)).toBe(true);
+
+    putCount = 0;
+    let releaseBarrier!: () => void;
+    const barrier = new Promise<void>((resolve) => { releaseBarrier = resolve; });
+    let enteredBarrier!: () => void;
+    const atBarrier = new Promise<void>((resolve) => { enteredBarrier = resolve; });
+
+    const worker1 = prepareRenderOrderJob(db, job.id, {
+      beforeStore: async () => {
+        enteredBarrier();
+        await barrier;
+      },
+    });
+    await atBarrier;
+    const worker2Outcome = await prepareRenderOrderJob(db, job.id);
+    expect(worker2Outcome).toEqual({ outcome: "idle" });
+    releaseBarrier();
+    const worker1Outcome = await worker1;
+    expect(worker1Outcome).toEqual({ outcome: "prepared", state: "queued" });
+    expect(putCount).toBe(1); // Only the single winning worker persisted row.input
+    const preparedRow = await renderJob(db, job.id);
+    expect(preparedRow.state).toBe("queued");
+    expect(preparedRow.attempt).toBe(0); // Reset for render execution attempts
+    expect(preparedRow.leaseHash).toBeNull();
+    expect(preparedRow.leaseExpiresAt).toBeNull();
+
+    // 2. SIGKILL stale-preparing recovery: expired lease with remaining attempts re-queues render_prepare;
+    //    exhausted attempts fail closed and release credit hold.
+    await ensureCreditAccount(db, f.producer.userId, { isProducer: false });
+    await db
+      .update(schema.creditAccounts)
+      .set({ billingMode: "credit_enforced", grantMillicredits: 200_000, purchasedMillicredits: 0, heldMillicredits: 0 })
+      .where(eq(schema.creditAccounts.userId, f.producer.userId));
+    const staleRes = await request(`${root()}/render-orders`, { descriptor, requestKey: "r37-stale-prep", files: [] });
+    expect(staleRes.status).toBe(202);
+    const staleJob = (await staleRes.json()) as { id: string; executionId: string };
+    sent.length = 0;
+
+    // Simulate SIGKILL on attempt 1 with expired lease.
+    await db.update(schema.renderJobs).set({
+      attempt: 1,
+      workerId: "prepare:dead-worker",
+      leaseHash: "dead-lease",
+      leaseExpiresAt: new Date(Date.now() - RENDER_PREPARE_LEASE_MS).toISOString(),
+    }).where(eq(schema.renderJobs.id, staleJob.id));
+
+    await dispatchRenderJobs(db);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    const recoveredRow = await renderJob(db, staleJob.id);
+    expect(recoveredRow.state).toBe("preparing");
+    expect(recoveredRow.leaseHash).toBeNull();
+    expect(recoveredRow.leaseExpiresAt).toBeNull();
+    expect(sent.map((m) => parseAsyncJobEnvelope(m.body)).some((e) => e?.kind === "render_prepare" && e.targetId === staleJob.id)).toBe(true);
+
+    // Simulate SIGKILL on final attempt -> dispatchRenderJobs fails closed & releases hold!
+    await db.update(schema.renderJobs).set({
+      attempt: MAX_RENDER_PREPARE_ATTEMPTS,
+      workerId: "prepare:dead-final",
+      leaseHash: "dead-lease-final",
+      leaseExpiresAt: new Date(Date.now() - 10_000).toISOString(),
+    }).where(eq(schema.renderJobs.id, staleJob.id));
+
+    await dispatchRenderJobs(db);
+    const exhaustedRow = await renderJob(db, staleJob.id);
+    expect(exhaustedRow.state).toBe("failed");
+    expect(exhaustedRow.failure).toBe("prepare_lease_expired");
+    const [hold] = await db.select().from(schema.creditHolds).where(eq(schema.creditHolds.idempotencyKey, renderJobHoldKey(staleJob.id, staleJob.executionId)));
+    expect(hold?.state).toBe("released");
+
+    // 3. Non-blocking local handoff when SQS is unset and a local dispatcher is registered.
+    delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+    const triggered: string[] = [];
+    registerLocalRenderPrepareDispatcher((id) => {
+      triggered.push(id);
+    });
+    const localAsyncRes = await request(`${root()}/render-orders`, { descriptor, requestKey: "r37-local-async", files: [] });
+    expect(localAsyncRes.status).toBe(202);
+    const localJob = (await localAsyncRes.json()) as { id: string; state: string };
+    expect(localJob.state).toBe("preparing");
+    expect(triggered).toEqual([localJob.id]);
+    const localPrep = await prepareRenderOrderJob(db, localJob.id);
+    expect(localPrep).toEqual({ outcome: "prepared", state: "queued" });
+  } finally {
+    registerLocalRenderPrepareDispatcher(null);
+    setCloudJobTransportForTests(null);
+    setPayloadObjectStoreForTests(testPayloadStore);
+    if (prevQueue === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+    else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueue;
+  }
+});
+
+test("R37: prepareRenderOrderJob prunes audio.clips to selected moments and excludes unselected clip URLs from job capability",async()=> {
+  const prevQueue = process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+  delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+  try {
+    const preview = await previewAudioTrack(db, f.influence.id);
+    const trackId = await queueAudioBackfill(db, f.influence.id, f.producer.userId, preview.previewHash, { isProducer: true });
+    const mp3Bytes = await readFile(new URL("../../../web/public/visual/werewolf/opening-v1/door-effects.mp3", import.meta.url));
+    await runAudioTrack(db, async () => ({ bytes: mp3Bytes, evidence: { fixture: true } }), undefined, trackId);
+
+    const fullAudio = await readAudioPublication(db, f.influence.id, "public", true, true);
+    expect(fullAudio).not.toBeNull();
+    expect(fullAudio!.clips.length).toBeGreaterThanOrEqual(2);
+    const selectedClip = fullAudio!.clips.find((c) => c.momentId === f.influence.speechId);
+    const unselectedClip = fullAudio!.clips.find((c) => c.momentId !== f.influence.speechId);
+    expect(selectedClip).toBeDefined();
+    expect(unselectedClip).toBeDefined();
+
+    const page = await (await request(`${root()}/source?audience=public&thinking=on&limit=256`)).json() as { snapshot: unknown };
+    const descriptor = await freezeProductionSelection(db, f.influence.id, {
+      snapshot: page.snapshot,
+      audience: "public",
+      thinking: true,
+      selection: { mode: "ids", thinking: true, ids: [f.influence.speechId] },
+      expectedMomentIds: [f.influence.speechId],
+      settings,
+      copy: {},
+      recordings: [{
+        momentId: selectedClip!.momentId,
+        messageId: selectedClip!.momentId,
+        speakerId: selectedClip!.speakerId,
+        textHash: selectedClip!.textHash,
+        sha256: selectedClip!.sha256,
+        durationMs: selectedClip!.durationMs,
+        versionId: selectedClip!.versionId,
+      }],
+    });
+
+    const orderRes = await request(`${root()}/render-orders`, { descriptor, requestKey: "r37-pruned-audio", files: [] });
+    expect(orderRes.status).toBe(202);
+    const job = (await orderRes.json()) as { id: string };
+    const row = await renderJob(db, job.id);
+    const input = await readJson(row.input!);
+    if (!("preparation" in input)) throw new Error("Missing preparation");
+    expect(input.preparation.audio?.clips.map((c) => c.momentId)).toEqual([f.influence.speechId]);
+
+    const bearer = renderExecutionToken(row.id, row.executionId);
+    const claimRes = await request(
+      `/api/internal/renders/${job.id}/claim`,
+      { workerId: "r37-prune-worker", executionId: row.executionId, rendererDigest: row.rendererDigest },
+      bearer,
+    );
+    expect(claimRes.status).toBe(200);
+    // Selected clip is authorized; unselected clip from the same game is strictly 404.
+    expect((await request(`/api/internal/renders/${job.id}/media?path=${encodeURIComponent(selectedClip!.url)}`, undefined, bearer)).status).toBe(200);
+    expect((await request(`/api/internal/renders/${job.id}/media?path=${encodeURIComponent(unselectedClip!.url)}`, undefined, bearer)).status).toBe(404);
+  } finally {
+    if (prevQueue === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+    else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueue;
+  }
 });

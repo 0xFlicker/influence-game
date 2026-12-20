@@ -6,7 +6,7 @@ import type {RenderInput} from "@influence/engine/render-job";
 import {resolveProductionMomentIds,type ProductionCatalog,type ProductionMoment} from "@influence/engine/production-moments";
 import {loadProductionReplaySource,type ProductionSnapshot} from "./production-source";
 import {bindInfluenceProductionPresentation,bindWerewolfProductionPresentation} from "./production-presentation";
-import {ReplayAssets,sha256,snapshotStageArt} from "./assets";
+import {collectFreezableUrls,ReplayAssets,runWithConcurrency,sha256,snapshotStageArt} from "./assets";
 import {compileAudio} from "./audio";
 import {attachGeneratedAudio,recordingIdentity} from "./generated-audio";
 import {compilePresentation,type PresentationMoment} from "./presentation";
@@ -125,60 +125,68 @@ async function preparePuzzlerSelectedReplay(
   const clipsByMomentId = new Map(input.audio?.clips.map(clip => [clip.momentId, clip]));
   const audioClips: Record<string, PuzzlerAudioClipEntry> = {};
 
-  for (const recording of descriptor.recordings) {
-    signal.throwIfAborted();
-    const prodMoment = resolvedById.get(recording.momentId);
-    const sceneMoment = prodMoment?.source.kind === "puzzler-moment"
-      ? sceneMomentsById.get(prodMoment.source.momentId)
-      : undefined;
-    const identity = prodMoment && sceneMoment
-      ? puzzlerRecordingIdentity(prodMoment, sceneMoment, seatNames)
-      : null;
+  await runWithConcurrency(
+    descriptor.recordings,
+    10,
+    async (recording) => {
+      signal.throwIfAborted();
+      const prodMoment = resolvedById.get(recording.momentId);
+      const sceneMoment = prodMoment?.source.kind === "puzzler-moment"
+        ? sceneMomentsById.get(prodMoment.source.momentId)
+        : undefined;
+      const identity = prodMoment && sceneMoment
+        ? puzzlerRecordingIdentity(prodMoment, sceneMoment, seatNames)
+        : null;
 
-    if (recording.versionId) {
-      const clip = clipsByMomentId.get(recording.momentId);
-      if (!clip) throw new Error("Frozen audio version is unavailable for this audience");
-      if (!identity || identity.speakerId !== clip.speakerId || sha256(identity.text) !== clip.textHash) {
-        throw new Error("Generated audio text or speaker changed");
+      if (recording.versionId) {
+        const clip = clipsByMomentId.get(recording.momentId);
+        if (!clip) throw new Error("Frozen audio version is unavailable for this audience");
+        if (!identity || identity.speakerId !== clip.speakerId || sha256(identity.text) !== clip.textHash) {
+          throw new Error("Generated audio text or speaker changed");
+        }
+        if (
+          recording.versionId !== clip.versionId ||
+          recording.sha256 !== clip.sha256 ||
+          recording.textHash !== clip.textHash ||
+          recording.speakerId !== clip.speakerId ||
+          recording.durationMs !== clip.durationMs
+        ) throw new Error("Frozen audio version changed");
+        const key = await assets.cache(clip.url, false, {
+          sha256: clip.sha256,
+          durationMs: clip.durationMs,
+        });
+        signal.throwIfAborted();
+        const asset = assets.table[key]!;
+        if (asset.sha256 !== clip.sha256 || asset.mediaType !== "audio" || !asset.durationMs) {
+          throw new Error("Generated audio failed integrity validation");
+        }
+        audioClips[recording.momentId] = {
+          assetId: key,
+          durationMs: clip.durationMs,
+          ...(recording.alignment ? { alignment: recording.alignment } : {}),
+        };
+      } else {
+        if (
+          !identity ||
+          identity.speakerId !== recording.speakerId ||
+          identity.messageId !== recording.messageId ||
+          sha256(identity.text) !== recording.textHash
+        ) throw new Error("Imported recording identity changed");
+        const key = await assets.cache(join(directory, `assets/${recording.sha256}`), true);
+        signal.throwIfAborted();
+        const asset = assets.table[key]!;
+        if (asset.sha256 !== recording.sha256 || asset.mediaType !== "audio" || !asset.durationMs || Math.abs(asset.durationMs - recording.durationMs) > 50) {
+          throw new Error("Imported recording failed integrity validation");
+        }
+        audioClips[recording.momentId] = {
+          assetId: key,
+          durationMs: recording.durationMs,
+          ...(recording.alignment ? { alignment: recording.alignment } : {}),
+        };
       }
-      if (
-        recording.versionId !== clip.versionId ||
-        recording.sha256 !== clip.sha256 ||
-        recording.textHash !== clip.textHash ||
-        recording.speakerId !== clip.speakerId ||
-        recording.durationMs !== clip.durationMs
-      ) throw new Error("Frozen audio version changed");
-      const key = await assets.cache(clip.url);
-      signal.throwIfAborted();
-      const asset = assets.table[key]!;
-      if (asset.sha256 !== clip.sha256 || asset.mediaType !== "audio" || !asset.durationMs) {
-        throw new Error("Generated audio failed integrity validation");
-      }
-      audioClips[recording.momentId] = {
-        assetId: key,
-        durationMs: clip.durationMs,
-        ...(recording.alignment ? { alignment: recording.alignment } : {}),
-      };
-    } else {
-      if (
-        !identity ||
-        identity.speakerId !== recording.speakerId ||
-        identity.messageId !== recording.messageId ||
-        sha256(identity.text) !== recording.textHash
-      ) throw new Error("Imported recording identity changed");
-      const key = await assets.cache(join(directory, `assets/${recording.sha256}`), true);
-      signal.throwIfAborted();
-      const asset = assets.table[key]!;
-      if (asset.sha256 !== recording.sha256 || asset.mediaType !== "audio" || !asset.durationMs || Math.abs(asset.durationMs - recording.durationMs) > 50) {
-        throw new Error("Imported recording failed integrity validation");
-      }
-      audioClips[recording.momentId] = {
-        assetId: key,
-        durationMs: recording.durationMs,
-        ...(recording.alignment ? { alignment: recording.alignment } : {}),
-      };
-    }
-  }
+    },
+    signal,
+  );
 
   const { width, height, fps, profile, music, volume, reducedMotion, boardMode } = descriptor.settings;
   const rawCues = buildPuzzlerExportCues(page.puzzlerSource, {
@@ -189,9 +197,11 @@ async function preparePuzzlerSelectedReplay(
     boardMode: boardMode ?? "auto",
     audioManifest: Object.keys(audioClips).length > 0 ? { clips: audioClips } : null,
   });
+  const cuesWithMusic = rawCues.map(cue => ({ ...cue, music: music ? cue.music : null }));
+  await assets.prefetch(collectFreezableUrls(cuesWithMusic), 10);
   const frozenCues = [];
-  for (const cue of rawCues) {
-    frozenCues.push(await assets.freeze({ ...cue, music: music ? cue.music : null }));
+  for (const cue of cuesWithMusic) {
+    frozenCues.push(await assets.freeze(cue));
   }
 
   const catalogIds = new Set(page.catalog.moments.map(moment => moment.id));
@@ -266,7 +276,7 @@ export async function prepareSelectedReplay(input:Extract<RenderInput,{preparati
   const selected=new Set(selectedIds),assets=new ReplayAssets(directory,join(webRoot,"public"),api,signal,undefined,fetcher);
   let selectedMoments=moments.filter(m=>selected.has(m.id));
   const attached=await attachGeneratedAudio({source:selectedMoments,selectedIds,publication:input.audio,hash:sha256,frozen:descriptor.recordings,signal,
-    asset:async clip=>{const key=await assets.cache(clip.url);return assets.table[key]!;}});
+    asset:async clip=>{const key=await assets.cache(clip.url,false,{sha256:clip.sha256,durationMs:clip.durationMs});return assets.table[key]!;}});
   selectedMoments=attached.source;
   for(const recording of descriptor.recordings.filter(r=>!r.versionId)) {
     const moment=selectedMoments.find(m=>m.id===recording.momentId),candidates=moment?.segments.filter(c=>recordingIdentity(c))??[];
@@ -277,9 +287,14 @@ export async function prepareSelectedReplay(input:Extract<RenderInput,{preparati
     moment.segments=moment.segments.map(c=>c===cue?{...c,timing:{...c.timing,recording:{assetId:key,durationMs:recording.durationMs}},...(recording.alignment?{alignment:recording.alignment}:{})}:c);
   }
   const {width,height,fps,profile,music,volume,reducedMotion,range}=descriptor.settings;
+  const momentsWithMusic=selectedMoments.map(moment=>({
+    ...moment,
+    segments:moment.segments.map(cue=>({...cue,music:music?cue.music:null})),
+  }));
+  await assets.prefetch(collectFreezableUrls(momentsWithMusic),10);
   const frozen:PresentationMoment[]=[];
-  for(const moment of selectedMoments) {
-    const segments=[];for(const cue of moment.segments)segments.push(await assets.freeze({...cue,music:music?cue.music:null}));
+  for(const moment of momentsWithMusic) {
+    const segments=[];for(const cue of moment.segments)segments.push(await assets.freeze(cue));
     frozen.push({...moment,segments});
   }
   const byId=new Map(frozen.map(m=>[m.id,m]));

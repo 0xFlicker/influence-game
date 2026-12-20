@@ -8,7 +8,7 @@ import {gunzipSync} from "node:zlib";
 import {createHash} from "node:crypto";
 import {prepareSelectedReplay} from "../lib/replay-export/prepare-selection";
 import {renderWorkerError} from "../lib/replay-export/worker-error";
-import {workerMediaFetch} from "../lib/replay-export/worker-media-fetch";
+import {workerMediaFetch,type WorkerMediaDownload} from "../lib/replay-export/worker-media-fetch";
 import { decodeRenderInput, type RenderFile } from "@influence/engine/render-job";
 import { bundlePath } from "../lib/replay-export/assets";
 import {renderClaim,type WorkerClaim} from "./render-house-highlights-media-worker";
@@ -44,7 +44,7 @@ export async function runBatchRender(env:NodeJS.ProcessEnv=process.env) {
     if(!response.ok) throw new Error(`render_${operation}_${response.status}`);
     return response.json() as Promise<T>;
   }
-  const claim=await post<{input?:unknown;inputDownload?:{url:string;sha256:string;byteLength:number};files:Array<RenderFile & {url:string}>;leaseToken:string;trailer:WorkerClaim|null}>("claim",{
+  const claim=await post<{input?:unknown;inputDownload?:{url:string;sha256:string;byteLength:number};mediaDownloads?:Record<string,WorkerMediaDownload>;files:Array<RenderFile & {url:string}>;leaseToken:string;trailer:WorkerClaim|null}>("claim",{
     workerId:env.AWS_BATCH_JOB_ID ?? crypto.randomUUID(),rendererDigest:env.RENDER_JOB_WORKER_DIGEST,executionId});
   let progress=0, lastHeartbeat=Date.now(), beating=false;
   const heartbeat=setInterval(async()=> {
@@ -126,22 +126,26 @@ export async function runBatchRender(env:NodeJS.ProcessEnv=process.env) {
       const actual=await fileIdentity(path);
       if(actual.sha256!==file.sha256||actual.byteLength!==file.byteLength)throw new Error("Bundle checksum mismatch");
     }
+    let manifest: ReplayManifest;
     if("preparation" in input) {
-      const scopedFetch=workerMediaFetch(api,id,required(env.RENDER_JOB_TOKEN),abort.signal,env.POSTGAME_MEDIA_HTTP_PROXY);
-      await prepareSelectedReplay(input.preparation,scratch,join(import.meta.dir,"../.."),api,abort.signal,scopedFetch);
+      const scopedFetch=workerMediaFetch(api,id,required(env.RENDER_JOB_TOKEN),abort.signal,env.POSTGAME_MEDIA_HTTP_PROXY,fetch,claim.mediaDownloads);
+      manifest=await prepareSelectedReplay(input.preparation,scratch,join(import.meta.dir,"../.."),api,abort.signal,scopedFetch);
+    } else {
+      manifest=await Bun.file(join(scratch,"manifest.json")).json() as ReplayManifest;
+      validateManifest(manifest);
     }
-    const manifest=await Bun.file(join(scratch,"manifest.json")).json() as ReplayManifest;
-    validateManifest(manifest);
     if(manifest.boundary.selectionHash!==input.selectionHash)throw new Error("Bundle selection mismatch");
     if("preparation" in input) {
       const totalFrames=Math.ceil((manifest.audio.durationMs*manifest.fps)/1000);
       const expectedRange=clampPresentationRange(totalFrames,input.preparation.descriptor.settings.range);
       if(manifest.range.fromFrame!==expectedRange.fromFrame||manifest.range.untilFrame!==expectedRange.untilFrame)
         throw new Error("Bundle frame range mismatch");
+    } else {
+      // Enforce the pre-uploaded bundle's own checksums as well as transport declarations;
+      // in-process `prepareSelectedReplay` already hashed and validated every file it wrote.
+      for(const [path,expected] of Object.entries(manifest.staticFiles)) if((await fileIdentity(bundlePath(scratch,path))).sha256!==expected)throw new Error("Stage art checksum mismatch");
+      for(const asset of Object.values(manifest.assets)) if((await fileIdentity(bundlePath(scratch,asset.path))).sha256!==asset.sha256)throw new Error("Asset checksum mismatch");
     }
-    // Enforce the bundle's own checksums as well as transport declarations.
-    for(const [path,expected] of Object.entries(manifest.staticFiles)) if((await fileIdentity(bundlePath(scratch,path))).sha256!==expected)throw new Error("Stage art checksum mismatch");
-    for(const asset of Object.values(manifest.assets)) if((await fileIdentity(bundlePath(scratch,asset.path))).sha256!==asset.sha256)throw new Error("Asset checksum mismatch");
     const output=join(scratch,"video.mp4");
     await renderReplay(manifest,scratch,output,false,abort.signal,{browserExecutable:remotionMediaOptions(env.POSTGAME_MEDIA_HTTP_PROXY?{...env,REMOTION_BROWSER_EXECUTABLE:"/usr/local/bin/chromium-tailnet"}:env).browserExecutable,onProgress:value=>{progress=Math.min(95,Math.floor(value*95));}});
     const identity=await fileIdentity(output);
