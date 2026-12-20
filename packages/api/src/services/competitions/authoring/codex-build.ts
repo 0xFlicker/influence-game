@@ -675,7 +675,7 @@ export async function runCodexSubmission(db: DrizzleDB, session: CodexSession, s
     }
     await session.save("cancelled", evidence);
   } else if (draft) {
-    await normalizePendingCriticRepairDigests(progress);
+    await normalizePendingCriticRepairDigests(progress, { db, buildId });
     progress.draft = await storeJson(draft);
     delete progress.wipDraft;
     delete progress.diagnostic;

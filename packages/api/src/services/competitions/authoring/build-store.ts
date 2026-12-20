@@ -195,28 +195,68 @@ export interface BuildCheckpoint {
   codex?: CodexWorkspace;
 }
 
+async function findHistoricalDraftByStorageSha(
+  db: Pick<DrizzleDB, "select">,
+  buildId: string,
+  targetSha: string,
+): Promise<StoredPayload<SourceDraft> | null> {
+  const events = await db
+    .select({ body: schema.competitionBuildEvents.body })
+    .from(schema.competitionBuildEvents)
+    .where(eq(schema.competitionBuildEvents.buildId, buildId))
+    .orderBy(desc(schema.competitionBuildEvents.sequence));
+  for (const event of events) {
+    const record = (await readJson(event.body)) as { checkpoint?: StoredPayload<BuildCheckpoint> };
+    if (!record?.checkpoint) continue;
+    const checkpoint = (await readJson(record.checkpoint)) as BuildCheckpoint;
+    if (checkpoint.draft?.sha256 === targetSha) {
+      return checkpoint.draft;
+    }
+  }
+  return null;
+}
+
 /**
- * Upgrades any legacy raw storage-SHA pending critic repair digest that matches
- * the currently stored `progress.draft` into its order-invariant `canonicalDraftDigest`
- * before `progress.draft` is replaced by a new submission or operator continuation.
+ * Upgrades any legacy raw storage-SHA pending critic repair digest into its order-invariant
+ * `canonicalDraftDigest` by reading `progress.draft` (if still current) or recovering the
+ * rejected draft from durable `competition_build_events` checkpoint history.
  */
 export async function normalizePendingCriticRepairDigests(
   progress: Pick<BuildCheckpoint, "draft" | "criticPendingRepair">,
+  options?: {
+    db?: Pick<DrizzleDB, "select">;
+    buildId?: string;
+    resolveLegacyDraft?: (storageSha: string) => Promise<StoredPayload<SourceDraft> | null>;
+  },
 ): Promise<void> {
-  if (!progress.draft || !progress.criticPendingRepair) return;
-  const keys = (["engine", "visual"] as const).filter(key => {
+  if (!progress.criticPendingRepair) return;
+  const legacyKeys = (["engine", "visual"] as const).filter(key => {
     const pending = progress.criticPendingRepair?.[key];
-    return Boolean(
-      pending?.draftSha256
-      && !pending.draftSha256.startsWith("sha256:")
-      && pending.draftSha256 === progress.draft?.sha256,
-    );
+    return Boolean(pending?.draftSha256 && !pending.draftSha256.startsWith("sha256:"));
   });
-  if (keys.length === 0) return;
-  const canonical = canonicalDraftDigest(await readJson(progress.draft));
-  for (const key of keys) {
+  if (legacyKeys.length === 0) return;
+
+  const canonicalByRawSha = new Map<string, string>();
+  for (const key of legacyKeys) {
     const pending = progress.criticPendingRepair[key];
-    if (pending) {
+    if (!pending?.draftSha256) continue;
+    const rawSha = pending.draftSha256;
+    let canonical = canonicalByRawSha.get(rawSha);
+    if (!canonical) {
+      let draftRef: StoredPayload<SourceDraft> | null =
+        progress.draft?.sha256 === rawSha ? progress.draft : null;
+      if (!draftRef && options?.resolveLegacyDraft) {
+        draftRef = await options.resolveLegacyDraft(rawSha);
+      }
+      if (!draftRef && options?.db && options?.buildId) {
+        draftRef = await findHistoricalDraftByStorageSha(options.db, options.buildId, rawSha);
+      }
+      if (draftRef) {
+        canonical = canonicalDraftDigest(await readJson(draftRef));
+        canonicalByRawSha.set(rawSha, canonical);
+      }
+    }
+    if (canonical) {
       pending.draftSha256 = canonical;
     }
   }

@@ -1063,6 +1063,56 @@ test("runBoundedCritic retries malformed responses, reconciles interrupted recov
         await runBoundedCritic(session, "engine_critic", 2, legacyPersisted, dummyTask, decode, classify, signal, undefined, canonicalC),
       ).toEqual({ kind: "passed_prior" });
       expect(pendingCriticRepair("visual_critic", legacyPersisted, canonicalC)).toBeNull();
+
+      // 16) F-001 (Round 4): Post-replacement legacy checkpoint where progress.draft was ALREADY overwritten
+      // with reordered draftB before critic reconciliation.
+      // (a) When historical checkpoint recovery finds storedA, normalizePendingCriticRepairDigests upgrades
+      //     the raw SHA to canonicalA so reordered draftB stays blocked and modified draftC clears cleanly.
+      const postReplacementRecoverable: Pick<BuildCheckpoint, "draft" | "criticPendingRepair" | "criticStatus" | "criticCalls" | "authoringPhase"> = {
+        authoringPhase: "engine",
+        criticCalls: { engine: 2, visual: 2, render: MAX_RENDER_ATTEMPTS },
+        criticStatus: { engine: "routed_to_repair", visual: "routed_to_repair" },
+        draft: storedB,
+        criticPendingRepair: {
+          engine: { draftSha256: storedA.sha256, diagnostic: "Post-replacement engine repair" },
+          visual: { draftSha256: storedA.sha256, diagnostic: "Post-replacement visual repair" },
+        },
+      };
+      await normalizePendingCriticRepairDigests(postReplacementRecoverable, {
+        resolveLegacyDraft: async sha => (sha === storedA.sha256 ? storedA : null),
+      });
+      expect(postReplacementRecoverable.criticPendingRepair?.engine?.draftSha256).toBe(canonicalA);
+      expect(postReplacementRecoverable.criticPendingRepair?.visual?.draftSha256).toBe(canonicalA);
+      expect(
+        await runBoundedCritic(session, "engine_critic", 2, postReplacementRecoverable, dummyTask, decode, classify, signal, undefined, canonicalB),
+      ).toEqual({ kind: "pending_repair", diagnostic: "Post-replacement engine repair" });
+      expect(pendingCriticRepair("visual_critic", postReplacementRecoverable, canonicalB)).toBe("Post-replacement visual repair");
+
+      postReplacementRecoverable.draft = storedC;
+      expect(
+        await runBoundedCritic(session, "engine_critic", 2, postReplacementRecoverable, dummyTask, decode, classify, signal, undefined, canonicalC),
+      ).toEqual({ kind: "passed_prior" });
+      expect(pendingCriticRepair("visual_critic", postReplacementRecoverable, canonicalC)).toBeNull();
+
+      // (b) When historical draftA cannot be recovered, BOTH gates fail closed (retain the repair requirement)
+      //     instead of treating an unverified raw-SHA mismatch as changed source!
+      const postReplacementUnrecoverable: Pick<BuildCheckpoint, "draft" | "criticPendingRepair" | "criticStatus" | "criticCalls" | "authoringPhase"> = {
+        authoringPhase: "engine",
+        criticCalls: { engine: 2, visual: 2, render: MAX_RENDER_ATTEMPTS },
+        criticStatus: { engine: "routed_to_repair", visual: "routed_to_repair" },
+        draft: storedB,
+        criticPendingRepair: {
+          engine: { draftSha256: storedA.sha256, diagnostic: "Unrecoverable legacy engine repair" },
+          visual: { draftSha256: storedA.sha256, diagnostic: "Unrecoverable legacy visual repair" },
+        },
+      };
+      await normalizePendingCriticRepairDigests(postReplacementUnrecoverable, {
+        resolveLegacyDraft: async () => null,
+      });
+      expect(
+        await runBoundedCritic(session, "engine_critic", 2, postReplacementUnrecoverable, dummyTask, decode, classify, signal, undefined, canonicalB),
+      ).toEqual({ kind: "pending_repair", diagnostic: "Unrecoverable legacy engine repair" });
+      expect(pendingCriticRepair("visual_critic", postReplacementUnrecoverable, canonicalB)).toBe("Unrecoverable legacy visual repair");
     } finally {
       setPayloadObjectStoreForTests(testPayloadStore);
     }

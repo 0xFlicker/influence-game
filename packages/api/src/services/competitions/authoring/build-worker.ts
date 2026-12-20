@@ -20,7 +20,7 @@ import { auditTask, canonicalDraftDigest, decodeReview, decodeDesign, designTask
 import { eligibleBuilderModels, inferBuildSessionTitle, pickSessionNamingModel } from "./build-provider";
 import { appendBuildActivity, readBuildRuntime, resolveEffectiveBudgetUsd, upsertBuildRuntime } from "./build-runtime";
 import { buildSession, type BuildSession, type CriticOutcome } from "./build-session";
-import { activeBuild, builds, checkpointBuild, claimable, lease, loadBuild, owned, revisionChanges, type AuthoringPhase, type BuildCheckpoint, type BuildRow, type CriticGateStatus } from "./build-store";
+import { activeBuild, builds, checkpointBuild, claimable, lease, loadBuild, normalizePendingCriticRepairDigests, owned, revisionChanges, type AuthoringPhase, type BuildCheckpoint, type BuildRow, type CriticGateStatus } from "./build-store";
 import { closeWorkspace } from "./codex-client";
 import { editPresentationInSandbox, implementInSandbox, MAX_RENDER_ATTEMPTS } from "./codex-build";
 import { renderMomentSnapshotPng } from "../../puzzler/author-presentation";
@@ -140,7 +140,12 @@ export function pendingCriticRepair(
   const hasAnyCurrentDigest = Boolean(currentCanonicalDraftDigest || currentStorageSha);
   const matchesCurrentDraft = (storedDigest: string): boolean => {
     if (!storedDigest) return false;
-    if (currentCanonicalDraftDigest && storedDigest === currentCanonicalDraftDigest) return true;
+    if (currentCanonicalDraftDigest) {
+      // Fail closed if a legacy raw storage SHA could not be upgraded to its canonical digest:
+      // never treat an unverified raw-SHA mismatch as proof that the rejected source changed.
+      if (!storedDigest.startsWith("sha256:")) return true;
+      return storedDigest === currentCanonicalDraftDigest;
+    }
     if (currentStorageSha && storedDigest === currentStorageSha) return true;
     return false;
   };
@@ -404,6 +409,7 @@ async function runGate1Engine(
     }
 
     // Gate 1b: Engine Code Critic on models.validator (bounded & recovery-reconciled)
+    await normalizePendingCriticRepairDigests(progress, { db, buildId });
     const draftCanonical = canonicalDraftDigest(draft);
     if (!pendingCriticRepair("engine_critic", progress, draftCanonical) && (progress.criticCalls?.engine ?? 0) < MAX_ENGINE_CRITIC_PASSES) {
       progress.authoringPhase = "engine_critic";
@@ -530,6 +536,7 @@ async function runGate2Rendering(
     }
 
     // Gate 2b: Multimodal Visual Critic on models.validator (bounded 1-2 polish passes & recovery-reconciled)
+    await normalizePendingCriticRepairDigests(progress, { db, buildId });
     const candidateCanonical = canonicalDraftDigest(candidateDraft);
     const visualPassesUsed = progress.criticCalls?.visual ?? 0;
     const pendingVisualRepair = pendingCriticRepair("visual_critic", progress, candidateCanonical);

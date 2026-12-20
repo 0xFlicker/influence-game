@@ -325,7 +325,7 @@ export async function applyBuildControl(db: DrizzleDB, ownerId: string, id: stri
   // Grant one extra attempt allowance if exhausted, update deadline/model/reasoning cleanly, and re-enqueue!
   // Normalize any legacy raw storage-SHA pending critic repair digest before continuation, and retain
   // criticPendingRepair across continuation so resubmitting unchanged/reordered source cannot bypass a critic gate.
-  await normalizePendingCriticRepairDigests(progress);
+  await normalizePendingCriticRepairDigests(progress, { db, buildId: row.id });
   const isRendering = progress.authoringPhase === "rendering" || progress.authoringPhase === "visual_critic";
   const pendingRepairDiagnostic = isRendering
     ? progress.criticPendingRepair?.visual?.diagnostic
