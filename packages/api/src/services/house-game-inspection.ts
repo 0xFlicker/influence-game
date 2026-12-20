@@ -319,8 +319,12 @@ export async function readHouseGame(
     { isolationLevel: "repeatable read", accessMode: "read only" },
   );
 }
-export async function readHouseInspectionResults(db: DrizzleDB, id: string) {
-  const result = await readHouseGameResults(db, id);
+export async function readHouseInspectionResults(
+  db: DrizzleDB,
+  id: string,
+  options?: { includeHidden?: boolean },
+) {
+  const result = await readHouseGameResults(db, id, options);
   if (!result.ok)
     throw new HouseInspectionError(
       result.status === "not_found" ? "not_accessible" : result.status,

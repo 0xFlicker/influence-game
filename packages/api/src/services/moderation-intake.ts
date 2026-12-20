@@ -14,6 +14,7 @@ import { schema, type DrizzleDB } from "../db/index.js";
 import { containsEmailLike } from "../lib/display-name.js";
 import { sha256StableJson } from "./stable-hash.js";
 import { contentSnapshot, decodeContentSnapshot, ContentSubmissionConflict } from "./agent-content-submissions.js";
+import { isReservedAgentProfileName } from "./agent-profile-names.js";
 import { ensureActiveAgentRevisionInTransaction, resolveFreeTrackEffectiveRuntimeSnapshot } from "./agent-revisions.js";
 import { findWaitingFollowerGames } from "./agent-profile-management.js";
 import { lockRosterGamesInTransaction, reconcileOwnedProfileSeatsInLockedGame } from "./owned-seat-projection.js";
@@ -120,9 +121,15 @@ async function resolveModerationEffect(tx: Reader, profile: Profile, states: Par
       catch (error) { if (!(error instanceof ContentSubmissionConflict)) throw error; recovery = error.message; effectiveId = null; }
       if (content) {
         await requireRetainedEvidence(tx, selected.revision.snapshot);
-        const [conflict] = await tx.select({ id: schema.agentProfiles.id }).from(schema.agentProfiles)
-          .where(and(sql`lower(btrim(${schema.agentProfiles.name})) = lower(btrim(${content.name}))`, not(eq(schema.agentProfiles.id, profile.id))));
-        if (conflict) { recovery = "The selected snapshot's name is in use. Admin recovery is required."; effectiveId = null; content = null; }
+        if (isReservedAgentProfileName(content.name)) {
+          recovery = "The selected snapshot's name is reserved. Admin recovery is required.";
+          effectiveId = null;
+          content = null;
+        } else {
+          const [conflict] = await tx.select({ id: schema.agentProfiles.id }).from(schema.agentProfiles)
+            .where(and(sql`lower(btrim(${schema.agentProfiles.name})) = lower(btrim(${content.name}))`, not(eq(schema.agentProfiles.id, profile.id))));
+          if (conflict) { recovery = "The selected snapshot's name is in use. Admin recovery is required."; effectiveId = null; content = null; }
+        }
       }
     }
     return { recovery, effectiveId, content };

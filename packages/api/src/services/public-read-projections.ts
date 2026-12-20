@@ -727,6 +727,8 @@ export interface PublicSeasonBundleSnapshot {
   selectedSlug: string | null;
   dashboard: PublicSeasonDashboardWithEnrollment | null;
   games: PublicSeasonGameSummary[];
+  /** Cursor for fetching additional season games beyond the default 24-game bundle page; omitted on legacy snapshots. */
+  gamesNextCursor?: string | null;
   championships: PublicChampionshipSnapshot[];
   publicQueue: PublicQueueSnapshot;
 }
@@ -932,6 +934,7 @@ export async function buildPublicSeasonBundleSnapshot(
         selectedSlug: null,
         dashboard: null,
         games: [],
+        gamesNextCursor: null,
         championships: [],
         publicQueue,
       },
@@ -965,6 +968,7 @@ export async function buildPublicSeasonBundleSnapshot(
       selectedSlug: selected.slug,
       dashboard: dashboard ? { ...dashboard, enrollment } : null,
       games: gamesResult?.games ?? [],
+      gamesNextCursor: gamesResult?.nextCursor ?? null,
       championships,
       publicQueue,
     },
@@ -1257,6 +1261,11 @@ function isSeasonBundleSnapshot(value: unknown): value is PublicSeasonBundleSnap
     && Array.isArray(record.seasons)
     && Array.isArray(record.games)
     && record.games.every((game) => isOrdinaryGameKind(game?.gameKind))
+    && (
+      record.gamesNextCursor === undefined
+      || record.gamesNextCursor === null
+      || typeof record.gamesNextCursor === "string"
+    )
     && Array.isArray(record.championships)
     && Boolean(record.publicQueue && typeof record.publicQueue === "object")
   );

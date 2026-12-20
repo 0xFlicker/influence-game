@@ -1,13 +1,29 @@
 import { describe, expect, test } from "bun:test";
 import { randomUUID } from "crypto";
 import { HOUSE_AGENT_NAMES } from "@influence/engine";
-import { sql } from "drizzle-orm";
-import { createDB, type DrizzleDB } from "../db/index.js";
-import { setupTestDB } from "./test-utils.js";
+import { eq, sql } from "drizzle-orm";
+import { createDB, schema, type DrizzleDB } from "../db/index.js";
+import {
+  contentSnapshot,
+  readOwnerContent,
+} from "../services/agent-content-submissions.js";
+import {
+  createOwnedAgentProfile,
+  updateOwnedAgentProfile,
+} from "../services/agent-profile-management.js";
+import {
+  publishScreenedAgent,
+  reconcileScreenedAgents,
+} from "../services/agent-screening-publication.js";
+import { SCREENING_POLICY_VERSION } from "../services/agent-screening-policy.js";
+import { loadPayloads, storeFields } from "../services/payload-storage.js";
+import { sha256StableJson } from "../services/stable-hash.js";
+import { acceptTestAgent, setupTestDB } from "./test-utils.js";
 
 const DEFERRED_PREFLIGHT_PATH = new URL("../../drizzle/0036_global_agent_name_uniqueness.sql", import.meta.url);
 const DROP_INDEX_PATH = new URL("../../drizzle/0037_defer_agent_name_uniqueness.sql", import.meta.url);
 const REPAIR_PATH = new URL("../../drizzle/0038_repair_agent_name_uniqueness.sql", import.meta.url);
+const SYNC_RESERVED_NAMES_PATH = new URL("../../drizzle/0214_sync_house_reserved_agent_names.sql", import.meta.url);
 const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL
   ?? "postgresql://influence:influence@127.0.0.1:54320/influence_test";
 
@@ -193,6 +209,7 @@ describe("global agent-name uniqueness repair migration", () => {
 
     try {
       await applyRepairMigration(db, testSchema);
+      await applyReservedNameSyncMigration(db, testSchema);
 
       await db.execute(sql.raw(`
         INSERT INTO "${testSchema}"."agent_profiles"
@@ -251,6 +268,467 @@ describe("global agent-name uniqueness repair migration", () => {
     } finally {
       await db.execute(sql.raw(`DROP SCHEMA "${testSchema}" CASCADE`));
     }
+  });
+
+  test("0214 repairs legacy Rune and Vex profiles while preserving frozen history and unblocking settlement updates", async () => {
+    const db = await setupTestDB();
+    const testSchema = uniqueSchema("agent_name_sync_repair");
+    await createMigrationFixture(db, testSchema);
+
+    try {
+      await applyRepairMigration(db, testSchema);
+      await db.execute(sql.raw(`
+        INSERT INTO "${testSchema}"."agent_profiles"
+          ("id", "user_id", "name", "games_played", "games_won", "created_at", "updated_at")
+        VALUES
+          ('legacy-vex', 'user-legacy-a', 'Vex', 3, 1, '2025-01-01', '2025-01-01'),
+          ('existing-vex-ii', 'user-legacy-b', 'Vex II', 0, 0, '2025-01-02', '2025-01-02'),
+          ('legacy-rune', 'user-legacy-c', '  rune  ', 2, 0, '2025-01-03', '2025-01-03');
+
+        INSERT INTO "${testSchema}"."games" ("id", "status", "started_at") VALUES
+          ('waiting-vex-game', 'waiting', NULL),
+          ('completed-vex-game', 'completed', '2025-02-01T00:00:00Z');
+
+        INSERT INTO "${testSchema}"."game_players"
+          ("id", "game_id", "agent_profile_id", "agent_revision_id", "persona", "joined_at")
+        VALUES
+          ('seat-waiting', 'waiting-vex-game', 'legacy-vex', NULL, '{"name":"Vex","personality":"Bold"}', '2025-01-10T00:00:00Z'),
+          ('seat-completed', 'completed-vex-game', 'legacy-vex', NULL, '{"name":"Vex","personality":"Bold"}', '2025-01-10T00:00:00Z');
+      `));
+
+      await applyReservedNameSyncMigration(db, testSchema);
+
+      const profiles = await db.execute<{ id: string; name: string }>(sql.raw(`
+        SELECT "id", "name"
+        FROM "${testSchema}"."agent_profiles"
+        ORDER BY "id"
+      `));
+      expect(Object.fromEntries([...profiles].map((row) => [row.id, row.name]))).toEqual({
+        "existing-vex-ii": "Vex II",
+        "legacy-rune": "Rune II",
+        "legacy-vex": "Vex III",
+      });
+
+      const seats = await db.execute<{ id: string; persona: string }>(sql.raw(`
+        SELECT "id", "persona"
+        FROM "${testSchema}"."game_players"
+        ORDER BY "id"
+      `));
+      expect(Object.fromEntries([...seats].map((row) => [row.id, JSON.parse(row.persona).name]))).toEqual({
+        "seat-completed": "Vex",
+        "seat-waiting": "Vex III",
+      });
+
+      // Settlement increments and profile archiving must succeed without tripping the check constraint.
+      await db.execute(sql.raw(`
+        UPDATE "${testSchema}"."agent_profiles"
+        SET "games_played" = "games_played" + 1, "games_won" = "games_won" + 1, "updated_at" = '2026-01-01T00:00:00Z'
+        WHERE "id" IN ('legacy-vex', 'legacy-rune');
+        UPDATE "${testSchema}"."agent_profiles"
+        SET "archived_at" = '2026-01-02T00:00:00Z'
+        WHERE "id" = 'legacy-vex';
+      `));
+
+      const updated = await db.execute<{ id: string; games_played: number; archived_at: string | null }>(sql.raw(`
+        SELECT "id", "games_played", "archived_at"
+        FROM "${testSchema}"."agent_profiles"
+        WHERE "id" IN ('legacy-vex', 'legacy-rune')
+        ORDER BY "id"
+      `));
+      expect([...updated]).toEqual([
+        { id: "legacy-rune", games_played: 3, archived_at: null },
+        { id: "legacy-vex", games_played: 4, archived_at: "2026-01-02T00:00:00Z" },
+      ]);
+
+      const constraintValidity = await db.execute<{ convalidated: boolean }>(sql.raw(`
+        SELECT constraint_record.convalidated
+        FROM pg_constraint constraint_record
+        JOIN pg_namespace namespace_record
+          ON namespace_record.oid = constraint_record.connamespace
+        WHERE namespace_record.nspname = '${testSchema}'
+          AND constraint_record.conname = 'agent_profiles_name_not_house_reserved'
+      `));
+      expect(constraintValidity[0]).toEqual({ convalidated: true });
+
+      for (const candidate of ["Rune", " rune ", "VEX", " vex "]) {
+        await expectRejected(db, `
+          INSERT INTO "${testSchema}"."agent_profiles"
+            ("id", "user_id", "name", "created_at", "updated_at")
+          VALUES ('reject-${randomUUID()}', 'user-new', '${candidate}', '2025-01-02', '2025-01-02')
+        `);
+        await expectRejected(db, `
+          UPDATE "${testSchema}"."agent_profiles"
+          SET "name" = '${candidate}'
+          WHERE "id" = 'legacy-vex'
+        `);
+      }
+    } finally {
+      await db.execute(sql.raw(`DROP SCHEMA "${testSchema}" CASCADE`));
+    }
+  });
+
+  test("0038 and 0214 succeed sequentially inside a single transaction like fresh serialized migrations (F-012)", async () => {
+    const db = await setupTestDB();
+    const testSchema = uniqueSchema("agent_name_same_tx");
+    await createMigrationFixture(db, testSchema);
+
+    try {
+      await db.execute(sql.raw(`
+        INSERT INTO "${testSchema}"."agent_profiles"
+          ("id", "user_id", "name", "created_at", "updated_at")
+        VALUES
+          ('legacy-lyra', 'user-a', 'Lyra', '2025-01-01', '2025-01-01'),
+          ('legacy-vex', 'user-b', 'Vex', '2025-01-02', '2025-01-02');
+      `));
+
+      const repairStatements = (await Bun.file(REPAIR_PATH).text())
+        .replaceAll('"agent_profiles"', `"${testSchema}"."agent_profiles"`)
+        .replaceAll('"game_players"', `"${testSchema}"."game_players"`)
+        .replaceAll('"games"', `"${testSchema}"."games"`)
+        .split("--> statement-breakpoint")
+        .map((statement) => statement.trim())
+        .filter(Boolean);
+      const syncStatements = (await Bun.file(SYNC_RESERVED_NAMES_PATH).text())
+        .replaceAll('"agent_profiles"', `"${testSchema}"."agent_profiles"`)
+        .replaceAll('"game_players"', `"${testSchema}"."game_players"`)
+        .replaceAll('"games"', `"${testSchema}"."games"`)
+        .replaceAll('"agent_content_revisions"', `"${testSchema}"."agent_content_revisions"`)
+        .replaceAll('"agent_moderation_reviews"', `"${testSchema}"."agent_moderation_reviews"`)
+        .replaceAll('"moderation_claims"', `"${testSchema}"."moderation_claims"`)
+        .replaceAll('"agent_screenings"', `"${testSchema}"."agent_screenings"`)
+        .split("--> statement-breakpoint")
+        .map((statement) => statement.trim())
+        .filter(Boolean);
+
+      await db.transaction(async (tx) => {
+        for (const statement of [...repairStatements, ...syncStatements]) {
+          await tx.execute(sql.raw(statement));
+        }
+      });
+
+      const profiles = await db.execute<{ id: string; name: string }>(sql.raw(`
+        SELECT "id", "name"
+        FROM "${testSchema}"."agent_profiles"
+        ORDER BY "id"
+      `));
+      expect(Object.fromEntries([...profiles].map((row) => [row.id, row.name]))).toEqual({
+        "legacy-lyra": "Lyra II",
+        "legacy-vex": "Vex II",
+      });
+    } finally {
+      await db.execute(sql.raw(`DROP SCHEMA "${testSchema}" CASCADE`));
+    }
+  });
+
+  test("0214 supersedes pending ordinary submissions for repaired Rune/Vex profiles without mutating immutable snapshots", async () => {
+    const db = await setupTestDB();
+    const testSchema = uniqueSchema("agent_name_sync_submissions");
+    await createMigrationFixture(db, testSchema);
+
+    try {
+      await applyRepairMigration(db, testSchema);
+      await db.execute(sql.raw(`
+        INSERT INTO "${testSchema}"."agent_profiles"
+          ("id", "user_id", "name", "content_revision_id", "latest_content_revision_id", "moderation_version", "created_at", "updated_at")
+        VALUES
+          ('published-rune', 'user-a', 'Rune', 'rev-rune-pub', 'rev-rune-pending', 2, '2025-01-01', '2025-01-01'),
+          ('unpublished-vex', 'user-b', '  VEX ', NULL, 'rev-vex-pending', 1, '2025-01-02', '2025-01-02'),
+          ('flagged-rune-edit', 'user-c', 'Rune II', 'rev-ok-pub', 'rev-ok-pending', 1, '2025-01-03', '2025-01-03');
+
+        INSERT INTO "${testSchema}"."agent_content_revisions"
+          ("id", "agent_profile_id", "fingerprint")
+        VALUES
+          ('rev-rune-pub', 'published-rune', 'fp-rune-pub'),
+          ('rev-rune-pending', 'published-rune', 'fp-rune-pending'),
+          ('rev-rune-flagged', 'published-rune', 'fp-rune-flagged'),
+          ('rev-vex-pending', 'unpublished-vex', 'fp-vex-pending'),
+          ('rev-ok-pub', 'flagged-rune-edit', 'fp-ok-pub'),
+          ('rev-ok-pending', 'flagged-rune-edit', 'fp-ok-pending');
+
+        INSERT INTO "${testSchema}"."agent_moderation_reviews"
+          ("id", "content_revision_id", "status", "route", "disposition", "version", "cycle", "flagged", "held")
+        VALUES
+          ('review-rune-pub', 'rev-rune-pub', 'resolved', 'ordinary', 'allowed', 1, 1, false, false),
+          ('review-rune-pending', 'rev-rune-pending', 'pending', 'ordinary', 'allowed', 0, 1, false, true),
+          ('review-rune-flagged', 'rev-rune-flagged', 'pending', 'ordinary', 'allowed', 1, 1, true, true),
+          ('review-vex-pending', 'rev-vex-pending', 'pending', 'ordinary', 'allowed', 0, 1, false, true),
+          ('review-ok-pending', 'rev-ok-pending', 'pending', 'ordinary', 'allowed', 0, 1, false, true);
+
+        INSERT INTO "${testSchema}"."moderation_claims"
+          ("reviewer_id", "review_id")
+        VALUES
+          ('mod-1', 'review-vex-pending'),
+          ('mod-2', 'review-rune-flagged');
+
+        INSERT INTO "${testSchema}"."agent_screenings"
+          ("id", "content_revision_id", "policy_version", "status", "recommendation", "failure_code")
+        VALUES
+          ('scr-rune-pending', 'rev-rune-pending', 'house-agent-v1', 'completed', 'no_concern', NULL),
+          ('scr-vex-pending', 'rev-vex-pending', 'house-agent-v1', 'pending', NULL, NULL),
+          ('scr-ok-pending', 'rev-ok-pending', 'house-agent-v1', 'completed', 'no_concern', NULL);
+      `));
+
+      // Migration must succeed even with immutability trigger active on agent_content_revisions.
+      await applyReservedNameSyncMigration(db, testSchema);
+
+      const profiles = await db.execute<{
+        id: string;
+        name: string;
+        content_revision_id: string | null;
+        latest_content_revision_id: string | null;
+        moderation_version: number;
+      }>(sql.raw(`
+        SELECT "id", "name", "content_revision_id", "latest_content_revision_id", "moderation_version"
+        FROM "${testSchema}"."agent_profiles"
+        ORDER BY "id"
+      `));
+      expect([...profiles]).toEqual([
+        {
+          id: "flagged-rune-edit",
+          name: "Rune II",
+          content_revision_id: "rev-ok-pub",
+          latest_content_revision_id: "rev-ok-pending",
+          moderation_version: 1,
+        },
+        {
+          id: "published-rune",
+          name: "Rune III",
+          content_revision_id: "rev-rune-pub",
+          latest_content_revision_id: "rev-rune-pub",
+          moderation_version: 3,
+        },
+        {
+          id: "unpublished-vex",
+          name: "Vex II",
+          content_revision_id: null,
+          latest_content_revision_id: "rev-vex-pending",
+          moderation_version: 2,
+        },
+      ]);
+
+      const reviews = await db.execute<{
+        id: string;
+        status: string;
+        version: number;
+        flagged: boolean;
+      }>(sql.raw(`
+        SELECT "id", "status", "version", "flagged"
+        FROM "${testSchema}"."agent_moderation_reviews"
+        ORDER BY "id"
+      `));
+      expect([...reviews]).toEqual([
+        { id: "review-ok-pending", status: "pending", version: 0, flagged: false },
+        { id: "review-rune-flagged", status: "pending", version: 1, flagged: true },
+        { id: "review-rune-pending", status: "superseded", version: 1, flagged: false },
+        { id: "review-rune-pub", status: "resolved", version: 1, flagged: false },
+        { id: "review-vex-pending", status: "superseded", version: 1, flagged: false },
+      ]);
+
+      // Claim on superseded review is released; claim on preserved flagged review remains.
+      const claims = await db.execute<{ reviewer_id: string; review_id: string }>(sql.raw(`
+        SELECT "reviewer_id", "review_id"
+        FROM "${testSchema}"."moderation_claims"
+        ORDER BY "reviewer_id"
+      `));
+      expect([...claims]).toEqual([{ reviewer_id: "mod-2", review_id: "review-rune-flagged" }]);
+
+      const screenings = await db.execute<{ id: string; failure_code: string | null }>(sql.raw(`
+        SELECT "id", "failure_code"
+        FROM "${testSchema}"."agent_screenings"
+        ORDER BY "id"
+      `));
+      expect([...screenings]).toEqual([
+        { id: "scr-ok-pending", failure_code: null },
+        { id: "scr-rune-pending", failure_code: "publication_reserved_name" },
+        { id: "scr-vex-pending", failure_code: "publication_reserved_name" },
+      ]);
+
+      // Immutable historical revisions remain completely intact.
+      const revisions = await db.execute<{ id: string; fingerprint: string }>(sql.raw(`
+        SELECT "id", "fingerprint"
+        FROM "${testSchema}"."agent_content_revisions"
+        ORDER BY "id"
+      `));
+      expect([...revisions]).toHaveLength(6);
+    } finally {
+      await db.execute(sql.raw(`DROP SCHEMA "${testSchema}" CASCADE`));
+    }
+  });
+
+  test("publishScreenedAgent supersedes pending reserved-name drafts without mutating snapshots or tripping constraints, and allows clean recovery edits", async () => {
+    const db = await setupTestDB();
+    const ownerId = `reserved-draft-owner-${randomUUID()}`;
+    await db.insert(schema.users).values({ id: ownerId });
+
+    // Case 1: Published non-reserved profile ("Nova") with a pending draft whose snapshot requests "Rune".
+    const published = await createOwnedAgentProfile(
+      db,
+      { userId: ownerId },
+      { name: "Nova", personality: "Calm and analytical" },
+    );
+    await acceptTestAgent(db, published.profile.id);
+    const [novaProfile] = await db
+      .select()
+      .from(schema.agentProfiles)
+      .where(eq(schema.agentProfiles.id, published.profile.id));
+    expect(novaProfile).toBeDefined();
+
+    const reservedDraftRevId = randomUUID();
+    const reservedDraftReviewId = randomUUID();
+    const reservedDraftSnapshot = {
+      ...contentSnapshot(novaProfile!),
+      name: "  Rune  ",
+      personality: "Updated draft personality",
+      assets: {},
+    };
+    const reservedDraftFingerprint = sha256StableJson(reservedDraftSnapshot);
+    await db.insert(schema.agentContentRevisions).values(
+      await storeFields(
+        {
+          id: reservedDraftRevId,
+          agentProfileId: novaProfile!.id,
+          userId: ownerId,
+          competitiveRevisionId: novaProfile!.currentRevisionId,
+          parentRevisionId: novaProfile!.contentRevisionId,
+          ancestryKnown: true,
+          fingerprint: reservedDraftFingerprint,
+          snapshot: reservedDraftSnapshot,
+        },
+        { snapshot: "json-gzip" },
+      ),
+    );
+    await db.insert(schema.agentModerationReviews).values({
+      id: reservedDraftReviewId,
+      contentRevisionId: reservedDraftRevId,
+      status: "pending",
+      held: true,
+    });
+    await db.insert(schema.agentScreenings).values({
+      id: randomUUID(),
+      contentRevisionId: reservedDraftRevId,
+      policyVersion: SCREENING_POLICY_VERSION,
+      status: "completed",
+      recommendation: "no_concern",
+    });
+    await db
+      .update(schema.agentProfiles)
+      .set({ latestContentRevisionId: reservedDraftRevId })
+      .where(eq(schema.agentProfiles.id, novaProfile!.id));
+
+    // Case 2: Unpublished profile renamed to "Vex II" whose pending snapshot still requests "Vex".
+    const unpublished = await createOwnedAgentProfile(
+      db,
+      { userId: ownerId },
+      { name: "Vex II", personality: "Sharp tactician" },
+    );
+    const [vexProfile] = await db
+      .select()
+      .from(schema.agentProfiles)
+      .where(eq(schema.agentProfiles.id, unpublished.profile.id));
+    const vexReservedRevId = randomUUID();
+    const vexReservedReviewId = randomUUID();
+    const vexReservedSnapshot = {
+      ...contentSnapshot(vexProfile!),
+      name: "Vex",
+      assets: {},
+    };
+    await db.insert(schema.agentContentRevisions).values(
+      await storeFields(
+        {
+          id: vexReservedRevId,
+          agentProfileId: vexProfile!.id,
+          userId: ownerId,
+          competitiveRevisionId: vexProfile!.currentRevisionId,
+          parentRevisionId: vexProfile!.latestContentRevisionId,
+          ancestryKnown: true,
+          fingerprint: sha256StableJson(vexReservedSnapshot),
+          snapshot: vexReservedSnapshot,
+        },
+        { snapshot: "json-gzip" },
+      ),
+    );
+    await db.insert(schema.agentModerationReviews).values({
+      id: vexReservedReviewId,
+      contentRevisionId: vexReservedRevId,
+      status: "pending",
+      held: true,
+    });
+    await db.insert(schema.agentScreenings).values({
+      id: randomUUID(),
+      contentRevisionId: vexReservedRevId,
+      policyVersion: SCREENING_POLICY_VERSION,
+      status: "completed",
+      recommendation: "no_concern",
+    });
+    await db
+      .update(schema.agentProfiles)
+      .set({ latestContentRevisionId: vexReservedRevId })
+      .where(eq(schema.agentProfiles.id, vexProfile!.id));
+
+    // Reconciling screened agents must NOT throw or violate the reserved-name constraint.
+    await reconcileScreenedAgents(db);
+
+    const [novaAfter] = await db
+      .select()
+      .from(schema.agentProfiles)
+      .where(eq(schema.agentProfiles.id, novaProfile!.id));
+    expect(novaAfter?.name).toBe("Nova");
+    expect(novaAfter?.contentRevisionId).toBe(novaProfile!.contentRevisionId);
+
+    const [novaReview] = await db
+      .select()
+      .from(schema.agentModerationReviews)
+      .where(eq(schema.agentModerationReviews.id, reservedDraftReviewId));
+    expect(novaReview).toMatchObject({ status: "superseded", version: 1, held: true });
+
+    const [novaScreening] = await db
+      .select()
+      .from(schema.agentScreenings)
+      .where(eq(schema.agentScreenings.contentRevisionId, reservedDraftRevId));
+    expect(novaScreening?.failureCode).toBe("publication_reserved_name");
+
+    // Immutable historical snapshot must remain completely untouched.
+    const [storedNovaDraft] = await loadPayloads(
+      db
+        .select()
+        .from(schema.agentContentRevisions)
+        .where(eq(schema.agentContentRevisions.id, reservedDraftRevId)),
+    );
+    expect(storedNovaDraft?.snapshot.name).toBe("  Rune  ");
+    expect(storedNovaDraft?.fingerprint).toBe(reservedDraftFingerprint);
+
+    // Owner view surfaces a clear recovery message and stays held (unpublished stays withheld).
+    const novaOwnerView = await readOwnerContent(db, novaAfter!);
+    expect(novaOwnerView.reviewState).toBe("held");
+    expect(novaOwnerView.reviewMessage).toContain("reserved House name");
+    expect(novaOwnerView.submitted?.status).toBe("superseded");
+
+    const [vexAfter] = await db
+      .select()
+      .from(schema.agentProfiles)
+      .where(eq(schema.agentProfiles.id, vexProfile!.id));
+    expect(vexAfter?.name).toBe("Vex II");
+    expect(vexAfter?.contentRevisionId).toBeNull();
+    const vexOwnerView = await readOwnerContent(db, vexAfter!);
+    expect(vexOwnerView.availability).toBe("withheld");
+    expect(vexOwnerView.reviewState).toBe("held");
+    expect(vexOwnerView.reviewMessage).toContain("reserved House name");
+
+    // Submitting a follow-up edit with a non-reserved name publishes cleanly without ancestor blocks.
+    const recovered = await updateOwnedAgentProfile(
+      db,
+      { userId: ownerId },
+      novaProfile!.id,
+      { name: "Nova Prime", personality: "Updated draft personality" },
+    );
+    const recoveredRevId = recovered.receipt.contentRevisionId!;
+    await db
+      .update(schema.agentScreenings)
+      .set({ status: "completed", recommendation: "no_concern" })
+      .where(eq(schema.agentScreenings.contentRevisionId, recoveredRevId));
+    const publishResult = await publishScreenedAgent(db, recoveredRevId);
+    expect(publishResult?.profile.name).toBe("Nova Prime");
+    expect(publishResult?.profile.contentRevisionId).toBe(recoveredRevId);
   });
 
   test("converges after an earlier unique index was applied and then deferred", async () => {
@@ -337,10 +815,52 @@ async function createMigrationFixture(db: DrizzleDB, testSchema: string): Promis
       "user_id" text NOT NULL,
       "name" text NOT NULL,
       "current_revision_id" text,
+      "content_revision_id" text,
+      "latest_content_revision_id" text,
+      "moderation_version" integer NOT NULL DEFAULT 0,
+      "archived_at" text,
       "games_played" integer NOT NULL DEFAULT 0,
       "games_won" integer NOT NULL DEFAULT 0,
       "created_at" text NOT NULL,
       "updated_at" text NOT NULL
+    );
+    CREATE TABLE "${testSchema}"."agent_content_revisions" (
+      "id" text PRIMARY KEY,
+      "agent_profile_id" text NOT NULL,
+      "fingerprint" text NOT NULL
+    );
+    CREATE FUNCTION "${testSchema}".reject_revision_mutation()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+    BEGIN
+      RAISE EXCEPTION 'agent_content_revisions is immutable';
+    END $$;
+    CREATE TRIGGER agent_content_revisions_immutable
+      BEFORE UPDATE OR DELETE ON "${testSchema}"."agent_content_revisions"
+      FOR EACH ROW EXECUTE FUNCTION "${testSchema}".reject_revision_mutation();
+    CREATE TABLE "${testSchema}"."agent_moderation_reviews" (
+      "id" text PRIMARY KEY,
+      "content_revision_id" text NOT NULL,
+      "status" text NOT NULL DEFAULT 'pending',
+      "route" text NOT NULL DEFAULT 'ordinary',
+      "disposition" text NOT NULL DEFAULT 'allowed',
+      "version" integer NOT NULL DEFAULT 0,
+      "cycle" integer NOT NULL DEFAULT 1,
+      "flagged" boolean NOT NULL DEFAULT false,
+      "held" boolean NOT NULL DEFAULT false
+    );
+    CREATE TABLE "${testSchema}"."moderation_claims" (
+      "reviewer_id" text PRIMARY KEY,
+      "review_id" text NOT NULL
+    );
+    CREATE TABLE "${testSchema}"."agent_screenings" (
+      "id" text PRIMARY KEY,
+      "content_revision_id" text NOT NULL,
+      "policy_version" text NOT NULL,
+      "status" text NOT NULL DEFAULT 'pending',
+      "recommendation" text,
+      "failure_code" text
     );
     CREATE TABLE "${testSchema}"."games" (
       "id" text PRIMARY KEY,
@@ -386,6 +906,27 @@ async function applyRepairMigration(db: DrizzleDB, testSchema: string): Promise<
     .replaceAll('"agent_profiles"', `"${testSchema}"."agent_profiles"`)
     .replaceAll('"game_players"', `"${testSchema}"."game_players"`)
     .replaceAll('"games"', `"${testSchema}"."games"`);
+  const statements = scopedMigration
+    .split("--> statement-breakpoint")
+    .map((statement) => statement.trim())
+    .filter(Boolean);
+
+  await db.transaction(async (tx) => {
+    for (const statement of statements) {
+      await tx.execute(sql.raw(statement));
+    }
+  });
+}
+
+async function applyReservedNameSyncMigration(db: DrizzleDB, testSchema: string): Promise<void> {
+  const scopedMigration = (await Bun.file(SYNC_RESERVED_NAMES_PATH).text())
+    .replaceAll('"agent_profiles"', `"${testSchema}"."agent_profiles"`)
+    .replaceAll('"game_players"', `"${testSchema}"."game_players"`)
+    .replaceAll('"games"', `"${testSchema}"."games"`)
+    .replaceAll('"agent_content_revisions"', `"${testSchema}"."agent_content_revisions"`)
+    .replaceAll('"agent_moderation_reviews"', `"${testSchema}"."agent_moderation_reviews"`)
+    .replaceAll('"moderation_claims"', `"${testSchema}"."moderation_claims"`)
+    .replaceAll('"agent_screenings"', `"${testSchema}"."agent_screenings"`);
   const statements = scopedMigration
     .split("--> statement-breakpoint")
     .map((statement) => statement.trim())

@@ -79,6 +79,7 @@ const RELEASE_SAFE_BIGINT_WIDENING = new RegExp(
 // Pin the entire file so widening the cleanup requires a fresh policy review.
 const REVIEWED_CLAIM_CLEANUP_MIGRATIONS = new Map([
   ["0127_close_unscreened_superseded_reviews.sql", "f0c5773f1e0322f7bf5778e739e4a9d9454233adf9ee80b2701c6ba28e42f666"],
+  ["0214_sync_house_reserved_agent_names.sql", "69d8eaab7a6b0bbecfd0616c2a43c6c868fd0e114b3b50cbcda09d6a730228c3"],
 ]);
 
 // Pin each reviewed removal's entire SQL file so any edit or additional

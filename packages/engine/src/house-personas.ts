@@ -11,6 +11,7 @@ export const HOUSE_AGENT_NAMES = [
   "Lyra", "Kael", "Echo", "Sage", "Jace",
   "Nyx", "Orion", "Zara", "Riven", "Luna",
   "Thane", "Iris", "Cyrus", "Wren", "Dax",
+  "Rune", "Vex",
 ] as const;
 
 /** Curated from the bundled fictional portraits and their authored prompts.
