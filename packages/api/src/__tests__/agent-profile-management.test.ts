@@ -452,6 +452,61 @@ describe("agent profile management service", () => {
         supportedArchetypes: expect.arrayContaining(["diplomat", "martyr"]),
       },
     } satisfies Partial<AgentProfileManagementError>);
+
+    await insertAgent(db, {
+      id: "agent-update-broker-check",
+      userId: USER_A_ID,
+      name: "Silver Compass",
+      personality: "Measured and careful.",
+      personaKey: "observer",
+    });
+
+    await expect(updateOwnedAgent(db, {
+      userId: USER_A_ID,
+    }, {
+      agentId: "agent-update-broker-check",
+      archetype: "broker",
+    })).rejects.toMatchObject({
+      code: "invalid_archetype",
+      statusCode: 400,
+    } satisfies Partial<AgentProfileManagementError>);
+  });
+
+  test("rejects reserved House names Rune and Vex on create and update", async () => {
+    for (const reservedName of ["Rune", " rune ", "Vex", " VEX "]) {
+      await expect(createOwnedAgent(db, {
+        userId: USER_A_ID,
+      }, {
+        displayName: reservedName,
+        archetype: "strategic",
+        publicBiography: "A concise biography.",
+        strategyStyle: null,
+        personalityPrompt: "Attempting a reserved House cast name.",
+      })).rejects.toMatchObject({
+        code: "agent_name_taken",
+        statusCode: 409,
+      } satisfies Partial<AgentProfileManagementError>);
+    }
+
+    await insertAgent(db, {
+      id: "agent-reserved-rename-check",
+      userId: USER_A_ID,
+      name: "Open Horizon",
+      personality: "Calm and steady.",
+      personaKey: "diplomat",
+    });
+
+    for (const reservedName of ["Rune", "Vex"]) {
+      await expect(updateOwnedAgent(db, {
+        userId: USER_A_ID,
+      }, {
+        agentId: "agent-reserved-rename-check",
+        displayName: reservedName,
+      })).rejects.toMatchObject({
+        code: "agent_name_taken",
+        statusCode: 409,
+      } satisfies Partial<AgentProfileManagementError>);
+    }
   });
 });
 

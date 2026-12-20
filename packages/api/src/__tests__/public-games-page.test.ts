@@ -1,11 +1,21 @@
 import { expect, test } from "bun:test";
 import { eq, sql } from "drizzle-orm";
 import { DEFAULT_MODEL_CATALOG_ID } from "@influence/engine";
-import { schema } from "../db/index.js";
+import { schema, type DrizzleDB } from "../db/index.js";
 import { setupTestDB } from "./test-utils.js";
 import { createGameRoutes } from "../routes/games";
 import { createPublicGamesPageRoutes } from "../routes/public-games-page.js";
 import { encodePublicGamesCursor, decodePublicGamesCursor, type PublicGamesFilter } from "../services/public-games-page.js";
+import {
+  createMemoryPublicProjectionStore,
+  PROJECTION_KEYS,
+} from "../services/public-read-projections.js";
+import {
+  refreshPublicGamesCatalogSnapshot,
+  refreshPublicGamesCollectionSnapshots,
+} from "../services/public-game-projections.js";
+import { PROJECTION_HEADER } from "../lib/public-projection-http.js";
+import { DATABASE_STATE_HEADER } from "../middleware/database-wake.js";
 import { inspectReleaseMigrationFiles } from "../db/migrate.js";
 import path from "node:path";
 
@@ -57,8 +67,12 @@ test("direct library pages both kinds in status order with filters and stable cu
   expect(allIds).not.toContain("hidden"); expect(allIds).not.toContain("unlisted"); expect(allIds).not.toContain("invalid-jsonb");
   expect((await app.request(`/api/public-games/page?kind=werewolf&cursor=${encodeURIComponent(firstCursor!)}`)).status).toBe(400);
   expect((await app.request("/api/public-games/page?cursor=invalid")).status).toBe(400);
-  expect((await app.request("/api/public-games/page?limit=21")).status).toBe(400);
+  expect((await app.request("/api/public-games/page?limit=51")).status).toBe(400);
   expect((await app.request("/api/public-games/page?limit=0")).status).toBe(400);
+  expect((await app.request("/api/public-games/page?limit=01")).status).toBe(400);
+  expect((await app.request("/api/public-games/page?limit=abc")).status).toBe(400);
+  const largePage=await (await app.request("/api/public-games/page?limit=50")).json() as {items:unknown[];nextCursor:string|null};
+  expect(largePage.items).toHaveLength(50); expect(largePage.nextCursor).not.toBeNull();
   const shortPage=await (await app.request("/api/public-games/page?limit=8")).json() as {items:unknown[];nextCursor:string|null};
   expect(shortPage.items).toHaveLength(8); expect(shortPage.nextCursor).not.toBeNull();
   const wolf=await (await app.request("/api/public-games/page?kind=werewolf&status=waiting")).json() as {items:Array<{kind:string;game:{status:string}}>};
@@ -165,5 +179,96 @@ test("the signed-out shelf, search and recent games exclude even previously publ
     }
     const home = await createGameRoutes(db).request("/api/games/recently-finished");
     expect(await home.json()).toEqual([]);
+  }
+});
+
+test("projection-backed public-games/page advances cleanly across collection and catalog pages with limit=20 and limit=50", async () => {
+  const db = await setupTestDB();
+  const config = JSON.stringify({ visibility: "public", providerManifest: [{ catalogId: DEFAULT_MODEL_CATALOG_ID }] });
+  const seeded = Array.from({ length: 65 }, (_, i) => ({
+    id: `proj-game-${String(i).padStart(3, "0")}`,
+    slug: `proj-room-${String(i).padStart(3, "0")}`,
+    gameKind: i % 3 === 0 ? ("werewolf" as const) : ("influence" as const),
+    status: (["waiting", "completed", "completed", "completed", "cancelled"] as const)[i % 5]!,
+    seasonId: null,
+    trackType: "custom" as const,
+    config,
+    // Include timestamp ties across consecutive games to verify tie-breaker stability.
+    createdAt: new Date(Date.UTC(2026, 5, 1, 0, 0, Math.floor(i / 2))).toISOString(),
+    endedAt:
+      i % 5 >= 1 && i % 5 <= 3
+        ? i === 61
+          ? null
+          : new Date(Date.UTC(2026, 5, 2, 0, 0, Math.floor(i / 2))).toISOString()
+        : null,
+  }));
+  await db.insert(schema.games).values(seeded);
+
+  // Reference direct DB traversal (store disabled).
+  const directApp = createPublicGamesPageRoutes(db);
+  const directIds: string[] = [];
+  let directCursor: string | null = null;
+  do {
+    const params = new URLSearchParams({ kind: "all", status: "all", collection: "all", limit: "50" });
+    if (directCursor) params.set("cursor", directCursor);
+    const res = await directApp.request(`/api/public-games/page?${params}`);
+    expect(res.status).toBe(200);
+    const page = (await res.json()) as { items: Array<{ game: { id: string } }>; nextCursor: string | null };
+    directIds.push(...page.items.map((item) => item.game.id));
+    directCursor = page.nextCursor;
+  } while (directCursor);
+  expect(directIds).toHaveLength(65);
+  expect(new Set(directIds).size).toBe(65);
+
+  // Prime both canonical collections (`all-default.json`) and unified catalog (`catalog.json`).
+  const store = createMemoryPublicProjectionStore();
+  await refreshPublicGamesCollectionSnapshots(db, store, []);
+  await refreshPublicGamesCatalogSnapshot(db, store);
+  expect(store.keys()).toContain(PROJECTION_KEYS.gamesCollection("all-default"));
+  expect(store.keys()).toContain(PROJECTION_KEYS.gamesCatalog);
+
+  // Replace DB with a throwing proxy so every page read must stay 100% zero-DB.
+  const zeroDb = new Proxy(
+    {},
+    {
+      get(_target, prop) {
+        throw new Error(`Unexpected DB access on projection hit: ${String(prop)}`);
+      },
+    },
+  ) as DrizzleDB;
+  const cachedApp = createPublicGamesPageRoutes(zeroDb, { store });
+
+  for (const limit of [20, 50] as const) {
+    const seenIds: string[] = [];
+    let cursor: string | null = null;
+    let pages = 0;
+    do {
+      const params = new URLSearchParams({
+        kind: "all",
+        status: "all",
+        collection: "all",
+        limit: String(limit),
+      });
+      if (cursor) params.set("cursor", cursor);
+      const res = await cachedApp.request(`/api/public-games/page?${params}`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(res.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+      const page = (await res.json()) as {
+        items: Array<{ game: { id: string } }>;
+        nextCursor: string | null;
+      };
+      expect(page.items.length).toBeGreaterThan(0);
+      expect(page.items.length).toBeLessThanOrEqual(limit);
+      expect(page.nextCursor).not.toBe(cursor);
+      seenIds.push(...page.items.map((item) => item.game.id));
+      cursor = page.nextCursor;
+      pages++;
+    } while (cursor && pages < 10);
+
+    expect(cursor).toBeNull();
+    expect(pages).toBe(Math.ceil(65 / limit));
+    expect(seenIds).toEqual(directIds);
+    expect(new Set(seenIds).size).toBe(65);
   }
 });

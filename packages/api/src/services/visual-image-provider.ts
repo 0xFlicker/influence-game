@@ -150,7 +150,10 @@ export async function generateVisualImage(
 }
 
 export function googleImageFormat(
-  request: Pick<VisualImageRequest, "width" | "height" | "references" | "imageSize"> & { background?: "opaque" | "transparent" },
+  request: Pick<VisualImageRequest, "width" | "height" | "imageSize"> & {
+    references?: VisualImageRequest["references"];
+    background?: "opaque" | "transparent";
+  },
   model?: string,
 ): {
   type: "image";
@@ -159,7 +162,7 @@ export function googleImageFormat(
   mime_type?: "image/png";
   background?: "opaque" | "transparent";
 } {
-  const { width, height, references } = request;
+  const { width, height } = request;
   const image_size: "1K" | "2K" = request.imageSize ?? (width <= 1024 && height <= 1024 ? "1K" : "2K");
   const ratio = width / height;
   let aspect_ratio: string | undefined;
@@ -168,9 +171,10 @@ export function googleImageFormat(
   else if (Math.abs(ratio - 2 / 3) < 0.03) aspect_ratio = "2:3";
   else if (Math.abs(ratio - 3 / 2) < 0.03) aspect_ratio = "3:2";
   else if (Math.abs(ratio - 2) < 0.03) {
-    // 3072x1536 (2:1): omit aspect_ratio on edits so Gemini can match the 2:1
-    // assembly input; empty wide panoramas (0 refs) use 21:9 + cover.
-    aspect_ratio = references.length > 0 ? undefined : "21:9";
+    // 3072x1536 (2:1): Gemini has no 2:1 enum value; omitting aspect_ratio on
+    // multi-reference edits lets it drift to ~3:1+, so pin 21:9 for all wide
+    // panoramas and edits.
+    aspect_ratio = "21:9";
   } else if (Math.abs(ratio - 0.5) < 0.03) aspect_ratio = "9:16";
   else aspect_ratio = ratio > 1 ? "16:9" : "2:3";
   const nativeAlpha = model === "gemini-nano-banana-3";
@@ -356,16 +360,24 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
       closeAspect
       || (request.references.length === 0 && request.background === "opaque")
     );
-    // Contain preserves all people when aspect ratios diverge significantly.
+    const sameOrientation = sourceRatio !== null && (sourceRatio >= 1) === (targetRatio >= 1);
+    const preserveOpaqueAspect = provider === "google" && request.background === "opaque" && !useCover && sameOrientation;
     // Close aspect matches (<3%) and empty panoramas use cover to avoid border strips.
-    // Opaque-only transparent-destined renders pad with mid-grey (#808080) matching the
-    // cyclorama rather than dark #161616 bars so BiRefNet segmentation has clean edges.
+    // Opaque Google edits whose provider aspect ratio (e.g. 21:9 for 2:1 wide rooms)
+    // differs from the requested box use fit: "inside" so we neither crop contestants
+    // nor bake #161616 letterbox bars into the saved scene PNG.
+    // Transparent-destined renders pad with transparent alpha or mid-grey (#808080)
+    // matching the cyclorama so BiRefNet segmentation has clean edges.
     image = await sharp(source)
       .resize(request.width, request.height, {
-        fit: useCover ? "cover" : "contain",
-        background: request.background === "transparent"
-          ? (nativeAlpha ? { r: 0, g: 0, b: 0, alpha: 0 } : "#808080")
-          : "#161616",
+        fit: useCover ? "cover" : preserveOpaqueAspect ? "inside" : "contain",
+        ...(preserveOpaqueAspect
+          ? {}
+          : {
+              background: request.background === "transparent"
+                ? (nativeAlpha ? { r: 0, g: 0, b: 0, alpha: 0 } : "#808080")
+                : "#161616",
+            }),
       }).png().toBuffer();
   } catch (error) {
     // The provider completed its image response. Output validation cannot undo

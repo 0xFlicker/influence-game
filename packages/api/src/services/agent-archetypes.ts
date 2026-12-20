@@ -115,6 +115,48 @@ export const USER_SELECTABLE_AGENT_ARCHETYPES = [
   },
 ] as const satisfies readonly AgentArchetype[];
 
+export type HouseOnlyAgentArchetypeKey = "broker";
+export type AllAgentArchetypeKey = AgentArchetypeKey | HouseOnlyAgentArchetypeKey;
+
+export interface HouseAgentArchetype {
+  key: AllAgentArchetypeKey;
+  label: string;
+  description: string;
+  creationHint: string;
+  strategyHint: string;
+  houseOnly: boolean;
+}
+
+export const HOUSE_ONLY_AGENT_ARCHETYPES = [
+  {
+    key: "broker",
+    label: "Broker",
+    description: "Transactional power broker who trades information and favors.",
+    creationHint: "House-only archetype (Vex); not selectable for user-created agent profiles.",
+    strategyHint: "Build indispensability through information flow, keep a mental ledger of debts and favors, and never fully commit to any alliance.",
+  },
+] as const satisfies readonly {
+  key: HouseOnlyAgentArchetypeKey;
+  label: string;
+  description: string;
+  creationHint: string;
+  strategyHint: string;
+}[];
+
+export const ALL_AGENT_ARCHETYPES: readonly HouseAgentArchetype[] = [
+  ...USER_SELECTABLE_AGENT_ARCHETYPES.map((archetype) => ({
+    ...archetype,
+    houseOnly: false,
+  })),
+  ...HOUSE_ONLY_AGENT_ARCHETYPES.map((archetype) => ({
+    ...archetype,
+    houseOnly: true,
+  })),
+];
+
+export const ALL_AGENT_ARCHETYPE_KEYS =
+  ALL_AGENT_ARCHETYPES.map((archetype) => archetype.key) as AllAgentArchetypeKey[];
+
 const USER_SELECTABLE_AGENT_ARCHETYPE_KEY_SET = new Set<string>(
   USER_SELECTABLE_AGENT_ARCHETYPES.map((archetype) => archetype.key),
 );

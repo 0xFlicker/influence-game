@@ -278,22 +278,21 @@ describe("atomic game owner claim and roster freeze", () => {
 
   test("startup teardown commits even when the waiting roster needs profile repair", async () => {
     const fixture = await createRatedWaitingFixture();
-    // Vex is a canonical House identity outside the existing reserved-name list.
-    // A profile can adopt that name after the game freezes, then conflict when
-    // startup teardown tries to reconcile the current profile into waiting seats.
-    await fixture.db.update(schema.gamePlayers).set({
-      persona: JSON.stringify({ name: "House Quartz", personality: "broker", personaKey: "broker" }),
-    }).where(eq(schema.gamePlayers.id, "house-a"));
     const owner = await acquireGameRunOwner(fixture.db, fixture.gameId);
     expect(owner.ok).toBeTrue();
     if (!owner.ok) throw new Error(owner.error);
     const frozenSeat = await ownedSeatFor(fixture.db, fixture.gameId, fixture.profileA.id);
 
+    // Simulate a legacy unowned seat colliding with a non-reserved name that
+    // the owned profile adopts while the game is frozen.
+    await fixture.db.update(schema.gamePlayers).set({
+      persona: JSON.stringify({ name: "House Quartz", personality: "broker", personaKey: "broker" }),
+    }).where(eq(schema.gamePlayers.id, "house-a"));
     await updateOwnedAgentProfile(
       fixture.db,
       { userId: fixture.ownerA },
       fixture.profileA.id,
-      { name: "Vex" },
+      { name: "House Quartz" },
     );
     const cleanup = await markOwnerStartupFailed(
       fixture.db,

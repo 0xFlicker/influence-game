@@ -77,15 +77,35 @@ function withWerewolfAvatarUrls(gameId: string, cursor: number, players: Werewol
   }));
 }
 
+export interface HouseGameResultsAccessOptions {
+  /** Allow active producers to inspect hidden ordinary games. Non-producers must never pass true. */
+  includeHidden?: boolean;
+}
+
 /** Shared read boundary; game-specific projections own outcome semantics. */
-export async function readHouseGameResults(db: DrizzleDB, idOrSlug: string) {
-  return db.transaction(tx => readHouseGameResultsInTransaction(tx, idOrSlug), { isolationLevel: "repeatable read", accessMode: "read only" });
+export async function readHouseGameResults(
+  db: DrizzleDB,
+  idOrSlug: string,
+  options?: HouseGameResultsAccessOptions,
+) {
+  return db.transaction(
+    (tx) => readHouseGameResultsInTransaction(tx, idOrSlug, undefined, options),
+    { isolationLevel: "repeatable read", accessMode: "read only" },
+  );
 }
 
 /** Reuse a caller-owned snapshot when composing several House reads. */
-export async function readHouseGameResultsInTransaction(tx: ResultsTx, idOrSlug: string, episode?: EpisodePresentation) {
+export async function readHouseGameResultsInTransaction(
+  tx: ResultsTx,
+  idOrSlug: string,
+  episode?: EpisodePresentation,
+  options?: HouseGameResultsAccessOptions,
+) {
   const [game] = await tx.select().from(schema.games).where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug))).limit(1);
-  if (!game || !isViewerGame(game)) return { ok: false as const, status: "not_found" as const, error: "Game not found" };
+  const includeHidden = options?.includeHidden === true;
+  if (!game || !isViewerGame(includeHidden ? { ...game, hiddenAt: null } : game)) {
+    return { ok: false as const, status: "not_found" as const, error: "Game not found" };
+  }
   if (game.gameKind === "influence") {
     const result = await getCompletedGameResults(tx, game.id, game);
     return result.ok ? { ...result, gameKind: "influence" as const } : result;

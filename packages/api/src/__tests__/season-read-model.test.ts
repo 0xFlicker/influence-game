@@ -6,6 +6,9 @@ import { eq } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { createAcceptedTestProfile as createOwnedAgentProfile } from "./test-utils.js";
 import {
+  PUBLIC_SEASON_GAME_PAGE_SIZE,
+  PUBLIC_SEASON_GAMES_MAX_LIMIT,
+  encodePublicSeasonGamesCursor,
   getPublicSeasonGames,
   exportOwnedSeasonReceipts,
   getOwnedAgentSeasonAnalysis,
@@ -14,6 +17,13 @@ import {
   getPublicSeasonDashboard,
   getPublicGameCompetitionReceipts,
 } from "../services/season-read-model.js";
+import {
+  createMemoryPublicProjectionStore,
+  PROJECTION_KEYS,
+  readPublicSeasonBundleSnapshot,
+} from "../services/public-read-projections.js";
+import { PROJECTION_HEADER } from "../lib/public-projection-http.js";
+import { DATABASE_STATE_HEADER } from "../middleware/database-wake.js";
 import {
   closeSeason,
   createSeason,
@@ -322,6 +332,168 @@ describe("season read model", () => {
     assertNoHiddenCompetitionEvidence(rest);
     assertNoHiddenCompetitionEvidence(mcp);
     assertNoHiddenCompetitionEvidence(JSON.parse(jsonExport!.body));
+  });
+
+  test("paginates /api/seasons/:slug/games past 24 games without truncation and supports limit up to 100", async () => {
+    const db = await setupTestDB();
+    const owner = await insertUser(db, "Pagination owner");
+    await db.insert(schema.seasons).values([
+      { id: "season-big", slug: "season-big", name: "Big Season", status: "final", createdById: owner },
+      { id: "season-other", slug: "season-other", name: "Other Season", status: "active", createdById: owner },
+    ]);
+    const totalGames = 85;
+    const seeded = Array.from({ length: totalGames }, (_, i) => ({
+      id: `s-game-${String(i).padStart(3, "0")}`,
+      slug: `s-room-${String(i).padStart(3, "0")}`,
+      seasonId: "season-big",
+      gameKind: "influence" as const,
+      status:
+        i < 2
+          ? ("in_progress" as const)
+          : i < 80
+            ? ("completed" as const)
+            : i < 83
+              ? ("waiting" as const)
+              : ("cancelled" as const),
+      config: "{}",
+      // Include timestamp ties to prove deterministic (rank, createdAt, id) cursor seeking.
+      createdAt: new Date(Date.UTC(2026, 6, 1, 0, 0, Math.floor(i / 2))).toISOString(),
+      startedAt: i < 80 ? new Date(Date.UTC(2026, 6, 1, 0, 5, Math.floor(i / 2))).toISOString() : null,
+      endedAt: i >= 2 && i < 80 ? new Date(Date.UTC(2026, 6, 1, 0, 30, Math.floor(i / 2))).toISOString() : null,
+    }));
+    await db.insert(schema.games).values([
+      ...seeded,
+      {
+        id: "s-game-hidden",
+        slug: "s-game-hidden",
+        seasonId: "season-big",
+        gameKind: "influence",
+        status: "completed",
+        config: "{}",
+        hiddenAt: "2026-07-02T00:00:00.000Z",
+      },
+      {
+        id: "s-game-other-season",
+        slug: "s-game-other-season",
+        seasonId: "season-other",
+        gameKind: "influence",
+        status: "completed",
+        config: "{}",
+      },
+    ]);
+
+    const store = createMemoryPublicProjectionStore();
+    const app = createSeasonRoutes(db, { store });
+
+    // 1. Default page returns 24 games + non-null nextCursor; walking cursors retrieves all 85 with 0 duplicates.
+    const defaultWalkIds: string[] = [];
+    let cursor: string | null = null;
+    let pages = 0;
+    do {
+      const url = cursor
+        ? `/api/seasons/season-big/games?cursor=${encodeURIComponent(cursor)}`
+        : "/api/seasons/season-big/games";
+      const res = await app.request(url);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        seasonId: string;
+        games: Array<{ id: string }>;
+        nextCursor: string | null;
+      };
+      expect(body.seasonId).toBe("season-big");
+      expect(body.games.length).toBeGreaterThan(0);
+      expect(body.games.length).toBeLessThanOrEqual(PUBLIC_SEASON_GAME_PAGE_SIZE);
+      expect(body.nextCursor).not.toBe(cursor);
+      defaultWalkIds.push(...body.games.map((game) => game.id));
+      cursor = body.nextCursor;
+      pages++;
+    } while (cursor && pages < 10);
+
+    expect(cursor).toBeNull();
+    expect(pages).toBe(Math.ceil(totalGames / PUBLIC_SEASON_GAME_PAGE_SIZE));
+    expect(defaultWalkIds).toHaveLength(totalGames);
+    expect(new Set(defaultWalkIds).size).toBe(totalGames);
+    expect(defaultWalkIds).not.toContain("s-game-hidden");
+    expect(defaultWalkIds).not.toContain("s-game-other-season");
+
+    // 2. Single request with ?limit=100 retrieves all 85 games without silent 24-game cap.
+    const allRes = await app.request(`/api/seasons/season-big/games?limit=${PUBLIC_SEASON_GAMES_MAX_LIMIT}`);
+    expect(allRes.status).toBe(200);
+    const allBody = (await allRes.json()) as {
+      seasonId: string;
+      games: Array<{ id: string }>;
+      nextCursor: string | null;
+    };
+    expect(allBody.games.map((game) => game.id)).toEqual(defaultWalkIds);
+    expect(allBody.nextCursor).toBeNull();
+
+    // 3. Multi-page walk with custom limit=30 produces exact same order across 3 pages.
+    const customWalkIds: string[] = [];
+    cursor = null;
+    pages = 0;
+    do {
+      const params = new URLSearchParams({ limit: "30" });
+      if (cursor) params.set("cursor", cursor);
+      const res = await app.request(`/api/seasons/season-big/games?${params}`);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { games: Array<{ id: string }>; nextCursor: string | null };
+      customWalkIds.push(...body.games.map((game) => game.id));
+      cursor = body.nextCursor;
+      pages++;
+    } while (cursor && pages < 10);
+    expect(pages).toBe(3);
+    expect(customWalkIds).toEqual(defaultWalkIds);
+
+    // 4. Cached default first page serves from S3 bundle with 0 DB queries and preserves nextCursor.
+    const zeroDb = new Proxy(
+      {},
+      {
+        get(_target, prop) {
+          throw new Error(`Unexpected DB access: ${String(prop)}`);
+        },
+      },
+    ) as DrizzleDB;
+    const cachedApp = createSeasonRoutes(zeroDb, { store });
+    const hitRes = await cachedApp.request("/api/seasons/season-big/games");
+    expect(hitRes.status).toBe(200);
+    expect(hitRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(hitRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    const hitBody = (await hitRes.json()) as { games: Array<{ id: string }>; nextCursor: string | null };
+    expect(hitBody.games).toHaveLength(PUBLIC_SEASON_GAME_PAGE_SIZE);
+    expect(hitBody.nextCursor).toBeTruthy();
+
+    // 5. Legacy S3 bundle missing gamesNextCursor with 24 rows falls back to DB instead of silently truncating.
+    const bundleKey = PROJECTION_KEYS.seasonBundleBySlug("season-big");
+    const existingBundle = await readPublicSeasonBundleSnapshot(db, "season-big", { store });
+    const legacySnapshot = { ...existingBundle.data };
+    delete legacySnapshot.gamesNextCursor;
+    await store.put(bundleKey, JSON.stringify(legacySnapshot));
+    const legacyRes = await app.request("/api/seasons/season-big/games");
+    expect(legacyRes.status).toBe(200);
+    expect(legacyRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+    const legacyBody = (await legacyRes.json()) as { games: Array<{ id: string }>; nextCursor: string | null };
+    expect(legacyBody.games).toHaveLength(PUBLIC_SEASON_GAME_PAGE_SIZE);
+    expect(legacyBody.nextCursor).toBeTruthy();
+
+    // 6. Invalid queries and cross-season cursors fail closed with HTTP 400.
+    const otherSeasonCursor = encodePublicSeasonGamesCursor("season-other", {
+      rank: 1,
+      createdAt: "2026-07-01T00:00:00.000Z",
+      id: "s-game-other-season",
+    });
+    for (const badPath of [
+      "/api/seasons/season-big/games?limit=0",
+      "/api/seasons/season-big/games?limit=101",
+      "/api/seasons/season-big/games?limit=200",
+      "/api/seasons/season-big/games?limit=abc",
+      "/api/seasons/season-big/games?cursor=not-valid-base64",
+      `/api/seasons/season-big/games?cursor=${encodeURIComponent(otherSeasonCursor)}`,
+      "/api/seasons/season-big/games?offset=24",
+    ]) {
+      const badRes = await app.request(badPath);
+      expect(badRes.status).toBe(400);
+    }
+    expect((await app.request("/api/seasons/nonexistent-season/games?limit=50")).status).toBe(404);
   });
 });
 

@@ -150,10 +150,17 @@ test("dispatches Google Nano Banana Interactions requests with aspect/size mappi
   const single = await generateVisualImage({ ...request, width: 1536, height: 864, references: [webpRef], imageModel: "google:gemini-nano-banana-2.1" }, journal);
   const singleMeta = await sharp(single.image).metadata();
   expect([singleMeta.format, singleMeta.width, singleMeta.height]).toEqual(["png", 1536, 864]);
-  // 2:1 harmonization edit omits aspect_ratio so Gemini can inherit the assembly ratio
-  await generateVisualImage({ ...request, operation: "edit", width: 3072, height: 1536, references: [ref], imageModel: "google:gemini-3-pro-image" }, journal);
-  // 2:1 empty panorama uses 21:9
-  await generateVisualImage({ ...request, operation: "create", width: 3072, height: 1536, references: [], imageModel: "google:gemini-nano-banana-2.1" }, journal);
+  // 2:1 harmonization edit pins 21:9 so Gemini cannot drift to ultra-wide ratios
+  const edit = await generateVisualImage({ ...request, operation: "edit", width: 3072, height: 1536, references: [ref], imageModel: "google:gemini-3-pro-image" }, journal);
+  const editMeta = await sharp(edit.image).metadata();
+  expect([editMeta.format, editMeta.width, editMeta.height]).toEqual(["png", 2752, 1536]);
+  // 2:1 empty panorama uses 21:9 + cover to fill exact 3072x1536
+  const emptyPanorama = await generateVisualImage({ ...request, operation: "create", width: 3072, height: 1536, references: [], imageModel: "google:gemini-nano-banana-2.1" }, journal);
+  const emptyMeta = await sharp(emptyPanorama.image).metadata();
+  expect([emptyMeta.format, emptyMeta.width, emptyMeta.height]).toEqual(["png", 3072, 1536]);
+  const emptyEdge = await sharp(emptyPanorama.image).raw().toBuffer({ resolveWithObject: true });
+  expect(emptyEdge.data[0]).toBeGreaterThan(50);
+  expect(emptyEdge.data[2]).toBeGreaterThan(110);
 
   expect(seen.map(call => call.url)).toEqual([
     "https://generativelanguage.googleapis.com/v1/interactions",
@@ -192,12 +199,77 @@ test("dispatches Google Nano Banana Interactions requests with aspect/size mappi
         ],
       },
     ],
-    response_format: { type: "image", image_size: "2K" },
+    response_format: { type: "image", image_size: "2K", aspect_ratio: "21:9" },
   });
   expect(seen[1]!.body.response_format).not.toHaveProperty("mime_type");
   expect(seen[1]!.body.response_format).not.toHaveProperty("delivery");
-  expect(seen[1]!.body.response_format).not.toHaveProperty("aspect_ratio");
   expect(seen[2]!.body.response_format).toMatchObject({ aspect_ratio: "21:9", image_size: "2K" });
+});
+
+test("Google opaque wide edits pin 21:9 and preserve natural aspect without baking #161616 letterbox bars", async () => {
+  const seen: Array<Record<string, unknown>> = [];
+  const panorama21x9 = (await sharp({ create: { width: 2688, height: 1152, channels: 3, background: "#c8b89a" } }).png().toBuffer()).toString("base64");
+  const ref = Buffer.from(png, "base64");
+  globalThis.fetch = Object.assign(async (_url: unknown, init?: RequestInit) => {
+    seen.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+    return googleSuccess(panorama21x9);
+  }, { preconnect: originalFetch.preconnect });
+
+  const result = await generateVisualImage({
+    operation: "edit",
+    background: "opaque",
+    prompt: "Harmonize wide lobby panels",
+    width: 3072,
+    height: 1536,
+    references: [ref],
+  }, journal);
+
+  expect(seen[0]?.response_format).toMatchObject({
+    type: "image",
+    image_size: "2K",
+    aspect_ratio: "21:9",
+  });
+  const meta = await sharp(result.image).metadata();
+  expect([meta.width, meta.height]).toEqual([3072, 1317]);
+  const { data, info } = await sharp(result.image).raw().toBuffer({ resolveWithObject: true });
+  // Top row must contain scene pixels (#c8b89a), never #161616 letterbox bars.
+  expect([data[0], data[1], data[2]]).toEqual([0xc8, 0xb8, 0x9a]);
+  const bottomOffset = ((info.height - 1) * info.width) * info.channels;
+  expect([data[bottomOffset], data[bottomOffset + 1], data[bottomOffset + 2]]).toEqual([0xc8, 0xb8, 0x9a]);
+
+  // Referenced 768x1536 (1:2) portrait panel receiving 9:16 preserves natural aspect without #161616 bars.
+  const panel9x16 = (await sharp({ create: { width: 1152, height: 2048, channels: 3, background: "#7799bb" } }).png().toBuffer()).toString("base64");
+  globalThis.fetch = Object.assign(async () => googleSuccess(panel9x16), { preconnect: originalFetch.preconnect });
+  const portraitPanel = await generateVisualImage({
+    operation: "create",
+    background: "opaque",
+    prompt: "Populate narrow room panel",
+    width: 768,
+    height: 1536,
+    references: [ref],
+  }, journal);
+  const panelMeta = await sharp(portraitPanel.image).metadata();
+  expect([panelMeta.width, panelMeta.height]).toEqual([768, 1365]);
+  const panelRaw = await sharp(portraitPanel.image).raw().toBuffer({ resolveWithObject: true });
+  expect([panelRaw.data[0], panelRaw.data[1], panelRaw.data[2]]).toEqual([0x77, 0x99, 0xbb]);
+  const panelBottom = ((panelRaw.info.height - 1) * panelRaw.info.width) * panelRaw.info.channels;
+  expect([panelRaw.data[panelBottom], panelRaw.data[panelBottom + 1], panelRaw.data[panelBottom + 2]]).toEqual([0x77, 0x99, 0xbb]);
+
+  // Opposite-orientation response (portrait returned for landscape) still uses contain into the requested box.
+  const portraitMismatch = (await sharp({ create: { width: 512, height: 864, channels: 3, background: "#55aa77" } }).png().toBuffer()).toString("base64");
+  globalThis.fetch = Object.assign(async () => googleSuccess(portraitMismatch), { preconnect: originalFetch.preconnect });
+  const mismatched = await generateVisualImage({
+    operation: "edit",
+    background: "opaque",
+    prompt: "Landscape scene",
+    width: 1536,
+    height: 864,
+    references: [ref],
+  }, journal);
+  const mismatchMeta = await sharp(mismatched.image).metadata();
+  expect([mismatchMeta.width, mismatchMeta.height]).toEqual([1536, 864]);
+  const mismatchRaw = await sharp(mismatched.image).raw().toBuffer({ resolveWithObject: true });
+  expect([mismatchRaw.data[0], mismatchRaw.data[1], mismatchRaw.data[2]]).toEqual([0x16, 0x16, 0x16]);
 });
 
 test("Google primary falls back to OpenAI on 503/429 and strips base64 from incomplete error evidence", async () => {

@@ -78,6 +78,19 @@ export interface BackfillGameCostResult {
   diagnostics: string[];
 }
 
+export type GameTotalCostSource = "ledger" | "legacy_token_usage" | "none";
+
+export interface LegacyTokenUsageCostSummary {
+  promptTokens: number;
+  cachedTokens: number;
+  completionTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  estimatedCostMicrousd: number;
+  estimatedCostUsd: number;
+  finishedAt?: string;
+}
+
 export interface AdminGameCostSummary {
   callCount: number;
   failedCallCount: number;
@@ -89,6 +102,9 @@ export interface AdminGameCostSummary {
   totalTokens: number;
   actualCostMicrousd: number;
   estimatedCostMicrousd: number;
+  totalCostMicrousd: number;
+  totalCostUsd: number;
+  costSource: GameTotalCostSource;
   costCurrency: string;
   costSourceCounts: Record<string, number>;
   captureSourceCounts: Record<string, number>;
@@ -99,6 +115,7 @@ export interface AdminGameCostSummary {
 
 export interface AdminGameCostDetail extends AdminGameCostSummary {
   gameId: string;
+  legacyTokenUsage?: LegacyTokenUsageCostSummary;
   ownerEpochBreakdowns: Array<{
     ownerEpoch: string;
     summary: AdminGameCostSummary;
@@ -525,6 +542,47 @@ function callStatusForFinishReason(finishReason: string | null | undefined): Spe
   return "unknown";
 }
 
+export function microusdToUsd(microusd: number): number {
+  return Math.round(microusd) / 1_000_000;
+}
+
+export function ledgerCostSourceFor(
+  summary: Pick<AdminGameCostSummary, "callCount" | "actualCostMicrousd" | "estimatedCostMicrousd" | "unpricedCallCount">,
+): "ledger" | "none" {
+  if (summary.callCount <= 0) return "none";
+  if (summary.actualCostMicrousd > 0 || summary.estimatedCostMicrousd > 0) return "ledger";
+  return summary.unpricedCallCount < summary.callCount ? "ledger" : "none";
+}
+
+export function parseLegacyTokenUsageSummary(
+  tokenUsageRaw: string | null | undefined,
+  finishedAt?: string | null,
+): LegacyTokenUsageCostSummary | null {
+  if (!tokenUsageRaw) return null;
+  const snapshot = parseTokenUsageSnapshot(tokenUsageRaw);
+  if (!snapshot) return null;
+  const estimatedCostValue = finiteNumber(snapshot.estimatedCost);
+  if (estimatedCostValue === undefined || estimatedCostValue < 0) return null;
+  const estimatedCostMicrousd = Math.max(0, Math.round(estimatedCostValue * 1_000_000));
+  const promptTokens = integerish(snapshot.promptTokens) ?? 0;
+  const cachedTokens = integerish(snapshot.cachedTokens) ?? 0;
+  const totalTokensRaw = integerish(snapshot.totalTokens);
+  const completionTokens = integerish(snapshot.completionTokens)
+    ?? (totalTokensRaw !== undefined ? Math.max(0, totalTokensRaw - promptTokens) : 0);
+  const reasoningTokens = integerish(snapshot.reasoningTokens) ?? 0;
+  const totalTokens = totalTokensRaw ?? (promptTokens + completionTokens);
+  return {
+    promptTokens,
+    cachedTokens,
+    completionTokens,
+    reasoningTokens,
+    totalTokens,
+    estimatedCostMicrousd,
+    estimatedCostUsd: microusdToUsd(estimatedCostMicrousd),
+    ...(finishedAt ? { finishedAt } : {}),
+  };
+}
+
 function emptySummary(): AdminGameCostSummary {
   return {
     callCount: 0,
@@ -537,6 +595,9 @@ function emptySummary(): AdminGameCostSummary {
     totalTokens: 0,
     actualCostMicrousd: 0,
     estimatedCostMicrousd: 0,
+    totalCostMicrousd: 0,
+    totalCostUsd: 0,
+    costSource: "none",
     costCurrency: "USD",
     costSourceCounts: {},
     captureSourceCounts: {},
@@ -623,6 +684,9 @@ function summaryFromEntries(entries: SpendRow[]): AdminGameCostSummary & { break
   summary.costSourceCounts = costSourceCounts;
   summary.captureSourceCounts = captureSourceCounts;
   summary.providerNativeTotals = providerNativeTotals;
+  summary.totalCostMicrousd = summary.actualCostMicrousd + summary.estimatedCostMicrousd;
+  summary.totalCostUsd = microusdToUsd(summary.totalCostMicrousd);
+  summary.costSource = ledgerCostSourceFor(summary);
   summary.state = costStateFor(summary);
   return { ...summary, breakdowns };
 }
@@ -1255,6 +1319,7 @@ export async function getGameCostSummaryMap(
     ));
   const map = new Map<string, AdminGameCostSummary>();
   for (const row of rows) {
+    const totalCostMicrousd = row.actualCostMicrousd + row.estimatedCostMicrousd;
     map.set(row.gameId, {
       callCount: row.callCount,
       failedCallCount: row.failedCallCount,
@@ -1266,6 +1331,9 @@ export async function getGameCostSummaryMap(
       totalTokens: row.totalTokens,
       actualCostMicrousd: row.actualCostMicrousd,
       estimatedCostMicrousd: row.estimatedCostMicrousd,
+      totalCostMicrousd,
+      totalCostUsd: microusdToUsd(totalCostMicrousd),
+      costSource: ledgerCostSourceFor(row),
       costCurrency: "USD",
       costSourceCounts: recordOfNumbers(row.costSourceCounts),
       captureSourceCounts: recordOfNumbers(row.captureSourceCounts),
@@ -1292,6 +1360,27 @@ export async function getGameCostDetail(
     .from(schema.gameProviderSpendEntries)
     .where(eq(schema.gameProviderSpendEntries.gameId, game.id));
   const gameSummary = summaryFromEntries(entries);
+  let legacyTokenUsage: LegacyTokenUsageCostSummary | undefined;
+  if (gameSummary.state === "no_calls") {
+    const [legacyResult] = await db
+      .select({
+        tokenUsage: schema.gameResults.tokenUsage,
+        finishedAt: schema.gameResults.finishedAt,
+      })
+      .from(schema.gameResults)
+      .where(eq(schema.gameResults.gameId, game.id))
+      .limit(1);
+    const parsedLegacy = parseLegacyTokenUsageSummary(
+      legacyResult?.tokenUsage,
+      legacyResult?.finishedAt,
+    );
+    if (parsedLegacy) {
+      legacyTokenUsage = parsedLegacy;
+      gameSummary.totalCostMicrousd = parsedLegacy.estimatedCostMicrousd;
+      gameSummary.totalCostUsd = parsedLegacy.estimatedCostUsd;
+      gameSummary.costSource = "legacy_token_usage";
+    }
+  }
   const ownerEpochBreakdowns = [...new Set(entries.map((entry) => entry.ownerEpoch).filter((value): value is string => Boolean(value)))]
     .map((ownerEpoch) => {
       const { breakdowns: _breakdowns, ...summary } =
@@ -1327,6 +1416,7 @@ export async function getGameCostDetail(
     detail: {
       ...gameSummary,
       gameId: game.id,
+      ...(legacyTokenUsage ? { legacyTokenUsage } : {}),
       ownerEpochBreakdowns,
       breakdowns: gameSummary.breakdowns,
       expensiveCalls,

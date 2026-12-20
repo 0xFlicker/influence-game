@@ -15,18 +15,23 @@ import {
   respondWithPublicProjection,
 } from "../lib/public-projection-http.js";
 
+export const PUBLIC_GAMES_PAGE_DEFAULT_LIMIT = 20;
+export const PUBLIC_GAMES_PAGE_MAX_LIMIT = 50;
+
 const fields = new Set(["kind","status","collection","season","category","excludeSeason","limit","cursor"]);
 export function parsePublicGamesPageQuery(query: URLSearchParams): { filter: PublicGamesFilter; cursor: string | null; limit: number } {
   for (const key of query.keys()) if (!fields.has(key) || query.getAll(key).length!==1) throw new Error("Invalid query");
   const kind=query.get("kind")??"all", status=query.get("status")??"all", collection=query.get("collection")??"all";
   const season=query.get("season"), category=query.get("category")??"all", excludeSeason=query.get("excludeSeason"), cursor=query.get("cursor");
-  const rawLimit=query.get("limit")??"20";
-  if (!/^(?:[1-9]|1[0-9]|20)$/.test(rawLimit)) throw new Error("Invalid query");
+  const rawLimit=query.get("limit")??String(PUBLIC_GAMES_PAGE_DEFAULT_LIMIT);
+  if (!/^[1-9][0-9]*$/.test(rawLimit)) throw new Error("Invalid query");
+  const limit=Number(rawLimit);
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > PUBLIC_GAMES_PAGE_MAX_LIMIT) throw new Error("Invalid query");
   if (!["all","influence","werewolf"].includes(kind) || !["all","waiting","in_progress","suspended","completed","cancelled","nonwaiting"].includes(status) || !["all","public","season"].includes(collection)) throw new Error("Invalid query");
   if ((collection==="season")!==Boolean(season) || (season && (Buffer.byteLength(season)>512 || season.includes("\0"))) || (excludeSeason!==null && (!excludeSeason || Buffer.byteLength(excludeSeason)>512 || excludeSeason.includes("\0")))) throw new Error("Invalid query");
   if (!["all","free","custom"].includes(category) && (!category.startsWith("season:") || category.length===7 || Buffer.byteLength(category)>519 || category.includes("\0"))) throw new Error("Invalid query");
   if (cursor!==null && (!cursor || cursor.length>8192)) throw new Error("Invalid query");
-  return { filter: {kind:kind as PublicGamesFilter["kind"],status:status as PublicGamesFilter["status"],collection:collection as PublicGamesFilter["collection"],season,category:category as PublicGamesFilter["category"],excludeSeason},cursor,limit:Number(rawLimit) };
+  return { filter: {kind:kind as PublicGamesFilter["kind"],status:status as PublicGamesFilter["status"],collection:collection as PublicGamesFilter["collection"],season,category:category as PublicGamesFilter["category"],excludeSeason},cursor,limit };
 }
 
 type Selected = { game: typeof schema.games.$inferSelect; rank: number; time: string | null };
