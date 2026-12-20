@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { defaultCompetitionBackgroundId } from "@influence/engine/competitions/backgrounds";
 import { schema, type DrizzleDB } from "../db/index.js";
@@ -636,8 +636,8 @@ describe("Puzzler agentic build harness controls, telemetry, WIP resume, and rea
         },
       });
 
-      let signalLocked!: () => void;
-      const runtimeLocked = new Promise<void>((resolve) => {
+      let signalLocked!: (pid: number) => void;
+      const runtimeLocked = new Promise<number>((resolve) => {
         signalLocked = resolve;
       });
       let releaseLock!: () => void;
@@ -645,30 +645,60 @@ describe("Puzzler agentic build harness controls, telemetry, WIP resume, and rea
         releaseLock = resolve;
       });
       const lockHolder = db.transaction(async (tx) => {
-        await tx
-          .select({ buildId: schema.competitionBuildRuntime.buildId })
+        const [lockedRow] = await tx
+          .select({
+            buildId: schema.competitionBuildRuntime.buildId,
+            pid: sql<number>`pg_backend_pid()::int`,
+          })
           .from(schema.competitionBuildRuntime)
           .where(eq(schema.competitionBuildRuntime.buildId, created.id))
           .for("update");
-        signalLocked();
+        signalLocked(lockedRow!.pid);
         await Promise.race([lockReleased, new Promise((resolve) => setTimeout(resolve, 5_000))]);
       });
 
-      await runtimeLocked;
-      const continuePromise = applyBuildControl(db, op.userId, created.id, {
-        action: "continue",
-        maxBuildCostUsd: 8,
-        steeringNote: "Raise budget and tighten scoring labels.",
-      });
-      await new Promise((resolve) => setTimeout(resolve, 80));
+      let continuePromise: ReturnType<typeof applyBuildControl> | undefined;
+      try {
+        const holderPid = await runtimeLocked;
+        let continueSettled = false;
+        continuePromise = applyBuildControl(db, op.userId, created.id, {
+          action: "continue",
+          maxBuildCostUsd: 8,
+          steeringNote: "Raise budget and tighten scoring labels.",
+        });
+        void continuePromise.then(
+          () => { continueSettled = true; },
+          () => { continueSettled = true; },
+        );
 
-      const [rowWhileRuntimeLocked] = await db.select().from(builds).where(eq(builds.id, created.id));
-      expect(rowWhileRuntimeLocked?.stage).toBe("needs_revision");
-      expect(wakeups).toBe(0);
+        let blockedOnRuntime = false;
+        const deadline = Date.now() + 4_000;
+        while (Date.now() < deadline && !continueSettled) {
+          const blockedRows = [
+            ...(await db.execute(sql`
+              SELECT pid FROM pg_stat_activity
+              WHERE ${holderPid} = ANY(pg_blocking_pids(pid))
+              LIMIT 1
+            `)),
+          ];
+          if (blockedRows.length > 0) {
+            blockedOnRuntime = true;
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 15));
+        }
+        expect(blockedOnRuntime).toBe(true);
+        expect(continueSettled).toBe(false);
 
-      releaseLock();
-      await lockHolder;
-      const continued = await continuePromise;
+        const [rowWhileRuntimeLocked] = await db.select().from(builds).where(eq(builds.id, created.id));
+        expect(rowWhileRuntimeLocked?.stage).toBe("needs_revision");
+        expect(wakeups).toBe(0);
+      } finally {
+        releaseLock();
+        await lockHolder.catch(() => {});
+        if (continuePromise) await continuePromise.catch(() => {});
+      }
+      const continued = await continuePromise!;
       expect(continued.stage).toBe("authoring");
       expect(wakeups).toBe(1);
 
