@@ -105,6 +105,7 @@ export function extractErrorMessage(structured: unknown, fallbackText?: string):
       "entry_too_large",
       "conflict",
       "admission_closed",
+      "rejected",
     ].includes(status)
   ) {
     return asString(rec.message) ?? `Status: ${status}`;

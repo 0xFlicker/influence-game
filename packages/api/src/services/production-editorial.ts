@@ -114,6 +114,37 @@ function buildSubtypeLabel(moment: ProductionMoment): string | undefined {
   return humanizeToken(part.kind);
 }
 
+function formatSignedNet(n: number): string {
+  return n > 0 ? `+${n}` : String(n);
+}
+
+function formatPolarityAggregateSummary(
+  source: EditorialSource,
+  agg: {
+    nets: Record<string, number>;
+    savesReceived: Record<string, number>;
+    eliminateReceived: Record<string, number>;
+  },
+): string | null {
+  const playerIds = [...new Set([
+    ...Object.keys(agg.nets),
+    ...Object.keys(agg.savesReceived),
+    ...Object.keys(agg.eliminateReceived),
+  ])];
+  if (playerIds.length === 0) return null;
+  playerIds.sort((a, b) => (agg.nets[a] ?? 0) - (agg.nets[b] ?? 0));
+  return playerIds
+    .slice(0, 4)
+    .map(id => {
+      const name = resolveInfluencePlayerName(source, id) ?? id.slice(0, 8);
+      const net = agg.nets[id] ?? 0;
+      const saves = agg.savesReceived[id] ?? 0;
+      const elims = agg.eliminateReceived[id] ?? 0;
+      return `${name} ${formatSignedNet(net)} (+${saves}/-${elims})`;
+    })
+    .join(", ");
+}
+
 function buildCanonicalSummary(
   source: EditorialSource,
   moment: ProductionMoment,
@@ -128,6 +159,8 @@ function buildCanonicalSummary(
   const frame = source.frames.find(row => row.sequence === eventSequence);
   const event = frame?.viewerDecisionEvent;
   if (!event) return undefined;
+  const presentation =
+    moment.part.kind === "influence-presentation" ? moment.part.presentation : null;
 
   switch (event.type) {
     case "vote.empower_tally_resolved": {
@@ -135,6 +168,9 @@ function buildCanonicalSummary(
       if (event.payload.tied && event.payload.tied.length > 1) {
         const tiedNames = event.payload.tied.map(id => resolveInfluencePlayerName(source, id) ?? id).join(" & ");
         return tallyStr ? `Tie: ${tiedNames} (${tallyStr})` : `Tie: ${tiedNames}`;
+      }
+      if (presentation?.kind === "ballot_tally") {
+        return tallyStr ? `Empower tally: ${tallyStr}` : "Empower tally";
       }
       const winner = resolveInfluencePlayerName(source, event.payload.empowered) ?? event.payload.empowered;
       return tallyStr ? `${winner} empowered (${tallyStr})` : `${winner} empowered`;
@@ -153,9 +189,20 @@ function buildCanonicalSummary(
       return `${empowered} selected ${humanizeToken(event.payload.formatId)}`;
     }
     case "format.two_names_setup": {
+      const empowered = resolveInfluencePlayerName(source, event.payload.empoweredId) ?? "Empowered";
+      if (presentation?.kind === "two_names_empowered_intro") {
+        return `${empowered} introduces Two Names`;
+      }
+      if (presentation?.kind === "two_names_initial_names") {
+        const noms = event.payload.initialNomineeIds.map(id => resolveInfluencePlayerName(source, id) ?? id).join(" & ");
+        return `${empowered} nominated ${noms}`;
+      }
+      if (presentation?.kind === "two_names_override_draw") {
+        const holder = resolveInfluencePlayerName(source, event.payload.overrideHolderId) ?? event.payload.overrideHolderId;
+        return `${holder} drew the override`;
+      }
       const noms = event.payload.initialNomineeIds.map(id => resolveInfluencePlayerName(source, id) ?? id).join(" & ");
-      const holder = resolveInfluencePlayerName(source, event.payload.overrideHolderId) ?? event.payload.overrideHolderId;
-      return `Nominated ${noms} · Override: ${holder}`;
+      return `${empowered} nominated ${noms}`;
     }
     case "format.two_names_override_declined": {
       const holder = resolveInfluencePlayerName(source, event.payload.overrideHolderId) ?? event.payload.overrideHolderId;
@@ -181,28 +228,57 @@ function buildCanonicalSummary(
       return `${actor} pointed to ${target} (${event.payload.classification})`;
     }
     case "format.resolved": {
-      const payload = event.payload as {
-        formatId?: string;
-        eliminatedId?: string;
-        tallies?: Record<string, number>;
-        counts?: Record<string, number>;
-      };
-      const elim = resolveInfluencePlayerName(source, payload.eliminatedId) ?? payload.eliminatedId;
-      const tallyStr = formatInfluenceCountsSummary(source, payload.tallies ?? payload.counts);
-      const formatName = payload.formatId ? humanizeToken(payload.formatId) : "Format";
-      if (elim && tallyStr) return `${formatName}: ${elim} eliminated (${tallyStr})`;
-      if (elim) return `${formatName}: ${elim} eliminated`;
-      return `${formatName} resolved`;
+      const { formatId, eliminatedId, tiedPlayerIds, tiebreakerId, aggregate } = event.payload;
+      const formatName = humanizeToken(formatId);
+      const tallyStr =
+        aggregate.capability === "sealed_polarity"
+          ? formatPolarityAggregateSummary(source, aggregate)
+          : aggregate.capability === "public_chain"
+            ? formatInfluenceCountsSummary(source, aggregate.voteTotals)
+            : formatInfluenceCountsSummary(source, aggregate.totals);
+
+      if (presentation?.kind === "ballot_tally" || presentation?.kind === "format_aggregate") {
+        if (tiedPlayerIds.length > 1) {
+          const tiedNames = tiedPlayerIds.map(id => resolveInfluencePlayerName(source, id) ?? id).join(" & ");
+          return tallyStr ? `${formatName} tie: ${tiedNames} (${tallyStr})` : `${formatName} tie: ${tiedNames}`;
+        }
+        return tallyStr ? `${formatName} tally: ${tallyStr}` : `${formatName} tally`;
+      }
+      if (presentation?.kind === "format_tiebreak") {
+        const breaker = resolveInfluencePlayerName(source, tiebreakerId) ?? "Empowered";
+        const tiedNames = tiedPlayerIds.map(id => resolveInfluencePlayerName(source, id) ?? id).join(" & ");
+        return tiedNames ? `${breaker} breaks tie between ${tiedNames}` : `${breaker} breaks the tie`;
+      }
+      if (presentation?.kind === "format_deciding_vote") {
+        const breaker = resolveInfluencePlayerName(source, tiebreakerId);
+        return breaker ? `Deciding vote by ${breaker}` : `${formatName} deciding vote`;
+      }
+      const elim = resolveInfluencePlayerName(source, eliminatedId) ?? eliminatedId;
+      return tallyStr ? `${formatName}: ${elim} eliminated (${tallyStr})` : `${formatName}: ${elim} eliminated`;
     }
     case "endgame.elimination_resolved": {
-      const elim = resolveInfluencePlayerName(source, event.payload.eliminatedId) ?? event.payload.eliminatedId;
-      const tallyStr = formatVotesMapSummary(source, event.payload.votes);
       const stage = event.payload.stage ? humanizeToken(event.payload.stage) : "Endgame";
+      if (presentation?.kind === "ballot_tally") {
+        const isJury = presentation.juryTiebreaker;
+        const voteMap = isJury ? event.payload.juryTiebreakerVotes : event.payload.votes;
+        const tallyStr = formatVotesMapSummary(source, voteMap);
+        const prefix = isJury ? `${stage} jury tiebreak tally` : `${stage} tally`;
+        return tallyStr ? `${prefix}: ${tallyStr}` : prefix;
+      }
+      const elim = resolveInfluencePlayerName(source, event.payload.eliminatedId) ?? event.payload.eliminatedId;
+      const hasJuryVotes = Object.keys(event.payload.juryTiebreakerVotes ?? {}).length > 0;
+      const tallyStr = formatVotesMapSummary(
+        source,
+        hasJuryVotes ? event.payload.juryTiebreakerVotes : event.payload.votes,
+      );
       return tallyStr ? `${stage}: ${elim} eliminated (${tallyStr})` : `${stage}: ${elim} eliminated`;
     }
     case "jury.winner_determined": {
       const winner = resolveInfluencePlayerName(source, event.payload.winnerId) ?? event.payload.winnerId;
       const tallyStr = formatVotesMapSummary(source, event.payload.votes);
+      if (presentation?.kind === "ballot_tally") {
+        return tallyStr ? `Jury tally: ${tallyStr}` : "Jury tally";
+      }
       return tallyStr ? `${winner} crowned winner (${tallyStr})` : `${winner} crowned winner`;
     }
     case "council.elimination_resolved": {
@@ -218,7 +294,7 @@ function buildCanonicalSummary(
   }
 }
 
-function buildMomentDisplayMeta(
+export function buildMomentDisplayMeta(
   source: EditorialSource,
   moment: ProductionMoment,
   text: string | null,

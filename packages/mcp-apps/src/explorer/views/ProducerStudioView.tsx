@@ -192,8 +192,10 @@ export function ProducerScenesView({
     receipt
     && !singleScene
     && receipt.accepted === true
-    && asString(receipt.jobId),
+    && asString(receipt.jobId)
+    && !asString(receipt.publicationId),
   );
+  const isNonQueuedReceipt = Boolean(receipt && !singleScene && !isQueuedReceipt);
   const isJobActive = Boolean(activeJob) || isQueuedReceipt;
   const canPoll = Boolean(
     isJobActive
@@ -211,16 +213,29 @@ export function ProducerScenesView({
     pollingRef.current = true;
     setIsRefreshing(true);
     try {
-      await nav.refreshCurrentTool("read_production_scene", {
+      const preservedArgs: Record<string, unknown> = {
         gameIdOrSlug: gameId,
         audience,
         sceneKey: singleSceneKey,
-      });
+      };
+      if (singleScene && nav.toolArgs) {
+        const preservedVersionId = asString(nav.toolArgs.versionId);
+        const preservedGroupIndex = asNumber(nav.toolArgs.groupIndex);
+        const preservedOffset = asNumber(nav.toolArgs.offset);
+        const preservedLimit = asNumber(nav.toolArgs.limit);
+        if (preservedVersionId) {
+          preservedArgs.versionId = preservedVersionId;
+          if (preservedGroupIndex !== undefined) preservedArgs.groupIndex = preservedGroupIndex;
+        }
+        if (preservedOffset !== undefined) preservedArgs.offset = preservedOffset;
+        if (preservedLimit !== undefined) preservedArgs.limit = preservedLimit;
+      }
+      await nav.refreshCurrentTool("read_production_scene", preservedArgs);
     } finally {
       pollingRef.current = false;
       setIsRefreshing(false);
     }
-  }, [nav, gameId, audience, singleSceneKey]);
+  }, [nav, gameId, audience, singleSceneKey, singleScene]);
 
   useEffect(() => {
     if (!canPoll) return;
@@ -238,13 +253,18 @@ export function ProducerScenesView({
   const selectedVersion = asRecord(data.selectedVersion);
   const selectedVersionId = asString(selectedVersion?.id);
   const contentPreviewUrl = nav.contentImages?.[0];
-  const singleSceneImage =
-    resolveSafeImageUrl(
-      contentPreviewUrl
-      ?? (selectedVersionId ? nav.visuals?.versionImages?.[selectedVersionId] : undefined)
-      ?? (singleSceneKey ? nav.visuals?.sceneImages?.[singleSceneKey] : undefined),
-      nav.webOrigin,
-    );
+  const candidateImageUrl = singleSceneKey
+    ? resolveSafeImageUrl(nav.visuals?.candidateImages?.[singleSceneKey], nav.webOrigin)
+    : undefined;
+  const verifiedHeroUrl = resolveSafeImageUrl(
+    contentPreviewUrl
+    ?? (selectedVersionId ? nav.visuals?.versionImages?.[selectedVersionId] : undefined)
+    ?? (singleSceneKey ? nav.visuals?.sceneImages?.[singleSceneKey] : undefined),
+    nav.webOrigin,
+  );
+  // Only show candidate preview as hero when no explicit/verified preview is selected, or show it with explicit provenance.
+  const showingCandidateHero = Boolean(!verifiedHeroUrl && candidateImageUrl);
+  const singleSceneImage = verifiedHeroUrl ?? candidateImageUrl;
 
   const singleSceneParticipants = asArray(singleScene?.participants)
     .map(asRecord)
@@ -322,6 +342,48 @@ export function ProducerScenesView({
         </div>
       ) : null}
 
+      {isNonQueuedReceipt && receipt ? (
+        <div className="card stack">
+          <div className="row-between">
+            <div className="row">
+              <strong>
+                {receipt.accepted === true
+                  ? (asString(receipt.publicationId) ? "Scene Image Published" : "Scene Request Accepted")
+                  : "Scene Request Not Queued"}
+              </strong>
+              {asString(receipt.code) ? (
+                <span className={statusPillClass(receipt.accepted === true ? "ready" : "waiting")}>
+                  {asString(receipt.code)}
+                </span>
+              ) : null}
+            </div>
+            <span className={statusPillClass(receipt.accepted === true ? "ready" : "failed")}>
+              {receipt.accepted === true ? "accepted" : "rejected"}
+            </span>
+          </div>
+          <p className="muted" style={{ margin: 0 }}>
+            {asString(receipt.message) ?? "No additional details returned."}
+          </p>
+          {singleSceneKey && gameId && nav.features.canCallTools && nav.openProductionScene ? (
+            <div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() =>
+                  void nav.openProductionScene!({
+                    gameIdOrSlug: gameId,
+                    audience,
+                    sceneKey: singleSceneKey,
+                  })
+                }
+              >
+                Inspect Scene
+              </button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
       {singleScene ? (
         <div className="card stack">
           <div className="row-between">
@@ -367,12 +429,16 @@ export function ProducerScenesView({
                 alt={asString(singleScene.roomName) ?? "Scene preview"}
                 className="scene-hero-img"
               />
-              {activeJob ? (
+              {showingCandidateHero && activeJob ? (
                 <span className="pill pill-info scene-hero-badge">
                   Candidate · {humanizeJobStep(asString(activeJob.step), asString(activeJob.status))}
                 </span>
               ) : selectedVersion && asNumber(selectedVersion.version) !== undefined ? (
-                <span className="pill scene-hero-badge">v{asNumber(selectedVersion.version)} preview</span>
+                <span className="pill scene-hero-badge">
+                  {selectedVersionId && publishedVersionIds.has(selectedVersionId)
+                    ? `Published v${asNumber(selectedVersion.version)}`
+                    : `v${asNumber(selectedVersion.version)} preview`}
+                </span>
               ) : null}
             </div>
           ) : null}

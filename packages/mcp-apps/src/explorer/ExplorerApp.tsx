@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   extractImageDataUrls,
   extractTextSummary,
@@ -42,6 +42,7 @@ import {
 } from "./views/ProducerStudioView.js";
 
 interface HistoryEntry {
+  entryId: number;
   view: ExplorerViewKind;
   data: Record<string, unknown>;
   fallbackText: string;
@@ -73,6 +74,17 @@ export function ExplorerApp({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const lastToolArgsRef = useRef<Record<string, unknown> | undefined>(undefined);
+  const nextEntryIdRef = useRef(1);
+  const currentEntryIdRef = useRef<number | null>(null);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      currentEntryIdRef.current = null;
+    };
+  }, []);
 
   const pushResult = useCallback(
     (
@@ -80,6 +92,7 @@ export function ExplorerApp({
       replace = false,
       toolArgsOverride?: Record<string, unknown>,
       replaceTopOnly = false,
+      preserveEntryId?: number,
     ) => {
       setLoadingLabel(null);
       setNotice(null);
@@ -103,7 +116,10 @@ export function ExplorerApp({
       const visuals = parseHouseVisualsMeta(result._meta);
       const contentImages = extractImageDataUrls(result);
       const toolArgs = toolArgsOverride ?? lastToolArgsRef.current;
+      const entryId = preserveEntryId ?? nextEntryIdRef.current++;
+      currentEntryIdRef.current = entryId;
       const entry: HistoryEntry = {
+        entryId,
         view,
         data: rec,
         fallbackText: text,
@@ -124,6 +140,8 @@ export function ExplorerApp({
     appName: "The House Explorer",
     onToolInput: args => {
       lastToolArgsRef.current = args;
+      // Invalidate any in-flight poll tied to the previous view.
+      currentEntryIdRef.current = null;
       setLoadingLabel("Loading House data…");
       setErrorMessage(null);
     },
@@ -138,6 +156,8 @@ export function ExplorerApp({
 
   const runTool = useCallback(
     async (label: string, name: string, args: Record<string, unknown> = {}) => {
+      // Invalidate any in-flight poll from the previous view immediately.
+      currentEntryIdRef.current = null;
       setLoadingLabel(label);
       setErrorMessage(null);
       try {
@@ -243,12 +263,17 @@ export function ExplorerApp({
       },
       refreshCurrentTool: async (toolName, args) => {
         if (!mcp.features.canCallTools) return false;
+        const originEntryId = currentEntryIdRef.current;
+        if (originEntryId === null) return false;
         try {
           const result = await mcp.callTool(toolName, args);
+          if (!isMountedRef.current || currentEntryIdRef.current !== originEntryId) {
+            return false;
+          }
           if (result.isError || extractErrorMessage(result.structuredContent)) {
             return false;
           }
-          pushResult(result, false, args, true);
+          pushResult(result, false, args, true, originEntryId);
           return true;
         } catch {
           return false;
@@ -407,7 +432,13 @@ export function ExplorerApp({
               <button
                 type="button"
                 className="btn"
-                onClick={() => setHistory(prev => prev.slice(0, -1))}
+                onClick={() => {
+                  setHistory(prev => {
+                    const next = prev.slice(0, -1);
+                    currentEntryIdRef.current = next[next.length - 1]?.entryId ?? null;
+                    return next;
+                  });
+                }}
               >
                 ← Back
               </button>

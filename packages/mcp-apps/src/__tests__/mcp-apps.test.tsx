@@ -2442,7 +2442,7 @@ describe("Producer Studio hydrated visuals, live job progress, and moments", () 
         houseVisuals: {
           schemaVersion: 1,
           gameKind: "influence",
-          sceneImages: {
+          candidateImages: {
             "sha256:46cf1798830f463fc4b399c96fbaf3b215eda4800f559258c6d5542a666a8efc":
               "data:image/jpeg;base64,/9j/4AAQSkZJRg==",
           },
@@ -2475,6 +2475,7 @@ describe("Producer Studio hydrated visuals, live job progress, and moments", () 
     expect(view.getByText("Tribunal")).toBeTruthy();
     expect(view.getByText("verifying")).toBeTruthy();
     expect(view.getByText("Verifying cast identities")).toBeTruthy();
+    expect(view.getByText(/Candidate · Verifying cast identities/)).toBeTruthy();
     expect(view.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("76");
     expect(view.container.querySelector("img.scene-hero-img")).toBeTruthy();
 
@@ -2486,6 +2487,89 @@ describe("Producer Studio hydrated visuals, live job progress, and moments", () 
     });
     view.unmount();
 
+    // Verify existing verified version is NOT mislabeled as Candidate during a queued regeneration,
+    // and that refresh preserves versionId, groupIndex, offset, and limit (F-002 & F-004).
+    const refreshPreserved = mock(async () => true);
+    const inspectedView = render(
+      <ProducerScenesView
+        data={{
+          status: "ok",
+          gameId: "g-1",
+          scene: {
+            key: "sha256:abc",
+            roomName: "Lobby",
+            round: 1,
+            available: true,
+            latestVersion: 1,
+            participants: [],
+            activeJob: { id: "j-2", status: "queued", step: "queued", version: 2 },
+          },
+          selectedVersion: { id: "v-1", version: 1, groupCount: 2 },
+          jobs: [{ id: "j-2", status: "queued", step: "queued", version: 2 }],
+          versions: [{ id: "v-1", version: 1, groupCount: 2 }],
+          publications: [{ id: "pub-1", versionId: "v-1", revision: 1, audience: "public" }],
+        }}
+        nav={{
+          ...fakeNav(),
+          refreshCurrentTool: refreshPreserved,
+          toolArgs: {
+            gameIdOrSlug: "g-1",
+            audience: "public",
+            sceneKey: "sha256:abc",
+            versionId: "v-1",
+            groupIndex: 1,
+            offset: 5,
+            limit: 10,
+          },
+          visuals: parseHouseVisualsMeta({
+            houseVisuals: {
+              schemaVersion: 1,
+              versionImages: { "v-1": "/api/games/g-1/visual/artifacts/art-1" },
+            },
+          }),
+        }}
+      />,
+    );
+    expect(inspectedView.container.textContent).not.toContain("Candidate ·");
+    expect(inspectedView.getByText("Published v1")).toBeTruthy();
+    fireEvent.click(inspectedView.getByRole("button", { name: "Refresh" }));
+    expect(refreshPreserved).toHaveBeenCalledWith("read_production_scene", {
+      gameIdOrSlug: "g-1",
+      audience: "public",
+      sceneKey: "sha256:abc",
+      versionId: "v-1",
+      groupIndex: 1,
+      offset: 5,
+      limit: 10,
+    });
+    inspectedView.unmount();
+
+    // Verify rejected generation receipts render feedback and do not poll (F-003).
+    const rejectedPoll = mock(async () => true);
+    const rejectedView = render(
+      <ProducerScenesView
+        data={{
+          status: "ok",
+          gameId: "g-1",
+          receipt: {
+            accepted: false,
+            code: "stale_version",
+            message: "Expected version 1 does not match latest version 2.",
+          },
+        }}
+        nav={{
+          ...fakeNav(),
+          refreshCurrentTool: rejectedPoll,
+          toolArgs: { gameIdOrSlug: "g-1", audience: "public", sceneKey: "sha256:abc" },
+        }}
+      />,
+    );
+    expect(rejectedView.getByText("Scene Request Not Queued")).toBeTruthy();
+    expect(rejectedView.getByText("stale_version")).toBeTruthy();
+    expect(rejectedView.getByText("Expected version 1 does not match latest version 2.")).toBeTruthy();
+    expect(rejectedPoll).not.toHaveBeenCalled();
+    rejectedView.unmount();
+
     // Also verify generate_production_image receipt routes to producer_scenes
     expect(
       detectExplorerView({
@@ -2494,6 +2578,129 @@ describe("Producer Studio hydrated visuals, live job progress, and moments", () 
         receipt: { accepted: true, code: "queued", message: "Queued", jobId: "j-2", version: 1 },
       }),
     ).toBe("producer_scenes");
+  });
+
+  test("ExplorerApp discards late refreshCurrentTool responses after navigating Back (F-001)", async () => {
+    let onToolResultCb: ((result: McpToolCallResult) => void) | undefined;
+    let resolveDeferredRefresh: ((result: McpToolCallResult) => void) | undefined;
+    let sceneCalls = 0;
+    const callTool = mock(async (name: string) => {
+      if (name === "read_production_scene") {
+        sceneCalls += 1;
+        if (sceneCalls === 1) {
+          return {
+            structuredContent: {
+              status: "ok",
+              gameId: "g-1",
+              scene: {
+                key: "sha256:scene-1",
+                roomName: "Tribunal",
+                round: 6,
+                available: false,
+                latestVersion: null,
+                participants: [],
+                activeJob: { id: "j-1", status: "verifying", step: "verifying:identities", version: 1 },
+              },
+              jobs: [{ id: "j-1", status: "verifying", step: "verifying:identities", version: 1 }],
+              versions: [],
+              publications: [],
+            },
+          };
+        }
+      }
+      return await new Promise<McpToolCallResult>(resolve => {
+        resolveDeferredRefresh = resolve;
+      });
+    });
+
+    const useStubMcpApp = (opts: UseHouseMcpAppOptions): HouseMcpAppHandle => {
+      onToolResultCb = opts.onToolResult;
+      return {
+        app: null,
+        isConnected: true,
+        connectionError: null,
+        theme: "dark",
+        hostContext: undefined,
+        features: {
+          canCallTools: true,
+          canSendMessage: true,
+          canUpdateModelContext: true,
+          canOpenLinks: true,
+          canToggleFullscreen: false,
+          isFixedHeight: false,
+          isInline: false,
+        },
+        callTool,
+        sendMessage: async () => true,
+        updateContext: async () => true,
+        openLink: async () => true,
+        requestDisplayMode: async () => null,
+      };
+    };
+
+    const view = render(<ExplorerApp useMcpApp={useStubMcpApp} />);
+    await act(async () => {
+      onToolResultCb?.({
+        structuredContent: {
+          status: "ok",
+          gameId: "g-1",
+          total: 1,
+          items: [
+            {
+              key: "sha256:scene-1",
+              roomName: "Tribunal",
+              round: 6,
+              available: false,
+              latestVersion: null,
+              participants: [],
+              activeJob: null,
+            },
+          ],
+        },
+      });
+    });
+
+    // Click scene card to push read_production_scene onto history
+    await act(async () => {
+      fireEvent.click(view.getByText("Tribunal"));
+    });
+    expect(view.getByRole("button", { name: "Refresh" })).toBeTruthy();
+
+    // Start manual refresh (stays pending)
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Refresh" }));
+    });
+    expect(resolveDeferredRefresh).toBeDefined();
+
+    // Navigate Back before refresh resolves
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "← Back" }));
+    });
+    expect(view.queryByRole("button", { name: "Refresh" })).toBeNull();
+
+    // Resolve stale refresh — must NOT overwrite the list view!
+    await act(async () => {
+      resolveDeferredRefresh?.({
+        structuredContent: {
+          status: "ok",
+          gameId: "g-1",
+          scene: {
+            key: "sha256:scene-1",
+            roomName: "Stale Tribunal Overwrite",
+            round: 6,
+            available: true,
+            latestVersion: 1,
+            participants: [],
+            activeJob: null,
+          },
+          jobs: [],
+          versions: [],
+          publications: [],
+        },
+      });
+    });
+    expect(view.container.textContent).not.toContain("Stale Tribunal Overwrite");
+    view.unmount();
   });
 
   test("ProducerMomentsView hydrates chapters, canonical tally summaries, portraits, and hides raw pm1 IDs", () => {

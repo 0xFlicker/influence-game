@@ -34,6 +34,7 @@ export interface HouseVisualsMeta {
   players?: Record<string, HouseVisualPlayer>;
   games?: Record<string, HouseVisualGameCard>;
   sceneImages?: Record<string, string>;
+  candidateImages?: Record<string, string>;
   versionImages?: Record<string, string>;
   moments?: Record<string, HouseVisualMomentMeta>;
 }
@@ -153,6 +154,15 @@ export function parseHouseVisualsMeta(meta: unknown): HouseVisualsMeta | undefin
     }
   }
 
+  const candidateImagesRec = asRecord(hv.candidateImages);
+  const candidateImages: Record<string, string> = {};
+  if (candidateImagesRec) {
+    for (const [key, val] of Object.entries(candidateImagesRec)) {
+      const url = asString(val);
+      if (url) candidateImages[key] = url;
+    }
+  }
+
   const versionImagesRec = asRecord(hv.versionImages);
   const versionImages: Record<string, string> = {};
   if (versionImagesRec) {
@@ -191,6 +201,7 @@ export function parseHouseVisualsMeta(meta: unknown): HouseVisualsMeta | undefin
     ...(Object.keys(players).length > 0 ? { players } : {}),
     ...(Object.keys(games).length > 0 ? { games } : {}),
     ...(Object.keys(sceneImages).length > 0 ? { sceneImages } : {}),
+    ...(Object.keys(candidateImages).length > 0 ? { candidateImages } : {}),
     ...(Object.keys(versionImages).length > 0 ? { versionImages } : {}),
     ...(Object.keys(moments).length > 0 ? { moments } : {}),
   };
