@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { eq } from "drizzle-orm";
@@ -17,23 +18,20 @@ import {
   resolveDefaultShardCount,
   resolveEffectivePoolMax,
 } from "../scripts/postgres-test-runner-lib.js";
+import {
+  releaseSlotLease,
+  tryLeaseAvailableSlot,
+} from "../scripts/postgres-test-slot-pool.js";
 import { setupTestDB } from "./test-utils.js";
 
 const API_ROOT = resolve(import.meta.dir, "../..");
-const RUNNER_SCRIPT = resolve(API_ROOT, "src/scripts/run-postgres-tests.ts");
 
-function resolveLifecycleBaseDatabaseUrl(): string {
-  if (process.env.INFLUENCE_TEST_DATABASE_BASE_URL) {
-    return process.env.INFLUENCE_TEST_DATABASE_BASE_URL;
-  }
-  const url = new URL(
-    process.env.TEST_DATABASE_URL
-    ?? "postgresql://influence:influence@127.0.0.1:54320/influence_test",
-  );
-  if (!/^[a-zA-Z0-9_]+_test$/.test(decodeURIComponent(url.pathname.slice(1)))) {
-    url.pathname = "/influence_test";
-  }
-  return url.toString();
+function resolveLifecycleBaseDatabaseUrl(): URL {
+  const raw =
+    process.env.INFLUENCE_TEST_DATABASE_BASE_URL
+    ?? process.env.TEST_DATABASE_URL
+    ?? "postgresql://influence:influence@127.0.0.1:54320/influence_test";
+  return new URL(raw);
 }
 
 describe("PostgreSQL test runner library", () => {
@@ -196,149 +194,180 @@ describe("PostgreSQL test runner library", () => {
     ]);
   });
 
-  test("overlapping runner subprocesses lease distinct slot databases and rebuild dirty slots", async () => {
-    const baseDatabaseUrl = resolveLifecycleBaseDatabaseUrl();
-    const adminUrl = new URL(baseDatabaseUrl);
+  test("isolated slot pool enforces cross-connection exclusivity, dirty-slot rebuild, and bounded retirement", async () => {
+    const baseUrl = resolveLifecycleBaseDatabaseUrl();
+    const adminUrl = new URL(baseUrl);
     adminUrl.pathname = "/postgres";
-    const admin = postgres(adminUrl.toString(), { max: 1, onnotice: () => {} });
-    let maxClusterSlots = 0;
-    try {
-      const [row] = await admin<{ setting: string }[]>`
-        SELECT setting FROM pg_settings WHERE name = 'max_connections'
-      `;
-      maxClusterSlots = resolveClusterSlotBudget({
-        maxConnections: Number(row?.setting ?? "100"),
-        effectivePoolMax: resolveEffectivePoolMax(),
-      }).maxClusterSlots;
-    } finally {
-      await admin.end({ timeout: 2 });
-    }
 
-    // Running nested runner subprocesses inside an already-leased outer shard
-    // requires at least 3 cluster slots (1 outer + 2 nested) to avoid slot exhaustion.
-    if (maxClusterSlots < 3) {
-      return;
-    }
+    // Use a per-test unique template key and advisory-lock namespace so this
+    // lifecycle test is 100% isolated from sibling shards and concurrent worktrees.
+    const templateKey = randomBytes(8).toString("hex");
+    const templateDbName = `influence_test_tpl_${templateKey}`;
+    const slotLockNamespace = 0x54000000 | (Number.parseInt(templateKey.slice(0, 6), 16) & 0x00ffffff);
+    const templateLockNamespace = slotLockNamespace ^ 0x01000000;
+    const templateLockId = Number.parseInt(templateKey.slice(0, 7), 16);
 
-    const workDir = mkdtempSync(join(tmpdir(), "pg-runner-lifecycle-"));
-    const spawned: Bun.Subprocess[] = [];
-    const waitForPath = async (filePath: string, timeoutMs = 15_000): Promise<void> => {
-      const deadline = Date.now() + timeoutMs;
-      while (Date.now() < deadline) {
-        if (existsSync(filePath)) return;
-        await Bun.sleep(25);
-      }
-      throw new Error(`Timed out waiting for probe marker: ${filePath}`);
+    const clientA = postgres(adminUrl.toString(), { max: 1, onnotice: () => {} });
+    const clientB = postgres(adminUrl.toString(), { max: 1, onnotice: () => {} });
+    const connA = await clientA.reserve();
+    const connB = await clientB.reserve();
+    const leasedA = new Set<number>();
+    const leasedB = new Set<number>();
+    const createdDatabases = new Set<string>([templateDbName]);
+
+    const dbUrlFor = (dbName: string): string => {
+      const next = new URL(baseUrl);
+      next.pathname = `/${dbName}`;
+      return next.toString();
     };
 
     try {
-      const postgresModulePath = Bun.resolveSync("postgres", API_ROOT);
-      const probePath = join(workDir, "slot-probe.test.ts");
-      writeFileSync(
-        probePath,
-        `import { test, expect } from "bun:test";
-import { existsSync, writeFileSync } from "node:fs";
-import postgres from ${JSON.stringify(postgresModulePath)};
+      await connA.unsafe(`CREATE DATABASE ${quoteIdentifier(templateDbName)} TEMPLATE template0`);
 
-test("probe slot database", async () => {
-  const url = process.env.TEST_DATABASE_URL!;
-  const outFile = process.env.PROBE_OUT_FILE!;
-  const mode = process.env.PROBE_MODE ?? "record";
-  const readyFile = process.env.PROBE_READY_FILE;
-  const releaseFile = process.env.PROBE_RELEASE_FILE;
-  const sql = postgres(url, { max: 1, onnotice: () => {} });
-  try {
-    const [row] = await sql\`SELECT current_database() AS db\`;
-    const dbName = String(row?.db ?? "");
-    const [sentinel] = await sql\`SELECT to_regclass('public.__runner_dirty_sentinel') AS reg\`;
-    if (mode === "hold") {
-      writeFileSync(outFile, JSON.stringify({ dbName, hasSentinel: sentinel?.reg !== null }));
-      if (readyFile) writeFileSync(readyFile, "ready");
-      if (releaseFile) {
-        const deadline = Date.now() + 15_000;
-        while (!existsSync(releaseFile) && Date.now() < deadline) {
-          await Bun.sleep(25);
+      // 1. Overlapping cross-connection leases must select distinct slots.
+      const leaseA = await tryLeaseAvailableSlot({
+        conn: connA,
+        maxClusterSlots: 2,
+        inProcessLeasedSlots: leasedA,
+        slotLockNamespace,
+        templateDbName,
+        templateKey,
+        templateLockNamespace,
+        templateLockId,
+      });
+      const leaseB = await tryLeaseAvailableSlot({
+        conn: connB,
+        maxClusterSlots: 2,
+        inProcessLeasedSlots: leasedB,
+        slotLockNamespace,
+        templateDbName,
+        templateKey,
+        templateLockNamespace,
+        templateLockId,
+      });
+      expect(leaseA).not.toBeNull();
+      expect(leaseB).not.toBeNull();
+      createdDatabases.add(leaseA!.dbName);
+      createdDatabases.add(leaseB!.dbName);
+      expect(leaseA!.slotId).toBe(0);
+      expect(leaseB!.slotId).toBe(1);
+      expect(leaseA!.dbName).not.toBe(leaseB!.dbName);
+
+      // A third lease attempt while both slots are held must return null.
+      const leaseOverflow = await tryLeaseAvailableSlot({
+        conn: connA,
+        maxClusterSlots: 2,
+        inProcessLeasedSlots: leasedA,
+        slotLockNamespace,
+        templateDbName,
+        templateKey,
+        templateLockNamespace,
+        templateLockId,
+      });
+      expect(leaseOverflow).toBeNull();
+
+      // Release slot 1 cleanly; contaminate slot 0 and release it dirty (cleanExit=false).
+      await releaseSlotLease({
+        conn: connB,
+        slotId: leaseB!.slotId,
+        dbName: leaseB!.dbName,
+        cleanExit: true,
+        inProcessLeasedSlots: leasedB,
+        slotLockNamespace,
+      });
+
+      const slotSql = postgres(dbUrlFor(leaseA!.dbName), { max: 1, onnotice: () => {} });
+      try {
+        await slotSql.unsafe("CREATE TABLE public.__runner_dirty_sentinel (id int)");
+        const [created] = await slotSql<{ reg: string | null }[]>`
+          SELECT to_regclass('public.__runner_dirty_sentinel') AS reg
+        `;
+        expect(created?.reg).not.toBeNull();
+      } finally {
+        await slotSql.end({ timeout: 2 });
+      }
+
+      await releaseSlotLease({
+        conn: connA,
+        slotId: leaseA!.slotId,
+        dbName: leaseA!.dbName,
+        cleanExit: false,
+        inProcessLeasedSlots: leasedA,
+        slotLockNamespace,
+      });
+
+      // 2. Re-acquiring slot 0 must retire the contaminated DB and rebuild slot 0 cleanly.
+      const rebuilt = await tryLeaseAvailableSlot({
+        conn: connA,
+        maxClusterSlots: 2,
+        inProcessLeasedSlots: leasedA,
+        slotLockNamespace,
+        templateDbName,
+        templateKey,
+        templateLockNamespace,
+        templateLockId,
+      });
+      expect(rebuilt).not.toBeNull();
+      expect(rebuilt!.slotId).toBe(leaseA!.slotId);
+      expect(rebuilt!.dbName).toBe(leaseA!.dbName);
+      createdDatabases.add(`influence_test_dirty_${templateKey}_0`);
+
+      const rebuiltSql = postgres(dbUrlFor(rebuilt!.dbName), { max: 1, onnotice: () => {} });
+      try {
+        const [sentinel] = await rebuiltSql<{ reg: string | null }[]>`
+          SELECT to_regclass('public.__runner_dirty_sentinel') AS reg
+        `;
+        expect(sentinel?.reg).toBeNull();
+      } finally {
+        await rebuiltSql.end({ timeout: 2 });
+      }
+
+      // 3. Repeated dirty rebuild on slot 0 must reuse/drop the single per-slot retired DB.
+      await releaseSlotLease({
+        conn: connA,
+        slotId: rebuilt!.slotId,
+        dbName: rebuilt!.dbName,
+        cleanExit: false,
+        inProcessLeasedSlots: leasedA,
+        slotLockNamespace,
+      });
+      const rebuiltAgain = await tryLeaseAvailableSlot({
+        conn: connA,
+        maxClusterSlots: 2,
+        inProcessLeasedSlots: leasedA,
+        slotLockNamespace,
+        templateDbName,
+        templateKey,
+        templateLockNamespace,
+        templateLockId,
+      });
+      expect(rebuiltAgain?.dbName).toBe(leaseA!.dbName);
+
+      const dirtyRows = await connA<{ datname: string }[]>`
+        SELECT datname FROM pg_database
+        WHERE datname LIKE ${`influence_test_dirty_${templateKey}_%`}
+      `;
+      expect(dirtyRows).toHaveLength(1);
+
+      await releaseSlotLease({
+        conn: connA,
+        slotId: rebuiltAgain!.slotId,
+        dbName: rebuiltAgain!.dbName,
+        cleanExit: true,
+        inProcessLeasedSlots: leasedA,
+        slotLockNamespace,
+      });
+    } finally {
+      for (const dbName of createdDatabases) {
+        try {
+          await connA.unsafe(`DROP DATABASE IF EXISTS ${quoteIdentifier(dbName)} WITH (FORCE)`);
+        } catch {
+          // Best-effort cleanup of isolated test databases.
         }
       }
-    } else if (mode === "contaminate-and-fail") {
-      await sql.unsafe("CREATE TABLE IF NOT EXISTS public.__runner_dirty_sentinel (id int)");
-      const [afterCreate] = await sql\`SELECT to_regclass('public.__runner_dirty_sentinel') AS reg\`;
-      writeFileSync(outFile, JSON.stringify({ dbName, sentinelCreated: afterCreate?.reg !== null }));
-      expect(false).toBe(true);
-    } else {
-      writeFileSync(outFile, JSON.stringify({ dbName, hasSentinel: sentinel?.reg !== null }));
-    }
-  } finally {
-    await sql.end({ timeout: 2 });
-  }
-});
-`,
-      );
-
-      const spawnRunner = (extraEnv: Record<string, string>) => {
-        const child = Bun.spawn([process.execPath, "run", RUNNER_SCRIPT, probePath], {
-          cwd: API_ROOT,
-          env: {
-            ...process.env,
-            TEST_DATABASE_URL: baseDatabaseUrl,
-            ...extraEnv,
-          },
-          stdout: "ignore",
-          stderr: "pipe",
-        });
-        spawned.push(child);
-        return child;
-      };
-
-      // 1. Two explicitly overlapping runner subprocesses must lease distinct slot databases.
-      const outA = join(workDir, "run-a.json");
-      const outB = join(workDir, "run-b.json");
-      const readyA = join(workDir, "ready-a");
-      const readyB = join(workDir, "ready-b");
-      const release = join(workDir, "release");
-      const procA = spawnRunner({
-        PROBE_OUT_FILE: outA,
-        PROBE_MODE: "hold",
-        PROBE_READY_FILE: readyA,
-        PROBE_RELEASE_FILE: release,
-      });
-      const procB = spawnRunner({
-        PROBE_OUT_FILE: outB,
-        PROBE_MODE: "hold",
-        PROBE_READY_FILE: readyB,
-        PROBE_RELEASE_FILE: release,
-      });
-      await Promise.all([waitForPath(readyA), waitForPath(readyB)]);
-      writeFileSync(release, "go");
-      const [exitA, exitB] = await Promise.all([procA.exited, procB.exited]);
-      expect(exitA).toBe(0);
-      expect(exitB).toBe(0);
-
-      const resultA = JSON.parse(readFileSync(outA, "utf8")) as { dbName: string; hasSentinel: boolean };
-      const resultB = JSON.parse(readFileSync(outB, "utf8")) as { dbName: string; hasSentinel: boolean };
-      expect(isManagedTestDatabaseName(resultA.dbName)).toBe(true);
-      expect(isManagedTestDatabaseName(resultB.dbName)).toBe(true);
-      expect(resultA.dbName).not.toBe(resultB.dbName);
-
-      // 2. A failing shard that contaminates schema must have that exact slot rebuilt before reuse.
-      const outFail = join(workDir, "run-fail.json");
-      const procFail = spawnRunner({ PROBE_OUT_FILE: outFail, PROBE_MODE: "contaminate-and-fail" });
-      expect(await procFail.exited).toBe(1);
-      const failResult = JSON.parse(readFileSync(outFail, "utf8")) as { dbName: string; sentinelCreated: boolean };
-      expect(failResult.sentinelCreated).toBe(true);
-
-      const outClean = join(workDir, "run-clean.json");
-      const procClean = spawnRunner({ PROBE_OUT_FILE: outClean, PROBE_MODE: "record" });
-      expect(await procClean.exited).toBe(0);
-      const cleanResult = JSON.parse(readFileSync(outClean, "utf8")) as { dbName: string; hasSentinel: boolean };
-      expect(cleanResult.dbName).toBe(failResult.dbName);
-      expect(cleanResult.hasSentinel).toBe(false);
-    } finally {
-      for (const child of spawned) {
-        if (child.exitCode === null) child.kill("SIGTERM");
-      }
-      await Promise.allSettled(spawned.map((child) => child.exited));
-      rmSync(workDir, { recursive: true, force: true });
+      connA.release();
+      connB.release();
+      await Promise.allSettled([clientA.end({ timeout: 2 }), clientB.end({ timeout: 2 })]);
     }
   }, 60_000);
 });

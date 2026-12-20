@@ -23,6 +23,12 @@ import {
   resolveEffectivePoolMax,
   type ShardTask,
 } from "./postgres-test-runner-lib.js";
+import {
+  getDatabaseInfo,
+  releaseSlotLease,
+  tryLeaseAvailableSlot,
+  type AdminConn,
+} from "./postgres-test-slot-pool.js";
 
 const DEFAULT_TEST_DATABASE_URL =
   "postgresql://influence:influence@127.0.0.1:54320/influence_test";
@@ -35,8 +41,6 @@ const SLOT_LOCK_NS = 0x494e4653; // "INFS" — per-slot exclusive lease across w
 const GC_LOCK_NS = 0x494e4647; // "INFG" — shared while active, exclusive during stale-DB GC
 
 const DEFAULT_ACCOUNT_EMAIL_HMAC_KEY = Buffer.alloc(32, 7).toString("base64");
-const SLOT_STATE_CLEAN = "influence-slot:clean";
-const SLOT_STATE_DIRTY = "influence-slot:dirty";
 
 function isolatedTestDatabaseBaseUrl(): URL {
   const rawUrl = process.env.TEST_DATABASE_URL ?? DEFAULT_TEST_DATABASE_URL;
@@ -72,28 +76,6 @@ function computeTemplateKey(): { templateKey: string; templateLockId: number } {
   const templateKey = digest.slice(0, 16);
   const templateLockId = Number.parseInt(digest.slice(0, 7), 16);
   return { templateKey, templateLockId };
-}
-
-type AdminConn = Awaited<ReturnType<ReturnType<typeof postgres>["reserve"]>>;
-
-async function getDatabaseInfo(
-  conn: AdminConn,
-  databaseName: string,
-): Promise<{ exists: boolean; comment: string | null; activeConnections: number }> {
-  const rows = await conn<{ comment: string | null; active_connections: string }[]>`
-    SELECT
-      shobj_description(d.oid, 'pg_database') AS comment,
-      (SELECT count(*)::text FROM pg_stat_activity a WHERE a.datname = d.datname) AS active_connections
-    FROM pg_database d
-    WHERE d.datname = ${databaseName}
-  `;
-  const row = rows[0];
-  if (!row) return { exists: false, comment: null, activeConnections: 0 };
-  return {
-    exists: true,
-    comment: row.comment,
-    activeConnections: Number(row.active_connections),
-  };
 }
 
 async function ensureTemplateDatabase(
@@ -137,77 +119,6 @@ async function ensureTemplateDatabase(
   } finally {
     await conn`SELECT pg_advisory_unlock(${TEMPLATE_LOCK_NS}, ${templateLockId})`;
   }
-}
-
-/**
- * Prepare a leased slot database for a shard:
- * - If a surviving child from a previously killed runner is still connected,
- *   return `false` so the caller tries another slot without interfering.
- * - If the slot exists and is marked clean, mark it dirty and reuse it (0ms).
- * - If the slot is missing or was left dirty (e.g., interrupted/failed shard
- *   that may have installed test triggers or schema fixtures), rebuild it fresh
- *   from the pre-migrated template database.
- */
-async function prepareSlotDatabase(
-  conn: AdminConn,
-  slotDbName: string,
-  slotId: number,
-  templateDbName: string,
-  templateKey: string,
-  templateLockId: number,
-): Promise<boolean> {
-  const info = await getDatabaseInfo(conn, slotDbName);
-  if (info.exists && info.activeConnections > 0) {
-    return false;
-  }
-
-  if (info.exists && info.comment === SLOT_STATE_CLEAN) {
-    await conn.unsafe(
-      `COMMENT ON DATABASE ${quoteIdentifier(slotDbName)} IS '${SLOT_STATE_DIRTY}'`,
-    );
-    return true;
-  }
-
-  await conn`SELECT pg_advisory_lock(${TEMPLATE_LOCK_NS}, ${templateLockId})`;
-  try {
-    const freshInfo = await getDatabaseInfo(conn, slotDbName);
-    if (freshInfo.exists && freshInfo.activeConnections > 0) {
-      return false;
-    }
-    if (freshInfo.exists) {
-      // Bound retired dirty databases to at most 1 per slot: if a previous
-      // retired database for this slot still exists (e.g., repeated interruptions
-      // without an idle GC pass), reclaim it first, then retire the current slot
-      // via an instant catalog rename and clone fresh from the template.
-      const retiredName = `influence_test_dirty_${templateKey}_${slotId}`;
-      const retiredInfo = await getDatabaseInfo(conn, retiredName);
-      if (retiredInfo.exists) {
-        if (retiredInfo.activeConnections > 0) return false;
-        await conn.unsafe(`DROP DATABASE IF EXISTS ${quoteIdentifier(retiredName)}`);
-      }
-      await conn.unsafe(
-        `ALTER DATABASE ${quoteIdentifier(slotDbName)} RENAME TO ${quoteIdentifier(retiredName)}`,
-      );
-    }
-    await conn.unsafe(
-      `CREATE DATABASE ${quoteIdentifier(slotDbName)} TEMPLATE ${quoteIdentifier(templateDbName)}`,
-    );
-    await conn.unsafe(
-      `ALTER DATABASE ${quoteIdentifier(slotDbName)} SET synchronous_commit = off`,
-    );
-    await conn.unsafe(
-      `COMMENT ON DATABASE ${quoteIdentifier(slotDbName)} IS '${SLOT_STATE_DIRTY}'`,
-    );
-    return true;
-  } finally {
-    await conn`SELECT pg_advisory_unlock(${TEMPLATE_LOCK_NS}, ${templateLockId})`;
-  }
-}
-
-async function markSlotClean(conn: AdminConn, slotDbName: string): Promise<void> {
-  await conn.unsafe(
-    `COMMENT ON DATABASE ${quoteIdentifier(slotDbName)} IS '${SLOT_STATE_CLEAN}'`,
-  );
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -445,37 +356,16 @@ try {
       if (aborted) throw new Error("PostgreSQL test run was interrupted while waiting for a database slot");
       const leased = await serializeAdmin(async () => {
         if (aborted) return null;
-        for (let slotId = 0; slotId < maxClusterSlots; slotId += 1) {
-          if (inProcessLeasedSlots.has(slotId)) continue;
-          const [row] = await adminConn!<{ acquired: boolean }[]>`
-            SELECT pg_try_advisory_lock(${SLOT_LOCK_NS}, ${slotId}) AS acquired
-          `;
-          if (!row?.acquired) continue;
-
-          inProcessLeasedSlots.add(slotId);
-          const dbName = `influence_test_slot_${templateKey}_${slotId}`;
-          try {
-            const ready = await prepareSlotDatabase(
-              adminConn!,
-              dbName,
-              slotId,
-              templateDbName,
-              templateKey,
-              templateLockId,
-            );
-            if (!ready) {
-              inProcessLeasedSlots.delete(slotId);
-              await adminConn!`SELECT pg_advisory_unlock(${SLOT_LOCK_NS}, ${slotId})`;
-              continue;
-            }
-          } catch (error) {
-            inProcessLeasedSlots.delete(slotId);
-            await adminConn!`SELECT pg_advisory_unlock(${SLOT_LOCK_NS}, ${slotId})`;
-            throw error;
-          }
-          return { slotId, dbName };
-        }
-        return null;
+        return tryLeaseAvailableSlot({
+          conn: adminConn!,
+          maxClusterSlots,
+          inProcessLeasedSlots,
+          slotLockNamespace: SLOT_LOCK_NS,
+          templateDbName,
+          templateKey,
+          templateLockNamespace: TEMPLATE_LOCK_NS,
+          templateLockId,
+        });
       });
       if (leased) return leased;
       if (aborted) throw new Error("PostgreSQL test run was interrupted while waiting for a database slot");
@@ -485,15 +375,14 @@ try {
 
   const releaseSlot = async (slotId: number, dbName: string, cleanExit: boolean): Promise<void> => {
     await serializeAdmin(async () => {
-      if (!inProcessLeasedSlots.has(slotId)) return;
-      try {
-        if (cleanExit && !aborted) {
-          await markSlotClean(adminConn!, dbName);
-        }
-      } finally {
-        inProcessLeasedSlots.delete(slotId);
-        await adminConn!`SELECT pg_advisory_unlock(${SLOT_LOCK_NS}, ${slotId})`;
-      }
+      await releaseSlotLease({
+        conn: adminConn!,
+        slotId,
+        dbName,
+        cleanExit: cleanExit && !aborted,
+        inProcessLeasedSlots,
+        slotLockNamespace: SLOT_LOCK_NS,
+      });
     });
   };
 

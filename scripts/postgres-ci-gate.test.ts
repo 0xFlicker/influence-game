@@ -81,6 +81,12 @@ test("PostgreSQL tests stay off automatic CI and manual Linux gate covers every 
     .map((file) => file.slice("packages/api/".length))
     .sort();
   expect(discovered).toEqual(classifiedApiPostgres);
+
+  // Root bunfig.toml must keep excluding root Playwright specs while excluding
+  // only src/e2e within packages/api.
+  const bunfig = await Bun.file(new URL("../bunfig.toml", import.meta.url)).text();
+  expect(bunfig).toContain('"e2e/**"');
+  expect(bunfig).toContain('"**/src/e2e/**"');
 });
 
 for (const result of ["success", "failure", "cancelled", "skipped", ""]) {
