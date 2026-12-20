@@ -1266,6 +1266,15 @@ describe("Puzzler × Neon Producer Studio integration", () => {
     expect(origAssetUrl).toBeTruthy();
 
     const audienceKey = canonicalDigest({ kind: "combined" });
+    await db
+      .insert(schema.competitionRuntimeArtifacts)
+      .values({
+        digest: RENDERER_DIGEST,
+        kind: "renderer",
+        platform: "node",
+        body: await storeBinary(Buffer.from("// test renderer runtime")),
+      })
+      .onConflictDoNothing();
     const seedPublishedRevision = async (revision: number, generation: number, title: string) => {
       const presenterBytes = Buffer.from(`// presenter rev ${revision}`);
       const presenterDigest = byteDigest(presenterBytes);

@@ -15,7 +15,10 @@ import {
   appendBuildActivity, readBuildPendingControls, readBuildRuntime, recordBuildTrace, saveBuildWipSnapshot, upsertBuildRuntime,
 } from "../services/competitions/authoring/build-runtime.js";
 import { applyBuildControl } from "../services/competitions/authoring/build-controls.js";
-import { setCloudJobTransportForTests } from "../services/cloud-job-dispatcher.js";
+import {
+  setCloudJobTransportForTests,
+  setCloudWakeupOutboxStoreForTests,
+} from "../services/cloud-job-dispatcher.js";
 import { builds, loadBuild, type BuildCheckpoint } from "../services/competitions/authoring/build-store.js";
 import { fixtureAudit, fixtureDesign } from "../services/competitions/authoring/test-fixtures.js";
 import { counterDraft } from "../competition-authoring/workbench/test-counter.js";
@@ -541,6 +544,13 @@ describe("Puzzler agentic build harness controls, telemetry, WIP resume, and rea
 
   test("PR #583 R3 Finding 3: continue build persists controls, budget override, and cleared pause atomically with stage transition before wakeup", async () => {
     const prevQueue = process.env.HOUSE_GAME_LAUNCH_QUEUE_URL;
+    let wakeups = 0;
+    setCloudJobTransportForTests({
+      async send() {
+        wakeups++;
+        return { messageId: `msg-${wakeups}` };
+      },
+    });
     process.env.HOUSE_GAME_LAUNCH_QUEUE_URL = "https://sqs.example.test/puzzler-continue";
     try {
       const op = await createOperatorHeaders(true);
@@ -553,6 +563,7 @@ describe("Puzzler agentic build harness controls, telemetry, WIP resume, and rea
           seatCount: 3,
           outcome: { kind: "ranking" },
           backgroundId: defaultCompetitionBackgroundId,
+          maxBuildAttempts: 2,
           maxBuildCostUsd: 1,
         }),
       });
@@ -579,19 +590,32 @@ describe("Puzzler agentic build harness controls, telemetry, WIP resume, and rea
         pauseRequestedAt: pauseAt,
       });
 
-      // 1. If wakeup/dispatch fails inside the transaction, BOTH builds.stage and runtime controls/budget roll back.
+      // 1. If durable wakeup fails in both SQS and the recovery outbox, BOTH builds.stage and
+      //    competition_build_runtime controls/budget roll back cleanly.
       setCloudJobTransportForTests({
         async send() {
           throw new Error("simulated SQS outage during continue");
         },
       });
+      setCloudWakeupOutboxStoreForTests(
+        {
+          async put() {
+            throw new Error("simulated outbox failure");
+          },
+          async list() {
+            return [];
+          },
+          async delete() {},
+        },
+        { retryDelaysMs: [0] },
+      );
       await expect(
         applyBuildControl(db, op.userId, created.id, {
           action: "continue",
           maxBuildCostUsd: 8,
           steeringNote: "Raise budget and tighten scoring labels.",
         }),
-      ).rejects.toThrow("simulated SQS outage during continue");
+      ).rejects.toThrow("Puzzler job dispatch failed in both SQS and the recovery outbox");
 
       const [rowAfterFail] = await db.select().from(builds).where(eq(builds.id, created.id));
       const runtimeAfterFail = await readBuildRuntime(db, created.id);
@@ -600,19 +624,51 @@ describe("Puzzler agentic build harness controls, telemetry, WIP resume, and rea
       expect(runtimeAfterFail?.pauseRequestedAt).not.toBeNull();
       expect(await readBuildPendingControls(db, created.id)).toBeNull();
 
-      // 2. When wakeup succeeds, stage + budget override + steering controls + cleared pause are already persisted atomically.
-      let wakeups = 0;
+      // 2. Transaction-boundary proof (F-005): hold a row lock on competition_build_runtime so an
+      //    atomic continue MUST wait before committing builds.stage = "authoring" or sending any
+      //    wakeup (whereas post-transaction runtime writes would already commit stage + send wakeup).
+      wakeups = 0;
+      setCloudWakeupOutboxStoreForTests(null);
       setCloudJobTransportForTests({
         async send() {
           wakeups++;
-          return { messageId: `msg-${wakeups}` };
+          return { messageId: `msg-continue-${wakeups}` };
         },
       });
-      const continued = await applyBuildControl(db, op.userId, created.id, {
+
+      let signalLocked!: () => void;
+      const runtimeLocked = new Promise<void>((resolve) => {
+        signalLocked = resolve;
+      });
+      let releaseLock!: () => void;
+      const lockReleased = new Promise<void>((resolve) => {
+        releaseLock = resolve;
+      });
+      const lockHolder = db.transaction(async (tx) => {
+        await tx
+          .select({ buildId: schema.competitionBuildRuntime.buildId })
+          .from(schema.competitionBuildRuntime)
+          .where(eq(schema.competitionBuildRuntime.buildId, created.id))
+          .for("update");
+        signalLocked();
+        await Promise.race([lockReleased, new Promise((resolve) => setTimeout(resolve, 5_000))]);
+      });
+
+      await runtimeLocked;
+      const continuePromise = applyBuildControl(db, op.userId, created.id, {
         action: "continue",
         maxBuildCostUsd: 8,
         steeringNote: "Raise budget and tighten scoring labels.",
       });
+      await new Promise((resolve) => setTimeout(resolve, 80));
+
+      const [rowWhileRuntimeLocked] = await db.select().from(builds).where(eq(builds.id, created.id));
+      expect(rowWhileRuntimeLocked?.stage).toBe("needs_revision");
+      expect(wakeups).toBe(0);
+
+      releaseLock();
+      await lockHolder;
+      const continued = await continuePromise;
       expect(continued.stage).toBe("authoring");
       expect(wakeups).toBe(1);
 
@@ -623,6 +679,7 @@ describe("Puzzler agentic build harness controls, telemetry, WIP resume, and rea
       expect(runtimeAfterOk?.workspaceStatus).toBe("active");
       expect(pendingControls?.steeringNote).toBe("Raise budget and tighten scoring labels.");
     } finally {
+      setCloudWakeupOutboxStoreForTests(null);
       setCloudJobTransportForTests(null);
       if (prevQueue === undefined) delete process.env.HOUSE_GAME_LAUNCH_QUEUE_URL;
       else process.env.HOUSE_GAME_LAUNCH_QUEUE_URL = prevQueue;

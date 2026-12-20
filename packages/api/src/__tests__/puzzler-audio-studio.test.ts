@@ -1996,6 +1996,42 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
           signal: abortController.signal,
         }),
       ).rejects.toThrow("worker shutdown");
+
+      // Case 4 (F-006): Late abort occurring AFTER provider image generation resolves (during
+      // post-provider metadata/storage) MUST also propagate cancellation instead of returning
+      // generated rooms with skipped cost reconciliation.
+      const lateAbort = new AbortController();
+      const validPng = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2m8AAAAASUVORK5CYII=",
+        "base64",
+      );
+      globalThis.fetch = Object.assign(
+        async () => {
+          lateAbort.abort(new Error("late shutdown after provider response"));
+          return new Response(
+            JSON.stringify({
+              data: [{ b64_json: validPng.toString("base64") }],
+              usage: {
+                input_tokens: 100,
+                output_tokens: 200,
+                input_tokens_details: { text_tokens: 50, image_tokens: 50, cached_tokens: 0 },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json", "x-request-id": "req-late-abort-1" } },
+          );
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      await expect(
+        generateBuildRoomBackgrounds(db, {
+          buildId: `build-late-abort-${randomUUID().slice(0, 8)}`,
+          ownerId: "room-owner",
+          repositoryRoot: competitionRepositoryRoot,
+          backgroundId: "influence/rooms-v1/lobby",
+          design: { ...design, communication: [] },
+          signal: lateAbort.signal,
+        }),
+      ).rejects.toThrow("late shutdown after provider response");
     } finally {
       globalThis.fetch = originalFetch;
       if (savedGemini === undefined) delete process.env.GEMINI_API_KEY;

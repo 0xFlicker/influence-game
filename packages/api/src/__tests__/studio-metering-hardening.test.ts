@@ -3535,6 +3535,10 @@ describe("Pass A metering, render retry, sparse audio, and retake hardening", ()
       verify: async () => {},
     });
     try {
+      await db
+        .insert(schema.users)
+        .values({ id: "render-clock-user", displayName: "Render Clock User" })
+        .onConflictDoNothing();
       await ensureCreditAccount(db, "render-clock-user", { isProducer: false });
       await db
         .update(schema.creditAccounts)
@@ -3569,11 +3573,20 @@ describe("Pass A metering, render retry, sparse audio, and retake hardening", ()
       const outputSha = "f".repeat(64);
       const outputBytes = 2_000_000;
       await outputTarget(db, job.id, claimed.leaseToken, outputSha, outputBytes);
-      await requestRenderFinalization(db, job.id, claimed.leaseToken, {
+      const receipt = {
         schema: "house.replay-export-receipt",
         outputHash: outputSha,
         bytes: outputBytes,
-      });
+      };
+      // F-001: Concurrent finalization requests must preserve the first uploading -> verifying cutoff
+      // and reject late outputTarget calls that would revert verifying back to uploading.
+      await Promise.all([
+        requestRenderFinalization(db, job.id, claimed.leaseToken, receipt),
+        requestRenderFinalization(db, job.id, claimed.leaseToken, receipt),
+      ]);
+      await expect(outputTarget(db, job.id, claimed.leaseToken, outputSha, outputBytes)).rejects.toThrow(
+        "Stale lease or different output declaration",
+      );
 
       const [verifyingRow] = await db
         .select()
@@ -3589,6 +3602,14 @@ describe("Pass A metering, render retry, sparse audio, and retake hardening", ()
         .update(schema.renderJobs)
         .set({ claimedAt, finishedAt: finalizedAt })
         .where(eq(schema.renderJobs.id, job.id));
+
+      // Even a late idempotent finalization retry cannot overwrite the persisted compute-end timestamp.
+      await requestRenderFinalization(db, job.id, claimed.leaseToken, receipt);
+      const [afterRetryFinalization] = await db
+        .select()
+        .from(schema.renderJobs)
+        .where(eq(schema.renderJobs.id, job.id));
+      expect(afterRetryFinalization?.finishedAt?.getTime()).toBe(finalizedAt.getTime());
 
       await verifyPendingRenderById(db, job.id);
 

@@ -354,6 +354,7 @@ export async function generateBuildRoomBackgrounds(
         metadata: { buildId: input.buildId, roomId: room.id, roomLabel: room.label },
         signal: input.signal,
       });
+      input.signal?.throwIfAborted();
       outcome.rooms.push(generated);
     } catch (error) {
       if (input.signal?.aborted) {
@@ -366,6 +367,7 @@ export async function generateBuildRoomBackgrounds(
       }
     }
   }
+  input.signal?.throwIfAborted();
   return outcome;
 }
 
@@ -417,6 +419,7 @@ export async function regenerateVersionRooms(
         metadata: { versionDigest, roomId: room.id, roomLabel: room.label, regenerationId },
         signal: options.signal,
       });
+      options.signal?.throwIfAborted();
       const { asset } = result;
       generatedRooms.push({
         id: asset.id,
@@ -442,6 +445,7 @@ export async function regenerateVersionRooms(
       }
     }
   }
+  options.signal?.throwIfAborted();
 
   if (generatedRooms.length === 0) {
     throw new PuzzlerError(

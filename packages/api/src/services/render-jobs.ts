@@ -296,7 +296,7 @@ export async function outputTarget(db:DrizzleDB,id:string,token:string,sha256:st
   if(!/^[a-f0-9]{64}$/.test(sha256)||!Number.isSafeInteger(byteLength)||byteLength<=0) throw new RenderJobError("Invalid output declaration",400);
   const key=`renders/v1/${id}/attempts/${hash(token)}/video.mp4`;
   const [row]=await db.update(schema.renderJobs).set({state:"uploading",outputKey:key,outputHash:sha256,outputBytes:byteLength,updatedAt:time()})
-    .where(and(active(id,token),eq(schema.renderJobs.workload,"studio-export"),sql`(${schema.renderJobs.outputKey} IS NULL OR (${schema.renderJobs.outputHash}=${sha256} AND ${schema.renderJobs.outputBytes}=${byteLength}))`)).returning();
+    .where(and(active(id,token),sql`${schema.renderJobs.state} IN ('rendering','uploading')`,eq(schema.renderJobs.workload,"studio-export"),sql`(${schema.renderJobs.outputKey} IS NULL OR (${schema.renderJobs.outputHash}=${sha256} AND ${schema.renderJobs.outputBytes}=${byteLength}))`)).returning();
   if(!row) throw new RenderJobError("Stale lease or different output declaration");
   return renderUpload(key,byteLength,sha256);
 }
@@ -308,17 +308,19 @@ export async function requestRenderFinalization(db:DrizzleDB,id:string,token:str
   if(row.state!=="uploading"||receipt.schema!=="house.replay-export-receipt"||receipt.outputHash!==row.outputHash||receipt.bytes!==row.outputBytes)
     throw new RenderJobError("Receipt does not match output",400);
   const stored=await storeJson(receipt);
-  // Record the worker compute-end timestamp when finalization is accepted so verifier retries
-  // or queue backlog never inflate Fargate wall-clock compute charges.
+  // Record the worker compute-end timestamp once on the uploading -> verifying transition so
+  // concurrent finalization requests or verifier delays never overwrite or inflate compute charges.
   const finalizedAt = new Date();
   const [pending]=await db.update(schema.renderJobs).set({
     state:"verifying",
     receipt:stored,
     finishedAt:finalizedAt,
     updatedAt:finalizedAt.toISOString(),
-  }).where(active(id,token)).returning();
-  if(!pending)throw new RenderJobError("Render lease lost");
-  return renderJobView(pending);
+  }).where(and(active(id,token),eq(schema.renderJobs.state,"uploading"))).returning();
+  if(pending)return renderJobView(pending);
+  const current=await renderJob(db,id);
+  if(current.leaseHash===hash(token)&&["verifying","succeeded"].includes(current.state))return renderJobView(current);
+  throw new RenderJobError("Render lease lost");
 }
 export async function verifyPendingRenderById(db:DrizzleDB,id:string) {
   const [job]=await db.select().from(schema.renderJobs).where(and(eq(schema.renderJobs.id,id),eq(schema.renderJobs.state,"verifying")));
