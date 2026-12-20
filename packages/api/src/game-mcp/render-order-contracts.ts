@@ -62,7 +62,7 @@ export async function writeProductionRender(db:DrizzleDB,userId:string,name:type
           job=renderJobView(await renderJob(db,existing.id));
         }
       } else {
-        job=existing.state==="uploading_inputs"?await queueRenderJob(db,existing.id):renderJobView(existing);
+        job=existing.state==="uploading_inputs"?await queueRenderJob(db,existing.id,{userId,isProducer}):renderJobView(existing);
       }
     }
     else {

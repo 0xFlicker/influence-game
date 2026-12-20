@@ -191,7 +191,7 @@ export async function orderProductionRender(db:DrizzleDB,userId:string,gameId:st
     }
     if(existing.state==="uploading_inputs" && existing.input) {
       const input=await readJson(existing.input);
-      if(input.workload==="studio-export"&&!input.files.length)return queueRenderJob(db,existing.id);
+      if(input.workload==="studio-export"&&!input.files.length)return queueRenderJob(db,existing.id,{userId,isProducer,studioSessionId:options.studioSessionId});
     }
     return renderJobView(existing);
   }

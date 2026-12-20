@@ -10,7 +10,7 @@ import type { BuiltCompetitionPackage, CompetitionMediaAsset, ScenePresentationM
 import { packageOperations } from "@influence/engine/competitions/package-contract";
 import { CompetitionRuntimeError, makeRequest, operations, roleForOperation, type OperationContracts } from "@influence/engine/competitions/protocol";
 import { byteDigest } from "@influence/engine/competitions/package-integrity";
-import { canonicalDigest, objectSchema, validateValue } from "@influence/engine/competitions/schemas";
+import { assertConcreteSchema, canonicalDigest, objectSchema, validateValue } from "@influence/engine/competitions/schemas";
 import { CandidateCompilationError, compilePlugin, typecheckPluginSources } from "../../../competition-sandbox/compiler";
 import { sdkTypesJson } from "../../../competition-sandbox/sdk-types";
 import type { SdkTypeBundle } from "../../../competition-sandbox/build-sdk-types";
@@ -1192,5 +1192,127 @@ test("synthesizeFromSchema generates distinct strings and digests for uniqueItem
     expect(digests).toHaveLength(3);
     expect(new Set(digests).size).toBe(3);
     expect(() => validateValue(uniqueDigestSchema, digests)).not.toThrow();
+  }
+});
+
+test("synthesizeFromSchema preserves required values beyond depth 8 and terminates recursive schemas cleanly", () => {
+  let seed = 0x51a7beef;
+  const rng = () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const buildNestedIntSchema = (levels: number): Record<string, unknown> => {
+    let current: Record<string, unknown> = { type: "integer", minimum: 1, maximum: 1 };
+    for (let i = 0; i < levels; i++) {
+      current = {
+        type: "object",
+        properties: { inner: current },
+        required: ["inner"],
+        additionalProperties: false,
+      };
+    }
+    return current;
+  };
+
+  for (const depth of [9, 24, 50]) {
+    const deepSchema = buildNestedIntSchema(depth);
+    expect(() => assertConcreteSchema(deepSchema)).not.toThrow();
+    for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
+      const value = synthesizeFromSchema(deepSchema, strategy, rng);
+      expect(() => validateValue(deepSchema, value)).not.toThrow();
+      let cursor: unknown = value;
+      for (let i = 0; i < depth; i++) {
+        expect(cursor).toBeObject();
+        cursor = (cursor as Record<string, unknown>).inner;
+      }
+      expect(cursor).toBe(1);
+    }
+  }
+
+  const deepAllOfSchema = {
+    allOf: [
+      buildNestedIntSchema(10),
+      buildNestedIntSchema(10),
+    ],
+  };
+  expect(() => assertConcreteSchema(deepAllOfSchema)).not.toThrow();
+  for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
+    const value = synthesizeFromSchema(deepAllOfSchema, strategy, rng);
+    expect(() => validateValue(deepAllOfSchema, value)).not.toThrow();
+  }
+
+  // Recursive linked-list with non-null base case listed AFTER recursive variant.
+  const recursiveListSchema = {
+    $ref: "#/$defs/node",
+    $defs: {
+      node: {
+        type: "object",
+        properties: {
+          id: { type: "integer", minimum: 1, maximum: 1 },
+          next: { anyOf: [{ $ref: "#/$defs/node" }, { const: "leaf" }] },
+        },
+        required: ["id", "next"],
+        additionalProperties: false,
+      },
+    },
+  };
+  expect(() => assertConcreteSchema(recursiveListSchema)).not.toThrow();
+  for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
+    const value = synthesizeFromSchema(recursiveListSchema, strategy, rng);
+    expect(() => validateValue(recursiveListSchema, value)).not.toThrow();
+  }
+
+  // Recursive tree with array children and optional recursive sibling.
+  const recursiveTreeSchema = {
+    $ref: "#/$defs/tree",
+    $defs: {
+      tree: {
+        type: "object",
+        properties: {
+          label: { type: "string", minLength: 1, maxLength: 8 },
+          children: { type: "array", minItems: 0, maxItems: 3, items: { $ref: "#/$defs/tree" } },
+          sibling: { $ref: "#/$defs/tree" },
+        },
+        required: ["label", "children"],
+        additionalProperties: false,
+      },
+    },
+  };
+  expect(() => assertConcreteSchema(recursiveTreeSchema)).not.toThrow();
+  for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
+    const value = synthesizeFromSchema(recursiveTreeSchema, strategy, rng);
+    expect(() => validateValue(recursiveTreeSchema, value)).not.toThrow();
+  }
+
+  // Mutual recursion across two $defs nodes.
+  const mutualRecursionSchema = {
+    $ref: "#/$defs/a",
+    $defs: {
+      a: {
+        type: "object",
+        properties: {
+          kind: { const: "a" },
+          b: { $ref: "#/$defs/b" },
+        },
+        required: ["kind", "b"],
+        additionalProperties: false,
+      },
+      b: {
+        type: "object",
+        properties: {
+          kind: { const: "b" },
+          next: { oneOf: [{ $ref: "#/$defs/a" }, { const: "done" }] },
+        },
+        required: ["kind", "next"],
+        additionalProperties: false,
+      },
+    },
+  };
+  expect(() => assertConcreteSchema(mutualRecursionSchema)).not.toThrow();
+  for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
+    const value = synthesizeFromSchema(mutualRecursionSchema, strategy, rng);
+    expect(() => validateValue(mutualRecursionSchema, value)).not.toThrow();
   }
 });
