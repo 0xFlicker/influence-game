@@ -241,11 +241,30 @@ test("bundled release commands fail closed before building and verify afterwards
   const dir = await mkdtemp(join(tmpdir(), "house-browse-gate-"));
   const admin = postgres(url, { max: 1, onnotice: () => {} });
   try {
-    const result = await Bun.build({
-      entrypoints: [resolve(import.meta.dir, "../db/public-browse-indexes.ts"), resolve(import.meta.dir, "../db/migrate.ts")],
-      outdir: dir, target: "bun", naming: "[name].js",
-    });
-    expect(result.success).toBe(true);
+    const processExecPath = process.execPath;
+    // Run `bun build` in a child process (matching Dockerfile.api) so in-process
+    // Bun.build resolver state cannot poison subsequent bundled tests in the same shard.
+    const build = Bun.spawn(
+      [
+        processExecPath,
+        "build",
+        resolve(import.meta.dir, "../db/public-browse-indexes.ts"),
+        resolve(import.meta.dir, "../db/migrate.ts"),
+        "--outdir",
+        dir,
+        "--target=bun",
+        "--entry-naming=[name].js",
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    const [buildExit, buildStdout, buildStderr] = await Promise.all([
+      build.exited,
+      new Response(build.stdout).text(),
+      new Response(build.stderr).text(),
+    ]);
+    if (buildExit !== 0) {
+      throw new Error(`Failed to bundle release commands: ${buildStderr || buildStdout}`);
+    }
     const run = async (file: string, ...args: string[]) => {
       const child = Bun.spawn([processExecPath, join(dir, file), ...args], {
         env: { ...process.env, DATABASE_URL: url, DRIZZLE_MIGRATIONS_DIR: resolve(import.meta.dir, "../../drizzle") },
@@ -254,7 +273,6 @@ test("bundled release commands fail closed before building and verify afterwards
       const [exit, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
       return { exit, output: stdout + stderr };
     };
-    const processExecPath = process.execPath;
     const migrationSet = await run("migrate.js", "--print-release-migration-set");
     expect(migrationSet.exit).toBe(0);
     expect(migrationSet.output.trim()).toBe(calculateMigrationSet(resolve(import.meta.dir, "../../drizzle")));

@@ -3,7 +3,22 @@ import { and, asc, eq, isNull, lte, or, sql } from "drizzle-orm";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import type { AuthenticatedAccount } from "./account-authentication.js";
-import { issueInfluenceSession } from "./session-issuance.js";
+import {
+  getCloudAuthStateTransport,
+  lookupAcrossSeedBoundary,
+  type CloudAuthStateTransport,
+  type CloudTokenFamilyState,
+  type CloudWebRefreshToken,
+} from "../lib/aws-dynamodb-auth-state.js";
+import {
+  isSnapshotActiveHuman,
+  isTokenIssuedAfterUserRevocation,
+  resolveUserAuthSnapshot,
+} from "./auth-state-sync.js";
+import {
+  issueInfluenceSession,
+  issueInfluenceSessionFromSnapshot,
+} from "./session-issuance.js";
 
 export const WEB_SESSION_REFRESH_COOKIE = "house_session_refresh";
 /** Sliding refresh token lifetime: 90 days of inactivity before sign-in is required again. */
@@ -37,6 +52,88 @@ export interface IssuedWebRefreshToken {
   refreshToken: string;
   maxAge: number;
   tokenFamilyId: string;
+}
+
+const CLOUD_WEB_REFRESH_TTL_GRACE_SECONDS = 7 * 24 * 60 * 60;
+
+export async function issueCloudWebSessionRefreshToken(
+  userId: string,
+  options?: { authenticatedAt?: Date; now?: Date },
+): Promise<IssuedWebRefreshToken> {
+  const transport = getCloudAuthStateTransport();
+  if (!transport) {
+    throw new Error("Cloud auth state transport is not configured");
+  }
+  const now = options?.now ?? new Date();
+  const authenticatedAt = options?.authenticatedAt ?? now;
+  const refreshToken = generateWebRefreshToken();
+  const tokenFamilyId = randomUUID();
+  const expiresAtMs = now.getTime() + WEB_SESSION_REFRESH_TTL_SECONDS * 1000;
+  const ttlEpochSeconds = Math.ceil(expiresAtMs / 1000) + CLOUD_WEB_REFRESH_TTL_GRACE_SECONDS;
+
+  const doc: CloudWebRefreshToken = {
+    id: randomUUID(),
+    tokenHash: hashWebRefreshToken(refreshToken),
+    tokenFamilyId,
+    userId,
+    authenticatedAtMs: authenticatedAt.getTime(),
+    expiresAtMs,
+    replacedAtMs: null,
+    revokedAtMs: null,
+    reusedAtMs: null,
+    createdAtMs: now.getTime(),
+  };
+  const family: CloudTokenFamilyState = {
+    familyId: tokenFamilyId,
+    userId,
+    revokedAt: null,
+    createdAtMs: now.getTime(),
+  };
+  await transport.putWebRefreshToken(doc, ttlEpochSeconds, {
+    state: family,
+    ttlEpochSeconds,
+  });
+
+  return {
+    refreshToken,
+    maxAge: WEB_SESSION_REFRESH_TTL_SECONDS,
+    tokenFamilyId,
+  };
+}
+
+export async function mirrorIssuedWebRefreshTokenToCloud(
+  issued: IssuedWebRefreshToken,
+  userId: string,
+  options?: { authenticatedAt?: Date; now?: Date },
+): Promise<void> {
+  const transport = getCloudAuthStateTransport();
+  if (!transport) return;
+  const now = options?.now ?? new Date();
+  const authenticatedAt = options?.authenticatedAt ?? now;
+  const expiresAtMs = now.getTime() + issued.maxAge * 1000;
+  const ttlEpochSeconds = Math.ceil(expiresAtMs / 1000) + CLOUD_WEB_REFRESH_TTL_GRACE_SECONDS;
+  const doc: CloudWebRefreshToken = {
+    id: randomUUID(),
+    tokenHash: hashWebRefreshToken(issued.refreshToken),
+    tokenFamilyId: issued.tokenFamilyId,
+    userId,
+    authenticatedAtMs: authenticatedAt.getTime(),
+    expiresAtMs,
+    replacedAtMs: null,
+    revokedAtMs: null,
+    reusedAtMs: null,
+    createdAtMs: now.getTime(),
+  };
+  const family: CloudTokenFamilyState = {
+    familyId: issued.tokenFamilyId,
+    userId,
+    revokedAt: null,
+    createdAtMs: now.getTime(),
+  };
+  await transport.putWebRefreshToken(doc, ttlEpochSeconds, {
+    state: family,
+    ttlEpochSeconds,
+  });
 }
 
 export async function issueWebSessionRefreshToken(
@@ -91,25 +188,263 @@ async function lockWebRefreshTokenFamily(
   );
 }
 
+async function rotateCloudWebSessionRefreshToken(
+  db: DrizzleDB,
+  transport: CloudAuthStateTransport,
+  tokenHash: string,
+  readNowMs: () => number,
+  options?: {
+    expectedUserId?: string;
+    ensureDatabaseReady?: () => Promise<unknown>;
+    projectCloudSession?: typeof issueInfluenceSessionFromSnapshot;
+  },
+): Promise<RotateWebSessionResult | null> {
+  const projectCloud = options?.projectCloudSession ?? issueInfluenceSessionFromSnapshot;
+  const nowMs = readNowMs();
+  const nowIso = new Date(nowMs).toISOString();
+  const expectedUserId = options?.expectedUserId;
+  const bundle = await transport.getWebRefreshTokenBundle(tokenHash);
+  if (!bundle.token) return null;
+
+  const current = bundle.token;
+  if (expectedUserId && current.userId !== expectedUserId) {
+    return { status: "account_mismatch", clearCookie: true };
+  }
+  if (current.revokedAtMs !== null || !bundle.family || bundle.family.revokedAt !== null) {
+    return { status: "revoked", clearCookie: true };
+  }
+  if (current.expiresAtMs <= nowMs) {
+    return { status: "expired", clearCookie: true };
+  }
+
+  const snapshot = bundle.user ?? await resolveUserAuthSnapshot(db, current.userId, {
+    ensureDatabaseReady: options?.ensureDatabaseReady,
+    nowMs,
+  });
+  if (!isSnapshotActiveHuman(snapshot) || !isTokenIssuedAfterUserRevocation(snapshot, current.createdAtMs)) {
+    await transport.revokeWebFamily(
+      current.tokenFamilyId,
+      current.userId,
+      nowIso,
+      Math.ceil(current.expiresAtMs / 1000) + CLOUD_WEB_REFRESH_TTL_GRACE_SECONDS,
+    );
+    return { status: "invalid", clearCookie: true };
+  }
+
+  const authenticatedAtSeconds = Math.floor(current.authenticatedAtMs / 1000);
+  if (current.replacedAtMs !== null) {
+    const checkNowMs = readNowMs();
+    const elapsedMs = checkNowMs - current.replacedAtMs;
+    if (elapsedMs >= -5_000 && elapsedMs <= WEB_SESSION_REFRESH_CONCURRENCY_GRACE_MS) {
+      const session = await projectCloud(snapshot, {
+        authenticatedAt: authenticatedAtSeconds,
+      });
+      return {
+        status: "ok",
+        session,
+        refreshToken: null,
+        maxAge: WEB_SESSION_REFRESH_TTL_SECONDS,
+      };
+    }
+    await transport.revokeWebFamily(
+      current.tokenFamilyId,
+      current.userId,
+      new Date(checkNowMs).toISOString(),
+      Math.ceil(current.expiresAtMs / 1000) + CLOUD_WEB_REFRESH_TTL_GRACE_SECONDS,
+      tokenHash,
+    );
+    return { status: "reused", clearCookie: true };
+  }
+
+  const session = await projectCloud(snapshot, {
+    authenticatedAt: authenticatedAtSeconds,
+  });
+  const nextRefreshToken = generateWebRefreshToken();
+  const nextExpiresAtMs = nowMs + WEB_SESSION_REFRESH_TTL_SECONDS * 1000;
+  const nextTtl = Math.ceil(nextExpiresAtMs / 1000) + CLOUD_WEB_REFRESH_TTL_GRACE_SECONDS;
+  const newTokenDoc: CloudWebRefreshToken = {
+    id: randomUUID(),
+    tokenHash: hashWebRefreshToken(nextRefreshToken),
+    tokenFamilyId: current.tokenFamilyId,
+    userId: current.userId,
+    authenticatedAtMs: current.authenticatedAtMs,
+    expiresAtMs: nextExpiresAtMs,
+    replacedAtMs: null,
+    revokedAtMs: null,
+    reusedAtMs: null,
+    createdAtMs: nowMs,
+  };
+  const rotated = await transport.rotateWebRefreshToken({
+    oldTokenHash: tokenHash,
+    tokenFamilyId: current.tokenFamilyId,
+    replacedAtMs: nowMs,
+    newToken: newTokenDoc,
+    newTtlEpochSeconds: nextTtl,
+    familyTtlEpochSeconds: nextTtl,
+  });
+  if (rotated.ok) {
+    return {
+      status: "ok",
+      session,
+      refreshToken: nextRefreshToken,
+      maxAge: WEB_SESSION_REFRESH_TTL_SECONDS,
+    };
+  }
+  if (rotated.reason === "family_revoked") {
+    return { status: "revoked", clearCookie: true };
+  }
+  // Concurrent rotation or logout raced with us — re-read once with a fresh
+  // clock reading so an earlier-started request that finishes after a newer
+  // winner never computes a negative elapsedMs and misclassifies grace as reuse.
+  const reread = await transport.getWebRefreshTokenBundle(tokenHash);
+  if (!reread.family || reread.family.revokedAt !== null || reread.token?.revokedAtMs !== null) {
+    return { status: "revoked", clearCookie: true };
+  }
+  if (reread.token?.replacedAtMs !== null && reread.token?.replacedAtMs !== undefined) {
+    const rereadNowMs = readNowMs();
+    const elapsedMs = rereadNowMs - reread.token.replacedAtMs;
+    // Allow small cross-instance clock skew (up to 5s) when another instance won the race.
+    if (elapsedMs >= -5_000 && elapsedMs <= WEB_SESSION_REFRESH_CONCURRENCY_GRACE_MS) {
+      return {
+        status: "ok",
+        session,
+        refreshToken: null,
+        maxAge: WEB_SESSION_REFRESH_TTL_SECONDS,
+      };
+    }
+  }
+  await transport.revokeWebFamily(
+    current.tokenFamilyId,
+    current.userId,
+    new Date(readNowMs()).toISOString(),
+    nextTtl,
+    tokenHash,
+  );
+  return { status: "reused", clearCookie: true };
+}
+
 export async function rotateWebSessionRefreshToken(
   db: DrizzleDB,
   rawRefreshToken: unknown,
   options?: {
     now?: Date;
+    nowFn?: () => number;
     /** When provided, refuse to refresh if the cookie belongs to a different account. */
     expectedUserId?: string;
-    /** Overridable for testing transactional rollback on projection failure. */
+    /** Overridable for testing transactional rollback on projection failure (PG path). */
     issueSession?: typeof issueInfluenceSession;
+    /** Overridable for testing cloud projection failure rollback safety. */
+    projectCloudSession?: typeof issueInfluenceSessionFromSnapshot;
+    ensureDatabaseReady?: () => Promise<unknown>;
   },
 ): Promise<RotateWebSessionResult> {
   if (!isPlausibleWebRefreshToken(rawRefreshToken)) {
     return { status: "invalid", clearCookie: true };
   }
 
-  const now = options?.now ?? new Date();
+  const readNowMs = () =>
+    options?.nowFn
+      ? options.nowFn()
+      : options?.now
+        ? options.now.getTime()
+        : Date.now();
   const expectedUserId = options?.expectedUserId;
   const projectSession = options?.issueSession ?? issueInfluenceSession;
   const tokenHash = hashWebRefreshToken(rawRefreshToken);
+
+  const transport = getCloudAuthStateTransport();
+  if (transport && !options?.issueSession) {
+    const lookup = await lookupAcrossSeedBoundary(transport, () =>
+      rotateCloudWebSessionRefreshToken(
+        db,
+        transport,
+        tokenHash,
+        readNowMs,
+        {
+          expectedUserId,
+          ensureDatabaseReady: options?.ensureDatabaseReady,
+          projectCloudSession: options?.projectCloudSession,
+        },
+      ),
+    );
+    if (lookup.hit) return lookup.value;
+    if (lookup.authoritativeMiss) {
+      return { status: "invalid", clearCookie: true };
+    }
+    await options?.ensureDatabaseReady?.();
+
+    // Pre-seed cutover (RUN-13, RUN-19, RUN-20, SEC-9): lazily import the unmodified PG
+    // refresh token + family (monotonically preserving revocations and extending TTL),
+    // then delegate atomically to DynamoDB's TransactWriteItems rotation so a transient
+    // projection or write failure never permanently consumes the refresh token.
+    const [matched] = await db
+      .select()
+      .from(schema.userSessionRefreshTokens)
+      .where(eq(schema.userSessionRefreshTokens.tokenHash, tokenHash));
+    if (!matched) {
+      return { status: "invalid", clearCookie: true };
+    }
+    const familyRows = await db
+      .select({
+        revokedAt: schema.userSessionRefreshTokens.revokedAt,
+        expiresAt: schema.userSessionRefreshTokens.expiresAt,
+        createdAt: schema.userSessionRefreshTokens.createdAt,
+      })
+      .from(schema.userSessionRefreshTokens)
+      .where(eq(schema.userSessionRefreshTokens.tokenFamilyId, matched.tokenFamilyId));
+    const nowMs = readNowMs();
+    let pgFamilyRevokedAt: string | null = matched.revokedAt ? matched.revokedAt.toISOString() : null;
+    let minCreatedAtMs = matched.createdAt.getTime();
+    let maxFamilyExpMs = Math.max(
+      nowMs + WEB_SESSION_REFRESH_TTL_SECONDS * 1000,
+      matched.expiresAt.getTime(),
+    );
+    for (const row of familyRows) {
+      if (!pgFamilyRevokedAt && row.revokedAt) pgFamilyRevokedAt = row.revokedAt.toISOString();
+      const cMs = row.createdAt.getTime();
+      if (cMs < minCreatedAtMs) minCreatedAtMs = cMs;
+      const eMs = row.expiresAt.getTime();
+      if (eMs > maxFamilyExpMs) maxFamilyExpMs = eMs;
+    }
+    await transport.putFamilyMonotonic(
+      "web",
+      {
+        familyId: matched.tokenFamilyId,
+        userId: matched.userId,
+        revokedAt: pgFamilyRevokedAt,
+        createdAtMs: minCreatedAtMs,
+      },
+      Math.ceil(maxFamilyExpMs / 1000) + CLOUD_WEB_REFRESH_TTL_GRACE_SECONDS,
+    );
+    await transport.putWebRefreshTokenIfAbsent(
+      {
+        id: matched.id,
+        tokenHash,
+        tokenFamilyId: matched.tokenFamilyId,
+        userId: matched.userId,
+        authenticatedAtMs: matched.authenticatedAt.getTime(),
+        expiresAtMs: matched.expiresAt.getTime(),
+        replacedAtMs: matched.replacedAt ? matched.replacedAt.getTime() : null,
+        revokedAtMs: matched.revokedAt ? matched.revokedAt.getTime() : null,
+        reusedAtMs: matched.reusedAt ? matched.reusedAt.getTime() : null,
+        createdAtMs: matched.createdAt.getTime(),
+      },
+      Math.ceil(Math.max(matched.expiresAt.getTime(), nowMs) / 1000)
+        + CLOUD_WEB_REFRESH_TTL_GRACE_SECONDS,
+    );
+    const delegated = await rotateCloudWebSessionRefreshToken(
+      db,
+      transport,
+      tokenHash,
+      readNowMs,
+      {
+        expectedUserId,
+        ensureDatabaseReady: options?.ensureDatabaseReady,
+        projectCloudSession: options?.projectCloudSession,
+      },
+    );
+    return delegated ?? { status: "invalid", clearCookie: true };
+  }
 
   type RotationTxOutcome =
     | {
@@ -117,7 +452,9 @@ export async function rotateWebSessionRefreshToken(
       session: Awaited<ReturnType<typeof issueInfluenceSession>>;
       nextRefreshToken: string | null;
     }
-    | { status: "invalid" | "expired" | "revoked" | "reused" | "account_mismatch" };
+    | {
+      status: "invalid" | "expired" | "revoked" | "reused" | "account_mismatch";
+    };
 
   const outcome = await db.transaction<RotationTxOutcome>(async (tx) => {
     const [matched] = await tx
@@ -149,6 +486,12 @@ export async function rotateWebSessionRefreshToken(
       return { status: "invalid" };
     }
 
+    // Read a fresh clock AFTER acquiring the family lock so an earlier-started
+    // tab that awaited the lock behind a later-started winner computes elapsed
+    // time against the current clock rather than a stale pre-lock timestamp (SEC-7).
+    const lockNowMs = readNowMs();
+    const lockNow = new Date(lockNowMs);
+
     if (expectedUserId && current.userId !== expectedUserId) {
       return { status: "account_mismatch" };
     }
@@ -157,7 +500,7 @@ export async function rotateWebSessionRefreshToken(
       return { status: "revoked" };
     }
 
-    if (current.expiresAt.getTime() <= now.getTime()) {
+    if (current.expiresAt.getTime() <= lockNowMs) {
       return { status: "expired" };
     }
 
@@ -191,7 +534,7 @@ export async function rotateWebSessionRefreshToken(
     ) {
       await tx
         .update(schema.userSessionRefreshTokens)
-        .set({ revokedAt: now })
+        .set({ revokedAt: lockNow })
         .where(and(
           eq(schema.userSessionRefreshTokens.tokenFamilyId, current.tokenFamilyId),
           isNull(schema.userSessionRefreshTokens.revokedAt),
@@ -210,9 +553,9 @@ export async function rotateWebSessionRefreshToken(
     const authenticatedAtSeconds = Math.floor(current.authenticatedAt.getTime() / 1000);
 
     if (current.replacedAt !== null) {
-      const elapsedSinceReplacementMs = now.getTime() - current.replacedAt.getTime();
+      const elapsedSinceReplacementMs = lockNowMs - current.replacedAt.getTime();
       if (
-        elapsedSinceReplacementMs >= 0
+        elapsedSinceReplacementMs >= -5_000
         && elapsedSinceReplacementMs <= WEB_SESSION_REFRESH_CONCURRENCY_GRACE_MS
       ) {
         const session = await projectSession(tx, authenticatedAccount, {
@@ -229,11 +572,11 @@ export async function rotateWebSessionRefreshToken(
       // the entire session family so a stolen token cannot persist.
       await tx
         .update(schema.userSessionRefreshTokens)
-        .set({ reusedAt: now, revokedAt: now })
+        .set({ reusedAt: lockNow, revokedAt: lockNow })
         .where(eq(schema.userSessionRefreshTokens.id, current.id));
       await tx
         .update(schema.userSessionRefreshTokens)
-        .set({ revokedAt: now })
+        .set({ revokedAt: lockNow })
         .where(and(
           eq(schema.userSessionRefreshTokens.tokenFamilyId, current.tokenFamilyId),
           isNull(schema.userSessionRefreshTokens.revokedAt),
@@ -249,21 +592,24 @@ export async function rotateWebSessionRefreshToken(
     });
 
     const nextRefreshToken = generateWebRefreshToken();
-    const nextExpiresAt = new Date(now.getTime() + WEB_SESSION_REFRESH_TTL_SECONDS * 1000);
+    const nextExpiresAtMs = lockNowMs + WEB_SESSION_REFRESH_TTL_SECONDS * 1000;
+    const nextExpiresAt = new Date(nextExpiresAtMs);
+    const nextTokenId = randomUUID();
+    const nextTokenHash = hashWebRefreshToken(nextRefreshToken);
 
     await tx
       .update(schema.userSessionRefreshTokens)
-      .set({ replacedAt: now, lastUsedAt: now })
+      .set({ replacedAt: lockNow, lastUsedAt: lockNow })
       .where(eq(schema.userSessionRefreshTokens.id, current.id));
 
     await tx.insert(schema.userSessionRefreshTokens).values({
-      id: randomUUID(),
-      tokenHash: hashWebRefreshToken(nextRefreshToken),
+      id: nextTokenId,
+      tokenHash: nextTokenHash,
       tokenFamilyId: current.tokenFamilyId,
       userId: current.userId,
       authenticatedAt: current.authenticatedAt,
       expiresAt: nextExpiresAt,
-      createdAt: now,
+      createdAt: lockNow,
     });
 
     return {
@@ -360,13 +706,58 @@ export async function revokeWebSessionRefreshTokenInTx(
 export async function revokeWebSessionRefreshToken(
   db: Pick<DrizzleDB, "transaction">,
   rawRefreshToken: unknown,
-  options?: { now?: Date },
+  options?: { now?: Date; ensureDatabaseReady?: () => Promise<unknown> },
 ): Promise<boolean> {
   if (!isPlausibleWebRefreshToken(rawRefreshToken)) {
     return false;
   }
-  return db.transaction((tx) =>
-    revokeWebSessionRefreshTokenInTx(tx, rawRefreshToken, options));
+  const transport = getCloudAuthStateTransport();
+  if (transport) {
+    const now = options?.now ?? new Date();
+    const tokenHash = hashWebRefreshToken(rawRefreshToken);
+    const lookup = await lookupAcrossSeedBoundary(transport, async () => {
+      const bundle = await transport.getWebRefreshTokenBundle(tokenHash);
+      return bundle.token;
+    });
+    if (lookup.hit) {
+      await transport.revokeWebFamily(
+        lookup.value.tokenFamilyId,
+        lookup.value.userId,
+        now.toISOString(),
+        Math.ceil(Math.max(lookup.value.expiresAtMs, now.getTime()) / 1000) + CLOUD_WEB_REFRESH_TTL_GRACE_SECONDS,
+      );
+      return true;
+    }
+    if (lookup.authoritativeMiss) {
+      return false;
+    }
+    await options?.ensureDatabaseReady?.();
+  }
+  const now = options?.now ?? new Date();
+  const revokedMeta = await db.transaction(async (tx) => {
+    const tokenHash = hashWebRefreshToken(rawRefreshToken);
+    const [matched] = await tx
+      .select({
+        tokenFamilyId: schema.userSessionRefreshTokens.tokenFamilyId,
+        userId: schema.userSessionRefreshTokens.userId,
+        expiresAt: schema.userSessionRefreshTokens.expiresAt,
+      })
+      .from(schema.userSessionRefreshTokens)
+      .where(eq(schema.userSessionRefreshTokens.tokenHash, tokenHash));
+    const revoked = await revokeWebSessionRefreshTokenInTx(tx, rawRefreshToken, options);
+    return revoked && matched ? matched : null;
+  });
+  if (!revokedMeta) return false;
+  if (transport) {
+    await transport.revokeWebFamily(
+      revokedMeta.tokenFamilyId,
+      revokedMeta.userId,
+      now.toISOString(),
+      Math.ceil(Math.max(revokedMeta.expiresAt.getTime(), now.getTime()) / 1000)
+        + CLOUD_WEB_REFRESH_TTL_GRACE_SECONDS,
+    );
+  }
+  return true;
 }
 
 export async function pruneExpiredWebRefreshTokens(

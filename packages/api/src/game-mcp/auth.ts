@@ -1,12 +1,13 @@
 import type { DrizzleDB } from "../db/index.js";
 import {
   getMcpOAuthResourceUri,
-  introspectMcpAccessToken,
+  introspectMcpAccessTokenWithSnapshot,
   isCanonicalMcpResourceUri,
   MCP_OAUTH_AUDIENCE,
   MCP_OAUTH_PROTECTED_RESOURCE_METADATA_PATH,
   MCP_OAUTH_PURPOSE,
   type McpAuthProfile,
+  type McpOAuthOperationOptions,
 } from "../services/mcp-oauth.js";
 import {
   MCP_OAUTH_DEFAULT_SCOPES,
@@ -16,6 +17,7 @@ import {
   parseAndValidateMcpOAuthScopes,
   type McpOAuthScope,
 } from "../services/mcp-scope-policy.js";
+import { projectSnapshotLegalAcceptance } from "../services/auth-state-sync.js";
 import { projectCurrentLegalAcceptance } from "../services/legal-acceptance.js";
 
 export interface GameMcpAuthContext {
@@ -72,15 +74,24 @@ export function extractBearerToken(header: string | undefined): string | null {
 export async function validateGameMcpBearerToken(
   db: DrizzleDB,
   token: string,
+  options?: McpOAuthOperationOptions,
 ): Promise<GameMcpAuthResult> {
-  const introspection = await introspectMcpAccessToken(db, token);
+  const { introspection, userSnapshot } = await introspectMcpAccessTokenWithSnapshot(
+    db,
+    token,
+    undefined,
+    options,
+  );
   if (!introspection.active) {
     return { ok: false, status: 401, reason: "inactive_token" };
   }
   if (!introspection.sub) {
     return { ok: false, status: 401, reason: "invalid_token_claims" };
   }
-  if (!(await projectCurrentLegalAcceptance(db, introspection.sub)).accepted) {
+  const legalAccepted = userSnapshot
+    ? projectSnapshotLegalAcceptance(userSnapshot).accepted
+    : (await projectCurrentLegalAcceptance(db, introspection.sub)).accepted;
+  if (!legalAccepted) {
     return { ok: false, status: 403, reason: "legal_acceptance_required" };
   }
 

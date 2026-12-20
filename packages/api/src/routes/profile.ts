@@ -14,7 +14,8 @@ import {
   requireAuth,
   type AuthEnv,
 } from "../middleware/auth.js";
-import { databaseWakingResponse } from "../middleware/database-wake.js";
+import { authStateUnavailableResponse, databaseWakingResponse } from "../middleware/database-wake.js";
+import { isDynamoAuthUnavailableError } from "../lib/aws-dynamodb-auth-state.js";
 import { markApiFailure } from "../middleware/request-diagnostics.js";
 import { parseJsonBody } from "../lib/parse-json-body.js";
 import { isInviteRequired } from "../lib/invite-codes.js";
@@ -30,6 +31,7 @@ import {
   validatePublicPlayerHandle,
 } from "../lib/public-player-identity.js";
 import { projectAuthenticatedPublicIdentity } from "../services/authenticated-public-identity.js";
+import { syncUserAuthSnapshotToCloud } from "../services/auth-state-sync.js";
 import {
   readPublicLeaderboardProjection,
   refreshPublicProjectionsBestEffort,
@@ -239,6 +241,7 @@ export function createProfileRoutes(db: DrizzleDB, options: ProfileRoutesOptions
       if (!updated) {
         return c.json({ error: "User not found" }, 404);
       }
+      await syncUserAuthSnapshotToCloud(db, user.id);
       await refreshPublicProjectionsBestEffort(db, {
         kind: "player_profile_updated",
         userId: user.id,
@@ -250,6 +253,9 @@ export function createProfileRoutes(db: DrizzleDB, options: ProfileRoutesOptions
       if (isTransientDatabaseWakeError(error)) {
         options.onDatabaseWakeFailure?.();
         return databaseWakingResponse(c, error);
+      }
+      if (isDynamoAuthUnavailableError(error)) {
+        return authStateUnavailableResponse(c, error);
       }
       if (!isPublicPlayerHandleConflict(error)) {
         throw error;
