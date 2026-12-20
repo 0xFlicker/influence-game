@@ -14,6 +14,7 @@ import {
   WATCH_PROGRESS_BATCH_LIMIT,
   type WatchProgressCardSummary,
 } from "@influence/engine/watch-tracking";
+import { getAuthToken } from "@/lib/api";
 import {
   fetchServerWatchProgressBatchResult,
   hasAuthenticatedWatchSession,
@@ -99,14 +100,42 @@ export function WatchProgressProvider({ children }: { children: ReactNode }) {
     if (allPending.length === 0) return;
 
     const requestGen = scopeGenerationRef.current;
+    const requestScope = scopeRef.current;
+    const requestToken = getAuthToken();
+    if (!requestToken || !hasAuthenticatedWatchSession(requestToken)) {
+      return;
+    }
     for (let offset = 0; offset < allPending.length; offset += WATCH_PROGRESS_BATCH_LIMIT) {
       const chunk = allPending.slice(offset, offset + WATCH_PROGRESS_BATCH_LIMIT);
       for (const id of chunk) requestedIdsRef.current.add(id);
-      void fetchServerWatchProgressBatchResult(chunk).then((result) => {
+      void fetchServerWatchProgressBatchResult(chunk, undefined, requestToken).then((result) => {
         if (scopeGenerationRef.current !== requestGen) return;
         if (!result.ok) {
           for (const id of chunk) requestedIdsRef.current.delete(id);
-          if (!result.retryable || !hasAuthenticatedWatchSession()) return;
+          const liveToken = getAuthToken();
+          const rotatedSameScopeAuthFailure =
+            result.status === 401
+            && Boolean(liveToken)
+            && liveToken !== requestToken
+            && resolveWatchViewerScope(liveToken) === requestScope
+            && hasAuthenticatedWatchSession(liveToken);
+          if ((!result.retryable && !rotatedSameScopeAuthFailure) || !hasAuthenticatedWatchSession(liveToken)) return;
+
+          if (rotatedSameScopeAuthFailure) {
+            let requeued = false;
+            for (const id of chunk) {
+              if ((mountedCountsRef.current.get(id) ?? 0) <= 0) continue;
+              const prevAttempts = retryAttemptsRef.current.get(id) ?? 0;
+              if (prevAttempts >= MAX_BATCH_RETRY_ATTEMPTS) continue;
+              retryAttemptsRef.current.set(id, prevAttempts + 1);
+              if (!requestedIdsRef.current.has(id) && !pendingIdsRef.current.has(id)) {
+                pendingIdsRef.current.add(id);
+                requeued = true;
+              }
+            }
+            if (requeued) scheduleBatch();
+            return;
+          }
 
           const retryAfterMs = result.retryAfterMs ?? 0;
           if (retryAfterMs > 0) {

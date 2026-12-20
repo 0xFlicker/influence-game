@@ -2393,4 +2393,118 @@ describe("MomentReactions and GameCard progress bar markup", () => {
     expect(result.stderr.toString()).toBe("");
     expect(result.exitCode).toBe(0);
   });
+
+  test("WatchProgressProvider retries mounted cards when a delayed old-token 401 arrives after same-scope auth:session-refreshed", () => {
+    const result = Bun.spawnSync(
+      [
+        process.execPath,
+        "-e",
+        `
+          import { strict as assert } from "node:assert";
+          import { Window } from "happy-dom";
+
+          const dom = new Window({ url: "http://localhost/games" });
+          for (const name of ["window", "document", "navigator", "localStorage", "sessionStorage", "HTMLElement", "Element", "Node", "Event", "CustomEvent"]) {
+            Object.defineProperty(globalThis, name, { configurable: true, value: name === "window" ? dom : dom[name] });
+          }
+
+          const nowSec = Math.floor(Date.now() / 1000);
+          const makeJwt = (sub, jti) => {
+            const h = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
+            const p = Buffer.from(JSON.stringify({ sub, exp: nowSec + 3600, jti })).toString("base64url");
+            return h + "." + p + ".sig";
+          };
+
+          const oldToken = makeJwt("alice", "old-batch-jwt");
+          const newToken = makeJwt("alice", "new-batch-jwt");
+
+          const { createElement } = await import("react");
+          const { render, act, cleanup, waitFor } = await import("@testing-library/react");
+          const { setAuthToken } = await import("./src/lib/api");
+          const { WatchProgressProvider, useCardWatchProgress } = await import("./src/components/watch/watch-progress-context");
+
+          setAuthToken(oldToken);
+
+          let resolveFirstFetch;
+          const seenAuthHeaders = [];
+          globalThis.fetch = (_input, init) => {
+            const auth = init?.headers?.Authorization ?? null;
+            seenAuthHeaders.push(auth);
+            if (seenAuthHeaders.length === 1) {
+              return new Promise((resolve) => {
+                resolveFirstFetch = resolve;
+              });
+            }
+            return Promise.resolve(
+              new Response(
+                JSON.stringify({
+                  items: {
+                    "game-rotated-batch": {
+                      gameId: "game-rotated-batch",
+                      progressRatio: 0.58,
+                      completed: false,
+                      audience: null,
+                      updatedAtMs: Date.now(),
+                    },
+                  },
+                }),
+                { status: 200, headers: { "Content-Type": "application/json" } },
+              ),
+            );
+          };
+
+          function CardProbe({ gameId }) {
+            const summary = useCardWatchProgress(gameId, true);
+            return createElement("div", { "data-card": gameId }, summary ? String(Math.round(summary.progressRatio * 100)) : "none");
+          }
+
+          let view;
+          await act(async () => {
+            view = render(
+              createElement(
+                WatchProgressProvider,
+                null,
+                createElement(CardProbe, { gameId: "game-rotated-batch" }),
+              ),
+            );
+          });
+
+          // Wait until the first batch request is in flight with oldToken.
+          await waitFor(() => {
+            assert.equal(seenAuthHeaders.length, 1);
+            assert.equal(seenAuthHeaders[0], "Bearer " + oldToken);
+          }, { timeout: 2000 });
+
+          // Same-user token rotates while the old-token batch is still in flight!
+          await act(async () => {
+            setAuthToken(newToken);
+            dom.dispatchEvent(new dom.CustomEvent("auth:session-refreshed", { detail: { token: newToken } }));
+          });
+
+          // Now the delayed old-token batch resolves with 401 -> MUST requeue and retry with newToken!
+          await act(async () => {
+            resolveFirstFetch(
+              new Response(JSON.stringify({ error: "Invalid or expired session" }), {
+                status: 401,
+                headers: { "Content-Type": "application/json" },
+              }),
+            );
+            await Promise.resolve();
+          });
+
+          await waitFor(() => {
+            assert.equal(view.container.querySelector("[data-card='game-rotated-batch']")?.textContent, "58");
+          }, { timeout: 2000 });
+          assert.deepEqual(seenAuthHeaders, ["Bearer " + oldToken, "Bearer " + newToken]);
+
+          await act(async () => cleanup());
+          await dom.close();
+          process.exit(0);
+        `,
+      ],
+      { cwd: resolve(import.meta.dir, "../.."), stdout: "pipe", stderr: "pipe" },
+    );
+    expect(result.stderr.toString()).toBe("");
+    expect(result.exitCode).toBe(0);
+  });
 });

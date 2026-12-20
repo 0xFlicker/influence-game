@@ -419,7 +419,7 @@ export async function saveServerWatchProgress(
 
 export type WatchProgressBatchFetchResult =
   | { ok: true; items: Record<string, WatchProgressCardSummary> }
-  | { ok: false; retryable: boolean; retryAfterMs?: number };
+  | { ok: false; retryable: boolean; status?: number; retryAfterMs?: number };
 
 const MAX_RETRY_AFTER_MS = 120_000;
 
@@ -442,10 +442,10 @@ export function parseRetryAfterMs(headerValue: string | null, nowMs = Date.now()
 export async function fetchServerWatchProgressBatchResult(
   gameIds: readonly string[],
   signal?: AbortSignal,
+  tokenOverride?: string | null,
 ): Promise<WatchProgressBatchFetchResult> {
-  if (!hasAuthenticatedWatchSession()) return { ok: false, retryable: false };
-  const token = getAuthToken();
-  if (!token) return { ok: false, retryable: false };
+  const token = tokenOverride !== undefined ? tokenOverride : getAuthToken();
+  if (!token || !hasAuthenticatedWatchSession(token)) return { ok: false, retryable: false };
   const uniqueIds = [...new Set(gameIds.filter(isValidWatchGameId))].slice(0, WATCH_PROGRESS_BATCH_LIMIT);
   if (uniqueIds.length === 0) return { ok: true, items: {} };
   try {
@@ -465,6 +465,7 @@ export async function fetchServerWatchProgressBatchResult(
       return {
         ok: false,
         retryable,
+        status: res.status,
         ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
       };
     }
