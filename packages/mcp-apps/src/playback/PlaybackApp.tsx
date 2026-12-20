@@ -24,6 +24,7 @@ export function PlaybackApp({
 }: PlaybackAppProps = {}) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const initialThemeByUrlRef = useRef<{ url: string; theme: "light" | "dark" } | null>(null);
+  const switchRequestIdRef = useRef(0);
   const [payload, setPayload] = useState<PlaybackPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -32,6 +33,7 @@ export function PlaybackApp({
   const [contextAttached, setContextAttached] = useState(false);
 
   const handleToolResult = useCallback((result: McpToolCallResult) => {
+    switchRequestIdRef.current += 1;
     setLoading(false);
     setContextAttached(false);
     setLiveState(null);
@@ -46,11 +48,13 @@ export function PlaybackApp({
   }, []);
 
   const handleToolInput = useCallback(() => {
+    switchRequestIdRef.current += 1;
     setLoading(true);
     setErrorMessage(null);
   }, []);
 
   const handleToolCancelled = useCallback((reason?: string) => {
+    switchRequestIdRef.current += 1;
     setLoading(false);
     setErrorMessage(reason ? `Cancelled: ${reason}` : "Request cancelled.");
   }, []);
@@ -107,12 +111,15 @@ export function PlaybackApp({
   const handleSelectRecent = useCallback(
     async (slug: string) => {
       if (!mcp.features.canCallTools) return;
+      const requestId = ++switchRequestIdRef.current;
       setLoading(true);
       setErrorMessage(null);
       try {
         const result = await mcp.callTool("watch_game_replay", { gameIdOrSlug: slug });
+        if (switchRequestIdRef.current !== requestId) return;
         handleToolResult(result);
       } catch (err) {
+        if (switchRequestIdRef.current !== requestId) return;
         setLoading(false);
         setErrorMessage(err instanceof Error ? err.message : "Could not load match replay.");
       }

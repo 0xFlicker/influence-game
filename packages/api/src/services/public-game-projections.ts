@@ -56,7 +56,7 @@ import {
   parseIsoTimestampFilter,
   parseJsonObjectConfig,
   readHouseGameTitles,
-  resolveBatchInfluenceFormatManifests,
+  resolveInfluenceFormatManifestsInBatches,
   resolveHouseGameModelLabel,
   resolveHouseGamePlayerCount,
   VALID_GAME_STATUSES,
@@ -616,13 +616,23 @@ export interface PublicCatalogEntry {
 export interface PublicGamesCatalogSnapshot {
   schemaVersion: 1;
   generatedAt: string;
+  /**
+   * True when every ordinary public game row in the repeatable-read snapshot
+   * produced a catalog entry with canonical `houseCatalog` metadata. False or
+   * omitted causes MCP `list_games` to fall back to PostgreSQL so a skipped
+   * library summary can never silently omit a game from catalog listings.
+   */
+  houseCatalogComplete?: boolean;
   entries: PublicCatalogEntry[];
 }
 
 function isPublicGamesCatalogSnapshot(value: unknown): value is PublicGamesCatalogSnapshot {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const r = value as Record<string, unknown>;
-  return r.schemaVersion === 1 && typeof r.generatedAt === "string" && Array.isArray(r.entries)
+  return r.schemaVersion === 1
+    && typeof r.generatedAt === "string"
+    && (r.houseCatalogComplete === undefined || typeof r.houseCatalogComplete === "boolean")
+    && Array.isArray(r.entries)
     && r.entries.every((entry) => isPublicSummary(entry?.kind, entry?.summary));
 }
 
@@ -665,7 +675,7 @@ export async function buildPublicGamesCatalogSnapshot(
     THEN ${g.createdAt}::timestamptz ELSE NULL END`;
   const houseCreatedAtTs = gameCreatedAtCursorSelectSql(g.createdAt);
 
-  const entries = await db.transaction(async (tx) => {
+  const { entries, houseCatalogComplete } = await db.transaction(async (tx) => {
     await tx.execute(sql`SET LOCAL TIME ZONE 'UTC'`);
     const rows = await tx
       .select({
@@ -703,7 +713,7 @@ export async function buildPublicGamesCatalogSnapshot(
       }),
       readPublicWerewolfSummaries(tx, werewolfGames, { includeEpisodeNumbers: true }),
       readHouseGameTitles(tx, rows.map((row) => row.game.id)),
-      resolveBatchInfluenceFormatManifests(tx, influenceGames),
+      resolveInfluenceFormatManifestsInBatches(tx, influenceGames),
     ]);
 
     const summaryById = new Map<string, PublicCatalogEntry["summary"]>([
@@ -712,9 +722,14 @@ export async function buildPublicGamesCatalogSnapshot(
     ]);
 
     const built: PublicCatalogEntry[] = [];
+    let complete = true;
     for (const row of rows) {
+      if (!isOrdinaryGameKind(row.game.gameKind)) continue;
       const summary = summaryById.get(row.game.id);
-      if (!summary || !isOrdinaryGameKind(row.game.gameKind)) continue;
+      if (!summary) {
+        complete = false;
+        continue;
+      }
       const parsedConfig = parseJsonObjectConfig(row.game.config);
       built.push({
         kind: row.game.gameKind,
@@ -736,12 +751,13 @@ export async function buildPublicGamesCatalogSnapshot(
         summary,
       });
     }
-    return built;
+    return { entries: built, houseCatalogComplete: complete };
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
 
   return {
     schemaVersion: 1,
     generatedAt: now.toISOString(),
+    houseCatalogComplete,
     entries,
   };
 }
@@ -975,7 +991,8 @@ export function slicePublicGamesCatalogForHouseList(
   const seek = input.cursor !== undefined ? decodeHouseCatalogCursor(input.cursor, binding) : null;
 
   if (
-    !catalog.entries.every(
+    catalog.houseCatalogComplete !== true
+    || !catalog.entries.every(
       (entry) =>
         isPublicCatalogHouseMetadata(entry.houseCatalog)
         && VALID_GAME_STATUSES.has(entry.status as GameStatus)

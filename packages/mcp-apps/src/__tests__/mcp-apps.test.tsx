@@ -2006,7 +2006,7 @@ describe("MCP App wake & loading activity indicator", () => {
 
       const status = view.getByRole("status");
       expect(status.getAttribute("aria-live")).toBe("polite");
-      expect(status.getAttribute("aria-busy")).toBe("true");
+      expect(status.getAttribute("aria-busy")).toBeNull();
       expect(status.getAttribute("data-wake-stage")).toBe("initial");
       expect(view.getByText("Connecting to The House…")).toBeTruthy();
       expect(view.container.querySelector(".house-wake-emblem svg")).toBeTruthy();
@@ -2240,6 +2240,104 @@ describe("MCP App wake & loading activity indicator", () => {
       expect(view.queryByTestId("house-mcp-loading")).toBeNull();
       expect(timers.pendingWakeCount()).toBe(0);
       expect(view.getByRole("heading", { name: "Moonlit Pact" })).toBeTruthy();
+      view.unmount();
+    } finally {
+      timers.restore();
+    }
+  });
+
+  test("PlaybackApp ignores stale out-of-order match switches and keeps loading strip until the latest resolves", async () => {
+    const timers = installDeterministicTimers();
+    try {
+      const pending = new Map<string, (result: McpToolCallResult) => void>();
+      const fake = createFakeMcpHook({
+        theme: "dark",
+        callTool: (_name, args) => new Promise<McpToolCallResult>(resolve => {
+          pending.set(String(args?.gameIdOrSlug), resolve);
+        }),
+      });
+
+      const view = render(<PlaybackApp useMcpApp={fake.useMcpApp} />);
+      act(() => {
+        fake.emitToolResult({
+          structuredContent: {
+            mode: "game",
+            webOrigin: "https://thehouse.game",
+            embedUrl: "https://thehouse.game/embed/mcp/games/g1/replay",
+            canonicalUrl: "https://thehouse.game/games/g1/replay",
+            game: {
+              id: "g1",
+              slug: "g1",
+              title: "Lanterns & Lies",
+              gameKind: "influence",
+              status: "completed",
+              visibility: "public",
+            },
+            cuts: [],
+            recentGames: [
+              { slug: "g2", title: "Moonlit Pact", gameKind: "werewolf", status: "completed" },
+              { slug: "g3", title: "Crimson Court", gameKind: "influence", status: "completed" },
+            ],
+          },
+        });
+      });
+
+      // Fire two overlapping match switches before either resolves
+      const select = view.getByLabelText("Switch match");
+      fireEvent.change(select, { target: { value: "g2" } });
+      fireEvent.change(select, { target: { value: "g3" } });
+      expect(pending.has("g2")).toBe(true);
+      expect(pending.has("g3")).toBe(true);
+      expect(view.getByRole("status").getAttribute("data-wake-variant")).toBe("inline");
+
+      // Older request (g2) resolves first: must be ignored and loading strip must persist
+      await act(async () => {
+        pending.get("g2")!({
+          structuredContent: {
+            mode: "game",
+            webOrigin: "https://thehouse.game",
+            embedUrl: "https://thehouse.game/embed/mcp/games/g2/replay",
+            canonicalUrl: "https://thehouse.game/games/g2/replay",
+            game: {
+              id: "g2",
+              slug: "g2",
+              title: "Moonlit Pact",
+              gameKind: "werewolf",
+              status: "completed",
+              visibility: "public",
+            },
+            cuts: [],
+            recentGames: [],
+          },
+        });
+      });
+      expect(view.getByRole("status").getAttribute("data-wake-variant")).toBe("inline");
+      expect(view.getByRole("heading", { name: "Lanterns & Lies" })).toBeTruthy();
+
+      // Latest request (g3) resolves: commits Crimson Court and dismisses loading strip
+      await act(async () => {
+        pending.get("g3")!({
+          structuredContent: {
+            mode: "game",
+            webOrigin: "https://thehouse.game",
+            embedUrl: "https://thehouse.game/embed/mcp/games/g3/replay",
+            canonicalUrl: "https://thehouse.game/games/g3/replay",
+            game: {
+              id: "g3",
+              slug: "g3",
+              title: "Crimson Court",
+              gameKind: "influence",
+              status: "completed",
+              visibility: "public",
+            },
+            cuts: [],
+            recentGames: [],
+          },
+        });
+      });
+      expect(view.queryByTestId("house-mcp-loading")).toBeNull();
+      expect(timers.pendingWakeCount()).toBe(0);
+      expect(view.getByRole("heading", { name: "Crimson Court" })).toBeTruthy();
       view.unmount();
     } finally {
       timers.restore();

@@ -40,7 +40,13 @@ import {
 } from "../services/mcp-oauth.js";
 import { storeFields } from "../services/payload-storage.js";
 import { warmCompletedGameProjections } from "../services/completed-game-projection-warmer.js";
-import { ACTIVE_INFLUENCE_SUMMARY_MAX_AGE_MS } from "../services/public-game-projections.js";
+import {
+  resolveInfluenceFormatManifestsInBatches,
+} from "../services/house-game-access.js";
+import {
+  ACTIVE_INFLUENCE_SUMMARY_MAX_AGE_MS,
+  buildPublicGamesCatalogSnapshot,
+} from "../services/public-game-projections.js";
 import {
   createMemoryPublicProjectionStore,
   PROJECTION_KEYS,
@@ -92,16 +98,26 @@ const scriptedWerewolfAgent: WerewolfAgent = {
   },
 };
 
-function makeUnreachableDb(): DrizzleDB {
-  const fail = () => {
-    throw new Error("PostgreSQL must NOT be touched during zero-wake S3 MCP read");
-  };
-  return new Proxy({} as DrizzleDB, {
+function makeUnreachableDb(): {
+  db: DrizzleDB;
+  getAttempts: () => number;
+  resetAttempts: () => void;
+} {
+  let attempts = 0;
+  const db = new Proxy({} as DrizzleDB, {
     get(_target, prop) {
       if (prop === "then") return undefined;
-      return fail;
+      return () => {
+        attempts += 1;
+        throw new Error(`PostgreSQL must NOT be touched during zero-wake S3 MCP read (prop=${String(prop)})`);
+      };
     },
   });
+  return {
+    db,
+    getAttempts: () => attempts,
+    resetAttempts: () => { attempts = 0; },
+  };
 }
 
 function makeUserSnapshot(
@@ -431,12 +447,13 @@ describe("zero-wake S3-backed public MCP reads", () => {
       tokenUsage: JSON.stringify({ promptTokens: 0, completionTokens: 0, totalTokens: 0, estimatedCost: 0 }),
       finishedAt: "2026-12-05T10:30:00.000Z",
     });
+    const customCatalogCoverUrl = "https://cdn.thehouse.game/test/dusk-parlor-catalog-only.jpg";
     await db.insert(schema.gameEpisodePresentations).values({
       gameId: influenceId,
       status: "ready",
       title: "Dusk Over the Parlor",
       description: "A nine-player classic showdown.",
-      coverUrl: "/house-highlights/generated/alliance-formation.jpg",
+      coverUrl: customCatalogCoverUrl,
       updatedAt: "2026-12-05T10:35:00.000Z",
     });
     await db.insert(schema.houseCutJobs).values(
@@ -589,6 +606,7 @@ describe("zero-wake S3-backed public MCP reads", () => {
       finalSeasonId,
       influenceId,
       influenceSlug,
+      customCatalogCoverUrl,
       finalizedGameId,
       finalizedGameSlug,
       wolfId: wolf.id,
@@ -615,8 +633,9 @@ describe("zero-wake S3-backed public MCP reads", () => {
       roles: ["producer"],
     });
 
+    const zeroDb = makeUnreachableDb();
     const zeroApp = buildMcpApp({
-      targetDb: makeUnreachableDb(),
+      targetDb: zeroDb.db,
       projectionStore: store,
     });
     const disabledStore: PublicProjectionStore = {
@@ -634,9 +653,10 @@ describe("zero-wake S3-backed public MCP reads", () => {
       token: string,
       request: Record<string, unknown>,
       label: string,
-      options: { expectRpcError?: boolean } = {},
+      options: { expectRpcError?: boolean; expectToolError?: boolean } = {},
     ) => {
       zeroApp.resetEnsureReadyCalls();
+      zeroDb.resetAttempts();
       const [zeroRes, liveRes] = await Promise.all([
         zeroApp.callRpc(token, request),
         liveDbApp.callRpc(token, request),
@@ -644,6 +664,7 @@ describe("zero-wake S3-backed public MCP reads", () => {
       expect(zeroRes.status, `${label} status`).toBe(200);
       expect(zeroRes.dbState, `${label} dbState`).toBe("bypassed");
       expect(zeroApp.getEnsureReadyCalls(), `${label} ensureReadyCalls`).toBe(0);
+      expect(zeroDb.getAttempts(), `${label} dbAttempts (including swallowed enrichment)`).toBe(0);
       expect(liveRes.status, `${label} live status`).toBe(200);
       if (options.expectRpcError) {
         expect(liveRes.json.error, `${label} expected live RPC error`).toBeDefined();
@@ -651,10 +672,21 @@ describe("zero-wake S3-backed public MCP reads", () => {
       } else {
         expect(liveRes.json.error, `${label} unexpected live error`).toBeUndefined();
         expect(zeroRes.json.error, `${label} unexpected zero error`).toBeUndefined();
-        expect(zeroRes.json.result?.isError, `${label} isError parity`).toBe(liveRes.json.result?.isError);
+        if (options.expectToolError) {
+          expect(liveRes.json.result?.isError, `${label} expected live isError`).toBe(true);
+          expect(zeroRes.json.result?.isError, `${label} expected zero isError`).toBe(true);
+        } else {
+          expect(liveRes.json.result?.isError, `${label} unexpected live isError`).not.toBe(true);
+          expect(zeroRes.json.result?.isError, `${label} unexpected zero isError`).not.toBe(true);
+        }
         expect(zeroRes.json.result?.structuredContent, `${label} structuredContent parity`).toEqual(
           liveRes.json.result?.structuredContent,
         );
+        if (liveRes.json.result?.content) {
+          expect(zeroRes.json.result?.content, `${label} content parity`).toEqual(
+            liveRes.json.result?.content,
+          );
+        }
         if (liveRes.json.result?.contents) {
           expect(zeroRes.json.result?.contents, `${label} resource contents parity`).toEqual(
             liveRes.json.result?.contents,
@@ -663,6 +695,10 @@ describe("zero-wake S3-backed public MCP reads", () => {
       }
       return zeroRes;
     };
+
+    // Delete games/overview/default.json so _meta.houseVisuals for list_games MUST
+    // hydrate from games/catalog.json alone (with a distinctive non-default cover URL).
+    await store.delete(PROJECTION_KEYS.gamesOverviewDefault);
 
     // 1. list_games (public default, explicit public, gameKind filters, custom limit)
     const listDefault = await assertZeroDbMatchesPostgres(
@@ -677,13 +713,13 @@ describe("zero-wake S3-backed public MCP reads", () => {
       `listedGames=${JSON.stringify(listedGames)}`,
     ).toBe("Dusk Over the Parlor");
     expect(listedGames.find((g) => g.slug === fx.waitingSlug)?.title).toBeUndefined();
-    // _meta.houseVisuals hydrated from S3 catalog with 0 SQL
+    // _meta.houseVisuals hydrated from S3 games/catalog.json alone with 0 SQL attempts
     expect(listDefault.json.result?._meta?.houseVisuals).toMatchObject({
       schemaVersion: 1,
       games: {
         [fx.influenceSlug]: {
           slug: fx.influenceSlug,
-          backdropUrl: "/house-highlights/generated/alliance-formation.jpg",
+          backdropUrl: fx.customCatalogCoverUrl,
         },
       },
     });
@@ -735,6 +771,7 @@ describe("zero-wake S3-backed public MCP reads", () => {
         },
       },
       "list_games public visibility=hidden denied",
+      { expectToolError: true },
     );
     await assertZeroDbMatchesPostgres(
       spectatorToken,
@@ -855,6 +892,7 @@ describe("zero-wake S3-backed public MCP reads", () => {
       spectatorToken,
       { method: "tools/call", params: { name: "read_game_cuts", arguments: { gameIdOrSlug: fx.influenceSlug, audience: "mystery" } } },
       "read_game_cuts invalid audience",
+      { expectToolError: true },
     );
 
     // 9. read_game_retrospective (default query, explicit limit=10, and mismatched gameKind)
@@ -872,6 +910,7 @@ describe("zero-wake S3-backed public MCP reads", () => {
       spectatorToken,
       { method: "tools/call", params: { name: "read_game_retrospective", arguments: { gameIdOrSlug: fx.wolfSlug, gameKind: "influence" } } },
       "read_game_retrospective mismatched kind",
+      { expectToolError: true },
     );
 
     // 10. watch_game_replay (featured + completed public game with cuts)
@@ -938,7 +977,7 @@ describe("zero-wake S3-backed public MCP reads", () => {
 
     const wakingErr = Object.assign(new Error("write CONNECT_TIMEOUT"), { code: "CONNECT_TIMEOUT" });
     const wakingApp = buildMcpApp({
-      targetDb: makeUnreachableDb(),
+      targetDb: makeUnreachableDb().db,
       projectionStore: store,
       onEnsureReady: async () => { throw wakingErr; },
     });
@@ -1074,7 +1113,7 @@ describe("zero-wake S3-backed public MCP reads", () => {
       if (isTransientDatabaseWakeError(err)) return databaseWakingResponse(c, err);
       throw err;
     });
-    downgradedApp.route("/", createMcpRoutes(makeUnreachableDb(), {
+    downgradedApp.route("/", createMcpRoutes(makeUnreachableDb().db, {
       auditLogger: () => undefined,
       ownerLearningConnectionRecorder: async () => undefined,
       ensureDatabaseReady: async () => { throw wakingErr; },
@@ -1274,5 +1313,180 @@ describe("zero-wake S3-backed public MCP reads", () => {
     expect(producerHiddenReceipts.status).toBe(200);
     expect(producerHiddenReceipts.json.error).toBeUndefined();
     expect((producerHiddenReceipts.json.result?.structuredContent?.receipts as unknown[]).length).toBe(1);
+  });
+
+  test("preserves exact parity for incomplete catalogs, bounded manifest batches, padded identifiers, and whitespace replay titles", async () => {
+    const fx = await seedFullHouseFixture();
+    const spectatorToken = await seedCloudMcpToken({
+      userId: fx.spectatorId,
+      publicId: fx.spectatorPublicId,
+      scope: "games:read",
+      roles: ["player"],
+    });
+    const wakingErr = Object.assign(new Error("write CONNECT_TIMEOUT"), { code: "CONNECT_TIMEOUT" });
+    const zeroDb = makeUnreachableDb();
+    const zeroApp = buildMcpApp({ targetDb: zeroDb.db, projectionStore: store });
+    const wakingApp = buildMcpApp({
+      targetDb: makeUnreachableDb().db,
+      projectionStore: store,
+      onEnsureReady: async () => { throw wakingErr; },
+    });
+    const liveDbApp = buildMcpApp({ targetDb: db, projectionStore: store });
+
+    // F-003: Padded season/game identifiers and uppercase game UUIDs MUST decline S3
+    // so warm cache hits match cold PostgreSQL exact-equality behavior.
+    for (const [toolName, args] of [
+      ["read_season_standings", { seasonIdOrSlug: " season-alpha " }],
+      ["read_season_standings", { seasonIdOrSlug: ` ${fx.activeSeasonId} ` }],
+      ["read_season_game_receipts", { seasonIdOrSlug: " season-alpha ", gameIdOrSlug: fx.influenceSlug }],
+      ["read_season_game_receipts", { seasonIdOrSlug: "season-alpha", gameIdOrSlug: ` ${fx.influenceSlug} ` }],
+      ["read_game_results", { gameIdOrSlug: ` ${fx.influenceSlug} ` }],
+      ["read_game_results", { gameIdOrSlug: fx.wolfId.toUpperCase() }],
+      ["read_game_cuts", { gameIdOrSlug: ` ${fx.influenceSlug} ` }],
+      ["read_game_retrospective", { gameIdOrSlug: ` ${fx.wolfSlug} ` }],
+      ["watch_game_replay", { gameIdOrSlug: ` ${fx.influenceSlug} ` }],
+    ] as const) {
+      const paddedWake = await wakingApp.callRpc(spectatorToken, {
+        method: "tools/call",
+        params: { name: toolName, arguments: args },
+      });
+      expect(paddedWake.status, `padded/non-exact ${toolName} must decline S3 fast path`).toBe(503);
+    }
+
+    // F-008: Whitespace-padded and blank episode titles in watch_game_replay normalize identically to DB.
+    const completedEntryKey = PROJECTION_KEYS.completedGameEntry(fx.influenceSlug);
+    const originalEntryRaw = await store.get(completedEntryKey);
+    expect(originalEntryRaw).not.toBeNull();
+    const originalEntry = JSON.parse(originalEntryRaw!.body) as Record<string, unknown>;
+
+    await db
+      .update(schema.gameEpisodePresentations)
+      .set({ title: "   Dusk Over the Parlor   " })
+      .where(eq(schema.gameEpisodePresentations.gameId, fx.influenceId));
+    await store.put(
+      completedEntryKey,
+      JSON.stringify({ ...originalEntry, title: "   Dusk Over the Parlor   " }),
+    );
+    zeroDb.resetAttempts();
+    const paddedTitleZero = await zeroApp.callRpc(spectatorToken, {
+      method: "tools/call",
+      params: { name: "watch_game_replay", arguments: { gameIdOrSlug: fx.influenceSlug } },
+    });
+    const paddedTitleLive = await buildMcpApp({
+      targetDb: db,
+      projectionStore: { backend: "disabled", get: async () => null, put: async () => ({ etag: '""' }), delete: async () => undefined },
+    }).callRpc(spectatorToken, {
+      method: "tools/call",
+      params: { name: "watch_game_replay", arguments: { gameIdOrSlug: fx.influenceSlug } },
+    });
+    expect(zeroDb.getAttempts()).toBe(0);
+    expect(paddedTitleZero.json.result?.structuredContent).toEqual(paddedTitleLive.json.result?.structuredContent);
+    expect(paddedTitleZero.json.result?.content).toEqual(paddedTitleLive.json.result?.content);
+
+    await db
+      .update(schema.gameEpisodePresentations)
+      .set({ title: "   " })
+      .where(eq(schema.gameEpisodePresentations.gameId, fx.influenceId));
+    await store.put(
+      completedEntryKey,
+      JSON.stringify({ ...originalEntry, title: "   " }),
+    );
+    await refreshPublicProjectionsForTransition(db, { kind: "all" }, { store, now: new Date(nowMs) });
+    await store.put(
+      completedEntryKey,
+      JSON.stringify({ ...originalEntry, title: "   " }),
+    );
+    zeroDb.resetAttempts();
+    const blankTitleZero = await zeroApp.callRpc(spectatorToken, {
+      method: "tools/call",
+      params: { name: "watch_game_replay", arguments: { gameIdOrSlug: fx.influenceSlug } },
+    });
+    const blankTitleLive = await buildMcpApp({
+      targetDb: db,
+      projectionStore: { backend: "disabled", get: async () => null, put: async () => ({ etag: '""' }), delete: async () => undefined },
+    }).callRpc(spectatorToken, {
+      method: "tools/call",
+      params: { name: "watch_game_replay", arguments: { gameIdOrSlug: fx.influenceSlug } },
+    });
+    expect(zeroDb.getAttempts()).toBe(0);
+    expect(blankTitleZero.json.result?.structuredContent).toEqual(blankTitleLive.json.result?.structuredContent);
+    expect(blankTitleZero.json.result?.content).toEqual(blankTitleLive.json.result?.content);
+    expect((blankTitleZero.json.result?.structuredContent as { game: { title: string } }).game.title).toBe(fx.influenceSlug);
+
+    // F-001: A public game with an invalid stored format manifest skipped by
+    // readPublicInfluenceSummaries marks houseCatalogComplete=false and triggers DB fallback.
+    const invalidManifestGameId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const invalidManifestSlug = "broken-manifest-public-game";
+    await db.insert(schema.games).values({
+      id: invalidManifestGameId,
+      slug: invalidManifestSlug,
+      gameKind: "influence",
+      gameKernel: "format",
+      config: JSON.stringify({
+        visibility: "public",
+        formatManifest: ["not_a_real_format"],
+      }),
+      status: "waiting",
+      trackType: "custom",
+      createdById: fx.ownerId,
+      maxPlayers: 6,
+      createdAt: "2026-12-09T12:00:00.000Z",
+    });
+    const incompleteCatalog = await buildPublicGamesCatalogSnapshot(db, new Date(nowMs));
+    expect(incompleteCatalog.houseCatalogComplete).toBe(false);
+    expect(incompleteCatalog.entries.some((e) => e.id === invalidManifestGameId)).toBe(false);
+    await store.put(PROJECTION_KEYS.gamesCatalog, JSON.stringify(incompleteCatalog));
+
+    const incompleteWake = await wakingApp.callRpc(spectatorToken, {
+      method: "tools/call",
+      params: { name: "list_games", arguments: { collection: "public" } },
+    });
+    expect(incompleteWake.status, "incomplete catalog must fall back to Postgres").toBe(503);
+
+    const incompleteLive = await liveDbApp.callRpc(spectatorToken, {
+      method: "tools/call",
+      params: { name: "list_games", arguments: { collection: "public" } },
+    });
+    expect(incompleteLive.status).toBe(200);
+    const liveSlugs = ((incompleteLive.json.result?.structuredContent?.games ?? []) as Array<{ slug: string }>).map(
+      (g) => g.slug,
+    );
+    expect(liveSlugs).toContain(invalidManifestSlug);
+
+    // F-002: Bounded format-manifest resolution processes non-classic Influence games in chunks.
+    const syntheticGames = [
+      ...Array.from({ length: 7 }, (_, i) => ({
+        id: `format-game-${i}`,
+        gameKind: "influence" as const,
+        gameKernel: "format" as const,
+        config: PUBLIC_CONFIG,
+      })),
+      {
+        id: "classic-game-ignored",
+        gameKind: "influence" as const,
+        gameKernel: "classic" as const,
+        config: PUBLIC_CONFIG,
+      },
+      {
+        id: "werewolf-game-ignored",
+        gameKind: "werewolf" as const,
+        gameKernel: null,
+        config: PUBLIC_CONFIG,
+      },
+    ];
+    const seenBatchSizes: number[] = [];
+    const manifests = await resolveInfluenceFormatManifestsInBatches(
+      makeUnreachableDb().db,
+      syntheticGames,
+      3,
+      async (_db, slice) => {
+        seenBatchSizes.push(slice.length);
+        return new Map(slice.map((g) => [g.id, ["two_names"]]));
+      },
+    );
+    expect(seenBatchSizes).toEqual([3, 3, 1]);
+    expect(manifests.size).toBe(7);
+    expect(manifests.has("classic-game-ignored")).toBe(false);
+    expect(manifests.get("format-game-6")).toEqual(["two_names"]);
   });
 });

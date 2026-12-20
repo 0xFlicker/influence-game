@@ -180,6 +180,34 @@ export async function resolveBatchInfluenceFormatManifests(
   return manifests;
 }
 
+export const INFLUENCE_MANIFEST_BATCH_SIZE = 50;
+
+/**
+ * Resolve compact format manifests for an arbitrary number of Influence games in
+ * bounded batches, releasing persisted event histories between batches so full
+ * catalog refreshes never materialize the entire historical event corpus at once.
+ */
+export async function resolveInfluenceFormatManifestsInBatches(
+  db: HouseReadDB,
+  games: readonly Pick<HouseGame, "id" | "gameKind" | "gameKernel" | "config">[],
+  batchSize = INFLUENCE_MANIFEST_BATCH_SIZE,
+  resolveBatch: typeof resolveBatchInfluenceFormatManifests = resolveBatchInfluenceFormatManifests,
+): Promise<Map<string, LaunchFormatId[] | null>> {
+  const manifests = new Map<string, LaunchFormatId[] | null>();
+  const eligible = games.filter(
+    (game) => game.gameKind === "influence" && game.gameKernel !== "classic",
+  );
+  const safeBatchSize = Math.max(1, Math.floor(batchSize));
+  for (let offset = 0; offset < eligible.length; offset += safeBatchSize) {
+    const slice = eligible.slice(offset, offset + safeBatchSize);
+    const batchManifests = await resolveBatch(db, slice);
+    for (const [gameId, manifest] of batchManifests) {
+      manifests.set(gameId, manifest);
+    }
+  }
+  return manifests;
+}
+
 export function resolveHouseGameModelLabel(parsedConfig: Record<string, unknown> | null): string | null {
   if (!parsedConfig) return null;
   try {

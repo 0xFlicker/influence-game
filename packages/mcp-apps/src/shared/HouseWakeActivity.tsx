@@ -171,7 +171,6 @@ export function HouseWakeActivity({
         className={`house-wake-inline${isWaking ? " house-wake-waking" : ""}`}
         role="status"
         aria-live="polite"
-        aria-busy="true"
         data-testid="house-mcp-loading"
         data-wake-variant="inline"
         data-wake-stage={stage}
@@ -196,7 +195,6 @@ export function HouseWakeActivity({
       className={`house-wake-panel${isWaking ? " house-wake-waking" : ""}`}
       role="status"
       aria-live="polite"
-      aria-busy="true"
       data-testid="house-mcp-loading"
       data-wake-variant="panel"
       data-wake-stage={stage}

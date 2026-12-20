@@ -48,6 +48,7 @@ import type { CompletedPostgameAnalysisProjection } from "../routes/games.js";
 import type { CompletedSeasonReceiptsProjection } from "../routes/seasons.js";
 import {
   HouseInspectionError,
+  normalizeGameTitle,
   type ListHouseGamesInput,
 } from "../services/house-game-access.js";
 import { formatHouseInspectionResults } from "../services/house-game-inspection.js";
@@ -124,6 +125,38 @@ function resolveNowMs(options: ZeroWakeMcpReadOptions): number {
   return (options.now?.() ?? new Date()).getTime();
 }
 
+/**
+ * PostgreSQL lookups for season and game identifiers use exact case-sensitive
+ * equality without trimming. Decline S3 fast paths when a raw identifier has
+ * leading/trailing whitespace so warm hits and cold misses behave identically.
+ */
+function isExactIdentifier(value: string): boolean {
+  return value.length > 0 && value.trim() === value;
+}
+
+async function readExactCompletedGameView<T>(
+  store: PublicProjectionStore,
+  gameIdOrSlug: string,
+  view: CompletedGameViewName,
+) {
+  if (!isExactIdentifier(gameIdOrSlug)) return null;
+  const cached = await readCompletedGameViewProjection<T>(gameIdOrSlug, view, { store });
+  if (!cached) return null;
+  if (cached.slug !== gameIdOrSlug && cached.gameId !== gameIdOrSlug) return null;
+  return cached;
+}
+
+async function readExactCompletedGameEntryMetadata(
+  store: PublicProjectionStore,
+  gameIdOrSlug: string,
+) {
+  if (!isExactIdentifier(gameIdOrSlug)) return null;
+  const entry = await readCompletedGameEntryMetadataProjection(gameIdOrSlug, { store });
+  if (!entry) return null;
+  if (entry.slug !== gameIdOrSlug && entry.id !== gameIdOrSlug) return null;
+  return entry;
+}
+
 export async function tryZeroWakeListPublicGames(
   input: ListHouseGamesInput,
   options: ZeroWakeMcpReadOptions = {},
@@ -180,8 +213,8 @@ export async function tryZeroWakeReadSeasonStandings(
   const store = resolveStore(options);
   if (store.backend === "disabled") return null;
 
-  const param = seasonIdOrSlug.trim();
-  if (!param) return null;
+  if (!isExactIdentifier(seasonIdOrSlug)) return null;
+  const param = seasonIdOrSlug;
 
   const nowMs = resolveNowMs(options);
   const extractMatchingDashboard = (
@@ -228,14 +261,14 @@ export async function tryZeroWakeReadSeasonGameReceipts(
   const store = resolveStore(options);
   if (store.backend === "disabled") return null;
 
-  const seasonParam = seasonIdOrSlug.trim();
-  const gameParam = gameIdOrSlug.trim();
-  if (!seasonParam || !gameParam) return null;
+  if (!isExactIdentifier(seasonIdOrSlug) || !isExactIdentifier(gameIdOrSlug)) return null;
+  const seasonParam = seasonIdOrSlug;
+  const gameParam = gameIdOrSlug;
 
-  const cached = await readCompletedGameViewProjection<CompletedSeasonReceiptsProjection>(
+  const cached = await readExactCompletedGameView<CompletedSeasonReceiptsProjection>(
+    store,
     gameParam,
     "season-receipts",
-    { store },
   );
   if (!cached) return null;
 
@@ -300,10 +333,10 @@ export async function tryZeroWakeReadGameResults(
   const store = resolveStore(options);
   if (store.backend === "disabled") return null;
 
-  const cached = await readCompletedGameViewProjection<Awaited<ReturnType<typeof readHouseGameResults>>>(
+  const cached = await readExactCompletedGameView<Awaited<ReturnType<typeof readHouseGameResults>>>(
+    store,
     gameIdOrSlug,
     "results",
-    { store },
   );
   if (!cached) return null;
 
@@ -317,6 +350,7 @@ export async function tryZeroWakeReadGameCuts(
 ): Promise<{ hit: true; value: HouseCutsResponse | null } | { hit: false }> {
   const store = resolveStore(options);
   if (store.backend === "disabled") return { hit: false };
+  if (!isExactIdentifier(gameIdOrSlug)) return { hit: false };
 
   const viewName: CompletedGameViewName | null =
     audience === undefined
@@ -330,17 +364,17 @@ export async function tryZeroWakeReadGameCuts(
             : null;
 
   if (viewName) {
-    const cached = await readCompletedGameViewProjection<HouseCutsResponse>(
+    const cached = await readExactCompletedGameView<HouseCutsResponse>(
+      store,
       gameIdOrSlug,
       viewName,
-      { store },
     );
     if (cached) {
       return { hit: true, value: cached.payload };
     }
   }
 
-  const cachedEntry = await readCompletedGameEntryMetadataProjection(gameIdOrSlug, { store });
+  const cachedEntry = await readExactCompletedGameEntryMetadata(store, gameIdOrSlug);
   if (cachedEntry) {
     const invalidAudienceForKind =
       cachedEntry.gameKind === "influence"
@@ -388,10 +422,10 @@ export async function tryZeroWakeReadGameRetrospective(
   const isDefaultQuery = input.cursor === undefined && (input.limit === undefined || input.limit === 10);
   if (!isDefaultQuery) return null;
 
-  const cached = await readCompletedGameViewProjection<Awaited<ReturnType<typeof readHouseGameRetrospective>>>(
+  const cached = await readExactCompletedGameView<Awaited<ReturnType<typeof readHouseGameRetrospective>>>(
+    store,
     input.gameIdOrSlug,
     "retrospective",
-    { store },
   );
   if (!cached) return null;
 
@@ -540,7 +574,7 @@ export async function tryZeroWakeWatchGameReplay(
     return buildWatchGameReplayFeaturedResponse(webOrigin, recentGames);
   }
 
-  const entry = await readCompletedGameEntryMetadataProjection(args.gameIdOrSlug, { store });
+  const entry = await readExactCompletedGameEntryMetadata(store, args.gameIdOrSlug);
   if (!entry) return null;
 
   const audience =
@@ -562,7 +596,7 @@ export async function tryZeroWakeWatchGameReplay(
     resolvedGame: {
       id: entry.id,
       slug: entry.slug,
-      title: entry.title,
+      title: normalizeGameTitle(entry.title) ?? entry.slug,
       gameKind: entry.gameKind,
       status: entry.status,
       visibility: entry.visibility,
@@ -584,10 +618,10 @@ async function readProducerInfluencePostgameProjection(
   const store = resolveStore(options);
   if (store.backend === "disabled") return null;
 
-  const cached = await readCompletedGameViewProjection<CompletedPostgameAnalysisProjection>(
+  const cached = await readExactCompletedGameView<CompletedPostgameAnalysisProjection>(
+    store,
     gameIdOrSlug,
     "postgame-analysis",
-    { store },
   );
   if (!cached || cached.gameKind !== "influence") return null;
   return cached.payload;
@@ -603,15 +637,15 @@ export async function tryZeroWakeProducerGameBrief(
   if (store.backend === "disabled") return null;
 
   const [postgameCached, detailCached] = await Promise.all([
-    readCompletedGameViewProjection<CompletedPostgameAnalysisProjection>(
+    readExactCompletedGameView<CompletedPostgameAnalysisProjection>(
+      store,
       input.gameIdOrSlug,
       "postgame-analysis",
-      { store },
     ),
-    readCompletedGameViewProjection<Record<string, unknown>>(
+    readExactCompletedGameView<Record<string, unknown>>(
+      store,
       input.gameIdOrSlug,
       "detail",
-      { store },
     ),
   ]);
   if (!postgameCached || postgameCached.gameKind !== "influence") return null;
