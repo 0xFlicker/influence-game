@@ -3,6 +3,7 @@ import {renderExecutionConfig,type RenderExecution} from "@influence/engine/rend
 import {schema,type DrizzleDB} from "../db";
 import {signedRenderWake} from "./postgame-media-execution";
 import {computeRenderJobAttemptCostMicrousd,createRenderJob,finalizeRenderJobHold,ordinaryRenderFilter,verifyPendingRenders,failAssignedTrailer} from "./render-jobs";
+import {sweepStalePreparingRenderJobs} from "./production-render-order.js";
 import {ordinaryGameFilter} from "./game-visibility";
 
 export async function reconcileBatchTrailers(db:DrizzleDB,execution:RenderExecution=renderExecutionConfig()) {
@@ -35,6 +36,7 @@ export async function dispatchRenderJobs(db:DrizzleDB) {
   // Public publication is the trailer's completion authority, even if the
   // worker/bridge loses its response or a newer rerender has already started.
   const now = new Date();
+  await sweepStalePreparingRenderJobs(db);
   await db.transaction(async (tx) => {
     const autoSucceededCandidates = await tx
       .select()
@@ -45,7 +47,12 @@ export async function dispatchRenderJobs(db:DrizzleDB) {
         AND m.current_ready_artifact_metadata IS NOT NULL)`)
       .for("update");
     for (const row of autoSucceededCandidates) {
-      const attemptCost = computeRenderJobAttemptCostMicrousd(row, now);
+      // Failed trailer attempts already accumulated their finalized compute cost and settled
+      // their execution hold in failRenderJob() or lease-expiry handling; preserve that
+      // finalized cost and end timestamp rather than billing the same attempt twice.
+      const alreadyFinalized = row.state === "failed";
+      const computeEndedAt = row.finishedAt ?? now;
+      const attemptCost = alreadyFinalized ? 0 : computeRenderJobAttemptCostMicrousd(row, computeEndedAt);
       const [updated] = await tx
         .update(schema.renderJobs)
         .set({
@@ -53,14 +60,14 @@ export async function dispatchRenderJobs(db:DrizzleDB) {
           failure: null,
           progress: 100,
           leaseExpiresAt: null,
-          finishedAt: now,
+          finishedAt: computeEndedAt,
           costMicrousd: (row.costMicrousd ?? 0) + attemptCost,
           updatedAt: now.toISOString(),
         })
         .where(eq(schema.renderJobs.id, row.id))
         .returning();
       if (updated) {
-        await finalizeRenderJobHold(tx, row, "succeeded", now);
+        await finalizeRenderJobHold(tx, row, "succeeded", computeEndedAt);
       }
     }
   });

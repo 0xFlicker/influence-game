@@ -66,6 +66,10 @@ describe("visual scenes", () => {
     for (const room of Object.values(VISUAL_ROOMS)) {
       expect(room.direction.toLowerCase()).not.toContain("intimate");
     }
+    expect(VISUAL_ROOMS.tribunal.version).toBe(2);
+    expect(VISUAL_ROOMS.tribunal.sections.map((section) => section.id)).toEqual(["tribunal-arc"]);
+    expect(VISUAL_ROOMS.tribunal.direction.toLowerCase()).toContain("no coffee table");
+    expect(VISUAL_ROOMS.tribunal.direction.toLowerCase()).toContain("matte charcoal");
 
     expect(DEFAULT_VISUAL_IMAGE_MODEL).toBe("google:gemini-nano-banana-3");
     expect(visualImageModelSupportsNativeAlpha("google:gemini-nano-banana-3")).toBe(true);

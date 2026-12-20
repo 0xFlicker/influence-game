@@ -1285,7 +1285,7 @@ export async function executeAsyncJob(
         .from(schema.renderJobs)
         .where(
           or(
-            inArray(schema.renderJobs.state, ["rendering", "uploading"]),
+            inArray(schema.renderJobs.state, ["preparing", "rendering", "uploading"]),
             and(
               eq(schema.renderJobs.state, "queued"),
               sql`${schema.renderJobs.leaseExpiresAt} IS NOT NULL`,
@@ -1296,7 +1296,9 @@ export async function executeAsyncJob(
         const leaseMs = row.leaseExpiresAt ? Date.parse(row.leaseExpiresAt) : NaN;
         const leaseDelay = Number.isFinite(leaseMs)
           ? Math.min(900, Math.max(15, Math.ceil((leaseMs - nowMs) / 1000) + 2))
-          : 15;
+          : row.state === "preparing"
+            ? 30
+            : 15;
         candidateDelays.push(leaseDelay);
       }
 

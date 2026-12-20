@@ -4210,7 +4210,7 @@ export const visualGameAssets = pgTable("visual_game_assets", {
   profiles: jsonb("profiles").notNull().$type<import("@influence/engine/visual-mode").FrozenVisualProfile[]>(),
   cast: jsonb("cast").notNull().$type<import("@influence/engine/visual-scene-plan").VisualCastMember[]>().default(sql`'[]'::jsonb`),
   portraits: jsonb("portraits").notNull().$type<Record<string, string>>().default(sql`'{}'::jsonb`),
-  backgrounds: jsonb("backgrounds").notNull().$type<Partial<Record<import("@influence/engine/visual-mode").VisualRoomId, string>>>().default(sql`'{}'::jsonb`),
+  backgrounds: jsonb("backgrounds").notNull().$type<Partial<Record<import("@influence/engine/visual-mode").VisualRoomBackgroundKey, string>>>().default(sql`'{}'::jsonb`),
   status: text("status").notNull().$type<"preparing" | "ready" | "failed">().default("preparing"),
   failure: text("failure"),
 }, (table) => [check("visual_game_assets_status_check", sql`${table.status} IN ('preparing', 'ready', 'failed')`)]);

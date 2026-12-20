@@ -37,11 +37,49 @@ test("cue changes alone do not invalidate a reusable scene; empty rooms require 
   expect(visualRenderGroups(planVisualScene({ ...base, cast: [] }))).toEqual([]);
 });
 
-test("role changes re-stage addresses and finalists separately from listeners", () => {
-  const previous = planVisualScene({ ...base, roomId: "tribunal", roles: { p0: "addressing" } });
-  const next = planVisualScene({ ...base, roomId: "tribunal", previous, roles: { p1: "addressing" } });
-  expect(next.placements.find((p) => p.playerId === "p1")?.sectionId).toBe("address");
-  expect(next.placements.find((p) => p.playerId === "p0")?.sectionId).toBe("listeners");
+test("tribunal uses one unified three-chair arc while finals still separate finalists from jurors", () => {
+  const finalThree = cast.slice(0, 3);
+  const previous = planVisualScene({ roomId: "tribunal", backgroundArtifactId: "tribunal-v2", cast: finalThree });
+  expect(previous.roomVersion).toBe(2);
+  expect(previous.placements.every((p) => p.sectionId === "tribunal-arc")).toBe(true);
+  const next = planVisualScene({ roomId: "tribunal", backgroundArtifactId: "tribunal-v2", cast: finalThree, previous });
+  expect(sameVisualArrangement(previous, next)).toBe(true);
+
+  // Historical roomVersion: 1 Tribunal scenes using "address" / "listeners" sections preserve
+  // original v1 section order ("address" before "listeners") even when placements are listener-first.
+  const legacyTribunalPlan = {
+    version: 1 as const,
+    roomId: "tribunal" as const,
+    roomVersion: 1,
+    backgroundArtifactId: "tribunal-v1",
+    cast: finalThree,
+    placements: [
+      { playerId: "p0", sectionId: "listeners", position: "left seat", role: "participant" as const },
+      { playerId: "p1", sectionId: "listeners", position: "center seat", role: "participant" as const },
+      { playerId: "p2", sectionId: "address", position: "left seat", role: "addressing" as const },
+    ],
+    allianceGroups: [],
+    cues: [],
+  };
+  expect(visualRoomCropGroups(legacyTribunalPlan).flat().map((p) => p.playerId)).toEqual(["p2", "p0", "p1"]);
+  // Large historical v1 Tribunal plan (>4 cast) also preserves address-before-listeners in visualRenderGroups.
+  const largeLegacyTribunal = {
+    ...legacyTribunalPlan,
+    cast: cast.slice(0, 5),
+    placements: [
+      { playerId: "p0", sectionId: "listeners", position: "left seat", role: "participant" as const },
+      { playerId: "p1", sectionId: "listeners", position: "center seat", role: "participant" as const },
+      { playerId: "p2", sectionId: "listeners", position: "right seat", role: "participant" as const },
+      { playerId: "p3", sectionId: "listeners", position: "foreground chair", role: "participant" as const },
+      { playerId: "p4", sectionId: "address", position: "left seat", role: "addressing" as const },
+    ],
+  };
+  expect(visualRenderGroups(largeLegacyTribunal).map((group) => group.map((p) => p.playerId))).toEqual([
+    ["p4"],
+    ["p0", "p1", "p2", "p3"],
+  ]);
+  expect(visualRoomCropGroups(largeLegacyTribunal).flat().map((p) => p.playerId)).toEqual(["p4", "p0", "p1", "p2", "p3"]);
+
   const finals = planVisualScene({ ...base, roomId: "finals", roles: { p0: "finalist", p1: "finalist" } });
   expect(finals.placements.filter((p) => p.sectionId === "finalists").map((p) => p.playerId)).toEqual(["p0", "p1"]);
 });

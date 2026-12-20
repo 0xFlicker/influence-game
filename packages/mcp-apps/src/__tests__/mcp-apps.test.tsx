@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { Window } from "happy-dom";
 import { EXPLORER_APP_HTML, PLAYBACK_APP_HTML } from "../index.js";
@@ -2342,5 +2342,768 @@ describe("MCP App wake & loading activity indicator", () => {
     } finally {
       timers.restore();
     }
+  });
+});
+
+describe("Producer Studio hydrated visuals, live job progress, and moments", () => {
+  test("resolveSafeImageUrl allows raster data URIs and rejects SVG data URIs", () => {
+    expect(resolveSafeImageUrl("data:image/jpeg;base64,/9j/4AAQSkZJRg==")).toBe(
+      "data:image/jpeg;base64,/9j/4AAQSkZJRg==",
+    );
+    expect(resolveSafeImageUrl("data:image/png;base64,iVBORw0KGgo=")).toBe(
+      "data:image/png;base64,iVBORw0KGgo=",
+    );
+    expect(resolveSafeImageUrl("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=")).toBeUndefined();
+    expect(resolveSafeImageUrl("javascript:alert(1)")).toBeUndefined();
+  });
+
+  test("ProducerScenesView renders hydrated scene images, unpublished badge, participant chips, and short keys", () => {
+    const openProductionScene = mock(async () => {});
+    const nav: ExplorerNav = {
+      ...fakeNav(),
+      openProductionScene,
+      toolArgs: { gameIdOrSlug: "g-1", audience: "public" },
+      visuals: parseHouseVisualsMeta({
+        houseVisuals: {
+          schemaVersion: 1,
+          gameKind: "influence",
+          players: {
+            sage: { id: "p-sage", name: "Sage", avatarUrl: "/api/public/agents/a1/art?kind=portrait" },
+            lyra: { id: "p-lyra", name: "Lyra", personaKey: "lyra" },
+          },
+          sceneImages: {
+            "sha256:8f75c3dce510b99de7cf9bebb9225d3600000000000000000000000000000001":
+              "data:image/jpeg;base64,/9j/4AAQSkZJRg==",
+          },
+        },
+      }),
+    };
+
+    const view = render(
+      <ProducerScenesView
+        data={{
+          status: "ok",
+          gameId: "g-1",
+          total: 2,
+          items: [
+            {
+              key: "sha256:8f75c3dce510b99de7cf9bebb9225d3600000000000000000000000000000001",
+              roomName: "Diary Room · Sage",
+              round: 1,
+              available: false,
+              latestVersion: 1,
+              participants: [{ id: "p-sage", name: "Sage" }],
+              activeJob: null,
+            },
+            {
+              key: "sha256:dfc32ce67358ae26c0257001358d882000000000000000000000000000000002",
+              roomName: "Diary Room · Lyra",
+              round: 1,
+              available: false,
+              latestVersion: null,
+              participants: [{ id: "p-lyra", name: "Lyra" }],
+              activeJob: null,
+            },
+          ],
+        }}
+        nav={nav}
+      />,
+    );
+
+    const imgs = view.container.querySelectorAll("img.episode-card-bg");
+    expect(imgs.length).toBe(1);
+    expect((imgs[0] as HTMLImageElement).src).toContain("data:image/jpeg;base64,");
+    expect(view.getByText("unpublished")).toBeTruthy();
+    expect(view.getByText("missing")).toBeTruthy();
+    expect(view.getByText("8f75c3dc…")).toBeTruthy();
+    expect(view.container.textContent).not.toContain("sha256:8f75c3dce510b99de7cf9bebb9225d36");
+    expect(view.getByText("Lyra")).toBeTruthy();
+
+    fireEvent.click(view.getByText("Diary Room · Sage"));
+    expect(openProductionScene).toHaveBeenCalledWith({
+      gameIdOrSlug: "g-1",
+      audience: "public",
+      sceneKey: "sha256:8f75c3dce510b99de7cf9bebb9225d3600000000000000000000000000000001",
+    });
+    view.unmount();
+
+    // When published v1 is shown while unpublished v2 exists, card stamps v1 (not v2) and flags v2 draft
+    const draftMismatchView = render(
+      <ProducerScenesView
+        data={{
+          status: "ok",
+          gameId: "g-1",
+          total: 1,
+          items: [
+            {
+              key: "sha256:pub-v1-draft-v2",
+              roomName: "Diary Room · Sage",
+              round: 1,
+              available: true,
+              latestVersion: 2,
+              participants: [],
+              activeJob: null,
+            },
+          ],
+        }}
+        nav={{
+          ...fakeNav(),
+          toolArgs: { gameIdOrSlug: "g-1", audience: "public" },
+          visuals: parseHouseVisualsMeta({
+            houseVisuals: {
+              schemaVersion: 1,
+              sceneImages: { "sha256:pub-v1-draft-v2": "/api/games/g-1/visual/artifacts/v1-art" },
+              sceneImageVersions: { "sha256:pub-v1-draft-v2": 1 },
+            },
+          }),
+        }}
+      />,
+    );
+    expect(draftMismatchView.getByText("v1")).toBeTruthy();
+    expect(draftMismatchView.getByText("v2 draft")).toBeTruthy();
+    expect(draftMismatchView.getByText("published")).toBeTruthy();
+    expect(draftMismatchView.queryByText("v2")).toBeNull();
+    draftMismatchView.unmount();
+  });
+
+  test("ProducerScenesView shows live progress stepper, candidate image, and ready versions", async () => {
+    const refreshCurrentTool = mock(async () => ({ status: "ok" as const }));
+    const nav: ExplorerNav = {
+      ...fakeNav(),
+      refreshCurrentTool,
+      toolArgs: {
+        gameIdOrSlug: "g-1",
+        audience: "public",
+        sceneKey: "sha256:46cf1798830f463fc4b399c96fbaf3b215eda4800f559258c6d5542a666a8efc",
+      },
+      visuals: parseHouseVisualsMeta({
+        houseVisuals: {
+          schemaVersion: 1,
+          gameKind: "influence",
+          candidateImages: {
+            "sha256:46cf1798830f463fc4b399c96fbaf3b215eda4800f559258c6d5542a666a8efc":
+              "data:image/jpeg;base64,/9j/4AAQSkZJRg==",
+          },
+        },
+      }),
+    };
+
+    const view = render(
+      <ProducerScenesView
+        data={{
+          status: "ok",
+          gameId: "g-1",
+          scene: {
+            key: "sha256:46cf1798830f463fc4b399c96fbaf3b215eda4800f559258c6d5542a666a8efc",
+            roomName: "Tribunal",
+            round: 6,
+            available: false,
+            latestVersion: null,
+            participants: [{ id: "p-1", name: "Sage" }],
+            activeJob: { id: "j-1", status: "verifying", step: "verifying:identities", version: 1 },
+          },
+          jobs: [{ id: "j-1", status: "verifying", step: "verifying:identities", version: 1 }],
+          versions: [],
+          publications: [],
+        }}
+        nav={nav}
+      />,
+    );
+
+    expect(view.getByText("Tribunal")).toBeTruthy();
+    expect(view.getByText("verifying")).toBeTruthy();
+    expect(view.getByText("Verifying cast identities")).toBeTruthy();
+    expect(view.getByText(/Candidate · Verifying cast identities/)).toBeTruthy();
+    expect(view.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("76");
+    expect(view.container.querySelector("img.scene-hero-img")).toBeTruthy();
+
+    fireEvent.click(view.getByRole("button", { name: "Refresh" }));
+    expect(refreshCurrentTool).toHaveBeenCalledWith("read_production_scene", {
+      gameIdOrSlug: "g-1",
+      audience: "public",
+      sceneKey: "sha256:46cf1798830f463fc4b399c96fbaf3b215eda4800f559258c6d5542a666a8efc",
+    });
+    view.unmount();
+
+    // Verify existing verified version is NOT mislabeled as Candidate during a queued regeneration,
+    // and that refresh preserves versionId, groupIndex, offset, and limit (F-002 & F-004).
+    const refreshPreserved = mock(async () => ({ status: "ok" as const }));
+    const inspectedView = render(
+      <ProducerScenesView
+        data={{
+          status: "ok",
+          gameId: "g-1",
+          scene: {
+            key: "sha256:abc",
+            roomName: "Lobby",
+            round: 1,
+            available: true,
+            latestVersion: 1,
+            participants: [],
+            activeJob: { id: "j-2", status: "queued", step: "queued", version: 2 },
+          },
+          selectedVersion: { id: "v-1", version: 1, groupCount: 2 },
+          jobs: [{ id: "j-2", status: "queued", step: "queued", version: 2 }],
+          versions: [{ id: "v-1", version: 1, groupCount: 2 }],
+          publications: [{ id: "pub-1", versionId: "v-1", revision: 1, audience: "public" }],
+        }}
+        nav={{
+          ...fakeNav(),
+          refreshCurrentTool: refreshPreserved,
+          toolArgs: {
+            gameIdOrSlug: "g-1",
+            audience: "public",
+            sceneKey: "sha256:abc",
+            versionId: "v-1",
+            groupIndex: 1,
+            offset: 5,
+            limit: 10,
+          },
+          visuals: parseHouseVisualsMeta({
+            houseVisuals: {
+              schemaVersion: 1,
+              versionImages: { "v-1": "/api/games/g-1/visual/artifacts/art-1" },
+            },
+          }),
+        }}
+      />,
+    );
+    expect(inspectedView.container.textContent).not.toContain("Candidate ·");
+    expect(inspectedView.getByText("Published v1")).toBeTruthy();
+    fireEvent.click(inspectedView.getByRole("button", { name: "Refresh" }));
+    expect(refreshPreserved).toHaveBeenCalledWith("read_production_scene", {
+      gameIdOrSlug: "g-1",
+      audience: "public",
+      sceneKey: "sha256:abc",
+      versionId: "v-1",
+      groupIndex: 1,
+      offset: 5,
+      limit: 10,
+    });
+    inspectedView.unmount();
+
+    // Verify rejected generation receipts render feedback and do not poll (F-003).
+    const rejectedPoll = mock(async () => ({ status: "ok" as const }));
+    const rejectedView = render(
+      <ProducerScenesView
+        data={{
+          status: "ok",
+          gameId: "g-1",
+          receipt: {
+            accepted: false,
+            code: "stale_version",
+            message: "Expected version 1 does not match latest version 2.",
+          },
+        }}
+        nav={{
+          ...fakeNav(),
+          refreshCurrentTool: rejectedPoll,
+          toolArgs: { gameIdOrSlug: "g-1", audience: "public", sceneKey: "sha256:abc" },
+        }}
+      />,
+    );
+    expect(rejectedView.getByText("Scene Request Not Queued")).toBeTruthy();
+    expect(rejectedView.getByText("stale_version")).toBeTruthy();
+    expect(rejectedView.getByText("Expected version 1 does not match latest version 2.")).toBeTruthy();
+    expect(rejectedPoll).not.toHaveBeenCalled();
+    rejectedView.unmount();
+
+    // Also verify superseded publications are NOT labeled Published and private publications are labeled distinctly (F-011),
+    // and persistent refresh rejection stops polling and displays error + Retry (F-013).
+    const rejectedRefresh = mock(async () => ({
+      status: "rejected" as const,
+      message: "Producer access revoked.",
+    }));
+    const pubView = render(
+      <ProducerScenesView
+        data={{
+          status: "ok",
+          gameId: "g-1",
+          scene: {
+            key: "sha256:pub-test",
+            roomName: "Village",
+            round: 2,
+            available: true,
+            latestVersion: 3,
+            participants: [],
+            activeJob: { id: "j-9", status: "verifying", step: "verifying:identities", version: 4 },
+          },
+          selectedVersion: { id: "v-1", version: 1, groupCount: 0 },
+          jobs: [{ id: "j-9", status: "verifying", step: "verifying:identities", version: 4 }],
+          versions: [
+            { id: "v-3", version: 3, groupCount: 0 },
+            { id: "v-2", version: 2, groupCount: 0 },
+            { id: "v-1", version: 1, groupCount: 0 },
+          ],
+          publications: [
+            { id: "p-3", versionId: "v-3", revision: 3, audience: "private" },
+            { id: "p-2", versionId: "v-2", revision: 2, audience: "public" },
+            { id: "p-1", versionId: "v-1", revision: 1, audience: "public" },
+          ],
+        }}
+        nav={{
+          ...fakeNav(),
+          refreshCurrentTool: rejectedRefresh,
+          toolArgs: { gameIdOrSlug: "g-1", audience: "omniscient", sceneKey: "sha256:pub-test", versionId: "v-1" },
+          visuals: parseHouseVisualsMeta({
+            houseVisuals: {
+              schemaVersion: 1,
+              versionImages: { "v-1": "data:image/jpeg;base64,/9j/4AAQSkZJRg==" },
+            },
+          }),
+        }}
+      />,
+    );
+    expect(pubView.getByText("v1 preview")).toBeTruthy();
+    expect(pubView.getAllByText("Published").length).toBe(1);
+    expect(pubView.getByText("Published (private)")).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(pubView.getByRole("button", { name: "Refresh" }));
+    });
+    expect(pubView.getByText("Producer access revoked.")).toBeTruthy();
+    expect(pubView.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(pubView.getByText("Auto-update paused")).toBeTruthy();
+    pubView.unmount();
+
+    // F-015: Hero showing published v2 while default selectedVersion is unpublished v3 must label as Published v2
+    const heroMismatchView = render(
+      <ProducerScenesView
+        data={{
+          status: "ok",
+          gameId: "g-1",
+          scene: {
+            key: "sha256:hero-ver",
+            roomName: "Diary Room",
+            round: 1,
+            available: true,
+            latestVersion: 3,
+            participants: [],
+            activeJob: null,
+          },
+          selectedVersion: { id: "v-3", version: 3, groupCount: 0 },
+          jobs: [],
+          versions: [
+            { id: "v-3", version: 3, groupCount: 0 },
+            { id: "v-2", version: 2, groupCount: 0 },
+          ],
+          publications: [{ id: "p-2", versionId: "v-2", revision: 2, audience: "public" }],
+        }}
+        nav={{
+          ...fakeNav(),
+          toolArgs: { gameIdOrSlug: "g-1", audience: "public", sceneKey: "sha256:hero-ver" },
+          visuals: parseHouseVisualsMeta({
+            houseVisuals: {
+              schemaVersion: 1,
+              sceneImages: { "sha256:hero-ver": "/api/games/g-1/visual/artifacts/v2-art" },
+              versionImages: {
+                "v-2": "/api/games/g-1/visual/artifacts/v2-art",
+                "v-3": "data:image/jpeg;base64,/9j/4AAQSkZJRg==",
+              },
+            },
+          }),
+        }}
+      />,
+    );
+    expect(heroMismatchView.getByText("Published v2")).toBeTruthy();
+    expect(heroMismatchView.container.textContent).not.toContain("v3 preview");
+    heroMismatchView.unmount();
+
+    // F-015 (partial hydration): when published v2 thumbnail is missing and fallback v3 is shown,
+    // label must reflect v3 preview rather than Published v2.
+    const partialHeroView = render(
+      <ProducerScenesView
+        data={{
+          status: "ok",
+          gameId: "g-1",
+          scene: {
+            key: "sha256:hero-partial",
+            roomName: "Diary Room",
+            round: 1,
+            available: true,
+            latestVersion: 3,
+            participants: [],
+            activeJob: null,
+          },
+          selectedVersion: { id: "v-3", version: 3, groupCount: 0 },
+          jobs: [],
+          versions: [
+            { id: "v-3", version: 3, groupCount: 0 },
+            { id: "v-2", version: 2, groupCount: 0 },
+          ],
+          publications: [{ id: "p-2", versionId: "v-2", revision: 2, audience: "public" }],
+        }}
+        nav={{
+          ...fakeNav(),
+          toolArgs: { gameIdOrSlug: "g-1", audience: "public", sceneKey: "sha256:hero-partial" },
+          visuals: parseHouseVisualsMeta({
+            houseVisuals: {
+              schemaVersion: 1,
+              sceneImages: { "sha256:hero-partial": "data:image/jpeg;base64,/9j/4AAQSkZJRg==" },
+              versionImages: {
+                "v-3": "data:image/jpeg;base64,/9j/4AAQSkZJRg==",
+              },
+            },
+          }),
+        }}
+      />,
+    );
+    expect(partialHeroView.getByText("v3 preview")).toBeTruthy();
+    expect(partialHeroView.container.textContent).not.toContain("Published v2");
+    partialHeroView.unmount();
+
+    // F-013: Queued receipt displays refresh error banner and pauses auto-checks on permanent rejection
+    const queuedRejectRefresh = mock(async () => ({
+      status: "rejected" as const,
+      message: "Scene no longer available.",
+    }));
+    const queuedReceiptView = render(
+      <ProducerScenesView
+        data={{
+          status: "ok",
+          gameId: "g-1",
+          receipt: { accepted: true, code: "queued", message: "Queued", jobId: "j-q1", version: 1 },
+        }}
+        nav={{
+          ...fakeNav(),
+          refreshCurrentTool: queuedRejectRefresh,
+          toolArgs: { gameIdOrSlug: "g-1", audience: "public", sceneKey: "sha256:q-1" },
+        }}
+      />,
+    );
+    await act(async () => {
+      fireEvent.click(queuedReceiptView.getByRole("button", { name: "Check now" }));
+    });
+    expect(queuedReceiptView.getByText("Scene no longer available.")).toBeTruthy();
+    expect(queuedReceiptView.getByText("Automatic checks paused.")).toBeTruthy();
+    queuedReceiptView.unmount();
+
+    // Also verify generate_production_image receipt routes to producer_scenes
+    expect(
+      detectExplorerView({
+        status: "ok",
+        gameId: "g-1",
+        receipt: { accepted: true, code: "queued", message: "Queued", jobId: "j-2", version: 1 },
+      }),
+    ).toBe("producer_scenes");
+  });
+
+  test("ExplorerApp discards late refreshCurrentTool responses after navigating Back (F-001)", async () => {
+    let onToolResultCb: ((result: McpToolCallResult) => void) | undefined;
+    let resolveDeferredRefresh: ((result: McpToolCallResult) => void) | undefined;
+    let sceneCalls = 0;
+    const callTool = mock(async (name: string) => {
+      if (name === "read_production_scene") {
+        sceneCalls += 1;
+        if (sceneCalls === 1) {
+          return {
+            structuredContent: {
+              status: "ok",
+              gameId: "g-1",
+              scene: {
+                key: "sha256:scene-1",
+                roomName: "Tribunal",
+                round: 6,
+                available: false,
+                latestVersion: null,
+                participants: [],
+                activeJob: { id: "j-1", status: "verifying", step: "verifying:identities", version: 1 },
+              },
+              jobs: [{ id: "j-1", status: "verifying", step: "verifying:identities", version: 1 }],
+              versions: [],
+              publications: [],
+            },
+          };
+        }
+      }
+      return await new Promise<McpToolCallResult>(resolve => {
+        resolveDeferredRefresh = resolve;
+      });
+    });
+
+    const useStubMcpApp = (opts: UseHouseMcpAppOptions): HouseMcpAppHandle => {
+      onToolResultCb = opts.onToolResult;
+      return {
+        app: null,
+        isConnected: true,
+        connectionError: null,
+        theme: "dark",
+        hostContext: undefined,
+        features: {
+          canCallTools: true,
+          canSendMessage: true,
+          canUpdateModelContext: true,
+          canOpenLinks: true,
+          canToggleFullscreen: false,
+          isFixedHeight: false,
+          isInline: false,
+        },
+        callTool,
+        sendMessage: async () => true,
+        updateContext: async () => true,
+        openLink: async () => true,
+        requestDisplayMode: async () => null,
+      };
+    };
+
+    const view = render(<ExplorerApp useMcpApp={useStubMcpApp} />);
+    await act(async () => {
+      onToolResultCb?.({
+        structuredContent: {
+          status: "ok",
+          gameId: "g-1",
+          total: 1,
+          items: [
+            {
+              key: "sha256:scene-1",
+              roomName: "Tribunal",
+              round: 6,
+              available: false,
+              latestVersion: null,
+              participants: [],
+              activeJob: null,
+            },
+          ],
+        },
+      });
+    });
+
+    // Click scene card to push read_production_scene onto history
+    await act(async () => {
+      fireEvent.click(view.getByText("Tribunal"));
+    });
+    expect(view.getByRole("button", { name: "Refresh" })).toBeTruthy();
+
+    // Start manual refresh (stays pending)
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Refresh" }));
+    });
+    expect(resolveDeferredRefresh).toBeDefined();
+
+    // Navigate Back before refresh resolves
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "← Back" }));
+    });
+    expect(view.queryByRole("button", { name: "Refresh" })).toBeNull();
+
+    // Resolve stale refresh — must NOT overwrite the list view!
+    await act(async () => {
+      resolveDeferredRefresh?.({
+        structuredContent: {
+          status: "ok",
+          gameId: "g-1",
+          scene: {
+            key: "sha256:scene-1",
+            roomName: "Stale Tribunal Overwrite",
+            round: 6,
+            available: true,
+            latestVersion: 1,
+            participants: [],
+            activeJob: null,
+          },
+          jobs: [],
+          versions: [],
+          publications: [],
+        },
+      });
+    });
+    expect(view.container.textContent).not.toContain("Stale Tribunal Overwrite");
+    view.unmount();
+  });
+
+  test("ExplorerApp discards superseded out-of-order scene inspection responses (F-017)", async () => {
+    let onToolResultCb: ((result: McpToolCallResult) => void) | undefined;
+    const pending = new Map<string, (result: McpToolCallResult) => void>();
+    const callTool = mock(async (_name: string, args?: Record<string, unknown>) => {
+      const key = String(args?.sceneKey ?? "");
+      return await new Promise<McpToolCallResult>(resolve => {
+        pending.set(key, resolve);
+      });
+    });
+
+    const useStubMcpApp = (opts: UseHouseMcpAppOptions): HouseMcpAppHandle => {
+      onToolResultCb = opts.onToolResult;
+      return {
+        app: null,
+        isConnected: true,
+        connectionError: null,
+        theme: "dark",
+        hostContext: undefined,
+        features: {
+          canCallTools: true,
+          canSendMessage: true,
+          canUpdateModelContext: true,
+          canOpenLinks: true,
+          canToggleFullscreen: false,
+          isFixedHeight: false,
+          isInline: false,
+        },
+        callTool,
+        sendMessage: async () => true,
+        updateContext: async () => true,
+        openLink: async () => true,
+        requestDisplayMode: async () => null,
+      };
+    };
+
+    const view = render(<ExplorerApp useMcpApp={useStubMcpApp} />);
+    await act(async () => {
+      onToolResultCb?.({
+        structuredContent: {
+          status: "ok",
+          gameId: "g-1",
+          total: 2,
+          items: [
+            { key: "sha256:a", roomName: "Scene Alpha", round: 1, available: false, latestVersion: null, participants: [], activeJob: null },
+            { key: "sha256:b", roomName: "Scene Beta", round: 2, available: false, latestVersion: null, participants: [], activeJob: null },
+          ],
+        },
+      });
+    });
+
+    // Click Alpha then Beta before either resolves
+    await act(async () => {
+      fireEvent.click(view.getByText("Scene Alpha"));
+    });
+    await act(async () => {
+      fireEvent.click(view.getByText("Scene Beta"));
+    });
+    expect(pending.has("sha256:a")).toBe(true);
+    expect(pending.has("sha256:b")).toBe(true);
+
+    // Beta resolves first
+    await act(async () => {
+      pending.get("sha256:b")?.({
+        structuredContent: {
+          status: "ok",
+          gameId: "g-1",
+          scene: { key: "sha256:b", roomName: "Scene Beta Detail", round: 2, available: true, latestVersion: 1, participants: [], activeJob: null },
+          jobs: [],
+          versions: [{ id: "v-1", version: 1, groupCount: 0 }],
+          publications: [],
+        },
+      });
+    });
+    expect(view.getByText("Scene Beta Detail")).toBeTruthy();
+
+    // Superseded Alpha resolves late — must NOT overwrite Beta
+    await act(async () => {
+      pending.get("sha256:a")?.({
+        structuredContent: {
+          status: "ok",
+          gameId: "g-1",
+          scene: { key: "sha256:a", roomName: "Scene Alpha Detail", round: 1, available: true, latestVersion: 1, participants: [], activeJob: null },
+          jobs: [],
+          versions: [],
+          publications: [],
+        },
+      });
+    });
+    expect(view.getByText("Scene Beta Detail")).toBeTruthy();
+    expect(view.container.textContent).not.toContain("Scene Alpha Detail");
+
+    // F-018: Start a pending version Inspect, press Back before it resolves -> loadingLabel clears immediately
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Inspect" }));
+    });
+    expect(view.getByText("Loading scene details…")).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "← Back" }));
+    });
+    expect(view.queryByText("Loading scene details…")).toBeNull();
+    view.unmount();
+  });
+
+  test("ProducerMomentsView hydrates chapters, canonical tally summaries, portraits, and hides raw pm1 IDs", () => {
+    const tallyId =
+      "pm1:%5B%228b46f3b2-db1f-4d14-8be1-28f0e54e21f6%22%2C%5B%22influence-event%22%2C14%5D%2C%5B%22influence-presentation%22%2C%22ballot_tally%22%2C%22empower%22%2Cfalse%2Cfalse%5D%5D";
+    const ballotId =
+      "pm1:%5B%228b46f3b2-db1f-4d14-8be1-28f0e54e21f6%22%2C%5B%22influence-event%22%2C14%5D%2C%5B%22influence-presentation%22%2C%22empower_ballot%22%2C%22p-rex%22%2Cfalse%2Cfalse%5D%5D";
+    const fallbackId =
+      "pm1:%5B%228b46f3b2-db1f-4d14-8be1-28f0e54e21f6%22%2C%5B%22influence-event%22%2C39%5D%2C%5B%22influence-presentation%22%2C%22format_aggregate%22%5D%5D";
+
+    const nav: ExplorerNav = {
+      ...fakeNav(),
+      visuals: parseHouseVisualsMeta({
+        houseVisuals: {
+          schemaVersion: 1,
+          gameKind: "influence",
+          players: {
+            "p-rex": { id: "p-rex", name: "Rex", avatarUrl: "/api/public/agents/rex/art?kind=portrait" },
+          },
+          moments: {
+            [tallyId]: {
+              chapterLabel: "Round 1 · Empower",
+              roundLabel: "R1",
+              phase: "VOTE",
+              subtypeLabel: "Empower Tally",
+              summary: "Sage empowered (Sage 4, Lyra 2)",
+            },
+            [ballotId]: {
+              chapterLabel: "Round 1 · Empower",
+              roundLabel: "R1",
+              phase: "VOTE",
+              subtypeLabel: "Empower Ballot",
+            },
+          },
+        },
+      }),
+    };
+
+    const view = render(
+      <ProducerMomentsView
+        data={{
+          version: 1,
+          status: "ok",
+          snapshot: { throughEventSequence: 241, sourceHash: "sha256:7cd0000000" },
+          studioPath: "/admin/production/games/g-1?audience=public&thinking=on",
+          labels: [{ name: "Highlight", key: "label.highlight", value: "true" }],
+          moments: [
+            {
+              momentId: tallyId,
+              kind: "tally",
+              actorId: null,
+              actorName: null,
+              eventSequence: 14,
+              text: null,
+              tags: {},
+              studioPath: "/admin/production/games/g-1?moment=1",
+            },
+            {
+              momentId: ballotId,
+              kind: "ballot",
+              actorId: "p-rex",
+              actorName: "Rex",
+              eventSequence: 14,
+              text: "I empower Sage — she asked widely first.",
+              tags: { "label.highlight": "true" },
+              studioPath: "/admin/production/games/g-1?moment=2",
+            },
+            {
+              momentId: fallbackId,
+              kind: "tally",
+              actorId: null,
+              actorName: null,
+              eventSequence: 39,
+              text: null,
+              tags: {},
+              studioPath: "/admin/production/games/g-1?moment=3",
+            },
+          ],
+        }}
+        nav={nav}
+      />,
+    );
+
+    expect(view.container.textContent).not.toContain("pm1:%5B");
+    expect(view.getByText("Empower Tally")).toBeTruthy();
+    expect(view.getByText("Sage empowered (Sage 4, Lyra 2)")).toBeTruthy();
+    expect(view.getAllByText("Round 1 · Empower").length).toBe(2);
+    expect(view.getByText("Rex")).toBeTruthy();
+    expect(view.getByText("I empower Sage — she asked widely first.")).toBeTruthy();
+    expect(view.getByText("Highlight")).toBeTruthy();
+    expect(view.getAllByText("Format Aggregate").length).toBeGreaterThanOrEqual(1);
+    const rexAvatar = view.container.querySelector('img[src*="agents/rex/art"]');
+    expect(rexAvatar).toBeTruthy();
+    view.unmount();
   });
 });

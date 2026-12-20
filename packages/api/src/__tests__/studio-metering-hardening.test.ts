@@ -59,6 +59,7 @@ import {
   claimRenderJob,
   createPreparingRenderJob,
   createRenderJob,
+  failRenderJob,
   finalizeRenderJobHold,
   outputTarget,
   queueRenderJob,
@@ -3548,6 +3549,144 @@ describe("Pass A metering, render retry, sparse audio, and retake hardening", ()
         .where(eq(schema.creditAccounts.userId, "producer-user"));
       expect(acctAfter?.heldMillicredits).toBe(0);
       expect(acctAfter!.grantMillicredits).toBe(200_000 - trailerLedger[0]!.billedMillicredits);
+    } finally {
+      if (prevDigest === undefined) delete process.env.RENDER_JOB_WORKER_DIGEST;
+      else process.env.RENDER_JOB_WORKER_DIGEST = prevDigest;
+      if (prevDispatchUrl === undefined) delete process.env.RENDER_JOB_DISPATCH_URL;
+      else process.env.RENDER_JOB_DISPATCH_URL = prevDispatchUrl;
+      if (prevDispatchSecret === undefined) delete process.env.RENDER_JOB_DISPATCH_SECRET;
+      else process.env.RENDER_JOB_DISPATCH_SECRET = prevDispatchSecret;
+    }
+  });
+
+  test("PR #583 post-merge Finding 2: recovering a failed trailer after publication preserves finalized attempt cost without double-counting", async () => {
+    const prevDigest = process.env.RENDER_JOB_WORKER_DIGEST;
+    const prevDispatchUrl = process.env.RENDER_JOB_DISPATCH_URL;
+    const prevDispatchSecret = process.env.RENDER_JOB_DISPATCH_SECRET;
+    process.env.RENDER_JOB_WORKER_DIGEST = WORKER_DIGEST;
+    delete process.env.RENDER_JOB_DISPATCH_URL;
+    delete process.env.RENDER_JOB_DISPATCH_SECRET;
+    try {
+      const { gameId } = await seedCompletedInfluenceGame(db, "trailer-failed-recovery-no-double-count");
+      await db.insert(schema.postgameMediaRenderRelease).values({ id: 1 }).onConflictDoNothing();
+      await db.insert(schema.gamePostgameMedia).values({
+        gameId,
+        mediaType: "house_highlights_trailer",
+        status: "queued",
+        renderVersion: 1,
+      });
+
+      await ensureCreditAccount(db, "producer-user", { isProducer: false });
+      await db
+        .update(schema.creditAccounts)
+        .set({ billingMode: "credit_enforced", grantMillicredits: 200_000, purchasedMillicredits: 0, heldMillicredits: 0 })
+        .where(eq(schema.creditAccounts.userId, "producer-user"));
+
+      const admittedRes = await app.request(`/api/admin/production/games/${gameId}/trailer-render`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${producerToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ requestKey: "trailer-failed-then-recovered-1" }),
+      });
+      expect(admittedRes.status).toBe(202);
+      const admitted = (await admittedRes.json()) as { id: string; executionId: string };
+
+      const leaseToken = "a".repeat(64);
+      const leaseHash = createHash("sha256").update(leaseToken).digest("hex");
+      const claimedAt = new Date(Date.now() - 120_000);
+      await db
+        .update(schema.renderJobs)
+        .set({
+          state: "rendering",
+          workerId: "worker-trailer-1",
+          leaseHash,
+          leaseExpiresAt: new Date(Date.now() + 300_000).toISOString(),
+          claimedAt,
+          attempt: 1,
+        })
+        .where(eq(schema.renderJobs.id, admitted.id));
+
+      // Worker fails after publication already committed on game_postgame_media ->
+      // failRenderJob records finalized compute cost, finishedAt, and settles the hold.
+      await failRenderJob(db, admitted.id, leaseToken);
+      const [failedJob] = await db
+        .select()
+        .from(schema.renderJobs)
+        .where(eq(schema.renderJobs.id, admitted.id));
+      expect(failedJob?.state).toBe("failed");
+      expect(failedJob?.costMicrousd).toBeGreaterThan(0);
+      expect(failedJob?.finishedAt).not.toBeNull();
+      const recordedFailedCost = failedJob!.costMicrousd!;
+      const recordedFinishedAtMs = failedJob!.finishedAt!.getTime();
+
+      // Mark public trailer published for the same renderVersion, then run dispatchRenderJobs.
+      await db
+        .update(schema.gamePostgameMedia)
+        .set({
+          status: "ready",
+          currentReadyRenderVersion: 1,
+          currentReadyDurationMs: 15_800,
+          currentReadyPublishedAt: new Date().toISOString(),
+          currentReadyArtifactMetadata: {
+            preview: { title: "House Highlights", description: "The game, cut by The House." },
+            video: {
+              publicUrl: `https://media.example.test/postgame/${gameId}/v1/trailer.mp4`,
+              objectKey: `postgame/${gameId}/v1/trailer.mp4`,
+              contentType: "video/mp4",
+              byteLength: 1_024_000,
+              sha256: `sha256:${"a".repeat(64)}`,
+              width: 1920,
+              height: 1080,
+            },
+            poster: {
+              publicUrl: `https://media.example.test/postgame/${gameId}/v1/poster.png`,
+              objectKey: `postgame/${gameId}/v1/poster.png`,
+              contentType: "image/png",
+              byteLength: 64_000,
+              sha256: `sha256:${"b".repeat(64)}`,
+              altText: "Trailer preview",
+            },
+            captions: {
+              publicUrl: `https://media.example.test/postgame/${gameId}/v1/captions.vtt`,
+              objectKey: `postgame/${gameId}/v1/captions.vtt`,
+              contentType: "text/vtt",
+              byteLength: 2_048,
+              sha256: `sha256:${"c".repeat(64)}`,
+              language: "en",
+              label: "English",
+            },
+            manifest: {
+              publicUrl: `https://media.example.test/postgame/${gameId}/v1/metadata.json`,
+              objectKey: `postgame/${gameId}/v1/metadata.json`,
+              contentType: "application/json",
+              byteLength: 4_096,
+              sha256: `sha256:${"d".repeat(64)}`,
+            },
+            storage: { provider: "s3", bucket: "test-postgame-media" },
+          },
+        })
+        .where(eq(schema.gamePostgameMedia.gameId, gameId));
+
+      await dispatchRenderJobs(db);
+
+      const [recoveredJob] = await db
+        .select()
+        .from(schema.renderJobs)
+        .where(eq(schema.renderJobs.id, admitted.id));
+      expect(recoveredJob?.state).toBe("succeeded");
+      expect(recoveredJob?.failure).toBeNull();
+      expect(recoveredJob?.costMicrousd).toBe(recordedFailedCost);
+      expect(recoveredJob?.finishedAt?.getTime()).toBe(recordedFinishedAtMs);
+
+      const trailerLedger = await db
+        .select()
+        .from(schema.creditLedgerEntries)
+        .where(
+          and(
+            eq(schema.creditLedgerEntries.operationKind, "render_trailer"),
+            eq(schema.creditLedgerEntries.targetId, admitted.id),
+          ),
+        );
+      expect(trailerLedger).toHaveLength(1);
     } finally {
       if (prevDigest === undefined) delete process.env.RENDER_JOB_WORKER_DIGEST;
       else process.env.RENDER_JOB_WORKER_DIGEST = prevDigest;

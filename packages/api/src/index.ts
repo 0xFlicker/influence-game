@@ -54,6 +54,8 @@ import { createAccountInferenceRoutes } from "./routes/account-inference.js";
 import { createModerationRoutes } from "./routes/moderation.js";
 import { startEpisodeWorker } from "./services/episode-presentation.js";
 import { startVisualMediaWorker } from "./services/visual-media-worker.js";
+import { startLocalRenderPrepareDispatcher } from "./services/production-render-order.js";
+import { configuredAsyncJobsQueueUrl } from "./services/cloud-job-dispatcher.js";
 /**
  * Influence Game — HTTP API Server
  *
@@ -549,6 +551,9 @@ async function finishBackgroundRuntimeStartup(
   const audioWorker = gameExecutionWorker ? startAudioWorker(db, () => runtimeActivation.canClaimWork()) : null;
   const episodeWorker = gameExecutionWorker ? startEpisodeWorker(db, () => runtimeActivation.canClaimWork()) : null;
   const visualMediaWorker = gameExecutionWorker && !localEvaluation ? startVisualMediaWorker(db, () => runtimeActivation.canClaimWork()) : null;
+  const localRenderPrepareDispatcher = !configuredAsyncJobsQueueUrl() && !localEvaluation && process.env.HOUSE_RUNTIME_PLATFORM !== "aws-lambda"
+    ? startLocalRenderPrepareDispatcher(db)
+    : null;
   const openAIAuthConfigured = isOpenAIAuthConfigured();
   // The existing mock-runner lane must never dispatch real screening requests.
   const agentScreeningWorker = gameExecutionWorker && !localEvaluation && openAIAuthConfigured && process.env.INFLUENCE_API_TEST_MOCK_RUNNER !== "true"
@@ -676,6 +681,7 @@ async function finishBackgroundRuntimeStartup(
             characterCutoutDispatcher?.stop(),
             episodeWorker?.stop(),
             visualMediaWorker?.stop(),
+            localRenderPrepareDispatcher?.stop(),
             agentScreeningWorker?.stop(),
             puzzlerLibraryWorker?.stop(),
             accountDeletionWork ?? Promise.resolve(),

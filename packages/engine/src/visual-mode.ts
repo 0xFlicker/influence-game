@@ -3,12 +3,18 @@ import { Phase } from "./types";
 export type VisualRoomId = "lobby" | "mingle-1" | "mingle-2" | "mingle-3" | "mingle-4" | "mingle-5" | "tribunal" | "finals" | "diary";
 export interface VisualRoomDefinition {
   id: VisualRoomId;
-  version: 1;
+  version: number;
   name: string;
   direction: string;
   sections: readonly { id: string; furniture: string; positions: readonly string[] }[];
 }
-const room = (id: VisualRoomId, name: string, direction: string, sections: VisualRoomDefinition["sections"]): VisualRoomDefinition => ({ id, version: 1, name, direction, sections });
+const room = (
+  id: VisualRoomId,
+  name: string,
+  direction: string,
+  sections: VisualRoomDefinition["sections"],
+  version = 1,
+): VisualRoomDefinition => ({ id, version, name, direction, sections });
 const seating = (id: string, furniture: string) => ({ id, furniture, positions: ["left seat", "center seat", "right seat", "foreground chair", "standing left", "standing right"] });
 
 /** Stable art direction and reusable staging inventory; never a gameplay capacity limit. */
@@ -25,10 +31,19 @@ export const VISUAL_ROOMS: Readonly<Record<VisualRoomId, VisualRoomDefinition>> 
   "mingle-3": room("mingle-3", "Reading lounge", "Muted blue upholstery, dark wood and sparse shelving. Warm reading lamps, no busy wall of books.", [seating("reading", "blue couch and dark wood armchairs")]),
   "mingle-4": room("mingle-4", "Music room", "Ochre upholstery, warm wood and one upright piano as a background landmark. Soft architectural lighting.", [seating("music", "ochre settee and wood-framed chairs")]),
   "mingle-5": room("mingle-5", "Den", "Muted plum upholstery, warm grey plaster and walnut furniture. A low coffee table, simple wall sconces and soft warm lighting; quiet and uncluttered.", [seating("den", "plum sofa, walnut-framed armchairs and a low coffee table")]),
-  tribunal: room("tribunal", "Tribunal", "Charcoal walls, dark wood and restrained overhead lighting. A tense contemporary house setting, never a courtroom.", [
-    seating("address", "separate chairs for the person addressing the room and the responding player"),
-    seating("listeners", "dark upholstered listener benches"),
-  ]),
+  tribunal: room(
+    "tribunal",
+    "Tribunal",
+    "Neutral matte charcoal plaster walls, subtle dark wood trim, quiet warm-neutral floor, and restrained overhead lighting. A tense, uncluttered contemporary house tribunal room, never a courtroom. Keep the backdrop calm and uniform behind the seats with no busy doorways, windows, shelving, or visual clutter. Explicitly no coffee table, center table, podium, or foreground furniture blocking the lower frame so finalists sit cleanly in an open three-chair arc.",
+    [
+      {
+        id: "tribunal-arc",
+        furniture: "three matching dark wood and charcoal upholstered armchairs arranged in one open semicircular arc with unobstructed floor space in front and no center table",
+        positions: ["left chair", "center chair", "right chair", "standing left", "standing center", "standing right"],
+      },
+    ],
+    2,
+  ),
   finals: room("finals", "Finals", "Pale stone, warm brass, symmetrical staging and brighter focused lighting. Ceremonial without trophies or podiums.", [
     seating("finalists", "distinct finalist armchairs"),
     seating("jury-left", "left jury bench facing finalists"),
@@ -38,6 +53,41 @@ export const VISUAL_ROOMS: Readonly<Record<VisualRoomId, VisualRoomDefinition>> 
     { id: "chair", furniture: "one sculptural high-backed confessional armchair centered in the booth", positions: ["seated in the diary room chair"] },
   ]),
 };
+
+/** Frozen historical room definitions retained for faithful replay, crop ordering, and v1 scene regeneration. */
+const LEGACY_VISUAL_ROOMS: Partial<Record<VisualRoomId, Readonly<Record<number, VisualRoomDefinition>>>> = {
+  tribunal: {
+    1: room("tribunal", "Tribunal", "Charcoal walls, dark wood and restrained overhead lighting. A tense contemporary house setting, never a courtroom.", [
+      seating("address", "separate chairs for the person addressing the room and the responding player"),
+      seating("listeners", "dark upholstered listener benches"),
+    ], 1),
+  },
+};
+
+export function visualRoomDefinition(roomId: VisualRoomId, roomVersion?: number): VisualRoomDefinition {
+  const current = VISUAL_ROOMS[roomId];
+  if (roomVersion === undefined || roomVersion === current.version) return current;
+  return LEGACY_VISUAL_ROOMS[roomId]?.[roomVersion] ?? current;
+}
+
+export type VisualRoomBackgroundKey = VisualRoomId | `${VisualRoomId}:v${number}`;
+
+/** Versioned background slot key: v1 rooms retain their bare roomId key; v2+ rooms use `${roomId}:v${version}` so upgraded games never overwrite or reuse stale v1 backdrops. */
+export function visualRoomBackgroundKey(
+  roomId: VisualRoomId,
+  roomVersion = VISUAL_ROOMS[roomId].version,
+): VisualRoomBackgroundKey {
+  return roomVersion > 1 ? `${roomId}:v${roomVersion}` : roomId;
+}
+
+export function resolveVisualRoomBackground(
+  backgrounds: Readonly<Partial<Record<string, string>>> | null | undefined,
+  roomId: VisualRoomId,
+  roomVersion = VISUAL_ROOMS[roomId].version,
+): string | null {
+  if (!backgrounds) return null;
+  return backgrounds[visualRoomBackgroundKey(roomId, roomVersion)] ?? null;
+}
 
 export const VISUAL_HOUSE_STYLE = "Contemporary social-strategy house, photorealistic, simple architectural forms, warm lighting, recognizable furniture, minimal clutter, believable conversation staging. Stable materials and camera; no text or watermarks.";
 

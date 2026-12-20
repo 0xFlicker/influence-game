@@ -234,7 +234,17 @@ test("migrations 0217-0219 converge cleanly when replayed over pre-renumbered lo
 
   // Now upgrade using the real renumbered drizzle folder (which replays 0217-0219).
   await applyMigrationsSerialized(f.url, full);
+  const receiptsAfterFirst = await f.observer<{ created_at: string; hash: string }[]>`
+    SELECT created_at::text, hash FROM drizzle.__drizzle_migrations ORDER BY id
+  `;
+  const replayedReceipts = receiptsAfterFirst.slice(-3);
+  expect(replayedReceipts.map(row => Number(row.created_at))).toEqual(branch217to219.map(entry => entry.when));
+
   await applyMigrationsSerialized(f.url, full);
+  const receiptsAfterSecond = await f.observer<{ created_at: string; hash: string }[]>`
+    SELECT created_at::text, hash FROM drizzle.__drizzle_migrations ORDER BY id
+  `;
+  expect([...receiptsAfterSecond]).toEqual([...receiptsAfterFirst]);
 
   const ledgerRows = await f.observer<{ user_id: string; target_id: string }[]>`SELECT user_id, target_id FROM credit_ledger_entries`;
   expect([...ledgerRows]).toEqual([{ user_id: "dev-user", target_id: "scene-1" }]);

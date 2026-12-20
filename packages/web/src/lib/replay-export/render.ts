@@ -1,10 +1,14 @@
+import { createHash } from "node:crypto";
 import { rmSync } from "node:fs";
 import { writeHouseStylesheet } from "./house-styles";
 import { resolve, dirname, join } from "node:path";
 import {
+  copyFile,
   mkdir,
+  readdir,
+  readFile,
+  stat,
   writeFile,
-  cp,
   mkdtemp,
   rm,
   link,
@@ -18,12 +22,369 @@ import {
   selectComposition,
   makeCancelSignal,
 } from "@remotion/renderer";
-import { probe, runProcess, sha256 } from "./assets";
+import { probe, runProcess, runWithConcurrency, sha256 } from "./assets";
 import type { ReplayManifest } from "./manifest";
 import { createRenderProgress } from "./progress";
 import {fileIdentity,rendererProvenance} from "./provenance";
 const webRoot = resolve(import.meta.dir, "../../.."),
   repoRoot = resolve(webRoot, "../..");
+
+const HOUSE_REPLAY_BUNDLE_SCHEMA = "house.replay-base-bundle.v2";
+
+interface BaseBundleMeta {
+  schema: typeof HOUSE_REPLAY_BUNDLE_SCHEMA;
+  digest: string;
+  gitSha?: string;
+  dirty?: boolean;
+}
+
+async function fileExists(path: string): Promise<boolean> {
+  try {
+    await stat(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function linkOrCopy(source: string, destination: string): Promise<void> {
+  try {
+    await link(source, destination);
+    return;
+  } catch (error) {
+    const code = error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code) : "";
+    if (code === "EEXIST") {
+      await rm(destination, { force: true });
+      try {
+        await link(source, destination);
+        return;
+      } catch {
+        // Fall through to copyFile on cross-device or unsupported hardlink.
+      }
+    }
+  }
+  await copyFile(source, destination);
+}
+
+/**
+ * Collect and link (with copyFile fallback) one or more source->target trees inside a single
+ * bounded-concurrency operation so any failure cancels and drains every active worker before
+ * returning (preventing scratch-cleanup races).
+ */
+export async function linkTreesConcurrently(
+  jobs: readonly { sourceDir: string; targetDir: string; skipNames?: ReadonlySet<string> }[],
+  options: {
+    concurrency?: number;
+    signal?: AbortSignal;
+    linkFile?: (source: string, destination: string, signal: AbortSignal) => Promise<void>;
+  } = {},
+): Promise<void> {
+  options.signal?.throwIfAborted();
+  const pairs: Array<{ source: string; destination: string }> = [];
+  for (const job of jobs) {
+    const walk = async (src: string, dst: string) => {
+      options.signal?.throwIfAborted();
+      const entries = await readdir(src, { withFileTypes: true });
+      for (const entry of entries) {
+        if (job.skipNames?.has(entry.name)) continue;
+        const nextSrc = join(src, entry.name);
+        const nextDst = join(dst, entry.name);
+        if (entry.isDirectory()) {
+          await walk(nextSrc, nextDst);
+        } else if (entry.isFile()) {
+          pairs.push({ source: nextSrc, destination: nextDst });
+        }
+      }
+    };
+    await walk(job.sourceDir, job.targetDir);
+  }
+  const dirs = new Set<string>();
+  for (const { destination } of pairs) {
+    dirs.add(dirname(destination));
+  }
+  for (const dir of dirs) {
+    options.signal?.throwIfAborted();
+    await mkdir(dir, { recursive: true });
+  }
+  const linkFn = options.linkFile ?? (async (source: string, destination: string) => linkOrCopy(source, destination));
+  await runWithConcurrency(
+    pairs,
+    options.concurrency ?? 16,
+    async ({ source, destination }, _index, workerSignal) => {
+      await linkFn(source, destination, workerSignal);
+    },
+    options.signal,
+  );
+}
+
+/** Deterministic content digest of all source/config inputs affecting the Remotion HouseReplay JS/CSS bundle. */
+export async function computeHouseReplayBundleDigest(rootDir = webRoot): Promise<string> {
+  const hash = createHash("sha256");
+  hash.update(HOUSE_REPLAY_BUNDLE_SCHEMA);
+  const files: string[] = [];
+  const addFileIfPresent = async (path: string) => {
+    if (await fileExists(path)) files.push(path);
+  };
+  const collectTree = async (dir: string) => {
+    if (!(await fileExists(dir))) return;
+    const entries = await readdir(dir, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (entry.name === "__tests__" || entry.name === "node_modules" || entry.name === ".next") continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await collectTree(full);
+      } else if (
+        entry.isFile() &&
+        /\.(ts|tsx|js|jsx|mjs|cjs|css|json)$/.test(entry.name) &&
+        !/\.test\./.test(entry.name)
+      ) {
+        files.push(full);
+      }
+    }
+  };
+  const baseRepoRoot = resolve(rootDir, "../..");
+  await addFileIfPresent(join(baseRepoRoot, "bun.lock"));
+  await addFileIfPresent(join(baseRepoRoot, "package.json"));
+  await addFileIfPresent(join(baseRepoRoot, "tsconfig.json"));
+  await addFileIfPresent(join(rootDir, "package.json"));
+  await addFileIfPresent(join(rootDir, "tsconfig.json"));
+  await addFileIfPresent(join(rootDir, "tailwind.config.ts"));
+  await addFileIfPresent(join(rootDir, "postcss.config.mjs"));
+  await addFileIfPresent(join(rootDir, "postcss.config.js"));
+  await addFileIfPresent(join(rootDir, "postcss.config.cjs"));
+  await addFileIfPresent(join(rootDir, "remotion.config.ts"));
+  await addFileIfPresent(join(baseRepoRoot, "packages/engine/package.json"));
+  await addFileIfPresent(join(baseRepoRoot, "packages/engine/tsconfig.json"));
+  await addFileIfPresent(join(baseRepoRoot, "packages/prompt-lab-protocol/package.json"));
+  await addFileIfPresent(join(baseRepoRoot, "packages/prompt-lab-protocol/tsconfig.json"));
+  await collectTree(join(rootDir, "src"));
+  await collectTree(join(baseRepoRoot, "packages/engine/src"));
+  await collectTree(join(baseRepoRoot, "packages/prompt-lab-protocol/src"));
+  files.sort();
+  for (const file of files) {
+    hash.update("\0");
+    hash.update(file.slice(baseRepoRoot.length));
+    hash.update("\0");
+    hash.update(await readFile(file));
+  }
+  return hash.digest("hex");
+}
+
+async function readValidBaseBundleMeta(dir: string): Promise<BaseBundleMeta | null> {
+  const metaPath = join(dir, ".bundle-meta.json");
+  const indexPath = join(dir, "index.html");
+  if (!(await fileExists(metaPath)) || !(await fileExists(indexPath))) return null;
+  try {
+    const parsed = JSON.parse(await readFile(metaPath, "utf8")) as Partial<BaseBundleMeta>;
+    if (
+      parsed.schema === HOUSE_REPLAY_BUNDLE_SCHEMA &&
+      typeof parsed.digest === "string" &&
+      /^[a-f0-9]{64}$/.test(parsed.digest)
+    ) {
+      return parsed as BaseBundleMeta;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+const inProcessBundleCache = new Map<string, Promise<{ bundleDir: string; digest: string; source: "prebundled" | "cached" | "built" }>>();
+
+/**
+ * Resolve or build the reusable asset-free Remotion `HouseReplay` JS/CSS bundle.
+ * - In packaged containers: reuses the image-baked `HOUSE_REPLAY_PREBUNDLED_DIR` in ~0ms.
+ * - Locally / unbaked: reuses a digest-keyed tmpdir cache (`house-replay-bundle-cache/<digest>`)
+ *   so webpack + Tailwind only run once per renderer source digest.
+ */
+export async function ensureHouseReplayBaseBundle(options: {
+  rootDir?: string;
+  outDir?: string;
+  prebundledDir?: string;
+  cacheRoot?: string;
+  signal?: AbortSignal;
+  forceRebuild?: boolean;
+  buildBundle?: (params: { rootDir: string; outDir: string; signal?: AbortSignal }) => Promise<void>;
+  renameDir?: (from: string, to: string) => Promise<void>;
+} = {}): Promise<{ bundleDir: string; digest: string; source: "prebundled" | "cached" | "built" }> {
+  const rootDir = options.rootDir ?? webRoot;
+  const prebundledDir = options.prebundledDir ?? (process.env.HOUSE_REPLAY_PREBUNDLED_DIR?.trim() || join(rootDir, ".house-replay-bundle"));
+  const packagedCleanSha =
+    process.env.INFLUENCE_RENDER_CONFIG_PACKAGED === "1" &&
+    process.env.SOURCE_DIRTY !== "1" &&
+    Boolean(process.env.GIT_SHA && /^[a-f0-9]{7,40}$/.test(process.env.GIT_SHA));
+
+  // Fast path in clean packaged containers: trust the immutable image's matching GIT_SHA prebundle,
+  // and refuse digest-only fallback if a packaged prebundle carries a mismatched/dirty Git SHA.
+  let allowPrebundledDigestFallback = true;
+  if (!options.forceRebuild && !options.outDir && packagedCleanSha) {
+    const preMeta = await readValidBaseBundleMeta(prebundledDir);
+    if (preMeta) {
+      if (preMeta.gitSha === process.env.GIT_SHA && preMeta.dirty === false) {
+        return { bundleDir: prebundledDir, digest: preMeta.digest, source: "prebundled" };
+      }
+      allowPrebundledDigestFallback = false;
+    }
+  }
+
+  const digest = await computeHouseReplayBundleDigest(rootDir);
+  if (!options.forceRebuild && !options.outDir && allowPrebundledDigestFallback) {
+    const preMeta = await readValidBaseBundleMeta(prebundledDir);
+    if (preMeta && preMeta.digest === digest) {
+      return { bundleDir: prebundledDir, digest, source: "prebundled" };
+    }
+  }
+
+  const cacheRoot = options.cacheRoot ?? join(tmpdir(), "house-replay-bundle-cache");
+  const targetDir = options.outDir ?? join(cacheRoot, digest);
+  if (!options.forceRebuild) {
+    const cachedMeta = await readValidBaseBundleMeta(targetDir);
+    if (cachedMeta && cachedMeta.digest === digest) {
+      return { bundleDir: targetDir, digest, source: "cached" };
+    }
+  }
+
+  const cacheKey = `${rootDir}:${targetDir}:${digest}`;
+  if (!options.forceRebuild) {
+    const existing = inProcessBundleCache.get(cacheKey);
+    if (existing) return existing;
+  }
+
+  const buildPromise = (async (): Promise<{ bundleDir: string; digest: string; source: "prebundled" | "cached" | "built" }> => {
+    const buildScratch = await mkdtemp(join(tmpdir(), "house-replay-prebundle-"));
+    try {
+      options.signal?.throwIfAborted();
+      const stagedOutDir = join(buildScratch, "bundle");
+      if (options.buildBundle) {
+        await mkdir(stagedOutDir, { recursive: true });
+        await options.buildBundle({ rootDir, outDir: stagedOutDir, signal: options.signal });
+      } else {
+        const emptyPublicDir = join(buildScratch, "empty-public");
+        await mkdir(emptyPublicDir, { recursive: true });
+        const stylesheet = await writeHouseStylesheet(buildScratch, rootDir);
+        const entry = join(buildScratch, "entry.tsx");
+        await writeFile(
+          entry,
+          `import ${JSON.stringify(stylesheet)};\nimport ${JSON.stringify(join(rootDir, "src/remotion/house-replay/index.tsx"))};\n`,
+        );
+        await bundle({
+          entryPoint: entry,
+          ignoreRegisterRootWarning: true,
+          rootDir,
+          publicDir: emptyPublicDir,
+          outDir: stagedOutDir,
+          webpackOverride: (config) => {
+            for (const rule of config.module?.rules ?? [])
+              if (rule && typeof rule === "object" && Array.isArray(rule.use))
+                for (const loader of rule.use)
+                  if (
+                    loader &&
+                    typeof loader === "object" &&
+                    loader.loader?.includes("css-loader")
+                  )
+                    loader.options = {
+                      ...(typeof loader.options === "object" ? loader.options : {}),
+                      url: false,
+                    };
+            return {
+              ...config,
+              resolve: {
+                ...config.resolve,
+                alias: { ...config.resolve?.alias, "@": join(rootDir, "src") },
+              },
+            };
+          },
+        });
+      }
+      options.signal?.throwIfAborted();
+      const meta: BaseBundleMeta = {
+        schema: HOUSE_REPLAY_BUNDLE_SCHEMA,
+        digest,
+        ...(process.env.GIT_SHA ? { gitSha: process.env.GIT_SHA } : {}),
+        dirty: process.env.SOURCE_DIRTY === "1",
+      };
+      await writeFile(join(stagedOutDir, ".bundle-meta.json"), JSON.stringify(meta));
+      await mkdir(dirname(targetDir), { recursive: true });
+      if (options.forceRebuild) {
+        await rm(targetDir, { recursive: true, force: true });
+      } else if (await fileExists(targetDir)) {
+        const existingMeta = await readValidBaseBundleMeta(targetDir);
+        if (existingMeta && existingMeta.digest === digest) {
+          return { bundleDir: targetDir, digest, source: "cached" };
+        }
+        await rm(targetDir, { recursive: true, force: true });
+      }
+      const moveDir = options.renameDir ?? rename;
+      try {
+        await moveDir(stagedOutDir, targetDir);
+      } catch (error) {
+        const code = error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code) : "";
+        if (code === "EXDEV") {
+          // Cross-device fallback: stage inside the destination parent directory first, then
+          // atomically rename into `targetDir` so concurrent readers never see partial files.
+          const exdevStaging = await mkdtemp(join(dirname(targetDir), ".house-replay-stage-"));
+          try {
+            await linkTreesConcurrently([{ sourceDir: stagedOutDir, targetDir: exdevStaging }], { signal: options.signal });
+            try {
+              await moveDir(exdevStaging, targetDir);
+            } catch (exdevRenameError) {
+              const exdevCode = exdevRenameError && typeof exdevRenameError === "object" && "code" in exdevRenameError
+                ? String((exdevRenameError as { code?: unknown }).code)
+                : "";
+              const raceMeta = await readValidBaseBundleMeta(targetDir);
+              if (raceMeta && raceMeta.digest === digest) {
+                return { bundleDir: targetDir, digest, source: "cached" };
+              }
+              if (exdevCode === "EEXIST" || exdevCode === "ENOTEMPTY" || exdevCode === "EISDIR" || exdevCode === "EPERM") {
+                await rm(targetDir, { recursive: true, force: true });
+                await moveDir(exdevStaging, targetDir);
+              } else {
+                throw exdevRenameError;
+              }
+            }
+          } finally {
+            await rm(exdevStaging, { recursive: true, force: true });
+          }
+        } else {
+          // Concurrent process may have populated the identical digest directory first.
+          const raceMeta = await readValidBaseBundleMeta(targetDir);
+          if (raceMeta && raceMeta.digest === digest) {
+            return { bundleDir: targetDir, digest, source: "cached" };
+          }
+          if (code === "EEXIST" || code === "ENOTEMPTY" || code === "EISDIR" || code === "EPERM") {
+            await rm(targetDir, { recursive: true, force: true });
+            try {
+              await moveDir(stagedOutDir, targetDir);
+              return { bundleDir: targetDir, digest, source: "built" };
+            } catch (retryError) {
+              const postRetryMeta = await readValidBaseBundleMeta(targetDir);
+              if (postRetryMeta && postRetryMeta.digest === digest) {
+                return { bundleDir: targetDir, digest, source: "cached" };
+              }
+              throw retryError;
+            }
+          }
+          throw error;
+        }
+      }
+      return { bundleDir: targetDir, digest, source: "built" };
+    } finally {
+      await rm(buildScratch, { recursive: true, force: true });
+    }
+  })();
+
+  if (!options.forceRebuild) {
+    inProcessBundleCache.set(cacheKey, buildPromise);
+    const evict = () => {
+      if (inProcessBundleCache.get(cacheKey) === buildPromise) {
+        inProcessBundleCache.delete(cacheKey);
+      }
+    };
+    void buildPromise.then(evict, evict);
+  }
+  return buildPromise;
+}
 
 /** Own the temporary browser bundle and layout prepass for encoding or frame verification. */
 export async function withPreparedReplay<T>(
@@ -44,48 +405,33 @@ export async function withPreparedReplay<T>(
   const { cancel, cancelSignal } = makeCancelSignal();
   signal.addEventListener("abort", cancel, { once: true });
   try {
-    console.log("Bundling shared replay stages…");
-    const publicDir = join(scratch, "public");
-    await cp(join(bundleDir, "static"), publicDir, { recursive: true });
-    await mkdir(join(bundleDir, "assets"), { recursive: true });
-    await cp(join(bundleDir, "assets"), join(publicDir, "assets"), {
-      recursive: true,
-    });
-    const stylesheet = await writeHouseStylesheet(scratch);
-    const entry = join(scratch, "entry.tsx");
-    await writeFile(
-      entry,
-      `import ${JSON.stringify(stylesheet)};\nimport ${JSON.stringify(join(webRoot, "src/remotion/house-replay/index.tsx"))};\n`,
+    const baseBundle = await ensureHouseReplayBaseBundle({ signal });
+    console.log(
+      baseBundle.source === "built"
+        ? "Bundled shared replay stages…"
+        : `Reusing ${baseBundle.source} HouseReplay bundle (${baseBundle.digest.slice(0, 12)})…`,
     );
-    const serveUrl = await bundle({
-      entryPoint: entry,
-      ignoreRegisterRootWarning: true,
-      rootDir: webRoot,
-      publicDir,
-      outDir: join(scratch, "bundle"),
-      webpackOverride: (config) => {
-        for (const rule of config.module?.rules ?? [])
-          if (rule && typeof rule === "object" && Array.isArray(rule.use))
-            for (const loader of rule.use)
-              if (
-                loader &&
-                typeof loader === "object" &&
-                loader.loader?.includes("css-loader")
-              )
-                loader.options = {
-                  ...(typeof loader.options === "object" ? loader.options : {}),
-                  url: false,
-                };
-        return {
-          ...config,
-          resolve: {
-            ...config.resolve,
-            alias: { ...config.resolve?.alias, "@": join(webRoot, "src") },
-          },
-        };
-      },
-    });
-    await cp(publicDir, serveUrl, { recursive: true });
+    const serveUrl = join(scratch, "serve");
+    const servePublic = join(serveUrl, "public");
+    await mkdir(servePublic, { recursive: true });
+    // Remotion's `staticFile()` resolves under `<serveUrl>/public/...` while root-relative
+    // paths resolve under `<serveUrl>/...`; link base bundle, static art, and frozen assets
+    // in one drained bounded-concurrency operation so cleanup never races a live sibling worker.
+    const staticDir = join(bundleDir, "static");
+    const assetsDir = join(bundleDir, "assets");
+    await mkdir(assetsDir, { recursive: true });
+    const treeJobs: Array<{ sourceDir: string; targetDir: string; skipNames?: ReadonlySet<string> }> = [
+      { sourceDir: baseBundle.bundleDir, targetDir: serveUrl, skipNames: new Set([".bundle-meta.json"]) },
+      { sourceDir: assetsDir, targetDir: join(serveUrl, "assets") },
+      { sourceDir: assetsDir, targetDir: join(servePublic, "assets") },
+    ];
+    if (await fileExists(staticDir)) {
+      treeJobs.push(
+        { sourceDir: staticDir, targetDir: serveUrl },
+        { sourceDir: staticDir, targetDir: servePublic },
+      );
+    }
+    await linkTreesConcurrently(treeJobs, { signal });
     signal.throwIfAborted();
     if (!manifest.layouts || !manifest.pages) {
       console.log("Measuring and freezing speech/thinking layout…");

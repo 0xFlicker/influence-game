@@ -26,6 +26,7 @@ function pageBounds(options:{offset?:number;limit?:number}) {
 
 function sceneMetadata(scene:Scene,summary:Summary|undefined) {
   return {key:scene.key,previewHash:scene.previewHash,sceneId:scene.sceneId,roomId:scene.roomId,roomName:scene.roomName,round:scene.round,
+    phase:scene.phase ?? null,stage:scene.stage ?? null,
     boundarySequence:scene.boundarySequence,afterDialogueSequence:scene.afterDialogueSequence,participants:scene.participants,
     available:"purpose" in scene ? Boolean(summary?.published) : scene.available || Boolean(summary?.published),originalFailed:scene.originalFailed,
     ...("purpose" in scene ? {purpose:scene.purpose,audience:scene.audience} : {}),latestVersion:summary?.latestVersion ?? null,
