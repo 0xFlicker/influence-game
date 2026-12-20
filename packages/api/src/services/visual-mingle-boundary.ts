@@ -3,7 +3,7 @@ import { hasCompleteVisualHeads } from "@influence/engine/visual-mode";
 import { recordVisualOperationEvent } from "./visual-diagnostics.js";
 import { computeMingleRoomCount, mingleWindowRooms, GameState, type CanonicalGameEvent, type DurableGameTurnSnapshotV1 } from "@influence/engine";
 import { and, eq, inArray } from "drizzle-orm";
-import { mingleVisualRoom, type VisualRoomId } from "@influence/engine/visual-mode";
+import { mingleVisualRoom, type VisualRoomBackgroundKey } from "@influence/engine/visual-mode";
 import { sameVisualArrangement, planVisualScene, type VisualCastMember } from "@influence/engine/visual-scene-plan";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { visualExecutionBoundaryGuard } from "./visual-execution-boundary.js";
@@ -14,7 +14,7 @@ import { prepareVisualScene, readCurrentVisualScene, type StoredVisualScene } fr
 export async function prepareCommittedMingleScenes(db: DrizzleDB, input: {
   snapshot: DurableGameTurnSnapshotV1;
   frozenCast: readonly VisualCastMember[];
-  backgrounds: Readonly<Partial<Record<VisualRoomId, string>>>;
+  backgrounds: Readonly<Partial<Record<VisualRoomBackgroundKey, string>>>;
   signal?: AbortSignal;
   requireVisuals?: boolean;
 }): Promise<StoredVisualScene[]> {

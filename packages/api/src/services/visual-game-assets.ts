@@ -7,7 +7,7 @@ import type { VisualBoundaryGuard, VisualTransaction } from "./visual-execution-
 import { join } from "node:path";
 import { readFile } from "node:fs/promises";
 import { and, eq } from "drizzle-orm";
-import { resolveVisualFallbackConfig, VISUAL_HOUSE_STYLE, VISUAL_ROOMS, type FrozenVisualProfile, type VisualImageModelId } from "@influence/engine/visual-mode";
+import { resolveVisualFallbackConfig, resolveVisualRoomBackground, VISUAL_HOUSE_STYLE, VISUAL_ROOMS, visualRoomBackgroundKey, type FrozenVisualProfile, type VisualImageModelId } from "@influence/engine/visual-mode";
 import { readGameVisualImageConfig } from "./visual-policy.js";
 import { savedVisualImageModel } from "./visual-image-provider.js";
 import { schema, type DrizzleDB } from "../db/index.js";
@@ -92,7 +92,9 @@ export async function prepareVisualGameAssets(db: DrizzleDB, gameId: string, ass
   }
   if (!assets) throw new Error("Visual profiles were not frozen");
   
-  const allRoomsReady = Object.keys(VISUAL_ROOMS).every((id) => Boolean(assets!.backgrounds[id as keyof typeof VISUAL_ROOMS]));
+  const allRoomsReady = Object.values(VISUAL_ROOMS).every((room) =>
+    Boolean(resolveVisualRoomBackground(assets!.backgrounds, room.id, room.version)),
+  );
   if (assets.status === "ready" && allRoomsReady) return assets;
   const { imageModel: gameImageModel, fallback: gameFallback } = await readGameVisualImageConfig(db, gameId);
   const existingOperationModels = new Map<string, VisualImageModelId>();
@@ -154,7 +156,8 @@ export async function prepareVisualGameAssets(db: DrizzleDB, gameId: string, ass
       }
     }
     for (const room of Object.values(VISUAL_ROOMS)) {
-      if (assets.backgrounds[room.id]) continue;
+      const backgroundKey = visualRoomBackgroundKey(room.id, room.version);
+      if (assets.backgrounds[backgroundKey]) continue;
       const [saved] = await loadPayloads(db.select().from(schema.visualRoomLibrary).where(and(eq(schema.visualRoomLibrary.roomId, room.id), eq(schema.visualRoomLibrary.version, room.version))));
       const roomOpKey = `background:${room.id}:v${room.version}`;
       const roomConfig = operationConfig(roomOpKey);
@@ -169,7 +172,7 @@ export async function prepareVisualGameAssets(db: DrizzleDB, gameId: string, ass
       await assertBoundary();
       await write(async (tx) => tx.insert(schema.visualRoomLibrary).values(await storeFields({ roomId: room.id, version: room.version, image: Buffer.from(image) }, {"image":"image"})).onConflictDoNothing());
       const [accepted] = await loadPayloads(db.select().from(schema.visualRoomLibrary).where(and(eq(schema.visualRoomLibrary.roomId, room.id), eq(schema.visualRoomLibrary.version, room.version))));
-      assets.backgrounds[room.id] = await storeVisualArtifact(db, gameId, accepted!.image);
+      assets.backgrounds[backgroundKey] = await storeVisualArtifact(db, gameId, accepted!.image);
       await save();
     }
     await assertBoundary();

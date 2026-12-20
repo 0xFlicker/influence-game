@@ -1,6 +1,6 @@
 import { and, desc, eq } from "drizzle-orm";
 import type { DurableGameTurnSnapshotV1 } from "@influence/engine";
-import { hasCompleteVisualHeads, type VisualRoomId } from "@influence/engine/visual-mode";
+import { hasCompleteVisualHeads, type VisualRoomBackgroundKey } from "@influence/engine/visual-mode";
 import { planVisualScene, type VisualCastMember } from "@influence/engine/visual-scene-plan";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { applyPublishedVisualScene, prepareVisualScene, type StoredVisualScene } from "./visual-scene-store.js";
@@ -15,7 +15,7 @@ import { recordVisualOperationEvent } from "./visual-diagnostics.js";
 export async function prepareCommittedDiaryScenes(db: DrizzleDB, input: {
   snapshot: DurableGameTurnSnapshotV1;
   frozenCast: readonly VisualCastMember[];
-  backgrounds: Readonly<Partial<Record<VisualRoomId, string>>>;
+  backgrounds: Readonly<Partial<Record<VisualRoomBackgroundKey, string>>>;
   requireVisuals?: boolean;
 }): Promise<StoredVisualScene[]> {
   const { execution, transcriptEntries } = input.snapshot;

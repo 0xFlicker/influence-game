@@ -158,8 +158,8 @@ test("parseStaticImageDimensions reads complete PNG, JPEG, and WebP containers a
   expect(parseStaticImageDimensions(jpeg.subarray(0, 21))).toBeNull();
   expect(parseStaticImageDimensions(jpeg.subarray(0, jpeg.length - 2))).toBeNull();
 
-  // WebP VP8X static (with complete RIFF size + VP8L bitstream chunk) vs truncated/animated WebP.
-  const vp8lPayload = Buffer.from([0x2f, 0x00, 0x00, 0x00, 0x00, 0x00]); // 6-byte VP8L payload
+  // WebP VP8X static (with complete RIFF size + VP8L bitstream chunk) vs header-only/truncated/animated WebP.
+  const vp8lPayload = Buffer.from([0x2f, 0x00, 0x00, 0x00, 0x00, 0x00]); // 5-byte VP8L header + 1+ byte bitstream
   const webpStatic = Buffer.alloc(30 + 8 + vp8lPayload.length);
   webpStatic.write("RIFF", 0, "ascii");
   webpStatic.writeUInt32LE(webpStatic.length - 8, 4);
@@ -174,6 +174,29 @@ test("parseStaticImageDimensions reads complete PNG, JPEG, and WebP containers a
   vp8lPayload.copy(webpStatic, 38);
   expect(parseStaticImageDimensions(webpStatic)).toEqual({ width: 640, height: 360 });
 
+  // F-013: 30-byte header-only VP8 WebP (10-byte frame header with zero compressed pixel data) MUST return null.
+  const headerOnlyVp8 = Buffer.alloc(30);
+  headerOnlyVp8.write("RIFF", 0, "ascii");
+  headerOnlyVp8.writeUInt32LE(22, 4);
+  headerOnlyVp8.write("WEBP", 8, "ascii");
+  headerOnlyVp8.write("VP8 ", 12, "ascii");
+  headerOnlyVp8.writeUInt32LE(10, 16);
+  headerOnlyVp8[20] = 0x10; // keyframe, show_frame=1, first_part_size=0
+  headerOnlyVp8[23] = 0x9d; headerOnlyVp8[24] = 0x01; headerOnlyVp8[25] = 0x2a;
+  headerOnlyVp8.writeUInt16LE(1, 26);
+  headerOnlyVp8.writeUInt16LE(1, 28);
+  expect(parseStaticImageDimensions(headerOnlyVp8)).toBeNull();
+
+  // Header-only 5-byte VP8L with zero compressed bitstream MUST also return null.
+  const headerOnlyVp8l = Buffer.alloc(26);
+  headerOnlyVp8l.write("RIFF", 0, "ascii");
+  headerOnlyVp8l.writeUInt32LE(18, 4);
+  headerOnlyVp8l.write("WEBP", 8, "ascii");
+  headerOnlyVp8l.write("VP8L", 12, "ascii");
+  headerOnlyVp8l.writeUInt32LE(5, 16);
+  headerOnlyVp8l[20] = 0x2f;
+  expect(parseStaticImageDimensions(headerOnlyVp8l)).toBeNull();
+
   // Truncated WebP (missing bitstream chunk or shorter than RIFF length) must return null.
   expect(parseStaticImageDimensions(webpStatic.subarray(0, 30))).toBeNull();
   expect(parseStaticImageDimensions(webpStatic.subarray(0, webpStatic.length - 2))).toBeNull();
@@ -182,13 +205,55 @@ test("parseStaticImageDimensions reads complete PNG, JPEG, and WebP containers a
   webpAnimated[20] = 0x02; // ANIM bit set
   expect(parseStaticImageDimensions(webpAnimated)).toBeNull();
 
-  // Real bundled repo media files still take the pure-TS fast paths.
+  // Real bundled repo media files still take the pure-TS fast paths, while truncated prefixes are rejected!
   const realPng = await readFile(new URL("../../../public/logo.png", import.meta.url));
   const realPngDims = parseStaticImageDimensions(realPng);
   expect(realPngDims).not.toBeNull();
   expect(realPngDims!.width).toBeGreaterThan(0);
+
+  const realWebp = await readFile(new URL("../../../public/visual/solo-studio-backdrop.webp", import.meta.url));
+  const realWebpDims = parseStaticImageDimensions(realWebp);
+  expect(realWebpDims).not.toBeNull();
+  expect(realWebpDims!.width).toBeGreaterThan(0);
+  expect(parseStaticImageDimensions(realWebp.subarray(0, 30))).toBeNull();
+  expect(parseStaticImageDimensions(realWebp.subarray(0, realWebp.length - 16))).toBeNull();
+
   const realMp3 = await readFile(new URL("../../../public/visual/werewolf/opening-v1/door-effects.mp3", import.meta.url));
   expect(hasValidAudioContainerHeader(realMp3)).toBe(true);
+  // F-013: Truncated prefixes of a real MP3 (mid-frame 2048/2049 bytes or missing final byte) MUST fail!
+  expect(hasValidAudioContainerHeader(realMp3.subarray(0, 2048))).toBe(false);
+  expect(hasValidAudioContainerHeader(realMp3.subarray(0, 2049))).toBe(false);
+  expect(hasValidAudioContainerHeader(realMp3.subarray(0, realMp3.length - 1))).toBe(false);
+  // Real bundled WAV passes cleanly, while truncated WAV fails.
+  const realWav = await readFile(new URL("../../../public/music/unlock.wav", import.meta.url));
+  expect(hasValidAudioContainerHeader(realWav)).toBe(true);
+  expect(hasValidAudioContainerHeader(realWav.subarray(0, realWav.length - 8))).toBe(false);
+
+  // F-013: Two-page header-only Ogg container (BOS + comment header, no EOS / no audio granule) MUST fail!
+  const makeOggPage = (headerType: number, granuleLo: number, payload: Uint8Array) => {
+    const page = Buffer.alloc(27 + 1 + payload.length);
+    page.write("OggS", 0, "ascii");
+    page[4] = 0;
+    page[5] = headerType;
+    page.writeUInt32LE(granuleLo, 6);
+    page.writeUInt32LE(0, 10);
+    page[26] = 1;
+    page[27] = payload.length;
+    page.set(payload, 28);
+    return page;
+  };
+  const headerOnlyOgg = Buffer.concat([
+    makeOggPage(0x02, 0, Buffer.from("OpusHead12345678")),
+    makeOggPage(0x00, 0, Buffer.from("OpusTags12345678")),
+  ]);
+  expect(hasValidAudioContainerHeader(headerOnlyOgg)).toBe(false);
+  // Complete 3-page Ogg with BOS + headers + positive granule EOS passes; truncating 1 byte fails!
+  const completeOgg = Buffer.concat([
+    headerOnlyOgg,
+    makeOggPage(0x04, 48000, Buffer.from([1, 2, 3, 4, 5, 6, 7, 8])),
+  ]);
+  expect(hasValidAudioContainerHeader(completeOgg)).toBe(true);
+  expect(hasValidAudioContainerHeader(completeOgg.subarray(0, completeOgg.length - 1))).toBe(false);
 });
 
 test("ReplayAssets.cache trusts verified complete audio, rejects truncated matching-hash containers via ffprobe, and prefetches concurrently", async () => {
@@ -223,9 +288,38 @@ test("ReplayAssets.cache trusts verified complete audio, rejects truncated match
   truncatedWebp.write("WEBP", 8, "ascii");
   truncatedWebp.write("VP8X", 12, "ascii");
   truncatedWebp.writeUInt32LE(10, 16);
+  // F-013: 30-byte header-only VP8 WebP (zero pixel data) & 2-page header-only Ogg & truncated real MP3.
+  const headerOnlyVp8 = Buffer.alloc(30);
+  headerOnlyVp8.write("RIFF", 0, "ascii");
+  headerOnlyVp8.writeUInt32LE(22, 4);
+  headerOnlyVp8.write("WEBP", 8, "ascii");
+  headerOnlyVp8.write("VP8 ", 12, "ascii");
+  headerOnlyVp8.writeUInt32LE(10, 16);
+  headerOnlyVp8[20] = 0x10;
+  headerOnlyVp8[23] = 0x9d; headerOnlyVp8[24] = 0x01; headerOnlyVp8[25] = 0x2a;
+  headerOnlyVp8.writeUInt16LE(1, 26);
+  headerOnlyVp8.writeUInt16LE(1, 28);
+  const truncatedMp3Prefix = audioBytes.subarray(0, 2048);
+  const makeHeaderOnlyOgg = () => {
+    const mk = (ht: number, body: string) => {
+      const b = Buffer.from(body);
+      const p = Buffer.alloc(28 + b.length);
+      p.write("OggS", 0, "ascii");
+      p[5] = ht;
+      p[26] = 1;
+      p[27] = b.length;
+      b.copy(p, 28);
+      return p;
+    };
+    return Buffer.concat([mk(0x02, "OpusHead12345678"), mk(0x00, "OpusTags12345678")]);
+  };
+  const headerOnlyOgg = makeHeaderOnlyOgg();
 
   expect(hasValidAudioContainerHeader(truncatedId3)).toBe(false);
   expect(hasValidAudioContainerHeader(truncatedWav)).toBe(false);
+  expect(hasValidAudioContainerHeader(truncatedMp3Prefix)).toBe(false);
+  expect(hasValidAudioContainerHeader(headerOnlyOgg)).toBe(false);
+  expect(parseStaticImageDimensions(headerOnlyVp8)).toBeNull();
 
   const garbageAudioBytes = Buffer.from("not-valid-audio-bytes");
   const garbageAudioHash = sha256(garbageAudioBytes);
@@ -253,6 +347,15 @@ test("ReplayAssets.cache trusts verified complete audio, rejects truncated match
     if (url.pathname === "/api/img/truncated-webp") {
       return new Response(truncatedWebp, { status: 200, headers: { "Content-Type": "image/webp" } });
     }
+    if (url.pathname === "/api/img/header-only-vp8") {
+      return new Response(headerOnlyVp8, { status: 200, headers: { "Content-Type": "image/webp" } });
+    }
+    if (url.pathname === "/api/audio/header-only-ogg") {
+      return new Response(headerOnlyOgg, { status: 200, headers: { "Content-Type": "audio/ogg" } });
+    }
+    if (url.pathname === "/api/audio/truncated-mp3") {
+      return new Response(truncatedMp3Prefix, { status: 200, headers: { "Content-Type": "audio/mpeg" } });
+    }
     if (url.pathname.startsWith("/api/audio/")) {
       return new Response(audioBytes, { status: 200, headers: { "Content-Type": "audio/mpeg" } });
     }
@@ -262,16 +365,16 @@ test("ReplayAssets.cache trusts verified complete audio, rejects truncated match
   try {
     const assets = new ReplayAssets(dir, dir, new URL("http://127.0.0.1:3000"), AbortSignal.timeout(10000), undefined, fetcher);
 
-    // Verified audio metadata with valid container stream succeeds without ffprobe and fails closed on hash mismatch.
-    const audioKey = await assets.cache("/api/audio/v1", false, { sha256: audioHash, durationMs: 2450 });
+    // Verified audio metadata with valid complete container stream + matching duration succeeds without ffprobe.
+    const audioKey = await assets.cache("/api/audio/v1", false, { sha256: audioHash, durationMs: 5260 });
     expect(assets.table[audioKey]).toEqual({
       path: `assets/${audioHash}`,
       sha256: audioHash,
       mediaType: "audio",
-      durationMs: 2450,
+      durationMs: 5260,
     });
     await expect(
-      assets.cache("/api/audio/v2", false, { sha256: "0".repeat(64), durationMs: 2450 }),
+      assets.cache("/api/audio/v2", false, { sha256: "0".repeat(64), durationMs: 5260 }),
     ).rejects.toThrow("Generated audio failed integrity validation");
     // Unrecognized or truncated container bytes EVEN WITH MATCHING HASH fall back to ffprobe and fail closed.
     await expect(
@@ -283,8 +386,20 @@ test("ReplayAssets.cache trusts verified complete audio, rejects truncated match
     await expect(
       assets.cache("/api/audio/truncated-wav", false, { sha256: sha256(truncatedWav), durationMs: 2450 }),
     ).rejects.toThrow();
+    await expect(
+      assets.cache("/api/audio/header-only-ogg", false, { sha256: sha256(headerOnlyOgg), durationMs: 2450 }),
+    ).rejects.toThrow();
+    // Truncated real MP3 prefix with matching hash MUST NOT bypass ffprobe via trustedAudio!
+    const truncatedKey = await assets.cache("/api/audio/truncated-mp3", false, {
+      sha256: sha256(truncatedMp3Prefix),
+      durationMs: 5260,
+    });
+    // Falling back to ffprobe populates sampleRate and probes the file rather than trusting trustedAudio.durationMs (5260).
+    expect(assets.table[truncatedKey]!.sampleRate).toBeGreaterThan(0);
+    expect(assets.table[truncatedKey]!.durationMs).not.toBe(5260);
     await expect(assets.cache("/api/img/truncated-png")).rejects.toThrow();
     await expect(assets.cache("/api/img/truncated-webp")).rejects.toThrow();
+    await expect(assets.cache("/api/img/header-only-vp8")).rejects.toThrow();
 
     // Static PNGs prefetch concurrently without ffprobe.
     await assets.prefetch(["/api/img/1", "/api/img/2", "/api/img/3", "/api/img/4", "/api/img/5"], 5);

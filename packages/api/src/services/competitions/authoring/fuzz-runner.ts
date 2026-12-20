@@ -96,32 +96,49 @@ function stripSchemaMetadata(schema: JsonSchema): JsonSchema {
   return constraints;
 }
 
-function hasActivePair(activePairs: ReadonlyMap<object, ReadonlySet<object>>, a: object, b: object): boolean {
-  return Boolean(activePairs.get(a)?.has(b) || activePairs.get(b)?.has(a));
+let nextSchemaObjectId = 1;
+const schemaObjectIds = new WeakMap<object, number>();
+
+function schemaIdentityKey(schema: JsonSchema): string {
+  const constraints = stripSchemaMetadata(schema);
+  if (typeof constraints.$ref === "string") {
+    const { $ref: ref, ...siblings } = constraints;
+    return Object.keys(siblings).length === 0
+      ? `ref:${ref}`
+      : `ref:${ref}:${canonicalDigest(siblings)}`;
+  }
+  const keys = Object.keys(constraints);
+  if (
+    keys.length <= 8
+    && !("properties" in constraints)
+    && !("items" in constraints)
+    && !("anyOf" in constraints)
+    && !("oneOf" in constraints)
+    && !("allOf" in constraints)
+  ) {
+    return `leaf:${canonicalDigest(constraints)}`;
+  }
+  let id = schemaObjectIds.get(schema);
+  if (id === undefined) {
+    id = nextSchemaObjectId++;
+    schemaObjectIds.set(schema, id);
+  }
+  return `obj:${id}`;
 }
 
-function withActivePair(
-  activePairs: ReadonlyMap<object, ReadonlySet<object>>,
-  a: object,
-  b: object,
-): Map<object, Set<object>> {
-  const next = new Map<object, Set<object>>();
-  for (const [key, set] of activePairs) {
-    next.set(key, new Set(set));
-  }
-  const existing = next.get(a) ?? new Set<object>();
-  existing.add(b);
-  next.set(a, existing);
-  return next;
+function unorderedPairKey(leftKey: string, rightKey: string): string {
+  return leftKey <= rightKey ? `${leftKey}|${rightKey}` : `${rightKey}|${leftKey}`;
 }
 
 function matchesJsonSchemaType(value: unknown, schemaType: unknown): boolean {
+  if (schemaType === undefined) return true;
   const types = Array.isArray(schemaType)
     ? schemaType.filter((item): item is string => typeof item === "string")
     : typeof schemaType === "string"
       ? [schemaType]
-      : [];
-  if (types.length === 0) return true;
+      : null;
+  if (types === null) return true;
+  if (types.length === 0) return false;
   return types.some(type => {
     if (type === "null") return value === null;
     if (type === "boolean") return typeof value === "boolean";
@@ -134,38 +151,85 @@ function matchesJsonSchemaType(value: unknown, schemaType: unknown): boolean {
   });
 }
 
+function matchesSchemaValueConstraints(value: unknown, schema: JsonSchema): boolean {
+  if (!matchesJsonSchemaType(value, schema.type)) return false;
+  if ("const" in schema && canonicalDigest(value) !== canonicalDigest(schema.const)) return false;
+  if (typeof value === "string") {
+    if (typeof schema.minLength === "number" && value.length < schema.minLength) return false;
+    if (typeof schema.maxLength === "number" && value.length > schema.maxLength) return false;
+    if (typeof schema.pattern === "string") {
+      try {
+        if (!new RegExp(schema.pattern).test(value)) return false;
+      } catch {
+        return false;
+      }
+    }
+  } else if (typeof value === "number") {
+    if (typeof schema.minimum === "number" && value < schema.minimum) return false;
+    if (typeof schema.exclusiveMinimum === "number" && value <= schema.exclusiveMinimum) return false;
+    if (typeof schema.maximum === "number" && value > schema.maximum) return false;
+    if (typeof schema.exclusiveMaximum === "number" && value >= schema.exclusiveMaximum) return false;
+    if (typeof schema.multipleOf === "number" && schema.multipleOf > 0) {
+      const ratio = value / schema.multipleOf;
+      if (Math.abs(ratio - Math.round(ratio)) > 1e-9) return false;
+    }
+  } else if (Array.isArray(value)) {
+    if (typeof schema.minItems === "number" && value.length < schema.minItems) return false;
+    if (typeof schema.maxItems === "number" && value.length > schema.maxItems) return false;
+  } else if (isRecord(value)) {
+    if (Array.isArray(schema.required)) {
+      for (const req of schema.required) {
+        if (typeof req === "string" && !Object.hasOwn(value, req)) return false;
+      }
+    }
+  }
+  return true;
+}
+
+function compatibleEnumValues(schema: JsonSchema): unknown[] | null {
+  if (!Array.isArray(schema.enum)) return null;
+  const { enum: _enum, ...enclosing } = schema;
+  return schema.enum.filter(item => matchesSchemaValueConstraints(item, enclosing));
+}
+
 function intersectSchemas(
   leftRaw: JsonSchema,
   rightRaw: JsonSchema,
   root: unknown,
   depth = 0,
-  activePairs: ReadonlyMap<object, ReadonlySet<object>> = new Map(),
+  activePairKeys: ReadonlySet<string> = new Set(),
 ): JsonSchema {
   if (leftRaw === rightRaw) return leftRaw;
   const leftConstraints = stripSchemaMetadata(leftRaw);
   const rightConstraints = stripSchemaMetadata(rightRaw);
   if (Object.keys(leftConstraints).length === 0) return rightRaw;
   if (Object.keys(rightConstraints).length === 0) return leftRaw;
-  if (
-    typeof leftConstraints.$ref === "string"
-    && leftConstraints.$ref === rightConstraints.$ref
-    && Object.keys(leftConstraints).length === 1
-    && Object.keys(rightConstraints).length === 1
-  ) {
-    return leftRaw;
+
+  // Track stable ($ref + sibling constraints) identities BEFORE dereferencing so constrained
+  // recursive references never evade cycle detection by materializing fresh merged objects.
+  const leftKey = schemaIdentityKey(leftRaw);
+  const rightKey = schemaIdentityKey(rightRaw);
+  if (leftKey === rightKey) return leftRaw;
+  const rawPair = unorderedPairKey(leftKey, rightKey);
+  if (activePairKeys.has(rawPair) || depth > MAX_INTERSECT_DEPTH) {
+    return { allOf: [leftRaw, rightRaw] };
   }
-  if (depth > MAX_INTERSECT_DEPTH) return { allOf: [leftRaw, rightRaw] };
-  const a = derefSchema(leftRaw, root, depth, activePairs) ?? leftRaw;
-  const b = derefSchema(rightRaw, root, depth, activePairs) ?? rightRaw;
+  const pairsWithRaw = new Set(activePairKeys);
+  pairsWithRaw.add(rawPair);
+
+  const a = derefSchema(leftRaw, root, depth + 1, pairsWithRaw) ?? leftRaw;
+  const b = derefSchema(rightRaw, root, depth + 1, pairsWithRaw) ?? rightRaw;
   if (a === b) {
     return typeof leftConstraints.$ref === "string" && Object.keys(leftConstraints).length === 1
       ? leftRaw
       : a;
   }
-  if (hasActivePair(activePairs, a, b)) {
+  const derefPair = unorderedPairKey(schemaIdentityKey(a), schemaIdentityKey(b));
+  if (derefPair !== rawPair && pairsWithRaw.has(derefPair)) {
     return { allOf: [leftRaw, rightRaw] };
   }
-  const nextPairs = withActivePair(activePairs, a, b);
+  const nextPairs = new Set(pairsWithRaw);
+  nextPairs.add(derefPair);
   const merged: JsonSchema = { ...a, ...b };
 
   if (Array.isArray(a.allOf) && Array.isArray(b.allOf)) {
@@ -174,13 +238,20 @@ function intersectSchemas(
     merged.allOf = a.allOf;
   }
 
-  if ("const" in a) merged.const = a.const;
-  else if ("const" in b) merged.const = b.const;
+  if ("const" in a && "const" in b) {
+    if (canonicalDigest(a.const) !== canonicalDigest(b.const)) {
+      merged.type = [];
+    }
+    merged.const = a.const;
+  } else if ("const" in a) {
+    merged.const = a.const;
+  } else if ("const" in b) {
+    merged.const = b.const;
+  }
 
   if (Array.isArray(a.enum) && Array.isArray(b.enum)) {
     const bDigests = new Set(b.enum.map(canonicalDigest));
-    const common = a.enum.filter(item => bDigests.has(canonicalDigest(item)));
-    merged.enum = common.length > 0 ? common : a.enum;
+    merged.enum = a.enum.filter(item => bDigests.has(canonicalDigest(item)));
   } else if (Array.isArray(a.enum)) {
     merged.enum = a.enum;
   } else if (Array.isArray(b.enum)) {
@@ -252,6 +323,10 @@ function intersectSchemas(
     merged.required = [...req];
   }
 
+  if (Array.isArray(merged.enum)) {
+    merged.enum = compatibleEnumValues(merged) ?? [];
+  }
+
   return merged;
 }
 
@@ -259,7 +334,7 @@ function derefSchemaWithRefs(
   schema: unknown,
   root: unknown,
   depth = 0,
-  activePairs: ReadonlyMap<object, ReadonlySet<object>> = new Map(),
+  activePairKeys: ReadonlySet<string> = new Set(),
 ): { schema: JsonSchema; refs: string[] } | null {
   let current = schema;
   const seen = new Set<string>();
@@ -272,7 +347,13 @@ function derefSchemaWithRefs(
     if (!isRecord(target)) return null;
     const { $ref: _ref, ...rest } = current;
     const siblings = stripSchemaMetadata(rest);
-    current = Object.keys(siblings).length > 0 ? intersectSchemas(target, siblings, root, depth + 1, activePairs) : target;
+    if (Object.keys(siblings).length > 0) {
+      const nextPairs = new Set(activePairKeys);
+      nextPairs.add(unorderedPairKey(schemaIdentityKey(current), schemaIdentityKey(target)));
+      current = intersectSchemas(target, siblings, root, depth + 1, nextPairs);
+    } else {
+      current = target;
+    }
   }
   return isRecord(current) ? { schema: current, refs } : null;
 }
@@ -281,9 +362,9 @@ function derefSchema(
   schema: unknown,
   root: unknown,
   depth = 0,
-  activePairs: ReadonlyMap<object, ReadonlySet<object>> = new Map(),
+  activePairKeys: ReadonlySet<string> = new Set(),
 ): JsonSchema | null {
-  return derefSchemaWithRefs(schema, root, depth, activePairs)?.schema ?? null;
+  return derefSchemaWithRefs(schema, root, depth, activePairKeys)?.schema ?? null;
 }
 
 function collectImmediateRefs(schema: unknown): string[] {
@@ -315,145 +396,259 @@ function collectVariantRefs(variant: unknown, root: unknown): string[] {
   return [...refs];
 }
 
+interface UnblockedTerminationEntry {
+  cost: number;
+  usedRefs: ReadonlySet<string>;
+}
+
+function isDisjointFromBlocked(usedRefs: ReadonlySet<string>, blockedRefs: ReadonlySet<string>): boolean {
+  if (blockedRefs.size === 0 || usedRefs.size === 0) return true;
+  if (usedRefs.size <= blockedRefs.size) {
+    for (const ref of usedRefs) {
+      if (blockedRefs.has(ref)) return false;
+    }
+  } else {
+    for (const ref of blockedRefs) {
+      if (usedRefs.has(ref)) return false;
+    }
+  }
+  return true;
+}
+
 function schemaTerminationCost(
   rawSchema: unknown,
   root: unknown,
   blockedRefs: ReadonlySet<string>,
-  activeWalk: ReadonlySet<object> = new Set(),
-  depth = 0,
-  activeRefVisits: ReadonlyMap<string, number> = new Map(),
+  memo: Map<string, number> = new Map(),
+  unblockedMemo: Map<string, UnblockedTerminationEntry> = new Map(),
+  initialMemoKey?: string,
 ): number {
-  if (depth > MAX_SCHEMA_SYNTHESIS_DEPTH || !isRecord(rawSchema)) return Infinity;
-  for (const ref of collectImmediateRefs(rawSchema)) {
-    if (blockedRefs.has(ref) || (activeRefVisits.get(ref) ?? 0) >= 2) return Infinity;
-  }
-  const resolved = derefSchemaWithRefs(rawSchema, root);
-  if (!resolved) return Infinity;
-  for (const ref of resolved.refs) {
-    if (blockedRefs.has(ref) || (activeRefVisits.get(ref) ?? 0) >= 2) return Infinity;
-  }
-  const schema = resolved.schema;
-  if (activeWalk.has(schema)) return Infinity;
-  const nextWalk = new Set(activeWalk);
-  nextWalk.add(schema);
-  let nextRefVisits = activeRefVisits;
-  if (resolved.refs.length > 0) {
-    const updated = new Map(activeRefVisits);
+  const compute = (
+    node: unknown,
+    activeWalk: ReadonlySet<object>,
+    depth: number,
+    activeRefVisits: ReadonlyMap<string, number>,
+    explicitMemoKey?: string,
+  ): { cost: number; hitCycleCap: boolean; hitBlockedRef: boolean; usedRefs: Set<string> } => {
+    if (depth > MAX_SCHEMA_SYNTHESIS_DEPTH || !isRecord(node)) {
+      return { cost: Infinity, hitCycleCap: depth > MAX_SCHEMA_SYNTHESIS_DEPTH, hitBlockedRef: false, usedRefs: new Set() };
+    }
+    const memoKey = explicitMemoKey ?? schemaIdentityKey(node);
+    const cached = memo.get(memoKey);
+    if (cached !== undefined) {
+      return { cost: cached, hitCycleCap: false, hitBlockedRef: false, usedRefs: new Set() };
+    }
+    const cachedUnblocked = unblockedMemo.get(memoKey);
+    if (cachedUnblocked && isDisjointFromBlocked(cachedUnblocked.usedRefs, blockedRefs)) {
+      memo.set(memoKey, cachedUnblocked.cost);
+      return {
+        cost: cachedUnblocked.cost,
+        hitCycleCap: false,
+        hitBlockedRef: false,
+        usedRefs: new Set(cachedUnblocked.usedRefs),
+      };
+    }
+    const usedRefs = new Set<string>();
+    for (const ref of collectImmediateRefs(node)) {
+      usedRefs.add(ref);
+      if (blockedRefs.has(ref)) return { cost: Infinity, hitCycleCap: false, hitBlockedRef: true, usedRefs };
+      if ((activeRefVisits.get(ref) ?? 0) >= 2) return { cost: Infinity, hitCycleCap: true, hitBlockedRef: false, usedRefs };
+    }
+    const resolved = derefSchemaWithRefs(node, root);
+    if (!resolved) return { cost: Infinity, hitCycleCap: false, hitBlockedRef: false, usedRefs };
     for (const ref of resolved.refs) {
-      updated.set(ref, (updated.get(ref) ?? 0) + 1);
+      usedRefs.add(ref);
+      if (blockedRefs.has(ref)) return { cost: Infinity, hitCycleCap: false, hitBlockedRef: true, usedRefs };
+      if ((activeRefVisits.get(ref) ?? 0) >= 2) return { cost: Infinity, hitCycleCap: true, hitBlockedRef: false, usedRefs };
     }
-    nextRefVisits = updated;
-  }
+    const schema = resolved.schema;
+    if (activeWalk.has(schema)) return { cost: Infinity, hitCycleCap: true, hitBlockedRef: false, usedRefs };
 
-  if (Array.isArray(schema.allOf) && schema.allOf.length > 0) {
-    const { allOf, ...rawEnclosing } = schema;
-    let merged: JsonSchema = stripSchemaMetadata(rawEnclosing);
-    const seenAllOfRefs = new Set<string>();
-    for (const part of allOf) {
-      const resolvedPart = derefSchemaWithRefs(part, root);
-      if (!resolvedPart) return Infinity;
-      for (const ref of resolvedPart.refs) {
-        if (blockedRefs.has(ref) || (nextRefVisits.get(ref) ?? 0) >= 2) return Infinity;
-        seenAllOfRefs.add(ref);
-      }
-      merged = Object.keys(merged).length > 0 ? intersectSchemas(merged, resolvedPart.schema, root) : resolvedPart.schema;
-    }
-    let allOfRefVisits = nextRefVisits;
-    if (seenAllOfRefs.size > 0) {
-      const updated = new Map(nextRefVisits);
-      for (const ref of seenAllOfRefs) {
+    const nextWalk = new Set(activeWalk);
+    nextWalk.add(schema);
+    let nextRefVisits = activeRefVisits;
+    if (resolved.refs.length > 0) {
+      const updated = new Map(activeRefVisits);
+      for (const ref of resolved.refs) {
         updated.set(ref, (updated.get(ref) ?? 0) + 1);
       }
-      allOfRefVisits = updated;
+      nextRefVisits = updated;
     }
-    return schemaTerminationCost(merged, root, blockedRefs, nextWalk, depth + 1, allOfRefVisits);
-  }
-  if ("const" in schema) {
-    return matchesJsonSchemaType(schema.const, schema.type) ? 0 : Infinity;
-  }
-  if (Array.isArray(schema.enum) && schema.enum.length > 0) {
-    return schema.enum.some(item => matchesJsonSchemaType(item, schema.type)) ? 0 : Infinity;
-  }
 
-  const variants = Array.isArray(schema.oneOf)
-    ? schema.oneOf
-    : Array.isArray(schema.anyOf)
-      ? schema.anyOf
-      : null;
-  if (variants && variants.length > 0) {
-    const { oneOf: _oneOf, anyOf: _anyOf, ...rawEnclosing } = schema;
-    const enclosing = stripSchemaMetadata(rawEnclosing);
-    const hasEnclosing = Object.keys(enclosing).length > 0;
-    let best = Infinity;
-    for (const variant of variants) {
-      const variantRefs = collectVariantRefs(variant, root);
-      if (variantRefs.some(ref => blockedRefs.has(ref) || (nextRefVisits.get(ref) ?? 0) >= 2)) {
-        continue;
+    const finalize = (cost: number, hitCycleCap: boolean, hitBlockedRef: boolean) => {
+      if (!hitCycleCap) {
+        memo.set(memoKey, cost);
+        if (!hitBlockedRef) {
+          unblockedMemo.set(memoKey, { cost, usedRefs });
+        }
       }
-      const target = isRecord(variant) && hasEnclosing
-        ? intersectSchemas(enclosing, variant, root)
-        : variant;
-      let variantRefVisits = nextRefVisits;
-      if (hasEnclosing && variantRefs.length > 0) {
-        const targetRefs = new Set(collectVariantRefs(target, root));
-        const strippedRefs = variantRefs.filter(ref => !targetRefs.has(ref));
-        if (strippedRefs.length > 0) {
-          const updated = new Map(nextRefVisits);
-          for (const ref of strippedRefs) {
-            updated.set(ref, (updated.get(ref) ?? 0) + 1);
+      return { cost, hitCycleCap, hitBlockedRef, usedRefs };
+    };
+
+    if (Array.isArray(schema.allOf) && schema.allOf.length > 0) {
+      const { allOf, ...rawEnclosing } = schema;
+      let merged: JsonSchema = stripSchemaMetadata(rawEnclosing);
+      const seenAllOfRefs = new Set<string>();
+      for (const part of allOf) {
+        if (!isRecord(part)) return finalize(Infinity, false, false);
+        const partRefs = collectVariantRefs(part, root);
+        for (const ref of partRefs) {
+          usedRefs.add(ref);
+          if (blockedRefs.has(ref)) return finalize(Infinity, false, true);
+          if ((nextRefVisits.get(ref) ?? 0) >= 2) return { cost: Infinity, hitCycleCap: true, hitBlockedRef: false, usedRefs };
+          seenAllOfRefs.add(ref);
+        }
+        merged = Object.keys(merged).length > 0 ? intersectSchemas(merged, part, root) : part;
+      }
+      let allOfRefVisits = nextRefVisits;
+      if (seenAllOfRefs.size > 0) {
+        const updated = new Map(nextRefVisits);
+        for (const ref of seenAllOfRefs) {
+          updated.set(ref, (updated.get(ref) ?? 0) + 1);
+        }
+        allOfRefVisits = updated;
+      }
+      const res = compute(merged, nextWalk, depth + 1, allOfRefVisits);
+      for (const ref of res.usedRefs) usedRefs.add(ref);
+      return finalize(res.cost, res.hitCycleCap, res.hitBlockedRef);
+    }
+    if ("const" in schema) {
+      const { const: constVal, ...rest } = schema;
+      return finalize(matchesSchemaValueConstraints(constVal, rest) ? 0 : Infinity, false, false);
+    }
+    if (Array.isArray(schema.enum)) {
+      const compatible = compatibleEnumValues(schema) ?? [];
+      return finalize(compatible.length > 0 ? 0 : Infinity, false, false);
+    }
+
+    const variants = Array.isArray(schema.oneOf)
+      ? schema.oneOf
+      : Array.isArray(schema.anyOf)
+        ? schema.anyOf
+        : null;
+    if (variants && variants.length > 0) {
+      const { oneOf: _oneOf, anyOf: _anyOf, ...rawEnclosing } = schema;
+      const enclosing = stripSchemaMetadata(rawEnclosing);
+      const hasEnclosing = Object.keys(enclosing).length > 0;
+      const enclosingKey = hasEnclosing ? schemaIdentityKey(enclosing) : "";
+      let best = Infinity;
+      let anyCycleCap = false;
+      let anyBlockedRef = false;
+      for (const variant of variants) {
+        const targetMemoKey = isRecord(variant) && hasEnclosing
+          ? `intersect:${enclosingKey}&${schemaIdentityKey(variant)}`
+          : isRecord(variant)
+            ? schemaIdentityKey(variant)
+            : undefined;
+        if (targetMemoKey !== undefined) {
+          const cachedUnblockedTarget = unblockedMemo.get(targetMemoKey);
+          if (cachedUnblockedTarget && isDisjointFromBlocked(cachedUnblockedTarget.usedRefs, blockedRefs)) {
+            memo.set(targetMemoKey, cachedUnblockedTarget.cost);
+            for (const ref of cachedUnblockedTarget.usedRefs) usedRefs.add(ref);
+            if (cachedUnblockedTarget.cost < best) best = cachedUnblockedTarget.cost;
+            if (best === 0) return finalize(0, false, false);
+            continue;
           }
-          variantRefVisits = updated;
+          const cachedTarget = memo.get(targetMemoKey);
+          if (cachedTarget !== undefined) {
+            if (blockedRefs.size > 0) anyBlockedRef = true;
+            if (cachedTarget < best) best = cachedTarget;
+            if (best === 0) return finalize(0, false, anyBlockedRef);
+            continue;
+          }
         }
+        const variantRefs = collectVariantRefs(variant, root);
+        for (const ref of variantRefs) usedRefs.add(ref);
+        if (variantRefs.some(ref => blockedRefs.has(ref))) {
+          anyBlockedRef = true;
+          continue;
+        }
+        if (variantRefs.some(ref => (nextRefVisits.get(ref) ?? 0) >= 2)) {
+          anyCycleCap = true;
+          continue;
+        }
+        const target = isRecord(variant) && hasEnclosing
+          ? intersectSchemas(enclosing, variant, root)
+          : variant;
+        let variantRefVisits = nextRefVisits;
+        if (hasEnclosing && variantRefs.length > 0) {
+          const targetRefs = new Set(collectVariantRefs(target, root));
+          const strippedRefs = variantRefs.filter(ref => !targetRefs.has(ref));
+          if (strippedRefs.length > 0) {
+            const updated = new Map(nextRefVisits);
+            for (const ref of strippedRefs) {
+              updated.set(ref, (updated.get(ref) ?? 0) + 1);
+            }
+            variantRefVisits = updated;
+          }
+        }
+        const res = compute(target, nextWalk, depth + 1, variantRefVisits, targetMemoKey);
+        for (const ref of res.usedRefs) usedRefs.add(ref);
+        if (res.hitCycleCap) anyCycleCap = true;
+        if (res.hitBlockedRef) anyBlockedRef = true;
+        if (res.cost < best) best = res.cost;
+        if (best === 0) return finalize(0, false, res.hitBlockedRef);
       }
-      const cost = schemaTerminationCost(target, root, blockedRefs, nextWalk, depth + 1, variantRefVisits);
-      if (cost < best) best = cost;
+      return finalize(best, anyCycleCap, anyBlockedRef);
     }
-    return best;
-  }
 
-  const types = Array.isArray(schema.type)
-    ? schema.type.filter((item): item is string => typeof item === "string")
-    : typeof schema.type === "string"
-      ? [schema.type]
-      : isRecord(schema.properties)
-        ? ["object"]
-        : [];
-  let bestTypeCost = Infinity;
-  for (const type of types) {
-    if (type === "null" || type === "boolean" || type === "integer" || type === "number" || type === "string") {
-      return 0;
-    }
-    if (type === "array") {
-      const minItems = typeof schema.minItems === "number" ? Math.max(0, schema.minItems) : 0;
-      const cost = minItems === 0
-        ? 1
-        : 1 + schemaTerminationCost(schema.items, root, blockedRefs, nextWalk, depth + 1, nextRefVisits);
-      if (cost < bestTypeCost) bestTypeCost = cost;
-      continue;
-    }
-    if (type === "object") {
-      const props = isRecord(schema.properties) ? schema.properties : {};
-      const required = Array.isArray(schema.required)
-        ? schema.required.filter((key): key is string => typeof key === "string")
-        : [];
-      if (required.length === 0) {
-        bestTypeCost = Math.min(bestTypeCost, 1);
+    const types = Array.isArray(schema.type)
+      ? schema.type.filter((item): item is string => typeof item === "string")
+      : typeof schema.type === "string"
+        ? [schema.type]
+        : isRecord(schema.properties)
+          ? ["object"]
+          : [];
+    let bestTypeCost = Infinity;
+    let anyCycleCap = false;
+    let anyBlockedRef = false;
+    for (const type of types) {
+      if (type === "null" || type === "boolean" || type === "integer" || type === "number" || type === "string") {
+        return finalize(0, false, false);
+      }
+      if (type === "array") {
+        const minItems = typeof schema.minItems === "number" ? Math.max(0, schema.minItems) : 0;
+        if (minItems === 0) {
+          if (1 < bestTypeCost) bestTypeCost = 1;
+        } else {
+          const res = compute(schema.items, nextWalk, depth + 1, nextRefVisits);
+          for (const ref of res.usedRefs) usedRefs.add(ref);
+          if (res.hitCycleCap) anyCycleCap = true;
+          if (res.hitBlockedRef) anyBlockedRef = true;
+          const cost = 1 + res.cost;
+          if (cost < bestTypeCost) bestTypeCost = cost;
+        }
         continue;
       }
-      let maxPropCost = 0;
-      for (const key of required) {
-        const propCost = schemaTerminationCost(props[key], root, blockedRefs, nextWalk, depth + 1, nextRefVisits);
-        if (!Number.isFinite(propCost)) {
-          maxPropCost = Infinity;
-          break;
+      if (type === "object") {
+        const props = isRecord(schema.properties) ? schema.properties : {};
+        const required = Array.isArray(schema.required)
+          ? schema.required.filter((key): key is string => typeof key === "string")
+          : [];
+        if (required.length === 0) {
+          bestTypeCost = Math.min(bestTypeCost, 1);
+          continue;
         }
-        if (propCost > maxPropCost) maxPropCost = propCost;
+        let maxPropCost = 0;
+        for (const key of required) {
+          const res = compute(props[key], nextWalk, depth + 1, nextRefVisits);
+          for (const ref of res.usedRefs) usedRefs.add(ref);
+          if (res.hitCycleCap) anyCycleCap = true;
+          if (res.hitBlockedRef) anyBlockedRef = true;
+          if (!Number.isFinite(res.cost)) {
+            maxPropCost = Infinity;
+            break;
+          }
+          if (res.cost > maxPropCost) maxPropCost = res.cost;
+        }
+        const cost = Number.isFinite(maxPropCost) ? 1 + maxPropCost : Infinity;
+        if (cost < bestTypeCost) bestTypeCost = cost;
       }
-      const cost = Number.isFinite(maxPropCost) ? 1 + maxPropCost : Infinity;
-      if (cost < bestTypeCost) bestTypeCost = cost;
     }
-  }
-  return bestTypeCost;
+    return finalize(bestTypeCost, anyCycleCap, anyBlockedRef);
+  };
+
+  return compute(rawSchema, new Set(), 0, new Map(), initialMemoKey).cost;
 }
 
 function isPassLikeVariant(schema: JsonSchema, root: unknown): boolean {
@@ -464,10 +659,11 @@ function isPassLikeVariant(schema: JsonSchema, root: unknown): boolean {
   for (const rawField of Object.values(props)) {
     const field = derefSchema(rawField, root);
     if (!field) continue;
-    const text = typeof field.const === "string"
+    const compatible = compatibleEnumValues(field);
+    const text = typeof field.const === "string" && matchesJsonSchemaType(field.const, field.type)
       ? field.const
-      : Array.isArray(field.enum) && typeof field.enum[0] === "string"
-        ? field.enum[0]
+      : compatible && typeof compatible[0] === "string"
+        ? compatible[0]
         : "";
     if (/^(pass|skip|wait|fold|decline|noop|done|end)$/i.test(text)) return true;
   }
@@ -513,10 +709,13 @@ function synthesizeDeterministicDistinctCandidate(
     schema = merged;
   }
   if ("const" in schema) {
-    return seen.has(canonicalDigest(schema.const)) ? { found: false } : { found: true, value: schema.const };
+    const { const: constVal, ...rest } = schema;
+    if (!matchesSchemaValueConstraints(constVal, rest)) return { found: false };
+    return seen.has(canonicalDigest(constVal)) ? { found: false } : { found: true, value: constVal };
   }
   if (Array.isArray(schema.enum)) {
-    for (const candidate of schema.enum) {
+    const candidates = compatibleEnumValues(schema) ?? [];
+    for (const candidate of candidates) {
       if (!seen.has(canonicalDigest(candidate))) return { found: true, value: candidate };
     }
     return { found: false };
@@ -677,6 +876,7 @@ export function synthesizeFromSchema(
   depth = 0,
   root: unknown = rawSchema,
   activeRefs: ReadonlyMap<string, number> = new Map(),
+  unblockedCostMemo: Map<string, UnblockedTerminationEntry> = new Map(),
 ): unknown {
   if (depth > MAX_SCHEMA_SYNTHESIS_DEPTH) return null;
   const resolved = derefSchemaWithRefs(rawSchema, root);
@@ -702,36 +902,39 @@ export function synthesizeFromSchema(
     let merged: JsonSchema = stripSchemaMetadata(rawEnclosing);
     const seenAllOfRefs = new Set<string>();
     for (const part of allOf) {
-      const resolvedPart = derefSchemaWithRefs(part, root);
-      if (resolvedPart) {
-        for (const ref of resolvedPart.refs) {
-          seenAllOfRefs.add(ref);
-        }
-        merged = Object.keys(merged).length > 0 ? intersectSchemas(merged, resolvedPart.schema, root) : resolvedPart.schema;
+      if (!isRecord(part)) continue;
+      for (const ref of collectImmediateRefs(part)) {
+        seenAllOfRefs.add(ref);
       }
+      merged = Object.keys(merged).length > 0 ? intersectSchemas(merged, part, root) : part;
     }
+    // Preserve ref counts for any sibling allOf refs that intersectSchemas stripped when merging.
+    const mergedImmediateRefs = new Set(collectImmediateRefs(merged));
     let allOfRefs = nextActiveRefs;
-    if (seenAllOfRefs.size > 0) {
+    const strippedRefs = [...seenAllOfRefs].filter(ref => !mergedImmediateRefs.has(ref));
+    if (strippedRefs.length > 0) {
       const updated = new Map(allOfRefs);
-      for (const ref of seenAllOfRefs) {
+      for (const ref of strippedRefs) {
         updated.set(ref, (updated.get(ref) ?? 0) + 1);
       }
       allOfRefs = updated;
     }
-    return synthesizeFromSchema(merged, strategy, rng, depth + 1, root, allOfRefs);
+    return synthesizeFromSchema(merged, strategy, rng, depth + 1, root, allOfRefs, unblockedCostMemo);
   }
   if ("const" in schema) return schema.const;
-  if (Array.isArray(schema.enum) && schema.enum.length > 0) {
+  if (Array.isArray(schema.enum)) {
+    const candidates = compatibleEnumValues(schema) ?? [];
+    if (candidates.length === 0) return null;
     if (strategy === "all_pass") {
-      const passOption = schema.enum.find(
+      const passOption = candidates.find(
         item => typeof item === "string" && /^(pass|skip|wait|fold|decline|noop|done|end)$/i.test(item),
       );
       if (passOption !== undefined) return passOption;
-      return schema.enum[0];
+      return candidates[0];
     }
-    if (strategy === "min_boundary") return schema.enum[0];
-    if (strategy === "max_boundary") return schema.enum[schema.enum.length - 1];
-    return schema.enum[Math.floor(rng() * schema.enum.length)];
+    if (strategy === "min_boundary") return candidates[0];
+    if (strategy === "max_boundary") return candidates[candidates.length - 1];
+    return candidates[Math.floor(rng() * candidates.length)];
   }
   const variants = Array.isArray(schema.oneOf)
     ? schema.oneOf
@@ -742,6 +945,13 @@ export function synthesizeFromSchema(
     const { oneOf: _oneOf, anyOf: _anyOf, ...rawEnclosing } = schema;
     const enclosing = stripSchemaMetadata(rawEnclosing);
     const hasEnclosing = Object.keys(enclosing).length > 0;
+    const enclosingKey = hasEnclosing ? schemaIdentityKey(enclosing) : "";
+    const variantMemoKey = (variant: unknown): string | undefined => {
+      if (!isRecord(variant)) return undefined;
+      return hasEnclosing
+        ? `intersect:${enclosingKey}&${schemaIdentityKey(variant)}`
+        : schemaIdentityKey(variant);
+    };
     const resolveVariantTarget = (variant: unknown) => {
       const variantRefs = collectVariantRefs(variant, root);
       const target = isRecord(variant) && hasEnclosing
@@ -764,19 +974,43 @@ export function synthesizeFromSchema(
           variantActiveRefs = updated;
         }
       }
-      return synthesizeFromSchema(target, strategy, rng, depth + 1, root, variantActiveRefs);
+      return synthesizeFromSchema(target, strategy, rng, depth + 1, root, variantActiveRefs, unblockedCostMemo);
+    };
+
+    const pickStrategyVariant = (list: readonly unknown[]) => {
+      const objectVariants = list.filter(isRecord);
+      if (strategy === "all_pass") {
+        const passVariant = objectVariants.find(variant => isPassLikeVariant(variant, root));
+        if (passVariant) return passVariant;
+        return list[0];
+      }
+      if (strategy === "min_boundary") return list[0];
+      if (strategy === "max_boundary") return list[list.length - 1];
+      return list[Math.floor(rng() * list.length)];
+    };
+
+    const scoringMemo = new Map<string, number>();
+    const scoreVariant = (variant: unknown): number => {
+      const key = variantMemoKey(variant);
+      if (key !== undefined) {
+        const cachedUnblocked = unblockedCostMemo.get(key);
+        if (cachedUnblocked && isDisjointFromBlocked(cachedUnblocked.usedRefs, blockedRefs)) {
+          return cachedUnblocked.cost;
+        }
+        const cachedLocal = scoringMemo.get(key);
+        if (cachedLocal !== undefined) return cachedLocal;
+      }
+      const { target, variantRefs } = resolveVariantTarget(variant);
+      if (variantRefs.some(ref => blockedRefs.has(ref))) return Infinity;
+      return schemaTerminationCost(target, root, blockedRefs, scoringMemo, unblockedCostMemo, key);
     };
 
     let candidateVariants = variants;
-    if (blockedRefs.size > 0 || hasEnclosing) {
-      const scored = variants.map(variant => {
-        const { target, variantRefs } = resolveVariantTarget(variant);
-        const hitsBlockedRef = variantRefs.some(ref => blockedRefs.has(ref));
-        return {
-          variant,
-          cost: hitsBlockedRef ? Infinity : schemaTerminationCost(target, root, blockedRefs),
-        };
-      });
+    if (blockedRefs.size > 0) {
+      const scored = variants.map(variant => ({
+        variant,
+        cost: scoreVariant(variant),
+      }));
       const terminating = scored.filter(item => Number.isFinite(item.cost));
       if (terminating.length > 0 && terminating.length < variants.length) {
         if (strategy === "min_boundary" || strategy === "all_pass") {
@@ -785,17 +1019,26 @@ export function synthesizeFromSchema(
         }
         candidateVariants = terminating.map(item => item.variant);
       }
+    } else if (hasEnclosing) {
+      // Avoid scoring unselected branches when the strategy's preferred branch is already compatible.
+      const preferred = pickStrategyVariant(variants);
+      if (Number.isFinite(scoreVariant(preferred))) {
+        return synthesizeVariant(preferred);
+      }
+      const compatible = variants
+        .filter(variant => variant !== preferred)
+        .map(variant => ({ variant, cost: scoreVariant(variant) }))
+        .filter(item => Number.isFinite(item.cost));
+      if (compatible.length > 0) {
+        if (strategy === "min_boundary" || strategy === "all_pass") {
+          compatible.sort((a, b) => a.cost - b.cost);
+          return synthesizeVariant(compatible[0]!.variant);
+        }
+        candidateVariants = compatible.map(item => item.variant);
+      }
     }
 
-    const objectVariants = candidateVariants.filter(isRecord);
-    if (strategy === "all_pass") {
-      const passVariant = objectVariants.find(variant => isPassLikeVariant(variant, root));
-      if (passVariant) return synthesizeVariant(passVariant);
-      return synthesizeVariant(candidateVariants[0]);
-    }
-    if (strategy === "min_boundary") return synthesizeVariant(candidateVariants[0]);
-    if (strategy === "max_boundary") return synthesizeVariant(candidateVariants[candidateVariants.length - 1]);
-    return synthesizeVariant(candidateVariants[Math.floor(rng() * candidateVariants.length)]);
+    return synthesizeVariant(pickStrategyVariant(candidateVariants));
   }
   let type: unknown = Array.isArray(schema.type) ? schema.type[0] : schema.type;
   if (Array.isArray(schema.type)) {
@@ -804,7 +1047,7 @@ export function synthesizeFromSchema(
     if (blockedRefs.size > 0 && validTypes.length > 1) {
       const scored = validTypes.map(candidateType => ({
         candidateType,
-        cost: schemaTerminationCost({ ...schema, type: candidateType }, root, blockedRefs),
+        cost: schemaTerminationCost({ ...schema, type: candidateType }, root, blockedRefs, new Map(), unblockedCostMemo),
       }));
       const terminating = scored.filter(item => Number.isFinite(item.cost));
       // Only bias away from types that actually cycle through a blocked reference.
@@ -989,7 +1232,7 @@ export function synthesizeFromSchema(
     const shouldTerminateArray =
       blockedRefs.size > 0
       && minItems === 0
-      && !Number.isFinite(schemaTerminationCost(schema.items, root, blockedRefs));
+      && !Number.isFinite(schemaTerminationCost(schema.items, root, blockedRefs, new Map(), unblockedCostMemo));
     const count = shouldTerminateArray
       ? 0
       : strategy === "min_boundary" || strategy === "all_pass"
@@ -1001,11 +1244,11 @@ export function synthesizeFromSchema(
     const items: unknown[] = [];
     const seen = new Set<string>();
     for (let i = 0; i < count; i++) {
-      let candidate = synthesizeFromSchema(schema.items, strategy, rng, depth + 1, root, nextActiveRefs);
+      let candidate = synthesizeFromSchema(schema.items, strategy, rng, depth + 1, root, nextActiveRefs, unblockedCostMemo);
       if (unique) {
         let tries = 0;
         while (seen.has(canonicalDigest(candidate)) && tries < 32) {
-          candidate = synthesizeFromSchema(schema.items, "random", rng, depth + 1, root, nextActiveRefs);
+          candidate = synthesizeFromSchema(schema.items, "random", rng, depth + 1, root, nextActiveRefs, unblockedCostMemo);
           tries++;
         }
         if (seen.has(canonicalDigest(candidate))) {
@@ -1034,9 +1277,9 @@ export function synthesizeFromSchema(
     for (const [key, propSchema] of Object.entries(props)) {
       const includeOptional =
         strategy === "max_boundary"
-        && (blockedRefs.size === 0 || Number.isFinite(schemaTerminationCost(propSchema, root, blockedRefs)));
+        && (blockedRefs.size === 0 || Number.isFinite(schemaTerminationCost(propSchema, root, blockedRefs, new Map(), unblockedCostMemo)));
       if (required.has(key) || includeOptional) {
-        result[key] = synthesizeFromSchema(propSchema, strategy, rng, depth + 1, root, nextActiveRefs);
+        result[key] = synthesizeFromSchema(propSchema, strategy, rng, depth + 1, root, nextActiveRefs, unblockedCostMemo);
       }
     }
     return result;

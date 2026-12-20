@@ -15,6 +15,7 @@ import {previewAudioTrack,queueAudioBackfill,runAudioTrack} from "../services/au
 import {readAudioPublication,readPublishedAudioBytes,resolveEligiblePublishedAudioVersions} from "../services/audio-publication";
 import {createRenderJob,queueRenderJob,renderExecutionToken,renderJob} from "../services/render-jobs";
 import {
+  allowedProductionRenderMediaPaths,
   CLAIM_INLINE_MEDIA_LIMIT,
   clearRenderMediaIndexCache,
   MAX_RENDER_MEDIA_PRESIGN_BATCH,
@@ -43,7 +44,7 @@ import {freezeProductionSelection} from "../services/production-export-selection
 import {localRendererDigest,type RenderExecution} from "@influence/engine/render-execution-config";
 import type {ProductionExportDescriptor} from "@influence/engine/production-moments/export";
 const execution:RenderExecution={environment:"staging",mode:"remote",network:"direct",configDigest:`sha256:${"a".repeat(64)}`,targets:{trailer:"aws-batch","studio-export":"aws-batch"}};
-const settings={width:640,height:360,fps:24,reducedMotion:false,music:false,volume:1,profile:{ending:"finish-score",overrides:{}}};
+const settings={width:640,height:360,fps:24,reducedMotion:false,music:false,volume:1,profile:{ending:"finish-score" as const,overrides:{}}};
 const saved={JWT_SECRET:process.env.JWT_SECRET,RENDER_JOB_SECRET:process.env.RENDER_JOB_SECRET,RENDER_JOB_WORKER_DIGEST:process.env.RENDER_JOB_WORKER_DIGEST,MCP_OAUTH_RESOURCE_URI:process.env.MCP_OAUTH_RESOURCE_URI,POSTGAME_MEDIA_WORKER_TOKEN:process.env.POSTGAME_MEDIA_WORKER_TOKEN};
 let db:DrizzleDB,f:Awaited<ReturnType<typeof seedProductionStudioFixture>>,app:Hono<AuthEnv>,token:string;
 beforeEach(async()=> {
@@ -745,6 +746,321 @@ test("R37 (F-010): large manifests keep /claim bounded and resolve presigned URL
   } finally {
     setPayloadObjectStoreForTests(testPayloadStore);
     clearRenderMediaIndexCache();
+    if (prevQueue === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+    else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueue;
+  }
+});
+
+test("R37 (F-006): media allowlist matches exact selected presentation framing across Influence actor-only thoughts, Safety Bounce lobby cuts, Werewolf nonplayable pass thoughts, ballot thoughts, and closing reprise", async () => {
+  const hashOf = (ch: string) => ch.repeat(64);
+  const img = (ch: string) => `/api/agent-profiles/images/${hashOf(ch)}`;
+  const art = (gameId: string, id: string) => `/api/admin/production/games/${gameId}/visual/artifacts/${id}`;
+
+  // 1. Influence isolated thought-only cut (actor-only portrait beat) MUST exclude unrelated roster portraits/fullBodies and scenes.
+  const infGameId = "00000000-0000-4000-8000-000000000101";
+  const infBaseDescriptor = (momentIds: string[]): ProductionExportDescriptor => ({
+    schema: "house.production-selection",
+    version: 1,
+    gameId: infGameId,
+    gameKind: "influence",
+    audience: "public",
+    selection: { mode: "ids", thinking: true, ids: momentIds },
+    sourceSnapshot: { gameId: infGameId, gameKind: "influence", audience: "public", thinking: true, sourceHash: `sha256:${"1".repeat(64)}` },
+    momentIds,
+    annotations: [],
+    recordings: [],
+    settings,
+    copy: {},
+    hash: `sha256:${"2".repeat(64)}`,
+  });
+  const infSource = {
+    game: {
+      id: infGameId,
+      slug: "f006-inf",
+      gameKernel: "format",
+      players: [
+        { id: "p1", name: "Aria", avatarUrl: img("1") },
+        { id: "p2", name: "Bram", avatarUrl: img("2") },
+        { id: "p3", name: "Cora", avatarUrl: img("3") },
+      ],
+    },
+    visual: {
+      portraits: { p1: img("a"), p2: img("b"), p3: img("c") },
+      fullBodies: { p1: img("d"), p2: img("e"), p3: img("f") },
+      bindings: { "10": "scene-r1-lobby", "20": "scene-r2-lobby" },
+      scenes: [
+        { id: "scene-r1-lobby", roomId: "lobby", afterDialogueSequence: 1, version: 1, participantIds: ["p1", "p2", "p3"], imageUrl: art(infGameId, "r1-lobby") },
+        { id: "scene-r2-lobby", roomId: "lobby", afterDialogueSequence: 15, version: 1, participantIds: ["p1", "p2"], imageUrl: art(infGameId, "r2-lobby") },
+      ],
+    },
+    frames: [
+      {
+        sequence: 5,
+        round: 1,
+        phase: "LOBBY",
+        players: [
+          { id: "p1", status: "alive" },
+          { id: "p2", status: "alive" },
+          { id: "p3", status: "alive" },
+        ],
+      },
+      {
+        sequence: 12,
+        round: 1,
+        phase: "FORMAT_RESOLVE",
+        players: [
+          { id: "p1", status: "alive" },
+          { id: "p2", status: "alive" },
+          { id: "p3", status: "eliminated" },
+        ],
+        viewerDecisionEvent: {
+          sequence: 12,
+          round: 1,
+          phase: "FORMAT_RESOLVE",
+          type: "format.resolved",
+          payload: {
+            formatId: "safety_bounce",
+            empoweredId: "p1",
+            eliminatedId: "p3",
+            resolutionKind: "clear",
+            tiedPlayerIds: [],
+            tiebreakerId: null,
+            aggregate: { capability: "public_chain" },
+          },
+        },
+      },
+      {
+        sequence: 13,
+        round: 1,
+        phase: "FORMAT_RESOLVE",
+        players: [
+          { id: "p1", status: "alive" },
+          { id: "p2", status: "alive" },
+          { id: "p3", status: "alive" },
+        ],
+        viewerDecisionEvent: {
+          sequence: 13,
+          round: 1,
+          phase: "FORMAT_RESOLVE",
+          type: "format.resolved",
+          payload: {
+            formatId: "safety_bounce",
+            empoweredId: "p1",
+            eliminatedId: "p3",
+            resolutionKind: "clear",
+            tiedPlayerIds: ["p2", "p3"],
+            tiebreakerId: "p1",
+            aggregate: { capability: "public_chain" },
+          },
+        },
+      },
+    ],
+    messages: [
+      { id: 101, round: 1, phase: "INTRODUCTION", scope: "public", entrySequence: 2, firstDurableEventSequence: 2, speakerPlayerId: "p1", text: "Hello" },
+      { id: 102, round: 1, phase: "LOBBY", scope: "public", entrySequence: 10, firstDurableEventSequence: 6, speakerPlayerId: "p2", text: "Lobby line" },
+      { id: 103, round: 2, phase: "LOBBY", scope: "public", entrySequence: 20, firstDurableEventSequence: 18, speakerPlayerId: "p1", text: "Round 2 lobby" },
+    ],
+    catalog: {
+      moments: [
+        { id: "m-intro-think", kind: "thinking", actorId: "p1", source: { kind: "influence-transcript", transcriptId: "101" } },
+        { id: "m-intro-speech", kind: "speech", actorId: "p1", source: { kind: "influence-transcript", transcriptId: "101" } },
+        { id: "m-sb-agg", kind: "result", part: { kind: "format_aggregate" }, source: { kind: "influence-event", eventSequence: 12 } },
+        { id: "m-sb-tiebreak-fallthrough", kind: "result", part: { kind: "format_tiebreak" }, source: { kind: "influence-event", eventSequence: 12 } },
+        { id: "m-sb-tiebreak-chooser", kind: "result", part: { kind: "format_tiebreak" }, source: { kind: "influence-event", eventSequence: 13 } },
+      ],
+    },
+  };
+
+  // Actor-only portrait thought: includes ONLY p1 art; excludes p2/p3 art and all lobby scenes!
+  const actorOnlyAllowed = allowedProductionRenderMediaPaths(infBaseDescriptor(["m-intro-think"]), infSource, null);
+  expect(actorOnlyAllowed.has(img("1"))).toBe(true);
+  expect(actorOnlyAllowed.has(img("a"))).toBe(true);
+  expect(actorOnlyAllowed.has(img("d"))).toBe(true);
+  expect(actorOnlyAllowed.has(img("2"))).toBe(false);
+  expect(actorOnlyAllowed.has(img("b"))).toBe(false);
+  expect(actorOnlyAllowed.has(img("e"))).toBe(false);
+  expect(actorOnlyAllowed.has(img("3"))).toBe(false);
+  expect(actorOnlyAllowed.has(art(infGameId, "r1-lobby"))).toBe(false);
+  expect(actorOnlyAllowed.has(art(infGameId, "r2-lobby"))).toBe(false);
+
+  // Isolated Safety Bounce `format_aggregate` cut MUST include round 1's preceding lobby scene, NOT round 2's!
+  const sbAggAllowed = allowedProductionRenderMediaPaths(infBaseDescriptor(["m-sb-agg"]), infSource, null);
+  expect(sbAggAllowed.has(art(infGameId, "r1-lobby"))).toBe(true);
+  expect(sbAggAllowed.has(art(infGameId, "r2-lobby"))).toBe(false);
+
+  // Isolated Safety Bounce fall-through `format_tiebreak` (no chooser/tiedIds) includes round 1 lobby scene,
+  // whereas chooser `format_tiebreak` renders `nominee-selection` and excludes the lobby scene.
+  const sbTieFallthrough = allowedProductionRenderMediaPaths(infBaseDescriptor(["m-sb-tiebreak-fallthrough"]), infSource, null);
+  expect(sbTieFallthrough.has(art(infGameId, "r1-lobby"))).toBe(true);
+  const sbTieChooser = allowedProductionRenderMediaPaths(infBaseDescriptor(["m-sb-tiebreak-chooser"]), infSource, null);
+  expect(sbTieChooser.has(art(infGameId, "r1-lobby"))).toBe(false);
+
+  // 2. Werewolf isolated cuts:
+  //    (a) legacyPassThought at a nonplayable cursor resolves to nearest playable cursor and includes its scene media,
+  //    (b) ballot thought excludes ballot cursor's village scene media and unrelated players,
+  //    (c) pack thought (no scene) includes ONLY live werewolves (not villagers),
+  //    (d) final retrospective (closing reprise) excludes an earlier `result` cursor's mediaKey!
+  const wwGameId = "00000000-0000-4000-8000-000000000202";
+  const wwDescriptor = (momentIds: string[]): ProductionExportDescriptor => ({
+    schema: "house.production-selection",
+    version: 1,
+    gameId: wwGameId,
+    gameKind: "werewolf",
+    audience: "omniscient",
+    selection: { mode: "ids", thinking: true, ids: momentIds },
+    sourceSnapshot: { gameId: wwGameId, gameKind: "werewolf", audience: "omniscient", thinking: true, sourceHash: `sha256:${"3".repeat(64)}` },
+    momentIds,
+    annotations: [],
+    recordings: [],
+    settings,
+    copy: {},
+    hash: `sha256:${"4".repeat(64)}`,
+  });
+  const wwPlayers = [
+    { id: "w1", name: "Wolf One", alive: true, role: "werewolf", avatarUrl: img("1"), fullBodyReferenceUrl: img("4") },
+    { id: "w2", name: "Wolf Two", alive: true, role: "werewolf", avatarUrl: img("2"), fullBodyReferenceUrl: img("5") },
+    { id: "v1", name: "Villager", alive: true, role: "villager", avatarUrl: img("3"), fullBodyReferenceUrl: img("6") },
+  ];
+  const wwSource = {
+    window: {
+      gameId: wwGameId,
+      slug: "f006-ww",
+      audience: "omniscient",
+      players: wwPlayers,
+      media: {
+        "scene-playable-disc": { id: "scene-playable-disc", imageUrl: art(wwGameId, "playable-disc") },
+        "scene-ballot-village": { id: "scene-ballot-village", imageUrl: art(wwGameId, "ballot-village") },
+        "scene-earlier-result": { id: "scene-earlier-result", imageUrl: art(wwGameId, "earlier-result") },
+        "scene-final-retro": { id: "scene-final-retro", imageUrl: art(wwGameId, "final-retro") },
+      },
+      moments: [
+        // Cursor 10: NONPLAYABLE silent pass entry (legacyPassThoughts target!)
+        { cursor: 10, entry: { kind: "conversation", day: 1, actorId: "v1", text: null, unavailable: false }, snapshot: { players: wwPlayers } },
+        // Cursor 11: Nearest PLAYABLE cursor after cursor 10 (has required visual scene!)
+        { cursor: 11, mediaKey: "scene-playable-disc", entry: { kind: "conversation", day: 1, actorId: "w1", text: "Let's talk", unavailable: false }, snapshot: { players: wwPlayers } },
+        // Cursor 12: Pack speech with NO visual scene -> portrait room with live werewolves only!
+        { cursor: 12, entry: { kind: "proposal", day: 1, beat: 1, actorId: "w1", targetId: "v1", text: "Target v1", unavailable: false }, snapshot: { players: wwPlayers } },
+        // Cursor 13: Ballot cursor with a village mediaKey -> ballot thought MUST drop scene!
+        { cursor: 13, mediaKey: "scene-ballot-village", entry: { kind: "ballot", day: 1, actorId: "v1", targetId: "w1", text: "Voting w1", unavailable: false }, snapshot: { players: wwPlayers } },
+        // Cursor 14: Earlier result cursor with its own mediaKey (MUST NOT leak into final retrospective!)
+        { cursor: 14, mediaKey: "scene-earlier-result", entry: { kind: "result", day: 1, outcome: { faction: "werewolf", winnerIds: ["w1", "w2"] } }, snapshot: { players: wwPlayers } },
+        // Cursor 15: Final retrospective speech (triggers closing reprise by cloning cursor 15, NOT cursor 14!)
+        { cursor: 15, mediaKey: "scene-final-retro", entry: { kind: "speech", day: 1, purpose: "retrospective", actorId: "w1", text: "We won!" }, snapshot: { players: wwPlayers } },
+      ],
+    },
+    provenance: [
+      { eventSequence: 100, cursor: 10 },
+      { eventSequence: 101, cursor: 11 },
+      { eventSequence: 102, cursor: 12 },
+      { eventSequence: 103, cursor: 13 },
+      { eventSequence: 104, cursor: 14 },
+      { eventSequence: 105, cursor: 15 },
+    ],
+    thoughts: [
+      { eventSequence: 100, cursor: 10, actorId: "v1", thinking: "Passing silently" },
+      { eventSequence: 102, cursor: 12, actorId: "w1", thinking: "Pack plan" },
+      { eventSequence: 103, cursor: 13, actorId: "v1", thinking: "Voting carefully" },
+    ],
+    catalog: {
+      moments: [
+        { id: "ww-pass-thought", kind: "thinking", actorId: "v1", source: { kind: "werewolf-action", eventSequence: 100 } },
+        { id: "ww-pack-thought", kind: "thinking", actorId: "w1", source: { kind: "werewolf-action", eventSequence: 102 } },
+        { id: "ww-ballot-thought", kind: "thinking", actorId: "v1", source: { kind: "werewolf-action", eventSequence: 103 } },
+        { id: "ww-final-retro", kind: "speech", purpose: "retrospective", actorId: "w1", source: { kind: "werewolf-event", eventSequence: 105 } },
+      ],
+    },
+  };
+
+  // (a) Historical legacyPassThought on nonplayable cursor 10 resolves to playable cursor 11's scene!
+  const wwPassAllowed = allowedProductionRenderMediaPaths(wwDescriptor(["ww-pass-thought"]), wwSource, null);
+  expect(wwPassAllowed.has(img("3"))).toBe(true); // actor v1 avatar
+  expect(wwPassAllowed.has(img("6"))).toBe(true); // actor v1 fullBody
+  expect(wwPassAllowed.has(art(wwGameId, "playable-disc"))).toBe(true); // cursor 11's required scene!
+  expect(wwPassAllowed.has(img("1"))).toBe(false); // unrelated w1 excluded when scene is present
+  expect(wwPassAllowed.has(art(wwGameId, "ballot-village"))).toBe(false);
+
+  // (b) Ballot thought excludes ballot cursor's scene media and unrelated players!
+  const wwBallotAllowed = allowedProductionRenderMediaPaths(wwDescriptor(["ww-ballot-thought"]), wwSource, null);
+  expect(wwBallotAllowed.has(img("3"))).toBe(true);
+  expect(wwBallotAllowed.has(img("6"))).toBe(true);
+  expect(wwBallotAllowed.has(art(wwGameId, "ballot-village"))).toBe(false);
+  expect(wwBallotAllowed.has(img("1"))).toBe(false);
+  expect(wwBallotAllowed.has(img("2"))).toBe(false);
+
+  // (c) Pack thought without visual scene includes ONLY live werewolves (w1 + w2), excluding villager v1!
+  const wwPackAllowed = allowedProductionRenderMediaPaths(wwDescriptor(["ww-pack-thought"]), wwSource, null);
+  expect(wwPackAllowed.has(img("1"))).toBe(true);
+  expect(wwPackAllowed.has(img("2"))).toBe(true);
+  expect(wwPackAllowed.has(img("3"))).toBe(false); // villager excluded from pack portrait room!
+
+  // (d) Final retrospective (closing reprise) includes final retro scene and EXCLUDES earlier result scene!
+  const wwRetroAllowed = allowedProductionRenderMediaPaths(wwDescriptor(["ww-final-retro"]), wwSource, null);
+  expect(wwRetroAllowed.has(art(wwGameId, "final-retro"))).toBe(true);
+  expect(wwRetroAllowed.has(art(wwGameId, "earlier-result"))).toBe(false);
+});
+
+test("R37 (F-008): lock-first clock_timestamp() prevents finalization when a row lock holds a pre-expiry transaction past lease expiry", async () => {
+  const prevQueue = process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+  process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = "https://sqs.us-west-1.amazonaws.com/123456789012/r37-lock-contention";
+  setCloudJobTransportForTests({
+    async send() {
+      return { messageId: "msg-lock-test" };
+    },
+  });
+  let putCount = 0;
+  const spyStore: PayloadObjectStore = {
+    putIfAbsent: async (key, bytes, contentType) => {
+      putCount++;
+      return testPayloadStore.putIfAbsent(key, bytes, contentType);
+    },
+    get: (key) => testPayloadStore.get(key),
+  };
+  setPayloadObjectStoreForTests(spyStore);
+  try {
+    const descriptor = await frozen();
+    const orderRes = await request(`${root()}/render-orders`, { descriptor, requestKey: "r37-lock-clock-timestamp", files: [] });
+    expect(orderRes.status).toBe(202);
+    const job = (await orderRes.json()) as { id: string };
+
+    let releaseHolder!: () => void;
+    const holderDone = new Promise<void>((resolve) => {
+      releaseHolder = resolve;
+    });
+    let holderAcquired!: () => void;
+    const holderReady = new Promise<void>((resolve) => {
+      holderAcquired = resolve;
+    });
+    let lockTxPromise: Promise<void> | null = null;
+
+    putCount = 0;
+    const outcome = await prepareRenderOrderJob(db, job.id, {
+      leaseMs: 300,
+      heartbeatIntervalMs: 10_000,
+      beforeStore: async () => {
+        // Acquire a row lock on a concurrent DB connection BEFORE lease expiry, then let prepareRenderOrderJob
+        // store input and enter its finalization transaction (which blocks on FOR UPDATE) and hold the lock PAST expiry!
+        lockTxPromise = db.transaction(async (tx) => {
+          await tx.execute(sql`SELECT id FROM render_jobs WHERE id = ${job.id} FOR UPDATE`);
+          holderAcquired();
+          await holderDone;
+        });
+        await holderReady;
+        setTimeout(() => releaseHolder(), 420);
+      },
+    });
+    if (lockTxPromise) await lockTxPromise;
+
+    // Pre-store check and storeJson ran BEFORE expiry (`putCount === 1`), so the finalization transaction
+    // opened BEFORE expiry and waited behind the FOR UPDATE lock past expiry; `clock_timestamp()` rejects
+    // finalization after lock acquisition -> returns idle without committing `row.input` or queuing!
+    expect(putCount).toBe(1);
+    expect(outcome).toEqual({ outcome: "idle" });
+    const afterRow = await renderJob(db, job.id);
+    expect(afterRow.state).toBe("preparing");
+    expect(afterRow.input).toBeNull();
+  } finally {
+    setCloudJobTransportForTests(null);
+    setPayloadObjectStoreForTests(testPayloadStore);
     if (prevQueue === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
     else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueue;
   }

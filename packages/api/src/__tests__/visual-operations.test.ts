@@ -6,7 +6,8 @@ import { eq } from "drizzle-orm";
 import sharp from "sharp";
 import { GameState, Phase, type DurableGameTurnSnapshotV1 } from "@influence/engine";
 import { planVisualScene } from "@influence/engine/visual-scene-plan";
-import { VISUAL_ROOMS } from "@influence/engine/visual-mode";
+import { VISUAL_ROOMS, visualRoomBackgroundKey } from "@influence/engine/visual-mode";
+import { storeFields } from "../services/payload-storage.js";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { setupTestDB } from "./test-utils.js";
 import { insertOwner, insertCanonicalEventRows } from "./durable-run-test-utils.js";
@@ -38,7 +39,7 @@ beforeEach(async () => {
   png = await sharp({ create: { width: 256, height: 256, channels: 3, background: "#ddccaa" } }).png().toBuffer();
   const artifact = await storeVisualArtifact(db, "visual-ops", png);
   const cast = [{ id: "p1", name: "Arden", referenceArtifactId: artifact, performanceInstructions: "Quiet" }];
-  await db.insert(schema.visualGameAssets).values({ gameId: "visual-ops", profiles: [], cast, portraits: {}, backgrounds: Object.fromEntries(Object.keys(VISUAL_ROOMS).map((room) => [room, artifact])), status: "ready" });
+  await db.insert(schema.visualGameAssets).values({ gameId: "visual-ops", profiles: [], cast, portraits: {}, backgrounds: Object.fromEntries(Object.values(VISUAL_ROOMS).map((room) => [visualRoomBackgroundKey(room.id, room.version), artifact])), status: "ready" });
   snapshot = { version: 1, execution, canonicalEvents: [...new GameState(cast, { gameId: "visual-ops" }).getCanonicalEvents()], transcriptEntries: [] };
   globalThis.fetch = Object.assign(async () => { calls++; return Response.json({ error: { code: "invalid_api_key", message: "Test credential rejected" } }, { status: 401 }); }, { preconnect: originalFetch.preconnect });
 });
@@ -402,13 +403,21 @@ test("visual control updates fallback configuration, rejects same-provider fallb
   }
 });
 
-test("resuming an interrupted v1 Tribunal boundary reuses its frozen v1 plan and framing, while new boundaries adopt v2", async () => {
+test("resuming an interrupted v1 Tribunal boundary reuses its frozen v1 plan, v1 background and framing, while new boundaries adopt v2 with a distinct v2 background", async () => {
   const [assets] = await db.select().from(schema.visualGameAssets);
-  const artifact = assets!.backgrounds.tribunal!;
+  const v1BgPng = await sharp({ create: { width: 256, height: 144, channels: 3, background: "#443322" } }).png().toBuffer();
+  const v2BgPng = await sharp({ create: { width: 256, height: 144, channels: 3, background: "#1f2428" } }).png().toBuffer();
+  const v1BgArtifact = await storeVisualArtifact(db, "visual-ops", v1BgPng);
+  await db.insert(schema.visualRoomLibrary).values(
+    await storeFields({ roomId: "tribunal", version: 2, image: v2BgPng }, { image: "image" }),
+  ).onConflictDoNothing();
+  // Simulate an upgraded game whose visual_game_assets only has the frozen v1 "tribunal" key (no "tribunal:v2" yet).
+  const legacyBackgrounds: NonNullable<typeof assets>["backgrounds"] = { ...assets!.backgrounds, tribunal: v1BgArtifact };
+  delete legacyBackgrounds["tribunal:v2"];
   const cast = [
-    { id: "p1", name: "Arden", referenceArtifactId: artifact, performanceInstructions: "Quiet" },
-    { id: "p2", name: "Bram", referenceArtifactId: artifact, performanceInstructions: "Tense" },
-    { id: "p3", name: "Cora", referenceArtifactId: artifact, performanceInstructions: "Composed" },
+    { id: "p1", name: "Arden", referenceArtifactId: assets!.cast[0]!.referenceArtifactId, performanceInstructions: "Quiet" },
+    { id: "p2", name: "Bram", referenceArtifactId: assets!.cast[0]!.referenceArtifactId, performanceInstructions: "Tense" },
+    { id: "p3", name: "Cora", referenceArtifactId: assets!.cast[0]!.referenceArtifactId, performanceInstructions: "Composed" },
   ];
   const gameState = new GameState(cast, { gameId: "visual-ops" });
   gameState.setEndgameStage("tribunal");
@@ -416,15 +425,15 @@ test("resuming an interrupted v1 Tribunal boundary reuses its frozen v1 plan and
   snapshot.execution.xstateSnapshot = { value: "tribunal_accusation" };
   snapshot.execution.cursor = { version: 1, kind: "phase_enter", actor: "tribunal_accusation" };
   await db.update(schema.gameExecutionStates).set({ xstateSnapshot: snapshot.execution.xstateSnapshot, executionCursor: snapshot.execution.cursor }).where(eq(schema.gameExecutionStates.gameId, "visual-ops"));
-  await db.update(schema.visualGameAssets).set({ cast }).where(eq(schema.visualGameAssets.gameId, "visual-ops"));
+  await db.update(schema.visualGameAssets).set({ cast, backgrounds: legacyBackgrounds }).where(eq(schema.visualGameAssets.gameId, "visual-ops"));
   await setVisualFailurePolicy(db, "visual-ops", "require_visuals", "operator");
 
-  // Persist an interrupted (preparing) roomVersion: 1 Tribunal scene at boundarySequence 0 with listener-first placements.
+  // Persist an interrupted (preparing) roomVersion: 1 Tribunal scene at boundarySequence 0 referencing v1BgArtifact.
   const v1Plan = {
     version: 1 as const,
     roomId: "tribunal" as const,
     roomVersion: 1,
-    backgroundArtifactId: artifact,
+    backgroundArtifactId: v1BgArtifact,
     cast,
     placements: [
       { playerId: "p1", sectionId: "listeners", position: "left seat", role: "participant" as const },
@@ -474,12 +483,13 @@ test("resuming an interrupted v1 Tribunal boundary reuses its frozen v1 plan and
   }, { preconnect: originalFetch.preconnect });
 
   // Resuming at boundarySequence 0 must NOT throw "Visual plan changed at a committed boundary"
-  // and must preserve v1 framing + address-before-listeners crop order ("p3", "p1", "p2").
+  // and must preserve v1 framing, v1 backgroundArtifactId, and address-before-listeners crop order ("p3", "p1", "p2").
   const visual = runtime();
   await visual.prepareVisualBoundary!(snapshot);
   const [resumedScene] = await db.select().from(schema.visualScenes).where(eq(schema.visualScenes.id, persistedV1.id));
   expect(resumedScene?.status).toBe("ready");
   expect(resumedScene?.plan.roomVersion).toBe(1);
+  expect(resumedScene?.plan.backgroundArtifactId).toBe(v1BgArtifact);
   expect(prompts).toHaveLength(1);
   expect(prompts[0]).toContain("Show the whole conversation in one wide view.");
   expect(prompts[0]).not.toContain("three-chair semicircular arc");
@@ -490,14 +500,19 @@ test("resuming an interrupted v1 Tribunal boundary reuses its frozen v1 plan and
   await visual.prepareVisualBoundary!(snapshot);
   expect(calls).toBe(callsAfterV1);
 
-  // Advancing to a NEW boundarySequence (1) admits a fresh v2 Tribunal scene with three-chair framing.
+  // Advancing to a NEW boundarySequence (1) admits a fresh v2 Tribunal scene using the v2 background artifact (NOT v1BgArtifact).
   snapshot.execution.heads.turnSequence = 1;
   await db.update(schema.gameExecutionStates).set({ committedTurnSequence: 1 }).where(eq(schema.gameExecutionStates.gameId, "visual-ops"));
   await visual.prepareVisualBoundary!(snapshot);
   const allScenes = await db.select().from(schema.visualScenes).where(eq(schema.visualScenes.gameId, "visual-ops"));
   const v2Scene = allScenes.find((row) => row.boundarySequence === 1);
+  const [updatedAssets] = await db.select().from(schema.visualGameAssets).where(eq(schema.visualGameAssets.gameId, "visual-ops"));
   expect(v2Scene?.status).toBe("ready");
   expect(v2Scene?.plan.roomVersion).toBe(2);
+  expect(v2Scene?.plan.backgroundArtifactId).toBeTruthy();
+  expect(v2Scene?.plan.backgroundArtifactId).not.toBe(v1BgArtifact);
+  expect(updatedAssets?.backgrounds.tribunal).toBe(v1BgArtifact);
+  expect(updatedAssets?.backgrounds["tribunal:v2"]).toBe(v2Scene?.plan.backgroundArtifactId ?? undefined);
   expect(prompts).toHaveLength(2);
   expect(prompts[1]).toContain("three-chair semicircular arc");
 });

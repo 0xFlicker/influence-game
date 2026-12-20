@@ -1454,4 +1454,182 @@ test("synthesizeFromSchema preserves required values beyond depth 8 and terminat
     expect(Array.isArray(value)).toBe(true);
     expect((value as unknown[]).length).toBe(3);
   }
+
+  // F-001: Overlapping recursive allOf trees where child $ref entries carry sibling constraints
+  // (both required: [] and required: ["tag"]) must terminate in O(1) lookups without materializing fresh-object cycles.
+  for (const siblingRequired of [[], ["tag"]] as const) {
+    let constrainedTreeLookups = 0;
+    const rawConstrainedTreeDefs: Record<string, unknown> = {
+      treeA: {
+        type: "object",
+        properties: {
+          tag: { const: "ok" },
+          left: { $ref: "#/$defs/treeA", required: [...siblingRequired] },
+          right: { $ref: "#/$defs/treeA", required: [...siblingRequired] },
+        },
+        additionalProperties: false,
+      },
+      treeB: {
+        type: "object",
+        properties: {
+          tag: { type: "string" },
+          left: { $ref: "#/$defs/treeB", required: [...siblingRequired] },
+          right: { $ref: "#/$defs/treeB", required: [...siblingRequired] },
+        },
+        additionalProperties: false,
+      },
+    };
+    const constrainedRecursiveTreesRaw = {
+      allOf: [
+        { $ref: "#/$defs/treeA", required: [...siblingRequired] },
+        { $ref: "#/$defs/treeB", required: [...siblingRequired] },
+      ],
+      $defs: rawConstrainedTreeDefs,
+    };
+    expect(() => assertConcreteSchema(constrainedRecursiveTreesRaw)).not.toThrow();
+    const constrainedRecursiveTrees = {
+      ...constrainedRecursiveTreesRaw,
+      $defs: new Proxy(rawConstrainedTreeDefs, {
+        get(target, prop, receiver) {
+          if (typeof prop === "string" && Object.hasOwn(target, prop)) constrainedTreeLookups++;
+          return Reflect.get(target, prop, receiver);
+        },
+      }),
+    };
+    for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
+      constrainedTreeLookups = 0;
+      const value = synthesizeFromSchema(constrainedRecursiveTrees, strategy, rng);
+      expect(constrainedTreeLookups).toBeLessThan(100);
+      expect(() => validateValue(constrainedRecursiveTreesRaw, value)).not.toThrow();
+    }
+  }
+
+  // F-015: Shared acyclic DAG definitions inside an enclosing-constraint union must stay strictly
+  // linear in depth (never 2^15 lookups) both when min_boundary picks const:{} and when all branches are scored.
+  let dagLookups = 0;
+  const rawDagDefs: Record<string, unknown> = {
+    d15: {
+      type: "object",
+      properties: { v: { const: 1 } },
+      required: ["v"],
+      additionalProperties: false,
+    },
+  };
+  for (let level = 14; level >= 0; level--) {
+    rawDagDefs[`d${level}`] = {
+      type: "object",
+      properties: {
+        a: { $ref: `#/$defs/d${level + 1}` },
+        b: { $ref: `#/$defs/d${level + 1}` },
+      },
+      required: ["a", "b"],
+      additionalProperties: false,
+    };
+  }
+  const countedDagDefs = new Proxy(rawDagDefs, {
+    get(target, prop, receiver) {
+      if (typeof prop === "string" && Object.hasOwn(target, prop)) dagLookups++;
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  const sharedDagConcreteRaw = {
+    required: [] as string[],
+    anyOf: [{ const: {} }, { $ref: "#/$defs/d0" }],
+    $defs: rawDagDefs,
+  };
+  expect(() => assertConcreteSchema(sharedDagConcreteRaw)).not.toThrow();
+  const sharedDagConcrete = { ...sharedDagConcreteRaw, $defs: countedDagDefs };
+  dagLookups = 0;
+  expect(synthesizeFromSchema(sharedDagConcrete, "min_boundary", rng)).toEqual({});
+  expect(dagLookups).toBeLessThan(20);
+
+  // Even when a blocked ref or incompatible first variant forces scoring the entire depth-15 DAG,
+  // memoization keeps total definition lookups linear (< 100 vs 65,536 unmemoized).
+  dagLookups = 0;
+  expect(
+    synthesizeFromSchema(sharedDagConcrete, "min_boundary", rng, 0, sharedDagConcrete, new Map([["#/$defs/other", 2]])),
+  ).toEqual({});
+  expect(dagLookups).toBeLessThan(100);
+
+  const sharedDagForcedScore = {
+    type: "object",
+    properties: {},
+    additionalProperties: false,
+    anyOf: [{ const: "not-an-object" }, { $ref: "#/$defs/d0" }, { const: {} }],
+    $defs: countedDagDefs,
+  };
+  dagLookups = 0;
+  expect(synthesizeFromSchema(sharedDagForcedScore, "min_boundary", rng)).toEqual({});
+  expect(dagLookups).toBeLessThan(100);
+
+  // F-015: 30-level linear chain of repeated acyclic anyOf references (2^30 unmemoized leaves)
+  // must stay strictly linear in lookups and terminate in milliseconds.
+  let unionChainLookups = 0;
+  const rawUnionChainDefs: Record<string, unknown> = {
+    u0: {
+      type: "object",
+      properties: { leaf: { type: "string" } },
+      required: ["leaf"],
+      additionalProperties: false,
+    },
+  };
+  for (let level = 1; level <= 30; level++) {
+    rawUnionChainDefs[`u${level}`] = {
+      anyOf: [
+        { $ref: `#/$defs/u${level - 1}` },
+        { $ref: `#/$defs/u${level - 1}` },
+      ],
+    };
+  }
+  const unionChainRaw = {
+    required: ["leaf"],
+    anyOf: [
+      { const: "not-an-object" },
+      { $ref: "#/$defs/u30" },
+    ],
+    $defs: rawUnionChainDefs,
+  };
+  expect(() => assertConcreteSchema(unionChainRaw)).not.toThrow();
+  const unionChain = {
+    ...unionChainRaw,
+    $defs: new Proxy(rawUnionChainDefs, {
+      get(target, prop, receiver) {
+        if (typeof prop === "string" && Object.hasOwn(target, prop)) unionChainLookups++;
+        return Reflect.get(target, prop, receiver);
+      },
+    }),
+  };
+  for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
+    unionChainLookups = 0;
+    const started = performance.now();
+    const value = synthesizeFromSchema(unionChain, strategy, rng);
+    expect(performance.now() - started).toBeLessThan(150);
+    expect(unionChainLookups).toBeLessThan(200);
+    expect(() => validateValue(unionChainRaw, value)).not.toThrow();
+  }
+
+  // F-016: Mixed-type enums intersected with an enclosing type must filter out incompatible enum
+  // values across every strategy and both enum orders, and reject all-incompatible enum branches.
+  for (const mixedEnum of [[null, "ok"], ["ok", null], [null, 42, "ok", false]]) {
+    const mixedEnumSchema = {
+      type: "string",
+      anyOf: [{ enum: mixedEnum }, { const: 1 }],
+    };
+    expect(() => assertConcreteSchema(mixedEnumSchema)).not.toThrow();
+    for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
+      const value = synthesizeFromSchema(mixedEnumSchema, strategy, rng);
+      expect(value).toBe("ok");
+      expect(() => validateValue(mixedEnumSchema, value)).not.toThrow();
+    }
+  }
+  const unsatisfiableEnumBranchSchema = {
+    type: "string",
+    anyOf: [{ enum: [null, 1] }, { enum: [false, "valid"] }],
+  };
+  expect(() => assertConcreteSchema(unsatisfiableEnumBranchSchema)).not.toThrow();
+  for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
+    const value = synthesizeFromSchema(unsatisfiableEnumBranchSchema, strategy, rng);
+    expect(value).toBe("valid");
+    expect(() => validateValue(unsatisfiableEnumBranchSchema, value)).not.toThrow();
+  }
 });

@@ -70,6 +70,25 @@ export function visualRoomDefinition(roomId: VisualRoomId, roomVersion?: number)
   return LEGACY_VISUAL_ROOMS[roomId]?.[roomVersion] ?? current;
 }
 
+export type VisualRoomBackgroundKey = VisualRoomId | `${VisualRoomId}:v${number}`;
+
+/** Versioned background slot key: v1 rooms retain their bare roomId key; v2+ rooms use `${roomId}:v${version}` so upgraded games never overwrite or reuse stale v1 backdrops. */
+export function visualRoomBackgroundKey(
+  roomId: VisualRoomId,
+  roomVersion = VISUAL_ROOMS[roomId].version,
+): VisualRoomBackgroundKey {
+  return roomVersion > 1 ? `${roomId}:v${roomVersion}` : roomId;
+}
+
+export function resolveVisualRoomBackground(
+  backgrounds: Readonly<Partial<Record<string, string>>> | null | undefined,
+  roomId: VisualRoomId,
+  roomVersion = VISUAL_ROOMS[roomId].version,
+): string | null {
+  if (!backgrounds) return null;
+  return backgrounds[visualRoomBackgroundKey(roomId, roomVersion)] ?? null;
+}
+
 export const VISUAL_HOUSE_STYLE = "Contemporary social-strategy house, photorealistic, simple architectural forms, warm lighting, recognizable furniture, minimal clutter, believable conversation staging. Stable materials and camera; no text or watermarks.";
 
 export function mingleVisualRoom(roomId: number): VisualRoomId {

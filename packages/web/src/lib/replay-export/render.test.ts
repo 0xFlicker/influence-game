@@ -1,8 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { computeHouseReplayBundleDigest, ensureHouseReplayBaseBundle } from "./render";
+import { houseStylesheetContentGlobs, writeHouseStylesheet } from "./house-styles";
+import {
+  computeHouseReplayBundleDigest,
+  ensureHouseReplayBaseBundle,
+  linkTreesConcurrently,
+} from "./render";
 
 const savedEnv = {
   INFLUENCE_RENDER_CONFIG_PACKAGED: process.env.INFLUENCE_RENDER_CONFIG_PACKAGED,
@@ -120,6 +125,184 @@ test("ensureHouseReplayBaseBundle refuses mismatched packaged GIT_SHA prebundles
     const matchResult = await ensureHouseReplayBaseBundle({ rootDir: webRoot, prebundledDir, cacheRoot });
     expect(matchResult.source).toBe("prebundled");
     expect(matchResult.bundleDir).toBe(prebundledDir);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("F-017: writeHouseStylesheet and computeHouseReplayBundleDigest exclude the exact same test sources", async () => {
+  const repo = await mkdtemp(join(tmpdir(), "replay-bundle-tailwind-parity-"));
+  const webRoot = join(repo, "packages/web");
+  const outA = join(repo, "out-a");
+  const outB = join(repo, "out-b");
+  const outC = join(repo, "out-c");
+  try {
+    await mkdir(join(webRoot, "src/app"), { recursive: true });
+    await mkdir(join(webRoot, "src/__tests__"), { recursive: true });
+    await mkdir(outA, { recursive: true });
+    await mkdir(outB, { recursive: true });
+    await mkdir(outC, { recursive: true });
+
+    await writeFile(join(webRoot, "src/app/globals.css"), "@tailwind utilities;\n");
+    await writeFile(join(webRoot, "src/component.tsx"), `export const A = () => <div className="bg-[#112233]" />;\n`);
+
+    const globs = houseStylesheetContentGlobs(webRoot);
+    expect(globs.some(g => g.startsWith("!") && g.includes("__tests__"))).toBe(true);
+    expect(globs.some(g => g.startsWith("!") && g.includes(".test."))).toBe(true);
+
+    const digestBefore = await computeHouseReplayBundleDigest(webRoot);
+    const cssBefore = await readFile(await writeHouseStylesheet(outA, webRoot), "utf8");
+    expect(cssBefore).toContain("#112233");
+
+    // Adding arbitrary utility classes inside excluded __tests__ and *.test.tsx MUST NOT change
+    // EITHER the bundle digest OR the generated Tailwind stylesheet!
+    await writeFile(
+      join(webRoot, "src/__tests__/ignored.tsx"),
+      `export const IgnoredDir = () => <div className="bg-[#dead01]" />;\n`,
+    );
+    await writeFile(
+      join(webRoot, "src/component.test.tsx"),
+      `export const IgnoredFile = () => <div className="bg-[#dead02]" />;\n`,
+    );
+    const digestAfterTests = await computeHouseReplayBundleDigest(webRoot);
+    const cssAfterTests = await readFile(await writeHouseStylesheet(outB, webRoot), "utf8");
+    expect(digestAfterTests).toBe(digestBefore);
+    expect(cssAfterTests).toBe(cssBefore);
+    expect(cssAfterTests).not.toContain("#dead01");
+    expect(cssAfterTests).not.toContain("#dead02");
+
+    // Adding a utility class in a real non-test source file MUST change BOTH the digest and stylesheet.
+    await writeFile(join(webRoot, "src/component.tsx"), `export const A = () => <div className="bg-[#112233] bg-[#445566]" />;\n`);
+    const digestAfterProd = await computeHouseReplayBundleDigest(webRoot);
+    const cssAfterProd = await readFile(await writeHouseStylesheet(outC, webRoot), "utf8");
+    expect(digestAfterProd).not.toBe(digestBefore);
+    expect(cssAfterProd).toContain("#445566");
+  } finally {
+    await rm(repo, { recursive: true, force: true });
+  }
+});
+
+test("F-018: linkTreesConcurrently drains delayed sibling workers before rejecting so scratch cleanup never races", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "replay-link-trees-drain-"));
+  const srcA = join(dir, "src-a");
+  const srcB = join(dir, "src-b");
+  const dstA = join(dir, "dst-a");
+  const dstB = join(dir, "dst-b");
+  try {
+    await mkdir(srcA, { recursive: true });
+    await mkdir(srcB, { recursive: true });
+    await writeFile(join(srcA, "fail.bin"), "boom");
+    await writeFile(join(srcB, "slow.bin"), "slow");
+    await writeFile(join(srcB, "never.bin"), "never");
+
+    let slowSiblingAborted = false;
+    let slowSiblingSettled = false;
+    let startedNever = false;
+
+    await expect(
+      linkTreesConcurrently(
+        [
+          { sourceDir: srcA, targetDir: dstA },
+          { sourceDir: srcB, targetDir: dstB },
+        ],
+        {
+          concurrency: 2,
+          linkFile: async (source, _destination, workerSignal) => {
+            if (source.endsWith("fail.bin")) {
+              await new Promise((resolve) => setTimeout(resolve, 10));
+              throw new Error("injected-link-failure");
+            }
+            if (source.endsWith("never.bin")) {
+              startedNever = true;
+              return;
+            }
+            await new Promise<void>((resolve) => {
+              const fallbackTimer = setTimeout(() => {
+                slowSiblingSettled = true;
+                resolve();
+              }, 200);
+              workerSignal.addEventListener(
+                "abort",
+                () => {
+                  slowSiblingAborted = true;
+                  setTimeout(() => {
+                    clearTimeout(fallbackTimer);
+                    slowSiblingSettled = true;
+                    resolve();
+                  }, 30);
+                },
+                { once: true },
+              );
+            });
+          },
+        },
+      ),
+    ).rejects.toThrow("injected-link-failure");
+
+    // Delayed sibling MUST have observed abort and completely settled BEFORE linkTreesConcurrently rejected.
+    expect(slowSiblingAborted).toBe(true);
+    expect(slowSiblingSettled).toBe(true);
+    expect(startedNever).toBe(false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("F-019: ensureHouseReplayBaseBundle evicts settled promises so deleted or corrupt disk caches rebuild in the same process", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "replay-bundle-rebuild-"));
+  const repo = join(dir, "repo");
+  const webRoot = join(repo, "packages/web");
+  const prebundledDir = join(dir, "missing-prebundled");
+  const cacheRoot = join(dir, "cache");
+  try {
+    await mkdir(join(webRoot, "src"), { recursive: true });
+    await writeFile(join(webRoot, "src/index.ts"), "export const v = 1;\n");
+
+    let buildCount = 0;
+    const fakeBuild = async ({ outDir }: { outDir: string }) => {
+      buildCount++;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      await writeFile(join(outDir, "index.html"), `<html>build-${buildCount}</html>`);
+    };
+
+    // 1. Concurrent first calls deduplicate into a single in-flight build.
+    const [firstA, firstB] = await Promise.all([
+      ensureHouseReplayBaseBundle({ rootDir: webRoot, prebundledDir, cacheRoot, buildBundle: fakeBuild }),
+      ensureHouseReplayBaseBundle({ rootDir: webRoot, prebundledDir, cacheRoot, buildBundle: fakeBuild }),
+    ]);
+    expect(buildCount).toBe(1);
+    expect(firstA.source).toBe("built");
+    expect(firstB.bundleDir).toBe(firstA.bundleDir);
+    expect(await readFile(join(firstA.bundleDir, "index.html"), "utf8")).toBe("<html>build-1</html>");
+
+    // 2. Subsequent call reuses the validated on-disk cache.
+    const warm = await ensureHouseReplayBaseBundle({ rootDir: webRoot, prebundledDir, cacheRoot, buildBundle: fakeBuild });
+    expect(buildCount).toBe(1);
+    expect(warm.source).toBe("cached");
+
+    // 3. Deleting the disk cache directory in the same process MUST trigger a fresh rebuild.
+    await rm(firstA.bundleDir, { recursive: true, force: true });
+    const rebuiltAfterDelete = await ensureHouseReplayBaseBundle({
+      rootDir: webRoot,
+      prebundledDir,
+      cacheRoot,
+      buildBundle: fakeBuild,
+    });
+    expect(buildCount).toBe(2);
+    expect(rebuiltAfterDelete.source).toBe("built");
+    expect(await readFile(join(rebuiltAfterDelete.bundleDir, "index.html"), "utf8")).toBe("<html>build-2</html>");
+
+    // 4. Corrupting .bundle-meta.json on disk in the same process MUST safely replace the directory and rebuild.
+    await writeFile(join(rebuiltAfterDelete.bundleDir, ".bundle-meta.json"), "{corrupt-json");
+    const rebuiltAfterCorrupt = await ensureHouseReplayBaseBundle({
+      rootDir: webRoot,
+      prebundledDir,
+      cacheRoot,
+      buildBundle: fakeBuild,
+    });
+    expect(buildCount).toBe(3);
+    expect(rebuiltAfterCorrupt.source).toBe("built");
+    expect(await readFile(join(rebuiltAfterCorrupt.bundleDir, "index.html"), "utf8")).toBe("<html>build-3</html>");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -6,7 +6,7 @@ import { freezeWerewolfReferences, readWerewolfProduction, readWerewolfProductio
 import { randomUUID } from "node:crypto";
 import { and, asc, eq } from "drizzle-orm";
 import { GameState, Phase, selectActiveJury } from "@influence/engine";
-import { VISUAL_ROOMS, visualRoomForPhase, type FrozenVisualProfile, type VisualRoomId } from "@influence/engine/visual-mode";
+import { resolveVisualRoomBackground, VISUAL_ROOMS, visualRoomBackgroundKey, visualRoomForPhase, type FrozenVisualProfile, type VisualRoomId } from "@influence/engine/visual-mode";
 import { planVisualScene, type VisualCastMember, type VisualPlacement } from "@influence/engine/visual-scene-plan";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { readVisualProfileImage } from "./visual-game-assets.js";
@@ -290,8 +290,40 @@ export async function renderMissingReplayScene(
   const { cast } = await freezeReplayReferences(db, gameId, selected.participants);
   const [assets] = await db.select().from(schema.visualGameAssets).where(eq(schema.visualGameAssets.gameId, gameId));
   const [gameKind] = await db.select({ kind: schema.games.gameKind }).from(schema.games).where(eq(schema.games.id, gameId));
+  let backgroundArtifactId: string | null = null;
+  if (gameKind?.kind !== "werewolf") {
+    const targetRoom = VISUAL_ROOMS[selected.roomId];
+    backgroundArtifactId = resolveVisualRoomBackground(assets?.backgrounds, selected.roomId, targetRoom.version);
+    if (!backgroundArtifactId) {
+      const [libraryBg] = await loadPayloads(
+        db.select().from(schema.visualRoomLibrary).where(and(
+          eq(schema.visualRoomLibrary.roomId, selected.roomId),
+          eq(schema.visualRoomLibrary.version, targetRoom.version),
+        )),
+      );
+      if (libraryBg) {
+        const storedBgId = await storeVisualArtifact(db, gameId, libraryBg.image);
+        const bgKey = visualRoomBackgroundKey(selected.roomId, targetRoom.version);
+        await db.transaction(async tx => {
+          const [current] = await tx.select().from(schema.visualGameAssets).where(eq(schema.visualGameAssets.gameId, gameId)).for("update");
+          if (current) {
+            if (!current.backgrounds[bgKey]) {
+              await tx.update(schema.visualGameAssets)
+                .set({ backgrounds: { ...current.backgrounds, [bgKey]: storedBgId } })
+                .where(eq(schema.visualGameAssets.gameId, gameId));
+              backgroundArtifactId = storedBgId;
+            } else {
+              backgroundArtifactId = current.backgrounds[bgKey]!;
+            }
+          } else {
+            backgroundArtifactId = storedBgId;
+          }
+        });
+      }
+    }
+  }
   const plan = gameKind?.kind === "werewolf" ? await planWerewolfProduction(db, gameId, selected.roomId, selected.boundarySequence) : {
-    ...planVisualScene({ roomId: selected.roomId, backgroundArtifactId: assets?.backgrounds[selected.roomId] ?? null,
+    ...planVisualScene({ roomId: selected.roomId, backgroundArtifactId,
       cast, roles: selected.roles, allianceGroups: selected.allianceGroups, cues: selected.cues }),
     ...("replayHuddleSessionId" in selected && selected.replayHuddleSessionId && { replayHuddleSessionId: selected.replayHuddleSessionId }),
   };

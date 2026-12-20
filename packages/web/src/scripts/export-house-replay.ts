@@ -285,7 +285,7 @@ Use the actual downloaded filename for --selection if your browser renamed or mo
             publication = await response.json() as PublishedAudioTrack | null;
           } else publication = await read<PublishedAudioTrack | null>(`/api/admin/production/games/${encodeURIComponent(entry.id)}/audio/manifest?audience=${audience}&thinking=${thinking ? "on" : "off"}`);
           const attached = await attachGeneratedAudio({source:selectedMoments, selectedIds, publication, hash:sha256, frozen:descriptor?.recordings, signal:abort.signal,
-            asset:async clip => {const key = await assets.cache(clip.url);return {...assets.table[key]!,path:key};}});
+            asset:async (clip, clipSignal) => {const key = await assets.cache(clip.url, false, {sha256:clip.sha256, durationMs:clip.durationMs}, clipSignal);return {...assets.table[key]!,path:key};}});
           selectedMoments = attached.source;
         }
         const profile = descriptor?.settings.profile ?? parseTimingProfile(args.timing ? JSON.parse(await readFile(resolveInput(args.timing),"utf8")) : {});

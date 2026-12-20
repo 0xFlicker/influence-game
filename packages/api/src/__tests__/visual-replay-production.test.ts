@@ -879,3 +879,42 @@ test("R38: historical games with two persisted v1 Tribunal scenes retain both bi
   expect(viewer.bindings[accusationDialogueSeq]).toBe(scene1Id);
   expect(viewer.bindings[defenseDialogueSeq]).toBe(scene2Id);
 });
+
+test("R38: renderMissingReplayScene for a v2 Tribunal scene never inherits an upgraded game's frozen v1 Tribunal background", async () => {
+  // Append a Tribunal stage to the completed fixture game with no existing Tribunal visual_scenes row.
+  state.eliminatePlayer("p4");
+  state.eliminatePlayer("p3");
+  state.startRound();
+  state.setEndgameStage("tribunal");
+  await beat(Phase.LOBBY, [], undefined, "public", "p0");
+
+  // Seed legacy v1 Tribunal background on visualGameAssets and distinct v2 background in visualRoomLibrary.
+  const v1Bg = await sharp({ create: { width: 64, height: 36, channels: 3, background: "#553322" } }).png().toBuffer();
+  const v2Bg = await sharp({ create: { width: 64, height: 36, channels: 3, background: "#1b2024" } }).png().toBuffer();
+  const v1BgId = await storeVisualArtifact(db, gameId, v1Bg);
+  await db.insert(schema.visualGameAssets).values({
+    gameId,
+    profiles: [],
+    cast: [],
+    portraits: {},
+    backgrounds: { tribunal: v1BgId },
+    status: "ready",
+  }).onConflictDoNothing();
+  await db.insert(schema.visualRoomLibrary).values(
+    await storeFields({ roomId: "tribunal", version: 2, image: v2Bg }, { image: "image" }),
+  ).onConflictDoNothing();
+
+  const inventory = await readReplayVisualProduction(db, gameId);
+  const tribunalMissing = inventory.scenes.find((scene) => scene.roomId === "tribunal" && scene.sceneId === null);
+  expect(tribunalMissing).toBeDefined();
+
+  await render(tribunalMissing!);
+  const createdScene = (await db.select().from(schema.visualScenes).where(eq(schema.visualScenes.gameId, gameId))).find((row) => row.roomId === "tribunal");
+  expect(createdScene).toBeDefined();
+  expect(createdScene!.plan.roomVersion).toBe(2);
+  expect(createdScene!.plan.backgroundArtifactId).toBeTruthy();
+  expect(createdScene!.plan.backgroundArtifactId).not.toBe(v1BgId);
+  const [updatedAssets] = await db.select().from(schema.visualGameAssets).where(eq(schema.visualGameAssets.gameId, gameId));
+  expect(updatedAssets?.backgrounds.tribunal).toBe(v1BgId);
+  expect(updatedAssets?.backgrounds["tribunal:v2"]).toBe(createdScene!.plan.backgroundArtifactId ?? undefined);
+});

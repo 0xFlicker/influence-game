@@ -2,6 +2,21 @@ import {createHash,randomBytes,randomUUID} from "node:crypto";
 import {and,eq,inArray,sql} from "drizzle-orm";
 import {renderExecutionConfig,studioRenderEnabled,renderWorkerDigest,type RenderExecution} from "@influence/engine/render-execution-config";
 import {decodeRenderInput,type RenderFile,type RenderInput} from "@influence/engine/render-job";
+import {
+  isInfluenceMingleDialogue,
+  resolveInfluenceTranscriptVisualSceneId,
+  selectSafetyBounceLobbyScene,
+  werewolfPortraitRoomParticipantIds,
+  werewolfThoughtRetainsScene,
+  werewolfThoughtRetainsTransformation,
+  type InfluenceTranscriptSceneLike,
+  type InfluenceVisualSceneLike,
+  type SafetyBounceLobbyMessageLike,
+  type SafetyBounceLobbySceneCandidate,
+  type WerewolfEntryFramingLike,
+  type WerewolfFramingPlayerLike,
+} from "@influence/engine/production-moments/framing-dependencies";
+import { isWerewolfPlayable } from "@influence/engine/werewolf/watch-contract";
 import {decodeProductionExport,stableProductionJson,type ProductionExportDescriptor} from "@influence/engine/production-moments/export";
 import {schema,type DrizzleDB} from "../db/index.js";
 import {getPermissionsForUser} from "../db/rbac.js";
@@ -30,9 +45,43 @@ const RENDER_PREPARE_HEARTBEAT_MS = 30_000;
 const RENDER_MEDIA_PRESIGN_TTL_SECONDS = 900;
 const RENDER_MEDIA_PRESIGN_CONCURRENCY = 16;
 
-const dbNowIsoSql = sql`to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
-const dbFutureIsoSql = (ms: number) =>
-  sql`to_char((now() + (${ms} * interval '1 millisecond')) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
+const dbClockIsoSql = sql`to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
+const dbClockFutureIsoSql = (ms: number) =>
+  sql`to_char((clock_timestamp() + (${ms} * interval '1 millisecond')) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
+
+type RenderPrepareTx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
+
+/**
+ * Acquire the target row lock FIRST and only then check live wall-clock expiry via `clock_timestamp()`.
+ * This prevents a mutation that began before expiry and waited behind a row lock from succeeding
+ * after expiry using PostgreSQL's stale transaction-start `now()`.
+ */
+async function withLockedPreparingLease<T>(
+  db: DrizzleDB,
+  params: { jobId: string; executionId: string; leaseHash: string },
+  fn: (tx: RenderPrepareTx, row: typeof schema.renderJobs.$inferSelect) => Promise<T>,
+): Promise<{ acquired: true; value: T } | { acquired: false }> {
+  return db.transaction(async (tx) => {
+    const [locked] = await tx
+      .select({
+        row: schema.renderJobs,
+        leaseValid: sql<boolean>`(${schema.renderJobs.leaseExpiresAt} IS NOT NULL AND (${schema.renderJobs.leaseExpiresAt})::timestamptz > clock_timestamp())`,
+      })
+      .from(schema.renderJobs)
+      .where(and(
+        eq(schema.renderJobs.id, params.jobId),
+        eq(schema.renderJobs.executionId, params.executionId),
+        eq(schema.renderJobs.state, "preparing"),
+        eq(schema.renderJobs.leaseHash, params.leaseHash),
+      ))
+      .for("update");
+    if (!locked || !locked.leaseValid) {
+      return { acquired: false };
+    }
+    const value = await fn(tx, locked.row);
+    return { acquired: true, value };
+  });
+}
 
 export interface RenderMediaDownload {
   url?: string;
@@ -183,77 +232,83 @@ export async function prepareRenderOrderJob(
   const leaseHash = createHash("sha256").update(leaseToken).digest("hex");
   const leaseMs = options.leaseMs ?? RENDER_PREPARE_LEASE_MS;
 
-  const [row] = await db.update(schema.renderJobs)
-    .set({
-      workerId,
-      leaseHash,
-      leaseExpiresAt: dbFutureIsoSql(leaseMs),
-      attempt: sql`${schema.renderJobs.attempt} + 1`,
-      updatedAt: dbNowIsoSql,
-    })
-    .where(and(
-      eq(schema.renderJobs.id, jobId),
-      ordinaryRenderFilter(db),
-      eq(schema.renderJobs.state, "preparing"),
-      sql`${schema.renderJobs.prepareInput} IS NOT NULL`,
-      sql`(${schema.renderJobs.leaseExpiresAt} IS NULL OR (${schema.renderJobs.leaseExpiresAt})::timestamptz <= now())`,
-      sql`${schema.renderJobs.attempt} < ${MAX_RENDER_PREPARE_ATTEMPTS}`,
-    ))
-    .returning();
-
-  if (!row || !row.prepareInput) {
-    // Atomically fail closed only if the expired preparing row still holds the exhausted attempt/lease.
-    const [existing] = await db.select().from(schema.renderJobs).where(and(
-      eq(schema.renderJobs.id, jobId),
-      ordinaryRenderFilter(db),
-      eq(schema.renderJobs.state, "preparing"),
-    ));
-    if (existing && existing.attempt >= MAX_RENDER_PREPARE_ATTEMPTS) {
-      const exhausted = await db.transaction(async (tx) => {
-        const finishedAt = new Date();
-        const [failed] = await tx.update(schema.renderJobs)
-          .set({
-            state: "failed",
-            failure: "prepare_attempts_exhausted",
-            workerId: null,
-            leaseHash: null,
-            leaseExpiresAt: null,
-            finishedAt,
-            costMicrousd: existing.costMicrousd ?? 0,
-            updatedAt: dbNowIsoSql,
-          })
-          .where(and(
-            eq(schema.renderJobs.id, existing.id),
-            eq(schema.renderJobs.executionId, existing.executionId),
-            eq(schema.renderJobs.state, "preparing"),
-            sql`${schema.renderJobs.attempt} >= ${MAX_RENDER_PREPARE_ATTEMPTS}`,
-            existing.leaseHash === null
-              ? sql`${schema.renderJobs.leaseHash} IS NULL`
-              : eq(schema.renderJobs.leaseHash, existing.leaseHash),
-            sql`(${schema.renderJobs.leaseExpiresAt} IS NULL OR (${schema.renderJobs.leaseExpiresAt})::timestamptz <= now())`,
-          ))
-          .returning({ id: schema.renderJobs.id });
-        if (failed) {
-          await releaseActiveCreditHoldForTarget(tx, "render_export", existing.id);
-          return true;
-        }
-        return false;
-      });
-      if (exhausted) {
-        return { outcome: "failed", failure: "prepare_attempts_exhausted" };
-      }
+  // Lock the row first and evaluate live wall-clock expiry (`clock_timestamp()`) inside the same
+  // transaction for both lease acquisition and attempt-exhaustion fail-closed transitions.
+  const claimResult = await db.transaction(async (tx) => {
+    const [locked] = await tx
+      .select({
+        row: schema.renderJobs,
+        leaseExpired: sql<boolean>`(${schema.renderJobs.leaseExpiresAt} IS NULL OR (${schema.renderJobs.leaseExpiresAt})::timestamptz <= clock_timestamp())`,
+      })
+      .from(schema.renderJobs)
+      .where(and(
+        eq(schema.renderJobs.id, jobId),
+        ordinaryRenderFilter(tx),
+        eq(schema.renderJobs.state, "preparing"),
+      ))
+      .for("update");
+    if (!locked || !locked.leaseExpired) {
+      return { kind: "idle" as const };
     }
+    const existing = locked.row;
+    if (existing.attempt >= MAX_RENDER_PREPARE_ATTEMPTS) {
+      const finishedAt = new Date();
+      const [failed] = await tx.update(schema.renderJobs)
+        .set({
+          state: "failed",
+          failure: "prepare_attempts_exhausted",
+          workerId: null,
+          leaseHash: null,
+          leaseExpiresAt: null,
+          finishedAt,
+          costMicrousd: existing.costMicrousd ?? 0,
+          updatedAt: dbClockIsoSql,
+        })
+        .where(and(
+          eq(schema.renderJobs.id, existing.id),
+          eq(schema.renderJobs.executionId, existing.executionId),
+          eq(schema.renderJobs.state, "preparing"),
+          sql`${schema.renderJobs.attempt} >= ${MAX_RENDER_PREPARE_ATTEMPTS}`,
+          sql`(${schema.renderJobs.leaseExpiresAt} IS NULL OR (${schema.renderJobs.leaseExpiresAt})::timestamptz <= clock_timestamp())`,
+        ))
+        .returning({ id: schema.renderJobs.id });
+      if (failed) {
+        await releaseActiveCreditHoldForTarget(tx, "render_export", existing.id);
+        return { kind: "exhausted" as const };
+      }
+      return { kind: "idle" as const };
+    }
+    if (!existing.prepareInput) {
+      return { kind: "idle" as const };
+    }
+    const [claimed] = await tx.update(schema.renderJobs)
+      .set({
+        workerId,
+        leaseHash,
+        leaseExpiresAt: dbClockFutureIsoSql(leaseMs),
+        attempt: sql`${schema.renderJobs.attempt} + 1`,
+        updatedAt: dbClockIsoSql,
+      })
+      .where(and(
+        eq(schema.renderJobs.id, existing.id),
+        eq(schema.renderJobs.executionId, existing.executionId),
+        eq(schema.renderJobs.state, "preparing"),
+        sql`${schema.renderJobs.prepareInput} IS NOT NULL`,
+        sql`(${schema.renderJobs.leaseExpiresAt} IS NULL OR (${schema.renderJobs.leaseExpiresAt})::timestamptz <= clock_timestamp())`,
+        sql`${schema.renderJobs.attempt} < ${MAX_RENDER_PREPARE_ATTEMPTS}`,
+      ))
+      .returning();
+    return claimed && claimed.prepareInput ? { kind: "claimed" as const, row: claimed } : { kind: "idle" as const };
+  });
+
+  if (claimResult.kind === "exhausted") {
+    return { outcome: "failed", failure: "prepare_attempts_exhausted" };
+  }
+  if (claimResult.kind !== "claimed") {
     return { outcome: "idle" };
   }
-
-  const leaseGuard = and(
-    eq(schema.renderJobs.id, row.id),
-    eq(schema.renderJobs.executionId, row.executionId),
-    eq(schema.renderJobs.state, "preparing"),
-    eq(schema.renderJobs.leaseHash, leaseHash),
-    sql`${schema.renderJobs.leaseExpiresAt} IS NOT NULL`,
-    sql`(${schema.renderJobs.leaseExpiresAt})::timestamptz > now()`,
-  );
+  const row = claimResult.row;
+  const leaseParams = { jobId: row.id, executionId: row.executionId, leaseHash };
 
   const leaseAbort = new AbortController();
   const effectiveSignal = options.signal
@@ -263,12 +318,19 @@ export async function prepareRenderOrderJob(
   const heartbeatMs = options.heartbeatIntervalMs ?? RENDER_PREPARE_HEARTBEAT_MS;
   const heartbeat = setInterval(() => {
     if (effectiveSignal.aborted) return;
-    void db.update(schema.renderJobs)
-      .set({ leaseExpiresAt: dbFutureIsoSql(leaseMs), updatedAt: dbNowIsoSql })
-      .where(leaseGuard)
-      .returning({ id: schema.renderJobs.id })
-      .then((renewed) => {
-        if (renewed.length === 0) {
+    void withLockedPreparingLease(db, leaseParams, async (tx) => {
+      await tx.update(schema.renderJobs)
+        .set({ leaseExpiresAt: dbClockFutureIsoSql(leaseMs), updatedAt: dbClockIsoSql })
+        .where(and(
+          eq(schema.renderJobs.id, row.id),
+          eq(schema.renderJobs.executionId, row.executionId),
+          eq(schema.renderJobs.state, "preparing"),
+          eq(schema.renderJobs.leaseHash, leaseHash),
+          sql`(${schema.renderJobs.leaseExpiresAt})::timestamptz > clock_timestamp()`,
+        ));
+    })
+      .then((res) => {
+        if (!res.acquired) {
           clearInterval(heartbeat);
           leaseAbort.abort(new Error("Render preparation lease expired or lost"));
         }
@@ -281,19 +343,26 @@ export async function prepareRenderOrderJob(
   heartbeat.unref();
 
   const releaseLease = async () => {
-    await db.update(schema.renderJobs)
-      .set({
-        workerId: null,
-        leaseHash: null,
-        leaseExpiresAt: null,
-        updatedAt: dbNowIsoSql,
-      })
-      .where(leaseGuard)
-      .catch(() => {});
+    await withLockedPreparingLease(db, leaseParams, async (tx) => {
+      await tx.update(schema.renderJobs)
+        .set({
+          workerId: null,
+          leaseHash: null,
+          leaseExpiresAt: null,
+          updatedAt: dbClockIsoSql,
+        })
+        .where(and(
+          eq(schema.renderJobs.id, row.id),
+          eq(schema.renderJobs.executionId, row.executionId),
+          eq(schema.renderJobs.state, "preparing"),
+          eq(schema.renderJobs.leaseHash, leaseHash),
+          sql`(${schema.renderJobs.leaseExpiresAt})::timestamptz > clock_timestamp()`,
+        ));
+    }).catch(() => {});
   };
 
   const failJob = async (failure: string): Promise<RenderPrepareOutcome> => {
-    const failed = await db.transaction(async tx => {
+    const failed = await withLockedPreparingLease(db, leaseParams, async (tx, lockedRow) => {
       const finishedAt = new Date();
       const [updated] = await tx.update(schema.renderJobs)
         .set({
@@ -303,10 +372,16 @@ export async function prepareRenderOrderJob(
           leaseHash: null,
           leaseExpiresAt: null,
           finishedAt,
-          costMicrousd: row.costMicrousd ?? 0,
-          updatedAt: dbNowIsoSql,
+          costMicrousd: lockedRow.costMicrousd ?? 0,
+          updatedAt: dbClockIsoSql,
         })
-        .where(leaseGuard)
+        .where(and(
+          eq(schema.renderJobs.id, row.id),
+          eq(schema.renderJobs.executionId, row.executionId),
+          eq(schema.renderJobs.state, "preparing"),
+          eq(schema.renderJobs.leaseHash, leaseHash),
+          sql`(${schema.renderJobs.leaseExpiresAt})::timestamptz > clock_timestamp()`,
+        ))
         .returning({ id: schema.renderJobs.id });
       if (updated) {
         await releaseActiveCreditHoldForTarget(tx, "render_export", row.id);
@@ -314,11 +389,14 @@ export async function prepareRenderOrderJob(
       }
       return false;
     });
-    return failed ? { outcome: "failed", failure } : { outcome: "idle" };
+    return failed.acquired && failed.value ? { outcome: "failed", failure } : { outcome: "idle" };
   };
 
   try {
     effectiveSignal.throwIfAborted();
+    if (!row.prepareInput) {
+      return failJob("prepare_input_missing");
+    }
     const prepareInput = await readJson(row.prepareInput);
     const prepDescriptor = prepareInput.descriptor;
     const prepThinking = typeof prepDescriptor.sourceSnapshot.thinking === "boolean"
@@ -373,8 +451,19 @@ export async function prepareRenderOrderJob(
       await options.beforeStore();
     }
     effectiveSignal.throwIfAborted();
-    // Verify preparation lease is still active (unexpired) before writing the immutable S3 input object.
-    const [stillOwned] = await db.select({ id: schema.renderJobs.id }).from(schema.renderJobs).where(leaseGuard).limit(1);
+    // Verify preparation lease is still active against live clock_timestamp() before writing S3 object.
+    const [stillOwned] = await db
+      .select({ id: schema.renderJobs.id })
+      .from(schema.renderJobs)
+      .where(and(
+        eq(schema.renderJobs.id, row.id),
+        eq(schema.renderJobs.executionId, row.executionId),
+        eq(schema.renderJobs.state, "preparing"),
+        eq(schema.renderJobs.leaseHash, leaseHash),
+        sql`${schema.renderJobs.leaseExpiresAt} IS NOT NULL`,
+        sql`(${schema.renderJobs.leaseExpiresAt})::timestamptz > clock_timestamp()`,
+      ))
+      .limit(1);
     if (!stillOwned) {
       return { outcome: "idle" };
     }
@@ -382,19 +471,29 @@ export async function prepareRenderOrderJob(
     const storedInput = await storeJson(input);
     effectiveSignal.throwIfAborted();
     const nextState = files.length > 0 ? "uploading_inputs" as const : "queued" as const;
-    const [updated] = await db.update(schema.renderJobs)
-      .set({
-        input: storedInput,
-        state: nextState,
-        failure: null,
-        attempt: 0,
-        workerId: null,
-        leaseHash: null,
-        leaseExpiresAt: null,
-        updatedAt: dbNowIsoSql,
-      })
-      .where(leaseGuard)
-      .returning();
+    const finalized = await withLockedPreparingLease(db, leaseParams, async (tx) => {
+      const [updated] = await tx.update(schema.renderJobs)
+        .set({
+          input: storedInput,
+          state: nextState,
+          failure: null,
+          attempt: 0,
+          workerId: null,
+          leaseHash: null,
+          leaseExpiresAt: null,
+          updatedAt: dbClockIsoSql,
+        })
+        .where(and(
+          eq(schema.renderJobs.id, row.id),
+          eq(schema.renderJobs.executionId, row.executionId),
+          eq(schema.renderJobs.state, "preparing"),
+          eq(schema.renderJobs.leaseHash, leaseHash),
+          sql`(${schema.renderJobs.leaseExpiresAt})::timestamptz > clock_timestamp()`,
+        ))
+        .returning();
+      return updated ?? null;
+    });
+    const updated = finalized.acquired ? finalized.value : null;
     if (!updated) {
       return { outcome: "idle" };
     }
@@ -575,6 +674,8 @@ interface CatalogMomentLike {
   id: string;
   kind?: string;
   purpose?: string;
+  actorId?: string;
+  part?: Record<string, unknown>;
   source?: Record<string, unknown>;
 }
 
@@ -608,102 +709,332 @@ export function allowedProductionRenderMediaPaths(
     : [];
 
   if (descriptor.gameKind === "influence") {
-    // Influence cues attach the game roster to every compiled cue for portrait/stage layout.
-    if (isRecordObject(source.game)) {
-      mediaPaths(source.game.players, "", "", allowed);
+    const gamePlayers = isRecordObject(source.game) && Array.isArray(source.game.players)
+      ? source.game.players.filter(isRecordObject)
+      : [];
+    const gamePlayerById = new Map<string, Record<string, unknown>>();
+    for (const player of gamePlayers) {
+      if (typeof player.id === "string") gamePlayerById.set(player.id, player);
     }
+    const resolvePlayerId = (token: string | null | undefined): string | null => {
+      if (!token) return null;
+      if (gamePlayerById.has(token)) return token;
+      const byName = gamePlayers.filter((p) => p.name === token && typeof p.id === "string");
+      return byName.length === 1 ? (byName[0]!.id as string) : null;
+    };
+
     const visual = isRecordObject(source.visual) ? source.visual : null;
-    if (visual) {
-      mediaPaths(visual.portraits, "portraits", "", allowed);
-      mediaPaths(visual.fullBodies, "fullBodies", "", allowed);
+    const visualPortraits = visual && isRecordObject(visual.portraits) ? visual.portraits : null;
+    const visualFullBodies = visual && isRecordObject(visual.fullBodies) ? visual.fullBodies : null;
+    const fullBodiesMap: Record<string, string> = {};
+    if (visualFullBodies) {
+      for (const [id, url] of Object.entries(visualFullBodies)) {
+        if (typeof url === "string" && url.length > 0) fullBodiesMap[id] = url;
+      }
+    }
+    const composeRooms = gamePlayers.length > 0 && gamePlayers.every((p) => typeof p.id === "string" && Boolean(fullBodiesMap[p.id]));
+
+    const includeInfluencePlayer = (playerId: string, includeFullBody: boolean) => {
+      const player = gamePlayerById.get(playerId);
+      if (player) mediaPaths(player, "", "", allowed);
+      if (visualPortraits && Object.hasOwn(visualPortraits, playerId)) {
+        mediaPaths(visualPortraits[playerId], "avatarUrl", "portraits", allowed);
+      }
+      if (includeFullBody && visualFullBodies && Object.hasOwn(visualFullBodies, playerId)) {
+        mediaPaths(visualFullBodies[playerId], "fullBodyReferenceUrl", "fullBodies", allowed);
+      }
+    };
+    const includeFullRoster = () => {
+      if (isRecordObject(source.game)) {
+        mediaPaths(source.game.players, "", "", allowed);
+      }
+      if (visual) {
+        mediaPaths(visual.portraits, "portraits", "", allowed);
+        mediaPaths(visual.fullBodies, "fullBodies", "", allowed);
+      }
+    };
+
+    const selectedCatalogMoments = catalogMoments.filter((m) => selectedMomentIds.has(m.id));
+    const hasNonThinkingSelected = selectedCatalogMoments.some((m) => m.kind !== "thinking");
+    if (hasNonThinkingSelected) {
+      // Non-thinking Influence cues attach `roster` (and `opening` attaches all cast art).
+      includeFullRoster();
     }
 
-    // Selected thinking moments inherit framing from the nearest next (or else prior) non-thinking moment.
+    // Selected thinking moments inherit framing from the nearest next (or else prior) non-thinking,
+    // non-opening moment (matching `bindInfluenceProductionPresentation`).
+    const isFramingPicture = (moment: CatalogMomentLike) =>
+      moment.kind !== "thinking" && moment.source?.kind !== "opening";
     const nextNonThinking: Array<CatalogMomentLike | undefined> = new Array(catalogMoments.length);
     let nextPicture: CatalogMomentLike | undefined;
     for (let i = catalogMoments.length - 1; i >= 0; i--) {
       nextNonThinking[i] = nextPicture;
-      if (catalogMoments[i]!.kind !== "thinking") nextPicture = catalogMoments[i];
+      if (isFramingPicture(catalogMoments[i]!)) nextPicture = catalogMoments[i];
     }
-    const activeMoments: CatalogMomentLike[] = [];
-    const activeIds = new Set<string>();
-    const addActive = (moment: CatalogMomentLike | undefined) => {
-      if (!moment || activeIds.has(moment.id)) return;
-      activeIds.add(moment.id);
-      activeMoments.push(moment);
-    };
+    const selectedNonThinkingMoments: CatalogMomentLike[] = [];
+    const selectedThinkingEntries: Array<{ moment: CatalogMomentLike; context: CatalogMomentLike | undefined }> = [];
     let priorPicture: CatalogMomentLike | undefined;
     for (let i = 0; i < catalogMoments.length; i++) {
       const moment = catalogMoments[i]!;
       if (selectedMomentIds.has(moment.id)) {
-        addActive(moment);
         if (moment.kind === "thinking") {
-          addActive(nextNonThinking[i] ?? priorPicture);
+          selectedThinkingEntries.push({ moment, context: nextNonThinking[i] ?? priorPicture });
+        } else {
+          selectedNonThinkingMoments.push(moment);
         }
       }
-      if (moment.kind !== "thinking") priorPicture = moment;
+      if (isFramingPicture(moment)) priorPicture = moment;
     }
 
+    const allMessages: Record<string, unknown>[] = Array.isArray(source.messages)
+      ? source.messages.filter(isRecordObject)
+      : [];
     const messagesById = new Map<string, Record<string, unknown>>();
     const messagesByEventSeq = new Map<number, Record<string, unknown>[]>();
-    if (Array.isArray(source.messages)) {
-      for (const msg of source.messages) {
-        if (!isRecordObject(msg)) continue;
-        if (msg.id !== undefined) messagesById.set(String(msg.id), msg);
-        if (typeof msg.firstDurableEventSequence === "number") {
-          const list = messagesByEventSeq.get(msg.firstDurableEventSequence) ?? [];
-          list.push(msg);
-          messagesByEventSeq.set(msg.firstDurableEventSequence, list);
-        }
-        if (isRecordObject(msg.houseResult) && typeof msg.houseResult.eventSequence === "number") {
-          const list = messagesByEventSeq.get(msg.houseResult.eventSequence) ?? [];
-          list.push(msg);
-          messagesByEventSeq.set(msg.houseResult.eventSequence, list);
-        }
+    for (const msg of allMessages) {
+      if (msg.id !== undefined) messagesById.set(String(msg.id), msg);
+      if (typeof msg.firstDurableEventSequence === "number") {
+        const list = messagesByEventSeq.get(msg.firstDurableEventSequence) ?? [];
+        list.push(msg);
+        messagesByEventSeq.set(msg.firstDurableEventSequence, list);
+      }
+      if (isRecordObject(msg.houseResult) && typeof msg.houseResult.eventSequence === "number") {
+        const list = messagesByEventSeq.get(msg.houseResult.eventSequence) ?? [];
+        list.push(msg);
+        messagesByEventSeq.set(msg.houseResult.eventSequence, list);
       }
     }
 
     const bindings = visual && isRecordObject(visual.bindings) ? visual.bindings : null;
+    const stringBindings: Record<string, string> = {};
+    if (bindings) {
+      for (const [key, val] of Object.entries(bindings)) {
+        if (typeof val === "string") stringBindings[key] = val;
+      }
+    }
     const scenes = visual && Array.isArray(visual.scenes)
       ? visual.scenes.filter(isRecordObject)
       : [];
+    const typedScenes: (InfluenceVisualSceneLike & SafetyBounceLobbySceneCandidate)[] = scenes.flatMap((scene) => {
+      if (
+        typeof scene.id !== "string"
+        || typeof scene.roomId !== "string"
+        || typeof scene.afterDialogueSequence !== "number"
+        || typeof scene.version !== "number"
+        || !Array.isArray(scene.participantIds)
+      ) {
+        return [];
+      }
+      const participantIds = scene.participantIds.filter((id): id is string => typeof id === "string");
+      return [{
+        id: scene.id,
+        roomId: scene.roomId,
+        afterDialogueSequence: scene.afterDialogueSequence,
+        version: scene.version,
+        huddleOnly: scene.huddleOnly === true,
+        participantIds,
+      }];
+    });
+
+    const sortedFrames = Array.isArray(source.frames)
+      ? source.frames
+          .filter((frame): frame is Record<string, unknown> => isRecordObject(frame) && typeof frame.sequence === "number")
+          .toSorted((a, b) => (a.sequence as number) - (b.sequence as number))
+      : [];
+    const framesBySeq = new Map<number, Record<string, unknown>>();
+    const roundEligiblePlayerIds = new Map<number, string[]>();
+    for (const frame of sortedFrames) {
+      framesBySeq.set(frame.sequence as number, frame);
+      if (typeof frame.round === "number" && !roundEligiblePlayerIds.has(frame.round) && Array.isArray(frame.players)) {
+        const alive = frame.players
+          .filter((p): p is Record<string, unknown> => isRecordObject(p) && p.status === "alive" && typeof p.id === "string")
+          .map((p) => p.id as string);
+        roundEligiblePlayerIds.set(frame.round, alive);
+      }
+    }
+
+    const toTranscriptSceneLike = (msg: Record<string, unknown>): InfluenceTranscriptSceneLike => ({
+      round: typeof msg.round === "number" ? msg.round : 0,
+      phase: typeof msg.phase === "string" ? msg.phase : "",
+      scope: typeof msg.scope === "string" ? msg.scope : undefined,
+      entrySequence: typeof msg.entrySequence === "number" ? msg.entrySequence : undefined,
+      anonymous: msg.anonymous === true,
+      speakerPlayerId: typeof msg.speakerPlayerId === "string" ? msg.speakerPlayerId : null,
+      fromPlayerId: typeof msg.fromPlayerId === "string" ? msg.fromPlayerId : null,
+      toPlayerIds: Array.isArray(msg.toPlayerIds)
+        ? msg.toPlayerIds.filter((id): id is string => typeof id === "string")
+        : null,
+      allianceSession: isRecordObject(msg.allianceSession) && Array.isArray(msg.allianceSession.memberIds)
+        ? { memberIds: msg.allianceSession.memberIds.filter((id): id is string => typeof id === "string") }
+        : null,
+      allianceIntroduction: msg.allianceIntroduction,
+      diaryHighlight: isRecordObject(msg.diaryHighlight) && typeof msg.diaryHighlight.playerId === "string"
+        ? { playerId: msg.diaryHighlight.playerId }
+        : null,
+      decisionSpeech: msg.decisionSpeech,
+      acceptedBallot: msg.acceptedBallot,
+      presentationPurpose: typeof msg.presentationPurpose === "string" ? msg.presentationPurpose : undefined,
+      visualScene: isRecordObject(msg.visualScene) && typeof msg.visualScene.id === "string"
+        ? { id: msg.visualScene.id }
+        : null,
+    });
+
     const usedSceneIds = new Set<string>();
-    const recordMessageScenes = (msg: Record<string, unknown>) => {
-      const entrySeq = msg.entrySequence;
-      const boundId = (typeof entrySeq === "number" || typeof entrySeq === "string") && bindings
-        ? bindings[String(entrySeq)]
-        : undefined;
-      if (typeof boundId === "string" && boundId) {
-        usedSceneIds.add(boundId);
-      }
-      if (isRecordObject(msg.visualScene) && typeof msg.visualScene.id === "string") {
-        usedSceneIds.add(msg.visualScene.id);
-      }
-      const diaryPlayerId = isRecordObject(msg.diaryHighlight) && typeof msg.diaryHighlight.playerId === "string"
-        ? msg.diaryHighlight.playerId
-        : null;
-      if (diaryPlayerId && typeof boundId !== "string") {
-        const diaryScene = scenes.find(
-          scene => scene.roomId === "diary"
-            && Array.isArray(scene.participantIds)
-            && scene.participantIds.length === 1
-            && scene.participantIds[0] === diaryPlayerId,
-        );
-        if (diaryScene && typeof diaryScene.id === "string") {
-          usedSceneIds.add(diaryScene.id);
-        }
-      }
+    const recordMessageScene = (msg: Record<string, unknown>): string | null => {
+      const sceneId = resolveInfluenceTranscriptVisualSceneId({
+        message: toTranscriptSceneLike(msg),
+        bindings: stringBindings,
+        scenes: typedScenes,
+        fullBodies: fullBodiesMap,
+        resolvePlayerId,
+      });
+      if (sceneId) usedSceneIds.add(sceneId);
+      return sceneId;
     };
 
-    for (const moment of activeMoments) {
+    const includeSafetyBounceLobbyForEvent = (eventSequence: number, momentPartKind: string) => {
+      const frame = framesBySeq.get(eventSequence);
+      const vde = frame && isRecordObject(frame.viewerDecisionEvent) ? frame.viewerDecisionEvent : null;
+      const payload = vde && isRecordObject(vde.payload) ? vde.payload : null;
+      if (vde?.type !== "format.resolved" || payload?.formatId !== "safety_bounce" || typeof frame?.round !== "number") {
+        return;
+      }
+      if (momentPartKind === "format_tiebreak") {
+        // When `format_tiebreak` has a chooser and tied players, `visualWatchPresentation` renders
+        // `nominee-selection` instead of `safety-bounce`; only fall-through tiebreaks need the lobby scene.
+        const tiebreakerId = typeof payload.tiebreakerId === "string" ? payload.tiebreakerId : null;
+        const tiedIds = Array.isArray(payload.tiedPlayerIds)
+          ? payload.tiedPlayerIds.filter((id): id is string => typeof id === "string")
+          : isRecordObject(payload.aggregate) && Array.isArray(payload.aggregate.tiedPlayerIds)
+            ? payload.aggregate.tiedPlayerIds.filter((id): id is string => typeof id === "string")
+            : [];
+        if (tiebreakerId && gamePlayerById.has(tiebreakerId) && tiedIds.length > 0) return;
+      } else if (momentPartKind !== "format_aggregate") {
+        return;
+      }
+      const round = frame.round;
+      const aggregate = isRecordObject(payload.aggregate) ? payload.aggregate : null;
+      const aggregateParticipants =
+        aggregate && Array.isArray(aggregate.safePlayerIds) && Array.isArray(aggregate.vulnerablePlayerIds)
+          ? [...aggregate.safePlayerIds, ...aggregate.vulnerablePlayerIds].filter((id): id is string => typeof id === "string")
+          : [];
+      const participants = aggregateParticipants.length > 0
+        ? aggregateParticipants
+        : (roundEligiblePlayerIds.get(round) ?? gamePlayers.flatMap((p) => typeof p.id === "string" ? [p.id] : []));
+      const priorMessages: SafetyBounceLobbyMessageLike[] = allMessages.flatMap((msg) => {
+        if (msg.round !== round || msg.phase !== "LOBBY" || typeof msg.entrySequence !== "number") return [];
+        if (typeof msg.firstDurableEventSequence === "number" && msg.firstDurableEventSequence > eventSequence) return [];
+        const vs = isRecordObject(msg.visualScene) && typeof msg.visualScene.id === "string"
+          ? { id: msg.visualScene.id }
+          : null;
+        return [{ round, phase: "LOBBY", entrySequence: msg.entrySequence, visualScene: vs }];
+      });
+      const lobby = selectSafetyBounceLobbyScene({
+        round,
+        participants,
+        priorMessages,
+        bindings: stringBindings,
+        scenes: typedScenes,
+      });
+      if (lobby) usedSceneIds.add(lobby.id);
+    };
+
+    for (const moment of selectedNonThinkingMoments) {
       const mSource = moment.source;
       if (!mSource) continue;
       if (mSource.kind === "influence-transcript" && typeof mSource.transcriptId === "string") {
         const msg = messagesById.get(mSource.transcriptId);
-        if (msg) recordMessageScenes(msg);
+        if (msg) recordMessageScene(msg);
       } else if (mSource.kind === "influence-event" && typeof mSource.eventSequence === "number") {
         for (const msg of messagesByEventSeq.get(mSource.eventSequence) ?? []) {
-          recordMessageScenes(msg);
+          recordMessageScene(msg);
+        }
+        const momentPart = isRecordObject(moment.part) ? moment.part : null;
+        if (typeof momentPart?.kind === "string") {
+          includeSafetyBounceLobbyForEvent(mSource.eventSequence, momentPart.kind);
+        }
+      }
+    }
+
+    // Selected thinking moments serialize ONLY `actor` plus the exact framing dependency of `context`
+    // (`thinkingPicture` in presentation.ts): never the unrelated full roster or unselected scenes.
+    for (const { moment, context } of selectedThinkingEntries) {
+      const actorId = typeof moment.actorId === "string" ? moment.actorId : null;
+      if (!hasNonThinkingSelected && actorId) {
+        includeInfluencePlayer(actorId, true);
+      }
+      const cSource = context?.source;
+      if (!cSource) continue;
+      if (cSource.kind === "influence-transcript" && typeof cSource.transcriptId === "string") {
+        const msg = messagesById.get(cSource.transcriptId);
+        if (!msg) continue;
+        const sceneId = recordMessageScene(msg);
+        if (!hasNonThinkingSelected && !sceneId) {
+          const like = toTranscriptSceneLike(msg);
+          const speakerToken = like.anonymous ? null : like.speakerPlayerId ?? like.fromPlayerId;
+          const speakerId = resolvePlayerId(speakerToken);
+          const isSolo = Boolean(
+            like.allianceIntroduction
+            || like.diaryHighlight
+            || like.decisionSpeech
+            || like.acceptedBallot
+            || (like.phase === "RETROSPECTIVE" && speakerId)
+            || (like.presentationPurpose === "farewell" && speakerId)
+            || (like.phase === "INTRODUCTION" && speakerId)
+            || (like.scope === "diary" && speakerId),
+          );
+          if (!isSolo && speakerId) {
+            if (like.phase === "LOBBY") {
+              const seq = typeof msg.firstDurableEventSequence === "number" ? msg.firstDurableEventSequence : null;
+              const frame = sortedFrames.findLast((f) =>
+                seq != null
+                  ? (f.sequence as number) <= seq
+                  : (typeof f.round === "number" && (f.round < like.round || (f.round === like.round && f.phase === "LOBBY"))),
+              );
+              const aliveIds = frame && Array.isArray(frame.players)
+                ? frame.players
+                    .filter((p): p is Record<string, unknown> => isRecordObject(p) && p.status === "alive" && typeof p.id === "string")
+                    .map((p) => p.id as string)
+                : gamePlayers.flatMap((p) => typeof p.id === "string" ? [p.id] : []);
+              for (const pid of aliveIds) includeInfluencePlayer(pid, composeRooms);
+            } else if (isInfluenceMingleDialogue(like)) {
+              const binding = like.entrySequence !== undefined ? stringBindings[String(like.entrySequence)] : undefined;
+              const rawTarget = typedScenes.find(
+                (s) =>
+                  s.id === (binding ?? like.visualScene?.id)
+                  && (!s.huddleOnly || (like.scope === "huddle" && binding === s.id))
+                  && like.entrySequence !== undefined
+                  && s.afterDialogueSequence < like.entrySequence,
+              );
+              const audience = like.allianceSession?.memberIds ?? like.toPlayerIds ?? rawTarget?.participantIds ?? [];
+              const participantIds = new Set<string>([speakerId]);
+              for (const token of audience) {
+                const resolved = resolvePlayerId(token);
+                if (resolved) participantIds.add(resolved);
+              }
+              for (const pid of participantIds) includeInfluencePlayer(pid, composeRooms);
+            }
+          }
+        }
+      } else if (!hasNonThinkingSelected && cSource.kind === "influence-event" && typeof cSource.eventSequence === "number") {
+        const ctxPart = isRecordObject(context?.part) ? context.part : null;
+        if (ctxPart?.kind === "safety_bounce_pointer") {
+          // `thinkingPicture` embeds `chain.roster` for Safety Bounce pointer thoughts.
+          includeFullRoster();
+        } else if (ctxPart?.kind === "format_tiebreak" || ctxPart?.kind === "format_deciding_vote") {
+          const frame = framesBySeq.get(cSource.eventSequence);
+          const vde = frame && isRecordObject(frame.viewerDecisionEvent) ? frame.viewerDecisionEvent : null;
+          const payload = vde && isRecordObject(vde.payload) ? vde.payload : null;
+          const tiebreakerId = typeof payload?.tiebreakerId === "string" ? payload.tiebreakerId : null;
+          const tiedIds = Array.isArray(payload?.tiedPlayerIds)
+            ? payload.tiedPlayerIds.filter((id): id is string => typeof id === "string")
+            : isRecordObject(payload?.aggregate) && Array.isArray(payload.aggregate.tiedPlayerIds)
+              ? payload.aggregate.tiedPlayerIds.filter((id): id is string => typeof id === "string")
+              : [];
+          if (tiebreakerId && gamePlayerById.has(tiebreakerId) && tiedIds.length > 0) {
+            includeInfluencePlayer(tiebreakerId, true);
+            for (const nid of tiedIds) includeInfluencePlayer(nid, false);
+          }
         }
       }
     }
@@ -721,10 +1052,15 @@ export function allowedProductionRenderMediaPaths(
     if (!win) return allowed;
     const windowMoments = Array.isArray(win.moments) ? win.moments.filter(isRecordObject) : [];
     const momentsByCursor = new Map<number, Record<string, unknown>>();
+    const playableCursors: number[] = [];
     for (const wm of windowMoments) {
-      if (typeof wm.cursor === "number") momentsByCursor.set(wm.cursor, wm);
+      if (typeof wm.cursor !== "number") continue;
+      momentsByCursor.set(wm.cursor, wm);
+      if (isRecordObject(wm.entry) && typeof wm.entry.kind === "string" && isWerewolfPlayable(wm.entry as Parameters<typeof isWerewolfPlayable>[0])) {
+        playableCursors.push(wm.cursor);
+      }
     }
-    const allCursors = [...momentsByCursor.keys()].sort((a, b) => a - b);
+    playableCursors.sort((a, b) => a - b);
     const provenanceByEvent = new Map<number, number>();
     if (Array.isArray(source.provenance)) {
       for (const row of source.provenance) {
@@ -733,29 +1069,34 @@ export function allowedProductionRenderMediaPaths(
         }
       }
     }
-    const thoughtCursorByEvent = new Map<number, number>();
+    const thoughtByEvent = new Map<number, { cursor: number; actorId: string }>();
     if (Array.isArray(source.thoughts)) {
       for (const thought of source.thoughts) {
-        if (isRecordObject(thought) && typeof thought.eventSequence === "number" && typeof thought.cursor === "number") {
-          thoughtCursorByEvent.set(thought.eventSequence, thought.cursor);
+        if (
+          isRecordObject(thought)
+          && typeof thought.eventSequence === "number"
+          && typeof thought.cursor === "number"
+          && typeof thought.actorId === "string"
+        ) {
+          thoughtByEvent.set(thought.eventSequence, { cursor: thought.cursor, actorId: thought.actorId });
         }
       }
     }
     const framingCursorFor = (cursor: number): number | undefined => {
-      if (momentsByCursor.has(cursor)) return cursor;
+      if (playableCursors.includes(cursor)) return cursor;
       let low = 0;
-      let high = allCursors.length;
+      let high = playableCursors.length;
       while (low < high) {
         const mid = Math.floor((low + high) / 2);
-        if (allCursors[mid]! < cursor) low = mid + 1;
+        if (playableCursors[mid]! < cursor) low = mid + 1;
         else high = mid;
       }
-      return allCursors[low] ?? allCursors.at(-1);
+      return playableCursors[low] ?? playableCursors.at(-1);
     };
 
     let hasOpening = false;
-    const selectedCursors = new Set<number>();
-    const lastMoment = catalogMoments.at(-1);
+    const selectedEventCursors = new Set<number>();
+    const selectedThoughtFrames: Array<{ thoughtCursor: number; frameCursor: number; actorId: string }> = [];
     for (const moment of catalogMoments) {
       if (!selectedMomentIds.has(moment.id)) continue;
       const mSource = moment.source;
@@ -764,18 +1105,13 @@ export function allowedProductionRenderMediaPaths(
         hasOpening = true;
       } else if (mSource.kind === "werewolf-event" && typeof mSource.eventSequence === "number") {
         const cursor = provenanceByEvent.get(mSource.eventSequence);
-        if (cursor !== undefined) selectedCursors.add(cursor);
+        if (cursor !== undefined) selectedEventCursors.add(cursor);
       } else if (mSource.kind === "werewolf-action" && typeof mSource.eventSequence === "number") {
-        const thoughtCursor = thoughtCursorByEvent.get(mSource.eventSequence);
-        if (thoughtCursor !== undefined) {
-          const frameCursor = framingCursorFor(thoughtCursor);
-          if (frameCursor !== undefined) selectedCursors.add(frameCursor);
-        }
-      }
-      if (lastMoment && moment.id === lastMoment.id && moment.purpose === "retrospective" && catalog?.werewolfCatalogVersion !== 1) {
-        for (const wm of windowMoments) {
-          if (isRecordObject(wm.entry) && wm.entry.kind === "result" && typeof wm.cursor === "number") {
-            selectedCursors.add(wm.cursor);
+        const thought = thoughtByEvent.get(mSource.eventSequence);
+        if (thought) {
+          const frameCursor = framingCursorFor(thought.cursor);
+          if (frameCursor !== undefined) {
+            selectedThoughtFrames.push({ thoughtCursor: thought.cursor, frameCursor, actorId: thought.actorId });
           }
         }
       }
@@ -785,12 +1121,96 @@ export function allowedProductionRenderMediaPaths(
       mediaPaths(win.players, "", "", allowed);
     }
     const winMedia = isRecordObject(win.media) ? win.media : null;
-    for (const cursor of selectedCursors) {
+    for (const cursor of selectedEventCursors) {
       const wm = momentsByCursor.get(cursor);
       if (!wm) continue;
       mediaPaths(wm, "", "", allowed);
       if (typeof wm.mediaKey === "string" && winMedia && winMedia[wm.mediaKey]) {
         mediaPaths(winMedia[wm.mediaKey], "", "", allowed);
+      }
+    }
+    for (const { thoughtCursor, frameCursor, actorId } of selectedThoughtFrames) {
+      const wm = momentsByCursor.get(frameCursor);
+      if (!wm) continue;
+      const entry = isRecordObject(wm.entry) && typeof wm.entry.kind === "string"
+        ? (wm.entry as unknown as WerewolfEntryFramingLike)
+        : null;
+      const hasNightAction = isRecordObject(wm.night) && Array.isArray(wm.night.actions) && wm.night.actions.length > 0;
+      const snapshotObj =
+        hasNightAction && isRecordObject(wm.night) && isRecordObject(wm.night.before)
+          ? wm.night.before
+          : isRecordObject(wm.snapshot)
+            ? wm.snapshot
+            : null;
+      const snapshotPlayers = snapshotObj && Array.isArray(snapshotObj.players)
+        ? snapshotObj.players.filter(isRecordObject)
+        : [];
+      // Always include the thinking actor's portrait/full-body art.
+      for (const player of snapshotPlayers) {
+        if (player.id === actorId) mediaPaths(player, "", "", allowed);
+      }
+      // Retain visual scene media ONLY when `thinkingPicture` keeps `picture.scene` (never for ballot thoughts!).
+      const retainsScene = werewolfThoughtRetainsScene(entry);
+      const sceneMedia = retainsScene && typeof wm.mediaKey === "string" && winMedia && winMedia[wm.mediaKey]
+        ? winMedia[wm.mediaKey]
+        : null;
+      if (sceneMedia) {
+        mediaPaths(sceneMedia, "", "", allowed);
+      } else {
+        // When no visual scene is retained, include ONLY the exact portrait-room participants
+        // from shared `werewolfPortraitRoomParticipantIds` (matching `werewolfPortraitRoom`).
+        const typedPlayers: WerewolfFramingPlayerLike[] = snapshotPlayers.flatMap((player) =>
+          typeof player.id === "string"
+            ? [{ id: player.id, alive: player.alive === true, role: typeof player.role === "string" ? player.role : null }]
+            : [],
+        );
+        const roomParticipantIds = werewolfPortraitRoomParticipantIds({
+          entry,
+          players: typedPlayers,
+          hasNightAction,
+        });
+        if (roomParticipantIds) {
+          const participantSet = new Set(roomParticipantIds);
+          const composeRooms = snapshotPlayers.every(
+            (player) => typeof player.fullBodyReferenceUrl === "string" && player.fullBodyReferenceUrl.length > 0,
+          );
+          for (const player of snapshotPlayers) {
+            if (typeof player.id !== "string" || !participantSet.has(player.id)) continue;
+            mediaPaths(player.avatarUrl, "avatarUrl", "", allowed);
+            if (composeRooms) {
+              mediaPaths(player.fullBodyReferenceUrl, "fullBodyReferenceUrl", "", allowed);
+            }
+          }
+        }
+      }
+      const transformWolfIds = Array.isArray(wm.transformWolfIds)
+        ? wm.transformWolfIds.filter((id): id is string => typeof id === "string")
+        : [];
+      const wolfForms = isRecordObject(wm.wolfForms) ? wm.wolfForms : null;
+      const hasWolfFormArt = Boolean(wolfForms && transformWolfIds.some((id) => typeof wolfForms[id] === "string" && wolfForms[id].length > 0));
+      if (
+        hasWolfFormArt
+        && werewolfThoughtRetainsTransformation({
+          thoughtCursor,
+          frameCursor,
+          thoughtActorId: actorId,
+          entry,
+          hasNightAction,
+          transformWolfIds,
+        })
+      ) {
+        for (const wolfId of transformWolfIds) {
+          if (wolfForms && typeof wolfForms[wolfId] === "string") {
+            mediaPaths(wolfForms[wolfId], "wolfUrl", "wolfForms", allowed);
+          }
+          const player = snapshotPlayers.find((p) => p.id === wolfId);
+          if (player) {
+            const originalUrl = typeof player.fullBodyReferenceUrl === "string" && player.fullBodyReferenceUrl.length > 0
+              ? player.fullBodyReferenceUrl
+              : player.avatarUrl;
+            mediaPaths(originalUrl, "originalUrl", "", allowed);
+          }
+        }
       }
     }
     return allowed;

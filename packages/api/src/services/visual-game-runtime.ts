@@ -4,7 +4,7 @@ import { applyPublishedVisualScene } from "./visual-scene-store.js";
 import { hasCompleteVisualHeads } from "@influence/engine/visual-mode";
 import { eq } from "drizzle-orm";
 import { schema } from "../db/index.js";
-import { VISUAL_ROOMS } from "@influence/engine/visual-mode";
+import { resolveVisualRoomBackground, VISUAL_ROOMS } from "@influence/engine/visual-mode";
 import { recordVisualOperationEvent, readVisualOperationEvents, visualFailureEvidence } from "./visual-diagnostics.js";
 import { visualFailurePolicy, VisualPreparationBlocked } from "./visual-policy.js";
 import { GameState, selectActiveJury, type GameRunnerOptions, type DurableGameTurnSnapshotV1, type CanonicalGameEvent } from "@influence/engine";
@@ -34,7 +34,7 @@ export function createVisualGameRuntime(db: DrizzleDB, gameId: string, ownerEpoc
       try {
         const assets = await prepareVisualGameAssets(db, gameId, guard);
         readContext = createVisualTurnContextReader(db, { gameId, ownerEpoch, requireVisuals, frozenCast: assets.cast });
-        if (requireVisuals && (assets.cast.some((member) => member.portraitFallback === true) || Object.keys(assets.backgrounds).length < Object.keys(VISUAL_ROOMS).length)) throw new Error("Required character references or room backgrounds are unavailable");
+        if (requireVisuals && (assets.cast.some((member) => member.portraitFallback === true) || Object.values(VISUAL_ROOMS).some((room) => !resolveVisualRoomBackground(assets.backgrounds, room.id, room.version)))) throw new Error("Required character references or room backgrounds are unavailable");
         await prepareCommittedDiaryScenes(db, { snapshot, frozenCast: assets.cast, backgrounds: assets.backgrounds, requireVisuals });
         if (execution.cursor.kind === "huddle_conversation") {
           const huddleScene = await prepareCommittedHuddleScene(db, { snapshot, frozenCast: assets.cast, backgrounds: assets.backgrounds, requireVisuals });
@@ -68,10 +68,10 @@ export function createVisualGameRuntime(db: DrizzleDB, gameId: string, ownerEpoc
         const plan = persistedAtBoundary
           ? persistedAtBoundary.plan
           : roomId === "finals"
-            ? planFinalsScene(state, assets.cast, assets.backgrounds.finals ?? null, previous ?? undefined)
+            ? planFinalsScene(state, assets.cast, resolveVisualRoomBackground(assets.backgrounds, "finals", VISUAL_ROOMS.finals.version), previous ?? undefined)
             : planVisualScene({
                 roomId,
-                backgroundArtifactId: assets.backgrounds[roomId] ?? null,
+                backgroundArtifactId: resolveVisualRoomBackground(assets.backgrounds, roomId, VISUAL_ROOMS[roomId].version),
                 cast,
                 roles,
                 previous: previous?.plan,

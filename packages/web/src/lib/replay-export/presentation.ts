@@ -1,4 +1,5 @@
 import type { ProductionFrameRange } from "@influence/engine/production-moments/settings";
+import { werewolfThoughtRetainsScene } from "@influence/engine/production-moments/framing-dependencies";
 import {werewolfPortraitRoom, werewolfBackdrop} from "../../components/games/werewolf/werewolf-room-presentation";
 import {influenceRoomBackground} from "../../app/games/[slug]/components/influence-rooms";
 import type {ExportCue, ExportPicture} from "./cues";
@@ -41,7 +42,7 @@ export function thinkingPicture(cue: ExportCue, actorId = cue.speech?.speakerId)
       avatarUrl:actor.avatarUrl,fullBodyReferenceUrl:actor.fullBodyReferenceUrl,
       personaKey:actor.personaKey,headRectangle:actor.headRectangle}, roleLabel:picture.cue.moment.snapshot.audience === "omniscient" ? actor.role ?? undefined : undefined,
       // Ballots use the voting set even when their accepted action has village imagery.
-      scene:picture.cue.ballot ? null : picture.scene,sourceElapsedMs,backgroundUrl:werewolfBackdrop(picture.cue),ballotFraming:Boolean(picture.cue.ballot),
+      scene:picture.cue.ballot || !werewolfThoughtRetainsScene(picture.cue.moment.entry) ? null : picture.scene,sourceElapsedMs,backgroundUrl:werewolfBackdrop(picture.cue),ballotFraming:Boolean(picture.cue.ballot),
       ...(!picture.scene && room && {room:{number:room.roomNumber,label:room.roomLabel,players:room.participants,backgroundUrl:werewolfBackdrop(picture.cue),floorPerspective:true}})};
   }
   if (picture.kind !== "influence") throw new Error("This presentation cannot own a thought");
