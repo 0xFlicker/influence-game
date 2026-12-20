@@ -1546,6 +1546,12 @@ export async function runAudioTrack(
             && error.dispatched === false;
           const isUnbilledFailure = isRateLimit429 || isUnbilledPreDispatchAuth;
           const canRetryRateLimit = isRateLimit429 && rateLimitRetries < maxRateLimitRetries;
+          const canRetryPreDispatchAuth =
+            isUnbilledPreDispatchAuth
+            && error instanceof AudioProviderFailure
+            && error.retryable
+            && rateLimitRetries < maxRateLimitRetries;
+          const canRetryUnbilled = canRetryRateLimit || canRetryPreDispatchAuth;
           const canFallbackFlex429ToStandard =
             isRateLimit429
             && !canRetryRateLimit
@@ -1554,11 +1560,11 @@ export async function runAudioTrack(
             && geminiTier === "flex"
             && attempt < 2;
           const canRetryOther =
-            !isRateLimit429
+            !isUnbilledFailure
             && error instanceof AudioProviderFailure
             && error.retryable
             && attempt < 2;
-          const canRetry = canRetryRateLimit || canFallbackFlex429ToStandard || canRetryOther;
+          const canRetry = canRetryUnbilled || canFallbackFlex429ToStandard || canRetryOther;
           const errMessage = error instanceof Error ? error.message : "Audio generation failed";
           await db.transaction(async tx => {
             await fence(tx, true);
@@ -1578,11 +1584,11 @@ export async function runAudioTrack(
             }
             await tx.update(clips).set({
               status: canRetry ? "pending" : "failed",
-              ...(canRetryRateLimit
+              ...(canRetryUnbilled
                 ? { attempts: attempt, rateLimitRetries: rateLimitRetries + 1 }
                 : canFallbackFlex429ToStandard
                   ? { attempts: 2, rateLimitRetries: 0 }
-                  : isRateLimit429
+                  : isUnbilledFailure
                     ? { attempts: attempt }
                     : {}),
               error: errMessage,
@@ -1610,8 +1616,8 @@ export async function runAudioTrack(
             continue;
           }
           const retryAfterMs = error instanceof AudioProviderFailure ? error.retryAfterMs : undefined;
-          const delayMs = backoffFor(canRetryRateLimit ? rateLimitRetries : attempt, clipProvider, retryAfterMs);
-          if (canRetryRateLimit) {
+          const delayMs = backoffFor(canRetryUnbilled ? rateLimitRetries : attempt, clipProvider, retryAfterMs);
+          if (canRetryUnbilled) {
             rateLimitRetries++;
           } else {
             attempt++;

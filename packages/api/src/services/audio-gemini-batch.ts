@@ -335,7 +335,13 @@ export function createGeminiBatchClient(
         throw error;
       }
       if (!res.ok) {
-        const bodyText = (await res.text()).slice(0, 4000);
+        let bodyText = "";
+        let bodyReadError: string | undefined;
+        try {
+          bodyText = (await res.text()).slice(0, 4000);
+        } catch (readErr) {
+          bodyReadError = readErr instanceof Error ? readErr.message : String(readErr);
+        }
         const retryAfterMs = res.status === 429 || res.status === 503 ? parseRetryAfterMs(res, bodyText) : undefined;
         const detail = extractAudioProviderErrorDetail(bodyText);
         throw new AudioProviderFailure(
@@ -343,7 +349,13 @@ export function createGeminiBatchClient(
             ? `Gemini batch creation failed (${res.status}): ${detail}`
             : `Gemini batch creation failed (${res.status})`,
           res.status === 429 || res.status >= 500,
-          { provider: "google", mode: "batch", status: res.status, response: bodyText },
+          {
+            provider: "google",
+            mode: "batch",
+            status: res.status,
+            response: bodyText,
+            ...(bodyReadError ? { bodyReadError } : {}),
+          },
           { status: res.status, retryAfterMs, ...(res.status === 401 ? { dispatched: false } : {}) },
         );
       }

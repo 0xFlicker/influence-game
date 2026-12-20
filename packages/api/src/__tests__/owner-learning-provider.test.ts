@@ -790,4 +790,51 @@ describe("owner learning provider", () => {
       if (prevSecret === undefined) delete process.env.AWS_SECRET_ACCESS_KEY; else process.env.AWS_SECRET_ACCESS_KEY = prevSecret;
     }
   });
+
+  test("reconciles an unsent dispatch intent if cancellation arrives while onDispatchIntent is persisting", async () => {
+    const controller = new AbortController();
+    let releaseDispatchWrite!: () => void;
+    const dispatchWriteGate = new Promise<void>((resolve) => { releaseDispatchWrite = resolve; });
+    let rawCalls = 0;
+    const terminalOutcomes: Array<{ transportOrdinal: number; httpStatus: number }> = [];
+
+    const provider = createOwnerLearningOpenAIProvider({
+      apiKey: "sk-test-cancel-during-intent",
+      fetch: async () => {
+        rawCalls += 1;
+        return new Response("{}", { status: 200 });
+      },
+      wait: async () => undefined,
+    });
+
+    const invokePromise = provider.invoke({
+      input: { instructions: "Review.", games: [{ gameId: "game-1" }] },
+      responseSchema: { type: "object", additionalProperties: false },
+      serviceTier: "auto",
+      signal: controller.signal,
+      observer: {
+        async onDispatchIntent() {
+          await dispatchWriteGate;
+        },
+        async onTerminalOutcome(event) {
+          terminalOutcomes.push({ transportOrdinal: event.transportOrdinal, httpStatus: event.httpStatus });
+        },
+      },
+      resumeTransport: {
+        flex429Count: 0,
+        nextTransportOrdinal: 1,
+        nextTier: "auto",
+        initialBackoffMs: 0,
+      },
+    });
+
+    // Wait a tick for onDispatchIntent to start, abort while the DB write is pending, then release it.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    controller.abort(new Error("SIGTERM"));
+    releaseDispatchWrite();
+
+    await expect(invokePromise).rejects.toThrow();
+    expect(rawCalls).toBe(0);
+    expect(terminalOutcomes).toEqual([{ transportOrdinal: 1, httpStatus: 0 }]);
+  });
 });

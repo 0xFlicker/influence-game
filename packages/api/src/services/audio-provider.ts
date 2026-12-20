@@ -482,7 +482,13 @@ export const generateGeminiAudio: AudioProvider = async (recipe, signal, options
     status: response.status,
   };
   if (!response.ok) {
-    const bodyText = (await response.text()).slice(0, 8000);
+    let bodyText = "";
+    let bodyReadError: string | undefined;
+    try {
+      bodyText = (await response.text()).slice(0, 8000);
+    } catch (readErr) {
+      bodyReadError = readErr instanceof Error ? readErr.message : String(readErr);
+    }
     const retryAfterMs = response.status === 429 || response.status === 503
       ? parseRetryAfterMs(response, bodyText)
       : undefined;
@@ -490,7 +496,12 @@ export const generateGeminiAudio: AudioProvider = async (recipe, signal, options
     throw new AudioProviderFailure(
       detail ? `Gemini audio request failed (${response.status}): ${detail}` : `Gemini audio request failed (${response.status})`,
       response.status === 429 || response.status >= 500,
-      { ...baseEvidence, response: bodyText, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) },
+      {
+        ...baseEvidence,
+        response: bodyText,
+        ...(bodyReadError ? { bodyReadError } : {}),
+        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      },
       { status: response.status, retryAfterMs, ...(response.status === 401 ? { dispatched: false } : {}) },
     );
   }

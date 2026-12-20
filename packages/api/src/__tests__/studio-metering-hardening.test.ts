@@ -4083,4 +4083,79 @@ describe("Pass A metering, render retry, sparse audio, and retake hardening", ()
     expect(mysteryPub?.clips.find(c => c.momentId === canonicalMomentId)?.versionId).toBe(mysteryV2.versionId);
     expect(omniPub?.clips.find(c => c.momentId === canonicalMomentId)?.versionId).toBe(omniBaseline.versionId);
   });
+
+  test("PR #593 F-002: retake undispatched auth failures do not consume synthesis attempts across retries or worker restart", async () => {
+    const { gameId } = await seedCompletedInfluenceGame(db, "retake-wif-undispatched-auth");
+    const source = await readAudioSource(db, gameId);
+    const momentId = source.lines[0]!.momentId;
+
+    const retake = await enqueueAudioClipRetake(
+      db,
+      gameId,
+      "producer-user",
+      {
+        requestId: "retake-wif-undispatched-1",
+        momentIds: [momentId],
+        autoActivate: true,
+        direction: { style: "calm" },
+      },
+      { isProducer: true },
+    );
+
+    // Run 1: 2 undispatched auth failures followed by an abort before transmission -> worker restarts cleanly.
+    const abortCtrl = new AbortController();
+    let run1Calls = 0;
+    const firstOutcome = await runAudioClipRetakeJob(db, {
+      onlyJobId: retake.jobId,
+      signal: abortCtrl.signal,
+      backoffMs: () => 0,
+      provider: async () => {
+        run1Calls += 1;
+        if (run1Calls <= 2) {
+          throw new AudioProviderFailure("Gemini auth failed before dispatch", true, { stage: "auth" }, { dispatched: false });
+        }
+        abortCtrl.abort(new Error("SIGTERM during auth refresh"));
+        throw new AudioProviderFailure("Gemini auth aborted before dispatch", true, { stage: "auth" }, { dispatched: false });
+      },
+    });
+    expect(firstOutcome).toBe("interrupted");
+    expect(run1Calls).toBe(3);
+
+    // Run 2 (post-restart): all 3 synthesis attempts must STILL be available (2 dispatched 503s + 1 final success).
+    let run2Calls = 0;
+    const secondOutcome = await runAudioClipRetakeJob(db, {
+      onlyJobId: retake.jobId,
+      backoffMs: () => 0,
+      provider: async () => {
+        run2Calls += 1;
+        if (run2Calls <= 2) {
+          throw new AudioProviderFailure("Transient provider 503", true, { status: 503 }, { status: 503 });
+        }
+        return {
+          bytes: Buffer.concat([FAKE_MP3, Buffer.from("retake-after-wif-recovery")]),
+          durationMs: 1_500,
+          evidence: { provider: "google" },
+        };
+      },
+    });
+    expect(secondOutcome).toBe("processed");
+    expect(run2Calls).toBe(3);
+
+    const [finalJob] = await db
+      .select()
+      .from(schema.audioClipRetakeJobs)
+      .where(eq(schema.audioClipRetakeJobs.id, retake.jobId));
+    expect(finalJob?.status).toBe("ready");
+    expect(finalJob?.completedCount).toBe(1);
+    const attemptRows = await db
+      .select()
+      .from(schema.gameAudioAttempts)
+      .where(eq(schema.gameAudioAttempts.leaseId, retake.jobId));
+    const unbilledFailed = attemptRows.filter((r) => r.status === "failed" && r.billableCharacters === 0 && r.costMicrousd === 0);
+    const billedFailed = attemptRows.filter((r) => r.status === "failed" && r.billableCharacters > 0);
+    const succeeded = attemptRows.filter((r) => r.status === "succeeded");
+    expect(unbilledFailed).toHaveLength(2);
+    expect(billedFailed).toHaveLength(2);
+    expect(succeeded).toHaveLength(1);
+  });
 });

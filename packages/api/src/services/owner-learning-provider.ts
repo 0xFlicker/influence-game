@@ -184,13 +184,34 @@ export function createOwnerLearningOpenAIProvider(options: {
           throw attemptPersistenceError;
         }
       };
+      const abortedSignal = (input: string | URL | Request, init?: RequestInit): AbortSignal | null => {
+        if (request.signal?.aborted) return request.signal;
+        if (init?.signal?.aborted) return init.signal;
+        if (input instanceof Request && input.signal?.aborted) return input.signal;
+        return null;
+      };
       const dispatchAwareRawFetch: ProviderFetch = async (input, init) => {
-        init?.signal?.throwIfAborted();
-        if (input instanceof Request) input.signal?.throwIfAborted();
+        abortedSignal(input, init)?.throwIfAborted();
         if (pendingDispatchIntent !== null) {
           const event = pendingDispatchIntent;
           pendingDispatchIntent = null;
           await flushDispatchIntent(event);
+        }
+        const postFlushAbort = abortedSignal(input, init);
+        if (postFlushAbort) {
+          if (lastFlushedDispatchIntent !== null) {
+            const completedAtMs = (options.now?.() ?? new Date()).getTime();
+            const flushed = lastFlushedDispatchIntent;
+            lastFlushedDispatchIntent = null;
+            await durableObserver.onTerminalOutcome({
+              transportOrdinal: flushed.transportOrdinal,
+              attemptedTier: flushed.attemptedTier,
+              httpStatus: 0,
+              completedAtMs,
+              latencyMs: Math.max(0, completedAtMs - flushed.dispatchedAtMs),
+            });
+          }
+          postFlushAbort.throwIfAborted();
         }
         lastDispatchedStatus = null;
         const response = await rawFetch(input, init);

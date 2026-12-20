@@ -1304,9 +1304,13 @@ test("mixed backfill finishes xAI clips when Google is deferred on 429, and flex
 test("pre-dispatch Gemini WIF audio auth failures do not trigger onDispatchStart or bill synthesis allowances", async () => {
   const prevAud = process.env.GEMINI_WIF_AUDIENCE;
   const prevProj = process.env.GEMINI_WIF_PROJECT_ID;
+  const prevSaEmail = process.env.GEMINI_WIF_SERVICE_ACCOUNT_EMAIL;
   const prevAccess = process.env.AWS_ACCESS_KEY_ID;
   const prevSecret = process.env.AWS_SECRET_ACCESS_KEY;
+  const prevApiKey = process.env.GEMINI_API_KEY;
   const prevFetch = globalThis.fetch;
+  delete process.env.GEMINI_WIF_SERVICE_ACCOUNT_EMAIL;
+  delete process.env.GEMINI_API_KEY;
   process.env.GEMINI_WIF_AUDIENCE = "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/a";
   process.env.GEMINI_WIF_PROJECT_ID = "proj-audio-test";
   process.env.AWS_ACCESS_KEY_ID = "ASIATEST";
@@ -1376,37 +1380,67 @@ test("pre-dispatch Gemini WIF audio auth failures do not trigger onDispatchStart
     let calls = 0;
     await runAudioTrack(db, async () => {
       calls += 1;
-      if (calls === 1) {
+      if (calls <= 3) {
         throw new AudioProviderFailure("Gemini audio authentication failed before dispatch", true, { stage: "auth" }, { dispatched: false });
       }
       const mp3 = await transcodeAudioToMp3(synthWavBytes(), "audio/wav", 24000);
       return { bytes: mp3, durationMs: 250, evidence: { provider: "google" } };
-    }, undefined, track!.id);
+    }, undefined, track!.id, { backoffMs: () => 0 });
 
+    // 3 undispatched auth failures + 1 transmitted success must not exhaust the 3-attempt synthesis budget.
     const attemptRows = await db.select().from(schema.gameAudioAttempts).where(eq(schema.gameAudioAttempts.clipId, clip!.id));
-    expect(attemptRows).toHaveLength(2);
-    const failedAuthAttempt = attemptRows.find((r) => r.status === "failed");
-    expect(failedAuthAttempt?.billableCharacters).toBe(0);
-    expect(failedAuthAttempt?.costMicrousd).toBe(0);
+    expect(attemptRows).toHaveLength(4);
+    const failedAuthAttempts = attemptRows.filter((r) => r.status === "failed");
+    expect(failedAuthAttempts).toHaveLength(3);
+    expect(failedAuthAttempts.every((r) => r.billableCharacters === 0 && r.costMicrousd === 0)).toBe(true);
+    const [finalClip] = await db.select().from(schema.gameAudioClips).where(eq(schema.gameAudioClips.id, clip!.id));
+    expect(finalClip?.attempts).toBe(1);
     const [finalTrack] = await db.select().from(schema.gameAudioTracks).where(eq(schema.gameAudioTracks.id, track!.id));
     expect(finalTrack?.status).toBe("ready");
+
+    // Broken 401 body stream on generateGeminiAudio must still report status=401, retryable=false, dispatched=false.
+    process.env.GEMINI_API_KEY = "provider-free-broken-401-key";
+    delete process.env.GEMINI_WIF_AUDIENCE;
+    delete process.env.GEMINI_WIF_PROJECT_ID;
+    const broken401Stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(new Error("stream reset after 401 headers"));
+      },
+    });
+    let broken401Err: unknown;
+    try {
+      await generateGeminiAudio(recipe, undefined, {
+        geminiServiceTier: "flex",
+        fetchImpl: (async () => new Response(broken401Stream, { status: 401 })) as unknown as typeof fetch,
+      });
+    } catch (error) {
+      broken401Err = error;
+    }
+    expect(broken401Err).toBeInstanceOf(AudioProviderFailure);
+    expect((broken401Err as AudioProviderFailure).status).toBe(401);
+    expect((broken401Err as AudioProviderFailure).retryable).toBe(false);
+    expect((broken401Err as AudioProviderFailure).dispatched).toBe(false);
   } finally {
     globalThis.fetch = prevFetch;
     resetAwsOidcTokenCacheForTests();
     if (prevAud === undefined) delete process.env.GEMINI_WIF_AUDIENCE; else process.env.GEMINI_WIF_AUDIENCE = prevAud;
     if (prevProj === undefined) delete process.env.GEMINI_WIF_PROJECT_ID; else process.env.GEMINI_WIF_PROJECT_ID = prevProj;
+    if (prevSaEmail === undefined) delete process.env.GEMINI_WIF_SERVICE_ACCOUNT_EMAIL; else process.env.GEMINI_WIF_SERVICE_ACCOUNT_EMAIL = prevSaEmail;
     if (prevAccess === undefined) delete process.env.AWS_ACCESS_KEY_ID; else process.env.AWS_ACCESS_KEY_ID = prevAccess;
     if (prevSecret === undefined) delete process.env.AWS_SECRET_ACCESS_KEY; else process.env.AWS_SECRET_ACCESS_KEY = prevSecret;
+    if (prevApiKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = prevApiKey;
   }
 });
 
 test("Gemini batch createBatch tracks authenticated dispatch and releases reservations on pre-dispatch WIF failure or abort", async () => {
   const prevAud = process.env.GEMINI_WIF_AUDIENCE;
   const prevProj = process.env.GEMINI_WIF_PROJECT_ID;
+  const prevSaEmail = process.env.GEMINI_WIF_SERVICE_ACCOUNT_EMAIL;
   const prevAccess = process.env.AWS_ACCESS_KEY_ID;
   const prevSecret = process.env.AWS_SECRET_ACCESS_KEY;
   const prevApiKey = process.env.GEMINI_API_KEY;
   const prevFetch = globalThis.fetch;
+  delete process.env.GEMINI_WIF_SERVICE_ACCOUNT_EMAIL;
   delete process.env.GEMINI_API_KEY;
   process.env.GEMINI_WIF_AUDIENCE = "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/a";
   process.env.GEMINI_WIF_PROJECT_ID = "proj-batch-test";
@@ -1647,21 +1681,165 @@ test("Gemini batch createBatch tracks authenticated dispatch and releases reserv
     expect(attemptRows).toHaveLength(2);
     expect(attemptRows.every((r) => r.status === "failed" && r.billableCharacters === 0 && r.costMicrousd === 0)).toBe(true);
 
-    // Pass 3: WIF token refresh succeeds -> createBatch transmits cleanly and records batch state.
+    // Pass 3: WIF token refresh succeeds, then real client receives HTTP 401 and SIGTERM fires during
+    // post-401 refresh -> confirmed uncreated rejection: releases reservation, 0 attempts consumed, 0 billing.
+    const post401Abort = new AbortController();
+    let post401StsCalls = 0;
+    globalThis.fetch = Object.assign(
+      async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("sts.") && url.includes("amazonaws.com")) {
+          post401StsCalls += 1;
+          if (post401StsCalls === 2) {
+            post401Abort.abort(new Error("SIGTERM during 401 refresh"));
+          }
+          return new Response(awsStsOkXml, { status: 200 });
+        }
+        return new Response(googleStsOkJson(`gcp-post401-${post401StsCalls}`), { status: 200 });
+      },
+      { preconnect: prevFetch.preconnect },
+    );
+    let post401CreateCalls = 0;
+    const post401BatchClient = createGeminiBatchClient(undefined, (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/upload/v1beta/files")) {
+        return new Response("", { status: 200, headers: { "x-goog-upload-url": "https://upload.example.test/session-401" } });
+      }
+      if (url === "https://upload.example.test/session-401") {
+        return new Response(JSON.stringify({ file: { name: "files/wif-uploaded-401" } }), { status: 200 });
+      }
+      if (url.includes(":batchGenerateContent")) {
+        post401CreateCalls += 1;
+        return new Response(JSON.stringify({ error: { status: "UNAUTHENTICATED" } }), { status: 401 });
+      }
+      throw new Error(`Unexpected Gemini URL: ${url}`);
+    }) as unknown as typeof fetch);
+    resetAwsOidcTokenCacheForTests();
+    const post401AbortResult = await runAudioTrack(db, undefined, post401Abort.signal, track!.id, { batchClient: post401BatchClient });
+    expect(post401AbortResult).toBe(false);
+    expect(post401CreateCalls).toBe(1);
+    [trackRow] = await db.select().from(schema.gameAudioTracks).where(eq(schema.gameAudioTracks.id, track!.id));
+    expect(trackRow!.status).toBe("queued");
+    expect(trackRow!.reservedCharacters).toBe(0);
+    expect(trackRow!.geminiBatchState).toBeNull();
+    [clipRow] = await db.select().from(schema.gameAudioClips).where(eq(schema.gameAudioClips.id, clip!.id));
+    expect(clipRow!.status).toBe("pending");
+    expect(clipRow!.attempts).toBe(0);
+    attemptRows = await db.select().from(schema.gameAudioAttempts).where(eq(schema.gameAudioAttempts.clipId, clip!.id));
+    expect(attemptRows).toHaveLength(3);
+    expect(attemptRows.every((r) => r.status === "failed" && r.billableCharacters === 0 && r.costMicrousd === 0)).toBe(true);
+
+    // Pass 4: Real client aborts INSIDE the authenticated batchGenerateContent fetch ->
+    // proves onDispatchStart fired before transmission, so attempt=1 and reservation=chars are retained!
+    const inFlightAbort = new AbortController();
+    let inFlightOnDispatchCalls = 0;
+    let inFlightCreateCalls = 0;
+    globalThis.fetch = Object.assign(
+      async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("sts.") && url.includes("amazonaws.com")) {
+          return new Response(awsStsOkXml, { status: 200 });
+        }
+        return new Response(googleStsOkJson("gcp-inflight-token"), { status: 200 });
+      },
+      { preconnect: prevFetch.preconnect },
+    );
+    const rawInFlightClient = createGeminiBatchClient(undefined, (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/upload/v1beta/files")) {
+        return new Response("", { status: 200, headers: { "x-goog-upload-url": "https://upload.example.test/session-inflight" } });
+      }
+      if (url === "https://upload.example.test/session-inflight") {
+        return new Response(JSON.stringify({ file: { name: "files/wif-uploaded-inflight" } }), { status: 200 });
+      }
+      if (url.includes(":batchGenerateContent")) {
+        inFlightCreateCalls += 1;
+        // onDispatchStart must already have fired BEFORE fetchImpl executes.
+        expect(inFlightOnDispatchCalls).toBe(1);
+        inFlightAbort.abort(new Error("SIGTERM mid-batchGenerateContent"));
+        throw new Error("aborted in-flight batchGenerateContent");
+      }
+      throw new Error(`Unexpected Gemini URL: ${url}`);
+    }) as unknown as typeof fetch);
+    const spyInFlightClient: GeminiBatchClient = {
+      reportsCreateBatchDispatch: rawInFlightClient.reportsCreateBatchDispatch,
+      uploadJsonl: (...args) => rawInFlightClient.uploadJsonl(...args),
+      createBatch: (input, signal, opts) =>
+        rawInFlightClient.createBatch(input, signal, {
+          onDispatchStart: () => {
+            inFlightOnDispatchCalls += 1;
+            opts?.onDispatchStart?.();
+          },
+        }),
+      getBatch: (...args) => rawInFlightClient.getBatch(...args),
+      downloadFile: (...args) => rawInFlightClient.downloadFile(...args),
+    };
+    resetAwsOidcTokenCacheForTests();
+    const inFlightResult = await runAudioTrack(db, undefined, inFlightAbort.signal, track!.id, { batchClient: spyInFlightClient });
+    expect(inFlightResult).toBe(false);
+    expect(inFlightCreateCalls).toBe(1);
+    expect(inFlightOnDispatchCalls).toBe(1);
+    [trackRow] = await db.select().from(schema.gameAudioTracks).where(eq(schema.gameAudioTracks.id, track!.id));
+    expect(trackRow!.status).toBe("queued");
+    expect(trackRow!.reservedCharacters).toBe(chars);
+    expect(trackRow!.geminiBatchState).toBeNull();
+    [clipRow] = await db.select().from(schema.gameAudioClips).where(eq(schema.gameAudioClips.id, clip!.id));
+    expect(clipRow!.status).toBe("pending");
+    expect(clipRow!.attempts).toBe(1);
+    attemptRows = await db.select().from(schema.gameAudioAttempts).where(eq(schema.gameAudioAttempts.clipId, clip!.id));
+    expect(attemptRows).toHaveLength(4);
+    expect(attemptRows.filter((r) => r.billableCharacters === chars)).toHaveLength(1);
+
+    // Unit: broken 401 response stream on createBatch still preserves status=401, retryable=false, dispatched=false.
+    const brokenBatch401Client = createGeminiBatchClient("explicit-test-key", (async () => new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.error(new Error("broken 401 body stream"));
+        },
+      }),
+      { status: 401 },
+    )) as unknown as typeof fetch);
+    let brokenBatch401Err: unknown;
+    try {
+      await brokenBatch401Client.createBatch({
+        model: "gemini-3.8-flash-tts",
+        inputFileName: "files/in-broken-401",
+        displayName: "batch-broken-401",
+      });
+    } catch (error) {
+      brokenBatch401Err = error;
+    }
+    expect(brokenBatch401Err).toBeInstanceOf(AudioProviderFailure);
+    expect((brokenBatch401Err as AudioProviderFailure).status).toBe(401);
+    expect((brokenBatch401Err as AudioProviderFailure).retryable).toBe(false);
+    expect((brokenBatch401Err as AudioProviderFailure).dispatched).toBe(false);
+
+    // Pass 5: WIF token refresh succeeds -> createBatch transmits cleanly and records batch state.
     resetAwsOidcTokenCacheForTests();
     stsMode = "ok";
     wifPhase = "ok";
+    globalThis.fetch = Object.assign(
+      async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("sts.") && url.includes("amazonaws.com")) {
+          return new Response(awsStsOkXml, { status: 200 });
+        }
+        return new Response(googleStsOkJson("gcp-token-ok"), { status: 200 });
+      },
+      { preconnect: prevFetch.preconnect },
+    );
     await runAudioTrack(db, undefined, undefined, track!.id, { batchClient: realWifBatchClient, batchPollDelaySeconds: () => 0 });
     expect(batchCreateFetchCalls).toBe(1);
     [trackRow] = await db.select().from(schema.gameAudioTracks).where(eq(schema.gameAudioTracks.id, track!.id));
     expect(trackRow!.status).toBe("queued");
-    expect(trackRow!.reservedCharacters).toBe(chars);
+    expect(trackRow!.reservedCharacters).toBe(chars * 2);
     expect(trackRow!.geminiBatchState?.jobName).toBe("batches/wif-batch-ok-1");
   } finally {
     globalThis.fetch = prevFetch;
     resetAwsOidcTokenCacheForTests();
     if (prevAud === undefined) delete process.env.GEMINI_WIF_AUDIENCE; else process.env.GEMINI_WIF_AUDIENCE = prevAud;
     if (prevProj === undefined) delete process.env.GEMINI_WIF_PROJECT_ID; else process.env.GEMINI_WIF_PROJECT_ID = prevProj;
+    if (prevSaEmail === undefined) delete process.env.GEMINI_WIF_SERVICE_ACCOUNT_EMAIL; else process.env.GEMINI_WIF_SERVICE_ACCOUNT_EMAIL = prevSaEmail;
     if (prevAccess === undefined) delete process.env.AWS_ACCESS_KEY_ID; else process.env.AWS_ACCESS_KEY_ID = prevAccess;
     if (prevSecret === undefined) delete process.env.AWS_SECRET_ACCESS_KEY; else process.env.AWS_SECRET_ACCESS_KEY = prevSecret;
     if (prevApiKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = prevApiKey;
