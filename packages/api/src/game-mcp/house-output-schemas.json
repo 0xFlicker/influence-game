@@ -13399,40 +13399,14 @@
           "games": {
             "type": "array",
             "items": {
-              "type": "object",
-              "properties": {
-                "gameKind": {
-                  "$ref": "#/definitions/HouseGameKind"
-                },
-                "status": {
-                  "$ref": "#/definitions/GameStatus"
-                },
-                "createdAt": {
-                  "type": "string"
-                },
-                "href": {
-                  "type": "string"
-                },
-                "title": {
-                  "type": "string"
-                },
-                "id": {
-                  "type": "string"
-                },
-                "slug": {
-                  "type": "string"
-                }
-              },
-              "additionalProperties": false,
-              "required": [
-                "createdAt",
-                "gameKind",
-                "href",
-                "id",
-                "slug",
-                "status"
-              ]
+              "$ref": "#/definitions/HouseCatalogGame"
             }
+          },
+          "nextCursor": {
+            "type": [
+              "null",
+              "string"
+            ]
           },
           "followUps": {
             "type": "array",
@@ -13444,6 +13418,7 @@
         "required": [
           "collection",
           "games",
+          "nextCursor",
           "schemaVersion"
         ]
       }
@@ -13763,6 +13738,96 @@
         ],
         "type": "string"
       },
+      "HouseCatalogGame": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "slug": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "gameKind": {
+            "$ref": "#/definitions/HouseGameKind"
+          },
+          "status": {
+            "$ref": "#/definitions/GameStatus"
+          },
+          "createdAt": {
+            "type": "string"
+          },
+          "href": {
+            "type": "string"
+          },
+          "visibility": {
+            "$ref": "#/definitions/HouseGameVisibility"
+          },
+          "trackType": {
+            "$ref": "#/definitions/TrackType"
+          },
+          "seasonId": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "formatManifest": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": {
+                  "enum": [
+                    "even_votes",
+                    "majority_elimination",
+                    "restricted_history",
+                    "safety_bounce",
+                    "save_or_eliminate",
+                    "two_names",
+                    "vote_bomb"
+                  ],
+                  "type": "string"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "modelLabel": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "playerCount": {
+            "type": "number"
+          },
+          "winner": {
+            "type": [
+              "null",
+              "string"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "createdAt",
+          "formatManifest",
+          "gameKind",
+          "href",
+          "id",
+          "modelLabel",
+          "playerCount",
+          "seasonId",
+          "slug",
+          "status",
+          "trackType",
+          "visibility"
+        ]
+      },
       "HouseGameKind": {
         "enum": [
           "influence",
@@ -13777,6 +13842,21 @@
           "in_progress",
           "suspended",
           "waiting"
+        ],
+        "type": "string"
+      },
+      "HouseGameVisibility": {
+        "enum": [
+          "hidden",
+          "public",
+          "unlisted"
+        ],
+        "type": "string"
+      },
+      "TrackType": {
+        "enum": [
+          "custom",
+          "free"
         ],
         "type": "string"
       }
@@ -14266,14 +14346,17 @@
             ]
           },
           "selectable": {
-            "type": "boolean",
-            "const": true
+            "type": "boolean"
+          },
+          "houseOnly": {
+            "type": "boolean"
           }
         },
         "additionalProperties": false,
         "required": [
           "creationHint",
           "description",
+          "houseOnly",
           "key",
           "label",
           "selectable"
@@ -15106,14 +15189,17 @@
             ]
           },
           "selectable": {
-            "type": "boolean",
-            "const": true
+            "type": "boolean"
+          },
+          "houseOnly": {
+            "type": "boolean"
           }
         },
         "additionalProperties": false,
         "required": [
           "creationHint",
           "description",
+          "houseOnly",
           "key",
           "label",
           "selectable"

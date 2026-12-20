@@ -29,6 +29,7 @@ import {
   readHouseGameTitles,
   resolveHouseSpectatorGame,
   type HouseCollection,
+  type HouseGameVisibility,
 } from "../services/house-game-access.js";
 import { storedGameVisibility } from "../services/game-visibility.js";
 import { readHouseGame, readHouseGameThinking, readHouseInspectionResults, type HouseInspectionInput, type HouseThinkingInput } from "../services/house-game-inspection.js";
@@ -65,6 +66,8 @@ import {
 import type {
   CognitiveArtifactActorRole,
   CognitiveArtifactType,
+  GameStatus,
+  TrackType,
 } from "../db/schema.js";
 import { resolveToolHouseVisuals } from "./visual-meta.js";
 import {
@@ -160,6 +163,9 @@ import {
   READ_OWNED_MATCH_NARRATIVE_INPUT_SCHEMA,
   READ_OWNED_MATCH_NARRATIVE_OUTPUT_SCHEMA,
   READ_OWNED_MATCH_NARRATIVE_TOOL,
+  EXPORT_PRODUCER_EVAL_DATASET_DESCRIPTION,
+  EXPORT_PRODUCER_EVAL_DATASET_INPUT_SCHEMA,
+  EXPORT_PRODUCER_EVAL_DATASET_TOOL,
   READ_PRODUCER_GAME_COST_DETAIL_DESCRIPTION,
   READ_PRODUCER_GAME_COST_DETAIL_INPUT_SCHEMA,
   READ_PRODUCER_GAME_COST_DETAIL_TOOL,
@@ -206,6 +212,17 @@ export interface JsonRpcRequest {
   id?: string | number | null;
   method: string;
   params?: unknown;
+}
+
+export const MAX_JSON_RPC_ID_BYTES = 1024;
+
+export function isWithinJsonRpcIdByteLimit(id: unknown): boolean {
+  if (id === undefined || id === null) return true;
+  if (typeof id === "number") return Number.isFinite(id);
+  if (typeof id === "string") {
+    return Buffer.byteLength(JSON.stringify(id), "utf8") <= MAX_JSON_RPC_ID_BYTES;
+  }
+  return false;
 }
 
 export interface JsonRpcResponse {
@@ -260,6 +277,16 @@ export class ProductionGameMcpJsonRpcServer {
     if (request.id === undefined) {
       return null;
     }
+    if (!isWithinJsonRpcIdByteLimit(request.id)) {
+      return {
+        jsonrpc: "2.0",
+        id: null,
+        error: {
+          code: -32600,
+          message: `JSON-RPC id must be null, a finite number, or a string within ${MAX_JSON_RPC_ID_BYTES} bytes`,
+        },
+      };
+    }
 
     try {
       const toolName = request.method === "tools/call"
@@ -276,6 +303,7 @@ export class ProductionGameMcpJsonRpcServer {
         auth,
         eligibility,
         toolName,
+        request.id ?? null,
       );
       if (request.method === "tools/call" && toolName && eligibility) {
         const descriptor = productionGameMcpTools(auth, eligibility).find(tool => tool.name === toolName);
@@ -332,6 +360,7 @@ export class ProductionGameMcpJsonRpcServer {
     auth: GameMcpAuthContext,
     eligibility: GameMcpEligibilitySnapshot | null | undefined,
     toolName: GameMcpToolName | undefined,
+    requestId: string | number | null,
   ): Promise<unknown> {
     const isProducer = hasScope(auth, "producer");
     if (method === "ping") {
@@ -364,7 +393,7 @@ export class ProductionGameMcpJsonRpcServer {
           ] : []),
           ...(isProducer ? [
             "Run agent-operated production through MCP. Studio links are for human review. After publishing scene images, read fresh production moments without the old snapshot, then preview and order the exact intended cut.",
-            "producer allows private diagnostics and Studio source/cut reads. producer:edit saves shared moment tags such as label.smart=true for interesting thinking. producer:render permits ordering, cancelling and retrying private exports, which can incur compute costs. Order exact moment IDs with their source snapshot and presentation settings. Save the job ID for get_production_render and get_production_render_download.",
+            "producer allows private diagnostics and Studio source/cut reads, as well as hidden-game inventory via list_games(collection: \"producer\") and hidden-game read parity on read_game_results and read_season_game_receipts. producer:edit saves shared moment tags such as label.smart=true for interesting thinking. producer:render permits ordering, cancelling and retrying private exports, which can incur compute costs. Order exact moment IDs with their source snapshot and presentation settings. Save the job ID for get_production_render and get_production_render_download.",
           ] : []),
           ...(hasScope(auth, "producer:media") ? [
             "Use read_production_audio to preview and poll recordings, then generate_production_audio with the exact previewHash. Use list_production_scenes, generate_production_image and read_production_scene to queue and inspect an image. Review the image content for the exact version ID before calling publish_production_image. Wait for recordings to be ready before ordering a render. Keep request IDs and inputs fixed on retries.",
@@ -472,6 +501,12 @@ export class ProductionGameMcpJsonRpcServer {
         await this.ensureDatabaseReady?.();
       }
 
+      const activeProducer = hasActiveProducerAccess(auth, eligibility);
+      const effectiveAccess: GameMcpAuthContext =
+        activeProducer || auth.authProfile === "subject"
+          ? auth
+          : { ...auth, authProfile: "subject" };
+
       if (isPuzzlerTool(name)) return (await import("./puzzler-actions")).executePuzzlerTool(this.requireManagementDb(), auth.userId, name, request.arguments);
       if ((editorialToolNames as readonly string[]).includes(name)) {
         const editorialName=name as EditorialToolName;
@@ -486,7 +521,24 @@ export class ProductionGameMcpJsonRpcServer {
         try {
           validateHouseInput(name,request.arguments ?? {});
           let value:unknown;
-          if(name === "list_games") value=await this.readModel.listGames(auth,optionalNumber(args,"limit"),args.collection as HouseCollection|undefined,args.gameKind as "influence"|"werewolf"|undefined);
+          if(name === "list_games") {
+            value = await this.readModel.listGames(
+              effectiveAccess,
+              optionalNumber(args, "limit"),
+              args.collection as HouseCollection | undefined,
+              args.gameKind as "influence" | "werewolf" | undefined,
+              {
+                cursor: optionalString(args, "cursor"),
+                status: optionalString(args, "status") as GameStatus | undefined,
+                seasonId: optionalString(args, "seasonId"),
+                trackType: optionalString(args, "trackType") as TrackType | undefined,
+                formatId: optionalString(args, "formatId"),
+                visibility: optionalString(args, "visibility") as HouseGameVisibility | undefined,
+                createdAfter: optionalString(args, "createdAfter"),
+                createdBefore: optionalString(args, "createdBefore"),
+              },
+            );
+          }
           else if(name === "read_game") value=await readHouseGame(this.requireManagementDb(),args as unknown as HouseInspectionInput);
           else if(name === "read_game_thinking") {
             const verifyLiveProducerRole = hasScope(auth, "producer");
@@ -504,12 +556,12 @@ export class ProductionGameMcpJsonRpcServer {
             value = await readHouseCuts(this.requireManagementDb(), requiredString(args,"gameIdOrSlug"), optionalString(args,"audience"));
             if (!value) throw new HouseInspectionError("not_accessible", "Game or Cut audience is unavailable");
           }
-          else if(name === "read_game_results") value=await readHouseInspectionResults(this.requireManagementDb(),requiredString(args,"gameIdOrSlug"));
+          else if(name === "read_game_results") value=await readHouseInspectionResults(this.requireManagementDb(),requiredString(args,"gameIdOrSlug"),{includeHidden:activeProducer});
           else if(name === "read_game_retrospective") value=await readHouseGameRetrospective(this.requireManagementDb(),args as unknown as RetrospectiveReadInput);
           else if(name === "resume_game_retrospective") value=await resumeHouseGameRetrospective(this.requireManagementDb(),args as unknown as HouseRetrospectiveResumeInput,auth.userId);
           else if(name === "get_rules") value=getGameMcpRules(args.gameKind as "influence"|"werewolf");
           else if(name === "search_rules") value=searchGameMcpRules({gameKind:args.gameKind as "influence"|"werewolf",query:requiredString(args,"query"),limit:optionalNumber(args,"limit")});
-          else value=listGameMcpArchetypes({includeStrategyHints:optionalBoolean(args,"includeStrategyHints")});
+          else value=listGameMcpArchetypes({includeStrategyHints:optionalBoolean(args,"includeStrategyHints"),includeHouseOnly:optionalBoolean(args,"includeHouseOnly")});
           return houseContent(name,value,name === "read_game_thinking" ? thinkingFollowUp(value as HouseThinkingRead,args as unknown as HouseThinkingInput) : undefined);
         } catch(error) {
           if(error instanceof HouseInspectionError) return houseContent(name,{schemaVersion:1,status:error.code,message:error.message});
@@ -540,6 +592,7 @@ export class ProductionGameMcpJsonRpcServer {
         return content(await this.readModel.readSeasonGameReceipts(
           requiredString(args, "seasonIdOrSlug"),
           requiredString(args, "gameIdOrSlug"),
+          { includeHidden: activeProducer },
         ));
       }
       if (name === "list_agent_games") {
@@ -822,6 +875,10 @@ export class ProductionGameMcpJsonRpcServer {
           requiredString(args, "gameIdOrSlug"),
           auth,
         ));
+      }
+      if (name === EXPORT_PRODUCER_EVAL_DATASET_TOOL) {
+        requireScopes(auth, ["producer"]);
+        return compactContent(await this.readModel.exportProducerEvalDataset(args, auth, { requestId }));
       }
       if (name === "read_producer_season_diagnostics") {
         requireScopes(auth, ["producer"]);
@@ -1132,6 +1189,17 @@ function hasScope(auth: GameMcpAuthContext, scope: McpOAuthScope): boolean {
   return auth.scopes.includes(scope);
 }
 
+function hasActiveProducerAccess(
+  auth: GameMcpAuthContext,
+  eligibility: GameMcpEligibilitySnapshot | null | undefined,
+): boolean {
+  return (
+    hasScope(auth, "producer") &&
+    eligibility?.hasProducerRole === true &&
+    eligibility.clientScopes.includes("producer")
+  );
+}
+
 function canReadGames(auth: GameMcpAuthContext): boolean {
   return hasScope(auth, "games:read") || hasScope(auth, "producer");
 }
@@ -1199,7 +1267,7 @@ function productionGameMcpTools(
     tool({
       name: "list_games",
       title: "Browse House games",
-      description: "Discover Public House games, inspect your created/joined games with collection mine, or request the producer inventory. Unlisted games require a known ID/slug. Discovery excludes ending spoilers.",
+      description: "Discover Public House games, inspect your created/joined games with collection mine, or request the producer inventory. Supports cursor pagination (cursor/nextCursor) and optional status, seasonId, trackType, formatId, visibility, and createdAfter/createdBefore filters. Non-producer collections cannot enumerate hidden or other users' unlisted games and always omit ending spoilers (winner is returned only for collection producer).",
       inputSchema: houseInputSchemas.list_games,
       outputSchema: houseOutputSchemas.list_games,
       scopes: gameReadScopes,
@@ -1236,7 +1304,7 @@ function productionGameMcpTools(
     tool({
       name: "read_game_results",
       title: "Reveal the game outcome",
-      description: "Read validated House outcomes and retrospective progress, including unfinished or paused epilogues. This explicitly reveals the ending.",
+      description: "Read validated House outcomes and retrospective progress, including unfinished or paused epilogues. This explicitly reveals the ending. Active producer scope with current producer role can also inspect hidden ordinary games; non-producer callers remain restricted to Public and known Unlisted games.",
       inputSchema: houseInputSchemas.read_game_results,
       outputSchema: houseOutputSchemas.read_game_results,
       scopes: gameReadScopes, readOnlyHint: true,
@@ -1309,7 +1377,7 @@ function productionGameMcpTools(
     tool({
       name: "read_season_game_receipts",
       title: "See points awarded for a season game",
-      description: "Read public point receipts for one game in a championship season.",
+      description: "Read point receipts for one game in a championship season. Active producer scope with current producer role can also inspect hidden ordinary season games; non-producer callers remain restricted to Public and known Unlisted games.",
       properties: {
         seasonIdOrSlug: { type: "string" },
         gameIdOrSlug: { type: "string" },
@@ -1735,6 +1803,14 @@ function productionGameMcpTools(
       readOnlyHint: true,
     }),
     tool({
+      name: EXPORT_PRODUCER_EVAL_DATASET_TOOL,
+      title: "Export paginated producer evaluation dataset",
+      description: EXPORT_PRODUCER_EVAL_DATASET_DESCRIPTION,
+      inputSchema: EXPORT_PRODUCER_EVAL_DATASET_INPUT_SCHEMA,
+      scopes: ["producer"],
+      readOnlyHint: true,
+    }),
+    tool({
       name: READ_PRODUCER_MATCH_NARRATIVE_TOOL,
       title: "Read the private producer match narrative",
       description: READ_PRODUCER_MATCH_NARRATIVE_DESCRIPTION,
@@ -1935,7 +2011,7 @@ function userAgentReadTools(): GameMcpToolDescriptor[] {
     tool({
       name: "list_archetypes",
       title: "Browse agent archetypes",
-      description: "List valid user-selectable agent archetypes for create_agent and update_agent, with labels and creation hints. Call before choosing or validating an archetype. Requires agents:read. No side effects.",
+      description: "List agent archetypes for create_agent and update_agent, with labels, creation hints, and houseOnly flags. Returns user-selectable archetypes by default; pass includeHouseOnly: true to also include House-only archetypes such as broker. Call before choosing or validating an archetype. Requires agents:read. No side effects.",
       inputSchema: houseInputSchemas.list_archetypes,
       outputSchema: houseOutputSchemas.list_archetypes,
       scopes: ["agents:read"],
@@ -3063,6 +3139,18 @@ function content(value: unknown): { structuredContent: unknown; content: Array<{
       {
         type: "text",
         text: JSON.stringify(value, null, 2),
+      },
+    ],
+  };
+}
+
+function compactContent(value: unknown): { structuredContent: unknown; content: Array<{ type: "text"; text: string }> } {
+  return {
+    structuredContent: value,
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify(value),
       },
     ],
   };

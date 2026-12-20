@@ -6,6 +6,7 @@ import {
   searchGameMcpRules,
 } from "../game-mcp/rules.js";
 import {
+  ALL_AGENT_ARCHETYPE_KEYS,
   USER_SELECTABLE_AGENT_ARCHETYPE_KEYS,
   isUserSelectableAgentArchetype,
 } from "../services/agent-archetypes.js";
@@ -130,14 +131,41 @@ describe("game MCP rules catalog", () => {
     const keys = read.archetypes.map((archetype) => archetype.key);
 
     expect(keys).toEqual(USER_SELECTABLE_AGENT_ARCHETYPE_KEYS);
+    expect(keys).toHaveLength(13);
     expect(keys).not.toContain("broker");
 
     for (const archetype of read.archetypes) {
       expect(archetype.selectable).toBe(true);
+      expect(archetype.houseOnly).toBe(false);
       expect(isUserSelectableAgentArchetype(archetype.key)).toBe(true);
       expect(archetype.creationHint).toBeTruthy();
       expect(archetype.strategyHints?.influence).toBeTruthy();
+      expect(archetype.strategyHints?.werewolf).toBeTruthy();
     }
+
+    const withHouseOnly = listGameMcpArchetypes({
+      includeStrategyHints: true,
+      includeHouseOnly: true,
+    });
+    expect(withHouseOnly.archetypes.map((archetype) => archetype.key)).toEqual(
+      ALL_AGENT_ARCHETYPE_KEYS,
+    );
+    expect(withHouseOnly.archetypes).toHaveLength(14);
+    const broker = withHouseOnly.archetypes.find((archetype) => archetype.key === "broker");
+    expect(broker).toBeDefined();
+    expect(broker?.houseOnly).toBe(true);
+    expect(broker?.selectable).toBe(false);
+    expect(broker?.strategyHints?.influence).toBeTruthy();
+    expect(broker?.strategyHints?.werewolf).toBeTruthy();
+    expect(
+      withHouseOnly.archetypes
+        .filter((archetype) => archetype.key !== "broker")
+        .every((archetype) => archetype.houseOnly === false && archetype.selectable === true),
+    ).toBe(true);
+
+    const withoutHints = listGameMcpArchetypes({ includeHouseOnly: true });
+    expect(withoutHints.archetypes).toHaveLength(14);
+    expect(withoutHints.archetypes.find((archetype) => archetype.key === "broker")?.strategyHints).toBeUndefined();
   });
 
   test("searches structured rules sections", () => {

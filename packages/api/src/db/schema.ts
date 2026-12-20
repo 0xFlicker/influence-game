@@ -805,7 +805,8 @@ export const agentProfiles = pgTable("agent_profiles", {
       'atlas', 'vera', 'finn', 'mira', 'rex',
       'lyra', 'kael', 'echo', 'sage', 'jace',
       'nyx', 'orion', 'zara', 'riven', 'luna',
-      'thane', 'iris', 'cyrus', 'wren', 'dax'
+      'thane', 'iris', 'cyrus', 'wren', 'dax',
+      'rune', 'vex'
     )
   `),
   check("agent_profiles_gender_check", sql`${table.gender} IS NULL OR ${table.gender} IN ('male', 'female', 'non-binary')`),

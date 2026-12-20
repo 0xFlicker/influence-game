@@ -11,7 +11,7 @@ export function storedGameVisibility(config: string) {
 
 /** Unsupported stored data stays inaccessible, including to ordinary operator viewing. */
 export function isViewerGame(game: { id: string; gameKind: string; config: string; hiddenAt?: string | null } | undefined): boolean {
-  if (!game || !isOrdinaryGameKind(game.gameKind) || game.hiddenAt) return false;
+  if (!game || !isOrdinaryGameKind(game.gameKind) || (game.hiddenAt !== null && game.hiddenAt !== undefined)) return false;
   try { storedGameVisibility(game.config); return true; }
   catch (error) { console.error(`[game-visibility] Invalid configuration for ${game.id}:`, error instanceof Error ? error.message : error); return false; }
 }

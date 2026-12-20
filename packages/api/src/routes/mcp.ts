@@ -19,7 +19,9 @@ import {
   resolveMcpOAuthClientScopeEnvelope,
 } from "../services/mcp-oauth.js";
 import {
+  MAX_JSON_RPC_ID_BYTES,
   createProductionGameMcpServer,
+  isWithinJsonRpcIdByteLimit,
   type JsonRpcRequest,
   type JsonRpcResponse,
   type ProductionGameMcpJsonRpcServer,
@@ -519,6 +521,18 @@ function validateJsonRpcRequest(body: unknown):
   if (body.method === undefined && ("result" in body || "error" in body)) {
     return { ok: false, status: 202, reason: "accepted_json_rpc_response" };
   }
+  if (body.id !== undefined && !isWithinJsonRpcIdByteLimit(body.id)) {
+    return {
+      ok: false,
+      status: 400,
+      reason: "invalid_request_id",
+      response: jsonRpcError(
+        null,
+        -32600,
+        `JSON-RPC id must be null, a finite number, or a string within ${MAX_JSON_RPC_ID_BYTES} bytes`,
+      ),
+    };
+  }
   if (body.jsonrpc !== undefined && body.jsonrpc !== "2.0") {
     return {
       ok: false,
@@ -685,9 +699,8 @@ function providerIdHint(c: Context): McpAppProviderId | undefined {
 }
 
 function idForError(id: unknown): string | number | null {
-  return typeof id === "string" || typeof id === "number" || id === null
-    ? id
-    : null;
+  if (id === undefined || !isWithinJsonRpcIdByteLimit(id)) return null;
+  return id as string | number | null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
