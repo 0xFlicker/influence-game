@@ -2129,6 +2129,8 @@ test.describe("format-aware game viewer", () => {
     };
     await verifyPhase();
     await page.reload();
+    await expect(page.locator('[data-format-cue="format_elimination"]')).toBeVisible();
+    await reloadWithoutWatchProgress(page);
     await expect(page.getByRole("region",{name:"Ballot: Atlas",exact:true})).toBeVisible();
     await page.clock.runFor(1500);
     await pauseAutoplay(page,"Pause replay");
@@ -2504,6 +2506,8 @@ test.describe("format-aware game viewer", () => {
     await advanceClockUntilVisible(page, rollCall, "live format roll call");
 
     await page.reload({ waitUntil: "domcontentloaded" });
+    await expect(rollCall).toBeVisible();
+    await reloadWithoutWatchProgress(page, { waitUntil: "domcontentloaded" });
     await expect(
       page.locator(
         '[data-format-cue="safety_bounce_started"]',
@@ -2685,6 +2689,8 @@ test.describe("format-aware game viewer", () => {
     await page.clock.runFor(1250);
     await expect.poll(() => fixture.readCount).toBeGreaterThan(0);
     await page.reload();
+    await expect(chain).toBeVisible();
+    await reloadWithoutWatchProgress(page);
     await expect(page.locator('[data-format-cue="safety_bounce_started"]')).toBeVisible();
     const slider = page.getByRole("slider", {name:"Replay position"});
     await slider.focus();
@@ -3368,4 +3374,34 @@ async function stopLocalFormatViewerHarness(
 async function playbackKey(page: Page, key: string): Promise<void> {
   await page.evaluate(() => { if (document.activeElement instanceof HTMLElement) document.activeElement.blur(); });
   await page.keyboard.press(key);
+}
+
+const watchProgressResetInstalled = new WeakSet<Page>();
+
+/**
+ * Reload as a fresh viewer session by clearing saved watch-resume keys at the
+ * start of the incoming document, after the outgoing page's pagehide flush.
+ */
+async function reloadWithoutWatchProgress(
+  page: Page,
+  options?: Parameters<Page["reload"]>[0],
+): Promise<void> {
+  if (!watchProgressResetInstalled.has(page)) {
+    watchProgressResetInstalled.add(page);
+    await page.addInitScript(() => {
+      if (window.name !== "e2e-clear-watch-progress") return;
+      window.name = "";
+      for (const storage of [window.sessionStorage, window.localStorage]) {
+        for (const key of Object.keys(storage)) {
+          if (key.startsWith("house:watch-session:") || key.startsWith("house:watch-progress:")) {
+            storage.removeItem(key);
+          }
+        }
+      }
+    });
+  }
+  await page.evaluate(() => {
+    window.name = "e2e-clear-watch-progress";
+  });
+  await page.reload(options);
 }

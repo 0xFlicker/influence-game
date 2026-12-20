@@ -97,7 +97,9 @@ function SignupPrompt({ step, siteKey, cancel, finish, target, showSignIn }: {
   showSignIn: boolean;
 }) {
   const availability = useSignupAvailability(step.kind === "availability" ? step.nextAvailableAt : undefined);
-  const [notice, setNotice] = useState(step.kind === "verification" ? step.notice ?? "" : "");
+  const [serverNotice, setServerNotice] = useState(step.kind === "verification" ? step.notice ?? "" : "");
+  const [widgetNotice, setWidgetNotice] = useState("");
+  const notice = widgetNotice || serverNotice;
   const [challenge, setChallenge] = useState(0);
   const [token, setToken] = useState("");
   const [warmState, setWarmState] = useState<"idle" | "warming" | "ready">("idle");
@@ -138,7 +140,7 @@ function SignupPrompt({ step, siteKey, cancel, finish, target, showSignIn }: {
     let removeWidget: (() => void) | undefined;
     let script: HTMLScriptElement | undefined;
     function unavailable() {
-      if (!disposed) setNotice("Verification could not load. Try again.");
+      if (!disposed) setWidgetNotice("Verification could not load. Try again.");
     }
 
     const showWidget = (widget: Turnstile | undefined) => {
@@ -156,7 +158,7 @@ function SignupPrompt({ step, siteKey, cancel, finish, target, showSignIn }: {
         setWarmState("idle");
         setWarmedDbState(null);
         setSubmitting(false);
-        setNotice(message);
+        setWidgetNotice(message);
       };
       try {
         const id = widget.render(container, {
@@ -164,7 +166,9 @@ function SignupPrompt({ step, siteKey, cancel, finish, target, showSignIn }: {
           callback: (value: string) => {
             if (disposed) return;
             setToken(value);
-            setNotice("");
+            // Only clear transient widget errors when Turnstile resolves; preserve
+            // server-returned retry notices (e.g., 503) until the user submits or retries.
+            setWidgetNotice("");
             setWarmState("warming");
             setWarmedDbState(null);
             warmAbortRef.current?.abort();
@@ -188,7 +192,7 @@ function SignupPrompt({ step, siteKey, cancel, finish, target, showSignIn }: {
                   setWarmState("idle");
                   setWarmedDbState(null);
                   setSubmitting(false);
-                  setNotice(
+                  setWidgetNotice(
                     error instanceof Error && error.message
                       ? error.message
                       : "Human verification could not finish. Try again.",
@@ -235,6 +239,8 @@ function SignupPrompt({ step, siteKey, cancel, finish, target, showSignIn }: {
 
   async function submitVerification() {
     if (!token || submitting) return;
+    setServerNotice("");
+    setWidgetNotice("");
     setSubmitting(true);
     try {
       const proof = warmPromiseRef.current ? await warmPromiseRef.current : token;
@@ -283,7 +289,8 @@ function SignupPrompt({ step, siteKey, cancel, finish, target, showSignIn }: {
               setWarmState("idle");
               setWarmedDbState(null);
               setSubmitting(false);
-              setNotice("");
+              setServerNotice("");
+              setWidgetNotice("");
               setChallenge(value => value + 1);
             }}>Try again</button>}
             <button type="button" className="influence-link min-h-10 py-1.5 text-sm" onClick={cancel}>Cancel</button>
