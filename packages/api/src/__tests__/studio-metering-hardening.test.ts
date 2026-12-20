@@ -12,6 +12,7 @@ import { executeProductionMedia } from "../game-mcp/production-media-contracts.j
 import { writeProductionRender } from "../game-mcp/render-order-contracts.js";
 import {
   AudioTrackConflict,
+  preflightSparseAudioGenerate,
   previewAudioTrack,
   queueAudioBackfill,
   queueSparseAudioGenerate,
@@ -22,7 +23,7 @@ import {
 import { AudioProviderFailure } from "../services/audio-provider.js";
 import type { GeminiBatchClient } from "../services/audio-gemini-batch.js";
 import { readAudioPublication } from "../services/audio-publication.js";
-import { audioRecipe, readAudioSource } from "../services/audio-source.js";
+import { audioRecipe, audioSourceHash, readAudioSource } from "../services/audio-source.js";
 import { freezeLiveVoices, previewGameVoices } from "../services/audio-voices.js";
 import {
   GOOGLE_TTS_MODEL,
@@ -61,6 +62,7 @@ import { dispatchRenderJobs } from "../services/render-job-dispatch.js";
 import { setCloudJobTransportForTests } from "../services/cloud-job-dispatcher.js";
 import { controlVisualMedia } from "../services/visual-media-repair.js";
 import { enqueueBatchVisuals, planStudioMedia } from "../services/production-media-planner.js";
+import { readProductionTasks } from "../services/production-tasks.js";
 import { backfillHouseCuts, recoverHouseCuts } from "../services/house-cut-recovery.js";
 import { buildInfluenceProductionSourceSnapshot } from "../services/influence-production-source.js";
 import { freezeProductionSelection } from "../services/production-export-selection.js";
@@ -3016,5 +3018,258 @@ describe("Pass A metering, render retry, sparse audio, and retake hardening", ()
     expect(batchRes.queued).toHaveLength(1);
     expect(batchRes.queued[0]?.sceneId).toBe(visualSceneId2);
     expect(batchRes.skipped.some(s => s.sceneKey === s1Cat!.key && s.code === "already_pending")).toBe(true);
+  });
+
+  test("PR #583 R2 Finding 1: partial sparse audio isolates from inactive failed full backfill, reuses ready clips at zero cost, and publishes cleanly", async () => {
+    const { gameId } = await seedCompletedInfluenceGame(db, "sparse-failed-backfill");
+    const source = await readAudioSource(db, gameId);
+    expect(source.lines.length).toBeGreaterThanOrEqual(3);
+    const [line0, line1, line2] = [source.lines[0]!, source.lines[1]!, source.lines[2]!];
+    const moment0 = line0.productionMomentId ?? line0.momentId;
+    const moment2 = line2.productionMomentId ?? line2.momentId;
+
+    const voices = await previewGameVoices(db, gameId);
+    const voicesPayload = await storeJson(voices);
+    const manifestPayload = await storeJson(source);
+
+    // Seed an inactive failed full backfill track with:
+    // - line0: already ready with a committed version
+    // - line1: unselected failed clip (must NEVER block or bill the new partial track)
+    // - line2: unselected pending clip (requested below)
+    const [failedFullTrack] = await db
+      .insert(schema.gameAudioTracks)
+      .values({
+        gameId,
+        mode: "backfill",
+        coverage: "full",
+        geminiDeliveryMode: "standard",
+        status: "failed",
+        active: false,
+        voices: voicesPayload,
+        manifest: manifestPayload,
+        budgetUsd: 5,
+        throughEventSequence: source.throughEventSequence,
+        readyEventSequence: 0,
+        error: "Prior full backfill failed",
+        createdById: "producer-user",
+      })
+      .returning();
+
+    const makeClipData = async (line: typeof line0) => {
+      const voice = voices[line.speakerId ?? "house"]!;
+      const recipe = audioRecipe(line, voice);
+      return {
+        sourceHash: audioSourceHash(line),
+        recipeHash: sha256StableJson(recipe),
+        recipe: await storeJson(recipe),
+      };
+    };
+    const c0 = await makeClipData(line0);
+    const c1 = await makeClipData(line1);
+    const c2 = await makeClipData(line2);
+
+    const [readyClip] = await db
+      .insert(schema.gameAudioClips)
+      .values({
+        trackId: failedFullTrack!.id,
+        momentId: line0.momentId,
+        sourceHash: c0.sourceHash,
+        recipeHash: c0.recipeHash,
+        recipe: c0.recipe,
+        status: "ready",
+      })
+      .returning();
+    const [readyVersion] = await db
+      .insert(schema.gameAudioVersions)
+      .values({
+        clipId: readyClip!.id,
+        recipeHash: c0.recipeHash,
+        recipe: c0.recipe,
+        costMicrousd: 900,
+        unpriced: false,
+        audio: await storeBinary(FAKE_MP3),
+        durationMs: 1_200,
+        contentType: "audio/mpeg",
+      })
+      .returning();
+    await db
+      .update(schema.gameAudioClips)
+      .set({ activeVersionId: readyVersion!.id })
+      .where(eq(schema.gameAudioClips.id, readyClip!.id));
+
+    await db.insert(schema.gameAudioClips).values([
+      {
+        trackId: failedFullTrack!.id,
+        momentId: line1.momentId,
+        sourceHash: c1.sourceHash,
+        recipeHash: c1.recipeHash,
+        recipe: c1.recipe,
+        status: "failed",
+        error: "Provider 500 on unselected clip",
+      },
+      {
+        trackId: failedFullTrack!.id,
+        momentId: line2.momentId,
+        sourceHash: c2.sourceHash,
+        recipeHash: c2.recipeHash,
+        recipe: c2.recipe,
+        status: "pending",
+      },
+    ]);
+
+    const preflight = await preflightSparseAudioGenerate(db, gameId, "producer-user", {
+      requestId: "sparse-isolate-req-1",
+      coverage: "partial",
+      momentIds: [moment0, moment2],
+      geminiDeliveryMode: "standard",
+      isProducer: true,
+    });
+    expect(preflight.hasExactReplayHold).toBe(false);
+    expect(preflight.requiredRawHoldMillicredits).toBeGreaterThan(0);
+
+    const queued = await queueSparseAudioGenerate(db, gameId, "producer-user", {
+      requestId: "sparse-isolate-req-1",
+      coverage: "partial",
+      momentIds: [moment0, moment2],
+      geminiDeliveryMode: "standard",
+      isProducer: true,
+    });
+    expect(queued.trackId).not.toBe(failedFullTrack!.id);
+    expect(queued.coverage).toBe("partial");
+    expect(queued.reusedClipCount).toBe(1);
+    expect(queued.queuedClipCount).toBe(1);
+    expect(queued.totalClipCount).toBe(2);
+
+    // Exact replay with the same requestId resolves to the newly created active partial track.
+    const replay = await queueSparseAudioGenerate(db, gameId, "producer-user", {
+      requestId: "sparse-isolate-req-1",
+      coverage: "partial",
+      momentIds: [moment0, moment2],
+      geminiDeliveryMode: "standard",
+      isProducer: true,
+    });
+    expect(replay.trackId).toBe(queued.trackId);
+
+    const [failedFullAfter] = await db
+      .select()
+      .from(schema.gameAudioTracks)
+      .where(eq(schema.gameAudioTracks.id, failedFullTrack!.id));
+    expect(failedFullAfter?.active).toBe(false);
+    expect(failedFullAfter?.status).toBe("failed");
+
+    const [partialTrackRow] = await db
+      .select()
+      .from(schema.gameAudioTracks)
+      .where(eq(schema.gameAudioTracks.id, queued.trackId));
+    expect(partialTrackRow?.active).toBe(true);
+    expect(partialTrackRow?.coverage).toBe("partial");
+
+    let synthesizedCount = 0;
+    const processed = await runAudioTrack(
+      db,
+      async (recipe) => {
+        synthesizedCount++;
+        return {
+          bytes: FAKE_MP3,
+          durationMs: 1_500,
+          evidence: {
+            provider: recipe.voice.provider,
+            model: "test-tts",
+            status: 200,
+            requestId: `sparse-iso-${synthesizedCount}`,
+            elapsedMs: 12,
+          },
+        };
+      },
+      undefined,
+      queued.trackId,
+    );
+    expect(processed).toBe(true);
+    // Only line2 was synthesized; line0 was copied at zero cost and unselected failed line1 was untouched.
+    expect(synthesizedCount).toBe(1);
+
+    const pub = await readAudioPublication(db, gameId, "public", false, true);
+    expect(pub?.id).toBe(queued.trackId);
+    expect(pub?.clips.find(clip => clip.momentId === moment0)?.versionId).toBeTruthy();
+    expect(pub?.clips.find(clip => clip.momentId === moment2)?.versionId).toBeTruthy();
+    expect(pub?.clips.find(clip => clip.momentId === (line1.productionMomentId ?? line1.momentId))).toBeUndefined();
+  });
+
+  test("PR #583 R2 Finding 2: readProductionTasks hydrates settled billedMillicredits strictly from credit_ledger_entries", async () => {
+    const { gameId } = await seedCompletedInfluenceGame(db, "tasks-ledger-billing");
+    const makeJob = async (requestKey: string, state: "succeeded" | "rendering", costMicrousd: number) => {
+      const job = await createRenderJob(db, {
+        gameId,
+        userId: "producer-user",
+        requestKey,
+        rendererDigest: WORKER_DIGEST,
+        input: { version: 1, workload: "studio-export", selectionHash: `sel-${requestKey}`, files: [] },
+      });
+      await db
+        .update(schema.renderJobs)
+        .set({ state, costMicrousd, finishedAt: state === "succeeded" ? new Date() : null })
+        .where(eq(schema.renderJobs.id, job.id));
+      return job;
+    };
+
+    // Job A: credit_enforced minimum-billable debit (1,000 mCr billed for 1,000 microusd COGS).
+    const jobEnforcedMin = await makeJob("tasks-ledger-enforced-min", "succeeded", 1_000);
+    await ensureCreditAccount(db, "tasks-enforced-user", { isProducer: false });
+    await db
+      .update(schema.creditAccounts)
+      .set({ grantMillicredits: 50_000 })
+      .where(eq(schema.creditAccounts.userId, "tasks-enforced-user"));
+    await recordDirectLedgerEntry(db, {
+      userId: "tasks-enforced-user",
+      gameId,
+      operationKind: "render_export",
+      targetId: jobEnforcedMin.id,
+      entryType: "debit",
+      providerCostMicrousd: 1_000,
+      billedMillicredits: 1_000,
+      pricingSource: "aws-fargate-s3-2026-12",
+      isProducer: false,
+      preserveExistingBillingMode: true,
+    });
+
+    // Job B: exempt account settlement (0 mCr billed despite 50,000 microusd COGS).
+    const jobExempt = await makeJob("tasks-ledger-exempt", "succeeded", 50_000);
+    await ensureCreditAccount(db, "tasks-exempt-user", { isProducer: false });
+    await db
+      .update(schema.creditAccounts)
+      .set({ billingMode: "exempt" })
+      .where(eq(schema.creditAccounts.userId, "tasks-exempt-user"));
+    await recordDirectLedgerEntry(db, {
+      userId: "tasks-exempt-user",
+      gameId,
+      operationKind: "render_export",
+      targetId: jobExempt.id,
+      entryType: "debit",
+      providerCostMicrousd: 50_000,
+      billedMillicredits: 0,
+      pricingSource: "aws-fargate-s3-2026-12",
+      isProducer: false,
+      preserveExistingBillingMode: true,
+    });
+
+    // Job C: active rendering job with partial costMicrousd but no settled ledger entry yet.
+    const jobUnsettled = await makeJob("tasks-ledger-unsettled", "rendering", 5_000);
+
+    const tasksRes = await readProductionTasks(db, {
+      gameId,
+      status: "all",
+      kinds: ["render_export"],
+      limit: 20,
+    });
+    const byJobId = new Map(tasksRes.tasks.map(t => [t.target.jobId, t]));
+
+    expect(byJobId.get(jobEnforcedMin.id)?.costMicrousd).toBe(1_000);
+    expect(byJobId.get(jobEnforcedMin.id)?.billedMillicredits).toBe(1_000);
+
+    expect(byJobId.get(jobExempt.id)?.costMicrousd).toBe(50_000);
+    expect(byJobId.get(jobExempt.id)?.billedMillicredits).toBe(0);
+
+    expect(byJobId.get(jobUnsettled.id)?.costMicrousd).toBe(5_000);
+    expect(byJobId.get(jobUnsettled.id)?.billedMillicredits).toBeNull();
   });
 });

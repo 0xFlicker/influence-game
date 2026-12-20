@@ -46,6 +46,7 @@ import {
   releaseCreditHold,
   reserveCreditHold,
   settleCreditHold,
+  type CreditMeteringDb,
   type CreditMeteringTx,
 } from "./credit-metering.js";
 import { StudioInputError } from "./production-export-selection.js";
@@ -336,6 +337,38 @@ function buildSparseAudioHoldIdentity(params: {
   };
 }
 
+function selectSparseAudioTargetTrack(
+  existingRows: readonly (typeof tracks.$inferSelect)[],
+  coverage: StudioAudioCoverage,
+): typeof tracks.$inferSelect | null {
+  const activeTrack = existingRows.find(row => row.active) ?? null;
+  if (activeTrack) return activeTrack;
+  // Never reuse an inactive failed/unfinished full backfill track for a partial request:
+  // unselected pending/failed clips on that track would bill against this request's hold
+  // or force failure, and `nextCoverage` would remain `full` with `active: false`.
+  if (coverage === "partial") return null;
+  return existingRows[0] ?? null;
+}
+
+async function assertNoActiveAudioGenerationOnTracks(
+  dbOrTx: CreditMeteringDb,
+  existingRows: readonly (typeof tracks.$inferSelect)[],
+): Promise<void> {
+  const nowMs = Date.now();
+  for (const row of existingRows) {
+    const hasUnexpiredRunningLease =
+      row.status === "running"
+      && row.leaseExpiresAt !== null
+      && row.leaseExpiresAt.getTime() > nowMs;
+    const openTrackHold = await findActiveCreditHoldForTarget(dbOrTx, "audio_track", row.id);
+    if (hasUnexpiredRunningLease || row.status === "queued" || openTrackHold) {
+      throw new AudioTrackConflict(
+        "An audio generation request is already queued or running for this game. Wait for it to finish before queueing additional clips.",
+      );
+    }
+  }
+}
+
 /**
  * Read-only preflight mirroring `queueSparseAudioGenerate`'s exact line selection, replay-key
  * validation, conflict checks, and billable clip quote so combined Studio enqueue rejects
@@ -383,8 +416,9 @@ export async function preflightSparseAudioGenerate(
     throw new AudioTrackConflict("Selective audio generation requires a completed game");
   }
 
-  const targetTrack = existingTracks.find(row => row.active) ?? existingTracks[0] ?? null;
-  const voices = targetTrack ? await readJson(targetTrack.voices) : await previewGameVoices(db, gameId);
+  const targetTrack = selectSparseAudioTargetTrack(existingTracks, options.coverage);
+  const voiceSourceTrack = targetTrack ?? existingTracks[0] ?? null;
+  const voices = voiceSourceTrack ? await readJson(voiceSourceTrack.voices) : await previewGameVoices(db, gameId);
   const targetLines = selectSparseAudioSourceLines(source.lines, options);
   for (const line of targetLines) {
     if (!voices[line.speakerId ?? "house"]) {
@@ -402,20 +436,46 @@ export async function preflightSparseAudioGenerate(
   });
 
   if (!targetTrack) {
-    // Reject if this requestId was already used on a prior track for this game.
-    if (trackHolds.some(hold => identity.reqMatch.test(hold.idempotencyKey))) {
+    // Reject if this requestId was already used on any track for this game (current or legacy key).
+    const hasLegacyHoldMatch = (idempotencyKey: string) =>
+      existingTracks.some((row) => {
+        const k = identity.keysForTrack(row.id);
+        return (
+          idempotencyKey === k.legacy
+          || (idempotencyKey.startsWith(k.legacyPrefix)
+            && /^[0-9a-f]{16}$/.test(idempotencyKey.slice(k.legacyPrefix.length)))
+        );
+      });
+    if (trackHolds.some(hold => identity.reqMatch.test(hold.idempotencyKey) || hasLegacyHoldMatch(hold.idempotencyKey))) {
       throw new AudioTrackConflict("Audio generation requestId was already used for a different operation");
     }
-    const quote = estimateAudioClipsQuote({
-      clips: targetLines.map(line => {
-        const recipe = audioRecipe(line, voices[line.speakerId ?? "house"]!);
-        return {
-          characters: audioCharacters(recipe.synthesisText),
-          provider: recipe.voice.provider,
-          deliveryMode,
-        };
-      }),
-    });
+    await assertNoActiveAudioGenerationOnTracks(db, existingTracks);
+
+    const gameReadyVersions = existingTracks.length > 0
+      ? await db
+          .select({
+            sourceHash: clips.sourceHash,
+            recipeHash: versions.recipeHash,
+          })
+          .from(versions)
+          .innerJoin(clips, eq(clips.id, versions.clipId))
+          .innerJoin(tracks, eq(tracks.id, clips.trackId))
+          .where(eq(tracks.gameId, gameId))
+      : [];
+    const readyPairKeys = new Set(gameReadyVersions.map(row => `${row.sourceHash}:${row.recipeHash}`));
+    const billableLines: Array<{ characters: number; provider: VoiceProvider; deliveryMode: GeminiAudioDeliveryMode }> = [];
+    for (const line of targetLines) {
+      const recipe = audioRecipe(line, voices[line.speakerId ?? "house"]!);
+      const sourceHash = audioSourceHash(line);
+      const recipeHash = sha256StableJson(recipe);
+      if (readyPairKeys.has(`${sourceHash}:${recipeHash}`)) continue;
+      billableLines.push({
+        characters: audioCharacters(recipe.synthesisText),
+        provider: recipe.voice.provider,
+        deliveryMode,
+      });
+    }
+    const quote = estimateAudioClipsQuote({ clips: billableLines });
     return { hasExactReplayHold: false, requiredRawHoldMillicredits: quote.maxHoldMillicredits };
   }
 
@@ -567,60 +627,168 @@ export async function queueSparseAudioGenerate(
       .from(tracks)
       .where(eq(tracks.gameId, gameId))
       .orderBy(desc(tracks.active), desc(tracks.createdAt));
-    const targetTrack = existingRows.find(row => row.active) ?? existingRows[0] ?? null;
+    const targetTrack = selectSparseAudioTargetTrack(existingRows, options.coverage);
     const initialIsProducer = options.isProducer ?? true;
 
     if (!targetTrack) {
-      await persistGameVoiceDefaults(tx, gameId, voices);
-      const modeEstimate = estimateAudioLinesUsd(targetLines, voices, deliveryMode);
+      const priorTrackHolds = await tx
+        .select({ idempotencyKey: schema.creditHolds.idempotencyKey })
+        .from(schema.creditHolds)
+        .where(
+          and(
+            eq(schema.creditHolds.operationKind, "audio_track"),
+            eq(schema.creditHolds.gameId, gameId),
+          ),
+        );
+      const hasLegacyHoldMatch = (idempotencyKey: string) =>
+        existingRows.some((row) => {
+          const k = sparseHoldKeyForTrack(row.id);
+          return (
+            idempotencyKey === k.legacy
+            || (idempotencyKey.startsWith(k.legacyPrefix)
+              && /^[0-9a-f]{16}$/.test(idempotencyKey.slice(k.legacyPrefix.length)))
+          );
+        });
+      if (priorTrackHolds.some(hold => holdIdentity.reqMatch.test(hold.idempotencyKey) || hasLegacyHoldMatch(hold.idempotencyKey))) {
+        throw new AudioTrackConflict("Audio generation requestId was already used for a different operation");
+      }
+      await assertNoActiveAudioGenerationOnTracks(tx, existingRows);
+
+      if (existingRows.length === 0) {
+        await persistGameVoiceDefaults(tx, gameId, voices);
+      }
+
+      // Reuse already-synthesized versions from any prior (e.g. failed full backfill) track so
+      // an isolated partial track neither re-bills ready clips nor inherits unrelated failed clips.
+      const priorReadyVersions = existingRows.length > 0
+        ? await tx
+            .select({
+              sourceHash: clips.sourceHash,
+              recipeHash: versions.recipeHash,
+              version: versions,
+            })
+            .from(versions)
+            .innerJoin(clips, eq(clips.id, versions.clipId))
+            .innerJoin(tracks, eq(tracks.id, clips.trackId))
+            .where(eq(tracks.gameId, gameId))
+            .orderBy(desc(versions.createdAt))
+        : [];
+      const reusableByPair = new Map<string, typeof versions.$inferSelect>();
+      for (const row of priorReadyVersions) {
+        const pairKey = `${row.sourceHash}:${row.recipeHash}`;
+        if (!reusableByPair.has(pairKey)) reusableByPair.set(pairKey, row.version);
+      }
+
+      const reusableFromHistory: Array<{
+        item: (typeof preparedLines)[number];
+        priorVersion: typeof versions.$inferSelect;
+      }> = [];
+      const pendingLines: typeof preparedLines = [];
+      for (const item of preparedLines) {
+        const reusable = reusableByPair.get(`${item.sourceHash}:${item.recipeHash}`);
+        if (reusable) {
+          reusableFromHistory.push({ item, priorVersion: reusable });
+        } else {
+          pendingLines.push(item);
+        }
+      }
+
+      const modeEstimate = estimateAudioLinesUsd(
+        pendingLines.map(item => item.line),
+        voices,
+        deliveryMode,
+      );
       const creditQuote = estimateAudioClipsQuote({
-        clips: preparedLines.map(item => ({
+        clips: pendingLines.map(item => ({
           characters: audioCharacters(item.recipe.synthesisText),
           provider: item.recipe.voice.provider,
           deliveryMode,
         })),
       });
+      const allReused = pendingLines.length === 0;
       const [track] = await tx.insert(tracks).values({
         gameId,
         mode: "backfill",
         coverage: options.coverage,
         geminiDeliveryMode: deliveryMode,
-        status: "queued",
-        active: options.coverage === "partial",
+        status: allReused ? "ready" : "queued",
+        active: options.coverage === "partial" || allReused,
         voices: voicesPayload,
         manifest: manifestPayload,
         budgetUsd: modeEstimate.retryBudgetUsd,
         throughEventSequence: source.throughEventSequence,
-        readyEventSequence: options.coverage === "partial" ? source.throughEventSequence : 0,
+        readyEventSequence: options.coverage === "partial" || allReused ? source.throughEventSequence : 0,
         createdById: userId,
       }).returning();
-      await tx.insert(clips).values(
-        preparedLines.map(item => ({
+
+      for (const { item, priorVersion } of reusableFromHistory) {
+        const [insertedClip] = await tx.insert(clips).values({
           trackId: track!.id,
           momentId: item.line.momentId,
           sourceHash: item.sourceHash,
           recipeHash: item.recipeHash,
           recipe: item.storedRecipe,
-        })),
-      );
-      await reserveCreditHold(tx, {
+        }).returning({ id: clips.id });
+        const sanitizedDirectionMeta: AudioClipTakeDirectionMeta | null = priorVersion.directionMeta
+          ? {
+              ...(priorVersion.directionMeta.style ? { style: priorVersion.directionMeta.style } : {}),
+              ...(priorVersion.directionMeta.vocalCuesApplied ? { vocalCuesApplied: true } : {}),
+              ...(priorVersion.directionMeta.voiceId ? { voiceId: priorVersion.directionMeta.voiceId } : {}),
+              ...(priorVersion.directionMeta.provider ? { provider: priorVersion.directionMeta.provider } : {}),
+              ...(priorVersion.directionMeta.serviceTier ? { serviceTier: priorVersion.directionMeta.serviceTier } : {}),
+            }
+          : null;
+        const [copiedVersion] = await tx.insert(versions).values({
+          clipId: insertedClip!.id,
+          recipeHash: priorVersion.recipeHash,
+          recipe: priorVersion.recipe ?? item.storedRecipe,
+          directionMeta: sanitizedDirectionMeta,
+          costMicrousd: 0,
+          unpriced: false,
+          audio: priorVersion.audio,
+          durationMs: priorVersion.durationMs,
+          contentType: priorVersion.contentType,
+        }).returning({ id: versions.id });
+        await tx.update(clips).set({
+          status: "ready",
+          activeVersionId: copiedVersion!.id,
+          error: null,
+        }).where(eq(clips.id, insertedClip!.id));
+      }
+
+      if (pendingLines.length > 0) {
+        await tx.insert(clips).values(
+          pendingLines.map(item => ({
+            trackId: track!.id,
+            momentId: item.line.momentId,
+            sourceHash: item.sourceHash,
+            recipeHash: item.recipeHash,
+            recipe: item.storedRecipe,
+          })),
+        );
+      }
+
+      const reserved = await reserveCreditHold(tx, {
         idempotencyKey: sparseHoldKeyForTrack(track!.id).expected,
         userId,
         studioSessionId: options.studioSessionId ?? null,
         gameId,
         operationKind: "audio_track",
         targetId: track!.id,
-        holdMillicredits: creditQuote.maxHoldMillicredits,
+        holdMillicredits: allReused ? 0 : creditQuote.maxHoldMillicredits,
         isProducer: initialIsProducer,
         preserveExistingBillingMode: true,
       });
+      if (allReused && reserved.created) {
+        await releaseCreditHold(tx, { holdId: reserved.hold.id });
+      }
       return {
         trackId: track!.id,
         coverage: options.coverage,
-        queuedClipCount: preparedLines.length,
+        queuedClipCount: pendingLines.length,
         totalClipCount: preparedLines.length,
-        reusedClipCount: 0,
-        shouldDispatch: true,
+        reusedClipCount: reusableFromHistory.length,
+        shouldDispatch: !allReused,
       };
     }
 

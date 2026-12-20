@@ -1,5 +1,4 @@
 import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
-import { microusdToMillicredits } from "@influence/engine/credit-metering";
 import { isActiveRenderJobState } from "@influence/engine/render-job";
 import {
   isActiveStudioTaskStatus,
@@ -126,22 +125,117 @@ function nonNegativeFinite(value: number | null | undefined): number | null {
 
 function taskCostFields(
   costMicrousd: number | null | undefined,
-  options: { unpriced?: boolean } = {},
+  options: { unpriced?: boolean; billedMillicredits?: number | null } = {},
 ): Pick<StudioTaskItem, "costUsd" | "costMicrousd" | "billedMillicredits" | "unpriced"> {
+  const settledBilled = options.billedMillicredits ?? null;
   if (typeof costMicrousd === "number" && Number.isSafeInteger(costMicrousd) && costMicrousd >= 0) {
     return {
       costUsd: costMicrousd / 1_000_000,
       costMicrousd,
-      billedMillicredits: microusdToMillicredits(costMicrousd),
+      // Never fabricate settled billed credits from raw COGS; `hydrateTaskLedgerBilling`
+      // populates settled `billedMillicredits` strictly from `credit_ledger_entries`.
+      billedMillicredits: settledBilled,
       unpriced: options.unpriced === true,
     };
   }
   return {
     costUsd: null,
     costMicrousd: null,
-    billedMillicredits: null,
+    billedMillicredits: settledBilled,
     unpriced: options.unpriced === true,
   };
+}
+
+function taskLedgerLookup(task: StudioTaskItem): { targetId: string; operationKinds: readonly string[] } | null {
+  switch (task.kind) {
+    case "render_export":
+      return task.target.jobId
+        ? { targetId: task.target.jobId, operationKinds: ["render_export"] }
+        : null;
+    case "render_trailer":
+      return task.target.jobId
+        ? { targetId: task.target.jobId, operationKinds: ["render_trailer"] }
+        : null;
+    case "audio_track":
+      return task.target.trackId
+        ? { targetId: task.target.trackId, operationKinds: ["audio_track"] }
+        : null;
+    case "visual_scene":
+      return task.target.jobId
+        ? { targetId: task.target.jobId, operationKinds: ["visual_scene"] }
+        : null;
+    case "house_cut":
+      return task.target.jobId
+        ? { targetId: task.target.jobId, operationKinds: ["house_cut"] }
+        : null;
+    case "audio_clip_retake":
+      return task.target.jobId
+        ? { targetId: task.target.jobId, operationKinds: ["audio_clip_retake"] }
+        : null;
+    default:
+      return null;
+  }
+}
+
+async function hydrateTaskLedgerBilling(
+  db: Pick<DrizzleDB, "select">,
+  items: readonly StudioTaskItem[],
+): Promise<StudioTaskItem[]> {
+  const lookups = items.map(taskLedgerLookup);
+  const targetIds = Array.from(
+    new Set(lookups.flatMap(entry => (entry ? [entry.targetId] : []))),
+  );
+  if (targetIds.length === 0) return [...items];
+
+  const ledger = schema.creditLedgerEntries;
+  const rows = await db
+    .select({
+      operationKind: ledger.operationKind,
+      targetId: ledger.targetId,
+      settledBilled: sql<string>`COALESCE(SUM(GREATEST(${ledger.billedMillicredits}, 0)), 0)::bigint`,
+      hasUnpriced: sql<boolean>`BOOL_OR(${ledger.unpriced})`,
+    })
+    .from(ledger)
+    .where(
+      and(
+        inArray(ledger.targetId, targetIds),
+        inArray(ledger.entryType, ["debit", "admin_telemetry"]),
+      ),
+    )
+    .groupBy(ledger.operationKind, ledger.targetId);
+
+  const byKey = new Map<string, { billedMillicredits: number; hasUnpriced: boolean }>();
+  for (const row of rows) {
+    if (!row.targetId) continue;
+    const billed = Number(row.settledBilled);
+    byKey.set(`${row.operationKind}:${row.targetId}`, {
+      billedMillicredits: Number.isSafeInteger(billed) && billed >= 0 ? billed : 0,
+      hasUnpriced: row.hasUnpriced === true,
+    });
+  }
+
+  return items.map((task, idx) => {
+    const lookup = lookups[idx];
+    if (!lookup) return task;
+    let found = false;
+    let totalBilled = 0;
+    let ledgerUnpriced = false;
+    for (const opKind of lookup.operationKinds) {
+      const entry = byKey.get(`${opKind}:${lookup.targetId}`);
+      if (!entry) continue;
+      found = true;
+      totalBilled += entry.billedMillicredits;
+      if (entry.hasUnpriced) ledgerUnpriced = true;
+    }
+    if (!found) {
+      return { ...task, billedMillicredits: null };
+    }
+    return {
+      ...task,
+      billedMillicredits: totalBilled,
+      unpriced: task.unpriced === true || ledgerUnpriced,
+    };
+  });
 }
 
 function matchesStatusFilter(status: StudioTaskStatus, filter: ProductionTasksStatusFilter): boolean {
@@ -1285,8 +1379,10 @@ export async function readProductionTasks(
     || b.id.localeCompare(a.id),
   );
 
+  const pageItems = await hydrateTaskLedgerBilling(db, combined.slice(0, query.limit));
+
   return {
-    tasks: combined.slice(0, query.limit),
+    tasks: pageItems,
     summary,
     stalePins,
     nextCursor: null,

@@ -5,6 +5,7 @@ import { decodeRenderInput, type RenderInput } from "@influence/engine/render-jo
 import { stableProductionJson } from "@influence/engine/production-moments/export";
 import {renderExecutionConfig,isLocalRenderExecution,studioRenderEnabled,renderWorkerDigest,type RenderExecution} from "@influence/engine/render-execution-config";
 import { schema, type DrizzleDB } from "../db/index.js";
+import { getPermissionsForUser } from "../db/rbac.js";
 import type { RenderPrepareInput } from "../db/schema.js";
 import { readJson, storeJson } from "./payload-storage.js";
 import { renderDownload, renderUpload, verifyRenderObject,RenderObjectIntegrityError } from "./render-object-storage.js";
@@ -205,17 +206,63 @@ export async function inputTargets(db:DrizzleDB,id:string) {
   if(input.workload!=="studio-export") return [];
   return Promise.all(input.files.map(async file=>({...file,...await renderUpload(inputKey(id,file.path),file.byteLength,file.sha256)})));
 }
-export async function queueRenderJob(db:DrizzleDB,id:string) {
-  const row=await renderJob(db,id);
-  if(row.state!=="uploading_inputs") return renderJobView(row);
-  if(!row.input) throw new RenderJobError("Render input is not prepared");
-  const input=await readJson(row.input);
-  if(input.workload==="studio-export") for(const file of input.files) await verifyRenderObject(inputKey(id,file.path),file);
+export async function queueRenderJob(
+  db: DrizzleDB,
+  id: string,
+  options?: { userId?: string; isProducer?: boolean; studioSessionId?: string },
+) {
+  const row = await renderJob(db, id);
+  if (row.state !== "uploading_inputs") return renderJobView(row);
+  if (!row.input) throw new RenderJobError("Render input is not prepared");
+  const input = await readJson(row.input);
+  if (input.workload === "studio-export") {
+    for (const file of input.files) await verifyRenderObject(inputKey(id, file.path), file);
+  }
   // This durable queued row is also the submission outbox. Adapter admission is
   // fenced by its execution identity; never mark a cloud submission delivered on timeout.
-  await db.update(schema.renderJobs).set({state:"queued",updatedAt:time()}).where(and(eq(schema.renderJobs.id,id),eq(schema.renderJobs.state,"uploading_inputs")));
-  fireAndForgetAsyncJob("render_dispatch", id);
-  return renderJobView(await renderJob(db,id));
+  const transitioned = await db.transaction(async (tx) => {
+    const [current] = await tx
+      .select()
+      .from(schema.renderJobs)
+      .where(and(eq(schema.renderJobs.id, id), ordinaryRenderFilter(tx)))
+      .for("update");
+    if (!current) throw new RenderJobError("Render job not found", 404);
+    if (current.state !== "uploading_inputs") {
+      return { queued: false as const, row: current };
+    }
+    if (options?.userId) {
+      const opKind = renderJobOperationKind(current.workload);
+      const existingHold = await findOpenRenderExecutionHold(tx, opKind, current.id, current.executionId);
+      if (!existingHold) {
+        const billingUserId = current.requestedBy ?? options.userId;
+        const billingIsProducer = billingUserId === options.userId
+          ? (options.isProducer ?? false)
+          : (await getPermissionsForUser(tx, billingUserId)).roles.includes("producer");
+        const quote = await resolveRetryRenderQuote(current, input, current.workload);
+        await reserveCreditHold(tx, {
+          idempotencyKey: renderJobHoldKey(current.id, current.executionId),
+          userId: billingUserId,
+          studioSessionId: options.studioSessionId ?? null,
+          gameId: current.gameId,
+          operationKind: opKind,
+          targetId: current.id,
+          holdMillicredits: quote.maxHoldMillicredits,
+          isProducer: billingIsProducer,
+          preserveExistingBillingMode: true,
+        });
+      }
+    }
+    const [updated] = await tx
+      .update(schema.renderJobs)
+      .set({ state: "queued", updatedAt: time() })
+      .where(and(eq(schema.renderJobs.id, id), eq(schema.renderJobs.state, "uploading_inputs")))
+      .returning();
+    return { queued: Boolean(updated), row: updated ?? current };
+  });
+  if (transitioned.queued) {
+    fireAndForgetAsyncJob("render_dispatch", id);
+  }
+  return renderJobView(transitioned.row);
 }
 export async function claimRenderJob(db:DrizzleDB,id:string,workerId:string,rendererDigest:string,executionId:string) {
   if(!/^[A-Za-z0-9._:-]{1,200}$/.test(workerId)) throw new RenderJobError("Invalid worker identity",400);
@@ -394,21 +441,22 @@ export async function failAssignedTrailer(db:DrizzleDB,row:typeof schema.renderJ
 async function resolveRetryRenderQuote(
   row: Pick<typeof schema.renderJobs.$inferSelect, "prepareInput">,
   loadedInput?: RenderInput,
+  workload: "studio-export" | "trailer" = "studio-export",
 ): Promise<CreditQuote> {
   if (loadedInput && "preparation" in loadedInput) {
     return estimateRenderOrderQuote({
       momentCount: loadedInput.preparation.descriptor.momentIds.length,
-      workload: "studio-export",
+      workload,
     });
   }
   if (row.prepareInput) {
     const prepareInput = await readJson(row.prepareInput);
     return estimateRenderOrderQuote({
       momentCount: prepareInput.descriptor.momentIds.length,
-      workload: "studio-export",
+      workload,
     });
   }
-  return estimateRenderOrderQuote({ workload: "studio-export" });
+  return estimateRenderOrderQuote({ workload });
 }
 
 export async function retryRenderJob(

@@ -112,6 +112,31 @@ export async function registerPresentationEditRevision(
     await assertCompetitionOperator(tx, actorId);
     const parent = revisionNumber(baseRevision);
     if (parent !== null) await requirePresenter(tx, versionDigest, parent);
+    // Recover an already-registered proposal for this exact build attempt if the worker
+    // was preempted after committing `puzzler_version_presenters` but before saving `review_ready`.
+    await lockVersion(tx, versionDigest);
+    const [existing] = await tx
+      .select({
+        revision: presenters.revision,
+        presenterDigest: presenters.presenterDigest,
+        discardedAt: presenters.discardedAt,
+      })
+      .from(presenters)
+      .where(and(eq(presenters.versionDigest, versionDigest), eq(presenters.feedbackJobId, feedbackKey)))
+      .limit(1);
+    if (existing) {
+      if (existing.discardedAt !== null) {
+        throw new PuzzlerError("Presentation proposal was already discarded", 409);
+      }
+      if (existing.presenterDigest !== data.presenterDigest) {
+        throw new PuzzlerError("Presentation proposal already registered with different presenter code", 409);
+      }
+      await tx
+        .insert(pictures)
+        .values(prepared.map((picture) => ({ ...picture, revision: existing.revision })))
+        .onConflictDoNothing();
+      return revisionId(existing.revision);
+    }
     const revision = await insertPresenter(tx, {
       ...data,
       versionDigest,
@@ -119,7 +144,7 @@ export async function registerPresentationEditRevision(
       label: "Presentation edit",
       feedbackJobId: feedbackKey,
     });
-    await tx.insert(pictures).values(prepared.map((picture) => ({ ...picture, revision })));
+    await tx.insert(pictures).values(prepared.map((picture) => ({ ...picture, revision }))).onConflictDoNothing();
     return revisionId(revision);
   });
   return { revisionId: registeredId, previewSource: preview.source };

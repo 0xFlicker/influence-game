@@ -1,7 +1,7 @@
 import {readGameFollowContext} from '../services/game-follow-context.js';
 import {renderExecutionConfig,studioRenderEnabled,renderWorkerDigest,type RenderExecution} from "@influence/engine/render-execution-config";
 import {orderProductionRender} from "../services/production-render-order.js";
-import {renderFile} from "@influence/engine/render-job";
+import {decodeRenderInput,renderFile} from "@influence/engine/render-job";
 import {createRenderJob,renderJobView,RenderJobError} from "../services/render-jobs.js";
 import {fireAndForgetAsyncJob} from "../services/cloud-job-dispatcher.js";
 import {HouseInspectionError} from '../services/house-game-access.js';
@@ -45,11 +45,15 @@ import {schema,type DrizzleDB} from "../db/index.js";
 import {getPermissionsForUser} from "../db/rbac.js";
 import {requireAuth,type AuthEnv} from "../middleware/auth.js";
 import {
+  assertOperatorCreditHeadroom,
   CreditAccountPausedError,
   CreditMeteringInputError,
+  estimateRenderOrderQuote,
   extractStudioSessionId,
   InsufficientCreditsError,
   readStudioSessionSpend,
+  renderJobHoldKey,
+  reserveCreditHold,
   STUDIO_SESSION_ID_HEADER,
 } from "../services/credit-metering.js";
 import {AnnotationConflict,BulkAnnotationConflict,BulkAnnotationRaceError,bulkPatchMomentAnnotations,decodeAnnotationReplacement,readMomentAnnotations,replaceMomentAnnotation} from "../services/production-annotations.js";
@@ -510,6 +514,7 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
     return c.json(view,202);
   });
   app.post(`${root}/renders`,async c=> {
+    const studioSessionId = extractStudioSessionId(c.req.header(STUDIO_SESSION_ID_HEADER));
     const execution=config.execution??renderExecutionConfig();
     if(!studioRenderEnabled(execution))return c.json({error:"Cloud exports are not selected for this environment"},503);
     const body=object(await c.req.json());fields(body,["descriptor","input","requestKey"]);
@@ -521,22 +526,86 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
     if(input?.workload!=="studio-export"||input.selectionHash!==descriptor.hash||Object.hasOwn(input,"preparation")) throw new StudioInputError("Prepared bundle must match the frozen selection");
     const digest=renderWorkerDigest(execution);
     if(!digest) return c.json({error:"Render worker image has not been admitted"},503);
-    const row=await createRenderJob(db,{gameId:descriptor.gameId,userId:c.get("user").id,requestKey:String(body.requestKey),input,rendererDigest:digest});
-    return c.json(renderJobView(row),202);
+    const userId = c.get("user").id;
+    const isProducer = c.get("productionIsProducer");
+    const requestKey = typeof body.requestKey === "string" ? body.requestKey : String(body.requestKey ?? "");
+    if (!/^[A-Za-z0-9._:-]{1,128}$/.test(requestKey) || !/^sha256:[a-f0-9]{64}$/.test(digest)) {
+      throw new RenderJobError("Invalid render request identity", 400);
+    }
+    try {
+      decodeRenderInput(input);
+    } catch (error) {
+      throw new RenderJobError(error instanceof Error ? error.message : "Invalid render input", 400);
+    }
+    const quote = estimateRenderOrderQuote({ momentCount: descriptor.momentIds.length, workload: "studio-export" });
+    const [existingJob] = await db
+      .select({ id: schema.renderJobs.id })
+      .from(schema.renderJobs)
+      .where(and(eq(schema.renderJobs.requestedBy, userId), eq(schema.renderJobs.requestKey, requestKey)))
+      .limit(1);
+    if (!existingJob) {
+      await assertOperatorCreditHeadroom(db, userId, quote.maxHoldMillicredits, { isProducer });
+    }
+    const row = await db.transaction(async (tx) => {
+      const created = await createRenderJob(tx, {
+        gameId: descriptor.gameId,
+        userId,
+        requestKey,
+        input,
+        rendererDigest: digest,
+      });
+      if (created.state === "uploading_inputs") {
+        await reserveCreditHold(tx, {
+          idempotencyKey: renderJobHoldKey(created.id, created.executionId),
+          userId,
+          studioSessionId: studioSessionId ?? null,
+          gameId: descriptor.gameId,
+          operationKind: "render_export",
+          targetId: created.id,
+          holdMillicredits: quote.maxHoldMillicredits,
+          isProducer,
+          preserveExistingBillingMode: true,
+        });
+      }
+      return created;
+    });
+    const view = renderJobView(row);
+    if (studioSessionId) {
+      const sessionSpend = await readStudioSessionSpend(db, userId, studioSessionId);
+      return c.json({ ...view, sessionSpend }, 202);
+    }
+    return c.json(view,202);
   });
   app.post(`${root}/trailer-render`,async c=> {
+    const studioSessionId = extractStudioSessionId(c.req.header(STUDIO_SESSION_ID_HEADER));
     if((config.execution??renderExecutionConfig()).targets?.trailer!=="aws-batch")return c.json({error:"Batch trailers are not selected for this environment"},503);
     const body=object(await c.req.json());fields(body,["requestKey"]);
     const digest=process.env.RENDER_JOB_WORKER_DIGEST;
     if(!digest)return c.json({error:"Render worker image has not been admitted"},503);
+    const userId = c.get("user").id;
+    const isProducer = c.get("productionIsProducer");
+    const trailerQuote = estimateRenderOrderQuote({ workload: "trailer" });
     return c.json(await db.transaction(async tx=> {
       const [release]=await tx.select().from(schema.postgameMediaRenderRelease).where(eq(schema.postgameMediaRenderRelease.id,1)).for("update");
       if(!release)throw new RenderJobError("Renderer release has not been accepted");
       const [media]=await tx.select().from(schema.gamePostgameMedia).where(eq(schema.gamePostgameMedia.gameId,c.req.param("id"))).for("update");
       if(!media||media.status!=="queued")throw new RenderJobError("A queued canonical trailer render is required");
-      const job=await createRenderJob(tx,{gameId:media.gameId,userId:c.get("user").id,requestKey:String(body.requestKey),rendererDigest:digest,
+      const job=await createRenderJob(tx,{gameId:media.gameId,userId,requestKey:String(body.requestKey),rendererDigest:digest,
         input:{version:1,workload:"trailer",gameId:media.gameId,renderVersion:media.renderVersion}});
-      if(job.state==="uploading_inputs")await tx.update(schema.renderJobs).set({state:"queued"}).where(eq(schema.renderJobs.id,job.id));
+      if(job.state==="uploading_inputs") {
+        await reserveCreditHold(tx, {
+          idempotencyKey: renderJobHoldKey(job.id, job.executionId),
+          userId,
+          studioSessionId: studioSessionId ?? null,
+          gameId: media.gameId,
+          operationKind: "render_trailer",
+          targetId: job.id,
+          holdMillicredits: trailerQuote.maxHoldMillicredits,
+          isProducer,
+          preserveExistingBillingMode: true,
+        });
+        await tx.update(schema.renderJobs).set({state:"queued"}).where(eq(schema.renderJobs.id,job.id));
+      }
       return renderJobView(job.state==="uploading_inputs"?{...job,state:"queued"}:job);
     }).then((view)=> {
       fireAndForgetAsyncJob("render_dispatch", view.id);

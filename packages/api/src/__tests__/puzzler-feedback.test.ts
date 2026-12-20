@@ -7,7 +7,7 @@ import { cancelBuild, createPresentationEditBuild, listBuilds, readBuild } from 
 import { runAuthorBuild } from "../services/competitions/authoring/build-worker";
 import { runNamedPuzzlerLibraryJob } from "../services/puzzler/library-worker";
 import { uploadPresentationAttachment, verifyPresentationAttachmentToken } from "../services/puzzler/presentation-attachments";
-import { listPresentationRevisions } from "../services/puzzler/revisions";
+import { listPresentationRevisions, registerPresentationEditRevision } from "../services/puzzler/revisions";
 import { createRecordedGame, updatedDraft } from "./puzzler-presenter-fixture";
 import { hostedTransport } from "./puzzler-codex-fixture";
 import { grantTestAuthority } from "./rbac-fixtures";
@@ -196,3 +196,43 @@ test("unified presentation edit sends multimodal markup images + match review, r
   expect(listed.builds[0]).toMatchObject({ id: job.id, kind: "presentation_edit" });
   expect(await runAuthorBuild(db, job.id)).toBe(false);
 }, 30_000);
+
+test("registerPresentationEditRevision recovers an already-registered proposal after crash before review_ready and rejects mismatched code", async () => {
+  const { db, create, source, baseInput, draft, actorId } = await setup();
+  const job = await create();
+  const revisedDraft = updatedDraft(draft, "Recovered title after crash");
+  const baseRegistration = {
+    actorId,
+    buildId: job.id,
+    attemptNumber: 1,
+    versionDigest: baseInput.versionDigest,
+    gameId: baseInput.gameId,
+    baseRevision: baseInput.baseRevision,
+    sourceDigest: baseInput.sourceDigest,
+    audience: "combined" as const,
+    momentIds: [source.moments[0]!.id],
+  };
+
+  const first = await registerPresentationEditRevision(db, {
+    ...baseRegistration,
+    draft: revisedDraft,
+  });
+  expect(first.revisionId).toBe("r1");
+
+  // Re-running registration for the same build attempt (e.g. after preemption before session.save("review_ready"))
+  // must recover r1 cleanly instead of crashing on puzzler_version_presenter_feedback_unique.
+  const recovered = await registerPresentationEditRevision(db, {
+    ...baseRegistration,
+    draft: revisedDraft,
+  });
+  expect(recovered.revisionId).toBe("r1");
+  expect(await db.select().from(schema.puzzlerVersionPresenters)).toHaveLength(1);
+
+  // Supplying different presenter code for the same (buildId, attemptNumber) fails closed with 409.
+  await expect(
+    registerPresentationEditRevision(db, {
+      ...baseRegistration,
+      draft: updatedDraft(draft, "Conflicting presenter code"),
+    }),
+  ).rejects.toThrow("different presenter code");
+});

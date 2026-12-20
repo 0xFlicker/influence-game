@@ -254,6 +254,49 @@ export interface ReserveCreditHoldResult {
 }
 
 /**
+ * Read-only credit headroom preflight matching `reserveCreditHold`'s provisioning and enforcement
+ * semantics without inserting or mutating `credit_accounts` on rejection.
+ */
+export async function assertOperatorCreditHeadroom(
+  db: Pick<DrizzleDB, "select">,
+  userId: string,
+  requiredMillicredits: number,
+  options: { isProducer?: boolean; enforceMinBillable?: boolean } = {},
+): Promise<void> {
+  const requested = assertNonNegativeSafeInt(requiredMillicredits, "requiredMillicredits");
+  if (requested <= 0) return;
+  const effectiveRequired = options.enforceMinBillable === false
+    ? requested
+    : Math.max(requested, PRO_VIEWER_MIN_BILLABLE_MILLICREDITS);
+  const normalizedUserId = assertNonEmptyString(userId, "userId", 200);
+  const [account] = await db
+    .select()
+    .from(schema.creditAccounts)
+    .where(eq(schema.creditAccounts.userId, normalizedUserId))
+    .limit(1);
+  if (!account) {
+    if (options.isProducer === false) {
+      throw new InsufficientCreditsError(
+        `Insufficient credits: 0 mCr available, ${effectiveRequired} mCr required`,
+        { availableMillicredits: 0, requiredMillicredits: effectiveRequired },
+      );
+    }
+    return;
+  }
+  if (account.billingMode !== "credit_enforced") return;
+  if (account.paused) {
+    throw new CreditAccountPausedError();
+  }
+  const available = account.purchasedMillicredits + account.grantMillicredits - account.heldMillicredits;
+  if (available < effectiveRequired) {
+    throw new InsufficientCreditsError(
+      `Insufficient credits: ${available} mCr available, ${effectiveRequired} mCr required`,
+      { availableMillicredits: available, requiredMillicredits: effectiveRequired },
+    );
+  }
+}
+
+/**
  * Reserve a credit hold atomically (idempotent on `idempotencyKey`).
  * Global lock order across all metering primitives is ALWAYS `credit_accounts` -> `credit_holds`.
  */

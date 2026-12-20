@@ -46,6 +46,7 @@ import {
   storeText,
 } from "../services/payload-storage.js";
 import { freezeProductionSelection } from "../services/production-export-selection.js";
+import { createRenderJob } from "../services/render-jobs.js";
 import { parseProductionLibraryQuery, readProductionLibrary } from "../services/production-library.js";
 import type { PuzzlerSceneSource } from "../services/puzzler/scene-source.js";
 import { insertGame } from "./durable-run-test-utils.js";
@@ -1087,5 +1088,149 @@ describe("Puzzler × Neon Producer Studio integration", () => {
 
     const spendAfterCancel = await readStudioSessionSpend(db, "comp-only-user", sessionId);
     expect(spendAfterCancel.heldMillicredits).toBe(0);
+  });
+
+  test("PR #583 Security: legacy POST .../renders and POST /api/admin/renders/:id/queue enforce credit holds for manage_competitions-only Puzzler operators", async () => {
+    const fixture = await seedPuzzlerAndInfluenceFixture(db);
+    const sessionId = randomUUID();
+
+    const sourceRes = await apiRequest(
+      `/api/admin/production/games/${fixture.puzzlerGameId}/source?audience=omniscient&thinking=on`,
+      { token: compOnlyToken },
+    );
+    expect(sourceRes.status).toBe(200);
+    const sourceBody = (await sourceRes.json()) as {
+      snapshot: Record<string, unknown>;
+      catalog: { moments: { id: string }[] };
+    };
+    const momentIds = sourceBody.catalog.moments.map((m) => m.id);
+    const descriptor = await freezeProductionSelection(db, fixture.puzzlerGameId, {
+      snapshot: sourceBody.snapshot,
+      audience: "omniscient",
+      thinking: true,
+      selection: { mode: "ids", thinking: true, ids: momentIds },
+      settings: {
+        width: 720,
+        height: 1280,
+        fps: 30,
+        reducedMotion: false,
+        music: true,
+        volume: 0.6,
+        boardMode: "show",
+        profile: { ending: "finish-score", overrides: {} },
+      },
+      copy: { title: "Legacy Prepared Render Cut" },
+      expectedMomentIds: momentIds,
+      recordings: [],
+    });
+    const preparedInput = {
+      version: 1,
+      workload: "studio-export",
+      selectionHash: descriptor.hash,
+      files: [],
+    };
+
+    // 1. Zero-balance manage_competitions-only user MUST receive 402 with zero DB rows created.
+    const unfundedRes = await apiRequest(`/api/admin/production/games/${fixture.puzzlerGameId}/renders`, {
+      token: compOnlyToken,
+      sessionId,
+      body: {
+        descriptor,
+        input: preparedInput,
+        requestKey: `puzzler-legacy-unfunded-${randomUUID()}`,
+      },
+    });
+    expect(unfundedRes.status).toBe(402);
+    expect(
+      await db.select().from(schema.renderJobs).where(eq(schema.renderJobs.gameId, fixture.puzzlerGameId)),
+    ).toHaveLength(0);
+    expect(
+      await db.select().from(schema.creditAccounts).where(eq(schema.creditAccounts.userId, "comp-only-user")),
+    ).toHaveLength(0);
+
+    // 2. Paused credit_enforced user (even with generous balance) MUST receive 403 with zero DB rows created.
+    await ensureCreditAccount(db, "comp-only-user", { isProducer: false });
+    await db
+      .update(schema.creditAccounts)
+      .set({ grantMillicredits: 500_000, paused: true })
+      .where(eq(schema.creditAccounts.userId, "comp-only-user"));
+    const pausedRes = await apiRequest(`/api/admin/production/games/${fixture.puzzlerGameId}/renders`, {
+      token: compOnlyToken,
+      sessionId,
+      body: {
+        descriptor,
+        input: preparedInput,
+        requestKey: `puzzler-legacy-paused-${randomUUID()}`,
+      },
+    });
+    expect(pausedRes.status).toBe(403);
+    expect(
+      await db.select().from(schema.renderJobs).where(eq(schema.renderJobs.gameId, fixture.puzzlerGameId)),
+    ).toHaveLength(0);
+
+    // 3. Unpaused funded user reserves a render_export credit hold atomically on POST .../renders,
+    //    replays idempotently without double holding, and queues cleanly.
+    await db
+      .update(schema.creditAccounts)
+      .set({ paused: false })
+      .where(eq(schema.creditAccounts.userId, "comp-only-user"));
+    const fundedKey = `puzzler-legacy-funded-${randomUUID()}`;
+    const fundedRes = await apiRequest(`/api/admin/production/games/${fixture.puzzlerGameId}/renders`, {
+      token: compOnlyToken,
+      sessionId,
+      body: { descriptor, input: preparedInput, requestKey: fundedKey },
+    });
+    expect(fundedRes.status).toBe(202);
+    const created = (await fundedRes.json()) as { id: string; executionId: string; state: string };
+    expect(created.state).toBe("uploading_inputs");
+
+    const holdsAfterCreate = await db
+      .select()
+      .from(schema.creditHolds)
+      .where(eq(schema.creditHolds.targetId, created.id));
+    expect(holdsAfterCreate).toHaveLength(1);
+    expect(holdsAfterCreate[0]?.state).toBe("held");
+    expect(holdsAfterCreate[0]?.operationKind).toBe("render_export");
+    expect(holdsAfterCreate[0]?.heldMillicredits).toBeGreaterThan(0);
+
+    const replayRes = await apiRequest(`/api/admin/production/games/${fixture.puzzlerGameId}/renders`, {
+      token: compOnlyToken,
+      sessionId,
+      body: { descriptor, input: preparedInput, requestKey: fundedKey },
+    });
+    expect(replayRes.status).toBe(202);
+    expect(((await replayRes.json()) as { id: string }).id).toBe(created.id);
+
+    const queueRes = await apiRequest(`/api/admin/renders/${created.id}/queue`, {
+      method: "POST",
+      token: compOnlyToken,
+      sessionId,
+    });
+    expect(queueRes.status).toBe(200);
+    expect(((await queueRes.json()) as { state: string }).state).toBe("queued");
+
+    // 4. Defense-in-depth: an unheld legacy uploading_inputs job cannot be queued when balance is 0.
+    const unheldLegacy = await createRenderJob(db, {
+      gameId: fixture.puzzlerGameId,
+      userId: "comp-only-user",
+      requestKey: `puzzler-unheld-legacy-${randomUUID()}`,
+      input: preparedInput,
+      rendererDigest: WORKER_DIGEST,
+    });
+    await db
+      .update(schema.creditAccounts)
+      .set({ grantMillicredits: 0, purchasedMillicredits: 0 })
+      .where(eq(schema.creditAccounts.userId, "comp-only-user"));
+    const blockedQueueRes = await apiRequest(`/api/admin/renders/${unheldLegacy.id}/queue`, {
+      method: "POST",
+      token: compOnlyToken,
+      sessionId,
+    });
+    expect(blockedQueueRes.status).toBe(402);
+    const [stillUploading] = await db
+      .select()
+      .from(schema.renderJobs)
+      .where(eq(schema.renderJobs.id, unheldLegacy.id));
+    expect(stillUploading?.state).toBe("uploading_inputs");
   });
 });

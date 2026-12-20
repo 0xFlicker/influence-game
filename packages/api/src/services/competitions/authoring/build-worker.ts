@@ -571,10 +571,10 @@ async function work(db: DrizzleDB, claimed: BuildRow, signal: AbortSignal) {
               draft,
             });
             progress.presentationRevisionId = revisionId;
-            progress.presentationRevisions = [
-              ...(progress.presentationRevisions ?? []),
-              { revisionId, createdAt: new Date().toISOString() },
-            ];
+            const priorRevisions = progress.presentationRevisions ?? [];
+            progress.presentationRevisions = priorRevisions.some(r => r.revisionId === revisionId)
+              ? priorRevisions
+              : [...priorRevisions, { revisionId, createdAt: new Date().toISOString() }];
             delete progress.diagnostic;
             // Render after-snapshots of up to 3 annotated (or first play) moments into the session gallery.
             const previewMomentIds = Array.from(new Set(editSpec.annotations.map(a => a.momentId))).slice(0, 3);
