@@ -106,6 +106,9 @@ test("generated-audio, concurrency, and production-studio stay free of runtime N
   const { isBuiltin } = await import("node:module");
   const { fileURLToPath } = await import("node:url");
 
+  const isNodeOrBunBuiltin = (specifier: string) =>
+    specifier.startsWith("node:") || specifier.startsWith("bun:") || specifier === "bun" || isBuiltin(specifier);
+
   const transpiler = new Bun.Transpiler({ loader: "ts" });
   const findForbiddenRuntimeImports = (source: string): string[] => {
     const forbidden: string[] = [];
@@ -113,7 +116,7 @@ test("generated-audio, concurrency, and production-studio stay free of runtime N
       // `scanImports` already strips TypeScript `import type` declarations; all returned
       // entries (static imports, re-exports, side-effect imports, require, dynamic import) are runtime edges.
       if (
-        isBuiltin(entry.path)
+        isNodeOrBunBuiltin(entry.path)
         || entry.path === "./assets"
         || entry.path.endsWith("/replay-export/assets")
         || entry.path.endsWith("/assets.ts")
@@ -131,6 +134,7 @@ test("generated-audio, concurrency, and production-studio stay free of runtime N
   expect(findForbiddenRuntimeImports(`import "./assets";\nimport "node:fs";`)).toEqual(["import-statement:./assets", "import-statement:node:fs"]);
   expect(findForbiddenRuntimeImports(`const fs = require("fs");\nconst a = require("./assets");\nexport { fs, a };`)).toEqual(["require-call:fs", "require-call:./assets"]);
   expect(findForbiddenRuntimeImports(`export const load = () => [import("node:fs"), import("./assets")];`)).toEqual(["dynamic-import:node:fs", "dynamic-import:./assets"]);
+  expect(findForbiddenRuntimeImports(`export function probeSqlite() { try { return require("node:sqlite"); } catch { return null; } }`)).toEqual(["require-call:node:sqlite"]);
 
   // Direct module guard on both browser-shared modules.
   const generatedAudioSrc = await readFile(new URL("./generated-audio.ts", import.meta.url), "utf8");
@@ -151,7 +155,7 @@ test("generated-audio, concurrency, and production-studio stay free of runtime N
           name: "audit-node-builtins",
           setup(build) {
             build.onResolve({ filter: /.*/ }, (args) => {
-              if (isBuiltin(args.path)) {
+              if (isNodeOrBunBuiltin(args.path)) {
                 resolvedBuiltins.add(args.path);
                 return { path: args.path, external: true };
               }
