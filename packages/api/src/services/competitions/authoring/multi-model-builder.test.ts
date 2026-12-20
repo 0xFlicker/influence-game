@@ -1956,4 +1956,122 @@ test("synthesizeFromSchema preserves required values beyond depth 8 and terminat
       expect(() => validateValue(closedSchema, value)).not.toThrow();
     }
   }
+
+  // F-015 (Round 5): Closed-object enclosing constraints (with `properties` + `additionalProperties: false`)
+  // above a recursive diamond DAG (`leaf -> d11`) must preserve stable structural memo keys across branches.
+  let closedDiamondLookups = 0;
+  const rawClosedDiamondDefs: Record<string, unknown> = {
+    leaf: {
+      anyOf: [
+        {
+          type: "object",
+          properties: { next: { $ref: "#/$defs/d11" } },
+          required: ["next"],
+          additionalProperties: false,
+        },
+        {
+          type: "object",
+          properties: { ok: { const: 1 } },
+          required: ["ok"],
+          additionalProperties: false,
+        },
+      ],
+    },
+  };
+  for (let level = 1; level <= 11; level++) {
+    const prev = level === 1 ? "#/$defs/leaf" : `#/$defs/d${level - 1}`;
+    rawClosedDiamondDefs[`l${level}`] = { anyOf: [{ $ref: prev }] };
+    rawClosedDiamondDefs[`r${level}`] = { anyOf: [{ $ref: prev }] };
+    rawClosedDiamondDefs[`d${level}`] = {
+      anyOf: [{ $ref: `#/$defs/l${level}` }, { $ref: `#/$defs/r${level}` }],
+    };
+  }
+  const closedDiamondRaw = {
+    type: "object",
+    properties: { ok: { type: "integer" } },
+    required: ["ok"],
+    additionalProperties: false,
+    anyOf: [{ const: {} }, { $ref: "#/$defs/d11" }],
+    $defs: rawClosedDiamondDefs,
+  };
+  expect(() => assertConcreteSchema(closedDiamondRaw)).not.toThrow();
+  const closedDiamond = {
+    ...closedDiamondRaw,
+    $defs: new Proxy(rawClosedDiamondDefs, {
+      get(target, prop, receiver) {
+        if (typeof prop === "string" && Object.hasOwn(target, prop)) closedDiamondLookups++;
+        return Reflect.get(target, prop, receiver);
+      },
+    }),
+  };
+  for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
+    closedDiamondLookups = 0;
+    const started = performance.now();
+    const value = synthesizeFromSchema(closedDiamond, strategy, rng);
+    expect(performance.now() - started).toBeLessThan(150);
+    expect(closedDiamondLookups).toBeLessThan(350);
+    expect(value).toEqual({ ok: 1 });
+    expect(() => validateValue(closedDiamondRaw, value)).not.toThrow();
+  }
+
+  // F-024: Conflicting object-only constraints in a mixed-type (`["integer", "object"]`) intersection
+  // must eliminate only `"object"`, preserving valid non-object enum values and non-enum synthesis.
+  const mixedTypeConflictEnum = {
+    enum: [1],
+    allOf: [
+      { type: ["integer", "object"], properties: {}, additionalProperties: false },
+      { type: ["integer", "object"], properties: { x: { type: "integer" } }, required: ["x"], additionalProperties: false },
+    ],
+  };
+  const mixedTypeConflictNoEnum = {
+    allOf: [
+      { type: ["integer", "object"], properties: {}, additionalProperties: false },
+      { type: ["integer", "object"], properties: { x: { type: "integer" } }, required: ["x"], additionalProperties: false },
+    ],
+  };
+  const mixedTypePropConflict = {
+    enum: [7],
+    allOf: [
+      { type: ["integer", "object"], properties: { x: { type: "string" } }, required: ["x"], additionalProperties: false },
+      { type: ["integer", "object"], properties: { x: { type: "integer" } }, required: ["x"], additionalProperties: false },
+    ],
+  };
+  for (const mixedSchema of [mixedTypeConflictEnum, mixedTypeConflictNoEnum, mixedTypePropConflict]) {
+    expect(() => assertConcreteSchema(mixedSchema)).not.toThrow();
+    for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
+      const value = synthesizeFromSchema(mixedSchema, strategy, rng);
+      expect(typeof value).toBe("number");
+      expect(() => validateValue(mixedSchema, value)).not.toThrow();
+    }
+  }
+
+  // F-025: Enum `multipleOf` filtering must match runtime Ajv semantics exactly across large integers
+  // and fractional divisors (never admitting invalid endpoints via a 1e-9 quotient tolerance).
+  const bigMultipleOfEnum = {
+    type: "integer",
+    multipleOf: 10000000000,
+    enum: [1, 10000000000, 2],
+  };
+  const tenthMultipleOfEnum = {
+    type: "number",
+    multipleOf: 0.1,
+    enum: [0.3, 0.2, 0.35],
+  };
+  const quarterMultipleOfEnum = {
+    type: "number",
+    multipleOf: 0.25,
+    enum: [0.1, 0.5, 0.7],
+  };
+  for (const [schemaCase, expected] of [
+    [bigMultipleOfEnum, 10000000000],
+    [tenthMultipleOfEnum, 0.2],
+    [quarterMultipleOfEnum, 0.5],
+  ] as const) {
+    expect(() => assertConcreteSchema(schemaCase)).not.toThrow();
+    for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
+      const value = synthesizeFromSchema(schemaCase, strategy, rng);
+      expect(value).toBe(expected);
+      expect(() => validateValue(schemaCase, value)).not.toThrow();
+    }
+  }
 });

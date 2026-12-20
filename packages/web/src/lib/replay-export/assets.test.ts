@@ -257,6 +257,36 @@ test("parseStaticImageDimensions reads complete PNG, JPEG, and WebP containers a
   // Missing 90 of 145 audio frames (55 audio frames + 1 Info frame remaining) MUST be "corrupt".
   const missing90FramesMp3 = realMp3.subarray(0, 10 + id3Size + 56 * 576);
   expect(inspectAudioContainer(missing90FramesMp3, 5184)).toBe("corrupt");
+  // F-026: Complete MPEG audio with structurally valid trailing APEv2 metadata (header+footer,
+  // footer-only, or APEv2 followed by ID3v1) MUST pass as "valid", while truncated audio + APEv2 stays "corrupt".
+  const makeApeV2Tag = (withHeader: boolean) => {
+    const key = Buffer.from("Title", "ascii");
+    const val = Buffer.from("House Door", "utf8");
+    const item = Buffer.alloc(8 + key.length + 1 + val.length);
+    item.writeUInt32LE(val.length, 0);
+    item.writeUInt32LE(0, 4);
+    key.copy(item, 8);
+    item[8 + key.length] = 0;
+    val.copy(item, 8 + key.length + 1);
+    const tagSize = item.length + 32;
+    const makeBlock = (isHeader: boolean) => {
+      const b = Buffer.alloc(32);
+      b.write("APETAGEX", 0, "ascii");
+      b.writeUInt32LE(2000, 8);
+      b.writeUInt32LE(tagSize, 12);
+      b.writeUInt32LE(1, 16);
+      b.writeUInt32LE((((withHeader ? 0x80000000 : 0) | (isHeader ? 0x20000000 : 0)) >>> 0), 20);
+      return b;
+    };
+    return withHeader ? Buffer.concat([makeBlock(true), item, makeBlock(false)]) : Buffer.concat([item, makeBlock(false)]);
+  };
+  const id3v1Footer = Buffer.alloc(128);
+  id3v1Footer.write("TAG", 0, "ascii");
+  expect(inspectAudioContainer(Buffer.concat([realMp3, makeApeV2Tag(true)]), 5184)).toBe("valid");
+  expect(inspectAudioContainer(Buffer.concat([realMp3, makeApeV2Tag(false)]), 5184)).toBe("valid");
+  expect(inspectAudioContainer(Buffer.concat([realMp3, makeApeV2Tag(true), id3v1Footer]), 5184)).toBe("valid");
+  expect(inspectAudioContainer(Buffer.concat([realMp3.subarray(0, realMp3.length - 576), makeApeV2Tag(true)]), 5184)).toBe("corrupt");
+  expect(inspectAudioContainer(Buffer.concat([realMp3, makeApeV2Tag(true).subarray(0, 40)]), 5184)).toBe("corrupt");
   // Headerless raw CBR MP3 (ID3v2 + Info header frame stripped) passes with its true duration,
   // and fails when truncated by 2 complete frames (1152 bytes = 72 ms) against expectedDurationMs.
   const rawCbrMp3 = realMp3.subarray(10 + id3Size + 576);

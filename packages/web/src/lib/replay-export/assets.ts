@@ -151,6 +151,65 @@ function readMpegVbrHeader(
   return null;
 }
 
+function matchesAscii(bytes: Uint8Array, offset: number, text: string): boolean {
+  if (offset < 0 || offset + text.length > bytes.byteLength) return false;
+  for (let i = 0; i < text.length; i++) {
+    if (bytes[offset + i] !== text.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function findTrailingApeTagStart(
+  bytes: Uint8Array,
+  view: DataView,
+  endOffset: number,
+  minStart: number,
+): number | null {
+  if (endOffset - 32 < minStart) return null;
+  const footerStart = endOffset - 32;
+  if (!matchesAscii(bytes, footerStart, "APETAGEX")) return null;
+  const version = view.getUint32(footerStart + 8, true);
+  if (version !== 2000 && version !== 1000) return null;
+  const tagSize = view.getUint32(footerStart + 12, true);
+  const itemCount = view.getUint32(footerStart + 16, true);
+  const flags = view.getUint32(footerStart + 20, true);
+  // Bit 29 set means header; trailing footer MUST have bit 29 clear.
+  if (tagSize < 32 || (flags & 0x20000000) !== 0) return null;
+  const hasHeader = version === 2000 && (flags & 0x80000000) !== 0;
+  const tagStart = endOffset - tagSize - (hasHeader ? 32 : 0);
+  if (tagStart < minStart) return null;
+  if (hasHeader) {
+    if (!matchesAscii(bytes, tagStart, "APETAGEX")) return null;
+    if (
+      view.getUint32(tagStart + 8, true) !== version ||
+      view.getUint32(tagStart + 12, true) !== tagSize ||
+      view.getUint32(tagStart + 16, true) !== itemCount ||
+      (view.getUint32(tagStart + 20, true) & 0x20000000) === 0
+    ) {
+      return null;
+    }
+  }
+  const itemsStart = tagStart + (hasHeader ? 32 : 0);
+  let cursor = itemsStart;
+  for (let i = 0; i < itemCount; i++) {
+    if (cursor + 8 > footerStart) return null;
+    const itemLen = view.getUint32(cursor, true);
+    cursor += 8;
+    let keyLen = 0;
+    while (cursor < footerStart && bytes[cursor] !== 0) {
+      const ch = bytes[cursor]!;
+      if (ch < 0x20 || ch > 0x7e) return null;
+      cursor++;
+      keyLen++;
+    }
+    if (keyLen < 2 || cursor >= footerStart || bytes[cursor] !== 0) return null;
+    cursor++;
+    if (cursor + itemLen > footerStart) return null;
+    cursor += itemLen;
+  }
+  return cursor === footerStart ? tagStart : null;
+}
+
 function inspectMpegAudioStream(
   bytes: Uint8Array,
   view: DataView,
@@ -165,6 +224,18 @@ function inspectMpegAudioStream(
     skippedZeros++;
   }
   const audioStart = offset;
+  // Identify structurally valid trailing ID3v1 and/or APEv2 metadata boundaries so complete
+  // streams carrying trailing tags stop cleanly without misclassifying metadata as truncation.
+  const id3v1Start =
+    len - 128 >= audioStart && matchesAscii(bytes, len - 128, "TAG") ? len - 128 : null;
+  const apeBeforeId3Start =
+    id3v1Start !== null ? findTrailingApeTagStart(bytes, view, id3v1Start, audioStart) : null;
+  const apeAtEofStart = findTrailingApeTagStart(bytes, view, len, audioStart);
+  const validTrailingTagStarts = new Set<number>();
+  if (id3v1Start !== null) validTrailingTagStarts.add(id3v1Start);
+  if (apeBeforeId3Start !== null) validTrailingTagStarts.add(apeBeforeId3Start);
+  if (apeAtEofStart !== null) validTrailingTagStarts.add(apeAtEofStart);
+
   let frames = 0;
   let totalDurationMs = 0;
   let firstFrameDurationMs = 0;
@@ -172,14 +243,8 @@ function inspectMpegAudioStream(
   let audioEnd = len;
 
   while (offset < len) {
-    // Allow an exact trailing 128-byte ID3v1 TAG footer once at least one MPEG frame was parsed.
-    if (
-      frames >= 1 &&
-      offset + 128 === len &&
-      bytes[offset] === 0x54 &&
-      bytes[offset + 1] === 0x41 &&
-      bytes[offset + 2] === 0x47
-    ) {
+    // Allow an exact structurally valid trailing ID3v1 and/or APEv2 tag once at least one MPEG frame was parsed.
+    if (frames >= 1 && validTrailingTagStarts.has(offset)) {
       audioEnd = offset;
       break;
     }

@@ -98,32 +98,104 @@ function stripSchemaMetadata(schema: JsonSchema): JsonSchema {
 
 let nextSchemaObjectId = 1;
 const schemaObjectIds = new WeakMap<object, number>();
+const schemaIdentityCache = new WeakMap<object, string>();
 
-function schemaIdentityKey(schema: JsonSchema): string {
+function getSchemaObjectId(obj: object): number {
+  let id = schemaObjectIds.get(obj);
+  if (id === undefined) {
+    id = nextSchemaObjectId++;
+    schemaObjectIds.set(obj, id);
+  }
+  return id;
+}
+
+function encodeSchemaFieldForKey(key: string, value: unknown, active: Set<object>): unknown {
+  if (key === "properties" || key === "patternProperties") {
+    if (!isRecord(value)) return value;
+    const entries: Array<[string, unknown]> = [];
+    for (const propKey of Object.keys(value).sort()) {
+      const child = value[propKey];
+      entries.push([propKey, isRecord(child) ? schemaIdentityKeyInternal(child, active) : child]);
+    }
+    return entries;
+  }
+  if (key === "allOf" || key === "anyOf" || key === "oneOf" || key === "prefixItems") {
+    if (!Array.isArray(value)) return value;
+    return value.map((item) => (isRecord(item) ? schemaIdentityKeyInternal(item, active) : item));
+  }
+  if (
+    key === "items"
+    || key === "additionalProperties"
+    || key === "not"
+    || key === "if"
+    || key === "then"
+    || key === "else"
+    || key === "contains"
+    || key === "propertyNames"
+  ) {
+    return isRecord(value) ? schemaIdentityKeyInternal(value, active) : value;
+  }
+  if (key === "required" && Array.isArray(value)) {
+    return [...value].filter((item): item is string => typeof item === "string").sort();
+  }
+  return value;
+}
+
+function computeStructuralSchemaKey(constraints: JsonSchema, active: Set<object>): string {
+  const entries: Array<[string, unknown]> = [];
+  for (const key of Object.keys(constraints).sort()) {
+    entries.push([key, encodeSchemaFieldForKey(key, constraints[key], active)]);
+  }
+  return `struct:${canonicalDigest(entries)}`;
+}
+
+function schemaIdentityKeyInternal(schema: JsonSchema, active: Set<object>): string {
+  const cached = schemaIdentityCache.get(schema);
+  if (cached !== undefined) return cached;
+  if (active.has(schema)) return `cycle:${getSchemaObjectId(schema)}`;
+
   const constraints = stripSchemaMetadata(schema);
   if (typeof constraints.$ref === "string") {
     const { $ref: ref, ...siblings } = constraints;
-    return Object.keys(siblings).length === 0
-      ? `ref:${ref}`
-      : `ref:${ref}:${canonicalDigest(siblings)}`;
+    if (Object.keys(siblings).length === 0) {
+      const key = `ref:${ref}`;
+      schemaIdentityCache.set(schema, key);
+      return key;
+    }
+    active.add(schema);
+    const sibKey = computeStructuralSchemaKey(siblings, active);
+    active.delete(schema);
+    const key = `ref:${ref}:${sibKey}`;
+    if (!sibKey.includes("cycle:")) schemaIdentityCache.set(schema, key);
+    return key;
   }
-  const keys = Object.keys(constraints);
-  if (
-    keys.length <= 8
-    && !("properties" in constraints)
-    && !("items" in constraints)
-    && !("anyOf" in constraints)
-    && !("oneOf" in constraints)
-    && !("allOf" in constraints)
-  ) {
-    return `leaf:${canonicalDigest(constraints)}`;
+
+  active.add(schema);
+  const key = computeStructuralSchemaKey(constraints, active);
+  active.delete(schema);
+  if (!key.includes("cycle:")) schemaIdentityCache.set(schema, key);
+  return key;
+}
+
+function schemaIdentityKey(schema: JsonSchema): string {
+  return schemaIdentityKeyInternal(schema, new Set());
+}
+
+const ALL_JSON_SCHEMA_TYPES = ["null", "boolean", "integer", "number", "string", "array", "object"] as const;
+
+function removeJsonSchemaType(currentType: unknown, forbiddenType: string): unknown {
+  if (currentType === undefined) {
+    return ALL_JSON_SCHEMA_TYPES.filter((candidate) => candidate !== forbiddenType);
   }
-  let id = schemaObjectIds.get(schema);
-  if (id === undefined) {
-    id = nextSchemaObjectId++;
-    schemaObjectIds.set(schema, id);
+  if (typeof currentType === "string") {
+    return currentType === forbiddenType ? [] : currentType;
   }
-  return `obj:${id}`;
+  if (Array.isArray(currentType)) {
+    const remaining = currentType.filter((candidate) => candidate !== forbiddenType);
+    if (remaining.length === 1) return remaining[0];
+    return remaining;
+  }
+  return currentType;
 }
 
 function unorderedPairKey(leftKey: string, rightKey: string): string {
@@ -272,9 +344,11 @@ function matchesEnclosingSchema(
       if (typeof schema.exclusiveMinimum === "number" && val <= schema.exclusiveMinimum) return finish(false);
       if (typeof schema.maximum === "number" && val > schema.maximum) return finish(false);
       if (typeof schema.exclusiveMaximum === "number" && val >= schema.exclusiveMaximum) return finish(false);
-      if (typeof schema.multipleOf === "number" && schema.multipleOf > 0) {
+      if (typeof schema.multipleOf === "number") {
+        if (schema.multipleOf === 0) return finish(false);
         const ratio = val / schema.multipleOf;
-        if (Math.abs(ratio - Math.round(ratio)) > 1e-9) return finish(false);
+        // Match Ajv's exact default `multipleOf` runtime check (`res !== parseInt(res)`).
+        if (ratio !== parseInt(String(ratio), 10)) return finish(false);
       }
     } else if (Array.isArray(val)) {
       if (typeof schema.minItems === "number" && val.length < schema.minItems) return finish(false);
@@ -599,8 +673,13 @@ function intersectSchemasTracked(
       (aClosed && [...req].some((key) => !isRecord(a.properties) || !Object.hasOwn(a.properties, key)))
       || (bClosed && [...req].some((key) => !isRecord(b.properties) || !Object.hasOwn(b.properties, key)))
       || (merged.additionalProperties === false && [...req].some((key) => !Object.hasOwn(mergedProps, key)))
+      || [...req].some((key) => {
+        const propSchema = mergedProps[key];
+        return propSchema === false || (isRecord(propSchema) && Array.isArray(propSchema.type) && propSchema.type.length === 0);
+      })
     ) {
-      merged.type = [];
+      // Object-only keyword conflicts only eliminate `"object"`, preserving valid non-object types.
+      merged.type = removeJsonSchemaType(merged.type, "object");
     }
   }
 
