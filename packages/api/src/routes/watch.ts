@@ -36,6 +36,8 @@ type WatchRouteEnv = {
 
 const MAX_LOCAL_RATE_BUCKETS = 4_096;
 const WATCH_ANON_PEER_AGGREGATE_LIMIT = 600;
+const WATCH_PROGRESS_READ_IDS_PER_MIN = 600;
+const WATCH_PROGRESS_READ_PEER_IDS_PER_MIN = 3_000;
 const WATCH_RATE_WINDOW_MS = 60_000;
 
 class LocalFixedWindowRateLimiter {
@@ -46,8 +48,15 @@ class LocalFixedWindowRateLimiter {
   consumeMulti(buckets: readonly FixedWindowBucketSpec[]): { allowed: true } | { allowed: false; retryAfterSeconds: number } {
     const now = this.now();
     for (const spec of buckets) {
+      const cost = Math.max(1, Math.floor(spec.cost ?? 1));
       const existing = this.buckets.get(spec.key);
-      if (existing && existing.resetAt > now && existing.count >= spec.limit) {
+      if (cost > spec.limit) {
+        return {
+          allowed: false,
+          retryAfterSeconds: Math.max(1, Math.ceil(spec.windowMs / 1_000)),
+        };
+      }
+      if (existing && existing.resetAt > now && existing.count + cost > spec.limit) {
         return {
           allowed: false,
           retryAfterSeconds: Math.max(1, Math.ceil((existing.resetAt - now) / 1_000)),
@@ -55,13 +64,14 @@ class LocalFixedWindowRateLimiter {
       }
     }
     for (const spec of buckets) {
+      const cost = Math.max(1, Math.floor(spec.cost ?? 1));
       let existing = this.buckets.get(spec.key);
       if (!existing || existing.resetAt <= now) {
         this.prune(now);
         existing = { count: 0, resetAt: now + spec.windowMs };
         this.buckets.set(spec.key, existing);
       }
-      existing.count += 1;
+      existing.count += cost;
     }
     return { allowed: true };
   }
@@ -141,6 +151,8 @@ export interface WatchRouteOptions {
   allowedOrigins?: ReadonlySet<string>;
   nowMs?: () => number;
   anonymousPeerAggregateLimit?: number;
+  progressReadIdsPerMin?: number;
+  progressReadPeerIdsPerMin?: number;
 }
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
@@ -253,6 +265,8 @@ export function createWatchRoutes(db: DrizzleDB, options: WatchRouteOptions = {}
   const app = new Hono<WatchRouteEnv>();
   const nowMs = options.nowMs ?? (() => Date.now());
   const peerAggregateLimit = options.anonymousPeerAggregateLimit ?? WATCH_ANON_PEER_AGGREGATE_LIMIT;
+  const progressReadUserLimit = options.progressReadIdsPerMin ?? WATCH_PROGRESS_READ_IDS_PER_MIN;
+  const progressReadPeerLimit = options.progressReadPeerIdsPerMin ?? WATCH_PROGRESS_READ_PEER_IDS_PER_MIN;
   const localLimiter = new LocalFixedWindowRateLimiter(nowMs);
   const allowedOrigins = configuredAllowedWatchOrigins(options.allowedOrigins);
 
@@ -292,6 +306,28 @@ export function createWatchRoutes(db: DrizzleDB, options: WatchRouteOptions = {}
     return localLimiter.consumeMulti(buckets);
   };
 
+  const consumeProgressReadQuota = (
+    c: Context<WatchRouteEnv>,
+    userId: string,
+    readCost: number,
+  ) => {
+    const cost = Math.max(1, Math.floor(readCost));
+    return consumeRateLimits([
+      {
+        key: `watch:progress-read:user:${userId}`,
+        limit: progressReadUserLimit,
+        windowMs: WATCH_RATE_WINDOW_MS,
+        cost,
+      },
+      {
+        key: `watch:progress-read:peer:${requestWatchPeerBucket(c)}`,
+        limit: progressReadPeerLimit,
+        windowMs: WATCH_RATE_WINDOW_MS,
+        cost,
+      },
+    ]);
+  };
+
   app.post("/api/watch/progress/batch", async (c) => {
     c.header("Cache-Control", "private, no-store");
     const blocked = rejectUntrustedWrite(c);
@@ -320,8 +356,15 @@ export function createWatchRoutes(db: DrizzleDB, options: WatchRouteOptions = {}
       }
       validIds.push(candidate);
     }
+    const uniqueIds = [...new Set(validIds)];
+    const readCost = Math.max(1, uniqueIds.length);
+    const limitResult = await consumeProgressReadQuota(c, resolved.session.userId, readCost);
+    if (!limitResult.allowed) {
+      c.header("Retry-After", String(limitResult.retryAfterSeconds));
+      return c.json({ error: "Too many watch progress read requests" }, 429);
+    }
     try {
-      const items = await readUserWatchProgressBatch(db, resolved.session.userId, validIds);
+      const items = await readUserWatchProgressBatch(db, resolved.session.userId, uniqueIds);
       return c.json({ items });
     } catch (error) {
       if (error instanceof WatchBatchReadIncompleteError) {
@@ -341,6 +384,11 @@ export function createWatchRoutes(db: DrizzleDB, options: WatchRouteOptions = {}
     const gameId = c.req.param("gameId") ?? "";
     if (!isValidWatchGameId(gameId)) {
       return c.json({ error: "Invalid game identifier" }, 400);
+    }
+    const limitResult = await consumeProgressReadQuota(c, resolved.session.userId, 1);
+    if (!limitResult.allowed) {
+      c.header("Retry-After", String(limitResult.retryAfterSeconds));
+      return c.json({ error: "Too many watch progress read requests" }, 429);
     }
     const progress = await readUserWatchProgress(db, resolved.session.userId, gameId);
     return c.json({ progress });

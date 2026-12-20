@@ -2620,4 +2620,117 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
       else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = origAsyncQueueUrl;
     }
   });
+
+  test("rate-limits authenticated watch progress batch and single reads by unique ID cost and peer aggregate before storage reads", async () => {
+    const userA = await insertUser();
+    const userB = await insertUser();
+    const tokenA = await createSessionToken(userA, { roles: ["gamer"], permissions: [] });
+    const tokenB = await createSessionToken(userB, { roles: ["gamer"], permissions: [] });
+
+    let batchReadCalls = 0;
+    let singleReadCalls = 0;
+    setCloudWatchStateTransportForTests({
+      readUserProgress: async () => {
+        singleReadCalls += 1;
+        return null;
+      },
+      readUserProgressBatch: async () => {
+        batchReadCalls += 1;
+        return {};
+      },
+      putUserProgress: async () => ({ saved: true }),
+      recordUniqueView: async () => ({ counted: true }),
+      recordMomentReaction: async () => ({ sentiment: "up", tapCount: 1 }),
+      listDirtyGames: async () => [],
+      readGameStats: async () => null,
+      listGameReactions: async () => [],
+      listDirtyGameReactionsPage: async () => ({ items: [], hasMore: false }),
+      clearDirtyGameReactionIfUnchanged: async () => true,
+      clearDirtyGameIfUnchanged: async () => true,
+      deleteOrphanGameWatchData: async () => {},
+      isUserDeleted: async () => false,
+      deleteUserWatchData: async () => ({ deletedProgressCount: 0, anonymizedReactionCount: 0 }),
+    });
+
+    const app = createWatchRoutes(db, {
+      progressReadIdsPerMin: 5,
+      progressReadPeerIdsPerMin: 7,
+    });
+
+    // User A reads 4 unique IDs (duplicates in payload count once) -> allowed (4/5 user, 4/7 peer).
+    const batch1 = await app.request(
+      "/api/watch/progress/batch",
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${tokenA}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ gameIds: ["g1", "g2", "g3", "g4", "g4"] }),
+      },
+      { clientAddress: "198.51.100.5" },
+    );
+    expect(batch1.status).toBe(200);
+    expect(batchReadCalls).toBe(1);
+
+    // User A requests 2 more IDs -> exceeds per-user quota (4 + 2 > 5) BEFORE calling readUserProgressBatch!
+    const batch2 = await app.request(
+      "/api/watch/progress/batch",
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${tokenA}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ gameIds: ["g5", "g6"] }),
+      },
+      { clientAddress: "198.51.100.5" },
+    );
+    expect(batch2.status).toBe(429);
+    expect(Number(batch2.headers.get("Retry-After"))).toBeGreaterThanOrEqual(1);
+    expect(batchReadCalls).toBe(1);
+
+    // User A still has 1 remaining unit -> single GET succeeds (5/5 user, 5/7 peer), then next single GET returns 429!
+    const get1 = await app.request(
+      "/api/watch/progress/g5",
+      {
+        method: "GET",
+        headers: { Authorization: `Bearer ${tokenA}` },
+      },
+      { clientAddress: "198.51.100.5" },
+    );
+    expect(get1.status).toBe(200);
+    expect(singleReadCalls).toBe(1);
+
+    const get2 = await app.request(
+      "/api/watch/progress/g6",
+      {
+        method: "GET",
+        headers: { Authorization: `Bearer ${tokenA}` },
+      },
+      { clientAddress: "198.51.100.5" },
+    );
+    expect(get2.status).toBe(429);
+    expect(singleReadCalls).toBe(1);
+
+    // User B from the SAME peer (5/7 peer used) requesting 3 IDs exceeds peer aggregate (5 + 3 > 7) -> 429 BEFORE storage!
+    const peerBlocked = await app.request(
+      "/api/watch/progress/batch",
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${tokenB}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ gameIds: ["g1", "g2", "g3"] }),
+      },
+      { clientAddress: "198.51.100.5" },
+    );
+    expect(peerBlocked.status).toBe(429);
+    expect(batchReadCalls).toBe(1);
+
+    // User B requesting 2 IDs fits in the remaining peer quota (5 + 2 <= 7) -> 200!
+    const peerAllowed = await app.request(
+      "/api/watch/progress/batch",
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${tokenB}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ gameIds: ["g1", "g2"] }),
+      },
+      { clientAddress: "198.51.100.5" },
+    );
+    expect(peerAllowed.status).toBe(200);
+    expect(batchReadCalls).toBe(2);
+  });
 });

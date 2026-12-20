@@ -13,6 +13,8 @@ export interface FixedWindowBucketSpec {
   key: string;
   limit: number;
   windowMs: number;
+  /** Optional positive integer cost charged against `limit` (defaults to 1). */
+  cost?: number;
 }
 
 export type RateLimitConsumeResult =
@@ -197,32 +199,59 @@ export function createAwsSigV4RateLimitsTransport(
     return (await response.json()) as T;
   }
 
-  const consumeSingle = async (
-    bucket: FixedWindowBucketSpec,
-    nowMs: number,
-  ): Promise<RateLimitConsumeResult> => {
+  const buildBucketUpdate = (bucket: FixedWindowBucketSpec, nowMs: number) => {
     const { windowId, retryAfterSeconds, ttlEpochSeconds } = fixedWindowTiming(
       bucket.windowMs,
       nowMs,
     );
+    const cost = Math.max(1, Math.floor(bucket.cost ?? 1));
+    const safeLimit = Math.max(0, Math.floor(bucket.limit));
     const pk = `rl:${bucket.key}:${windowId}`;
+    if (cost > safeLimit) {
+      return { overflow: true as const, retryAfterSeconds };
+    }
+    const update = cost === 1
+      ? {
+          TableName: config.tableName,
+          Key: { pk: { S: pk } },
+          UpdateExpression: "ADD #count :one SET #ttl = if_not_exists(#ttl, :ttl)",
+          ConditionExpression: "attribute_not_exists(#count) OR #count < :limit",
+          ExpressionAttributeNames: { "#count": "count", "#ttl": "ttl" },
+          ExpressionAttributeValues: {
+            ":one": { N: "1" },
+            ":limit": { N: String(safeLimit) },
+            ":ttl": { N: String(ttlEpochSeconds) },
+          },
+        }
+      : {
+          TableName: config.tableName,
+          Key: { pk: { S: pk } },
+          UpdateExpression: "ADD #count :cost SET #ttl = if_not_exists(#ttl, :ttl)",
+          ConditionExpression: "attribute_not_exists(#count) OR #count <= :maxExisting",
+          ExpressionAttributeNames: { "#count": "count", "#ttl": "ttl" },
+          ExpressionAttributeValues: {
+            ":cost": { N: String(cost) },
+            ":maxExisting": { N: String(safeLimit - cost) },
+            ":ttl": { N: String(ttlEpochSeconds) },
+          },
+        };
+    return { overflow: false as const, retryAfterSeconds, update };
+  };
+
+  const consumeSingle = async (
+    bucket: FixedWindowBucketSpec,
+    nowMs: number,
+  ): Promise<RateLimitConsumeResult> => {
+    const built = buildBucketUpdate(bucket, nowMs);
+    if (built.overflow) {
+      return { allowed: false, retryAfterSeconds: built.retryAfterSeconds };
+    }
     try {
-      await ddbRequest("UpdateItem", {
-        TableName: config.tableName,
-        Key: { pk: { S: pk } },
-        UpdateExpression: "ADD #count :one SET #ttl = if_not_exists(#ttl, :ttl)",
-        ConditionExpression: "attribute_not_exists(#count) OR #count < :limit",
-        ExpressionAttributeNames: { "#count": "count", "#ttl": "ttl" },
-        ExpressionAttributeValues: {
-          ":one": { N: "1" },
-          ":limit": { N: String(bucket.limit) },
-          ":ttl": { N: String(ttlEpochSeconds) },
-        },
-      });
+      await ddbRequest("UpdateItem", built.update);
       return { allowed: true };
     } catch (error) {
       if (error instanceof DynamoRequestError && error.isConditionalCheckFailed) {
-        return { allowed: false, retryAfterSeconds };
+        return { allowed: false, retryAfterSeconds: built.retryAfterSeconds };
       }
       throw error;
     }
@@ -236,29 +265,17 @@ export function createAwsSigV4RateLimitsTransport(
       if (buckets.length === 1) return consumeSingle(buckets[0]!, nowMs);
 
       let maxRetryAfterSeconds = 1;
-      const transactItems = buckets.map((bucket) => {
-        const { windowId, retryAfterSeconds, ttlEpochSeconds } = fixedWindowTiming(
-          bucket.windowMs,
-          nowMs,
-        );
-        if (retryAfterSeconds > maxRetryAfterSeconds) {
-          maxRetryAfterSeconds = retryAfterSeconds;
+      const transactItems: Array<{ Update: Record<string, unknown> }> = [];
+      for (const bucket of buckets) {
+        const built = buildBucketUpdate(bucket, nowMs);
+        if (built.retryAfterSeconds > maxRetryAfterSeconds) {
+          maxRetryAfterSeconds = built.retryAfterSeconds;
         }
-        return {
-          Update: {
-            TableName: config.tableName,
-            Key: { pk: { S: `rl:${bucket.key}:${windowId}` } },
-            UpdateExpression: "ADD #count :one SET #ttl = if_not_exists(#ttl, :ttl)",
-            ConditionExpression: "attribute_not_exists(#count) OR #count < :limit",
-            ExpressionAttributeNames: { "#count": "count", "#ttl": "ttl" },
-            ExpressionAttributeValues: {
-              ":one": { N: "1" },
-              ":limit": { N: String(bucket.limit) },
-              ":ttl": { N: String(ttlEpochSeconds) },
-            },
-          },
-        };
-      });
+        if (built.overflow) {
+          return { allowed: false, retryAfterSeconds: maxRetryAfterSeconds };
+        }
+        transactItems.push({ Update: built.update });
+      }
 
       try {
         await ddbRequest("TransactWriteItems", { TransactItems: transactItems });
