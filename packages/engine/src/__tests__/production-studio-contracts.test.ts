@@ -439,6 +439,7 @@ describe("Phase 2 Studio task cost fields & media/retake HTTP contracts", () => 
     const retakeReq = decodeAudioClipRetakeRequest({
       requestId: "retake-req-1",
       momentIds: ["pm1:a", "pm1:a"],
+      audience: "mystery",
       direction: {
         style: "dry, deadpan",
         vocalCuesText: "I trust Ada. <short pause> Do you?",
@@ -449,10 +450,12 @@ describe("Phase 2 Studio task cost fields & media/retake HTTP contracts", () => 
       autoActivate: true,
     });
     expect(retakeReq.momentIds).toEqual(["pm1:a"]);
+    expect(retakeReq.audience).toBe("mystery");
 
-    // Rejects mismatched provider/voice, conflicting voiceIds, invalid direction tags, oversized style
+    // Rejects mismatched provider/voice, conflicting voiceIds, invalid direction tags, oversized style, invalid audience
     for (const bad of [
       { requestId: "r1", momentIds: [] },
+      { requestId: "r1", momentIds: ["pm1:a"], audience: "combined" },
       { requestId: "r1", momentIds: ["pm1:a"], provider: "gemini", voiceId: "ara" },
       { requestId: "r1", momentIds: ["pm1:a"], provider: "xai", voiceId: "google-kore" },
       { requestId: "r1", momentIds: ["pm1:a"], voiceId: "google-kore", direction: { voiceId: "google-puck" } },
@@ -474,7 +477,12 @@ describe("Phase 2 Studio task cost fields & media/retake HTTP contracts", () => 
     expect(() => decodeAudioClipRetakeResponse({ ...retakeRes, status: "cancelled" })).toThrow();
 
     expect(decodeAudioClipActivateRequest({ versionId: "ver-2" })).toEqual({ versionId: "ver-2" });
+    expect(decodeAudioClipActivateRequest({ versionId: "ver-2", audience: "mystery" })).toEqual({
+      versionId: "ver-2",
+      audience: "mystery",
+    });
     expect(() => decodeAudioClipActivateRequest({ versionId: "  " })).toThrow();
+    expect(() => decodeAudioClipActivateRequest({ versionId: "ver-2", audience: "invalid" })).toThrow();
     expect(() => decodeAudioClipActivateRequest({ versionId: "ver-2", extra: true })).toThrow();
 
     const activateRes = {

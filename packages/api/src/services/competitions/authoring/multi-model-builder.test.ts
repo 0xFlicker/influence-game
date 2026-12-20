@@ -29,7 +29,7 @@ import {
   decodeEngineCriticReview, decodeVisualCriticReview, engineCriticTask, preparePreviewAssetsAndScenes,
   verifyPresenterIsolation, visualCriticTask,
 } from "./critics";
-import { runAdversarialFuzzRollout } from "./fuzz-runner";
+import { runAdversarialFuzzRollout, synthesizeFromSchema } from "./fuzz-runner";
 import { competitionHandoff } from "./package";
 import { buildRoomPrompt, planBuildRooms } from "./room-generator";
 import { fixtureAudit, fixtureDesign } from "./test-fixtures";
@@ -749,5 +749,160 @@ test("runBoundedCritic retries malformed responses, reconciles interrupted recov
     const result = await runBoundedCritic(session, "engine_critic", 2, progress, dummyTask, decode, classify, signal);
     expect(result).toEqual({ kind: "passed_prior" });
     expect(stopped).toEqual([]);
+  }
+
+  // 7) Worker crashed after final critic pass returned needs_repair (criticPendingRepair matches current draft):
+  // MUST return pending_repair so Gate 1 routes back to repair/needs_revision instead of passing the rejected draft!
+  {
+    const progress = {
+      authoringPhase: "engine_critic" as const,
+      criticCalls: { engine: 2, visual: 0, render: 0 },
+      criticStatus: { engine: "needs_action" as const },
+      criticPendingRepair: {
+        engine: { draftSha256: "sha-rejected-v2", diagnostic: "Engine Code Critic requested repairs: fix tiebreak" },
+      },
+      draft: { sha256: "sha-rejected-v2" },
+    };
+    let dispatched = 0;
+    const session: BoundedCriticSession = {
+      current: () => ({ stage: "checking" }),
+      critique: async () => { dispatched++; return { status: "skipped_budget" }; },
+      stop: async () => {},
+    };
+    const result = await runBoundedCritic(session, "engine_critic", 2, progress, dummyTask, decode, classify, signal);
+    expect(result).toEqual({ kind: "pending_repair", diagnostic: "Engine Code Critic requested repairs: fix tiebreak" });
+    expect(dispatched).toBe(0);
+  }
+
+  // 8) Worker crashed after pass 1 (priorCalls < maxPasses) returned needs_repair before routing to authoring:
+  // MUST return pending_repair instead of burning pass 2 on the same unrepaired draft!
+  {
+    const progress = {
+      authoringPhase: "engine_critic" as const,
+      criticCalls: { engine: 1, visual: 0, render: 0 },
+      criticStatus: { engine: "needs_action" as const },
+      criticPendingRepair: {
+        engine: { draftSha256: "sha-rejected-v1", diagnostic: "Fix pass 1 defect" },
+      },
+      draft: { sha256: "sha-rejected-v1" },
+    };
+    let dispatched = 0;
+    const session: BoundedCriticSession = {
+      current: () => ({ stage: "checking" }),
+      critique: async () => { dispatched++; return { status: "skipped_budget" }; },
+      stop: async () => {},
+    };
+    const result = await runBoundedCritic(session, "engine_critic", 2, progress, dummyTask, decode, classify, signal);
+    expect(result).toEqual({ kind: "pending_repair", diagnostic: "Fix pass 1 defect" });
+    expect(dispatched).toBe(0);
+  }
+
+  // 9) Once routed to repair and a new repaired draft is submitted (routed_to_repair OR different draft sha),
+  // exhausted critic passes proceed cleanly as passed_prior and clear stale criticPendingRepair.
+  {
+    const progress: {
+      authoringPhase: "engine";
+      criticCalls: { engine: number; visual: number; render: number };
+      criticStatus: { engine: "routed_to_repair" };
+      criticPendingRepair: { engine?: { draftSha256: string; diagnostic: string } };
+      draft: { sha256: string };
+    } = {
+      authoringPhase: "engine",
+      criticCalls: { engine: 2, visual: 0, render: 0 },
+      criticStatus: { engine: "routed_to_repair" },
+      criticPendingRepair: { engine: { draftSha256: "sha-old", diagnostic: "Old diagnostic" } },
+      draft: { sha256: "sha-repaired-v3" },
+    };
+    const session: BoundedCriticSession = {
+      current: () => ({ stage: "checking" }),
+      critique: async () => ({ status: "skipped_budget" }),
+      stop: async () => {},
+    };
+    const result = await runBoundedCritic(session, "engine_critic", 2, progress, dummyTask, decode, classify, signal);
+    expect(result).toEqual({ kind: "passed_prior" });
+    expect(progress.criticPendingRepair.engine).toBeUndefined();
+  }
+
+  // 10) Legacy checkpoint crash recovery: no criticPendingRepair field, but still stuck in authoringPhase="engine_critic"
+  // with criticStatus="needs_action" -> MUST recover as pending_repair instead of passing.
+  {
+    const progress = {
+      authoringPhase: "engine_critic" as const,
+      criticCalls: { engine: 2, visual: 0, render: 0 },
+      criticStatus: { engine: "needs_action" as const },
+      diagnostic: "Legacy diagnostic from engine critic",
+    };
+    const session: BoundedCriticSession = {
+      current: () => ({ stage: "checking" }),
+      critique: async () => ({ status: "skipped_budget" }),
+      stop: async () => {},
+    };
+    const result = await runBoundedCritic(session, "engine_critic", 2, progress, dummyTask, decode, classify, signal);
+    expect(result).toEqual({ kind: "pending_repair", diagnostic: "Legacy diagnostic from engine critic" });
+  }
+
+  // 11) Visual critic crash after needs_polish returns pending_repair for the unrepaired presentation draft.
+  {
+    const progress = {
+      authoringPhase: "visual_critic" as const,
+      criticCalls: { engine: 0, visual: 2, render: 1 },
+      criticStatus: { visual: "needs_action" as const },
+      criticPendingRepair: {
+        visual: { draftSha256: "sha-presenter-v1", diagnostic: "Fix overlapping seat badges" },
+      },
+      draft: { sha256: "sha-presenter-v1" },
+    };
+    let dispatched = 0;
+    const session: BoundedCriticSession = {
+      current: () => ({ stage: "checking" }),
+      critique: async () => { dispatched++; return { status: "skipped_budget" }; },
+      stop: async () => {},
+    };
+    const result = await runBoundedCritic(session, "visual_critic", 2, progress, dummyTask, decode, classify, signal);
+    expect(result).toEqual({ kind: "pending_repair", diagnostic: "Fix overlapping seat badges" });
+    expect(dispatched).toBe(0);
+  }
+});
+
+test("synthesizeFromSchema generates distinct strings and digests for uniqueItems arrays across all strategies", () => {
+  const uniqueSingleCharSchema = {
+    type: "array",
+    minItems: 2,
+    maxItems: 4,
+    uniqueItems: true,
+    items: { type: "string", minLength: 1, maxLength: 1 },
+  };
+  let seed = 0x12345678;
+  const rng = () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
+    const value = synthesizeFromSchema(uniqueSingleCharSchema, strategy, rng) as string[];
+    expect(Array.isArray(value)).toBe(true);
+    expect(value.length).toBeGreaterThanOrEqual(2);
+    expect(value.length).toBeLessThanOrEqual(4);
+    expect(new Set(value).size).toBe(value.length);
+    for (const item of value) {
+      expect(typeof item).toBe("string");
+      expect(item.length).toBe(1);
+    }
+    expect(() => validateValue(uniqueSingleCharSchema, value)).not.toThrow();
+  }
+
+  const uniqueDigestSchema = {
+    type: "array",
+    minItems: 3,
+    maxItems: 3,
+    uniqueItems: true,
+    items: { type: "string", pattern: "^sha256:[0-9a-f]{64}$" },
+  };
+  for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
+    const digests = synthesizeFromSchema(uniqueDigestSchema, strategy, rng) as string[];
+    expect(digests).toHaveLength(3);
+    expect(new Set(digests).size).toBe(3);
+    expect(() => validateValue(uniqueDigestSchema, digests)).not.toThrow();
   }
 });

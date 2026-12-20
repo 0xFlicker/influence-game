@@ -20,7 +20,7 @@ import { auditTask, decodeReview, decodeDesign, designTask, packAuthorDraft } fr
 import { eligibleBuilderModels, inferBuildSessionTitle, pickSessionNamingModel } from "./build-provider";
 import { appendBuildActivity, readBuildRuntime, resolveEffectiveBudgetUsd, upsertBuildRuntime } from "./build-runtime";
 import { buildSession, type BuildSession, type CriticOutcome } from "./build-session";
-import { activeBuild, builds, checkpointBuild, claimable, lease, loadBuild, owned, revisionChanges, type BuildRow, type CriticGateStatus } from "./build-store";
+import { activeBuild, builds, checkpointBuild, claimable, lease, loadBuild, owned, revisionChanges, type AuthoringPhase, type BuildCheckpoint, type BuildRow, type CriticGateStatus } from "./build-store";
 import { closeWorkspace } from "./codex-client";
 import { editPresentationInSandbox, implementInSandbox, MAX_RENDER_ATTEMPTS } from "./codex-build";
 import { renderMomentSnapshotPng } from "../../puzzler/author-presentation";
@@ -101,14 +101,60 @@ export interface BoundedCriticSession {
     task: Parameters<BuildSession["critique"]>[2],
     decode: (value: unknown) => T,
     classify: (value: T) => Extract<CriticGateStatus, "approved" | "needs_action">,
+    formatPendingRepair?: (value: T) => string | undefined,
   ) => Promise<CriticOutcome<T>>;
   stop: (message: string, stage?: "failed" | "needs_revision") => Promise<void>;
+}
+
+function formatEngineRepairDiagnostic(review: { findings: string[]; repairInstructions: string }): string {
+  return [
+    "Engine Code Critic requested repairs before presentation:",
+    ...review.findings.map(item => `- ${item}`),
+    review.repairInstructions.trim() ? `Repair instructions: ${review.repairInstructions.trim()}` : "",
+  ].filter(Boolean).join("\n");
+}
+
+function formatVisualRepairDiagnostic(review: { findings: string[]; repairInstructions: string }): string {
+  return [
+    "Multimodal Visual Critic requested presentation polish:",
+    ...review.findings.map(item => `- ${item}`),
+    review.repairInstructions.trim() ? `Visual fix instructions: ${review.repairInstructions.trim()}` : "",
+  ].filter(Boolean).join("\n");
+}
+
+function pendingCriticRepair(
+  phase: "engine_critic" | "visual_critic",
+  progress: {
+    authoringPhase?: AuthoringPhase;
+    criticStatus?: { engine?: CriticGateStatus; visual?: CriticGateStatus };
+    criticPendingRepair?: BuildCheckpoint["criticPendingRepair"];
+    draft?: { sha256?: string };
+    diagnostic?: string;
+  },
+): string | null {
+  const counterKey = phase === "engine_critic" ? "engine" : "visual";
+  if (progress.criticStatus?.[counterKey] !== "needs_action") return null;
+  const pending = progress.criticPendingRepair?.[counterKey];
+  if (pending) {
+    const currentDraftSha = progress.draft?.sha256;
+    if (!pending.draftSha256 || !currentDraftSha || pending.draftSha256 === currentDraftSha) {
+      return pending.diagnostic || progress.diagnostic || `The ${phase} review requested repairs before passing.`;
+    }
+    return null;
+  }
+  // Legacy crash recovery: a checkpoint created before criticPendingRepair existed crashed
+  // while still inside the critic phase after persisting criticStatus="needs_action".
+  if (progress.authoringPhase === phase) {
+    return progress.diagnostic ?? `The ${phase} review requested repairs before passing.`;
+  }
+  return null;
 }
 
 /**
  * Runs and reconciles a bounded Gate 1b / Gate 2b critic pass.
  * - Retries retryable malformed/transient critic failures within `maxPasses`.
- * - Reconciles persisted `criticStatus` across worker preemptions/recoveries so an
+ * - Reconciles persisted `criticStatus` and `criticPendingRepair` across worker preemptions/recoveries
+ *   so an unrepaired rejected verdict routes back to repair instead of passing the gate, and an
  *   interrupted or failed final attempt fails closed instead of silently passing the gate.
  */
 export async function runBoundedCritic<T>(
@@ -116,22 +162,45 @@ export async function runBoundedCritic<T>(
   phase: "engine_critic" | "visual_critic",
   maxPasses: number,
   progress: {
+    authoringPhase?: AuthoringPhase;
     criticCalls?: { engine: number; visual: number; render: number };
     criticStatus?: { engine?: CriticGateStatus; visual?: CriticGateStatus };
+    criticPendingRepair?: BuildCheckpoint["criticPendingRepair"];
+    draft?: { sha256?: string };
     diagnostic?: string;
   },
   task: Parameters<BuildSession["critique"]>[2],
   decode: (value: unknown) => T,
   classify: (value: T) => Extract<CriticGateStatus, "approved" | "needs_action">,
   signal: AbortSignal,
-): Promise<{ kind: "usable"; value: T } | { kind: "passed_prior" } | { kind: "skipped_budget" } | { kind: "stopped" }> {
+  formatPendingRepair?: (value: T) => string | undefined,
+): Promise<
+  | { kind: "usable"; value: T }
+  | { kind: "pending_repair"; diagnostic: string }
+  | { kind: "passed_prior" }
+  | { kind: "skipped_budget" }
+  | { kind: "stopped" }
+> {
   const counterKey = phase === "engine_critic" ? "engine" : "visual";
+  const pendingDiagnostic = pendingCriticRepair(phase, progress);
+  if (pendingDiagnostic !== null) {
+    return { kind: "pending_repair", diagnostic: pendingDiagnostic };
+  }
+  if (progress.criticPendingRepair?.[counterKey]) {
+    delete progress.criticPendingRepair[counterKey];
+  }
+
   const priorCalls = progress.criticCalls?.[counterKey] ?? 0;
   const priorStatus = progress.criticStatus?.[counterKey];
 
   // Reconcile persisted state when bounded passes were already exhausted (including after worker preemption).
   if (priorCalls >= maxPasses) {
-    if (priorStatus === "approved" || priorStatus === "needs_action" || priorStatus === "skipped_budget") {
+    if (
+      priorStatus === "approved"
+      || priorStatus === "routed_to_repair"
+      || priorStatus === "needs_action"
+      || priorStatus === "skipped_budget"
+    ) {
       return priorStatus === "skipped_budget" ? { kind: "skipped_budget" } : { kind: "passed_prior" };
     }
     if (session.current().stage !== "failed" && session.current().stage !== "cancelled") {
@@ -145,7 +214,7 @@ export async function runBoundedCritic<T>(
 
   while ((progress.criticCalls?.[counterKey] ?? 0) < maxPasses) {
     signal.throwIfAborted();
-    const outcome = await session.critique(phase, maxPasses, task, decode, classify);
+    const outcome = await session.critique(phase, maxPasses, task, decode, classify, formatPendingRepair);
     if (outcome.status === "usable") {
       return { kind: "usable", value: outcome.value };
     }
@@ -258,7 +327,7 @@ async function runGate1Engine(
     }
 
     // Gate 1b: Engine Code Critic on models.validator (bounded & recovery-reconciled)
-    if ((progress.criticCalls?.engine ?? 0) < MAX_ENGINE_CRITIC_PASSES) {
+    if (!pendingCriticRepair("engine_critic", progress) && (progress.criticCalls?.engine ?? 0) < MAX_ENGINE_CRITIC_PASSES) {
       progress.authoringPhase = "engine_critic";
       await session.save("checking");
     }
@@ -271,18 +340,19 @@ async function runGate1Engine(
       decodeEngineCriticReview,
       review => (review.verdict === "approved" ? "approved" : "needs_action"),
       signal,
+      review => (review.verdict === "needs_repair" ? formatEngineRepairDiagnostic(review) : undefined),
     );
     if (critique.kind === "stopped") {
       return false;
     }
-    if (critique.kind === "usable" && critique.value.verdict === "needs_repair") {
-      const message = [
-        "Engine Code Critic requested repairs before presentation:",
-        ...critique.value.findings.map(item => `- ${item}`),
-        critique.value.repairInstructions.trim() ? `Repair instructions: ${critique.value.repairInstructions.trim()}` : "",
-      ].filter(Boolean).join("\n");
+    if (critique.kind === "pending_repair" || (critique.kind === "usable" && critique.value.verdict === "needs_repair")) {
+      const message = critique.kind === "pending_repair"
+        ? critique.diagnostic
+        : formatEngineRepairDiagnostic(critique.value);
       progress.authoringPhase = "engine";
       progress.diagnostic = message.slice(0, 1600);
+      progress.criticStatus = { ...progress.criticStatus, engine: "routed_to_repair" };
+      if (progress.criticPendingRepair) delete progress.criticPendingRepair.engine;
       await session.save(progress.calls.implement < input.maxBuildAttempts + (progress.extraAttempts ?? 0) ? "authoring" : "needs_revision");
       return false;
     }
@@ -386,7 +456,17 @@ async function runGate2Rendering(
     // Gate 2b: Multimodal Visual Critic on models.validator (bounded 1-2 polish passes & recovery-reconciled)
     const visualPassesUsed = progress.criticCalls?.visual ?? 0;
     const renderAttemptsUsed = progress.criticCalls?.render ?? 0;
-    if (visualPassesUsed < MAX_VISUAL_CRITIC_PASSES) {
+    const pendingVisualRepair = pendingCriticRepair("visual_critic", progress);
+    if (pendingVisualRepair !== null) {
+      progress.criticStatus = { ...progress.criticStatus, visual: "routed_to_repair" };
+      if (progress.criticPendingRepair) delete progress.criticPendingRepair.visual;
+      if (renderAttemptsUsed < MAX_RENDER_ATTEMPTS) {
+        progress.authoringPhase = "rendering";
+        progress.diagnostic = pendingVisualRepair.slice(0, 1600);
+        await session.save("authoring");
+        return false;
+      }
+    } else if (visualPassesUsed < MAX_VISUAL_CRITIC_PASSES) {
       progress.authoringPhase = "visual_critic";
       await session.save("checking");
       const snapshots = await renderVisualCriticSnapshots(competitionRepositoryRoot, input, renderedSamples, roomAssets);
@@ -426,26 +506,34 @@ async function runGate2Rendering(
         decodeVisualCriticReview,
         verdict => (verdict.verdict === "approved" ? "approved" : "needs_action"),
         signal,
+        verdict => (verdict.verdict === "needs_polish" ? formatVisualRepairDiagnostic(verdict) : undefined),
       );
       if (review.kind === "stopped") {
         return false;
       }
-      if (review.kind === "usable" && review.value.verdict === "needs_polish" && renderAttemptsUsed < MAX_RENDER_ATTEMPTS) {
-        const message = [
-          "Multimodal Visual Critic requested presentation polish:",
-          ...review.value.findings.map(item => `- ${item}`),
-          review.value.repairInstructions.trim() ? `Visual fix instructions: ${review.value.repairInstructions.trim()}` : "",
-        ].filter(Boolean).join("\n");
-        progress.authoringPhase = "rendering";
-        progress.diagnostic = message.slice(0, 1600);
-        await session.save("authoring");
-        return false;
+      if (review.kind === "pending_repair" || (review.kind === "usable" && review.value.verdict === "needs_polish")) {
+        const message = review.kind === "pending_repair"
+          ? review.diagnostic
+          : formatVisualRepairDiagnostic(review.value);
+        progress.criticStatus = { ...progress.criticStatus, visual: "routed_to_repair" };
+        if (progress.criticPendingRepair) delete progress.criticPendingRepair.visual;
+        if (renderAttemptsUsed < MAX_RENDER_ATTEMPTS) {
+          progress.authoringPhase = "rendering";
+          progress.diagnostic = message.slice(0, 1600);
+          await session.save("authoring");
+          return false;
+        }
       }
     } else {
       // Even when visual passes are already exhausted, reconcile persisted criticStatus so a
       // preempted or failed final visual critic attempt cannot silently proceed to review_ready.
       const priorVisualStatus = progress.criticStatus?.visual;
-      if (priorVisualStatus !== "approved" && priorVisualStatus !== "needs_action" && priorVisualStatus !== "skipped_budget") {
+      if (
+        priorVisualStatus !== "approved"
+        && priorVisualStatus !== "routed_to_repair"
+        && priorVisualStatus !== "needs_action"
+        && priorVisualStatus !== "skipped_budget"
+      ) {
         await session.stop(
           progress.diagnostic ?? "The visual critic review was interrupted or failed before producing a usable verdict.",
           "failed",

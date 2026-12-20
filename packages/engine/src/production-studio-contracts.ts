@@ -763,6 +763,7 @@ export interface AudioClipTakesResponse {
 export interface AudioClipRetakeRequest {
   requestId: string;
   momentIds: string[];
+  audience?: ProductionAudience;
   direction?: AudioClipDirection;
   provider?: AudioRetakeProvider;
   serviceTier?: AudioRetakeServiceTier;
@@ -780,6 +781,7 @@ export interface AudioClipRetakeResponse {
 
 export interface AudioClipActivateRequest {
   versionId: string;
+  audience?: ProductionAudience;
 }
 
 export interface AudioClipActivateResponse {
@@ -1340,7 +1342,7 @@ export function decodeAudioClipRetakeRequest(value: unknown): AudioClipRetakeReq
   const record = plainRecord(value, "Audio clip retake request");
   assertAllowedKeys(
     record,
-    ["requestId", "momentIds", "direction", "provider", "serviceTier", "voiceId", "autoActivate"],
+    ["requestId", "momentIds", "audience", "direction", "provider", "serviceTier", "voiceId", "autoActivate"],
     ["requestId", "momentIds"],
     "Audio clip retake request",
   );
@@ -1350,6 +1352,7 @@ export function decodeAudioClipRetakeRequest(value: unknown): AudioClipRetakeReq
     maxLength: STUDIO_AUDIO_RETAKE_MAX_MOMENTS,
     deduplicate: true,
   });
+  const audience = record.audience !== undefined ? decodeAudience(record.audience, "audio retake audience") : undefined;
   const direction = record.direction !== undefined ? decodeAudioClipDirection(record.direction) : undefined;
   let provider: AudioRetakeProvider | undefined;
   if (record.provider !== undefined) {
@@ -1397,6 +1400,7 @@ export function decodeAudioClipRetakeRequest(value: unknown): AudioClipRetakeReq
   return {
     requestId,
     momentIds,
+    ...(audience !== undefined ? { audience } : {}),
     ...(direction !== undefined ? { direction } : {}),
     ...(provider !== undefined ? { provider } : {}),
     ...(serviceTier !== undefined ? { serviceTier } : {}),
@@ -1434,9 +1438,11 @@ export function decodeAudioClipRetakeResponse(value: unknown): AudioClipRetakeRe
 
 export function decodeAudioClipActivateRequest(value: unknown): AudioClipActivateRequest {
   const record = plainRecord(value, "Audio clip activate request");
-  assertAllowedKeys(record, ["versionId"], ["versionId"], "Audio clip activate request");
+  assertAllowedKeys(record, ["versionId", "audience"], ["versionId"], "Audio clip activate request");
+  const audience = record.audience !== undefined ? decodeAudience(record.audience, "audio activate audience") : undefined;
   return {
     versionId: nonEmptyTrimmedString(record.versionId, "audio activate versionId", 256),
+    ...(audience !== undefined ? { audience } : {}),
   };
 }
 

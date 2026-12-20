@@ -83,6 +83,7 @@ export interface AudioClipRetakeItemState {
 export interface AudioClipRetakeJobPayload {
   version: 1;
   requestHash: string;
+  audience?: ProductionAudience;
   items: AudioClipRetakeItemState[];
   direction?: NormalizedAudioClipDirection;
   provider?: AudioRetakeProvider;
@@ -133,10 +134,15 @@ async function refreshOrdinaryGameProjections(db: DrizzleDB, gameId: string, gam
   }
 }
 
-function resolveLineForMoment(lines: readonly AudioSourceLine[], momentId: string): AudioSourceLine | null {
+function resolveLineForMoment(
+  lines: readonly AudioSourceLine[],
+  momentId: string,
+  audience?: ProductionAudience,
+): AudioSourceLine | null {
+  const candidates = audience ? lines.filter(line => line.audiences.includes(audience)) : lines;
   return (
-    lines.find(line => line.momentId === momentId)
-    ?? lines.find(line => line.productionMomentId === momentId)
+    candidates.find(line => line.momentId === momentId)
+    ?? candidates.find(line => line.productionMomentId === momentId)
     ?? null
   );
 }
@@ -146,13 +152,16 @@ function studioAudioUrlForTake(
   gameKind: string,
   line: AudioSourceLine,
   versionId: string,
+  requestedAudience?: ProductionAudience,
 ): string {
   const audience: ProductionAudience =
-    gameKind === "werewolf"
-      ? (line.audiences.includes("omniscient") ? "omniscient" : "mystery")
-      : gameKind === "puzzler"
-        ? (line.context.endsWith("thinking") || !line.audiences.includes("public") ? "omniscient" : "public")
-        : "public";
+    requestedAudience && line.audiences.includes(requestedAudience)
+      ? requestedAudience
+      : gameKind === "werewolf"
+        ? (line.audiences.includes("omniscient") ? "omniscient" : "mystery")
+        : gameKind === "puzzler"
+          ? (line.context.endsWith("thinking") || !line.audiences.includes("public") ? "omniscient" : "public")
+          : "public";
   const thinking = audience === "mystery" || (gameKind === "puzzler" && audience === "public")
     ? "off"
     : line.context.endsWith("thinking")
@@ -288,6 +297,7 @@ export async function readAudioClipTakes(
   db: DrizzleDB,
   gameIdOrSlug: string,
   momentId: string,
+  options: { audience?: ProductionAudience } = {},
 ): Promise<AudioClipTakesResponse> {
   const game = await resolveProductionGame(db, gameIdOrSlug);
   const [source, existingTracks, activeRetakeRows] = await Promise.all([
@@ -312,7 +322,7 @@ export async function readAudioClipTakes(
       .limit(10),
   ]);
 
-  const line = resolveLineForMoment(source.lines, momentId);
+  const line = resolveLineForMoment(source.lines, momentId, options.audience);
   if (!line) {
     throw new WerewolfGameError("Speakable audio clip not found for this moment", 404);
   }
@@ -376,7 +386,7 @@ export async function readAudioClipTakes(
             createdAt: version.createdAt.toISOString(),
             durationMs: version.durationMs,
             contentType: version.contentType,
-            audioUrl: studioAudioUrlForTake(game.id, game.gameKind, line, version.id),
+            audioUrl: studioAudioUrlForTake(game.id, game.gameKind, line, version.id, options.audience),
             direction,
             costMicrousd: version.costMicrousd ?? null,
             billedMillicredits:
@@ -392,19 +402,11 @@ export async function readAudioClipTakes(
 
   let activeRetakeJob: AudioClipTakesResponse["activeRetakeJob"] = null;
   for (const job of activeRetakeRows) {
-    if (job.primaryMomentId === momentId || job.primaryMomentId === line.momentId) {
-      activeRetakeJob = {
-        id: job.id,
-        status: mapDbRetakeStatus(job.status),
-        createdAt: job.createdAt.toISOString(),
-      };
-      break;
-    }
-    if (job.momentCount > 1 && job.requestPayload) {
+    if (job.requestPayload) {
       const payload = (await readJson(job.requestPayload)) as Partial<AudioClipRetakeJobPayload>;
       if (
         Array.isArray(payload.items)
-        && payload.items.some(item => item.momentId === momentId || item.lineMomentId === line.momentId)
+        && payload.items.some(item => item.lineMomentId === line.momentId)
       ) {
         activeRetakeJob = {
           id: job.id,
@@ -413,6 +415,15 @@ export async function readAudioClipTakes(
         };
         break;
       }
+      continue;
+    }
+    if (job.primaryMomentId === line.momentId || (!options.audience && job.primaryMomentId === momentId)) {
+      activeRetakeJob = {
+        id: job.id,
+        status: mapDbRetakeStatus(job.status),
+        createdAt: job.createdAt.toISOString(),
+      };
+      break;
     }
   }
 
@@ -470,7 +481,7 @@ export async function enqueueAudioClipRetake(
   }> = [];
 
   for (const momentId of request.momentIds) {
-    const line = resolveLineForMoment(source.lines, momentId);
+    const line = resolveLineForMoment(source.lines, momentId, request.audience);
     if (!line) {
       throw new StudioInputError(`Moment ${momentId} is not a speakable audio line for this game`);
     }
@@ -516,6 +527,7 @@ export async function enqueueAudioClipRetake(
   const sharedDirection = resolvedItems[0]?.direction;
   const requestHash = sha256StableJson({
     momentIds: request.momentIds,
+    audience: request.audience ?? null,
     direction: sharedDirection ?? null,
     provider: request.provider ?? null,
     serviceTier: request.serviceTier ?? null,
@@ -526,6 +538,7 @@ export async function enqueueAudioClipRetake(
   const payload: AudioClipRetakeJobPayload = {
     version: 1,
     requestHash,
+    ...(request.audience ? { audience: request.audience } : {}),
     items: resolvedItems.map(item => ({
       momentId: item.momentId,
       lineMomentId: item.line.momentId,
@@ -627,7 +640,7 @@ export async function activateAudioClipTake(
 ): Promise<AudioClipActivateResponse> {
   const game = await resolveProductionGame(db, gameIdOrSlug);
   const source = await readAudioSource(db, game.id);
-  const line = resolveLineForMoment(source.lines, momentId);
+  const line = resolveLineForMoment(source.lines, momentId, request.audience);
   if (!line) {
     throw new WerewolfGameError("Speakable audio clip not found for this moment", 404);
   }
@@ -689,7 +702,7 @@ export async function activateAudioClipTake(
     clipId: activated.clipId,
     activeVersionId: activated.versionId,
     publicationVersion: `${activated.trackId}:${activated.versionId}`,
-    audioUrl: studioAudioUrlForTake(game.id, game.gameKind, line, activated.versionId),
+    audioUrl: studioAudioUrlForTake(game.id, game.gameKind, line, activated.versionId, request.audience),
     durationMs: activated.durationMs,
     ...(sessionSpend ? { sessionSpend } : {}),
   };
@@ -948,7 +961,7 @@ export async function runAudioClipRetakeJob(
 
       const line =
         source.lines.find(row => row.momentId === item.lineMomentId)
-        ?? resolveLineForMoment(source.lines, item.momentId);
+        ?? resolveLineForMoment(source.lines, item.momentId, payload.audience);
       if (!line) {
         item.status = "failed";
         item.error = `Moment ${item.momentId} is no longer a speakable audio line`;

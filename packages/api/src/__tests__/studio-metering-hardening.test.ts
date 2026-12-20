@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { GameState, Phase, type GameTurnIntentV1 } from "@influence/engine";
+import { completedWerewolfResultsFixture } from "@influence/engine/fixtures/werewolf-results";
 import { computeRenderCostMicrousd } from "@influence/engine/credit-metering";
 import type { RenderExecution } from "@influence/engine/render-execution-config";
 import { schema, type DrizzleDB } from "../db/index.js";
@@ -38,6 +39,7 @@ import { newCutTrialJournal } from "@influence/engine/house-cuts/trial";
 import type { ProductionExportDescriptor } from "@influence/engine/production-moments/export";
 import { readJson, storeBinary, storeJson } from "../services/payload-storage.js";
 import {
+  activateAudioClipTake,
   enqueueAudioClipRetake,
   readAudioClipTakes,
   runAudioClipRetakeJob,
@@ -3667,5 +3669,217 @@ describe("Pass A metering, render retry, sparse audio, and retake hardening", ()
     } finally {
       setRenderObjectStorageForTests(undefined);
     }
+  });
+
+  test("PR #583 P2 (4991574325): Werewolf audience-split dawn retakes and activations isolate Mystery from Omniscient", async () => {
+    const gameId = `ww-retake-audience-${randomUUID().slice(0, 8)}`;
+    const events = await completedWerewolfResultsFixture("saved", gameId);
+    await db.insert(schema.games).values({
+      id: gameId,
+      slug: gameId,
+      gameKind: "werewolf",
+      status: "completed",
+      startedAt: "2026-10-25T00:00:00.000Z",
+      config: JSON.stringify({ visibility: "public", audioMode: true }),
+    });
+    await db.insert(schema.werewolfEvents).values(
+      events.map(event => ({ gameId, sequence: event.sequence, event })),
+    );
+
+    const source = await readAudioSource(db, gameId);
+    const omniscientLine = source.lines.find(line => line.speakerId === null && line.text.includes("protection saved"));
+    expect(omniscientLine).toBeDefined();
+    const mysteryLine = source.lines.find(line => line.productionMomentId === omniscientLine!.momentId);
+    expect(mysteryLine).toBeDefined();
+    expect(mysteryLine!.momentId).toBe(`${omniscientLine!.momentId}:mystery`);
+    expect(mysteryLine!.audiences).toEqual(["mystery"]);
+    expect(omniscientLine!.audiences).toEqual(["omniscient"]);
+
+    // Seed an active partial track with baseline active versions for BOTH the Mystery and Omniscient dawn lines.
+    const voices = await previewGameVoices(db, gameId);
+    const [track] = await db
+      .insert(schema.gameAudioTracks)
+      .values({
+        gameId,
+        mode: "backfill",
+        coverage: "partial",
+        geminiDeliveryMode: "standard",
+        status: "ready",
+        active: true,
+        voices: await storeJson(voices),
+        manifest: await storeJson(source),
+        budgetUsd: 5,
+        throughEventSequence: source.throughEventSequence,
+        readyEventSequence: source.throughEventSequence,
+        createdById: "producer-user",
+      })
+      .returning();
+
+    const seedBaselineClip = async (line: typeof omniscientLine & object, label: string) => {
+      const voice = voices[line.speakerId ?? "house"]!;
+      const recipe = audioRecipe(line, voice);
+      const [clip] = await db
+        .insert(schema.gameAudioClips)
+        .values({
+          trackId: track!.id,
+          momentId: line.momentId,
+          sourceHash: audioSourceHash(line),
+          recipeHash: sha256StableJson(recipe),
+          recipe: await storeJson(recipe),
+          status: "ready",
+        })
+        .returning();
+      const [ver] = await db
+        .insert(schema.gameAudioVersions)
+        .values({
+          clipId: clip!.id,
+          recipeHash: sha256StableJson(recipe),
+          recipe: await storeJson(recipe),
+          audio: await storeBinary(Buffer.concat([FAKE_MP3, Buffer.from(label)])),
+          durationMs: 1500,
+          contentType: "audio/mpeg",
+          unpriced: true,
+        })
+        .returning();
+      await db
+        .update(schema.gameAudioClips)
+        .set({ activeVersionId: ver!.id })
+        .where(eq(schema.gameAudioClips.id, clip!.id));
+      return { clipId: clip!.id, versionId: ver!.id };
+    };
+    const omniBaseline = await seedBaselineClip(omniscientLine!, "omni-v1");
+    const mysteryBaseline = await seedBaselineClip(mysteryLine!, "mystery-v1");
+
+    const app = new Hono<AuthEnv>();
+    app.route("/", createProductionStudioRoutes(db));
+    const producerToken = await createSessionToken("producer-user");
+    const headers = {
+      Authorization: `Bearer ${producerToken}`,
+      "Content-Type": "application/json",
+    };
+    const canonicalMomentId = omniscientLine!.momentId;
+
+    // 1. GET /takes?audience=mystery resolves the spoiler-free Mystery narration, while ?audience=omniscient resolves Omniscient.
+    const mysteryTakesRes = await app.request(
+      `/api/admin/production/games/${gameId}/audio/clips/${encodeURIComponent(canonicalMomentId)}/takes?audience=mystery`,
+      { headers },
+    );
+    expect(mysteryTakesRes.status).toBe(200);
+    const mysteryTakes = await mysteryTakesRes.json() as {
+      acceptedText: string;
+      activeVersionId: string | null;
+      takes: Array<{ versionId: string; audioUrl: string }>;
+    };
+    expect(mysteryTakes.acceptedText).toBe(mysteryLine!.text);
+    expect(mysteryTakes.activeVersionId).toBe(mysteryBaseline.versionId);
+    expect(mysteryTakes.takes[0]?.audioUrl).toContain("audience=mystery&thinking=off");
+
+    const omniTakesRes = await app.request(
+      `/api/admin/production/games/${gameId}/audio/clips/${encodeURIComponent(canonicalMomentId)}/takes?audience=omniscient`,
+      { headers },
+    );
+    expect(omniTakesRes.status).toBe(200);
+    const omniTakes = await omniTakesRes.json() as {
+      acceptedText: string;
+      activeVersionId: string | null;
+      takes: Array<{ versionId: string; audioUrl: string }>;
+    };
+    expect(omniTakes.acceptedText).toBe(omniscientLine!.text);
+    expect(omniTakes.activeVersionId).toBe(omniBaseline.versionId);
+    expect(omniTakes.takes[0]?.audioUrl).toContain("audience=omniscient&thinking=off");
+
+    // Invalid audience query param fails closed with 400.
+    const badAudienceRes = await app.request(
+      `/api/admin/production/games/${gameId}/audio/clips/${encodeURIComponent(canonicalMomentId)}/takes?audience=bogus`,
+      { headers },
+    );
+    expect(badAudienceRes.status).toBe(400);
+
+    // 2. Enqueue a Mystery retake via the canonical momentId + audience="mystery" (autoActivate: false).
+    const retakeRes = await app.request(`/api/admin/production/games/${gameId}/audio/clips/retake`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        requestId: "ww-mystery-dawn-retake-1",
+        momentIds: [canonicalMomentId],
+        audience: "mystery",
+        direction: { style: "Quiet suspenseful dawn" },
+        autoActivate: false,
+      }),
+    });
+    expect(retakeRes.status).toBe(202);
+    const retakeBody = await retakeRes.json() as { jobId: string };
+
+    // Active retake job appears ONLY for Mystery, NOT Omniscient!
+    const mysteryWhileQueued = await readAudioClipTakes(db, gameId, canonicalMomentId, { audience: "mystery" });
+    const omniWhileQueued = await readAudioClipTakes(db, gameId, canonicalMomentId, { audience: "omniscient" });
+    expect(mysteryWhileQueued.activeRetakeJob?.id).toBe(retakeBody.jobId);
+    expect(omniWhileQueued.activeRetakeJob).toBeNull();
+
+    // Reusing the same requestId with audience="omniscient" must conflict (409).
+    const conflictRes = await app.request(`/api/admin/production/games/${gameId}/audio/clips/retake`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        requestId: "ww-mystery-dawn-retake-1",
+        momentIds: [canonicalMomentId],
+        audience: "omniscient",
+        direction: { style: "Quiet suspenseful dawn" },
+        autoActivate: false,
+      }),
+    });
+    expect(conflictRes.status).toBe(409);
+
+    // 3. Execute the retake worker and confirm it synthesized the Mystery text (never Omniscient).
+    let synthesizedText = "";
+    const outcome = await runAudioClipRetakeJob(db, {
+      onlyJobId: retakeBody.jobId,
+      provider: async recipe => {
+        synthesizedText = recipe.text;
+        return {
+          bytes: Buffer.concat([FAKE_MP3, Buffer.from("mystery-v2-retake")]),
+          durationMs: 1820,
+          evidence: { fixture: "mystery-retake" },
+        };
+      },
+    });
+    expect(outcome).toBe("processed");
+    expect(synthesizedText).toBe(mysteryLine!.text);
+
+    const mysteryAfter = await readAudioClipTakes(db, gameId, canonicalMomentId, { audience: "mystery" });
+    const omniAfter = await readAudioClipTakes(db, gameId, canonicalMomentId, { audience: "omniscient" });
+    expect(mysteryAfter.takes).toHaveLength(2);
+    expect(omniAfter.takes).toHaveLength(1);
+    expect(omniAfter.activeVersionId).toBe(omniBaseline.versionId);
+
+    const mysteryV2 = mysteryAfter.takes.find(t => t.versionId !== mysteryBaseline.versionId)!;
+    expect(mysteryV2).toBeDefined();
+
+    // 4. Cross-audience activation (Mystery version under Omniscient) MUST fail closed (400).
+    const crossActivateRes = await app.request(
+      `/api/admin/production/games/${gameId}/audio/clips/${encodeURIComponent(canonicalMomentId)}/activate`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ versionId: mysteryV2.versionId, audience: "omniscient" }),
+      },
+    );
+    expect(crossActivateRes.status).toBe(400);
+
+    // 5. Activating under audience="mystery" swaps ONLY the Mystery publication; Omniscient stays on omniBaseline!
+    const activated = await activateAudioClipTake(
+      db,
+      gameId,
+      canonicalMomentId,
+      { versionId: mysteryV2.versionId, audience: "mystery" },
+      { operatorId: "producer-user" },
+    );
+    expect(activated.activeVersionId).toBe(mysteryV2.versionId);
+    expect(activated.audioUrl).toContain("audience=mystery&thinking=off");
+
+    const mysteryPub = await readAudioPublication(db, gameId, "mystery", false, true);
+    const omniPub = await readAudioPublication(db, gameId, "omniscient", true, true);
+    expect(mysteryPub?.clips.find(c => c.momentId === canonicalMomentId)?.versionId).toBe(mysteryV2.versionId);
+    expect(omniPub?.clips.find(c => c.momentId === canonicalMomentId)?.versionId).toBe(omniBaseline.versionId);
   });
 });

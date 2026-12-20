@@ -1152,6 +1152,131 @@ describe("Phase 2 Studio UI — Voice Direction, Retake, A/B Switcher & Player H
     });
   });
 
+  test("StudioAudioRetakeCard threads active Studio audience through takes, retake, and activate requests", async () => {
+    const requestedUrls: string[] = [];
+    const retakeBodies: Array<Record<string, unknown>> = [];
+    const activateBodies: Array<Record<string, unknown>> = [];
+
+    globalThis.fetch = Object.assign(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        requestedUrls.push(url);
+        if (url.includes("/audio/clips/m-dawn/takes")) {
+          return Response.json({
+            momentId: "m-dawn",
+            clipId: "clip-dawn-mystery",
+            acceptedText: "Everyone survived the night.",
+            speakerName: "The House",
+            defaultVoiceId: "google-kore",
+            defaultProvider: "gemini",
+            activeVersionId: "v1-mystery",
+            activeRetakeJob: null,
+            takes: [
+              {
+                versionId: "v1-mystery",
+                clipId: "clip-dawn-mystery",
+                momentId: "m-dawn",
+                sourceHash: "sha-mystery",
+                active: true,
+                isOriginal: true,
+                createdAt: "2026-10-25T00:00:00.000Z",
+                durationMs: 1800,
+                contentType: "audio/mpeg",
+                audioUrl: "/api/admin/production/games/g1/audio/v1-mystery?audience=mystery&thinking=off",
+                direction: null,
+                costMicrousd: 1000,
+                billedMillicredits: 200,
+                unpriced: false,
+              },
+              {
+                versionId: "v2-mystery",
+                clipId: "clip-dawn-mystery",
+                momentId: "m-dawn",
+                sourceHash: "sha-mystery",
+                active: false,
+                isOriginal: false,
+                createdAt: "2026-10-25T00:01:00.000Z",
+                durationMs: 1950,
+                contentType: "audio/mpeg",
+                audioUrl: "/api/admin/production/games/g1/audio/v2-mystery?audience=mystery&thinking=off",
+                direction: { style: "Quiet suspense", vocalCuesApplied: false },
+                costMicrousd: 1200,
+                billedMillicredits: 240,
+                unpriced: false,
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/audio/clips/retake")) {
+          retakeBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+          return Response.json({
+            jobId: "retake-mystery-1",
+            status: "queued",
+            momentIds: ["m-dawn"],
+            quote: {
+              minMillicredits: 2_000,
+              maxHoldMillicredits: 4_000,
+              estimatedProviderCostMicrousd: 10_000,
+              unpriced: false,
+              pricingSource: "gemini-tts-v1",
+              itemCount: 1,
+            },
+          });
+        }
+        if (url.endsWith("/audio/clips/m-dawn/activate")) {
+          activateBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+          return Response.json({
+            momentId: "m-dawn",
+            clipId: "clip-dawn-mystery",
+            activeVersionId: "v2-mystery",
+            publicationVersion: "pub-mystery-2",
+            audioUrl: "/api/admin/production/games/g1/audio/v2-mystery?audience=mystery&thinking=off",
+            durationMs: 1950,
+          });
+        }
+        return Response.json({});
+      },
+      { preconnect: originalFetch.preconnect },
+    ) as typeof fetch;
+
+    const { Wrapper } = makeWrapper("retake-audience-mystery");
+    const view = render(
+      <Wrapper>
+        <StudioAudioRetakeCard
+          gameId="g1"
+          audience="mystery"
+          moment={makeMoment("m-dawn")}
+          momentCue={makeSpeechCue("m-dawn", "Everyone survived the night.")}
+          onPausePreview={() => {}}
+          onActivatedTake={() => {}}
+        />
+      </Wrapper>,
+    );
+
+    await waitFor(() => {
+      expect(view.getByText("Take #1")).toBeTruthy();
+    });
+    expect(requestedUrls.some((url) => url.includes("/audio/clips/m-dawn/takes?audience=mystery"))).toBe(true);
+
+    fireEvent.click(view.getByRole("button", { name: "Regenerate clip" }));
+    await waitFor(() => {
+      expect(retakeBodies).toHaveLength(1);
+    });
+    expect(retakeBodies[0]).toMatchObject({
+      momentIds: ["m-dawn"],
+      audience: "mystery",
+    });
+
+    fireEvent.click(view.getByRole("button", { name: "Activate Take #1" }));
+    await waitFor(() => {
+      expect(activateBodies).toHaveLength(1);
+    });
+    expect(activateBodies[0]).toEqual({
+      versionId: "v2-mystery",
+      audience: "mystery",
+    });
+  });
+
   test("activating a replacement audio take hot-swaps ProductionPreview audio WITHOUT remounting <Player>", async () => {
     const store = new PreviewAssetStore(builtinHouseImageAssets());
     const baseMoment: PresentationMoment = {

@@ -385,11 +385,29 @@ export function synthesizeFromSchema(
   }
   if (type === "string") {
     if (schema.pattern === "^sha256:[0-9a-f]{64}$") {
+      if (strategy === "random") {
+        const hex = "0123456789abcdef";
+        let digest = "";
+        for (let i = 0; i < 64; i++) {
+          digest += hex[Math.floor(rng() * hex.length)];
+        }
+        return `sha256:${digest}`;
+      }
       return `sha256:${"0".repeat(64)}`;
     }
     const minLen = typeof schema.minLength === "number" ? Math.max(0, schema.minLength) : 1;
     const maxLen = typeof schema.maxLength === "number" ? Math.max(minLen, schema.maxLength) : Math.max(minLen, 16);
     if (minLen === 0 && strategy === "min_boundary") return "";
+    if (strategy === "random") {
+      const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
+      const cappedMax = Math.min(maxLen, Math.max(minLen, 16));
+      const targetLen = minLen + Math.floor(rng() * (cappedMax - minLen + 1));
+      let value = "";
+      for (let i = 0; i < targetLen; i++) {
+        value += alphabet[Math.floor(rng() * alphabet.length)];
+      }
+      return value;
+    }
     const targetLen = strategy === "min_boundary" ? minLen : Math.min(maxLen, Math.max(minLen, 4));
     return "a".repeat(targetLen);
   }
@@ -408,7 +426,7 @@ export function synthesizeFromSchema(
       let candidate = synthesizeFromSchema(schema.items, strategy, rng, depth + 1, root);
       if (unique) {
         let tries = 0;
-        while (seen.has(canonicalDigest(candidate)) && tries < 6) {
+        while (seen.has(canonicalDigest(candidate)) && tries < 32) {
           candidate = synthesizeFromSchema(schema.items, "random", rng, depth + 1, root);
           tries++;
         }

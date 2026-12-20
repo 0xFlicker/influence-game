@@ -174,6 +174,7 @@ export function buildSession(db: DrizzleDB, claimed: BuildRow, state: State, sig
     task: DispatchAuthorTask,
     decode: (value: unknown) => T,
     classify: (value: T) => Extract<CriticGateStatus, "approved" | "needs_action">,
+    formatPendingRepair?: (value: T) => string | undefined,
   ): Promise<CriticOutcome<T>> {
     const counterKey = phase === "engine_critic" ? "engine" : "visual";
     progress.criticStatus = progress.criticStatus ?? {};
@@ -273,7 +274,23 @@ export function buildSession(db: DrizzleDB, claimed: BuildRow, state: State, sig
           if (record.outcome.kind === "usable") {
             if (!value) throw new Error("Missing accepted critic response");
             delete progress.diagnostic;
-            progress.criticStatus![counterKey] = classify(value);
+            const status = classify(value);
+            progress.criticStatus![counterKey] = status;
+            if (status === "needs_action") {
+              const repairDiagnostic = (
+                formatPendingRepair?.(value)?.trim()
+                || `The ${phase} review requested repairs before passing.`
+              ).slice(0, 1600);
+              progress.criticPendingRepair = {
+                ...progress.criticPendingRepair,
+                [counterKey]: {
+                  draftSha256: progress.draft?.sha256 ?? "",
+                  diagnostic: repairDiagnostic,
+                },
+              };
+            } else if (progress.criticPendingRepair) {
+              delete progress.criticPendingRepair[counterKey];
+            }
             outcome = { status: "usable", value };
           } else {
             const { kind, message, retryable } = record.outcome;
@@ -283,6 +300,9 @@ export function buildSession(db: DrizzleDB, claimed: BuildRow, state: State, sig
             const detail = correction ? message.slice(0, 1600) : `The ${phase} request ended with ${kind}.`;
             progress.diagnostic = detail;
             progress.criticStatus![counterKey] = kind === "cancellation" ? "interrupted" : "failed";
+            if (progress.criticPendingRepair) {
+              delete progress.criticPendingRepair[counterKey];
+            }
             if (kind !== "cancellation" && (!canRetry || exhausted)) {
               stage = "failed";
             }

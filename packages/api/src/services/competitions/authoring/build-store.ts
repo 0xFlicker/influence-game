@@ -39,7 +39,14 @@ export const builds = schema.competitionBuilds;
 export type BuildRow = typeof builds.$inferSelect;
 export type BuildStage = BuildRow["stage"];
 export type AuthoringPhase = "engine" | "engine_critic" | "rendering" | "visual_critic";
-export type CriticGateStatus = "pending" | "approved" | "needs_action" | "skipped_budget" | "failed" | "interrupted";
+export type CriticGateStatus =
+  | "pending"
+  | "approved"
+  | "needs_action"
+  | "routed_to_repair"
+  | "skipped_budget"
+  | "failed"
+  | "interrupted";
 const active = ["designing", "specifying_tests", "authoring", "compiling", "checking", "interrupted"] as const;
 export const activeBuild = inArray(builds.stage, [...active]);
 export const claimable = and(activeBuild, or(isNull(builds.ownerEpoch), lte(builds.leaseExpiresAt, sql`now()`)));
@@ -161,6 +168,10 @@ export interface BuildCheckpoint {
   extraAttempts?: number;
   criticCalls?: { engine: number; visual: number; render: number };
   criticStatus?: { engine?: CriticGateStatus; visual?: CriticGateStatus };
+  criticPendingRepair?: {
+    engine?: { draftSha256: string; diagnostic: string };
+    visual?: { draftSha256: string; diagnostic: string };
+  };
   costBreakdown?: BuildPhaseCostEntry[];
   estimatedCostUsd: number;
   unpricedAttempts: number;

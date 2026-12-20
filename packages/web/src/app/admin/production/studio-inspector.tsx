@@ -356,6 +356,7 @@ export function StudioInspector({
         <div className={styles.propertiesBody}>
           <StudioAudioRetakeCard
             gameId={game.id}
+            audience={audience}
             moment={inspected}
             momentCue={inspectedCue}
             selectedMomentIds={selectedMomentIds}

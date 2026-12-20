@@ -249,7 +249,15 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
     return c.json(generated, 202);
   });
   app.get(`${root}/audio/clips/:momentId/takes`, async c => {
-    return c.json(await readAudioClipTakes(db, c.req.param("id"), c.req.param("momentId")));
+    const rawAudience = c.req.query("audience");
+    let audience: "public" | "mystery" | "omniscient" | undefined;
+    if (rawAudience !== undefined && rawAudience !== "") {
+      if (rawAudience !== "public" && rawAudience !== "mystery" && rawAudience !== "omniscient") {
+        throw new StudioInputError("Invalid audio clip audience");
+      }
+      audience = rawAudience;
+    }
+    return c.json(await readAudioClipTakes(db, c.req.param("id"), c.req.param("momentId"), { audience }));
   });
   app.post(`${root}/audio/clips/retake`, async c => {
     const studioSessionId = extractStudioSessionId(c.req.header(STUDIO_SESSION_ID_HEADER));

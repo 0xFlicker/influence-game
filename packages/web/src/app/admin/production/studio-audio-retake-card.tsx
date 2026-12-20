@@ -11,7 +11,7 @@ import {
   type VocalCueTokenDefinition,
 } from "@influence/engine/audio-delivery";
 import { formatCredits } from "@influence/engine/credit-metering";
-import type { ProductionMoment } from "@influence/engine/production-moments";
+import type { ProductionAudience, ProductionMoment } from "@influence/engine/production-moments";
 import {
   AUDIO_RETAKE_PROVIDERS,
   AUDIO_RETAKE_SERVICE_TIERS,
@@ -76,6 +76,8 @@ export interface ActivatedAudioTakePayload {
 
 export interface StudioAudioRetakeCardProps {
   gameId: string;
+  /** Active Studio audience (`public` | `mystery` | `omniscient`) so split lines resolve to the selected cut. */
+  audience?: ProductionAudience;
   moment: ProductionMoment | undefined;
   momentCue?: ExportCue;
   /** Currently checked beats from multi-select; enables batch-retake mode when > 1. */
@@ -180,6 +182,7 @@ function buildTakeDisplayLabel(take: AudioClipTakeItem, index: number, takes: re
 
 export function StudioAudioRetakeCard({
   gameId,
+  audience,
   moment,
   momentCue,
   selectedMomentIds,
@@ -221,9 +224,10 @@ export function StudioAudioRetakeCard({
   );
   const isInspectedSpeakable = Boolean(moment && inspectedIdentity);
   const momentId = moment?.id ?? null;
+  const momentKey = momentId ? `${momentId}:${audience ?? ""}` : null;
 
   const takesUrl = momentId
-    ? `${root}/audio/clips/${encodeURIComponent(momentId)}/takes`
+    ? `${root}/audio/clips/${encodeURIComponent(momentId)}/takes${audience ? `?audience=${encodeURIComponent(audience)}` : ""}`
     : null;
 
   const takesQuery = useQuery<AudioClipTakesResponse>({
@@ -269,12 +273,12 @@ export function StudioAudioRetakeCard({
   const auditionAudioRef = useRef<HTMLAudioElement | null>(null);
   const auditionAbortRef = useRef<AbortController | null>(null);
   const auditionBlobUrlsRef = useRef<Map<string, string>>(new Map());
-  const prevActiveJobRef = useRef<{ momentId: string | null; jobId: string | null }>({
-    momentId: null,
+  const prevActiveJobRef = useRef<{ momentKey: string | null; jobId: string | null }>({
+    momentKey: null,
     jobId: null,
   });
-  const syncedMomentRef = useRef<{ momentId: string | null; acceptedText: string }>({
-    momentId: null,
+  const syncedMomentRef = useRef<{ momentKey: string | null; acceptedText: string }>({
+    momentKey: null,
     acceptedText: "",
   });
 
@@ -300,19 +304,19 @@ export function StudioAudioRetakeCard({
     auditionBlobUrlsRef.current.clear();
   }, []);
 
-  // Clean up audition audio and blob URLs when switching beats or unmounting.
+  // Clean up audition audio and blob URLs when switching beats/audiences or unmounting.
   useEffect(() => {
     return () => {
       stopAudition();
       clearAuditionBlobUrls();
     };
-  }, [momentId, stopAudition, clearAuditionBlobUrls]);
+  }, [momentKey, stopAudition, clearAuditionBlobUrls]);
 
-  // Reset form cleanly when switching to a different beat or when canonical text hydrates.
+  // Reset form cleanly when switching to a different beat/audience or when canonical text hydrates.
   useEffect(() => {
     const prev = syncedMomentRef.current;
-    if (prev.momentId !== momentId) {
-      syncedMomentRef.current = { momentId, acceptedText };
+    if (prev.momentKey !== momentKey) {
+      syncedMomentRef.current = { momentKey, acceptedText };
       setVocalCuesText(acceptedText);
       setStyle("");
       setVoiceIdOverride("");
@@ -323,19 +327,19 @@ export function StudioAudioRetakeCard({
     }
     if (prev.acceptedText !== acceptedText) {
       const wasPristine = vocalCuesText.trim() === prev.acceptedText.trim();
-      syncedMomentRef.current = { momentId, acceptedText };
+      syncedMomentRef.current = { momentKey, acceptedText };
       if (wasPristine) {
         setVocalCuesText(acceptedText);
       }
     }
-  }, [momentId, acceptedText, vocalCuesText]);
+  }, [momentKey, acceptedText, vocalCuesText]);
 
   // Sync default provider when beat takes hydrate.
   useEffect(() => {
     if (takesData?.defaultProvider) {
       setProvider(takesData.defaultProvider);
     }
-  }, [takesData?.momentId, takesData?.defaultProvider]);
+  }, [takesData?.momentId, takesData?.defaultProvider, audience]);
 
   // Default autoActivate: true for single beat, false for multi-select batch.
   useEffect(() => {
@@ -352,13 +356,13 @@ export function StudioAudioRetakeCard({
     }
   }, [provider, voiceIdOverride]);
 
-  // When an active retake job finishes on the same beat, refresh audio publication & task queue cleanly.
+  // When an active retake job finishes on the same beat/audience, refresh audio publication & task queue cleanly.
   useEffect(() => {
-    const currentMomentId = takesData?.momentId ?? null;
+    const currentMomentKey = takesData?.momentId ? `${takesData.momentId}:${audience ?? ""}` : null;
     const currentJobId = takesData?.activeRetakeJob?.id ?? null;
     const previous = prevActiveJobRef.current;
-    prevActiveJobRef.current = { momentId: currentMomentId, jobId: currentJobId };
-    if (previous.momentId === currentMomentId && previous.jobId && !currentJobId) {
+    prevActiveJobRef.current = { momentKey: currentMomentKey, jobId: currentJobId };
+    if (previous.momentKey === currentMomentKey && previous.jobId && !currentJobId) {
       void Promise.all([
         invalidateStudioTasks(client, session.scope, gameId),
         client.invalidateQueries({
@@ -369,7 +373,7 @@ export function StudioAudioRetakeCard({
         }),
       ]);
     }
-  }, [takesData?.momentId, takesData?.activeRetakeJob?.id, client, session.scope, gameId]);
+  }, [takesData?.momentId, takesData?.activeRetakeJob?.id, audience, client, session.scope, gameId]);
 
   const hasVocalCueEdits = !isBatchMode && vocalCuesText.trim() !== acceptedText.trim();
 
@@ -454,6 +458,7 @@ export function StudioAudioRetakeCard({
       const requestBody = decodeAudioClipRetakeRequest({
         requestId,
         momentIds: targetMomentIds,
+        ...(audience ? { audience } : {}),
         ...(directionValidation.direction ? { direction: directionValidation.direction } : {}),
         provider,
         serviceTier,
@@ -559,10 +564,13 @@ export function StudioAudioRetakeCard({
       const previousActive = takesData?.takes.find(
         (candidate) => candidate.active || candidate.versionId === takesData.activeVersionId,
       );
-      const body = decodeAudioClipActivateRequest({ versionId: take.versionId });
+      const body = decodeAudioClipActivateRequest({
+        versionId: take.versionId,
+        ...(audience ? { audience } : {}),
+      });
       const url = `${root}/audio/clips/${encodeURIComponent(momentId)}/activate`;
       const raw = await session.execute<unknown>(
-        `operation:${url}:${take.versionId}`,
+        `operation:${url}:${audience ?? "default"}:${take.versionId}`,
         url,
         body as unknown as Record<string, unknown>,
         true,
