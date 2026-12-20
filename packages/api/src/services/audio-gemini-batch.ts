@@ -37,11 +37,46 @@ export interface GeminiBatchStatusResult {
   raw: Record<string, unknown>;
 }
 
+export interface GeminiBatchCreateOptions {
+  onDispatchStart?: () => void;
+}
+
 export interface GeminiBatchClient {
+  /** True when `createBatch` invokes `options.onDispatchStart` immediately before transmitting the authenticated request. */
+  readonly reportsCreateBatchDispatch?: boolean;
   uploadJsonl(displayName: string, jsonl: string, signal?: AbortSignal): Promise<{ name: string; uri?: string }>;
-  createBatch(input: { model: string; inputFileName: string; displayName: string }, signal?: AbortSignal): Promise<{ name: string; state: GeminiBatchJobState; raw: Record<string, unknown> }>;
+  createBatch(
+    input: { model: string; inputFileName: string; displayName: string },
+    signal?: AbortSignal,
+    options?: GeminiBatchCreateOptions,
+  ): Promise<{ name: string; state: GeminiBatchJobState; raw: Record<string, unknown> }>;
   getBatch(jobName: string, signal?: AbortSignal): Promise<GeminiBatchStatusResult>;
   downloadFile(fileName: string, signal?: AbortSignal): Promise<string>;
+}
+
+async function awaitAbortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => undefined);
+    throw signal.reason ?? new DOMException("Aborted", "AbortError");
+  }
+  return await new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      promise.catch(() => undefined);
+      reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com";
@@ -143,34 +178,38 @@ export function createGeminiBatchClient(
   const explicitKey = apiKey?.trim();
   const assertConfigured = () => {
     if (!explicitKey && !isGeminiAuthConfigured()) {
-      throw new AudioProviderFailure("GEMINI_API_KEY is unavailable", false, { provider: "google", mode: "batch" });
+      throw new AudioProviderFailure("GEMINI_API_KEY is unavailable", false, { provider: "google", mode: "batch" }, { dispatched: false });
     }
   };
-  const authedFetch = (url: string, init: RequestInit) => {
+  const authedFetch = (url: string, init: RequestInit, baseFetch: typeof fetch = fetchImpl) => {
     assertConfigured();
     return fetchWithGeminiAuth(url, init, {
       ...(explicitKey ? { apiKey: explicitKey } : {}),
-      baseFetch: fetchImpl,
+      baseFetch,
     });
   };
 
   return {
+    reportsCreateBatchDispatch: true,
     async uploadJsonl(displayName, jsonl, signal) {
       assertConfigured();
       const bodyBytes = Buffer.from(jsonl, "utf8");
       try {
-        const startRes = await authedFetch(`${GEMINI_API_BASE}/upload/v1beta/files`, {
-          method: "POST",
-          headers: {
-            "X-Goog-Upload-Protocol": "resumable",
-            "X-Goog-Upload-Command": "start",
-            "X-Goog-Upload-Header-Content-Length": String(bodyBytes.byteLength),
-            "X-Goog-Upload-Header-Content-Type": "application/jsonl",
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({ file: { display_name: displayName } }),
-          signal: AbortSignal.any([AbortSignal.timeout(60_000), ...(signal ? [signal] : [])]),
-        });
+        const startRes = await awaitAbortable(
+          authedFetch(`${GEMINI_API_BASE}/upload/v1beta/files`, {
+            method: "POST",
+            headers: {
+              "X-Goog-Upload-Protocol": "resumable",
+              "X-Goog-Upload-Command": "start",
+              "X-Goog-Upload-Header-Content-Length": String(bodyBytes.byteLength),
+              "X-Goog-Upload-Header-Content-Type": "application/jsonl",
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ file: { display_name: displayName } }),
+            signal: AbortSignal.any([AbortSignal.timeout(60_000), ...(signal ? [signal] : [])]),
+          }),
+          signal,
+        );
         if (!startRes.ok) {
           const bodyText = (await startRes.text()).slice(0, 4000);
           const retryAfterMs = startRes.status === 429 || startRes.status === 503 ? parseRetryAfterMs(startRes, bodyText) : undefined;
@@ -221,22 +260,80 @@ export function createGeminiBatchClient(
           `Gemini batch file upload transport failed: ${error instanceof Error ? error.message : String(error)}`,
           true,
           { provider: "google", mode: "batch", transport: error instanceof Error ? error.name : "unknown" },
+          { dispatched: false },
         );
       }
     },
 
-    async createBatch({ model = GOOGLE_TTS_MODEL, inputFileName, displayName }, signal) {
-      const res = await authedFetch(`${GEMINI_API_BASE}/v1beta/models/${encodeURIComponent(model)}:batchGenerateContent`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          batch: {
-            display_name: displayName,
-            input_config: { file_name: inputFileName },
-          },
-        }),
-        signal: AbortSignal.any([AbortSignal.timeout(60_000), ...(signal ? [signal] : [])]),
-      });
+    async createBatch({ model = GOOGLE_TTS_MODEL, inputFileName, displayName }, signal, options) {
+      assertConfigured();
+      signal?.throwIfAborted();
+      let dispatched = false;
+      let lastDispatchedStatus: number | null = null;
+      const dispatchFetch = (async (reqInput: Parameters<typeof fetch>[0], reqInit?: Parameters<typeof fetch>[1]) => {
+        signal?.throwIfAborted();
+        reqInit?.signal?.throwIfAborted();
+        if (!dispatched) {
+          dispatched = true;
+          options?.onDispatchStart?.();
+        }
+        lastDispatchedStatus = null;
+        const res = await fetchImpl(reqInput, reqInit);
+        lastDispatchedStatus = res.status;
+        return res;
+      }) as typeof fetch;
+
+      let res: Response;
+      try {
+        res = await awaitAbortable(
+          authedFetch(
+            `${GEMINI_API_BASE}/v1beta/models/${encodeURIComponent(model)}:batchGenerateContent`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                batch: {
+                  display_name: displayName,
+                  input_config: { file_name: inputFileName },
+                },
+              }),
+              signal: AbortSignal.any([AbortSignal.timeout(60_000), ...(signal ? [signal] : [])]),
+            },
+            dispatchFetch,
+          ),
+          signal,
+        );
+      } catch (error) {
+        if (!dispatched) {
+          if (signal?.aborted) throw error;
+          throw new AudioProviderFailure(
+            "Gemini batch creation authentication failed before dispatch",
+            true,
+            {
+              provider: "google",
+              mode: "batch",
+              stage: "auth",
+              transport: error instanceof Error ? error.name : "unknown",
+            },
+            { dispatched: false },
+          );
+        }
+        if (lastDispatchedStatus === 401) {
+          throw new AudioProviderFailure(
+            "Gemini batch creation authentication refresh failed after HTTP 401",
+            false,
+            {
+              provider: "google",
+              mode: "batch",
+              stage: "auth",
+              status: 401,
+              transport: error instanceof Error ? error.name : "unknown",
+            },
+            { status: 401, dispatched: false },
+          );
+        }
+        throw error;
+      }
       if (!res.ok) {
         const bodyText = (await res.text()).slice(0, 4000);
         const retryAfterMs = res.status === 429 || res.status === 503 ? parseRetryAfterMs(res, bodyText) : undefined;
@@ -247,7 +344,7 @@ export function createGeminiBatchClient(
             : `Gemini batch creation failed (${res.status})`,
           res.status === 429 || res.status >= 500,
           { provider: "google", mode: "batch", status: res.status, response: bodyText },
-          { status: res.status, retryAfterMs },
+          { status: res.status, retryAfterMs, ...(res.status === 401 ? { dispatched: false } : {}) },
         );
       }
       const raw = await res.json() as Record<string, unknown>;

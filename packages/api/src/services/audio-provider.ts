@@ -410,6 +410,8 @@ export const generateGeminiAudio: AudioProvider = async (recipe, signal, options
   let dispatched = false;
   let lastDispatchedStatus: number | null = null;
   const dispatchFetch = (async (reqInput: Parameters<typeof fetch>[0], reqInit?: Parameters<typeof fetch>[1]) => {
+    signal?.throwIfAborted();
+    reqInit?.signal?.throwIfAborted();
     if (!dispatched) {
       dispatched = true;
       options?.onDispatchStart?.();
@@ -489,7 +491,7 @@ export const generateGeminiAudio: AudioProvider = async (recipe, signal, options
       detail ? `Gemini audio request failed (${response.status}): ${detail}` : `Gemini audio request failed (${response.status})`,
       response.status === 429 || response.status >= 500,
       { ...baseEvidence, response: bodyText, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) },
-      { status: response.status, retryAfterMs },
+      { status: response.status, retryAfterMs, ...(response.status === 401 ? { dispatched: false } : {}) },
     );
   }
   let payload: unknown;

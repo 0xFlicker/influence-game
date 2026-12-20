@@ -1226,7 +1226,9 @@ export async function runAudioClipRetakeJob(
           );
         } catch (error) {
           if (signal?.aborted) {
-            if (!providerDispatched) {
+            const effectiveProviderDispatched = providerDispatched
+              && !(error instanceof AudioProviderFailure && error.dispatched === false);
+            if (!effectiveProviderDispatched) {
               // Confirmed pre-dispatch abort: remove the unused row so no attempt allowance is consumed.
               await db.transaction(async tx => {
                 await fence(tx);

@@ -185,6 +185,8 @@ export function createOwnerLearningOpenAIProvider(options: {
         }
       };
       const dispatchAwareRawFetch: ProviderFetch = async (input, init) => {
+        init?.signal?.throwIfAborted();
+        if (input instanceof Request) input.signal?.throwIfAborted();
         if (pendingDispatchIntent !== null) {
           const event = pendingDispatchIntent;
           pendingDispatchIntent = null;
