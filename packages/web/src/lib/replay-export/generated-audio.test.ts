@@ -101,17 +101,73 @@ test("accepted Influence House summaries retain exact audio identity across phas
  await expect(attachGeneratedAudio({source,selectedIds,publication,hash,asset:async(clip)=>({path:clip.url,sha256:clip.sha256,mediaType:"audio",durationMs:Math.max(1,clip.durationMs-500)} as CachedAsset)})).rejects.toThrow("Generated audio failed integrity validation");
 });
 
-test("generated-audio and concurrency stay free of runtime Node/assets imports for browser Next.js builds", async () => {
+test("generated-audio, concurrency, and production-studio stay free of runtime Node/assets imports for browser builds", async () => {
   const { readFile } = await import("node:fs/promises");
+  const { isBuiltin } = await import("node:module");
+  const { fileURLToPath } = await import("node:url");
+
+  const transpiler = new Bun.Transpiler({ loader: "ts" });
+  const findForbiddenRuntimeImports = (source: string): string[] => {
+    const forbidden: string[] = [];
+    for (const entry of transpiler.scanImports(source)) {
+      // `scanImports` already strips TypeScript `import type` declarations; all returned
+      // entries (static imports, re-exports, side-effect imports, require, dynamic import) are runtime edges.
+      if (
+        isBuiltin(entry.path)
+        || entry.path === "./assets"
+        || entry.path.endsWith("/replay-export/assets")
+        || entry.path.endsWith("/assets.ts")
+      ) {
+        forbidden.push(`${entry.kind}:${entry.path}`);
+      }
+    }
+    return forbidden;
+  };
+
+  // Positive & negative fixtures verifying the scanner catches every runtime leak shape without rejecting type-only imports.
+  expect(findForbiddenRuntimeImports(`import type { CachedAsset } from "./assets";\nimport type { Dirent } from "node:fs";\nexport const ok = 1;`)).toEqual([]);
+  expect(findForbiddenRuntimeImports(`import {\n  runWithConcurrency,\n} from "./assets";\nexport const x = runWithConcurrency;`)).toEqual(["import-statement:./assets"]);
+  expect(findForbiddenRuntimeImports(`export { runWithConcurrency } from "./assets";`)).toEqual(["import-statement:./assets"]);
+  expect(findForbiddenRuntimeImports(`import "./assets";\nimport "node:fs";`)).toEqual(["import-statement:./assets", "import-statement:node:fs"]);
+  expect(findForbiddenRuntimeImports(`const fs = require("fs");\nconst a = require("./assets");\nexport { fs, a };`)).toEqual(["require-call:fs", "require-call:./assets"]);
+  expect(findForbiddenRuntimeImports(`export const load = () => [import("node:fs"), import("./assets")];`)).toEqual(["dynamic-import:node:fs", "dynamic-import:./assets"]);
+
+  // Direct module guard on both browser-shared modules.
   const generatedAudioSrc = await readFile(new URL("./generated-audio.ts", import.meta.url), "utf8");
   const concurrencySrc = await readFile(new URL("./concurrency.ts", import.meta.url), "utf8");
+  expect(findForbiddenRuntimeImports(generatedAudioSrc)).toEqual([]);
+  expect(findForbiddenRuntimeImports(concurrencySrc)).toEqual([]);
 
-  // Browser-shared modules must never pull node:* builtins or runtime imports from Node-only ./assets.
-  expect(generatedAudioSrc).not.toMatch(/from\s+["']node:/);
-  expect(concurrencySrc).not.toMatch(/from\s+["']node:/);
-  // Every import from ./assets in generated-audio.ts must be type-only (`import type`).
-  const assetImports = [...generatedAudioSrc.matchAll(/^\s*import\s+(.+?)\s+from\s+["']\.\/assets["'];?$/gm)];
-  for (const match of assetImports) {
-    expect(match[1]).toStartWith("type ");
-  }
+  // Transitive browser-bundle resolution audit starting from production-studio.ts (plus assets.ts positive control).
+  const auditBrowserBuiltins = async (entryPath: string) => {
+    const resolvedBuiltins = new Set<string>();
+    const result = await Bun.build({
+      entrypoints: [entryPath],
+      target: "browser",
+      external: ["/visual/*", "/music/*", "/avatars/*", "/onboarding/*"],
+      throw: false,
+      plugins: [
+        {
+          name: "audit-node-builtins",
+          setup(build) {
+            build.onResolve({ filter: /.*/ }, (args) => {
+              if (isBuiltin(args.path)) {
+                resolvedBuiltins.add(args.path);
+                return { path: args.path, external: true };
+              }
+              return undefined;
+            });
+          },
+        },
+      ],
+    });
+    return { success: result.success, logs: result.logs, builtins: [...resolvedBuiltins] };
+  };
+
+  const studioAudit = await auditBrowserBuiltins(fileURLToPath(new URL("../production-studio.ts", import.meta.url)));
+  expect(studioAudit.success).toBe(true);
+  expect(studioAudit.builtins).toEqual([]);
+
+  const assetsControl = await auditBrowserBuiltins(fileURLToPath(new URL("./assets.ts", import.meta.url)));
+  expect(assetsControl.builtins).toContain("node:fs");
 });
