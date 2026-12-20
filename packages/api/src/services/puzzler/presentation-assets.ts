@@ -8,6 +8,13 @@ import { loadPayloads, readJson, readPayload, type StoredPayload } from "../payl
 
 export type PuzzlerSourceAsset = Omit<CompetitionMediaAsset, "path" | "audience"> & { url: string };
 
+export class PuzzlerPinnedAssetUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PuzzlerPinnedAssetUnavailableError";
+  }
+}
+
 export function resolveSceneBackground(
   presentation: ScenePresentationManifest,
   reference?: string,
@@ -152,7 +159,7 @@ export async function resolvePuzzlerAssetsForCutoff(
     if (pinnedAssetDigests !== undefined) {
       const pinnedSha = pinnedAssetDigests[asset.id];
       if (!pinnedSha) {
-        throw new Error(`Pinned Puzzler room asset ${asset.id} is missing from snapshot`);
+        throw new PuzzlerPinnedAssetUnavailableError(`Pinned Puzzler room asset ${asset.id} is missing from snapshot`);
       }
       if (pinnedSha === asset.sha256) {
         resolved.push({ ...asset, url: pinPuzzlerAssetUrl(asset.url, asset.sha256) });
@@ -161,7 +168,7 @@ export async function resolvePuzzlerAssetsForCutoff(
       const pinnedRegen = (await findRegeneratedRoom(db, versionDigest, asset.id, { expectedSha256: pinnedSha }))
         ?? (regenAssetId !== asset.id ? await findRegeneratedRoom(db, versionDigest, regenAssetId, { expectedSha256: pinnedSha }) : null);
       if (!pinnedRegen) {
-        throw new Error(`Pinned Puzzler room asset ${asset.id} (${pinnedSha}) is unavailable`);
+        throw new PuzzlerPinnedAssetUnavailableError(`Pinned Puzzler room asset ${asset.id} (${pinnedSha}) is unavailable`);
       }
       let width = asset.width;
       let height = asset.height;

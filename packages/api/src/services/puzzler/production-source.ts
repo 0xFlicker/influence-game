@@ -14,7 +14,11 @@ import { sha256StableJson } from "../stable-hash.js";
 import type { VisualTransaction } from "../visual-execution-boundary.js";
 import type { PuzzlerAudience } from "./journal.js";
 import { latestPublication } from "./presentation-index.js";
-import { readPuzzlerMedia, resolvePuzzlerAssetsForCutoff } from "./presentation-assets.js";
+import {
+  PuzzlerPinnedAssetUnavailableError,
+  readPuzzlerMedia,
+  resolvePuzzlerAssetsForCutoff,
+} from "./presentation-assets.js";
 import { readPuzzlerSceneSource, type PuzzlerSceneSource } from "./scene-source.js";
 
 export type PuzzlerProductionAudience = "public" | "omniscient";
@@ -431,11 +435,8 @@ export async function buildPuzzlerProductionSourceSnapshot(
       options.snapshot?.assetDigests,
     );
   } catch (error) {
-    if (options.snapshot?.assetDigests) {
-      throw new PuzzlerProductionSourceError(
-        error instanceof Error ? error.message : "Pinned Puzzler room asset is unavailable",
-        409,
-      );
+    if (error instanceof PuzzlerPinnedAssetUnavailableError) {
+      throw new PuzzlerProductionSourceError("Production source snapshot changed", 409);
     }
     throw error;
   }

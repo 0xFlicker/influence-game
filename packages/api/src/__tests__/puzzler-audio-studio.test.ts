@@ -33,7 +33,11 @@ import { ProductionGameMcpJsonRpcServer } from "../game-mcp/server.js";
 import { executeProductionMedia } from "../game-mcp/production-media-contracts.js";
 import { readProductionRender } from "../game-mcp/render-contracts.js";
 import { productionEditorial } from "../services/production-editorial.js";
-import { readPuzzlerProductionMedia, readPuzzlerProductionSource } from "../services/puzzler/production-source.js";
+import {
+  PuzzlerProductionSourceError,
+  readPuzzlerProductionMedia,
+  readPuzzlerProductionSource,
+} from "../services/puzzler/production-source.js";
 import { LegacyPuzzlerRetireError, retireLegacyPuzzlerMatches } from "../services/puzzler/retire-legacy.js";
 import { parseRetireLegacyPuzzlerArgs } from "../scripts/retire-legacy-puzzler.js";
 import { generateBuildRoomBackgrounds } from "../services/competitions/authoring/room-generator.js";
@@ -72,6 +76,7 @@ const batchExecution: RenderExecution = {
 };
 
 let db: DrizzleDB;
+let activePayloadStore: MemoryPayloadStore;
 let app: Hono<AuthEnv>;
 let producerToken: string;
 let producerOnlyToken: string;
@@ -518,7 +523,8 @@ async function seedPuzzlerMatchFixture(dbConn: DrizzleDB): Promise<SeededPuzzler
 
 beforeEach(async () => {
   db = await setupTestDB();
-  setPayloadObjectStoreForTests(new MemoryPayloadStore());
+  activePayloadStore = new MemoryPayloadStore();
+  setPayloadObjectStoreForTests(activePayloadStore);
   process.env.JWT_SECRET = "puzzler-audio-studio-test-secret";
   process.env.RENDER_JOB_SECRET = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
   process.env.RENDER_JOB_WORKER_DIGEST = WORKER_DIGEST;
@@ -1093,6 +1099,7 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
       generation: 1,
       createdAt: t2,
     });
+    const regenImage2 = await storeBinary(regenBytes2);
     await db.insert(schema.visualRenderAttempts).values({
       id: `att-regen-2-${randomUUID().slice(0, 8)}`,
       operationId: opId2,
@@ -1110,7 +1117,7 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
         usage: null,
         chargeUncertain: false,
       },
-      image: await storeBinary(regenBytes2),
+      image: regenImage2,
       imageHash: regenHex2,
       createdAt: t2,
       finishedAt: t2,
@@ -1297,6 +1304,47 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
       snapshot: s2.snapshot,
     });
     expect(Buffer.from(s2MediaAfterDelayedCommit.bytes)).toEqual(regenBytes2);
+
+    // F-009 regression: unavailable pinned digest translates to safe 409 PuzzlerProductionSourceError,
+    // while simulated storage/infrastructure failures propagate untouched (NOT converted into 409).
+    await expect(
+      readPuzzlerProductionSource(db, fixture.gameId, {
+        audience: "omniscient",
+        thinking: true,
+        snapshot: {
+          ...s2.snapshot,
+          assetDigests: { main_arena: `sha256:${"f".repeat(64)}` },
+        },
+      }),
+    ).rejects.toMatchObject({ status: 409, message: "Production source snapshot changed" });
+
+    const brokenStore = {
+      putIfAbsent: activePayloadStore.putIfAbsent.bind(activePayloadStore),
+      get: async (key: string) => {
+        if (key === regenImage2.key) {
+          throw new Error("S3 outage during pinned read");
+        }
+        return activePayloadStore.get(key);
+      },
+    };
+    setPayloadObjectStoreForTests(brokenStore);
+    try {
+      let caughtError: unknown;
+      try {
+        await readPuzzlerProductionSource(db, fixture.gameId, {
+          audience: "omniscient",
+          thinking: true,
+          snapshot: s2.snapshot,
+        });
+      } catch (err) {
+        caughtError = err;
+      }
+      expect(caughtError).toBeInstanceOf(Error);
+      expect(caughtError).not.toBeInstanceOf(PuzzlerProductionSourceError);
+      expect((caughtError as Error).message).toContain("S3 outage");
+    } finally {
+      setPayloadObjectStoreForTests(activePayloadStore);
+    }
 
     // Once finishedAt is in the past relative to a fresh snapshot, the new read sees regenBytesInFlight,
     // while pinned S2 STILL returns regenBytes2.
