@@ -12,7 +12,7 @@ import { renderDownload, renderUpload, verifyRenderObject,RenderObjectIntegrityE
 import { claimPostgameMedia } from "./postgame-media-worker.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 import { postgameMediaPublicArtifactLocations, postgameMediaPublicStorageIdentity } from "./postgame-media-uploads.js";
-import { configuredAsyncJobsQueueUrl, fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
+import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 import { operatorInspectionGameFilter, ordinaryGameFilter } from "./game-visibility.js";
 import {
   estimateRenderOrderQuote,

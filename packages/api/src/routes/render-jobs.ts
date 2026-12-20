@@ -146,7 +146,7 @@ export function createRenderJobRoutes(db:DrizzleDB,config:{execution?:RenderExec
     }
     const body=await parseJsonBody(c,"render-media-urls");
     if(!body||typeof body!=="object"||Array.isArray(body)||!("paths" in body)||!Array.isArray(body.paths)
-      ||body.paths.length>2000||body.paths.some(item=>typeof item!=="string"||!item.startsWith("/api/")||item.length>2048)) {
+      ||body.paths.length>2000||body.paths.some((item:unknown)=>typeof item!=="string"||!item.startsWith("/api/")||item.length>2048)) {
       throw new RenderJobError("Invalid media path list",400);
     }
     const mediaIndex=await resolveProductionRenderMediaIndex(row.input);

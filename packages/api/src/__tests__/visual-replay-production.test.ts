@@ -669,7 +669,7 @@ test("R38: new Tribunal round stages one unified visual scene covering Lobby, Ac
     playerId: "p0",
     targetId: "p2",
     text: "Player 2 hid behind both alliances.",
-    provenance: "model",
+    provenance: "agent",
     phase: Phase.ACCUSATION,
     correlationKey: "tribunal:r3:accuse:p0:p2",
   });
@@ -772,7 +772,7 @@ test("R38: historical games with two persisted v1 Tribunal scenes retain both bi
     playerId: "p0",
     targetId: "p2",
     text: "Player 2 steered every vote.",
-    provenance: "model",
+    provenance: "agent",
     phase: Phase.ACCUSATION,
     correlationKey: "tribunal:r3:accuse:historical",
   });

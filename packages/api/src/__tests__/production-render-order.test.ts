@@ -171,7 +171,6 @@ test("R37: claim presigns media in batch, media endpoints do zero row.input read
       if (trackedInputKey && key === trackedInputKey) inputGetCount++;
       return testPayloadStore.get(key);
     },
-    head: (key) => testPayloadStore.head!(key),
     presignDownload: async (key, options) => {
       presignedKeys.push(key);
       return { url: `https://s3.r37.invalid/${encodeURIComponent(key)}`, expiresInSeconds: options.expiresInSeconds ?? 900 };
@@ -249,7 +248,6 @@ test("R37: preparing lease fences duplicate SQS deliveries with zero orphan obje
       return testPayloadStore.putIfAbsent(key, bytes, contentType);
     },
     get: (key) => testPayloadStore.get(key),
-    head: (key) => testPayloadStore.head!(key),
   };
   setPayloadObjectStoreForTests(spyStore);
   try {
