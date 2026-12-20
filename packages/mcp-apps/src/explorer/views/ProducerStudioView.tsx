@@ -307,14 +307,44 @@ export function ProducerScenesView({
   const scenePrimaryImageUrl = singleSceneKey
     ? nav.visuals?.sceneImages?.[singleSceneKey]
     : undefined;
-  // Prefer explicit inspected preview first; otherwise prefer audience-safe scene primary image before default selectedVersion.
-  const verifiedHeroUrl = resolveSafeImageUrl(
-    contentPreviewUrl
-    ?? (explicitVersionRequested ? selectedVersionImageUrl : scenePrimaryImageUrl)
-    ?? scenePrimaryImageUrl
-    ?? selectedVersionImageUrl,
-    nav.webOrigin,
-  );
+  const primaryPubVersionId =
+    currentPubByAudience.get("public")?.versionId
+    ?? currentPubByAudience.get("private")?.versionId;
+  const versionById = new Map<string, Record<string, unknown>>();
+  for (const v of versions) {
+    const vid = asString(v.id);
+    if (vid) versionById.set(vid, v);
+  }
+  // Derive hero image and its matching version metadata together so badges never misidentify artwork (F-015).
+  let verifiedHeroUrl: string | undefined;
+  let heroVersionId: string | undefined;
+  let heroVersionNum: number | undefined;
+  if (contentPreviewUrl) {
+    verifiedHeroUrl = resolveSafeImageUrl(contentPreviewUrl, nav.webOrigin);
+    heroVersionId = selectedVersionId;
+    heroVersionNum = asNumber(selectedVersion?.version);
+  } else if (explicitVersionRequested && selectedVersionImageUrl) {
+    verifiedHeroUrl = resolveSafeImageUrl(selectedVersionImageUrl, nav.webOrigin);
+    heroVersionId = selectedVersionId;
+    heroVersionNum = asNumber(selectedVersion?.version);
+  } else if (scenePrimaryImageUrl) {
+    verifiedHeroUrl = resolveSafeImageUrl(scenePrimaryImageUrl, nav.webOrigin);
+    const primaryRec =
+      (primaryPubVersionId ? versionById.get(primaryPubVersionId) : undefined)
+      ?? (selectedVersionId && nav.visuals?.versionImages?.[selectedVersionId] === scenePrimaryImageUrl
+        ? selectedVersion ?? undefined
+        : undefined)
+      ?? versions.find(v => {
+        const vid = asString(v.id);
+        return Boolean(vid && nav.visuals?.versionImages?.[vid] === scenePrimaryImageUrl);
+      });
+    heroVersionId = asString(primaryRec?.id) ?? primaryPubVersionId;
+    heroVersionNum = asNumber(primaryRec?.version);
+  } else if (selectedVersionImageUrl) {
+    verifiedHeroUrl = resolveSafeImageUrl(selectedVersionImageUrl, nav.webOrigin);
+    heroVersionId = selectedVersionId;
+    heroVersionNum = asNumber(selectedVersion?.version);
+  }
   // Only show candidate preview as hero when no verified preview is available and the server provided a candidate image.
   const showingCandidateHero = Boolean(!verifiedHeroUrl && candidateImageUrl);
   const singleSceneImage = verifiedHeroUrl ?? candidateImageUrl;
@@ -384,11 +414,25 @@ export function ProducerScenesView({
               </div>
             </div>
           ) : null}
+          {pollError ? (
+            <div className="banner banner-error row-between">
+              <span>{pollError}</span>
+              <button type="button" className="btn btn-sm" disabled={isRefreshing} onClick={() => void pollScene(true)}>
+                Retry
+              </button>
+            </div>
+          ) : null}
           {canPoll ? (
             <div className="row-between">
-              <span className="subtle">Checking automatically for rendered result…</span>
+              <span className="subtle">
+                {pollStopped
+                  ? "Automatic checks paused."
+                  : isRefreshing
+                    ? "Checking scene status…"
+                    : "Checking automatically for rendered result…"}
+              </span>
               <button type="button" className="btn btn-sm" disabled={isRefreshing} onClick={() => void pollScene(true)}>
-                {isRefreshing ? "Checking…" : "Check now"}
+                {isRefreshing ? "Checking…" : pollStopped ? "Retry" : "Check now"}
               </button>
             </div>
           ) : null}
@@ -495,13 +539,13 @@ export function ProducerScenesView({
                 <span className="pill pill-info scene-hero-badge">
                   Candidate · {humanizeJobStep(asString(activeJob.step), asString(activeJob.status))}
                 </span>
-              ) : selectedVersion && asNumber(selectedVersion.version) !== undefined ? (
+              ) : heroVersionNum !== undefined ? (
                 <span className="pill scene-hero-badge">
                   {(() => {
-                    const pubLabel = currentPublicationLabel(selectedVersionId);
+                    const pubLabel = currentPublicationLabel(heroVersionId);
                     return pubLabel
-                      ? `${pubLabel} v${asNumber(selectedVersion.version)}`
-                      : `v${asNumber(selectedVersion.version)} preview`;
+                      ? `${pubLabel} v${heroVersionNum}`
+                      : `v${heroVersionNum} preview`;
                   })()}
                 </span>
               ) : null}
@@ -515,7 +559,13 @@ export function ProducerScenesView({
                   {humanizeJobStep(asString(activeJob.step), asString(activeJob.status))}
                 </span>
                 <span className="subtle">
-                  {canPoll ? (isRefreshing ? "Updating…" : "Auto-updating") : `${progressInfo.percent}%`}
+                  {canPoll
+                    ? pollStopped
+                      ? "Auto-update paused"
+                      : isRefreshing
+                        ? "Updating…"
+                        : "Auto-updating"
+                    : `${progressInfo.percent}%`}
                 </span>
               </div>
               <div className="job-progress-bar" role="progressbar" aria-valuenow={progressInfo.percent} aria-valuemin={0} aria-valuemax={100}>

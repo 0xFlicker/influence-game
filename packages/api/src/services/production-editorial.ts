@@ -190,8 +190,14 @@ function buildCanonicalSummary(
       return undefined;
     }
     case "vote.empowered_set": {
-      const winner = resolveInfluencePlayerName(source, event.payload.empowered) ?? event.payload.empowered;
-      return `${winner} empowered (${humanizeToken(event.payload.method)})`;
+      if (presentation?.kind === "ballot_tally") {
+        return presentation.revote ? "Empower revote tally" : "Empower tally";
+      }
+      if (presentation?.kind === "empowered_tally") {
+        const winner = resolveInfluencePlayerName(source, event.payload.empowered) ?? event.payload.empowered;
+        return `${winner} empowered (${humanizeToken(event.payload.method)})`;
+      }
+      return undefined;
     }
     case "format.menu_offered": {
       const empowered = resolveInfluencePlayerName(source, event.payload.empoweredId) ?? "Empowered";

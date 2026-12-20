@@ -428,7 +428,7 @@ export function ExplorerApp({
       case "learning_review":
         return <LearningReviewView data={current.data} nav={nav} />;
       case "producer_scenes":
-        return <ProducerScenesView data={current.data} nav={nav} />;
+        return <ProducerScenesView key={current.entryId} data={current.data} nav={nav} />;
       case "producer_moments":
         return <ProducerMomentsView data={current.data} nav={nav} />;
       case "producer_render":

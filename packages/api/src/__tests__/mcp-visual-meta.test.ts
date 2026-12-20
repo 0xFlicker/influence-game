@@ -570,5 +570,36 @@ describe("MCP _meta.houseVisuals projection-first resolution", () => {
     );
     expect(ballotEndgame.summary).toBeUndefined();
     expect(ballotFormat.summary).toBeUndefined();
+
+    // F-016: Empower revote ballot_tally must not prematurely disclose the empowered winner
+    const revoteSource = makeSource([
+      {
+        sequence: 18,
+        viewerDecisionEvent: {
+          sequence: 18,
+          timestamp: "2026-12-20T00:00:00Z",
+          round: 1,
+          phase: "VOTE",
+          type: "vote.empowered_set",
+          payload: {
+            empowered: "p-sage",
+            method: "revote",
+          },
+        },
+      },
+    ]);
+    const revoteTally = buildMomentDisplayMeta(
+      revoteSource,
+      makeMoment(18, { kind: "ballot_tally", purpose: "empower", juryTiebreaker: false, revote: true }, "tally"),
+      null,
+    );
+    const revoteResult = buildMomentDisplayMeta(
+      revoteSource,
+      makeMoment(18, { kind: "empowered_tally" }, "outcome"),
+      null,
+    );
+    expect(revoteTally.summary).toBe("Empower revote tally");
+    expect(revoteTally.summary).not.toContain("Sage");
+    expect(revoteResult.summary).toBe("Sage empowered (Revote)");
   });
 });

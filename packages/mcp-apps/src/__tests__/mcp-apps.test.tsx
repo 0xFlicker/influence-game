@@ -2624,7 +2624,77 @@ describe("Producer Studio hydrated visuals, live job progress, and moments", () 
     });
     expect(pubView.getByText("Producer access revoked.")).toBeTruthy();
     expect(pubView.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(pubView.getByText("Auto-update paused")).toBeTruthy();
     pubView.unmount();
+
+    // F-015: Hero showing published v2 while default selectedVersion is unpublished v3 must label as Published v2
+    const heroMismatchView = render(
+      <ProducerScenesView
+        data={{
+          status: "ok",
+          gameId: "g-1",
+          scene: {
+            key: "sha256:hero-ver",
+            roomName: "Diary Room",
+            round: 1,
+            available: true,
+            latestVersion: 3,
+            participants: [],
+            activeJob: null,
+          },
+          selectedVersion: { id: "v-3", version: 3, groupCount: 0 },
+          jobs: [],
+          versions: [
+            { id: "v-3", version: 3, groupCount: 0 },
+            { id: "v-2", version: 2, groupCount: 0 },
+          ],
+          publications: [{ id: "p-2", versionId: "v-2", revision: 2, audience: "public" }],
+        }}
+        nav={{
+          ...fakeNav(),
+          toolArgs: { gameIdOrSlug: "g-1", audience: "public", sceneKey: "sha256:hero-ver" },
+          visuals: parseHouseVisualsMeta({
+            houseVisuals: {
+              schemaVersion: 1,
+              sceneImages: { "sha256:hero-ver": "/api/games/g-1/visual/artifacts/v2-art" },
+              versionImages: {
+                "v-2": "/api/games/g-1/visual/artifacts/v2-art",
+                "v-3": "data:image/jpeg;base64,/9j/4AAQSkZJRg==",
+              },
+            },
+          }),
+        }}
+      />,
+    );
+    expect(heroMismatchView.getByText("Published v2")).toBeTruthy();
+    expect(heroMismatchView.container.textContent).not.toContain("v3 preview");
+    heroMismatchView.unmount();
+
+    // F-013: Queued receipt displays refresh error banner and pauses auto-checks on permanent rejection
+    const queuedRejectRefresh = mock(async () => ({
+      status: "rejected" as const,
+      message: "Scene no longer available.",
+    }));
+    const queuedReceiptView = render(
+      <ProducerScenesView
+        data={{
+          status: "ok",
+          gameId: "g-1",
+          receipt: { accepted: true, code: "queued", message: "Queued", jobId: "j-q1", version: 1 },
+        }}
+        nav={{
+          ...fakeNav(),
+          refreshCurrentTool: queuedRejectRefresh,
+          toolArgs: { gameIdOrSlug: "g-1", audience: "public", sceneKey: "sha256:q-1" },
+        }}
+      />,
+    );
+    await act(async () => {
+      fireEvent.click(queuedReceiptView.getByRole("button", { name: "Check now" }));
+    });
+    expect(queuedReceiptView.getByText("Scene no longer available.")).toBeTruthy();
+    expect(queuedReceiptView.getByText("Automatic checks paused.")).toBeTruthy();
+    queuedReceiptView.unmount();
 
     // Also verify generate_production_image receipt routes to producer_scenes
     expect(
