@@ -2248,4 +2248,149 @@ describe("MomentReactions and GameCard progress bar markup", () => {
     expect(result.stderr.toString()).toBe("");
     expect(result.exitCode).toBe(0);
   });
+
+  test("useWatchProgressTracking adopts rotated same-user JWTs on auth:session-refreshed without borrowing a different account's token on switch", () => {
+    const result = Bun.spawnSync(
+      [
+        process.execPath,
+        "-e",
+        `
+          import { strict as assert } from "node:assert";
+          import { Window } from "happy-dom";
+
+          const dom = new Window({ url: "http://localhost/games/g-rotate" });
+          for (const name of ["window", "document", "navigator", "localStorage", "sessionStorage", "HTMLElement", "Element", "Node", "Event", "CustomEvent"]) {
+            Object.defineProperty(globalThis, name, { configurable: true, value: name === "window" ? dom : dom[name] });
+          }
+
+          let fakeNow = 1_800_000_000_000;
+          const makeJwt = (sub, expSeconds, jti) => {
+            const h = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
+            const p = Buffer.from(JSON.stringify({ sub, exp: expSeconds, jti })).toString("base64url");
+            return h + "." + p + ".sig";
+          };
+
+          const { createElement } = await import("react");
+          const { render, act, cleanup } = await import("@testing-library/react");
+          const { setAuthToken } = await import("./src/lib/api");
+          const { PresentationDirector } = await import("./src/components/watch/watch-director");
+          const { useWatchProgressTracking } = await import("./src/components/watch/use-watch-tracking");
+
+          const nowSec = Math.floor(Date.now() / 1000);
+          // Token 1 is valid at mount (expires in 120s), Token 2 is rotated replacement (expires in 3600s),
+          // Token 3 belongs to a different account (bob).
+          const aliceJwt1 = makeJwt("alice", nowSec + 120, "tok-1");
+          const aliceJwt2 = makeJwt("alice", nowSec + 3600, "tok-2");
+          const bobJwt = makeJwt("bob", nowSec + 3600, "tok-bob");
+
+          setAuthToken(aliceJwt1);
+
+          const progressRequests = [];
+          globalThis.fetch = async (input, init) => {
+            const url = String(input);
+            if (url.includes("/api/watch/progress/")) {
+              progressRequests.push({
+                url,
+                auth: init?.headers?.Authorization ?? null,
+                body: JSON.parse(String(init?.body ?? "{}")),
+              });
+            }
+            return new Response(JSON.stringify({ ok: true, saved: true }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          };
+
+          const policy = {
+            position: () => null,
+            speech: () => null,
+            isCatchUp: () => false,
+            acceptAtWatermark: () => true,
+            reconcile: (cues) => cues,
+          };
+          const director = new PresentationDirector({ policy });
+          const cues = [
+            { key: "cue-0", baseDurationMs: 10_000 },
+            { key: "cue-1", baseDurationMs: 10_000 },
+            { key: "cue-2", baseDurationMs: 10_000 },
+          ];
+          director.load(cues, 0);
+          const timeline = {
+            fps: 30,
+            frameCount: 900,
+            getFrame: () => director.getSnapshot().cursor * 300,
+            subscribe: () => () => {},
+            target: () => null,
+          };
+
+          let effectMountCount = 0;
+          function Harness() {
+            useWatchProgressTracking({
+              enabled: true,
+              director,
+              timeline,
+              gameId: "g-rotate",
+              gameKind: "influence",
+              live: false,
+              getCueMetadata: () => ({ canonicalSequence: 5, cursor: null, followingLive: false }),
+            });
+            effectMountCount += 1;
+            return null;
+          }
+
+          await act(async () => {
+            render(createElement(Harness));
+          });
+
+          // Simulate same-user token rotation while player stays mounted (emits auth:session-refreshed).
+          await act(async () => {
+            setAuthToken(aliceJwt2);
+            dom.dispatchEvent(new dom.CustomEvent("auth:session-refreshed", { detail: { token: aliceJwt2 } }));
+            await Promise.resolve();
+          });
+
+          // Advance Date.now past aliceJwt1's expiry (+180s) while aliceJwt2 is still valid!
+          const origNow = Date.now;
+          Date.now = () => (nowSec + 180) * 1000;
+          try {
+            // User seeks while paused -> forces server progress flush. MUST use rotated aliceJwt2!
+            await act(async () => {
+              director.seekTimeline(1, 5000);
+              await Promise.resolve();
+              await Promise.resolve();
+            });
+            assert.equal(progressRequests.length, 1);
+            assert.equal(progressRequests[0].auth, "Bearer " + aliceJwt2);
+
+            // Now user switches to Bob before Alice's dirty state flushes on unmount/cleanup.
+            // Seek cue-2 while still Alice, then switch global token to Bob and trigger auth change.
+            await act(async () => {
+              director.play();
+              director.seekTimeline(2, 4000);
+              await Promise.resolve();
+              await Promise.resolve();
+            });
+            // Switch to Bob -> triggers cleanup flush for Alice! Must use aliceJwt2, NEVER bobJwt!
+            await act(async () => {
+              setAuthToken(bobJwt);
+              dom.dispatchEvent(new dom.Event("auth:session-ready"));
+              await Promise.resolve();
+              await Promise.resolve();
+            });
+            assert.ok(progressRequests.length >= 2, "expected unmount flush on account switch");
+            assert.equal(progressRequests[progressRequests.length - 1].auth, "Bearer " + aliceJwt2);
+          } finally {
+            Date.now = origNow;
+          }
+
+          await act(async () => cleanup());
+          await dom.close();
+          process.exit(0);
+        `,
+      ],
+      { cwd: resolve(import.meta.dir, "../.."), stdout: "pipe", stderr: "pipe" },
+    );
+    expect(result.stderr.toString()).toBe("");
+    expect(result.exitCode).toBe(0);
+  });
 });

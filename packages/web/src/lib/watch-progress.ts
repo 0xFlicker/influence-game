@@ -41,11 +41,13 @@ export function subscribeWatchViewerScope(listener: () => void): () => void {
   if (typeof window === "undefined") return () => {};
   const onAuth = () => listener();
   window.addEventListener("auth:session-ready", onAuth);
+  window.addEventListener("auth:session-refreshed", onAuth);
   window.addEventListener("auth:session-cleared", onAuth);
   window.addEventListener("auth:expired", onAuth);
   window.addEventListener("storage", onAuth);
   return () => {
     window.removeEventListener("auth:session-ready", onAuth);
+    window.removeEventListener("auth:session-refreshed", onAuth);
     window.removeEventListener("auth:session-cleared", onAuth);
     window.removeEventListener("auth:expired", onAuth);
     window.removeEventListener("storage", onAuth);
@@ -358,13 +360,13 @@ export function computeWatchProgressUpdate(
   };
 }
 
-function buildAuthHeaders(includeAuth: boolean): Record<string, string> {
+function buildAuthHeaders(includeAuth: boolean, tokenOverride?: string | null): Record<string, string> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
   };
   if (includeAuth) {
-    const token = getAuthToken();
-    if (token) {
+    const token = tokenOverride !== undefined ? tokenOverride : getAuthToken();
+    if (token && hasAuthenticatedWatchSession(token)) {
       headers.Authorization = `Bearer ${token}`;
     }
   }
@@ -497,11 +499,14 @@ export async function fetchServerWatchProgressBatch(
   return result.ok ? result.items : {};
 }
 
-export async function sendWatchView(payload: WatchViewInput): Promise<void> {
+export async function sendWatchView(
+  payload: WatchViewInput,
+  options: { tokenOverride?: string | null } = {},
+): Promise<void> {
   try {
     await fetch(resolveApiUrl("/api/watch/view"), {
       method: "POST",
-      headers: buildAuthHeaders(true),
+      headers: buildAuthHeaders(true, options.tokenOverride),
       body: JSON.stringify(payload),
       keepalive: true,
     });
@@ -517,7 +522,7 @@ export async function sendWatchMomentReaction(
   try {
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     const token = options.tokenOverride !== undefined ? options.tokenOverride : getAuthToken();
-    if (token) {
+    if (token && hasAuthenticatedWatchSession(token)) {
       headers.Authorization = `Bearer ${token}`;
     }
     await fetch(resolveApiUrl("/api/watch/moment-reaction"), {

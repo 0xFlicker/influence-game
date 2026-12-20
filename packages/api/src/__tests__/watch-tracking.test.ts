@@ -13,8 +13,15 @@ import { createWerewolfRoutes } from "../routes/werewolf.js";
 import { createLambdaSqsEventRoutes } from "../routes/lambda-sqs-events.js";
 import { executeAsyncJob, parseAsyncJobEnvelope, type AsyncJobEnvelope } from "../services/async-job-runner.js";
 import { setCloudJobTransportForTests } from "../services/cloud-job-dispatcher.js";
+import { banAccountInTransaction, unbanAccountInTransaction } from "../services/account-bans.js";
 import { deleteAccount } from "../services/account-deletion.js";
 import { processAccountDeletionTask } from "../services/account-deletion-worker.js";
+import {
+  createInMemoryCloudAuthStateTransport,
+  DynamoAuthUnavailableError,
+  setCloudAuthStateTransportForTests,
+} from "../lib/aws-dynamodb-auth-state.js";
+import { syncUserAuthSnapshotToCloud } from "../services/auth-state-sync.js";
 import {
   setCloudWatchStateTransportForTests,
   WatchBatchReadIncompleteError,
@@ -71,12 +78,14 @@ async function insertGame(gameKind: "influence" | "werewolf" = "influence") {
 
 beforeEach(async () => {
   setCloudWatchStateTransportForTests(null);
+  setCloudAuthStateTransportForTests(null);
   clearVerifiedWatchGameCacheForTests();
   db = await setupTestDB();
 });
 
 afterEach(() => {
   setCloudWatchStateTransportForTests(null);
+  setCloudAuthStateTransportForTests(null);
   clearVerifiedWatchGameCacheForTests();
 });
 
@@ -2732,5 +2741,160 @@ describe("Watch tracking API, Postgres fallback, lazy flush, and admin stats", (
     );
     expect(peerAllowed.status).toBe(200);
     expect(batchReadCalls).toBe(2);
+  });
+
+  test("validates watch sessions against current auth state (bans, revocation, and zero-DB cloud snapshots)", async () => {
+    await seedRBAC(db);
+    const actorId = await insertUser(randomUUID(), ["admin"]);
+    const userId = await insertUser();
+    const game = await insertGame("influence");
+    const preBanJwt = await createSessionToken(userId, { roles: ["gamer"], permissions: [] });
+    const ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0";
+
+    const cloudAuth = createInMemoryCloudAuthStateTransport();
+    setCloudAuthStateTransportForTests(cloudAuth);
+    await syncUserAuthSnapshotToCloud(db, userId);
+
+    const store = createMemoryPublicProjectionStore();
+    await store.put(
+      `public/v1/games/${game.id}/entry.json`,
+      JSON.stringify({
+        id: game.id,
+        slug: game.slug,
+        gameKind: "influence",
+        status: "completed",
+        visibility: "public",
+        createdAt: new Date().toISOString(),
+      }),
+    );
+    await store.put(
+      `public/v1/games/${game.id}/presentation.json`,
+      JSON.stringify({
+        gameId: game.id,
+        cues: [{ key: "r1:speech:1" }],
+      }),
+    );
+
+    const cloudWatch: CloudWatchStateTransport = {
+      readUserProgress: async () => null,
+      readUserProgressBatch: async () => ({}),
+      putUserProgress: async () => ({ saved: true }),
+      recordUniqueView: async () => ({ counted: true }),
+      recordMomentReaction: async (rec) => ({ sentiment: rec.sentiment, tapCount: rec.tapCount }),
+      listDirtyGames: async () => [],
+      readGameStats: async () => null,
+      listGameReactions: async () => [],
+      listDirtyGameReactionsPage: async () => ({ items: [], hasMore: false }),
+      clearDirtyGameReactionIfUnchanged: async () => true,
+      clearDirtyGameIfUnchanged: async () => true,
+      deleteOrphanGameWatchData: async () => {},
+      isUserDeleted: async () => false,
+      deleteUserWatchData: async () => ({ deletedProgressCount: 0, anonymizedReactionCount: 0 }),
+    };
+    setCloudWatchStateTransportForTests(cloudWatch);
+    clearVerifiedWatchGameCacheForTests();
+
+    let dbWakeCalls = 0;
+    const coldCloudApp = createWatchRoutes(db, {
+      ensureDatabaseReady: async () => {
+        dbWakeCalls += 1;
+      },
+      isDatabaseWarm: () => false,
+      projectionStore: store,
+    });
+
+    // (1) Active user succeeds against cloud auth snapshot with ZERO DB wakeups!
+    const okGet = await coldCloudApp.request(`/api/watch/progress/${game.id}`, {
+      headers: { Authorization: `Bearer ${preBanJwt}` },
+    });
+    expect(okGet.status).toBe(200);
+    expect(dbWakeCalls).toBe(0);
+
+    // (2) Ban the account and sync cloud auth snapshot with revocation watermark.
+    await db.transaction((tx) => banAccountInTransaction(tx, { userId, actorId, reason: "Abuse test" }));
+    const revokeMs = Date.now() + 2_000;
+    await syncUserAuthSnapshotToCloud(db, userId, { revokedBeforeMs: revokeMs, clearOwnerLearningMcp: true });
+
+    const assertAllRejected = async (appToTest: ReturnType<typeof createWatchRoutes>, token: string, label: string) => {
+      const getRes = await appToTest.request(`/api/watch/progress/${game.id}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect({ label, ep: "get", status: getRes.status }).toEqual({ label, ep: "get", status: 401 });
+
+      const batchRes = await appToTest.request("/api/watch/progress/batch", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ gameIds: [game.id] }),
+      });
+      expect({ label, ep: "batch", status: batchRes.status }).toEqual({ label, ep: "batch", status: 401 });
+
+      const putRes = await appToTest.request(`/api/watch/progress/${game.id}`, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          gameKind: "influence",
+          cueKey: "r1:speech:1",
+          elapsedMs: 1000,
+          progressRatio: 0.2,
+          completed: false,
+          followingLive: false,
+          updatedAtMs: Date.now(),
+        }),
+      });
+      expect({ label, ep: "put", status: putRes.status }).toEqual({ label, ep: "put", status: 401 });
+
+      const viewRes = await appToTest.request("/api/watch/view", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "User-Agent": ua },
+        body: JSON.stringify({ gameId: game.id, gameKind: "influence", activeSeconds: 20, playbackMode: "replay" }),
+      });
+      expect({ label, ep: "view", status: viewRes.status }).toEqual({ label, ep: "view", status: 401 });
+
+      const reactRes = await appToTest.request("/api/watch/moment-reaction", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "User-Agent": ua },
+        body: JSON.stringify({
+          gameId: game.id,
+          gameKind: "influence",
+          cueKey: "r1:speech:1",
+          sentiment: "up",
+          tapCount: 1,
+          elapsedMs: 100,
+          activePart: "speech",
+          playbackMode: "replay",
+        }),
+      });
+      expect({ label, ep: "react", status: reactRes.status }).toEqual({ label, ep: "react", status: 401 });
+    };
+
+    // Cloud auth rejects banned user across ALL watch endpoints with ZERO DB wakeups!
+    await assertAllRejected(coldCloudApp, preBanJwt, "cloud-banned");
+    expect(dbWakeCalls).toBe(0);
+
+    // Unbanning preserves monotonic revokedBeforeMs: pre-ban JWT MUST stay rejected!
+    await db.transaction((tx) => unbanAccountInTransaction(tx, { userId, actorId }));
+    await syncUserAuthSnapshotToCloud(db, userId);
+    await assertAllRejected(coldCloudApp, preBanJwt, "cloud-revoked-after-unban");
+    expect(dbWakeCalls).toBe(0);
+
+    // PostgreSQL fallback also rejects banned accounts without cloud auth state.
+    await db.transaction((tx) => banAccountInTransaction(tx, { userId, actorId, reason: "Postgres fallback ban" }));
+    setCloudAuthStateTransportForTests(null);
+    setCloudWatchStateTransportForTests(null);
+    const pgApp = createWatchRoutes(db);
+    await assertAllRejected(pgApp, preBanJwt, "postgres-banned");
+
+    // Cloud auth outage degrades cleanly to 503 AUTH_STATE_UNAVAILABLE (never 500 or bypass).
+    setCloudAuthStateTransportForTests({
+      ...cloudAuth,
+      getUserSnapshot: async () => {
+        throw new DynamoAuthUnavailableError("simulated auth table outage");
+      },
+    });
+    const unavailableRes = await coldCloudApp.request(`/api/watch/progress/${game.id}`, {
+      headers: { Authorization: `Bearer ${preBanJwt}` },
+    });
+    expect(unavailableRes.status).toBe(503);
+    expect(await unavailableRes.json()).toMatchObject({ code: "AUTH_STATE_UNAVAILABLE", retryable: true });
   });
 });

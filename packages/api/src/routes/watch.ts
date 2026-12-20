@@ -13,11 +13,16 @@ import {
   type FixedWindowBucketSpec,
 } from "../lib/aws-dynamodb-rate-limits.js";
 import {
+  isCloudAuthStateActive,
+  isDynamoAuthUnavailableError,
+} from "../lib/aws-dynamodb-auth-state.js";
+import {
   isCloudWatchStateActive,
   WatchBatchReadIncompleteError,
   WatchUserDeletedError,
 } from "../lib/aws-dynamodb-watch-state.js";
-import { verifySessionToken, type SessionPayload } from "../middleware/auth.js";
+import { validateAuthenticatedHumanSession } from "../middleware/auth.js";
+import { authStateUnavailableResponse } from "../middleware/database-wake.js";
 import {
   isWatchUserDeleted,
   readUserWatchProgress,
@@ -98,9 +103,9 @@ function extractBearerToken(c: Context<WatchRouteEnv>): string | null {
 
 type ResolvedWatchSession =
   | { kind: "anonymous" }
-  | { kind: "invalid" }
-  | { kind: "deleted" }
-  | { kind: "authenticated"; session: SessionPayload };
+  | { kind: "rejected"; status: 401 | 403; error: string; code?: string }
+  | { kind: "auth_unavailable"; error: unknown }
+  | { kind: "authenticated"; userId: string; roles: string[] };
 
 function extractCloudFrontViewerIp(raw: string | undefined): string | null {
   // CloudFront overwrites `CloudFront-Viewer-Address` (`<ip>:<port>` or `[<ipv6>]:<port>`) at the edge.
@@ -133,7 +138,10 @@ function hashViewerKey(clientIp: string): string {
   return createHash("sha256").update(`watch-viewer:${clientIp}`).digest("hex").slice(0, 32);
 }
 
-function buildViewerIdentity(c: Context<WatchRouteEnv>, session: SessionPayload | null): WatchViewerIdentity {
+function buildViewerIdentity(
+  c: Context<WatchRouteEnv>,
+  session: { userId: string; roles: string[] } | null,
+): WatchViewerIdentity {
   return {
     userId: session?.userId ?? null,
     roles: session?.roles ?? [],
@@ -255,11 +263,13 @@ function isTrustedWatchOrigin(
 /**
  * Zero-DB replay/live watch tracking routes.
  *
- * When `HOUSE_WATCH_STATE_TABLE` (DynamoDB) is configured, every route here
- * verifies identity statelessly via HS256 JWT (`verifySessionToken`) + zero-DB
- * deletion tombstone (`USER#<id> / DELETED`) and talks exclusively to DynamoDB —
- * zero Aurora queries, zero database wakeups.
- * When running locally without DynamoDB, falls back to local PostgreSQL tables.
+ * When `HOUSE_WATCH_STATE_TABLE` and `HOUSE_AUTH_STATE_TABLE` (DynamoDB) are
+ * configured, every route here validates Bearer sessions against cloud auth
+ * state via `validateAuthenticatedHumanSession` (enforcing `deletedAt`,
+ * `bannedAt`, `revokedBeforeMs`, service-account blocks, and legal acceptance)
+ * plus the defense-in-depth watch-state deletion tombstone (`USER#<id> / DELETED`),
+ * talking exclusively to DynamoDB on cache hits — zero Aurora queries, zero
+ * database wakeups. Falls back to PostgreSQL when cloud tables are unconfigured.
  */
 export function createWatchRoutes(db: DrizzleDB, options: WatchRouteOptions = {}) {
   const app = new Hono<WatchRouteEnv>();
@@ -286,16 +296,52 @@ export function createWatchRoutes(db: DrizzleDB, options: WatchRouteOptions = {}
     }
   };
 
+  const rejectWatchSessionResponse = (
+    c: Context<WatchRouteEnv>,
+    resolved: Exclude<ResolvedWatchSession, { kind: "anonymous" | "authenticated" }>,
+  ): Response => {
+    if (resolved.kind === "auth_unavailable") {
+      return authStateUnavailableResponse(c, resolved.error);
+    }
+    return c.json(
+      resolved.code ? { error: resolved.error, code: resolved.code } : { error: resolved.error },
+      resolved.status,
+    );
+  };
+
   const resolveWatchSession = async (c: Context<WatchRouteEnv>): Promise<ResolvedWatchSession> => {
     const token = extractBearerToken(c);
     if (!token) return { kind: "anonymous" };
-    const session = await verifySessionToken(token);
-    if (!session) return { kind: "invalid" };
-    await ensureFallbackDatabaseReady();
-    if (await isWatchUserDeleted(db, session.userId)) {
-      return { kind: "deleted" };
+    if (!isCloudAuthStateActive() && options.ensureDatabaseReady) {
+      await options.ensureDatabaseReady();
     }
-    return { kind: "authenticated", session };
+    let validated: Awaited<ReturnType<typeof validateAuthenticatedHumanSession>>;
+    try {
+      validated = await validateAuthenticatedHumanSession(db, token, {
+        ensureDatabaseReady: options.ensureDatabaseReady,
+      });
+    } catch (error) {
+      if (isDynamoAuthUnavailableError(error)) {
+        return { kind: "auth_unavailable", error };
+      }
+      throw error;
+    }
+    if (!validated.ok) {
+      return {
+        kind: "rejected",
+        status: validated.status,
+        error: validated.error,
+        ...(validated.code ? { code: validated.code } : {}),
+      };
+    }
+    if (isCloudWatchStateActive() && await isWatchUserDeleted(db, validated.user.id)) {
+      return { kind: "rejected", status: 401, error: "User not found" };
+    }
+    return {
+      kind: "authenticated",
+      userId: validated.user.id,
+      roles: validated.snapshot.roles,
+    };
   };
 
   const consumeRateLimits = async (
@@ -333,8 +379,11 @@ export function createWatchRoutes(db: DrizzleDB, options: WatchRouteOptions = {}
     const blocked = rejectUntrustedWrite(c);
     if (blocked) return blocked;
     const resolved = await resolveWatchSession(c);
-    if (resolved.kind !== "authenticated") {
+    if (resolved.kind === "anonymous") {
       return c.json({ error: "Authentication required" }, 401);
+    }
+    if (resolved.kind !== "authenticated") {
+      return rejectWatchSessionResponse(c, resolved);
     }
     let raw: unknown;
     try {
@@ -358,13 +407,14 @@ export function createWatchRoutes(db: DrizzleDB, options: WatchRouteOptions = {}
     }
     const uniqueIds = [...new Set(validIds)];
     const readCost = Math.max(1, uniqueIds.length);
-    const limitResult = await consumeProgressReadQuota(c, resolved.session.userId, readCost);
+    const limitResult = await consumeProgressReadQuota(c, resolved.userId, readCost);
     if (!limitResult.allowed) {
       c.header("Retry-After", String(limitResult.retryAfterSeconds));
       return c.json({ error: "Too many watch progress read requests" }, 429);
     }
+    await ensureFallbackDatabaseReady();
     try {
-      const items = await readUserWatchProgressBatch(db, resolved.session.userId, uniqueIds);
+      const items = await readUserWatchProgressBatch(db, resolved.userId, uniqueIds);
       return c.json({ items });
     } catch (error) {
       if (error instanceof WatchBatchReadIncompleteError) {
@@ -378,19 +428,23 @@ export function createWatchRoutes(db: DrizzleDB, options: WatchRouteOptions = {}
   app.get("/api/watch/progress/:gameId", async (c) => {
     c.header("Cache-Control", "private, no-store");
     const resolved = await resolveWatchSession(c);
-    if (resolved.kind !== "authenticated") {
+    if (resolved.kind === "anonymous") {
       return c.json({ error: "Authentication required" }, 401);
+    }
+    if (resolved.kind !== "authenticated") {
+      return rejectWatchSessionResponse(c, resolved);
     }
     const gameId = c.req.param("gameId") ?? "";
     if (!isValidWatchGameId(gameId)) {
       return c.json({ error: "Invalid game identifier" }, 400);
     }
-    const limitResult = await consumeProgressReadQuota(c, resolved.session.userId, 1);
+    const limitResult = await consumeProgressReadQuota(c, resolved.userId, 1);
     if (!limitResult.allowed) {
       c.header("Retry-After", String(limitResult.retryAfterSeconds));
       return c.json({ error: "Too many watch progress read requests" }, 429);
     }
-    const progress = await readUserWatchProgress(db, resolved.session.userId, gameId);
+    await ensureFallbackDatabaseReady();
+    const progress = await readUserWatchProgress(db, resolved.userId, gameId);
     return c.json({ progress });
   });
 
@@ -399,8 +453,11 @@ export function createWatchRoutes(db: DrizzleDB, options: WatchRouteOptions = {}
     const blocked = rejectUntrustedWrite(c);
     if (blocked) return blocked;
     const resolved = await resolveWatchSession(c);
-    if (resolved.kind !== "authenticated") {
+    if (resolved.kind === "anonymous") {
       return c.json({ error: "Authentication required" }, 401);
+    }
+    if (resolved.kind !== "authenticated") {
+      return rejectWatchSessionResponse(c, resolved);
     }
     const gameId = c.req.param("gameId") ?? "";
     let raw: unknown;
@@ -414,14 +471,15 @@ export function createWatchRoutes(db: DrizzleDB, options: WatchRouteOptions = {}
       return c.json({ error: "Invalid watch progress payload" }, 400);
     }
     const limitResult = await consumeRateLimits([
-      { key: `watch:progress:${resolved.session.userId}`, limit: 120, windowMs: WATCH_RATE_WINDOW_MS },
+      { key: `watch:progress:${resolved.userId}`, limit: 120, windowMs: WATCH_RATE_WINDOW_MS },
     ]);
     if (!limitResult.allowed) {
       c.header("Retry-After", String(limitResult.retryAfterSeconds));
       return c.json({ error: "Too many progress updates" }, 429);
     }
+    await ensureFallbackDatabaseReady();
     try {
-      const result = await saveUserWatchProgress(db, resolved.session.userId, parsed, {
+      const result = await saveUserWatchProgress(db, resolved.userId, parsed, {
         nowMs: nowMs(),
         isDatabaseWarm: options.isDatabaseWarm,
         projectionStore: options.projectionStore,
@@ -453,10 +511,10 @@ export function createWatchRoutes(db: DrizzleDB, options: WatchRouteOptions = {}
       return c.json({ error: "Invalid watch view payload" }, 400);
     }
     const resolved = await resolveWatchSession(c);
-    if (resolved.kind === "deleted") {
-      return c.json({ error: "Authentication required" }, 401);
+    if (resolved.kind === "rejected" || resolved.kind === "auth_unavailable") {
+      return rejectWatchSessionResponse(c, resolved);
     }
-    const session = resolved.kind === "authenticated" ? resolved.session : null;
+    const session = resolved.kind === "authenticated" ? resolved : null;
     const viewer = buildViewerIdentity(c, session);
     const buckets: FixedWindowBucketSpec[] = session
       ? [{ key: `watch:view:user:${session.userId}`, limit: 60, windowMs: WATCH_RATE_WINDOW_MS }]
@@ -493,10 +551,10 @@ export function createWatchRoutes(db: DrizzleDB, options: WatchRouteOptions = {}
       return c.json({ error: "Invalid moment reaction payload" }, 400);
     }
     const resolved = await resolveWatchSession(c);
-    if (resolved.kind === "deleted") {
-      return c.json({ error: "Authentication required" }, 401);
+    if (resolved.kind === "rejected" || resolved.kind === "auth_unavailable") {
+      return rejectWatchSessionResponse(c, resolved);
     }
-    const session = resolved.kind === "authenticated" ? resolved.session : null;
+    const session = resolved.kind === "authenticated" ? resolved : null;
     const viewer = buildViewerIdentity(c, session);
     const buckets: FixedWindowBucketSpec[] = session
       ? [{ key: `watch:reaction:user:${session.userId}`, limit: 90, windowMs: WATCH_RATE_WINDOW_MS }]

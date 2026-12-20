@@ -242,7 +242,26 @@ export function useWatchProgressTracking<C extends WatchCue>({
 
     const rawToken = getAuthToken();
     const sessionScope = resolveWatchViewerScope(rawToken);
-    const sessionToken = rawToken && hasAuthenticatedWatchSession(rawToken) ? rawToken : null;
+    let sessionToken = rawToken && hasAuthenticatedWatchSession(rawToken) ? rawToken : null;
+
+    // Refresh the captured credential when the same viewer's JWT rotates while
+    // mounted (without ever borrowing a different account's token on A->B switch).
+    const syncScopedToken = (): string | null => {
+      if (sessionScope === "anon") return null;
+      const liveToken = getAuthToken();
+      if (
+        liveToken
+        && resolveWatchViewerScope(liveToken) === sessionScope
+        && hasAuthenticatedWatchSession(liveToken)
+      ) {
+        sessionToken = liveToken;
+        return liveToken;
+      }
+      if (sessionToken && hasAuthenticatedWatchSession(sessionToken)) {
+        return sessionToken;
+      }
+      return null;
+    };
 
     let dirty = false;
     let hasUserSeeked = false;
@@ -319,9 +338,10 @@ export function useWatchProgressTracking<C extends WatchCue>({
         writeLocalWatchProgress(record, sessionScope);
         lastLocalFlushAt = nowMs;
       }
-      if (sessionToken && (forceServer || nowMs - lastServerFlushAt >= SERVER_FLUSH_INTERVAL_MS)) {
+      const activeToken = syncScopedToken();
+      if (activeToken && (forceServer || nowMs - lastServerFlushAt >= SERVER_FLUSH_INTERVAL_MS)) {
         lastServerFlushAt = nowMs;
-        void saveServerWatchProgress(record, { keepalive, tokenOverride: sessionToken });
+        void saveServerWatchProgress(record, { keepalive, tokenOverride: activeToken });
       }
       if (forceServer) {
         dirty = false;
@@ -339,13 +359,16 @@ export function useWatchProgressTracking<C extends WatchCue>({
       const activeSeconds = activeViewMs / 1000;
       if (activeSeconds < requiredSeconds) return;
       viewSent = true;
-      void sendWatchView({
-        gameId,
-        gameKind,
-        activeSeconds: Math.round(activeSeconds * 10) / 10,
-        totalDurationSeconds: totalDurationSeconds !== null ? Math.round(totalDurationSeconds * 10) / 10 : null,
-        playbackMode: liveRef.current ? "live" : "replay",
-      });
+      void sendWatchView(
+        {
+          gameId,
+          gameKind,
+          activeSeconds: Math.round(activeSeconds * 10) / 10,
+          totalDurationSeconds: totalDurationSeconds !== null ? Math.round(totalDurationSeconds * 10) / 10 : null,
+          playbackMode: liveRef.current ? "live" : "replay",
+        },
+        { tokenOverride: syncScopedToken() },
+      );
     };
 
     const settleActivePlayback = (nowPerf = performance.now(), allowStart = true) => {
@@ -505,8 +528,13 @@ export function useWatchProgressTracking<C extends WatchCue>({
         flush(true, true);
       }
     };
+    const onTokenRefresh = () => {
+      syncScopedToken();
+    };
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("auth:session-refreshed", onTokenRefresh);
+    window.addEventListener("storage", onTokenRefresh);
 
     return () => {
       disposed = true;
@@ -515,6 +543,8 @@ export function useWatchProgressTracking<C extends WatchCue>({
       unsubscribe();
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("auth:session-refreshed", onTokenRefresh);
+      window.removeEventListener("storage", onTokenRefresh);
       if (dirty) {
         flush(true, true);
       }
@@ -541,6 +571,7 @@ interface PendingReactionBurst {
   analyticsGameId: string;
   watchId: string | null;
   position: number | null;
+  viewerScope: string;
   authToken: string | null;
 }
 
@@ -617,9 +648,22 @@ export function useMomentReactionBatcher<C extends WatchCue>({
       active_part: payload.activePart,
       audience: payload.audience ?? null,
     });
+    let tokenToUse: string | null = null;
+    if (burst.viewerScope !== "anon") {
+      const liveToken = getAuthToken();
+      if (
+        liveToken
+        && resolveWatchViewerScope(liveToken) === burst.viewerScope
+        && hasAuthenticatedWatchSession(liveToken)
+      ) {
+        tokenToUse = liveToken;
+      } else if (burst.authToken && hasAuthenticatedWatchSession(burst.authToken)) {
+        tokenToUse = burst.authToken;
+      }
+    }
     return sendWatchMomentReaction(payload, {
       keepalive: true,
-      tokenOverride: burst.authToken,
+      tokenOverride: tokenToUse,
     });
   }, []);
 
@@ -695,12 +739,30 @@ export function useMomentReactionBatcher<C extends WatchCue>({
       if (document.hidden) flushPending(true);
     };
     const onPageHide = () => flushPending(true);
+    const onTokenRefresh = () => {
+      const liveToken = getAuthToken();
+      if (!liveToken || !hasAuthenticatedWatchSession(liveToken)) return;
+      const liveScope = resolveWatchViewerScope(liveToken);
+      if (liveScope === "anon") return;
+      if (pendingRef.current && pendingRef.current.viewerScope === liveScope) {
+        pendingRef.current.authToken = liveToken;
+      }
+      for (const burst of outboundQueueRef.current) {
+        if (burst.viewerScope === liveScope) {
+          burst.authToken = liveToken;
+        }
+      }
+    };
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("auth:session-refreshed", onTokenRefresh);
+    window.addEventListener("storage", onTokenRefresh);
     return () => {
       unsubscribe();
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("auth:session-refreshed", onTokenRefresh);
+      window.removeEventListener("storage", onTokenRefresh);
       flushPending(true);
     };
   }, [enabled, director, gameId, viewerScope, flushPending]);
@@ -760,6 +822,8 @@ export function useMomentReactionBatcher<C extends WatchCue>({
       } else {
         sentTapsByCueRef.current.set(cueKey, sentAlready + 1);
         const clientSeq = ++nextClientSeqRef.current;
+        const tapToken = getAuthToken();
+        const tapScope = resolveWatchViewerScope(tapToken);
         pendingRef.current = {
           payload: {
             gameId,
@@ -784,7 +848,8 @@ export function useMomentReactionBatcher<C extends WatchCue>({
           analyticsGameId: analyticsGameIdRef.current ?? gameId,
           watchId: getWatchIdRef.current?.() ?? null,
           position: snapshot.position ?? null,
-          authToken: getAuthToken(),
+          viewerScope: tapScope,
+          authToken: tapToken && hasAuthenticatedWatchSession(tapToken) ? tapToken : null,
         };
       }
 

@@ -256,12 +256,14 @@ export function WatchProgressProvider({ children }: { children: ReactNode }) {
       }
     };
     window.addEventListener("auth:session-ready", onAuthChange);
+    window.addEventListener("auth:session-refreshed", onAuthChange);
     window.addEventListener("auth:session-cleared", onAuthChange);
     window.addEventListener("auth:expired", onAuthChange);
 
     return () => {
       unsubStorage();
       window.removeEventListener("auth:session-ready", onAuthChange);
+      window.removeEventListener("auth:session-refreshed", onAuthChange);
       window.removeEventListener("auth:session-cleared", onAuthChange);
       window.removeEventListener("auth:expired", onAuthChange);
       clearRetryTimers();
