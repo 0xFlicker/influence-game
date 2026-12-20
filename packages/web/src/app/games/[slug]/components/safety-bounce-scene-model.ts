@@ -1,4 +1,5 @@
 import type { AcceptedVisualScene } from "@influence/engine/visual-mode";
+import { selectSafetyBounceLobbyScene } from "@influence/engine/production-moments/framing-dependencies";
 import type { TranscriptEntry } from "@/lib/api";
 import type { ClassicPresentationCue, FormatPresentationCue, FormatPresentationRosterPlayer, ReplayScene } from "./types";
 import type { VisualWatchData } from "./visual-watch-model";
@@ -52,16 +53,13 @@ export function safetyBounceLobbyScene(data: VisualWatchData, cue: FormatPresent
   const board = cue.after.safetyBounce;
   if (cue.after.activeFormatId !== "safety_bounce" || !board) return null;
   const participants = [...board.safePlayerIds, ...board.vulnerablePlayerIds, ...board.benchPlayerIds];
-  const lobbyMessages = priorMessages.filter(message => message.round === cue.round && message.phase === "LOBBY" && message.entrySequence !== undefined);
-  const lastLobby = lobbyMessages.toSorted((a, b) => b.entrySequence! - a.entrySequence!)[0];
-  if (!lastLobby) return null;
-  const boundId = data.bindings?.[lastLobby.entrySequence!] ?? lastLobby.visualScene?.id;
-  const candidates = data.scenes.filter(scene => scene.roomId === "lobby"
-    && scene.afterDialogueSequence < lastLobby.entrySequence!
-    && scene.participantIds.length === participants.length
-    && participants.every(id => scene.participantIds.includes(id)));
-  const scene = boundId ? candidates.find(scene => scene.id === boundId)
-    : candidates.toSorted((a, b) => b.afterDialogueSequence - a.afterDialogueSequence || b.version - a.version)[0];
+  const scene = selectSafetyBounceLobbyScene({
+    round: cue.round,
+    participants,
+    priorMessages,
+    bindings: data.bindings,
+    scenes: data.scenes,
+  });
   return scene ? { ...scene, annotatedImageUrl: "" } : null;
 }
 

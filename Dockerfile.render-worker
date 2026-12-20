@@ -58,8 +58,11 @@ ENV POSTGAME_MEDIA_TEMP_DIR=/tmp/influence-render-worker
 ENV POSTGAME_MEDIA_HTTP_TIMEOUT_MS=15000
 ENV POSTGAME_MEDIA_UPLOAD_TIMEOUT_MS=300000
 ENV POSTGAME_MEDIA_MIN_FREE_BYTES=2147483648
+ENV HOUSE_REPLAY_PREBUNDLED_DIR=/app/packages/web/.house-replay-bundle
 
-RUN install -d -o bun -g bun "${POSTGAME_MEDIA_TEMP_DIR}"
+RUN bun run /app/packages/web/src/scripts/prebundle-house-replay.ts \
+  && chown -R bun:bun "${HOUSE_REPLAY_PREBUNDLED_DIR}" \
+  && install -d -o bun -g bun "${POSTGAME_MEDIA_TEMP_DIR}"
 
 USER bun
 

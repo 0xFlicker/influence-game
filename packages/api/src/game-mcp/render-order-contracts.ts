@@ -5,8 +5,7 @@ import {decodeProductionSettings} from "@influence/engine/production-moments/set
 import {productionGame,completeProductionSource} from "../services/production-editorial-source.js";
 import {freezeProductionSelection} from "../services/production-export-selection.js";
 import {readAudioPublication} from "../services/audio-publication.js";
-import {findProductionRenderOrder,orderProductionRender,prepareRenderOrderJob,renderOrderHash} from "../services/production-render-order.js";
-import {configuredAsyncJobsQueueUrl,fireAndForgetAsyncJob} from "../services/cloud-job-dispatcher.js";
+import {dispatchRenderPrepare,findProductionRenderOrder,orderProductionRender,renderOrderHash} from "../services/production-render-order.js";
 import {renderJob,renderJobView,queueRenderJob,cancelRenderJob,retryRenderJob,RenderJobError} from "../services/render-jobs.js";
 import {getPermissionsForUser} from "../db/rbac.js";
 import {schema,type DrizzleDB} from "../db";
@@ -54,15 +53,9 @@ export async function writeProductionRender(db:DrizzleDB,userId:string,name:type
     const existing=await findProductionRenderOrder(db,userId,requestKey,requestHash);
     if(existing) {
       if(existing.state==="preparing") {
-        if(configuredAsyncJobsQueueUrl()) {
-          fireAndForgetAsyncJob("render_prepare",existing.id);
-          job=renderJobView(existing);
-        } else {
-          await prepareRenderOrderJob(db,existing.id);
-          job=renderJobView(await renderJob(db,existing.id));
-        }
+        job=await dispatchRenderPrepare(db,existing);
       } else {
-        job=existing.state==="uploading_inputs"?await queueRenderJob(db,existing.id):renderJobView(existing);
+        job=existing.state==="uploading_inputs"?await queueRenderJob(db,existing.id,{userId,isProducer}):renderJobView(existing);
       }
     }
     else {

@@ -15,6 +15,7 @@ e2e-screenshots/
 test-results/
 .renders/
 packages/web/.renders/
+packages/web/.house-replay-bundle/
 .DS_Store
 .agents/*
 !.agents/skills/

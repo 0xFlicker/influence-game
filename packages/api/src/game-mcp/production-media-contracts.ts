@@ -27,6 +27,7 @@ export const productionMediaScopes = ["producer", "producer:media"] as const;
 const id = { type: "string", minLength: 1, maxLength: 200, pattern: "\\S" };
 const text = { type: "string" };
 const integer = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER };
+const signedInteger = { type: "integer", minimum: Number.MIN_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER };
 const amount = { type: "number", minimum: 0 };
 const hash = { type: "string", pattern: "^sha256:[a-f0-9]{64}$" };
 const bool = { type: "boolean" };
@@ -77,6 +78,8 @@ const modeEstimate = object({ estimateUsd: amount, retryBudgetUsd: amount });
 const job = object({ id, status: text, step: text, version: integer });
 const sceneSummary = object({
   key: id, previewHash: hash, sceneId: nullable(id), roomName: text, round: nullable(integer),
+  phase: nullable(text), stage: nullable(text),
+  boundarySequence: signedInteger, afterDialogueSequence: integer,
   participants: { type: "array", items: object({ id, name: text }) }, available: bool,
   latestVersion: nullable(integer), activeJob: nullable(job),
 });
@@ -127,8 +130,8 @@ function result(structuredContent: object, preview?: Buffer) {
 }
 
 function summarizeScene(value: Awaited<ReturnType<typeof readProductionScene>>["scene"]) {
-  const { key, previewHash, sceneId, roomName, round, participants, available, latestVersion, activeJob } = value;
-  return { key, previewHash, sceneId, roomName, round, participants, available, latestVersion, activeJob };
+  const { key, previewHash, sceneId, roomName, round, phase, stage, boundarySequence, afterDialogueSequence, participants, available, latestVersion, activeJob } = value;
+  return { key, previewHash, sceneId, roomName, round, phase, stage, boundarySequence, afterDialogueSequence, participants, available, latestVersion, activeJob };
 }
 
 function summarizeVersion(value: NonNullable<Awaited<ReturnType<typeof readProductionScene>>["selectedVersion"]>) {

@@ -1,5 +1,7 @@
 import { Hydrated, loadPayloads, readJson, storeFields } from "../services/payload-storage.js";
-import { testUserIdForWallet } from "./rbac-fixtures.js";
+import { testUserIdForWallet, grantTestAuthority } from "./rbac-fixtures.js";
+import { executeProductionMedia } from "../game-mcp/production-media-contracts.js";
+import { sha256StableJson } from "../services/stable-hash.js";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
 import { Hono } from "hono";
@@ -649,4 +651,270 @@ test("local visual media worker and SQS visual_repair handler both drain multi-s
     else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueueUrl;
   }
   expect(calls).toBe(0);
+});
+
+test("R38: new Tribunal round stages one unified visual scene covering Lobby, Accusation, and Defense, and MCP surfaces boundary/phase metadata", async () => {
+  // Advance fixture from 5 alive down to Final 3 and enter Tribunal.
+  state.eliminatePlayer("p4");
+  state.eliminatePlayer("p3");
+  state.startRound();
+  state.setEndgameStage("tribunal");
+
+  await beat(Phase.LOBBY, [], undefined, "public", "p0");
+  const lobbyDialogueSeq = dialogueSequence;
+  await beat(Phase.ACCUSATION, [], undefined, "public", "p0");
+  const accusationDialogueSeq = dialogueSequence;
+  state.recordEndgameSpeech({
+    speechKind: "accusation",
+    playerId: "p0",
+    targetId: "p2",
+    text: "Player 2 hid behind both alliances.",
+    provenance: "agent",
+    phase: Phase.ACCUSATION,
+    correlationKey: "tribunal:r3:accuse:p0:p2",
+  });
+  await beat(Phase.DEFENSE, [], undefined, "public", "p2");
+  const defenseDialogueSeq = dialogueSequence;
+
+  const inventory = await readReplayVisualProduction(db, gameId);
+  const tribunalScenes = inventory.scenes.filter((scene) => scene.roomId === "tribunal");
+  expect(tribunalScenes).toHaveLength(1);
+  const tribunal = tribunalScenes[0]!;
+  expect(tribunal.participants.map((p) => p.id)).toEqual(["p0", "p1", "p2"]);
+  expect(tribunal.phase).toBe(Phase.LOBBY);
+  expect(tribunal.stage).toBe("tribunal");
+  expect(tribunal.round).toBe(state.round);
+  expect(tribunal.afterDialogueSequence).toBe(lobbyDialogueSeq - 1);
+
+  // Render and publish that single Tribunal scene -> viewer binds Lobby, Accusation, AND Defense uniformly.
+  const receipt = await render(tribunal, "r38-unified-tribunal");
+  expect(receipt).toMatchObject({ accepted: true, version: 1 });
+  const job = await complete();
+  expect(job.plan.roomVersion).toBe(2);
+  expect(job.plan.placements.every((p) => p.sectionId === "tribunal-arc")).toBe(true);
+  await controlVisualMedia(db, gameId, "operator", {
+    action: "publish",
+    requestId: "r38-publish-tribunal",
+    sceneId: job.sceneId!,
+    expectedVersion: 1,
+    expectedPublication: 0,
+    versionId: job.id,
+  });
+
+  const viewer = await readViewerMedia(db, gameId);
+  expect(viewer.bindings[lobbyDialogueSeq]).toBe(job.sceneId!);
+  expect(viewer.bindings[accusationDialogueSeq]).toBe(job.sceneId!);
+  expect(viewer.bindings[defenseDialogueSeq]).toBe(job.sceneId!);
+
+  // Verify list_production_scenes and read_production_scene surface boundarySequence, afterDialogueSequence, phase, stage.
+  const producerUserId = "r38-producer";
+  await db.insert(schema.users).values({ id: producerUserId, displayName: "R38 Producer" }).onConflictDoNothing();
+  await grantTestAuthority(db, producerUserId, [], "producer");
+  const mcpList = await executeProductionMedia(db, producerUserId, "list_production_scenes", {
+    gameIdOrSlug: gameId,
+    audience: "public",
+  });
+  const listContent = mcpList.structuredContent as {
+    status: string;
+    items: Array<{
+      key: string;
+      roomName: string;
+      round: number | null;
+      phase: string | null;
+      stage: string | null;
+      boundarySequence: number;
+      afterDialogueSequence: number;
+    }>;
+  };
+  expect(listContent.status).toBe("ok");
+  const mcpTribunal = listContent.items.find((item) => item.key === tribunal.key);
+  expect(mcpTribunal).toMatchObject({
+    key: tribunal.key,
+    roomName: "Tribunal",
+    round: state.round,
+    phase: Phase.LOBBY,
+    stage: "tribunal",
+    boundarySequence: tribunal.boundarySequence,
+    afterDialogueSequence: tribunal.afterDialogueSequence,
+  });
+
+  const mcpRead = await executeProductionMedia(db, producerUserId, "read_production_scene", {
+    gameIdOrSlug: gameId,
+    audience: "public",
+    sceneKey: tribunal.key,
+  });
+  expect(mcpRead.structuredContent).toMatchObject({
+    status: "ok",
+    scene: {
+      key: tribunal.key,
+      phase: Phase.LOBBY,
+      stage: "tribunal",
+      boundarySequence: tribunal.boundarySequence,
+      afterDialogueSequence: tribunal.afterDialogueSequence,
+    },
+  });
+});
+
+test("R38: historical games with two persisted v1 Tribunal scenes retain both bindings and disambiguated MCP metadata", async () => {
+  state.eliminatePlayer("p4");
+  state.eliminatePlayer("p3");
+  state.startRound();
+  state.setEndgameStage("tribunal");
+
+  const lobbyBoundary = turnSequence;
+  const lobbyAfterDialogue = dialogueSequence;
+  await beat(Phase.LOBBY, [], undefined, "public", "p0");
+  const lobbyDialogueSeq = dialogueSequence;
+  await beat(Phase.ACCUSATION, [], undefined, "public", "p0");
+  const accusationDialogueSeq = dialogueSequence;
+  state.recordEndgameSpeech({
+    speechKind: "accusation",
+    playerId: "p0",
+    targetId: "p2",
+    text: "Player 2 steered every vote.",
+    provenance: "agent",
+    phase: Phase.ACCUSATION,
+    correlationKey: "tribunal:r3:accuse:historical",
+  });
+  const defenseBoundary = turnSequence;
+  const defenseAfterDialogue = dialogueSequence;
+  await beat(Phase.DEFENSE, [], undefined, "public", "p2");
+  const defenseDialogueSeq = dialogueSequence;
+
+  const cast = ["p0", "p1", "p2"].map((id, idx) => ({
+    id,
+    name: `Player ${idx}`,
+    referenceArtifactId: `ref-${id}`,
+    performanceInstructions: "Still",
+  }));
+  const img = await sharp({ create: { width: 640, height: 360, channels: 3, background: "#222222" } }).png().toBuffer();
+  const artifact1 = await storeVisualArtifact(db, gameId, img);
+  const artifact2 = await storeVisualArtifact(db, gameId, img);
+
+  const plan1 = {
+    version: 1 as const,
+    roomId: "tribunal" as const,
+    roomVersion: 1,
+    backgroundArtifactId: null,
+    cast,
+    placements: [
+      { playerId: "p0", sectionId: "listeners", position: "left seat", role: "participant" as const },
+      { playerId: "p1", sectionId: "listeners", position: "center seat", role: "participant" as const },
+      { playerId: "p2", sectionId: "listeners", position: "right seat", role: "participant" as const },
+    ],
+    allianceGroups: [] as readonly (readonly string[])[],
+    cues: [] as readonly { playerId: string; cue: string | null }[],
+  };
+  const plan2 = {
+    ...plan1,
+    placements: [
+      { playerId: "p0", sectionId: "listeners", position: "left seat", role: "participant" as const },
+      { playerId: "p1", sectionId: "listeners", position: "center seat", role: "participant" as const },
+      { playerId: "p2", sectionId: "address", position: "left seat", role: "addressing" as const },
+    ],
+  };
+
+  const scene1Id = "hist-tribunal-1";
+  const scene2Id = "hist-tribunal-2";
+  await db.insert(schema.visualScenes).values([
+    {
+      id: scene1Id,
+      gameId,
+      roomId: "tribunal",
+      boundarySequence: lobbyBoundary,
+      afterDialogueSequence: lobbyAfterDialogue,
+      plan: plan1,
+      planHash: sha256StableJson(plan1),
+      status: "ready",
+      imageArtifactId: artifact1,
+      annotatedArtifactId: artifact1,
+      anchors: [],
+    },
+    {
+      id: scene2Id,
+      gameId,
+      roomId: "tribunal",
+      boundarySequence: defenseBoundary,
+      afterDialogueSequence: defenseAfterDialogue,
+      plan: plan2,
+      planHash: sha256StableJson(plan2),
+      status: "ready",
+      imageArtifactId: artifact2,
+      annotatedArtifactId: artifact2,
+      anchors: [],
+    },
+  ]);
+
+  const inventory = await readReplayVisualProduction(db, gameId);
+  const tribunalScenes = inventory.scenes.filter((scene) => scene.roomId === "tribunal");
+  expect(tribunalScenes).toHaveLength(2);
+  expect(tribunalScenes.map((scene) => ({
+    sceneId: scene.sceneId,
+    boundarySequence: scene.boundarySequence,
+    afterDialogueSequence: scene.afterDialogueSequence,
+    round: scene.round,
+    phase: scene.phase,
+    stage: scene.stage,
+  }))).toEqual([
+    {
+      sceneId: scene1Id,
+      boundarySequence: lobbyBoundary,
+      afterDialogueSequence: lobbyAfterDialogue,
+      round: state.round,
+      phase: Phase.LOBBY,
+      stage: "tribunal",
+    },
+    {
+      sceneId: scene2Id,
+      boundarySequence: defenseBoundary,
+      afterDialogueSequence: defenseAfterDialogue,
+      round: state.round,
+      phase: Phase.DEFENSE,
+      stage: "tribunal",
+    },
+  ]);
+
+  const viewer = await readViewerMedia(db, gameId);
+  expect(viewer.bindings[lobbyDialogueSeq]).toBe(scene1Id);
+  expect(viewer.bindings[accusationDialogueSeq]).toBe(scene1Id);
+  expect(viewer.bindings[defenseDialogueSeq]).toBe(scene2Id);
+});
+
+test("R38: renderMissingReplayScene for a v2 Tribunal scene never inherits an upgraded game's frozen v1 Tribunal background", async () => {
+  // Append a Tribunal stage to the completed fixture game with no existing Tribunal visual_scenes row.
+  state.eliminatePlayer("p4");
+  state.eliminatePlayer("p3");
+  state.startRound();
+  state.setEndgameStage("tribunal");
+  await beat(Phase.LOBBY, [], undefined, "public", "p0");
+
+  // Seed legacy v1 Tribunal background on visualGameAssets and distinct v2 background in visualRoomLibrary.
+  const v1Bg = await sharp({ create: { width: 64, height: 36, channels: 3, background: "#553322" } }).png().toBuffer();
+  const v2Bg = await sharp({ create: { width: 64, height: 36, channels: 3, background: "#1b2024" } }).png().toBuffer();
+  const v1BgId = await storeVisualArtifact(db, gameId, v1Bg);
+  await db.insert(schema.visualGameAssets).values({
+    gameId,
+    profiles: [],
+    cast: [],
+    portraits: {},
+    backgrounds: { tribunal: v1BgId },
+    status: "ready",
+  }).onConflictDoNothing();
+  await db.insert(schema.visualRoomLibrary).values(
+    await storeFields({ roomId: "tribunal", version: 2, image: v2Bg }, { image: "image" }),
+  ).onConflictDoNothing();
+
+  const inventory = await readReplayVisualProduction(db, gameId);
+  const tribunalMissing = inventory.scenes.find((scene) => scene.roomId === "tribunal" && scene.sceneId === null);
+  expect(tribunalMissing).toBeDefined();
+
+  await render(tribunalMissing!);
+  const createdScene = (await db.select().from(schema.visualScenes).where(eq(schema.visualScenes.gameId, gameId))).find((row) => row.roomId === "tribunal");
+  expect(createdScene).toBeDefined();
+  expect(createdScene!.plan.roomVersion).toBe(2);
+  expect(createdScene!.plan.backgroundArtifactId).toBeTruthy();
+  expect(createdScene!.plan.backgroundArtifactId).not.toBe(v1BgId);
+  const [updatedAssets] = await db.select().from(schema.visualGameAssets).where(eq(schema.visualGameAssets.gameId, gameId));
+  expect(updatedAssets?.backgrounds.tribunal).toBe(v1BgId);
+  expect(updatedAssets?.backgrounds["tribunal:v2"]).toBe(createdScene!.plan.backgroundArtifactId ?? undefined);
 });
