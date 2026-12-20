@@ -2,6 +2,8 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import sharp from "sharp";
 import { resetAwsOidcTokenCacheForTests } from "@influence/engine/aws-oidc-auth";
 import { generateVisualImage, type VisualImageJournal, type VisualImageReceipt } from "../services/visual-image-provider";
+import { localizeVisualScene } from "../services/visual-scene-localization";
+import { visualReceiptCostMicrousd } from "../services/visual-pricing";
 
 const originalFetch = globalThis.fetch;
 const originalOpenai = process.env.OPENAI_API_KEY;
@@ -585,6 +587,253 @@ test("pre-dispatch WIF authentication failures abort without opening journal or 
       chargeUncertain: false,
       availabilityFailure: false,
     });
+  } finally {
+    resetAwsOidcTokenCacheForTests();
+    if (prevIdp === undefined) delete process.env.OPENAI_IDENTITY_PROVIDER_ID; else process.env.OPENAI_IDENTITY_PROVIDER_ID = prevIdp;
+    if (prevSa === undefined) delete process.env.OPENAI_SERVICE_ACCOUNT_ID; else process.env.OPENAI_SERVICE_ACCOUNT_ID = prevSa;
+    if (prevAccess === undefined) delete process.env.AWS_ACCESS_KEY_ID; else process.env.AWS_ACCESS_KEY_ID = prevAccess;
+    if (prevSecret === undefined) delete process.env.AWS_SECRET_ACCESS_KEY; else process.env.AWS_SECRET_ACCESS_KEY = prevSecret;
+  }
+});
+
+test("cancellation during WIF token exchange or journal persistence never transmits or leaves chargeUncertain=true for visual image or scene localization", async () => {
+  const prevIdp = process.env.OPENAI_IDENTITY_PROVIDER_ID;
+  const prevSa = process.env.OPENAI_SERVICE_ACCOUNT_ID;
+  const prevAccess = process.env.AWS_ACCESS_KEY_ID;
+  const prevSecret = process.env.AWS_SECRET_ACCESS_KEY;
+  process.env.OPENAI_IDENTITY_PROVIDER_ID = "idp_cancel_test";
+  process.env.OPENAI_SERVICE_ACCOUNT_ID = "sa_cancel_test";
+  process.env.AWS_ACCESS_KEY_ID = "ASIATEST";
+  process.env.AWS_SECRET_ACCESS_KEY = "test-secret";
+  resetAwsOidcTokenCacheForTests();
+
+  const stsOkXml = `<?xml version="1.0"?><GetWebIdentityTokenResponse><GetWebIdentityTokenResult><WebIdentityToken>a.b.c</WebIdentityToken><Expiration>2099-01-01T00:05:00Z</Expiration></GetWebIdentityTokenResult></GetWebIdentityTokenResponse>`;
+  const pngBytes = new Uint8Array(Buffer.from(png, "base64"));
+
+  try {
+    // 1. generateVisualImage: cancellation during WIF token exchange -> 0 journal opens, 0 image HTTP calls
+    let stsEntered!: () => void;
+    const stsEnteredPromise = new Promise<void>((resolve) => { stsEntered = resolve; });
+    let releaseSts!: () => void;
+    const stsGate = new Promise<void>((resolve) => { releaseSts = resolve; });
+    let imageHttpCalls = 0;
+    globalThis.fetch = Object.assign(
+      async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("https://sts.us-west-1.amazonaws.com/")) {
+          stsEntered();
+          await stsGate;
+          return new Response(stsOkXml, { status: 200 });
+        }
+        if (url === "https://auth.openai.com/oauth/token") {
+          return Response.json({ access_token: "oa-cancel-token", expires_in: 300 });
+        }
+        imageHttpCalls += 1;
+        return success();
+      },
+      { preconnect: originalFetch.preconnect },
+    );
+
+    const imgWifAbort = new AbortController();
+    const imgWifReason = new Error("SIGTERM during image WIF exchange");
+    const imgWifPromise = generateVisualImage(openAiRequest, journal, imgWifAbort.signal);
+    await Promise.race([
+      stsEnteredPromise,
+      imgWifPromise.then(
+        () => { throw new Error("resolved before STS"); },
+        (err) => { throw new Error(`rejected before STS: ${String(err)}`); },
+      ),
+    ]);
+    imgWifAbort.abort(imgWifReason);
+    let imgWifErr: unknown;
+    try {
+      await imgWifPromise;
+    } catch (error) {
+      imgWifErr = error;
+    }
+    releaseSts();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(imgWifErr).toBe(imgWifReason);
+    expect(begins).toHaveLength(0);
+    expect(receipts).toHaveLength(0);
+    expect(imageHttpCalls).toBe(0);
+
+    // 2. generateVisualImage: cancellation DURING journal.begin -> 0 image HTTP calls, receipt closes status=0, chargeUncertain=false, aborted=true, cost=0
+    begins = [];
+    receipts = [];
+    imageHttpCalls = 0;
+    resetAwsOidcTokenCacheForTests();
+    globalThis.fetch = Object.assign(
+      async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("https://sts.us-west-1.amazonaws.com/")) return new Response(stsOkXml, { status: 200 });
+        if (url === "https://auth.openai.com/oauth/token") return Response.json({ access_token: "oa-journal-cancel", expires_in: 300 });
+        imageHttpCalls += 1;
+        return success();
+      },
+      { preconnect: originalFetch.preconnect },
+    );
+    const imgJournalAbort = new AbortController();
+    const imgJournalReason = new Error("SIGTERM during journal.begin");
+    let markBeginEntered!: () => void;
+    const beginEntered = new Promise<void>((resolve) => { markBeginEntered = resolve; });
+    let releaseBegin!: () => void;
+    const beginGate = new Promise<void>((resolve) => { releaseBegin = resolve; });
+    const gatedJournal: VisualImageJournal = {
+      async begin({ provider }) {
+        begins.push(provider);
+        markBeginEntered();
+        await beginGate;
+      },
+      async finish(receipt) {
+        receipts.push(receipt);
+      },
+    };
+    const imgJournalPromise = generateVisualImage(openAiRequest, gatedJournal, imgJournalAbort.signal);
+    await Promise.race([
+      beginEntered,
+      imgJournalPromise.then(
+        () => { throw new Error("resolved before journal.begin"); },
+        (err) => { throw new Error(`rejected before journal.begin: ${String(err)}`); },
+      ),
+    ]);
+    imgJournalAbort.abort(imgJournalReason);
+    releaseBegin();
+    let imgJournalErr: unknown;
+    try {
+      await imgJournalPromise;
+    } catch (error) {
+      imgJournalErr = error;
+    }
+    expect(imgJournalErr).toBe(imgJournalReason);
+    expect(imageHttpCalls).toBe(0);
+    expect(begins).toEqual(["openai"]);
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0]).toMatchObject({
+      provider: "openai",
+      status: 0,
+      chargeUncertain: false,
+      aborted: true,
+    });
+    expect(visualReceiptCostMicrousd(receipts[0]!)).toBe(0);
+
+    // 3. localizeVisualScene: cancellation during WIF token exchange -> 0 journal opens, 0 HTTP calls
+    begins = [];
+    receipts = [];
+    resetAwsOidcTokenCacheForTests();
+    let locStsEntered!: () => void;
+    const locStsEnteredPromise = new Promise<void>((resolve) => { locStsEntered = resolve; });
+    let releaseLocSts!: () => void;
+    const locStsGate = new Promise<void>((resolve) => { releaseLocSts = resolve; });
+    let locHttpCalls = 0;
+    globalThis.fetch = Object.assign(
+      async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("https://sts.us-west-1.amazonaws.com/")) {
+          locStsEntered();
+          await locStsGate;
+          return new Response(stsOkXml, { status: 200 });
+        }
+        if (url === "https://auth.openai.com/oauth/token") {
+          return Response.json({ access_token: "oa-loc-cancel", expires_in: 300 });
+        }
+        locHttpCalls += 1;
+        return Response.json({ status: "completed", output: [] });
+      },
+      { preconnect: originalFetch.preconnect },
+    );
+    const locWifAbort = new AbortController();
+    const locWifReason = new Error("SIGTERM during localization WIF exchange");
+    const locWifPromise = localizeVisualScene({
+      scene: pngBytes,
+      references: [{ image: pngBytes, players: [{ id: "p1", name: "Alice" }] }],
+      signal: locWifAbort.signal,
+      journal,
+    });
+    await Promise.race([
+      locStsEnteredPromise,
+      locWifPromise.then(
+        () => { throw new Error("resolved before localization STS"); },
+        (err) => { throw new Error(`rejected before localization STS: ${String(err)}`); },
+      ),
+    ]);
+    locWifAbort.abort(locWifReason);
+    let locWifErr: unknown;
+    try {
+      await locWifPromise;
+    } catch (error) {
+      locWifErr = error;
+    }
+    releaseLocSts();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(locWifErr).toBe(locWifReason);
+    expect(begins).toHaveLength(0);
+    expect(receipts).toHaveLength(0);
+    expect(locHttpCalls).toBe(0);
+
+    // 4. localizeVisualScene: cancellation DURING journal.begin -> 0 HTTP calls, receipt closes status=0, chargeUncertain=false, aborted=true, cost=0
+    begins = [];
+    receipts = [];
+    locHttpCalls = 0;
+    resetAwsOidcTokenCacheForTests();
+    globalThis.fetch = Object.assign(
+      async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("https://sts.us-west-1.amazonaws.com/")) return new Response(stsOkXml, { status: 200 });
+        if (url === "https://auth.openai.com/oauth/token") return Response.json({ access_token: "oa-loc-journal-cancel", expires_in: 300 });
+        locHttpCalls += 1;
+        return Response.json({ status: "completed", output: [] });
+      },
+      { preconnect: originalFetch.preconnect },
+    );
+    const locJournalAbort = new AbortController();
+    const locJournalReason = new Error("SIGTERM during localization journal.begin");
+    let markLocBeginEntered!: () => void;
+    const locBeginEntered = new Promise<void>((resolve) => { markLocBeginEntered = resolve; });
+    let releaseLocBegin!: () => void;
+    const locBeginGate = new Promise<void>((resolve) => { releaseLocBegin = resolve; });
+    const gatedLocJournal: VisualImageJournal = {
+      async begin({ provider }) {
+        begins.push(provider);
+        markLocBeginEntered();
+        await locBeginGate;
+      },
+      async finish(receipt) {
+        receipts.push(receipt);
+      },
+    };
+    const locJournalPromise = localizeVisualScene({
+      scene: pngBytes,
+      references: [{ image: pngBytes, players: [{ id: "p1", name: "Alice" }] }],
+      signal: locJournalAbort.signal,
+      journal: gatedLocJournal,
+    });
+    await Promise.race([
+      locBeginEntered,
+      locJournalPromise.then(
+        () => { throw new Error("resolved before localization journal.begin"); },
+        (err) => { throw new Error(`rejected before localization journal.begin: ${String(err)}`); },
+      ),
+    ]);
+    locJournalAbort.abort(locJournalReason);
+    releaseLocBegin();
+    let locJournalErr: unknown;
+    try {
+      await locJournalPromise;
+    } catch (error) {
+      locJournalErr = error;
+    }
+    expect(locJournalErr).toBe(locJournalReason);
+    expect(locHttpCalls).toBe(0);
+    expect(begins).toEqual(["openai"]);
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0]).toMatchObject({
+      provider: "openai",
+      status: 0,
+      chargeUncertain: false,
+      aborted: true,
+    });
+    expect(visualReceiptCostMicrousd(receipts[0]!)).toBe(0);
   } finally {
     resetAwsOidcTokenCacheForTests();
     if (prevIdp === undefined) delete process.env.OPENAI_IDENTITY_PROVIDER_ID; else process.env.OPENAI_IDENTITY_PROVIDER_ID = prevIdp;

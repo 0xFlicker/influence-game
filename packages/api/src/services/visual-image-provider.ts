@@ -275,15 +275,34 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
   }
 
   // Bind journal.begin immediately before the first authenticated HTTP transmission so:
-  // - Pre-dispatch auth failures never open a paid journal entry or trigger receipt-dependent fallback.
+  // - Pre-dispatch auth failures or cancellations never open a paid journal entry or trigger receipt-dependent fallback.
+  // - Cancellation during journal persistence reconciles the attempt as confirmed unsent (status=0, chargeUncertain=false).
   // - Durable reservation failures prevent any provider HTTP transmission.
-  // - A provider 401 followed by a failed WIF refresh closes the journal with chargeUncertain=false.
+  // - A provider 401 followed by a failed/aborted WIF refresh closes the journal with chargeUncertain=false.
+  signal?.throwIfAborted();
+  let journalBeginStarted = false;
+  let abortedBeforeBegin = false;
+  let abortedBeforeDispatch = false;
   let journalOpened = false;
   let reservationError: unknown = null;
   let lastDispatchedStatus: number | null = null;
   let start = Date.now();
+  const abortedSignal = (
+    reqInput: Parameters<typeof fetch>[0],
+    reqInit?: Parameters<typeof fetch>[1],
+  ): AbortSignal | null => {
+    if (signal?.aborted) return signal;
+    if (reqInit?.signal?.aborted) return reqInit.signal;
+    if (reqInput instanceof Request && reqInput.signal?.aborted) return reqInput.signal;
+    return null;
+  };
   const dispatchFetch = (async (reqInput: Parameters<typeof fetch>[0], reqInit?: Parameters<typeof fetch>[1]) => {
     if (!journalOpened) {
+      if (abortedBeforeBegin) {
+        throw signal?.reason ?? new DOMException("Aborted", "AbortError");
+      }
+      abortedSignal(reqInput, reqInit)?.throwIfAborted();
+      journalBeginStarted = true;
       try {
         await journal.begin({ provider, model, requestHash });
       } catch (error) {
@@ -292,6 +311,13 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
       }
       journalOpened = true;
       start = Date.now();
+    }
+    const postBeginAbort = abortedSignal(reqInput, reqInit);
+    if (postBeginAbort) {
+      if (lastDispatchedStatus === null) {
+        abortedBeforeDispatch = true;
+      }
+      postBeginAbort.throwIfAborted();
     }
     lastDispatchedStatus = null;
     const res = await fetch(reqInput, reqInit);
@@ -305,22 +331,40 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
       method: "POST", headers, body,
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(300_000)]) : AbortSignal.timeout(300_000),
     };
-    response = provider === "openai"
-      ? await fetchWithOpenAIAuth(url, requestInit, { baseFetch: dispatchFetch })
-      : await fetchWithGeminiAuth(url, requestInit, { baseFetch: dispatchFetch });
+    const authFetchPromise = provider === "openai"
+      ? fetchWithOpenAIAuth(url, requestInit, { baseFetch: dispatchFetch })
+      : fetchWithGeminiAuth(url, requestInit, { baseFetch: dispatchFetch });
+    response = await awaitAbortableBeforeJournal(
+      authFetchPromise,
+      signal,
+      () => journalBeginStarted,
+      () => { abortedBeforeBegin = true; },
+    );
   } catch (error) {
     if (reservationError !== null) throw reservationError;
     if (!journalOpened) {
+      if (signal?.aborted) throw error;
       const message = error instanceof Error ? error.message : String(error);
       throw new VisualImageFailure(`Failed to authenticate ${provider} image request before dispatch: ${message}`, false);
+    }
+    if (abortedBeforeDispatch) {
+      await journal.finish({
+        provider, model, requestHash, requestId: null, status: 0,
+        elapsedMs: Date.now() - start, usage: null, chargeUncertain: false,
+        availabilityFailure: false, moderationBlocked: false, aborted: true,
+        failure: visualFailureEvidence(error, "transport"),
+      });
+      throw error;
     }
     if (lastDispatchedStatus === 401) {
       await journal.finish({
         provider, model, requestHash, requestId: null, status: 401,
         elapsedMs: Date.now() - start, usage: null, chargeUncertain: false,
         availabilityFailure: false, moderationBlocked: false,
+        ...(signal?.aborted ? { aborted: true } : {}),
         failure: visualFailureEvidence(error, "http"),
       });
+      if (signal?.aborted) throw error;
       throw new VisualImageFailure(`${provider} image authentication refresh failed after HTTP 401`, false);
     }
     await journal.finish({ provider, model, requestHash, requestId: null, status: null, elapsedMs: Date.now() - start, usage: null, chargeUncertain: true, availabilityFailure: false, moderationBlocked: false, ...(signal?.aborted ? { aborted: true } : {}), failure: visualFailureEvidence(error, "transport") });
@@ -483,4 +527,37 @@ function sanitizeRawError(raw: Record<string, unknown>, fallbackBody: string): s
 }
 
 function availabilityFailure(status: number): boolean { return status === 429 || status >= 500 && status <= 599; }
+export function awaitAbortableBeforeJournal<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  isJournalBeginStarted: () => boolean,
+  onPreBeginAbort: () => void,
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted && !isJournalBeginStarted()) {
+    onPreBeginAbort();
+    promise.catch(() => undefined);
+    return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      if (isJournalBeginStarted()) return;
+      onPreBeginAbort();
+      promise.catch(() => undefined);
+      reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === "object" && !Array.isArray(value); }
