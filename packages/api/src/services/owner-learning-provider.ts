@@ -7,6 +7,7 @@ import {
   type FlexTransportTerminalOutcome,
 } from "@influence/engine";
 import {
+  DEFAULT_OPENAI_API_BASE_URL,
   OPENAI_WIF_SENTINEL_API_KEY,
   createOpenAIOidcFetch,
   resolveOpenAIOidcConfig,
@@ -311,6 +312,7 @@ export function createOwnerLearningOpenAIProvider(options: {
         : standardFetch;
       const client = new OpenAI({
         apiKey: resolvedApiKey,
+        ...(oidcConfig ? { baseURL: DEFAULT_OPENAI_API_BASE_URL } : {}),
         maxRetries: 0,
         fetch: transportFetch as typeof fetch,
       });

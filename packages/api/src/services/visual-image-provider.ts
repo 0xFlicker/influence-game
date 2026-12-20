@@ -5,6 +5,8 @@ import {
   fetchWithOpenAIAuth,
   isGeminiAuthConfigured,
   isOpenAIAuthConfigured,
+  resolveGeminiAuthHeaders,
+  resolveOpenAIAuthHeaders,
 } from "@influence/engine/aws-oidc-auth";
 import sharp from "sharp";
 import { hasCharacterTransparency } from "./character-transparency.js";
@@ -272,6 +274,21 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
       ...(request.thinkingLevel && { generation_config: { thinking_level: request.thinkingLevel } }),
       response_format: googleImageFormat(request, model),
     });
+  }
+
+  // Resolve credentials / mint WIF token BEFORE opening the paid dispatch journal so
+  // pre-dispatch auth failures never record an uncertain charge requiring reconciliation.
+  try {
+    const preAuth = provider === "openai"
+      ? await resolveOpenAIAuthHeaders()
+      : await resolveGeminiAuthHeaders();
+    if (!preAuth) {
+      throw new VisualImageFailure(`Missing ${provider} image credential`, false);
+    }
+  } catch (error) {
+    if (error instanceof VisualImageFailure) throw error;
+    const message = error instanceof Error ? error.message : String(error);
+    throw new VisualImageFailure(`Failed to authenticate ${provider} image request before dispatch: ${message}`, true);
   }
 
   await journal.begin({ provider, model, requestHash });

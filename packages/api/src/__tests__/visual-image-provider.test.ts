@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import sharp from "sharp";
+import { resetAwsOidcTokenCacheForTests } from "@influence/engine/aws-oidc-auth";
 import { generateVisualImage, type VisualImageJournal, type VisualImageReceipt } from "../services/visual-image-provider";
 
 const originalFetch = globalThis.fetch;
@@ -489,4 +490,33 @@ test("google NB3 honors explicit 1K imageSize and minimal thinkingLevel when req
     aspect_ratio: "2:3",
   });
   expect(bodies[1]?.generation_config).toBeUndefined();
+});
+
+test("pre-dispatch WIF authentication failures abort before opening the paid visual journal", async () => {
+  const prevIdp = process.env.OPENAI_IDENTITY_PROVIDER_ID;
+  const prevSa = process.env.OPENAI_SERVICE_ACCOUNT_ID;
+  const prevAccess = process.env.AWS_ACCESS_KEY_ID;
+  const prevSecret = process.env.AWS_SECRET_ACCESS_KEY;
+  process.env.OPENAI_IDENTITY_PROVIDER_ID = "idp_test";
+  process.env.OPENAI_SERVICE_ACCOUNT_ID = "sa_test";
+  process.env.AWS_ACCESS_KEY_ID = "ASIATEST";
+  process.env.AWS_SECRET_ACCESS_KEY = "test-secret";
+  resetAwsOidcTokenCacheForTests();
+  try {
+    globalThis.fetch = Object.assign(
+      async () => new Response("<ErrorResponse><Error><Code>AccessDenied</Code></Error></ErrorResponse>", { status: 403 }),
+      { preconnect: originalFetch.preconnect },
+    );
+    await expect(
+      generateVisualImage(openAiRequest, journal, undefined, true, { model: "none" }),
+    ).rejects.toThrow(/Failed to authenticate openai image request before dispatch/i);
+    expect(begins).toHaveLength(0);
+    expect(receipts).toHaveLength(0);
+  } finally {
+    resetAwsOidcTokenCacheForTests();
+    if (prevIdp === undefined) delete process.env.OPENAI_IDENTITY_PROVIDER_ID; else process.env.OPENAI_IDENTITY_PROVIDER_ID = prevIdp;
+    if (prevSa === undefined) delete process.env.OPENAI_SERVICE_ACCOUNT_ID; else process.env.OPENAI_SERVICE_ACCOUNT_ID = prevSa;
+    if (prevAccess === undefined) delete process.env.AWS_ACCESS_KEY_ID; else process.env.AWS_ACCESS_KEY_ID = prevAccess;
+    if (prevSecret === undefined) delete process.env.AWS_SECRET_ACCESS_KEY; else process.env.AWS_SECRET_ACCESS_KEY = prevSecret;
+  }
 });

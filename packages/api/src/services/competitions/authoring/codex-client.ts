@@ -2,6 +2,7 @@ import OpenAI from "openai-agents-sdk";
 import type { AgentSessionEvent, AgentSessionItem } from "openai-agents-sdk/resources/beta/agents/agents";
 import type { Turn } from "openai-agents-sdk/resources/beta/agents/sessions/turns/turns";
 import {
+  DEFAULT_OPENAI_API_BASE_URL,
   OPENAI_WIF_SENTINEL_API_KEY,
   createOpenAIOidcFetch,
   resolveOpenAIOidcConfig,
@@ -93,6 +94,7 @@ export function codexSessions() {
   if (oidcConfig) {
     return new OpenAI({
       apiKey: OPENAI_WIF_SENTINEL_API_KEY,
+      baseURL: DEFAULT_OPENAI_API_BASE_URL,
       fetch: createOpenAIOidcFetch(oidcConfig, fetch),
       maxRetries: 2,
       timeout: 45_000,

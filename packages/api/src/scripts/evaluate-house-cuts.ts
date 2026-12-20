@@ -3,6 +3,7 @@ import { mkdir, open, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { eq } from "drizzle-orm";
 import { cutInfluenceFixture, cutWerewolfFixture } from "@influence/engine/house-cuts/fixtures";
+import { isOpenAIAuthConfigured } from "@influence/engine/aws-oidc-auth";
 import { cutTrialSpend, newCutTrialJournal } from "@influence/engine/house-cuts/trial";
 import { schema, closeDB } from "../db/index.js";
 import { runMigrations } from "../db/migrate.js";
@@ -15,7 +16,7 @@ import { runHouseCutJob } from "../services/house-cut-worker.js";
 
 const databaseUrl = process.env.DATABASE_URL;
 if (!databaseUrl || new URL(databaseUrl).hostname !== "127.0.0.1" || !new URL(databaseUrl).pathname.startsWith("/influence_cuts_eval_")) throw new Error("Use a dedicated localhost influence_cuts_eval_* database");
-if (!process.env.OPENAI_API_KEY) throw new Error("OpenAI credentials required");
+if (!isOpenAIAuthConfigured()) throw new Error("OpenAI credentials required");
 if (!process.env.LINODE_PRIVATE_CONTENT_ENDPOINT?.startsWith("http://127.0.0.1:")) throw new Error("Evaluation requires local private storage");
 const directory = resolve(process.env.CUTS_EVALUATION_OUTPUT ?? ".renders/house-cuts-v3");
 await mkdir(directory, { recursive: true, mode: 0o700 });

@@ -665,8 +665,9 @@ export class GeminiMemoryEmbedder implements MemoryEmbedder {
   constructor(options: GeminiMemoryEmbedderOptions = {}) {
     if (options.client) {
       this.client = options.client;
-    } else if (options.apiKey?.trim()) {
-      this.client = new GoogleGenAI({ vertexai: false, apiKey: options.apiKey.trim() });
+    } else if (options.apiKey !== undefined) {
+      const trimmed = options.apiKey.trim();
+      this.client = trimmed ? new GoogleGenAI({ vertexai: false, apiKey: trimmed }) : null;
     } else {
       const geminiOidc = resolveGeminiOidcConfig(process.env);
       if (geminiOidc) {

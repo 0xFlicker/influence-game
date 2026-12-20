@@ -3,11 +3,14 @@ import Anthropic from "@anthropic-ai/sdk";
 import {
   DEFAULT_ANTHROPIC_OIDC_AUDIENCE,
   DEFAULT_GEMINI_OIDC_AUDIENCE,
+  DEFAULT_GEMINI_WIF_SCOPE,
+  DEFAULT_OPENAI_API_BASE_URL,
   DEFAULT_OPENAI_OIDC_AUDIENCE,
   GEMINI_WIF_SENTINEL_API_KEY,
   OPENAI_WIF_SENTINEL_API_KEY,
   checkLocalAwsOidcProfileOnStartup,
   createAnthropicOidcAccessTokenProvider,
+  createAnthropicOidcFetch,
   createGeminiOidcFetch,
   createOpenAIOidcFetch,
   fetchAwsWebIdentityToken,
@@ -29,6 +32,17 @@ import {
   resolveOpenAIOidcConfig,
 } from "../aws-oidc-auth";
 import { createLlmClientFromEnv } from "../llm-client";
+import { GeminiMemoryEmbedder } from "../seat-memory-index";
+import {
+  ProviderExecutionCoordinator,
+  type ProviderAttemptRecord,
+} from "../provider-execution";
+import { Phase } from "../types";
+import {
+  extractSafeProviderErrorCode,
+  parseVerifyArgs,
+  sanitizeVerifyError,
+} from "../scripts/verify-aws-oidc-auth";
 
 const FAKE_JWT = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJhcm46YXdzOmlhbTo6OTc4MzU1NjA3NjU4OnJvbGUvdGVzdCJ9.c2ln";
 
@@ -735,5 +749,470 @@ describe("aws-oidc-auth", () => {
     expect(expiredStatus.ok).toBe(false);
     expect(warnLogs[0]).toContain("aws sso login --profile falsefloor-agents");
     expect(warnLogs[0]).toContain("no server restart needed after login");
+  });
+
+  test("F-001: pins canonical OpenAI baseURL even when OPENAI_BASE_URL is set and refuses non-canonical destinations", async () => {
+    const prevBaseUrl = process.env.OPENAI_BASE_URL;
+    process.env.OPENAI_BASE_URL = "http://localhost:1234/v1";
+    try {
+      const llm = createLlmClientFromEnv(
+        {
+          ...FAKE_AWS_ENV,
+          OPENAI_BASE_URL: "http://localhost:1234/v1",
+          OPENAI_IDENTITY_PROVIDER_ID: "idp_test",
+          OPENAI_SERVICE_ACCOUNT_ID: "sa_test",
+        },
+        { providerProfileId: "openai" },
+      );
+      expect(llm?.apiKeySource).toBe("aws-oidc-wif");
+      expect(llm?.client.baseURL).toBe(DEFAULT_OPENAI_API_BASE_URL);
+    } finally {
+      if (prevBaseUrl === undefined) delete process.env.OPENAI_BASE_URL;
+      else process.env.OPENAI_BASE_URL = prevBaseUrl;
+    }
+
+    const config = resolveOpenAIOidcConfig({
+      ...FAKE_AWS_ENV,
+      OPENAI_IDENTITY_PROVIDER_ID: "idp_test",
+      OPENAI_SERVICE_ACCOUNT_ID: "sa_test",
+    })!;
+    let fetchCalled = false;
+    const authFetch = createOpenAIOidcFetch(
+      config,
+      (async () => {
+        fetchCalled = true;
+        return new Response("{}", { status: 200 });
+      }) as unknown as typeof fetch,
+      { env: FAKE_AWS_ENV },
+    );
+    await expect(authFetch("http://localhost:1234/v1/responses", { method: "POST" })).rejects.toThrow(
+      /non-canonical OpenAI endpoint/i,
+    );
+    await expect(authFetch("https://evil.example.com/v1/responses", { method: "POST" })).rejects.toThrow(
+      /non-canonical OpenAI endpoint/i,
+    );
+    expect(fetchCalled).toBe(false);
+  });
+
+  test("F-002: GeminiMemoryEmbedder preserves explicit blank apiKey as disabled even when ambient WIF/key exists", () => {
+    const prevAud = process.env.GEMINI_WIF_AUDIENCE;
+    const prevProj = process.env.GEMINI_WIF_PROJECT_ID;
+    const prevKey = process.env.GEMINI_API_KEY;
+    process.env.GEMINI_WIF_AUDIENCE = "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/a";
+    process.env.GEMINI_WIF_PROJECT_ID = "proj-test";
+    process.env.GEMINI_API_KEY = "AIza-ambient";
+    try {
+      expect(new GeminiMemoryEmbedder({ apiKey: "" }).isConfigured).toBe(false);
+      expect(new GeminiMemoryEmbedder({ apiKey: "   " }).isConfigured).toBe(false);
+      expect(new GeminiMemoryEmbedder().isConfigured).toBe(true);
+    } finally {
+      if (prevAud === undefined) delete process.env.GEMINI_WIF_AUDIENCE;
+      else process.env.GEMINI_WIF_AUDIENCE = prevAud;
+      if (prevProj === undefined) delete process.env.GEMINI_WIF_PROJECT_ID;
+      else process.env.GEMINI_WIF_PROJECT_ID = prevProj;
+      if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevKey;
+    }
+  });
+
+  test("F-003: scrubs reflected credentials and provider messages from STS and OAuth token exchange errors", async () => {
+    const reflectedSecret = "REFLECTED_ASSERTION_OR_TOKEN_SECRET_VALUE";
+    const stsFailFetch = (async () =>
+      new Response(
+        `<ErrorResponse><Error><Code>AccessDenied</Code><Message>Rejected ${reflectedSecret}</Message></Error></ErrorResponse>`,
+        { status: 403 },
+      )) as unknown as typeof fetch;
+    let stsErr = "";
+    try {
+      await fetchAwsWebIdentityToken({
+        audience: DEFAULT_OPENAI_OIDC_AUDIENCE,
+        region: "us-west-1",
+        signingAlgorithm: "RS256",
+        durationSeconds: 300,
+        env: FAKE_AWS_ENV,
+        fetchFn: stsFailFetch,
+      });
+    } catch (error) {
+      stsErr = (error as Error).message;
+    }
+    expect(stsErr).toContain("AccessDenied");
+    expect(stsErr).not.toContain(reflectedSecret);
+
+    const oauthFailFetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("https://sts.us-west-1.amazonaws.com/")) {
+        return new Response(stsSuccessXml(), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          error: "invalid_grant",
+          error_description: `Bad token ${reflectedSecret}`,
+        }),
+        { status: 400 },
+      );
+    }) as unknown as typeof fetch;
+
+    const config = resolveOpenAIOidcConfig({
+      ...FAKE_AWS_ENV,
+      OPENAI_IDENTITY_PROVIDER_ID: "idp_test",
+      OPENAI_SERVICE_ACCOUNT_ID: "sa_test",
+    })!;
+    let oauthErr = "";
+    try {
+      await mintOpenAIOidcToken(config, { env: FAKE_AWS_ENV, fetchFn: oauthFailFetch });
+    } catch (error) {
+      oauthErr = (error as Error).message;
+    }
+    expect(oauthErr).toContain("invalid_grant");
+    expect(oauthErr).not.toContain(reflectedSecret);
+  });
+
+  test("F-004 & F-011: Direct Gemini WIF (no SA email) via GoogleGenAI sends both scopes, strips sentinel, redacts reflected Bearer token in evidence, and replays once on 401", async () => {
+    const env: NodeJS.ProcessEnv = {
+      ...FAKE_AWS_ENV,
+      GEMINI_WIF_AUDIENCE: "//iam.googleapis.com/projects/1012563076893/locations/global/workloadIdentityPools/house-aws-oidc/providers/aws-sts-oidc",
+      GEMINI_WIF_PROJECT_ID: "gen-lang-client-0745085802",
+    };
+    const originalFetch = globalThis.fetch;
+    let stsExchanges = 0;
+    let iamImpersonationCalls = 0;
+    let geminiCalls = 0;
+    const seenAuthHeaders: string[] = [];
+    const seenUrls: string[] = [];
+    const seenApiKeyHeaders: Array<string | null> = [];
+    const seenProjectHeaders: Array<string | null> = [];
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("https://sts.us-west-1.amazonaws.com/")) {
+        return new Response(stsSuccessXml(), { status: 200 });
+      }
+      if (url === "https://sts.googleapis.com/v1/token") {
+        stsExchanges += 1;
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        expect(body.scope).toBe(DEFAULT_GEMINI_WIF_SCOPE);
+        return new Response(
+          JSON.stringify({ access_token: `ya29.direct-wif-secret-${stsExchanges}`, expires_in: 3600 }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("iamcredentials.googleapis.com")) {
+        iamImpersonationCalls += 1;
+        return new Response("unexpected", { status: 500 });
+      }
+      geminiCalls += 1;
+      const headers = new Headers(input instanceof Request ? input.headers : init?.headers);
+      seenUrls.push(url);
+      seenAuthHeaders.push(headers.get("authorization") ?? "");
+      seenApiKeyHeaders.push(headers.get("x-goog-api-key"));
+      seenProjectHeaders.push(headers.get("x-goog-user-project"));
+      if (geminiCalls === 1) {
+        return new Response(JSON.stringify({ error: { message: "rejected ya29.direct-wif-secret-1" } }), { status: 401 });
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [{ content: { role: "model", parts: [{ text: "echo ya29.direct-wif-secret-2" }] } }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+
+    try {
+      const llm = createLlmClientFromEnv(env, { providerProfileId: "google" })!;
+      expect(llm.apiKeySource).toBe("aws-oidc-wif");
+
+      const records: ProviderAttemptRecord[] = [];
+      const call = new ProviderExecutionCoordinator({
+        hooks: { onTerminal: (record) => { records.push(record); } },
+      }).startCall({
+        gameId: "game-wif-test",
+        actor: { id: "p1", name: "Player 1", role: "player" },
+        action: "lobby",
+        phase: Phase.LOBBY,
+        semantic: {
+          version: 1,
+          kind: "phase_call",
+          phase: Phase.LOBBY,
+          round: 1,
+          canonicalEventSequence: 1,
+          callSlot: 1,
+        },
+      });
+
+      await call.execute({
+        preparedRequest: {
+          transport: "google.interactions",
+          providerProfileId: "google",
+          model: "gemini-3.5-flash-lite",
+          body: { contents: "hi" },
+        },
+        maxAttempts: 1,
+        dispatch: ({ requestOptions }) =>
+          llm.client.models.generateContent({
+            model: "gemini-3.5-flash-lite",
+            contents: "hi",
+            config: {
+              httpOptions: {
+                headers: requestOptions.headers as Record<string, string>,
+              },
+            },
+          }),
+        validate: () => ({ status: "usable", value: "ok" }),
+      });
+
+      expect(iamImpersonationCalls).toBe(0);
+      expect(stsExchanges).toBe(2);
+      expect(geminiCalls).toBe(2);
+      expect(seenAuthHeaders).toEqual([
+        "Bearer ya29.direct-wif-secret-1",
+        "Bearer ya29.direct-wif-secret-2",
+      ]);
+      expect(seenApiKeyHeaders).toEqual([null, null]);
+      expect(seenProjectHeaders).toEqual([
+        "gen-lang-client-0745085802",
+        "gen-lang-client-0745085802",
+      ]);
+      expect(seenUrls.every((u) => !u.includes(GEMINI_WIF_SENTINEL_API_KEY))).toBe(true);
+
+      // Evidence capture runs inside auth wrapper: records both exchanges and redacts minted Bearer tokens
+      expect(records).toHaveLength(1);
+      expect(records[0]?.rawExchanges).toHaveLength(2);
+      const evidenceJson = JSON.stringify(records);
+      expect(evidenceJson).not.toContain("ya29.direct-wif-secret-1");
+      expect(evidenceJson).not.toContain("ya29.direct-wif-secret-2");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test("F-005: concurrent and delayed 401 responses share a single refresh exchange and never overwrite newer tokens", async () => {
+    const config = resolveOpenAIOidcConfig({
+      ...FAKE_AWS_ENV,
+      OPENAI_IDENTITY_PROVIDER_ID: "idp_test",
+      OPENAI_SERVICE_ACCOUNT_ID: "sa_test",
+    })!;
+
+    let tokenCounter = 0;
+    const exchangeFetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("https://sts.us-west-1.amazonaws.com/")) {
+        return new Response(stsSuccessXml(), { status: 200 });
+      }
+      tokenCounter += 1;
+      await Bun.sleep(10);
+      return new Response(
+        JSON.stringify({ access_token: `oa-token-${tokenCounter}`, expires_in: 300 }),
+        { status: 200 },
+      );
+    }) as unknown as typeof fetch;
+
+    const apiFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      const auth = new Headers(init?.headers).get("authorization");
+      if (auth === "Bearer oa-token-1") {
+        return new Response("unauthorized", { status: 401 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const authFetch = createOpenAIOidcFetch(config, apiFetch, {
+      env: FAKE_AWS_ENV,
+      fetchFn: exchangeFetch,
+    });
+
+    // Two concurrent requests both receive 401 with oa-token-1 -> only ONE refresh exchange (tokenCounter === 2)
+    const [r1, r2] = await Promise.all([
+      authFetch("https://api.openai.com/v1/responses", { method: "POST", body: "{}" }),
+      authFetch("https://api.openai.com/v1/responses", { method: "POST", body: "{}" }),
+    ]);
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    expect(tokenCounter).toBe(2);
+  });
+
+  test("F-006: Anthropic SDK WIF client with maxRetries=0 replays once on 401 and does not retry 500 or double-401", async () => {
+    const config = resolveAnthropicOidcConfig({
+      ...FAKE_AWS_ENV,
+      ANTHROPIC_FEDERATION_RULE_ID: "fdrl_test",
+      ANTHROPIC_ORGANIZATION_ID: "org_test",
+    })!;
+
+    let mintCount = 0;
+    const exchangeFetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("https://sts.us-west-1.amazonaws.com/")) {
+        return new Response(stsSuccessXml(), { status: 200 });
+      }
+      mintCount += 1;
+      return new Response(
+        JSON.stringify({ access_token: `sk-ant-oat01-replay-${mintCount}`, expires_in: 600 }),
+        { status: 200 },
+      );
+    }) as unknown as typeof fetch;
+
+    const seenAuths: string[] = [];
+    let apiCalls = 0;
+    const mode = { value: "recover-on-second" as "recover-on-second" | "always-401" | "http-500" };
+    const apiFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      apiCalls += 1;
+      const headers = new Headers(input instanceof Request ? input.headers : init?.headers);
+      seenAuths.push(headers.get("authorization") ?? "");
+      if (mode.value === "http-500") {
+        return new Response(JSON.stringify({ type: "error", error: { type: "api_error", message: "boom" } }), { status: 500 });
+      }
+      if (mode.value === "always-401" || apiCalls === 1) {
+        return new Response(JSON.stringify({ type: "error", error: { type: "authentication_error", message: "expired" } }), { status: 401 });
+      }
+      return new Response(JSON.stringify({ data: [], has_more: false }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+
+    const client = new Anthropic({
+      apiKey: null,
+      credentials: createAnthropicOidcAccessTokenProvider(config, { env: FAKE_AWS_ENV, fetchFn: exchangeFetch }),
+      maxRetries: 0,
+      fetch: createAnthropicOidcFetch(config, apiFetch, { env: FAKE_AWS_ENV, fetchFn: exchangeFetch }),
+      logLevel: "off",
+    });
+
+    // 401 -> refreshes token and replays once -> 200
+    await client.models.list({ limit: 1 });
+    expect(apiCalls).toBe(2);
+    expect(mintCount).toBe(2);
+    expect(seenAuths).toEqual([
+      "Bearer sk-ant-oat01-replay-1",
+      "Bearer sk-ant-oat01-replay-2",
+    ]);
+
+    // Two consecutive 401s -> bounded to 1 replay (2 calls total), then throws 401
+    apiCalls = 0;
+    mode.value = "always-401";
+    await expect(Promise.resolve().then(() => client.models.list({ limit: 1 }))).rejects.toThrow();
+    expect(apiCalls).toBe(2);
+
+    // HTTP 500 -> zero retries (maxRetries: 0 preserved for durable attempts)
+    apiCalls = 0;
+    mode.value = "http-500";
+    await expect(Promise.resolve().then(() => client.models.list({ limit: 1 }))).rejects.toThrow();
+    expect(apiCalls).toBe(1);
+  });
+
+  test("F-008: EC2 IMDSv2 cached credentials rotate and recover on STS ExpiredToken", async () => {
+    let imdsCredFetchCount = 0;
+    let stsCalls = 0;
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "http://169.254.169.254/latest/api/token") {
+        return new Response("imds-tok", { status: 200 });
+      }
+      if (url === "http://169.254.169.254/latest/meta-data/iam/security-credentials/") {
+        return new Response("house-ec2-role", { status: 200 });
+      }
+      if (url === "http://169.254.169.254/latest/meta-data/iam/security-credentials/house-ec2-role") {
+        imdsCredFetchCount += 1;
+        return new Response(
+          JSON.stringify({
+            AccessKeyId: imdsCredFetchCount === 1 ? "ASIAIMDSSTALE" : "ASIAIMDSFRESH",
+            SecretAccessKey: "imds-secret",
+            Token: `imds-session-${imdsCredFetchCount}`,
+            Expiration: "2027-01-01T02:00:00Z",
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.startsWith("https://sts.us-west-1.amazonaws.com/")) {
+        stsCalls += 1;
+        const auth = new Headers(init?.headers).get("authorization") ?? "";
+        if (auth.includes("ASIAIMDSSTALE")) {
+          return new Response("<ErrorResponse><Error><Code>ExpiredToken</Code></Error></ErrorResponse>", { status: 400 });
+        }
+        return new Response(stsSuccessXml(), { status: 200 });
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    }) as unknown as typeof fetch;
+
+    const result = await fetchAwsWebIdentityToken({
+      audience: DEFAULT_OPENAI_OIDC_AUDIENCE,
+      region: "us-west-1",
+      signingAlgorithm: "RS256",
+      durationSeconds: 300,
+      env: {},
+      fetchFn: mockFetch,
+      nowMs: () => Date.parse("2027-01-01T00:00:00.000Z"),
+    });
+    expect(result.webIdentityToken).toBe(FAKE_JWT);
+    expect(imdsCredFetchCount).toBe(2);
+    expect(stsCalls).toBe(2);
+  });
+
+  test("F-009: provider token caches are isolated across distinct AWS_PROFILE sources", async () => {
+    const config = resolveOpenAIOidcConfig({
+      OPENAI_IDENTITY_PROVIDER_ID: "idp_shared",
+      OPENAI_SERVICE_ACCOUNT_ID: "sa_shared",
+    })!;
+
+    let mintedCount = 0;
+    const exchangeFetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("https://sts.us-west-1.amazonaws.com/")) {
+        return new Response(stsSuccessXml(), { status: 200 });
+      }
+      mintedCount += 1;
+      return new Response(
+        JSON.stringify({ access_token: `token-for-profile-${mintedCount}`, expires_in: 300 }),
+        { status: 200 },
+      );
+    }) as unknown as typeof fetch;
+
+    const exporter = async (profile: string) =>
+      JSON.stringify({
+        Version: 1,
+        AccessKeyId: `ASIA${profile.toUpperCase()}`,
+        SecretAccessKey: "secret",
+        SessionToken: `sess-${profile}`,
+        Expiration: "2027-01-01T02:00:00Z",
+      });
+
+    const tokA = await mintOpenAIOidcToken(config, {
+      env: { AWS_PROFILE: "profile-a" },
+      fetchFn: exchangeFetch,
+      exportProfileCredentials: exporter,
+      nowMs: () => Date.parse("2027-01-01T00:00:00.000Z"),
+    });
+    const tokB = await mintOpenAIOidcToken(config, {
+      env: { AWS_PROFILE: "profile-b" },
+      fetchFn: exchangeFetch,
+      exportProfileCredentials: exporter,
+      nowMs: () => Date.parse("2027-01-01T00:00:00.000Z"),
+    });
+    expect(tokA.token).toBe("token-for-profile-1");
+    expect(tokB.token).toBe("token-for-profile-2");
+    expect(mintedCount).toBe(2);
+  });
+
+  test("F-012 & F-013: verify-aws-oidc-auth validates provider arguments strictly and sanitizes errors", () => {
+    expect(parseVerifyArgs([])).toEqual({ providers: ["openai", "anthropic", "gemini"] });
+    expect(parseVerifyArgs(["--provider=openai"])).toEqual({ providers: ["openai"] });
+    expect(parseVerifyArgs(["--provider", "anthropic", "--provider=gemini"])).toEqual({
+      providers: ["anthropic", "gemini"],
+    });
+    expect(() => parseVerifyArgs(["--provider=unknown"])).toThrow(/Unknown provider/i);
+    expect(() => parseVerifyArgs(["--provider"])).toThrow(/Missing value/i);
+    expect(() => parseVerifyArgs(["--unexpected"])).toThrow(/Unsupported argument/i);
+
+    expect(
+      extractSafeProviderErrorCode(JSON.stringify({ error: { code: "PERMISSION_DENIED", message: "secret token ya29.abc" } })),
+    ).toBe("PERMISSION_DENIED");
+    expect(extractSafeProviderErrorCode("raw html containing Bearer sk-secret-123")).toBeNull();
+
+    const sanitized = sanitizeVerifyError(
+      Object.assign(new Error("Request failed with Bearer ya29.secret-token-value"), {
+        status: 401,
+        code: "invalid_api_key",
+      }),
+    );
+    expect(sanitized).toEqual({ status: 401, detail: "HTTP 401 invalid_api_key" });
+    expect(sanitized.detail).not.toContain("ya29.secret-token-value");
   });
 });

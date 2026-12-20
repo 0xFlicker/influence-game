@@ -3,6 +3,7 @@ import { createHash, createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { AccessToken, AccessTokenProvider } from "@anthropic-ai/sdk/lib/credentials";
 
+export const DEFAULT_OPENAI_API_BASE_URL = "https://api.openai.com/v1";
 export const DEFAULT_OPENAI_OIDC_AUDIENCE = "https://api.openai.com/v1";
 export const DEFAULT_OPENAI_OAUTH_TOKEN_URL = "https://auth.openai.com/oauth/token";
 
@@ -33,6 +34,7 @@ const METADATA_TIMEOUT_MS = 3_000;
 const PROFILE_EXPORT_TIMEOUT_MS = 10_000;
 const PROFILE_WARN_COOLDOWN_MS = 60_000;
 const VALID_AWS_PROFILE_RE = /^[A-Za-z0-9][A-Za-z0-9._@:/+=,-]{0,127}$/;
+const SAFE_ERROR_CODE_RE = /^[A-Za-z0-9._:-]{1,64}$/;
 
 export type AwsOidcSigningAlgorithm = "RS256" | "ES384";
 
@@ -135,15 +137,30 @@ interface CachedAwsCredentials {
 
 const providerTokenCache = new Map<string, CachedProviderToken>();
 const providerTokenInFlight = new Map<string, Promise<CachedProviderToken>>();
+const providerTokenGeneration = new Map<string, number>();
 const awsCredentialCache = new Map<string, CachedAwsCredentials>();
 const awsCredentialInFlight = new Map<string, Promise<CachedAwsCredentials>>();
+const awsCredentialGeneration = new Map<string, number>();
 const awsProfileWarnedAtMs = new Map<string, number>();
+const customFunctionIds = new WeakMap<Function, number>();
+let nextCustomFunctionId = 1;
+
+function getCustomFunctionId(fn: Function): number {
+  let id = customFunctionIds.get(fn);
+  if (id === undefined) {
+    id = nextCustomFunctionId++;
+    customFunctionIds.set(fn, id);
+  }
+  return id;
+}
 
 export function resetAwsOidcTokenCacheForTests(): void {
   providerTokenCache.clear();
   providerTokenInFlight.clear();
+  providerTokenGeneration.clear();
   awsCredentialCache.clear();
   awsCredentialInFlight.clear();
+  awsCredentialGeneration.clear();
   awsProfileWarnedAtMs.clear();
 }
 
@@ -442,15 +459,21 @@ async function getOrFetchCachedAwsCredentials(
     if (cached && nowMs() < cached.expiresAtMs - AWS_CREDENTIAL_REFRESH_MARGIN_MS) {
       return cached;
     }
-    const existingFlight = awsCredentialInFlight.get(cacheKey);
-    if (existingFlight) {
-      return existingFlight;
-    }
+  } else {
+    awsCredentialCache.delete(cacheKey);
+  }
+  const existingFlight = awsCredentialInFlight.get(cacheKey);
+  if (existingFlight) {
+    return existingFlight;
   }
 
+  const generation = (awsCredentialGeneration.get(cacheKey) ?? 0) + 1;
+  awsCredentialGeneration.set(cacheKey, generation);
   const flight = (async () => {
     const loaded = await loader();
-    awsCredentialCache.set(cacheKey, loaded);
+    if (awsCredentialGeneration.get(cacheKey) === generation) {
+      awsCredentialCache.set(cacheKey, loaded);
+    }
     return loaded;
   })();
   awsCredentialInFlight.set(cacheKey, flight);
@@ -461,6 +484,77 @@ async function getOrFetchCachedAwsCredentials(
       awsCredentialInFlight.delete(cacheKey);
     }
   }
+}
+
+function invalidateCachedAwsCredentialsIfMatching(
+  cacheKey: string,
+  failedCredentials: AwsRuntimeCredentials,
+): void {
+  const current = awsCredentialCache.get(cacheKey);
+  if (
+    current
+    && current.credentials.accessKeyId === failedCredentials.accessKeyId
+    && current.credentials.sessionToken === failedCredentials.sessionToken
+  ) {
+    awsCredentialCache.delete(cacheKey);
+  }
+}
+
+function resolveDefaultAwsCredentialCacheKey(env: NodeJS.ProcessEnv): string | null {
+  const accessKeyId = env.AWS_ACCESS_KEY_ID?.trim();
+  const secretAccessKey = env.AWS_SECRET_ACCESS_KEY?.trim();
+  if (accessKeyId && secretAccessKey) {
+    return null;
+  }
+  const relativeUri = env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI?.trim();
+  const fullUri = env.AWS_CONTAINER_CREDENTIALS_FULL_URI?.trim();
+  if (relativeUri || fullUri) {
+    if (relativeUri) {
+      if (!relativeUri.startsWith("/")) {
+        throw new AwsOidcAuthError("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI must start with /");
+      }
+      return `http://169.254.170.2${relativeUri}`;
+    }
+    return assertAllowedContainerCredentialsUrl(fullUri!).toString();
+  }
+  const profile = env.AWS_PROFILE?.trim();
+  if (profile && !env.AWS_LAMBDA_FUNCTION_NAME && !env.AWS_EXECUTION_ENV) {
+    if (!VALID_AWS_PROFILE_RE.test(profile)) {
+      throw new AwsOidcAuthError(`Invalid AWS_PROFILE name "${profile}"`);
+    }
+    return `aws-profile:${profile}`;
+  }
+  return "ec2-imds-v2";
+}
+
+function resolveAwsCredentialSourceScope(
+  env: NodeJS.ProcessEnv,
+  options: Pick<AwsOidcAuthRuntimeOptions, "resolveCredentials" | "exportProfileCredentials"> = {},
+): string {
+  if (options.resolveCredentials) {
+    return `custom-resolver:${getCustomFunctionId(options.resolveCredentials)}`;
+  }
+  const accessKeyId = env.AWS_ACCESS_KEY_ID?.trim();
+  const secretAccessKey = env.AWS_SECRET_ACCESS_KEY?.trim();
+  if (accessKeyId && secretAccessKey) {
+    const tokenHash = env.AWS_SESSION_TOKEN?.trim()
+      ? sha256Hex(env.AWS_SESSION_TOKEN.trim()).slice(0, 12)
+      : "no-session";
+    return `env:${sha256Hex(accessKeyId).slice(0, 12)}:${tokenHash}`;
+  }
+  const relativeUri = env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI?.trim();
+  const fullUri = env.AWS_CONTAINER_CREDENTIALS_FULL_URI?.trim();
+  if (relativeUri || fullUri) {
+    return `ecs:${relativeUri ?? fullUri}`;
+  }
+  const profile = env.AWS_PROFILE?.trim();
+  if (profile && !env.AWS_LAMBDA_FUNCTION_NAME && !env.AWS_EXECUTION_ENV) {
+    const exporterSuffix = options.exportProfileCredentials
+      ? `:exporter-${getCustomFunctionId(options.exportProfileCredentials)}`
+      : "";
+    return `profile:${profile}${exporterSuffix}`;
+  }
+  return "imds";
 }
 
 export async function resolveDefaultAwsRuntimeCredentials(
@@ -655,16 +749,31 @@ function extractXmlTag(xml: string, tagName: string): string | null {
 function sanitizeOAuthErrorSummary(status: number, bodyText: string): string {
   try {
     const parsed = JSON.parse(bodyText) as Record<string, unknown>;
-    const errCode = typeof parsed.error === "string" ? parsed.error : null;
-    const errDesc = typeof parsed.error_description === "string" ? parsed.error_description : null;
+    const topCode = typeof parsed.error === "string" ? parsed.error.trim() : "";
+    if (topCode && SAFE_ERROR_CODE_RE.test(topCode)) {
+      return `HTTP ${status}: ${topCode}`;
+    }
     const nestedErr = parsed.error && typeof parsed.error === "object" && !Array.isArray(parsed.error)
       ? parsed.error as Record<string, unknown>
       : null;
-    const nestedMessage = typeof nestedErr?.message === "string" ? nestedErr.message : null;
-    const parts = [errCode, errDesc, nestedMessage].filter((v): v is string => Boolean(v));
-    if (parts.length > 0) return `HTTP ${status}: ${parts.join(" — ").slice(0, 300)}`;
+    const nestedStatus = typeof nestedErr?.status === "string" ? nestedErr.status.trim() : "";
+    if (nestedStatus && SAFE_ERROR_CODE_RE.test(nestedStatus)) {
+      return `HTTP ${status}: ${nestedStatus}`;
+    }
+    const nestedType = typeof nestedErr?.type === "string" ? nestedErr.type.trim() : "";
+    if (nestedType && SAFE_ERROR_CODE_RE.test(nestedType)) {
+      return `HTTP ${status}: ${nestedType}`;
+    }
+    const nestedCode = typeof nestedErr?.code === "string"
+      ? nestedErr.code.trim()
+      : typeof nestedErr?.code === "number"
+        ? String(nestedErr.code)
+        : "";
+    if (nestedCode && SAFE_ERROR_CODE_RE.test(nestedCode)) {
+      return `HTTP ${status}: ${nestedCode}`;
+    }
   } catch {
-    // Non-JSON response; do not echo raw bodies that might reflect assertions.
+    // Non-JSON response; never echo raw bodies or messages that might reflect assertions.
   }
   return `HTTP ${status}`;
 }
@@ -672,16 +781,6 @@ function sanitizeOAuthErrorSummary(status: number, bodyText: string): string {
 function isStsExpiredCredentialError(status: number, code: string | null): boolean {
   if (status !== 400 && status !== 403) return false;
   return code === "ExpiredToken" || code === "ExpiredTokenException" || code === "InvalidClientTokenId";
-}
-
-function hasRefreshableDefaultAwsCredentials(env: NodeJS.ProcessEnv): boolean {
-  const hasAmbient = Boolean(env.AWS_ACCESS_KEY_ID?.trim() && env.AWS_SECRET_ACCESS_KEY?.trim());
-  if (hasAmbient) return false;
-  return Boolean(
-    env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI?.trim()
-    || env.AWS_CONTAINER_CREDENTIALS_FULL_URI?.trim()
-    || (env.AWS_PROFILE?.trim() && !env.AWS_LAMBDA_FUNCTION_NAME && !env.AWS_EXECUTION_ENV),
-  );
 }
 
 export async function fetchAwsWebIdentityToken(input: {
@@ -708,12 +807,11 @@ export async function fetchAwsWebIdentityToken(input: {
   });
   const body = params.toString();
 
-  const sendAttempt = async (forceRefresh: boolean) => {
+  const sendAttempt = async () => {
     const credentials = input.resolveCredentials
       ? await input.resolveCredentials(input.region, env, fetchFn)
       : await resolveDefaultAwsRuntimeCredentials(input.region, env, fetchFn, nowMs, {
           ...(input.exportProfileCredentials ? { exportProfileCredentials: input.exportProfileCredentials } : {}),
-          forceRefresh,
         });
     const headers = signAwsStsRequest({
       url: stsUrl,
@@ -729,28 +827,27 @@ export async function fetchAwsWebIdentityToken(input: {
       body,
       signal: AbortSignal.timeout(TOKEN_EXCHANGE_TIMEOUT_MS),
     });
-    return { response, xml: await response.text() };
+    return { response, xml: await response.text(), credentials };
   };
 
-  let attempt = await sendAttempt(false);
+  let attempt = await sendAttempt();
   if (!attempt.response.ok) {
     const code = extractXmlTag(attempt.xml, "Code");
-    if (
-      !input.resolveCredentials
-      && hasRefreshableDefaultAwsCredentials(env)
-      && isStsExpiredCredentialError(attempt.response.status, code)
-    ) {
-      attempt = await sendAttempt(true);
+    if (!input.resolveCredentials && isStsExpiredCredentialError(attempt.response.status, code)) {
+      const cacheKey = resolveDefaultAwsCredentialCacheKey(env);
+      if (cacheKey) {
+        invalidateCachedAwsCredentialsIfMatching(cacheKey, attempt.credentials);
+        attempt = await sendAttempt();
+      }
     }
   }
 
   const { response, xml } = attempt;
   if (!response.ok) {
-    const code = extractXmlTag(xml, "Code");
-    const message = extractXmlTag(xml, "Message");
-    const detail = [code, message].filter(Boolean).join(": ");
+    const rawCode = extractXmlTag(xml, "Code")?.trim() ?? "";
+    const safeCode = rawCode && SAFE_ERROR_CODE_RE.test(rawCode) ? rawCode : "";
     throw new AwsOidcAuthError(
-      `AWS STS GetWebIdentityToken failed (HTTP ${response.status}${detail ? ` — ${detail}` : ""})`,
+      `AWS STS GetWebIdentityToken failed (HTTP ${response.status}${safeCode ? ` — ${safeCode}` : ""})`,
       { status: response.status },
     );
   }
@@ -893,15 +990,21 @@ async function getOrMintCachedToken(
     if (cached && nowMs() < cached.refreshAtMs) {
       return cached;
     }
+  } else {
+    providerTokenCache.delete(cacheKey);
   }
   const existingFlight = providerTokenInFlight.get(cacheKey);
-  if (existingFlight && !forceRefresh) {
+  if (existingFlight) {
     return existingFlight;
   }
 
+  const generation = (providerTokenGeneration.get(cacheKey) ?? 0) + 1;
+  providerTokenGeneration.set(cacheKey, generation);
   const flight = (async () => {
     const minted = await mint();
-    providerTokenCache.set(cacheKey, minted);
+    if (providerTokenGeneration.get(cacheKey) === generation) {
+      providerTokenCache.set(cacheKey, minted);
+    }
     return minted;
   })();
   providerTokenInFlight.set(cacheKey, flight);
@@ -921,16 +1024,16 @@ function invalidateCachedTokenIfMatching(cacheKey: string, failedToken: string):
   }
 }
 
-function openAICacheKey(config: OpenAIOidcConfig): string {
-  return `openai:${config.region}:${config.tokenUrl}:${config.audience}:${config.identityProviderId}:${config.serviceAccountId}`;
+function openAICacheKey(config: OpenAIOidcConfig, credentialSourceScope: string): string {
+  return `openai:${credentialSourceScope}:${config.region}:${config.tokenUrl}:${config.audience}:${config.identityProviderId}:${config.serviceAccountId}`;
 }
 
-function anthropicCacheKey(config: AnthropicOidcConfig): string {
-  return `anthropic:${config.region}:${config.baseUrl}:${config.audience}:${config.organizationId}:${config.federationRuleId}:${config.serviceAccountId ?? ""}:${config.workspaceId ?? ""}`;
+function anthropicCacheKey(config: AnthropicOidcConfig, credentialSourceScope: string): string {
+  return `anthropic:${credentialSourceScope}:${config.region}:${config.baseUrl}:${config.audience}:${config.organizationId}:${config.federationRuleId}:${config.serviceAccountId ?? ""}:${config.workspaceId ?? ""}`;
 }
 
-function geminiCacheKey(config: GeminiOidcConfig): string {
-  return `gemini:${config.region}:${config.stsUrl}:${config.oidcAudience}:${config.wifAudience}:${config.projectId}:${config.serviceAccountEmail ?? ""}:${config.scope}`;
+function geminiCacheKey(config: GeminiOidcConfig, credentialSourceScope: string): string {
+  return `gemini:${credentialSourceScope}:${config.region}:${config.stsUrl}:${config.iamCredentialsUrl}:${config.oidcAudience}:${config.wifAudience}:${config.projectId}:${config.serviceAccountEmail ?? ""}:${config.scope}`;
 }
 
 export async function mintOpenAIOidcToken(
@@ -940,7 +1043,7 @@ export async function mintOpenAIOidcToken(
   const env = options.env ?? process.env;
   const fetchFn = options.fetchFn ?? fetch;
   const nowMs = options.nowMs ?? Date.now;
-  const cacheKey = openAICacheKey(config);
+  const cacheKey = openAICacheKey(config, resolveAwsCredentialSourceScope(env, options));
 
   return getOrMintCachedToken(
     cacheKey,
@@ -1011,7 +1114,7 @@ export async function mintAnthropicOidcToken(
   const env = options.env ?? process.env;
   const fetchFn = options.fetchFn ?? fetch;
   const nowMs = options.nowMs ?? Date.now;
-  const cacheKey = anthropicCacheKey(config);
+  const cacheKey = anthropicCacheKey(config, resolveAwsCredentialSourceScope(env, options));
 
   return getOrMintCachedToken(
     cacheKey,
@@ -1088,7 +1191,7 @@ export async function mintGeminiOidcToken(
   const env = options.env ?? process.env;
   const fetchFn = options.fetchFn ?? fetch;
   const nowMs = options.nowMs ?? Date.now;
-  const cacheKey = geminiCacheKey(config);
+  const cacheKey = geminiCacheKey(config, resolveAwsCredentialSourceScope(env, options));
 
   return getOrMintCachedToken(
     cacheKey,
@@ -1216,20 +1319,86 @@ export function createAnthropicOidcAccessTokenProvider(
   config: AnthropicOidcConfig,
   options: AwsOidcAuthRuntimeOptions = {},
 ): AccessTokenProvider {
-  const cacheKey = anthropicCacheKey(config);
+  const env = options.env ?? process.env;
+  const cacheKey = anthropicCacheKey(config, resolveAwsCredentialSourceScope(env, options));
+  let lastIssuedToken: string | null = null;
   return async (opts): Promise<AccessToken> => {
-    if (opts?.forceRefresh) {
+    if (opts?.forceRefresh && lastIssuedToken) {
+      invalidateCachedTokenIfMatching(cacheKey, lastIssuedToken);
+    } else if (opts?.forceRefresh) {
       providerTokenCache.delete(cacheKey);
     }
-    const cached = await mintAnthropicOidcToken(config, {
-      ...options,
-      forceRefresh: opts?.forceRefresh ?? false,
-    });
+    const cached = await mintAnthropicOidcToken(config, options);
+    lastIssuedToken = cached.token;
     return {
       token: cached.token,
       expiresAt: Math.floor(cached.expiresAtMs / 1_000),
     };
   };
+}
+
+function extractBearerTokenFromHeaders(headers: Headers): string | null {
+  const auth = headers.get("authorization");
+  if (!auth) return null;
+  const match = /^Bearer\s+(\S+)$/i.exec(auth.trim());
+  return match?.[1] ?? null;
+}
+
+/**
+ * Auth-only single 401 replay transport wrapper for `@anthropic-ai/sdk` WIF clients.
+ * Preserves `maxRetries: 0` (no generic 5xx/429/network retries for durable attempts)
+ * while still refreshing and replaying once when an Anthropic Bearer token is rejected with 401.
+ */
+export function createAnthropicOidcFetch(
+  config: AnthropicOidcConfig,
+  baseFetch: typeof fetch = fetch,
+  options: AwsOidcAuthRuntimeOptions & { onTokenUsed?: (token: string) => void } = {},
+): typeof fetch {
+  const env = options.env ?? process.env;
+  const cacheKey = anthropicCacheKey(config, resolveAwsCredentialSourceScope(env, options));
+  const authFetch = async (
+    input: Parameters<typeof fetch>[0],
+    init?: Parameters<typeof fetch>[1],
+  ): Promise<Response> => {
+    const canRetry = input instanceof Request
+      ? input.body === null || !input.bodyUsed
+      : isReplayableInitBody(init?.body);
+    const retryClone: Parameters<typeof fetch>[0] | null =
+      canRetry && input instanceof Request
+        ? (input.clone() as unknown as Parameters<typeof fetch>[0])
+        : null;
+
+    const initialHeaders = cloneRequestHeaders(input, init);
+    const initialToken = extractBearerTokenFromHeaders(initialHeaders);
+    if (initialToken) {
+      options.onTokenUsed?.(initialToken);
+    }
+
+    const firstResponse = await baseFetch(input, init);
+    if (firstResponse.status !== 401 || !canRetry) {
+      return firstResponse;
+    }
+
+    await firstResponse.body?.cancel().catch(() => undefined);
+    if (initialToken) {
+      invalidateCachedTokenIfMatching(cacheKey, initialToken);
+    } else {
+      providerTokenCache.delete(cacheKey);
+    }
+
+    const refreshed = await mintAnthropicOidcToken(config, options);
+    options.onTokenUsed?.(refreshed.token);
+    const secondInput = retryClone ?? input;
+    if (secondInput instanceof Request) {
+      const headers = cloneRequestHeaders(secondInput, init);
+      headers.set("Authorization", `Bearer ${refreshed.token}`);
+      const nextReq = new Request(secondInput, { ...init, headers });
+      return baseFetch(nextReq);
+    }
+    const headers = mergePlainHeaders(init?.headers, { Authorization: `Bearer ${refreshed.token}` });
+    return baseFetch(secondInput, { ...init, headers });
+  };
+  return authFetch as typeof fetch;
 }
 
 export async function resolveOpenAIAuthHeaders(
@@ -1369,6 +1538,25 @@ function stripSentinelQueryKey(urlString: string, sentinel: string): string {
   return urlString;
 }
 
+function assertCanonicalOpenAIDestination(input: Parameters<typeof fetch>[0]): void {
+  const rawUrl = typeof input === "string"
+    ? input
+    : input instanceof URL
+      ? input.toString()
+      : input.url;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new AwsOidcAuthError("Refusing OpenAI WIF request to unparseable destination URL");
+  }
+  if (parsed.protocol !== "https:" || parsed.hostname.toLowerCase() !== "api.openai.com") {
+    throw new AwsOidcAuthError(
+      "Refusing to send OpenAI WIF Bearer token to non-canonical OpenAI endpoint",
+    );
+  }
+}
+
 /**
  * Wraps `fetch` so every outgoing OpenAI request carries a fresh short-lived
  * AWS OIDC-exchanged Bearer token (with single 401 refresh retry).
@@ -1378,11 +1566,13 @@ export function createOpenAIOidcFetch(
   baseFetch: typeof fetch = fetch,
   options: AwsOidcAuthRuntimeOptions & { onTokenUsed?: (token: string) => void } = {},
 ): typeof fetch {
-  const cacheKey = openAICacheKey(config);
+  const env = options.env ?? process.env;
+  const cacheKey = openAICacheKey(config, resolveAwsCredentialSourceScope(env, options));
   const authFetch = async (
     input: Parameters<typeof fetch>[0],
     init?: Parameters<typeof fetch>[1],
   ): Promise<Response> => {
+    assertCanonicalOpenAIDestination(input);
     const canRetry = input instanceof Request
       ? input.body === null || !input.bodyUsed
       : isReplayableInitBody(init?.body);
@@ -1393,9 +1583,8 @@ export function createOpenAIOidcFetch(
 
     const sendWithToken = async (
       reqInput: Parameters<typeof fetch>[0],
-      forceRefresh: boolean,
     ): Promise<{ response: Response; token: string }> => {
-      const minted = await mintOpenAIOidcToken(config, { ...options, forceRefresh });
+      const minted = await mintOpenAIOidcToken(config, options);
       options.onTokenUsed?.(minted.token);
       if (reqInput instanceof Request) {
         const headers = cloneRequestHeaders(reqInput, init);
@@ -1410,7 +1599,7 @@ export function createOpenAIOidcFetch(
       };
     };
 
-    const first = await sendWithToken(input, false);
+    const first = await sendWithToken(input);
     if (first.response.status !== 401 || !canRetry) {
       return first.response;
     }
@@ -1418,7 +1607,7 @@ export function createOpenAIOidcFetch(
     await first.response.body?.cancel().catch(() => undefined);
     invalidateCachedTokenIfMatching(cacheKey, first.token);
     const secondInput = retryClone ?? input;
-    const second = await sendWithToken(secondInput, true);
+    const second = await sendWithToken(secondInput);
     return second.response;
   };
   return authFetch as typeof fetch;
@@ -1434,7 +1623,8 @@ export function createGeminiOidcFetch(
   baseFetch: typeof fetch = fetch,
   options: AwsOidcAuthRuntimeOptions & { onTokenUsed?: (token: string) => void } = {},
 ): typeof fetch {
-  const cacheKey = geminiCacheKey(config);
+  const env = options.env ?? process.env;
+  const cacheKey = geminiCacheKey(config, resolveAwsCredentialSourceScope(env, options));
   const authFetch = async (
     input: Parameters<typeof fetch>[0],
     init?: Parameters<typeof fetch>[1],
@@ -1449,9 +1639,8 @@ export function createGeminiOidcFetch(
 
     const sendWithToken = async (
       reqInput: Parameters<typeof fetch>[0],
-      forceRefresh: boolean,
     ): Promise<{ response: Response; token: string }> => {
-      const minted = await mintGeminiOidcToken(config, { ...options, forceRefresh });
+      const minted = await mintGeminiOidcToken(config, options);
       options.onTokenUsed?.(minted.token);
 
       if (reqInput instanceof Request) {
@@ -1487,7 +1676,7 @@ export function createGeminiOidcFetch(
       };
     };
 
-    const first = await sendWithToken(input, false);
+    const first = await sendWithToken(input);
     if (first.response.status !== 401 || !canRetry) {
       return first.response;
     }
@@ -1495,7 +1684,7 @@ export function createGeminiOidcFetch(
     await first.response.body?.cancel().catch(() => undefined);
     invalidateCachedTokenIfMatching(cacheKey, first.token);
     const secondInput = retryClone ?? input;
-    const second = await sendWithToken(secondInput, true);
+    const second = await sendWithToken(secondInput);
     return second.response;
   };
   return authFetch as typeof fetch;
