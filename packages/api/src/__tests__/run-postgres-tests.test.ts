@@ -108,12 +108,13 @@ describe("PostgreSQL test runner library", () => {
     expect(overrideBudget).toEqual(defaultBudget);
     expect(defaultBudget.connectionsPerShard).toBe(MAX_SHARD_POOL_MAX + 2);
     expect(defaultBudget.connectionSlots).toBe(10);
-    expect(defaultBudget.maxClusterSlots).toBe(10);
+    expect(defaultBudget.cpuSlots).toBe(8);
+    expect(defaultBudget.maxClusterSlots).toBe(8);
 
-    // 400 connections on 18 CPUs -> capped by CPU slots (15)
+    // 400 connections on 18 CPUs -> capped by CPU slots (8) to avoid multi-worktree thrashing
     const wide = resolveClusterSlotBudget({ maxConnections: 400, effectivePoolMax: 6, cpuCount: 18 });
     expect(wide.connectionSlots).toBeGreaterThan(wide.cpuSlots);
-    expect(wide.maxClusterSlots).toBe(15);
+    expect(wide.maxClusterSlots).toBe(8);
 
     // Undersized cluster that cannot safely fit even 1 shard must fail closed.
     expect(() =>
@@ -185,7 +186,8 @@ describe("PostgreSQL test runner library", () => {
     });
     expect(() => parseRunnerArgs(["--max-concurrency=4"])).toThrow(/serially/);
     expect(() => parseRunnerArgs(["--parallel"])).toThrow(/serially/);
-    expect(resolveDefaultShardCount({}, 18)).toBe(12);
+    expect(resolveDefaultShardCount({}, 18)).toBe(8);
+    expect(resolveDefaultShardCount({}, 8)).toBe(4);
     expect(resolveDefaultShardCount({}, 4)).toBe(4);
     expect(resolveDefaultShardCount({ POSTGRES_TEST_SHARDS: "6" }, 18)).toBe(6);
   });

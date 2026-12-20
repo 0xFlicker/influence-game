@@ -39,6 +39,8 @@ export const HEAVY_FILE_WEIGHTS: Record<string, number> = {
   "src/__tests__/werewolf-house-audio.test.ts": 70_000,
   "src/__tests__/puzzler-feedback.test.ts": 50_000,
   "src/__tests__/puzzler-authoring.test.ts": 50_000,
+  "src/__tests__/puzzler-publication.test.ts": 55_000,
+  "src/__tests__/puzzler-audio-studio.test.ts": 55_000,
   "src/__tests__/public-game-projections.test.ts": 45_000,
   "src/__tests__/owner-learning-worker.test.ts": 45_000,
   "src/__tests__/postgame-media.test.ts": 35_000,
@@ -123,7 +125,7 @@ export function resolveDefaultShardCount(
     }
     return parsed;
   }
-  return Math.min(12, Math.max(4, Math.floor((cpuCount * 2) / 3)));
+  return Math.min(8, Math.max(4, Math.floor(cpuCount / 2)));
 }
 
 export function resolveEffectivePoolMax(env: NodeJS.ProcessEnv = process.env): number {
@@ -171,7 +173,9 @@ export function resolveClusterSlotBudget(params: {
     );
   }
   const cpus = params.cpuCount ?? (typeof availableParallelism === "function" ? availableParallelism() : 4);
-  const cpuSlots = Math.max(4, Math.floor(cpus * 0.85));
+  // Cap cluster-wide CPU slots at 8 (50% of cores) so concurrent worktree runs
+  // share CPU cleanly via advisory locks without saturating CPU-bound QuickJS/TS tests.
+  const cpuSlots = Math.min(8, Math.max(4, Math.floor(cpus * 0.5)));
   return {
     reservedConnections,
     connectionsPerShard,

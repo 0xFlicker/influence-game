@@ -53,9 +53,10 @@ function createFixtureRepo() {
   const runHook = (
     stdin: string,
     extraEnv: Record<string, string> = {},
+    hookArgs: string[] = ["origin", "https://example.invalid/repo.git"],
   ) => {
     writeFileSync(logFile, "");
-    const result = spawnSync("bash", [hookPath, "origin", "https://example.invalid/repo.git"], {
+    const result = spawnSync("bash", [hookPath, ...hookArgs], {
       cwd: root,
       input: stdin,
       env: {
@@ -258,5 +259,25 @@ test("pre-push PostgreSQL probe accepts IPv6 loopback URLs", async () => {
   } finally {
     fixture.cleanup();
     await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+  }
+});
+
+test("pre-push --verify-head warms the cache so a subsequent push skips re-running checks", () => {
+  const fixture = createFixtureRepo();
+  try {
+    fixture.git("checkout", "-b", "feat");
+    const apiOid = fixture.commitFile("packages/api/src/warm.ts", "export const warm = true;\n");
+
+    const warmed = fixture.runHook("", {}, ["--verify-head"]);
+    expect(warmed.result.status).toBe(0);
+    expect(warmed.calls).toContain("run typecheck|GIT_DIR=");
+    expect(warmed.calls).toContain("run test:postgres|GIT_DIR=");
+
+    // Subsequent push of the same commit hits the cache immediately with zero test runs.
+    const pushed = fixture.runHook(`refs/heads/feat ${apiOid} refs/heads/feat ${fixture.baseOid}\n`);
+    expect(pushed.result.status).toBe(0);
+    expect(pushed.calls).toEqual([]);
+  } finally {
+    fixture.cleanup();
   }
 });
