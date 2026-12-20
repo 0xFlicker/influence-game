@@ -2151,13 +2151,23 @@ export async function runAudioTrack(
     }
 
     await db.transaction(async tx => {
+      let lockedGameStatus: string | undefined;
+      if (track.mode === "backfill" && track.predecessorId) {
+        // Acquire the game row lock BEFORE locking tracks (fence) to preserve the global
+        // games -> game_audio_tracks lock order shared with queue/retry admission.
+        const [game] = await tx
+          .select({ status: schema.games.status })
+          .from(schema.games)
+          .where(eq(schema.games.id, track.gameId))
+          .for("update");
+        lockedGameStatus = game?.status;
+      }
       await fence(tx);
       const [missing] = await tx.select({ id: clips.id }).from(clips).where(and(eq(clips.trackId, track.id), sql`${clips.activeVersionId} IS NULL`)).limit(1);
       if (missing) throw new Error("Audio track still has missing clips");
       if (track.mode === "backfill" && track.predecessorId) {
-        const [game] = await tx.select({ status: schema.games.status }).from(schema.games).where(eq(schema.games.id, track.gameId)).for("update");
         const [prior] = await tx.select().from(tracks).where(and(eq(tracks.gameId, track.gameId), eq(tracks.active, true))).for("update");
-        if (game?.status !== "completed" || prior?.id !== track.predecessorId) throw new AudioTrackConflict("Audio refresh predecessor changed");
+        if (lockedGameStatus !== "completed" || prior?.id !== track.predecessorId) throw new AudioTrackConflict("Audio refresh predecessor changed");
         await tx.update(tracks).set({ active: false, updatedAt: new Date() }).where(eq(tracks.id, prior.id));
       }
       await tx.update(tracks).set({ status: "ready", active: true, readyEventSequence: track.throughEventSequence, geminiBatchState: null, retryAfterAt: null, leaseId: null, leaseExpiresAt: null, updatedAt: new Date(), error: null }).where(guard);

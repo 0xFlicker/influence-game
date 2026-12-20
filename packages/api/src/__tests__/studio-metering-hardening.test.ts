@@ -3222,12 +3222,18 @@ describe("Pass A metering, render retry, sparse audio, and retake hardening", ()
   test("PR #583 R2 Finding 2 & F-004: readProductionTasks hydrates settled billedMillicredits from real settleCreditHold ledger rows (min-billable, exempt admin_telemetry, capped multi-settlement, unsettled)", async () => {
     const { gameId } = await seedCompletedInfluenceGame(db, "tasks-ledger-billing");
     const makeJob = async (requestKey: string, state: "succeeded" | "rendering", costMicrousd: number) => {
+      const selectionDigest = createHash("sha256").update(requestKey).digest("hex");
       const job = await createRenderJob(db, {
         gameId,
         userId: "producer-user",
         requestKey,
         rendererDigest: WORKER_DIGEST,
-        input: { version: 1, workload: "studio-export", selectionHash: `sel-${requestKey}`, files: [] },
+        input: {
+          version: 1,
+          workload: "studio-export",
+          selectionHash: `sha256:${selectionDigest}`,
+          files: [{ path: "manifest.json", sha256: "d".repeat(64), byteLength: 2 }],
+        },
       });
       await db
         .update(schema.renderJobs)
@@ -3423,6 +3429,8 @@ describe("Pass A metering, render retry, sparse audio, and retake hardening", ()
         .set({
           status: "ready",
           currentReadyRenderVersion: 1,
+          currentReadyDurationMs: 15_800,
+          currentReadyPublishedAt: new Date().toISOString(),
           currentReadyArtifactMetadata: {
             preview: {
               title: "House Highlights",
@@ -3484,12 +3492,25 @@ describe("Pass A metering, render retry, sparse audio, and retake hardening", ()
         .where(eq(schema.creditHolds.id, openHold!.id));
       expect(settledHold?.state).toBe("captured");
 
+      const trailerLedger = await db
+        .select()
+        .from(schema.creditLedgerEntries)
+        .where(
+          and(
+            eq(schema.creditLedgerEntries.operationKind, "render_trailer"),
+            eq(schema.creditLedgerEntries.targetId, admitted.id),
+          ),
+        );
+      expect(trailerLedger).toHaveLength(1);
+      expect(trailerLedger[0]?.entryType).toBe("debit");
+      expect(trailerLedger[0]?.billedMillicredits).toBeGreaterThan(0);
+
       const [acctAfter] = await db
         .select()
         .from(schema.creditAccounts)
         .where(eq(schema.creditAccounts.userId, "producer-user"));
       expect(acctAfter?.heldMillicredits).toBe(0);
-      expect(acctAfter!.grantMillicredits).toBeLessThan(200_000);
+      expect(acctAfter!.grantMillicredits).toBe(200_000 - trailerLedger[0]!.billedMillicredits);
     } finally {
       if (prevDigest === undefined) delete process.env.RENDER_JOB_WORKER_DIGEST;
       else process.env.RENDER_JOB_WORKER_DIGEST = prevDigest;

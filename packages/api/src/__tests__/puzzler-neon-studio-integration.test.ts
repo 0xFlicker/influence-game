@@ -47,6 +47,7 @@ import {
 } from "../services/payload-storage.js";
 import { freezeProductionSelection } from "../services/production-export-selection.js";
 import { createRenderJob } from "../services/render-jobs.js";
+import { setRenderObjectStorageForTests } from "../services/render-object-storage.js";
 import { parseProductionLibraryQuery, readProductionLibrary } from "../services/production-library.js";
 import type { PuzzlerSceneSource } from "../services/puzzler/scene-source.js";
 import { insertGame } from "./durable-run-test-utils.js";
@@ -1127,8 +1128,14 @@ describe("Puzzler × Neon Producer Studio integration", () => {
       version: 1,
       workload: "studio-export",
       selectionHash: descriptor.hash,
-      files: [],
+      files: [{ path: "manifest.json", sha256: "d".repeat(64), byteLength: 2 }],
     };
+    setRenderObjectStorageForTests({
+      upload: async () => ({ url: "https://storage.example.test/upload", headers: {} }),
+      download: async () => "https://storage.example.test/download",
+      verify: async () => {},
+    });
+    try {
 
     // 1. Zero-balance manage_competitions-only user MUST receive 402 with zero DB rows created.
     const unfundedRes = await apiRequest(`/api/admin/production/games/${fixture.puzzlerGameId}/renders`, {
@@ -1232,5 +1239,8 @@ describe("Puzzler × Neon Producer Studio integration", () => {
       .from(schema.renderJobs)
       .where(eq(schema.renderJobs.id, unheldLegacy.id));
     expect(stillUploading?.state).toBe("uploading_inputs");
+    } finally {
+      setRenderObjectStorageForTests(undefined);
+    }
   });
 });
