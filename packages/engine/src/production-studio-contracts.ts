@@ -655,12 +655,22 @@ export interface StudioMediaEnqueueSkippedSceneItem {
   reason: string;
 }
 
+export type StudioMediaEnqueueAudioErrorCode = "insufficient_credits" | "account_paused" | "conflict";
+
+export interface StudioMediaEnqueueAudioError {
+  code: StudioMediaEnqueueAudioErrorCode;
+  message: string;
+  availableMillicredits?: number;
+  requiredMillicredits?: number;
+}
+
 export interface StudioMediaEnqueueResponse {
   queuedVisualJobs: StudioMediaEnqueueVisualJobItem[];
   skippedVisualScenes: StudioMediaEnqueueSkippedSceneItem[];
   audioTrackId: string | null;
   audioCoverage: StudioAudioCoverage | null;
   audioQueuedClipCount: number;
+  audioError?: StudioMediaEnqueueAudioError;
   sessionSpend?: StudioSessionSpendSummary;
 }
 
@@ -1001,7 +1011,7 @@ export function decodeStudioMediaEnqueueResponse(value: unknown): StudioMediaEnq
   const record = plainRecord(value, "Studio media enqueue response");
   assertAllowedKeys(
     record,
-    ["queuedVisualJobs", "skippedVisualScenes", "audioTrackId", "audioCoverage", "audioQueuedClipCount", "sessionSpend"],
+    ["queuedVisualJobs", "skippedVisualScenes", "audioTrackId", "audioCoverage", "audioQueuedClipCount", "audioError", "sessionSpend"],
     ["queuedVisualJobs", "skippedVisualScenes", "audioTrackId", "audioCoverage", "audioQueuedClipCount"],
     "Studio media enqueue response",
   );
@@ -1032,6 +1042,33 @@ export function decodeStudioMediaEnqueueResponse(value: unknown): StudioMediaEnq
   const audioTrackId = record.audioTrackId === null ? null : boundedString(record.audioTrackId, "media enqueue audioTrackId", 256);
   const audioCoverage = record.audioCoverage === null ? null : decodeAudioCoverage(record.audioCoverage, "media enqueue audioCoverage");
   const audioQueuedClipCount = nonNegativeInt(record.audioQueuedClipCount, "media enqueue audioQueuedClipCount");
+  let audioError: StudioMediaEnqueueAudioError | undefined;
+  if (record.audioError !== undefined) {
+    const err = plainRecord(record.audioError, "media enqueue audioError");
+    assertAllowedKeys(
+      err,
+      ["code", "message", "availableMillicredits", "requiredMillicredits"],
+      ["code", "message"],
+      "media enqueue audioError",
+    );
+    if (err.code !== "insufficient_credits" && err.code !== "account_paused" && err.code !== "conflict") {
+      throw new Error("Invalid media enqueue audioError code");
+    }
+    const availableMillicredits =
+      err.availableMillicredits !== undefined
+        ? nonNegativeInt(err.availableMillicredits, "media enqueue audioError availableMillicredits")
+        : undefined;
+    const requiredMillicredits =
+      err.requiredMillicredits !== undefined
+        ? nonNegativeInt(err.requiredMillicredits, "media enqueue audioError requiredMillicredits")
+        : undefined;
+    audioError = {
+      code: err.code,
+      message: boundedString(err.message, "media enqueue audioError message", 500),
+      ...(availableMillicredits !== undefined ? { availableMillicredits } : {}),
+      ...(requiredMillicredits !== undefined ? { requiredMillicredits } : {}),
+    };
+  }
   const sessionSpend = record.sessionSpend !== undefined ? decodeStudioSessionSpendSummary(record.sessionSpend) : undefined;
   return {
     queuedVisualJobs,
@@ -1039,6 +1076,7 @@ export function decodeStudioMediaEnqueueResponse(value: unknown): StudioMediaEnq
     audioTrackId,
     audioCoverage,
     audioQueuedClipCount,
+    ...(audioError !== undefined ? { audioError } : {}),
     ...(sessionSpend !== undefined ? { sessionSpend } : {}),
   };
 }

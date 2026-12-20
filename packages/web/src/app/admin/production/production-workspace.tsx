@@ -1878,10 +1878,13 @@ function MomentWorkspace({
       result.skippedVisualScenes.length > 0
         ? ` (${result.skippedVisualScenes.length} skipped)`
         : "";
+    const audioWarning = result.audioError
+      ? ` Voice audio was not queued: ${result.audioError.message}`
+      : "";
     setNotice(
       parts.length > 0
-        ? `Queued ${parts.join(" and ")}${skippedNote}. Tracking live in Task Queue.`
-        : `Media generation processed${skippedNote}. Check Task Queue for status.`,
+        ? `Queued ${parts.join(" and ")}${skippedNote}.${audioWarning} Tracking live in Task Queue.`
+        : `Media generation processed${skippedNote}.${audioWarning} Check Task Queue for status.`,
     );
   }
 

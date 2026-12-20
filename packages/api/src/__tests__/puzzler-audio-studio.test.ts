@@ -1131,6 +1131,10 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
       .update(schema.visualRenderOperations)
       .set({ createdAt: pastT2 })
       .where(eq(schema.visualRenderOperations.id, opId2));
+    await db
+      .update(schema.visualRenderAttempts)
+      .set({ createdAt: pastT2, finishedAt: pastT2 })
+      .where(eq(schema.visualRenderAttempts.operationId, opId2));
     const s1Past = { ...s1.snapshot, publicationCutoff: pastS1Cutoff };
     expect(s2Time.length).toBeGreaterThan(0);
 
@@ -1213,6 +1217,76 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
     expect(pinnedLocalAssetRes.status).toBe(200);
     const pinnedLocalAssetBytes = Buffer.from(await pinnedLocalAssetRes.arrayBuffer());
     expect(pinnedLocalAssetBytes).toEqual(regenBytes2);
+
+    // PR #583 Finding 3: An in-flight room regeneration started BEFORE a snapshot's publicationCutoff
+    // (operation.createdAt <= publicationCutoff) that completes AFTER publicationCutoff
+    // (attempt.finishedAt > publicationCutoff) MUST NOT leak into that earlier snapshot or drift its sourceHash.
+    const inFlightStartedAt = new Date(Date.parse(s2.snapshot.publicationCutoff) - 2_000).toISOString();
+    const inFlightFinishedAt = new Date(Date.parse(s2.snapshot.publicationCutoff) + 3_000).toISOString();
+    const regenBytesInFlight = Buffer.concat([PNG_PIXEL, Buffer.from("regen-in-flight-finished-after-s2")]);
+    const regenHexInFlight = byteDigest(regenBytesInFlight).slice("sha256:".length);
+    const opIdInFlight = `op-regen-inflight-${randomUUID().slice(0, 8)}`;
+    await db.insert(schema.visualRenderOperations).values({
+      id: opIdInFlight,
+      userId: "producer-user",
+      operationKey: `puzzler-room-regen:${fixture.versionDigest}:main_arena:inflight`,
+      inputHash: "5".repeat(64),
+      generation: 1,
+      createdAt: inFlightStartedAt,
+    });
+    await db.insert(schema.visualRenderAttempts).values({
+      id: `att-regen-inflight-${randomUUID().slice(0, 8)}`,
+      operationId: opIdInFlight,
+      generation: 1,
+      provider: "openai",
+      model: "gpt-image-1.5",
+      requestHash: "6".repeat(64),
+      receipt: {
+        provider: "openai",
+        model: "gpt-image-1.5",
+        requestHash: "6".repeat(64),
+        requestId: "req-regen-inflight",
+        status: 200,
+        elapsedMs: 5_000,
+        usage: null,
+        chargeUncertain: false,
+      },
+      image: await storeBinary(regenBytesInFlight),
+      imageHash: regenHexInFlight,
+      createdAt: inFlightStartedAt,
+      finishedAt: inFlightFinishedAt,
+    });
+
+    // Re-validating snapshot S2 MUST succeed with its original sourceHash and still serve regenBytes2!
+    const s2Revalidated = await readPuzzlerProductionSource(db, fixture.gameId, {
+      audience: "omniscient",
+      thinking: true,
+      snapshot: s2.snapshot,
+    });
+    expect(s2Revalidated.snapshot.sourceHash).toBe(s2.snapshot.sourceHash);
+    expect(s2Revalidated.puzzlerSource.assets[0]?.sha256).toBe(byteDigest(regenBytes2));
+    const s2MediaAfterInFlight = await readPuzzlerProductionMedia(db, fixture.gameId, "main_arena", {
+      snapshot: s2.snapshot,
+    });
+    expect(Buffer.from(s2MediaAfterInFlight.bytes)).toEqual(regenBytes2);
+
+    // Once finishedAt is in the past relative to a fresh snapshot, the new read sees regenBytesInFlight,
+    // while pinned S2 STILL returns regenBytes2.
+    const pastInFlightFinish = new Date(Date.now() - 1_000).toISOString();
+    const s2EarlierCutoff = new Date(Date.now() - 5_000).toISOString();
+    await db
+      .update(schema.visualRenderAttempts)
+      .set({ finishedAt: pastInFlightFinish })
+      .where(eq(schema.visualRenderAttempts.operationId, opIdInFlight));
+    const s3 = await readPuzzlerProductionSource(db, fixture.gameId, {
+      audience: "omniscient",
+      thinking: true,
+    });
+    expect(s3.puzzlerSource.assets[0]?.sha256).toBe(byteDigest(regenBytesInFlight));
+    const s2StillPinned = await readPuzzlerProductionMedia(db, fixture.gameId, "main_arena", {
+      snapshot: { ...s2.snapshot, publicationCutoff: s2EarlierCutoff },
+    });
+    expect(Buffer.from(s2StillPinned.bytes)).toEqual(regenBytes2);
     expect(byteDigest(pinnedLocalAssetBytes)).toBe(localSourceBody.assets[0]!.sha256);
     expect(pinnedLocalAssetBytes.byteLength).toBe(localSourceBody.assets[0]!.byteLength);
 

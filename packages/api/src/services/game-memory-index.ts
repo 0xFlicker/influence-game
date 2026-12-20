@@ -71,6 +71,8 @@ export function createHouseGameMemoryEmbedder(params: {
   env?: NodeJS.ProcessEnv;
   apiKey?: string;
   client?: GeminiMemoryEmbedderOptions["client"];
+  /** Optional caller-supplied pre-dispatch admission guard (e.g. durable match soft budget / execution window). */
+  beforeDispatch?: (intent: MemoryEmbeddingDispatchIntent) => void | Promise<void>;
 }): GeminiMemoryEmbedder {
   const coordinateKey = params.coordinateKey ?? `instance:${randomUUID()}`;
   const env = params.env ?? process.env;
@@ -111,6 +113,9 @@ export function createHouseGameMemoryEmbedder(params: {
     ...(effectiveApiKey !== undefined && { apiKey: effectiveApiKey }),
     ...(params.client !== undefined && { client: params.client }),
     beforeDispatch: async (intent: MemoryEmbeddingDispatchIntent) => {
+      if (params.beforeDispatch) {
+        await params.beforeDispatch(intent);
+      }
       const { attemptId } = computeCallIds(intent.task, intent.ordinal);
       const localHold = await reserveLocalTaskEmbedding({
         id: attemptId,

@@ -90,6 +90,10 @@ export interface AudioClipRetakeJobPayload {
   autoActivate: boolean;
 }
 
+function isPublishableRetakeTrack(track: typeof tracks.$inferSelect): boolean {
+  return track.active && (track.mode === "live" || track.status === "ready" || track.coverage === "partial");
+}
+
 function mapDbRetakeStatus(status: typeof retakeJobs.$inferSelect.status): AudioRetakeJobStatus {
   if (status === "ready") return "succeeded";
   return status;
@@ -450,8 +454,9 @@ export async function enqueueAudioClipRetake(
       .where(eq(tracks.gameId, game.id))
       .orderBy(desc(tracks.active), desc(tracks.createdAt)),
   ]);
-  const activeTrack = existingTracks.find(track => track.active) ?? existingTracks[0] ?? null;
-  const voices = activeTrack ? await readJson(activeTrack.voices) : await previewGameVoices(db, game.id);
+  const publishableTrack = existingTracks.find(isPublishableRetakeTrack) ?? null;
+  const voiceSourceTrack = publishableTrack ?? existingTracks.find(track => track.active) ?? existingTracks[0] ?? null;
+  const voices = voiceSourceTrack ? await readJson(voiceSourceTrack.voices) : await previewGameVoices(db, game.id);
 
   const effectiveVoiceOverride = request.voiceId ?? request.direction?.voiceId;
   const resolvedItems: Array<{
@@ -535,7 +540,7 @@ export async function enqueueAudioClipRetake(
   const storedValues = await storeFields(
     {
       gameId: game.id,
-      trackId: activeTrack?.id ?? null,
+      trackId: publishableTrack?.id ?? null,
       operatorId,
       requestId: request.requestId,
       studioSessionId: options.studioSessionId ?? null,
@@ -768,16 +773,20 @@ async function ensureRetakeTrackAndVoices(
     .from(tracks)
     .where(eq(tracks.gameId, gameId))
     .orderBy(desc(tracks.active), desc(tracks.createdAt));
-  const current = existing.find(row => row.active) ?? existing[0] ?? null;
+  const current = existing.find(isPublishableRetakeTrack) ?? null;
   if (current) {
     const voices = await readJson(current.voices);
-    if (!current.manifest) {
+    const needsManifestRefresh =
+      !current.manifest
+      || (current.coverage === "partial" && current.throughEventSequence < source.throughEventSequence);
+    if (needsManifestRefresh) {
       const manifest = await storeJson(source);
       await db
         .update(tracks)
         .set({
           manifest,
           throughEventSequence: source.throughEventSequence,
+          ...(current.coverage === "partial" ? { readyEventSequence: source.throughEventSequence } : {}),
           updatedAt: new Date(),
         })
         .where(eq(tracks.id, current.id));
@@ -785,18 +794,34 @@ async function ensureRetakeTrackAndVoices(
     return { trackId: current.id, voices };
   }
 
-  const voices = await previewGameVoices(db, gameId);
+  // Preserve frozen voices from any existing (e.g. failed inactive full backfill) track so
+  // speaker identities remain consistent while creating a publishable active partial track.
+  const voiceSource = existing[0] ?? null;
+  const voices = voiceSource ? await readJson(voiceSource.voices) : await previewGameVoices(db, gameId);
   const [voicesPayload, manifestPayload] = await Promise.all([storeJson(voices), storeJson(source)]);
-  const trackId = await db.transaction(async tx => {
+  const created = await db.transaction(async tx => {
     await tx.select({ id: schema.games.id }).from(schema.games).where(eq(schema.games.id, gameId)).for("update");
-    const [raceTrack] = await tx
-      .select({ id: tracks.id })
+    const [raceActive] = await tx
+      .select()
       .from(tracks)
-      .where(eq(tracks.gameId, gameId))
-      .orderBy(desc(tracks.active), desc(tracks.createdAt))
+      .where(and(eq(tracks.gameId, gameId), eq(tracks.active, true)))
       .limit(1);
-    if (raceTrack) return raceTrack.id;
-    await persistGameVoiceDefaults(tx, gameId, voices);
+    if (raceActive) {
+      if (isPublishableRetakeTrack(raceActive)) {
+        return { trackId: raceActive.id, raceVoices: raceActive.voices, needsManifest: !raceActive.manifest };
+      }
+      if (raceActive.status === "failed") {
+        await tx
+          .update(tracks)
+          .set({ active: false, updatedAt: new Date() })
+          .where(eq(tracks.id, raceActive.id));
+      } else {
+        throw new AudioTrackConflict("An audio generation track is currently running for this game");
+      }
+    }
+    if (existing.length === 0) {
+      await persistGameVoiceDefaults(tx, gameId, voices);
+    }
     const [inserted] = await tx
       .insert(tracks)
       .values({
@@ -814,9 +839,22 @@ async function ensureRetakeTrackAndVoices(
         createdById: operatorId,
       })
       .returning({ id: tracks.id });
-    return inserted!.id;
+    return { trackId: inserted!.id, raceVoices: null, needsManifest: false };
   });
-  return { trackId, voices };
+  if (created.raceVoices) {
+    if (created.needsManifest) {
+      await db
+        .update(tracks)
+        .set({
+          manifest: manifestPayload,
+          throughEventSequence: source.throughEventSequence,
+          updatedAt: new Date(),
+        })
+        .where(eq(tracks.id, created.trackId));
+    }
+    return { trackId: created.trackId, voices: await readJson(created.raceVoices) };
+  }
+  return { trackId: created.trackId, voices };
 }
 
 /**
@@ -989,18 +1027,126 @@ export async function runAudioClipRetakeJob(
 
       // Count prior dispatched attempts by stable (job.id, line.momentId) across track replacements,
       // and combine with the item's durable checkpointed counter so active-track replacement never
-      // resets the per-clip attempt allowance.
-      const dbConsumedAttempts = await db.transaction(async tx => {
+      // resets the per-clip attempt allowance. Also check for an already-committed succeeded attempt
+      // and its retained version so recovery never re-synthesizes or falsely fails a completed clip.
+      const priorAttemptState = await db.transaction(async tx => {
         await fence(tx);
         const [agg] = await tx
           .select({ count: sql<number>`COUNT(*)::int` })
           .from(attempts)
           .innerJoin(clips, eq(clips.id, attempts.clipId))
           .where(and(eq(attempts.leaseId, job.id), eq(clips.momentId, line.momentId)));
-        return agg?.count ?? 0;
+        const [succeededAttempt] = await tx
+          .select({
+            attemptId: attempts.id,
+            clipId: attempts.clipId,
+            costMicrousd: attempts.costMicrousd,
+            responseAudio: attempts.responseAudio,
+          })
+          .from(attempts)
+          .innerJoin(clips, eq(clips.id, attempts.clipId))
+          .where(
+            and(
+              eq(attempts.leaseId, job.id),
+              eq(clips.momentId, line.momentId),
+              eq(attempts.status, "succeeded"),
+            ),
+          )
+          .orderBy(desc(attempts.createdAt), desc(attempts.id))
+          .limit(1);
+        let recoveredVersion: typeof versions.$inferSelect | null = null;
+        if (succeededAttempt) {
+          const candidateVersions = await tx
+            .select()
+            .from(versions)
+            .where(and(eq(versions.clipId, succeededAttempt.clipId), eq(versions.recipeHash, directedRecipeHash)))
+            .orderBy(desc(versions.createdAt), desc(versions.id))
+            .limit(10);
+          recoveredVersion =
+            (succeededAttempt.responseAudio
+              ? candidateVersions.find(v => v.audio.sha256 === succeededAttempt.responseAudio?.sha256)
+              : undefined)
+            ?? candidateVersions[0]
+            ?? null;
+        }
+        return {
+          dbConsumedAttempts: agg?.count ?? 0,
+          succeededAttempt: succeededAttempt ?? null,
+          recoveredVersion,
+        };
       });
-      const priorConsumedAttempts = Math.max(item.attemptsConsumed ?? 0, dbConsumedAttempts);
+      const priorConsumedAttempts = Math.max(item.attemptsConsumed ?? 0, priorAttemptState.dbConsumedAttempts);
       item.attemptsConsumed = priorConsumedAttempts;
+
+      if (priorAttemptState.succeededAttempt && priorAttemptState.recoveredVersion) {
+        const recovered = priorAttemptState.recoveredVersion;
+        const reuseSameClip = priorAttemptState.succeededAttempt.clipId === clipId;
+        const recoveredVersionId = reuseSameClip ? recovered.id : randomUUID();
+        const recoveredCostMicrousd =
+          priorAttemptState.succeededAttempt.costMicrousd ?? recovered.costMicrousd ?? undefined;
+        const recoveredItem: AudioClipRetakeItemState = {
+          ...item,
+          status: "ready",
+          clipId,
+          versionId: recoveredVersionId,
+          ...(recoveredCostMicrousd !== undefined ? { costMicrousd: recoveredCostMicrousd } : {}),
+          attemptsConsumed: priorConsumedAttempts,
+        };
+        const recoveredPayload: AudioClipRetakeJobPayload = {
+          ...payload,
+          items: payload.items.map((entry, idx) => (idx === index ? recoveredItem : entry)),
+        };
+        const checkpointPayload = await storeJson(recoveredPayload as unknown as Record<string, unknown>);
+        await db.transaction(async tx => {
+          await fence(tx);
+          if (!reuseSameClip) {
+            await tx.insert(versions).values({
+              id: recoveredVersionId,
+              clipId,
+              recipeHash: recovered.recipeHash,
+              recipe: recovered.recipe ?? directedRecipeObject,
+              directionMeta: recovered.directionMeta,
+              costMicrousd: 0,
+              unpriced: recovered.unpriced,
+              audio: recovered.audio,
+              durationMs: recovered.durationMs,
+              contentType: recovered.contentType,
+            });
+          }
+          if (payload.autoActivate) {
+            await tx
+              .update(clips)
+              .set({
+                activeVersionId: recoveredVersionId,
+                status: "ready",
+                error: null,
+              })
+              .where(eq(clips.id, clipId));
+            await tx
+              .update(tracks)
+              .set({ updatedAt: new Date() })
+              .where(eq(tracks.id, trackId));
+          }
+          const [agg] = await tx
+            .select({ totalCost: sql<string | null>`SUM(${attempts.costMicrousd})::bigint` })
+            .from(attempts)
+            .where(eq(attempts.leaseId, job.id));
+          await tx
+            .update(retakeJobs)
+            .set({
+              completedCount: completedCount + 1,
+              failedCount,
+              costMicrousd: agg?.totalCost !== null && agg?.totalCost !== undefined ? Number(agg.totalCost) : null,
+              requestPayload: checkpointPayload,
+              updatedAt: new Date(),
+            })
+            .where(guard);
+        });
+        payload.items[index] = recoveredItem;
+        completedCount++;
+        if (payload.autoActivate) activatedAny = true;
+        continue;
+      }
 
       let clipDone = false;
       let clipError: string | null =
@@ -1142,6 +1288,23 @@ export async function runAudioClipRetakeJob(
         }
 
         if (!result.bytes.byteLength) {
+          const invalidEvidence = await storeJson({
+            retakeJobId: job.id,
+            failure: "Empty audio provider artifact",
+          });
+          item.attemptsConsumed = attempt + 1;
+          await db.transaction(async tx => {
+            await fence(tx);
+            await tx
+              .update(attempts)
+              .set({
+                status: "failed",
+                billableCharacters: characters,
+                costMicrousd: estimateAudioAttemptCostMicrousd(characters, effectiveVoice.provider, attemptTier),
+                evidence: invalidEvidence,
+              })
+              .where(eq(attempts.id, attemptId));
+          });
           clipError = "Empty audio provider artifact";
           break;
         }
@@ -1150,6 +1313,23 @@ export async function runAudioClipRetakeJob(
         const evidence = await storeJson(result.evidence);
         const durationMs = result.durationMs ?? (await measureAudio(result.bytes));
         if (!Number.isFinite(durationMs) || durationMs <= 0) {
+          const invalidEvidence = await storeJson({
+            retakeJobId: job.id,
+            failure: "Invalid audio provider duration",
+          });
+          item.attemptsConsumed = attempt + 1;
+          await db.transaction(async tx => {
+            await fence(tx);
+            await tx
+              .update(attempts)
+              .set({
+                status: "failed",
+                billableCharacters: characters,
+                costMicrousd: estimateAudioAttemptCostMicrousd(characters, effectiveVoice.provider, attemptTier),
+                evidence: invalidEvidence,
+              })
+              .where(eq(attempts.id, attemptId));
+          });
           clipError = "Invalid audio provider duration";
           break;
         }
@@ -1175,26 +1355,37 @@ export async function runAudioClipRetakeJob(
           serviceTier: effectiveTier,
         };
 
-        item.status = "ready";
-        item.clipId = clipId;
-        item.costMicrousd = attemptCostMicrousd;
-        completedCount++;
+        // Pre-allocate the immutable version ID and upload the updated checkpoint payload outside
+        // the DB transaction so version creation, attempt completion, optional clip activation,
+        // and retake job checkpointing commit in one atomic PostgreSQL transaction.
+        const versionId = randomUUID();
+        const completedItem: AudioClipRetakeItemState = {
+          ...item,
+          status: "ready",
+          clipId,
+          versionId,
+          costMicrousd: attemptCostMicrousd,
+          attemptsConsumed: attempt + 1,
+        };
+        const nextPayload: AudioClipRetakeJobPayload = {
+          ...payload,
+          items: payload.items.map((entry, idx) => (idx === index ? completedItem : entry)),
+        };
+        const checkpointPayload = await storeJson(nextPayload as unknown as Record<string, unknown>);
 
-        const versionId = await db.transaction(async tx => {
+        await db.transaction(async tx => {
           await fence(tx);
-          const [version] = await tx
-            .insert(versions)
-            .values({
-              clipId,
-              recipeHash: directedRecipeHash,
-              recipe: directedRecipeObject,
-              directionMeta,
-              costMicrousd: attemptCostMicrousd,
-              unpriced: false,
-              audio,
-              durationMs,
-            })
-            .returning({ id: versions.id });
+          await tx.insert(versions).values({
+            id: versionId,
+            clipId,
+            recipeHash: directedRecipeHash,
+            recipe: directedRecipeObject,
+            directionMeta,
+            costMicrousd: attemptCostMicrousd,
+            unpriced: false,
+            audio,
+            durationMs,
+          });
           await tx
             .update(attempts)
             .set({
@@ -1211,7 +1402,7 @@ export async function runAudioClipRetakeJob(
             await tx
               .update(clips)
               .set({
-                activeVersionId: version!.id,
+                activeVersionId: versionId,
                 status: "ready",
                 error: null,
               })
@@ -1221,16 +1412,6 @@ export async function runAudioClipRetakeJob(
               .set({ updatedAt: new Date() })
               .where(eq(tracks.id, trackId));
           }
-          return version!.id;
-        });
-
-        item.versionId = versionId;
-        if (payload.autoActivate) activatedAny = true;
-
-        // Checkpoint progress & SQL COGS rollup after every completed clip.
-        const checkpointPayload = await storeJson(payload as unknown as Record<string, unknown>);
-        await db.transaction(async tx => {
-          await fence(tx);
           const [agg] = await tx
             .select({ totalCost: sql<string | null>`SUM(${attempts.costMicrousd})::bigint` })
             .from(attempts)
@@ -1238,7 +1419,7 @@ export async function runAudioClipRetakeJob(
           await tx
             .update(retakeJobs)
             .set({
-              completedCount,
+              completedCount: completedCount + 1,
               failedCount,
               costMicrousd: agg?.totalCost !== null && agg?.totalCost !== undefined ? Number(agg.totalCost) : null,
               requestPayload: checkpointPayload,
@@ -1246,6 +1427,10 @@ export async function runAudioClipRetakeJob(
             })
             .where(guard);
         });
+
+        payload.items[index] = completedItem;
+        completedCount++;
+        if (payload.autoActivate) activatedAny = true;
 
         clipDone = true;
         break;

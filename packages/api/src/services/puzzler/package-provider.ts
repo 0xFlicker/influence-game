@@ -1,17 +1,20 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, lt, lte, sql } from "drizzle-orm";
 import {
   createExactStructuredOutputArtifact,
   createLlmProviderRuntimesFromEnv,
+  EmbeddingBudgetAdmissionError,
   executeModelInvocation,
   extractMentionedPlayerIds,
   gameSafetyIdentifier,
-  GeminiMemoryEmbedder,
+  MEMORY_EMBEDDING_MODEL,
+  MemoryReceiptPersistenceError,
   Phase,
   providerAcceptedDecisionId,
   ProviderExecutionCoordinator,
   rankSeatMemoryCandidates,
   tokenizeMemoryLexemes,
+  type GeminiMemoryEmbedderOptions,
   type LlmProviderRuntime,
   type MemoryEmbedder,
   type ModelInvocation,
@@ -33,7 +36,9 @@ import { nativeCompetitionSchema } from "@influence/engine/competitions/provider
 import { canonicalDigest, objectSchema, validateValue } from "@influence/engine/competitions/schemas";
 import { CompetitionRuntimeError } from "@influence/engine/competitions/protocol";
 import { schema, type DrizzleDB } from "../../db";
+import { createHouseGameMemoryEmbedder } from "../game-memory-index";
 import { readJson } from "../payload-storage";
+import { BoundedLruCache } from "../production-snapshot-cache";
 import { writePrivateDecisionTrace } from "../private-trace-writer";
 import type { PrivateTraceStorageAdapter } from "../private-trace-storage";
 import { createApiProviderExecutionHooks } from "../provider-call-journal";
@@ -43,7 +48,7 @@ import { formatPuzzlerCorrection, makePuzzlerCorrection } from "./correction";
 import { assertDurableSoftProviderBudget } from "../durable-kernel/index.js";
 import { PuzzlerBudgetError } from "./failure";
 import { seatProviderRoutes } from "./journal";
-import { remainingExecutionTime } from "./execution-window";
+import { PuzzlerTimeoutError, remainingExecutionTime } from "./execution-window";
 import {
   frozenTurnContext,
   retainedLookup,
@@ -77,6 +82,30 @@ interface Decision { decision: unknown; thinking: string }
 
 const MAX_PRIOR_SEAT_TURNS = 8;
 const MAX_PLUGIN_READS = 2;
+
+const puzzlerDocumentEmbeddingCache = new BoundedLruCache<readonly number[]>(4096, 60 * 60_000);
+
+export function clearPuzzlerMemoryEmbeddingCache(): void {
+  puzzlerDocumentEmbeddingCache.clear();
+}
+
+function puzzlerDocumentCacheKey(scope: string, text: string): string {
+  const digest = createHash("sha256").update(text).digest("hex");
+  return `${scope}:${digest}`;
+}
+
+function rethrowFatalEmbeddingError(error: unknown, signal?: AbortSignal): void {
+  if (signal?.aborted) throw error;
+  if (error instanceof PuzzlerBudgetError || error instanceof PuzzlerTimeoutError) {
+    throw error;
+  }
+  if (error instanceof MemoryReceiptPersistenceError) {
+    if (error.cause instanceof PuzzlerBudgetError || error.cause instanceof PuzzlerTimeoutError) {
+      throw error.cause;
+    }
+    throw error;
+  }
+}
 
 const record = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === "object" && !Array.isArray(value)
@@ -247,8 +276,10 @@ export function createPuzzlerToolExecutor(params: {
   loadVisibleEvents?: () => Promise<readonly unknown[]>;
   executePluginLookup?: (tool: PackageTool, input: unknown) => Promise<PackageLookupResult>;
   embedder?: MemoryEmbedder;
+  embeddingCacheScope?: string;
+  signal?: AbortSignal;
 }): ModelToolExecutor {
-  const { actorId, roster, seats, director, tools, loadVisibleEvents, executePluginLookup, embedder } = params;
+  const { actorId, roster, seats, director, tools, loadVisibleEvents, executePluginLookup, embedder, embeddingCacheScope, signal } = params;
   let remainingLookups = Math.max(0, params.remainingPluginLookups);
   let cachedRecords: SeatMemoryRecord[] | null = null;
 
@@ -291,16 +322,49 @@ export function createPuzzlerToolExecutor(params: {
     });
     if (embedder && baseRecords.length > 0) {
       try {
-        const batch = await embedder.embedBatch(
-          baseRecords.map(item => `${item.speakerLabel}: ${item.dialogueText}`),
-          "document",
-        );
+        const docTexts = baseRecords.map(item => `${item.speakerLabel}: ${item.dialogueText}`);
+        const resolvedVectors: Array<readonly number[] | null> = new Array(baseRecords.length).fill(null);
+        const missingIndices: number[] = [];
+        const missingTexts: string[] = [];
+        const missingCacheKeys: string[] = [];
+
+        for (let idx = 0; idx < docTexts.length; idx++) {
+          const text = docTexts[idx]!;
+          if (embeddingCacheScope) {
+            const cacheKey = puzzlerDocumentCacheKey(embeddingCacheScope, text);
+            const cachedVector = puzzlerDocumentEmbeddingCache.get(cacheKey);
+            if (cachedVector) {
+              resolvedVectors[idx] = cachedVector;
+              continue;
+            }
+            missingIndices.push(idx);
+            missingTexts.push(text);
+            missingCacheKeys.push(cacheKey);
+          } else {
+            missingIndices.push(idx);
+            missingTexts.push(text);
+          }
+        }
+
+        if (missingTexts.length > 0) {
+          const batch = await embedder.embedBatch(missingTexts, "document", signal);
+          for (let missIdx = 0; missIdx < missingIndices.length; missIdx++) {
+            const targetIdx = missingIndices[missIdx]!;
+            const vector = batch.vectors[missIdx] ?? null;
+            resolvedVectors[targetIdx] = vector;
+            if (vector && embeddingCacheScope) {
+              puzzlerDocumentEmbeddingCache.set(missingCacheKeys[missIdx]!, vector);
+            }
+          }
+        }
+
         cachedRecords = baseRecords.map((item, idx) => ({
           ...item,
-          embedding: batch.vectors[idx] ?? null,
+          embedding: resolvedVectors[idx] ?? null,
         }));
         return cachedRecords;
-      } catch {
+      } catch (error) {
+        rethrowFatalEmbeddingError(error, signal);
         // Fail open to lexical BM25 + facet ranking if embedding is unavailable.
       }
     }
@@ -355,9 +419,10 @@ export function createPuzzlerToolExecutor(params: {
         let queryEmbedding: readonly number[] | null | undefined;
         if (embedder && queryText) {
           try {
-            const batch = await embedder.embedBatch([queryText], "query");
+            const batch = await embedder.embedBatch([queryText], "query", signal);
             queryEmbedding = batch.vectors[0] ?? null;
-          } catch {
+          } catch (error) {
+            rethrowFatalEmbeddingError(error, signal);
             queryEmbedding = null;
           }
         }
@@ -701,6 +766,7 @@ export async function executePackageProviderDecision(
   options?: {
     runtimes?: readonly LlmProviderRuntime[];
     embedder?: MemoryEmbedder;
+    embeddingClient?: GeminiMemoryEmbedderOptions["client"];
     traceStorage?: PrivateTraceStorageAdapter;
   },
 ): Promise<PackageProviderDecisionResult> {
@@ -727,19 +793,27 @@ export async function executePackageProviderDecision(
   const currentBaseHead = turnRow?.baseHead;
 
   const base = createApiProviderExecutionHooks(db, { gameId, ownerEpoch: epoch, captureBeforeValidation: true });
+  const assertPuzzlerAdmission = async () => {
+    if (input.maxProviderCostUsd !== undefined) {
+      // The final admitted call may cross the threshold. Accounting runs for every match.
+      await assertDurableSoftProviderBudget(db, {
+        gameId,
+        maxProviderCostUsd: input.maxProviderCostUsd,
+        createError: () => new PuzzlerBudgetError(),
+      });
+    }
+    remainingExecutionTime(run.deadline);
+  };
   const call = new ProviderExecutionCoordinator({ hooks: { ...base,
     onReserve: async intent => {
       if (!intent.preparedRequest.catalogId || !allowedCatalogSet.has(intent.preparedRequest.catalogId)) throw new Error("Puzzler model route changed");
-      if (input.maxProviderCostUsd !== undefined) {
-        // The final admitted call may cross the threshold. Accounting runs for every match.
-        await assertDurableSoftProviderBudget(db, {
-          gameId,
-          maxProviderCostUsd: input.maxProviderCostUsd,
-          createError: () => new PuzzlerBudgetError(),
-        });
-      }
-      remainingExecutionTime(run.deadline);
+      await assertPuzzlerAdmission();
       await base.onReserve?.(intent);
+    },
+    onReserveContinuation: async continuation => {
+      if (!continuation.preparedRequest.catalogId || !allowedCatalogSet.has(continuation.preparedRequest.catalogId)) throw new Error("Puzzler model route changed");
+      await assertPuzzlerAdmission();
+      await base.onReserveContinuation?.(continuation);
     },
   } }).startCall({ gameId, ownerEpoch: epoch, actor: { id: seat.id, name: seat.name, role: "player" }, action: `puzzler.${plan.kind}`,
     semantic: { version: 1, kind: "puzzler_action", packageDigest: competition.packageDigest, inputHash: canonicalDigest(plan), slot: plan.slot, subcallOrdinal: plan.queryCount } });
@@ -753,12 +827,28 @@ export async function executePackageProviderDecision(
   let toolExecutor: ModelToolExecutor | undefined;
   if (supportsNativeTools) {
     const loadedMatch = await loadPackageMatch(db, gameId, input);
-    const geminiApiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
-    const embedder = options?.embedder ?? (
-      geminiApiKey
-        ? new GeminiMemoryEmbedder({ apiKey: geminiApiKey })
-        : undefined
-    );
+    const embedder = options?.embedder ?? createHouseGameMemoryEmbedder({
+      db,
+      gameId,
+      ownerEpoch: epoch,
+      round: loadedMatch.checkpoint.rule.revision,
+      phase: `puzzler.${plan.kind}`,
+      coordinateKey: `puzzler:${plan.slot}:${plan.queryCount}:${plan.actorId}:${randomUUID()}`,
+      ...(options?.embeddingClient ? { client: options.embeddingClient } : {}),
+      beforeDispatch: async () => {
+        try {
+          await assertPuzzlerAdmission();
+        } catch (admissionError) {
+          if (admissionError instanceof PuzzlerBudgetError || admissionError instanceof PuzzlerTimeoutError) {
+            // Block paid embedding dispatch before calling Gemini; the intra-turn
+            // onReserveContinuation hook enforces the same soft-budget / execution-window
+            // stop after persisting prior LLM round accounting.
+            throw new EmbeddingBudgetAdmissionError(admissionError.message);
+          }
+          throw admissionError;
+        }
+      },
+    });
     toolExecutor = createPuzzlerToolExecutor({
       actorId: plan.actorId,
       roster: input.initialize.roster,
@@ -767,6 +857,8 @@ export async function executePackageProviderDecision(
       tools: plan.tools,
       remainingPluginLookups: Math.max(0, MAX_PLUGIN_READS - plan.queryCount),
       embedder,
+      ...(!options?.embedder ? { embeddingCacheScope: `${gameId}:${MEMORY_EMBEDDING_MODEL}` } : {}),
+      signal,
       loadVisibleEvents: async () => {
         const eventRows = await db
           .select()

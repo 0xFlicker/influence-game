@@ -1,11 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import {
   classifyProviderError,
   DEFAULT_MODEL_CATALOG_ID,
+  MEMORY_EMBEDDING_CATALOG_ID,
+  MEMORY_EMBEDDING_DIMENSIONS,
   modelCatalogEntryById,
   resolveProviderManifest,
+  type GeminiMemoryEmbedderOptions,
   type LlmProviderRuntime,
   type ModelInvocation,
   type ProviderModelOutcome,
@@ -39,10 +42,12 @@ import { PrivateTraceReadModel } from "../services/private-trace-read-model";
 import type { PrivateTracePutObjectInput, PrivateTraceStorageAdapter } from "../services/private-trace-storage";
 import { gameVoiceRoster } from "../services/audio-voices";
 import { PUZZLER_CAST_GENDER_GUIDANCE, PUZZLER_THINKING_CONTENT_GUIDANCE, puzzlerCommissionGuidance } from "../services/puzzler/character";
+import { PuzzlerBudgetError } from "../services/puzzler/failure";
 import { claimPuzzler } from "../services/puzzler/journal";
 import { createOperatorPuzzlerMatch } from "../services/puzzler/operations";
 import {
   buildPuzzlerSeatMemoryRecords,
+  clearPuzzlerMemoryEmbeddingCache,
   createPuzzlerToolExecutor,
   executePackageProviderDecision,
   puzzlerPromptCacheKey,
@@ -939,6 +944,274 @@ describe("Puzzler host-owned agentic reasoning, thinking capture, and producer t
       const revokedCompRes = await callThinking(makeAuth(operatorId, ["games:read", "competitions:read"], "subject"));
       expect(revokedCompRes).toMatchObject({ status: "not_accessible" });
     } finally {
+      await artifact.dispose();
+    }
+  }, 60_000);
+
+  test("PR #583 Finding 5: Puzzler search_memory accounts embedding spend in game_provider_spend_entries, reuses cached corpus embeddings across turns, and enforces maxProviderCostUsd before dispatch", async () => {
+    const db = await setupTestDB();
+    clearPuzzlerMemoryEmbeddingCache();
+    process.env.OPENAI_API_KEY = "test-only-key";
+    process.env.LINODE_PRIVATE_CONTENT_BUCKET = "test-puzzler-private-bucket";
+    const traceStorage = new MemoryTraceStorage();
+
+    const operatorId = randomUUID();
+    await db.insert(schema.users).values({ id: operatorId });
+    await grantTestAuthority(db, operatorId, ["manage_competitions"]);
+
+    const entries = { rules: "rules.ts", context: "context.ts", presentation: "presentation.ts" };
+    const draft = {
+      entries,
+      sourceFiles: [
+        { path: "game.ts", content: agenticFixtureSource },
+        ...Object.entries(entries).map(([role, path]) => ({
+          path,
+          content: `import { modules } from "./game"; export default modules.${role};`,
+        })),
+      ],
+    };
+    const outcome = { kind: "ranking" } as const;
+    const bytes = await packAuthorDraft(
+      competitionRepositoryRoot,
+      "agentic-vault-embed-budget",
+      { seatCount: 4, backgroundId: defaultCompetitionBackgroundId, brief: "Embedding budget accounting test", outcome },
+      fixtureDesignWithComm,
+      fixtureAudit,
+      draft,
+    );
+    const versionDigest = await compileAndInstall(
+      db,
+      operatorId,
+      parsePortablePackage(bytes),
+      await storePayload<Buffer>(bytes, "binary"),
+    );
+    await db.update(schema.competitionVersions).set({
+      status: "qualified",
+      qualification: await storePayload(Buffer.from("{}"), "json-gzip"),
+    }).where(eq(schema.competitionVersions.digest, versionDigest));
+    const commission = authoredCommission({ outcome, consequence: { kind: "record_result" } }, fixtureDesignWithComm);
+
+    const roster = ["p1", "p2", "p3", "p4"];
+    const seatRoutes = resolveProviderManifest([{ catalogId: DEFAULT_MODEL_CATALOG_ID }]);
+    const seats = roster.map((id, idx) => ({
+      id,
+      model: seatRoutes[0]!.catalogId,
+      providerRoute: seatRoutes[0]!,
+      providerRoutes: seatRoutes,
+      name: ["Aster", "Briar", "Cinder", "Dusk"][idx]!,
+      agentProfileId: null,
+      ownerId: operatorId,
+      avatarUrl: null,
+      fullBodyReferenceUrl: null,
+      headPosition: null,
+      portraitCrop: null,
+      character: {
+        name: ["Aster", "Briar", "Cinder", "Dusk"][idx]!,
+        personality: "Analyst",
+        backstory: "House veteran",
+        performanceInstructions: null,
+        gender: null,
+      },
+    }));
+
+    const artifact = await restoreCompetitionPackage(db, versionDigest, "play");
+    try {
+      const gameId = await createPackageMatch(db, operatorId, randomUUID(), artifact, {
+        sdk: 3,
+        purpose: "play",
+        seats,
+        maxProviderCostUsd: 0.09,
+        initialize: { roster, seed: "embed-budget-seed", commission, config: { tokenValue: 2 } },
+      });
+      const { input } = await loadPackageAdmission(db, gameId);
+      const deadline = Date.now() + 60_000;
+      const [gameRow] = await db.select({ config: schema.games.config }).from(schema.games).where(eq(schema.games.id, gameId));
+      await db.update(schema.games).set({
+        status: "in_progress",
+        config: JSON.stringify({ ...JSON.parse(gameRow!.config), executionDeadlineMs: deadline }),
+      }).where(eq(schema.games.id, gameId));
+      await db.update(schema.puzzlerMatches).set({ status: "running" }).where(eq(schema.puzzlerMatches.gameId, gameId));
+      const epoch = await claimPuzzler(db, gameId, {});
+      const run = { db, gameId, epoch, input, artifact, deadline, signal: new AbortController().signal };
+      await initializePackageMatch(run);
+
+      // Turn 1: p1 speaks in lobby so the memory corpus is non-empty.
+      const plan1 = (await preparePackageDecision(run))!;
+      const speechRuntime = makeMockRuntime(DEFAULT_MODEL_CATALOG_ID, async () => ({
+        transport: "openai.responses",
+        text: JSON.stringify({
+          decision: { kind: "speech", addressedPlayerId: "p2", replyTo: null, text: "Guard the northern vault key." },
+          thinking: "Establish a memorable public statement for search_memory.",
+        }),
+        toolCalls: [],
+        nativeResponse: { id: "resp_embed_speech_1", output: [] },
+        accounting: { usage: { promptTokens: 50, completionTokens: 20, cachedTokens: 0, totalTokens: 70 } },
+      }));
+      const res1 = await executePackageProviderDecision(run, plan1, { runtimes: [speechRuntime], traceStorage });
+      await submitPackageDecision(run, plan1, res1.decision, res1.thinking);
+
+      // Mock Gemini embedding client recording every embedContent call.
+      const embedCalls: Array<{ taskType: string; contents: string[] }> = [];
+      const unitVector = Array.from({ length: MEMORY_EMBEDDING_DIMENSIONS }, (_, i) => (i === 0 ? 1 : 0));
+      const fakeEmbeddingClient = {
+        models: {
+          embedContent: async (args: {
+            model: string;
+            contents: string[];
+            config?: { taskType?: string };
+          }) => {
+            embedCalls.push({
+              taskType: args.config?.taskType ?? "unknown",
+              contents: [...args.contents],
+            });
+            return {
+              embeddings: args.contents.map(() => ({
+                values: unitVector,
+                statistics: { tokenCount: 100_000 },
+              })),
+            };
+          },
+        },
+      } as unknown as NonNullable<GeminiMemoryEmbedderOptions["client"]>;
+
+      // Turn 2: p2 calls search_memory (should dispatch 1 document batch + 1 query call and write spend entries).
+      const plan2 = (await preparePackageDecision(run))!;
+      let p2Round = 0;
+      const p2Runtime = makeMockRuntime(DEFAULT_MODEL_CATALOG_ID, async () => {
+        p2Round++;
+        if (p2Round === 1) {
+          return {
+            transport: "openai.responses",
+            text: "",
+            toolCalls: [{ id: "tc_mem_1", name: "search_memory", arguments: JSON.stringify({ query: "northern vault" }) }],
+            nativeResponse: { id: "resp_embed_p2_r1", output: [] },
+            accounting: { usage: { promptTokens: 60, completionTokens: 20, cachedTokens: 0, totalTokens: 80 } },
+          };
+        }
+        return {
+          transport: "openai.responses",
+          text: JSON.stringify({
+            decision: { kind: "pass" },
+            thinking: "Checked vault statement via search_memory.",
+          }),
+          toolCalls: [],
+          nativeResponse: { id: "resp_embed_p2_r2", output: [] },
+          accounting: { usage: { promptTokens: 80, completionTokens: 20, cachedTokens: 0, totalTokens: 100 } },
+        };
+      });
+      const res2 = await executePackageProviderDecision(run, plan2, {
+        runtimes: [p2Runtime],
+        embeddingClient: fakeEmbeddingClient,
+        traceStorage,
+      });
+      await submitPackageDecision(run, plan2, res2.decision, res2.thinking);
+
+      expect(embedCalls.map(c => c.taskType)).toEqual(["RETRIEVAL_DOCUMENT", "RETRIEVAL_QUERY"]);
+
+      const spendEntriesAfterP2 = await db
+        .select()
+        .from(schema.gameProviderSpendEntries)
+        .where(
+          and(
+            eq(schema.gameProviderSpendEntries.gameId, gameId),
+            eq(schema.gameProviderSpendEntries.catalogId, MEMORY_EMBEDDING_CATALOG_ID),
+          ),
+        );
+      expect(spendEntriesAfterP2).toHaveLength(2);
+      expect(spendEntriesAfterP2.map(entry => entry.action).sort()).toEqual([
+        "memory-embedding-document",
+        "memory-embedding-query",
+      ]);
+      for (const entry of spendEntriesAfterP2) {
+        expect(entry.actualCostMicrousd ?? entry.estimatedCostMicrousd ?? 0).toBeGreaterThan(0);
+      }
+
+      const [rollupAfterP2] = await db
+        .select()
+        .from(schema.gameCostRollups)
+        .where(
+          and(
+            eq(schema.gameCostRollups.gameId, gameId),
+            eq(schema.gameCostRollups.rollupScope, "game"),
+          ),
+        );
+      const totalEmbeddingMicrousd = spendEntriesAfterP2.reduce(
+        (sum, entry) => sum + (entry.actualCostMicrousd ?? entry.estimatedCostMicrousd ?? 0),
+        0,
+      );
+      expect((rollupAfterP2?.actualCostMicrousd ?? 0) + (rollupAfterP2?.estimatedCostMicrousd ?? 0)).toBeGreaterThanOrEqual(
+        totalEmbeddingMicrousd,
+      );
+
+      // Turn 3: p3 calls search_memory on the SAME unchanged public corpus -> document embedding MUST be reused
+      // from cache (only 1 RETRIEVAL_QUERY call, ZERO duplicate RETRIEVAL_DOCUMENT call!).
+      const plan3 = (await preparePackageDecision(run))!;
+      let p3Round = 0;
+      const p3Runtime = makeMockRuntime(DEFAULT_MODEL_CATALOG_ID, async () => {
+        p3Round++;
+        if (p3Round === 1) {
+          return {
+            transport: "openai.responses",
+            text: "",
+            toolCalls: [{ id: "tc_mem_2", name: "search_memory", arguments: JSON.stringify({ query: "vault key" }) }],
+            nativeResponse: { id: "resp_embed_p3_r1", output: [] },
+            accounting: { usage: { promptTokens: 60, completionTokens: 20, cachedTokens: 0, totalTokens: 80 } },
+          };
+        }
+        return {
+          transport: "openai.responses",
+          text: JSON.stringify({
+            decision: { kind: "pass" },
+            thinking: "Verified cached document embedding search.",
+          }),
+          toolCalls: [],
+          nativeResponse: { id: "resp_embed_p3_r2", output: [] },
+          accounting: { usage: { promptTokens: 80, completionTokens: 20, cachedTokens: 0, totalTokens: 100 } },
+        };
+      });
+      const res3 = await executePackageProviderDecision(run, plan3, {
+        runtimes: [p3Runtime],
+        embeddingClient: fakeEmbeddingClient,
+        traceStorage,
+      });
+      await submitPackageDecision(run, plan3, res3.decision, res3.thinking);
+      expect(embedCalls.map(c => c.taskType)).toEqual([
+        "RETRIEVAL_DOCUMENT",
+        "RETRIEVAL_QUERY",
+        "RETRIEVAL_QUERY",
+      ]);
+
+      // Turn 4: after 3 embedding calls (~$0.08) + small LLM turns (~$0.001), recorded spend is below
+      // the frozen $0.09 soft budget. Clearing the cache lets Turn 4's admitted RETRIEVAL_DOCUMENT
+      // call (+$0.04 -> ~$0.121) cross $0.09, blocking the subsequent RETRIEVAL_QUERY call BEFORE
+      // dispatch and stopping the intra-turn continuation with PuzzlerBudgetError.
+      clearPuzzlerMemoryEmbeddingCache();
+      const plan4 = (await preparePackageDecision(run))!;
+      const embedCallsBeforeP4 = embedCalls.length;
+      let p4Rounds = 0;
+      const p4Runtime = makeMockRuntime(DEFAULT_MODEL_CATALOG_ID, async () => {
+        p4Rounds++;
+        return {
+          transport: "openai.responses",
+          text: "",
+          toolCalls: [{ id: "tc_mem_budget", name: "search_memory", arguments: JSON.stringify({ query: "vault" }) }],
+          nativeResponse: { id: "resp_embed_p4_r1", output: [] },
+          accounting: { usage: { promptTokens: 60, completionTokens: 20, cachedTokens: 0, totalTokens: 80 } },
+        };
+      });
+      await expect(
+        executePackageProviderDecision(run, plan4, {
+          runtimes: [p4Runtime],
+          embeddingClient: fakeEmbeddingClient,
+          traceStorage,
+        }),
+      ).rejects.toThrow(PuzzlerBudgetError);
+      // Only 1 LLM round ran (continuation blocked by onReserveContinuation), and only the single admitted
+      // RETRIEVAL_DOCUMENT call ran (the subsequent RETRIEVAL_QUERY call was blocked before dispatch!).
+      expect(p4Rounds).toBe(1);
+      expect(embedCalls.slice(embedCallsBeforeP4).map(c => c.taskType)).toEqual(["RETRIEVAL_DOCUMENT"]);
+    } finally {
+      clearPuzzlerMemoryEmbeddingCache();
       await artifact.dispose();
     }
   }, 60_000);

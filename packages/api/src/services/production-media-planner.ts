@@ -1,5 +1,6 @@
 import { and, asc, desc, eq, inArray, or, sql } from "drizzle-orm";
 import { GameState, Phase, selectActiveJury } from "@influence/engine";
+import { PRO_VIEWER_MIN_BILLABLE_MILLICREDITS } from "@influence/engine/credit-metering";
 import {
   resolveProductionMomentIds,
   type ProductionCatalog,
@@ -10,6 +11,7 @@ import type {
   BatchVisualEnqueueResponse,
   BatchVisualQueuedItem,
   BatchVisualSkippedItem,
+  StudioMediaEnqueueAudioError,
   StudioMediaEnqueueRequest,
   StudioMediaEnqueueResponse,
   StudioMediaEnqueueSkippedSceneItem,
@@ -28,12 +30,15 @@ import { projectWerewolfProductionWatch } from "@influence/engine/werewolf/watch
 import { schema, type DrizzleDB } from "../db/index.js";
 import { audioCharacters } from "./audio-provider.js";
 import { audioRecipe, audioSourceHash, readAudioSource, type AudioSourceLine } from "./audio-source.js";
-import { queueSparseAudioGenerate } from "./audio-tracks.js";
+import { AudioTrackConflict, queueSparseAudioGenerate } from "./audio-tracks.js";
 import { previewGameVoices } from "./audio-voices.js";
 import {
   combineCreditQuotes,
+  CreditAccountPausedError,
   estimateAudioClipsQuote,
   estimateVisualSceneQuote,
+  findActiveCreditHoldForTarget,
+  InsufficientCreditsError,
   readStudioSessionSpend,
 } from "./credit-metering.js";
 import { readLatestDiaryHighlightPublication } from "./diary-highlight-publications.js";
@@ -770,9 +775,51 @@ export interface BatchVisualEnqueueOptions {
   isProducer?: boolean;
 }
 
+function effectiveEnforcedHoldMillicredits(rawHoldMillicredits: number): number {
+  return rawHoldMillicredits > 0
+    ? Math.max(rawHoldMillicredits, PRO_VIEWER_MIN_BILLABLE_MILLICREDITS)
+    : 0;
+}
+
+async function assertOperatorCreditHeadroom(
+  db: DrizzleDB,
+  operatorId: string,
+  requiredMillicredits: number,
+  options: { isProducer?: boolean },
+): Promise<void> {
+  if (requiredMillicredits <= 0) return;
+  const [account] = await db
+    .select()
+    .from(schema.creditAccounts)
+    .where(eq(schema.creditAccounts.userId, operatorId))
+    .limit(1);
+  if (!account) {
+    // Match reserveCreditHold's provisioning policy without mutating credit_accounts on rejection:
+    // non-producers without an account default to credit_enforced with 0 available millicredits.
+    if (options.isProducer === false) {
+      throw new InsufficientCreditsError(
+        `Insufficient credits: 0 mCr available, ${requiredMillicredits} mCr required`,
+        { availableMillicredits: 0, requiredMillicredits },
+      );
+    }
+    return;
+  }
+  if (account.billingMode !== "credit_enforced") return;
+  if (account.paused) {
+    throw new CreditAccountPausedError();
+  }
+  const available = account.purchasedMillicredits + account.grantMillicredits - account.heldMillicredits;
+  if (available < requiredMillicredits) {
+    throw new InsufficientCreditsError(
+      `Insufficient credits: ${available} mCr available, ${requiredMillicredits} mCr required`,
+      { availableMillicredits: available, requiredMillicredits },
+    );
+  }
+}
+
 /**
  * Batch-enqueue visual scene generation/regeneration across multiple canonical scenes in one call.
- * Idempotent per `(requestId, scene.key)` and preserves credit-hold enforcement (`402`/`403` bubble up).
+ * Idempotent per `(requestId, scene.key)` and pre-checks whole-batch credit admission before dispatching.
  */
 export async function enqueueBatchVisuals(
   db: DrizzleDB,
@@ -792,24 +839,52 @@ export async function enqueueBatchVisuals(
   const skipped: BatchVisualSkippedItem[] = [];
   const autoPublishVerified = request.autoPublishVerified ?? false;
 
-  for (const sceneInput of request.scenes) {
-    const sceneRequestId = `${request.requestId}:${sceneInput.key.slice(0, 32)}`;
+  // Pre-load idempotent receipts once so we can verify whole-batch credit headroom before
+  // committing and dispatching the first visual job.
+  const sceneRequestIds = request.scenes.map(sceneInput => `${request.requestId}:${sceneInput.key.slice(0, 32)}`);
+  const existingRequestRows = sceneRequestIds.length > 0
+    ? await loadPayloads(
+        db
+          .select()
+          .from(schema.visualMediaRequests)
+          .where(
+            and(
+              eq(schema.visualMediaRequests.gameId, game.id),
+              eq(schema.visualMediaRequests.operatorId, operatorId),
+              inArray(schema.visualMediaRequests.requestId, sceneRequestIds),
+            ),
+          ),
+      )
+    : [];
+  const priorByRequestId = new Map(existingRequestRows.map(row => [row.requestId, row]));
+
+  let newBillableSceneCount = 0;
+  for (let i = 0; i < request.scenes.length; i++) {
+    const sceneInput = request.scenes[i]!;
+    const sceneRequestId = sceneRequestIds[i]!;
+    if (priorByRequestId.has(sceneRequestId)) continue;
+    const catalogScene = catalogByKey.get(sceneInput.key);
+    if (!catalogScene || catalogScene.previewHash !== sceneInput.previewHash) continue;
+    newBillableSceneCount++;
+  }
+  if (newBillableSceneCount > 0) {
+    const perSceneHold = effectiveEnforcedHoldMillicredits(
+      estimateVisualSceneQuote({
+        imageModel: request.imageModel,
+        sceneCount: 1,
+        mode: "regenerate",
+      }).maxHoldMillicredits,
+    );
+    await assertOperatorCreditHeadroom(db, operatorId, perSceneHold * newBillableSceneCount, options);
+  }
+
+  for (let i = 0; i < request.scenes.length; i++) {
+    const sceneInput = request.scenes[i]!;
+    const sceneRequestId = sceneRequestIds[i]!;
     const catalogScene = catalogByKey.get(sceneInput.key);
 
     // Check prior idempotent receipt first so retries after version increments remain idempotent.
-    const [priorRequest] = await loadPayloads(
-      db
-        .select()
-        .from(schema.visualMediaRequests)
-        .where(
-          and(
-            eq(schema.visualMediaRequests.gameId, game.id),
-            eq(schema.visualMediaRequests.operatorId, operatorId),
-            eq(schema.visualMediaRequests.requestId, sceneRequestId),
-          ),
-        )
-        .limit(1),
-    );
+    const priorRequest = priorByRequestId.get(sceneRequestId);
     if (priorRequest) {
       const samePreview =
         priorRequest.input.previewKey === sceneInput.key
@@ -897,6 +972,17 @@ export async function enqueueBatchVisuals(
           });
           continue;
         }
+        if (
+          queued.length > 0
+          && (error instanceof InsufficientCreditsError || error instanceof CreditAccountPausedError)
+        ) {
+          skipped.push({
+            sceneKey: sceneInput.key,
+            code: error instanceof CreditAccountPausedError ? "account_paused" : "insufficient_credits",
+            message: error.message,
+          });
+          continue;
+        }
         throw error;
       }
       continue;
@@ -913,38 +999,53 @@ export async function enqueueBatchVisuals(
       );
     const expectedVersion = latestJob?.maxVersion ?? 0;
 
-    const receipt = await controlVisualMedia(
-      db,
-      game.id,
-      operatorId,
-      {
-        requestId: sceneRequestId,
-        sceneId: effectiveSceneId,
-        expectedVersion,
-        action: "regenerate",
-        ...(request.imageModel ? { imageModel: request.imageModel } : {}),
-        previewKey: sceneInput.key,
-        previewHash: sceneInput.previewHash,
-      },
-      {
-        studioSessionId: options.studioSessionId,
-        autoPublishVerified,
-        isProducer: options.isProducer,
-      },
-    );
-    if (receipt.accepted && receipt.jobId) {
-      queued.push({
-        sceneKey: sceneInput.key,
-        sceneId: effectiveSceneId,
-        jobId: receipt.jobId,
-        version: receipt.version ?? expectedVersion + 1,
-      });
-    } else {
-      skipped.push({
-        sceneKey: sceneInput.key,
-        code: receipt.code,
-        message: receipt.message,
-      });
+    try {
+      const receipt = await controlVisualMedia(
+        db,
+        game.id,
+        operatorId,
+        {
+          requestId: sceneRequestId,
+          sceneId: effectiveSceneId,
+          expectedVersion,
+          action: "regenerate",
+          ...(request.imageModel ? { imageModel: request.imageModel } : {}),
+          previewKey: sceneInput.key,
+          previewHash: sceneInput.previewHash,
+        },
+        {
+          studioSessionId: options.studioSessionId,
+          autoPublishVerified,
+          isProducer: options.isProducer,
+        },
+      );
+      if (receipt.accepted && receipt.jobId) {
+        queued.push({
+          sceneKey: sceneInput.key,
+          sceneId: effectiveSceneId,
+          jobId: receipt.jobId,
+          version: receipt.version ?? expectedVersion + 1,
+        });
+      } else {
+        skipped.push({
+          sceneKey: sceneInput.key,
+          code: receipt.code,
+          message: receipt.message,
+        });
+      }
+    } catch (error) {
+      if (
+        queued.length > 0
+        && (error instanceof InsufficientCreditsError || error instanceof CreditAccountPausedError)
+      ) {
+        skipped.push({
+          sceneKey: sceneInput.key,
+          code: error instanceof CreditAccountPausedError ? "account_paused" : "insufficient_credits",
+          message: error.message,
+        });
+        continue;
+      }
+      throw error;
     }
   }
 
@@ -962,6 +1063,8 @@ export async function enqueueBatchVisuals(
 /**
  * Re-validate `planHash` and dispatch batch visuals and/or sparse audio generation atomically.
  * Throws `StudioMediaPlanConflictError` (409) when the plan is stale so quoted costs never drift.
+ * Pre-admits combined visual + audio credit headroom and audio-track readiness before dispatching
+ * paid jobs, and preserves accepted visual receipts if a concurrent race prevents later audio admission.
  */
 export async function enqueueStudioMedia(
   db: DrizzleDB,
@@ -988,67 +1091,183 @@ export async function enqueueStudioMedia(
     );
   }
 
+  const targetScenes = request.visuals
+    ? [
+        ...currentPlan.visuals.missingScenes,
+        ...(request.includeStaleVisuals ? currentPlan.visuals.staleScenes : []),
+      ]
+    : [];
+  const willQueueAudio = request.audio && currentPlan.audio.unvoicedMomentIds.length > 0;
+
+  // Pre-flight admission: validate audio readiness and combined visual + audio credit headroom
+  // BEFORE committing or dispatching any visual scene job.
+  let audioHasExistingRequestHold = false;
+  if (willQueueAudio) {
+    if (game.status !== "completed") {
+      throw new AudioTrackConflict("Selective audio generation requires a completed game");
+    }
+    const requestIdDigest = sha256StableJson(request.requestId).replace(/^sha256:/, "").slice(0, 32);
+    const [trackHolds, existingTracks] = await Promise.all([
+      db
+        .select({ idempotencyKey: schema.creditHolds.idempotencyKey })
+        .from(schema.creditHolds)
+        .where(
+          and(
+            eq(schema.creditHolds.operationKind, "audio_track"),
+            eq(schema.creditHolds.gameId, game.id),
+          ),
+        ),
+      db
+        .select()
+        .from(schema.gameAudioTracks)
+        .where(eq(schema.gameAudioTracks.gameId, game.id))
+        .orderBy(desc(schema.gameAudioTracks.active), desc(schema.gameAudioTracks.createdAt)),
+    ]);
+    const reqMatch = new RegExp(`^audio_track:[^:]+:req:${requestIdDigest}#[0-9a-f]{16}$`);
+    const targetTrack = existingTracks.find(row => row.active) ?? existingTracks[0] ?? null;
+    audioHasExistingRequestHold = trackHolds.some(hold => {
+      if (reqMatch.test(hold.idempotencyKey)) return true;
+      if (!targetTrack) return false;
+      const legacy = `audio_track:${targetTrack.id}:${request.requestId}`;
+      const legacyPrefix = `${legacy}#`;
+      return (
+        hold.idempotencyKey === legacy
+        || (hold.idempotencyKey.startsWith(legacyPrefix)
+          && /^[0-9a-f]{16}$/.test(hold.idempotencyKey.slice(legacyPrefix.length)))
+      );
+    });
+    if (!audioHasExistingRequestHold && targetTrack) {
+      const hasUnexpiredRunningLease =
+        targetTrack.status === "running"
+        && targetTrack.leaseExpiresAt !== null
+        && targetTrack.leaseExpiresAt.getTime() > Date.now();
+      const openTrackHold = await findActiveCreditHoldForTarget(db, "audio_track", targetTrack.id);
+      if (hasUnexpiredRunningLease || targetTrack.status === "queued" || openTrackHold) {
+        throw new AudioTrackConflict(
+          "An audio generation request is already queued or running for this game. Wait for it to finish before queueing additional clips.",
+        );
+      }
+    }
+  }
+
+  let requiredVisualMillicredits = 0;
+  if (targetScenes.length > 0) {
+    const sceneRequestIds = targetScenes.map(scene => `${request.requestId}:${scene.key.slice(0, 32)}`);
+    const existingVisualRequests = await db
+      .select({ requestId: schema.visualMediaRequests.requestId })
+      .from(schema.visualMediaRequests)
+      .where(
+        and(
+          eq(schema.visualMediaRequests.gameId, game.id),
+          eq(schema.visualMediaRequests.operatorId, operatorId),
+          inArray(schema.visualMediaRequests.requestId, sceneRequestIds),
+        ),
+      );
+    const existingSet = new Set(existingVisualRequests.map(row => row.requestId));
+    const newSceneCount = sceneRequestIds.filter(reqId => !existingSet.has(reqId)).length;
+    if (newSceneCount > 0) {
+      const perSceneHold = effectiveEnforcedHoldMillicredits(
+        estimateVisualSceneQuote({
+          imageModel: request.imageModel,
+          sceneCount: 1,
+          mode: "regenerate",
+        }).maxHoldMillicredits,
+      );
+      requiredVisualMillicredits = perSceneHold * newSceneCount;
+    }
+  }
+
+  const requiredAudioMillicredits =
+    willQueueAudio && !audioHasExistingRequestHold
+      ? effectiveEnforcedHoldMillicredits(currentPlan.audio.quote.maxHoldMillicredits)
+      : 0;
+
+  await assertOperatorCreditHeadroom(
+    db,
+    operatorId,
+    requiredVisualMillicredits + requiredAudioMillicredits,
+    options,
+  );
+
   const queuedVisualJobs: StudioMediaEnqueueVisualJobItem[] = [];
   const skippedVisualScenes: StudioMediaEnqueueSkippedSceneItem[] = [];
 
-  if (request.visuals) {
-    const targetScenes = [
-      ...currentPlan.visuals.missingScenes,
-      ...(request.includeStaleVisuals ? currentPlan.visuals.staleScenes : []),
-    ];
-    if (targetScenes.length > 0) {
-      const batchResult = await enqueueBatchVisuals(
-        db,
-        game.id,
-        operatorId,
-        {
-          requestId: request.requestId,
-          scenes: targetScenes.map(scene => ({
-            key: scene.key,
-            previewHash: scene.previewHash,
-            sceneId: scene.sceneId,
-          })),
-          ...(request.imageModel !== undefined ? { imageModel: request.imageModel } : {}),
-          autoPublishVerified: request.autoPublishVerified ?? false,
-        },
-        {
-          studioSessionId: options.studioSessionId,
-          isProducer: options.isProducer,
-        },
-      );
-      for (const item of batchResult.queued) {
-        queuedVisualJobs.push({
-          sceneKey: item.sceneKey,
-          sceneId: item.sceneId,
-          jobId: item.jobId,
-          status: "queued",
-        });
-      }
-      for (const item of batchResult.skipped) {
-        skippedVisualScenes.push({
-          sceneKey: item.sceneKey,
-          reason: item.message,
-        });
-      }
+  if (targetScenes.length > 0) {
+    const batchResult = await enqueueBatchVisuals(
+      db,
+      game.id,
+      operatorId,
+      {
+        requestId: request.requestId,
+        scenes: targetScenes.map(scene => ({
+          key: scene.key,
+          previewHash: scene.previewHash,
+          sceneId: scene.sceneId,
+        })),
+        ...(request.imageModel !== undefined ? { imageModel: request.imageModel } : {}),
+        autoPublishVerified: request.autoPublishVerified ?? false,
+      },
+      {
+        studioSessionId: options.studioSessionId,
+        isProducer: options.isProducer,
+      },
+    );
+    for (const item of batchResult.queued) {
+      queuedVisualJobs.push({
+        sceneKey: item.sceneKey,
+        sceneId: item.sceneId,
+        jobId: item.jobId,
+        status: "queued",
+      });
+    }
+    for (const item of batchResult.skipped) {
+      skippedVisualScenes.push({
+        sceneKey: item.sceneKey,
+        reason: item.message,
+      });
     }
   }
 
   let audioTrackId: string | null = currentPlan.audio.activeTrackId;
   let audioCoverage: StudioMediaEnqueueResponse["audioCoverage"] = null;
   let audioQueuedClipCount = 0;
+  let audioError: StudioMediaEnqueueAudioError | undefined;
 
-  if (request.audio && currentPlan.audio.unvoicedMomentIds.length > 0) {
-    const audioResult = await queueSparseAudioGenerate(db, game.id, operatorId, {
-      requestId: request.requestId,
-      coverage: "partial",
-      momentIds: currentPlan.audio.unvoicedMomentIds,
-      geminiDeliveryMode: request.geminiDeliveryMode ?? "standard",
-      studioSessionId: options.studioSessionId,
-      isProducer: options.isProducer,
-    });
-    audioTrackId = audioResult.trackId;
-    audioCoverage = audioResult.coverage;
-    audioQueuedClipCount = audioResult.queuedClipCount;
+  if (willQueueAudio) {
+    try {
+      const audioResult = await queueSparseAudioGenerate(db, game.id, operatorId, {
+        requestId: request.requestId,
+        coverage: "partial",
+        momentIds: currentPlan.audio.unvoicedMomentIds,
+        geminiDeliveryMode: request.geminiDeliveryMode ?? "standard",
+        studioSessionId: options.studioSessionId,
+        isProducer: options.isProducer,
+      });
+      audioTrackId = audioResult.trackId;
+      audioCoverage = audioResult.coverage;
+      audioQueuedClipCount = audioResult.queuedClipCount;
+    } catch (error) {
+      if (
+        queuedVisualJobs.length > 0
+        && (error instanceof InsufficientCreditsError
+          || error instanceof CreditAccountPausedError
+          || error instanceof AudioTrackConflict)
+      ) {
+        audioError =
+          error instanceof InsufficientCreditsError
+            ? {
+                code: "insufficient_credits",
+                message: error.message,
+                availableMillicredits: error.availableMillicredits,
+                requiredMillicredits: error.requiredMillicredits,
+              }
+            : error instanceof CreditAccountPausedError
+              ? { code: "account_paused", message: error.message }
+              : { code: "conflict", message: error.message };
+      } else {
+        throw error;
+      }
+    }
   }
 
   const sessionSpend = options.studioSessionId
@@ -1061,6 +1280,7 @@ export async function enqueueStudioMedia(
     audioTrackId,
     audioCoverage,
     audioQueuedClipCount,
+    ...(audioError ? { audioError } : {}),
     ...(sessionSpend ? { sessionSpend } : {}),
   };
 }

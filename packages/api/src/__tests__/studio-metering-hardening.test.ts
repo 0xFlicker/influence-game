@@ -20,8 +20,9 @@ import {
 } from "../services/audio-tracks.js";
 import { AudioProviderFailure } from "../services/audio-provider.js";
 import type { GeminiBatchClient } from "../services/audio-gemini-batch.js";
-import { readAudioSource } from "../services/audio-source.js";
-import { freezeLiveVoices } from "../services/audio-voices.js";
+import { readAudioPublication } from "../services/audio-publication.js";
+import { audioRecipe, readAudioSource } from "../services/audio-source.js";
+import { freezeLiveVoices, previewGameVoices } from "../services/audio-voices.js";
 import {
   GOOGLE_TTS_MODEL,
   VOICE_ASSIGNMENT_VERSION,
@@ -1569,6 +1570,64 @@ describe("Pass A metering, render retry, sparse audio, and retake hardening", ()
     expect(zeroVisualJobs).toHaveLength(0);
     expect(zeroAudioTracks).toHaveLength(0);
 
+    // 2b. Combined visual+audio enqueue when credit_enforced operator can afford ONLY visuals
+    //     (NOT visuals + audio) MUST reject 402 upfront before dispatching ANY visual job or hold,
+    //     keeping planHash unchanged so a top-up + retry succeeds cleanly.
+    const visualOnlyHold = Math.max(mediaPlan.visuals.quote.maxHoldMillicredits, 1_000);
+    expect(mediaPlan.audio.quote.maxHoldMillicredits).toBeGreaterThan(0);
+    await db
+      .update(schema.creditAccounts)
+      .set({ grantMillicredits: visualOnlyHold, heldMillicredits: 0 })
+      .where(eq(schema.creditAccounts.userId, "producer-user"));
+
+    const visualOnlyCombinedRes = await app.request(`/api/admin/production/games/${gameId}/media/enqueue`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${producerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        requestId: "a16-combined-visual-only-budget",
+        planHash: mediaPlan.planHash,
+        momentIds,
+        audience: "public",
+        thinking: false,
+        visuals: true,
+        audio: true,
+      }),
+    });
+    expect(visualOnlyCombinedRes.status).toBe(402);
+    const partialRejectVisualJobs = await db
+      .select()
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.gameId, gameId));
+    const partialRejectAudioTracks = await db
+      .select()
+      .from(schema.gameAudioTracks)
+      .where(eq(schema.gameAudioTracks.gameId, gameId));
+    expect(partialRejectVisualJobs).toHaveLength(0);
+    expect(partialRejectAudioTracks).toHaveLength(0);
+    [account] = await db
+      .select()
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, "producer-user"));
+    expect(account?.heldMillicredits).toBe(0);
+    // Plan hash remains identical because zero visual jobs were committed/dispatched.
+    const replannedAfterReject = await planStudioMedia(db, gameId, {
+      momentIds,
+      audience: "public",
+      thinking: false,
+      visuals: true,
+      audio: true,
+    });
+    expect(replannedAfterReject.planHash).toBe(mediaPlan.planHash);
+
+    // Reset to zero before continuing with House Cut backfill check
+    await db
+      .update(schema.creditAccounts)
+      .set({ grantMillicredits: 0, heldMillicredits: 0 })
+      .where(eq(schema.creditAccounts.userId, "producer-user"));
+
     // 3. House Cut backfill at zero balance rejects and preserves credit_enforced.
     await expect(
       backfillHouseCuts(db, gameId, { audience: "public" }, "producer-user"),
@@ -2261,5 +2320,282 @@ describe("Pass A metering, render retry, sparse audio, and retake hardening", ()
       .from(schema.renderJobs)
       .where(eq(schema.renderJobs.id, preparedJob.id));
     expect(preparedFinalRow?.requestedBy).toBe("producer-user");
+  });
+
+  test("PR #583 Finding 1: retake commits version + checkpoint atomically and recovers committed succeeded attempt 3 without re-synthesis or false failure", async () => {
+    const { gameId } = await seedCompletedInfluenceGame(db, "retake-atomic");
+    const source = await readAudioSource(db, gameId);
+    expect(source.lines.length).toBeGreaterThanOrEqual(2);
+    const moment1 = source.lines[0]!.productionMomentId ?? source.lines[0]!.momentId;
+    const moment2 = source.lines[1]!.productionMomentId ?? source.lines[1]!.momentId;
+
+    // Part A: atomic version + checkpoint commit across clip preemption between clip 1 and clip 2.
+    const batchRetake = await enqueueAudioClipRetake(
+      db,
+      gameId,
+      "producer-user",
+      {
+        requestId: "retake-atomic-2-clips",
+        momentIds: [moment1, moment2],
+        autoActivate: true,
+      },
+      { isProducer: true },
+    );
+
+    const abortController = new AbortController();
+    const synthesisCallsByText = new Map<string, number>();
+    const firstSliceOutcome = await runAudioClipRetakeJob(db, {
+      onlyJobId: batchRetake.jobId,
+      signal: abortController.signal,
+      provider: async (recipe) => {
+        const count = (synthesisCallsByText.get(recipe.synthesisText) ?? 0) + 1;
+        synthesisCallsByText.set(recipe.synthesisText, count);
+        // Trigger preemption immediately after clip 1 finishes provider synthesis, so clip 1
+        // commits atomically and clip 2 hits signal.aborted before dispatch.
+        if (synthesisCallsByText.size === 1) {
+          setTimeout(() => abortController.abort(), 0);
+        }
+        return {
+          bytes: FAKE_MP3,
+          durationMs: 1_500,
+          evidence: {
+            provider: recipe.voice.provider,
+            model: "test-tts",
+            status: 200,
+            requestId: `req-atomic-${count}`,
+            elapsedMs: 10,
+          },
+        };
+      },
+    });
+    expect(firstSliceOutcome).toBe("interrupted");
+
+    const [midJob] = await db
+      .select()
+      .from(schema.audioClipRetakeJobs)
+      .where(eq(schema.audioClipRetakeJobs.id, batchRetake.jobId));
+    expect(midJob?.status).toBe("queued");
+    expect(midJob?.completedCount).toBe(1);
+    const midPayload = (await readJson(midJob!.requestPayload!)) as {
+      items: Array<{ status: string; versionId?: string; clipId?: string }>;
+    };
+    expect(midPayload.items[0]?.status).toBe("ready");
+    expect(midPayload.items[0]?.versionId).toBeTruthy();
+    expect(midPayload.items[1]?.status).toBe("pending");
+
+    const secondSliceOutcome = await runAudioClipRetakeJob(db, {
+      onlyJobId: batchRetake.jobId,
+      provider: async (recipe) => {
+        const count = (synthesisCallsByText.get(recipe.synthesisText) ?? 0) + 1;
+        synthesisCallsByText.set(recipe.synthesisText, count);
+        return {
+          bytes: FAKE_MP3,
+          durationMs: 1_500,
+          evidence: {
+            provider: recipe.voice.provider,
+            model: "test-tts",
+            status: 200,
+            requestId: `req-atomic-resume-${count}`,
+            elapsedMs: 10,
+          },
+        };
+      },
+    });
+    expect(secondSliceOutcome).toBe("processed");
+    // Each line was synthesized strictly once (zero duplicate synthesis/billing for clip 1).
+    for (const count of synthesisCallsByText.values()) {
+      expect(count).toBe(1);
+    }
+
+    // Part B: simulate historical/crashed state where attempt 3 committed its version + succeeded attempt
+    // BEFORE retakeJobs.requestPayload was updated (item still pending, 3 attempts in DB).
+    const crashRetake = await enqueueAudioClipRetake(
+      db,
+      gameId,
+      "producer-user",
+      {
+        requestId: "retake-recover-attempt-3",
+        momentIds: [moment1],
+        autoActivate: true,
+        direction: { style: "whispered" },
+      },
+      { isProducer: true },
+    );
+
+    const [activeTrack] = await db
+      .select()
+      .from(schema.gameAudioTracks)
+      .where(and(eq(schema.gameAudioTracks.gameId, gameId), eq(schema.gameAudioTracks.active, true)));
+    const [clipRow] = await db
+      .select()
+      .from(schema.gameAudioClips)
+      .where(and(eq(schema.gameAudioClips.trackId, activeTrack!.id), eq(schema.gameAudioClips.momentId, source.lines[0]!.momentId)));
+    const voices = await readJson(activeTrack!.voices);
+    const defaultVoice = voices[source.lines[0]!.speakerId ?? "house"]!;
+    const directedRecipe = audioRecipe(source.lines[0]!, defaultVoice, { style: "whispered" });
+    const directedRecipeHash = sha256StableJson(directedRecipe);
+    const storedAudio = await storeBinary(FAKE_MP3);
+    const storedRecipe = await storeJson(directedRecipe);
+    const storedEvidence = await storeJson({ simulated: true });
+
+    const preCommittedVersionId = randomUUID();
+    await db.insert(schema.gameAudioVersions).values({
+      id: preCommittedVersionId,
+      clipId: clipRow!.id,
+      recipeHash: directedRecipeHash,
+      recipe: storedRecipe,
+      directionMeta: { style: "whispered", voiceId: defaultVoice.voiceId, provider: defaultVoice.provider === "google" ? "gemini" : "xai", serviceTier: "standard" },
+      costMicrousd: 1200,
+      unpriced: false,
+      audio: storedAudio,
+      durationMs: 1_800,
+    });
+    await db.insert(schema.gameAudioAttempts).values([
+      {
+        clipId: clipRow!.id,
+        leaseId: crashRetake.jobId,
+        status: "failed",
+        billableCharacters: 40,
+        costMicrousd: 0,
+        provider: defaultVoice.provider === "google" ? "gemini" : "xai",
+        serviceTier: "standard",
+        evidence: storedEvidence,
+      },
+      {
+        clipId: clipRow!.id,
+        leaseId: crashRetake.jobId,
+        status: "failed",
+        billableCharacters: 40,
+        costMicrousd: 0,
+        provider: defaultVoice.provider === "google" ? "gemini" : "xai",
+        serviceTier: "standard",
+        evidence: storedEvidence,
+      },
+      {
+        clipId: clipRow!.id,
+        leaseId: crashRetake.jobId,
+        status: "succeeded",
+        billableCharacters: 40,
+        costMicrousd: 1200,
+        provider: defaultVoice.provider === "google" ? "gemini" : "xai",
+        serviceTier: "standard",
+        responseAudio: storedAudio,
+        evidence: storedEvidence,
+      },
+    ]);
+
+    let providerCalled = 0;
+    const recoveredOutcome = await runAudioClipRetakeJob(db, {
+      onlyJobId: crashRetake.jobId,
+      provider: async () => {
+        providerCalled++;
+        throw new Error("Provider must not be invoked when attempt 3 already committed");
+      },
+    });
+    expect(recoveredOutcome).toBe("processed");
+    expect(providerCalled).toBe(0);
+
+    const [recoveredJob] = await db
+      .select()
+      .from(schema.audioClipRetakeJobs)
+      .where(eq(schema.audioClipRetakeJobs.id, crashRetake.jobId));
+    expect(recoveredJob?.status).toBe("ready");
+    expect(recoveredJob?.completedCount).toBe(1);
+    expect(recoveredJob?.failedCount).toBe(0);
+
+    const [updatedClip] = await db
+      .select()
+      .from(schema.gameAudioClips)
+      .where(eq(schema.gameAudioClips.id, clipRow!.id));
+    expect(updatedClip?.activeVersionId).toBe(preCommittedVersionId);
+  });
+
+  test("PR #583 Finding 2: retake on completed game with only an inactive failed full backfill creates a publishable partial track", async () => {
+    const { gameId } = await seedCompletedInfluenceGame(db, "retake-failed-backfill");
+    const source = await readAudioSource(db, gameId);
+    const voices = await previewGameVoices(db, gameId);
+    const [voicesPayload, manifestPayload] = await Promise.all([storeJson(voices), storeJson(source)]);
+
+    // Seed the game's ONLY audio track as a failed inactive full backfill.
+    const [failedBackfill] = await db
+      .insert(schema.gameAudioTracks)
+      .values({
+        gameId,
+        mode: "backfill",
+        coverage: "full",
+        geminiDeliveryMode: "flex",
+        status: "failed",
+        active: false,
+        voices: voicesPayload,
+        manifest: manifestPayload,
+        budgetUsd: 1,
+        throughEventSequence: source.throughEventSequence,
+        readyEventSequence: 0,
+        error: "Synthetic provider outage",
+        createdById: "producer-user",
+      })
+      .returning();
+
+    const targetLine = source.lines[0]!;
+    const targetMomentId = targetLine.productionMomentId ?? targetLine.momentId;
+    const retake = await enqueueAudioClipRetake(
+      db,
+      gameId,
+      "producer-user",
+      {
+        requestId: "retake-over-failed-backfill",
+        momentIds: [targetMomentId],
+        autoActivate: true,
+      },
+      { isProducer: true },
+    );
+
+    const outcome = await runAudioClipRetakeJob(db, {
+      onlyJobId: retake.jobId,
+      provider: async (recipe) => ({
+        bytes: FAKE_MP3,
+        durationMs: 1_400,
+        evidence: {
+          provider: recipe.voice.provider,
+          model: "test-tts",
+          status: 200,
+          requestId: "req-failed-backfill-retake",
+          elapsedMs: 12,
+        },
+      }),
+    });
+    expect(outcome).toBe("processed");
+
+    // Failed full backfill remains untouched & inactive; a new publishable active partial track exists.
+    const allTracks = await db
+      .select()
+      .from(schema.gameAudioTracks)
+      .where(eq(schema.gameAudioTracks.gameId, gameId));
+    expect(allTracks).toHaveLength(2);
+    const oldTrack = allTracks.find(row => row.id === failedBackfill!.id);
+    const newTrack = allTracks.find(row => row.id !== failedBackfill!.id);
+    expect(oldTrack?.active).toBe(false);
+    expect(oldTrack?.status).toBe("failed");
+    expect(oldTrack?.coverage).toBe("full");
+    expect(newTrack?.active).toBe(true);
+    expect(newTrack?.coverage).toBe("partial");
+    expect(newTrack?.status).toBe("ready");
+
+    // Both active publication and pinned export reads MUST surface the auto-activated retake clip.
+    const activePub = await readAudioPublication(db, gameId, "public", false, true);
+    expect(activePub).not.toBeNull();
+    expect(activePub!.id).toBe(newTrack!.id);
+    const publishedClip = activePub!.clips.find(clip => clip.momentId === targetMomentId);
+    expect(publishedClip).toBeTruthy();
+
+    const pinnedPub = await readAudioPublication(db, gameId, "public", false, true, [publishedClip!.versionId]);
+    expect(pinnedPub).not.toBeNull();
+    expect(pinnedPub!.clips).toHaveLength(1);
+    expect(pinnedPub!.clips[0]?.versionId).toBe(publishedClip!.versionId);
+
+    const takes = await readAudioClipTakes(db, gameId, targetMomentId);
+    expect(takes.activeVersionId).toBe(publishedClip!.versionId);
+    expect(takes.takes).toHaveLength(1);
+    expect(takes.takes[0]?.active).toBe(true);
   });
 });

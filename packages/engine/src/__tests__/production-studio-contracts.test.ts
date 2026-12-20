@@ -307,7 +307,25 @@ describe("Phase 2 Studio task cost fields & media/retake HTTP contracts", () => 
       sessionSpend,
     };
     expect(decodeStudioMediaEnqueueResponse(enqueueRes)).toEqual(enqueueRes);
+    const partialEnqueueRes = {
+      ...enqueueRes,
+      audioCoverage: null,
+      audioQueuedClipCount: 0,
+      audioError: {
+        code: "insufficient_credits" as const,
+        message: "Insufficient credits: 0 mCr available, 2500 mCr required",
+        availableMillicredits: 0,
+        requiredMillicredits: 2500,
+      },
+    };
+    expect(decodeStudioMediaEnqueueResponse(partialEnqueueRes)).toEqual(partialEnqueueRes);
     expect(() => decodeStudioMediaEnqueueResponse({ ...enqueueRes, audioCoverage: "half" })).toThrow();
+    expect(() =>
+      decodeStudioMediaEnqueueResponse({
+        ...enqueueRes,
+        audioError: { code: "unknown_code", message: "bad" },
+      }),
+    ).toThrow();
   });
 
   test("validates Batch Visuals and Sparse Audio Generate requests and responses", () => {
