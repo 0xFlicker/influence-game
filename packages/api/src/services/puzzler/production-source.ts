@@ -1,4 +1,4 @@
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, isNull } from "drizzle-orm";
 import { canonicalDigest } from "@influence/engine/competitions/schemas";
 import type { SceneMoment } from "@influence/engine/competitions/scene";
 import { puzzlerNarratorText } from "@influence/engine/puzzler/narrator-text";
@@ -188,9 +188,96 @@ async function readCachedSceneSource(
   tx: Pick<DrizzleDB, "select">,
   match: typeof schema.puzzlerMatches.$inferSelect,
   audience: PuzzlerAudience,
+  pinnedSourceDigest?: string,
 ): Promise<PuzzlerSceneSource | null> {
-  const { revision } = await latestPublication(tx, match.versionDigest);
   const audienceKey = canonicalDigest(audience);
+  const verifyCache = async (cache: {
+    body: typeof schema.puzzlerPresentationSources.$inferSelect.body;
+    sourceDigest: string | null;
+    sourceHead: number;
+    sourceHeadHash: string;
+  }): Promise<PuzzlerSceneSource | null> => {
+    if (cache.sourceHeadHash !== match.headHash) {
+      throw new PuzzlerProductionSourceError("Puzzler replay source head hash mismatch", 409);
+    }
+    const stored = (await readJson(cache.body)) as PuzzlerSceneSource & { viewObservation?: unknown };
+    const { status: _status, sourceDigest, viewObservation: _viewObs, ...identity } = stored;
+    if (
+      identity.gameId !== match.gameId ||
+      identity.versionDigest !== match.versionDigest ||
+      canonicalDigest(identity.audience) !== audienceKey ||
+      sourceDigest !== canonicalDigest(identity) ||
+      (cache.sourceDigest && cache.sourceDigest !== sourceDigest)
+    ) {
+      throw new PuzzlerProductionSourceError("Retained Puzzler replay identity mismatch", 409);
+    }
+    if (pinnedSourceDigest !== undefined && sourceDigest !== pinnedSourceDigest) {
+      return null;
+    }
+    const source: PuzzlerSceneSource = { ...identity, sourceDigest, status: match.status };
+    if (match.status === "completed" && !source.moments.at(-1)?.result) {
+      throw new PuzzlerProductionSourceError("Completed Puzzler replay lacks an accepted result", 409);
+    }
+    return source;
+  };
+
+  if (pinnedSourceDigest !== undefined) {
+    // Resolve pinned reads strictly by immutable sourceDigest across retained original and
+    // non-discarded presenter projections rather than following latestPublication().
+    const [originalCache] = await tx
+      .select({
+        body: schema.puzzlerPresentationSources.body,
+        sourceDigest: schema.puzzlerPresentationSources.sourceDigest,
+        sourceHead: schema.puzzlerPresentationSources.sourceHead,
+        sourceHeadHash: schema.puzzlerPresentationSources.sourceHeadHash,
+      })
+      .from(schema.puzzlerPresentationSources)
+      .where(
+        and(
+          eq(schema.puzzlerPresentationSources.gameId, match.gameId),
+          eq(schema.puzzlerPresentationSources.versionDigest, match.versionDigest),
+          eq(schema.puzzlerPresentationSources.audienceKey, audienceKey),
+          eq(schema.puzzlerPresentationSources.sourceHead, match.head),
+        ),
+      )
+      .limit(1);
+    if (originalCache && (originalCache.sourceDigest === null || originalCache.sourceDigest === pinnedSourceDigest)) {
+      const verified = await verifyCache(originalCache);
+      if (verified) return verified;
+    }
+
+    const [presenterCache] = await tx
+      .select({
+        body: schema.puzzlerPresenterSources.body,
+        sourceDigest: schema.puzzlerPresenterSources.sourceDigest,
+        sourceHead: schema.puzzlerPresenterSources.sourceHead,
+        sourceHeadHash: schema.puzzlerPresenterSources.sourceHeadHash,
+      })
+      .from(schema.puzzlerPresenterSources)
+      .innerJoin(
+        schema.puzzlerVersionPresenters,
+        and(
+          eq(schema.puzzlerVersionPresenters.versionDigest, schema.puzzlerPresenterSources.versionDigest),
+          eq(schema.puzzlerVersionPresenters.revision, schema.puzzlerPresenterSources.revision),
+        ),
+      )
+      .where(
+        and(
+          eq(schema.puzzlerPresenterSources.gameId, match.gameId),
+          eq(schema.puzzlerPresenterSources.versionDigest, match.versionDigest),
+          eq(schema.puzzlerPresenterSources.audienceKey, audienceKey),
+          eq(schema.puzzlerPresenterSources.sourceHead, match.head),
+          eq(schema.puzzlerPresenterSources.sourceDigest, pinnedSourceDigest),
+          isNull(schema.puzzlerVersionPresenters.discardedAt),
+        ),
+      )
+      .orderBy(desc(schema.puzzlerPresenterSources.revision))
+      .limit(1);
+    if (!presenterCache) return null;
+    return await verifyCache(presenterCache);
+  }
+
+  const { revision } = await latestPublication(tx, match.versionDigest);
   const table = revision === null ? schema.puzzlerPresentationSources : schema.puzzlerPresenterSources;
   const [cache] = await tx
     .select({
@@ -212,25 +299,7 @@ async function readCachedSceneSource(
     .orderBy(desc(table.sourceHead))
     .limit(1);
   if (!cache) return null;
-  if (cache.sourceHeadHash !== match.headHash) {
-    throw new PuzzlerProductionSourceError("Puzzler replay source head hash mismatch", 409);
-  }
-  const stored = (await readJson(cache.body)) as PuzzlerSceneSource & { viewObservation?: unknown };
-  const { status: _status, sourceDigest, viewObservation: _viewObs, ...identity } = stored;
-  if (
-    identity.gameId !== match.gameId ||
-    identity.versionDigest !== match.versionDigest ||
-    canonicalDigest(identity.audience) !== audienceKey ||
-    sourceDigest !== canonicalDigest(identity) ||
-    (cache.sourceDigest && cache.sourceDigest !== sourceDigest)
-  ) {
-    throw new PuzzlerProductionSourceError("Retained Puzzler replay identity mismatch", 409);
-  }
-  const source: PuzzlerSceneSource = { ...identity, sourceDigest, status: match.status };
-  if (match.status === "completed" && !source.moments.at(-1)?.result) {
-    throw new PuzzlerProductionSourceError("Completed Puzzler replay lacks an accepted result", 409);
-  }
-  return source;
+  return await verifyCache(cache);
 }
 
 export async function loadPuzzlerSceneSourceForProduction(
@@ -238,6 +307,7 @@ export async function loadPuzzlerSceneSourceForProduction(
   gameId: string,
   audience: PuzzlerProductionAudience,
   allowMaterialize = false,
+  pinnedSourceDigest?: string,
 ): Promise<PuzzlerSceneSource> {
   const [match] = await db
     .select()
@@ -250,8 +320,11 @@ export async function loadPuzzlerSceneSourceForProduction(
     throw new PuzzlerProductionSourceError("Puzzler match has no accepted events yet", 409);
   }
   const puzzlerAudience = toPuzzlerSceneAudience(audience);
-  const cached = await readCachedSceneSource(db, match, puzzlerAudience);
+  const cached = await readCachedSceneSource(db, match, puzzlerAudience, pinnedSourceDigest);
   if (cached) return cached;
+  if (pinnedSourceDigest !== undefined) {
+    throw new PuzzlerProductionSourceError("Production source snapshot changed", 409);
+  }
   if (allowMaterialize) {
     return readPuzzlerSceneSource(db as DrizzleDB, gameId, puzzlerAudience);
   }
@@ -399,7 +472,8 @@ export async function buildPuzzlerProductionSourceSnapshot(
     tx,
     resolvedGame.id,
     options.audience,
-    options.allowMaterialize === true,
+    options.allowMaterialize === true && options.snapshot === undefined,
+    options.snapshot?.sourceDigest,
   );
   if (options.snapshot && options.snapshot.sourceDigest !== rawSceneSource.sourceDigest) {
     throw new PuzzlerProductionSourceError("Production source snapshot changed", 409);

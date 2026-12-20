@@ -356,9 +356,14 @@ export async function generateBuildRoomBackgrounds(
       });
       outcome.rooms.push(generated);
     } catch (error) {
+      if (input.signal?.aborted) {
+        input.signal.throwIfAborted();
+      }
       outcome.failures.push(`${room.id}: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
-      await reconcileRoomTotals(room.id);
+      if (!input.signal?.aborted) {
+        await reconcileRoomTotals(room.id);
+      }
     }
   }
   return outcome;
@@ -425,11 +430,16 @@ export async function regenerateVersionRooms(
         provenance: asset.provenance,
       });
     } catch (error) {
+      if (options.signal?.aborted) {
+        options.signal.throwIfAborted();
+      }
       failures.push(`${room.id}: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
-      const totals = await readOperationAttemptTotals(db, ownerId, operationKey);
-      totalCostMicrousd += totals.costMicrousd;
-      unpricedCalls += totals.unpricedCalls;
+      if (!options.signal?.aborted) {
+        const totals = await readOperationAttemptTotals(db, ownerId, operationKey);
+        totalCostMicrousd += totals.costMicrousd;
+        unpricedCalls += totals.unpricedCalls;
+      }
     }
   }
 

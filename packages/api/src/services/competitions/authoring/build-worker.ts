@@ -730,6 +730,7 @@ async function work(db: DrizzleDB, claimed: BuildRow, signal: AbortSignal) {
             remainingBudgetUsd: remaining,
             signal,
           });
+          signal.throwIfAborted();
           progress.roomGenerationAttempted = true;
           if (roomOutcome.rooms.length > 0) {
             progress.roomAssets = await storeJson(roomOutcome.rooms);

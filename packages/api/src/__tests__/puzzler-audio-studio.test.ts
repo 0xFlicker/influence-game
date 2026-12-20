@@ -1974,6 +1974,28 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
       expect(uncertainOutcome.estimatedCostUsd).toBe(0);
       expect(uncertainOutcome.unpricedCalls).toBe(1);
       expect(uncertainOutcome.failures).toHaveLength(1);
+
+      // Case 3 (PR #583 R3 Finding 1): Shutdown abort during a single-room build MUST rethrow
+      // rather than converting cancellation into an optional failure so build-worker does not
+      // mark roomGenerationAttempted = true and permanently skip recovery.
+      const abortController = new AbortController();
+      globalThis.fetch = Object.assign(
+        async () => {
+          abortController.abort(new Error("worker shutdown"));
+          throw abortController.signal.reason;
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      await expect(
+        generateBuildRoomBackgrounds(db, {
+          buildId: `build-abort-${randomUUID().slice(0, 8)}`,
+          ownerId: "room-owner",
+          repositoryRoot: competitionRepositoryRoot,
+          backgroundId: "influence/rooms-v1/lobby",
+          design: { ...design, communication: [] },
+          signal: abortController.signal,
+        }),
+      ).rejects.toThrow("worker shutdown");
     } finally {
       globalThis.fetch = originalFetch;
       if (savedGemini === undefined) delete process.env.GEMINI_API_KEY;

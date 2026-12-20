@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { GameState, Phase, type GameTurnIntentV1 } from "@influence/engine";
+import { computeRenderCostMicrousd } from "@influence/engine/credit-metering";
 import type { RenderExecution } from "@influence/engine/render-execution-config";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { createSessionToken, type AuthEnv } from "../middleware/auth.js";
@@ -53,10 +54,15 @@ import {
   STUDIO_SESSION_ID_HEADER,
 } from "../services/credit-metering.js";
 import {
+  claimRenderJob,
   createPreparingRenderJob,
   createRenderJob,
   finalizeRenderJobHold,
+  outputTarget,
+  queueRenderJob,
+  requestRenderFinalization,
   retryRenderJob,
+  verifyPendingRenderById,
 } from "../services/render-jobs.js";
 import { orderProductionRender } from "../services/production-render-order.js";
 import { dispatchRenderJobs } from "../services/render-job-dispatch.js";
@@ -3518,6 +3524,98 @@ describe("Pass A metering, render retry, sparse audio, and retake hardening", ()
       else process.env.RENDER_JOB_DISPATCH_URL = prevDispatchUrl;
       if (prevDispatchSecret === undefined) delete process.env.RENDER_JOB_DISPATCH_SECRET;
       else process.env.RENDER_JOB_DISPATCH_SECRET = prevDispatchSecret;
+    }
+  });
+
+  test("PR #583 R3 Finding 2: render compute billing stops at requestRenderFinalization even when verification runs minutes later", async () => {
+    const { gameId } = await seedCompletedInfluenceGame(db, "render-finalize-clock");
+    setRenderObjectStorageForTests({
+      upload: async () => ({ url: "https://storage.test/upload", headers: {} }),
+      download: async () => "https://storage.test/download",
+      verify: async () => {},
+    });
+    try {
+      await ensureCreditAccount(db, "render-clock-user", { isProducer: false });
+      await db
+        .update(schema.creditAccounts)
+        .set({ billingMode: "credit_enforced", grantMillicredits: 500_000, purchasedMillicredits: 0, heldMillicredits: 0 })
+        .where(eq(schema.creditAccounts.userId, "render-clock-user"));
+
+      const job = await createRenderJob(db, {
+        gameId,
+        userId: "render-clock-user",
+        requestKey: "render-finalize-clock-1",
+        rendererDigest: WORKER_DIGEST,
+        input: {
+          version: 1,
+          workload: "studio-export",
+          selectionHash: `sha256:${"e".repeat(64)}`,
+          files: [{ path: "manifest.json", sha256: "d".repeat(64), byteLength: 2 }],
+        },
+      });
+      await reserveCreditHold(db, {
+        idempotencyKey: renderJobHoldKey(job.id, job.executionId),
+        userId: "render-clock-user",
+        gameId,
+        operationKind: "render_export",
+        targetId: job.id,
+        holdMillicredits: 100_000,
+        isProducer: false,
+        preserveExistingBillingMode: true,
+      });
+
+      await queueRenderJob(db, job.id);
+      const claimed = await claimRenderJob(db, job.id, "worker-clock", WORKER_DIGEST, job.executionId);
+      const outputSha = "f".repeat(64);
+      const outputBytes = 2_000_000;
+      await outputTarget(db, job.id, claimed.leaseToken, outputSha, outputBytes);
+      await requestRenderFinalization(db, job.id, claimed.leaseToken, {
+        schema: "house.replay-export-receipt",
+        outputHash: outputSha,
+        bytes: outputBytes,
+      });
+
+      const [verifyingRow] = await db
+        .select()
+        .from(schema.renderJobs)
+        .where(eq(schema.renderJobs.id, job.id));
+      expect(verifyingRow?.state).toBe("verifying");
+      expect(verifyingRow?.finishedAt).toBeInstanceOf(Date);
+
+      // Simulate a 40s worker render/upload followed by a 10-minute verifier delay.
+      const finalizedAt = new Date(Date.now() - 600_000);
+      const claimedAt = new Date(finalizedAt.getTime() - 40_000);
+      await db
+        .update(schema.renderJobs)
+        .set({ claimedAt, finishedAt: finalizedAt })
+        .where(eq(schema.renderJobs.id, job.id));
+
+      await verifyPendingRenderById(db, job.id);
+
+      const expectedCostMicrousd = computeRenderCostMicrousd({ wallSeconds: 40, egressBytes: outputBytes });
+      const inflatedCostMicrousd = computeRenderCostMicrousd({ wallSeconds: 640, egressBytes: outputBytes });
+      expect(inflatedCostMicrousd).toBeGreaterThan(expectedCostMicrousd);
+
+      const [doneRow] = await db
+        .select()
+        .from(schema.renderJobs)
+        .where(eq(schema.renderJobs.id, job.id));
+      expect(doneRow?.state).toBe("succeeded");
+      expect(doneRow?.costMicrousd).toBe(expectedCostMicrousd);
+      expect(doneRow?.finishedAt?.getTime()).toBe(finalizedAt.getTime());
+
+      const [ledger] = await db
+        .select()
+        .from(schema.creditLedgerEntries)
+        .where(
+          and(
+            eq(schema.creditLedgerEntries.operationKind, "render_export"),
+            eq(schema.creditLedgerEntries.targetId, job.id),
+          ),
+        );
+      expect(ledger?.providerCostMicrousd).toBe(expectedCostMicrousd);
+    } finally {
+      setRenderObjectStorageForTests(undefined);
     }
   });
 });

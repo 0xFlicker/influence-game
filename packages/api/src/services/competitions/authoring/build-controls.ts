@@ -348,6 +348,16 @@ export async function applyBuildControl(db: DrizzleDB, ownerId: string, id: stri
 
   const checkpoint = await storeJson(progress);
   const eventBody = await storeJson({ checkpoint, evidence: undefined });
+  const hasPendingControls = Boolean(control.steeringNote?.trim() || priorDiagnostic || control.model || control.reasoning);
+  const storedControls = hasPendingControls
+    ? await storeJson({
+        ...(control.steeringNote?.trim() ? { steeringNote: control.steeringNote.trim() } : {}),
+        ...(priorDiagnostic ? { priorDiagnostic } : {}),
+        ...(control.model ? { nextModel: control.model } : {}),
+        ...(control.reasoning ? { nextReasoning: control.reasoning } : {}),
+        requestedAt: new Date(now).toISOString(),
+      })
+    : undefined;
   const updatedRow = await db.transaction(async tx => {
     await assertCompetitionOperator(tx, ownerId);
     const [fresh] = await tx.select().from(builds).where(and(eq(builds.id, id), eq(builds.ownerId, ownerId))).for("update");
@@ -371,29 +381,21 @@ export async function applyBuildControl(db: DrizzleDB, ownerId: string, id: stri
       stage: "authoring",
       body: eventBody,
     });
+    // Persist updated budget, deadline, steering controls, and cleared pause flag atomically
+    // in the same transaction BEFORE the build becomes claimable or wakes a worker.
+    await upsertBuildRuntime(tx, id, {
+      workspaceStatus: "active",
+      workspaceDeadlineAt: nextDeadline,
+      maxBuildCostMicrousd: nextMaxBudgetMicrousd,
+      pauseRequestedAt: null,
+      ...(storedControls !== undefined ? { controls: storedControls } : {}),
+      ...(control.model ? { activeModel: control.model } : {}),
+      ...(control.reasoning ? { activeReasoning: control.reasoning } : {}),
+      liveStep: "Resuming Codex workspace",
+      lastActivityAt: new Date(now),
+    });
     await schedulePuzzlerJob(tx, "puzzler_build", id, true);
     return saved!;
-  });
-
-  if (control.steeringNote?.trim() || priorDiagnostic || control.model || control.reasoning) {
-    await writeBuildPendingControls(db, id, {
-      ...(control.steeringNote?.trim() ? { steeringNote: control.steeringNote.trim() } : {}),
-      ...(priorDiagnostic ? { priorDiagnostic } : {}),
-      ...(control.model ? { nextModel: control.model } : {}),
-      ...(control.reasoning ? { nextReasoning: control.reasoning } : {}),
-      requestedAt: new Date(now).toISOString(),
-    });
-  }
-
-  await upsertBuildRuntime(db, id, {
-    workspaceStatus: "active",
-    workspaceDeadlineAt: nextDeadline,
-    maxBuildCostMicrousd: nextMaxBudgetMicrousd,
-    pauseRequestedAt: null,
-    ...(control.model ? { activeModel: control.model } : {}),
-    ...(control.reasoning ? { activeReasoning: control.reasoning } : {}),
-    liveStep: "Resuming Codex workspace",
-    lastActivityAt: new Date(now),
   });
 
   const noteParts = [`+${addMinutes}m window`];

@@ -1243,4 +1243,121 @@ describe("Puzzler × Neon Producer Studio integration", () => {
       setRenderObjectStorageForTests(undefined);
     }
   });
+
+  test("PR #583 R3 Finding 4: pinned Puzzler source and media reads resolve by immutable sourceDigest after publishing newer presenter revisions", async () => {
+    const fixture = await seedPuzzlerAndInfluenceFixture(db);
+    const [match] = await db
+      .select()
+      .from(schema.puzzlerMatches)
+      .where(eq(schema.puzzlerMatches.gameId, fixture.puzzlerGameId));
+    expect(match).toBeDefined();
+
+    // 1. Read unpinned source while `original` is published and retain its snapshot + room URL.
+    const origRes = await apiRequest(
+      `/api/admin/production/games/${fixture.puzzlerGameId}/source?audience=omniscient&thinking=on`,
+      { token: compOnlyToken },
+    );
+    expect(origRes.status).toBe(200);
+    const origBody = (await origRes.json()) as {
+      snapshot: { sourceDigest: string; sourceHash: string };
+      puzzlerSource: PuzzlerSceneSource;
+    };
+    const origAssetUrl = origBody.puzzlerSource.assets.find((a) => a.id === "main_arena")?.url;
+    expect(origAssetUrl).toBeTruthy();
+
+    const audienceKey = canonicalDigest({ kind: "combined" });
+    const seedPublishedRevision = async (revision: number, generation: number, title: string) => {
+      const presenterBytes = Buffer.from(`// presenter rev ${revision}`);
+      const presenterDigest = byteDigest(presenterBytes);
+      await db.insert(schema.puzzlerVersionPresenters).values({
+        versionDigest: fixture.versionDigest,
+        revision,
+        label: `Presentation edit ${revision}`,
+        actorId: "dual-user",
+        rendererDigest: RENDERER_DIGEST,
+        presenterDigest,
+        authoring: await storeJson({ file: { path: `present-r${revision}.ts`, content: `// rev ${revision}` }, parentRevision: "original" }),
+        presenter: await storeBinary(presenterBytes),
+      });
+      const updatedMoments = origBody.puzzlerSource.moments.map((m, idx) =>
+        idx === 0 ? { ...m, scene: { ...m.scene, title } } : m,
+      );
+      const rawAssets = origBody.puzzlerSource.assets.map((a) => ({
+        ...a,
+        url: `/api/puzzler/${encodeURIComponent(fixture.puzzlerGameId)}/assets/${encodeURIComponent(a.id)}?audience=combined`,
+      }));
+      const identity = {
+        gameId: fixture.puzzlerGameId,
+        versionDigest: fixture.versionDigest,
+        rendererDigest: RENDERER_DIGEST,
+        audience: { kind: "combined" as const },
+        seats: origBody.puzzlerSource.seats,
+        moments: updatedMoments,
+        assets: rawAssets,
+      };
+      const sourceDigest = canonicalDigest(identity);
+      const cached: PuzzlerSceneSource = { ...identity, sourceDigest, status: "completed" };
+      await db.insert(schema.puzzlerPresenterSources).values({
+        gameId: fixture.puzzlerGameId,
+        versionDigest: fixture.versionDigest,
+        revision,
+        audienceKey,
+        sourceHead: match!.head,
+        sourceHeadHash: match!.headHash,
+        sourceDigest,
+        body: await storeJson(cached),
+      });
+      await db.insert(schema.puzzlerVersionPublications).values({
+        versionDigest: fixture.versionDigest,
+        generation,
+        revision,
+        actorId: "dual-user",
+      });
+      return { sourceDigest };
+    };
+
+    // 2. Publish revision r1 -> unpinned reads advance to r1, while original pinned source + media STILL succeed.
+    const r1 = await seedPublishedRevision(1, 1, "Neon Signal Auction (Rev 1)");
+    expect(r1.sourceDigest).not.toBe(origBody.snapshot.sourceDigest);
+
+    const r1UnpinnedRes = await apiRequest(
+      `/api/admin/production/games/${fixture.puzzlerGameId}/source?audience=omniscient&thinking=on`,
+      { token: compOnlyToken },
+    );
+    expect(r1UnpinnedRes.status).toBe(200);
+    const r1Body = (await r1UnpinnedRes.json()) as {
+      snapshot: { sourceDigest: string; sourceHash: string };
+      puzzlerSource: PuzzlerSceneSource;
+    };
+    expect(r1Body.snapshot.sourceDigest).toBe(r1.sourceDigest);
+    const r1AssetUrl = r1Body.puzzlerSource.assets.find((a) => a.id === "main_arena")?.url;
+    expect(r1AssetUrl).toBeTruthy();
+
+    const origPinnedRes = await apiRequest(
+      `/api/admin/production/games/${fixture.puzzlerGameId}/source?audience=omniscient&thinking=on&snapshot=${encodeURIComponent(JSON.stringify(origBody.snapshot))}`,
+      { token: compOnlyToken },
+    );
+    expect(origPinnedRes.status).toBe(200);
+    const origPinnedBody = (await origPinnedRes.json()) as { snapshot: { sourceDigest: string } };
+    expect(origPinnedBody.snapshot.sourceDigest).toBe(origBody.snapshot.sourceDigest);
+
+    const origMediaRes = await apiRequest(origAssetUrl!, { token: compOnlyToken });
+    expect(origMediaRes.status).toBe(200);
+    expect(new Uint8Array(await origMediaRes.arrayBuffer())).toEqual(new Uint8Array(PNG_PIXEL));
+
+    // 3. Publish revision r2 -> unpinned reads advance to r2, while pinned r1 source + media STILL succeed.
+    const r2 = await seedPublishedRevision(2, 2, "Neon Signal Auction (Rev 2)");
+    expect(r2.sourceDigest).not.toBe(r1.sourceDigest);
+
+    const r1PinnedRes = await apiRequest(
+      `/api/admin/production/games/${fixture.puzzlerGameId}/source?audience=omniscient&thinking=on&snapshot=${encodeURIComponent(JSON.stringify(r1Body.snapshot))}`,
+      { token: compOnlyToken },
+    );
+    expect(r1PinnedRes.status).toBe(200);
+    expect(((await r1PinnedRes.json()) as { snapshot: { sourceDigest: string } }).snapshot.sourceDigest).toBe(r1.sourceDigest);
+
+    const r1MediaRes = await apiRequest(r1AssetUrl!, { token: compOnlyToken });
+    expect(r1MediaRes.status).toBe(200);
+    expect(new Uint8Array(await r1MediaRes.arrayBuffer())).toEqual(new Uint8Array(PNG_PIXEL));
+  });
 });

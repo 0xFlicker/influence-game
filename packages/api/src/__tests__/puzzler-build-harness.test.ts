@@ -12,8 +12,10 @@ import { byteDigest, packageDigest } from "@influence/engine/competitions/packag
 import { operations, type OperationContracts } from "@influence/engine/competitions/protocol";
 import type { CompetitionManifest } from "@influence/engine/competitions/manifest";
 import {
-  appendBuildActivity, recordBuildTrace, saveBuildWipSnapshot, upsertBuildRuntime,
+  appendBuildActivity, readBuildPendingControls, readBuildRuntime, recordBuildTrace, saveBuildWipSnapshot, upsertBuildRuntime,
 } from "../services/competitions/authoring/build-runtime.js";
+import { applyBuildControl } from "../services/competitions/authoring/build-controls.js";
+import { setCloudJobTransportForTests } from "../services/cloud-job-dispatcher.js";
 import { builds, loadBuild, type BuildCheckpoint } from "../services/competitions/authoring/build-store.js";
 import { fixtureAudit, fixtureDesign } from "../services/competitions/authoring/test-fixtures.js";
 import { counterDraft } from "../competition-authoring/workbench/test-counter.js";
@@ -535,5 +537,95 @@ describe("Puzzler agentic build harness controls, telemetry, WIP resume, and rea
     expect(new Uint8Array(await verRoomRes.arrayBuffer())).toEqual(roomAssetBytes);
     expect((await app.request(installedItem!.rooms[0]!.url, { headers: outsider.headers })).status).toBe(403);
     expect((await app.request(`/api/admin/puzzler/versions/${encodeURIComponent(versionDigest)}/rooms/missing`, { headers: op.headers })).status).toBe(404);
+  });
+
+  test("PR #583 R3 Finding 3: continue build persists controls, budget override, and cleared pause atomically with stage transition before wakeup", async () => {
+    const prevQueue = process.env.HOUSE_GAME_LAUNCH_QUEUE_URL;
+    process.env.HOUSE_GAME_LAUNCH_QUEUE_URL = "https://sqs.example.test/puzzler-continue";
+    try {
+      const op = await createOperatorHeaders(true);
+      const createRes = await app.request("/api/admin/puzzler/builds", {
+        method: "POST",
+        headers: op.headers,
+        body: JSON.stringify({
+          requestId: `continue-atomic-${randomUUID()}`,
+          brief: "Build a clean hidden-bid auction with clear round scoring.",
+          seatCount: 3,
+          outcome: { kind: "ranking" },
+          backgroundId: defaultCompetitionBackgroundId,
+          maxBuildCostUsd: 1,
+        }),
+      });
+      expect(createRes.status).toBe(202);
+      const created = await createRes.json() as { id: string };
+      const [row] = await db.select().from(builds).where(eq(builds.id, created.id));
+      const loaded = await loadBuild(row!);
+      const designRef = await storeJson(fixtureDesign);
+      const auditRef = await storeJson(fixtureAudit);
+      const pauseAt = new Date();
+
+      await db.update(builds).set({
+        stage: "needs_revision",
+        checkpoint: await storeJson({
+          ...loaded.progress,
+          design: designRef,
+          audit: auditRef,
+          estimatedCostUsd: 1.0,
+        }),
+      }).where(eq(builds.id, created.id));
+      await upsertBuildRuntime(db, created.id, {
+        workspaceStatus: "warm_paused",
+        maxBuildCostMicrousd: 1_000_000,
+        pauseRequestedAt: pauseAt,
+      });
+
+      // 1. If wakeup/dispatch fails inside the transaction, BOTH builds.stage and runtime controls/budget roll back.
+      setCloudJobTransportForTests({
+        async send() {
+          throw new Error("simulated SQS outage during continue");
+        },
+      });
+      await expect(
+        applyBuildControl(db, op.userId, created.id, {
+          action: "continue",
+          maxBuildCostUsd: 8,
+          steeringNote: "Raise budget and tighten scoring labels.",
+        }),
+      ).rejects.toThrow("simulated SQS outage during continue");
+
+      const [rowAfterFail] = await db.select().from(builds).where(eq(builds.id, created.id));
+      const runtimeAfterFail = await readBuildRuntime(db, created.id);
+      expect(rowAfterFail?.stage).toBe("needs_revision");
+      expect(runtimeAfterFail?.maxBuildCostMicrousd).toBe(1_000_000);
+      expect(runtimeAfterFail?.pauseRequestedAt).not.toBeNull();
+      expect(await readBuildPendingControls(db, created.id)).toBeNull();
+
+      // 2. When wakeup succeeds, stage + budget override + steering controls + cleared pause are already persisted atomically.
+      let wakeups = 0;
+      setCloudJobTransportForTests({
+        async send() {
+          wakeups++;
+          return { messageId: `msg-${wakeups}` };
+        },
+      });
+      const continued = await applyBuildControl(db, op.userId, created.id, {
+        action: "continue",
+        maxBuildCostUsd: 8,
+        steeringNote: "Raise budget and tighten scoring labels.",
+      });
+      expect(continued.stage).toBe("authoring");
+      expect(wakeups).toBe(1);
+
+      const runtimeAfterOk = await readBuildRuntime(db, created.id);
+      const pendingControls = await readBuildPendingControls(db, created.id);
+      expect(runtimeAfterOk?.maxBuildCostMicrousd).toBe(8_000_000);
+      expect(runtimeAfterOk?.pauseRequestedAt).toBeNull();
+      expect(runtimeAfterOk?.workspaceStatus).toBe("active");
+      expect(pendingControls?.steeringNote).toBe("Raise budget and tighten scoring labels.");
+    } finally {
+      setCloudJobTransportForTests(null);
+      if (prevQueue === undefined) delete process.env.HOUSE_GAME_LAUNCH_QUEUE_URL;
+      else process.env.HOUSE_GAME_LAUNCH_QUEUE_URL = prevQueue;
+    }
   });
 });
