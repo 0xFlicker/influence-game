@@ -610,9 +610,17 @@ test("4-role OpenAI 6+ builder routes via Option B sessions.update, runs critics
         : file,
     ),
   };
+  const polishedDraftV2 = {
+    ...engineDraft,
+    sourceFiles: engineDraft.sourceFiles.map(file =>
+      file.path === engineDraft.entries.presentation
+        ? { ...file, content: file.content + "\n// polished presentation v2 (higher header contrast)" }
+        : file,
+    ),
+  };
   const { create, run, request, read, calls, criticCalls, sessionUpdates, imageEdits } = await setup(
     [fixtureDesign, fixtureAudit],
-    [engineDraft, polishedDraft, polishedDraft],
+    [engineDraft, polishedDraft, polishedDraftV2],
     {
       criticAnswers: [
         { verdict: "approved", findings: [], repairInstructions: "" },
