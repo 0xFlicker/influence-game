@@ -367,8 +367,9 @@ test("producer MCP generates and reviews media, publishes the exact version, and
   expect(await read<typeof published>("publish_production_image", publish)).toEqual(published);
   expect((await app.request(publicImage)).status).toBe(200);
   const listedAfterPublish = await call("list_production_scenes", audience);
-  const listVisuals = (listedAfterPublish.body.result as { _meta?: { houseVisuals?: { sceneImages?: Record<string, string> } } } | undefined)?._meta?.houseVisuals;
+  const listVisuals = (listedAfterPublish.body.result as { _meta?: { houseVisuals?: { sceneImages?: Record<string, string>; sceneImageVersions?: Record<string, number> } } } | undefined)?._meta?.houseVisuals;
   expect(listVisuals?.sceneImages?.[scene!.key]).toBe(publicImage);
+  expect(listVisuals?.sceneImageVersions?.[scene!.key]).toBe(1);
 
   const moments = await read<{snapshot: unknown; moments: {momentId: string}[]}>("read_production_moments", { ...audience, thinking: true, kind: "speech", limit: 1 });
   const order = { ...audience, thinking: true, snapshot: moments.snapshot, momentIds: [moments.moments[0]!.momentId],

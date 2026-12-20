@@ -2426,6 +2426,44 @@ describe("Producer Studio hydrated visuals, live job progress, and moments", () 
       sceneKey: "sha256:8f75c3dce510b99de7cf9bebb9225d3600000000000000000000000000000001",
     });
     view.unmount();
+
+    // When published v1 is shown while unpublished v2 exists, card stamps v1 (not v2) and flags v2 draft
+    const draftMismatchView = render(
+      <ProducerScenesView
+        data={{
+          status: "ok",
+          gameId: "g-1",
+          total: 1,
+          items: [
+            {
+              key: "sha256:pub-v1-draft-v2",
+              roomName: "Diary Room · Sage",
+              round: 1,
+              available: true,
+              latestVersion: 2,
+              participants: [],
+              activeJob: null,
+            },
+          ],
+        }}
+        nav={{
+          ...fakeNav(),
+          toolArgs: { gameIdOrSlug: "g-1", audience: "public" },
+          visuals: parseHouseVisualsMeta({
+            houseVisuals: {
+              schemaVersion: 1,
+              sceneImages: { "sha256:pub-v1-draft-v2": "/api/games/g-1/visual/artifacts/v1-art" },
+              sceneImageVersions: { "sha256:pub-v1-draft-v2": 1 },
+            },
+          }),
+        }}
+      />,
+    );
+    expect(draftMismatchView.getByText("v1")).toBeTruthy();
+    expect(draftMismatchView.getByText("v2 draft")).toBeTruthy();
+    expect(draftMismatchView.getByText("published")).toBeTruthy();
+    expect(draftMismatchView.queryByText("v2")).toBeNull();
+    draftMismatchView.unmount();
   });
 
   test("ProducerScenesView shows live progress stepper, candidate image, and ready versions", async () => {

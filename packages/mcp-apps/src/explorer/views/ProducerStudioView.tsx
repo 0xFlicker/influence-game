@@ -698,6 +698,15 @@ export function ProducerScenesView({
               ?? (key ? nav.visuals?.sceneImages?.[key] : undefined),
               nav.webOrigin,
             );
+            const previewVersion =
+              key && !scene.publishedImageUrl && !scene.imageUrl
+                ? nav.visuals?.sceneImageVersions?.[key]
+                : undefined;
+            const displayedImageVersion = previewVersion ?? latestVersion;
+            const hasNewerDraft =
+              previewVersion !== undefined
+              && latestVersion !== undefined
+              && latestVersion > previewVersion;
             const participants = asArray(scene.participants)
               .map(asRecord)
               .filter((p): p is Record<string, unknown> => p !== null);
@@ -743,7 +752,12 @@ export function ProducerScenesView({
                     <div className="episode-card-top">
                       <div className="row">
                         {round !== undefined ? <span className="pill">R{round}</span> : null}
-                        {latestVersion !== undefined ? <span className="pill">v{latestVersion}</span> : null}
+                        {displayedImageVersion !== undefined ? (
+                          <span className="pill">v{displayedImageVersion}</span>
+                        ) : null}
+                        {hasNewerDraft ? (
+                          <span className="pill pill-warning">v{latestVersion} draft</span>
+                        ) : null}
                       </div>
                       <span className={statusPillClass(statusText)}>{statusText}</span>
                     </div>

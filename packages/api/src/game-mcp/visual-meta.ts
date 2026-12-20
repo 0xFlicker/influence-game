@@ -46,6 +46,8 @@ export interface HouseVisualsMeta {
   games?: Record<string, HouseVisualGameCard>;
   /** Producer scene preview URLs or compact JPEG data URIs keyed by scene.key. */
   sceneImages?: Record<string, string>;
+  /** Exact version number of each hydrated preview in `sceneImages`, keyed by scene.key. */
+  sceneImageVersions?: Record<string, number>;
   /** In-progress candidate image previews keyed by scene.key (only set when an active job produced a candidate). */
   candidateImages?: Record<string, string>;
   /** Producer scene version preview URLs or compact JPEG data URIs keyed by version.id. */
@@ -803,6 +805,7 @@ async function hydrateProducerSceneMedia(
   requestedVersionId?: string,
 ): Promise<{
   sceneImages?: Record<string, string>;
+  sceneImageVersions?: Record<string, number>;
   candidateImages?: Record<string, string>;
   versionImages?: Record<string, string>;
 }> {
@@ -862,6 +865,7 @@ async function hydrateProducerSceneMedia(
         .selectDistinctOn([schema.visualMediaPublications.sceneId], {
           sceneId: schema.visualMediaPublications.sceneId,
           versionId: schema.visualMediaPublications.versionId,
+          version: schema.visualMediaVersions.version,
           audience: schema.visualMediaPublications.audience,
           imageArtifactId: schema.visualMediaVersions.imageArtifactId,
         })
@@ -894,6 +898,7 @@ async function hydrateProducerSceneMedia(
     const pubByScene = new Map(pubRows.map(r => [r.sceneId, r]));
 
     const sceneImages: Record<string, string> = {};
+    const sceneImageVersions: Record<string, number> = {};
     let inlineBytes = 0;
     for (const s of candidateScenes) {
       const pub = pubByScene.get(s.sceneId);
@@ -902,12 +907,20 @@ async function hydrateProducerSceneMedia(
 
       // For Werewolf mystery audience, only show the public publication (never private/unpublished fallbacks
       // that could leak private-audience artwork).
-      const chosenArtifactId =
-        gameRow.gameKind === "werewolf" && !allowPrivatePublication
-          ? pub?.imageArtifactId ?? null
-          : pub?.imageArtifactId
-            ?? latestVersion?.imageArtifactId
-            ?? (orig?.status === "ready" ? orig.imageArtifactId : null);
+      let chosenArtifactId: string | null = null;
+      let chosenVersion: number | undefined;
+      if (pub?.imageArtifactId) {
+        chosenArtifactId = pub.imageArtifactId;
+        chosenVersion = pub.version;
+      } else if (!(gameRow.gameKind === "werewolf" && !allowPrivatePublication)) {
+        if (latestVersion?.imageArtifactId) {
+          chosenArtifactId = latestVersion.imageArtifactId;
+          chosenVersion = latestVersion.version;
+        } else if (orig?.status === "ready" && orig.imageArtifactId) {
+          chosenArtifactId = orig.imageArtifactId;
+          chosenVersion = 0;
+        }
+      }
       if (!chosenArtifactId) continue;
 
       const isPubliclyServed =
@@ -918,16 +931,23 @@ async function hydrateProducerSceneMedia(
         );
       if (isPubliclyServed) {
         sceneImages[s.key] = publicArtifactUrl(chosenArtifactId);
+        if (chosenVersion !== undefined) sceneImageVersions[s.key] = chosenVersion;
         continue;
       }
       if (inlineBytes >= MAX_LIST_SCENE_INLINE_BYTES) continue;
       const dataUrl = await encodeCompactJpegDataUrl(db, gameId, chosenArtifactId, 360, 240, 68);
       if (dataUrl && inlineBytes + dataUrl.length <= MAX_LIST_SCENE_INLINE_BYTES) {
         sceneImages[s.key] = dataUrl;
+        if (chosenVersion !== undefined) sceneImageVersions[s.key] = chosenVersion;
         inlineBytes += dataUrl.length;
       }
     }
-    return Object.keys(sceneImages).length > 0 ? { sceneImages } : {};
+    return Object.keys(sceneImages).length > 0
+      ? {
+          sceneImages,
+          ...(Object.keys(sceneImageVersions).length > 0 ? { sceneImageVersions } : {}),
+        }
+      : {};
   }
 
   if (toolName === "read_production_scene") {
@@ -1170,6 +1190,7 @@ export async function resolveToolHouseVisuals(
       return {
         ...resolved.visuals,
         ...(media.sceneImages ? { sceneImages: media.sceneImages } : {}),
+        ...(media.sceneImageVersions ? { sceneImageVersions: media.sceneImageVersions } : {}),
         ...(media.candidateImages ? { candidateImages: media.candidateImages } : {}),
         ...(media.versionImages ? { versionImages: media.versionImages } : {}),
       };

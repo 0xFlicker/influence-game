@@ -34,6 +34,7 @@ export interface HouseVisualsMeta {
   players?: Record<string, HouseVisualPlayer>;
   games?: Record<string, HouseVisualGameCard>;
   sceneImages?: Record<string, string>;
+  sceneImageVersions?: Record<string, number>;
   candidateImages?: Record<string, string>;
   versionImages?: Record<string, string>;
   moments?: Record<string, HouseVisualMomentMeta>;
@@ -154,6 +155,16 @@ export function parseHouseVisualsMeta(meta: unknown): HouseVisualsMeta | undefin
     }
   }
 
+  const sceneImageVersionsRec = asRecord(hv.sceneImageVersions);
+  const sceneImageVersions: Record<string, number> = {};
+  if (sceneImageVersionsRec) {
+    for (const [key, val] of Object.entries(sceneImageVersionsRec)) {
+      if (typeof val === "number" && Number.isInteger(val) && val >= 0) {
+        sceneImageVersions[key] = val;
+      }
+    }
+  }
+
   const candidateImagesRec = asRecord(hv.candidateImages);
   const candidateImages: Record<string, string> = {};
   if (candidateImagesRec) {
@@ -201,6 +212,7 @@ export function parseHouseVisualsMeta(meta: unknown): HouseVisualsMeta | undefin
     ...(Object.keys(players).length > 0 ? { players } : {}),
     ...(Object.keys(games).length > 0 ? { games } : {}),
     ...(Object.keys(sceneImages).length > 0 ? { sceneImages } : {}),
+    ...(Object.keys(sceneImageVersions).length > 0 ? { sceneImageVersions } : {}),
     ...(Object.keys(candidateImages).length > 0 ? { candidateImages } : {}),
     ...(Object.keys(versionImages).length > 0 ? { versionImages } : {}),
     ...(Object.keys(moments).length > 0 ? { moments } : {}),
