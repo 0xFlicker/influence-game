@@ -16,7 +16,7 @@ import {
   type BuildActivityEntry, type BuildActivityImage,
 } from "./build-runtime";
 import {
-  builds, DEFAULT_WORKSPACE_MINUTES, loadBuild, MAX_WORKSPACE_MINUTES, summarizeBuildRow,
+  builds, DEFAULT_WORKSPACE_MINUTES, loadBuild, MAX_WORKSPACE_MINUTES, normalizePendingCriticRepairDigests, summarizeBuildRow,
 } from "./build-store";
 import { closeWorkspace, codexSessions, updateWorkspaceSpendLimit } from "./codex-client";
 
@@ -323,8 +323,9 @@ export async function applyBuildControl(db: DrizzleDB, ownerId: string, id: stri
   }
 
   // Grant one extra attempt allowance if exhausted, update deadline/model/reasoning cleanly, and re-enqueue!
-  // Retain criticPendingRepair across continuation so resubmitting the identical rejected draft cannot
-  // bypass an exhausted critic gate; only a genuinely modified draft clears it.
+  // Normalize any legacy raw storage-SHA pending critic repair digest before continuation, and retain
+  // criticPendingRepair across continuation so resubmitting unchanged/reordered source cannot bypass a critic gate.
+  await normalizePendingCriticRepairDigests(progress);
   const isRendering = progress.authoringPhase === "rendering" || progress.authoringPhase === "visual_critic";
   const pendingRepairDiagnostic = isRendering
     ? progress.criticPendingRepair?.visual?.diagnostic

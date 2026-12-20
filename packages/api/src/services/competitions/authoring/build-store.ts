@@ -16,7 +16,7 @@ import { schedulePuzzlerJob } from "../../cloud-job-dispatcher";
 import { mapPayloadBatch, readJson, storeJson, type StoredPayload } from "../../payload-storage";
 import type { PortablePackage } from "../portable-package";
 import { installedPortablePackage } from "../portable-jobs";
-import type { AuthorBrief, SourceDraft } from "./author-contract";
+import { canonicalDraftDigest, type AuthorBrief, type SourceDraft } from "./author-contract";
 import type { CompetitionDesign, CompetitionDesignAudit } from "./types";
 import type { CodexWorkspace } from "./codex-client";
 import {
@@ -193,6 +193,33 @@ export interface BuildCheckpoint {
   presentationRevisionId?: string;
   presentationRevisions?: Array<{ revisionId: string; createdAt: string }>;
   codex?: CodexWorkspace;
+}
+
+/**
+ * Upgrades any legacy raw storage-SHA pending critic repair digest that matches
+ * the currently stored `progress.draft` into its order-invariant `canonicalDraftDigest`
+ * before `progress.draft` is replaced by a new submission or operator continuation.
+ */
+export async function normalizePendingCriticRepairDigests(
+  progress: Pick<BuildCheckpoint, "draft" | "criticPendingRepair">,
+): Promise<void> {
+  if (!progress.draft || !progress.criticPendingRepair) return;
+  const keys = (["engine", "visual"] as const).filter(key => {
+    const pending = progress.criticPendingRepair?.[key];
+    return Boolean(
+      pending?.draftSha256
+      && !pending.draftSha256.startsWith("sha256:")
+      && pending.draftSha256 === progress.draft?.sha256,
+    );
+  });
+  if (keys.length === 0) return;
+  const canonical = canonicalDraftDigest(await readJson(progress.draft));
+  for (const key of keys) {
+    const pending = progress.criticPendingRepair[key];
+    if (pending) {
+      pending.draftSha256 = canonical;
+    }
+  }
 }
 
 export async function loadBuild(row: BuildRow) {

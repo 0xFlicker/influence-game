@@ -13,7 +13,7 @@ import {
   type BuildActivityImage,
 } from "./build-runtime";
 import type { BuildSession } from "./build-session";
-import { builds, DEFAULT_WORKSPACE_MINUTES, type BuildCheckpoint, type loadBuild } from "./build-store";
+import { builds, DEFAULT_WORKSPACE_MINUTES, normalizePendingCriticRepairDigests, type BuildCheckpoint, type loadBuild } from "./build-store";
 import {
   captureSessionTraces, closeWorkspace, codexSessions, HOSTED_WORKSPACE_IDLE_MINUTES, implementationRequest,
   openWorkspace, readLatestWipSnapshot, renderingRequest, runImplementation, salvageWipSnapshot,
@@ -675,6 +675,7 @@ export async function runCodexSubmission(db: DrizzleDB, session: CodexSession, s
     }
     await session.save("cancelled", evidence);
   } else if (draft) {
+    await normalizePendingCriticRepairDigests(progress);
     progress.draft = await storeJson(draft);
     delete progress.wipDraft;
     delete progress.diagnostic;

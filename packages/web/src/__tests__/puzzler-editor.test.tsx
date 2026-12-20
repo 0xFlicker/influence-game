@@ -25,7 +25,7 @@ mock.module("next/navigation", () => ({
 }));
 
 const globals = [
-  "window", "document", "navigator", "localStorage", "Element", "HTMLElement", "Node",
+  "window", "document", "navigator", "localStorage", "Element", "HTMLElement", "Node", "File", "FileReader",
   "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "ResizeObserver",
 ] as const;
 const saved = new Map(globals.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
@@ -778,4 +778,35 @@ test("F-012: pending reference image upload success or failure started on Match 
   await waitFor(() => expect(submittedBodies).toHaveLength(1));
   expect(submittedBodies[0]).toMatchObject({ gameId: "game-2" });
   expect(submittedBodies[0]!.referenceImages).toBeUndefined();
+
+  // F-014: Pressing Enter while a reference image upload is pending on Match 2 MUST NOT submit early;
+  // once the upload finishes, pressing Enter submits the edit INCLUDING the completed attachment.
+  const fileM2 = new File([new Uint8Array([137, 80, 78, 71])], "match2-ref.png", { type: "image/png" });
+  fireEvent.change(fileInput, { target: { files: [fileM2] } });
+  await waitFor(() => expect(uploadResolvers).toHaveLength(3));
+
+  fireEvent.focus(composer);
+  fireEvent.input(composer, { target: { value: "Use this Match 2 reference image." } });
+  fireEvent.keyDown(composer, { key: "Enter", shiftKey: false });
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(submittedBodies).toHaveLength(1);
+
+  await act(async () => {
+    uploadResolvers[2]!.resolve(Response.json({ token: "tok-match2-ready", sha256: "sha256:" + "2".repeat(64) }));
+    await Promise.resolve();
+    await Promise.resolve();
+    await new Promise(resolve => setTimeout(resolve, 20));
+  });
+  await waitFor(() => expect(mounted.getByText("match2-ref.png")).toBeDefined());
+
+  fireEvent.keyDown(composer, { key: "Enter", shiftKey: false });
+  await waitFor(() => expect(submittedBodies).toHaveLength(2));
+  expect(submittedBodies[1]).toMatchObject({
+    gameId: "game-2",
+    generalFeedback: "Use this Match 2 reference image.",
+    referenceImages: [{ label: "match2-ref.png", token: "tok-match2-ready" }],
+  });
 });

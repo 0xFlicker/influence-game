@@ -422,7 +422,18 @@ export function PuzzlerPresentationStudio({
     });
   };
 
+  const canSubmitEdit =
+    Boolean(activeSource && editions && editions.versionDigest === version.digest)
+    && audience === "combined"
+    && !submitEditMutation.isPending
+    && !uploadingRef
+    && (annotations.length > 0 || generalNote.trim().length > 0);
+
   const triggerSubmitEdit = () => {
+    if (uploadingRef || activeUploadsRef.current > 0) {
+      setComposerError("Wait for reference image uploads to finish before submitting.");
+      return;
+    }
     if (!activeSource || !editions || editions.versionDigest !== version.digest) {
       setComposerError("Select a completed match first.");
       return;
@@ -527,7 +538,7 @@ export function PuzzlerPresentationStudio({
   const handleComposerKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      if (!submitEditMutation.isPending && (generalNote.trim() || annotations.length > 0) && audience === "combined") {
+      if (canSubmitEdit && activeUploadsRef.current === 0) {
         triggerSubmitEdit();
       }
     }
@@ -664,13 +675,6 @@ export function PuzzlerPresentationStudio({
   const modalMoment = markupModalState
     ? markupModalState.source.moments.find(m => m.id === markupModalState.momentId)
     : undefined;
-
-  const canSubmitEdit =
-    Boolean(activeSource && editions)
-    && audience === "combined"
-    && !submitEditMutation.isPending
-    && !uploadingRef
-    && (annotations.length > 0 || generalNote.trim().length > 0);
 
   return (
     <div className="space-y-5">

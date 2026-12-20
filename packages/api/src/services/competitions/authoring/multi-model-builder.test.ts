@@ -21,6 +21,9 @@ import { parsePortablePackage, verifyPortableDependencies } from "../portable-pa
 import { canonicalDraftDigest, packAuthorDraft, type AuthorBrief, type SourceDraft } from "./author-contract";
 import { defaultBuilderModels, isEligibleOpenAiSixPlusModelId } from "./build-provider";
 import type { CriticOutcome } from "./build-session";
+import { setPayloadObjectStoreForTests, storeJson } from "../../payload-storage";
+import { MemoryPayloadStore, testPayloadStore } from "../../../__tests__/payload-test-store";
+import { normalizePendingCriticRepairDigests, type BuildCheckpoint } from "./build-store";
 import {
   pendingCriticRepair,
   routeEngineCriticRejection,
@@ -1018,6 +1021,51 @@ test("runBoundedCritic retries malformed responses, reconciles interrupted recov
     expect(pendingCriticRepair("visual_critic", visualProgress, canonicalB)).toBe("Fix layout bug");
     visualProgress.draft = { sha256: "storage-sha-c-modified" };
     expect(pendingCriticRepair("visual_critic", visualProgress, canonicalC)).toBeNull();
+
+    // 15) F-001 (Round 3): Legacy persisted raw storage-SHA pending repair record (from before canonicalDraftDigest)
+    // MUST be upgraded by normalizePendingCriticRepairDigests before progress.draft is replaced by reordered draftB,
+    // keeping BOTH Gate 1 and Gate 2 blocked on draftB and clearing only on modified draftC.
+    const memoryStore = new MemoryPayloadStore();
+    setPayloadObjectStoreForTests(memoryStore);
+    try {
+      const storedA = await storeJson(draftA);
+      const storedB = await storeJson(draftBReordered);
+      const storedC = await storeJson(draftCModified);
+      expect(storedA.sha256).not.toBe(storedB.sha256);
+      expect(storedA.sha256.startsWith("sha256:")).toBe(false);
+
+      const legacyPersisted: Pick<BuildCheckpoint, "draft" | "criticPendingRepair" | "criticStatus" | "criticCalls" | "authoringPhase"> = {
+        authoringPhase: "engine",
+        criticCalls: { engine: 2, visual: 2, render: MAX_RENDER_ATTEMPTS },
+        criticStatus: { engine: "routed_to_repair", visual: "routed_to_repair" },
+        draft: storedA,
+        criticPendingRepair: {
+          engine: { draftSha256: storedA.sha256, diagnostic: "Legacy raw-SHA engine repair" },
+          visual: { draftSha256: storedA.sha256, diagnostic: "Legacy raw-SHA visual repair" },
+        },
+      };
+
+      // Normalize before codex-build replaces progress.draft (or during continueBuild).
+      await normalizePendingCriticRepairDigests(legacyPersisted);
+      expect(legacyPersisted.criticPendingRepair?.engine?.draftSha256).toBe(canonicalA);
+      expect(legacyPersisted.criticPendingRepair?.visual?.draftSha256).toBe(canonicalA);
+
+      // Replace progress.draft with reordered equivalent draftB -> BOTH gates MUST still reject!
+      legacyPersisted.draft = storedB;
+      expect(
+        await runBoundedCritic(session, "engine_critic", 2, legacyPersisted, dummyTask, decode, classify, signal, undefined, canonicalB),
+      ).toEqual({ kind: "pending_repair", diagnostic: "Legacy raw-SHA engine repair" });
+      expect(pendingCriticRepair("visual_critic", legacyPersisted, canonicalB)).toBe("Legacy raw-SHA visual repair");
+
+      // Replace progress.draft with genuinely modified draftC -> BOTH gates clear cleanly!
+      legacyPersisted.draft = storedC;
+      expect(
+        await runBoundedCritic(session, "engine_critic", 2, legacyPersisted, dummyTask, decode, classify, signal, undefined, canonicalC),
+      ).toEqual({ kind: "passed_prior" });
+      expect(pendingCriticRepair("visual_critic", legacyPersisted, canonicalC)).toBeNull();
+    } finally {
+      setPayloadObjectStoreForTests(testPayloadStore);
+    }
   }
 });
 
