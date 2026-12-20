@@ -33,6 +33,7 @@ import { getRedactedKernelHealthByGameId } from "../services/game-kernel-health.
 import { getDurableRunInspection } from "../services/game-durable-run.js";
 import { tryRefreshGameWatchStateSummary } from "../services/game-watch-state-summary.js";
 import { refreshPublicProjectionsBestEffort } from "../services/public-read-projections.js";
+import { syncUserAuthSnapshotToCloud } from "../services/auth-state-sync.js";
 import {
   backfillGameCostAccounting,
   getGameCostSummaryMap,
@@ -441,38 +442,42 @@ export function createAdminRoutes(
     }
     const account = byPublicId ? eq(schema.users.publicId, publicId) : eq(schema.users.id, userId);
     const granterId = c.get("user").id;
-    return db.transaction(async tx => {
+    const outcome = await db.transaction(async tx => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('influence:role-management', 0))`);
       const authority = await getPermissionsForUser(tx, granterId);
-      if (!authority.permissions.includes("manage_roles")) return c.json({ error: "Insufficient permissions" }, 403);
+      if (!authority.permissions.includes("manage_roles")) return { syncedUserId: null, response: c.json({ error: "Insufficient permissions" }, 403) };
       const [target] = await tx.select().from(schema.users).where(account).for("no key update");
-      if (!target) return c.json({ error: "User not found" }, 404);
+      if (!target) return { syncedUserId: null, response: c.json({ error: "User not found" }, 404) };
       const targetUserId = target.id;
       const [service] = await tx.select().from(schema.servicePrincipals).where(eq(schema.servicePrincipals.userId, targetUserId));
       if (service || target.walletAddress?.toLowerCase() === "0x0000000000000000000000000000000000000000") {
-        return c.json({ error: "Service principals cannot receive human roles" }, 400);
+        return { syncedUserId: null, response: c.json({ error: "Service principals cannot receive human roles" }, 400) };
       }
       const [role] = await tx.select().from(schema.roles).where(eq(schema.roles.id, roleId));
-      if (!role) return c.json({ error: "Role not found" }, 404);
+      if (!role) return { syncedUserId: null, response: c.json({ error: "Role not found" }, 404) };
       const condition = and(eq(schema.userRoles.userId, targetUserId), eq(schema.userRoles.roleId, roleId));
       const [existing] = await tx.select().from(schema.userRoles).where(condition);
       if (c.req.method === "POST") {
-        if (target.deletedAt) return c.json({ error: "This account is closed." }, 409);
-        if (target.bannedAt) return c.json({ error: "This account is banned." }, 409);
-        if (existing) return c.json({ error: "Role already assigned to this account" }, 409);
+        if (target.deletedAt) return { syncedUserId: null, response: c.json({ error: "This account is closed." }, 409) };
+        if (target.bannedAt) return { syncedUserId: null, response: c.json({ error: "This account is banned." }, 409) };
+        if (existing) return { syncedUserId: null, response: c.json({ error: "Role already assigned to this account" }, 409) };
         const [assignment] = await tx.insert(schema.userRoles).values({ userId: targetUserId, roleId, grantedBy: granterId }).returning();
-        return c.json({ ...assignment, roleName: role.name }, 201);
+        return { syncedUserId: targetUserId, response: c.json({ ...assignment, roleName: role.name }, 201) };
       }
-      if (!existing) return c.json({ error: "Role assignment not found" }, 404);
+      if (!existing) return { syncedUserId: null, response: c.json({ error: "Role assignment not found" }, 404) };
       if (role.name === "sysop") {
         const remaining = await tx.select({ id: schema.userRoles.userId }).from(schema.userRoles)
           .innerJoin(schema.users, eq(schema.users.id, schema.userRoles.userId))
           .where(eq(schema.userRoles.roleId, roleId));
-        if (remaining.length <= 1) return c.json({ error: "Cannot revoke sysop role — this is the last sysop" }, 403);
+        if (remaining.length <= 1) return { syncedUserId: null, response: c.json({ error: "Cannot revoke sysop role — this is the last sysop" }, 403) };
       }
       await tx.delete(schema.userRoles).where(condition);
-      return c.json({ ok: true });
+      return { syncedUserId: targetUserId, response: c.json({ ok: true }) };
     });
+    if (outcome.syncedUserId) {
+      await syncUserAuthSnapshotToCloud(db, outcome.syncedUserId);
+    }
+    return outcome.response;
   });
 
   // -------------------------------------------------------------------------

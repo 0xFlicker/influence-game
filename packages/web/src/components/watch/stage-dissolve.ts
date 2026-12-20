@@ -51,6 +51,66 @@ export function isEmpowerToFormatHandoff(
   const currId = unifiedFormatStageActorId(current);
   return Boolean(prevId && currId && prevId === currId);
 }
+
+/** Player ID when this beat renders the full-body single-player EliminationStage. */
+export function eliminationStageActorId(beat: VisualPresentationBeat | null | undefined): string | null {
+  if (!beat) return null;
+  if (beat.kind === "house-result") return eliminationStageActorId(beat.result);
+  if (beat.kind === "elimination-result") return beat.player.id;
+  if (beat.kind === "canonical-result" && beat.elimination && beat.players.length === 1) {
+    return beat.players[0]!.id;
+  }
+  if (
+    beat.kind === "format-result"
+    && beat.cue.resultsPresentation
+    && beat.cue.kind === "format_elimination"
+    && beat.cue.after.activeFormatId !== "two_names"
+  ) {
+    return beat.cue.eliminatedId;
+  }
+  return null;
+}
+
+function farewellActorId(beat: VisualPresentationBeat | null | undefined): string | null {
+  if (!beat || beat.kind !== "portrait" || beat.purpose !== "Farewell") return null;
+  return beat.player.id;
+}
+
+/** True when transitioning from a player's exit announcement directly into their Farewell beat. */
+export function isEliminationToFarewellHandoff(
+  previous: VisualPresentationBeat | null | undefined,
+  current: VisualPresentationBeat | null | undefined,
+): boolean {
+  const prevId = eliminationStageActorId(previous);
+  const currId = farewellActorId(current);
+  return Boolean(prevId && currId && prevId === currId);
+}
+
+/** True when transitioning from a player's Farewell speech directly into their post-farewell House results beat. */
+export function isFarewellToEliminationHandoff(
+  previous: VisualPresentationBeat | null | undefined,
+  current: VisualPresentationBeat | null | undefined,
+): boolean {
+  const prevId = farewellActorId(previous);
+  const currId = eliminationStageActorId(current);
+  return Boolean(prevId && currId && prevId === currId);
+}
+
+/** Sampled opacity (1 -> 0) for fading away the outgoing voting results card over the exiting player's feet. */
+export function eliminationHandoffOpacity(
+  elapsedMs: number,
+  paused: boolean,
+  reducedMotion: boolean,
+  thought: { focus: number; elapsedMs: number; opacity: number } | null,
+  thoughtStartsAtCueStart = false,
+): number {
+  if (reducedMotion) return 0;
+  if (thoughtStartsAtCueStart && thought) {
+    if (thought.elapsedMs > 0 || thought.opacity > 0) return 0;
+    return Math.max(0, 1 - thought.focus * 3);
+  }
+  return 1 - stageDissolveProgress(elapsedMs, paused, reducedMotion);
+}
 function unifiedFormatStageIdentity(beat: VisualPresentationBeat | null | undefined): string | null {
   if (!beat) return null;
   if (beat.kind === "portrait" && beat.formatOffer) {
@@ -114,6 +174,18 @@ export function shouldCrossDissolveInfluence(
   // directly in FormatMenuStage while cross-dissolving only the UI chrome.
   if (isEmpowerToFormatHandoff(previous, current)) return false;
 
+  // Exit announcement -> Farewell -> Post-farewell House results for the same player keep the
+  // full-body character rock-steady at identical SoloPresentation coordinates while cards fade.
+  if (
+    isEliminationToFarewellHandoff(previous, current)
+    || isFarewellToEliminationHandoff(previous, current)
+  ) {
+    return false;
+  }
+  const prevElim = eliminationStageActorId(previous);
+  const currElim = eliminationStageActorId(current);
+  if (prevElim && currElim && prevElim === currElim) return false;
+
   // Same ballot roll-call vote ledger: ledger stays pinned while voters change.
   if (
     previousVoteLedger
@@ -133,12 +205,23 @@ export function shouldCrossDissolveInfluence(
     return false;
   }
 
-  // Two Names nominee -> override handoff animates in place.
+  // Two Names nominee -> override handoff and aggregate -> elimination result stay in place.
   if (
     previous.kind === "two-names-stage"
     && current.kind === "two-names-stage"
-    && previous.cue.kind === "two_names_initial_names"
-    && current.cue.kind === "two_names_override_draw"
+    && (
+      (previous.cue.kind === "two_names_initial_names" && current.cue.kind === "two_names_override_draw")
+      || (previous.cue.kind === "format_aggregate" && current.cue.kind === "format_elimination" && previous.cue.round === current.cue.round)
+    )
+  ) {
+    return false;
+  }
+
+  // Same Empowered tiebreak chooser -> deciding vote keeps the chooser and pool steady.
+  if (
+    previous.kind === "nominee-selection"
+    && current.kind === "nominee-selection"
+    && previous.chooser.id === current.chooser.id
   ) {
     return false;
   }

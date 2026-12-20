@@ -62,15 +62,18 @@ import { startVisualMediaWorker } from "./services/visual-media-worker.js";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { Hono } from "hono";
+import { compress } from "hono/compress";
 import { cors } from "hono/cors";
 import { eq, or } from "drizzle-orm";
 import { createDB, isTransientDatabaseWakeError, schema } from "./db/index.js";
 import { isAwsDbSecretConfigured } from "./lib/aws-db-credentials.js";
 import {
   DATABASE_STATE_HEADER,
+  authStateUnavailableResponse,
   createDatabaseWakeController,
   databaseWakingResponse,
 } from "./middleware/database-wake.js";
+import { isDynamoAuthUnavailableError } from "./lib/aws-dynamodb-auth-state.js";
 import { calculateMigrationSet, runMigrations } from "./db/migrate.js";
 import { seedRBAC } from "./db/rbac-seed.js";
 import { createGameRoutes } from "./routes/games.js";
@@ -727,6 +730,9 @@ app.onError((error, c) => {
     databaseWake.invalidate();
     return databaseWakingResponse(c, error);
   }
+  if (isDynamoAuthUnavailableError(error)) {
+    return authStateUnavailableResponse(c, error);
+  }
   return c.json({ error: "The House API could not complete the request." }, 500);
 });
 const allowedCorsOrigins = new Set(getAllowedCorsOrigins());
@@ -752,6 +758,16 @@ app.use(
     ],
   }),
 );
+const compressApiResponse = compress();
+app.use("/api/*", async (c, next) => {
+  await compressApiResponse(c, next);
+  if (c.res.headers.has("Content-Encoding")) {
+    const vary = c.res.headers.get("Vary");
+    if (!vary || !/\baccept-encoding\b/i.test(vary)) {
+      c.res.headers.append("Vary", "Accept-Encoding");
+    }
+  }
+});
 app.use("*", databaseWake.middleware);
 
 // Health check (both paths: /health for direct access, /api/health for reverse-proxy)
@@ -822,11 +838,11 @@ const authRoutes = createAuthRoutes(db, wakeRouteOptions);
 app.route("/", authRoutes);
 
 // MCP OAuth routes
-const mcpOAuthRoutes = createMcpOAuthRoutes(db);
+const mcpOAuthRoutes = createMcpOAuthRoutes(db, undefined, wakeRouteOptions);
 app.route("/", mcpOAuthRoutes);
 
 // Production Game MCP route
-const mcpRoutes = createMcpRoutes(db);
+const mcpRoutes = createMcpRoutes(db, wakeRouteOptions);
 app.route("/", mcpRoutes);
 
 // Game routes

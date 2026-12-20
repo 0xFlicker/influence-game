@@ -1,4 +1,3 @@
-import { getPermissionsForUser } from "../db/rbac.js";
 /**
  * Authentication middleware for the Influence Game API.
  *
@@ -12,10 +11,15 @@ import { createMiddleware } from "hono/factory";
 import { PrivyClient } from "@privy-io/server-auth";
 import { SignJWT, jwtVerify } from "jose";
 import type { DrizzleDB } from "../db/index.js";
+import type { CloudUserAuthSnapshot } from "../lib/aws-dynamodb-auth-state.js";
+import {
+  isSnapshotServiceAccount,
+  projectSnapshotLegalAcceptance,
+  resolveUserAuthSnapshot,
+} from "../services/auth-state-sync.js";
 import {
   currentLegalAcceptanceVersions,
   hasCurrentLegalAcceptanceVersions,
-  projectCurrentLegalAcceptance,
   type LegalAcceptanceVersions,
 } from "../services/legal-acceptance.js";
 
@@ -59,6 +63,7 @@ export type AuthEnv = {
   Variables: {
     user: AuthUser;
     authContextUser: AuthContextUser;
+    authSnapshot?: CloudUserAuthSnapshot;
     db: DrizzleDB;
     userRoles: string[];
     userPermissions: string[];
@@ -298,6 +303,7 @@ export type AuthenticatedHumanSessionResult =
       ok: true;
       user: AuthContextUser;
       session: NonNullable<Awaited<ReturnType<typeof verifySessionToken>>>;
+      snapshot: CloudUserAuthSnapshot;
     }
   | {
       ok: false;
@@ -307,34 +313,40 @@ export type AuthenticatedHumanSessionResult =
     };
 
 /**
- * Validate a Bearer JWT against the database with the same eligibility checks
- * as `requireAuth` (valid token, existing non-deleted non-banned user, not a
- * service principal, and current legal acceptance).
+ * Validate a Bearer JWT against DynamoDB auth state (when configured) or
+ * PostgreSQL with identical eligibility checks (valid token, existing
+ * non-deleted non-banned user, not revoked before issue, not a service
+ * principal, and current legal acceptance).
  */
 export async function validateAuthenticatedHumanSession(
   db: DrizzleDB,
   token: string,
-  options: { allowPendingLegalAcceptance?: boolean } = {},
+  options: {
+    allowPendingLegalAcceptance?: boolean;
+    ensureDatabaseReady?: () => Promise<unknown>;
+  } = {},
 ): Promise<AuthenticatedHumanSessionResult> {
   const session = await verifySessionToken(token);
   if (!session) {
     return { ok: false, status: 401, error: "Invalid or expired session" };
   }
 
-  const { schema } = await import("../db/index.js");
-  const { eq } = await import("drizzle-orm");
+  const snapshot = await resolveUserAuthSnapshot(db, session.userId, {
+    ensureDatabaseReady: options.ensureDatabaseReady,
+  });
 
-  const user = (await db
-    .select()
-    .from(schema.users)
-    .where(eq(schema.users.id, session.userId)))[0];
-
-  if (!user || user.deletedAt || user.bannedAt) {
+  if (!snapshot || snapshot.deletedAt || snapshot.bannedAt) {
     return { ok: false, status: 401, error: "User not found" };
   }
 
-  const [service] = await db.select().from(schema.servicePrincipals).where(eq(schema.servicePrincipals.userId, user.id));
-  if (service || user.walletAddress?.toLowerCase() === "0x0000000000000000000000000000000000000000") {
+  if (
+    snapshot.revokedBeforeMs > 0
+    && session.issuedAt < Math.floor(snapshot.revokedBeforeMs / 1000)
+  ) {
+    return { ok: false, status: 401, error: "Invalid or expired session" };
+  }
+
+  if (isSnapshotServiceAccount(snapshot)) {
     return { ok: false, status: 403, error: "Service tokens are restricted to queue automation" };
   }
 
@@ -342,7 +354,7 @@ export async function validateAuthenticatedHumanSession(
     !options.allowPendingLegalAcceptance
     && !hasCurrentLegalAcceptanceVersions(session.legalAcceptance)
   ) {
-    const legal = await projectCurrentLegalAcceptance(db, user.id);
+    const legal = projectSnapshotLegalAcceptance(snapshot);
     if (!legal.accepted) {
       return {
         ok: false,
@@ -356,25 +368,29 @@ export async function validateAuthenticatedHumanSession(
   return {
     ok: true,
     user: {
-      id: user.id,
-      publicId: user.publicId,
-      handle: user.handle,
-      walletAddress: user.walletAddress,
-      displayName: user.displayName,
-      createdAt: user.createdAt,
+      id: snapshot.userId,
+      publicId: snapshot.publicId,
+      handle: snapshot.handle,
+      walletAddress: snapshot.walletAddress,
+      displayName: snapshot.displayName,
+      createdAt: snapshot.createdAt,
     },
     session,
+    snapshot,
   };
 }
 
 /**
  * Hono middleware that requires a valid JWT session token.
  * Sets `c.get("user")` with the authenticated user record,
- * plus `c.get("userRoles")` and `c.get("userPermissions")` from JWT.
+ * plus `c.get("userRoles")` and `c.get("userPermissions")` from authoritative state.
  */
 export function requireAuth(
   db: DrizzleDB,
-  options: { allowPendingLegalAcceptance?: boolean } = {},
+  options: {
+    allowPendingLegalAcceptance?: boolean;
+    ensureDatabaseReady?: () => Promise<unknown>;
+  } = {},
 ) {
   return createMiddleware<AuthEnv>(async (c, next) => {
     const authHeader = c.req.header("Authorization");
@@ -392,9 +408,9 @@ export function requireAuth(
 
     c.set("user", projectAuthUser(validated.user));
     c.set("authContextUser", projectAuthContextUser(validated.user));
-    const current = await getPermissionsForUser(db, validated.user.id);
-    c.set("userRoles", current.roles);
-    c.set("userPermissions", current.permissions);
+    c.set("authSnapshot", validated.snapshot);
+    c.set("userRoles", validated.snapshot.roles);
+    c.set("userPermissions", validated.snapshot.permissions);
 
     await next();
   });
@@ -503,31 +519,24 @@ export function requireAdmin() {
  * If a valid Bearer token is present, sets `c.get("user")`.
  * If not, continues without setting user.
  */
-export function optionalAuth(db: DrizzleDB) {
+export function optionalAuth(
+  db: DrizzleDB,
+  options: { ensureDatabaseReady?: () => Promise<unknown> } = {},
+) {
   return createMiddleware<AuthEnv>(async (c, next) => {
     const authHeader = c.req.header("Authorization");
     if (authHeader?.startsWith("Bearer ")) {
-      const token = authHeader.slice(7);
-      const session = await verifySessionToken(token);
-      if (session) {
-        const { schema } = await import("../db/index.js");
-        const { eq } = await import("drizzle-orm");
-
-        const legalAccepted = hasCurrentLegalAcceptanceVersions(
-          session.legalAcceptance,
-        ) || (await projectCurrentLegalAcceptance(db, session.userId)).accepted;
-        const user = legalAccepted ? (await db
-          .select()
-          .from(schema.users)
-          .where(eq(schema.users.id, session.userId)))[0] : null;
-
-        const [service] = user ? await db.select().from(schema.servicePrincipals).where(eq(schema.servicePrincipals.userId, user.id)) : [];
-        if (user && !user.deletedAt && !user.bannedAt && !service && user.walletAddress?.toLowerCase() !== "0x0000000000000000000000000000000000000000") {
-          c.set("user", projectAuthUser(user));
-          const current = await getPermissionsForUser(db, user.id);
-          c.set("userRoles", current.roles);
-          c.set("userPermissions", current.permissions);
-        }
+      const validated = await validateAuthenticatedHumanSession(
+        db,
+        authHeader.slice(7),
+        { ensureDatabaseReady: options.ensureDatabaseReady },
+      );
+      if (validated.ok) {
+        c.set("user", projectAuthUser(validated.user));
+        c.set("authContextUser", projectAuthContextUser(validated.user));
+        c.set("authSnapshot", validated.snapshot);
+        c.set("userRoles", validated.snapshot.roles);
+        c.set("userPermissions", validated.snapshot.permissions);
       }
     }
 

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
+import { syncUserAuthSnapshotToCloud } from "./auth-state-sync.js";
 
 export interface InitialOperatorBootstrapInput {
   userId: string;
@@ -10,7 +11,7 @@ export interface InitialOperatorBootstrapInput {
 
 /** Host DB authority is the trust boundary. The operator label is self-reported. */
 export async function bootstrapInitialOperator(db: DrizzleDB, input: InitialOperatorBootstrapInput) {
-  return db.transaction(async tx => {
+  const result = await db.transaction(async tx => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('influence:role-management', 0))`);
     const blocked = (reason: string) => ({ status: "blocked" as const, reason, userId: input.userId });
     const [completed] = await tx.select().from(schema.appSettings).where(eq(schema.appSettings.key, "rbac_bootstrap_completed"));
@@ -35,4 +36,8 @@ export async function bootstrapInitialOperator(db: DrizzleDB, input: InitialOper
     await tx.insert(schema.appSettings).values({ key: "rbac_bootstrap_completed", value: JSON.stringify(audit) });
     return { status: "bootstrapped" as const, ...audit };
   });
+  if (result.status === "bootstrapped") {
+    await syncUserAuthSnapshotToCloud(db, input.userId);
+  }
+  return result;
 }

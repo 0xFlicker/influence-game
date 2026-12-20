@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { DrizzleQueryError } from "drizzle-orm";
@@ -163,6 +163,20 @@ function createTestApp(options: {
 }
 
 describe("serverless Aurora database wake middleware", () => {
+  let savedAuthStateTable: string | undefined;
+
+  beforeEach(() => {
+    savedAuthStateTable = process.env.HOUSE_AUTH_STATE_TABLE;
+    delete process.env.HOUSE_AUTH_STATE_TABLE;
+  });
+
+  afterEach(() => {
+    if (savedAuthStateTable === undefined) {
+      delete process.env.HOUSE_AUTH_STATE_TABLE;
+    } else {
+      process.env.HOUSE_AUTH_STATE_TABLE = savedAuthStateTable;
+    }
+  });
   test("classifies Aurora pause, idle-session timeout, and reset errors as transient while rejecting permanent SQL errors", () => {
     for (const code of ["57P01", "57P03", "57P05", "53300", "08000", "08004", "08006", "CONNECT_TIMEOUT", "CONNECTION_CLOSED", "CONNECTION_ENDED", "ECONNRESET", "EPIPE"]) {
       const wrapped = new DrizzleQueryError("SELECT 1", [], Object.assign(new Error(`pg ${code}`), { code }));
@@ -667,6 +681,32 @@ describe("serverless Aurora database wake middleware", () => {
       route: "/api/seasons/:slug",
       uaClass: "ssr",
     });
+  });
+
+  test("keeps X-House-Db-State sticky at woken when a deferred request calls ensureReady twice", async () => {
+    let probes = 0;
+    const wake = createDatabaseWakeController(
+      {
+        async execute() {
+          probes += 1;
+          return [{ "?column?": 1 }];
+        },
+      } as unknown as Parameters<typeof createDatabaseWakeController>[0],
+      { enabled: true, initialDelayMs: 1, maxDelayMs: 2, sleep: async () => undefined },
+    );
+    const app = new Hono();
+    app.use("*", wake.middleware);
+    app.get("/api/seasons/:slug", async (c) => {
+      const first = await wake.ensureReady();
+      const second = await wake.ensureReady();
+      return c.json({ first, second });
+    });
+
+    const res = await app.request("http://localhost/api/seasons/cold-double-check");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ first: "woken", second: "warm" });
+    expect(res.headers.get(DATABASE_STATE_HEADER)).toBe("woken");
+    expect(probes).toBe(1);
   });
 
   test("configures Bun.serve idleTimeout for 60s Aurora cold wakes in api entrypoint", () => {

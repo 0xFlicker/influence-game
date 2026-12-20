@@ -2,6 +2,7 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { getPermissionsForUser } from "../db/rbac.js";
 import { fireAndForgetAsyncJob, fireAndForgetDiscordRoleSync } from "./cloud-job-dispatcher.js";
+import { syncUserAuthSnapshotToCloud } from "./auth-state-sync.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 import { isCloudWatchStateActive } from "../lib/aws-dynamodb-watch-state.js";
 import { purgeCloudWatchDataForDeletedAccount } from "./watch-tracking.js";
@@ -30,6 +31,10 @@ export async function finalizeDeletedAccountPostCommit(
   projectionTarget: DeletedAccountProjectionTarget,
 ): Promise<void> {
   await Promise.all([
+    syncUserAuthSnapshotToCloud(db, projectionTarget.userId, {
+      revokedBeforeMs: Date.now(),
+      clearOwnerLearningMcp: true,
+    }),
     refreshPublicProjectionsBestEffort(db, {
       kind: "player_visibility_changed",
       ...projectionTarget,

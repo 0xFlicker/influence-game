@@ -1,11 +1,14 @@
 import { describe, expect, it } from "bun:test";
-import type {
-  GameDetail,
-  GameWatchReplayFrame,
-  GameWatchState,
-  PhaseKey,
-  TranscriptEntry,
-  WsViewerEvent,
+import {
+  hydrateCompactGamePresentation,
+  hydrateCompactReplayWatchFrames,
+  type GameDetail,
+  type GamePresentation,
+  type GameWatchReplayFrame,
+  type GameWatchState,
+  type PhaseKey,
+  type TranscriptEntry,
+  type WsViewerEvent,
 } from "../lib/api";
 import { createEdgeSmokeDuskEvents, Phase, projectViewerDecisionEvent } from "@influence/engine";
 import { createFormatKernelViewerScenario } from "@influence/engine/fixtures/format-kernel-viewer";
@@ -13,6 +16,7 @@ import { compileFormatPresentationPrefix } from "../app/games/[slug]/components/
 import { formatSnapshotForPresentationCursor } from "../app/games/[slug]/components/dramatic-replay-viewer";
 import type { FormatPresentationSnapshot } from "../app/games/[slug]/components/types";
 import {
+  PRESENTATION_HYDRATION_ATTEMPT_TIMEOUT_MS,
   advancePresentationHydrationFailure,
   applyStructuredPostVotePressureSummaries,
   applyWatchStateToGameDetail,
@@ -584,6 +588,170 @@ describe("match watch model", () => {
     expect(mergeGameWatchReplayFrames(merged, [lower, authoritative], "game-1")).toBe(
       merged,
     );
+  });
+
+  it("allows sufficient time for cold database wake and large presentation hydration", () => {
+    expect(PRESENTATION_HYDRATION_ATTEMPT_TIMEOUT_MS).toBeGreaterThanOrEqual(30_000);
+  });
+
+  it("rehydrates compact presentation frame players without leaking final watchState status", () => {
+    const baseWatchState: GameWatchState = {
+      schemaVersion: 6,
+      gameId: "game-1",
+      slug: "public-game",
+      status: "completed",
+      source: "durable_projection",
+      eventCursor: { sequence: 10, source: "trusted_prefix", eventType: "format.resolved" },
+      projection: {
+        availability: "available",
+        eventLogStatus: "complete",
+        projectionStatus: "complete",
+        eventCount: 10,
+        trustedEventCount: 10,
+        validPrefixLength: 10,
+        lastTrustedSequence: 10,
+        diagnostics: [],
+      },
+      currentRound: 2,
+      currentPhase: "END",
+      maxRounds: 8,
+      final: { status: "final" },
+      counts: { totalPlayers: 2, alivePlayers: 1, eliminatedPlayers: 1, unknownPlayers: 0 },
+      players: [
+        {
+          id: "p1",
+          name: "Alice",
+          persona: "Long persona text for Alice",
+          personaKey: "strategic",
+          status: "eliminated",
+          shielded: false,
+          pressureStatus: "locked_at_risk",
+          exposeScore: 3,
+          avatarUrl: "/api/agent-profiles/images/alice",
+          currentAgent: null,
+        },
+        {
+          id: "p2",
+          name: "Bob",
+          persona: "Long persona text for Bob",
+          personaKey: "loyal",
+          status: "alive",
+          shielded: true,
+          avatarUrl: "/api/agent-profiles/images/bob",
+          currentAgent: null,
+        },
+      ],
+      retrospective: { status: "completed", statementCount: 2, requiredStatements: 2, nextActorId: null, outcome: null },
+    };
+    const compact: GamePresentation = {
+      gameId: "game-1",
+      throughSequence: 10,
+      phaseStartSequence: 1,
+      status: "completed",
+      finished: true,
+      watchState: baseWatchState,
+      frames: [
+        {
+          schemaVersion: 3,
+          gameId: "game-1",
+          slug: "public-game",
+          sequence: 1,
+          eventType: "game.phase_entered",
+          timestamp: 100,
+          round: 1,
+          phase: "INTRODUCTION",
+          counts: { totalPlayers: 2, alivePlayers: 2, eliminatedPlayers: 0, unknownPlayers: 0 },
+          players: [
+            { id: "p1", name: "Alice", status: "alive", shielded: true } as GameWatchReplayFrame["players"][number],
+            { id: "p2", name: "Bob", status: "alive", shielded: false, pressureStatus: "empowered", exposeScore: 1 } as GameWatchReplayFrame["players"][number],
+          ],
+        },
+      ],
+      messages: [],
+    };
+    const hydrated = hydrateCompactGamePresentation(compact);
+    const framePlayers = hydrated.frames[0]!.players;
+    expect(framePlayers[0]).toEqual({
+      id: "p1",
+      name: "Alice",
+      persona: "Long persona text for Alice",
+      personaKey: "strategic",
+      status: "alive",
+      shielded: true,
+      avatarUrl: "/api/agent-profiles/images/alice",
+      currentAgent: null,
+    });
+    expect("pressureStatus" in framePlayers[0]!).toBe(false);
+    expect("exposeScore" in framePlayers[0]!).toBe(false);
+    expect(framePlayers[1]).toEqual({
+      id: "p2",
+      name: "Bob",
+      persona: "Long persona text for Bob",
+      personaKey: "loyal",
+      status: "alive",
+      shielded: false,
+      pressureStatus: "empowered",
+      exposeScore: 1,
+      avatarUrl: "/api/agent-profiles/images/bob",
+      currentAgent: null,
+    });
+  });
+
+  it("rehydrates compact replay watch frames from frame[0] without leaking frame[0] dynamic status", () => {
+    const frames: GameWatchReplayFrame[] = [
+      {
+        schemaVersion: 3,
+        gameId: "game-1",
+        slug: "public-game",
+        sequence: 1,
+        eventType: "game.phase_entered",
+        timestamp: 100,
+        round: 1,
+        phase: "INTRODUCTION",
+        counts: { totalPlayers: 2, alivePlayers: 2, eliminatedPlayers: 0, unknownPlayers: 0 },
+        players: [
+          {
+            id: "p1",
+            name: "Alice",
+            persona: "Long persona text for Alice",
+            personaKey: "strategic",
+            status: "alive",
+            shielded: true,
+            pressureStatus: "empowered",
+            exposeScore: 2,
+            avatarUrl: "/api/agent-profiles/images/alice",
+            currentAgent: null,
+          },
+        ],
+      },
+      {
+        schemaVersion: 3,
+        gameId: "game-1",
+        slug: "public-game",
+        sequence: 2,
+        eventType: "format.resolved",
+        timestamp: 200,
+        round: 1,
+        phase: "FORMAT_RESOLVE",
+        counts: { totalPlayers: 2, alivePlayers: 1, eliminatedPlayers: 1, unknownPlayers: 0 },
+        players: [
+          { id: "p1", name: "Alice", status: "eliminated", shielded: false } as GameWatchReplayFrame["players"][number],
+        ],
+      },
+    ];
+    const hydrated = hydrateCompactReplayWatchFrames(frames);
+    expect(hydrated[1]!.players[0]).toEqual({
+      id: "p1",
+      name: "Alice",
+      persona: "Long persona text for Alice",
+      personaKey: "strategic",
+      status: "eliminated",
+      shielded: false,
+      avatarUrl: "/api/agent-profiles/images/alice",
+      currentAgent: null,
+    });
+    expect("pressureStatus" in hydrated[1]!.players[0]!).toBe(false);
+    expect("exposeScore" in hydrated[1]!.players[0]!).toBe(false);
   });
 
   it("bounds each presentation hydration attempt with an aborting deadline", async () => {

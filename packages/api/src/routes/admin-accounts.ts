@@ -30,6 +30,7 @@ import {
 import { parseHistoryCursor, readHouseParticipationPage } from "../services/house-participation.js";
 import { saveSignupCampaignShareLink } from "../services/house-share-links.js";
 import { refreshPublicProjectionsBestEffort } from "../services/public-read-projections.js";
+import { syncUserAuthSnapshotToCloud } from "../services/auth-state-sync.js";
 import { projectAuthenticatedPublicIdentity } from "../services/authenticated-public-identity.js";
 import {
   changeSignupRate,
@@ -216,6 +217,7 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
         };
       });
       if (!outcome.ok) return outcome.response;
+      await syncUserAuthSnapshotToCloud(db, outcome.updated.id);
       await refreshPublicProjectionsBestEffort(db, {
         kind: "player_profile_updated",
         userId: outcome.updated.id,
@@ -296,6 +298,10 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
     const [target] = await db.select({ id: schema.users.id }).from(schema.users).where(eq(schema.users.publicId, publicId));
     if (!target) return c.json({ error: "Account not found." }, 404);
     const result = await db.transaction(tx => banAccountInTransaction(tx, { userId: target.id, actorId, reason }));
+    await syncUserAuthSnapshotToCloud(db, target.id, {
+      revokedBeforeMs: Date.now(),
+      clearOwnerLearningMcp: true,
+    });
     await refreshPublicProjectionsBestEffort(db, {
       kind: "player_visibility_changed",
       ...result.projectionTarget,
@@ -316,6 +322,7 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
     const [target] = await db.select({ id: schema.users.id }).from(schema.users).where(eq(schema.users.publicId, publicId));
     if (!target) return c.json({ error: "Account not found." }, 404);
     const result = await db.transaction(tx => unbanAccountInTransaction(tx, { userId: target.id, actorId }));
+    await syncUserAuthSnapshotToCloud(db, target.id);
     await refreshPublicProjectionsBestEffort(db, {
       kind: "player_visibility_changed",
       ...result.projectionTarget,
