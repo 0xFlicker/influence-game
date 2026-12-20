@@ -15,12 +15,18 @@ const source = join(root, "source", "game.ts");
 const brief = { design: fixtureDesign, outcome: { kind: "selection", direction: "bottom", count: 1 }, seatCount: 2, backgroundId: "room" };
 
 beforeAll(async () => {
-  const build = await Bun.build({ entrypoints: [join(import.meta.dir, "cli.ts")], target: "bun" });
-  if (!build.success) throw new AggregateError(build.logs, "Failed to bundle the author workbench");
   await mkdir(join(root, "bin/puzzler"), { recursive: true });
+  // Run `bun build` in a child process (matching codex-workspace.ts) so prior
+  // in-process Bun.build calls in the same test shard cannot poison resolver state.
+  const build = Bun.spawnSync(
+    [process.execPath, "build", join(import.meta.dir, "cli.ts"), "--target=bun", "--outfile", script],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  if (build.exitCode !== 0) {
+    throw new Error(`Failed to bundle the author workbench: ${build.stderr.toString() || build.stdout.toString()}`);
+  }
   await writeFile(join(root, "bin/puzzler/sdk.js"), sdk);
   await writeFile(join(root, "bin/puzzler/sdk-types.json"), sdkTypesJson);
-  await Bun.write(script, build.outputs[0]!);
   await writeFile(join(root, "brief.json"), JSON.stringify(brief));
 });
 afterAll(async () => rm(root, { recursive: true, force: true }));

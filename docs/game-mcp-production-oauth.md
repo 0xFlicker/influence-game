@@ -527,3 +527,76 @@ operational outcomes internal, without campaign attribution or external delivery
 re-enabling never backfills suppressed events. Change the preference through the
 website's privacy controls (the authenticated attribution endpoint synchronizes
 the effective choice).
+
+## Zero-wake DynamoDB auth state
+
+When `HOUSE_AUTH_STATE_TABLE` is configured (`HouseAuthState-{env}` on AWS)
+**and** initial seeding has written the `meta:seeded:v1` marker, MCP OAuth
+(`register`, `authorize`, `token`, `revoke`, `introspect`), MCP Bearer
+validation, JSON-RPC handshake/discovery, static MCP App resources
+(`ui://influence/app`, `ui://influence/playback`), static tools (`get_rules`,
+`search_rules`, `list_archetypes`, `list_agent_voices`), and browser auth
+(`requireAuth`, `optionalAuth`, `GET /api/auth/me`, `POST /api/auth/refresh`,
+`POST /api/auth/logout`) run against strongly consistent DynamoDB items with
+zero Aurora Serverless v2 wakes (`X-House-Db-State: bypassed`).
+
+- **Seeded-state prerequisite & known wake exceptions:** Before `meta:seeded:v1`
+  is written, DynamoDB cache misses fall through to PostgreSQL via
+  `ensureDatabaseReady()`. After seeding, unknown or forged tokens fail closed
+  at 0 ACU without touching PostgreSQL. Two intentional lazy-wake paths remain
+  on `/mcp`:
+  1. Database-backed tools and `resources/read` for
+     `influence-game://deployed/games` invoke `ensureDatabaseReady()` lazily
+     only when called.
+  2. When a user has an unmatched owner-learning MCP offer marker
+     (`mcp:ol-pending:<userId>`), the next qualifying successful `/mcp` call
+     wakes PostgreSQL to record `mcp_connected` and conditionally clears the
+     versioned pending marker once no unmatched reviews remain.
+- **Authority, write-through failures & reconciliation:** PostgreSQL remains
+  the source of truth for users, roles, permissions, bans, deletions, and legal
+  acceptance. User auth snapshots (`user:<userId>`) are non-expiring and carry
+  a monotonic `snapshotVersion` revision so active 90-day sliding browser
+  sessions, profile/legal updates, and monotonic `revokedBeforeMs` watermarks
+  never expire or regress under concurrent writes. Mutations synchronously
+  refresh `user:<userId>` with revision + watermark optimistic concurrency; if
+  DynamoDB write-through fails after retries, the API returns retryable HTTP
+  `503 AUTH_STATE_UNAVAILABLE` (never silently acknowledging `200 OK` or
+  setting unpersisted refresh cookies). When `HOUSE_ASYNC_JOBS_QUEUE_URL` is
+  configured (as in staging and production AWS deployments), the failure path
+  awaits durable `auth_state_snapshot_sync` dispatch to SQS (with S3
+  `wakeup-outbox/v1/` fallback if SQS is unavailable, failing strictly if
+  neither durable destination accepts the job) before returning `503`.
+  Committed PostgreSQL changes then converge automatically as long as DynamoDB
+  recovers within the async queue's delivery retry budget; after an extended
+  outage that dead-letters reconciliation messages, or when
+  `HOUSE_ASYNC_JOBS_QUEUE_URL` is unset or both SQS and the S3 outbox are
+  unavailable, callers recover by retrying the mutation, replaying dead-letter
+  messages, or running
+  `bun run --cwd packages/api auth:backfill-state --reconcile`. Exhausted
+  `BatchGetItem` `UnprocessedKeys` and unresolved `TransactionConflict`
+  contention also return retryable `503` without clearing browser cookies or
+  waking Aurora. Token refresh rotation uses DynamoDB `TransactWriteItems` with
+  conditional checks for single-use enforcement and O(1) family-wide reuse
+  revocation.
+- **Cutover & non-destructive backfill:** `deploy-migrate` runs
+  `ensureCloudAuthStateSeeded` idempotently once `HOUSE_AUTH_STATE_TABLE` is
+  present (and `bun run --cwd packages/api auth:backfill-state` runs the same
+  backfill on demand, skipping once `meta:seeded:v1` is set). During the
+  pre-seed cutover window before `meta:seeded:v1` is published, PostgreSQL
+  fallback exchanges and refresh rotations lazily import the unmodified
+  PostgreSQL credential and family (monotonically preserving revocations and
+  extending TTLs) and delegate to DynamoDB's atomic `TransactWriteItems` path,
+  while lookups repeat once if `meta:seeded:v1` flips to seeded mid-read and
+  pre-seed access-token validation consults live DynamoDB family and user
+  revocations. Passing `--reconcile` re-runs a conditional, monotonic import
+  (clients, unexpired authorization codes, aggregated families, tokens, user
+  snapshots, and live-state-verified owner-learning markers) that never
+  overwrites newer live DynamoDB rotations, revocations, or revocation
+  watermarks.
+- **OAuth consent UX:** `/oauth/mcp/authorize` uses `HouseActionWakeStatus`
+  during session/scope checks, sign-out, and redirect handoffs, automatically
+  retries only `decision: "inspect"` on transient retryable `503
+  database_waking` (canceling in-flight retries on sign-out/unmount), preserves
+  narrowed scope selections across recoverable approval errors, and offers
+  in-place **Sign out** / **Sign out and switch account** without losing the
+  pending OAuth parameters.

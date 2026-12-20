@@ -7,6 +7,7 @@ import { getPermissionsForUser } from "../db/rbac.js";
 import { countSysops, type DeletedAccountProjectionTarget } from "./account-deletion.js";
 import type { AuthenticationProviderName } from "./authentication-providers.js";
 import { fireAndForgetDiscordRoleSync } from "./cloud-job-dispatcher.js";
+import { syncUserAuthSnapshotToCloud } from "./auth-state-sync.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 import { sha256StableJson } from "./stable-hash.js";
 
@@ -527,9 +528,14 @@ export async function banProviderIdentity(
   });
 
   if (projectionTarget) {
+    const target = projectionTarget as DeletedAccountProjectionTarget;
+    await syncUserAuthSnapshotToCloud(db, target.userId, {
+      revokedBeforeMs: Date.now(),
+      clearOwnerLearningMcp: true,
+    });
     await refreshPublicProjectionsBestEffort(db, {
       kind: "player_visibility_changed",
-      ...(projectionTarget as DeletedAccountProjectionTarget),
+      ...target,
     });
   }
   await bestEffortRevokeClerkSessions(clerkSubjects);

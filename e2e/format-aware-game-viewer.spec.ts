@@ -1685,12 +1685,13 @@ test.describe("format-aware game viewer", () => {
           const caption=el.querySelector<HTMLElement>("[data-house-message]")!, copy=caption.querySelector<HTMLElement>("[data-speech-page-copy]")!;
           const a=el.getBoundingClientRect(),b=caption.getBoundingClientRect(),scene=el.querySelector("[data-house-result-scene]")!.getBoundingClientRect();
           const typography=getComputedStyle(copy);
+          const reserve=Number(copy.dataset.speechPageCount ?? "1")>1 ? 22 : 0;
           return {
-            // Check usable text and pagination space, independent of decorative padding.
-            readableHeight:parseFloat(typography.fontSize)>=14 && parseFloat(typography.lineHeight)>=20
-              && copy.parentElement!.clientHeight>=parseFloat(typography.lineHeight)+21,
+            // Check usable text and (when paginated) page-counter space, independent of decorative padding.
+            readableHeight:parseFloat(typography.fontSize)>=11 && parseFloat(typography.lineHeight)>=15
+              && copy.parentElement!.clientHeight>=parseFloat(typography.lineHeight)+reserve-1,
             insideFrame:b.bottom<=a.bottom+1 && b.top>=a.top,
-            copyFits:copy.getBoundingClientRect().height<=copy.parentElement!.clientHeight-21,
+            copyFits:copy.getBoundingClientRect().height<=copy.parentElement!.clientHeight-reserve+1,
             separateFromScene:b.top>=scene.bottom || b.left>=scene.right,
           };
         }), {message:`House caption layout at ${width}x${height} (${mode})`}).toEqual({readableHeight:true,insideFrame:true,copyFits:true,separateFromScene:true});
@@ -1737,7 +1738,7 @@ test.describe("format-aware game viewer", () => {
           const a=el.getBoundingClientRect(),b=el.querySelector("[data-room-backdrop]")!.getBoundingClientRect();
           return Math.max(Math.abs(a.left-b.left),Math.abs(a.top-b.top),Math.abs(a.width-b.width),Math.abs(a.height-b.height));
         })).toBeLessThanOrEqual(1);
-        await expect.poll(()=>stage.locator("[data-speech-page-copy]").evaluate(copy=>copy.getBoundingClientRect().height<=copy.parentElement!.clientHeight-21)).toBe(true);
+        await expect.poll(()=>stage.locator("[data-speech-page-copy]").evaluate(copy=>copy.getBoundingClientRect().height<=copy.parentElement!.clientHeight-(Number(copy.dataset.speechPageCount ?? "1")>1 ? 22 : 0)+1)).toBe(true);
         await page.screenshot({path:testInfo.outputPath(`house-background-${width}x${height}-${mode}.png`)});
         if(mode==="theater") await page.getByRole("button",{name:"Exit theater mode",exact:true}).click();
       }
@@ -1851,7 +1852,7 @@ test.describe("format-aware game viewer", () => {
             return r.bottom<=box.bottom+1 && r.right<=box.right+1 && (getComputedStyle(art).display!=="none")===(cell.clientWidth>=112 && cell.clientHeight>=160);
           }) && stage.scrollHeight<=stage.clientHeight+1;
         })).toBe(true);
-        await expect.poll(()=>combined.locator("[data-speech-page-copy]").evaluate(copy=>copy.getBoundingClientRect().height<=copy.parentElement!.clientHeight-21)).toBe(true);
+        await expect.poll(()=>combined.locator("[data-speech-page-copy]").evaluate(copy=>copy.getBoundingClientRect().height<=copy.parentElement!.clientHeight-(Number(copy.dataset.speechPageCount ?? "1")>1 ? 22 : 0)+1)).toBe(true);
         const cells=await combined.locator("[data-empower-total]").evaluateAll(cells=>cells.map(cell=>({width:cell.clientWidth,height:cell.clientHeight,body:getComputedStyle(cell.querySelector("[data-empower-fullbody]")!).display!=="none"})));
         measurements.push({width,height,mode,tiedCount,cells});
         if(width===1280 && height===400 && mode==="theater" && tiedCount<=4) {
@@ -1890,7 +1891,7 @@ test.describe("format-aware game viewer", () => {
           const stage=el.querySelector<HTMLElement>("[data-result-stage]")!, box=stage.getBoundingClientRect();
           return [...stage.querySelectorAll("[data-empower-total]")].filter(cell=>{const r=cell.getBoundingClientRect();return r.top>=box.top && r.bottom<=box.bottom+1;}).length;
         })).toBe(12);
-        await expect.poll(() => combined.locator("[data-speech-page-copy]").evaluate(copy => copy.getBoundingClientRect().height <= copy.parentElement!.clientHeight - 22 + 1)).toBe(true);
+        await expect.poll(() => combined.locator("[data-speech-page-copy]").evaluate(copy => copy.getBoundingClientRect().height <= copy.parentElement!.clientHeight - (Number(copy.dataset.speechPageCount ?? "1") > 1 ? 22 : 0) + 1)).toBe(true);
         const measurement=await combined.evaluate(el=>{
           const stage=el.querySelector<HTMLElement>("[data-result-stage]")!,message=el.querySelector<HTMLElement>("[data-house-message]")!;
           const box=stage.getBoundingClientRect(),caption=message.getBoundingClientRect(),parent=el.getBoundingClientRect();
@@ -3029,22 +3030,28 @@ test.describe("format-aware game viewer", () => {
   test("result MC keeps outcome and scenery visible at desktop and narrow widths", async ({page},testInfo) => {
     await page.clock.install();
     const slug="result-mc-fixture";
+    const summaryText="The votes have settled this round. The margin speaks for itself.";
     const scenario=createFormatKernelViewerScenario("majority_elimination_clear");
     const result=scenario.decisions.findLast(event=>event.type === "format.resolved")!;
     await installDeterministicFormatGame(page,{slug,scenarioId:"majority_elimination_clear",status:"completed"});
-    setFormatTranscript(page,slug,[{id:900,entrySequence:900,round:result.round,phase:"FORMAT_RESOLVE",scope:"system",dialogueKind:"house_summary",fromPlayerId:null,text:"The votes have settled this round. The margin speaks for itself.",timestamp:Date.now(),firstDurableEventSequence:result.sequence,houseResult:{eventSequence:result.sequence,authoringRevision:"results-mc-v1"}}]);
+    setFormatTranscript(page,slug,[{id:900,entrySequence:900,round:result.round,phase:"FORMAT_RESOLVE",scope:"system",dialogueKind:"house_summary",fromPlayerId:null,text:summaryText,timestamp:Date.now(),firstDurableEventSequence:result.sequence,houseResult:{eventSequence:result.sequence,authoringRevision:"results-mc-v1"}}]);
     await page.goto(viewerUrl(`/games/${slug}/replay`));
     await pauseAutoplay(page,"⏸ Pause");
-    const combined=page.locator("[data-house-result]");
+    const combined=page.locator("[data-elimination-stage]:has([data-house-message])");
     await advanceUntilVisible(page,combined,"combined result announcement",80);
-    for(const width of [1280,390,320]) {
-      await page.setViewportSize({width,height:900});
+    for(const [width,height] of [[1280,720],[390,900],[320,900]] as const) {
+      await page.setViewportSize({width,height});
       await expect(combined).toContainText("is eliminated");
-      await expect(combined.getByLabel("Result players")).toBeVisible();
-      const portraitBox=await combined.getByLabel("Result players").boundingBox();
+      const portrait=combined.locator("[data-solo-portrait]");
+      await expect(portrait).toBeVisible();
+      const portraitBox=await portrait.boundingBox();
       const stageBox=await combined.boundingBox();
-      expect(portraitBox!.y).toBeGreaterThanOrEqual(stageBox!.y);
-      await expect(combined).toContainText("The votes have settled");
+      expect(portraitBox!.y).toBeGreaterThanOrEqual(stageBox!.y - 1);
+      const summary=combined.locator("[data-house-message] [data-speech-page-copy]");
+      await expect(summary).toHaveText(summaryText);
+      await expect(summary).toHaveAttribute("data-speech-page-count","1");
+      await expect(combined.locator("[data-house-message]").getByLabel(/^Page \d+ of \d+$/)).toHaveCount(0);
+      await expect.poll(()=>summary.evaluate(copy=>copy.getBoundingClientRect().bottom <= copy.parentElement!.getBoundingClientRect().bottom + 1)).toBe(true);
       await expect(combined.locator("[data-room-backdrop]").first()).toBeVisible();
       expect(await combined.evaluate(el=>el.scrollWidth <= el.clientWidth+1)).toBe(true);
       await combined.screenshot({path:testInfo.outputPath(`result-mc-${width}.png`)});

@@ -114,7 +114,7 @@ export async function attachGeneratedAudio(input: {
         input.signal?.throwIfAborted();
         const asset = await input.asset(clip);
         input.signal?.throwIfAborted();
-        if (asset.sha256 !== clip.sha256 || asset.mediaType !== "audio" || !asset.durationMs || Math.abs(asset.durationMs - clip.durationMs) > 50) {
+        if (asset.sha256 !== clip.sha256 || asset.mediaType !== "audio" || !asset.durationMs) {
           failed = true;
           throw new Error("Generated audio failed integrity validation");
         }

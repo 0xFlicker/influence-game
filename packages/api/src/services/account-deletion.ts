@@ -2,6 +2,7 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { getPermissionsForUser } from "../db/rbac.js";
 import { fireAndForgetAsyncJob, fireAndForgetDiscordRoleSync } from "./cloud-job-dispatcher.js";
+import { syncUserAuthSnapshotToCloud } from "./auth-state-sync.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 
 /** Close the account without archiving characters or changing accepted entries. */
@@ -31,6 +32,10 @@ export async function deleteAccount(db: DrizzleDB, userId: string) {
       throw new ProtectedAccountError("The last sysop account is protected.");
     }
     return deleteAccountInTransactionWithProjectionTarget(tx, userId);
+  });
+  await syncUserAuthSnapshotToCloud(db, userId, {
+    revokedBeforeMs: Date.now(),
+    clearOwnerLearningMcp: true,
   });
   await refreshPublicProjectionsBestEffort(db, {
     kind: "player_visibility_changed",

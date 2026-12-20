@@ -69,11 +69,19 @@ export interface McpOAuthAuditEvent
 
 export type McpOAuthAuditLogger = (event: McpOAuthAuditEvent) => void;
 
+export interface CreateMcpOAuthRoutesOptions {
+  ensureDatabaseReady?: () => Promise<unknown>;
+}
+
 export function createMcpOAuthRoutes(
   db: DrizzleDB,
   auditLogger: McpOAuthAuditLogger = defaultAuditLogger,
+  options: CreateMcpOAuthRoutesOptions = {},
 ) {
   const app = new Hono<AuthEnv>();
+  const oauthOpOptions = options.ensureDatabaseReady
+    ? { ensureDatabaseReady: options.ensureDatabaseReady }
+    : undefined;
 
   app.post("/api/oauth/mcp/register", async (c) => {
     const correlationId = getCorrelationId(c);
@@ -110,7 +118,9 @@ export function createMcpOAuthRoutes(
     return c.json(result.body, result.status);
   });
 
-  app.post("/api/oauth/mcp/authorize", requireAuth(db), async (c) => {
+  app.post("/api/oauth/mcp/authorize", requireAuth(db, {
+    ensureDatabaseReady: options.ensureDatabaseReady,
+  }), async (c) => {
     const correlationId = getCorrelationId(c);
     const body = await parseOAuthBody(c, "POST /api/oauth/mcp/authorize");
     if (!body) {
@@ -128,7 +138,10 @@ export function createMcpOAuthRoutes(
       return c.json({ error: "invalid_request", error_description: "Invalid request body" }, 400);
     }
 
-    const result = await authorizeMcpOAuth(db, c.get("user"), body);
+    const result = await authorizeMcpOAuth(db, c.get("user"), body, undefined, {
+      ...oauthOpOptions,
+      authSnapshot: c.get("authSnapshot"),
+    });
     const decision = safeAuditString(body.decision) ?? "inspect";
     emitAudit(auditLogger, {
       event: "mcp.oauth.authorize",
@@ -175,7 +188,7 @@ export function createMcpOAuthRoutes(
     }
 
     const grantType = tokenGrantType(body.grant_type);
-    const result = await exchangeMcpOAuthCode(db, body);
+    const result = await exchangeMcpOAuthCode(db, body, undefined, oauthOpOptions);
     emitAudit(auditLogger, {
       event: "mcp.oauth.token",
       correlationId,
@@ -211,7 +224,7 @@ export function createMcpOAuthRoutes(
       return c.json({ error: "invalid_request", error_description: "Invalid request body" }, 400);
     }
 
-    const result = await revokeMcpOAuthToken(db, body);
+    const result = await revokeMcpOAuthToken(db, body, undefined, oauthOpOptions);
     emitAudit(auditLogger, {
       event: "mcp.oauth.revoke",
       correlationId,
@@ -292,7 +305,7 @@ export function createMcpOAuthRoutes(
       );
     }
 
-    const introspection = await introspectMcpAccessToken(db, token);
+    const introspection = await introspectMcpAccessToken(db, token, undefined, oauthOpOptions);
     emitAudit(auditLogger, {
       event: "mcp.oauth.introspect",
       correlationId,

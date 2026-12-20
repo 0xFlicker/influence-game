@@ -12,6 +12,11 @@ import { schema, type DrizzleDB } from "../db/index.js";
 import {
   resolveMcpOAuthClientScopeEnvelope,
 } from "../services/mcp-oauth.js";
+import { isCloudAuthStateActive } from "../lib/aws-dynamodb-auth-state.js";
+import {
+  projectSnapshotMcpCapabilities,
+  resolveUserAuthSnapshot,
+} from "../services/auth-state-sync.js";
 import type { GameMcpAuthContext } from "./auth.js";
 import { productionMediaScopes, productionMediaToolNames, type ProductionMediaToolName } from "./production-media-contracts.js";
 import {
@@ -98,6 +103,7 @@ async function loadUserEligibilityRbac(db: DrizzleDB, userId: string) {
 
 export function createGameMcpEligibilityResolver(
   db: DrizzleDB,
+  options?: { ensureDatabaseReady?: () => Promise<unknown> },
 ): GameMcpEligibilityResolver {
   return async (request) => {
     const needsProducer = request.needsProducerRole;
@@ -108,6 +114,7 @@ export function createGameMcpEligibilityResolver(
       const clientScopes = await resolveMcpOAuthClientScopeEnvelope(
         db,
         request.clientId,
+        options,
       );
       return clientScopes
         ? { clientScopes, hasProducerRole: false, hasModerationRole: false, hasRetrospectiveRecoveryAccess: false }
@@ -115,8 +122,10 @@ export function createGameMcpEligibilityResolver(
     }
 
     const [clientScopes, rbac] = await Promise.all([
-      resolveMcpOAuthClientScopeEnvelope(db, request.clientId),
-      loadUserEligibilityRbac(db, request.userId),
+      resolveMcpOAuthClientScopeEnvelope(db, request.clientId, options),
+      isCloudAuthStateActive()
+        ? resolveUserAuthSnapshot(db, request.userId, options).then(projectSnapshotMcpCapabilities)
+        : loadUserEligibilityRbac(db, request.userId),
     ]);
     if (!clientScopes) return null;
     if (needsProducer && !rbac.activeUser) return null;

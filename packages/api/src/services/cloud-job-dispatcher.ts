@@ -53,6 +53,8 @@ export type AsyncJobKind =
   | "discord_announcement"
   | "wakeup_outbox_recovery"
   | "public_projection_refresh"
+  | "auth_state_snapshot_sync"
+  | "auth_state_owner_learning_sync"
   | "web_push_delivery";
 
 export interface CloudJobTransport {
@@ -678,6 +680,43 @@ export async function enqueueFargateJobIfConfigured(
     }),
   });
   return true;
+}
+
+/**
+ * Awaited durable async job dispatch: retries SQS and falls back to the S3
+ * `wakeup-outbox/v1/` bucket before resolving. Returns `"unconfigured"` when
+ * `HOUSE_ASYNC_JOBS_QUEUE_URL` is absent.
+ */
+export async function enqueueAsyncJobWithOutboxFallback(
+  kind: Exclude<AsyncJobKind, PuzzlerLibraryJobKind>,
+  targetId: string,
+  options: {
+    delaySeconds?: number;
+    payload?: Record<string, unknown>;
+    env?: NodeJS.ProcessEnv;
+  } = {},
+): Promise<"queued" | "unconfigured"> {
+  const env = options.env ?? process.env;
+  const asyncQueueUrl = configuredAsyncJobsQueueUrl(env);
+  if (!asyncQueueUrl) return "unconfigured";
+
+  const clampedDelay = Math.max(0, Math.min(900, Math.ceil(options.delaySeconds ?? 0)));
+  const body = JSON.stringify({
+    schema: "house.async-job.v1",
+    kind,
+    targetId,
+    ...(options.payload ? { payload: options.payload } : {}),
+    requestedAt: new Date().toISOString(),
+  });
+
+  await sendWithRetryOrPersist(
+    { queueUrl: asyncQueueUrl, delaySeconds: clampedDelay, body },
+    "Async job SQS wakeup",
+    { kind, targetId },
+    env,
+    true,
+  );
+  return "queued";
 }
 
 /**
