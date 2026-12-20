@@ -4,6 +4,8 @@ import { copyFile, mkdir, readdir, readFile, stat, writeFile } from "node:fs/pro
 import { resolve, relative, sep } from "node:path";
 import { spawn } from "node:child_process";
 import { resolvePublicMediaUrl } from "../public-media-delivery";
+import { runWithConcurrency } from "./concurrency";
+export { runWithConcurrency };
 
 export const sha256 = (bytes: string | Uint8Array) =>
   createHash("sha256").update(bytes).digest("hex");
@@ -802,44 +804,6 @@ export function collectFreezableUrls(value: unknown): string[] {
   };
   walk(value);
   return [...urls];
-}
-
-export async function runWithConcurrency<T>(
-  items: readonly T[],
-  concurrency: number,
-  worker: (item: T, index: number, signal: AbortSignal) => Promise<void>,
-  signal?: AbortSignal,
-): Promise<void> {
-  if (items.length === 0) return;
-  signal?.throwIfAborted();
-  const limit = Math.max(1, Math.min(Math.trunc(concurrency) || 1, items.length));
-  const innerAbort = new AbortController();
-  const effectiveSignal = signal ? AbortSignal.any([signal, innerAbort.signal]) : innerAbort.signal;
-  let nextIndex = 0;
-  let hasError = false;
-  let firstError: unknown = null;
-
-  await Promise.allSettled(
-    Array.from({ length: limit }, async () => {
-      while (!hasError && !effectiveSignal.aborted) {
-        const index = nextIndex++;
-        if (index >= items.length) return;
-        try {
-          await worker(items[index]!, index, effectiveSignal);
-        } catch (error) {
-          if (!hasError) {
-            hasError = true;
-            firstError = error;
-            innerAbort.abort(error);
-          }
-          return;
-        }
-      }
-    }),
-  );
-
-  if (hasError) throw firstError;
-  signal?.throwIfAborted();
 }
 
 /** Independent durable copy (using copy-on-write clone when supported, never a shared mutable hardlink). */
