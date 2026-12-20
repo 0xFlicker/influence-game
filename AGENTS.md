@@ -47,7 +47,7 @@
 - **Bun only** (never npm or pnpm).
 - **Baselines:**
   - `bun run test` — fast provider-free baseline (classification + engine/web/protocol).
-  - `bun run test:postgres` — required API baseline (4 parallel shards, disposable DB per Bun process; manual Linux CI runs 1 shard per runner with `--max-concurrency 1`).
+  - `bun run test:postgres` — required API baseline (adaptive parallel shards using a cached pre-migrated template DB and advisory-locked reusable slot DB pool for safe concurrent multi-worktree runs; manual Linux CI runs 1 shard per runner with `--max-concurrency 1`).
   - `bun run check` — static baseline (`typecheck` + `lint`).
   - **Local push gate & slim GHA CI:** Unit and PostgreSQL tests are enforced locally before push via `.githooks/pre-push` (enable with `bun run hooks:install`) rather than running automatically on every GitHub Actions PR/push. `.github/workflows/ci.yml` runs one consolidated fast static/release `check` job on PRs and `main` (plus `main` image publish/release manifest); on-demand Linux test runs live in `.github/workflows/linux-tests.yml` (`workflow_dispatch`).
 - **Local Postgres:** Runs in Docker on `127.0.0.1:54320`. If a sandboxed command reports `ECONNREFUSED`, rerun with elevated access before assuming Postgres is down.
