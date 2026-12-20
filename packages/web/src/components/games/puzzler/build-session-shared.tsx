@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { HouseSelectBadgeTone } from "@/components/house-select";
 import { resolveApiUrl } from "@/lib/api";
 import {
@@ -94,8 +94,8 @@ export function useBuildLiveFeed(
   enabled: boolean,
   onBuildUpdate: (next: PuzzlerBuild) => void,
 ) {
+  const queryClient = useQueryClient();
   const active = isActiveBuild(build);
-  const [streamedActivity, setStreamedActivity] = useState<PuzzlerBuildActivityResponse | null>(null);
   const [streamConnected, setStreamConnected] = useState(false);
   const onUpdateRef = useRef(onBuildUpdate);
   useEffect(() => {
@@ -114,7 +114,12 @@ export function useBuildLiveFeed(
       try {
         const parsed = JSON.parse(event.data) as { build?: PuzzlerBuild; activity?: PuzzlerBuildActivityResponse };
         if (parsed.build) onUpdateRef.current(parsed.build);
-        if (parsed.activity) setStreamedActivity(parsed.activity);
+        if (parsed.activity) {
+          queryClient.setQueryData<PuzzlerBuildActivityResponse>(
+            ["admin", "puzzler-build-activity", build.id],
+            parsed.activity,
+          );
+        }
       } catch {
         // Ignore malformed SSE payload
       }
@@ -128,7 +133,7 @@ export function useBuildLiveFeed(
       setStreamConnected(false);
       source.close();
     };
-  }, [build.id, active, enabled]);
+  }, [build.id, active, enabled, queryClient]);
 
   const effectiveStreamConnected = enabled && active && streamConnected;
 
@@ -140,9 +145,7 @@ export function useBuildLiveFeed(
     refetchInterval: active && !effectiveStreamConnected ? 4000 : false,
   });
 
-  const activity = streamedActivity && streamedActivity.buildId === build.id
-    ? streamedActivity
-    : polled.data;
+  const activity = polled.data;
 
   return {
     entries: activity?.entries ?? [],

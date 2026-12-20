@@ -681,9 +681,11 @@ export function PuzzlerGameWorkspace({
           {/* Tab 4: Presentation */}
           {activeSection === "presentation" && (
             <PuzzlerPresentationStudio
+              key={selectedVersion.digest}
               slug={game.slug}
               version={selectedVersion}
-              matches={matches}
+              matches={recordingsQuery.isPlaceholderData ? [] : matches}
+              loadingMatches={recordingsQuery.isPending || recordingsQuery.isPlaceholderData}
               builds={gameBuilds}
             />
           )}

@@ -39,6 +39,7 @@ import {
   readPuzzlerProductionMedia,
   readPuzzlerProductionSource,
 } from "../services/puzzler/production-source.js";
+import { resolvePuzzlerAssetsForCutoff } from "../services/puzzler/presentation-assets.js";
 import { validateEditorialInput } from "../game-mcp/production-editorial-contracts.js";
 import { visualImageJournal } from "../services/visual-render-journal.js";
 import { LegacyPuzzlerRetireError, retireLegacyPuzzlerMatches } from "../services/puzzler/retire-legacy.js";
@@ -1324,6 +1325,8 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
       }),
     ).rejects.toMatchObject({ status: 409, message: "Production source snapshot changed" });
 
+    // Metadata resolution (`readPuzzlerProductionSource`) MUST NOT download regenerated image bodies from S3,
+    // while media delivery (`readPuzzlerProductionMedia`) MUST propagate S3 outages untouched (never swallow as 409).
     const brokenStore = {
       putIfAbsent: activePayloadStore.putIfAbsent.bind(activePayloadStore),
       get: async (key: string) => {
@@ -1335,11 +1338,17 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
     };
     setPayloadObjectStoreForTests(brokenStore);
     try {
+      const metadataOnlyRead = await readPuzzlerProductionSource(db, fixture.gameId, {
+        audience: "omniscient",
+        thinking: true,
+        snapshot: s2.snapshot,
+      });
+      expect(metadataOnlyRead.snapshot.sourceHash).toBe(s2.snapshot.sourceHash);
+      expect(metadataOnlyRead.puzzlerSource.assets[0]?.sha256).toBe(byteDigest(regenBytes2));
+
       let caughtError: unknown;
       try {
-        await readPuzzlerProductionSource(db, fixture.gameId, {
-          audience: "omniscient",
-          thinking: true,
+        await readPuzzlerProductionMedia(db, fixture.gameId, "main_arena", {
           snapshot: s2.snapshot,
         });
       } catch (err) {
@@ -1378,6 +1387,50 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
       { headers: operatorHeaders },
     );
     expect(badDigestRes.status).toBe(400);
+
+    // 6+ subsequent failed room-regeneration attempts must NOT push the last accepted override
+    // (regenBytes3 at t3) out of the SQL candidate window.
+    for (let i = 1; i <= 6; i++) {
+      const failedAt = new Date(Date.parse(t3) + i * 1_000).toISOString();
+      const failedOpId = `op-regen-fail-${i}-${randomUUID().slice(0, 8)}`;
+      await db.insert(schema.visualRenderOperations).values({
+        id: failedOpId,
+        userId: "producer-user",
+        operationKey: `puzzler-room-regen:${fixture.versionDigest}:main_arena:fail-${i}`,
+        inputHash: String(i).repeat(64),
+        generation: 1,
+        createdAt: failedAt,
+      });
+      await db.insert(schema.visualRenderAttempts).values({
+        id: `att-regen-fail-${i}-${randomUUID().slice(0, 8)}`,
+        operationId: failedOpId,
+        generation: 1,
+        provider: "openai",
+        model: "gpt-image-1.5",
+        requestHash: String(i).repeat(64),
+        receipt: {
+          provider: "openai",
+          model: "gpt-image-1.5",
+          requestHash: String(i).repeat(64),
+          requestId: `req-fail-${i}`,
+          status: 503,
+          elapsedMs: 200,
+          usage: null,
+          chargeUncertain: false,
+          failure: { kind: "http", name: "ProviderError", message: "503 overloaded" },
+        },
+        image: null,
+        imageHash: null,
+        createdAt: failedAt,
+        finishedAt: failedAt,
+      });
+    }
+    const afterFailures = await resolvePuzzlerAssetsForCutoff(
+      db,
+      fixture.versionDigest,
+      s1.puzzlerSource.assets,
+    );
+    expect(afterFailures[0]?.sha256).toBe(byteDigest(regenBytes3));
   });
 
   test("retireLegacyPuzzlerMatches enforces dry-run/inventory gates, retires only scoped Puzzler games, preserves unrelated dev Puzzler and Influence data, and reruns idempotently", async () => {

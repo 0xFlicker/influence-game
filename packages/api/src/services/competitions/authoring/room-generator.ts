@@ -686,7 +686,25 @@ async function generateOneJournaledRoom(
         if (!reservedOperation) {
           throw new Error("Visual render operation was not reserved before completion");
         }
-        await visualImageJournal(db, reservedOperation).finish(receipt, image, localization);
+        let enriched = receipt;
+        if (image && !receipt.imageMeta) {
+          try {
+            const meta = await sharp(image).metadata();
+            if (meta.width && meta.height) {
+              enriched = {
+                ...receipt,
+                imageMeta: {
+                  width: meta.width,
+                  height: meta.height,
+                  mimeType: mimeFromSharpFormat(meta.format),
+                },
+              };
+            }
+          } catch {
+            // Retain receipt without imageMeta if metadata inspection fails on synthetic bytes.
+          }
+        }
+        await visualImageJournal(db, reservedOperation).finish(enriched, image, localization);
       },
     };
 

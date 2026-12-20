@@ -94,11 +94,13 @@ export function PuzzlerPresentationStudio({
   slug,
   version,
   matches,
+  loadingMatches = false,
   builds,
 }: {
   slug: string;
   version: PuzzlerVersion;
   matches: PuzzlerRecordingSummary[];
+  loadingMatches?: boolean;
   builds: PuzzlerBuild[];
 }) {
   const session = useAdminSession();
@@ -128,13 +130,25 @@ export function PuzzlerPresentationStudio({
   const [confirmAction, setConfirmAction] = useState<"publish" | "discard" | null>(null);
   const [startFrame, setStartFrame] = useState<{ key: string; frame: number } | undefined>();
   const playerRef = useRef<PlayerRef | null>(null);
+  const appliedRequestedMatchRef = useRef<string>("");
 
-  // Sync match selection when URL params or completedMatches load.
+  // Sync match selection when URL params change or completedMatches updates.
   useEffect(() => {
-    if (requestedMatchId && completedMatches.some(m => m.gameId === requestedMatchId)) {
+    if (
+      requestedMatchId
+      && requestedMatchId !== appliedRequestedMatchRef.current
+      && completedMatches.some(m => m.gameId === requestedMatchId)
+    ) {
+      appliedRequestedMatchRef.current = requestedMatchId;
       setSelectedMatchId(requestedMatchId);
-    } else if (!selectedMatchId && completedMatches[0]) {
-      setSelectedMatchId(completedMatches[0].gameId);
+    } else if (!completedMatches.some(m => m.gameId === selectedMatchId)) {
+      const nextMatchId = completedMatches[0]?.gameId ?? "";
+      if (nextMatchId !== selectedMatchId) {
+        setSelectedMatchId(nextMatchId);
+        setSelectedRevision("");
+        setSelectedMomentId("");
+        setConfirmAction(null);
+      }
     }
   }, [requestedMatchId, completedMatches, selectedMatchId]);
 
@@ -193,6 +207,9 @@ export function PuzzlerPresentationStudio({
   const activeSource: PuzzlerSource | undefined = showingPublished
     ? publishedSourceQuery.data
     : (proposedSourceQuery.data ?? publishedSourceQuery.data);
+  const displayedRevision = showingPublished
+    ? (editions?.active ?? "original")
+    : (proposedSourceQuery.data ? effectiveRevision : (editions?.active ?? "original"));
 
   const differences = useMemo(
     () => findChangedMoments(publishedSourceQuery.data, proposedSourceQuery.data),
@@ -259,7 +276,7 @@ export function PuzzlerPresentationStudio({
   // --- Publish / Discard mutations ---
   const editionMutation = useMutation({
     mutationFn: async (action: "publish" | "discard") => {
-      if (!editions || !selectedEdition || !proposedSourceQuery.data) {
+      if (!editions || !selectedEdition || !proposedSourceQuery.data || editions.versionDigest !== version.digest) {
         throw new Error("Load the proposed revision before publishing.");
       }
       return updatePresentation(selectedMatchId, action, {
@@ -284,7 +301,9 @@ export function PuzzlerPresentationStudio({
   // --- Start unified Codex presentation edit session ---
   const submitEditMutation = useMutation({
     mutationFn: async () => {
-      if (!activeSource || !editions) throw new Error("Select a completed match first.");
+      if (!activeSource || !editions || editions.versionDigest !== version.digest) {
+        throw new Error("Select a completed match first.");
+      }
       if (audience !== "combined") throw new Error("Switch to All perspectives to submit presentation edits.");
       const trimmedGeneral = generalNote.trim();
       if (!trimmedGeneral && annotations.length === 0) {
@@ -295,7 +314,7 @@ export function PuzzlerPresentationStudio({
         requestId: crypto.randomUUID(),
         gameId: selectedMatchId,
         versionDigest: version.digest,
-        baseRevision: effectiveRevision,
+        baseRevision: displayedRevision,
         sourceDigest: activeSource.sourceDigest,
         audience: "combined",
         ...(trimmedGeneral ? { generalFeedback: trimmedGeneral } : {}),
@@ -447,10 +466,14 @@ export function PuzzlerPresentationStudio({
     return (
       <section className="space-y-3 rounded-xl border border-white/10 bg-white/[0.02] p-6 text-sm text-white/75">
         <h2 className="text-base font-medium text-white">Presentation Studio</h2>
-        <p>
-          Run and complete at least one match of <strong>{version.title} v{version.version}</strong> first so you can
-          scrub moments, mark up frames, and iterate on the presentation with Codex.
-        </p>
+        {loadingMatches ? (
+          <p role="status" className="text-white/60">Loading match recordings…</p>
+        ) : (
+          <p>
+            Run and complete at least one match of <strong>{version.title} v{version.version}</strong> first so you can
+            scrub moments, mark up frames, and iterate on the presentation with Codex.
+          </p>
+        )}
       </section>
     );
   }

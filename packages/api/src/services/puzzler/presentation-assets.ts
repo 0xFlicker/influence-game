@@ -1,10 +1,9 @@
 import { and, desc, eq, isNotNull, sql } from "drizzle-orm";
-import sharp from "sharp";
 import type { CompetitionManifest, CompetitionMediaAsset, ScenePresentationManifest } from "@influence/engine/competitions/manifest";
 import { byteDigest, packageDigest } from "@influence/engine/competitions/package-integrity";
 import type { PuzzlerAudience } from "./journal";
 import { schema, type DrizzleDB } from "../../db";
-import { loadPayloads, readJson, readPayload, type StoredPayload } from "../payload-storage";
+import { readJson, readPayload, type StoredPayload } from "../payload-storage";
 
 export type PuzzlerSourceAsset = Omit<CompetitionMediaAsset, "path" | "audience"> & { url: string };
 
@@ -62,7 +61,18 @@ function detectRoomMime(bytes: Uint8Array): "image/png" | "image/jpeg" | "image/
   return "image/png";
 }
 
-interface RegeneratedRoomRecord {
+interface RegeneratedRoomMetadata {
+  imageRef: StoredPayload<Buffer>;
+  sha256: `sha256:${string}`;
+  byteLength: number;
+  mimeType?: "image/png" | "image/jpeg" | "image/webp";
+  width?: number;
+  height?: number;
+  operationId: string;
+  requestHash: string;
+}
+
+interface RegeneratedRoomBytes {
   bytes: Buffer;
   sha256: `sha256:${string}`;
   byteLength: number;
@@ -71,69 +81,77 @@ interface RegeneratedRoomRecord {
   requestHash: string;
 }
 
-async function findRegeneratedRoom(
+/**
+ * Resolves regenerated room metadata strictly from PostgreSQL payload references
+ * and visual attempt receipts without downloading image bodies from object storage.
+ */
+async function findRegeneratedRoomMetadata(
   db: Pick<DrizzleDB, "select">,
   versionDigest: string,
   assetId: string,
   options?: { publicationCutoff?: string; expectedSha256?: string },
-): Promise<RegeneratedRoomRecord | null> {
+): Promise<RegeneratedRoomMetadata | null> {
   const prefix = `puzzler-room-regen:${versionDigest}:${assetId}:`;
   const expectedHex = options?.expectedSha256?.startsWith("sha256:")
     ? options.expectedSha256.slice("sha256:".length)
     : undefined;
-  const rows = await loadPayloads(
-    db
-      .select({
-        operationId: schema.visualRenderOperations.id,
-        requestHash: schema.visualRenderAttempts.requestHash,
-        image: schema.visualRenderAttempts.image,
-        imageHash: schema.visualRenderAttempts.imageHash,
-        receipt: schema.visualRenderAttempts.receipt,
-      })
-      .from(schema.visualRenderOperations)
-      .innerJoin(
-        schema.visualRenderAttempts,
-        and(
-          eq(schema.visualRenderAttempts.operationId, schema.visualRenderOperations.id),
-          eq(schema.visualRenderAttempts.generation, schema.visualRenderOperations.generation),
-        ),
-      )
-      .where(
-        and(
-          sql`starts_with(${schema.visualRenderOperations.operationKey}, ${prefix})`,
-          isNotNull(schema.visualRenderAttempts.imageHash),
-          isNotNull(schema.visualRenderAttempts.receipt),
-          sql`COALESCE((${schema.visualRenderAttempts.receipt}->>'chargeUncertain')::boolean, false) = false`,
-          sql`(${schema.visualRenderAttempts.receipt}->>'failure') IS NULL`,
-          options?.publicationCutoff
-            ? and(
-                isNotNull(schema.visualRenderAttempts.finishedAt),
-                sql`${schema.visualRenderAttempts.finishedAt}::timestamptz <= ${options.publicationCutoff}::timestamptz`,
-              )
-            : undefined,
-          expectedHex ? eq(schema.visualRenderAttempts.imageHash, expectedHex) : undefined,
-        ),
-      )
-      .orderBy(
-        desc(sql`COALESCE(${schema.visualRenderAttempts.finishedAt}, ${schema.visualRenderAttempts.createdAt})::timestamptz`),
-        desc(sql`${schema.visualRenderOperations.createdAt}::timestamptz`),
-        desc(schema.visualRenderAttempts.id),
-      )
-      .limit(expectedHex ? 50 : 5),
-  );
+  const rows = await db
+    .select({
+      operationId: schema.visualRenderOperations.id,
+      requestHash: schema.visualRenderAttempts.requestHash,
+      image: schema.visualRenderAttempts.image,
+      imageHash: schema.visualRenderAttempts.imageHash,
+      receipt: schema.visualRenderAttempts.receipt,
+    })
+    .from(schema.visualRenderOperations)
+    .innerJoin(
+      schema.visualRenderAttempts,
+      and(
+        eq(schema.visualRenderAttempts.operationId, schema.visualRenderOperations.id),
+        eq(schema.visualRenderAttempts.generation, schema.visualRenderOperations.generation),
+      ),
+    )
+    .where(
+      and(
+        sql`starts_with(${schema.visualRenderOperations.operationKey}, ${prefix})`,
+        isNotNull(schema.visualRenderAttempts.image),
+        isNotNull(schema.visualRenderAttempts.imageHash),
+        isNotNull(schema.visualRenderAttempts.receipt),
+        sql`COALESCE((${schema.visualRenderAttempts.receipt}->>'chargeUncertain')::boolean, false) = false`,
+        sql`(${schema.visualRenderAttempts.receipt}->>'failure') IS NULL`,
+        options?.publicationCutoff
+          ? and(
+              isNotNull(schema.visualRenderAttempts.finishedAt),
+              sql`${schema.visualRenderAttempts.finishedAt}::timestamptz <= ${options.publicationCutoff}::timestamptz`,
+            )
+          : undefined,
+        expectedHex ? eq(schema.visualRenderAttempts.imageHash, expectedHex) : undefined,
+      ),
+    )
+    .orderBy(
+      desc(sql`COALESCE(${schema.visualRenderAttempts.finishedAt}, ${schema.visualRenderAttempts.createdAt})::timestamptz`),
+      desc(sql`${schema.visualRenderOperations.createdAt}::timestamptz`),
+      desc(schema.visualRenderAttempts.id),
+    )
+    .limit(expectedHex ? 50 : 5);
   for (const completed of rows) {
     if (completed.image === null || completed.receipt === null || completed.receipt.failure || completed.receipt.chargeUncertain) {
       continue;
     }
-    const bytes = Buffer.from(completed.image);
-    const digest = byteDigest(bytes);
-    if (completed.imageHash && digest !== `sha256:${completed.imageHash}`) continue;
+    const digest: `sha256:${string}` = `sha256:${completed.image.sha256}`;
+    if (completed.imageHash && completed.image.sha256 !== completed.imageHash) continue;
     if (options?.expectedSha256 && digest !== options.expectedSha256) continue;
     return {
-      bytes,
+      imageRef: completed.image,
       sha256: digest,
-      byteLength: bytes.byteLength,
-      mimeType: detectRoomMime(bytes),
+      byteLength: completed.image.byteLength,
+      ...(completed.receipt.imageMeta
+        ? {
+            mimeType: completed.receipt.imageMeta.mimeType,
+            width: completed.receipt.imageMeta.width,
+            height: completed.receipt.imageMeta.height,
+          }
+        : {}),
       operationId: completed.operationId,
       requestHash: completed.requestHash,
     };
@@ -141,10 +159,34 @@ async function findRegeneratedRoom(
   return null;
 }
 
+/** Downloads only the single winning regenerated room image for media delivery routes. */
+async function findRegeneratedRoomBytes(
+  db: Pick<DrizzleDB, "select">,
+  versionDigest: string,
+  assetId: string,
+  options?: { publicationCutoff?: string; expectedSha256?: string },
+): Promise<RegeneratedRoomBytes | null> {
+  const meta = await findRegeneratedRoomMetadata(db, versionDigest, assetId, options);
+  if (!meta) return null;
+  const bytes = await readPayload(meta.imageRef);
+  if (bytes.byteLength !== meta.byteLength || byteDigest(bytes) !== meta.sha256) {
+    throw new Error("Regenerated Puzzler room bytes do not match stored metadata");
+  }
+  return {
+    bytes,
+    sha256: meta.sha256,
+    byteLength: bytes.byteLength,
+    mimeType: meta.mimeType ?? detectRoomMime(bytes),
+    operationId: meta.operationId,
+    requestHash: meta.requestHash,
+  };
+}
+
 /**
  * Resolves the active room asset metadata (including any operator-regenerated
  * room overrides created at or before `publicationCutoff`) so Production Studio
- * snapshots and render descriptors commit to exact room plate hashes and dimensions.
+ * snapshots and render descriptors commit to exact room plate hashes and dimensions
+ * without downloading image bodies from object storage.
  */
 export async function resolvePuzzlerAssetsForCutoff(
   db: Pick<DrizzleDB, "select">,
@@ -165,21 +207,10 @@ export async function resolvePuzzlerAssetsForCutoff(
         resolved.push({ ...asset, url: pinPuzzlerAssetUrl(asset.url, asset.sha256) });
         continue;
       }
-      const pinnedRegen = (await findRegeneratedRoom(db, versionDigest, asset.id, { expectedSha256: pinnedSha }))
-        ?? (regenAssetId !== asset.id ? await findRegeneratedRoom(db, versionDigest, regenAssetId, { expectedSha256: pinnedSha }) : null);
+      const pinnedRegen = (await findRegeneratedRoomMetadata(db, versionDigest, asset.id, { expectedSha256: pinnedSha }))
+        ?? (regenAssetId !== asset.id ? await findRegeneratedRoomMetadata(db, versionDigest, regenAssetId, { expectedSha256: pinnedSha }) : null);
       if (!pinnedRegen) {
         throw new PuzzlerPinnedAssetUnavailableError(`Pinned Puzzler room asset ${asset.id} (${pinnedSha}) is unavailable`);
-      }
-      let width = asset.width;
-      let height = asset.height;
-      try {
-        const meta = await sharp(pinnedRegen.bytes).metadata();
-        if (meta.width && meta.height) {
-          width = meta.width;
-          height = meta.height;
-        }
-      } catch {
-        // Retain declared dimensions if image metadata inspection fails on synthetic test fixtures.
       }
       const provenance: CompetitionMediaAsset["provenance"] = /^[a-f0-9]{64}$/.test(pinnedRegen.requestHash)
         ? {
@@ -193,30 +224,19 @@ export async function resolvePuzzlerAssetsForCutoff(
         url: pinPuzzlerAssetUrl(asset.url, pinnedRegen.sha256),
         sha256: pinnedRegen.sha256,
         byteLength: pinnedRegen.byteLength,
-        mimeType: pinnedRegen.mimeType,
-        width,
-        height,
+        mimeType: pinnedRegen.mimeType ?? asset.mimeType,
+        width: pinnedRegen.width ?? asset.width,
+        height: pinnedRegen.height ?? asset.height,
         provenance,
       });
       continue;
     }
 
-    const regenerated = (await findRegeneratedRoom(db, versionDigest, asset.id, { publicationCutoff }))
-      ?? (regenAssetId !== asset.id ? await findRegeneratedRoom(db, versionDigest, regenAssetId, { publicationCutoff }) : null);
+    const regenerated = (await findRegeneratedRoomMetadata(db, versionDigest, asset.id, { publicationCutoff }))
+      ?? (regenAssetId !== asset.id ? await findRegeneratedRoomMetadata(db, versionDigest, regenAssetId, { publicationCutoff }) : null);
     if (!regenerated) {
       resolved.push({ ...asset, url: pinPuzzlerAssetUrl(asset.url, asset.sha256) });
       continue;
-    }
-    let width = asset.width;
-    let height = asset.height;
-    try {
-      const meta = await sharp(regenerated.bytes).metadata();
-      if (meta.width && meta.height) {
-        width = meta.width;
-        height = meta.height;
-      }
-    } catch {
-      // Retain declared dimensions if image metadata inspection fails on synthetic test fixtures.
     }
     const provenance: CompetitionMediaAsset["provenance"] = /^[a-f0-9]{64}$/.test(regenerated.requestHash)
       ? {
@@ -230,9 +250,9 @@ export async function resolvePuzzlerAssetsForCutoff(
       url: pinPuzzlerAssetUrl(asset.url, regenerated.sha256),
       sha256: regenerated.sha256,
       byteLength: regenerated.byteLength,
-      mimeType: regenerated.mimeType,
-      width,
-      height,
+      mimeType: regenerated.mimeType ?? asset.mimeType,
+      width: regenerated.width ?? asset.width,
+      height: regenerated.height ?? asset.height,
       provenance,
     });
   }
@@ -271,8 +291,8 @@ export async function readPuzzlerMedia(
     if (asset.sha256 === options.expectedSha256) {
       return readPackageAsset();
     }
-    const pinnedRegen = (await findRegeneratedRoom(db, match.versionDigest, asset.id, options))
-      ?? (regenAssetId !== asset.id ? await findRegeneratedRoom(db, match.versionDigest, regenAssetId, options) : null);
+    const pinnedRegen = (await findRegeneratedRoomBytes(db, match.versionDigest, asset.id, options))
+      ?? (regenAssetId !== asset.id ? await findRegeneratedRoomBytes(db, match.versionDigest, regenAssetId, options) : null);
     if (pinnedRegen) {
       return { bytes: pinnedRegen.bytes, mimeType: pinnedRegen.mimeType };
     }
@@ -281,8 +301,8 @@ export async function readPuzzlerMedia(
 
   // Operator-regenerated room plates override the rendered room art without mutating
   // the immutable package manifest or invalidating qualification receipts.
-  const regenerated = (await findRegeneratedRoom(db, match.versionDigest, asset.id, { publicationCutoff: options?.publicationCutoff }))
-    ?? (regenAssetId !== asset.id ? await findRegeneratedRoom(db, match.versionDigest, regenAssetId, { publicationCutoff: options?.publicationCutoff }) : null);
+  const regenerated = (await findRegeneratedRoomBytes(db, match.versionDigest, asset.id, { publicationCutoff: options?.publicationCutoff }))
+    ?? (regenAssetId !== asset.id ? await findRegeneratedRoomBytes(db, match.versionDigest, regenAssetId, { publicationCutoff: options?.publicationCutoff }) : null);
   if (regenerated) return { bytes: regenerated.bytes, mimeType: regenerated.mimeType };
   return readPackageAsset();
 }
@@ -300,8 +320,8 @@ export async function readCompetitionVersionMedia(
   const asset = manifest.presentation?.assets.find(value => value.id === assetId);
   if (!asset) return null;
   const regenAssetId = asset.id === "spatial_background" ? "main_arena" : asset.id;
-  const regenerated = (await findRegeneratedRoom(db, versionDigest, asset.id))
-    ?? (regenAssetId !== asset.id ? await findRegeneratedRoom(db, versionDigest, regenAssetId) : null);
+  const regenerated = (await findRegeneratedRoomBytes(db, versionDigest, asset.id))
+    ?? (regenAssetId !== asset.id ? await findRegeneratedRoomBytes(db, versionDigest, regenAssetId) : null);
   if (regenerated) return { bytes: regenerated.bytes, mimeType: regenerated.mimeType };
   const files = await readJson(version.files) as { path: string; body: StoredPayload<Buffer> }[];
   const refs = files.filter(file => file.path === asset.path);
