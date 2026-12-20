@@ -470,4 +470,139 @@ describe("prepareSelectedReplay for Puzzler", () => {
       ),
     ).rejects.toThrow("Generated audio text or speaker changed");
   });
+
+  test("MR-001: trusts exact sha256 on Puzzler generated audio despite >50ms probe drift and still rejects corrupted or undecodable audio", async () => {
+    const fixture = buildFixture("public", false);
+    const momentIds = ["event-1-1:narrator", "event-2-1"];
+    const speechText = "Let us trade calmly before round one.";
+    const speechHash = sha256(speechText);
+    const audioUrl = `/api/admin/production/games/${fixture.gameId}/audio/ver-drift?audience=public&thinking=off`;
+
+    // Probed duration is 1500ms while canonical publication reports 1580ms (80ms > 50ms drift).
+    const validWavBytes = makeSilentWav(1500);
+    const validSha = sha256(validWavBytes);
+    const canonicalDurationMs = 1580;
+
+    const buildPrep = (bytesSha: string): Extract<RenderInput, { preparation: unknown }>["preparation"] => ({
+      descriptor: {
+        schema: "house.production-selection",
+        version: 1,
+        gameId: fixture.gameId,
+        gameKind: "puzzler",
+        audience: "public",
+        sourceSnapshot: fixture.snapshot,
+        momentIds,
+        selection: { mode: "ids", thinking: false, ids: momentIds },
+        settings: {
+          width: 1280,
+          height: 720,
+          fps: 30,
+          reducedMotion: false,
+          music: false,
+          volume: 0.5,
+          boardMode: "show",
+          profile: parseTimingProfile({ ending: { holdMs: 500 } }),
+        },
+        copy: {},
+        recordings: [
+          {
+            momentId: "event-2-1",
+            messageId: "event-2-1",
+            speakerId: "p1",
+            textHash: speechHash,
+            sha256: bytesSha,
+            durationMs: canonicalDurationMs,
+            versionId: "ver-drift",
+          },
+        ],
+        annotations: momentIds.map((momentId) => ({ momentId, tags: {}, revision: 0 })),
+        hash: fixture.selectionHash,
+      },
+      source: {
+        snapshot: fixture.snapshot,
+        status: "completed",
+        title: "Vault Gambit",
+        description: null,
+        puzzlerSource: fixture.puzzlerSource,
+        catalog: fixture.catalog,
+        annotations: [],
+        nextOffset: null,
+      },
+      audio: {
+        id: "track-drift",
+        clips: [
+          {
+            momentId: "event-2-1",
+            speakerId: "p1",
+            textHash: speechHash,
+            versionId: "ver-drift",
+            sha256: bytesSha,
+            durationMs: canonicalDurationMs,
+            url: audioUrl,
+          },
+        ],
+      },
+      requestHash: "d".repeat(64),
+    });
+
+    const makeFetcher = (audioBytes: Buffer, contentType = "audio/wav"): typeof fetch =>
+      Object.assign(
+        async (input: RequestInfo | URL) => {
+          const url = new URL(String(input));
+          const pathWithQuery = `${url.pathname}${url.search}`;
+          if (pathWithQuery === audioUrl) {
+            return new Response(new Uint8Array(audioBytes), { headers: { "content-type": contentType } });
+          }
+          return new Response(new Uint8Array(PNG_PIXEL), { headers: { "content-type": "image/png" } });
+        },
+        { preconnect: globalThis.fetch.preconnect },
+      );
+
+    // 1. Exact SHA-256 + decodable audio succeeds despite 80ms probe drift and schedules canonical clip.durationMs.
+    const driftedDir = join(workDir, "bundle-drift-ok");
+    await mkdir(driftedDir, { recursive: true });
+    const manifest = await prepareSelectedReplay(
+      buildPrep(validSha),
+      driftedDir,
+      webRoot,
+      new URL("http://api.local"),
+      new AbortController().signal,
+      makeFetcher(validWavBytes),
+    );
+    expect(() => validateManifest(manifest)).not.toThrow();
+    const speechClips = manifest.audio.clips.filter((c) => c.purpose === "speech");
+    expect(speechClips).toHaveLength(1);
+    const speechCue = manifest.cues.find((c) => c.timing.key === "event-2-1");
+    expect(speechCue?.timing.recording?.durationMs).toBe(canonicalDurationMs);
+    expect(speechClips[0]!.endMs - speechClips[0]!.startMs).toBe(canonicalDurationMs);
+
+    // 2. Corrupted bytes (SHA-256 mismatch) fail integrity validation.
+    const corruptDir = join(workDir, "bundle-drift-corrupt");
+    await mkdir(corruptDir, { recursive: true });
+    await expect(
+      prepareSelectedReplay(
+        buildPrep(validSha),
+        corruptDir,
+        webRoot,
+        new URL("http://api.local"),
+        new AbortController().signal,
+        makeFetcher(makeSilentWav(1550)),
+      ),
+    ).rejects.toThrow("Generated audio failed integrity validation");
+
+    // 3. Undecodable audio bytes (matching SHA-256, non-audio / undecodable duration) fail closed.
+    const undecodableBytes = Buffer.from("not-valid-audio-bytes");
+    const undecodableDir = join(workDir, "bundle-drift-undecodable");
+    await mkdir(undecodableDir, { recursive: true });
+    await expect(
+      prepareSelectedReplay(
+        buildPrep(sha256(undecodableBytes)),
+        undecodableDir,
+        webRoot,
+        new URL("http://api.local"),
+        new AbortController().signal,
+        makeFetcher(undecodableBytes, "audio/wav"),
+      ),
+    ).rejects.toThrow();
+  });
 });

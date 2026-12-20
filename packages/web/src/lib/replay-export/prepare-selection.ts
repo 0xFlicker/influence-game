@@ -151,7 +151,7 @@ async function preparePuzzlerSelectedReplay(
       const key = await assets.cache(clip.url);
       signal.throwIfAborted();
       const asset = assets.table[key]!;
-      if (asset.sha256 !== clip.sha256 || asset.mediaType !== "audio" || !asset.durationMs || Math.abs(asset.durationMs - clip.durationMs) > 50) {
+      if (asset.sha256 !== clip.sha256 || asset.mediaType !== "audio" || !asset.durationMs) {
         throw new Error("Generated audio failed integrity validation");
       }
       audioClips[recording.momentId] = {
