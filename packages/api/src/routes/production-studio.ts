@@ -249,9 +249,13 @@ export function createProductionStudioRoutes(db:DrizzleDB,config:{execution?:Ren
     return c.json(generated, 202);
   });
   app.get(`${root}/audio/clips/:momentId/takes`, async c => {
-    const rawAudience = c.req.query("audience");
+    const audienceValues = c.req.queries("audience");
     let audience: "public" | "mystery" | "omniscient" | undefined;
-    if (rawAudience !== undefined && rawAudience !== "") {
+    if (audienceValues !== undefined && audienceValues.length > 0) {
+      if (audienceValues.length > 1) {
+        throw new StudioInputError("Ambiguous audio clip audience");
+      }
+      const rawAudience = audienceValues[0];
       if (rawAudience !== "public" && rawAudience !== "mystery" && rawAudience !== "omniscient") {
         throw new StudioInputError("Invalid audio clip audience");
       }

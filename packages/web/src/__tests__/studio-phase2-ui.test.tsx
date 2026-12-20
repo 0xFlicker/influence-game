@@ -1277,6 +1277,230 @@ describe("Phase 2 Studio UI — Voice Direction, Retake, A/B Switcher & Player H
     });
   });
 
+  test("F-007: deferred retake and activation completions ignore stale UI notices and preview callbacks after switching audience or beat", async () => {
+    let resolveRetake!: (value: Response) => void;
+    let resolveActivate!: (value: Response) => void;
+    const retakeDeferred = new Promise<Response>((resolve) => {
+      resolveRetake = resolve;
+    });
+    const activateDeferred = new Promise<Response>((resolve) => {
+      resolveActivate = resolve;
+    });
+
+    globalThis.fetch = Object.assign(
+      async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes("/audio/clips/m-dawn/takes?audience=mystery")) {
+          return Response.json({
+            momentId: "m-dawn",
+            clipId: "clip-dawn-mystery",
+            acceptedText: "Everyone survived the night.",
+            speakerName: "The House",
+            defaultVoiceId: "google-kore",
+            defaultProvider: "gemini",
+            activeVersionId: "v1-mystery",
+            activeRetakeJob: null,
+            takes: [
+              {
+                versionId: "v1-mystery",
+                clipId: "clip-dawn-mystery",
+                momentId: "m-dawn",
+                sourceHash: "sha-mystery",
+                active: true,
+                isOriginal: true,
+                createdAt: "2026-10-25T00:00:00.000Z",
+                durationMs: 1800,
+                contentType: "audio/mpeg",
+                audioUrl: "/api/admin/production/games/g1/audio/v1-mystery?audience=mystery&thinking=off",
+                direction: null,
+                costMicrousd: 1000,
+                billedMillicredits: 200,
+                unpriced: false,
+              },
+            ],
+          });
+        }
+        if (url.includes("/audio/clips/m-dawn/takes?audience=omniscient")) {
+          return Response.json({
+            momentId: "m-dawn",
+            clipId: "clip-dawn-omni",
+            acceptedText: "The Doctor saved Alice.",
+            speakerName: "The House",
+            defaultVoiceId: "google-kore",
+            defaultProvider: "gemini",
+            activeVersionId: "v1-omni",
+            activeRetakeJob: null,
+            takes: [
+              {
+                versionId: "v1-omni",
+                clipId: "clip-dawn-omni",
+                momentId: "m-dawn",
+                sourceHash: "sha-omni",
+                active: true,
+                isOriginal: true,
+                createdAt: "2026-10-25T00:00:00.000Z",
+                durationMs: 1800,
+                contentType: "audio/mpeg",
+                audioUrl: "/api/admin/production/games/g1/audio/v1-omni?audience=omniscient&thinking=off",
+                direction: null,
+                costMicrousd: 1000,
+                billedMillicredits: 200,
+                unpriced: false,
+              },
+              {
+                versionId: "v2-omni",
+                clipId: "clip-dawn-omni",
+                momentId: "m-dawn",
+                sourceHash: "sha-omni",
+                active: false,
+                isOriginal: false,
+                createdAt: "2026-10-25T00:01:00.000Z",
+                durationMs: 1900,
+                contentType: "audio/mpeg",
+                audioUrl: "/api/admin/production/games/g1/audio/v2-omni?audience=omniscient&thinking=off",
+                direction: { style: "Tense", vocalCuesApplied: false },
+                costMicrousd: 1000,
+                billedMillicredits: 200,
+                unpriced: false,
+              },
+            ],
+          });
+        }
+        if (url.includes("/audio/clips/m-other/takes")) {
+          return Response.json({
+            momentId: "m-other",
+            clipId: "clip-other",
+            acceptedText: "Another spoken line.",
+            speakerName: "Ada",
+            defaultVoiceId: "google-kore",
+            defaultProvider: "gemini",
+            activeVersionId: "v1-other",
+            activeRetakeJob: null,
+            takes: [],
+          });
+        }
+        if (url.endsWith("/audio/clips/retake")) {
+          return retakeDeferred;
+        }
+        if (url.endsWith("/audio/clips/m-dawn/activate")) {
+          return activateDeferred;
+        }
+        return Response.json({});
+      },
+      { preconnect: originalFetch.preconnect },
+    ) as typeof fetch;
+
+    let retakeQueuedCalls = 0;
+    let activatedTakeCalls = 0;
+    const { Wrapper } = makeWrapper("retake-stale-context");
+    const view = render(
+      <Wrapper>
+        <StudioAudioRetakeCard
+          gameId="g1"
+          audience="mystery"
+          moment={makeMoment("m-dawn")}
+          momentCue={makeSpeechCue("m-dawn", "Everyone survived the night.")}
+          onPausePreview={() => {}}
+          onActivatedTake={() => {
+            activatedTakeCalls++;
+          }}
+          onRetakeQueued={() => {
+            retakeQueuedCalls++;
+          }}
+        />
+      </Wrapper>,
+    );
+
+    await waitFor(() => {
+      expect(view.getAllByText("Everyone survived the night.").length).toBeGreaterThan(0);
+    });
+
+    // Start Mystery retake, then switch audience to Omniscient BEFORE the retake resolves.
+    fireEvent.click(view.getByRole("button", { name: "Regenerate clip" }));
+    view.rerender(
+      <Wrapper>
+        <StudioAudioRetakeCard
+          gameId="g1"
+          audience="omniscient"
+          moment={makeMoment("m-dawn")}
+          momentCue={makeSpeechCue("m-dawn", "The Doctor saved Alice.")}
+          onPausePreview={() => {}}
+          onActivatedTake={() => {
+            activatedTakeCalls++;
+          }}
+          onRetakeQueued={() => {
+            retakeQueuedCalls++;
+          }}
+        />
+      </Wrapper>,
+    );
+
+    await waitFor(() => {
+      expect(view.getByText("Take #1")).toBeTruthy();
+    });
+
+    // Resolve the stale Mystery retake -> must NOT fire onRetakeQueued or display stale notice on Omniscient.
+    await act(async () => {
+      resolveRetake(
+        Response.json({
+          jobId: "retake-stale-1",
+          status: "queued",
+          momentIds: ["m-dawn"],
+          quote: {
+            minMillicredits: 2_000,
+            maxHoldMillicredits: 4_000,
+            estimatedProviderCostMicrousd: 10_000,
+            unpriced: false,
+            pricingSource: "gemini-tts-v1",
+            itemCount: 1,
+          },
+        }),
+      );
+      await Promise.resolve();
+    });
+    expect(retakeQueuedCalls).toBe(0);
+    expect(view.queryByText(/Queued retake/i)).toBeNull();
+
+    // Start activation on (m-dawn, omniscient), then switch to beat m-other BEFORE activation resolves.
+    fireEvent.click(view.getByRole("button", { name: "Activate Take #1" }));
+    view.rerender(
+      <Wrapper>
+        <StudioAudioRetakeCard
+          gameId="g1"
+          audience="omniscient"
+          moment={makeMoment("m-other")}
+          momentCue={makeSpeechCue("m-other", "Another spoken line.")}
+          onPausePreview={() => {}}
+          onActivatedTake={() => {
+            activatedTakeCalls++;
+          }}
+          onRetakeQueued={() => {
+            retakeQueuedCalls++;
+          }}
+        />
+      </Wrapper>,
+    );
+    await waitFor(() => {
+      expect(view.getAllByText("Another spoken line.").length).toBeGreaterThan(0);
+    });
+
+    await act(async () => {
+      resolveActivate(
+        Response.json({
+          momentId: "m-dawn",
+          clipId: "clip-dawn-omni",
+          activeVersionId: "v2-omni",
+          publicationVersion: "pub-omni-2",
+          audioUrl: "/api/admin/production/games/g1/audio/v2-omni?audience=omniscient&thinking=off",
+          durationMs: 1900,
+        }),
+      );
+      await Promise.resolve();
+    });
+    expect(activatedTakeCalls).toBe(0);
+    expect(view.queryByText(/Activated take in preview/i)).toBeNull();
+  });
+
   test("activating a replacement audio take hot-swaps ProductionPreview audio WITHOUT remounting <Player>", async () => {
     const store = new PreviewAssetStore(builtinHouseImageAssets());
     const baseMoment: PresentationMoment = {

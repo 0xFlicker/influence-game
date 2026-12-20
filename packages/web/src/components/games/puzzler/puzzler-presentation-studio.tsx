@@ -63,6 +63,34 @@ interface ReferenceImagePill {
   previewDataUrl: string;
 }
 
+interface BoundAnnotationDraft extends MomentAnnotationDraft {
+  capturedRevision: string;
+  capturedSource: PuzzlerSource;
+}
+
+interface EditionMutationVars {
+  action: "publish" | "discard";
+  matchId: string;
+  versionDigest: string;
+  revisionId: string;
+  expectedGeneration: number;
+  sourceDigest: string;
+}
+
+interface SubmitEditVars {
+  matchId: string;
+  versionDigest: string;
+  baseRevision: string;
+  sourceDigest: string;
+  generalFeedback?: string;
+  annotations: BoundAnnotationDraft[];
+  referenceImages: ReferenceImagePill[];
+  model?: string;
+  reasoning: PuzzlerBuildReasoningEffort;
+  maxWorkspaceMinutes: number;
+  maxBuildCostUsd?: number;
+}
+
 function readBlobAsDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -244,7 +272,7 @@ export function PuzzlerPresentationStudio({
     ?? "";
 
   // --- Bottom Agent Composer & Annotation Pills state (preserved across playback & moment switches!) ---
-  const [annotations, setAnnotations] = useState<MomentAnnotationDraft[]>([]);
+  const [annotations, setAnnotations] = useState<BoundAnnotationDraft[]>([]);
   const [referenceImages, setReferenceImages] = useState<ReferenceImagePill[]>([]);
   const [generalNote, setGeneralNote] = useState("");
   const [selectedModel, setSelectedModel] = useState("");
@@ -255,41 +283,59 @@ export function PuzzlerPresentationStudio({
   const [composerError, setComposerError] = useState<string | null>(null);
   const [markupModalState, setMarkupModalState] = useState<{
     momentId: string;
-    editing?: MomentAnnotationDraft;
+    source: PuzzlerSource;
+    revision: string;
+    editing?: BoundAnnotationDraft;
   } | null>(null);
   const refFileInputRef = useRef<HTMLInputElement | null>(null);
+  const mountedRef = useRef(true);
+  const studioContextRef = useRef({ matchId: selectedMatchId, versionDigest: version.digest });
+  useEffect(() => {
+    studioContextRef.current = { matchId: selectedMatchId, versionDigest: version.digest };
+  }, [selectedMatchId, version.digest]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const effectiveModel = selectedModel || defaultRenderModel;
 
-  // Reset collected annotations only when switching to a different match or version.
-  const matchContextKey = `${selectedMatchId}:${effectiveRevision}`;
+  // Reset collected annotations & confirmation dialogs when switching to a different match.
+  const matchContextKey = `${selectedMatchId}:${displayedRevision}`;
   const prevMatchIdRef = useRef(selectedMatchId);
   useEffect(() => {
     if (prevMatchIdRef.current && prevMatchIdRef.current !== selectedMatchId) {
       setAnnotations([]);
       setReferenceImages([]);
       setComposerError(null);
+      setConfirmAction(null);
+      setMarkupModalState(null);
     }
     prevMatchIdRef.current = selectedMatchId;
   }, [selectedMatchId]);
 
-  // --- Publish / Discard mutations ---
+  // --- Publish / Discard mutations (keyed strictly by immutable originating match & version vars) ---
   const editionMutation = useMutation({
-    mutationFn: async (action: "publish" | "discard") => {
-      if (!editions || !selectedEdition || !proposedSourceQuery.data || editions.versionDigest !== version.digest) {
-        throw new Error("Load the proposed revision before publishing.");
+    mutationFn: async (vars: EditionMutationVars) =>
+      updatePresentation(vars.matchId, vars.action, {
+        revisionId: vars.revisionId,
+        expectedGeneration: vars.expectedGeneration,
+        expectedVersionDigest: vars.versionDigest,
+        sourceDigest: vars.sourceDigest,
+      }),
+    onSuccess: (updated, vars) => {
+      if (updated.versionDigest === vars.versionDigest) {
+        client.setQueryData(["admin", session.scope, "puzzler-editions", vars.matchId], updated);
       }
-      return updatePresentation(selectedMatchId, action, {
-        revisionId: selectedEdition.id,
-        expectedGeneration: editions.generation,
-        expectedVersionDigest: editions.versionDigest,
-        sourceDigest: proposedSourceQuery.data.sourceDigest,
-      });
-    },
-    onSuccess: (updated, action) => {
-      client.setQueryData(["admin", session.scope, "puzzler-editions", selectedMatchId], updated);
+      const stillCurrent =
+        mountedRef.current
+        && studioContextRef.current.matchId === vars.matchId
+        && studioContextRef.current.versionDigest === vars.versionDigest;
+      if (!stillCurrent) return;
       setConfirmAction(null);
-      if (action === "discard") {
+      if (vars.action === "discard") {
         setSelectedRevision(updated.active);
         setComparison("published");
       } else {
@@ -300,27 +346,18 @@ export function PuzzlerPresentationStudio({
 
   // --- Start unified Codex presentation edit session ---
   const submitEditMutation = useMutation({
-    mutationFn: async () => {
-      if (!activeSource || !editions || editions.versionDigest !== version.digest) {
-        throw new Error("Select a completed match first.");
-      }
-      if (audience !== "combined") throw new Error("Switch to All perspectives to submit presentation edits.");
-      const trimmedGeneral = generalNote.trim();
-      if (!trimmedGeneral && annotations.length === 0) {
-        throw new Error("Annotate a moment or enter instructions before sending.");
-      }
-      const maxBuildCostUsd = optionalBudgetUsd(budget, "build");
-      return createPresentationEdit({
+    mutationFn: async (vars: SubmitEditVars) =>
+      createPresentationEdit({
         requestId: crypto.randomUUID(),
-        gameId: selectedMatchId,
-        versionDigest: version.digest,
-        baseRevision: displayedRevision,
-        sourceDigest: activeSource.sourceDigest,
+        gameId: vars.matchId,
+        versionDigest: vars.versionDigest,
+        baseRevision: vars.baseRevision,
+        sourceDigest: vars.sourceDigest,
         audience: "combined",
-        ...(trimmedGeneral ? { generalFeedback: trimmedGeneral } : {}),
-        ...(annotations.length > 0
+        ...(vars.generalFeedback ? { generalFeedback: vars.generalFeedback } : {}),
+        ...(vars.annotations.length > 0
           ? {
-              annotations: annotations.map(a => ({
+              annotations: vars.annotations.map(a => ({
                 momentId: a.momentId,
                 ordinal: a.ordinal,
                 label: a.label,
@@ -329,32 +366,97 @@ export function PuzzlerPresentationStudio({
               })),
             }
           : {}),
-        ...(referenceImages.length > 0
+        ...(vars.referenceImages.length > 0
           ? {
-              referenceImages: referenceImages.map(img => ({
+              referenceImages: vars.referenceImages.map(img => ({
                 label: img.label,
                 token: img.token,
               })),
             }
           : {}),
-        ...(effectiveModel ? { model: effectiveModel } : {}),
-        reasoning,
-        maxWorkspaceMinutes: Number(workspaceMinutes) || 45,
-        ...(maxBuildCostUsd !== undefined ? { maxBuildCostUsd } : {}),
-      });
-    },
-    onSuccess: created => {
+        ...(vars.model ? { model: vars.model } : {}),
+        reasoning: vars.reasoning,
+        maxWorkspaceMinutes: vars.maxWorkspaceMinutes,
+        ...(vars.maxBuildCostUsd !== undefined ? { maxBuildCostUsd: vars.maxBuildCostUsd } : {}),
+      }),
+    onSuccess: (created, vars) => {
+      void client.invalidateQueries({ queryKey: ["admin", session.scope, "puzzler-builds"] });
+      const stillCurrent =
+        mountedRef.current
+        && studioContextRef.current.matchId === vars.matchId
+        && studioContextRef.current.versionDigest === vars.versionDigest;
+      if (!stillCurrent) return;
       setAnnotations([]);
       setReferenceImages([]);
       setGeneralNote("");
       setComposerError(null);
-      void client.invalidateQueries({ queryKey: ["admin", session.scope, "puzzler-builds"] });
       router.push(`/admin/puzzler/builds/${encodeURIComponent(created.id)}`);
     },
-    onError: err => {
+    onError: (err, vars) => {
+      const stillCurrent =
+        mountedRef.current
+        && studioContextRef.current.matchId === vars.matchId
+        && studioContextRef.current.versionDigest === vars.versionDigest;
+      if (!stillCurrent) return;
       setComposerError(err instanceof Error ? err.message : "Could not start presentation edit.");
     },
   });
+
+  const triggerEditionMutation = (action: "publish" | "discard") => {
+    if (!editions || !selectedEdition || !proposedSourceQuery.data || editions.versionDigest !== version.digest) {
+      setComposerError("Load the proposed revision before publishing.");
+      return;
+    }
+    editionMutation.mutate({
+      action,
+      matchId: selectedMatchId,
+      versionDigest: version.digest,
+      revisionId: selectedEdition.id,
+      expectedGeneration: editions.generation,
+      sourceDigest: proposedSourceQuery.data.sourceDigest,
+    });
+  };
+
+  const triggerSubmitEdit = () => {
+    if (!activeSource || !editions || editions.versionDigest !== version.digest) {
+      setComposerError("Select a completed match first.");
+      return;
+    }
+    if (audience !== "combined") {
+      setComposerError("Switch to All perspectives to submit presentation edits.");
+      return;
+    }
+    const trimmedGeneral = generalNote.trim();
+    if (!trimmedGeneral && annotations.length === 0) {
+      setComposerError("Annotate a moment or enter instructions before sending.");
+      return;
+    }
+    let maxBuildCostUsd: number | undefined;
+    try {
+      maxBuildCostUsd = optionalBudgetUsd(budget, "build");
+    } catch (err) {
+      setComposerError(err instanceof Error ? err.message : "Invalid build budget.");
+      return;
+    }
+    // Bind edits containing annotations to the exact source revision/digest from which those
+    // annotations were captured so an in-flight proposal hydration never mismatches markup vs baseRevision.
+    const boundBaseRevision = annotations[0]?.capturedRevision ?? displayedRevision;
+    const boundSourceDigest = annotations[0]?.capturedSource.sourceDigest ?? activeSource.sourceDigest;
+    setComposerError(null);
+    submitEditMutation.mutate({
+      matchId: selectedMatchId,
+      versionDigest: version.digest,
+      baseRevision: boundBaseRevision,
+      sourceDigest: boundSourceDigest,
+      ...(trimmedGeneral ? { generalFeedback: trimmedGeneral } : {}),
+      annotations: annotations.slice(),
+      referenceImages: referenceImages.slice(),
+      ...(effectiveModel ? { model: effectiveModel } : {}),
+      reasoning,
+      maxWorkspaceMinutes: Number(workspaceMinutes) || 45,
+      ...(maxBuildCostUsd !== undefined ? { maxBuildCostUsd } : {}),
+    });
+  };
 
   const handleAttachRefFile = async (file: File) => {
     setUploadingRef(true);
@@ -395,26 +497,52 @@ export function PuzzlerPresentationStudio({
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       if (!submitEditMutation.isPending && (generalNote.trim() || annotations.length > 0) && audience === "combined") {
-        submitEditMutation.mutate();
+        triggerSubmitEdit();
       }
     }
   };
 
   const openAnnotateCurrentMoment = () => {
-    if (!currentMoment) return;
-    const existing = annotations.find(a => a.momentId === currentMoment.id);
-    setMarkupModalState({ momentId: currentMoment.id, editing: existing });
+    if (!currentMoment || !activeSource) return;
+    const existing = annotations.find(
+      a =>
+        a.momentId === currentMoment.id
+        && a.capturedRevision === displayedRevision
+        && a.capturedSource.sourceDigest === activeSource.sourceDigest,
+    );
+    setMarkupModalState({
+      momentId: currentMoment.id,
+      source: existing?.capturedSource ?? activeSource,
+      revision: existing?.capturedRevision ?? displayedRevision,
+      editing: existing,
+    });
   };
 
   const handleSaveAnnotation = (draft: MomentAnnotationDraft) => {
+    const capturedRevision = markupModalState?.revision ?? displayedRevision;
+    const capturedSource = markupModalState?.source ?? activeSource;
+    if (!capturedSource) {
+      setMarkupModalState(null);
+      return;
+    }
+    const boundDraft: BoundAnnotationDraft = {
+      ...draft,
+      capturedRevision,
+      capturedSource,
+    };
     setAnnotations(prev => {
-      const idx = prev.findIndex(item => item.id === draft.id || item.momentId === draft.momentId);
+      const compatible = prev.filter(
+        item =>
+          item.capturedRevision === capturedRevision
+          && item.capturedSource.sourceDigest === capturedSource.sourceDigest,
+      );
+      const idx = compatible.findIndex(item => item.id === boundDraft.id || item.momentId === boundDraft.momentId);
       if (idx >= 0) {
-        const next = prev.slice();
-        next[idx] = draft;
+        const next = compatible.slice();
+        next[idx] = boundDraft;
         return next;
       }
-      return [...prev, draft];
+      return [...compatible, boundDraft];
     });
     setMarkupModalState(null);
     setComposerError(null);
@@ -478,8 +606,8 @@ export function PuzzlerPresentationStudio({
     );
   }
 
-  const modalMoment = markupModalState && activeSource
-    ? activeSource.moments.find(m => m.id === markupModalState.momentId)
+  const modalMoment = markupModalState
+    ? markupModalState.source.moments.find(m => m.id === markupModalState.momentId)
     : undefined;
 
   const canSubmitEdit =
@@ -622,7 +750,7 @@ export function PuzzlerPresentationStudio({
               <button
                 type="button"
                 disabled={editionMutation.isPending}
-                onClick={() => editionMutation.mutate(confirmAction)}
+                onClick={() => triggerEditionMutation(confirmAction)}
                 className={
                   confirmAction === "discard"
                     ? "rounded-md border border-red-400/40 bg-red-500/20 px-3 py-1.5 text-xs font-medium text-red-100 hover:bg-red-500/30"
@@ -666,7 +794,7 @@ export function PuzzlerPresentationStudio({
               )}
             </div>
           )}
-          {editionMutation.isError && (
+          {editionMutation.isError && editionMutation.variables?.matchId === selectedMatchId && (
             <p role="alert" className="w-full text-xs text-red-200">
               {editionMutation.error instanceof Error ? editionMutation.error.message : "Could not update edition."}
             </p>
@@ -757,7 +885,14 @@ export function PuzzlerPresentationStudio({
               >
                 <button
                   type="button"
-                  onClick={() => setMarkupModalState({ momentId: ann.momentId, editing: ann })}
+                  onClick={() =>
+                    setMarkupModalState({
+                      momentId: ann.momentId,
+                      source: ann.capturedSource,
+                      revision: ann.capturedRevision,
+                      editing: ann,
+                    })
+                  }
                   className="inline-flex min-w-0 items-center gap-2 text-left"
                   title="Click to edit annotation or markup"
                 >
@@ -901,7 +1036,7 @@ export function PuzzlerPresentationStudio({
           <button
             type="button"
             disabled={!canSubmitEdit}
-            onClick={() => submitEditMutation.mutate()}
+            onClick={() => triggerSubmitEdit()}
             className="influence-button-primary rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-40"
           >
             {submitEditMutation.isPending
@@ -985,14 +1120,14 @@ export function PuzzlerPresentationStudio({
         )}
       </section>
 
-      {/* Interactive Markup Modal */}
-      {markupModalState && activeSource && modalMoment && (
+      {/* Interactive Markup Modal (pinned to the exact displayed source & revision captured on open) */}
+      {markupModalState && modalMoment && (
         <PresentationMarkupModal
           gameId={selectedMatchId}
-          source={activeSource}
+          source={markupModalState.source}
           moment={modalMoment}
-          momentLabel={sceneMomentLabel(modalMoment, activeSource)}
-          revision={showingPublished ? (editions?.active ?? "original") : effectiveRevision}
+          momentLabel={sceneMomentLabel(modalMoment, markupModalState.source)}
+          revision={markupModalState.revision}
           audience={audience}
           initial={markupModalState.editing}
           onSave={handleSaveAnnotation}

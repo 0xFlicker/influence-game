@@ -21,7 +21,13 @@ import { parsePortablePackage, verifyPortableDependencies } from "../portable-pa
 import { packAuthorDraft, type AuthorBrief, type SourceDraft } from "./author-contract";
 import { defaultBuilderModels, isEligibleOpenAiSixPlusModelId } from "./build-provider";
 import type { CriticOutcome } from "./build-session";
-import { runBoundedCritic, type BoundedCriticSession } from "./build-worker";
+import {
+  pendingCriticRepair,
+  routeEngineCriticRejection,
+  routeVisualCriticRejection,
+  runBoundedCritic,
+  type BoundedCriticSession,
+} from "./build-worker";
 import { codexCharge, MAX_RENDER_ATTEMPTS } from "./codex-build";
 import { updateWorkspaceModel } from "./codex-client";
 import { workspaceFiles } from "./codex-workspace";
@@ -862,6 +868,88 @@ test("runBoundedCritic retries malformed responses, reconciles interrupted recov
     expect(result).toEqual({ kind: "pending_repair", diagnostic: "Fix overlapping seat badges" });
     expect(dispatched).toBe(0);
   }
+
+  // 12) F-001: Resubmitting the EXACT SAME rejected draft after routeEngineCriticRejection (routed_to_repair)
+  // or operator continuation MUST still return pending_repair instead of passing an exhausted gate.
+  {
+    const progress: {
+      authoringPhase: "engine" | "engine_critic";
+      calls: { implement: number };
+      extraAttempts?: number;
+      criticCalls: { engine: number; visual: number; render: number };
+      criticStatus: { engine?: "needs_action" | "routed_to_repair" };
+      criticPendingRepair?: { engine?: { draftSha256: string; diagnostic: string } };
+      draft: { sha256: string };
+      diagnostic?: string;
+    } = {
+      authoringPhase: "engine_critic",
+      calls: { implement: 2 },
+      criticCalls: { engine: 2, visual: 0, render: 0 },
+      criticStatus: { engine: "needs_action" },
+      criticPendingRepair: { engine: { draftSha256: "sha-same-bad", diagnostic: "Still broken tiebreak" } },
+      draft: { sha256: "sha-same-bad" },
+    };
+    const firstNextStage = routeEngineCriticRejection(progress, 3, "Still broken tiebreak");
+    expect(firstNextStage).toBe("authoring");
+    expect(progress.criticStatus.engine).toBe("routed_to_repair");
+    expect(progress.criticPendingRepair?.engine?.draftSha256).toBe("sha-same-bad");
+
+    // Author resubmits the IDENTICAL draft (even after operator grants extraAttempts via continueBuild):
+    progress.calls.implement = 3;
+    progress.extraAttempts = 1;
+    const session: BoundedCriticSession = {
+      current: () => ({ stage: "checking" }),
+      critique: async () => ({ status: "skipped_budget" }),
+      stop: async () => {},
+    };
+    const identicalResult = await runBoundedCritic(session, "engine_critic", 2, progress, dummyTask, decode, classify, signal);
+    expect(identicalResult).toEqual({ kind: "pending_repair", diagnostic: "Still broken tiebreak" });
+
+    // Once implement allowance is exhausted, identical resubmission stops at needs_revision:
+    progress.calls.implement = 4;
+    expect(routeEngineCriticRejection(progress, 3, "Still broken tiebreak")).toBe("needs_revision");
+
+    // Only submitting a genuinely modified draft clears criticPendingRepair and passes:
+    progress.draft = { sha256: "sha-genuinely-repaired" };
+    const modifiedResult = await runBoundedCritic(session, "engine_critic", 2, progress, dummyTask, decode, classify, signal);
+    expect(modifiedResult).toEqual({ kind: "passed_prior" });
+    expect(progress.criticPendingRepair?.engine).toBeUndefined();
+  }
+
+  // 13) F-001 & F-002: Visual critic rejections honor extraAttempts, stop at needs_revision when exhausted
+  // (never falling through), and reject identical presenter resubmissions across routed_to_repair.
+  {
+    const progress: {
+      authoringPhase: "rendering" | "visual_critic";
+      extraAttempts?: number;
+      criticCalls: { engine: number; visual: number; render: number };
+      criticStatus: { visual?: "needs_action" | "routed_to_repair" };
+      criticPendingRepair?: { visual?: { draftSha256: string; diagnostic: string } };
+      draft: { sha256: string };
+      diagnostic?: string;
+    } = {
+      authoringPhase: "visual_critic",
+      criticCalls: { engine: 0, visual: 2, render: MAX_RENDER_ATTEMPTS },
+      criticStatus: { visual: "needs_action" },
+      criticPendingRepair: { visual: { draftSha256: "sha-bad-presenter", diagnostic: "Clipped table header" } },
+      draft: { sha256: "sha-bad-presenter" },
+    };
+
+    // Without extraAttempts at render limit: must stop at needs_revision (NOT install package).
+    expect(routeVisualCriticRejection(progress, "Clipped table header")).toBe("needs_revision");
+    expect(progress.authoringPhase).toBe("rendering");
+    expect(progress.criticStatus.visual).toBe("routed_to_repair");
+    expect(progress.criticPendingRepair?.visual?.draftSha256).toBe("sha-bad-presenter");
+
+    // With extraAttempts granted by operator continuation: routes back to authoring AND still blocks identical draft!
+    progress.extraAttempts = 1;
+    expect(pendingCriticRepair("visual_critic", progress)).toBe("Clipped table header");
+    expect(routeVisualCriticRejection(progress, "Clipped table header")).toBe("authoring");
+
+    // Modified presenter draft clears the pending rejection.
+    progress.draft = { sha256: "sha-fixed-presenter" };
+    expect(pendingCriticRepair("visual_critic", progress)).toBeNull();
+  }
 });
 
 test("synthesizeFromSchema generates distinct strings and digests for uniqueItems arrays across all strategies", () => {
@@ -892,6 +980,39 @@ test("synthesizeFromSchema generates distinct strings and digests for uniqueItem
     expect(() => validateValue(uniqueSingleCharSchema, value)).not.toThrow();
   }
 
+  // F-003: maxLength: 0 without minLength must produce "" across all strategies.
+  const emptyStringSchema = { type: "string", maxLength: 0 };
+  for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
+    const value = synthesizeFromSchema(emptyStringSchema, strategy, rng);
+    expect(value).toBe("");
+    expect(() => validateValue(emptyStringSchema, value)).not.toThrow();
+  }
+
+  // F-003: 37 distinct 1-char strings must succeed deterministically even under a constant RNG.
+  const unique37Schema = {
+    type: "array",
+    minItems: 37,
+    maxItems: 37,
+    uniqueItems: true,
+    items: { type: "string", minLength: 1, maxLength: 1 },
+  };
+  const constantRng = () => 0;
+  for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
+    const values = synthesizeFromSchema(unique37Schema, strategy, constantRng) as string[];
+    expect(values).toHaveLength(37);
+    expect(new Set(values).size).toBe(37);
+    expect(() => validateValue(unique37Schema, values)).not.toThrow();
+  }
+
+  // F-003: Unsatisfiable uniqueItems schema must throw explicitly rather than returning a short invalid array.
+  expect(() =>
+    synthesizeFromSchema(
+      { type: "array", minItems: 3, uniqueItems: true, items: { type: "boolean" } },
+      "random",
+      constantRng,
+    ),
+  ).toThrow(/Cannot satisfy uniqueItems/);
+
   const uniqueDigestSchema = {
     type: "array",
     minItems: 3,
@@ -900,7 +1021,7 @@ test("synthesizeFromSchema generates distinct strings and digests for uniqueItem
     items: { type: "string", pattern: "^sha256:[0-9a-f]{64}$" },
   };
   for (const strategy of ["all_pass", "min_boundary", "max_boundary", "random"] as const) {
-    const digests = synthesizeFromSchema(uniqueDigestSchema, strategy, rng) as string[];
+    const digests = synthesizeFromSchema(uniqueDigestSchema, strategy, constantRng) as string[];
     expect(digests).toHaveLength(3);
     expect(new Set(digests).size).toBe(3);
     expect(() => validateValue(uniqueDigestSchema, digests)).not.toThrow();

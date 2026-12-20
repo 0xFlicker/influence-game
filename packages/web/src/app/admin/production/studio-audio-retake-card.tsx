@@ -225,6 +225,7 @@ export function StudioAudioRetakeCard({
   const isInspectedSpeakable = Boolean(moment && inspectedIdentity);
   const momentId = moment?.id ?? null;
   const momentKey = momentId ? `${momentId}:${audience ?? ""}` : null;
+  const contextKey = `${gameId}:${momentKey ?? ""}:${isBatchMode ? "batch" : "single"}`;
 
   const takesUrl = momentId
     ? `${root}/audio/clips/${encodeURIComponent(momentId)}/takes${audience ? `?audience=${encodeURIComponent(audience)}` : ""}`
@@ -273,6 +274,9 @@ export function StudioAudioRetakeCard({
   const auditionAudioRef = useRef<HTMLAudioElement | null>(null);
   const auditionAbortRef = useRef<AbortController | null>(null);
   const auditionBlobUrlsRef = useRef<Map<string, string>>(new Map());
+  const mountedRef = useRef(true);
+  const selectionSeqRef = useRef(0);
+  const prevContextKeyRef = useRef(contextKey);
   const prevActiveJobRef = useRef<{ momentKey: string | null; jobId: string | null }>({
     momentKey: null,
     jobId: null,
@@ -281,6 +285,25 @@ export function StudioAudioRetakeCard({
     momentKey: null,
     acceptedText: "",
   });
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Invalidate any in-flight retake/activate UI callbacks immediately when game, beat, audience, or batch mode changes.
+  useEffect(() => {
+    if (prevContextKeyRef.current !== contextKey) {
+      prevContextKeyRef.current = contextKey;
+      selectionSeqRef.current++;
+      setSubmitting(false);
+      setActivatingVersionId(null);
+      setSubmitError(null);
+      setSubmitNotice(null);
+    }
+  }, [contextKey]);
 
   const stopAudition = useCallback(() => {
     auditionAbortRef.current?.abort();
@@ -450,6 +473,10 @@ export function StudioAudioRetakeCard({
         : [];
     if (targetMomentIds.length === 0) return;
 
+    const originSeq = selectionSeqRef.current;
+    const originGameId = gameId;
+    const originTakesUrl = takesUrl;
+    const originScope = session.scope;
     setSubmitting(true);
     setSubmitError(null);
     setSubmitNotice(null);
@@ -478,20 +505,24 @@ export function StudioAudioRetakeCard({
       if (decoded.sessionSpend) {
         ingestStudioSessionSpend(decoded.sessionSpend, { allowDirect: true });
       }
+      await Promise.all([
+        invalidateStudioTasks(client, originScope, originGameId),
+        ...(originTakesUrl ? [client.invalidateQueries({ queryKey: ["admin", originScope, originTakesUrl] })] : []),
+      ]);
+      if (!mountedRef.current || selectionSeqRef.current !== originSeq) return;
       setSubmitNotice(
         decoded.quote.unpriced
           ? `Queued retake for ${decoded.momentIds.length} ${decoded.momentIds.length === 1 ? "clip" : "clips"} (unpriced).`
           : `Queued retake for ${decoded.momentIds.length} ${decoded.momentIds.length === 1 ? "clip" : "clips"} (${formatCredits(decoded.quote.maxHoldMillicredits)} max hold).`,
       );
-      await Promise.all([
-        invalidateStudioTasks(client, session.scope, gameId),
-        ...(takesUrl ? [client.invalidateQueries({ queryKey: ["admin", session.scope, takesUrl] })] : []),
-      ]);
       onRetakeQueued?.(decoded);
     } catch (cause) {
+      if (!mountedRef.current || selectionSeqRef.current !== originSeq) return;
       setSubmitError(cause instanceof Error ? cause.message : "Could not start audio retake.");
     } finally {
-      setSubmitting(false);
+      if (mountedRef.current && selectionSeqRef.current === originSeq) {
+        setSubmitting(false);
+      }
     }
   }
 
@@ -556,6 +587,9 @@ export function StudioAudioRetakeCard({
     if (!momentId || activatingVersionId) return;
     stopAudition();
     onPausePreview();
+    const originSeq = selectionSeqRef.current;
+    const originTakesUrl = takesUrl;
+    const originScope = session.scope;
     setActivatingVersionId(take.versionId);
     setSubmitError(null);
     setSubmitNotice(null);
@@ -580,23 +614,39 @@ export function StudioAudioRetakeCard({
       if (decoded.sessionSpend) {
         ingestStudioSessionSpend(decoded.sessionSpend, { allowDirect: true });
       }
-      await onActivatedTake({
-        momentId: decoded.momentId,
-        clipId: decoded.clipId,
-        activeVersionId: decoded.activeVersionId,
-        publicationVersion: decoded.publicationVersion,
-        previousAudioUrl: previousActive?.audioUrl ?? null,
-        audioUrl: decoded.audioUrl,
-        durationMs: decoded.durationMs,
-      });
-      if (takesUrl) {
-        await client.invalidateQueries({ queryKey: ["admin", session.scope, takesUrl] });
+      const stillCurrent = mountedRef.current && selectionSeqRef.current === originSeq;
+      if (stillCurrent) {
+        await onActivatedTake({
+          momentId: decoded.momentId,
+          clipId: decoded.clipId,
+          activeVersionId: decoded.activeVersionId,
+          publicationVersion: decoded.publicationVersion,
+          previousAudioUrl: previousActive?.audioUrl ?? null,
+          audioUrl: decoded.audioUrl,
+          durationMs: decoded.durationMs,
+        });
+      } else {
+        // Refresh cached audio publication quietly without disturbing playback for the newly selected beat/audience.
+        await client.invalidateQueries({
+          predicate: (query) =>
+            query.queryKey[0] === "admin" &&
+            query.queryKey[1] === originScope &&
+            String(query.queryKey[2] ?? "").includes(":audio-publication"),
+        });
       }
-      setSubmitNotice("Activated take in preview without resetting playback position.");
+      if (originTakesUrl) {
+        await client.invalidateQueries({ queryKey: ["admin", originScope, originTakesUrl] });
+      }
+      if (mountedRef.current && selectionSeqRef.current === originSeq) {
+        setSubmitNotice("Activated take in preview without resetting playback position.");
+      }
     } catch (cause) {
+      if (!mountedRef.current || selectionSeqRef.current !== originSeq) return;
       setSubmitError(cause instanceof Error ? cause.message : "Could not activate audio take.");
     } finally {
-      setActivatingVersionId(null);
+      if (mountedRef.current && selectionSeqRef.current === originSeq) {
+        setActivatingVersionId(null);
+      }
     }
   }
 

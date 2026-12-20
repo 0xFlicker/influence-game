@@ -3788,12 +3788,74 @@ describe("Pass A metering, render retry, sparse audio, and retake hardening", ()
     expect(omniTakes.activeVersionId).toBe(omniBaseline.versionId);
     expect(omniTakes.takes[0]?.audioUrl).toContain("audience=omniscient&thinking=off");
 
-    // Invalid audience query param fails closed with 400.
-    const badAudienceRes = await app.request(
-      `/api/admin/production/games/${gameId}/audio/clips/${encodeURIComponent(canonicalMomentId)}/takes?audience=bogus`,
-      { headers },
-    );
-    expect(badAudienceRes.status).toBe(400);
+    // Invalid, empty, and ambiguous repeated audience query params fail closed with 400 (F-006).
+    for (const query of ["?audience=bogus", "?audience=", "?audience=mystery&audience=omniscient"]) {
+      const badAudienceRes = await app.request(
+        `/api/admin/production/games/${gameId}/audio/clips/${encodeURIComponent(canonicalMomentId)}/takes${query}`,
+        { headers },
+      );
+      expect(badAudienceRes.status).toBe(400);
+    }
+
+    // F-005: Legacy pre-deploy audience-less retake job hash remains idempotent when retried without `audience`.
+    const legacyRequestId = "legacy-predeploy-audienceless-1";
+    const legacyHash = sha256StableJson({
+      momentIds: [canonicalMomentId],
+      direction: null,
+      provider: null,
+      serviceTier: null,
+      voiceId: null,
+      autoActivate: true,
+    });
+    const [legacyJob] = await db
+      .insert(schema.audioClipRetakeJobs)
+      .values(
+        await storeFields(
+          {
+            gameId,
+            trackId: track!.id,
+            operatorId: "producer-user",
+            requestId: legacyRequestId,
+            studioSessionId: null,
+            status: "queued" as const,
+            momentCount: 1,
+            primaryMomentId: canonicalMomentId,
+            completedCount: 0,
+            failedCount: 0,
+            provider: "xai",
+            serviceTier: "standard",
+            autoActivate: true,
+            requestPayload: {
+              version: 1,
+              requestHash: legacyHash,
+              items: [{ momentId: canonicalMomentId, lineMomentId: omniscientLine!.momentId, status: "pending" }],
+              autoActivate: true,
+            },
+          },
+          { requestPayload: "json-gzip" },
+        ),
+      )
+      .returning();
+    const holdsBeforeRetry = await db
+      .select()
+      .from(schema.creditHolds)
+      .where(eq(schema.creditHolds.gameId, gameId));
+    const retriedLegacy = await enqueueAudioClipRetake(db, gameId, "producer-user", {
+      requestId: legacyRequestId,
+      momentIds: [canonicalMomentId],
+      autoActivate: true,
+    });
+    expect(retriedLegacy.jobId).toBe(legacyJob!.id);
+    const holdsAfterRetry = await db
+      .select()
+      .from(schema.creditHolds)
+      .where(eq(schema.creditHolds.gameId, gameId));
+    expect(holdsAfterRetry).toHaveLength(holdsBeforeRetry.length);
+    // Mark legacy fixture job ready so activeRetakeJob checks below test strictly the new Mystery job.
+    await db
+      .update(schema.audioClipRetakeJobs)
+      .set({ status: "ready" })
+      .where(eq(schema.audioClipRetakeJobs.id, legacyJob!.id));
 
     // 2. Enqueue a Mystery retake via the canonical momentId + audience="mystery" (autoActivate: false).
     const retakeRes = await app.request(`/api/admin/production/games/${gameId}/audio/clips/retake`, {

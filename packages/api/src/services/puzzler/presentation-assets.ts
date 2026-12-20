@@ -1,4 +1,5 @@
 import { and, desc, eq, isNotNull, sql } from "drizzle-orm";
+import sharp from "sharp";
 import type { CompetitionManifest, CompetitionMediaAsset, ScenePresentationManifest } from "@influence/engine/competitions/manifest";
 import { byteDigest, packageDigest } from "@influence/engine/competitions/package-integrity";
 import type { PuzzlerAudience } from "./journal";
@@ -183,10 +184,44 @@ async function findRegeneratedRoomBytes(
 }
 
 /**
+ * Returns authoritative dimensions and MIME type for a regenerated room without
+ * downloading bytes when `receipt.imageMeta` is recorded. Falls back to inspecting
+ * the stored bytes only for legacy receipts recorded before `imageMeta` existed so
+ * historical frozen Studio snapshots preserve exact descriptor hashes and MIME types.
+ */
+async function resolveRegeneratedRoomAssetMetadata(
+  meta: RegeneratedRoomMetadata,
+  asset: PuzzlerSourceAsset,
+): Promise<{ mimeType: "image/png" | "image/jpeg" | "image/webp"; width: number; height: number }> {
+  if (meta.mimeType && meta.width && meta.height) {
+    return { mimeType: meta.mimeType, width: meta.width, height: meta.height };
+  }
+  const bytes = await readPayload(meta.imageRef);
+  if (bytes.byteLength !== meta.byteLength || byteDigest(bytes) !== meta.sha256) {
+    throw new Error("Regenerated Puzzler room bytes do not match stored metadata");
+  }
+  const mimeType = meta.mimeType ?? detectRoomMime(bytes);
+  let width = meta.width ?? asset.width;
+  let height = meta.height ?? asset.height;
+  if (!meta.width || !meta.height) {
+    try {
+      const parsed = await sharp(bytes).metadata();
+      if (parsed.width && parsed.height) {
+        width = parsed.width;
+        height = parsed.height;
+      }
+    } catch {
+      // Retain declared dimensions if image metadata inspection fails on synthetic test fixtures.
+    }
+  }
+  return { mimeType, width, height };
+}
+
+/**
  * Resolves the active room asset metadata (including any operator-regenerated
  * room overrides created at or before `publicationCutoff`) so Production Studio
  * snapshots and render descriptors commit to exact room plate hashes and dimensions
- * without downloading image bodies from object storage.
+ * without downloading image bodies from object storage for receipts with `imageMeta`.
  */
 export async function resolvePuzzlerAssetsForCutoff(
   db: Pick<DrizzleDB, "select">,
@@ -212,6 +247,7 @@ export async function resolvePuzzlerAssetsForCutoff(
       if (!pinnedRegen) {
         throw new PuzzlerPinnedAssetUnavailableError(`Pinned Puzzler room asset ${asset.id} (${pinnedSha}) is unavailable`);
       }
+      const resolvedMeta = await resolveRegeneratedRoomAssetMetadata(pinnedRegen, asset);
       const provenance: CompetitionMediaAsset["provenance"] = /^[a-f0-9]{64}$/.test(pinnedRegen.requestHash)
         ? {
             kind: "generated",
@@ -224,9 +260,9 @@ export async function resolvePuzzlerAssetsForCutoff(
         url: pinPuzzlerAssetUrl(asset.url, pinnedRegen.sha256),
         sha256: pinnedRegen.sha256,
         byteLength: pinnedRegen.byteLength,
-        mimeType: pinnedRegen.mimeType ?? asset.mimeType,
-        width: pinnedRegen.width ?? asset.width,
-        height: pinnedRegen.height ?? asset.height,
+        mimeType: resolvedMeta.mimeType,
+        width: resolvedMeta.width,
+        height: resolvedMeta.height,
         provenance,
       });
       continue;
@@ -238,6 +274,7 @@ export async function resolvePuzzlerAssetsForCutoff(
       resolved.push({ ...asset, url: pinPuzzlerAssetUrl(asset.url, asset.sha256) });
       continue;
     }
+    const resolvedMeta = await resolveRegeneratedRoomAssetMetadata(regenerated, asset);
     const provenance: CompetitionMediaAsset["provenance"] = /^[a-f0-9]{64}$/.test(regenerated.requestHash)
       ? {
           kind: "generated",
@@ -250,9 +287,9 @@ export async function resolvePuzzlerAssetsForCutoff(
       url: pinPuzzlerAssetUrl(asset.url, regenerated.sha256),
       sha256: regenerated.sha256,
       byteLength: regenerated.byteLength,
-      mimeType: regenerated.mimeType ?? asset.mimeType,
-      width: regenerated.width ?? asset.width,
-      height: regenerated.height ?? asset.height,
+      mimeType: resolvedMeta.mimeType,
+      width: resolvedMeta.width,
+      height: resolvedMeta.height,
       provenance,
     });
   }

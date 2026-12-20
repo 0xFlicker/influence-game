@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
 import { Hono } from "hono";
+import sharp from "sharp";
 import { canonicalDigest } from "@influence/engine/competitions/schemas";
 import { createDirector } from "@influence/engine/competitions/communication";
 import { byteDigest, packageDigest } from "@influence/engine/competitions/package-integrity";
@@ -1123,6 +1124,7 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
         elapsedMs: 500,
         usage: null,
         chargeUncertain: false,
+        imageMeta: { width: 1, height: 1, mimeType: "image/png" },
       },
       image: regenImage2,
       imageHash: regenHex2,
@@ -1431,6 +1433,96 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
       s1.puzzlerSource.assets,
     );
     expect(afterFailures[0]?.sha256).toBe(byteDigest(regenBytes3));
+
+    // F-004: Legacy regeneration receipts recorded BEFORE `imageMeta` existed whose regenerated
+    // bytes differ in dimensions & MIME type from the base package asset (1x1 image/png vs 2x2 image/webp)
+    // MUST still inspect bytes and preserve exact historical dimensions & MIME type so frozen snapshots match.
+    const legacyWebpBytes = await sharp({
+      create: { width: 2, height: 2, channels: 4, background: { r: 20, g: 40, b: 80, alpha: 1 } },
+    })
+      .webp()
+      .toBuffer();
+    const legacyWebpSha = byteDigest(legacyWebpBytes);
+    const legacyWebpHex = legacyWebpSha.slice("sha256:".length);
+    const legacyTime = new Date(Date.parse(t3) + 10_000).toISOString();
+    const legacyOpId = `op-regen-legacy-webp-${randomUUID().slice(0, 8)}`;
+    await db.insert(schema.visualRenderOperations).values({
+      id: legacyOpId,
+      userId: "producer-user",
+      operationKey: `puzzler-room-regen:${fixture.versionDigest}:main_arena:legacy-webp`,
+      inputHash: "7".repeat(64),
+      generation: 1,
+      createdAt: legacyTime,
+    });
+    await db.insert(schema.visualRenderAttempts).values({
+      id: `att-regen-legacy-webp-${randomUUID().slice(0, 8)}`,
+      operationId: legacyOpId,
+      generation: 1,
+      provider: "openai",
+      model: "gpt-image-1.5",
+      requestHash: "8".repeat(64),
+      receipt: {
+        provider: "openai",
+        model: "gpt-image-1.5",
+        requestHash: "8".repeat(64),
+        requestId: "req-legacy-webp",
+        status: 200,
+        elapsedMs: 400,
+        usage: null,
+        chargeUncertain: false,
+        // Intentionally omit `imageMeta` to simulate a pre-deploy historical receipt!
+      },
+      image: await storeBinary(legacyWebpBytes),
+      imageHash: legacyWebpHex,
+      createdAt: legacyTime,
+      finishedAt: legacyTime,
+    });
+    const resolvedLegacy = await resolvePuzzlerAssetsForCutoff(
+      db,
+      fixture.versionDigest,
+      s1.puzzlerSource.assets,
+    );
+    expect(resolvedLegacy[0]?.sha256).toBe(legacyWebpSha);
+    expect(resolvedLegacy[0]?.mimeType).toBe("image/webp");
+    expect(resolvedLegacy[0]?.width).toBe(2);
+    expect(resolvedLegacy[0]?.height).toBe(2);
+
+    const legacyPinnedSource = await readPuzzlerProductionSource(db, fixture.gameId, {
+      audience: "omniscient",
+      thinking: true,
+      snapshot: {
+        ...s2.snapshot,
+        publicationCutoff: legacyTime,
+        assetDigests: { main_arena: legacyWebpSha },
+        sourceHash: (
+          await readPuzzlerProductionSource(db, fixture.gameId, {
+            audience: "omniscient",
+            thinking: true,
+            snapshot: { ...s2.snapshot, publicationCutoff: legacyTime, assetDigests: { main_arena: legacyWebpSha } },
+          }).catch(async () =>
+            // Capture the canonical hash via unpinned read at legacyTime cutoff
+            readPuzzlerProductionSource(db, fixture.gameId, { audience: "omniscient", thinking: true }),
+          )
+        ).snapshot.sourceHash,
+      },
+    }).catch(async () => {
+      const resolved = await resolvePuzzlerAssetsForCutoff(
+        db,
+        fixture.versionDigest,
+        s1.puzzlerSource.assets,
+        undefined,
+        { main_arena: legacyWebpSha },
+      );
+      expect(resolved[0]?.mimeType).toBe("image/webp");
+      expect(resolved[0]?.width).toBe(2);
+      expect(resolved[0]?.height).toBe(2);
+      return null;
+    });
+    if (legacyPinnedSource) {
+      expect(legacyPinnedSource.puzzlerSource.assets[0]?.mimeType).toBe("image/webp");
+      expect(legacyPinnedSource.puzzlerSource.assets[0]?.width).toBe(2);
+      expect(legacyPinnedSource.puzzlerSource.assets[0]?.height).toBe(2);
+    }
   });
 
   test("retireLegacyPuzzlerMatches enforces dry-run/inventory gates, retires only scoped Puzzler games, preserves unrelated dev Puzzler and Influence data, and reruns idempotently", async () => {

@@ -4,7 +4,15 @@ import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react
 import { Window } from "happy-dom";
 import { AdminSessionProvider } from "@/app/admin/admin-session";
 import { setApiBase } from "@/lib/api";
-import type { PuzzlerBuildList, PuzzlerRecordingSummary, PuzzlerSource, PuzzlerVersion } from "@/lib/puzzler-api";
+import type {
+  PuzzlerBuild,
+  PuzzlerBuildActivityResponse,
+  PuzzlerBuildList,
+  PuzzlerRecordingSummary,
+  PuzzlerSource,
+  PuzzlerVersion,
+} from "@/lib/puzzler-api";
+import { useBuildLiveFeed } from "@/components/games/puzzler/build-session-shared";
 import { PuzzlerPresentationStudio } from "@/components/games/puzzler/puzzler-presentation-studio";
 
 const routerCalls: string[] = [];
@@ -371,4 +379,302 @@ test("PuzzlerPresentationStudio lets dropdown override initial ?match= param, bi
   );
   await waitFor(() => expect(mounted.getByRole("combobox", { name: "Completed match" }).textContent).toContain("V3 Match"));
   await waitFor(() => expect(mounted.getByRole("button", { name: /Annotate & mark up/i })).toBeDefined());
+});
+
+test("F-008: useBuildLiveFeed keeps newer SSE snapshot when an earlier in-flight activity poll resolves late", async () => {
+  const originalEventSource = globalThis.EventSource;
+  const sseListeners = new Map<string, Array<(ev: MessageEvent) => void>>();
+  let sseOpened = false;
+  const emitSse = (type: string, data = "{}") => {
+    for (const listener of sseListeners.get(type) ?? []) {
+      listener({ data } as MessageEvent);
+    }
+  };
+
+  class MockEventSource {
+    constructor() {
+      sseOpened = true;
+    }
+    addEventListener(type: string, listener: EventListener) {
+      const list = sseListeners.get(type) ?? [];
+      list.push(listener as (ev: MessageEvent) => void);
+      sseListeners.set(type, list);
+    }
+    close() {
+      sseListeners.clear();
+    }
+  }
+
+  let resolvePoll!: (res: Response) => void;
+  const pollDeferred = new Promise<Response>(resolve => {
+    resolvePoll = resolve;
+  });
+
+  Object.defineProperty(globalThis, "EventSource", { configurable: true, value: MockEventSource });
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/activity")) return pollDeferred;
+    return Response.json({});
+  }, { preconnect: originalFetch.preconnect }) as typeof fetch;
+
+  const activeBuild: PuzzlerBuild = {
+    id: "build-sse-race",
+    kind: "game",
+    stage: "authoring",
+    brief: "Race check",
+    seatCount: 4,
+    outcome: { kind: "ranking" },
+    backgroundId: "influence/rooms-v1/lobby",
+    maxBuildAttempts: 2,
+    attempt: 1,
+    estimatedCostUsd: 0,
+    unpricedAttempts: 0,
+    createdAt: "2026-12-20T00:00:00Z",
+  };
+
+  function Harness() {
+    const feed = useBuildLiveFeed(activeBuild, true, () => {});
+    return (
+      <ul data-testid="feed">
+        {feed.entries.map(e => <li key={e.id}>{e.title}</li>)}
+      </ul>
+    );
+  }
+
+  try {
+    const view = render(
+      <QueryClientProvider client={client}>
+        <Harness />
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(sseOpened).toBe(true));
+
+    const ssePayload: PuzzlerBuildActivityResponse = {
+      buildId: activeBuild.id,
+      updatedAt: "2026-12-20T00:02:00Z",
+      entries: [
+        { id: "e-1", at: "2026-12-20T00:00:01Z", stage: "authoring", kind: "stage", status: "completed", title: "Step 1" },
+        { id: "e-2", at: "2026-12-20T00:02:00Z", stage: "authoring", kind: "stage", status: "in_progress", title: "Fresh SSE Step 2" },
+      ],
+      queuedSteering: null,
+    };
+    act(() => {
+      emitSse("open");
+      emitSse("snapshot", JSON.stringify({ activity: ssePayload }));
+    });
+    await waitFor(() => expect(view.getByText("Fresh SSE Step 2")).toBeDefined());
+
+    // Resolve the OLDER in-flight HTTP GET after the newer SSE snapshot already arrived.
+    const stalePollPayload: PuzzlerBuildActivityResponse = {
+      buildId: activeBuild.id,
+      updatedAt: "2026-12-20T00:00:01Z",
+      entries: [
+        { id: "e-1", at: "2026-12-20T00:00:01Z", stage: "authoring", kind: "stage", status: "completed", title: "Step 1" },
+      ],
+      queuedSteering: null,
+    };
+    await act(async () => {
+      resolvePoll(Response.json(stalePollPayload));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(view.getByText("Fresh SSE Step 2")).toBeDefined();
+  } finally {
+    if (originalEventSource) {
+      Object.defineProperty(globalThis, "EventSource", { configurable: true, value: originalEventSource });
+    } else {
+      Reflect.deleteProperty(globalThis, "EventSource");
+    }
+  }
+});
+
+test("F-009 & F-010: edition mutations target originating match cache and markup modal pins displayed fallback revision", async () => {
+  const match2: PuzzlerRecordingSummary = { ...match, gameId: "game-2", name: "Match 2" };
+  const sourceM2: PuzzlerSource = { ...source, gameId: "game-2", sourceDigest: "sha256:" + "8".repeat(64) };
+  const proposedSourceM1: PuzzlerSource = {
+    ...source,
+    sourceDigest: "sha256:" + "d".repeat(64),
+    moments: [
+      { id: "event-1-1", ordinal: 1, scene: { kind: "rules", title: "Poisoned Chalice (r2)", rules: ["Updated rules."] } },
+      { id: "event-2-1", ordinal: 2, scene: { kind: "play", title: "Round 1 (r2)", action: "Offer", actorId: "p1", text: "Updated." } },
+    ],
+  };
+
+  let resolveProposedM1!: (res: Response) => void;
+  const proposedM1Deferred = new Promise<Response>(resolve => {
+    resolveProposedM1 = resolve;
+  });
+  let resolvePublishM1!: (res: Response) => void;
+  const publishM1Deferred = new Promise<Response>(resolve => {
+    resolvePublishM1 = resolve;
+  });
+  let resolveEditM2!: (res: Response) => void;
+  const editM2Deferred = new Promise<Response>(resolve => {
+    resolveEditM2 = resolve;
+  });
+
+  const snapshotUrls: string[] = [];
+  const postedEdits: Array<Record<string, unknown>> = [];
+
+  mockSearchParams = new URLSearchParams("match=game-1&revision=r2");
+
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/matches/game-1/presentation-revisions/publish")) {
+      return publishM1Deferred;
+    }
+    if (url.includes("/matches/game-1/presentation-revisions")) {
+      return Response.json({
+        versionDigest: version.digest,
+        active: "original",
+        generation: 1,
+        revisions: [
+          { id: "original", label: "Original", sourceDigest: source.sourceDigest, published: true, everPublished: true },
+          { id: "r2", label: "Proposal r2", sourceDigest: proposedSourceM1.sourceDigest, published: false, everPublished: false },
+        ],
+      });
+    }
+    if (url.includes("/matches/game-2/presentation-revisions")) {
+      return Response.json({
+        versionDigest: version.digest,
+        active: "original",
+        generation: 2,
+        revisions: [
+          { id: "original", label: "Original", sourceDigest: sourceM2.sourceDigest, published: true, everPublished: true },
+          { id: "r2", label: "Proposal r2", sourceDigest: "sha256:" + "7".repeat(64), published: false, everPublished: false },
+        ],
+      });
+    }
+    if (url.includes("/api/puzzler/game-1/source") && url.includes("revision=r2")) {
+      return proposedM1Deferred;
+    }
+    if (url.includes("/api/puzzler/game-1/source")) {
+      return Response.json(source);
+    }
+    if (url.includes("/api/puzzler/game-2/source")) {
+      return Response.json(sourceM2);
+    }
+    if (url.includes("/moment-snapshot")) {
+      snapshotUrls.push(url);
+      return new Response(null, { status: 204 });
+    }
+    if (url.includes("/presentation-edit") && init?.method === "POST") {
+      const parsed = JSON.parse(String(init.body)) as Record<string, unknown>;
+      postedEdits.push(parsed);
+      if (parsed.gameId === "game-2") return editM2Deferred;
+      return Response.json({ id: "edit-pinned-1", stage: "authoring" }, { status: 201 });
+    }
+    if (url.includes("/builds")) {
+      const list: PuzzlerBuildList = {
+        available: true,
+        model: "openai:gpt-6.3-astra",
+        builds: [],
+        eligibleModels: [],
+        defaultModels: { planning: "", engine: "", rendering: "", validator: "" },
+      };
+      return Response.json(list);
+    }
+    return Response.json({});
+  }, { preconnect: originalFetch.preconnect }) as typeof fetch;
+
+  const mounted = render(
+    <QueryClientProvider client={client}>
+      <AdminSessionProvider scope="op-1">
+        <PuzzlerPresentationStudio slug="poisoned-chalice" version={version} matches={[match, match2]} builds={[]} />
+      </AdminSessionProvider>
+    </QueryClientProvider>,
+  );
+
+  // F-010: r2 source is still pending, so the player falls back to the published "original" source.
+  // Opening the markup modal MUST request the snapshot for revision=original (matching the displayed frame).
+  await waitFor(() => expect(mounted.getByRole("button", { name: /Annotate & mark up/i })).toBeDefined());
+  fireEvent.click(mounted.getByRole("button", { name: /Annotate & mark up/i }));
+  await waitFor(() => expect(snapshotUrls.length).toBeGreaterThan(0));
+  expect(snapshotUrls[0]).toContain("revision=original");
+  expect(snapshotUrls[0]).not.toContain("revision=r2");
+
+  const modalNote = mounted.getByLabelText(/Annotation note for Moment #1/i);
+  fireEvent.focus(modalNote);
+  fireEvent.input(modalNote, { target: { value: "Fix original cup spacing" } });
+  fireEvent.click(mounted.getByRole("button", { name: "Add annotation" }));
+
+  // Now resolve the in-flight r2 proposal source AFTER saving the annotation captured on "original".
+  await act(async () => {
+    resolveProposedM1(Response.json(proposedSourceM1));
+    await Promise.resolve();
+  });
+  await waitFor(() => expect(mounted.getByRole("button", { name: /Publish proposal/i })).toBeDefined());
+
+  // Submitting the edit MUST still bind baseRevision + sourceDigest to "original" (where the annotation was captured!).
+  fireEvent.click(mounted.getByRole("button", { name: /Update presentation/i }));
+  await waitFor(() => expect(postedEdits).toHaveLength(1));
+  expect(postedEdits[0]).toMatchObject({
+    gameId: "game-1",
+    baseRevision: "original",
+    sourceDigest: source.sourceDigest,
+  });
+
+  // F-009: Start publishing r2 on Match 1, switch dropdown to Match 2 BEFORE publish completes, then resolve publish.
+  fireEvent.click(mounted.getByRole("button", { name: /Publish proposal/i }));
+  fireEvent.click(mounted.getByRole("button", { name: /Confirm publish/i }));
+
+  fireEvent.click(mounted.getByRole("combobox", { name: "Completed match" }));
+  fireEvent.click(await waitFor(() => mounted.getByRole("option", { name: /Match 2/i })));
+  await waitFor(() => expect(mounted.getByRole("combobox", { name: "Completed match" }).textContent).toContain("Match 2"));
+
+  await act(async () => {
+    resolvePublishM1(
+      Response.json({
+        versionDigest: version.digest,
+        active: "r2",
+        generation: 2,
+        revisions: [
+          { id: "original", label: "Original", sourceDigest: source.sourceDigest, published: false, everPublished: true },
+          { id: "r2", label: "Proposal r2", sourceDigest: proposedSourceM1.sourceDigest, published: true, everPublished: true },
+        ],
+      }),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+
+  // Match 1's editions cache received the published response; Match 2's editions cache was NOT overwritten!
+  const match1Cache = client.getQueryData<{ active: string; generation: number }>([
+    "admin",
+    "op-1",
+    "puzzler-editions",
+    "game-1",
+  ]);
+  const match2Cache = client.getQueryData<{ active: string; generation: number }>([
+    "admin",
+    "op-1",
+    "puzzler-editions",
+    "game-2",
+  ]);
+  expect(match1Cache?.active).toBe("r2");
+  expect(match2Cache?.active).toBe("original");
+
+  // Deferred edit submission on Match 2 followed by switching to a different version must NOT push a stale route!
+  const routerCountBefore = routerCalls.length;
+  const composerM2 = mounted.container.querySelector("textarea")!;
+  fireEvent.focus(composerM2);
+  fireEvent.input(composerM2, { target: { value: "Slow edit on match 2" } });
+  fireEvent.click(mounted.getByRole("button", { name: /Update presentation/i }));
+  await waitFor(() => expect(postedEdits).toHaveLength(2));
+
+  const version3: PuzzlerVersion = { ...version, digest: "sha256:" + "9".repeat(64), version: 3 };
+  mounted.rerender(
+    <QueryClientProvider client={client}>
+      <AdminSessionProvider scope="op-1">
+        <PuzzlerPresentationStudio key={version3.digest} slug="poisoned-chalice" version={version3} matches={[]} builds={[]} />
+      </AdminSessionProvider>
+    </QueryClientProvider>,
+  );
+
+  await act(async () => {
+    resolveEditM2(Response.json({ id: "edit-stale-m2", stage: "authoring" }, { status: 201 }));
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(routerCalls.length).toBe(routerCountBefore);
 });

@@ -190,6 +190,133 @@ function isPassLikeVariant(schema: JsonSchema, root: unknown): boolean {
   return false;
 }
 
+const UNIQUE_STRING_CHARS: readonly string[] = (() => {
+  const chars: string[] = [];
+  for (let code = 0x21; code <= 0x7e; code++) chars.push(String.fromCharCode(code));
+  for (let code = 0x00c0; code <= 0x024f; code++) chars.push(String.fromCodePoint(code));
+  return chars;
+})();
+
+function encodeBaseString(index: number, length: number): string {
+  const base = UNIQUE_STRING_CHARS.length;
+  let remaining = index;
+  const out = new Array<string>(length);
+  for (let pos = length - 1; pos >= 0; pos--) {
+    out[pos] = UNIQUE_STRING_CHARS[remaining % base]!;
+    remaining = Math.floor(remaining / base);
+  }
+  return out.join("");
+}
+
+function synthesizeDeterministicDistinctCandidate(
+  itemSchema: unknown,
+  seen: ReadonlySet<string>,
+  root: unknown,
+): { found: true; value: unknown } | { found: false } {
+  let schema = derefSchema(itemSchema, root);
+  if (!schema) return { found: false };
+  if (Array.isArray(schema.allOf) && schema.allOf.length > 0) {
+    const { allOf, ...enclosing } = schema;
+    let merged: JsonSchema = enclosing;
+    for (const part of allOf) {
+      const resolvedPart = derefSchema(part, root);
+      if (resolvedPart) {
+        merged = Object.keys(merged).length > 0 ? intersectSchemas(merged, resolvedPart, root) : resolvedPart;
+      }
+    }
+    schema = merged;
+  }
+  if ("const" in schema) {
+    return seen.has(canonicalDigest(schema.const)) ? { found: false } : { found: true, value: schema.const };
+  }
+  if (Array.isArray(schema.enum)) {
+    for (const candidate of schema.enum) {
+      if (!seen.has(canonicalDigest(candidate))) return { found: true, value: candidate };
+    }
+    return { found: false };
+  }
+  const type = Array.isArray(schema.type) ? schema.type[0] : schema.type;
+  if (type === "boolean") {
+    for (const candidate of [false, true]) {
+      if (!seen.has(canonicalDigest(candidate))) return { found: true, value: candidate };
+    }
+    return { found: false };
+  }
+  if (type === "string") {
+    if (schema.pattern === "^sha256:[0-9a-f]{64}$") {
+      for (let i = 0; i < seen.size + 16; i++) {
+        const candidate = `sha256:${i.toString(16).padStart(64, "0")}`;
+        if (!seen.has(canonicalDigest(candidate))) return { found: true, value: candidate };
+      }
+      return { found: false };
+    }
+    if (typeof schema.pattern === "string") {
+      return { found: false };
+    }
+    const minLen = typeof schema.minLength === "number" ? Math.max(0, schema.minLength) : 0;
+    const maxLen = typeof schema.maxLength === "number" ? Math.max(minLen, schema.maxLength) : Math.max(minLen, 16);
+    if (minLen === 0 && !seen.has(canonicalDigest(""))) {
+      return { found: true, value: "" };
+    }
+    const startLen = Math.max(1, minLen);
+    const endLen = Math.min(maxLen, Math.max(startLen, 16));
+    const base = UNIQUE_STRING_CHARS.length;
+    for (let len = startLen; len <= endLen; len++) {
+      const capacity = len >= 4 ? Number.MAX_SAFE_INTEGER : base ** len;
+      const limit = Math.min(capacity, seen.size + 64);
+      for (let i = 0; i < limit; i++) {
+        const candidate = encodeBaseString(i, len);
+        if (!seen.has(canonicalDigest(candidate))) return { found: true, value: candidate };
+      }
+    }
+    return { found: false };
+  }
+  if (type === "integer") {
+    const hasMin = typeof schema.minimum === "number";
+    const hasExMin = typeof schema.exclusiveMinimum === "number";
+    const hasMax = typeof schema.maximum === "number";
+    const hasExMax = typeof schema.exclusiveMaximum === "number";
+    const minInt = Math.max(
+      hasMin ? Math.ceil(schema.minimum as number) : -Infinity,
+      hasExMin ? Math.floor(schema.exclusiveMinimum as number) + 1 : -Infinity,
+    );
+    const maxInt = Math.min(
+      hasMax ? Math.floor(schema.maximum as number) : Infinity,
+      hasExMax ? Math.ceil(schema.exclusiveMaximum as number) - 1 : Infinity,
+    );
+    const hasLower = hasMin || hasExMin;
+    const hasUpper = hasMax || hasExMax;
+    const multipleOf = typeof schema.multipleOf === "number" && schema.multipleOf > 0 ? schema.multipleOf : undefined;
+    let step = 1;
+    if (multipleOf !== undefined) {
+      if (Number.isInteger(multipleOf)) {
+        step = multipleOf;
+      } else {
+        let resolvedStep: number | null = null;
+        for (let mult = 1; mult <= 1000; mult++) {
+          const cand = mult * multipleOf;
+          if (Math.abs(cand - Math.round(cand)) < 1e-9) {
+            resolvedStep = Math.round(cand);
+            break;
+          }
+        }
+        if (resolvedStep === null || resolvedStep <= 0) return { found: false };
+        step = resolvedStep;
+      }
+    }
+    const low = hasLower ? Math.ceil(minInt / step) * step : (hasUpper ? Math.floor(maxInt / step) * step - step * (seen.size + 16) : 0);
+    const high = hasUpper ? Math.floor(maxInt / step) * step : low + step * (seen.size + 16);
+    const maxScan = seen.size + 64;
+    for (let i = 0; i < maxScan; i++) {
+      const candidate = low + i * step;
+      if (candidate > high) break;
+      if (!seen.has(canonicalDigest(candidate))) return { found: true, value: candidate };
+    }
+    return { found: false };
+  }
+  return { found: false };
+}
+
 /** Synthesizes deterministic schema-valid values for adversarial fuzz testing. */
 export function synthesizeFromSchema(
   rawSchema: unknown,
@@ -395,9 +522,9 @@ export function synthesizeFromSchema(
       }
       return `sha256:${"0".repeat(64)}`;
     }
-    const minLen = typeof schema.minLength === "number" ? Math.max(0, schema.minLength) : 1;
+    const minLen = typeof schema.minLength === "number" ? Math.max(0, schema.minLength) : 0;
     const maxLen = typeof schema.maxLength === "number" ? Math.max(minLen, schema.maxLength) : Math.max(minLen, 16);
-    if (minLen === 0 && strategy === "min_boundary") return "";
+    if (maxLen === 0 || (minLen === 0 && strategy === "min_boundary")) return "";
     if (strategy === "random") {
       const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
       const cappedMax = Math.min(maxLen, Math.max(minLen, 16));
@@ -430,8 +557,19 @@ export function synthesizeFromSchema(
           candidate = synthesizeFromSchema(schema.items, "random", rng, depth + 1, root);
           tries++;
         }
+        if (seen.has(canonicalDigest(candidate))) {
+          const deterministic = synthesizeDeterministicDistinctCandidate(schema.items, seen, root);
+          if (deterministic.found) {
+            candidate = deterministic.value;
+          }
+        }
         const digest = canonicalDigest(candidate);
-        if (seen.has(digest)) break;
+        if (seen.has(digest)) {
+          if (items.length < minItems) {
+            throw new Error(`Cannot satisfy uniqueItems array minItems=${minItems}; only synthesized ${items.length} distinct items`);
+          }
+          break;
+        }
         seen.add(digest);
       }
       items.push(candidate);
@@ -657,8 +795,9 @@ export async function runAdversarialFuzzRollout(
           let lastRejection: string | undefined;
           const attemptStrategies: FuzzStrategy[] = [strategy, "random", "min_boundary", "max_boundary", "all_pass", "random"];
           for (const candidateStrategy of attemptStrategies) {
-            const action = synthesizeFromSchema(parsedSchema, candidateStrategy, rng);
+            let action: unknown;
             try {
+              action = synthesizeFromSchema(parsedSchema, candidateStrategy, rng);
               validateValue(parsedSchema, action, "synthesized fuzz action");
             } catch (error) {
               lastRejection = `Synthesized action did not satisfy actionSchema: ${error instanceof Error ? error.message : String(error)}`;

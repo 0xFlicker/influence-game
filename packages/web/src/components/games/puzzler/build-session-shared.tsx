@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { HouseSelectBadgeTone } from "@/components/house-select";
 import { resolveApiUrl } from "@/lib/api";
@@ -97,6 +97,14 @@ export function useBuildLiveFeed(
   const queryClient = useQueryClient();
   const active = isActiveBuild(build);
   const [streamConnected, setStreamConnected] = useState(false);
+  const activityQueryKey = useMemo(
+    () => ["admin", "puzzler-build-activity", build.id] as const,
+    [build.id],
+  );
+  const streamVersionRef = useRef<{ buildId: string; seq: number }>({ buildId: build.id, seq: 0 });
+  useEffect(() => {
+    streamVersionRef.current = { buildId: build.id, seq: 0 };
+  }, [build.id]);
   const onUpdateRef = useRef(onBuildUpdate);
   useEffect(() => {
     onUpdateRef.current = onBuildUpdate;
@@ -115,16 +123,20 @@ export function useBuildLiveFeed(
         const parsed = JSON.parse(event.data) as { build?: PuzzlerBuild; activity?: PuzzlerBuildActivityResponse };
         if (parsed.build) onUpdateRef.current(parsed.build);
         if (parsed.activity) {
-          queryClient.setQueryData<PuzzlerBuildActivityResponse>(
-            ["admin", "puzzler-build-activity", build.id],
-            parsed.activity,
-          );
+          const prevSeq = streamVersionRef.current.buildId === build.id ? streamVersionRef.current.seq : 0;
+          streamVersionRef.current = { buildId: build.id, seq: prevSeq + 1 };
+          void queryClient.cancelQueries({ queryKey: activityQueryKey, exact: true });
+          queryClient.setQueryData<PuzzlerBuildActivityResponse>(activityQueryKey, parsed.activity);
         }
       } catch {
         // Ignore malformed SSE payload
       }
     };
-    source.addEventListener("open", () => { if (!closed) setStreamConnected(true); });
+    source.addEventListener("open", () => {
+      if (closed) return;
+      void queryClient.cancelQueries({ queryKey: activityQueryKey, exact: true });
+      setStreamConnected(true);
+    });
     source.addEventListener("snapshot", handlePayload as EventListener);
     source.addEventListener("update", handlePayload as EventListener);
     source.addEventListener("error", () => { if (!closed) setStreamConnected(false); });
@@ -133,15 +145,24 @@ export function useBuildLiveFeed(
       setStreamConnected(false);
       source.close();
     };
-  }, [build.id, active, enabled, queryClient]);
+  }, [build.id, activityQueryKey, active, enabled, queryClient]);
 
   const effectiveStreamConnected = enabled && active && streamConnected;
 
   const polled = useQuery({
-    queryKey: ["admin", "puzzler-build-activity", build.id],
+    queryKey: activityQueryKey,
     enabled: enabled && (!effectiveStreamConnected || !active),
     retry: false,
-    queryFn: ({ signal }) => getPuzzlerBuildActivity(build.id, signal),
+    queryFn: async ({ signal }) => {
+      const startSeq = streamVersionRef.current.seq;
+      const fetched = await getPuzzlerBuildActivity(build.id, signal);
+      // Guard against an earlier in-flight poll resolving after a newer SSE snapshot already updated the cache.
+      if (streamVersionRef.current.buildId === build.id && streamVersionRef.current.seq !== startSeq) {
+        const latest = queryClient.getQueryData<PuzzlerBuildActivityResponse>(activityQueryKey);
+        if (latest) return latest;
+      }
+      return fetched;
+    },
     refetchInterval: active && !effectiveStreamConnected ? 4000 : false,
   });
 

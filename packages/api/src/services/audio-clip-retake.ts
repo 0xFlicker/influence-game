@@ -527,7 +527,7 @@ export async function enqueueAudioClipRetake(
   const sharedDirection = resolvedItems[0]?.direction;
   const requestHash = sha256StableJson({
     momentIds: request.momentIds,
-    audience: request.audience ?? null,
+    ...(request.audience ? { audience: request.audience } : {}),
     direction: sharedDirection ?? null,
     provider: request.provider ?? null,
     serviceTier: request.serviceTier ?? null,

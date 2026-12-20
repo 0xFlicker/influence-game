@@ -122,7 +122,7 @@ function formatVisualRepairDiagnostic(review: { findings: string[]; repairInstru
   ].filter(Boolean).join("\n");
 }
 
-function pendingCriticRepair(
+export function pendingCriticRepair(
   phase: "engine_critic" | "visual_critic",
   progress: {
     authoringPhase?: AuthoringPhase;
@@ -133,21 +133,85 @@ function pendingCriticRepair(
   },
 ): string | null {
   const counterKey = phase === "engine_critic" ? "engine" : "visual";
-  if (progress.criticStatus?.[counterKey] !== "needs_action") return null;
+  const status = progress.criticStatus?.[counterKey];
   const pending = progress.criticPendingRepair?.[counterKey];
+  const currentDraftSha = progress.draft?.sha256;
   if (pending) {
-    const currentDraftSha = progress.draft?.sha256;
-    if (!pending.draftSha256 || !currentDraftSha || pending.draftSha256 === currentDraftSha) {
+    if (status === "needs_action") {
+      if (!pending.draftSha256 || !currentDraftSha || pending.draftSha256 === currentDraftSha) {
+        return pending.diagnostic || progress.diagnostic || `The ${phase} review requested repairs before passing.`;
+      }
+      return null;
+    }
+    // Keep the rejected draft digest sticky across routed_to_repair / continueBuild so
+    // resubmitting the exact same rejected draft cannot bypass an exhausted critic gate.
+    if (status === "routed_to_repair" && pending.draftSha256 && currentDraftSha && pending.draftSha256 === currentDraftSha) {
       return pending.diagnostic || progress.diagnostic || `The ${phase} review requested repairs before passing.`;
     }
     return null;
   }
   // Legacy crash recovery: a checkpoint created before criticPendingRepair existed crashed
   // while still inside the critic phase after persisting criticStatus="needs_action".
-  if (progress.authoringPhase === phase) {
+  if (status === "needs_action" && progress.authoringPhase === phase) {
     return progress.diagnostic ?? `The ${phase} review requested repairs before passing.`;
   }
   return null;
+}
+
+export function routeEngineCriticRejection(
+  progress: {
+    authoringPhase?: AuthoringPhase;
+    calls: { implement: number };
+    extraAttempts?: number;
+    criticStatus?: { engine?: CriticGateStatus; visual?: CriticGateStatus };
+    criticPendingRepair?: BuildCheckpoint["criticPendingRepair"];
+    draft?: { sha256?: string };
+    diagnostic?: string;
+  },
+  maxBuildAttempts: number,
+  message: string,
+): "authoring" | "needs_revision" {
+  const trimmed = message.slice(0, 1600);
+  progress.authoringPhase = "engine";
+  progress.diagnostic = trimmed;
+  progress.criticStatus = { ...progress.criticStatus, engine: "routed_to_repair" };
+  if (progress.draft?.sha256) {
+    progress.criticPendingRepair = {
+      ...progress.criticPendingRepair,
+      engine: { draftSha256: progress.draft.sha256, diagnostic: trimmed },
+    };
+  } else if (progress.criticPendingRepair) {
+    delete progress.criticPendingRepair.engine;
+  }
+  return progress.calls.implement < maxBuildAttempts + (progress.extraAttempts ?? 0) ? "authoring" : "needs_revision";
+}
+
+export function routeVisualCriticRejection(
+  progress: {
+    authoringPhase?: AuthoringPhase;
+    extraAttempts?: number;
+    criticCalls?: { engine: number; visual: number; render: number };
+    criticStatus?: { engine?: CriticGateStatus; visual?: CriticGateStatus };
+    criticPendingRepair?: BuildCheckpoint["criticPendingRepair"];
+    draft?: { sha256?: string };
+    diagnostic?: string;
+  },
+  message: string,
+): "authoring" | "needs_revision" {
+  const trimmed = message.slice(0, 1600);
+  progress.authoringPhase = "rendering";
+  progress.diagnostic = trimmed;
+  progress.criticStatus = { ...progress.criticStatus, visual: "routed_to_repair" };
+  if (progress.draft?.sha256) {
+    progress.criticPendingRepair = {
+      ...progress.criticPendingRepair,
+      visual: { draftSha256: progress.draft.sha256, diagnostic: trimmed },
+    };
+  } else if (progress.criticPendingRepair) {
+    delete progress.criticPendingRepair.visual;
+  }
+  const renderAttemptsUsed = progress.criticCalls?.render ?? 0;
+  return renderAttemptsUsed < MAX_RENDER_ATTEMPTS + (progress.extraAttempts ?? 0) ? "authoring" : "needs_revision";
 }
 
 /**
@@ -349,11 +413,8 @@ async function runGate1Engine(
       const message = critique.kind === "pending_repair"
         ? critique.diagnostic
         : formatEngineRepairDiagnostic(critique.value);
-      progress.authoringPhase = "engine";
-      progress.diagnostic = message.slice(0, 1600);
-      progress.criticStatus = { ...progress.criticStatus, engine: "routed_to_repair" };
-      if (progress.criticPendingRepair) delete progress.criticPendingRepair.engine;
-      await session.save(progress.calls.implement < input.maxBuildAttempts + (progress.extraAttempts ?? 0) ? "authoring" : "needs_revision");
+      const nextStage = routeEngineCriticRejection(progress, input.maxBuildAttempts, message);
+      await session.save(nextStage);
       return false;
     }
 
@@ -455,18 +516,16 @@ async function runGate2Rendering(
 
     // Gate 2b: Multimodal Visual Critic on models.validator (bounded 1-2 polish passes & recovery-reconciled)
     const visualPassesUsed = progress.criticCalls?.visual ?? 0;
-    const renderAttemptsUsed = progress.criticCalls?.render ?? 0;
     const pendingVisualRepair = pendingCriticRepair("visual_critic", progress);
     if (pendingVisualRepair !== null) {
-      progress.criticStatus = { ...progress.criticStatus, visual: "routed_to_repair" };
-      if (progress.criticPendingRepair) delete progress.criticPendingRepair.visual;
-      if (renderAttemptsUsed < MAX_RENDER_ATTEMPTS) {
-        progress.authoringPhase = "rendering";
-        progress.diagnostic = pendingVisualRepair.slice(0, 1600);
-        await session.save("authoring");
-        return false;
-      }
-    } else if (visualPassesUsed < MAX_VISUAL_CRITIC_PASSES) {
+      const nextStage = routeVisualCriticRejection(progress, pendingVisualRepair);
+      await session.save(nextStage);
+      return false;
+    }
+    if (progress.criticPendingRepair?.visual) {
+      delete progress.criticPendingRepair.visual;
+    }
+    if (visualPassesUsed < MAX_VISUAL_CRITIC_PASSES) {
       progress.authoringPhase = "visual_critic";
       await session.save("checking");
       const snapshots = await renderVisualCriticSnapshots(competitionRepositoryRoot, input, renderedSamples, roomAssets);
@@ -515,14 +574,9 @@ async function runGate2Rendering(
         const message = review.kind === "pending_repair"
           ? review.diagnostic
           : formatVisualRepairDiagnostic(review.value);
-        progress.criticStatus = { ...progress.criticStatus, visual: "routed_to_repair" };
-        if (progress.criticPendingRepair) delete progress.criticPendingRepair.visual;
-        if (renderAttemptsUsed < MAX_RENDER_ATTEMPTS) {
-          progress.authoringPhase = "rendering";
-          progress.diagnostic = message.slice(0, 1600);
-          await session.save("authoring");
-          return false;
-        }
+        const nextStage = routeVisualCriticRejection(progress, message);
+        await session.save(nextStage);
+        return false;
       }
     } else {
       // Even when visual passes are already exhausted, reconcile persisted criticStatus so a

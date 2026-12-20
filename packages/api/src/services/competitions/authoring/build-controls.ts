@@ -322,20 +322,36 @@ export async function applyBuildControl(db: DrizzleDB, ownerId: string, id: stri
   }
 
   // Grant one extra attempt allowance if exhausted, update deadline/model/reasoning cleanly, and re-enqueue!
+  // Retain criticPendingRepair across continuation so resubmitting the identical rejected draft cannot
+  // bypass an exhausted critic gate; only a genuinely modified draft clears it.
   const isRendering = progress.authoringPhase === "rendering" || progress.authoringPhase === "visual_critic";
   const pendingRepairDiagnostic = isRendering
     ? progress.criticPendingRepair?.visual?.diagnostic
     : progress.criticPendingRepair?.engine?.diagnostic;
   if (progress.authoringPhase === "engine_critic") progress.authoringPhase = "engine";
   if (progress.authoringPhase === "visual_critic") progress.authoringPhase = "rendering";
-  if (progress.criticPendingRepair) {
-    if (isRendering) delete progress.criticPendingRepair.visual;
-    else delete progress.criticPendingRepair.engine;
-  }
   if (isRendering && progress.criticStatus?.visual === "needs_action") {
     progress.criticStatus.visual = "routed_to_repair";
+    if (!progress.criticPendingRepair?.visual && progress.draft?.sha256) {
+      progress.criticPendingRepair = {
+        ...progress.criticPendingRepair,
+        visual: {
+          draftSha256: progress.draft.sha256,
+          diagnostic: (progress.diagnostic ?? "The visual_critic review requested repairs before passing.").slice(0, 1600),
+        },
+      };
+    }
   } else if (!isRendering && progress.criticStatus?.engine === "needs_action") {
     progress.criticStatus.engine = "routed_to_repair";
+    if (!progress.criticPendingRepair?.engine && progress.draft?.sha256) {
+      progress.criticPendingRepair = {
+        ...progress.criticPendingRepair,
+        engine: {
+          draftSha256: progress.draft.sha256,
+          diagnostic: (progress.diagnostic ?? "The engine_critic review requested repairs before passing.").slice(0, 1600),
+        },
+      };
+    }
   }
   progress.extraAttempts = (progress.extraAttempts ?? 0) + 1;
   if (progress.codex) {
