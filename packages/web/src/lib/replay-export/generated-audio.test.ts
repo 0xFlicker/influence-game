@@ -100,3 +100,18 @@ test("accepted Influence House summaries retain exact audio identity across phas
  await expect(attachGeneratedAudio({source,selectedIds,publication,hash,asset:async(clip)=>({path:clip.url,sha256:clip.sha256,mediaType:"audio",durationMs:0} as CachedAsset)})).rejects.toThrow("Generated audio failed integrity validation");
  await expect(attachGeneratedAudio({source,selectedIds,publication,hash,asset:async(clip)=>({path:clip.url,sha256:clip.sha256,mediaType:"audio",durationMs:Math.max(1,clip.durationMs-500)} as CachedAsset)})).rejects.toThrow("Generated audio failed integrity validation");
 });
+
+test("generated-audio and concurrency stay free of runtime Node/assets imports for browser Next.js builds", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const generatedAudioSrc = await readFile(new URL("./generated-audio.ts", import.meta.url), "utf8");
+  const concurrencySrc = await readFile(new URL("./concurrency.ts", import.meta.url), "utf8");
+
+  // Browser-shared modules must never pull node:* builtins or runtime imports from Node-only ./assets.
+  expect(generatedAudioSrc).not.toMatch(/from\s+["']node:/);
+  expect(concurrencySrc).not.toMatch(/from\s+["']node:/);
+  // Every import from ./assets in generated-audio.ts must be type-only (`import type`).
+  const assetImports = [...generatedAudioSrc.matchAll(/^\s*import\s+(.+?)\s+from\s+["']\.\/assets["'];?$/gm)];
+  for (const match of assetImports) {
+    expect(match[1]).toStartWith("type ");
+  }
+});
