@@ -36,6 +36,7 @@ import { OwnerLearningOutputValidationError } from "./owner-learning-failures.js
 
 export const OWNER_LEARNING_MAX_OUTPUT_TOKENS = 12_000;
 
+type OwnerLearningDispatchIntent = Parameters<NonNullable<FlexProcessingObserver["onDispatchIntent"]>>[0];
 type ProviderFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 type ProviderWait = (ms: number, signal?: AbortSignal) => Promise<void>;
 
@@ -167,13 +168,40 @@ export function createOwnerLearningOpenAIProvider(options: {
             : [],
       );
       const redactionSecrets = () => [...observedSecrets];
+      const rawFetch: ProviderFetch = options.fetch ?? fetch;
+      let pendingDispatchIntent: OwnerLearningDispatchIntent | null = null;
+      let lastFlushedDispatchIntent: OwnerLearningDispatchIntent | null = null;
+      let lastDispatchedStatus: number | null = null;
+      const flushDispatchIntent = async (event: OwnerLearningDispatchIntent) => {
+        try {
+          await request.observer.onDispatchIntent(event);
+          lastFlushedDispatchIntent = event;
+        } catch (error) {
+          attemptPersistenceError = new OwnerLearningAttemptPersistenceError(
+            providerCapture(requestEvidence, responseCapture, redactionSecrets()),
+            error,
+          );
+          throw attemptPersistenceError;
+        }
+      };
+      const dispatchAwareRawFetch: ProviderFetch = async (input, init) => {
+        if (pendingDispatchIntent !== null) {
+          const event = pendingDispatchIntent;
+          pendingDispatchIntent = null;
+          await flushDispatchIntent(event);
+        }
+        lastDispatchedStatus = null;
+        const response = await rawFetch(input, init);
+        lastDispatchedStatus = response.status;
+        return response;
+      };
       const baseWireFetch: ProviderFetch = oidcConfig
         ? (createOpenAIOidcFetch(
             oidcConfig,
-            (options.fetch ?? fetch) as typeof fetch,
+            dispatchAwareRawFetch as typeof fetch,
             { onTokenUsed: (token) => { observedSecrets.add(token); } },
           ) as ProviderFetch)
-        : (options.fetch ?? fetch);
+        : dispatchAwareRawFetch;
       const resolvedModelId = request.modelId ?? OWNER_LEARNING_MODEL_ID;
       const resolvedServiceTier = request.serviceTier ?? "auto";
       const providerRequest = buildOwnerLearningProviderRequest(request);
@@ -184,7 +212,25 @@ export function createOwnerLearningOpenAIProvider(options: {
       let lastTerminalAttemptedTier: "flex" | "auto" | undefined =
         resolvedServiceTier === "flex" ? undefined : "auto";
       const evidenceFetch: ProviderFetch = async (input, init) => {
-        const response = await baseWireFetch(input, init);
+        let response: Response;
+        try {
+          response = await baseWireFetch(input, init);
+        } catch (error) {
+          if (attemptPersistenceError !== undefined) throw attemptPersistenceError;
+          if (lastDispatchedStatus === 401 && lastFlushedDispatchIntent !== null) {
+            const completedAtMs = (options.now?.() ?? new Date()).getTime();
+            const flushed = lastFlushedDispatchIntent;
+            lastFlushedDispatchIntent = null;
+            await durableObserver.onTerminalOutcome({
+              transportOrdinal: flushed.transportOrdinal,
+              attemptedTier: flushed.attemptedTier,
+              httpStatus: 401,
+              completedAtMs,
+              latencyMs: Math.max(0, completedAtMs - flushed.dispatchedAtMs),
+            });
+          }
+          throw error;
+        }
         const observedAt = (options.now?.() ?? new Date()).toISOString();
         const responseMetadata = {
           status: response.status,
@@ -254,17 +300,17 @@ export function createOwnerLearningOpenAIProvider(options: {
       };
       const durableObserver: FlexProcessingObserver = {
         async onDispatchIntent(event) {
-          try {
-            await request.observer.onDispatchIntent(event);
-          } catch (error) {
-            attemptPersistenceError = new OwnerLearningAttemptPersistenceError(
-              providerCapture(requestEvidence, responseCapture, redactionSecrets()),
-              error,
-            );
-            throw attemptPersistenceError;
-          }
+          // Defer persisting onDispatchIntent until immediately before the actual
+          // authenticated HTTP transmission inside dispatchAwareRawFetch so a
+          // failure or worker termination during WIF token acquisition never
+          // records an ambiguous dispatched attempt.
+          pendingDispatchIntent = event;
+          lastFlushedDispatchIntent = null;
+          lastDispatchedStatus = null;
         },
         async onTerminalOutcome(event) {
+          pendingDispatchIntent = null;
+          lastFlushedDispatchIntent = null;
           lastTerminalAttemptedTier = event.attemptedTier;
           try {
             await request.observer.onTerminalOutcome(event);

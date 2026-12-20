@@ -1,5 +1,6 @@
 import { beforeEach, expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
+import { resetAwsOidcTokenCacheForTests } from "@influence/engine/aws-oidc-auth";
 import { assignPlayerVoice, HOUSE_VOICE, type VoiceAssignment } from "@influence/engine/voice-catalog";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { setupTestDB } from "./test-utils.js";
@@ -1297,5 +1298,104 @@ test("mixed backfill finishes xAI clips when Google is deferred on 429, and flex
     setCloudJobTransportForTests(null);
     if (prevQueueUrl === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
     else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueueUrl;
+  }
+});
+
+test("pre-dispatch Gemini WIF audio auth failures do not trigger onDispatchStart or bill synthesis allowances", async () => {
+  const prevAud = process.env.GEMINI_WIF_AUDIENCE;
+  const prevProj = process.env.GEMINI_WIF_PROJECT_ID;
+  const prevAccess = process.env.AWS_ACCESS_KEY_ID;
+  const prevSecret = process.env.AWS_SECRET_ACCESS_KEY;
+  const prevFetch = globalThis.fetch;
+  process.env.GEMINI_WIF_AUDIENCE = "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/a";
+  process.env.GEMINI_WIF_PROJECT_ID = "proj-audio-test";
+  process.env.AWS_ACCESS_KEY_ID = "ASIATEST";
+  process.env.AWS_SECRET_ACCESS_KEY = "secret";
+  resetAwsOidcTokenCacheForTests();
+  try {
+    globalThis.fetch = Object.assign(
+      async () => new Response("<ErrorResponse><Error><Code>AccessDenied</Code></Error></ErrorResponse>", { status: 403 }),
+      { preconnect: prevFetch.preconnect },
+    );
+
+    const googleVoice = assignPlayerVoice("agent-auth-pre", "female", "google-sulafat");
+    const recipe = audioRecipe(
+      { momentId: "m-auth-1", speakerId: "player", text: "Hello world.", synthesisText: "Hello world.", context: "speech", eventSequence: 1, audiences: ["public"] },
+      googleVoice,
+    );
+    let dispatchStarted = false;
+    let synthFetchCalls = 0;
+    let caught: unknown;
+    try {
+      await generateGeminiAudio(recipe, undefined, {
+        geminiServiceTier: "flex",
+        onDispatchStart: () => { dispatchStarted = true; },
+        fetchImpl: (async () => {
+          synthFetchCalls += 1;
+          return new Response("{}", { status: 200 });
+        }) as unknown as typeof fetch,
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(dispatchStarted).toBe(false);
+    expect(synthFetchCalls).toBe(0);
+    expect(caught).toBeInstanceOf(AudioProviderFailure);
+    expect((caught as AudioProviderFailure).retryable).toBe(true);
+    expect((caught as AudioProviderFailure).dispatched).toBe(false);
+
+    // In runAudioTrack, a pre-dispatch auth failure leaves costMicrousd=0, billableCharacters=0, and clip pending for retry
+    const gameId = "audio-pre-dispatch-auth";
+    await db.insert(schema.games).values({ id: gameId, slug: gameId, gameKind: "influence", status: "completed", config: "{}" });
+    const voices = { house: HOUSE_VOICE, player: googleVoice };
+    const source: AudioSourceManifest = {
+      version: 1,
+      gameId,
+      throughEventSequence: 1,
+      lines: [
+        { momentId: "m-auth-1", speakerId: "player", text: "Hello world.", synthesisText: "Hello world.", context: "speech", eventSequence: 1, audiences: ["public"] },
+      ],
+    };
+    const [track] = await db.insert(schema.gameAudioTracks).values({
+      gameId,
+      mode: "backfill",
+      geminiDeliveryMode: "flex",
+      voices: await storeJson(voices),
+      manifest: await storeJson(source),
+      budgetUsd: 5,
+      throughEventSequence: 1,
+    }).returning();
+    const [clip] = await db.insert(schema.gameAudioClips).values({
+      trackId: track!.id,
+      momentId: "m-auth-1",
+      sourceHash: audioSourceHash(source.lines[0]!),
+      recipeHash: sha256StableJson(recipe),
+      recipe: await storeJson(recipe),
+    }).returning();
+
+    let calls = 0;
+    await runAudioTrack(db, async () => {
+      calls += 1;
+      if (calls === 1) {
+        throw new AudioProviderFailure("Gemini audio authentication failed before dispatch", true, { stage: "auth" }, { dispatched: false });
+      }
+      const mp3 = await transcodeAudioToMp3(synthWavBytes(), "audio/wav", 24000);
+      return { bytes: mp3, durationMs: 250, evidence: { provider: "google" } };
+    }, undefined, track!.id);
+
+    const attemptRows = await db.select().from(schema.gameAudioAttempts).where(eq(schema.gameAudioAttempts.clipId, clip!.id));
+    expect(attemptRows).toHaveLength(2);
+    const failedAuthAttempt = attemptRows.find((r) => r.status === "failed");
+    expect(failedAuthAttempt?.billableCharacters).toBe(0);
+    expect(failedAuthAttempt?.costMicrousd).toBe(0);
+    const [finalTrack] = await db.select().from(schema.gameAudioTracks).where(eq(schema.gameAudioTracks.id, track!.id));
+    expect(finalTrack?.status).toBe("ready");
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetAwsOidcTokenCacheForTests();
+    if (prevAud === undefined) delete process.env.GEMINI_WIF_AUDIENCE; else process.env.GEMINI_WIF_AUDIENCE = prevAud;
+    if (prevProj === undefined) delete process.env.GEMINI_WIF_PROJECT_ID; else process.env.GEMINI_WIF_PROJECT_ID = prevProj;
+    if (prevAccess === undefined) delete process.env.AWS_ACCESS_KEY_ID; else process.env.AWS_ACCESS_KEY_ID = prevAccess;
+    if (prevSecret === undefined) delete process.env.AWS_SECRET_ACCESS_KEY; else process.env.AWS_SECRET_ACCESS_KEY = prevSecret;
   }
 });

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import OpenAI from "openai";
 import type { FlexProcessingObserver } from "@influence/engine";
+import { resetAwsOidcTokenCacheForTests } from "@influence/engine/aws-oidc-auth";
 import {
   createOwnerLearningOpenAIProvider,
   decodeOwnerLearningProviderOutput,
@@ -734,5 +735,59 @@ describe("owner learning provider", () => {
       },
     })).rejects.toThrow("internal input budget invariant");
     expect(transmissionCount).toBe(1);
+  });
+
+  test("authenticates via WIF before persisting onDispatchIntent so pre-dispatch auth failures never record ambiguous dispatches", async () => {
+    const prevIdp = process.env.OPENAI_IDENTITY_PROVIDER_ID;
+    const prevSa = process.env.OPENAI_SERVICE_ACCOUNT_ID;
+    const prevAccess = process.env.AWS_ACCESS_KEY_ID;
+    const prevSecret = process.env.AWS_SECRET_ACCESS_KEY;
+    const prevFetch = globalThis.fetch;
+    process.env.OPENAI_IDENTITY_PROVIDER_ID = "idp_ol_test";
+    process.env.OPENAI_SERVICE_ACCOUNT_ID = "sa_ol_test";
+    process.env.AWS_ACCESS_KEY_ID = "ASIATEST";
+    process.env.AWS_SECRET_ACCESS_KEY = "secret";
+    resetAwsOidcTokenCacheForTests();
+    try {
+      globalThis.fetch = Object.assign(
+        async () => new Response("<ErrorResponse><Error><Code>AccessDenied</Code></Error></ErrorResponse>", { status: 403 }),
+        { preconnect: prevFetch.preconnect },
+      );
+      for (const tier of ["auto", "flex"] as const) {
+        let dispatchIntents = 0;
+        let rawCalls = 0;
+        const provider = createOwnerLearningOpenAIProvider({
+          fetch: async () => {
+            rawCalls += 1;
+            return new Response("{}", { status: 200 });
+          },
+          wait: async () => undefined,
+        });
+        await expect(provider.invoke({
+          input: { instructions: "Review.", games: [{ gameId: "game-1" }] },
+          responseSchema: { type: "object", additionalProperties: false },
+          serviceTier: tier,
+          observer: {
+            async onDispatchIntent() { dispatchIntents += 1; },
+            async onTerminalOutcome() {},
+          },
+          resumeTransport: {
+            flex429Count: 0,
+            nextTransportOrdinal: 1,
+            nextTier: tier,
+            initialBackoffMs: 0,
+          },
+        })).rejects.toThrow();
+        expect(dispatchIntents).toBe(0);
+        expect(rawCalls).toBe(0);
+      }
+    } finally {
+      globalThis.fetch = prevFetch;
+      resetAwsOidcTokenCacheForTests();
+      if (prevIdp === undefined) delete process.env.OPENAI_IDENTITY_PROVIDER_ID; else process.env.OPENAI_IDENTITY_PROVIDER_ID = prevIdp;
+      if (prevSa === undefined) delete process.env.OPENAI_SERVICE_ACCOUNT_ID; else process.env.OPENAI_SERVICE_ACCOUNT_ID = prevSa;
+      if (prevAccess === undefined) delete process.env.AWS_ACCESS_KEY_ID; else process.env.AWS_ACCESS_KEY_ID = prevAccess;
+      if (prevSecret === undefined) delete process.env.AWS_SECRET_ACCESS_KEY; else process.env.AWS_SECRET_ACCESS_KEY = prevSecret;
+    }
   });
 });

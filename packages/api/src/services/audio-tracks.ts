@@ -14,6 +14,7 @@ import { mapPayloadBatch, readJson, storeJson, storeBinary, readPayload } from "
 import { sha256StableJson } from "./stable-hash.js";
 import {
   audioCharacters,
+  audioProviderReportsDispatch,
   estimateAudioClipRetryBudgetUsd,
   estimateAudioClipUsd,
   estimateAudioLinesUsd,
@@ -1490,8 +1491,13 @@ export async function runAudioTrack(
             serviceTier: geminiTier,
           });
           signal?.throwIfAborted();
-          providerDispatched = true;
-          result = await provider(recipe, signal, geminiTier ? { geminiServiceTier: geminiTier } : undefined);
+          providerDispatched = !audioProviderReportsDispatch(provider);
+          result = await provider(recipe, signal, {
+            ...(geminiTier ? { geminiServiceTier: geminiTier } : {}),
+            onDispatchStart: () => {
+              providerDispatched = true;
+            },
+          });
         } catch (error) {
           stopHeartbeat();
           if (signal?.aborted) {
@@ -1533,6 +1539,10 @@ export async function runAudioTrack(
             error instanceof AudioProviderFailure
             && error.retryable
             && error.status === 429;
+          const isUnbilledPreDispatchAuth =
+            error instanceof AudioProviderFailure
+            && error.dispatched === false;
+          const isUnbilledFailure = isRateLimit429 || isUnbilledPreDispatchAuth;
           const canRetryRateLimit = isRateLimit429 && rateLimitRetries < maxRateLimitRetries;
           const canFallbackFlex429ToStandard =
             isRateLimit429
@@ -1552,13 +1562,13 @@ export async function runAudioTrack(
             await fence(tx, true);
             await tx.update(schema.gameAudioAttempts).set({
               status: "failed",
-              ...(isRateLimit429 ? { billableCharacters: 0 } : {}),
-              costMicrousd: isRateLimit429
+              ...(isUnbilledFailure ? { billableCharacters: 0 } : {}),
+              costMicrousd: isUnbilledFailure
                 ? 0
                 : estimateAudioAttemptCostMicrousd(characters, clipProvider, attemptTier),
               evidence,
             }).where(eq(schema.gameAudioAttempts.id, attemptId));
-            if (isRateLimit429) {
+            if (isUnbilledFailure) {
               await tx.update(tracks).set({
                 reservedCharacters: sql`GREATEST(0, ${tracks.reservedCharacters} - ${characters})`,
                 updatedAt: new Date(),

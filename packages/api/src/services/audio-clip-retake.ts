@@ -34,6 +34,7 @@ import {
 import { schema, type DrizzleDB } from "../db/index.js";
 import {
   audioCharacters,
+  audioProviderReportsDispatch,
   AudioProviderFailure,
   generateClipAudio,
   InvalidAudioArtifactError,
@@ -1212,11 +1213,16 @@ export async function runAudioClipRetakeJob(
         let result;
         try {
           signal?.throwIfAborted();
-          providerDispatched = true;
+          providerDispatched = !audioProviderReportsDispatch(provider);
           result = await provider(
             directedRecipe,
             signal,
-            attemptProvider === "gemini" ? { geminiServiceTier: attemptTier } : undefined,
+            {
+              ...(attemptProvider === "gemini" ? { geminiServiceTier: attemptTier } : {}),
+              onDispatchStart: () => {
+                providerDispatched = true;
+              },
+            },
           );
         } catch (error) {
           if (signal?.aborted) {
@@ -1259,6 +1265,8 @@ export async function runAudioClipRetakeJob(
           }
 
           const isUnbilled429 = error instanceof AudioProviderFailure && error.retryable && error.status === 429;
+          const isUnbilledFailure =
+            isUnbilled429 || (error instanceof AudioProviderFailure && error.dispatched === false);
           const canRetry = error instanceof AudioProviderFailure && error.retryable && attempt + 1 < MAX_RETAKE_ATTEMPTS_PER_CLIP;
           const failEvidence = await storeJson(
             error instanceof AudioProviderFailure
@@ -1273,8 +1281,8 @@ export async function runAudioClipRetakeJob(
               .update(attempts)
               .set({
                 status: "failed",
-                billableCharacters: isUnbilled429 ? 0 : characters,
-                costMicrousd: isUnbilled429
+                billableCharacters: isUnbilledFailure ? 0 : characters,
+                costMicrousd: isUnbilledFailure
                   ? 0
                   : estimateAudioAttemptCostMicrousd(characters, effectiveVoice.provider, attemptTier),
                 evidence: failEvidence,
