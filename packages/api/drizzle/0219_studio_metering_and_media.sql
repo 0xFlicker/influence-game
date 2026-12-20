@@ -3,6 +3,8 @@
 
 ALTER TABLE game_audio_attempts ADD COLUMN IF NOT EXISTS cost_microusd bigint;
 --> statement-breakpoint
+ALTER TABLE game_audio_attempts DROP CONSTRAINT IF EXISTS game_audio_attempts_cost_microusd_check;
+--> statement-breakpoint
 ALTER TABLE game_audio_attempts ADD CONSTRAINT game_audio_attempts_cost_microusd_check CHECK (cost_microusd IS NULL OR cost_microusd >= 0);
 --> statement-breakpoint
 ALTER TABLE game_audio_attempts ADD COLUMN IF NOT EXISTS provider text;
@@ -16,6 +18,8 @@ ALTER TABLE render_jobs ADD COLUMN IF NOT EXISTS finished_at timestamptz;
 --> statement-breakpoint
 ALTER TABLE render_jobs ADD COLUMN IF NOT EXISTS cost_microusd bigint;
 --> statement-breakpoint
+ALTER TABLE render_jobs DROP CONSTRAINT IF EXISTS render_jobs_cost_microusd_check;
+--> statement-breakpoint
 ALTER TABLE render_jobs ADD CONSTRAINT render_jobs_cost_microusd_check CHECK (cost_microusd IS NULL OR cost_microusd >= 0);
 --> statement-breakpoint
 
@@ -23,10 +27,14 @@ ALTER TABLE house_cut_jobs ADD COLUMN IF NOT EXISTS requested_by text;
 --> statement-breakpoint
 ALTER TABLE house_cut_jobs ADD COLUMN IF NOT EXISTS cost_microusd bigint;
 --> statement-breakpoint
+ALTER TABLE house_cut_jobs DROP CONSTRAINT IF EXISTS house_cut_jobs_cost_microusd_check;
+--> statement-breakpoint
 ALTER TABLE house_cut_jobs ADD CONSTRAINT house_cut_jobs_cost_microusd_check CHECK (cost_microusd IS NULL OR cost_microusd >= 0);
 --> statement-breakpoint
 
 ALTER TABLE visual_repair_jobs ADD COLUMN IF NOT EXISTS cost_microusd bigint;
+--> statement-breakpoint
+ALTER TABLE visual_repair_jobs DROP CONSTRAINT IF EXISTS visual_repair_jobs_cost_microusd_check;
 --> statement-breakpoint
 ALTER TABLE visual_repair_jobs ADD CONSTRAINT visual_repair_jobs_cost_microusd_check CHECK (cost_microusd IS NULL OR cost_microusd >= 0);
 --> statement-breakpoint
@@ -35,10 +43,14 @@ ALTER TABLE visual_repair_jobs ADD COLUMN IF NOT EXISTS auto_publish_verified bo
 
 ALTER TABLE game_audio_tracks ADD COLUMN IF NOT EXISTS coverage text NOT NULL DEFAULT 'full';
 --> statement-breakpoint
+ALTER TABLE game_audio_tracks DROP CONSTRAINT IF EXISTS audio_tracks_coverage_check;
+--> statement-breakpoint
 ALTER TABLE game_audio_tracks ADD CONSTRAINT audio_tracks_coverage_check CHECK (coverage IN ('full', 'partial'));
 --> statement-breakpoint
 
 ALTER TABLE game_audio_versions ADD COLUMN IF NOT EXISTS recipe_object jsonb;
+--> statement-breakpoint
+ALTER TABLE game_audio_versions DROP CONSTRAINT IF EXISTS payload_05d771d05ffb_check;
 --> statement-breakpoint
 ALTER TABLE game_audio_versions ADD CONSTRAINT payload_05d771d05ffb_check CHECK (recipe_object IS NULL OR ((
   jsonb_typeof(recipe_object) = 'object'
@@ -54,6 +66,8 @@ ALTER TABLE game_audio_versions ADD CONSTRAINT payload_05d771d05ffb_check CHECK 
 ALTER TABLE game_audio_versions ADD COLUMN IF NOT EXISTS direction_meta jsonb;
 --> statement-breakpoint
 ALTER TABLE game_audio_versions ADD COLUMN IF NOT EXISTS cost_microusd bigint;
+--> statement-breakpoint
+ALTER TABLE game_audio_versions DROP CONSTRAINT IF EXISTS game_audio_versions_cost_microusd_check;
 --> statement-breakpoint
 ALTER TABLE game_audio_versions ADD CONSTRAINT game_audio_versions_cost_microusd_check CHECK (cost_microusd IS NULL OR cost_microusd >= 0);
 --> statement-breakpoint
@@ -191,6 +205,8 @@ BEGIN
   RAISE EXCEPTION 'credit_ledger_entries is append-only';
 END;
 $$;
+--> statement-breakpoint
+DROP TRIGGER IF EXISTS credit_ledger_entries_append_only ON credit_ledger_entries;
 --> statement-breakpoint
 CREATE TRIGGER credit_ledger_entries_append_only
   BEFORE UPDATE OR DELETE ON credit_ledger_entries

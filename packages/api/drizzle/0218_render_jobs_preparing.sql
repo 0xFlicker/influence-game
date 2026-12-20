@@ -17,7 +17,9 @@ ALTER TABLE render_jobs ADD CONSTRAINT render_jobs_input_reference CHECK (input_
   AND jsonb_typeof(input_object->'storedByteLength') = 'number' AND (input_object->>'storedByteLength')::bigint >= 0
 ) IS TRUE));
 --> statement-breakpoint
-ALTER TABLE render_jobs ADD COLUMN prepare_input_object jsonb;
+ALTER TABLE render_jobs ADD COLUMN IF NOT EXISTS prepare_input_object jsonb;
+--> statement-breakpoint
+ALTER TABLE render_jobs DROP CONSTRAINT IF EXISTS render_jobs_prepare_input_reference;
 --> statement-breakpoint
 ALTER TABLE render_jobs ADD CONSTRAINT render_jobs_prepare_input_reference CHECK (prepare_input_object IS NULL OR ((
   jsonb_typeof(prepare_input_object) = 'object'
@@ -29,6 +31,8 @@ ALTER TABLE render_jobs ADD CONSTRAINT render_jobs_prepare_input_reference CHECK
   AND jsonb_typeof(prepare_input_object->'byteLength') = 'number' AND (prepare_input_object->>'byteLength')::bigint >= 0
   AND jsonb_typeof(prepare_input_object->'storedByteLength') = 'number' AND (prepare_input_object->>'storedByteLength')::bigint >= 0
 ) IS TRUE));
+--> statement-breakpoint
+ALTER TABLE render_jobs DROP CONSTRAINT IF EXISTS render_jobs_input_state_check;
 --> statement-breakpoint
 ALTER TABLE render_jobs ADD CONSTRAINT render_jobs_input_state_check CHECK (
   (state IN ('preparing','failed','cancelled') OR input_object IS NOT NULL)
