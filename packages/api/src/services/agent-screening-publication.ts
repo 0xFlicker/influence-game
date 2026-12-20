@@ -9,6 +9,7 @@ import { and, eq, isNull, not, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { loadPayloads } from "./payload-storage.js";
 import { decodeContentSnapshot } from "./agent-content-submissions.js";
+import { isReservedAgentProfileName } from "./agent-profile-names.js";
 import {
   ExpandedWaitingGameSetError,
   describeAgentMutationReceipt,
@@ -180,6 +181,29 @@ async function publishScreenedAgentOnce(db: DrizzleDB, revisionId: string) {
       ancestor = parent.parent;
     }
     const content = decodeContentSnapshot(revision.snapshot, profile);
+    if (isReservedAgentProfileName(content.name)) {
+      await tx
+        .update(schema.agentModerationReviews)
+        .set({ status: "superseded", version: review.version + 1 })
+        .where(eq(schema.agentModerationReviews.id, review.id));
+      await tx
+        .delete(schema.moderationClaims)
+        .where(eq(schema.moderationClaims.reviewId, review.id));
+      if (profile.contentRevisionId !== revisionId) {
+        await tx
+          .update(schema.agentScreenings)
+          .set({ failureCode: "publication_reserved_name" })
+          .where(eq(schema.agentScreenings.id, screening.id));
+      }
+      await tx
+        .update(schema.agentProfiles)
+        .set({
+          moderationVersion: profile.moderationVersion + 1,
+          updatedAt: new Date().toISOString(),
+        })
+        .where(eq(schema.agentProfiles.id, profile.id));
+      return;
+    }
     const [conflict] = await tx
       .select({ id: schema.agentProfiles.id })
       .from(schema.agentProfiles)

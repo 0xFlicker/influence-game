@@ -1,15 +1,22 @@
-import { and, eq, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
 import {
+  buildCompletedGameResultsSummary,
   canonicalFormatIdForSurface,
   isLaunchFormatId,
+  Phase,
+  resolveGameKernel,
+  retrospectiveProgress,
   type LaunchFormatId,
 } from "@influence/engine";
 import { gameHref } from "@influence/engine/game-links";
 import { isOrdinaryGameKind, type HouseGameKind } from "@influence/engine/game-availability";
+import { werewolfExecutionFinished } from "@influence/engine/werewolf";
+import { replayWerewolfForResults } from "@influence/engine/werewolf/results";
 import { schema, type DrizzleDB } from "../db/index.js";
 import type { GameStatus, TrackType } from "../db/schema.js";
 import { modelLabelFromConfig } from "../lib/model-label.js";
-import { getPersistedGameEventsByGameIds } from "./game-event-read-model.js";
+import { getPersistedGameEventsByGameIds, type PersistedGameEventsRead } from "./game-event-read-model.js";
+import { replayPersistedGameProjection } from "./game-projection-read-model.js";
 import {
   gameCreatedAtCursorSelectSql,
   gameCreatedAtSeekSql,
@@ -276,73 +283,158 @@ function decodeHouseCatalogCursor(
   return { createdAtTs: value.createdAtTs as string | null, id: value.id };
 }
 
+function resolveCanonicalCompletedInfluenceWinner(
+  game: Pick<HouseGame, "gameKernel">,
+  persistedEvents: PersistedGameEventsRead,
+): string | null {
+  if (persistedEvents.status !== "complete") return null;
+  const events = persistedEvents.events.map((entry) => entry.envelope);
+  const resolvedKernel = resolveGameKernel({ stored: game.gameKernel, events }).kernel;
+  const replayed = replayPersistedGameProjection(persistedEvents, {
+    collectRoundSnapshots: false,
+  });
+  if (replayed.status === "failed") return null;
+
+  const canonical = replayed.projection;
+  if (!canonical?.retrospectiveOutcomeSource) return null;
+
+  const enteredRetrospective =
+    Boolean(canonical.retrospective)
+    || events.some((event) => event.phase === Phase.RETROSPECTIVE);
+  const retrospective = retrospectiveProgress(
+    canonical.retrospectiveOutcomeSource,
+    canonical.retrospective,
+    canonical.playerOrder.length,
+    !enteredRetrospective,
+  );
+  if (
+    enteredRetrospective
+    && (retrospective.status !== "completed" || canonical.phase !== Phase.END)
+  ) {
+    return null;
+  }
+
+  try {
+    const summary = buildCompletedGameResultsSummary({
+      events,
+      eventLogStatus: persistedEvents.status,
+      projectionStatus: replayed.status,
+      gameKernel: resolvedKernel,
+      validatedReplay: replayed.roundReplay ?? undefined,
+    });
+    if (summary.availability.status === "unavailable") return null;
+    const winnerName = summary.summary.winner?.name?.trim();
+    return winnerName && winnerName.length > 0 ? winnerName : null;
+  } catch {
+    return null;
+  }
+}
+
 async function readProducerGameWinners(
   db: HouseReadDB,
   games: readonly HouseGame[],
+  preloadedInfluenceEvents?: ReadonlyMap<string, PersistedGameEventsRead>,
 ): Promise<Map<string, string | null>> {
   const winners = new Map<string, string | null>();
-  const completedInfluenceIds = games
-    .filter((game) => game.gameKind === "influence" && game.status === "completed")
-    .map((game) => game.id);
+  const completedInfluenceGames = games.filter(
+    (game) => game.gameKind === "influence" && game.status === "completed",
+  );
   const completedWerewolfIds = games
     .filter((game) => game.gameKind === "werewolf" && game.status === "completed")
     .map((game) => game.id);
 
-  if (completedInfluenceIds.length > 0) {
-    const resultRows = await db
-      .select({
-        gameId: schema.gameResults.gameId,
-        winnerPersona: schema.gamePlayers.persona,
-      })
-      .from(schema.gameResults)
-      .leftJoin(schema.gamePlayers, eq(schema.gameResults.winnerId, schema.gamePlayers.id))
-      .where(inArray(schema.gameResults.gameId, completedInfluenceIds));
+  if (completedInfluenceGames.length > 0) {
+    const missingPreloadedIds = completedInfluenceGames
+      .map((game) => game.id)
+      .filter((id) => !preloadedInfluenceEvents?.has(id));
+    const fetchedEvents =
+      missingPreloadedIds.length > 0
+        ? await getPersistedGameEventsByGameIds(db, missingPreloadedIds)
+        : null;
 
-    for (const row of resultRows) {
-      if (!row.winnerPersona) continue;
-      const persona = parseJsonObjectConfig(row.winnerPersona);
-      if (typeof persona?.name === "string" && persona.name.trim().length > 0) {
-        winners.set(row.gameId, persona.name.trim());
+    const legacyInfluenceIds: string[] = [];
+    for (const game of completedInfluenceGames) {
+      const persisted = preloadedInfluenceEvents?.get(game.id) ?? fetchedEvents?.get(game.id);
+      if (!persisted || persisted.status === "empty") {
+        // Only genuinely absent pre-event-log games may fall back to legacy game_results.
+        legacyInfluenceIds.push(game.id);
+        continue;
       }
+      // Invalid or corrupt canonical event logs must never fall back to legacy game_results.
+      if (persisted.status === "invalid") {
+        winners.set(game.id, null);
+        continue;
+      }
+      winners.set(game.id, resolveCanonicalCompletedInfluenceWinner(game, persisted));
     }
 
-    const missingInfluenceIds = completedInfluenceIds.filter((id) => !winners.has(id));
-    if (missingInfluenceIds.length > 0) {
-      const summaryRows = await db
+    if (legacyInfluenceIds.length > 0) {
+      const resultRows = await db
         .select({
-          gameId: schema.gameWatchStateSummaries.gameId,
-          winnerName: schema.gameWatchStateSummaries.winnerName,
+          gameId: schema.gameResults.gameId,
+          winnerPersona: schema.gamePlayers.persona,
         })
-        .from(schema.gameWatchStateSummaries)
-        .where(inArray(schema.gameWatchStateSummaries.gameId, missingInfluenceIds));
-      for (const row of summaryRows) {
-        if (typeof row.winnerName === "string" && row.winnerName.trim().length > 0) {
-          winners.set(row.gameId, row.winnerName.trim());
+        .from(schema.gameResults)
+        .leftJoin(schema.gamePlayers, eq(schema.gameResults.winnerId, schema.gamePlayers.id))
+        .where(inArray(schema.gameResults.gameId, legacyInfluenceIds));
+
+      for (const row of resultRows) {
+        if (!row.winnerPersona) continue;
+        const persona = parseJsonObjectConfig(row.winnerPersona);
+        if (typeof persona?.name === "string" && persona.name.trim().length > 0) {
+          winners.set(row.gameId, persona.name.trim());
         }
       }
     }
   }
 
   if (completedWerewolfIds.length > 0) {
-    const completedRows = await db
+    const werewolfRows = await db
       .select({
         gameId: schema.werewolfEvents.gameId,
+        sequence: schema.werewolfEvents.sequence,
         event: schema.werewolfEvents.event,
       })
       .from(schema.werewolfEvents)
-      .where(
-        and(
-          inArray(schema.werewolfEvents.gameId, completedWerewolfIds),
-          sql`${schema.werewolfEvents.event}->>'type' = 'werewolf.completed'`,
-        ),
-      );
-    for (const row of completedRows) {
-      if (
-        row.event?.type === "werewolf.completed" &&
-        typeof row.event.payload?.faction === "string" &&
-        row.event.payload.faction.trim().length > 0
-      ) {
-        winners.set(row.gameId, row.event.payload.faction.trim());
+      .where(inArray(schema.werewolfEvents.gameId, completedWerewolfIds))
+      .orderBy(asc(schema.werewolfEvents.gameId), asc(schema.werewolfEvents.sequence));
+
+    const rowsByGame = new Map<
+      string,
+      Array<{ sequence: number; event: typeof schema.werewolfEvents.$inferSelect["event"] }>
+    >();
+    for (const row of werewolfRows) {
+      let list = rowsByGame.get(row.gameId);
+      if (!list) {
+        list = [];
+        rowsByGame.set(row.gameId, list);
+      }
+      list.push({ sequence: row.sequence, event: row.event });
+    }
+
+    for (const gameId of completedWerewolfIds) {
+      const rows = rowsByGame.get(gameId);
+      if (!rows || rows.length === 0) continue;
+      try {
+        const events = new Array<typeof schema.werewolfEvents.$inferSelect["event"]>(rows.length);
+        for (let i = 0; i < rows.length; i++) {
+          const row = rows[i]!;
+          if (row.event.gameId !== gameId || row.sequence !== row.event.sequence) {
+            throw new Error("Stored Werewolf event identity mismatch");
+          }
+          events[i] = row.event;
+        }
+        const projected = replayWerewolfForResults(events, { kind: "availability" });
+        const state = projected?.state ?? null;
+        if (!state?.outcome || !werewolfExecutionFinished(state) || !projected?.source) {
+          continue;
+        }
+        const faction = state.outcome.faction?.trim();
+        if (faction) {
+          winners.set(gameId, faction);
+        }
+      } catch {
+        // Corrupt or invalid Werewolf event log yields winner: null.
       }
     }
   }
@@ -701,16 +793,36 @@ export async function listHouseGames(
       game.gameKernel !== "classic" &&
       !selectedManifests.has(game.id),
   );
-  const [titles, winners, resolvedFinalManifests] = await Promise.all([
-    readHouseGameTitles(db, selectedIds),
+  const completedInfluenceSelected =
     collection === "producer"
-      ? readProducerGameWinners(db, selected)
-      : Promise.resolve(null),
-    resolveBatchInfluenceFormatManifests(db, uncachedSelected),
+      ? selected.filter((game) => game.gameKind === "influence" && game.status === "completed")
+      : [];
+  const influenceEventIds = [
+    ...new Set([
+      ...uncachedSelected.map((game) => game.id),
+      ...completedInfluenceSelected.map((game) => game.id),
+    ]),
+  ];
+  const [titles, persistedInfluenceEvents] = await Promise.all([
+    readHouseGameTitles(db, selectedIds),
+    influenceEventIds.length > 0
+      ? getPersistedGameEventsByGameIds(db, influenceEventIds)
+      : Promise.resolve(new Map<string, PersistedGameEventsRead>()),
   ]);
-  for (const [gameId, manifest] of resolvedFinalManifests) {
-    selectedManifests.set(gameId, manifest);
+  for (const game of uncachedSelected) {
+    selectedManifests.set(
+      game.id,
+      resolveInfluenceKernelAndFormatManifest({
+        storedGameKernel: game.gameKernel,
+        parsedConfig: parseJsonObjectConfig(game.config),
+        persistedEvents: persistedInfluenceEvents.get(game.id),
+      }).formatManifest,
+    );
   }
+  const winners =
+    collection === "producer"
+      ? await readProducerGameWinners(db, selected, persistedInfluenceEvents)
+      : null;
 
   const games: HouseCatalogGame[] = selected.map((game) => {
     const parsedConfig = parseJsonObjectConfig(game.config);

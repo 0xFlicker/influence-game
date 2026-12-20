@@ -1139,4 +1139,173 @@ describe("P0-5: producer scope parity on hidden games", () => {
     ]);
     expect(page2.nextCursor).toBeNull();
   });
+
+  test("producer list_games resolves completed winners from validated canonical authority and never falls back to stale game_results on invalid history", async () => {
+    const db = await setupTestDB();
+    const producerId = randomUUID();
+    await db.insert(schema.users).values({ id: producerId, handle: "canonicalwinnerprod" });
+
+    // 1. Completed Influence game with valid canonical events (canonical winner = "Atlas")
+    //    AND a stale legacy game_results row pointing to a DIFFERENT winner ("Stale Legacy")
+    //    AND a stale game_watch_state_summaries row pointing to another winner ("Stale Summary").
+    const canonicalGameId = "g-canonical-winner";
+    const corruptGameId = "g-corrupt-canonical";
+    const legacyGameId = "g-legacy-no-events";
+    const corruptWolfId = "g-corrupt-werewolf";
+
+    await db.insert(schema.games).values([
+      {
+        id: canonicalGameId,
+        slug: "canonical-winner-game",
+        gameKind: "influence",
+        gameKernel: "format",
+        status: "completed",
+        createdAt: "2026-09-04T10:00:00.000Z",
+        startedAt: "2026-09-04T10:01:00.000Z",
+        endedAt: "2026-09-04T10:30:00.000Z",
+        config: JSON.stringify({ ...DEFAULT_MODEL_CONFIG, visibility: "public" }),
+        createdById: producerId,
+      },
+      {
+        id: corruptGameId,
+        slug: "corrupt-canonical-game",
+        gameKind: "influence",
+        gameKernel: "format",
+        status: "completed",
+        createdAt: "2026-09-03T10:00:00.000Z",
+        startedAt: "2026-09-03T10:01:00.000Z",
+        endedAt: "2026-09-03T10:30:00.000Z",
+        config: JSON.stringify({ ...DEFAULT_MODEL_CONFIG, visibility: "public" }),
+        createdById: producerId,
+      },
+      {
+        id: legacyGameId,
+        slug: "legacy-no-events-game",
+        gameKind: "influence",
+        gameKernel: "classic",
+        status: "completed",
+        createdAt: "2026-09-02T10:00:00.000Z",
+        startedAt: "2026-09-02T10:01:00.000Z",
+        endedAt: "2026-09-02T10:30:00.000Z",
+        config: JSON.stringify({ ...DEFAULT_MODEL_CONFIG, visibility: "public" }),
+        createdById: producerId,
+      },
+      {
+        id: corruptWolfId,
+        slug: "corrupt-werewolf-game",
+        gameKind: "werewolf",
+        status: "completed",
+        createdAt: "2026-09-01T10:00:00.000Z",
+        startedAt: "2026-09-01T10:01:00.000Z",
+        endedAt: "2026-09-01T10:30:00.000Z",
+        config: JSON.stringify({ ...DEFAULT_MODEL_CONFIG, visibility: "public" }),
+        createdById: producerId,
+      },
+    ]);
+
+    // Seed valid canonical events for canonicalGameId (winner: "Atlas")
+    const canonicalOwner = await insertOwner(db, canonicalGameId);
+    const canonicalEvents = createCompletedCanonicalEventFixture(canonicalGameId);
+    await insertCanonicalEventRows(db, canonicalGameId, canonicalOwner, canonicalEvents);
+
+    // Seed stale game_results + stale watch summary on canonicalGameId
+    const stalePlayerId = randomUUID();
+    await db.insert(schema.gamePlayers).values({
+      id: stalePlayerId,
+      gameId: canonicalGameId,
+      persona: JSON.stringify({ name: "Stale Legacy" }),
+      agentConfig: "{}",
+    });
+    await db.insert(schema.gameResults).values({
+      id: randomUUID(),
+      gameId: canonicalGameId,
+      winnerId: stalePlayerId,
+      roundsPlayed: 4,
+      tokenUsage: "{}",
+    });
+    await db.insert(schema.gameWatchStateSummaries).values({
+      gameId: canonicalGameId,
+      slug: "canonical-winner-game",
+      status: "completed",
+      source: "durable_projection",
+      currentRound: 4,
+      currentPhase: "END",
+      totalPlayers: 4,
+      alivePlayers: 1,
+      eliminatedPlayers: 3,
+      winnerName: "Stale Summary",
+      updatedAt: "2026-09-04T10:31:00.000Z",
+    });
+
+    // Seed corrupt canonical event log (tampered eventHash) + legacy game_results on corruptGameId
+    const corruptOwner = await insertOwner(db, corruptGameId);
+    const corruptEvents = createCompletedCanonicalEventFixture(corruptGameId);
+    await insertCanonicalEventRows(db, corruptGameId, corruptOwner, corruptEvents);
+    await db
+      .update(schema.gameEvents)
+      .set({ eventHash: "0".repeat(64) })
+      .where(and(eq(schema.gameEvents.gameId, corruptGameId), eq(schema.gameEvents.sequence, 1)));
+
+    const corruptLegacyWinnerId = randomUUID();
+    await db.insert(schema.gamePlayers).values({
+      id: corruptLegacyWinnerId,
+      gameId: corruptGameId,
+      persona: JSON.stringify({ name: "Corrupt Fallback" }),
+      agentConfig: "{}",
+    });
+    await db.insert(schema.gameResults).values({
+      id: randomUUID(),
+      gameId: corruptGameId,
+      winnerId: corruptLegacyWinnerId,
+      roundsPlayed: 4,
+      tokenUsage: "{}",
+    });
+
+    // Seed legacy completed Influence game with ZERO canonical events + valid game_results
+    const legacyWinnerId = randomUUID();
+    await db.insert(schema.gamePlayers).values({
+      id: legacyWinnerId,
+      gameId: legacyGameId,
+      persona: JSON.stringify({ name: "Legacy Champion" }),
+      agentConfig: "{}",
+    });
+    await db.insert(schema.gameResults).values({
+      id: randomUUID(),
+      gameId: legacyGameId,
+      winnerId: legacyWinnerId,
+      roundsPlayed: 5,
+      tokenUsage: "{}",
+    });
+
+    // Seed corrupt Werewolf game: only a bare werewolf.completed event without valid history
+    const wolfFixture = await completedWerewolfResultsFixture("wolves", corruptWolfId);
+    const bareWolfCompleted = wolfFixture.find((event) => event.type === "werewolf.completed");
+    if (!bareWolfCompleted) throw new Error("Missing werewolf.completed fixture");
+    await db.insert(schema.werewolfEvents).values({
+      gameId: corruptWolfId,
+      sequence: bareWolfCompleted.sequence,
+      event: bareWolfCompleted,
+    });
+
+    const listed = await listHouseGames(
+      db,
+      { collection: "producer", limit: 20 },
+      { userId: producerId, producer: true },
+    );
+    houseContent("list_games", listed);
+    const byId = new Map(listed.games.map((g) => [g.id, g]));
+
+    expect(byId.get(canonicalGameId)?.winner).toBe("Atlas");
+    expect(byId.get(corruptGameId)?.winner).toBeNull();
+    expect(byId.get(legacyGameId)?.winner).toBe("Legacy Champion");
+    expect(byId.get(corruptWolfId)?.winner).toBeNull();
+
+    // Verify exact parity with exportProducerEvalDataset
+    const exported = await exportProducerEvalDataset(db, { limit: 20 });
+    const exportedById = new Map(exported.games.map((g) => [g.id, g]));
+    expect(exportedById.get(canonicalGameId)?.winner?.name).toBe("Atlas");
+    expect(exportedById.get(corruptGameId)?.winner).toBeNull();
+    expect(exportedById.get(legacyGameId)?.winner?.name).toBe("Legacy Champion");
+    expect(exportedById.get(corruptWolfId)?.winner).toBeNull();
+  });
 });
