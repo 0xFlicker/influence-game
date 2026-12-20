@@ -73,6 +73,12 @@ export function validateIsolatedTestDatabaseBaseUrl(rawUrl: string): URL {
   if (!/^[a-zA-Z0-9_]+_test$/.test(databaseName)) {
     throw new Error("TEST_DATABASE_URL must name a disposable database ending in _test");
   }
+  for (const key of url.searchParams.keys()) {
+    const normalized = key.toLowerCase();
+    if (normalized === "database" || normalized === "dbname" || normalized === "host") {
+      throw new Error(`TEST_DATABASE_URL must not override connection target via query parameter '${key}'`);
+    }
+  }
 
   return url;
 }

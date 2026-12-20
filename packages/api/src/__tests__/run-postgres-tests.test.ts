@@ -76,6 +76,12 @@ describe("PostgreSQL test runner library", () => {
     expect(() =>
       validateIsolatedTestDatabaseBaseUrl("postgresql://influence:influence@127.0.0.1:54320/influence_dev"),
     ).toThrow(/_test/);
+    expect(() =>
+      validateIsolatedTestDatabaseBaseUrl("postgresql://influence:influence@127.0.0.1:54320/influence_test?database=influence_dev"),
+    ).toThrow(/query parameter/);
+    expect(() =>
+      validateIsolatedTestDatabaseBaseUrl("postgresql://influence:influence@127.0.0.1:54320/influence_test?host=db.example.com"),
+    ).toThrow(/query parameter/);
     expect(
       validateIsolatedTestDatabaseBaseUrl("postgresql://influence:influence@127.0.0.1:54320/influence_test").hostname,
     ).toBe("127.0.0.1");
