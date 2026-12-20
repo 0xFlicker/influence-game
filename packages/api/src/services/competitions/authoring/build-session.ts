@@ -1,7 +1,8 @@
 import { ProviderAttemptError } from "@influence/engine";
 import { eq } from "drizzle-orm";
 import type { DrizzleDB } from "../../../db";
-import { storeJson, type StoredPayload } from "../../payload-storage";
+import { readJson, storeJson, type StoredPayload } from "../../payload-storage";
+import { canonicalDraftDigest } from "./author-contract";
 import { assertCompetitionOperator } from "../../puzzler/access";
 import { buildCharge, dispatchAuthorStep, isBuilderModelAvailable, type DispatchAuthorTask } from "./build-provider";
 import { appendBuildActivity, readBuildRuntime, resolveEffectiveBudgetUsd } from "./build-runtime";
@@ -281,10 +282,13 @@ export function buildSession(db: DrizzleDB, claimed: BuildRow, state: State, sig
                 formatPendingRepair?.(value)?.trim()
                 || `The ${phase} review requested repairs before passing.`
               ).slice(0, 1600);
+              const canonicalDraft = progress.draft
+                ? canonicalDraftDigest(await readJson(progress.draft))
+                : "";
               progress.criticPendingRepair = {
                 ...progress.criticPendingRepair,
                 [counterKey]: {
-                  draftSha256: progress.draft?.sha256 ?? "",
+                  draftSha256: canonicalDraft,
                   diagnostic: repairDiagnostic,
                 },
               };

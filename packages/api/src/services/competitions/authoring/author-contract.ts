@@ -17,6 +17,20 @@ export interface AuthorBrief {
   backgroundId: CompetitionBackgroundId;
 }
 export type SourceDraft = Pick<PortablePackage, "entries" | "sourceFiles">;
+
+/** Canonical content digest of a draft, invariant to entry key order and sourceFiles array order. */
+export function canonicalDraftDigest(draft: SourceDraft): string {
+  return canonicalDigest({
+    entries: {
+      rules: draft.entries.rules,
+      context: draft.entries.context,
+      presentation: draft.entries.presentation,
+    },
+    sourceFiles: [...draft.sourceFiles]
+      .map(file => ({ path: file.path, content: file.content }))
+      .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)),
+  });
+}
 export interface AuthorTask {
   phase: "design" | "audit";
   system: string;

@@ -6,6 +6,7 @@ import { PuzzlerError } from "../../puzzler/journal";
 import { decodePuzzlerRequest } from "../../puzzler/operations";
 import { schedulePuzzlerJob } from "../../cloud-job-dispatcher";
 import { readJson, readPayload, storeJson } from "../../payload-storage";
+import { canonicalDraftDigest } from "./author-contract";
 import {
   BUILD_REASONING_EFFORTS, eligibleBuilderModels, type BuildReasoningEffort,
 } from "./build-provider";
@@ -332,22 +333,22 @@ export async function applyBuildControl(db: DrizzleDB, ownerId: string, id: stri
   if (progress.authoringPhase === "visual_critic") progress.authoringPhase = "rendering";
   if (isRendering && progress.criticStatus?.visual === "needs_action") {
     progress.criticStatus.visual = "routed_to_repair";
-    if (!progress.criticPendingRepair?.visual && progress.draft?.sha256) {
+    if (!progress.criticPendingRepair?.visual && progress.draft) {
       progress.criticPendingRepair = {
         ...progress.criticPendingRepair,
         visual: {
-          draftSha256: progress.draft.sha256,
+          draftSha256: canonicalDraftDigest(await readJson(progress.draft)),
           diagnostic: (progress.diagnostic ?? "The visual_critic review requested repairs before passing.").slice(0, 1600),
         },
       };
     }
   } else if (!isRendering && progress.criticStatus?.engine === "needs_action") {
     progress.criticStatus.engine = "routed_to_repair";
-    if (!progress.criticPendingRepair?.engine && progress.draft?.sha256) {
+    if (!progress.criticPendingRepair?.engine && progress.draft) {
       progress.criticPendingRepair = {
         ...progress.criticPendingRepair,
         engine: {
-          draftSha256: progress.draft.sha256,
+          draftSha256: canonicalDraftDigest(await readJson(progress.draft)),
           diagnostic: (progress.diagnostic ?? "The engine_critic review requested repairs before passing.").slice(0, 1600),
         },
       };

@@ -18,7 +18,7 @@ import { counterDraft } from "../../../competition-authoring/workbench/test-coun
 import { previewSource } from "../../../competition-authoring/preview/cli";
 import { resolveSceneBackground } from "../../puzzler/presentation-assets";
 import { parsePortablePackage, verifyPortableDependencies } from "../portable-package";
-import { packAuthorDraft, type AuthorBrief, type SourceDraft } from "./author-contract";
+import { canonicalDraftDigest, packAuthorDraft, type AuthorBrief, type SourceDraft } from "./author-contract";
 import { defaultBuilderModels, isEligibleOpenAiSixPlusModelId } from "./build-provider";
 import type { CriticOutcome } from "./build-session";
 import {
@@ -949,6 +949,75 @@ test("runBoundedCritic retries malformed responses, reconciles interrupted recov
     // Modified presenter draft clears the pending rejection.
     progress.draft = { sha256: "sha-fixed-presenter" };
     expect(pendingCriticRepair("visual_critic", progress)).toBeNull();
+  }
+
+  // 14) F-001: Resubmitting an equivalent SourceDraft with reordered entries keys and reordered sourceFiles
+  // produces a different raw JSON hash, yet MUST share canonicalDraftDigest and stay blocked on both Gate 1 and Gate 2.
+  {
+    const draftA: SourceDraft = {
+      entries: { rules: "source/rules.ts", context: "source/context.ts", presentation: "source/presentation.ts" },
+      sourceFiles: [
+        { path: "source/rules.ts", content: "export const rules = 1;" },
+        { path: "source/context.ts", content: "export const context = 1;" },
+        { path: "source/presentation.ts", content: "export const view = 1;" },
+      ],
+    };
+    const draftBReordered: SourceDraft = {
+      entries: { presentation: "source/presentation.ts", rules: "source/rules.ts", context: "source/context.ts" },
+      sourceFiles: [
+        { path: "source/presentation.ts", content: "export const view = 1;" },
+        { path: "source/context.ts", content: "export const context = 1;" },
+        { path: "source/rules.ts", content: "export const rules = 1;" },
+      ],
+    };
+    const draftCModified: SourceDraft = {
+      ...draftBReordered,
+      sourceFiles: draftBReordered.sourceFiles.map(file =>
+        file.path === "source/rules.ts" ? { ...file, content: "export const rules = 2;" } : file,
+      ),
+    };
+    expect(JSON.stringify(draftA)).not.toBe(JSON.stringify(draftBReordered));
+    const canonicalA = canonicalDraftDigest(draftA);
+    const canonicalB = canonicalDraftDigest(draftBReordered);
+    const canonicalC = canonicalDraftDigest(draftCModified);
+    expect(canonicalA).toBe(canonicalB);
+    expect(canonicalC).not.toBe(canonicalA);
+
+    const engineProgress = {
+      authoringPhase: "engine_critic" as const,
+      calls: { implement: 2 },
+      criticCalls: { engine: 2, visual: 0, render: 0 },
+      criticStatus: { engine: "needs_action" as const },
+      draft: { sha256: "storage-sha-a" },
+    };
+    routeEngineCriticRejection(engineProgress, 3, "Fix engine bug", canonicalA);
+    // Reordered equivalent draft has a different storage sha256, but same canonical digest -> MUST stay blocked!
+    engineProgress.draft = { sha256: "storage-sha-b-reordered" };
+    const session: BoundedCriticSession = {
+      current: () => ({ stage: "checking" }),
+      critique: async () => ({ status: "skipped_budget" }),
+      stop: async () => {},
+    };
+    expect(
+      await runBoundedCritic(session, "engine_critic", 2, engineProgress, dummyTask, decode, classify, signal, undefined, canonicalB),
+    ).toEqual({ kind: "pending_repair", diagnostic: "Fix engine bug" });
+    // Genuinely modified draft clears the pending repair and passes!
+    engineProgress.draft = { sha256: "storage-sha-c-modified" };
+    expect(
+      await runBoundedCritic(session, "engine_critic", 2, engineProgress, dummyTask, decode, classify, signal, undefined, canonicalC),
+    ).toEqual({ kind: "passed_prior" });
+
+    const visualProgress = {
+      authoringPhase: "visual_critic" as const,
+      criticCalls: { engine: 0, visual: 2, render: MAX_RENDER_ATTEMPTS },
+      criticStatus: { visual: "needs_action" as const },
+      draft: { sha256: "storage-sha-a" },
+    };
+    expect(routeVisualCriticRejection(visualProgress, "Fix layout bug", canonicalA)).toBe("needs_revision");
+    visualProgress.draft = { sha256: "storage-sha-b-reordered" };
+    expect(pendingCriticRepair("visual_critic", visualProgress, canonicalB)).toBe("Fix layout bug");
+    visualProgress.draft = { sha256: "storage-sha-c-modified" };
+    expect(pendingCriticRepair("visual_critic", visualProgress, canonicalC)).toBeNull();
   }
 });
 

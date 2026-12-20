@@ -225,7 +225,8 @@ export function StudioAudioRetakeCard({
   const isInspectedSpeakable = Boolean(moment && inspectedIdentity);
   const momentId = moment?.id ?? null;
   const momentKey = momentId ? `${momentId}:${audience ?? ""}` : null;
-  const contextKey = `${gameId}:${momentKey ?? ""}:${isBatchMode ? "batch" : "single"}`;
+  const batchTargetKey = isBatchMode ? [...speakableBatchIds].sort().join("\u001f") : "";
+  const contextKey = `${gameId}:${audience ?? ""}:${momentId ?? ""}:${isBatchMode ? `batch:${batchTargetKey}` : "single"}`;
 
   const takesUrl = momentId
     ? `${root}/audio/clips/${encodeURIComponent(momentId)}/takes${audience ? `?audience=${encodeURIComponent(audience)}` : ""}`

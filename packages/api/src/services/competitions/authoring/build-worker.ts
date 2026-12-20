@@ -16,7 +16,7 @@ import { prepareCompetitionImages } from "../package-build";
 import { parsePortablePackage } from "../portable-package";
 import { competitionFixtureBindings, CompetitionFixtureFailure, runCompetitionFixtures } from "../qualification/fixture-runner";
 import { prepareRulesCheck, saveRulesCheck } from "../qualification/version-checks";
-import { auditTask, decodeReview, decodeDesign, designTask, packAuthorDraft } from "./author-contract";
+import { auditTask, canonicalDraftDigest, decodeReview, decodeDesign, designTask, packAuthorDraft } from "./author-contract";
 import { eligibleBuilderModels, inferBuildSessionTitle, pickSessionNamingModel } from "./build-provider";
 import { appendBuildActivity, readBuildRuntime, resolveEffectiveBudgetUsd, upsertBuildRuntime } from "./build-runtime";
 import { buildSession, type BuildSession, type CriticOutcome } from "./build-session";
@@ -131,21 +131,29 @@ export function pendingCriticRepair(
     draft?: { sha256?: string };
     diagnostic?: string;
   },
+  currentCanonicalDraftDigest?: string,
 ): string | null {
   const counterKey = phase === "engine_critic" ? "engine" : "visual";
   const status = progress.criticStatus?.[counterKey];
   const pending = progress.criticPendingRepair?.[counterKey];
-  const currentDraftSha = progress.draft?.sha256;
+  const currentStorageSha = progress.draft?.sha256;
+  const hasAnyCurrentDigest = Boolean(currentCanonicalDraftDigest || currentStorageSha);
+  const matchesCurrentDraft = (storedDigest: string): boolean => {
+    if (!storedDigest) return false;
+    if (currentCanonicalDraftDigest && storedDigest === currentCanonicalDraftDigest) return true;
+    if (currentStorageSha && storedDigest === currentStorageSha) return true;
+    return false;
+  };
   if (pending) {
     if (status === "needs_action") {
-      if (!pending.draftSha256 || !currentDraftSha || pending.draftSha256 === currentDraftSha) {
+      if (!pending.draftSha256 || !hasAnyCurrentDigest || matchesCurrentDraft(pending.draftSha256)) {
         return pending.diagnostic || progress.diagnostic || `The ${phase} review requested repairs before passing.`;
       }
       return null;
     }
-    // Keep the rejected draft digest sticky across routed_to_repair / continueBuild so
-    // resubmitting the exact same rejected draft cannot bypass an exhausted critic gate.
-    if (status === "routed_to_repair" && pending.draftSha256 && currentDraftSha && pending.draftSha256 === currentDraftSha) {
+    // Keep the rejected draft identity sticky across routed_to_repair / continueBuild so
+    // resubmitting unchanged or re-serialized source cannot bypass an exhausted critic gate.
+    if (status === "routed_to_repair" && pending.draftSha256 && matchesCurrentDraft(pending.draftSha256)) {
       return pending.diagnostic || progress.diagnostic || `The ${phase} review requested repairs before passing.`;
     }
     return null;
@@ -170,15 +178,17 @@ export function routeEngineCriticRejection(
   },
   maxBuildAttempts: number,
   message: string,
+  currentCanonicalDraftDigest?: string,
 ): "authoring" | "needs_revision" {
   const trimmed = message.slice(0, 1600);
   progress.authoringPhase = "engine";
   progress.diagnostic = trimmed;
   progress.criticStatus = { ...progress.criticStatus, engine: "routed_to_repair" };
-  if (progress.draft?.sha256) {
+  const draftIdentity = currentCanonicalDraftDigest || progress.draft?.sha256;
+  if (draftIdentity) {
     progress.criticPendingRepair = {
       ...progress.criticPendingRepair,
-      engine: { draftSha256: progress.draft.sha256, diagnostic: trimmed },
+      engine: { draftSha256: draftIdentity, diagnostic: trimmed },
     };
   } else if (progress.criticPendingRepair) {
     delete progress.criticPendingRepair.engine;
@@ -197,15 +207,17 @@ export function routeVisualCriticRejection(
     diagnostic?: string;
   },
   message: string,
+  currentCanonicalDraftDigest?: string,
 ): "authoring" | "needs_revision" {
   const trimmed = message.slice(0, 1600);
   progress.authoringPhase = "rendering";
   progress.diagnostic = trimmed;
   progress.criticStatus = { ...progress.criticStatus, visual: "routed_to_repair" };
-  if (progress.draft?.sha256) {
+  const draftIdentity = currentCanonicalDraftDigest || progress.draft?.sha256;
+  if (draftIdentity) {
     progress.criticPendingRepair = {
       ...progress.criticPendingRepair,
-      visual: { draftSha256: progress.draft.sha256, diagnostic: trimmed },
+      visual: { draftSha256: draftIdentity, diagnostic: trimmed },
     };
   } else if (progress.criticPendingRepair) {
     delete progress.criticPendingRepair.visual;
@@ -238,6 +250,7 @@ export async function runBoundedCritic<T>(
   classify: (value: T) => Extract<CriticGateStatus, "approved" | "needs_action">,
   signal: AbortSignal,
   formatPendingRepair?: (value: T) => string | undefined,
+  currentCanonicalDraftDigest?: string,
 ): Promise<
   | { kind: "usable"; value: T }
   | { kind: "pending_repair"; diagnostic: string }
@@ -246,7 +259,7 @@ export async function runBoundedCritic<T>(
   | { kind: "stopped" }
 > {
   const counterKey = phase === "engine_critic" ? "engine" : "visual";
-  const pendingDiagnostic = pendingCriticRepair(phase, progress);
+  const pendingDiagnostic = pendingCriticRepair(phase, progress, currentCanonicalDraftDigest);
   if (pendingDiagnostic !== null) {
     return { kind: "pending_repair", diagnostic: pendingDiagnostic };
   }
@@ -391,7 +404,8 @@ async function runGate1Engine(
     }
 
     // Gate 1b: Engine Code Critic on models.validator (bounded & recovery-reconciled)
-    if (!pendingCriticRepair("engine_critic", progress) && (progress.criticCalls?.engine ?? 0) < MAX_ENGINE_CRITIC_PASSES) {
+    const draftCanonical = canonicalDraftDigest(draft);
+    if (!pendingCriticRepair("engine_critic", progress, draftCanonical) && (progress.criticCalls?.engine ?? 0) < MAX_ENGINE_CRITIC_PASSES) {
       progress.authoringPhase = "engine_critic";
       await session.save("checking");
     }
@@ -405,6 +419,7 @@ async function runGate1Engine(
       review => (review.verdict === "approved" ? "approved" : "needs_action"),
       signal,
       review => (review.verdict === "needs_repair" ? formatEngineRepairDiagnostic(review) : undefined),
+      draftCanonical,
     );
     if (critique.kind === "stopped") {
       return false;
@@ -413,7 +428,7 @@ async function runGate1Engine(
       const message = critique.kind === "pending_repair"
         ? critique.diagnostic
         : formatEngineRepairDiagnostic(critique.value);
-      const nextStage = routeEngineCriticRejection(progress, input.maxBuildAttempts, message);
+      const nextStage = routeEngineCriticRejection(progress, input.maxBuildAttempts, message, draftCanonical);
       await session.save(nextStage);
       return false;
     }
@@ -515,10 +530,11 @@ async function runGate2Rendering(
     }
 
     // Gate 2b: Multimodal Visual Critic on models.validator (bounded 1-2 polish passes & recovery-reconciled)
+    const candidateCanonical = canonicalDraftDigest(candidateDraft);
     const visualPassesUsed = progress.criticCalls?.visual ?? 0;
-    const pendingVisualRepair = pendingCriticRepair("visual_critic", progress);
+    const pendingVisualRepair = pendingCriticRepair("visual_critic", progress, candidateCanonical);
     if (pendingVisualRepair !== null) {
-      const nextStage = routeVisualCriticRejection(progress, pendingVisualRepair);
+      const nextStage = routeVisualCriticRejection(progress, pendingVisualRepair, candidateCanonical);
       await session.save(nextStage);
       return false;
     }
@@ -566,6 +582,7 @@ async function runGate2Rendering(
         verdict => (verdict.verdict === "approved" ? "approved" : "needs_action"),
         signal,
         verdict => (verdict.verdict === "needs_polish" ? formatVisualRepairDiagnostic(verdict) : undefined),
+        candidateCanonical,
       );
       if (review.kind === "stopped") {
         return false;
@@ -574,7 +591,7 @@ async function runGate2Rendering(
         const message = review.kind === "pending_repair"
           ? review.diagnostic
           : formatVisualRepairDiagnostic(review.value);
-        const nextStage = routeVisualCriticRejection(progress, message);
+        const nextStage = routeVisualCriticRejection(progress, message, candidateCanonical);
         await session.save(nextStage);
         return false;
       }

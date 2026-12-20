@@ -605,6 +605,13 @@ test("F-009 & F-010: edition mutations target originating match cache and markup
   });
   await waitFor(() => expect(mounted.getByRole("button", { name: /Publish proposal/i })).toBeDefined());
 
+  // F-011: Attempting to annotate a moment on hydrated "r2" while existing annotations belong to "original"
+  // MUST explain the mismatch explicitly and preserve the existing "original" annotation intact!
+  fireEvent.click(mounted.getByRole("button", { name: /#2/i }));
+  fireEvent.click(mounted.getByRole("button", { name: /Annotate & mark up \(#2\)/i }));
+  await waitFor(() => expect(mounted.getByRole("alert").textContent).toContain('bound to edition "original"'));
+  expect(mounted.getByText(/Fix original cup spacing/)).toBeDefined();
+
   // Submitting the edit MUST still bind baseRevision + sourceDigest to "original" (where the annotation was captured!).
   fireEvent.click(mounted.getByRole("button", { name: /Update presentation/i }));
   await waitFor(() => expect(postedEdits).toHaveLength(1));
@@ -677,4 +684,98 @@ test("F-009 & F-010: edition mutations target originating match cache and markup
     await Promise.resolve();
   });
   expect(routerCalls.length).toBe(routerCountBefore);
+});
+
+test("F-012: pending reference image upload success or failure started on Match 1 cannot leak into Match 2", async () => {
+  const match2: PuzzlerRecordingSummary = { ...match, gameId: "game-2", name: "Match 2" };
+  const sourceM2: PuzzlerSource = { ...source, gameId: "game-2", sourceDigest: "sha256:" + "8".repeat(64) };
+  const uploadResolvers: Array<{ resolve: (res: Response) => void; reject: (err: Error) => void }> = [];
+  const submittedBodies: Array<Record<string, unknown>> = [];
+
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/matches/game-1/presentation-revisions")) {
+      return Response.json({
+        versionDigest: version.digest,
+        active: "original",
+        generation: 1,
+        revisions: [{ id: "original", label: "Original", sourceDigest: source.sourceDigest, published: true, everPublished: true }],
+      });
+    }
+    if (url.includes("/matches/game-2/presentation-revisions")) {
+      return Response.json({
+        versionDigest: version.digest,
+        active: "original",
+        generation: 1,
+        revisions: [{ id: "original", label: "Original", sourceDigest: sourceM2.sourceDigest, published: true, everPublished: true }],
+      });
+    }
+    if (url.includes("/api/puzzler/game-1/source")) return Response.json(source);
+    if (url.includes("/api/puzzler/game-2/source")) return Response.json(sourceM2);
+    if (url.includes("/attachments") && init?.method === "POST") {
+      return new Promise<Response>((resolve, reject) => {
+        uploadResolvers.push({ resolve, reject });
+      });
+    }
+    if (url.includes("/presentation-edit") && init?.method === "POST") {
+      submittedBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+      return Response.json({ id: "edit-m2-clean", stage: "authoring" }, { status: 201 });
+    }
+    if (url.includes("/builds")) {
+      const list: PuzzlerBuildList = {
+        available: true,
+        model: "openai:gpt-6.3-astra",
+        builds: [],
+        eligibleModels: [],
+        defaultModels: { planning: "", engine: "", rendering: "", validator: "" },
+      };
+      return Response.json(list);
+    }
+    return Response.json({});
+  }, { preconnect: originalFetch.preconnect }) as typeof fetch;
+
+  const mounted = render(
+    <QueryClientProvider client={client}>
+      <AdminSessionProvider scope="op-1">
+        <PuzzlerPresentationStudio slug="poisoned-chalice" version={version} matches={[match, match2]} builds={[]} />
+      </AdminSessionProvider>
+    </QueryClientProvider>,
+  );
+
+  await waitFor(() => expect(mounted.getByRole("button", { name: /Annotate & mark up/i })).toBeDefined());
+  const fileInput = mounted.container.querySelector('input[type="file"]') as HTMLInputElement;
+  expect(fileInput).toBeTruthy();
+
+  // Start TWO deferred uploads on Match 1 (one will succeed, one will reject after switching to Match 2).
+  const fileA = new File([new Uint8Array([137, 80, 78, 71])], "match1-ref-ok.png", { type: "image/png" });
+  const fileB = new File([new Uint8Array([137, 80, 78, 71])], "match1-ref-fail.png", { type: "image/png" });
+  fireEvent.change(fileInput, { target: { files: [fileA] } });
+  fireEvent.change(fileInput, { target: { files: [fileB] } });
+  await waitFor(() => expect(uploadResolvers).toHaveLength(2));
+
+  // Switch to Match 2 BEFORE either upload settles.
+  fireEvent.click(mounted.getByRole("combobox", { name: "Completed match" }));
+  fireEvent.click(await waitFor(() => mounted.getByRole("option", { name: /Match 2/i })));
+  await waitFor(() => expect(mounted.getByRole("combobox", { name: "Completed match" }).textContent).toContain("Match 2"));
+
+  // Settle Match 1's upload #1 (success) and upload #2 (failure).
+  await act(async () => {
+    uploadResolvers[0]!.resolve(Response.json({ token: "tok-match1-stale", sha256: "sha256:" + "1".repeat(64) }));
+    uploadResolvers[1]!.reject(new Error("Match 1 upload failed"));
+    await Promise.resolve();
+    await Promise.resolve();
+    await new Promise(resolve => setTimeout(resolve, 20));
+  });
+
+  // Match 2's composer MUST NOT receive Match 1's reference pill or Match 1's upload error!
+  expect(mounted.queryByText("match1-ref-ok.png")).toBeNull();
+  expect(mounted.queryByRole("alert")).toBeNull();
+
+  const composer = mounted.container.querySelector("textarea")!;
+  fireEvent.focus(composer);
+  fireEvent.input(composer, { target: { value: "Clean edit for match 2 only" } });
+  fireEvent.click(mounted.getByRole("button", { name: /Update presentation/i }));
+  await waitFor(() => expect(submittedBodies).toHaveLength(1));
+  expect(submittedBodies[0]).toMatchObject({ gameId: "game-2" });
+  expect(submittedBodies[0]!.referenceImages).toBeUndefined();
 });

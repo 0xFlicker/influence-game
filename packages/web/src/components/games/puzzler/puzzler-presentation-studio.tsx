@@ -289,6 +289,8 @@ export function PuzzlerPresentationStudio({
   } | null>(null);
   const refFileInputRef = useRef<HTMLInputElement | null>(null);
   const mountedRef = useRef(true);
+  const uploadSeqRef = useRef(0);
+  const activeUploadsRef = useRef(0);
   const studioContextRef = useRef({ matchId: selectedMatchId, versionDigest: version.digest });
   useEffect(() => {
     studioContextRef.current = { matchId: selectedMatchId, versionDigest: version.digest };
@@ -302,11 +304,14 @@ export function PuzzlerPresentationStudio({
 
   const effectiveModel = selectedModel || defaultRenderModel;
 
-  // Reset collected annotations & confirmation dialogs when switching to a different match.
+  // Reset collected annotations, reference uploads & confirmation dialogs when switching to a different match.
   const matchContextKey = `${selectedMatchId}:${displayedRevision}`;
   const prevMatchIdRef = useRef(selectedMatchId);
   useEffect(() => {
     if (prevMatchIdRef.current && prevMatchIdRef.current !== selectedMatchId) {
+      uploadSeqRef.current++;
+      activeUploadsRef.current = 0;
+      setUploadingRef(false);
       setAnnotations([]);
       setReferenceImages([]);
       setComposerError(null);
@@ -459,6 +464,10 @@ export function PuzzlerPresentationStudio({
   };
 
   const handleAttachRefFile = async (file: File) => {
+    const originSeq = uploadSeqRef.current;
+    const originMatchId = selectedMatchId;
+    const originVersionDigest = version.digest;
+    activeUploadsRef.current++;
     setUploadingRef(true);
     setComposerError(null);
     try {
@@ -466,6 +475,12 @@ export function PuzzlerPresentationStudio({
         uploadPresentationAttachment(file),
         readBlobAsDataUrl(file),
       ]);
+      const stillCurrent =
+        mountedRef.current
+        && uploadSeqRef.current === originSeq
+        && studioContextRef.current.matchId === originMatchId
+        && studioContextRef.current.versionDigest === originVersionDigest;
+      if (!stillCurrent) return;
       setReferenceImages(prev => [
         ...prev,
         {
@@ -476,9 +491,25 @@ export function PuzzlerPresentationStudio({
         },
       ]);
     } catch (err) {
+      const stillCurrent =
+        mountedRef.current
+        && uploadSeqRef.current === originSeq
+        && studioContextRef.current.matchId === originMatchId
+        && studioContextRef.current.versionDigest === originVersionDigest;
+      if (!stillCurrent) return;
       setComposerError(err instanceof Error ? err.message : "Could not upload reference image.");
     } finally {
-      setUploadingRef(false);
+      if (
+        mountedRef.current
+        && uploadSeqRef.current === originSeq
+        && studioContextRef.current.matchId === originMatchId
+        && studioContextRef.current.versionDigest === originVersionDigest
+      ) {
+        activeUploadsRef.current = Math.max(0, activeUploadsRef.current - 1);
+        if (activeUploadsRef.current === 0) {
+          setUploadingRef(false);
+        }
+      }
     }
   };
 
@@ -504,12 +535,23 @@ export function PuzzlerPresentationStudio({
 
   const openAnnotateCurrentMoment = () => {
     if (!currentMoment || !activeSource) return;
+    if (
+      annotations.length > 0
+      && (annotations[0]!.capturedRevision !== displayedRevision
+        || annotations[0]!.capturedSource.sourceDigest !== activeSource.sourceDigest)
+    ) {
+      setComposerError(
+        `Existing annotations are bound to edition "${annotations[0]!.capturedRevision}". Submit or remove them before annotating "${displayedRevision}".`,
+      );
+      return;
+    }
     const existing = annotations.find(
       a =>
         a.momentId === currentMoment.id
         && a.capturedRevision === displayedRevision
         && a.capturedSource.sourceDigest === activeSource.sourceDigest,
     );
+    setComposerError(null);
     setMarkupModalState({
       momentId: currentMoment.id,
       source: existing?.capturedSource ?? activeSource,
@@ -525,24 +567,37 @@ export function PuzzlerPresentationStudio({
       setMarkupModalState(null);
       return;
     }
+    if (
+      annotations.length > 0
+      && (annotations[0]!.capturedRevision !== capturedRevision
+        || annotations[0]!.capturedSource.sourceDigest !== capturedSource.sourceDigest)
+    ) {
+      setMarkupModalState(null);
+      setComposerError(
+        `Existing annotations are bound to edition "${annotations[0]!.capturedRevision}". Submit or remove them before adding annotations for "${capturedRevision}".`,
+      );
+      return;
+    }
     const boundDraft: BoundAnnotationDraft = {
       ...draft,
       capturedRevision,
       capturedSource,
     };
     setAnnotations(prev => {
-      const compatible = prev.filter(
-        item =>
-          item.capturedRevision === capturedRevision
-          && item.capturedSource.sourceDigest === capturedSource.sourceDigest,
-      );
-      const idx = compatible.findIndex(item => item.id === boundDraft.id || item.momentId === boundDraft.momentId);
+      if (
+        prev.length > 0
+        && (prev[0]!.capturedRevision !== capturedRevision
+          || prev[0]!.capturedSource.sourceDigest !== capturedSource.sourceDigest)
+      ) {
+        return prev;
+      }
+      const idx = prev.findIndex(item => item.id === boundDraft.id || item.momentId === boundDraft.momentId);
       if (idx >= 0) {
-        const next = compatible.slice();
+        const next = prev.slice();
         next[idx] = boundDraft;
         return next;
       }
-      return [...compatible, boundDraft];
+      return [...prev, boundDraft];
     });
     setMarkupModalState(null);
     setComposerError(null);

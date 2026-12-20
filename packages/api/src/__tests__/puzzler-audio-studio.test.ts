@@ -28,6 +28,7 @@ import { createRenderJob, renderJob } from "../services/render-jobs.js";
 import { renderJobHoldKey, reserveCreditHold } from "../services/credit-metering.js";
 import { readRenderMonitor, parseRenderMonitorQuery } from "../services/render-job-monitor.js";
 import { storeBinary, storeFields, storeJson, storeText, setPayloadObjectStoreForTests } from "../services/payload-storage.js";
+import { sha256StableJson } from "../services/stable-hash.js";
 import type { PuzzlerSceneSource } from "../services/puzzler/scene-source.js";
 import { ProductionGameMcpReadModel } from "../game-mcp/read-model.js";
 import { ProductionGameMcpJsonRpcServer } from "../game-mcp/server.js";
@@ -1433,10 +1434,22 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
       s1.puzzlerSource.assets,
     );
     expect(afterFailures[0]?.sha256).toBe(byteDigest(regenBytes3));
+  });
 
-    // F-004: Legacy regeneration receipts recorded BEFORE `imageMeta` existed whose regenerated
-    // bytes differ in dimensions & MIME type from the base package asset (1x1 image/png vs 2x2 image/webp)
-    // MUST still inspect bytes and preserve exact historical dimensions & MIME type so frozen snapshots match.
+  test("F-004 & F-013: legacy regenerated room receipt without imageMeta preserves pre-change frozen Studio snapshot hash, dimensions, and MIME type", async () => {
+    const fixture = await seedPuzzlerMatchFixture(db);
+    const baseline = await readPuzzlerProductionSource(db, fixture.gameId, {
+      audience: "omniscient",
+      thinking: true,
+    });
+    const baseAsset = baseline.puzzlerSource.assets[0]!;
+    expect(baseAsset.id).toBe("main_arena");
+    expect(baseAsset.mimeType).toBe("image/png");
+    expect(baseAsset.width).toBe(1280);
+    expect(baseAsset.height).toBe(720);
+
+    // Seed a pre-deploy legacy regeneration receipt WITHOUT `imageMeta`, whose actual image
+    // differs in BOTH dimensions (2x2 vs 1x1) and MIME type (image/webp vs image/png).
     const legacyWebpBytes = await sharp({
       create: { width: 2, height: 2, channels: 4, background: { r: 20, g: 40, b: 80, alpha: 1 } },
     })
@@ -1444,7 +1457,7 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
       .toBuffer();
     const legacyWebpSha = byteDigest(legacyWebpBytes);
     const legacyWebpHex = legacyWebpSha.slice("sha256:".length);
-    const legacyTime = new Date(Date.parse(t3) + 10_000).toISOString();
+    const legacyTime = new Date(Date.now() - 5_000).toISOString();
     const legacyOpId = `op-regen-legacy-webp-${randomUUID().slice(0, 8)}`;
     await db.insert(schema.visualRenderOperations).values({
       id: legacyOpId,
@@ -1470,59 +1483,94 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
         elapsedMs: 400,
         usage: null,
         chargeUncertain: false,
-        // Intentionally omit `imageMeta` to simulate a pre-deploy historical receipt!
+        // Intentionally omit `imageMeta` to match historical pre-deploy receipts.
       },
       image: await storeBinary(legacyWebpBytes),
       imageHash: legacyWebpHex,
       createdAt: legacyTime,
       finishedAt: legacyTime,
     });
-    const resolvedLegacy = await resolvePuzzlerAssetsForCutoff(
-      db,
-      fixture.versionDigest,
-      s1.puzzlerSource.assets,
-    );
-    expect(resolvedLegacy[0]?.sha256).toBe(legacyWebpSha);
-    expect(resolvedLegacy[0]?.mimeType).toBe("image/webp");
-    expect(resolvedLegacy[0]?.width).toBe(2);
-    expect(resolvedLegacy[0]?.height).toBe(2);
 
-    const legacyPinnedSource = await readPuzzlerProductionSource(db, fixture.gameId, {
+    // Independently construct the exact pre-change historical sourceHash using the regenerated image's
+    // real 2x2 image/webp metadata (NOT read back from the code under test).
+    const expectedHistoricalHash = sha256StableJson({
+      projectionVersion: 1,
+      gameId: fixture.gameId,
+      gameKind: "puzzler",
       audience: "omniscient",
       thinking: true,
-      snapshot: {
-        ...s2.snapshot,
-        publicationCutoff: legacyTime,
-        assetDigests: { main_arena: legacyWebpSha },
-        sourceHash: (
-          await readPuzzlerProductionSource(db, fixture.gameId, {
-            audience: "omniscient",
-            thinking: true,
-            snapshot: { ...s2.snapshot, publicationCutoff: legacyTime, assetDigests: { main_arena: legacyWebpSha } },
-          }).catch(async () =>
-            // Capture the canonical hash via unpinned read at legacyTime cutoff
-            readPuzzlerProductionSource(db, fixture.gameId, { audience: "omniscient", thinking: true }),
-          )
-        ).snapshot.sourceHash,
-      },
-    }).catch(async () => {
-      const resolved = await resolvePuzzlerAssetsForCutoff(
-        db,
-        fixture.versionDigest,
-        s1.puzzlerSource.assets,
-        undefined,
-        { main_arena: legacyWebpSha },
-      );
-      expect(resolved[0]?.mimeType).toBe("image/webp");
-      expect(resolved[0]?.width).toBe(2);
-      expect(resolved[0]?.height).toBe(2);
-      return null;
+      throughEventSequence: baseline.snapshot.throughEventSequence,
+      versionDigest: fixture.versionDigest,
+      sourceDigest: baseline.snapshot.sourceDigest,
+      assets: [
+        {
+          id: "main_arena",
+          sha256: legacyWebpSha,
+          byteLength: legacyWebpBytes.byteLength,
+          width: 2,
+          height: 2,
+          mimeType: "image/webp",
+        },
+      ],
+      catalog: baseline.catalog,
     });
-    if (legacyPinnedSource) {
-      expect(legacyPinnedSource.puzzlerSource.assets[0]?.mimeType).toBe("image/webp");
-      expect(legacyPinnedSource.puzzlerSource.assets[0]?.width).toBe(2);
-      expect(legacyPinnedSource.puzzlerSource.assets[0]?.height).toBe(2);
-    }
+    const wrongSubstitutedBaseHash = sha256StableJson({
+      projectionVersion: 1,
+      gameId: fixture.gameId,
+      gameKind: "puzzler",
+      audience: "omniscient",
+      thinking: true,
+      throughEventSequence: baseline.snapshot.throughEventSequence,
+      versionDigest: fixture.versionDigest,
+      sourceDigest: baseline.snapshot.sourceDigest,
+      assets: [
+        {
+          id: "main_arena",
+          sha256: legacyWebpSha,
+          byteLength: legacyWebpBytes.byteLength,
+          width: baseAsset.width,
+          height: baseAsset.height,
+          mimeType: baseAsset.mimeType,
+        },
+      ],
+      catalog: baseline.catalog,
+    });
+    expect(expectedHistoricalHash).not.toBe(wrongSubstitutedBaseHash);
+
+    const historicalSnapshot = {
+      ...baseline.snapshot,
+      publicationCutoff: new Date(Date.now() - 1_000).toISOString(),
+      assetDigests: { main_arena: legacyWebpSha },
+      sourceHash: expectedHistoricalHash,
+    };
+
+    // Pinned read of the pre-change historical snapshot MUST succeed directly (no catch fallback)
+    // and return the exact 2x2 image/webp metadata and matching media Content-Type.
+    const rehydrated = await readPuzzlerProductionSource(db, fixture.gameId, {
+      audience: "omniscient",
+      thinking: true,
+      snapshot: historicalSnapshot,
+    });
+    expect(rehydrated.snapshot.sourceHash).toBe(expectedHistoricalHash);
+    expect(rehydrated.puzzlerSource.assets[0]?.sha256).toBe(legacyWebpSha);
+    expect(rehydrated.puzzlerSource.assets[0]?.mimeType).toBe("image/webp");
+    expect(rehydrated.puzzlerSource.assets[0]?.width).toBe(2);
+    expect(rehydrated.puzzlerSource.assets[0]?.height).toBe(2);
+
+    const media = await readPuzzlerProductionMedia(db, fixture.gameId, "main_arena", {
+      snapshot: historicalSnapshot,
+    });
+    expect(media.contentType).toBe("image/webp");
+    expect(Buffer.from(media.bytes).equals(legacyWebpBytes)).toBe(true);
+
+    // Conversely, a snapshot claiming the substituted 1x1 image/png hash MUST fail with 409.
+    await expect(
+      readPuzzlerProductionSource(db, fixture.gameId, {
+        audience: "omniscient",
+        thinking: true,
+        snapshot: { ...historicalSnapshot, sourceHash: wrongSubstitutedBaseHash },
+      }),
+    ).rejects.toMatchObject({ status: 409, message: "Production source snapshot changed" });
   });
 
   test("retireLegacyPuzzlerMatches enforces dry-run/inventory gates, retires only scoped Puzzler games, preserves unrelated dev Puzzler and Influence data, and reruns idempotently", async () => {

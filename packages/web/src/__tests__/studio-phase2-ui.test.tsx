@@ -1501,6 +1501,90 @@ describe("Phase 2 Studio UI — Voice Direction, Retake, A/B Switcher & Player H
     expect(view.queryByText(/Activated take in preview/i)).toBeNull();
   });
 
+  test("F-007: deferred batch retake ignores stale UI notices and callbacks after batch membership changes while keeping the same inspected beat", async () => {
+    let resolveBatchRetake!: (value: Response) => void;
+    const batchRetakeDeferred = new Promise<Response>((resolve) => {
+      resolveBatchRetake = resolve;
+    });
+    globalThis.fetch = Object.assign(
+      async (input: string | URL | Request) => {
+        if (String(input).endsWith("/audio/clips/retake")) {
+          return batchRetakeDeferred;
+        }
+        return Response.json({});
+      },
+      { preconnect: originalFetch.preconnect },
+    ) as typeof fetch;
+
+    const presentationById = new Map<string, PresentationMoment>([
+      ["m-1", { id: "m-1", segments: [makeSpeechCue("m-1", "Line one.")] }],
+      ["m-2", { id: "m-2", segments: [makeSpeechCue("m-2", "Line two.")] }],
+      ["m-3", { id: "m-3", segments: [makeSpeechCue("m-3", "Line three.")] }],
+    ]);
+    let retakeQueuedCalls = 0;
+    const { Wrapper } = makeWrapper("retake-batch-membership-race");
+    const view = render(
+      <Wrapper>
+        <StudioAudioRetakeCard
+          gameId="g1"
+          audience="omniscient"
+          moment={makeMoment("m-1")}
+          momentCue={makeSpeechCue("m-1", "Line one.")}
+          selectedMomentIds={["m-1", "m-2"]}
+          presentationById={presentationById}
+          onPausePreview={() => {}}
+          onActivatedTake={() => {}}
+          onRetakeQueued={() => {
+            retakeQueuedCalls++;
+          }}
+        />
+      </Wrapper>,
+    );
+
+    // Queue batch retake for [m-1, m-2], then swap checked membership to [m-1, m-3] while keeping m-1 inspected.
+    fireEvent.click(view.getByRole("button", { name: "Regenerate 2 selected clips" }));
+    view.rerender(
+      <Wrapper>
+        <StudioAudioRetakeCard
+          gameId="g1"
+          audience="omniscient"
+          moment={makeMoment("m-1")}
+          momentCue={makeSpeechCue("m-1", "Line one.")}
+          selectedMomentIds={["m-1", "m-3"]}
+          presentationById={presentationById}
+          onPausePreview={() => {}}
+          onActivatedTake={() => {}}
+          onRetakeQueued={() => {
+            retakeQueuedCalls++;
+          }}
+        />
+      </Wrapper>,
+    );
+
+    await act(async () => {
+      resolveBatchRetake(
+        Response.json({
+          jobId: "retake-batch-stale-1",
+          status: "queued",
+          momentIds: ["m-1", "m-2"],
+          quote: {
+            minMillicredits: 4_000,
+            maxHoldMillicredits: 8_000,
+            estimatedProviderCostMicrousd: 20_000,
+            unpriced: false,
+            pricingSource: "gemini-tts-v1",
+            itemCount: 2,
+          },
+        }),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(retakeQueuedCalls).toBe(0);
+    expect(view.queryByText(/Queued retake/i)).toBeNull();
+  });
+
   test("activating a replacement audio take hot-swaps ProductionPreview audio WITHOUT remounting <Player>", async () => {
     const store = new PreviewAssetStore(builtinHouseImageAssets());
     const baseMoment: PresentationMoment = {
