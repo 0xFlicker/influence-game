@@ -158,6 +158,9 @@ test("dispatches Google Nano Banana Interactions requests with aspect/size mappi
   const emptyPanorama = await generateVisualImage({ ...request, operation: "create", width: 3072, height: 1536, references: [], imageModel: "google:gemini-nano-banana-2.1" }, journal);
   const emptyMeta = await sharp(emptyPanorama.image).metadata();
   expect([emptyMeta.format, emptyMeta.width, emptyMeta.height]).toEqual(["png", 3072, 1536]);
+  const emptyEdge = await sharp(emptyPanorama.image).raw().toBuffer({ resolveWithObject: true });
+  expect(emptyEdge.data[0]).toBeGreaterThan(50);
+  expect(emptyEdge.data[2]).toBeGreaterThan(110);
 
   expect(seen.map(call => call.url)).toEqual([
     "https://generativelanguage.googleapis.com/v1/interactions",

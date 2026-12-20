@@ -219,8 +219,9 @@ test("harmonized 21:9 wide overview persists natural dimensions, intact edge mar
   expect(reloaded?.status).toBe("ready");
   expect(reloaded?.shots?.mode).toBe("scene");
   expect(reloaded?.imageArtifactId).toBe(ready.shots?.overview?.imageArtifactId);
-  expect(reloaded?.anchors).toHaveLength(12);
-  for (const anchor of reloaded!.anchors) {
+  const anchors = reloaded?.anchors ?? [];
+  expect(anchors).toHaveLength(12);
+  for (const anchor of anchors) {
     expect(anchor.head.x).toBeGreaterThanOrEqual(0);
     expect(anchor.head.x + anchor.head.width).toBeLessThanOrEqual(1);
     expect(anchor.head.y).toBeGreaterThanOrEqual(0);
