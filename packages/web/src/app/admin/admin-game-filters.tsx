@@ -6,12 +6,14 @@ export type StatusFilter = GameStatus | "all";
 export type PlayerFilter = "all" | "4" | "6" | "8" | "10" | "12";
 export type VisibilityFilter = "all" | "visible" | "hidden";
 export type SettlementFilter = "all" | "pending" | "repair_required";
+export type AdminGameSort = "recent" | "most_watched";
 
 export interface AdminGameFilters {
   status: StatusFilter;
   players: PlayerFilter;
   visibility: VisibilityFilter;
   settlement: SettlementFilter;
+  sort?: AdminGameSort;
   search: string;
 }
 
@@ -20,8 +22,22 @@ export const DEFAULT_ADMIN_GAME_FILTERS: AdminGameFilters = {
   players: "all",
   visibility: "visible",
   settlement: "all",
+  sort: "recent",
   search: "",
 };
+
+export function compareAdminGames<T extends { createdAt: string; completedAt?: string; viewCount?: number }>(
+  left: T,
+  right: T,
+  sort: AdminGameSort = "recent",
+): number {
+  if (sort === "most_watched") {
+    const viewDiff = (right.viewCount ?? 0) - (left.viewCount ?? 0);
+    if (viewDiff !== 0) return viewDiff;
+  }
+  return new Date(right.completedAt ?? right.createdAt).getTime()
+    - new Date(left.completedAt ?? left.createdAt).getTime();
+}
 
 export function filterAdminGames<T extends ProductionGameSummary>(
   games: T[],
@@ -107,6 +123,15 @@ export function AdminGameFilterBar({
           { value: "all", label: "All settlements" },
           { value: "pending", label: "Finalizing results" },
           { value: "repair_required", label: "Results under review" },
+        ]}
+      />
+      <FilterSelect
+        label="Sort games"
+        value={filters.sort ?? "recent"}
+        onChange={(sort) => onChange({ ...filters, sort })}
+        options={[
+          { value: "recent", label: "Newest first" },
+          { value: "most_watched", label: "Most watched" },
         ]}
       />
       <label className="sr-only" htmlFor="admin-game-search">Search games</label>

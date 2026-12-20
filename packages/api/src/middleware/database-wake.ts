@@ -125,6 +125,19 @@ export function isDeferredDatabaseWakePath(
   ) {
     return true;
   }
+  // Zero-DB watch progress, view counts, and moment reactions hit DynamoDB with
+  // stateless JWT verification in AWS and only touch Postgres in local fallback.
+  if (
+    (method === "GET" || method === "POST" || method === "PUT")
+    && (
+      path === "/api/watch/view"
+      || path === "/api/watch/moment-reaction"
+      || path === "/api/watch/progress/batch"
+      || /^\/api\/watch\/progress\/[^/]+$/.test(path)
+    )
+  ) {
+    return true;
+  }
   if (method !== "GET" && method !== "HEAD") return false;
   // Social-card metadata, full card reads, and card portraits check S3
   // completed-game projections first and wake PostgreSQL only on cache miss.
@@ -387,6 +400,7 @@ export interface DatabaseWakeControllerOptions {
   sleep?: (ms: number) => Promise<void>;
   waitForReady?: typeof waitForDatabaseReady;
   onWakeEvent?: (event: DatabaseWakeTelemetryEvent) => void;
+  onDatabaseWoken?: () => void;
 }
 
 export interface DatabaseWakeStatus {
@@ -482,6 +496,11 @@ export function createDatabaseWakeController(
         })
           .then(() => {
             lastReadyAt = now();
+            try {
+              options.onDatabaseWoken?.();
+            } catch {
+              // Best-effort post-wake hook must never fail the waking request.
+            }
           })
           .finally(() => {
             inFlightWake = null;

@@ -63,9 +63,14 @@ All events have `channel=web` and `environment=production`.
   include `duration_ms`, and requests include an endpoint label. Failures
   include HTTP status (0 when the browser receives no response).
 - `watch_opened`, `watch_started`, `watch_seeked`, `watch_progress`,
-  `watch_buffer_end_reached`: shared director engagement. Properties include
+  `watch_buffer_end_reached`, `watch_moment_reacted`: shared director engagement. Properties include
   `watch_id`, `game_id` (Influence UUID or Werewolf slug), `game_kind`, `watch_mode`
-  and canonical `position` when available.
+  and canonical `position` when available (`watch_moment_reacted` also records `cue_key`,
+  `previous_cue_key`, `sentiment`, `tap_count`, `elapsed_ms`, `cue_duration_ms`,
+  `active_part`, and `audience`). First-party watch progress, daily-deduped active view counts
+  (HMAC-hashed with 26-hour TTL, zero cookies/PII), and moment reactions are stored independently
+  in DynamoDB (`HouseWatchState-{env}`) with zero Aurora wake and lazily flushed to PostgreSQL
+  (`game_watch_stats`, `watch_moment_reactions`) on DB wake and daily at 09:05 UTC.
 
 Success means the browser received and decoded a successful API response, not a
 button click. These events are best-effort browser telemetry, **not server audit
@@ -602,7 +607,9 @@ proof that the application's real outbox delivered successfully.
 ## Account deletion
 
 Account deletion removes account-linked click identifiers, browser user-agent
-data, MCP client identifiers, and the public analytics identity from local
+data, MCP client identifiers, per-user watch resume history (`user_watch_progress`
+and DynamoDB `USER#<id>` entries), personal links on `watch_moment_reactions`
+(preserving anonymous aggregate moment counts), and the public analytics identity from local
 conversion records. It also removes share attribution from the closed account's
 conversions and detaches the account from its own short links. Historical
 outcome totals and campaign labels remain;

@@ -16,6 +16,9 @@ import {
 import { createDiscordAgentRoutes } from "./routes/discord-agent.js";
 import { createDiscordRoutes } from "./routes/discord.js";
 import { createNotificationRoutes } from "./routes/notifications.js";
+import { createWatchRoutes } from "./routes/watch.js";
+import { isCloudWatchStateActive } from "./lib/aws-dynamodb-watch-state.js";
+import { fireAndForgetAsyncJob } from "./services/cloud-job-dispatcher.js";
 import {
   createEdgeOriginGuardMiddleware,
   createLambdaSqsEventRoutes,
@@ -686,8 +689,19 @@ async function finishBackgroundRuntimeStartup(
 // App
 // ---------------------------------------------------------------------------
 
+const WATCH_FLUSH_ON_WAKE_MIN_INTERVAL_MS = 10 * 60 * 1000;
+let lastWatchFlushOnWakeAt = 0;
+
 const app = new Hono();
-const databaseWake = createDatabaseWakeController(db);
+const databaseWake = createDatabaseWakeController(db, {
+  onDatabaseWoken: () => {
+    if (!isCloudWatchStateActive()) return;
+    const nowMs = Date.now();
+    if (nowMs - lastWatchFlushOnWakeAt < WATCH_FLUSH_ON_WAKE_MIN_INTERVAL_MS) return;
+    lastWatchFlushOnWakeAt = nowMs;
+    fireAndForgetAsyncJob("watch_state_flush", "dirty", { delaySeconds: 2 });
+  },
+});
 app.use("*", async (_c, next) => {
   try {
     await next();
@@ -915,6 +929,14 @@ app.route("/", profileRoutes);
 app.route("/", createDiscordRoutes(db));
 app.route("/", createDiscordAgentRoutes(db));
 app.route("/", createNotificationRoutes(db));
+app.route(
+  "/",
+  createWatchRoutes(db, {
+    ensureDatabaseReady: databaseWake.ensureReady,
+    isDatabaseWarm: () => databaseWake.status().db === "warm",
+    allowedOrigins: allowedCorsOrigins,
+  }),
+);
 if (shouldEnableLambdaSqsEventsRoute({ isLambdaPlatform, apiRuntimeRole })) {
   app.route("/", createLambdaSqsEventRoutes(db, { apiRuntimeRole }));
 }

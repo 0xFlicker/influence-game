@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   DEFAULT_ADMIN_GAME_FILTERS,
+  compareAdminGames,
   filterAdminGames,
   hasNarrowedAdminGameFilters,
 } from "../app/admin/admin-game-filters";
@@ -52,6 +53,21 @@ describe("admin game filters", () => {
     };
     expect(filterAdminGames([matching, wrongPlayers], filters).map((entry) => entry.id)).toEqual(["matching"]);
     expect(hasNarrowedAdminGameFilters(filters)).toBeTrue();
+  });
+
+  test("sorts by most watched with recency tie-breaker", () => {
+    const games = [
+      game({ id: "low-new", createdAt: "2026-12-18T12:00:00Z", viewCount: 2 }),
+      game({ id: "high-old", createdAt: "2026-12-10T12:00:00Z", viewCount: 45 }),
+      game({ id: "high-new", createdAt: "2026-12-15T12:00:00Z", viewCount: 45 }),
+    ];
+
+    expect(
+      [...games].sort((a, b) => compareAdminGames(a, b, "most_watched")).map((entry) => entry.id),
+    ).toEqual(["high-new", "high-old", "low-new"]);
+    expect(
+      [...games].sort((a, b) => compareAdminGames(a, b, "recent")).map((entry) => entry.id),
+    ).toEqual(["low-new", "high-new", "high-old"]);
   });
 });
 

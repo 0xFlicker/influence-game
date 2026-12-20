@@ -53,7 +53,8 @@ export type AsyncJobKind =
   | "public_projection_refresh"
   | "auth_state_snapshot_sync"
   | "auth_state_owner_learning_sync"
-  | "web_push_delivery";
+  | "web_push_delivery"
+  | "watch_state_flush";
 
 export interface CloudJobTransport {
   send(input: Omit<SendSqsMessageInput, "fetchFn" | "resolveCredentials">): Promise<{ messageId: string }>;

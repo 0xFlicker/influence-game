@@ -1073,6 +1073,7 @@ export interface AdminGameSummary extends GameSummary {
   hiddenAt?: string;
   providerSuspended?: boolean;
   cost?: AdminGameCostSummary | null;
+  viewCount?: number;
   completionSettlement: GameCompletionSettlementSummary;
   houseCuts?: AdminHouseCutsSummary;
   providerFailures?: AdminProviderFailureSummary | AdminProviderFailureSummaryUnavailable;

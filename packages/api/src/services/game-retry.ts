@@ -14,6 +14,7 @@ import { currentCaptureVersionFields, initialGameTranscriptStateValues } from ".
 import { requestGameStart } from "./game-ownership.js";
 import { ordinaryGameFilter } from "./game-visibility.js";
 import { queueEpisodeCopy } from "./episode-presentation.js";
+import { registerWatchableGameBestEffort } from "./watch-tracking.js";
 
 /** Remap only routing coordinates; never rewrite character text or consult mutable profiles. */
 function remapRouting(config: Record<string, unknown>, seats: Map<string, string>) {
@@ -121,6 +122,9 @@ export async function retryFailedGame(db: DrizzleDB, originalGameId: string, act
   if (game.status === "waiting") {
     const started = await requestGameStart(db, game.id);
     if (!started.ok) throw new ChampionshipError(started.error, 409);
+  }
+  if (game.gameKind === "influence" || game.gameKind === "werewolf") {
+    await registerWatchableGameBestEffort(game.id, game.gameKind);
   }
   return { originalGameId, gameId: replacement.replacementGameId };
 }

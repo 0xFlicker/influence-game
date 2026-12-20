@@ -25,6 +25,7 @@ import { checkGameStartAdmissionInTransaction } from "./deployment-admission.js"
 import { readPublishedWerewolfCharacters, readWerewolfCastingPlayers } from "./werewolf-cast.js";
 import { hasEligibleAgentContent, hasFullBodyAgentArt, hasUncroppedFullBodyAvatar } from "./agent-content-eligibility.js";
 import { createWerewolfHousePlayers, freezeWerewolfRoster, WerewolfGameError } from "./werewolf-games.js";
+import { registerWatchableGameBestEffort } from "./watch-tracking.js";
 
 type Tx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 export async function createWerewolfLobby(db: DrizzleDB, userId: string, input: { visibility?: unknown; preset: WerewolfPreset; providerManifest?: unknown; modelRouting?: unknown; maxDays?: number; setup?: WerewolfSetup; personaPool?: unknown; fillStrategy?: unknown; audioMode?: boolean; visualMode?: boolean; visualFailurePolicy?: unknown; visualImageModel?: unknown; visualFallbackImageModel?: unknown; visualFallbackTrigger?: unknown }) {
@@ -115,7 +116,7 @@ export async function fillWerewolfLobby(db: DrizzleDB, id: string) {
 export async function startWerewolfLobby(db: DrizzleDB, id: string) {
   const [lookup] = await db.select({ id: schema.games.id }).from(schema.games).where(and(eq(schema.games.gameKind, "werewolf"), or(eq(schema.games.id, id), eq(schema.games.slug, id))));
   const targetGameId = lookup?.id ?? id;
-  return withCloudGameLaunch(targetGameId, "werewolf_lobby_start", () => db.transaction(async tx => {
+  const started = await withCloudGameLaunch(targetGameId, "werewolf_lobby_start", () => db.transaction(async tx => {
     const game = await lockLobby(tx, id);
     const admission = await checkGameStartAdmissionInTransaction(tx);
     if (!admission.ok) throw new WerewolfGameError(admission.error, 503);
@@ -138,6 +139,8 @@ export async function startWerewolfLobby(db: DrizzleDB, id: string) {
     await queueEpisodeCopy(tx, game.id);
     return { id: game.id, slug: game.slug };
   }));
+  await registerWatchableGameBestEffort(started.id, "werewolf");
+  return started;
 }
 
 /** Public casting metadata only: no strategy, personality, private IDs or assigned roles. */

@@ -46,6 +46,7 @@ interface PresentationDirectorState<C extends WatchCue> {
   isPlaying: boolean;
   followTail: boolean;
   waitingAtTail: boolean;
+  endedNaturally: boolean;
   speed: number;
   hydrationWatermark: number | null;
   reducedMotion: boolean;
@@ -57,6 +58,7 @@ type PresentationDirectorAction<C extends WatchCue> =
   | { type: "set_playing"; isPlaying: boolean }
   | { type: "set_follow_tail"; followTail: boolean }
   | { type: "set_waiting_at_tail"; waitingAtTail: boolean }
+  | { type: "set_ended_naturally"; endedNaturally: boolean }
   | { type: "set_cursor"; cursor: number }
   | { type: "set_speed"; speed: number }
   | { type: "set_reduced_motion"; reducedMotion: boolean }
@@ -71,6 +73,7 @@ export interface PresentationDirectorSnapshot {
   isPlaying: boolean;
   followTail: boolean;
   waitingAtTail: boolean;
+  endedNaturally: boolean;
   speed: number;
   hydrationWatermark: number | null;
   bufferedCount: number;
@@ -102,6 +105,7 @@ function reducePresentationDirectorState<C extends WatchCue>(
         ...state,
         cues: action.cues,
         cursor: clampCursor(action.cursor ?? 0, action.cues),
+        endedNaturally: false,
       };
     case "append":
       return {
@@ -110,13 +114,19 @@ function reducePresentationDirectorState<C extends WatchCue>(
         cursor: clampCursor(action.cursor ?? state.cursor, action.cues),
       };
     case "set_playing":
-      return { ...state, isPlaying: action.isPlaying };
+      return {
+        ...state,
+        isPlaying: action.isPlaying,
+        ...(action.isPlaying ? { endedNaturally: false } : {}),
+      };
     case "set_follow_tail":
       return { ...state, followTail: action.followTail };
     case "set_waiting_at_tail":
       return { ...state, waitingAtTail: action.waitingAtTail };
+    case "set_ended_naturally":
+      return { ...state, endedNaturally: action.endedNaturally };
     case "set_cursor":
-      return { ...state, cursor: clampCursor(action.cursor, state.cues) };
+      return { ...state, cursor: clampCursor(action.cursor, state.cues), endedNaturally: false };
     case "set_speed":
       return { ...state, speed: action.speed };
     case "set_reduced_motion":
@@ -128,6 +138,7 @@ function reducePresentationDirectorState<C extends WatchCue>(
         cursor: clampCursor(action.cursor, action.cues),
         hydrationWatermark: action.watermark,
         waitingAtTail: false,
+        endedNaturally: false,
       };
     case "reset_round":
       return {
@@ -136,6 +147,7 @@ function reducePresentationDirectorState<C extends WatchCue>(
         cursor: clampCursor(0, action.cues),
         hydrationWatermark: null,
         waitingAtTail: false,
+        endedNaturally: false,
       };
   }
 }
@@ -354,6 +366,7 @@ export class PresentationDirector<C extends WatchCue> {
       isPlaying: false,
       followTail,
       waitingAtTail: false,
+      endedNaturally: false,
       speed: 1,
       hydrationWatermark: null,
       reducedMotion,
@@ -375,6 +388,7 @@ export class PresentationDirector<C extends WatchCue> {
       isPlaying: this.state.isPlaying,
       followTail: this.state.followTail,
       waitingAtTail: this.state.waitingAtTail,
+      endedNaturally: this.state.endedNaturally,
       speed: this.state.speed,
       hydrationWatermark: this.state.hydrationWatermark,
       bufferedCount: Math.max(0, this.state.cues.length - this.state.cursor - 1),
@@ -457,7 +471,11 @@ export class PresentationDirector<C extends WatchCue> {
     if (retimed) this.clearTimer();
     this.apply({ type: "append", cues: nextCues, cursor: nextCursor });
     if (retimed && this.getActiveCue()?.key === activeKey) this.remainingBaseMs = Math.max(0, this.activeDurationMs() - retainedElapsed);
+    const wasAnimating = this.timerId !== null;
     this.ensureTimer();
+    if (!wasAnimating && this.timerId !== null) {
+      for (const listener of this.listeners) listener();
+    }
   }
 
   play(): void {
@@ -497,7 +515,11 @@ export class PresentationDirector<C extends WatchCue> {
     if (this.remainingBaseMs <= 0 && !this.state.waitingAtTail) {
       this.remainingBaseMs = this.activeDurationMs();
     }
+    const wasAnimating = this.timerId !== null;
     this.ensureTimer();
+    if (!wasAnimating && this.timerId !== null) {
+      for (const listener of this.listeners) listener();
+    }
   }
 
   pause(): void {
@@ -638,7 +660,11 @@ export class PresentationDirector<C extends WatchCue> {
     this.clearTimer();
     this.apply({ type: "set_speed", speed });
     this.animation.setSpeed(speed);
+    const wasAnimating = this.timerId !== null;
     this.ensureTimer();
+    if (!wasAnimating && this.timerId !== null) {
+      for (const listener of this.listeners) listener();
+    }
   }
 
   setReducedMotion(reducedMotion: boolean): void {
@@ -652,6 +678,7 @@ export class PresentationDirector<C extends WatchCue> {
     this.apply({ type: "set_follow_tail", followTail });
     if (!followTail && wasWaitingAtTail) {
       this.apply({ type: "set_waiting_at_tail", waitingAtTail: false });
+      this.apply({ type: "set_ended_naturally", endedNaturally: true });
       if (this.state.isPlaying) {
         this.apply({ type: "set_playing", isPlaying: false });
       }
@@ -753,11 +780,18 @@ export class PresentationDirector<C extends WatchCue> {
     this.apply({ type: "reset_round", cues: canonical });
     this.remainingBaseMs = this.activeDurationMs();
     this.waitingAtHydrationWatermark = false;
+    const wasAnimating = this.timerId !== null;
     this.ensureTimer();
+    if (!wasAnimating && this.timerId !== null) {
+      for (const listener of this.listeners) listener();
+    }
   }
 
   dispose(): void {
     if (this.disposed) return;
+    // Freeze active elapsed time before clearing the timer so unmount tracking
+    // flushes read the viewer's exact mid-cue position rather than 0 ms.
+    this.captureRemainingTime();
     this.disposed = true;
     this.clearTimer();
     this.manualTransition = null;
@@ -776,6 +810,9 @@ export class PresentationDirector<C extends WatchCue> {
       if (this.state.followTail) {
         this.apply({ type: "set_waiting_at_tail", waitingAtTail: true });
       } else {
+        if (!manual) {
+          this.apply({ type: "set_ended_naturally", endedNaturally: true });
+        }
         this.apply({ type: "set_playing", isPlaying: false });
       }
       return;

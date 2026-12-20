@@ -1,16 +1,21 @@
 "use client";
 
-import { useEffect, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 import { captureProductEvent, analyticsTelemetryActive, subscribeAnalyticsActivity } from "@/lib/product-analytics";
 import { WatchAnalytics } from "@/lib/watch-analytics";
 import type { PresentationDirector, WatchCue } from "./watch-director";
 
-export function useWatchAnalytics<C extends WatchCue>(director: PresentationDirector<C>, gameId: string, gameKind: "influence" | "werewolf", mode: "live" | "replay" | null) {
+export function useWatchAnalytics<C extends WatchCue>(director: PresentationDirector<C>, gameId: string, gameKind: "influence" | "werewolf", mode: "live" | "replay" | null): () => string | null {
   const enabled = useSyncExternalStore(subscribeAnalyticsActivity, analyticsTelemetryActive, () => false);
+  const watchIdRef = useRef<string | null>(null);
   useEffect(() => {
-    if (mode === null || !enabled) return;
+    if (mode === null || !enabled) {
+      watchIdRef.current = null;
+      return;
+    }
     const tracker = new WatchAnalytics();
     const watchId = crypto.randomUUID();
+    watchIdRef.current = watchId;
     const properties = { game_id: gameId, game_kind: gameKind, watch_mode: mode, watch_id: watchId };
     let started = false;
     let ended = false;
@@ -45,6 +50,10 @@ export function useWatchAnalytics<C extends WatchCue>(director: PresentationDire
       flush(); clearInterval(sampleTimer); clearInterval(flushTimer);
       document.removeEventListener("visibilitychange", flush);
       window.removeEventListener("pagehide", flush);
+      if (watchIdRef.current === watchId) {
+        watchIdRef.current = null;
+      }
     };
   }, [director, gameId, gameKind, mode, enabled]);
+  return useCallback(() => watchIdRef.current, []);
 }

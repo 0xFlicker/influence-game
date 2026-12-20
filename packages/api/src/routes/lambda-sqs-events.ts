@@ -4,8 +4,10 @@ import type { DrizzleDB } from "../db/index.js";
 import { executeAsyncJob, parseAsyncJobEnvelope } from "../services/async-job-runner.js";
 import {
   drainCloudWakeupOutbox,
+  enqueueAsyncJobIfConfigured,
   flushPendingCloudDispatches,
 } from "../services/cloud-job-dispatcher.js";
+import { flushDirtyWatchStateToPostgres } from "../services/watch-tracking.js";
 import {
   readApiRuntimeRole,
   type ApiRuntimeRole,
@@ -195,6 +197,86 @@ export function createLambdaSqsEventRoutes(
         );
       }
       return c.json({ ok: true, ...outbox });
+    }
+
+    if (payload.source === "house.watch-state-flush") {
+      let flushedGames = 0;
+      let flushedReactions = 0;
+      let skippedMissingGames = 0;
+      let clearedGames = 0;
+      let unclearedGames = 0;
+      let failedGames = 0;
+      let dbTouched = false;
+      let continuationQueued = false;
+      let result = await flushDirtyWatchStateToPostgres(db);
+
+      const accumulate = (batch: typeof result) => {
+        flushedGames += batch.flushedGames;
+        flushedReactions += batch.flushedReactions;
+        skippedMissingGames += batch.skippedMissingGames;
+        clearedGames += batch.clearedGames;
+        unclearedGames += batch.unclearedGames;
+        failedGames += batch.failedGames;
+        dbTouched ||= batch.dbTouched;
+      };
+
+      accumulate(result);
+      if (result.hasMore) {
+        const advancingCursor = result.nextCursor !== null;
+        // Count only actual backlog reduction (cleared game markers or acknowledged reaction deltas)
+        // so persistent late-stage failures cannot reset stall tracking across traversals.
+        const batchMadeProgress = result.clearedGames > 0 || result.clearedReactions > 0;
+        const retainedInBatch = result.failedGames > 0 || result.unclearedGames > 0;
+        continuationQueued = await enqueueAsyncJobIfConfigured("watch_state_flush", "backlog", {
+          delaySeconds: batchMadeProgress ? 2 : advancingCursor ? 5 : 15,
+          payload: {
+            ...(result.nextCursor ? { afterGameId: result.nextCursor } : {}),
+            ...(retainedInBatch && result.nextCursor ? { wrapRequired: true } : {}),
+            ...(advancingCursor && batchMadeProgress ? { passProgress: true } : {}),
+            stalledAttempts: advancingCursor || batchMadeProgress ? 0 : 1,
+          },
+        });
+        // When no async SQS queue is configured (e.g. standalone/local runtime),
+        // drain bounded batches inline while advancing cursor or making progress.
+        let cursor = result.nextCursor;
+        let wrapRequired = retainedInBatch && cursor !== null;
+        let passProgress = batchMadeProgress;
+        for (let pass = 1; !continuationQueued && pass < 20; pass++) {
+          const canAdvance = cursor !== null;
+          const shouldWrap = !canAdvance && (result.hasMore || wrapRequired) && passProgress;
+          if (!canAdvance && !shouldWrap) break;
+          if (shouldWrap) {
+            wrapRequired = false;
+            passProgress = false;
+          }
+          result = await flushDirtyWatchStateToPostgres(db, { afterGameId: cursor });
+          accumulate(result);
+          const stepProgress = result.clearedGames > 0 || result.clearedReactions > 0;
+          passProgress ||= stepProgress;
+          const stepRetained = result.failedGames > 0 || result.unclearedGames > 0;
+          cursor = result.nextCursor;
+          if (cursor !== null) {
+            wrapRequired ||= stepRetained;
+          } else if (!stepRetained && !wrapRequired) {
+            break;
+          }
+        }
+      }
+
+      return c.json({
+        ok: true,
+        flushedGames,
+        flushedReactions,
+        skippedMissingGames,
+        clearedGames,
+        unclearedGames,
+        failedGames,
+        remainingDirty: result.remainingDirty,
+        hasMore: result.hasMore,
+        nextCursor: result.nextCursor,
+        dbTouched,
+        continuationQueued,
+      });
     }
 
     const records = Array.isArray(payload.Records) ? payload.Records : [];
