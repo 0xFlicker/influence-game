@@ -16,6 +16,8 @@ export interface ExplorerNav {
   webOrigin: string;
   features: HostFeatureFlags;
   visuals?: HouseVisualsMeta;
+  toolArgs?: Record<string, unknown>;
+  contentImages?: string[];
   openCatalog: (collection?: "public" | "mine", gameKind?: "influence" | "werewolf") => Promise<void>;
   openGame: (gameIdOrSlug: string, gameKind?: string) => Promise<void>;
   openRoundFacts: (gameIdOrSlug: string, round?: number) => Promise<void>;
@@ -27,6 +29,16 @@ export interface ExplorerNav {
   openSeasons: (seasonIdOrSlug?: string) => Promise<void>;
   openAgents: () => Promise<void>;
   openAgentDetail: (agentId: string) => Promise<void>;
+  openProductionScene?: (args: {
+    gameIdOrSlug: string;
+    audience: string;
+    sceneKey: string;
+    versionId?: string;
+  }) => Promise<void>;
+  refreshCurrentTool?: (
+    toolName: string,
+    args: Record<string, unknown>,
+  ) => Promise<{ status: "ok" | "stale" | "rejected" | "transient_error"; message?: string }>;
   openReplay: (opts: ReplayHandoffOptions) => Promise<void>;
   attachContext: (
     label: string,
