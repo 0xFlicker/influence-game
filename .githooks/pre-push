@@ -53,10 +53,13 @@ if [ "${1:-}" = "--verify-head" ]; then
   head_oid="$(git rev-parse HEAD)"
   local_ref="$(git symbolic-ref -q HEAD || echo "HEAD")"
   remote_oid="$zero_oid"
-  if upstream_ref="$(git rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null)"; then
-    remote_oid="$(git rev-parse --verify --quiet "$upstream_ref" || echo "$zero_oid")"
+  target_ref=""
+  if target_ref="$(git rev-parse --symbolic-full-name '@{push}' 2>/dev/null)"; then
+    remote_oid="$(git rev-parse --verify --quiet "$target_ref" || echo "$zero_oid")"
+  elif target_ref="$(git rev-parse --symbolic-full-name '@{upstream}' 2>/dev/null)"; then
+    remote_oid="$(git rev-parse --verify --quiet "$target_ref" || echo "$zero_oid")"
   fi
-  if [ "$local_ref" = "refs/heads/main" ]; then
+  if [ "$local_ref" = "refs/heads/main" ] || [[ "$target_ref" == refs/remotes/*/main ]]; then
     pushing_main=1
   fi
   pushed_oids+=("$head_oid")

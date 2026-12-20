@@ -116,6 +116,12 @@ describe("PostgreSQL test runner library", () => {
     expect(wide.connectionSlots).toBeGreaterThan(wide.cpuSlots);
     expect(wide.maxClusterSlots).toBe(8);
 
+    // 50 connections on 18 CPUs -> capped by connection slots (5) rather than CPU slots (8)
+    const connLimited = resolveClusterSlotBudget({ maxConnections: 50, effectivePoolMax: 6, cpuCount: 18 });
+    expect(connLimited.connectionSlots).toBe(5);
+    expect(connLimited.cpuSlots).toBe(8);
+    expect(connLimited.maxClusterSlots).toBe(5);
+
     // Undersized cluster that cannot safely fit even 1 shard must fail closed.
     expect(() =>
       resolveClusterSlotBudget({ maxConnections: 12, effectivePoolMax: 6, cpuCount: 4 }),
