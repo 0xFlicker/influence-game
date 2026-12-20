@@ -537,10 +537,13 @@ function resolveDefaultAwsCredentialCacheKey(
     const exporterSuffix = options.exportProfileCredentials
       ? `:exporter-${getCustomFunctionId(options.exportProfileCredentials)}`
       : "";
+    const effectiveEnv = buildProfileChildEnv(env);
     const configSources = [
-      env.AWS_CONFIG_FILE?.trim() ?? "",
-      env.AWS_SHARED_CREDENTIALS_FILE?.trim() ?? "",
-      env.AWS_SSO_CACHE_DIR?.trim() ?? "",
+      effectiveEnv.HOME?.trim() ?? "",
+      effectiveEnv.USERPROFILE?.trim() ?? "",
+      effectiveEnv.AWS_CONFIG_FILE?.trim() ?? "",
+      effectiveEnv.AWS_SHARED_CREDENTIALS_FILE?.trim() ?? "",
+      effectiveEnv.AWS_SSO_CACHE_DIR?.trim() ?? "",
     ];
     const configScope = configSources.some(Boolean)
       ? `:cfg-${sha256Hex(configSources.join("\0")).slice(0, 12)}`

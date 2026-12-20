@@ -548,6 +548,43 @@ test("pre-dispatch WIF authentication failures abort without opening journal or 
       chargeUncertain: false,
       availabilityFailure: false,
     });
+
+    // 3. Provider returns 401, then refresh STS call throws native TimeoutError -> still closes uncharged (no replay started)
+    begins = [];
+    receipts = [];
+    resetAwsOidcTokenCacheForTests();
+    stsCalls = 0;
+    globalThis.fetch = Object.assign(
+      async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("https://sts.us-west-1.amazonaws.com/")) {
+          stsCalls += 1;
+          if (stsCalls === 1) {
+            return new Response(
+              `<?xml version="1.0"?><GetWebIdentityTokenResponse><GetWebIdentityTokenResult><WebIdentityToken>a.b.c</WebIdentityToken><Expiration>2027-01-01T00:05:00Z</Expiration></GetWebIdentityTokenResult></GetWebIdentityTokenResponse>`,
+              { status: 200 },
+            );
+          }
+          throw new DOMException("The operation timed out.", "TimeoutError");
+        }
+        if (url === "https://auth.openai.com/oauth/token") {
+          return Response.json({ access_token: "oa-token-timeout-1", expires_in: 300 });
+        }
+        return new Response("unauthorized", { status: 401 });
+      },
+      { preconnect: originalFetch.preconnect },
+    );
+    await expect(
+      generateVisualImage(openAiRequest, journal, undefined, true, { model: "google:gemini-nano-banana-3", trigger: "availability_and_moderation" }),
+    ).rejects.toThrow(/authentication refresh failed after HTTP 401/i);
+    expect(begins).toEqual(["openai"]);
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0]).toMatchObject({
+      provider: "openai",
+      status: 401,
+      chargeUncertain: false,
+      availabilityFailure: false,
+    });
   } finally {
     resetAwsOidcTokenCacheForTests();
     if (prevIdp === undefined) delete process.env.OPENAI_IDENTITY_PROVIDER_ID; else process.env.OPENAI_IDENTITY_PROVIDER_ID = prevIdp;

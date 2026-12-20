@@ -1232,6 +1232,36 @@ describe("aws-oidc-auth", () => {
     );
     expect(credsA.accessKeyId).toBe("ASIAMOCKA");
     expect(credsB.accessKeyId).toBe("ASIAMOCKB");
+
+    // Same exporter and profile across distinct HOME directories must not share cached credentials
+    let homeExporterCalls = 0;
+    const homeScopedExporter = async (_profile: string, targetEnv: NodeJS.ProcessEnv) => {
+      homeExporterCalls += 1;
+      return JSON.stringify({
+        Version: 1,
+        AccessKeyId: targetEnv.HOME === "/mock/a" ? "ASIAHOMEA" : "ASIAHOMEB",
+        SecretAccessKey: "secret-home",
+        SessionToken: `sess-${homeExporterCalls}`,
+        Expiration: "2027-01-01T02:00:00Z",
+      });
+    };
+    const homeA = await resolveDefaultAwsRuntimeCredentials(
+      "us-west-1",
+      { AWS_PROFILE: "same-home-profile", HOME: "/mock/a" },
+      exchangeFetch,
+      () => Date.parse("2027-01-01T00:00:00.000Z"),
+      { exportProfileCredentials: homeScopedExporter },
+    );
+    const homeB = await resolveDefaultAwsRuntimeCredentials(
+      "us-west-1",
+      { AWS_PROFILE: "same-home-profile", HOME: "/mock/b" },
+      exchangeFetch,
+      () => Date.parse("2027-01-01T00:00:00.000Z"),
+      { exportProfileCredentials: homeScopedExporter },
+    );
+    expect(homeA.accessKeyId).toBe("ASIAHOMEA");
+    expect(homeB.accessKeyId).toBe("ASIAHOMEB");
+    expect(homeExporterCalls).toBe(2);
   });
 
   test("F-016: auth wrappers invalidate the active credential-source cache key after mutable env switches profiles", async () => {

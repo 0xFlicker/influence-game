@@ -1,7 +1,6 @@
 import { visualFailureEvidence, type VisualFailureEvidence } from "./visual-diagnostics.js";
 import { createHash } from "node:crypto";
 import {
-  AwsOidcAuthError,
   fetchWithGeminiAuth,
   fetchWithOpenAIAuth,
   isGeminiAuthConfigured,
@@ -294,6 +293,7 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
       journalOpened = true;
       start = Date.now();
     }
+    lastDispatchedStatus = null;
     const res = await fetch(reqInput, reqInit);
     lastDispatchedStatus = res.status;
     return res;
@@ -314,7 +314,7 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
       const message = error instanceof Error ? error.message : String(error);
       throw new VisualImageFailure(`Failed to authenticate ${provider} image request before dispatch: ${message}`, false);
     }
-    if (lastDispatchedStatus === 401 && error instanceof AwsOidcAuthError) {
+    if (lastDispatchedStatus === 401) {
       await journal.finish({
         provider, model, requestHash, requestId: null, status: 401,
         elapsedMs: Date.now() - start, usage: null, chargeUncertain: false,

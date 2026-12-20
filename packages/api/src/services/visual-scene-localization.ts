@@ -4,7 +4,7 @@ import sharp from "sharp";
 import { createHash } from "node:crypto";
 import type { VisualImageJournal, VisualImageReceipt } from "./visual-image-provider.js";
 import { decodePartialVisualLocalization, partialVisualLocalizationSchema, decodeVisualLocalization, visualLocalizationSchema, decodeVisualIdentities, visualIdentitySchema } from "@influence/engine/visual-localization";
-import { AwsOidcAuthError, fetchWithOpenAIAuth } from "@influence/engine/aws-oidc-auth";
+import { fetchWithOpenAIAuth } from "@influence/engine/aws-oidc-auth";
 import { normalizeProviderSafetyId } from "@influence/engine/provider-safety-id";
 import type { VisualPlayerAnchor } from "@influence/engine/visual-mode";
 
@@ -66,6 +66,7 @@ export async function localizeVisualScene(input: {
       journalOpened = true;
       startedAt = Date.now();
     }
+    lastDispatchedStatus = null;
     const res = await fetch(reqInput, reqInit);
     lastDispatchedStatus = res.status;
     return res;
@@ -91,7 +92,7 @@ export async function localizeVisualScene(input: {
     if (reservationError !== null) throw reservationError;
     if (!journalOpened) throw error;
     receipt.elapsedMs = Date.now() - startedAt;
-    if (lastDispatchedStatus === 401 && error instanceof AwsOidcAuthError) {
+    if (lastDispatchedStatus === 401) {
       receipt.status = 401;
       receipt.chargeUncertain = false;
       receipt.failure = visualFailureEvidence(error, "http");
