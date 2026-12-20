@@ -160,7 +160,9 @@ export async function prepareVisualGameAssets(db: DrizzleDB, gameId: string, ass
       const roomConfig = operationConfig(roomOpKey);
       const roomPrompt = room.id === "diary"
         ? `${VISUAL_HOUSE_STYLE}. Empty setting: ${room.name}. ${room.direction}. Close, personal, quiet eye-level confessional camera view with zero people and no text. Center one inviting empty high-backed confessional armchair facing the camera with deep purple velvet curtains framing the left and right sides and generous headroom above the chair. No microphones, cameras, or clutter.`
-        : `${VISUAL_HOUSE_STYLE}. Empty setting: ${room.name}. ${room.direction}. Wide room view, no people, no text. Preserve uncluttered conversational furniture sections with generous headroom: ${JSON.stringify(room.sections)}. This is a lived-in social strategy game house, not a clinical studio.`;
+        : room.id === "tribunal"
+          ? `${VISUAL_HOUSE_STYLE}. Empty setting: ${room.name}. ${room.direction}. Wide room view, zero people, no text. Show three matching dark wood and charcoal upholstered armchairs arranged in one open semicircular arc against a calm neutral matte charcoal plaster wall with subtle dark wood trim, generous headroom, unobstructed floor space in front of the chairs, and explicitly no coffee table, center table, podium, windows, or busy doorways behind the seats.`
+          : `${VISUAL_HOUSE_STYLE}. Empty setting: ${room.name}. ${room.direction}. Wide room view, no people, no text. Preserve uncluttered conversational furniture sections with generous headroom: ${JSON.stringify(room.sections)}. This is a lived-in social strategy game house, not a clinical studio.`;
       const image = saved?.image ?? (await renderVisualAssetBestEffort(db, { gameId, operationKey: roomOpKey, beforeDispatch: assertBoundary, fallback: roomConfig.fallback,
         request: { operation: "create", background: "opaque", width: 1536, height: 864, references: [], imageModel: roomConfig.imageModel, prompt: roomPrompt } }))?.image;
       if (!image) continue;

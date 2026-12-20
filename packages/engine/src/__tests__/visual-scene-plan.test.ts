@@ -37,11 +37,32 @@ test("cue changes alone do not invalidate a reusable scene; empty rooms require 
   expect(visualRenderGroups(planVisualScene({ ...base, cast: [] }))).toEqual([]);
 });
 
-test("role changes re-stage addresses and finalists separately from listeners", () => {
-  const previous = planVisualScene({ ...base, roomId: "tribunal", roles: { p0: "addressing" } });
-  const next = planVisualScene({ ...base, roomId: "tribunal", previous, roles: { p1: "addressing" } });
-  expect(next.placements.find((p) => p.playerId === "p1")?.sectionId).toBe("address");
-  expect(next.placements.find((p) => p.playerId === "p0")?.sectionId).toBe("listeners");
+test("tribunal uses one unified three-chair arc while finals still separate finalists from jurors", () => {
+  const finalThree = cast.slice(0, 3);
+  const previous = planVisualScene({ roomId: "tribunal", backgroundArtifactId: "tribunal-v2", cast: finalThree });
+  expect(previous.roomVersion).toBe(2);
+  expect(previous.placements.every((p) => p.sectionId === "tribunal-arc")).toBe(true);
+  const next = planVisualScene({ roomId: "tribunal", backgroundArtifactId: "tribunal-v2", cast: finalThree, previous });
+  expect(sameVisualArrangement(previous, next)).toBe(true);
+
+  // Historical roomVersion: 1 Tribunal scenes using "address" / "listeners" sections still group cleanly.
+  const legacyTribunalPlan = {
+    version: 1 as const,
+    roomId: "tribunal" as const,
+    roomVersion: 1,
+    backgroundArtifactId: "tribunal-v1",
+    cast: finalThree,
+    placements: [
+      { playerId: "p0", sectionId: "address", position: "left seat", role: "addressing" as const },
+      { playerId: "p1", sectionId: "listeners", position: "left seat", role: "participant" as const },
+      { playerId: "p2", sectionId: "listeners", position: "center seat", role: "participant" as const },
+    ],
+    allianceGroups: [],
+    cues: [],
+  };
+  expect(visualRoomCropGroups(legacyTribunalPlan)).toEqual([legacyTribunalPlan.placements]);
+  expect(visualRenderGroups(legacyTribunalPlan)).toEqual([legacyTribunalPlan.placements]);
+
   const finals = planVisualScene({ ...base, roomId: "finals", roles: { p0: "finalist", p1: "finalist" } });
   expect(finals.placements.filter((p) => p.sectionId === "finalists").map((p) => p.playerId)).toEqual(["p0", "p1"]);
 });

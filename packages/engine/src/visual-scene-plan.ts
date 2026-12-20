@@ -71,7 +71,6 @@ export function planVisualScene(input: {
   const slotKey = (sectionId: string, position: string) => JSON.stringify([sectionId, position]);
   const roleFor = (id: string) => input.roles?.[id] ?? "participant";
   const sectionForRole = (role: VisualPlacement["role"]) => {
-    if (input.roomId === "tribunal") return role === "addressing" ? ["address"] : ["listeners"];
     if (input.roomId === "finals") return role === "finalist" ? ["finalists"] : ["jury-left", "jury-right"];
     return room.sections.map((section) => section.id);
   };
@@ -128,12 +127,29 @@ export function sameVisualArrangement(left: VisualScenePlan, right: VisualSceneP
   return normalized(left) === normalized(right);
 }
 
+function orderedPlacementsByRoomSections(plan: VisualScenePlan): VisualPlacement[][] {
+  const currentSections = VISUAL_ROOMS[plan.roomId].sections;
+  const knownSectionIds = new Set(currentSections.map((section) => section.id));
+  const buckets: VisualPlacement[][] = [];
+  for (const section of currentSections) {
+    const members = plan.placements.filter((placement) => placement.sectionId === section.id);
+    if (members.length) buckets.push(members);
+  }
+  // Preserve historical persisted plans whose section IDs predate a room version bump
+  // (e.g., v1 Tribunal scenes with "address" / "listeners" placements).
+  const legacySections = [...new Set(plan.placements.map((placement) => placement.sectionId).filter((id) => !knownSectionIds.has(id)))];
+  for (const legacySectionId of legacySections) {
+    const members = plan.placements.filter((placement) => placement.sectionId === legacySectionId);
+    if (members.length) buckets.push(members);
+  }
+  return buckets;
+}
+
 /** Frozen grouping for inspecting historical section:v2 provider evidence. New renders populate distinct crops of a wide background. */
 export function visualRenderGroups(plan: VisualScenePlan): VisualPlacement[][] {
   if (plan.cast.length <= 4) return plan.cast.length ? [[...plan.placements]] : [];
   const result: VisualPlacement[][] = [];
-  for (const section of VISUAL_ROOMS[plan.roomId].sections) {
-    const members = plan.placements.filter((placement) => placement.sectionId === section.id);
+  for (const members of orderedPlacementsByRoomSections(plan)) {
     for (let index = 0; index < members.length; index += 4) result.push(members.slice(index, index + 4));
   }
   return result;
@@ -141,7 +157,7 @@ export function visualRenderGroups(plan: VisualScenePlan): VisualPlacement[][] {
 
 /** Ordered distinct room regions, with no more than four character references per region. */
 export function visualRoomCropGroups(plan: VisualScenePlan): VisualPlacement[][] {
-  const ordered = VISUAL_ROOMS[plan.roomId].sections.flatMap(section => plan.placements.filter(p => p.sectionId === section.id));
+  const ordered = orderedPlacementsByRoomSections(plan).flat();
   const ids = new Set(plan.cast.map(member => member.id));
   if (ordered.length !== ids.size || ids.size !== plan.cast.length || new Set(ordered.map(p => p.playerId)).size !== ids.size || ordered.some(p => !ids.has(p.playerId))) throw new Error("Scene placements do not cover the frozen cast");
   return Array.from({ length: Math.ceil(ordered.length / 4) }, (_, index) => ordered.slice(index * 4, index * 4 + 4));

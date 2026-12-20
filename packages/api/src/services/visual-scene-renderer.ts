@@ -187,7 +187,9 @@ export async function renderVisualCandidate(db: DrizzleDB, scene: StoredVisualSc
           ? `This is view ${index + 1} of ${groups.length}: the first image is ONLY this distinct region cropped from a wide room. Keep its camera, crop framing, architecture, and furniture fixed, especially where lines and objects meet neighboring views at the crop edges. Do not reconstruct the entire room or add furniture from other regions. Stage contestants naturally with headroom and keep them clear of the joins where possible. Place their head centers from image left to right in the exact order of the contestant list below.`
           : plan.roomId === "diary"
             ? "Frame the contestant comfortably seated in the centered Diary Room armchair looking toward the camera."
-            : "Show the whole conversation in one wide view.";
+            : plan.roomId === "tribunal"
+              ? "Show all Tribunal finalists seated in one open three-chair semicircular arc with unobstructed floor space in front, a calm neutral matte charcoal plaster backdrop behind them (no busy doorways or windows), and explicitly no coffee table, center table, or foreground furniture."
+              : "Show the whole conversation in one wide view.";
         const rendered = await renderImage({ gameId, sceneId: scene.id, repairJobId: options.jobId,
           operationKey: `${renderKey}:room-crop:v1:${index}`, reuseOperationKey: reuse(`room-crop:v1:${index}`), signal, beforeDispatch,
           allowFallback: options.jobId ? true : scene.renderRevision === 0,

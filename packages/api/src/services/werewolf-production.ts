@@ -120,7 +120,7 @@ function canonicalWerewolfScenes(gameId:string,events:readonly WerewolfEvent[],s
     const participants = descriptor.participantIds.map(id => ({ id, name: state.players.find(player => player.id === id)!.name }));
     const data = { sceneId: scene?.id ?? null, roomId, round: descriptor.day, boundarySequence, afterDialogueSequence: boundarySequence,
       participants, roles: {}, allianceGroups: [], cues: [] };
-    return { ...data, purpose, wolfIds: descriptor.wolfIds, key: sha256StableJson({ gameId, roomId, boundarySequence }),
+    return { ...data, phase: purpose === "village" ? "day" : "night", stage: purpose, purpose, wolfIds: descriptor.wolfIds, key: sha256StableJson({ gameId, roomId, boundarySequence }),
       previewHash: sha256StableJson({ ...data, sceneId: undefined, descriptor }),
       roomName: purpose === "village" ? "Village round table" : purpose === "pack" ? "Private pack cellar" : "Moonlit hunt",
       audience: purpose === "village" ? "public" : "pack", available: false, originalFailed: scene?.status === "failed" };

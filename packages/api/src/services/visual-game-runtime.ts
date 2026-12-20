@@ -60,10 +60,6 @@ export function createVisualGameRuntime(db: DrizzleDB, gameId: string, ownerEpoc
         const previous = await applyPublishedVisualScene(db, await readCurrentVisualScene(db, gameId, roomId));
         const roles: Record<string, VisualPlacement["role"]> = {};
         if (roomId === "finals") for (const id of ids) roles[id] = state.getAlivePlayerIds().includes(id) ? "finalist" : "juror";
-        if (roomId === "tribunal") {
-          const accused = snapshot.canonicalEvents.filter((event) => event.type === "endgame.speech_recorded" && event.round === state.round && event.payload.speechKind === "accusation");
-          for (const event of accused) if (event.type === "endgame.speech_recorded" && event.payload.targetId) roles[event.payload.targetId] = "addressing";
-        }
         const cues = snapshot.canonicalEvents.filter((event): event is Extract<CanonicalGameEvent, { type: "visual.cue_recorded" }> => event.type === "visual.cue_recorded" && event.payload.sceneId === previous?.id)
           .map((event) => ({ playerId: event.payload.playerId, cue: event.payload.cue }));
         const plan = roomId === "finals" ? planFinalsScene(state, assets.cast, assets.backgrounds.finals ?? null, previous ?? undefined) : planVisualScene({ roomId, backgroundArtifactId: assets.backgrounds[roomId] ?? null, cast, roles, previous: previous?.plan,

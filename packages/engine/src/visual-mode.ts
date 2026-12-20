@@ -3,12 +3,18 @@ import { Phase } from "./types";
 export type VisualRoomId = "lobby" | "mingle-1" | "mingle-2" | "mingle-3" | "mingle-4" | "mingle-5" | "tribunal" | "finals" | "diary";
 export interface VisualRoomDefinition {
   id: VisualRoomId;
-  version: 1;
+  version: number;
   name: string;
   direction: string;
   sections: readonly { id: string; furniture: string; positions: readonly string[] }[];
 }
-const room = (id: VisualRoomId, name: string, direction: string, sections: VisualRoomDefinition["sections"]): VisualRoomDefinition => ({ id, version: 1, name, direction, sections });
+const room = (
+  id: VisualRoomId,
+  name: string,
+  direction: string,
+  sections: VisualRoomDefinition["sections"],
+  version = 1,
+): VisualRoomDefinition => ({ id, version, name, direction, sections });
 const seating = (id: string, furniture: string) => ({ id, furniture, positions: ["left seat", "center seat", "right seat", "foreground chair", "standing left", "standing right"] });
 
 /** Stable art direction and reusable staging inventory; never a gameplay capacity limit. */
@@ -25,10 +31,19 @@ export const VISUAL_ROOMS: Readonly<Record<VisualRoomId, VisualRoomDefinition>> 
   "mingle-3": room("mingle-3", "Reading lounge", "Muted blue upholstery, dark wood and sparse shelving. Warm reading lamps, no busy wall of books.", [seating("reading", "blue couch and dark wood armchairs")]),
   "mingle-4": room("mingle-4", "Music room", "Ochre upholstery, warm wood and one upright piano as a background landmark. Soft architectural lighting.", [seating("music", "ochre settee and wood-framed chairs")]),
   "mingle-5": room("mingle-5", "Den", "Muted plum upholstery, warm grey plaster and walnut furniture. A low coffee table, simple wall sconces and soft warm lighting; quiet and uncluttered.", [seating("den", "plum sofa, walnut-framed armchairs and a low coffee table")]),
-  tribunal: room("tribunal", "Tribunal", "Charcoal walls, dark wood and restrained overhead lighting. A tense contemporary house setting, never a courtroom.", [
-    seating("address", "separate chairs for the person addressing the room and the responding player"),
-    seating("listeners", "dark upholstered listener benches"),
-  ]),
+  tribunal: room(
+    "tribunal",
+    "Tribunal",
+    "Neutral matte charcoal plaster walls, subtle dark wood trim, quiet warm-neutral floor, and restrained overhead lighting. A tense, uncluttered contemporary house tribunal room, never a courtroom. Keep the backdrop calm and uniform behind the seats with no busy doorways, windows, shelving, or visual clutter. Explicitly no coffee table, center table, podium, or foreground furniture blocking the lower frame so finalists sit cleanly in an open three-chair arc.",
+    [
+      {
+        id: "tribunal-arc",
+        furniture: "three matching dark wood and charcoal upholstered armchairs arranged in one open semicircular arc with unobstructed floor space in front and no center table",
+        positions: ["left chair", "center chair", "right chair", "standing left", "standing center", "standing right"],
+      },
+    ],
+    2,
+  ),
   finals: room("finals", "Finals", "Pale stone, warm brass, symmetrical staging and brighter focused lighting. Ceremonial without trophies or podiums.", [
     seating("finalists", "distinct finalist armchairs"),
     seating("jury-left", "left jury bench facing finalists"),
