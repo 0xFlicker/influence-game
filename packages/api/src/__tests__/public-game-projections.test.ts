@@ -1892,7 +1892,7 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       let blocked = false;
       while (Date.now() < deadline) {
         const waiting = await tx.execute(
-          sql`SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted LIMIT 1`,
+          sql`SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) LIMIT 1`,
         );
         if (waiting.length > 0) {
           blocked = true;
@@ -3958,7 +3958,7 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       let blocked = false;
       while (Date.now() < deadline) {
         const waiting = await tx.execute(
-          sql`SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted LIMIT 1`,
+          sql`SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) LIMIT 1`,
         );
         if (waiting.length > 0) {
           blocked = true;
@@ -4201,7 +4201,7 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       let blocked = false;
       while (Date.now() < deadline) {
         const waiting = await tx.execute(
-          sql`SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted LIMIT 1`,
+          sql`SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) LIMIT 1`,
         );
         if (waiting.length > 0) {
           blocked = true;

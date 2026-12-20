@@ -122,70 +122,62 @@ const ROLES = [
 
 export async function seedRBAC(db: DrizzleDB): Promise<void> {
   await db.transaction(async (tx) => {
-    // 1. Seed permissions — upsert by name
-    const permissionIds = new Map<string, string>();
+    // 1. Seed permissions — bulk upsert by name
+    await tx
+      .insert(schema.permissions)
+      .values(
+        PERMISSIONS.map((perm) => ({
+          id: randomUUID(),
+          name: perm.name,
+          description: perm.description,
+        })),
+      )
+      .onConflictDoNothing({ target: schema.permissions.name });
 
-    for (const perm of PERMISSIONS) {
-      const existing = (await tx
-        .select({ id: schema.permissions.id })
-        .from(schema.permissions)
-        .where(sql`${schema.permissions.name} = ${perm.name}`))[0];
+    const existingPermissions = await tx
+      .select({ id: schema.permissions.id, name: schema.permissions.name })
+      .from(schema.permissions);
+    const permissionIds = new Map(existingPermissions.map((row) => [row.name, row.id]));
 
-      if (existing) {
-        permissionIds.set(perm.name, existing.id);
-      } else {
-        const id = randomUUID();
-        await tx.insert(schema.permissions)
-          .values({ id, name: perm.name, description: perm.description });
-        permissionIds.set(perm.name, id);
-      }
+    // 2. Seed roles — bulk upsert by name, keeping producer description current
+    await tx
+      .insert(schema.roles)
+      .values(
+        ROLES.map((role) => ({
+          id: randomUUID(),
+          name: role.name,
+          description: role.description,
+          isSystem: role.isSystem,
+        })),
+      )
+      .onConflictDoNothing({ target: schema.roles.name });
+
+    const producerRole = ROLES.find((role) => role.name === "producer");
+    if (producerRole) {
+      await tx
+        .update(schema.roles)
+        .set({ description: producerRole.description })
+        .where(eq(schema.roles.name, "producer"));
     }
 
-    // 2. Seed roles — upsert by name
-    const roleIds = new Map<string, string>();
+    const existingRoles = await tx
+      .select({ id: schema.roles.id, name: schema.roles.name })
+      .from(schema.roles);
+    const roleIds = new Map(existingRoles.map((row) => [row.name, row.id]));
 
-    for (const role of ROLES) {
-      const existing = (await tx
-        .select({ id: schema.roles.id })
-        .from(schema.roles)
-        .where(sql`${schema.roles.name} = ${role.name}`))[0];
-
-      if (existing) {
-        if (role.name === "producer") {
-          await tx.update(schema.roles).set({ description: role.description }).where(sql`${schema.roles.id} = ${existing.id}`);
-        }
-        roleIds.set(role.name, existing.id);
-      } else {
-        const id = randomUUID();
-        await tx.insert(schema.roles)
-          .values({
-            id,
-            name: role.name,
-            description: role.description,
-            isSystem: role.isSystem,
-          });
-        roleIds.set(role.name, id);
-      }
-    }
-
-    // 3. Seed role_permissions — skip duplicates via select-then-insert
-    for (const role of ROLES) {
+    // 3. Seed role_permissions — bulk insert, ignoring existing mappings
+    const rolePermissionRows = ROLES.flatMap((role) => {
       const roleId = roleIds.get(role.name)!;
-      for (const permName of role.permissions) {
-        const permId = permissionIds.get(permName)!;
-
-        const existing = (await tx
-          .select({ roleId: schema.rolePermissions.roleId })
-          .from(schema.rolePermissions)
-          .where(
-            sql`${schema.rolePermissions.roleId} = ${roleId} AND ${schema.rolePermissions.permissionId} = ${permId}`,
-          ))[0];
-
-        if (!existing) {
-          await tx.insert(schema.rolePermissions)
-            .values({ roleId, permissionId: permId });
-        }
-      }
+      return role.permissions.map((permName) => ({
+        roleId,
+        permissionId: permissionIds.get(permName)!,
+      }));
+    });
+    if (rolePermissionRows.length > 0) {
+      await tx
+        .insert(schema.rolePermissions)
+        .values(rolePermissionRows)
+        .onConflictDoNothing();
     }
   });
 

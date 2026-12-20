@@ -49,7 +49,7 @@ test("PostgreSQL tests stay off automatic CI and manual Linux gate covers every 
   const api = await Bun.file(new URL("../packages/api/package.json", import.meta.url)).json();
   expect(api.scripts["test:postgres"]).toContain("run-postgres-tests.ts");
   const runner = await Bun.file(new URL("../packages/api/src/scripts/run-postgres-tests.ts", import.meta.url)).text();
-  expect(runner).toContain("const SHARD_COUNT = 4");
+  expect(runner).toContain("resolveDefaultShardCount");
   expect(runner).toContain('"--max-concurrency"');
   expect(runner).toContain("TEMPLATE template0");
   expect(runner).toContain("Promise.all(shardRuns)");

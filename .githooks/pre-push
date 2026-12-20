@@ -153,11 +153,13 @@ record_cache() {
   touch "$cache_file"
   if ! grep -Fqx "${verified_oid} ${lane}" "$cache_file"; then
     printf '%s %s\n' "$verified_oid" "$lane" >> "$cache_file"
-    # Keep the cache file bounded.
+    # Keep the cache file bounded using a PID-scoped temp file so concurrent
+    # worktree pushes do not clobber each other's rename target.
     local line_count
     line_count="$(wc -l < "$cache_file" | tr -d ' ')"
     if [ "$line_count" -gt 200 ]; then
-      tail -n 200 "$cache_file" > "${cache_file}.tmp" && mv "${cache_file}.tmp" "$cache_file"
+      local tmp_file="${cache_file}.tmp.$$"
+      tail -n 200 "$cache_file" > "$tmp_file" && mv "$tmp_file" "$cache_file"
     fi
   fi
 }
