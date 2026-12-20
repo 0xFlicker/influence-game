@@ -1134,9 +1134,19 @@ export async function retryAudioTrack(
     throw new AudioTrackConflict("Choose a valid Gemini delivery mode (flex, batch, flex_fallback, or standard)");
   }
   await db.transaction(async tx => {
-    const [track] = await tx.select().from(tracks).where(and(eq(tracks.id, trackId), eq(tracks.gameId, gameId))).for("update");
+    // Lock the game row first to match queueSparseAudioGenerate's lock order (games -> tracks -> credits)
+    // and serialize retry admission against concurrent sparse partial-track publication.
+    await tx.select({ id: schema.games.id }).from(schema.games).where(eq(schema.games.id, gameId)).for("update");
+    const gameTracks = await tx.select().from(tracks).where(eq(tracks.gameId, gameId)).for("update");
+    const track = gameTracks.find(row => row.id === trackId);
     if (!track || track.status !== "failed") throw new AudioTrackConflict("Only a failed audio track can be retried");
     if (track.mode === "live" && !track.active) throw new AudioTrackConflict("A superseded live track cannot be retried");
+    const otherTracks = gameTracks.filter(row => row.id !== track.id);
+    const otherActive = otherTracks.find(row => row.active);
+    if (!track.active && otherActive && track.predecessorId !== otherActive.id) {
+      throw new AudioTrackConflict("A superseded audio track cannot be retried after another track became active");
+    }
+    await assertNoActiveAudioGenerationOnTracks(tx, otherTracks);
     const [priorHold] = await tx
       .select({
         userId: schema.creditHolds.userId,

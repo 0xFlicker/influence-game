@@ -534,7 +534,7 @@ describe("Studio session-spend API, tasks cost rollups, and RBAC", () => {
       studioSessionId: sessionId,
       gameId,
       operationKind: "visual_scene",
-      targetId: "vrj-settled",
+      targetId: "spend-vrj-1",
       holdMillicredits: 30_000,
       isProducer: true,
     });
@@ -774,7 +774,7 @@ describe("Studio session-spend API, tasks cost rollups, and RBAC", () => {
 
     expect(tasksBody.tasks.find(t => t.kind === "render_export")).toMatchObject({
       costMicrousd: 12_500,
-      billedMillicredits: 2_500,
+      billedMillicredits: null,
       unpriced: false,
     });
     expect(tasksBody.tasks.find(t => t.kind === "visual_scene")).toMatchObject({
@@ -784,12 +784,12 @@ describe("Studio session-spend API, tasks cost rollups, and RBAC", () => {
     });
     expect(tasksBody.tasks.find(t => t.kind === "house_cut")).toMatchObject({
       costMicrousd: 25_000,
-      billedMillicredits: 5_000,
+      billedMillicredits: null,
       unpriced: false,
     });
     expect(tasksBody.tasks.find(t => t.kind === "audio_track")).toMatchObject({
       costMicrousd: 3_000,
-      billedMillicredits: 600,
+      billedMillicredits: null,
       unpriced: false,
     });
   });

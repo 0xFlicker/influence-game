@@ -35,18 +35,35 @@ export async function dispatchRenderJobs(db:DrizzleDB) {
   // Public publication is the trailer's completion authority, even if the
   // worker/bridge loses its response or a newer rerender has already started.
   const now = new Date();
-  const autoSucceeded = await db.update(schema.renderJobs).set({state:"succeeded",failure:null,progress:100,leaseExpiresAt:null,finishedAt:now,updatedAt:now.toISOString()})
-    .where(sql`${schema.renderJobs.workload}='trailer' AND ${schema.renderJobs.state} IN ('rendering','uploading','failed') AND EXISTS (
-      SELECT 1 FROM game_postgame_media m WHERE m.game_id=${schema.renderJobs.gameId}
-      AND m.current_ready_render_version=${schema.renderJobs.sourceRenderVersion}
-      AND m.current_ready_artifact_metadata IS NOT NULL)`).returning();
-  for (const row of autoSucceeded) {
-    const attemptCost = computeRenderJobAttemptCostMicrousd(row, now);
-    await db.transaction(async tx => {
-      await tx.update(schema.renderJobs).set({ costMicrousd: (row.costMicrousd ?? 0) + attemptCost }).where(eq(schema.renderJobs.id, row.id));
-      await finalizeRenderJobHold(tx, row, "succeeded", now);
-    });
-  }
+  await db.transaction(async (tx) => {
+    const autoSucceededCandidates = await tx
+      .select()
+      .from(schema.renderJobs)
+      .where(sql`${schema.renderJobs.workload}='trailer' AND ${schema.renderJobs.state} IN ('rendering','uploading','failed') AND EXISTS (
+        SELECT 1 FROM game_postgame_media m WHERE m.game_id=${schema.renderJobs.gameId}
+        AND m.current_ready_render_version=${schema.renderJobs.sourceRenderVersion}
+        AND m.current_ready_artifact_metadata IS NOT NULL)`)
+      .for("update");
+    for (const row of autoSucceededCandidates) {
+      const attemptCost = computeRenderJobAttemptCostMicrousd(row, now);
+      const [updated] = await tx
+        .update(schema.renderJobs)
+        .set({
+          state: "succeeded",
+          failure: null,
+          progress: 100,
+          leaseExpiresAt: null,
+          finishedAt: now,
+          costMicrousd: (row.costMicrousd ?? 0) + attemptCost,
+          updatedAt: now.toISOString(),
+        })
+        .where(eq(schema.renderJobs.id, row.id))
+        .returning();
+      if (updated) {
+        await finalizeRenderJobHold(tx, row, "succeeded", now);
+      }
+    }
+  });
   const expired = await db.transaction(async tx => {
     const candidates = await tx.select().from(schema.renderJobs)
       .where(sql`state IN ('rendering','uploading') AND lease_expires_at <= ${now.toISOString()}`)

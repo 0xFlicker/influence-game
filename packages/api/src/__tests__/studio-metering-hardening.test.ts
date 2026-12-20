@@ -49,6 +49,7 @@ import {
   recordDirectLedgerEntry,
   renderJobHoldKey,
   reserveCreditHold,
+  settleCreditHold,
   STUDIO_SESSION_ID_HEADER,
 } from "../services/credit-metering.js";
 import {
@@ -3193,9 +3194,32 @@ describe("Pass A metering, render retry, sparse audio, and retake hardening", ()
     expect(pub?.clips.find(clip => clip.momentId === moment0)?.versionId).toBeTruthy();
     expect(pub?.clips.find(clip => clip.momentId === moment2)?.versionId).toBeTruthy();
     expect(pub?.clips.find(clip => clip.momentId === (line1.productionMomentId ?? line1.momentId))).toBeUndefined();
+
+    // F-001: Retrying the superseded inactive failed full backfill MUST be rejected before reserving
+    // credits or resetting clips so it can never collide with audio_tracks_active_unique.
+    await expect(
+      retryAudioTrack(db, gameId, failedFullTrack!.id, { userId: "producer-user", isProducer: true }),
+    ).rejects.toBeInstanceOf(AudioTrackConflict);
+    const [failedFullStillFailed] = await db
+      .select()
+      .from(schema.gameAudioTracks)
+      .where(eq(schema.gameAudioTracks.id, failedFullTrack!.id));
+    expect(failedFullStillFailed?.status).toBe("failed");
+    expect(failedFullStillFailed?.active).toBe(false);
+    expect(
+      await db
+        .select()
+        .from(schema.creditHolds)
+        .where(
+          and(
+            eq(schema.creditHolds.operationKind, "audio_track"),
+            eq(schema.creditHolds.targetId, failedFullTrack!.id),
+          ),
+        ),
+    ).toHaveLength(0);
   });
 
-  test("PR #583 R2 Finding 2: readProductionTasks hydrates settled billedMillicredits strictly from credit_ledger_entries", async () => {
+  test("PR #583 R2 Finding 2 & F-004: readProductionTasks hydrates settled billedMillicredits from real settleCreditHold ledger rows (min-billable, exempt admin_telemetry, capped multi-settlement, unsettled)", async () => {
     const { gameId } = await seedCompletedInfluenceGame(db, "tasks-ledger-billing");
     const makeJob = async (requestKey: string, state: "succeeded" | "rendering", costMicrousd: number) => {
       const job = await createRenderJob(db, {
@@ -3212,48 +3236,104 @@ describe("Pass A metering, render retry, sparse audio, and retake hardening", ()
       return job;
     };
 
-    // Job A: credit_enforced minimum-billable debit (1,000 mCr billed for 1,000 microusd COGS).
+    // Job A: credit_enforced minimum-billable settlement (1,000 microusd COGS -> 1,000 mCr min floor, not 1 mCr).
     const jobEnforcedMin = await makeJob("tasks-ledger-enforced-min", "succeeded", 1_000);
     await ensureCreditAccount(db, "tasks-enforced-user", { isProducer: false });
     await db
       .update(schema.creditAccounts)
       .set({ grantMillicredits: 50_000 })
       .where(eq(schema.creditAccounts.userId, "tasks-enforced-user"));
-    await recordDirectLedgerEntry(db, {
+    const holdA = await reserveCreditHold(db, {
+      idempotencyKey: `tasks-ledger-hold-a:${jobEnforcedMin.id}`,
       userId: "tasks-enforced-user",
       gameId,
       operationKind: "render_export",
       targetId: jobEnforcedMin.id,
-      entryType: "debit",
-      providerCostMicrousd: 1_000,
-      billedMillicredits: 1_000,
-      pricingSource: "aws-fargate-s3-2026-12",
+      holdMillicredits: 5_000,
       isProducer: false,
       preserveExistingBillingMode: true,
     });
+    const settledA = await settleCreditHold(db, {
+      holdId: holdA.hold.id,
+      providerCostMicrousd: 1_000,
+      pricingSource: "aws-fargate-s3-2026-12",
+    });
+    expect(settledA.ledgerEntry.entryType).toBe("debit");
+    expect(settledA.ledgerEntry.billedMillicredits).toBe(1_000);
 
-    // Job B: exempt account settlement (0 mCr billed despite 50,000 microusd COGS).
+    // Job B: exempt account settlement writes admin_telemetry with 0 mCr billed despite 50,000 microusd COGS.
     const jobExempt = await makeJob("tasks-ledger-exempt", "succeeded", 50_000);
     await ensureCreditAccount(db, "tasks-exempt-user", { isProducer: false });
     await db
       .update(schema.creditAccounts)
       .set({ billingMode: "exempt" })
       .where(eq(schema.creditAccounts.userId, "tasks-exempt-user"));
-    await recordDirectLedgerEntry(db, {
+    const holdB = await reserveCreditHold(db, {
+      idempotencyKey: `tasks-ledger-hold-b:${jobExempt.id}`,
       userId: "tasks-exempt-user",
       gameId,
       operationKind: "render_export",
       targetId: jobExempt.id,
-      entryType: "debit",
-      providerCostMicrousd: 50_000,
-      billedMillicredits: 0,
-      pricingSource: "aws-fargate-s3-2026-12",
+      holdMillicredits: 15_000,
       isProducer: false,
       preserveExistingBillingMode: true,
     });
+    const settledB = await settleCreditHold(db, {
+      holdId: holdB.hold.id,
+      providerCostMicrousd: 50_000,
+      pricingSource: "aws-fargate-s3-2026-12",
+    });
+    expect(settledB.ledgerEntry.entryType).toBe("admin_telemetry");
+    expect(settledB.ledgerEntry.billedMillicredits).toBe(0);
 
-    // Job C: active rendering job with partial costMicrousd but no settled ledger entry yet.
+    // Job C: capped settlement + multi-settlement aggregation on one target (4,000 mCr capped + 2,000 mCr = 6,000 mCr).
+    const jobCappedMulti = await makeJob("tasks-ledger-capped-multi", "succeeded", 60_000);
+    const holdC1 = await reserveCreditHold(db, {
+      idempotencyKey: `tasks-ledger-hold-c1:${jobCappedMulti.id}`,
+      userId: "tasks-enforced-user",
+      gameId,
+      operationKind: "render_export",
+      targetId: jobCappedMulti.id,
+      holdMillicredits: 4_000,
+      isProducer: false,
+      preserveExistingBillingMode: true,
+    });
+    const settledC1 = await settleCreditHold(db, {
+      holdId: holdC1.hold.id,
+      providerCostMicrousd: 50_000,
+      pricingSource: "aws-fargate-s3-2026-12",
+      maxBilledMillicredits: holdC1.hold.heldMillicredits,
+    });
+    expect(settledC1.ledgerEntry.billedMillicredits).toBe(4_000);
+    const holdC2 = await reserveCreditHold(db, {
+      idempotencyKey: `tasks-ledger-hold-c2:${jobCappedMulti.id}`,
+      userId: "tasks-enforced-user",
+      gameId,
+      operationKind: "render_export",
+      targetId: jobCappedMulti.id,
+      holdMillicredits: 5_000,
+      isProducer: false,
+      preserveExistingBillingMode: true,
+    });
+    const settledC2 = await settleCreditHold(db, {
+      holdId: holdC2.hold.id,
+      providerCostMicrousd: 10_000,
+      pricingSource: "aws-fargate-s3-2026-12",
+    });
+    expect(settledC2.ledgerEntry.billedMillicredits).toBe(2_000);
+
+    // Job D: active rendering job with partial costMicrousd and an open (unsettled) hold -> billedMillicredits: null.
     const jobUnsettled = await makeJob("tasks-ledger-unsettled", "rendering", 5_000);
+    await reserveCreditHold(db, {
+      idempotencyKey: `tasks-ledger-hold-d:${jobUnsettled.id}`,
+      userId: "tasks-enforced-user",
+      gameId,
+      operationKind: "render_export",
+      targetId: jobUnsettled.id,
+      holdMillicredits: 5_000,
+      isProducer: false,
+      preserveExistingBillingMode: true,
+    });
 
     const tasksRes = await readProductionTasks(db, {
       gameId,
@@ -3269,7 +3349,154 @@ describe("Pass A metering, render retry, sparse audio, and retake hardening", ()
     expect(byJobId.get(jobExempt.id)?.costMicrousd).toBe(50_000);
     expect(byJobId.get(jobExempt.id)?.billedMillicredits).toBe(0);
 
+    expect(byJobId.get(jobCappedMulti.id)?.costMicrousd).toBe(60_000);
+    expect(byJobId.get(jobCappedMulti.id)?.billedMillicredits).toBe(6_000);
+
     expect(byJobId.get(jobUnsettled.id)?.costMicrousd).toBe(5_000);
     expect(byJobId.get(jobUnsettled.id)?.billedMillicredits).toBeNull();
+  });
+
+  test("PR #583 F-002: POST .../trailer-render reserves render_trailer hold and dispatchRenderJobs atomically settles hold on publication recovery", async () => {
+    const prevDigest = process.env.RENDER_JOB_WORKER_DIGEST;
+    const prevDispatchUrl = process.env.RENDER_JOB_DISPATCH_URL;
+    const prevDispatchSecret = process.env.RENDER_JOB_DISPATCH_SECRET;
+    process.env.RENDER_JOB_WORKER_DIGEST = WORKER_DIGEST;
+    delete process.env.RENDER_JOB_DISPATCH_URL;
+    delete process.env.RENDER_JOB_DISPATCH_SECRET;
+    try {
+      const { gameId } = await seedCompletedInfluenceGame(db, "trailer-hold-recovery");
+      await db.insert(schema.postgameMediaRenderRelease).values({ id: 1 }).onConflictDoNothing();
+      await db.insert(schema.gamePostgameMedia).values({
+        gameId,
+        mediaType: "house_highlights_trailer",
+        status: "queued",
+        renderVersion: 1,
+      });
+
+      // Configure producer-user as zero-balance credit_enforced -> POST .../trailer-render rejects 402.
+      await ensureCreditAccount(db, "producer-user", { isProducer: false });
+      await db
+        .update(schema.creditAccounts)
+        .set({ billingMode: "credit_enforced", grantMillicredits: 0, purchasedMillicredits: 0, heldMillicredits: 0 })
+        .where(eq(schema.creditAccounts.userId, "producer-user"));
+
+      const blockedRes = await app.request(`/api/admin/production/games/${gameId}/trailer-render`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${producerToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ requestKey: "trailer-unfunded-1" }),
+      });
+      expect(blockedRes.status).toBe(402);
+      expect(
+        await db.select().from(schema.renderJobs).where(eq(schema.renderJobs.gameId, gameId)),
+      ).toHaveLength(0);
+
+      // Fund account -> POST .../trailer-render admits queued job + reserves render_trailer hold.
+      await db
+        .update(schema.creditAccounts)
+        .set({ grantMillicredits: 200_000 })
+        .where(eq(schema.creditAccounts.userId, "producer-user"));
+      const admittedRes = await app.request(`/api/admin/production/games/${gameId}/trailer-render`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${producerToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ requestKey: "trailer-funded-1" }),
+      });
+      expect(admittedRes.status).toBe(202);
+      const admitted = (await admittedRes.json()) as { id: string; executionId: string; state: string };
+      expect(admitted.state).toBe("queued");
+
+      const [openHold] = await db
+        .select()
+        .from(schema.creditHolds)
+        .where(eq(schema.creditHolds.idempotencyKey, renderJobHoldKey(admitted.id, admitted.executionId)));
+      expect(openHold?.operationKind).toBe("render_trailer");
+      expect(openHold?.state).toBe("held");
+
+      // Simulate worker claim + public trailer publication completed while render_jobs is still rendering,
+      // then run dispatchRenderJobs -> atomically marks succeeded, records cost, and settles render_trailer hold.
+      const claimedAt = new Date(Date.now() - 45_000);
+      await db
+        .update(schema.renderJobs)
+        .set({ state: "rendering", claimedAt, leaseExpiresAt: new Date(Date.now() + 300_000).toISOString() })
+        .where(eq(schema.renderJobs.id, admitted.id));
+      await db
+        .update(schema.gamePostgameMedia)
+        .set({
+          status: "ready",
+          currentReadyRenderVersion: 1,
+          currentReadyArtifactMetadata: {
+            preview: {
+              title: "House Highlights",
+              description: "The game, cut by The House.",
+            },
+            video: {
+              publicUrl: `https://media.example.test/postgame/${gameId}/v1/trailer.mp4`,
+              objectKey: `postgame/${gameId}/v1/trailer.mp4`,
+              contentType: "video/mp4",
+              byteLength: 1_024_000,
+              sha256: `sha256:${"a".repeat(64)}`,
+              width: 1920,
+              height: 1080,
+            },
+            poster: {
+              publicUrl: `https://media.example.test/postgame/${gameId}/v1/poster.png`,
+              objectKey: `postgame/${gameId}/v1/poster.png`,
+              contentType: "image/png",
+              byteLength: 64_000,
+              sha256: `sha256:${"b".repeat(64)}`,
+              altText: "Trailer preview",
+            },
+            captions: {
+              publicUrl: `https://media.example.test/postgame/${gameId}/v1/captions.vtt`,
+              objectKey: `postgame/${gameId}/v1/captions.vtt`,
+              contentType: "text/vtt",
+              byteLength: 2_048,
+              sha256: `sha256:${"c".repeat(64)}`,
+              language: "en",
+              label: "English",
+            },
+            manifest: {
+              publicUrl: `https://media.example.test/postgame/${gameId}/v1/metadata.json`,
+              objectKey: `postgame/${gameId}/v1/metadata.json`,
+              contentType: "application/json",
+              byteLength: 4_096,
+              sha256: `sha256:${"d".repeat(64)}`,
+            },
+            storage: {
+              provider: "s3",
+              bucket: "test-postgame-media",
+            },
+          },
+        })
+        .where(eq(schema.gamePostgameMedia.gameId, gameId));
+
+      await dispatchRenderJobs(db);
+
+      const [recoveredJob] = await db
+        .select()
+        .from(schema.renderJobs)
+        .where(eq(schema.renderJobs.id, admitted.id));
+      expect(recoveredJob?.state).toBe("succeeded");
+      expect(recoveredJob?.costMicrousd).toBeGreaterThan(0);
+
+      const [settledHold] = await db
+        .select()
+        .from(schema.creditHolds)
+        .where(eq(schema.creditHolds.id, openHold!.id));
+      expect(settledHold?.state).toBe("captured");
+
+      const [acctAfter] = await db
+        .select()
+        .from(schema.creditAccounts)
+        .where(eq(schema.creditAccounts.userId, "producer-user"));
+      expect(acctAfter?.heldMillicredits).toBe(0);
+      expect(acctAfter!.grantMillicredits).toBeLessThan(200_000);
+    } finally {
+      if (prevDigest === undefined) delete process.env.RENDER_JOB_WORKER_DIGEST;
+      else process.env.RENDER_JOB_WORKER_DIGEST = prevDigest;
+      if (prevDispatchUrl === undefined) delete process.env.RENDER_JOB_DISPATCH_URL;
+      else process.env.RENDER_JOB_DISPATCH_URL = prevDispatchUrl;
+      if (prevDispatchSecret === undefined) delete process.env.RENDER_JOB_DISPATCH_SECRET;
+      else process.env.RENDER_JOB_DISPATCH_SECRET = prevDispatchSecret;
+    }
   });
 });
