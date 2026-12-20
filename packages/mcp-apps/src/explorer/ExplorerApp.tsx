@@ -76,12 +76,14 @@ export function ExplorerApp({
   const lastToolArgsRef = useRef<Record<string, unknown> | undefined>(undefined);
   const nextEntryIdRef = useRef(1);
   const currentEntryIdRef = useRef<number | null>(null);
+  const navGenerationRef = useRef(0);
   const isMountedRef = useRef(true);
 
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
+      navGenerationRef.current += 1;
       currentEntryIdRef.current = null;
     };
   }, []);
@@ -117,6 +119,9 @@ export function ExplorerApp({
       const contentImages = extractImageDataUrls(result);
       const toolArgs = toolArgsOverride ?? lastToolArgsRef.current;
       const entryId = preserveEntryId ?? nextEntryIdRef.current++;
+      if (preserveEntryId === undefined) {
+        navGenerationRef.current += 1;
+      }
       currentEntryIdRef.current = entryId;
       const entry: HistoryEntry = {
         entryId,
@@ -140,8 +145,8 @@ export function ExplorerApp({
     appName: "The House Explorer",
     onToolInput: args => {
       lastToolArgsRef.current = args;
-      // Invalidate any in-flight poll tied to the previous view.
-      currentEntryIdRef.current = null;
+      // Invalidate any in-flight poll tied to the previous view without disabling refresh if cancelled.
+      navGenerationRef.current += 1;
       setLoadingLabel("Loading House data…");
       setErrorMessage(null);
     },
@@ -156,8 +161,8 @@ export function ExplorerApp({
 
   const runTool = useCallback(
     async (label: string, name: string, args: Record<string, unknown> = {}) => {
-      // Invalidate any in-flight poll from the previous view immediately.
-      currentEntryIdRef.current = null;
+      // Invalidate any in-flight poll from the previous view without disabling refresh if navigation fails.
+      navGenerationRef.current += 1;
       setLoadingLabel(label);
       setErrorMessage(null);
       try {
@@ -262,21 +267,43 @@ export function ExplorerApp({
         });
       },
       refreshCurrentTool: async (toolName, args) => {
-        if (!mcp.features.canCallTools) return false;
+        if (!mcp.features.canCallTools) {
+          return { status: "rejected", message: "Host does not support tool refresh." };
+        }
         const originEntryId = currentEntryIdRef.current;
-        if (originEntryId === null) return false;
+        const originGen = navGenerationRef.current;
+        if (originEntryId === null) return { status: "stale" };
         try {
           const result = await mcp.callTool(toolName, args);
-          if (!isMountedRef.current || currentEntryIdRef.current !== originEntryId) {
-            return false;
+          if (
+            !isMountedRef.current
+            || navGenerationRef.current !== originGen
+            || currentEntryIdRef.current !== originEntryId
+          ) {
+            return { status: "stale" };
           }
-          if (result.isError || extractErrorMessage(result.structuredContent)) {
-            return false;
+          const summary = extractTextSummary(result);
+          if (result.isError) {
+            return { status: "transient_error", message: summary || "Refresh failed." };
+          }
+          const rejectedErr = extractErrorMessage(result.structuredContent, summary);
+          if (rejectedErr) {
+            return { status: "rejected", message: rejectedErr };
           }
           pushResult(result, false, args, true, originEntryId);
-          return true;
-        } catch {
-          return false;
+          return { status: "ok" };
+        } catch (err) {
+          if (
+            !isMountedRef.current
+            || navGenerationRef.current !== originGen
+            || currentEntryIdRef.current !== originEntryId
+          ) {
+            return { status: "stale" };
+          }
+          return {
+            status: "transient_error",
+            message: err instanceof Error ? err.message : "Refresh failed.",
+          };
         }
       },
       openReplay: async (opts: ReplayHandoffOptions) => {
@@ -433,6 +460,7 @@ export function ExplorerApp({
                 type="button"
                 className="btn"
                 onClick={() => {
+                  navGenerationRef.current += 1;
                   setHistory(prev => {
                     const next = prev.slice(0, -1);
                     currentEntryIdRef.current = next[next.length - 1]?.entryId ?? null;

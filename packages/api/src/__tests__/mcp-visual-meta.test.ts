@@ -556,5 +556,19 @@ describe("MCP _meta.houseVisuals projection-first resolution", () => {
     expect(initial.summary).toBe("Sage nominated Rex & Finn");
     expect(initial.summary).not.toContain("Nyx");
     expect(draw.summary).toBe("Nyx drew the override");
+
+    // F-012: Textless individual ballots must never leak downstream tally/elimination/winner outcomes
+    const ballotEndgame = buildMomentDisplayMeta(
+      jurySource,
+      makeMoment(50, { kind: "endgame_ballot", voterId: "p-sage", juryTiebreaker: false }, "ballot"),
+      null,
+    );
+    const ballotFormat = buildMomentDisplayMeta(
+      formatSource,
+      makeMoment(30, { kind: "format_roll_call", voterId: "p-sage" }, "ballot"),
+      null,
+    );
+    expect(ballotEndgame.summary).toBeUndefined();
+    expect(ballotFormat.summary).toBeUndefined();
   });
 });

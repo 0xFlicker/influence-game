@@ -38,7 +38,7 @@ export interface ExplorerNav {
   refreshCurrentTool?: (
     toolName: string,
     args: Record<string, unknown>,
-  ) => Promise<boolean>;
+  ) => Promise<{ status: "ok" | "stale" | "rejected" | "transient_error"; message?: string }>;
   openReplay: (opts: ReplayHandoffOptions) => Promise<void>;
   attachContext: (
     label: string,

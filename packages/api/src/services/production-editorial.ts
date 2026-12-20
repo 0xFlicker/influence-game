@@ -162,6 +162,17 @@ function buildCanonicalSummary(
   const presentation =
     moment.part.kind === "influence-presentation" ? moment.part.presentation : null;
 
+  // Individual ballot moments share resolution events with later tallies/eliminations:
+  // never leak downstream tally, tiebreak, elimination, or winner outcomes into a ballot beat.
+  if (
+    moment.kind === "ballot"
+    || presentation?.kind === "empower_ballot"
+    || presentation?.kind === "format_roll_call"
+    || presentation?.kind === "endgame_ballot"
+  ) {
+    return undefined;
+  }
+
   switch (event.type) {
     case "vote.empower_tally_resolved": {
       const tallyStr = formatInfluenceCountsSummary(source, event.payload.counts);
@@ -172,8 +183,11 @@ function buildCanonicalSummary(
       if (presentation?.kind === "ballot_tally") {
         return tallyStr ? `Empower tally: ${tallyStr}` : "Empower tally";
       }
-      const winner = resolveInfluencePlayerName(source, event.payload.empowered) ?? event.payload.empowered;
-      return tallyStr ? `${winner} empowered (${tallyStr})` : `${winner} empowered`;
+      if (presentation?.kind === "empowered_tally" || presentation?.kind === "empowered_tie") {
+        const winner = resolveInfluencePlayerName(source, event.payload.empowered) ?? event.payload.empowered;
+        return tallyStr ? `${winner} empowered (${tallyStr})` : `${winner} empowered`;
+      }
+      return undefined;
     }
     case "vote.empowered_set": {
       const winner = resolveInfluencePlayerName(source, event.payload.empowered) ?? event.payload.empowered;
@@ -253,8 +267,11 @@ function buildCanonicalSummary(
         const breaker = resolveInfluencePlayerName(source, tiebreakerId);
         return breaker ? `Deciding vote by ${breaker}` : `${formatName} deciding vote`;
       }
-      const elim = resolveInfluencePlayerName(source, eliminatedId) ?? eliminatedId;
-      return tallyStr ? `${formatName}: ${elim} eliminated (${tallyStr})` : `${formatName}: ${elim} eliminated`;
+      if (presentation?.kind === "format_elimination") {
+        const elim = resolveInfluencePlayerName(source, eliminatedId) ?? eliminatedId;
+        return tallyStr ? `${formatName}: ${elim} eliminated (${tallyStr})` : `${formatName}: ${elim} eliminated`;
+      }
+      return undefined;
     }
     case "endgame.elimination_resolved": {
       const stage = event.payload.stage ? humanizeToken(event.payload.stage) : "Endgame";
@@ -265,13 +282,16 @@ function buildCanonicalSummary(
         const prefix = isJury ? `${stage} jury tiebreak tally` : `${stage} tally`;
         return tallyStr ? `${prefix}: ${tallyStr}` : prefix;
       }
-      const elim = resolveInfluencePlayerName(source, event.payload.eliminatedId) ?? event.payload.eliminatedId;
-      const hasJuryVotes = Object.keys(event.payload.juryTiebreakerVotes ?? {}).length > 0;
-      const tallyStr = formatVotesMapSummary(
-        source,
-        hasJuryVotes ? event.payload.juryTiebreakerVotes : event.payload.votes,
-      );
-      return tallyStr ? `${stage}: ${elim} eliminated (${tallyStr})` : `${stage}: ${elim} eliminated`;
+      if (presentation?.kind === "endgame_elimination") {
+        const elim = resolveInfluencePlayerName(source, event.payload.eliminatedId) ?? event.payload.eliminatedId;
+        const hasJuryVotes = Object.keys(event.payload.juryTiebreakerVotes ?? {}).length > 0;
+        const tallyStr = formatVotesMapSummary(
+          source,
+          hasJuryVotes ? event.payload.juryTiebreakerVotes : event.payload.votes,
+        );
+        return tallyStr ? `${stage}: ${elim} eliminated (${tallyStr})` : `${stage}: ${elim} eliminated`;
+      }
+      return undefined;
     }
     case "jury.winner_determined": {
       const winner = resolveInfluencePlayerName(source, event.payload.winnerId) ?? event.payload.winnerId;
@@ -279,7 +299,10 @@ function buildCanonicalSummary(
       if (presentation?.kind === "ballot_tally") {
         return tallyStr ? `Jury tally: ${tallyStr}` : "Jury tally";
       }
-      return tallyStr ? `${winner} crowned winner (${tallyStr})` : `${winner} crowned winner`;
+      if (presentation?.kind === "endgame_winner") {
+        return tallyStr ? `${winner} crowned winner (${tallyStr})` : `${winner} crowned winner`;
+      }
+      return undefined;
     }
     case "council.elimination_resolved": {
       const elim = resolveInfluencePlayerName(source, event.payload.eliminated) ?? event.payload.eliminated;

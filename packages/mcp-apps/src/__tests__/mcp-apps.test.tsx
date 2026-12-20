@@ -2428,8 +2428,8 @@ describe("Producer Studio hydrated visuals, live job progress, and moments", () 
     view.unmount();
   });
 
-  test("ProducerScenesView shows live progress stepper, candidate image, and ready versions", () => {
-    const refreshCurrentTool = mock(async () => true);
+  test("ProducerScenesView shows live progress stepper, candidate image, and ready versions", async () => {
+    const refreshCurrentTool = mock(async () => ({ status: "ok" as const }));
     const nav: ExplorerNav = {
       ...fakeNav(),
       refreshCurrentTool,
@@ -2489,7 +2489,7 @@ describe("Producer Studio hydrated visuals, live job progress, and moments", () 
 
     // Verify existing verified version is NOT mislabeled as Candidate during a queued regeneration,
     // and that refresh preserves versionId, groupIndex, offset, and limit (F-002 & F-004).
-    const refreshPreserved = mock(async () => true);
+    const refreshPreserved = mock(async () => ({ status: "ok" as const }));
     const inspectedView = render(
       <ProducerScenesView
         data={{
@@ -2545,7 +2545,7 @@ describe("Producer Studio hydrated visuals, live job progress, and moments", () 
     inspectedView.unmount();
 
     // Verify rejected generation receipts render feedback and do not poll (F-003).
-    const rejectedPoll = mock(async () => true);
+    const rejectedPoll = mock(async () => ({ status: "ok" as const }));
     const rejectedView = render(
       <ProducerScenesView
         data={{
@@ -2569,6 +2569,62 @@ describe("Producer Studio hydrated visuals, live job progress, and moments", () 
     expect(rejectedView.getByText("Expected version 1 does not match latest version 2.")).toBeTruthy();
     expect(rejectedPoll).not.toHaveBeenCalled();
     rejectedView.unmount();
+
+    // Also verify superseded publications are NOT labeled Published and private publications are labeled distinctly (F-011),
+    // and persistent refresh rejection stops polling and displays error + Retry (F-013).
+    const rejectedRefresh = mock(async () => ({
+      status: "rejected" as const,
+      message: "Producer access revoked.",
+    }));
+    const pubView = render(
+      <ProducerScenesView
+        data={{
+          status: "ok",
+          gameId: "g-1",
+          scene: {
+            key: "sha256:pub-test",
+            roomName: "Village",
+            round: 2,
+            available: true,
+            latestVersion: 3,
+            participants: [],
+            activeJob: { id: "j-9", status: "verifying", step: "verifying:identities", version: 4 },
+          },
+          selectedVersion: { id: "v-1", version: 1, groupCount: 0 },
+          jobs: [{ id: "j-9", status: "verifying", step: "verifying:identities", version: 4 }],
+          versions: [
+            { id: "v-3", version: 3, groupCount: 0 },
+            { id: "v-2", version: 2, groupCount: 0 },
+            { id: "v-1", version: 1, groupCount: 0 },
+          ],
+          publications: [
+            { id: "p-3", versionId: "v-3", revision: 3, audience: "private" },
+            { id: "p-2", versionId: "v-2", revision: 2, audience: "public" },
+            { id: "p-1", versionId: "v-1", revision: 1, audience: "public" },
+          ],
+        }}
+        nav={{
+          ...fakeNav(),
+          refreshCurrentTool: rejectedRefresh,
+          toolArgs: { gameIdOrSlug: "g-1", audience: "omniscient", sceneKey: "sha256:pub-test", versionId: "v-1" },
+          visuals: parseHouseVisualsMeta({
+            houseVisuals: {
+              schemaVersion: 1,
+              versionImages: { "v-1": "data:image/jpeg;base64,/9j/4AAQSkZJRg==" },
+            },
+          }),
+        }}
+      />,
+    );
+    expect(pubView.getByText("v1 preview")).toBeTruthy();
+    expect(pubView.getAllByText("Published").length).toBe(1);
+    expect(pubView.getByText("Published (private)")).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(pubView.getByRole("button", { name: "Refresh" }));
+    });
+    expect(pubView.getByText("Producer access revoked.")).toBeTruthy();
+    expect(pubView.getByRole("button", { name: "Retry" })).toBeTruthy();
+    pubView.unmount();
 
     // Also verify generate_production_image receipt routes to producer_scenes
     expect(

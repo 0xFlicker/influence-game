@@ -164,9 +164,26 @@ export function ProducerScenesView({
   const publications = asArray(data.publications)
     .map(asRecord)
     .filter((item): item is Record<string, unknown> => item !== null);
-  const publishedVersionIds = new Set(
-    publications.map(p => asString(p.versionId)).filter((id): id is string => Boolean(id)),
-  );
+  // Derive ONLY the latest revision per audience so superseded versions are never labeled Published (F-011).
+  const currentPubByAudience = new Map<string, { versionId: string; revision: number }>();
+  for (const pub of publications) {
+    const vid = asString(pub.versionId);
+    if (!vid) continue;
+    const pubAud = asString(pub.audience) ?? "public";
+    const rev = asNumber(pub.revision) ?? 0;
+    const existing = currentPubByAudience.get(pubAud);
+    if (!existing || rev > existing.revision) {
+      currentPubByAudience.set(pubAud, { versionId: vid, revision: rev });
+    }
+  }
+  const currentPublicationLabel = (versionId: string | undefined): string | undefined => {
+    if (!versionId) return undefined;
+    const isPublic = currentPubByAudience.get("public")?.versionId === versionId;
+    const isPrivate = currentPubByAudience.get("private")?.versionId === versionId;
+    if (isPublic) return "Published";
+    if (isPrivate) return "Published (private)";
+    return undefined;
+  };
   const jobs = asArray(data.jobs)
     .map(asRecord)
     .filter((item): item is Record<string, unknown> => item !== null);
@@ -206,44 +223,71 @@ export function ProducerScenesView({
   );
 
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [pollError, setPollError] = useState<string | null>(null);
+  const [pollStopped, setPollStopped] = useState(false);
+  const [transientFailures, setTransientFailures] = useState(0);
   const pollingRef = useRef(false);
 
-  const pollScene = useCallback(async () => {
-    if (!nav.refreshCurrentTool || !gameId || !singleSceneKey || pollingRef.current) return;
-    pollingRef.current = true;
-    setIsRefreshing(true);
-    try {
-      const preservedArgs: Record<string, unknown> = {
-        gameIdOrSlug: gameId,
-        audience,
-        sceneKey: singleSceneKey,
-      };
-      if (singleScene && nav.toolArgs) {
-        const preservedVersionId = asString(nav.toolArgs.versionId);
-        const preservedGroupIndex = asNumber(nav.toolArgs.groupIndex);
-        const preservedOffset = asNumber(nav.toolArgs.offset);
-        const preservedLimit = asNumber(nav.toolArgs.limit);
-        if (preservedVersionId) {
-          preservedArgs.versionId = preservedVersionId;
-          if (preservedGroupIndex !== undefined) preservedArgs.groupIndex = preservedGroupIndex;
-        }
-        if (preservedOffset !== undefined) preservedArgs.offset = preservedOffset;
-        if (preservedLimit !== undefined) preservedArgs.limit = preservedLimit;
+  const pollScene = useCallback(
+    async (manual = false) => {
+      if (!nav.refreshCurrentTool || !gameId || !singleSceneKey || pollingRef.current) return;
+      if (manual) {
+        setPollError(null);
+        setPollStopped(false);
+        setTransientFailures(0);
       }
-      await nav.refreshCurrentTool("read_production_scene", preservedArgs);
-    } finally {
-      pollingRef.current = false;
-      setIsRefreshing(false);
-    }
-  }, [nav, gameId, audience, singleSceneKey, singleScene]);
+      pollingRef.current = true;
+      setIsRefreshing(true);
+      try {
+        const preservedArgs: Record<string, unknown> = {
+          gameIdOrSlug: gameId,
+          audience,
+          sceneKey: singleSceneKey,
+        };
+        if (singleScene && nav.toolArgs) {
+          const preservedVersionId = asString(nav.toolArgs.versionId);
+          const preservedGroupIndex = asNumber(nav.toolArgs.groupIndex);
+          const preservedOffset = asNumber(nav.toolArgs.offset);
+          const preservedLimit = asNumber(nav.toolArgs.limit);
+          if (preservedVersionId) {
+            preservedArgs.versionId = preservedVersionId;
+            if (preservedGroupIndex !== undefined) preservedArgs.groupIndex = preservedGroupIndex;
+          }
+          if (preservedOffset !== undefined) preservedArgs.offset = preservedOffset;
+          if (preservedLimit !== undefined) preservedArgs.limit = preservedLimit;
+        }
+        const outcome = await nav.refreshCurrentTool("read_production_scene", preservedArgs);
+        if (outcome.status === "ok") {
+          setPollError(null);
+          setPollStopped(false);
+          setTransientFailures(0);
+        } else if (outcome.status === "rejected") {
+          setPollStopped(true);
+          setPollError(outcome.message ?? "Scene refresh was rejected.");
+        } else if (outcome.status === "transient_error") {
+          setPollError(outcome.message ?? "Unable to refresh scene status.");
+          setTransientFailures(prev => {
+            const next = prev + 1;
+            if (next >= 3) setPollStopped(true);
+            return next;
+          });
+        }
+      } finally {
+        pollingRef.current = false;
+        setIsRefreshing(false);
+      }
+    },
+    [nav, gameId, audience, singleSceneKey, singleScene],
+  );
 
   useEffect(() => {
-    if (!canPoll) return;
-    const timer = setInterval(() => {
-      void pollScene();
-    }, JOB_POLL_INTERVAL_MS);
-    return () => clearInterval(timer);
-  }, [canPoll, pollScene]);
+    if (!canPoll || pollStopped) return;
+    const delayMs = JOB_POLL_INTERVAL_MS * Math.pow(2, Math.min(transientFailures, 2));
+    const timer = setTimeout(() => {
+      void pollScene(false);
+    }, delayMs);
+    return () => clearTimeout(timer);
+  }, [canPoll, pollStopped, transientFailures, pollScene]);
 
   const backdrop = resolveHouseAssetUrl(
     nav.visuals?.backdropUrl ?? HOUSE_STATIC_ASSETS.houseHallBackdrop,
@@ -252,17 +296,26 @@ export function ProducerScenesView({
 
   const selectedVersion = asRecord(data.selectedVersion);
   const selectedVersionId = asString(selectedVersion?.id);
+  const explicitVersionRequested = Boolean(asString(nav.toolArgs?.versionId));
   const contentPreviewUrl = nav.contentImages?.[0];
   const candidateImageUrl = singleSceneKey
     ? resolveSafeImageUrl(nav.visuals?.candidateImages?.[singleSceneKey], nav.webOrigin)
     : undefined;
+  const selectedVersionImageUrl = selectedVersionId
+    ? nav.visuals?.versionImages?.[selectedVersionId]
+    : undefined;
+  const scenePrimaryImageUrl = singleSceneKey
+    ? nav.visuals?.sceneImages?.[singleSceneKey]
+    : undefined;
+  // Prefer explicit inspected preview first; otherwise prefer audience-safe scene primary image before default selectedVersion.
   const verifiedHeroUrl = resolveSafeImageUrl(
     contentPreviewUrl
-    ?? (selectedVersionId ? nav.visuals?.versionImages?.[selectedVersionId] : undefined)
-    ?? (singleSceneKey ? nav.visuals?.sceneImages?.[singleSceneKey] : undefined),
+    ?? (explicitVersionRequested ? selectedVersionImageUrl : scenePrimaryImageUrl)
+    ?? scenePrimaryImageUrl
+    ?? selectedVersionImageUrl,
     nav.webOrigin,
   );
-  // Only show candidate preview as hero when no explicit/verified preview is selected, or show it with explicit provenance.
+  // Only show candidate preview as hero when no verified preview is available and the server provided a candidate image.
   const showingCandidateHero = Boolean(!verifiedHeroUrl && candidateImageUrl);
   const singleSceneImage = verifiedHeroUrl ?? candidateImageUrl;
 
@@ -296,7 +349,7 @@ export function ProducerScenesView({
               type="button"
               className="btn btn-sm"
               disabled={isRefreshing}
-              onClick={() => void pollScene()}
+              onClick={() => void pollScene(true)}
             >
               {isRefreshing ? "Checking…" : "Refresh"}
             </button>
@@ -334,7 +387,7 @@ export function ProducerScenesView({
           {canPoll ? (
             <div className="row-between">
               <span className="subtle">Checking automatically for rendered result…</span>
-              <button type="button" className="btn btn-sm" disabled={isRefreshing} onClick={() => void pollScene()}>
+              <button type="button" className="btn btn-sm" disabled={isRefreshing} onClick={() => void pollScene(true)}>
                 {isRefreshing ? "Checking…" : "Check now"}
               </button>
             </div>
@@ -422,6 +475,15 @@ export function ProducerScenesView({
             </div>
           ) : null}
 
+          {pollError ? (
+            <div className="banner banner-error row-between">
+              <span>{pollError}</span>
+              <button type="button" className="btn btn-sm" disabled={isRefreshing} onClick={() => void pollScene(true)}>
+                Retry
+              </button>
+            </div>
+          ) : null}
+
           {singleSceneImage ? (
             <div className="scene-hero-preview">
               <img
@@ -435,9 +497,12 @@ export function ProducerScenesView({
                 </span>
               ) : selectedVersion && asNumber(selectedVersion.version) !== undefined ? (
                 <span className="pill scene-hero-badge">
-                  {selectedVersionId && publishedVersionIds.has(selectedVersionId)
-                    ? `Published v${asNumber(selectedVersion.version)}`
-                    : `v${asNumber(selectedVersion.version)} preview`}
+                  {(() => {
+                    const pubLabel = currentPublicationLabel(selectedVersionId);
+                    return pubLabel
+                      ? `${pubLabel} v${asNumber(selectedVersion.version)}`
+                      : `v${asNumber(selectedVersion.version)} preview`;
+                  })()}
                 </span>
               ) : null}
             </div>
@@ -484,7 +549,9 @@ export function ProducerScenesView({
                   ?? (versionId && versionId === selectedVersionId ? contentPreviewUrl : undefined),
                   nav.webOrigin,
                 );
-                const isPublished = v.published === true || (versionId ? publishedVersionIds.has(versionId) : false);
+                const pubLabel = v.published === true
+                  ? "Published"
+                  : currentPublicationLabel(versionId);
                 const canInspectVersion = Boolean(
                   nav.features.canCallTools && nav.openProductionScene && gameId && singleSceneKey && versionId,
                 );
@@ -498,7 +565,11 @@ export function ProducerScenesView({
                           : ""}
                       </span>
                       <div className="row" style={{ gap: "4px" }}>
-                        {isPublished ? <span className="pill pill-success">Published</span> : null}
+                        {pubLabel ? (
+                          <span className={pubLabel.includes("private") ? "pill pill-info" : "pill pill-success"}>
+                            {pubLabel}
+                          </span>
+                        ) : null}
                         {canInspectVersion ? (
                           <button
                             type="button"

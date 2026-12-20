@@ -800,6 +800,7 @@ async function hydrateProducerSceneMedia(
   toolName: string,
   structuredContent: unknown,
   requestedAudience?: string,
+  requestedVersionId?: string,
 ): Promise<{
   sceneImages?: Record<string, string>;
   candidateImages?: Record<string, string>;
@@ -941,9 +942,6 @@ async function hydrateProducerSceneMedia(
     const publicationsList = asArray(rec.publications)
       .map(asRecord)
       .filter((p): p is Record<string, unknown> => p !== null);
-    const allowedPublications = allowPrivatePublication
-      ? publicationsList
-      : publicationsList.filter(p => asString(p.audience) === "public");
     const publicVersionIds = new Set(
       publicationsList
         .filter(p => asString(p.audience) === "public")
@@ -996,6 +994,26 @@ async function hydrateProducerSceneMedia(
       artifactByVersionId.set(`original:${sceneId}`, orig.imageArtifactId);
     }
 
+    const isWerewolfMystery = gameRow.gameKind === "werewolf" && !allowPrivatePublication;
+    // Latest publication per audience (highest revision) so superseded revisions are never treated as current.
+    let currentPublicVersionId: string | undefined;
+    let currentPublicRevision = -1;
+    let currentPrivateVersionId: string | undefined;
+    let currentPrivateRevision = -1;
+    for (const p of publicationsList) {
+      const aud = asString(p.audience);
+      const vid = asString(p.versionId);
+      const rev = typeof p.revision === "number" ? p.revision : -1;
+      if (!vid) continue;
+      if (aud === "public" && rev > currentPublicRevision) {
+        currentPublicRevision = rev;
+        currentPublicVersionId = vid;
+      } else if (aud === "private" && rev > currentPrivateRevision) {
+        currentPrivateRevision = rev;
+        currentPrivateVersionId = vid;
+      }
+    }
+
     const versionImages: Record<string, string> = {};
     const sceneImages: Record<string, string> = {};
     const candidateImages: Record<string, string> = {};
@@ -1004,6 +1022,10 @@ async function hydrateProducerSceneMedia(
     for (const v of versionsList) {
       const vid = asString(v.id);
       if (!vid) continue;
+      // In Werewolf mystery audience, only hydrate the current public publication (or an explicitly inspected versionId).
+      if (isWerewolfMystery && vid !== currentPublicVersionId && vid !== requestedVersionId) {
+        continue;
+      }
       const artifactId = artifactByVersionId.get(vid);
       if (!artifactId) continue;
       const isPublic = canUsePublicArtifactUrls && (vid.startsWith("original:") || publicVersionIds.has(vid));
@@ -1020,16 +1042,18 @@ async function hydrateProducerSceneMedia(
     }
 
     // Pick primary verified scene preview respecting requested audience policy.
-    const publishedVid = allowedPublications.map(p => asString(p.versionId)).find(id => id && versionImages[id]);
+    const preferredPublishedVid = isWerewolfMystery
+      ? currentPublicVersionId
+      : (currentPublicVersionId ?? currentPrivateVersionId);
     const firstVid = versionsList.map(v => asString(v.id)).find(id => id && versionImages[id]);
-    if (publishedVid && versionImages[publishedVid]) {
-      sceneImages[sceneKey] = versionImages[publishedVid]!;
-    } else if (firstVid && versionImages[firstVid] && (gameRow.gameKind !== "werewolf" || allowPrivatePublication)) {
+    if (preferredPublishedVid && versionImages[preferredPublishedVid]) {
+      sceneImages[sceneKey] = versionImages[preferredPublishedVid]!;
+    } else if (!isWerewolfMystery && firstVid && versionImages[firstVid]) {
       sceneImages[sceneKey] = versionImages[firstVid]!;
     }
 
-    // Separately expose the active job's candidate artifact (never conflated with verified versions).
-    if (activeJobRows[0]?.candidateArtifactId && inlineBytes < MAX_DETAIL_VERSION_INLINE_BYTES) {
+    // Separately expose the active job's candidate artifact (never on Werewolf mystery audience).
+    if (!isWerewolfMystery && activeJobRows[0]?.candidateArtifactId && inlineBytes < MAX_DETAIL_VERSION_INLINE_BYTES) {
       const candidateDataUrl = await encodeCompactJpegDataUrl(
         db,
         gameId,
@@ -1140,6 +1164,7 @@ export async function resolveToolHouseVisuals(
               toolName,
               structuredContent,
               hints.audience,
+              asString(args.versionId),
             )
           : {};
       return {
