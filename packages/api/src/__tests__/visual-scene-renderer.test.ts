@@ -12,7 +12,7 @@ import sharp from "sharp";
 import { planVisualScene, visualRoomCropGroups } from "@influence/engine/visual-scene-plan";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { setupTestDB } from "./test-utils.js";
-import { prepareVisualScene, readCurrentVisualScene, storeVisualArtifact } from "../services/visual-scene-store.js";
+import { prepareVisualScene, readCurrentVisualScene, readVisualArtifact, storeVisualArtifact } from "../services/visual-scene-store.js";
 import { renderPlannedVisualScene, renderVisualCandidate } from "../services/visual-scene-renderer.js";
 import { readVisualRenderAccounting, renderDurableVisualImage, reserveVisualRender } from "../services/visual-render-journal.js";
 const originalFetch = globalThis.fetch;
@@ -183,6 +183,63 @@ test.each([8, 9, 10, 12, 14])("renders %i contestants into distinct room regions
   expect([imageCalls, visionCalls]).toEqual([count + 1, (count + 1) * 2]);
   await renderPlannedVisualScene(db, planned);
   expect([imageCalls, visionCalls]).toEqual([count + 1, (count + 1) * 2]);
+});
+
+test("harmonized 21:9 wide overview persists natural dimensions, intact edge markers, and normalized anchors without #161616 bars", async () => {
+  const panorama21x9 = await sharp({ create: { width: 2688, height: 1152, channels: 3, background: "#c8b89a" } })
+    .composite([
+      { input: await sharp({ create: { width: 32, height: 1152, channels: 3, background: "#cc3344" } }).png().toBuffer(), left: 0, top: 0 },
+      { input: await sharp({ create: { width: 32, height: 1152, channels: 3, background: "#3366cc" } }).png().toBuffer(), left: 2656, top: 0 },
+    ])
+    .png()
+    .toBuffer();
+  const mock = globalThis.fetch;
+  let harmonizationFormat: Record<string, unknown> | undefined;
+  globalThis.fetch = Object.assign(async (url: string | URL | Request, init?: RequestInit) => {
+    const req = extractImagePromptAndRefs(String(url), init);
+    if (req && req.prompt.includes("Rebuild the room across the joins")) {
+      imageCalls += 1;
+      const body = JSON.parse(String(init?.body)) as { response_format?: Record<string, unknown> };
+      harmonizationFormat = body.response_format;
+      return Response.json({
+        id: `int_harmonized_${imageCalls}`,
+        status: "completed",
+        steps: [{ type: "model_output", content: [{ type: "image", mime_type: "image/png", data: panorama21x9.toString("base64") }] }],
+        usage: { total_output_tokens: 1680 },
+      });
+    }
+    return mock(url, init);
+  }, { preconnect: originalFetch.preconnect });
+
+  const planned = await scene(12);
+  const ready = await renderPlannedVisualScene(db, planned);
+  expect(harmonizationFormat).toMatchObject({ type: "image", image_size: "2K", aspect_ratio: "21:9" });
+
+  const reloaded = await readCurrentVisualScene(db, "game", "lobby");
+  expect(reloaded?.status).toBe("ready");
+  expect(reloaded?.shots?.mode).toBe("scene");
+  expect(reloaded?.imageArtifactId).toBe(ready.shots?.overview?.imageArtifactId);
+  expect(reloaded?.anchors).toHaveLength(12);
+  for (const anchor of reloaded!.anchors) {
+    expect(anchor.head.x).toBeGreaterThanOrEqual(0);
+    expect(anchor.head.x + anchor.head.width).toBeLessThanOrEqual(1);
+    expect(anchor.head.y).toBeGreaterThanOrEqual(0);
+    expect(anchor.head.y + anchor.head.height).toBeLessThanOrEqual(1);
+  }
+
+  const storedBytes = await readVisualArtifact(db, "game", reloaded!.imageArtifactId!);
+  const { data, info } = await sharp(storedBytes).raw().toBuffer({ resolveWithObject: true });
+  expect([info.width, info.height]).toEqual([3072, 1317]);
+  const pixel = (x: number, y: number) => {
+    const offset = (y * info.width + x) * info.channels;
+    return [data[offset], data[offset + 1], data[offset + 2]];
+  };
+  // Top & bottom center contain room pixels (#c8b89a), never #161616 letterbox bars.
+  expect(pixel(Math.floor(info.width / 2), 0)).toEqual([0xc8, 0xb8, 0x9a]);
+  expect(pixel(Math.floor(info.width / 2), info.height - 1)).toEqual([0xc8, 0xb8, 0x9a]);
+  // Left & right edge markers survive intact (no cover-cropping of outer contestants).
+  expect(pixel(2, Math.floor(info.height / 2))).toEqual([0xcc, 0x33, 0x44]);
+  expect(pixel(info.width - 3, Math.floor(info.height / 2))).toEqual([0x33, 0x66, 0xcc]);
 });
 
 test("failed identity verification pauses the scene without another automatic paid attempt", async () => {
