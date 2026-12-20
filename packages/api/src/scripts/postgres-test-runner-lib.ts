@@ -59,6 +59,24 @@ export function quoteIdentifier(identifier: string): string {
   return `"${identifier.replaceAll('"', '""')}"`;
 }
 
+export function validateIsolatedTestDatabaseBaseUrl(rawUrl: string): URL {
+  const url = new URL(rawUrl);
+  const hostname = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  const databaseName = decodeURIComponent(url.pathname.slice(1));
+
+  if (url.protocol !== "postgres:" && url.protocol !== "postgresql:") {
+    throw new Error("TEST_DATABASE_URL must use PostgreSQL");
+  }
+  if (!["localhost", "127.0.0.1", "::1"].includes(hostname)) {
+    throw new Error("PostgreSQL test shards only create databases on a loopback TEST_DATABASE_URL");
+  }
+  if (!/^[a-zA-Z0-9_]+_test$/.test(databaseName)) {
+    throw new Error("TEST_DATABASE_URL must name a disposable database ending in _test");
+  }
+
+  return url;
+}
+
 export function isManagedTestDatabaseName(databaseName: string): boolean {
   return (
     MANAGED_TEMPLATE_DB_PATTERN.test(databaseName)

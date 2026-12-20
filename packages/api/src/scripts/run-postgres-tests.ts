@@ -21,9 +21,11 @@ import {
   resolveClusterSlotBudget,
   resolveDefaultShardCount,
   resolveEffectivePoolMax,
+  validateIsolatedTestDatabaseBaseUrl,
   type ShardTask,
 } from "./postgres-test-runner-lib.js";
 import {
+  GC_LOCK_NS,
   getDatabaseInfo,
   releaseSlotLease,
   tryLeaseAvailableSlot,
@@ -38,27 +40,13 @@ const MIGRATIONS_DIR = resolve(API_ROOT, "drizzle");
 // Advisory lock namespaces (distinct 32-bit integers)
 const TEMPLATE_LOCK_NS = 0x494e4654; // "INFT" — template creation & cloning
 const SLOT_LOCK_NS = 0x494e4653; // "INFS" — per-slot exclusive lease across worktrees
-const GC_LOCK_NS = 0x494e4647; // "INFG" — shared while active, exclusive during stale-DB GC
 
 const DEFAULT_ACCOUNT_EMAIL_HMAC_KEY = Buffer.alloc(32, 7).toString("base64");
 
 function isolatedTestDatabaseBaseUrl(): URL {
-  const rawUrl = process.env.TEST_DATABASE_URL ?? DEFAULT_TEST_DATABASE_URL;
-  const url = new URL(rawUrl);
-  const hostname = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  const databaseName = decodeURIComponent(url.pathname.slice(1));
-
-  if (url.protocol !== "postgres:" && url.protocol !== "postgresql:") {
-    throw new Error("TEST_DATABASE_URL must use PostgreSQL");
-  }
-  if (!["localhost", "127.0.0.1", "::1"].includes(hostname)) {
-    throw new Error("PostgreSQL test shards only create databases on a loopback TEST_DATABASE_URL");
-  }
-  if (!/^[a-zA-Z0-9_]+_test$/.test(databaseName)) {
-    throw new Error("TEST_DATABASE_URL must name a disposable database ending in _test");
-  }
-
-  return url;
+  return validateIsolatedTestDatabaseBaseUrl(
+    process.env.TEST_DATABASE_URL ?? DEFAULT_TEST_DATABASE_URL,
+  );
 }
 
 function databaseUrlFor(baseUrl: URL, databaseName: string): string {

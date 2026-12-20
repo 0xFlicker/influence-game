@@ -5,6 +5,7 @@ export type AdminConn = Awaited<ReturnType<ReturnType<typeof postgres>["reserve"
 
 export const SLOT_STATE_CLEAN = "influence-slot:clean";
 export const SLOT_STATE_DIRTY = "influence-slot:dirty";
+export const GC_LOCK_NS = 0x494e4647; // "INFG" — shared while active, exclusive during stale-DB GC
 
 export async function getDatabaseInfo(
   conn: AdminConn,

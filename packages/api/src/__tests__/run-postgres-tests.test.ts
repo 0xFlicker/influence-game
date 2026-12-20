@@ -17,8 +17,10 @@ import {
   resolveClusterSlotBudget,
   resolveDefaultShardCount,
   resolveEffectivePoolMax,
+  validateIsolatedTestDatabaseBaseUrl,
 } from "../scripts/postgres-test-runner-lib.js";
 import {
+  GC_LOCK_NS,
   releaseSlotLease,
   tryLeaseAvailableSlot,
 } from "../scripts/postgres-test-slot-pool.js";
@@ -31,7 +33,7 @@ function resolveLifecycleBaseDatabaseUrl(): URL {
     process.env.INFLUENCE_TEST_DATABASE_BASE_URL
     ?? process.env.TEST_DATABASE_URL
     ?? "postgresql://influence:influence@127.0.0.1:54320/influence_test";
-  return new URL(raw);
+  return validateIsolatedTestDatabaseBaseUrl(raw);
 }
 
 describe("PostgreSQL test runner library", () => {
@@ -66,6 +68,17 @@ describe("PostgreSQL test runner library", () => {
     expect(isStaleManagedTestDatabase(`influence_test_tpl_${hashB}_init_999_abcdef`, hashA, () => false)).toBe(true);
 
     expect(quoteIdentifier('weird"name')).toBe('"weird""name"');
+
+    // Disposable loopback URL validation rejects remote hosts and non-_test databases.
+    expect(() =>
+      validateIsolatedTestDatabaseBaseUrl("postgresql://influence:influence@db.example.com:5432/influence_test"),
+    ).toThrow(/loopback/);
+    expect(() =>
+      validateIsolatedTestDatabaseBaseUrl("postgresql://influence:influence@127.0.0.1:54320/influence_dev"),
+    ).toThrow(/_test/);
+    expect(
+      validateIsolatedTestDatabaseBaseUrl("postgresql://influence:influence@127.0.0.1:54320/influence_test").hostname,
+    ).toBe("127.0.0.1");
   });
 
   test("enforces a uniform cluster-wide connection budget across mixed DB_POOL_MAX overrides", () => {
@@ -221,7 +234,12 @@ describe("PostgreSQL test runner library", () => {
       return next.toString();
     };
 
+    let holdsSharedGcLock = false;
     try {
+      // Hold the shared GC lock before creating temporary databases so a
+      // concurrent runner cannot collect them even when this test runs standalone.
+      await connA`SELECT pg_advisory_lock_shared(${GC_LOCK_NS}, 1)`;
+      holdsSharedGcLock = true;
       await connA.unsafe(`CREATE DATABASE ${quoteIdentifier(templateDbName)} TEMPLATE template0`);
 
       // 1. Overlapping cross-connection leases must select distinct slots.
@@ -363,6 +381,13 @@ describe("PostgreSQL test runner library", () => {
           await connA.unsafe(`DROP DATABASE IF EXISTS ${quoteIdentifier(dbName)} WITH (FORCE)`);
         } catch {
           // Best-effort cleanup of isolated test databases.
+        }
+      }
+      if (holdsSharedGcLock) {
+        try {
+          await connA`SELECT pg_advisory_unlock_shared(${GC_LOCK_NS}, 1)`;
+        } catch {
+          // Released when connection closes.
         }
       }
       connA.release();
