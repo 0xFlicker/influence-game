@@ -78,6 +78,7 @@ export interface RoomGeneratorTestHooks {
   afterLockAcquired?: () => Promise<void>;
   beforeReserveCommit?: () => Promise<void>;
   afterReserveCommit?: () => Promise<void>;
+  beforePostCommitLeaseCheck?: () => Promise<void>;
 }
 
 type VisualRenderOperationRow = Hydrated<typeof schema.visualRenderOperations.$inferSelect>;
@@ -636,9 +637,8 @@ async function generateOneJournaledRoom(
           };
         });
 
-        // Post-COMMIT, pre-dispatch guards: if cancellation OR lease/stage loss occurred during
-        // COMMIT before any network request was issued, release the confirmed undispatched
-        // reservation and restore prior operation state.
+        // Post-COMMIT, pre-dispatch guards: ANY cancellation, lease/stage loss, or query failure
+        // before returning to fetch() MUST release the confirmed undispatched reservation.
         const reservationMeta = {
           attemptId: reservation.attemptId,
           operationId: reservation.operation.id,
@@ -646,31 +646,37 @@ async function generateOneJournaledRoom(
           priorGeneration: reservation.priorGeneration,
           reservedGeneration: reservation.reservedGeneration,
         };
-        await input.hooksForTests?.afterReserveCommit?.();
-        if (input.signal?.aborted) {
-          await releaseUndispatchedReservation(reservationMeta);
-          input.signal.throwIfAborted();
-        }
-        if (input.buildLease) {
-          const [postCommitLease] = await db
-            .select({ id: schema.competitionBuilds.id })
-            .from(schema.competitionBuilds)
-            .where(
-              and(
-                eq(schema.competitionBuilds.id, input.buildLease.buildId),
-                eq(schema.competitionBuilds.ownerEpoch, input.buildLease.ownerEpoch),
-                eq(schema.competitionBuilds.stage, "authoring"),
-                gt(schema.competitionBuilds.leaseExpiresAt, sql`clock_timestamp()`),
-              ),
+        try {
+          await input.hooksForTests?.afterReserveCommit?.();
+          input.signal?.throwIfAborted();
+          if (input.buildLease) {
+            await input.hooksForTests?.beforePostCommitLeaseCheck?.();
+            const [postCommitLease] = await db
+              .select({ id: schema.competitionBuilds.id })
+              .from(schema.competitionBuilds)
+              .where(
+                and(
+                  eq(schema.competitionBuilds.id, input.buildLease.buildId),
+                  eq(schema.competitionBuilds.ownerEpoch, input.buildLease.ownerEpoch),
+                  eq(schema.competitionBuilds.stage, "authoring"),
+                  gt(schema.competitionBuilds.leaseExpiresAt, sql`clock_timestamp()`),
+                ),
+              );
+            if (!postCommitLease) {
+              throw new RoomBuildLeaseLostError(input.buildLease.buildId);
+            }
+            input.signal?.throwIfAborted();
+          }
+        } catch (error) {
+          try {
+            await releaseUndispatchedReservation(reservationMeta);
+          } catch (cleanupError) {
+            throw new AggregateError(
+              [error, cleanupError],
+              error instanceof Error ? error.message : String(error),
             );
-          if (!postCommitLease) {
-            await releaseUndispatchedReservation(reservationMeta);
-            throw new RoomBuildLeaseLostError(input.buildLease.buildId);
           }
-          if (input.signal?.aborted) {
-            await releaseUndispatchedReservation(reservationMeta);
-            input.signal.throwIfAborted();
-          }
+          throw error;
         }
 
         storedOperationValues = null;

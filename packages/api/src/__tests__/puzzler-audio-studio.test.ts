@@ -3049,6 +3049,97 @@ describe("Puzzler House TTS pipeline, Production Studio, Studio MCP & cleanup", 
       expect(fbAttemptsAfterResume).toHaveLength(2);
       expect(fbAttemptsAfterResume.map((row) => row.provider).sort()).toEqual(["google", "openai"]);
 
+      // Case 10d (F-008): If the post-COMMIT lease read throws a transient DB error right after
+      // a fallback reservation commits, the undispatched fallback attempt MUST still be released
+      // so the next resume recovers via fallback with exactly 2 cumulative provider calls.
+      const f008BuildId = `build-f008-lease-err-${randomUUID().slice(0, 8)}`;
+      await db.insert(schema.competitionBuilds).values({
+        id: f008BuildId,
+        ownerId: "room-owner",
+        requestId: `req-${f008BuildId}`,
+        requestHash: canonicalDigest({ buildId: f008BuildId }),
+        stage: "authoring",
+        ownerEpoch: "f008-epoch-1",
+        leaseExpiresAt: new Date(Date.now() + 60_000),
+        input: await storeJson({ kind: "new" }),
+        checkpoint: await storeJson({}),
+      });
+      let f008LeaseChecks = 0;
+      let f008Run1Calls = 0;
+      globalThis.fetch = Object.assign(
+        async () => {
+          f008Run1Calls++;
+          return new Response("Service unavailable", { status: 503 });
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      const f008FailedOutcome = await generateBuildRoomBackgrounds(db, {
+        buildId: f008BuildId,
+        ownerId: "room-owner",
+        ownerEpoch: "f008-epoch-1",
+        repositoryRoot: competitionRepositoryRoot,
+        backgroundId: "influence/rooms-v1/lobby",
+        design: { ...design, communication: [] },
+        hooksForTests: {
+          beforePostCommitLeaseCheck: async () => {
+            f008LeaseChecks++;
+            if (f008LeaseChecks === 2) {
+              throw new Error("simulated post-COMMIT lease read timeout");
+            }
+          },
+        },
+      });
+      expect(f008Run1Calls).toBe(1);
+      expect(f008FailedOutcome.rooms).toHaveLength(0);
+      expect(f008FailedOutcome.calls).toBe(1);
+      expect(f008FailedOutcome.failures[0]).toContain("simulated post-COMMIT lease read timeout");
+      const [f008Op] = await db
+        .select({ id: schema.visualRenderOperations.id })
+        .from(schema.visualRenderOperations)
+        .where(
+          and(
+            eq(schema.visualRenderOperations.userId, "room-owner"),
+            eq(schema.visualRenderOperations.operationKey, `puzzler-room:${f008BuildId}:main_arena`),
+          ),
+        );
+      const f008AttemptsAfterErr = await db
+        .select({ provider: schema.visualRenderAttempts.provider })
+        .from(schema.visualRenderAttempts)
+        .where(eq(schema.visualRenderAttempts.operationId, f008Op!.id));
+      expect(f008AttemptsAfterErr.map((row) => row.provider)).toEqual(["google"]);
+
+      let f008Run2Urls: string[] = [];
+      globalThis.fetch = Object.assign(
+        async (url: unknown) => {
+          f008Run2Urls.push(String(url));
+          return new Response(
+            JSON.stringify({
+              data: [{ b64_json: validPng.toString("base64") }],
+              usage: {
+                input_tokens: 1000,
+                output_tokens: 2000,
+                input_tokens_details: { text_tokens: 500, image_tokens: 500, cached_tokens: 0 },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json", "x-request-id": "req-f008-recover-2" } },
+          );
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+      const f008RecoveredOutcome = await generateBuildRoomBackgrounds(db, {
+        buildId: f008BuildId,
+        ownerId: "room-owner",
+        ownerEpoch: "f008-epoch-1",
+        repositoryRoot: competitionRepositoryRoot,
+        backgroundId: "influence/rooms-v1/lobby",
+        design: { ...design, communication: [] },
+      });
+      expect(f008Run2Urls).toHaveLength(1);
+      expect(f008Run2Urls[0]).toContain("api.openai.com");
+      expect(f008RecoveredOutcome.rooms).toHaveLength(1);
+      expect(f008RecoveredOutcome.calls).toBe(2);
+      expect(f008RecoveredOutcome.failures).toEqual([]);
+
       // Case 11 (F-004): response.text() interruption qualifies for preemption recovery ONLY on
       // non-definitive responses (e.g. HTTP 200), NEVER on definitive HTTP 400 rejections, and an
       // AbortError thrown while the caller signal is still active MUST NOT qualify as preemption.
