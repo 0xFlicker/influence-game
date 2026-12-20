@@ -2940,7 +2940,7 @@ describe("Producer Studio hydrated visuals, live job progress, and moments", () 
           gameId: "g-1",
           scene: { key: "sha256:b", roomName: "Scene Beta Detail", round: 2, available: true, latestVersion: 1, participants: [], activeJob: null },
           jobs: [],
-          versions: [],
+          versions: [{ id: "v-1", version: 1, groupCount: 0 }],
           publications: [],
         },
       });
@@ -2962,6 +2962,16 @@ describe("Producer Studio hydrated visuals, live job progress, and moments", () 
     });
     expect(view.getByText("Scene Beta Detail")).toBeTruthy();
     expect(view.container.textContent).not.toContain("Scene Alpha Detail");
+
+    // F-018: Start a pending version Inspect, press Back before it resolves -> loadingLabel clears immediately
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Inspect" }));
+    });
+    expect(view.getByText("Loading scene details…")).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "← Back" }));
+    });
+    expect(view.queryByText("Loading scene details…")).toBeNull();
     view.unmount();
   });
 

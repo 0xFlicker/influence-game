@@ -463,6 +463,7 @@ export function ExplorerApp({
                 className="btn"
                 onClick={() => {
                   navGenerationRef.current += 1;
+                  setLoadingLabel(null);
                   setHistory(prev => {
                     const next = prev.slice(0, -1);
                     currentEntryIdRef.current = next[next.length - 1]?.entryId ?? null;
