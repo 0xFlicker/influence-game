@@ -4,7 +4,7 @@ import sharp from "sharp";
 import { createHash } from "node:crypto";
 import type { VisualImageJournal, VisualImageReceipt } from "./visual-image-provider.js";
 import { decodePartialVisualLocalization, partialVisualLocalizationSchema, decodeVisualLocalization, visualLocalizationSchema, decodeVisualIdentities, visualIdentitySchema } from "@influence/engine/visual-localization";
-import { fetchWithOpenAIAuth, resolveOpenAIAuthHeaders } from "@influence/engine/aws-oidc-auth";
+import { AwsOidcAuthError, fetchWithOpenAIAuth } from "@influence/engine/aws-oidc-auth";
 import { normalizeProviderSafetyId } from "@influence/engine/provider-safety-id";
 import type { VisualPlayerAnchor } from "@influence/engine/visual-mode";
 
@@ -50,16 +50,27 @@ export async function localizeVisualScene(input: {
   const body = JSON.stringify({ model, store: false, reasoning: { effort: "medium" }, max_output_tokens: 32_768,
     ...(safetyIdentifier && { safety_identifier: safetyIdentifier }),
     input: [{ role: "user", content }], text: { format: { type: "json_schema", name: "scene_localization", strict: true, schema: (input.allowMissing ? partialVisualLocalizationSchema : input.candidateAnchors ? visualIdentitySchema : visualLocalizationSchema)(players.map((player) => player.id)) } } });
-  // Resolve credentials / mint WIF token BEFORE opening the paid dispatch journal so
-  // pre-dispatch auth failures never record an uncertain charge requiring reconciliation.
-  const preAuth = await resolveOpenAIAuthHeaders(
-    ...(input.apiKey?.trim() ? [{ apiKey: input.apiKey.trim() }] : []),
-  );
-  if (!preAuth) throw new Error("OpenAI credentials are not configured");
-
   const reservation = { provider: "openai" as const, model, requestHash: createHash("sha256").update(body).digest("hex") };
-  await input.journal?.begin(reservation);
-  const startedAt = Date.now();
+  let journalOpened = false;
+  let reservationError: unknown = null;
+  let lastDispatchedStatus: number | null = null;
+  let startedAt = Date.now();
+  const dispatchFetch = (async (reqInput: Parameters<typeof fetch>[0], reqInit?: Parameters<typeof fetch>[1]) => {
+    if (!journalOpened) {
+      try {
+        await input.journal?.begin(reservation);
+      } catch (error) {
+        reservationError = error;
+        throw error;
+      }
+      journalOpened = true;
+      startedAt = Date.now();
+    }
+    const res = await fetch(reqInput, reqInit);
+    lastDispatchedStatus = res.status;
+    return res;
+  }) as typeof fetch;
+
   const receipt: VisualImageReceipt = { ...reservation, requestId: null, status: null, elapsedMs: 0, usage: null, chargeUncertain: true };
   let response: Response;
   try {
@@ -71,11 +82,22 @@ export async function localizeVisualScene(input: {
         body,
         signal: input.signal ? AbortSignal.any([input.signal, AbortSignal.timeout(120_000)]) : AbortSignal.timeout(120_000),
       },
-      ...(input.apiKey?.trim() ? [{ apiKey: input.apiKey.trim() }] : []),
+      {
+        baseFetch: dispatchFetch,
+        ...(input.apiKey?.trim() ? { apiKey: input.apiKey.trim() } : {}),
+      },
     );
   } catch (error) {
+    if (reservationError !== null) throw reservationError;
+    if (!journalOpened) throw error;
     receipt.elapsedMs = Date.now() - startedAt;
-    receipt.failure = visualFailureEvidence(error, "transport");
+    if (lastDispatchedStatus === 401 && error instanceof AwsOidcAuthError) {
+      receipt.status = 401;
+      receipt.chargeUncertain = false;
+      receipt.failure = visualFailureEvidence(error, "http");
+    } else {
+      receipt.failure = visualFailureEvidence(error, "transport");
+    }
     await input.journal?.finish(receipt);
     throw error;
   }

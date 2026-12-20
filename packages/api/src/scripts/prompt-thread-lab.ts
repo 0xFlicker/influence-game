@@ -311,7 +311,7 @@ export async function runPromptThreadLabCli(
             workspace,
             manifest,
             approval,
-            process.env.OPENAI_API_KEY,
+            undefined,
             dependencies.curatorProviderDispatch,
           );
       const artifactPath = flags.get("output") ?? DEFAULT_PATHS.curatorResponses;
@@ -570,7 +570,7 @@ export async function runPromptThreadLabCli(
         ?? defaultPanelRunner(
           workspace,
           manifest,
-          process.env.OPENAI_API_KEY,
+          undefined,
           interrupt?.stopRequested,
         );
       try {

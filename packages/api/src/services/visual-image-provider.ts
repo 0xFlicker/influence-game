@@ -1,12 +1,11 @@
 import { visualFailureEvidence, type VisualFailureEvidence } from "./visual-diagnostics.js";
 import { createHash } from "node:crypto";
 import {
+  AwsOidcAuthError,
   fetchWithGeminiAuth,
   fetchWithOpenAIAuth,
   isGeminiAuthConfigured,
   isOpenAIAuthConfigured,
-  resolveGeminiAuthHeaders,
-  resolveOpenAIAuthHeaders,
 } from "@influence/engine/aws-oidc-auth";
 import sharp from "sharp";
 import { hasCharacterTransparency } from "./character-transparency.js";
@@ -276,23 +275,30 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
     });
   }
 
-  // Resolve credentials / mint WIF token BEFORE opening the paid dispatch journal so
-  // pre-dispatch auth failures never record an uncertain charge requiring reconciliation.
-  try {
-    const preAuth = provider === "openai"
-      ? await resolveOpenAIAuthHeaders()
-      : await resolveGeminiAuthHeaders();
-    if (!preAuth) {
-      throw new VisualImageFailure(`Missing ${provider} image credential`, false);
+  // Bind journal.begin immediately before the first authenticated HTTP transmission so:
+  // - Pre-dispatch auth failures never open a paid journal entry or trigger receipt-dependent fallback.
+  // - Durable reservation failures prevent any provider HTTP transmission.
+  // - A provider 401 followed by a failed WIF refresh closes the journal with chargeUncertain=false.
+  let journalOpened = false;
+  let reservationError: unknown = null;
+  let lastDispatchedStatus: number | null = null;
+  let start = Date.now();
+  const dispatchFetch = (async (reqInput: Parameters<typeof fetch>[0], reqInit?: Parameters<typeof fetch>[1]) => {
+    if (!journalOpened) {
+      try {
+        await journal.begin({ provider, model, requestHash });
+      } catch (error) {
+        reservationError = error;
+        throw error;
+      }
+      journalOpened = true;
+      start = Date.now();
     }
-  } catch (error) {
-    if (error instanceof VisualImageFailure) throw error;
-    const message = error instanceof Error ? error.message : String(error);
-    throw new VisualImageFailure(`Failed to authenticate ${provider} image request before dispatch: ${message}`, true);
-  }
+    const res = await fetch(reqInput, reqInit);
+    lastDispatchedStatus = res.status;
+    return res;
+  }) as typeof fetch;
 
-  await journal.begin({ provider, model, requestHash });
-  const start = Date.now();
   let response: Response;
   try {
     const requestInit: RequestInit = {
@@ -300,9 +306,23 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(300_000)]) : AbortSignal.timeout(300_000),
     };
     response = provider === "openai"
-      ? await fetchWithOpenAIAuth(url, requestInit)
-      : await fetchWithGeminiAuth(url, requestInit);
+      ? await fetchWithOpenAIAuth(url, requestInit, { baseFetch: dispatchFetch })
+      : await fetchWithGeminiAuth(url, requestInit, { baseFetch: dispatchFetch });
   } catch (error) {
+    if (reservationError !== null) throw reservationError;
+    if (!journalOpened) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new VisualImageFailure(`Failed to authenticate ${provider} image request before dispatch: ${message}`, false);
+    }
+    if (lastDispatchedStatus === 401 && error instanceof AwsOidcAuthError) {
+      await journal.finish({
+        provider, model, requestHash, requestId: null, status: 401,
+        elapsedMs: Date.now() - start, usage: null, chargeUncertain: false,
+        availabilityFailure: false, moderationBlocked: false,
+        failure: visualFailureEvidence(error, "http"),
+      });
+      throw new VisualImageFailure(`${provider} image authentication refresh failed after HTTP 401`, false);
+    }
     await journal.finish({ provider, model, requestHash, requestId: null, status: null, elapsedMs: Date.now() - start, usage: null, chargeUncertain: true, availabilityFailure: false, moderationBlocked: false, ...(signal?.aborted ? { aborted: true } : {}), failure: visualFailureEvidence(error, "transport") });
     throw new VisualImageFailure(`${provider} image request did not return a response; payment outcome is uncertain`, false);
   }

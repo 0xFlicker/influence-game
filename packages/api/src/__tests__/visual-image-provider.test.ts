@@ -492,7 +492,7 @@ test("google NB3 honors explicit 1K imageSize and minimal thinkingLevel when req
   expect(bodies[1]?.generation_config).toBeUndefined();
 });
 
-test("pre-dispatch WIF authentication failures abort before opening the paid visual journal", async () => {
+test("pre-dispatch WIF authentication failures abort without opening journal or triggering fallback, and 401->failed-refresh closes uncharged", async () => {
   const prevIdp = process.env.OPENAI_IDENTITY_PROVIDER_ID;
   const prevSa = process.env.OPENAI_SERVICE_ACCOUNT_ID;
   const prevAccess = process.env.AWS_ACCESS_KEY_ID;
@@ -503,15 +503,51 @@ test("pre-dispatch WIF authentication failures abort before opening the paid vis
   process.env.AWS_SECRET_ACCESS_KEY = "test-secret";
   resetAwsOidcTokenCacheForTests();
   try {
+    // 1. Pre-dispatch auth failure with fallback ENABLED must NOT open journal or fall back to secondary provider
     globalThis.fetch = Object.assign(
       async () => new Response("<ErrorResponse><Error><Code>AccessDenied</Code></Error></ErrorResponse>", { status: 403 }),
       { preconnect: originalFetch.preconnect },
     );
     await expect(
-      generateVisualImage(openAiRequest, journal, undefined, true, { model: "none" }),
+      generateVisualImage(openAiRequest, journal, undefined, true, { model: "google:gemini-nano-banana-3", trigger: "availability_and_moderation" }),
     ).rejects.toThrow(/Failed to authenticate openai image request before dispatch/i);
     expect(begins).toHaveLength(0);
     expect(receipts).toHaveLength(0);
+
+    // 2. First attempt reaches provider -> 401, then refresh STS call fails -> journal closes with chargeUncertain=false
+    resetAwsOidcTokenCacheForTests();
+    let stsCalls = 0;
+    globalThis.fetch = Object.assign(
+      async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("https://sts.us-west-1.amazonaws.com/")) {
+          stsCalls += 1;
+          if (stsCalls === 1) {
+            return new Response(
+              `<?xml version="1.0"?><GetWebIdentityTokenResponse><GetWebIdentityTokenResult><WebIdentityToken>a.b.c</WebIdentityToken><Expiration>2027-01-01T00:05:00Z</Expiration></GetWebIdentityTokenResult></GetWebIdentityTokenResponse>`,
+              { status: 200 },
+            );
+          }
+          return new Response("<ErrorResponse><Error><Code>AccessDenied</Code></Error></ErrorResponse>", { status: 403 });
+        }
+        if (url === "https://auth.openai.com/oauth/token") {
+          return Response.json({ access_token: "oa-token-1", expires_in: 300 });
+        }
+        return new Response("unauthorized", { status: 401 });
+      },
+      { preconnect: originalFetch.preconnect },
+    );
+    await expect(
+      generateVisualImage(openAiRequest, journal, undefined, true, { model: "google:gemini-nano-banana-3", trigger: "availability_and_moderation" }),
+    ).rejects.toThrow(/authentication refresh failed after HTTP 401/i);
+    expect(begins).toEqual(["openai"]);
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0]).toMatchObject({
+      provider: "openai",
+      status: 401,
+      chargeUncertain: false,
+      availabilityFailure: false,
+    });
   } finally {
     resetAwsOidcTokenCacheForTests();
     if (prevIdp === undefined) delete process.env.OPENAI_IDENTITY_PROVIDER_ID; else process.env.OPENAI_IDENTITY_PROVIDER_ID = prevIdp;

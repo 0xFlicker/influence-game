@@ -3,7 +3,6 @@ import Anthropic from "@anthropic-ai/sdk";
 import {
   DEFAULT_ANTHROPIC_OIDC_AUDIENCE,
   DEFAULT_GEMINI_OIDC_AUDIENCE,
-  DEFAULT_GEMINI_WIF_SCOPE,
   DEFAULT_OPENAI_API_BASE_URL,
   DEFAULT_OPENAI_OIDC_AUDIENCE,
   GEMINI_WIF_SENTINEL_API_KEY,
@@ -890,7 +889,7 @@ describe("aws-oidc-auth", () => {
       if (url === "https://sts.googleapis.com/v1/token") {
         stsExchanges += 1;
         const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-        expect(body.scope).toBe(DEFAULT_GEMINI_WIF_SCOPE);
+        expect(body.scope).toBe("https://www.googleapis.com/auth/generative-language https://www.googleapis.com/auth/cloud-platform");
         return new Response(
           JSON.stringify({ access_token: `ya29.direct-wif-secret-${stsExchanges}`, expires_in: 3600 }),
           { status: 200 },
@@ -1085,6 +1084,16 @@ describe("aws-oidc-auth", () => {
       "Bearer sk-ant-oat01-replay-2",
     ]);
 
+    // F-006: Subsequent call immediately sends the refreshed token (mock-2) on the first try
+    await client.models.list({ limit: 1 });
+    expect(apiCalls).toBe(3);
+    expect(mintCount).toBe(2);
+    expect(seenAuths).toEqual([
+      "Bearer sk-ant-oat01-replay-1",
+      "Bearer sk-ant-oat01-replay-2",
+      "Bearer sk-ant-oat01-replay-2",
+    ]);
+
     // Two consecutive 401s -> bounded to 1 replay (2 calls total), then throws 401
     apiCalls = 0;
     mode.value = "always-401";
@@ -1189,6 +1198,100 @@ describe("aws-oidc-auth", () => {
     expect(tokA.token).toBe("token-for-profile-1");
     expect(tokB.token).toBe("token-for-profile-2");
     expect(mintedCount).toBe(2);
+
+    // Same profile name with two distinct exporters must not share underlying AWS credential cache
+    const exporterA = async () =>
+      JSON.stringify({
+        Version: 1,
+        AccessKeyId: "ASIAMOCKA",
+        SecretAccessKey: "secret-a",
+        SessionToken: "sess-a",
+        Expiration: "2027-01-01T02:00:00Z",
+      });
+    const exporterB = async () =>
+      JSON.stringify({
+        Version: 1,
+        AccessKeyId: "ASIAMOCKB",
+        SecretAccessKey: "secret-b",
+        SessionToken: "sess-b",
+        Expiration: "2027-01-01T02:00:00Z",
+      });
+    const credsA = await resolveDefaultAwsRuntimeCredentials(
+      "us-west-1",
+      { AWS_PROFILE: "same-profile" },
+      exchangeFetch,
+      () => Date.parse("2027-01-01T00:00:00.000Z"),
+      { exportProfileCredentials: exporterA },
+    );
+    const credsB = await resolveDefaultAwsRuntimeCredentials(
+      "us-west-1",
+      { AWS_PROFILE: "same-profile" },
+      exchangeFetch,
+      () => Date.parse("2027-01-01T00:00:00.000Z"),
+      { exportProfileCredentials: exporterB },
+    );
+    expect(credsA.accessKeyId).toBe("ASIAMOCKA");
+    expect(credsB.accessKeyId).toBe("ASIAMOCKB");
+  });
+
+  test("F-016: auth wrappers invalidate the active credential-source cache key after mutable env switches profiles", async () => {
+    const mutableEnv: NodeJS.ProcessEnv = {
+      AWS_PROFILE: "profile-a",
+      OPENAI_IDENTITY_PROVIDER_ID: "idp_switch",
+      OPENAI_SERVICE_ACCOUNT_ID: "sa_switch",
+    };
+    const config = resolveOpenAIOidcConfig(mutableEnv)!;
+    const exporter = async (profile: string) =>
+      JSON.stringify({
+        Version: 1,
+        AccessKeyId: `ASIA${profile.toUpperCase().replace(/[^A-Z0-9]/g, "")}`,
+        SecretAccessKey: "secret",
+        SessionToken: `sess-${profile}`,
+        Expiration: "2027-01-01T02:00:00Z",
+      });
+
+    let counter = 0;
+    const exchangeFetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("https://sts.us-west-1.amazonaws.com/")) {
+        return new Response(stsSuccessXml(), { status: 200 });
+      }
+      counter += 1;
+      return new Response(
+        JSON.stringify({ access_token: `tok-${mutableEnv.AWS_PROFILE}-${counter}`, expires_in: 300 }),
+        { status: 200 },
+      );
+    }) as unknown as typeof fetch;
+
+    const seenHeaders: string[] = [];
+    const apiFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      const auth = new Headers(init?.headers).get("authorization") ?? "";
+      seenHeaders.push(auth);
+      if (auth === "Bearer tok-profile-b-2") {
+        return new Response("unauthorized", { status: 401 });
+      }
+      return new Response("{}", { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const authFetch = createOpenAIOidcFetch(config, apiFetch, {
+      env: mutableEnv,
+      fetchFn: exchangeFetch,
+      exportProfileCredentials: exporter,
+      nowMs: () => Date.parse("2027-01-01T00:00:00.000Z"),
+    });
+
+    const first = await authFetch("https://api.openai.com/v1/responses", { method: "POST", body: "{}" });
+    expect(first.status).toBe(200);
+
+    // Switch mutable env from profile-a to profile-b; a 401 on profile-b must invalidate profile-b's key and mint a fresh token
+    mutableEnv.AWS_PROFILE = "profile-b";
+    const second = await authFetch("https://api.openai.com/v1/responses", { method: "POST", body: "{}" });
+    expect(second.status).toBe(200);
+    expect(seenHeaders).toEqual([
+      "Bearer tok-profile-a-1",
+      "Bearer tok-profile-b-2",
+      "Bearer tok-profile-b-3",
+    ]);
   });
 
   test("F-012 & F-013: verify-aws-oidc-auth validates provider arguments strictly and sanitizes errors", () => {
