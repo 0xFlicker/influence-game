@@ -1,7 +1,9 @@
 "use client";
 
+import { useEffect } from "react";
 import { useAuth } from "@/hooks/use-auth";
 import { usePermissions } from "@/hooks/use-permissions";
+import { observeAuthSession } from "@/lib/auth-switch-coordination";
 import { HouseColdStartState } from "@/components/cold-start/house-cold-start";
 import {
   HouseAccessDenied,
@@ -35,8 +37,12 @@ export function PermissionPageGate({
   deniedLinks,
   unauthenticatedMessage,
 }: PermissionPageGateProps) {
-  const { ready, authenticated } = useAuth();
+  const { ready, authenticated, account } = useAuth();
   const { loading, hasPermission, roles = [] } = usePermissions();
+
+  useEffect(() => {
+    observeAuthSession(authenticated, account?.id ?? null);
+  }, [account?.id, authenticated]);
 
   if (!ready || loading) {
     return (

@@ -49,6 +49,7 @@ if (process.env.MCP_OAUTH_AUTHORIZE_UI_TEST !== "1") {
     "Element",
     "Node",
     "Event",
+    "CustomEvent",
     "localStorage",
     "sessionStorage",
   ] as const;
@@ -888,6 +889,8 @@ if (process.env.MCP_OAUTH_AUTHORIZE_UI_TEST !== "1") {
       );
 
       expect(view.queryByTestId("inline-auth-wrapper")).toBeNull();
+      expect(view.queryByText(/Privy/i)).toBeNull();
+      expect(view.getByText(/Farcaster House account/)).toBeTruthy();
       fireEvent.click(view.getByRole("button", { name: "Continue with Farcaster" }));
       await waitFor(() => {
         expect(quickAuthCalls).toBe(1);
@@ -923,6 +926,8 @@ if (process.env.MCP_OAUTH_AUTHORIZE_UI_TEST !== "1") {
 
       expect(view.queryByTestId("inline-auth-wrapper")).toBeNull();
       expect(view.queryByText("Connecting with Farcaster…")).toBeNull();
+      expect(view.queryByText(/Privy/i)).toBeNull();
+      expect(view.getByText(/Farcaster House account/)).toBeTruthy();
       expect(view.getByRole("alert").textContent).toContain("Mini App host detection timed out");
       fireEvent.click(view.getByRole("button", { name: "Retry Farcaster connection" }));
       expect(retryDetectionCalls).toBe(1);
@@ -973,6 +978,58 @@ if (process.env.MCP_OAUTH_AUTHORIZE_UI_TEST !== "1") {
         await logoutDone;
       });
       await waitFor(() => {
+        expect(view.getByRole("button", { name: "Approve" })).toBeTruthy();
+      });
+    });
+
+    test("exits Signing out cleanly when auth:session-cleared and same-account restoration occur within one batched update before logout resolves", async () => {
+      let resolveLogout!: () => void;
+      const logoutDone = new Promise<void>((resolve) => { resolveLogout = resolve; });
+
+      function BatchedRestoredOAuthHarness() {
+        const [authenticated, setAuthenticated] = useState(true);
+        const [account, setAccount] = useState<AuthMe | null>(sampleUser1);
+        return (
+          <RuntimeConfigProvider initialConfig={makeRuntimeConfig()}>
+            <InfluenceAuthContext.Provider
+              value={makeAuthState({
+                authenticated,
+                account,
+                logout: async () => {
+                  // Dispatch auth:session-cleared and restore the same account in a single React batch
+                  // so the effect never renders an intermediate authenticated=false frame.
+                  window.dispatchEvent(new CustomEvent("auth:session-cleared"));
+                  setAuthenticated(false);
+                  setAccount(null);
+                  setAuthenticated(true);
+                  setAccount(sampleUser1);
+                  await logoutDone;
+                },
+              })}
+            >
+              <McpOAuthAuthorizeClient />
+            </InfluenceAuthContext.Provider>
+          </RuntimeConfigProvider>
+        );
+      }
+
+      const view = render(<BatchedRestoredOAuthHarness />);
+      await waitFor(() => {
+        expect(view.getByRole("button", { name: "Approve" })).toBeTruthy();
+      });
+
+      fireEvent.click(view.getByRole("button", { name: "Switch account" }));
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+      expect(view.getByText("Signing out…")).toBeTruthy();
+
+      await act(async () => {
+        resolveLogout();
+        await logoutDone;
+      });
+      await waitFor(() => {
+        expect(view.queryByText("Signing out…")).toBeNull();
         expect(view.getByRole("button", { name: "Approve" })).toBeTruthy();
       });
     });

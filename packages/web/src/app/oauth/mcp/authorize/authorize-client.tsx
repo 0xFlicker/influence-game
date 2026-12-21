@@ -100,8 +100,20 @@ export function McpOAuthAuthorizeClient() {
   const [flow, setFlow] = useState<FlowState>({ kind: "checking" });
   const [submitting, setSubmitting] = useState<McpOAuthDecision | null>(null);
   const [signOutTransition, setSignOutTransition] = useState<SignOutTransition>(null);
+  const signOutActiveRef = useRef(false);
   const signOutSawSignedOutRef = useRef(false);
   const [miniAppBusy, setMiniAppBusy] = useState(false);
+
+  useEffect(() => {
+    const markSignedOut = () => {
+      if (signOutActiveRef.current) signOutSawSignedOutRef.current = true;
+    };
+    window.addEventListener("auth:session-cleared", markSignedOut);
+    return () => {
+      signOutActiveRef.current = false;
+      window.removeEventListener("auth:session-cleared", markSignedOut);
+    };
+  }, []);
   const [miniAppError, setMiniAppError] = useState<string | null>(null);
   const [savedScopeSelection, setSavedScopeSelection] = useState<{
     key: string;
@@ -139,6 +151,7 @@ export function McpOAuthAuthorizeClient() {
   const handleSignOut = useCallback(async () => {
     if (signOutTransition?.status === "pending" || submitting !== null) return;
     const previousUserId = user?.id ?? null;
+    signOutActiveRef.current = true;
     signOutSawSignedOutRef.current = !authenticated;
     setSavedScopeSelection(null);
     setSignOutTransition({ status: "pending", previousUserId, logoutSettled: false });
@@ -151,6 +164,8 @@ export function McpOAuthAuthorizeClient() {
           : current,
       );
     } catch (err) {
+      signOutActiveRef.current = false;
+      signOutSawSignedOutRef.current = false;
       const message =
         err instanceof Error && err.message.trim()
           ? err.message
@@ -179,6 +194,7 @@ export function McpOAuthAuthorizeClient() {
         setFlow({ kind: "signing_out" });
         return;
       }
+      signOutActiveRef.current = false;
       signOutSawSignedOutRef.current = false;
       setSignOutTransition(null);
       if (!authenticated) {
@@ -388,15 +404,23 @@ export function McpOAuthAuthorizeClient() {
                   Game MCP Access
                 </h1>
                 <p className={styles.subtitle}>
-                  {allowSignUp
-                    ? `Sign in or create a free House account to connect ${clientInfo?.name ?? "your AI assistant"} to your AI contestants, Influence and Werewolf games, and replays.`
-                    : `Sign in to your House account or continue with Privy to connect ${clientInfo?.name ?? "your AI assistant"} to your AI contestants, Influence and Werewolf games, and replays.`}
+                  {!allowWebsiteAccountSwitch
+                    ? `Sign in with your Farcaster House account to connect ${clientInfo?.name ?? "your AI assistant"} to your AI contestants, Influence and Werewolf games, and replays.`
+                    : allowSignUp
+                      ? `Sign in or create a free House account to connect ${clientInfo?.name ?? "your AI assistant"} to your AI contestants, Influence and Werewolf games, and replays.`
+                      : `Sign in to your House account or continue with Privy to connect ${clientInfo?.name ?? "your AI assistant"} to your AI contestants, Influence and Werewolf games, and replays.`}
                 </p>
 
                 {clientInfo && (
                   <ConnectionBridge
                     accountName="Your House account"
-                    accountDetail={allowSignUp ? "Sign in or create free" : "Sign in to connect"}
+                    accountDetail={
+                      !allowWebsiteAccountSwitch
+                        ? "Farcaster sign-in"
+                        : allowSignUp
+                          ? "Sign in or create free"
+                          : "Sign in to connect"
+                    }
                     clientName={clientInfo.name}
                     clientDetail={clientInfo.hostLabel}
                   />

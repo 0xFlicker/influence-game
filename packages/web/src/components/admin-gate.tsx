@@ -1,7 +1,9 @@
 "use client";
 
+import { useEffect } from "react";
 import { usePermissions } from "@/hooks/use-permissions";
 import { useAuth } from "@/hooks/use-auth";
+import { observeAuthSession } from "@/lib/auth-switch-coordination";
 import { HouseColdStartState } from "@/components/cold-start/house-cold-start";
 import {
   HouseAccessDenied,
@@ -10,8 +12,12 @@ import {
 
 /** Gates content behind the `view_admin` permission (or admin role). */
 export function AdminGate({ children, allowedRoles = [] }: { children: React.ReactNode; allowedRoles?: string[] }) {
-  const { ready, authenticated } = useAuth();
-  const { loading, isAdmin, roles } = usePermissions();
+  const { ready, authenticated, account } = useAuth();
+  const { loading, isAdmin, roles = [] } = usePermissions();
+
+  useEffect(() => {
+    observeAuthSession(authenticated, account?.id ?? null);
+  }, [account?.id, authenticated]);
 
   if (!ready || loading) {
     return (

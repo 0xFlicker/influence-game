@@ -1,10 +1,82 @@
 const listeners = new Set<() => void>();
-let activeAccountSwitches = 0;
+
+interface ActiveSwitchRecord {
+  previousAccountId: string | null;
+  sawSignedOut: boolean;
+  restoredSession: boolean;
+}
+
+const activeSwitches = new Set<ActiveSwitchRecord>();
 
 function notify(): void {
   for (const listener of listeners) {
     listener();
   }
+}
+
+export interface TrackedAccountSwitch {
+  release: () => void;
+  markSignedOut: () => void;
+  wasSessionRestored: () => boolean;
+}
+
+/**
+ * Records live authenticated-session transitions from the coordinator or persistent
+ * gate shells so an in-flight account switch (including from an unmounted
+ * HouseAccessDenied view) detects remotely restored or replaced sessions even when
+ * no local window event was emitted.
+ */
+export function observeAuthSession(
+  authenticated: boolean,
+  accountId: string | null,
+): void {
+  if (activeSwitches.size === 0) return;
+  for (const record of activeSwitches) {
+    if (!authenticated) {
+      record.sawSignedOut = true;
+      continue;
+    }
+    const replacedByAnotherAccount =
+      accountId !== null
+      && record.previousAccountId !== null
+      && accountId !== record.previousAccountId;
+    if (record.sawSignedOut || replacedByAnotherAccount) {
+      record.restoredSession = true;
+    }
+  }
+}
+
+/**
+ * Starts a tracked account switch that keeps shared navigation/landing chrome in
+ * signing-out state and observes session clearing or remote restoration across
+ * component unmounts.
+ */
+export function beginTrackedAccountSwitch(
+  previousAccountId: string | null = null,
+  initiallySignedOut = false,
+): TrackedAccountSwitch {
+  const record: ActiveSwitchRecord = {
+    previousAccountId,
+    sawSignedOut: initiallySignedOut,
+    restoredSession: false,
+  };
+  activeSwitches.add(record);
+  notify();
+  let released = false;
+  return {
+    release() {
+      if (released) return;
+      released = true;
+      activeSwitches.delete(record);
+      notify();
+    },
+    markSignedOut() {
+      record.sawSignedOut = true;
+    },
+    wasSessionRestored() {
+      return record.restoredSession;
+    },
+  };
 }
 
 /**
@@ -14,19 +86,12 @@ function notify(): void {
  * still settling.
  */
 export function beginAccountSwitch(): () => void {
-  activeAccountSwitches += 1;
-  notify();
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    activeAccountSwitches = Math.max(0, activeAccountSwitches - 1);
-    notify();
-  };
+  const handle = beginTrackedAccountSwitch();
+  return () => handle.release();
 }
 
 export function isAccountSwitchPending(): boolean {
-  return activeAccountSwitches > 0;
+  return activeSwitches.size > 0;
 }
 
 export function subscribeAccountSwitch(listener: () => void): () => void {
@@ -37,7 +102,7 @@ export function subscribeAccountSwitch(listener: () => void): () => void {
 }
 
 export function resetAccountSwitchesForTests(): void {
-  if (activeAccountSwitches === 0) return;
-  activeAccountSwitches = 0;
+  if (activeSwitches.size === 0) return;
+  activeSwitches.clear();
   notify();
 }

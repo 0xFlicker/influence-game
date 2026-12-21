@@ -39,6 +39,7 @@ import {
   type ProviderAuthenticationAttempt,
 } from "@/lib/auth-session-coordinator";
 import { isLayeredAuthE2EAdapterEnabled } from "@/lib/e2e-layered-auth";
+import { observeAuthSession } from "@/lib/auth-switch-coordination";
 import { unsubscribeCurrentBrowserPush } from "@/lib/browser-notifications";
 import { currentPrivyProof } from "@/lib/privy-proof";
 import type { DecodedSessionTokenClaims } from "@/lib/session-token";
@@ -135,6 +136,8 @@ export interface InfluenceAuthState {
   runFarcasterMiniAppLogin: () => Promise<"authenticated" | "invite" | "failed">;
   logout: () => Promise<void>;
   loggingOut?: boolean;
+  /** Reads the live coordinator authentication state synchronously (safe across unmounts). */
+  isAuthenticatedNow?: () => boolean;
   needsInvite: boolean;
   dismissInvite: () => void;
   submitInvite: (code: string) => Promise<void>;
@@ -508,7 +511,9 @@ export function InfluenceAuthProvider({
   useEffect(() => {
     coordinator.start();
     const unsubscribe = coordinator.subscribe(() => {
-      setSnapshot(coordinator.getSnapshot());
+      const nextSnapshot = coordinator.getSnapshot();
+      observeAuthSession(nextSnapshot.authenticated, nextSnapshot.account?.id ?? null);
+      setSnapshot(nextSnapshot);
       setTokenClaims(coordinator.getTokenClaims());
     });
     void coordinator.bootstrap();
@@ -936,6 +941,10 @@ export function InfluenceAuthProvider({
     () => coordinator.ensureHydrated(),
     [coordinator],
   );
+  const isAuthenticatedNow = useCallback(
+    () => coordinator.getSnapshot().authenticated,
+    [coordinator],
+  );
 
   return createElement(
     InfluenceAuthContext.Provider,
@@ -956,6 +965,7 @@ export function InfluenceAuthProvider({
         runFarcasterMiniAppLogin,
         logout,
         loggingOut: loggingOutCount > 0,
+        isAuthenticatedNow,
         needsInvite,
         dismissInvite,
         submitInvite,

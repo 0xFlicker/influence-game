@@ -9,6 +9,7 @@ import { HouseAccessDenied, HouseAccessLanding } from "@/components/auth/house-a
 import { useAuth, AUTH_GENERATION_KEY } from "@/hooks/use-auth";
 import { usePermissions } from "@/hooks/use-permissions";
 import { usePuzzlerAccess } from "@/hooks/use-puzzler-access";
+import { observeAuthSession } from "@/lib/auth-switch-coordination";
 import { ADMIN_ENTRIES, adminRoute, permitsAdminEntry, type AdminArea } from "./admin-sections";
 import { AdminSessionProvider, useAdminSession } from "./admin-session";
 
@@ -23,6 +24,9 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
   const scope = `${auth.account?.id ?? "guest"}:${generation}`;
   const checkingPuzzler = puzzler.pending && (route?.access === "competitions" || route?.access === "puzzler_studio");
   const ready = auth.ready && !access.loading && !checkingPuzzler;
+  useEffect(() => {
+    observeAuthSession(auth.authenticated, auth.account?.id ?? null);
+  }, [auth.account?.id, auth.authenticated]);
   return <div className="min-h-screen bg-[#08090b] text-white" data-admin-shell data-production-shell={productionWorkspace || undefined}>
     {!productionWorkspace && <><Nav />
     {ready && auth.authenticated && links.length > 0 && <div className="border-b border-white/10 bg-black/20">

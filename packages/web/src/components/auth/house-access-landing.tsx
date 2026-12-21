@@ -7,7 +7,7 @@ import { GameLogo } from "@/components/game-logo";
 import { useMiniApp } from "@/components/farcaster-miniapp-provider";
 import { useAuth } from "@/hooks/use-auth";
 import {
-  beginAccountSwitch,
+  beginTrackedAccountSwitch,
   isAccountSwitchPending,
   subscribeAccountSwitch,
 } from "@/lib/auth-switch-coordination";
@@ -555,7 +555,7 @@ export function HouseAccessDenied({
   message?: string;
   secondaryLinks?: ReadonlyArray<HouseAccessSecondaryLink>;
 }) {
-  const { account, logout, openSignIn } = useAuth();
+  const { account, authenticated, logout, openSignIn, isAuthenticatedNow } = useAuth();
   const { suppressWebsiteAuthChrome, isMiniApp } = useMiniApp();
   const [switching, setSwitching] = useState(false);
   const [switchError, setSwitchError] = useState<string | null>(null);
@@ -578,19 +578,30 @@ export function HouseAccessDenied({
     if (switching) return;
     setSwitching(true);
     setSwitchError(null);
-    const releaseSwitch = beginAccountSwitch();
+    const trackedSwitch = beginTrackedAccountSwitch(account?.id ?? null, !authenticated);
     const startPath = window.location.pathname;
     let supersededByUserAction = false;
     const markSuperseded = () => {
       supersededByUserAction = true;
     };
+    const markSignedOut = () => {
+      trackedSwitch.markSignedOut();
+    };
     window.addEventListener("auth:open-sign-in", markSuperseded);
     window.addEventListener("auth:open-create-account", markSuperseded);
     window.addEventListener("auth:session-ready", markSuperseded);
     window.addEventListener("auth:session-refreshed", markSuperseded);
+    window.addEventListener("auth:session-cleared", markSignedOut);
     try {
       await logout();
-      if (!supersededByUserAction && window.location.pathname === startPath) {
+      const restoredByCoordinator = isAuthenticatedNow?.() === true;
+      const restoredByObservation = trackedSwitch.wasSessionRestored();
+      if (
+        !supersededByUserAction
+        && !restoredByCoordinator
+        && !restoredByObservation
+        && window.location.pathname === startPath
+      ) {
         openSignIn();
       }
     } catch (error) {
@@ -602,11 +613,12 @@ export function HouseAccessDenied({
         );
       }
     } finally {
-      releaseSwitch();
+      trackedSwitch.release();
       window.removeEventListener("auth:open-sign-in", markSuperseded);
       window.removeEventListener("auth:open-create-account", markSuperseded);
       window.removeEventListener("auth:session-ready", markSuperseded);
       window.removeEventListener("auth:session-refreshed", markSuperseded);
+      window.removeEventListener("auth:session-cleared", markSignedOut);
       if (mountedRef.current) setSwitching(false);
     }
   }
