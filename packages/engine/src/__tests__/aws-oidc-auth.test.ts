@@ -1878,6 +1878,34 @@ describe("aws-oidc-auth", () => {
     }
     expect(classifyPreDispatchAuthError(expiredSsoErr).outcome.kind).toBe("authentication");
 
+    // 3b) AWS_PROFILE exporter timeout (ETIMEDOUT and killed=true) -> transient transport_timeout (never permanent authentication)
+    for (const timeoutFault of [
+      Object.assign(new Error("spawn aws ETIMEDOUT"), { code: "ETIMEDOUT" }),
+      Object.assign(new Error("Command failed: aws configure export-credentials"), { killed: true }),
+    ]) {
+      resetAwsOidcTokenCacheForTests();
+      let profileTimeoutErr: unknown;
+      try {
+        await resolveDefaultAwsRuntimeCredentials(
+          "us-west-1",
+          { AWS_PROFILE: "dev-sso" },
+          fetch,
+          Date.now,
+          {
+            exportProfileCredentials: async () => {
+              throw timeoutFault;
+            },
+            quiet: true,
+          },
+        );
+      } catch (err) {
+        profileTimeoutErr = err;
+      }
+      expect(profileTimeoutErr).toBeInstanceOf(AwsOidcAuthError);
+      expect((profileTimeoutErr as AwsOidcAuthError).message).not.toContain("aws sso login");
+      expect(classifyPreDispatchAuthError(profileTimeoutErr).outcome.kind).toBe("transport_timeout");
+    }
+
     // 4) AWS STS HTTP 400 ThrottlingException -> rate_limit (preserves structured code)
     let stsThrottleErr: unknown;
     try {

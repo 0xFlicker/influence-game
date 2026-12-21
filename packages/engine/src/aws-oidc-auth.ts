@@ -541,9 +541,9 @@ function classifyAwsProfileExportError(profile: string, error: unknown): {
   }
   if (code === "ETIMEDOUT" || errObj.killed === true) {
     return {
-      message: `Timed out loading AWS credentials for AWS_PROFILE "${profile}". Run: aws sso login --profile ${profile}`,
-      needsSsoLogin: true,
-      errorKind: "authentication",
+      message: `Timed out loading AWS credentials for AWS_PROFILE "${profile}"`,
+      needsSsoLogin: false,
+      errorKind: "transport_timeout",
     };
   }
   return {
