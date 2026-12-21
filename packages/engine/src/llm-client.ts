@@ -15,10 +15,14 @@ import {
   DEFAULT_OPENAI_API_BASE_URL,
   GEMINI_WIF_SENTINEL_API_KEY,
   OPENAI_WIF_SENTINEL_API_KEY,
+  awaitAbortableOidcAuth,
   createAnthropicOidcAccessTokenProvider,
   createAnthropicOidcFetch,
   createGeminiOidcFetch,
   createOpenAIOidcFetch,
+  mintAnthropicOidcToken,
+  mintGeminiOidcToken,
+  mintOpenAIOidcToken,
   resolveAnthropicOidcConfig,
   resolveGeminiOidcConfig,
   resolveOpenAIOidcConfig,
@@ -46,6 +50,8 @@ export interface LlmClientConfig<Client extends LlmNativeClient = LlmNativeClien
   openAIServiceTier?: OpenAIRequestServiceTier;
   /** Requested game capacity lane. Present only for native Google. */
   googleServiceTier?: GoogleRequestServiceTier;
+  /** Pre-authenticates short-lived WIF credentials before durable dispatch reservation. */
+  prepareAuth?: (signal?: AbortSignal) => Promise<void>;
 }
 
 /** One credential-free sealed manifest entry paired with its runtime client. */
@@ -53,6 +59,7 @@ export interface LlmProviderRuntime {
   /** Includes generation and any server-side queueing; concurrent dispatch stays enabled. */
   localRequestTimeoutMs?: number;
   adapter: LlmProviderAdapter;
+  prepareAuth?: (signal?: AbortSignal) => Promise<void>;
   catalogId: string;
   providerProfileId: ProviderProfileId;
   modelId: string;
@@ -384,6 +391,13 @@ export function createLlmClientFromEnv(
       providerProfileId: "google",
       flexProcessingEnabled: googleServiceTier === "flex",
       googleServiceTier,
+      ...(geminiOidc && {
+        prepareAuth: async (signal?: AbortSignal) => {
+          await awaitAbortableOidcAuth(mintGeminiOidcToken(geminiOidc, { env }), signal, {
+            beforeProviderDispatch: true,
+          });
+        },
+      }),
     };
   }
   if (explicitProfileId === "xai") {
@@ -418,6 +432,11 @@ export function createLlmClientFromEnv(
         providerLabel: "Anthropic",
         providerProfileId: "anthropic",
         flexProcessingEnabled: false,
+        prepareAuth: async (signal?: AbortSignal) => {
+          await awaitAbortableOidcAuth(mintAnthropicOidcToken(anthropicOidc, { env }), signal, {
+            beforeProviderDispatch: true,
+          });
+        },
       };
     }
     const apiKey = env.ANTHROPIC_API_KEY?.trim();
@@ -521,6 +540,13 @@ export function createLlmClientFromEnv(
     flexProcessingEnabled,
     ...(openAIServiceTier && { openAIServiceTier }),
     ...(providerProfileId === "openai" && openAIReasoningSummary && { openAIReasoningSummary }),
+    ...(openAIOidc && {
+      prepareAuth: async (signal?: AbortSignal) => {
+        await awaitAbortableOidcAuth(mintOpenAIOidcToken(openAIOidc, { env }), signal, {
+          beforeProviderDispatch: true,
+        });
+      },
+    }),
   };
 }
 
@@ -562,6 +588,7 @@ export function createLlmProviderRuntimesFromEnv(
     }
     runtimes.push({
       adapter,
+      ...(config.prepareAuth && { prepareAuth: config.prepareAuth }),
       ...(entry.providerProfile.id === "lm-studio" && {
         localRequestTimeoutMs: lmStudioTimeoutMs(env),
       }),

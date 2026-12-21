@@ -117,11 +117,77 @@ export interface ProviderAuthResolution {
 
 export class AwsOidcAuthError extends Error {
   readonly status?: number;
-  constructor(message: string, options?: { status?: number; cause?: unknown }) {
+  readonly beforeProviderDispatch?: boolean;
+  readonly aborted?: boolean;
+  constructor(
+    message: string,
+    options?: { status?: number; cause?: unknown; beforeProviderDispatch?: boolean; aborted?: boolean },
+  ) {
     super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = "AwsOidcAuthError";
     if (options?.status !== undefined) this.status = options.status;
+    if (options?.beforeProviderDispatch !== undefined) {
+      this.beforeProviderDispatch = options.beforeProviderDispatch;
+    }
+    if (options?.aborted !== undefined) this.aborted = options.aborted;
   }
+}
+
+export function awaitAbortableOidcAuth<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal,
+  options?: { beforeProviderDispatch?: boolean },
+): Promise<T> {
+  const beforeProviderDispatch = options?.beforeProviderDispatch ?? true;
+  const makeAbortError = () =>
+    new AwsOidcAuthError("Provider authentication aborted before dispatch", {
+      cause: signal?.reason,
+      beforeProviderDispatch,
+      aborted: true,
+    });
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => undefined);
+    return Promise.reject(makeAbortError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      promise.catch(() => undefined);
+      reject(makeAbortError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+function wrapPreDispatchAuthError(error: unknown, isFirstAttempt: boolean): never {
+  if (error instanceof AwsOidcAuthError) {
+    if (isFirstAttempt && error.beforeProviderDispatch === undefined) {
+      throw new AwsOidcAuthError(error.message, {
+        ...(error.status !== undefined ? { status: error.status } : {}),
+        ...(error.cause !== undefined ? { cause: error.cause } : {}),
+        ...(error.aborted !== undefined ? { aborted: error.aborted } : {}),
+        beforeProviderDispatch: true,
+      });
+    }
+    throw error;
+  }
+  if (isFirstAttempt) {
+    throw new AwsOidcAuthError(
+      error instanceof Error ? error.message : "Provider authentication failed before dispatch",
+      { cause: error, beforeProviderDispatch: true },
+    );
+  }
+  throw error;
 }
 
 interface CachedProviderToken {
@@ -1347,7 +1413,12 @@ export function createAnthropicOidcAccessTokenProvider(
         providerTokenCache.delete(cacheKey);
       }
     }
-    const cached = await mintAnthropicOidcToken(config, options);
+    let cached: { token: string; expiresAtMs: number };
+    try {
+      cached = await mintAnthropicOidcToken(config, options);
+    } catch (error) {
+      wrapPreDispatchAuthError(error, !opts?.forceRefresh);
+    }
     lastIssued = { token: cached.token, cacheKey };
     return {
       token: cached.token,
@@ -1382,9 +1453,27 @@ export function createAnthropicOidcFetch(
 
     const sendWithCurrentToken = async (
       reqInput: Parameters<typeof fetch>[0],
+      isFirstAttempt: boolean,
     ): Promise<{ response: Response; token: string; cacheKey: string }> => {
+      const reqSignal = init?.signal ?? (reqInput instanceof Request ? reqInput.signal : undefined);
       const cacheKey = anthropicCacheKey(config, resolveAwsCredentialSourceScope(env, options));
-      const minted = await mintAnthropicOidcToken(config, options);
+      let minted: { token: string; expiresAtMs: number };
+      try {
+        minted = await awaitAbortableOidcAuth(
+          mintAnthropicOidcToken(config, options),
+          reqSignal,
+          { beforeProviderDispatch: isFirstAttempt },
+        );
+      } catch (error) {
+        wrapPreDispatchAuthError(error, isFirstAttempt);
+      }
+      if (reqSignal?.aborted) {
+        throw new AwsOidcAuthError("Provider authentication aborted before dispatch", {
+          cause: reqSignal.reason,
+          beforeProviderDispatch: isFirstAttempt,
+          aborted: true,
+        });
+      }
       options.onTokenUsed?.(minted.token);
       if (reqInput instanceof Request) {
         const headers = cloneRequestHeaders(reqInput, init);
@@ -1400,7 +1489,7 @@ export function createAnthropicOidcFetch(
       };
     };
 
-    const first = await sendWithCurrentToken(input);
+    const first = await sendWithCurrentToken(input, true);
     if (first.response.status !== 401 || !canRetry) {
       return first.response;
     }
@@ -1408,7 +1497,7 @@ export function createAnthropicOidcFetch(
     await first.response.body?.cancel().catch(() => undefined);
     invalidateCachedTokenIfMatching(first.cacheKey, first.token);
     const secondInput = retryClone ?? input;
-    const second = await sendWithCurrentToken(secondInput);
+    const second = await sendWithCurrentToken(secondInput, false);
     return second.response;
   };
   return authFetch as typeof fetch;
@@ -1595,9 +1684,27 @@ export function createOpenAIOidcFetch(
 
     const sendWithToken = async (
       reqInput: Parameters<typeof fetch>[0],
+      isFirstAttempt: boolean,
     ): Promise<{ response: Response; token: string; cacheKey: string }> => {
+      const reqSignal = init?.signal ?? (reqInput instanceof Request ? reqInput.signal : undefined);
       const cacheKey = openAICacheKey(config, resolveAwsCredentialSourceScope(env, options));
-      const minted = await mintOpenAIOidcToken(config, options);
+      let minted: { token: string; expiresAtMs: number };
+      try {
+        minted = await awaitAbortableOidcAuth(
+          mintOpenAIOidcToken(config, options),
+          reqSignal,
+          { beforeProviderDispatch: isFirstAttempt },
+        );
+      } catch (error) {
+        wrapPreDispatchAuthError(error, isFirstAttempt);
+      }
+      if (reqSignal?.aborted) {
+        throw new AwsOidcAuthError("Provider authentication aborted before dispatch", {
+          cause: reqSignal.reason,
+          beforeProviderDispatch: isFirstAttempt,
+          aborted: true,
+        });
+      }
       options.onTokenUsed?.(minted.token);
       if (reqInput instanceof Request) {
         const headers = cloneRequestHeaders(reqInput, init);
@@ -1613,7 +1720,7 @@ export function createOpenAIOidcFetch(
       };
     };
 
-    const first = await sendWithToken(input);
+    const first = await sendWithToken(input, true);
     if (first.response.status !== 401 || !canRetry) {
       return first.response;
     }
@@ -1621,7 +1728,7 @@ export function createOpenAIOidcFetch(
     await first.response.body?.cancel().catch(() => undefined);
     invalidateCachedTokenIfMatching(first.cacheKey, first.token);
     const secondInput = retryClone ?? input;
-    const second = await sendWithToken(secondInput);
+    const second = await sendWithToken(secondInput, false);
     return second.response;
   };
   return authFetch as typeof fetch;
@@ -1652,9 +1759,27 @@ export function createGeminiOidcFetch(
 
     const sendWithToken = async (
       reqInput: Parameters<typeof fetch>[0],
+      isFirstAttempt: boolean,
     ): Promise<{ response: Response; token: string; cacheKey: string }> => {
+      const reqSignal = init?.signal ?? (reqInput instanceof Request ? reqInput.signal : undefined);
       const cacheKey = geminiCacheKey(config, resolveAwsCredentialSourceScope(env, options));
-      const minted = await mintGeminiOidcToken(config, options);
+      let minted: { token: string; expiresAtMs: number };
+      try {
+        minted = await awaitAbortableOidcAuth(
+          mintGeminiOidcToken(config, options),
+          reqSignal,
+          { beforeProviderDispatch: isFirstAttempt },
+        );
+      } catch (error) {
+        wrapPreDispatchAuthError(error, isFirstAttempt);
+      }
+      if (reqSignal?.aborted) {
+        throw new AwsOidcAuthError("Provider authentication aborted before dispatch", {
+          cause: reqSignal.reason,
+          beforeProviderDispatch: isFirstAttempt,
+          aborted: true,
+        });
+      }
       options.onTokenUsed?.(minted.token);
 
       if (reqInput instanceof Request) {
@@ -1691,7 +1816,7 @@ export function createGeminiOidcFetch(
       };
     };
 
-    const first = await sendWithToken(input);
+    const first = await sendWithToken(input, true);
     if (first.response.status !== 401 || !canRetry) {
       return first.response;
     }
@@ -1699,7 +1824,7 @@ export function createGeminiOidcFetch(
     await first.response.body?.cancel().catch(() => undefined);
     invalidateCachedTokenIfMatching(first.cacheKey, first.token);
     const secondInput = retryClone ?? input;
-    const second = await sendWithToken(secondInput);
+    const second = await sendWithToken(secondInput, false);
     return second.response;
   };
   return authFetch as typeof fetch;

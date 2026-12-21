@@ -7,6 +7,7 @@ import { Phase, type UUID } from "./types";
 import { ProviderImageAttachments, ProviderImageStorageError, type ProviderImageStorage } from "./provider-images";
 import { MemoryReceiptPersistenceError } from "./seat-memory-index";
 import { ProviderDeadlineError } from "./provider-deadline";
+import { AwsOidcAuthError } from "./aws-oidc-auth";
 
 const providerAdmissionGuard = new AsyncLocalStorage<() => void>();
 
@@ -694,6 +695,19 @@ interface MutableTransportCapture {
   errorClass?: string;
   errorCode?: string;
   fatalEvidenceError?: ProviderImageStorageError;
+  transmitted?: boolean;
+  preDispatchAborted?: boolean;
+}
+
+function isConfirmedPreDispatchAuthError(error: unknown): boolean {
+  let cursor: unknown = error;
+  for (let depth = 0; depth < 4 && cursor != null; depth++) {
+    if (cursor instanceof AwsOidcAuthError && cursor.beforeProviderDispatch === true) {
+      return true;
+    }
+    cursor = cursor instanceof Error ? cursor.cause : undefined;
+  }
+  return false;
 }
 
 const activeTransportCaptures = new Map<string, MutableTransportCapture>();
@@ -1236,6 +1250,25 @@ export class ProviderLogicalCallExecution {
         if (error instanceof ProviderImageStorageError) throw error;
         if (error instanceof MemoryReceiptPersistenceError) throw error;
         if (error instanceof ProviderAttemptError) throw error;
+        const confirmedUndispatchedAuth =
+          !transportCapture.transmitted
+          && transportCapture.exchanges.length === 0
+          && (
+            transportCapture.preDispatchAborted === true
+            || isConfirmedPreDispatchAuthError(error)
+          );
+        if (confirmedUndispatchedAuth) {
+          if (this.hooks?.onReleaseUndispatched) {
+            await this.hooks.onReleaseUndispatched(intent);
+          }
+          if (options.cancellationSignal?.aborted) {
+            options.cancellationSignal.throwIfAborted();
+          }
+          throw new ProviderUnavailableError(
+            error instanceof Error ? error.message : "Provider authentication failed before dispatch",
+            "authentication",
+          );
+        }
         const completedAtMs = this.now();
         const classified = options.classifyError?.(
           error,
@@ -1755,6 +1788,12 @@ export function createProviderEvidenceFetch(
       ? activeTransportCaptures.get(attemptId)
       : undefined;
     try {
+    if (incoming.signal?.aborted) {
+      if (capture && !capture.transmitted) {
+        capture.preDispatchAborted = true;
+      }
+      incoming.signal.throwIfAborted();
+    }
     const outgoingHeaders = new Headers(incoming.headers);
     for (const header of INTERNAL_TRANSPORT_HEADERS)
       outgoingHeaders.delete(header);
@@ -1798,9 +1837,18 @@ export function createProviderEvidenceFetch(
         round: capture.exchanges.length + 1,
         request: capture.request,
       };
-      capture.exchanges.push(currentExchange);
     }
 
+    if (outgoing.signal?.aborted) {
+      if (capture && !capture.transmitted) {
+        capture.preDispatchAborted = true;
+      }
+      outgoing.signal.throwIfAborted();
+    }
+    if (capture && currentExchange) {
+      capture.exchanges.push(currentExchange);
+    }
+    if (capture) capture.transmitted = true;
     const dispatchedAt = Date.now();
     let response: Response;
     try { response = await baseFetch(outgoing); }
