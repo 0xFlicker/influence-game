@@ -55,7 +55,7 @@ export function adminCostMetricSummary(
   estimatedValue: string;
   estimatedSub: string;
 } {
-  if (detail.callCount === 0 && detail.costSource === "legacy_token_usage" && (detail.totalCostMicrousd ?? 0) > 0) {
+  if (detail.callCount === 0 && detail.costSource === "legacy_token_usage" && detail.totalCostMicrousd !== undefined) {
     return {
       totalValue: `~${formatMicrousd(detail.totalCostMicrousd)}`,
       totalSub: "legacy estimate",
@@ -107,7 +107,7 @@ export function adminCostMetricSummary(
 }
 
 function primaryCost(summary?: AdminGameCostSummary | null): { label: string; tone: string; title: string } {
-  if (summary && summary.callCount === 0 && summary.costSource === "legacy_token_usage" && (summary.totalCostMicrousd ?? 0) > 0) {
+  if (summary && summary.callCount === 0 && summary.costSource === "legacy_token_usage" && summary.totalCostMicrousd !== undefined) {
     return {
       label: `~${formatMicrousd(summary.totalCostMicrousd)}`,
       tone: "border-sky-700/50 bg-sky-950/30 text-sky-200",

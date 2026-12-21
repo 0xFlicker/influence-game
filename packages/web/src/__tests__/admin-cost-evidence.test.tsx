@@ -72,6 +72,8 @@ test("AdminCostPill combines actual and estimated spend instead of dropping esti
     .toEqual({ totalValue: "$0.00", totalSub: "actual/reconciled · 1 unpriced", actualValue: "$0.00", actualSub: "actual/reconciled", estimatedValue: "$0.00", estimatedSub: "no rate card" });
   expect(adminCostMetricSummary({ ...empty, callCount: 0, costSource: "legacy_token_usage", totalCostMicrousd: 12_500 }))
     .toEqual({ totalValue: "~$0.0125", totalSub: "legacy estimate", actualValue: "Not reported", actualSub: "none reported", estimatedValue: "$0.0125", estimatedSub: "legacy token usage" });
+  expect(adminCostMetricSummary({ ...empty, callCount: 0, costSource: "legacy_token_usage", totalCostMicrousd: 0 }))
+    .toEqual({ totalValue: "~$0.00", totalSub: "legacy estimate", actualValue: "Not reported", actualSub: "none reported", estimatedValue: "$0.00", estimatedSub: "legacy token usage" });
 
   const legacyPill = pillHtml({ callCount: 0, costSource: "legacy_token_usage", totalCostMicrousd: 12_500 });
   expect(legacyPill).toContain("~$0.0125");

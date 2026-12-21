@@ -169,18 +169,19 @@ export function createWerewolfAdminRoutes(db: DrizzleDB) {
       } : null;
       const productionCost = productionCostByGameId.get(game.id) ?? { knownCostMicrousd: 0, attemptCount: 0, unpricedAttempts: 0 };
       let visualRecoveryEligible = game.status === "completed";
-      if (!visualRecoveryEligible && game.status === "suspended") {
+      if (!visualRecoveryEligible && game.status === "suspended" && !error) {
         try {
           visualRecoveryEligible = Boolean(await readWerewolfVisualPause(db, game.id));
         } catch (cause) {
-          if (!(cause instanceof Error) || ![
+          if (cause instanceof SyntaxError || cause instanceof TypeError || (cause instanceof Error && [
             "Paused visual boundary changed",
             "Paused scene is not at the canonical frontier",
             "Paused wolf form is not at the canonical frontier",
-          ].includes(cause.message)) {
+          ].includes(cause.message))) {
+            visualRecoveryEligible = false;
+          } else {
             throw cause;
           }
-          visualRecoveryEligible = false;
         }
       }
       return { id: game.id, slug: game.slug, status: game.status, createdAt: game.createdAt, playerCount: game.maxPlayers, joinedPlayers: game.status === "waiting" ? joined.get(game.id) ?? 0 : game.maxPlayers, hidden: Boolean(game.hiddenAt), progress, error,

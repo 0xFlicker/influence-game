@@ -531,6 +531,22 @@ test("Werewolf admin listing includes house cuts, trailer status, and production
   const staleRows = await (await app.request("/api/admin/werewolf?visibility=all", { headers })).json() as Array<Record<string, unknown>>;
   expect(staleRows.find(row => row.id === running.id)).toMatchObject({ id: running.id, visualRecoveryEligible: false });
 
+  // Malformed pause with a current boundary and missing work must not fail the listing (HTTP 200, ineligible).
+  const runningEvents = await readWerewolfEvents(db, running.id);
+  const currentBoundary = runningEvents.at(-1)?.sequence ?? 1;
+  await db.update(schema.games).set({
+    status: "suspended",
+    config: JSON.stringify({
+      rulesVersion: 8,
+      visualPause: { kind: "werewolf", id: "pause-malformed", boundarySequence: currentBoundary, work: null, pausedAt: "2026-12-12T00:00:00.000Z", reason: "malformed" },
+    }),
+  }).where(eq(schema.games.id, running.id));
+  const malformedResponse = await app.request("/api/admin/werewolf?visibility=all", { headers });
+  expect(malformedResponse.status).toBe(200);
+  const malformedRows = await malformedResponse.json() as Array<Record<string, unknown>>;
+  expect(malformedRows.find(row => row.id === running.id)).toMatchObject({ id: running.id, visualRecoveryEligible: false });
+  expect(malformedRows.find(row => row.id === completed.id)).toMatchObject({ id: completed.id, visualRecoveryEligible: true });
+
   await db.update(schema.games).set({ config: JSON.stringify({ rulesVersion: 8 }) }).where(eq(schema.games.id, running.id));
   const providerSuspendedRows = await (await app.request("/api/admin/werewolf?visibility=all", { headers })).json() as Array<Record<string, unknown>>;
   expect(providerSuspendedRows.find(row => row.id === running.id)).toMatchObject({ id: running.id, visualRecoveryEligible: false });
