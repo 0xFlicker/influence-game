@@ -1,7 +1,3 @@
-import {CURRENT_INFLUENCE_GAME_SCHEMA_VERSION} from "@influence/engine/influence-game-schema";
-import { CURRENT_INFLUENCE_DECISION_CONTRACT_VERSION } from "@influence/engine/influence-decision-speech";
-import { CURRENT_EMPOWER_REVOTE_VERSION } from "@influence/engine/empower-revote-rules";
-import { DEFAULT_CONVERSATION_POLICY } from "@influence/engine";
 /**
  * Free Game Queue API routes.
  *
@@ -17,8 +13,7 @@ import { DEFAULT_CONVERSATION_POLICY } from "@influence/engine";
  */
 
 import { Hono } from "hono";
-import { eq, desc, and, inArray, isNull, or, sql } from "drizzle-orm";
-import { randomUUID } from "crypto";
+import { eq, desc, and, sql } from "drizzle-orm";
 import { isTransientDatabaseWakeError, schema, type DrizzleDB } from "../db/index.js";
 import {
   requireAuth,
@@ -35,44 +30,24 @@ import {
 } from "../services/public-read-projections.js";
 import { PROJECTION_HEADER } from "../lib/public-projection-http.js";
 import { parseJsonBody } from "../lib/parse-json-body.js";
-import { generateUniqueSlug } from "../lib/slug.js";
 import { getGameSeasonIdentityMap } from "../lib/game-season.js";
-import { gameOwnerClaimErrorBody } from "../lib/game-owner-claim-response.js";
-import {
-  DEFAULT_FORMAT_MANIFEST,
-  MAX_NEW_GAME_PLAYERS,
-} from "@influence/engine";
-import {
-  validateGameStartReadiness,
-} from "../services/game-lifecycle.js";
-import {
-  requestGameStart,
-} from "../services/game-ownership.js";
-import {
-  currentCaptureVersionFields,
-  initialGameTranscriptStateValues,
-} from "../services/transcript-capture.js";
 import { getRedactedKernelHealth } from "../services/game-kernel-health.js";
-import { tryRefreshGameWatchStateSummary } from "../services/game-watch-state-summary.js";
-import { refreshPublicProjectionsBestEffort } from "../services/public-read-projections.js";
-import { bindFreeGameToActiveSeason, getActiveSeason } from "../services/seasons.js";
-import { enqueueSeasonalDrawNotificationsInTransaction } from "../services/browser-notifications.js";
+import { getActiveSeason } from "../services/seasons.js";
 import {
   deferDailyFreePrompt,
-  acquireDailyFreeLocks,
   getQueueStatus,
   joinQueue,
   leaveQueue,
   QueueEnrollmentError,
-  dailyFreeDrawEligibility,
 } from "../services/queue-enrollment.js";
 import { AgentProfileManagementError } from "../services/agent-profile-management.js";
 import { requestPosthogSessionId } from "../services/campaign-conversions.js";
 import { getNextFreeGameTime, getNextDailyFreeDrawAt } from "../services/free-game-schedule.js";
-import { admitOwnedSeatInTransaction } from "../services/owned-seat-projection.js";
 import {
-  dailyFreeModelRouting,
-} from "../services/daily-provider-manifest.js";
+  executeFreeGameDraw,
+  executeFreeGameStart,
+  MAX_FREE_DRAW_IDEMPOTENCY_KEY_LENGTH,
+} from "../services/free-queue-scheduler.js";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -276,211 +251,21 @@ export function createFreeQueueRoutes(db: DrizzleDB, options: FreeQueueRoutesOpt
 
   app.post("/api/free-queue/draw", requireServiceAuth(db), requirePermission("schedule_free_game"), async (c) => {
     const idempotencyKey = c.req.header("Idempotency-Key")?.trim();
-    if (!idempotencyKey || idempotencyKey.length > 200) {
+    if (!idempotencyKey || idempotencyKey.length > MAX_FREE_DRAW_IDEMPOTENCY_KEY_LENGTH) {
       return c.json({
         error: "Idempotency-Key header must contain between 1 and 200 characters.",
       }, 400);
     }
 
-    const maxPlayers = MAX_NEW_GAME_PLAYERS;
-    const minPlayers = maxPlayers;
-
-    // Create the game
-    const gameId = randomUUID();
-    const slug = await generateUniqueSlug(async (s) => {
-      const existing = await db.select({ id: schema.games.id }).from(schema.games).where(eq(schema.games.slug, s));
-      return existing.length > 0;
-    });
-
-    const computedMaxRounds = Math.max(10, (maxPlayers - 4) + 3 + 2);
-    const config = {
-      conversationPolicy: { ...DEFAULT_CONVERSATION_POLICY },
-      maxRounds: computedMaxRounds,
-      minPlayers,
-      maxPlayers,
-      serviceTier: "flex",
-      visualMode: false,
-      personaPool: [],
-      fillStrategy: "balanced",
-      visibility: "public",
-      slotType: "mixed",
-      formatManifest: [...DEFAULT_FORMAT_MANIFEST],
-      empowerRevoteVersion: CURRENT_EMPOWER_REVOTE_VERSION,
-      decisionContractVersion: CURRENT_INFLUENCE_DECISION_CONTRACT_VERSION,
-      gameSchemaVersion: CURRENT_INFLUENCE_GAME_SCHEMA_VERSION,
-    };
-
     const user = c.get("user");
-
-    let supersededGameCount = 0;
-    const admission = await db.transaction(async (tx) => {
-      await acquireDailyFreeLocks(tx);
-      const existingDraw = (await tx.select({ id: schema.games.id, slug: schema.games.slug })
-        .from(schema.games)
-        .where(and(
-          eq(schema.games.gameKind, "influence"),
-          eq(schema.games.trackType, "free"),
-          eq(schema.games.freeDrawRequestKey, idempotencyKey),
-        ))
-        .limit(1))[0];
-      if (existingDraw) {
-        return {
-          drawn: false as const,
-          reason: "This draw request has already created a game.",
-          gameId: existingDraw.id,
-          gameSlug: existingDraw.slug,
-        };
-      }
-      const waitingGame = (await tx.select({ id: schema.games.id, slug: schema.games.slug })
-        .from(schema.games)
-        .where(and(
-          eq(schema.games.gameKind, "influence"),
-          eq(schema.games.trackType, "free"),
-          eq(schema.games.status, "waiting"),
-        ))
-        .orderBy(desc(schema.games.createdAt), desc(schema.games.id))
-        .limit(1))[0];
-      if (waitingGame) {
-        return {
-          drawn: false as const,
-          reason: "A waiting Daily Free game already exists.",
-          gameId: waitingGame.id,
-          gameSlug: waitingGame.slug,
-        };
-      }
-      // Enrollment and closeout share this transaction lock. Pin one admission
-      // instant so a deadline crossing during roster preparation cannot unrate it.
-      const admittedAt = new Date().toISOString();
-      const activeSeason = await getActiveSeason(tx, admittedAt);
-      if (!activeSeason) {
-        return { drawn: false as const, code: "season_intake_closed",
-          reason: "Daily Free intake is closed. No season is accepting entries." };
-      }
-      const eligibleEntries = (await tx.select({ entry: schema.freeGameQueue }).from(schema.freeGameQueue)
-        .innerJoin(schema.agentProfiles, eq(schema.freeGameQueue.agentProfileId, schema.agentProfiles.id))
-        .where(dailyFreeDrawEligibility(tx))).map(row => row.entry);
-      if (eligibleEntries.length < minPlayers) {
-        return {
-          drawn: false as const,
-          reason: `Not enough eligible players in queue (${eligibleEntries.length}). Need ${minPlayers} eligible agents.`,
-        };
-      }
-      const shuffled = [...eligibleEntries].sort(() => Math.random() - 0.5);
-      const picked = shuffled.slice(0, maxPlayers);
-      const pickedOwnerIds = picked.map((entry) => entry.userId);
-      const suspendedGames = pickedOwnerIds.length === 0 ? [] : await tx
-        .selectDistinct({ id: schema.games.id })
-        .from(schema.games)
-        .innerJoin(schema.gamePlayers, eq(schema.gamePlayers.gameId, schema.games.id))
-        .leftJoin(
-          schema.gameCompletionSettlements,
-          eq(schema.gameCompletionSettlements.gameId, schema.games.id),
-        )
-        .where(and(
-          eq(schema.games.gameKind, "influence"),
-          eq(schema.games.trackType, "free"),
-          eq(schema.games.status, "suspended"),
-          inArray(schema.gamePlayers.userId, pickedOwnerIds),
-          or(
-            isNull(schema.gameCompletionSettlements.id),
-            eq(schema.gameCompletionSettlements.state, "completed"),
-          ),
-        ));
-      const supersededGameIds = suspendedGames.map((game) => game.id);
-      if (supersededGameIds.length > 0) {
-        const supersededAt = new Date().toISOString();
-        await tx.update(schema.gameRunOwners)
-          .set({
-            status: "revoked",
-            revokedAt: supersededAt,
-            kernelHealth: "suspended",
-            failureReason: "superseded_by_new_draw",
-          })
-          .where(and(
-            inArray(schema.gameRunOwners.gameId, supersededGameIds),
-            eq(schema.gameRunOwners.status, "active"),
-          ));
-        await tx.update(schema.games)
-          .set({ status: "cancelled", endedAt: supersededAt })
-          .where(and(
-            inArray(schema.games.id, supersededGameIds),
-            eq(schema.games.status, "suspended"),
-          ));
-        supersededGameCount = supersededGameIds.length;
-      }
-      await tx.insert(schema.games).values({
-          id: gameId,
-          slug,
-          config: JSON.stringify({ ...config, modelRouting: await dailyFreeModelRouting(tx, activeSeason.modelManifest) }),
-          status: "waiting",
-          trackType: "free",
-          freeDrawRequestKey: idempotencyKey,
-          ...currentCaptureVersionFields(),
-          minPlayers,
-          maxPlayers,
-          createdById: user?.id ?? null,
-        });
-      await tx.insert(schema.gameTranscriptStates).values(
-        initialGameTranscriptStateValues(gameId),
-      );
-
-      // Add picked players to the game.
-      for (const entry of picked) {
-        await admitOwnedSeatInTransaction(tx, {
-          playerId: randomUUID(),
-          gameId,
-          userId: entry.userId,
-          agentProfileId: entry.agentProfileId,
-        });
-      }
-
-      const pickedIds = new Set(picked.map((entry) => entry.id));
-      const selectedIds = [...pickedIds];
-      const missedIds = eligibleEntries
-        .filter((entry) => !pickedIds.has(entry.id))
-        .map((entry) => entry.id);
-      if (selectedIds.length > 0) {
-        await tx.update(schema.freeGameQueue)
-          .set({ consecutiveMisses: 0 })
-          .where(inArray(schema.freeGameQueue.id, selectedIds));
-      }
-      if (missedIds.length > 0) {
-        await tx.update(schema.freeGameQueue)
-          .set({ consecutiveMisses: sql`${schema.freeGameQueue.consecutiveMisses} + 1` })
-          .where(inArray(schema.freeGameQueue.id, missedIds));
-      }
-      await enqueueSeasonalDrawNotificationsInTransaction(tx, {
-        gameId,
-        gameSlug: slug,
-        picked: picked.map((entry) => ({
-          userId: entry.userId,
-          agentProfileId: entry.agentProfileId,
-        })),
-      });
-      return {
-        drawn: true as const,
-        ...(await bindFreeGameToActiveSeason(tx, gameId, admittedAt)),
-      };
+    const result = await executeFreeGameDraw(db, {
+      idempotencyKey,
+      createdById: user?.id ?? null,
     });
-    if (!admission.drawn) return c.json(admission);
-    await tryRefreshGameWatchStateSummary(db, gameId, "free_queue_draw");
-    await refreshPublicProjectionsBestEffort(db, {
-      kind: "game_changed",
-      gameId,
-      gameSlug: slug,
-      seasonId: admission.seasonId,
-    });
-
-    return c.json({
-      drawn: true,
-      gameId,
-      gameSlug: slug,
-      playersDrawn: maxPlayers,
-      totalPlayers: maxPlayers,
-      supersededGameCount,
-      rated: admission.rated,
-      seasonId: admission.seasonId,
-    }, 201);
+    if (!result.drawn) {
+      return c.json(result);
+    }
+    return c.json(result, 201);
   });
 
   // -------------------------------------------------------------------------
@@ -489,75 +274,11 @@ export function createFreeQueueRoutes(db: DrizzleDB, options: FreeQueueRoutesOpt
 
   app.post("/api/free-queue/start", requireServiceAuth(db), requirePermission("schedule_free_game"), async (c) => {
     const requestedGameId = c.req.query("gameId")?.trim();
-    const gameConditions = [
-      eq(schema.games.gameKind, "influence"),
-      eq(schema.games.trackType, "free"),
-      eq(schema.games.status, "waiting"),
-      ...(requestedGameId ? [eq(schema.games.id, requestedGameId)] : []),
-    ];
-    // The scheduler starts the newest waiting game. Interactive operators target
-    // the exact game returned by their draw so another waiting game cannot win a race.
-    const freeGames = await db
-      .select()
-      .from(schema.games)
-      .where(and(...gameConditions))
-      .orderBy(desc(schema.games.createdAt))
-      .limit(1);
-
-    if (freeGames.length === 0) {
-      return c.json({ error: "No waiting free game found. Run draw first." }, 404);
+    const result = await executeFreeGameStart(db, { gameId: requestedGameId });
+    if (!result.started) {
+      return c.json(result.body, result.statusCode);
     }
-
-    const game = freeGames[0]!;
-    // Previously admitted rated games may finish during closing. Do not let an
-    // old unassigned free lobby bypass the between-seasons intake guard.
-    if (!game.seasonId) {
-      return c.json({ error: "This Daily Free game has no admitted season.",
-        code: "season_admission_required" }, 409);
-    }
-
-    const currentPlayers = await db
-      .select()
-      .from(schema.gamePlayers)
-      .where(eq(schema.gamePlayers.gameId, game.id));
-
-    if (currentPlayers.length < MAX_NEW_GAME_PLAYERS) {
-      return c.json({
-        error: `Not enough players. Need at least ${MAX_NEW_GAME_PLAYERS}, have ${currentPlayers.length}`,
-      }, 400);
-    }
-
-    const readiness = await validateGameStartReadiness(db, game.id);
-    if (readiness.error) {
-      return c.json({
-        error: readiness.error,
-        ...(readiness.code && { code: readiness.code }),
-        ...(readiness.retryable !== undefined && { retryable: readiness.retryable }),
-      }, readiness.code === "deployment_admission_closed"
-        || readiness.code === "provider_admission_closed"
-        ? 409
-        : readiness.code === "deployment_admission_unavailable"
-          || readiness.code === "provider_admission_unavailable"
-          ? 503
-          : 500);
-    }
-
-    const requested = await requestGameStart(db, game.id);
-    if (!requested.ok) return c.json(gameOwnerClaimErrorBody(requested), requested.statusCode);
-    await tryRefreshGameWatchStateSummary(db, game.id, "free_queue_start_requested");
-    await refreshPublicProjectionsBestEffort(db, {
-      kind: "game_changed",
-      gameId: game.id,
-      gameSlug: game.slug,
-      seasonId: game.seasonId,
-    });
-
-    return c.json({
-      started: true,
-      gameId: game.id,
-      gameSlug: game.slug,
-      players: currentPlayers.length,
-    });
+    return c.json(result);
   });
 
   return app;
