@@ -14,9 +14,16 @@ import {compilePresentation,type PresentationMoment} from "../lib/replay-export/
 import type {ExportCue} from "../lib/replay-export/cues";
 import {parseTimingProfile} from "../lib/replay-export/timing";
 import {selectProductionMoments,resolveProductionMomentIds} from "@influence/engine/production-moments";
-import {decodeProductionExport,stableProductionJson} from "@influence/engine/production-moments/export";
+import {decodeProductionExport,stableProductionJson,type ProductionExportDescriptor} from "@influence/engine/production-moments/export";
 import { resolveCliApiSession } from "@influence/engine/cli-api-session";
 import { isOrdinaryGameKind } from "@influence/engine/game-availability";
+import {
+  REPLAY_EXPORT_CLI_OPTIONS,
+  assertNoFetchOnlyFlagsWithoutFetch,
+  fetchAndFreezeProductionSelection,
+  parseFetchSelectionCliOptions,
+  saveProductionSelectionFile,
+} from "../lib/replay-export/fetch-selection";
 import {
   ReplayAssets,
   bundlePath,
@@ -34,32 +41,7 @@ const webRoot = resolve(import.meta.dir, "../.."),
   repoRoot = resolve(webRoot, "../..");
 const resolveInput = (path: string) =>
   resolve(process.env.REPLAY_EXPORT_CWD ?? process.cwd(), path);
-const options = {
-  "api-base-url": { type: "string" },
-  "web-base-url": { type: "string" },
-  selection:{type:"string"},
-  cloud:{type:"boolean"},
-  "request-key":{type:"string"},
-  audience: { type: "string" },
-  thinking: { type: "string" },
-  output: { type: "string" },
-  bundle: { type: "string" },
-  inspect: { type: "boolean" },
-  overwrite: { type: "boolean" },
-  help: { type: "boolean" },
-  timing: { type: "string" },
-  "speech-manifest": { type: "string" },
-  music: { type: "string" },
-  volume: { type: "string" },
-  width: { type: "string" },
-  height: { type: "string" },
-  fps: { type: "string" },
-  "reduced-motion": { type: "boolean" },
-  "from-cue": { type: "string" },
-  "until-cue": { type: "string" },
-  "from-frame": { type: "string" },
-  "until-frame": { type: "string" },
-} as const;
+const options = REPLAY_EXPORT_CLI_OPTIONS;
 async function main() {
   const { values: args, positionals } = parseArgs({
     args: process.argv.slice(2).filter((arg) => arg !== "--"),
@@ -68,25 +50,40 @@ async function main() {
     strict: true,
   });
   if (args.help) {
-    console.log(`Export a completed House replay locally. No provider calls or publication.
+    console.log(`Export a completed House replay locally, or freeze/download a Studio selection JSON.
 Usage: bun run replay:export -- <slug> --output <file.mp4> [options]
+       bun run replay:export -- <slug> --fetch-selection <file.json> [options]
+       bun run replay:export -- <slug> --fetch-selection <file.json> --output <file.mp4> [options]
        bun run replay:export -- --selection "$HOME/Downloads/<slug>-selection.json" --output .renders/<slug>.mp4
        bun run replay:export -- --bundle <directory> --output <file.mp4>
 --api-base-url URL       API origin (default http://127.0.0.1:3000)
 --web-base-url URL       House sign-in origin (default http://localhost:3001)
---audience mystery|omniscient  Werewolf only; default mystery
---thinking on|off        Default off
+--audience public|mystery|omniscient  Werewolf (default mystery) or Puzzler (default public)
+--thinking off|on|smart  Default off; smart requires --fetch-selection (label.smart thinking)
 --selection FILE         Frozen Studio selection; uses its exact IDs and presentation settings
+--fetch-selection FILE   Freeze and save <slug>-selection.json from the API (optional --output to chain export)
+--thinking-labels LIST   Comma-separated thinking labels (smart,fourth_wall,mistake); requires --fetch-selection
+--speech all|none        Speech policy override; requires --fetch-selection
+--speech-labels LIST     Comma-separated speech labels (smart,mistake,aggressive); requires --fetch-selection
+--base full|empty        Recipe baseline (default full); requires --fetch-selection
+--tag KEY=VALUE          Tag filter predicate (repeatable, cannot mix with recipe flags); requires --fetch-selection
+--include-id ID          Pin moment ID into recipe (repeatable or comma-separated); requires --fetch-selection
+--exclude-id ID          Exclude moment ID from recipe (repeatable or comma-separated); requires --fetch-selection
+--exclude-label LABEL    Exclude moments with label (smart,fourth_wall,mistake,aggressive); requires --fetch-selection
+--opening on|off         Include/exclude opening moment; requires --fetch-selection
+--result on|off          Include/exclude result moment; requires --fetch-selection
+--board-mode auto|show|hide  Puzzler board mode (default auto); requires --fetch-selection
+--title TEXT             Custom episode title for frozen selection copy; requires --fetch-selection
 --timing FILE            JSON presentation adjustments
 --speech-manifest FILE   Existing recorded messages, never generated
 --music on|off           Default on; --volume 0..1 (default 0.3)
 --width N --height N --fps N   Default 1920x1080 at 30fps
 --reduced-motion        Explicit output motion preference
 --from-cue KEY --until-cue KEY  Inclusive/exclusive cue range
---from-frame N --until-frame N  Inclusive/exclusive frame range (clamped to timeline)
+--from-frame N --until-frame N  Inclusive/exclusive frame range (clamped to timeline; frozen with --fetch-selection)
 --inspect               Prepare the sibling .bundle and print cue IDs
 --cloud --request-key KEY  Upload a selected bundle and order a cloud render
---overwrite             Replace output; with a slug, freshly prepare its bundle too
+--overwrite             Replace output/selection; with a slug, freshly prepare its bundle too
 Production reads reuse a cached Producer session; browser sign-in opens when needed.
 INFLUENCE_API_SESSION_TOKEN supplies an explicit session for unattended local tooling.
 Run these commands from the influence-game repository root.
@@ -94,9 +91,13 @@ Paths are relative to the invoking directory. --bundle uses frozen settings.
 Use the actual downloaded filename for --selection if your browser renamed or moved it.`);
     return;
   }
-  if (!args.output || !args.output.endsWith(".mp4"))
+  assertNoFetchOnlyFlagsWithoutFetch(args);
+  const fetchOptions = args["fetch-selection"] !== undefined
+    ? parseFetchSelectionCliOptions(args, positionals)
+    : null;
+  if (!fetchOptions && (!args.output || !args.output.endsWith(".mp4")))
     throw new Error("--output requires an .mp4 path");
-  if(args.cloud && (!args.selection || !args["request-key"] || args.inspect))
+  if (!fetchOptions && args.cloud && (!args.selection || !args["request-key"] || args.inspect))
     throw new Error("Cloud rendering requires --selection and --request-key, without --inspect");
   if ((args["from-cue"] && args["from-frame"]) || (args["until-cue"] && args["until-frame"]))
     throw new Error("Specify either --from-cue/--until-cue or --from-frame/--until-frame, not both");
@@ -110,9 +111,12 @@ Use the actual downloaded filename for --selection if your browser renamed or mo
   };
   const cliFromFrame = parseFrameFlag("from-frame");
   const cliUntilFrame = parseFrameFlag("until-frame");
-  const hasCliRange = Boolean(args["from-cue"] || args["until-cue"] || cliFromFrame !== undefined || cliUntilFrame !== undefined);
+  const hasCliRange = fetchOptions
+    ? Boolean(args["from-cue"] || args["until-cue"])
+    : Boolean(args["from-cue"] || args["until-cue"] || cliFromFrame !== undefined || cliUntilFrame !== undefined);
   if (
-    args.bundle
+    !fetchOptions &&
+    (args.bundle
       ? positionals.length ||
         Object.keys(args).some(
           (key) =>
@@ -128,11 +132,13 @@ Use the actual downloaded filename for --selection if your browser renamed or mo
               ...(args.cloud?["selection","cloud","request-key","api-base-url","web-base-url"]:[]),
             ].includes(key),
         )
-      : args.selection ? positionals.length > 1 || Object.keys(args).some(key => !["selection","output","overwrite","inspect","api-base-url","web-base-url","speech-manifest","cloud","request-key","from-cue","until-cue","from-frame","until-frame"].includes(key)) : positionals.length !== 1
+      : args.selection ? positionals.length > 1 || Object.keys(args).some(key => !["selection","output","overwrite","inspect","api-base-url","web-base-url","speech-manifest","cloud","request-key","from-cue","until-cue","from-frame","until-frame"].includes(key)) : positionals.length !== 1)
   )
     throw new Error("Supply one game OR --bundle; bundle settings are frozen");
   if(args.bundle&&args.selection&&!args.cloud)throw new Error("A bundle and selection can only be combined for a cloud order");
-  const descriptor = args.selection ? decodeProductionExport(JSON.parse(await readFile(resolveInput(args.selection),"utf8"))) : null;
+  let descriptor: ProductionExportDescriptor | null = args.selection
+    ? decodeProductionExport(JSON.parse(await readFile(resolveInput(args.selection),"utf8")))
+    : null;
   if (args.cloud && descriptor?.settings.range && hasCliRange)
     throw new Error("Frozen selection already defines a frame range; omit CLI range overrides for --cloud");
   if (descriptor) {
@@ -142,17 +148,97 @@ Use the actual downloaded filename for --selection if your browser renamed or mo
     if (descriptor.recordings.some(recording => !recording.versionId) && !args["speech-manifest"]) throw new Error("This frozen cut requires its local --speech-manifest and audio files");
     if (!descriptor.recordings.length && args["speech-manifest"]) throw new Error("Import recordings into the studio before freezing this cut");
   }
-  const output = resolveInput(args.output),
-    bundleDir = args.bundle
-      ? resolveInput(args.bundle)
-      : output.replace(/\.mp4$/, ".bundle");
-  if (!args.overwrite && (await Bun.file(output).exists()))
+  const fetchSelectionTarget = fetchOptions ? resolveInput(fetchOptions.fetchSelectionPath) : null;
+  if (fetchSelectionTarget && !args.overwrite && (await Bun.file(fetchSelectionTarget).exists()))
+    throw new Error("Selection output exists; choose another path or --overwrite");
+  const output = args.output ? resolveInput(args.output) : null;
+  if (output && !args.overwrite && (await Bun.file(output).exists()))
     throw new Error("Output exists; choose another path or --overwrite");
   const abort = new AbortController();
   const cancel = () => abort.abort(new Error("Replay export cancelled"));
   process.once("SIGINT", cancel);
   process.once("SIGTERM", cancel);
   try {
+    let cachedSessionToken: string | undefined;
+    const resolveSession = async (api: URL) => {
+      if (cachedSessionToken !== undefined) return cachedSessionToken;
+      cachedSessionToken = await resolveCliApiSession({
+        apiOrigin: api.origin,
+        webOrigin: args["web-base-url"] ?? process.env.INFLUENCE_WEB_BASE_URL ?? "http://localhost:3001",
+        requiredRoles: ["producer"],
+        signal: abort.signal,
+      });
+      return cachedSessionToken;
+    };
+    if (fetchOptions && fetchSelectionTarget) {
+      const api = new URL(args["api-base-url"] ?? "http://127.0.0.1:3000");
+      if (api.username || api.password || api.search || api.pathname !== "/")
+        throw new Error("API base must be an origin without credentials");
+      const token = await resolveSession(api);
+      console.log("Loading completed replay to freeze selection…");
+      const read = async <T>(path: string, init?: { method?: "GET" | "POST"; body?: unknown }): Promise<T> => {
+        const response = await fetchReplay(
+          new URL(path, api),
+          api,
+          token,
+          AbortSignal.any([abort.signal, AbortSignal.timeout(60000)]),
+          fetch,
+          init,
+        );
+        return (await response.json()) as T;
+      };
+      const postSelection = async (gameId: string, body: Record<string, unknown>): Promise<unknown> => {
+        const response = await fetch(
+          new URL(`/api/admin/production/games/${encodeURIComponent(gameId)}/selection`, api),
+          {
+            method: "POST",
+            redirect: "error",
+            signal: AbortSignal.any([abort.signal, AbortSignal.timeout(60000)]),
+            headers: {
+              "Content-Type": "application/json",
+              ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            },
+            body: JSON.stringify(body),
+          },
+        );
+        if (!response.ok) {
+          throw new Error(`Selection freeze failed (${response.status}): ${await response.text()}`);
+        }
+        return response.json();
+      };
+      const profile = parseTimingProfile(
+        args.timing ? JSON.parse(await readFile(resolveInput(args.timing), "utf8")) : {},
+      );
+      const fetched = await fetchAndFreezeProductionSelection({
+        gameIdOrSlug: fetchOptions.gameIdOrSlug,
+        audience: fetchOptions.audience,
+        recipe: fetchOptions.recipe,
+        settings: {
+          width: fetchOptions.width,
+          height: fetchOptions.height,
+          fps: fetchOptions.fps,
+          music: fetchOptions.music,
+          volume: fetchOptions.volume,
+          reducedMotion: fetchOptions.reducedMotion,
+          profile,
+          ...(fetchOptions.boardMode !== undefined ? { boardMode: fetchOptions.boardMode } : {}),
+          ...(fetchOptions.range !== undefined ? { range: fetchOptions.range } : {}),
+        },
+        title: fetchOptions.title,
+        read,
+        postSelection,
+      });
+      await saveProductionSelectionFile(fetchSelectionTarget, fetched.descriptor, !!args.overwrite);
+      console.log(
+        `Saved frozen selection (${fetched.descriptor.gameKind}, ${fetched.descriptor.momentIds.length} moments, ${fetched.descriptor.hash}) to ${fetchSelectionTarget}`,
+      );
+      if (!output) return;
+      descriptor = fetched.descriptor;
+    }
+    if (!output) throw new Error("--output requires an .mp4 path");
+    const bundleDir = args.bundle
+      ? resolveInput(args.bundle)
+      : output.replace(/\.mp4$/, ".bundle");
     let manifest: ReplayManifest;
     if (args.bundle) {
       manifest = JSON.parse(
@@ -195,23 +281,20 @@ Use the actual downloaded filename for --selection if your browser renamed or mo
           fps > 120
         )
           throw new Error("Use even dimensions 128–7680 and integer FPS 1–120");
-        if (args.audience && !["mystery", "omniscient"].includes(args.audience))
-          throw new Error("Invalid audience");
-        if (
-          (args.thinking && !["on", "off"].includes(args.thinking)) ||
-          (args.music && !["on", "off"].includes(args.music))
-        )
-          throw new Error("thinking/music must be on or off");
+        if (!descriptor) {
+          if (args.audience && !["mystery", "omniscient"].includes(args.audience))
+            throw new Error("Invalid audience");
+          if (
+            (args.thinking && !["on", "off"].includes(args.thinking)) ||
+            (args.music && !["on", "off"].includes(args.music))
+          )
+            throw new Error("thinking/music must be on or off");
+        }
 
         const api = new URL(args["api-base-url"] ?? "http://127.0.0.1:3000");
         if (api.username || api.password || api.search || api.pathname !== "/")
           throw new Error("API base must be an origin without credentials");
-        const token = await resolveCliApiSession({
-          apiOrigin: api.origin,
-          webOrigin: args["web-base-url"] ?? process.env.INFLUENCE_WEB_BASE_URL ?? "http://localhost:3001",
-          requiredRoles: ["producer"],
-          signal: abort.signal,
-        });
+        const token = await resolveSession(api);
         console.log("Loading completed replay…");
         const read = async <T>(path: string, init?: { method?: "GET" | "POST"; body?: unknown }): Promise<T> => {
           const response = await fetchReplay(
@@ -262,7 +345,10 @@ Use the actual downloaded filename for --selection if your browser renamed or mo
             : await bindInfluenceProductionPresentation({source,catalog:loaded.catalog,thoughts:loaded.acceptedThoughts});
         const selectedIds = descriptor ? resolveProductionMomentIds(loaded.catalog,descriptor.momentIds).map(moment => moment.id)
           : selectProductionMoments(loaded.catalog,{mode:"full",thinking:args.thinking === "on"}).map(moment => moment.id);
-        if (descriptor && selectedIds.some((id,index) => id !== descriptor.momentIds[index])) throw new Error("Frozen IDs must preserve source order");
+        if (descriptor) {
+          const expectedIds = descriptor.momentIds;
+          if (selectedIds.some((id,index) => id !== expectedIds[index])) throw new Error("Frozen IDs must preserve source order");
+        }
         const selected = new Set(selectedIds),permittedSpeech = moments.flatMap(moment => moment.segments);
         let selectedMoments = moments.filter(moment => selected.has(moment.id));
         const assets = new ReplayAssets(
@@ -405,7 +491,7 @@ Use the actual downloaded filename for --selection if your browser renamed or mo
     if(args.cloud) {
       if(!descriptor||!args["request-key"])throw new Error("Cloud rendering requires --selection and a stable --request-key");
       const api=new URL(args["api-base-url"] ?? "http://127.0.0.1:3000");
-      const token=await resolveCliApiSession({apiOrigin:api.origin,webOrigin:args["web-base-url"] ?? "http://localhost:3001",requiredRoles:["producer"],signal:abort.signal});
+      const token=await resolveSession(api);
       const job=await orderCloudReplay({api,token,descriptor,bundleDir,requestKey:args["request-key"],signal:abort.signal});
       console.log(`Cloud render ${job.id}: ${job.state}. Status: ${api.origin}/api/admin/renders/${job.id}`);
       return;
