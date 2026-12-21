@@ -1,0 +1,798 @@
+import { expect, test } from "bun:test";
+import { fileURLToPath } from "node:url";
+
+// Keep `mock.module` replacements isolated from the rest of the web test suite (WEB-6).
+if (process.env.MCP_OAUTH_AUTHORIZE_UI_TEST !== "1") {
+  test("McpOAuthAuthorizeClient UI and retry contracts run in an isolated process", async () => {
+    const child = Bun.spawn([process.execPath, "test", fileURLToPath(import.meta.url)], {
+      env: { ...process.env, MCP_OAUTH_AUTHORIZE_UI_TEST: "1" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    expect({ code, output: code ? `${stdout}\n${stderr}` : "" }).toEqual({
+      code: 0,
+      output: "",
+    });
+  });
+} else {
+  const { afterEach, beforeEach, describe, mock } = await import("bun:test");
+  const { useState } = await import("react");
+  const { act, cleanup, fireEvent, render, waitFor } = await import("@testing-library/react");
+  const { Window } = await import("happy-dom");
+  const { InfluenceAuthContext } = await import("../hooks/use-auth");
+  type InfluenceAuthState = import("../hooks/use-auth").InfluenceAuthState;
+  const { RuntimeConfigProvider } = await import("../lib/runtime-config");
+  type PublicRuntimeConfig = import("../lib/runtime-config").PublicRuntimeConfig;
+  const {
+    ApiError,
+    authorizeMcpOAuth,
+    clearAuthToken,
+    DATABASE_WAKING_ERROR_CODE,
+    storeAuthToken,
+  } = await import("../lib/api");
+  type AuthMe = import("../lib/api").AuthMe;
+  type McpOAuthAuthorizePreview = import("../lib/api").McpOAuthAuthorizePreview;
+  const { resetHouseWakeForTests } = await import("../lib/house-wake");
+
+  const domKeys = [
+    "window",
+    "document",
+    "navigator",
+    "HTMLElement",
+    "Element",
+    "Node",
+    "Event",
+    "localStorage",
+    "sessionStorage",
+  ] as const;
+  const savedDescriptors = new Map(
+    domKeys.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]),
+  );
+
+  const originalOAuthParams = {
+    response_type: "code",
+    client_id: "influence-game-mcp-local",
+    redirect_uri: "http://127.0.0.1:34567/oauth/callback",
+    resource: "http://127.0.0.1:3000/mcp",
+    scope: "agents:read games:read producer",
+    state: "state-123",
+    code_challenge: "challenge-123",
+    code_challenge_method: "S256",
+  } as const;
+  const mockSearchParams = new URLSearchParams(originalOAuthParams);
+
+  mock.module("next/navigation", () => ({
+    useSearchParams: () => mockSearchParams,
+    usePathname: () => "/oauth/mcp/authorize",
+    useRouter: () => ({ push() {}, replace() {}, prefetch() {}, back() {} }),
+  }));
+
+  mock.module("@/components/authentication-wrapper", () => ({
+    AuthenticationWrapper: ({ presentation }: { presentation?: string }) => (
+      <div data-testid="inline-auth-wrapper" data-presentation={presentation}>
+        Inline Sign In Form
+      </div>
+    ),
+  }));
+
+  const { McpOAuthAuthorizeClient } = await import(
+    "../app/oauth/mcp/authorize/authorize-client"
+  );
+
+  const sampleUser1: AuthMe = {
+    id: "user-1",
+    publicId: "pub-1",
+    handle: "flick",
+    walletAddress: null,
+    displayName: "Flick",
+    publicIdentityOnboarding: { state: "complete", diagnosticCode: null },
+    isAdmin: false,
+    roles: ["player"],
+    permissions: ["create_agent"],
+    loginMethods: { privy: false, emailPassword: true, farcaster: false },
+    legal: {
+      termsVersion: "2026-11-12",
+      privacyVersion: "2026-12-11",
+      accepted: true,
+      acceptedAt: "2026-12-11T00:00:00.000Z",
+    },
+  };
+
+  const sampleUser2: AuthMe = {
+    ...sampleUser1,
+    id: "user-2",
+    publicId: "pub-2",
+    handle: "producer2",
+    displayName: "Producer Two",
+    roles: ["player", "producer"],
+  };
+
+  const multiScopePreview: McpOAuthAuthorizePreview = {
+    clientId: originalOAuthParams.client_id,
+    redirectUri: originalOAuthParams.redirect_uri,
+    resource: originalOAuthParams.resource,
+    scope: "agents:read games:read",
+    authProfile: "subject",
+    requestedScopes: [],
+    grantableScopes: [
+      {
+        scope: "agents:read",
+        label: "Read agents",
+        description: "Read owned agents.",
+        group: "agents",
+        requiredScopes: [],
+      },
+      {
+        scope: "games:read",
+        label: "Read games",
+        description: "Read accessible games.",
+        group: "games",
+        requiredScopes: [],
+      },
+    ],
+    blockedScopes: [],
+    defaultSelectedScopes: ["agents:read", "games:read"],
+    selectedScopes: ["agents:read", "games:read"],
+    hasProducerRole: false,
+    expiresIn: 300,
+    walletAddress: null,
+  };
+
+  function makeRuntimeConfig(overrides: Partial<PublicRuntimeConfig> = {}): PublicRuntimeConfig {
+    return {
+      MANAGED_AUTH_MODE: "full",
+      API_URL: "http://127.0.0.1:3000",
+      WS_URL: "ws://127.0.0.1:3000",
+      MCP_OAUTH_RESOURCE_URI: "http://127.0.0.1:3000/mcp",
+      ADMIN_ADDRESS: "",
+      PRIVY_APP_ID: "",
+      CLERK_PUBLISHABLE_KEY: "pk_test",
+      TURNSTILE_SITE_KEY: "",
+      EPHEMERAL: false,
+      EPHEMERAL_PR: "",
+      ...overrides,
+    };
+  }
+
+  function makeAuthState(overrides: Partial<InfluenceAuthState> = {}): InfluenceAuthState {
+    return {
+      ready: true,
+      authenticated: true,
+      account: sampleUser1,
+      tokenClaims: null,
+      hydrationError: false,
+      openSignIn: () => undefined,
+      openCreateAccount: () => undefined,
+      openPrivySignIn: () => undefined,
+      resetPrivyIdentity: async () => undefined,
+      requestPrivyProof: async () => null,
+      beginAuthenticationAttempt: () => ({ id: 1, generation: "g" }),
+      isAuthenticationAttemptCurrent: () => true,
+      cancelAuthenticationAttempt: () => undefined,
+      completeAuthenticationAttempt: async () => true,
+      runFarcasterMiniAppLogin: async () => "authenticated",
+      logout: async () => undefined,
+      needsInvite: false,
+      dismissInvite: () => undefined,
+      submitInvite: async () => undefined,
+      inviteError: null,
+      submittingInvite: false,
+      ...overrides,
+    };
+  }
+
+  function wakingResponse(retryAfter = "0", retryable = true): Response {
+    return new Response(
+      JSON.stringify({
+        error: "The House is waking up.",
+        code: DATABASE_WAKING_ERROR_CODE,
+        retryable,
+      }),
+      {
+        status: 503,
+        headers: {
+          "Content-Type": "application/json",
+          "Retry-After": retryAfter,
+        },
+      },
+    );
+  }
+
+  describe("McpOAuthAuthorizeClient activity indicator, sign-out recovery, cancellation, scope preservation, and retry policy", () => {
+    const originalFetch = globalThis.fetch;
+    let dom: InstanceType<typeof Window>;
+
+    beforeEach(() => {
+      resetHouseWakeForTests();
+      dom = new Window({ url: "http://127.0.0.1:3000/oauth/mcp/authorize" });
+      for (const key of domKeys) {
+        Object.defineProperty(globalThis, key, {
+          configurable: true,
+          value: key === "window" ? dom : dom[key],
+        });
+      }
+      storeAuthToken("test-oauth-session-token");
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify(multiScopePreview), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })) as unknown as typeof fetch;
+    });
+
+    afterEach(async () => {
+      await act(async () => {
+        cleanup();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      clearAuthToken();
+      globalThis.fetch = originalFetch;
+      resetHouseWakeForTests();
+      for (const key of domKeys) {
+        const desc = savedDescriptors.get(key);
+        if (desc) Object.defineProperty(globalThis, key, desc);
+        else Reflect.deleteProperty(globalThis, key);
+      }
+      dom.close();
+    });
+
+    test("renders HouseActionWakeStatus activity indicator while checking authorization", () => {
+      globalThis.fetch = (() => new Promise(() => undefined)) as unknown as typeof fetch;
+
+      const view = render(
+        <RuntimeConfigProvider initialConfig={makeRuntimeConfig()}>
+          <InfluenceAuthContext.Provider value={makeAuthState()}>
+            <McpOAuthAuthorizeClient />
+          </InfluenceAuthContext.Provider>
+        </RuntimeConfigProvider>,
+      );
+
+      const status = view.getByTestId("house-action-wake-status");
+      expect(status.getAttribute("role")).toBe("status");
+      expect(status.textContent).toContain("Checking authorization");
+    });
+
+    test("handles delayed auth-context sign-out without re-inspecting old account, stays signed out, and resumes original OAuth params on second account (WEB-1, WEB-2)", async () => {
+      const inspectBodies: Array<Record<string, unknown>> = [];
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (!url.includes("/api/oauth/mcp/authorize")) {
+          return new Response(JSON.stringify(makeRuntimeConfig()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        inspectBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return new Response(JSON.stringify(multiScopePreview), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }) as unknown as typeof fetch;
+
+      const logoutCalls = { count: 0 };
+      const handleLogout = async () => {
+        // Resolves BEFORE auth context updates (simulating delayed propagation).
+        logoutCalls.count += 1;
+      };
+
+      const renderHarness = (authenticated: boolean, account: AuthMe | null) => (
+        <RuntimeConfigProvider initialConfig={makeRuntimeConfig()}>
+          <InfluenceAuthContext.Provider
+            value={makeAuthState({
+              authenticated,
+              account,
+              logout: handleLogout,
+            })}
+          >
+            <McpOAuthAuthorizeClient />
+          </InfluenceAuthContext.Provider>
+        </RuntimeConfigProvider>
+      );
+
+      const view = render(renderHarness(true, sampleUser1));
+      await waitFor(() => {
+        expect(view.getByText("Approve")).toBeTruthy();
+      });
+      expect(inspectBodies.length).toBe(1);
+
+      // Click Sign out: logout() resolves, but auth context hasn't propagated yet!
+      fireEvent.click(view.getByRole("button", { name: "Sign out" }));
+      await waitFor(() => {
+        expect(logoutCalls.count).toBe(1);
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      // Must remain in Signing out… and NEVER restart inspection for user-1!
+      expect(view.getByText("Signing out…")).toBeTruthy();
+      expect(inspectBodies.length).toBe(1);
+
+      // Now auth context confirms sign-out -> inline sign-in mounts and stays mounted!
+      await act(async () => {
+        view.rerender(renderHarness(false, null));
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      expect(view.getByTestId("inline-auth-wrapper")).toBeTruthy();
+      expect(inspectBodies.length).toBe(1);
+
+      // Now user signs in as account #2 -> inspection resumes with EXACT original OAuth params!
+      await act(async () => {
+        view.rerender(renderHarness(true, sampleUser2));
+      });
+      await waitFor(() => {
+        expect(inspectBodies.length).toBe(2);
+        expect(view.getAllByText("Producer Two").length).toBeGreaterThanOrEqual(1);
+      });
+      expect(inspectBodies[1]).toMatchObject({
+        ...originalOAuthParams,
+        decision: "inspect",
+      });
+    });
+
+    test("handles rejected logout explicitly with a recoverable error instead of showing sign-in or re-inspecting (WEB-1)", async () => {
+      let inspectCount = 0;
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (!url.includes("/api/oauth/mcp/authorize")) {
+          return new Response(JSON.stringify(makeRuntimeConfig()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        inspectCount += 1;
+        return new Response(JSON.stringify(multiScopePreview), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }) as unknown as typeof fetch;
+
+      const view = render(
+        <RuntimeConfigProvider initialConfig={makeRuntimeConfig()}>
+          <InfluenceAuthContext.Provider
+            value={makeAuthState({
+              logout: async () => {
+                throw new Error("Could not reach sign-out endpoint");
+              },
+            })}
+          >
+            <McpOAuthAuthorizeClient />
+          </InfluenceAuthContext.Provider>
+        </RuntimeConfigProvider>,
+      );
+
+      await waitFor(() => {
+        expect(view.getByText("Approve")).toBeTruthy();
+      });
+      expect(inspectCount).toBe(1);
+
+      fireEvent.click(view.getByRole("button", { name: "Sign out" }));
+      await waitFor(() => {
+        expect(view.getByText("Sign-out Failed")).toBeTruthy();
+        expect(view.getByText("Could not reach sign-out endpoint")).toBeTruthy();
+      });
+      expect(view.queryByTestId("inline-auth-wrapper")).toBeNull();
+      expect(view.getByRole("button", { name: "Try signing out again" })).toBeTruthy();
+      expect(inspectCount).toBe(1);
+    });
+
+    test("aborts in-flight inspection and wake retry backoff when user signs out (WEB-3)", async () => {
+      let inspectAttempts = 0;
+      let capturedSignal: AbortSignal | null | undefined;
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (!url.includes("/api/oauth/mcp/authorize")) {
+          return new Response(JSON.stringify(makeRuntimeConfig()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        inspectAttempts += 1;
+        capturedSignal = init?.signal;
+        // Return 503 database_waking with a 100ms Retry-After delay so apiFetch sits in waitForRetryDelay.
+        return wakingResponse("0.1", true);
+      }) as unknown as typeof fetch;
+
+      function SignOutDuringBackoffHarness() {
+        const [authenticated, setAuthenticated] = useState(true);
+        const [account, setAccount] = useState<AuthMe | null>(sampleUser1);
+        return (
+          <RuntimeConfigProvider initialConfig={makeRuntimeConfig()}>
+            <InfluenceAuthContext.Provider
+              value={makeAuthState({
+                authenticated,
+                account,
+                logout: async () => {
+                  setAuthenticated(false);
+                  setAccount(null);
+                },
+              })}
+            >
+              <McpOAuthAuthorizeClient />
+            </InfluenceAuthContext.Provider>
+          </RuntimeConfigProvider>
+        );
+      }
+
+      const view = render(<SignOutDuringBackoffHarness />);
+      await waitFor(() => {
+        expect(inspectAttempts).toBe(1);
+      });
+
+      // Sign out while apiFetch is waiting for the wake retry timer
+      fireEvent.click(view.getByRole("button", { name: "Sign out" }));
+      await waitFor(() => {
+        expect(view.getByTestId("inline-auth-wrapper")).toBeTruthy();
+      });
+      expect(capturedSignal?.aborted).toBe(true);
+
+      // Wait past the 100ms Retry-After window to prove no second inspection fetch ever fires
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 160));
+      });
+      expect(inspectAttempts).toBe(1);
+    });
+
+    test("preserves narrowed scope selection across a failed approval and retry, and resets on account switch (WEB-5)", async () => {
+      const postedBodies: Array<Record<string, unknown>> = [];
+      let approveAttempts = 0;
+      let redirectedTo: string | null = null;
+      const originalAssign = window.location.assign.bind(window.location);
+      Object.defineProperty(window.location, "assign", {
+        configurable: true,
+        value: (url: string) => {
+          redirectedTo = url;
+        },
+      });
+
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (!url.includes("/api/oauth/mcp/authorize")) {
+          return new Response(JSON.stringify(makeRuntimeConfig()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        postedBodies.push(body);
+        if (body.decision === "inspect") {
+          return new Response(JSON.stringify(multiScopePreview), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        approveAttempts += 1;
+        if (approveAttempts === 1) {
+          return wakingResponse("0", true);
+        }
+        return new Response(
+          JSON.stringify({ redirectTo: "http://127.0.0.1:34567/oauth/callback?code=ok&state=state-123" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as unknown as typeof fetch;
+
+      const renderScopeHarness = (account: AuthMe) => (
+        <RuntimeConfigProvider initialConfig={makeRuntimeConfig()}>
+          <InfluenceAuthContext.Provider value={makeAuthState({ account })}>
+            <McpOAuthAuthorizeClient />
+          </InfluenceAuthContext.Provider>
+        </RuntimeConfigProvider>
+      );
+
+      try {
+        const view = render(renderScopeHarness(sampleUser1));
+        await waitFor(() => {
+          expect(view.getByText("Read games")).toBeTruthy();
+        });
+
+        // Uncheck "Read games" to narrow grant to ["agents:read"] only
+        const checkboxes = view.getAllByRole("checkbox") as HTMLInputElement[];
+        expect(checkboxes.length).toBe(2);
+        expect(checkboxes[0]!.checked).toBe(true);
+        expect(checkboxes[1]!.checked).toBe(true);
+        fireEvent.click(checkboxes[1]!);
+        expect(checkboxes[1]!.checked).toBe(false);
+
+        // First Approve fails with transient 503 waking error
+        fireEvent.click(view.getByRole("button", { name: "Approve" }));
+        await waitFor(() => {
+          expect(view.getByText("The House is still waking up")).toBeTruthy();
+        });
+
+        // Click Try again -> re-inspection completes, and narrowed scope MUST still be preserved!
+        fireEvent.click(view.getByRole("button", { name: "Try again" }));
+        await waitFor(() => {
+          expect(view.getByRole("button", { name: "Approve" })).toBeTruthy();
+        });
+        const retryCheckboxes = view.getAllByRole("checkbox") as HTMLInputElement[];
+        expect(retryCheckboxes[0]!.checked).toBe(true);
+        expect(retryCheckboxes[1]!.checked).toBe(false);
+
+        // Second Approve submits the narrowed selected_scope ("agents:read"), NOT both scopes!
+        fireEvent.click(view.getByRole("button", { name: "Approve" }));
+        await waitFor(() => {
+          expect(redirectedTo).toBe("http://127.0.0.1:34567/oauth/callback?code=ok&state=state-123");
+        });
+        const secondApprove = postedBodies.filter((b) => b.decision === "approve")[1];
+        expect(secondApprove?.selected_scope).toBe("agents:read");
+
+        // Switching to a second account resets scope selection back to server defaults (both checked)
+        await act(async () => {
+          view.rerender(renderScopeHarness(sampleUser2));
+        });
+        await waitFor(() => {
+          expect(view.getAllByText("Producer Two").length).toBeGreaterThanOrEqual(1);
+        });
+        const account2Checkboxes = view.getAllByRole("checkbox") as HTMLInputElement[];
+        expect(account2Checkboxes[0]!.checked).toBe(true);
+        expect(account2Checkboxes[1]!.checked).toBe(true);
+      } finally {
+        Object.defineProperty(window.location, "assign", {
+          configurable: true,
+          value: originalAssign,
+        });
+      }
+    });
+
+    test("keeps scopes unchecked and Approve disabled when previously selected scopes disappear on retry (WEB-5)", async () => {
+      const postedBodies: Array<Record<string, unknown>> = [];
+      let inspectCalls = 0;
+      let redirectedTo: string | null = null;
+      const originalAssign = window.location.assign.bind(window.location);
+      Object.defineProperty(window.location, "assign", {
+        configurable: true,
+        value: (url: string) => {
+          redirectedTo = url;
+        },
+      });
+
+      const narrowedServerPreview: McpOAuthAuthorizePreview = {
+        ...multiScopePreview,
+        scope: "agents:read",
+        grantableScopes: [multiScopePreview.grantableScopes[0]!],
+        defaultSelectedScopes: ["agents:read"],
+        selectedScopes: ["agents:read"],
+      };
+
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (!url.includes("/api/oauth/mcp/authorize")) {
+          return new Response(JSON.stringify(makeRuntimeConfig()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        postedBodies.push(body);
+        if (body.decision === "inspect") {
+          inspectCalls += 1;
+          return new Response(
+            JSON.stringify(inspectCalls === 1 ? multiScopePreview : narrowedServerPreview),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (postedBodies.filter((b) => b.decision === "approve").length === 1) {
+          return wakingResponse("0", true);
+        }
+        return new Response(
+          JSON.stringify({ redirectTo: "http://127.0.0.1:34567/oauth/callback?code=explicit&state=state-123" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as unknown as typeof fetch;
+
+      try {
+        const view = render(
+          <RuntimeConfigProvider initialConfig={makeRuntimeConfig()}>
+            <InfluenceAuthContext.Provider value={makeAuthState()}>
+              <McpOAuthAuthorizeClient />
+            </InfluenceAuthContext.Provider>
+          </RuntimeConfigProvider>,
+        );
+        await waitFor(() => {
+          expect(view.getByText("Read games")).toBeTruthy();
+        });
+
+        // Uncheck "agents:read" so ONLY "games:read" is selected.
+        const initialCheckboxes = view.getAllByRole("checkbox") as HTMLInputElement[];
+        expect(initialCheckboxes.length).toBe(2);
+        fireEvent.click(initialCheckboxes[0]!);
+        expect(initialCheckboxes[0]!.checked).toBe(false);
+        expect(initialCheckboxes[1]!.checked).toBe(true);
+
+        // First Approve fails with transient 503 waking error.
+        fireEvent.click(view.getByRole("button", { name: "Approve" }));
+        await waitFor(() => {
+          expect(view.getByText("The House is still waking up")).toBeTruthy();
+        });
+
+        // Retry inspection now returns ONLY "agents:read" as grantable (the previously selected
+        // "games:read" disappeared). "agents:read" MUST remain unchecked and Approve MUST stay disabled!
+        fireEvent.click(view.getByRole("button", { name: "Try again" }));
+        await waitFor(() => {
+          expect(view.getByRole("button", { name: "Approve" })).toBeTruthy();
+        });
+        const refreshedCheckboxes = view.getAllByRole("checkbox") as HTMLInputElement[];
+        expect(refreshedCheckboxes.length).toBe(1);
+        expect(refreshedCheckboxes[0]!.checked).toBe(false);
+        const approveButton = view.getByRole("button", { name: "Approve" }) as HTMLButtonElement;
+        expect(approveButton.disabled).toBe(true);
+
+        // Only after the user explicitly checks "agents:read" does Approve enable and submit.
+        fireEvent.click(refreshedCheckboxes[0]!);
+        expect(refreshedCheckboxes[0]!.checked).toBe(true);
+        expect(approveButton.disabled).toBe(false);
+        fireEvent.click(approveButton);
+        await waitFor(() => {
+          expect(redirectedTo).toBe("http://127.0.0.1:34567/oauth/callback?code=explicit&state=state-123");
+        });
+        const secondApprove = postedBodies.filter((b) => b.decision === "approve")[1];
+        expect(secondApprove?.selected_scope).toBe("agents:read");
+      } finally {
+        Object.defineProperty(window.location, "assign", {
+          configurable: true,
+          value: originalAssign,
+        });
+      }
+    });
+
+    test("runs exactly one new inspection on direct authenticated Account A to Account B replacement during pending sign-out (WEB-11)", async () => {
+      let inspectCount = 0;
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (!url.includes("/api/oauth/mcp/authorize")) {
+          return new Response(JSON.stringify(makeRuntimeConfig()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        if (body.decision === "inspect") inspectCount += 1;
+        return new Response(JSON.stringify(multiScopePreview), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }) as unknown as typeof fetch;
+
+      const renderDirectSwitchHarness = (account: AuthMe) => (
+        <RuntimeConfigProvider initialConfig={makeRuntimeConfig()}>
+          <InfluenceAuthContext.Provider
+            value={makeAuthState({
+              authenticated: true,
+              account,
+              logout: async () => undefined,
+            })}
+          >
+            <McpOAuthAuthorizeClient />
+          </InfluenceAuthContext.Provider>
+        </RuntimeConfigProvider>
+      );
+
+      const view = render(renderDirectSwitchHarness(sampleUser1));
+      await waitFor(() => {
+        expect(view.getByText("Approve")).toBeTruthy();
+      });
+      expect(inspectCount).toBe(1);
+
+      // Click Sign out so signOutTransition enters "pending" while auth context still holds user-1.
+      fireEvent.click(view.getByRole("button", { name: "Sign out" }));
+      await waitFor(() => {
+        expect(view.getByText("Signing out…")).toBeTruthy();
+      });
+      expect(inspectCount).toBe(1);
+
+      // Directly replace authenticated account with sampleUser2 without an intermediate signed-out render.
+      await act(async () => {
+        view.rerender(renderDirectSwitchHarness(sampleUser2));
+      });
+      await waitFor(() => {
+        expect(view.getAllByText("Producer Two").length).toBeGreaterThanOrEqual(1);
+        expect(view.getByRole("button", { name: "Approve" })).toBeTruthy();
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      // Must have started ONLY ONE new inspection for Account B (total = 2, never 3).
+      expect(inspectCount).toBe(2);
+    });
+
+    test("offers Sign out and switch account on 403 MCP Role Required screen", async () => {
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({ error: "access_denied", error_description: "Producer role required." }), {
+          status: 403,
+          headers: { "Content-Type": "application/json" },
+        })) as unknown as typeof fetch;
+
+      const view = render(
+        <RuntimeConfigProvider initialConfig={makeRuntimeConfig()}>
+          <InfluenceAuthContext.Provider value={makeAuthState()}>
+            <McpOAuthAuthorizeClient />
+          </InfluenceAuthContext.Provider>
+        </RuntimeConfigProvider>,
+      );
+
+      await waitFor(() => {
+        expect(view.getByText("MCP Role Required")).toBeTruthy();
+      });
+
+      expect(view.getByRole("button", { name: "Sign out and switch account" })).toBeTruthy();
+    });
+
+    test("enforces typed wake-retry eligibility across all 4 OAuth decisions, retry exhaustion, retryable: false, and backoff abort (WEB-4)", async () => {
+      const request = {
+        response_type: "code" as const,
+        client_id: originalOAuthParams.client_id,
+        redirect_uri: originalOAuthParams.redirect_uri,
+        resource: originalOAuthParams.resource,
+        scope: originalOAuthParams.scope,
+        state: originalOAuthParams.state,
+        code_challenge: originalOAuthParams.code_challenge,
+        code_challenge_method: "S256" as const,
+      };
+
+      // 1. decision: "inspect" retries on retryable 503 database_waking and succeeds
+      let attempts = 0;
+      globalThis.fetch = (async () => {
+        attempts += 1;
+        if (attempts === 1) return wakingResponse("0", true);
+        return new Response(JSON.stringify(multiScopePreview), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }) as unknown as typeof fetch;
+      const recovered = await authorizeMcpOAuth(request, "inspect");
+      expect("grantableScopes" in recovered).toBe(true);
+      expect(attempts).toBe(2);
+
+      // 2. decision: "inspect" exhausts MAX_DATABASE_WAKE_RETRIES (3 total attempts) and throws ApiError(503)
+      attempts = 0;
+      globalThis.fetch = (async () => {
+        attempts += 1;
+        return wakingResponse("0", true);
+      }) as unknown as typeof fetch;
+      await expect(authorizeMcpOAuth(request, "inspect")).rejects.toBeInstanceOf(ApiError);
+      expect(attempts).toBe(3);
+
+      // 3. decision: "inspect" does NOT retry when retryable: false
+      attempts = 0;
+      globalThis.fetch = (async () => {
+        attempts += 1;
+        return wakingResponse("0", false);
+      }) as unknown as typeof fetch;
+      await expect(authorizeMcpOAuth(request, "inspect")).rejects.toBeInstanceOf(ApiError);
+      expect(attempts).toBe(1);
+
+      // 4. decision: "inspect" aborts cleanly during retry backoff without issuing another fetch
+      attempts = 0;
+      const controller = new AbortController();
+      globalThis.fetch = (async () => {
+        attempts += 1;
+        setTimeout(() => controller.abort(), 15);
+        return wakingResponse("1", true);
+      }) as unknown as typeof fetch;
+      await expect(
+        authorizeMcpOAuth(request, "inspect", undefined, { signal: controller.signal }),
+      ).rejects.toThrow();
+      expect(attempts).toBe(1);
+
+      // 5. Mutating decisions ("approve", "deny", "cancel") NEVER auto-retry on 503 database_waking!
+      for (const decision of ["approve", "deny", "cancel"] as const) {
+        attempts = 0;
+        globalThis.fetch = (async () => {
+          attempts += 1;
+          return wakingResponse("0", true);
+        }) as unknown as typeof fetch;
+        await expect(
+          authorizeMcpOAuth(
+            request,
+            decision,
+            decision === "approve" ? ["agents:read"] : undefined,
+          ),
+        ).rejects.toBeInstanceOf(ApiError);
+        expect(attempts).toBe(1);
+      }
+    });
+  });
+}

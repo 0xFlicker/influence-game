@@ -165,7 +165,8 @@ export default function PrivacyPage() {
               ]}
             />
             <P>
-              We use Cloudflare Turnstile to prevent automated signups. As part of
+              We use Cloudflare Turnstile to prevent automated signups and
+              anonymous character-preview abuse. As part of
               the check, Cloudflare may process your IP address and browser signals.
               Learn more in the{" "}
               <a

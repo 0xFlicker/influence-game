@@ -17,7 +17,7 @@ import {ProductionPreview} from "../app/admin/production/production-preview";
 import {PortraitRoom} from "../app/games/[slug]/components/portrait-room";
 import {werewolfPortraitRoom, werewolfBackdrop} from "../components/games/werewolf/werewolf-room-presentation";
 
-export type ParityProps = {manifest:ReplayManifest; reference:ExportCue; references?:ExportCue[]; controlsInset?:number; prepare?:boolean};
+export type ParityProps = {manifest:ReplayManifest; reference:ExportCue; references?:ExportCue[]; controlsInset?:number; prepare?:boolean; studioScale?:number};
 
 function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, controlsInset=0, expectedCircular=false}: {expectedFormat?:string; expectedPaged:boolean; expectedItemPlayers?:string[];controlsInset?:number;expectedCircular?:boolean}) {
   const frame = useCurrentFrame();
@@ -180,6 +180,8 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
         if (label.left < box.left || label.right > box.right + 1 || label.top < box.top || label.bottom > box.bottom + 1
           || copy && (copy.top < label.bottom || copy.bottom > box.bottom + 1) || formalLabel.scrollWidth > formalLabel.clientWidth + 1)
           throw new Error(`Formal speech label or copy does not fit at frame ${frame}`);
+        if (Number(getComputedStyle(speechBox).opacity) > .1 && getComputedStyle(speechBox).borderTopWidth !== "2px")
+          throw new Error(`Speech bubble outline must stay 2px at frame ${frame}: ${getComputedStyle(speechBox).borderTopWidth}`);
         for (const item of [speechBox, ...speechBox.querySelectorAll<HTMLElement>("*")]) {
           const style = getComputedStyle(item);
           if (["auto", "scroll"].includes(style.overflowX) || ["auto", "scroll"].includes(style.overflowY))
@@ -329,6 +331,21 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
             } else if (bubbleRect.bottom > portraitRect.top + 1)
               throw new Error(`Narrow solo speech bubble must sit above the player's head: ${JSON.stringify({bubbleRect, portraitRect})}`);
           }
+          if (bubble && Number(getComputedStyle(bubble).opacity) > .1 && stageRect.width < 480 && stageRect.height - controlsInset < 320 && !soloStage.closest("[data-format-menu-stage]")) {
+            const bubbleRect = bubble.getBoundingClientRect();
+            const isBeside = bubbleRect.left >= portraitRect.left + portraitRect.width * 0.5;
+            if (!isBeside) {
+              const available = stageRect.height - controlsInset;
+              if (portraitRect.height < available * 0.75) {
+                throw new Error(`Short narrow full-body player must stay tall instead of shrinking below speech: ${JSON.stringify({stageRect, portraitRect, bubbleRect})}`);
+              }
+              const headY = Number(portrait.dataset.headY ?? .05), headHeight = Number(portrait.dataset.headHeight ?? .16);
+              const headBottom = portraitRect.top + portraitRect.height * (headY + headHeight);
+              if (bubbleRect.top < headBottom - 1) {
+                throw new Error(`Short narrow solo speech bubble overlaps the player's head: ${JSON.stringify({headBottom, portraitRect, bubbleRect})}`);
+              }
+            }
+          }
           if (bubble && Number(getComputedStyle(bubble).opacity) > .1 && !soloStage.closest("[data-format-menu-stage]") && bubble.dataset.diaryHouseQuestion !== "true" && stageRect.width >= 540) {
             const headX = Number(portrait.dataset.headX ?? .38), headY = Number(portrait.dataset.headY ?? .05), headWidth = Number(portrait.dataset.headWidth ?? .24), headHeight = Number(portrait.dataset.headHeight ?? .16);
             const head = { left: portraitRect.left + portraitRect.width * headX, right: portraitRect.left + portraitRect.width * (headX + headWidth), top: portraitRect.top + portraitRect.height * headY, bottom: portraitRect.top + portraitRect.height * (headY + headHeight) };
@@ -338,6 +355,38 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
           }
         }
       }
+      const twoNamesSlots = Array.from(activeRoot.querySelectorAll<HTMLElement>("[data-two-names-portrait-slot]"));
+      if (twoNamesSlots.length === 2) {
+        const [leftSlot, rightSlot] = twoNamesSlots.map(slot => slot.getBoundingClientRect()) as [DOMRect, DOMRect];
+        if (Math.abs(leftSlot.top - rightSlot.top) > 1 || Math.abs(leftSlot.height - rightSlot.height) > 1 || Math.abs(leftSlot.bottom - rightSlot.bottom) > 1) {
+          throw new Error(`Two Names nominee portraits are misaligned at frame ${frame}: ${JSON.stringify({leftSlot, rightSlot})}`);
+        }
+        const stageRect = activeRoot.querySelector<HTMLElement>("[data-format-cue]")?.getBoundingClientRect();
+        if (stageRect && (leftSlot.height < 24 || rightSlot.height < 24 || leftSlot.bottom > stageRect.bottom + 1)) {
+          throw new Error(`Two Names nominee portraits lack readable space at frame ${frame}: ${JSON.stringify({leftSlot, rightSlot, stageRect})}`);
+        }
+      }
+      const nomineeSelection = activeRoot.querySelector<HTMLElement>("[data-nominee-selection]");
+      const nomineeChooserArt = nomineeSelection?.querySelector<HTMLElement>("[data-nominee-chooser-art]");
+      const nomineeThinkingBubble = nomineeSelection?.querySelector<HTMLElement>("[data-in-scene-thinking]");
+      const nomineeCamera = nomineeSelection?.querySelector<HTMLElement>("[data-thinking-camera]");
+      const nomineeForeground = nomineeSelection?.querySelector<HTMLElement>("[data-thinking-foreground]");
+      const eliminationStage = activeRoot.querySelector<HTMLElement>("[data-elimination-stage]");
+      const eliminationPortrait = eliminationStage?.querySelector<HTMLElement>("[data-solo-portrait]");
+      const eliminationOverlay = activeRoot.querySelector<HTMLElement>("[data-elimination-overlay]");
+      if (eliminationStage) {
+        if (eliminationStage.querySelector('[aria-label="Result players"]')) {
+          throw new Error(`EliminationStage must not render the small top avatar bar at frame ${frame}`);
+        }
+        const houseCopy = eliminationStage.querySelector<HTMLElement>("[data-house-message] [data-speech-page-copy]");
+        if (houseCopy && houseCopy.getBoundingClientRect().bottom > houseCopy.parentElement!.getBoundingClientRect().bottom + 1) {
+          throw new Error(`Elimination House summary text leaves its reading area at frame ${frame}`);
+        }
+        if (houseCopy && Number(houseCopy.dataset.speechPageCount ?? "1") > 1 && (houseCopy.textContent?.trim().length ?? 0) <= 2) {
+          throw new Error(`Elimination House summary collapsed into single-character pages at frame ${frame}`);
+        }
+      }
+      const soloPortraitNode = activeRoot.querySelector<HTMLElement>("[data-solo-portrait]");
       const thinkingCamera = activeRoot.querySelector<HTMLElement>("[data-thinking-camera]");
       if (thinkingCamera && activeRoot.querySelector("[data-in-scene-thinking], [data-thinking-vignette]")) {
         const backdrop = thinkingCamera.querySelector<HTMLElement>("[data-room-backdrop]");
@@ -349,6 +398,8 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
         }
       }
       setResult(JSON.stringify({geometry:Array.from(document.querySelectorAll<HTMLElement>("[data-solo-image], [data-solo-portrait], [data-night-hunt], [data-doctor-save]")).map(node=>({tag:node.tagName,rect:node.getBoundingClientRect().toJSON()})),frame,formatOverlay:!!pill,roomLabel:!!label,castPage:room?.dataset.castPage,
+        soloImage:document.querySelector<HTMLElement>("[data-solo-image]")?.dataset.soloImage,
+        bubbleBorderWidth:speechBox && Number(getComputedStyle(speechBox).opacity) > .1 ? getComputedStyle(speechBox).borderTopWidth : undefined,
         houseResult: houseResult ? {copy:resultCopy?.textContent ?? "",players:resultPlayers.length} : undefined,
         walkthrough:walkthrough ? Number(walkthrough.dataset.walkthroughShot) : undefined,announcement:announcement?.dataset.formatAnnouncement,
         itemPlayers,
@@ -372,6 +423,27 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
           name:row.querySelector("p")?.getBoundingClientRect().toJSON(),
           statusTop:row.querySelector("[data-winner-status]")?.getBoundingClientRect().top,
         })),
+        twoNamesPortraits: twoNamesSlots.map(slot => ({
+          id: slot.dataset.twoNamesPortraitSlot,
+          cue: slot.closest<HTMLElement>("[data-format-cue]")?.dataset.formatCue,
+          rect: slot.getBoundingClientRect().toJSON(),
+        })),
+        nomineeSelection: nomineeSelection ? {
+          chooserArt: nomineeChooserArt?.getBoundingClientRect().toJSON(),
+          cameraTransform: nomineeCamera?.style.transform ?? "",
+          foregroundTransform: nomineeForeground?.style.transform ?? "",
+          thinkingBubble: nomineeThinkingBubble ? nomineeThinkingBubble.getBoundingClientRect().toJSON() : null,
+          thinkingOpacity: nomineeThinkingBubble ? Number(getComputedStyle(nomineeThinkingBubble).opacity) : 0,
+          selectedCount: nomineeSelection.querySelectorAll('[data-selected="true"]').length,
+        } : null,
+        elimination: {
+          stage: Boolean(eliminationStage),
+          exited: eliminationStage?.dataset.eliminationExited ?? null,
+          portraitFilter: eliminationPortrait ? getComputedStyle(eliminationPortrait).filter : null,
+          soloPortraitRect: soloPortraitNode ? soloPortraitNode.getBoundingClientRect().toJSON() : null,
+          overlayRect: eliminationOverlay ? eliminationOverlay.getBoundingClientRect().toJSON() : null,
+          overlayOpacity: eliminationOverlay ? Number(getComputedStyle(eliminationOverlay).opacity) : 0,
+        },
         winnerRecap:winnerRecapPage && {text:winnerRecapPage.textContent,pages:Number(winnerRecapPage.dataset.speechPageCount)}}));
       continueRender(handle);
     })().catch(cancelRender);
@@ -381,7 +453,7 @@ function FormatAudit({expectedFormat, expectedPaged, expectedItemPlayers, contro
 
 function ViewerFrame({manifest,reference:singleReference,references,controlsInset=0}:ParityProps) {
   const frame = useCurrentFrame();
-  const time = frame * 1000 / manifest.fps;
+  const time = (frame + manifest.range.fromFrame) * 1000 / manifest.fps;
   const index = cueIndexAt(manifest.timeline,time);
   const reference = references?.[index] ?? singleReference;
   const sample = sampleTiming(manifest.timeline[index]!,time);
@@ -431,7 +503,7 @@ function ViewerFrame({manifest,reference:singleReference,references,controlsInse
       <div className="z-20 shrink-0 truncate border-b border-white/10 bg-black/80 px-4 py-2 text-xs text-white/60">{reference.label}</div>
       <div data-influence-stage className="relative isolate flex min-h-0 flex-1 flex-col overflow-hidden"><SceneThinkingProvider thought={thought}>
         {reference.activeFormatId && <ActiveFormatOverlay formatId={reference.activeFormatId} onOpen={() => {}} />}
-        <VisualPresentationFrame previousSpeakerId={reference.previousRoomSpeakerId !== undefined ? reference.previousRoomSpeakerId : picture.beat.kind === "diary-highlight" ? (previousPicture?.kind === "influence" && previousPicture.beat?.kind === "diary-highlight" && previousPicture.beat.player.id === picture.beat.player.id ? picture.beat.player.id : previousPicture?.kind === "thinking" && previousPicture.actor.id === picture.beat.player.id ? picture.beat.player.id : null) : previousPortraitRoomSpeaker(picture.beat, previousPicture?.kind === "influence" ? previousPicture.beat ?? null : null)} previousBeat={previousPicture?.kind === "influence" ? previousPicture.beat ?? null : null} previousRooms={previousPicture?.kind === "influence" ? previousPicture.rooms : []} previousVoteLedger={previousPicture?.kind === "influence" ? previousPicture.ledger ?? null : null} beat={picture.beat} rooms={picture.rooms} elapsedMs={sample.elapsedMs} reducedMotion={manifest.reducedMotion} fullscreen controlsInset={controlsInset} roster={picture.roster} voteLedger={picture.ledger ?? undefined} houseLogoUrl={staticFile("logo.png")}/>
+        <VisualPresentationFrame previousSpeakerId={reference.previousRoomSpeakerId !== undefined ? reference.previousRoomSpeakerId : picture.beat.kind === "diary-highlight" ? (previousPicture?.kind === "influence" && previousPicture.beat?.kind === "diary-highlight" && previousPicture.beat.player.id === picture.beat.player.id ? picture.beat.player.id : previousPicture?.kind === "thinking" && previousPicture.actor.id === picture.beat.player.id ? picture.beat.player.id : null) : previousPortraitRoomSpeaker(picture.beat, previousPicture?.kind === "influence" ? previousPicture.beat ?? null : null)} previousBeat={previousPicture?.kind === "influence" ? previousPicture.beat ?? null : null} previousRooms={previousPicture?.kind === "influence" ? previousPicture.rooms : []} previousVoteLedger={previousPicture?.kind === "influence" ? previousPicture.ledger ?? null : null} beat={picture.beat} rooms={picture.rooms} elapsedMs={sample.elapsedMs} thoughtStartsAtCueStart={actor.kind === "thinking"} reducedMotion={manifest.reducedMotion} fullscreen controlsInset={controlsInset} roster={picture.roster} voteLedger={picture.ledger ?? undefined} houseLogoUrl={staticFile("logo.png")}/>
       </SceneThinkingProvider></div>
     </> : null}
     <FormatAudit key={frame} expectedCircular={manifest.game.slug.startsWith("composed-lobby-fallback")} controlsInset={controlsInset} expectedItemPlayers={manifest.game.slug.startsWith("composed-hunter-held-") && picture.kind==="werewolf" ? picture.cue.moment.snapshot.players.filter(player=>player.alive && player.items?.length).map(player=>player.id) : undefined} expectedFormat={reference.activeFormatId} expectedPaged={picture.kind === "influence" && picture.beat?.kind === "portrait-room" && picture.beat.paginateLargeCast === true && picture.beat.participants.length > 4 && (manifest.width < 600 || manifest.height < 374 || picture.beat.participants.length > 8)} />
@@ -447,8 +519,10 @@ function ExportFrame(props:ParityProps) {
 }
 
 /** Exercise the real Studio Player with an isolated selected moment. */
-function StudioFrame({manifest,view}:ParityProps & {view:"source"|"cut"}) {
+function StudioFrame({manifest,view,studioScale}:ParityProps & {view:"source"|"cut"}) {
   const frame=useCurrentFrame();
+  const globalFrame=frame + manifest.range.fromFrame;
+  const expectedCompositionFrame=view === "cut" ? frame : globalFrame;
   const ids=manifest.cues.map((_,index)=>`format-context-proof-${index}`);
   const cues=manifest.cues.map((cue,index)=>({...cue,momentId:ids[index]!}));
   const cue=cues[0]!;
@@ -456,37 +530,68 @@ function StudioFrame({manifest,view}:ParityProps & {view:"source"|"cut"}) {
   const selectedSource=cues.map((item,index)=>({id:ids[index]!,segments:[item]}));
   const source=view === "cut" ? [{id:"omitted",segments:[omitted]},...selectedSource] : selectedSource;
   const compiled={momentIds:ids,moments:ids.map((id,index)=>({id,startFrame:manifest.timeline[index]!.startFrame,contentFrame:manifest.timeline[index]!.startFrame,endFrame:manifest.timeline[index]!.endFrame,sourceOrder:index+(view === "cut" ? 1 : 0)})),
-    cues,timeline:manifest.timeline,audio:manifest.audio};
+    cues,timeline:manifest.timeline,audio:manifest.audio,range:manifest.range};
   const [ready]=useState(()=>delayRender("Studio Player intended frame",{timeoutInMilliseconds:60000}));
   useLayoutEffect(()=>{
     let active=true;
     void (async()=>{
       for(let attempt=0;attempt<360;attempt++) {
-        const content=document.querySelector<HTMLElement>(`[data-composition-frame="${frame}"]`);
+        const content=document.querySelector<HTMLElement>(`[data-composition-frame="${expectedCompositionFrame}"]`);
         // Hidden portrait fallbacks are lazy in the browser and have no pixels
         // to contribute while the full-body art is visible.
-        if(content && !content.querySelector("[data-scene-loading]") && Array.from(content.querySelectorAll("img")).filter(image=>image.getClientRects().length).every(image=>image.complete && image.naturalWidth>0)) {
+        const imagesReady=(node:HTMLElement)=>Array.from(node.querySelectorAll("img")).filter(image=>image.getClientRects().length).every(image=>image.complete && image.naturalWidth>0);
+        if(content && !content.querySelector("[data-scene-loading]") && imagesReady(content)) {
           await document.fonts.ready;
           await new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve())));
+          if(!imagesReady(content)) continue;
+          if(studioScale && studioScale > 0 && studioScale < 1 && content.clientWidth > 0) {
+            const observedScale = content.getBoundingClientRect().width / content.clientWidth;
+            if(Math.abs(observedScale - studioScale) > 0.05)
+              throw new Error(`Expected scaled Studio Player (${studioScale}), observed scale ${observedScale}`);
+          }
+          const voteStage = content.querySelector<HTMLElement>("[data-vote-presentation]");
+          const flying = voteStage?.querySelector<HTMLElement>("[data-ballot-collection]");
+          const soloPortrait = voteStage?.querySelector<HTMLElement>("[data-solo-portrait]");
+          const voterPortrait = voteStage?.querySelector<HTMLElement>('[data-ledger-current="true"] [data-voter-portrait]');
+          if (voteStage && flying && soloPortrait && voterPortrait && voteStage.clientHeight > 0) {
+            const stageBox = voteStage.getBoundingClientRect();
+            const scaleY = stageBox.height / voteStage.clientHeight;
+            const fromBox = soloPortrait.getBoundingClientRect();
+            const toBox = voterPortrait.getBoundingClientRect();
+            const flyBox = flying.getBoundingClientRect();
+            if (Math.abs(toBox.width - fromBox.width) > 4) {
+              const p = (flyBox.width - fromBox.width) / (toBox.width - fromBox.width);
+              const expectedLeft = fromBox.left + (toBox.left - fromBox.left) * p;
+              const expectedTop = fromBox.top + (toBox.top - fromBox.top) * p - Math.sin(p * Math.PI) * 48 * scaleY;
+              if (p <= 0 || p >= 1 || Math.abs(flyBox.left - expectedLeft) > 3 || Math.abs(flyBox.top - expectedTop) > 3)
+                throw new Error(`Scaled Studio ballot flight drifted from trajectory: ${JSON.stringify({ p, flyBox, expectedLeft, expectedTop, fromBox, toBox })}`);
+            }
+          }
           if(document.body.textContent?.includes("OMITTED NEIGHBOR MUST NOT APPEAR")) throw new Error("Studio exposed an omitted neighboring speech");
           if(active) continueRender(ready);
           return;
         }
         await new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()));
       }
-      throw new Error(`Studio Player did not present frame ${frame}: ${JSON.stringify({
+      throw new Error(`Studio Player did not present frame ${expectedCompositionFrame}: ${JSON.stringify({
         presented:Array.from(document.querySelectorAll<HTMLElement>("[data-composition-frame]")).map(node=>node.dataset.compositionFrame),
         pendingImages:Array.from(document.images).filter(image=>!image.complete || !image.naturalWidth).map(image=>image.src),
       })}`);
     })().catch(cancelRender);
     return ()=>{active=false;};
-  },[frame,ready]);
-  return <div className="format-proof-studio" style={{width:"100%",height:"100%"}}>
+  },[expectedCompositionFrame,ready,studioScale]);
+  const activeScale = studioScale && studioScale > 0 && studioScale < 1 ? studioScale : 1;
+  const boxStyle = activeScale < 1
+    ? {width: Math.round(manifest.width * activeScale), height: Math.round(manifest.height * activeScale)}
+    : {width: "100%", height: "100%"};
+  return <div className="format-proof-studio" style={boxStyle}>
     <style>{`.format-proof-studio [data-production-preview],.format-proof-studio [aria-label="Playable preview"]{width:100%;height:100%;display:flex;flex-direction:column;min-height:0;padding:0;border:0}
       .format-proof-studio [aria-label="Playable preview"] > :first-child,.format-proof-studio [aria-label="Playable preview"] > :last-child{display:none}
-      .format-proof-studio [aria-label="Preview keyboard controls"]{width:100%;height:100%;min-height:0;flex:1;padding:0;border:0;border-radius:0}`}</style>
+      .format-proof-studio [aria-label="Preview keyboard controls"]{width:100%;height:100%;min-height:0;flex:1;padding:0;border:0;border-radius:0}
+      .format-proof-studio [data-preview-frame]{border:0;border-radius:0;box-shadow:none}`}</style>
     <ProductionPreview key={`${view}:${frame}`} base={manifest} source={source} compiled={compiled} selectedIds={ids} view={view}
-      onActiveMomentChange={()=>{}} onViewChange={()=>{}} emptyLabel="Empty" readAnchor={()=>{const index=cueIndexAt(manifest.timeline,frame*1000/manifest.fps);return {momentId:ids[index]!,offsetMs:(frame-manifest.timeline[index]!.startFrame)*1000/manifest.fps};}}
+      range={view === "cut" ? manifest.range : undefined}
+      onActiveMomentChange={()=>{}} onViewChange={()=>{}} emptyLabel="Empty" readAnchor={()=>{const index=cueIndexAt(manifest.timeline,globalFrame*1000/manifest.fps);return {momentId:ids[index]!,offsetMs:(globalFrame-manifest.timeline[index]!.startFrame)*1000/manifest.fps};}}
       onAnchorChange={()=>{}} playback={{muted:true,volume:1}} onPlaybackChange={()=>{}} renderLayout={monitor=>monitor}
       onOpenHints={()=>{}} characterShortcuts={false} keyboardAvailable={()=>true} />
   </div>;
@@ -494,14 +599,15 @@ function StudioFrame({manifest,view}:ParityProps & {view:"source"|"cut"}) {
 
 registerRoot(() => {
   const props = getInputProps<ParityProps>();
+  const rangeDuration = Math.max(1, props.manifest.range.untilFrame - props.manifest.range.fromFrame);
   return <>
     <Composition id="Export" component={ExportFrame} width={props.manifest.width} height={props.manifest.height} fps={props.manifest.fps}
-      durationInFrames={props.prepare ? props.manifest.timeline.length * 2 : props.manifest.range.untilFrame} defaultProps={props}/>
+      durationInFrames={props.prepare ? props.manifest.timeline.length * 2 : rangeDuration} defaultProps={props}/>
     <Composition id="Viewer" component={ViewerFrame} width={props.manifest.width} height={props.manifest.height} fps={props.manifest.fps}
-      durationInFrames={props.manifest.range.untilFrame} defaultProps={props}/>
+      durationInFrames={rangeDuration} defaultProps={props}/>
     <Composition id="StudioSource" component={StudioFrame} width={props.manifest.width} height={props.manifest.height} fps={props.manifest.fps}
-      durationInFrames={props.manifest.range.untilFrame} defaultProps={{...props,view:"source"}}/>
+      durationInFrames={rangeDuration} defaultProps={{...props,view:"source"}}/>
     <Composition id="StudioCut" component={StudioFrame} width={props.manifest.width} height={props.manifest.height} fps={props.manifest.fps}
-      durationInFrames={props.manifest.range.untilFrame} defaultProps={{...props,view:"cut"}}/>
+      durationInFrames={rangeDuration} defaultProps={{...props,view:"cut"}}/>
   </>;
 });

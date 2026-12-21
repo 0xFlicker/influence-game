@@ -37,7 +37,7 @@ import {checkSharedWerewolfWatch, checkConsecutiveReplies, checkInSceneThinking,
 import type {WerewolfPresentation} from "@influence/engine/werewolf/presentation";
 import type {WerewolfDecisions} from "@influence/engine/werewolf/decisions";
 import { checkAdminContinuity } from "./admin-continuity-browser.js";
-import { clickStudioButton, openStudioDialog, closeStudioDialog, openStudioSelect, chooseStudioOption } from "./studio-interface-review.js";
+import { ensureStudioMomentVisible, findFirstStudioMomentByKind, openStudioInspectorTab, openStudioSelect, chooseStudioOption } from "./studio-interface-review.js";
 
 process.env.JWT_SECRET = "e2e-test-jwt-secret";
 const originalMock = process.env.INFLUENCE_API_TEST_MOCK_RUNNER;
@@ -257,6 +257,8 @@ test("owner edits a game-specific strategy, creates Werewolf, and watches both v
   page.on("request", request => { if(request.method() === "POST" && request.url().endsWith("/media")) { const body = JSON.parse(request.postData() ?? "{}"); mediaWrites.push(body); } });
   try {
     await page.setViewport({ width: 1440, height: 1000 });
+    await page.waitForSelector('[data-agent-workspace][data-mode="guided"]');
+    await click(page, "Advanced");
     await page.waitForSelector("#agent-werewolfStrategyStyle");
     await page.setRequestInterception(true);
     const editorRequests: Record<string, unknown>[] = [];
@@ -459,20 +461,17 @@ test("Werewolf admin workspace supports desktop and mobile cost, activity, produ
     expect(await page.$eval(studioLink, node => node.getBoundingClientRect().width)).toBeGreaterThan(0);
     await page.click(studioLink);
     await page.waitForSelector('[data-preview-frame]');
-    await page.waitForSelector('[data-moment-id] [data-kind="thinking"]');
+    await findFirstStudioMomentByKind(page, "thinking");
     await chooseStudioOption(page, "Production audience", "Mystery");
     await page.waitForFunction("new URL(location.href).searchParams.get('audience') === 'mystery' && !!document.querySelector('[data-preview-frame]')");
-    await clickStudioButton(page, "Properties");
-    await openStudioDialog(page, "Scene versions & production");
+    await openStudioInspectorTab(page, "visual");
     await openStudioSelect(page, "Inspect scene");
     expect(await page.$$eval('[role="listbox"] [role="option"]', options => options.some(option => option.textContent?.includes("Private pack cellar")))).toBe(false);
     await page.keyboard.press("Escape");
-    await closeStudioDialog(page);
     await chooseStudioOption(page, "Production audience", "Omniscient");
-    await page.waitForFunction("new URL(location.href).searchParams.get('audience') === 'omniscient' && !!document.querySelector('[data-moment-id] [data-kind=thinking]')");
-    await page.waitForSelector('[data-preview-frame]');
-    await clickStudioButton(page, "Properties");
-    await openStudioDialog(page, "Scene versions & production");
+    await page.waitForFunction("new URL(location.href).searchParams.get('audience') === 'omniscient' && !!document.querySelector('[data-preview-frame]')");
+    await findFirstStudioMomentByKind(page, "thinking");
+    await openStudioInspectorTab(page, "visual");
     await openStudioSelect(page, "Inspect scene");
     const sceneLabels = await page.$$eval('[role="listbox"] [role="option"]', options => options.map(option => option.textContent ?? ""));
     expect(sceneLabels.some(label => label.includes("Private pack cellar"))).toBe(true);
@@ -569,10 +568,10 @@ test("Werewolf admin workspace supports desktop and mobile cost, activity, produ
     expect(await page.$('[aria-label="Scene inspector"]')).toBeNull();
     expect(await page.$('[data-production-preview]')).toBeNull();
     expect(await page.$('[aria-label="Game production recovery"]')).toBeNull();
-    await text(page,"Trailer & poster");
+    await text(page,"Trailer & Poster");
     // Admin retains its existing manage_postgame_media grant while private
-    // Werewolf production evidence remains Producer/Sysop-only.
-    await text(page,"Episode presentation");
+    // Werewolf production evidence remains strictly Producer-only.
+    await text(page,"Episode Copy");
     await page.goto(overviewUrl, {waitUntil:"domcontentloaded"}); await text(page,"Game overview");
     await database.db.delete(schema.userRoles).where(eq(schema.userRoles.userId,admin.userId));
     await click(page,"Refresh");
@@ -1802,6 +1801,9 @@ test("v9 abstentions keep their meaning in results and their original speech in 
   const events = await completedCurrentWerewolfFixture(id);
   await database.db.insert(schema.games).values({id,slug:id,gameKind:"werewolf",status:"completed",startedAt:new Date().toISOString(),config:JSON.stringify({providerManifest:[{catalogId:"openai:gpt-6-luna"}]})});
   await database.db.insert(schema.werewolfEvents).values(events.map(event => ({gameId:id,sequence:event.sequence,event})));
+  const [producerRole] = await database.db.select().from(schema.roles).where(eq(schema.roles.name, "producer"));
+  if (!producerRole) throw new Error("Producer role missing");
+  await database.db.insert(schema.userRoles).values({ userId: admin.userId, roleId: producerRole.id }).onConflictDoNothing();
   const page = await createAuthenticatedPage(browser,admin.jwt,`${servers.webUrl}/games/${id}/results`);
   try {
     await page.waitForSelector('[data-testid="werewolf-results"]');
@@ -1814,6 +1816,7 @@ test("v9 abstentions keep their meaning in results and their original speech in 
     expect(sourceResponse.status).toBe(200);
     const source = await sourceResponse.json() as {catalog:import("@influence/engine/production-moments").ProductionCatalog};
     const moment = source.catalog.moments.find(moment => moment.part.kind === "ballot" && moment.part.purpose === "day")!;
+    await ensureStudioMomentVisible(page, moment.id);
     await page.click(`[data-moment-id="${moment.id}"] > button:first-child`);
     await page.waitForFunction(`document.querySelector('[data-composition-moment]')?.getAttribute('data-composition-moment') === ${JSON.stringify(moment.id)}`);
     await page.waitForSelector('[data-vote-presentation] [data-speech-bubble]');

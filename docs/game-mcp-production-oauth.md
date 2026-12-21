@@ -24,7 +24,7 @@ Supported scopes:
 | `competitions:read` | Inspect Puzzler games, source submissions, rules, recordings, feedback and previews. | Current `manage_competitions` grant |
 | `competitions:edit` | Request paid presentation changes, publish, restore, discard, check and release. | Requires `competitions:read` |
 | `competitions:run` | Choose a cast and run paid contestant games. Authoring a game requires both edit and run. | Requires `competitions:read` |
-| `producer` | Read global producer/debug views, producer evidence, private trace tooling, Admin Cost Detail through `read_producer_game_cost_detail`, and `read_producer_match_narrative`. | requires the logged-in subject to currently hold the `producer` role |
+| `producer` | Read global producer/debug views, producer evidence, private trace tooling, Admin Cost Detail through `read_producer_game_cost_detail` (including pre-summed `totalCostMicrousd` / `totalCostUsd` / `costSource`), bulk transcript-free evaluation exports through `export_producer_eval_dataset` (cursor-paginated Influence + Werewolf only, 0-based `seatOrder`, 3-tier seat identity, and fallback-purity stats), and `read_producer_match_narrative`. | requires the logged-in subject to currently hold the `producer` role |
 | `producer:edit` | Edit Studio moment tags. Does not authorize model routing changes. | Requires `producer` and explicit consent |
 | `producer:media` | Generate and retry Studio audio and replay images, inspect versions, and explicitly publish scene images through MCP. | Requires `producer`, explicit consent, and the current Producer role |
 | `producer:render` | Order, cancel and retry Studio exports through MCP. | Requires `producer`, explicit consent, and the current Producer role |
@@ -164,7 +164,7 @@ Authorization failures have distinct transport shapes:
 
 The server negotiates MCP `2025-11-25`, `2025-06-18`, and `2025-03-26` from the single list in `packages/api/src/game-mcp/protocol.ts`. During `initialize`, a supported proposal is echoed and any other well-formed version (including a newer one the server does not know) is answered with the latest supported version so the client can decide whether to proceed; only a missing or malformed `protocolVersion` is an error (`-32602`). The `MCP-Protocol-Version` header is not checked on `initialize`; on later requests any supported version is accepted and an unsupported one is rejected with HTTP `400` and a JSON-RPC error naming the supported versions. HTTP `403` and Client ID Metadata Documents (CIMD) remain deferred.
 
-House spectator reads still require an authenticated MCP connection and grant. Public and known-link Unlisted games are readable without participation, matching browser access. Hidden/invalid-visibility games remain inaccessible even to a producer using a spectator tool. Producer inventory does not grant a spectator bypass. Existing Influence owner transcript/cognition tools retain their independent participation policy.
+House spectator reads still require an authenticated MCP connection and grant. Public and known-link Unlisted games are readable without participation, matching browser access. Hidden/invalid-visibility games remain inaccessible to non-producer callers (`games:read`) and to general spectator replay tools (`read_game`, `read_game_thinking`, `read_game_audio`, `read_game_cuts`, `read_game_retrospective`). When the caller holds an active `producer` scope with a current DB `producer` role (verified by the same eligibility check as other producer tools), `read_game_results` and `read_season_game_receipts` also permit reading hidden ordinary games (Influence and Werewolf; never Puzzler or malformed configs). Producer inventory does not grant a general spectator bypass. Existing Influence owner transcript/cognition tools retain their independent participation policy.
 
 `read_game_retrospective({gameIdOrSlug, gameKind?, cursor?, limit?})` reads the canonical outcome, frozen speaker order, each contestant's public part/outcome, accepted statements, progress and stable replay links. The default page is 10 statements (maximum 20), bounded to 64 KiB including MCP follow-ups. Cursors pin the exact event head, definition and accepted prefix. Finish `nextCursor` pages before using `pollCursor` for a growing tail. Each read rechecks current visibility and validates the full stored history. Private whole-game dossiers, strategy and provider receipts are excluded. Before initialization the outcome is available with pending progress; no read starts generation.
 
@@ -176,16 +176,17 @@ Shared rules and game-read tools:
 
 - `get_rules({gameKind})`: required `influence` or `werewolf`, schema version 3. Reuses the selected game rules; Werewolf is unranked. Available with `games:read` or the existing producer grant/current role.
 - `search_rules({gameKind, query, limit?})`: search only the selected game rules, schema version 3; same read grants.
-- `list_archetypes`: shared selectable identities, schema version 2. With `includeStrategyHints`, `strategyHints.influence` and `strategyHints.werewolf` contain separate game defaults. `broker` is not selectable.
+- `list_archetypes`: shared character identities, schema version 2. Returns the 13 user-selectable archetypes (`houseOnly: false`, `selectable: true`) by default; pass `includeHouseOnly: true` to also include House-only archetypes such as `broker` (`houseOnly: true`, `selectable: false`). With `includeStrategyHints`, `strategyHints.influence` and `strategyHints.werewolf` contain separate game defaults. `broker` remains non-selectable for `create_agent` and `update_agent`.
 - `list_open_games`: list joinable waiting custom games with slots and ruleset metadata.
-- `list_games({collection?, gameKind?, limit?})`: schema version 2, spoiler-safe common identity. Default `public` discovers Public games; `mine` includes created/joined Public and Unlisted games, including Werewolf waiting and frozen seats. `producer` inventory requires the existing producer grant/current role. Default 20/max 100, shared creation-time/ID ordering and filters before the limit.
-- `read_game({gameIdOrSlug, audience?, view?, cursor?, limit?})`: shared spectator reader, schema version 1. Default current view can include the ending. Start `view: "replay"` for a historical prefix; Werewolf defaults to Mystery, Influence to public. Follow `nextCursor` to drain the pinned head, then `pollCursor` to admit new entries. Stopped/completed games never poll. A cursor plus `view: "current"` is contradictory and rejected. Completed games also return a bounded `trailer` summary: public status and canonical `shareHref`, plus published title/description and video/poster/caption/manifest links only when ready. This read shares browser visibility checks and never queues generation.
-- `read_game_results({gameIdOrSlug})`: explicit completed spoilers from the shared House results projection. No fabricated result for waiting, cancelled or suspended games.
-- `read_game_thinking({gameIdOrSlug, audience, position, actorId?, cursor?, limit?})`: explicit product thinking, never raw reasoning or private strategy. Werewolf requires Omniscient and `[audienceCursor]`; Influence requires public, actor ID and `[canonicalEventSequence, transcriptEntrySequence]`. Use zero for an absent transcript cutoff. Influence retains its eight-card spectator cap and excludes unanchored legacy thoughts at exact cutoffs.
+- `list_games({collection?, gameKind?, limit?, cursor?, status?, seasonId?, trackType?, formatId?, visibility?, createdAfter?, createdBefore?})`: schema version 2, cursor-paginated (`nextCursor: string | null`) with keyset cursor on `(createdAt, id)` bound to normalized filters and strict malformed-cursor rejection (`invalid_cursor`). Default `public` discovers Public games; `mine` includes created/joined Public and Unlisted games, including Werewolf waiting and frozen seats; `producer` inventory requires the existing active `producer` grant and current DB `producer` role. Non-producer collections reject `visibility: "hidden"` (and `public` rejects `visibility: "unlisted"`) with `not_accessible`. Each item includes `visibility`, `trackType`, `seasonId`, `formatManifest`, `modelLabel`, and `playerCount`; `winner` is included **only** when `collection === "producer"` so `public` and `mine` remain strictly spoiler-free. Default 20/max 100, shared creation-time/ID ordering and ordinary-game (`influence`/`werewolf`) filtering before pagination.
+- `read_game({gameIdOrSlug, audience?, view?, cursor?, limit?})`: shared spectator reader, schema version 1. Default current view can include the ending. Start `view: "replay"` for a historical prefix; Werewolf defaults to Mystery, Influence to public. Follow `nextCursor` to drain the pinned head, then `pollCursor` to admit new entries. Stopped/completed games never poll. A cursor plus `view: "current"` is contradictory and rejected. Completed games also return a bounded `trailer` summary: public status and canonical `shareHref`, plus published title/description and video/poster/caption/manifest links only when ready. When spoken audio exists for the authorized audience and visible prefix, `capabilities.audio` is `true`, moments attach compact `audio` clip summaries (`versionId`, `part`, `speakerId`, `durationMs`, `sha256` — without inline signed URLs), and `followUps` include a starter `read_game_audio` call. This read shares browser visibility checks and never queues generation.
+- `read_game_results({gameIdOrSlug})`: explicit completed spoilers from the shared House results projection. No fabricated result for waiting, cancelled or suspended games. Active `producer` callers with current `producer` role can also inspect hidden ordinary games; non-producer callers remain strictly blocked (`not_accessible`).
+- `read_game_thinking({gameIdOrSlug, audience, position, actorId?, cursor?, limit?})`: explicit product thinking, never raw reasoning or private strategy. Werewolf requires Omniscient and `[audienceCursor]`; Influence requires public, actor ID and `[canonicalEventSequence, transcriptEntrySequence]`. Use zero for an absent transcript cutoff. Influence retains its eight-card spectator cap and excludes unanchored legacy thoughts at exact cutoffs. Matching entries include compact `audio` clip metadata and a starter `read_game_audio` follow-up when spoken thinking audio exists.
+- `read_game_audio({gameIdOrSlug, audience?, thinking?, cursor?, eventSequence?, transcriptId?, entrySequence?, actorId?, action?, versionIds?})`: spectator spoken-audio link lookup (available with `games:read` or `producer`, enforcing the same Public/Unlisted visibility boundary as `read_game`). Pass a Werewolf `cursor` (with optional `actorId`/`action`), an Influence `transcriptId`, `entrySequence`, or `eventSequence` (with optional `actorId`), or 1–32 exact `versionIds` from `read_game` / `read_game_thinking`. Returns fresh short-lived presigned direct-download URLs (`audio/mpeg`, 15-minute TTL, `Cache-Control: private, no-store`) for thinking and speech clips in canonical playback order without needing REST API fallback. Werewolf Mystery defaults `thinking` to `false`, rejects `thinking: true` and night `action` filters, and never discloses Omniscient thinking clips. Live games respect the published `readyEventSequence` frontier. Never starts generation.
 - `list_seasons`: list public Influence seasons and their lifecycle status.
 - `read_player_profile`: read one public player profile by mutable handle or immutable public UUID. The version-1 response uses the same allowlisted identity, roster, season, career, and result projection as anonymous `GET /api/players/:identifier`. It requires `games:read` or `producer` and exposes no profile mutation.
 - `read_season_standings`: read public Agent and Architect standings for one season.
-- `read_season_game_receipts`: read player-safe point receipts for one rated game. Game reads include `rated` and `seasonId` so callers can discover this path directly.
+- `read_season_game_receipts`: read player-safe point receipts for one rated game. Game reads include `rated` and `seasonId` so callers can discover this path directly. Active `producer` callers with current `producer` role can also read receipts for hidden ordinary season games; non-producer callers remain strictly blocked.
 - `list_agent_games`: completed games played by one owned or visible agent, including placement, survival/win state, winner, finalists, jury vote count when available, and `rating_delta_unavailable` diagnostics until per-game rating deltas exist.
 - `read_game_brief`: compact postgame brief for one completed game: **gameKernel** (`classic`|`format`), winner, finalists, final vote, boot order, round count, player count, compact round summaries (format-aware boots when kernel is format), dominant empowered players, exposed players (classic dual-ballot), derived vote cohorts, major eliminations, endgame sequence, turning points, and diagnostics.
 - `read_jury_breakdown`: purpose-built finalist/jury surface with vote counts, per-juror votes, juror elimination rounds, deterministic relationship flags, and narrative hints.
@@ -526,3 +527,76 @@ operational outcomes internal, without campaign attribution or external delivery
 re-enabling never backfills suppressed events. Change the preference through the
 website's privacy controls (the authenticated attribution endpoint synchronizes
 the effective choice).
+
+## Zero-wake DynamoDB auth state
+
+When `HOUSE_AUTH_STATE_TABLE` is configured (`HouseAuthState-{env}` on AWS)
+**and** initial seeding has written the `meta:seeded:v1` marker, MCP OAuth
+(`register`, `authorize`, `token`, `revoke`, `introspect`), MCP Bearer
+validation, JSON-RPC handshake/discovery, static MCP App resources
+(`ui://influence/app`, `ui://influence/playback`), static tools (`get_rules`,
+`search_rules`, `list_archetypes`, `list_agent_voices`), and browser auth
+(`requireAuth`, `optionalAuth`, `GET /api/auth/me`, `POST /api/auth/refresh`,
+`POST /api/auth/logout`) run against strongly consistent DynamoDB items with
+zero Aurora Serverless v2 wakes (`X-House-Db-State: bypassed`).
+
+- **Seeded-state prerequisite & known wake exceptions:** Before `meta:seeded:v1`
+  is written, DynamoDB cache misses fall through to PostgreSQL via
+  `ensureDatabaseReady()`. After seeding, unknown or forged tokens fail closed
+  at 0 ACU without touching PostgreSQL. Two intentional lazy-wake paths remain
+  on `/mcp`:
+  1. Database-backed tools and `resources/read` for
+     `influence-game://deployed/games` invoke `ensureDatabaseReady()` lazily
+     only when called.
+  2. When a user has an unmatched owner-learning MCP offer marker
+     (`mcp:ol-pending:<userId>`), the next qualifying successful `/mcp` call
+     wakes PostgreSQL to record `mcp_connected` and conditionally clears the
+     versioned pending marker once no unmatched reviews remain.
+- **Authority, write-through failures & reconciliation:** PostgreSQL remains
+  the source of truth for users, roles, permissions, bans, deletions, and legal
+  acceptance. User auth snapshots (`user:<userId>`) are non-expiring and carry
+  a monotonic `snapshotVersion` revision so active 90-day sliding browser
+  sessions, profile/legal updates, and monotonic `revokedBeforeMs` watermarks
+  never expire or regress under concurrent writes. Mutations synchronously
+  refresh `user:<userId>` with revision + watermark optimistic concurrency; if
+  DynamoDB write-through fails after retries, the API returns retryable HTTP
+  `503 AUTH_STATE_UNAVAILABLE` (never silently acknowledging `200 OK` or
+  setting unpersisted refresh cookies). When `HOUSE_ASYNC_JOBS_QUEUE_URL` is
+  configured (as in staging and production AWS deployments), the failure path
+  awaits durable `auth_state_snapshot_sync` dispatch to SQS (with S3
+  `wakeup-outbox/v1/` fallback if SQS is unavailable, failing strictly if
+  neither durable destination accepts the job) before returning `503`.
+  Committed PostgreSQL changes then converge automatically as long as DynamoDB
+  recovers within the async queue's delivery retry budget; after an extended
+  outage that dead-letters reconciliation messages, or when
+  `HOUSE_ASYNC_JOBS_QUEUE_URL` is unset or both SQS and the S3 outbox are
+  unavailable, callers recover by retrying the mutation, replaying dead-letter
+  messages, or running
+  `bun run --cwd packages/api auth:backfill-state --reconcile`. Exhausted
+  `BatchGetItem` `UnprocessedKeys` and unresolved `TransactionConflict`
+  contention also return retryable `503` without clearing browser cookies or
+  waking Aurora. Token refresh rotation uses DynamoDB `TransactWriteItems` with
+  conditional checks for single-use enforcement and O(1) family-wide reuse
+  revocation.
+- **Cutover & non-destructive backfill:** `deploy-migrate` runs
+  `ensureCloudAuthStateSeeded` idempotently once `HOUSE_AUTH_STATE_TABLE` is
+  present (and `bun run --cwd packages/api auth:backfill-state` runs the same
+  backfill on demand, skipping once `meta:seeded:v1` is set). During the
+  pre-seed cutover window before `meta:seeded:v1` is published, PostgreSQL
+  fallback exchanges and refresh rotations lazily import the unmodified
+  PostgreSQL credential and family (monotonically preserving revocations and
+  extending TTLs) and delegate to DynamoDB's atomic `TransactWriteItems` path,
+  while lookups repeat once if `meta:seeded:v1` flips to seeded mid-read and
+  pre-seed access-token validation consults live DynamoDB family and user
+  revocations. Passing `--reconcile` re-runs a conditional, monotonic import
+  (clients, unexpired authorization codes, aggregated families, tokens, user
+  snapshots, and live-state-verified owner-learning markers) that never
+  overwrites newer live DynamoDB rotations, revocations, or revocation
+  watermarks.
+- **OAuth consent UX:** `/oauth/mcp/authorize` uses `HouseActionWakeStatus`
+  during session/scope checks, sign-out, and redirect handoffs, automatically
+  retries only `decision: "inspect"` on transient retryable `503
+  database_waking` (canceling in-flight retries on sign-out/unmount), preserves
+  narrowed scope selections across recoverable approval errors, and offers
+  in-place **Sign out** / **Sign out and switch account** without losing the
+  pending OAuth parameters.

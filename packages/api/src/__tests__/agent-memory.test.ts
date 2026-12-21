@@ -19,10 +19,10 @@ import { setupTestDB } from "./test-utils.js";
 const TEST_JWT_SECRET = "agent-memory-test-jwt-secret-at-least-32-chars";
 
 describe("Phase 2 migration policy", () => {
-  test("0214_agent_memory_notebooks.sql passes additive release migration checks", () => {
+  test("0221_agent_memory_notebooks.sql passes additive release migration checks", () => {
     const migration = path.resolve(
       import.meta.dir,
-      "../../drizzle/0214_agent_memory_notebooks.sql",
+      "../../drizzle/0221_agent_memory_notebooks.sql",
     );
     expect(inspectReleaseMigrationFiles([migration])).toEqual([]);
   });

@@ -8,7 +8,7 @@ import {ReconcileAttempt} from "../../../production-recovery-tools";
 import { usePermissions } from "@/hooks/use-permissions";
 
 import { VISUAL_IMAGE_MODEL_OPTIONS, type VisualFallbackImageModelId, type VisualFallbackTrigger, type VisualImageModelId } from "@influence/engine/visual-mode";
-import { SceneRepairPanel, type MediaRecords } from "./scene-repair-panel";
+import { isActiveMediaJob, SceneRepairPanel, type MediaRecords } from "./scene-repair-panel";
 
 type Policy = "best_effort" | "require_visuals";
 interface Failure { kind: string; name: string; message: string; stack?: string; responseBody?: string; truncated?: boolean }
@@ -71,11 +71,23 @@ export function EvidenceImage({ gameId, id, kind, onOpen, apiPrefix = "/api/admi
     {error && <p role="alert" className="text-red-300">{error}</p>}
   </div>;
 }
-export function VisualOperations({ gameId,hideIndependentMedia=false }: { gameId: string;hideIndependentMedia?:boolean }) {
+export function VisualOperations({ gameId, hideIndependentMedia = false, embedded = false }: { gameId: string; hideIndependentMedia?: boolean; embedded?: boolean }) {
   const session=useAdminSession(),resource=`/api/admin/games/${gameId}/visual`,key=`operation:${resource}/control`;
   const [operation]=useAdminValue<Operation|undefined>(key,undefined);
   const [openImage, setOpenImage] = useState<{ url: string; label: string } | null>(null);
-  const { data, error: readError, denied, refresh: refetch } = useAdminRead<VisualExport>(`/api/admin/games/${gameId}/visual`, 3000);
+  const { data, error: readError, denied, refresh: refetch } = useAdminRead<VisualExport>(
+    `/api/admin/games/${gameId}/visual`,
+    (state) =>
+      state && (
+        state.gameStatus === "in_progress"
+        || state.assets?.status === "preparing"
+        || state.scenes.some((scene) => scene.status === "preparing" || scene.status === "queued" || scene.status === "rendering")
+        || state.accounting.attempts.some((attempt) => attempt.status === "pending")
+        || state.media.jobs.some(isActiveMediaJob)
+      )
+        ? 3000
+        : false,
+  );
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [checking,setChecking]=useState(false);
@@ -111,8 +123,8 @@ export function VisualOperations({ gameId,hideIndependentMedia=false }: { gameId
   if (denied) return <p role="alert">Visual production access is no longer available. <button className={button} onClick={() => void refresh()}>Check access again</button></p>;
   return <div id="game-production-recovery" className="space-y-6">
     {openImage && <SceneImageDialog image={openImage} onClose={() => setOpenImage(null)} />}
-    <Link href="/admin/games" className="text-sm text-white/50">← Games</Link>
-    <div className="flex flex-wrap items-center justify-between gap-3"><h1 className="text-2xl font-semibold">Visual production</h1><button className={button} onClick={() => void refresh()}>Refresh</button></div>
+    {!embedded && <Link href="/admin/games" className="text-sm text-white/50">← Games</Link>}
+    <div className="flex flex-wrap items-center justify-between gap-3">{embedded ? <h2 className="text-base font-semibold">Visual production</h2> : <h1 className="text-2xl font-semibold">Visual production</h1>}<button className={button} onClick={() => void refresh()}>Refresh</button></div>
     {(readError || error) && <p role="alert" className="rounded border border-red-400/30 p-3 text-red-300">{readError ?? error}</p>}
     {notice && <p role="status" className="text-green-200">{notice}</p>}
     {operation?.error && <p role="alert">{operation.error}</p>}

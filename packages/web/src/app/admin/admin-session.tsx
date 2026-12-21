@@ -3,6 +3,12 @@
 import { createContext, useContext, useEffect, useState, useSyncExternalStore, useCallback } from "react";
 import { queryOptions, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError, apiFetch,apiFetchMedia } from "@/lib/api";
+import {
+  ingestStudioSessionSpend,
+  isStudioSessionMutationUrl,
+  isStudioSessionReadUrl,
+  studioSessionHeaders,
+} from "@/lib/studio-session";
 
 export type Operation = { phase: "submitting" | "unknown" | "accepted" | "rejected"; url: string; method: "POST" | "PATCH"; accessResource: string; body: Record<string, unknown>; result?: unknown; error?: string };
 /** Browser-session ownership. Server receipts still own accepted work. Never persist credentials or image bytes. */
@@ -31,9 +37,18 @@ export class AdminSession {
       const read = { url, valid: true };
       this.activeReads.add(read);
       try {
-        const result = decode ? await decode() : await apiFetch<T>(url, { signal, cache: "no-store" });
+        const result = decode
+          ? await decode()
+          : await apiFetch<T>(url, {
+              signal,
+              cache: "no-store",
+              ...(isStudioSessionReadUrl(url) ? { headers: studioSessionHeaders() } : {}),
+            });
         if (!this.active || !read.valid || signal?.aborted || version !== (this.get<number>(fence) ?? 0)) throw new Error("Administration access changed; refresh to retry");
         this.set(denied, false);
+        if (isStudioSessionReadUrl(url)) {
+          ingestStudioSessionSpend(result);
+        }
         return result;
       } catch (error) {
         if (!read.valid) throw new Error("Administration access changed; refresh to retry");
@@ -49,7 +64,7 @@ export class AdminSession {
     return this.read(url,signal,() => apiFetchMedia(url,{signal,cache:"no-store"}));
   }
   async execute<T>(key: string, url: string, input: Record<string, unknown>, retryUnknown = true,
-    options: { method?: "POST" | "PATCH"; accessResource?: string } = {}): Promise<T | undefined> {
+    options: { method?: "POST" | "PATCH"; accessResource?: string; headers?: Record<string, string> } = {}): Promise<T | undefined> {
     const previous = this.get<Operation>(key);
     if (!this.active || previous?.phase === "submitting") return;
     if (previous?.phase === "unknown" && !retryUnknown) throw new Error("Check the saved receipt before submitting this operation again.");
@@ -58,11 +73,25 @@ export class AdminSession {
     const method = previous?.phase === "unknown" ? previous.method : options.method ?? "POST";
     const resource = previous?.phase === "unknown" ? previous.accessResource : adminAccessResource(options.accessResource ?? target);
     const submitting: Operation = { phase: "submitting", url: target, method, accessResource: resource, body };
+    const headers: Record<string, string> | undefined =
+      isStudioSessionMutationUrl(target) || options.headers
+        ? {
+            ...(isStudioSessionMutationUrl(target) ? studioSessionHeaders() : {}),
+            ...(options.headers ?? {}),
+          }
+        : undefined;
     this.set(key, submitting);
     try {
-      const result = await apiFetch<T>(target, { method, body: JSON.stringify(body) });
+      const result = await apiFetch<T>(target, {
+        method,
+        body: JSON.stringify(body),
+        ...(headers ? { headers } : {}),
+      });
       if (!this.active || this.get(key) !== submitting) return;
       this.set<Operation>(key, { ...submitting, phase: "accepted", result });
+      if (isStudioSessionMutationUrl(target)) {
+        ingestStudioSessionSpend(result);
+      }
       return result;
     } catch (error) {
       if (this.active && accessDenied(error)) {
@@ -103,9 +132,12 @@ export const accessDenied = (error: unknown) => error instanceof ApiError && (er
 export function adminAccessResource(url: string): string {
   return url.match(/^\/api\/admin\/renders(?=\/|\?|$)/)?.[0]
     ?? url.match(/^\/api\/admin\/production\/library(?=\?|$)/)?.[0]
+    ?? url.match(/^\/api\/admin\/production\/tasks(?=\?|$)/)?.[0]
+    ?? url.match(/^\/api\/admin\/production\/session-spend(?=\?|$)/)?.[0]
     ?? url.match(/^\/api\/admin\/production\/games\/[^/]+/)?.[0]
     ?? url.match(/^\/api\/games\/[^/]+\/cuts(?=\/|$)/)?.[0]
     ?? url.match(/^\/api\/admin\/werewolf\/[^/]+/)?.[0]
+    ?? url.match(/^\/api\/admin\/werewolf(?=\?|$)/)?.[0]
     ?? url.match(/^\/api\/admin\/games\/[^/]+\/visual/)?.[0]
     ?? url;
 }
@@ -118,12 +150,22 @@ export function adminReadOptions<T>(session: AdminSession, url: string) {
     staleTime: 10_000, gcTime: 10 * 60_000, retry: false,
   });
 }
-export function useAdminRead<T>(url: string, interval: number | false = false) {
+export type AdminReadInterval<T> = number | false | ((data: T | undefined) => number | false);
+
+export function useAdminRead<T>(url: string, interval: AdminReadInterval<T> = false) {
   const session = useAdminSession();
   const client = useQueryClient();
   const family = adminAccessResource(url);
   const [blocked] = useAdminValue(`access-denied:${family}`, false);
-  const query = useQuery({ ...adminReadOptions<T>(session, url), enabled: !blocked, refetchInterval: interval, refetchOnWindowFocus: "always" });
+  const query = useQuery({
+    ...adminReadOptions<T>(session, url),
+    enabled: !blocked,
+    refetchInterval: typeof interval === "function"
+      ? (state) => (state.state.error ? false : interval(state.state.data))
+      : interval,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: "always",
+  });
   useEffect(() => {
     if (!blocked) return;
     const filter = { predicate: (candidate: { queryKey: readonly unknown[] }) => candidate.queryKey[0] === "admin" && candidate.queryKey[1] === session.scope && adminAccessResource(String(candidate.queryKey[2])) === family };

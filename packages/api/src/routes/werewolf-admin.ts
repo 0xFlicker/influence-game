@@ -1,8 +1,8 @@
 import { loadPayloads } from "../services/payload-storage.js";
-import { werewolfVisualPause } from "../services/werewolf-visual-policy.js";
+import { readWerewolfVisualPause, werewolfVisualPause } from "../services/werewolf-visual-policy.js";
 import { Hono } from "hono";
 import { createMiddleware } from "hono/factory";
-import { and, desc, eq, inArray, or } from "drizzle-orm";
+import { and, count, desc, eq, ilike, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
 import { replayWerewolf, projectWerewolfView, WerewolfRulesVersionError } from "@influence/engine/werewolf";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { refreshPublicProjectionsBestEffort } from "../services/public-read-projections.js";
@@ -11,6 +11,7 @@ import { requireAuth, requirePermission, type AuthEnv } from "../middleware/auth
 import { readWerewolfEvents } from "../services/werewolf-games.js";
 import { getAdminGameCostDetail } from "../services/admin-game-cost-detail.js";
 import { getGameCostSummaryMap } from "../services/provider-cost-accounting.js";
+import { flushDirtyWatchStatsForAdminBestEffort, getGameWatchStatsMap } from "../services/watch-tracking.js";
 import { isProviderSuspendedGame } from "../services/game-resume.js";
 import { readVisualRenderAccounting } from "../services/visual-render-journal.js";
 
@@ -32,16 +33,161 @@ export function createWerewolfAdminRoutes(db: DrizzleDB) {
     return c.json({ error: "Werewolf administration could not complete this request. Refresh to check saved state." }, 500);
   });
   app.get(root, async c => {
-    const games = await db.select().from(schema.games).where(eq(schema.games.gameKind, "werewolf")).orderBy(desc(schema.games.createdAt)).limit(100);
+    const sortParam = c.req.query("sort") === "most_watched" ? "most_watched" : "newest";
+    const statusParam = c.req.query("status")?.trim() ?? "";
+    const visibilityParam = c.req.query("visibility")?.trim() ?? "";
+    const queryParam = c.req.query("q")?.trim() ?? "";
+
+    // Flush pending cloud view counts before SQL ordering when sorting by views so
+    // older high-view games rank accurately prior to pagination.
+    if (sortParam === "most_watched") {
+      await flushDirtyWatchStatsForAdminBestEffort(db);
+    }
+
+    const conditions: SQL[] = [eq(schema.games.gameKind, "werewolf")];
+    if (statusParam && statusParam !== "all" && ["waiting", "in_progress", "suspended", "completed", "cancelled"].includes(statusParam)) {
+      conditions.push(eq(schema.games.status, statusParam as typeof schema.games.$inferSelect.status));
+    }
+    if (visibilityParam === "hidden") {
+      conditions.push(isNotNull(schema.games.hiddenAt));
+    } else if (visibilityParam === "visible") {
+      conditions.push(isNull(schema.games.hiddenAt));
+    }
+    if (queryParam.length > 0) {
+      const escaped = queryParam.replace(/[\\%_]/g, "\\$&");
+      const pattern = `%${escaped}%`;
+      conditions.push(or(ilike(schema.games.slug, pattern), ilike(schema.games.id, pattern))!);
+    }
+
+    const games = sortParam === "most_watched"
+      ? (
+          await db
+            .select({ game: schema.games })
+            .from(schema.games)
+            .leftJoin(schema.gameWatchStats, eq(schema.gameWatchStats.gameId, schema.games.id))
+            .where(and(...conditions))
+            .orderBy(
+              desc(sql<number>`coalesce(${schema.gameWatchStats.viewCount}, 0)`),
+              desc(schema.games.createdAt),
+              desc(schema.games.id),
+            )
+            .limit(100)
+        ).map((row) => row.game)
+      : await db
+          .select()
+          .from(schema.games)
+          .where(and(...conditions))
+          .orderBy(desc(schema.games.createdAt), desc(schema.games.id))
+          .limit(100);
     const ids = games.map(g => g.id);
-    const [costs, jobs] = await loadPayloads(Promise.all([getGameCostSummaryMap(db, ids), ids.length ? db.select().from(schema.visualRepairJobs).where(inArray(schema.visualRepairJobs.gameId, ids)) : []]));
+    const permissions = c.get("userPermissions") ?? [];
+    const canReadTrailer = permissions.includes("view_admin") || permissions.includes("manage_roles");
+    const waitingIds = games.filter(g => g.status === "waiting").map(g => g.id);
+    const [[costs, jobs, watchStats], seats, houseCutRows, trailerRows, productionCostRows] = await Promise.all([
+      loadPayloads(Promise.all([
+        getGameCostSummaryMap(db, ids),
+        ids.length ? db.select().from(schema.visualRepairJobs).where(inArray(schema.visualRepairJobs.gameId, ids)) : [],
+        getGameWatchStatsMap(db, ids, { flushDirty: sortParam !== "most_watched" }),
+      ])),
+      waitingIds.length
+        ? db.select({ gameId: schema.werewolfLobbySeats.gameId, total: count() }).from(schema.werewolfLobbySeats).where(inArray(schema.werewolfLobbySeats.gameId, waitingIds)).groupBy(schema.werewolfLobbySeats.gameId)
+        : Promise.resolve([]),
+      ids.length
+        ? db.select({
+            gameId: schema.houseCutJobs.gameId,
+            audience: schema.houseCutJobs.audience,
+            status: schema.houseCutJobs.status,
+          }).from(schema.houseCutJobs).where(inArray(schema.houseCutJobs.gameId, ids))
+        : Promise.resolve([]),
+      ids.length && canReadTrailer
+        ? db.select({
+            gameId: schema.gamePostgameMedia.gameId,
+            status: schema.gamePostgameMedia.status,
+            renderVersion: schema.gamePostgameMedia.renderVersion,
+            currentReadyRenderVersion: schema.gamePostgameMedia.currentReadyRenderVersion,
+            failureCategory: schema.gamePostgameMedia.failureCategory,
+          }).from(schema.gamePostgameMedia).where(and(
+            inArray(schema.gamePostgameMedia.gameId, ids),
+            eq(schema.gamePostgameMedia.mediaType, "house_highlights_trailer"),
+          ))
+        : Promise.resolve([]),
+      ids.length
+        ? db.select({
+            gameId: schema.visualRenderOperations.gameId,
+            knownCostMicrousd: sql<number>`COALESCE(SUM(COALESCE(${schema.visualRenderAttempts.costMicrousd}, 0)), 0)::bigint`,
+            attemptCount: sql<number>`COUNT(*)::int`,
+            unpricedAttempts: sql<number>`COUNT(*) FILTER (WHERE ${schema.visualRenderAttempts.costMicrousd} IS NULL)::int`,
+          })
+            .from(schema.visualRenderAttempts)
+            .innerJoin(schema.visualRenderOperations, eq(schema.visualRenderAttempts.operationId, schema.visualRenderOperations.id))
+            .where(inArray(schema.visualRenderOperations.gameId, ids))
+            .groupBy(schema.visualRenderOperations.gameId)
+        : Promise.resolve([]),
+    ]);
+    const joined = new Map(seats.map(row => [row.gameId, row.total]));
+    const houseCutsByGameId = new Map<string, Map<string, string>>();
+    for (const row of houseCutRows) {
+      let byAudience = houseCutsByGameId.get(row.gameId);
+      if (!byAudience) {
+        byAudience = new Map();
+        houseCutsByGameId.set(row.gameId, byAudience);
+      }
+      byAudience.set(row.audience, row.status);
+    }
+    const trailerByGameId = new Map(trailerRows.map(row => [row.gameId, row]));
+    const productionCostByGameId = new Map(productionCostRows.map(row => [row.gameId, {
+      knownCostMicrousd: Number(row.knownCostMicrousd ?? 0),
+      attemptCount: Number(row.attemptCount ?? 0),
+      unpricedAttempts: Number(row.unpricedAttempts ?? 0),
+    }]));
     const rows = await Promise.all(games.map(async game => {
       let progress: { day: number; phase: string } | null = null;
       let error: string | null = null;
       try { if (!game.startedAt) progress = { day: 0, phase: game.status }; else { const state = replayWerewolf(await readWerewolfEvents(db, game.id)); progress = { day: state.day, phase: state.phase }; } }
       catch (cause) { error = cause instanceof Error ? cause.message : "Game state unavailable"; }
-      return { id: game.id, slug: game.slug, status: game.status, createdAt: game.createdAt, playerCount: game.maxPlayers, hidden: Boolean(game.hiddenAt), progress, error,
-        cost: costs.get(game.id) ?? null, production: { active: jobs.filter(j => j.gameId === game.id && ["queued", "rendering", "verifying"].includes(j.status)).length,
+      const watch = watchStats.get(game.id);
+      const houseCuts = game.status === "completed" && !game.hiddenAt ? (() => {
+        const statuses = houseCutsByGameId.get(game.id);
+        const mystery = statuses?.get("mystery") ?? "missing";
+        const omniscient = statuses?.get("omniscient") ?? "missing";
+        let ready = 0, failed = 0, pending = 0, missing = 0;
+        for (const status of [mystery, omniscient]) {
+          if (status === "ready") ready += 1;
+          else if (status === "failed") failed += 1;
+          else if (status === "queued" || status === "running") pending += 1;
+          else missing += 1;
+        }
+        return { ready, failed, pending, missing, total: 2, audiences: { mystery, omniscient } };
+      })() : null;
+      const trailerRow = trailerByGameId.get(game.id);
+      const trailer = canReadTrailer && game.status === "completed" ? {
+        status: trailerRow?.status ?? "not_requested",
+        hasReady: Boolean(trailerRow?.currentReadyRenderVersion),
+        renderVersion: trailerRow?.renderVersion ?? null,
+        currentReadyRenderVersion: trailerRow?.currentReadyRenderVersion ?? null,
+        failureCategory: trailerRow?.failureCategory ?? null,
+      } : null;
+      const productionCost = productionCostByGameId.get(game.id) ?? { knownCostMicrousd: 0, attemptCount: 0, unpricedAttempts: 0 };
+      let visualRecoveryEligible = game.status === "completed";
+      if (!visualRecoveryEligible && game.status === "suspended" && game.startedAt && !error) {
+        try {
+          visualRecoveryEligible = Boolean(await readWerewolfVisualPause(db, game.id));
+        } catch (cause) {
+          if (cause instanceof SyntaxError || cause instanceof TypeError || (cause instanceof Error && [
+            "Paused visual boundary changed",
+            "Paused scene is not at the canonical frontier",
+            "Paused wolf form is not at the canonical frontier",
+          ].includes(cause.message))) {
+            visualRecoveryEligible = false;
+          } else {
+            throw cause;
+          }
+        }
+      }
+      return { id: game.id, slug: game.slug, status: game.status, createdAt: game.createdAt, playerCount: game.maxPlayers, joinedPlayers: game.status === "waiting" ? joined.get(game.id) ?? 0 : game.maxPlayers, hidden: Boolean(game.hiddenAt), progress, error,
+        viewCount: watch?.viewCount ?? 0,
+        cost: costs.get(game.id) ?? null, productionCost, houseCuts, trailer, visualRecoveryEligible,
+        production: { active: jobs.filter(j => j.gameId === game.id && ["queued", "rendering", "verifying"].includes(j.status)).length,
           failed: jobs.filter(j => j.gameId === game.id && j.status === "failed").length } };
     }));
     return c.json(rows);
@@ -70,7 +216,7 @@ export function createWerewolfAdminRoutes(db: DrizzleDB) {
       }),
       hidden: Boolean(game.hiddenAt), createdAt: game.createdAt, endedAt: game.endedAt,
       snapshot: (() => { const view = projectWerewolfView(state, "omniscient"); return { rulesVersion: view.rulesVersion, day: view.day, phase: view.phase, cursor: view.cursor, players: view.players, outcome: view.outcome }; })(),
-      capabilities: { stop: game.status === "in_progress" && permissions.includes("stop_game"), visibility: permissions.includes("hide_game"), production: roles.some(role => role === "producer" || role === "sysop") } });
+      capabilities: { stop: game.status === "in_progress" && permissions.includes("stop_game"), visibility: permissions.includes("hide_game"), production: roles.includes("producer") } });
   });
   app.get(`${root}/:id/activity`, async c => {
     const [game] = await db.select({ id: schema.games.id }).from(schema.games).where(and(eq(schema.games.gameKind, "werewolf"), eq(schema.games.id, c.req.param("id"))));

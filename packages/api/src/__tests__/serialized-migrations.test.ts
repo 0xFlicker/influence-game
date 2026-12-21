@@ -198,3 +198,74 @@ for (const history of [
     if (oldFirst !== null) expect(await f.observer`SELECT id FROM competition_package_operations WHERE id='existing-build'`).toHaveLength(1);
   }), 60_000);
 }
+
+test("migrations 0217-0219 converge cleanly when replayed over pre-renumbered local dev history", async () => fixture(async f => {
+  process.env.ACCOUNT_EMAIL_HMAC_KEY ??= Buffer.alloc(32, 7).toString("base64");
+  const full = path.resolve(import.meta.dir, "../../drizzle");
+  const journal = JSON.parse(readFileSync(path.join(full, "meta/_journal.json"), "utf8")) as {
+    entries: { idx: number; version: string; when: number; tag: string; breakpoints: boolean }[];
+  };
+  const through213 = journal.entries.filter(entry => entry.idx <= 213);
+  const main214to216 = journal.entries.filter(entry => entry.idx >= 214 && entry.idx <= 216);
+  const branch217to219 = journal.entries.filter(entry => entry.idx >= 217 && entry.idx <= 219);
+  expect(branch217to219.map(entry => entry.tag)).toEqual([
+    "0217_puzzler_build_runtime",
+    "0218_render_jobs_preparing",
+    "0219_studio_metering_and_media",
+  ]);
+
+  // Simulate a local dev DB that applied the three branch migrations at pre-renumber
+  // timestamps before main landed 0214-0216, then applied 0214-0216.
+  const preRenumbered = branch217to219.map((entry, offset) => ({
+    ...entry,
+    when: 1797460000000 + offset * 10_000_000,
+  }));
+  const priorEntries = [...through213, ...preRenumbered, ...main214to216].map((entry, idx) => ({ ...entry, idx }));
+  writeFileSync(path.join(f.folder, "meta/_journal.json"), JSON.stringify({ ...journal, entries: priorEntries }));
+  for (const { tag } of priorEntries) {
+    symlinkSync(path.join(full, `${tag}.sql`), path.join(f.folder, `${tag}.sql`));
+  }
+
+  await applyMigrationsSerialized(f.url, f.folder);
+  await f.observer`
+    INSERT INTO credit_ledger_entries (user_id, operation_kind, target_id, entry_type, billed_millicredits, pricing_source)
+    VALUES ('dev-user', 'visual_scene', 'scene-1', 'grant', 1000, 'dev-seed')
+  `;
+
+  // Now upgrade using the real renumbered drizzle folder (which replays 0217-0219).
+  await applyMigrationsSerialized(f.url, full);
+  const receiptsAfterFirst = await f.observer<{ created_at: string; hash: string }[]>`
+    SELECT created_at::text, hash FROM drizzle.__drizzle_migrations ORDER BY id
+  `;
+  const replayedReceipts = receiptsAfterFirst.slice(-3);
+  expect(replayedReceipts.map(row => Number(row.created_at))).toEqual(branch217to219.map(entry => entry.when));
+
+  await applyMigrationsSerialized(f.url, full);
+  const receiptsAfterSecond = await f.observer<{ created_at: string; hash: string }[]>`
+    SELECT created_at::text, hash FROM drizzle.__drizzle_migrations ORDER BY id
+  `;
+  expect([...receiptsAfterSecond]).toEqual([...receiptsAfterFirst]);
+
+  const ledgerRows = await f.observer<{ user_id: string; target_id: string }[]>`SELECT user_id, target_id FROM credit_ledger_entries`;
+  expect([...ledgerRows]).toEqual([{ user_id: "dev-user", target_id: "scene-1" }]);
+  let updateError: unknown;
+  try {
+    await f.observer`UPDATE credit_ledger_entries SET billed_millicredits = 2000 WHERE user_id = 'dev-user'`;
+  } catch (error) {
+    updateError = error;
+  }
+  expect(updateError).toBeInstanceOf(Error);
+  expect(String(updateError)).toContain("credit_ledger_entries is append-only");
+  expect(
+    await f.observer`
+      SELECT conname FROM pg_constraint
+      WHERE conname IN (
+        'render_jobs_prepare_input_reference',
+        'render_jobs_input_state_check',
+        'payload_05d771d05ffb_check',
+        'audio_tracks_coverage_check'
+      )
+      ORDER BY conname
+    `,
+  ).toHaveLength(4);
+}), 60_000);

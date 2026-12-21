@@ -98,6 +98,7 @@ async function resolveFrozenWerewolfCharacter(db: Pick<DrizzleDB, "select">, gam
   if (!ref) return null;
   const hash = image === "body" ? (ref.kind === "full_body" ? ref.bodyHash : null) : ref.portraitHash;
   if (image === "body" && ref.transparentUrl) return { url: ref.transparentUrl, profile: ref.profile };
+  if (image === "portrait" && ref.portraitTransparentUrl) return { url: ref.portraitTransparentUrl, profile: ref.profile };
   const prepared = image === "body" ? ref.bodyPayload : ref.portraitPayload;
   if (prepared) return prepared;
   if (image === "body" && ref.bundled && ref.kind === "full_body") return { url: ref.profile.fullBodyReferenceUrl, profile: ref.profile };

@@ -99,10 +99,10 @@ export function GuidedCharacterField({
       <div className={styles.guidedField} ref={setReference} {...getReferenceProps()}>
         <button
           type="button"
-          disabled={editable ? disabled : aiDisabled}
-          onClick={editable ? show : onRefine}
+          disabled={editable && disabled}
+          onClick={show}
           aria-label={`Revise ${label}`}
-          aria-haspopup={editable ? "dialog" : undefined}
+          aria-haspopup="dialog"
           aria-pressed={selected}
           data-updating={updating || undefined}
           aria-busy={updating}
@@ -110,16 +110,7 @@ export function GuidedCharacterField({
         >
           <span className="block pr-9 text-[10px] uppercase tracking-wide text-white/45">{label}</span>
           <span className="agent-creation-fixture-copy mt-2 line-clamp-2 text-sm leading-5" data-analytics-mask={sensitive ? "" : undefined}>{text}</span>
-        </button>
-        <button
-          className={styles.guidedFieldArrow}
-          type="button"
-          disabled={editable && disabled}
-          aria-label={editable ? `Edit ${label}` : `View full ${label}`}
-          aria-haspopup="dialog"
-          onClick={show}
-        >
-          <span aria-hidden="true">↗</span>
+          <span aria-hidden="true" className={styles.guidedFieldArrow}>↗</span>
         </button>
       </div>
       {hovered && !open && !editable && (

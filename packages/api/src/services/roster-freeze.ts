@@ -31,6 +31,7 @@ export type RosterFreezeErrorReason =
   | "malformed_owned_seat"
   | "profile_unavailable"
   | "full_body_required"
+  | "portrait_crop_required"
   | "duplicate_owner"
   | "name_conflict"
   | "invalid_game_config"

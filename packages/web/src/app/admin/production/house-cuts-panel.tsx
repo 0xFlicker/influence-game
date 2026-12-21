@@ -1,8 +1,11 @@
 "use client";
 
 import { useEffect } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { AdminGameSummary } from "@/lib/api";
-import { useAdminRead, useAdminSession, useAdminValue, type Operation } from "../admin-session";
+import { invalidateStudioTasks } from "@/lib/production-studio-tasks";
+import { usePermissions } from "@/hooks/use-permissions";
+import { accessDenied, adminAccessResource, useAdminSession, useAdminValue, type Operation } from "../admin-session";
 import styles from "./workspace.module.css";
 
 interface CutStatus {
@@ -17,14 +20,40 @@ interface CutStatus {
   spentUsd: number;
 }
 
+export function hasProducerRole(roles: readonly string[]): boolean {
+  return roles.includes("producer");
+}
+
 export function HouseCutsPanel({ gameId, slug, onUpdated }: { gameId: string; slug: string; onUpdated?: () => void }) {
+  const { roles } = usePermissions();
+  const producer = hasProducerRole(roles);
+  const session = useAdminSession();
   const root = `/api/games/${encodeURIComponent(gameId)}/cuts`;
-  const diagnostics = useAdminRead<CutStatus[]>(`${root}/diagnostics`, 3000);
-  if (diagnostics.error) return <p role="alert">{diagnostics.error}</p>;
+  const url = `${root}/diagnostics`;
+  const family = adminAccessResource(url);
+  const [blocked] = useAdminValue(`access-denied:${family}`, false);
+  const diagnostics = useQuery<CutStatus[]>({
+    queryKey: ["admin", session.scope, url],
+    enabled: producer && !blocked,
+    retry: false,
+    staleTime: 10_000,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: "always",
+    refetchInterval: (query) =>
+      query.state.error
+        ? false
+        : query.state.data?.some((job) => job.status === "queued" || job.status === "running")
+          ? 3000
+          : false,
+    queryFn: ({ signal }) => session.read<CutStatus[]>(url, signal),
+  });
+  if (!producer) return <p role="alert">Producer access is required to manage House Cuts.</p>;
+  if (blocked || accessDenied(diagnostics.error)) return <p role="alert">Producer access is required to manage House Cuts.</p>;
+  if (diagnostics.error) return <p role="alert">{diagnostics.error.message}</p>;
   if (!diagnostics.data) return <p role="status">Loading House Cuts…</p>;
   return <section className={styles.cutsPanel} aria-label="House Cuts">
     <p className={styles.dialogIntro}>Generate highlights for completed games or retry a failed generation. Each audience has a $1 total generation budget; retries use the remaining budget.</p>
-    {diagnostics.data.map(job => <CutAudience key={job.audience} job={job} root={root} slug={slug} refresh={async () => { await diagnostics.refresh(); onUpdated?.(); }} />)}
+    {diagnostics.data.map(job => <CutAudience key={job.audience} gameId={gameId} job={job} root={root} slug={slug} refresh={async () => { await diagnostics.refetch(); onUpdated?.(); }} />)}
   </section>;
 }
 
@@ -110,8 +139,9 @@ export function AdminHouseCutsDialog({
   );
 }
 
-function CutAudience({ job, root, slug, refresh }: { job: CutStatus; root: string; slug: string; refresh: () => Promise<void> }) {
+function CutAudience({ gameId, job, root, slug, refresh }: { gameId: string; job: CutStatus; root: string; slug: string; refresh: () => Promise<void> }) {
   const session = useAdminSession();
+  const client = useQueryClient();
   const key = `operation:${root}:${job.audience}`;
   const [operation] = useAdminValue<Operation | undefined>(key, undefined);
   const pending = operation?.phase === "submitting";
@@ -122,6 +152,7 @@ function CutAudience({ job, root, slug, refresh }: { job: CutStatus; root: strin
       await session.execute(key, `${root}/${job.action}`, job.action === "recover"
         ? { audience: job.audience, expectedUpdatedAt: job.expectedUpdatedAt, idempotencyKey: crypto.randomUUID() }
         : { audience: job.audience }, unknown);
+      await invalidateStudioTasks(client, session.scope, gameId);
     } catch { /* AdminSession retains the error and exact request for safe retry. */ }
     await refresh();
   }

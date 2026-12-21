@@ -5,9 +5,16 @@ const label = (value: string) => value.replaceAll("_", " ");
 export function CostEvidence({ detail: d }: { detail: AdminGameCostDetail }) {
   const reported = ["provider_actual", "router_actual", "org_reconciled"].some(source => (d.costSourceCounts[source] ?? 0) > 0);
   const estimated = ["catalog_estimate", "static_estimate"].some(source => (d.costSourceCounts[source] ?? 0) > 0);
+  const hasAnyPrice = reported || estimated;
+  const totalMicrousd = d.actualCostMicrousd + d.estimatedCostMicrousd;
   return <div className="space-y-6 text-sm">
-    <p className="text-white/55">{d.callCount === 0 ? "No provider calls recorded." : `${d.callCount} recorded calls · ${d.unpricedCallCount} without a price. Reported and estimated amounts cover their respective recorded calls; they are not two complete game prices.`}</p>
-    <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+    <p className="text-white/55">{d.callCount === 0 ? "No provider calls recorded." : `${d.callCount} recorded calls · ${d.unpricedCallCount} without a price. Total combines provider-reported actuals and rate-card estimates.`}</p>
+    <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+      <Metric
+        label="Total spend"
+        value={hasAnyPrice ? `${estimated ? "~" : ""}${money(totalMicrousd)}` : "Not priced"}
+        sub={reported && estimated ? "Actual + estimated" : reported ? "Actual reported" : estimated ? "Rate-card estimated" : "No priced calls"}
+      />
       <Metric label="Reported charges" value={reported ? money(d.actualCostMicrousd) : "Not reported"} sub="Sum of recorded actual amounts" />
       <Metric label="Estimated charges" value={estimated ? money(d.estimatedCostMicrousd) : "Not estimated"} sub="Stored rate-card estimates" />
       <Metric label="Failed calls" value={String(d.failedCallCount)} />
@@ -30,8 +37,14 @@ export function CostEvidence({ detail: d }: { detail: AdminGameCostDetail }) {
   </div>;
 }
 function Usage({ title, rows }: { title: string; rows?: AdminGameCostDetail["breakdowns"][string] }) {
-  return <section><h3 className="mb-3 font-semibold">{title}</h3>{!rows || !Object.keys(rows).length ? <p className="text-white/50">No usage recorded.</p> : <div className="divide-y divide-white/10">{Object.entries(rows).map(([name, row]) => <div key={name} className="grid gap-2 py-3 sm:grid-cols-[minmax(0,2fr)_1fr_1fr]">
-    <div className="break-words font-medium">{label(name)}<span className="mt-1 block text-xs font-normal text-white/50">{row.callCount} calls · {row.totalTokens.toLocaleString()} tokens</span></div>
-    <div className="tabular-nums"><span className="mr-2 text-xs text-white/45">Reported</span>{money(row.actualCostMicrousd)}</div><div className="tabular-nums"><span className="mr-2 text-xs text-white/45">Estimated</span>{money(row.estimatedCostMicrousd)}</div>
-  </div>)}</div>}</section>;
+  const sorted = rows ? Object.entries(rows).sort(([, a], [, b]) => (b.actualCostMicrousd + b.estimatedCostMicrousd) - (a.actualCostMicrousd + a.estimatedCostMicrousd)) : [];
+  return <section><h3 className="mb-3 font-semibold">{title}</h3>{sorted.length === 0 ? <p className="text-white/50">No usage recorded.</p> : <div className="divide-y divide-white/10">{sorted.map(([name, row]) => {
+    const rowTotal = row.actualCostMicrousd + row.estimatedCostMicrousd;
+    return <div key={name} className="grid gap-2 py-3 sm:grid-cols-[minmax(0,2fr)_1fr_1fr_1fr]">
+      <div className="break-words font-medium">{label(name)}<span className="mt-1 block text-xs font-normal text-white/50">{row.callCount} calls · {row.totalTokens.toLocaleString()} tokens</span></div>
+      <div className="tabular-nums font-medium"><span className="mr-2 text-xs font-normal text-white/45">Total</span>{row.estimatedCostMicrousd > 0 ? "~" : ""}{money(rowTotal)}</div>
+      <div className="tabular-nums"><span className="mr-2 text-xs text-white/45">Reported</span>{money(row.actualCostMicrousd)}</div>
+      <div className="tabular-nums"><span className="mr-2 text-xs text-white/45">Estimated</span>{money(row.estimatedCostMicrousd)}</div>
+    </div>;
+  })}</div>}</section>;
 }

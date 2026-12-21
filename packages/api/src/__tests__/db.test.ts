@@ -7,7 +7,7 @@ import { storeFields, loadPayloads } from "../services/payload-storage.js";
  */
 
 import { describe, test, expect, beforeEach } from "bun:test";
-import { and, eq, sql } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { schema } from "../db/index.js";
 import type { DrizzleDB } from "../db/index.js";
 import { randomUUID } from "crypto";
@@ -460,8 +460,10 @@ describe("Database Schema", () => {
       const rows = await db
         .select()
         .from(schema.transcripts)
-        .where(eq(schema.transcripts.gameId, gameId));
+        .where(eq(schema.transcripts.gameId, gameId))
+        .orderBy(asc(schema.transcripts.timestamp));
 
+      expect(rows.map((row) => row.text)).toEqual(["First", "Second"]);
       expect(rows[0]!.id).toBeLessThan(rows[1]!.id);
     });
   });

@@ -1,6 +1,7 @@
 import { PrivyClient } from "@privy-io/server-auth";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
+import { purgeCloudWatchDataForDeletedAccount } from "./watch-tracking.js";
 
 type Task = typeof schema.accountDeletionTasks.$inferSelect;
 export type AccountDeletionExecutor = (task: Task) => Promise<void>;
@@ -41,12 +42,14 @@ async function eraseProviderAccount(task: Task): Promise<void> {
     } else if (task.provider === "privy") {
       if (!process.env.PRIVY_APP_ID || !process.env.PRIVY_APP_SECRET) throw new Error("Privy cleanup is not configured");
       await new PrivyClient(process.env.PRIVY_APP_ID, process.env.PRIVY_APP_SECRET).deleteUser(task.target);
+    } else if (task.provider === "watch_state") {
+      await purgeCloudWatchDataForDeletedAccount(task.target, { throwOnError: true });
     } else {
       await erasePosthogPerson(task.target);
     }
   } catch (error) {
     // A completed DELETE whose response was lost is still complete on retry.
-    if (task.provider !== "posthog" && error && typeof error === "object" && "status" in error && error.status === 404) return;
+    if (task.provider !== "posthog" && task.provider !== "watch_state" && error && typeof error === "object" && "status" in error && error.status === 404) return;
     throw error;
   }
 }

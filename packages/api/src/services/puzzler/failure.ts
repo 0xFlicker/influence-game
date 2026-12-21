@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
-import { ProviderAttemptError, ProviderJournalEntryExhaustedError, sanitizeProviderEvidence } from "@influence/engine";
+import { ProviderAttemptError, ProviderDeferredError, ProviderJournalEntryExhaustedError, sanitizeProviderEvidence } from "@influence/engine";
 import { CompetitionRuntimeError } from "@influence/engine/competitions/protocol";
 import { schema, type DrizzleDB } from "../../db";
 import { storeJson } from "../payload-storage";
@@ -41,7 +41,9 @@ function diagnostic(error: unknown, depth = 0): unknown {
       outcome: error.outcome,
     };
   }
-  if (error.cause !== undefined && depth < 3) {
+  if (error instanceof ProviderDeferredError && depth < 3) {
+    record.cause = diagnostic(error.failure, depth + 1);
+  } else if (error.cause !== undefined && depth < 3) {
     record.cause = diagnostic(error.cause, depth + 1);
   }
   return record;
@@ -53,7 +55,7 @@ export class PuzzlerBudgetError extends Error {
 
 function interruptionMessage(error: unknown): string {
   if (error instanceof PuzzlerTimeoutError) {
-    return "Paused after 60 minutes. Accepted play and spending are saved. Resume to allow another hour.";
+    return "Paused after 360 minutes. Accepted play and spending are saved. Resume to allow another 360 minutes.";
   }
   if (error instanceof PuzzlerBudgetError) {
     return "This match reached its spending limit. Start a new match with a larger allowance to continue testing.";
@@ -82,6 +84,7 @@ export async function interruptPuzzlerMatch(
   error: unknown,
   reason: "failure" | "shutdown" = "failure",
   context?: PuzzlerFailureContext,
+  options?: { allowSuspendedOwner?: boolean },
 ): Promise<void> {
   const evidence = await storeJson({
     version: 1,
@@ -95,11 +98,18 @@ export async function interruptPuzzlerMatch(
     const [game] = await tx.select().from(schema.games).where(eq(schema.games.id, gameId)).for("update");
     if (!game || game.gameKind !== "puzzler") throw new Error("Puzzler interruption has no game");
     const [owner] = await tx.select().from(schema.gameRunOwners).where(and(eq(schema.gameRunOwners.gameId, gameId), eq(schema.gameRunOwners.ownerEpoch, ownerEpoch))).for("update");
-    if (owner?.status !== "active") return;
+    const suspendedByDefer = Boolean(
+      options?.allowSuspendedOwner
+      && owner?.status === "expired"
+      && owner.failureReason === "provider_execution_suspended",
+    );
+    if (owner?.status !== "active" && !suspendedByDefer) return;
     const [match] = await tx.select().from(schema.puzzlerMatches).where(eq(schema.puzzlerMatches.gameId, gameId)).for("update");
     if (!match || match.status !== "running") return;
     await tx.insert(schema.puzzlerFailures).values({ id: randomUUID(), gameId, ownerEpoch, sourceHead: match.head, evidence });
-    await tx.update(schema.gameRunOwners).set({ status: "closed", closedAt: new Date().toISOString(), failureReason: reason === "shutdown" ? "Puzzler host shutdown; accepted state retained" : "Puzzler execution interrupted; accepted state retained" }).where(eq(schema.gameRunOwners.ownerEpoch, ownerEpoch));
+    if (!suspendedByDefer) {
+      await tx.update(schema.gameRunOwners).set({ status: "closed", closedAt: new Date().toISOString(), failureReason: reason === "shutdown" ? "Puzzler host shutdown; accepted state retained" : "Puzzler execution interrupted; accepted state retained" }).where(eq(schema.gameRunOwners.ownerEpoch, ownerEpoch));
+    }
     if (reason === "failure") {
       await tx.update(schema.puzzlerMatches).set({ status: "interrupted", failure: interruptionMessage(error) }).where(eq(schema.puzzlerMatches.gameId, gameId));
       await tx.update(schema.games).set({ status: "suspended" }).where(eq(schema.games.id, gameId));

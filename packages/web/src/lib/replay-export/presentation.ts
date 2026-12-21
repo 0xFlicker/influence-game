@@ -1,9 +1,13 @@
+import type { ProductionFrameRange } from "@influence/engine/production-moments/settings";
+import { werewolfThoughtRetainsScene } from "@influence/engine/production-moments/framing-dependencies";
 import {werewolfPortraitRoom, werewolfBackdrop} from "../../components/games/werewolf/werewolf-room-presentation";
 import {influenceRoomBackground} from "../../app/games/[slug]/components/influence-rooms";
 import type {ExportCue, ExportPicture} from "./cues";
+import {withCanonicalIR} from "./presentation-ir";
 import {compileTiming, type TimingProfile, type CompiledTiming} from "./timing";
 import {compileAudio, type AudioSchedule} from "./audio";
 import type {CachedAsset} from "./assets";
+import {clampPresentationRange} from "./manifest";
 import {SOLO_READ_START_MS} from "../../app/games/[slug]/components/solo-presentation-timing";
 import {exportContinuedActor} from "./room-continuity";
 import {joinsHouseResult} from "../../app/games/[slug]/components/result-presentation";
@@ -20,6 +24,7 @@ export interface CompiledPresentation {
   cues: ExportCue[];
   timeline: CompiledTiming[];
   audio: AudioSchedule;
+  range?: ProductionFrameRange;
 }
 
 type ThinkingPicture = Extract<ExportPicture, {kind:"thinking"}>;
@@ -37,7 +42,7 @@ export function thinkingPicture(cue: ExportCue, actorId = cue.speech?.speakerId)
       avatarUrl:actor.avatarUrl,fullBodyReferenceUrl:actor.fullBodyReferenceUrl,
       personaKey:actor.personaKey,headRectangle:actor.headRectangle}, roleLabel:picture.cue.moment.snapshot.audience === "omniscient" ? actor.role ?? undefined : undefined,
       // Ballots use the voting set even when their accepted action has village imagery.
-      scene:picture.cue.ballot ? null : picture.scene,sourceElapsedMs,backgroundUrl:werewolfBackdrop(picture.cue),ballotFraming:Boolean(picture.cue.ballot),
+      scene:picture.cue.ballot || !werewolfThoughtRetainsScene(picture.cue.moment.entry) ? null : picture.scene,sourceElapsedMs,backgroundUrl:werewolfBackdrop(picture.cue),ballotFraming:Boolean(picture.cue.ballot),
       ...(!picture.scene && room && {room:{number:room.roomNumber,label:room.roomLabel,players:room.participants,backgroundUrl:werewolfBackdrop(picture.cue),floorPerspective:true}})};
   }
   if (picture.kind !== "influence") throw new Error("This presentation cannot own a thought");
@@ -45,11 +50,15 @@ export function thinkingPicture(cue: ExportCue, actorId = cue.speech?.speakerId)
   const rosterActor = picture.roster.find(player => player.id === actorId);
   const actor = beat?.kind === "portrait" && beat.player.id === actorId ? beat.player
     : beat?.kind === "diary-highlight" && beat.player.id === actorId ? beat.player
+    : beat?.kind === "nominee-selection" && beat.chooser.id === actorId ? beat.chooser
     : beat?.kind === "portrait-room" ? beat.participants.find(player => player.id === actorId) ?? rosterActor : rosterActor;
   if (!actor) throw new Error(`Thinking actor is absent from source roster: ${actorId}`);
   const backgroundUrl = beat ? influenceRoomBackground(beat,picture.ledger) : undefined;
   return {kind:"thinking",gameKind:"influence",actor:{...actor,persona:actor.persona ?? ""},sourceElapsedMs,backgroundUrl,ballotFraming:Boolean(picture.ledger),
     ...(beat?.kind === "diary-highlight" && !beat.scene && {diaryFraming:true}),
+    ...(beat?.kind === "nominee-selection" && {
+      nomineeSelection:{kind:"nominee-selection" as const,chooser:beat.chooser,nominees:beat.nominees,selectedId:null},
+    }),
     ...(beat?.kind === "safety-chain" && beat.cue.kind === "safety_bounce_pointer" && {
       chain:{kind:"safety-chain-thinking" as const,board:beat.cue.before.safetyBounce!,actorId,round:beat.cue.round,
         roster:beat.roster.map(player => ({id:player.id,name:player.name,persona:player.persona,personaKey:player.personaKey,
@@ -70,9 +79,9 @@ export function thinkingSegment(cue: ExportCue, id: string, text: string, actorI
     ? picture.sourceElapsedMs : 0;
   const leadIn = transformation?.durationMs ?? huddleEntrance;
   const establishment = transformation ? picture.sourceElapsedMs - transformation.durationMs : !huddleEntrance && picture.room ? 650 : 0;
-  return {momentId:id,label:cue.label,source:cue.source,picture,speech:null,music:cue.music,activeFormatId:cue.activeFormatId,previousRoomSpeakerId:cue.previousRoomSpeakerId,
+  return withCanonicalIR({momentId:id,label:cue.label,source:cue.source,picture,speech:null,music:cue.music,activeFormatId:cue.activeFormatId,previousRoomSpeakerId:cue.previousRoomSpeakerId,
     timing:{key:id,kind:"thinking",baseDurationMs:1,speech:null,thinking:text,sourceElapsedMs:picture.sourceElapsedMs,minimumThinkingMs:cue.timing.minimumThinkingMs,
-      ...(leadIn && {thinkingLeadInMs:leadIn}), ...(establishment && {thinkingEstablishMs:establishment})}};
+      ...(leadIn && {thinkingLeadInMs:leadIn}), ...(establishment && {thinkingEstablishMs:establishment})}});
 }
 
 /** The complete game-owned source is projected before this presentation-only selection. */
@@ -84,6 +93,7 @@ export function compilePresentation(input: {
   assets: Record<string, CachedAsset>;
   music: boolean;
   volume?: number;
+  range?: ProductionFrameRange;
 }): CompiledPresentation {
   const byId = new Map(input.source.map((moment,sourceOrder) => [moment.id,{moment,sourceOrder}]));
   if (byId.size !== input.source.length) throw new Error("Duplicate presentation moment");
@@ -133,21 +143,43 @@ export function compilePresentation(input: {
   const playable = reordered;
   const cues = playable.flatMap(({moment}) => {
     if (!moment.segments.length) throw new Error(`Moment has no presentation: ${moment.id}`);
-    return moment.segments.map((cue,index): ExportCue => ({...cue,momentId:moment.id,
-      timing:{...cue.timing,key:moment.segments.length === 1 ? moment.id : `${moment.id}:segment:${index}`}}));
+    return moment.segments.map((cue,index): ExportCue => {
+      const { speechEstablished: _staleSpeechEstablished, ...cleanTiming } = cue.timing;
+      void _staleSpeechEstablished;
+      return withCanonicalIR({
+        ...cue,
+        momentId: moment.id,
+        timing: {
+          ...cleanTiming,
+          key: moment.segments.length === 1 ? moment.id : `${moment.id}:segment:${index}`,
+        },
+      });
+    });
   });
-  // The following response keeps its source clock and resumes at speech.
+  // Derive speech establishment strictly from the final selected sequence across all game kinds.
   const establishedWolfCursors = new Set<number>();
   for (const [index, cue] of cues.entries()) {
     if (cue.source.kind === "influence" && cue.source.huddleSessionId && cue.timing.speech) {
       const previous = cues[index - 1];
       if (previous?.timing.thinkingLeadInMs && exportContinuedActor(cue, previous))
-        cues[index] = {...cue,timing:{...cue.timing,speechEstablished:true}};
+        cues[index] = withCanonicalIR({...cue,timing:{...cue.timing,speechEstablished:true}});
+      continue;
+    }
+    if (cue.source.kind === "puzzler" && cue.timing.kind === "speech" && cue.timing.speech) {
+      const previous = cues[index - 1];
+      if (
+        previous?.source.kind === "puzzler" &&
+        previous.timing.kind === "thinking" &&
+        previous.source.momentId === cue.source.momentId
+      ) {
+        cues[index] = withCanonicalIR({...cue,timing:{...cue.timing,speechEstablished:true}});
+      }
+      continue;
     }
     if (cue.source.kind !== "werewolf") continue;
     if (cue.picture.kind === "thinking" && cue.picture.transformation) establishedWolfCursors.add(cue.source.cursor);
     else if (cue.picture.kind === "werewolf" && cue.picture.cue.transformation && establishedWolfCursors.has(cue.source.cursor))
-      cues[index] = {...cue,timing:{...cue.timing,speechEstablished:true}};
+      cues[index] = withCanonicalIR({...cue,timing:{...cue.timing,speechEstablished:true}});
   }
   const segmentKeys = new Set(cues.map(cue => cue.timing.key));
   const sourceIds = new Set(input.source.map(moment => moment.id));
@@ -177,8 +209,12 @@ export function compilePresentation(input: {
     return {id:moment.id,startFrame:timing.startFrame,contentFrame,endFrame:timeline[segmentOffset-1]!.endFrame,
       sourceOrder};
   });
+  const range = input.range !== undefined
+    ? clampPresentationRange(Math.ceil((audio.durationMs * input.fps) / 1000), input.range)
+    : undefined;
   return {momentIds:ordered.map(({moment}) => moment.id),moments,cues,timeline,audio,
-    ...(Object.keys(joinedResults).length > 0 && {joinedResults})};
+    ...(Object.keys(joinedResults).length > 0 && {joinedResults}),
+    ...(range !== undefined && {range})};
 }
 
 /** Navigation survives an edit without storing a mutable array position. */

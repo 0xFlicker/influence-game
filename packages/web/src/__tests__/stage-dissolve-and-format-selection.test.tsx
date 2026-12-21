@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { renderToString } from "react-dom/server";
-import { isEmpowerToFormatHandoff, shouldCrossDissolveInfluence, shouldCrossDissolveWerewolf, stageDissolveProgress, STAGE_DISSOLVE_MS } from "../components/watch/stage-dissolve";
+import { eliminationHandoffOpacity, isEliminationToFarewellHandoff, isEmpowerToFormatHandoff, isFarewellToEliminationHandoff, shouldCrossDissolveInfluence, shouldCrossDissolveWerewolf, stageDissolveProgress, STAGE_DISSOLVE_MS } from "../components/watch/stage-dissolve";
 import { FormatPresentation } from "../app/games/[slug]/components/format-presentation";
 import { VisualPresentationFrame, type VisualPresentationBeat } from "../app/games/[slug]/components/visual-presentation";
 import { visualWatchPresentation } from "../app/games/[slug]/components/visual-watch-model";
@@ -247,6 +247,10 @@ describe("Stage cross-dissolves and unified Empowered format selection", () => {
     expect(midHtml).toContain("data-stage-dissolve");
     expect(midHtml).toContain("data-stage-dissolve-outgoing");
     expect(midHtml).toContain("data-stage-dissolve-incoming");
+    // Outgoing layer must establish its own z-0 stacking context so high-z children (e.g. z-20 HouseMessage)
+    // can never paint above the z-10 incoming stage during a cross-dissolve.
+    expect(midHtml).toMatch(/data-stage-dissolve-outgoing[^>]*class="[^"]*z-0[^"]*isolate/);
+    expect(midHtml).toMatch(/data-stage-dissolve-incoming[^>]*class="[^"]*z-10[^"]*isolate/);
     // Outgoing portrait stays settled underneath while outgoing speech stays gone (never resurrects).
     expect(midHtml).toContain('alt="Lyra"');
     expect(midHtml).toContain('alt="Rex"');
@@ -271,5 +275,75 @@ describe("Stage cross-dissolves and unified Empowered format selection", () => {
 
   it("handles undefined Werewolf cues cleanly", () => {
     expect(shouldCrossDissolveWerewolf(null, null)).toBe(false);
+  });
+
+  it("keeps the exiting player full-body and steady across Exit announcement -> Farewell -> grayed-out post-farewell House results", () => {
+    const p1 = { id: "p1", name: "Lyra", persona: "", avatarUrl: "/a.png", fullBodyReferenceUrl: "/a.webp" };
+    const p2 = { id: "p2", name: "Rex", persona: "", avatarUrl: "/b.png", fullBodyReferenceUrl: "/b.webp" };
+    const exitBeat: VisualPresentationBeat = {
+      kind: "elimination-result",
+      player: p1,
+      counts: [{ name: "Lyra", votes: 3 }, { name: "Rex", votes: 1 }],
+    };
+    const farewellBeat: VisualPresentationBeat = {
+      kind: "portrait",
+      purpose: "Farewell",
+      player: p1,
+      speech: { id: "farewell-1", playerId: "p1", speaker: "Lyra", text: "Play smart, everyone." },
+    };
+    const postFarewellHouseBeat: VisualPresentationBeat = {
+      kind: "house-result",
+      result: exitBeat,
+      text: "Lyra leaves the House with three votes against her.",
+    };
+    const otherFarewell: VisualPresentationBeat = {
+      kind: "portrait",
+      purpose: "Farewell",
+      player: p2,
+      speech: { id: "farewell-2", playerId: "p2", speaker: "Rex", text: "Goodbye." },
+    };
+
+    expect(isEliminationToFarewellHandoff(exitBeat, farewellBeat)).toBe(true);
+    expect(isFarewellToEliminationHandoff(farewellBeat, postFarewellHouseBeat)).toBe(true);
+    expect(isEliminationToFarewellHandoff(exitBeat, otherFarewell)).toBe(false);
+    expect(shouldCrossDissolveInfluence(exitBeat, farewellBeat)).toBe(false);
+    expect(shouldCrossDissolveInfluence(farewellBeat, postFarewellHouseBeat)).toBe(false);
+    expect(shouldCrossDissolveInfluence(exitBeat, otherFarewell)).toBe(true);
+
+    // Fade-away helper: smoothly 1 -> 0 over 450ms before speech; fades out on early zoom-in during standalone thinking and never returns on zoom-out.
+    expect(eliminationHandoffOpacity(0, false, false, null)).toBe(1);
+    expect(eliminationHandoffOpacity(STAGE_DISSOLVE_MS / 2, false, false, null)).toBeCloseTo(0.5, 4);
+    expect(eliminationHandoffOpacity(STAGE_DISSOLVE_MS, false, false, null)).toBe(0);
+    expect(eliminationHandoffOpacity(0, false, true, null)).toBe(0);
+    expect(eliminationHandoffOpacity(650, false, false, { focus: 0, elapsedMs: 0, opacity: 0 }, true)).toBe(1);
+    expect(eliminationHandoffOpacity(650, false, false, { focus: 0.5, elapsedMs: 0, opacity: 0 }, true)).toBe(0);
+    expect(eliminationHandoffOpacity(650, false, false, { focus: 0.1, elapsedMs: 2000, opacity: 0 }, true)).toBe(0);
+
+    // Beat 1: full-color full-body with bottom results card and no small top avatar bar
+    const exitHtml = renderToString(<VisualPresentationFrame beat={exitBeat} rooms={[]} elapsedMs={500} fullscreen controlsInset={0} />);
+    expect(exitHtml).toContain('data-elimination-stage="true"');
+    expect(exitHtml).toContain('data-elimination-exited="false"');
+    expect(exitHtml).toContain('data-solo-image="full-body"');
+    expect(exitHtml).toContain('data-elimination-overlay="true"');
+    expect(exitHtml).not.toContain('aria-label="Result players"');
+    expect(exitHtml).not.toContain("grayscale(");
+
+    // Beat 2 (Farewell start): outgoing results card fades out over the player's feet without cross-dissolving the player
+    const handoffHtml = renderToString(
+      <VisualPresentationFrame beat={farewellBeat} previousBeat={exitBeat} rooms={[]} elapsedMs={100} fullscreen controlsInset={0} />,
+    );
+    expect(handoffHtml).toContain('data-elimination-overlay="true"');
+    expect(handoffHtml).toContain("Lyra leaves the game");
+    expect(handoffHtml).not.toContain("data-stage-dissolve-outgoing");
+
+    // Beat 3 (Post-farewell House results): grayed-out full-body with bottom results + House card
+    const postHtml = renderToString(
+      <VisualPresentationFrame beat={postFarewellHouseBeat} previousBeat={farewellBeat} rooms={[]} elapsedMs={600} fullscreen controlsInset={0} />,
+    );
+    expect(postHtml).toContain('data-elimination-stage="true"');
+    expect(postHtml).toContain('data-elimination-exited="true"');
+    expect(postHtml).toContain("grayscale(1)");
+    expect(postHtml).toContain('data-house-message="true"');
+    expect(postHtml).not.toContain('aria-label="Result players"');
   });
 });

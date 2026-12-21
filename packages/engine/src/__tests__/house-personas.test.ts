@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { getHousePortraitGender, getHousePortraitKey, getHousePersonaDetails, HOUSE_CAST, pickHouseCast, restoreHouseCast } from "../house-personas";
+import { getHousePortraitGender, getHousePortraitKey, getHousePersonaDetails, HOUSE_AGENT_NAMES, HOUSE_CAST, isReservedHouseAgentName, pickHouseCast, restoreHouseCast } from "../house-personas";
 import { houseFullBodyUrl, housePortraitUrl } from "../house-character-art";
 
 describe("House persona prompt defaults", () => {
@@ -45,6 +45,17 @@ describe("House persona prompt defaults", () => {
     expect(restoreHouseCast(["wildcard", "broker"], []).map(member => member.name)).toEqual(["Jace", "Vex"]);
     expect(restoreHouseCast(["strategic"], ["Atlas"])[0]?.name).toBe("Vera");
     expect(() => restoreHouseCast(["strategic", "strategic"], [], ["strategic"])).toThrow("distinct House characters");
+  });
+
+  it("reserves every canonical House cast member name in HOUSE_AGENT_NAMES", () => {
+    const reserved = new Set(HOUSE_AGENT_NAMES.map((name) => name.toLowerCase()));
+    for (const identity of HOUSE_CAST) {
+      expect(reserved.has(identity.name.toLowerCase())).toBe(true);
+      expect(isReservedHouseAgentName(identity.name)).toBe(true);
+      expect(isReservedHouseAgentName(`  ${identity.name.toUpperCase()}  `)).toBe(true);
+    }
+    expect(isReservedHouseAgentName("Rune")).toBe(true);
+    expect(isReservedHouseAgentName("Vex")).toBe(true);
   });
 
   it("describes the martyr through social-game risk without scapegoat language", () => {

@@ -82,6 +82,7 @@ import {
   resolveGameProfileParticipants,
   resolveSeasonProfileParticipants,
   tryReadPublicAgentArtworkSource,
+  tryReadPublicPlayerProfileFromStore,
   type PublicAgentArtworkSourceSnapshot,
   type PublicAgentCardEnvelope,
   type PublicAgentProfileSnapshot,
@@ -90,6 +91,7 @@ import {
 } from "./public-profile-projections.js";
 import {
   buildAndWriteCompletedGameViewToStore,
+  buildAndWritePublicNonCompletedGameViewToStore,
   buildPublicAwardDefinitionsSnapshot,
   buildPublicInviteRequiredSnapshot,
   buildPublicLeaderboardSnapshot,
@@ -108,12 +110,15 @@ import {
   isPublicGamesOverviewStaleForActiveInfluence,
   mergeCompletedGameViewMapToStore,
   mergePublicNonCompletedCardPortraitsToStore,
+  PUBLIC_NON_COMPLETED_GAME_VIEW_NAMES,
   purgeCompletedGameIdentityViewsForAgents,
   purgeCompletedGameViewProjections,
   purgePublicNonCompletedGameProjections,
+  purgePublicNonCompletedGameViewsForGames,
   readCompletedGameEntryMetadataFromStore,
   readCompletedGameViewFromStore,
   readPublicAgentImagePointerFromStore,
+  readOccupiedAgentNamesSnapshotZeroDb,
   readPublicAwardDefinitionsSnapshot as readAwardDefinitionsFromStore,
   readPublicChampionshipSnapshot as readChampionshipFromStore,
   readPublicGamesCatalogSnapshot as readGamesCatalogFromStore,
@@ -122,14 +127,18 @@ import {
   readPublicLeaderboardSnapshot as readLeaderboardFromStore,
   readPublicNonCompletedCardPortraitsFromStore,
   readPublicNonCompletedGameEntryFromStore,
+  readPublicNonCompletedGameViewFromStore,
   readPublicShareLinkSnapshot as readShareLinkFromStore,
   readPublicSignupBucketSnapshot as readSignupBucketFromStore,
   readVoiceSamplePointerFromStore,
+  refreshOccupiedAgentNamesSnapshot,
   refreshPublicChampionshipSnapshots,
   refreshPublicGamesCatalogSnapshot,
   refreshPublicGamesCollectionSnapshots,
+  slicePublicGamesCatalogForHouseList,
   slicePublicGamesCatalogForInfluenceList,
   slicePublicGamesCatalogForWerewolfList,
+  tryReadPublicGamesCatalogFromStore,
   withGameProjectionLock,
   withSnapshotProjectionLock,
   writeCompletedGameIdIndexToStore,
@@ -146,6 +155,8 @@ import {
   type PublicLeaderboardEntry,
   type PublicLeaderboardSnapshot,
   type PublicNonCompletedCardPortraitsEnvelope,
+  type PublicNonCompletedGameViewEnvelope,
+  type PublicNonCompletedGameViewName,
   type StoredPayloadPointerDoc,
 } from "./public-game-projections.js";
 
@@ -167,10 +178,13 @@ export {
   isCacheableCompletedGameResults,
   isCacheableCompletedPostgameMediaStatus,
   isCacheableIdlePublicNonCompletedGame,
+  PUBLIC_NON_COMPLETED_GAME_VIEW_NAMES,
   purgeCompletedGameViewProjections,
   purgePublicNonCompletedGameProjections,
+  slicePublicGamesCatalogForHouseList,
   slicePublicGamesCatalogForInfluenceList,
   slicePublicGamesCatalogForWerewolfList,
+  tryReadPublicGamesCatalogFromStore,
   type CompletedGameViewEnvelope,
   type CompletedGameViewName,
   type PublicAgentArtworkSourceSnapshot,
@@ -183,6 +197,8 @@ export {
   type PublicLeaderboardEntry,
   type PublicLeaderboardSnapshot,
   type PublicNonCompletedCardPortraitsEnvelope,
+  type PublicNonCompletedGameViewEnvelope,
+  type PublicNonCompletedGameViewName,
   type PublicPlayerHandlePointerSnapshot,
   type PublicPlayerProfileSnapshot,
 };
@@ -716,6 +732,8 @@ export interface PublicSeasonBundleSnapshot {
   selectedSlug: string | null;
   dashboard: PublicSeasonDashboardWithEnrollment | null;
   games: PublicSeasonGameSummary[];
+  /** Cursor for fetching additional season games beyond the default 24-game bundle page; omitted on legacy snapshots. */
+  gamesNextCursor?: string | null;
   championships: PublicChampionshipSnapshot[];
   publicQueue: PublicQueueSnapshot;
 }
@@ -921,6 +939,7 @@ export async function buildPublicSeasonBundleSnapshot(
         selectedSlug: null,
         dashboard: null,
         games: [],
+        gamesNextCursor: null,
         championships: [],
         publicQueue,
       },
@@ -954,6 +973,7 @@ export async function buildPublicSeasonBundleSnapshot(
       selectedSlug: selected.slug,
       dashboard: dashboard ? { ...dashboard, enrollment } : null,
       games: gamesResult?.games ?? [],
+      gamesNextCursor: gamesResult?.nextCursor ?? null,
       championships,
       publicQueue,
     },
@@ -1159,7 +1179,7 @@ function applyFreshSeasonBundleClock(
   };
 }
 
-function isSeasonBundleExpiredByAdmissionBoundary(
+export function isSeasonBundleExpiredByAdmissionBoundary(
   snapshot: PublicSeasonBundleSnapshot,
   nowMs: number,
 ): boolean {
@@ -1246,6 +1266,11 @@ function isSeasonBundleSnapshot(value: unknown): value is PublicSeasonBundleSnap
     && Array.isArray(record.seasons)
     && Array.isArray(record.games)
     && record.games.every((game) => isOrdinaryGameKind(game?.gameKind))
+    && (
+      record.gamesNextCursor === undefined
+      || record.gamesNextCursor === null
+      || typeof record.gamesNextCursor === "string"
+    )
     && Array.isArray(record.championships)
     && Boolean(record.publicQueue && typeof record.publicQueue === "object")
   );
@@ -1325,12 +1350,19 @@ export async function readPublicPostgameTrailersSnapshot(
   };
 }
 
+export async function tryReadPublicSeasonsIndexFromStore(
+  options: Pick<ReadProjectionOptions, "store"> = {},
+): Promise<PublicSeasonsIndexSnapshot | null> {
+  const store = options.store ?? activePublicProjectionStore();
+  return tryStoreGetJson(store, PROJECTION_KEYS.seasonsIndex, isSeasonsIndexSnapshot);
+}
+
 export async function readPublicSeasonsIndexSnapshot(
   db: DrizzleDB,
   options: ReadProjectionOptions = {},
 ): Promise<ProjectionReadResult<PublicSeasonsIndexSnapshot>> {
   const store = options.store ?? activePublicProjectionStore();
-  const cached = await tryStoreGetJson(store, PROJECTION_KEYS.seasonsIndex, isSeasonsIndexSnapshot);
+  const cached = await tryReadPublicSeasonsIndexFromStore({ store });
   if (cached) {
     const body = JSON.stringify(cached);
     return {
@@ -1741,6 +1773,14 @@ export async function readPublicGamesCatalogProjection(
   return readGamesCatalogFromStore(db, { ...options, store });
 }
 
+export async function tryReadPublicGamesCatalogProjectionZeroDb(
+  options: Pick<ReadProjectionOptions, "store" | "now"> = {},
+): Promise<PublicGamesCatalogSnapshot | null> {
+  const store = options.store ?? activePublicProjectionStore();
+  const nowMs = (options.now?.() ?? new Date()).getTime();
+  return tryReadPublicGamesCatalogFromStore(store, nowMs);
+}
+
 export async function readPublicGamesPageProjection(
   db: DrizzleDB,
   searchParams: URLSearchParams,
@@ -1789,6 +1829,13 @@ export async function readPublicInviteRequiredProjection(
 ) {
   const store = options.store ?? activePublicProjectionStore();
   return readInviteRequiredFromStore(db, { ...options, store });
+}
+
+export async function readOccupiedAgentNamesProjectionZeroDb(
+  options: Pick<ReadProjectionOptions, "store"> = {},
+): Promise<string[] | null> {
+  const store = options.store ?? activePublicProjectionStore();
+  return readOccupiedAgentNamesSnapshotZeroDb(store);
 }
 
 export async function readPublicShareLinkProjection(
@@ -1840,6 +1887,40 @@ export async function mergeCompletedGameViewMapProjection<V>(
 ): Promise<boolean> {
   const store = options.store ?? activePublicProjectionStore();
   return mergeCompletedGameViewMapToStore(db, store, game, view, mergeEntries, options.now?.() ?? new Date());
+}
+
+export async function readPublicNonCompletedGameEntryProjection(
+  idOrSlug: string,
+  options: Pick<ReadProjectionOptions, "store"> = {},
+): Promise<PublicGameEntryMetadataSnapshot | null> {
+  const store = options.store ?? activePublicProjectionStore();
+  return readPublicNonCompletedGameEntryFromStore(store, idOrSlug);
+}
+
+export async function readPublicNonCompletedGameViewProjection<T>(
+  idOrSlug: string,
+  view: PublicNonCompletedGameViewName,
+  options: Pick<ReadProjectionOptions, "store"> = {},
+): Promise<PublicNonCompletedGameViewEnvelope<T> | null> {
+  const store = options.store ?? activePublicProjectionStore();
+  return readPublicNonCompletedGameViewFromStore<T>(store, idOrSlug, view);
+}
+
+export async function buildAndWritePublicNonCompletedGameViewProjection<T>(
+  db: DrizzleDB,
+  game: typeof schema.games.$inferSelect,
+  view: PublicNonCompletedGameViewName,
+  build: (
+    tx: DrizzleDB,
+    freshGame: typeof schema.games.$inferSelect,
+  ) => Promise<{ payload: T; shouldCache?: boolean }>,
+  options: Pick<ReadProjectionOptions, "store" | "now"> & { onWritten?: () => void } = {},
+): Promise<T> {
+  const store = options.store ?? activePublicProjectionStore();
+  return buildAndWritePublicNonCompletedGameViewToStore(db, store, game, view, build, {
+    now: options.now?.() ?? new Date(),
+    onWritten: options.onWritten,
+  });
 }
 
 export async function readPublicNonCompletedCardPortraitsProjection<T>(
@@ -2070,6 +2151,15 @@ export async function readPublicPlayerProfileSnapshot(
   });
 }
 
+export async function tryReadPublicPlayerProfileProjectionZeroDb(
+  identifier: string,
+  gameKind: ParticipationFilter = "all",
+  options: Pick<ReadProjectionOptions, "store"> = {},
+) {
+  const store = options.store ?? activePublicProjectionStore();
+  return tryReadPublicPlayerProfileFromStore(store, identifier, gameKind);
+}
+
 export async function readPublicPlayerHistoryPageSnapshot(
   db: DrizzleDB,
   identifier: string,
@@ -2115,6 +2205,8 @@ export type PublicProjectionTransition =
       seasonId?: string | null;
       /** Optional completed-game views to invalidate and re-warm in place without purging immutable replay views. */
       views?: readonly CompletedGameViewName[];
+      /** When true on a full-game invalidation of a completed public game (e.g. postgame audio ready), re-warm all completed views while Aurora is already awake. */
+      rewarmCompleted?: boolean;
     }
   | { kind: "game_completed"; gameId?: string | null; gameSlug?: string | null; seasonId?: string | null }
   | { kind: "game_hidden"; gameId?: string | null; gameSlug?: string | null; seasonId?: string | null }
@@ -2141,7 +2233,11 @@ async function resolveGameContext(
       status: schema.games.status,
     })
     .from(schema.games)
-    .where(gameId ? eq(schema.games.id, gameId) : eq(schema.games.slug, gameSlug!))
+    .where(
+      gameId
+        ? or(eq(schema.games.id, gameId), eq(schema.games.slug, gameId))
+        : eq(schema.games.slug, gameSlug!),
+    )
     .limit(1);
   return {
     id: row?.id ?? gameId ?? null,
@@ -2351,15 +2447,49 @@ export async function refreshPublicProjectionsForTransition(
             ? seasons.find((season) => season.slug === transition.seasonSlug)?.id ?? null
             : null);
         if (targetSeasonId) {
-          const participants = await resolveSeasonProfileParticipants(db, targetSeasonId);
+          const [participants, idleSeasonGames] = await Promise.all([
+            resolveSeasonProfileParticipants(db, targetSeasonId),
+            db
+              .select({ id: schema.games.id, slug: schema.games.slug })
+              .from(schema.games)
+              .where(
+                and(
+                  eq(schema.games.seasonId, targetSeasonId),
+                  inArray(schema.games.status, ["waiting", "cancelled"]),
+                ),
+              ),
+          ]);
+          await refreshProfileSet(participants.agentIds, participants.userIds);
+          deletedKeys.push(
+            ...(await purgePublicNonCompletedGameViewsForGames(db, store, idleSeasonGames)),
+          );
+        }
+      } else if (transition.kind === "championship_changed") {
+        const [matchGames, attemptGames] = await Promise.all([
+          db
+            .selectDistinct({ id: schema.games.id, slug: schema.games.slug })
+            .from(schema.championshipMatches)
+            .innerJoin(schema.games, eq(schema.championshipMatches.gameId, schema.games.id))
+            .where(inArray(schema.games.status, ["waiting", "cancelled"])),
+          db
+            .selectDistinct({ id: schema.games.id, slug: schema.games.slug })
+            .from(schema.championshipMatchAttempts)
+            .innerJoin(schema.games, eq(schema.championshipMatchAttempts.gameId, schema.games.id))
+            .where(inArray(schema.games.status, ["waiting", "cancelled"])),
+        ]);
+        deletedKeys.push(
+          ...(await purgePublicNonCompletedGameViewsForGames(db, store, [
+            ...matchGames,
+            ...attemptGames,
+          ])),
+        );
+        if (transition.eventId) {
+          const participants = await resolveChampionshipAwardProfileParticipants(
+            db,
+            transition.eventId,
+          );
           await refreshProfileSet(participants.agentIds, participants.userIds);
         }
-      } else if (transition.kind === "championship_changed" && transition.eventId) {
-        const participants = await resolveChampionshipAwardProfileParticipants(
-          db,
-          transition.eventId,
-        );
-        await refreshProfileSet(participants.agentIds, participants.userIds);
       }
       break;
     }
@@ -2403,7 +2533,7 @@ export async function refreshPublicProjectionsForTransition(
           ? [...new Set(transition.views)]
           : null;
       const warmPlan: {
-        mode: "none" | "full" | "targeted";
+        mode: "none" | "full" | "targeted" | "idle";
         views: CompletedGameViewName[];
         gameId: string | null;
       } = { mode: "none", views: [], gameId: null };
@@ -2495,7 +2625,10 @@ export async function refreshPublicProjectionsForTransition(
                   gameSlug: builtEntry.snapshot.slug,
                 })),
               );
-              if (transition.kind === "game_completed") {
+              if (
+                transition.kind === "game_completed"
+                || (transition.kind === "game_changed" && transition.rewarmCompleted === true)
+              ) {
                 warmPlan.mode = "full";
                 warmPlan.gameId = builtEntry.gameRow.id;
               }
@@ -2523,9 +2656,11 @@ export async function refreshPublicProjectionsForTransition(
               ...(await purgePublicNonCompletedGameProjections(store, {
                 gameId: builtEntry.gameRow.id,
                 gameSlug: builtEntry.snapshot.slug,
-                portraitsOnly: true,
+                viewsOnly: true,
               })),
             );
+            warmPlan.mode = "idle";
+            warmPlan.gameId = builtEntry.gameRow.id;
           } else {
             deletedKeys.push(
               ...(await purgeCompletedGameViewProjections(store, {
@@ -2607,31 +2742,52 @@ export async function refreshPublicProjectionsForTransition(
           .from(schema.games)
           .where(eq(schema.games.id, warmPlan.gameId))
           .limit(1);
-        if (
-          fullGame
-          && isViewerGame(fullGame)
-          && fullGame.status === "completed"
-          && !fullGame.hiddenAt
-          && storedGameVisibility(fullGame.config) === "public"
-        ) {
-          const {
-            warmCompletedGameProjections,
-            warmTargetedCompletedGameViews,
-          } = await import("./completed-game-projection-warmer.js");
-          if (warmPlan.mode === "full") {
-            await warmCompletedGameProjections(db, fullGame, {
+        if (fullGame && isViewerGame(fullGame)) {
+          if (
+            warmPlan.mode === "idle"
+            && isCacheableIdlePublicNonCompletedGame(fullGame)
+          ) {
+            const { warmIdlePublicNonCompletedGameProjections } = await import(
+              "./completed-game-projection-warmer.js"
+            );
+            const warmedIdle = await warmIdlePublicNonCompletedGameProjections(db, fullGame, {
               store,
               skipEntryWrite: true,
+              skipCardPortraits: true,
               bestEffort: true,
             });
-          } else if (warmPlan.mode === "targeted" && warmPlan.views.length > 0) {
-            const warmedKeys = await warmTargetedCompletedGameViews(
-              db,
-              fullGame,
-              warmPlan.views,
-              { store, bestEffort: true },
-            );
-            updatedKeys.push(...warmedKeys);
+            if (warmedIdle.viewWritten && isValidProjectionSlug(fullGame.slug)) {
+              updatedKeys.push(
+                PROJECTION_KEYS.publicNonCompletedGameView(
+                  fullGame.slug,
+                  fullGame.gameKind === "werewolf" ? "werewolf-lobby" : "detail",
+                ),
+              );
+            }
+          } else if (
+            fullGame.status === "completed"
+            && !fullGame.hiddenAt
+            && storedGameVisibility(fullGame.config) === "public"
+          ) {
+            const {
+              warmCompletedGameProjections,
+              warmTargetedCompletedGameViews,
+            } = await import("./completed-game-projection-warmer.js");
+            if (warmPlan.mode === "full") {
+              await warmCompletedGameProjections(db, fullGame, {
+                store,
+                skipEntryWrite: true,
+                bestEffort: true,
+              });
+            } else if (warmPlan.mode === "targeted" && warmPlan.views.length > 0) {
+              const warmedKeys = await warmTargetedCompletedGameViews(
+                db,
+                fullGame,
+                warmPlan.views,
+                { store, bestEffort: true },
+              );
+              updatedKeys.push(...warmedKeys);
+            }
           }
         }
       }
@@ -2644,6 +2800,11 @@ export async function refreshPublicProjectionsForTransition(
       recordCounts(
         await refreshAgentProfileProjection(db, store, transition.agentId, now, { purgeFirst }),
       );
+      if (transition.kind === "agent_profile_updated") {
+        if (await refreshOccupiedAgentNamesSnapshot(db, store, now)) {
+          updatedKeys.push(GAME_PROJECTION_KEYS.occupiedAgentNames);
+        }
+      }
       deletedKeys.push(
         ...(await purgeCompletedGameIdentityViewsForAgents(db, store, [transition.agentId])),
       );
@@ -2801,6 +2962,9 @@ function serializeTransitionPayload(
     ...("views" in transition && Array.isArray(transition.views) && transition.views.length > 0
       ? { views: [...transition.views] }
       : {}),
+    ...("rewarmCompleted" in transition && transition.rewarmCompleted === true
+      ? { rewarmCompleted: true }
+      : {}),
   };
 }
 
@@ -2848,6 +3012,17 @@ async function invalidateStaleKeysAfterFailure(
         views: targetedViews,
         bestEffort: true,
       });
+      if (
+        includeEpisodeMetadata
+        || targetedViews.includes("detail")
+        || targetedViews.includes("werewolf-lobby")
+      ) {
+        await purgePublicNonCompletedGameProjections(store, {
+          gameId: transition.gameId,
+          gameSlug: transition.gameSlug,
+          bestEffort: true,
+        });
+      }
       if (targetedViews.includes("media") || includeEpisodeMetadata) {
         keys.add(PROJECTION_KEYS.postgameTrailersIndex);
       }
@@ -2857,6 +3032,14 @@ async function invalidateStaleKeysAfterFailure(
         keys.add(PROJECTION_KEYS.gamesRecentlyFinished);
       }
     } else {
+      if (transition.rewarmCompleted) {
+        await purgeCompletedGameViewProjections(store, {
+          gameId: transition.gameId,
+          gameSlug: transition.gameSlug,
+          includeEntry: false,
+          bestEffort: true,
+        });
+      }
       await purgePublicNonCompletedGameProjections(store, {
         gameId: transition.gameId,
         gameSlug: transition.gameSlug,
@@ -2887,7 +3070,26 @@ async function invalidateStaleKeysAfterFailure(
             views: targetedViews,
             bestEffort: true,
           });
+          if (
+            includeEpisodeMetadata
+            || targetedViews.includes("detail")
+            || targetedViews.includes("werewolf-lobby")
+          ) {
+            await purgePublicNonCompletedGameProjections(store, {
+              gameId: gameCtx.id,
+              gameSlug: gameCtx.slug,
+              bestEffort: true,
+            });
+          }
         } else {
+          if (transition.rewarmCompleted || gameCtx.status === "completed") {
+            await purgeCompletedGameViewProjections(store, {
+              gameId: gameCtx.id,
+              gameSlug: gameCtx.slug,
+              includeEntry: false,
+              bestEffort: true,
+            });
+          }
           await purgePublicNonCompletedGameProjections(store, {
             gameId: gameCtx.id,
             gameSlug: gameCtx.slug,

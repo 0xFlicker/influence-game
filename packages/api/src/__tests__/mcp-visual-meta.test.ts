@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import type { ProductionMoment } from "@influence/engine/production-moments";
+import type { EditorialSource } from "../services/production-editorial-source.js";
+import { buildMomentDisplayMeta } from "../services/production-editorial.js";
 import type { DrizzleDB } from "../db/index.js";
 import {
   computeProjectionEtag,
@@ -303,5 +306,300 @@ describe("MCP _meta.houseVisuals projection-first resolution", () => {
       { store, db: createFailOnAccessDb() },
     );
     expect(out).toBeNull();
+  });
+
+  test("resolves legacy Linode public asset URLs to configured AWS delivery origin", async () => {
+    const envKeys = [
+      "HOUSE_OBJECT_STORAGE_PROVIDER",
+      "HOUSE_OBJECT_STORAGE_REGION",
+      "HOUSE_PUBLIC_BUCKET",
+      "HOUSE_DATA_BUCKET",
+      "HOUSE_EVIDENCE_BUCKET",
+      "HOUSE_PUBLIC_BASE_URL",
+      "HOUSE_LEGACY_PUBLIC_BASE_URLS",
+    ] as const;
+    const saved = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+    const cropKey = `pfp/crops/${"a".repeat(64)}.webp`;
+    const legacyVirtual = `https://influence-assets-prd.us-iad-10.linodeobjects.com/${cropKey}`;
+    const legacyPath = "https://us-iad-10.linodeobjects.com/influence-assets-prd/characters/finn.webp";
+    const expectedVirtual = `https://assets.thehouse.game/${cropKey}`;
+    const expectedPath = "https://assets.thehouse.game/characters/finn.webp";
+    Object.assign(process.env, {
+      HOUSE_OBJECT_STORAGE_PROVIDER: "aws",
+      HOUSE_OBJECT_STORAGE_REGION: "us-west-1",
+      HOUSE_PUBLIC_BUCKET: "house-test-public",
+      HOUSE_DATA_BUCKET: "house-test-data",
+      HOUSE_EVIDENCE_BUCKET: "house-test-evidence",
+      HOUSE_PUBLIC_BASE_URL: "https://assets.thehouse.game",
+      HOUSE_LEGACY_PUBLIC_BASE_URLS: "https://influence-assets-prd.us-iad-10.linodeobjects.com,https://us-iad-10.linodeobjects.com/influence-assets-prd",
+    });
+    try {
+      const store = createMemoryStore({
+        [GAME_PROJECTION_KEYS.completedGameView("legacy-match", "episode")]: completedEnvelope(
+          "g-legacy-1",
+          "legacy-match",
+          "influence",
+          "episode",
+          {
+            coverUrl: legacyPath,
+            cast: [{ id: "p1", name: "Finn", avatarUrl: legacyVirtual }],
+          },
+        ),
+        [GAME_PROJECTION_KEYS.completedGameView("legacy-match", "detail")]: completedEnvelope(
+          "g-legacy-1",
+          "legacy-match",
+          "influence",
+          "detail",
+          {
+            players: [
+              { id: "p1", name: "Finn", avatarUrl: legacyVirtual },
+              { id: "p2", name: "Versioned", avatarUrl: `${legacyVirtual}?versionId=retained-v1` },
+            ],
+          },
+        ),
+        [PROFILE_PROJECTION_KEYS.agentProfileById("agent-legacy")]: {
+          schemaVersion: 1,
+          profile: { name: "Finn", avatarUrl: legacyVirtual, fullBodyImageUrl: legacyPath },
+        },
+      });
+
+      const visuals = await resolveGameVisuals("legacy-match", {
+        store,
+        db: createFailOnAccessDb(),
+      });
+      expect(visuals?.backdropUrl).toBe(expectedPath);
+      expect(visuals?.players?.p1?.avatarUrl).toBe(expectedVirtual);
+      expect(visuals?.players?.p2?.avatarUrl).toBeUndefined();
+
+      const standings = await resolveSeasonStandingsVisuals(
+        {
+          season: { slug: "season-0", name: "Season 0" },
+          agentStandings: [{ rank: 1, agentProfileId: "agent-legacy", agentName: "Finn" }],
+        },
+        { store },
+      );
+      expect(standings?.players?.["agent-legacy"]?.avatarUrl).toBe(expectedVirtual);
+      expect(standings?.players?.["agent-legacy"]?.fullBodyUrl).toBe(expectedPath);
+    } finally {
+      for (const key of envKeys) {
+        if (saved[key] === undefined) delete process.env[key];
+        else process.env[key] = saved[key];
+      }
+    }
+  });
+
+  test("resolveToolHouseVisuals short-circuits rejected producer tool payloads with zero DB calls", async () => {
+    const store = createMemoryStore({});
+    const out = await resolveToolHouseVisuals(
+      "list_production_scenes",
+      { gameIdOrSlug: "g-1", audience: "public" },
+      { status: "rejected", code: "forbidden", message: "Current producer access required." },
+      { store, db: createFailOnAccessDb() },
+    );
+    expect(out).toBeNull();
+  });
+
+  test("buildMomentDisplayMeta derives staged canonical summaries for jury tiebreaks, Two Names, and Save-or-Exit (F-007..F-009)", () => {
+    const players = [
+      { id: "p-sage", name: "Sage" },
+      { id: "p-rex", name: "Rex" },
+      { id: "p-finn", name: "Finn" },
+      { id: "p-nyx", name: "Nyx" },
+    ];
+    const makeSource = (frames: Array<{ sequence: number; viewerDecisionEvent: unknown }>): EditorialSource =>
+      ({
+        game: { players },
+        frames,
+        messages: [],
+        acceptedThoughts: [],
+        snapshot: { projectionVersion: 12 },
+        catalog: { gameId: "g-1", gameKind: "influence", audience: "public", moments: [] },
+      }) as unknown as EditorialSource;
+
+    const makeMoment = (
+      eventSequence: number,
+      presentation: Extract<ProductionMoment["part"], { kind: "influence-presentation" }>["presentation"],
+      kind: ProductionMoment["kind"],
+    ): ProductionMoment => ({
+      id: `m-${eventSequence}-${presentation.kind}`,
+      sourceKey: `sk-${eventSequence}`,
+      source: { kind: "influence-event", eventSequence },
+      part: { kind: "influence-presentation", presentation },
+      kind,
+      order: { anchor: eventSequence, offset: 0 },
+      semanticOrder: 0,
+      defaultIncluded: true,
+    });
+
+    // F-007: Jury tiebreak tally uses juryTiebreakerVotes, ordinary tally uses votes
+    const jurySource = makeSource([
+      {
+        sequence: 50,
+        viewerDecisionEvent: {
+          sequence: 50,
+          timestamp: "2026-12-20T00:00:00Z",
+          round: 5,
+          phase: "COUNCIL",
+          type: "endgame.elimination_resolved",
+          payload: {
+            stage: "tribunal",
+            votes: { "p-sage": "p-rex", "p-nyx": "p-finn" },
+            juryTiebreakerVotes: { "p-j1": "p-rex", "p-j2": "p-rex", "p-j3": "p-finn" },
+            eliminatedId: "p-rex",
+          },
+        },
+      },
+    ]);
+    const ordinaryTally = buildMomentDisplayMeta(
+      jurySource,
+      makeMoment(50, { kind: "ballot_tally", purpose: "eliminate", juryTiebreaker: false, revote: false }, "tally"),
+      null,
+    );
+    const juryTally = buildMomentDisplayMeta(
+      jurySource,
+      makeMoment(50, { kind: "ballot_tally", purpose: "eliminate", juryTiebreaker: true, revote: false }, "tally"),
+      null,
+    );
+    const juryElim = buildMomentDisplayMeta(
+      jurySource,
+      makeMoment(50, { kind: "endgame_elimination" }, "outcome"),
+      null,
+    );
+    expect(ordinaryTally.summary).toBe("Tribunal tally: Rex 1, Finn 1");
+    expect(juryTally.summary).toBe("Tribunal jury tiebreak tally: Rex 2, Finn 1");
+    expect(juryElim.summary).toBe("Tribunal: Rex eliminated (Rex 2, Finn 1)");
+
+    // F-008: Format resolved uses typed aggregate and separates tally/tiebreak/deciding/elimination reveals
+    const formatSource = makeSource([
+      {
+        sequence: 30,
+        viewerDecisionEvent: {
+          sequence: 30,
+          timestamp: "2026-12-20T00:00:00Z",
+          round: 2,
+          phase: "VOTE",
+          type: "format.resolved",
+          payload: {
+            formatId: "save_or_exit",
+            empoweredId: "p-sage",
+            eliminatedId: "p-rex",
+            resolutionKind: "clear",
+            tiedPlayerIds: ["p-rex", "p-finn"],
+            tiebreakerId: "p-sage",
+            aggregate: {
+              capability: "sealed_polarity",
+              nets: { "p-rex": -2, "p-finn": -2 },
+              savesReceived: { "p-rex": 1, "p-finn": 0 },
+              eliminateReceived: { "p-rex": 3, "p-finn": 2 },
+            },
+          },
+        },
+      },
+    ]);
+    const polarityAgg = buildMomentDisplayMeta(
+      formatSource,
+      makeMoment(30, { kind: "format_aggregate" }, "tally"),
+      null,
+    );
+    const polarityTie = buildMomentDisplayMeta(
+      formatSource,
+      makeMoment(30, { kind: "format_tiebreak" }, "action"),
+      null,
+    );
+    const polarityElim = buildMomentDisplayMeta(
+      formatSource,
+      makeMoment(30, { kind: "format_elimination" }, "outcome"),
+      null,
+    );
+    expect(polarityAgg.summary).toContain("Save Or Exit tie: Rex & Finn");
+    expect(polarityAgg.summary).toContain("Rex -2 (+1/-3)");
+    expect(polarityAgg.summary).not.toContain("eliminated");
+    expect(polarityTie.summary).toBe("Sage breaks tie between Rex & Finn");
+    expect(polarityElim.summary).toContain("Save Or Exit: Rex eliminated");
+
+    // F-009: Two Names setup discloses progressively per presentation kind
+    const twoNamesSource = makeSource([
+      {
+        sequence: 20,
+        viewerDecisionEvent: {
+          sequence: 20,
+          timestamp: "2026-12-20T00:00:00Z",
+          round: 1,
+          phase: "POWER",
+          type: "format.two_names_setup",
+          payload: {
+            empoweredId: "p-sage",
+            initialNomineeIds: ["p-rex", "p-finn"],
+            overrideHolderId: "p-nyx",
+          },
+        },
+      },
+    ]);
+    const intro = buildMomentDisplayMeta(
+      twoNamesSource,
+      makeMoment(20, { kind: "two_names_empowered_intro" }, "scene"),
+      null,
+    );
+    const initial = buildMomentDisplayMeta(
+      twoNamesSource,
+      makeMoment(20, { kind: "two_names_initial_names" }, "outcome"),
+      null,
+    );
+    const draw = buildMomentDisplayMeta(
+      twoNamesSource,
+      makeMoment(20, { kind: "two_names_override_draw" }, "outcome"),
+      null,
+    );
+    expect(intro.summary).toBe("Sage introduces Two Names");
+    expect(intro.summary).not.toContain("Rex");
+    expect(intro.summary).not.toContain("Nyx");
+    expect(initial.summary).toBe("Sage nominated Rex & Finn");
+    expect(initial.summary).not.toContain("Nyx");
+    expect(draw.summary).toBe("Nyx drew the override");
+
+    // F-012: Textless individual ballots must never leak downstream tally/elimination/winner outcomes
+    const ballotEndgame = buildMomentDisplayMeta(
+      jurySource,
+      makeMoment(50, { kind: "endgame_ballot", voterId: "p-sage", juryTiebreaker: false }, "ballot"),
+      null,
+    );
+    const ballotFormat = buildMomentDisplayMeta(
+      formatSource,
+      makeMoment(30, { kind: "format_roll_call", voterId: "p-sage" }, "ballot"),
+      null,
+    );
+    expect(ballotEndgame.summary).toBeUndefined();
+    expect(ballotFormat.summary).toBeUndefined();
+
+    // F-016: Empower revote ballot_tally must not prematurely disclose the empowered winner
+    const revoteSource = makeSource([
+      {
+        sequence: 18,
+        viewerDecisionEvent: {
+          sequence: 18,
+          timestamp: "2026-12-20T00:00:00Z",
+          round: 1,
+          phase: "VOTE",
+          type: "vote.empowered_set",
+          payload: {
+            empowered: "p-sage",
+            method: "revote",
+          },
+        },
+      },
+    ]);
+    const revoteTally = buildMomentDisplayMeta(
+      revoteSource,
+      makeMoment(18, { kind: "ballot_tally", purpose: "empower", juryTiebreaker: false, revote: true }, "tally"),
+      null,
+    );
+    const revoteResult = buildMomentDisplayMeta(
+      revoteSource,
+      makeMoment(18, { kind: "empowered_tally" }, "outcome"),
+      null,
+    );
+    expect(revoteTally.summary).toBe("Empower revote tally");
+    expect(revoteTally.summary).not.toContain("Sage");
+    expect(revoteResult.summary).toBe("Sage empowered (Revote)");
   });
 });

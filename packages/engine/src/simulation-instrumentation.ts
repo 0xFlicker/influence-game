@@ -38,7 +38,8 @@ export interface SimulatorArgsSnapshot {
     reasoningPolicy?: string;
     maxCallsPerGame?: number;
   }>;
-  variant: string;
+  /** @deprecated Historical batch metadata label retained for reading old simulation artifacts. */
+  variant?: string;
   /** Whole-game timeout ms, or null when none was requested. */
   gameTimeoutMs: number | null;
   llmTimeoutMs: number;
@@ -59,7 +60,8 @@ export interface GitMetadata {
 }
 
 export interface SimulationRunMetadata {
-  variant: string;
+  /** @deprecated Historical batch metadata label retained for reading old simulation artifacts. */
+  variant?: string;
   timestamp: string;
   command: string;
   cwd: string;

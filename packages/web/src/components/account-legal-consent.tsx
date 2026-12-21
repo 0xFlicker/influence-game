@@ -12,7 +12,7 @@ export function AccountLegalConsent({
 }) {
   return (
     <label
-      className="flex items-start gap-3 text-sm text-text-secondary"
+      className="flex items-start gap-2.5 text-[13px] leading-[1.4] text-white/75"
       data-terms-version={PRESENTED_LEGAL_ACCEPTANCE.termsVersion}
       data-privacy-version={PRESENTED_LEGAL_ACCEPTANCE.privacyVersion}
     >
@@ -22,7 +22,7 @@ export function AccountLegalConsent({
         checked={checked}
         disabled={disabled}
         onChange={(event) => onChange(event.target.checked)}
-        className="mt-1 h-4 w-4 shrink-0 accent-accent"
+        className="mt-0.5 h-4 w-4 shrink-0 accent-accent"
       />
       <span>
         I agree to the{" "}

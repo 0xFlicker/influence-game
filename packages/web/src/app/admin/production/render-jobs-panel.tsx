@@ -10,7 +10,7 @@ export function RenderJobsPanel({gameId}:{gameId:string}) {
   const url=`/api/admin/renders/jobs?gameId=${encodeURIComponent(gameId)}`;
   const [denied]=useAdminValue("access-denied:/api/admin/renders",false);
   const jobs=useQuery({queryKey:["admin",session.scope,url],enabled:!denied,queryFn:({signal})=>session.read<{jobs:Job[]}>(url,signal),
-    refetchInterval:query=>query.state.data?.jobs.some(job=>!["succeeded","failed","cancelled"].includes(job.state))?15000:false,
+    refetchInterval:query=>query.state.error?false:query.state.data?.jobs.some(job=>!["succeeded","failed","cancelled"].includes(job.state))?15000:false,
     refetchIntervalInBackground:false});
   if(denied)return <p role="alert">Current producer access is required to view render jobs. <button onClick={()=>void jobs.refetch()}>Check access again</button></p>;
   return <section aria-label="Render jobs"><h3>Render jobs</h3>

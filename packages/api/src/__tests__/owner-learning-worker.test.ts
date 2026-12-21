@@ -25,6 +25,7 @@ import {
   startOwnerLearningFailureReconciliationLoop,
 } from "../services/owner-learning-worker.js";
 import {
+  createOwnerLearningOpenAIProvider,
   OwnerLearningAttemptPersistenceError,
   OwnerLearningProviderError,
   type OwnerLearningProvider,
@@ -4458,6 +4459,243 @@ describe("owner learning worker durability", () => {
     const [link] = await db.select().from(schema.agentLearningReviewGames)
       .where(eq(schema.agentLearningReviewGames.reviewId, started.reviewId!));
     expect(link?.gameEvidenceId).not.toBeNull();
+  });
+
+  test("PR #593 F-003: cancellation during dispatch-intent persistence leaves unsent call automatically reclaimable via runClaimedOwnerLearningReview without consuming an attempt or owner retry", async () => {
+    const db = await setupTestDB();
+    const fixture = await insertPlayedOwnerLearningAgent(db);
+    const reviewId = await startFixtureOwnerLearningReview(db, fixture);
+    let clockMs = Date.parse("2026-08-04T03:00:00.000Z");
+
+    // Part A: graceful cancellation under active lease through runClaimedOwnerLearningReview
+    const firstClaim = await claimOwnerLearningReview(db, {
+      targetReviewId: reviewId,
+      now: new Date(clockMs),
+    });
+    expect(firstClaim).not.toBeNull();
+
+    const controller = new AbortController();
+    let markIntentEntered!: () => void;
+    const intentEntered = new Promise<void>((resolve) => { markIntentEntered = resolve; });
+    let releaseIntentWrite!: () => void;
+    const intentWriteGate = new Promise<void>((resolve) => { releaseIntentWrite = resolve; });
+    let rawFetchCalls = 0;
+    let firstInvokeError: unknown;
+
+    const realProvider = createOwnerLearningOpenAIProvider({
+      apiKey: "sk-test-worker-cancel-intent",
+      fetch: async () => {
+        rawFetchCalls += 1;
+        return new Response("{}", { status: 200 });
+      },
+      wait: async () => undefined,
+      now: () => new Date(clockMs += 100),
+    });
+
+    const projector = async (_db: unknown, selection: Parameters<typeof fakeOwnerLearningProjection>[0]) =>
+      fakeOwnerLearningProjection(selection, new Map([[fixture.gameId, fixture.gameEvidenceId]]));
+
+    const firstRunPromise = runClaimedOwnerLearningReview(db, firstClaim!, {
+      projector,
+      signal: controller.signal,
+      provider: {
+        async invoke(request) {
+          try {
+            return await realProvider.invoke({
+              ...request,
+              observer: {
+                async onDispatchIntent(event) {
+                  await request.observer.onDispatchIntent(event);
+                  markIntentEntered();
+                  await intentWriteGate;
+                },
+                onTerminalOutcome: (event) => request.observer.onTerminalOutcome(event),
+              },
+            });
+          } catch (error) {
+            firstInvokeError = error;
+            throw error;
+          }
+        },
+      },
+      now: () => new Date(clockMs += 100),
+    });
+
+    const abortReason = new Error("SIGTERM during dispatch intent persistence");
+    await Promise.race([
+      intentEntered,
+      firstRunPromise.then((res) => {
+        throw new Error(`firstRunPromise exited early (${res}) before onDispatchIntent`);
+      }),
+    ]);
+    controller.abort(abortReason);
+    releaseIntentWrite();
+    const firstCompleted = await firstRunPromise;
+    expect(firstCompleted).toBe(false);
+    expect(rawFetchCalls).toBe(0);
+    expect(firstInvokeError).toBeDefined();
+    expect(firstInvokeError).not.toBeInstanceOf(OwnerLearningProviderError);
+    expect(
+      firstInvokeError instanceof Error
+      && (firstInvokeError.name === "AbortError" || firstInvokeError === abortReason || firstInvokeError.message.includes("aborted")),
+    ).toBe(true);
+
+    const [reviewAfterCancel] = await db.select().from(schema.agentLearningReviews)
+      .where(eq(schema.agentLearningReviews.id, reviewId));
+    expect(reviewAfterCancel?.analysisStatus).toBe("queued");
+    expect(reviewAfterCancel?.ownerRetryCount).toBe(0);
+    expect(reviewAfterCancel?.leaseTokenHash).toBeNull();
+
+    // Worker 2 automatically reclaims the queued review without any owner retry and reuses call #1
+    const secondClaim = await claimOwnerLearningReview(db, {
+      targetReviewId: reviewId,
+      now: new Date(clockMs += 1_000),
+    });
+    expect(secondClaim).not.toBeNull();
+
+    const observedResumes: Array<{ nextTransportOrdinal: number }> = [];
+    const secondCompleted = await runClaimedOwnerLearningReview(db, secondClaim!, {
+      projector,
+      provider: {
+        async invoke(request) {
+          observedResumes.push({ nextTransportOrdinal: request.resumeTransport.nextTransportOrdinal });
+          await request.observer.onDispatchIntent({
+            transportOrdinal: request.resumeTransport.nextTransportOrdinal,
+            attemptedTier: "auto",
+            dispatchedAtMs: clockMs += 100,
+          });
+          await request.observer.onTerminalOutcome({
+            transportOrdinal: request.resumeTransport.nextTransportOrdinal,
+            attemptedTier: "auto",
+            httpStatus: 200,
+            latencyMs: 80,
+            completedAtMs: clockMs += 80,
+          });
+          return successfulProviderTurn({
+            provisionalThemes: ["vote timing"],
+            selectedMomentHandles: [],
+            findings: [],
+            finalResult: {
+              diagnosis: "Recovered cleanly after pre-transmission cancellation.",
+              analysisTrack: "evidence_rich",
+              strategyHealthClassification: null,
+              scorecard: [{ dimension: "Social read", rating: "solid", summary: "Steady play." }],
+              strengths: [],
+              profileConflicts: [],
+              recommendations: [],
+              proposal: null,
+              noChange: { rationale: "Keep the standing strategy." },
+            },
+          });
+        },
+      },
+      now: () => new Date(clockMs += 100),
+    });
+    expect(secondCompleted).toBe(true);
+    expect(observedResumes).toEqual([{ nextTransportOrdinal: 2 }]);
+
+    const calls = await db.select().from(schema.agentLearningReviewCalls)
+      .where(eq(schema.agentLearningReviewCalls.reviewId, reviewId));
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.ordinal).toBe(1);
+    expect(calls[0]!.attemptOrdinal).toBe(1);
+    expect(calls[0]!.state).toBe("succeeded");
+    expect(calls[0]!.transportReceipts).toHaveLength(2);
+    expect(calls[0]!.transportReceipts[0]!.terminalHttpStatus).toBe(0);
+    expect(calls[0]!.transportReceipts[0]!.terminalOutcomeAt).not.toBeNull();
+    expect(calls[0]!.transportReceipts[1]!.terminalHttpStatus).toBe(200);
+    const [finalReview] = await db.select().from(schema.agentLearningReviews)
+      .where(eq(schema.agentLearningReviews.id, reviewId));
+    expect(finalReview?.ownerRetryCount).toBe(0);
+    expect(finalReview?.analysisStatus).toBe("no_change");
+
+    // Part B: cancellation BEFORE first onDispatchIntent (reserved call with zero receipts)
+    // also automatically requeues and reclaims without consuming an attempt or owner retry.
+    const db2 = await setupTestDB();
+    const fixture2 = await insertPlayedOwnerLearningAgent(db2);
+    const reviewId2 = await startFixtureOwnerLearningReview(db2, fixture2);
+    let clockMs2 = Date.parse("2026-08-04T04:00:00.000Z");
+    const projector2 = async (_db: unknown, selection: Parameters<typeof fakeOwnerLearningProjection>[0]) =>
+      fakeOwnerLearningProjection(selection, new Map([[fixture2.gameId, fixture2.gameEvidenceId]]));
+
+    const claimPre1 = (await claimOwnerLearningReview(db2, {
+      targetReviewId: reviewId2,
+      now: new Date(clockMs2),
+    }))!;
+    const preCtrl = new AbortController();
+    const preAbortReason = new Error("SIGTERM during WIF token acquisition");
+    let preDispatchIntents = 0;
+    const preRun1 = await runClaimedOwnerLearningReview(db2, claimPre1, {
+      projector: projector2,
+      signal: preCtrl.signal,
+      provider: {
+        async invoke(request) {
+          preCtrl.abort(preAbortReason);
+          // Simulate abort before onDispatchIntent ever runs (call stays reserved with 0 receipts).
+          if (request.signal?.aborted) throw request.signal.reason;
+          preDispatchIntents += 1;
+          throw new Error("should not reach dispatch");
+        },
+      },
+      now: () => new Date(clockMs2 += 100),
+    });
+    expect(preRun1).toBe(false);
+    expect(preDispatchIntents).toBe(0);
+
+    const [review2AfterCancel] = await db2.select().from(schema.agentLearningReviews)
+      .where(eq(schema.agentLearningReviews.id, reviewId2));
+    expect(review2AfterCancel?.analysisStatus).toBe("queued");
+    expect(review2AfterCancel?.ownerRetryCount).toBe(0);
+
+    const claimPre2 = (await claimOwnerLearningReview(db2, {
+      targetReviewId: reviewId2,
+      now: new Date(clockMs2 += 1_000),
+    }))!;
+    expect(claimPre2).not.toBeNull();
+    const preRun2 = await runClaimedOwnerLearningReview(db2, claimPre2, {
+      projector: projector2,
+      provider: {
+        async invoke(request) {
+          expect(request.resumeTransport.nextTransportOrdinal).toBe(1);
+          await request.observer.onDispatchIntent({
+            transportOrdinal: 1,
+            attemptedTier: "auto",
+            dispatchedAtMs: clockMs2 += 100,
+          });
+          await request.observer.onTerminalOutcome({
+            transportOrdinal: 1,
+            attemptedTier: "auto",
+            httpStatus: 200,
+            latencyMs: 50,
+            completedAtMs: clockMs2 += 50,
+          });
+          return successfulProviderTurn({
+            provisionalThemes: ["vote timing"],
+            selectedMomentHandles: [],
+            findings: [],
+            finalResult: {
+              diagnosis: "Recovered cleanly after pre-intent cancellation.",
+              analysisTrack: "evidence_rich",
+              strategyHealthClassification: null,
+              scorecard: [{ dimension: "Social read", rating: "solid", summary: "Steady play." }],
+              strengths: [],
+              profileConflicts: [],
+              recommendations: [],
+              proposal: null,
+              noChange: { rationale: "Keep the standing strategy." },
+            },
+          });
+        },
+      },
+      now: () => new Date(clockMs2 += 100),
+    });
+    expect(preRun2).toBe(true);
+    const calls2 = await db2.select().from(schema.agentLearningReviewCalls)
+      .where(eq(schema.agentLearningReviewCalls.reviewId, reviewId2));
+    expect(calls2).toHaveLength(1);
+    expect(calls2[0]!.ordinal).toBe(1);
+    expect(calls2[0]!.attemptOrdinal).toBe(1);
+    expect(calls2[0]!.state).toBe("succeeded");
   });
 });
 

@@ -58,7 +58,8 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   });
 
   const paths = [
-    "", "/games", "/games/public", "/games/free", "/seasons", "/rules", "/rules?game=werewolf",
+    "", "/games", "/games/public", "/games/free", "/seasons", "/season-1", "/season-1/create", "/season-1/ai",
+    "/rules", "/rules?game=werewolf",
     "/pricing", "/about", "/get-mcp", "/updates", "/terms", "/privacy",
     ...enabledGameKinds().map((kind) => `/games/type/${kind}`),
     ...getAllPosts().map((post) => `/updates/${encodeURIComponent(post.slug)}`),

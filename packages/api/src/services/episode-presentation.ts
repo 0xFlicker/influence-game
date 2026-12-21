@@ -3,6 +3,7 @@ import { ordinaryGameFilter } from "./game-visibility";
 import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import { schema, type DrizzleDB } from "../db/index.js";
+import { resolveOptionalPublicObjectDeliveryUrl } from "../lib/storage.js";
 import { actorProviderManifest, createLlmProviderRuntimesFromEnv, createExactStructuredOutputArtifact, executeModelInvocation, gameSafetyIdentifier, ProviderExecutionCoordinator, type ProviderExecutionHooks } from "@influence/engine";
 import { createApiProviderExecutionHooks } from "./provider-call-journal.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
@@ -10,6 +11,7 @@ import { getPublicPostgameMedia } from "./postgame-media.js";
 import { readViewerMedia } from "./visual-media-viewer.js";
 import { getPersistedGameEvents } from "./game-event-read-model.js";
 import { readWerewolfCastingPlayers } from "./werewolf-cast.js";
+import { readAgentTransparentArtwork } from "./agent-transparent-bodies.js";
 import { isImportedSyntheticPlayer } from "./public-player-identity.js";
 
 export interface EpisodeCopy { title: string; description: string }
@@ -37,7 +39,7 @@ async function readWerewolfEpisodeCast(db: Pick<DrizzleDB, "select">, games: Epi
     readWerewolfCastingPlayers(db, waitingIds),
   ]);
   const castByGame = new Map<string, EpisodeCast[]>([...casting].map(([id, players]) => [id, players.map(player => ({
-    id: player.id, name: player.name, avatarUrl: player.avatarUrl, personaKey: player.personaKey,
+    id: player.id, name: player.name, avatarUrl: resolveOptionalPublicObjectDeliveryUrl(player.avatarUrl), personaKey: player.personaKey,
   }))]));
   for (const [id, cast] of rows.map(({ gameId, event }) => {
     if (event.type !== "werewolf.started" || event.gameId !== gameId || event.sequence !== 1) throw new Error("Invalid frozen Werewolf cast");
@@ -54,19 +56,52 @@ const now = () => new Date().toISOString();
 /** Public opening identities only, independent of episode copy, scenes and outcomes. */
 export async function readEpisodeCast(db: Pick<DrizzleDB, "select">, games: EpisodeGame[]): Promise<Map<string, EpisodeCast[]>> {
   const influenceIds = games.filter(game => game.gameKind === "influence").map(game => game.id);
+  const waitingInfluenceIds = new Set(games.filter(game => game.gameKind === "influence" && game.status === "waiting").map(game => game.id));
   const [players, wolfCast] = await Promise.all([
-    influenceIds.length ? db.select({ id: schema.gamePlayers.id, gameId: schema.gamePlayers.gameId, persona: schema.gamePlayers.persona, profileAvatarUrl: schema.agentProfiles.avatarUrl, ownerWalletAddress: schema.users.walletAddress }).from(schema.gamePlayers)
+    influenceIds.length ? db.select({
+      id: schema.gamePlayers.id,
+      gameId: schema.gamePlayers.gameId,
+      agentProfileId: schema.gamePlayers.agentProfileId,
+      persona: schema.gamePlayers.persona,
+      profileAvatarUrl: schema.agentProfiles.avatarUrl,
+      profileFullBodyReferenceUrl: schema.agentProfiles.fullBodyReferenceUrl,
+      profileContentRevisionId: schema.agentProfiles.contentRevisionId,
+      profileHeadPosition: schema.agentProfiles.headPosition,
+      ownerWalletAddress: schema.users.walletAddress,
+    }).from(schema.gamePlayers)
       .leftJoin(schema.agentProfiles, eq(schema.gamePlayers.agentProfileId, schema.agentProfiles.id))
       .leftJoin(schema.users, eq(schema.agentProfiles.userId, schema.users.id))
       .where(inArray(schema.gamePlayers.gameId, influenceIds)).orderBy(asc(schema.gamePlayers.joinedAt), asc(schema.gamePlayers.id)) : Promise.resolve([]),
     readWerewolfEpisodeCast(db, games.filter(game => game.gameKind === "werewolf")),
   ]);
+  const waitingProfiles = [...new Map(
+    players
+      .filter(p => waitingInfluenceIds.has(p.gameId) && p.agentProfileId && !isImportedSyntheticPlayer(p.ownerWalletAddress))
+      .map(p => [p.agentProfileId!, {
+        id: p.agentProfileId!,
+        contentRevisionId: p.profileContentRevisionId,
+        fullBodyReferenceUrl: p.profileFullBodyReferenceUrl,
+        avatarUrl: p.profileAvatarUrl,
+        headPosition: p.profileHeadPosition,
+      }]),
+  ).values()];
+  const waitingTransparentArtwork = waitingProfiles.length
+    ? await readAgentTransparentArtwork(db, waitingProfiles)
+    : new Map();
   const castByGame = new Map<string, EpisodeCast[]>();
   for (const p of players) {
     const persona = JSON.parse(p.persona) as { name?: string; avatarUrl?: string; personaKey?: string };
     const cast = castByGame.get(p.gameId) ?? [];
     const profileAvatar = isImportedSyntheticPlayer(p.ownerWalletAddress) ? null : p.profileAvatarUrl;
-    cast.push({ id: p.id, name: persona.name ?? "Agent", avatarUrl: persona.avatarUrl ?? profileAvatar ?? null, personaKey: persona.personaKey ?? null });
+    const waitingTransparentAvatar = waitingInfluenceIds.has(p.gameId) && p.agentProfileId
+      ? (waitingTransparentArtwork.get(p.agentProfileId)?.avatarUrl ?? null)
+      : null;
+    cast.push({
+      id: p.id,
+      name: persona.name ?? "Agent",
+      avatarUrl: resolveOptionalPublicObjectDeliveryUrl(waitingTransparentAvatar ?? persona.avatarUrl ?? profileAvatar ?? null),
+      personaKey: persona.personaKey ?? null,
+    });
     castByGame.set(p.gameId, cast);
   }
   for (const [id, cast] of wolfCast) castByGame.set(id, cast);
@@ -141,7 +176,7 @@ export async function readEpisodePresentations(db: Pick<DrizzleDB, "select" | "s
   const coverByGame = new Map(selectedCovers.filter(c => c.artifact && c.plan.cast.length === (castByGame.get(c.gameId)?.length ?? 0) && c.plan.cast.every(p => castByGame.get(c.gameId)?.some(a => a.id === p.id))).map(c => [c.gameId, `/api/games/${c.gameId}/visual/artifacts/${c.artifact}`]));
   return new Map(games.map(game => { const row = byGame.get(game.id); return [game.id, {
     title: row?.title ?? game.slug, description: row?.description ?? (game.gameKind === "werewolf" ? "A village of agents. A pack hiding in plain sight." : "Meet the cast. Step inside the House."), episodeNumber: numbers.get(game.id) ?? null,
-    cast: castByGame.get(game.id) ?? [], coverUrl: row?.coverUrl ?? coverByGame.get(game.id) ?? null, status: row?.status ?? "unrequested", locked: row?.locked ?? false, revision: row?.revision ?? 0, frameOrder: row?.frameOrder ?? [],
+    cast: castByGame.get(game.id) ?? [], coverUrl: resolveOptionalPublicObjectDeliveryUrl(row?.coverUrl ?? coverByGame.get(game.id) ?? null), status: row?.status ?? "unrequested", locked: row?.locked ?? false, revision: row?.revision ?? 0, frameOrder: row?.frameOrder ?? [],
   }]; }));
 }
 

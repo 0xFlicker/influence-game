@@ -158,7 +158,7 @@ export function OwnerLearningEntryView({
         <div className="olm-agent-identity">
           <div className="olm-avatar-frame">
             <AgentAvatar
-              avatarUrl={agent?.avatarUrl}
+              avatarUrl={agent?.transparentAvatarUrl ?? agent?.avatarUrl}
               personaKey={agent?.personaKey}
               persona={agent?.personaKey ?? "strategic"}
               name={agentIdentity.name}

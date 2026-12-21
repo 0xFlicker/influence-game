@@ -43,6 +43,18 @@ export class CompetitionFixtureFailure extends Error {
   }
 }
 
+export class CompetitionFixtureBatchFailure extends CompetitionFixtureFailure {
+  override name = "CompetitionFixtureBatchFailure";
+  constructor(public readonly failures: readonly CompetitionFixtureFailure[]) {
+    const first = failures[0]!;
+    const summary = failures.length === 1
+      ? first.message
+      : `${failures.length} fixture failures:\n${failures.map(f => `- ${f.message}`).join("\n")}`;
+    super(first.caseId, first.stepId, summary, first.cause);
+    this.message = summary;
+  }
+}
+
 export async function competitionFixtureBindings(artifact: Pick<BuiltCompetitionPackage, "manifest" | "packageDigest">, profile: CompetitionFixtureProfile, commission: HouseCommission): Promise<FixtureBindings> {
   const { digest, ...profileBody } = profile;
   if (canonicalDigest(profileBody) !== digest) throw new Error("Frozen competition fixtures do not match their digest");
@@ -119,25 +131,32 @@ export async function runCompetitionFixtures(input: {
   loadCase(caseId: string): Promise<FixtureCaseReceipt | null>;
   saveCase(receipt: FixtureCaseReceipt): Promise<void>;
   invoke?: typeof runCompetitionOperation;
+  /** When true, evaluate every fixture case and throw a CompetitionFixtureBatchFailure with all failures instead of stopping at the first error. */
+  collectAll?: boolean;
 }): Promise<CompetitionFixtureReport> {
-  const { artifact, profile, bindings } = input;
+  const { artifact, profile, bindings, collectAll = false } = input;
   if (canonicalDigest(await competitionFixtureBindings(artifact, profile, input.commission)) !== canonicalDigest(bindings)) throw new Error("Competition fixture bindings changed before qualification");
   const game = artifact.manifest.game!;
   const initialize = { roster: competitionRoster(game.seatCount), commission: input.commission, config: game.config };
   const invoke = input.invoke ?? runCompetitionOperation;
   const cases: FixtureCaseReceipt[] = [];
+  const failures: CompetitionFixtureFailure[] = [];
   for (const fixture of profile.fixtures) {
     const cached = await input.loadCase(fixture.id);
     if (cached) { verifyCase(cached, fixture, bindings); cases.push(cached); continue; }
     const outputs = new Map<string, unknown>();
     const outcome: unknown[] = [];
+    let caseFailure: CompetitionFixtureFailure | null = null;
     for (const [index, step] of fixture.steps.entries()) {
       const fail = (message: string, cause?: unknown) => new CompetitionFixtureFailure(fixture.id, step.id, message, cause);
       let body: unknown;
       try {
         body = stepInput(step, initialize, outputs);
         validateValue(artifact.manifest.contracts[step.operation].inputSchema, body, "candidate input");
-      } catch (error) { throw fail("Candidate rejected the independently specified operation input", error); }
+      } catch (error) {
+        caseFailure = fail("Candidate rejected the independently specified operation input", error);
+        break;
+      }
       const identity = { caseId: fixture.id, sequence: index + 1, body, operation: step.operation };
       await input.persistAttempt({ ...identity, phase: "started" });
       let result: Awaited<ReturnType<typeof invoke>>;
@@ -147,23 +166,41 @@ export async function runCompetitionFixtures(input: {
         const message = error instanceof Error ? error.message : String(error);
         await input.persistAttempt({ ...identity, phase: "failed", error: { name: error instanceof Error ? error.name : "Error", message, ...(typed && { code: error.code }) } });
         if (typed && step.expect.kind === "error" && error.code === step.expect.code) { outcome.push({ error: error.code }); continue; }
-        if (typed || error instanceof SandboxPackageError) throw fail("Candidate returned an unexpected operation error", error);
+        if (typed || error instanceof SandboxPackageError) {
+          caseFailure = fail("Candidate returned an unexpected operation error", error);
+          break;
+        }
         throw error;
       }
       await input.persistAttempt({ ...identity, phase: "completed", output: result.output, request: result.request, response: result.response, diagnostics: result.stderr });
-      if (step.expect.kind === "error") throw fail("Candidate accepted an operation the frozen fixture rejects");
+      if (step.expect.kind === "error") {
+        caseFailure = fail("Candidate accepted an operation the frozen fixture rejects");
+        break;
+      }
       for (const assertion of step.expect.assertions) {
         const actual = at(result.output, assertion.path);
         const passes = assertion.kind === "absent" ? !actual.found : actual.found && matchesOutput(step.operation, assertion.path, actual.value, JSON.parse(assertion.valueJson));
-        if (!passes) throw fail("Candidate output contradicts the frozen fixture expectation at "
-          + JSON.stringify(assertion.path) + (assertion.kind === "absent" ? " (field should be absent)" : actual.found ? " (different value)" : " (field missing)"));
+        if (!passes) {
+          caseFailure = fail("Candidate output contradicts the frozen fixture expectation at "
+            + JSON.stringify(assertion.path) + (assertion.kind === "absent" ? " (field should be absent)" : actual.found ? " (different value)" : " (field missing)"));
+          break;
+        }
       }
+      if (caseFailure) break;
       outputs.set(step.id, result.output);
       outcome.push({ outputDigest: canonicalDigest(result.output) });
+    }
+    if (caseFailure) {
+      if (!collectAll) throw caseFailure;
+      failures.push(caseFailure);
+      continue;
     }
     const receipt = { caseId: fixture.id, bindings: structuredClone(bindings), stepIds: fixture.steps.map(step => step.id), outcomeDigest: canonicalDigest(outcome) };
     await input.saveCase(receipt);
     cases.push(receipt);
+  }
+  if (failures.length > 0) {
+    throw new CompetitionFixtureBatchFailure(failures);
   }
   if (canonicalDigest(await competitionFixtureBindings(artifact, profile, input.commission)) !== canonicalDigest(bindings)) throw new Error("Competition fixture bindings changed during qualification");
   const report = { version: 1 as const, scope: "independent_fixtures" as const, bindings, cases };

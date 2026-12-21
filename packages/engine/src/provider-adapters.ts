@@ -44,6 +44,7 @@ import {
 import {
   ProviderUnavailableError,
   classifyChatCompletionTerminalOutcome,
+  classifyPreDispatchAuthError,
   classifyProviderError,
   classifyResponsesTerminalOutcome,
   mergeProviderAccounting,
@@ -58,6 +59,7 @@ import {
 
 interface AdapterBackedRuntime extends ProviderRuntimeDescriptor {
   adapter: LlmProviderAdapter;
+  prepareAuth?: (signal?: AbortSignal) => Promise<void>;
 }
 
 /** A default for authored prose, not a language detector or an output rejection rule. */
@@ -262,7 +264,19 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
       };
       return {
         catalogId: runtime.catalogId,
-        beforeAttempt: prepare,
+        beforeAttempt: async () => {
+          await prepare();
+          if (adapterRuntime.prepareAuth) {
+            try {
+              await adapterRuntime.prepareAuth(options.cancellationSignal);
+            } catch (error) {
+              if (options.cancellationSignal?.aborted) {
+                options.cancellationSignal.throwIfAborted();
+              }
+              throw classifyPreDispatchAuthError(error, options.cancellationSignal);
+            }
+          }
+        },
         contextIdentity: () => {
           if (!context) return undefined;
           const repairAllowance = Math.max(0, Math.floor(options.maxLengthRepairAttempts ?? 1));

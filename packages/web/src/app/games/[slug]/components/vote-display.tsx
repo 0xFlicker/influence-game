@@ -20,6 +20,7 @@ import {
   parseReVoteResolved,
   parseWheelDecides,
   isParseableStructuredMsg,
+  isLegacyClassicTranscriptEligible,
 } from "./message-parsing";
 import type { SpectacleMessagePhase } from "./types";
 
@@ -28,12 +29,20 @@ export function VoteTallyOverlay({
   upToIndex,
   players,
   scenePhase,
+  gameKind,
+  gameKernel,
 }: {
   sceneMessages: TranscriptEntry[];
   upToIndex: number;
   players: GamePlayer[];
   scenePhase: PhaseKey;
+  gameKind?: string | null;
+  gameKernel?: string | null;
 }) {
+  // Guard: never parse canonical format-kernel / non-classic structured entries via legacy regexes.
+  if (sceneMessages.some((msg) => !isLegacyClassicTranscriptEligible({ gameKind, gameKernel, entry: msg }))) {
+    return null;
+  }
   const visible = sceneMessages.slice(0, upToIndex + 1);
 
   // Parse tallies based on phase type
@@ -258,6 +267,9 @@ export function StyledVoteCard({
   voterRumorThinking,
   showThinking,
   messageThinking,
+  gameKind,
+  gameKernel,
+  entry,
 }: {
   text: string;
   players: GamePlayer[];
@@ -265,7 +277,13 @@ export function StyledVoteCard({
   voterRumorThinking?: string | null;
   showThinking?: boolean;
   messageThinking?: string | null;
+  gameKind?: string | null;
+  gameKernel?: string | null;
+  entry?: TranscriptEntry | null;
 }) {
+  if (!isLegacyClassicTranscriptEligible({ gameKind, gameKernel, entry })) {
+    return null;
+  }
   const vote = parseVoteMsg(text);
   if (vote) {
     const voterPlayer = players.find((p) => p.name === vote.voter);
@@ -585,12 +603,19 @@ export function JuryQuestionFrame({
   players,
   messagePhase,
   onRevealComplete,
+  gameKind,
+  gameKernel,
 }: {
   message: TranscriptEntry;
   players: GamePlayer[];
   messagePhase: SpectacleMessagePhase;
   onRevealComplete: () => void;
+  gameKind?: string | null;
+  gameKernel?: string | null;
 }) {
+  if (!isLegacyClassicTranscriptEligible({ gameKind, gameKernel, entry: message })) {
+    return null;
+  }
   const question = parseJuryQuestion(message.text);
   const answer = parseJuryAnswer(message.text);
 
@@ -667,6 +692,8 @@ export function SpectacleMessageContent({
   speedMultiplier = 1,
   rumorMessages = [],
   showThinking = false,
+  gameKind,
+  gameKernel,
 }: {
   message: TranscriptEntry;
   scene: { phase: PhaseKey };
@@ -680,17 +707,20 @@ export function SpectacleMessageContent({
   speedMultiplier?: number;
   rumorMessages?: TranscriptEntry[];
   showThinking?: boolean;
+  gameKind?: string | null;
+  gameKernel?: string | null;
 }) {
-  // For parseable structured messages, skip typewriter and jump to "done"
-  const parseable = isParseableStructuredMsg(message.text);
+  // For parseable legacy classic structured messages, skip typewriter and jump to "done"
+  const legacyEligible = isLegacyClassicTranscriptEligible({ gameKind, gameKernel, entry: message });
+  const parseable = legacyEligible && isParseableStructuredMsg(message.text);
   useEffect(() => {
     if (messagePhase === "revealing" && parseable) {
       onRevealComplete();
     }
   }, [messagePhase, parseable, onRevealComplete]);
 
-  // Jury question/answer — intimate framing
-  if (scene.phase === "JURY_QUESTIONS") {
+  // Jury question/answer — intimate framing (strictly gated to legacy classic Influence entries)
+  if (legacyEligible && scene.phase === "JURY_QUESTIONS") {
     const isJuryMsg = parseJuryQuestion(message.text) || parseJuryAnswer(message.text);
     if (isJuryMsg) {
       return (
@@ -699,6 +729,8 @@ export function SpectacleMessageContent({
           players={players}
           messagePhase={messagePhase}
           onRevealComplete={onRevealComplete}
+          gameKind={gameKind}
+          gameKernel={gameKernel}
         />
       );
     }
@@ -715,7 +747,17 @@ export function SpectacleMessageContent({
       : undefined;
 
     return (
-      <StyledVoteCard text={message.text} players={players} voterRumor={voterRumorEntry?.text} voterRumorThinking={showThinking ? voterRumorEntry?.thinking : undefined} showThinking={showThinking} messageThinking={message.thinking} />
+      <StyledVoteCard
+        text={message.text}
+        players={players}
+        voterRumor={voterRumorEntry?.text}
+        voterRumorThinking={showThinking ? voterRumorEntry?.thinking : undefined}
+        showThinking={showThinking}
+        messageThinking={message.thinking}
+        gameKind={gameKind}
+        gameKernel={gameKernel}
+        entry={message}
+      />
     );
   }
 

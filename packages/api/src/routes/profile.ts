@@ -14,7 +14,8 @@ import {
   requireAuth,
   type AuthEnv,
 } from "../middleware/auth.js";
-import { databaseWakingResponse } from "../middleware/database-wake.js";
+import { authStateUnavailableResponse, databaseWakingResponse } from "../middleware/database-wake.js";
+import { isDynamoAuthUnavailableError } from "../lib/aws-dynamodb-auth-state.js";
 import { markApiFailure } from "../middleware/request-diagnostics.js";
 import { parseJsonBody } from "../lib/parse-json-body.js";
 import { isInviteRequired } from "../lib/invite-codes.js";
@@ -23,12 +24,14 @@ import {
   isEmailLike,
 } from "../lib/display-name.js";
 import {
+  isDefaultGuestIdentity,
   isPublicPlayerHandleConflict,
   normalizePublicPlayerHandle,
   suggestPublicPlayerHandle,
   validatePublicPlayerHandle,
 } from "../lib/public-player-identity.js";
 import { projectAuthenticatedPublicIdentity } from "../services/authenticated-public-identity.js";
+import { syncUserAuthSnapshotToCloud } from "../services/auth-state-sync.js";
 import {
   readPublicLeaderboardProjection,
   refreshPublicProjectionsBestEffort,
@@ -178,8 +181,9 @@ export function createProfileRoutes(db: DrizzleDB, options: ProfileRoutesOptions
             code: "PROFILE_UPDATE_RATE_LIMITED",
           }, 429);
         }
+        const isOnboardingSurface = current.handle === null || isDefaultGuestIdentity(current);
         const moderationStartedAt = Date.now();
-        const surface = current.handle === null ? "onboarding" : "profile_edit";
+        const surface = isOnboardingSurface ? "onboarding" : "profile_edit";
         const verdict = await moderateIdentity({
           displayName: trimmed,
           handle: handleValidation.handle,
@@ -218,7 +222,7 @@ export function createProfileRoutes(db: DrizzleDB, options: ProfileRoutesOptions
             durationMs,
           });
           return c.json({
-            error: current.handle === null
+            error: isOnboardingSurface
               ? ACCOUNT_CREATION_MODERATION_UNAVAILABLE_MESSAGE
               : PROFILE_UPDATE_MODERATION_UNAVAILABLE_MESSAGE,
             code: "MODERATION_UNAVAILABLE",
@@ -237,6 +241,7 @@ export function createProfileRoutes(db: DrizzleDB, options: ProfileRoutesOptions
       if (!updated) {
         return c.json({ error: "User not found" }, 404);
       }
+      await syncUserAuthSnapshotToCloud(db, user.id);
       await refreshPublicProjectionsBestEffort(db, {
         kind: "player_profile_updated",
         userId: user.id,
@@ -248,6 +253,9 @@ export function createProfileRoutes(db: DrizzleDB, options: ProfileRoutesOptions
       if (isTransientDatabaseWakeError(error)) {
         options.onDatabaseWakeFailure?.();
         return databaseWakingResponse(c, error);
+      }
+      if (isDynamoAuthUnavailableError(error)) {
+        return authStateUnavailableResponse(c, error);
       }
       if (!isPublicPlayerHandleConflict(error)) {
         throw error;

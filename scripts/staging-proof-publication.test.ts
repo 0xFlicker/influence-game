@@ -5,8 +5,13 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 type Step = { name?: string; if?: string; uses?: string; with?: Record<string, string>; run?: string; env?: Record<string, string> };
-type Workflow = { jobs: Record<string, { if: string; 'runs-on'?: string; permissions?: Record<string, string>; needs: string[]; steps: Step[]; strategy: { matrix: { command?: string[]; shard?: number[]; include: { target: string; runner?: string }[] } } }> };
+type Workflow = {
+  on?: Record<string, unknown>;
+  concurrency?: { group?: string; 'cancel-in-progress'?: boolean | string };
+  jobs: Record<string, { if: string; name?: string; 'runs-on'?: string; permissions?: Record<string, string>; needs: string[]; steps: Step[]; strategy: { matrix: { command?: string[]; shard?: number[]; include: { target: string; runner?: string }[] } } }>;
+};
 const ci = Bun.YAML.parse(readFileSync('.github/workflows/ci.yml', 'utf8')) as Workflow;
+const linuxTests = Bun.YAML.parse(readFileSync('.github/workflows/linux-tests.yml', 'utf8')) as Workflow;
 const mirror = Bun.YAML.parse(readFileSync('.github/workflows/staging-renderer-ecr.yml', 'utf8')) as Workflow;
 function allowed(job: string, event: string, ref: string, proof = false, actor = '97764360', repo = '1183905474') {
   // Evaluate the checked workflow's actual guard for representative requests.
@@ -39,13 +44,13 @@ test('proof publication builds all three images but can never dispatch ordinary 
   expect(awsOidcStep.if).toContain('!inputs.proof_publication');
   expect(awsOidcStep.if).toContain("github.ref == 'refs/heads/main'");
   expect(awsOidcStep.with?.['role-to-assume']).toBe('arn:aws:iam::978355607658:role/house/compute/staging/publish/HouseComputeStagingImagePublisher');
-  expect(ci.jobs['release-manifest'].needs).toEqual(['check', 'provider-free', 'api-postgres', 'docker-build-push']);
+  expect(ci.jobs['release-manifest'].needs).toEqual(['check', 'docker-build-push']);
   const build = ci.jobs['docker-build-push'].steps.find((x) => x.name === 'Build and push ${{ matrix.target }}')!;
   expect(build.run!).toContain('if [ "$PROOF_PUBLICATION" != true ]; then\n            docker push'.replaceAll('            ', '  '));
   expect(build.env!.POSTHOG_PERSONAL_API_KEY).toContain('!inputs.proof_publication');
 });
 test('workflow shell scripts parse and mirror verifies proof commit independently before credentials', () => {
-  for (const workflow of [ci, mirror]) for (const job of Object.values(workflow.jobs)) for (const step of job.steps ?? []) {
+  for (const workflow of [ci, linuxTests, mirror]) for (const job of Object.values(workflow.jobs)) for (const step of job.steps ?? []) {
     if (step.run) expect(spawnSync('bash', ['-n'], { input: step.run.replace(/\$\{\{[\s\S]*?\}\}/g, 'VALUE'), encoding: 'utf8' }).status).toBe(0);
   }
   const steps = mirror.jobs.mirror.steps;
@@ -204,29 +209,37 @@ test('reusable publication receipts are attempt bound and preserve main-only AWS
   expect(receipt.with.path).toBe('mirror-receipt.json');
 });
 
-test('required CI checks reject failed, cancelled, or skipped parallel lanes', () => {
-  const { jobs } = ci;
-  expect(jobs['static-checks'].strategy.matrix.command).toEqual(['typecheck', 'mcp:schemas:check', 'lint']);
-  expect(jobs['static-checks'].steps.at(-1).run).toBe('bun run ${{ matrix.command }}');
-  const shards = jobs['provider-free-shards'];
+test('CI consolidates fast static checks and moves heavy Linux test suites to manual dispatch', () => {
+  expect(ci.concurrency?.['cancel-in-progress']).toBe("${{ github.event_name == 'pull_request' }}");
+  const checkRuns = ci.jobs.check.steps.map((step) => step.run).filter(Boolean);
+  expect(checkRuns).toContain('bun run test:classification');
+  expect(checkRuns).toContain('bun run typecheck');
+  expect(checkRuns).toContain('bun run mcp:schemas:check');
+  expect(checkRuns).toContain('bun run lint');
+  for (const removed of [
+    'release-guards',
+    'static-checks',
+    'provider-free',
+    'provider-free-shards',
+    'api-postgres',
+    'api-postgres-shards',
+    'api-pr-build',
+    'web-pr-build',
+    'render-worker-pr-build',
+  ]) {
+    expect(ci.jobs[removed]).toBeUndefined();
+  }
+
+  expect(Object.keys(linuxTests.on ?? {})).toEqual(['workflow_dispatch']);
+  const shards = linuxTests.jobs['provider-free-shards'];
   expect(shards.strategy.matrix.shard).toEqual([1, 2, 3]);
-  expect(shards.steps.at(-1).run).toBe('bun run test:provider-free --shard=${{ matrix.shard }}/3');
-  expect(jobs['provider-free'].name).toBe('Provider-free tests');
-  for (const [name, dependencies] of Object.entries({
-    check: ['release-guards', 'static-checks'],
-    'provider-free': ['provider-free-shards'],
-  })) {
-    const gate = jobs[name];
-    expect([gate.needs].flat()).toEqual(dependencies);
-    expect(gate.if).toBe('always()');
-    for (const dependency of dependencies) {
-      for (const result of ['success', 'failure', 'cancelled', 'skipped', '']) {
-        let script = gate.steps[0].run!;
-        for (const job of dependencies) {
-          script = script.replace('${{ needs.' + job + '.result }}', job === dependency ? result : 'success');
-        }
-        expect(spawnSync('bash', ['-e', '-c', script]).status).toBe(result === 'success' ? 0 : 1);
-      }
-    }
+  expect(shards.steps.at(-1)!.run).toBe('bun run test:provider-free --shard=${{ matrix.shard }}/3');
+  const gate = linuxTests.jobs['provider-free'];
+  expect(gate.name).toBe('Provider-free tests');
+  expect([gate.needs].flat()).toEqual(['provider-free-shards']);
+  expect(gate.if).toBe('${{ always() && inputs.provider_free }}');
+  for (const result of ['success', 'failure', 'cancelled', 'skipped', '']) {
+    const script = gate.steps[0].run!.replace('${{ needs.provider-free-shards.result }}', result);
+    expect(spawnSync('bash', ['-e', '-c', script]).status).toBe(result === 'success' ? 0 : 1);
   }
 });

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, spyOn } from "bun:test";
 import { ClerkInstanceContext, InitialStateProvider } from "@clerk/shared/react";
 import { ClerkAPIResponseError } from "@clerk/react/errors";
-import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { Window } from "happy-dom";
 import type { ContextType } from "react";
 import { ClerkPasswordFlow } from "../components/clerk-password-flow";
@@ -237,5 +237,261 @@ describe("rendered Clerk session recovery", () => {
     await act(async () => { resolve("late-token"); });
     expect(requests).toEqual([]);
     expect(completed).toBeFalse();
+  });
+
+function installObservedMutationHarness(targetWindow: Window) {
+  type Entry = { target: Node; callback: MutationCallback; active: boolean };
+  const entries: Entry[] = [];
+  const TestMutationObserver = class {
+    private readonly callback: MutationCallback;
+    private readonly owned: Entry[] = [];
+    constructor(callback: MutationCallback) {
+      this.callback = callback;
+    }
+    observe(target: Node) {
+      const entry: Entry = { target, callback: this.callback, active: true };
+      this.owned.push(entry);
+      entries.push(entry);
+    }
+    disconnect() {
+      for (const entry of this.owned) entry.active = false;
+    }
+    takeRecords() {
+      return [];
+    }
+  };
+  Object.defineProperty(targetWindow, "MutationObserver", {
+    configurable: true,
+    value: TestMutationObserver,
+  });
+  return {
+    entries,
+    notify(target: Node) {
+      for (const entry of entries) {
+        if (entry.active && entry.target === target) {
+          entry.callback([], {} as MutationObserver);
+        }
+      }
+    },
+  };
+}
+
+  test("replaces the compact activity indicator in-place when Clerk mounts Turnstile inside #clerk-captcha", async () => {
+    const observers = installObservedMutationHarness(dom);
+    let resolvePassword: ((value: { error: null }) => void) | undefined;
+    const signUp = {
+      reset: async () => ({ error: null }),
+      status: "missing_requirements",
+      password: () => new Promise<{ error: null }>((resolve) => {
+        resolvePassword = resolve;
+      }),
+      verifications: {
+        sendEmailCode: async () => ({ error: null }),
+        verifyEmailCode: async () => ({ error: null }),
+      },
+      finalize: async () => ({ error: null }),
+    };
+    const signInSnapshot = { signIn: {}, errors: { fields: {} }, fetchStatus: "idle" };
+    const signUpSnapshot = { signUp, errors: { fields: {} }, fetchStatus: "idle" };
+    const clerk = {
+      loaded: true,
+      isSignedIn: false,
+      session: null,
+      signOut: async () => {},
+      addListener: () => () => {},
+      __internal_lastEmittedResources: { session: null },
+      __internal_state: {
+        signInSignal: () => signInSnapshot,
+        signUpSignal: () => signUpSnapshot,
+        __internal_effect: () => () => {},
+      },
+    };
+    const auth: InfluenceAuthState = {
+      ready: true, authenticated: false, account: null, hydrationError: false,
+      openSignIn() {}, openCreateAccount() {}, openPrivySignIn() {},
+      resetPrivyIdentity: async () => {}, requestPrivyProof: async () => null,
+      beginAuthenticationAttempt: () => ({ generation: "test" }),
+      isAuthenticationAttemptCurrent: () => true,
+      cancelAuthenticationAttempt() {},
+      completeAuthenticationAttempt: async (_attempt, exchange) => { await exchange(); return true; },
+      runFarcasterMiniAppLogin: async () => "failed", logout: async () => {},
+      needsInvite: false, dismissInvite() {}, submitInvite: async () => {}, inviteError: null, submittingInvite: false,
+    };
+
+    const view = render(
+      <ClerkInstanceContext.Provider value={{ value: clerk } as unknown as ContextType<typeof ClerkInstanceContext>}>
+        <InitialStateProvider initialState={undefined}>
+          <InfluenceAuthContext.Provider value={auth}>
+            <ClerkPasswordFlow
+              intent="create_account"
+              initialEmail="new@example.test"
+              mode="full"
+              hidePrimaryHeading
+              attempt={{ generation: "test" }}
+              onIntentChange={() => {}}
+              onComplete={() => {}}
+              onCancel={() => {}}
+              onContinueWithPrivy={() => {}}
+            />
+          </InfluenceAuthContext.Provider>
+        </InitialStateProvider>
+      </ClerkInstanceContext.Provider>,
+    );
+
+    const heading = view.getByRole("heading", { name: "Create account" });
+    expect(heading.className).toContain("sr-only");
+
+    await act(async () => {
+      fireEvent.change(view.getByLabelText("Password"), { target: { value: "strong-password-123" } });
+      fireEvent.click(view.getByRole("checkbox"));
+    });
+    await act(async () => {
+      fireEvent.submit(view.getByRole("button", { name: "Create account" }).closest("form")!);
+    });
+
+    const dock = view.getByTestId("auth-status-dock");
+    expect(dock.getAttribute("data-captcha-visible")).toBe("false");
+    expect(view.getByTestId("house-action-wake-status").getAttribute("data-compact")).toBe("true");
+
+    const captcha = view.container.querySelector("#clerk-captcha") as HTMLDivElement;
+    expect(captcha).toBeTruthy();
+    await act(async () => {
+      const iframe = document.createElement("iframe");
+      iframe.setAttribute("height", "65");
+      captcha.appendChild(iframe);
+      observers.notify(captcha);
+    });
+
+    await waitFor(() => {
+      expect(dock.getAttribute("data-captcha-visible")).toBe("true");
+      expect(view.queryByTestId("house-action-wake-status")).toBeNull();
+    });
+
+    await act(async () => {
+      captcha.innerHTML = "";
+      observers.notify(captcha);
+      resolvePassword?.({ error: null });
+    });
+
+    await waitFor(() => {
+      expect(view.getByRole("heading", { name: "Verify your email" })).toBeDefined();
+    });
+    expect(view.container.querySelectorAll("#clerk-captcha").length).toBe(1);
+  });
+
+  test("rebinds captcha observers after switching away from the recovery panel", async () => {
+    const observers = installObservedMutationHarness(dom);
+    let resolvePassword: ((value: { error: null }) => void) | undefined;
+    const session = {
+      id: "session-owner",
+      status: "active",
+      user: { primaryEmailAddress: { emailAddress: "owner@example.test", verification: { status: "verified" } } },
+      getToken: async () => "verified-provider-token",
+    };
+    const signIn = {
+      reset: async () => ({ error: null }),
+      password: () => new Promise<{ error: null }>((resolve) => {
+        resolvePassword = resolve;
+      }),
+    };
+    const signUp = {
+      reset: async () => ({ error: null }),
+      status: "missing_requirements",
+      password: async () => ({ error: null }),
+      verifications: {
+        sendEmailCode: async () => ({ error: null }),
+        verifyEmailCode: async () => ({ error: null }),
+      },
+      finalize: async () => ({ error: null }),
+    };
+    const signInSnapshot = { signIn, errors: { fields: {} }, fetchStatus: "idle" };
+    const signUpSnapshot = { signUp, errors: { fields: {} }, fetchStatus: "idle" };
+    const clerk = {
+      loaded: true,
+      isSignedIn: true,
+      session: session as typeof session | null,
+      signOut: async () => {
+        clerk.session = null;
+        clerk.__internal_lastEmittedResources.session = null;
+      },
+      addListener: () => () => {},
+      __internal_lastEmittedResources: { session: session as typeof session | null },
+      __internal_state: {
+        signInSignal: () => signInSnapshot,
+        signUpSignal: () => signUpSnapshot,
+        __internal_effect: () => () => {},
+      },
+    };
+    const auth: InfluenceAuthState = {
+      ready: true, authenticated: false, account: null, hydrationError: false,
+      openSignIn() {}, openCreateAccount() {}, openPrivySignIn() {},
+      resetPrivyIdentity: async () => {}, requestPrivyProof: async () => null,
+      beginAuthenticationAttempt: () => ({ generation: "test" }),
+      isAuthenticationAttemptCurrent: () => true,
+      cancelAuthenticationAttempt() {},
+      completeAuthenticationAttempt: async (_attempt, exchange) => { await exchange(); return true; },
+      runFarcasterMiniAppLogin: async () => "failed", logout: async () => {},
+      needsInvite: false, dismissInvite() {}, submitInvite: async () => {}, inviteError: null, submittingInvite: false,
+    };
+
+    const view = render(
+      <ClerkInstanceContext.Provider value={{ value: clerk } as unknown as ContextType<typeof ClerkInstanceContext>}>
+        <InitialStateProvider initialState={undefined}>
+          <InfluenceAuthContext.Provider value={auth}>
+            <ClerkPasswordFlow
+              intent="sign_in"
+              initialEmail="owner@example.test"
+              mode="full"
+              attempt={{ generation: "test" }}
+              onIntentChange={() => {}}
+              onComplete={() => {}}
+              onCancel={() => {}}
+              onContinueWithPrivy={() => {}}
+            />
+          </InfluenceAuthContext.Provider>
+        </InitialStateProvider>
+      </ClerkInstanceContext.Provider>,
+    );
+
+    const recoveryCaptcha = view.container.querySelector("#clerk-captcha");
+    expect(recoveryCaptcha).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Use another account" }));
+    });
+    await waitFor(() => {
+      expect(view.getByLabelText("Email")).toBeDefined();
+    });
+
+    await act(async () => {
+      fireEvent.change(view.getByLabelText("Email"), { target: { value: "other@example.test" } });
+      fireEvent.change(view.getByLabelText("Password"), { target: { value: "other-password-123" } });
+    });
+    await act(async () => {
+      fireEvent.submit(view.getByRole("button", { name: "Sign in with email" }).closest("form")!);
+    });
+
+    const credentialsCaptcha = view.container.querySelector("#clerk-captcha") as HTMLDivElement;
+    expect(credentialsCaptcha).toBeTruthy();
+    expect(credentialsCaptcha).not.toBe(recoveryCaptcha);
+    expect(observers.entries.some((entry) => entry.target === recoveryCaptcha && !entry.active)).toBeTrue();
+    expect(observers.entries.some((entry) => entry.target === credentialsCaptcha && entry.active)).toBeTrue();
+    expect(view.getByTestId("house-action-wake-status")).toBeDefined();
+
+    await act(async () => {
+      const iframe = document.createElement("iframe");
+      iframe.setAttribute("height", "65");
+      credentialsCaptcha.appendChild(iframe);
+      observers.notify(credentialsCaptcha);
+    });
+
+    await waitFor(() => {
+      expect(view.getByTestId("auth-status-dock").getAttribute("data-captcha-visible")).toBe("true");
+      expect(view.queryByTestId("house-action-wake-status")).toBeNull();
+    });
+
+    await act(async () => {
+      resolvePassword?.({ error: null });
+    });
   });
 });

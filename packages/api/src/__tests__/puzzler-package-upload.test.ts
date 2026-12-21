@@ -10,7 +10,9 @@ import { fixtureDesign, fixtureAudit } from "../services/competitions/authoring/
 import { competitionRepositoryRoot } from "../services/competitions/portable-jobs";
 import { maxPackageBytes } from "../services/competitions/portable-package";
 import type { PresignedStageUpload } from "../services/game-asset-storage";
-import { payloadHash, readPayload } from "../services/payload-storage";
+import { payloadHash, readPayload, S3PayloadObjectStore, setPayloadObjectStoreForTests, storeJson, storePayload, storeText } from "../services/payload-storage";
+import { parsePortablePackage } from "../services/competitions/portable-package";
+import { testPayloadStore } from "./payload-test-store";
 import { grantTestAuthority } from "./rbac-fixtures";
 import { setupTestDB } from "./test-utils";
 
@@ -100,6 +102,102 @@ test("Puzzler staged imports verify large ZIPs at the private bucket boundary an
     expect((await post(actor, "import-staged")).status).toBe(403);
     expect(reads).toBe(3);
   } finally {
+    setPayloadObjectStoreForTests(testPayloadStore);
+    await bucket.stop(true);
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
+test("Puzzler package export presigns object-storage downloads up to 32 MiB without buffering large ZIPs through the API", async () => {
+  expect(maxPackageBytes).toBe(32 * 1024 * 1024);
+  const db = await setupTestDB();
+  const actor = crypto.randomUUID();
+  await db.insert(schema.users).values({ id: actor });
+  await grantTestAuthority(db, actor, ["manage_competitions"]);
+  const app = createPuzzlerLibraryRoutes(db);
+  const archive = await largeZip();
+  const pkg = parsePortablePackage(archive);
+  const objects = new Map<string, Uint8Array>();
+  const bucket = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    const path = new URL(request.url).pathname;
+    if (request.method === "PUT") {
+      objects.set(path, new Uint8Array(await request.arrayBuffer()));
+      return new Response(null);
+    }
+    const stored = objects.get(path);
+    if (!stored) return new Response(null, { status: 404 });
+    if (request.method === "HEAD") {
+      return new Response(null, { headers: { "Content-Length": String(stored.byteLength) } });
+    }
+    return new Response(new Uint8Array(stored));
+  } });
+  const config = {
+    JWT_SECRET: "puzzler-export-presign-test",
+    HOUSE_OBJECT_STORAGE_PROVIDER: "linode",
+    HOUSE_LOCAL_OBJECT_STORAGE: "1",
+    LINODE_OBJ_ENDPOINT: bucket.url.origin,
+    LINODE_PRIVATE_CONTENT_ENDPOINT: bucket.url.origin,
+    LINODE_OBJ_BUCKET: "fixture-public",
+    LINODE_PRIVATE_CONTENT_BUCKET: "fixture-private",
+    LINODE_PRIVATE_CONTENT_ACCESS_KEY: "fixture",
+    LINODE_PRIVATE_CONTENT_SECRET_KEY: "fixture",
+  };
+  const previous = Object.keys(config).map(key => [key, process.env[key]] as const);
+  try {
+    Object.assign(process.env, config);
+    setPayloadObjectStoreForTests(new S3PayloadObjectStore());
+    const versionDigest = `sha256:${"b".repeat(64)}`;
+    const archiveRef = await storePayload(archive, "binary");
+    const emptyJson = await storeJson({});
+    await db.insert(schema.competitions).values({
+      id: versionDigest,
+      slug: pkg.lock.slug,
+      title: pkg.design.title,
+      ownerId: actor,
+      specification: await storeText("Spec"),
+    });
+    await db.insert(schema.competitionVersions).values({
+      digest: versionDigest,
+      competitionId: versionDigest,
+      version: 1,
+      status: "candidate",
+      manifest: emptyJson,
+      files: emptyJson,
+      qualification: emptyJson,
+      portableArchive: archiveRef,
+      portableSourceDigest: pkg.baseDigest,
+    });
+
+    const token = await createSessionToken(actor);
+    const jsonRes = await app.request(`/api/admin/puzzler/versions/${versionDigest}/export`, {
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/json, application/zip" },
+    });
+    expect(jsonRes.status).toBe(200);
+    expect(jsonRes.headers.get("Cache-Control")).toContain("no-store");
+    const payload = await jsonRes.json() as { downloadUrl: string; filename: string; byteLength: number; expiresInSeconds: number };
+    expect(payload.filename).toBe(`${pkg.lock.slug}.puzzler.zip`);
+    expect(payload.byteLength).toBe(archive.byteLength);
+    expect(payload.expiresInSeconds).toBe(120);
+    const signedUrl = new URL(payload.downloadUrl);
+    expect(signedUrl.origin).toBe(bucket.url.origin);
+    expect(signedUrl.pathname).toBe(`/fixture-private/${archiveRef.key}`);
+    expect(signedUrl.searchParams.get("response-content-type")).toBe("application/zip");
+    expect(signedUrl.searchParams.get("response-content-disposition")).toContain(`${pkg.lock.slug}.puzzler.zip`);
+    const downloaded = new Uint8Array(await (await fetch(signedUrl)).arrayBuffer());
+    expect(downloaded.byteLength).toBe(archive.byteLength);
+    expect(payloadHash(downloaded)).toBe(payloadHash(archive));
+
+    // Direct GET on >4 MiB archive redirects (307) to presigned S3 instead of exceeding Lambda's response cap.
+    const redirectRes = await app.request(`/api/admin/puzzler/versions/${versionDigest}/export`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(redirectRes.status).toBe(307);
+    expect(redirectRes.headers.get("Location")).toStartWith(`${bucket.url.origin}/fixture-private/${archiveRef.key}`);
+  } finally {
+    setPayloadObjectStoreForTests(testPayloadStore);
     await bucket.stop(true);
     for (const [key, value] of previous) {
       if (value === undefined) delete process.env[key];

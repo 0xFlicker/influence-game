@@ -93,10 +93,23 @@ const museFacts = (id: string): ProviderModelFacts => ({
     : id.startsWith("muse-wonder") ? { inputPer1M: 4, cachedInputPer1M: 0.20, outputPer1M: 20 }
     : { inputPer1M: 1.25, cachedInputPer1M: 0.15, outputPer1M: 4.25 },
 });
+const museContributorFacts = (id: string, replacementModelId: string): ProviderModelFacts => ({
+  ...museFacts(id),
+  checkedAt: "2026-12-15",
+  retired: true,
+  deprecation: {
+    retirementDate: "2026-12-16",
+    replacementModelId,
+  },
+});
 export const META_MODEL_FACTS: Readonly<Record<string, ProviderModelFacts>> = {
   ...Object.fromEntries(
-    ["muse-spark-1.1", "muse-spark-1.2", "muse-spark-1.2-contributor", "muse-spark-1.3", "muse-spark-1.3-contributor", "muse-wonder-1.0"].map(id => [id, museFacts(id)]),
+    ["muse-spark-1.1", "muse-spark-1.2", "muse-spark-1.3", "muse-wonder-1.0"].map(id => [id, museFacts(id)]),
   ),
+  // Meta announced Contributor mode ends 2026-12-16 (8:00 AM PT); standard
+  // rate cards stay documented here for historical cost accounting and replays.
+  "muse-spark-1.2-contributor": museContributorFacts("muse-spark-1.2-contributor", "muse-spark-1.2"),
+  "muse-spark-1.3-contributor": museContributorFacts("muse-spark-1.3-contributor", "muse-spark-1.3"),
   // https://dev.meta.ai/docs/muse-ember and /docs/pricing-rate-limits#muse-ember-pricing, checked 2026-11-09.
   // Standard mode only (no Contributor variant). Requests over 200K input
   // tokens are billed in full at the long-context tier, not only past 200K.

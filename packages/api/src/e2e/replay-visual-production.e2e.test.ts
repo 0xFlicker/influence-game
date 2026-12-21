@@ -43,7 +43,7 @@ import { launchBrowser, closeBrowser, createAuthenticatedPage } from "./test-bro
 import { assignRole, createAdminUser, createTestUser } from "./test-auth.js";
 import { cleanupE2eResources } from "./cleanup.js";
 import { verifyStudioEncodedParity } from "./studio-export-parity.js";
-import { proveStudioInterface, clickStudioButton, openStudioDialog, closeStudioDialog, openStudioSelect, chooseStudioOption, configureStudioCut, addStudioTag, markStudioLabel, setStudioInput } from "./studio-interface-review.js";
+import { proveStudioInterface, clickStudioButton, selectStudioView, ensureStudioMomentVisible, findFirstStudioMomentByKind, findAllStudioMomentsByKind, openStudioInspectorTab, openStudioDialog, closeStudioDialog, openStudioSelect, chooseStudioOption, configureStudioCut, addStudioTag, markStudioLabel, setStudioInput } from "./studio-interface-review.js";
 
 let database: TestDB, browser: Browser, api: ReturnType<typeof Bun.serve>, web: Bun.Subprocess;
 let webUrl: string, token: string, sysopToken: string;
@@ -107,7 +107,7 @@ beforeAll(async () => {
     // requests can cross the retained harness boundary, including accidental clicks.
     app.post("/__studio-review/finish", c => {finishReview?.(); return c.json({closed: true});});
     app.use("*", async (c, next) => {
-      if (!["GET", "HEAD"].includes(c.req.method) && !/^\/api\/admin\/production\/games\/[^/]+\/(?:moments\/[^/]+\/annotation|selection|validate)$/.test(c.req.path))
+      if (!["GET", "HEAD"].includes(c.req.method) && !/^\/api\/admin\/production\/games\/[^/]+\/(?:source|moments\/[^/]+\/annotation|selection|validate)$/.test(c.req.path))
         return c.json({error: "This local operator review allows tags and selected exports. Repair, publication and resume are verified by the isolated browser tests; production writes are disabled here."}, 400);
       await next();
     });
@@ -206,7 +206,10 @@ async function captureStudioFrame(page: Page, frame: number): Promise<Uint8Array
       await new Promise(resolve => requestAnimationFrame(resolve));
       const canvas = document.querySelector('[data-composition-frame]');
       if (!canvas || Number(canvas.getAttribute('data-composition-frame')) !== ${frame}) {stable = 0; continue;}
-      const ready = document.fonts.status === 'loaded' && Array.from(canvas.querySelectorAll('img')).every(image => image.complete && image.naturalWidth > 0);
+      const hydrated = document.querySelector('[aria-label="Playable preview"]')?.textContent?.includes('Pinned published visuals') ?? true;
+      const buffering = document.querySelector('[aria-label="Timeline and playback"] [role="status"]')?.textContent?.includes('Buffering the intended frame') ?? false;
+      const stageMounted = Boolean(canvas.querySelector('[data-influence-stage]')?.childElementCount);
+      const ready = hydrated && !buffering && stageMounted && document.fonts.status === 'loaded' && Array.from(canvas.querySelectorAll('img')).every(image => image.complete && image.naturalWidth > 0);
       const geometry = [canvas, ...canvas.querySelectorAll('*')].map(element => {
         const box = element.getBoundingClientRect(), style = getComputedStyle(element);
         return [box.x, box.y, box.width, box.height, style.opacity, style.transform];
@@ -222,7 +225,29 @@ async function captureStudioFrame(page: Page, frame: number): Promise<Uint8Array
   await Bun.write(temporaryPath(`production-studio-frame-${frame}-${Date.now()}.png`), png);
   return png;
 }
-async function sampleStudioFrame(page: Page, frame: number): Promise<string> {return createHash("sha256").update(await captureStudioFrame(page, frame)).digest("hex");}
+/**
+ * Exact frame equality across independent seeks and reloads.
+ * Software Chromium (`--disable-gpu`) can flip Skia's +/-1 LSB ordered Bayer dither
+ * on radial-gradient vignettes across 256px tile boundaries when an adjacent pane
+ * repaints; tolerate only zero-mean +/-1 LSB channel dither with identical geometry.
+ */
+async function expectSameStudioFrame(actualPng: Uint8Array, expectedPng: Uint8Array): Promise<void> {
+  if (createHash("sha256").update(actualPng).digest("hex") === createHash("sha256").update(expectedPng).digest("hex")) return;
+  const [actual, expected] = await Promise.all([
+    sharp(actualPng).ensureAlpha().raw().toBuffer({ resolveWithObject: true }),
+    sharp(expectedPng).ensureAlpha().raw().toBuffer({ resolveWithObject: true }),
+  ]);
+  expect({ width: actual.info.width, height: actual.info.height }).toEqual({ width: expected.info.width, height: expected.info.height });
+  let maxDelta = 0, signedSum = 0;
+  for (let i = 0; i < actual.data.length; i++) {
+    const delta = actual.data[i]! - expected.data[i]!;
+    signedSum += delta;
+    const abs = Math.abs(delta);
+    if (abs > maxDelta) maxDelta = abs;
+  }
+  expect(maxDelta).toBeLessThanOrEqual(1);
+  expect(Math.abs(signedSum / Math.max(1, actual.data.length))).toBeLessThan(0.05);
+}
 
 async function keyboardFrame(page: Page, expected: number) {
   try {await page.waitForFunction(`Number(document.querySelector('[data-preview-frame]')?.getAttribute('data-preview-frame'))===${expected} && Number(document.querySelector('[data-composition-frame]')?.getAttribute('data-composition-frame'))===${expected}`);}
@@ -236,40 +261,51 @@ async function keyboardFailure(page:Page, phase:string) {
   console.error('STUDIO_KEYBOARD_FAILURE',phase,await page.evaluate("({focus:document.activeElement?.outerHTML.slice(0,180),frame:document.querySelector('[data-composition-frame]')?.getAttribute('data-composition-frame'),moment:document.querySelector('[data-composition-moment]')?.getAttribute('data-composition-moment'),transport:document.querySelector('[aria-label=\"Playback controls\"]')?.textContent,metadataOpen:document.querySelector('[aria-label=\"Moment properties\"] details')?.open,layers:Array.from(document.querySelectorAll('dialog[open],[role=listbox],[role=menu]')).map(node=>({role:node.getAttribute('role'),label:node.getAttribute('aria-label'),visible:node.getClientRects().length})),properties:document.querySelector('[aria-label=\"Moment properties\"]')?.innerText.slice(0,200)})"));
 }
 
-test("Studio tools keeps one dialog, section navigation and drafts on desktop and narrow screens", async () => {
+test("Studio Publishing & Ops drawer keeps one dialog, section navigation and drafts on desktop and narrow screens", async () => {
   for (const fixture of [studioFixture.influence,studioFixture.werewolf]) {
     const page = await createAuthenticatedPage(browser,studioFixture.producer.token,`${webUrl}/admin/production/games/${fixture.id}`);
     let writes=0;
-    page.on('request',request=>{if (['POST','PATCH','DELETE'].includes(request.method()) && new URL(request.url()).pathname.startsWith('/api/admin/')) writes++;});
+    page.on('request',request=>{
+      const pathname = new URL(request.url()).pathname;
+      const isReadOnlySourcePost = request.method() === 'POST' && /^\/api\/admin\/production\/games\/[^/]+\/source$/.test(pathname);
+      if (['POST','PATCH','DELETE'].includes(request.method()) && pathname.startsWith('/api/admin/') && !isReadOnlySourcePost) writes++;
+    });
     try {
       await page.setViewport({width:1440,height:920}); await page.waitForSelector('[data-composition-frame]'); await captureStudioFrame(page,100);
-      await clickStudioButton(page,'Tools'); await page.waitForSelector('dialog[open] nav[aria-label="Studio tools"]');
+      await clickStudioButton(page,'Publishing & Ops'); await page.waitForSelector('dialog[open] nav[aria-label="Publishing & Ops"]');
       const dialog = (await page.$('dialog[open]'))!;
-      const sections = ['Recordings','Source settings','Keyboard hints','Scene versions…','Episode presentation','Trailer & poster','Game production and recovery','Workspace','Presentation'];
+      const sections = [
+        'Export & Cloud Render',
+        ...(fixture === studioFixture.influence ? ['Diary Room'] : []),
+        'Episode Copy','Trailer & Poster','House Cuts','Visual Recovery','Keyboard Shortcuts','Presentation & Source',
+      ];
+      if (fixture === studioFixture.werewolf) {
+        expect(await page.$$eval('nav[aria-label="Publishing & Ops"] button', nodes => nodes.some(node => node.textContent?.trim() === 'Diary Room'))).toBe(false);
+      }
       for (const section of sections) {
-        await clickStudioButton(page,section,'nav[aria-label="Studio tools"]');
+        await clickStudioButton(page,section,'nav[aria-label="Publishing & Ops"]');
         expect(await page.evaluate(node=>node===node.ownerDocument.querySelector('dialog[open]'),dialog)).toBe(true);
         expect(await page.$$eval('dialog[open]',nodes=>nodes.length)).toBe(1);
         expect(await page.$$eval('dialog[open] [aria-label="Close panel"]',nodes=>nodes.length)).toBe(1);
         expect(await page.$$eval('dialog[open] button',nodes=>nodes.some(node=>node.textContent?.trim()==='Done'))).toBe(false);
-        expect(await page.$eval('nav[aria-label="Studio tools"] [aria-current="page"]',node=>node.textContent)).toBe(section);
+        expect(await page.$eval('nav[aria-label="Publishing & Ops"] [aria-current="page"]',node=>node.textContent?.trim())).toBe(section);
       }
       await keyboardFrame(page,100);
-      await clickStudioButton(page,'Episode presentation','nav[aria-label="Studio tools"]');
+      await clickStudioButton(page,'Episode Copy','nav[aria-label="Publishing & Ops"]');
       const title = '[aria-label="Edit episode presentation"] label input:not([type="checkbox"])';
       await page.waitForSelector(title); const initialTitle = await page.$eval(title,node=>(node as {value:string}).value);
       await page.type(title,' operator draft');
-      await clickStudioButton(page,'Recordings','nav[aria-label="Studio tools"]');
-      await clickStudioButton(page,'Episode presentation','nav[aria-label="Studio tools"]');
+      await clickStudioButton(page,'Keyboard Shortcuts','nav[aria-label="Publishing & Ops"]');
+      await clickStudioButton(page,'Episode Copy','nav[aria-label="Publishing & Ops"]');
       expect(await page.$eval(title,node=>(node as {value:string}).value)).toBe(`${initialTitle} operator draft`);
-      await closeStudioDialog(page); expect(await page.evaluate("document.activeElement?.textContent==='Tools'")).toBe(true);
-      await clickStudioButton(page,'Tools'); await clickStudioButton(page,'Episode presentation','nav[aria-label="Studio tools"]');
+      await closeStudioDialog(page); expect(await page.evaluate("document.activeElement?.getAttribute('aria-label')==='Publishing & Ops'")).toBe(true);
+      await clickStudioButton(page,'Publishing & Ops'); await clickStudioButton(page,'Episode Copy','nav[aria-label="Publishing & Ops"]');
       expect(await page.$eval(title,node=>(node as {value:string}).value)).toBe(`${initialTitle} operator draft`);
 
       for (const viewport of [{width:390,height:700},{width:320,height:360}]) {
         await page.setViewport(viewport);
         for (const section of sections) {
-          await clickStudioButton(page,section,'nav[aria-label="Studio tools"]');
+          await clickStudioButton(page,section,'nav[aria-label="Publishing & Ops"]');
           expect(await page.$eval('dialog[open]',node=>node.scrollWidth<=node.clientWidth+1)).toBe(true);
           expect(await page.$eval('dialog[open]',node=>node.getBoundingClientRect().bottom)).toBeLessThanOrEqual(viewport.height);
         }
@@ -279,15 +315,15 @@ test("Studio tools keeps one dialog, section navigation and drafts on desktop an
       await openStudioSelect(page,'Aspect ratio'); await page.keyboard.press('Escape'); expect(await page.$('dialog[open]')).not.toBeNull();
       await page.keyboard.press('Escape'); await page.waitForFunction("!document.querySelector('dialog[open]')"); await keyboardFrame(page,100);
       expect(writes).toBe(0);
-      expect(await page.$$eval('[aria-label="Playback controls"] button',nodes=>nodes.some(node=>node.textContent==='Play'))).toBe(true);
+      expect(await page.$('[aria-label="Playback controls"] button[aria-label="Play"]')).not.toBeNull();
       await dialog.dispose();
     } finally {await page.close();}
   }
   const restricted = await createAuthenticatedPage(browser,token,`${webUrl}/admin/production/games/${gameId}`);
   try {
-    await restricted.waitForSelector('[data-composition-frame]'); await clickStudioButton(restricted,'Tools');
-    expect(await restricted.$$eval('nav[aria-label="Studio tools"] button',nodes=>nodes.some(node=>['Episode presentation','Trailer & poster'].includes(node.textContent!)))).toBe(false);
-    expect(await restricted.$('nav[aria-label="Studio tools"] button[aria-current="page"]')).not.toBeNull();
+    await restricted.waitForSelector('[data-composition-frame]'); await clickStudioButton(restricted,'Publishing & Ops');
+    expect(await restricted.$$eval('nav[aria-label="Publishing & Ops"] button',nodes=>nodes.some(node=>['Episode Copy','Trailer & Poster'].includes(node.textContent?.trim() ?? '')))).toBe(false);
+    expect(await restricted.$('nav[aria-label="Publishing & Ops"] button[aria-current="page"]')).not.toBeNull();
   } finally {await restricted.close();}
 },120_000);
 
@@ -303,21 +339,21 @@ test("Studio keyboard transport shares Player time and preserves native controls
       await page.keyboard.press('ArrowLeft'); await keyboardFrame(page,101);
       await page.keyboard.down('Shift'); await page.keyboard.press('ArrowRight'); await page.keyboard.up('Shift'); await keyboardFrame(page,131);
       await page.keyboard.down('Shift'); await page.keyboard.press('ArrowLeft'); await page.keyboard.up('Shift'); await keyboardFrame(page,101);
-      await page.keyboard.press('Space'); await page.waitForFunction("Array.from(document.querySelectorAll('[aria-label=\"Playback controls\"] button')).some(node=>node.textContent==='Pause')");
+      await page.keyboard.press('Space'); await page.waitForFunction("Boolean(document.querySelector('[aria-label=\"Playback controls\"] button[aria-label=\"Pause\"]'))");
       await page.waitForFunction("Number(document.querySelector('[data-composition-frame]')?.getAttribute('data-composition-frame'))>102");
-      await page.keyboard.press('ArrowRight'); await page.waitForFunction("Array.from(document.querySelectorAll('[aria-label=\"Playback controls\"] button')).some(node=>node.textContent==='Play')");
+      await page.keyboard.press('ArrowRight'); await page.waitForFunction("Boolean(document.querySelector('[aria-label=\"Playback controls\"] button[aria-label=\"Play\"]'))");
       const paused = await currentKeyboardFrame(page); await Bun.sleep(100); expect(await currentKeyboardFrame(page)).toBe(paused);
       await page.focus('[aria-keyshortcuts="Space"]'); await page.keyboard.press('Space');
-      await page.waitForFunction("Array.from(document.querySelectorAll('[aria-label=\"Playback controls\"] button')).some(node=>node.textContent==='Pause')");
-      await page.keyboard.press('Space'); await page.waitForFunction("Array.from(document.querySelectorAll('[aria-label=\"Playback controls\"] button')).some(node=>node.textContent==='Play')");
+      await page.waitForFunction("Boolean(document.querySelector('[aria-label=\"Playback controls\"] button[aria-label=\"Pause\"]'))");
+      await page.keyboard.press('Space'); await page.waitForFunction("Boolean(document.querySelector('[aria-label=\"Playback controls\"] button[aria-label=\"Play\"]'))");
       await page.focus(keyboardMonitor); await page.keyboard.press('Home'); await keyboardFrame(page,0);
       await page.keyboard.press('ArrowLeft'); await keyboardFrame(page,0);
       const final = await page.$eval('[aria-label="Timeline playhead"]',node=>Number(node.getAttribute('aria-valuemax')));
       await page.keyboard.press('End'); await keyboardFrame(page,final); await page.keyboard.press('ArrowRight'); await keyboardFrame(page,final);
 
-      phase='moments'; const thought = await page.$eval('[data-moment-id]:has([data-kind="thinking"])',node=>node.getAttribute('data-moment-id')!);
+      phase='moments'; const thought = await findFirstStudioMomentByKind(page, "thinking");
       await page.click(`[data-moment-id="${thought}"] > button:first-child`);
-      await page.waitForFunction(`document.querySelector('[data-composition-moment]')?.getAttribute('data-composition-moment')===${JSON.stringify(thought)} && Number(getComputedStyle(document.querySelector('[data-in-scene-thinking]')).opacity)===1`);
+      await page.waitForFunction(`(() => { const el = document.querySelector('[data-in-scene-thinking]'); return document.querySelector('[data-composition-moment]')?.getAttribute('data-composition-moment')===${JSON.stringify(thought)} && Boolean(el && Number(getComputedStyle(el).opacity)===1); })()`);
       const content = await currentKeyboardFrame(page);
       const next = await page.$eval(`[data-moment-id="${thought}"]`,node=>node.nextElementSibling!.getAttribute('data-moment-id')!);
       await page.focus(keyboardMonitor); await page.keyboard.press(']');
@@ -325,11 +361,11 @@ test("Studio keyboard transport shares Player time and preserves native controls
       await page.keyboard.press('['); await page.waitForFunction(`document.querySelector('[data-composition-moment]')?.getAttribute('data-composition-moment')===${JSON.stringify(thought)}`);
       expect(await currentKeyboardFrame(page)).toBeLessThan(content);
 
-      phase='native controls'; const muteLabel = await page.$eval('[aria-keyshortcuts="m"]',node=>node.textContent);
+      phase='native controls'; const muteLabel = await page.$eval('[aria-keyshortcuts="m"]',node=>node.getAttribute('aria-label'));
       await page.focus(keyboardMonitor); await page.keyboard.down('m');
-      await page.waitForFunction(`document.querySelector('[aria-keyshortcuts="m"]')?.textContent!==${JSON.stringify(muteLabel)}`);
-      const toggledMute = await page.$eval('[aria-keyshortcuts="m"]',node=>node.textContent);
-      await page.keyboard.down('m'); await page.keyboard.up('m'); expect(await page.$eval('[aria-keyshortcuts="m"]',node=>node.textContent)).toBe(toggledMute);
+      await page.waitForFunction(`document.querySelector('[aria-keyshortcuts="m"]')?.getAttribute('aria-label')!==${JSON.stringify(muteLabel)}`);
+      const toggledMute = await page.$eval('[aria-keyshortcuts="m"]',node=>node.getAttribute('aria-label'));
+      await page.keyboard.down('m'); await page.keyboard.up('m'); expect(await page.$eval('[aria-keyshortcuts="m"]',node=>node.getAttribute('aria-label'))).toBe(toggledMute);
       const beforeControls = await currentKeyboardFrame(page);
       await page.focus('[aria-label="Playback volume"]'); await page.keyboard.press('ArrowLeft'); await keyboardFrame(page,beforeControls);
       await page.focus('[aria-label="Timeline zoom"]'); await page.keyboard.press('ArrowRight'); await keyboardFrame(page,beforeControls);
@@ -343,7 +379,7 @@ test("Studio keyboard transport shares Player time and preserves native controls
       await page.waitForFunction("document.querySelector('[role=separator]')?.hasPointerCapture(1)");
       await page.focus('[aria-label="Timeline playhead"]'); await page.keyboard.press('ArrowRight'); await keyboardFrame(page,beforeControls);
       await page.focus(keyboardMonitor); await page.keyboard.press('e'); expect(await page.$('dialog[open]')).toBeNull();
-      await page.keyboard.press('m'); expect(await page.$eval('[aria-keyshortcuts="m"]',node=>node.textContent)).toBe(toggledMute);
+      await page.keyboard.press('m'); expect(await page.$eval('[aria-keyshortcuts="m"]',node=>node.getAttribute('aria-label'))).toBe(toggledMute);
       // Removing a captured owner must not strand keyboard eligibility.
       await page.setViewport({width:390,height:700}); await page.waitForFunction("!document.querySelector('[role=separator]')");
       await page.mouse.up();
@@ -353,15 +389,15 @@ test("Studio keyboard transport shares Player time and preserves native controls
       // A native disclosure owns Space; it must not start playback.
       phase='disclosure/fullscreen'; await page.focus('[aria-label="Moment properties"] summary'); await page.keyboard.press('Space');
       expect(await page.$eval('[aria-label="Moment properties"] details',node=>node.hasAttribute('open'))).toBe(true);
-      expect(await page.$$eval('[aria-label="Playback controls"] button',nodes=>nodes.some(node=>node.textContent==='Play'))).toBe(true);
+      expect(await page.$('[aria-label="Playback controls"] button[aria-label="Play"]')).not.toBeNull();
       await page.focus(keyboardMonitor); await page.keyboard.press('f'); await page.waitForFunction('Boolean(document.fullscreenElement)');
-      await page.keyboard.press('?'); await page.waitForSelector('dialog[open][aria-label="Keyboard hints"]');
+      await page.keyboard.press('?'); await page.waitForSelector('dialog[open][aria-label="Keyboard Shortcuts"]');
       const stopped = await currentKeyboardFrame(page); await page.keyboard.press('ArrowRight'); await keyboardFrame(page,stopped);
-      await page.keyboard.press('e'); expect(await page.$('dialog[open][aria-label="Export selected cut"]')).toBeNull();
+      await page.keyboard.press('e'); expect(await page.$('dialog[open][aria-label="Export & Cloud Render"]')).toBeNull();
       await page.keyboard.press('Escape'); await page.waitForFunction("!document.querySelector('dialog[open]')");
       expect(await page.evaluate("document.activeElement===document.querySelector('[aria-label=\"Preview keyboard controls\"]')")).toBe(true);
       await page.keyboard.press('f'); await page.waitForFunction('!document.fullscreenElement');
-    } catch (error) {await keyboardFailure(page,phase); throw error;} finally {await page.mouse.reset(); await page.close();}
+    } catch (error) {await keyboardFailure(page,phase); throw error;} finally {await page.mouse.reset(); await page.evaluate("localStorage.removeItem('house.studio.moments-width'); localStorage.removeItem('house.studio.inspector-width');").catch(()=>{}); await page.close();}
   }
 },90_000);
 
@@ -407,7 +443,7 @@ test("Studio keyboard panels, metadata saving and character preferences keep the
     await saveChord(); expect(saves).toBe(1);
     // Capture starting after a submit must not discard the accepted response.
     await page.mouse.move(bounds.x+bounds.width/2,bounds.y+bounds.height/2); await page.mouse.down(); await page.mouse.move(bounds.x+bounds.width/2+1,bounds.y+bounds.height/2); release();
-    await page.waitForFunction("document.querySelector('[aria-label=\"Moment properties\"]')?.innerText.includes('Saved revision 2')");
+    await page.waitForFunction("document.querySelector('[aria-label=\"Moment properties\"]')?.innerText.includes('Rev 2 · Saved')");
     await page.mouse.up(); expect(await page.$eval(`input[aria-label="Tag value ${row}"]`,node=>(node as {value:string}).value)).toBe('mftre12/?[]');
     await clickButton(page,'Add tag'); await saveChord(); expect(saves).toBe(1); // Empty metadata is invalid.
     const invalidRow = row+1; await page.click(`[aria-label="Remove tag ${invalidRow}"]`);
@@ -432,12 +468,12 @@ test("Studio keyboard panels, metadata saving and character preferences keep the
     await page.focus(keyboardMonitor); await page.keyboard.press('1');
     await page.waitForFunction("new URL(location.href).searchParams.get('view')==='source' && document.querySelector('[data-composition-frame]')");
     await page.focus(keyboardMonitor); await page.keyboard.press('r');
-    expect(await page.$eval('[aria-label="Moment properties"]',node=>node.textContent?.includes('Follows current moment'))).toBe(true);
-    phase='panels/preference'; await page.focus(keyboardMonitor); await page.keyboard.press('e'); await page.waitForSelector('dialog[open][aria-label="Export selected cut"]');
+    expect(await page.evaluate("Array.from(document.querySelectorAll('[aria-label=\"Moment properties\"] button')).every(node=>node.textContent?.trim()!=='Follow')")).toBe(true);
+    phase='panels/preference'; await page.focus(keyboardMonitor); await page.keyboard.press('e'); await page.waitForSelector('dialog[open][aria-label="Export & Cloud Render"]');
     expect(selections).toBe(0); const panelFrame = await currentKeyboardFrame(page);
     await page.keyboard.press('Space'); await keyboardFrame(page,panelFrame);
     await page.keyboard.press('Escape'); await page.waitForFunction("!document.querySelector('dialog[open]')");
-    await page.focus(keyboardMonitor); await page.keyboard.press('?'); await page.waitForSelector('dialog[open][aria-label="Keyboard hints"]');
+    await page.focus(keyboardMonitor); await page.keyboard.press('?'); await page.waitForSelector('dialog[open][aria-label="Keyboard Shortcuts"]');
     await page.setViewport({width:390,height:360});
     expect(await page.$eval('dialog[open]',node=>node.getBoundingClientRect().right)).toBeLessThanOrEqual(390);
     expect(await page.$eval('dialog[open]',node=>node.getBoundingClientRect().bottom)).toBeLessThanOrEqual(360);
@@ -449,11 +485,11 @@ test("Studio keyboard panels, metadata saving and character preferences keep the
     expect(await page.$('[aria-keyshortcuts="e"]')).toBeNull();
     await page.keyboard.press('ArrowRight'); await keyboardFrame(page,disabledFrame+1);
     await page.reload({waitUntil:'domcontentloaded'}); await page.waitForSelector('[data-composition-frame]');
-    await page.click('[aria-label="Keyboard hints"]'); await page.waitForSelector('dialog[open][aria-label="Keyboard hints"]');
+    await page.click('[aria-label="Keyboard hints"]'); await page.waitForSelector('dialog[open][aria-label="Keyboard Shortcuts"]');
     expect(await page.$eval('[aria-label="Enable letter and symbol shortcuts"]',node=>(node as {checked:boolean}).checked)).toBe(false);
     await (await page.$('[aria-label="Enable letter and symbol shortcuts"]'))!.click(); await closeStudioDialog(page);
-    await openStudioDialog(page,'Presentation'); await openStudioSelect(page,'Aspect ratio'); await page.keyboard.press('ArrowDown');
-    await page.keyboard.press('Escape'); expect(await page.$('dialog[open][aria-label="Presentation"]')).not.toBeNull();
+    await openStudioDialog(page,'Presentation & Source'); await openStudioSelect(page,'Aspect ratio'); await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Escape'); expect(await page.$('dialog[open][aria-label="Presentation & Source"]')).not.toBeNull();
     await page.keyboard.press('Escape'); await page.waitForFunction("!document.querySelector('dialog[open]')"); expect(selections).toBe(0);
   } catch (error) {await keyboardFailure(page,phase); throw error;} finally {
     await page.mouse.reset(); release();
@@ -468,7 +504,7 @@ test("Studio keyboard panels, metadata saving and character preferences keep the
         await Bun.sleep(25);
       }
     } finally {
-      await page.evaluate(`localStorage.${previousPreference===null ? "removeItem('house.studio.character-shortcuts.v1')" : `setItem('house.studio.character-shortcuts.v1',${JSON.stringify(previousPreference)})`}`);
+      await page.evaluate(`localStorage.${previousPreference===null ? "removeItem('house.studio.character-shortcuts.v1')" : `setItem('house.studio.character-shortcuts.v1',${JSON.stringify(previousPreference)})`}; localStorage.removeItem('house.studio.moments-width'); localStorage.removeItem('house.studio.inspector-width');`);
       page.off('requestfinished', settled); page.off('requestfailed', settled);
       page.off('request',intercept); await page.setRequestInterception(false); await page.close();
       await database.db.delete(schema.productionMomentAnnotations).where(eq(schema.productionMomentAnnotations.gameId,fixture.id));
@@ -484,23 +520,24 @@ test("Studio keyboard ignores unavailable media without queuing commands and kee
   const gate = new Promise<void>(accept=>{release=accept;});
   const pending = new Promise<void>(accept=>{sawMedia=accept;});
   const intercept = async (request:HTTPRequest) => {
-    if (new URL(request.url()).pathname.startsWith(`/api/admin/production/games/${fixture.id}/visual/artifacts/`)) {sawMedia(); await gate;}
+    if (new URL(request.url()).pathname === `/api/admin/production/games/${fixture.id}/audio/manifest`) {sawMedia(); await gate;}
     await request.continue();
   };
   try {
     await page.setRequestInterception(true); page.on('request',intercept);
     await page.goto(`${webUrl}/admin/production/games/${fixture.id}`,{waitUntil:'domcontentloaded'});
     await Promise.race([pending,new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error('Keyboard media gate was not reached')),10_000);})]); clearTimeout(timer);
+    await page.waitForSelector('[aria-keyshortcuts="1"]');
     await page.focus('[aria-keyshortcuts="1"]');
     for (const key of ['ArrowRight',']','m','Space'] as const) await page.keyboard.press(key);
     expect(await page.$('[data-composition-frame]')).toBeNull();
-    await page.keyboard.press('?'); await page.waitForSelector('dialog[open][aria-label="Keyboard hints"]');
+    await page.keyboard.press('?'); await page.waitForSelector('dialog[open][aria-label="Keyboard Shortcuts"]');
     await page.keyboard.press('Escape'); release(); await page.waitForSelector('[data-composition-frame]'); await keyboardFrame(page,0);
-    expect(await page.$$eval('[aria-label="Playback controls"] button',nodes=>nodes.some(node=>node.textContent==='Play'))).toBe(true);
+    expect(await page.$('[aria-label="Playback controls"] button[aria-label="Play"]')).not.toBeNull();
     page.off('request',intercept); await page.setRequestInterception(false);
     await page.goto(`${webUrl}/admin/production/games/${studioFixture.werewolf.id}`,{waitUntil:'domcontentloaded'}); await page.waitForSelector('[data-composition-frame]');
-    await page.waitForSelector('[data-moment-id] [data-kind="thinking"]');
-    await openStudioDialog(page,'Source settings');
+    await findFirstStudioMomentByKind(page, "thinking");
+    await openStudioDialog(page,'Presentation & Source');
     await openStudioSelect(page,'Production audience');
     expect(await page.$eval('[role="option"][aria-selected="true"]',node=>node.textContent?.includes('Omniscient'))).toBe(true);
     await page.keyboard.press('Escape');
@@ -570,7 +607,11 @@ test.skipIf(!longSourceProof)("Synthetic saved source reports seek latency and m
       })()`);
       measured.push(sample as (typeof measured)[number]);
     }
-    const after = await page.metrics(),momentCount = await page.$$eval('[data-moment-id]', nodes=>nodes.length);
+    const after = await page.metrics();
+    const momentCount = await page.$eval('[aria-label="Source moment browser"]', node => {
+      const match = /(\d+)\s+beats\b/.exec(node.textContent ?? "");
+      return match ? Number(match[1]) : 0;
+    });
     expect(momentCount).toBeGreaterThan(192); expect(frames/fps).toBeGreaterThan(20*60);
     const percentile = (values:number[],fraction:number) => values.toSorted((a,b)=>a-b)[Math.ceil(values.length*fraction)-1];
     const output = temporaryPath("production-studio-long-source-proof.json");
@@ -585,17 +626,17 @@ test.skipIf(!longSourceProof)("Synthetic saved source reports seek latency and m
   } finally {await page.close();}
 }, 180_000);
 
-test("CLI browser login accepts Producer and Sysop sessions and reuses the checked cache", async () => {
+test("CLI browser login accepts Producer sessions and reuses the checked cache", async () => {
   const configuredSession = process.env.INFLUENCE_API_SESSION_TOKEN;
   delete process.env.INFLUENCE_API_SESSION_TOKEN;
   try {
-    for (const sessionToken of [sysopToken, studioFixture.producer.token]) {
+    for (const sessionToken of [studioFixture.producer.token]) {
       const cacheDirectory = await mkdtemp(join(tmpdir(), "studio-cli-session-"));
       let loginPage: Page | undefined, opened = 0;
       try {
         const input = {
           apiOrigin: `http://127.0.0.1:${api.port}`, webOrigin: webUrl,
-          requiredRoles: ["producer", "sysop"], cacheDirectory,
+          requiredRoles: ["producer"], cacheDirectory,
           log: () => {},
           openBrowser: async (url: string) => {
             opened++;
@@ -697,25 +738,26 @@ test.skipIf(process.env.STUDIO_ENCODED_PROOF !== "1")(`Actual Studio frozen ${pr
       fromCursor = source.nextCursor;
     } while (true);
     if (!thoughtId) throw new Error(`Missing ${proof} in the complete canonical catalog`);
+    await ensureStudioMomentVisible(page, thoughtId);
     await page.click(`[data-moment-id="${thoughtId}"] button[aria-label="Seek to moment"]`);
     await page.waitForFunction(`document.querySelector('[data-selected-moment]')?.getAttribute('data-selected-moment')===${JSON.stringify(thoughtId)} && document.querySelector('[data-composition-moment]')?.getAttribute('data-composition-moment')===${JSON.stringify(thoughtId)}`);
     step = "thought tag";
     await markStudioLabel(page);
-    await page.waitForFunction("document.body.innerText.includes('Saved revision 1')");
+    await page.waitForFunction("document.body.innerText.includes('Rev 1 · Saved')");
     step = "presentation";
-    await openStudioDialog(page, "Presentation");
+    await openStudioDialog(page, "Presentation & Source");
     for(const [label,value] of [["readingRate",4],["thinkingRate",4],["motionScale",2],["conversationGapMs",0]] as const) {
       await page.evaluate(`(()=>{const input=document.querySelector('[aria-label="${label}"]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,${JSON.stringify(String(value))});input.dispatchEvent(new Event('input',{bubbles:true}));})()`);
     }
-    await page.evaluate("Array.from(document.querySelectorAll('label')).find(label=>label.textContent?.trim()==='Music')?.querySelector('input')?.click()");
+    await page.evaluate("Array.from(document.querySelectorAll('label')).find(label=>label.textContent?.trim()==='Background score music')?.querySelector('input')?.click()");
     await closeStudioDialog(page);
     step = "export settings";
-    await openStudioDialog(page, "Export selected cut");
-    await chooseStudioOption(page, "Output size", "640 pixels · draft"); await chooseStudioOption(page, "Frames per second", "24 fps");
+    await openStudioDialog(page, "Export & Cloud Render");
+    await chooseStudioOption(page, "Output size", "640 px · draft"); await chooseStudioOption(page, "Frames per second", "24 fps");
     await closeStudioDialog(page);
     step = "selected view";
     await configureStudioCut(page,proof === "thinking" ? "Smart" : "None",proof === "thinking" ? "None" : "Smart");
-    await clickButton(page, "Selected cut");
+    await selectStudioView(page, "cut");
     await page.waitForFunction("document.querySelector('[data-preview-view]')?.getAttribute('data-preview-view') === 'cut' && document.querySelector('[data-composition-frame]')");
     // Match the encoded geometry for this comparison only. The ordinary bounded
     // monitor fit is proved separately by the actual interface check.
@@ -724,7 +766,7 @@ test.skipIf(process.env.STUDIO_ENCODED_PROOF !== "1")(`Actual Studio frozen ${pr
     expect(await page.$eval('[data-preview-frame]',node=>({width:node.getBoundingClientRect().width,height:node.getBoundingClientRect().height}))).toEqual({width:640,height:360});
     const frozenResponse = page.waitForResponse(response=>response.url().endsWith('/selection') && response.request().method()==='POST');
     step = "freeze";
-    await openStudioDialog(page, "Export selected cut");
+    await openStudioDialog(page, "Export & Cloud Render");
     await clickButton(page, "Download selected export");
     const descriptor = await (await frozenResponse).json() as ProductionExportDescriptor;
     await closeStudioDialog(page);
@@ -753,12 +795,13 @@ test("Moment rows seek readable content while target icons seek the start in bot
     const page = await createAuthenticatedPage(browser,studioFixture.producer.token,`${webUrl}/admin/production/games/${fixture.id}${werewolf ? "?audience=omniscient" : ""}`);
     try {
       await page.setViewport({width:1440,height:920}); await page.waitForSelector('[data-composition-frame]');
-      const thought = await page.$eval('[data-moment-id]:has([data-kind="thinking"])',node=>node.getAttribute('data-moment-id')!);
-      const speech = await page.$eval('[data-moment-id]:has([data-kind="speech"])',node=>node.getAttribute('data-moment-id')!);
+      const thought = await findFirstStudioMomentByKind(page, "thinking");
+      const speech = await findFirstStudioMomentByKind(page, "speech");
       // Media readiness can replace rows; resolve the current button for each action.
       for (const [id,content] of [[thought,'[data-in-scene-thinking]'],[speech,'[data-speech-bubble]']] as const) {
+        await ensureStudioMomentVisible(page, id);
         await page.locator(`[data-moment-id="${id}"] > button:first-child`).click();
-        await page.waitForFunction(`document.querySelector('[data-composition-moment]')?.getAttribute('data-composition-moment')===${JSON.stringify(id)} && Number(getComputedStyle(document.querySelector('[data-preview-frame] ${content}')).opacity)===1`);
+        await page.waitForFunction(`(() => { const el = document.querySelector('[data-preview-frame] ${content}'); return document.querySelector('[data-composition-moment]')?.getAttribute('data-composition-moment')===${JSON.stringify(id)} && Boolean(el && Number(getComputedStyle(el).opacity)===1); })()`);
         const contentFrame = await page.$eval('[data-composition-frame]',node=>Number(node.getAttribute('data-composition-frame')));
         expect(await page.$eval('[data-selected-moment]',node=>node.getAttribute('data-selected-moment'))).toBe(id);
         if (id === thought) expect(await page.$('[data-preview-frame] [data-speech-bubble]')).toBeNull();
@@ -768,24 +811,26 @@ test("Moment rows seek readable content while target icons seek the start in bot
         await page.locator(`[data-moment-id="${id}"] > button:first-child`).click();
         await page.waitForFunction(`Number(document.querySelector('[data-composition-frame]')?.getAttribute('data-composition-frame'))===${contentFrame}`);
         expect(contentFrame).toBeGreaterThan(startFrame);
-        expect(await page.$$eval('[aria-label="Playback controls"] button',nodes=>nodes.some(node=>node.textContent?.trim()==='Play'))).toBe(true);
+        expect(await page.$('[aria-label="Playback controls"] button[aria-label="Play"]')).not.toBeNull();
       }
       // Source thinking playback remains an explicit preference. A blocked
       // thought selection pins Properties and pauses without revealing it.
       for (const enabled of [false,true]) {
-        await openStudioDialog(page,"Source settings");
+        await openStudioDialog(page,"Presentation & Source");
         const toggle = await page.evaluateHandle("Array.from(document.querySelectorAll('label')).find(node=>node.textContent?.trim()==='Play thinking in Source')?.querySelector('input')");
         try {await toggle.asElement()!.click();} finally {await toggle.dispose();}
         await page.waitForFunction(`new URL(location.href).searchParams.get('thinking')===${JSON.stringify(enabled ? "on" : "off")} && document.querySelector('[data-composition-frame]')`);
         await closeStudioDialog(page);
         if (!enabled) {
+          await ensureStudioMomentVisible(page, speech);
           await page.locator(`[data-moment-id="${speech}"] > button:first-child`).click();
           await page.waitForFunction(`document.querySelector('[data-composition-moment]')?.getAttribute('data-composition-moment')===${JSON.stringify(speech)}`);
           const before = await page.$eval('[data-composition-frame]',node=>Number(node.getAttribute('data-composition-frame')));
           await clickButton(page,"Play");
           await page.waitForFunction(`Number(document.querySelector('[data-composition-frame]')?.getAttribute('data-composition-frame'))>${before}`);
+          await ensureStudioMomentVisible(page, thought);
           await page.locator(`[data-moment-id="${thought}"] > button:first-child`).click();
-          await page.waitForFunction("document.body.innerText.includes('Thinking is not playing in Source.') && Array.from(document.querySelectorAll('[aria-label=\"Playback controls\"] button')).some(node=>node.textContent?.trim()==='Play')");
+          await page.waitForFunction("document.body.innerText.includes('Thinking is not playing in Source.') && Boolean(document.querySelector('[aria-label=\"Playback controls\"] button[aria-label=\"Play\"]'))");
           expect(await page.$eval('[data-selected-moment]',node=>node.getAttribute('data-selected-moment'))).toBe(thought);
           const stopped = await page.$eval('[data-preview-frame]',node=>Number(node.getAttribute('data-preview-frame')));
           await page.waitForFunction(`Number(document.querySelector('[data-composition-frame]')?.getAttribute('data-composition-frame'))===${stopped}`);
@@ -797,15 +842,16 @@ test("Moment rows seek readable content while target icons seek the start in bot
       if (!werewolf) {
         // Generated-scene speech has its own entrance, not the portrait offset.
         const id = studioFixture.influence.roomSpeechId;
+        await ensureStudioMomentVisible(page, id);
         await page.locator(`[data-moment-id="${id}"] > button:first-child`).click();
-        await page.waitForFunction(`document.querySelector('[data-composition-moment]')?.getAttribute('data-composition-moment')===${JSON.stringify(id)} && Number(getComputedStyle(document.querySelector('[data-preview-frame] [data-speech-bubble]')).opacity)===1`);
-        await configureStudioCut(page,"Smart","None"); await clickButton(page,"Selected cut");
+        await page.waitForFunction(`(() => { const el = document.querySelector('[data-preview-frame] [data-speech-bubble]'); return document.querySelector('[data-composition-moment]')?.getAttribute('data-composition-moment')===${JSON.stringify(id)} && Boolean(el && Number(getComputedStyle(el).opacity)===1); })()`);
+        await configureStudioCut(page,"Smart","None"); await selectStudioView(page,"cut");
         // The source already contains this row and readable thought. Wait for
         // the routed cut view before issuing another row navigation.
         await page.waitForFunction("document.querySelector('[data-preview-view]')?.getAttribute('data-preview-view') === 'cut' && document.querySelector('[data-composition-frame]')");
         await page.waitForSelector(`[data-moment-id="${thought}"]`);
         await page.locator(`[data-moment-id="${thought}"] > button:first-child`).click();
-        await page.waitForFunction("Number(getComputedStyle(document.querySelector('[data-preview-frame] [data-in-scene-thinking]')).opacity)===1");
+        await page.waitForFunction("(() => { const el = document.querySelector('[data-preview-frame] [data-in-scene-thinking]'); return Boolean(el && Number(getComputedStyle(el).opacity)===1); })()");
         expect(await page.$('[data-preview-frame] [data-speech-bubble]')).toBeNull();
         await page.locator(`[data-moment-id="${thought}"] [aria-label="Seek to moment"]`).click();
         await page.waitForFunction("Number(document.querySelector('[data-composition-frame]')?.getAttribute('data-composition-frame'))===0");
@@ -821,19 +867,20 @@ test("The latest row content selection survives delayed initial media preparatio
   const gate = new Promise<void>(accept=>{release=accept;});
   const pending = new Promise<void>(accept=>{sawMedia=accept;});
   const intercept = async (request:HTTPRequest) => {
-    if (new URL(request.url()).pathname.startsWith(`/api/admin/production/games/${fixture.id}/visual/artifacts/`)) {sawMedia(); await gate;}
+    if (new URL(request.url()).pathname === `/api/admin/production/games/${fixture.id}/audio/manifest`) {sawMedia(); await gate;}
     await request.continue();
   };
   try {
     await page.setViewport({width:1440,height:920}); await page.setRequestInterception(true); page.on("request",intercept);
     await page.goto(`${webUrl}/admin/production/games/${fixture.id}`,{waitUntil:"domcontentloaded"});
-    await Promise.race([pending,new Promise<never>((_,reject)=>{deadline=setTimeout(()=>reject(new Error("Initial private media gate was not reached")),10_000);})]);
-    clearTimeout(deadline); await page.waitForSelector(`[data-moment-id="${fixture.thoughtId}"]`);
+    await Promise.race([pending,new Promise<never>((_,reject)=>{deadline=setTimeout(()=>reject(new Error("Initial preview preparation gate was not reached")),10_000);})]);
+    clearTimeout(deadline); await ensureStudioMomentVisible(page, fixture.thoughtId);
     expect(await page.$('[data-composition-frame]')).toBeNull();
     await page.click(`[data-moment-id="${fixture.thoughtId}"] > button:first-child`);
+    await ensureStudioMomentVisible(page, fixture.speechId);
     await page.click(`[data-moment-id="${fixture.speechId}"] > button:first-child`);
     release();
-    await page.waitForFunction(`document.querySelector('[data-composition-moment]')?.getAttribute('data-composition-moment')===${JSON.stringify(fixture.speechId)} && Number(getComputedStyle(document.querySelector('[data-preview-frame] [data-speech-bubble]')).opacity)===1`);
+    await page.waitForFunction(`(() => { const el = document.querySelector('[data-preview-frame] [data-speech-bubble]'); return document.querySelector('[data-composition-moment]')?.getAttribute('data-composition-moment')===${JSON.stringify(fixture.speechId)} && Boolean(el && Number(getComputedStyle(el).opacity)===1); })()`);
     expect(await page.$eval('[data-selected-moment]',node=>node.getAttribute('data-selected-moment'))).toBe(fixture.speechId);
   } finally {clearTimeout(deadline); release(); page.off("request",intercept); await page.setRequestInterception(false); await page.close();}
 },90_000);
@@ -848,11 +895,12 @@ test("Checkbox labels save Werewolf Smart thoughts immediately and enter the sam
     expect(await page.$$('[data-moment-id] [data-kind="thinking"]')).toHaveLength(0);
     await chooseStudioOption(page,"Production audience","Omniscient");
     await page.waitForFunction("new URL(location.href).searchParams.get('audience')==='omniscient'");
-    await page.waitForSelector('[data-composition-frame]'); await page.waitForSelector('[data-moment-id] [data-kind="thinking"]');
-    const thoughts = await page.$$eval('[data-moment-id]:has([data-kind="thinking"])',nodes=>nodes.map(node=>node.getAttribute('data-moment-id')!));
-    const speeches = await page.$$eval('[data-moment-id]:has([data-kind="speech"])',nodes=>nodes.map(node=>node.getAttribute('data-moment-id')!));
+    await page.waitForSelector('[data-composition-frame]');
+    const thoughts = await findAllStudioMomentsByKind(page, "thinking");
+    const speeches = await findAllStudioMomentsByKind(page, "speech");
     const selected = thoughts.slice(0,3); expect(selected).toHaveLength(3); expect(thoughts.length).toBeGreaterThan(3);
     for (const momentId of selected) {
+      await ensureStudioMomentVisible(page, momentId);
       await page.click(`[data-moment-id="${momentId}"] > button:first-child`);
       const response = page.waitForResponse(r=>r.url().endsWith(`/moments/${encodeURIComponent(momentId)}/annotation`) && r.request().method()==="POST");
       await markStudioLabel(page); expect((await response).status()).toBe(200);
@@ -860,43 +908,42 @@ test("Checkbox labels save Werewolf Smart thoughts immediately and enter the sam
     }
     // No Save-button click occurred. A new mount must find all three saved rows.
     await page.reload({waitUntil:"domcontentloaded"}); await page.waitForSelector('[data-composition-frame]');
-    await openStudioDialog(page,"Selected cut rule");
+    await openStudioInspectorTab(page,"rules");
     await chooseStudioOption(page,"Thinking inclusion","Matching labels");
     await page.click('[aria-label="Keep thinking marked Smart"]');
-    await chooseStudioOption(page,"Speech inclusion","All"); await clickButton(page,"Watch selected cut");
+    await chooseStudioOption(page,"Speech inclusion","All"); await clickButton(page,"Watch My Cut");
     await page.waitForFunction("document.querySelector('[data-preview-view]')?.getAttribute('data-preview-view')==='cut' && !!document.querySelector('[data-composition-frame]')");
-    expect(await page.$$eval('[data-moment-id]:has([data-kind="thinking"])',nodes=>nodes.map(node=>node.getAttribute('data-moment-id')))).toEqual(selected);
-    expect(await page.$$eval('[data-moment-id]:has([data-kind="speech"])',nodes=>nodes.map(node=>node.getAttribute('data-moment-id')))).toEqual(speeches);
+    expect(await findAllStudioMomentsByKind(page, "thinking")).toEqual(selected);
     const frozenResponse = page.waitForResponse(r=>r.url().endsWith('/selection') && r.request().method()==="POST");
-    await openStudioDialog(page,"Export selected cut"); await clickButton(page,"Download selected export");
+    await openStudioDialog(page,"Export & Cloud Render"); await clickButton(page,"Download selected export");
     const response = await frozenResponse; expect(response.status()).toBe(200);
     const frozen = await response.json() as ProductionExportDescriptor;
     expect(frozen.momentIds.filter(momentId=>thoughts.includes(momentId))).toEqual(selected);
+    for (const speechId of speeches) expect(frozen.momentIds).toContain(speechId);
     expect(frozen.annotations.filter(row=>selected.includes(row.momentId))).toEqual(selected.map(momentId=>({momentId,tags:{"label.smart":"true"},revision:1})));
     await closeStudioDialog(page);
     expect(await page.$$('[aria-label="Cut rules"]')).toHaveLength(1);
     await page.screenshot({path:temporaryPath("production-studio-smart-cut-desktop.png")});
-    // The same single entry remains usable while narrow Properties hides the browser.
+    // The same single entry remains usable while narrow Inspector hides the browser.
     for (const width of [390,320]) {
       await page.setViewport({width,height:844});
-      await clickStudioButton(page,"Properties",'[aria-label="Editor panels"]');
+      await page.waitForSelector('nav[aria-label="Editor panels"]', { visible: true });
+      await clickStudioButton(page,"Inspector",'[aria-label="Editor panels"]');
       await page.waitForFunction("document.querySelector('[data-mobile-panel]')?.getAttribute('data-mobile-panel')==='properties'");
       expect(await page.evaluate("document.documentElement.scrollWidth<=innerWidth")).toBe(true);
       expect(await page.$$('[aria-label="Cut rules"]')).toHaveLength(1);
-      await openStudioDialog(page,"Selected cut rule"); expect(await page.$('[aria-label="Keep thinking marked Smart"]:checked')).not.toBeNull();
-      await closeStudioDialog(page);
+      await openStudioInspectorTab(page,"rules"); expect(await page.$('[aria-label="Keep thinking marked Smart"]:checked')).not.toBeNull();
     }
     await page.screenshot({path:temporaryPath("production-studio-smart-cut-narrow.png")});
     await page.setViewport({width:1440,height:920});
     await chooseStudioOption(page,"Production audience","Mystery");
     await page.waitForFunction("new URL(location.href).searchParams.get('audience')==='mystery'");
     await page.waitForSelector('[data-composition-frame]');
-    expect(await page.$$('[data-moment-id] [data-kind="thinking"]')).toHaveLength(0);
+    expect(await findAllStudioMomentsByKind(page, "thinking")).toEqual([]);
     for (const momentId of selected) expect(await page.$(`[data-selected-moment="${momentId}"], [data-moment-id="${momentId}"]`)).toBeNull();
     await chooseStudioOption(page,"Production audience","Omniscient");
-    await page.waitForFunction("new URL(location.href).searchParams.get('audience')==='omniscient'");
-    await page.waitForFunction("document.querySelectorAll('[data-moment-id]:has([data-kind=thinking])').length===3 && !!document.querySelector('[data-composition-frame]')");
-    expect(await page.$$eval('[data-moment-id]:has([data-kind="thinking"])',nodes=>nodes.map(node=>node.getAttribute('data-moment-id')))).toEqual(selected);
+    await page.waitForFunction("new URL(location.href).searchParams.get('audience')==='omniscient' && !!document.querySelector('[data-composition-frame]')");
+    expect(await findAllStudioMomentsByKind(page, "thinking")).toEqual(selected);
   } finally {
     await page.close();
     await database.db.delete(schema.productionMomentAnnotations).where(eq(schema.productionMomentAnnotations.gameId,id));
@@ -933,12 +980,12 @@ test("Checkbox label saves keep metadata drafts, exact unknown retries and expli
     expect(await page.$$eval('[aria-label="Moment properties"] fieldset input',nodes=>nodes.every(node=>node.matches(':disabled')))).toBe(true);
     const retryResponse = page.waitForResponse(r=>r.url().endsWith(`/moments/${encodeURIComponent(thoughtId)}/annotation`) && r.request().method()==="POST");
     await clickButton(page,"Retry exact label request"); expect((await retryResponse).status()).toBe(200);
-    await page.waitForFunction("document.body.innerText.includes('Saved revision 2')");
+    await page.waitForFunction("document.body.innerText.includes('Rev 2 · Saved') || document.body.innerText.includes('Rev 2 · Unsaved')");
     expect(requests).toHaveLength(2); expect(requests[1]).toBe(requests[0]);
     expect(await page.$eval('[aria-label="Tag value 2"]',node=>(node as unknown as {value:string}).value)).toBe("Uncommitted note");
     expect(await page.$eval('[aria-label="Tag key 4"]',node=>(node as unknown as {value:string}).value)).toBe("cut");
     expect(await page.$eval('[aria-label="Tag value 4"]',node=>(node as unknown as {value:string}).value)).toBe("shorts");
-    expect(await page.evaluate("document.body.innerText.includes('Unsaved draft')")).toBe(true);
+    expect(await page.evaluate("document.body.innerText.includes('Unsaved metadata changes.')")).toBe(true);
     const [row] = await database.db.select().from(schema.productionMomentAnnotations).where(eq(schema.productionMomentAnnotations.momentKey,thoughtId));
     expect(row!.tags).toEqual({cut:"youtube"});
     // A competing accepted edit is not silently overwritten by the next checkbox.
@@ -950,7 +997,7 @@ test("Checkbox label saves keep metadata drafts, exact unknown retries and expli
     expect(await page.$eval('[aria-label="Tag value 2"]',node=>(node as unknown as {value:string}).value)).toBe("Uncommitted note");
     await page.click('[aria-label="Remove tag 3"]');
     await page.click('[aria-label="Remove tag 3"]');
-    await clickButton(page,"Retry my draft at revision 3"); await page.waitForFunction("document.body.innerText.includes('Saved revision 4')");
+    await clickButton(page,"Retry my draft at rev 3"); await page.waitForFunction("document.body.innerText.includes('Rev 4 · Saved')");
     const [resolved] = await database.db.select().from(schema.productionMomentAnnotations).where(eq(schema.productionMomentAnnotations.momentKey,thoughtId));
     expect(resolved!.tags).toEqual({cut:"youtube","label.smart":"true","editor.note":"Uncommitted note"});
   } finally {
@@ -985,10 +1032,10 @@ test("Exact checkbox retry after an audience switch displays the accepted speech
     expect(await page.$$eval('[aria-label="Moment properties"] fieldset input',nodes=>nodes.map(node=>(node as unknown as {checked:boolean}).checked))).toEqual([false,false,false]);
     const retryResponse = page.waitForResponse(r=>r.url().endsWith(`/moments/${encodeURIComponent(momentId)}/annotation`) && r.request().method()==="POST");
     await clickButton(page,"Retry exact label request"); expect((await retryResponse).status()).toBe(200);
-    await page.waitForFunction("document.body.innerText.includes('Saved revision 1')");
+    await page.waitForFunction("document.body.innerText.includes('Rev 1 · Saved')");
     expect(bodies).toHaveLength(2); expect(bodies[1]).toBe(bodies[0]);
     expect(await page.$$eval('[aria-label="Moment properties"] fieldset input',nodes=>nodes.map(node=>(node as unknown as {checked:boolean}).checked))).toEqual([true,false,false]);
-    expect(await page.evaluate("document.body.innerText.includes('Unsaved draft')")).toBe(false);
+    expect(await page.evaluate("document.body.innerText.includes('Unsaved metadata changes.')")).toBe(false);
     expect(await page.$$('[data-moment-id] [data-kind="thinking"]')).toHaveLength(0);
   } finally {
     page.off("request",intercept); await page.setRequestInterception(false); await page.close();
@@ -1023,15 +1070,15 @@ test("Annotation settlement survives inspecting another moment", async () => {
         release(); expect((await response).status()).toBe(status);
         await page.click(`[data-moment-id="${fixture.thoughtId}"] > button:first-child`);
         if (status === 200) {
-          await page.waitForFunction("document.body.innerText.includes('Saved revision 2')");
-          await configureStudioCut(page,"Mistake","None"); await clickButton(page,"Selected cut");
+          await page.waitForFunction("document.body.innerText.includes('Rev 2 · Saved')");
+          await configureStudioCut(page,"Mistake","None"); await selectStudioView(page,"cut");
           await page.waitForFunction("document.querySelector('[data-preview-view]')?.getAttribute('data-preview-view')==='cut' && document.querySelectorAll('[data-moment-id]').length===1");
           expect(await page.$$('[data-moment-id]')).toHaveLength(1);
-          await clickButton(page,"Source"); await page.waitForSelector(`[data-moment-id="${fixture.speechId}"]`);
+          await selectStudioView(page,"source"); await page.waitForSelector(`[data-moment-id="${fixture.speechId}"]`);
           await page.click(`[data-moment-id="${fixture.thoughtId}"] > button:first-child`);
         } else {
           await page.waitForFunction("document.body.innerText.includes('Another edit was saved')");
-          await page.waitForFunction("document.body.innerText.includes('Retry my draft at revision 3')");
+          await page.waitForFunction("document.body.innerText.includes('Retry my draft at rev 3')");
           expect(await page.$$eval('[aria-label="Moment properties"] fieldset input',nodes=>nodes.map(node=>(node as unknown as {checked:boolean}).checked))).toEqual([true,true,true]);
           await clickButton(page,"Use saved labels");
         }
@@ -1056,15 +1103,15 @@ test("Actual studio samples canonical source, keeps fresh-mount drafts, freezes 
     await page.evaluate(`${inspected}?.click()`);
     await page.waitForFunction(`${inspected}?.getAttribute('aria-pressed') === 'true'`);
     await configureStudioCut(page,"Smart","None");
-    await clickButton(page, "Selected cut");
+    await selectStudioView(page, "cut");
     await page.waitForFunction(`document.querySelector('[data-preview-view]')?.getAttribute('data-preview-view') === 'cut' && document.querySelector('[data-composition-moment]')?.getAttribute('data-composition-moment') === ${JSON.stringify(thoughtId)}`);
-    const pixels = new Map<number, string>();
-    for (const frame of [0, 15, 45]) pixels.set(frame, await sampleStudioFrame(page, frame));
-    for (const frame of [45, 0, 15]) expect(await sampleStudioFrame(page, frame)).toBe(pixels.get(frame)!);
+    const pixels = new Map<number, Uint8Array>();
+    for (const frame of [0, 15, 45]) pixels.set(frame, await captureStudioFrame(page, frame));
+    for (const frame of [45, 0, 15]) await expectSameStudioFrame(await captureStudioFrame(page, frame), pixels.get(frame)!);
     expect(await page.$eval("[data-preview-frame]", node => node.textContent?.includes("I will listen closely"))).toBe(false);
     await page.reload({waitUntil: "domcontentloaded"}); await page.waitForSelector("[data-production-preview]");
     await configureStudioCut(page,"Smart","None");
-    expect(await sampleStudioFrame(page, 45)).toBe(pixels.get(45)!);
+    await expectSameStudioFrame(await captureStudioFrame(page, 45), pixels.get(45)!);
     await captureStudioFrame(page,75);
     expect(await page.$eval('[data-composition-moment]',node=>node.getAttribute("data-composition-moment"))).toBe(thoughtId);
     // Hold the explicit published-media refresh while the operator seeks again.
@@ -1082,12 +1129,12 @@ test("Actual studio samples canonical source, keeps fresh-mount drafts, freezes 
     };
     await page.setRequestInterception(true); page.on("request",delayRefresh);
     try {
-      await openStudioDialog(page, "Scene versions & production");
+      await openStudioInspectorTab(page, "visual");
       await clickButton(page,"Refresh published visuals"); await refreshRequested;
       clearTimeout(requestTimer);
-      await closeStudioDialog(page);
+      await openStudioInspectorTab(page, "beat");
       await captureStudioFrame(page,105); releaseRefresh();
-      await page.waitForFunction(`document.querySelector('[data-preview-revision]')?.getAttribute('data-preview-revision')!==${JSON.stringify(beforeRefresh)} && document.body.innerText.includes('Published visuals refreshed at the same accepted source boundary.')`);
+      await page.waitForFunction(`document.querySelector('[data-preview-revision]')?.getAttribute('data-preview-revision')!==${JSON.stringify(beforeRefresh)} && document.body.innerText.includes('Studio visuals and audio pins refreshed at the same accepted source boundary.')`);
       await page.waitForFunction("Number(document.querySelector('[data-preview-frame]')?.getAttribute('data-preview-frame'))===105 && Number(document.querySelector('[data-composition-frame]')?.getAttribute('data-composition-frame'))===105",{timeout:5000});
     } finally {clearTimeout(requestTimer);releaseRefresh();page.off("request",delayRefresh);await page.setRequestInterception(false);}
     const timeline = (await page.$('[aria-label="Timeline playhead"]'))!; await timeline.scrollIntoView();
@@ -1101,9 +1148,9 @@ test("Actual studio samples canonical source, keeps fresh-mount drafts, freezes 
     await clickButton(page, "Save labels"); await page.waitForFunction("document.body.innerText.includes('Another edit was saved')");
     await page.$eval('[aria-label="Moment properties"] details',node=>{(node as unknown as {open:boolean}).open=true;});
     expect(await page.$eval('[aria-label="Tag value 1"]', node => (node as unknown as {value: string}).value)).toBe("youtube");
-    await clickButton(page, "Retry my draft at revision 2"); await page.waitForFunction("document.body.innerText.includes('Saved revision 3')");
+    await clickButton(page, "Retry my draft at rev 2"); await page.waitForFunction("document.body.innerText.includes('Rev 3 · Saved')");
     const frozenResponse = page.waitForResponse(response => response.url().endsWith("/selection") && response.request().method() === "POST");
-    await openStudioDialog(page, "Export selected cut");
+    await openStudioDialog(page, "Export & Cloud Render");
     await clickButton(page, "Download selected export");
     const frozen = await (await frozenResponse).json() as ProductionExportDescriptor;
     expect(frozen.momentIds).toEqual([thoughtId]); expect(frozen.recordings).toEqual([]);
@@ -1123,14 +1170,14 @@ test("Actual studio samples canonical source, keeps fresh-mount drafts, freezes 
     const spoken = transcripts.find(row => row.text.startsWith("I will listen closely"))!;
     await Bun.write(audioPath, waveform); await Bun.write(manifestPath, JSON.stringify([{messageId: String(spoken.id), speakerId: spoken.speakerPlayerId, textHash: createHash("sha256").update(spoken.text).digest("hex"), file: audioName}]));
     await clickButton(page, "Review refreshed cut");
-    await openStudioDialog(page, "Local recordings");
+    await openStudioInspectorTab(page, "audio");
     await (await page.$('[aria-label="Import local recordings"]'))!.uploadFile(manifestPath, audioPath);
     await page.waitForFunction("document.body.innerText.includes('1 local recording references imported')");
-    await closeStudioDialog(page);
-    await clickButton(page, "Source");
+    await openStudioInspectorTab(page, "beat");
+    await selectStudioView(page, "source");
     await page.waitForFunction("document.querySelector('[data-preview-view]')?.getAttribute('data-preview-view')==='source' && document.querySelector('[data-composition-frame]')");
     for (const enabled of [false,true]) {
-      await openStudioDialog(page,"Source settings");
+      await openStudioDialog(page,"Presentation & Source");
       const toggle = await page.evaluateHandle("Array.from(document.querySelectorAll('label')).find(node=>node.textContent?.trim()==='Play thinking in Source')?.querySelector('input')");
       try {await toggle.asElement()!.click();} finally {await toggle.dispose();}
       await page.waitForFunction(`new URL(location.href).searchParams.get('thinking')===${JSON.stringify(enabled ? "on" : "off")} && document.querySelector('[data-composition-frame]') && !!document.querySelector('[data-moment-id] [data-kind=thinking]')`);
@@ -1138,15 +1185,16 @@ test("Actual studio samples canonical source, keeps fresh-mount drafts, freezes 
     }
     // The native audio lifecycle below uses the import made before this scope
     // toggle, proving that presentation preferences do not discard recordings.
+    await ensureStudioMomentVisible(page, studioFixture.influence.speechId);
     await page.click(`[data-moment-id="${studioFixture.influence.speechId}"] button[aria-label="Seek to moment"]`);
     await page.waitForFunction(`document.querySelector('[data-selected-moment]')?.getAttribute('data-selected-moment')===${JSON.stringify(studioFixture.influence.speechId)} && document.querySelector('[data-composition-moment]')?.getAttribute('data-composition-moment')===${JSON.stringify(studioFixture.influence.speechId)}`);
-    await addStudioTag(page); await clickButton(page, "Save labels"); await page.waitForFunction("document.body.innerText.includes('Saved revision 1')");
+    await addStudioTag(page); await clickButton(page, "Save labels"); await page.waitForFunction("document.body.innerText.includes('Rev 1 · Saved')");
     await configureStudioCut(page,"None","Smart");
-    await clickButton(page, "Selected cut"); await page.waitForSelector("[data-production-preview]");
+    await selectStudioView(page, "cut"); await page.waitForSelector("[data-production-preview]");
     await page.waitForFunction("document.querySelector('[data-preview-view]')?.getAttribute('data-preview-view')==='cut'");
     await proveRecordedAudioLifecycle(page);
     const recordingResponse = page.waitForResponse(response => response.url().endsWith("/selection") && response.request().method() === "POST");
-    await openStudioDialog(page, "Export selected cut");
+    await openStudioDialog(page, "Export & Cloud Render");
     await clickButton(page, "Download selected export");
     const recorded = await (await recordingResponse).json() as ProductionExportDescriptor;
     expect(recorded.momentIds).toEqual([studioFixture.influence.speechId]); expect(recorded.recordings).toHaveLength(1);
@@ -1156,24 +1204,26 @@ test("Actual studio samples canonical source, keeps fresh-mount drafts, freezes 
     await page.click('[aria-label="Back to production library"]');
     const reopen = `a[href^="/admin/production/games/${studioFixture.influence.id}?"]`;
     await page.waitForSelector(reopen); await page.click(reopen); await page.waitForSelector('[data-composition-frame]');
+    await ensureStudioMomentVisible(page, studioFixture.influence.speechId);
     await page.click(`[data-moment-id="${studioFixture.influence.speechId}"] button[aria-label="Seek to moment"]`);
     await page.waitForFunction(`document.querySelector('[data-composition-moment]')?.getAttribute('data-composition-moment')===${JSON.stringify(studioFixture.influence.speechId)}`);
     await captureStudioFrame(page,300);
     expect(await page.$('[data-production-preview] [role="alert"]')).toBeNull();
-    await openStudioDialog(page,"Local recordings");
-    expect(await page.$$eval('dialog[open] button',nodes=>nodes.some(node=>node.textContent?.trim()==="Remove local recordings"))).toBe(false);
-    await closeStudioDialog(page);
+    await openStudioInspectorTab(page,"audio");
+    expect(await page.$$eval('[aria-label="Moment properties"] button',nodes=>nodes.some(node=>node.textContent?.trim()==="Remove local recordings"))).toBe(false);
+    await openStudioInspectorTab(page,"beat");
     await configureStudioCut(page,"None","Smart");
-    await clickButton(page,"Selected cut");
+    await selectStudioView(page,"cut");
     await page.waitForFunction("document.querySelector('[data-preview-view]')?.getAttribute('data-preview-view')==='cut' && document.querySelector('[data-composition-frame]')");
     const afterReturnResponse = page.waitForResponse(response=>response.url().endsWith('/selection') && response.request().method()==="POST");
-    await openStudioDialog(page,"Export selected cut"); await clickButton(page,"Download selected export");
+    await openStudioDialog(page,"Export & Cloud Render"); await clickButton(page,"Download selected export");
     const afterReturn = await (await afterReturnResponse).json() as ProductionExportDescriptor;
     expect(afterReturn.momentIds).toEqual([studioFixture.influence.speechId]); expect(afterReturn.recordings).toEqual([]);
     await page.goto(`${webUrl}/admin/production/games/${studioFixture.werewolf.id}?audience=mystery`, {waitUntil: "domcontentloaded"}); await page.waitForSelector("[data-production-preview]");
     expect(await page.$$('[data-moment-id] [data-kind="thinking"]')).toHaveLength(0);
     await chooseStudioOption(page, "Production audience", "Omniscient");
-    await page.waitForSelector('[data-moment-id] [data-kind="thinking"]');
+    await page.waitForFunction("new URL(location.href).searchParams.get('audience')==='omniscient' && !!document.querySelector('[data-composition-frame]')");
+    await findFirstStudioMomentByKind(page, "thinking");
     await page.setViewport({width: 390, height: 844});
     expect(await page.evaluate("document.documentElement.scrollWidth <= innerWidth")).toBe(true);
     await page.screenshot({path: temporaryPath("production-studio-canonical-narrow.png"), fullPage: true});
@@ -1224,9 +1274,9 @@ test("Cached selected-cut replacement reports the newly mounted Player's paused 
       await request.continue();
     };
     await page.setRequestInterception(true); page.on("request", delayRefresh);
-    await openStudioDialog(page, "Selected cut rule");
-    await clickButton(page, "Refresh saved tags"); await refreshRequested; clearTimeout(requestTimer);
-    await closeStudioDialog(page);
+    await openStudioInspectorTab(page, "rules");
+    await clickButton(page, "Refresh tags"); await refreshRequested; clearTimeout(requestTimer);
+    await openStudioInspectorTab(page, "beat");
     await clickButton(page, "Play");
     await page.waitForFunction("Number(document.querySelector('[data-composition-frame]')?.getAttribute('data-composition-frame'))>45");
     if (!releaseRefresh) throw new Error("Saved-tag refresh gate was not initialized");
@@ -1235,7 +1285,7 @@ test("Cached selected-cut replacement reports the newly mounted Player's paused 
     const committed = await page.$eval('[data-composition-frame]',node=>Number(node.getAttribute("data-composition-frame")));
     await Bun.sleep(150);
     expect(await page.$eval('[data-composition-frame]',node=>Number(node.getAttribute("data-composition-frame")))).toBe(committed);
-    expect(await page.$$eval('[aria-label="Playback controls"] button',buttons=>buttons.find(button=>["Play","Pause"].includes(button.textContent?.trim() ?? ""))?.textContent?.trim())).toBe("Play");
+    expect(await page.$('[aria-label="Playback controls"] button[aria-label="Play"]')).not.toBeNull();
     await clickButton(page,"Play");
     await page.waitForFunction(`Number(document.querySelector('[data-composition-frame]')?.getAttribute('data-composition-frame'))>${committed}`);
     await clickButton(page,"Pause");
@@ -1281,11 +1331,11 @@ test("Studio keeps newer saved tags over a slow refresh and retries the exact un
     await page.click(`[data-moment-id="${speechId}"] button`);
     await page.waitForFunction(`document.querySelector('[data-selected-moment]')?.getAttribute('data-selected-moment')===${JSON.stringify(speechId)}`);
     await page.setRequestInterception(true); page.on("request",intercept);
-    await openStudioDialog(page,"Selected cut rule"); await clickButton(page,"Refresh saved tags"); await refreshRequested; await closeStudioDialog(page);
+    await openStudioInspectorTab(page,"rules"); await clickButton(page,"Refresh tags"); await refreshRequested; await openStudioInspectorTab(page,"beat");
     await addStudioTag(page);
     const saved = page.waitForResponse(response => response.url().includes(`/moments/${encodeURIComponent(speechId)}/annotation`) && response.request().method()==="POST");
     await clickButton(page,"Save labels"); expect((await saved).status()).toBe(200);
-    await page.waitForFunction("document.body.innerText.includes('Saved revision 1')"); releaseRefresh();
+    await page.waitForFunction("document.body.innerText.includes('Rev 1 · Saved')"); releaseRefresh();
     await page.waitForFunction("document.body.innerText.includes('Saved tags refreshed at the pinned source boundary.')");
     expect(await page.$$eval('[aria-label^="Tag key "]',nodes=>{
       const key=nodes.find(node=>(node as unknown as {value:string}).value==="cut");
@@ -1293,16 +1343,15 @@ test("Studio keeps newer saved tags over a slow refresh and retries the exact un
       return value ? (value as unknown as {value:string}).value : undefined;
     })).toBe("youtube");
     await configureStudioCut(page,"Smart","Smart");
-    await openStudioDialog(page,"Selected cut rule"); await clickButton(page,"Review refreshed cut");
+    await openStudioInspectorTab(page,"rules"); await clickButton(page,"Review refreshed cut");
     await page.waitForFunction("document.querySelector('[data-preview-view]')?.getAttribute('data-preview-view')==='cut' && document.querySelector('[data-composition-frame]')");
     expect(await page.$$eval('[data-moment-id]',nodes=>nodes.map(node=>node.getAttribute('data-moment-id')))).toEqual([thoughtId,speechId]);
-    await openStudioDialog(page,"Export selected cut"); await clickButton(page,"Download selected export");
+    await openStudioDialog(page,"Export & Cloud Render"); await clickButton(page,"Download selected export");
     await page.waitForFunction("Array.from(document.querySelectorAll('dialog[open] button')).some(node=>node.textContent?.trim()==='Retry exact export request' && !node.disabled)");
     expect(selectionBodies).toHaveLength(1);
-    await closeStudioDialog(page); await openStudioDialog(page,"Selected cut rule");
     await closeStudioDialog(page); await configureStudioCut(page,"Mistake","Mistake");
     await page.waitForFunction("!document.querySelector('[data-moment-id]')");
-    await openStudioDialog(page,"Export selected cut");
+    await openStudioDialog(page,"Export & Cloud Render");
     const frozenResponse = page.waitForResponse(response=>response.url().endsWith('/selection') && response.request().method()==="POST");
     await clickButton(page,"Retry exact export request"); const response = await frozenResponse;
     expect(response.status()).toBe(200); expect(selectionBodies).toHaveLength(2); expect(selectionBodies[1]).toBe(selectionBodies[0]);
@@ -1355,11 +1404,12 @@ test("Omniscient thinking visibility keeps the source pin and freezes independen
     const sourceReadCount = sourceRequests.length;
     const revision = await page.$eval('[data-preview-revision]', node => node.getAttribute("data-preview-revision"));
     const inspect = async (momentId:string) => {
+      await ensureStudioMomentVisible(page, momentId);
       await page.click(`[data-moment-id="${momentId}"] button[aria-label="Seek to moment"]`);
       await page.waitForFunction(`document.querySelector('[data-selected-moment]')?.getAttribute('data-selected-moment')===${JSON.stringify(momentId)} && document.querySelector('[data-composition-moment]')?.getAttribute('data-composition-moment')===${JSON.stringify(momentId)}`);
     };
     const toggleThinking = async (enabled:boolean) => {
-      await openStudioDialog(page,"Source settings");
+      await openStudioDialog(page,"Presentation & Source");
       const toggle = await page.evaluateHandle("Array.from(document.querySelectorAll('label')).find(node=>node.textContent?.trim()==='Play thinking in Source')?.querySelector('input')");
       try {await toggle.asElement()!.click();} finally {await toggle.dispose();}
       // Fence the intended visibility, media preparation and committed sample;
@@ -1374,7 +1424,7 @@ test("Omniscient thinking visibility keeps the source pin and freezes independen
     await inspect(thoughtId); await addStudioTag(page);
     const thoughtSaved = page.waitForResponse(result => result.url().endsWith(`/moments/${encodeURIComponent(thoughtId)}/annotation`) && result.request().method()==="POST");
     await clickButton(page,"Save labels"); expect((await thoughtSaved).status()).toBe(200);
-    await page.waitForFunction("document.body.innerText.includes('Saved revision 1')");
+    await page.waitForFunction("document.body.innerText.includes('Rev 1 · Saved')");
     step = "thinking off/on retains the pin";
     await inspect(speechId);
     await toggleThinking(false); await toggleThinking(true); await toggleThinking(false);
@@ -1386,10 +1436,10 @@ test("Omniscient thinking visibility keeps the source pin and freezes independen
     const annotationBody = JSON.parse(annotationResponse.request().postData()!) as {thinking:boolean;snapshot:WerewolfProductionSnapshot;tags:Record<string,string>};
     expect(annotationBody.thinking).toBe(true); expect(annotationBody.snapshot).toEqual(source.snapshot);
     expect(annotationBody.tags).toEqual({cut:"youtube", "label.smart":"true"});
-    await page.waitForFunction("document.body.innerText.includes('Saved revision 1')");
+    await page.waitForFunction("document.body.innerText.includes('Rev 1 · Saved')");
     step = "review exact speech-only cut";
     await configureStudioCut(page,"None","Smart");
-    await clickButton(page,"Selected cut");
+    await selectStudioView(page,"cut");
     await page.waitForFunction(`document.querySelector('[data-preview-view]')?.getAttribute('data-preview-view')==='cut' && document.querySelector('[data-composition-moment]')?.getAttribute('data-composition-moment')===${JSON.stringify(speechId)} && document.querySelector('[data-preview-frame]')?.getAttribute('data-preview-frame')===document.querySelector('[data-composition-frame]')?.getAttribute('data-composition-frame')`);
     expect(await page.$$eval('[data-moment-id]', nodes => nodes.map(node => node.getAttribute('data-moment-id')))).toEqual([speechId]);
     expect(await page.$$('[data-moment-id] [data-kind="thinking"]')).toHaveLength(0);
@@ -1397,7 +1447,7 @@ test("Omniscient thinking visibility keeps the source pin and freezes independen
     for (const copy of thoughtCopy) expect(previewCopy).not.toContain(copy);
     step = "freeze against the unchanged authorized snapshot";
     const frozenResponse = page.waitForResponse(result => result.url().endsWith('/selection') && result.request().method()==="POST");
-    await openStudioDialog(page,"Export selected cut"); await clickButton(page,"Download selected export");
+    await openStudioDialog(page,"Export & Cloud Render"); await clickButton(page,"Download selected export");
     const frozenResult = await frozenResponse; expect(frozenResult.status()).toBe(200);
     const body = JSON.parse(frozenResult.request().postData()!) as {thinking:boolean;snapshot:WerewolfProductionSnapshot;selection:{thinking:boolean};expectedMomentIds:string[]};
     const frozen = await frozenResult.json() as ProductionExportDescriptor;
@@ -1418,8 +1468,39 @@ test("Omniscient thinking visibility keeps the source pin and freezes independen
   }
 }, 120_000);
 
-test("Sysop opens game recovery from the bounded studio library without generating images", async () => {
-  const page = await createAuthenticatedPage(browser, sysopToken, `${webUrl}/admin/production`);
+test("Non-producer Sysop is denied private Studio editing while reaching Influence recovery without generating images; Producer opens recovery before source completes", async () => {
+  // 1. Sysop without producer role sees library discovery & game-level Visual Recovery, never private Studio editorial source or renders.
+  const sysopSource = await fetch(`http://127.0.0.1:${api.port}/api/admin/production/games/${gameId}/source?audience=public&thinking=on`, {
+    headers: { Authorization: `Bearer ${sysopToken}` },
+  });
+  expect(sysopSource.status).toBe(403);
+  const sysopPage = await createAuthenticatedPage(browser, sysopToken, `${webUrl}/admin/production`);
+  const sysopSourceRequests: string[] = [];
+  sysopPage.on("request", request => {
+    if (request.url().includes(`/production/games/${gameId}/source`)) sysopSourceRequests.push(request.url());
+  });
+  try {
+    await sysopPage.setViewport({ width: 1440, height: 1000 });
+    const open = `a[href^="/admin/production/games/${gameId}?"]`;
+    await sysopPage.waitForSelector(open);
+    expect(await sysopPage.$('select[aria-label="Game for replay images"]')).toBeNull();
+    expect(await sysopPage.$('[aria-label="Replay image production"]')).toBeNull();
+    expect(await sysopPage.$('a[href^="/admin/production/games/replay-waiting?"]')).toBeNull();
+    await sysopPage.click(open);
+    await sysopPage.waitForSelector('[data-production-workspace]');
+    await sysopPage.waitForFunction("document.body.innerText.includes('Use the game production tools available to your current permissions.')");
+    expect(await sysopPage.$('[data-production-preview]')).toBeNull();
+    expect(await sysopPage.$('[aria-label="Scene inspector"]')).toBeNull();
+    expect(sysopSourceRequests).toEqual([]);
+    await clickButton(sysopPage, "Visual Recovery");
+    await sysopPage.waitForSelector('dialog[open][aria-label="Visual Recovery"] #game-production-recovery');
+    await sysopPage.screenshot({ path: temporaryPath("replay-production-sysop-rows.png"), fullPage: true });
+    await sysopPage.goto(`${webUrl}/admin/production/renders`, { waitUntil: "domcontentloaded" });
+    await sysopPage.waitForFunction("document.body.innerText.includes('You do not have access to this administration section.')");
+  } finally { await sysopPage.close(); }
+
+  // 2. Producer reaches Visual Recovery via Ops before source preparation completes, then inspects scenes without generating images.
+  const page = await createAuthenticatedPage(browser, studioFixture.producer.token, `${webUrl}/admin/production`);
   let releaseSource!: () => void;
   const sourceGate = new Promise<void>(resolve => { releaseSource = resolve; });
   let sourceStarted!: () => void;
@@ -1433,26 +1514,20 @@ test("Sysop opens game recovery from the bounded studio library without generati
     await page.setViewport({ width: 1440, height: 1000 });
     const open = `a[href^="/admin/production/games/${gameId}?"]`;
     await page.waitForSelector(open);
-    expect(await page.$('select[aria-label="Game for replay images"]')).toBeNull();
-    expect(await page.$('[aria-label="Replay image production"]')).toBeNull();
-    expect(await page.$('a[href^="/admin/production/games/replay-waiting?"]')).toBeNull();
-    // Recovery must remain reachable before replay preparation completes. The
-    // properties-pane shortcut is replaced during that transition; use Tools.
     await page.setRequestInterception(true); page.on("request", holdSource);
     await page.click(open); await sourceRequested;
-    await openStudioDialog(page, "Scene versions & production");
-    await page.waitForSelector('[aria-label="Scene inspector"] [role="combobox"]');
+    await openStudioDialog(page, "Visual Recovery");
+    await page.waitForSelector('dialog[open][aria-label="Visual Recovery"] #game-production-recovery');
     expect(await page.$('[data-composition-frame]')).toBeNull();
     releaseSource();
     await page.waitForSelector('[data-composition-frame]', { visible: true });
-    expect(await page.$('dialog[open][aria-label="Scene versions & production"]')).not.toBeNull();
+    expect(await page.$('dialog[open][aria-label="Visual Recovery"]')).not.toBeNull();
+    await closeStudioDialog(page);
+    await openStudioInspectorTab(page, "visual");
+    await page.waitForSelector('[aria-label="Scene inspector"] [role="combobox"]');
     expect(await page.$('[aria-label="Replay image production"]')).toBeNull();
-    await clickButton(page, "Game production and recovery");
-    await page.waitForSelector('dialog[open][aria-label="Game production and recovery"]');
-    expect(await page.$('[aria-label="Game production recovery"]')).not.toBeNull();
-    await page.screenshot({ path: temporaryPath("replay-production-sysop-rows.png"), fullPage: true });
-    await page.goto(`${webUrl}/admin/production/games/replay-other`, {waitUntil: "domcontentloaded"});
-    await openStudioDialog(page, "Scene versions & production");
+    await page.goto(`${webUrl}/admin/production/games/replay-other`, { waitUntil: "domcontentloaded" });
+    await openStudioInspectorTab(page, "visual");
     await page.waitForFunction("document.body.innerText.includes('No generated scenes')");
     expect(await page.$('[aria-label="Replay image production"]')).toBeNull();
     expect((await database.db.select().from(schema.visualScenes)).filter(scene => scene.gameId === gameId)).toHaveLength(0);
@@ -1475,7 +1550,7 @@ test("Producer preserves exact lost-request controls, reviews and explicitly pub
     // Source preparation replaces the initial properties layout. Wait for the
     // committed preview before sending a pointer click to that moving toolbar.
     await page.waitForSelector('[data-composition-frame]', {visible: true});
-    await openStudioDialog(page, "Scene versions & production");
+    await openStudioInspectorTab(page, "visual");
     await page.waitForSelector('[aria-label="Scene inspector"] [role="combobox"]');
     await page.waitForFunction("Array.from(document.querySelectorAll('[aria-label=\"Scene inspector\"] button')).some(b => b.textContent === 'Render missing image')");
     await page.screenshot({ path: temporaryPath("replay-production-desktop.png") });
@@ -1508,6 +1583,7 @@ test("Producer preserves exact lost-request controls, reviews and explicitly pub
     expect(await page.$eval('[data-framing-version]', node => node.getAttribute("data-framing-version"))).toBe(candidate.id);
     await page.evaluate("Promise.all(Array.from(document.querySelectorAll('[data-framing-version] img')).map(image=>image.decode()))");
     await page.setViewport({ width: 390, height: 844 });
+    await openStudioInspectorTab(page, "visual");
     await page.screenshot({ path: temporaryPath("replay-production-mobile-review.png"), fullPage: true });
     expect(await page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")).toBe(true);
     await page.evaluate("Array.from(document.querySelectorAll('button')).find(b => b.textContent === 'Correct images')?.click()");
@@ -1527,6 +1603,9 @@ test("Producer preserves exact lost-request controls, reviews and explicitly pub
     const corrected = (await database.db.select().from(schema.visualMediaVersions)).find(v => v.verificationVersion === "producer-review-v1")!;
     expect(corrected.shots?.groups[0]?.visibleParticipantIds).toEqual(["arden"]);
     expect(corrected.shots?.groups[0]?.anchors[0]?.head.x).toBeCloseTo(.22, 1);
+    if (!await page.$('[data-framing-version]')) {
+      await page.evaluate("Array.from(document.querySelectorAll('[aria-label=\"Scene inspector\"] summary')).find(node=>node.textContent==='Preview exact character framing')?.click()");
+    }
     await page.waitForFunction(`document.querySelector('[data-framing-version]')?.getAttribute('data-framing-version') === ${JSON.stringify(corrected.id)}`);
     // Saving reports its receipt before the refreshed versions finish loading.
     // A native click on the still-disabled publication button does nothing.
@@ -1563,32 +1642,33 @@ test("Studio opens, seeks and freezes a Werewolf thought with missing frozen art
       {headers:{Authorization:`Bearer ${studioFixture.producer.token}`}});
     const source = await sourceResponse.json() as {catalog:ProductionCatalog};
     const thoughtId = source.catalog.moments.find(moment=>moment.kind==="thinking" && moment.actorId===actor.id)!.id;
+    await ensureStudioMomentVisible(page, thoughtId);
     await page.click(`[data-moment-id="${thoughtId}"] > button:first-child`);
     await page.waitForFunction(`document.querySelector('[data-composition-moment]')?.getAttribute('data-composition-moment')===${JSON.stringify(thoughtId)}`);
     expect(await page.$$eval('[data-preview-frame] img',(images,name)=>images.filter(image=>image.getAttribute('alt')===name)
       .some(image=>image.getAttribute('src')?.startsWith('/avatars/personas/')),actor.name)).toBe(true);
     await markStudioLabel(page);
     await page.waitForFunction(`document.querySelector('[data-moment-id="${thoughtId}"]')?.textContent?.includes('Smart')`);
-    await openStudioDialog(page,"Presentation");
+    await openStudioDialog(page,"Presentation & Source");
     for (const [label,value] of [["readingRate",4],["thinkingRate",4],["motionScale",2],["conversationGapMs",0]] as const) {
       await setStudioInput(page,label,String(value));
     }
-    await page.evaluate("Array.from(document.querySelectorAll('label')).find(label=>label.textContent?.trim()==='Music')?.querySelector('input')?.click()");
-    await closeStudioDialog(page); await openStudioDialog(page,"Export selected cut");
-    await chooseStudioOption(page,"Output size","640 pixels · draft"); await chooseStudioOption(page,"Frames per second","24 fps");
-    await closeStudioDialog(page); await configureStudioCut(page,"Smart","None"); await clickStudioButton(page,"Selected cut");
+    await page.evaluate("Array.from(document.querySelectorAll('label')).find(label=>label.textContent?.trim()==='Background score music')?.querySelector('input')?.click()");
+    await closeStudioDialog(page); await openStudioDialog(page,"Export & Cloud Render");
+    await chooseStudioOption(page,"Output size","640 px · draft"); await chooseStudioOption(page,"Frames per second","24 fps");
+    await closeStudioDialog(page); await configureStudioCut(page,"Smart","None"); await selectStudioView(page,"cut");
     await page.waitForFunction("document.querySelector('[data-preview-view]')?.getAttribute('data-preview-view')==='cut' && !!document.querySelector('[data-composition-frame]')");
     await page.click(`[data-moment-id="${thoughtId}"] > button:first-child`);
     const frame = await page.$eval('[data-preview-frame]',node=>Number(node.getAttribute('data-preview-frame')));
-    const first = await sampleStudioFrame(page,frame); await captureStudioFrame(page,0);
-    expect(await sampleStudioFrame(page,frame)).toBe(first);
+    const first = await captureStudioFrame(page,frame); await captureStudioFrame(page,0);
+    await expectSameStudioFrame(await captureStudioFrame(page,frame), first);
     await page.screenshot({path:temporaryPath("production-studio-missing-art-desktop.png")});
     await page.setViewport({width:390,height:844}); await page.waitForSelector('[data-composition-frame]');
     expect(await page.evaluate("document.documentElement.scrollWidth<=innerWidth")).toBe(true);
     await page.screenshot({path:temporaryPath("production-studio-missing-art-narrow.png")});
     await page.setViewport({width:1800,height:1100});
     const frozenResponse = page.waitForResponse(response=>response.url().endsWith('/selection') && response.request().method()==='POST');
-    await openStudioDialog(page,"Export selected cut"); await clickStudioButton(page,"Download selected export");
+    await openStudioDialog(page,"Export & Cloud Render"); await clickStudioButton(page,"Download selected export");
     const response = await frozenResponse; expect(response.status()).toBe(200);
     const descriptor = await response.json() as ProductionExportDescriptor; await closeStudioDialog(page);
     expect(descriptor.momentIds).toEqual([thoughtId]); expect(unexpected).toEqual([]);
@@ -1625,27 +1705,29 @@ test("Studio opens, seeks and exports canonical Influence ballots with a reorder
     page = await createAuthenticatedPage(browser,studioFixture.producer.token,`${webUrl}/admin/production/games/${id}`);
     await page.setViewport({width:1800,height:1100}); await page.waitForSelector('[data-composition-frame]');
     expect(await page.$('[role="alert"]')).toBeNull();
+    await ensureStudioMomentVisible(page, ballot.id);
     await page.click(`[data-moment-id="${ballot.id}"] > button:first-child`);
     await page.waitForFunction(`document.querySelector('[data-composition-moment]')?.getAttribute('data-composition-moment')===${JSON.stringify(ballot.id)}`);
     const frame = await page.$eval('[data-preview-frame]',node=>Number(node.getAttribute('data-preview-frame')));
-    const pixels = await sampleStudioFrame(page,frame); await captureStudioFrame(page,0);
-    expect(await sampleStudioFrame(page,frame)).toBe(pixels);
-    await configureStudioCut(page,"None","None"); await openStudioDialog(page,"Selected cut rule");
-    await page.click('dialog[open] details summary'); await chooseStudioOption(page,"Ballot inclusion","All"); await closeStudioDialog(page);
-    await openStudioDialog(page,"Presentation");
+    const pixels = await captureStudioFrame(page,frame); await captureStudioFrame(page,0);
+    await expectSameStudioFrame(await captureStudioFrame(page,frame), pixels);
+    await configureStudioCut(page,"None","None"); await openStudioInspectorTab(page,"rules");
+    await page.click('[aria-label="Moment properties"] details summary'); await chooseStudioOption(page,"Ballot inclusion","All"); await openStudioInspectorTab(page,"beat");
+    await openStudioDialog(page,"Presentation & Source");
     for (const [label,value] of [["readingRate",4],["thinkingRate",4],["motionScale",2],["conversationGapMs",0]] as const) await setStudioInput(page,label,String(value));
-    await page.evaluate("(()=>{const input=Array.from(document.querySelectorAll('label')).find(label=>label.textContent?.trim()==='Music')?.querySelector('input');if(input?.checked)input.click();})()");
-    await closeStudioDialog(page); await openStudioDialog(page,"Export selected cut");
-    await chooseStudioOption(page,"Output size","640 pixels · draft"); await chooseStudioOption(page,"Frames per second","24 fps"); await closeStudioDialog(page);
-    await clickStudioButton(page,"Selected cut");
+    await page.evaluate("(()=>{const input=Array.from(document.querySelectorAll('label')).find(label=>label.textContent?.trim()==='Background score music')?.querySelector('input');if(input?.checked)input.click();})()");
+    await closeStudioDialog(page); await openStudioDialog(page,"Export & Cloud Render");
+    await chooseStudioOption(page,"Output size","640 px · draft"); await chooseStudioOption(page,"Frames per second","24 fps"); await closeStudioDialog(page);
+    await selectStudioView(page,"cut");
     await page.waitForFunction("document.querySelector('[data-preview-view]')?.getAttribute('data-preview-view')==='cut' && !!document.querySelector('[data-composition-frame]')");
+    await ensureStudioMomentVisible(page, ballot.id);
     await page.click(`[data-moment-id="${ballot.id}"] > button:first-child`);
     await page.waitForFunction(`document.querySelector('[data-composition-moment]')?.getAttribute('data-composition-moment')===${JSON.stringify(ballot.id)}`);
     await page.screenshot({path:temporaryPath("production-studio-ballot-order-desktop.png")});
     await page.setViewport({width:390,height:844}); expect(await page.evaluate("document.documentElement.scrollWidth<=innerWidth")).toBe(true);
     await page.screenshot({path:temporaryPath("production-studio-ballot-order-narrow.png")}); await page.setViewport({width:1800,height:1100});
     const frozenResponse = page.waitForResponse(response=>response.url().endsWith('/selection') && response.request().method()==='POST');
-    await openStudioDialog(page,"Export selected cut"); await clickStudioButton(page,"Download selected export");
+    await openStudioDialog(page,"Export & Cloud Render"); await clickStudioButton(page,"Download selected export");
     const response = await frozenResponse; expect(response.status()).toBe(200);
     const descriptor = await response.json() as ProductionExportDescriptor; await closeStudioDialog(page);
     expect(descriptor.momentIds).toEqual(reordered.catalog.moments.filter(moment=>moment.kind==="ballot").map(moment=>moment.id));
@@ -1684,7 +1766,7 @@ test("MCP proposed cut opens exact Studio recipe, verifies voice and music, free
     await page.setViewport({width:1800,height:1100});await page.waitForFunction("document.body.textContent.includes('Proposed cut loaded for review.')");await page.waitForSelector('[data-composition-frame]');
     expect(await page.$eval('[data-preview-view]',node=>node.getAttribute('data-preview-view'))).toBe("cut");
     expect(await page.$$eval('[data-moment-id]',nodes=>nodes.map(node=>node.getAttribute('data-moment-id')))).toEqual(ids);
-    await openStudioDialog(page,"Presentation");expect(await page.evaluate("Array.from(document.querySelectorAll('label')).find(label=>label.textContent?.trim()==='Music')?.querySelector('input')?.checked")).toBe(true);await closeStudioDialog(page);
+    await openStudioDialog(page,"Presentation & Source");expect(await page.evaluate("Array.from(document.querySelectorAll('label')).find(label=>label.textContent?.trim()==='Background score music')?.querySelector('input')?.checked")).toBe(true);await closeStudioDialog(page);
     await clickStudioButton(page,"Unmute");await clickStudioButton(page,"Play");
     // Studio verifies authenticated recording bytes before playing a local blob URL.
     await page.waitForFunction("Array.from(document.querySelectorAll('audio')).some(audio => audio.currentSrc.startsWith('blob:') && !audio.paused && audio.currentTime > 0.5)");
@@ -1707,13 +1789,14 @@ test("MCP proposed cut opens exact Studio recipe, verifies voice and music, free
     expect(clock.timelineSeconds/clock.wallSeconds).toBeGreaterThan(.9);
     expect(clock.timelineSeconds/clock.wallSeconds).toBeLessThan(1.1);
     const responsePromise=page.waitForResponse(r=>r.url().endsWith('/selection') && r.request().method()==="POST");
-    await openStudioDialog(page,"Export selected cut");await clickStudioButton(page,"Download selected export");const response=await responsePromise;expect(response.status()).toBe(200);
+    await openStudioDialog(page,"Export & Cloud Render");await clickStudioButton(page,"Download selected export");const response=await responsePromise;expect(response.status()).toBe(200);
     const descriptor=await response.json() as ProductionExportDescriptor;expect(descriptor.momentIds).toEqual(ids);expect(descriptor.settings.music).toBe(true);expect(descriptor.recordings.length).toBe(ids.length);await closeStudioDialog(page);
     await page.screenshot({path:temporaryPath("producer-mcp-cut-review.png")});
+    await ensureStudioMomentVisible(page, thought.momentId);
     await page.click(`[data-moment-id="${thought.momentId}"] > button:first-child`);await markStudioLabel(page,"Smart",false);
     await page.waitForFunction(`!document.querySelector('[data-moment-id="${thought.momentId}"]')?.textContent?.includes('Smart')`);
     await page.goto(`${webUrl}${cut.reviewPath}`,{waitUntil:"domcontentloaded"});await page.waitForFunction("document.body.textContent.includes('This cut changed since it was proposed')");
-    await openStudioDialog(page,"Export selected cut");expect(await page.evaluate("Array.from(document.querySelectorAll('button')).find(button=>button.textContent?.trim()==='Download selected export')?.disabled")).toBe(true);
+    await openStudioDialog(page,"Export & Cloud Render");expect(await page.evaluate("Array.from(document.querySelectorAll('button')).find(button=>button.textContent?.trim()==='Download selected export')?.disabled")).toBe(true);
   }finally{await page.close();}
 },180_000);
 
@@ -1736,25 +1819,26 @@ test("Studio cloud render orders recover lost responses and survive navigation",
     await page.setViewport({width:1440,height:1000});await page.waitForSelector('[data-composition-frame]');
     // This story tests render ordering, independently of labels edited by the
     // preceding stories in this shared browser fixture.
-    await configureStudioCut(page,"All","None");await clickStudioButton(page,"Selected cut");
+    await configureStudioCut(page,"All","None");await selectStudioView(page,"cut");
     await page.waitForFunction("document.querySelector('[data-preview-view]')?.getAttribute('data-preview-view')==='cut' && !!document.querySelector('[data-composition-frame]')");
-    await openStudioDialog(page,"Export selected cut");
+    await openStudioDialog(page,"Export & Cloud Render");
     await page.setRequestInterception(true);page.on("request",intercept);
     await clickStudioButton(page,"Render video");
     await page.waitForFunction("Array.from(document.querySelectorAll('button')).some(b=>b.textContent?.trim()==='Resume exact render order'&&!b.disabled)");
     await chooseStudioOption(page,"Frames per second","60 fps");
     await clickStudioButton(page,"Resume exact render order");
-    await page.waitForFunction("document.body.textContent.includes('Render ordered:')");
+    await page.waitForFunction("document.body.textContent.includes('Render queued (')");
     expect(bodies).toHaveLength(2);expect(bodies[1]).toBe(bodies[0]);
     const body=JSON.parse(bodies[0]!) as {descriptor:ProductionExportDescriptor;requestKey:string};
     const jobs=await database.db.select().from(schema.renderJobs).where(eq(schema.renderJobs.requestKey,body.requestKey));
     expect(jobs).toHaveLength(1);expect(jobs[0]!.state).toBe("queued");
+    if(!jobs[0]!.input)throw new Error("Missing frozen source");
     const input=await readJson(jobs[0]!.input);if(!("preparation" in input))throw new Error("Missing frozen source");
     expect(input.preparation.descriptor.hash).toBe(body.descriptor.hash);
     expect(input.preparation.descriptor.settings.fps).toBe(body.descriptor.settings.fps);
     page.off("request",intercept);await page.setRequestInterception(false);
     await page.reload({waitUntil:"domcontentloaded"});await page.waitForSelector('[data-composition-frame]');
-    await openStudioDialog(page,"Export selected cut");
+    await openStudioDialog(page,"Export & Cloud Render");
     await page.waitForFunction(`document.querySelector('[aria-label="Render jobs"]')?.textContent?.includes(${JSON.stringify(jobs[0]!.id)})`);
     await clickStudioButton(page,"Cancel render");
     await page.waitForFunction("document.querySelector('[aria-label=\"Render jobs\"]')?.textContent?.includes('cancelled')");

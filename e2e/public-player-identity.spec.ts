@@ -1,4 +1,4 @@
-import { expect, test, type Browser, type BrowserContext, type BrowserContextOptions } from "@playwright/test";
+import { expect, test, type Browser, type BrowserContext, type BrowserContextOptions, type Page } from "@playwright/test";
 import { ALL_AGENT_CREATION_TRAITS } from "../packages/engine/src/agent-creation-traits";
 import type { GameDetail, GamePlayer, SavedAgent } from "../packages/web/src/lib/api";
 import type { ProductionLibraryGame, ProductionLibraryPage } from "../packages/web/src/lib/production-studio";
@@ -106,12 +106,21 @@ test.describe("local public player identity", () => {
         await page.route(`**/api/games/${id}`, route => route.fulfill({ json: game }));
         await page.route(`**/api/werewolf/${id}/lobby`, route => route.fulfill({ json: game }));
         await page.route(`**/api/games/${id}/episode`, route => route.fulfill({ status: 404, json: { error: "No episode yet" } }));
+        await page.route("**/api/agent-profiles/anonymous/visual-design", route =>
+          route.fulfill({ json: { visualDesign: "Blue coat and gold rings." } }),
+        );
         await page.route("**/api/agent-profiles/anonymous", route => {
           if (route.request().method() === "POST") {
             previews++;
-            return route.fulfill({ json: { reply: "Mira builds trust at the risk of waiting too long. Does she feel right?", profile: character } });
+            return route.fulfill({
+              json: {
+                reply: "Mira builds trust at the risk of waiting too long. Does she feel right?",
+                profile: character,
+                usage: { used: true, count: 3, limit: 3, remaining: 0 },
+              },
+            });
           }
-          return route.fulfill({ json: { used: false } });
+          return route.fulfill({ json: { used: false, count: 0, limit: 3, remaining: 3, humanSessionValid: false } });
         });
         await page.goto(`${servers.webUrl}/games/${id}`);
         await expect(page.getByRole("link", { name: "Create agent", exact: true })).toHaveAttribute("href", `/agents/create?flow=join_game&gameId=${id}`);
@@ -124,11 +133,18 @@ test.describe("local public player identity", () => {
         await page.getByRole("button", { name: "Send", exact: true }).click();
         await expect(page.getByRole("button", { name: "Revise Name", exact: true })).toContainText("Mira Vale");
         await expect(signup).toHaveCount(0);
-        await page.getByRole("button", { name: "Continue", exact: true }).click();
+        await page.getByRole("button", { name: "Bring Mira Vale to life", exact: true }).click();
+        const gate = page.getByRole("region", { name: "Create account to generate artwork", exact: true });
+        await expect(gate).toBeVisible();
+        await expect(gate).toContainText("Bring Mira Vale into The House");
+        await gate.getByRole("button", { name: "← Back to visual tags", exact: true }).click();
+        await expect(gate).toHaveCount(0);
+        await expect(page.getByRole("button", { name: "Revise Name", exact: true })).toContainText("Mira Vale");
         await composer.fill("A blue coat and gold rings");
         await page.getByRole("button", { name: "Send", exact: true }).click();
         await expect(signup).toBeVisible();
-        await expect(signup).toContainText("Create a free account for more House messages");
+        await expect(signup).toContainText("Bring your character to life");
+        await expect(signup).toContainText("Your draft stays right here.");
         await signup.getByRole("button", { name: "Close authentication" }).click();
         await expect(composer).toHaveValue("A blue coat and gold rings");
         await expect(page.getByRole("button", { name: "Revise Name", exact: true })).toContainText("Mira Vale");
@@ -224,8 +240,12 @@ test.describe("local public player identity", () => {
         await expect(preShow.getByRole("button", { name: "Join with an agent" })).toHaveCount(0);
 
         game = { ...game, status: "in_progress", currentRound: 1, currentPhase: "LOBBY" };
+        // The first /games/[slug]/replay navigation can include a cold dev-server compile.
+        await expect(page).toHaveURL(`${servers.webUrl}/games/preshow-fixture/replay`, { timeout: 30_000 });
         await expect(page.getByTestId("match-watch-shell")).toBeVisible({ timeout: 12_000 });
         await expect(preShow).toHaveCount(0);
+        await expect(page.getByTestId("house-cta-dock")).toHaveCount(0);
+        await expect(page.getByTestId("house-cta-dock-clearance")).toHaveCount(0);
       } finally { await page.unrouteAll({ behavior: "wait" }); await context.close(); }
     }
   });
@@ -243,7 +263,7 @@ test.describe("local public player identity", () => {
       const actions: string[] = [];
       const player: GamePlayer = { id: "cast", name: "Mira", persona: "Social", personaKey: "social", status: "alive", shielded: false };
       try {
-        await page.route("**/api/auth/me", async route => { const response = await route.fetch(); await route.fulfill({ response, json: { ...await response.json(), permissions, roles } }); });
+        await routeAuthAccountOverride(page, () => ({ permissions, roles }));
         await page.route("**/api/game-entries/control-fixture", route => route.fulfill({ json: { id: "control-fixture", slug: "control-fixture", gameKind: "influence" } }));
         await page.route("**/api/games/control-fixture", route => route.fulfill({ json: { id: "control-fixture", slug: "control-fixture", status: "waiting", playerCount: 1, players: full ? [player] : [], currentRound: 0, maxRounds: 10, currentPhase: "INIT", modelLabel: "Standard", visibility: "public", createdAt: "2026-09-26" } }));
         await page.route("**/api/games/control-fixture/episode", route => route.fulfill({ status: 404, json: { error: "Not ready" } }));
@@ -297,10 +317,7 @@ test.describe("local public player identity", () => {
       let game: GameDetail = { id, slug: id, status: "waiting", playerCount: 1, players: [player], currentRound: 0, maxRounds: 10, currentPhase: "INIT", modelLabel: "Standard", visibility: "public", createdAt: "2026-09-26" };
       let attempts = 0;
       try {
-        await page.route("**/api/auth/me", async route => {
-          const response = await route.fetch();
-          await route.fulfill({ response, json: { ...await response.json(), roles } });
-        });
+        await routeAuthAccountOverride(page, () => ({ roles }));
         await page.route(`**/api/game-entries/${id}`, route => route.fulfill({ json: { id, slug: id, gameKind: "influence" } }));
         await page.route(`**/api/games/${id}`, route => route.fulfill({ json: game }));
         await page.route(`**/api/games/${id}/episode`, route => route.fulfill({ status: 404, json: { error: "Not ready" } }));
@@ -343,7 +360,7 @@ test.describe("local public player identity", () => {
 
   test("agent selector supports reuse, retries, empty-agent creation and owned-seat roles", async ({ browser }) => {
     test.setTimeout(180_000);
-    const savedAgent = (id: string, name: string, personaKey: SavedAgent["personaKey"]): SavedAgent => ({ id, name, personaKey, avatarUrl: null, fullBodyReferenceUrl: "https://example.com/fixture-full-body.png", backstory: null, personality: "Fixture", strategyStyle: null, gamesPlayed: 3, gamesWon: 1, createdAt: "2026-09-01", updatedAt: "2026-09-01" });
+    const savedAgent = (id: string, name: string, personaKey: SavedAgent["personaKey"]): SavedAgent => ({ id, name, personaKey, avatarUrl: "https://example.com/fixture-avatar.png", fullBodyReferenceUrl: "https://example.com/fixture-full-body.png", backstory: null, personality: "Fixture", strategyStyle: null, gamesPlayed: 3, gamesWon: 1, createdAt: "2026-09-01", updatedAt: "2026-09-01" });
     for (const width of [1440, 390]) {
       const context = await identityContext(browser, { viewport: { width, height: width === 390 ? 844 : 1100 }, hasTouch: width === 390, isMobile: width === 390 });
       await context.addInitScript(token => localStorage.setItem("influence_session", token), fixture.completeJwt);
@@ -360,7 +377,7 @@ test.describe("local public player identity", () => {
       const selector = page.getByRole("dialog", { name: "Who will you send in?" });
       const spotlight = page.getByRole("button", { name: /Your agent, in the spotlight/ });
       try {
-        await page.route("**/api/auth/me", async route => { const response = await route.fetch(); await route.fulfill({ response, json: { ...await response.json(), roles } }); });
+        await routeAuthAccountOverride(page, () => ({ roles }));
         await page.route("**/api/agent-profiles", route => listFails ? route.fulfill({ status: 503, json: { error: "Please retry" } }) : route.fulfill({ json: agents }));
         await page.route("**/api/game-entries/selector-fixture", route => route.fulfill({ json: { id: "selector-fixture", slug: "selector-fixture", gameKind: "influence" } }));
         await page.route("**/api/games/selector-fixture", route => route.fulfill({ json: game }));
@@ -435,7 +452,8 @@ test.describe("local public player identity", () => {
         await expect(spotlight).toBeFocused();
         await spotlight.click();
         await selector.getByRole("button", { name: "Create new agent" }).click();
-        await expect(page).toHaveURL(/\/agents\/create\?flow=join_game&gameId=selector-fixture$/);
+        // A cold Next route compilation can consume the default five-second wait.
+        await expect(page).toHaveURL(/\/agents\/create\?flow=join_game&gameId=selector-fixture$/, { timeout: 30_000 });
         agents = [];
         await page.goto(`${servers.webUrl}/games/selector-fixture`, { waitUntil: "networkidle" });
         await spotlight.click();
@@ -498,14 +516,18 @@ test.describe("local public player identity", () => {
     test.setTimeout(120_000);
     for (const width of [1440, 390]) {
       const context = await identityContext(browser, { viewport: { width, height: 1000 } });
-      await context.addInitScript(token => localStorage.setItem("influence_session", token), fixture.completeJwt);
+      await context.addInitScript((token) => {
+        if (!localStorage.getItem("influence_session")) {
+          localStorage.setItem("influence_session", token);
+        }
+      }, withJwtClaims(fixture.completeJwt, { roles: ["gamer"], perms: [] }));
       const page = await context.newPage();
       let permissions: string[] = [];
       const full = new Set<string>();
       const actions: string[] = [];
       const base = { status: "waiting", playerCount: 6, modelLabel: "Standard", visibility: "public", createdAt: new Date().toISOString() };
       try {
-        await page.route("**/api/auth/me", async route => { const response = await route.fetch(); await route.fulfill({ response, json: { ...await response.json(), roles: ["gamer"], permissions } }); });
+        await routeAuthAccountOverride(page, () => ({ roles: ["gamer"], permissions }));
         await page.route(/\/api\/public-games\/page(?:\?.*)?$/, route => {
           const query = new URL(route.request().url()).searchParams;
           const items = query.get("status") === "waiting" ? [
@@ -531,6 +553,10 @@ test.describe("local public player identity", () => {
         await expect(page.locator(".episode-card")).toHaveCount(2);
         await expect(page.locator(".episode-management")).toHaveCount(0);
         permissions = ["start_game", "fill_game", "stop_game", "hide_game"];
+        await page.evaluate(
+          (token) => localStorage.setItem("influence_session", token),
+          withJwtClaims(fixture.completeJwt, { roles: ["gamer"], perms: permissions }),
+        );
         await page.reload({ waitUntil: "networkidle" });
         await page.getByLabel("Game category", { exact: true }).selectOption("custom");
         for (const kind of ["werewolf", "influence"]) {
@@ -865,10 +891,7 @@ test.describe("local public player identity", () => {
         influenceRecovery: false, formRepair: false, episodeRead: true, episodeEdit: true, trailerRead: false, trailerRender: false },
     }));
     try {
-      await page.route("**/api/auth/me", async route => {
-        const response = await route.fetch();
-        await route.fulfill({ json: { ...await response.json(), isAdmin: true, roles: ["admin", "producer"], permissions: ["view_admin", "manage_postgame_media"] } });
-      });
+      await routeAuthAccountOverride(page, () => ({ isAdmin: true, roles: ["admin", "producer"], permissions: ["view_admin", "manage_postgame_media"] }));
       await page.route("**/api/games", route => route.fulfill({ json: games }));
       await page.route("**/api/seasons", route => route.fulfill({ json: { schemaVersion: 1, seasons: [{
         id: "s0", name: "Season 0", slug: "season-0", status: "active", ratedPool: "free",
@@ -1118,22 +1141,63 @@ test.describe("local public player identity", () => {
       const character = { name: "Mira Vale", gender: "female", personaKey: "diplomat", personality: "A warm diplomat with a long memory and a secret fear of betrayal. She listens carefully, records promises, and tests trust through small favors.", backstory: "An exiled ambassador building a new coalition.", strategyStyle: "Build trust before asking for a decisive vote.", werewolfStrategyStyle: "Compare public claims before choosing a suspect.", performanceInstructions: "Quiet, precise gestures.", visualDesign: "A blue dragon in a gold coat.", introQuips: ["A promise is a beginning.", "I remember our deal.", "Tea before betrayal?"] };
       const imageReady = Promise.withResolvers<void>();
       const selectedTraitIds = ["gender-non-binary"];
-      let generated = 0;
+      let turnCount = 0;
+      let currentPersonality = character.personality;
+      let currentStrategyStyle = character.strategyStyle;
       let imageRequests = 0;
       let imageRequestId = "";
       let imageAvailable = false;
       let exported: Record<string, unknown> | null = null;
       try {
         await page.route("**/creation-fixture.svg", route => route.fulfill({ contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="600" height="900"><rect width="600" height="900" fill="#333950"/><circle cx="300" cy="165" r="85" fill="#8faee0"/><rect x="175" y="270" width="250" height="480" rx="60" fill="#d0a646"/></svg>' }));
-        await page.route("**/api/agent-profiles/creation-assistant", route => {
-          const { stage, message } = route.request().postDataJSON();
-          return route.fulfill({ json: { command: stage === "character" ? "revise_character" : stage === "review" ? message.startsWith("Yes") ? "accept_character" : "revise_character" : "generate_appearance", reply: "" } });
-        });
-        await page.route("**/api/agent-profiles/generate", route => {
-          if (generated === 0) {
-            expect(route.request().postDataJSON().creationTraitIds).toEqual(selectedTraitIds);
+        await page.route("**/api/agent-profiles/creation-turn", route => {
+          const body = route.request().postDataJSON() as {
+            message: string;
+            creationTraitIds?: string[];
+            sections?: string[];
+          };
+          turnCount++;
+          if (turnCount === 1) {
+            expect(body.creationTraitIds).toEqual(selectedTraitIds);
+            return route.fulfill({
+              json: {
+                action: "update_character",
+                reply: "Mira Vale is ready. Tell me what to tweak or press ↑ to bring her to life.",
+                profile: character,
+                updatedFields: ["name", "personality", "backstory", "strategyStyle", "werewolfStrategyStyle", "performanceInstructions", "visualDesign"],
+              },
+            });
           }
-          return route.fulfill({ json: { ...character, personality: ++generated >= 2 ? "A suspicious diplomat who verifies every promise." : character.personality } });
+          if (body.sections?.includes("personality")) {
+            currentPersonality = "A suspicious diplomat who verifies every promise.";
+            return route.fulfill({
+              json: {
+                action: "update_character",
+                reply: "Sharpened Mira's instincts so she verifies every promise.",
+                profile: { ...character, personality: currentPersonality, strategyStyle: currentStrategyStyle },
+                updatedFields: ["personality"],
+              },
+            });
+          }
+          if (body.sections?.includes("strategyStyle")) {
+            currentStrategyStyle = "Be more patient with allies.";
+            return route.fulfill({
+              json: {
+                action: "update_character",
+                reply: "Updated Mira's Influence strategy.",
+                profile: { ...character, personality: currentPersonality, strategyStyle: currentStrategyStyle },
+                updatedFields: ["strategyStyle"],
+              },
+            });
+          }
+          return route.fulfill({
+            json: {
+              action: "bring_to_life",
+              reply: "Mira steps onto the stage in a gold coat.",
+              profile: { ...character, personality: currentPersonality, strategyStyle: currentStrategyStyle, visualDesign: "A blue dragon in a gold coat." },
+              updatedFields: ["visualDesign"],
+            },
+          });
         });
         await page.route("**/api/agent-profiles/visual-reference", async route => {
           imageRequests++;
@@ -1158,11 +1222,15 @@ test.describe("local public player identity", () => {
         await page.waitForTimeout(3500);
         await expect(page.getByRole("dialog", { name: "Play for Free", exact: true })).toHaveCount(0);
         const composer = page.getByLabel("Message the character assistant", { exact: true });
-        await expect(page.getByText("Interests", { exact: true })).toHaveCount(0);
-        await expect(page.getByText("Background", { exact: true })).toHaveCount(1);
-        await page.getByRole("button", { name: "Add Non-binary ingredient", exact: true }).click();
+        await expect(page.getByRole("dialog", { name: "Character ideas", exact: true })).toHaveCount(0);
+        await page.getByRole("button", { name: "Character ideas", exact: true }).click();
+        const ideasPopover = page.getByRole("dialog", { name: "Character ideas", exact: true });
+        await expect(ideasPopover).toBeVisible();
+        await expect(ideasPopover.getByText("Interests", { exact: true })).toHaveCount(0);
+        await expect(ideasPopover.getByText("Origin", { exact: true })).toHaveCount(1);
+        await ideasPopover.getByRole("button", { name: "Add Non-binary ingredient", exact: true }).click();
         await expect(page.getByRole("button", { name: "Remove Non-binary ingredient", exact: true })).toBeVisible();
-        const background = page.getByRole("group", { name: "Background suggestions" });
+        const background = ideasPopover.getByRole("group", { name: "Background suggestions" });
         for (let index = 0; index < 2; index++) {
           const button = background.getByRole("button").first();
           const label = await button.innerText();
@@ -1172,13 +1240,13 @@ test.describe("local public player identity", () => {
         }
         await page.screenshot({ path: `/tmp/agent-starter-pills-${viewport.width}.png` });
         await page.getByRole("button", { name: "Send", exact: true }).click();
-        await expect(page.getByRole("button", { name: "Continue" })).toBeVisible();
-        await page.getByRole("button", { name: "Edit Name", exact: true }).click();
+        await expect(page.getByRole("button", { name: "Bring Mira Vale to life", exact: true })).toBeEnabled();
+        await page.getByRole("button", { name: "Revise Name", exact: true }).click();
         const nameReader = page.getByRole("dialog", { name: "Name", exact: true });
         await expect(nameReader.getByRole("textbox", { name: "Name" })).toHaveValue("Mira Vale");
         await nameReader.getByRole("button", { name: "Cancel", exact: true }).click();
         await expect(page.getByRole("button", { name: "Remove change Name" })).toHaveCount(0);
-        await page.getByRole("button", { name: "View full Character prompt", exact: true }).click();
+        await page.getByRole("button", { name: "Revise Character prompt", exact: true }).click();
         const reader = page.getByRole("dialog", { name: "Character prompt", exact: true });
         await expect(reader.getByText(character.personality, { exact: true })).toBeVisible();
         expect((await reader.boundingBox())!.height).toBeLessThan(viewport.height);
@@ -1190,33 +1258,31 @@ test.describe("local public player identity", () => {
         await composer.fill("No, make her suspicious");
         await page.getByRole("button", { name: "Send", exact: true }).click();
         await expect(page.getByRole("button", { name: "Revise Character prompt", exact: true })).toContainText("A suspicious diplomat who verifies every promise.");
-        await page.getByRole("button", { name: "Continue" }).click();
-        await expect(page.getByText(/What do they look like/)).toBeVisible();
-        const form = page.getByRole("group", { name: "Character form suggestions" }).getByRole("button").first();
+        await page.getByRole("button", { name: "Look & style", exact: true }).click();
+        const lookPopover = page.getByRole("dialog", { name: "Look & style ingredients", exact: true });
+        await expect(lookPopover).toBeVisible();
+        const form = lookPopover.getByRole("group", { name: "Character form suggestions" }).getByRole("button").first();
         const formLabel = await form.innerText();
         await form.click();
+        await expect(page.getByRole("button", { name: `Remove ${formLabel} ingredient`, exact: true })).toBeVisible();
         await composer.fill("A blue dragon in a gold coat");
         await page.screenshot({ path: `/tmp/agent-visual-tags-${viewport.width}.png` });
+        const shellBounds = await page.locator(".agent-creation-composer-shell").boundingBox();
         const inputBounds = await composer.boundingBox();
         const sendBounds = await page.getByRole("button", { name: "Send", exact: true }).boundingBox();
-        expect(inputBounds && sendBounds && sendBounds.x > inputBounds.x && sendBounds.x + sendBounds.width < inputBounds.x + inputBounds.width).toBeTruthy();
+        expect(shellBounds && inputBounds && sendBounds && sendBounds.x >= inputBounds.x + inputBounds.width - 1 && sendBounds.x + sendBounds.width <= shellBounds.x + shellBounds.width + 1).toBeTruthy();
         await page.getByRole("button", { name: "Send", exact: true }).click();
-        await expect(page.getByRole("button", { name: "Assistant working", exact: true })).toBeDisabled();
-        await expect(composer).toHaveValue("");
-        await expect(composer).toBeVisible();
-        await expect(composer).toHaveAttribute("data-updating", "true");
-        await expect(page.getByText("Visual ingredients", { exact: true })).toBeVisible();
-        await expect(page.getByRole("button", { name: `Remove ${formLabel} ingredient`, exact: true })).toBeDisabled();
-        await expect(page.getByRole("status", { name: "Assistant typing" })).toBeVisible();
-        const formation = page.getByRole("status", { name: "Creating character image" });
-        await expect(formation).toBeVisible();
-        await expect(page.getByRole("button", { name: "Revise Name", exact: true })).toBeDisabled();
+        const stage = page.getByRole("region", { name: "Revealing Mira Vale", exact: true });
+        await expect(stage).toBeVisible();
+        await expect(stage).toHaveAttribute("data-contestant-reveal-stage", "true");
         await page.screenshot({ path: `/tmp/character-formation-${viewport.width}.png` });
         await page.emulateMedia({ reducedMotion: "reduce" });
-        await expect(formation.locator("svg")).toBeVisible();
+        await expect(stage).toHaveAttribute("data-reveal-phase", "backstage_hold");
         await page.screenshot({ path: `/tmp/character-formation-reduced-${viewport.width}.png` });
-        await page.emulateMedia({ reducedMotion: "no-preference" });
         imageReady.resolve();
+        await expect(stage).toHaveAttribute("data-reveal-phase", "revealed", { timeout: 15_000 });
+        await page.getByRole("button", { name: "Refine in Studio", exact: true }).click();
+        await page.emulateMedia({ reducedMotion: "no-preference" });
         await expect(page.getByText("Artwork ready", { exact: true })).toBeVisible();
         await page.getByRole("button", { name: "Select", exact: true }).click();
         const dialog = page.getByRole("dialog", { name: "Headshot preview" });
@@ -1272,21 +1338,23 @@ test.describe("local public player identity", () => {
           await page.screenshot({ path: "/tmp/agent-crop-mobile.png", fullPage: false });
         }
         await dialog.getByRole("button", { name: "Confirm", exact: true }).click();
-        await expect(page.getByRole("dialog")).toBeHidden();
+        await expect(dialog).toBeHidden();
+        const reviewDialog = page.getByRole("dialog", { name: "Review character", exact: true });
+        await expect(reviewDialog).toBeVisible();
+        await reviewDialog.getByRole("button", { name: "Back", exact: true }).click();
+        await expect(reviewDialog).toBeHidden();
         expect(exported).not.toBeNull();
         if (viewport.width < 500) {
           expect(Number(exported?.["x"])).toBeGreaterThan(0.2);
           expect(Number(exported?.["width"])).toBeGreaterThan(0.6);
         }
         await expect(page.getByRole("button", { name: "Review", exact: true })).toBeEnabled();
-        await page.getByRole("button", { name: "View full Influence strategy", exact: true }).click();
+        await page.getByRole("button", { name: "Revise Influence strategy", exact: true }).click();
         await page.getByRole("dialog", { name: "Influence strategy", exact: true }).getByRole("button", { name: "Refine", exact: true }).click();
         await composer.fill("Be more patient with allies");
         await page.getByRole("button", { name: "Send", exact: true }).click();
-        await expect(page.getByRole("button", { name: "Continue" })).toBeVisible();
-        await page.getByRole("button", { name: "Continue" }).click();
+        await expect(page.getByRole("button", { name: "Revise Influence strategy", exact: true })).toContainText("Be more patient with allies.");
         await expect(page.getByRole("button", { name: "Review", exact: true })).toBeEnabled();
-        await expect(page.getByText("Visual ingredients", { exact: true })).toHaveCount(0);
         expect(imageRequests).toBe(1);
         // Appearance generation must not replace the approved character prompt.
         await expect(page.getByRole("button", { name: "Revise Character prompt", exact: true })).toContainText("A suspicious diplomat who verifies every promise.");
@@ -1300,7 +1368,7 @@ test.describe("local public player identity", () => {
     }
   });
 
-  test("lets a pre-cutoff user defer once per browser session and keeps recovery visible", async ({
+  test("lets a pre-cutoff user open and defer profile onboarding from the CTA rail while keeping recovery visible", async ({
     browser,
   }) => {
     const firstContext = await authenticatedContext(browser, fixture.deferrableJwt);
@@ -1313,8 +1381,22 @@ test.describe("local public player identity", () => {
       const dialog = firstPage.getByRole("dialog", {
         name: "Choose how players know you",
       });
+      await expect(dialog).toHaveCount(0);
+
+      const inlineCta = firstPage.getByTestId("house-cta-inline");
+      await expect(inlineCta).toHaveAttribute("data-cta-kind", "create_first_agent");
+      await inlineCta.getByRole("button", { name: "Not now" }).click();
+
+      await expect(inlineCta).toHaveAttribute("data-cta-kind", "complete_public_profile");
+      await inlineCta.getByRole("button", { name: "Set public profile" }).click();
+      await expect(dialog).toBeVisible();
       await dialog.getByRole("button", { name: "Not now" }).click();
       await expect(dialog).toBeHidden();
+
+      await inlineCta.getByRole("button", { name: "Not now" }).click();
+      await expect(inlineCta).toHaveCount(0);
+      await expect(firstPage.getByRole("button", { name: "Complete profile →" })).toBeVisible();
+
       await firstPage.getByRole("button", { name: /Settings/ }).click();
       await expect(firstPage.getByRole("button", {
         name: "Complete your public profile",
@@ -1332,7 +1414,11 @@ test.describe("local public player identity", () => {
       });
       await expect(freshPage.getByRole("dialog", {
         name: "Choose how players know you",
-      })).toBeVisible();
+      })).toHaveCount(0);
+      const freshCta = freshPage.getByTestId("house-cta-inline");
+      await expect(freshCta).toHaveAttribute("data-cta-kind", "create_first_agent");
+      await freshCta.getByRole("button", { name: "Not now" }).click();
+      await expect(freshCta).toHaveAttribute("data-cta-kind", "complete_public_profile");
     } finally {
       await freshContext.close();
     }
@@ -1522,13 +1608,30 @@ test.describe("local public player identity", () => {
       });
       await page.route("**/api/agent-learning/eligible-inputs", route => route.fulfill({ json: {
         credit: { mode: "unlimited", balance: 1, nextAvailableAt: null, latestEligibleCompletion: null },
-        profiles: [{ agentProfileId: "agent-1", name: "Vesper E2E", gameKind: "influence", games: [] }],
+        profiles: [{
+          agentProfileId: "agent-1",
+          name: "Vesper E2E",
+          gameKind: "influence",
+          games: [],
+          prompt: {
+            threshold: 1,
+            prominent: false,
+            suppressedByDismissal: false,
+            shouldSurfaceBanner: true,
+            hasCompletedReviewOnRevision: false,
+            freshGamesUntilNextNudge: 0,
+          },
+        }],
         recommendedAgentProfileId: "agent-1", prompt: { threshold: 1, prominent: false, suppressedByDismissal: false }, openReview: null,
       } }));
       await page.goto(`${servers.webUrl}/dashboard`, { waitUntil: "networkidle", timeout: 60_000 });
       await expect(page.getByRole("heading", { name: "Your agents" })).toBeVisible();
       await expect(page.getByRole("heading", { name: "Your game history" })).toBeVisible();
-      await expect(page.getByTestId("owner-learning-activation")).toContainText("Vesper E2E");
+      const inlineCta = page.getByTestId("house-cta-inline");
+      await expect(inlineCta).toHaveAttribute("data-cta-kind", "enter_season");
+      await inlineCta.getByRole("button", { name: "Not now" }).click();
+      await expect(inlineCta).toHaveAttribute("data-cta-kind", "coaching_review");
+      await expect(inlineCta).toContainText("Vesper E2E");
       await expect(page.getByRole("heading", { name: "Recent Result" })).toHaveCount(0);
       await expect(page.getByRole("heading", { name: "Daily Free" })).toHaveCount(0);
       await page.screenshot({ path: testInfo.outputPath("house-dashboard-desktop.png"), fullPage: true });
@@ -1633,6 +1736,51 @@ async function authenticatedContext(
     localStorage.setItem("influence_session", token);
   }, jwt);
   return context;
+}
+
+function withJwtClaims(token: string, claims: Record<string, unknown>): string {
+  const parts = token.split(".");
+  if (parts.length !== 3) throw new Error("Expected a 3-segment JWT fixture");
+  const payload = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")) as Record<string, unknown>;
+  const encoded = Buffer.from(JSON.stringify({ ...payload, ...claims }), "utf8").toString("base64url");
+  return `${parts[0]}.${encoded}.${parts[2]}`;
+}
+
+async function routeAuthAccountOverride(
+  page: Page,
+  getOverride: () => Record<string, unknown>,
+): Promise<void> {
+  await page.route("**/api/auth/me", async (route) => {
+    const response = await route.fetch();
+    if (!response.ok()) {
+      await route.fulfill({ response });
+      return;
+    }
+    await route.fulfill({ response, json: { ...await response.json(), ...getOverride() } });
+  });
+  await page.route("**/api/auth/refresh", async (route) => {
+    const response = await route.fetch();
+    if (!response.ok()) {
+      await route.fulfill({ response });
+      return;
+    }
+    const payload = await response.json() as Record<string, unknown>;
+    const override = getOverride();
+    const user = payload.user && typeof payload.user === "object"
+      ? { ...(payload.user as Record<string, unknown>), ...override }
+      : payload.user;
+    const account = payload.account && typeof payload.account === "object"
+      ? { ...(payload.account as Record<string, unknown>), ...override }
+      : payload.account;
+    await route.fulfill({
+      response,
+      json: {
+        ...payload,
+        ...(user !== undefined ? { user } : {}),
+        ...(account !== undefined ? { account } : {}),
+      },
+    });
+  });
 }
 
 async function startLocalIdentityHarness(): Promise<{

@@ -6,7 +6,7 @@ import { freezeWerewolfReferences, readWerewolfProduction, readWerewolfProductio
 import { randomUUID } from "node:crypto";
 import { and, asc, eq } from "drizzle-orm";
 import { GameState, Phase, selectActiveJury } from "@influence/engine";
-import { VISUAL_ROOMS, visualRoomForPhase, type FrozenVisualProfile, type VisualRoomId } from "@influence/engine/visual-mode";
+import { resolveVisualRoomBackground, VISUAL_ROOMS, visualRoomBackgroundKey, visualRoomForPhase, type FrozenVisualProfile, type VisualRoomId } from "@influence/engine/visual-mode";
 import { planVisualScene, type VisualCastMember, type VisualPlacement } from "@influence/engine/visual-scene-plan";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { readVisualProfileImage } from "./visual-game-assets.js";
@@ -26,7 +26,8 @@ export class ReplayVisualError extends Error {
 type Scene = typeof schema.visualScenes.$inferSelect;
 type Candidate = {
   key: string; previewHash: string; sceneId: string | null; roomId: VisualRoomId; roomName: string;
-  round: number | null; boundarySequence: number; afterDialogueSequence: number;
+  round: number | null; phase: string | null; stage: string | null;
+  boundarySequence: number; afterDialogueSequence: number;
   participants: Array<{ id: string; name: string }>;
   roles: Record<string, VisualPlacement["role"]>; allianceGroups: readonly (readonly string[])[];
   cues: Scene["plan"]["cues"];
@@ -34,9 +35,10 @@ type Candidate = {
 };
 const keyFor = (gameId: string, roomId: VisualRoomId, boundarySequence: number) => sha256StableJson({ gameId, roomId, boundarySequence });
 function candidate(gameId: string, data: Omit<Candidate, "key" | "previewHash" | "roomName">): Candidate {
+  const { phase: _phase, stage: _stage, ...staging } = data;
   return { ...data, key: keyFor(gameId, data.roomId, data.boundarySequence),
     roomName: data.replayHuddleSessionId ? `Alliance huddle · ${VISUAL_ROOMS[data.roomId].name}` : VISUAL_ROOMS[data.roomId].name,
-    previewHash: sha256StableJson({ ...data, sceneId: undefined }) };
+    previewHash: sha256StableJson({ ...staging, sceneId: undefined }) };
 }
 const sameCast = (ids: readonly string[], scene: { plan: { cast: readonly { id: string }[] } }) => ids.length === scene.plan.cast.length && scene.plan.cast.every(member => ids.includes(member.id));
 
@@ -72,7 +74,7 @@ async function readInfluenceProductionSceneCatalog(db:DrizzleDB,gameId:string,sl
   const candidates = new Map<string, Candidate>();
   for (const scene of scenes) {
     if (scene.plan.replayHuddleSessionId) continue; // Re-derive the exact historical boundary below.
-    const data = candidate(gameId, { sceneId: scene.id, roomId: scene.roomId, round: null, boundarySequence: scene.boundarySequence,
+    const data = candidate(gameId, { sceneId: scene.id, roomId: scene.roomId, round: null, phase: null, stage: null, boundarySequence: scene.boundarySequence,
       afterDialogueSequence: scene.afterDialogueSequence, participants: scene.plan.cast.map(({ id, name }) => ({ id, name })),
       roles: Object.fromEntries(scene.plan.placements.map(p => [p.playerId, p.role])), allianceGroups: scene.plan.allianceGroups, cues: scene.plan.cues });
     candidates.set(data.key, data);
@@ -114,6 +116,8 @@ async function readInfluenceProductionSceneCatalog(db:DrizzleDB,gameId:string,sl
         sceneId: existing?.id ?? null,
         roomId: "diary",
         round: entry.round,
+        phase: Phase.DIARY_ROOM,
+        stage: null,
         boundarySequence,
         afterDialogueSequence: existing?.afterDialogueSequence ?? 0,
         participants: [{ id: playerId, name: playerName }],
@@ -139,6 +143,8 @@ async function readInfluenceProductionSceneCatalog(db:DrizzleDB,gameId:string,sl
         sceneId: existing?.id ?? null,
         roomId: "diary",
         round: row.round,
+        phase: Phase.DIARY_ROOM,
+        stage: null,
         boundarySequence,
         afterDialogueSequence: existing?.afterDialogueSequence ?? Math.max(0, row.sequence - 1),
         participants: [{ id: playerId, name: playerName }],
@@ -165,7 +171,7 @@ async function readInfluenceProductionSceneCatalog(db:DrizzleDB,gameId:string,sl
       const existing = scenes.find(scene => scene.plan.replayHuddleSessionId === huddle.sessionId
         && scene.boundarySequence === boundarySequence && scene.afterDialogueSequence === row.baseDialogue && sameCast(ids, scene));
       const roomId = existing?.roomId ?? "mingle-5";
-      const data = candidate(gameId, { sceneId: existing?.id ?? null, roomId, round: row.round, boundarySequence,
+      const data = candidate(gameId, { sceneId: existing?.id ?? null, roomId, round: row.round, phase: row.phase, stage: "huddle", boundarySequence,
         afterDialogueSequence: row.baseDialogue, participants: ids.map(id => ({ id, name: state.getPlayerName(id) })),
         roles: {}, allianceGroups: [ids], cues: [], replayHuddleSessionId: huddle.sessionId });
       const alliance = state.getAlliance(huddle.schedule.allianceId);
@@ -186,17 +192,26 @@ async function readInfluenceProductionSceneCatalog(db:DrizzleDB,gameId:string,sl
     // Speaker/audience order changes between turns; seating follows the canonical roster.
     if (roomId.startsWith("mingle-")) ids.sort((a, b) => alive.indexOf(a) - alive.indexOf(b));
     const roles: Candidate["roles"] = roomId === "finals" ? Object.fromEntries(ids.map(id => [id, alive.includes(id) ? "finalist" : "juror"])) : {};
-    if (roomId === "tribunal") for (const event of prefix) {
-      if (event.type === "endgame.speech_recorded" && event.round === state.round && event.payload.speechKind === "accusation" && event.payload.targetId) roles[event.payload.targetId] = "addressing";
-    }
     const allianceGroups = state.getHuddleEligibleAlliances().map(alliance => alliance.memberIds);
+    const existing = row.context?.visualScene ? scenes.find(scene => scene.id === row.context!.visualScene!.id)
+      : scenes.filter(scene => !scene.plan.replayHuddleSessionId && scene.roomId === roomId && scene.boundarySequence < row.turn && scene.afterDialogueSequence < row.sequence! && sameCast(ids, scene)).at(-1);
+    if (existing) {
+      const existingKey = keyFor(gameId, existing.roomId, existing.boundarySequence);
+      const saved = candidates.get(existingKey);
+      if (saved && (saved.round === null || saved.phase === null)) {
+        candidates.set(existingKey, {
+          ...saved,
+          round: saved.round ?? state.round,
+          phase: saved.phase ?? row.phase,
+          stage: saved.stage ?? (state.endgameStage ?? null),
+        });
+      }
+    }
     const signature = sha256StableJson({ ids, roles, allianceGroups });
     if (prior.get(roomId) === signature) continue;
     prior.set(roomId, signature);
-    const existing = row.context?.visualScene ? scenes.find(scene => scene.id === row.context!.visualScene!.id)
-      : scenes.filter(scene => !scene.plan.replayHuddleSessionId && scene.roomId === roomId && scene.boundarySequence < row.turn && scene.afterDialogueSequence < row.sequence! && sameCast(ids, scene)).at(-1);
     if (existing && existing.boundarySequence !== row.turn - 1) continue;
-    const data = candidate(gameId, { sceneId: existing?.id ?? null, roomId, round: state.round, boundarySequence: row.turn - 1, afterDialogueSequence: row.baseDialogue,
+    const data = candidate(gameId, { sceneId: existing?.id ?? null, roomId, round: state.round, phase: row.phase, stage: state.endgameStage ?? null, boundarySequence: row.turn - 1, afterDialogueSequence: row.baseDialogue,
       participants: ids.map(id => ({ id, name: state.getPlayerName(id) })), roles, allianceGroups, cues: existing?.plan.cues ?? [] });
     candidates.set(data.key, data);
   }
@@ -257,7 +272,13 @@ async function freezeReplayReferences(db: DrizzleDB, gameId: string, participant
   return { cast };
 }
 
-export async function renderMissingReplayScene(db: DrizzleDB, gameId: string, operatorId: string, input: { key: string; previewHash: string; requestId: string; imageModel?: import("@influence/engine/visual-mode").VisualImageModelId }) {
+export async function renderMissingReplayScene(
+  db: DrizzleDB,
+  gameId: string,
+  operatorId: string,
+  input: { key: string; previewHash: string; requestId: string; imageModel?: import("@influence/engine/visual-mode").VisualImageModelId },
+  options: { studioSessionId?: string; autoPublishVerified?: boolean; isProducer?: boolean } = {},
+) {
   const [prior] = await loadPayloads(db.select().from(schema.visualMediaRequests).where(and(eq(schema.visualMediaRequests.gameId, gameId), eq(schema.visualMediaRequests.operatorId, operatorId), eq(schema.visualMediaRequests.requestId, input.requestId))));
   if (prior) {
     if (prior.input.previewKey !== input.key || prior.input.previewHash !== input.previewHash || prior.input.imageModel !== input.imageModel) throw new ReplayVisualError("Request ID belongs to another scene preview", "request_conflict");
@@ -269,8 +290,40 @@ export async function renderMissingReplayScene(db: DrizzleDB, gameId: string, op
   const { cast } = await freezeReplayReferences(db, gameId, selected.participants);
   const [assets] = await db.select().from(schema.visualGameAssets).where(eq(schema.visualGameAssets.gameId, gameId));
   const [gameKind] = await db.select({ kind: schema.games.gameKind }).from(schema.games).where(eq(schema.games.id, gameId));
+  let backgroundArtifactId: string | null = null;
+  if (gameKind?.kind !== "werewolf") {
+    const targetRoom = VISUAL_ROOMS[selected.roomId];
+    backgroundArtifactId = resolveVisualRoomBackground(assets?.backgrounds, selected.roomId, targetRoom.version);
+    if (!backgroundArtifactId) {
+      const [libraryBg] = await loadPayloads(
+        db.select().from(schema.visualRoomLibrary).where(and(
+          eq(schema.visualRoomLibrary.roomId, selected.roomId),
+          eq(schema.visualRoomLibrary.version, targetRoom.version),
+        )),
+      );
+      if (libraryBg) {
+        const storedBgId = await storeVisualArtifact(db, gameId, libraryBg.image);
+        const bgKey = visualRoomBackgroundKey(selected.roomId, targetRoom.version);
+        await db.transaction(async tx => {
+          const [current] = await tx.select().from(schema.visualGameAssets).where(eq(schema.visualGameAssets.gameId, gameId)).for("update");
+          if (current) {
+            if (!current.backgrounds[bgKey]) {
+              await tx.update(schema.visualGameAssets)
+                .set({ backgrounds: { ...current.backgrounds, [bgKey]: storedBgId } })
+                .where(eq(schema.visualGameAssets.gameId, gameId));
+              backgroundArtifactId = storedBgId;
+            } else {
+              backgroundArtifactId = current.backgrounds[bgKey]!;
+            }
+          } else {
+            backgroundArtifactId = storedBgId;
+          }
+        });
+      }
+    }
+  }
   const plan = gameKind?.kind === "werewolf" ? await planWerewolfProduction(db, gameId, selected.roomId, selected.boundarySequence) : {
-    ...planVisualScene({ roomId: selected.roomId, backgroundArtifactId: assets?.backgrounds[selected.roomId] ?? null,
+    ...planVisualScene({ roomId: selected.roomId, backgroundArtifactId,
       cast, roles: selected.roles, allianceGroups: selected.allianceGroups, cues: selected.cues }),
     ...("replayHuddleSessionId" in selected && selected.replayHuddleSessionId && { replayHuddleSessionId: selected.replayHuddleSessionId }),
   };
@@ -289,5 +342,5 @@ export async function renderMissingReplayScene(db: DrizzleDB, gameId: string, op
   });
   return controlVisualMedia(db, gameId, operatorId, { sceneId: scene.id, requestId: input.requestId, expectedVersion: 0, action: "regenerate",
     ...(input.imageModel ? { imageModel: input.imageModel } : {}),
-    previewKey: input.key, previewHash: input.previewHash }, { oneAtATime: true });
+    previewKey: input.key, previewHash: input.previewHash }, options);
 }

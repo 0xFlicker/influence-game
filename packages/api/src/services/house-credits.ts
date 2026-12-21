@@ -90,8 +90,8 @@ export async function grantSubscriptionMonthlyCredits(
   const wallet = await lockCreditWallet(tx, input.userId);
   const [existing] = await tx
     .select()
-    .from(schema.creditLedgerEntries)
-    .where(eq(schema.creditLedgerEntries.id, input.ledgerId));
+    .from(schema.houseCreditLedgerEntries)
+    .where(eq(schema.houseCreditLedgerEntries.id, input.ledgerId));
   if (existing) {
     return { wallet, entry: existing, applied: false };
   }
@@ -113,7 +113,7 @@ export async function grantSubscriptionMonthlyCredits(
     .returning();
 
   const [entry] = await tx
-    .insert(schema.creditLedgerEntries)
+    .insert(schema.houseCreditLedgerEntries)
     .values({
       id: input.ledgerId,
       userId: input.userId,
@@ -159,8 +159,8 @@ export async function grantPurchasedCredits(
   const wallet = await lockCreditWallet(tx, input.userId);
   const [existing] = await tx
     .select()
-    .from(schema.creditLedgerEntries)
-    .where(eq(schema.creditLedgerEntries.id, input.ledgerId));
+    .from(schema.houseCreditLedgerEntries)
+    .where(eq(schema.houseCreditLedgerEntries.id, input.ledgerId));
   if (existing) {
     return { wallet, entry: existing, applied: false };
   }
@@ -179,7 +179,7 @@ export async function grantPurchasedCredits(
     .returning();
 
   const [entry] = await tx
-    .insert(schema.creditLedgerEntries)
+    .insert(schema.houseCreditLedgerEntries)
     .values({
       id: input.ledgerId,
       userId: input.userId,
@@ -217,8 +217,8 @@ export async function expireMonthlyAllowanceOnCancellation(
   const wallet = await lockCreditWallet(tx, input.userId);
   const [existing] = await tx
     .select()
-    .from(schema.creditLedgerEntries)
-    .where(eq(schema.creditLedgerEntries.id, input.ledgerId));
+    .from(schema.houseCreditLedgerEntries)
+    .where(eq(schema.houseCreditLedgerEntries.id, input.ledgerId));
   if (existing) {
     return { wallet, entry: existing, applied: false };
   }
@@ -238,7 +238,7 @@ export async function expireMonthlyAllowanceOnCancellation(
     .returning();
 
   const [entry] = await tx
-    .insert(schema.creditLedgerEntries)
+    .insert(schema.houseCreditLedgerEntries)
     .values({
       id: input.ledgerId,
       userId: input.userId,
@@ -335,7 +335,7 @@ export async function reserveHouseCredits(
     })
     .returning();
 
-  await tx.insert(schema.creditLedgerEntries).values({
+  await tx.insert(schema.houseCreditLedgerEntries).values({
     id: `reserve:${input.reservationId}`,
     userId: input.userId,
     entryType: "reservation_debit",
@@ -450,7 +450,7 @@ export async function settleHouseCredits(
     .where(eq(schema.creditReservations.id, reservation.id))
     .returning();
 
-  await tx.insert(schema.creditLedgerEntries).values({
+  await tx.insert(schema.houseCreditLedgerEntries).values({
     id: `rebate:${reservation.id}`,
     userId: input.userId,
     entryType: "early_exit_rebate",
@@ -546,7 +546,7 @@ export async function refundHouseCredits(
     .where(eq(schema.creditReservations.id, reservation.id))
     .returning();
 
-  await tx.insert(schema.creditLedgerEntries).values({
+  await tx.insert(schema.houseCreditLedgerEntries).values({
     id: `refund:${reservation.id}`,
     userId: input.userId,
     entryType: "reservation_refund",
@@ -582,9 +582,9 @@ export async function readHouseCreditWallet(
     ? []
     : await db
         .select()
-        .from(schema.creditLedgerEntries)
-        .where(eq(schema.creditLedgerEntries.userId, userId))
-        .orderBy(desc(schema.creditLedgerEntries.createdAt))
+        .from(schema.houseCreditLedgerEntries)
+        .where(eq(schema.houseCreditLedgerEntries.userId, userId))
+        .orderBy(desc(schema.houseCreditLedgerEntries.createdAt))
         .limit(Math.min(100, requestedLimit));
 
   const monthlyBalance = wallet?.monthlyBalance ?? 0;

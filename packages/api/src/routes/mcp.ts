@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { Hono, type Context } from "hono";
-import type { DrizzleDB } from "../db/index.js";
+import { isTransientDatabaseWakeError, type DrizzleDB } from "../db/index.js";
+import {
+  getCloudAuthStateTransport,
+  isDynamoAuthUnavailableError,
+  lookupAcrossSeedBoundary,
+} from "../lib/aws-dynamodb-auth-state.js";
 import {
   bearerChallenge,
   extractBearerToken,
@@ -14,7 +19,9 @@ import {
   resolveMcpOAuthClientScopeEnvelope,
 } from "../services/mcp-oauth.js";
 import {
+  MAX_JSON_RPC_ID_BYTES,
   createProductionGameMcpServer,
+  isWithinJsonRpcIdByteLimit,
   type JsonRpcRequest,
   type JsonRpcResponse,
   type ProductionGameMcpJsonRpcServer,
@@ -49,6 +56,7 @@ import {
   isSupportedMcpProtocolVersion,
   unsupportedProtocolVersionMessage,
 } from "../game-mcp/protocol.js";
+import type { PublicProjectionStore } from "../services/public-read-projections.js";
 
 const DEFAULT_MAX_POST_BYTES = 1024 * 1024;
 const UNKNOWN_TOOL_AUDIT_NAME = "unknown_tool";
@@ -96,6 +104,9 @@ export interface CreateMcpRoutesOptions {
   auditLogger?: GameMcpAuditLogger;
   tokenValidator?: GameMcpTokenValidator;
   ownerLearningConnectionRecorder?: OwnerLearningMcpConnectionRecorder;
+  ensureDatabaseReady?: () => Promise<unknown>;
+  publicProjectionStore?: PublicProjectionStore;
+  now?: () => Date;
   maxPostBytes?: number;
 }
 
@@ -106,13 +117,31 @@ export function createMcpRoutes(
   options: CreateMcpRoutesOptions = {},
 ) {
   const app = new Hono<McpEnv>();
-  const server = options.server ?? createProductionGameMcpServer(db);
+  const serverOptions =
+    options.ensureDatabaseReady || options.publicProjectionStore || options.now
+      ? {
+          ...(options.ensureDatabaseReady ? { ensureDatabaseReady: options.ensureDatabaseReady } : {}),
+          ...(options.publicProjectionStore ? { publicProjectionStore: options.publicProjectionStore } : {}),
+          ...(options.now ? { now: options.now } : {}),
+        }
+      : undefined;
+  const server = options.server ?? createProductionGameMcpServer(
+    db,
+    undefined,
+    undefined,
+    serverOptions,
+  );
   const auditLogger = options.auditLogger ?? defaultAuditLogger;
   const tokenValidator = options.tokenValidator ?? ((token) =>
-    validateGameMcpBearerToken(db, token)
+    validateGameMcpBearerToken(
+      db,
+      token,
+      options.ensureDatabaseReady ? { ensureDatabaseReady: options.ensureDatabaseReady } : undefined,
+    )
   );
   const ownerLearningConnectionRecorder = options.ownerLearningConnectionRecorder
-    ?? ((auth: GameMcpAuthContext) => recordMcpConnectionAfterOffer(db, auth));
+    ?? ((auth: GameMcpAuthContext) =>
+      recordMcpConnectionAfterOffer(db, auth, options.ensureDatabaseReady));
   const maxPostBytes = options.maxPostBytes ?? DEFAULT_MAX_POST_BYTES;
 
   registerMcpResource(app, {
@@ -282,7 +311,12 @@ function registerMcpResource(
     if (auditedTool === "read_production_audio" || auditedTool === "generate_production_audio") c.env?.allowAudioPreparation?.();
     const response = await params.server.handle(validation.request, auth.context);
     const auditOutcome = classifyJsonRpcResponseForAudit(response);
-    if (auditedTool === "list_trace_manifests" || auditedTool === "read_trace_content") {
+    if (
+      auditedTool === "list_trace_manifests"
+      || auditedTool === "read_trace_content"
+      || auditedTool === "read_game_audio"
+      || auditedTool === "get_production_render_download"
+    ) {
       c.header("Cache-Control", "private, no-store");
       c.header("Pragma", "no-cache");
     }
@@ -325,12 +359,29 @@ function registerMcpResource(
 async function recordMcpConnectionAfterOffer(
   db: DrizzleDB,
   auth: GameMcpAuthContext,
+  ensureDatabaseReady?: () => Promise<unknown>,
 ): Promise<void> {
   const grantedScopes = new Set(auth.scopes);
   if (!mcpOAuthScopeSetIncludesAll(grantedScopes, OWNER_LEARNING_MCP_READ_SCOPES)) {
     return;
   }
-  const clientScopes = await resolveMcpOAuthClientScopeEnvelope(db, auth.clientId);
+  const transport = getCloudAuthStateTransport();
+  let observedPendingVersion: string | null = null;
+  if (transport) {
+    const lookup = await lookupAcrossSeedBoundary(transport, () =>
+      transport.getOwnerLearningPendingOfferVersion(auth.userId),
+    );
+    if (lookup.hit) {
+      observedPendingVersion = lookup.value;
+    } else if (lookup.authoritativeMiss) {
+      return;
+    }
+  }
+  const clientScopes = await resolveMcpOAuthClientScopeEnvelope(
+    db,
+    auth.clientId,
+    ensureDatabaseReady ? { ensureDatabaseReady } : undefined,
+  );
   if (
     !clientScopes
     || !mcpOAuthScopeSetIncludesAll(
@@ -340,10 +391,16 @@ async function recordMcpConnectionAfterOffer(
   ) {
     return;
   }
-  await recordOwnerLearningMcpConnected(db, {
+  await ensureDatabaseReady?.();
+  const recorded = await recordOwnerLearningMcpConnected(db, {
     ownerUserId: auth.userId,
     requiredScopesVersion: OWNER_LEARNING_MCP_REQUIRED_SCOPES_VERSION,
   });
+  if (transport && observedPendingVersion && !recorded.hasRemainingPending) {
+    await transport
+      .clearOwnerLearningPendingOfferIfVersion(auth.userId, observedPendingVersion)
+      .catch(() => undefined);
+  }
 }
 
 async function preflight(
@@ -412,7 +469,10 @@ async function preflight(
   let auth: GameMcpAuthResult;
   try {
     auth = await tokenValidator(token);
-  } catch {
+  } catch (error) {
+    if (isTransientDatabaseWakeError(error) || isDynamoAuthUnavailableError(error)) {
+      throw error;
+    }
     c.header("WWW-Authenticate", bearerChallenge());
     emitAudit(auditLogger, {
       event: "mcp.http.request",
@@ -471,6 +531,18 @@ function validateJsonRpcRequest(body: unknown):
   }
   if (body.method === undefined && ("result" in body || "error" in body)) {
     return { ok: false, status: 202, reason: "accepted_json_rpc_response" };
+  }
+  if (body.id !== undefined && !isWithinJsonRpcIdByteLimit(body.id)) {
+    return {
+      ok: false,
+      status: 400,
+      reason: "invalid_request_id",
+      response: jsonRpcError(
+        null,
+        -32600,
+        `JSON-RPC id must be null, a finite number, or a string within ${MAX_JSON_RPC_ID_BYTES} bytes`,
+      ),
+    };
   }
   if (body.jsonrpc !== undefined && body.jsonrpc !== "2.0") {
     return {
@@ -638,9 +710,8 @@ function providerIdHint(c: Context): McpAppProviderId | undefined {
 }
 
 function idForError(id: unknown): string | number | null {
-  return typeof id === "string" || typeof id === "number" || id === null
-    ? id
-    : null;
+  if (id === undefined || !isWithinJsonRpcIdByteLimit(id)) return null;
+  return id as string | number | null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

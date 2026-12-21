@@ -16,10 +16,10 @@ import { readWerewolfVisualPause } from "../services/werewolf-visual-policy.js";
 import { recordCurrentLegalAcceptance } from "../services/legal-acceptance.js";
 import { createIsolatedTestDb, destroyIsolatedTestDb, type TestDB } from "./test-db.js";
 import { startTestServers, stopTestServers, type TestServerHandles } from "./test-server.js";
-import { createAdminUser } from "./test-auth.js";
+import { assignRole, createAdminUser } from "./test-auth.js";
 import { launchBrowser, createAuthenticatedPage, closeBrowser } from "./test-browser.js";
 import { cleanupE2eResources } from "./cleanup.js";
-import { clickStudioButton, openStudioDialog, closeStudioDialog, chooseStudioOption } from "./studio-interface-review.js";
+import { openStudioDialog, closeStudioDialog, openStudioInspectorTab, chooseStudioOption } from "./studio-interface-review.js";
 let database: TestDB, servers: TestServerHandles, browser: Browser, admin: Awaited<ReturnType<typeof createAdminUser>>;
 const saved = { role: process.env.INFLUENCE_API_ROLE, key: process.env.OPENAI_API_KEY, secret: process.env.JWT_SECRET };
 beforeAll(async () => {
@@ -28,6 +28,7 @@ beforeAll(async () => {
   process.env.JWT_SECRET = "w7-browser-secret";
   database = await createIsolatedTestDb();
   admin = await createAdminUser(database.db);
+  await assignRole(database.db, { walletAddress: admin.wallet.address, roleName: "producer" });
   await recordCurrentLegalAcceptance(database.db, admin.userId, "existing_account", "0123456789abcdef0123456789abcdef01234567");
   servers = await startTestServers({ databaseUrl: database.databaseUrl, adminAddress: admin.wallet.address, jwtSecret: process.env.JWT_SECRET, logDirectory: "/tmp/w7-browser" });
   browser = await launchBrowser();
@@ -115,9 +116,7 @@ test("W7A create, visible pause, discover, repair, publish and explicitly resume
       await page.click(`a[href^="/admin/production/games/${game!.id}?"]`);
       await text(page, "Paused accepted prefix");
       const openRecovery = async () => {
-        await clickStudioButton(page, "Tools");
-        await clickStudioButton(page, "Game production and recovery");
-        await page.waitForSelector('dialog[open][aria-label="Game production and recovery"]');
+        await openStudioDialog(page, "Visual Recovery");
         await text(page, "Paused for visuals");
       };
       await openRecovery();
@@ -129,8 +128,7 @@ test("W7A create, visible pause, discover, repair, publish and explicitly resume
       await text(page, "Review and publish the required scene");
       await closeStudioDialog(page);
       await page.waitForSelector('[aria-label="Moment properties"]');
-      await clickStudioButton(page, "Properties");
-      await openStudioDialog(page, "Scene versions & production");
+      await openStudioInspectorTab(page, "visual");
       const pause = await readWerewolfVisualPause(db, game!.id);
       if (pause?.work.kind !== "scene") throw Error("Missing canonical paused scene descriptor");
       const descriptor = pause.work.descriptor;
@@ -144,7 +142,7 @@ test("W7A create, visible pause, discover, repair, publish and explicitly resume
       await text(page, "queued for rendering");
       const interrupted = await claimVisualMediaJob(db, 'browser-interrupted-renderer');
       if (!interrupted) throw Error('Missing first job');
-      const operation = await reserveVisualRender(db, game!.id, `media:${interrupted.id}:composition`, { operation: "create" as const, background: "opaque" as const, prompt: "Interrupted fixture", width: 640, height: 360, references: [] }, interrupted.sceneId ?? undefined, interrupted.id);
+      const operation = await reserveVisualRender(db, game!.id, `media:${interrupted.id}:composition`, { operation: "create" as const, background: "opaque" as const, imageModel: "openai:gpt-image-2.6" as const, prompt: "Interrupted fixture", width: 640, height: 360, references: [] }, interrupted.sceneId ?? undefined, interrupted.id);
       await visualImageJournal(db, operation).begin({ provider: "openai", model: "gpt-image-2", requestHash: "fixture-no-provider" });
       await db.update(schema.visualRepairJobs).set({status: "needs_reconciliation", leaseUntil: null, finishedAt: new Date().toISOString()}).where(eq(schema.visualRepairJobs.id, interrupted.id));
       await click(page, "Refresh selected scene", '[aria-label="Scene inspector"]');
@@ -167,7 +165,6 @@ test("W7A create, visible pause, discover, repair, publish and explicitly resume
       expect((await claimWerewolfGame(db, game!.id)).ok).toBe(false);
       await page.screenshot({ path: '/tmp/w7-recovery-mobile.png', fullPage: true });
       console.info("W7A: resume published repair");
-      await closeStudioDialog(page);
       await openRecovery();
       await click(page, "Resume game");
       await text(page, "Resume accepted. The preview retains its pinned accepted prefix.");

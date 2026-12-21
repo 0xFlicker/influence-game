@@ -3,16 +3,19 @@ import { and, asc, eq, inArray, isNull, not, or, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { processAccountDeletionTask } from "./account-deletion-worker.js";
 import { processBrowserNotificationDelivery } from "./browser-notifications.js";
+import { flushDirtyWatchStateToPostgres, flushDirtyWatchStatsForAdminBestEffort } from "./watch-tracking.js";
 import {
   expiredCharacterReferenceQueue,
   recoverAgentGenerationSlots,
 } from "./agent-generations.js";
 import { SCREENING_POLICY_VERSION } from "./agent-screening-policy.js";
+import { isOpenAIAuthConfigured } from "@influence/engine/aws-oidc-auth";
 import { createAgentScreeningProvider } from "./agent-screening-provider.js";
 import { reconcileScreenedAgents } from "./agent-screening-publication.js";
 import { claimAgentScreening, executeAgentScreening } from "./agent-screening-worker.js";
 import { processAgentVisualUpdate } from "./agent-visual-updates.js";
 import { runAudioTrack } from "./audio-tracks.js";
+import { runAudioClipRetakeJob } from "./audio-clip-retake.js";
 import {
   createGeminiBatchClient,
   nextBatchPollDelaySeconds,
@@ -65,6 +68,7 @@ import {
   type ProviderSpendReconciliationResult,
 } from "./provider-call-journal.js";
 import { dispatchRenderJobs } from "./render-job-dispatch.js";
+import { prepareRenderOrderJob } from "./production-render-order.js";
 import { ordinaryRenderFilter } from "./render-jobs.js";
 import {
   COMPLETED_GAME_VIEW_NAMES,
@@ -77,6 +81,13 @@ import {
   type PublicProjectionTransition,
 } from "./public-read-projections.js";
 import { pruneSignupCredentials } from "./signup-admission.js";
+import {
+  clearAllOwnerLearningActiveMcpGrantsInCloud,
+  recordOwnerLearningActiveMcpGrantInCloud,
+  removeOwnerLearningActiveMcpAccessGrantInCloud,
+  removeOwnerLearningActiveMcpFamilyGrantsInCloud,
+  syncUserAuthSnapshotToCloud,
+} from "./auth-state-sync.js";
 import { claimVisualMediaJob, executeVisualMediaJob } from "./visual-media-worker.js";
 import {
   claimAgentMemoryCompactionJob,
@@ -92,10 +103,12 @@ const VALID_JOB_KINDS = new Set<AsyncJobKind>([
   "character_cutout_dispatch",
   "visual_repair",
   "audio_track",
+  "audio_clip_retake",
   "agent_screening",
   "championship_artwork",
   "account_deletion",
   "conversion_delivery",
+  "render_prepare",
   "render_dispatch",
   "agent_visual_update",
   "avatar_generation",
@@ -107,8 +120,11 @@ const VALID_JOB_KINDS = new Set<AsyncJobKind>([
   "discord_announcement",
   "wakeup_outbox_recovery",
   "public_projection_refresh",
+  "auth_state_snapshot_sync",
+  "auth_state_owner_learning_sync",
   "web_push_delivery",
   "agent_memory_compaction",
+  "watch_state_flush",
 ]);
 
 export interface AsyncJobEnvelope {
@@ -341,6 +357,7 @@ export async function executeAsyncJob(
     signal?: AbortSignal;
     runtime?: "lambda" | "fargate";
     geminiBatchClient?: GeminiBatchClient;
+    executeVisualMedia?: typeof executeVisualMediaJob;
   } = {},
 ): Promise<{ kind: AsyncJobKind; targetId: string; status: string }> {
   const signal = options.signal ?? new AbortController().signal;
@@ -391,7 +408,7 @@ export async function executeAsyncJob(
     }
 
     case "house_cut": {
-      if (!process.env.OPENAI_API_KEY?.trim()) {
+      if (!isOpenAIAuthConfigured()) {
         return { kind: envelope.kind, targetId: envelope.targetId, status: "skipped_no_api_key" };
       }
       const claimed = await runHouseCutJob(db, undefined, signal);
@@ -589,7 +606,7 @@ export async function executeAsyncJob(
         }, 15_000);
         heartbeat.unref();
         try {
-          await executeVisualMediaJob(db, job, combinedSignal);
+          await (options.executeVisualMedia ?? executeVisualMediaJob)(db, job, combinedSignal);
         } finally {
           clearInterval(heartbeat);
         }
@@ -618,6 +635,7 @@ export async function executeAsyncJob(
           .where(
             sql`${schema.visualRepairJobs.status} = 'queued' OR (${schema.visualRepairJobs.status} IN ('rendering', 'verifying') AND (${schema.visualRepairJobs.leaseUntil} IS NULL OR ${schema.visualRepairJobs.leaseUntil}::timestamptz <= now()))`,
           )
+          .orderBy(asc(schema.visualRepairJobs.createdAt), asc(schema.visualRepairJobs.id))
           .limit(1);
         if (remaining) {
           await enqueueAsyncJobIfConfigured("visual_repair", remaining.id, {
@@ -926,10 +944,61 @@ export async function executeAsyncJob(
       };
     }
 
+    case "audio_clip_retake": {
+      const targetJobId = UUID_RE.test(envelope.targetId) ? envelope.targetId : undefined;
+      const outcome = await runAudioClipRetakeJob(db, {
+        onlyJobId: targetJobId,
+        signal,
+      });
+      if (outcome === "interrupted" || outcome === "requeued") {
+        return {
+          kind: envelope.kind,
+          targetId: envelope.targetId,
+          status: outcome,
+        };
+      }
+      const [remaining] = await db
+        .select({ id: schema.audioClipRetakeJobs.id })
+        .from(schema.audioClipRetakeJobs)
+        .where(
+          sql`${schema.audioClipRetakeJobs.status} = 'queued' OR (${schema.audioClipRetakeJobs.status} = 'running' AND (${schema.audioClipRetakeJobs.leaseUntil} IS NULL OR ${schema.audioClipRetakeJobs.leaseUntil} <= now()))`,
+        )
+        .orderBy(asc(schema.audioClipRetakeJobs.createdAt), asc(schema.audioClipRetakeJobs.id))
+        .limit(1);
+      if (remaining) {
+        await enqueueAsyncJobIfConfigured("audio_clip_retake", remaining.id, {
+          delaySeconds: outcome === "processed" ? 1 : 2,
+        });
+      } else {
+        const [activeLease] = await db
+          .select({
+            id: schema.audioClipRetakeJobs.id,
+            leaseUntil: schema.audioClipRetakeJobs.leaseUntil,
+          })
+          .from(schema.audioClipRetakeJobs)
+          .where(
+            and(
+              eq(schema.audioClipRetakeJobs.status, "running"),
+              sql`${schema.audioClipRetakeJobs.leaseUntil} IS NOT NULL AND ${schema.audioClipRetakeJobs.leaseUntil} > now()`,
+            ),
+          )
+          .orderBy(asc(schema.audioClipRetakeJobs.leaseUntil))
+          .limit(1);
+        if (activeLease) {
+          const delaySeconds = leaseFollowUpDelaySeconds(activeLease.leaseUntil) ?? 2;
+          await enqueueAsyncJobIfConfigured("audio_clip_retake", activeLease.id, { delaySeconds });
+        }
+      }
+      return {
+        kind: envelope.kind,
+        targetId: envelope.targetId,
+        status: outcome,
+      };
+    }
+
     case "agent_screening": {
       await reconcileScreenedAgents(db);
-      const apiKey = process.env.OPENAI_API_KEY?.trim();
-      if (!apiKey) {
+      if (!isOpenAIAuthConfigured()) {
         return { kind: envelope.kind, targetId: envelope.targetId, status: "skipped_no_api_key" };
       }
       const job = await claimAgentScreening(db);
@@ -956,7 +1025,7 @@ export async function executeAsyncJob(
         }, 15_000);
         heartbeat.unref();
         try {
-          await executeAgentScreening(db, job, createAgentScreeningProvider(apiKey), combinedSignal);
+          await executeAgentScreening(db, job, createAgentScreeningProvider(), combinedSignal);
         } finally {
           clearInterval(heartbeat);
         }
@@ -1171,6 +1240,18 @@ export async function executeAsyncJob(
       return { kind: envelope.kind, targetId: envelope.targetId, status: "processed" };
     }
 
+    case "render_prepare": {
+      const outcome = await prepareRenderOrderJob(db, envelope.targetId, { signal });
+      if (outcome.outcome === "aborted") {
+        await enqueueAsyncJobIfConfigured("render_prepare", envelope.targetId, { delaySeconds: 2 });
+      }
+      return {
+        kind: envelope.kind,
+        targetId: envelope.targetId,
+        status: outcome.outcome === "idle" ? "idle" : "processed",
+      };
+    }
+
     case "render_dispatch": {
       const prevRetryAttempt =
         typeof envelope.payload?.retryAttempt === "number" ? envelope.payload.retryAttempt : 0;
@@ -1210,7 +1291,7 @@ export async function executeAsyncJob(
         .from(schema.renderJobs)
         .where(
           or(
-            inArray(schema.renderJobs.state, ["rendering", "uploading"]),
+            inArray(schema.renderJobs.state, ["preparing", "rendering", "uploading"]),
             and(
               eq(schema.renderJobs.state, "queued"),
               sql`${schema.renderJobs.leaseExpiresAt} IS NOT NULL`,
@@ -1221,7 +1302,9 @@ export async function executeAsyncJob(
         const leaseMs = row.leaseExpiresAt ? Date.parse(row.leaseExpiresAt) : NaN;
         const leaseDelay = Number.isFinite(leaseMs)
           ? Math.min(900, Math.max(15, Math.ceil((leaseMs - nowMs) / 1000) + 2))
-          : 15;
+          : row.state === "preparing"
+            ? 30
+            : 15;
         candidateDelays.push(leaseDelay);
       }
 
@@ -1399,7 +1482,6 @@ export async function executeAsyncJob(
     }
 
     case "puzzler_build":
-    case "puzzler_presentation_feedback":
     case "puzzler_replay":
     case "puzzler_portable_package": {
       const runtime = options.runtime ?? (process.env.HOUSE_RUNTIME_PLATFORM === "aws-lambda" ? "lambda" : "fargate");
@@ -1411,11 +1493,10 @@ export async function executeAsyncJob(
       return { kind: envelope.kind, targetId: envelope.targetId, status: await runNamedPuzzlerLibraryJob(db, envelope.kind, envelope.targetId, options.signal) };
     }
     case "owner_learning_review": {
-      const apiKey = process.env.OPENAI_API_KEY?.trim();
-      if (!apiKey || !ownerLearningDeploymentEnabled() || !ownerLearningGenerationEnabled()) {
+      if (!isOpenAIAuthConfigured() || !ownerLearningDeploymentEnabled() || !ownerLearningGenerationEnabled()) {
         return { kind: envelope.kind, targetId: envelope.targetId, status: "disabled_or_unconfigured" };
       }
-      const provider = createOwnerLearningOpenAIProvider({ apiKey });
+      const provider = createOwnerLearningOpenAIProvider();
       let processed = 0;
       const claim = await claimOwnerLearningReview(db, { targetReviewId: envelope.targetId });
       if (claim) {
@@ -1496,12 +1577,202 @@ export async function executeAsyncJob(
       }
     }
 
+    case "auth_state_snapshot_sync": {
+      const revokedBeforeMs = typeof envelope.payload?.revokedBeforeMs === "number"
+        && Number.isFinite(envelope.payload.revokedBeforeMs)
+        ? envelope.payload.revokedBeforeMs
+        : undefined;
+      const clearOwnerLearningMcp = envelope.payload?.clearOwnerLearningMcp === true;
+      const synced = await syncUserAuthSnapshotToCloud(db, envelope.targetId, {
+        ...(revokedBeforeMs !== undefined ? { revokedBeforeMs } : {}),
+        ...(clearOwnerLearningMcp ? { clearOwnerLearningMcp: true } : {}),
+        enqueueReconciliationOnFailure: false,
+      });
+      return {
+        kind: envelope.kind,
+        targetId: envelope.targetId,
+        status: synced ? "synced" : "not_found",
+      };
+    }
+
+    case "auth_state_owner_learning_sync": {
+      const action = typeof envelope.payload?.action === "string" ? envelope.payload.action : "";
+      if (action === "record") {
+        const accessTokenId = typeof envelope.payload?.accessTokenId === "string" ? envelope.payload.accessTokenId : "";
+        const tokenHash = typeof envelope.payload?.tokenHash === "string" ? envelope.payload.tokenHash : "";
+        const familyId = typeof envelope.payload?.familyId === "string" ? envelope.payload.familyId : null;
+        const scope = typeof envelope.payload?.scope === "string" ? envelope.payload.scope : "";
+        const expiresAtIso = typeof envelope.payload?.expiresAtIso === "string" ? envelope.payload.expiresAtIso : "";
+        if (accessTokenId && tokenHash && scope && expiresAtIso) {
+          await recordOwnerLearningActiveMcpGrantInCloud(
+            envelope.targetId,
+            accessTokenId,
+            tokenHash,
+            familyId,
+            scope,
+            expiresAtIso,
+            { strict: true, enqueueReconciliationOnFailure: false },
+          );
+        }
+      } else if (action === "remove_access") {
+        const accessTokenId = typeof envelope.payload?.accessTokenId === "string" ? envelope.payload.accessTokenId : "";
+        if (accessTokenId) {
+          await removeOwnerLearningActiveMcpAccessGrantInCloud(
+            envelope.targetId,
+            accessTokenId,
+            Date.now(),
+            { strict: true, enqueueReconciliationOnFailure: false },
+          );
+        }
+      } else if (action === "remove_family") {
+        const familyId = typeof envelope.payload?.familyId === "string" ? envelope.payload.familyId : "";
+        if (familyId) {
+          await removeOwnerLearningActiveMcpFamilyGrantsInCloud(
+            envelope.targetId,
+            familyId,
+            Date.now(),
+            { strict: true, enqueueReconciliationOnFailure: false },
+          );
+        }
+      } else if (action === "clear_all") {
+        const revokedBeforeMs = typeof envelope.payload?.revokedBeforeMs === "number"
+          && Number.isFinite(envelope.payload.revokedBeforeMs)
+          ? envelope.payload.revokedBeforeMs
+          : undefined;
+        await clearAllOwnerLearningActiveMcpGrantsInCloud(
+          envelope.targetId,
+          Date.now(),
+          {
+            strict: true,
+            enqueueReconciliationOnFailure: false,
+            ...(revokedBeforeMs !== undefined && revokedBeforeMs > 0 ? { revokedBeforeMs } : {}),
+          },
+        );
+      }
+      return {
+        kind: envelope.kind,
+        targetId: envelope.targetId,
+        status: `reconciled:${action || "noop"}`,
+      };
+    }
+
     case "discord_role_sync":
     case "discord_announcement":
       return { kind: envelope.kind, targetId: envelope.targetId, status: "handled_by_discord_queue" };
     case "web_push_delivery": {
       const outcome = await processBrowserNotificationDelivery(db, envelope.targetId);
       return { kind: envelope.kind, targetId: envelope.targetId, status: outcome.status };
+    }
+    case "watch_state_flush": {
+      const prevStalled =
+        typeof envelope.payload?.stalledAttempts === "number"
+          ? Math.max(0, Math.floor(envelope.payload.stalledAttempts))
+          : 0;
+      const afterGameId =
+        typeof envelope.payload?.afterGameId === "string" && envelope.payload.afterGameId.trim().length > 0
+          ? envelope.payload.afterGameId.trim()
+          : null;
+      const prevWrapRequired =
+        envelope.payload?.wrapRequired === true || envelope.payload?.retryFailedOnWrap === true;
+      const prevPassProgress = envelope.payload?.passProgress === true;
+
+      if (envelope.payload?.statsOnly === true) {
+        const statsOutcome = await flushDirtyWatchStatsForAdminBestEffort(db, {
+          afterGameId,
+          maxDurationMs: 25_000,
+          enqueueBackgroundDrain: false,
+        });
+        const advancingCursor =
+          statsOutcome.nextCursor !== null && statsOutcome.nextCursor !== afterGameId;
+        const batchMadeProgress = statsOutcome.clearedStats > 0;
+        const retainedInBatch = statsOutcome.hadRetained;
+        const passProgress = prevPassProgress || batchMadeProgress;
+        const needsWrap = !advancingCursor && prevWrapRequired && afterGameId !== null;
+
+        if (advancingCursor) {
+          const delaySeconds = batchMadeProgress ? 2 : 5;
+          await enqueueAsyncJobIfConfigured("watch_state_flush", "dirty_stats", {
+            delaySeconds,
+            payload: {
+              statsOnly: true,
+              afterGameId: statsOutcome.nextCursor,
+              ...(prevWrapRequired || retainedInBatch ? { wrapRequired: true } : {}),
+              ...(passProgress ? { passProgress: true } : {}),
+              stalledAttempts: prevStalled,
+            },
+          });
+        } else if (!statsOutcome.drained || needsWrap) {
+          const nextStalled = passProgress ? 0 : prevStalled + 1;
+          if (nextStalled <= 5) {
+            const delaySeconds = passProgress
+              ? 2
+              : clampDelaySeconds(15 * 2 ** Math.min(nextStalled - 1, 3), 15, 120);
+            const resumeCursor =
+              statsOutcome.nextCursor !== null && batchMadeProgress ? statsOutcome.nextCursor : null;
+            await enqueueAsyncJobIfConfigured("watch_state_flush", "dirty_stats", {
+              delaySeconds,
+              payload: {
+                statsOnly: true,
+                ...(resumeCursor ? { afterGameId: resumeCursor } : {}),
+                ...(resumeCursor && prevWrapRequired ? { wrapRequired: true } : {}),
+                stalledAttempts: nextStalled,
+              },
+            });
+          }
+        }
+        return {
+          kind: envelope.kind,
+          targetId: envelope.targetId,
+          status: statsOutcome.flushedGames > 0 || statsOutcome.clearedStats > 0 ? "flushed" : "clean",
+        };
+      }
+
+      const outcome = await flushDirtyWatchStateToPostgres(db, { afterGameId });
+      const advancingCursor = outcome.nextCursor !== null;
+      // Count only actual backlog reduction (cleared game markers or acknowledged reaction deltas)
+      // so persistent late-stage cleanup/acknowledgement failures never reset stall tracking.
+      const batchMadeProgress = outcome.clearedGames > 0 || outcome.clearedReactions > 0;
+      const retainedInBatch = outcome.failedGames > 0 || outcome.unclearedGames > 0;
+      const passProgress = prevPassProgress || batchMadeProgress;
+      const needsWrap = !advancingCursor && prevWrapRequired && afterGameId !== null;
+
+      if (advancingCursor) {
+        // Mid-pass cursor advance: preserve stalledAttempts unchanged so a multi-page
+        // failing backlog cannot reset the stall counter simply by moving across pages.
+        const delaySeconds = batchMadeProgress ? 2 : 5;
+        await enqueueAsyncJobIfConfigured("watch_state_flush", "backlog", {
+          delaySeconds,
+          payload: {
+            afterGameId: outcome.nextCursor,
+            ...(prevWrapRequired || retainedInBatch ? { wrapRequired: true } : {}),
+            ...(passProgress ? { passProgress: true } : {}),
+            stalledAttempts: prevStalled,
+          },
+        });
+      } else if (outcome.hasMore || needsWrap) {
+        // End of a full cursor traversal: reset stalledAttempts only if this traversal
+        // made real progress; otherwise increment and stop after 5 stalled full passes.
+        const nextStalled = passProgress ? 0 : prevStalled + 1;
+        if (nextStalled <= 5) {
+          const delaySeconds = passProgress
+            ? 2
+            : clampDelaySeconds(15 * 2 ** Math.min(nextStalled - 1, 3), 15, 120);
+          await enqueueAsyncJobIfConfigured("watch_state_flush", "backlog", {
+            delaySeconds,
+            payload: {
+              stalledAttempts: nextStalled,
+            },
+          });
+        }
+      }
+      return {
+        kind: envelope.kind,
+        targetId: envelope.targetId,
+        status:
+          outcome.flushedGames > 0 || outcome.flushedReactions > 0 || outcome.skippedMissingGames > 0
+            ? "flushed"
+            : "clean",
+      };
     }
   }
   } finally {
@@ -1535,6 +1806,7 @@ function parsePublicProjectionTransition(
     rawViews && rawViews.length > 0 && rawViews.every((v): v is CompletedGameViewName => typeof v === "string" && validViews.has(v))
       ? rawViews
       : undefined;
+  const rewarmCompleted = payload?.rewarmCompleted === true;
   switch (kind) {
     case "queue_changed":
       return { kind: "queue_changed" };
@@ -1551,7 +1823,14 @@ function parsePublicProjectionTransition(
         ? { kind: "game_live_summary_changed", gameId, gameSlug, seasonId }
         : { kind: "all" };
     case "game_changed":
-      return { kind: "game_changed", gameId, gameSlug, seasonId, ...(views ? { views } : {}) };
+      return {
+        kind: "game_changed",
+        gameId,
+        gameSlug,
+        seasonId,
+        ...(views ? { views } : {}),
+        ...(rewarmCompleted ? { rewarmCompleted: true } : {}),
+      };
     case "game_completed":
       return { kind: "game_completed", gameId, gameSlug, seasonId };
     case "game_hidden":

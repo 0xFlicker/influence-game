@@ -103,7 +103,10 @@ export async function launchExactGameWithOutcome(
           db,
           gameId,
           ownerEpoch,
-          upgradeFrom ? { durableUpgradeFrom: upgradeFrom } : {},
+          {
+            ...(upgradeFrom ? { durableUpgradeFrom: upgradeFrom } : {}),
+            ...(options.signal ? { signal: options.signal } : {}),
+          },
         );
         if (started.error) throw new Error(started.error);
       } catch (error) {

@@ -13,10 +13,12 @@ interface StudioSelectProps {
   options: readonly { value: string; label: string }[];
   onChange: (value: string) => void;
   disabled?: boolean;
+  compact?: boolean;
+  hideLabel?: boolean;
 }
 
 /** DOM-positioned Studio select, including dialog top layers. */
-export function StudioSelect({ label, value, options, onChange, disabled = false }: StudioSelectProps) {
+export function StudioSelect({ label, value, options, onChange, disabled = false, compact = false, hideLabel = false }: StudioSelectProps) {
   const labelId = useId(), valueId = useId();
   const trigger = useRef<HTMLButtonElement>(null);
   const list = useRef<Array<HTMLButtonElement | null>>([]);
@@ -54,8 +56,8 @@ export function StudioSelect({ label, value, options, onChange, disabled = false
   });
   const { getReferenceProps, getFloatingProps, getItemProps } = useInteractions([click, dismiss, role, navigation]);
 
-  return <div className={styles.field}>
-    <span id={labelId} className={styles.label}>{label}</span>
+  return <div className={`${styles.field} ${compact ? styles.compact : ""}`}>
+    <span id={labelId} className={hideLabel ? styles.srOnly : styles.label}>{label}</span>
     <button {...getReferenceProps({
       onKeyDown: event => { if (menuOpen && event.key === "Escape") event.preventDefault(); },
     })} ref={referenceRef} type="button" disabled={isDisabled} aria-labelledby={`${labelId} ${valueId}`} className={styles.trigger}>

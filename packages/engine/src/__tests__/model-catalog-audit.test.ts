@@ -120,7 +120,14 @@ test("known input, tool, sampling and reasoning restrictions supersede family gu
   ]) {
     expect(modelCatalogEntryById(id)?.capabilities.supportsTools).toBe(true);
   }
-  expect(modelCatalogEntryById("meta-muse:muse-spark-1.2-contributor")?.metadata.rateCard?.rates).toMatchObject({ inputPer1M: .1, outputPer1M: .2 });
+  expect(modelCatalogEntryById("meta-muse:muse-spark-1.2-contributor")?.metadata).toMatchObject({
+    documented: { checkedAt: "2026-12-15", retired: true, deprecation: { retirementDate: "2026-12-16", replacementModelId: "muse-spark-1.2" } },
+    rateCard: { version: "2026-12-15", rates: { inputPer1M: .1, cachedInputPer1M: .002, outputPer1M: .2 } },
+  });
+  expect(modelCatalogEntryById("meta-muse:muse-spark-1.3-contributor")?.metadata).toMatchObject({
+    documented: { checkedAt: "2026-12-15", retired: true, deprecation: { retirementDate: "2026-12-16", replacementModelId: "muse-spark-1.3" } },
+    rateCard: { version: "2026-12-15", rates: { inputPer1M: .1, cachedInputPer1M: .002, outputPer1M: .2 } },
+  });
   expect(providerModelFacts("meta-muse", "muse-spark-1.3-contributor")?.parameters).not.toContain("tool_choice");
   expect(providerModelFacts("anthropic", "claude-haiku-5-5")?.parameters).toEqual(
     expect.arrayContaining(["tools", "tool_choice"]),

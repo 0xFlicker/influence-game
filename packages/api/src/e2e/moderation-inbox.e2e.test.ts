@@ -117,7 +117,9 @@ test("moderator claims, previews and rejects; owner recovers a held correction a
   } finally { await page.close(); }
   const editor = await createAuthenticatedPage(browser, owner.jwt, `${servers.webUrl}/dashboard/agents/${profileId}/edit`, { privateKey: owner.wallet.privateKey });
   try {
-    await editor.waitForSelector("#agent-personality");
+    await editor.waitForSelector('[data-agent-workspace][data-mode="guided"]');
+    await click(editor, "Advanced");
+    await editor.waitForSelector("#agent-personality", { visible: true });
     await editor.focus("#agent-personality");
     await editor.keyboard.down("Control"); await editor.keyboard.press("KeyA"); await editor.keyboard.up("Control");
     await editor.evaluate(`(() => { const el = document.querySelector("#agent-personality"); if (el) { const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set; setter.call(el, "Recovered correction"); el.dispatchEvent(new Event("input", { bubbles: true })); } })()`);
@@ -125,6 +127,8 @@ test("moderator claims, previews and rejects; owner recovers a held correction a
     await click(editor, "Save");
     await editor.waitForFunction('location.pathname === "/dashboard/agents"');
     await editor.goto(`${servers.webUrl}/dashboard/agents/${profileId}/edit`, { waitUntil: "networkidle0" });
+    await editor.waitForSelector('[data-agent-workspace][data-mode="guided"]');
+    await click(editor, "Advanced");
     await editor.waitForFunction(`document.querySelector("#agent-personality")?.value === "Recovered correction"`);
     await editor.setViewport({ width: 390, height: 844 });
     await editor.screenshot({ path: "/tmp/moderation-owner-mobile.png", fullPage: true });

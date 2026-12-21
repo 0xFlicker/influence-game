@@ -1,4 +1,5 @@
 import sharp from "sharp";
+import { isOpenAIAuthConfigured } from "@influence/engine/aws-oidc-auth";
 import { VisualIdentityFailure } from "@influence/engine/visual-localization";
 import { recordVisualOperationEvent, visualFailureEvidence } from "./visual-diagnostics.js";
 import { and, eq } from "drizzle-orm";
@@ -10,7 +11,7 @@ import {
   assertVisualShot,
   resolveVisualFallbackConfig,
   VISUAL_HOUSE_STYLE,
-  VISUAL_ROOMS,
+  visualRoomDefinition,
   type StoredVisualShot,
   type VisualImageModelId,
   type VisualShotPresentation,
@@ -58,8 +59,7 @@ export async function renderVisualCandidate(db: DrizzleDB, scene: StoredVisualSc
   operationPrefix?: string; reusePrefix?: string; jobId?: string;
   onStep?: (step: string) => Promise<void>; onImage?: (id: string) => Promise<void>;
 } = {}) {
-    const apiKey = process.env.OPENAI_API_KEY;
-    if (!apiKey) throw new Error("Missing OpenAI scene verification credential");
+    if (!isOpenAIAuthConfigured()) throw new Error("Missing OpenAI scene verification credential");
     const { plan, gameId } = scene;
     const gameVisualConfig = await readGameVisualImageConfig(db, gameId);
     const imageModel = options.renderContext?.imageModel ?? gameVisualConfig.imageModel;
@@ -98,14 +98,14 @@ export async function renderVisualCandidate(db: DrizzleDB, scene: StoredVisualSc
       operationKey: `${renderKey}:${suffix}:${VISUAL_LOCALIZATION_VERSION}${allowMissing ? ":partial-v1" : ""}`,
       reuseOperationKey: reuse(`${suffix}:${VISUAL_LOCALIZATION_VERSION}${allowMissing ? ":partial-v1" : ""}`), scene: image,
       references: members.map(({ member, image }) => ({ image, players: [{ id: member.id, name: member.name }] })),
-      allowMissing: allowMissing && members.length > 0, apiKey, signal, beforeDispatch,
+      allowMissing: allowMissing && members.length > 0, signal, beforeDispatch,
     });
     const shot = async (image: Buffer, ids: string[], localization: Awaited<ReturnType<typeof localize>>): Promise<StoredVisualShot> => ({
       imageArtifactId: await storeVisualArtifact(db, gameId, image),
       annotatedArtifactId: await storeVisualArtifact(db, gameId, await annotateVisualScene(image, localization.anchors)),
       participantIds: ids, visibleParticipantIds: localization.verifiedParticipantIds ?? localization.anchors.map(a => a.playerId), anchors: localization.anchors, pointers: [],
     });
-    const room = VISUAL_ROOMS[plan.roomId];
+    const room = visualRoomDefinition(plan.roomId, plan.roomVersion);
     const direction = plan.direction ?? options.renderContext;
     const common = plan.roomId === "diary"
       ? `${direction?.style ?? VISUAL_HOUSE_STYLE}\nSetting: ${direction?.roomName ?? room.name}.\n${plan.direction ? `Staging direction: ${plan.direction.roomDirection}\n` : ""}Quiet private Diary Room confessional shot photographed from one eye-level camera. Preserve the small velvet-curtained room architecture, the centered confessional armchair, and the contestant's exact face, hair, outfit, and proportions from the reference. Render the contestant seated naturally in the diary room chair facing toward the camera as if speaking candidly to an offscreen producer. Keep their entire head clearly visible and well-framed with comfortable headroom. No interviewer, no microphone, no extra people, no reflections of people, no labels or text.`
@@ -187,7 +187,9 @@ export async function renderVisualCandidate(db: DrizzleDB, scene: StoredVisualSc
           ? `This is view ${index + 1} of ${groups.length}: the first image is ONLY this distinct region cropped from a wide room. Keep its camera, crop framing, architecture, and furniture fixed, especially where lines and objects meet neighboring views at the crop edges. Do not reconstruct the entire room or add furniture from other regions. Stage contestants naturally with headroom and keep them clear of the joins where possible. Place their head centers from image left to right in the exact order of the contestant list below.`
           : plan.roomId === "diary"
             ? "Frame the contestant comfortably seated in the centered Diary Room armchair looking toward the camera."
-            : "Show the whole conversation in one wide view.";
+            : plan.roomId === "tribunal" && plan.roomVersion >= 2
+              ? "Show all Tribunal finalists seated in one open three-chair semicircular arc with unobstructed floor space in front, a calm neutral matte charcoal plaster backdrop behind them (no busy doorways or windows), and explicitly no coffee table, center table, or foreground furniture."
+              : "Show the whole conversation in one wide view.";
         const rendered = await renderImage({ gameId, sceneId: scene.id, repairJobId: options.jobId,
           operationKey: `${renderKey}:room-crop:v1:${index}`, reuseOperationKey: reuse(`room-crop:v1:${index}`), signal, beforeDispatch,
           allowFallback: options.jobId ? true : scene.renderRevision === 0,

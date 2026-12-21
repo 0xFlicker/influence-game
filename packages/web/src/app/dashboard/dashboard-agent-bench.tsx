@@ -2,6 +2,7 @@ import Link from "next/link";
 import { OwnedCharacterImage } from "@/components/owned-character-image";
 import { AgentAvatarPreview } from "@/components/agent-avatar-preview";
 import type { SavedAgent } from "@/lib/api";
+import { agentNeedsPortraitCrop, hasFullBodyAgentArt } from "@/lib/agent-entry";
 import { PERSONAS } from "@/lib/personas";
 import styles from "./dashboard.module.css";
 
@@ -26,10 +27,39 @@ export function DashboardAgentBench({ agents, loading, error }: { agents: SavedA
     ) : error && !agents.length ? <p className={styles.message} role="alert">{error}</p> : !agents.length ? <p className={styles.message}>No saved agents yet. Create one to get started.</p> : agents.map(agent => {
       const editHref = `/dashboard/agents/${encodeURIComponent(agent.id)}/edit`;
       const viewHref = agent.profileHref ?? editHref;
+      const needsHeadshot = agentNeedsPortraitCrop(agent);
+      const missingFullBody = !hasFullBodyAgentArt(agent);
+      const displayAvatarUrl = agent.transparentAvatarUrl ?? agent.avatarUrl;
       return <div className={styles.agent} key={agent.id}>
-        {agent.avatarUrl?.includes("/api/agent-profiles/images/") ? <Link href={viewHref}><OwnedCharacterImage src={agent.avatarUrl} alt={`${agent.name} portrait`} className="h-16 w-16 rounded-full object-cover" /></Link> : <AgentAvatarPreview avatarUrl={agent.avatarUrl} personaKey={agent.personaKey} name={agent.name} gamesPlayed={agent.gamesPlayed} gamesWon={agent.gamesWon} size="16" />}
-        <div className="min-w-0"><h3 className={styles.agentName}><Link href={viewHref}>{agent.name}</Link></h3><p className={styles.agentMeta}>{PERSONAS.find(persona => persona.key === agent.personaKey)?.name ?? "Agent"} · {agent.gamesPlayed} Influence {agent.gamesPlayed === 1 ? "game" : "games"}</p></div>
-        <Link className={styles.edit} href={editHref}>Edit</Link>
+        {displayAvatarUrl?.includes("/api/agent-profiles/images/") ? (
+          <Link href={viewHref} className="block h-16 w-16 shrink-0 overflow-hidden rounded-full ring-1 ring-white/10">
+            <OwnedCharacterImage
+              src={displayAvatarUrl}
+              alt={`${agent.name} portrait`}
+              className={needsHeadshot ? "h-full w-full object-cover object-top scale-[2.35] origin-[50%_10%]" : "h-full w-full object-cover object-[50%_15%]"}
+            />
+          </Link>
+        ) : (
+          <AgentAvatarPreview
+            avatarUrl={displayAvatarUrl}
+            personaKey={agent.personaKey}
+            name={agent.name}
+            gamesPlayed={agent.gamesPlayed}
+            gamesWon={agent.gamesWon}
+            size="16"
+            uncroppedFullBody={needsHeadshot}
+          />
+        )}
+        <div className="min-w-0">
+          <h3 className={styles.agentName}><Link href={viewHref}>{agent.name}</Link></h3>
+          <p className={styles.agentMeta}>{PERSONAS.find(persona => persona.key === agent.personaKey)?.name ?? "Agent"} · {agent.gamesPlayed} Influence {agent.gamesPlayed === 1 ? "game" : "games"}</p>
+          {(needsHeadshot || missingFullBody) && (
+            <p className="mt-1 text-xs font-medium text-amber-300">
+              {needsHeadshot ? "Headshot crop needed" : "Full-body image needed"}
+            </p>
+          )}
+        </div>
+        <Link className={styles.edit} href={editHref}>{needsHeadshot ? "Fix headshot" : "Edit"}</Link>
       </div>;
     })}
     <Link className={`${styles.link} ${styles.create}`} href="/agents/create"><span aria-hidden="true">＋ </span>{agents.length ? "Create an agent" : "Create your first agent"}</Link>

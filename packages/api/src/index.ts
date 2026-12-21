@@ -16,6 +16,9 @@ import {
 import { createDiscordAgentRoutes } from "./routes/discord-agent.js";
 import { createDiscordRoutes } from "./routes/discord.js";
 import { createNotificationRoutes } from "./routes/notifications.js";
+import { createWatchRoutes } from "./routes/watch.js";
+import { isCloudWatchStateActive } from "./lib/aws-dynamodb-watch-state.js";
+import { fireAndForgetAsyncJob } from "./services/cloud-job-dispatcher.js";
 import {
   createEdgeOriginGuardMiddleware,
   createLambdaSqsEventRoutes,
@@ -40,6 +43,7 @@ import { renderExecutionConfig } from "@influence/engine/render-execution-config
 import { startRenderWakeDispatcher } from "./services/postgame-media-execution.js";
 import { startHouseCutWorker } from "./services/house-cut-worker.js";
 import { startAgentScreeningWorker } from "./services/agent-screening-worker.js";
+import { checkLocalAwsOidcProfileOnStartup, isOpenAIAuthConfigured } from "@influence/engine/aws-oidc-auth";
 import { createAgentScreeningProvider } from "./services/agent-screening-provider.js";
 import { isViewerGame, viewerGameAvailable } from "./services/game-visibility.js";
 import { createWerewolfAdminRoutes } from "./routes/werewolf-admin.js";
@@ -54,6 +58,8 @@ import { createModelPolicyRoutes } from "./routes/model-policy.js";
 import { createModerationRoutes } from "./routes/moderation.js";
 import { startEpisodeWorker } from "./services/episode-presentation.js";
 import { startVisualMediaWorker } from "./services/visual-media-worker.js";
+import { startLocalRenderPrepareDispatcher } from "./services/production-render-order.js";
+import { configuredAsyncJobsQueueUrl } from "./services/cloud-job-dispatcher.js";
 /**
  * Influence Game — HTTP API Server
  *
@@ -63,15 +69,18 @@ import { startVisualMediaWorker } from "./services/visual-media-worker.js";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { Hono } from "hono";
+import { compress } from "hono/compress";
 import { cors } from "hono/cors";
 import { eq, or } from "drizzle-orm";
 import { createDB, isTransientDatabaseWakeError, schema } from "./db/index.js";
 import { isAwsDbSecretConfigured } from "./lib/aws-db-credentials.js";
 import {
   DATABASE_STATE_HEADER,
+  authStateUnavailableResponse,
   createDatabaseWakeController,
   databaseWakingResponse,
 } from "./middleware/database-wake.js";
+import { isDynamoAuthUnavailableError } from "./lib/aws-dynamodb-auth-state.js";
 import { calculateMigrationSet, runMigrations } from "./db/migrate.js";
 import { seedRBAC } from "./db/rbac-seed.js";
 import { createGameRoutes } from "./routes/games.js";
@@ -107,6 +116,7 @@ import { createPublicPlayerRoutes } from "./routes/public-players.js";
 import { createDeploymentControlRoutes } from "./routes/deployment-control.js";
 import { getStorageStatus } from "./lib/storage.js";
 import { getGameWatchState } from "./services/game-watch-state.js";
+import { createSharedGameWorkerLifecycleCoordinator } from "./services/durable-kernel/worker-shutdown.js";
 import { abortAllGames, isGameRunning, startGame } from "./services/game-lifecycle.js";
 import { adoptInProgressDurableGamesOnStartup } from "./services/startup-durable-games.js";
 import { preparePendingCompletionSettlementsOnStartup } from "./services/game-completion-settlement.js";
@@ -440,10 +450,11 @@ async function finishBackgroundRuntimeStartup(
   // classify, claim, or recover durable game ownership. Lease completion
   // atomically enqueues the same DB-backed recovery reconciliation consumed
   // below after admission reopens.
-  let stopping = false;
-  const scanDurableGames = async () => {
-    if (stopping) return { attempted: 0, recovered: 0, skipped: [] };
-    assertNotAborted();
+  const workerLifecycle = createSharedGameWorkerLifecycleCoordinator(context.signal);
+  const isStopping = () => workerLifecycle.isStopping();
+  const scanDurableGames = async (scanSignal: AbortSignal) => {
+    if (isStopping()) return { attempted: 0, recovered: 0, skipped: [] };
+    scanSignal.throwIfAborted();
     if (!gameExecutionWorker) {
       throw new Error("Durable game adoption requires INFLUENCE_API_ROLE=game-worker");
     }
@@ -481,16 +492,17 @@ async function finishBackgroundRuntimeStartup(
     }
     if (admission.admissionBlocked) return { attempted: 0, recovered: 0, skipped: [] };
     const result = await adoptInProgressDurableGamesOnStartup(db, {
-      signal: context.signal,
+      signal: scanSignal,
       processId: gameExecutionWorker.workerId,
       isAlreadyRunning: isGameRunning,
       canAttemptStart: gameExecutionWorker.canAttemptGameStart,
       onStartSucceeded: gameExecutionWorker.recordGameStartSucceeded,
       onStartFailed: gameExecutionWorker.recordGameStartFailed,
       start: async ({ gameId, ownerEpoch, upgradeFrom }) => {
-        assertNotAborted();
-        if (stopping) throw new Error("Game worker is stopping");
+        scanSignal.throwIfAborted();
+        if (isStopping()) throw new Error("Game worker is stopping");
         const started = await startGame(db, gameId, ownerEpoch, {
+          signal: scanSignal,
           ...(upgradeFrom && { durableUpgradeFrom: upgradeFrom }),
         });
         if (started.error) throw new Error(started.error);
@@ -505,12 +517,11 @@ async function finishBackgroundRuntimeStartup(
       })),
     };
   };
-  // Both timers and terminal reconciliation share one scan. Shutdown waits for
-  // claims/construction to settle before aborting the registered game set.
-  let executionScan: ReturnType<typeof scanDurableGames> | null = null;
-  const adoptDurableGames = () => {
-    executionScan ??= scanDurableGames().finally(() => { executionScan = null; });
-    return executionScan;
+  // Both timers and terminal reconciliation share one scan. Shutdown signals
+  // cancellation synchronously across both active games and any in-flight adoption.
+  const adoptDurableGames = async () => {
+    const res = await workerLifecycle.runAdoptionScan(scanDurableGames);
+    return res ?? { attempted: 0, recovered: 0, skipped: [] };
   };
   if (!activationFence && gameExecutionWorker) {
     assertNotAborted();
@@ -544,18 +555,21 @@ async function finishBackgroundRuntimeStartup(
   const audioWorker = gameExecutionWorker ? startAudioWorker(db, () => runtimeActivation.canClaimWork()) : null;
   const episodeWorker = gameExecutionWorker ? startEpisodeWorker(db, () => runtimeActivation.canClaimWork()) : null;
   const visualMediaWorker = gameExecutionWorker && !localEvaluation ? startVisualMediaWorker(db, () => runtimeActivation.canClaimWork()) : null;
-  const ownerLearningApiKey = process.env.OPENAI_API_KEY?.trim();
+  const localRenderPrepareDispatcher = !configuredAsyncJobsQueueUrl() && !localEvaluation && process.env.HOUSE_RUNTIME_PLATFORM !== "aws-lambda"
+    ? startLocalRenderPrepareDispatcher(db)
+    : null;
+  const openAIAuthConfigured = isOpenAIAuthConfigured();
   // The existing mock-runner lane must never dispatch real screening requests.
-  const agentScreeningWorker = gameExecutionWorker && !localEvaluation && ownerLearningApiKey && process.env.INFLUENCE_API_TEST_MOCK_RUNNER !== "true"
-    ? startAgentScreeningWorker(db, createAgentScreeningProvider(ownerLearningApiKey), () => runtimeActivation.canClaimWork()) : null;
-  if (gameExecutionWorker && !ownerLearningApiKey) console.warn("[agent-screening] OPENAI_API_KEY missing; shadow work remains pending");
+  const agentScreeningWorker = gameExecutionWorker && !localEvaluation && openAIAuthConfigured && process.env.INFLUENCE_API_TEST_MOCK_RUNNER !== "true"
+    ? startAgentScreeningWorker(db, createAgentScreeningProvider(), () => runtimeActivation.canClaimWork()) : null;
+  if (gameExecutionWorker && !openAIAuthConfigured) console.warn("[agent-screening] OpenAI credentials missing; shadow work remains pending");
   assertNotAborted();
   const ownerLearningFailureReconciliation = startOwnerLearningFailureReconciliationLoop(db, {
     canClaimWork: () => runtimeActivation.canClaimWork(),
   });
-  const ownerLearningWorker = !localEvaluation && ownerLearningApiKey && ownerLearningGenerationEnabled()
+  const ownerLearningWorker = !localEvaluation && openAIAuthConfigured && ownerLearningGenerationEnabled()
     ? startOwnerLearningWorkerLoop(db, {
-        provider: createOwnerLearningOpenAIProvider({ apiKey: ownerLearningApiKey }),
+        provider: createOwnerLearningOpenAIProvider(),
         cursorSecret: process.env.JWT_SECRET,
         canClaimWork: () => runtimeActivation.canClaimWork(),
       })
@@ -565,7 +579,7 @@ async function finishBackgroundRuntimeStartup(
   } else if (activationFence) {
     console.info("[owner-learning] Worker claims paused until deployment activation completes");
   } else if (!ownerLearningWorker) {
-    console.warn("[owner-learning] Review generation unavailable because OPENAI_API_KEY is not configured");
+    console.warn("[owner-learning] Review generation unavailable because OpenAI credentials are not configured");
   }
   const reconcilePendingRecovery = async () => {
     try {
@@ -590,7 +604,7 @@ async function finishBackgroundRuntimeStartup(
   const gamePublicationRuntime = apiRuntimeRole === "gateway"
     ? await startDueGamePublicationRuntime(db, { broadcast: broadcastGamePublication })
     : null;
-  const puzzlerLibraryWorker = gameExecutionWorker ? startPuzzlerLibraryWorker(db, () => !stopping && runtimeActivation.canClaimWork() && gameExecutionWorker.canClaimGames(), context.signal) : null;
+  const puzzlerLibraryWorker = gameExecutionWorker ? startPuzzlerLibraryWorker(db, () => !isStopping() && runtimeActivation.canClaimWork() && gameExecutionWorker.canClaimGames(), workerLifecycle.signal) : null;
   const reconciliationTimer = gameExecutionWorker
     ? setInterval(() => { void reconcilePendingRecovery(); }, 5_000)
     : null;
@@ -598,7 +612,7 @@ async function finishBackgroundRuntimeStartup(
   const executionScanTimer = gameExecutionWorker
     ? setInterval(() => {
       void adoptDurableGames().catch((error) => {
-        if (!context.signal.aborted) console.warn("[worker-error]", operationalError("game-worker", "game_scan_failed", "The durable game scan will retry.", error));
+        if (!workerLifecycle.signal.aborted) console.warn("[worker-error]", operationalError("game-worker", "game_scan_failed", "The durable game scan will retry.", error));
       });
     }, 2_000)
     : null;
@@ -609,7 +623,7 @@ async function finishBackgroundRuntimeStartup(
   let conversionDeliveryWork: Promise<unknown> | null = null;
   const conversionDeliveryTimer = gameExecutionWorker
     ? setInterval(() => {
-      if (stopping || conversionDeliveryWork || !gameExecutionWorker.canClaimGames()) return;
+      if (isStopping() || conversionDeliveryWork || !gameExecutionWorker.canClaimGames()) return;
       conversionDeliveryWork = reconcileSignupConversions(db)
         .then(() => deliverPendingConversions(db, conversionDeliveryEnvFromProcess()))
         .catch(error => console.warn("[worker-error]", operationalError("game-worker", "conversion_delivery_failed", "Conversion delivery will retry.", error)))
@@ -619,7 +633,7 @@ async function finishBackgroundRuntimeStartup(
   conversionDeliveryTimer?.unref();
   let accountDeletionWork: Promise<unknown> | null = null;
   const accountDeletionTimer = gameExecutionWorker && !localEvaluation && process.env.INFLUENCE_API_TEST_MOCK_RUNNER !== "true" ? setInterval(() => {
-    if (stopping || accountDeletionWork || !runtimeActivation.canClaimWork()) return;
+    if (isStopping() || accountDeletionWork || !runtimeActivation.canClaimWork()) return;
     accountDeletionWork = Promise.all([
       processAccountDeletionTask(db),
       pruneSignupCredentials(db),
@@ -633,7 +647,7 @@ async function finishBackgroundRuntimeStartup(
   if (!gameExecutionWorker) await restoreLocalChampionshipSchedules(db);
   let championshipArtworkWork: Promise<unknown> | null = null;
   const championshipArtworkTimer = gameExecutionWorker ? setInterval(() => {
-    if (stopping || championshipArtworkWork || !gameExecutionWorker.canClaimGames()) return;
+    if (isStopping() || championshipArtworkWork || !gameExecutionWorker.canClaimGames()) return;
     championshipArtworkWork = processChampionshipArtwork(db).then(results => { if (results.some(result => result.error)) console.warn("[championship-artwork] Retry diagnostics", results); }).catch(error => console.warn("[championship-artwork] Preparation deferred", error))
       .finally(() => { championshipArtworkWork = null; });
   }, 30_000) : null;
@@ -642,37 +656,44 @@ async function finishBackgroundRuntimeStartup(
 
 
   const renderWakeDispatcher = gameExecutionWorker
-    ? startRenderWakeDispatcher(db, () => !stopping && runtimeActivation.canClaimWork())
+    ? startRenderWakeDispatcher(db, () => !isStopping() && runtimeActivation.canClaimWork())
     : null;
 
   return {
     async stop() {
-      stopping = true;
-      await renderWakeDispatcher?.stop();
-      await audioWorker?.stop();
-      await houseCutWorker?.stop();
-      await characterReferenceWorker?.stop();
-      await characterCutoutDispatcher?.stop();
-      await episodeWorker?.stop();
-      await visualMediaWorker?.stop();
-      await agentScreeningWorker?.stop();
-      if (reconciliationTimer) clearInterval(reconciliationTimer);
-      if (executionScanTimer) clearInterval(executionScanTimer);
-      await puzzlerLibraryWorker?.stop();
-      if (accountDeletionTimer) clearInterval(accountDeletionTimer);
-      if (accountDeletionWork) await accountDeletionWork;
-      if (conversionDeliveryTimer) clearInterval(conversionDeliveryTimer);
-      if (conversionDeliveryWork) await conversionDeliveryWork;
-      stopLocalChampionshipTimers();
-      if (championshipArtworkTimer) clearInterval(championshipArtworkTimer);
-      if (championshipArtworkWork) await championshipArtworkWork;
-      if (executionScan) {
-        try { await executionScan; } catch (error) {
+      // Initiate game cancellation synchronously on tick 0 via workerLifecycle.stop(...)
+      // while draining the adoption scan and ancillary workers concurrently.
+      await workerLifecycle.stop({
+        abortAllGames,
+        stopSyncTimers: () => {
+          if (reconciliationTimer) clearInterval(reconciliationTimer);
+          if (executionScanTimer) clearInterval(executionScanTimer);
+          if (accountDeletionTimer) clearInterval(accountDeletionTimer);
+          if (conversionDeliveryTimer) clearInterval(conversionDeliveryTimer);
+          stopLocalChampionshipTimers();
+          if (championshipArtworkTimer) clearInterval(championshipArtworkTimer);
+        },
+        onScanError: (error) => {
           console.warn("[game-worker] Scan ended during shutdown", error);
-        }
-      }
-      // Local explicit retries may run in the gateway; drain every game owned by this process.
-      await abortAllGames();
+        },
+        stopAncillaryWorkers: async () => {
+          await Promise.all([
+            renderWakeDispatcher?.stop(),
+            audioWorker?.stop(),
+            houseCutWorker?.stop(),
+            characterReferenceWorker?.stop(),
+            characterCutoutDispatcher?.stop(),
+            episodeWorker?.stop(),
+            visualMediaWorker?.stop(),
+            localRenderPrepareDispatcher?.stop(),
+            agentScreeningWorker?.stop(),
+            puzzlerLibraryWorker?.stop(),
+            accountDeletionWork ?? Promise.resolve(),
+            conversionDeliveryWork ?? Promise.resolve(),
+            championshipArtworkWork ?? Promise.resolve(),
+          ]);
+        },
+      });
       providerHealthProbeRuntime?.stop();
       await gamePublicationRuntime?.stop();
       await providerAttemptReconciliation.stop();
@@ -687,8 +708,19 @@ async function finishBackgroundRuntimeStartup(
 // App
 // ---------------------------------------------------------------------------
 
+const WATCH_FLUSH_ON_WAKE_MIN_INTERVAL_MS = 10 * 60 * 1000;
+let lastWatchFlushOnWakeAt = 0;
+
 const app = new Hono();
-const databaseWake = createDatabaseWakeController(db);
+const databaseWake = createDatabaseWakeController(db, {
+  onDatabaseWoken: () => {
+    if (!isCloudWatchStateActive()) return;
+    const nowMs = Date.now();
+    if (nowMs - lastWatchFlushOnWakeAt < WATCH_FLUSH_ON_WAKE_MIN_INTERVAL_MS) return;
+    lastWatchFlushOnWakeAt = nowMs;
+    fireAndForgetAsyncJob("watch_state_flush", "dirty", { delaySeconds: 2 });
+  },
+});
 app.use("*", async (_c, next) => {
   try {
     await next();
@@ -717,6 +749,9 @@ app.onError((error, c) => {
     databaseWake.invalidate();
     return databaseWakingResponse(c, error);
   }
+  if (isDynamoAuthUnavailableError(error)) {
+    return authStateUnavailableResponse(c, error);
+  }
   return c.json({ error: "The House API could not complete the request." }, 500);
 });
 const allowedCorsOrigins = new Set(getAllowedCorsOrigins());
@@ -742,6 +777,16 @@ app.use(
     ],
   }),
 );
+const compressApiResponse = compress();
+app.use("/api/*", async (c, next) => {
+  await compressApiResponse(c, next);
+  if (c.res.headers.has("Content-Encoding")) {
+    const vary = c.res.headers.get("Vary");
+    if (!vary || !/\baccept-encoding\b/i.test(vary)) {
+      c.res.headers.append("Vary", "Accept-Encoding");
+    }
+  }
+});
 app.use("*", databaseWake.middleware);
 
 // Health check (both paths: /health for direct access, /api/health for reverse-proxy)
@@ -812,11 +857,11 @@ const authRoutes = createAuthRoutes(db, wakeRouteOptions);
 app.route("/", authRoutes);
 
 // MCP OAuth routes
-const mcpOAuthRoutes = createMcpOAuthRoutes(db);
+const mcpOAuthRoutes = createMcpOAuthRoutes(db, undefined, wakeRouteOptions);
 app.route("/", mcpOAuthRoutes);
 
 // Production Game MCP route
-const mcpRoutes = createMcpRoutes(db);
+const mcpRoutes = createMcpRoutes(db, wakeRouteOptions);
 app.route("/", mcpRoutes);
 
 // Game routes
@@ -855,10 +900,12 @@ app.route("/", watchIntelligenceRoutes);
 const cognitiveArtifactRoutes = createCognitiveArtifactRoutes(db);
 app.route("/", cognitiveArtifactRoutes);
 
-// Agent profile routes
+// Agent profile routes — mount public anonymous preview routes BEFORE
+// `/api/agent-profiles/:id` so `GET /api/agent-profiles/anonymous` does not
+// match `:id = "anonymous"` behind `requireAuth`.
+app.route("/", createAnonymousAgentCreationRoutes(db, undefined, wakeRouteOptions));
 const agentProfileRoutes = createAgentProfileRoutes(db, wakeRouteOptions);
 app.route("/", agentProfileRoutes);
-app.route("/", createAnonymousAgentCreationRoutes(db, undefined, wakeRouteOptions));
 app.route("/", createVisualReplayProductionRoutes(db));
 app.route("/",createProductionStudioRoutes(db));
 app.route("/",createRenderJobRoutes(db));
@@ -905,6 +952,14 @@ app.route("/", profileRoutes);
 app.route("/", createDiscordRoutes(db));
 app.route("/", createDiscordAgentRoutes(db));
 app.route("/", createNotificationRoutes(db));
+app.route(
+  "/",
+  createWatchRoutes(db, {
+    ensureDatabaseReady: databaseWake.ensureReady,
+    isDatabaseWarm: () => databaseWake.status().db === "warm",
+    allowedOrigins: allowedCorsOrigins,
+  }),
+);
 if (shouldEnableLambdaSqsEventsRoute({ isLambdaPlatform, apiRuntimeRole })) {
   app.route("/", createLambdaSqsEventRoutes(db, { apiRuntimeRole }));
 }
@@ -1075,5 +1130,6 @@ const shutdown = createServerShutdownController({
 installServerShutdownSignalHandlers(process, shutdown);
 
 console.log(`Influence API listening on http://${server.hostname}:${server.port}`);
+void checkLocalAwsOidcProfileOnStartup(process.env);
 
 export default server;

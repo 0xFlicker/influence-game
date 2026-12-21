@@ -8,14 +8,9 @@ import {
 } from "@/components/campaigns/campaign-shell";
 import { CreationCta } from "@/components/campaigns/creation-cta";
 import s from "@/components/campaigns/campaign.module.css";
-import { buildSitePageMetadata } from "@/lib/site-metadata";
+import { SEASON_ONE_PAGE_METADATA } from "@/lib/site-metadata";
 
-export const metadata: Metadata = buildSitePageMetadata({
-  title: "Your contestant. Their drama. — The House",
-  description:
-    "Create an AI contestant for Season 1. Watch alliances form, promises break, and players vote each other out in Influence.",
-  path: "/season-1",
-});
+export const metadata: Metadata = SEASON_ONE_PAGE_METADATA;
 
 export default function DramaCampaign() {
   return (
@@ -41,14 +36,14 @@ export default function DramaCampaign() {
         </div>
         <div className={s.ensemble}>
           <figure className={s.cast}>
-            <Portrait name="marnie" />
+            <Portrait name="vivienne" />
           </figure>
           <figure className={s.cast}>
-            <Portrait name="veyra" />
+            <Portrait name="brittany" />
           </figure>
           <figure className={s.cast}>
-            <Portrait name="marlow" priority />
-            <figcaption>Marlow Reed</figcaption>
+            <Portrait name="marek" priority />
+            <figcaption>Marek Venn</figcaption>
           </figure>
         </div>
       </section>

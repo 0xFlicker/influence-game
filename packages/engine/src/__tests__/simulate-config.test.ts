@@ -5,9 +5,7 @@ import {
   formatAgentTurnTrace,
   formatOperatorActionLine,
   formatRoomAllocationOperatorLine,
-  isMingleVariant,
   isOperatorHouseSystemLine,
-  isPowerLobbyVariant,
   parseArgs,
   renderMarkdownSummary,
   serializeAgentTurnEvent,
@@ -21,6 +19,8 @@ import { GameState } from "../game-state";
 import { replayCanonicalEvents } from "../game-projection";
 import { instrumentGame } from "../simulation-instrumentation";
 import { transcriptThinkingFor } from "../phases/phase-runner-context";
+import { CURRENT_INFLUENCE_GAME_SCHEMA_VERSION } from "../influence-game-schema";
+import { resolveFormatManifest } from "../formats";
 import { DEFAULT_CONFIG, MIN_NEW_GAME_PLAYERS, Phase } from "../types";
 import type { ServiceTierUsage, TokenUsage } from "../token-tracker";
 
@@ -79,15 +79,28 @@ describe("simulation variant config", () => {
     expect(() => parseArgs(["--personas", "Atlas,Vera,Finn,Mira,Rex"])).toThrow("at least 6");
   });
 
-  it("leaves experiment flags off for the baseline variant", () => {
-    const config = buildSimulationConfig("baseline");
+  it("builds the byte-for-byte default normal gameplay simulator config without variant aliases", () => {
+    const config = buildSimulationConfig();
+    const expectedDefault = {
+      ...DEFAULT_CONFIG,
+      gameSchemaVersion: CURRENT_INFLUENCE_GAME_SCHEMA_VERSION,
+      maxRounds: 10,
+      formatManifest: resolveFormatManifest(undefined),
+      diaryRoomAfterPhases: [],
+      powerLobbyAfterVote: false,
+      agentActionTimeoutMs: 90_000,
+      enableHouseRoundSummaries: true,
+      enableHouseLongFormSummaries: false,
+    };
 
+    expect(JSON.stringify(config)).toBe(JSON.stringify(expectedDefault));
     expect(config.powerLobbyAfterVote).toBe(false);
     expect(config.mingleSessionsPerRound).toBeUndefined();
+    expect("minglePairCooldownRounds" in config).toBe(false);
   });
 
   it("applies simulator-only LLM call bounds", () => {
-    const config = buildSimulationConfig("mingle");
+    const config = buildSimulationConfig();
 
     expect(config.maxDiaryFollowUps).toBeUndefined();
     expect(config.diaryRoomAfterPhases).toEqual([]);
@@ -98,14 +111,14 @@ describe("simulation variant config", () => {
   it("honors --max-rounds for pre-endgame format-kernel sims", () => {
     const args = parseArgs(["--players", "8", "--max-rounds", "2"]);
     expect(args.maxRounds).toBe(2);
-    const config = buildSimulationConfig("mingle", { maxRounds: args.maxRounds });
+    const config = buildSimulationConfig({ maxRounds: args.maxRounds });
     expect(config.maxRounds).toBe(2);
   });
 
   it("parses and freezes an explicit local format manifest", () => {
     const args = parseArgs(["--formats", "vote_bomb,majority_elimination"]);
     expect(args.formatManifest).toEqual(["vote_bomb", "majority_elimination"]);
-    expect(buildSimulationConfig("mingle", { formatManifest: args.formatManifest }).formatManifest)
+    expect(buildSimulationConfig({ formatManifest: args.formatManifest }).formatManifest)
       .toEqual(["vote_bomb", "majority_elimination"]);
   });
 
@@ -117,7 +130,7 @@ describe("simulation variant config", () => {
 
   it("does not accept obsolete strategic-reflection flags", () => {
     const args = parseArgs(["--strategic-reflections"]);
-    const config = buildSimulationConfig("mingle");
+    const config = buildSimulationConfig();
 
     expect("enableStrategicReflections" in args).toBe(false);
     expect("enableStrategicReflections" in config).toBe(false);
@@ -258,7 +271,7 @@ describe("simulation variant config", () => {
 
   it("enables rich producer simulation mode from CLI args", () => {
     const args = parseArgs(["--rich-producer"]);
-    const config = buildSimulationConfig("mingle", {
+    const config = buildSimulationConfig({
       richProducer: args.richProducer,
       enableDiary: args.enableDiary,
     });
@@ -275,7 +288,7 @@ describe("simulation variant config", () => {
 
   it("can enable bounded diary sessions without rich producer packets", () => {
     const args = parseArgs(["--diary"]);
-    const config = buildSimulationConfig("mingle", {
+    const config = buildSimulationConfig({
       richProducer: args.richProducer,
       enableDiary: args.enableDiary,
     });
@@ -287,31 +300,44 @@ describe("simulation variant config", () => {
     expect(config.enableHouseLongFormSummaries).toBe(false);
   });
 
-  it("does not configure hidden pair cooldown for simulator variants", () => {
-    expect("minglePairCooldownRounds" in buildSimulationConfig("baseline")).toBe(false);
-    expect("minglePairCooldownRounds" in buildSimulationConfig("mingle")).toBe(false);
-    expect("minglePairCooldownRounds" in buildSimulationConfig("power-lobby")).toBe(false);
-    expect(buildSimulationConfig("mingle").mingleSessionsPerRound).toBeUndefined();
+  it("rejects the retired classic Power Lobby option before provider work", () => {
+    expect(() => parseArgs(["--power-lobby-after-vote"])).toThrow("classic Power phase has been retired");
+    expect(() => parseArgs(["--power-lobby-after-vote=true"])).toThrow("classic Power phase has been retired");
+    expect(() => parseArgs(["--power-lobby"])).toThrow("classic Power phase has been retired");
+    expect(() => parseArgs(["--power-lobby=true"])).toThrow("classic Power phase has been retired");
+    expect(() => parseArgs(["--no-power-lobby-after-vote"])).toThrow("classic Power phase has been retired");
+    expect(() => parseArgs(["--no-power-lobby-after-vote=false"])).toThrow("classic Power phase has been retired");
+    expect(() => parseArgs(["--no-power-lobby"])).toThrow("classic Power phase has been retired");
+    expect(() => parseArgs(["--no-power-lobby=false"])).toThrow("classic Power phase has been retired");
+
+    const previous = process.env.INFLUENCE_SIM_POWER_LOBBY_AFTER_VOTE;
+    process.env.INFLUENCE_SIM_POWER_LOBBY_AFTER_VOTE = "true";
+    try {
+      expect(() => parseArgs([])).toThrow("classic Power phase has been retired");
+    } finally {
+      if (previous === undefined) {
+        delete process.env.INFLUENCE_SIM_POWER_LOBBY_AFTER_VOTE;
+      } else {
+        process.env.INFLUENCE_SIM_POWER_LOBBY_AFTER_VOTE = previous;
+      }
+    }
   });
 
-  it("maps single-feature simulator variants to the correct flags", () => {
-    expect(isPowerLobbyVariant("power-lobby")).toBe(true);
-    expect(isMingleVariant("power-lobby")).toBe(false);
-    expect(buildSimulationConfig("power-lobby").powerLobbyAfterVote).toBe(true);
+  it("rejects removed --variant flags and INFLUENCE_SIM_VARIANT env var", () => {
+    expect(() => parseArgs(["--variant", "mingle"])).toThrow("--variant has been removed");
+    expect(() => parseArgs(["--variant=power-lobby-mingle"])).toThrow("--variant has been removed");
 
-    expect(isPowerLobbyVariant("mingle")).toBe(false);
-    expect(isMingleVariant("mingle")).toBe(true);
-    expect(buildSimulationConfig("mingle").powerLobbyAfterVote).toBe(false);
-    expect(buildSimulationConfig("mingle").mingleSessionsPerRound).toBeUndefined();
-  });
-
-  it("maps combined simulator variants to both experimental flags", () => {
-    const config = buildSimulationConfig("power-lobby-mingle");
-
-    expect(isPowerLobbyVariant("power-lobby-mingle")).toBe(true);
-    expect(isMingleVariant("power-lobby-mingle")).toBe(true);
-    expect(config.powerLobbyAfterVote).toBe(true);
-    expect(config.mingleSessionsPerRound).toBeUndefined();
+    const previous = process.env.INFLUENCE_SIM_VARIANT;
+    process.env.INFLUENCE_SIM_VARIANT = "mingle";
+    try {
+      expect(() => parseArgs([])).toThrow("INFLUENCE_SIM_VARIANT has been removed");
+    } finally {
+      if (previous === undefined) {
+        delete process.env.INFLUENCE_SIM_VARIANT;
+      } else {
+        process.env.INFLUENCE_SIM_VARIANT = previous;
+      }
+    }
   });
 
   it("computes partial aggregate stats from completed games only", () => {
@@ -375,6 +401,9 @@ describe("simulation variant config", () => {
     expect(stats.instrumentation.totalGames).toBe(1);
     expect(stats.tokenUsage.total.totalTokens).toBe(15);
     expect(stats.perEndgameType).toEqual({ tribunal: 1 });
+    const summary = renderMarkdownSummary(stats, []);
+    expect(summary).toContain("**Variant:** power-lobby-diversity-mingle");
+    expect(summary).not.toContain("**Power Lobby after vote:**");
   });
 
   it("separates Flex spend from auto-tier fallbacks and projects Flex costs", () => {
@@ -393,7 +422,6 @@ describe("simulation variant config", () => {
       callCount: 1,
     };
     const metadata = {
-      variant: "mingle",
       timestamp: "2026-07-24T00:00:00.000Z",
       command: "bun run simulate -- --flex",
       cwd: "/repo",
@@ -403,7 +431,6 @@ describe("simulation variant config", () => {
         players: 8,
         personas: null,
         model: "gpt-5-mini",
-        variant: "mingle",
         gameTimeoutMs: 600000,
         llmTimeoutMs: 900000,
         flex: true,
@@ -432,6 +459,8 @@ describe("simulation variant config", () => {
     expect(stats.tokenUsage.tierAwareCost?.fallbackCost).toBeCloseTo(0.00025, 10);
     expect(stats.tokenUsage.flexCostEstimates?.find((estimate) => estimate.model === "gpt-5-mini")?.totalCost).toBeCloseTo(0.00075, 10);
     const summary = renderMarkdownSummary(stats, []);
+    expect(summary).not.toContain("**Power Lobby after vote:**");
+    expect(summary).not.toContain("**Variant:**");
     expect(summary).toContain("## Flex Run Cost");
     expect(summary).toContain("- Flex: 1 calls, $0.0006 estimated.");
     expect(summary).toContain("- Auto/default fallback: 1 calls, $0.0003 estimated.");

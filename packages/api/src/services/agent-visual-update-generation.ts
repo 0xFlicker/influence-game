@@ -10,6 +10,7 @@ import { validHeadRectangle, portraitCropFromHead, type CharacterHeadPosition } 
 import type { DrizzleDB, schema } from "../db/index.js";
 import { resolveAgentCreationLlm } from "../lib/openai-budget-generation-llm.js";
 import { runAccountText } from "./account-text-usage.js";
+import { isOpenAIAuthConfigured } from "@influence/engine/aws-oidc-auth";
 import { renderOwnedVisualReference, localizeOwnedVisualReference } from "./visual-render-journal.js";
 import { readVisualProfileImage } from "./visual-game-assets.js";
 import { exportCharacterPortrait } from "./visual-profile-generation.js";
@@ -81,9 +82,9 @@ export const visualUpdateDependencies: VisualUpdateDependencies = {
     return stored.publicUrl;
   },
   async head(db, source, requestId) {
-    if (!process.env.OPENAI_API_KEY) throw new VisualUpdateGenerationError("generation_unavailable");
+    if (!isOpenAIAuthConfigured()) throw new VisualUpdateGenerationError("generation_unavailable");
     const bytes = await readVisualProfileImage(source.fullBodyReferenceUrl!, { name: source.name, personaKey: source.personaKey ?? "" }, {db,userId:source.userId});
-    const result = await localizeOwnedVisualReference(db,{userId:source.userId,requestId,scene:bytes,apiKey:process.env.OPENAI_API_KEY});
+    const result = await localizeOwnedVisualReference(db,{userId:source.userId,requestId,scene:bytes});
     const anchor = result.anchors[0];
     if (result.anchors.length !== 1 || anchor?.confidence !== "clear" || !validHeadRectangle(anchor.head)) throw new VisualUpdateGenerationError("head_unclear");
     const size = await sharp(await sharp(bytes).rotate().toBuffer()).metadata();

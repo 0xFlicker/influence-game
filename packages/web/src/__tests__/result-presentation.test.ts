@@ -61,7 +61,7 @@ test("missing, future, or ambiguous associations never borrow a result",()=>{
 });
 
 test("live publication conversion preserves the engine-owned association", async()=>{
-  const {wsEntryToTranscriptEntry}=await import("../app/games/[slug]/components/message-parsing");
+  const {wsEntryToTranscriptEntry}=await import("../app/games/[slug]/components/transcript-entry-adapter");
   const row=wsEntryToTranscriptEntry({round:1,phase:"VOTE",scope:"system",from:"SYSTEM",text:"Arbitrary speech",timestamp:0,houseResult:{eventSequence:10,authoringRevision:"results-mc-v1"}},"game",1);
   expect(row.houseResult).toEqual({eventSequence:10,authoringRevision:"results-mc-v1"});
 });

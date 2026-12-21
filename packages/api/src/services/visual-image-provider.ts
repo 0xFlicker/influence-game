@@ -1,5 +1,11 @@
 import { visualFailureEvidence, type VisualFailureEvidence } from "./visual-diagnostics.js";
 import { createHash } from "node:crypto";
+import {
+  fetchWithGeminiAuth,
+  fetchWithOpenAIAuth,
+  isGeminiAuthConfigured,
+  isOpenAIAuthConfigured,
+} from "@influence/engine/aws-oidc-auth";
 import sharp from "sharp";
 import { hasCharacterTransparency } from "./character-transparency.js";
 import type { VisualLocalization } from "@influence/engine/visual-localization";
@@ -34,6 +40,8 @@ export function adaptPromptForOpaqueProvider(prompt: string, background: "opaque
   return `${prompt}\nBackground: ${OPAQUE_CUTOUT_BACKDROP}.`;
 }
 
+export type VisualImageThinkingLevel = "minimal" | "medium" | "high";
+
 export interface VisualImageRequest {
   operation: "create" | "edit";
   background: "opaque" | "transparent";
@@ -42,6 +50,8 @@ export interface VisualImageRequest {
   height: number;
   references: readonly Uint8Array[];
   imageModel?: VisualImageModelId;
+  imageSize?: "1K" | "2K";
+  thinkingLevel?: VisualImageThinkingLevel;
 }
 export const VISUAL_IMAGE_QUALITY = "medium" as const;
 
@@ -64,7 +74,7 @@ export function visualPrimaryProvider(request: Record<string, unknown> | null | 
   return "openai";
 }
 
-export function visualImageSettings(request: Pick<VisualImageRequest, "operation" | "background" | "imageModel">) {
+export function visualImageSettings(request: Pick<VisualImageRequest, "operation" | "background" | "imageModel" | "imageSize" | "thinkingLevel">) {
   const effectiveModel = request.imageModel ?? DEFAULT_VISUAL_IMAGE_MODEL;
   if (visualImageModelProvider(effectiveModel) === "openai") {
     return { model: request.operation === "edit" ? "gpt-image-2.6-sunburst" : "gpt-image-2.6-flare", quality: VISUAL_IMAGE_QUALITY, background: request.background };
@@ -72,7 +82,8 @@ export function visualImageSettings(request: Pick<VisualImageRequest, "operation
   return {
     provider: "google" as const,
     model: effectiveModel.slice("google:".length),
-    quality: "2K" as const,
+    quality: (request.imageSize ?? "2K") as "1K" | "2K",
+    ...(request.thinkingLevel ? { thinkingLevel: request.thinkingLevel } : {}),
     background: request.background,
   };
 }
@@ -88,6 +99,12 @@ export interface VisualImageReceipt {
   chargeUncertain: boolean;
   availabilityFailure?: boolean;
   moderationBlocked?: boolean;
+  aborted?: boolean;
+  imageMeta?: {
+    width: number;
+    height: number;
+    mimeType: "image/png" | "image/jpeg" | "image/webp";
+  };
   failure?: VisualFailureEvidence;
 }
 export interface VisualImageJournal {
@@ -145,7 +162,10 @@ export async function generateVisualImage(
 }
 
 export function googleImageFormat(
-  request: Pick<VisualImageRequest, "width" | "height" | "references"> & { background?: "opaque" | "transparent" },
+  request: Pick<VisualImageRequest, "width" | "height" | "imageSize"> & {
+    references?: VisualImageRequest["references"];
+    background?: "opaque" | "transparent";
+  },
   model?: string,
 ): {
   type: "image";
@@ -154,8 +174,8 @@ export function googleImageFormat(
   mime_type?: "image/png";
   background?: "opaque" | "transparent";
 } {
-  const { width, height, references } = request;
-  const image_size: "1K" | "2K" = width <= 1024 && height <= 1024 ? "1K" : "2K";
+  const { width, height } = request;
+  const image_size: "1K" | "2K" = request.imageSize ?? (width <= 1024 && height <= 1024 ? "1K" : "2K");
   const ratio = width / height;
   let aspect_ratio: string | undefined;
   if (width === height) aspect_ratio = "1:1";
@@ -163,9 +183,10 @@ export function googleImageFormat(
   else if (Math.abs(ratio - 2 / 3) < 0.03) aspect_ratio = "2:3";
   else if (Math.abs(ratio - 3 / 2) < 0.03) aspect_ratio = "3:2";
   else if (Math.abs(ratio - 2) < 0.03) {
-    // 3072x1536 (2:1): omit aspect_ratio on edits so Gemini can match the 2:1
-    // assembly input; empty wide panoramas (0 refs) use 21:9 + cover.
-    aspect_ratio = references.length > 0 ? undefined : "21:9";
+    // 3072x1536 (2:1): Gemini has no 2:1 enum value; omitting aspect_ratio on
+    // multi-reference edits lets it drift to ~3:1+, so pin 21:9 for all wide
+    // panoramas and edits.
+    aspect_ratio = "21:9";
   } else if (Math.abs(ratio - 0.5) < 0.03) aspect_ratio = "9:16";
   else aspect_ratio = ratio > 1 ? "16:9" : "2:3";
   const nativeAlpha = model === "gemini-nano-banana-3";
@@ -196,8 +217,8 @@ function modelForProvider(provider: "openai" | "google", targetModel: VisualImag
 
 async function attempt(targetModel: VisualImageModelId, request: VisualImageRequest, journal: VisualImageJournal, signal?: AbortSignal, safetyIdentifier?: string) {
   const provider = visualImageModelProvider(targetModel);
-  const key = process.env[provider === "openai" ? "OPENAI_API_KEY" : "GEMINI_API_KEY"]?.trim();
-  if (!key) throw new VisualImageFailure(`Missing ${provider} image credential`, false);
+  const configured = provider === "openai" ? isOpenAIAuthConfigured() : isGeminiAuthConfigured();
+  if (!configured) throw new VisualImageFailure(`Missing ${provider} image credential`, false);
   const normalizedSafetyId = normalizeProviderSafetyId(safetyIdentifier);
   const settings = visualImageSettings({ ...request, imageModel: targetModel });
   const model = modelForProvider(provider, targetModel, request);
@@ -209,7 +230,6 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
   const headers: Record<string, string> = {};
   let body: string | FormData;
   if (provider === "openai") {
-    headers.Authorization = `Bearer ${key}`;
     const route = request.references.length ? "edits" : "generations";
     url = `https://api.openai.com/v1/images/${route}`;
     if (request.references.length) {
@@ -226,7 +246,6 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
     url = usesV1Beta
       ? "https://generativelanguage.googleapis.com/v1beta/interactions"
       : "https://generativelanguage.googleapis.com/v1/interactions";
-    headers["x-goog-api-key"] = key;
     headers["Content-Type"] = "application/json";
     if (usesV1Beta) {
       headers["Api-Revision"] = GOOGLE_V1BETA_API_REVISION;
@@ -250,20 +269,109 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
       stream: false,
       background: false,
       ...(usesV1Beta && normalizedSafetyId && { labels: { safety_identifier: normalizedSafetyId } }),
+      ...(request.thinkingLevel && { generation_config: { thinking_level: request.thinkingLevel } }),
       response_format: googleImageFormat(request, model),
     });
   }
 
-  await journal.begin({ provider, model, requestHash });
-  const start = Date.now();
+  // Bind journal.begin immediately before the first authenticated HTTP transmission so:
+  // - Pre-dispatch auth failures or cancellations never open a paid journal entry or trigger receipt-dependent fallback.
+  // - Cancellation during journal persistence reconciles the attempt as confirmed unsent (status=0, chargeUncertain=false).
+  // - Durable reservation failures prevent any provider HTTP transmission.
+  // - A provider 401 followed by a failed/aborted WIF refresh closes the journal with chargeUncertain=false.
+  signal?.throwIfAborted();
+  let journalBeginStarted = false;
+  let abortedDuringAuth = false;
+  let abortedBeforeDispatch = false;
+  let journalOpened = false;
+  let reservationError: unknown = null;
+  let lastDispatchedStatus: number | null = null;
+  let start = Date.now();
+  const abortedSignal = (
+    reqInput: Parameters<typeof fetch>[0],
+    reqInit?: Parameters<typeof fetch>[1],
+  ): AbortSignal | null => {
+    if (signal?.aborted) return signal;
+    if (reqInit?.signal?.aborted) return reqInit.signal;
+    if (reqInput instanceof Request && reqInput.signal?.aborted) return reqInput.signal;
+    return null;
+  };
+  const dispatchFetch = (async (reqInput: Parameters<typeof fetch>[0], reqInit?: Parameters<typeof fetch>[1]) => {
+    if (!journalOpened) {
+      if (abortedDuringAuth) {
+        throw signal?.reason ?? new DOMException("Aborted", "AbortError");
+      }
+      abortedSignal(reqInput, reqInit)?.throwIfAborted();
+      journalBeginStarted = true;
+      try {
+        await journal.begin({ provider, model, requestHash });
+      } catch (error) {
+        reservationError = error;
+        throw error;
+      }
+      journalOpened = true;
+      start = Date.now();
+    }
+    if (abortedDuringAuth) {
+      throw signal?.reason ?? new DOMException("Aborted", "AbortError");
+    }
+    const postBeginAbort = abortedSignal(reqInput, reqInit);
+    if (postBeginAbort) {
+      if (lastDispatchedStatus === null) {
+        abortedBeforeDispatch = true;
+      }
+      postBeginAbort.throwIfAborted();
+    }
+    lastDispatchedStatus = null;
+    const res = await fetch(reqInput, reqInit);
+    lastDispatchedStatus = res.status;
+    return res;
+  }) as typeof fetch;
+
   let response: Response;
   try {
-    response = await fetch(url, {
+    const requestInit: RequestInit = {
       method: "POST", headers, body,
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(300_000)]) : AbortSignal.timeout(300_000),
-    });
+    };
+    const authFetchPromise = provider === "openai"
+      ? fetchWithOpenAIAuth(url, requestInit, { baseFetch: dispatchFetch })
+      : fetchWithGeminiAuth(url, requestInit, { baseFetch: dispatchFetch });
+    response = await awaitAbortableDuringAuth(
+      authFetchPromise,
+      signal,
+      () => !journalBeginStarted || lastDispatchedStatus === 401,
+      () => { abortedDuringAuth = true; },
+    );
   } catch (error) {
-    await journal.finish({ provider, model, requestHash, requestId: null, status: null, elapsedMs: Date.now() - start, usage: null, chargeUncertain: true, availabilityFailure: false, moderationBlocked: false, failure: visualFailureEvidence(error, "transport") });
+    if (reservationError !== null) throw reservationError;
+    if (!journalOpened) {
+      if (signal?.aborted) throw error;
+      const message = error instanceof Error ? error.message : String(error);
+      throw new VisualImageFailure(`Failed to authenticate ${provider} image request before dispatch: ${message}`, false);
+    }
+    if (abortedBeforeDispatch) {
+      await journal.finish({
+        provider, model, requestHash, requestId: null, status: 0,
+        elapsedMs: Date.now() - start, usage: null, chargeUncertain: false,
+        availabilityFailure: false, moderationBlocked: false,
+        ...(signal?.aborted ? { aborted: true } : {}),
+        failure: visualFailureEvidence(error, "transport"),
+      });
+      throw error;
+    }
+    if (lastDispatchedStatus === 401) {
+      await journal.finish({
+        provider, model, requestHash, requestId: null, status: 401,
+        elapsedMs: Date.now() - start, usage: null, chargeUncertain: false,
+        availabilityFailure: false, moderationBlocked: false,
+        ...(signal?.aborted ? { aborted: true } : {}),
+        failure: visualFailureEvidence(error, "http"),
+      });
+      if (signal?.aborted) throw error;
+      throw new VisualImageFailure(`${provider} image authentication refresh failed after HTTP 401`, false);
+    }
+    await journal.finish({ provider, model, requestHash, requestId: null, status: null, elapsedMs: Date.now() - start, usage: null, chargeUncertain: true, availabilityFailure: false, moderationBlocked: false, ...(signal?.aborted ? { aborted: true } : {}), failure: visualFailureEvidence(error, "transport") });
     throw new VisualImageFailure(`${provider} image request did not return a response; payment outcome is uncertain`, false);
   }
   const receipt: VisualImageReceipt = { provider, model, requestHash, requestId: response.headers.get("x-request-id"), status: response.status,
@@ -279,6 +387,8 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
     const availability = availabilityFailure(response.status);
     receipt.availabilityFailure = availability;
     receipt.moderationBlocked = false;
+    const isDefinitiveClientRejection = response.status >= 400 && response.status < 500 && response.status !== 429;
+    if (signal?.aborted && !isDefinitiveClientRejection) receipt.aborted = true;
     receipt.failure = visualFailureEvidence(error, response.ok ? "response" : "http", responseBody);
     receipt.elapsedMs = Date.now() - start;
     await journal.finish(receipt);
@@ -350,16 +460,24 @@ async function attempt(targetModel: VisualImageModelId, request: VisualImageRequ
       closeAspect
       || (request.references.length === 0 && request.background === "opaque")
     );
-    // Contain preserves all people when aspect ratios diverge significantly.
+    const sameOrientation = sourceRatio !== null && (sourceRatio >= 1) === (targetRatio >= 1);
+    const preserveOpaqueAspect = provider === "google" && request.background === "opaque" && !useCover && sameOrientation;
     // Close aspect matches (<3%) and empty panoramas use cover to avoid border strips.
-    // Opaque-only transparent-destined renders pad with mid-grey (#808080) matching the
-    // cyclorama rather than dark #161616 bars so BiRefNet segmentation has clean edges.
+    // Opaque Google edits whose provider aspect ratio (e.g. 21:9 for 2:1 wide rooms)
+    // differs from the requested box use fit: "inside" so we neither crop contestants
+    // nor bake #161616 letterbox bars into the saved scene PNG.
+    // Transparent-destined renders pad with transparent alpha or mid-grey (#808080)
+    // matching the cyclorama so BiRefNet segmentation has clean edges.
     image = await sharp(source)
       .resize(request.width, request.height, {
-        fit: useCover ? "cover" : "contain",
-        background: request.background === "transparent"
-          ? (nativeAlpha ? { r: 0, g: 0, b: 0, alpha: 0 } : "#808080")
-          : "#161616",
+        fit: useCover ? "cover" : preserveOpaqueAspect ? "inside" : "contain",
+        ...(preserveOpaqueAspect
+          ? {}
+          : {
+              background: request.background === "transparent"
+                ? (nativeAlpha ? { r: 0, g: 0, b: 0, alpha: 0 } : "#808080")
+                : "#161616",
+            }),
       }).png().toBuffer();
   } catch (error) {
     // The provider completed its image response. Output validation cannot undo
@@ -413,4 +531,37 @@ function sanitizeRawError(raw: Record<string, unknown>, fallbackBody: string): s
 }
 
 function availabilityFailure(status: number): boolean { return status === 429 || status >= 500 && status <= 599; }
+export function awaitAbortableDuringAuth<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  canAbortNow: () => boolean,
+  onAuthAbort: () => void,
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted && canAbortNow()) {
+    onAuthAbort();
+    promise.catch(() => undefined);
+    return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      if (!canAbortNow()) return;
+      onAuthAbort();
+      promise.catch(() => undefined);
+      reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === "object" && !Array.isArray(value); }

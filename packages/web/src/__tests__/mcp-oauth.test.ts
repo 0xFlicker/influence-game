@@ -132,7 +132,7 @@ describe("MCP OAuth authentication boundary", () => {
 
   it("retains the parsed request in the mounted authorization client", () => {
     expect(authorizeClientSource).toContain(
-      "authorizeMcpOAuth(parsed.request, \"inspect\")",
+      'authorizeMcpOAuth(parsed.request, "inspect", undefined, { signal: controller.signal })',
     );
     expect(authorizeClientSource).toContain(
       "submitDecision(parsed.request, decision, selectedScopes)",

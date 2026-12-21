@@ -37,7 +37,17 @@ export function AdminBillingMarginPanel() {
     setError(null);
     try {
       const next = await getAdminBillingMargin(signal);
-      if (!signal?.aborted) setData(next);
+      if (
+        !signal?.aborted &&
+        next &&
+        typeof next === "object" &&
+        Array.isArray(next.suspendedHolds) &&
+        next.subscriptions &&
+        next.credits &&
+        next.paidGamesMargin
+      ) {
+        setData(next);
+      }
     } catch (cause) {
       if (!signal?.aborted) {
         setError(
@@ -95,7 +105,7 @@ export function AdminBillingMarginPanel() {
     }
   }
 
-  const holdsCount = data?.suspendedHolds.length ?? 0;
+  const holdsCount = data?.suspendedHolds?.length ?? 0;
 
   return (
     <section className="mb-8 rounded-xl border border-white/10 bg-white/[0.02] p-5 space-y-4">

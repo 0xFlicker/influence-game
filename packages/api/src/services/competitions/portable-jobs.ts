@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { and, asc, desc, eq, lte, or, sql } from "drizzle-orm";
 import { canonicalDigest } from "@influence/engine/competitions/schemas";
 import { schema, type DrizzleDB } from "../../db";
-import { readJson, readPayload, storeJson, storePayload, type StoredPayload } from "../payload-storage";
+import { presignBinaryPayloadDownload, readJson, readPayload, storeJson, storePayload, type StoredPayload } from "../payload-storage";
 import { currentRulesCheck, prepareRulesCheck, saveRulesCheck } from "./qualification/version-checks";
 import { schedulePuzzlerJob } from "../cloud-job-dispatcher";
 export { releasePortablePackage } from "./qualification/release";
@@ -71,11 +71,56 @@ async function loadVerifiedArchive(job: Pick<Job, "sourceDigest" | "baseDigest" 
 export async function installedPortablePackage(db: DrizzleDB, digest: string): Promise<PortablePackage> {
   return loadVerifiedArchive(await installedSource(db, digest));
 }
+const DIRECT_EXPORT_MAX_BYTES = 4 * 1024 * 1024;
+
+export type PreparedPortablePackageDownload =
+  | { kind: "url"; slug: string; filename: string; downloadUrl: string; byteLength: number; expiresInSeconds: number }
+  | { kind: "bytes"; slug: string; filename: string; bytes: Uint8Array };
+
 export async function downloadPortablePackage(db: DrizzleDB, versionDigest: string) {
   const { pkg, bytes } = await versionSource(db, versionDigest);
   const { revision } = await latestPublication(db, versionDigest);
   const archive = revision === null ? bytes : archiveWithPresenter(pkg, await presenterFile(db, versionDigest, revision));
   return { slug: pkg.lock.slug, bytes: archive };
+}
+
+/**
+ * Prepare a plugin ZIP download backed directly by private object storage when presigning is available.
+ * Avoids buffering large ZIPs through Lambda/API Gateway responses (6 MB envelope).
+ */
+export async function preparePortablePackageDownload(
+  db: DrizzleDB,
+  versionDigest: string,
+  options?: { preferUrl?: boolean },
+): Promise<PreparedPortablePackageDownload> {
+  const { version, pkg, bytes } = await versionSource(db, versionDigest);
+  const { revision } = await latestPublication(db, versionDigest);
+  const slug = pkg.lock.slug;
+  const filename = `${slug}.puzzler.zip`;
+  const archiveBytes = revision === null
+    ? bytes
+    : archiveWithPresenter(pkg, await presenterFile(db, versionDigest, revision));
+  const shouldPresign = Boolean(options?.preferUrl) || archiveBytes.byteLength > DIRECT_EXPORT_MAX_BYTES;
+  if (shouldPresign) {
+    const archiveRef = revision === null
+      ? version.portableArchive!
+      : await storePayload(archiveBytes, "binary");
+    const signed = await presignBinaryPayloadDownload(archiveRef, {
+      contentType: "application/zip",
+      filename,
+    });
+    if (signed) {
+      return {
+        kind: "url",
+        slug,
+        filename,
+        downloadUrl: signed.url,
+        byteLength: archiveBytes.byteLength,
+        expiresInSeconds: signed.expiresInSeconds,
+      };
+    }
+  }
+  return { kind: "bytes", slug, filename, bytes: archiveBytes };
 }
 async function admit(db: DrizzleDB, actorId: string, kind: Job["kind"], pkg: PortablePackage, archive: StoredPayload, versionDigest: string | null, stale = false) {
   return db.transaction(async tx => {

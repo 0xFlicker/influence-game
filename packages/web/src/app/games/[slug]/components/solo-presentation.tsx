@@ -6,7 +6,7 @@ import {useSampledStage} from "@/components/watch/sampled-stage";
 import {useBubbleTypography} from "@/components/watch/use-bubble-typography";
 import {useSceneThinking} from "@/components/watch/watch-thinking";
 import {thinkingFocus, ThinkingFocusOverlay} from "@/components/watch/thinking-focus";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { resolveAgentAvatarUrl } from "@/components/agent-avatar";
 import {SpeechBubble} from "@/components/watch/speech-bubble";
 import type { VisualPresentationBeat } from "./visual-presentation";
@@ -17,7 +17,7 @@ import { DEFAULT_ROOM_BACKDROP, RoomBackdrop } from "./stage-backdrop";
 import backdropStyles from "./stage-backdrop.module.css";
 
 /** Frozen character art, never a generated talking-head clip or an inferred crop. */
-export function SoloPresentation({ beat, elapsedMs, readingElapsedMs = elapsedMs, paused = false, reducedMotion = false, controlsInset = 0, topInset = 0, speechPresentation = "solo", imageOpacity, onImageReady, onReadyChange, continuousImage = false, backgroundUrl, hideSpeech = false, reserveSpeechSpace = !hideSpeech, staticSpeech = false, compactSideBySide = false }: {
+export function SoloPresentation({ beat, elapsedMs, readingElapsedMs = elapsedMs, paused = false, reducedMotion = false, controlsInset = 0, topInset = 0, speechPresentation = "solo", imageOpacity, onImageReady, onReadyChange, continuousImage = false, backgroundUrl, hideSpeech = false, reserveSpeechSpace = !hideSpeech, staticSpeech = false, compactSideBySide = false, renderOverlay }: {
   beat: Extract<VisualPresentationBeat, { kind: "portrait" }>;
   elapsedMs: number;
   readingElapsedMs?: number;
@@ -36,6 +36,8 @@ export function SoloPresentation({ beat, elapsedMs, readingElapsedMs = elapsedMs
   staticSpeech?: boolean;
   /** Keep full-body pack art legible in short, narrow players. */
   compactSideBySide?: boolean;
+  /** Optional stage-anchored overlay (e.g. fading-out voting results card during Elimination -> Farewell handoff). */
+  renderOverlay?: (stageHeight: number) => ReactNode;
   onImageReady?: (source: string | null) => void;
   onReadyChange?: (ready: boolean) => void;
   continuousImage?: boolean;
@@ -56,13 +58,19 @@ export function SoloPresentation({ beat, elapsedMs, readingElapsedMs = elapsedMs
   const [loaded, setLoaded] = useState({ source: "", width: 0, height: 0 });
   const [missing,setMissing] = useState<string|null>(null);
   if (missing === source) throw new Error(`Character image could not be loaded: ${source}`);
-  const imageKnown=loaded.source === source && loaded.width > 0 && loaded.height > 0;
+  const known = sampled?.images[source];
+  const effectiveLoaded = loaded.source === source && loaded.width > 0 && loaded.height > 0
+    ? loaded
+    : known && known.width > 0 && known.height > 0
+      ? { source, width: known.width, height: known.height }
+      : loaded;
+  const imageKnown = effectiveLoaded.source === source && effectiveLoaded.width > 0 && effectiveLoaded.height > 0;
   useLayoutEffect(()=>{onReadyChange?.(imageKnown);},[imageKnown,onReadyChange]);
-  // A retained image does not fire another load event when the next cue uses it.
-  // Reannounce only the current successfully loaded source to the new cue.
-  useEffect(() => {
-    if (loaded.source === source && loaded.width > 0 && loaded.height > 0) onImageReady?.(source);
-  }, [loaded, source, onImageReady]);
+  // A retained or sampled-stage image may not fire a fresh load event on mount or cue change.
+  // Announce the resolved source synchronously before paint so ballot flights and readiness match frame 0.
+  useLayoutEffect(() => {
+    if (imageKnown) onImageReady?.(source);
+  }, [imageKnown, source, onImageReady]);
   useLayoutEffect(() => {
     const element = frame.current;
     if (!element) return;
@@ -74,8 +82,8 @@ export function SoloPresentation({ beat, elapsedMs, readingElapsedMs = elapsedMs
     return () => observer.disconnect();
   }, []);
   const thought = useSceneThinking();
-  const geometry = layoutSoloPresentation(size.width, size.height, loaded.source === source ? loaded.width : 0,
-    loaded.source === source ? loaded.height : 0, Boolean(fullBody), controlsInset, 440, player.headRectangle, reserveSpeechSpace, compactSideBySide, topInset);
+  const geometry = layoutSoloPresentation(size.width, size.height, imageKnown ? effectiveLoaded.width : 0,
+    imageKnown ? effectiveLoaded.height : 0, Boolean(fullBody), controlsInset, 440, player.headRectangle, reserveSpeechSpace, compactSideBySide, topInset);
   const headRect = validHeadRectangle(player.headRectangle) ? player.headRectangle : {x:.38, y:.05, width:.24, height:.16};
   const topBound = Math.max(0, topInset);
   const stageAvailable = Math.max(0, size.height - controlsInset);
@@ -83,7 +91,7 @@ export function SoloPresentation({ beat, elapsedMs, readingElapsedMs = elapsedMs
   const face = fullBody ? headRect : {x:.24,y:.12,width:.52,height:.52};
   const focus = thinkingFocus(size.width, stageAvailable, {left:geometry.image.left + geometry.image.width * face.x,
     top:geometry.image.top + geometry.image.height * face.y, width:geometry.image.width * face.width, height:geometry.image.height * face.height},
-    thought?.focus ?? 0, !fullBody, reducedMotion);
+    thought?.focus ?? 0, !fullBody, reducedMotion, undefined, true);
   const speechBox = geometry.bubble;
   const headerParts = speech.formalLabel
     ? [player.name, speech.formalLabel]
@@ -98,7 +106,9 @@ export function SoloPresentation({ beat, elapsedMs, readingElapsedMs = elapsedMs
     ? Math.max(topBound + 12, Math.min(stageAvailable - 12 - fittedSpeechHeight, geometry.headCenterY - Math.min(44, fittedSpeechHeight * .35)))
     : geometry.above
       ? Math.max(topBound + 8, speechBox.top + (speechBox.height - fittedSpeechHeight))
-      : speechBox.top;
+      : fullBody
+        ? Math.max(speechBox.top, speechBox.top + (speechBox.height - fittedSpeechHeight))
+        : speechBox.top;
   const bubble = {...speechBox, width:fittedSpeechWidth, height:fittedSpeechHeight,
     left:speechBox.left + (geometry.beside ? 0 : (speechBox.width - fittedSpeechWidth) / 2),
     top:bubbleTop};
@@ -127,6 +137,7 @@ export function SoloPresentation({ beat, elapsedMs, readingElapsedMs = elapsedMs
       text={speech.text} box={bubble} opacity={motion.speechOpacity} typography={speechFit.typography} padding={speechFit.padding} headerStyle={speechFit.headerStyle} staticSpeech={staticSpeech}
       elapsedMs={speechPresentation === "scene" ? readingElapsedMs - SCENE_SPEECH_START_MS : soloPresentationMotion(speech.text, readingElapsedMs).speechElapsedMs}
       tail={{side:geometry.beside ? "left" : geometry.above ? "bottom" : "top",style:geometry.beside ? {top:(fullBody ? tailTop : bubble.height / 2) - 8} : {left:tailLeft - 8}}}/>}
+    {renderOverlay?.(size.height > 0 ? size.height : 720)}
     <ThinkingFocusOverlay frame={frame} layout={focus} />
   </section>;
 }

@@ -6,7 +6,7 @@ import { setApiBase } from "../lib/api";
 import { adminTestWrapper } from "./admin-test-wrapper";
 
 const originalFetch = globalThis.fetch;
-const globals = ["window", "document", "navigator", "localStorage", "HTMLElement", "Node", "Event"] as const;
+const globals = ["window", "document", "navigator", "localStorage", "Element", "HTMLElement", "Node", "Event"] as const;
 const saved = new Map(globals.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
 let dom: HappyDOMWindow;
 beforeEach(() => {
@@ -86,7 +86,8 @@ test("shared library naming preserves drafts, queues exact reviewed IDs and reco
   fireEvent.click(view.getByRole("button", { name: "Review naming batch" }));
   await waitFor(() => expect(view.getByRole("button", { name: "Queue 1 naming requests" })).toBeTruthy());
   outcome = "denied"; fireEvent.click(view.getByRole("button", { name: "Queue 1 naming requests" }));
-  await waitFor(() => expect(view.queryByRole("checkbox", { name: "Select wolf-slug" })).toBeNull());
+  await waitFor(() => expect(view.getByText(/Access is no longer available/)).toBeTruthy());
+  expect(view.queryByRole("checkbox", { name: "Select wolf-slug" })).toBeNull();
   view.rerender(<p>Other page</p>); view.rerender(<ProductionLibrary />);
   expect(view.queryByRole("checkbox", { name: "Select wolf-slug" })).toBeNull();
   expect(view.queryByRole("button", { name: "Queue 1 naming requests" })).toBeNull();

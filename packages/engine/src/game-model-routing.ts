@@ -24,7 +24,7 @@ function assertCurrentSelection(catalogId: string, cutoffs: HouseModelCutoffs = 
 
 export const DEFAULT_CONTESTANT_RECOVERY_CALLS = 24;
 
-export const FREE_MODEL_CATALOG_IDS = ["openai:gpt-6-luna", "katana:deepseek-v4-flash", "meta-muse:muse-spark-1.3-contributor", "anthropic:claude-haiku-5-5", "meta-muse:muse-ember-1.1", "google:gemini-3.5-flash-lite", "google:gemini-3.1-flash-lite"] as const;
+export const FREE_MODEL_CATALOG_IDS = ["openai:gpt-6-luna", "katana:deepseek-v4-flash", "anthropic:claude-haiku-5-5", "meta-muse:muse-ember-1.1", "google:gemini-3.5-flash-lite", "google:gemini-3.1-flash-lite"] as const;
 
 /** Models included at 0 extra credits for Game Master Pass subscribers. */
 export const PRO_INCLUDED_MODEL_CATALOG_IDS = [

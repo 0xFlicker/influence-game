@@ -22,7 +22,7 @@ export type GameLaunchTrigger =
   | "retrospective_resume"
   | "exact_launch";
 
-export const puzzlerLibraryJobKinds = ["puzzler_portable_package", "puzzler_build", "puzzler_presentation_feedback", "puzzler_replay"] as const;
+export const puzzlerLibraryJobKinds = ["puzzler_portable_package", "puzzler_build", "puzzler_replay"] as const;
 export type PuzzlerLibraryJobKind = (typeof puzzlerLibraryJobKinds)[number];
 export function isPuzzlerLibraryJob(kind: string): kind is PuzzlerLibraryJobKind {
   return puzzlerLibraryJobKinds.some(value => value === kind);
@@ -36,10 +36,12 @@ export type AsyncJobKind =
   | "character_cutout_dispatch"
   | "visual_repair"
   | "audio_track"
+  | "audio_clip_retake"
   | "agent_screening"
   | "championship_artwork"
   | "account_deletion"
   | "conversion_delivery"
+  | "render_prepare"
   | "render_dispatch"
   | "agent_visual_update"
   | "avatar_generation"
@@ -51,8 +53,11 @@ export type AsyncJobKind =
   | "discord_announcement"
   | "wakeup_outbox_recovery"
   | "public_projection_refresh"
+  | "auth_state_snapshot_sync"
+  | "auth_state_owner_learning_sync"
   | "web_push_delivery"
-  | "agent_memory_compaction";
+  | "agent_memory_compaction"
+  | "watch_state_flush";
 
 export interface CloudJobTransport {
   send(input: Omit<SendSqsMessageInput, "fetchFn" | "resolveCredentials">): Promise<{ messageId: string }>;
@@ -677,6 +682,43 @@ export async function enqueueFargateJobIfConfigured(
     }),
   });
   return true;
+}
+
+/**
+ * Awaited durable async job dispatch: retries SQS and falls back to the S3
+ * `wakeup-outbox/v1/` bucket before resolving. Returns `"unconfigured"` when
+ * `HOUSE_ASYNC_JOBS_QUEUE_URL` is absent.
+ */
+export async function enqueueAsyncJobWithOutboxFallback(
+  kind: Exclude<AsyncJobKind, PuzzlerLibraryJobKind>,
+  targetId: string,
+  options: {
+    delaySeconds?: number;
+    payload?: Record<string, unknown>;
+    env?: NodeJS.ProcessEnv;
+  } = {},
+): Promise<"queued" | "unconfigured"> {
+  const env = options.env ?? process.env;
+  const asyncQueueUrl = configuredAsyncJobsQueueUrl(env);
+  if (!asyncQueueUrl) return "unconfigured";
+
+  const clampedDelay = Math.max(0, Math.min(900, Math.ceil(options.delaySeconds ?? 0)));
+  const body = JSON.stringify({
+    schema: "house.async-job.v1",
+    kind,
+    targetId,
+    ...(options.payload ? { payload: options.payload } : {}),
+    requestedAt: new Date().toISOString(),
+  });
+
+  await sendWithRetryOrPersist(
+    { queueUrl: asyncQueueUrl, delaySeconds: clampedDelay, body },
+    "Async job SQS wakeup",
+    { kind, targetId },
+    env,
+    true,
+  );
+  return "queued";
 }
 
 /**

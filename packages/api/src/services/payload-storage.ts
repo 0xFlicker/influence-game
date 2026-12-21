@@ -19,15 +19,32 @@ export interface StoredPayload<T = unknown> {
   readonly __value?: T;
 }
 
+export interface PayloadDownloadOptions {
+  contentType?: string;
+  filename?: string;
+  expiresInSeconds?: number;
+}
+
+export interface PayloadDownloadUrl {
+  url: string;
+  expiresInSeconds: number;
+}
+
 export interface PayloadObjectStore {
   putIfAbsent(key: string, bytes: Uint8Array, contentType: string): Promise<void | boolean>;
   get(key: string): Promise<Uint8Array>;
   head?(key: string): Promise<{ byteLength: number; sha256?: string }>;
   imageDelivery?(ref: StoredPayload, expiresIn?: number, signal?: AbortSignal): Promise<ImageDelivery>;
+  binaryDownloadUrl?(
+    ref: StoredPayload,
+    options: { contentType: string; expiresIn: number },
+  ): Promise<string>;
+  presignDownload?(key: string, options: PayloadDownloadOptions): Promise<PayloadDownloadUrl>;
 }
 
 type ImageDelivery = { contentType: ImageContentType; url?: string };
 export const PORTRAIT_URL_TTL_SECONDS = 120;
+export const AUDIO_DOWNLOAD_URL_TTL_SECONDS = 900;
 
 export class S3PayloadObjectStore implements PayloadObjectStore {
   constructor(private readonly customClient?: ReturnType<typeof objectStorageClient>) {}
@@ -85,6 +102,41 @@ export class S3PayloadObjectStore implements PayloadObjectStore {
       ...object, ResponseCacheControl: "private, no-store",
     }), { expiresIn });
     return { contentType: head.ContentType, url };
+  }
+
+  async binaryDownloadUrl(
+    ref: StoredPayload,
+    options: { contentType: string; expiresIn: number },
+  ): Promise<string> {
+    const { bucket, client } = this.connection();
+    return getSignedUrl(
+      client,
+      new GetObjectCommand({
+        Bucket: bucket,
+        Key: ref.key,
+        ResponseContentType: options.contentType,
+        ResponseCacheControl: "private, no-store",
+      }),
+      { expiresIn: options.expiresIn },
+    );
+  }
+
+  async presignDownload(key: string, options: PayloadDownloadOptions): Promise<PayloadDownloadUrl> {
+    const { bucket, client } = this.connection();
+    const expiresInSeconds = options.expiresInSeconds ?? 120;
+    const safeFilename = options.filename?.replace(/[^a-zA-Z0-9._ -]/g, "_");
+    const url = await getSignedUrl(
+      client,
+      new GetObjectCommand({
+        Bucket: bucket,
+        Key: key,
+        ...(options.contentType ? { ResponseContentType: options.contentType } : {}),
+        ResponseCacheControl: "private, no-store",
+        ...(safeFilename ? { ResponseContentDisposition: `attachment; filename="${safeFilename}"` } : {}),
+      }),
+      { expiresIn: expiresInSeconds },
+    );
+    return { url, expiresInSeconds };
   }
 
   private async open(key: string) {
@@ -168,6 +220,34 @@ export function readImageDelivery(ref: StoredPayload, expiresIn?: number, signal
   assertStoredPayload(ref);
   if (ref.codec !== "binary" || !store.imageDelivery) throw new Error("Expected an image payload with delivery metadata");
   return store.imageDelivery(ref, expiresIn, signal);
+}
+
+/** Sign a short-lived direct download URL for an already-authorized immutable binary payload. */
+export async function signBinaryPayloadDownloadUrl(
+  ref: StoredPayload,
+  options: { contentType: string; expiresIn?: number },
+): Promise<{ url: string; expiresAt: string }> {
+  assertStoredPayload(ref);
+  if (ref.codec !== "binary" || !store.binaryDownloadUrl) {
+    throw new Error("Expected a binary payload with download URL signing");
+  }
+  const expiresIn = options.expiresIn ?? AUDIO_DOWNLOAD_URL_TTL_SECONDS;
+  if (!Number.isSafeInteger(expiresIn) || expiresIn < 1 || expiresIn > 3600) {
+    throw new Error("Invalid binary download URL TTL");
+  }
+  const expiresAt = new Date(Date.now() + expiresIn * 1000).toISOString();
+  const url = await store.binaryDownloadUrl(ref, { contentType: options.contentType, expiresIn });
+  return { url, expiresAt };
+}
+
+/** Sign a short-lived download URL for an already-authorized binary payload when backed by object storage. */
+export async function presignBinaryPayloadDownload(
+  ref: StoredPayload,
+  options: PayloadDownloadOptions,
+): Promise<PayloadDownloadUrl | null> {
+  assertStoredPayload(ref);
+  if (ref.codec !== "binary" || !store.presignDownload) return null;
+  return store.presignDownload(ref.key, options);
 }
 /** Bound independent bucket operations while retaining source order and stopping new batches on failure. */
 export async function mapPayloadBatch<T, R>(items: readonly T[], operation: (item: T) => Promise<R>): Promise<R[]> {

@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
-  assembleProductionCatalog, decodeProductionSelection, productionMomentKey, resolveProductionMomentIds,
+  assembleProductionCatalog, decodeProductionSelection, matchesProductionChapterScope, productionMomentKey, resolveProductionMomentIds,
   selectProductionMoments, validateProductionTags,
-  type ProductionSource,
+  type ProductionMomentChapter, type ProductionSource,
 } from "./index";
 import { werewolfResultsFixture } from "../fixtures/werewolf-results";
 import { projectWerewolfProductionProvenance, projectWerewolfWatch } from "../werewolf/watch";
@@ -185,5 +185,108 @@ describe("stable ProductionMoment catalog", () => {
     const publicWindow = projectWerewolfWatch(events, "mystery", 1, 64);
     expect(JSON.stringify(publicWindow.moments)).not.toContain("eventSequence");
     expect(publicWindow.moments.every(m => Object.keys(m).includes("cursor"))).toBe(true);
+  });
+
+  test("diary room highlight beats use canonical scene/speech/thinking parts and filter cleanly by chapter scope", () => {
+    const r2Diary: ProductionMomentChapter = { unit: "round", index: 2, phase: "DIARY_ROOM", label: "Round 2 · Diary Room" };
+    const catalog = influence([
+      transcript({ transcriptId: "lobby-1", order: order(1), thinking: "Public thought", defaultThinking: true, chapter: { unit: "round", index: 1, phase: "LOBBY", label: "Round 1 · Lobby" } }),
+      transcript({ transcriptId: "diary-q1", order: order(2), presentation: "scene", actorId: undefined, thinking: null, chapter: r2Diary }),
+      transcript({ transcriptId: "diary-a1", order: order(3), presentation: "speech", actorId: "a", thinking: "Diary thought", defaultThinking: true, chapter: r2Diary }),
+    ]);
+    const diaryMoments = catalog.moments.filter(m => m.chapter?.phase === "DIARY_ROOM");
+    expect(diaryMoments).toHaveLength(3);
+    expect(selectProductionMoments(catalog, { mode: "recipe", thinking: false, base: "full", policies: {}, scopes: [{ unit: "round", index: 2, phase: "DIARY_ROOM" }] }).map(m => m.id))
+      .toEqual(diaryMoments.filter(m => m.kind !== "thinking").map(m => m.id));
+    const tags = { [diaryMoments[2]!.id]: { "label.smart": "true" } };
+    expect(selectProductionMoments(catalog, { mode: "recipe", thinking: false, base: "empty", policies: { speech: { mode: "any", labels: ["smart"] } }, scopes: [{ unit: "round", index: 2, phase: "DIARY_ROOM" }] }, tags).map(m => m.id))
+      .toEqual([diaryMoments[2]!.id]);
+  });
+
+  test("compositional and subtractive recipes enforce scopes, excludeLabels, includeIds, excludeIds, and thinking gate", () => {
+    const r1Lobby: ProductionMomentChapter = { unit: "round", index: 1, phase: "LOBBY", label: "Round 1 · Lobby" };
+    const r3Room1: ProductionMomentChapter = { unit: "round", index: 3, phase: "FORMAT_MINGLE", roomId: "1", label: "Round 3 · Mingle · Room 1" };
+    const r3Huddle: ProductionMomentChapter = { unit: "round", index: 3, phase: "FORMAT_MINGLE", huddleSessionId: "hud-ae", label: "Round 3 · Mingle · Night Shift" };
+    const r3Diary: ProductionMomentChapter = { unit: "round", index: 3, phase: "DIARY_ROOM", label: "Round 3 · Diary Room" };
+    const catalog = influence([
+      { kind: "opening", gameKind: "influence", order: order(0), chapter: { unit: "round", index: 0, phase: "OPENING", label: "Opening" } },
+      transcript({ transcriptId: "r1", order: order(1), chapter: r1Lobby, thinking: "R1 thought", defaultThinking: true }),
+      transcript({ transcriptId: "r3-m1", order: order(2), chapter: r3Room1, thinking: "R3 room thought", defaultThinking: true }),
+      transcript({ transcriptId: "r3-h1", order: order(3), chapter: r3Huddle, thinking: null }),
+      transcript({ transcriptId: "r3-d1", order: order(4), presentation: "speech", chapter: r3Diary, thinking: null }),
+    ]);
+    const opening = catalog.moments.find(m => m.kind === "opening")!;
+    const r1Speech = catalog.moments.find(m => m.source.kind === "influence-transcript" && m.source.transcriptId === "r1" && m.kind === "speech")!;
+    const r3Thought = catalog.moments.find(m => m.source.kind === "influence-transcript" && m.source.transcriptId === "r3-m1" && m.kind === "thinking")!;
+    const r3RoomSpeech = catalog.moments.find(m => m.source.kind === "influence-transcript" && m.source.transcriptId === "r3-m1" && m.kind === "speech")!;
+    const r3HuddleSpeech = catalog.moments.find(m => m.source.kind === "influence-transcript" && m.source.transcriptId === "r3-h1" && m.kind === "speech")!;
+    const r3DiaryMoment = catalog.moments.find(m => m.chapter?.phase === "DIARY_ROOM")!;
+    expect(matchesProductionChapterScope(r3HuddleSpeech.chapter, { unit: "round", index: 3, phase: "FORMAT_MINGLE" })).toBe(true);
+    expect(matchesProductionChapterScope(r3HuddleSpeech.chapter, { unit: "round", index: 3, phase: "FORMAT_MINGLE", huddleSessionId: "hud-ae" })).toBe(true);
+    expect(matchesProductionChapterScope(r3RoomSpeech.chapter, { unit: "round", index: 3, phase: "FORMAT_MINGLE", roomId: "1" })).toBe(true);
+    expect(matchesProductionChapterScope(r3RoomSpeech.chapter, { unit: "round", index: 3, phase: "FORMAT_MINGLE", roomId: "2" })).toBe(false);
+    expect(matchesProductionChapterScope(undefined, { unit: "round", index: 3 })).toBe(false);
+
+    const annotations: Record<string, Record<string, string>> = {
+      [r3RoomSpeech.id]: { "label.mistake": "true" },
+      [r3HuddleSpeech.id]: { "label.smart": "true" },
+    };
+    // (a) R3 scope, minus excludeLabels ["mistake"] -> r3Thought, r3HuddleSpeech, r3DiaryMoment.
+    // (b) Union includeIds: [opening, r3RoomSpeech (rescued from excludeLabels!), r1Speech (outside scope!)]
+    // (c) Subtract excludeIds: [r3HuddleSpeech, r1Speech (excludeIds beats includeIds!)]
+    const recipe = decodeProductionSelection({
+      mode: "recipe",
+      thinking: true,
+      base: "full",
+      policies: {},
+      scopes: [{ unit: "round", index: 3 }],
+      excludeLabels: ["mistake"],
+      includeIds: [opening.id, r3RoomSpeech.id, r1Speech.id],
+      excludeIds: [r3HuddleSpeech.id, r1Speech.id],
+    });
+    expect(selectProductionMoments(catalog, recipe, annotations).map(m => m.id)).toEqual([
+      opening.id,
+      r3Thought.id,
+      r3RoomSpeech.id,
+      r3DiaryMoment.id,
+    ]);
+    // thinking: false overrides includeIds containing a thinking moment.
+    const noThinking = decodeProductionSelection({
+      mode: "recipe",
+      thinking: false,
+      base: "empty",
+      policies: {},
+      includeIds: [r3Thought.id, r3DiaryMoment.id],
+    });
+    expect(selectProductionMoments(catalog, noThinking, annotations).map(m => m.id)).toEqual([r3DiaryMoment.id]);
+    // Empty optional arrays are omitted on decode so canonical recipes stay hash-minimal.
+    const minimal = decodeProductionSelection({
+      mode: "recipe",
+      thinking: true,
+      base: "full",
+      policies: {},
+      scopes: [],
+      includeIds: [],
+      excludeIds: [],
+      excludeLabels: [],
+    });
+    expect(minimal).toEqual({ mode: "recipe", thinking: true, base: "full", policies: {} });
+    expect(Object.keys(minimal)).toEqual(["mode", "thinking", "base", "policies"]);
+
+    // Reject malformed recipe extensions and invalid chapter metadata.
+    for (const bad of [
+      { scopes: [{ unit: "cycle", index: 1 }] },
+      { scopes: [{ unit: "round", index: -1 }] },
+      { scopes: [{ unit: "round", index: 1.5 }] },
+      { scopes: [{ unit: "round", index: 1, phase: "" }] },
+      { scopes: [{ unit: "round", index: 1, extra: "no" }] },
+      { includeIds: ["dup", "dup"] },
+      { excludeIds: [""] },
+      { excludeLabels: ["unknown"] },
+      { excludeLabels: ["smart", "smart"] },
+    ]) {
+      expect(() => decodeProductionSelection({ mode: "recipe", thinking: true, base: "full", policies: {}, ...bad })).toThrow();
+    }
+    expect(() => influence([transcript({ chapter: { unit: "round", index: -1, phase: "LOBBY", label: "Bad" } })])).toThrow("chapter");
   });
 });

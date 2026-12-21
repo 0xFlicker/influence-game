@@ -1,8 +1,10 @@
 "use client";
 
 import dynamic from "next/dynamic";
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { AUTH_GENERATION_KEY, useAuth } from "@/hooks/use-auth";
+import { useReplayShare } from "@/components/watch/use-replay-share";
 import { EpisodeLanding } from "@/app/games/episode-landing";
 import { WerewolfEntry } from "./werewolf/werewolf-entry";
 import { GameSiteEntry } from "./game-site-entry";
@@ -44,6 +46,22 @@ export interface HouseGameEntryProps {
 }
 
 export function HouseGameEntry(props: HouseGameEntryProps) {
+  // Capture and freeze the original replay share URL above the account-dependent
+  // identity query so switching accounts (which temporarily renders GameEntryLoading
+  // while re-fetching identity) never rereads an in-player Werewolf history.replaceState URL.
+  const entryShare = useReplayShare(props.mode === "replay");
+  const rawAudience = parseReplayAudience(props.audience);
+  if (props.mode === "replay" && !entryShare.ready) {
+    return <GameEntryLoading />;
+  }
+  const entryScope = `${props.slug}:${props.mode}:${rawAudience === "invalid" ? "" : (rawAudience ?? "")}`;
+  return <HouseGameEntryLoaded key={entryScope} {...props} entryShare={entryShare} />;
+}
+
+function HouseGameEntryLoaded(
+  props: HouseGameEntryProps & { entryShare: ReturnType<typeof useReplayShare> },
+) {
+  const [frozenEntryShare] = useState(() => props.entryShare);
   // Public cards never bootstrap a competition. Resolve the URL with the current
   // House session, including after login, logout or a change of operator grants.
   const { account, authenticated, ready } = useAuth();
@@ -86,7 +104,7 @@ export function HouseGameEntry(props: HouseGameEntryProps) {
       return <GameSiteEntry><p role="alert">Invalid replay link. Choose Mystery or Omniscient from the game page.</p></GameSiteEntry>;
     }
     return <WerewolfEntry slug={identity.slug} audience={audience}
-      replay={props.mode === "replay"} startCursor={cursor} initialGame={props.initialWerewolfLobby} initialMedia={props.initialPostgameMedia} />;
+      replay={props.mode === "replay"} startCursor={cursor} initialGame={props.initialWerewolfLobby} initialMedia={props.initialPostgameMedia} initialEntryShare={frozenEntryShare} />;
   }
 
   if (props.mode === "entry") {

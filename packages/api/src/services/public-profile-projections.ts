@@ -32,7 +32,7 @@ import {
   readPublishedAgentImages,
   resolvePublicArtworkUrl,
 } from "./agent-draft-images.js";
-import { readAgentTransparentBodies } from "./agent-transparent-bodies.js";
+import { readAgentTransparentArtwork } from "./agent-transparent-bodies.js";
 import { publicAccountAwards, publicAgentAwards } from "./awards.js";
 import {
   readHouseParticipation,
@@ -815,10 +815,12 @@ async function buildPublicAgentArtworkSourceWithPointers(
 
   if (!row || isImportedSyntheticPlayer(row.wallet)) return null;
   const profile = row.profile;
-  const transparent = (await readAgentTransparentBodies(db, [profile])).get(agentId) ?? null;
+  const artwork = (await readAgentTransparentArtwork(db, [profile])).get(agentId);
+  const transparent = artwork?.bodyUrl ?? null;
+  const rawPortrait = artwork?.avatarUrl ?? profile.avatarUrl;
   const rawFullBody = transparent ?? profile.fullBodyReferenceUrl;
   const publishedImages = await readPublishedAgentImages(db, [
-    profile.avatarUrl,
+    rawPortrait,
     transparent,
     rawFullBody,
   ]);
@@ -830,7 +832,7 @@ async function buildPublicAgentArtworkSourceWithPointers(
     name: profile.name,
     personaKey: profile.personaKey ?? "",
     contentRevisionId: profile.contentRevisionId,
-    portraitUrl: resolvePublicArtworkUrl(profile.avatarUrl, publishedImages),
+    portraitUrl: resolvePublicArtworkUrl(rawPortrait, publishedImages),
     bodyUrl: resolvePublicArtworkUrl(transparent, publishedImages),
     fullBodyUrl: resolvePublicArtworkUrl(rawFullBody, publishedImages),
   };
@@ -1530,6 +1532,84 @@ export async function backfillPublicAgentArtworkSource(
   });
 }
 
+export async function tryReadPublicPlayerProfileFromStore(
+  store: PublicProjectionStore,
+  identifier: string,
+  gameKind: ParticipationFilter = "all",
+): Promise<
+  | { status: "hit"; envelope: PublicPlayerProfileEnvelope }
+  | { status: "invalid_identifier"; envelope: typeof PUBLIC_PLAYER_NOT_FOUND }
+  | { status: "miss" }
+> {
+  const parsed = parsePublicPlayerIdentifier(identifier);
+  if (!parsed) {
+    return { status: "invalid_identifier", envelope: PUBLIC_PLAYER_NOT_FOUND };
+  }
+  if (store.backend === "disabled") {
+    return { status: "miss" };
+  }
+
+  let cached: PublicPlayerProfileSnapshot | null = null;
+  let defaultSeasonBundle: PublicSeasonBundleSnapshot | null = null;
+  let seasonsIndex: PublicSeasonsIndexSnapshot | null = null;
+
+  if (parsed.kind === "public_id") {
+    const publicId = parsed.value.toLowerCase();
+    [cached, defaultSeasonBundle] = await Promise.all([
+      readStoreJson(
+        store,
+        PROFILE_PROJECTION_KEYS.playerProfileByPublicId(publicId),
+        isPublicPlayerProfileSnapshot,
+      ),
+      readStoreJson(store, SEASONS_DEFAULT_BUNDLE_KEY, isSeasonDefaultBundleSnapshot),
+    ]);
+    if (cached && !defaultSeasonBundle) {
+      seasonsIndex = await readStoreJson(store, SEASONS_INDEX_KEY, isSeasonsIndexSnapshot);
+    }
+  } else {
+    const handleKey = PROFILE_PROJECTION_KEYS.playerHandlePointer(parsed.value);
+    const pointer = await readStoreJson(store, handleKey, isPublicPlayerHandlePointer);
+    if (pointer && pointer.handle === parsed.value) {
+      const [candidate, bundle] = await Promise.all([
+        readStoreJson(
+          store,
+          PROFILE_PROJECTION_KEYS.playerProfileByPublicId(pointer.publicId),
+          isPublicPlayerProfileSnapshot,
+        ),
+        readStoreJson(store, SEASONS_DEFAULT_BUNDLE_KEY, isSeasonDefaultBundleSnapshot),
+      ]);
+      if (candidate && candidate.profile.identity.handle === parsed.value) {
+        cached = candidate;
+        defaultSeasonBundle = bundle;
+        if (!defaultSeasonBundle) {
+          seasonsIndex = await readStoreJson(store, SEASONS_INDEX_KEY, isSeasonsIndexSnapshot);
+        }
+      } else {
+        // Stale pointer (user renamed or became hidden); purge pointer and fall back to DB.
+        await deleteStoreKeyBestEffort(store, handleKey);
+      }
+    }
+  }
+
+  if (!cached) {
+    return { status: "miss" };
+  }
+
+  const resolved = resolvePlayerSnapshotWithSeasonFreshness(
+    cached,
+    defaultSeasonBundle,
+    seasonsIndex,
+  );
+  if (resolved.status !== "hit") {
+    return { status: "miss" };
+  }
+
+  return {
+    status: "hit",
+    envelope: projectPlayerEnvelope(resolved.snapshot, gameKind),
+  };
+}
+
 export async function readPublicPlayerProfileSnapshot(
   db: DrizzleDB,
   identifier: string,
@@ -1538,7 +1618,8 @@ export async function readPublicPlayerProfileSnapshot(
 ): Promise<ProjectionReadResult<PublicPlayerProfileEnvelope>> {
   const { store } = options;
   const parsed = parsePublicPlayerIdentifier(identifier);
-  if (!parsed) {
+  const storeRead = await tryReadPublicPlayerProfileFromStore(store, identifier, gameKind);
+  if (storeRead.status === "invalid_identifier" || !parsed) {
     const body = JSON.stringify(PUBLIC_PLAYER_NOT_FOUND);
     return {
       data: PUBLIC_PLAYER_NOT_FOUND,
@@ -1549,69 +1630,16 @@ export async function readPublicPlayerProfileSnapshot(
       cacheablePublic: false,
     };
   }
-
-  let cached: PublicPlayerProfileSnapshot | null = null;
-  let defaultSeasonBundle: PublicSeasonBundleSnapshot | null = null;
-  let seasonsIndex: PublicSeasonsIndexSnapshot | null = null;
-
-  if (store.backend !== "disabled") {
-    if (parsed.kind === "public_id") {
-      const publicId = parsed.value.toLowerCase();
-      [cached, defaultSeasonBundle] = await Promise.all([
-        readStoreJson(
-          store,
-          PROFILE_PROJECTION_KEYS.playerProfileByPublicId(publicId),
-          isPublicPlayerProfileSnapshot,
-        ),
-        readStoreJson(store, SEASONS_DEFAULT_BUNDLE_KEY, isSeasonDefaultBundleSnapshot),
-      ]);
-      if (cached && !defaultSeasonBundle) {
-        seasonsIndex = await readStoreJson(store, SEASONS_INDEX_KEY, isSeasonsIndexSnapshot);
-      }
-    } else {
-      const handleKey = PROFILE_PROJECTION_KEYS.playerHandlePointer(parsed.value);
-      const pointer = await readStoreJson(store, handleKey, isPublicPlayerHandlePointer);
-      if (pointer && pointer.handle === parsed.value) {
-        const [candidate, bundle] = await Promise.all([
-          readStoreJson(
-            store,
-            PROFILE_PROJECTION_KEYS.playerProfileByPublicId(pointer.publicId),
-            isPublicPlayerProfileSnapshot,
-          ),
-          readStoreJson(store, SEASONS_DEFAULT_BUNDLE_KEY, isSeasonDefaultBundleSnapshot),
-        ]);
-        if (candidate && candidate.profile.identity.handle === parsed.value) {
-          cached = candidate;
-          defaultSeasonBundle = bundle;
-          if (!defaultSeasonBundle) {
-            seasonsIndex = await readStoreJson(store, SEASONS_INDEX_KEY, isSeasonsIndexSnapshot);
-          }
-        } else {
-          // Stale pointer (user renamed or became hidden); purge pointer and fall back to DB.
-          await deleteStoreKeyBestEffort(store, handleKey);
-        }
-      }
-    }
-  }
-
-  if (cached) {
-    const resolved = resolvePlayerSnapshotWithSeasonFreshness(
-      cached,
-      defaultSeasonBundle,
-      seasonsIndex,
-    );
-    if (resolved.status === "hit") {
-      const envelope = projectPlayerEnvelope(resolved.snapshot, gameKind);
-      const body = JSON.stringify(envelope);
-      return {
-        data: envelope,
-        body,
-        etag: computeEtag(body),
-        source: "hit",
-        dbState: "bypassed",
-        cacheablePublic: false,
-      };
-    }
+  if (storeRead.status === "hit") {
+    const body = JSON.stringify(storeRead.envelope);
+    return {
+      data: storeRead.envelope,
+      body,
+      etag: computeEtag(body),
+      source: "hit",
+      dbState: "bypassed",
+      cacheablePublic: false,
+    };
   }
 
   const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";

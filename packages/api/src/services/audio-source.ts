@@ -3,12 +3,19 @@ import {productionMomentContent} from "./production-moment-content.js";
 import { providerAcceptedDecisionId } from "@influence/engine";
 import {werewolfHouseSpeech, werewolfNightHouseSpeech} from "@influence/engine/werewolf/house-speech";
 import { and, eq, isNotNull, lte, or, sql } from "drizzle-orm";
-import { compileAudioDelivery, type AudioDeliveryContext } from "@influence/engine/audio-delivery";
+import {
+  buildAudioClipRecipe,
+  compileAudioDelivery,
+  type AudioClipDirection,
+  type AudioDeliveryContext,
+  type NormalizedAudioClipDirection,
+} from "@influence/engine/audio-delivery";
 import type { VoiceAssignment } from "@influence/engine/voice-catalog";
 import type { ProductionAudience } from "@influence/engine/production-moments";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { buildInfluenceProductionSourceSnapshot } from "./influence-production-source.js";
 import { buildWerewolfProductionSourceSnapshot } from "./werewolf-production-source.js";
+import { buildPuzzlerProductionSourceSnapshot, puzzlerMomentContent, puzzlerNarratorText } from "./puzzler/production-source.js";
 import { mapPayloadBatch, readJson } from "./payload-storage.js";
 import { sha256StableJson } from "./stable-hash.js";
 
@@ -39,9 +46,14 @@ export interface AudioClipRecipe extends AudioSourceLine {
   codec: "mp3";
   sampleRate: 44100;
   bitRate: 192000;
+  direction?: NormalizedAudioClipDirection;
 }
-export function audioRecipe(line: AudioSourceLine, voice: VoiceAssignment): AudioClipRecipe {
-  return { ...line, version: 1, voice, codec: "mp3", sampleRate: 44100, bitRate: 192000 };
+export function audioRecipe(
+  line: AudioSourceLine,
+  voice: VoiceAssignment,
+  direction?: AudioClipDirection,
+): AudioClipRecipe {
+  return buildAudioClipRecipe(line, voice, direction);
 }
 export function audioSourceHash(line: AudioSourceLine) {
   return sha256StableJson({ momentId: line.momentId, text: line.text, speakerId: line.speakerId });
@@ -56,7 +68,94 @@ export async function readAudioSource(db: DrizzleDB | Parameters<Parameters<Driz
   // export field and does not change historical source or recipe hashes.
   const decisionByMoment = new Map<string, string>();
   let throughEventSequence: number;
-  if (game.kind === "werewolf") {
+  if (game.kind === "puzzler") {
+    const combined = await buildPuzzlerProductionSourceSnapshot(
+      db,
+      gameId,
+      { audience: "omniscient", thinking: true, allowMaterialize: true },
+      live,
+    );
+    const publicSource = await buildPuzzlerProductionSourceSnapshot(
+      db,
+      gameId,
+      { audience: "public", thinking: false, allowMaterialize: true },
+      live,
+    );
+    const combinedMomentsById = new Map(combined.puzzlerSource.moments.map((moment) => [moment.id, moment]));
+    const publicMomentsById = new Map(publicSource.puzzlerSource.moments.map((moment) => [moment.id, moment]));
+    const seatNames = new Map(combined.puzzlerSource.seats.map((seat) => [seat.id, seat.name]));
+    throughEventSequence = combined.snapshot.throughEventSequence;
+
+    for (const moment of combined.catalog.moments) {
+      if (moment.source.kind !== "puzzler-moment") continue;
+      const sceneMoment = combinedMomentsById.get(moment.source.momentId);
+      if (!sceneMoment) continue;
+      const publicSceneMoment = publicMomentsById.get(moment.source.momentId);
+      const eventSequence = moment.source.eventSequence;
+
+      if (moment.kind === "thinking") {
+        const { text, speakerId } = puzzlerMomentContent(combined, moment);
+        if (!text?.trim() || !speakerId) continue;
+        lines.push({
+          momentId: moment.id,
+          speakerId,
+          text,
+          synthesisText: compileAudioDelivery(text, "thinking").synthesisText,
+          context: "thinking",
+          eventSequence,
+          audiences: ["omniscient"],
+        });
+        continue;
+      }
+
+      if (moment.kind === "speech") {
+        const { text, speakerId } = puzzlerMomentContent(combined, moment);
+        if (!text?.trim() || !speakerId) continue;
+        const publicSpeech = publicSceneMoment?.speech?.text.trim() ?? null;
+        const audiences: ProductionAudience[] =
+          publicSpeech === text ? ["public", "omniscient"] : ["omniscient"];
+        lines.push({
+          momentId: moment.id,
+          speakerId,
+          text,
+          synthesisText: compileAudioDelivery(text, "speech").synthesisText,
+          context: "speech",
+          eventSequence,
+          audiences,
+        });
+        continue;
+      }
+
+      // House narrator lines for rules, play summaries, and results announcements.
+      const { text } = puzzlerMomentContent(combined, moment);
+      if (!text?.trim()) continue;
+      const publicText = publicSceneMoment ? puzzlerNarratorText(publicSceneMoment, seatNames) : null;
+      const baseLine: AudioSourceLine = {
+        momentId: moment.id,
+        speakerId: null,
+        text,
+        synthesisText: compileAudioDelivery(text, "speech").synthesisText,
+        context: "speech",
+        eventSequence,
+        audiences: ["omniscient"],
+      };
+      if (publicText && publicText.trim()) {
+        if (publicText === text) {
+          baseLine.audiences.unshift("public");
+        } else {
+          lines.push({
+            ...baseLine,
+            momentId: `${moment.id}:public`,
+            productionMomentId: moment.id,
+            text: publicText,
+            synthesisText: compileAudioDelivery(publicText, "speech").synthesisText,
+            audiences: ["public"],
+          });
+        }
+      }
+      lines.push(baseLine);
+    }
+  } else if (game.kind === "werewolf") {
     const events = await db.select({event:schema.werewolfEvents.event}).from(schema.werewolfEvents).where(eq(schema.werewolfEvents.gameId,gameId)).orderBy(schema.werewolfEvents.sequence);
     const source = await buildWerewolfProductionSourceSnapshot(db, gameId, { audience: "omniscient", thinking: true }, live);
     const mystery = await buildWerewolfProductionSourceSnapshot(db, gameId, { audience: "mystery", thinking: false }, live);
@@ -137,7 +236,7 @@ export async function readAudioSource(db: DrizzleDB | Parameters<Parameters<Driz
       }
       const {text, recordingText} = productionMomentContent(source, moment);
       if (!text?.trim()) continue;
-      const context = moment.kind === "thinking" ? "thinking" : "speech";
+      const context: AudioDeliveryContext = moment.kind === "thinking" ? "thinking" : "speech";
       const decisionMessage = message?.acceptedBallot ? source.messages.find(row => row.round === message!.round && row.phase === message!.phase
         && row.decisionSpeech && row.decisionSpeech.actorId === message!.acceptedBallot!.voterId && row.decisionSpeech.receiptEntrySequence === message!.entrySequence) : message;
       const decisionId = decisionMessage ? transcriptDecisions.get(Number(decisionMessage.id)) : undefined;

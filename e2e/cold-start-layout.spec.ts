@@ -426,3 +426,225 @@ for (const viewport of VIEWPORTS) {
     expect(pageErrors).toEqual([]);
   });
 }
+
+test.describe("auth modal and onboarding signup gate layout", () => {
+  let authJsBundle = "";
+  let authModuleCss = "";
+  let authTailwindCss = "";
+
+  test.beforeAll(() => {
+    const dir = mkdtempSync(join(tmpdir(), "auth-modal-layout-"));
+    try {
+      execFileSync(
+        "bun",
+        [
+          "build",
+          "packages/web/src/__tests__/fixtures/auth-modal-layout-browser.tsx",
+          "--target=browser",
+          "--external",
+          "*.webp",
+          "--external",
+          "*.png",
+          "--external",
+          "*.jpg",
+          "--define",
+          "process.env={}",
+          "--outdir",
+          dir,
+        ],
+        { stdio: "pipe" },
+      );
+      execFileSync(
+        "bunx",
+        [
+          "tailwindcss",
+          "-c",
+          "tailwind.config.ts",
+          "-i",
+          "src/app/globals.css",
+          "-o",
+          join(dir, "tailwind.css"),
+        ],
+        { cwd: "packages/web", stdio: "pipe" },
+      );
+      authJsBundle = readFileSync(join(dir, "auth-modal-layout-browser.js"), "utf8");
+      const moduleCssPath = join(dir, "auth-modal-layout-browser.css");
+      authModuleCss = existsSync(moduleCssPath) ? readFileSync(moduleCssPath, "utf8") : "";
+      authTailwindCss = readFileSync(join(dir, "tailwind.css"), "utf8");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  async function mountAuthFixture(page: Page) {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (error) => pageErrors.push(error.message));
+    const hallImage = readFileSync("packages/web/public/agent-creation-hall.webp");
+    const onboardingBg = readFileSync("packages/web/public/onboarding/hall-stage-bg.webp");
+    const logoImg = readFileSync("packages/web/public/logo.png");
+    await page.route("http://localhost:3001/**", async (route) => {
+      const url = new URL(route.request().url());
+      if (url.pathname === "/fixture.js") {
+        await route.fulfill({ contentType: "text/javascript; charset=utf-8", body: authJsBundle });
+        return;
+      }
+      if (url.pathname === "/tailwind.css") {
+        await route.fulfill({ contentType: "text/css; charset=utf-8", body: authTailwindCss });
+        return;
+      }
+      if (url.pathname === "/modules.css") {
+        await route.fulfill({ contentType: "text/css; charset=utf-8", body: authModuleCss });
+        return;
+      }
+      if (url.pathname === "/agent-creation-hall.webp") {
+        await route.fulfill({ contentType: "image/webp", body: hallImage });
+        return;
+      }
+      if (url.pathname === "/onboarding/hall-stage-bg.webp") {
+        await route.fulfill({ contentType: "image/webp", body: onboardingBg });
+        return;
+      }
+      if (url.pathname === "/logo.png") {
+        await route.fulfill({ contentType: "image/png", body: logoImg });
+        return;
+      }
+      if (url.pathname === "/api/auth/signup-availability") {
+        await route.fulfill({ json: { available: true, rate: 25, nextAvailableAt: null } });
+        return;
+      }
+      await route.fulfill({
+        contentType: "text/html; charset=utf-8",
+        body: `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="stylesheet" href="/tailwind.css" />
+    <link rel="stylesheet" href="/modules.css" />
+  </head>
+  <body class="bg-[#050508] text-[#e8e8f0]">
+    <div id="root"></div>
+    <script type="module" src="/fixture.js"></script>
+  </body>
+</html>`,
+      });
+    });
+    return pageErrors;
+  }
+
+  const AUTH_VIEWPORTS = [
+    { name: "mobile-360x740", width: 360, height: 740 },
+    { name: "mobile-390x844", width: 390, height: 844 },
+    { name: "tablet-768x1024", width: 768, height: 1024 },
+    { name: "desktop-1280x720", width: 1280, height: 720 },
+    { name: "desktop-1440x900", width: 1440, height: 900 },
+  ] as const;
+
+  for (const viewport of AUTH_VIEWPORTS) {
+    test(`auth modal keeps fixed height and swaps activity strip for Turnstile without scrolling (${viewport.name})`, async ({ page }, testInfo) => {
+      await page.setViewportSize({ width: viewport.width, height: viewport.height });
+      const pageErrors = await mountAuthFixture(page);
+
+      await page.goto("http://localhost:3001/?mode=modal-signin");
+      const dialog = page.getByRole("dialog", { name: "Influence authentication" });
+      await expect(dialog).toBeVisible();
+      const signInRect = await getRect(dialog);
+      const tabRect = await getRect(dialog.getByRole("tab", { name: "Create account" }));
+      await page.screenshot({ path: testInfo.outputPath(`signin-${viewport.name}.png`) });
+
+      await dialog.getByRole("tab", { name: "Create account" }).click();
+      await expect(dialog.getByRole("checkbox")).toBeVisible();
+      const createIdleRect = await getRect(dialog);
+      const createTabRect = await getRect(dialog.getByRole("tab", { name: "Create account" }));
+      expect(Math.abs(createIdleRect.height - signInRect.height)).toBeLessThanOrEqual(1);
+      expect(Math.abs(createIdleRect.y - signInRect.y)).toBeLessThanOrEqual(1);
+      expect(Math.abs(createTabRect.y - tabRect.y)).toBeLessThanOrEqual(1);
+
+      await dialog.getByLabel("Email").fill("player@thehouse.game");
+      await dialog.getByLabel("Password").fill("super-secret-pass");
+      await dialog.getByRole("checkbox").check();
+      await dialog.getByRole("button", { name: "Create account" }).click();
+
+      const activity = dialog.getByTestId("house-action-wake-status");
+      await expect(activity).toBeVisible();
+      const createBusyRect = await getRect(dialog);
+      expect(Math.abs(createBusyRect.height - signInRect.height)).toBeLessThanOrEqual(1);
+      await page.screenshot({ path: testInfo.outputPath(`create-busy-${viewport.name}.png`) });
+
+      await page.evaluate(() => {
+        (window as Window & { __authLayoutFixture?: { markWaking: () => void } }).__authLayoutFixture?.markWaking();
+      });
+      await expect(activity).toHaveAttribute("data-wait-stage", "waking");
+      const createWakingRect = await getRect(dialog);
+      expect(Math.abs(createWakingRect.height - signInRect.height)).toBeLessThanOrEqual(1);
+      if (viewport.name === "desktop-1280x720") {
+        await page.screenshot({ path: testInfo.outputPath(`create-waking-${viewport.name}.png`) });
+      }
+      await page.evaluate(() => {
+        (window as Window & { __authLayoutFixture?: { resetWake: () => void } }).__authLayoutFixture?.resetWake();
+      });
+
+      await page.evaluate(() => {
+        (window as Window & { __authLayoutFixture?: { mountFakeTurnstile: () => void } }).__authLayoutFixture?.mountFakeTurnstile();
+      });
+      await expect(dialog.getByTestId("auth-status-dock")).toHaveAttribute("data-captcha-visible", "true");
+      await expect(dialog.getByTestId("house-action-wake-status")).toHaveCount(0);
+
+      const createTurnstileRect = await getRect(dialog);
+      const turnstileRect = await getRect(dialog.locator("#clerk-captcha"));
+      const privyRect = await getRect(dialog.getByRole("button", { name: "Continue with Privy" }));
+      const bodyScroll = await dialog.evaluate((el) => {
+        const body = el.querySelector(".house-scrollbar");
+        return body ? { scrollHeight: body.scrollHeight, clientHeight: body.clientHeight } : null;
+      });
+      await page.screenshot({ path: testInfo.outputPath(`create-turnstile-${viewport.name}.png`) });
+
+      expect(Math.abs(createTurnstileRect.height - signInRect.height)).toBeLessThanOrEqual(1);
+      expect(turnstileRect.y).toBeGreaterThanOrEqual(privyRect.bottom - 1);
+      expect(turnstileRect.bottom).toBeLessThanOrEqual(createTurnstileRect.bottom + 1);
+      expect(turnstileRect.bottom).toBeLessThanOrEqual(viewport.height);
+      expect(turnstileRect.right).toBeLessThanOrEqual(createTurnstileRect.right + 1);
+      if (bodyScroll) {
+        expect(bodyScroll.scrollHeight - bodyScroll.clientHeight).toBeLessThanOrEqual(2);
+      }
+
+      const overflow = await page.evaluate(
+        () => document.documentElement.scrollWidth - window.innerWidth,
+      );
+      expect(overflow).toBeLessThanOrEqual(0);
+      expect(pageErrors).toEqual([]);
+    });
+
+    test(`onboarding signup gate keeps Turnstile visible above the fold (${viewport.name})`, async ({ page }, testInfo) => {
+      await page.setViewportSize({ width: viewport.width, height: viewport.height });
+      const pageErrors = await mountAuthFixture(page);
+
+      await page.goto("http://localhost:3001/?mode=onboarding");
+      await expect(page.getByRole("checkbox")).toBeVisible();
+      await page.getByLabel("Email").fill("vesper@thehouse.game");
+      await page.getByLabel("Password").fill("super-secret-pass");
+      await page.getByRole("checkbox").check();
+      await page.getByRole("button", { name: "Create account" }).click();
+      await page.evaluate(() => {
+        (window as Window & { __authLayoutFixture?: { mountFakeTurnstile: () => void } }).__authLayoutFixture?.mountFakeTurnstile();
+      });
+      await expect(page.getByTestId("auth-status-dock")).toHaveAttribute("data-captcha-visible", "true");
+      await expect(page.getByTestId("house-action-wake-status")).toHaveCount(0);
+
+      const turnstileRect = await getRect(page.locator("#clerk-captcha"));
+      await page.screenshot({ path: testInfo.outputPath(`onboarding-turnstile-${viewport.name}.png`) });
+
+      expect(turnstileRect.y).toBeGreaterThanOrEqual(0);
+      expect(turnstileRect.right).toBeLessThanOrEqual(viewport.width);
+      if (viewport.height >= 740) {
+        expect(turnstileRect.bottom).toBeLessThanOrEqual(viewport.height);
+      }
+
+      const overflow = await page.evaluate(
+        () => document.documentElement.scrollWidth - window.innerWidth,
+      );
+      expect(overflow).toBeLessThanOrEqual(0);
+      expect(pageErrors).toEqual([]);
+    });
+  }
+});

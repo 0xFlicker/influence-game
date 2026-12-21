@@ -1,4 +1,5 @@
 import type { CompetitionBackgroundId } from "@influence/engine/competitions/backgrounds";
+import type { CompetitionMediaAsset } from "@influence/engine/competitions/manifest";
 import { nativeCompetitionSchema } from "@influence/engine/competitions/provider-schema";
 import type { OutcomeRequirement } from "@influence/engine/competitions/result";
 import { canonicalDigest, objectSchema, validateValue } from "@influence/engine/competitions/schemas";
@@ -16,6 +17,20 @@ export interface AuthorBrief {
   backgroundId: CompetitionBackgroundId;
 }
 export type SourceDraft = Pick<PortablePackage, "entries" | "sourceFiles">;
+
+/** Canonical content digest of a draft, invariant to entry key order and sourceFiles array order. */
+export function canonicalDraftDigest(draft: SourceDraft): string {
+  return canonicalDigest({
+    entries: {
+      rules: draft.entries.rules,
+      context: draft.entries.context,
+      presentation: draft.entries.presentation,
+    },
+    sourceFiles: [...draft.sourceFiles]
+      .map(file => ({ path: file.path, content: file.content }))
+      .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)),
+  });
+}
 export interface AuthorTask {
   phase: "design" | "audit";
   system: string;
@@ -90,11 +105,19 @@ export function decodeDraft(value: unknown): SourceDraft {
 
 /** The worker owns the manifest, sealed checks and dependency lock, even on repairs. */
 export async function packAuthorDraft(root: string, slug: string, brief: AuthorBrief, design: CompetitionDesign,
-  audit: CompetitionDesignAudit, draft: SourceDraft): Promise<Uint8Array> {
+  audit: CompetitionDesignAudit, draft: SourceDraft,
+  roomAssets?: readonly { asset: CompetitionMediaAsset; bytes: Uint8Array }[]): Promise<Uint8Array> {
   const { examples, fixtures } = decodeAudit(design, audit);
   const { entries, sourceFiles } = decodeDraft(draft);
   const [example, ...additionalExamples] = examples.map(({ description, expected }) => ({ description, expected }));
   const json = (value: object) => Buffer.from(JSON.stringify(value, null, 2) + "\n");
+  const roomEntries: Record<string, Uint8Array> = {};
+  if (roomAssets && roomAssets.length > 0) {
+    roomEntries["assets/rooms.json"] = json({ version: 1, assets: roomAssets.map(item => item.asset) });
+    for (const item of roomAssets) {
+      roomEntries[item.asset.path] = item.bytes;
+    }
+  }
   return packSourceFiles(root, slug, {
     "brief.md": Buffer.from(brief.brief),
     "catalog.json": json({ seatCount: brief.seatCount, outcome: brief.outcome, backgroundId: brief.backgroundId, example, additionalExamples }),
@@ -102,5 +125,6 @@ export async function packAuthorDraft(root: string, slug: string, brief: AuthorB
     "fixtures.json": json(fixtures),
     "package.json": json({ version: 1, entries }),
     ...Object.fromEntries(sourceFiles.map(({ path, content }) => ["source/" + path, Buffer.from(content)])),
+    ...roomEntries,
   });
 }

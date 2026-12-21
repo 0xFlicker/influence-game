@@ -5,7 +5,7 @@ import { and, desc, eq, inArray, isNull, ne, notExists, or, sql } from "drizzle-
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import { ordinaryGameFilter } from "./game-visibility.js";
-import { eligibleAgentContent, hasFullBodyAgentArt } from "./agent-content-eligibility.js";
+import { eligibleAgentContent, hasFullBodyAgentArt, hasUncroppedFullBodyAvatar } from "./agent-content-eligibility.js";
 import type { GameStatus, TrackType } from "../db/schema.js";
 import { modelLabelFromConfig } from "../lib/model-label.js";
 import {
@@ -49,7 +49,8 @@ export type QueueEnrollmentErrorCode =
   | "queue_full"
   | "owner_seat_limit"
   | "game_not_joinable"
-  | "full_body_required";
+  | "full_body_required"
+  | "portrait_crop_required";
 
 export class QueueEnrollmentError extends Error {
   constructor(
@@ -418,6 +419,9 @@ async function joinDailyFreeQueue(
     if (!hasFullBodyAgentArt(profile)) {
       throw new QueueEnrollmentError("full_body_required", "Add a full-body image to this agent before entering Daily Free.", 409);
     }
+    if (hasUncroppedFullBodyAvatar(profile)) {
+      throw new QueueEnrollmentError("portrait_crop_required", "Confirm a headshot portrait crop for this agent before entering Daily Free.", 409);
+    }
     if (existing) {
       const updated = (await tx.update(schema.freeGameQueue).set({ agentProfileId: agentId })
         .where(eq(schema.freeGameQueue.id, existing.id)).returning())[0]!;
@@ -639,9 +643,15 @@ async function requireOwnedDailyFreeAgent(
   tx: DrizzleTransaction,
   userId: string,
   agentId: string,
-): Promise<{ id: string; fullBodyReferenceUrl: string | null }> {
+): Promise<Pick<typeof schema.agentProfiles.$inferSelect, "id" | "fullBodyReferenceUrl" | "avatarUrl" | "portraitCrop" | "headPosition">> {
   await tx.execute(sql`SELECT id FROM agent_profiles WHERE id = ${agentId} AND user_id = ${userId} FOR UPDATE`);
-  const profile = await tx.select({ id: schema.agentProfiles.id, fullBodyReferenceUrl: schema.agentProfiles.fullBodyReferenceUrl })
+  const profile = await tx.select({
+    id: schema.agentProfiles.id,
+    fullBodyReferenceUrl: schema.agentProfiles.fullBodyReferenceUrl,
+    avatarUrl: schema.agentProfiles.avatarUrl,
+    portraitCrop: schema.agentProfiles.portraitCrop,
+    headPosition: schema.agentProfiles.headPosition,
+  })
     .from(schema.agentProfiles)
     .where(and(
       eq(schema.agentProfiles.id, agentId),
@@ -746,8 +756,8 @@ function mapOpenGameProjectionError(
   if (error.reason === "capacity") {
     return new QueueEnrollmentError("queue_full", "Open game is full.", 409, error.details);
   }
-  if (error.reason === "full_body_required") {
-    return new QueueEnrollmentError("full_body_required", error.message, 409);
+  if (error.reason === "full_body_required" || error.reason === "portrait_crop_required") {
+    return new QueueEnrollmentError(error.reason, error.message, 409);
   }
   if (error.reason === "owner_seat_limit") {
     return new QueueEnrollmentError("owner_seat_limit", error.message, 403);

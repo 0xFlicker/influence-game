@@ -49,15 +49,21 @@ export function statusPillClass(status: unknown): string {
     case "ready":
     case "succeeded":
     case "active":
+    case "available":
+    case "published":
       return "pill pill-success";
     case "in_progress":
     case "running":
     case "queued":
     case "rendering":
+    case "verifying":
       return "pill pill-info";
     case "suspended":
     case "paused":
     case "waiting":
+    case "missing":
+    case "unpublished":
+    case "needs_reconciliation":
       return "pill pill-warning";
     case "cancelled":
     case "failed":
@@ -68,10 +74,14 @@ export function statusPillClass(status: unknown): string {
   }
 }
 
+const SAFE_RASTER_DATA_URL_RE = /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
+
 export function resolveSafeImageUrl(url: unknown, webOrigin = "https://thehouse.game"): string | undefined {
   if (typeof url !== "string" || !url.trim()) return undefined;
-  if (url.startsWith("https://") || url.startsWith("http://")) return url;
-  if (url.startsWith("/")) return `${webOrigin.replace(/\/+$/, "")}${url}`;
+  const trimmed = url.trim();
+  if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) return trimmed;
+  if (trimmed.startsWith("/")) return `${webOrigin.replace(/\/+$/, "")}${trimmed}`;
+  if (SAFE_RASTER_DATA_URL_RE.test(trimmed)) return trimmed;
   return undefined;
 }
 
@@ -95,6 +105,7 @@ export function extractErrorMessage(structured: unknown, fallbackText?: string):
       "entry_too_large",
       "conflict",
       "admission_closed",
+      "rejected",
     ].includes(status)
   ) {
     return asString(rec.message) ?? `Status: ${status}`;
@@ -184,6 +195,7 @@ export function detectExplorerView(structured: unknown): ExplorerViewKind {
     Array.isArray(rec.scenes)
     || (asRecord(rec.scene) && Array.isArray(rec.versions))
     || (Array.isArray(rec.items) && "gameId" in rec && "total" in rec)
+    || ("gameId" in rec && asRecord(rec.receipt) !== null)
   ) {
     return "producer_scenes";
   }

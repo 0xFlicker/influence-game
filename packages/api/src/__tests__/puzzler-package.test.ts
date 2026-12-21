@@ -187,7 +187,7 @@ async function verifyWorkerLimits(db: Awaited<ReturnType<typeof setupTestDB>>, u
     expect(calls).toBe(2);
     const matches = schema.puzzlerMatches;
     const [paused] = await db.select().from(matches).where(eq(matches.gameId, uncapped));
-    expect(paused?.failure).toContain("60 minutes");
+    expect(paused?.failure).toContain("360 minutes");
     const costs = await db.select().from(schema.gameCostRollups).where(eq(schema.gameCostRollups.gameId, uncapped));
     expect(costs.find(row => row.rollupScope === "game")?.estimatedCostMicrousd).toBeGreaterThan(0);
     await expect(runSingleGameWorker(capped, { db })).rejects.toThrow("budget is exhausted");

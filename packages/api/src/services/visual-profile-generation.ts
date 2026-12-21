@@ -7,6 +7,7 @@ import { AGENT_PROFILE_LIMITS } from "@influence/engine/agent-profile-contract";
 import { portraitCropFromHead, portraitCropPixels, portraitHeadRectangle, validHeadRectangle, type CharacterHeadPosition, type PortraitCrop } from "@influence/engine/character-portrait";
 import type { DrizzleDB } from "../db/index.js";
 import { readVisualProfileImage } from "./visual-game-assets.js";
+import { isOpenAIAuthConfigured } from "@influence/engine/aws-oidc-auth";
 import { localizeOwnedVisualReference, renderOwnedVisualReference } from "./visual-render-journal.js";
 
 /** Crop original pixels without a second image generation or another allowance charge. */
@@ -27,7 +28,24 @@ export async function exportCharacterPortrait(crop: PortraitCrop, access: {db:Dr
 }
 
 /** One full-body generation, followed by observed head localization and a pixel crop. All output remains draft-only. */
-export async function generateVisualProfileReference(db: DrizzleDB, userId: string, args: Record<string, unknown>, activity?: { signal: AbortSignal; beforeDispatch?:VisualBoundaryGuard; onStep: (stage: string) => Promise<void>; imageModel?: VisualImageModelId; fallback?: Partial<VisualFallbackConfig> }) {
+export async function generateVisualProfileReference(
+  db: DrizzleDB,
+  userId: string,
+  args: Record<string, unknown>,
+  activity?: {
+    signal: AbortSignal;
+    beforeDispatch?: VisualBoundaryGuard;
+    onStep: (stage: string) => Promise<void>;
+    onFullBodyReady?: (preview: {
+      requestId: string;
+      fullBodyReferenceUrl: string;
+      width: number;
+      height: number;
+    }) => Promise<void>;
+    imageModel?: VisualImageModelId;
+    fallback?: Partial<VisualFallbackConfig>;
+  },
+) {
   const { requestId, name, personaKey, avatarUrl, performanceInstructions, operation } = args;
   const visualDesign = args.visualDesign ?? "";
   const fullBodyReferenceUrl = args.fullBodyReferenceUrl ?? null;
@@ -40,8 +58,9 @@ export async function generateVisualProfileReference(db: DrizzleDB, userId: stri
     || (avatarUrl !== null && typeof avatarUrl !== "string")) throw new Error("A request UUID and valid character fields are required");
   const sourceUrl = fullBodyReferenceUrl || avatarUrl;
   const reference = sourceUrl ? await sharp(await readVisualProfileImage(sourceUrl, { name, personaKey }, {db,userId})).rotate().png().toBuffer() : null;
+  const fastCreate = operation === "create";
   await activity?.onStep("image");
-  const result = await renderOwnedVisualReference(db, { userId, requestId, waitForBackground: false, signal: activity?.signal, beforeDispatch:activity?.beforeDispatch, fallback: activity?.fallback, onRemoval: () => activity?.onStep("background") ?? Promise.resolve(), request: { operation: operation as "create" | "edit", background: "transparent", width: 1024, height: 1536, references: reference ? [reference] : [], ...(activity?.imageModel ? { imageModel: activity.imageModel } : {}),
+  const result = await renderOwnedVisualReference(db, { userId, requestId, waitForBackground: false, signal: activity?.signal, beforeDispatch:activity?.beforeDispatch, fallback: activity?.fallback, onRemoval: () => activity?.onStep("background") ?? Promise.resolve(), request: { operation: operation as "create" | "edit", background: "transparent", width: 1024, height: 1536, references: reference ? [reference] : [], ...(activity?.imageModel ? { imageModel: activity.imageModel } : {}), imageSize: "1K" as const, ...(fastCreate ? { thinkingLevel: "minimal" as const } : {}),
     prompt: `Create a photorealistic full-body character reference for the adult Influence contestant ${name}. ${operation === "edit" ? "Preserve the reference character's species or object form, face and distinguishing features." : "Design a unique character from the supplied visual design, honoring any non-human or anthropomorphic form instead of defaulting to a human."} Exactly one character. Show the entire character and feet when applicable, with defining features unobscured and facing toward camera in a natural neutral pose. Use a distinct reproducible silhouette and colors, transparent background with real alpha, no scenery or floor. No text, panels, additional characters or headshot inset. Visual design: ${visualDesign || personaKey}. Performance direction: ${performanceInstructions}`,
   } });
   await activity?.onStep("portrait");
@@ -50,10 +69,11 @@ export async function generateVisualProfileReference(db: DrizzleDB, userId: stri
   const { width, height } = await sharp(bytes).metadata();
   if (!width || !height) throw new Error("Generated image dimensions are unavailable");
   const base = { requestId, fullBodyReferenceUrl: stored.publicUrl, width, height };
+  await activity?.onFullBodyReady?.(base);
   let headSuggestion: CharacterHeadPosition | null = null;
   try {
-    if (!process.env.OPENAI_API_KEY) throw new Error("Portrait localization is not configured");
-    const localization = await localizeOwnedVisualReference(db, { userId, requestId, scene: bytes, apiKey: process.env.OPENAI_API_KEY });
+    if (!isOpenAIAuthConfigured()) throw new Error("Portrait localization is not configured");
+    const localization = await localizeOwnedVisualReference(db, { userId, requestId, scene: bytes });
     const anchor = localization.anchors[0];
     const head = localization.anchors.length === 1 && anchor?.confidence === "clear" ? anchor.head : null;
     if (!validHeadRectangle(head)) throw new Error("No clear head was located");

@@ -142,7 +142,7 @@ test.describe("Smoke Tests", () => {
       expect(response, "homepage navigation must receive an HTTP response").not.toBeNull();
       expect(response?.status()).toBe(200);
       expect(response?.headers()["content-type"] ?? "").toContain("text/html");
-      await expect(page).toHaveTitle(/the house.*influence/i);
+      await expect(page).toHaveTitle(/the house/i);
     } catch (error) {
       await attachHomepageFailureEvidence(page, response, testInfo);
       throw error;

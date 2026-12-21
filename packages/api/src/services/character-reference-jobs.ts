@@ -14,6 +14,7 @@ import {
   VisualRenderRecoveryRequired,
 } from "./visual-render-journal.js";
 import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { and, asc, eq, not, or, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { readJson, storeJson } from "./payload-storage.js";
@@ -22,6 +23,23 @@ import { generateVisualProfileReference } from "./visual-profile-generation.js";
 import { CharacterBackgroundPending } from "./transparent-character-image.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 const jobs = schema.characterReferenceJobs;
+const referenceUpdates = new EventEmitter();
+referenceUpdates.setMaxListeners(0);
+
+export function notifyCharacterReferenceUpdated(id: string): void {
+  referenceUpdates.emit(`job:${id}`);
+}
+
+export function subscribeCharacterReferenceUpdates(
+  id: string,
+  listener: () => void,
+): () => void {
+  const channel = `job:${id}`;
+  referenceUpdates.on(channel, listener);
+  return () => {
+    referenceUpdates.off(channel, listener);
+  };
+}
 function referenceLeaseExpired(job: { status: string; leaseUntil: string | null }) {
   return job.status === "processing" && (!job.leaseUntil || Date.parse(job.leaseUntil) <= Date.now());
 }
@@ -270,6 +288,39 @@ export async function processCharacterReference(
           .where(fence)
           .returning({ id: jobs.id });
         if (!rows.length) throw new Error("Image job lease changed");
+        notifyCharacterReferenceUpdated(job.id);
+      },
+      onFullBodyReady: async (preview: {
+        requestId: string;
+        fullBodyReferenceUrl: string;
+        width: number;
+        height: number;
+      }) => {
+        signal?.throwIfAborted();
+        controller.signal.throwIfAborted();
+        const rows = await db
+          .update(jobs)
+          .set({
+            stage: "portrait",
+            result: await storeJson({
+              ...preview,
+              avatarUrl: null,
+              portraitCrop: null,
+              headSuggestion: null,
+              cropWarning: null,
+              basedOn: {
+                name: input.name,
+                personaKey: input.personaKey,
+                visualDesign: input.visualDesign,
+                performanceInstructions: input.performanceInstructions,
+              },
+            }),
+            updatedAt: new Date().toISOString(),
+          })
+          .where(fence)
+          .returning({ id: jobs.id });
+        if (!rows.length) throw new Error("Image job lease changed");
+        notifyCharacterReferenceUpdated(job.id);
       },
       ...(imageConfig?.imageModel ? { imageModel: imageConfig.imageModel } : {}),
       ...(imageConfig?.fallback ? { fallback: imageConfig.fallback } : {}),
@@ -301,6 +352,7 @@ export async function processCharacterReference(
         updatedAt: new Date().toISOString(),
       })
       .where(fence);
+    notifyCharacterReferenceUpdated(job.id);
   } catch (cause) {
     const pending = cause instanceof CharacterBackgroundPending;
     const busy =
@@ -330,6 +382,7 @@ export async function processCharacterReference(
         updatedAt: new Date().toISOString(),
       })
       .where(fence);
+    notifyCharacterReferenceUpdated(job.id);
   } finally {
     clearInterval(heartbeat);
   }
@@ -426,6 +479,7 @@ export async function retryCharacterReference(
       .set({
         status: "queued",
         stage: job.stage === "waiting" ? "image" : job.stage,
+        ...(job.stage !== "portrait" ? { result: null } : {}),
         leaseId: null,
         leaseUntil: null,
         error: null,
@@ -436,6 +490,7 @@ export async function retryCharacterReference(
       .where(eq(jobs.id, id));
     return readCharacterReference(tx, userId, id);
   }).then((result) => {
+    notifyCharacterReferenceUpdated(id);
     fireAndForgetAsyncJob("character_reference", id);
     return result;
   });
@@ -486,6 +541,7 @@ export async function decideCharacterReference(
   }
   if (decision === "discarded") {
     await cancelAgentGeneration(db, userId, id, "reference");
+    notifyCharacterReferenceUpdated(id);
     return;
   }
   const [job] = await db
@@ -500,6 +556,10 @@ export async function decideCharacterReference(
       and(eq(jobs.id, id), eq(jobs.userId, userId), eq(jobs.status, "ready")),
     )
     .returning({ id: jobs.id });
+  if (job) {
+    notifyCharacterReferenceUpdated(id);
+    return;
+  }
   if (!job) {
     const [existing] = await db
       .select({ status: jobs.status })

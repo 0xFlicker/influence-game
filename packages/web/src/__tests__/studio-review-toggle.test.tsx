@@ -32,7 +32,9 @@ test("Source thinking preserves an MCP review's cut, workspace and source reques
   const originalFetch = globalThis.fetch;
   let sourceReads = 0;
   globalThis.fetch = Object.assign(async (input:string|URL|Request) => {
-    if (String(input).endsWith("/source") || String(input).includes("/source?")) {sourceReads++;return new Promise<Response>(() => {});}
+    const url = String(input);
+    if (url.endsWith("/source") || url.includes("/source?")) {sourceReads++;return new Promise<Response>(() => {});}
+    if (url.includes("/api/admin/production/tasks")) return Response.json({ tasks: [], summary: { active: 0, failed: 0, needsReconciliation: 0, succeeded: 0 }, stalePins: { visualsBehind: false, audioBehind: false } });
     return Response.json({id:"wolf",slug:"wolf",gameKind:"werewolf",status:"completed",title:null,hidden:false,playerCount:6,needsAttention:false,capabilities:{editorial:true}});
   },{preconnect:originalFetch.preconnect}) as typeof fetch;
   const {AdminShell} = await import("../app/admin/admin-shell");
@@ -41,18 +43,18 @@ test("Source thinking preserves an MCP review's cut, workspace and source reques
   try {
     const ui = () => <QueryClientProvider client={client}><AdminShell><ProductionWorkspace gameId="wolf" /></AdminShell></QueryClientProvider>;
     const view = render(ui());
-    await waitFor(() => expect(view.getByRole("button",{name:"Cut rules"})).toBeTruthy());
-    const title = view.getByRole("button",{name:"Cut rules"}).getAttribute("title");
+    await waitFor(() => expect(view.getByRole("button",{name:/My Cut/})).toBeTruthy());
+    const title = view.getByRole("button",{name:/My Cut/}).getAttribute("title");
     expect(title).toContain("No speech"); expect(title).toContain("No default gameplay");
-    fireEvent.click(view.getByRole("button",{name:"Tools"}));
-    const dialog = view.getByRole("dialog",{name:"Source settings"});
+    fireEvent.click(view.getByRole("button",{name:"Publishing & Ops"}));
+    const dialog = view.getByRole("dialog",{name:"Presentation & Source"});
     for (const enabled of [false,true]) {
       fireEvent.click(view.getByRole("checkbox",{name:"Play thinking in Source"}));
       expect(JSON.parse(params.get("review")!)).toEqual(review);
       view.rerender(ui());
       expect((view.getByRole("checkbox",{name:"Play thinking in Source"}) as HTMLInputElement).checked).toBe(enabled);
-      expect(view.getByRole("dialog",{name:"Source settings"})).toBe(dialog);
-      expect(view.getByRole("button",{name:"Cut rules"}).getAttribute("title")).toBe(title);
+      expect(view.getByRole("dialog",{name:"Presentation & Source"})).toBe(dialog);
+      expect(view.getByRole("button",{name:/My Cut/}).getAttribute("title")).toBe(title);
       expect(sourceReads).toBe(1);
     }
     const withoutThinking: ProductionReview = {...review,thinking:false,recipe:{...review.recipe,thinking:false}};
@@ -60,10 +62,10 @@ test("Source thinking preserves an MCP review's cut, workspace and source reques
     // A contradictory navigation preference cannot imply unavailable source content.
     params.set("thinking","on");
     view.rerender(ui());
-    fireEvent.click(view.getByRole("button",{name:"Tools"}));
+    fireEvent.click(view.getByRole("button",{name:"Publishing & Ops"}));
     expect(view.queryByRole("checkbox",{name:"Play thinking in Source"})).toBeNull();
     expect(view.getByText("This review’s pinned source does not include thinking.")).toBeTruthy();
-    expect(view.getByRole("button",{name:"Cut rules"}).getAttribute("title")).toContain("No speech");
+    expect(view.getByRole("button",{name:/My Cut/}).getAttribute("title")).toContain("No speech");
   } finally {
     cleanup();client.clear();dom.close();globalThis.fetch = originalFetch;
     for (const key of keys) {const descriptor = saved.get(key);if (descriptor) Object.defineProperty(globalThis,key,descriptor);else Reflect.deleteProperty(globalThis,key);}

@@ -1892,7 +1892,7 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       let blocked = false;
       while (Date.now() < deadline) {
         const waiting = await tx.execute(
-          sql`SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted LIMIT 1`,
+          sql`SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) LIMIT 1`,
         );
         if (waiting.length > 0) {
           blocked = true;
@@ -3168,11 +3168,13 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     expect(availHit.headers.get(PROJECTION_HEADER)).toBe("hit");
     expect(availHit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
 
+    // Invalid/malformed campaign cookies stay zero-DB and serve the cached signup bucket projection.
     const availWithCookie = await liveAuthApp.request("http://localhost/api/auth/signup-availability", {
       headers: { Cookie: "house_signup_campaign=promo-token" },
     });
     expect(availWithCookie.status).toBe(200);
-    expect(availWithCookie.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(availWithCookie.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(availWithCookie.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
   });
 
   test("refreshes games catalog and overview on live Influence watch-summary updates and expires active-game snapshots after TTL while keeping idle catalogs indefinitely cached", async () => {
@@ -3956,7 +3958,7 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       let blocked = false;
       while (Date.now() < deadline) {
         const waiting = await tx.execute(
-          sql`SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted LIMIT 1`,
+          sql`SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) LIMIT 1`,
         );
         if (waiting.length > 0) {
           blocked = true;
@@ -3995,5 +3997,310 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     expect(cachedHit.headers.get(PROJECTION_HEADER)).toBe("hit");
     expect(cachedHit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
     expect(Buffer.compare(Buffer.from(await cachedHit.arrayBuffer()), v2RenderedBytes)).toBe(0);
+  });
+
+  test("serves idle public Werewolf /lobby and Influence /api/games/:id from games/public-entries/* with zero DB queries and invalidates on mutations", async () => {
+    await seedPublicHouseData();
+    const wwLobbyId = "99999999-9999-4999-8999-999999999991";
+    const wwAgentId = "99999999-9999-4999-8999-999999999992";
+    const infAgentId = "99999999-9999-4999-8999-999999999993";
+    await db.insert(schema.agentProfiles).values([
+      {
+        id: wwAgentId,
+        userId: "admin-1",
+        name: "Moonlit Scout",
+        personality: "strategic",
+        personaKey: "strategic",
+        createdAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-01T00:00:00.000Z",
+      },
+      {
+        id: infAgentId,
+        userId: "admin-1",
+        name: "Parlor Envoy",
+        personality: "diplomatic",
+        personaKey: "diplomatic",
+        createdAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-01T00:00:00.000Z",
+      },
+    ]);
+    await db.insert(schema.games).values({
+      id: wwLobbyId,
+      slug: "mad-jade-crane",
+      gameKind: "werewolf",
+      config: JSON.stringify({
+        visibility: "public",
+        preset: "one_wolf",
+        rulesVersion: 14,
+        providerManifest: [{ catalogId: DEFAULT_MODEL_CATALOG_ID }],
+      }),
+      status: "waiting",
+      trackType: "custom",
+      minPlayers: 6,
+      maxPlayers: 6,
+      createdAt: "2026-12-06T12:00:00.000Z",
+    });
+    await db.insert(schema.werewolfLobbySeats).values({
+      id: "ww-seat-1",
+      gameId: wwLobbyId,
+      agentProfileId: wwAgentId,
+      joinedAt: "2026-12-06T12:01:00.000Z",
+    });
+    await db.insert(schema.gamePlayers).values({
+      id: "inf-waiting-p1",
+      gameId: WAITING_UUID,
+      agentProfileId: infAgentId,
+      userId: "admin-1",
+      persona: JSON.stringify({ name: "Parlor Envoy", personality: "diplomatic" }),
+      agentConfig: "{}",
+      joinedAt: "2026-12-06T12:01:00.000Z",
+    });
+
+    const wwApp = createWerewolfRoutes(db, { store });
+    const zeroWwApp = createWerewolfRoutes(throwingDbProxy(), { store });
+    const gamesApp = createGameRoutes(db, { store });
+    const zeroGamesApp = createGameRoutes(throwingDbProxy(), { store });
+
+    // 1. Lazy miss -> hit for waiting Werewolf lobby by slug and UUID, never touching games/completed/*.
+    const wwMiss = await wwApp.request("http://localhost/api/werewolf/mad-jade-crane/lobby");
+    expect(wwMiss.status).toBe(200);
+    expect(wwMiss.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(await wwMiss.json()).toMatchObject({
+      id: wwLobbyId,
+      slug: "mad-jade-crane",
+      status: "waiting",
+      players: [{ id: "ww-seat-1", name: "Moonlit Scout" }],
+    });
+    expect(store.keys().filter((k) => k.startsWith("games/completed"))).toEqual([]);
+    expect(await store.get(PROJECTION_KEYS.publicNonCompletedGameView("mad-jade-crane", "werewolf-lobby"))).not.toBeNull();
+
+    for (const locator of ["mad-jade-crane", wwLobbyId]) {
+      const hit = await zeroWwApp.request(`http://localhost/api/werewolf/${locator}/lobby`);
+      expect(hit.status).toBe(200);
+      expect(hit.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(hit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+      expect(await hit.json()).toMatchObject({
+        slug: "mad-jade-crane",
+        status: "waiting",
+        players: [{ id: "ww-seat-1", name: "Moonlit Scout" }],
+      });
+    }
+
+    // 2. Lazy miss -> hit for waiting Influence /api/games/:id by slug and UUID.
+    const infMiss = await gamesApp.request("http://localhost/api/games/open-parlor");
+    expect(infMiss.status).toBe(200);
+    expect(infMiss.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(await infMiss.json()).toMatchObject({
+      id: WAITING_UUID,
+      slug: "open-parlor",
+      status: "waiting",
+      players: [{ id: "inf-waiting-p1", name: "Parlor Envoy" }],
+    });
+    expect(await store.get(PROJECTION_KEYS.publicNonCompletedGameView("open-parlor", "detail"))).not.toBeNull();
+
+    for (const locator of ["open-parlor", WAITING_UUID]) {
+      const hit = await zeroGamesApp.request(`http://localhost/api/games/${locator}`);
+      expect(hit.status).toBe(200);
+      expect(hit.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(hit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+      expect(await hit.json()).toMatchObject({
+        slug: "open-parlor",
+        status: "waiting",
+        players: [{ id: "inf-waiting-p1", name: "Parlor Envoy" }],
+      });
+    }
+
+    // 3. Slug-based game_changed (matching /api/werewolf/:slug/join) resolves UUID lock, purges, and re-warms immediately.
+    await db.insert(schema.werewolfLobbySeats).values({
+      id: "ww-seat-2",
+      gameId: wwLobbyId,
+      houseCharacter: {
+        name: "House Watchman",
+        personality: "cautious",
+        personaKey: "cautious",
+        strategy: "Careful observer",
+        backstory: "Guarding the village",
+        avatarUrl: null,
+      },
+      joinedAt: "2026-12-06T12:02:00.000Z",
+    });
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "game_changed", gameId: "mad-jade-crane" },
+      { store },
+    );
+    const wwUpdatedHit = await zeroWwApp.request("http://localhost/api/werewolf/mad-jade-crane/lobby");
+    expect(wwUpdatedHit.status).toBe(200);
+    expect(wwUpdatedHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await wwUpdatedHit.json()).toMatchObject({
+      players: [
+        { id: "ww-seat-1", name: "Moonlit Scout" },
+        { id: "ww-seat-2", name: "House Watchman" },
+      ],
+    });
+
+    // Idle Werewolf entry also short-circuits GET /api/games/:slug -> 409 with zero DB hits.
+    const ww409 = await zeroGamesApp.request("http://localhost/api/games/mad-jade-crane");
+    expect(ww409.status).toBe(409);
+    expect(ww409.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(ww409.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+
+    // 4. Agent profile update purges seated idle views (both werewolf-lobby and detail).
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "agent_profile_updated", agentId: wwAgentId },
+      { store },
+    );
+    expect(await store.get(PROJECTION_KEYS.publicNonCompletedGameView("mad-jade-crane", "werewolf-lobby"))).toBeNull();
+
+    // 5. Backfill warms idle public entries AND page views (`idlePublicViewsWritten`).
+    const backfill = await runBackfillPublicProjections(db, {
+      sections: new Set(["games"]),
+      store,
+    });
+    expect(backfill.games.idlePublicExamined).toBe(2);
+    expect(backfill.games.idlePublicEntriesWritten).toBe(2);
+    expect(backfill.games.idlePublicViewsWritten).toBe(2);
+    expect(await store.get(PROJECTION_KEYS.publicNonCompletedGameView("mad-jade-crane", "werewolf-lobby"))).not.toBeNull();
+    expect(await store.get(PROJECTION_KEYS.publicNonCompletedGameView("open-parlor", "detail"))).not.toBeNull();
+
+    // 6. season_changed purges idle public detail for waiting games in that season.
+    await db
+      .update(schema.games)
+      .set({ seasonId: "season-1" })
+      .where(eq(schema.games.id, WAITING_UUID));
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "season_changed", seasonId: "season-1" },
+      { store },
+    );
+    expect(await store.get(PROJECTION_KEYS.publicNonCompletedGameView("open-parlor", "detail"))).toBeNull();
+
+    // 7. Transitioning to in_progress purges idle werewolf-lobby completely.
+    await db
+      .update(schema.games)
+      .set({ status: "in_progress", startedAt: "2026-12-06T12:15:00.000Z" })
+      .where(eq(schema.games.id, wwLobbyId));
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "game_changed", gameId: wwLobbyId },
+      { store },
+    );
+    expect(await store.get(PROJECTION_KEYS.publicNonCompletedGameView("mad-jade-crane", "werewolf-lobby"))).toBeNull();
+  });
+
+  test("serializes idle detail caching under the projection lock so concurrent start cannot leave stale waiting cache", async () => {
+    await seedPublicHouseData();
+    const gamesApp = createGameRoutes(db, { store });
+    const detailKey = PROJECTION_KEYS.publicNonCompletedGameView("open-parlor", "detail");
+
+    let racingRequest!: Response | Promise<Response>;
+    await withGameProjectionLock(db, WAITING_UUID, async (tx) => {
+      racingRequest = gamesApp.request("http://localhost/api/games/open-parlor");
+      const deadline = Date.now() + 5_000;
+      let blocked = false;
+      while (Date.now() < deadline) {
+        const waiting = await tx.execute(
+          sql`SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) LIMIT 1`,
+        );
+        if (waiting.length > 0) {
+          blocked = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(blocked).toBe(true);
+
+      await tx
+        .update(schema.games)
+        .set({ status: "in_progress", startedAt: "2026-12-06T12:15:00.000Z" })
+        .where(eq(schema.games.id, WAITING_UUID));
+      await store.delete(detailKey);
+    });
+
+    const res = await racingRequest;
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ slug: "open-parlor", status: "in_progress" });
+    expect(await store.get(detailKey)).toBeNull();
+  });
+
+  test("re-warms completed game views when game_changed specifies rewarmCompleted (postgame audio completion)", async () => {
+    await seedPublicHouseData();
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "game_changed", gameId: GAME_UUID, rewarmCompleted: true },
+      { store },
+    );
+
+    expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "media"))).not.toBeNull();
+    expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "episode"))).not.toBeNull();
+    expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "detail"))).not.toBeNull();
+    expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "cuts-default"))).not.toBeNull();
+
+    const zeroDb = throwingDbProxy();
+    const detailHit = await createGameRoutes(zeroDb, { store }).request(
+      "http://localhost/api/games/gilded-alibi",
+    );
+    expect(detailHit.status).toBe(200);
+    expect(detailHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(detailHit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+
+    const episodeHit = await createEpisodeRoutes(zeroDb, { store }).request(
+      "http://localhost/api/games/gilded-alibi/episode",
+    );
+    expect(episodeHit.status).toBe(200);
+    expect(episodeHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(episodeHit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+
+    // Verify SQS retry serialization + parsing preserves rewarmCompleted=true end-to-end.
+    const prevQueueUrl = process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL =
+      "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-test";
+    const sentBodies: string[] = [];
+    setCloudJobTransportForTests({
+      async send(message) {
+        sentBodies.push(message.body);
+        return { messageId: `msg-${sentBodies.length}` };
+      },
+    });
+    const failingStore: PublicProjectionStore = {
+      ...store,
+      async put() {
+        throw new Error("simulated S3 outage");
+      },
+    };
+    setPublicProjectionStoreForTests(failingStore);
+    try {
+      await refreshPublicProjectionsBestEffort(db, {
+        kind: "game_changed",
+        gameId: GAME_UUID,
+        rewarmCompleted: true,
+      });
+      await flushPendingCloudDispatches();
+    } finally {
+      if (prevQueueUrl === undefined) {
+        delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+      } else {
+        process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueueUrl;
+      }
+      setCloudJobTransportForTests(null);
+      setPublicProjectionStoreForTests(store);
+    }
+
+    const retryEnvelope = sentBodies
+      .map((body) => parseAsyncJobEnvelope(body))
+      .find((env) => env?.kind === "public_projection_refresh");
+    expect(retryEnvelope).toBeDefined();
+    expect(retryEnvelope?.payload).toMatchObject({
+      transitionKind: "game_changed",
+      gameId: GAME_UUID,
+      rewarmCompleted: true,
+    });
+    // Failure fallback purged stale completed views; replaying the SQS retry re-warms them.
+    expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "detail"))).toBeNull();
+    const retryOutcome = await executeAsyncJob(db, retryEnvelope!);
+    expect(retryOutcome.kind).toBe("public_projection_refresh");
+    expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "detail"))).not.toBeNull();
+    expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "episode"))).not.toBeNull();
   });
 });

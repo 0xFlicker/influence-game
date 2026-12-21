@@ -44,7 +44,7 @@ type Screening = {
   result: { recommendation: "no_concern" | "review" | "inconclusive"; summary: string; findings: { category: string; source: "text" | "image"; field: string; quote: string; assetHash: string; explanation: string }[] } | null;
   safetySignals: { model: string; flagged: boolean; categories: Record<string, boolean>; scores: Record<string, number> } | null;
 };
-type Revision = { id?: string; userId?: string; snapshot: Record<string, unknown> };
+type Revision = { id?: string; agentProfileId?: string; userId?: string; snapshot: Record<string, unknown> };
 type OwnerSummary = {
   publicId: string;
   handle: string | null;
@@ -193,28 +193,40 @@ function extractAssetHashes(snapshot: Record<string, unknown> | undefined): stri
   return [...new Set(Object.values(snapshot.assets).filter((hash): hash is string => typeof hash === "string"))];
 }
 
-function Evidence({ reviewId, hash }: { reviewId: string; hash: string }) {
-  const [source, setSource] = useState<string | null>(null);
-  const [error, setError] = useState(false);
+function Evidence({ reviewId, hash, alt = "Retained submitted artwork" }: { reviewId: string; hash: string; alt?: string }) {
+  const requestKey = `${reviewId}:${hash}`;
+  const [state, setState] = useState<{ key: string; source: string | null; error: boolean }>({
+    key: requestKey,
+    source: null,
+    error: false,
+  });
   useEffect(() => {
     const abort = new AbortController();
     let url: string | undefined;
+    const token = getAuthToken();
     void fetch(resolveApiUrl(`/api/moderation/reviews/${encodeURIComponent(reviewId)}/evidence/${encodeURIComponent(hash)}`), {
-      headers: { Authorization: `Bearer ${getAuthToken()}` }, cache: "no-store", signal: abort.signal,
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      credentials: "include",
+      cache: "no-store",
+      signal: abort.signal,
     }).then(async response => {
       if (!response.ok) throw new Error("Evidence unavailable");
       const blob = await response.blob();
       if (abort.signal.aborted) return;
-      url = URL.createObjectURL(blob); setSource(url);
-    }).catch(() => { if (!abort.signal.aborted) setError(true); });
+      url = URL.createObjectURL(blob);
+      setState({ key: requestKey, source: url, error: false });
+    }).catch(() => {
+      if (!abort.signal.aborted) setState({ key: requestKey, source: null, error: true });
+    });
     return () => { abort.abort(); if (url) URL.revokeObjectURL(url); };
-  }, [reviewId, hash]);
-  if (error) return <p role="alert">Evidence unavailable. Refresh, flag, or pass this item.</p>;
+  }, [reviewId, hash, requestKey]);
+  const active = state.key === requestKey ? state : { source: null, error: false };
+  if (active.error) return <p role="alert">Evidence unavailable. Refresh, flag, or pass this item.</p>;
   // eslint-disable-next-line @next/next/no-img-element
-  return source ? <img src={source} alt="Retained submitted artwork" className="max-h-96 max-w-full rounded-lg object-contain" /> : <p role="status">Loading evidence…</p>;
+  return active.source ? <img src={active.source} alt={alt} className="max-h-96 max-w-full rounded-lg object-contain" /> : <p role="status">Loading evidence…</p>;
 }
 
-function SnapshotComparison({
+export function SnapshotComparison({
   revision,
   parent,
   reviewId,
@@ -268,8 +280,11 @@ function SnapshotComparison({
           ))}
         </dl>
         {currentAssets.length > 0 && (
-          <div className="mt-4 space-y-3">
-            {currentAssets.map(hash => <Evidence key={`${reviewId}:${hash}`} reviewId={reviewId} hash={hash} />)}
+          <div className="mt-4">
+            <p className="mb-2 text-xs font-medium text-white/60">Submitted artwork</p>
+            <div className="flex flex-wrap items-start gap-4">
+              {currentAssets.map(hash => <Evidence key={`${reviewId}:${hash}`} reviewId={reviewId} hash={hash} />)}
+            </div>
           </div>
         )}
       </section>
@@ -327,12 +342,12 @@ function SnapshotComparison({
           })}
         </div>
       )}
-      {(assetsChanged || showUnchanged) && (parentAssets.length > 0 || currentAssets.length > 0) && (
+      {assetsChanged && (parentAssets.length > 0 || currentAssets.length > 0) && (
         <div className="mt-4 grid gap-4 xl:grid-cols-2">
           <div>
             <p className="mb-2 text-xs font-medium text-white/60">Previous artwork</p>
             <div className="space-y-3">
-              {parentAssets.length === 0 ? <p className="text-sm text-white/50">None</p> : parentAssets.map(hash => <Evidence key={`p:${reviewId}:${hash}`} reviewId={reviewId} hash={hash} />)}
+              {parentAssets.length === 0 ? <p className="text-sm text-white/50">None</p> : parentAssets.map(hash => <Evidence key={`p:${reviewId}:${hash}`} reviewId={reviewId} hash={hash} alt="Previous retained artwork" />)}
             </div>
           </div>
           <div>
@@ -340,6 +355,14 @@ function SnapshotComparison({
             <div className="space-y-3">
               {currentAssets.length === 0 ? <p className="text-sm text-white/50">None</p> : currentAssets.map(hash => <Evidence key={`c:${reviewId}:${hash}`} reviewId={reviewId} hash={hash} />)}
             </div>
+          </div>
+        </div>
+      )}
+      {!assetsChanged && currentAssets.length > 0 && (
+        <div className="mt-4">
+          <p className="mb-2 text-xs font-medium text-white/60">Submitted artwork (unchanged from previous revision)</p>
+          <div className="flex flex-wrap items-start gap-4">
+            {currentAssets.map(hash => <Evidence key={`c:${reviewId}:${hash}`} reviewId={reviewId} hash={hash} />)}
           </div>
         </div>
       )}
@@ -396,7 +419,7 @@ function ScreeningOverview({ data }: { data: ScreeningOverviewData }) {
   );
 }
 
-function AgentScreening({ screening, latest }: { screening: Screening | null; latest: boolean }) {
+export function AgentScreening({ screening, latest, reviewId }: { screening: Screening | null; latest: boolean; reviewId: string }) {
   const labels = { no_concern: "No concern detected", review: "Human review recommended", inconclusive: "Inconclusive" };
   return (
     <section aria-label="AI screening" className="rounded-xl border border-border-active p-4">
@@ -433,7 +456,17 @@ function AgentScreening({ screening, latest }: { screening: Screening | null; la
                     <blockquote className="mt-1 whitespace-pre-wrap break-words border-l-2 border-amber-300/40 pl-3 text-sm">{finding.quote}</blockquote>
                   </>
                 ) : (
-                  <p className="mt-1 break-all text-xs text-white/60">Retained image: {finding.assetHash}</p>
+                  <div className="mt-2 space-y-2">
+                    <p className="break-all text-xs text-white/60">Retained image: {finding.assetHash}</p>
+                    {finding.assetHash && (
+                      <Evidence
+                        key={`f:${reviewId}:${finding.assetHash}`}
+                        reviewId={reviewId}
+                        hash={finding.assetHash}
+                        alt="Flagged retained artwork"
+                      />
+                    )}
+                  </div>
                 )}
                 <p className="mt-2 whitespace-pre-wrap break-words text-sm">{finding.explanation}</p>
               </li>
@@ -792,15 +825,20 @@ export function ModerationInbox() {
                     {!detail.isLatestSubmission && <span className="rounded-md bg-amber-500/20 px-2 py-0.5 text-xs text-amber-200">Older revision</span>}
                     {detail.newerRevisionIsLive && <span className="rounded-md border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-xs text-emerald-100">Newer revision live</span>}
                   </div>
-                  {detail.canUndo && (
+                  {(detail.revision.agentProfileId || detail.canUndo) && (
                     <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
-                      {detail.owner && (
+                      {detail.revision.agentProfileId && (
+                        <Link className="influence-link" href={`/agents/${encodeURIComponent(detail.revision.agentProfileId)}`}>
+                          View agent profile
+                        </Link>
+                      )}
+                      {detail.canUndo && detail.owner && (
                         <Link className="influence-link" href={`/admin/users/${encodeURIComponent(detail.owner.publicId)}`}>
                           Owner: {detail.owner.handle ? `@${detail.owner.handle}` : detail.owner.displayName ?? detail.owner.publicId}
                           {detail.owner.bannedAt ? " (BANNED)" : detail.owner.deletedAt ? " (Closed)" : ""}
                         </Link>
                       )}
-                      {detail.revision.userId && (
+                      {detail.canUndo && detail.revision.userId && (
                         <Link className="text-indigo-300 underline" href={`/admin/inference?userId=${encodeURIComponent(detail.revision.userId)}`}>
                           Owner spending and generation controls
                         </Link>
@@ -1041,7 +1079,7 @@ export function ModerationInbox() {
               )}
             </div>
 
-            <AgentScreening screening={detail.screening} latest={detail.isLatestSubmission} />
+            <AgentScreening screening={detail.screening} latest={detail.isLatestSubmission} reviewId={detail.review.id} />
 
             <SnapshotComparison revision={detail.revision} parent={detail.parent} reviewId={detail.review.id} />
 

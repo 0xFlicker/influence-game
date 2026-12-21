@@ -1,6 +1,12 @@
+import { and, asc, eq, lt, or } from "drizzle-orm";
 import { getPublicPostgameMedia } from "./postgame-media.js";
 import { readWerewolfCastingPlayers } from "./werewolf-cast.js";
-import type { DrizzleDB } from "../db/index.js";
+import { schema, type DrizzleDB } from "../db/index.js";
+import { isViewerGame, operatorInspectionGameFilter } from "./game-visibility.js";
+import { hasPuzzlerEvidenceAccess } from "./evidence-access.js";
+import { canAccessPuzzler } from "./puzzler/access.js";
+import { loadPackageAdmission, type PackageDecisionPlan } from "./puzzler/package-runtime.js";
+import { readJson } from "./payload-storage.js";
 import {
   gameHref,
   gameReplayHref,
@@ -29,6 +35,19 @@ import {
 import { readHouseGameResults } from "./house-game-results.js";
 import { readWerewolfThinking } from "./werewolf-thinking.js";
 import { getPublicWatchIntelligence } from "./public-watch-intelligence.js";
+import { readAudioPublication } from "./audio-publication.js";
+import {
+  indexInfluenceAudioClips,
+  indexWerewolfAudioClips,
+  type HouseAudioClipSummary,
+} from "./house-game-audio.js";
+
+function withOptionalAudio<T extends object>(
+  item: T,
+  audio: HouseAudioClipSummary[] | undefined,
+): T & { audio?: HouseAudioClipSummary[] } {
+  return audio ? { ...item, audio } : item;
+}
 
 export interface HouseInspectionInput {
   gameIdOrSlug: string;
@@ -44,6 +63,14 @@ export interface HouseThinkingInput {
   actorId?: string;
   cursor?: string;
   limit?: number;
+}
+export interface HouseThinkingAccess {
+  userId?: string;
+  producer?: boolean;
+  verifyLiveProducerRole?: boolean;
+  verifyLiveCompetitionAccess?: boolean;
+  roles?: readonly string[];
+  permissions?: readonly string[];
 }
 function audienceFor(
   game: HouseGame,
@@ -125,8 +152,9 @@ export async function readHouseGame(
         ? getPublicPostgameMedia(tx, game.id).then((media) => ({ ...media, shareHref: gameHref(game.slug) }))
         : Promise.resolve(null);
       const titlePromise = readHouseGameTitles(tx, [game.id]).then((titles) => titles.get(game.id));
+      const audioPromise = readAudioPublication(tx, game.id, audience, audience !== "mystery");
       if (game.gameKind === "werewolf" && audience !== "public") {
-        const [trailer, title, casting, frames] = await Promise.all([
+        const [trailer, title, casting, frames, audioPublication] = await Promise.all([
           trailerPromise,
           titlePromise,
           !game.startedAt
@@ -140,7 +168,9 @@ export async function readHouseGame(
               )
             : Promise.resolve(null),
           loadHouseWerewolfHistory(tx, game, audience),
+          audioPromise,
         ]);
+        const audioIndex = indexWerewolfAudioClips(audioPublication);
         const base = {
           schemaVersion: 1 as const,
           game: houseGameIdentity(game, title),
@@ -152,13 +182,16 @@ export async function readHouseGame(
         const c = paging(input, game, audience, [frames.length]);
         return fitHousePage(
           (count) => {
-            const entries =
+            const rawEntries =
               view === "current"
                 ? frames.slice(Math.max(0, frames.length - count))
                 : frames.slice(
                     c.after[0],
                     Math.min(c.through[0]!, c.after[0]! + count),
                   );
+            const entries = rawEntries.map((entry) =>
+              withOptionalAudio(entry, audioIndex.forCursor(entry.cursor)),
+            );
             const after =
               view === "current"
                 ? frames.length
@@ -174,6 +207,7 @@ export async function readHouseGame(
               capabilities: {
                 results: Boolean(frames[after - 1]?.snapshot.outcome),
                 thinking: audience === "omniscient",
+                audio: audioIndex.hasAudioThrough(after),
                 manualReread:
                   game.status === "suspended" || game.status === "waiting",
               },
@@ -195,11 +229,13 @@ export async function readHouseGame(
           Math.min(limit, c.through[0]! - c.after[0]!),
         );
       }
-      const [trailer, title, { facts, dialogue }] = await Promise.all([
+      const [trailer, title, { facts, dialogue }, audioPublication] = await Promise.all([
         trailerPromise,
         titlePromise,
         loadHouseInfluenceHistory(tx, game),
+        audioPromise,
       ]);
+      const audioIndex = indexInfluenceAudioClips(audioPublication);
       const base = {
         schemaVersion: 1 as const,
         game: houseGameIdentity(game, title),
@@ -231,6 +267,31 @@ export async function readHouseGame(
           }
           const snapshot = facts[f - 1] ?? null;
           const hasResults = winnerDeterminedIndex !== -1 && winnerDeterminedIndex < f;
+          const pageFacts = facts
+            .slice(view === "current" ? f - factCount : c.after[0], f)
+            .map((fact) => withOptionalAudio(fact, audioIndex.forFact(fact.sequence)));
+          const pageDialogue = dialogue
+            .slice(view === "current" ? d - dialogueCount : c.after[1], d)
+            .map((entry) =>
+              withOptionalAudio(
+                entry,
+                audioIndex.forDialogue(entry.rowId, entry.entrySequence),
+              ),
+            );
+          const hasAudio =
+            audioPublication !== null && audioPublication.clips.length > 0
+              ? audioIndex.hasAudioInPrefix(
+                  snapshot?.sequence ?? 0,
+                  new Set(dialogue.slice(0, d).map((entry) => String(entry.rowId))),
+                  new Set(
+                    dialogue
+                      .slice(0, d)
+                      .flatMap((entry) =>
+                        entry.entrySequence !== null ? [entry.entrySequence] : [],
+                      ),
+                  ),
+                )
+              : false;
           return {
             ...base,
             audience: "public" as const,
@@ -242,17 +303,12 @@ export async function readHouseGame(
             ordering:
               "Independent canonical and dialogue lanes; legacy dialogue ordering is approximate" as const,
             snapshot,
-            facts: facts.slice(
-              view === "current" ? f - factCount : c.after[0],
-              f,
-            ),
-            dialogue: dialogue.slice(
-              view === "current" ? d - dialogueCount : c.after[1],
-              d,
-            ),
+            facts: pageFacts,
+            dialogue: pageDialogue,
             capabilities: {
               results: hasResults,
               thinking: true,
+              audio: hasAudio,
               manualReread:
                 game.status === "suspended" || game.status === "waiting",
             },
@@ -277,8 +333,9 @@ export async function readHouseGame(
     { isolationLevel: "repeatable read", accessMode: "read only" },
   );
 }
-export async function readHouseInspectionResults(db: DrizzleDB, id: string) {
-  const result = await readHouseGameResults(db, id);
+export function formatHouseInspectionResults(
+  result: Awaited<ReturnType<typeof readHouseGameResults>>,
+) {
   if (!result.ok)
     throw new HouseInspectionError(
       result.status === "not_found" ? "not_accessible" : result.status,
@@ -298,12 +355,177 @@ export async function readHouseInspectionResults(db: DrizzleDB, id: string) {
     );
   return value;
 }
+export async function readHouseInspectionResults(
+  db: DrizzleDB,
+  id: string,
+  options?: { includeHidden?: boolean },
+) {
+  return formatHouseInspectionResults(await readHouseGameResults(db, id, options));
+}
 export async function readHouseGameThinking(
   db: DrizzleDB,
   input: HouseThinkingInput,
+  access?: HouseThinkingAccess,
 ) {
   return db.transaction(
     async (tx) => {
+      const [candidate] = await tx
+        .select()
+        .from(schema.games)
+        .where(
+          and(
+            operatorInspectionGameFilter(),
+            or(eq(schema.games.id, input.gameIdOrSlug), eq(schema.games.slug, input.gameIdOrSlug)),
+          ),
+        )
+        .limit(1);
+      if (!candidate) {
+        throw new HouseInspectionError("not_accessible", "Game is unavailable");
+      }
+      if (candidate.gameKind === "puzzler") {
+        let authorized = false;
+        if (access?.verifyLiveProducerRole || access?.verifyLiveCompetitionAccess) {
+          // Puzzler always requires the current live House `manage_competitions` permission;
+          // Producer role alone never grants access to Puzzler.
+          if ((access.verifyLiveCompetitionAccess || access.verifyLiveProducerRole) && (await canAccessPuzzler(tx, access.userId))) {
+            authorized = true;
+          }
+        } else {
+          authorized =
+            hasPuzzlerEvidenceAccess({
+              userId: access?.userId,
+              roles: access?.roles,
+              permissions: access?.permissions,
+            }) ||
+            Boolean(access?.userId && (await canAccessPuzzler(tx, access.userId)));
+        }
+        if (!authorized) {
+          throw new HouseInspectionError("not_accessible", "Game is unavailable");
+        }
+        if (input.audience !== "omniscient") {
+          throw new HouseInspectionError("invalid_input", "Thinking requires Omniscient viewing");
+        }
+        if (
+          input.position.length !== 1 ||
+          !Number.isSafeInteger(input.position[0]) ||
+          input.position[0]! < 0 ||
+          !Number.isSafeInteger(input.limit ?? 10) ||
+          (input.limit ?? 10) < 1 ||
+          (input.limit ?? 10) > 20
+        ) {
+          throw new HouseInspectionError("invalid_input", "Invalid thinking position or limit");
+        }
+        const { row: matchRow, input: matchInput } = await loadPackageAdmission(tx, candidate.id);
+        const throughSequence = input.position[0]!;
+        if (throughSequence > matchRow.head) {
+          throw new HouseInspectionError("invalid_cursor", "Invalid thinking position");
+        }
+        const seatNameById = new Map(matchInput.seats.map((seat) => [seat.id, seat.name] as const));
+        const turns = throughSequence === 0
+          ? []
+          : await tx
+              .select({
+                slot: schema.puzzlerTurns.slot,
+                baseHead: schema.puzzlerTurns.baseHead,
+                plan: schema.puzzlerTurns.plan,
+                evidence: schema.puzzlerTurns.evidence,
+              })
+              .from(schema.puzzlerTurns)
+              .where(
+                and(
+                  eq(schema.puzzlerTurns.gameId, candidate.id),
+                  eq(schema.puzzlerTurns.status, "accepted"),
+                  lt(schema.puzzlerTurns.baseHead, throughSequence),
+                ),
+              )
+              .orderBy(asc(schema.puzzlerTurns.baseHead));
+
+        const entries: Array<{
+          sequence: number;
+          slot: string;
+          kind: "speech" | "action";
+          actorId: string;
+          actorName: string;
+          text: string;
+        }> = [];
+        for (const turn of turns) {
+          if (!turn.evidence) continue;
+          const [plan, evidence] = await Promise.all([
+            readJson(turn.plan) as Promise<PackageDecisionPlan>,
+            readJson(turn.evidence) as Promise<{ candidate: unknown; inputHash: string; thinking?: unknown } | null>,
+          ]);
+          const text = typeof evidence?.thinking === "string" ? evidence.thinking.trim() : "";
+          if (!text) continue;
+          if (input.actorId && plan.actorId !== input.actorId) continue;
+          entries.push({
+            sequence: turn.baseHead + 1,
+            slot: turn.slot,
+            kind: plan.kind,
+            actorId: plan.actorId,
+            actorName: seatNameById.get(plan.actorId) ?? plan.actorId,
+            text,
+          });
+        }
+
+        const binding = {
+          gameId: candidate.id,
+          gameKind: "puzzler" as const,
+          audience: "omniscient" as const,
+          lane: "thinking" as const,
+          actorId: input.actorId ?? null,
+        };
+        const c = input.cursor
+          ? decodeHouseCursor(input.cursor, binding)
+          : {
+              version: 1 as const,
+              ...binding,
+              after: [0],
+              through: [entries.length],
+              poll: false,
+              cutoff: input.position,
+            };
+        assertHouseCursorHead(c, [entries.length]);
+        if (c.poll || JSON.stringify(c.cutoff) !== JSON.stringify(input.position)) {
+          throw new HouseInspectionError("invalid_cursor", "Thinking cutoff changed");
+        }
+        const title = (await readHouseGameTitles(tx, [candidate.id])).get(candidate.id);
+        return fitHousePage(
+          (count) => {
+            const page = entries.slice(
+              c.after[0],
+              Math.min(c.through[0]!, c.after[0]! + count),
+            );
+            return {
+              schemaVersion: 1 as const,
+              game: {
+                id: candidate.id,
+                slug: candidate.slug,
+                ...(title ? { title } : {}),
+                gameKind: "puzzler" as const,
+                status: candidate.status,
+                createdAt: candidate.createdAt,
+                href: `/puzzler/${candidate.id}`,
+              },
+              audience: "omniscient" as const,
+              contentTrust: "untrusted_game_authored" as const,
+              gameKind: "puzzler" as const,
+              position: input.position,
+              entries: page,
+              availability: entries.length ? ("available" as const) : ("not_captured" as const),
+              effectiveLimit: 20,
+              nextCursor: continuations(
+                { ...c, after: [c.after[0]! + page.length] },
+                false,
+              ).nextCursor,
+            };
+          },
+          Math.min(input.limit ?? 10, c.through[0]! - c.after[0]!),
+        );
+      }
+
+      if (!isViewerGame(candidate)) {
+        throw new HouseInspectionError("not_accessible", "Game is unavailable");
+      }
       const game = await resolveHouseSpectatorGame(tx, input.gameIdOrSlug),
         audience = audienceFor(game, input.audience);
       if (
@@ -325,7 +547,11 @@ export async function readHouseGameThinking(
         contentTrust: "untrusted_game_authored" as const,
       };
       if (game.gameKind === "werewolf" && audience === "omniscient") {
-        const frames = await loadHouseWerewolfHistory(tx, game, audience);
+        const [frames, audioPublication] = await Promise.all([
+          loadHouseWerewolfHistory(tx, game, audience),
+          readAudioPublication(tx, game.id, "omniscient", true),
+        ]);
+        const audioIndex = indexWerewolfAudioClips(audioPublication);
         if (input.position.length !== 1 || input.position[0]! > frames.length)
           throw new HouseInspectionError(
             "invalid_cursor",
@@ -372,10 +598,14 @@ export async function readHouseGameThinking(
           );
         return fitHousePage(
           (count) => {
-            const page = entries.slice(
-              c.after[0],
-              Math.min(c.through[0]!, c.after[0]! + count),
-            );
+            const page = entries
+              .slice(c.after[0], Math.min(c.through[0]!, c.after[0]! + count))
+              .map((entry) =>
+                withOptionalAudio(
+                  entry,
+                  audioIndex.forThinking(entry.cursor, entry.actorId, entry.thinking),
+                ),
+              );
             return {
               ...base,
               audience,
@@ -405,7 +635,11 @@ export async function readHouseGameThinking(
           "invalid_input",
           "Influence thinking requires an actor and canonical/transcript cutoff; it returns at most eight recent cards",
         );
-      const { facts, dialogue } = await loadHouseInfluenceHistory(tx, game);
+      const [{ facts, dialogue }, audioPublication] = await Promise.all([
+        loadHouseInfluenceHistory(tx, game),
+        readAudioPublication(tx, game.id, "public", true),
+      ]);
+      const audioIndex = indexInfluenceAudioClips(audioPublication);
       const [sequence, transcript] = input.position;
       const frame =
         sequence === 0 ? null : facts.find((f) => f.sequence === sequence);
@@ -437,7 +671,9 @@ export async function readHouseGameThinking(
         audience: "public" as const,
         gameKind: "influence" as const,
         position: input.position,
-        entries: result.intelligence.thinking.cards,
+        entries: result.intelligence.thinking.cards.map((card) =>
+          withOptionalAudio(card, audioIndex.forThinkingCard(card)),
+        ),
         availability: result.intelligence.thinking.status,
         limitation: result.intelligence.thinking.reason ?? null,
         effectiveLimit: 8,

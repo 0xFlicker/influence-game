@@ -4,6 +4,7 @@ import Link from "next/link";
 import Image from "next/image";
 import { PLAYER_VOICES } from "@influence/engine/voice-catalog";
 import type { SavedAgent } from "@/lib/api";
+import { agentNeedsPortraitCrop } from "@/lib/agent-entry";
 import { PERSONAS } from "@/lib/personas";
 import { HouseShareButton } from "@/components/house-share-button";
 import { AgentModelLabel } from "@/components/agent-model-label";
@@ -30,6 +31,7 @@ export function agentActivity(agent: SavedAgent) {
       )[agent.visualActivity?.stage ?? ""] ?? "Preparing images"
     );
   if (!agentHasFullBody(agent)) return "Full-body image missing";
+  if (agentNeedsPortraitCrop(agent)) return "Headshot crop needed";
   return null;
 }
 export function agentNeedsAttention(agent: SavedAgent) {
@@ -38,7 +40,8 @@ export function agentNeedsAttention(agent: SavedAgent) {
     ["ready", "failed", "conflict"].includes(
       agent.visualActivity?.status ?? "",
     ) ||
-    !agentHasFullBody(agent)
+    !agentHasFullBody(agent) ||
+    agentNeedsPortraitCrop(agent)
   );
 }
 export function AgentList({
@@ -71,7 +74,7 @@ export function AgentList({
         const stillUsable = !!agent.contentRevisionId && (reviewing || held);
         const image = agent.submittedArtwork
           ? agent.submittedArtwork.imageUrl
-          : agent.transparentBodyUrl ?? agent.fullBodyReferenceUrl ?? agent.avatarUrl;
+          : agent.transparentBodyUrl ?? agent.fullBodyReferenceUrl ?? agent.transparentAvatarUrl ?? agent.avatarUrl;
         return (
           <article
             id={"agent-" + agent.id}

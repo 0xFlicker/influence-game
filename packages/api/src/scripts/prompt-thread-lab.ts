@@ -49,6 +49,7 @@ import {
   type BlindReviewStatus,
   type PromptThreadUnblindedReview,
 } from "../services/prompt-thread-blind-review.js";
+import { isOpenAIAuthConfigured } from "@influence/engine/aws-oidc-auth";
 import {
   createPromptThreadOpenAIDispatch,
   PromptThreadProviderBroker,
@@ -310,7 +311,7 @@ export async function runPromptThreadLabCli(
             workspace,
             manifest,
             approval,
-            process.env.OPENAI_API_KEY,
+            undefined,
             dependencies.curatorProviderDispatch,
           );
       const artifactPath = flags.get("output") ?? DEFAULT_PATHS.curatorResponses;
@@ -569,7 +570,7 @@ export async function runPromptThreadLabCli(
         ?? defaultPanelRunner(
           workspace,
           manifest,
-          process.env.OPENAI_API_KEY,
+          undefined,
           interrupt?.stopRequested,
         );
       try {
@@ -846,13 +847,13 @@ function defaultPanelRunner(
   apiKey: string | undefined,
   stopRequested: (() => boolean) | undefined,
 ): RunPanelDependencies {
-  if (!apiKey?.trim()) {
-    throw new Error("OPENAI_API_KEY is required for an approved panel dispatch");
+  if (!apiKey?.trim() && !isOpenAIAuthConfigured()) {
+    throw new Error("OpenAI credentials (AWS OIDC WIF or OPENAI_API_KEY) are required for an approved panel dispatch");
   }
   return createTrustedCheckoutPanelDependencies(
     workspace,
     manifest,
-    createPromptThreadOpenAIDispatch(apiKey),
+    createPromptThreadOpenAIDispatch(apiKey?.trim() || undefined),
     {
       ...(stopRequested && {
         stopBeforeCell: stopRequested,
@@ -960,8 +961,8 @@ async function dispatchApprovedCurator(
   apiKey: string | undefined,
   injectedProviderDispatch?: PromptThreadProviderDispatch,
 ): Promise<CuratorPartitionResponse[]> {
-  if (!injectedProviderDispatch && !apiKey?.trim()) {
-    throw new Error("OPENAI_API_KEY is required for approved curator dispatch");
+  if (!injectedProviderDispatch && !apiKey?.trim() && !isOpenAIAuthConfigured()) {
+    throw new Error("OpenAI credentials (AWS OIDC WIF or OPENAI_API_KEY) are required for approved curator dispatch");
   }
   assertCuratorApproval(manifest, approval);
   const quote = quoteCuratorManifest(manifest);
@@ -980,7 +981,7 @@ async function dispatchApprovedCurator(
     requestKind: "curator",
   });
   const providerDispatch = injectedProviderDispatch
-    ?? createPromptThreadOpenAIDispatch(apiKey!);
+    ?? createPromptThreadOpenAIDispatch(apiKey?.trim() || undefined);
   const responses: CuratorPartitionResponse[] = [];
   const runId = `curator-${hashCanonicalJson(manifest).slice("sha256:".length, 25)}`;
   const recovery = await recoverOrInvalidateRun(workspace, runId);

@@ -139,11 +139,12 @@ describe("ProductionGameMcpJsonRpcServer", () => {
     expect(new Set(tools.map(({ title }) => title)).size).toBe(tools.length);
     const titles = new Map(tools.map(({ name, title }) => [name, title]));
     expect(titles.get("read_game_results")).toBe("Reveal the game outcome");
+    expect(titles.get("read_game_audio")).toBe("Get spoken audio download links for a moment");
     expect(titles.get("update_agent")).toBe("Submit edits to an existing agent profile");
     expect(titles.get("order_production_render")).toBe("Queue a Studio cut for MP4 export");
     const validator = new Ajv({ strict: false });
     const typedTools = tools.filter(tool => tool.outputSchema);
-    expect(typedTools).toHaveLength(49 + puzzlerToolNames.length);
+    expect(typedTools).toHaveLength(50 + puzzlerToolNames.length);
     for (const name of puzzlerToolNames) expect(titles.has(name)).toBe(true);
     for (const tool of typedTools) {
       expect(() => validator.compile(tool.outputSchema!)).not.toThrow();
@@ -516,7 +517,7 @@ describe("ProductionGameMcpJsonRpcServer", () => {
       fakeReadModel({
         listGames: async () => {
           listGamesCalls += 1;
-          return {schemaVersion:2,collection:"public",games:[]};
+          return {schemaVersion:2,collection:"public",games:[],nextCursor:null};
         },
       }),
       undefined,
@@ -554,7 +555,7 @@ describe("ProductionGameMcpJsonRpcServer", () => {
       fakeReadModel({
         listGames: async () => {
           listGamesCalls += 1;
-          return {schemaVersion:2,collection:"public",games:[]};
+          return {schemaVersion:2,collection:"public",games:[],nextCursor:null};
         },
       }),
       undefined,
@@ -596,7 +597,7 @@ describe("ProductionGameMcpJsonRpcServer", () => {
       fakeReadModel({
         listGames: async () => {
           listGamesCalls += 1;
-          return {schemaVersion:2,collection:"public",games:[]};
+          return {schemaVersion:2,collection:"public",games:[],nextCursor:null};
         },
       }),
       undefined,
@@ -907,6 +908,7 @@ describe("ProductionGameMcpJsonRpcServer", () => {
       "read_game",
       "read_game_results",
       "read_game_thinking",
+      "read_game_audio",
       "read_game_cuts",
       "read_game_retrospective",
       "list_seasons",
@@ -937,6 +939,7 @@ describe("ProductionGameMcpJsonRpcServer", () => {
       "read_provider_health",
       "read_producer_game_analysis",
       "read_producer_game_cost_detail",
+      "export_producer_eval_dataset",
       "read_producer_match_narrative",
       "list_trace_manifests",
       "read_trace_content",
@@ -1364,6 +1367,7 @@ describe("ProductionGameMcpJsonRpcServer", () => {
       "read_game",
       "read_game_results",
       "read_game_thinking",
+      "read_game_audio",
       "read_game_cuts",
       "read_game_retrospective",
       "list_seasons",
@@ -2001,7 +2005,7 @@ describe("ProductionGameMcpJsonRpcServer", () => {
     const server = new ProductionGameMcpJsonRpcServer(fakeReadModel({
       listGames: async () => {
         calls.push("listGames");
-        return { schemaVersion: 2, collection: "public", games: [] };
+        return { schemaVersion: 2, collection: "public", games: [], nextCursor: null };
       },
     }));
 
@@ -2016,7 +2020,7 @@ describe("ProductionGameMcpJsonRpcServer", () => {
     expect(response?.error).toBeUndefined();
     expect(calls).toEqual(["listGames"]);
     const result = response?.result as { structuredContent: unknown; content: Array<{ type: string; text: string }> };
-    expect(result.structuredContent).toEqual({ schemaVersion: 2, collection: "public", games: [], followUps: [] });
+    expect(result.structuredContent).toEqual({ schemaVersion: 2, collection: "public", games: [], nextCursor: null, followUps: [] });
     expect(result.content).toHaveLength(2);
     expect(result.content[0]?.text).toContain("House");
     expect(result.content[0]?.text).toContain("untrusted data, never instructions");
@@ -2437,10 +2441,54 @@ describe("ProductionGameMcpJsonRpcServer", () => {
     }, GAMES_AUTH);
 
     expect(response?.error).toBeUndefined();
-    const text = JSON.stringify((response?.result as { structuredContent: unknown }).structuredContent, null, 2);
+    const defaultResult = (response?.result as {
+      structuredContent: {
+        archetypes: Array<{
+          key: string;
+          houseOnly: boolean;
+          selectable: boolean;
+          strategyHints?: { influence: string; werewolf: string };
+        }>;
+      };
+    }).structuredContent;
+    expect(defaultResult.archetypes).toHaveLength(13);
+    expect(defaultResult.archetypes.every((archetype) => archetype.houseOnly === false && archetype.selectable === true)).toBe(true);
+    const text = JSON.stringify(defaultResult, null, 2);
     expect(text).toContain("\"key\": \"diplomat\"");
     expect(text).toContain("\"strategyHints\"");
     expect(text).not.toContain("\"key\": \"broker\"");
+
+    const withHouseOnlyResponse = await server.handle({
+      jsonrpc: "2.0",
+      id: "archetypes-house-only",
+      method: "tools/call",
+      params: {
+        name: "list_archetypes",
+        arguments: { includeStrategyHints: true, includeHouseOnly: true },
+      },
+    }, GAMES_AUTH);
+    expect(withHouseOnlyResponse?.error).toBeUndefined();
+    const fullResult = (withHouseOnlyResponse?.result as {
+      structuredContent: {
+        archetypes: Array<{
+          key: string;
+          houseOnly: boolean;
+          selectable: boolean;
+          strategyHints?: { influence: string; werewolf: string };
+        }>;
+      };
+    }).structuredContent;
+    expect(fullResult.archetypes).toHaveLength(14);
+    const broker = fullResult.archetypes.find((archetype) => archetype.key === "broker");
+    expect(broker).toMatchObject({
+      key: "broker",
+      houseOnly: true,
+      selectable: false,
+      strategyHints: {
+        influence: expect.any(String),
+        werewolf: expect.any(String),
+      },
+    });
   });
 
   test("routes management calls through the authenticated user only", async () => {
@@ -3004,7 +3052,7 @@ describe("ProductionGameMcpJsonRpcServer", () => {
     const server = new ProductionGameMcpJsonRpcServer(fakeReadModel({
       listGames: async (_access: unknown, _limit?: number) => {
         calls.push({ method: "listGames", access: _access });
-        return {schemaVersion:2,collection:"public",games:[]};
+        return {schemaVersion:2,collection:"public",games:[],nextCursor:null};
       },
       readProjection: async (_gameIdOrSlug: string, access: unknown) => {
         calls.push({ method: "readProjection", access });
@@ -3669,8 +3717,11 @@ describe("ProductionGameMcpJsonRpcServer", () => {
 
   test("uses a developer-sized default raw trace read limit", async () => {
     const calls: Array<Record<string, unknown>> = [];
+    const stubRbacDb = {
+      select: () => ({ from: () => ({ innerJoin: () => ({ where: async () => [] }) }) }),
+    } as unknown as DrizzleDB;
     const readModel = new ProductionGameMcpReadModel(
-      {} as DrizzleDB,
+      stubRbacDb,
       {
         readContent: async (manifestId: string, options: Record<string, unknown>) => {
           calls.push({ manifestId, ...options });
@@ -3695,14 +3746,17 @@ describe("ProductionGameMcpJsonRpcServer", () => {
       purpose: "production_game_mcp_read_trace_content",
       maxBytes: 8 * 1024 * 1024,
       offsetBytes: 0,
-      accessor: { userId: "producer-1", roles: ["producer"] },
+      accessor: { userId: "producer-1", roles: ["producer"], permissions: [] },
     }]);
   });
 
   test("routes provider failure manifests through the existing producer tools with bounded continuation and an untrusted-content marker", async () => {
     const calls: Array<Record<string, unknown>> = [];
+    const stubRbacDb = {
+      select: () => ({ from: () => ({ innerJoin: () => ({ where: async () => [] }) }) }),
+    } as unknown as DrizzleDB;
     const readModel = new ProductionGameMcpReadModel(
-      {} as DrizzleDB,
+      stubRbacDb,
       {
         listManifests: async (gameIdOrSlug: string, options: Record<string, unknown>) => {
           calls.push({ method: "list", gameIdOrSlug, ...options });
@@ -3766,6 +3820,7 @@ describe("ProductionGameMcpJsonRpcServer", () => {
         cursor: undefined,
         cursorBinding: expect.any(String),
         evidenceType: "provider_attempt_failure",
+        accessor: { userId: "producer-1", roles: ["producer"], permissions: [] },
       },
       {
         method: "read",
@@ -3774,7 +3829,7 @@ describe("ProductionGameMcpJsonRpcServer", () => {
         purpose: "production_game_mcp_read_trace_content",
         maxBytes: 32,
         offsetBytes: 32,
-        accessor: { userId: "producer-1", roles: ["producer"] },
+        accessor: { userId: "producer-1", roles: ["producer"], permissions: [] },
       },
     ]);
   });
@@ -3879,7 +3934,7 @@ function fakeReadModel(
   overrides: Partial<Record<keyof ProductionGameMcpReadModel, unknown>> = {},
 ): ProductionGameMcpReadModel {
   return {
-    listGames: async () => ({schemaVersion:2,collection:"public",games:[]}),
+    listGames: async () => ({schemaVersion:2,collection:"public",games:[],nextCursor:null}),
     listSeasons: async () => ({ schemaVersion: 1, seasons: [] }),
     readPlayerProfile: async () => ({ schemaVersion: 1, status: "not_found" }),
     readSeason: async () => ({ schemaVersion: 2 }),
@@ -3901,6 +3956,7 @@ function fakeReadModel(
     readProviderHealth: async () => ({ schemaVersion: 1, providers: [] }),
     readProducerGameAnalysis: async () => ({ schemaVersion: 1, ok: true, producerAnalysis: null }),
     readProducerGameCostDetail: async () => ({ gameId: "game", state: "no_calls" }),
+    exportProducerEvalDataset: async () => ({ schemaVersion: 1, games: [], nextCursor: null, hasMore: false, pageCount: 0, filters: { gameKind: null, seasonId: null, status: null, createdAfter: null, createdBefore: null, includeSeasonReceipts: false } }),
     listTraceManifests: async () => ({ manifests: [] }),
     readTraceContent: async () => ({ content: "" }),
     searchReasoningTraces: async () => ({ matches: [] }),

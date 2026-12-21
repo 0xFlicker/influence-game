@@ -20,6 +20,7 @@
     "avatar-storage:rotate": "bun run src/scripts/rotate-private-avatar-storage-keys.ts",
     "auth:bootstrap-operator": "bun run src/scripts/bootstrap-initial-operator.ts",
     "auth:identity-inventory": "bun run src/scripts/preflight-auth-identities.ts",
+    "auth:backfill-state": "bun run src/scripts/backfill-auth-state.ts",
     "prompt-thread:lab": "bun run src/scripts/prompt-thread-lab.ts",
     "mcp:trace": "bun run src/trace-mcp/server.ts",
     "storage:inventory": "bun run src/scripts/migrate-storage-payloads.ts inventory",
@@ -28,7 +29,9 @@
     "storage:cutover": "bun run src/scripts/migrate-storage-payloads.ts cutover",
     "voices:prepare-samples": "bun run src/scripts/prepare-voice-samples.ts",
     "cutouts:backfill": "bun run src/scripts/backfill-character-cutouts.ts",
+    "avatars:backfill-transparent": "bun run src/scripts/backfill-transparent-avatars.ts",
     "traces:purge": "bun run src/scripts/purge-private-traces.ts",
+    "puzzler:retire-legacy": "bun run src/scripts/retire-legacy-puzzler.ts",
     "billing:sync-catalog": "DRIZZLE_MIGRATIONS_DIR=./drizzle bun run src/scripts/sync-billing-catalog.ts"
   },
   "dependencies": {

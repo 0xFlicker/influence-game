@@ -81,7 +81,7 @@ export async function HouseGameRoute(props: Omit<HouseGameEntryProps, "identity"
   let initialGame;
   let initialPreview: EpisodePreview | undefined;
   let initialPostgameMedia: PublicPostgameMediaResponse | undefined;
-  if (props.mode !== "highlights" && props.mode !== "replay") {
+  if (props.mode !== "highlights") {
     const shouldFetchEpisode = props.mode === "entry" && metadata.status === "completed";
     const [gameResult, previewResult] = await Promise.allSettled([
       getServerGame(identity.slug, bootstrapOptions()),

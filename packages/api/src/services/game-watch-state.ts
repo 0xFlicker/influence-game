@@ -261,7 +261,7 @@ export async function buildGameWatchState(
   let [players, result, persistedEvents, audioHead] = await Promise.all([
     preloaded?.players !== undefined
       ? preloaded.players
-      : loadPlayerIdentities(db, game.id, config),
+      : loadPlayerIdentities(db, game.id, config, game.status === "waiting"),
     preloaded?.terminalResult !== undefined
       ? preloaded.terminalResult
       : shouldLoadResult ? loadTerminalResult(db, game.id) : Promise.resolve(null),
@@ -379,7 +379,7 @@ export async function getGameWatchReplayFrames(
   const [players, persistedEvents, audioReady] = await Promise.all([
     preloaded?.players !== undefined
       ? preloaded.players
-      : loadPlayerIdentities(db, game.id, parsedConfig),
+      : loadPlayerIdentities(db, game.id, parsedConfig, game.status === "waiting"),
     preloaded?.persistedEvents !== undefined
       ? preloaded.persistedEvents
       : getPersistedGameEvents(db, game.id),
@@ -456,6 +456,7 @@ async function loadPlayerIdentities(
   db: GameWatchDB,
   gameId: string,
   config: Record<string, unknown>,
+  preferCurrentAvatar = false,
 ): Promise<PlayerIdentity[]> {
   const rows = await db
     .select({
@@ -484,7 +485,9 @@ async function loadPlayerIdentities(
     const currentAgent = row.agentProfileId
       ? currentAgentByProfileId.get(row.agentProfileId) ?? null
       : null;
-    const avatarUrl = stringFromConfig(persona.avatarUrl) ?? currentAgent?.avatarUrl;
+    const avatarUrl = preferCurrentAvatar
+      ? (currentAgent?.avatarUrl ?? stringFromConfig(persona.avatarUrl))
+      : (stringFromConfig(persona.avatarUrl) ?? currentAgent?.avatarUrl);
     return {
       id: row.id,
       name: personaName ?? "Unknown",

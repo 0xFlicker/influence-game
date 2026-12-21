@@ -111,13 +111,24 @@ test("Puzzler operator access follows the current session across administration,
     throw new Error("Unexpected request " + url);
   }, { preconnect: globalThis.fetch.preconnect }) as typeof fetch;
 
-  const ui = (id: "guest" | "producer" | "operator") => {
+  const ui = (id: "guest" | "producer" | "operator" | "deferred-operator") => {
     if (id === "guest") clearAuthToken();
     else storeAuthToken(id);
-    const auth = { authenticated: id !== "guest", ready: true, account: id === "guest" ? null : {
-      id, roles: id === "producer" ? ["producer"] : ["puzzlemaster"],
-      permissions: id === "operator" ? ["manage_competitions"] : [],
-    } } as InfluenceAuthState;
+    const auth = id === "deferred-operator"
+      ? ({
+        authenticated: true,
+        ready: true,
+        account: null,
+        tokenClaims: {
+          userId: "operator",
+          roles: ["puzzlemaster"],
+          permissions: ["manage_competitions"],
+        },
+      } as InfluenceAuthState)
+      : ({ authenticated: id !== "guest", ready: true, account: id === "guest" ? null : {
+        id, roles: id === "producer" ? ["producer"] : ["puzzlemaster"],
+        permissions: id === "operator" ? ["manage_competitions"] : [],
+      } } as InfluenceAuthState);
     return <QueryClientProvider client={client}><InfluenceAuthContext.Provider value={auth}>
       {path.startsWith("/admin")
         ? <AdminShell><div>Competition workspace</div></AdminShell>
@@ -134,6 +145,19 @@ test("Puzzler operator access follows the current session across administration,
     expect(view.queryByText("Puzzler")).toBeNull();
     allowed = true;
     await act(() => client.refetchQueries({ queryKey: ["puzzler-access"] }));
+    await view.findByText("Competition workspace");
+    expect(view.getAllByText("Puzzler").length).toBeGreaterThan(0);
+    // Navigating across Puzzler sub-routes keeps AdminShell mounted (no loading flash/cache wipe) while re-verifying access.
+    const accessCallsBeforeNav = requests.filter(url => url === "/api/admin/puzzler/access").length;
+    path = "/admin/puzzler/games/ferry/matches";
+    view.rerender(ui("operator"));
+    expect(view.queryByText("Connecting to administration…")).toBeNull();
+    expect(view.getByText("Competition workspace")).toBeDefined();
+    await act(async () => { await Promise.resolve(); });
+    expect(requests.filter(url => url === "/api/admin/puzzler/access").length).toBeGreaterThan(accessCallsBeforeNav);
+
+    // Deferred operator session (account null, permissions from tokenClaims) still resolves Puzzler access.
+    view.rerender(ui("deferred-operator"));
     await view.findByText("Competition workspace");
     expect(view.getAllByText("Puzzler").length).toBeGreaterThan(0);
     allowed = false;

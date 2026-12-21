@@ -349,7 +349,11 @@ export async function anonymousApiFetch<T>(path: string, options?: RequestInit):
   }
 }
 
-export function apiFetch<T>(path: string, options?: RequestInit, decode?: (response: Response) => Promise<T>): Promise<T> {
+export interface ApiFetchOptions extends RequestInit {
+  retryOnDatabaseWaking?: boolean;
+}
+
+export function apiFetch<T>(path: string, options?: ApiFetchOptions, decode?: (response: Response) => Promise<T>): Promise<T> {
   const operation = analyticsOperation(path, options?.method ?? "GET");
   return measureProductRequest(operation, attemptId =>
     observeApiRequest(path, options, attemptId, observation => unmeasuredApiFetch(path, options, decode, observation)),
@@ -421,7 +425,7 @@ function waitForRetryDelay(ms: number, signal?: AbortSignal | null): Promise<voi
 
 async function unmeasuredApiFetch<T>(
   path: string,
-  options: RequestInit | undefined,
+  options: ApiFetchOptions | undefined,
   decode: ((response: Response) => Promise<T>) | undefined,
   observation: RequestObservation,
 ): Promise<T> {
@@ -464,21 +468,42 @@ async function unmeasuredApiFetch<T>(
   if (token) {
     headers["Authorization"] = `Bearer ${token}`;
   }
-  const generationPath = ['/api/agent-profiles/anonymous','/api/agent-profiles/generate','/api/agent-profiles/creation-assistant','/api/agent-profiles/edit-assistant','/api/agent-profiles/avatar/generate-draft'].includes(path);
-  const requestIdentity = generationPath ? `inference:${Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${token}:${path}:${String(options?.body ?? '')}`)))).map(b=>b.toString(16).padStart(2,'0')).join('')}` : null;
+  const generationPath = ['/api/agent-profiles/anonymous','/api/agent-profiles/generate','/api/agent-profiles/creation-assistant','/api/agent-profiles/creation-turn','/api/agent-profiles/edit-assistant','/api/agent-profiles/avatar/generate-draft'].includes(path);
+  const requestIdentityBody = (() => {
+    const raw = String(options?.body ?? "");
+    if (path !== "/api/agent-profiles/anonymous" || !raw) return raw;
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        // Derive anonymous idempotency only from character input so response-loss
+        // retries with a refreshed Turnstile proof replay the original request.
+        return JSON.stringify({
+          message: parsed.message,
+          creationTraitIds: parsed.creationTraitIds,
+        });
+      }
+    } catch {
+      // Fall back to raw serialized body when non-JSON.
+    }
+    return raw;
+  })();
+  const requestIdentity = generationPath ? `inference:${Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${token}:${path}:${requestIdentityBody}`)))).map(b=>b.toString(16).padStart(2,'0')).join('')}` : null;
   if(requestIdentity) {
     const id = window.sessionStorage.getItem(requestIdentity) ?? crypto.randomUUID();
     window.sessionStorage.setItem(requestIdentity,id);
     headers['Idempotency-Key']=id;
   }
+  const { retryOnDatabaseWaking, ...fetchOptions } = options ?? {};
   const url = resolveApiUrl(path);
   Object.assign(headers, stagingGateHeaders(url));
-  const method = (options?.method ?? "GET").toUpperCase();
+  const method = (fetchOptions.method ?? "GET").toUpperCase();
   const canRetryDatabaseWake =
-    method === "GET"
-    || method === "HEAD"
-    || (method === "PATCH" && path === "/api/profile")
-    || (method === "POST" && /^\/api\/admin\/production\/games\/[^/]+\/source$/.test(path));
+    retryOnDatabaseWaking !== undefined
+      ? retryOnDatabaseWaking
+      : method === "GET"
+        || method === "HEAD"
+        || (method === "PATCH" && path === "/api/profile")
+        || (method === "POST" && /^\/api\/admin\/production\/games\/[^/]+\/source$/.test(path));
 
   let res!: Response;
   let retriedAfterRefresh = false;
@@ -487,7 +512,7 @@ async function unmeasuredApiFetch<T>(
     for (let attempt = 0; ; attempt += 1) {
       observation.stage = "transport";
       res = await fetch(url, {
-        ...options,
+        ...fetchOptions,
         headers,
       });
       observation.response = res;
@@ -497,7 +522,7 @@ async function unmeasuredApiFetch<T>(
       if (isDatabaseWakingResponse(res.status, text)) {
         markHouseWaking();
         if (canRetryDatabaseWake && attempt < MAX_DATABASE_WAKE_RETRIES) {
-          await waitForRetryDelay(databaseWakeRetryDelayMs(res), options?.signal);
+          await waitForRetryDelay(databaseWakeRetryDelayMs(res), fetchOptions.signal);
           continue;
         }
       }
@@ -1061,6 +1086,7 @@ export interface AdminGameSummary extends GameSummary {
   hiddenAt?: string;
   providerSuspended?: boolean;
   cost?: AdminGameCostSummary | null;
+  viewCount?: number;
   completionSettlement: GameCompletionSettlementSummary;
   houseCuts?: AdminHouseCutsSummary;
   providerFailures?: AdminProviderFailureSummary | AdminProviderFailureSummaryUnavailable;
@@ -1225,6 +1251,9 @@ export interface AdminGameCostSummary {
   totalTokens: number;
   actualCostMicrousd: number;
   estimatedCostMicrousd: number;
+  totalCostMicrousd?: number;
+  totalCostUsd?: number;
+  costSource?: string;
   costCurrency: string;
   costSourceCounts: Record<string, number>;
   captureSourceCounts: Record<string, number>;
@@ -2595,9 +2624,12 @@ export async function authorizeMcpOAuth(
   request: McpOAuthAuthorizeRequest,
   decision: McpOAuthDecision,
   selectedScopes?: string[],
+  options?: { signal?: AbortSignal },
 ): Promise<McpOAuthAuthorizeResponse> {
   return apiFetch("/api/oauth/mcp/authorize", {
     method: "POST",
+    signal: options?.signal,
+    retryOnDatabaseWaking: decision === "inspect",
     body: JSON.stringify({
       ...request,
       decision,
@@ -2710,6 +2742,7 @@ export type AgentContentSnapshot = Pick<SavedAgent, "name" | "personality" | "pe
 export interface SavedAgent {
   profileHref?: string | null;
   transparentBodyUrl?: string | null;
+  transparentAvatarUrl?: string | null;
   submittedArtwork?: { imageUrl: string | null; hasFullBody: boolean } | null;
   reviewState?: "accepted" | "reviewing" | "held";
   voiceId?: string | null;
@@ -3427,21 +3460,163 @@ export async function deleteAgent(id: string): Promise<void> {
   await apiFetch(`/api/agent-profiles/${id}`, { method: "DELETE" });
 }
 
+export interface AnonymousUsageSummary {
+  used: boolean;
+  count?: number;
+  limit?: number;
+  remaining?: number;
+  humanSessionValid?: boolean;
+}
+
 export interface AnonymousCreationTurn {
+  action?: import("@influence/engine/agent-creation-assistant").AgentCreationAction;
   reply: string;
   profile: GeneratePersonalityResult | null;
+  updatedFields?: import("@influence/engine/agent-creation-assistant").CharacterField[];
+  continuationToken?: string;
+  usage?: {
+    used: boolean;
+    count: number;
+    limit: number;
+    remaining: number;
+  };
 }
-export async function getAnonymousCharacterUsage(): Promise<{ used: boolean }> {
+
+export interface AgentCreationTurnRequest {
+  message: string;
+  creationTraitIds: AgentCreationTraitId[];
+  history?: string[];
+  draft?: Partial<
+    Record<
+      import("@influence/engine/agent-creation-assistant").CharacterField,
+      string
+    >
+  >;
+  sections?: import("@influence/engine/agent-creation-assistant").CharacterField[];
+  hasImage?: boolean;
+  editing?: boolean;
+  continuationToken?: string;
+}
+
+export interface AgentCreationTurnResponse {
+  action: import("@influence/engine/agent-creation-assistant").AgentCreationAction;
+  reply: string;
+  profile: GeneratePersonalityResult | null;
+  updatedFields: import("@influence/engine/agent-creation-assistant").CharacterField[];
+  continuationToken?: string;
+}
+
+export async function runAgentCreationTurn(
+  input: AgentCreationTurnRequest,
+): Promise<AgentCreationTurnResponse> {
+  return apiFetch("/api/agent-profiles/creation-turn", {
+    method: "POST",
+    body: JSON.stringify(input),
+    signal: AbortSignal.timeout(60_000),
+  });
+}
+
+export async function getAnonymousCharacterUsage(): Promise<AnonymousUsageSummary> {
   return apiFetch("/api/agent-profiles/anonymous", {
     credentials: "include",
   });
 }
-export async function generateAnonymousCharacter(message: string, creationTraitIds: AgentCreationTraitId[]): Promise<AnonymousCreationTurn> {
+
+export async function warmAnonymousHumanVerification(
+  turnstileToken: string,
+  signal?: AbortSignal,
+): Promise<{
+  verified: true;
+  anonymousProof: string;
+  expiresAt?: string;
+  db: "warm" | "waking" | "cold";
+}> {
+  const url = resolveApiUrl("/api/agent-profiles/anonymous/warm");
+  const response = await fetch(url, {
+    method: "POST",
+    credentials: "include",
+    cache: "no-store",
+    signal,
+    headers: {
+      "Content-Type": "application/json",
+      ...stagingGateHeaders(url),
+    },
+    body: JSON.stringify({ turnstileToken }),
+  });
+  if (!response.ok) {
+    const text = await readApiErrorBody(response, true);
+    throw apiErrorFromResponse(response, text);
+  }
+  return response.json() as Promise<{
+    verified: true;
+    anonymousProof: string;
+    expiresAt?: string;
+    db: "warm" | "waking" | "cold";
+  }>;
+}
+
+export interface GenerateAnonymousCharacterOptions {
+  turnstileToken?: string;
+  history?: string[];
+  draft?: Partial<
+    Record<
+      import("@influence/engine/agent-creation-assistant").CharacterField,
+      string
+    >
+  >;
+  sections?: import("@influence/engine/agent-creation-assistant").CharacterField[];
+  stage?: "soul" | "full";
+  continuationToken?: string;
+}
+
+export async function generateAnonymousCharacter(
+  message: string,
+  creationTraitIds: AgentCreationTraitId[],
+  turnstileOrOptions?: string | GenerateAnonymousCharacterOptions,
+): Promise<AnonymousCreationTurn> {
+  const options: GenerateAnonymousCharacterOptions =
+    typeof turnstileOrOptions === "string"
+      ? { turnstileToken: turnstileOrOptions }
+      : (turnstileOrOptions ?? {});
   return apiFetch("/api/agent-profiles/anonymous", {
     method: "POST",
     credentials: "include",
-    body: JSON.stringify({ message, creationTraitIds }),
+    body: JSON.stringify({
+      message,
+      creationTraitIds,
+      ...(options.turnstileToken ? { turnstileToken: options.turnstileToken } : {}),
+      ...(options.history?.length ? { history: options.history } : {}),
+      ...(options.draft ? { draft: options.draft } : {}),
+      ...(options.sections?.length ? { sections: options.sections } : {}),
+      ...(options.stage ? { stage: options.stage } : {}),
+      ...(options.continuationToken ? { continuationToken: options.continuationToken } : {}),
+    }),
     signal: AbortSignal.timeout(60_000),
+  });
+}
+
+export interface AnonymousVisualDesignRequest {
+  name: string;
+  gender: string;
+  personaKey: string;
+  personality: string;
+  backstory: string;
+  performanceInstructions?: string;
+  existingVisualDesign?: string;
+  creationTraitIds: AgentCreationTraitId[];
+  visualNote?: string;
+  turnstileToken?: string;
+}
+
+export async function generateAnonymousVisualDesign(
+  input: AnonymousVisualDesignRequest,
+  signal?: AbortSignal,
+): Promise<{ visualDesign: string; db: "warm" | "waking" }> {
+  return apiFetch("/api/agent-profiles/anonymous/visual-design", {
+    method: "POST",
+    credentials: "include",
+    body: JSON.stringify(input),
+    signal: signal ?? AbortSignal.timeout(45_000),
   });
 }
 
@@ -3728,8 +3903,59 @@ export interface GamePresentation {
   messages: Array<{ id: number; entry: WsTranscriptEntry }>;
 }
 
-export function getGamePresentation(id: string, afterSequence: number, signal?: AbortSignal): Promise<GamePresentation> {
-  return apiFetch(`/api/games/${id}/presentation?afterSequence=${afterSequence}`, { signal });
+function extractStaticWatchPlayerIdentity(player: GameWatchPlayer) {
+  return {
+    persona: player.persona,
+    ...(player.personaKey !== undefined && { personaKey: player.personaKey }),
+    ...(player.avatarUrl !== undefined && { avatarUrl: player.avatarUrl }),
+    ...(player.currentAgent !== undefined && { currentAgent: player.currentAgent }),
+    ...(player.modelPreference !== undefined && { modelPreference: player.modelPreference }),
+  };
+}
+
+function hydrateCompactFramePlayers(
+  frames: GameWatchReplayFrame[],
+  identityPlayers: readonly GameWatchPlayer[],
+): GameWatchReplayFrame[] {
+  if (!frames.length || !identityPlayers.length) return frames;
+  const staticIdentityById = new Map(
+    identityPlayers.map((player) => [player.id, extractStaticWatchPlayerIdentity(player)] as const),
+  );
+  return frames.map((frame) => ({
+    ...frame,
+    players: frame.players.map((player) => {
+      if (player.persona !== undefined) return player;
+      const identity = staticIdentityById.get(player.id);
+      if (!identity) return player;
+      return {
+        ...identity,
+        id: player.id,
+        name: player.name,
+        status: player.status,
+        shielded: player.shielded,
+        ...(player.pressureStatus !== undefined && { pressureStatus: player.pressureStatus }),
+        ...(player.exposeScore !== undefined && { exposeScore: player.exposeScore }),
+      };
+    }),
+  }));
+}
+
+export function hydrateCompactGamePresentation(presentation: GamePresentation): GamePresentation {
+  if (!presentation.frames.length || !presentation.watchState?.players?.length) return presentation;
+  return {
+    ...presentation,
+    frames: hydrateCompactFramePlayers(presentation.frames, presentation.watchState.players),
+  };
+}
+
+export function hydrateCompactReplayWatchFrames(frames: GameWatchReplayFrame[]): GameWatchReplayFrame[] {
+  if (frames.length <= 1 || !frames[0]?.players?.length) return frames;
+  return hydrateCompactFramePlayers(frames, frames[0].players);
+}
+
+export async function getGamePresentation(id: string, afterSequence: number, signal?: AbortSignal): Promise<GamePresentation> {
+  const presentation = await apiFetch<GamePresentation>(`/api/games/${id}/presentation?afterSequence=${afterSequence}&compact=1`, { signal });
+  return hydrateCompactGamePresentation(presentation);
 }
 
 export async function getGameReplayWatchFrames(
@@ -3747,10 +3973,12 @@ export async function getGameReplayWatchFrames(
   if (options.presentationOnly !== undefined) {
     params.set("presentationOnly", String(options.presentationOnly));
   }
+  params.set("compact", "1");
   const query = params.size === 0 ? "" : `?${params.toString()}`;
-  return apiFetch(`/api/games/${id}/replay-watch-frames${query}`, {
+  const frames = await apiFetch<GameWatchReplayFrame[]>(`/api/games/${id}/replay-watch-frames${query}`, {
     signal: options.signal,
   });
+  return hydrateCompactReplayWatchFrames(frames);
 }
 
 // ---------------------------------------------------------------------------
@@ -4075,6 +4303,7 @@ export interface AdminUser {
   publicProfileId: string | null;
   walletAddress: string | null;
   displayName: string | null;
+  publicIdentityOnboarding?: AuthenticatedPublicIdentity["publicIdentityOnboarding"] | null;
   roles: string[];
   permissions: string[];
   createdAt: string;

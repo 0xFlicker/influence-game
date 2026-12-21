@@ -38,6 +38,7 @@ export interface PublicAgentAvatarPreview {
   gamesPlayed: number | null;
   gamesWon: number | null;
   modelPreference?: ModelPreference;
+  uncroppedFullBody?: boolean;
 }
 
 interface AgentAvatarPreviewProps extends PublicAgentAvatarPreview {
@@ -58,6 +59,7 @@ export function AgentAvatarPreview({
   gamesPlayed,
   gamesWon,
   modelPreference,
+  uncroppedFullBody = false,
   size = "10",
   previewContent,
 }: AgentAvatarPreviewProps) {
@@ -133,6 +135,7 @@ export function AgentAvatarPreview({
           persona={persona ?? personaKey ?? "strategic"}
           name={name}
           size={size}
+          uncroppedFullBody={uncroppedFullBody}
         />
       </button>
 
@@ -156,6 +159,7 @@ export function AgentAvatarPreview({
                 gamesPlayed={gamesPlayed}
                 gamesWon={gamesWon}
                 modelPreference={modelPreference}
+                uncroppedFullBody={uncroppedFullBody}
               />
             )}
           </div>
@@ -174,6 +178,7 @@ export function AgentAvatarPreviewContent({
   gamesPlayed,
   gamesWon,
   modelPreference,
+  uncroppedFullBody = false,
 }: PublicAgentAvatarPreview) {
   const stats = getAgentAvatarPreviewStats(gamesPlayed, gamesWon);
   const roleLabel = role?.trim() || getPersonaLabel(personaKey);
@@ -187,6 +192,7 @@ export function AgentAvatarPreviewContent({
           persona={persona ?? personaKey ?? "strategic"}
           name={name}
           size="32"
+          uncroppedFullBody={uncroppedFullBody}
         />
       </div>
       <div className="mt-3 text-center">

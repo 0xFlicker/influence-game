@@ -322,8 +322,8 @@ export const creditReservations = pgTable(
   ],
 );
 
-export const creditLedgerEntries = pgTable(
-  "credit_ledger_entries",
+export const houseCreditLedgerEntries = pgTable(
+  "house_credit_ledger_entries",
   {
     id: text("id").primaryKey(),
     userId: text("user_id")
@@ -345,9 +345,9 @@ export const creditLedgerEntries = pgTable(
       .defaultNow(),
   },
   (t) => [
-    index("credit_ledger_entries_user_created_idx").on(t.userId, t.createdAt),
+    index("house_credit_ledger_entries_user_created_idx").on(t.userId, t.createdAt),
     check(
-      "credit_ledger_entries_type_check",
+      "house_credit_ledger_entries_type_check",
       sql`${t.entryType} IN ('subscription_grant', 'pack_purchase', 'reservation_debit', 'reservation_refund', 'early_exit_rebate', 'subscription_expired', 'admin_grant', 'admin_adjustment')`,
     ),
   ],

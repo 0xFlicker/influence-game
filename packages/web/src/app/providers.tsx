@@ -133,12 +133,16 @@ function AuthExperience({ children }: { children: React.ReactNode }) {
   const [legalAcceptanceOverridePublicId, setLegalAcceptanceOverridePublicId] =
     useState<string | null>(null);
   const identityPublicIdRef = useRef<string | null>(null);
+  const identityRef = useRef<AuthenticatedPublicIdentity | null>(null);
+  const identityDismissedRef = useRef(false);
   const signedIn = authenticated;
   const signedInRef = useRef(signedIn);
 
   useLayoutEffect(() => {
     signedInRef.current = signedIn;
-  }, [signedIn]);
+    identityRef.current = identity;
+    identityDismissedRef.current = identityDismissed;
+  }, [identity, identityDismissed, signedIn]);
 
   const syncIdentity = useCallback((value: unknown, resolved = value != null) => {
     const payload = resolved
@@ -179,8 +183,20 @@ function AuthExperience({ children }: { children: React.ReactNode }) {
       const identity = (event as CustomEvent<AuthenticatedPublicIdentity>).detail;
       if (identity?.publicId) syncIdentity(identity, true);
     }
+    function handleAgentCreated() {
+      if (
+        identityRef.current?.publicIdentityOnboarding.state === "deferrable"
+        && !identityDismissedRef.current
+      ) {
+        setExplicitDeferrableIdentityOpen(true);
+      }
+    }
     window.addEventListener("auth:identity-updated", handleIdentityUpdated);
-    return () => window.removeEventListener("auth:identity-updated", handleIdentityUpdated);
+    window.addEventListener("house:agent-created", handleAgentCreated);
+    return () => {
+      window.removeEventListener("auth:identity-updated", handleIdentityUpdated);
+      window.removeEventListener("house:agent-created", handleAgentCreated);
+    };
   }, [syncIdentity]);
 
   const inviteState = useMemo<InviteState>(() => ({

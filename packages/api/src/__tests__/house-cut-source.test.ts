@@ -1,5 +1,5 @@
 import { beforeEach, expect, test } from "bun:test";
-import { eq } from "drizzle-orm";
+import { asc, eq } from "drizzle-orm";
 import { werewolfResultsFixture } from "@influence/engine/fixtures/werewolf-results";
 import { cutInfluenceFixture } from "@influence/engine/house-cuts/fixtures";
 import { schema, type DrizzleDB } from "../db/index.js";
@@ -26,7 +26,7 @@ test("real loader supports direct Public and Unlisted reads, with audience isola
     expect(JSON.stringify(mystery)).not.toMatch(/SECRET_|protectedId|attackTargetId|investigation|winnerIds/);
     expect(mystery.evidence.every(e => e.replayHref?.includes("audience=mystery"))).toBe(true);
   }
-  expect((await db.select().from(schema.werewolfEvents)).map(row => row.event)).toEqual(events);
+  expect((await db.select().from(schema.werewolfEvents).orderBy(asc(schema.werewolfEvents.sequence))).map(row => row.event)).toEqual(events);
   await expect(loadHouseCutSource(db, slug, "public")).rejects.toThrow("Choose mystery");
   await db.update(schema.games).set({ hiddenAt: new Date().toISOString() }).where(eq(schema.games.id, id));
   await expect(loadHouseCutSource(db, slug, "omniscient")).rejects.toThrow("unavailable");

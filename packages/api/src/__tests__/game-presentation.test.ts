@@ -115,8 +115,38 @@ test("live delivery holds an entire phase, then matches replay with stable speec
   const app = new Hono().route("/", createGameRoutes(db));
   const replay = await app.request(`/api/games/${gameId}/presentation?afterSequence=0`);
   expect(replay.status).toBe(200);
-  const replayBody = await replay.json() as {messages: Array<{entry: {text: string}}>};
+  const replayBody = await replay.json() as {
+    watchState: { players: Array<{ id: string; persona?: string }> };
+    frames: Array<{ players: Array<{ id: string; status: string; shielded: boolean; persona?: string; currentAgent?: unknown }> }>;
+    messages: Array<{entry: {text: string}}>;
+  };
   expect(replayBody.messages.map(row => row.entry.text)).toContain("A private huddle contribution");
+  const compactReplay = await app.request(`/api/games/${gameId}/presentation?afterSequence=0&compact=1`);
+  expect(compactReplay.status).toBe(200);
+  expect(compactReplay.headers.get("cache-control")).toBe("public, max-age=60, s-maxage=3600");
+  const compactBody = await compactReplay.json() as typeof replayBody;
+  expect(compactBody.watchState.players).toEqual(replayBody.watchState.players);
+  expect(compactBody.frames.length).toBe(replayBody.frames.length);
+  for (const frame of compactBody.frames) {
+    for (const player of frame.players) {
+      expect(player.persona).toBeUndefined();
+      expect(player.currentAgent).toBeUndefined();
+    }
+  }
+  const fullFramesRes = await app.request(`/api/games/${gameId}/replay-watch-frames?afterSequence=0&presentationOnly=true`);
+  expect(fullFramesRes.status).toBe(200);
+  expect(fullFramesRes.headers.get("cache-control")).toBe("public, max-age=60, s-maxage=3600");
+  const compactFramesRes = await app.request(`/api/games/${gameId}/replay-watch-frames?afterSequence=0&presentationOnly=true&compact=1`);
+  expect(compactFramesRes.status).toBe(200);
+  const compactFrames = await compactFramesRes.json() as typeof replayBody.frames;
+  expect(compactFrames.length).toBeGreaterThan(1);
+  expect(compactFrames[0]!.players[0]!.persona).toBeDefined();
+  for (const frame of compactFrames.slice(1)) {
+    for (const player of frame.players) {
+      expect(player.persona).toBeUndefined();
+      expect(player.currentAgent).toBeUndefined();
+    }
+  }
   await db.insert(schema.transcripts).values({gameId,round:0,phase:Phase.INTRODUCTION,fromPlayerId:"a",scope:"public",text:"Historical unanchored speech",timestamp:1,captureVersion:null});
   await db.update(schema.games).set({status:"in_progress"}).where(eq(schema.games.id,gameId));
   expect((await readGamePresentation(db,gameId))?.throughSequence).toBe(0);

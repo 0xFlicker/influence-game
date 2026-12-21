@@ -1,0 +1,1242 @@
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import {
+  computeRenderCostMicrousd,
+  emptyStudioSessionSpendSummary,
+  isCreditOperationKind,
+  isValidStudioSessionId,
+  microusdToMillicredits,
+  PRO_VIEWER_MIN_BILLABLE_MILLICREDITS,
+  STUDIO_SESSION_ID_HEADER,
+  type CreditLedgerEntryType,
+  type CreditOperationKind,
+  type CreditQuote,
+  type StudioSessionSpendByKindItem,
+  type StudioSessionSpendSummary,
+} from "@influence/engine/credit-metering";
+import { DEFAULT_VISUAL_IMAGE_MODEL, type VisualImageModelId } from "@influence/engine/visual-mode";
+import { schema, type DrizzleDB } from "../db/index.js";
+import {
+  estimateAudioClipRetryBudgetUsd,
+  estimateAudioClipUsd,
+  type GeminiAudioDeliveryMode,
+} from "./audio-provider.js";
+
+export { STUDIO_SESSION_ID_HEADER };
+
+export type CreditMeteringTx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
+export type CreditMeteringDb = DrizzleDB | CreditMeteringTx;
+
+export type CreditAccountRow = typeof schema.creditAccounts.$inferSelect;
+export type CreditHoldRow = typeof schema.creditHolds.$inferSelect;
+export type CreditLedgerEntryRow = typeof schema.creditLedgerEntries.$inferSelect;
+
+export class InsufficientCreditsError extends Error {
+  readonly status = 402 as const;
+  readonly availableMillicredits: number;
+  readonly requiredMillicredits: number;
+
+  constructor(
+    message: string,
+    details: { availableMillicredits: number; requiredMillicredits: number },
+  ) {
+    super(message);
+    this.name = "InsufficientCreditsError";
+    this.availableMillicredits = details.availableMillicredits;
+    this.requiredMillicredits = details.requiredMillicredits;
+  }
+}
+
+export class CreditAccountPausedError extends Error {
+  readonly status = 403 as const;
+
+  constructor(message = "Credit account is paused") {
+    super(message);
+    this.name = "CreditAccountPausedError";
+  }
+}
+
+export class CreditMeteringInputError extends Error {
+  readonly status = 400 as const;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "CreditMeteringInputError";
+  }
+}
+
+function assertNonEmptyString(value: string, label: string, maxLength = 256): string {
+  if (typeof value !== "string") {
+    throw new CreditMeteringInputError(`${label} must be a string`);
+  }
+  const trimmed = value.trim();
+  if (trimmed.length < 1 || trimmed.length > maxLength) {
+    throw new CreditMeteringInputError(`Invalid ${label}`);
+  }
+  return trimmed;
+}
+
+function assertNonNegativeSafeInt(value: number, label: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new CreditMeteringInputError(`${label} must be a non-negative integer`);
+  }
+  return value === 0 ? 0 : value;
+}
+
+function assertSafeInt(value: number, label: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) {
+    throw new CreditMeteringInputError(`${label} must be an integer`);
+  }
+  return value === 0 ? 0 : value;
+}
+
+function normalizeOptionalSessionId(value: string | null | undefined): string | null {
+  if (value === undefined || value === null || value === "") return null;
+  if (!isValidStudioSessionId(value)) {
+    throw new CreditMeteringInputError("Invalid Studio session ID");
+  }
+  return value.toLowerCase();
+}
+
+function toSafeNonNegativeInt(raw: string | number | null | undefined): number {
+  if (raw === null || raw === undefined) return 0;
+  const parsed = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return 0;
+  return Math.trunc(parsed);
+}
+
+/**
+ * Strictly validate an incoming `X-Studio-Session-Id` header value.
+ * Returns `undefined` when omitted or empty; throws `CreditMeteringInputError` (400) if malformed.
+ */
+export function extractStudioSessionId(headerValue: string | undefined): string | undefined {
+  if (headerValue === undefined || headerValue === "") return undefined;
+  if (!isValidStudioSessionId(headerValue)) {
+    throw new CreditMeteringInputError("Invalid X-Studio-Session-Id header");
+  }
+  return headerValue.toLowerCase();
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Hold Idempotency Keys (shared by Wave 2 & Wave 3)
+// ---------------------------------------------------------------------------
+
+export function renderJobHoldKey(jobId: string, executionId?: string): string {
+  return executionId ? `render_job:${jobId}:${executionId}` : `render_job:${jobId}`;
+}
+
+export function visualRepairHoldKey(jobId: string): string {
+  return `visual_repair:${jobId}`;
+}
+
+export function houseCutHoldKey(jobId: string, attemptKey?: string): string {
+  return attemptKey ? `house_cut:${jobId}:${attemptKey}` : `house_cut:${jobId}`;
+}
+
+export function audioTrackHoldKey(trackId: string): string {
+  return `audio_track:${trackId}`;
+}
+
+export function audioRetakeHoldKey(jobId: string): string {
+  return `audio_retake:${jobId}`;
+}
+
+// ---------------------------------------------------------------------------
+// Account Provisioning & Locking
+// ---------------------------------------------------------------------------
+
+export interface EnsureCreditAccountOptions {
+  isProducer?: boolean;
+  /** Lock the account row `FOR UPDATE` (requires active transaction). */
+  lockForUpdate?: boolean;
+  /**
+   * When true, `isProducer` applies only to initial row creation (when no account exists yet)
+   * and NEVER automatically upgrades an existing `credit_enforced` account under the row lock.
+   */
+  preserveExistingBillingMode?: boolean;
+}
+
+/**
+ * Ensure a `credit_accounts` row exists for `userId`.
+ * Auto-provisions `tier: "producer", billing_mode: "admin_metered"` when `isProducer` is true,
+ * otherwise `tier: "free", billing_mode: "credit_enforced"`.
+ * Safely upgrades a `free` / `credit_enforced` account to `producer` / `admin_metered`
+ * when `isProducer` is true without clobbering any existing balances or manual `exempt` mode.
+ */
+export async function ensureCreditAccount(
+  dbOrTx: CreditMeteringDb,
+  userId: string,
+  options: EnsureCreditAccountOptions = {},
+): Promise<CreditAccountRow> {
+  const normalizedUserId = assertNonEmptyString(userId, "userId", 200);
+  const initialTier = options.isProducer ? "producer" : "free";
+  const initialMode = options.isProducer ? "admin_metered" : "credit_enforced";
+
+  await dbOrTx
+    .insert(schema.creditAccounts)
+    .values({
+      userId: normalizedUserId,
+      tier: initialTier,
+      billingMode: initialMode,
+    })
+    .onConflictDoNothing({ target: schema.creditAccounts.userId });
+
+  const selectBase = dbOrTx
+    .select()
+    .from(schema.creditAccounts)
+    .where(eq(schema.creditAccounts.userId, normalizedUserId));
+  const [account] = options.lockForUpdate ? await selectBase.for("update") : await selectBase;
+  if (!account) {
+    throw new Error(`Failed to provision credit account for user ${normalizedUserId}`);
+  }
+
+  if (
+    options.isProducer
+    && account.billingMode === "credit_enforced"
+    && !options.preserveExistingBillingMode
+  ) {
+    const [upgraded] = await dbOrTx
+      .update(schema.creditAccounts)
+      .set({
+        tier: "producer",
+        billingMode: "admin_metered",
+        version: sql`${schema.creditAccounts.version} + 1`,
+        updatedAt: new Date(),
+      })
+      .where(eq(schema.creditAccounts.userId, normalizedUserId))
+      .returning();
+    if (upgraded) return upgraded;
+  } else if (
+    options.isProducer
+    && account.tier !== "producer"
+    && !options.preserveExistingBillingMode
+  ) {
+    const [upgraded] = await dbOrTx
+      .update(schema.creditAccounts)
+      .set({
+        tier: "producer",
+        version: sql`${schema.creditAccounts.version} + 1`,
+        updatedAt: new Date(),
+      })
+      .where(eq(schema.creditAccounts.userId, normalizedUserId))
+      .returning();
+    if (upgraded) return upgraded;
+  }
+
+  return account;
+}
+
+// ---------------------------------------------------------------------------
+// Two-Phase Reserve -> Settle / Release / Uncertain Lifecycle
+// ---------------------------------------------------------------------------
+
+export interface ReserveCreditHoldInput {
+  idempotencyKey: string;
+  userId: string;
+  studioSessionId?: string | null;
+  gameId?: string | null;
+  operationKind: CreditOperationKind;
+  targetId: string;
+  holdMillicredits: number;
+  isProducer?: boolean;
+  /**
+   * When true, `isProducer` applies only to initial row creation and never upgrades an
+   * existing `credit_enforced` account (evaluated atomically under the account row lock).
+   */
+  preserveExistingBillingMode?: boolean;
+  /** Default true: enforces `PRO_VIEWER_MIN_BILLABLE_MILLICREDITS` on billable `credit_enforced` holds. */
+  enforceMinBillable?: boolean;
+}
+
+export interface ReserveCreditHoldResult {
+  hold: CreditHoldRow;
+  account: CreditAccountRow;
+  created: boolean;
+}
+
+/**
+ * Read-only credit headroom preflight matching `reserveCreditHold`'s provisioning and enforcement
+ * semantics without inserting or mutating `credit_accounts` on rejection.
+ */
+export async function assertOperatorCreditHeadroom(
+  db: Pick<DrizzleDB, "select">,
+  userId: string,
+  requiredMillicredits: number,
+  options: { isProducer?: boolean; enforceMinBillable?: boolean } = {},
+): Promise<void> {
+  const requested = assertNonNegativeSafeInt(requiredMillicredits, "requiredMillicredits");
+  if (requested <= 0) return;
+  const effectiveRequired = options.enforceMinBillable === false
+    ? requested
+    : Math.max(requested, PRO_VIEWER_MIN_BILLABLE_MILLICREDITS);
+  const normalizedUserId = assertNonEmptyString(userId, "userId", 200);
+  const [account] = await db
+    .select()
+    .from(schema.creditAccounts)
+    .where(eq(schema.creditAccounts.userId, normalizedUserId))
+    .limit(1);
+  if (!account) {
+    if (options.isProducer === false) {
+      throw new InsufficientCreditsError(
+        `Insufficient credits: 0 mCr available, ${effectiveRequired} mCr required`,
+        { availableMillicredits: 0, requiredMillicredits: effectiveRequired },
+      );
+    }
+    return;
+  }
+  if (account.billingMode !== "credit_enforced") return;
+  if (account.paused) {
+    throw new CreditAccountPausedError();
+  }
+  const available = account.purchasedMillicredits + account.grantMillicredits - account.heldMillicredits;
+  if (available < effectiveRequired) {
+    throw new InsufficientCreditsError(
+      `Insufficient credits: ${available} mCr available, ${effectiveRequired} mCr required`,
+      { availableMillicredits: available, requiredMillicredits: effectiveRequired },
+    );
+  }
+}
+
+/**
+ * Reserve a credit hold atomically (idempotent on `idempotencyKey`).
+ * Global lock order across all metering primitives is ALWAYS `credit_accounts` -> `credit_holds`.
+ */
+export async function reserveCreditHold(
+  dbOrTx: CreditMeteringDb,
+  input: ReserveCreditHoldInput,
+): Promise<ReserveCreditHoldResult> {
+  const idempotencyKey = assertNonEmptyString(input.idempotencyKey, "idempotencyKey", 256);
+  const userId = assertNonEmptyString(input.userId, "userId", 200);
+  const targetId = assertNonEmptyString(input.targetId, "targetId", 256);
+  const requestedHold = assertNonNegativeSafeInt(input.holdMillicredits, "holdMillicredits");
+  const studioSessionId = normalizeOptionalSessionId(input.studioSessionId);
+  const gameId = input.gameId ? assertNonEmptyString(input.gameId, "gameId", 200) : null;
+  if (!isCreditOperationKind(input.operationKind)) {
+    throw new CreditMeteringInputError(`Invalid credit operation kind: ${String(input.operationKind)}`);
+  }
+
+  return dbOrTx.transaction(async (tx) => {
+    const account = await ensureCreditAccount(tx, userId, {
+      isProducer: input.isProducer,
+      lockForUpdate: true,
+      preserveExistingBillingMode: input.preserveExistingBillingMode,
+    });
+
+    const [existing] = await tx
+      .select()
+      .from(schema.creditHolds)
+      .where(eq(schema.creditHolds.idempotencyKey, idempotencyKey))
+      .for("update");
+    if (existing) {
+      if (
+        existing.userId !== userId
+        || existing.operationKind !== input.operationKind
+        || existing.targetId !== targetId
+      ) {
+        throw new CreditMeteringInputError("Credit hold idempotency key already used for a different operation");
+      }
+      return { hold: existing, account, created: false };
+    }
+
+    let effectiveHold = requestedHold;
+    if (account.billingMode === "credit_enforced") {
+      if (account.paused) {
+        throw new CreditAccountPausedError();
+      }
+      if (requestedHold > 0 && input.enforceMinBillable !== false) {
+        effectiveHold = Math.max(requestedHold, PRO_VIEWER_MIN_BILLABLE_MILLICREDITS);
+      }
+      const available = account.purchasedMillicredits + account.grantMillicredits - account.heldMillicredits;
+      if (available < effectiveHold) {
+        throw new InsufficientCreditsError(
+          `Insufficient credits: ${available} mCr available, ${effectiveHold} mCr required`,
+          { availableMillicredits: available, requiredMillicredits: effectiveHold },
+        );
+      }
+    }
+
+    const now = new Date();
+    const [hold] = await tx
+      .insert(schema.creditHolds)
+      .values({
+        idempotencyKey,
+        userId,
+        studioSessionId,
+        gameId,
+        operationKind: input.operationKind,
+        targetId,
+        heldMillicredits: effectiveHold,
+        state: "held",
+        createdAt: now,
+      })
+      .returning();
+
+    const [updatedAccount] = await tx
+      .update(schema.creditAccounts)
+      .set({
+        heldMillicredits: account.heldMillicredits + effectiveHold,
+        version: account.version + 1,
+        updatedAt: now,
+      })
+      .where(eq(schema.creditAccounts.userId, userId))
+      .returning();
+
+    return {
+      hold: hold!,
+      account: updatedAccount!,
+      created: true,
+    };
+  });
+}
+
+type HoldLookup = { holdId: string; idempotencyKey?: undefined } | { holdId?: undefined; idempotencyKey: string };
+
+function holdWhere(lookup: HoldLookup) {
+  if (lookup.holdId !== undefined) {
+    return eq(schema.creditHolds.id, assertNonEmptyString(lookup.holdId, "holdId", 64));
+  }
+  return eq(schema.creditHolds.idempotencyKey, assertNonEmptyString(lookup.idempotencyKey, "idempotencyKey", 256));
+}
+
+export type SettleCreditHoldInput = HoldLookup & {
+  /** True provider COGS in integer micro-USD, or `null` when provider pricing is unknown (`unpriced: true`). */
+  providerCostMicrousd: number | null;
+  pricingSource: string;
+  /**
+   * Optional billable cap in millicredits for `credit_enforced` preemption/retry 1x billing protection.
+   * True `providerCostMicrousd` COGS is ALWAYS recorded in full regardless of this cap.
+   */
+  maxBilledMillicredits?: number;
+  /** Default true: enforces `PRO_VIEWER_MIN_BILLABLE_MILLICREDITS` on non-zero `credit_enforced` debits. */
+  enforceMinBillable?: boolean;
+};
+
+export interface SettleCreditHoldResult {
+  hold: CreditHoldRow;
+  ledgerEntry: CreditLedgerEntryRow;
+  account: CreditAccountRow;
+  alreadySettled: boolean;
+}
+
+/**
+ * Atomically settle a `held` or `uncertain` credit hold to `captured` (idempotent if already `captured`).
+ * Releases the hold from `held_millicredits`, computes `billedMillicredits` via `microusdToMillicredits`,
+ * deducts `grant_millicredits` first then `purchased_millicredits` for `credit_enforced`, and inserts an
+ * append-only row into `credit_ledger_entries`.
+ */
+export async function settleCreditHold(
+  dbOrTx: CreditMeteringDb,
+  input: SettleCreditHoldInput,
+): Promise<SettleCreditHoldResult> {
+  const pricingSource = assertNonEmptyString(input.pricingSource, "pricingSource", 128);
+  const providerCostMicrousd = input.providerCostMicrousd === null
+    ? null
+    : assertNonNegativeSafeInt(input.providerCostMicrousd, "providerCostMicrousd");
+  const maxBilledMillicredits = input.maxBilledMillicredits === undefined
+    ? undefined
+    : assertNonNegativeSafeInt(input.maxBilledMillicredits, "maxBilledMillicredits");
+  const predicate = holdWhere(input);
+
+  return dbOrTx.transaction(async (tx) => {
+    const [peek] = await tx
+      .select({ userId: schema.creditHolds.userId })
+      .from(schema.creditHolds)
+      .where(predicate);
+    if (!peek) {
+      throw new CreditMeteringInputError("Credit hold not found");
+    }
+
+    // Lock credit_accounts BEFORE credit_holds to preserve a single deadlock-free lock order.
+    const account = await ensureCreditAccount(tx, peek.userId, { lockForUpdate: true });
+    const [hold] = await tx
+      .select()
+      .from(schema.creditHolds)
+      .where(predicate)
+      .for("update");
+    if (!hold) {
+      throw new CreditMeteringInputError("Credit hold not found");
+    }
+
+    if (hold.state === "captured") {
+      const [existingEntry] = await tx
+        .select()
+        .from(schema.creditLedgerEntries)
+        .where(
+          and(
+            eq(schema.creditLedgerEntries.holdId, hold.id),
+            inArray(schema.creditLedgerEntries.entryType, ["debit", "admin_telemetry"]),
+          ),
+        )
+        .limit(1);
+      if (!existingEntry) {
+        throw new Error(`Captured credit hold ${hold.id} is missing its settlement ledger entry`);
+      }
+      return { hold, ledgerEntry: existingEntry, account, alreadySettled: true };
+    }
+
+    if (hold.state === "released") {
+      throw new CreditMeteringInputError("Cannot settle a released credit hold");
+    }
+
+    const unpriced = providerCostMicrousd === null;
+    const rawBilled = unpriced ? 0 : microusdToMillicredits(providerCostMicrousd);
+
+    let billedMillicredits: number;
+    let entryType: "debit" | "admin_telemetry";
+    let nextGrant = account.grantMillicredits;
+    let nextPurchased = account.purchasedMillicredits;
+
+    if (account.billingMode === "credit_enforced") {
+      entryType = "debit";
+      const minApplied = rawBilled > 0 && input.enforceMinBillable !== false
+        ? Math.max(rawBilled, PRO_VIEWER_MIN_BILLABLE_MILLICREDITS)
+        : rawBilled;
+      billedMillicredits = maxBilledMillicredits !== undefined
+        ? Math.min(minApplied, maxBilledMillicredits)
+        : minApplied;
+
+      const fromGrant = Math.min(nextGrant, billedMillicredits);
+      nextGrant -= fromGrant;
+      const remaining = billedMillicredits - fromGrant;
+      const fromPurchased = Math.min(nextPurchased, remaining);
+      nextPurchased -= fromPurchased;
+    } else if (account.billingMode === "exempt") {
+      entryType = "admin_telemetry";
+      billedMillicredits = 0;
+    } else {
+      // admin_metered: track full billed credit equivalent without mutating credit balances.
+      entryType = "admin_telemetry";
+      billedMillicredits = rawBilled;
+    }
+
+    const now = new Date();
+    const nextHeld = Math.max(0, account.heldMillicredits - hold.heldMillicredits);
+
+    const [updatedHold] = await tx
+      .update(schema.creditHolds)
+      .set({
+        state: "captured",
+        settledAt: now,
+      })
+      .where(eq(schema.creditHolds.id, hold.id))
+      .returning();
+
+    const [updatedAccount] = await tx
+      .update(schema.creditAccounts)
+      .set({
+        grantMillicredits: nextGrant,
+        purchasedMillicredits: nextPurchased,
+        heldMillicredits: nextHeld,
+        version: account.version + 1,
+        updatedAt: now,
+      })
+      .where(eq(schema.creditAccounts.userId, account.userId))
+      .returning();
+
+    const [ledgerEntry] = await tx
+      .insert(schema.creditLedgerEntries)
+      .values({
+        userId: hold.userId,
+        studioSessionId: hold.studioSessionId,
+        holdId: hold.id,
+        gameId: hold.gameId,
+        operationKind: hold.operationKind,
+        targetId: hold.targetId,
+        entryType,
+        providerCostMicrousd,
+        billedMillicredits,
+        unpriced,
+        pricingSource,
+        createdAt: now,
+      })
+      .returning();
+
+    return {
+      hold: updatedHold!,
+      ledgerEntry: ledgerEntry!,
+      account: updatedAccount!,
+      alreadySettled: false,
+    };
+  });
+}
+
+export type ReleaseCreditHoldInput = HoldLookup;
+
+export interface ReleaseCreditHoldResult {
+  hold: CreditHoldRow;
+  account: CreditAccountRow;
+  released: boolean;
+}
+
+/**
+ * Idempotently transition a `held` or `uncertain` credit hold to `released` with zero debit.
+ * Returns `null` if no matching hold exists.
+ */
+export async function releaseCreditHold(
+  dbOrTx: CreditMeteringDb,
+  input: ReleaseCreditHoldInput,
+): Promise<ReleaseCreditHoldResult | null> {
+  const predicate = holdWhere(input);
+
+  return dbOrTx.transaction(async (tx) => {
+    const [peek] = await tx
+      .select({ userId: schema.creditHolds.userId })
+      .from(schema.creditHolds)
+      .where(predicate);
+    if (!peek) return null;
+
+    const account = await ensureCreditAccount(tx, peek.userId, { lockForUpdate: true });
+    const [hold] = await tx
+      .select()
+      .from(schema.creditHolds)
+      .where(predicate)
+      .for("update");
+    if (!hold) return null;
+
+    if (hold.state === "released") {
+      return { hold, account, released: false };
+    }
+    if (hold.state === "captured") {
+      throw new CreditMeteringInputError("Cannot release an already-captured credit hold");
+    }
+
+    const now = new Date();
+    const nextHeld = Math.max(0, account.heldMillicredits - hold.heldMillicredits);
+
+    const [updatedHold] = await tx
+      .update(schema.creditHolds)
+      .set({
+        state: "released",
+        settledAt: now,
+      })
+      .where(eq(schema.creditHolds.id, hold.id))
+      .returning();
+
+    const [updatedAccount] = await tx
+      .update(schema.creditAccounts)
+      .set({
+        heldMillicredits: nextHeld,
+        version: account.version + 1,
+        updatedAt: now,
+      })
+      .where(eq(schema.creditAccounts.userId, account.userId))
+      .returning();
+
+    return {
+      hold: updatedHold!,
+      account: updatedAccount!,
+      released: true,
+    };
+  });
+}
+
+export type MarkCreditHoldUncertainInput = HoldLookup;
+
+export interface MarkCreditHoldUncertainResult {
+  hold: CreditHoldRow;
+  account: CreditAccountRow;
+  transitioned: boolean;
+}
+
+/**
+ * Transition a `held` credit hold to `uncertain`, retaining `held_millicredits`
+ * until explicitly reconciled via `settleCreditHold` or `releaseCreditHold`.
+ * Returns `null` if no matching hold exists.
+ */
+export async function markCreditHoldUncertain(
+  dbOrTx: CreditMeteringDb,
+  input: MarkCreditHoldUncertainInput,
+): Promise<MarkCreditHoldUncertainResult | null> {
+  const predicate = holdWhere(input);
+
+  return dbOrTx.transaction(async (tx) => {
+    const [peek] = await tx
+      .select({ userId: schema.creditHolds.userId })
+      .from(schema.creditHolds)
+      .where(predicate);
+    if (!peek) return null;
+
+    const account = await ensureCreditAccount(tx, peek.userId, { lockForUpdate: true });
+    const [hold] = await tx
+      .select()
+      .from(schema.creditHolds)
+      .where(predicate)
+      .for("update");
+    if (!hold) return null;
+
+    if (hold.state === "uncertain") {
+      return { hold, account, transitioned: false };
+    }
+    if (hold.state !== "held") {
+      throw new CreditMeteringInputError(`Cannot mark ${hold.state} credit hold as uncertain`);
+    }
+
+    const [updatedHold] = await tx
+      .update(schema.creditHolds)
+      .set({ state: "uncertain" })
+      .where(eq(schema.creditHolds.id, hold.id))
+      .returning();
+
+    return {
+      hold: updatedHold!,
+      account,
+      transitioned: true,
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Target-Scoped Hold Helpers (for background workers without extra FK columns)
+// ---------------------------------------------------------------------------
+
+/**
+ * Locate the most recent open (`held` or `uncertain`) hold for `(operationKind, targetId)`.
+ */
+export async function findActiveCreditHoldForTarget(
+  dbOrTx: CreditMeteringDb,
+  operationKind: CreditOperationKind,
+  targetId: string,
+): Promise<CreditHoldRow | null> {
+  const [hold] = await dbOrTx
+    .select()
+    .from(schema.creditHolds)
+    .where(
+      and(
+        eq(schema.creditHolds.operationKind, operationKind),
+        eq(schema.creditHolds.targetId, targetId),
+        inArray(schema.creditHolds.state, ["held", "uncertain"]),
+      ),
+    )
+    .orderBy(desc(schema.creditHolds.createdAt))
+    .limit(1);
+  return hold ?? null;
+}
+
+export async function settleActiveCreditHoldForTarget(
+  dbOrTx: CreditMeteringDb,
+  input: {
+    operationKind: CreditOperationKind;
+    targetId: string;
+    providerCostMicrousd: number | null;
+    pricingSource: string;
+    maxBilledMillicredits?: number;
+    enforceMinBillable?: boolean;
+  },
+): Promise<SettleCreditHoldResult | null> {
+  const active = await findActiveCreditHoldForTarget(dbOrTx, input.operationKind, input.targetId);
+  if (!active) return null;
+  return settleCreditHold(dbOrTx, {
+    holdId: active.id,
+    providerCostMicrousd: input.providerCostMicrousd,
+    pricingSource: input.pricingSource,
+    ...(input.maxBilledMillicredits !== undefined ? { maxBilledMillicredits: input.maxBilledMillicredits } : {}),
+    ...(input.enforceMinBillable !== undefined ? { enforceMinBillable: input.enforceMinBillable } : {}),
+  });
+}
+
+export async function releaseActiveCreditHoldForTarget(
+  dbOrTx: CreditMeteringDb,
+  operationKind: CreditOperationKind,
+  targetId: string,
+): Promise<ReleaseCreditHoldResult | null> {
+  const active = await findActiveCreditHoldForTarget(dbOrTx, operationKind, targetId);
+  if (!active) return null;
+  return releaseCreditHold(dbOrTx, { holdId: active.id });
+}
+
+export async function markActiveCreditHoldUncertainForTarget(
+  dbOrTx: CreditMeteringDb,
+  operationKind: CreditOperationKind,
+  targetId: string,
+): Promise<MarkCreditHoldUncertainResult | null> {
+  const active = await findActiveCreditHoldForTarget(dbOrTx, operationKind, targetId);
+  if (!active) return null;
+  return markCreditHoldUncertain(dbOrTx, { holdId: active.id });
+}
+
+// ---------------------------------------------------------------------------
+// Direct Append-Only Ledger Entries (purchase / grant / refund / adjustment / unheld)
+// ---------------------------------------------------------------------------
+
+export interface RecordDirectLedgerEntryInput {
+  userId: string;
+  studioSessionId?: string | null;
+  holdId?: string | null;
+  gameId?: string | null;
+  operationKind: CreditOperationKind;
+  targetId: string;
+  entryType: CreditLedgerEntryType;
+  providerCostMicrousd?: number | null;
+  billedMillicredits: number;
+  unpriced?: boolean;
+  pricingSource: string;
+  isProducer?: boolean;
+  preserveExistingBillingMode?: boolean;
+  /** Which balance bucket `refund` or `adjustment` modifies (defaults to `"purchased"`). */
+  bucket?: "purchased" | "grant";
+}
+
+export interface RecordDirectLedgerEntryResult {
+  ledgerEntry: CreditLedgerEntryRow;
+  account: CreditAccountRow;
+}
+
+/**
+ * Insert an append-only ledger entry outside a hold settlement
+ * (`purchase`, `grant`, `refund`, `adjustment`, or unheld legacy `debit` / `admin_telemetry`).
+ */
+export async function recordDirectLedgerEntry(
+  dbOrTx: CreditMeteringDb,
+  input: RecordDirectLedgerEntryInput,
+): Promise<RecordDirectLedgerEntryResult> {
+  const userId = assertNonEmptyString(input.userId, "userId", 200);
+  const targetId = assertNonEmptyString(input.targetId, "targetId", 256);
+  const pricingSource = assertNonEmptyString(input.pricingSource, "pricingSource", 128);
+  const studioSessionId = normalizeOptionalSessionId(input.studioSessionId);
+  const gameId = input.gameId ? assertNonEmptyString(input.gameId, "gameId", 200) : null;
+  const holdId = input.holdId ? assertNonEmptyString(input.holdId, "holdId", 64) : null;
+  const providerCostMicrousd = input.providerCostMicrousd === undefined || input.providerCostMicrousd === null
+    ? null
+    : assertNonNegativeSafeInt(input.providerCostMicrousd, "providerCostMicrousd");
+  const billedMillicredits = input.entryType === "adjustment"
+    ? assertSafeInt(input.billedMillicredits, "billedMillicredits")
+    : assertNonNegativeSafeInt(input.billedMillicredits, "billedMillicredits");
+  if (!isCreditOperationKind(input.operationKind)) {
+    throw new CreditMeteringInputError(`Invalid credit operation kind: ${String(input.operationKind)}`);
+  }
+
+  return dbOrTx.transaction(async (tx) => {
+    const account = await ensureCreditAccount(tx, userId, {
+      isProducer: input.isProducer,
+      lockForUpdate: true,
+      preserveExistingBillingMode: input.preserveExistingBillingMode,
+    });
+
+    let nextPurchased = account.purchasedMillicredits;
+    let nextGrant = account.grantMillicredits;
+    let balanceChanged = false;
+    const bucket = input.bucket ?? "purchased";
+
+    switch (input.entryType) {
+      case "purchase":
+        nextPurchased += billedMillicredits;
+        balanceChanged = billedMillicredits !== 0;
+        break;
+      case "grant":
+        nextGrant += billedMillicredits;
+        balanceChanged = billedMillicredits !== 0;
+        break;
+      case "refund":
+        if (bucket === "grant") nextGrant += billedMillicredits;
+        else nextPurchased += billedMillicredits;
+        balanceChanged = billedMillicredits !== 0;
+        break;
+      case "adjustment":
+        if (bucket === "grant") {
+          if (nextGrant + billedMillicredits < 0) {
+            throw new CreditMeteringInputError("Adjustment would reduce grant balance below zero");
+          }
+          nextGrant += billedMillicredits;
+        } else {
+          if (nextPurchased + billedMillicredits < 0) {
+            throw new CreditMeteringInputError("Adjustment would reduce purchased balance below zero");
+          }
+          nextPurchased += billedMillicredits;
+        }
+        balanceChanged = billedMillicredits !== 0;
+        break;
+      case "debit":
+        if (account.billingMode === "credit_enforced") {
+          const fromGrant = Math.min(nextGrant, billedMillicredits);
+          nextGrant -= fromGrant;
+          const remaining = billedMillicredits - fromGrant;
+          const fromPurchased = Math.min(nextPurchased, remaining);
+          nextPurchased -= fromPurchased;
+          balanceChanged = fromGrant > 0 || fromPurchased > 0;
+        }
+        break;
+      case "admin_telemetry":
+        break;
+    }
+
+    const now = new Date();
+    let updatedAccount = account;
+    if (balanceChanged) {
+      const [row] = await tx
+        .update(schema.creditAccounts)
+        .set({
+          purchasedMillicredits: nextPurchased,
+          grantMillicredits: nextGrant,
+          version: account.version + 1,
+          updatedAt: now,
+        })
+        .where(eq(schema.creditAccounts.userId, userId))
+        .returning();
+      updatedAccount = row!;
+    }
+
+    const [ledgerEntry] = await tx
+      .insert(schema.creditLedgerEntries)
+      .values({
+        userId,
+        studioSessionId,
+        holdId,
+        gameId,
+        operationKind: input.operationKind,
+        targetId,
+        entryType: input.entryType,
+        providerCostMicrousd,
+        billedMillicredits,
+        unpriced: input.unpriced ?? (providerCostMicrousd === null && (input.entryType === "debit" || input.entryType === "admin_telemetry")),
+        pricingSource,
+        createdAt: now,
+      })
+      .returning();
+
+    return {
+      ledgerEntry: ledgerEntry!,
+      account: updatedAccount,
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Pure Indexed SQL Session Spend Read Model (ZERO S3 / payloadColumn reads)
+// ---------------------------------------------------------------------------
+
+/**
+ * Pure indexed SQL aggregate over `credit_holds` and `credit_ledger_entries` for a Studio session.
+ * Never reads S3 / `payloadColumn` objects.
+ */
+export async function readStudioSessionSpend(
+  db: Pick<DrizzleDB, "select">,
+  userId: string,
+  studioSessionId: string,
+): Promise<StudioSessionSpendSummary> {
+  const normalizedUserId = assertNonEmptyString(userId, "userId", 200);
+  if (!isValidStudioSessionId(studioSessionId)) {
+    throw new CreditMeteringInputError("Invalid Studio session ID");
+  }
+  const normalizedSessionId = studioSessionId.toLowerCase();
+
+  const holds = schema.creditHolds;
+  const ledger = schema.creditLedgerEntries;
+
+  const [holdRows, ledgerRows] = await Promise.all([
+    db
+      .select({
+        operationKind: holds.operationKind,
+        heldMillicredits: sql<string>`COALESCE(SUM(${holds.heldMillicredits}), 0)::bigint`,
+        activeCount: sql<number>`COUNT(*)::int`,
+        uncertainCount: sql<number>`COUNT(*) FILTER (WHERE ${holds.state} = 'uncertain')::int`,
+      })
+      .from(holds)
+      .where(
+        and(
+          eq(holds.userId, normalizedUserId),
+          eq(holds.studioSessionId, normalizedSessionId),
+          inArray(holds.state, ["held", "uncertain"]),
+        ),
+      )
+      .groupBy(holds.operationKind),
+    db
+      .select({
+        operationKind: ledger.operationKind,
+        settledMillicredits: sql<string>`COALESCE(SUM(GREATEST(${ledger.billedMillicredits}, 0)), 0)::bigint`,
+        providerCostMicrousd: sql<string>`COALESCE(SUM(COALESCE(${ledger.providerCostMicrousd}, 0)), 0)::bigint`,
+        settledCount: sql<number>`COUNT(*)::int`,
+        unpricedCount: sql<number>`COUNT(*) FILTER (WHERE ${ledger.unpriced})::int`,
+      })
+      .from(ledger)
+      .where(
+        and(
+          eq(ledger.userId, normalizedUserId),
+          eq(ledger.studioSessionId, normalizedSessionId),
+          inArray(ledger.entryType, ["debit", "admin_telemetry"]),
+        ),
+      )
+      .groupBy(ledger.operationKind),
+  ]);
+
+  const summary = emptyStudioSessionSpendSummary(normalizedSessionId);
+  const ensureKind = (kind: CreditOperationKind): StudioSessionSpendByKindItem => {
+    let entry = summary.byKind[kind];
+    if (!entry) {
+      entry = {
+        heldMillicredits: 0,
+        settledMillicredits: 0,
+        providerCostMicrousd: 0,
+        count: 0,
+        unpricedCount: 0,
+        uncertainCount: 0,
+      };
+      summary.byKind[kind] = entry;
+    }
+    return entry;
+  };
+
+  for (const row of holdRows) {
+    if (!isCreditOperationKind(row.operationKind)) continue;
+    const held = toSafeNonNegativeInt(row.heldMillicredits);
+    const active = toSafeNonNegativeInt(row.activeCount);
+    const uncertain = toSafeNonNegativeInt(row.uncertainCount);
+    const bucket = ensureKind(row.operationKind);
+    bucket.heldMillicredits += held;
+    bucket.count += active;
+    bucket.uncertainCount += uncertain;
+    summary.heldMillicredits += held;
+    summary.activeHolds += active;
+    summary.uncertainCount += uncertain;
+  }
+
+  for (const row of ledgerRows) {
+    if (!isCreditOperationKind(row.operationKind)) continue;
+    const settled = toSafeNonNegativeInt(row.settledMillicredits);
+    const cost = toSafeNonNegativeInt(row.providerCostMicrousd);
+    const settledCount = toSafeNonNegativeInt(row.settledCount);
+    const unpriced = toSafeNonNegativeInt(row.unpricedCount);
+    const bucket = ensureKind(row.operationKind);
+    bucket.settledMillicredits += settled;
+    bucket.providerCostMicrousd += cost;
+    bucket.count += settledCount;
+    bucket.unpricedCount += unpriced;
+    summary.settledMillicredits += settled;
+    summary.providerCostMicrousd += cost;
+    summary.unpricedCount += unpriced;
+  }
+
+  return summary;
+}
+
+// ---------------------------------------------------------------------------
+// Shared Pricing & Quote Estimation Helpers (Wave 2 + Wave 3 Single Pricing Table)
+// ---------------------------------------------------------------------------
+
+/** Conservative per-scene base image generation cost in micro-USD (aligned with `visual-pricing.ts`). */
+const VISUAL_MODEL_BASE_SCENE_MICROUSD: Readonly<Record<VisualImageModelId, number>> = {
+  "google:gemini-nano-banana-3": 60_000,
+  "google:gemini-nano-banana-2.1": 60_000,
+  "google:gemini-3-pro-image": 180_000,
+  "openai:gpt-image-2.6": 120_000,
+};
+
+const VISUAL_VERIFICATION_MICROUSD = 15_000;
+const VISUAL_FALLBACK_UNPRICED_MICROUSD = 100_000;
+
+export interface VisualSceneQuoteInput {
+  imageModel?: VisualImageModelId | string | null;
+  sceneCount?: number;
+  /** Default true: includes head+identity localization verification pass. */
+  includeVerification?: boolean;
+  /** Repair mode (`verify` skips primary image synthesis; `review` is zero provider cost). */
+  mode?: "regenerate" | "harmonize" | "verify" | "continue" | "review" | "forms";
+}
+
+export function estimateVisualSceneQuote(input: VisualSceneQuoteInput = {}): CreditQuote {
+  const itemCount = assertNonNegativeSafeInt(input.sceneCount ?? 1, "sceneCount");
+  if (itemCount === 0 || input.mode === "review") {
+    return {
+      minMillicredits: 0,
+      maxHoldMillicredits: 0,
+      estimatedProviderCostMicrousd: 0,
+      unpriced: false,
+      pricingSource: "visual-catalog-2026-12",
+      itemCount,
+    };
+  }
+
+  if (input.mode === "verify") {
+    const estimatedProviderCostMicrousd = VISUAL_VERIFICATION_MICROUSD * itemCount;
+    const minMillicredits = microusdToMillicredits(estimatedProviderCostMicrousd);
+    return {
+      minMillicredits,
+      maxHoldMillicredits: microusdToMillicredits(estimatedProviderCostMicrousd * 2),
+      estimatedProviderCostMicrousd,
+      unpriced: false,
+      pricingSource: "visual-verification-2026-12",
+      itemCount,
+    };
+  }
+
+  const modelKey = input.imageModel ?? DEFAULT_VISUAL_IMAGE_MODEL;
+  const knownBase = modelKey in VISUAL_MODEL_BASE_SCENE_MICROUSD
+    ? VISUAL_MODEL_BASE_SCENE_MICROUSD[modelKey as VisualImageModelId]
+    : undefined;
+  const unpriced = knownBase === undefined;
+  const baseImageMicrousd = knownBase ?? VISUAL_FALLBACK_UNPRICED_MICROUSD;
+  const verificationMicrousd = input.includeVerification === false ? 0 : VISUAL_VERIFICATION_MICROUSD;
+  const perSceneMicrousd = baseImageMicrousd + verificationMicrousd;
+  const estimatedProviderCostMicrousd = perSceneMicrousd * itemCount;
+  const minMillicredits = microusdToMillicredits(estimatedProviderCostMicrousd);
+  // Reserve 2x ceiling to cover 1 primary + 1 fallback/retry provider attempt.
+  const maxHoldMillicredits = Math.max(minMillicredits, microusdToMillicredits(estimatedProviderCostMicrousd * 2));
+
+  return {
+    minMillicredits,
+    maxHoldMillicredits,
+    estimatedProviderCostMicrousd,
+    unpriced,
+    pricingSource: unpriced ? "visual-catalog-unpriced-fallback" : "visual-catalog-2026-12",
+    itemCount,
+  };
+}
+
+export interface AudioClipQuoteItem {
+  characters: number;
+  provider: "google" | "gemini" | "xai";
+  deliveryMode?: GeminiAudioDeliveryMode;
+  serviceTier?: "standard" | "flex";
+}
+
+export type AudioClipsQuoteInput =
+  | { clips: readonly AudioClipQuoteItem[] }
+  | (AudioClipQuoteItem & { clipCount?: number });
+
+function normalizeAudioDeliveryMode(item: AudioClipQuoteItem): GeminiAudioDeliveryMode {
+  if (item.deliveryMode) return item.deliveryMode;
+  return item.serviceTier === "standard" ? "standard" : "flex";
+}
+
+export function estimateAudioClipsQuote(input: AudioClipsQuoteInput): CreditQuote {
+  const items: readonly AudioClipQuoteItem[] = "clips" in input
+    ? input.clips
+    : Array.from({ length: assertNonNegativeSafeInt(input.clipCount ?? 1, "clipCount") }, () => ({
+        characters: input.characters,
+        provider: input.provider,
+        deliveryMode: input.deliveryMode,
+        serviceTier: input.serviceTier,
+      }));
+
+  if (items.length === 0) {
+    return {
+      minMillicredits: 0,
+      maxHoldMillicredits: 0,
+      estimatedProviderCostMicrousd: 0,
+      unpriced: false,
+      pricingSource: "audio-provider-rates-2027-01",
+      itemCount: 0,
+    };
+  }
+
+  let estimatedUsd = 0;
+  let retryBudgetUsd = 0;
+  for (const item of items) {
+    const chars = assertNonNegativeSafeInt(item.characters, "characters");
+    const voiceProvider = item.provider === "xai" ? "xai" : "google";
+    const deliveryMode = normalizeAudioDeliveryMode(item);
+    estimatedUsd += estimateAudioClipUsd(chars, voiceProvider, deliveryMode);
+    retryBudgetUsd += estimateAudioClipRetryBudgetUsd(chars, voiceProvider, deliveryMode);
+  }
+
+  const estimatedProviderCostMicrousd = Math.ceil(estimatedUsd * 1_000_000);
+  const maxProviderCostMicrousd = Math.max(estimatedProviderCostMicrousd, Math.ceil(retryBudgetUsd * 1_000_000));
+  const minMillicredits = microusdToMillicredits(estimatedProviderCostMicrousd);
+  const maxHoldMillicredits = Math.max(minMillicredits, microusdToMillicredits(maxProviderCostMicrousd));
+
+  return {
+    minMillicredits,
+    maxHoldMillicredits,
+    estimatedProviderCostMicrousd,
+    unpriced: false,
+    pricingSource: "audio-provider-rates-2027-01",
+    itemCount: items.length,
+  };
+}
+
+export interface RenderOrderQuoteInput {
+  momentCount?: number;
+  estimatedDurationSeconds?: number;
+  workload?: "studio-export" | "trailer";
+}
+
+export function estimateRenderOrderQuote(input: RenderOrderQuoteInput = {}): CreditQuote {
+  const workload = input.workload ?? "studio-export";
+  const defaultWallSeconds = workload === "trailer" ? 120 : 90;
+  const wallSeconds = input.estimatedDurationSeconds !== undefined
+    ? Math.max(60, Math.ceil(Math.max(0, input.estimatedDurationSeconds) * 1.5))
+    : Math.max(defaultWallSeconds, assertNonNegativeSafeInt(input.momentCount ?? 30, "momentCount") * 3);
+  const egressBytes = Math.max(15_000_000, Math.round(wallSeconds * 250_000));
+
+  const estimatedProviderCostMicrousd = computeRenderCostMicrousd({ wallSeconds, egressBytes });
+  const maxProviderCostMicrousd = computeRenderCostMicrousd({
+    wallSeconds: wallSeconds * 2,
+    egressBytes: egressBytes * 2,
+  });
+  const minMillicredits = microusdToMillicredits(estimatedProviderCostMicrousd);
+  const maxHoldMillicredits = Math.max(minMillicredits, microusdToMillicredits(maxProviderCostMicrousd));
+
+  return {
+    minMillicredits,
+    maxHoldMillicredits,
+    estimatedProviderCostMicrousd,
+    unpriced: false,
+    pricingSource: "aws-fargate-s3-2026-12",
+    itemCount: 1,
+  };
+}
+
+export interface HouseCutQuoteInput {
+  audienceCount?: number;
+  budgetUsd?: number;
+}
+
+const HOUSE_CUT_TYPICAL_MICROUSD = 150_000;
+
+export function estimateHouseCutQuote(input: HouseCutQuoteInput = {}): CreditQuote {
+  const itemCount = assertNonNegativeSafeInt(input.audienceCount ?? 1, "audienceCount");
+  if (itemCount === 0) {
+    return {
+      minMillicredits: 0,
+      maxHoldMillicredits: 0,
+      estimatedProviderCostMicrousd: 0,
+      unpriced: false,
+      pricingSource: "house-cut-budget-v1",
+      itemCount: 0,
+    };
+  }
+  const budgetUsd = typeof input.budgetUsd === "number" && Number.isFinite(input.budgetUsd) && input.budgetUsd >= 0
+    ? input.budgetUsd
+    : 1;
+  const maxPerAudienceMicrousd = Math.ceil(budgetUsd * 1_000_000);
+  const estimatedPerAudienceMicrousd = Math.min(HOUSE_CUT_TYPICAL_MICROUSD, maxPerAudienceMicrousd);
+  const estimatedProviderCostMicrousd = estimatedPerAudienceMicrousd * itemCount;
+  const minMillicredits = microusdToMillicredits(estimatedProviderCostMicrousd);
+  const maxHoldMillicredits = Math.max(
+    minMillicredits,
+    microusdToMillicredits(maxPerAudienceMicrousd * itemCount),
+  );
+
+  return {
+    minMillicredits,
+    maxHoldMillicredits,
+    estimatedProviderCostMicrousd,
+    unpriced: false,
+    pricingSource: "house-cut-budget-v1",
+    itemCount,
+  };
+}
+
+export function combineCreditQuotes(
+  quotes: readonly CreditQuote[],
+  pricingSource = "combined-studio-quote-v1",
+): CreditQuote {
+  let minMillicredits = 0;
+  let maxHoldMillicredits = 0;
+  let estimatedProviderCostMicrousd = 0;
+  let unpriced = false;
+  let itemCount = 0;
+  for (const quote of quotes) {
+    minMillicredits += quote.minMillicredits;
+    maxHoldMillicredits += quote.maxHoldMillicredits;
+    estimatedProviderCostMicrousd += quote.estimatedProviderCostMicrousd;
+    unpriced = unpriced || quote.unpriced;
+    itemCount += quote.itemCount;
+  }
+  return {
+    minMillicredits,
+    maxHoldMillicredits: Math.max(minMillicredits, maxHoldMillicredits),
+    estimatedProviderCostMicrousd,
+    unpriced,
+    pricingSource: quotes.length === 1 ? quotes[0]!.pricingSource : pricingSource,
+    itemCount,
+  };
+}

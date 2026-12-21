@@ -2,6 +2,12 @@ import { createHash } from "node:crypto";
 import OpenAI from "openai";
 import type { ResponseCreateParamsNonStreaming } from "openai/resources/responses/responses";
 import {
+  DEFAULT_OPENAI_API_BASE_URL,
+  OPENAI_WIF_SENTINEL_API_KEY,
+  createOpenAIOidcFetch,
+  resolveOpenAIOidcConfig,
+} from "@influence/engine/aws-oidc-auth";
+import {
   PROTOCOL_SCHEMA_HASH,
   PROTOCOL_VERSION,
   type ProviderResultArtifact,
@@ -302,12 +308,29 @@ function applyApprovedEnvelope(
 }
 
 /** Construction seam only: callers inject/stub dispatch; it never calls the network here. */
-export function createPromptThreadOpenAIClient(apiKey: string): OpenAI {
-  return new OpenAI({ apiKey, maxRetries: 0 });
+export function createPromptThreadOpenAIClient(apiKey?: string): OpenAI {
+  const explicit = apiKey?.trim();
+  if (explicit && explicit !== OPENAI_WIF_SENTINEL_API_KEY) {
+    return new OpenAI({ apiKey: explicit, maxRetries: 0 });
+  }
+  const oidcConfig = resolveOpenAIOidcConfig();
+  if (oidcConfig) {
+    return new OpenAI({
+      apiKey: OPENAI_WIF_SENTINEL_API_KEY,
+      baseURL: DEFAULT_OPENAI_API_BASE_URL,
+      fetch: createOpenAIOidcFetch(oidcConfig, fetch),
+      maxRetries: 0,
+    });
+  }
+  const envKey = process.env.OPENAI_API_KEY?.trim();
+  if (!envKey) {
+    throw new Error("OpenAI credentials are not configured");
+  }
+  return new OpenAI({ apiKey: envKey, maxRetries: 0 });
 }
 
 export function createPromptThreadOpenAIDispatch(
-  apiKey: string,
+  apiKey?: string,
 ): PromptThreadProviderDispatch {
   const client = createPromptThreadOpenAIClient(apiKey);
   return (request, options) => client.responses.create(

@@ -63,10 +63,22 @@ const nextConfig: NextConfig = {
         ],
       },
       {
+        source: "/static/:path*",
+        headers: [
+          { key: "Cache-Control", value: "public, max-age=86400, stale-while-revalidate=604800" },
+        ],
+      },
+      {
+        source: "/onboarding/:path*",
+        headers: [
+          { key: "Cache-Control", value: "public, max-age=86400, stale-while-revalidate=604800" },
+        ],
+      },
+      {
         // Protect all non-embed pages against clickjacking. Exclude /embed/*,
-        // static Next assets, proxied API paths, and /discord/callback (which
+        // static Next/edge assets, proxied API paths, and /discord/callback (which
         // sets its own strict script-hash CSP + X-Frame-Options).
-        source: "/((?!embed(?:/|$)|discord/callback(?:/|$)|_next(?:/|$)|api(?:/|$)).*)",
+        source: "/((?!embed(?:/|$)|discord/callback(?:/|$)|_next(?:/|$)|static(?:/|$)|api(?:/|$)).*)",
         headers: [
           { key: "X-Frame-Options", value: "DENY" },
           { key: "Content-Security-Policy", value: "frame-ancestors 'none'" },

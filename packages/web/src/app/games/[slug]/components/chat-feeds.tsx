@@ -5,7 +5,11 @@ import type { ReactNode } from "react";
 import type { TranscriptEntry, GamePlayer, PhaseKey } from "@/lib/api";
 import { GamePlayerAvatarPreview } from "@/components/game-player-avatar-preview";
 import { MessageBubble } from "./message-bubble";
-import { parseJuryQuestion, parseJuryAnswer } from "./message-parsing";
+import {
+  isLegacyClassicTranscriptEligible,
+  parseJuryAnswer,
+  parseJuryQuestion,
+} from "./message-parsing";
 
 // ---------------------------------------------------------------------------
 // Group Chat Feed — scrolling chat for INTRODUCTION / LOBBY phases (live mode)
@@ -63,10 +67,14 @@ export function JuryDMView({
   messages,
   players,
   showThinking,
+  gameKind,
+  gameKernel,
 }: {
   messages: TranscriptEntry[];
   players: GamePlayer[];
   showThinking?: boolean;
+  gameKind?: string | null;
+  gameKernel?: string | null;
 }) {
   const feedRef = useRef<HTMLDivElement>(null);
 
@@ -93,8 +101,13 @@ export function JuryDMView({
       ) : (
         <div className="space-y-3 max-w-lg mx-auto">
           {messages.map((msg) => {
-            const question = parseJuryQuestion(msg.text);
-            const answer = parseJuryAnswer(msg.text);
+            const legacyEligible = isLegacyClassicTranscriptEligible({
+              gameKind,
+              gameKernel,
+              entry: msg,
+            });
+            const question = legacyEligible ? parseJuryQuestion(msg.text) : null;
+            const answer = legacyEligible ? parseJuryAnswer(msg.text) : null;
             const isQuestion = !!question;
             const isAnswer = !!answer;
 

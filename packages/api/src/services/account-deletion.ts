@@ -2,7 +2,10 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { getPermissionsForUser } from "../db/rbac.js";
 import { fireAndForgetAsyncJob, fireAndForgetDiscordRoleSync } from "./cloud-job-dispatcher.js";
+import { syncUserAuthSnapshotToCloud } from "./auth-state-sync.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
+import { isCloudWatchStateActive } from "../lib/aws-dynamodb-watch-state.js";
+import { purgeCloudWatchDataForDeletedAccount } from "./watch-tracking.js";
 
 /** Close the account without archiving characters or changing accepted entries. */
 type Transaction = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
@@ -23,6 +26,23 @@ export async function countSysops(db: Pick<DrizzleDB, "execute">) {
   return result?.count ?? 0;
 }
 
+export async function finalizeDeletedAccountPostCommit(
+  db: DrizzleDB,
+  projectionTarget: DeletedAccountProjectionTarget,
+): Promise<void> {
+  await Promise.all([
+    syncUserAuthSnapshotToCloud(db, projectionTarget.userId, {
+      revokedBeforeMs: Date.now(),
+      clearOwnerLearningMcp: true,
+    }),
+    refreshPublicProjectionsBestEffort(db, {
+      kind: "player_visibility_changed",
+      ...projectionTarget,
+    }),
+    purgeCloudWatchDataForDeletedAccount(projectionTarget.userId),
+  ]);
+}
+
 export async function deleteAccount(db: DrizzleDB, userId: string) {
   const outcome = await db.transaction(async tx => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('influence:role-management', 0))`);
@@ -32,10 +52,7 @@ export async function deleteAccount(db: DrizzleDB, userId: string) {
     }
     return deleteAccountInTransactionWithProjectionTarget(tx, userId);
   });
-  await refreshPublicProjectionsBestEffort(db, {
-    kind: "player_visibility_changed",
-    ...outcome.projectionTarget,
-  });
+  await finalizeDeletedAccountPostCommit(db, outcome.projectionTarget);
   return { deletedAt: outcome.deletedAt };
 }
 
@@ -74,6 +91,13 @@ export async function deleteAccountInTransactionWithProjectionTarget(
   // Always enqueue: historical browser tracking can exist even when the
   // account's current analytics preference is disabled.
   await tx.insert(schema.accountDeletionTasks).values({ userId, provider: "posthog", target: user.publicId });
+  // Enqueue durable DynamoDB watch-state cleanup only when cloud watch storage
+  // is active; local-only installations erase PostgreSQL watch tables directly
+  // in this transaction, while cloud erasure tasks must fail closed if a worker
+  // lacks HOUSE_WATCH_STATE_TABLE.
+  if (isCloudWatchStateActive()) {
+    await tx.insert(schema.accountDeletionTasks).values({ userId, provider: "watch_state", target: userId });
+  }
   await tx.update(schema.users).set({ deletedAt, deletedByUserId: operatorId, legacyEmailHash: null, walletAddress: null, displayName: null, handle: null })
     .where(eq(schema.users.id, userId));
 
@@ -106,6 +130,8 @@ export async function deleteAccountInTransactionWithProjectionTarget(
   await tx.delete(schema.notificationDeliveries).where(eq(schema.notificationDeliveries.userId, userId));
   await tx.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.userId, userId));
   await tx.delete(schema.userNotificationPreferences).where(eq(schema.userNotificationPreferences.userId, userId));
+  await tx.delete(schema.userWatchProgress).where(eq(schema.userWatchProgress.userId, userId));
+  await tx.update(schema.watchMomentReactions).set({ userId: null }).where(eq(schema.watchMomentReactions.userId, userId));
   // Attribution is not game authority. Do not touch accepted events, character
   // snapshots, ratings, frozen artwork, queues, seats, or championship entries.
   await tx.update(schema.competitionReceipts).set({ ownerDisplayNameSnapshot: null }).where(eq(schema.competitionReceipts.ownerId, userId));

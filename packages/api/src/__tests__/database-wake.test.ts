@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { DrizzleQueryError } from "drizzle-orm";
@@ -97,6 +97,7 @@ function createTestApp(options: {
   app.get("/api/agent-profiles/drafts", (c) => c.json({ drafts: [] }));
   app.get("/api/agent-profiles/anonymous", (c) => c.json({ used: false }));
   app.post("/api/agent-profiles/anonymous", (c) => c.json({ ok: true }));
+  app.post("/api/agent-profiles/anonymous/warm", (c) => c.json({ verified: true }));
   app.get("/api/agent-profiles/images/:hash", (c) => c.body("webp"));
   app.get("/api/agent-profiles/voice-samples/:ver/:voice", (c) => c.body("mp3"));
   app.get("/api/discord/connection", (c) => c.json({ connected: false }));
@@ -162,6 +163,20 @@ function createTestApp(options: {
 }
 
 describe("serverless Aurora database wake middleware", () => {
+  let savedAuthStateTable: string | undefined;
+
+  beforeEach(() => {
+    savedAuthStateTable = process.env.HOUSE_AUTH_STATE_TABLE;
+    delete process.env.HOUSE_AUTH_STATE_TABLE;
+  });
+
+  afterEach(() => {
+    if (savedAuthStateTable === undefined) {
+      delete process.env.HOUSE_AUTH_STATE_TABLE;
+    } else {
+      process.env.HOUSE_AUTH_STATE_TABLE = savedAuthStateTable;
+    }
+  });
   test("classifies Aurora pause, idle-session timeout, and reset errors as transient while rejecting permanent SQL errors", () => {
     for (const code of ["57P01", "57P03", "57P05", "53300", "08000", "08004", "08006", "CONNECT_TIMEOUT", "CONNECTION_CLOSED", "CONNECTION_ENDED", "ECONNRESET", "EPIPE"]) {
       const wrapped = new DrizzleQueryError("SELECT 1", [], Object.assign(new Error(`pg ${code}`), { code }));
@@ -556,9 +571,11 @@ describe("serverless Aurora database wake middleware", () => {
       const res = await app.request(`http://localhost${deferredPath}`);
       expect(res.status).toBe(200);
     }
-    // POST /api/agent-profiles/anonymous also defers wake until after input & DynamoDB cooldown checks.
+    // POST /api/agent-profiles/anonymous and /warm also defer wake until after input, Turnstile & DynamoDB cooldown checks.
     const anonPostRes = await app.request("http://localhost/api/agent-profiles/anonymous", { method: "POST" });
     expect(anonPostRes.status).toBe(200);
+    const anonWarmRes = await app.request("http://localhost/api/agent-profiles/anonymous/warm", { method: "POST" });
+    expect(anonWarmRes.status).toBe(200);
     expect(probes).toBe(0);
 
     // Explicit on-demand wake (used on S3 cache miss) probes once and transitions to warm.
@@ -567,35 +584,35 @@ describe("serverless Aurora database wake middleware", () => {
     expect(await wake.ensureReady()).toBe("warm");
     expect(probes).toBe(1);
 
-    // Campaign-cookie /api/auth/signup-availability, authenticated /api/free-queue,
-    // and authenticated /api/games/:id/assets* wake proactively when cold.
+    // Campaign-cookie /api/auth/signup-availability stays deferred (zero-DB via DynamoDB + S3),
+    // while authenticated /api/free-queue and /api/games/:id/assets* wake proactively when cold.
     wake.invalidate();
     const campaignAvailabilityRes = await app.request("http://localhost/api/auth/signup-availability", {
       headers: { Cookie: "house_signup_campaign=promo-123" },
     });
     expect(campaignAvailabilityRes.status).toBe(200);
-    expect(probes).toBe(2);
+    expect(probes).toBe(1);
 
     wake.invalidate();
     const authedQueueRes = await app.request("http://localhost/api/free-queue", {
       headers: { Authorization: "Bearer test-token" },
     });
     expect(authedQueueRes.status).toBe(200);
-    expect(probes).toBe(3);
+    expect(probes).toBe(2);
 
     wake.invalidate();
     const authedAssetsRes = await app.request("http://localhost/api/games/alpha/assets", {
       headers: { Authorization: "Bearer test-token" },
     });
     expect(authedAssetsRes.status).toBe(200);
-    expect(probes).toBe(4);
+    expect(probes).toBe(3);
 
     wake.invalidate();
     const authedAssetDetailRes = await app.request("http://localhost/api/games/alpha/assets/asset-1", {
       headers: { Authorization: "Bearer test-token" },
     });
     expect(authedAssetDetailRes.status).toBe(200);
-    expect(probes).toBe(5);
+    expect(probes).toBe(4);
   });
 
   test("emits parameterized, PII-free [db-wake] telemetry for middleware wakes and deferred S3 misses", async () => {
@@ -611,10 +628,10 @@ describe("serverless Aurora database wake middleware", () => {
 
     // 1. Middleware wake logs parameterized route & query key names only (never param/query values).
     const res1 = await app.request(
-      "http://localhost/api/auth/signup-availability?limit=10&code=super-secret-code",
+      "http://localhost/api/free-queue?limit=10&code=super-secret-code",
       {
         headers: {
-          Cookie: "house_signup_campaign=secret-campaign-123",
+          Authorization: "Bearer secret-bearer-token",
           "User-Agent": "Googlebot/2.1 (+http://www.google.com/bot.html)",
         },
       },
@@ -625,13 +642,13 @@ describe("serverless Aurora database wake middleware", () => {
       trigger: "middleware",
       dbState: "woken",
       method: "GET",
-      route: "/api/auth/signup-availability",
+      route: "/api/free-queue",
       queryKeys: ["code", "limit"],
-      hasAuth: false,
+      hasAuth: true,
       hasRefreshCookie: false,
       uaClass: "bot",
     });
-    expect(JSON.stringify(events[0])).not.toContain("secret-campaign-123");
+    expect(JSON.stringify(events[0])).not.toContain("secret-bearer-token");
     expect(JSON.stringify(events[0])).not.toContain("super-secret-code");
 
     // 2. Deferred S3 cache miss logs `deferred_miss` with exact parameterized route via AsyncLocalStorage.
@@ -666,11 +683,38 @@ describe("serverless Aurora database wake middleware", () => {
     });
   });
 
+  test("keeps X-House-Db-State sticky at woken when a deferred request calls ensureReady twice", async () => {
+    let probes = 0;
+    const wake = createDatabaseWakeController(
+      {
+        async execute() {
+          probes += 1;
+          return [{ "?column?": 1 }];
+        },
+      } as unknown as Parameters<typeof createDatabaseWakeController>[0],
+      { enabled: true, initialDelayMs: 1, maxDelayMs: 2, sleep: async () => undefined },
+    );
+    const app = new Hono();
+    app.use("*", wake.middleware);
+    app.get("/api/seasons/:slug", async (c) => {
+      const first = await wake.ensureReady();
+      const second = await wake.ensureReady();
+      return c.json({ first, second });
+    });
+
+    const res = await app.request("http://localhost/api/seasons/cold-double-check");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ first: "woken", second: "warm" });
+    expect(res.headers.get(DATABASE_STATE_HEADER)).toBe("woken");
+    expect(probes).toBe(1);
+  });
+
   test("configures Bun.serve idleTimeout for 60s Aurora cold wakes in api entrypoint", () => {
     const entry = readFileSync(path.resolve(import.meta.dir, "../index.ts"), "utf8");
     expect(entry).toContain("idleTimeout: 60");
     expect(entry).toContain("allowLongAsyncJob: () => server.timeout(req, 0)");
-    expect(entry).toContain("createDatabaseWakeController(db)");
+    expect(entry).toContain("createDatabaseWakeController(db");
+    expect(entry).toContain("onDatabaseWoken:");
     expect(entry).toContain("databaseWakingResponse(c, error)");
     expect(entry).toContain('app.get("/api/wake-status"');
   });

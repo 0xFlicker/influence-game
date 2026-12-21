@@ -1,10 +1,11 @@
+import { isOpenAIAuthConfigured } from "@influence/engine/aws-oidc-auth";
 import type {
   OwnerLearningReviewPreflight,
   OwnerLearningStartResult,
 } from "./owner-learning-review.js";
 
 export function ownerLearningGenerationEnabled(): boolean {
-  return ownerLearningDeploymentEnabled() && Boolean(process.env.OPENAI_API_KEY?.trim());
+  return ownerLearningDeploymentEnabled() && isOpenAIAuthConfigured();
 }
 
 export function ownerLearningDeploymentEnabled(): boolean {

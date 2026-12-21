@@ -10,9 +10,10 @@ import { Hono, type Context } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import {
   admitSignup, CAMPAIGN_COOKIE, computeSignupAvailabilityFromBucketState,
-  createLocalDevSignupProofDigest, isLocalDevTurnstileDisabled, issueCampaignSession,
+  createLocalDevSignupProofDigest, hasActiveCampaignSessionZeroDb, HUMAN_SESSION_COOKIE,
+  isLocalDevTurnstileDisabled, isValidCampaignCookieFormat, issueCampaignSession, issueCampaignSessionZeroDb,
   mintSignedSignupProof, SignupAdmissionError, signupAvailability,
-  verifySignedSignupProof, verifySignupHuman,
+  verifySignedHumanSession, verifySignedSignupProof, verifySignupHuman,
 } from "../services/signup-admission.js";
 import { isTransientDatabaseWakeError, schema, type DrizzleDB } from "../db/index.js";
 import { and, eq, sql } from "drizzle-orm";
@@ -29,6 +30,7 @@ import { consumeCloudFixedWindowRateLimit } from "../lib/aws-dynamodb-rate-limit
 import { PROJECTION_HEADER } from "../lib/public-projection-http.js";
 import {
   DATABASE_STATE_HEADER,
+  authStateUnavailableResponse,
   databaseWakingResponse,
   type DatabaseWakeStatus,
 } from "../middleware/database-wake.js";
@@ -71,16 +73,30 @@ import {
 } from "../services/account-authentication.js";
 import {
   issueInfluenceSession,
+  issueInfluenceSessionFromSnapshot,
   projectLoginMethods,
 } from "../services/session-issuance.js";
 import {
+  issueCloudWebSessionRefreshToken,
   issueWebSessionRefreshToken,
   loadActiveHumanAccount,
+  mirrorIssuedWebRefreshTokenToCloud,
   revokeWebSessionRefreshToken,
   revokeWebSessionRefreshTokenInTx,
   rotateWebSessionRefreshToken,
   WEB_SESSION_REFRESH_COOKIE,
 } from "../services/web-session-refresh.js";
+import {
+  isCloudAuthStateActive,
+  isDynamoAuthUnavailableError,
+  type CloudUserAuthSnapshot,
+} from "../lib/aws-dynamodb-auth-state.js";
+import {
+  isSnapshotActiveHuman,
+  projectSnapshotLegalAcceptance,
+  resolveUserAuthSnapshot,
+  syncUserAuthSnapshotToCloud,
+} from "../services/auth-state-sync.js";
 import {
   CURRENT_PRIVACY_VERSION,
   CURRENT_TERMS_VERSION,
@@ -89,7 +105,10 @@ import {
   projectCurrentLegalAcceptance,
   recordCurrentLegalAcceptance,
 } from "../services/legal-acceptance.js";
-import { readAnonymousProviderSafetyIdCookie } from "../services/provider-safety-id.js";
+import {
+  readAnonymousProviderSafetyIdCookie,
+  readAnonymousVisitorHash,
+} from "../services/provider-safety-id.js";
 
 // ---------------------------------------------------------------------------
 // Factory
@@ -150,6 +169,9 @@ export function createAuthRoutes(
     if (isTransientDatabaseWakeError(error)) {
       dependencies.onDatabaseWakeFailure?.();
       return databaseWakingResponse(c, error);
+    }
+    if (isDynamoAuthUnavailableError(error)) {
+      return authStateUnavailableResponse(c, error);
     }
     console.error("[auth] Auth request failed");
     return c.json({ error: "Authentication is temporarily unavailable" }, 500);
@@ -222,6 +244,46 @@ export function createAuthRoutes(
       });
       return { session: projected, refresh: issuedRefresh };
     });
+    if (isCloudAuthStateActive()) {
+      try {
+        if (options?.revokeCookieToken) {
+          await revokeWebSessionRefreshToken(db, options.revokeCookieToken, { now });
+        }
+        await mirrorIssuedWebRefreshTokenToCloud(refresh, user.id, {
+          authenticatedAt: new Date(authenticatedAtSeconds * 1000),
+          now,
+        });
+        await syncUserAuthSnapshotToCloud(db, user.id, { nowMs: now.getTime() });
+      } catch (err) {
+        console.error("[auth] Failed to persist session to DynamoDB auth state:", err instanceof Error ? err.message : err);
+        return authStateUnavailableResponse(c, err);
+      }
+    }
+    c.header("Cache-Control", "private, no-store");
+    setWebRefreshCookie(c, refresh.refreshToken, refresh.maxAge);
+    return c.json(session);
+  }
+
+  async function issueBrowserSessionResponseFromSnapshot(
+    c: Context,
+    snapshot: CloudUserAuthSnapshot,
+    options?: { authenticatedAt?: number; revokeCookieToken?: string },
+  ): Promise<Response> {
+    const now = new Date(nowMs());
+    const authenticatedAtSeconds = options?.authenticatedAt ?? Math.floor(now.getTime() / 1000);
+    if (options?.revokeCookieToken) {
+      await revokeWebSessionRefreshToken(db, options.revokeCookieToken, {
+        now,
+        ensureDatabaseReady: dependencies.ensureDatabaseReady,
+      });
+    }
+    const session = await issueInfluenceSessionFromSnapshot(snapshot, {
+      authenticatedAt: authenticatedAtSeconds,
+    });
+    const refresh = await issueCloudWebSessionRefreshToken(snapshot.userId, {
+      authenticatedAt: new Date(authenticatedAtSeconds * 1000),
+      now,
+    });
     c.header("Cache-Control", "private, no-store");
     setWebRefreshCookie(c, refresh.refreshToken, refresh.maxAge);
     return c.json(session);
@@ -236,6 +298,24 @@ export function createAuthRoutes(
         c.header(PROJECTION_HEADER, result.source);
         c.header(DATABASE_STATE_HEADER, result.dbState);
         return c.json(computeSignupAvailabilityFromBucketState(result.data.bucket, nowMs()));
+      }
+      const cloudCampaignActive = await hasActiveCampaignSessionZeroDb(campaignCookie, nowMs());
+      if (cloudCampaignActive === true) {
+        const result = await readPublicSignupBucketProjection(db, projectionReadOptions);
+        c.header(PROJECTION_HEADER, result.source);
+        c.header(DATABASE_STATE_HEADER, result.dbState);
+        return c.json({ rate: result.data.bucket.rate, available: true, nextAvailableAt: null });
+      }
+      if (cloudCampaignActive === false) {
+        const result = await readPublicSignupBucketProjection(db, projectionReadOptions);
+        const bucketAvailability = computeSignupAvailabilityFromBucketState(result.data.bucket, nowMs());
+        if (bucketAvailability.available || !isValidCampaignCookieFormat(campaignCookie)) {
+          c.header(PROJECTION_HEADER, result.source);
+          c.header(DATABASE_STATE_HEADER, result.dbState);
+          return c.json(bucketAvailability);
+        }
+        // Ordinary bucket is closed and a well-formed campaign cookie missed DynamoDB
+        // (e.g., pre-deployment SQL-only session or transient mirror write failure): verify in SQL.
       }
       const dbState = dependencies.ensureDatabaseReady ? await dependencies.ensureDatabaseReady() : "warm";
       c.header(PROJECTION_HEADER, "miss");
@@ -253,13 +333,34 @@ export function createAuthRoutes(
   app.post("/api/auth/signup-campaign/session", async c => {
     c.header("Cache-Control", "private, no-store");
     const body = await parseJsonBody(c, "campaign session");
-    const session = await issueCampaignSession(db, body?.code, getCookie(c, CAMPAIGN_COOKIE));
-    if (!session) return c.json({ error: "This signup campaign is unavailable." }, 404);
-    if (!session.existing) setCookie(c, CAMPAIGN_COOKIE, session.token, {
-      httpOnly: true, sameSite: "Lax", secure: process.env.NODE_ENV === "production",
-      path: "/api/auth", maxAge: session.maxAge,
-    });
-    return c.json({ available: true });
+    const existingCookie = getCookie(c, CAMPAIGN_COOKIE);
+    try {
+      const zeroDb = await issueCampaignSessionZeroDb(body?.code, existingCookie, nowMs());
+      if (zeroDb.hit) {
+        c.header(DATABASE_STATE_HEADER, "bypassed");
+        if (!zeroDb.session) return c.json({ error: "This signup campaign is unavailable." }, 404);
+        if (!zeroDb.session.existing) setCookie(c, CAMPAIGN_COOKIE, zeroDb.session.token, {
+          httpOnly: true, sameSite: "Lax", secure: process.env.NODE_ENV === "production",
+          path: "/api", maxAge: zeroDb.session.maxAge,
+        });
+        return c.json({ available: true });
+      }
+      const dbState = dependencies.ensureDatabaseReady ? await dependencies.ensureDatabaseReady() : "warm";
+      c.header(DATABASE_STATE_HEADER, dbState);
+      const session = await issueCampaignSession(db, body?.code, existingCookie);
+      if (!session) return c.json({ error: "This signup campaign is unavailable." }, 404);
+      if (!session.existing) setCookie(c, CAMPAIGN_COOKIE, session.token, {
+        httpOnly: true, sameSite: "Lax", secure: process.env.NODE_ENV === "production",
+        path: "/api", maxAge: session.maxAge,
+      });
+      return c.json({ available: true });
+    } catch (error) {
+      if (isTransientDatabaseWakeError(error)) {
+        dependencies.onDatabaseWakeFailure?.();
+        return databaseWakingResponse(c, error);
+      }
+      throw error;
+    }
   });
 
   app.post("/api/auth/signup-warm", async (c) => {
@@ -303,13 +404,24 @@ export function createAuthRoutes(
   async function prepareSignup(c: Context, token: unknown) {
     const campaign = getCookie(c, CAMPAIGN_COOKIE);
     const hasSubmittedToken = typeof token === "string" && token.length > 0 && token.length <= 2048;
+    const humanSessionCookie = getCookie(c, HUMAN_SESSION_COOKIE);
+    const visitorHash = humanSessionCookie || (hasSubmittedToken && token.startsWith("hhs1."))
+      ? await readAnonymousVisitorHash(c)
+      : null;
     let result: string | SignupAdmissionError = new SignupAdmissionError(
       "SIGNUP_VERIFICATION_REQUIRED", "Complete human verification to create an account.", 403);
     if (hasSubmittedToken) {
       try {
-        const signedDigest = verifySignedSignupProof(token, nowMs());
-        if (signedDigest !== null) {
-          const allowed = await managedRateLimiter.takeSignupProof(signedDigest);
+        if (token.startsWith("hhs1.")) {
+          const signedSession = verifySignedHumanSession(token, visitorHash, nowMs());
+          if (!signedSession) {
+            throw new SignupAdmissionError(
+              "SIGNUP_VERIFICATION_REQUIRED",
+              "Complete a fresh human verification.",
+              403,
+            );
+          }
+          const allowed = await managedRateLimiter.takeSignupProof(signedSession.jti);
           if (!allowed) {
             throw new SignupAdmissionError(
               "SIGNUP_VERIFICATION_REQUIRED",
@@ -317,13 +429,36 @@ export function createAuthRoutes(
               403,
             );
           }
-          result = signedDigest;
+          result = signedSession.jti;
         } else {
-          result = await (dependencies.verifySignupHuman ?? verifySignupHuman)(token);
+          const signedDigest = verifySignedSignupProof(token, nowMs());
+          if (signedDigest !== null) {
+            const allowed = await managedRateLimiter.takeSignupProof(signedDigest);
+            if (!allowed) {
+              throw new SignupAdmissionError(
+                "SIGNUP_VERIFICATION_REQUIRED",
+                "Complete a fresh human verification.",
+                403,
+              );
+            }
+            result = signedDigest;
+          } else {
+            result = await (dependencies.verifySignupHuman ?? verifySignupHuman)(token);
+          }
         }
       } catch (error) {
         if (!(error instanceof SignupAdmissionError)) throw error;
         result = error;
+      }
+    } else if (humanSessionCookie) {
+      const verifiedSession = verifySignedHumanSession(humanSessionCookie, visitorHash, nowMs());
+      if (verifiedSession) {
+        const allowed = await managedRateLimiter.takeSignupProof(verifiedSession.jti);
+        if (allowed) {
+          result = verifiedSession.jti;
+        }
+      } else if (!dependencies.verifySignupHuman && isLocalDevTurnstileDisabled()) {
+        result = createLocalDevSignupProofDigest();
       }
     } else if (!dependencies.verifySignupHuman && isLocalDevTurnstileDisabled()) {
       result = createLocalDevSignupProofDigest();
@@ -974,14 +1109,18 @@ export function createAuthRoutes(
 
   app.get("/api/auth/me", requireAuth(db, {
     allowPendingLegalAcceptance: true,
+    ensureDatabaseReady: dependencies.ensureDatabaseReady,
   }), async (c) => {
     const user = c.get("authContextUser");
+    const snapshot = c.get("authSnapshot");
     const roles = c.get("userRoles") ?? [];
     const permissions = c.get("userPermissions") ?? [];
-    const [loginMethods, legal] = await Promise.all([
-      projectLoginMethods(db, user.id),
-      projectCurrentLegalAcceptance(db, user.id),
-    ]);
+    const [loginMethods, legal] = snapshot
+      ? [snapshot.loginMethods, projectSnapshotLegalAcceptance(snapshot)]
+      : await Promise.all([
+        projectLoginMethods(db, user.id),
+        projectCurrentLegalAcceptance(db, user.id),
+      ]);
 
     const isAdmin =
       roles.includes("sysop") ||
@@ -1044,6 +1183,25 @@ export function createAuthRoutes(
           code: "SESSION_REFRESH_ACCOUNT_MISMATCH",
         }, 401);
       }
+      if (isCloudAuthStateActive()) {
+        const snapshot = await resolveUserAuthSnapshot(db, session.userId, {
+          ensureDatabaseReady: dependencies.ensureDatabaseReady,
+          nowMs: now.getTime(),
+        });
+        if (
+          !isSnapshotActiveHuman(snapshot)
+          || (snapshot.revokedBeforeMs > 0 && session.issuedAt < Math.floor(snapshot.revokedBeforeMs / 1000))
+        ) {
+          return c.json({
+            error: "Invalid or expired session",
+            code: "SESSION_REFRESH_INVALID",
+          }, 401);
+        }
+        return issueBrowserSessionResponseFromSnapshot(c, snapshot, {
+          authenticatedAt: session.authenticatedAt,
+          revokeCookieToken: cookieToken,
+        });
+      }
       const account = await loadActiveHumanAccount(db, session.userId);
       if (!account) {
         return c.json({
@@ -1058,10 +1216,19 @@ export function createAuthRoutes(
     }
 
     if (cookieToken) {
-      const rotated = await rotateWebSessionRefreshToken(db, cookieToken, {
-        now,
-        expectedUserId,
-      });
+      let rotated;
+      try {
+        rotated = await rotateWebSessionRefreshToken(db, cookieToken, {
+          nowFn: nowMs,
+          expectedUserId,
+          ensureDatabaseReady: dependencies.ensureDatabaseReady,
+        });
+      } catch (err) {
+        if (isDynamoAuthUnavailableError(err)) {
+          return authStateUnavailableResponse(c, err);
+        }
+        throw err;
+      }
       if (rotated.status === "ok") {
         if (rotated.refreshToken) {
           setWebRefreshCookie(c, rotated.refreshToken, rotated.maxAge);
@@ -1075,12 +1242,28 @@ export function createAuthRoutes(
         if (bearer) {
           const session = await verifySessionToken(bearer);
           if (session && (!expectedUserId || session.userId === expectedUserId)) {
-            const account = await loadActiveHumanAccount(db, session.userId);
-            if (account) {
-              return issueBrowserSessionResponse(c, account, {
-                authenticatedAt: session.authenticatedAt,
-                revokeCookieToken: cookieToken,
+            if (isCloudAuthStateActive()) {
+              const snapshot = await resolveUserAuthSnapshot(db, session.userId, {
+                ensureDatabaseReady: dependencies.ensureDatabaseReady,
+                nowMs: now.getTime(),
               });
+              if (
+                isSnapshotActiveHuman(snapshot)
+                && !(snapshot.revokedBeforeMs > 0 && session.issuedAt < Math.floor(snapshot.revokedBeforeMs / 1000))
+              ) {
+                return issueBrowserSessionResponseFromSnapshot(c, snapshot, {
+                  authenticatedAt: session.authenticatedAt,
+                  revokeCookieToken: cookieToken,
+                });
+              }
+            } else {
+              const account = await loadActiveHumanAccount(db, session.userId);
+              if (account) {
+                return issueBrowserSessionResponse(c, account, {
+                  authenticatedAt: session.authenticatedAt,
+                  revokeCookieToken: cookieToken,
+                });
+              }
             }
           }
         }
@@ -1111,11 +1294,26 @@ export function createAuthRoutes(
             code: "SESSION_REFRESH_ACCOUNT_MISMATCH",
           }, 401);
         }
-        const account = await loadActiveHumanAccount(db, session.userId);
-        if (account) {
-          return issueBrowserSessionResponse(c, account, {
-            authenticatedAt: session.authenticatedAt,
+        if (isCloudAuthStateActive()) {
+          const snapshot = await resolveUserAuthSnapshot(db, session.userId, {
+            ensureDatabaseReady: dependencies.ensureDatabaseReady,
+            nowMs: now.getTime(),
           });
+          if (
+            isSnapshotActiveHuman(snapshot)
+            && !(snapshot.revokedBeforeMs > 0 && session.issuedAt < Math.floor(snapshot.revokedBeforeMs / 1000))
+          ) {
+            return issueBrowserSessionResponseFromSnapshot(c, snapshot, {
+              authenticatedAt: session.authenticatedAt,
+            });
+          }
+        } else {
+          const account = await loadActiveHumanAccount(db, session.userId);
+          if (account) {
+            return issueBrowserSessionResponse(c, account, {
+              authenticatedAt: session.authenticatedAt,
+            });
+          }
         }
       }
     }
@@ -1141,7 +1339,10 @@ export function createAuthRoutes(
     const cookieToken = getCookie(c, WEB_SESSION_REFRESH_COOKIE);
     clearWebRefreshCookie(c);
     if (cookieToken) {
-      await revokeWebSessionRefreshToken(db, cookieToken, { now: new Date(nowMs()) });
+      await revokeWebSessionRefreshToken(db, cookieToken, {
+        now: new Date(nowMs()),
+        ensureDatabaseReady: dependencies.ensureDatabaseReady,
+      });
     }
     return c.json({ ok: true });
   });
@@ -1168,6 +1369,14 @@ export function createAuthRoutes(
       "existing_account",
       body.deploymentSha as string,
     );
+    try {
+      await syncUserAuthSnapshotToCloud(db, user.id);
+    } catch (error) {
+      if (isDynamoAuthUnavailableError(error)) {
+        return authStateUnavailableResponse(c, error);
+      }
+      throw error;
+    }
     return c.json(await issueInfluenceSession(db, user, {
       ...(currentSession ? { authenticatedAt: currentSession.authenticatedAt } : {}),
     }));

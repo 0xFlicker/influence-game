@@ -20,7 +20,7 @@ beforeEach(async()=> {
   await db.insert(schema.games).values([{id:"monitor-alpha",slug:"alpha-game",status:"completed",config:"{}"},{id:"monitor-beta",slug:"beta-game",gameKind:"werewolf",status:"completed",config:"{}"}]);
   await db.insert(schema.gameEpisodePresentations).values([{gameId:"monitor-alpha",title:"The last promise"},{gameId:"monitor-beta",title:"Night in the village"}]);
   ids=[];
-  for(const [i,state] of ["rendering","queued","failed","succeeded","cancelled"].entries()) {
+  for(const [i,state] of (["rendering","queued","failed","succeeded","cancelled"] as const).entries()) {
     const gameId=i%2?"monitor-beta":"monitor-alpha",trailer=i===1;
     const job=await createRenderJob(db,{gameId,userId:trailer?null:"monitor-producer",requestKey:`monitor-${i}`,rendererDigest:`sha256:${"a".repeat(64)}`,
       input:trailer?{version:1,workload:"trailer",gameId,renderVersion:1}:{version:1,workload:"studio-export",selectionHash:`sha256:${"b".repeat(64)}`,files:[{path:"manifest.json",sha256:"c".repeat(64),byteLength:1}]}});
@@ -31,14 +31,20 @@ beforeEach(async()=> {
 afterEach(()=>{setPayloadObjectStoreForTests(testPayloadStore);if(oldSecret===undefined)delete process.env.JWT_SECRET;else process.env.JWT_SECRET=oldSecret;});
 type Page={jobs:Array<{id:string;state:string;requester:string;game:{id:string;slug:string;title:string}}>;summary:{total:number;matching:number;active:number;failed:number;succeeded:number};nextCursor:string|null};
 const request=(query="",bearer=token)=>app.request(`/api/admin/renders/jobs${query?`?${query}`:""}`,{headers:{Authorization:`Bearer ${bearer}`}});
-test("ordinary render inventory, downloads and actions skip jobs for unsupported game kinds",async()=> {
-  // Simulate a job retained from before the reader rollout.
-  const gameId="monitor-beta",jobId=ids[1]!;
+test("ordinary render inventory, downloads and actions skip unsupported trailer jobs for Puzzler while admitting studio-export",async()=> {
+  // Puzzler supports studio-export (ids[3]) ONLY for manage_competitions operators, while trailer (ids[1]) stays ordinary-only.
+  const gameId="monitor-beta",jobId=ids[1]!,studioExportJobId=ids[3]!;
   await db.update(schema.games).set({gameKind:"puzzler"}).where(eq(schema.games.id,gameId));
+  // Producer without manage_competitions does not see Puzzler studio-export either.
+  const producerOnlyPage=await (await request("limit=1")).json() as Page;
+  expect(producerOnlyPage.summary).toEqual({total:3,matching:3,active:1,failed:1,succeeded:0});
+  await grantTestAuthority(db,"monitor-producer",["manage_competitions"],"producer");
   const page=await (await request("limit=1")).json() as Page;
   expect(page.jobs.map(j=>j.id)).toEqual([ids[0]!]);
-  expect(page.summary).toEqual({total:3,matching:3,active:1,failed:1,succeeded:0});
-  expect((await (await request(`gameId=${gameId}`)).json() as Page).summary.total).toBe(0);
+  expect(page.summary).toEqual({total:4,matching:4,active:1,failed:1,succeeded:1});
+  const betaPage=await (await request(`gameId=${gameId}`)).json() as Page;
+  expect(betaPage.jobs.map(j=>j.id)).toEqual([studioExportJobId]);
+  expect(betaPage.summary.total).toBe(1);
   for(const action of ["","/download","/cancel","/queue","/input-targets"]) {
     const response=await app.request(`/api/admin/renders/${jobId}${action}`,{method:action?"POST":"GET",headers:{Authorization:`Bearer ${token}`}});
     expect(response.status).toBe(404);
@@ -46,6 +52,7 @@ test("ordinary render inventory, downloads and actions skip jobs for unsupported
   for(const name of ["get_production_render","get_production_render_download"] as const) {
     expect(await readProductionRender(db,"monitor-producer",name,{jobId})).toMatchObject({structuredContent:{status:"unavailable"}});
   }
+  expect(await readProductionRender(db,"monitor-producer","get_production_render",{jobId:studioExportJobId})).toMatchObject({structuredContent:{status:"ok"}});
   const [row]=await db.select().from(schema.renderJobs).where(eq(schema.renderJobs.id,jobId));
   expect(row?.state).toBe("queued");
   await expect(createRenderJob(db,{gameId,userId:null,requestKey:"unsupported",rendererDigest:`sha256:${"a".repeat(64)}`,

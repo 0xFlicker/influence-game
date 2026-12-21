@@ -10,11 +10,12 @@ import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import { userHasAnyRole } from "../db/rbac.js";
-import { hasEligibleAgentContent, hasFullBodyAgentArt } from "./agent-content-eligibility.js";
+import { hasEligibleAgentContent, hasFullBodyAgentArt, hasUncroppedFullBodyAvatar } from "./agent-content-eligibility.js";
 import {
   resolveFreeTrackEffectiveRuntimeSnapshot,
   resolveGameEffectiveAgentRevisionInTransaction,
 } from "./agent-revisions.js";
+import { readAgentTransparentArtwork } from "./agent-transparent-bodies.js";
 
 type DrizzleTransaction = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 type GameRow = typeof schema.games.$inferSelect;
@@ -33,6 +34,7 @@ export type OwnedSeatProjectionErrorReason =
   | "profile_not_owned"
   | "profile_unavailable"
   | "full_body_required"
+  | "portrait_crop_required"
   | "name_conflict"
   | "invalid_game_config"
   | "invalid_seat_config";
@@ -153,7 +155,7 @@ export async function projectOwnedSeatInTransaction(
   const gameConfig = parseGameConfig(input.game.config);
   const temperature = normalizeTemperature(input.overrides?.temperature);
   const [existingSeat] = await tx.select().from(schema.gamePlayers).where(and(eq(schema.gamePlayers.gameId, input.game.id), eq(schema.gamePlayers.agentProfileId, profile.id)));
-  if (!existingSeat && !hasFullBodyAgentArt(profile)) {
+  if (!existingSeat && (!hasFullBodyAgentArt(profile) || hasUncroppedFullBodyAvatar(profile))) {
     // A Daily Free draw must honor a standing entry accepted before this gate.
     const [queued] = input.game.trackType === "free"
       ? await tx.select({ id: schema.freeGameQueue.id }).from(schema.freeGameQueue).where(and(
@@ -161,7 +163,11 @@ export async function projectOwnedSeatInTransaction(
         eq(schema.freeGameQueue.agentProfileId, profile.id),
       )).limit(1)
       : [];
-    if (!queued) throw projectionError("Add a full-body image to this agent before joining a game.", "rated_roster_invalid", "full_body_required");
+    if (!queued) {
+      throw !hasFullBodyAgentArt(profile)
+        ? projectionError("Add a full-body image to this agent before joining a game.", "rated_roster_invalid", "full_body_required")
+        : projectionError("Confirm a headshot portrait crop for this agent before joining a game.", "rated_roster_invalid", "portrait_crop_required");
+    }
   }
   const policy = gameConfig.modelRouting ? gameModelPolicy(gameConfig) : null;
   const preference = existingSeat?.modelPreference ?? profile.modelPreference;
@@ -182,6 +188,7 @@ export async function projectOwnedSeatInTransaction(
     modelSelection,
     temperature,
   });
+  const transparentArtwork = (await readAgentTransparentArtwork(tx, [profile])).get(profile.id);
   const persona = JSON.stringify({
     name: effectiveRuntimeSnapshot.name,
     gender: profile.gender,
@@ -189,7 +196,7 @@ export async function projectOwnedSeatInTransaction(
     backstory: effectiveRuntimeSnapshot.backstory,
     strategyHints: effectiveRuntimeSnapshot.strategyInstructions,
     personaKey: effectiveRuntimeSnapshot.personaKey,
-    avatarUrl: profile.avatarUrl,
+    avatarUrl: transparentArtwork?.avatarUrl ?? profile.avatarUrl,
     fullBodyReferenceUrl: profile.fullBodyReferenceUrl,
     contentRevisionId: profile.contentRevisionId,
     headPosition: profile.headPosition,

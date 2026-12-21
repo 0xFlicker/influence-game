@@ -318,7 +318,7 @@ test("summary and activity share live access while operations retain narrower gr
     expect(summary.status).toBe(200);
     const detail = await summary.json() as {id:string; capabilities:{visibility:boolean;stop:boolean;production:boolean};snapshot:Record<string,unknown>};
     expect(detail.id).toBe(g.id); expect(detail.capabilities.visibility).toBe(false); expect(detail.capabilities.stop).toBe(false);
-    expect(detail.capabilities.production).toBe(headers !== viewer);
+    expect(detail.capabilities.production).toBe(headers === producer);
     expect(Object.keys(detail.snapshot).sort()).toEqual(["cursor","day","outcome","phase","players","rulesVersion"]);
     const activity = await app.request(`/api/admin/werewolf/${g.id}/activity`, {headers});
     expect(activity.status).toBe(200); expect(activity.headers.get("cache-control")).toBe("private, no-store");
@@ -415,4 +415,175 @@ test("Werewolf regeneration replans approved locations and wolf forms without ch
   expect((await api.request(night.scene!.imageUrl)).status).toBe(200);
   expect((await api.request(night.scene!.imageUrl.replace("audience=omniscient", "audience=mystery"))).status).toBe(404);
   expect((await api.request(night.scene!.imageUrl.replace(`cursor=${nightCursor}`, "cursor=1"))).status).toBe(404);
+});
+
+test("admin Werewolf listing reports joinedPlayers for waiting lobbies", async () => {
+  await db.insert(schema.games).values([
+    { id: "open-wolf", slug: "open-wolf", gameKind: "werewolf", status: "waiting", maxPlayers: 6, config: "{}" },
+    { id: "full-wolf", slug: "full-wolf", gameKind: "werewolf", status: "waiting", maxPlayers: 2, config: "{}" },
+  ]);
+  const houseCharacter = (name: string) => ({ name, personality: "Calm", personaKey: "cautious", backstory: "Local", strategy: "Listen", avatarUrl: null });
+  await db.insert(schema.werewolfLobbySeats).values([
+    { id: "seat-1", gameId: "open-wolf", houseCharacter: houseCharacter("Alice") },
+    { id: "seat-2", gameId: "full-wolf", houseCharacter: houseCharacter("Bob") },
+    { id: "seat-3", gameId: "full-wolf", houseCharacter: houseCharacter("Cara") },
+  ]);
+  const headers = await operator("admin", ["view_admin"]);
+  const app = createWerewolfAdminRoutes(db);
+  const res = await app.request("/api/admin/werewolf", { headers });
+  expect(res.status).toBe(200);
+  const rows = await res.json() as Array<{ id: string; playerCount: number; joinedPlayers: number }>;
+  expect(rows.find(row => row.id === "open-wolf")).toMatchObject({ playerCount: 6, joinedPlayers: 1 });
+  expect(rows.find(row => row.id === "full-wolf")).toMatchObject({ playerCount: 2, joinedPlayers: 2 });
+});
+
+test("Werewolf admin listing includes house cuts, trailer status, and production cost totals", async () => {
+  const completed = await game(true);
+  const running = await game(false);
+  await db.delete(schema.houseCutJobs).where(eq(schema.houseCutJobs.gameId, completed.id));
+  await db.insert(schema.houseCutJobs).values([
+    { gameId: completed.id, audience: "mystery", status: "ready" },
+    { gameId: completed.id, audience: "omniscient", status: "failed", failure: "rate limit" },
+  ]);
+  await db.delete(schema.gamePostgameMedia).where(eq(schema.gamePostgameMedia.gameId, completed.id));
+  await db.insert(schema.gamePostgameMedia).values({
+    gameId: completed.id,
+    mediaType: "house_highlights_trailer",
+    status: "rendering",
+    renderVersion: 2,
+    currentReadyRenderVersion: 1,
+    currentReadyDurationMs: 12_000,
+    currentReadyArtifactMetadata: {
+      preview: { title: "Werewolf Trailer", description: "Highlights" },
+      video: { objectKey: "k/v.mp4", publicUrl: "https://example.test/v.mp4", contentType: "video/mp4", byteLength: 1000, sha256: "a".repeat(64), width: 1280, height: 720 },
+      poster: { objectKey: "k/p.png", publicUrl: "https://example.test/p.png", contentType: "image/png", byteLength: 500, sha256: "b".repeat(64), altText: "Poster" },
+      captions: { objectKey: "k/c.vtt", publicUrl: "https://example.test/c.vtt", contentType: "text/vtt", byteLength: 200, sha256: "c".repeat(64), language: "en", label: "English" },
+      manifest: { objectKey: "k/m.json", publicUrl: "https://example.test/m.json", contentType: "application/json", byteLength: 300, sha256: "d".repeat(64) },
+      storage: { provider: "s3", bucket: "house-test-public" },
+    },
+    currentReadyPublishedAt: "2026-12-12T00:00:00.000Z",
+  });
+  await db.insert(schema.visualRenderOperations).values({
+    id: "op-ww-1",
+    gameId: completed.id,
+    operationKey: "scene:lobby:1",
+    inputHash: "sha256:test",
+  });
+  await db.insert(schema.visualRenderAttempts).values([
+    { id: "att-ww-1", operationId: "op-ww-1", generation: 1, provider: "google", model: "gemini-image", requestHash: "sha256:a", costMicrousd: 40_000 },
+    { id: "att-ww-2", operationId: "op-ww-1", generation: 2, provider: "openai", model: "gpt-image-1", requestHash: "sha256:b", costMicrousd: null },
+  ]);
+
+  const headers = await operator("admin", ["view_admin"]);
+  const app = createWerewolfAdminRoutes(db);
+  const response = await app.request("/api/admin/werewolf", { headers });
+  expect(response.status).toBe(200);
+  const rows = await response.json() as Array<Record<string, unknown>>;
+  const completedRow = rows.find(row => row.id === completed.id);
+  const runningRow = rows.find(row => row.id === running.id);
+  expect(completedRow).toMatchObject({
+    id: completed.id,
+    houseCuts: { ready: 1, failed: 1, pending: 0, missing: 0, total: 2, audiences: { mystery: "ready", omniscient: "failed" } },
+    trailer: { status: "rendering", hasReady: true, renderVersion: 2, currentReadyRenderVersion: 1, failureCategory: null },
+    productionCost: { knownCostMicrousd: 40_000, attemptCount: 2, unpricedAttempts: 1 },
+    visualRecoveryEligible: true,
+  });
+  expect(runningRow).toMatchObject({
+    id: running.id,
+    houseCuts: null,
+    trailer: null,
+    productionCost: { knownCostMicrousd: 0, attemptCount: 0, unpricedAttempts: 0 },
+    visualRecoveryEligible: false,
+  });
+
+  // Producer-only and sysop-only sessions without view_admin/manage_roles do not receive trailer diagnostics.
+  const producerHeaders = await operator("producer");
+  const producerRows = await (await app.request("/api/admin/werewolf", { headers: producerHeaders })).json() as Array<Record<string, unknown>>;
+  expect(producerRows.find(row => row.id === completed.id)).toMatchObject({ id: completed.id, trailer: null });
+
+  const sysopHeaders = await operator("sysop");
+  const sysopRows = await (await app.request("/api/admin/werewolf", { headers: sysopHeaders })).json() as Array<Record<string, unknown>>;
+  expect(sysopRows.find(row => row.id === completed.id)).toMatchObject({ id: completed.id, trailer: null });
+
+  // Hidden completed games omit houseCuts while preserving trailer diagnostics for authorized readers.
+  await db.update(schema.games).set({ hiddenAt: "2026-12-12T01:00:00.000Z" }).where(eq(schema.games.id, completed.id));
+  const hiddenRows = await (await app.request("/api/admin/werewolf?visibility=all", { headers })).json() as Array<Record<string, unknown>>;
+  expect(hiddenRows.find(row => row.id === completed.id)).toMatchObject({
+    id: completed.id,
+    hidden: true,
+    houseCuts: null,
+    trailer: { status: "rendering", hasReady: true, renderVersion: 2, currentReadyRenderVersion: 1, failureCategory: null },
+  });
+
+  // Suspended games without a valid canonical visual pause (provider-only or stale boundary) are not recovery-eligible.
+  const stalePauseConfig = JSON.stringify({
+    rulesVersion: 8,
+    visualPause: {
+      kind: "werewolf",
+      id: "pause-stale",
+      boundarySequence: 999,
+      work: { kind: "scene", roomId: "lobby" },
+      pausedAt: "2026-12-12T00:00:00.000Z",
+      reason: "test stale boundary",
+    },
+  });
+  await db.update(schema.games).set({ status: "suspended", config: stalePauseConfig }).where(eq(schema.games.id, running.id));
+  const staleRows = await (await app.request("/api/admin/werewolf?visibility=all", { headers })).json() as Array<Record<string, unknown>>;
+  expect(staleRows.find(row => row.id === running.id)).toMatchObject({ id: running.id, visualRecoveryEligible: false });
+
+  // Malformed pause with a current boundary and missing work must not fail the listing (HTTP 200, ineligible).
+  const runningEvents = await readWerewolfEvents(db, running.id);
+  const currentBoundary = runningEvents.at(-1)?.sequence ?? 1;
+  await db.update(schema.games).set({
+    status: "suspended",
+    config: JSON.stringify({
+      rulesVersion: 8,
+      visualPause: { kind: "werewolf", id: "pause-malformed", boundarySequence: currentBoundary, work: null, pausedAt: "2026-12-12T00:00:00.000Z", reason: "malformed" },
+    }),
+  }).where(eq(schema.games.id, running.id));
+  const malformedResponse = await app.request("/api/admin/werewolf?visibility=all", { headers });
+  expect(malformedResponse.status).toBe(200);
+  const malformedRows = await malformedResponse.json() as Array<Record<string, unknown>>;
+  expect(malformedRows.find(row => row.id === running.id)).toMatchObject({ id: running.id, visualRecoveryEligible: false });
+  expect(malformedRows.find(row => row.id === completed.id)).toMatchObject({ id: completed.id, visualRecoveryEligible: true });
+
+  // Suspended game without startedAt and with empty event history must not fail the listing.
+  await db.insert(schema.games).values({
+    id: "unstarted-suspended-wolf",
+    slug: "unstarted-suspended-wolf",
+    gameKind: "werewolf",
+    status: "suspended",
+    maxPlayers: 6,
+    startedAt: null,
+    config: JSON.stringify({
+      rulesVersion: 8,
+      visualPause: { kind: "werewolf", id: "pause-unstarted", boundarySequence: 1, work: { kind: "scene", roomId: "lobby" }, pausedAt: "2026-12-12T00:00:00.000Z", reason: "unstarted" },
+    }),
+  });
+  const unstartedSuspendedResponse = await app.request("/api/admin/werewolf?visibility=all", { headers });
+  expect(unstartedSuspendedResponse.status).toBe(200);
+  const unstartedSuspendedRows = await unstartedSuspendedResponse.json() as Array<Record<string, unknown>>;
+  expect(unstartedSuspendedRows.find(row => row.id === "unstarted-suspended-wolf")).toMatchObject({ id: "unstarted-suspended-wolf", visualRecoveryEligible: false });
+  expect(unstartedSuspendedRows.find(row => row.id === completed.id)).toMatchObject({ id: completed.id, visualRecoveryEligible: true });
+
+  await db.update(schema.games).set({ config: JSON.stringify({ rulesVersion: 8 }) }).where(eq(schema.games.id, running.id));
+  const providerSuspendedRows = await (await app.request("/api/admin/werewolf?visibility=all", { headers })).json() as Array<Record<string, unknown>>;
+  expect(providerSuspendedRows.find(row => row.id === running.id)).toMatchObject({ id: running.id, visualRecoveryEligible: false });
+
+  // Historical games without ledger calls still surface legacy_token_usage estimates in getGameCostSummaryMap.
+  const { getGameCostSummaryMap } = await import("../services/provider-cost-accounting.js");
+  await db.insert(schema.games).values({ id: "legacy-cost-game", slug: "legacy-cost-game", status: "completed", config: "{}" });
+  await db.insert(schema.gameResults).values({
+    id: "res-legacy-cost",
+    gameId: "legacy-cost-game",
+    roundsPlayed: 3,
+    tokenUsage: JSON.stringify({ promptTokens: 1000, completionTokens: 200, totalTokens: 1200, estimatedCost: 0.0125 }),
+    finishedAt: "2026-12-01T00:00:00.000Z",
+  });
+  const legacySummary = (await getGameCostSummaryMap(db, ["legacy-cost-game"])).get("legacy-cost-game");
+  expect(legacySummary).toMatchObject({
+    callCount: 0,
+    totalCostMicrousd: 12_500,
+    costSource: "legacy_token_usage",
+  });
 });

@@ -48,6 +48,7 @@ export const READ_OWNED_MATCH_COGNITION_TOOL = "read_owned_match_cognition" as c
 export const READ_OWNED_MATCH_NARRATIVE_TOOL = "read_owned_match_narrative" as const;
 export const READ_PRODUCER_MATCH_NARRATIVE_TOOL = "read_producer_match_narrative" as const;
 export const READ_PRODUCER_GAME_COST_DETAIL_TOOL = "read_producer_game_cost_detail" as const;
+export const EXPORT_PRODUCER_EVAL_DATASET_TOOL = "export_producer_eval_dataset" as const;
 
 export const MATCH_COMPLETENESS_TOOL_NAMES = [
   READ_MATCH_MANIFEST_TOOL,
@@ -1004,6 +1005,56 @@ export const READ_MATCH_MANIFEST_INPUT_SCHEMA = closedObject(
 
 export const READ_PRODUCER_GAME_COST_DETAIL_INPUT_SCHEMA =
   READ_MATCH_MANIFEST_INPUT_SCHEMA;
+
+export const EXPORT_PRODUCER_EVAL_DATASET_INPUT_SCHEMA = closedObject(
+  [],
+  {
+    cursor: {
+      type: "string",
+      minLength: 1,
+      maxLength: 4096,
+      description: "Opaque nextCursor returned by a previous export_producer_eval_dataset page with identical filters.",
+    },
+    limit: {
+      type: "integer",
+      minimum: 1,
+      maximum: 50,
+      description: "Maximum games per page (default 25, max 50). Automatically bounded under the 256 KB MCP ceiling.",
+    },
+    gameKind: {
+      type: "string",
+      enum: ["influence", "werewolf"],
+      description: "Optional filter restricting export to Influence or Werewolf games (Puzzler is always excluded).",
+    },
+    seasonId: {
+      type: "string",
+      minLength: 1,
+      maxLength: 128,
+      description: "Optional season ID or slug filter.",
+    },
+    status: {
+      type: "string",
+      enum: ["waiting", "in_progress", "suspended", "completed", "cancelled"],
+      description: "Optional game lifecycle status filter.",
+    },
+    createdAfter: {
+      type: "string",
+      minLength: 1,
+      maxLength: 128,
+      description: "Optional inclusive lower bound ISO-8601 timestamp on game creation time.",
+    },
+    createdBefore: {
+      type: "string",
+      minLength: 1,
+      maxLength: 128,
+      description: "Optional inclusive upper bound ISO-8601 timestamp on game creation time.",
+    },
+    includeSeasonReceipts: {
+      type: "boolean",
+      description: "When true, includes compact per-game competition_receipts summaries.",
+    },
+  },
+);
 
 export const READ_MATCH_TRANSCRIPT_INPUT_SCHEMA = closedObject(
   ["gameIdOrSlug"],
@@ -2281,6 +2332,13 @@ export const READ_PRODUCER_GAME_COST_DETAIL_DESCRIPTION = [
   "Returns the same provider-cost totals, actual/estimated/unavailable state, token buckets, prompt-reuse aggregates, breakdowns, owner epochs, expensive calls, backfill, pricing, retry/failure spend, and reconciliation fields as GET /api/admin/games/:idOrSlug/costs.",
   "Producer scope and current producer role only; games:read and subject ownership never grant this tool.",
   "Read-only. It does not create accounting rows, run a backfill, reconcile costs, or mutate the game.",
+].join(" ");
+
+export const EXPORT_PRODUCER_EVAL_DATASET_DESCRIPTION = [
+  "Cursor-paginated producer bulk export of compact, transcript-free Influence and Werewolf evaluation rows.",
+  "Returns game metadata, pre-summed cost with costSource (ledger | legacy_token_usage | none) and token/cache totals, unified 3-tier seat identity (agentTier, isBareArchetype, agentProfileId, ownerHandle, personaKey, backstorySource, 0-based seatOrder) with placement/outcome/role/faction and model fallback purity (requestedModelId, actualPrimaryModel, totalCalls, fallbackCalls, fallbackRate, fallbackPure), plus optional compact season receipts.",
+  "Enforces the Influence + Werewolf boundary before pagination (never includes Puzzler). Pass nextCursor back as cursor with identical filters until nextCursor is null.",
+  "Producer scope and current producer role only; games:read and subject ownership never grant this tool. Read-only.",
 ].join(" ");
 
 // ---------------------------------------------------------------------------

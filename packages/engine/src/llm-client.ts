@@ -11,6 +11,22 @@ import {
   type ResolvedProviderManifestEntry,
 } from "./model-catalog";
 import { createProviderEvidenceFetch } from "./provider-execution";
+import {
+  DEFAULT_OPENAI_API_BASE_URL,
+  GEMINI_WIF_SENTINEL_API_KEY,
+  OPENAI_WIF_SENTINEL_API_KEY,
+  awaitAbortableOidcAuth,
+  createAnthropicOidcAccessTokenProvider,
+  createAnthropicOidcFetch,
+  createGeminiOidcFetch,
+  createOpenAIOidcFetch,
+  mintAnthropicOidcToken,
+  mintGeminiOidcToken,
+  mintOpenAIOidcToken,
+  resolveAnthropicOidcConfig,
+  resolveGeminiOidcConfig,
+  resolveOpenAIOidcConfig,
+} from "./aws-oidc-auth";
 import { createProviderAdapter } from "./provider-adapters";
 import { normalizeProviderSafetyId } from "./provider-safety-id";
 import type { LlmProviderAdapter } from "./model-invocation";
@@ -34,6 +50,8 @@ export interface LlmClientConfig<Client extends LlmNativeClient = LlmNativeClien
   openAIServiceTier?: OpenAIRequestServiceTier;
   /** Requested game capacity lane. Present only for native Google. */
   googleServiceTier?: GoogleRequestServiceTier;
+  /** Pre-authenticates short-lived WIF credentials before durable dispatch reservation. */
+  prepareAuth?: (signal?: AbortSignal) => Promise<void>;
 }
 
 /** One credential-free sealed manifest entry paired with its runtime client. */
@@ -41,6 +59,7 @@ export interface LlmProviderRuntime {
   /** Includes generation and any server-side queueing; concurrent dispatch stays enabled. */
   localRequestTimeoutMs?: number;
   adapter: LlmProviderAdapter;
+  prepareAuth?: (signal?: AbortSignal) => Promise<void>;
   catalogId: string;
   providerProfileId: ProviderProfileId;
   modelId: string;
@@ -338,13 +357,22 @@ export function createLlmClientFromEnv(
 ): LlmClientConfig | null {
   const explicitProfileId = options.providerProfileId;
   if (explicitProfileId === "google") {
-    const apiKey = env.GEMINI_API_KEY?.trim();
+    const geminiOidc = resolveGeminiOidcConfig(env);
+    const apiKey = geminiOidc ? GEMINI_WIF_SENTINEL_API_KEY : env.GEMINI_API_KEY?.trim();
     if (!apiKey) return null;
     const googleServiceTier: GoogleRequestServiceTier = options.googleServiceTier
       ?? (options.flexProcessing === false || options.openAIServiceTier === "auto"
         ? "standard"
         : "flex");
     const timeout = options.timeout ?? (googleServiceTier === "flex" ? 300_000 : 600_000);
+    const evidenceFetch = createProviderEvidenceFetch(
+      fetch,
+      geminiOidc ? [] : [apiKey],
+      timeout,
+    );
+    const transportFetch = geminiOidc
+      ? createGeminiOidcFetch(geminiOidc, evidenceFetch, { env })
+      : evidenceFetch;
     return {
       client: new GoogleGenAI({
         apiKey,
@@ -355,14 +383,21 @@ export function createLlmClientFromEnv(
           apiVersion: "v1beta",
           timeout,
           retryOptions: { attempts: 1 },
-          fetch: createProviderEvidenceFetch(fetch, [apiKey], timeout),
+          fetch: transportFetch,
         },
       }),
-      apiKeySource: "GEMINI_API_KEY",
+      apiKeySource: geminiOidc ? "aws-oidc-wif" : "GEMINI_API_KEY",
       providerLabel: "Google",
       providerProfileId: "google",
       flexProcessingEnabled: googleServiceTier === "flex",
       googleServiceTier,
+      ...(geminiOidc && {
+        prepareAuth: async (signal?: AbortSignal) => {
+          await awaitAbortableOidcAuth(mintGeminiOidcToken(geminiOidc, { env }), signal, {
+            beforeProviderDispatch: true,
+          });
+        },
+      }),
     };
   }
   if (explicitProfileId === "xai") {
@@ -378,6 +413,32 @@ export function createLlmClientFromEnv(
     };
   }
   if (explicitProfileId === "anthropic") {
+    const anthropicOidc = resolveAnthropicOidcConfig(env);
+    if (anthropicOidc) {
+      const credentials = createAnthropicOidcAccessTokenProvider(anthropicOidc, { env });
+      const evidenceFetch = createProviderEvidenceFetch(fetch, [], options.timeout ?? 600_000);
+      return {
+        client: new Anthropic({
+          apiKey: null,
+          credentials,
+          baseURL: anthropicOidc.baseUrl,
+          maxRetries: 0,
+          ...(options.timeout !== undefined && { timeout: options.timeout }),
+          defaultHeaders: { "anthropic-version": "2026-10-21" },
+          fetch: createAnthropicOidcFetch(anthropicOidc, evidenceFetch, { env }),
+          logLevel: "off",
+        }),
+        apiKeySource: "aws-oidc-wif",
+        providerLabel: "Anthropic",
+        providerProfileId: "anthropic",
+        flexProcessingEnabled: false,
+        prepareAuth: async (signal?: AbortSignal) => {
+          await awaitAbortableOidcAuth(mintAnthropicOidcToken(anthropicOidc, { env }), signal, {
+            beforeProviderDispatch: true,
+          });
+        },
+      };
+    }
     const apiKey = env.ANTHROPIC_API_KEY?.trim();
     if (!apiKey) return null;
     return {
@@ -426,7 +487,10 @@ export function createLlmClientFromEnv(
   if (requiresExplicitBaseURL(providerProfileId) && !baseURL) {
     return null;
   }
-  const apiKey = apiKeyConfig?.value ?? (baseURL && providerProfileId === "lm-studio" ? "lm-studio" : undefined);
+  const openAIOidc = providerProfileId === "openai" && !baseURL ? resolveOpenAIOidcConfig(env) : null;
+  const apiKey = openAIOidc
+    ? OPENAI_WIF_SENTINEL_API_KEY
+    : apiKeyConfig?.value ?? (baseURL && providerProfileId === "lm-studio" ? "lm-studio" : undefined);
   if (!apiKey) return null;
   const openAIReasoningSummary = resolveOpenAIReasoningSummaryMode(env, baseURL);
   const profile = PROVIDER_PROFILES[providerProfileId];
@@ -435,33 +499,40 @@ export function createLlmClientFromEnv(
       ?? (options.flexProcessing === false ? "auto" : "flex")
     : undefined;
   const flexProcessingEnabled = openAIServiceTier === "flex";
+  const rawTransportFetch: typeof fetch = providerProfileId === "lm-studio"
+    ? ((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        // Non-streaming local inference may send no bytes for many minutes.
+        // Let the SDK/attempt deadline and cancellation own the wait, not Bun's
+        // independent five-minute socket idle timer.
+        const localInit: RequestInit & { timeout: false } = { ...init, timeout: false };
+        return fetch(input, localInit);
+      }) as typeof fetch
+    : fetch;
   const evidenceFetch = createProviderEvidenceFetch(
-    providerProfileId === "lm-studio" ? (input, init) => {
-      // Non-streaming local inference may send no bytes for many minutes.
-      // Let the SDK/attempt deadline and cancellation own the wait, not Bun's
-      // independent five-minute socket idle timer.
-      const localInit: RequestInit & { timeout: false } = { ...init, timeout: false };
-      return fetch(input, localInit);
-    } : fetch,
-    [apiKey, katanaKey, katanaSecret].filter((value): value is string =>
-      Boolean(value),
+    rawTransportFetch,
+    (openAIOidc ? [katanaKey, katanaSecret] : [apiKey, katanaKey, katanaSecret]).filter(
+      (value): value is string => Boolean(value),
     ),
     options.timeout ?? (providerProfileId === "lm-studio" ? lmStudioTimeoutMs(env) : 600_000),
   );
-  const providerFetch = flexProcessingEnabled && !options.coordinated
-    ? createFlexProcessingFetch(evidenceFetch)
+  const authenticatedFetch = openAIOidc
+    ? createOpenAIOidcFetch(openAIOidc, evidenceFetch, { env })
     : evidenceFetch;
+  const providerFetch = flexProcessingEnabled && !options.coordinated
+    ? createFlexProcessingFetch(authenticatedFetch)
+    : authenticatedFetch;
+  const resolvedClientBaseURL = openAIOidc ? DEFAULT_OPENAI_API_BASE_URL : baseURL;
 
   return {
     client: new OpenAI({
       apiKey,
-      ...(baseURL && { baseURL }),
+      ...(resolvedClientBaseURL && { baseURL: resolvedClientBaseURL }),
       ...(options.timeout !== undefined ? { timeout: options.timeout }
         : providerProfileId === "lm-studio" ? { timeout: lmStudioTimeoutMs(env) } : {}),
       ...(options.maxRetries !== undefined && { maxRetries: options.maxRetries }),
       fetch: providerFetch,
     }),
-    apiKeySource: apiKeyConfig?.key ?? "local-default",
+    apiKeySource: openAIOidc ? "aws-oidc-wif" : apiKeyConfig?.key ?? "local-default",
     baseURL,
     baseURLSource: baseURLConfig?.key,
     providerLabel: explicitProfileId ? profile.label : providerLabel(baseURL),
@@ -469,6 +540,13 @@ export function createLlmClientFromEnv(
     flexProcessingEnabled,
     ...(openAIServiceTier && { openAIServiceTier }),
     ...(providerProfileId === "openai" && openAIReasoningSummary && { openAIReasoningSummary }),
+    ...(openAIOidc && {
+      prepareAuth: async (signal?: AbortSignal) => {
+        await awaitAbortableOidcAuth(mintOpenAIOidcToken(openAIOidc, { env }), signal, {
+          beforeProviderDispatch: true,
+        });
+      },
+    }),
   };
 }
 
@@ -510,6 +588,7 @@ export function createLlmProviderRuntimesFromEnv(
     }
     runtimes.push({
       adapter,
+      ...(config.prepareAuth && { prepareAuth: config.prepareAuth }),
       ...(entry.providerProfile.id === "lm-studio" && {
         localRequestTimeoutMs: lmStudioTimeoutMs(env),
       }),

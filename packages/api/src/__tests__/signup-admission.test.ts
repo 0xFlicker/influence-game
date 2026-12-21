@@ -10,8 +10,14 @@ import { CURRENT_PRIVACY_VERSION, CURRENT_TERMS_VERSION } from "../services/lega
 import { setupTestDB } from "./test-utils.js";
 import {
   admitSignup, CAMPAIGN_COOKIE, changeSignupRate, createSignupCampaign,
-  issueCampaignSession, signupAvailability,
+  HUMAN_SESSION_TTL_SECONDS, issueCampaignSession, signupAvailability,
+  SIGNUP_HUMAN_PROOF_RETENTION_SECONDS,
 } from "../services/signup-admission.js";
+import {
+  createAwsSigV4RateLimitsTransport,
+  setCloudRateLimitsTransportForTests,
+} from "../lib/aws-dynamodb-rate-limits.js";
+import { computeProjectionEtag, type PublicProjectionStore } from "../services/public-read-projections.js";
 
 test("concurrent signups take 25 slots, then refill continuously at the configured rate", async () => {
   const db = await setupTestDB();
@@ -353,5 +359,230 @@ test("local dev Turnstile opt-out admits loopback signups and fails closed outsi
     else process.env.WEB_BASE_URL = prevWeb;
     if (prevDb === undefined) delete process.env.DATABASE_URL;
     else process.env.DATABASE_URL = prevDb;
+  }
+});
+
+test("consumed signup human proofs are retained longer than the 20-minute human session TTL", async () => {
+  expect(SIGNUP_HUMAN_PROOF_RETENTION_SECONDS).toBeGreaterThan(HUMAN_SESSION_TTL_SECONDS);
+  const db = await setupTestDB();
+  const digestValue = createHash("sha256").update("session-jti-replay-check").digest("hex");
+  await db.transaction(tx => admitSignup(tx, digestValue));
+  const [row] = await db.execute<{ remaining_seconds: number }>(sql`
+    SELECT extract(epoch from (expires_at - clock_timestamp()))::double precision AS remaining_seconds
+    FROM signup_human_proofs WHERE digest = ${digestValue}
+  `);
+  expect(row?.remaining_seconds).toBeGreaterThan(HUMAN_SESSION_TTL_SECONDS);
+  // Even after 15 minutes have elapsed on the stored marker, replaying the same proof fails closed.
+  await db.execute(sql`
+    UPDATE signup_human_proofs SET expires_at = expires_at - interval '15 minutes'
+    WHERE digest = ${digestValue}
+  `);
+  await expect(db.transaction(tx => admitSignup(tx, digestValue))).rejects.toMatchObject({
+    code: "SIGNUP_VERIFICATION_REQUIRED",
+  });
+});
+
+test("GET /api/auth/signup-availability falls back to SQL campaign session when DynamoDB misses and the ordinary bucket is closed", async () => {
+  const db = await setupTestDB();
+  const now = Date.now();
+  const campaign = await createSignupCampaign(
+    db,
+    "Pre-deploy SQL campaign",
+    new Date(now - 60_000),
+    new Date(now + 3_600_000),
+  );
+  // Issue campaign session in SQL without mirroring into our fresh in-memory DynamoDB backend.
+  const issued = await issueCampaignSession(db, campaign.code);
+  expect(issued && !issued.existing).toBe(true);
+  const campaignToken = issued && !issued.existing ? issued.token : "";
+
+  // Close the ordinary signup bucket in both SQL and the S3 projection.
+  await db.execute(sql`INSERT INTO signup_bucket (rate, balance, updated_ms)
+    VALUES (1, 0, floor(extract(epoch from clock_timestamp()) * 1000)::bigint)
+    ON CONFLICT (id) DO UPDATE SET rate = 1, balance = 0, updated_ms = EXCLUDED.updated_ms`);
+  const docs = new Map<string, string>();
+  const store: PublicProjectionStore = {
+    backend: "memory",
+    async get(key) {
+      const body = docs.get(key);
+      return body === undefined ? null : { body, etag: computeProjectionEtag(body) };
+    },
+    async put(key, body) {
+      docs.set(key, body);
+      return { etag: computeProjectionEtag(body) };
+    },
+    async delete(key) {
+      docs.delete(key);
+    },
+  };
+  await store.put(
+    "auth/signup-bucket.json",
+    JSON.stringify({
+      schemaVersion: 1,
+      generatedAt: new Date(now).toISOString(),
+      bucket: { rate: 1, balance: "0", updatedMs: String(now) },
+    }),
+  );
+
+  const emptyCloudTransport = createAwsSigV4RateLimitsTransport(
+    { region: "us-west-1", tableName: "HouseRateLimits-test" },
+    {
+      resolveCredentials: async () => ({
+        accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+        secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+      }),
+      fetchFn: Object.assign(
+        async () => new Response(JSON.stringify({}), { status: 200 }),
+        { preconnect: globalThis.fetch.preconnect },
+      ),
+    },
+  );
+  setCloudRateLimitsTransportForTests(emptyCloudTransport);
+  let wakeCalls = 0;
+  try {
+    const app = new Hono().route("/", createAuthRoutes(db, {
+      store,
+      ensureDatabaseReady: async () => {
+        wakeCalls += 1;
+        return "woken";
+      },
+      now: () => now,
+    }));
+
+    // Malformed campaign cookie stays zero-DB even when the bucket is closed.
+    const malformedRes = await app.request("/api/auth/signup-availability", {
+      headers: { Cookie: `${CAMPAIGN_COOKIE}=invalid!cookie` },
+    });
+    expect(malformedRes.status).toBe(200);
+    expect(await malformedRes.json()).toMatchObject({ available: false });
+    expect(wakeCalls).toBe(0);
+
+    // Well-formed SQL-only campaign cookie falls back to SQL and stays admitted.
+    const validRes = await app.request("/api/auth/signup-availability", {
+      headers: { Cookie: `${CAMPAIGN_COOKIE}=${campaignToken}` },
+    });
+    expect(validRes.status).toBe(200);
+    expect(await validRes.json()).toMatchObject({ available: true, nextAvailableAt: null });
+    expect(wakeCalls).toBe(1);
+  } finally {
+    setCloudRateLimitsTransportForTests(null);
+  }
+});
+
+test("concurrent signups cannot redeem a mirrored SQL+DynamoDB campaign session twice", async () => {
+  const db = await setupTestDB();
+  const now = Date.now();
+  const campaign = await createSignupCampaign(
+    db,
+    "Mirrored race test",
+    new Date(now - 60_000),
+    new Date(now + 3_600_000),
+  );
+  const issued = await issueCampaignSession(db, campaign.code);
+  expect(issued && !issued.existing).toBe(true);
+  const campaignToken = issued && !issued.existing ? issued.token : "";
+
+  // Drain the ordinary bucket so only a valid campaign session can admit a signup.
+  await db.execute(sql`INSERT INTO signup_bucket (rate, balance, updated_ms)
+    VALUES (1, 0, floor(extract(epoch from clock_timestamp()) * 1000)::bigint)
+    ON CONFLICT (id) DO UPDATE SET rate = 1, balance = 0, updated_ms = EXCLUDED.updated_ms`);
+
+  // Simulate a cloud transport that always acknowledges DeleteItem (mirrored entry present).
+  let cloudDeleteCalls = 0;
+  const mirroredCloud = createAwsSigV4RateLimitsTransport(
+    { region: "us-west-1", tableName: "HouseRateLimits-test" },
+    {
+      resolveCredentials: async () => ({
+        accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+        secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+      }),
+      fetchFn: Object.assign(
+        async (_url: string | URL | Request, init?: RequestInit) => {
+          const target = ((init?.headers ?? {}) as Record<string, string>)["x-amz-target"] ?? "";
+          if (target.endsWith(".DeleteItem")) {
+            cloudDeleteCalls += 1;
+            if (cloudDeleteCalls === 1) {
+              return new Response(JSON.stringify({ Attributes: { pk: { S: "camp:sess:ok" } } }), { status: 200 });
+            }
+            return new Response(
+              JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }),
+              { status: 400 },
+            );
+          }
+          return new Response(JSON.stringify({}), { status: 200 });
+        },
+        { preconnect: globalThis.fetch.preconnect },
+      ),
+    },
+  );
+  setCloudRateLimitsTransportForTests(mirroredCloud);
+  try {
+    const outcomes = await Promise.allSettled([
+      db.transaction(tx => admitSignup(tx, randomUUID(), campaignToken)),
+      db.transaction(tx => admitSignup(tx, randomUUID(), campaignToken)),
+    ]);
+    expect(outcomes.filter(o => o.status === "fulfilled")).toHaveLength(1);
+    expect(outcomes.filter(o => o.status === "rejected")).toHaveLength(1);
+  } finally {
+    setCloudRateLimitsTransportForTests(null);
+  }
+});
+
+test("admin campaign close returns 503 and rolls back closed_at if DynamoDB mirror propagation fails", async () => {
+  const db = await setupTestDB();
+  const now = Date.now();
+  const campaign = await createSignupCampaign(
+    db,
+    "Closure propagation test",
+    new Date(now - 60_000),
+    new Date(now + 3_600_000),
+  );
+  let failClose = true;
+  const transport = createAwsSigV4RateLimitsTransport(
+    { region: "us-west-1", tableName: "HouseRateLimits-test" },
+    {
+      resolveCredentials: async () => ({
+        accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+        secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+      }),
+      fetchFn: Object.assign(
+        async (_url: string | URL | Request, init?: RequestInit) => {
+          const target = ((init?.headers ?? {}) as Record<string, string>)["x-amz-target"] ?? "";
+          if (target.endsWith(".UpdateItem") && failClose) {
+            return new Response(JSON.stringify({ message: "ServiceUnavailable" }), { status: 503 });
+          }
+          return new Response(JSON.stringify({}), { status: 200 });
+        },
+        { preconnect: globalThis.fetch.preconnect },
+      ),
+    },
+  );
+  setCloudRateLimitsTransportForTests(transport);
+  try {
+    const adminApp = new Hono<AuthEnv>();
+    adminApp.use("*", async (c, next) => {
+      c.set("user", { id: randomUUID(), walletAddress: null, displayName: "Admin" });
+      c.set("userRoles", ["admin"]);
+      c.set("userPermissions", ["manage_invites"]);
+      await next();
+    });
+    adminApp.route("/", createAdminAccountRoutes(db));
+
+    const failedRes = await adminApp.request(`/api/admin/signup-campaigns/${campaign.id}/close`, { method: "POST" });
+    expect(failedRes.status).toBe(503);
+    const [afterFailure] = await db.execute<{ closed_at: string | null }>(
+      sql`SELECT closed_at FROM signup_campaigns WHERE id = ${campaign.id}`,
+    );
+    expect(afterFailure?.closed_at).toBeNull();
+
+    failClose = false;
+    const okRes = await adminApp.request(`/api/admin/signup-campaigns/${campaign.id}/close`, { method: "POST" });
+    expect(okRes.status).toBe(200);
+    const [afterRecovery] = await db.execute<{ closed_at: string | null }>(
+      sql`SELECT closed_at FROM signup_campaigns WHERE id = ${campaign.id}`,
+    );
+    expect(afterRecovery?.closed_at).not.toBeNull();
+  } finally {
+    setCloudRateLimitsTransportForTests(null);
   }
 });

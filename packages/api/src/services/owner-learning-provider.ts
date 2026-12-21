@@ -6,6 +6,12 @@ import {
   type FlexProcessingObserver,
   type FlexTransportTerminalOutcome,
 } from "@influence/engine";
+import {
+  DEFAULT_OPENAI_API_BASE_URL,
+  OPENAI_WIF_SENTINEL_API_KEY,
+  createOpenAIOidcFetch,
+  resolveOpenAIOidcConfig,
+} from "@influence/engine/aws-oidc-auth";
 import type {
   OwnerLearningCallCostReceipt,
   OwnerLearningSafeFailureCode,
@@ -30,6 +36,7 @@ import { OwnerLearningOutputValidationError } from "./owner-learning-failures.js
 
 export const OWNER_LEARNING_MAX_OUTPUT_TOKENS = 12_000;
 
+type OwnerLearningDispatchIntent = Parameters<NonNullable<FlexProcessingObserver["onDispatchIntent"]>>[0];
 type ProviderFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 type ProviderWait = (ms: number, signal?: AbortSignal) => Promise<void>;
 
@@ -132,12 +139,12 @@ export class OwnerLearningAttemptPersistenceError extends Error {
 }
 
 export function createOwnerLearningOpenAIProvider(options: {
-  apiKey: string;
+  apiKey?: string;
   fetch?: ProviderFetch;
   wait?: ProviderWait;
   now?: () => Date;
   onProviderError?: (diagnostic: OwnerLearningProviderDiagnostic) => void;
-}): OwnerLearningProvider {
+} = {}): OwnerLearningProvider {
   return {
     async invoke(request) {
       if (
@@ -146,6 +153,78 @@ export function createOwnerLearningOpenAIProvider(options: {
       ) {
         throw new Error("Owner learning provider request violated the internal input budget invariant");
       }
+      const explicitApiKey = options.apiKey?.trim();
+      const oidcConfig = explicitApiKey ? null : resolveOpenAIOidcConfig();
+      const resolvedApiKey = explicitApiKey
+        || (oidcConfig ? OPENAI_WIF_SENTINEL_API_KEY : process.env.OPENAI_API_KEY?.trim() ?? "");
+      if (!resolvedApiKey) {
+        throw new Error("OpenAI credentials are not configured");
+      }
+      const observedSecrets = new Set<string>(
+        explicitApiKey
+          ? [explicitApiKey]
+          : resolvedApiKey !== OPENAI_WIF_SENTINEL_API_KEY
+            ? [resolvedApiKey]
+            : [],
+      );
+      const redactionSecrets = () => [...observedSecrets];
+      const rawFetch: ProviderFetch = options.fetch ?? fetch;
+      let pendingDispatchIntent: OwnerLearningDispatchIntent | null = null;
+      let lastFlushedDispatchIntent: OwnerLearningDispatchIntent | null = null;
+      let lastDispatchedStatus: number | null = null;
+      const flushDispatchIntent = async (event: OwnerLearningDispatchIntent) => {
+        try {
+          await request.observer.onDispatchIntent(event);
+          lastFlushedDispatchIntent = event;
+        } catch (error) {
+          attemptPersistenceError = new OwnerLearningAttemptPersistenceError(
+            providerCapture(requestEvidence, responseCapture, redactionSecrets()),
+            error,
+          );
+          throw attemptPersistenceError;
+        }
+      };
+      const abortedSignal = (input: string | URL | Request, init?: RequestInit): AbortSignal | null => {
+        if (request.signal?.aborted) return request.signal;
+        if (init?.signal?.aborted) return init.signal;
+        if (input instanceof Request && input.signal?.aborted) return input.signal;
+        return null;
+      };
+      const dispatchAwareRawFetch: ProviderFetch = async (input, init) => {
+        abortedSignal(input, init)?.throwIfAborted();
+        if (pendingDispatchIntent !== null) {
+          const event = pendingDispatchIntent;
+          pendingDispatchIntent = null;
+          await flushDispatchIntent(event);
+        }
+        const postFlushAbort = abortedSignal(input, init);
+        if (postFlushAbort) {
+          if (lastFlushedDispatchIntent !== null) {
+            const completedAtMs = (options.now?.() ?? new Date()).getTime();
+            const flushed = lastFlushedDispatchIntent;
+            lastFlushedDispatchIntent = null;
+            await durableObserver.onTerminalOutcome({
+              transportOrdinal: flushed.transportOrdinal,
+              attemptedTier: flushed.attemptedTier,
+              httpStatus: 0,
+              completedAtMs,
+              latencyMs: Math.max(0, completedAtMs - flushed.dispatchedAtMs),
+            });
+          }
+          postFlushAbort.throwIfAborted();
+        }
+        lastDispatchedStatus = null;
+        const response = await rawFetch(input, init);
+        lastDispatchedStatus = response.status;
+        return response;
+      };
+      const baseWireFetch: ProviderFetch = oidcConfig
+        ? (createOpenAIOidcFetch(
+            oidcConfig,
+            dispatchAwareRawFetch as typeof fetch,
+            { onTokenUsed: (token) => { observedSecrets.add(token); } },
+          ) as ProviderFetch)
+        : dispatchAwareRawFetch;
       const resolvedModelId = request.modelId ?? OWNER_LEARNING_MODEL_ID;
       const resolvedServiceTier = request.serviceTier ?? "auto";
       const providerRequest = buildOwnerLearningProviderRequest(request);
@@ -156,7 +235,25 @@ export function createOwnerLearningOpenAIProvider(options: {
       let lastTerminalAttemptedTier: "flex" | "auto" | undefined =
         resolvedServiceTier === "flex" ? undefined : "auto";
       const evidenceFetch: ProviderFetch = async (input, init) => {
-        const response = await (options.fetch ?? fetch)(input, init);
+        let response: Response;
+        try {
+          response = await baseWireFetch(input, init);
+        } catch (error) {
+          if (attemptPersistenceError !== undefined) throw attemptPersistenceError;
+          if (lastDispatchedStatus === 401 && lastFlushedDispatchIntent !== null) {
+            const completedAtMs = (options.now?.() ?? new Date()).getTime();
+            const flushed = lastFlushedDispatchIntent;
+            lastFlushedDispatchIntent = null;
+            await durableObserver.onTerminalOutcome({
+              transportOrdinal: flushed.transportOrdinal,
+              attemptedTier: flushed.attemptedTier,
+              httpStatus: 401,
+              completedAtMs,
+              latencyMs: Math.max(0, completedAtMs - flushed.dispatchedAtMs),
+            });
+          }
+          throw error;
+        }
         const observedAt = (options.now?.() ?? new Date()).toISOString();
         const responseMetadata = {
           status: response.status,
@@ -181,11 +278,11 @@ export function createOwnerLearningOpenAIProvider(options: {
               responseSha256: responseCapture.sha256,
               responseEvidence: evidence,
               providerResponseId: null,
-              redactionCredentialValues: [options.apiKey],
+              redactionCredentialValues: redactionSecrets(),
             });
           } catch (persistenceError) {
             attemptPersistenceError = new OwnerLearningAttemptPersistenceError(
-              providerCapture(requestEvidence, responseCapture, [options.apiKey]),
+              providerCapture(requestEvidence, responseCapture, redactionSecrets()),
               persistenceError,
             );
             throw attemptPersistenceError;
@@ -196,7 +293,7 @@ export function createOwnerLearningOpenAIProvider(options: {
             undefined,
             undefined,
             undefined,
-            providerCapture(requestEvidence, responseCapture, [options.apiKey]),
+            providerCapture(requestEvidence, responseCapture, redactionSecrets()),
             { cause: error, internalCode: "response_body_read_failed" },
           );
           throw providerTransportError;
@@ -213,11 +310,11 @@ export function createOwnerLearningOpenAIProvider(options: {
             responseSha256: responseCapture.sha256,
             responseEvidence: evidence,
             providerResponseId: providerResponseIdFromBody(body),
-            redactionCredentialValues: [options.apiKey],
+            redactionCredentialValues: redactionSecrets(),
           });
         } catch (error) {
           attemptPersistenceError = new OwnerLearningAttemptPersistenceError(
-            providerCapture(requestEvidence, responseCapture, [options.apiKey]),
+            providerCapture(requestEvidence, responseCapture, redactionSecrets()),
             error,
           );
           throw attemptPersistenceError;
@@ -226,23 +323,23 @@ export function createOwnerLearningOpenAIProvider(options: {
       };
       const durableObserver: FlexProcessingObserver = {
         async onDispatchIntent(event) {
-          try {
-            await request.observer.onDispatchIntent(event);
-          } catch (error) {
-            attemptPersistenceError = new OwnerLearningAttemptPersistenceError(
-              providerCapture(requestEvidence, responseCapture, [options.apiKey]),
-              error,
-            );
-            throw attemptPersistenceError;
-          }
+          // Defer persisting onDispatchIntent until immediately before the actual
+          // authenticated HTTP transmission inside dispatchAwareRawFetch so a
+          // failure or worker termination during WIF token acquisition never
+          // records an ambiguous dispatched attempt.
+          pendingDispatchIntent = event;
+          lastFlushedDispatchIntent = null;
+          lastDispatchedStatus = null;
         },
         async onTerminalOutcome(event) {
+          pendingDispatchIntent = null;
+          lastFlushedDispatchIntent = null;
           lastTerminalAttemptedTier = event.attemptedTier;
           try {
             await request.observer.onTerminalOutcome(event);
           } catch (error) {
             attemptPersistenceError = new OwnerLearningAttemptPersistenceError(
-              providerCapture(requestEvidence, responseCapture, [options.apiKey]),
+              providerCapture(requestEvidence, responseCapture, redactionSecrets()),
               error,
               event,
             );
@@ -283,7 +380,8 @@ export function createOwnerLearningOpenAIProvider(options: {
           )
         : standardFetch;
       const client = new OpenAI({
-        apiKey: options.apiKey,
+        apiKey: resolvedApiKey,
+        ...(oidcConfig ? { baseURL: DEFAULT_OPENAI_API_BASE_URL } : {}),
         maxRetries: 0,
         fetch: transportFetch as typeof fetch,
       });
@@ -295,7 +393,7 @@ export function createOwnerLearningOpenAIProvider(options: {
       } catch (error) {
         if (attemptPersistenceError !== undefined) throw attemptPersistenceError;
         if (providerTransportError !== undefined) throw providerTransportError;
-        if (isAbortError(error)) throw error;
+        if (isAbortError(error) || request.signal?.aborted) throw error;
         const diagnostic = ownerLearningProviderDiagnostic(
           error,
           request.diagnosticContext,
@@ -311,7 +409,7 @@ export function createOwnerLearningOpenAIProvider(options: {
             undefined,
             undefined,
             undefined,
-            providerCapture(requestEvidence, responseCapture, [options.apiKey]),
+            providerCapture(requestEvidence, responseCapture, redactionSecrets()),
             { cause: error },
           );
         }
@@ -322,7 +420,7 @@ export function createOwnerLearningOpenAIProvider(options: {
             undefined,
             undefined,
             undefined,
-            providerCapture(requestEvidence, responseCapture, [options.apiKey]),
+            providerCapture(requestEvidence, responseCapture, redactionSecrets()),
             { cause: error },
           );
         }
@@ -332,7 +430,7 @@ export function createOwnerLearningOpenAIProvider(options: {
           undefined,
           undefined,
           undefined,
-          providerCapture(requestEvidence, responseCapture, [options.apiKey]),
+          providerCapture(requestEvidence, responseCapture, redactionSecrets()),
           { cause: error },
         );
       }
@@ -341,7 +439,7 @@ export function createOwnerLearningOpenAIProvider(options: {
         options.now?.() ?? new Date(),
         requestEvidence,
         responseCapture,
-        [options.apiKey],
+        redactionSecrets(),
         resolvedModelId,
       );
     },

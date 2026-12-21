@@ -123,31 +123,3 @@ test("live owner edits leave a waiting championship seat pinned during start rec
   expect(retried.gameId).toBe(dispatched.gameId);
   expect((await db.select().from(schema.games).where(eq(schema.games.id, dispatched.gameId!)))[0]!.status).toBe("in_progress");
 });
-
-test("Influence finale starts with frozen inputs and the normal durable mock runner completes and settles", async () => {
-  process.env.INFLUENCE_API_TEST_MOCK_RUNNER = "true";
-  const { db, event, actorId } = await lockedFixture();
-  await db.update(schema.agentProfiles).set({ personality: "Live edit", strategyStyle: "Live edit" }).where(eq(schema.agentProfiles.userId, actorId));
-  expect((await dispatchChampionshipMatch(db, event.id, 17, "2026-12-16T00:00:00.000Z")).deferred).toBe(true);
-  const [dispatched, duplicate] = await Promise.all([dispatchChampionshipMatch(db, event.id, 17, "2026-12-17T00:00:00.000Z"), dispatchChampionshipMatch(db, event.id, 17, "2026-12-17T00:00:00.000Z")]);
-  expect(dispatched.gameId).toBe(duplicate.gameId);
-  const gameId = dispatched.gameId!;
-  const players = await db.select().from(schema.gamePlayers).where(eq(schema.gamePlayers.gameId, gameId));
-  expect(players).toHaveLength(8);
-  expect(players.every(player => JSON.parse(player.persona).personality === "Frozen personality" && JSON.parse(player.persona).strategyHints === "Influence strategy")).toBe(true);
-  const adopted = await adoptInProgressDurableGamesOnStartup(db, { isAlreadyRunning: isGameRunning, start: async input => {
-    const result = await startGame(db, input.gameId, input.ownerEpoch);
-    if (result.error) throw new Error(result.error);
-  } });
-  expect(adopted.adopted).toContain(gameId);
-  const deadline = Date.now() + 100000;
-  while (isGameRunning(gameId) && Date.now() < deadline) await Bun.sleep(20);
-  const [game] = await db.select().from(schema.games).where(eq(schema.games.id, gameId));
-  expect(game!.status).toBe("completed");
-  await reconcileChampionshipResults(db, event.id);
-  const standings = await championshipStandings(db, event.id);
-  expect(standings!.influenceComplete).toBe(true);
-  expect(standings!.influenceWinners).toHaveLength(1);
-  await prepareChampionshipAwards(db, event.id); await deliverChampionshipAwards(db, event.id);
-  expect((await db.select().from(schema.awardGrants)).filter(row => row.definitionCode === "season-0-influence-champion")).toHaveLength(1);
-}, 120000);

@@ -600,6 +600,7 @@ export type { MingleInboxReplaySession } from "./mingle-inbox-replay";
 export {
   buildFormatKernelStateForResume,
   currentRoundFromEvents,
+  formatManifestFromCanonicalEvents,
   isFormatResumeCoordinate,
   resolveEmpoweredIdForRound,
   validateFormatResumePrerequisites,
@@ -871,3 +872,4 @@ export * from "./model-routing-report";
 export { ContextSourceConflictError, contextSourceHash } from "./context-adaptation";
 export * from "./seat-memory-index";
 export * from "./seat-tool-bridge";
+export * from "./aws-oidc-auth";

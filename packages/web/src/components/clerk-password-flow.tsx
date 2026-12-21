@@ -347,6 +347,7 @@ export function ClerkPasswordFlow({
   attempt,
   initialEmail = "",
   presentation = "modal",
+  hidePrimaryHeading = false,
   onIntentChange,
   onComplete,
   onCancel,
@@ -358,6 +359,7 @@ export function ClerkPasswordFlow({
   attempt: ProviderAuthenticationAttempt;
   initialEmail?: string;
   presentation?: "modal" | "inline";
+  hidePrimaryHeading?: boolean;
   onIntentChange: (intent: PasswordFlowIntent, email?: string) => void;
   onComplete: () => void;
   onCancel: () => void;
@@ -397,9 +399,11 @@ export function ClerkPasswordFlow({
   const [correlationId] = useState(supportReference);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const errorRef = useRef<HTMLDivElement>(null);
+  const [captchaElement, setCaptchaElement] = useState<HTMLDivElement | null>(null);
   const resumedCompletionRef = useRef(false);
   const currentSignupOwnsCompletionRef = useRef(false);
   const busyRef = useRef(false);
+  const captchaVisible = useClerkCaptchaVisible(captchaElement);
   const providerBusy =
     signInFetchStatus === "fetching" || signUpFetchStatus === "fetching";
   const busy = localBusy || providerBusy;
@@ -416,10 +420,10 @@ export function ClerkPasswordFlow({
   // Do not race a second authentication against an unresolved provider operation.
   // Offer a page reload, which discards the old operation before recovery.
   useEffect(() => {
-    if (!busy || challengePending) return;
+    if (!busy || challengePending || captchaVisible) return;
     const timer = setTimeout(() => setOperationStalled(true), 30_000);
     return () => clearTimeout(timer);
-  }, [busy, challengePending]);
+  }, [busy, captchaVisible, challengePending]);
   const getActiveClerkToken = useCallback(async (): Promise<string> => {
     await Promise.resolve();
     if (!isAuthenticationAttemptCurrent(attempt)) throw new Error("Signup verification was cancelled.");
@@ -1022,7 +1026,7 @@ export function ClerkPasswordFlow({
 
   if (busy && operationStalled) {
     return (
-      <FlowPanel heading="Sign-in is taking too long" headingRef={headingRef}>
+      <FlowPanel heading="Sign-in is taking too long" headingRef={headingRef} captchaRef={setCaptchaElement} withStandaloneCaptcha>
         <p role="alert" className="influence-copy text-sm">
           We couldn’t finish signing you in. Reload to try again.
         </p>
@@ -1038,7 +1042,7 @@ export function ClerkPasswordFlow({
     && (intent === "create_account" || intent === "link_password")
   ) {
     return (
-      <FlowPanel heading="Account changes are temporarily unavailable" headingRef={headingRef}>
+      <FlowPanel heading="Account changes are temporarily unavailable" headingRef={headingRef} captchaRef={setCaptchaElement} withStandaloneCaptcha>
         <p className="influence-copy text-sm">
           Existing email/password and Privy sign-ins still work. Creating or
           linking a new email/password method is temporarily paused.
@@ -1052,7 +1056,7 @@ export function ClerkPasswordFlow({
 
   if (step === "support_blocked") {
     return (
-      <FlowPanel heading="We need to help with this account" headingRef={headingRef}>
+      <FlowPanel heading="We need to help with this account" headingRef={headingRef} captchaRef={setCaptchaElement} withStandaloneCaptcha>
         <p className="influence-copy text-sm">
           We could not safely complete this sign-in or link automatically. No
           account was changed.
@@ -1095,7 +1099,7 @@ export function ClerkPasswordFlow({
                 "Creating your secure sign-in…",
               )}
             >
-              {busy ? "Please wait…" : "Create account"}
+              {busy ? "Creating account…" : "Create account"}
             </button>
           </SignupAvailabilityGate>
         ) : (
@@ -1112,7 +1116,7 @@ export function ClerkPasswordFlow({
         >
           Use a different email
         </button>
-        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} />
+        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} captchaRef={setCaptchaElement} captchaVisible={captchaVisible} />
       </FlowPanel>
     );
   }
@@ -1139,7 +1143,7 @@ export function ClerkPasswordFlow({
         >
           Use a different email
         </button>
-        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} />
+        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} captchaRef={setCaptchaElement} captchaVisible={captchaVisible} />
       </FlowPanel>
     );
   }
@@ -1148,7 +1152,7 @@ export function ClerkPasswordFlow({
     const protectCheck = signIn.protectCheck;
     if (!protectCheck) {
       return (
-        <FlowPanel heading="Security check unavailable" headingRef={headingRef}>
+        <FlowPanel heading="Security check unavailable" headingRef={headingRef} captchaRef={setCaptchaElement} withStandaloneCaptcha>
           <p role="alert" className="text-sm text-red-300">
             The security check could not be loaded. Return to sign in and try
             again.
@@ -1179,7 +1183,7 @@ export function ClerkPasswordFlow({
             setStatus("");
           }}
         />
-        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} />
+        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} captchaRef={setCaptchaElement} captchaVisible={captchaVisible} />
       </FlowPanel>
     );
   }
@@ -1199,7 +1203,7 @@ export function ClerkPasswordFlow({
             Cancel
           </button>
         </div>
-        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} />
+        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} captchaRef={setCaptchaElement} captchaVisible={captchaVisible} />
       </FlowPanel>
     );
   }
@@ -1214,7 +1218,7 @@ export function ClerkPasswordFlow({
         <button type="button" disabled={busy} className="influence-button-primary rounded-lg px-4 py-2 text-sm" onClick={() => void reauthenticateWallet()}>
           {busy ? "Waiting…" : "Continue with Privy"}
         </button>
-        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} />
+        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} captchaRef={setCaptchaElement} captchaVisible={captchaVisible} />
       </FlowPanel>
     );
   }
@@ -1246,7 +1250,7 @@ export function ClerkPasswordFlow({
             email/password accounts can still sign in.
           </p>
         )}
-        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} />
+        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} captchaRef={setCaptchaElement} captchaVisible={captchaVisible} />
       </FlowPanel>
     );
   }
@@ -1277,7 +1281,7 @@ export function ClerkPasswordFlow({
         >
           {busy ? "Verifying…" : "Submit"}
         </button>
-        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} />
+        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} captchaRef={setCaptchaElement} captchaVisible={captchaVisible} />
       </FlowPanel>
     );
   }
@@ -1313,16 +1317,16 @@ export function ClerkPasswordFlow({
             );
           }, "Recording acceptance…")}
         >
-          {busy ? "Please wait…" : "Accept and link Privy"}
+          {busy ? "Recording acceptance…" : "Accept and link Privy"}
         </button>
-        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} />
+        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} captchaRef={setCaptchaElement} captchaVisible={captchaVisible} />
       </FlowPanel>
     );
   }
 
   if (step === "success") {
     return (
-      <FlowPanel heading="Done" headingRef={headingRef}>
+      <FlowPanel heading="Done" headingRef={headingRef} captchaRef={setCaptchaElement} withStandaloneCaptcha>
         <p role="status" className="influence-copy text-sm">{status}</p>
         <button type="button" className="influence-button-primary rounded-lg px-4 py-2 text-sm" onClick={onComplete}>
           Close
@@ -1370,7 +1374,7 @@ export function ClerkPasswordFlow({
           {verification.description}
         </p>
         <form
-          className="space-y-4"
+          className="space-y-3"
           onSubmit={(event) => {
             event.preventDefault();
             void verification.verify();
@@ -1391,7 +1395,7 @@ export function ClerkPasswordFlow({
             {busy ? "Checking…" : "Verify code"}
           </button>
         </form>
-        <div className="flex flex-wrap gap-3">
+        <div className="flex flex-wrap gap-4">
           <button
             type="button"
             disabled={busy}
@@ -1411,7 +1415,7 @@ export function ClerkPasswordFlow({
             Use a different email
           </button>
         </div>
-        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} />
+        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} captchaRef={setCaptchaElement} captchaVisible={captchaVisible} />
       </FlowPanel>
     );
   }
@@ -1420,7 +1424,7 @@ export function ClerkPasswordFlow({
     return (
       <FlowPanel heading="Choose a new password" headingRef={headingRef}>
         <form
-          className="space-y-4"
+          className="space-y-3"
           onSubmit={(event) => {
             event.preventDefault();
             void submitNewPassword();
@@ -1441,7 +1445,7 @@ export function ClerkPasswordFlow({
             {busy ? "Saving…" : "Reset password"}
           </button>
         </form>
-        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} />
+        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} captchaRef={setCaptchaElement} captchaVisible={captchaVisible} />
       </FlowPanel>
     );
   }
@@ -1466,15 +1470,19 @@ export function ClerkPasswordFlow({
         <button type="button" disabled={busy} className="influence-link text-sm" onClick={() => void switchAccount()}>
           Use another account
         </button>
-        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} />
+        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} captchaRef={setCaptchaElement} captchaVisible={captchaVisible} />
       </FlowPanel>
     );
   }
 
   return (
-    <FlowPanel heading={title} headingRef={headingRef}>
+    <FlowPanel
+      heading={title}
+      hideHeading={hidePrimaryHeading && (isSignIn || isCreateAccount)}
+      headingRef={headingRef}
+    >
       <form
-        className="space-y-4"
+        className="space-y-1"
         onSubmit={(event) => {
           event.preventDefault();
           void submitCredentials();
@@ -1501,18 +1509,36 @@ export function ClerkPasswordFlow({
             disabled={busy}
             error={passwordError}
             onChange={setPassword}
+            labelAction={isSignIn && !reversePrivyToken ? (
+              <button
+                type="button"
+                disabled={busy}
+                className="influence-link text-xs"
+                onClick={() => onIntentChange("reset_password")}
+              >
+                Forgot password?
+              </button>
+            ) : undefined}
           />
         )}
         {isCreateAccount && (
-          <AccountLegalConsent
-            checked={acceptedLegalTerms}
-            disabled={busy}
-            onChange={setAcceptedLegalTerms}
-          />
+          <div className="pb-2 pt-0.5">
+            <AccountLegalConsent
+              checked={acceptedLegalTerms}
+              disabled={busy}
+              onChange={setAcceptedLegalTerms}
+            />
+          </div>
         )}
-        <button type="submit" disabled={busy || !email.trim() || (!isReset && !password) || (isCreateAccount && !acceptedLegalTerms)} className="influence-button-primary min-h-11 w-full rounded-lg px-4 py-2 text-sm">
+        <button type="submit" disabled={busy || !email.trim() || (!isReset && !password) || (isCreateAccount && !acceptedLegalTerms)} className="influence-button-primary min-h-11 w-full rounded-lg px-4 py-2 text-sm font-medium">
           {busy
-            ? "Please wait…"
+            ? isSignIn
+              ? "Signing in…"
+              : isReset
+                ? "Sending reset code…"
+                : intent === "link_password"
+                  ? "Continuing…"
+                  : "Creating account…"
             : isSignIn
               ? "Sign in with email"
               : isReset
@@ -1526,23 +1552,18 @@ export function ClerkPasswordFlow({
       {(isSignIn || isCreateAccount) && !reversePrivyToken && (
         <>
           <div className="flex items-center gap-3" aria-hidden="true">
-            <span className="h-px flex-1 bg-border-subtle" />
-            <span className="influence-copy-muted text-xs">or</span>
-            <span className="h-px flex-1 bg-border-subtle" />
+            <span className="h-px flex-1 bg-amber-100/15" />
+            <span className="influence-copy-muted text-xs uppercase tracking-[0.14em]">or</span>
+            <span className="h-px flex-1 bg-amber-100/15" />
           </div>
           <button
             type="button"
             disabled={busy || (isCreateAccount && !acceptedLegalTerms)}
-            className="influence-button-secondary min-h-11 w-full rounded-lg px-4 py-2 text-sm"
+            className="influence-button-secondary min-h-11 w-full rounded-lg px-4 py-2 text-sm font-medium"
             onClick={() => onContinueWithPrivy(acceptedLegalTerms)}
           >
             Continue with Privy
           </button>
-          {isSignIn && (
-            <button type="button" disabled={busy} className="influence-link text-sm" onClick={() => onIntentChange("reset_password")}>
-              Forgot password?
-            </button>
-          )}
         </>
       )}
 
@@ -1552,27 +1573,98 @@ export function ClerkPasswordFlow({
         </button>
       )}
 
-      <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} />
+      <FlowMessages error={flowError} status={status} busy={activeBusy} creating={isAccountCreationStep} errorRef={errorRef} captchaRef={setCaptchaElement} captchaVisible={captchaVisible} />
     </FlowPanel>
   );
 }
 
+function hasVisibleClerkCaptcha(element: HTMLElement | null): boolean {
+  if (!element || element.childElementCount === 0) return false;
+  if (element.getBoundingClientRect().height >= 24) return true;
+  const iframe = element.querySelector("iframe");
+  if (iframe) {
+    if (iframe.getBoundingClientRect().height >= 24) return true;
+    const attrHeight = Number(iframe.getAttribute("height") ?? "0");
+    if (Number.isFinite(attrHeight) && attrHeight >= 24) return true;
+  }
+  return Array.from(element.children).some((child) => {
+    if (!(child instanceof HTMLElement)) return false;
+    return child.getBoundingClientRect().height >= 24 || child.dataset.captchaVisible === "true";
+  });
+}
+
+function useClerkCaptchaVisible(
+  element: HTMLDivElement | null,
+): boolean {
+  const [state, setState] = useState<{ element: HTMLDivElement | null; visible: boolean }>({
+    element,
+    visible: false,
+  });
+
+  useEffect(() => {
+    if (!element) return;
+    const update = () => {
+      const next = hasVisibleClerkCaptcha(element);
+      setState((previous) => (
+        previous.element === element && previous.visible === next
+          ? previous
+          : { element, visible: next }
+      ));
+    };
+    const frame = window.requestAnimationFrame(update);
+    const MutationObserverCtor = typeof window !== "undefined" ? window.MutationObserver : undefined;
+    const mutationObserver = MutationObserverCtor
+      ? new MutationObserverCtor(update)
+      : null;
+    mutationObserver?.observe(element, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["style", "class", "height", "hidden", "data-captcha-visible"],
+    });
+    const ResizeObserverCtor = typeof window !== "undefined" ? window.ResizeObserver : undefined;
+    const resizeObserver = ResizeObserverCtor
+      ? new ResizeObserverCtor(update)
+      : null;
+    resizeObserver?.observe(element);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      mutationObserver?.disconnect();
+      resizeObserver?.disconnect();
+    };
+  }, [element]);
+
+  return state.element === element ? state.visible : false;
+}
+
 function FlowPanel({
   heading,
+  hideHeading = false,
   headingRef,
+  captchaRef,
+  withStandaloneCaptcha = false,
   children,
 }: {
   heading: string;
+  hideHeading?: boolean;
   headingRef: React.RefObject<HTMLHeadingElement | null>;
+  captchaRef?: React.Ref<HTMLDivElement>;
+  withStandaloneCaptcha?: boolean;
   children: React.ReactNode;
 }) {
   return (
-    <div className="space-y-5">
-      <h2 ref={headingRef} tabIndex={-1} className="influence-section-title text-xl outline-none">
+    <div className="space-y-3">
+      <h2
+        ref={headingRef}
+        tabIndex={-1}
+        className={hideHeading
+          ? "sr-only"
+          : "influence-section-title text-lg font-semibold tracking-tight text-amber-50 outline-none"}
+      >
         {heading}
       </h2>
       {children}
-      <div id="clerk-captcha" />
+      {withStandaloneCaptcha && <div id="clerk-captcha" ref={captchaRef} />}
     </div>
   );
 }
@@ -1583,48 +1675,75 @@ function FlowMessages({
   busy = false,
   creating = false,
   errorRef,
+  captchaRef,
+  captchaVisible = false,
 }: {
   error: string | null;
   status: string;
   busy?: boolean;
   creating?: boolean;
   errorRef: React.RefObject<HTMLDivElement | null>;
+  captchaRef: React.Ref<HTMLDivElement>;
+  captchaVisible?: boolean;
 }) {
   const steps: readonly [string, string, string] = creating
     ? ["Verifying credentials", "Waking The House", "Creating account"]
     : ["Verifying credentials", "Waking The House", "Opening account"];
+  const showActivity = busy && !captchaVisible;
+  const showIdleErrorAlongsideCaptcha = Boolean(error) && !busy && captchaVisible;
+  const hideStatusForCaptcha = captchaVisible && !showIdleErrorAlongsideCaptcha;
+
   return (
-    <HouseActionWakeStatus
-      active={busy}
-      reserveSpace
-      steps={steps}
-      initialTitle={status || (creating ? "Creating your account…" : "Signing in…")}
-      initialDetail={creating ? "Opening your seat at The House." : "Preparing your House session."}
-      wakingTitle="Waking The House…"
-      wakingDetail={
-        creating
-          ? "The House rests between visits. Waking the ledger to create your account (~15s)."
-          : "The House rests between visits. Waking the ledger for your account (~15s)."
-      }
-      extendedTitle="Almost ready…"
-      extendedDetail={
-        creating
-          ? "Still opening the doors after quiet hours. Your account will finish automatically."
-          : "Still opening the doors after quiet hours. Sign-in will finish automatically."
-      }
-      idleContent={(
-        <div className="space-y-2">
-          {error && (
-            <div ref={errorRef} tabIndex={-1} role="alert" className="rounded-lg border border-red-400/30 bg-red-400/10 px-3 py-2 text-sm text-red-300 outline-none">
-              {error}
+    <div
+      data-testid="auth-status-dock"
+      data-captcha-visible={captchaVisible ? "true" : "false"}
+      className={showIdleErrorAlongsideCaptcha
+        ? "flex min-h-[4.25rem] flex-col justify-center gap-2"
+        : "grid min-h-[4.25rem] items-center"}
+    >
+      <div
+        id="clerk-captcha"
+        ref={captchaRef}
+        className={showIdleErrorAlongsideCaptcha
+          ? "flex min-w-0 justify-center"
+          : `col-start-1 row-start-1 flex min-w-0 justify-center ${captchaVisible ? "z-10" : "pointer-events-none"}`}
+      />
+      <div
+        className={showIdleErrorAlongsideCaptcha
+          ? "order-first min-w-0"
+          : `col-start-1 row-start-1 min-w-0 ${hideStatusForCaptcha ? "invisible pointer-events-none" : ""}`}
+        aria-hidden={hideStatusForCaptcha || undefined}
+      >
+        <HouseActionWakeStatus
+          active={showActivity}
+          compact
+          reserveSpace
+          steps={steps}
+          initialTitle={status || (creating ? "Creating your account…" : "Signing in…")}
+          initialDetail={creating ? "Opening your seat at The House." : "Preparing your House session."}
+          wakingTitle="Waking The House…"
+          wakingDetail={
+            creating
+              ? "Waking the archive to create your account (~15s)."
+              : "Waking the archive for your session (~15s)."
+          }
+          extendedTitle="Almost ready…"
+          extendedDetail="Still opening the doors after quiet hours. Finishing automatically."
+          idleContent={(
+            <div className="space-y-1">
+              {error && (
+                <div ref={errorRef} tabIndex={-1} role="alert" className="rounded-lg border border-red-400/30 bg-red-950/35 px-3 py-2 text-xs leading-5 text-red-200 outline-none">
+                  {error}
+                </div>
+              )}
+              <p aria-live="polite" role="status" className="influence-copy-muted min-h-4 text-xs">
+                {status}
+              </p>
             </div>
           )}
-          <p aria-live="polite" role="status" className="influence-copy-muted min-h-5 text-xs">
-            {status}
-          </p>
-        </div>
-      )}
-    />
+        />
+      </div>
+    </div>
   );
 }
 
@@ -1638,6 +1757,7 @@ function AuthField({
   autoComplete,
   inputMode,
   disabled,
+  labelAction,
 }: {
   id: string;
   label: string;
@@ -1648,13 +1768,17 @@ function AuthField({
   autoComplete: string;
   inputMode?: React.HTMLAttributes<HTMLInputElement>["inputMode"];
   disabled: boolean;
+  labelAction?: React.ReactNode;
 }) {
   const errorId = `${id}-error`;
   return (
     <div>
-      <label htmlFor={id} className="influence-copy-strong mb-1 block text-sm">
-        {label}
-      </label>
+      <div className="mb-1 flex items-center justify-between gap-2">
+        <label htmlFor={id} className="influence-copy-strong block text-xs font-medium tracking-wide text-amber-50/85">
+          {label}
+        </label>
+        {labelAction}
+      </div>
       <input
         id={id}
         name={id}
@@ -1666,7 +1790,7 @@ function AuthField({
         aria-invalid={Boolean(error)}
         aria-describedby={error ? errorId : undefined}
         onChange={(event) => onChange(event.target.value)}
-        className="influence-field min-h-11 w-full rounded-lg px-4 py-2.5 text-sm"
+        className="influence-field min-h-11 w-full rounded-lg px-3.5 py-2.5 text-sm"
       />
       <p
         id={errorId}

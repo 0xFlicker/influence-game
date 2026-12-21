@@ -677,28 +677,37 @@ a {
 }
 
 .agent-creation-composer {
-  background: rgb(28 21 37 / 0.85);
-  border-color: rgb(211 179 118 / 0.52);
-  box-shadow: 0 0 0 1px rgb(211 179 118 / 0.08);
+  background: transparent;
+  border: 0;
+  box-shadow: none;
 }
 
 .agent-creation-composer::placeholder {
-  color: rgb(232 232 240 / 0.58);
-}
-
-.agent-creation-composer:hover {
-  border-color: rgb(225 194 137 / 0.72);
+  color: rgb(232 232 240 / 0.56);
 }
 
 .agent-creation-composer:focus {
-  background: rgb(34 25 44 / 0.95);
-  border-color: rgb(236 204 148 / 0.92);
-  box-shadow: 0 0 0 3px rgb(211 179 118 / 0.2);
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+
+.agent-creation-composer:disabled {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  opacity: 0.72;
+  cursor: not-allowed;
+}
+
+.agent-creation-composer:disabled::placeholder {
+  color: rgb(235 214 178 / 0.78);
+  font-style: italic;
 }
 
 @media (max-height: 760px) {
   .agent-creation-stage {
-    min-height: 24rem;
+    min-height: 0;
   }
 
   .agent-creation-empty {
@@ -938,17 +947,27 @@ a {
 }
 
 .house-auth-backdrop {
-  background: rgba(9, 6, 14, .74);
+  background: rgba(9, 6, 14, .76);
   backdrop-filter: blur(12px);
 }
 .house-auth-panel {
-  border: 1px solid rgba(226, 190, 112, .35);
-  background: linear-gradient(180deg, rgba(22, 15, 34, .89), rgba(16, 12, 24, .98)), url('/agent-creation-hall.webp') center top / cover;
-  box-shadow: 0 24px 100px rgba(6, 3, 11, .6), 0 0 70px rgba(196, 145, 66, .09);
+  border: 1px solid rgba(226, 190, 112, .34);
+  background:
+    radial-gradient(circle at 50% 0%, rgba(226, 190, 112, .08), transparent 46%),
+    linear-gradient(180deg, rgba(22, 15, 34, .91), rgba(14, 10, 22, .985)),
+    url('/agent-creation-hall.webp') center top / cover;
+  box-shadow:
+    inset 0 1px 0 rgba(246, 224, 172, .14),
+    0 24px 100px rgba(6, 3, 11, .65),
+    0 0 70px rgba(196, 145, 66, .1);
 }
 .house-auth-panel .influence-field {
-  background-color: rgba(12, 8, 20, .65);
-  border-color: rgba(226, 190, 112, .25);
+  background-color: rgba(12, 8, 20, .68);
+  border-color: rgba(226, 190, 112, .24);
+}
+.house-auth-panel .influence-field:focus {
+  border-color: rgba(226, 190, 112, .62);
+  box-shadow: 0 0 0 3px rgba(226, 190, 112, .12);
 }
 
 /* Keep combined results readable in short viewports; the stage already contains the cast. */
@@ -1019,4 +1038,50 @@ a {
   border: 0;
   border-top: 1px solid rgba(255, 255, 255, 0.1);
   margin: 2.5rem 0;
+}
+
+/* Moment reaction float + wiggle + fade animation */
+@keyframes house-moment-float-up {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0) scale(0.75) rotate(0deg);
+  }
+  18% {
+    opacity: 1;
+    transform: translate3d(calc(var(--reaction-drift-x, 0px) * 0.4 - 4px), -8px, 0) scale(1.1) rotate(-10deg);
+  }
+  45% {
+    opacity: 0.95;
+    transform: translate3d(calc(var(--reaction-drift-x, 0px) + 5px), -22px, 0) scale(1) rotate(9deg);
+  }
+  72% {
+    opacity: 0.65;
+    transform: translate3d(calc(var(--reaction-drift-x, 0px) - 3px), -34px, 0) scale(0.95) rotate(-6deg);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(var(--reaction-drift-x, 0px), -46px, 0) scale(0.85) rotate(4deg);
+  }
+}
+
+.house-moment-float {
+  animation: house-moment-float-up 760ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: transform, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  @keyframes house-moment-float-up {
+    0% {
+      opacity: 0;
+      transform: translate3d(0, -4px, 0) scale(0.92);
+    }
+    25% {
+      opacity: 1;
+      transform: translate3d(0, -8px, 0) scale(1);
+    }
+    100% {
+      opacity: 0;
+      transform: translate3d(0, -8px, 0) scale(0.96);
+    }
+  }
 }

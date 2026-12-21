@@ -19,6 +19,22 @@ export function presentationEditorPath(gameId: string, {moment, revision, audien
   return `/admin/puzzler/editor/${encodeURIComponent(gameId)}${query.size ? "?" + query : ""}`;
 }
 
+export function presentationStudioPath(slug: string, {
+  version,
+  match,
+  moment,
+  revision,
+  audience,
+}: EditorSelection & { version?: string; match?: string } = {}) {
+  const query = new URLSearchParams();
+  if (version) query.set("version", version);
+  if (match) query.set("match", match);
+  if (moment) query.set("moment", moment);
+  if (revision) query.set("revision", revision);
+  if (audience) query.set("audience", audience);
+  return `/admin/puzzler/games/${encodeURIComponent(slug)}/presentation${query.size ? "?" + query : ""}`;
+}
+
 /** Each match pins one House renderer across Watch, Studio and export. */
 export function puzzlerRendererPath(gameId: string) {
   return `/api/puzzler/${encodeURIComponent(gameId)}/renderer`;

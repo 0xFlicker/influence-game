@@ -601,6 +601,33 @@ export async function relinquishDurableGameRunOwner(
     return true;
   }
   const now = new Date().toISOString();
+  if (catalog?.gameKind === "puzzler") {
+    return db.transaction(async (tx) => {
+      const [game] = await tx
+        .select({ status: schema.games.status })
+        .from(schema.games)
+        .where(eq(schema.games.id, gameId))
+        .for("update");
+      if (!game || game.status !== "in_progress") return false;
+      const closed = await tx
+        .update(schema.gameRunOwners)
+        .set({
+          status: "expired",
+          closedAt: now,
+          expiresAt: now,
+          failureReason: reason,
+        })
+        .where(
+          and(
+            eq(schema.gameRunOwners.gameId, gameId),
+            eq(schema.gameRunOwners.ownerEpoch, ownerEpoch),
+            eq(schema.gameRunOwners.status, "active"),
+          ),
+        )
+        .returning({ ownerEpoch: schema.gameRunOwners.ownerEpoch });
+      return closed.length === 1;
+    });
+  }
   return db.transaction(async (tx) => {
     await tx.execute(sql`
       SELECT pg_advisory_xact_lock(

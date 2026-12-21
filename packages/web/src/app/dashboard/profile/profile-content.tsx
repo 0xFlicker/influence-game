@@ -17,7 +17,11 @@ import {
   type PlayerProfile,
   type InviteCodesResponse,
 } from "@/lib/api";
-import { derivePublicHandle } from "@/components/public-identity-onboarding-model";
+import {
+  createIdentityFormState,
+  derivePublicHandle,
+  isDefaultGuestIdentity,
+} from "@/components/public-identity-onboarding-model";
 import { playerProfileHref } from "@/lib/player-profile-links";
 import { useAuth } from "@/hooks/use-auth";
 import { useRuntimeConfig } from "@/lib/runtime-config";
@@ -205,11 +209,12 @@ export function ProfileContent({ onAuthAction }: { onAuthAction?: () => void } =
       getProfile()
         .then((p) => {
           setProfile(p);
-          setNameInput(p.displayName === "Anonymous" ? "" : p.displayName);
-          nameInputRef.current = p.displayName === "Anonymous" ? "" : p.displayName;
-          setHandleInput(p.handle ?? (p.displayName === "Anonymous" ? "" : derivePublicHandle(p.displayName)));
-          setHandleDirty(p.handle !== null);
-          handleDirtyRef.current = p.handle !== null;
+          const form = createIdentityFormState(p);
+          setNameInput(form.displayName);
+          nameInputRef.current = form.displayName;
+          setHandleInput(form.handle);
+          setHandleDirty(form.handleDirty);
+          handleDirtyRef.current = form.handleDirty;
         })
         .catch((err) => {
           console.warn("[ProfileContent] Failed to load profile:", err);
@@ -286,7 +291,8 @@ export function ProfileContent({ onAuthAction }: { onAuthAction?: () => void } =
     profile.gamesPlayed > 0
       ? Math.round((profile.gamesWon / profile.gamesPlayed) * 100)
       : 0;
-  const handleChanged = profile.handle !== null
+  const handleChanged = !isDefaultGuestIdentity(profile)
+    && profile.handle !== null
     && handleInput.trim().toLowerCase() !== profile.handle.toLowerCase();
 
   return (
@@ -375,19 +381,12 @@ export function ProfileContent({ onAuthAction }: { onAuthAction?: () => void } =
                 onClick={() => {
                   suggestionEpochRef.current += 1;
                   setEditing(false);
-                  const displayName = profile.displayName === "Anonymous"
-                    ? ""
-                    : profile.displayName;
-                  setNameInput(displayName);
-                  nameInputRef.current = displayName;
-                  setHandleInput(
-                    profile.handle
-                      ?? (profile.displayName === "Anonymous"
-                        ? ""
-                        : derivePublicHandle(profile.displayName)),
-                  );
-                  setHandleDirty(profile.handle !== null);
-                  handleDirtyRef.current = profile.handle !== null;
+                  const form = createIdentityFormState(profile);
+                  setNameInput(form.displayName);
+                  nameInputRef.current = form.displayName;
+                  setHandleInput(form.handle);
+                  setHandleDirty(form.handleDirty);
+                  handleDirtyRef.current = form.handleDirty;
                   setSaveError(null);
                   setHandleSuggestion(null);
                 }}

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { and, desc, eq, lte } from "drizzle-orm";
 import { GameState, huddleSessionId, type DurableGameTurnSnapshotV1 } from "@influence/engine";
-import { VISUAL_ROOMS, hasCompleteVisualHeads, type VisualRoomId } from "@influence/engine/visual-mode";
+import { VISUAL_ROOMS, hasCompleteVisualHeads, type VisualRoomBackgroundKey, type VisualRoomId } from "@influence/engine/visual-mode";
 import { planVisualScene, sameVisualArrangement, type VisualCastMember } from "@influence/engine/visual-scene-plan";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { applyPublishedVisualScene, prepareVisualScene, type StoredVisualScene } from "./visual-scene-store.js";
@@ -11,7 +11,7 @@ import { renderVisualSceneBestEffort } from "./visual-best-effort.js";
 /** Presentation-only room selection. Never changes Mingle occupancy or participant knowledge. */
 export async function prepareCommittedHuddleScene(db: DrizzleDB, input: {
   snapshot: DurableGameTurnSnapshotV1; frozenCast: readonly VisualCastMember[];
-  backgrounds: Readonly<Partial<Record<VisualRoomId, string>>>; requireVisuals?: boolean;
+  backgrounds: Readonly<Partial<Record<VisualRoomBackgroundKey, string>>>; requireVisuals?: boolean;
 }): Promise<StoredVisualScene | null> {
   const { execution, canonicalEvents } = input.snapshot;
   if (execution.cursor.kind !== "huddle_conversation") return null;

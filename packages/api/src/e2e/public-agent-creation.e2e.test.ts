@@ -6,7 +6,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { Hono } from "hono";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import type { Browser } from "puppeteer";
 import { schema } from "../db/index.js";
 import { createAuthRoutes } from "../routes/auth.js";
@@ -55,6 +55,22 @@ beforeAll(async () => {
   database = await createIsolatedTestDb();
   const app = new Hono<AuthEnv>();
   app.get("/health", (c) => c.json({ status: "ok" }));
+  app.get("/api/seasons", (c) =>
+    c.json({
+      seasons: [
+        {
+          id: "03d98fa2-51b7-452e-a05c-ffe4b908673d",
+          slug: "season-1-3588af22",
+          name: "Season 1",
+          status: "active",
+          ratedPool: "free",
+          admissionStartsAt: null,
+          admissionClosesAt: null,
+          finalizedAt: null,
+        },
+      ],
+    }),
+  );
   app.route(
     "/",
     createAuthRoutes(database.db, {
@@ -95,10 +111,17 @@ beforeAll(async () => {
           profile,
         };
       },
+      {
+        verifyAnonymousHuman: async (token) =>
+          createHash("sha256").update(token).digest("hex"),
+        generateVisualDesign: async () => ({
+          visualDesign: "A cobalt coat and gold rings.",
+        }),
+      },
     ),
   );
   app.post(
-    "/api/agent-profiles/creation-assistant",
+    "/api/agent-profiles/creation-turn",
     requireAuth(database.db),
     async (c) =>
       c.json(
@@ -114,12 +137,55 @@ beforeAll(async () => {
           async (attempt) => {
             await attempt(async () => response);
             return {
-              command: "clarify",
+              action: "clarify",
               reply: "Your account is ready. We can keep shaping Mira.",
+              profile: null,
+              updatedFields: [],
             };
           },
         ),
       ),
+  );
+  const readyVisualRefs = new Set<string>();
+  app.post(
+    "/api/agent-profiles/visual-reference",
+    requireAuth(database.db),
+    async (c) => {
+      const body = (await c.req.json().catch(() => ({}))) as { requestId?: string };
+      const requestId =
+        typeof body.requestId === "string" && body.requestId.trim()
+          ? body.requestId.trim()
+          : crypto.randomUUID();
+      readyVisualRefs.add(requestId);
+      return c.json({ requestId, status: "queued" }, 202);
+    },
+  );
+  app.get(
+    "/api/agent-profiles/visual-references/:requestId",
+    requireAuth(database.db),
+    async (c) => {
+      const requestId = c.req.param("requestId");
+      if (!readyVisualRefs.has(requestId)) {
+        return c.json({ error: "Not found" }, 404);
+      }
+      return c.json({
+        status: "ready",
+        stage: "complete",
+        error: null,
+        errorCode: null,
+        retryable: false,
+        createdAt: new Date().toISOString(),
+        result: {
+          requestId,
+          fullBodyReferenceUrl: "/avatars/personas/full-body-v1/diplomat.webp",
+          width: 1024,
+          height: 1536,
+          avatarUrl: "/avatars/personas/full-body-v1/diplomat.webp",
+          portraitCrop: null,
+          cropWarning: null,
+        },
+      });
+    },
   );
   // Real draft recovery routes; character inference above remains deterministic.
   app.route("/", createAgentProfileRoutes(database.db));
@@ -140,6 +206,7 @@ beforeAll(async () => {
       NEXT_PUBLIC_E2E_AUTH: "true",
       NEXT_PUBLIC_E2E_LAYERED_AUTH: "true",
       NEXT_PUBLIC_TURNSTILE_SITE_KEY: "fixture-site-key",
+      NEXT_PUBLIC_SEASON_ONE_SLUG: "season-1-3588af22",
       MANAGED_AUTH_MODE: "full",
       CLERK_PUBLISHABLE_KEY: "pk_test_layered_auth_e2e",
       NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: "pk_test_layered_auth_e2e",
@@ -334,22 +401,10 @@ test("public hall → one tracked preview → image signup → free account mess
       ),
     ).toHaveLength(1);
     expect(await database.db.select().from(schema.users)).toHaveLength(0);
-    await page.evaluate(
-      "Array.from(document.querySelectorAll('button')).find(button => button.textContent.trim() === 'Continue')?.click()",
-    );
-    await page.type(
-      'textarea[aria-label="Message the character assistant"]',
-      "A blue coat and gold rings",
-    );
-    await page.click('button[aria-label="Send"]');
-    await page.waitForSelector(
-      '[role="dialog"][aria-label="Influence authentication"]',
-    );
-    expect(
-      await page.$eval('[role="dialog"]', (element) =>
-        element.closest("[inert]"),
-      ),
-    ).toBeNull();
+    // 1-click Bring to life via the enabled empty ↑ button (zero intermediate Act II step)
+    await page.click('button[aria-label="Bring Mira Vale to life"]');
+    await page.waitForSelector('[data-onboarding-signup-gate]');
+    await page.waitForSelector('[data-onboarding-signup-gate] input[type="email"]');
     await page.screenshot({
       path: temporaryPath("public-creator-signup-desktop.png"),
     });
@@ -358,39 +413,27 @@ test("public hall → one tracked preview → image signup → free account mess
       path: temporaryPath("public-creator-signup-mobile.png"),
     });
     await page.type(
-      '[role="dialog"] input[type="email"]',
+      '[data-onboarding-signup-gate] input[type="email"]',
       "ui-new+e2e@example.test",
     );
-    await page.type('[role="dialog"] input[type="password"]', "test-password");
-    await page.click('[role="dialog"] input[type="checkbox"]');
-    await page.click('[role="dialog"] button[type="submit"]');
+    await page.type('[data-onboarding-signup-gate] input[type="password"]', "test-password");
+    await page.click('[data-onboarding-signup-gate] input[type="checkbox"]');
+    await page.click('[data-onboarding-signup-gate] button[type="submit"]');
     await page.waitForFunction(
-      "document.querySelector('[role=\"dialog\"]')?.textContent?.includes('Verification code')",
+      "document.querySelector('[data-onboarding-signup-gate]')?.textContent?.includes('Verification code')",
     );
-    await page.type('[role="dialog"] input[inputmode="numeric"]', "424242");
+    await page.type('[data-onboarding-signup-gate] input[inputmode="numeric"]', "424242");
     await page.evaluate(
-      "Array.from(document.querySelectorAll('[role=\"dialog\"] button')).find(button => button.textContent === 'Verify code')?.click()",
+      "Array.from(document.querySelectorAll('[data-onboarding-signup-gate] button')).find(button => button.textContent === 'Verify code')?.click()",
     );
-    await page.waitForFunction(`Array.from(document.querySelectorAll('dialog[open] button')).some(
-      button => button.textContent === 'Create account' && !button.hasAttribute('disabled'))`);
-    await page.click('dialog[open] button:last-child');
+    // 20-minute house_human_session cookie authorizes signup directly without a second Turnstile prompt!
     await page.waitForFunction(
-      '!document.querySelector(\'[role="dialog"][aria-label="Influence authentication"]\')',
+      "!document.querySelector('[data-onboarding-signup-gate]')",
     );
-    expect(
-      await page.$eval(
-        'button[aria-label="Revise Name"]',
-        (element) => element.textContent,
-      ),
-    ).toContain("Mira Vale");
-    expect(
-      await page.evaluate(
-        "document.querySelector('textarea[aria-label=\"Message the character assistant\"]').value",
-      ),
-    ).toBe("A blue coat and gold rings");
+    await page.waitForSelector("[data-contestant-reveal-stage]");
     await page.waitForSelector('[aria-labelledby="public-identity-title"]');
     await page.type(
-      '[aria-labelledby="public-identity-title"] input[placeholder="Flick"]',
+      '[aria-labelledby="public-identity-title"] input[placeholder="Player"]',
       "Mira Player",
     );
     await page.type(
@@ -403,8 +446,67 @@ test("public hall → one tracked preview → image signup → free account mess
     await page.waitForFunction(
       "!document.querySelector('[aria-labelledby=\"public-identity-title\"]')",
     );
+    // Stage reveal unpauses after public identity onboarding and completes the curtain reveal.
+    await page.waitForSelector('[data-contestant-reveal-stage][data-reveal-phase="revealed"]', {
+      timeout: 35_000,
+    });
+    await page.waitForSelector('[data-curtain-composite="visible"]');
+    await page.waitForSelector('[data-reveal-drawer="compact"]');
+    expect(
+      await page.evaluate(
+        "Array.from(document.querySelectorAll('[data-contestant-reveal-stage] button')).some(b => b.textContent.trim() === 'Cancel')",
+      ),
+    ).toBe(false);
+    // Mobile 390x844: verify primary Create/Accept button fits cleanly above the fold without scrolling.
+    const mobileAcceptBottom = await page.evaluate(
+      `Array.from(document.querySelectorAll('[data-contestant-reveal-stage] button')).find(b => /Accept|Create/.test(b.textContent))?.getBoundingClientRect().bottom ?? 9999`,
+    );
+    expect(mobileAcceptBottom).toBeLessThanOrEqual(844);
+    await page.screenshot({
+      path: temporaryPath("public-creator-reveal-mobile.png"),
+    });
+    // Expand the Voice & model drawer on mobile and verify custom gender-filtered voice picker opens.
+    await page.evaluate(
+      `Array.from(document.querySelectorAll('[data-contestant-reveal-stage] button')).find(b => b.textContent.includes('Voice & model'))?.click()`,
+    );
+    await page.waitForSelector('[data-reveal-drawer="expanded"]');
+    await page.screenshot({
+      path: temporaryPath("public-creator-reveal-mobile-drawer.png"),
+    });
+    await page.setViewport({ width: 1440, height: 1000 });
+    await page.screenshot({
+      path: temporaryPath("public-creator-reveal-desktop-drawer.png"),
+    });
+    await page.evaluate(
+      `Array.from(document.querySelectorAll('[data-contestant-reveal-stage] button')).find(b => b.textContent.includes('Done'))?.click()`,
+    );
+    await page.waitForSelector('[data-reveal-drawer="compact"]');
+    await page.screenshot({
+      path: temporaryPath("public-creator-reveal-desktop.png"),
+    });
+    // Also verify prefers-reduced-motion switches cleanly to static stills with zero <video> elements.
+    await page.emulateMediaFeatures([
+      { name: "prefers-reduced-motion", value: "reduce" },
+    ]);
+    await page.waitForSelector('[data-contestant-reveal-stage][data-reduced-motion="true"]');
+    expect(await page.$("[data-contestant-reveal-stage] video")).toBeNull();
+    await page.emulateMediaFeatures([
+      { name: "prefers-reduced-motion", value: "no-preference" },
+    ]);
+    await page.setViewport({ width: 390, height: 844 });
+    // Refine in Studio drops cleanly back into the guided editor with Mira Vale preserved.
+    await page.evaluate(
+      "Array.from(document.querySelectorAll('[data-contestant-reveal-stage] button')).find(b => b.textContent.trim() === 'Refine in Studio')?.click()",
+    );
+    await page.waitForFunction(
+      "!document.querySelector('[data-contestant-reveal-stage]')",
+    );
     await page.waitForSelector(
       'textarea[aria-label="Message the character assistant"]:not([disabled])',
+    );
+    await page.type(
+      'textarea[aria-label="Message the character assistant"]',
+      "Keep shaping Mira",
     );
     await page.click('button[aria-label="Send"]');
     await page.waitForFunction(
@@ -456,6 +558,73 @@ test("public hall → one tracked preview → image signup → free account mess
   } catch (error) {
     await page.screenshot({
       path: temporaryPath("public-creator-browser-failure.png"),
+    });
+    console.error(
+      "[browser failure]",
+      await page.evaluate("document.body.innerText"),
+    );
+    throw error;
+  } finally {
+    await context.close();
+  }
+}, 120_000);
+
+test("/season-1/create → Turnstile check → Enter → /agents/create immediately starts generation", async () => {
+  // Backdate any prior anonymous test entry so the 1-per-minute pool is open.
+  await database.db.execute(
+    sql`UPDATE anonymous_text_operations SET created_at = clock_timestamp() - interval '2 minutes'`,
+  );
+  const context = await browser.createBrowserContext();
+  const page = await context.newPage();
+  await rejectOptionalAnalytics(page);
+  page.on("console", (message) => {
+    if (message.type() === "error") console.error("[browser]", message.text());
+  });
+  try {
+    await page.setViewport({ width: 1440, height: 1000 });
+    await page.setRequestInterception(true);
+    page.on("request", (request) => {
+      if (request.url().startsWith("https://challenges.cloudflare.com/turnstile/v0/api.js")) {
+        void request.respond({
+          contentType: "application/javascript",
+          body: `
+            window.turnstile = { render(_target, options) {
+              queueMicrotask(() => options.callback(crypto.randomUUID()));
+              return "fixture-campaign-widget";
+            }, remove() {} };
+          `,
+        });
+      } else {
+        void request.continue();
+      }
+    });
+    await page.goto(`${webUrl}/season-1/create`, { waitUntil: "networkidle0" });
+    // Verify JSON-LD structured data is emitted on /season-1/create.
+    const jsonLdText = await page.$eval(
+      'script[type="application/ld+json"]',
+      (el) => el.textContent ?? "",
+    );
+    expect(jsonLdText).toContain("FAQPage");
+    expect(jsonLdText).toContain("https://thehouse.game/season-1/create");
+
+    await page.waitForSelector("#character-idea");
+    await page.type(
+      "#character-idea",
+      "A clever clockmaker who bargains in borrowed time",
+    );
+    await Promise.all([
+      page.waitForFunction("window.location.pathname === '/agents/create'"),
+      page.keyboard.press("Enter"),
+    ]);
+    // Immediately starts generation without requiring a manual Send click.
+    await page.waitForFunction(
+      "document.querySelector('button[aria-label=\"Revise Name\"]')?.textContent?.includes('Mira Vale')",
+      { timeout: 15_000 },
+    );
+    expect(await page.evaluate("window.location.search.includes('idea=')")).toBe(false);
+  } catch (error) {
+    await page.screenshot({
+      path: temporaryPath("season-1-create-handoff-failure.png"),
     });
     console.error(
       "[browser failure]",

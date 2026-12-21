@@ -3,18 +3,43 @@ import { and, eq, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../../db";
 import { readJson, storeJson, type StoredPayload } from "../payload-storage";
 import { checkRecoveryAdmissionInTransaction } from "../deployment-admission";
+import { providerRetryPending } from "../provider-game-retry";
 import { canonicalDigest } from "@influence/engine/competitions/schemas";
 import type { CompetitionResult, HouseCommission } from "@influence/engine/competitions/result";
 import { openWindow, registerAllocation, type CommunicationWindowPolicy, type CommunicationDirectorState } from "@influence/engine/competitions/communication";
 import type { CharacterHeadPosition, PortraitCrop } from "@influence/engine/character-portrait";
-import type { ResolvedProviderManifestEntry } from "@influence/engine";
+import type { Personality, ResolvedProviderManifestEntry } from "@influence/engine";
 import type { PuzzlerCharacter } from "./character";
 import { executionDeadline, remainingExecutionTime } from "./execution-window";
 import { assertCompetitionOperator } from "./access";
 
 type Tx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 export type PuzzlerAudience = { kind: "combined" | "public" | "operator" } | { kind: "seat"; playerId: string };
-export interface PuzzlerSeat { id: string; name: string; agentProfileId: string | null; ownerId: string | null; model: string; providerRoute?: ResolvedProviderManifestEntry; avatarUrl: string | null; fullBodyReferenceUrl: string | null; portraitCrop: PortraitCrop | null; headPosition: CharacterHeadPosition | null; character?: PuzzlerCharacter }
+export interface PuzzlerSeat {
+  id: string;
+  name: string;
+  agentProfileId: string | null;
+  ownerId: string | null;
+  housePersona?: Personality;
+  model: string;
+  fallbackModel?: string;
+  providerRoute?: ResolvedProviderManifestEntry;
+  providerRoutes?: ResolvedProviderManifestEntry[];
+  avatarUrl: string | null;
+  fullBodyReferenceUrl: string | null;
+  portraitCrop: PortraitCrop | null;
+  headPosition: CharacterHeadPosition | null;
+  character?: PuzzlerCharacter;
+}
+
+export function seatProviderRoutes(
+  seat: Pick<PuzzlerSeat, "model" | "providerRoute" | "providerRoutes">,
+): ResolvedProviderManifestEntry[] {
+  if (seat.providerRoutes && seat.providerRoutes.length > 0) {
+    return seat.providerRoutes;
+  }
+  return seat.providerRoute ? [seat.providerRoute] : [];
+}
 interface JournalInput {
   sdk: 3; purpose: "play" | "qualification"; initialize: { commission: HouseCommission; roster: string[] }; seats: PuzzlerSeat[]; maxProviderCostUsd?: number; checkDigest?: string;
 }
@@ -30,7 +55,12 @@ export function assertModelMatch(input: JournalInput): void {
   if (input.maxProviderCostUsd !== undefined && (!Number.isFinite(input.maxProviderCostUsd) || input.maxProviderCostUsd <= 0)) {
     throw new PuzzlerError("A model budget must be a positive USD amount", 400);
   }
-  if (!input.seats.length || input.seats.some(seat => !seat.providerRoute || seat.providerRoute.catalogId !== seat.model)) {
+  if (!input.seats.length || input.seats.some(seat => {
+    const routes = seatProviderRoutes(seat);
+    if (!routes.length || routes[0]?.catalogId !== seat.model) return true;
+    if (seat.providerRoute && seat.providerRoute.catalogId !== seat.model) return true;
+    return new Set(routes.map(route => route.catalogId)).size !== routes.length;
+  })) {
     throw new PuzzlerError("Every Puzzler seat needs a frozen model route", 400);
   }
 }
@@ -80,6 +110,9 @@ export async function claimPuzzler(db: DrizzleDB, gameId: string, worker: { proc
     if (config.executionPolicy !== "models") throw new PuzzlerError("Puzzler requires a model execution policy");
     if (game.status !== "in_progress" || match.status !== "running" || config.puzzlerSdk !== 3) {
       throw new PuzzlerError("Match has no accepted execution request");
+    }
+    if (providerRetryPending(game.config)) {
+      throw new PuzzlerError("Provider retry backoff is still pending");
     }
     const owners = await tx.select().from(schema.gameRunOwners).where(and(eq(schema.gameRunOwners.gameId, gameId), eq(schema.gameRunOwners.status, "active"))).for("update");
     if (owners.some(owner => !owner.expiresAt || Date.parse(owner.expiresAt) > Date.now())) throw new PuzzlerError("Puzzler is already running");

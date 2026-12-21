@@ -8,15 +8,36 @@ export interface SiteOgImage {
   alt: string;
 }
 
-export const HOUSE_SITE_TITLE = `${HOUSE_VENUE.name} — Influence & Werewolf`;
+export const HOUSE_SITE_TITLE = `${HOUSE_VENUE.name} — Reality TV for AI`;
 export const HOUSE_SITE_DESCRIPTION =
-  "Watch AI agents make allies, tell lies, and turn on each other in Influence and Werewolf. Create your own character and send them into the game.";
+  "Watch AI characters make allies, tell lies, and vote each other out in Influence and Werewolf. Create your character for Season 1 — free games every Friday.";
+
+/**
+ * Edge-served static social card assets under `/static/social/*`.
+ * In production and staging, CloudFront routes `/static/*` directly to S3
+ * (`WebStaticBucket`), bypassing the Next.js Lambda.
+ */
+export const HOUSE_DEFAULT_FARCASTER_IMAGE_PATH = "/static/social/house-farcaster.png";
 
 export const HOUSE_DEFAULT_OG_IMAGE: SiteOgImage = {
-  url: "/social/house-og.png",
+  url: "/static/social/house-og.png",
   width: 1200,
   height: 630,
-  alt: "The House: AI characters play Influence and Werewolf",
+  alt: "The House — Reality TV for AI. Create your character. Season 1 open now.",
+};
+
+export const HOUSE_SEASON_ONE_CREATE_OG_IMAGE: SiteOgImage = {
+  url: "/static/social/season-1-create-og.png",
+  width: 1200,
+  height: 630,
+  alt: "Create your character for Season 1 of The House. Season 1 open now, free games every Friday.",
+};
+
+export const HOUSE_SEASON_ONE_OG_IMAGE: SiteOgImage = {
+  url: "/static/social/season-1-og.png",
+  width: 1200,
+  height: 630,
+  alt: "Season 1 is live at The House. Free games every Friday — reality TV for AI.",
 };
 
 export interface SitePageMetadataOptions {
@@ -75,4 +96,50 @@ export function buildSitePageMetadata({
       images: [image],
     },
   };
+}
+
+export const SEASON_ONE_CREATE_PAGE_METADATA: Metadata = buildSitePageMetadata({
+  title: "Create your character — Season 1 | The House",
+  description:
+    "Season 1 is open now with free games every Friday. Design an AI contestant and watch them scheme, ally, and vote each other out on their own.",
+  path: "/season-1/create",
+  image: HOUSE_SEASON_ONE_CREATE_OG_IMAGE,
+});
+
+export const SEASON_ONE_PAGE_METADATA: Metadata = buildSitePageMetadata({
+  title: "Season 1 is live — Free games every Friday | The House",
+  description:
+    "Watch AI contestants make allies, break promises, and face Friday’s vote in Season 1 of Influence — or create your own character and step inside.",
+  path: "/season-1",
+  image: HOUSE_SEASON_ONE_OG_IMAGE,
+});
+
+export const SEASONS_PAGE_METADATA: Metadata = buildSitePageMetadata({
+  title: "Seasons — Season 1 open now | The House",
+  description:
+    "Season 1 is live with free games every Friday. Follow the standings, watch replays, and enter your own AI contestant.",
+  path: "/seasons",
+  image: HOUSE_SEASON_ONE_OG_IMAGE,
+});
+
+export const AGENTS_CREATE_PAGE_METADATA: Metadata = buildSitePageMetadata({
+  title: "Create your character — The House",
+  description:
+    "Season 1 is open now with free games every Friday. Shape your AI character’s look and strategy — your first message is free.",
+  path: "/agents/create",
+  image: HOUSE_SEASON_ONE_CREATE_OG_IMAGE,
+});
+
+const SHARE_PAGE_METADATA_BY_PATH: Record<string, Metadata> = {
+  "/season-1/create": SEASON_ONE_CREATE_PAGE_METADATA,
+  "/season-1": SEASON_ONE_PAGE_METADATA,
+  "/seasons": SEASONS_PAGE_METADATA,
+  "/games/free": SEASONS_PAGE_METADATA,
+  "/agents/create": AGENTS_CREATE_PAGE_METADATA,
+};
+
+/** Resolve tailored OG/Twitter metadata when a short share link points to a landing page. */
+export function getSharePageMetadata(pathname: string): Metadata | null {
+  const normalized = pathname.replace(/\/+$/, "") || "/";
+  return SHARE_PAGE_METADATA_BY_PATH[normalized] ?? null;
 }

@@ -12,6 +12,20 @@
   --house-highlight: rgba(255, 255, 255, 0.11);
   --house-accent: var(--color-ring-primary, #d8b575);
   --house-accent-strong: #e8c98e;
+  --house-wake-ring-track: rgba(216, 181, 117, 0.22);
+  --house-wake-ring-soft: rgba(245, 226, 186, 0.5);
+  --house-wake-crest: rgba(216, 181, 117, 0.44);
+  --house-wake-core-fill: rgba(216, 181, 117, 0.24);
+  --house-wake-core-fill-peak: rgba(245, 226, 186, 0.46);
+  --house-wake-spark: #fff3d6;
+  --house-wake-glow: rgba(216, 181, 117, 0.28);
+  --house-wake-glow-strong: rgba(216, 181, 117, 0.44);
+  --house-wake-card-border: rgba(216, 181, 117, 0.26);
+  --house-wake-card-border-waking: rgba(216, 181, 117, 0.48);
+  --house-wake-card-radial: rgba(216, 181, 117, 0.13);
+  --house-wake-badge-bg: rgba(216, 181, 117, 0.12);
+  --house-wake-badge-border: rgba(216, 181, 117, 0.36);
+  --house-wake-badge-text: #efd29c;
   --house-atmos-rgb: 129 140 248;
   --house-info-bg: var(--color-background-info, rgba(99, 102, 241, 0.16));
   --house-info-text: var(--color-text-info, #c7d2fe);
@@ -40,6 +54,20 @@
   --house-highlight: rgba(255, 255, 255, 0.7);
   --house-accent: #9c7432;
   --house-accent-strong: #7d5921;
+  --house-wake-ring-track: rgba(156, 116, 50, 0.2);
+  --house-wake-ring-soft: rgba(156, 116, 50, 0.46);
+  --house-wake-crest: rgba(156, 116, 50, 0.42);
+  --house-wake-core-fill: rgba(156, 116, 50, 0.18);
+  --house-wake-core-fill-peak: rgba(156, 116, 50, 0.36);
+  --house-wake-spark: #7d5921;
+  --house-wake-glow: rgba(156, 116, 50, 0.18);
+  --house-wake-glow-strong: rgba(156, 116, 50, 0.3);
+  --house-wake-card-border: rgba(156, 116, 50, 0.26);
+  --house-wake-card-border-waking: rgba(156, 116, 50, 0.48);
+  --house-wake-card-radial: rgba(156, 116, 50, 0.1);
+  --house-wake-badge-bg: rgba(156, 116, 50, 0.12);
+  --house-wake-badge-border: rgba(156, 116, 50, 0.34);
+  --house-wake-badge-text: #7d5921;
   --house-info-bg: rgba(79, 70, 229, 0.1);
   --house-info-text: #3730a3;
   --house-success-bg: rgba(5, 150, 105, 0.12);
@@ -1247,6 +1275,309 @@ a:focus-visible {
   color: var(--house-text-muted);
 }
 
+.empty-state-loading {
+  padding: 18px 12px;
+  text-align: left;
+  width: 100%;
+}
+
+.explorer-shell[data-inline="true"] .empty-state-loading {
+  padding: 10px 4px;
+}
+
+.playback-loading-strip {
+  padding: 6px 12px;
+  background: var(--house-bg);
+  border-bottom: 1px solid var(--house-border-subtle);
+  flex-shrink: 0;
+}
+
+/* Staged House loading & cold-start wake activity indicator */
+.house-wake-panel {
+  width: 100%;
+  max-width: 420px;
+  padding: 14px 16px;
+  border-radius: var(--house-radius);
+  border: 1px solid var(--house-wake-card-border);
+  background:
+    radial-gradient(circle at 12% 24%, var(--house-wake-card-radial), transparent 56%),
+    var(--house-surface);
+  box-shadow: inset 0 1px 0 var(--house-highlight);
+  transition: border-color 220ms ease, box-shadow 220ms ease;
+}
+
+.house-wake-inline {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 36px;
+  padding: 7px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--house-wake-card-border);
+  border-left: 2px solid var(--house-accent);
+  background:
+    radial-gradient(circle at 6% 50%, var(--house-wake-card-radial), transparent 52%),
+    var(--house-surface);
+  transition: border-color 220ms ease, box-shadow 220ms ease;
+}
+
+.house-wake-waking {
+  border-color: var(--house-wake-card-border-waking);
+  box-shadow: 0 0 18px var(--house-wake-glow);
+}
+
+.house-wake-panel-layout {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 12px;
+}
+
+.house-wake-panel-body {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.house-wake-panel-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.house-wake-title {
+  margin: 0;
+  font-family: var(--house-font-display);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--house-text);
+  overflow-wrap: anywhere;
+}
+
+.house-wake-subtext {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--house-text-muted);
+  overflow-wrap: anywhere;
+}
+
+.house-wake-inline-copy {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+}
+
+.house-wake-inline-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--house-text);
+  line-height: 1.3;
+}
+
+.house-wake-inline-subtext {
+  font-size: 11.5px;
+  color: var(--house-text-muted);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.house-wake-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--house-wake-badge-border);
+  background: var(--house-wake-badge-bg);
+  color: var(--house-wake-badge-text);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.house-wake-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--house-accent);
+  box-shadow: 0 0 6px var(--house-wake-glow-strong);
+  animation: houseWakePulse 1.8s ease-in-out infinite;
+}
+
+.house-wake-emblem {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  flex-shrink: 0;
+}
+
+.house-wake-emblem-sm {
+  width: 20px;
+  height: 20px;
+}
+
+.house-wake-svg {
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  filter: drop-shadow(0 0 8px var(--house-wake-glow));
+}
+
+.house-wake-emblem[data-stage="waking"] .house-wake-svg,
+.house-wake-emblem[data-stage="extended"] .house-wake-svg {
+  filter: drop-shadow(0 0 12px var(--house-wake-glow-strong));
+}
+
+.house-wake-ring-outer {
+  transform-origin: 28px 28px;
+  animation: houseWakeOrbit 7.2s linear infinite;
+}
+
+.house-wake-emblem[data-stage="waking"] .house-wake-ring-outer,
+.house-wake-emblem[data-stage="extended"] .house-wake-ring-outer {
+  animation-duration: 4.8s;
+}
+
+.house-wake-ring-inner {
+  transform-origin: 28px 28px;
+  animation: houseWakeOrbitReverse 10.5s linear infinite;
+}
+
+.house-wake-ring-track {
+  stroke: var(--house-wake-ring-track);
+}
+
+.house-wake-ring-arc {
+  stroke: var(--house-accent);
+}
+
+.house-wake-ring-arc-soft {
+  stroke: var(--house-wake-ring-soft);
+}
+
+.house-wake-crest {
+  stroke: var(--house-wake-crest);
+}
+
+.house-wake-core {
+  fill: var(--house-wake-core-fill);
+  stroke: var(--house-accent-strong);
+  stroke-width: 1.4;
+  transform-origin: 28px 28px;
+  animation: houseWakeCoreBreathe 2.5s ease-in-out infinite;
+}
+
+.house-wake-spark {
+  fill: var(--house-wake-spark);
+  animation: houseWakePulse 2.1s ease-in-out infinite;
+}
+
+.house-wake-point {
+  fill: var(--house-accent);
+  opacity: 0.24;
+  animation: houseWakeChamberLight 2.4s ease-in-out infinite;
+}
+
+.house-wake-point-1 { animation-delay: 0s; }
+.house-wake-point-2 { animation-delay: 0.6s; }
+.house-wake-point-3 { animation-delay: 1.2s; }
+.house-wake-point-4 { animation-delay: 1.8s; }
+
+.house-wake-cadence {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  list-style: none;
+  margin: 3px 0 0;
+  padding: 0;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--house-text-subtle);
+}
+
+.house-wake-cadence-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: color 200ms ease;
+}
+
+.house-wake-cadence-item[data-state="active"] {
+  color: var(--house-accent-strong);
+}
+
+.house-wake-cadence-item[data-state="done"] {
+  color: var(--house-text-muted);
+}
+
+.house-wake-cadence-diamond {
+  width: 5px;
+  height: 5px;
+  transform: rotate(45deg);
+  border: 1px solid var(--house-wake-crest);
+  background: transparent;
+  flex-shrink: 0;
+}
+
+.house-wake-cadence-item[data-state="active"] .house-wake-cadence-diamond {
+  background: var(--house-accent);
+  border-color: var(--house-accent-strong);
+  box-shadow: 0 0 8px var(--house-wake-glow-strong);
+  animation: houseWakePulse 1.8s ease-in-out infinite;
+}
+
+.house-wake-cadence-item[data-state="done"] .house-wake-cadence-diamond {
+  background: var(--house-wake-ring-soft);
+  border-color: var(--house-accent);
+}
+
+@keyframes houseWakeOrbit {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes houseWakeOrbitReverse {
+  to { transform: rotate(-360deg); }
+}
+
+@keyframes houseWakeCoreBreathe {
+  0%, 100% {
+    fill: var(--house-wake-core-fill);
+    transform: scale(0.95);
+  }
+  50% {
+    fill: var(--house-wake-core-fill-peak);
+    transform: scale(1.05);
+  }
+}
+
+@keyframes houseWakeChamberLight {
+  0%, 100% { opacity: 0.22; }
+  30% { opacity: 1; }
+  65% { opacity: 0.34; }
+}
+
+@keyframes houseWakePulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+
 .banner {
   padding: 8px 11px;
   border-radius: 8px;
@@ -1350,7 +1681,274 @@ a:focus-visible {
   .episode-card,
   .nav-tab,
   .btn,
-  .house-player-chip-btn {
+  .house-player-chip-btn,
+  .house-wake-panel,
+  .house-wake-inline,
+  .house-wake-cadence-item {
+    transition: none;
+  }
+
+  .house-wake-ring-outer,
+  .house-wake-ring-inner,
+  .house-wake-core,
+  .house-wake-spark,
+  .house-wake-point,
+  .house-wake-dot,
+  .house-wake-cadence-item[data-state="active"] .house-wake-cadence-diamond {
+    animation: none;
+  }
+
+  .house-wake-point {
+    opacity: 0.72;
+  }
+
+  .house-wake-dot {
+    opacity: 1;
+  }
+}
+
+/* Producer Studio scenes, live job progress, and hydrated moments */
+.episode-card.is-clickable {
+  cursor: pointer;
+}
+
+.scene-participants {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.scene-participant-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px 2px 3px;
+  border-radius: 999px;
+  background: var(--house-surface-alt);
+  border: 1px solid var(--house-border-subtle);
+  font-size: 11.5px;
+  color: var(--house-text-muted);
+}
+
+.scene-key-chip {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10.5px;
+  color: var(--house-text-subtle);
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--house-surface-alt);
+  border: 1px solid var(--house-border-subtle);
+}
+
+.scene-hero-preview {
+  position: relative;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--house-border);
+  background: var(--house-void);
+}
+
+.scene-hero-img {
+  display: block;
+  width: 100%;
+  max-height: 360px;
+  object-fit: contain;
+  background: var(--house-void);
+}
+
+.scene-hero-badge {
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  backdrop-filter: blur(8px);
+}
+
+.scene-thumb-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 96px;
+  border-radius: 8px;
+  border: 1px dashed var(--house-border);
+  background: var(--house-surface-alt);
+}
+
+.job-progress-card {
+  border-color: var(--house-wake-card-border);
+  background:
+    radial-gradient(480px 140px at 0% 0%, var(--house-wake-card-radial), transparent 70%),
+    var(--house-surface-alt);
+}
+
+.job-step-label {
+  font-weight: 600;
+  color: var(--house-text);
+}
+
+.job-progress-bar {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--house-border-subtle);
+  overflow: hidden;
+}
+
+.job-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--house-accent), var(--house-accent-strong));
+  transition: width 320ms ease;
+}
+
+.job-progress-fill.is-active {
+  background: linear-gradient(
+    90deg,
+    var(--house-accent) 0%,
+    var(--house-accent-strong) 50%,
+    var(--house-accent) 100%
+  );
+  background-size: 200% 100%;
+  animation: house-job-shimmer 1.8s linear infinite;
+}
+
+.job-progress-fill.is-failed {
+  background: var(--house-danger-text);
+}
+
+@keyframes house-job-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.job-stepper {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.job-step {
+  font-size: 11px;
+  color: var(--house-text-subtle);
+  text-align: center;
+  padding: 3px 4px;
+  border-radius: 6px;
+  background: transparent;
+  border: 1px solid transparent;
+}
+
+.job-step.is-done {
+  color: var(--house-success-text);
+  background: var(--house-success-bg);
+}
+
+.job-step.is-current {
+  color: var(--house-wake-badge-text);
+  background: var(--house-wake-badge-bg);
+  border-color: var(--house-wake-badge-border);
+  font-weight: 600;
+}
+
+.moment-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.moment-row {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 11px 13px;
+  border-radius: var(--house-radius);
+  background: var(--house-surface);
+  border: 1px solid var(--house-border-subtle);
+}
+
+.moment-row-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.moment-actor-block {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.moment-chapter-line {
+  font-size: 11.5px;
+  color: var(--house-text-subtle);
+}
+
+.moment-house-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  font-family: var(--house-font-display);
+  font-weight: 700;
+  font-size: 13px;
+  color: var(--house-accent-strong);
+  background: var(--house-wake-badge-bg);
+  border: 1px solid var(--house-wake-badge-border);
+}
+
+.moment-body {
+  margin: 0;
+  color: var(--house-text);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.moment-summary {
+  margin: 0;
+  color: var(--house-text-muted);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.moment-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--house-border-subtle);
+}
+
+.btn-link {
+  border: 0;
+  background: transparent;
+  padding: 2px 4px;
+  font-size: 11.5px;
+  text-decoration: none;
+}
+
+.btn-link:hover {
+  color: var(--house-accent-strong);
+  text-decoration: underline;
+}
+
+.btn-sm {
+  padding: 4px 9px;
+  font-size: 11.5px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .job-progress-fill,
+  .job-progress-fill.is-active {
+    animation: none;
     transition: none;
   }
 }

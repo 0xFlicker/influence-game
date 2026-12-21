@@ -545,6 +545,36 @@ describe("shared cold-start UI primitives and polling discipline", () => {
     expect(reserved.getByTestId("house-action-wake-slot").getAttribute("data-active")).toBe("true");
     expect(reserved.getByTestId("house-action-wake-status")).toBeTruthy();
     expect(reserved.queryByRole("alert")).toBeNull();
+
+    cleanup();
+    resetHouseWakeForTests();
+
+    const compact = render(
+      <HouseActionWakeStatus
+        active
+        compact
+        reserveSpace
+        steps={["Verifying credentials", "Waking The House", "Creating account"]}
+        initialTitle="Creating your account…"
+        initialDetail="Opening your seat at The House."
+        thresholds={{ wakingMs: 60_000, extendedMs: 120_000 }}
+      />,
+    );
+    const compactSlot = compact.getByTestId("house-action-wake-slot");
+    const compactCard = compact.getByTestId("house-action-wake-status");
+    expect(compactSlot.getAttribute("data-compact")).toBe("true");
+    expect(compactCard.getAttribute("data-compact")).toBe("true");
+    expect(compactCard.querySelector("svg")).toBeTruthy();
+    expect(compactCard.querySelector("ol")).toBeNull();
+
+    act(() => {
+      markHouseWaking();
+    });
+
+    await waitFor(() => {
+      expect(compact.getByTestId("house-action-wake-status").getAttribute("data-wait-stage")).toBe("waking");
+      expect(compact.getByTestId("house-action-wake-status").textContent).toContain("Cold start");
+    });
   });
 
   test("providerAuthFetch and PATCH /api/profile promote HouseWake and retry on 503 database_waking", async () => {

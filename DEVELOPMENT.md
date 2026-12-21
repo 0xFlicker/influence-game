@@ -517,7 +517,7 @@ Hosted OpenAI requires Doppler access to `social-strategy-agent/dev`. The dev co
 cd packages/engine
 doppler run --project social-strategy-agent --config dev -- \
   bun run simulate -- \
-  --games 1 --players 8 --max-rounds 2 --variant mingle --chatty \
+  --games 1 --players 8 --max-rounds 2 --chatty \
   --model-catalog openai:gpt-5-mini --flex --llm-timeout-sec 900
 ```
 
@@ -539,7 +539,7 @@ For local proof, load the chosen model in LM Studio and serve its OpenAI-compati
 cd packages/engine
 INFLUENCE_LLM_BASE_URL=http://127.0.0.1:1234/v1 \
   bun run simulate:local -- \
-  --games 1 --players 8 --max-rounds 2 --variant mingle --chatty \
+  --games 1 --players 8 --max-rounds 2 --chatty \
   --model <lm-studio-model-id> --llm-timeout-sec 300
 ```
 
@@ -573,12 +573,12 @@ bun run simulate:api -- --provider katana --model deepseek-v4-flash --players 6
 # alone and understand that an empower ballot carries no conditions.
 INFLUENCE_LLM_BASE_URL=http://127.0.0.1:1234/v1 \
   bun run simulate:local -- --games 1 --players 8 --model <lm-studio-model-id> \
-    --variant mingle --chatty --game-timeout-sec 7200 --llm-timeout-sec 300
+    --chatty --game-timeout-sec 7200 --llm-timeout-sec 300
 
 # House summaries only (live House MC summaries without chatty reasoning output):
 INFLUENCE_LLM_BASE_URL=http://127.0.0.1:1234/v1 \
   bun run simulate:local -- --games 1 --players 8 --model <lm-studio-model-id> \
-    --variant mingle --game-timeout-sec 7200 --llm-timeout-sec 300
+    --game-timeout-sec 7200 --llm-timeout-sec 300
     # (operator action feed + House MC are on by default; add --chatty for thinking/reasoning)
 
 # Cognition & diary-observability validation exercises post-round diary calls alongside belief/tactical continuity:
@@ -586,13 +586,13 @@ INFLUENCE_LLM_BASE_URL=http://127.0.0.1:1234/v1 \
 # Owner Learning diff presentation do not enter model context.
 INFLUENCE_LLM_BASE_URL=http://127.0.0.1:1234/v1 \
   bun run simulate:local -- --games 1 --players 8 --model <lm-studio-model-id> \
-    --variant mingle --chatty --diary --game-timeout-sec 7200 --llm-timeout-sec 300
+    --chatty --diary --game-timeout-sec 7200 --llm-timeout-sec 300
 
 # Rich producer validation adds private House long-form narration over the same
 # narrative notebook plus diary and legacy Council compatibility:
 INFLUENCE_LLM_BASE_URL=http://127.0.0.1:1234/v1 \
   bun run simulate:local -- --games 1 --players 8 --model <lm-studio-model-id> \
-    --variant mingle --chatty --rich-producer --game-timeout-sec 7200 --llm-timeout-sec 300
+    --chatty --rich-producer --game-timeout-sec 7200 --llm-timeout-sec 300
 ```
 
 Simulation batches are written under `packages/engine/docs/simulations/`. Use `game-N-turns.jsonl` for structured per-agent-turn analysis, `game-N-events.jsonl` for canonical accepted domain events that replay into a projection, `game-N-progress.jsonl` for lightweight live progress, `game-N.json` for the full transcript/result bundle (producer artifact; not a safe Recall Plan promotion input), `game-N.txt` for human-readable transcript review, `game-N-prompt-reuse.json` for structural prompt-prefix reuse (hashes/counts only), and `game-N-recall-plan.json` for the **safe structural Recall Plan receipt aggregate** used to evaluate selective context recall (prompt-class counts, protected/hot/history token estimates, lane/source-class counts, actor-authorized event boundary — never dialogue, names, entry IDs, prompts, thinking, or reasoning). Simulator event JSONL uses the same canonical event envelope that API-backed games persist in Postgres, but pure CLI simulations remain local artifacts and do not write API database rows. Live standard rounds use one House room-assignment call, one private `alliance-proposer-selection` House call/turn per alliance window, and no per-player Mingle-intent calls. The proposer-selection artifact records the exact `ceil(alive / 4)` access set, underrepresentation preference, rationale, and deterministic repair notes; it is producer evidence, not a canonical alliance event. Only finalized players receive proposer calls, while invited responses and counters are created on demand through the unchanged consent/activation transaction. Decision-relevant Mingle rooms with a trusted or official ally carry a proposal/commitment receipt or a concrete no-proposal reason. Named huddle turns persist member target/action/commitment/contingency/confidence/dissent facts; the later outcome carries those typed atoms while optional House interpretation remains private presentation. Eligible decision turns carry structured cognition (`cognitionCandidate` / `cognitionResult`) and optional intra-turn seat-tool (`toolExchangeHistory`) metadata; format decisions also carry `decisionSource` and nullable `fallbackReason`. Null `posture` / `tacticalNote` and empty `beliefUpdates: []` leave the belief ledger unchanged. For a validation run, report `cognitionCandidate` update counts, `toolExchangeHistory` usage by tool, and output tokens by action family, then review usefulness without treating alliance prose as obligation. Reasoning, belief notes, and tool lookups are diagnostic evidence, never canonical fact. Legacy/classic `candidate-selection`, `power-action`, and Council records remain readable when that historical lane is deliberately exercised, but are not expected standard-round actions. Rich producer mode adds House-authored long-form copy over the same private narrative notebook. Diary questions and Judgment turns remain actor-scoped and never receive that notebook or House summaries.
@@ -924,7 +924,7 @@ from the public browser token); the prepared Meta adapter stays inactive
 until `META_PIXEL_ID` and `META_CAPI_ACCESS_TOKEN` are configured.
 
 
-Influence Lobby, Mingle and private alliance huddles now use bounded open conversations (320 UTF-8 bytes per speech, 400 per participant). Two ordinary room rounds have one simultaneous movement checkpoint. Passes stay in private evidence and are skipped by playback; spoken huddles use the normal Show thinking toggle. Full-game evaluation uses `bun run simulate:api -- --players 6 --games 1 --model-catalog meta-muse:muse-spark-1.3-contributor --visibility unlisted` against localhost, with explicit spend authorization and the API-side evaluation ledger. See [local evaluation](docs/local-model-evaluation.md) and [observability](docs/reasoning-transcript-observability.md) for preserved provider evidence and participant-only recall. Keep direct House calls and exact types; no `as any`.
+Influence Lobby, Mingle and private alliance huddles now use bounded open conversations (320 UTF-8 bytes per speech, 400 per participant). Two ordinary room rounds have one simultaneous movement checkpoint. Passes stay in private evidence and are skipped by playback; spoken huddles use the normal Show thinking toggle. Full-game evaluation uses `bun run simulate:api -- --players 6 --games 1 --model-catalog meta-muse:muse-ember-1.1 --visibility unlisted` against localhost, with explicit spend authorization and the API-side evaluation ledger. See [local evaluation](docs/local-model-evaluation.md) and [observability](docs/reasoning-transcript-observability.md) for preserved provider evidence and participant-only recall. Keep direct House calls and exact types; no `as any`.
 
 Agent submissions also enqueue private AI shadow screening. The game-worker uses OpenAI moderation and Luna without delaying publication or changing human decisions. Run `bun run --cwd packages/api backfill:agent-screenings --limit 100` to inspect a backfill page; add `--apply` to capture/enqueue it. See [the screening runbook](docs/agent-shadow-screening.md) for migration, pagination and evidence recovery.
 

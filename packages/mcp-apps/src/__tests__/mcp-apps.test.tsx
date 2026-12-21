@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { Window } from "happy-dom";
 import { EXPLORER_APP_HTML, PLAYBACK_APP_HTML } from "../index.js";
@@ -7,6 +7,13 @@ import { buildPlaybackMatchContext, parseLiveEmbedStateMessage } from "../shared
 import { withThemeParam } from "../shared/playback-helpers.js";
 import { parseHouseVisualsMeta, resolveTurningPointPlateUrl } from "../shared/visual-helpers.js";
 import { CharacterStandee, ContestantAvatar } from "../shared/visual-components.js";
+import {
+  DEFAULT_HOUSE_WAKE_THRESHOLDS,
+  HouseWakeActivity,
+} from "../shared/HouseWakeActivity.js";
+import type { HouseMcpAppHandle, McpToolCallResult, UseHouseMcpAppOptions } from "../shared/mcp-client.js";
+import { ExplorerApp } from "../explorer/ExplorerApp.js";
+import { PlaybackApp } from "../playback/PlaybackApp.js";
 import type { ExplorerNav } from "../explorer/types.js";
 import { RoundFactsView } from "../explorer/views/RoundFactsView.js";
 import { GamesCatalogView } from "../explorer/views/GamesCatalogView.js";
@@ -104,7 +111,12 @@ describe("compiled SEP-1865 MCP App bundles", () => {
     expect(PLAYBACK_APP_HTML).toContain("--playback-max-height");
     expect(PLAYBACK_APP_HTML).toContain("requestDisplayMode");
     expect(PLAYBACK_APP_HTML).toContain("cutsOpen");
+    expect(PLAYBACK_APP_HTML).toContain("house-wake-panel");
+    expect(PLAYBACK_APP_HTML).toContain("houseWakeOrbit");
     expect(EXPLORER_APP_HTML).toContain("thehouse:embed:config");
+    expect(EXPLORER_APP_HTML).toContain("house-wake-panel");
+    expect(EXPLORER_APP_HTML).toContain("house-wake-inline");
+    expect(EXPLORER_APP_HTML).toContain("Waking The House");
   });
 });
 
@@ -1866,5 +1878,1232 @@ describe("House Visuals enrichment & standee primitives", () => {
       "https://thehouse.game/api/public/agents/a1/art?kind=full-body",
     );
     profile.unmount();
+  });
+});
+
+describe("MCP App wake & loading activity indicator", () => {
+  interface ScheduledTimer {
+    id: number;
+    at: number;
+    delay: number;
+    fn: () => void;
+    cleared: boolean;
+  }
+
+  function installDeterministicTimers() {
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    let now = 0;
+    let nextId = 1;
+    const timers = new Map<number, ScheduledTimer>();
+
+    globalThis.setTimeout = ((fn: (...args: unknown[]) => void, delay = 0) => {
+      const id = nextId++;
+      const normalizedDelay = Math.max(0, Number(delay) || 0);
+      timers.set(id, {
+        id,
+        at: now + normalizedDelay,
+        delay: normalizedDelay,
+        fn: () => fn(),
+        cleared: false,
+      });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    }) as unknown as typeof setTimeout;
+
+    globalThis.clearTimeout = ((id: ReturnType<typeof setTimeout> | undefined) => {
+      if (id === undefined) return;
+      const entry = timers.get(Number(id));
+      if (entry) {
+        entry.cleared = true;
+        timers.delete(Number(id));
+      }
+    }) as typeof clearTimeout;
+
+    return {
+      advanceBy(ms: number) {
+        now += ms;
+        while (true) {
+          const due = [...timers.values()]
+            .filter(t => !t.cleared && t.at <= now)
+            .sort((a, b) => a.at - b.at || a.id - b.id);
+          const next = due[0];
+          if (!next) break;
+          timers.delete(next.id);
+          next.fn();
+        }
+      },
+      pendingCount() {
+        return timers.size;
+      },
+      pendingWakeCount() {
+        return [...timers.values()].filter(
+          t => t.delay === DEFAULT_HOUSE_WAKE_THRESHOLDS.wakingMs
+            || t.delay === DEFAULT_HOUSE_WAKE_THRESHOLDS.extendedMs,
+        ).length;
+      },
+      restore() {
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+      },
+    };
+  }
+
+  function createFakeMcpHook(options: {
+    theme?: "dark" | "light";
+    isInline?: boolean;
+    connectionError?: string | null;
+    callTool?: (name: string, args?: Record<string, unknown>) => Promise<McpToolCallResult>;
+  } = {}) {
+    let callbacks: UseHouseMcpAppOptions | null = null;
+    const toolCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const handle: HouseMcpAppHandle = {
+      app: null,
+      isConnected: !options.connectionError,
+      connectionError: options.connectionError ?? null,
+      theme: options.theme ?? "dark",
+      hostContext: undefined,
+      features: {
+        canCallTools: true,
+        canSendMessage: true,
+        canUpdateModelContext: true,
+        canOpenLinks: true,
+        canToggleFullscreen: false,
+        isFixedHeight: false,
+        isInline: options.isInline ?? true,
+      },
+      callTool: async (name, args = {}) => {
+        toolCalls.push({ name, args });
+        if (options.callTool) return options.callTool(name, args);
+        return { structuredContent: { collection: "public", games: [] } };
+      },
+      sendMessage: async () => true,
+      updateContext: async () => true,
+      openLink: async () => true,
+      requestDisplayMode: async () => null,
+    };
+    const useMcpApp = (opts: UseHouseMcpAppOptions): HouseMcpAppHandle => {
+      callbacks = opts;
+      return handle;
+    };
+    return {
+      useMcpApp,
+      toolCalls,
+      emitToolInput: (args: Record<string, unknown> = {}) => callbacks?.onToolInput?.(args),
+      emitToolResult: (result: McpToolCallResult) => callbacks?.onToolResult?.(result),
+      emitToolCancelled: (reason?: string) => callbacks?.onToolCancelled?.(reason),
+    };
+  }
+
+  test("HouseWakeActivity escalates from initial to waking to extended and cleans up timers on unmount", () => {
+    const timers = installDeterministicTimers();
+    try {
+      const view = render(
+        <HouseWakeActivity
+          variant="panel"
+          label="Connecting to The House…"
+        />,
+      );
+
+      const status = view.getByRole("status");
+      expect(status.getAttribute("aria-live")).toBe("polite");
+      expect(status.getAttribute("aria-busy")).toBeNull();
+      expect(status.getAttribute("data-wake-stage")).toBe("initial");
+      expect(view.getByText("Connecting to The House…")).toBeTruthy();
+      expect(view.container.querySelector(".house-wake-emblem svg")).toBeTruthy();
+      expect(view.queryByText("Cold start")).toBeNull();
+      expect(timers.pendingCount()).toBe(2);
+
+      // Escalate to waking stage after ~3s
+      act(() => {
+        timers.advanceBy(DEFAULT_HOUSE_WAKE_THRESHOLDS.wakingMs);
+      });
+      expect(status.getAttribute("data-wake-stage")).toBe("waking");
+      expect(view.getByText("Waking The House…")).toBeTruthy();
+      expect(view.getByText(/10–15s/)).toBeTruthy();
+      expect(view.getByText("Cold start")).toBeTruthy();
+      expect(timers.pendingCount()).toBe(1);
+
+      // Escalate to extended stage after ~11s
+      act(() => {
+        timers.advanceBy(DEFAULT_HOUSE_WAKE_THRESHOLDS.extendedMs - DEFAULT_HOUSE_WAKE_THRESHOLDS.wakingMs);
+      });
+      expect(status.getAttribute("data-wake-stage")).toBe("extended");
+      expect(view.getByText("Almost ready…")).toBeTruthy();
+      expect(timers.pendingCount()).toBe(0);
+
+      // Re-mount active and unmount early to verify timer cleanup
+      view.unmount();
+      const earlyUnmount = render(
+        <HouseWakeActivity variant="inline" label="Loading games…" />,
+      );
+      expect(timers.pendingCount()).toBe(2);
+      earlyUnmount.unmount();
+      expect(timers.pendingCount()).toBe(0);
+    } finally {
+      timers.restore();
+    }
+  });
+
+  test("ExplorerApp shows staged initial wake UX, clears timers on data arrival, and shows in-view loading transitions", async () => {
+    const timers = installDeterministicTimers();
+    try {
+      let resolveOpenGame!: (result: McpToolCallResult) => void;
+      const fake = createFakeMcpHook({
+        theme: "light",
+        isInline: true,
+        callTool: () => new Promise<McpToolCallResult>(resolve => {
+          resolveOpenGame = resolve;
+        }),
+      });
+
+      const view = render(<ExplorerApp useMcpApp={fake.useMcpApp} />);
+
+      // Initial state: Connecting to The House… with animated emblem & accessible status
+      const initialStatus = view.getByRole("status");
+      expect(initialStatus.getAttribute("data-wake-variant")).toBe("panel");
+      expect(initialStatus.getAttribute("data-wake-stage")).toBe("initial");
+      expect(view.getByText("Connecting to The House…")).toBeTruthy();
+      expect(view.container.querySelector(".explorer-shell")?.getAttribute("data-theme")).toBe("light");
+
+      // Incoming tool input updates label without resetting the accumulated wake timer
+      act(() => {
+        timers.advanceBy(2_000);
+        fake.emitToolInput({});
+      });
+      expect(view.getByText("Loading House data…")).toBeTruthy();
+      expect(initialStatus.getAttribute("data-wake-stage")).toBe("initial");
+
+      // 1s later (3s total), escalates to Waking The House…
+      act(() => {
+        timers.advanceBy(1_000);
+      });
+      expect(view.getByRole("status").getAttribute("data-wake-stage")).toBe("waking");
+      expect(view.getByText("Waking The House…")).toBeTruthy();
+      expect(view.getByText(/10–15s/)).toBeTruthy();
+
+      // Tool result arrives: loading panel unmounts, timers clear, catalog renders
+      act(() => {
+        fake.emitToolResult({
+          structuredContent: {
+            collection: "public",
+            games: [
+              {
+                id: "g-1",
+                slug: "silver-oath",
+                title: "The Silver Oath",
+                gameKind: "influence",
+                status: "completed",
+              },
+            ],
+          },
+        });
+      });
+      expect(view.queryByTestId("house-mcp-loading")).toBeNull();
+      expect(timers.pendingCount()).toBe(0);
+      expect(view.getByText("The Silver Oath")).toBeTruthy();
+
+      // Clicking Inspect on a loaded game shows compact inline loading indicator and escalates if slow
+      fireEvent.click(view.getByRole("button", { name: "Inspect" }));
+      const inlineStatus = view.getByRole("status");
+      expect(inlineStatus.getAttribute("data-wake-variant")).toBe("inline");
+      expect(inlineStatus.getAttribute("data-wake-stage")).toBe("initial");
+      expect(view.getByText("Loading match brief…")).toBeTruthy();
+      expect(timers.pendingCount()).toBe(2);
+
+      act(() => {
+        timers.advanceBy(DEFAULT_HOUSE_WAKE_THRESHOLDS.wakingMs);
+      });
+      expect(view.getByRole("status").getAttribute("data-wake-stage")).toBe("waking");
+      expect(view.getByText("Waking The House…")).toBeTruthy();
+
+      // Tool completes: inline loader unmounts, timers clear, GameOverviewView renders
+      await act(async () => {
+        resolveOpenGame({
+          structuredContent: {
+            game: { id: "g-1", slug: "silver-oath", title: "The Silver Oath", status: "completed", gameKernel: "format" },
+            postgame: {
+              executiveSummary: [{ text: "Nyx clinched the jury." }],
+              summary: { winner: { id: "p1", name: "Nyx" } },
+            },
+          },
+        });
+      });
+      expect(view.queryByTestId("house-mcp-loading")).toBeNull();
+      expect(timers.pendingCount()).toBe(0);
+      expect(view.getByText("• Nyx clinched the jury.")).toBeTruthy();
+
+      view.unmount();
+    } finally {
+      timers.restore();
+    }
+  });
+
+  test("ExplorerApp hides spinner on MCP host connectionError and cancellation", () => {
+    const timers = installDeterministicTimers();
+    try {
+      const disconnected = createFakeMcpHook({ connectionError: "Host timeout" });
+      const errView = render(<ExplorerApp useMcpApp={disconnected.useMcpApp} />);
+      expect(errView.queryByTestId("house-mcp-loading")).toBeNull();
+      expect(errView.getByText(/Host timeout/)).toBeTruthy();
+      expect(timers.pendingCount()).toBe(0);
+      errView.unmount();
+
+      const cancellable = createFakeMcpHook();
+      const cancelView = render(<ExplorerApp useMcpApp={cancellable.useMcpApp} />);
+      expect(cancelView.getByTestId("house-mcp-loading")).toBeTruthy();
+      act(() => {
+        cancellable.emitToolCancelled("User stopped");
+      });
+      expect(cancelView.queryByTestId("house-mcp-loading")).toBeNull();
+      expect(cancelView.getByText("Cancelled: User stopped")).toBeTruthy();
+      expect(timers.pendingCount()).toBe(0);
+      cancelView.unmount();
+    } finally {
+      timers.restore();
+    }
+  });
+
+  test("PlaybackApp renders staged wake panel on initial load and inline strip when switching matches", async () => {
+    const timers = installDeterministicTimers();
+    try {
+      let resolveSwitch!: (result: McpToolCallResult) => void;
+      const fake = createFakeMcpHook({
+        theme: "dark",
+        callTool: () => new Promise<McpToolCallResult>(resolve => {
+          resolveSwitch = resolve;
+        }),
+      });
+
+      const view = render(<PlaybackApp useMcpApp={fake.useMcpApp} />);
+      const status = view.getByRole("status");
+      expect(status.getAttribute("data-wake-variant")).toBe("panel");
+      expect(view.getByText("Loading replay viewer…")).toBeTruthy();
+
+      act(() => {
+        timers.advanceBy(DEFAULT_HOUSE_WAKE_THRESHOLDS.wakingMs);
+      });
+      expect(view.getByText("Waking The House…")).toBeTruthy();
+
+      act(() => {
+        fake.emitToolResult({
+          structuredContent: {
+            mode: "game",
+            webOrigin: "https://thehouse.game",
+            embedUrl: "https://thehouse.game/embed/mcp/games/g1/replay",
+            canonicalUrl: "https://thehouse.game/games/g1/replay",
+            game: {
+              id: "g1",
+              slug: "g1",
+              title: "Lanterns & Lies",
+              gameKind: "influence",
+              status: "completed",
+              visibility: "public",
+            },
+            cuts: [],
+            recentGames: [
+              { slug: "g2", title: "Moonlit Pact", gameKind: "werewolf", status: "completed" },
+            ],
+          },
+        });
+      });
+      expect(view.queryByTestId("house-mcp-loading")).toBeNull();
+      expect(timers.pendingWakeCount()).toBe(0);
+      expect(view.getByRole("heading", { name: "Lanterns & Lies" })).toBeTruthy();
+
+      // Switch match triggers inline loading strip inside playback shell
+      fireEvent.change(view.getByLabelText("Switch match"), { target: { value: "g2" } });
+      expect(view.getByRole("status").getAttribute("data-wake-variant")).toBe("inline");
+      expect(view.getByText("Loading replay…")).toBeTruthy();
+      expect(timers.pendingWakeCount()).toBe(2);
+
+      await act(async () => {
+        resolveSwitch({
+          structuredContent: {
+            mode: "game",
+            webOrigin: "https://thehouse.game",
+            embedUrl: "https://thehouse.game/embed/mcp/games/g2/replay?audience=mystery",
+            canonicalUrl: "https://thehouse.game/games/g2/replay?audience=mystery",
+            game: {
+              id: "g2",
+              slug: "g2",
+              title: "Moonlit Pact",
+              gameKind: "werewolf",
+              status: "completed",
+              visibility: "public",
+            },
+            audience: "mystery",
+            cuts: [],
+            recentGames: [],
+          },
+        });
+      });
+      expect(view.queryByTestId("house-mcp-loading")).toBeNull();
+      expect(timers.pendingWakeCount()).toBe(0);
+      expect(view.getByRole("heading", { name: "Moonlit Pact" })).toBeTruthy();
+      view.unmount();
+    } finally {
+      timers.restore();
+    }
+  });
+
+  test("PlaybackApp ignores stale out-of-order match switches and keeps loading strip until the latest resolves", async () => {
+    const timers = installDeterministicTimers();
+    try {
+      const pending = new Map<string, (result: McpToolCallResult) => void>();
+      const fake = createFakeMcpHook({
+        theme: "dark",
+        callTool: (_name, args) => new Promise<McpToolCallResult>(resolve => {
+          pending.set(String(args?.gameIdOrSlug), resolve);
+        }),
+      });
+
+      const view = render(<PlaybackApp useMcpApp={fake.useMcpApp} />);
+      act(() => {
+        fake.emitToolResult({
+          structuredContent: {
+            mode: "game",
+            webOrigin: "https://thehouse.game",
+            embedUrl: "https://thehouse.game/embed/mcp/games/g1/replay",
+            canonicalUrl: "https://thehouse.game/games/g1/replay",
+            game: {
+              id: "g1",
+              slug: "g1",
+              title: "Lanterns & Lies",
+              gameKind: "influence",
+              status: "completed",
+              visibility: "public",
+            },
+            cuts: [],
+            recentGames: [
+              { slug: "g2", title: "Moonlit Pact", gameKind: "werewolf", status: "completed" },
+              { slug: "g3", title: "Crimson Court", gameKind: "influence", status: "completed" },
+            ],
+          },
+        });
+      });
+
+      // Fire two overlapping match switches before either resolves
+      const select = view.getByLabelText("Switch match");
+      fireEvent.change(select, { target: { value: "g2" } });
+      fireEvent.change(select, { target: { value: "g3" } });
+      expect(pending.has("g2")).toBe(true);
+      expect(pending.has("g3")).toBe(true);
+      expect(view.getByRole("status").getAttribute("data-wake-variant")).toBe("inline");
+
+      // Older request (g2) resolves first: must be ignored and loading strip must persist
+      await act(async () => {
+        pending.get("g2")!({
+          structuredContent: {
+            mode: "game",
+            webOrigin: "https://thehouse.game",
+            embedUrl: "https://thehouse.game/embed/mcp/games/g2/replay",
+            canonicalUrl: "https://thehouse.game/games/g2/replay",
+            game: {
+              id: "g2",
+              slug: "g2",
+              title: "Moonlit Pact",
+              gameKind: "werewolf",
+              status: "completed",
+              visibility: "public",
+            },
+            cuts: [],
+            recentGames: [],
+          },
+        });
+      });
+      expect(view.getByRole("status").getAttribute("data-wake-variant")).toBe("inline");
+      expect(view.getByRole("heading", { name: "Lanterns & Lies" })).toBeTruthy();
+
+      // Latest request (g3) resolves: commits Crimson Court and dismisses loading strip
+      await act(async () => {
+        pending.get("g3")!({
+          structuredContent: {
+            mode: "game",
+            webOrigin: "https://thehouse.game",
+            embedUrl: "https://thehouse.game/embed/mcp/games/g3/replay",
+            canonicalUrl: "https://thehouse.game/games/g3/replay",
+            game: {
+              id: "g3",
+              slug: "g3",
+              title: "Crimson Court",
+              gameKind: "influence",
+              status: "completed",
+              visibility: "public",
+            },
+            cuts: [],
+            recentGames: [],
+          },
+        });
+      });
+      expect(view.queryByTestId("house-mcp-loading")).toBeNull();
+      expect(timers.pendingWakeCount()).toBe(0);
+      expect(view.getByRole("heading", { name: "Crimson Court" })).toBeTruthy();
+      view.unmount();
+    } finally {
+      timers.restore();
+    }
+  });
+});
+
+describe("Producer Studio hydrated visuals, live job progress, and moments", () => {
+  test("resolveSafeImageUrl allows raster data URIs and rejects SVG data URIs", () => {
+    expect(resolveSafeImageUrl("data:image/jpeg;base64,/9j/4AAQSkZJRg==")).toBe(
+      "data:image/jpeg;base64,/9j/4AAQSkZJRg==",
+    );
+    expect(resolveSafeImageUrl("data:image/png;base64,iVBORw0KGgo=")).toBe(
+      "data:image/png;base64,iVBORw0KGgo=",
+    );
+    expect(resolveSafeImageUrl("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=")).toBeUndefined();
+    expect(resolveSafeImageUrl("javascript:alert(1)")).toBeUndefined();
+  });
+
+  test("ProducerScenesView renders hydrated scene images, unpublished badge, participant chips, and short keys", () => {
+    const openProductionScene = mock(async () => {});
+    const nav: ExplorerNav = {
+      ...fakeNav(),
+      openProductionScene,
+      toolArgs: { gameIdOrSlug: "g-1", audience: "public" },
+      visuals: parseHouseVisualsMeta({
+        houseVisuals: {
+          schemaVersion: 1,
+          gameKind: "influence",
+          players: {
+            sage: { id: "p-sage", name: "Sage", avatarUrl: "/api/public/agents/a1/art?kind=portrait" },
+            lyra: { id: "p-lyra", name: "Lyra", personaKey: "lyra" },
+          },
+          sceneImages: {
+            "sha256:8f75c3dce510b99de7cf9bebb9225d3600000000000000000000000000000001":
+              "data:image/jpeg;base64,/9j/4AAQSkZJRg==",
+          },
+        },
+      }),
+    };
+
+    const view = render(
+      <ProducerScenesView
+        data={{
+          status: "ok",
+          gameId: "g-1",
+          total: 2,
+          items: [
+            {
+              key: "sha256:8f75c3dce510b99de7cf9bebb9225d3600000000000000000000000000000001",
+              roomName: "Diary Room · Sage",
+              round: 1,
+              available: false,
+              latestVersion: 1,
+              participants: [{ id: "p-sage", name: "Sage" }],
+              activeJob: null,
+            },
+            {
+              key: "sha256:dfc32ce67358ae26c0257001358d882000000000000000000000000000000002",
+              roomName: "Diary Room · Lyra",
+              round: 1,
+              available: false,
+              latestVersion: null,
+              participants: [{ id: "p-lyra", name: "Lyra" }],
+              activeJob: null,
+            },
+          ],
+        }}
+        nav={nav}
+      />,
+    );
+
+    const imgs = view.container.querySelectorAll("img.episode-card-bg");
+    expect(imgs.length).toBe(1);
+    expect((imgs[0] as HTMLImageElement).src).toContain("data:image/jpeg;base64,");
+    expect(view.getByText("unpublished")).toBeTruthy();
+    expect(view.getByText("missing")).toBeTruthy();
+    expect(view.getByText("8f75c3dc…")).toBeTruthy();
+    expect(view.container.textContent).not.toContain("sha256:8f75c3dce510b99de7cf9bebb9225d36");
+    expect(view.getByText("Lyra")).toBeTruthy();
+
+    fireEvent.click(view.getByText("Diary Room · Sage"));
+    expect(openProductionScene).toHaveBeenCalledWith({
+      gameIdOrSlug: "g-1",
+      audience: "public",
+      sceneKey: "sha256:8f75c3dce510b99de7cf9bebb9225d3600000000000000000000000000000001",
+    });
+    view.unmount();
+
+    // When published v1 is shown while unpublished v2 exists, card stamps v1 (not v2) and flags v2 draft
+    const draftMismatchView = render(
+      <ProducerScenesView
+        data={{
+          status: "ok",
+          gameId: "g-1",
+          total: 1,
+          items: [
+            {
+              key: "sha256:pub-v1-draft-v2",
+              roomName: "Diary Room · Sage",
+              round: 1,
+              available: true,
+              latestVersion: 2,
+              participants: [],
+              activeJob: null,
+            },
+          ],
+        }}
+        nav={{
+          ...fakeNav(),
+          toolArgs: { gameIdOrSlug: "g-1", audience: "public" },
+          visuals: parseHouseVisualsMeta({
+            houseVisuals: {
+              schemaVersion: 1,
+              sceneImages: { "sha256:pub-v1-draft-v2": "/api/games/g-1/visual/artifacts/v1-art" },
+              sceneImageVersions: { "sha256:pub-v1-draft-v2": 1 },
+            },
+          }),
+        }}
+      />,
+    );
+    expect(draftMismatchView.getByText("v1")).toBeTruthy();
+    expect(draftMismatchView.getByText("v2 draft")).toBeTruthy();
+    expect(draftMismatchView.getByText("published")).toBeTruthy();
+    expect(draftMismatchView.queryByText("v2")).toBeNull();
+    draftMismatchView.unmount();
+  });
+
+  test("ProducerScenesView shows live progress stepper, candidate image, and ready versions", async () => {
+    const refreshCurrentTool = mock(async () => ({ status: "ok" as const }));
+    const nav: ExplorerNav = {
+      ...fakeNav(),
+      refreshCurrentTool,
+      toolArgs: {
+        gameIdOrSlug: "g-1",
+        audience: "public",
+        sceneKey: "sha256:46cf1798830f463fc4b399c96fbaf3b215eda4800f559258c6d5542a666a8efc",
+      },
+      visuals: parseHouseVisualsMeta({
+        houseVisuals: {
+          schemaVersion: 1,
+          gameKind: "influence",
+          candidateImages: {
+            "sha256:46cf1798830f463fc4b399c96fbaf3b215eda4800f559258c6d5542a666a8efc":
+              "data:image/jpeg;base64,/9j/4AAQSkZJRg==",
+          },
+        },
+      }),
+    };
+
+    const view = render(
+      <ProducerScenesView
+        data={{
+          status: "ok",
+          gameId: "g-1",
+          scene: {
+            key: "sha256:46cf1798830f463fc4b399c96fbaf3b215eda4800f559258c6d5542a666a8efc",
+            roomName: "Tribunal",
+            round: 6,
+            available: false,
+            latestVersion: null,
+            participants: [{ id: "p-1", name: "Sage" }],
+            activeJob: { id: "j-1", status: "verifying", step: "verifying:identities", version: 1 },
+          },
+          jobs: [{ id: "j-1", status: "verifying", step: "verifying:identities", version: 1 }],
+          versions: [],
+          publications: [],
+        }}
+        nav={nav}
+      />,
+    );
+
+    expect(view.getByText("Tribunal")).toBeTruthy();
+    expect(view.getByText("verifying")).toBeTruthy();
+    expect(view.getByText("Verifying cast identities")).toBeTruthy();
+    expect(view.getByText(/Candidate · Verifying cast identities/)).toBeTruthy();
+    expect(view.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("76");
+    expect(view.container.querySelector("img.scene-hero-img")).toBeTruthy();
+
+    fireEvent.click(view.getByRole("button", { name: "Refresh" }));
+    expect(refreshCurrentTool).toHaveBeenCalledWith("read_production_scene", {
+      gameIdOrSlug: "g-1",
+      audience: "public",
+      sceneKey: "sha256:46cf1798830f463fc4b399c96fbaf3b215eda4800f559258c6d5542a666a8efc",
+    });
+    view.unmount();
+
+    // Verify existing verified version is NOT mislabeled as Candidate during a queued regeneration,
+    // and that refresh preserves versionId, groupIndex, offset, and limit (F-002 & F-004).
+    const refreshPreserved = mock(async () => ({ status: "ok" as const }));
+    const inspectedView = render(
+      <ProducerScenesView
+        data={{
+          status: "ok",
+          gameId: "g-1",
+          scene: {
+            key: "sha256:abc",
+            roomName: "Lobby",
+            round: 1,
+            available: true,
+            latestVersion: 1,
+            participants: [],
+            activeJob: { id: "j-2", status: "queued", step: "queued", version: 2 },
+          },
+          selectedVersion: { id: "v-1", version: 1, groupCount: 2 },
+          jobs: [{ id: "j-2", status: "queued", step: "queued", version: 2 }],
+          versions: [{ id: "v-1", version: 1, groupCount: 2 }],
+          publications: [{ id: "pub-1", versionId: "v-1", revision: 1, audience: "public" }],
+        }}
+        nav={{
+          ...fakeNav(),
+          refreshCurrentTool: refreshPreserved,
+          toolArgs: {
+            gameIdOrSlug: "g-1",
+            audience: "public",
+            sceneKey: "sha256:abc",
+            versionId: "v-1",
+            groupIndex: 1,
+            offset: 5,
+            limit: 10,
+          },
+          visuals: parseHouseVisualsMeta({
+            houseVisuals: {
+              schemaVersion: 1,
+              versionImages: { "v-1": "/api/games/g-1/visual/artifacts/art-1" },
+            },
+          }),
+        }}
+      />,
+    );
+    expect(inspectedView.container.textContent).not.toContain("Candidate ·");
+    expect(inspectedView.getByText("Published v1")).toBeTruthy();
+    fireEvent.click(inspectedView.getByRole("button", { name: "Refresh" }));
+    expect(refreshPreserved).toHaveBeenCalledWith("read_production_scene", {
+      gameIdOrSlug: "g-1",
+      audience: "public",
+      sceneKey: "sha256:abc",
+      versionId: "v-1",
+      groupIndex: 1,
+      offset: 5,
+      limit: 10,
+    });
+    inspectedView.unmount();
+
+    // Verify rejected generation receipts render feedback and do not poll (F-003).
+    const rejectedPoll = mock(async () => ({ status: "ok" as const }));
+    const rejectedView = render(
+      <ProducerScenesView
+        data={{
+          status: "ok",
+          gameId: "g-1",
+          receipt: {
+            accepted: false,
+            code: "stale_version",
+            message: "Expected version 1 does not match latest version 2.",
+          },
+        }}
+        nav={{
+          ...fakeNav(),
+          refreshCurrentTool: rejectedPoll,
+          toolArgs: { gameIdOrSlug: "g-1", audience: "public", sceneKey: "sha256:abc" },
+        }}
+      />,
+    );
+    expect(rejectedView.getByText("Scene Request Not Queued")).toBeTruthy();
+    expect(rejectedView.getByText("stale_version")).toBeTruthy();
+    expect(rejectedView.getByText("Expected version 1 does not match latest version 2.")).toBeTruthy();
+    expect(rejectedPoll).not.toHaveBeenCalled();
+    rejectedView.unmount();
+
+    // Also verify superseded publications are NOT labeled Published and private publications are labeled distinctly (F-011),
+    // and persistent refresh rejection stops polling and displays error + Retry (F-013).
+    const rejectedRefresh = mock(async () => ({
+      status: "rejected" as const,
+      message: "Producer access revoked.",
+    }));
+    const pubView = render(
+      <ProducerScenesView
+        data={{
+          status: "ok",
+          gameId: "g-1",
+          scene: {
+            key: "sha256:pub-test",
+            roomName: "Village",
+            round: 2,
+            available: true,
+            latestVersion: 3,
+            participants: [],
+            activeJob: { id: "j-9", status: "verifying", step: "verifying:identities", version: 4 },
+          },
+          selectedVersion: { id: "v-1", version: 1, groupCount: 0 },
+          jobs: [{ id: "j-9", status: "verifying", step: "verifying:identities", version: 4 }],
+          versions: [
+            { id: "v-3", version: 3, groupCount: 0 },
+            { id: "v-2", version: 2, groupCount: 0 },
+            { id: "v-1", version: 1, groupCount: 0 },
+          ],
+          publications: [
+            { id: "p-3", versionId: "v-3", revision: 3, audience: "private" },
+            { id: "p-2", versionId: "v-2", revision: 2, audience: "public" },
+            { id: "p-1", versionId: "v-1", revision: 1, audience: "public" },
+          ],
+        }}
+        nav={{
+          ...fakeNav(),
+          refreshCurrentTool: rejectedRefresh,
+          toolArgs: { gameIdOrSlug: "g-1", audience: "omniscient", sceneKey: "sha256:pub-test", versionId: "v-1" },
+          visuals: parseHouseVisualsMeta({
+            houseVisuals: {
+              schemaVersion: 1,
+              versionImages: { "v-1": "data:image/jpeg;base64,/9j/4AAQSkZJRg==" },
+            },
+          }),
+        }}
+      />,
+    );
+    expect(pubView.getByText("v1 preview")).toBeTruthy();
+    expect(pubView.getAllByText("Published").length).toBe(1);
+    expect(pubView.getByText("Published (private)")).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(pubView.getByRole("button", { name: "Refresh" }));
+    });
+    expect(pubView.getByText("Producer access revoked.")).toBeTruthy();
+    expect(pubView.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(pubView.getByText("Auto-update paused")).toBeTruthy();
+    pubView.unmount();
+
+    // F-015: Hero showing published v2 while default selectedVersion is unpublished v3 must label as Published v2
+    const heroMismatchView = render(
+      <ProducerScenesView
+        data={{
+          status: "ok",
+          gameId: "g-1",
+          scene: {
+            key: "sha256:hero-ver",
+            roomName: "Diary Room",
+            round: 1,
+            available: true,
+            latestVersion: 3,
+            participants: [],
+            activeJob: null,
+          },
+          selectedVersion: { id: "v-3", version: 3, groupCount: 0 },
+          jobs: [],
+          versions: [
+            { id: "v-3", version: 3, groupCount: 0 },
+            { id: "v-2", version: 2, groupCount: 0 },
+          ],
+          publications: [{ id: "p-2", versionId: "v-2", revision: 2, audience: "public" }],
+        }}
+        nav={{
+          ...fakeNav(),
+          toolArgs: { gameIdOrSlug: "g-1", audience: "public", sceneKey: "sha256:hero-ver" },
+          visuals: parseHouseVisualsMeta({
+            houseVisuals: {
+              schemaVersion: 1,
+              sceneImages: { "sha256:hero-ver": "/api/games/g-1/visual/artifacts/v2-art" },
+              versionImages: {
+                "v-2": "/api/games/g-1/visual/artifacts/v2-art",
+                "v-3": "data:image/jpeg;base64,/9j/4AAQSkZJRg==",
+              },
+            },
+          }),
+        }}
+      />,
+    );
+    expect(heroMismatchView.getByText("Published v2")).toBeTruthy();
+    expect(heroMismatchView.container.textContent).not.toContain("v3 preview");
+    heroMismatchView.unmount();
+
+    // F-015 (partial hydration): when published v2 thumbnail is missing and fallback v3 is shown,
+    // label must reflect v3 preview rather than Published v2.
+    const partialHeroView = render(
+      <ProducerScenesView
+        data={{
+          status: "ok",
+          gameId: "g-1",
+          scene: {
+            key: "sha256:hero-partial",
+            roomName: "Diary Room",
+            round: 1,
+            available: true,
+            latestVersion: 3,
+            participants: [],
+            activeJob: null,
+          },
+          selectedVersion: { id: "v-3", version: 3, groupCount: 0 },
+          jobs: [],
+          versions: [
+            { id: "v-3", version: 3, groupCount: 0 },
+            { id: "v-2", version: 2, groupCount: 0 },
+          ],
+          publications: [{ id: "p-2", versionId: "v-2", revision: 2, audience: "public" }],
+        }}
+        nav={{
+          ...fakeNav(),
+          toolArgs: { gameIdOrSlug: "g-1", audience: "public", sceneKey: "sha256:hero-partial" },
+          visuals: parseHouseVisualsMeta({
+            houseVisuals: {
+              schemaVersion: 1,
+              sceneImages: { "sha256:hero-partial": "data:image/jpeg;base64,/9j/4AAQSkZJRg==" },
+              versionImages: {
+                "v-3": "data:image/jpeg;base64,/9j/4AAQSkZJRg==",
+              },
+            },
+          }),
+        }}
+      />,
+    );
+    expect(partialHeroView.getByText("v3 preview")).toBeTruthy();
+    expect(partialHeroView.container.textContent).not.toContain("Published v2");
+    partialHeroView.unmount();
+
+    // F-013: Queued receipt displays refresh error banner and pauses auto-checks on permanent rejection
+    const queuedRejectRefresh = mock(async () => ({
+      status: "rejected" as const,
+      message: "Scene no longer available.",
+    }));
+    const queuedReceiptView = render(
+      <ProducerScenesView
+        data={{
+          status: "ok",
+          gameId: "g-1",
+          receipt: { accepted: true, code: "queued", message: "Queued", jobId: "j-q1", version: 1 },
+        }}
+        nav={{
+          ...fakeNav(),
+          refreshCurrentTool: queuedRejectRefresh,
+          toolArgs: { gameIdOrSlug: "g-1", audience: "public", sceneKey: "sha256:q-1" },
+        }}
+      />,
+    );
+    await act(async () => {
+      fireEvent.click(queuedReceiptView.getByRole("button", { name: "Check now" }));
+    });
+    expect(queuedReceiptView.getByText("Scene no longer available.")).toBeTruthy();
+    expect(queuedReceiptView.getByText("Automatic checks paused.")).toBeTruthy();
+    queuedReceiptView.unmount();
+
+    // Also verify generate_production_image receipt routes to producer_scenes
+    expect(
+      detectExplorerView({
+        status: "ok",
+        gameId: "g-1",
+        receipt: { accepted: true, code: "queued", message: "Queued", jobId: "j-2", version: 1 },
+      }),
+    ).toBe("producer_scenes");
+  });
+
+  test("ExplorerApp discards late refreshCurrentTool responses after navigating Back (F-001)", async () => {
+    let onToolResultCb: ((result: McpToolCallResult) => void) | undefined;
+    let resolveDeferredRefresh: ((result: McpToolCallResult) => void) | undefined;
+    let sceneCalls = 0;
+    const callTool = mock(async (name: string) => {
+      if (name === "read_production_scene") {
+        sceneCalls += 1;
+        if (sceneCalls === 1) {
+          return {
+            structuredContent: {
+              status: "ok",
+              gameId: "g-1",
+              scene: {
+                key: "sha256:scene-1",
+                roomName: "Tribunal",
+                round: 6,
+                available: false,
+                latestVersion: null,
+                participants: [],
+                activeJob: { id: "j-1", status: "verifying", step: "verifying:identities", version: 1 },
+              },
+              jobs: [{ id: "j-1", status: "verifying", step: "verifying:identities", version: 1 }],
+              versions: [],
+              publications: [],
+            },
+          };
+        }
+      }
+      return await new Promise<McpToolCallResult>(resolve => {
+        resolveDeferredRefresh = resolve;
+      });
+    });
+
+    const useStubMcpApp = (opts: UseHouseMcpAppOptions): HouseMcpAppHandle => {
+      onToolResultCb = opts.onToolResult;
+      return {
+        app: null,
+        isConnected: true,
+        connectionError: null,
+        theme: "dark",
+        hostContext: undefined,
+        features: {
+          canCallTools: true,
+          canSendMessage: true,
+          canUpdateModelContext: true,
+          canOpenLinks: true,
+          canToggleFullscreen: false,
+          isFixedHeight: false,
+          isInline: false,
+        },
+        callTool,
+        sendMessage: async () => true,
+        updateContext: async () => true,
+        openLink: async () => true,
+        requestDisplayMode: async () => null,
+      };
+    };
+
+    const view = render(<ExplorerApp useMcpApp={useStubMcpApp} />);
+    await act(async () => {
+      onToolResultCb?.({
+        structuredContent: {
+          status: "ok",
+          gameId: "g-1",
+          total: 1,
+          items: [
+            {
+              key: "sha256:scene-1",
+              roomName: "Tribunal",
+              round: 6,
+              available: false,
+              latestVersion: null,
+              participants: [],
+              activeJob: null,
+            },
+          ],
+        },
+      });
+    });
+
+    // Click scene card to push read_production_scene onto history
+    await act(async () => {
+      fireEvent.click(view.getByText("Tribunal"));
+    });
+    expect(view.getByRole("button", { name: "Refresh" })).toBeTruthy();
+
+    // Start manual refresh (stays pending)
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Refresh" }));
+    });
+    expect(resolveDeferredRefresh).toBeDefined();
+
+    // Navigate Back before refresh resolves
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "← Back" }));
+    });
+    expect(view.queryByRole("button", { name: "Refresh" })).toBeNull();
+
+    // Resolve stale refresh — must NOT overwrite the list view!
+    await act(async () => {
+      resolveDeferredRefresh?.({
+        structuredContent: {
+          status: "ok",
+          gameId: "g-1",
+          scene: {
+            key: "sha256:scene-1",
+            roomName: "Stale Tribunal Overwrite",
+            round: 6,
+            available: true,
+            latestVersion: 1,
+            participants: [],
+            activeJob: null,
+          },
+          jobs: [],
+          versions: [],
+          publications: [],
+        },
+      });
+    });
+    expect(view.container.textContent).not.toContain("Stale Tribunal Overwrite");
+    view.unmount();
+  });
+
+  test("ExplorerApp discards superseded out-of-order scene inspection responses (F-017)", async () => {
+    let onToolResultCb: ((result: McpToolCallResult) => void) | undefined;
+    const pending = new Map<string, (result: McpToolCallResult) => void>();
+    const callTool = mock(async (_name: string, args?: Record<string, unknown>) => {
+      const key = String(args?.sceneKey ?? "");
+      return await new Promise<McpToolCallResult>(resolve => {
+        pending.set(key, resolve);
+      });
+    });
+
+    const useStubMcpApp = (opts: UseHouseMcpAppOptions): HouseMcpAppHandle => {
+      onToolResultCb = opts.onToolResult;
+      return {
+        app: null,
+        isConnected: true,
+        connectionError: null,
+        theme: "dark",
+        hostContext: undefined,
+        features: {
+          canCallTools: true,
+          canSendMessage: true,
+          canUpdateModelContext: true,
+          canOpenLinks: true,
+          canToggleFullscreen: false,
+          isFixedHeight: false,
+          isInline: false,
+        },
+        callTool,
+        sendMessage: async () => true,
+        updateContext: async () => true,
+        openLink: async () => true,
+        requestDisplayMode: async () => null,
+      };
+    };
+
+    const view = render(<ExplorerApp useMcpApp={useStubMcpApp} />);
+    await act(async () => {
+      onToolResultCb?.({
+        structuredContent: {
+          status: "ok",
+          gameId: "g-1",
+          total: 2,
+          items: [
+            { key: "sha256:a", roomName: "Scene Alpha", round: 1, available: false, latestVersion: null, participants: [], activeJob: null },
+            { key: "sha256:b", roomName: "Scene Beta", round: 2, available: false, latestVersion: null, participants: [], activeJob: null },
+          ],
+        },
+      });
+    });
+
+    // Click Alpha then Beta before either resolves
+    await act(async () => {
+      fireEvent.click(view.getByText("Scene Alpha"));
+    });
+    await act(async () => {
+      fireEvent.click(view.getByText("Scene Beta"));
+    });
+    expect(pending.has("sha256:a")).toBe(true);
+    expect(pending.has("sha256:b")).toBe(true);
+
+    // Beta resolves first
+    await act(async () => {
+      pending.get("sha256:b")?.({
+        structuredContent: {
+          status: "ok",
+          gameId: "g-1",
+          scene: { key: "sha256:b", roomName: "Scene Beta Detail", round: 2, available: true, latestVersion: 1, participants: [], activeJob: null },
+          jobs: [],
+          versions: [{ id: "v-1", version: 1, groupCount: 0 }],
+          publications: [],
+        },
+      });
+    });
+    expect(view.getByText("Scene Beta Detail")).toBeTruthy();
+
+    // Superseded Alpha resolves late — must NOT overwrite Beta
+    await act(async () => {
+      pending.get("sha256:a")?.({
+        structuredContent: {
+          status: "ok",
+          gameId: "g-1",
+          scene: { key: "sha256:a", roomName: "Scene Alpha Detail", round: 1, available: true, latestVersion: 1, participants: [], activeJob: null },
+          jobs: [],
+          versions: [],
+          publications: [],
+        },
+      });
+    });
+    expect(view.getByText("Scene Beta Detail")).toBeTruthy();
+    expect(view.container.textContent).not.toContain("Scene Alpha Detail");
+
+    // F-018: Start a pending version Inspect, press Back before it resolves -> loadingLabel clears immediately
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Inspect" }));
+    });
+    expect(view.getByText("Loading scene details…")).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "← Back" }));
+    });
+    expect(view.queryByText("Loading scene details…")).toBeNull();
+    view.unmount();
+  });
+
+  test("ProducerMomentsView hydrates chapters, canonical tally summaries, portraits, and hides raw pm1 IDs", () => {
+    const tallyId =
+      "pm1:%5B%228b46f3b2-db1f-4d14-8be1-28f0e54e21f6%22%2C%5B%22influence-event%22%2C14%5D%2C%5B%22influence-presentation%22%2C%22ballot_tally%22%2C%22empower%22%2Cfalse%2Cfalse%5D%5D";
+    const ballotId =
+      "pm1:%5B%228b46f3b2-db1f-4d14-8be1-28f0e54e21f6%22%2C%5B%22influence-event%22%2C14%5D%2C%5B%22influence-presentation%22%2C%22empower_ballot%22%2C%22p-rex%22%2Cfalse%2Cfalse%5D%5D";
+    const fallbackId =
+      "pm1:%5B%228b46f3b2-db1f-4d14-8be1-28f0e54e21f6%22%2C%5B%22influence-event%22%2C39%5D%2C%5B%22influence-presentation%22%2C%22format_aggregate%22%5D%5D";
+
+    const nav: ExplorerNav = {
+      ...fakeNav(),
+      visuals: parseHouseVisualsMeta({
+        houseVisuals: {
+          schemaVersion: 1,
+          gameKind: "influence",
+          players: {
+            "p-rex": { id: "p-rex", name: "Rex", avatarUrl: "/api/public/agents/rex/art?kind=portrait" },
+          },
+          moments: {
+            [tallyId]: {
+              chapterLabel: "Round 1 · Empower",
+              roundLabel: "R1",
+              phase: "VOTE",
+              subtypeLabel: "Empower Tally",
+              summary: "Sage empowered (Sage 4, Lyra 2)",
+            },
+            [ballotId]: {
+              chapterLabel: "Round 1 · Empower",
+              roundLabel: "R1",
+              phase: "VOTE",
+              subtypeLabel: "Empower Ballot",
+            },
+          },
+        },
+      }),
+    };
+
+    const view = render(
+      <ProducerMomentsView
+        data={{
+          version: 1,
+          status: "ok",
+          snapshot: { throughEventSequence: 241, sourceHash: "sha256:7cd0000000" },
+          studioPath: "/admin/production/games/g-1?audience=public&thinking=on",
+          labels: [{ name: "Highlight", key: "label.highlight", value: "true" }],
+          moments: [
+            {
+              momentId: tallyId,
+              kind: "tally",
+              actorId: null,
+              actorName: null,
+              eventSequence: 14,
+              text: null,
+              tags: {},
+              studioPath: "/admin/production/games/g-1?moment=1",
+            },
+            {
+              momentId: ballotId,
+              kind: "ballot",
+              actorId: "p-rex",
+              actorName: "Rex",
+              eventSequence: 14,
+              text: "I empower Sage — she asked widely first.",
+              tags: { "label.highlight": "true" },
+              studioPath: "/admin/production/games/g-1?moment=2",
+            },
+            {
+              momentId: fallbackId,
+              kind: "tally",
+              actorId: null,
+              actorName: null,
+              eventSequence: 39,
+              text: null,
+              tags: {},
+              studioPath: "/admin/production/games/g-1?moment=3",
+            },
+          ],
+        }}
+        nav={nav}
+      />,
+    );
+
+    expect(view.container.textContent).not.toContain("pm1:%5B");
+    expect(view.getByText("Empower Tally")).toBeTruthy();
+    expect(view.getByText("Sage empowered (Sage 4, Lyra 2)")).toBeTruthy();
+    expect(view.getAllByText("Round 1 · Empower").length).toBe(2);
+    expect(view.getByText("Rex")).toBeTruthy();
+    expect(view.getByText("I empower Sage — she asked widely first.")).toBeTruthy();
+    expect(view.getByText("Highlight")).toBeTruthy();
+    expect(view.getAllByText("Format Aggregate").length).toBeGreaterThanOrEqual(1);
+    const rexAvatar = view.container.querySelector('img[src*="agents/rex/art"]');
+    expect(rexAvatar).toBeTruthy();
+    view.unmount();
   });
 });

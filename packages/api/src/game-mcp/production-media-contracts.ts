@@ -1,7 +1,9 @@
 import Ajv from "ajv";
 import sharp from "sharp";
 import type { DrizzleDB } from "../db/index.js";
+import { getPermissionsForUser } from "../db/rbac.js";
 import { AudioTrackConflict, previewAudioTrack, queueAudioBackfill, retryAudioTrack } from "../services/audio-tracks.js";
+import { CreditAccountPausedError, InsufficientCreditsError } from "../services/credit-metering.js";
 import { GEMINI_AUDIO_DELIVERY_MODES, type GeminiAudioDeliveryMode } from "../services/audio-provider.js";
 import { productionGame } from "../services/production-editorial-source.js";
 import { readProductionScene, readProductionScenes, type ProductionSceneAudience } from "../services/production-scenes.js";
@@ -25,6 +27,7 @@ export const productionMediaScopes = ["producer", "producer:media"] as const;
 const id = { type: "string", minLength: 1, maxLength: 200, pattern: "\\S" };
 const text = { type: "string" };
 const integer = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER };
+const signedInteger = { type: "integer", minimum: Number.MIN_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER };
 const amount = { type: "number", minimum: 0 };
 const hash = { type: "string", pattern: "^sha256:[a-f0-9]{64}$" };
 const bool = { type: "boolean" };
@@ -75,6 +78,8 @@ const modeEstimate = object({ estimateUsd: amount, retryBudgetUsd: amount });
 const job = object({ id, status: text, step: text, version: integer });
 const sceneSummary = object({
   key: id, previewHash: hash, sceneId: nullable(id), roomName: text, round: nullable(integer),
+  phase: nullable(text), stage: nullable(text),
+  boundarySequence: signedInteger, afterDialogueSequence: integer,
   participants: { type: "array", items: object({ id, name: text }) }, available: bool,
   latestVersion: nullable(integer), activeJob: nullable(job),
 });
@@ -125,8 +130,8 @@ function result(structuredContent: object, preview?: Buffer) {
 }
 
 function summarizeScene(value: Awaited<ReturnType<typeof readProductionScene>>["scene"]) {
-  const { key, previewHash, sceneId, roomName, round, participants, available, latestVersion, activeJob } = value;
-  return { key, previewHash, sceneId, roomName, round, participants, available, latestVersion, activeJob };
+  const { key, previewHash, sceneId, roomName, round, phase, stage, boundarySequence, afterDialogueSequence, participants, available, latestVersion, activeJob } = value;
+  return { key, previewHash, sceneId, roomName, round, phase, stage, boundarySequence, afterDialogueSequence, participants, available, latestVersion, activeJob };
 }
 
 function summarizeVersion(value: NonNullable<Awaited<ReturnType<typeof readProductionScene>>["selectedVersion"]>) {
@@ -138,7 +143,15 @@ export async function executeProductionMedia(db: DrizzleDB, userId: string, name
   if (!inputs.get(name)!(input)) return result({ status: "rejected", code: "invalid_input", message: "Arguments do not match the production media tool schema." });
   const args = input as MediaArgs;
   try {
-    const { id: gameId, status } = await productionGame(db, args.gameIdOrSlug);
+    const access = await getPermissionsForUser(db, userId);
+    const isProducer = access.roles.some(role => role === "producer" || role === "sysop");
+    const hasCompetitions = access.permissions.includes("manage_competitions");
+    const { id: gameId, status, gameKind } = await productionGame(db, args.gameIdOrSlug);
+    if (gameKind === "puzzler") {
+      if (!hasCompetitions) return result({ status: "rejected", code: "forbidden", message: "Competition management permission required." });
+    } else if (!isProducer) {
+      return result({ status: "rejected", code: "forbidden", message: "Current producer access required." });
+    }
     if (status !== "completed") throw new ReplayVisualError("Production media tools require a completed game.", "game_not_completed");
     const ok = { status: "ok", gameId };
     if (name === "read_production_audio") {
@@ -151,10 +164,17 @@ export async function executeProductionMedia(db: DrizzleDB, userId: string, name
     }
     if (name === "generate_production_audio") {
       if (args.action === "generate") {
-        return result({ ...ok, trackId: await queueAudioBackfill(db, gameId, userId, args.previewHash, { geminiDeliveryMode: args.geminiDeliveryMode }) });
+        return result({ ...ok, trackId: await queueAudioBackfill(db, gameId, userId, args.previewHash, { geminiDeliveryMode: args.geminiDeliveryMode, isProducer }) });
       }
-      await retryAudioTrack(db, gameId, args.trackId, { geminiDeliveryMode: args.geminiDeliveryMode });
+      await retryAudioTrack(db, gameId, args.trackId, {
+        geminiDeliveryMode: args.geminiDeliveryMode,
+        userId,
+        isProducer,
+      });
       return result({ ...ok, trackId: args.trackId });
+    }
+    if (gameKind === "puzzler") {
+      throw new ReplayVisualError("Scene image repair is only available for Influence and Werewolf games.", "unsupported_game_kind", 400);
     }
 
     const { audience, offset, limit, sceneKey, versionId, requestId } = args;
@@ -182,13 +202,13 @@ export async function executeProductionMedia(db: DrizzleDB, userId: string, name
       }, preview);
     }
     if (name === "generate_production_image" && args.action === "missing") {
-      return result({ ...ok, receipt: await renderMissingReplayScene(db, gameId, userId, { key: sceneKey, previewHash: args.previewHash, requestId }) });
+      return result({ ...ok, receipt: await renderMissingReplayScene(db, gameId, userId, { key: sceneKey, previewHash: args.previewHash, requestId }, { isProducer }) });
     }
     const { sceneId } = detail.scene;
     if (!sceneId) throw new ReplayVisualError("Generate the missing scene first.", "scene_missing");
     const control = { sceneId, requestId, expectedVersion: args.expectedVersion };
     if (name === "generate_production_image") {
-      return result({ ...ok, receipt: await controlVisualMedia(db, gameId, userId, { ...control, action: "regenerate" }, { oneAtATime: true }) });
+      return result({ ...ok, receipt: await controlVisualMedia(db, gameId, userId, { ...control, action: "regenerate" }, { isProducer }) });
     }
     if ("purpose" in detail.scene && args.publicationAudience === "public" &&
       (detail.scene.purpose !== "village" || detail.scene.audience !== "public")) {
@@ -197,11 +217,13 @@ export async function executeProductionMedia(db: DrizzleDB, userId: string, name
     const published = await controlVisualMedia(db, gameId, userId, {
       ...control, action: "publish", versionId: versionId!,
       expectedPublication: args.expectedPublication, audience: args.publicationAudience,
-    }, { oneAtATime: true });
+    });
     return result({ ...ok, receipt: published });
   } catch (error) {
     if (error instanceof ReplayVisualError) return result({ status: "rejected", code: error.code, message: error.message });
     if (error instanceof AudioTrackConflict) return result({ status: "rejected", code: "audio_conflict", message: error.message });
+    if (error instanceof InsufficientCreditsError) return result({ status: "rejected", code: "insufficient_credits", message: error.message });
+    if (error instanceof CreditAccountPausedError) return result({ status: "rejected", code: "credit_account_paused", message: error.message });
     if (error instanceof WerewolfGameError) return result({ status: "rejected", code: "game_unavailable", message: error.message });
     throw error;
   }

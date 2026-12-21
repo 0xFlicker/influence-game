@@ -24,6 +24,8 @@ test("profile ownership and current role, not token claims, govern model choices
   for (const catalogId of FREE_MODEL_CATALOG_IDS) await saveModelPreference(db, "owner", "character", { catalogId });
   await saveModelPreference(db, "owner", "character", "default");
   await expect(saveModelPreference(db, "owner", "character", { catalogId: "openai:premium" })).rejects.toThrow("admins");
+  await expect(saveModelPreference(db, "owner", "character", { catalogId: "meta-muse:muse-spark-1.3-contributor" })).rejects.toThrow("retired on 2026-12-16");
+  await expect(creationModelRouting(db, "admin", { providerManifest: [{ catalogId: "meta-muse:muse-spark-1.3-contributor" }] })).rejects.toThrow("retired on 2026-12-16");
   await expect(saveModelPreference(db, "admin", "character", { catalogId: "openai:premium" })).rejects.toThrow("own");
   await expect(creationModelRouting(db, "owner", { providerManifest: [{ catalogId: "openai:gpt-6-luna" }] })).rejects.toThrow("admin");
   expect((await creationModelRouting(db, "owner", {})).defaultManifest[0]!.catalogId).toBe("openai:gpt-6-luna");
@@ -63,9 +65,9 @@ test("a retired alias blocks new games and waiting lobbies while frozen assignme
 test("enrollment preference stays fixed after edits and an explicit admin Default override wins", async () => {
   const policy = gameModelPolicy({});
   await saveModelPreference(db, "owner", "character", { catalogId: "katana:deepseek-v4-flash" });
-  const seat = { id: "seat", agentProfileId: "character", modelPreference: { catalogId: "meta-muse:muse-spark-1.3-contributor" } };
+  const seat = { id: "seat", agentProfileId: "character", modelPreference: { catalogId: "meta-muse:muse-ember-1.1" } };
   const config = await db.transaction(tx => sealRosterModelRouting(tx, { modelRouting: policy }, [seat]));
-  expect(actorProviderManifest(config, { id: "seat", role: "player" })[0]!.catalogId).toBe("meta-muse:muse-spark-1.3-contributor");
+  expect(actorProviderManifest(config, { id: "seat", role: "player" })[0]!.catalogId).toBe("meta-muse:muse-ember-1.1");
   policy.overrides.seat = "default";
   const overridden = await db.transaction(tx => sealRosterModelRouting(tx, { modelRouting: policy }, [seat]));
   expect(actorProviderManifest(overridden, { id: "seat", role: "player" })[0]!.catalogId).toBe("openai:gpt-6-luna");

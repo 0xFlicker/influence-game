@@ -46,7 +46,7 @@ export function AgentEditContent({
 }: AgentEditContentProps) {
   const router = useRouter();
   const collectionPath = managementReturnPath(returnTo);
-  const [guided, setGuided] = useState(profileRequest);
+  const [guided, setGuided] = useState(!sourceReviewId);
   const [agent, setAgent] = useState<SavedAgent | null>(null);
   const [review, setReview] = useState<OwnerLearningReview | null>(null);
   const [loading, setLoading] = useState(true);

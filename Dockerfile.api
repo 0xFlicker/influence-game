@@ -32,7 +32,7 @@ COPY packages/web/package.json packages/web/
 
 # Restore workspace-specific node_modules (bun creates symlinks into root .bun cache)
 COPY packages/web/src/ packages/web/src/
-COPY packages/web/tsconfig.json packages/web/
+COPY packages/web/tsconfig.json packages/web/tailwind.config.ts packages/web/
 COPY packages/web/public/fonts/ packages/web/public/fonts/
 COPY packages/web/public/visual/influence/rooms-v1/ packages/web/public/visual/influence/rooms-v1/
 COPY packages/web/public/visual/werewolf/rooms-v1/ packages/web/public/visual/werewolf/rooms-v1/
@@ -50,7 +50,9 @@ RUN bun build src/index.ts --target=bun --external sharp --outdir=dist --sourcem
   && bun build src/scripts/backfill-agent-revisions.ts --target=bun --external sharp --outdir=dist --entry-naming=backfill-agent-revisions.js --sourcemap=external \
   && bun build src/scripts/save-character-art.ts --target=bun --external sharp --outdir=dist --entry-naming=save-character-art.js --sourcemap=external \
   && bun build src/scripts/backfill-character-cutouts.ts --target=bun --external sharp --outdir=dist --entry-naming=backfill-character-cutouts.js --sourcemap=external \
+  && bun build src/scripts/backfill-transparent-avatars.ts --target=bun --external sharp --outdir=dist --entry-naming=backfill-transparent-avatars.js --sourcemap=external \
   && bun build src/scripts/backfill-public-projections.ts --target=bun --external sharp --outdir=dist --entry-naming=backfill-public-projections.js --sourcemap=external \
+  && bun build src/scripts/backfill-auth-state.ts --target=bun --outdir=dist --entry-naming=backfill-auth-state.js --sourcemap=external \
   && bun build src/scripts/prepare-voice-samples.ts --target=bun --external sharp --outdir=dist --entry-naming=prepare-voice-samples.js --sourcemap=external \
   && bun build src/scripts/rotate-private-avatar-storage-keys.ts --target=bun --external sharp --outdir=dist --entry-naming=rotate-private-avatar-storage-keys.js --sourcemap=external \
   && bun build src/scripts/bootstrap-initial-operator.ts --target=bun --outdir=dist --entry-naming=bootstrap-initial-operator.js --sourcemap=external \
@@ -66,7 +68,8 @@ RUN bun build src/index.ts --target=bun --external sharp --outdir=dist --sourcem
   && bun build src/scripts/restore-database-from-s3.ts --target=bun --outdir=dist --entry-naming=restore-database-from-s3.js --sourcemap=external \
   && bun build src/scripts/run-single-game.ts --target=bun --external sharp --outdir=dist --entry-naming=run-single-game.js --sourcemap=external \
   && bun build src/scripts/run-job.ts --target=bun --external sharp --outdir=dist --entry-naming=run-job.js --sourcemap=external \
-  && bun build src/scripts/purge-private-traces.ts --target=bun --outdir=dist --entry-naming=purge-private-traces.js --sourcemap=external
+  && bun build src/scripts/purge-private-traces.ts --target=bun --outdir=dist --entry-naming=purge-private-traces.js --sourcemap=external \
+  && bun build src/scripts/retire-legacy-puzzler.ts --target=bun --outdir=dist --entry-naming=retire-legacy-puzzler.js --sourcemap=external
 
 # Slim runtime base — shared by ECS Fargate, Docker Compose, and AWS Lambda
 FROM oven/bun:1-slim AS runtime-base

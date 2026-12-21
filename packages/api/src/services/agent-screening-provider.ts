@@ -1,6 +1,7 @@
 import { classifyProviderError } from "@influence/engine";
+import { fetchWithOpenAIAuth } from "@influence/engine/aws-oidc-auth";
 import { normalizeProviderSafetyId } from "@influence/engine/provider-safety-id";
-import { COLLUSION_SCREENING_INSTRUCTIONS, COLLUSION_SCREENING_SCHEMA, SCREENING_INSTRUCTIONS, SCREENING_LUNA_MODEL, SCREENING_MODERATION_MODEL, SCREENING_SCHEMA, screeningText, validateScreeningRecommendation } from "./agent-screening-policy.js";
+import { COLLUSION_SCREENING_INSTRUCTIONS, COLLUSION_SCREENING_SCHEMA, SCREENING_INSTRUCTIONS, SCREENING_LUNA_MODEL, SCREENING_MODERATION_MODEL, SCREENING_SCHEMA, screeningText, validateScreeningRecommendation, type PriorModeratorDecision } from "./agent-screening-policy.js";
 
 export type ScreeningStage = "moderation" | "luna" | "luna_collusion";
 export interface ScreeningImage { hash: string; dataUrl: string }
@@ -9,19 +10,30 @@ export interface ScreeningProvider {
   invoke(stage: ScreeningStage, request: Record<string, unknown>, signal: AbortSignal): Promise<ScreeningResponse>;
 }
 /** No SDK/transport retries: every dispatch belongs to a durable attempt. */
-export function createAgentScreeningProvider(apiKey: string): ScreeningProvider {
+export function createAgentScreeningProvider(apiKey?: string): ScreeningProvider {
   return { async invoke(stage, request, signal) {
-    const response = await fetch(`https://api.openai.com/v1/${stage === "moderation" ? "moderations" : "responses"}`, {
-      method: "POST", headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify(request), signal,
-    });
+    const response = await fetchWithOpenAIAuth(
+      `https://api.openai.com/v1/${stage === "moderation" ? "moderations" : "responses"}`,
+      {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(request), signal,
+      },
+      ...(apiKey?.trim() ? [{ apiKey: apiKey.trim() }] : []),
+    );
     return { status: response.status, body: await response.text() };
   } };
 }
 export class ScreeningFailure extends Error {
   constructor(readonly code: string, readonly retryable = false) { super(code); }
 }
-export function buildScreeningRequest(stage: ScreeningStage, snapshot: Record<string, unknown>, image: ScreeningImage | null, safety?: unknown, safetyIdentifier?: string): Record<string, unknown> {
+export function buildScreeningRequest(
+  stage: ScreeningStage,
+  snapshot: Record<string, unknown>,
+  image: ScreeningImage | null,
+  safety?: unknown,
+  safetyIdentifier?: string,
+  priorModeratorDecisions: readonly PriorModeratorDecision[] = [],
+): Record<string, unknown> {
   const text = JSON.stringify(screeningText(snapshot));
   const safetyId = normalizeProviderSafetyId(safetyIdentifier);
   if (stage === "moderation") return {
@@ -29,12 +41,17 @@ export function buildScreeningRequest(stage: ScreeningStage, snapshot: Record<st
     ...(safetyId && { safety_identifier: safetyId }),
     input: [{ type: "text", text }, ...(image ? [{ type: "image_url", image_url: { url: image.dataUrl } }] : [])],
   };
+  const payload: Record<string, unknown> = {
+    profile: screeningText(snapshot),
+    safetySignals: safety,
+    ...(priorModeratorDecisions.length > 0 ? { priorModeratorDecisions } : {}),
+  };
   return {
     model: SCREENING_LUNA_MODEL, store: false, reasoning: { effort: "low" }, max_output_tokens: 6000,
     ...(safetyId && { safety_identifier: safetyId }),
     instructions: stage === "luna_collusion" ? COLLUSION_SCREENING_INSTRUCTIONS : SCREENING_INSTRUCTIONS,
     input: [{ role: "user", content: [
-      { type: "input_text", text: JSON.stringify({ profile: screeningText(snapshot), safetySignals: safety }) },
+      { type: "input_text", text: JSON.stringify(payload) },
       ...(image && stage !== "luna_collusion" ? [
         { type: "input_text", text: `Retained image SHA-256: ${image.hash}` },
         { type: "input_image", image_url: image.dataUrl, detail: "auto" },

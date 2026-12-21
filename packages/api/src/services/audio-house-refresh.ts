@@ -11,7 +11,7 @@ import {fireAndForgetAsyncJob} from "./cloud-job-dispatcher.js";
 async function refreshState(db: DrizzleDB | Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0], gameId: string) {
   const [game] = await db.select().from(schema.games).where(eq(schema.games.id, gameId));
   const [track] = await db.select().from(schema.gameAudioTracks).where(and(eq(schema.gameAudioTracks.gameId, gameId), eq(schema.gameAudioTracks.active, true)));
-  if (game?.gameKind !== "werewolf" || game.status !== "completed" || track?.status !== "ready") throw new AudioTrackConflict("House refresh requires a completed Werewolf game with a ready voice track");
+  if (game?.gameKind !== "werewolf" || game.status !== "completed" || track?.status !== "ready" || track.coverage !== "full") throw new AudioTrackConflict("House refresh requires a completed Werewolf game with a ready full voice track");
   const [pending] = await db.select().from(schema.gameAudioTracks).where(and(eq(schema.gameAudioTracks.predecessorId, track.id), inArray(schema.gameAudioTracks.status, ["queued", "running", "failed"])));
   if (pending) throw new AudioTrackConflict("A refresh already exists; inspect or retry that track");
   const source = await readAudioSource(db, gameId), voices = await readJson(track.voices);

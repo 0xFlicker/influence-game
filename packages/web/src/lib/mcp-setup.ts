@@ -22,6 +22,7 @@ export interface McpSetupClient {
   prompt?: string;
   /** Label shown above a paste-in prompt block (defaults to a generic label). */
   promptLabel?: string;
+  installUrl?: string;
   docsUrl?: string;
   authHint: string;
 }
@@ -115,6 +116,7 @@ export function buildMcpSetupClients(
     {
       id: "chatgpt",
       name: "ChatGPT",
+      installUrl: "https://chatgpt.com/plugins/plugin_asdk_app_6b04ffc4d3248191a60149f4ff0129e7",
       commands: [],
       steps: [
         "Open ChatGPT on the web. If your interface requires developer mode, enable it in Settings (look under Apps → Advanced settings or Security and login). Workspace access may require an administrator.",
@@ -125,7 +127,7 @@ export function buildMcpSetupClients(
         "Install or enable The House, then select it from the tools menu or @ mention it in a new chat. Ask it to list your agents before requesting changes.",
       ],
       docsUrl: "https://developers.openai.com/api/docs/guides/custom-mcp-server",
-      authHint: "This is a custom MCP connection; The House is not yet listed in the ChatGPT directory. Available settings depend on your account and workspace.",
+      authHint: "Available settings depend on your account and workspace.",
     },
     {
       id: "gemini",

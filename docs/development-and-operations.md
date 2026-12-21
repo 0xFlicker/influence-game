@@ -506,8 +506,6 @@ Options:
                    Catalog-backed provider/model selection, e.g. katana:grok-4-3
   --reasoning-policy low|medium|high|action-policy
                    Requested model reasoning policy for catalog or compatible model runs
-  --variant NAME   Variant: baseline, mingle, power-lobby,
-                   or power-lobby-mingle (default: baseline)
   --chatty         Print live formatted transcript output
   --house-summaries
                    Print concise House MC summaries live without chatty

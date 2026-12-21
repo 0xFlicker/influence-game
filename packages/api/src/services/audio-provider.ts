@@ -1,7 +1,11 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { compileGeminiAudioDelivery } from "@influence/engine/audio-delivery";
+import {
+  buildGeminiInteractionsSpeechPart,
+  compileGeminiAudioDelivery,
+} from "@influence/engine/audio-delivery";
+import { fetchWithGeminiAuth, isGeminiAuthConfigured } from "@influence/engine/aws-oidc-auth";
 import { GOOGLE_TTS_MODEL, type VoiceAssignment, type VoiceProvider } from "@influence/engine/voice-catalog";
 import type { AudioClipRecipe, AudioSourceLine } from "./audio-source.js";
 
@@ -95,12 +99,14 @@ export function resolveGeminiAttemptTier(
 export interface AudioProviderOptions {
   geminiServiceTier?: GeminiAudioServiceTier;
   fetchImpl?: typeof fetch;
+  onDispatchStart?: () => void;
 }
 export interface AudioProviderResult { bytes: Uint8Array; durationMs?: number; evidence: Record<string, unknown> }
 export type AudioProvider = (recipe: AudioClipRecipe, signal?: AbortSignal, options?: AudioProviderOptions) => Promise<AudioProviderResult>;
 export interface AudioProviderFailureOptions {
   retryAfterMs?: number;
   status?: number;
+  dispatched?: boolean;
 }
 export class InvalidAudioArtifactError extends Error {
   constructor(message: string) {
@@ -114,6 +120,7 @@ const LOCAL_IO_STDERR_RE = /no space left on device|disk quota exceeded|read-onl
 export class AudioProviderFailure extends Error {
   readonly retryAfterMs?: number;
   readonly status?: number;
+  readonly dispatched: boolean;
   constructor(
     message: string,
     readonly retryable: boolean,
@@ -123,6 +130,7 @@ export class AudioProviderFailure extends Error {
     super(message);
     this.retryAfterMs = options?.retryAfterMs;
     this.status = options?.status;
+    this.dispatched = options?.dispatched ?? true;
   }
 }
 
@@ -351,6 +359,7 @@ export const generateXaiAudio: AudioProvider = async (recipe, signal, options) =
     output_format: { codec: recipe.codec, sample_rate: recipe.sampleRate, bit_rate: recipe.bitRate } };
   let response: Response;
   try {
+    options?.onDispatchStart?.();
     response = await fetchImpl("https://api.x.ai/v1/tts", { method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
       body: JSON.stringify(request), signal: AbortSignal.any([AbortSignal.timeout(120_000), ...(signal ? [signal] : [])]) });
   } catch (error) {
@@ -376,20 +385,18 @@ export const generateXaiAudio: AudioProvider = async (recipe, signal, options) =
 };
 
 export const generateGeminiAudio: AudioProvider = async (recipe, signal, options) => {
-  const key = process.env.GEMINI_API_KEY?.trim();
-  if (!key) throw new AudioProviderFailure("GEMINI_API_KEY is unavailable", false, { provider: "google" });
+  if (!isGeminiAuthConfigured()) throw new AudioProviderFailure("GEMINI_API_KEY is unavailable", false, { provider: "google" });
   if (recipe.voice.provider !== "google") {
     throw new AudioProviderFailure("Gemini audio provider requires a Google voice assignment", false, { voice: recipe.voice });
   }
   const fetchImpl = options?.fetchImpl ?? fetch;
   const serviceTier: GeminiAudioServiceTier = options?.geminiServiceTier ?? "flex";
   const model = recipe.voice.model ?? GOOGLE_TTS_MODEL;
-  const compiled = compileGeminiAudioDelivery(recipe.synthesisText, recipe.context);
-  const contentPart: Record<string, unknown> = {
-    type: "text",
-    text: compiled.text,
-    ...(compiled.style ? { annotations: [{ type: "speech_metadata", style: compiled.style }] } : {}),
-  };
+  const compiledSource = recipe.direction?.vocalCuesText
+    ? (recipe.formalSpeechText ?? recipe.text)
+    : recipe.synthesisText;
+  const compiled = compileGeminiAudioDelivery(compiledSource, recipe.context, recipe.direction);
+  const contentPart = buildGeminiInteractionsSpeechPart(compiled);
   const request: Record<string, unknown> = {
     model,
     ...(serviceTier === "flex" ? { service_tier: "flex" } : {}),
@@ -400,19 +407,67 @@ export const generateGeminiAudio: AudioProvider = async (recipe, signal, options
     },
   };
   const timeoutMs = serviceTier === "flex" ? 240_000 : 120_000;
+  let dispatched = false;
+  let lastDispatchedStatus: number | null = null;
+  const dispatchFetch = (async (reqInput: Parameters<typeof fetch>[0], reqInit?: Parameters<typeof fetch>[1]) => {
+    signal?.throwIfAborted();
+    reqInit?.signal?.throwIfAborted();
+    if (!dispatched) {
+      dispatched = true;
+      options?.onDispatchStart?.();
+    }
+    lastDispatchedStatus = null;
+    const res = await fetchImpl(reqInput, reqInit);
+    lastDispatchedStatus = res.status;
+    return res;
+  }) as typeof fetch;
+
   let response: Response;
   try {
-    response = await fetchImpl(GOOGLE_INTERACTIONS_URL, {
-      method: "POST",
-      headers: {
-        "x-goog-api-key": key,
-        "Content-Type": "application/json",
-        "Api-Revision": GOOGLE_API_REVISION,
+    response = await fetchWithGeminiAuth(
+      GOOGLE_INTERACTIONS_URL,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Api-Revision": GOOGLE_API_REVISION,
+        },
+        body: JSON.stringify(request),
+        signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])]),
       },
-      body: JSON.stringify(request),
-      signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])]),
-    });
+      { baseFetch: dispatchFetch },
+    );
   } catch (error) {
+    if (!dispatched) {
+      if (signal?.aborted) throw error;
+      throw new AudioProviderFailure(
+        "Gemini audio authentication failed before dispatch",
+        true,
+        {
+          provider: "google",
+          model,
+          requestedServiceTier: serviceTier,
+          stage: "auth",
+          transport: error instanceof Error ? error.name : "unknown",
+        },
+        { dispatched: false },
+      );
+    }
+    if (lastDispatchedStatus === 401) {
+      throw new AudioProviderFailure(
+        "Gemini audio authentication refresh failed after HTTP 401",
+        false,
+        {
+          provider: "google",
+          model,
+          requestedServiceTier: serviceTier,
+          stage: "auth",
+          status: 401,
+          transport: error instanceof Error ? error.name : "unknown",
+        },
+        { status: 401, dispatched: false },
+      );
+    }
     throw new AudioProviderFailure(
       "Gemini audio response unavailable; inspect before retrying",
       false,
@@ -427,7 +482,13 @@ export const generateGeminiAudio: AudioProvider = async (recipe, signal, options
     status: response.status,
   };
   if (!response.ok) {
-    const bodyText = (await response.text()).slice(0, 8000);
+    let bodyText = "";
+    let bodyReadError: string | undefined;
+    try {
+      bodyText = (await response.text()).slice(0, 8000);
+    } catch (readErr) {
+      bodyReadError = readErr instanceof Error ? readErr.message : String(readErr);
+    }
     const retryAfterMs = response.status === 429 || response.status === 503
       ? parseRetryAfterMs(response, bodyText)
       : undefined;
@@ -435,8 +496,13 @@ export const generateGeminiAudio: AudioProvider = async (recipe, signal, options
     throw new AudioProviderFailure(
       detail ? `Gemini audio request failed (${response.status}): ${detail}` : `Gemini audio request failed (${response.status})`,
       response.status === 429 || response.status >= 500,
-      { ...baseEvidence, response: bodyText, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) },
-      { status: response.status, retryAfterMs },
+      {
+        ...baseEvidence,
+        response: bodyText,
+        ...(bodyReadError ? { bodyReadError } : {}),
+        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      },
+      { status: response.status, retryAfterMs, ...(response.status === 401 ? { dispatched: false } : {}) },
     );
   }
   let payload: unknown;
@@ -479,3 +545,7 @@ export const generateClipAudio: AudioProvider = async (recipe, signal, options) 
   }
   return generateXaiAudio(recipe, signal, options);
 };
+
+export function audioProviderReportsDispatch(provider: AudioProvider): boolean {
+  return provider === generateClipAudio || provider === generateGeminiAudio || provider === generateXaiAudio;
+}

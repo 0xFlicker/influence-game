@@ -24,6 +24,7 @@ export interface RuntimeConfig {
   VAPID_PUBLIC_KEY?: string;
   POSTHOG_PROJECT_TOKEN?: string;
   TURNSTILE_SITE_KEY?: string;
+  SEASON_ONE_SLUG?: string;
   PRIVY_APP_ID: string;
   CLERK_PUBLISHABLE_KEY: string;
   MANAGED_AUTH_MODE: ManagedAuthMode;
@@ -47,6 +48,7 @@ const hasLocalDefaults = !!process.env.NEXT_PUBLIC_PRIVY_APP_ID;
 const defaults: RuntimeConfig = {
   PUBLIC_MEDIA_DELIVERY: null,
   VAPID_PUBLIC_KEY: process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY ?? "",
+  SEASON_ONE_SLUG: process.env.NEXT_PUBLIC_SEASON_ONE_SLUG ?? "",
   PRIVY_APP_ID: process.env.NEXT_PUBLIC_PRIVY_APP_ID ?? "",
   CLERK_PUBLISHABLE_KEY: "",
   MANAGED_AUTH_MODE: "disabled",

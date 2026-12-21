@@ -9,6 +9,7 @@ import { and, eq, isNull, not, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { loadPayloads } from "./payload-storage.js";
 import { decodeContentSnapshot } from "./agent-content-submissions.js";
+import { isReservedAgentProfileName } from "./agent-profile-names.js";
 import {
   ExpandedWaitingGameSetError,
   describeAgentMutationReceipt,
@@ -27,6 +28,10 @@ import { SCREENING_POLICY_VERSION } from "./agent-screening-policy.js";
 import { normalizeModelPreference } from "@influence/engine/game-model-routing";
 import { currentPublishedModelPreference } from "./model-lifecycle-settings.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
+import {
+  deriveTransparentAvatarForAcceptedProfile,
+  refreshWaitingGamesForAgents,
+} from "./transparent-avatar-derivation.js";
 
 /** A completed assessment may publish only its current untouched submission. */
 export async function publishScreenedAgent(db: DrizzleDB, revisionId: string) {
@@ -176,6 +181,29 @@ async function publishScreenedAgentOnce(db: DrizzleDB, revisionId: string) {
       ancestor = parent.parent;
     }
     const content = decodeContentSnapshot(revision.snapshot, profile);
+    if (isReservedAgentProfileName(content.name)) {
+      await tx
+        .update(schema.agentModerationReviews)
+        .set({ status: "superseded", version: review.version + 1 })
+        .where(eq(schema.agentModerationReviews.id, review.id));
+      await tx
+        .delete(schema.moderationClaims)
+        .where(eq(schema.moderationClaims.reviewId, review.id));
+      if (profile.contentRevisionId !== revisionId) {
+        await tx
+          .update(schema.agentScreenings)
+          .set({ failureCode: "publication_reserved_name" })
+          .where(eq(schema.agentScreenings.id, screening.id));
+      }
+      await tx
+        .update(schema.agentProfiles)
+        .set({
+          moderationVersion: profile.moderationVersion + 1,
+          updatedAt: new Date().toISOString(),
+        })
+        .where(eq(schema.agentProfiles.id, profile.id));
+      return;
+    }
     const [conflict] = await tx
       .select({ id: schema.agentProfiles.id })
       .from(schema.agentProfiles)
@@ -321,11 +349,18 @@ async function publishScreenedAgentOnce(db: DrizzleDB, revisionId: string) {
   });
   if (resolvedReviewId) abortActiveOwnerLearningReview(resolvedReviewId);
   if (result) {
+    const derivedPortrait = await deriveTransparentAvatarForAcceptedProfile(
+      db,
+      result.profile.id,
+    );
     await refreshPublicProjectionsBestEffort(db, {
       kind: "agent_profile_updated",
       agentId: result.profile.id,
       ownerUserId: result.profile.userId,
     });
+    if (derivedPortrait) {
+      await refreshWaitingGamesForAgents(db, [result.profile.id]);
+    }
   }
   return result;
 }
