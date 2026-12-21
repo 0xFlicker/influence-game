@@ -824,15 +824,19 @@ test("extractCreationDraftSummary ignores unsent input-only drafts with zero gen
     scope: "create:manage:none",
   });
 
-  // F-003: findLatestRemoteCreationDraft skips a newer legacy input-only scope and returns the older generated draft
+  // F-003: findLatestRemoteCreationDraft skips arbitrarily many newer legacy input-only scopes and returns the older generated draft
   const { findLatestRemoteCreationDraft } = await import("../components/campaigns/season-one-entry");
   const found = await findLatestRemoteCreationDraft(
     [
-      { scope: "create:manage:none", updatedAt: "2026-12-21T10:00:00Z" },
+      { scope: "create:manage:none", updatedAt: "2026-12-21T15:00:00Z" },
+      { scope: "create:join_game:g1", updatedAt: "2026-12-21T14:00:00Z" },
+      { scope: "create:join_game:g2", updatedAt: "2026-12-21T13:00:00Z" },
+      { scope: "create:join_game:g3", updatedAt: "2026-12-21T12:00:00Z" },
+      { scope: "create:join_game:g4", updatedAt: "2026-12-21T11:00:00Z" },
       { scope: "create:daily_free:s1", updatedAt: "2026-12-20T10:00:00Z" },
     ],
     async (scope) => {
-      if (scope === "create:manage:none") {
+      if (scope !== "create:daily_free:s1") {
         return {
           version: "v2",
           document: {

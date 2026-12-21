@@ -1211,6 +1211,8 @@ export function AgentForm({
     setDiscarding(true);
     generationEpoch.current++;
     referenceEpoch.current++;
+    setProfileGenerating(false);
+    setVisualPrepassStatus((status) => (status === "running" ? "idle" : status));
     try {
       await deleteRemoteDraft();
       await discardArtwork();
@@ -1733,10 +1735,16 @@ export function AgentForm({
     }
   }
 
-  function runVisualDesignPrepass(input: {
-    creationTraitIds: AgentCreationTraitId[];
-    visualNote: string;
-  }): Promise<{ ok: true; visualDesign: string } | { ok: false; cause: unknown }> {
+  function runVisualDesignPrepass(
+    input: {
+      creationTraitIds: AgentCreationTraitId[];
+      visualNote: string;
+    },
+    epoch: number,
+  ): Promise<
+    | { ok: true; visualDesign: string }
+    | { ok: false; cause: unknown; stale?: boolean }
+  > {
     setVisualPrepassStatus("running");
     setVisualPrepassError(null);
     return generateAnonymousVisualDesign({
@@ -1755,11 +1763,25 @@ export function AgentForm({
       ...(input.visualNote.trim() ? { visualNote: input.visualNote.trim() } : {}),
     })
       .then((res) => {
+        if (
+          !formMountedRef.current ||
+          discardInFlight.current ||
+          epoch !== generationEpoch.current
+        ) {
+          return { ok: false as const, cause: null, stale: true };
+        }
         setVisualDesign(res.visualDesign);
         setVisualPrepassStatus("ready");
         return { ok: true as const, visualDesign: res.visualDesign };
       })
       .catch((cause: unknown) => {
+        if (
+          !formMountedRef.current ||
+          discardInFlight.current ||
+          epoch !== generationEpoch.current
+        ) {
+          return { ok: false as const, cause: null, stale: true };
+        }
         setVisualPrepassStatus("error");
         setVisualPrepassError(
           cause instanceof Error && cause.message
@@ -1776,6 +1798,7 @@ export function AgentForm({
     precomputedVisualDesign?: string;
   }) {
     if (!formMountedRef.current || discardInFlight.current) return;
+    const epoch = ++generationEpoch.current;
     const savedInput = {
       creationTraitIds: [...input.creationTraitIds],
       visualNote: input.visualNote,
@@ -1839,7 +1862,7 @@ export function AgentForm({
     }
 
     pendingVisualInputsRef.current = savedInput;
-    const prepassRun = runVisualDesignPrepass(savedInput);
+    const prepassRun = runVisualDesignPrepass(savedInput, epoch);
     const prepassPromise = prepassRun.then((result) =>
       result.ok ? result.visualDesign : null,
     );
@@ -1894,6 +1917,14 @@ export function AgentForm({
     }
 
     const outcome = await prepassRun;
+    if (
+      !formMountedRef.current ||
+      discardInFlight.current ||
+      epoch !== generationEpoch.current ||
+      (!outcome.ok && outcome.stale)
+    ) {
+      return;
+    }
     if (!outcome.ok || !outcome.visualDesign.trim()) {
       // Keep the user's selected visual ingredients and note intact so they can retry
       // rather than burning an image generation with a stale visual brief.
@@ -1950,8 +1981,17 @@ export function AgentForm({
         let retryCause: unknown = null;
         if (!resolvedDesign?.trim() && savedInputs) {
           // Retry once now that the user is authenticated, preserving their Act II tags & note.
-          const retryOutcome = await runVisualDesignPrepass(savedInputs);
-          if (!active) return;
+          const retryEpoch = ++generationEpoch.current;
+          const retryOutcome = await runVisualDesignPrepass(savedInputs, retryEpoch);
+          if (
+            !active ||
+            !formMountedRef.current ||
+            discardInFlight.current ||
+            retryEpoch !== generationEpoch.current ||
+            (!retryOutcome.ok && retryOutcome.stale)
+          ) {
+            return;
+          }
           if (retryOutcome.ok && retryOutcome.visualDesign.trim()) {
             resolvedDesign = retryOutcome.visualDesign.trim();
           } else if (!retryOutcome.ok) {
@@ -2455,6 +2495,8 @@ export function AgentForm({
     setDiscarding(true);
     generationEpoch.current++;
     referenceEpoch.current++;
+    setProfileGenerating(false);
+    setVisualPrepassStatus((status) => (status === "running" ? "idle" : status));
     try {
       await deleteRemoteDraft();
       await discardArtwork();

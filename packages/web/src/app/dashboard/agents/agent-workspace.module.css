@@ -1344,6 +1344,10 @@
   min-height: 0;
   overflow: visible;
 }
+.workspace[data-streamlined-create="true"] .content :global(.agent-creation-stage) {
+  min-height: 220px;
+  overflow-y: auto;
+}
 .workspace[data-streamlined-create="true"] .content :global(.agent-creation-visual-filled) {
   max-height: clamp(120px, 34%, 280px);
   overflow-y: auto;
