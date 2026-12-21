@@ -264,6 +264,7 @@ function GameWorkspace({ game, review }: { game: ProductionLibraryGame; review?:
     panel: null,
     dismissedParam: null,
   });
+  const [dismissedStudioPanel, setDismissedStudioPanel] = useState<GamePanel | null>(null);
   const [navigation, setNavigation] = useState(false);
   const sourceGeneration = useRef(0);
 
@@ -286,6 +287,7 @@ function GameWorkspace({ game, review }: { game: ProductionLibraryGame; review?:
     query.delete("scene");
     query.delete("version");
     query.delete("thinking");
+    if (dismissedStudioPanel && dismissedStudioPanel === requestedGamePanel) query.delete("panel");
     router.replace(`/admin/production/games/${encodeURIComponent(game.id)}?${query}`);
   }
 
@@ -346,12 +348,6 @@ function GameWorkspace({ game, review }: { game: ProductionLibraryGame; review?:
       : null);
   const setGamePanel = (next: GamePanel | null) => {
     setGamePanelState({ panel: next, dismissedParam: requestedGamePanel });
-    if (next === null && params.has("panel")) {
-      const query = new URLSearchParams(params);
-      query.delete("panel");
-      const suffix = query.toString();
-      router.replace(`/admin/production/games/${encodeURIComponent(game.id)}${suffix ? `?${suffix}` : ""}`, { scroll: false });
-    }
   };
   const gameActions = (
     <>
@@ -435,6 +431,8 @@ function GameWorkspace({ game, review }: { game: ProductionLibraryGame; review?:
           audienceSwitch={audienceSwitch}
           gameContent={gameContent}
           scopeControls={scopeControls}
+          dismissedPanel={dismissedStudioPanel}
+          onDismissPanel={setDismissedStudioPanel}
         />
       )}
       {(!editorial || blocked) && (
@@ -513,6 +511,8 @@ function MomentWorkspace({
   audienceSwitch,
   scopeControls,
   gameContent,
+  dismissedPanel,
+  onDismissPanel,
 }: {
   review?: ProductionReview;
   game: ProductionLibraryGame;
@@ -523,6 +523,8 @@ function MomentWorkspace({
   audienceSwitch: ReactNode;
   scopeControls: ReactNode;
   gameContent: GamePanelContent;
+  dismissedPanel: GamePanel | null;
+  onDismissPanel: (panel: GamePanel | null) => void;
 }) {
   const params = useSearchParams();
   const router = useRouter();
@@ -585,23 +587,15 @@ function MomentWorkspace({
     requestedPanelParam && gamePanels.some((key) => key === requestedPanelParam)
       ? (requestedPanelParam as GamePanel)
       : null;
-  const [opsSectionState, setOpsSectionState] = useState<{ section: OpsSection | null; dismissedParam: GamePanel | null }>({
-    section: null,
-    dismissedParam: null,
-  });
+  const [explicitOpsSection, setExplicitOpsSection] = useState<OpsSection | null>(null);
   const opsSection =
-    opsSectionState.section ??
-    (requestedGamePanel && opsSectionState.dismissedParam !== requestedGamePanel && gameContent[requestedGamePanel]
+    explicitOpsSection ??
+    (requestedGamePanel && dismissedPanel !== requestedGamePanel && gameContent[requestedGamePanel]
       ? requestedGamePanel
       : null);
   const setOpsSection = (next: OpsSection | null) => {
-    setOpsSectionState({ section: next, dismissedParam: requestedGamePanel });
-    if (next === null && params.has("panel")) {
-      const query = new URLSearchParams(params);
-      query.delete("panel");
-      const suffix = query.toString();
-      router.replace(`/admin/production/games/${encodeURIComponent(game.id)}${suffix ? `?${suffix}` : ""}`, { scroll: false });
-    }
+    setExplicitOpsSection(next);
+    if (requestedGamePanel) onDismissPanel(requestedGamePanel);
   };
   const [taskDrawerOpen, setTaskDrawerOpen] = useState(false);
   const [taskDrawerWarning, setTaskDrawerWarning] = useState<string | null>(null);

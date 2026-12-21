@@ -46,13 +46,21 @@ function formatCombinedMicrousd(row: { actualCostMicrousd?: number | null; estim
 }
 
 export function adminCostMetricSummary(
-  detail: Pick<AdminGameCostDetail, "callCount" | "unpricedCallCount" | "actualCostMicrousd" | "estimatedCostMicrousd" | "costSourceCounts" | "totalTokens" | "pricing">,
+  detail: Pick<AdminGameCostDetail, "callCount" | "unpricedCallCount" | "actualCostMicrousd" | "estimatedCostMicrousd" | "totalCostMicrousd" | "costSource" | "costSourceCounts" | "totalTokens" | "pricing">,
 ): {
   totalValue: string;
   totalSub: string;
   actualValue: string;
   actualSub: string;
 } {
+  if (detail.callCount === 0 && detail.costSource === "legacy_token_usage" && (detail.totalCostMicrousd ?? 0) > 0) {
+    return {
+      totalValue: `~${formatMicrousd(detail.totalCostMicrousd)}`,
+      totalSub: "legacy estimate",
+      actualValue: "Not reported",
+      actualSub: "none reported",
+    };
+  }
   const actualRecorded = hasRecordedActual(detail);
   const estimateRecorded = hasRecordedEstimate(detail);
   const priced = hasAnyPricedCalls(detail);
@@ -88,6 +96,13 @@ export function adminCostMetricSummary(
 }
 
 function primaryCost(summary?: AdminGameCostSummary | null): { label: string; tone: string; title: string } {
+  if (summary && summary.callCount === 0 && summary.costSource === "legacy_token_usage" && (summary.totalCostMicrousd ?? 0) > 0) {
+    return {
+      label: `~${formatMicrousd(summary.totalCostMicrousd)}`,
+      tone: "border-sky-700/50 bg-sky-950/30 text-sky-200",
+      title: "Legacy estimated cost from terminal token usage.",
+    };
+  }
   if (!summary || summary.callCount === 0) {
     return {
       label: "No calls",

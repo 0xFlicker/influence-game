@@ -39,6 +39,7 @@ export type Row = {
   productionCost?: WerewolfProductionCostRow | null;
   houseCuts?: WerewolfHouseCutsRow | null;
   trailer?: WerewolfTrailerRow | null;
+  visualRecoveryEligible?: boolean;
   production: { active: number; failed: number };
 };
 export type Detail = { id: string; slug: string; status: string; visualPaused?: boolean; providerSuspended?: boolean; hidden: boolean; createdAt: string; endedAt: string | null; snapshot: Pick<WerewolfView, "rulesVersion" | "day" | "phase" | "cursor" | "players" | "outcome">; capabilities: { stop: boolean; visibility: boolean; production: boolean } };
@@ -160,7 +161,7 @@ export function GameList() {
   const { hasPermission, roles } = usePermissions();
   const canManageHouseCuts = hasProducerRole(roles);
   const canReadTrailer = hasPermission("view_admin") || hasPermission("manage_roles");
-  const canOpenVisualRecovery = roles.includes("producer") || roles.includes("sysop");
+  const canOpenVisualRecovery = roles.includes("producer");
   const query = params.get("q") ?? "", filter = params.get("status") ?? "all", visibility = params.get("visibility") ?? "visible", sort = params.get("sort") === "most_watched" ? "most_watched" : "recent";
   const apiParams = new URLSearchParams();
   if (sort === "most_watched") apiParams.set("sort", "most_watched");
@@ -236,7 +237,7 @@ export function GameList() {
               )
             )}
             {game.production.failed > 0 ? (
-              canOpenVisualRecovery && game.status !== "waiting" ? (
+              canOpenVisualRecovery && game.visualRecoveryEligible ? (
                 <Link className={styles.statusLink} data-tone="failed" href={`/admin/production/games/${game.id}?panel=recovery`}>
                   <strong>Visual jobs</strong>
                   <span>{game.production.failed} need attention</span>
@@ -248,7 +249,7 @@ export function GameList() {
                 </div>
               )
             ) : game.production.active > 0 ? (
-              canOpenVisualRecovery && game.status !== "waiting" ? (
+              canOpenVisualRecovery && game.visualRecoveryEligible ? (
                 <Link className={styles.statusLink} data-tone="active" href={`/admin/production/games/${game.id}?panel=recovery`}>
                   <strong>Visual jobs</strong>
                   <span>{game.production.active} active</span>

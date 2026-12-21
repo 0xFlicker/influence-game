@@ -70,6 +70,12 @@ test("AdminCostPill combines actual and estimated spend instead of dropping esti
     .toEqual({ totalValue: "$0.00", totalSub: "actual/reconciled", actualValue: "$0.00", actualSub: "actual/reconciled" });
   expect(adminCostMetricSummary({ ...empty, callCount: 2, unpricedCallCount: 1, costSourceCounts: { provider_actual: 1, unavailable: 1 } }))
     .toEqual({ totalValue: "$0.00", totalSub: "actual/reconciled · 1 unpriced", actualValue: "$0.00", actualSub: "actual/reconciled" });
+  expect(adminCostMetricSummary({ ...empty, callCount: 0, costSource: "legacy_token_usage", totalCostMicrousd: 12_500 }))
+    .toEqual({ totalValue: "~$0.0125", totalSub: "legacy estimate", actualValue: "Not reported", actualSub: "none reported" });
+
+  const legacyPill = pillHtml({ callCount: 0, costSource: "legacy_token_usage", totalCostMicrousd: 12_500 });
+  expect(legacyPill).toContain("~$0.0125");
+  expect(legacyPill).toContain("Legacy estimated cost");
 });
 
 test("Werewolf list cost, house cuts, and trailer summaries combine actual + estimated and report status", () => {

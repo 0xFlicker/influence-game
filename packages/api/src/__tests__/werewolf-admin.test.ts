@@ -486,12 +486,14 @@ test("Werewolf admin listing includes house cuts, trailer status, and production
     houseCuts: { ready: 1, failed: 1, pending: 0, missing: 0, total: 2, audiences: { mystery: "ready", omniscient: "failed" } },
     trailer: { status: "rendering", hasReady: true, renderVersion: 2, currentReadyRenderVersion: 1, failureCategory: null },
     productionCost: { knownCostMicrousd: 40_000, attemptCount: 2, unpricedAttempts: 1 },
+    visualRecoveryEligible: true,
   });
   expect(runningRow).toMatchObject({
     id: running.id,
     houseCuts: null,
     trailer: null,
     productionCost: { knownCostMicrousd: 0, attemptCount: 0, unpricedAttempts: 0 },
+    visualRecoveryEligible: false,
   });
 
   // Producer-only and sysop-only sessions without view_admin/manage_roles do not receive trailer diagnostics.

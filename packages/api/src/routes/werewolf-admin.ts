@@ -168,9 +168,17 @@ export function createWerewolfAdminRoutes(db: DrizzleDB) {
         failureCategory: trailerRow?.failureCategory ?? null,
       } : null;
       const productionCost = productionCostByGameId.get(game.id) ?? { knownCostMicrousd: 0, attemptCount: 0, unpricedAttempts: 0 };
+      let visualRecoveryEligible = game.status === "completed";
+      if (!visualRecoveryEligible && game.status === "suspended") {
+        try {
+          visualRecoveryEligible = Boolean(werewolfVisualPause(JSON.parse(game.config)));
+        } catch {
+          visualRecoveryEligible = false;
+        }
+      }
       return { id: game.id, slug: game.slug, status: game.status, createdAt: game.createdAt, playerCount: game.maxPlayers, joinedPlayers: game.status === "waiting" ? joined.get(game.id) ?? 0 : game.maxPlayers, hidden: Boolean(game.hiddenAt), progress, error,
         viewCount: watch?.viewCount ?? 0,
-        cost: costs.get(game.id) ?? null, productionCost, houseCuts, trailer,
+        cost: costs.get(game.id) ?? null, productionCost, houseCuts, trailer, visualRecoveryEligible,
         production: { active: jobs.filter(j => j.gameId === game.id && ["queued", "rendering", "verifying"].includes(j.status)).length,
           failed: jobs.filter(j => j.gameId === game.id && j.status === "failed").length } };
     }));

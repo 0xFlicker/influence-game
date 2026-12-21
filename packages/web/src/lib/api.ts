@@ -1238,6 +1238,9 @@ export interface AdminGameCostSummary {
   totalTokens: number;
   actualCostMicrousd: number;
   estimatedCostMicrousd: number;
+  totalCostMicrousd?: number;
+  totalCostUsd?: number;
+  costSource?: string;
   costCurrency: string;
   costSourceCounts: Record<string, number>;
   captureSourceCounts: Record<string, number>;
