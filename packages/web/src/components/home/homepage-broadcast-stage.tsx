@@ -510,14 +510,20 @@ export function HomepageBroadcastStage({
       const isFallbackAvatar = Boolean(
         hasDistinctCutout && displayedSrc && displayedSrc === activeActor.avatarUrl,
       );
+      const isAvatarOnly = Boolean(
+        !hasDistinctCutout
+        && displayedSrc
+        && activeActor.avatarUrl
+        && displayedSrc === activeActor.avatarUrl
+        && !activeActor.headRectangle,
+      );
       const isDisplayingCutout = Boolean(
         !isFallbackAvatar
+        && !isAvatarOnly
         && displayedSrc
         && activeActor.cutoutUrl
-        && displayedSrc === activeActor.cutoutUrl
-        && (hasDistinctCutout || Boolean(activeActor.headRectangle)),
+        && displayedSrc === activeActor.cutoutUrl,
       );
-      const isFullBody = isDisplayingCutout ? true : isFallbackAvatar ? false : aspect < 0.85;
 
       const boxW = actorW;
       const boxH = actorH * ACTOR_IMG_HEIGHT_RATIO;
@@ -527,9 +533,7 @@ export function HomepageBroadcastStage({
 
       const head = isDisplayingCutout
         ? (activeActor.headRectangle ?? DEFAULT_CUTOUT_HEAD)
-        : isFullBody
-          ? DEFAULT_CUTOUT_HEAD
-          : DEFAULT_AVATAR_HEAD;
+        : DEFAULT_AVATAR_HEAD;
 
       const actorCenterX = castRect.left + (spotX / 100) * castRect.width;
       const localHeadOffsetX = imgLeft + (head.x + head.width / 2) * renderedW - boxW / 2;
@@ -548,13 +552,23 @@ export function HomepageBroadcastStage({
         Math.min(165, renderedW * 0.44),
       );
 
-      setMeasuredHead({
+      const next: MeasuredHeadAnchor = {
         headX: headScreenX - anchorRect.left,
         headY: headScreenY - anchorRect.top,
         headRadius,
         anchorWidth: anchorRect.width,
         anchorHeight: anchorRect.height,
-      });
+      };
+      setMeasuredHead((prev) =>
+        prev
+        && Math.abs(prev.headX - next.headX) < 0.5
+        && Math.abs(prev.headY - next.headY) < 0.5
+        && Math.abs(prev.headRadius - next.headRadius) < 0.5
+        && Math.abs(prev.anchorWidth - next.anchorWidth) < 0.5
+        && Math.abs(prev.anchorHeight - next.anchorHeight) < 0.5
+          ? prev
+          : next,
+      );
     };
 
     measure();
@@ -562,27 +576,36 @@ export function HomepageBroadcastStage({
     const observer = new ResizeObserver(measure);
     if (castLayerRef.current) observer.observe(castLayerRef.current);
     if (bubbleAnchorRef.current) observer.observe(bubbleAnchorRef.current);
+    if (activeActorElRef.current) observer.observe(activeActorElRef.current);
     return () => observer.disconnect();
   }, [activeActor, activeActorDims, activeScene, compactViewport, spotX]);
 
-  // Pick the side with the most horizontal clearance from the speaker's head/ears; fall back to top when cramped.
+  // Pick the side with the most horizontal clearance from the speaker's head/ears.
+  // Use the beat's widest required gap (thinking if present) for the beside-vs-top decision
+  // so cramped desktop actors never jump height between thinking and speaking (F-028).
   const desktopBubbleBox = useMemo(() => {
     if (compactViewport || !measuredHead) return null;
     const margin = 12;
+    const beatNeedsTopCheckGap = activeBeat?.thinking ? 80 : 26;
+    const worstRoomRight =
+      measuredHead.anchorWidth - (measuredHead.headX + measuredHead.headRadius + beatNeedsTopCheckGap) - margin;
+    const worstRoomLeft =
+      measuredHead.headX - measuredHead.headRadius - beatNeedsTopCheckGap - margin;
+    if (Math.max(worstRoomRight, worstRoomLeft) < MIN_BESIDE_BUBBLE_WIDTH) {
+      return null;
+    }
     const gap = effectiveSubPhase === "thinking" ? 80 : 26;
     const rightStart = measuredHead.headX + measuredHead.headRadius + gap;
     const leftEnd = measuredHead.headX - measuredHead.headRadius - gap;
     const roomRight = measuredHead.anchorWidth - rightStart - margin;
     const roomLeft = leftEnd - margin;
-    if (Math.max(roomRight, roomLeft) < MIN_BESIDE_BUBBLE_WIDTH) {
-      return null;
-    }
     const side: "left" | "right" = roomRight >= roomLeft ? "right" : "left";
     const availableRoom = side === "right" ? roomRight : roomLeft;
     const width = Math.min(420, Math.max(MIN_BESIDE_BUBBLE_WIDTH, Math.floor(availableRoom)));
     const left = side === "right" ? rightStart : leftEnd - width;
     const top = clamp(measuredHead.headY - 56, 8, Math.max(8, measuredHead.anchorHeight - 176));
-    const tailTop = clamp(measuredHead.headY - top - 8, 22, 118);
+    // HouseSpeechFrame uses a 2px border + 16px diamond caret (center at top + 2 + tailTop + 8 = top + tailTop + 10).
+    const tailTop = clamp(measuredHead.headY - top - 10, 20, 116);
     const thoughtCircles =
       effectiveSubPhase === "thinking"
         ? thoughtTail(
@@ -598,7 +621,7 @@ export function HomepageBroadcastStage({
           )
         : [];
     return { side, left, top, width, tailTop, thoughtCircles };
-  }, [compactViewport, effectiveSubPhase, measuredHead]);
+  }, [activeBeat?.thinking, compactViewport, effectiveSubPhase, measuredHead]);
 
   const bubbleSide: "left" | "right" | "top" = compactViewport
     ? "top"

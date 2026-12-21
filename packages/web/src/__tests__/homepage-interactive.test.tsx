@@ -429,37 +429,53 @@ describe("HomepageBroadcastStage", () => {
       return { bubbleAnchor };
     };
 
-    // 1. Wide cutout (aspect > 1.0) still honors its approved headRectangle (F-029)
+    // Independent expected headY calculator matching CSS active transform (scale 1.13, translateY -4, origin 20% of 568)
+    const expectedHeadY = (renderedH: number, rectY: number, rectH: number, actorH = 568) => {
+      const localHeadY = (rectY + rectH / 2) * renderedH;
+      const originY = 710 - actorH + 0.2 * actorH;
+      const screenY = originY + (localHeadY - 0.2 * actorH) * 1.13 - 4;
+      return screenY - 86;
+    };
+
+    // 1. Wide cutout (1200x1000 -> rendered 420x350) honors its approved headRectangle (F-029, F-032)
     const viewHigh = render(<HomepageBroadcastStage initialScenes={makeSceneWithRect({ x: 0.4, y: 0.05, width: 0.2, height: 0.14 })} />);
     const { bubbleAnchor: anchorHigh } = attachGeometry(viewHigh.container);
     const imgHigh = viewHigh.getByAltText("Claudia") as HTMLImageElement;
     Object.defineProperty(imgHigh, "naturalWidth", { configurable: true, value: 1200 });
     Object.defineProperty(imgHigh, "naturalHeight", { configurable: true, value: 1000 });
     fireEvent.load(imgHigh);
+    const expectedHighY = expectedHeadY(350, 0.05, 0.14);
     const highDots = Array.from(anchorHigh.querySelectorAll("[data-thought-tail]")) as HTMLElement[];
     expect(highDots.length).toBeGreaterThanOrEqual(2);
     const highDotCenterY = Number.parseFloat(highDots[0]!.style.top) + Number.parseFloat(highDots[0]!.style.height) / 2;
+    expect(Math.abs(highDotCenterY - expectedHighY)).toBeLessThan(2);
+
+    fireEvent.click(viewHigh.getByRole("button", { name: "Next moment" }));
+    const highSlot = anchorHigh.querySelector('[data-side="right"]') as HTMLElement;
+    const highTail = anchorHigh.querySelector("[data-speech-tail]") as HTMLElement;
+    const highCaretCenterY = Number.parseFloat(highSlot.style.top) + 2 + Number.parseFloat(highTail.style.top) + 8;
+    expect(Math.abs(highCaretCenterY - expectedHighY)).toBeLessThan(2);
     viewHigh.unmount();
 
-    // 2. Lower headRectangle shifts both thought-tail dots and actual [data-speech-tail] center downward (F-032)
+    // 2. Lower headRectangle shifts both thought-tail dots and [data-speech-tail] center to the independent expected headY (F-032)
     const viewLow = render(<HomepageBroadcastStage initialScenes={makeSceneWithRect({ x: 0.4, y: 0.22, width: 0.2, height: 0.14 })} />);
     const { bubbleAnchor: anchorLow } = attachGeometry(viewLow.container);
     const imgLow = viewLow.getByAltText("Claudia") as HTMLImageElement;
     Object.defineProperty(imgLow, "naturalWidth", { configurable: true, value: 1200 });
     Object.defineProperty(imgLow, "naturalHeight", { configurable: true, value: 1000 });
     fireEvent.load(imgLow);
+    const expectedLowY = expectedHeadY(350, 0.22, 0.14);
     const lowDots = Array.from(anchorLow.querySelectorAll("[data-thought-tail]")) as HTMLElement[];
     expect(lowDots.length).toBeGreaterThanOrEqual(2);
     const lowDotCenterY = Number.parseFloat(lowDots[0]!.style.top) + Number.parseFloat(lowDots[0]!.style.height) / 2;
-    expect(lowDotCenterY - highDotCenterY).toBeGreaterThan(55);
+    expect(Math.abs(lowDotCenterY - expectedLowY)).toBeLessThan(2);
 
-    // Speech caret [data-speech-tail] center matches measured head center within 2px
     fireEvent.click(viewLow.getByRole("button", { name: "Next moment" }));
     const slot = anchorLow.querySelector('[data-side="right"]') as HTMLElement;
     const tailEl = anchorLow.querySelector("[data-speech-tail]") as HTMLElement;
     expect(tailEl).toBeTruthy();
-    const caretCenterY = Number.parseFloat(slot.style.top) + Number.parseFloat(tailEl.style.top) + 8;
-    expect(Math.abs(caretCenterY - lowDotCenterY)).toBeLessThan(2);
+    const caretCenterY = Number.parseFloat(slot.style.top) + 2 + Number.parseFloat(tailEl.style.top) + 8;
+    expect(Math.abs(caretCenterY - expectedLowY)).toBeLessThan(2);
 
     // 3. Fallback to narrow avatar after cutout error ignores failed cutout's headRectangle (F-029)
     fireEvent.error(imgLow);
@@ -467,42 +483,112 @@ describe("HomepageBroadcastStage", () => {
     Object.defineProperty(fallbackAvatar, "naturalWidth", { configurable: true, value: 600 });
     Object.defineProperty(fallbackAvatar, "naturalHeight", { configurable: true, value: 900 });
     fireEvent.load(fallbackAvatar);
+    const expectedAvatarY = expectedHeadY(630, 0.22, 0.44);
     const avatarSlot = anchorLow.querySelector('[data-side="right"]') as HTMLElement;
     const avatarTail = anchorLow.querySelector("[data-speech-tail]") as HTMLElement;
-    const avatarCaretCenterY = Number.parseFloat(avatarSlot.style.top) + Number.parseFloat(avatarTail.style.top) + 8;
-    expect(avatarCaretCenterY).toBeGreaterThan(caretCenterY + 60);
+    const avatarCaretCenterY = Number.parseFloat(avatarSlot.style.top) + 2 + Number.parseFloat(avatarTail.style.top) + 8;
+    expect(Math.abs(avatarCaretCenterY - expectedAvatarY)).toBeLessThan(2);
     viewLow.unmount();
 
-    // 4. Cramped desktop (~730px) with centered speaker sets data-bubble-top="true" to reserve vertical headroom (F-028)
-    const threeCastCentered: PublicHomepageScenesSnapshot = {
-      ...SAMPLE_SCENES,
-      influence: [
-        {
-          ...SAMPLE_SCENES.influence[0]!,
-          actors: [
-            SAMPLE_SCENES.influence[0]!.actors[1]!,
-            SAMPLE_SCENES.influence[0]!.actors[0]!,
-            { playerId: "p3", name: "Iris", avatarUrl: "/avatars/iris.png", cutoutUrl: "/avatars/iris.png", personaKey: "iris" },
-          ],
-        },
-      ],
-    };
-    const viewCramped = render(<HomepageBroadcastStage initialScenes={threeCastCentered} />);
-    const crampedCast = viewCramped.container.querySelector("[data-cast-layer]") as HTMLDivElement;
-    const crampedAnchor = viewCramped.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
-    const crampedActor = viewCramped.container.querySelector('[data-active="true"]') as HTMLDivElement;
-    crampedCast.getBoundingClientRect = () =>
-      ({ left: 0, top: 64, width: 730, height: 646, right: 730, bottom: 710, x: 0, y: 64, toJSON: () => ({}) }) as DOMRect;
-    crampedAnchor.getBoundingClientRect = () =>
-      ({ left: 20, top: 86, width: 690, height: 474, right: 710, bottom: 560, x: 20, y: 86, toJSON: () => ({}) }) as DOMRect;
-    Object.defineProperty(crampedActor, "offsetWidth", { configurable: true, value: 280 });
-    Object.defineProperty(crampedActor, "offsetHeight", { configurable: true, value: 568 });
-    const crampedImg = viewCramped.getByAltText("Claudia") as HTMLImageElement;
-    Object.defineProperty(crampedImg, "naturalWidth", { configurable: true, value: 800 });
-    Object.defineProperty(crampedImg, "naturalHeight", { configurable: true, value: 1400 });
-    fireEvent.load(crampedImg);
-    expect(viewCramped.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
-    expect(crampedAnchor.querySelector('[data-side="top"]')).toBeTruthy();
+    // 4. Narrow avatar-only actors (identical cutoutUrl === avatarUrl AND cutoutUrl: null) use portrait geometry (F-029)
+    for (const cutoutUrl of ["/avatars/narrow.png", null]) {
+      const avatarOnlySnap: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            actors: [
+              { playerId: "p1", name: "Claudia", avatarUrl: "/avatars/narrow.png", cutoutUrl, personaKey: "claudia", headRectangle: null },
+              SAMPLE_SCENES.influence[0]!.actors[1]!,
+            ],
+          },
+        ],
+      };
+      const viewAv = render(<HomepageBroadcastStage initialScenes={avatarOnlySnap} />);
+      const { bubbleAnchor: avAnchor } = attachGeometry(viewAv.container);
+      const avImg = viewAv.getByAltText("Claudia") as HTMLImageElement;
+      Object.defineProperty(avImg, "naturalWidth", { configurable: true, value: 600 });
+      Object.defineProperty(avImg, "naturalHeight", { configurable: true, value: 900 });
+      fireEvent.load(avImg);
+      fireEvent.click(viewAv.getByRole("button", { name: "Next moment" }));
+      const avSlot = avAnchor.querySelector('[data-side="right"]') as HTMLElement;
+      const avTail = avAnchor.querySelector("[data-speech-tail]") as HTMLElement;
+      const avCaretY = Number.parseFloat(avSlot.style.top) + 2 + Number.parseFloat(avTail.style.top) + 8;
+      expect(Math.abs(avCaretY - expectedAvatarY)).toBeLessThan(2);
+      viewAv.unmount();
+    }
+
+    // 5. Cramped desktop (~730px) holds data-bubble-top="true" across BOTH thinking and speaking, and remeasures on actor resize (F-028, F-033)
+    const resizeCallbacks: Array<() => void> = [];
+    const prevResizeObserver = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class MockResizeObserver {
+      private cb: () => void;
+      constructor(cb: ResizeObserverCallback) {
+        this.cb = () => cb([], this as unknown as ResizeObserver);
+        resizeCallbacks.push(this.cb);
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+
+    try {
+      const threeCastCentered: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            actors: [
+              SAMPLE_SCENES.influence[0]!.actors[1]!,
+              SAMPLE_SCENES.influence[0]!.actors[0]!,
+              { playerId: "p3", name: "Iris", avatarUrl: "/avatars/iris.png", cutoutUrl: "/avatars/iris.png", personaKey: "iris" },
+            ],
+          },
+        ],
+      };
+      const viewCramped = render(<HomepageBroadcastStage initialScenes={threeCastCentered} />);
+      const crampedCast = viewCramped.container.querySelector("[data-cast-layer]") as HTMLDivElement;
+      const crampedAnchor = viewCramped.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
+      const crampedActor = viewCramped.container.querySelector('[data-active="true"]') as HTMLDivElement;
+      let width = 730;
+      let actorHeight = 426;
+      crampedCast.getBoundingClientRect = () =>
+        ({ left: 0, top: 64, width, height: 646, right: width, bottom: 710, x: 0, y: 64, toJSON: () => ({}) }) as DOMRect;
+      crampedAnchor.getBoundingClientRect = () =>
+        ({ left: 20, top: 86, width: width - 40, height: 474, right: width - 20, bottom: 560, x: 20, y: 86, toJSON: () => ({}) }) as DOMRect;
+      Object.defineProperty(crampedActor, "offsetWidth", { configurable: true, get: () => 280 });
+      Object.defineProperty(crampedActor, "offsetHeight", { configurable: true, get: () => actorHeight });
+
+      const crampedImg = viewCramped.getByAltText("Claudia") as HTMLImageElement;
+      Object.defineProperty(crampedImg, "naturalWidth", { configurable: true, value: 800 });
+      Object.defineProperty(crampedImg, "naturalHeight", { configurable: true, value: 1400 });
+      fireEvent.load(crampedImg);
+      expect(viewCramped.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
+
+      // Stepping from thinking to speaking keeps top placement stable (no 66% -> 88% actor jump, F-028)
+      fireEvent.click(viewCramped.getByRole("button", { name: "Next moment" }));
+      expect(viewCramped.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
+      expect(crampedAnchor.querySelector('[data-side="top"]')).toBeTruthy();
+
+      // Resizing from cramped (730px, 66% actor height) to wide (1280px, 88% actor height) updates caret to new 88% headY (F-033)
+      width = 1280;
+      act(() => {
+        for (const cb of resizeCallbacks) cb();
+      });
+      expect(viewCramped.container.querySelector('section[data-bubble-top="true"]')).toBeNull();
+      actorHeight = 568;
+      act(() => {
+        for (const cb of resizeCallbacks) cb();
+      });
+      const wideSlot = crampedAnchor.querySelector('[data-side="right"]') as HTMLElement;
+      const wideTail = crampedAnchor.querySelector("[data-speech-tail]") as HTMLElement;
+      const wideCaretCenterY = Number.parseFloat(wideSlot.style.top) + 2 + Number.parseFloat(wideTail.style.top) + 8;
+      // 800x1400 cutout in 280x(568*1.48) -> renderedH = 280 / (800/1400) = 490, DEFAULT_CUTOUT_HEAD y=0.03, h=0.14
+      const expectedWideY = expectedHeadY(490, 0.03, 0.14, 568);
+      expect(Math.abs(wideCaretCenterY - expectedWideY)).toBeLessThan(2);
+    } finally {
+      globalThis.ResizeObserver = prevResizeObserver;
+    }
   });
 
   test("renders mobile head bubble in normal flow below the top bar with downward caret/dots (F-023)", () => {
