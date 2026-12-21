@@ -16,6 +16,15 @@ import styles from "./homepage.module.css";
 const THINKING_DURATION_MS = 3200;
 const SPEAKING_DURATION_MS = 4200;
 const REFRESH_STALE_MS = 60_000;
+const DENSE_EXCERPT_CHARS = 150;
+
+function readingDurationMs(subPhase: BeatSubPhase, text: string): number {
+  const length = text.trim().length;
+  if (subPhase === "thinking") {
+    return clamp(1800 + length * 22, THINKING_DURATION_MS, 6400);
+  }
+  return clamp(2200 + length * 24, SPEAKING_DURATION_MS, 7600);
+}
 
 // Mirrors composed-room.tsx default head box and active foreground CSS framing in homepage.module.css.
 const DEFAULT_CUTOUT_HEAD: HomepageHeadRectangle = { x: 0.39, y: 0.03, width: 0.22, height: 0.14 };
@@ -378,14 +387,19 @@ export function HomepageBroadcastStage({
       }
       return;
     }
-    const duration =
-      effectiveSubPhase === "thinking" ? THINKING_DURATION_MS : SPEAKING_DURATION_MS;
+    const activeText =
+      effectiveSubPhase === "thinking" && activeBeat?.thinking
+        ? activeBeat.thinking
+        : (activeBeat?.speech ?? "");
+    const duration = readingDurationMs(effectiveSubPhase, activeText);
     const timer = window.setTimeout(() => {
       advanceStep();
     }, duration);
     return () => window.clearTimeout(timer);
   }, [
     activeBeat?.audioUrl,
+    activeBeat?.speech,
+    activeBeat?.thinking,
     activeBeatKey,
     advanceStep,
     audioEnabled,
@@ -623,7 +637,7 @@ export function HomepageBroadcastStage({
     const availableRoom = side === "right" ? roomRight : roomLeft;
     const width = Math.min(420, Math.max(MIN_BESIDE_BUBBLE_WIDTH, Math.floor(availableRoom)));
     const left = side === "right" ? rightStart : leftEnd - width;
-    const top = clamp(measuredHead.headY - 56, 8, Math.max(8, measuredHead.anchorHeight - 176));
+    const top = clamp(measuredHead.headY - 56, 8, Math.max(8, measuredHead.anchorHeight - 236));
     // HouseSpeechFrame uses a 2px border + 16px diamond caret (center at top + 2 + tailTop + 8 = top + tailTop + 10).
     const tailTop = clamp(measuredHead.headY - top - 10, 20, 116);
     const thoughtCircles =
@@ -727,7 +741,14 @@ export function HomepageBroadcastStage({
                   <span className={styles.thoughtEllipsis} aria-hidden="true">••• </span>
                   <span>{activeBeat.speakerName} thinks</span>
                 </div>
-                <p className={styles.thoughtBubbleText}>{activeBeat.thinking}</p>
+                <p
+                  className={styles.thoughtBubbleText}
+                  data-dense={
+                    (activeBeat.thinking?.length ?? 0) > DENSE_EXCERPT_CHARS ? "true" : undefined
+                  }
+                >
+                  {activeBeat.thinking}
+                </p>
               </aside>
             </div>
           ) : (
@@ -744,7 +765,13 @@ export function HomepageBroadcastStage({
                 <span data-speaker-name>{activeBeat.speakerName}</span>
               </div>
               <blockquote className={styles.speechBubbleQuote}>
-                <p>{activeBeat.speech}</p>
+                <p
+                  data-dense={
+                    activeBeat.speech.length > DENSE_EXCERPT_CHARS ? "true" : undefined
+                  }
+                >
+                  {activeBeat.speech}
+                </p>
               </blockquote>
             </HouseSpeechFrame>
           )}

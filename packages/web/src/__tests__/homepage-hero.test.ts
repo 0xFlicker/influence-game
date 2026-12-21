@@ -18,6 +18,10 @@ const homePageSource = readFileSync(
   join(import.meta.dir, "../app/(site)/page.tsx"),
   "utf8",
 );
+const homeCssSource = readFileSync(
+  join(import.meta.dir, "../components/home/homepage.module.css"),
+  "utf8",
+);
 
 describe("homepage broadcast revamp contract", () => {
   it("preserves approved minimal copy and MCP link without exposing raw protocol paths", () => {
@@ -46,5 +50,15 @@ describe("homepage broadcast revamp contract", () => {
   it("keeps the outer homepage shell a server component with focused client islands", () => {
     expect(heroSource).not.toMatch(/^["']use client["']/m);
     expect(heroSource).toContain("HomepageHeroInteractive");
+  });
+
+  it("fits full scene dialogue and thinking without line-clamping or clipping", () => {
+    const thoughtRule = homeCssSource.match(/\.thoughtBubbleText\s*\{[^}]*\}/)?.[0] ?? "";
+    const speechRule = homeCssSource.match(/\.speechBubbleQuote p\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(thoughtRule).not.toContain("-webkit-line-clamp");
+    expect(thoughtRule).not.toContain("overflow: hidden");
+    expect(speechRule).not.toContain("-webkit-line-clamp");
+    expect(speechRule).not.toContain("overflow: hidden");
+    expect(homeCssSource).not.toMatch(/\.thoughtBubbleText,\s*\.speechBubbleQuote p\s*\{[^}]*-webkit-line-clamp/);
   });
 });

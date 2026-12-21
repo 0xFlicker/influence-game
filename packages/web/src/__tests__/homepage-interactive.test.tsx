@@ -520,7 +520,7 @@ describe("HomepageBroadcastStage", () => {
 
     // 5. Cramped desktop (~730px) holds data-bubble-top="true" across BOTH thinking and speaking,
     //    tracks real observed elements on ResizeObserver, remeasures actor-only height changes,
-    //    and converges without oscillation at the 880x750 narrow-avatar threshold (F-028, F-033)
+    //    and converges without oscillation at the 920x750 narrow-avatar and 730x580 off-center cutout thresholds (F-028, F-033)
     const observers: Array<{ observed: Set<Element>; cb: () => void }> = [];
     const dispatchResizeFor = (target: Element) => {
       act(() => {
@@ -637,6 +637,8 @@ describe("HomepageBroadcastStage", () => {
       threshActorH = 453; // 66% of 686
       dispatchResizeFor(threshActor);
       expect(viewThresh.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
+      dispatchResizeFor(threshActor);
+      expect(viewThresh.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
       viewThresh.unmount();
 
       // 7. Off-center headRectangle cutout (730x580, slot 40%, 400x1000 cutout, x=0.52, width=0.32)
@@ -716,6 +718,34 @@ describe("HomepageBroadcastStage", () => {
     } finally {
       window.matchMedia = prevMatchMedia;
     }
+  });
+
+  test("renders full 200-char thinking and 240-char speech with dense fitting instead of clipping", () => {
+    const longThinking = "A".repeat(165) + " decisive final thought clause.";
+    const longSpeech = "B".repeat(205) + " decisive final speech clause.";
+    const longSnapshot: PublicHomepageScenesSnapshot = {
+      ...SAMPLE_SCENES,
+      influence: [
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          beats: [
+            {
+              ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+              thinking: longThinking,
+              speech: longSpeech,
+            },
+          ],
+        },
+      ],
+    };
+
+    const view = render(<HomepageBroadcastStage initialScenes={longSnapshot} />);
+    const thoughtP = view.getByText(longThinking);
+    expect(thoughtP.getAttribute("data-dense")).toBe("true");
+
+    fireEvent.click(view.getByRole("button", { name: "Next moment" }));
+    const speechP = view.getByText(longSpeech);
+    expect(speechP.getAttribute("data-dense")).toBe("true");
   });
 
   test("falls back from cutout to avatar to monogram initials without infinite retry loops (F-003)", () => {
