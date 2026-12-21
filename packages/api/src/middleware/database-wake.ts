@@ -168,6 +168,7 @@ export function isDeferredDatabaseWakePath(
     || /^\/api\/championships\/[^/]+$/.test(path)
     || path === "/api/games"
     || path === "/api/games/recently-finished"
+    || path === "/api/homepage/scenes"
     || path === "/api/public-games/overview"
     || path === "/api/public-games/page"
     || path === "/api/public-games/preview"

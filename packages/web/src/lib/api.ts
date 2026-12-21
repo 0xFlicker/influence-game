@@ -1061,6 +1061,49 @@ export async function listRecentlyFinishedGames(signal?: AbortSignal): Promise<R
   return games.filter(game => isOrdinaryGameKind(game.gameKind));
 }
 
+export interface HomepageSceneBeat {
+  id: string;
+  speakerId: string;
+  speakerName: string;
+  thinking: string | null;
+  speech: string;
+  audioUrl: string | null;
+}
+
+export interface HomepageSceneActor {
+  playerId: string;
+  name: string;
+  avatarUrl: string | null;
+  cutoutUrl: string | null;
+  personaKey: string | null;
+}
+
+export interface HomepageCuratedScene {
+  id: string;
+  gameId: string;
+  gameSlug: string;
+  gameKind: "influence" | "werewolf";
+  gameTitle: string;
+  cutTitle: string;
+  phaseLabel: string;
+  replayHref: string;
+  completedAt: string;
+  backdropUrl: string;
+  actors: HomepageSceneActor[];
+  beats: HomepageSceneBeat[];
+}
+
+export interface PublicHomepageScenesSnapshot {
+  schemaVersion: 1;
+  generatedAt: string;
+  influence: HomepageCuratedScene[];
+  werewolf: HomepageCuratedScene[];
+}
+
+export async function getHomepageScenes(signal?: AbortSignal): Promise<PublicHomepageScenesSnapshot> {
+  return anonymousApiFetch<PublicHomepageScenesSnapshot>("/api/homepage/scenes", { signal });
+}
+
 export interface AdminHouseCutsSummary {
   ready: number;
   failed: number;

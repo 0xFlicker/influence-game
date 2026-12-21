@@ -39,6 +39,14 @@ import { getNextDailyFreeDrawAt, getNextFreeGameTime } from "./free-game-schedul
 import { getRedactedKernelHealth } from "./game-kernel-health.js";
 import { isViewerGame, ordinaryGameFilter, publicGameFilter, storedGameVisibility } from "./game-visibility.js";
 import {
+  buildPublicHomepageScenesSnapshot,
+  isHomepageScenesSnapshot,
+  type HomepageCuratedScene,
+  type HomepageSceneActor,
+  type HomepageSceneBeat,
+  type PublicHomepageScenesSnapshot,
+} from "./homepage-scenes.js";
+import {
   listPublicPostgameTrailers,
   type PublicPostgameTrailerIndexItem,
 } from "./postgame-media.js";
@@ -793,6 +801,13 @@ export interface ProjectionReadResult<T> {
 // Key helpers
 // ---------------------------------------------------------------------------
 
+export {
+  type HomepageCuratedScene,
+  type HomepageSceneActor,
+  type HomepageSceneBeat,
+  type PublicHomepageScenesSnapshot,
+};
+
 export const PROJECTION_KEYS = {
   seasonsIndex: "seasons/index.json",
   postgameTrailersIndex: "postgame-trailers/index.json",
@@ -801,6 +816,7 @@ export const PROJECTION_KEYS = {
   seasonReceiptTotalsBySlug: (slug: string) => `seasons/receipt-totals/${slug}.json`,
   gamesOverviewDefault: "games/overview/default.json",
   gamesRecentlyFinished: "games/recently-finished.json",
+  homepageScenes: "homepage/scenes.json",
   completedGameEntry: (slug: string) => `games/completed/${slug}.json`,
   ...PROFILE_PROJECTION_KEYS,
   ...GAME_PROJECTION_KEYS,
@@ -1685,6 +1701,53 @@ export async function readPublicRecentlyFinishedSnapshot(
   };
 }
 
+export async function readPublicHomepageScenesSnapshot(
+  db: DrizzleDB,
+  options: ReadProjectionOptions = {},
+): Promise<ProjectionReadResult<PublicHomepageScenesSnapshot>> {
+  const store = options.store ?? activePublicProjectionStore();
+  const cached = await tryStoreGetJson(
+    store,
+    PROJECTION_KEYS.homepageScenes,
+    isHomepageScenesSnapshot,
+  );
+  if (cached) {
+    const body = JSON.stringify(cached);
+    return {
+      data: cached,
+      body,
+      etag: computeProjectionEtag(body),
+      source: "hit",
+      dbState: "bypassed",
+      cacheablePublic: true,
+    };
+  }
+
+  const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+  const buildAndPersist = async (readDb: DrizzleDB) => {
+    const snapshot = await buildPublicHomepageScenesSnapshot(readDb, options.now?.() ?? new Date());
+    const { body, etag } = await tryStorePutJson(
+      store,
+      PROJECTION_KEYS.homepageScenes,
+      snapshot,
+    );
+    return { snapshot, body, etag };
+  };
+  const { snapshot, body, etag } = store.backend !== "disabled"
+    ? await withSnapshotProjectionLock(db, "homepage-scenes", (tx) =>
+        buildAndPersist(tx as unknown as DrizzleDB),
+      )
+    : await buildAndPersist(db);
+  return {
+    data: snapshot,
+    body,
+    etag,
+    source: "miss",
+    dbState,
+    cacheablePublic: true,
+  };
+}
+
 export async function readPublicGameEntrySnapshot(
   db: DrizzleDB,
   idOrSlug: string,
@@ -2298,6 +2361,13 @@ export async function refreshPublicProjectionsForTransition(
     });
   };
 
+  const refreshHomepageScenes = async () => {
+    await withSnapshotProjectionLock(db, "homepage-scenes", async (tx) => {
+      const scenes = await buildPublicHomepageScenesSnapshot(tx as unknown as DrizzleDB, now);
+      await put(PROJECTION_KEYS.homepageScenes, scenes);
+    });
+  };
+
   const refreshPostgameTrailers = async () => {
     await withSnapshotProjectionLock(db, "postgame-trailers-index", async (tx) => {
       const trailers = await buildPublicPostgameTrailersSnapshot(
@@ -2418,9 +2488,10 @@ export async function refreshPublicProjectionsForTransition(
         }),
       );
       if (transition.kind !== "championship_changed") {
-        const [, , collectionKeys, catalogKeys] = await Promise.all([
+        const [, , , collectionKeys, catalogKeys] = await Promise.all([
           refreshGamesOverview(),
           refreshRecentlyFinished(),
+          refreshHomepageScenes(),
           refreshPublicGamesCollectionSnapshots(db, store, seasons, now),
           refreshPublicGamesCatalogSnapshot(db, store, now),
         ]);
@@ -2703,9 +2774,10 @@ export async function refreshPublicProjectionsForTransition(
         buildPublicQueueSnapshot(db, now),
       ]);
 
-      const [, , , collectionKeys, catalogKeys] = await Promise.all([
+      const [, , , , collectionKeys, catalogKeys] = await Promise.all([
         refreshGamesOverview(),
         refreshRecentlyFinished(),
+        refreshHomepageScenes(),
         refreshPostgameTrailers(),
         refreshPublicGamesCollectionSnapshots(db, store, seasons, now),
         refreshPublicGamesCatalogSnapshot(db, store, now),
@@ -3026,6 +3098,12 @@ async function invalidateStaleKeysAfterFailure(
       if (targetedViews.includes("media") || includeEpisodeMetadata) {
         keys.add(PROJECTION_KEYS.postgameTrailersIndex);
       }
+      if (
+        includeEpisodeMetadata
+        || targetedViews.some((view) => view.startsWith("cuts-") || view === "visual" || view.startsWith("audio"))
+      ) {
+        keys.add(PROJECTION_KEYS.homepageScenes);
+      }
       if (includeEpisodeMetadata) {
         keys.add(PROJECTION_KEYS.gamesOverviewDefault);
         keys.add(PROJECTION_KEYS.gamesCatalog);
@@ -3115,6 +3193,7 @@ async function invalidateStaleKeysAfterFailure(
     keys.add(PROJECTION_KEYS.gamesOverviewDefault);
     keys.add(PROJECTION_KEYS.gamesCatalog);
     keys.add(PROJECTION_KEYS.gamesRecentlyFinished);
+    keys.add(PROJECTION_KEYS.homepageScenes);
     keys.add(PROJECTION_KEYS.seasonsDefaultBundle);
     keys.add(PROJECTION_KEYS.leaderboardGlobal);
     for (const spec of defaultCanonicalCollectionSpecs([])) {

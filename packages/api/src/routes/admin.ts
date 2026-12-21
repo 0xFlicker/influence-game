@@ -42,6 +42,7 @@ import { getGameWatchStatsMap } from "../services/watch-tracking.js";
 import { getAdminGameCostDetail } from "../services/admin-game-cost-detail.js";
 import { readProducerDecisionRepairLedger } from "../services/decision-repair-ledger.js";
 import { isProviderSuspendedGame } from "../services/game-resume.js";
+import { backfillMissingHouseCuts } from "../services/house-cut-queue.js";
 import {
   getPostgameHighlightsDiagnostics,
   type PostgameHighlightsReadStatus,
@@ -1030,6 +1031,22 @@ export function createAdminRoutes(
     requirePostgameMediaManagement,
     requestPostgameMediaAction("rerender"),
   );
+
+  app.post("/api/admin/house-cuts/backfill", requirePostgameMediaManagement, async (c) => {
+    const body = await parseJsonBody(c, "POST /api/admin/house-cuts/backfill");
+    const limit = typeof body?.limit === "number" && Number.isFinite(body.limit) ? body.limit : undefined;
+    const preview = body?.preview === true;
+    const rawKind = body?.gameKind;
+    if (rawKind !== undefined && rawKind !== "influence" && rawKind !== "werewolf") {
+      return c.json({ error: "gameKind must be 'influence' or 'werewolf'" }, 400);
+    }
+    const result = await backfillMissingHouseCuts(db, {
+      limit,
+      gameKind: rawKind,
+      preview,
+    });
+    return c.json(result, result.queued && result.gameIds.length > 0 ? 202 : 200);
+  });
 
   app.post("/api/admin/games/:idOrSlug/costs/backfill", async (c) => {
     const userPermissions = c.get("userPermissions") ?? [];

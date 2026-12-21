@@ -14,6 +14,7 @@ import type {
   PublicPlayerProfileEnvelope,
   PublicPlayerHistoryPage,
   PublicAgentProfileEnvelope,
+  PublicHomepageScenesSnapshot,
   PublicPostgameMediaResponse,
   PublicPostgameTrailerIndexResponse,
   PublicSeasonBundle,
@@ -58,6 +59,24 @@ export function getServerWerewolfLobby(key: string, options?: RequestInit): Prom
 export async function getServerRecentGames(): Promise<GameSummary[]> {
   const games = await serverApiFetch<GameSummary[]>("/api/public-games/preview?limit=6", { cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(1500) });
   return games.filter(game => !("gameKind" in game) || game.gameKind === "influence");
+}
+
+/**
+ * S3-backed environment-specific homepage broadcast scenes for instant SSR
+ * (0 DB queries on cache hit; bounded timeout so cold miss never stalls TTFB).
+ */
+export async function getServerHomepageScenes(
+  timeoutMs = 1_500,
+): Promise<PublicHomepageScenesSnapshot | null> {
+  try {
+    return await serverApiFetch<PublicHomepageScenesSnapshot>("/api/homepage/scenes", {
+      credentials: "omit",
+      signal: AbortSignal.timeout(timeoutMs),
+      next: { revalidate: 60 },
+    } as RequestInit & { next?: { revalidate?: number } });
+  } catch {
+    return null;
+  }
 }
 
 export interface ServerPublicGamesOverviewSnapshot {
