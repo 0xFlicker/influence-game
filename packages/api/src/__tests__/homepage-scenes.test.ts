@@ -3,8 +3,9 @@ import { eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { DEFAULT_MODEL_CATALOG_ID } from "@influence/engine";
 import type { HouseCutsPublication } from "@influence/engine/house-cuts/publication";
-import { cutWerewolfFixture } from "@influence/engine/house-cuts/fixtures";
+import { cutInfluenceFixture, cutWerewolfFixture } from "@influence/engine/house-cuts/fixtures";
 import { werewolfCutSource } from "@influence/engine/house-cuts/werewolf-source";
+import { insertCanonicalEventRows, insertGame, insertOwner } from "./durable-run-test-utils";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { seedRBAC } from "../db/rbac-seed.js";
 import { PROJECTION_HEADER } from "../lib/public-projection-http.js";
@@ -62,6 +63,7 @@ async function seedInfluenceGameWithCut(opts: {
   config?: string;
   hiddenAt?: string | null;
   includeCut?: boolean;
+  replayHref?: string | null;
 }) {
   await db.insert(schema.games).values({
     id: opts.id,
@@ -140,7 +142,7 @@ async function seedInfluenceGameWithCut(opts: {
             { id: `${opts.id}-p2`, name: "Milo" },
           ],
           sourceRefs: ["i:dialogue:10", "i:dialogue:11"],
-          replayHref: `/games/${opts.slug}/replay?seq=10`,
+          replayHref: opts.replayHref !== undefined ? opts.replayHref : `/games/${opts.slug}/replay?seq=10`,
           quotes: [
             { name: "Claudia", text: "Tell me where your first vote goes and I will back you.", sourceRef: "i:dialogue:10" },
             { name: "Milo", text: "Deal. My abacus says we survive tonight together.", sourceRef: "i:dialogue:11" },
@@ -643,5 +645,117 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
     // Out-of-bounds rectangle extending past right or bottom edge must be rejected
     expect(isHomepageScenesSnapshot(makeSnap({ x: 0.9, y: 0.1, width: 0.4, height: 0.2 }))).toBe(false);
     expect(isHomepageScenesSnapshot(makeSnap({ x: 0.2, y: 0.85, width: 0.2, height: 0.25 }))).toBe(false);
+  });
+
+  test("hydrates historical Influence cuts with null stored replayHref via canonical source anchors", async () => {
+    const { events, dialogue } = cutInfluenceFixture();
+    const id = await insertGame(db, {
+      id: events[0]!.gameId,
+      slug: "legacy-cut-slug",
+      status: "completed",
+    });
+    await db
+      .update(schema.games)
+      .set({ endedAt: "2026-12-06T12:00:00.000Z", config: JSON.stringify({ visibility: "public" }) })
+      .where(eq(schema.games.id, id));
+    const ownerEpoch = await insertOwner(db, id);
+    await insertCanonicalEventRows(db, id, ownerEpoch, events);
+    const roundStart = events.find((e) => e.type === "round.started" && e.round === 1)!;
+
+    await db.insert(schema.transcripts).values([
+      {
+        gameId: id,
+        round: dialogue[0]!.round,
+        phase: dialogue[0]!.phase,
+        text: dialogue[0]!.text,
+        timestamp: dialogue[0]!.timestamp + 1,
+        scope: "public",
+        speakerPlayerId: dialogue[0]!.speakerPlayerId,
+        entrySequence: 367,
+        firstDurableEventSequence: roundStart.sequence,
+        dialogueKind: "public_speech",
+      },
+      {
+        gameId: id,
+        round: dialogue[1]!.round,
+        phase: dialogue[1]!.phase,
+        text: dialogue[1]!.text,
+        timestamp: dialogue[1]!.timestamp + 2,
+        scope: "public",
+        speakerPlayerId: dialogue[1]!.speakerPlayerId,
+        entrySequence: 368,
+        firstDurableEventSequence: roundStart.sequence,
+        dialogueKind: "public_speech",
+      },
+    ]);
+
+    const legacyPublication: HouseCutsPublication = {
+      version: "existing-v1",
+      audience: "public",
+      cuts: [
+        {
+          id: "existing-v1-1",
+          title: "Historical Exchange",
+          context: "Round 1 Lobby",
+          angle: "Verified moment link recovery.",
+          payoff: null,
+          participants: [{ id: dialogue[0]!.speakerPlayerId!, name: "Lilith Voss" }],
+          sourceRefs: ["i:dialogue:367", "i:dialogue:368"],
+          replayHref: null,
+          quotes: [
+            { name: "Lilith Voss", text: dialogue[0]!.text, sourceRef: "i:dialogue:367" },
+          ],
+        },
+      ],
+    };
+
+    await db.insert(schema.houseCutJobs).values(
+      await storeFields(
+        {
+          gameId: id,
+          audience: "public" as const,
+          status: "ready" as const,
+          publication: legacyPublication,
+        },
+        { publication: "json-gzip" },
+      ),
+    );
+
+    const result = await readPublicHomepageScenesSnapshot(db, { store });
+    expect(result.data.influence).toHaveLength(1);
+    const scene = result.data.influence[0]!;
+    expect(scene.gameSlug).toBe("legacy-cut-slug");
+    // Must hydrate to the exact verified moment link rather than the full-game fallback
+    expect(scene.replayHref).toBe(`/games/legacy-cut-slug/replay/${roundStart.sequence}?cue=classic%3A367%3Adone`);
+  });
+
+  test("skips homepage scenes snapshot rebuild on waiting lobby game_changed edits", async () => {
+    await db.insert(schema.games).values({
+      id: "wolf-waiting-lobby",
+      slug: "waiting-wolf-lobby",
+      gameKind: "werewolf",
+      status: "waiting",
+      config: JSON.stringify({ visibility: "public" }),
+    });
+
+    let homepagePutCount = 0;
+    const trackingStore: PublicProjectionStore = {
+      backend: "memory",
+      get: (key) => store.get(key),
+      put: async (key, value) => {
+        if (key === PROJECTION_KEYS.homepageScenes) homepagePutCount += 1;
+        return store.put(key, value);
+      },
+      delete: (key) => store.delete(key),
+    };
+
+    const result = await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "game_changed", gameId: "wolf-waiting-lobby", gameSlug: "waiting-wolf-lobby" },
+      { store: trackingStore },
+    );
+
+    expect(homepagePutCount).toBe(0);
+    expect(result.updatedKeys).not.toContain(PROJECTION_KEYS.homepageScenes);
   });
 });

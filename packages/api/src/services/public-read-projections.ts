@@ -2793,10 +2793,16 @@ export async function refreshPublicProjectionsForTransition(
         buildPublicQueueSnapshot(db, now),
       ]);
 
+      const shouldRefreshHomepageScenes =
+        transition.kind === "game_completed"
+        || transition.kind === "game_hidden"
+        || !gameCtx.id
+        || gameCtx.status === "completed";
+
       const [, , , , collectionKeys, catalogKeys] = await Promise.all([
         refreshGamesOverview(),
         refreshRecentlyFinished(),
-        refreshHomepageScenes(),
+        shouldRefreshHomepageScenes ? refreshHomepageScenes() : Promise.resolve(),
         refreshPostgameTrailers(),
         refreshPublicGamesCollectionSnapshots(db, store, seasons, now),
         refreshPublicGamesCatalogSnapshot(db, store, now),

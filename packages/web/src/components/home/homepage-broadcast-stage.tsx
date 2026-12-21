@@ -203,6 +203,7 @@ export function HomepageBroadcastStage({
   const fetchInFlightRef = useRef(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioPlayTokenRef = useRef(0);
+  const lastAudioBeatKeyRef = useRef<string | null>(null);
   const pointerStartRef = useRef<{ x: number; y: number; pointerId: number } | null>(null);
   const suppressNextClickRef = useRef(false);
   const castLayerRef = useRef<HTMLDivElement | null>(null);
@@ -427,13 +428,28 @@ export function HomepageBroadcastStage({
     if (!audio) return;
     const token = ++audioPlayTokenRef.current;
     let cancelled = false;
+    const beatChanged = lastAudioBeatKeyRef.current !== activeBeatKey;
+    lastAudioBeatKeyRef.current = activeBeatKey;
 
-    if (
-      !audioEnabled
-      || effectiveSubPhase !== "speaking"
-      || !activeBeat?.audioUrl
-      || docHidden
-    ) {
+    if (effectiveSubPhase !== "speaking" || !activeBeat?.audioUrl) {
+      audio.pause();
+      try {
+        audio.currentTime = 0;
+      } catch {
+        // Synthetic test elements may not support seeking before metadata.
+      }
+      return;
+    }
+
+    if (beatChanged) {
+      try {
+        audio.currentTime = 0;
+      } catch {
+        // Synthetic test elements may not support seeking before metadata.
+      }
+    }
+
+    if (!audioEnabled || docHidden) {
       audio.pause();
       return;
     }
@@ -457,7 +473,7 @@ export function HomepageBroadcastStage({
       cancelled = true;
       audio.pause();
     };
-  }, [activeBeat?.audioUrl, audioEnabled, docHidden, effectiveSubPhase]);
+  }, [activeBeat?.audioUrl, activeBeatKey, audioEnabled, docHidden, effectiveSubPhase]);
 
   const handleSwitchKind = (nextKind: StageKind) => {
     if (nextKind === kind) return;

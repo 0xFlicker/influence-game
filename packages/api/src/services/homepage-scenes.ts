@@ -1,7 +1,11 @@
 import { and, asc, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { validHeadRectangle } from "@influence/engine/character-portrait";
 import { enabledGameKinds } from "@influence/engine/game-availability";
-import type { PublishedHouseCut } from "@influence/engine/house-cuts/publication";
+import {
+  hydrateInfluencePublicationReplayHrefs,
+  type HouseCutsPublication,
+  type PublishedHouseCut,
+} from "@influence/engine/house-cuts/publication";
 import { walkWerewolfHistory } from "@influence/engine/werewolf/watch";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { resolveOptionalPublicObjectDeliveryUrl } from "../lib/storage.js";
@@ -9,6 +13,7 @@ import { readAudioPublication } from "./audio-publication.js";
 import { readCharacterArtwork } from "./character-art.js";
 import { readEpisodePresentations, type EpisodeCast } from "./episode-presentation.js";
 import { publicGameFilter } from "./game-visibility.js";
+import { loadHouseCutSource } from "./house-cut-source.js";
 import { loadPayloads } from "./payload-storage.js";
 import { readViewerMedia } from "./visual-media-viewer.js";
 
@@ -238,6 +243,7 @@ interface ReadyCutGameRow {
   gameKind: "influence" | "werewolf";
   endedAt: string;
   seasonId: string | null;
+  publication: HouseCutsPublication;
   cuts: PublishedHouseCut[];
 }
 
@@ -280,6 +286,7 @@ async function queryReadyCutGames(
       gameKind,
       endedAt: row.endedAt,
       seasonId: row.seasonId,
+      publication: row.publication,
       cuts: row.publication.cuts,
     }];
   });
@@ -291,7 +298,16 @@ async function hydrateInfluenceGameScenes(
   gameTitle: string,
   episodeCast: readonly EpisodeCast[],
 ): Promise<HomepageCuratedScene[]> {
-  const selectedCuts = selectCutsForGame(row.cuts);
+  let publication = row.publication;
+  if (publication.cuts.some((cut) => cut.replayHref === null && cut.sourceRefs.length > 0)) {
+    try {
+      const source = await loadHouseCutSource(db, row.gameId, "public");
+      publication = hydrateInfluencePublicationReplayHrefs(publication, source);
+    } catch {
+      // Preserve previously published cuts as-is when canonical anchor verification is unavailable.
+    }
+  }
+  const selectedCuts = selectCutsForGame(publication.cuts);
   if (selectedCuts.length === 0) return [];
 
   const allSequences = [...new Set(selectedCuts.flatMap(parseInfluenceDialogueSequences))];

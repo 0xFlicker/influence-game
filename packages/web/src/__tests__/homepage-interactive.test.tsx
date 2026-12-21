@@ -320,11 +320,15 @@ describe("HomepageBroadcastStage", () => {
     fireEvent.ended(audioEl);
     expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
 
-    // Stepping back to thinking clears stale ended state; stepping forward again does not skip speaking
+    // Stepping back to thinking rewinds audio currentTime to 0 and clears stale ended state;
+    // stepping forward again replays from the opening instead of resuming halfway through
+    audioEl.currentTime = 2.1;
     clickStageSide(view.container, "left");
     expect(view.getByText("Claudia thinks")).toBeTruthy();
+    expect(audioEl.currentTime).toBe(0);
     clickStageSide(view.container, "right");
     expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+    expect(audioEl.currentTime).toBe(0);
     fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
     expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
 
