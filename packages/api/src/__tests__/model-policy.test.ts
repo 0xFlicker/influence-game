@@ -294,10 +294,14 @@ describe("Admin Model Policy Control Plane & Custom Wizard Rules", () => {
     expect(walletAfterStd.totalCredits).toBe(500);
 
     // 6. Creating an Influence custom game with modelRule: "all" bills the live overridden Frontier anchor (6p = 60% of 100 = 60 cr)
-    // Owner must explicitly save or authorize the Frontier model price first (F-008).
-    await saveModelPreference(db, challenger.id, challengerAgent.profile.id, {
-      catalogId: "katana:deepseek-v4-flash",
-    });
+    // Owner must explicitly accept the Frontier anchor price first (F-008).
+    await saveModelPreference(
+      db,
+      challenger.id,
+      challengerAgent.profile.id,
+      { catalogId: "katana:deepseek-v4-flash" },
+      { acceptedMaxFrontierAnchor: 100 },
+    );
     const createInfAllRes = await customApp.request("/api/custom-games", {
       method: "POST",
       headers: {
@@ -404,10 +408,14 @@ describe("Admin Model Policy Control Plane & Custom Wizard Rules", () => {
     });
     expect(setPolicyRes.status).toBe(200);
 
-    // Owner explicitly authorizes Astra (Frontier) on profile
-    await saveModelPreference(db, player.id, playerAgent.profile.id, {
-      catalogId: "openai:gpt-6.3-astra",
-    });
+    // Owner explicitly authorizes Astra (Frontier, anchor 150) on profile
+    await saveModelPreference(
+      db,
+      player.id,
+      playerAgent.profile.id,
+      { catalogId: "openai:gpt-6.3-astra" },
+      { acceptedMaxFrontierAnchor: 150 },
+    );
 
     // Create a standard_only lobby
     const createStdRes = await customApp.request("/api/custom-games", {
@@ -600,5 +608,119 @@ describe("Admin Model Policy Control Plane & Custom Wizard Rules", () => {
       "meta-muse:muse-ember-1.1",
     );
     expect((await readHouseCreditWallet(db, player.id)).totalCredits).toBe(440);
+
+    // F-008 (reopened): Saving a Frontier model WITHOUT explicit acceptedMaxFrontierAnchor (e.g. displayed
+    // as Free, then reclassified to Frontier before Save lands) stores 0 authorization and never bills!
+    await saveModelPreference(db, player.id, playerAgent.profile.id, {
+      catalogId: "meta-muse:muse-ember-1.1",
+    });
+    const [unconfirmedProfile] = await db
+      .select({ anchor: schema.agentProfiles.modelPreferenceMaxFrontierAnchor })
+      .from(schema.agentProfiles)
+      .where(eq(schema.agentProfiles.id, playerAgent.profile.id));
+    expect(unconfirmedProfile?.anchor).toBe(0);
+
+    const noConfirmReasons: string[] = [];
+    await db.transaction((tx) =>
+      sealRosterModelRouting(
+        tx,
+        { modelRouting: gameModelPolicy({}) },
+        [
+          {
+            id: "seat-no-confirm",
+            agentProfileId: playerAgent.profile.id,
+            modelPreference: { catalogId: "meta-muse:muse-ember-1.1" },
+          },
+        ],
+        false,
+        {
+          gameId: allLobbyId,
+          gameKind: "influence",
+          playerCount: 6,
+          fallbackUnfundedSeats: true,
+          onSeatDowngraded: async (items) => {
+            noConfirmReasons.push(...items.map((i) => i.reason));
+          },
+        },
+      ),
+    );
+    expect(noConfirmReasons).toEqual(["price_not_authorized"]);
+    expect((await readHouseCreditWallet(db, player.id)).totalCredits).toBe(440);
+
+    // F-020: Admin sets odd integer anchor 41 -> /api/provider-models returns exact unrounded frontierAnchorCredits = 41
+    await policyApp.request("/api/admin/model-policy", {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${admin.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        tierOverrides: {
+          "meta-muse:muse-ember-1.1": { tier: "frontier", frontierAnchorCredits: 41 },
+        },
+      }),
+    });
+    const modelsApp = createProviderModelRoutes(db);
+    const inv41Res = await modelsApp.request("/api/provider-models", {
+      headers: { Authorization: `Bearer ${player.token}` },
+    });
+    expect(inv41Res.status).toBe(200);
+    const inv41 = (await inv41Res.json()) as {
+      models: Array<{
+        catalogId: string;
+        frontierAnchorCredits: number | null;
+        frontierSeatCredits: { influence8p: number; influence10p: number } | null;
+      }>;
+    };
+    const ember41 = inv41.models.find((m) => m.catalogId === "meta-muse:muse-ember-1.1");
+    expect(ember41?.frontierAnchorCredits).toBe(41);
+    expect(ember41?.frontierSeatCredits?.influence8p).toBe(35);
+
+    // F-022: Out-of-range integer authorization (2_147_483_648) is rejected with HTTP 400 on preference and join routes
+    const badPrefRes = await modelsApp.request(
+      `/api/agent-profiles/${playerAgent.profile.id}/model-preference`,
+      {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${player.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          modelPreference: { catalogId: "meta-muse:muse-ember-1.1" },
+          acceptedMaxFrontierAnchor: 2_147_483_648,
+        }),
+      },
+    );
+    expect(badPrefRes.status).toBe(400);
+
+    const { createGameRoutes } = await import("../routes/games.js");
+    const gamesApp = createGameRoutes(db);
+    const badJoinInfRes = await gamesApp.request(`/api/games/${allLobbyId}/join`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${player.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        agentProfileId: playerAgent.profile.id,
+        acceptedMaxFrontierCredits: 2_147_483_648,
+      }),
+    });
+    expect(badJoinInfRes.status).toBe(400);
+
+    const { createWerewolfRoutes } = await import("../routes/werewolf.js");
+    const wwApp = createWerewolfRoutes(db);
+    const badJoinWwRes = await wwApp.request(`/api/werewolf/${allLobbyId}/join`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${player.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        agentProfileId: playerAgent.profile.id,
+        acceptedMaxFrontierCredits: 2_147_483_648,
+      }),
+    });
+    expect(badJoinWwRes.status).toBe(400);
   });
 });

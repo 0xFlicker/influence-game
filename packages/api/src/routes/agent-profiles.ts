@@ -703,6 +703,7 @@ export function createAgentProfileRoutes(db: DrizzleDB, options: AgentProfileRou
         ...(avatarGenerationRequestId && { avatarGenerationRequestId }),
       }, {
         modelPreference: body.modelPreference,
+        acceptedMaxFrontierAnchor: body.acceptedMaxFrontierAnchor,
         voiceId: body.voiceId,
         entryIntent: body.entryIntent,
         name: body.name,
@@ -843,6 +844,7 @@ export function createAgentProfileRoutes(db: DrizzleDB, options: AgentProfileRou
         }),
       }, profileId, {
         modelPreference: body.modelPreference,
+        acceptedMaxFrontierAnchor: body.acceptedMaxFrontierAnchor,
         voiceId: body.voiceId,
         entryIntent: body.entryIntent,
         name: body.name,

@@ -41,6 +41,10 @@ import {
   readWerewolfThinking,
   sliceCompletedWerewolfThinking,
 } from "../services/werewolf-thinking.js";
+import {
+  isValidAuthorizedFrontierCredits,
+  MAX_AUTHORIZED_FRONTIER_CREDITS,
+} from "../services/frontier-seat-billing.js";
 import { createWerewolfLobby, fillWerewolfLobby, joinWerewolfLobby, leaveWerewolfLobby, readWerewolfLobby, startWerewolfLobby } from "../services/werewolf-lobbies.js";
 import {
   buildAndWriteCompletedGameViewProjection,
@@ -187,12 +191,13 @@ export function createWerewolfRoutes(db: DrizzleDB, options: WerewolfRoutesOptio
     }
     let acceptedMaxFrontierCredits: number | undefined;
     if (input.acceptedMaxFrontierCredits !== undefined) {
-      if (
-        typeof input.acceptedMaxFrontierCredits !== "number" ||
-        !Number.isSafeInteger(input.acceptedMaxFrontierCredits) ||
-        input.acceptedMaxFrontierCredits < 0
-      ) {
-        return c.json({ error: "acceptedMaxFrontierCredits must be a non-negative integer." }, 400);
+      if (!isValidAuthorizedFrontierCredits(input.acceptedMaxFrontierCredits)) {
+        return c.json(
+          {
+            error: `acceptedMaxFrontierCredits must be an integer between 0 and ${MAX_AUTHORIZED_FRONTIER_CREDITS}.`,
+          },
+          400,
+        );
       }
       acceptedMaxFrontierCredits = input.acceptedMaxFrontierCredits;
     }

@@ -74,8 +74,33 @@ afterEach(async () => {
 
 async function renderForm(requireChange: boolean, onSubmit: (params: AgentProfileWriteParams) => Promise<void> = async () => {}, emptyText = false, initialOverrides: Partial<SavedAgent> = {}, scope = draftScope, signedIn = false, imageRequest?: string): Promise<RenderResult> {
   const fetcher=globalThis.fetch;
-  globalThis.fetch=Object.assign(async (input:RequestInfo|URL,init?:RequestInit) => String(input).endsWith("/voice")
-    ? Response.json({assignment:{voiceId:"ara"},voices:[{id:"ara",name:"Ara",gender:"female"}]}) : fetcher(input,init),{preconnect:originalFetch.preconnect}) as typeof fetch;
+  globalThis.fetch=Object.assign(async (input:RequestInfo|URL,init?:RequestInit) => {
+    const url = String(input);
+    if (url.endsWith("/voice")) {
+      return Response.json({assignment:{voiceId:"ara"},voices:[{id:"ara",name:"Ara",gender:"female"}]});
+    }
+    if (url.endsWith("/api/provider-models")) {
+      return Response.json({
+        models: [
+          {
+            catalogId: "katana:deepseek-v4-flash",
+            providerProfileId: "katana",
+            modelId: "deepseek-v4-flash",
+            displayName: "DeepSeek Flash",
+            configured: true,
+            available: true,
+            experimental: false,
+            allowedReasoningPolicies: ["medium"],
+            pricingTier: "free",
+            entitled: true,
+            notes: null,
+          },
+        ],
+        cutoffs: {},
+      });
+    }
+    return fetcher(input,init);
+  },{preconnect:originalFetch.preconnect}) as typeof fetch;
   let mounted!: RenderResult;
   await act(async () => {
     mounted = render(

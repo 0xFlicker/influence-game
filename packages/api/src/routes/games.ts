@@ -19,7 +19,11 @@ import { enabledGameKinds } from "@influence/engine/game-availability";
 import { createEpisodeRoutes } from "./episodes.js";
 import { readEpisodePresentations } from "../services/episode-presentation.js";
 import { purgeGameMemoryIndex } from "../services/game-memory-index.js";
-import { refundFrontierSeatsOnGameCancelled } from "../services/frontier-seat-billing.js";
+import {
+  isValidAuthorizedFrontierCredits,
+  MAX_AUTHORIZED_FRONTIER_CREDITS,
+  refundFrontierSeatsOnGameCancelled,
+} from "../services/frontier-seat-billing.js";
 import { registerWatchableGameBestEffort } from "../services/watch-tracking.js";
 import {
   DEFAULT_VISUAL_IMAGE_MODEL,
@@ -693,12 +697,13 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
     }
     let validatedMaxFrontierCredits: number | undefined;
     if (acceptedMaxFrontierCredits !== undefined) {
-      if (
-        typeof acceptedMaxFrontierCredits !== "number" ||
-        !Number.isSafeInteger(acceptedMaxFrontierCredits) ||
-        acceptedMaxFrontierCredits < 0
-      ) {
-        return c.json({ error: "acceptedMaxFrontierCredits must be a non-negative integer" }, 400);
+      if (!isValidAuthorizedFrontierCredits(acceptedMaxFrontierCredits)) {
+        return c.json(
+          {
+            error: `acceptedMaxFrontierCredits must be an integer between 0 and ${MAX_AUTHORIZED_FRONTIER_CREDITS}`,
+          },
+          400,
+        );
       }
       validatedMaxFrontierCredits = acceptedMaxFrontierCredits;
     }

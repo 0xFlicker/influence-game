@@ -945,6 +945,7 @@ export interface ProviderModelInventoryEntry extends Pick<
   notes: string | null;
   pricingTier?: import("@influence/engine/game-model-routing").ModelPricingTier;
   entitled?: boolean;
+  frontierAnchorCredits?: number | null;
   frontierSeatCredits?: import("@influence/engine/game-model-routing").FrontierSeatCreditSchedule | null;
 }
 
@@ -2825,6 +2826,7 @@ export interface AgentProfileWriteParams {
   entryIntent?: Exclude<import("./agent-entry").AgentEntryIntent,{flow:"update"}>;
   voiceId?: string | null;
   modelPreference?: ModelPreference;
+  acceptedMaxFrontierAnchor?: number;
   submissionId?: string;
   expectedContentRevisionId?: string | null;
   visualDesign?: string | null;

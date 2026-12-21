@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import Stripe from "stripe";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { inspectReleaseMigrationFiles } from "../db/migrate.js";
 import { createSessionToken } from "../middleware/auth.js";
@@ -1184,9 +1184,13 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     await expect(
       saveModelPreference(db, freeUser.id, freeAgent.profile.id, { catalogId: "meta-muse:muse-ember-1.0" }),
     ).rejects.toThrow("admins and sysops only");
-    await saveModelPreference(db, freeUser.id, freeAgent.profile.id, {
-      catalogId: "anthropic:claude-opus-5-5",
-    });
+    await saveModelPreference(
+      db,
+      freeUser.id,
+      freeAgent.profile.id,
+      { catalogId: "anthropic:claude-opus-5-5" },
+      { acceptedMaxFrontierAnchor: 75 },
+    );
 
     // Pro user: allowed Pro Included (curated + Katana eval) + Frontier; blocked on Operator
     await saveModelPreference(db, proUser.id, proAgent.profile.id, { catalogId: "openai:gpt-6.1-terra" });
@@ -1194,14 +1198,22 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     await expect(
       saveModelPreference(db, proUser.id, proAgent.profile.id, { catalogId: "meta-muse:muse-ember-1.0" }),
     ).rejects.toThrow("admins and sysops only");
-    await saveModelPreference(db, proUser.id, proAgent.profile.id, {
-      catalogId: "anthropic:claude-opus-5-5",
-    });
+    await saveModelPreference(
+      db,
+      proUser.id,
+      proAgent.profile.id,
+      { catalogId: "anthropic:claude-opus-5-5" },
+      { acceptedMaxFrontierAnchor: 75 },
+    );
 
     // Broke user can save a Frontier preference (credits are checked at game start)
-    await saveModelPreference(db, brokeUser.id, brokeAgent.profile.id, {
-      catalogId: "anthropic:claude-opus-5-5",
-    });
+    await saveModelPreference(
+      db,
+      brokeUser.id,
+      brokeAgent.profile.id,
+      { catalogId: "anthropic:claude-opus-5-5" },
+      { acceptedMaxFrontierAnchor: 75 },
+    );
 
     // Fund Free user (200 purchased cr) and Pro user (100 monthly + 100 purchased cr)
     await db.transaction(async (tx) => {
@@ -2841,7 +2853,7 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     expect(acctDuringHold?.grantMillicredits).toBe(60_000);
     expect(acctDuringHold?.purchasedMillicredits).toBe(20_000);
     expect(acctDuringHold?.heldMillicredits).toBe(80_000);
-    expect(acctDuringHold?.expireGrantAfterHolds).toBe(true);
+    expect(acctDuringHold?.protectedExpiredGrantMillicredits).toBe(60_000);
 
     // Settle for $0.35 COGS = 70 cr = 70,000 mCr (takes all 60 cr grant + 10 cr purchased)
     const settledA = await settleCreditHold(db, {
@@ -2853,7 +2865,7 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     expect(settledA.account.grantMillicredits).toBe(0);
     expect(settledA.account.purchasedMillicredits).toBe(10_000);
     expect(settledA.account.heldMillicredits).toBe(0);
-    expect(settledA.account.expireGrantAfterHolds).toBe(false);
+    expect(settledA.account.protectedExpiredGrantMillicredits).toBe(0);
 
     // Case B: Release hold after expiration -> protected 60 cr grant immediately expires
     await db.transaction(async (tx) => {
@@ -2896,7 +2908,137 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     expect(releasedB!.account.grantMillicredits).toBe(0);
     expect(releasedB!.account.purchasedMillicredits).toBe(20_000);
     expect(releasedB!.account.heldMillicredits).toBe(0);
-    expect(releasedB!.account.expireGrantAfterHolds).toBe(false);
+    expect(releasedB!.account.protectedExpiredGrantMillicredits).toBe(0);
+
+    // Case C (F-002 reopened): Two 50-credit holds with 100 protected credits; uncapped 80-credit settlement
+    // on Hold 1 collects at most 50 cr (preserving full COGS) and leaves 50 cr intact for Hold 2.
+    const twoHoldUser = await seedUser("f002-two-holds");
+    await db.transaction(async (tx) => {
+      await grantSubscriptionMonthlyCredits(tx, {
+        ledgerId: "f002-two-grant",
+        userId: twoHoldUser.id,
+        monthlyGrant: 100,
+        rolloverCapMultiplier: 2,
+        description: "Monthly pass",
+      });
+    });
+    const hold1 = await reserveCreditHold(db, {
+      idempotencyKey: `f002-two-1-${sessionId}`,
+      userId: twoHoldUser.id,
+      studioSessionId: sessionId,
+      operationKind: "audio_track",
+      targetId: "track-two-1",
+      holdMillicredits: 50_000,
+      isProducer: false,
+      preserveExistingBillingMode: true,
+    });
+    const hold2 = await reserveCreditHold(db, {
+      idempotencyKey: `f002-two-2-${sessionId}`,
+      userId: twoHoldUser.id,
+      studioSessionId: sessionId,
+      operationKind: "audio_track",
+      targetId: "track-two-2",
+      holdMillicredits: 50_000,
+      isProducer: false,
+      preserveExistingBillingMode: true,
+    });
+    await db.transaction(async (tx) => {
+      await expireMonthlyAllowanceOnCancellation(tx, {
+        ledgerId: "f002-two-expire",
+        userId: twoHoldUser.id,
+        description: "Sub canceled during two holds",
+      });
+    });
+    const overrunSettled = await settleCreditHold(db, {
+      holdId: hold1.hold.id,
+      providerCostMicrousd: 400_000, // 80 cr uncapped overrun!
+      pricingSource: "f002_overrun_test",
+    });
+    expect(overrunSettled.ledgerEntry.providerCostMicrousd).toBe(400_000);
+    expect(overrunSettled.ledgerEntry.billedMillicredits).toBe(50_000); // capped so Hold 2 stays 100% funded!
+    expect(overrunSettled.account.grantMillicredits).toBe(50_000);
+    expect(overrunSettled.account.heldMillicredits).toBe(50_000);
+    expect(overrunSettled.account.protectedExpiredGrantMillicredits).toBe(50_000);
+    const hold2Settled = await settleCreditHold(db, {
+      holdId: hold2.hold.id,
+      providerCostMicrousd: 250_000, // 50 cr
+      pricingSource: "f002_hold2_test",
+    });
+    expect(hold2Settled.ledgerEntry.billedMillicredits).toBe(50_000);
+    expect(hold2Settled.account.grantMillicredits).toBe(0);
+    expect(hold2Settled.account.protectedExpiredGrantMillicredits).toBe(0);
+
+    // Case D (F-019): Cancel with 60 cr protected expired grant + 20 cr purchased + 80 cr hold ->
+    // resubscribe for +100 cr under 200 cap -> release hold -> 60 expired credits sweep, leaving ONLY 100 grant + 20 purchased!
+    const resubUser = await seedUser("f019-resub");
+    await db.transaction(async (tx) => {
+      await grantSubscriptionMonthlyCredits(tx, {
+        ledgerId: "f019-grant-1",
+        userId: resubUser.id,
+        monthlyGrant: 100,
+        rolloverCapMultiplier: 2,
+        description: "Initial pass",
+      });
+      await grantPurchasedCredits(tx, {
+        ledgerId: "f019-pack",
+        userId: resubUser.id,
+        credits: 20,
+        description: "Purchased pack",
+      });
+    });
+    const resubHold = await reserveCreditHold(db, {
+      idempotencyKey: `f019-hold-${sessionId}`,
+      userId: resubUser.id,
+      studioSessionId: sessionId,
+      operationKind: "visual_scene",
+      targetId: "scene-f019",
+      holdMillicredits: 80_000,
+      isProducer: false,
+      preserveExistingBillingMode: true,
+    });
+    await db.transaction(async (tx) => {
+      await expireMonthlyAllowanceOnCancellation(tx, {
+        ledgerId: "f019-expire",
+        userId: resubUser.id,
+        description: "Canceled while hold active",
+      });
+      // Resubscribe before hold closes!
+      await grantSubscriptionMonthlyCredits(tx, {
+        ledgerId: "f019-grant-2",
+        userId: resubUser.id,
+        monthlyGrant: 100,
+        rolloverCapMultiplier: 2,
+        description: "Resubscribed pass",
+      });
+    });
+    const walletAfterResub = await readHouseCreditWallet(db, resubUser.id);
+    expect(walletAfterResub.monthlyBalance).toBe(100); // protected expired 60 cr NEVER counted as spendable monthly!
+    expect(walletAfterResub.totalCredits).toBe(100); // 160 grant + 20 purchased - 80 held = 100
+
+    // Open & settle a NEW post-cancel hold (50 cr) before releasing the pre-cancel hold:
+    // the post-cancel hold MUST spend from the new 100 cr active grant, NEVER the 60 cr expired grant!
+    const postResubHold = await reserveCreditHold(db, {
+      idempotencyKey: `f019-post-resub-hold-${sessionId}`,
+      userId: resubUser.id,
+      studioSessionId: sessionId,
+      operationKind: "visual_scene",
+      targetId: "scene-f019-post",
+      holdMillicredits: 50_000,
+      isProducer: false,
+      preserveExistingBillingMode: true,
+    });
+    const settledPostResub = await settleCreditHold(db, {
+      holdId: postResubHold.hold.id,
+      providerCostMicrousd: 250_000, // 50 cr
+      pricingSource: "f019_post_resub_test",
+    });
+    expect(settledPostResub.account.protectedExpiredGrantMillicredits).toBe(60_000); // untouched!
+    expect(settledPostResub.account.grantMillicredits).toBe(110_000); // 60 protected + 50 remaining active
+
+    const releasedResub = await releaseCreditHold(db, { holdId: resubHold.hold.id });
+    expect(releasedResub!.account.grantMillicredits).toBe(50_000); // 60 cr expired swept, leaving ONLY 50 active grant!
+    expect(releasedResub!.account.protectedExpiredGrantMillicredits).toBe(0);
+    expect(releasedResub!.account.purchasedMillicredits).toBe(20_000);
   });
 
   test("F-003/F-004/F-005: serializes concurrent subscription checkouts, guards delayed/proration/duplicate-period invoices, and prevents stale webhook overwrite", async () => {
@@ -2925,6 +3067,118 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     const bodyA = (await resA.json()) as { sessionId: string };
     const bodyB = (await resB.json()) as { sessionId: string };
     expect(bodyA.sessionId).toBe(bodyB.sessionId);
+
+    // F-003 (reopened): Retrying a previously failed key A while session B is open reuses B (never creates 2nd session)
+    const retryUser = await seedUser("f003-failed-retry");
+    const failedOpId = randomUUID();
+    const [subCatalog] = await db
+      .select()
+      .from(schema.billingCatalogItems)
+      .where(
+        and(
+          eq(schema.billingCatalogItems.stripeMode, "test"),
+          eq(schema.billingCatalogItems.catalogKey, "game_master_monthly"),
+        ),
+      );
+    await db.insert(schema.billingCustomers).values({
+      userId: retryUser.id,
+      stripeMode: "test",
+      stripeCustomerId: "cus_f003_retry",
+    });
+    await db.insert(schema.billingCheckoutOperations).values({
+      id: failedOpId,
+      userId: retryUser.id,
+      stripeMode: "test",
+      idempotencyKey: "failed-key-a",
+      catalogItemId: subCatalog!.id,
+      kind: "subscription",
+      expectedAmountCents: subCatalog!.unitAmountCents,
+      expectedCurrency: subCatalog!.currency,
+      creditsGranted: subCatalog!.creditsGranted,
+      requestParams: {
+        catalogItemId: subCatalog!.id,
+        catalogKey: subCatalog!.catalogKey,
+        kind: "subscription",
+        stripePriceId: subCatalog!.stripePriceId,
+        stripeCustomerId: "cus_f003_retry",
+        successUrl: `http://localhost:3001/billing?checkout=success&operation=${failedOpId}`,
+        cancelUrl: "http://localhost:3001/billing?checkout=canceled",
+        integrationIdentifier: "hosted_web_0001",
+        managedPaymentsEnabled: true,
+      },
+      status: "failed",
+    });
+    const openBRes = await app.request("/api/billing/checkout/subscription", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${retryUser.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ idempotencyKey: "open-key-b" }),
+    });
+    expect(openBRes.status).toBe(200);
+    const openB = (await openBRes.json()) as { sessionId: string; operationId: string };
+
+    const retriedARes = await app.request("/api/billing/checkout/subscription", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${retryUser.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ idempotencyKey: "failed-key-a" }),
+    });
+    expect(retriedARes.status).toBe(200);
+    const retriedA = (await retriedARes.json()) as { sessionId: string; operationId: string };
+    expect(retriedA.sessionId).toBe(openB.sessionId);
+    expect(retriedA.operationId).toBe(openB.operationId);
+
+    // F-021: Abandoned `pending` operation (worker crashed right after admission before Stripe responded)
+    // is recovered by the next request with a NEW key using the original Stripe idempotency key!
+    const crashUser = await seedUser("f021-abandoned-pending");
+    const pendingOpId = randomUUID();
+    await db.insert(schema.billingCustomers).values({
+      userId: crashUser.id,
+      stripeMode: "test",
+      stripeCustomerId: "cus_f021_crash",
+    });
+    await db.insert(schema.billingCheckoutOperations).values({
+      id: pendingOpId,
+      userId: crashUser.id,
+      stripeMode: "test",
+      idempotencyKey: "crashed-key-1",
+      catalogItemId: subCatalog!.id,
+      kind: "subscription",
+      expectedAmountCents: subCatalog!.unitAmountCents,
+      expectedCurrency: subCatalog!.currency,
+      creditsGranted: subCatalog!.creditsGranted,
+      requestParams: {
+        catalogItemId: subCatalog!.id,
+        catalogKey: subCatalog!.catalogKey,
+        kind: "subscription",
+        stripePriceId: subCatalog!.stripePriceId,
+        stripeCustomerId: "cus_f021_crash",
+        successUrl: `http://localhost:3001/billing?checkout=success&operation=${pendingOpId}`,
+        cancelUrl: "http://localhost:3001/billing?checkout=canceled",
+        integrationIdentifier: "hosted_web_0001",
+        managedPaymentsEnabled: true,
+      },
+      status: "pending",
+    });
+    const callsBeforeRecovery = mock.createdCheckoutCalls.length;
+    const recoverRes = await app.request("/api/billing/checkout/subscription", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${crashUser.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ idempotencyKey: "fresh-ui-key-2" }),
+    });
+    expect(recoverRes.status).toBe(200);
+    const recovered = (await recoverRes.json()) as { operationId: string; sessionId: string };
+    expect(recovered.operationId).toBe(pendingOpId);
+    expect(mock.createdCheckoutCalls[callsBeforeRecovery]?.options?.idempotencyKey).toBe(
+      `the-house:checkout:${pendingOpId}`,
+    );
 
     // F-004: Delayed post-cancel invoice, proration invoice, and duplicate-period invoice never double-grant
     const invUser = await seedUser("f004-invoices");
@@ -3170,65 +3424,74 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
       expect(resRow?.state).toBe("refunded");
     }
 
-    // Completed ("ready") review that was already settled stays settled when superseded
-    const readyRes = await reviewApp.request("/api/agent-learning/reviews", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        agentProfileId: fixture.agentProfileId,
-        gameIds: [fixture.gameId],
-        idempotencyKey: "f006-supersede-ready",
-        modelTier: "high_craft",
-        useHouseCredits: true,
-      }),
-    });
-    expect(readyRes.status).toBe(200);
-    const { reviewId: readyReviewId } = (await readyRes.json()) as { reviewId: string };
-    const { storeFields } = await import("../services/payload-storage.js");
-    await db.transaction(async (tx) => {
-      await settleOwnerLearningReviewCredits(tx, {
-        reviewId: readyReviewId,
-        ownerUserId: fixture.ownerUserId,
+    // Both completed ("no_change" AND "ready") reviews that were already settled stay settled when superseded
+    for (const completedStatus of ["no_change", "ready"] as const) {
+      const completedRes = await reviewApp.request("/api/agent-learning/reviews", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          agentProfileId: fixture.agentProfileId,
+          gameIds: [fixture.gameId],
+          idempotencyKey: `f006-supersede-${completedStatus}`,
+          modelTier: "high_craft",
+          useHouseCredits: true,
+        }),
       });
-      await tx
-        .update(schema.agentLearningReviews)
-        .set(
-          await storeFields(
-            {
-              analysisStatus: "no_change",
-              stage: "complete",
-              result: {
-                summary: "Strategy already fits recent games.",
-                diagnostics: [],
-                proposal: null,
-              } as unknown as NonNullable<
-                import("../services/payload-storage.js").Hydrated<
-                  typeof schema.agentLearningReviews.$inferSelect
-                >["result"]
-              >,
-            },
-            { result: "json-gzip" },
-          ),
-        )
-        .where(eq(schema.agentLearningReviews.id, readyReviewId));
-    });
-    expect((await readHouseCreditWallet(db, fixture.ownerUserId)).totalCredits).toBe(165);
+      expect(completedRes.status).toBe(200);
+      const { reviewId: completedReviewId } = (await completedRes.json()) as { reviewId: string };
+      const { storeFields } = await import("../services/payload-storage.js");
+      await db.transaction(async (tx) => {
+        await settleOwnerLearningReviewCredits(tx, {
+          reviewId: completedReviewId,
+          ownerUserId: fixture.ownerUserId,
+        });
+        await tx
+          .update(schema.agentLearningReviews)
+          .set(
+            await storeFields(
+              {
+                analysisStatus: completedStatus,
+                stage: "complete",
+                result: {
+                  summary:
+                    completedStatus === "ready"
+                      ? "Refined strategy ready for review."
+                      : "Strategy already fits recent games.",
+                  diagnostics: [],
+                  proposal: null,
+                } as unknown as NonNullable<
+                  import("../services/payload-storage.js").Hydrated<
+                    typeof schema.agentLearningReviews.$inferSelect
+                  >["result"]
+                >,
+              },
+              { result: "json-gzip" },
+            ),
+          )
+          .where(eq(schema.agentLearningReviews.id, completedReviewId));
+      });
+      const balanceBeforeSupersede = (await readHouseCreditWallet(db, fixture.ownerUserId))
+        .totalCredits;
 
-    await db.transaction(async (tx) => {
-      const locked = await lockOwnerLearningReviewForProfileMutation(tx, {
-        ownerUserId: fixture.ownerUserId,
-        agentProfileId: fixture.agentProfileId,
+      await db.transaction(async (tx) => {
+        const locked = await lockOwnerLearningReviewForProfileMutation(tx, {
+          ownerUserId: fixture.ownerUserId,
+          agentProfileId: fixture.agentProfileId,
+        });
+        await resolveOwnerLearningReviewForProfileMutation(tx, {
+          review: locked,
+          analyticalRevisionChanged: true,
+          nowIso: now.toISOString(),
+        });
       });
-      await resolveOwnerLearningReviewForProfileMutation(tx, {
-        review: locked,
-        analyticalRevisionChanged: true,
-        nowIso: now.toISOString(),
-      });
-    });
-    expect((await readHouseCreditWallet(db, fixture.ownerUserId)).totalCredits).toBe(165);
+      expect((await readHouseCreditWallet(db, fixture.ownerUserId)).totalCredits).toBe(
+        balanceBeforeSupersede,
+      );
+    }
+    expect((await readHouseCreditWallet(db, fixture.ownerUserId)).totalCredits).toBe(130);
   });
 
   test("F-012: custom-game host-status and operator release-credits reject Puzzler games with 404", async () => {
@@ -3289,12 +3552,20 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
       name: "LockOrderB",
       personality: "Swift",
     });
-    await saveModelPreference(db, ownerA.id, agentA.profile.id, {
-      catalogId: "anthropic:claude-opus-5-5",
-    });
-    await saveModelPreference(db, ownerB.id, agentB.profile.id, {
-      catalogId: "anthropic:claude-opus-5-5",
-    });
+    await saveModelPreference(
+      db,
+      ownerA.id,
+      agentA.profile.id,
+      { catalogId: "anthropic:claude-opus-5-5" },
+      { acceptedMaxFrontierAnchor: 75 },
+    );
+    await saveModelPreference(
+      db,
+      ownerB.id,
+      agentB.profile.id,
+      { catalogId: "anthropic:claude-opus-5-5" },
+      { acceptedMaxFrontierAnchor: 75 },
+    );
 
     await db.transaction(async (tx) => {
       await grantPurchasedCredits(tx, {

@@ -133,9 +133,11 @@ CREATE INDEX IF NOT EXISTS credit_reservations_user_state_idx
   ON credit_reservations (user_id, state, created_at);
 --> statement-breakpoint
 
--- Additively extend `credit_accounts` so subscription expiration can preserve
--- grant funds backing active Studio holds and automatically expire leftovers when holds close.
-ALTER TABLE credit_accounts ADD COLUMN IF NOT EXISTS expire_grant_after_holds boolean NOT NULL DEFAULT false;
+-- Additively extend `credit_accounts` so subscription expiration tracks the exact
+-- expired grant millicredits backing active Studio holds independently from future renewals,
+-- and automatically sweeps leftovers when those holds close.
+ALTER TABLE credit_accounts ADD COLUMN IF NOT EXISTS protected_expired_grant_millicredits bigint NOT NULL DEFAULT 0;
+ALTER TABLE credit_accounts ADD COLUMN IF NOT EXISTS protected_expired_grant_cutoff_at timestamptz;
 --> statement-breakpoint
 
 -- Additively extend the append-only `credit_ledger_entries` table (from 0219) so Stripe

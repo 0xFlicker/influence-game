@@ -12,10 +12,15 @@ import {
   preferredClaudeCatalogId,
   isKatanaGrokSelection,
   modelPricingTier,
+  frontierAnchorCredits,
   frontierSeatCreditSchedule,
   isModelEntitled,
   type ProviderProfileId,
 } from "@influence/engine";
+import {
+  isValidAuthorizedFrontierCredits,
+  MAX_AUTHORIZED_FRONTIER_CREDITS,
+} from "../services/frontier-seat-billing.js";
 import type { DrizzleDB } from "../db/index.js";
 import { requireAuth, type AuthEnv } from "../middleware/auth.js";
 import { readModelLifecycle } from "../services/model-lifecycle-settings.js";
@@ -66,9 +71,37 @@ export function createProviderModelRoutes(
 
   app.patch("/api/agent-profiles/:id/model-preference", requireAuth(db), async c => {
     const body = await c.req.json().catch(() => null);
-    if (!body || Object.keys(body).some(key => key !== "modelPreference") || !Object.hasOwn(body, "modelPreference")) return c.json({ error: "Provide modelPreference" }, 400);
-    try { return c.json(await saveModelPreference(db, c.get("user").id, c.req.param("id"), body.modelPreference)); }
-    catch (error) { return c.json({ error: error instanceof Error ? error.message : "Invalid preference" }, error instanceof GameModelRoutingError ? error.status : 400); }
+    if (
+      !body ||
+      typeof body !== "object" ||
+      Array.isArray(body) ||
+      Object.keys(body).some(key => key !== "modelPreference" && key !== "acceptedMaxFrontierAnchor") ||
+      !Object.hasOwn(body, "modelPreference")
+    ) {
+      return c.json({ error: "Provide modelPreference" }, 400);
+    }
+    let acceptedMaxFrontierAnchor: number | undefined;
+    if (body.acceptedMaxFrontierAnchor !== undefined) {
+      if (!isValidAuthorizedFrontierCredits(body.acceptedMaxFrontierAnchor)) {
+        return c.json(
+          { error: `acceptedMaxFrontierAnchor must be an integer between 0 and ${MAX_AUTHORIZED_FRONTIER_CREDITS}` },
+          400,
+        );
+      }
+      acceptedMaxFrontierAnchor = body.acceptedMaxFrontierAnchor;
+    }
+    try {
+      return c.json(
+        await saveModelPreference(db, c.get("user").id, c.req.param("id"), body.modelPreference, {
+          acceptedMaxFrontierAnchor,
+        }),
+      );
+    } catch (error) {
+      return c.json(
+        { error: error instanceof Error ? error.message : "Invalid preference" },
+        error instanceof GameModelRoutingError ? error.status : 400,
+      );
+    }
   });
   app.get("/api/model-routing/games/:id", requireAuth(db), async c => {
     try { return c.json(await readGameModelRouting(db, c.get("user").id, c.req.param("id"))); }
@@ -157,6 +190,7 @@ export async function providerModelInventory(
       const listing = listingByProvider.get(entry.providerProfileId);
       const pricingTier = modelPricingTier(entry.id, tierOverrides);
       const entitled = isModelEntitled({ catalogId: entry.id }, { privileged, hasGameMasterPass, allowFrontier: true }, tierOverrides);
+      const anchorCredits = frontierAnchorCredits(entry.id, tierOverrides);
       const frontierSeatCredits = frontierSeatCreditSchedule(entry.id, tierOverrides);
       return {
       catalogId: entry.id,
@@ -178,6 +212,7 @@ export async function providerModelInventory(
       metadata: entry.metadata,
       pricingTier,
       entitled,
+      frontierAnchorCredits: anchorCredits,
       frontierSeatCredits,
     };
     });

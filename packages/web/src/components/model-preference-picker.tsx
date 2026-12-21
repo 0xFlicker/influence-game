@@ -3,9 +3,6 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import {
-  FREE_MODEL_CATALOG_IDS,
-  FRONTIER_MODEL_CATALOG_IDS,
-  PRO_INCLUDED_MODEL_CATALOG_IDS,
   frontierSeatCreditSchedule,
   modelPricingTier,
   type ModelPreference,
@@ -26,6 +23,10 @@ const TIER_SORT_ORDER = {
   operator: 3,
 } as const;
 
+export interface ModelPreferenceSelectionMeta {
+  acceptedMaxFrontierAnchor: number;
+}
+
 export function ModelPreferencePicker({
   value,
   onChange,
@@ -41,7 +42,7 @@ export function ModelPreferencePicker({
   showPricing?: boolean;
   showIdentifier?: boolean;
   value: ModelPreference;
-  onChange: (value: ModelPreference) => void;
+  onChange: (value: ModelPreference, meta?: ModelPreferenceSelectionMeta) => void;
   allowDefault?: boolean;
   disabled?: boolean;
   inventory?: ProviderModelInventoryEntry[];
@@ -51,44 +52,66 @@ export function ModelPreferencePicker({
   const privileged =
     account?.roles?.some((role) => role === "admin" || role === "sysop") ??
     false;
-  const [models, setModels] = useState<ProviderModelInventoryEntry[]>([]);
-  const [inventoryLoaded, setInventoryLoaded] = useState(Boolean(inventory));
-  const [loadedCutoffs, setLoadedCutoffs] = useState<HouseModelCutoffs>({});
-  const [hasGameMasterPass, setHasGameMasterPass] = useState(privileged);
-  const [opened, setOpened] = useState(false);
+  const [fetchedInventory, setFetchedInventory] = useState<{
+    key: string;
+    status: "ready" | "error";
+    models: ProviderModelInventoryEntry[];
+    cutoffs: HouseModelCutoffs;
+    hasGameMasterPass: boolean;
+  } | null>(null);
+  const [retryAttempt, setRetryAttempt] = useState(0);
   const accountId = account?.id;
-  const shouldLoad = privileged || opened || value !== "default";
+  const fetchKey = `${accountId ?? ""}:${retryAttempt}`;
+
   useEffect(() => {
-    if (!accountId || inventory || !shouldLoad) return;
+    if (inventory !== undefined || !accountId) return;
     let active = true;
     void getProviderModels()
       .then((result) => {
         if (!Array.isArray(result.models))
           throw new Error("Invalid model inventory");
         if (active) {
-          setModels(result.models);
-          setInventoryLoaded(true);
-          setLoadedCutoffs(result.cutoffs ?? {});
-          if (result.entitlements) {
-            setHasGameMasterPass(
-              result.entitlements.privileged || result.entitlements.hasGameMasterPass,
-            );
-          }
+          setFetchedInventory({
+            key: fetchKey,
+            status: "ready",
+            models: result.models,
+            cutoffs: result.cutoffs ?? {},
+            hasGameMasterPass: result.entitlements
+              ? result.entitlements.privileged || result.entitlements.hasGameMasterPass
+              : privileged,
+          });
         }
       })
       .catch(() => {
-        if (active)
+        if (active) {
+          setFetchedInventory({
+            key: fetchKey,
+            status: "error",
+            models: [],
+            cutoffs: {},
+            hasGameMasterPass: privileged,
+          });
           console.warn(
-            "Model catalog request failed; retaining current choices.",
+            "Model catalog request failed; keeping policy-controlled choices unavailable until retry.",
           );
+        }
       });
     return () => {
       active = false;
     };
-  }, [accountId, inventory, shouldLoad]);
-  const effectiveCutoffs = cutoffs ?? loadedCutoffs;
-  const effectiveProAccess = privileged || hasGameMasterPass;
-  const hasServerInventory = inventory !== undefined || inventoryLoaded;
+  }, [accountId, fetchKey, inventory, privileged]);
+
+  const currentFetch = fetchedInventory?.key === fetchKey ? fetchedInventory : null;
+  const inventoryStatus: "ready" | "loading" | "error" =
+    inventory !== undefined
+      ? "ready"
+      : currentFetch
+        ? currentFetch.status
+        : "loading";
+  const models = currentFetch?.models ?? [];
+  const effectiveCutoffs = cutoffs ?? currentFetch?.cutoffs ?? {};
+  const effectiveProAccess = privileged || (currentFetch?.hasGameMasterPass ?? false);
+  const hasServerInventory = inventory !== undefined || inventoryStatus === "ready";
   const selected = value === "default" ? "default" : value.catalogId;
   const discovered = new Map((inventory ?? models).map(model => [model.catalogId, model]));
   const choices = new Map<string, string>();
@@ -96,15 +119,6 @@ export function ModelPreferencePicker({
     // Live server inventory is authoritative — never reconstruct models removed by admin policy.
     for (const model of discovered.values()) {
       choices.set(model.catalogId, model.displayName);
-    }
-  } else {
-    for (const id of [
-      ...FREE_MODEL_CATALOG_IDS,
-      ...PRO_INCLUDED_MODEL_CATALOG_IDS,
-      ...FRONTIER_MODEL_CATALOG_IDS,
-    ]) {
-      const entry = modelCatalogEntryById(id);
-      if (entry) choices.set(id, entry.displayName);
     }
   }
   const selectedUnavailableByPolicy =
@@ -114,13 +128,11 @@ export function ModelPreferencePicker({
   const details = discovered.get(selected);
   const metadata =
     details?.metadata ?? modelCatalogEntryById(selected)?.metadata;
-  const selectedTier = selected === "default"
+  const selectedTier = selected === "default" || !hasServerInventory || selectedUnavailableByPolicy
     ? null
-    : selectedUnavailableByPolicy
-      ? null
-      : (details?.pricingTier ?? modelPricingTier(selected));
+    : (details?.pricingTier ?? modelPricingTier(selected));
   const selectedFrontierSchedule =
-    selected === "default" || selectedUnavailableByPolicy
+    selected === "default" || !hasServerInventory || selectedUnavailableByPolicy
       ? null
       : (details?.frontierSeatCredits ?? frontierSeatCreditSchedule(selected));
 
@@ -144,16 +156,22 @@ export function ModelPreferencePicker({
       : []),
     ...sortedChoices.map(([key, label]) => {
       const discoveredEntry = discovered.get(key);
+      const awaitingInventory = !hasServerInventory;
       const unavailableByPolicy = hasServerInventory && !discoveredEntry;
       const retirement = modelRetirement(key, discoveredEntry?.metadata, effectiveCutoffs[key]);
       const tier = discoveredEntry?.pricingTier ?? modelPricingTier(key);
-      const entitled = unavailableByPolicy
+      const entitled = awaitingInventory || unavailableByPolicy
         ? false
         : (discoveredEntry?.entitled ??
             (privileged || tier === "free" || tier === "frontier" || (tier === "pro_included" && effectiveProAccess)));
       const schedule = discoveredEntry?.frontierSeatCredits ?? frontierSeatCreditSchedule(key);
       let tierDetail: string | undefined;
-      if (unavailableByPolicy) {
+      if (awaitingInventory) {
+        tierDetail =
+          inventoryStatus === "error"
+            ? "Unavailable — could not verify model policy"
+            : "Checking model availability…";
+      } else if (unavailableByPolicy) {
         tierDetail = "Unavailable under current policy";
       } else if (tier === "free") {
         tierDetail = "Free";
@@ -175,7 +193,7 @@ export function ModelPreferencePicker({
         value: key,
         label,
         detail: combinedDetail,
-        disabled: Boolean(unavailableByPolicy || retirement?.retired || !entitled),
+        disabled: Boolean(awaitingInventory || unavailableByPolicy || retirement?.retired || !entitled),
       };
     }),
   ];
@@ -188,12 +206,38 @@ export function ModelPreferencePicker({
           value={selected}
           options={options}
           showIdentifier={showIdentifier}
-          onOpen={() => setOpened(true)}
-          onChange={(next) =>
-            onChange(next === "default" ? "default" : { catalogId: next })
-          }
+          onChange={(next) => {
+            if (next === "default") {
+              onChange("default", { acceptedMaxFrontierAnchor: 0 });
+              return;
+            }
+            const picked = discovered.get(next);
+            const acceptedAnchor =
+              picked?.pricingTier === "frontier" &&
+              typeof picked.frontierAnchorCredits === "number"
+                ? picked.frontierAnchorCredits
+                : 0;
+            onChange({ catalogId: next }, { acceptedMaxFrontierAnchor: acceptedAnchor });
+          }}
         />
       </div>
+      {inventory === undefined && inventoryStatus === "loading" && accountId && (
+        <p className="text-xs text-text-secondary leading-relaxed" role="status">
+          Loading live model availability…
+        </p>
+      )}
+      {inventory === undefined && inventoryStatus === "error" && (
+        <p className="text-xs text-amber-300 leading-relaxed flex items-center gap-2" role="alert">
+          <span>Could not load live model policy. Custom model choices are disabled until verified.</span>
+          <button
+            type="button"
+            onClick={() => setRetryAttempt((n) => n + 1)}
+            className="underline hover:opacity-80 shrink-0"
+          >
+            Retry
+          </button>
+        </p>
+      )}
       <ModelRetirement catalogId={selected} metadata={metadata} cutoff={effectiveCutoffs[selected]} />
       {selectedUnavailableByPolicy && !modelRetirement(selected, metadata, effectiveCutoffs[selected])?.retired && (
         <p className="text-xs text-amber-300 leading-relaxed">

@@ -3,7 +3,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { formatCredits } from "@influence/engine/credit-metering";
 import { HouseColdStartState } from "@/components/cold-start/house-cold-start";
 import { CreditPackGrid } from "@/components/billing/credit-pack-grid";
 import { ApiError } from "@/lib/api";
@@ -17,6 +16,22 @@ import {
   type UserBillingSummary,
 } from "@/lib/billing-api";
 
+/**
+ * Formats an exact non-negative millicredit magnitude for ledger rows with up to
+ * three fractional digits (preserving exact 0.001 cr precision so 999 mCr and
+ * 1,001 mCr never round to "1 cr").
+ */
+export function formatExactMillicredits(millicredits: number): string {
+  const abs = Math.abs(Math.round(millicredits));
+  const whole = Math.floor(abs / 1_000);
+  const frac = abs % 1_000;
+  if (frac === 0) {
+    return `${whole.toLocaleString()} cr`;
+  }
+  const fracStr = String(frac).padStart(3, "0").replace(/0+$/, "");
+  return `${whole.toLocaleString()}.${fracStr} cr`;
+}
+
 export function formatLedgerSignedDelta(
   millicredits: number | null | undefined,
   fallbackWholeCredits: number,
@@ -25,7 +40,7 @@ export function formatLedgerSignedDelta(
   if (typeof millicredits === "number") {
     if (millicredits === 0) return "—";
     const sign = millicredits > 0 ? "+" : "-";
-    return `${sign}${formatCredits(Math.abs(millicredits))}`;
+    return `${sign}${formatExactMillicredits(Math.abs(millicredits))}`;
   }
   if (fallbackWholeCredits === 0) return "—";
   return `${fallbackWholeCredits > 0 ? "+" : ""}${fallbackWholeCredits.toLocaleString()} cr`;
@@ -45,7 +60,7 @@ export function formatLedgerBalanceAfter(entry: CreditLedgerEntry): string {
     typeof entry.grantBalanceAfterMillicredits === "number" &&
     typeof entry.purchasedBalanceAfterMillicredits === "number"
   ) {
-    return formatCredits(
+    return formatExactMillicredits(
       entry.grantBalanceAfterMillicredits + entry.purchasedBalanceAfterMillicredits,
     );
   }

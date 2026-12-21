@@ -40,6 +40,7 @@ export interface UnifiedHouseCreditWalletSnapshot {
   purchasedMillicredits: number;
   heldMillicredits: number;
   monthlyAllowanceMillicredits: number;
+  protectedExpiredGrantMillicredits: number;
   availableMillicredits: number;
   tier: CreditTier;
   billingMode: CreditBillingMode;
@@ -49,13 +50,21 @@ export interface UnifiedHouseCreditWalletSnapshot {
 }
 
 function toWalletSnapshot(account: CreditAccountRow): UnifiedHouseCreditWalletSnapshot {
+  const protectedExpiredMc = Math.min(
+    account.grantMillicredits,
+    Math.max(0, account.protectedExpiredGrantMillicredits),
+  );
+  const spendableGrantMc = Math.max(0, account.grantMillicredits - protectedExpiredMc);
   const availableMillicredits = Math.max(
     0,
-    account.grantMillicredits + account.purchasedMillicredits - account.heldMillicredits,
+    Math.min(
+      account.grantMillicredits + account.purchasedMillicredits - account.heldMillicredits,
+      spendableGrantMc + account.purchasedMillicredits,
+    ),
   );
   return {
     userId: account.userId,
-    monthlyBalance: Math.floor(account.grantMillicredits / MILLICREDITS_PER_CREDIT),
+    monthlyBalance: Math.floor(spendableGrantMc / MILLICREDITS_PER_CREDIT),
     purchasedGrant: Math.floor(account.purchasedMillicredits / MILLICREDITS_PER_CREDIT),
     monthlyAllowanceCap: Math.floor(
       account.monthlyAllowanceMillicredits / MILLICREDITS_PER_CREDIT,
@@ -66,6 +75,7 @@ function toWalletSnapshot(account: CreditAccountRow): UnifiedHouseCreditWalletSn
     purchasedMillicredits: account.purchasedMillicredits,
     heldMillicredits: account.heldMillicredits,
     monthlyAllowanceMillicredits: account.monthlyAllowanceMillicredits,
+    protectedExpiredGrantMillicredits: protectedExpiredMc,
     availableMillicredits,
     tier: account.tier,
     billingMode: account.billingMode,
@@ -251,8 +261,17 @@ export async function grantSubscriptionMonthlyCredits(
 
   const grantMc = input.monthlyGrant * MILLICREDITS_PER_CREDIT;
   const capMc = grantMc * input.rolloverCapMultiplier;
-  const nextGrantMc = Math.min(wallet.grantMillicredits + grantMc, capMc);
-  const deltaMc = nextGrantMc - wallet.grantMillicredits;
+  // Keep any previously-expired grant millicredits that are solely backing active Studio holds
+  // strictly separated from the new subscription rollover allowance so resubscription can never
+  // revive expired credits into spendable balance.
+  const protectedExpiredMc = Math.min(
+    wallet.grantMillicredits,
+    Math.max(0, wallet.protectedExpiredGrantMillicredits),
+  );
+  const activeGrantMc = wallet.grantMillicredits - protectedExpiredMc;
+  const nextActiveGrantMc = Math.min(activeGrantMc + grantMc, capMc);
+  const deltaMc = nextActiveGrantMc - activeGrantMc;
+  const nextGrantMc = protectedExpiredMc + nextActiveGrantMc;
   const now = new Date();
   const nextTier: CreditTier = wallet.tier === "free" ? "pro_viewer" : wallet.tier;
 
@@ -262,7 +281,7 @@ export async function grantSubscriptionMonthlyCredits(
       tier: nextTier,
       grantMillicredits: nextGrantMc,
       monthlyAllowanceMillicredits: capMc,
-      expireGrantAfterHolds: false,
+      protectedExpiredGrantMillicredits: protectedExpiredMc,
       periodStart: now,
       version: wallet.version + 1,
       updatedAt: now,
@@ -400,8 +419,8 @@ export async function expireMonthlyAllowanceOnCancellation(
   }
 
   // Preserve only the grant funds actively backing open Studio holds so holds remain
-  // 100% funded until settled/released; any remaining protected grant expires automatically
-  // when those holds close (`expireGrantAfterHolds = true`).
+  // 100% funded until settled/released; track the exact protected expired amount so
+  // resubscription can never revive it and hold close sweeps any unused portion.
   const minGrantNeededForHoldsMc = Math.max(
     0,
     wallet.heldMillicredits - wallet.purchasedMillicredits,
@@ -417,7 +436,8 @@ export async function expireMonthlyAllowanceOnCancellation(
       tier: nextTier,
       grantMillicredits: protectedGrantMc,
       monthlyAllowanceMillicredits: 0,
-      expireGrantAfterHolds: protectedGrantMc > 0,
+      protectedExpiredGrantMillicredits: protectedGrantMc,
+      protectedExpiredGrantCutoffAt: protectedGrantMc > 0 ? now : null,
       version: wallet.version + 1,
       updatedAt: now,
     })
@@ -515,7 +535,11 @@ export async function reserveHouseCredits(
     );
   }
 
-  const fromGrantMc = Math.min(wallet.grantMillicredits, amountMc);
+  const spendableGrantMc = Math.max(
+    0,
+    wallet.grantMillicredits - wallet.protectedExpiredGrantMillicredits,
+  );
+  const fromGrantMc = Math.min(spendableGrantMc, amountMc);
   const fromPurchasedMc = amountMc - fromGrantMc;
   const fromMonthlyWhole = Math.floor(fromGrantMc / MILLICREDITS_PER_CREDIT);
   const fromPurchasedWhole = input.amount - fromMonthlyWhole;
@@ -641,8 +665,12 @@ export async function settleHouseCredits(
   const restorePurchasedMc = Math.min(reservation.purchasedDebitedMillicredits, rebateMc);
   const remainingRebateMc = rebateMc - restorePurchasedMc;
   const canRestoreGrant = wallet.monthlyAllowanceMillicredits > 0;
+  const activeGrantForCapMc = Math.max(
+    0,
+    wallet.grantMillicredits - wallet.protectedExpiredGrantMillicredits,
+  );
   const grantHeadroomMc = canRestoreGrant
-    ? Math.max(0, wallet.monthlyAllowanceMillicredits - wallet.grantMillicredits)
+    ? Math.max(0, wallet.monthlyAllowanceMillicredits - activeGrantForCapMc)
     : 0;
   const actualGrantDeltaMc = Math.min(
     reservation.monthlyDebitedMillicredits,
@@ -765,8 +793,12 @@ export async function refundHouseCredits(
   const remainingGrantMc =
     reservation.monthlyDebitedMillicredits - reservation.refundedMonthlyMillicredits;
   const canRestoreGrant = wallet.monthlyAllowanceMillicredits > 0;
+  const activeGrantForCapMc = Math.max(
+    0,
+    wallet.grantMillicredits - wallet.protectedExpiredGrantMillicredits,
+  );
   const grantHeadroomMc = canRestoreGrant
-    ? Math.max(0, wallet.monthlyAllowanceMillicredits - wallet.grantMillicredits)
+    ? Math.max(0, wallet.monthlyAllowanceMillicredits - activeGrantForCapMc)
     : 0;
   const grantDeltaMc = Math.min(remainingGrantMc, grantHeadroomMc);
   // Never underpay a full cancellation/failure refund if the subscription expired or rollover cap is full.
@@ -856,13 +888,24 @@ export async function readHouseCreditWallet(
   const purchasedMillicredits = account?.purchasedMillicredits ?? 0;
   const heldMillicredits = account?.heldMillicredits ?? 0;
   const monthlyAllowanceMillicredits = account?.monthlyAllowanceMillicredits ?? 0;
+  const protectedExpiredGrantMillicredits = Math.min(
+    grantMillicredits,
+    Math.max(0, account?.protectedExpiredGrantMillicredits ?? 0),
+  );
+  const spendableGrantMillicredits = Math.max(
+    0,
+    grantMillicredits - protectedExpiredGrantMillicredits,
+  );
   const availableMillicredits = Math.max(
     0,
-    grantMillicredits + purchasedMillicredits - heldMillicredits,
+    Math.min(
+      grantMillicredits + purchasedMillicredits - heldMillicredits,
+      spendableGrantMillicredits + purchasedMillicredits,
+    ),
   );
 
   return {
-    monthlyBalance: Math.floor(grantMillicredits / MILLICREDITS_PER_CREDIT),
+    monthlyBalance: Math.floor(spendableGrantMillicredits / MILLICREDITS_PER_CREDIT),
     purchasedGrant: Math.floor(purchasedMillicredits / MILLICREDITS_PER_CREDIT),
     totalCredits: Math.floor(availableMillicredits / MILLICREDITS_PER_CREDIT),
     heldCredits: Math.ceil(heldMillicredits / MILLICREDITS_PER_CREDIT),
@@ -872,6 +915,7 @@ export async function readHouseCreditWallet(
     grantMillicredits,
     purchasedMillicredits,
     heldMillicredits,
+    protectedExpiredGrantMillicredits,
     availableMillicredits,
     billingMode: account?.billingMode ?? ("credit_enforced" as CreditBillingMode),
     updatedAt: account?.updatedAt.toISOString() ?? null,

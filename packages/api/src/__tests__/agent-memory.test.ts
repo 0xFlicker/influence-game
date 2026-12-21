@@ -808,5 +808,63 @@ describe("Phase 2 Cross-Game Agent Memory Notebook", () => {
       viewerUserId: owner.userId,
     });
     expect(afterBadDelete.notebook.opponents).toHaveLength(1);
+
+    // F-018: Expired compaction lease still owned by the same worker must requeue (never strand in processing)
+    const game4Id = randomUUID();
+    await db.insert(schema.games).values({
+      id: game4Id,
+      slug: `f018-exp-${game4Id.slice(0, 8)}`,
+      gameKind: "influence",
+      trackType: "free",
+      status: "completed",
+      minPlayers: 2,
+      maxPlayers: 2,
+      endedAt: completedAt,
+      config: JSON.stringify({}),
+    });
+    await db.insert(schema.gamePlayers).values([
+      {
+        id: randomUUID(),
+        gameId: game4Id,
+        userId: owner.userId,
+        agentProfileId: owner.agentId,
+        persona: JSON.stringify({ name: "GuardOwner" }),
+        agentConfig: "{}",
+      },
+      {
+        id: randomUUID(),
+        gameId: game4Id,
+        userId: rival.userId,
+        agentProfileId: rival.agentId,
+        persona: JSON.stringify({ name: "SecretRumorAuthor" }),
+        agentConfig: "{}",
+      },
+    ]);
+    const [job4Id] = await db.transaction((tx) =>
+      enqueueAgentMemoryCompactionsInTransaction(tx, { gameId: game4Id, gameKind: "influence" }),
+    );
+    const claim4 = await claimAgentMemoryCompactionJob(db, { targetJobId: job4Id });
+    expect(claim4).not.toBeNull();
+    const expiredOutcome = await runClaimedAgentMemoryCompactionJob(db, claim4!, {
+      provider: {
+        modelName: "gpt-6-luna",
+        async compact() {
+          // Simulate lease expiring while this same worker still holds leaseId
+          await db
+            .update(schema.agentMemoryCompactionJobs)
+            .set({ leaseUntil: new Date(Date.now() - 10_000).toISOString() })
+            .where(eq(schema.agentMemoryCompactionJobs.id, job4Id!));
+          return validResponse;
+        },
+      },
+    });
+    expect(expiredOutcome.status).toBe("retry_queued");
+    const [job4After] = await db
+      .select()
+      .from(schema.agentMemoryCompactionJobs)
+      .where(eq(schema.agentMemoryCompactionJobs.id, job4Id!));
+    expect(job4After?.status).toBe("queued");
+    expect(job4After?.leaseId).toBeNull();
+    expect(job4After?.errorCode).toBe("lease_expired");
   });
 });

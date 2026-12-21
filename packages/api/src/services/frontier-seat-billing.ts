@@ -28,6 +28,17 @@ type BillingTx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 
 export const FRONTIER_SEAT_RESERVATION_REASON = "frontier_seat" as const;
 export const CUSTOM_GAME_HOST_RESERVATION_REASON = "custom_game_host" as const;
+/** Upper bound compatible with PostgreSQL `integer` and well above max Frontier pricing. */
+export const MAX_AUTHORIZED_FRONTIER_CREDITS = 10_000;
+
+export function isValidAuthorizedFrontierCredits(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value >= 0 &&
+    value <= MAX_AUTHORIZED_FRONTIER_CREDITS
+  );
+}
 
 export function frontierSeatReservationId(gameId: string, seatId: string): string {
   return `frontier-seat:${gameId}:${seatId}`;
@@ -85,19 +96,26 @@ export function parseCustomModelRule(
 
 /**
  * Computes the Frontier anchor credits authorized when a user explicitly saves
- * an agent profile's `modelPreference`. Free / Pro / Operator / default models
- * authorize `0` Frontier anchor credits so a later reclassification to Frontier
- * can never silently bill the owner.
+ * an agent profile's `modelPreference`.
+ *
+ * Fail-closed (F-008): NEVER auto-derive paid authorization from the server's
+ * current live anchor! A model displayed as Free can be reclassified to Frontier
+ * before the request hits the server; unless the owner explicitly supplied
+ * `acceptedMaxFrontierAnchor`, the stored authorization is `0`.
  */
 export async function resolveProfileAuthorizedFrontierAnchor(
   db: Pick<DrizzleDB, "select">,
   modelPreference: ModelPreference,
+  acceptedMaxFrontierAnchor?: number | null,
 ): Promise<number> {
   if (modelPreference === "default") return 0;
   const { tierOverrides } = await readModelPolicy(db);
   const tier = modelPricingTier(modelPreference.catalogId, tierOverrides);
   if (tier !== "frontier") return 0;
-  return frontierAnchorCredits(modelPreference.catalogId, tierOverrides) ?? 0;
+  if (isValidAuthorizedFrontierCredits(acceptedMaxFrontierAnchor)) {
+    return acceptedMaxFrontierAnchor;
+  }
+  return 0;
 }
 
 /**
@@ -107,12 +125,12 @@ export async function resolveProfileAuthorizedFrontierAnchor(
  * - Non-Frontier models always authorize `0` so a later reclassification never
  *   incurs surprise charges.
  * - If the caller explicitly accepted a maximum charge (`acceptedMaxFrontierCredits`),
- *   that non-negative integer cap is stored on the seat.
- * - Otherwise, if the owner explicitly chose the model on their profile while its
- *   anchor was at or above the current live anchor (`profileAuthorizedAnchor >= liveAnchor`),
+ *   that bounded non-negative integer cap is stored on the seat.
+ * - Otherwise, if the owner explicitly accepted a paid anchor on their profile
+ *   (`profileAuthorizedAnchor > 0 && profileAuthorizedAnchor >= liveAnchor`),
  *   the seat authorizes up to the lobby's `maxPlayers` quote at that live anchor.
- * - Otherwise (e.g. saved while Free with anchor `0`, or price increased since
- *   saving, or missing authorization), the seat authorizes `0` (fail-closed).
+ * - Otherwise (saved while Free, unconfirmed, or price increased), the seat
+ *   authorizes `0` (fail-closed).
  */
 export async function resolveSeatAuthorizedFrontierCredits(
   db: Pick<DrizzleDB, "select">,
@@ -129,17 +147,14 @@ export async function resolveSeatAuthorizedFrontierCredits(
   const tier = modelPricingTier(input.modelPreference.catalogId, tierOverrides);
   if (tier !== "frontier") return 0;
 
-  if (
-    typeof input.acceptedMaxFrontierCredits === "number" &&
-    Number.isSafeInteger(input.acceptedMaxFrontierCredits) &&
-    input.acceptedMaxFrontierCredits >= 0
-  ) {
+  if (isValidAuthorizedFrontierCredits(input.acceptedMaxFrontierCredits)) {
     return input.acceptedMaxFrontierCredits;
   }
 
   const liveAnchor = frontierAnchorCredits(input.modelPreference.catalogId, tierOverrides);
   if (
     typeof input.profileAuthorizedAnchor === "number" &&
+    input.profileAuthorizedAnchor > 0 &&
     liveAnchor !== null &&
     input.profileAuthorizedAnchor >= liveAnchor
   ) {

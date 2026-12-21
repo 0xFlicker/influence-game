@@ -533,6 +533,9 @@ export function AgentForm({
   const [modelPreference, setModelPreference] = useState<ModelPreference>(
     initialSnapshot.modelPreference ?? "default",
   );
+  const [acceptedMaxFrontierAnchor, setAcceptedMaxFrontierAnchor] = useState<
+    number | undefined
+  >(undefined);
   const [strategyStyle, setStrategyStyle] = useState(
     initialSnapshot.strategyStyle,
   );
@@ -2304,7 +2307,12 @@ export function AgentForm({
       if (suggested && !(await decideCandidate("selected", true, suggested))) return;
       const params: AgentProfileWriteParams = {
         ...(!isEditing || JSON.stringify(modelPreference) !== JSON.stringify(initialSnapshot.modelPreference)
-          ? { modelPreference }
+          ? {
+              modelPreference,
+              ...(acceptedMaxFrontierAnchor !== undefined
+                ? { acceptedMaxFrontierAnchor }
+                : {}),
+            }
           : {}),
         voiceId,
         name: name.trim(),
@@ -3109,7 +3117,10 @@ export function AgentForm({
       <ModelPreferencePicker
         compact
         value={modelPreference}
-        onChange={setModelPreference}
+        onChange={(next, meta) => {
+          setModelPreference(next);
+          setAcceptedMaxFrontierAnchor(meta?.acceptedMaxFrontierAnchor);
+        }}
         disabled={submitting || draftRecovering}
       />
       <AgentVoicePicker
@@ -3225,7 +3236,10 @@ export function AgentForm({
           voiceId={voiceId}
           onVoiceChange={setVoiceId}
           modelPreference={modelPreference}
-          onModelPreferenceChange={setModelPreference}
+          onModelPreferenceChange={(next, meta) => {
+            setModelPreference(next);
+            setAcceptedMaxFrontierAnchor(meta?.acceptedMaxFrontierAnchor);
+          }}
           paused={revealStagePaused}
           onAccept={async () => {
             const acceptResolved = async (resolved: CharacterImageDraft) => {

@@ -1418,17 +1418,37 @@ export async function runClaimedAgentMemoryCompactionJob(
         .from(schema.agentMemoryCompactionJobs)
         .where(eq(schema.agentMemoryCompactionJobs.id, job.id))
         .for("update");
-      const leaseExpired =
-        activeJob?.leaseUntil !== null &&
-        activeJob?.leaseUntil !== undefined &&
-        Date.parse(activeJob.leaseUntil) <= Date.parse(commitNowIso);
       if (
         !activeJob ||
         activeJob.status !== "processing" ||
-        activeJob.leaseId !== job.leaseId ||
-        leaseExpired
+        activeJob.leaseId !== job.leaseId
       ) {
         return { outcome: "lease_lost" as const };
+      }
+
+      const leaseExpired =
+        activeJob.leaseUntil !== null &&
+        Date.parse(activeJob.leaseUntil) <= Date.parse(commitNowIso);
+      if (leaseExpired) {
+        // Same worker still owns the job row, but its 120s lease expired during inference.
+        // Never apply stale output; release the lock and schedule a bounded retry (or fail
+        // if attempts are exhausted) so the job is never stranded in `processing`.
+        const canRetryExpired = activeJob.attempt < AGENT_MEMORY_MAX_ATTEMPTS;
+        await tx
+          .update(schema.agentMemoryCompactionJobs)
+          .set({
+            status: canRetryExpired ? "queued" : "failed",
+            leaseId: null,
+            leaseUntil: null,
+            errorCode: "lease_expired",
+            errorMessage: "Compaction lease expired before commit; discarded stale output.",
+            updatedAt: commitNowIso,
+            ...(canRetryExpired ? {} : { completedAt: commitNowIso }),
+          })
+          .where(eq(schema.agentMemoryCompactionJobs.id, job.id));
+        return {
+          outcome: canRetryExpired ? ("retry_queued" as const) : ("failed" as const),
+        };
       }
 
       // Re-verify memory is still enabled for this profile inside the lock.
@@ -1510,6 +1530,9 @@ export async function runClaimedAgentMemoryCompactionJob(
 
     if (commitOutcome.outcome === "lease_lost" || commitOutcome.outcome === "skipped") {
       return { status: "skipped" };
+    }
+    if (commitOutcome.outcome === "failed") {
+      return { status: "failed" };
     }
     if (commitOutcome.outcome === "retry_queued") {
       fireAndForgetAsyncJob("agent_memory_compaction", job.id, {

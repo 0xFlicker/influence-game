@@ -3,7 +3,11 @@ import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js
 import { recordAgentCreated, recordAgentReady } from "./campaign-conversions.js";
 import { parseAgentEntryIntent, saveAgentEntryIntent } from "./agent-entry-intents.js";
 import { authorizedModelPreference, GameModelRoutingError } from "./game-model-routing.js";
-import { resolveProfileAuthorizedFrontierAnchor } from "./frontier-seat-billing.js";
+import {
+  isValidAuthorizedFrontierCredits,
+  MAX_AUTHORIZED_FRONTIER_CREDITS,
+  resolveProfileAuthorizedFrontierAnchor,
+} from "./frontier-seat-billing.js";
 import { normalizeModelPreference, type ModelPreference } from "@influence/engine";
 import { loadPayloads } from "./payload-storage.js";
 import { currentReviewIdentity, reviewStrategyField } from "./owner-learning-game.js";
@@ -68,6 +72,7 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3
 const CREATE_AGENT_FIELDS = new Set([
   "creationRequestId",
   "modelPreference",
+  "acceptedMaxFrontierAnchor",
   "voiceId",
   "entryIntent",
   "displayName",
@@ -90,6 +95,7 @@ const CREATE_AGENT_FIELDS = new Set([
 const UPDATE_AGENT_FIELDS = new Set([
   "agentId",
   "modelPreference",
+  "acceptedMaxFrontierAnchor",
   "voiceId",
   "entryIntent",
   "displayName",
@@ -189,6 +195,7 @@ export type UpdateOwnedAgentInput = Record<string, unknown>;
 
 export interface CreateAgentProfileMutationInput {
   modelPreference?: unknown;
+  acceptedMaxFrontierAnchor?: unknown;
   voiceId?: unknown;
   entryIntent?: unknown;
   name: unknown;
@@ -211,6 +218,7 @@ export interface CreateAgentProfileMutationInput {
 
 export interface UpdateAgentProfileMutationInput {
   modelPreference?: unknown;
+  acceptedMaxFrontierAnchor?: unknown;
   voiceId?: unknown;
   entryIntent?: unknown;
   name?: unknown;
@@ -600,9 +608,21 @@ export async function createOwnedAgentProfile(
   let authorizedPreference: ModelPreference;
   try { authorizedPreference = await authorizedModelPreference(db, context.userId, input.modelPreference); }
   catch (error) { if (error instanceof GameModelRoutingError) throw new AgentProfileManagementError("invalid_agent_input", error.message, error.status); throw error; }
+  let acceptedMaxFrontierAnchor: number | undefined;
+  if (input.acceptedMaxFrontierAnchor !== undefined) {
+    if (!isValidAuthorizedFrontierCredits(input.acceptedMaxFrontierAnchor)) {
+      throw new AgentProfileManagementError(
+        "invalid_agent_input",
+        `acceptedMaxFrontierAnchor must be an integer between 0 and ${MAX_AUTHORIZED_FRONTIER_CREDITS}.`,
+        400,
+      );
+    }
+    acceptedMaxFrontierAnchor = input.acceptedMaxFrontierAnchor;
+  }
   const modelPreferenceMaxFrontierAnchor = await resolveProfileAuthorizedFrontierAnchor(
     db,
     authorizedPreference,
+    acceptedMaxFrontierAnchor,
   );
   validateEntryIntent(input.entryIntent);
   const values = {
@@ -933,7 +953,22 @@ export async function updateOwnedAgentProfileInLockedTransaction(
   if (input.input.modelPreference !== undefined) {
     try { modelPreference = await authorizedModelPreference(tx, input.context.userId, input.input.modelPreference); }
     catch (error) { if (error instanceof GameModelRoutingError) throw new AgentProfileManagementError("invalid_agent_input", error.message, error.status); throw error; }
-    modelPreferenceMaxFrontierAnchor = await resolveProfileAuthorizedFrontierAnchor(tx, modelPreference);
+    let acceptedMaxFrontierAnchor: number | undefined;
+    if (input.input.acceptedMaxFrontierAnchor !== undefined) {
+      if (!isValidAuthorizedFrontierCredits(input.input.acceptedMaxFrontierAnchor)) {
+        throw new AgentProfileManagementError(
+          "invalid_agent_input",
+          `acceptedMaxFrontierAnchor must be an integer between 0 and ${MAX_AUTHORIZED_FRONTIER_CREDITS}.`,
+          400,
+        );
+      }
+      acceptedMaxFrontierAnchor = input.input.acceptedMaxFrontierAnchor;
+    }
+    modelPreferenceMaxFrontierAnchor = await resolveProfileAuthorizedFrontierAnchor(
+      tx,
+      modelPreference,
+      acceptedMaxFrontierAnchor,
+    );
   }
   const [current] = await loadPayloads(tx.select().from(schema.agentRevisions).where(eq(schema.agentRevisions.id, existing.currentRevisionId!)));
   if (!current) throw new AgentProfileManagementError("agent_update_conflict", "The active revision is unavailable.", 409);

@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, lte, ne, sql } from "drizzle-orm";
 import {
   computeRenderCostMicrousd,
   emptyStudioSessionSpendSummary,
@@ -287,7 +287,18 @@ export async function assertOperatorCreditHeadroom(
   if (account.paused) {
     throw new CreditAccountPausedError();
   }
-  const available = account.purchasedMillicredits + account.grantMillicredits - account.heldMillicredits;
+  const protectedExpired = Math.min(
+    account.grantMillicredits,
+    Math.max(0, account.protectedExpiredGrantMillicredits),
+  );
+  const spendableGrant = Math.max(0, account.grantMillicredits - protectedExpired);
+  const available = Math.max(
+    0,
+    Math.min(
+      account.purchasedMillicredits + account.grantMillicredits - account.heldMillicredits,
+      account.purchasedMillicredits + spendableGrant,
+    ),
+  );
   if (available < effectiveRequired) {
     throw new InsufficientCreditsError(
       `Insufficient credits: ${available} mCr available, ${effectiveRequired} mCr required`,
@@ -345,7 +356,18 @@ export async function reserveCreditHold(
       if (requestedHold > 0 && input.enforceMinBillable !== false) {
         effectiveHold = Math.max(requestedHold, PRO_VIEWER_MIN_BILLABLE_MILLICREDITS);
       }
-      const available = account.purchasedMillicredits + account.grantMillicredits - account.heldMillicredits;
+      const protectedExpired = Math.min(
+        account.grantMillicredits,
+        Math.max(0, account.protectedExpiredGrantMillicredits),
+      );
+      const spendableGrant = Math.max(0, account.grantMillicredits - protectedExpired);
+      const available = Math.max(
+        0,
+        Math.min(
+          account.purchasedMillicredits + account.grantMillicredits - account.heldMillicredits,
+          account.purchasedMillicredits + spendableGrant,
+        ),
+      );
       if (available < effectiveHold) {
         throw new InsufficientCreditsError(
           `Insufficient credits: ${available} mCr available, ${effectiveHold} mCr required`,
@@ -354,7 +376,9 @@ export async function reserveCreditHold(
       }
     }
 
-    const now = new Date();
+    const nowMs = Date.now();
+    const cutoffMs = account.protectedExpiredGrantCutoffAt?.getTime() ?? null;
+    const now = cutoffMs !== null && nowMs <= cutoffMs ? new Date(cutoffMs + 1) : new Date(nowMs);
     const [hold] = await tx
       .insert(schema.creditHolds)
       .values({
@@ -480,27 +504,74 @@ export async function settleCreditHold(
     const unpriced = providerCostMicrousd === null;
     const rawBilled = unpriced ? 0 : microusdToMillicredits(providerCostMicrousd);
 
+    const now = new Date();
+    const otherHeldMc = Math.max(0, account.heldMillicredits - hold.heldMillicredits);
+
     let billedMillicredits: number;
     let entryType: "debit" | "admin_telemetry";
     let nextGrant = account.grantMillicredits;
     let nextPurchased = account.purchasedMillicredits;
     let fromGrant = 0;
     let fromPurchased = 0;
+    const initialProtectedExpiredMc = Math.min(
+      account.grantMillicredits,
+      Math.max(0, account.protectedExpiredGrantMillicredits),
+    );
+    let remainingProtectedExpiredMc = initialProtectedExpiredMc;
+
+    const holdEligibleForProtectedExpired =
+      remainingProtectedExpiredMc > 0 &&
+      (account.protectedExpiredGrantCutoffAt === null ||
+        hold.createdAt.getTime() <= account.protectedExpiredGrantCutoffAt.getTime());
 
     if (account.billingMode === "credit_enforced") {
       entryType = "debit";
       const minApplied = rawBilled > 0 && input.enforceMinBillable !== false
         ? Math.max(rawBilled, PRO_VIEWER_MIN_BILLABLE_MILLICREDITS)
         : rawBilled;
-      billedMillicredits = maxBilledMillicredits !== undefined
+      const requestedBilled = maxBilledMillicredits !== undefined
         ? Math.min(minApplied, maxBilledMillicredits)
         : minApplied;
 
-      fromGrant = Math.min(nextGrant, billedMillicredits);
-      nextGrant -= fromGrant;
+      // Never raid funds backing sibling active holds (`otherHeldMc`), and never let a
+      // post-cancellation hold consume expired grant credits protected for pre-cancellation holds.
+      // Full `providerCostMicrousd` is still preserved on the ledger row for COGS accounting.
+      const spendableActiveGrantMc = Math.max(0, nextGrant - remainingProtectedExpiredMc);
+      const maxCollectibleMc = holdEligibleForProtectedExpired
+        ? Math.max(0, nextGrant + nextPurchased - otherHeldMc)
+        : Math.max(
+            0,
+            Math.min(
+              nextGrant + nextPurchased - otherHeldMc,
+              spendableActiveGrantMc + nextPurchased,
+            ),
+          );
+      billedMillicredits = Math.min(requestedBilled, maxCollectibleMc);
+
+      // Consume protected expired grant first ONLY for pre-cancellation holds, then active
+      // monthly grant, then purchased credits.
+      const fromProtectedExpired = holdEligibleForProtectedExpired
+        ? Math.min(remainingProtectedExpiredMc, billedMillicredits)
+        : 0;
+      remainingProtectedExpiredMc -= fromProtectedExpired;
+      nextGrant -= fromProtectedExpired;
+
+      const remainingAfterProtected = billedMillicredits - fromProtectedExpired;
+      const availableActiveGrantAfterProtected = Math.max(
+        0,
+        nextGrant - remainingProtectedExpiredMc,
+      );
+      const fromActiveGrant = Math.min(
+        availableActiveGrantAfterProtected,
+        remainingAfterProtected,
+      );
+      nextGrant -= fromActiveGrant;
+      fromGrant = fromProtectedExpired + fromActiveGrant;
+
       const remaining = billedMillicredits - fromGrant;
       fromPurchased = Math.min(nextPurchased, remaining);
       nextPurchased -= fromPurchased;
+      billedMillicredits = fromGrant + fromPurchased;
     } else if (account.billingMode === "exempt") {
       entryType = "admin_telemetry";
       billedMillicredits = 0;
@@ -510,24 +581,41 @@ export async function settleCreditHold(
       billedMillicredits = rawBilled;
     }
 
-    const now = new Date();
-    const nextHeld = Math.max(0, account.heldMillicredits - hold.heldMillicredits);
+    const nextHeld = otherHeldMc;
 
-    // For credit_enforced debits, ensure ledger billedMillicredits always reconciles with actual wallet collection.
-    if (account.billingMode === "credit_enforced") {
-      billedMillicredits = fromGrant + fromPurchased;
-    }
-
-    // If the user's subscription expired while this hold was active, sweep any now-unneeded protected grant.
+    // Sweep any protected expired grant millicredits no longer needed to back remaining
+    // pre-cancellation holds. Because `protectedExpiredGrantMillicredits` is tracked separately
+    // with a cancellation cutoff, resubscription and post-cancel holds can neither revive
+    // expired funds nor strip backing from open pre-cancellation holds.
     let sweptExpiredGrantMc = 0;
-    let nextExpireGrantAfterHolds = account.expireGrantAfterHolds;
-    if (account.expireGrantAfterHolds) {
-      const stillNeededForHoldsMc = Math.max(0, nextHeld - nextPurchased);
-      const protectedRemainingMc = Math.min(nextGrant, stillNeededForHoldsMc);
-      sweptExpiredGrantMc = nextGrant - protectedRemainingMc;
-      nextGrant = protectedRemainingMc;
-      nextExpireGrantAfterHolds = protectedRemainingMc > 0;
+    let nextProtectedExpiredMc = remainingProtectedExpiredMc;
+    if (remainingProtectedExpiredMc > 0) {
+      let remainingPreCutoffHeldMc = nextHeld;
+      if (account.protectedExpiredGrantCutoffAt !== null) {
+        const [preCutoffRow] = await tx
+          .select({
+            total: sql<number>`COALESCE(SUM(${schema.creditHolds.heldMillicredits}), 0)::bigint`,
+          })
+          .from(schema.creditHolds)
+          .where(
+            and(
+              eq(schema.creditHolds.userId, hold.userId),
+              ne(schema.creditHolds.id, hold.id),
+              inArray(schema.creditHolds.state, ["held", "uncertain"]),
+              lte(schema.creditHolds.createdAt, account.protectedExpiredGrantCutoffAt),
+            ),
+          );
+        remainingPreCutoffHeldMc = Number(preCutoffRow?.total ?? 0);
+      }
+      nextProtectedExpiredMc = Math.min(
+        remainingProtectedExpiredMc,
+        remainingPreCutoffHeldMc,
+      );
+      sweptExpiredGrantMc = remainingProtectedExpiredMc - nextProtectedExpiredMc;
+      nextGrant -= sweptExpiredGrantMc;
     }
+    const nextProtectedCutoffAt =
+      nextProtectedExpiredMc > 0 ? account.protectedExpiredGrantCutoffAt : null;
 
     const [updatedHold] = await tx
       .update(schema.creditHolds)
@@ -544,7 +632,8 @@ export async function settleCreditHold(
         grantMillicredits: nextGrant,
         purchasedMillicredits: nextPurchased,
         heldMillicredits: nextHeld,
-        expireGrantAfterHolds: nextExpireGrantAfterHolds,
+        protectedExpiredGrantMillicredits: nextProtectedExpiredMc,
+        protectedExpiredGrantCutoffAt: nextProtectedCutoffAt,
         version: account.version + 1,
         updatedAt: now,
       })
@@ -646,14 +735,38 @@ export async function releaseCreditHold(
 
     let nextGrant = account.grantMillicredits;
     let sweptExpiredGrantMc = 0;
-    let nextExpireGrantAfterHolds = account.expireGrantAfterHolds;
-    if (account.expireGrantAfterHolds) {
-      const stillNeededForHoldsMc = Math.max(0, nextHeld - account.purchasedMillicredits);
-      const protectedRemainingMc = Math.min(nextGrant, stillNeededForHoldsMc);
-      sweptExpiredGrantMc = nextGrant - protectedRemainingMc;
-      nextGrant = protectedRemainingMc;
-      nextExpireGrantAfterHolds = protectedRemainingMc > 0;
+    const initialProtectedExpiredMc = Math.min(
+      account.grantMillicredits,
+      Math.max(0, account.protectedExpiredGrantMillicredits),
+    );
+    let nextProtectedExpiredMc = initialProtectedExpiredMc;
+    if (initialProtectedExpiredMc > 0) {
+      let remainingPreCutoffHeldMc = nextHeld;
+      if (account.protectedExpiredGrantCutoffAt !== null) {
+        const [preCutoffRow] = await tx
+          .select({
+            total: sql<number>`COALESCE(SUM(${schema.creditHolds.heldMillicredits}), 0)::bigint`,
+          })
+          .from(schema.creditHolds)
+          .where(
+            and(
+              eq(schema.creditHolds.userId, hold.userId),
+              ne(schema.creditHolds.id, hold.id),
+              inArray(schema.creditHolds.state, ["held", "uncertain"]),
+              lte(schema.creditHolds.createdAt, account.protectedExpiredGrantCutoffAt),
+            ),
+          );
+        remainingPreCutoffHeldMc = Number(preCutoffRow?.total ?? 0);
+      }
+      nextProtectedExpiredMc = Math.min(
+        initialProtectedExpiredMc,
+        remainingPreCutoffHeldMc,
+      );
+      sweptExpiredGrantMc = initialProtectedExpiredMc - nextProtectedExpiredMc;
+      nextGrant -= sweptExpiredGrantMc;
     }
+    const nextProtectedCutoffAt =
+      nextProtectedExpiredMc > 0 ? account.protectedExpiredGrantCutoffAt : null;
 
     const [updatedHold] = await tx
       .update(schema.creditHolds)
@@ -669,7 +782,8 @@ export async function releaseCreditHold(
       .set({
         grantMillicredits: nextGrant,
         heldMillicredits: nextHeld,
-        expireGrantAfterHolds: nextExpireGrantAfterHolds,
+        protectedExpiredGrantMillicredits: nextProtectedExpiredMc,
+        protectedExpiredGrantCutoffAt: nextProtectedCutoffAt,
         version: account.version + 1,
         updatedAt: now,
       })

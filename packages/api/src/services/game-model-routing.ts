@@ -89,12 +89,24 @@ export async function creationModelRouting(
 }
 
 /** Use the same immutable submission and publication path as the editor. */
-export async function saveModelPreference(db: DrizzleDB, userId: string, profileId: string, value: unknown) {
+export async function saveModelPreference(
+  db: DrizzleDB,
+  userId: string,
+  profileId: string,
+  value: unknown,
+  options?: { acceptedMaxFrontierAnchor?: number },
+) {
   const [profile] = await db.select().from(schema.agentProfiles).where(and(eq(schema.agentProfiles.id, profileId), eq(schema.agentProfiles.userId, userId)));
   if (!profile) throw new GameModelRoutingError("Choose a character you own", 403);
   const modelPreference = await authorizedModelPreference(db, userId, value);
   const { updateOwnedAgentProfile } = await import("./agent-profile-management.js");
-  const submission = await updateOwnedAgentProfile(db, { userId }, profileId, { modelPreference, expectedContentRevisionId: profile.latestContentRevisionId });
+  const submission = await updateOwnedAgentProfile(db, { userId }, profileId, {
+    modelPreference,
+    ...(options?.acceptedMaxFrontierAnchor !== undefined
+      ? { acceptedMaxFrontierAnchor: options.acceptedMaxFrontierAnchor }
+      : {}),
+    expectedContentRevisionId: profile.latestContentRevisionId,
+  });
   return { modelPreference, receipt: submission.receipt };
 }
 

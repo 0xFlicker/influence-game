@@ -9,9 +9,11 @@ import type { ProviderModelInventoryEntry } from "@/lib/api";
 import { InfluenceAuthContext, type InfluenceAuthState } from "@/hooks/use-auth";
 import { ModelPreferencePicker } from "@/components/model-preference-picker";
 import {
+  formatExactMillicredits,
   formatLedgerBalanceAfter,
   formatLedgerSignedDelta,
 } from "@/app/dashboard/billing/billing-content";
+import { quoteFrontierSeatCredits } from "@influence/engine/game-model-routing";
 import type { CreditLedgerEntry } from "@/lib/billing-api";
 
 function makeInventoryEntry(
@@ -96,16 +98,41 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
     expect(adminHtml).not.toContain(
       "This saved model is unavailable for new selections under current House policy.",
     );
+
+    // F-015 (reopened): When inventory is omitted (initial loading state), static Free/Pro/Frontier models
+    // are NOT reconstructed or enabled; loading notice is displayed instead.
+    const loadingHtml = renderToStaticMarkup(
+      <InfluenceAuthContext.Provider value={ordinaryAuth}>
+        <ModelPreferencePicker value="default" onChange={() => {}} />
+      </InfluenceAuthContext.Provider>,
+    );
+    expect(loadingHtml).toContain("Loading live model availability");
+    expect(loadingHtml).not.toContain("gemini-4-hydrogen");
+    expect(loadingHtml).not.toContain("claude-opus-5-5");
   });
 
-  test("F-017: billing ledger formatters preserve fractional split debits, sub-credit Studio charges, and unknown pre-0220 snapshots", () => {
+  test("F-017 & F-020: ledger preserves exact 3-decimal millicredits (999/1,001/1,234 mCr) and anchor 41 quotes 35 cr for 8p Influence without double rounding", () => {
     // 1 cr split debit: -500 mCr monthly / -500 mCr purchased
     expect(formatLedgerSignedDelta(-500, 0)).toBe("-0.5 cr");
-    expect(formatLedgerSignedDelta(-500, 0)).toBe("-0.5 cr");
-
+    // Exact 3-decimal millicredit precision (F-017 reopened)
+    expect(formatLedgerSignedDelta(-999, 0)).toBe("-0.999 cr");
+    expect(formatLedgerSignedDelta(-1_001, 0)).toBe("-1.001 cr");
+    expect(formatExactMillicredits(1_234)).toBe("1.234 cr");
     // Sub-credit Studio debit: -250 mCr
     expect(formatLedgerSignedDelta(-250, 0)).toBe("-0.25 cr");
     expect(formatLedgerSignedDelta(1_900_000, 1900)).toBe("+1,900 cr");
+
+    // F-020: Exact unrounded anchor 41 produces 35 cr for 8p Influence (not 30 cr from rounded influence10p = 40)
+    expect(
+      quoteFrontierSeatCredits({
+        catalogId: "meta-muse:muse-ember-1.1",
+        gameKind: "influence",
+        playerCount: 8,
+        overrides: {
+          "meta-muse:muse-ember-1.1": { tier: "frontier", frontierAnchorCredits: 41 },
+        },
+      }),
+    ).toBe(35);
 
     // Pre-0220 historical Studio entry with null bucket & balance snapshots -> "—" (never invents 0 cr)
     const pre0220Entry: CreditLedgerEntry = {
@@ -272,6 +299,152 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
     if (result.exitCode !== 0) {
       throw new Error(
         `F-016 subprocess failed:\nSTDOUT:\n${result.stdout.toString()}\nSTDERR:\n${result.stderr.toString()}`,
+      );
+    }
+    expect(result.exitCode).toBe(0);
+  });
+
+  test("F-015 & F-008 & F-020: ModelPreferencePicker error+Retry blocks static fallback and AgentSelector blocks submit while pricing loads and submits exact anchor-41 quote", () => {
+    const result = Bun.spawnSync(
+      [
+        process.execPath,
+        "-e",
+        `
+          import { mock } from "bun:test";
+          import { strict as assert } from "node:assert";
+          import { Window } from "happy-dom";
+
+          const dom = new Window({ url: "http://localhost/games/lobby-1" });
+          for (const name of ["window", "document", "navigator", "HTMLElement", "HTMLSelectElement", "HTMLInputElement", "HTMLButtonElement", "Element", "Node", "Event", "getComputedStyle"]) {
+            Object.defineProperty(globalThis, name, { configurable: true, value: name === "window" ? dom : dom[name] });
+          }
+
+          let inventoryCalls = 0;
+          let resolveInventory;
+          const realApi = await import("@/lib/api");
+          const fakeAgent = {
+            id: "agent-frontier-1",
+            name: "Vex",
+            personality: "Calm",
+            strategyStyle: "Sharp",
+            personaKey: "strategist",
+            avatarUrl: "/avatar.png",
+            fullBodyReferenceUrl: "/full.png",
+            modelPreference: { catalogId: "meta-muse:muse-ember-1.1" },
+            gamesPlayed: 0,
+            gamesWon: 0,
+          };
+
+          const stableRouter = { push: () => {}, replace: () => {} };
+          mock.module("next/navigation", () => ({
+            useRouter: () => stableRouter,
+            usePathname: () => "/games/lobby-1",
+            useSearchParams: () => new URLSearchParams(),
+          }));
+          mock.module("@/lib/api", () => ({
+            ...realApi,
+            getAuthToken: () => "tok-test",
+            listAgents: async () => [fakeAgent],
+            getProviderModels: async () => {
+              inventoryCalls += 1;
+              if (inventoryCalls === 1) {
+                throw new Error("inventory offline");
+              }
+              return await new Promise((resolve) => {
+                resolveInventory = () =>
+                  resolve({
+                    models: [
+                      {
+                        catalogId: "meta-muse:muse-ember-1.1",
+                        providerProfileId: "meta-muse",
+                        modelId: "muse-ember-1.1",
+                        displayName: "Meta Muse Ember 1.1",
+                        configured: true,
+                        available: true,
+                        experimental: false,
+                        allowedReasoningPolicies: ["medium"],
+                        pricingTier: "frontier",
+                        frontierAnchorCredits: 41,
+                        entitled: true,
+                        notes: null,
+                      },
+                    ],
+                    cutoffs: {},
+                  });
+              });
+            },
+          }));
+
+          const { createElement } = await import("react");
+          const { render, fireEvent, waitFor, cleanup } = await import("@testing-library/react");
+          const { InfluenceAuthContext } = await import("@/hooks/use-auth");
+          const { ModelPreferencePicker } = await import("@/components/model-preference-picker");
+          const { AgentSelector } = await import("@/components/casting/agent-selector");
+
+          // 1. ModelPreferencePicker: initial fetch error MUST NOT enable static models and MUST offer Retry
+          const pickerChanges = [];
+          const pickerView = render(
+            createElement(
+              InfluenceAuthContext.Provider,
+              { value: { account: { id: "u1", roles: ["user"] } } },
+              createElement(ModelPreferencePicker, {
+                value: "default",
+                onChange: (val, meta) => pickerChanges.push({ val, meta }),
+              }),
+            ),
+          );
+          await waitFor(() => assert.ok(pickerView.queryByText(/Could not load live model policy/i)));
+          assert.equal(pickerView.queryByText(/Gemini 4 Hydrogen/i), null);
+          assert.equal(pickerView.queryByText(/Claude Opus/i), null);
+
+          // Clicking Retry triggers a second live fetch; once resolved, exact anchor 41 is passed via onChange
+          fireEvent.click(pickerView.getByText("Retry"));
+          await waitFor(() => assert.ok(resolveInventory));
+          resolveInventory();
+          await waitFor(() => assert.equal(pickerView.queryByText(/Could not load live model policy/i), null));
+          fireEvent.click(pickerView.getByLabelText("Open model choices"));
+          await waitFor(() => assert.ok(pickerView.queryByText(/Meta Muse Ember 1.1/i)));
+          fireEvent.mouseDown(pickerView.getByText(/Meta Muse Ember 1.1/i));
+          fireEvent.click(pickerView.getByText(/Meta Muse Ember 1.1/i));
+          assert.equal(pickerChanges.at(-1)?.meta?.acceptedMaxFrontierAnchor, 41);
+          cleanup();
+
+          // 2. AgentSelector: blocks submit while pricing is loading, then displays & submits 35 cr (exact anchor 41 on 8p Influence)
+          resolveInventory = null;
+          const selections = [];
+          const selectorView = render(
+            createElement(AgentSelector, {
+              description: "Pick an agent",
+              createHref: "/create",
+              onClose: () => {},
+              onSelect: async (agent, opts) => {
+                selections.push({ agentId: agent.id, opts });
+              },
+              gameKind: "influence",
+              playerCount: 8,
+              submitLabel: "Join",
+              pendingLabel: "Joining",
+              intent: { flow: "join_game", gameId: "g-1" },
+            }),
+          );
+          await waitFor(() => assert.ok(selectorView.queryByText(/Checking live model pricing/i)));
+          const submitBtn = selectorView.container.querySelector("button.agent-selector-submit");
+          assert.equal(submitBtn.disabled, true);
+          await waitFor(() => assert.ok(resolveInventory));
+          resolveInventory();
+          await waitFor(() => assert.ok(selectorView.queryByText(/up to 35 cr reserved/i)));
+          assert.equal(submitBtn.disabled, false);
+          fireEvent.click(submitBtn);
+          await waitFor(() => assert.equal(selections.length, 1));
+          assert.equal(selections[0].opts.acceptedMaxFrontierCredits, 35);
+          cleanup();
+        `,
+      ],
+      { cwd: resolve(import.meta.dir, "../.."), stderr: "pipe", stdout: "pipe" },
+    );
+    if (result.exitCode !== 0) {
+      throw new Error(
+        `F-015/F-008/F-020 subprocess failed:\nSTDOUT:\n${result.stdout.toString()}\nSTDERR:\n${result.stderr.toString()}`,
       );
     }
     expect(result.exitCode).toBe(0);

@@ -4,6 +4,10 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  modelPricingTier,
+  quoteFrontierSeatCredits,
+} from "@influence/engine/game-model-routing";
+import {
   ApiError,
   clearAgentEntryIntent,
   getAgent,
@@ -14,6 +18,7 @@ import {
   listSeasons,
   updateAgent,
   type AgentProfileWriteParams,
+  type ProviderModelInventoryEntry,
   type SavedAgent,
 } from "@/lib/api";
 import { OwnedCharacterImage } from "@/components/owned-character-image";
@@ -128,6 +133,7 @@ async function readLobby(gameId: string, agentId: string) {
   return {
     ...identity,
     name: gameDisplayName(game),
+    playerCount: game.playerCount,
     status: game.status,
     closed,
     full: game.players.length >= game.playerCount,
@@ -174,6 +180,8 @@ export function AgentEntryPreparation({
   const [activity, setActivity] = useState<string | null>(null);
   const [cancelled, setCancelled] = useState(false);
   const [submittedHere, setSubmittedHere] = useState(false);
+  const [modelInventory, setModelInventory] = useState<ProviderModelInventoryEntry[] | null>(null);
+  const [inventoryStatus, setInventoryStatus] = useState<"idle" | "loading" | "ready" | "error">("idle");
   const joining = useRef(false);
   const tried = useRef(false);
   const cancelling = useRef(false);
@@ -273,8 +281,79 @@ export function AgentEntryPreparation({
     };
   }, [agentId, cancelled, reviewing, setLoadError]);
 
+  const hasCustomModel = Boolean(
+    agent?.modelPreference && agent.modelPreference !== "default",
+  );
+  const needsPricingCheck = intent.flow === "join_game" && hasCustomModel && !lobby?.alreadySeated;
+
+  useEffect(() => {
+    if (!needsPricingCheck) {
+      setInventoryStatus("idle");
+      return;
+    }
+    let active = true;
+    setInventoryStatus("loading");
+    void import("@/lib/api")
+      .then((apiModule) =>
+        typeof apiModule.getProviderModels === "function"
+          ? apiModule.getProviderModels()
+          : null,
+      )
+      .then((res) => {
+        if (!active) return;
+        if (res && Array.isArray(res.models)) {
+          setModelInventory(res.models);
+          setInventoryStatus("ready");
+        } else {
+          setInventoryStatus("error");
+        }
+      })
+      .catch(() => {
+        if (active) setInventoryStatus("error");
+      });
+    return () => {
+      active = false;
+    };
+  }, [needsPricingCheck]);
+
+  const frontierSeatCredits = (() => {
+    if (!needsPricingCheck || !lobby || !agent?.modelPreference || agent.modelPreference === "default") {
+      return null;
+    }
+    if (inventoryStatus !== "ready" || !modelInventory) return null;
+    const catalogId = agent.modelPreference.catalogId;
+    const invEntry = modelInventory.find((m) => m.catalogId === catalogId);
+    const tier = invEntry?.pricingTier ?? modelPricingTier(catalogId);
+    if (tier !== "frontier") return null;
+    const gameKind: "influence" | "werewolf" =
+      lobby.gameKind === "werewolf" ? "werewolf" : "influence";
+    if (typeof invEntry?.frontierAnchorCredits === "number") {
+      return quoteFrontierSeatCredits({
+        catalogId,
+        gameKind,
+        playerCount: lobby.playerCount,
+        overrides: {
+          [catalogId]: {
+            tier: "frontier",
+            frontierAnchorCredits: invEntry.frontierAnchorCredits,
+          },
+        },
+      });
+    }
+    return quoteFrontierSeatCredits({
+      catalogId,
+      gameKind,
+      playerCount: lobby.playerCount,
+    });
+  })();
+
+  const pricingPending =
+    needsPricingCheck && (inventoryStatus === "idle" || inventoryStatus === "loading");
+  const requiresFrontierConfirmation =
+    needsPricingCheck && frontierSeatCredits !== null && frontierSeatCredits > 0;
+
   const enter = useCallback(async () => {
-    if (!ready || joining.current || cancelling.current || intent.flow === "update") return;
+    if (!ready || pricingPending || joining.current || cancelling.current || intent.flow === "update") return;
     joining.current = true;
     tried.current = true;
     setActivity(new Date().toISOString());
@@ -285,8 +364,25 @@ export function AgentEntryPreparation({
         if (intent.flow === "join_game") {
           if (!lobby) throw new Error("Lobby details are unavailable.");
           if (!lobby.alreadySeated) {
-            if (lobby.gameKind === "werewolf") await joinWerewolfLobby(lobby.id, agentId);
-            else await joinGame(lobby.id, { agentProfileId: agentId });
+            const acceptedMaxFrontierCredits = hasCustomModel
+              ? (frontierSeatCredits ?? 0)
+              : undefined;
+            if (lobby.gameKind === "werewolf") {
+              await joinWerewolfLobby(
+                lobby.id,
+                agentId,
+                acceptedMaxFrontierCredits !== undefined
+                  ? { acceptedMaxFrontierCredits }
+                  : undefined,
+              );
+            } else {
+              await joinGame(lobby.id, {
+                agentProfileId: agentId,
+                ...(acceptedMaxFrontierCredits !== undefined
+                  ? { acceptedMaxFrontierCredits }
+                  : {}),
+              });
+            }
           }
         } else {
           await joinFreeQueue(agentId, intent.seasonId);
@@ -319,12 +415,14 @@ export function AgentEntryPreparation({
       joining.current = false;
       setActivity(null);
     }
-  }, [agentId, destination, gameId, intent, lobby, ready, router]);
+  }, [agentId, destination, frontierSeatCredits, gameId, hasCustomModel, intent, lobby, pricingPending, ready, router]);
 
   useEffect(() => {
-    // A URL can be opened without an explicit entry action.
-    if (ready && requested && !tried.current) void enter();
-  }, [enter, ready, requested]);
+    // A URL can be opened without an explicit entry action; never auto-join a paid Frontier seat without owner confirmation.
+    if (ready && !pricingPending && !requiresFrontierConfirmation && requested && !tried.current) {
+      void enter();
+    }
+  }, [enter, pricingPending, ready, requested, requiresFrontierConfirmation]);
 
   async function saveArtwork(params: AgentProfileWriteParams) {
     if (!agent) throw new Error("The agent is no longer loaded.");
@@ -470,10 +568,26 @@ export function AgentEntryPreparation({
             )}
             {!validTarget && <p role="alert" className={styles.entryAlert}>Choose a season before entering. <Link href="/seasons">Choose season</Link></p>}
             {cancelled && <p className={styles.entryDetail}>Your agent is still saved and ready whenever you want to enter.</p>}
-            {ready && !activity && !lobbyUnavailable && intent.flow !== "update" && (!requested || entryError) && (
+            {ready && pricingPending && !lobbyUnavailable && (
+              <p role="status" className={styles.entryDetail}>
+                Checking live model pricing before joining…
+              </p>
+            )}
+            {ready && requiresFrontierConfirmation && !activity && !lobbyUnavailable && (
+              <p role="status" className={styles.entryDetail}>
+                Frontier seat: up to {frontierSeatCredits} cr reserved at game start (50% early-exit rebate, 100% refund if incomplete).
+              </p>
+            )}
+            {ready && !activity && !pricingPending && !lobbyUnavailable && intent.flow !== "update" && (!requested || entryError || requiresFrontierConfirmation) && (
               <div className={styles.entryPanelActions}>
                 <button type="button" className={styles.primary} onClick={() => void enter()}>
-                  {entryError ? "Check entry again" : gameId ? `Join with ${agent?.name}` : `Enter with ${agent?.name}`}
+                  {entryError
+                    ? "Check entry again"
+                    : requiresFrontierConfirmation
+                      ? `Accept up to ${frontierSeatCredits} cr & join with ${agent?.name}`
+                      : gameId
+                        ? `Join with ${agent?.name}`
+                        : `Enter with ${agent?.name}`}
                 </button>
               </div>
             )}

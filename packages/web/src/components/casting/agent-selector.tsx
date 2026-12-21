@@ -44,6 +44,7 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [modelInventory, setModelInventory] = useState<ProviderModelInventoryEntry[] | null>(null);
+  const [inventoryStatus, setInventoryStatus] = useState<"idle" | "loading" | "ready" | "error">("idle");
   const availableAgents = agents.filter(agent => !excludedIds.includes(agent.id));
   const selectedAgent = availableAgents.find(agent => agent.id === selectedAgentId)
     ?? (availableAgents.length === 1 ? availableAgents[0] : undefined);
@@ -51,9 +52,17 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
   const hasCustomModelAgent = availableAgents.some(
     (agent) => agent.modelPreference && agent.modelPreference !== "default",
   );
+  const selectedHasCustomModel = Boolean(
+    selectedAgent?.modelPreference && selectedAgent.modelPreference !== "default",
+  );
+
   useEffect(() => {
-    if (!hasCustomModelAgent) return;
+    if (!hasCustomModelAgent) {
+      setInventoryStatus("idle");
+      return;
+    }
     let active = true;
+    setInventoryStatus("loading");
     void import("@/lib/api")
       .then((apiModule) =>
         typeof apiModule.getProviderModels === "function"
@@ -61,12 +70,16 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
           : null,
       )
       .then((res) => {
-        if (active && res && Array.isArray(res.models)) {
+        if (!active) return;
+        if (res && Array.isArray(res.models)) {
           setModelInventory(res.models);
+          setInventoryStatus("ready");
+        } else {
+          setInventoryStatus("error");
         }
       })
       .catch(() => {
-        // Non-blocking: static pricing fallback applies if inventory fails to load.
+        if (active) setInventoryStatus("error");
       });
     return () => {
       active = false;
@@ -75,18 +88,23 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
 
   function frontierSeatQuoteForAgent(agent: SavedAgent | undefined): number | null {
     if (!agent?.modelPreference || agent.modelPreference === "default") return null;
+    if (inventoryStatus !== "ready" || !modelInventory) return null;
     const catalogId = agent.modelPreference.catalogId;
-    const invEntry = modelInventory?.find((m) => m.catalogId === catalogId);
+    const invEntry = modelInventory.find((m) => m.catalogId === catalogId);
     const tier = invEntry?.pricingTier ?? modelPricingTier(catalogId);
     if (tier !== "frontier") return null;
     const effectivePlayers = playerCount ?? (gameKind === "werewolf" ? 8 : 10);
-    if (invEntry?.frontierSeatCredits) {
-      const anchor = invEntry.frontierSeatCredits.influence10p;
+    if (typeof invEntry?.frontierAnchorCredits === "number") {
       return quoteFrontierSeatCredits({
         catalogId,
         gameKind,
         playerCount: effectivePlayers,
-        overrides: { [catalogId]: { tier: "frontier", frontierAnchorCredits: anchor } },
+        overrides: {
+          [catalogId]: {
+            tier: "frontier",
+            frontierAnchorCredits: invEntry.frontierAnchorCredits,
+          },
+        },
       });
     }
     return quoteFrontierSeatCredits({
@@ -96,6 +114,8 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
     });
   }
 
+  const checkingPricing =
+    selectedHasCustomModel && (inventoryStatus === "idle" || inventoryStatus === "loading");
   const selectedFrontierCredits = frontierSeatQuoteForAgent(selectedAgent);
 
   useEffect(() => {
@@ -131,7 +151,7 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
 
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
-    if (!selectedAgent || submitPending.current) return;
+    if (!selectedAgent || submitPending.current || checkingPricing) return;
     captureProductEvent("join_agent_selected", { game_kind: gameKind });
     if (!hasEntryReadyAgentArt(selectedAgent)) {
       router.push(agentPreparationHref(selectedAgent.id, intent));
@@ -142,10 +162,13 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
     setSubmitting(true);
     setError(null);
     try {
+      const acceptedMaxFrontierCredits = selectedHasCustomModel
+        ? (selectedFrontierCredits ?? 0)
+        : undefined;
       await onSelect(
         selectedAgent,
-        selectedFrontierCredits !== null
-          ? { acceptedMaxFrontierCredits: selectedFrontierCredits }
+        acceptedMaxFrontierCredits !== undefined
+          ? { acceptedMaxFrontierCredits }
           : undefined,
       );
     } catch (joinError) {
@@ -190,12 +213,15 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
             : selectedAgent && !hasFullBodyAgentArt(selectedAgent) ? "Full-body artwork is required to join."
               : selectedAgent && agentNeedsPortraitCrop(selectedAgent) ? "Confirm this agent’s headshot crop before joining."
                 : !selectedAgent ? "Choose an agent to take the next seat."
-                  : selectedFrontierCredits !== null && selectedFrontierCredits > 0
-                    ? `Frontier seat: up to ${selectedFrontierCredits} cr reserved at game start (50% early-exit rebate, 100% refund if incomplete).`
-                    : null}
+                  : checkingPricing ? "Checking live model pricing…"
+                    : selectedHasCustomModel && inventoryStatus === "error"
+                      ? "Live model pricing unavailable — joining will use the room default if a paid model is required."
+                      : selectedFrontierCredits !== null && selectedFrontierCredits > 0
+                        ? `Frontier seat: up to ${selectedFrontierCredits} cr reserved at game start (50% early-exit rebate, 100% refund if incomplete).`
+                        : null}
         </p>
-        <button type="submit" className="agent-selector-submit" disabled={loading || !!fetchError || submitting || !selectedAgent}>
-          {submitting ? pendingLabel : selectedAgent
+        <button type="submit" className="agent-selector-submit" disabled={loading || !!fetchError || submitting || !selectedAgent || checkingPricing}>
+          {submitting ? pendingLabel : checkingPricing ? "Checking pricing…" : selectedAgent
             ? hasEntryReadyAgentArt(selectedAgent) ? `Join with ${selectedAgent.name}` : `Prepare ${selectedAgent.name} & join`
             : submitLabel}
           <span aria-hidden="true">↗</span>
