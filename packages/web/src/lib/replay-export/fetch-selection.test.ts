@@ -688,11 +688,16 @@ describe("fetchAndFreezeProductionSelection & saveProductionSelectionFile", () =
     await mkdir(existingBundleDir, { recursive: true });
     const symlinkParent = join(tempDir, "bundle-link");
     await symlink(existingBundleDir, symlinkParent, "dir");
+    const externalTarget = join(tempDir, "external-selection.json");
+    await writeFile(externalTarget, "{}", "utf8");
+    const outwardLinkInBundle = join(existingBundleDir, "outward-link.json");
+    await symlink(externalTarget, outwardLinkInBundle, "file");
     for (const nestedSelection of [
       join(existingBundleDir, "selection.json"),
       join(existingBundleDir, "..cut.json"),
       join(existingBundleDir, "..archive", "selection.json"),
       join(symlinkParent, "selection.json"),
+      outwardLinkInBundle,
     ]) {
       const nestedProc = Bun.spawn(
         [
@@ -712,6 +717,26 @@ describe("fetchAndFreezeProductionSelection & saveProductionSelectionFile", () =
       expect(await nestedProc.exited).toBe(1);
       expect(nestedErr).toContain("cannot be inside the replay .bundle directory");
     }
+
+    const danglingInwardLink = join(tempDir, "dangling-inward.json");
+    await symlink(join(existingBundleDir, "new.json"), danglingInwardLink, "file");
+    const danglingProc = Bun.spawn(
+      [
+        "bun",
+        "run",
+        scriptPath,
+        "my-slug",
+        "--fetch-selection",
+        danglingInwardLink,
+        "--output",
+        outMp4,
+        "--overwrite",
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    const danglingErr = await new Response(danglingProc.stderr).text();
+    expect(await danglingProc.exited).toBe(1);
+    expect(danglingErr).toContain("cannot be a dangling symlink");
   });
 
   test("F-002: bindPublishedRecordingsForSelection rejects ambiguous cues, speaker mismatch, text hash mismatch, and invalid duration", async () => {

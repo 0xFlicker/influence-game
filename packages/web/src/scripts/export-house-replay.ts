@@ -6,7 +6,7 @@ import { prepareReplayBundle } from "../lib/replay-export/prepare";
 import { renderReplay } from "../lib/replay-export/render";
 import { parseArgs } from "node:util";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { readFile, realpath, writeFile } from "node:fs/promises";
+import { lstat, readFile, realpath, writeFile } from "node:fs/promises";
 import { buildPuzzlerExportCues } from "../components/games/puzzler/puzzler-cues";
 import {loadProductionReplaySource,type ProductionSnapshot} from "../lib/replay-export/production-source";
 import {bindInfluenceProductionPresentation,bindWerewolfProductionPresentation} from "../lib/replay-export/production-presentation";
@@ -153,7 +153,18 @@ Use the actual downloaded filename for --selection if your browser renamed or mo
     throw new Error("Selection output exists; choose another path or --overwrite");
   const output = args.output ? resolveInput(args.output) : null;
   if (fetchSelectionTarget && output && !args.bundle) {
-    const resolveCanonicalPath = async (targetPath: string): Promise<string> => {
+    const plannedBundleDir = output.replace(/\.mp4$/, ".bundle");
+    const isInsideOrEqual = (parentDir: string, candidatePath: string): boolean => {
+      const rel = relative(parentDir, candidatePath);
+      return !(rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel));
+    };
+    const isErrnoWithCode = (error: unknown, codes: readonly string[]): boolean =>
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      typeof (error as { code?: unknown }).code === "string" &&
+      codes.includes((error as { code: string }).code);
+    const resolveCanonicalPath = async (targetPath: string, rejectDanglingLeaf: boolean): Promise<string> => {
       const absolute = resolve(targetPath);
       const trailingSegments: string[] = [];
       let current = absolute;
@@ -161,7 +172,22 @@ Use the actual downloaded filename for --selection if your browser renamed or mo
         try {
           const canonical = await realpath(current);
           return trailingSegments.length > 0 ? join(canonical, ...trailingSegments.reverse()) : canonical;
-        } catch {
+        } catch (error) {
+          if (!isErrnoWithCode(error, ["ENOENT", "ENOTDIR"])) {
+            throw error;
+          }
+          if (rejectDanglingLeaf && current === absolute) {
+            try {
+              const leafStat = await lstat(current);
+              if (leafStat.isSymbolicLink()) {
+                throw new Error("Selection output path cannot be a dangling symlink");
+              }
+            } catch (lstatError) {
+              if (!isErrnoWithCode(lstatError, ["ENOENT", "ENOTDIR"])) {
+                throw lstatError;
+              }
+            }
+          }
           const parent = dirname(current);
           if (parent === current) {
             return absolute;
@@ -172,11 +198,13 @@ Use the actual downloaded filename for --selection if your browser renamed or mo
       }
     };
     const [canonicalSelection, canonicalBundleDir] = await Promise.all([
-      resolveCanonicalPath(fetchSelectionTarget),
-      resolveCanonicalPath(output.replace(/\.mp4$/, ".bundle")),
+      resolveCanonicalPath(fetchSelectionTarget, true),
+      resolveCanonicalPath(plannedBundleDir, false),
     ]);
-    const rel = relative(canonicalBundleDir, canonicalSelection);
-    if (!(rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel))) {
+    if (
+      isInsideOrEqual(resolve(plannedBundleDir), resolve(fetchSelectionTarget)) ||
+      isInsideOrEqual(canonicalBundleDir, canonicalSelection)
+    ) {
       throw new Error("Selection output path cannot be inside the replay .bundle directory being prepared");
     }
   }
