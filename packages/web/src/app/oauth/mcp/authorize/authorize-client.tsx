@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { AuthenticationWrapper } from "@/components/authentication-wrapper";
 import { HouseActionWakeStatus } from "@/components/cold-start/house-cold-start";
@@ -86,7 +86,13 @@ export function McpOAuthAuthorizeClient() {
 
   const { ready, authenticated, logout, runFarcasterMiniAppLogin } = useAuth();
   const runtimeConfig = useRuntimeConfig();
-  const { isMiniApp, suppressWebsiteAuthChrome } = useMiniApp();
+  const {
+    isMiniApp,
+    suppressWebsiteAuthChrome,
+    status: miniAppStatus,
+    error: miniAppDetectionError,
+    retryDetection,
+  } = useMiniApp();
   const { loading: permissionsLoading, user, authError } = usePermissions();
   const allowWebsiteAccountSwitch = !isMiniApp && !suppressWebsiteAuthChrome;
   const allowSignUp = allowWebsiteAccountSwitch && runtimeConfig.MANAGED_AUTH_MODE !== "existing-only";
@@ -94,6 +100,7 @@ export function McpOAuthAuthorizeClient() {
   const [flow, setFlow] = useState<FlowState>({ kind: "checking" });
   const [submitting, setSubmitting] = useState<McpOAuthDecision | null>(null);
   const [signOutTransition, setSignOutTransition] = useState<SignOutTransition>(null);
+  const signOutSawSignedOutRef = useRef(false);
   const [miniAppBusy, setMiniAppBusy] = useState(false);
   const [miniAppError, setMiniAppError] = useState<string | null>(null);
   const [savedScopeSelection, setSavedScopeSelection] = useState<{
@@ -132,6 +139,7 @@ export function McpOAuthAuthorizeClient() {
   const handleSignOut = useCallback(async () => {
     if (signOutTransition?.status === "pending" || submitting !== null) return;
     const previousUserId = user?.id ?? null;
+    signOutSawSignedOutRef.current = !authenticated;
     setSavedScopeSelection(null);
     setSignOutTransition({ status: "pending", previousUserId, logoutSettled: false });
     setFlow({ kind: "signing_out" });
@@ -154,12 +162,16 @@ export function McpOAuthAuthorizeClient() {
         signOutFailed: true,
       });
     }
-  }, [logout, signOutTransition?.status, submitting, user?.id]);
+  }, [authenticated, logout, signOutTransition?.status, submitting, user?.id]);
 
   useEffect(() => {
     if (signOutTransition?.status === "pending") {
+      if (!authenticated) {
+        signOutSawSignedOutRef.current = true;
+      }
       const signedOutConfirmed =
         !authenticated
+        || signOutSawSignedOutRef.current
         || (signOutTransition.previousUserId !== null
           && user !== null
           && user.id !== signOutTransition.previousUserId);
@@ -167,6 +179,7 @@ export function McpOAuthAuthorizeClient() {
         setFlow({ kind: "signing_out" });
         return;
       }
+      signOutSawSignedOutRef.current = false;
       setSignOutTransition(null);
       if (!authenticated) {
         setFlow({ kind: "signin" });
@@ -377,7 +390,7 @@ export function McpOAuthAuthorizeClient() {
                 <p className={styles.subtitle}>
                   {allowSignUp
                     ? `Sign in or create a free House account to connect ${clientInfo?.name ?? "your AI assistant"} to your AI contestants, Influence and Werewolf games, and replays.`
-                    : `Sign in to your House account to connect ${clientInfo?.name ?? "your AI assistant"} to your AI contestants, Influence and Werewolf games, and replays.`}
+                    : `Sign in to your House account or continue with Privy to connect ${clientInfo?.name ?? "your AI assistant"} to your AI contestants, Influence and Werewolf games, and replays.`}
                 </p>
 
                 {clientInfo && (
@@ -391,7 +404,7 @@ export function McpOAuthAuthorizeClient() {
 
                 {!allowSignUp && allowWebsiteAccountSwitch && (
                   <p role="status" className={styles.reassurance}>
-                    New account sign-ups are temporarily paused. Existing House accounts can still sign in.
+                    New email/password sign-ups are temporarily paused. Sign in with an existing account or continue with Privy.
                   </p>
                 )}
 
@@ -440,6 +453,28 @@ export function McpOAuthAuthorizeClient() {
                         {miniAppError}
                       </p>
                     )}
+                  </div>
+                ) : suppressWebsiteAuthChrome && miniAppStatus === "error" ? (
+                  <div className="space-y-4">
+                    <p role="alert" className={styles.problemMessage}>
+                      {miniAppDetectionError || "Could not verify the Farcaster host environment."}
+                    </p>
+                    <div className={styles.decisionButtons}>
+                      <button
+                        type="button"
+                        className={styles.primaryButton}
+                        onClick={() => retryDetection?.()}
+                      >
+                        Retry Farcaster connection
+                      </button>
+                      <button
+                        type="button"
+                        className={styles.secondaryButton}
+                        onClick={() => window.location.reload()}
+                      >
+                        Reload page
+                      </button>
+                    </div>
                   </div>
                 ) : suppressWebsiteAuthChrome ? (
                   <p role="status" className={styles.subtitle}>

@@ -1,12 +1,16 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { usePermissions } from "@/hooks/use-permissions";
 import { usePuzzlerAccess } from "@/hooks/use-puzzler-access";
 import { useAuth } from "@/hooks/use-auth";
 import { useMiniApp } from "@/components/farcaster-miniapp-provider";
+import {
+  isAccountSwitchPending,
+  subscribeAccountSwitch,
+} from "@/lib/auth-switch-coordination";
 import { HOUSE_VENUE } from "@/lib/product-identity";
 
 function HamburgerIcon() {
@@ -35,11 +39,17 @@ function PuzzlerLink({ onClick }: { onClick: () => void }) {
 
 export function Nav({ menu = false, createAgentHref = "/agents/create" }: { menu?: boolean; createAgentHref?: string }) {
   const [mobileOpen, setMobileOpen] = useState(false);
-  const { ready, authenticated, openSignIn, logout } = useAuth();
-  const { isAdmin, roles, loading: permissionsLoading, hasPermission } = usePermissions();
+  const { ready, authenticated, openSignIn, logout, loggingOut } = useAuth();
+  const { isAdmin, roles = [], loading: permissionsLoading, hasPermission } = usePermissions();
   const canAccessAdmin = isAdmin || hasPermission("manage_invites");
   const pathname = usePathname();
   const { suppressWebsiteAuthChrome, isMiniApp, contextUser } = useMiniApp();
+  const switchingAccount = useSyncExternalStore(
+    subscribeAccountSwitch,
+    isAccountSwitchPending,
+    () => false,
+  );
+  const isSigningOut = Boolean(loggingOut || switchingAccount);
   const focusedFlow = !pathname || pathname === "/agents/create"
     || /^\/dashboard\/agents\/[^/]+\/edit(?:\/|$)/.test(pathname)
     || pathname === "/games/new"
@@ -97,7 +107,11 @@ export function Nav({ menu = false, createAgentHref = "/agents/create" }: { menu
       )}
 
       {(ready || authenticated) && !suppressWebsiteAuthChrome && (
-        authenticated ? (
+        isSigningOut ? (
+          <span role="status" className="influence-copy-muted">
+            Signing out…
+          </span>
+        ) : authenticated ? (
           <button
             onClick={() => { setMobileOpen(false); logout(); }}
             className="influence-copy-muted hover:text-text-primary transition-colors"

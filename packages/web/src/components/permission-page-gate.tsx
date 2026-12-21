@@ -36,7 +36,7 @@ export function PermissionPageGate({
   unauthenticatedMessage,
 }: PermissionPageGateProps) {
   const { ready, authenticated } = useAuth();
-  const { loading, hasPermission, roles } = usePermissions();
+  const { loading, hasPermission, roles = [] } = usePermissions();
 
   if (!ready || loading) {
     return (

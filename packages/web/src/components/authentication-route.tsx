@@ -6,10 +6,14 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useAuth } from "@/hooks/use-auth";
 import { useMiniApp } from "@/components/farcaster-miniapp-provider";
 import { useRuntimeConfig } from "@/lib/runtime-config";
+import { beginAccountSwitch } from "@/lib/auth-switch-coordination";
 import { HouseAccessLanding } from "@/components/auth/house-access-landing";
 import styles from "@/components/auth/house-access-landing.module.css";
 
-type SwitchTransition = { logoutSettled: boolean } | null;
+type SwitchTransition = {
+  previousAccountId: string | null;
+  logoutSettled: boolean;
+} | null;
 
 export function AuthenticationRoute({
   intent,
@@ -27,6 +31,10 @@ export function AuthenticationRoute({
   const { MANAGED_AUTH_MODE } = useRuntimeConfig();
   const { isMiniApp, suppressWebsiteAuthChrome } = useMiniApp();
   const openedRef = useRef(false);
+  const switchActiveRef = useRef(false);
+  const switchSawSignedOutRef = useRef(false);
+  const switchSupersededRef = useRef(false);
+  const releaseSwitchRef = useRef<(() => void) | null>(null);
   const [switchTransition, setSwitchTransition] = useState<SwitchTransition>(null);
   const [switchError, setSwitchError] = useState<string | null>(null);
   const switchReadyToOpen = Boolean(switchTransition?.logoutSettled && !authenticated);
@@ -35,6 +43,30 @@ export function AuthenticationRoute({
   const createAccountAvailable =
     isFullManagedAuth || MANAGED_AUTH_MODE === "disabled";
   const allowWebsiteAccountSwitch = !isMiniApp && !suppressWebsiteAuthChrome;
+  const accountId = account?.id ?? null;
+
+  useEffect(() => () => {
+    switchActiveRef.current = false;
+    releaseSwitchRef.current?.();
+    releaseSwitchRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    const markSuperseded = () => {
+      if (switchActiveRef.current) switchSupersededRef.current = true;
+    };
+    const markSignedOut = () => {
+      if (switchActiveRef.current) switchSawSignedOutRef.current = true;
+    };
+    window.addEventListener("auth:open-sign-in", markSuperseded);
+    window.addEventListener("auth:open-create-account", markSuperseded);
+    window.addEventListener("auth:session-cleared", markSignedOut);
+    return () => {
+      window.removeEventListener("auth:open-sign-in", markSuperseded);
+      window.removeEventListener("auth:open-create-account", markSuperseded);
+      window.removeEventListener("auth:session-cleared", markSignedOut);
+    };
+  }, []);
 
   const openAuthentication = useCallback(() => {
     if (intent === "create_account") {
@@ -51,12 +83,31 @@ export function AuthenticationRoute({
 
   useEffect(() => {
     if (switchTransition) {
-      if (!switchTransition.logoutSettled || authenticated) return;
+      if (!authenticated) {
+        switchSawSignedOutRef.current = true;
+      }
+      const replacedByAnotherAccount =
+        authenticated
+        && accountId !== null
+        && switchTransition.previousAccountId !== null
+        && accountId !== switchTransition.previousAccountId;
+      const hasReplacementSession =
+        authenticated && (switchSawSignedOutRef.current || replacedByAnotherAccount);
+      if (!switchTransition.logoutSettled) return;
+      if (authenticated && !hasReplacementSession) return;
       let cancelled = false;
       queueMicrotask(() => {
         if (cancelled) return;
+        const shouldOpenAuth =
+          !hasReplacementSession
+          && !authenticated
+          && allowWebsiteAccountSwitch
+          && !switchSupersededRef.current;
+        switchActiveRef.current = false;
+        releaseSwitchRef.current?.();
+        releaseSwitchRef.current = null;
         setSwitchTransition(null);
-        if (allowWebsiteAccountSwitch) {
+        if (shouldOpenAuth) {
           if (intent === "create_account" && createAccountAvailable) {
             openCreateAccount();
           } else {
@@ -73,6 +124,7 @@ export function AuthenticationRoute({
     openedRef.current = true;
     queueMicrotask(openAuthentication);
   }, [
+    accountId,
     allowWebsiteAccountSwitch,
     authenticated,
     createAccountAvailable,
@@ -87,12 +139,23 @@ export function AuthenticationRoute({
   const handleSwitchAccount = useCallback(async () => {
     if (switching || !allowWebsiteAccountSwitch) return;
     openedRef.current = true;
-    setSwitchTransition({ logoutSettled: false });
+    switchActiveRef.current = true;
+    switchSawSignedOutRef.current = !authenticated;
+    switchSupersededRef.current = false;
+    releaseSwitchRef.current?.();
+    releaseSwitchRef.current = beginAccountSwitch();
+    const previousAccountId = accountId;
+    setSwitchTransition({ previousAccountId, logoutSettled: false });
     setSwitchError(null);
     try {
       await logout();
-      setSwitchTransition({ logoutSettled: true });
+      setSwitchTransition((current) =>
+        current ? { ...current, logoutSettled: true } : current,
+      );
     } catch (error) {
+      switchActiveRef.current = false;
+      releaseSwitchRef.current?.();
+      releaseSwitchRef.current = null;
       setSwitchTransition(null);
       setSwitchError(
         error instanceof Error && error.message.trim()
@@ -100,7 +163,7 @@ export function AuthenticationRoute({
           : "Could not sign out cleanly. Please try again.",
       );
     }
-  }, [allowWebsiteAccountSwitch, logout, switching]);
+  }, [accountId, allowWebsiteAccountSwitch, authenticated, logout, switching]);
 
   const signedInLabel =
     account?.displayName
@@ -199,7 +262,7 @@ export function AuthenticationRoute({
     ? "Create a free account with email/password or Privy to design AI contestants, enter Season 1, and connect your AI assistant via MCP."
     : MANAGED_AUTH_MODE === "disabled"
       ? "Create a free account with Privy email or wallet to design AI contestants, enter Season 1, and connect your AI assistant via MCP."
-      : "Existing House accounts can sign in below while new account creation is paused.";
+      : "New email/password sign-ups are temporarily paused. Existing House accounts and Privy users can sign in below.";
 
   const signInDescription = isFullManagedAuth || MANAGED_AUTH_MODE === "existing-only"
     ? "Sign in with email/password, Privy email, or your wallet to return to your agents, active games, and coaching reviews."

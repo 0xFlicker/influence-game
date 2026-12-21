@@ -5,11 +5,12 @@ import { parseCliSessionHandoff, type CliSessionRequest } from "@influence/engin
 import { AUTH_GENERATION_KEY, useAuth } from "@/hooks/use-auth";
 import { useMiniApp } from "@/components/farcaster-miniapp-provider";
 import { useRuntimeConfig } from "@/lib/runtime-config";
+import { beginAccountSwitch } from "@/lib/auth-switch-coordination";
 import { apiFetch, ApiError, AUTH_TOKEN_KEY, getAuthToken, type AuthMe } from "@/lib/api";
 import styles from "@/app/oauth/mcp/authorize/authorize.module.css";
 
 type HandoffState = { scope: string; phase: "idle" | "checking" | "sending" | "done" | "error"; message?: string };
-type SwitchTransition = { logoutSettled: boolean } | null;
+type SwitchTransition = { previousAccountId: string | null; logoutSettled: boolean } | null;
 class CliHandoffError extends Error {}
 
 export function CliSessionClient({ request }: { request: CliSessionRequest }) {
@@ -22,12 +23,40 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
   const [switchError, setSwitchError] = useState<string | null>(null);
   const active = useRef<AbortController | null>(null);
   const openedSignIn = useRef(false);
+  const switchActiveRef = useRef(false);
+  const switchSawSignedOutRef = useRef(false);
+  const switchSupersededRef = useRef(false);
+  const releaseSwitchRef = useRef<(() => void) | null>(null);
+  const accountId = account?.id ?? null;
   const phase = handoff.scope === scope ? handoff.phase : "idle";
   const switchReadyToOpen = Boolean(switchTransition?.logoutSettled && !authenticated);
   const switchingAccount = Boolean(switchTransition && !switchReadyToOpen);
   const busy = phase === "checking" || phase === "sending" || switchTransition !== null;
   const allowWebsiteAuth = !isMiniApp && !suppressWebsiteAuthChrome;
   const allowSignUp = allowWebsiteAuth && MANAGED_AUTH_MODE !== "existing-only" && typeof openCreateAccount === "function";
+
+  useEffect(() => () => {
+    switchActiveRef.current = false;
+    releaseSwitchRef.current?.();
+    releaseSwitchRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    const markSuperseded = () => {
+      if (switchActiveRef.current) switchSupersededRef.current = true;
+    };
+    const markSignedOut = () => {
+      if (switchActiveRef.current) switchSawSignedOutRef.current = true;
+    };
+    window.addEventListener("auth:open-sign-in", markSuperseded);
+    window.addEventListener("auth:open-create-account", markSuperseded);
+    window.addEventListener("auth:session-cleared", markSignedOut);
+    return () => {
+      window.removeEventListener("auth:open-sign-in", markSuperseded);
+      window.removeEventListener("auth:open-create-account", markSuperseded);
+      window.removeEventListener("auth:session-cleared", markSignedOut);
+    };
+  }, []);
 
   useEffect(() => {
     const invalidate = () => {
@@ -52,12 +81,31 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
 
   useEffect(() => {
     if (switchTransition) {
-      if (!switchTransition.logoutSettled || authenticated) return;
+      if (!authenticated) {
+        switchSawSignedOutRef.current = true;
+      }
+      const replacedByAnotherAccount =
+        authenticated
+        && accountId !== null
+        && switchTransition.previousAccountId !== null
+        && accountId !== switchTransition.previousAccountId;
+      const hasReplacementSession =
+        authenticated && (switchSawSignedOutRef.current || replacedByAnotherAccount);
+      if (!switchTransition.logoutSettled) return;
+      if (authenticated && !hasReplacementSession) return;
       let cancelled = false;
       queueMicrotask(() => {
         if (cancelled) return;
+        const shouldOpenAuth =
+          !hasReplacementSession
+          && !authenticated
+          && allowWebsiteAuth
+          && !switchSupersededRef.current;
+        switchActiveRef.current = false;
+        releaseSwitchRef.current?.();
+        releaseSwitchRef.current = null;
         setSwitchTransition(null);
-        if (allowWebsiteAuth) openSignIn();
+        if (shouldOpenAuth) openSignIn();
       });
       return () => {
         cancelled = true;
@@ -66,20 +114,30 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
     if (!ready || authenticated || openedSignIn.current || !allowWebsiteAuth) return;
     openedSignIn.current = true;
     queueMicrotask(openSignIn);
-  }, [allowWebsiteAuth, authenticated, openSignIn, ready, switchTransition]);
+  }, [accountId, allowWebsiteAuth, authenticated, openSignIn, ready, switchTransition]);
 
   async function handleSwitchAccount() {
     if (!logout || busy || !allowWebsiteAuth) return;
     active.current?.abort();
     active.current = null;
     openedSignIn.current = true;
+    switchActiveRef.current = true;
+    switchSawSignedOutRef.current = !authenticated;
+    switchSupersededRef.current = false;
+    releaseSwitchRef.current?.();
+    releaseSwitchRef.current = beginAccountSwitch();
     setHandoff({ scope, phase: "idle" });
-    setSwitchTransition({ logoutSettled: false });
+    setSwitchTransition({ previousAccountId: accountId, logoutSettled: false });
     setSwitchError(null);
     try {
       await logout();
-      setSwitchTransition({ logoutSettled: true });
+      setSwitchTransition((current) =>
+        current ? { ...current, logoutSettled: true } : current,
+      );
     } catch (error) {
+      switchActiveRef.current = false;
+      releaseSwitchRef.current?.();
+      releaseSwitchRef.current = null;
       setSwitchTransition(null);
       setSwitchError(
         error instanceof Error && error.message.trim()
@@ -199,7 +257,7 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
                   ? "Open this CLI link in a standard browser to sign in to The House."
                   : allowSignUp
                     ? "Sign in with an existing House account or create a new one, then confirm access for your terminal."
-                    : "Sign in with an existing House account, then confirm access for your terminal. New account sign-ups are temporarily paused."}
+                    : "Sign in with an existing House account or continue with Privy, then confirm access for your terminal. New email/password sign-ups are temporarily paused."}
               </p>
               {allowWebsiteAuth && (
                 <div className={styles.decisionButtons}>

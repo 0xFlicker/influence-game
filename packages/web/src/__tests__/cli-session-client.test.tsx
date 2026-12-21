@@ -18,12 +18,23 @@ if (process.env.HOUSE_CLI_SESSION_CLIENT_TEST !== "1") {
   const saved = new Map(names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
   let dom: Window, authenticated: boolean, ready: boolean, accountId: string, signIns: number, createAccounts: number, logouts: number;
   let logoutHook: (() => Promise<void>) | null = null;
+  mock.module("next/navigation", () => ({
+    usePathname: () => "/auth/cli",
+  }));
   mock.module("@/hooks/use-auth", () => ({
     AUTH_GENERATION_KEY: "influence_auth_generation",
     useAuth: () => ({
       ready,
       authenticated,
-      account: authenticated ? { id: accountId, displayName: "Studio Operator" } : null,
+      account: authenticated
+        ? {
+          id: accountId,
+          displayName: accountId === "operator-2" ? "Second Operator" : "Studio Operator",
+          isAdmin: false,
+          roles: ["producer"],
+          permissions: [],
+        }
+        : null,
       openSignIn: () => { signIns++; },
       openCreateAccount: () => { createAccounts++; },
       logout: async () => {
@@ -37,6 +48,8 @@ if (process.env.HOUSE_CLI_SESSION_CLIENT_TEST !== "1") {
       },
     }),
   }));
+  const { resetAccountSwitchesForTests } = await import("../lib/auth-switch-coordination");
+  const { Nav } = await import("../components/nav");
   const { RuntimeConfigProvider } = await import("../lib/runtime-config");
   const { CliSessionClient } = await import("../app/auth/cli/cli-session-client");
   const request = { apiOrigin: "https://api.house.example", callbackUrl: "http://127.0.0.1:42761/cli-session", state: "x".repeat(43) };
@@ -53,7 +66,7 @@ if (process.env.HOUSE_CLI_SESSION_CLIENT_TEST !== "1") {
     setApiBase("https://house.example");
   });
   afterEach(async () => {
-    await act(async () => cleanup()); dom.close(); globalThis.fetch = originalFetch;
+    await act(async () => cleanup()); resetAccountSwitchesForTests(); dom.close(); globalThis.fetch = originalFetch;
     for (const name of names) { const descriptor = saved.get(name); if (descriptor) Object.defineProperty(globalThis, name, descriptor); else Reflect.deleteProperty(globalThis, name); }
   });
 
@@ -180,16 +193,26 @@ if (process.env.HOUSE_CLI_SESSION_CLIENT_TEST !== "1") {
     expect(view.getByText(/temporarily paused/)).toBeTruthy();
   });
 
-  test("switching accounts from an initially authenticated CLI page waits for logout settlement and opens sign-in exactly once", async () => {
+  test("switching accounts from an initially authenticated CLI page with Nav mounted suppresses Nav sign-in until logout settles and opens auth once", async () => {
     let resolveLogout!: () => void;
     const logoutDone = new Promise<void>((resolve) => { resolveLogout = resolve; });
-    const view = render(<CliSessionClient request={request} />);
+    const view = render(
+      <>
+        <Nav />
+        <CliSessionClient request={request} />
+      </>,
+    );
 
     logoutHook = async () => {
       // Simulate AuthSessionCoordinator clearing authenticated synchronously BEFORE provider logout settles.
       authenticated = false;
       localStorage.removeItem(AUTH_TOKEN_KEY);
-      view.rerender(<CliSessionClient request={request} />);
+      view.rerender(
+        <>
+          <Nav />
+          <CliSessionClient request={request} />
+        </>,
+      );
       await logoutDone;
     };
 
@@ -200,8 +223,10 @@ if (process.env.HOUSE_CLI_SESSION_CLIENT_TEST !== "1") {
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 25));
     });
-    // Must stay in signing-out state and NOT open sign-in while logout is still pending.
+    // Both the CLI card and Nav must stay in signing-out state (no competing Nav Sign in button) while logout is pending.
     expect(view.getByText(/Signing out so you can switch accounts/)).toBeTruthy();
+    expect(view.queryByRole("button", { name: "Sign in" })).toBeNull();
+    expect(view.getAllByText("Signing out…").length).toBeGreaterThanOrEqual(1);
     expect(signIns).toBe(0);
 
     await act(async () => {
@@ -210,5 +235,69 @@ if (process.env.HOUSE_CLI_SESSION_CLIENT_TEST !== "1") {
       await new Promise((resolve) => setTimeout(resolve, 20));
     });
     expect(signIns).toBe(1);
+  });
+
+  test("switching accounts on CLI suppresses scheduled sign-in if another authentication entry supersedes it during logout", async () => {
+    let resolveLogout!: () => void;
+    const logoutDone = new Promise<void>((resolve) => { resolveLogout = resolve; });
+    const view = render(<CliSessionClient request={request} />);
+
+    logoutHook = async () => {
+      authenticated = false;
+      localStorage.removeItem(AUTH_TOKEN_KEY);
+      view.rerender(<CliSessionClient request={request} />);
+      // Simulate another entry point starting sign-in while logout is still pending.
+      window.dispatchEvent(new CustomEvent("auth:open-sign-in"));
+      await logoutDone;
+    };
+
+    fireEvent.click(view.getByRole("button", { name: "Switch account" }));
+    await waitFor(() => expect(logouts).toBe(1));
+    await act(async () => {
+      resolveLogout();
+      await logoutDone;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(signIns).toBe(0);
+    expect(view.getByRole("button", { name: "Open sign in" })).toBeTruthy();
+  });
+
+  test("switching accounts on CLI clears pending state without opening auth when a replacement session arrives before logout settles", async () => {
+    for (const replacementAccountId of ["operator-2", "operator"]) {
+      let resolveLogout!: () => void;
+      const logoutDone = new Promise<void>((resolve) => { resolveLogout = resolve; });
+      authenticated = true;
+      accountId = "operator";
+      signIns = 0;
+      logouts = 0;
+      localStorage.setItem(AUTH_TOKEN_KEY, "private-app-jwt");
+
+      const view = render(<CliSessionClient request={request} />);
+      logoutHook = async () => {
+        // authenticated transitions true -> false -> true (cross-tab refreshed/replacement session) before provider logout resolves.
+        authenticated = false;
+        localStorage.removeItem(AUTH_TOKEN_KEY);
+        view.rerender(<CliSessionClient request={request} />);
+        await Promise.resolve();
+        authenticated = true;
+        accountId = replacementAccountId;
+        localStorage.setItem(AUTH_TOKEN_KEY, "replacement-app-jwt");
+        view.rerender(<CliSessionClient request={request} />);
+        await logoutDone;
+      };
+
+      fireEvent.click(view.getByRole("button", { name: "Switch account" }));
+      await waitFor(() => expect(logouts).toBe(1));
+      await act(async () => {
+        resolveLogout();
+        await logoutDone;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+
+      expect(view.queryByText(/Signing out so you can switch accounts/)).toBeNull();
+      expect(view.getByRole("button", { name: "Authorize local CLI" })).toBeTruthy();
+      expect(signIns).toBe(0);
+      await act(async () => cleanup());
+    }
   });
 }

@@ -1,17 +1,45 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { useState } from "react";
-import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
-import { Window } from "happy-dom";
-import { AuthGate } from "../components/auth-gate";
-import { AdminGate } from "../components/admin-gate";
-import { AuthenticationRoute } from "../components/authentication-route";
-import { AuthenticationWrapper } from "../components/authentication-wrapper";
-import { MiniAppContext, type MiniAppState } from "../components/farcaster-miniapp-provider";
-import { PermissionPageGate } from "../components/permission-page-gate";
-import { QueueSection } from "../app/games/free/free-game-content";
-import { InfluenceAuthContext, type InfluenceAuthState } from "../hooks/use-auth";
-import { RuntimeConfigProvider, type PublicRuntimeConfig } from "../lib/runtime-config";
-import type { AuthMe } from "../lib/api";
+import { expect, test } from "bun:test";
+import { fileURLToPath } from "node:url";
+
+// Keep real `usePermissions`/`useAuth` tests isolated from sibling test files that call `mock.module` (WEB-6).
+if (process.env.HOUSE_ACCESS_LANDING_TEST !== "1") {
+  test("House access landing, onboarding gates, and account switching run in an isolated process", async () => {
+    const child = Bun.spawn([process.execPath, "test", fileURLToPath(import.meta.url)], {
+      env: { ...process.env, HOUSE_ACCESS_LANDING_TEST: "1" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    expect({ code, output: code ? `${stdout}\n${stderr}` : "" }).toEqual({
+      code: 0,
+      output: "",
+    });
+  });
+} else {
+  const { afterEach, beforeEach, describe } = await import("bun:test");
+  const { useState } = await import("react");
+  const { act, cleanup, fireEvent, render, waitFor } = await import("@testing-library/react");
+  const { Window } = await import("happy-dom");
+  const { AuthGate } = await import("../components/auth-gate");
+  const { AdminGate } = await import("../components/admin-gate");
+  const { AuthenticationRoute } = await import("../components/authentication-route");
+  const { AuthenticationWrapper } = await import("../components/authentication-wrapper");
+  const { DiscordVerification } = await import("../components/discord-verification");
+  const { MiniAppContext } = await import("../components/farcaster-miniapp-provider");
+  type MiniAppState = import("../components/farcaster-miniapp-provider").MiniAppState;
+  const { Nav } = await import("../components/nav");
+  const { PermissionPageGate } = await import("../components/permission-page-gate");
+  const { QueueSection } = await import("../app/games/free/free-game-content");
+  const { InfluenceAuthContext } = await import("../hooks/use-auth");
+  type InfluenceAuthState = import("../hooks/use-auth").InfluenceAuthState;
+  const { resetAccountSwitchesForTests } = await import("../lib/auth-switch-coordination");
+  const { RuntimeConfigProvider } = await import("../lib/runtime-config");
+  type PublicRuntimeConfig = import("../lib/runtime-config").PublicRuntimeConfig;
+  type AuthMe = import("../lib/api").AuthMe;
 
 const domKeys = [
   "window",
@@ -141,6 +169,7 @@ describe("House access landing, onboarding gates, and account switching", () => 
       cleanup();
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
+    resetAccountSwitchesForTests();
     for (const key of domKeys) {
       const desc = savedDescriptors.get(key);
       if (desc) Object.defineProperty(globalThis, key, desc);
@@ -373,8 +402,29 @@ describe("House access landing, onboarding gates, and account switching", () => 
   test("AuthenticationRoute supports /sign-up across full, disabled (Privy-only), and existing-only modes", async () => {
     let createCalls = 0;
 
-    // 1. Disabled (Privy-only) mode still allows account creation and opens it automatically.
-    const view = render(
+    // 1. Full mode allows email/password + Privy account creation and opens it automatically.
+    const fullView = render(
+      <RuntimeConfigProvider initialConfig={makeRuntimeConfig({ MANAGED_AUTH_MODE: "full" })}>
+        <InfluenceAuthContext.Provider
+          value={makeAuthState({
+            openCreateAccount: () => { createCalls += 1; },
+          })}
+        >
+          <AuthenticationRoute intent="create_account" />
+        </InfluenceAuthContext.Provider>
+      </RuntimeConfigProvider>,
+    );
+
+    await waitFor(() => {
+      expect(createCalls).toBe(1);
+    });
+    expect(fullView.getByText(/email\/password or Privy/)).toBeTruthy();
+    expect(fullView.getByRole("button", { name: /Create a free account/ })).toBeTruthy();
+
+    // 2. Disabled (Privy-only) mode still allows account creation and opens it automatically.
+    cleanup();
+    createCalls = 0;
+    const disabledView = render(
       <RuntimeConfigProvider initialConfig={makeRuntimeConfig({ MANAGED_AUTH_MODE: "disabled", CLERK_PUBLISHABLE_KEY: "" })}>
         <InfluenceAuthContext.Provider
           value={makeAuthState({
@@ -389,10 +439,10 @@ describe("House access landing, onboarding gates, and account switching", () => 
     await waitFor(() => {
       expect(createCalls).toBe(1);
     });
-    expect(view.getByText(/Privy email or wallet/)).toBeTruthy();
-    expect(view.getByRole("button", { name: /Create a free account/ })).toBeTruthy();
+    expect(disabledView.getByText(/Privy email or wallet/)).toBeTruthy();
+    expect(disabledView.getByRole("button", { name: /Create a free account/ })).toBeTruthy();
 
-    // 2. Existing-only mode pauses sign-up cleanly and does not auto-open create_account.
+    // 3. Existing-only mode pauses email/password sign-up cleanly and does not auto-open create_account.
     cleanup();
     createCalls = 0;
     const paused = render(
@@ -413,9 +463,10 @@ describe("House access landing, onboarding gates, and account switching", () => 
     expect(createCalls).toBe(0);
     expect(paused.queryByRole("button", { name: /Create a free account/ })).toBeNull();
     expect(paused.getByRole("button", { name: /Sign in/ })).toBeTruthy();
+    expect(paused.getByText(/New email\/password sign-ups are temporarily paused/)).toBeTruthy();
   });
 
-  test("AuthenticationRoute deferred account switch waits for logout settlement and opens auth exactly once", async () => {
+  test("AuthenticationRoute deferred account switch with Nav mounted suppresses Nav sign-in until logout settles and opens auth once", async () => {
     let resolveLogout!: () => void;
     const logoutPromise = new Promise<void>((resolve) => { resolveLogout = resolve; });
     const events: string[] = [];
@@ -440,6 +491,7 @@ describe("House access landing, onboarding gates, and account switching", () => 
               },
             })}
           >
+            <Nav />
             <AuthenticationRoute intent="sign_in" />
           </InfluenceAuthContext.Provider>
         </RuntimeConfigProvider>
@@ -453,8 +505,9 @@ describe("House access landing, onboarding gates, and account switching", () => 
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 25));
     });
-    // Must stay in "Signing out…" and NOT call openSignIn before logout settles!
+    // Must stay in "Signing out…" across route + Nav and NOT expose Nav Sign in before logout settles!
     expect(view.getByRole("heading", { name: "Signing out…" })).toBeTruthy();
+    expect(view.queryByRole("button", { name: "Sign in" })).toBeNull();
     expect(events).toEqual(["logout:start"]);
 
     await act(async () => {
@@ -466,8 +519,100 @@ describe("House access landing, onboarding gates, and account switching", () => 
     });
   });
 
-  test("confirmed Farcaster Mini App hides website Switch account and offers recoverable Quick Auth retry when signed out", async () => {
+  test("AuthenticationRoute clears switching cleanly when a replacement session arrives before logout settles or when superseded", async () => {
+    // 1. Replacement session (true -> false -> true with Account B and restored Account A) exits Signing out… without opening auth.
+    for (const replacementAccount of [moderatorUser, playerUser]) {
+      let resolveLogout!: () => void;
+      const logoutPromise = new Promise<void>((resolve) => { resolveLogout = resolve; });
+      const events: string[] = [];
+
+      function ReplacementSessionHarness() {
+        const [authenticated, setAuthenticated] = useState(true);
+        const [account, setAccount] = useState<AuthMe | null>(playerUser);
+        return (
+          <RuntimeConfigProvider initialConfig={makeRuntimeConfig()}>
+            <InfluenceAuthContext.Provider
+              value={makeAuthState({
+                authenticated,
+                account,
+                openSignIn: () => { events.push("openSignIn"); },
+                logout: async () => {
+                  setAuthenticated(false);
+                  setAccount(null);
+                  await Promise.resolve();
+                  setAuthenticated(true);
+                  setAccount(replacementAccount);
+                  await logoutPromise;
+                },
+              })}
+            >
+              <AuthenticationRoute intent="sign_in" />
+            </InfluenceAuthContext.Provider>
+          </RuntimeConfigProvider>
+        );
+      }
+
+      const view = render(<ReplacementSessionHarness />);
+      fireEvent.click(view.getByRole("button", { name: "Switch account" }));
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+      expect(view.getByRole("heading", { name: "Signing out…" })).toBeTruthy();
+
+      await act(async () => {
+        resolveLogout();
+        await logoutPromise;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+
+      expect(view.getByRole("heading", { name: "You’re already inside The House." })).toBeTruthy();
+      expect(view.getByText(replacementAccount.displayName!)).toBeTruthy();
+      expect(events).toEqual([]);
+      cleanup();
+    }
+
+    // 2. If another entry dispatches auth:open-sign-in mid-logout, AuthenticationRoute does not open auth again after logout settles.
+    let resolveSupersededLogout!: () => void;
+    const supersededLogoutPromise = new Promise<void>((resolve) => { resolveSupersededLogout = resolve; });
+    const supersededOpenCalls: string[] = [];
+
+    function SupersededSwitchHarness() {
+      const [authenticated, setAuthenticated] = useState(true);
+      const [account, setAccount] = useState<AuthMe | null>(playerUser);
+      return (
+        <RuntimeConfigProvider initialConfig={makeRuntimeConfig()}>
+          <InfluenceAuthContext.Provider
+            value={makeAuthState({
+              authenticated,
+              account,
+              openSignIn: () => { supersededOpenCalls.push("openSignIn"); },
+              logout: async () => {
+                setAuthenticated(false);
+                setAccount(null);
+                window.dispatchEvent(new CustomEvent("auth:open-sign-in"));
+                await supersededLogoutPromise;
+              },
+            })}
+          >
+            <AuthenticationRoute intent="sign_in" />
+          </InfluenceAuthContext.Provider>
+        </RuntimeConfigProvider>
+      );
+    }
+
+    const view = render(<SupersededSwitchHarness />);
+    fireEvent.click(view.getByRole("button", { name: "Switch account" }));
+    await act(async () => {
+      resolveSupersededLogout();
+      await supersededLogoutPromise;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(supersededOpenCalls).toEqual([]);
+  });
+
+  test("confirmed Farcaster Mini App hides website Switch account, recovers from Quick Auth failure on retry, and handles host detection errors", async () => {
     let quickAuthAttempts = 0;
+    let detectionRetries = 0;
 
     // 1. Authenticated Mini App user on /sign-in does not see Switch account.
     const view = render(
@@ -488,7 +633,7 @@ describe("House access landing, onboarding gates, and account switching", () => 
     expect(view.queryByRole("button", { name: "Switch account" })).toBeNull();
     expect(view.getByText(/Farcaster session is active/)).toBeTruthy();
 
-    // 2. Unauthenticated Mini App user on AuthGate gets a recoverable Farcaster button + error feedback.
+    // 2. Unauthenticated Mini App user on AuthGate gets a recoverable Farcaster button: fail -> error -> successful retry clears error.
     view.rerender(
       <MiniAppContext.Provider value={confirmedMiniAppState}>
         <RuntimeConfigProvider initialConfig={makeRuntimeConfig()}>
@@ -498,7 +643,7 @@ describe("House access landing, onboarding gates, and account switching", () => 
               account: null,
               runFarcasterMiniAppLogin: async () => {
                 quickAuthAttempts += 1;
-                return "failed";
+                return quickAuthAttempts === 1 ? "failed" : "authenticated";
               },
             })}
           >
@@ -516,6 +661,114 @@ describe("House access landing, onboarding gates, and account switching", () => 
       expect(quickAuthAttempts).toBe(1);
       expect(view.getByRole("alert").textContent).toContain("Could not finish Farcaster sign-in");
     });
+
+    fireEvent.click(view.getByRole("button", { name: "Continue with Farcaster" }));
+    await waitFor(() => {
+      expect(quickAuthAttempts).toBe(2);
+      expect(view.queryByRole("alert")).toBeNull();
+    });
+
+    // 3. Rejected Farcaster host detection (status="error", isMiniApp=false, suppressWebsiteAuthChrome=true)
+    // renders an accessible error and retry action on HouseAccessLanding and DiscordVerification instead of stalling.
+    const detectionErrorMiniApp: MiniAppState = {
+      status: "error",
+      isMiniApp: false,
+      modeHint: true,
+      suppressWebsiteAuthChrome: true,
+      contextUser: null,
+      error: "Mini App detection failed",
+      markReady: async () => undefined,
+      retryDetection: () => { detectionRetries += 1; },
+    };
+
+    view.rerender(
+      <MiniAppContext.Provider value={detectionErrorMiniApp}>
+        <RuntimeConfigProvider initialConfig={makeRuntimeConfig()}>
+          <InfluenceAuthContext.Provider value={makeAuthState({ authenticated: false, account: null })}>
+            <AuthGate preset="dashboard">
+              <p>Dashboard</p>
+            </AuthGate>
+          </InfluenceAuthContext.Provider>
+        </RuntimeConfigProvider>
+      </MiniAppContext.Provider>,
+    );
+
+    expect(view.queryByText("Connecting with Farcaster…")).toBeNull();
+    expect(view.queryByRole("button", { name: /Sign in/ })).toBeNull();
+    expect(view.getByRole("alert").textContent).toContain("Mini App detection failed");
+    fireEvent.click(view.getByRole("button", { name: "Retry Farcaster connection" }));
+    expect(detectionRetries).toBe(1);
+
+    // Verify DiscordVerification also exposes detection error recovery without leaking website auth chrome.
+    cleanup();
+    const discordView = render(
+      <MiniAppContext.Provider value={detectionErrorMiniApp}>
+        <RuntimeConfigProvider initialConfig={makeRuntimeConfig()}>
+          <InfluenceAuthContext.Provider value={makeAuthState({ authenticated: false, account: null })}>
+            <DiscordVerification />
+          </InfluenceAuthContext.Provider>
+        </RuntimeConfigProvider>
+      </MiniAppContext.Provider>,
+    );
+
+    expect(discordView.queryByText("Connecting with Farcaster…")).toBeNull();
+    expect(discordView.queryByRole("button", { name: /Sign in to The House/ })).toBeNull();
+    expect(discordView.getByRole("alert").textContent).toContain("Mini App detection failed");
+    fireEvent.click(discordView.getByRole("button", { name: "Retry Farcaster connection" }));
+    expect(detectionRetries).toBe(2);
+  });
+
+  test("existing-only mode preserves unlinked Privy account creation handoff alongside accurate paused copy", async () => {
+    const originalE2EFlag = process.env.NEXT_PUBLIC_E2E_LAYERED_AUTH;
+    const originalFetch = globalThis.fetch;
+    process.env.NEXT_PUBLIC_E2E_LAYERED_AUTH = "true";
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ available: true, rate: 1, nextAvailableAt: null }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })) as unknown as typeof fetch;
+
+    try {
+      const view = render(
+        <RuntimeConfigProvider initialConfig={makeRuntimeConfig({ MANAGED_AUTH_MODE: "existing-only" })}>
+          <InfluenceAuthContext.Provider
+            value={makeAuthState({
+              openPrivySignIn: (onSettled) => {
+                onSettled?.({ kind: "account_creation_required" });
+              },
+            })}
+          >
+            <AuthenticationWrapper
+              managedAuthMode="existing-only"
+              presentation="inline"
+              initialIntent="sign_in"
+            />
+          </InfluenceAuthContext.Provider>
+        </RuntimeConfigProvider>,
+      );
+
+      await waitFor(() => {
+        expect(view.getByRole("button", { name: "Continue with Privy" })).toBeTruthy();
+      });
+      fireEvent.click(view.getByRole("button", { name: "Continue with Privy" }));
+
+      await waitFor(() => {
+        expect(view.getByRole("heading", { name: "Privy sign-in has no linked account" })).toBeTruthy();
+      });
+      fireEvent.click(view.getByRole("button", { name: "Create account" }));
+
+      await waitFor(() => {
+        expect(view.getByRole("heading", { name: "Create your account" })).toBeTruthy();
+        expect(view.getByRole("checkbox")).toBeTruthy();
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (originalE2EFlag === undefined) {
+        delete process.env.NEXT_PUBLIC_E2E_LAYERED_AUTH;
+      } else {
+        process.env.NEXT_PUBLIC_E2E_LAYERED_AUTH = originalE2EFlag;
+      }
+    }
   });
 
   test("AuthenticationWrapper in disabled (Privy-only) mode gates create_account on availability and legal consent", async () => {
@@ -589,3 +842,4 @@ describe("House access landing, onboarding gates, and account switching", () => 
     }
   });
 });
+}

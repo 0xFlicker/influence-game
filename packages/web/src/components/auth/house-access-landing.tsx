@@ -2,10 +2,15 @@
 
 import Image from "next/image";
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { GameLogo } from "@/components/game-logo";
 import { useMiniApp } from "@/components/farcaster-miniapp-provider";
 import { useAuth } from "@/hooks/use-auth";
+import {
+  beginAccountSwitch,
+  isAccountSwitchPending,
+  subscribeAccountSwitch,
+} from "@/lib/auth-switch-coordination";
 import { useRuntimeConfig } from "@/lib/runtime-config";
 import styles from "./house-access-landing.module.css";
 
@@ -238,9 +243,21 @@ export function HouseAccessLanding({
   onSignIn,
   onCreateAccount,
 }: HouseAccessLandingProps) {
-  const { openSignIn, openCreateAccount, runFarcasterMiniAppLogin } = useAuth();
+  const { openSignIn, openCreateAccount, runFarcasterMiniAppLogin, loggingOut } = useAuth();
   const { MANAGED_AUTH_MODE } = useRuntimeConfig();
-  const { suppressWebsiteAuthChrome, isMiniApp } = useMiniApp();
+  const {
+    suppressWebsiteAuthChrome,
+    isMiniApp,
+    status: miniAppStatus,
+    error: miniAppDetectionError,
+    retryDetection,
+  } = useMiniApp();
+  const switchingAccount = useSyncExternalStore(
+    subscribeAccountSwitch,
+    isAccountSwitchPending,
+    () => false,
+  );
+  const isSigningOut = Boolean(loggingOut || switchingAccount);
   const [miniAppBusy, setMiniAppBusy] = useState(false);
   const [miniAppError, setMiniAppError] = useState<string | null>(null);
 
@@ -276,7 +293,11 @@ export function HouseAccessLanding({
     }
   }
 
-  const authButtons = isMiniApp ? (
+  const authButtons = isSigningOut && !isMiniApp && !suppressWebsiteAuthChrome ? (
+    <p role="status" className={styles.miniAppStatus}>
+      Signing out…
+    </p>
+  ) : isMiniApp ? (
     <div className={`${styles.actions} ${isRestricted ? styles.actionsCentered : ""}`}>
       <button
         type="button"
@@ -291,6 +312,28 @@ export function HouseAccessLanding({
           {miniAppError}
         </p>
       )}
+    </div>
+  ) : suppressWebsiteAuthChrome && miniAppStatus === "error" ? (
+    <div className="space-y-3">
+      <p role="alert" className={styles.switchError}>
+        {miniAppDetectionError || "Could not verify the Farcaster host environment."}
+      </p>
+      <div className={`${styles.actions} ${isRestricted ? styles.actionsCentered : ""}`}>
+        <button
+          type="button"
+          className={styles.primaryButton}
+          onClick={() => retryDetection?.()}
+        >
+          Retry Farcaster connection
+        </button>
+        <button
+          type="button"
+          className={styles.secondaryButton}
+          onClick={() => window.location.reload()}
+        >
+          Reload page
+        </button>
+      </div>
     </div>
   ) : suppressWebsiteAuthChrome ? (
     <p role="status" className={styles.miniAppStatus}>
@@ -403,7 +446,7 @@ export function HouseAccessLanding({
             {resolvedNote && <p className={styles.notice}>{resolvedNote}</p>}
             {resolvedAllowSignUp && signUpPaused && !suppressWebsiteAuthChrome && !isMiniApp && (
               <p role="status" className={styles.notice}>
-                New account sign-ups are temporarily paused. Existing House accounts can still sign in.
+                New email/password sign-ups are temporarily paused. Sign in with an existing account or continue with Privy.
               </p>
             )}
             {authButtons}
@@ -535,6 +578,7 @@ export function HouseAccessDenied({
     if (switching) return;
     setSwitching(true);
     setSwitchError(null);
+    const releaseSwitch = beginAccountSwitch();
     const startPath = window.location.pathname;
     let supersededByUserAction = false;
     const markSuperseded = () => {
@@ -542,6 +586,8 @@ export function HouseAccessDenied({
     };
     window.addEventListener("auth:open-sign-in", markSuperseded);
     window.addEventListener("auth:open-create-account", markSuperseded);
+    window.addEventListener("auth:session-ready", markSuperseded);
+    window.addEventListener("auth:session-refreshed", markSuperseded);
     try {
       await logout();
       if (!supersededByUserAction && window.location.pathname === startPath) {
@@ -556,8 +602,11 @@ export function HouseAccessDenied({
         );
       }
     } finally {
+      releaseSwitch();
       window.removeEventListener("auth:open-sign-in", markSuperseded);
       window.removeEventListener("auth:open-create-account", markSuperseded);
+      window.removeEventListener("auth:session-ready", markSuperseded);
+      window.removeEventListener("auth:session-refreshed", markSuperseded);
       if (mountedRef.current) setSwitching(false);
     }
   }

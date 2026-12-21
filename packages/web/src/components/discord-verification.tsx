@@ -7,6 +7,7 @@ import { useEffect, useRef, useState } from "react";
 import { useAuth } from "@/hooks/use-auth";
 import { useMiniApp } from "@/components/farcaster-miniapp-provider";
 import { useRuntimeConfig } from "@/lib/runtime-config";
+import { beginAccountSwitch } from "@/lib/auth-switch-coordination";
 import { apiFetch } from "@/lib/api";
 import { HOUSE_DISCORD_URL } from "@/lib/product-identity";
 import { DISCORD_ATTEMPT_KEY, DISCORD_CALLBACK_KEY, newDiscordBrowserNonce, readDiscordCallback, type DiscordBrowserAttempt } from "@/lib/discord-verification";
@@ -51,7 +52,13 @@ function Introduction({ eyebrow, title, children }: { eyebrow?: string; title: s
 export function DiscordVerification() {
   const { ready, authenticated, account, openSignIn, openCreateAccount, logout, runFarcasterMiniAppLogin } = useAuth();
   const { MANAGED_AUTH_MODE } = useRuntimeConfig();
-  const { isMiniApp, suppressWebsiteAuthChrome } = useMiniApp();
+  const {
+    isMiniApp,
+    suppressWebsiteAuthChrome,
+    status: miniAppStatus,
+    error: miniAppDetectionError,
+    retryDetection,
+  } = useMiniApp();
   const [switchingAccount, setSwitchingAccount] = useState(false);
   const [switchError, setSwitchError] = useState<string | null>(null);
   const [miniAppBusy, setMiniAppBusy] = useState(false);
@@ -61,6 +68,7 @@ export function DiscordVerification() {
 
   async function handleSwitchHouseAccount() {
     if (switchingAccount || !allowWebsiteAccountSwitch) return;
+    const releaseSwitch = beginAccountSwitch();
     setSwitchingAccount(true);
     setSwitchError(null);
     try {
@@ -68,6 +76,7 @@ export function DiscordVerification() {
     } catch (cause) {
       setSwitchError(message(cause));
     } finally {
+      releaseSwitch();
       setSwitchingAccount(false);
     }
   }
@@ -100,11 +109,19 @@ export function DiscordVerification() {
           <AccountPair />
           <div className={styles.actions}>
             {allowWebsiteAccountSwitch ? <>
-              <button className={styles.primary} onClick={openSignIn}>Sign in to The House <span aria-hidden="true">↗</span></button>
-              {allowSignUp && <p className={styles.secondaryPrompt}>New to The House? <button className={styles.textButton} onClick={openCreateAccount}>Create account</button></p>}
+              <button type="button" className={styles.primary} onClick={openSignIn}>Sign in to The House <span aria-hidden="true">↗</span></button>
+              {allowSignUp ? (
+                <p className={styles.secondaryPrompt}>New to The House? <button type="button" className={styles.textButton} onClick={openCreateAccount}>Create account</button></p>
+              ) : (
+                <p role="status" className={styles.deliveryHint}>New email/password sign-ups are temporarily paused. Sign in with an existing account or continue with Privy.</p>
+              )}
             </> : isMiniApp ? <>
-              <button disabled={miniAppBusy} className={styles.primary} onClick={() => void handleMiniAppRetry()}>{miniAppBusy ? "Connecting with Farcaster…" : "Continue with Farcaster"}</button>
+              <button type="button" disabled={miniAppBusy} className={styles.primary} onClick={() => void handleMiniAppRetry()}>{miniAppBusy ? "Connecting with Farcaster…" : "Continue with Farcaster"}</button>
               {miniAppError && <p role="alert" className={styles.error}>{miniAppError}</p>}
+            </> : miniAppStatus === "error" ? <>
+              <p role="alert" className={styles.error}>{miniAppDetectionError || "Could not verify the Farcaster host environment."}</p>
+              <button type="button" className={styles.primary} onClick={() => retryDetection?.()}>Retry Farcaster connection</button>
+              <button type="button" className={styles.textButton} onClick={() => window.location.reload()}>Reload page</button>
             </> : <p className={styles.loading} role="status">Connecting with Farcaster…</p>}
           </div>
         </> : <DiscordSession key={account.publicId} accountId={account.publicId} accountName={account.handle ? `@${account.handle}` : account.displayName ?? "your House account"} onSwitchHouseAccount={allowWebsiteAccountSwitch ? handleSwitchHouseAccount : undefined} />}

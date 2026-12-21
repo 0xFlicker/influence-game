@@ -134,6 +134,7 @@ export interface InfluenceAuthState {
   /** Mini App path: Quick Auth → Influence session (invite-aware). */
   runFarcasterMiniAppLogin: () => Promise<"authenticated" | "invite" | "failed">;
   logout: () => Promise<void>;
+  loggingOut?: boolean;
   needsInvite: boolean;
   dismissInvite: () => void;
   submitInvite: (code: string) => Promise<void>;
@@ -334,6 +335,7 @@ export function InfluenceAuthProvider({
   const [needsInvite, setNeedsInvite] = useState(false);
   const [inviteError, setInviteError] = useState<string | null>(null);
   const [submittingInvite, setSubmittingInvite] = useState(false);
+  const [loggingOutCount, setLoggingOutCount] = useState(0);
 
   const completeAuthenticationAttempt = useCallback(async (
     attempt: ProviderAuthenticationAttempt,
@@ -789,25 +791,30 @@ export function InfluenceAuthProvider({
   }, []);
 
   const logout = useCallback(async () => {
-    pendingPrivyProofResolution.current?.(null);
-    pendingPrivyProofResolution.current = null;
-    pendingPrivyPurpose.current = null;
-    pendingPrivyAttempt.current = null;
-    pendingPrivyToken.current = null;
-    pendingPrivyRequest.current = null;
-    privyAuthenticationSettlement.settle({ kind: "cancelled" });
-    setNeedsInvite(false);
-    setInviteError(null);
-    setSubmittingInvite(false);
-    // Disassociate browser push subscription while the bearer token is still present,
-    // bounded so sign-out is never delayed if the Service Worker or network stalls.
-    await Promise.race([
-      unsubscribeCurrentBrowserPush().catch(() => {}),
-      new Promise<void>((resolve) => {
-        setTimeout(resolve, 2000);
-      }),
-    ]);
-    await coordinator.logout();
+    setLoggingOutCount((count) => count + 1);
+    try {
+      pendingPrivyProofResolution.current?.(null);
+      pendingPrivyProofResolution.current = null;
+      pendingPrivyPurpose.current = null;
+      pendingPrivyAttempt.current = null;
+      pendingPrivyToken.current = null;
+      pendingPrivyRequest.current = null;
+      privyAuthenticationSettlement.settle({ kind: "cancelled" });
+      setNeedsInvite(false);
+      setInviteError(null);
+      setSubmittingInvite(false);
+      // Disassociate browser push subscription while the bearer token is still present,
+      // bounded so sign-out is never delayed if the Service Worker or network stalls.
+      await Promise.race([
+        unsubscribeCurrentBrowserPush().catch(() => {}),
+        new Promise<void>((resolve) => {
+          setTimeout(resolve, 2000);
+        }),
+      ]);
+      await coordinator.logout();
+    } finally {
+      setLoggingOutCount((count) => Math.max(0, count - 1));
+    }
   }, [coordinator, privyAuthenticationSettlement]);
 
   const dismissInvite = useCallback(() => {
@@ -948,6 +955,7 @@ export function InfluenceAuthProvider({
         completeAuthenticationAttempt,
         runFarcasterMiniAppLogin,
         logout,
+        loggingOut: loggingOutCount > 0,
         needsInvite,
         dismissInvite,
         submitInvite,

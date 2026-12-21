@@ -37,6 +37,7 @@ export interface MiniAppState {
   contextUser: MiniAppUserContext | null;
   error: string | null;
   markReady: () => Promise<void>;
+  retryDetection?: () => void;
 }
 
 export const MiniAppContext = createContext<MiniAppState>({
@@ -47,6 +48,7 @@ export const MiniAppContext = createContext<MiniAppState>({
   contextUser: null,
   error: null,
   markReady: async () => {},
+  retryDetection: () => {},
 });
 
 function readModeHint(): boolean {
@@ -61,8 +63,15 @@ export function MiniAppProvider({ children }: { children: ReactNode }) {
     null,
   );
   const [error, setError] = useState<string | null>(null);
+  const [probeAttempt, setProbeAttempt] = useState(0);
   const readyCalledRef = useRef(false);
   const sdkRef = useRef<MiniAppSdk | null>(null);
+
+  const retryDetection = useCallback(() => {
+    setStatus("probing");
+    setError(null);
+    setProbeAttempt((count) => count + 1);
+  }, []);
 
   useEffect(() => {
     setModeHint(readModeHint());
@@ -114,7 +123,7 @@ export function MiniAppProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [probeAttempt]);
 
   const markReady = useCallback(async () => {
     if (readyCalledRef.current) return;
@@ -143,7 +152,8 @@ export function MiniAppProvider({ children }: { children: ReactNode }) {
     contextUser,
     error,
     markReady,
-  }), [status, isMiniApp, modeHint, suppressWebsiteAuthChrome, contextUser, error, markReady]);
+    retryDetection,
+  }), [status, isMiniApp, modeHint, suppressWebsiteAuthChrome, contextUser, error, markReady, retryDetection]);
 
   return (
     <MiniAppContext.Provider value={value}>
