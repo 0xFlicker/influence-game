@@ -166,7 +166,7 @@ export function AdminPostgameMediaPanel({
 }
 
 export function AdminPostgameMediaDiagnostics({ detail }: { detail: AdminPostgameMediaResponse }) {
-  if (detail.status === "not_requested") {
+  if (!detail.status || detail.status === "not_requested") {
     return <p className="mt-6 rounded-md border border-white/10 bg-white/[0.03] p-4 text-sm text-white/55">No production trailer has been requested.</p>;
   }
 
