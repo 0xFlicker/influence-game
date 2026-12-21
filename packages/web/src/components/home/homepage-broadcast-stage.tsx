@@ -30,7 +30,8 @@ interface MeasuredHeadAnchor {
   headX: number;
   headY: number;
   headRadius: number;
-  /** Stable head radius computed at the 88% beside-layout height so top-vs-beside placement never oscillates. */
+  /** Stable head center X and radius computed at the 88% beside-layout height so top-vs-beside placement never oscillates. */
+  besideHeadX: number;
   besideHeadRadius: number;
   anchorWidth: number;
   anchorHeight: number;
@@ -557,6 +558,10 @@ export function HomepageBroadcastStage({
       // Compute beside-vs-top clearance from stable 88% desktop height so 66% <-> 88% CSS changes cannot oscillate (F-033).
       const stableDesktopBoxH = castRect.height * 0.88 * ACTOR_IMG_HEIGHT_RATIO;
       const stableDesktopRenderedW = Math.min(boxW, stableDesktopBoxH * aspect);
+      const stableDesktopImgLeft = (boxW - stableDesktopRenderedW) / 2;
+      const stableDesktopLocalHeadOffsetX =
+        stableDesktopImgLeft + (head.x + head.width / 2) * stableDesktopRenderedW - boxW / 2;
+      const besideHeadX = actorCenterX + stableDesktopLocalHeadOffsetX * ACTIVE_ACTOR_SCALE - anchorRect.left;
       const besideHeadRadius = clamp(
         head.width * stableDesktopRenderedW * ACTIVE_ACTOR_SCALE * 0.52,
         38,
@@ -567,6 +572,7 @@ export function HomepageBroadcastStage({
         headX: headScreenX - anchorRect.left,
         headY: headScreenY - anchorRect.top,
         headRadius,
+        besideHeadX,
         besideHeadRadius,
         anchorWidth: anchorRect.width,
         anchorHeight: anchorRect.height,
@@ -576,6 +582,7 @@ export function HomepageBroadcastStage({
         && Math.abs(prev.headX - next.headX) < 0.5
         && Math.abs(prev.headY - next.headY) < 0.5
         && Math.abs(prev.headRadius - next.headRadius) < 0.5
+        && Math.abs(prev.besideHeadX - next.besideHeadX) < 0.5
         && Math.abs(prev.besideHeadRadius - next.besideHeadRadius) < 0.5
         && Math.abs(prev.anchorWidth - next.anchorWidth) < 0.5
         && Math.abs(prev.anchorHeight - next.anchorHeight) < 0.5
@@ -601,9 +608,9 @@ export function HomepageBroadcastStage({
     const margin = 12;
     const beatNeedsTopCheckGap = activeBeat?.thinking ? 80 : 26;
     const worstRoomRight =
-      measuredHead.anchorWidth - (measuredHead.headX + measuredHead.besideHeadRadius + beatNeedsTopCheckGap) - margin;
+      measuredHead.anchorWidth - (measuredHead.besideHeadX + measuredHead.besideHeadRadius + beatNeedsTopCheckGap) - margin;
     const worstRoomLeft =
-      measuredHead.headX - measuredHead.besideHeadRadius - beatNeedsTopCheckGap - margin;
+      measuredHead.besideHeadX - measuredHead.besideHeadRadius - beatNeedsTopCheckGap - margin;
     if (Math.max(worstRoomRight, worstRoomLeft) < MIN_BESIDE_BUBBLE_WIDTH) {
       return null;
     }

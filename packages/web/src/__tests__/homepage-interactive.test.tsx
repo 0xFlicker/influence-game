@@ -602,7 +602,8 @@ describe("HomepageBroadcastStage", () => {
       expect(Math.abs(wideCaretCenterY - expectedWideY)).toBeLessThan(2);
       viewCramped.unmount();
 
-      // 6. Threshold oscillation probe: 880x750 centered 450x1000 narrow avatar converges in top mode across repeated actor height notifications (F-033)
+      // 6. Centered narrow-avatar threshold (920x750, 856px anchor, 450x1000 avatar) straddles old 220px threshold
+      //    and must stay stably in top mode when actor height shrinks 88% -> 66% (F-033)
       const narrowAvatarCentered: PublicHomepageScenesSnapshot = {
         ...SAMPLE_SCENES,
         influence: [
@@ -622,9 +623,9 @@ describe("HomepageBroadcastStage", () => {
       const threshActor = viewThresh.container.querySelector('[data-active="true"]') as HTMLDivElement;
       let threshActorH = 604; // 88% of 686
       threshCast.getBoundingClientRect = () =>
-        ({ left: 0, top: 64, width: 880, height: 686, right: 880, bottom: 750, x: 0, y: 64, toJSON: () => ({}) }) as DOMRect;
+        ({ left: 0, top: 64, width: 920, height: 686, right: 920, bottom: 750, x: 0, y: 64, toJSON: () => ({}) }) as DOMRect;
       threshAnchor.getBoundingClientRect = () =>
-        ({ left: 32, top: 86, width: 816, height: 500, right: 848, bottom: 586, x: 32, y: 86, toJSON: () => ({}) }) as DOMRect;
+        ({ left: 32, top: 86, width: 856, height: 500, right: 888, bottom: 586, x: 32, y: 86, toJSON: () => ({}) }) as DOMRect;
       Object.defineProperty(threshActor, "offsetWidth", { configurable: true, value: 360 });
       Object.defineProperty(threshActor, "offsetHeight", { configurable: true, get: () => threshActorH });
       const threshImg = viewThresh.getByAltText("Claudia") as HTMLImageElement;
@@ -633,12 +634,52 @@ describe("HomepageBroadcastStage", () => {
       fireEvent.load(threshImg);
       expect(viewThresh.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
 
-      // Simulating CSS shrinking actor to 66% (453px) and firing ResizeObserver must remain stably in top mode (zero oscillation)
-      threshActorH = 453;
+      threshActorH = 453; // 66% of 686
       dispatchResizeFor(threshActor);
       expect(viewThresh.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
-      dispatchResizeFor(threshActor);
-      expect(viewThresh.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
+      viewThresh.unmount();
+
+      // 7. Off-center headRectangle cutout (730x580, slot 40%, 400x1000 cutout, x=0.52, width=0.32)
+      //    must also stay stably in top mode when actor height shrinks 88% -> 66% (F-033)
+      const offCenterFourCast: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            actors: [
+              SAMPLE_SCENES.influence[0]!.actors[1]!,
+              {
+                ...SAMPLE_SCENES.influence[0]!.actors[0]!,
+                headRectangle: { x: 0.52, y: 0.04, width: 0.32, height: 0.16 },
+              },
+              { playerId: "p3", name: "Iris", avatarUrl: "/avatars/iris.png", cutoutUrl: "/avatars/iris.png", personaKey: "iris" },
+              { playerId: "p4", name: "Nora", avatarUrl: "/avatars/nora.png", cutoutUrl: "/avatars/nora.png", personaKey: "nora" },
+            ],
+          },
+        ],
+      };
+      const viewOffCenter = render(<HomepageBroadcastStage initialScenes={offCenterFourCast} />);
+      const offCast = viewOffCenter.container.querySelector("[data-cast-layer]") as HTMLDivElement;
+      const offAnchor = viewOffCenter.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
+      const offActor = viewOffCenter.container.querySelector('[data-active="true"]') as HTMLDivElement;
+      let offActorH = 454; // 88% of 516
+      offCast.getBoundingClientRect = () =>
+        ({ left: 0, top: 64, width: 730, height: 516, right: 730, bottom: 580, x: 0, y: 64, toJSON: () => ({}) }) as DOMRect;
+      offAnchor.getBoundingClientRect = () =>
+        ({ left: 22, top: 86, width: 686, height: 416, right: 708, bottom: 502, x: 22, y: 86, toJSON: () => ({}) }) as DOMRect;
+      Object.defineProperty(offActor, "offsetWidth", { configurable: true, value: 280 });
+      Object.defineProperty(offActor, "offsetHeight", { configurable: true, get: () => offActorH });
+      const offImg = viewOffCenter.getByAltText("Claudia") as HTMLImageElement;
+      Object.defineProperty(offImg, "naturalWidth", { configurable: true, value: 400 });
+      Object.defineProperty(offImg, "naturalHeight", { configurable: true, value: 1000 });
+      fireEvent.load(offImg);
+      expect(viewOffCenter.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
+
+      offActorH = 341; // 66% of 516
+      dispatchResizeFor(offActor);
+      expect(viewOffCenter.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
+      dispatchResizeFor(offActor);
+      expect(viewOffCenter.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
     } finally {
       globalThis.ResizeObserver = prevResizeObserver;
     }
