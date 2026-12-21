@@ -197,7 +197,7 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
   }
 
   return (
-    <main className={`${styles.main} ${styles.mainCompact}`}>
+    <main className={`${styles.theme} ${styles.main} ${styles.mainCompact}`}>
       <section className={styles.panel} aria-labelledby="cli-session-title">
         <div className={styles.panelInner}>
           <div className={styles.consentHeader}>

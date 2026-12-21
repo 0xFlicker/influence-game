@@ -14,6 +14,14 @@ const authorizeClientSource = readFileSync(
   join(import.meta.dir, "../app/oauth/mcp/authorize/authorize-client.tsx"),
   "utf8",
 );
+const authorizeStylesSource = readFileSync(
+  join(import.meta.dir, "../app/oauth/mcp/authorize/authorize.module.css"),
+  "utf8",
+);
+const cliSessionClientSource = readFileSync(
+  join(import.meta.dir, "../app/auth/cli/cli-session-client.tsx"),
+  "utf8",
+);
 
 describe("parseMcpOAuthSearchParams", () => {
   it("parses a complete authorization-code request", () => {
@@ -141,6 +149,11 @@ describe("MCP OAuth authentication boundary", () => {
     );
     expect(authorizeClientSource).not.toContain("router.push");
     expect(authorizeClientSource).not.toContain("router.replace");
+  });
+
+  it("shares the OAuth theme custom property scope with the CLI authorization surface", () => {
+    expect(authorizeStylesSource).toMatch(/\.theme,\s*\.shell\s*\{[\s\S]*--gold-ink:[\s\S]*--ink:[\s\S]*--line-strong:/);
+    expect(cliSessionClientSource).toContain("styles.theme");
   });
 });
 

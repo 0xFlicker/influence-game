@@ -1,3 +1,4 @@
+.theme,
 .shell {
   --gold: #e2c58a;
   --gold-bright: #f2dfb1;
@@ -7,10 +8,13 @@
   --muted: #9891a1;
   --line: rgba(226, 197, 138, 0.2);
   --line-strong: rgba(226, 197, 138, 0.38);
+  color: var(--ink);
+}
+
+.shell {
   min-height: 100svh;
   display: flex;
   flex-direction: column;
-  color: var(--ink);
   background:
     radial-gradient(ellipse 75% 48% at 50% 0%, rgba(226, 197, 138, 0.12), transparent 60%),
     radial-gradient(ellipse 65% 40% at 85% 100%, rgba(129, 140, 248, 0.08), transparent 62%),
