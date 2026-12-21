@@ -248,13 +248,15 @@ describe("House access landing, onboarding gates, and account switching", () => 
     });
   });
 
-  test("HouseAccessDenied does not reopen sign-in when a remote coordinator refresh restores a session during deferred logout", async () => {
-    let resolveProviderLogout!: () => void;
-    const providerLogoutDone = new Promise<void>((resolve) => {
-      resolveProviderLogout = resolve;
+  test("HouseAccessDenied blocks overlapping switches during remote restoration, avoids reopening sign-in, and lets a subsequent switch succeed after settlement", async () => {
+    let providerLogoutCalls = 0;
+    let resolveFirstProviderLogout!: () => void;
+    const firstProviderLogoutDone = new Promise<void>((resolve) => {
+      resolveFirstProviderLogout = resolve;
     });
     let storedToken: string | null = "initial-token";
     let storedGeneration = "gen-1";
+    let generationCounter = 1;
     let remoteListener: ((message: AuthSessionRemoteMessage) => void) | null = null;
     const openSignInEvents: string[] = [];
 
@@ -277,11 +279,19 @@ describe("House access landing, onboarding gates, and account switching", () => 
       },
       hydrate: async () => playerUser,
       serverLogout: async () => undefined,
-      providerLogouts: [() => providerLogoutDone],
+      providerLogouts: [
+        () => {
+          providerLogoutCalls += 1;
+          return providerLogoutCalls === 1 ? firstProviderLogoutDone : Promise.resolve();
+        },
+      ],
       emit: (event) => {
         window.dispatchEvent(new CustomEvent(event));
       },
-      createGeneration: () => "gen-2",
+      createGeneration: () => {
+        generationCounter += 1;
+        return `gen-${generationCounter}`;
+      },
     });
 
     coordinator.start();
@@ -324,15 +334,14 @@ describe("House access landing, onboarding gates, and account switching", () => 
       const view = render(<CoordinatorGateHarness />);
       expect(view.getByRole("heading", { name: "Game-operator access required." })).toBeTruthy();
 
-      // Click Switch account: coordinator clears local session synchronously and unmounts HouseAccessDenied,
+      // 1. Click Switch account: coordinator clears local session synchronously and unmounts HouseAccessDenied,
       // while provider logout stays pending.
       fireEvent.click(view.getByRole("button", { name: "Switch account" }));
       await waitFor(() => {
         expect(view.getByText("Signing out…")).toBeTruthy();
       });
 
-      // Simulate another tab refreshing a session and publishing a remote "refreshed" message.
-      // This restarts coordinator bootstrap WITHOUT emitting auth:session-ready or auth:session-refreshed locally.
+      // 2. Another tab restores a session before provider logout settles (restarting bootstrap without local events).
       storedToken = "remote-restored-token";
       storedGeneration = "gen-remote-3";
       await act(async () => {
@@ -345,17 +354,34 @@ describe("House access landing, onboarding gates, and account switching", () => 
       });
       await waitFor(() => {
         expect(coordinator.getSnapshot().authenticated).toBe(true);
+        expect(view.getByRole("heading", { name: "Game-operator access required." })).toBeTruthy();
       });
 
-      // Resolve the pending provider logout; HouseAccessDenied's callback must NOT open sign-in over the restored session!
+      // 3. Before the original logout settles, the remounted HouseAccessDenied MUST keep switching disabled.
+      const pendingButton = view.getByRole("button", { name: "Switching…" }) as HTMLButtonElement;
+      expect(pendingButton.disabled).toBe(true);
+      fireEvent.click(pendingButton);
+      expect(providerLogoutCalls).toBe(1);
+
+      // 4. Resolve the first provider logout: HouseAccessDenied must NOT open sign-in over the restored session,
+      // and the Switch account button re-enables cleanly.
       await act(async () => {
-        resolveProviderLogout();
-        await providerLogoutDone;
+        resolveFirstProviderLogout();
+        await firstProviderLogoutDone;
         await new Promise((resolve) => setTimeout(resolve, 25));
       });
 
       expect(openSignInEvents).toEqual([]);
-      expect(view.getByRole("heading", { name: "Game-operator access required." })).toBeTruthy();
+      const reenabledButton = view.getByRole("button", { name: "Switch account" }) as HTMLButtonElement;
+      expect(reenabledButton.disabled).toBe(false);
+
+      // 5. A subsequent switch after settlement runs a fresh logout and opens sign-in cleanly.
+      fireEvent.click(reenabledButton);
+      await waitFor(() => {
+        expect(providerLogoutCalls).toBe(2);
+        expect(coordinator.getSnapshot().authenticated).toBe(false);
+        expect(openSignInEvents).toEqual(["openSignIn"]);
+      });
     } finally {
       coordinator.destroy();
     }
@@ -515,119 +541,6 @@ describe("House access landing, onboarding gates, and account switching", () => 
     await waitFor(() => {
       expect(calls).toEqual(["logout", "openSignIn"]);
     });
-  });
-
-  test("HouseAccessDenied does not reopen sign-in when a remote coordinator refresh restores a session during deferred logout", async () => {
-    let resolveProviderLogout!: () => void;
-    const providerLogoutDone = new Promise<void>((resolve) => {
-      resolveProviderLogout = resolve;
-    });
-    let storedToken: string | null = "initial-token";
-    let storedGeneration = "gen-1";
-    let remoteListener: ((message: AuthSessionRemoteMessage) => void) | null = null;
-    const openSignInEvents: string[] = [];
-
-    const coordinator = new InfluenceSessionCoordinator<AuthMe>({
-      persistence: {
-        getToken: () => storedToken,
-        setToken: (token) => { storedToken = token; },
-        clearToken: () => { storedToken = null; },
-        getGeneration: () => storedGeneration,
-        setGeneration: (generation) => { storedGeneration = generation; },
-      },
-      transport: {
-        publish: () => undefined,
-        subscribe: (listener) => {
-          remoteListener = listener;
-          return () => {
-            if (remoteListener === listener) remoteListener = null;
-          };
-        },
-      },
-      hydrate: async () => playerUser,
-      serverLogout: async () => undefined,
-      providerLogouts: [() => providerLogoutDone],
-      emit: (event) => {
-        window.dispatchEvent(new CustomEvent(event));
-      },
-      createGeneration: () => "gen-2",
-    });
-
-    coordinator.start();
-    await coordinator.bootstrap();
-    expect(coordinator.getSnapshot().authenticated).toBe(true);
-
-    function CoordinatorGateHarness() {
-      const [snapshot, setSnapshot] = useState(coordinator.getSnapshot);
-      useEffect(() => coordinator.subscribe(() => {
-        const next = coordinator.getSnapshot();
-        observeAuthSession(next.authenticated, next.account?.id ?? null);
-        setSnapshot(next);
-      }), []);
-
-      return (
-        <RuntimeConfigProvider initialConfig={makeRuntimeConfig()}>
-          <InfluenceAuthContext.Provider
-            value={makeAuthState({
-              ready: snapshot.ready,
-              authenticated: snapshot.authenticated,
-              account: snapshot.account,
-              logout: () => coordinator.logout(),
-              isAuthenticatedNow: () => coordinator.getSnapshot().authenticated,
-              openSignIn: () => { openSignInEvents.push("openSignIn"); },
-            })}
-          >
-            <PermissionPageGate
-              permission="create_game"
-              deniedTitle="Game-operator access required."
-              deniedMessage="Hosting custom matches requires the Game Operator role."
-            >
-              <p>Create Game Form</p>
-            </PermissionPageGate>
-          </InfluenceAuthContext.Provider>
-        </RuntimeConfigProvider>
-      );
-    }
-
-    try {
-      const view = render(<CoordinatorGateHarness />);
-      expect(view.getByRole("heading", { name: "Game-operator access required." })).toBeTruthy();
-
-      // Click Switch account: coordinator clears local session synchronously and unmounts HouseAccessDenied,
-      // while provider logout stays pending.
-      fireEvent.click(view.getByRole("button", { name: "Switch account" }));
-      await waitFor(() => {
-        expect(view.getByText("Signing out…")).toBeTruthy();
-      });
-
-      // Simulate another tab refreshing a session and publishing a remote "refreshed" message.
-      // This restarts coordinator bootstrap WITHOUT emitting auth:session-ready or auth:session-refreshed locally.
-      storedToken = "remote-restored-token";
-      storedGeneration = "gen-remote-3";
-      await act(async () => {
-        remoteListener?.({
-          generation: "gen-remote-3",
-          sourceId: "remote-tab",
-          transition: "refreshed",
-        });
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      });
-      await waitFor(() => {
-        expect(coordinator.getSnapshot().authenticated).toBe(true);
-      });
-
-      // Resolve the pending provider logout; HouseAccessDenied's callback must NOT open sign-in over the restored session!
-      await act(async () => {
-        resolveProviderLogout();
-        await providerLogoutDone;
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      });
-
-      expect(openSignInEvents).toEqual([]);
-      expect(view.getByRole("heading", { name: "Game-operator access required." })).toBeTruthy();
-    } finally {
-      coordinator.destroy();
-    }
   });
 
   test("AuthenticationRoute supports /sign-up across full, disabled (Privy-only), and existing-only modes", async () => {
@@ -947,6 +860,37 @@ describe("House access landing, onboarding gates, and account switching", () => 
     expect(discordView.getByRole("alert").textContent).toContain("Mini App detection failed");
     fireEvent.click(discordView.getByRole("button", { name: "Retry Farcaster connection" }));
     expect(detectionRetries).toBe(2);
+
+    // 4. Signed-out AuthenticationRoute (/sign-in and /sign-up) uses Farcaster-specific copy and omits
+    // website provider text & /sign-in|/sign-up links across confirmed Mini App, hinted probing, and detection errors.
+    const probingMiniApp: MiniAppState = {
+      status: "probing",
+      isMiniApp: false,
+      modeHint: true,
+      suppressWebsiteAuthChrome: true,
+      contextUser: null,
+      error: null,
+      markReady: async () => undefined,
+      retryDetection: () => { detectionRetries += 1; },
+    };
+    for (const miniState of [confirmedMiniAppState, probingMiniApp, detectionErrorMiniApp]) {
+      for (const intent of ["sign_in", "create_account"] as const) {
+        cleanup();
+        const routeView = render(
+          <MiniAppContext.Provider value={miniState}>
+            <RuntimeConfigProvider initialConfig={makeRuntimeConfig()}>
+              <InfluenceAuthContext.Provider value={makeAuthState({ authenticated: false, account: null })}>
+                <AuthenticationRoute intent={intent} />
+              </InfluenceAuthContext.Provider>
+            </RuntimeConfigProvider>
+          </MiniAppContext.Provider>,
+        );
+
+        expect(routeView.getByText(/Continue with your Farcaster account/)).toBeTruthy();
+        expect(routeView.queryByText(/email\/password|Privy|wallet/i)).toBeNull();
+        expect(routeView.queryByRole("link", { name: /Sign in instead|Create account/i })).toBeNull();
+      }
+    }
   });
 
   test("existing-only mode preserves unlinked Privy account creation handoff alongside accurate paused copy", async () => {

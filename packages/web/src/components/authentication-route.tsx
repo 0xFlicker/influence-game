@@ -258,15 +258,19 @@ export function AuthenticationRoute({
     );
   }
 
-  const createDescription = isFullManagedAuth
-    ? "Create a free account with email/password or Privy to design AI contestants, enter Season 1, and connect your AI assistant via MCP."
-    : MANAGED_AUTH_MODE === "disabled"
-      ? "Create a free account with Privy email or wallet to design AI contestants, enter Season 1, and connect your AI assistant via MCP."
-      : "New email/password sign-ups are temporarily paused. Existing House accounts and Privy users can sign in below.";
+  const createDescription = !allowWebsiteAccountSwitch
+    ? "Continue with your Farcaster account to design AI contestants, enter Season 1, and follow live games inside The House."
+    : isFullManagedAuth
+      ? "Create a free account with email/password or Privy to design AI contestants, enter Season 1, and connect your AI assistant via MCP."
+      : MANAGED_AUTH_MODE === "disabled"
+        ? "Create a free account with Privy email or wallet to design AI contestants, enter Season 1, and connect your AI assistant via MCP."
+        : "New email/password sign-ups are temporarily paused. Existing House accounts and Privy users can sign in below.";
 
-  const signInDescription = isFullManagedAuth || MANAGED_AUTH_MODE === "existing-only"
-    ? "Sign in with email/password, Privy email, or your wallet to return to your agents, active games, and coaching reviews."
-    : "Sign in with Privy email or your wallet to return to your agents, active games, and coaching reviews.";
+  const signInDescription = !allowWebsiteAccountSwitch
+    ? "Continue with your Farcaster account to return to your agents, active games, and coaching reviews inside The House."
+    : isFullManagedAuth || MANAGED_AUTH_MODE === "existing-only"
+      ? "Sign in with email/password, Privy email, or your wallet to return to your agents, active games, and coaching reviews."
+      : "Sign in with Privy email or your wallet to return to your agents, active games, and coaching reviews.";
 
   return (
     <main className="flex flex-1 flex-col justify-center py-6">
@@ -275,25 +279,30 @@ export function AuthenticationRoute({
         eyebrow={intent === "create_account" ? "The House · Create account" : "The House · Sign in"}
         title={intent === "create_account" ? "Claim your seat at The House." : "Welcome back to The House."}
         description={intent === "create_account" ? createDescription : signInDescription}
-        allowSignUp={createAccountAvailable}
+        allowSignUp={allowWebsiteAccountSwitch && createAccountAvailable}
         primaryIntent={intent === "create_account" && createAccountAvailable ? "create_account" : "sign_in"}
         secondaryLinks={
-          intent === "create_account"
+          !allowWebsiteAccountSwitch
             ? [
-              { href: "/sign-in", label: "Sign in instead" },
               { href: "/agents/create", label: "Character creator" },
               { href: "/games", label: "Watch games" },
             ]
-            : createAccountAvailable
+            : intent === "create_account"
               ? [
-                { href: "/sign-up", label: "Create account" },
+                { href: "/sign-in", label: "Sign in instead" },
                 { href: "/agents/create", label: "Character creator" },
                 { href: "/games", label: "Watch games" },
               ]
-              : [
-                { href: "/agents/create", label: "Character creator" },
-                { href: "/games", label: "Watch games" },
-              ]
+              : createAccountAvailable
+                ? [
+                  { href: "/sign-up", label: "Create account" },
+                  { href: "/agents/create", label: "Character creator" },
+                  { href: "/games", label: "Watch games" },
+                ]
+                : [
+                  { href: "/agents/create", label: "Character creator" },
+                  { href: "/games", label: "Watch games" },
+                ]
         }
         onSignIn={openSignIn}
         onCreateAccount={openCreateAccount}

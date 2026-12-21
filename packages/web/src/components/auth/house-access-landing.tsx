@@ -555,11 +555,17 @@ export function HouseAccessDenied({
   message?: string;
   secondaryLinks?: ReadonlyArray<HouseAccessSecondaryLink>;
 }) {
-  const { account, authenticated, logout, openSignIn, isAuthenticatedNow } = useAuth();
+  const { account, authenticated, logout, loggingOut, openSignIn, isAuthenticatedNow } = useAuth();
   const { suppressWebsiteAuthChrome, isMiniApp } = useMiniApp();
   const [switching, setSwitching] = useState(false);
   const [switchError, setSwitchError] = useState<string | null>(null);
   const mountedRef = useRef(true);
+  const sharedSwitchPending = useSyncExternalStore(
+    subscribeAccountSwitch,
+    isAccountSwitchPending,
+    () => false,
+  );
+  const switchPending = Boolean(switching || loggingOut || sharedSwitchPending);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -575,7 +581,7 @@ export function HouseAccessDenied({
     ?? "Current account";
 
   async function handleSwitchAccount() {
-    if (switching) return;
+    if (switchPending) return;
     setSwitching(true);
     setSwitchError(null);
     const trackedSwitch = beginTrackedAccountSwitch(account?.id ?? null, !authenticated);
@@ -647,11 +653,11 @@ export function HouseAccessDenied({
               </div>
               <button
                 type="button"
-                disabled={switching}
+                disabled={switchPending}
                 className={styles.secondaryButton}
                 onClick={() => void handleSwitchAccount()}
               >
-                {switching ? "Switching…" : "Switch account"}
+                {switchPending ? "Switching…" : "Switch account"}
               </button>
             </div>
           )}
