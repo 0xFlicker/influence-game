@@ -351,9 +351,9 @@ function formatEntry(e: TranscriptEntry): string {
 Default non-chatty console mode prints an **operator action feed** (votes, format picks/ballots, room seating, alliances, House outcome lines) plus **`[House MC]`** between rounds — without thinking/reasoning. `--chatty` adds full transcript + reasoning. `--quiet` / `--no-operator-feed` collapses to phase progress only; `--no-house-summaries` suppresses the MC block. House is omniscient: `house-mc-summary` `response.roundFacts.formatResolution` carries every sealed ballot, scoreboard, bounce chain, and elimination summary. In-game agent context remains sealed; the authorized viewer/MCP ledger is a separate canonical-event projection:
 
 ```bash
-bun run simulate -- --variant mingle --max-rounds 2
-bun run simulate -- --variant mingle --chatty   # full traces
-bun run simulate -- --variant mingle --quiet    # phase progress only
+bun run simulate -- --max-rounds 2
+bun run simulate -- --chatty   # full traces
+bun run simulate -- --quiet    # phase progress only
 ```
 
 House MC summaries (`house-interviewer.ts` + direct calls in `game-runner.ts`) are accepted as typed House audience artifacts and projected into `house-mc-summary` agent-turn records plus the same `logSystem` path. The human-viewer system transcript receives only engine-rendered text and viewer-safe `house_summary` metadata; it does not receive claim internals, private source values, or provider traces. The artifact is House/producer/viewer facing, not contestant-agent knowledge. Format **board facts** remain durable canonical events and MCP round-facts (not narration or private-trace-only):
@@ -702,7 +702,7 @@ Operator-only bounded invocation for Mingle + format visibility work (implementa
 ```bash
 INFLUENCE_LLM_BASE_URL=http://127.0.0.1:1234/v1 \
   bun run simulate:local -- --games 1 --players 8 --model <lm-studio-model-id> \
-    --variant mingle --chatty --max-rounds 2 --llm-timeout-sec 300
+    --chatty --max-rounds 2 --llm-timeout-sec 300
 ```
 
 Use `--diary` when validating bounded post-round diary interviews and structured cognition continuity across rounds. For House carry-forward validation, use `--rich-producer`; this enables diary surfaces plus private House long-form summaries over the same single narrative notebook. There is no Strategy Bible, per-player producer brief, strategic-reflection flag, or reflection-only agent cadence.

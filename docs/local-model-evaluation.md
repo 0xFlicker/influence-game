@@ -259,7 +259,7 @@ Hosted OpenAI prerequisites: authenticate Doppler for `social-strategy-agent/dev
 cd packages/engine
 doppler run --project social-strategy-agent --config dev -- \
   bun run simulate -- \
-  --games 1 --players 8 --max-rounds 2 --variant mingle --chatty \
+  --games 1 --players 8 --max-rounds 2 --chatty \
   --model-catalog openai:gpt-5-mini --flex --llm-timeout-sec 900
 ```
 
@@ -286,7 +286,7 @@ Local LM Studio prerequisites: load the chosen model and start its OpenAI-compat
 cd packages/engine
 INFLUENCE_LLM_BASE_URL=http://127.0.0.1:1234/v1 \
   bun run simulate:local -- \
-  --games 1 --players 8 --max-rounds 2 --variant mingle --chatty \
+  --games 1 --players 8 --max-rounds 2 --chatty \
   --model <lm-studio-model-id>
 ```
 
@@ -331,7 +331,7 @@ has been removed. Historical Katana qualification below remains historical.
 ```bash
 INFLUENCE_LLM_BASE_URL=http://127.0.0.1:1234/v1 \
   bun run simulate:local -- --games 1 --players 8 --model <lm-studio-model-id> \
-  --variant mingle --chatty --game-timeout-sec 7200 --llm-timeout-sec 300
+  --chatty --game-timeout-sec 7200 --llm-timeout-sec 300
 ```
 
 Add `--diary` when the run is validating post-round diary interviews alongside structured cognition continuity (`posture`, `tacticalNote`, `beliefUpdates`). Structured cognition rides the diary/gameplay calls already being purchased; there is no strategic-reflection flag, post-eviction full-strategy replacement boundary, or reflection-only cadence. Updates should record concrete shifts in player stance (`trusted_ally`, `primary_target`, `suspect`, `swing_vote`, `shield`), tactical posture, or immediate next-window reminders; JSON `null` (`posture: null`, `tacticalNote: null`) and `beliefUpdates: []` are expected when current beliefs still hold, and the engine normalizes exact literal `"null"` at nullable positions to `null`. Action summaries, unchanged restatements, and no-op blank `search_memory` calls are quality failures even when mechanically valid.
@@ -349,7 +349,7 @@ Private decision rationale still lives in transcript/turn records (`format-pick`
 ```bash
 INFLUENCE_LLM_BASE_URL=http://127.0.0.1:1234/v1 \
   bun run simulate:local -- --games 1 --players 8 --model <lm-studio-model-id> \
-  --variant mingle --house-summaries --game-timeout-sec 7200 --llm-timeout-sec 300
+  --house-summaries --game-timeout-sec 7200 --llm-timeout-sec 300
 ```
 
 Use `--diary` when you need bounded diary sessions after the format kernel resolves; legacy/classic runs also retain the post-Council boundary. Use `--rich-producer` when the run is validating House narrative carry-forward and diary-room production quality. It enables those diary surfaces plus private `house-long-form-summary` records over the same House narrative notebook. The ordinary `house-mc-summary` record and clean House system transcript entry are emitted by default in simulation config so you can follow the game between rounds even without `--chatty`.
@@ -359,7 +359,7 @@ For cognition and seat-tool validation, report each exercised action family with
 ```bash
 INFLUENCE_LLM_BASE_URL=http://127.0.0.1:1234/v1 \
   bun run simulate:local -- --games 1 --players 8 --model <lm-studio-model-id> \
-  --variant mingle --chatty --rich-producer --game-timeout-sec 7200 --llm-timeout-sec 300
+  --chatty --rich-producer --game-timeout-sec 7200 --llm-timeout-sec 300
 ```
 
 Simulation artifacts are written under `packages/engine/docs/simulations/`. For each game, use `game-N-turns.jsonl` for structured per-agent-turn analysis, `game-N-events.jsonl` for replayable accepted domain facts, `game-N.json` for the full transcript/result bundle (producer artifact — may contain private dialogue and is **not** a safe Recall Plan promotion input), `game-N-progress.jsonl` for lightweight live progress, `game-N.txt` for human-readable transcript review, `game-N-prompt-reuse.json` for structural prompt-prefix reuse, and `game-N-recall-plan.json` for the **safe structural Recall Plan receipt aggregate** (prompt-class counts, protected/hot/history token estimates, lane/source-class counts, actor-authorized event boundary — no dialogue, names, entry IDs, prompts, thinking, or reasoning). `game-N-events.jsonl` uses the same `CanonicalGameEvent` envelope that API-backed games persist in Postgres, but pure local simulations do not create API database rows. Live standard rounds begin with one House room-assignment request rather than per-player `mingle-intent` calls; historical or isolated fixtures may still contain intent records. Each alliance window adds one private House `alliance-proposer-selection` call/turn for exactly `ceil(alive / 4)` access seats. The engine repairs invalid, duplicate, excess, or short results underrepresentation-first; only finalized players receive proposer `alliance-action` calls, while invitee response/counter calls remain demand-driven. House room-assignment, Mingle turn, named-alliance `alliance-action`, House `alliance-huddle-schedule`, member `alliance-huddle-turn`, historical House `alliance-huddle-outcome`, vote, conditional `format-pick`, `format-ballot`, `bounce-pointer`, `format-tiebreak`, diary, and `house-mc-summary` records are written when exercised. Eligible decision records carry `thinking`, optional `reasoningContext`, `cognitionCandidate` / `cognitionResult` metadata, optional `toolExchangeHistory`, `decisionSource`, and nullable `fallbackReason`; any fallback is diagnostic evidence, not proof of model-authored play. Canonical format events preserve the public board path for durable replay and MCP: `format.menu_offered` (chooser + pair, absent for one-format manifests), `format.selected` (lock), `format.safety_bounce_*` (public bounce), `format.resolved` (aggregates + elimination), and `format.ballot_cast` (a shared sanitized voter-to-target viewer ledger; raw envelope provenance stays producer-only). Historical `format.resolved` payload version 1 carries only the original trio's exclusive bags; new resolutions use version 2 capability aggregates, while every other canonical event remains version 1. Unsupported event/version pairs fail closed. Legacy/classic `candidate-selection`, `power-action`, and Council records may remain readable in old or explicitly classic artifacts, but they are not the expected default standard-round lane. `--rich-producer` adds private House-authored long-form summary records. Their prose and the House notebook are producer presentation and never contestant knowledge or canonical continuity.
