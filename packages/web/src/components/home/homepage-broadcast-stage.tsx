@@ -83,31 +83,33 @@ function StageActorFigure({
       className={styles.stageActor}
       data-active={active}
       data-enter={enterSide}
+      data-idle-slot={slotIndex % 3}
       style={{ ["--actor-x" as string]: `${actorSlotPercent(slotIndex, totalActors)}%` }}
     >
-      <div className={styles.stageActorFrame}>
-        {src ? (
-          // Dynamic API/S3 character cutouts and portraits bypass static Next image domain allowlists.
-          // eslint-disable-next-line @next/next/no-img-element
-          <img
-            src={src}
-            alt={actor.name}
-            decoding="async"
-            className={styles.stageActorImg}
-            onError={() =>
-              setAttemptState((current) => ({
-                key: candidateKey,
-                index: (current.key === candidateKey ? current.index : 0) + 1,
-              }))
-            }
-          />
-        ) : (
-          <div className={styles.stageActorMonogram} aria-hidden="true">
-            <span>{actorInitials(actor.name)}</span>
-          </div>
-        )}
+      <div className={styles.stageActorDrift}>
+        <div className={styles.stageActorFrame}>
+          {src ? (
+            // Dynamic API/S3 character cutouts and portraits bypass static Next image domain allowlists.
+            // eslint-disable-next-line @next/next/no-img-element
+            <img
+              src={src}
+              alt={actor.name}
+              decoding="async"
+              className={styles.stageActorImg}
+              onError={() =>
+                setAttemptState((current) => ({
+                  key: candidateKey,
+                  index: (current.key === candidateKey ? current.index : 0) + 1,
+                }))
+              }
+            />
+          ) : (
+            <div className={styles.stageActorMonogram} aria-hidden="true">
+              <span>{actorInitials(actor.name)}</span>
+            </div>
+          )}
+        </div>
       </div>
-      <span className={styles.stageActorName}>{actor.name}</span>
     </div>
   );
 }
@@ -424,8 +426,12 @@ export function HomepageBroadcastStage({
         }
       }}
     >
-      {/* Layer 0: Cross-fading backdrop */}
-      <div className={styles.stageBackdropLayer} aria-hidden="true">
+      {/* Layer 0: Cross-fading backdrop with 2.5D depth parallax */}
+      <div
+        className={styles.stageBackdropLayer}
+        style={{ ["--spot-x" as string]: `${spotX}%` }}
+        aria-hidden="true"
+      >
         {/* Dynamic API/S3 visual-mode backdrops bypass static Next image domain allowlists. */}
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img
