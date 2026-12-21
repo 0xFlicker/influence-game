@@ -364,10 +364,13 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
     }
 
     // 2. Second request serves straight from S3 store with 0 DB wake checks and identical mystery beats
+    const firstEtag = first.headers.get("etag")!;
     const second = await app.request("http://localhost/api/homepage/scenes");
     expect(second.status).toBe(200);
     expect(second.headers.get(PROJECTION_HEADER)).toBe("hit");
     expect(second.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(second.headers.get("cache-control")).toBe("public, no-cache, must-revalidate");
+    expect(second.headers.get("etag")).toBe(firstEtag);
     expect(wakeChecks).toBe(1);
     const rawSecond = await second.text();
     expect(rawSecond).not.toContain("SECRET_PACK_TARGET_MARKER");
@@ -380,7 +383,14 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
     }
     expect(store.keys()).toContain(PROJECTION_KEYS.homepageScenes);
 
-    // 3. Hiding a game immediately refreshes homepage/scenes.json
+    // Conditional revalidation returns 304 while unchanged
+    const conditionalHit = await app.request("http://localhost/api/homepage/scenes", {
+      headers: { "If-None-Match": firstEtag },
+    });
+    expect(conditionalHit.status).toBe(304);
+    expect(conditionalHit.headers.get("cache-control")).toBe("public, no-cache, must-revalidate");
+
+    // 3. Hiding a game immediately refreshes homepage/scenes.json and invalidates ETag
     await db
       .update(schema.games)
       .set({ hiddenAt: "2026-12-06T16:00:00.000Z" })
@@ -391,9 +401,14 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
       { store },
     );
 
-    const third = await app.request("http://localhost/api/homepage/scenes");
+    const third = await app.request("http://localhost/api/homepage/scenes", {
+      headers: { "If-None-Match": firstEtag },
+    });
     expect(third.status).toBe(200);
     expect(third.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(third.headers.get("cache-control")).toBe("public, no-cache, must-revalidate");
+    expect(third.headers.get("etag")).toBeTruthy();
+    expect(third.headers.get("etag")).not.toBe(firstEtag);
     const afterHide = (await third.json()) as PublicHomepageScenesSnapshot;
     expect(afterHide.influence).toHaveLength(0);
     expect(afterHide.werewolf).toHaveLength(1);

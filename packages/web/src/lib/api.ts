@@ -1070,12 +1070,20 @@ export interface HomepageSceneBeat {
   audioUrl: string | null;
 }
 
+export interface HomepageHeadRectangle {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface HomepageSceneActor {
   playerId: string;
   name: string;
   avatarUrl: string | null;
   cutoutUrl: string | null;
   personaKey: string | null;
+  headRectangle?: HomepageHeadRectangle | null;
 }
 
 export interface HomepageCuratedScene {

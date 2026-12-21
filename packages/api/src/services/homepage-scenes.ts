@@ -32,12 +32,20 @@ export interface HomepageSceneBeat {
   audioUrl: string | null;
 }
 
+export interface HomepageHeadRectangle {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface HomepageSceneActor {
   playerId: string;
   name: string;
   avatarUrl: string | null;
   cutoutUrl: string | null;
   personaKey: string | null;
+  headRectangle?: HomepageHeadRectangle | null;
 }
 
 export interface HomepageCuratedScene {
@@ -79,6 +87,28 @@ function isHomepageSceneBeat(value: unknown): value is HomepageSceneBeat {
   );
 }
 
+function isHomepageHeadRectangle(value: unknown): value is HomepageHeadRectangle {
+  if (!isObjectRecord(value)) return false;
+  return (
+    typeof value.x === "number"
+    && Number.isFinite(value.x)
+    && value.x >= 0
+    && value.x < 1
+    && typeof value.y === "number"
+    && Number.isFinite(value.y)
+    && value.y >= 0
+    && value.y < 1
+    && typeof value.width === "number"
+    && Number.isFinite(value.width)
+    && value.width > 0
+    && value.width <= 1
+    && typeof value.height === "number"
+    && Number.isFinite(value.height)
+    && value.height > 0
+    && value.height <= 1
+  );
+}
+
 function isHomepageSceneActor(value: unknown): value is HomepageSceneActor {
   if (!isObjectRecord(value)) return false;
   return (
@@ -87,6 +117,7 @@ function isHomepageSceneActor(value: unknown): value is HomepageSceneActor {
     && (value.avatarUrl === null || typeof value.avatarUrl === "string")
     && (value.cutoutUrl === null || typeof value.cutoutUrl === "string")
     && (value.personaKey === null || typeof value.personaKey === "string")
+    && (value.headRectangle === undefined || value.headRectangle === null || isHomepageHeadRectangle(value.headRectangle))
   );
 }
 
@@ -329,6 +360,7 @@ async function hydrateInfluenceGameScenes(
       avatarUrl: member.avatarUrl ?? null,
       cutoutUrl: cutoutUrl ?? member.avatarUrl ?? null,
       personaKey: member.personaKey ?? null,
+      headRectangle: cutoutUrl ? (art?.headRectangle ?? null) : null,
     });
   }
 
@@ -435,18 +467,20 @@ async function hydrateWerewolfGameScenes(
   const selectedCuts = selectCutsForGame(row.cuts);
   if (selectedCuts.length === 0) return [];
 
-  const [eventRows, audioTrack] = await Promise.all([
+  const [eventRows, artworkRows, audioTrack] = await Promise.all([
     db
       .select({ sequence: schema.werewolfEvents.sequence, event: schema.werewolfEvents.event })
       .from(schema.werewolfEvents)
       .where(eq(schema.werewolfEvents.gameId, row.gameId))
       .orderBy(asc(schema.werewolfEvents.sequence)),
+    readCharacterArtwork(db, row.gameId).catch(() => []),
     readAudioPublication(db, row.gameId, "mystery", false).catch(() => null),
   ]);
 
   const events = eventRows.map((r) => r.event);
   if (events.length === 0) return [];
 
+  const artworkByPlayerId = new Map(artworkRows.map((a) => [a.id, a] as const));
   const startedEvent = events.find((e) => e.type === "werewolf.started");
   const fullBodyPlayerIds = new Set(
     startedEvent && startedEvent.type === "werewolf.started"
@@ -459,12 +493,14 @@ async function hydrateWerewolfGameScenes(
     const cutoutUrl = fullBodyPlayerIds.has(member.id)
       ? `/api/werewolf/${encodeURIComponent(row.gameId)}/characters/${encodeURIComponent(member.id)}?audience=mystery&cursor=1&image=body`
       : member.avatarUrl ?? null;
+    const art = artworkByPlayerId.get(member.id);
     actorById.set(member.id, {
       playerId: member.id,
       name: member.name,
       avatarUrl: member.avatarUrl ?? null,
       cutoutUrl,
       personaKey: member.personaKey ?? null,
+      headRectangle: fullBodyPlayerIds.has(member.id) ? (art?.headRectangle ?? null) : null,
     });
   }
 

@@ -321,6 +321,118 @@ describe("HomepageBroadcastStage", () => {
     expect(view.getByText("Milo thinks")).toBeTruthy();
   });
 
+  test("reselecting the active speech-only scene restarts audio playback and advances on Play (F-022)", () => {
+    const twoSpeechOnlyScenes: PublicHomepageScenesSnapshot = {
+      schemaVersion: 1,
+      generatedAt: "2026-12-06T12:00:00.000Z",
+      influence: [
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          id: "inf-1:s1",
+          gameTitle: "First Speech Scene",
+          beats: [
+            {
+              id: "i:dialogue:10",
+              speakerId: "p1",
+              speakerName: "Claudia",
+              thinking: null,
+              speech: "Scene one opening line.",
+              audioUrl: "/api/games/inf-1/audio/v1?audience=public&thinking=off",
+            },
+          ],
+        },
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          id: "inf-2:s2",
+          gameTitle: "Second Speech Scene",
+          beats: [
+            {
+              id: "i:dialogue:20",
+              speakerId: "p2",
+              speakerName: "Milo",
+              thinking: null,
+              speech: "Scene two response line.",
+              audioUrl: "/api/games/inf-2/audio/v1?audience=public&thinking=off",
+            },
+          ],
+        },
+      ],
+      werewolf: [],
+    };
+
+    const view = render(<HomepageBroadcastStage initialScenes={twoSpeechOnlyScenes} />);
+    const audioEl = view.container.querySelector("audio")!;
+    let playCalls = 0;
+    audioEl.play = () => {
+      playCalls += 1;
+      return Promise.resolve();
+    };
+    audioEl.pause = () => {};
+
+    // Pause, unmute, let scene 1 audio finish
+    fireEvent.click(view.getByRole("button", { name: "Pause scenes" }));
+    fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+    expect(playCalls).toBe(1);
+    fireEvent.ended(audioEl);
+    expect(view.getByText(/Scene one opening line/)).toBeTruthy();
+
+    // Reselecting already-active scene 1 restarts playback cleanly instead of stalling
+    fireEvent.click(view.getByRole("button", { name: /Show scene 1/ }));
+    expect(playCalls).toBe(2);
+
+    // Press Play, then audio finishes -> advances cleanly to scene 2
+    fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
+    fireEvent.ended(audioEl);
+    expect(view.getByText(/Scene two response line/)).toBeTruthy();
+  });
+
+  test("anchors speech caret and thought-tail dots to measured headRectangle height", () => {
+    const withHeadRect: PublicHomepageScenesSnapshot = {
+      ...SAMPLE_SCENES,
+      influence: [
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          actors: [
+            {
+              ...SAMPLE_SCENES.influence[0]!.actors[0]!,
+              headRectangle: { x: 0.4, y: 0.1, width: 0.2, height: 0.16 },
+            },
+            SAMPLE_SCENES.influence[0]!.actors[1]!,
+          ],
+        },
+      ],
+    };
+
+    const view = render(<HomepageBroadcastStage initialScenes={withHeadRect} />);
+    const castLayer = view.container.querySelector("[data-cast-layer]") as HTMLDivElement;
+    const bubbleAnchor = view.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
+    const activeActor = view.container.querySelector('[data-active="true"]') as HTMLDivElement;
+
+    castLayer.getBoundingClientRect = () =>
+      ({ left: 0, top: 64, width: 1280, height: 646, right: 1280, bottom: 710, x: 0, y: 64, toJSON: () => ({}) }) as DOMRect;
+    bubbleAnchor.getBoundingClientRect = () =>
+      ({ left: 40, top: 86, width: 1200, height: 474, right: 1240, bottom: 560, x: 40, y: 86, toJSON: () => ({}) }) as DOMRect;
+    Object.defineProperty(activeActor, "offsetWidth", { configurable: true, value: 420 });
+    Object.defineProperty(activeActor, "offsetHeight", { configurable: true, value: 568 });
+
+    const claudiaImg = view.getByAltText("Claudia") as HTMLImageElement;
+    Object.defineProperty(claudiaImg, "naturalWidth", { configurable: true, value: 800 });
+    Object.defineProperty(claudiaImg, "naturalHeight", { configurable: true, value: 1400 });
+    fireEvent.load(claudiaImg);
+
+    // Thought bubble uses measured thoughtTail circles anchored at Claudia's head height (~201px inside bubbleAnchor)
+    const thoughtDots = Array.from(bubbleAnchor.querySelectorAll("[data-thought-tail]")) as HTMLElement[];
+    expect(thoughtDots.length).toBeGreaterThanOrEqual(1);
+    const firstDotTop = Number.parseFloat(thoughtDots[0]!.style.top);
+    expect(firstDotTop).toBeGreaterThan(150);
+
+    // Speech caret aligns vertically to Claudia's head center (not stuck at top: 34px)
+    fireEvent.click(view.getByRole("button", { name: "Next moment" }));
+    const slot = bubbleAnchor.querySelector('[data-side="right"]') as HTMLElement;
+    const slotTop = Number.parseFloat(slot.style.top);
+    expect(slotTop).toBeGreaterThan(100);
+  });
+
   test("renders mobile head bubble in normal flow below the top bar with downward caret/dots (F-023)", () => {
     const prevMatchMedia = window.matchMedia;
     window.matchMedia = ((query: string) => ({

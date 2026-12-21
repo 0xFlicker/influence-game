@@ -55,7 +55,7 @@
   z-index: 0;
   pointer-events: none;
   overflow: hidden;
-  transform-origin: var(--spot-x, 50%) 35%;
+  transform-origin: 50% 35%;
   transform: scale(1.04) translate3d(0, 0, 0);
   transition: transform 700ms cubic-bezier(0.22, 1, 0.36, 1), filter 480ms ease;
 }
@@ -295,17 +295,17 @@
   position: absolute;
   z-index: 12;
   pointer-events: auto;
-  top: clamp(14px, 4svh, 46px);
+  top: clamp(74px, 14svh, 132px);
   width: min(420px, 44vw);
   animation: bubblePopIn 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .headBubbleSlot[data-side="right"] {
-  left: min(calc(var(--spot-x, 30%) + 108px), calc(100% - min(420px, 44vw) - 24px));
+  left: min(calc(var(--spot-x, 30%) + 76px), calc(100% - min(420px, 44vw) - 16px));
 }
 
 .headBubbleSlot[data-side="left"] {
-  right: min(calc(100% - var(--spot-x, 70%) + 108px), calc(100% - min(420px, 44vw) - 24px));
+  right: min(calc(100% - var(--spot-x, 70%) + 76px), calc(100% - min(420px, 44vw) - 16px));
 }
 
 .headBubbleSlot[data-side="top"] {
@@ -315,6 +315,16 @@
   right: auto;
   width: 100%;
   margin-top: 12px;
+}
+
+.measuredThoughtDot {
+  position: absolute;
+  z-index: 11;
+  pointer-events: none;
+  border-radius: 50%;
+  border: 2px solid rgba(203, 213, 225, 0.72);
+  background: rgba(2, 6, 23, 0.92);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
 }
 
 @keyframes bubblePopIn {

@@ -3,9 +3,11 @@
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { HouseSpeechFrame } from "@/components/watch/house-speech-frame";
+import { thoughtTail } from "@/components/watch/thought-tail";
 import {
   getHomepageScenes,
   type HomepageCuratedScene,
+  type HomepageHeadRectangle,
   type HomepageSceneActor,
   type PublicHomepageScenesSnapshot,
 } from "@/lib/api";
@@ -14,6 +16,27 @@ import styles from "./homepage.module.css";
 const THINKING_DURATION_MS = 3200;
 const SPEAKING_DURATION_MS = 4200;
 const REFRESH_STALE_MS = 60_000;
+
+// Mirrors composed-room.tsx default head box and active foreground CSS framing in homepage.module.css.
+const DEFAULT_CUTOUT_HEAD: HomepageHeadRectangle = { x: 0.39, y: 0.03, width: 0.22, height: 0.14 };
+const DEFAULT_AVATAR_HEAD: HomepageHeadRectangle = { x: 0.18, y: 0.22, width: 0.64, height: 0.44 };
+const ACTIVE_ACTOR_SCALE = 1.13;
+const ACTIVE_ACTOR_TRANSLATE_Y = -4;
+const ACTIVE_ACTOR_ORIGIN_Y_RATIO = 0.2;
+const ACTOR_IMG_HEIGHT_RATIO = 1.48;
+const MIN_BESIDE_BUBBLE_WIDTH = 220;
+
+interface MeasuredHeadAnchor {
+  headX: number;
+  headY: number;
+  headRadius: number;
+  anchorWidth: number;
+  anchorHeight: number;
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
 
 type StageKind = "influence" | "werewolf";
 type BeatSubPhase = "thinking" | "speaking";
@@ -46,12 +69,16 @@ function StageActorFigure({
   slotIndex,
   totalActors,
   sceneKey,
+  actorRef,
+  onImageMeasured,
 }: {
   actor: HomepageSceneActor;
   active: boolean;
   slotIndex: number;
   totalActors: number;
   sceneKey: string;
+  actorRef?: (el: HTMLDivElement | null) => void;
+  onImageMeasured: (actorKey: string, src: string, width: number, height: number) => void;
 }) {
   const candidates = useMemo(() => {
     const urls: string[] = [];
@@ -67,6 +94,7 @@ function StageActorFigure({
   });
   const candidateIndex = attemptState.key === candidateKey ? attemptState.index : 0;
   const src = candidateIndex < candidates.length ? candidates[candidateIndex]! : null;
+  const actorKey = `${sceneKey}:${actor.playerId}`;
 
   const enterSide =
     totalActors <= 1
@@ -79,7 +107,8 @@ function StageActorFigure({
 
   return (
     <div
-      key={`${sceneKey}:${actor.playerId}`}
+      key={actorKey}
+      ref={actorRef}
       className={styles.stageActor}
       data-active={active}
       data-enter={enterSide}
@@ -92,10 +121,21 @@ function StageActorFigure({
             // Dynamic API/S3 character cutouts and portraits bypass static Next image domain allowlists.
             // eslint-disable-next-line @next/next/no-img-element
             <img
+              ref={(img) => {
+                if (img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
+                  onImageMeasured(actorKey, src, img.naturalWidth, img.naturalHeight);
+                }
+              }}
               src={src}
               alt={actor.name}
               decoding="async"
               className={styles.stageActorImg}
+              onLoad={(event) => {
+                const { naturalWidth, naturalHeight } = event.currentTarget;
+                if (naturalWidth > 0 && naturalHeight > 0) {
+                  onImageMeasured(actorKey, src, naturalWidth, naturalHeight);
+                }
+              }}
               onError={() =>
                 setAttemptState((current) => ({
                   key: candidateKey,
@@ -134,12 +174,33 @@ export function HomepageBroadcastStage({
   const [reducedMotion, setReducedMotion] = useState(false);
   const [audioEnabled, setAudioEnabled] = useState(false);
   const [audioEndedKey, setAudioEndedKey] = useState<string | null>(null);
+  const [audioReplayNonce, setAudioReplayNonce] = useState(0);
   const [compactViewport, setCompactViewport] = useState(false);
+  const [measuredHead, setMeasuredHead] = useState<MeasuredHeadAnchor | null>(null);
+  const [imageDimsByActor, setImageDimsByActor] = useState<
+    Record<string, { src: string; width: number; height: number }>
+  >({});
 
   const lastFetchedRef = useRef<number>(initialScenes ? Date.now() : 0);
   const fetchInFlightRef = useRef(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioPlayTokenRef = useRef(0);
+  const castLayerRef = useRef<HTMLDivElement | null>(null);
+  const bubbleAnchorRef = useRef<HTMLDivElement | null>(null);
+  const activeActorElRef = useRef<HTMLDivElement | null>(null);
+
+  const handleImageMeasured = useCallback(
+    (actorKey: string, src: string, width: number, height: number) => {
+      setImageDimsByActor((current) => {
+        const prev = current[actorKey];
+        if (prev && prev.src === src && prev.width === width && prev.height === height) {
+          return current;
+        }
+        return { ...current, [actorKey]: { src, width, height } };
+      });
+    },
+    [],
+  );
 
   const refreshScenesIfStale = useCallback(async (force = false) => {
     if (fetchInFlightRef.current) return;
@@ -349,6 +410,12 @@ export function HomepageBroadcastStage({
     const resolvedHref = new URL(activeBeat.audioUrl, window.location.origin).href;
     if (audio.src !== resolvedHref) {
       audio.src = activeBeat.audioUrl;
+    } else if (audioReplayNonce > 0) {
+      try {
+        audio.currentTime = 0;
+      } catch {
+        // Synthetic test elements may not support seeking before metadata.
+      }
     }
 
     const playPromise = audio.play();
@@ -365,7 +432,7 @@ export function HomepageBroadcastStage({
       cancelled = true;
       audio.pause();
     };
-  }, [activeBeat?.audioUrl, audioEnabled, docHidden, effectiveSubPhase]);
+  }, [activeBeat?.audioUrl, audioEnabled, audioReplayNonce, docHidden, effectiveSubPhase]);
 
   const handleSwitchKind = (nextKind: StageKind) => {
     if (nextKind === kind) return;
@@ -381,6 +448,7 @@ export function HomepageBroadcastStage({
 
   const selectScene = (nextIndex: number) => {
     setAudioEndedKey(null);
+    setAudioReplayNonce((n) => n + 1);
     setSceneIndex(nextIndex);
     setBeatIndex(0);
     setSubPhase("thinking");
@@ -394,26 +462,149 @@ export function HomepageBroadcastStage({
     return idx >= 0 ? idx : 0;
   }, [activeBeat, activeScene]);
 
+  const activeActor = activeScene?.actors[activeActorIndex] ?? null;
+  const activeActorKey = activeScene && activeActor ? `${activeScene.id}:${activeActor.playerId}` : null;
+  const activeActorDims = activeActorKey ? imageDimsByActor[activeActorKey] : undefined;
+
   const spotX = activeScene
     ? actorSlotPercent(activeActorIndex, Math.max(1, activeScene.actors.length))
     : 50;
 
-  // Attach bubble to the right of left/center actors, to the left of right-side actors, or above on mobile.
+  // Measure the active speaker's exact on-screen head coordinates inside .stageBubbleAnchor
+  // using the frozen headRectangle (when available), real image natural aspect ratio, and
+  // deterministic foreground scale (zero mid-transition lag).
+  useEffect(() => {
+    if (!activeScene || !activeActor) {
+      setMeasuredHead(null);
+      return;
+    }
+
+    const measure = () => {
+      const castEl = castLayerRef.current;
+      const anchorEl = bubbleAnchorRef.current;
+      const actorEl = activeActorElRef.current;
+      if (!castEl || !anchorEl || !actorEl) {
+        setMeasuredHead(null);
+        return;
+      }
+      const castRect = castEl.getBoundingClientRect();
+      const anchorRect = anchorEl.getBoundingClientRect();
+      const actorW = actorEl.offsetWidth;
+      const actorH = actorEl.offsetHeight;
+      if (castRect.width <= 0 || anchorRect.width <= 0 || actorW <= 0 || actorH <= 0) {
+        setMeasuredHead(null);
+        return;
+      }
+
+      const aspect =
+        activeActorDims && activeActorDims.width > 0 && activeActorDims.height > 0
+          ? activeActorDims.width / activeActorDims.height
+          : 0.56;
+      const isFullBody =
+        activeActorDims && activeActorDims.width > 0 && activeActorDims.height > 0
+          ? aspect < 0.85
+          : Boolean(activeActor.cutoutUrl && activeActor.cutoutUrl !== activeActor.avatarUrl);
+
+      const boxW = actorW;
+      const boxH = actorH * ACTOR_IMG_HEIGHT_RATIO;
+      const renderedW = Math.min(boxW, boxH * aspect);
+      const renderedH = renderedW / aspect;
+      const imgLeft = (boxW - renderedW) / 2;
+
+      const head = isFullBody
+        ? (activeActor.headRectangle ?? DEFAULT_CUTOUT_HEAD)
+        : DEFAULT_AVATAR_HEAD;
+
+      const actorCenterX = castRect.left + (spotX / 100) * castRect.width;
+      const localHeadOffsetX = imgLeft + (head.x + head.width / 2) * renderedW - boxW / 2;
+      const localHeadY = (head.y + head.height / 2) * renderedH;
+      const originY = castRect.bottom - actorH + ACTIVE_ACTOR_ORIGIN_Y_RATIO * actorH;
+
+      const headScreenX = actorCenterX + localHeadOffsetX * ACTIVE_ACTOR_SCALE;
+      const headScreenY =
+        originY
+        + (localHeadY - ACTIVE_ACTOR_ORIGIN_Y_RATIO * actorH) * ACTIVE_ACTOR_SCALE
+        + ACTIVE_ACTOR_TRANSLATE_Y;
+      // Use horizontal head width (with generous clearance for wide portraits/ears) so tails never touch the face.
+      const headRadius = clamp(
+        head.width * renderedW * ACTIVE_ACTOR_SCALE * 0.52,
+        38,
+        Math.min(165, renderedW * 0.44),
+      );
+
+      setMeasuredHead({
+        headX: headScreenX - anchorRect.left,
+        headY: headScreenY - anchorRect.top,
+        headRadius,
+        anchorWidth: anchorRect.width,
+        anchorHeight: anchorRect.height,
+      });
+    };
+
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    if (castLayerRef.current) observer.observe(castLayerRef.current);
+    if (bubbleAnchorRef.current) observer.observe(bubbleAnchorRef.current);
+    return () => observer.disconnect();
+  }, [activeActor, activeActorDims, activeScene, compactViewport, spotX]);
+
+  // Pick the side with the most horizontal clearance from the speaker's head/ears; fall back to top when cramped.
+  const desktopBubbleBox = useMemo(() => {
+    if (compactViewport || !measuredHead) return null;
+    const margin = 12;
+    const gap = effectiveSubPhase === "thinking" ? 80 : 26;
+    const rightStart = measuredHead.headX + measuredHead.headRadius + gap;
+    const leftEnd = measuredHead.headX - measuredHead.headRadius - gap;
+    const roomRight = measuredHead.anchorWidth - rightStart - margin;
+    const roomLeft = leftEnd - margin;
+    if (Math.max(roomRight, roomLeft) < MIN_BESIDE_BUBBLE_WIDTH) {
+      return null;
+    }
+    const side: "left" | "right" = roomRight >= roomLeft ? "right" : "left";
+    const availableRoom = side === "right" ? roomRight : roomLeft;
+    const width = Math.min(420, Math.max(MIN_BESIDE_BUBBLE_WIDTH, Math.floor(availableRoom)));
+    const left = side === "right" ? rightStart : leftEnd - width;
+    const top = clamp(measuredHead.headY - 56, 8, Math.max(8, measuredHead.anchorHeight - 176));
+    const tailTop = clamp(measuredHead.headY - top - 8, 22, 118);
+    const thoughtCircles =
+      effectiveSubPhase === "thinking"
+        ? thoughtTail(
+            {
+              x: measuredHead.headX + (side === "right" ? 1 : -1) * (measuredHead.headRadius * 0.96),
+              y: measuredHead.headY,
+            },
+            {
+              x: side === "right" ? left : left + width,
+              y: clamp(measuredHead.headY, top + 28, top + 104),
+            },
+            0.7,
+          )
+        : [];
+    return { side, left, top, width, tailTop, thoughtCircles };
+  }, [compactViewport, effectiveSubPhase, measuredHead]);
+
   const bubbleSide: "left" | "right" | "top" = compactViewport
     ? "top"
-    : spotX <= 54
-      ? "right"
-      : "left";
+    : measuredHead
+      ? (desktopBubbleBox?.side ?? "top")
+      : spotX <= 54
+        ? "right"
+        : "left";
+
+  const mobileTailLeft = measuredHead
+    ? `${clamp(Math.round(measuredHead.headX), 26, Math.max(26, Math.round(measuredHead.anchorWidth) - 42))}px`
+    : `clamp(26px, ${spotX}%, calc(100% - 42px))`;
 
   const speechTail =
     bubbleSide === "top"
       ? {
           side: "bottom" as const,
-          style: { left: `clamp(26px, ${spotX}%, calc(100% - 42px))` },
+          style: { left: mobileTailLeft },
         }
       : bubbleSide === "right"
-        ? { side: "left" as const, style: { top: 34 } }
-        : { side: "right" as const, style: { top: 34 } };
+        ? { side: "left" as const, style: { top: desktopBubbleBox?.tailTop ?? 36 } }
+        : { side: "right" as const, style: { top: desktopBubbleBox?.tailTop ?? 36 } };
 
   const sceneHasAudio = Boolean(activeScene?.beats.some((beat) => Boolean(beat.audioUrl)));
   const backdropUrl =
@@ -424,52 +615,82 @@ export function HomepageBroadcastStage({
 
   const renderHeadBubble = () => {
     if (!activeScene || !activeBeat) return null;
+    const isThinking = effectiveSubPhase === "thinking" && Boolean(activeBeat.thinking);
+    const hasMeasuredThoughtTail = Boolean(
+      isThinking && desktopBubbleBox && desktopBubbleBox.thoughtCircles.length > 0,
+    );
+    const slotStyle: React.CSSProperties = desktopBubbleBox
+      ? {
+          left: desktopBubbleBox.left,
+          top: desktopBubbleBox.top,
+          width: desktopBubbleBox.width,
+          right: "auto",
+          ["--spot-x" as string]: `${spotX}%`,
+        }
+      : {
+          ["--spot-x" as string]: measuredHead && bubbleSide === "top" ? mobileTailLeft : `${spotX}%`,
+        };
+
     return (
-      <div
-        key={`${activeScene.id}:${activeBeat.id}:${effectiveSubPhase}`}
-        className={styles.headBubbleSlot}
-        data-side={bubbleSide}
-        style={{ ["--spot-x" as string]: `${spotX}%` }}
-        aria-live={paused || reducedMotion ? "polite" : "off"}
-      >
-        {effectiveSubPhase === "thinking" && activeBeat.thinking ? (
-          <div className={styles.thoughtBubbleWrap} data-side={bubbleSide}>
-            <span className={styles.thoughtTailDots} data-side={bubbleSide} aria-hidden="true">
-              <span className={styles.thoughtDotSm} data-thought-tail />
-              <span className={styles.thoughtDotMd} data-thought-tail />
-              <span className={styles.thoughtDotLg} data-thought-tail />
-            </span>
-            <aside
-              aria-label={`${activeBeat.speakerName} thinking`}
-              data-in-scene-thinking
-              className={styles.thoughtBubble}
-            >
-              <div className={styles.thoughtBubbleHeader}>
-                <span className={styles.thoughtEllipsis} aria-hidden="true">••• </span>
-                <span>{activeBeat.speakerName} thinks</span>
-              </div>
-              <p className={styles.thoughtBubbleText}>{activeBeat.thinking}</p>
-            </aside>
-          </div>
-        ) : (
-          <HouseSpeechFrame
-            tail={speechTail}
-            style={{
-              position: "relative",
-              width: "100%",
-              padding: "14px 18px",
-              zIndex: 10,
-            }}
-          >
-            <div className={styles.speechBubbleHeader}>
-              <span data-speaker-name>{activeBeat.speakerName}</span>
+      <>
+        {hasMeasuredThoughtTail &&
+          desktopBubbleBox!.thoughtCircles.map((circle, idx) => (
+            <span
+              key={`tail:${activeScene.id}:${activeBeat.id}:${idx}`}
+              aria-hidden="true"
+              data-thought-tail
+              className={styles.measuredThoughtDot}
+              style={circle}
+            />
+          ))}
+        <div
+          key={`${activeScene.id}:${activeBeat.id}:${effectiveSubPhase}`}
+          className={styles.headBubbleSlot}
+          data-side={bubbleSide}
+          style={slotStyle}
+          aria-live={paused || reducedMotion ? "polite" : "off"}
+        >
+          {isThinking ? (
+            <div className={styles.thoughtBubbleWrap} data-side={bubbleSide}>
+              {!hasMeasuredThoughtTail && (
+                <span className={styles.thoughtTailDots} data-side={bubbleSide} aria-hidden="true">
+                  <span className={styles.thoughtDotSm} data-thought-tail />
+                  <span className={styles.thoughtDotMd} data-thought-tail />
+                  <span className={styles.thoughtDotLg} data-thought-tail />
+                </span>
+              )}
+              <aside
+                aria-label={`${activeBeat.speakerName} thinking`}
+                data-in-scene-thinking
+                className={styles.thoughtBubble}
+              >
+                <div className={styles.thoughtBubbleHeader}>
+                  <span className={styles.thoughtEllipsis} aria-hidden="true">••• </span>
+                  <span>{activeBeat.speakerName} thinks</span>
+                </div>
+                <p className={styles.thoughtBubbleText}>{activeBeat.thinking}</p>
+              </aside>
             </div>
-            <blockquote className={styles.speechBubbleQuote}>
-              <p>{activeBeat.speech}</p>
-            </blockquote>
-          </HouseSpeechFrame>
-        )}
-      </div>
+          ) : (
+            <HouseSpeechFrame
+              tail={speechTail}
+              style={{
+                position: "relative",
+                width: "100%",
+                padding: "14px 18px",
+                zIndex: 10,
+              }}
+            >
+              <div className={styles.speechBubbleHeader}>
+                <span data-speaker-name>{activeBeat.speakerName}</span>
+              </div>
+              <blockquote className={styles.speechBubbleQuote}>
+                <p>{activeBeat.speech}</p>
+              </blockquote>
+            </HouseSpeechFrame>
+          )}
+        </div>
+      </>
     );
   };
 
@@ -531,17 +752,28 @@ export function HomepageBroadcastStage({
 
       {/* Layer 2: 2.5D Sliding & Scaling Waist-Up Cast */}
       {activeScene && activeScene.actors.length > 0 && (
-        <div className={styles.stageCastLayer}>
-          {activeScene.actors.map((actor, idx) => (
-            <StageActorFigure
-              key={`${activeScene.id}:${actor.playerId}`}
-              actor={actor}
-              active={activeBeat ? actor.playerId === activeBeat.speakerId : idx === 0}
-              slotIndex={idx}
-              totalActors={activeScene.actors.length}
-              sceneKey={activeScene.id}
-            />
-          ))}
+        <div ref={castLayerRef} className={styles.stageCastLayer} data-cast-layer>
+          {activeScene.actors.map((actor, idx) => {
+            const isActive = activeBeat ? actor.playerId === activeBeat.speakerId : idx === 0;
+            return (
+              <StageActorFigure
+                key={`${activeScene.id}:${actor.playerId}`}
+                actor={actor}
+                active={isActive}
+                slotIndex={idx}
+                totalActors={activeScene.actors.length}
+                sceneKey={activeScene.id}
+                actorRef={
+                  isActive
+                    ? (el) => {
+                        activeActorElRef.current = el;
+                      }
+                    : undefined
+                }
+                onImageMeasured={handleImageMeasured}
+              />
+            );
+          })}
         </div>
       )}
 
@@ -574,7 +806,7 @@ export function HomepageBroadcastStage({
           </div>
         </div>
 
-        <div className={styles.stageBubbleAnchor} data-bubble-anchor>
+        <div ref={bubbleAnchorRef} className={styles.stageBubbleAnchor} data-bubble-anchor>
           {renderHeadBubble()}
         </div>
 
