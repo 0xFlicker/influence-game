@@ -866,5 +866,35 @@ describe("Phase 2 Cross-Game Agent Memory Notebook", () => {
     expect(job4After?.status).toBe("queued");
     expect(job4After?.leaseId).toBeNull();
     expect(job4After?.errorCode).toBe("lease_expired");
+
+    // F-018 (reopened): Another worker attempting to reclaim an expired `processing` job already at
+    // `attempt === 3` (AGENT_MEMORY_MAX_ATTEMPTS) MUST mark it `failed` under the row lock without
+    // incrementing `attempt` to 4 or dispatching another provider call.
+    await db
+      .update(schema.agentMemoryCompactionJobs)
+      .set({
+        status: "processing",
+        attempt: 3,
+        leaseId: "expired-worker-lease",
+        leaseUntil: new Date(Date.now() - 60_000).toISOString(),
+        completedAt: null,
+        errorCode: null,
+      })
+      .where(eq(schema.agentMemoryCompactionJobs.id, job4Id!));
+
+    const reclaimedExhausted = await claimAgentMemoryCompactionJob(db, {
+      targetJobId: job4Id,
+    });
+    expect(reclaimedExhausted).toBeNull();
+    const [job4Exhausted] = await db
+      .select()
+      .from(schema.agentMemoryCompactionJobs)
+      .where(eq(schema.agentMemoryCompactionJobs.id, job4Id!));
+    expect(job4Exhausted?.status).toBe("failed");
+    expect(job4Exhausted?.attempt).toBe(3);
+    expect(job4Exhausted?.leaseId).toBeNull();
+    expect(job4Exhausted?.leaseUntil).toBeNull();
+    expect(job4Exhausted?.errorCode).toBe("lease_expired_max_attempts");
+    expect(job4Exhausted?.completedAt).not.toBeNull();
   });
 });

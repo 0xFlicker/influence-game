@@ -449,4 +449,202 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
     }
     expect(result.exitCode).toBe(0);
   });
+
+  test("F-025: same-model Frontier reauthorization in AgentForm submits both modelPreference and acceptedMaxFrontierAnchor, and buildRecoveredUpdate preserves acceptedMaxFrontierAnchor", () => {
+    const result = Bun.spawnSync(
+      [
+        process.execPath,
+        "-e",
+        `
+          import { mock } from "bun:test";
+          import { strict as assert } from "node:assert";
+          import { Window } from "happy-dom";
+
+          const dom = new Window({ url: "http://localhost/dashboard/agents/agent-f025/edit" });
+          for (const name of [
+            "window",
+            "document",
+            "navigator",
+            "localStorage",
+            "sessionStorage",
+            "HTMLElement",
+            "HTMLSelectElement",
+            "HTMLInputElement",
+            "HTMLButtonElement",
+            "Element",
+            "Node",
+            "Event",
+            "InputEvent",
+            "ResizeObserver",
+          ]) {
+            Object.defineProperty(globalThis, name, {
+              configurable: true,
+              value: name === "window" ? dom : dom[name],
+            });
+          }
+          for (const fn of ["getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame"]) {
+            Object.defineProperty(globalThis, fn, {
+              configurable: true,
+              value: dom[fn].bind(dom),
+            });
+          }
+
+          const realApi = await import("@/lib/api");
+          mock.module("@/lib/api", () => ({
+            ...realApi,
+            getAuthToken: () => "tok-f025",
+            getProviderModels: async () => ({
+              models: [
+                {
+                  catalogId: "meta-muse:muse-ember-1.1",
+                  providerProfileId: "meta-muse",
+                  modelId: "muse-ember-1.1",
+                  displayName: "Meta Muse Ember 1.1",
+                  configured: true,
+                  available: true,
+                  experimental: false,
+                  allowedReasoningPolicies: ["medium"],
+                  pricingTier: "frontier",
+                  frontierAnchorCredits: 75,
+                  entitled: true,
+                  notes: null,
+                },
+              ],
+              cutoffs: {},
+            }),
+          }));
+
+          globalThis.fetch = async (input) => {
+            const url = String(input);
+            if (url.endsWith("/voice")) {
+              return Response.json({ assignment: { voiceId: null }, voices: [] });
+            }
+            if (url.includes("/api/agent-profiles/drafts/")) {
+              return Response.json(null);
+            }
+            if (url.includes("/api/agent-profiles/generations")) {
+              return Response.json({ generations: [] });
+            }
+            return Response.json({});
+          };
+
+          // 1. buildRecoveredUpdate preserves acceptedMaxFrontierAnchor alongside modelPreference
+          const { buildRecoveredUpdate } = await import("./src/app/dashboard/agents/agent-create-content");
+          const baseParams = {
+            name: "Vex",
+            personality: "Calm",
+            gender: "female",
+            modelPreference: "default",
+          };
+          const localWithFrontier = {
+            ...baseParams,
+            modelPreference: { catalogId: "meta-muse:muse-ember-1.1" },
+            acceptedMaxFrontierAnchor: 75,
+          };
+          const remoteAgent = {
+            id: "agent-f025",
+            name: "Vex",
+            personality: "Calm",
+            gender: "female",
+            modelPreference: "default",
+            voiceId: null,
+            backstory: "",
+            strategyStyle: "",
+            werewolfStrategyStyle: "",
+            personaKey: "strategic",
+            avatarUrl: "",
+            performanceInstructions: "",
+            fullBodyReferenceUrl: null,
+            visualDesign: null,
+            portraitCrop: null,
+            headPosition: null,
+          };
+          const recoveredChanged = buildRecoveredUpdate(baseParams, localWithFrontier, remoteAgent);
+          assert.deepEqual(recoveredChanged.modelPreference, { catalogId: "meta-muse:muse-ember-1.1" });
+          assert.equal(recoveredChanged.acceptedMaxFrontierAnchor, 75);
+
+          const recoveredSameModelReauth = buildRecoveredUpdate(
+            {
+              ...baseParams,
+              modelPreference: { catalogId: "meta-muse:muse-ember-1.1" },
+              acceptedMaxFrontierAnchor: 0,
+            },
+            localWithFrontier,
+            {
+              ...remoteAgent,
+              modelPreference: { catalogId: "meta-muse:muse-ember-1.1" },
+            },
+          );
+          assert.deepEqual(recoveredSameModelReauth.modelPreference, { catalogId: "meta-muse:muse-ember-1.1" });
+          assert.equal(recoveredSameModelReauth.acceptedMaxFrontierAnchor, 75);
+
+          // 2. AgentForm edit mode: re-selecting the SAME Frontier model enables Review/Save and submits both fields
+          const { createElement } = await import("react");
+          const { render, fireEvent, waitFor, cleanup } = await import("@testing-library/react");
+          const { InfluenceAuthContext } = await import("@/hooks/use-auth");
+          const { AgentForm } = await import("./src/app/dashboard/agents/agent-form");
+
+          const submittedPayloads = [];
+          const savedInitial = {
+            ...remoteAgent,
+            modelPreference: { catalogId: "meta-muse:muse-ember-1.1" },
+          };
+
+          const view = render(
+            createElement(
+              InfluenceAuthContext.Provider,
+              { value: { account: { id: "u-f025", roles: ["user"] }, authenticated: true, ready: true } },
+              createElement(AgentForm, {
+                initial: savedInitial,
+                draftScope: "edit:agent-f025",
+                onCancel: () => {},
+                onSubmit: async (params) => {
+                  submittedPayloads.push(params);
+                },
+              }),
+            ),
+          );
+
+          // Wait for ModelPreferencePicker live inventory & open model choices
+          await waitFor(() => assert.ok(view.queryByLabelText("Open model choices")));
+          fireEvent.click(view.getByLabelText("Open model choices"));
+          await waitFor(() => assert.ok(view.queryByText(/Meta Muse Ember 1.1/i)));
+          // Re-select the EXACT SAME Frontier model to reauthorize at live anchor 75
+          fireEvent.mouseDown(view.getByText(/Meta Muse Ember 1.1/i));
+          fireEvent.click(view.getByText(/Meta Muse Ember 1.1/i));
+
+          // Review button should now be enabled because modelAuthorizationTouched marks the form dirty
+          await waitFor(() => {
+            const reviewBtn = view.getByRole("button", { name: /^Review$/i });
+            assert.equal(reviewBtn.disabled, false);
+          });
+          fireEvent.click(view.getByRole("button", { name: /^Review$/i }));
+
+          // Confirm save in the Review dialog
+          await waitFor(() => {
+            const saveButtons = view.getAllByRole("button", { name: /Save/i });
+            assert.ok(saveButtons.some((btn) => !btn.disabled));
+          });
+          const confirmSave = view
+            .getAllByRole("button", { name: /Save/i })
+            .find((btn) => !btn.disabled);
+          fireEvent.click(confirmSave);
+
+          await waitFor(() => assert.equal(submittedPayloads.length, 1));
+          assert.deepEqual(submittedPayloads[0].modelPreference, {
+            catalogId: "meta-muse:muse-ember-1.1",
+          });
+          assert.equal(submittedPayloads[0].acceptedMaxFrontierAnchor, 75);
+          cleanup();
+        `,
+      ],
+      { cwd: resolve(import.meta.dir, "../.."), stderr: "pipe", stdout: "pipe" },
+    );
+    if (result.exitCode !== 0) {
+      throw new Error(
+        `F-025 subprocess failed:\nSTDOUT:\n${result.stdout.toString()}\nSTDERR:\n${result.stderr.toString()}`,
+      );
+    }
+    expect(result.exitCode).toBe(0);
+  });
 });

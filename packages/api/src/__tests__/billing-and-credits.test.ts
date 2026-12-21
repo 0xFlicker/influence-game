@@ -3039,6 +3039,111 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     expect(releasedResub!.account.grantMillicredits).toBe(50_000); // 60 cr expired swept, leaving ONLY 50 active grant!
     expect(releasedResub!.account.protectedExpiredGrantMillicredits).toBe(0);
     expect(releasedResub!.account.purchasedMillicredits).toBe(20_000);
+
+    // Case E (F-023): Multi-worker clock skew — two 50-credit holds backed by 100 grant credits,
+    // where Hold 2 has a skewed future createdAt (+60s ahead of local worker clock). Cancellation
+    // anchors protectedExpiredGrantCutoffAt >= MAX(active hold createdAt) so releasing Hold 1
+    // preserves Hold 2's 50 protected credits instead of sweeping them.
+    const skewUser = await seedUser("f023-clock-skew");
+    await db.transaction(async (tx) => {
+      await grantSubscriptionMonthlyCredits(tx, {
+        ledgerId: "f023-skew-grant",
+        userId: skewUser.id,
+        monthlyGrant: 100,
+        rolloverCapMultiplier: 2,
+        description: "Monthly pass for clock skew test",
+      });
+    });
+    const skewHold1 = await reserveCreditHold(db, {
+      idempotencyKey: `f023-skew-1-${sessionId}`,
+      userId: skewUser.id,
+      studioSessionId: sessionId,
+      operationKind: "audio_track",
+      targetId: "track-skew-1",
+      holdMillicredits: 50_000,
+      isProducer: false,
+      preserveExistingBillingMode: true,
+    });
+    const skewHold2 = await reserveCreditHold(db, {
+      idempotencyKey: `f023-skew-2-${sessionId}`,
+      userId: skewUser.id,
+      studioSessionId: sessionId,
+      operationKind: "audio_track",
+      targetId: "track-skew-2",
+      holdMillicredits: 50_000,
+      isProducer: false,
+      preserveExistingBillingMode: true,
+    });
+    // Simulate another worker with a +60s skewed clock having timestamped Hold 2 in the future
+    const skewedFuture = new Date(Date.now() + 60_000);
+    await db
+      .update(schema.creditHolds)
+      .set({ createdAt: skewedFuture })
+      .where(eq(schema.creditHolds.id, skewHold2.hold.id));
+
+    await db.transaction(async (tx) => {
+      await expireMonthlyAllowanceOnCancellation(tx, {
+        ledgerId: "f023-skew-expire",
+        userId: skewUser.id,
+        description: "Sub canceled on worker with lagging clock",
+      });
+    });
+
+    const [skewAcctAfterCancel] = await db
+      .select()
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, skewUser.id));
+    expect(skewAcctAfterCancel?.protectedExpiredGrantCutoffAt).not.toBeNull();
+    expect(
+      skewAcctAfterCancel!.protectedExpiredGrantCutoffAt!.getTime(),
+    ).toBeGreaterThanOrEqual(skewedFuture.getTime());
+
+    // Releasing Hold 1 must keep Hold 2's 50 cr protected (never sweep Hold 2's backing)
+    const releasedSkew1 = await releaseCreditHold(db, { holdId: skewHold1.hold.id });
+    expect(releasedSkew1!.account.grantMillicredits).toBe(50_000);
+    expect(releasedSkew1!.account.protectedExpiredGrantMillicredits).toBe(50_000);
+    expect(releasedSkew1!.account.heldMillicredits).toBe(50_000);
+
+    // Resubscribing and opening a new post-cancel hold must get createdAt > cutoff and NOT eat Hold 2's protection
+    await db.transaction(async (tx) => {
+      await grantSubscriptionMonthlyCredits(tx, {
+        ledgerId: "f023-skew-resub",
+        userId: skewUser.id,
+        monthlyGrant: 100,
+        rolloverCapMultiplier: 2,
+        description: "Resubscribed while skewed hold open",
+      });
+    });
+    const postCancelSkewHold = await reserveCreditHold(db, {
+      idempotencyKey: `f023-skew-post-${sessionId}`,
+      userId: skewUser.id,
+      studioSessionId: sessionId,
+      operationKind: "audio_track",
+      targetId: "track-skew-post",
+      holdMillicredits: 30_000,
+      isProducer: false,
+      preserveExistingBillingMode: true,
+    });
+    expect(postCancelSkewHold.hold.createdAt.getTime()).toBeGreaterThan(
+      skewAcctAfterCancel!.protectedExpiredGrantCutoffAt!.getTime(),
+    );
+    const settledPostSkew = await settleCreditHold(db, {
+      holdId: postCancelSkewHold.hold.id,
+      providerCostMicrousd: 150_000, // 30 cr
+      pricingSource: "f023_post_skew",
+    });
+    expect(settledPostSkew.account.protectedExpiredGrantMillicredits).toBe(50_000);
+    expect(settledPostSkew.account.grantMillicredits).toBe(120_000); // 50 protected + 70 remaining new active
+
+    // Settling Hold 2 consumes its 50 cr protected expired grant cleanly
+    const settledSkew2 = await settleCreditHold(db, {
+      holdId: skewHold2.hold.id,
+      providerCostMicrousd: 250_000, // 50 cr
+      pricingSource: "f023_hold2_skew",
+    });
+    expect(settledSkew2.ledgerEntry.billedMillicredits).toBe(50_000);
+    expect(settledSkew2.account.protectedExpiredGrantMillicredits).toBe(0);
+    expect(settledSkew2.account.grantMillicredits).toBe(70_000);
   });
 
   test("F-003/F-004/F-005: serializes concurrent subscription checkouts, guards delayed/proration/duplicate-period invoices, and prevents stale webhook overwrite", async () => {
@@ -3108,6 +3213,14 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
       },
       status: "failed",
     });
+    // F-003: Retrying a terminal (`failed`) subscription key is rejected cleanly with 409
+    // BEFORE redirect reuse or reset (even if aged > 24h) and never creates a 2nd session.
+    const agedTime = new Date(Date.now() - 26 * 3_600_000).toISOString();
+    await db
+      .update(schema.billingCheckoutOperations)
+      .set({ createdAt: agedTime, updatedAt: agedTime })
+      .where(eq(schema.billingCheckoutOperations.id, failedOpId));
+
     const openBRes = await app.request("/api/billing/checkout/subscription", {
       method: "POST",
       headers: {
@@ -3119,6 +3232,7 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     expect(openBRes.status).toBe(200);
     const openB = (await openBRes.json()) as { sessionId: string; operationId: string };
 
+    const callsBeforeFailedRetry = mock.createdCheckoutCalls.length;
     const retriedARes = await app.request("/api/billing/checkout/subscription", {
       method: "POST",
       headers: {
@@ -3127,15 +3241,188 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
       },
       body: JSON.stringify({ idempotencyKey: "failed-key-a" }),
     });
-    expect(retriedARes.status).toBe(200);
-    const retriedA = (await retriedARes.json()) as { sessionId: string; operationId: string };
-    expect(retriedA.sessionId).toBe(openB.sessionId);
-    expect(retriedA.operationId).toBe(openB.operationId);
+    expect(retriedARes.status).toBe(409);
+    const retriedABody = (await retriedARes.json()) as { code: string };
+    expect(retriedABody.code).toBe("checkout_operation_terminal");
+    expect(mock.createdCheckoutCalls.length).toBe(callsBeforeFailedRetry);
+    const [failedARow] = await db
+      .select()
+      .from(schema.billingCheckoutOperations)
+      .where(eq(schema.billingCheckoutOperations.id, failedOpId));
+    expect(failedARow?.status).toBe("failed");
+    expect(openB.sessionId).toBeTruthy();
+
+    // F-003 (post-dispatch CAS guard): If a concurrent actor expires a pending operation while
+    // Stripe session creation is in flight, post-dispatch update MUST NOT overwrite `expired`
+    // or return a second payable URL.
+    const casUser = await seedUser("f003-post-dispatch-cas");
+    const casClient = createMockStripeClient();
+    const origCreateSession = casClient.client.createCheckoutSession;
+    const guardedClient = {
+      ...casClient.client,
+      createCheckoutSession: async (
+        params: Stripe.Checkout.SessionCreateParams,
+        options?: Stripe.RequestOptions,
+      ) => {
+        const opId = params.client_reference_id!;
+        await db
+          .update(schema.billingCheckoutOperations)
+          .set({ status: "expired", updatedAt: new Date().toISOString() })
+          .where(eq(schema.billingCheckoutOperations.id, opId));
+        return origCreateSession(params, options);
+      },
+    };
+    const { createBillingCheckout } = await import("../services/stripe-billing.js");
+    await expect(
+      createBillingCheckout(db, guardedClient, {
+        userId: casUser.id,
+        catalogKey: "game_master_monthly",
+        expectedKind: "subscription",
+        idempotencyKey: "cas-raced-sub-key",
+        successUrl: "http://localhost:3001/billing?checkout=success",
+        cancelUrl: "http://localhost:3001/billing?checkout=canceled",
+        mode: "test",
+      }),
+    ).rejects.toThrow("expired or failed");
+    const [casRow] = await db
+      .select()
+      .from(schema.billingCheckoutOperations)
+      .where(
+        and(
+          eq(schema.billingCheckoutOperations.userId, casUser.id),
+          eq(schema.billingCheckoutOperations.idempotencyKey, "cas-raced-sub-key"),
+        ),
+      );
+    expect(casRow?.status).toBe("expired");
+    expect(casRow?.stripeSessionId).toBeNull();
+
+    // F-021: Same-key retry on a stale (>24h since last dispatch) `pending` subscription op
+    // marks it `expired` and immediately returns 409 checkout_operation_terminal (never resets it).
+    const staleUser = await seedUser("f021-stale-same-key");
+    const staleOpId = randomUUID();
+    const staleTime = new Date(Date.now() - 25 * 3_600_000).toISOString();
+    await db.insert(schema.billingCustomers).values({
+      userId: staleUser.id,
+      stripeMode: "test",
+      stripeCustomerId: "cus_f021_stale",
+    });
+    await db.insert(schema.billingCheckoutOperations).values({
+      id: staleOpId,
+      userId: staleUser.id,
+      stripeMode: "test",
+      idempotencyKey: "stale-pending-key",
+      catalogItemId: subCatalog!.id,
+      kind: "subscription",
+      expectedAmountCents: subCatalog!.unitAmountCents,
+      expectedCurrency: subCatalog!.currency,
+      creditsGranted: subCatalog!.creditsGranted,
+      requestParams: {
+        catalogItemId: subCatalog!.id,
+        catalogKey: subCatalog!.catalogKey,
+        kind: "subscription",
+        stripePriceId: subCatalog!.stripePriceId,
+        stripeCustomerId: "cus_f021_stale",
+        successUrl: `http://localhost:3001/billing?checkout=success&operation=${staleOpId}`,
+        cancelUrl: "http://localhost:3001/billing?checkout=canceled",
+        integrationIdentifier: "hosted_web_0001",
+        managedPaymentsEnabled: true,
+      },
+      status: "pending",
+      createdAt: staleTime,
+      updatedAt: staleTime,
+    });
+    const callsBeforeStaleRetry = mock.createdCheckoutCalls.length;
+    const staleRetryRes = await app.request("/api/billing/checkout/subscription", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${staleUser.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ idempotencyKey: "stale-pending-key" }),
+    });
+    expect(staleRetryRes.status).toBe(409);
+    const staleRetryBody = (await staleRetryRes.json()) as { code: string };
+    expect(staleRetryBody.code).toBe("checkout_operation_terminal");
+    expect(mock.createdCheckoutCalls.length).toBe(callsBeforeStaleRetry);
+    const [staleAfterRow] = await db
+      .select()
+      .from(schema.billingCheckoutOperations)
+      .where(eq(schema.billingCheckoutOperations.id, staleOpId));
+    expect(staleAfterRow?.status).toBe("expired");
+
+    // F-024: Retrying a failed/expired credit-pack checkout with an already-issued stripeSessionId
+    // returns 409 and preserves the original stripeSessionId so a delayed paid webhook still fulfills!
+    const packImmutUser = await seedUser("f024-pack-immutable");
+    const packRes = await app.request("/api/billing/checkout/credit-pack", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${packImmutUser.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        catalogKey: "credit_pack_500",
+        idempotencyKey: "f024-pack-key",
+      }),
+    });
+    expect(packRes.status).toBe(200);
+    const packCreated = (await packRes.json()) as {
+      operationId: string;
+      sessionId: string;
+    };
+    await db
+      .update(schema.billingCheckoutOperations)
+      .set({ status: "expired", updatedAt: agedTime })
+      .where(eq(schema.billingCheckoutOperations.id, packCreated.operationId));
+
+    const callsBeforePackRetry = mock.createdCheckoutCalls.length;
+    const packRetryRes = await app.request("/api/billing/checkout/credit-pack", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${packImmutUser.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        catalogKey: "credit_pack_500",
+        idempotencyKey: "f024-pack-key",
+      }),
+    });
+    expect(packRetryRes.status).toBe(409);
+    expect(mock.createdCheckoutCalls.length).toBe(callsBeforePackRetry);
+    const [packRowAfterRetry] = await db
+      .select()
+      .from(schema.billingCheckoutOperations)
+      .where(eq(schema.billingCheckoutOperations.id, packCreated.operationId));
+    expect(packRowAfterRetry?.stripeSessionId).toBe(packCreated.sessionId);
+
+    // Delayed paid webhook carrying the original session ID still fulfills the 500 purchased credits!
+    const origPackSession = mock.sessionsById.get(packCreated.sessionId)!;
+    mock.sessionsById.set(packCreated.sessionId, {
+      ...origPackSession,
+      status: "complete",
+      payment_status: "paid",
+    });
+    const delayedPackWebhook = await mock.signWebhook({
+      id: "evt_f024_delayed_pack_paid",
+      object: "event",
+      type: "checkout.session.completed",
+      livemode: false,
+      data: { object: { id: packCreated.sessionId, object: "checkout.session" } },
+    });
+    const delayedPackRes = await app.request("/api/webhooks/stripe", {
+      method: "POST",
+      headers: { "stripe-signature": delayedPackWebhook.signature },
+      body: delayedPackWebhook.payload,
+    });
+    expect(delayedPackRes.status).toBe(200);
+    const packWallet = await readHouseCreditWallet(db, packImmutUser.id);
+    expect(packWallet.purchasedGrant).toBe(500);
 
     // F-021: Abandoned `pending` operation (worker crashed right after admission before Stripe responded)
-    // is recovered by the next request with a NEW key using the original Stripe idempotency key!
+    // is recovered by the next request with a NEW key using the original Stripe idempotency key,
+    // refreshing `updatedAt` so an aged-createdAt resumed op cannot be expired while in flight.
     const crashUser = await seedUser("f021-abandoned-pending");
     const pendingOpId = randomUUID();
+    const created22hAgo = new Date(Date.now() - 22 * 3_600_000).toISOString();
     await db.insert(schema.billingCustomers).values({
       userId: crashUser.id,
       stripeMode: "test",
@@ -3163,6 +3450,8 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
         managedPaymentsEnabled: true,
       },
       status: "pending",
+      createdAt: created22hAgo,
+      updatedAt: created22hAgo,
     });
     const callsBeforeRecovery = mock.createdCheckoutCalls.length;
     const recoverRes = await app.request("/api/billing/checkout/subscription", {
@@ -3179,6 +3468,11 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     expect(mock.createdCheckoutCalls[callsBeforeRecovery]?.options?.idempotencyKey).toBe(
       `the-house:checkout:${pendingOpId}`,
     );
+    const [recoveredOpRow] = await db
+      .select()
+      .from(schema.billingCheckoutOperations)
+      .where(eq(schema.billingCheckoutOperations.id, pendingOpId));
+    expect(Date.parse(recoveredOpRow!.updatedAt)).toBeGreaterThan(Date.parse(created22hAgo));
 
     // F-004: Delayed post-cancel invoice, proration invoice, and duplicate-period invoice never double-grant
     const invUser = await seedUser("f004-invoices");

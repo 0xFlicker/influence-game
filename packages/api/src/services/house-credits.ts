@@ -1,4 +1,4 @@
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import {
   formatCredits,
   MILLICREDITS_PER_CREDIT,
@@ -428,6 +428,34 @@ export async function expireMonthlyAllowanceOnCancellation(
   const protectedGrantMc = Math.min(wallet.grantMillicredits, minGrantNeededForHoldsMc);
   const expiredMc = wallet.grantMillicredits - protectedGrantMc;
   const now = new Date();
+  let protectedExpiredGrantCutoffAt: Date | null = null;
+  if (protectedGrantMc > 0) {
+    // Anchor the protected-grant cutoff to at least MAX(created_at) of committed open holds
+    // (+1ms to absorb Postgres microsecond truncation) under the wallet row lock so multi-worker
+    // clock skew can never exclude a pre-cancellation hold from its protected backing (F-023).
+    const [activeHoldBounds] = await tx
+      .select({
+        maxCreatedAt: sql<Date | string | null>`MAX(${schema.creditHolds.createdAt})`,
+      })
+      .from(schema.creditHolds)
+      .where(
+        and(
+          eq(schema.creditHolds.userId, input.userId),
+          inArray(schema.creditHolds.state, ["held", "uncertain"]),
+        ),
+      );
+    const rawMaxCreatedAt = activeHoldBounds?.maxCreatedAt ?? null;
+    const maxHoldCreatedAtMs =
+      rawMaxCreatedAt instanceof Date
+        ? rawMaxCreatedAt.getTime()
+        : typeof rawMaxCreatedAt === "string"
+          ? Date.parse(rawMaxCreatedAt)
+          : Number.NaN;
+    const cutoffMs = Number.isFinite(maxHoldCreatedAtMs)
+      ? Math.max(now.getTime(), maxHoldCreatedAtMs + 1)
+      : now.getTime();
+    protectedExpiredGrantCutoffAt = new Date(cutoffMs);
+  }
   const nextTier: CreditTier = wallet.tier === "pro_viewer" ? "free" : wallet.tier;
 
   const [updated] = await tx
@@ -437,7 +465,7 @@ export async function expireMonthlyAllowanceOnCancellation(
       grantMillicredits: protectedGrantMc,
       monthlyAllowanceMillicredits: 0,
       protectedExpiredGrantMillicredits: protectedGrantMc,
-      protectedExpiredGrantCutoffAt: protectedGrantMc > 0 ? now : null,
+      protectedExpiredGrantCutoffAt,
       version: wallet.version + 1,
       updatedAt: now,
     })

@@ -654,6 +654,19 @@ export async function createBillingCheckout(
       }
     }
 
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const pendingDispatchAgeMs = (op: { createdAt: string; updatedAt: string }) => {
+      const createdMs = Date.parse(op.createdAt);
+      const updatedMs = Date.parse(op.updatedAt);
+      const lastDispatchMs = Number.isFinite(updatedMs)
+        ? Number.isFinite(createdMs)
+          ? Math.max(createdMs, updatedMs)
+          : updatedMs
+        : createdMs;
+      return nowMs - lastDispatchMs;
+    };
+
     const [existing] = await tx
       .select()
       .from(schema.billingCheckoutOperations)
@@ -688,28 +701,104 @@ export async function createBillingCheckout(
           409,
         );
       }
+
+      // Reject all terminal operations BEFORE redirect reuse or reset (F-003 & F-024):
+      // an expired, failed, or completed operation is immutable and can never be
+      // reset in place or re-dispatched through Stripe session creation.
       if (
-        existing.stripeSessionId &&
-        existing.stripeSessionUrl &&
-        existing.status !== "failed" &&
-        existing.status !== "expired"
+        existing.status === "failed" ||
+        existing.status === "expired" ||
+        existing.status === "completed"
       ) {
+        throw new BillingError(
+          "checkout_operation_terminal",
+          "This checkout session is no longer active. Please start a new checkout.",
+          409,
+        );
+      }
+
+      // Issued session IDs are strictly immutable for both subscriptions and credit packs (F-024).
+      if (existing.stripeSessionId) {
+        if (existing.stripeSessionUrl) {
+          return {
+            reusedRedirect: {
+              operationId: existing.id,
+              sessionId: existing.stripeSessionId,
+              url: existing.stripeSessionUrl,
+              status: existing.status,
+              reused: true as const,
+            },
+            operation: existing,
+          };
+        }
+        throw new BillingError(
+          "checkout_operation_in_progress",
+          "This checkout session is already being processed.",
+          409,
+        );
+      }
+
+      if (existing.status !== "pending") {
+        throw new BillingError(
+          "checkout_operation_in_progress",
+          "This checkout session is already being processed.",
+          409,
+        );
+      }
+
+      // `existing` is `pending` with `stripeSessionId === null`. Check its own durable
+      // dispatch window before resuming or expiring (F-003 & F-021).
+      const existingAgeMs = pendingDispatchAgeMs(existing);
+      const existingWithinTtl =
+        Number.isFinite(existingAgeMs) && existingAgeMs < 23 * 3_600_000;
+      const existingPastIdempotencyTtl =
+        Number.isFinite(existingAgeMs) && existingAgeMs >= 24 * 3_600_000;
+
+      if (existingPastIdempotencyTtl) {
+        await tx
+          .update(schema.billingCheckoutOperations)
+          .set({ status: "expired", updatedAt: nowIso })
+          .where(
+            and(
+              eq(schema.billingCheckoutOperations.id, existing.id),
+              eq(schema.billingCheckoutOperations.status, "pending"),
+              isNull(schema.billingCheckoutOperations.stripeSessionId),
+            ),
+          );
         return {
-          reusedRedirect: {
-            operationId: existing.id,
-            sessionId: existing.stripeSessionId,
-            url: existing.stripeSessionUrl,
-            status: existing.status,
-            reused: true as const,
-          },
-          operation: existing,
+          terminalError: new BillingError(
+            "checkout_operation_terminal",
+            "This checkout session expired before completion. Please start a new checkout.",
+            409,
+          ),
+          reusedRedirect: null,
+          operation: null,
         };
       }
-      // For non-subscription packs without a redirect URL, retry the existing operation directly.
-      // For subscriptions, fall through to the single-outstanding-operation invariant so a retried
-      // failed/expired key can NEVER create a second payable session alongside another open/pending checkout.
+
+      if (!existingWithinTtl) {
+        throw new BillingError(
+          "checkout_operation_in_progress",
+          "This checkout session is still reconciling. Please wait or start a new checkout later.",
+          409,
+        );
+      }
+
+      // For non-subscription credit packs, only a `pending` op with `stripeSessionId === null`
+      // inside the safe idempotency window can resume; refresh its dispatch timestamp under lock.
       if (catalogItem.kind !== "subscription") {
-        return { reusedRedirect: null, operation: existing };
+        const [refreshedPack] = await tx
+          .update(schema.billingCheckoutOperations)
+          .set({ updatedAt: nowIso })
+          .where(
+            and(
+              eq(schema.billingCheckoutOperations.id, existing.id),
+              eq(schema.billingCheckoutOperations.status, "pending"),
+              isNull(schema.billingCheckoutOperations.stripeSessionId),
+            ),
+          )
+          .returning();
+        return { reusedRedirect: null, operation: refreshedPack ?? existing };
       }
     }
 
@@ -734,9 +823,14 @@ export async function createBillingCheckout(
         .for("update");
 
       if (outstanding) {
-        const ageMs = Date.now() - Date.parse(outstanding.createdAt);
-        const withinSessionTtl = Number.isFinite(ageMs) && ageMs < 23 * 3_600_000;
-        const pastIdempotencyTtl = Number.isFinite(ageMs) && ageMs >= 24 * 3_600_000;
+        const openAgeMs = nowMs - Date.parse(outstanding.createdAt);
+        const withinOpenSessionTtl =
+          Number.isFinite(openAgeMs) && openAgeMs < 23 * 3_600_000;
+        const dispatchAgeMs = pendingDispatchAgeMs(outstanding);
+        const withinPendingDispatchTtl =
+          Number.isFinite(dispatchAgeMs) && dispatchAgeMs < 23 * 3_600_000;
+        const pastPendingIdempotencyTtl =
+          Number.isFinite(dispatchAgeMs) && dispatchAgeMs >= 24 * 3_600_000;
 
         // 1. Reuse an already-open payable session for the same catalog item within TTL.
         if (
@@ -744,7 +838,7 @@ export async function createBillingCheckout(
           outstanding.catalogItemId === catalogItem.id &&
           outstanding.stripeSessionId &&
           outstanding.stripeSessionUrl &&
-          withinSessionTtl
+          withinOpenSessionTtl
         ) {
           return {
             reusedRedirect: {
@@ -760,29 +854,59 @@ export async function createBillingCheckout(
 
         // 2. Bounded recovery for an abandoned/ambiguous `pending` operation (F-003 & F-021):
         // Resume the EXACT original operation with its persisted Stripe idempotency key
-        // (`the-house:checkout:${outstanding.id}`) so Stripe either returns the already-created
-        // session or creates a single session without ever allowing two payable sessions or
-        // wedging the account in permanent 409.
+        // (`the-house:checkout:${outstanding.id}`) and refresh `updatedAt` under the lock
+        // so another request cannot expire it while this Stripe call is in flight.
         if (
           outstanding.status === "pending" &&
           !outstanding.stripeSessionId &&
           outstanding.catalogItemId === catalogItem.id &&
-          withinSessionTtl
+          withinPendingDispatchTtl
         ) {
-          return { reusedRedirect: null, operation: outstanding };
+          const [refreshedOutstanding] = await tx
+            .update(schema.billingCheckoutOperations)
+            .set({ updatedAt: nowIso })
+            .where(
+              and(
+                eq(schema.billingCheckoutOperations.id, outstanding.id),
+                eq(schema.billingCheckoutOperations.status, "pending"),
+                isNull(schema.billingCheckoutOperations.stripeSessionId),
+              ),
+            )
+            .returning();
+          return {
+            reusedRedirect: null,
+            operation: refreshedOutstanding ?? outstanding,
+          };
         }
 
-        // 3. If a `pending` operation with no session exceeded Stripe's 24h idempotency window,
-        // expire it so the account can safely open a new checkout.
+        // 3. If a `pending` operation with no session exceeded Stripe's 24h idempotency window
+        // since its last dispatch, expire it so a FRESH checkout key can safely proceed.
         if (
           outstanding.status === "pending" &&
           !outstanding.stripeSessionId &&
-          pastIdempotencyTtl
+          pastPendingIdempotencyTtl
         ) {
           await tx
             .update(schema.billingCheckoutOperations)
-            .set({ status: "expired", updatedAt: new Date().toISOString() })
-            .where(eq(schema.billingCheckoutOperations.id, outstanding.id));
+            .set({ status: "expired", updatedAt: nowIso })
+            .where(
+              and(
+                eq(schema.billingCheckoutOperations.id, outstanding.id),
+                eq(schema.billingCheckoutOperations.status, "pending"),
+                isNull(schema.billingCheckoutOperations.stripeSessionId),
+              ),
+            );
+          if (existing && existing.id === outstanding.id) {
+            return {
+              terminalError: new BillingError(
+                "checkout_operation_terminal",
+                "This checkout session expired before completion. Please start a new checkout.",
+                409,
+              ),
+              reusedRedirect: null,
+              operation: null,
+            };
+          }
         } else {
           throw new BillingError(
             "subscription_checkout_in_progress",
@@ -792,29 +916,24 @@ export async function createBillingCheckout(
         }
       }
 
-      // If retrying an existing failed subscription key and no other checkout is outstanding,
-      // transition that operation back to `pending` inside the lock rather than inserting a
-      // duplicate idempotency row. Never reset a `completed` or `expired` operation because
-      // Stripe's idempotency key for an expired session cannot create a fresh payable session.
+      // If `existing` is still present here, it is a valid within-TTL `pending` subscription
+      // operation whose `stripeSessionId` is null; refresh its dispatch timestamp and resume it.
       if (existing) {
-        if (existing.status === "expired" || existing.status === "completed") {
-          throw new BillingError(
-            "checkout_operation_terminal",
-            "This checkout session is no longer active. Please start a new checkout.",
-            409,
-          );
-        }
-        const [resetOp] = await tx
+        const [refreshedExisting] = await tx
           .update(schema.billingCheckoutOperations)
-          .set({
-            status: "pending",
-            stripeSessionId: null,
-            stripeSessionUrl: null,
-            updatedAt: new Date().toISOString(),
-          })
-          .where(eq(schema.billingCheckoutOperations.id, existing.id))
+          .set({ updatedAt: nowIso })
+          .where(
+            and(
+              eq(schema.billingCheckoutOperations.id, existing.id),
+              eq(schema.billingCheckoutOperations.status, "pending"),
+              isNull(schema.billingCheckoutOperations.stripeSessionId),
+            ),
+          )
           .returning();
-        return { reusedRedirect: null, operation: resetOp! };
+        return {
+          reusedRedirect: null,
+          operation: refreshedExisting ?? existing,
+        };
       }
     }
 
@@ -850,16 +969,21 @@ export async function createBillingCheckout(
         creditsGranted: catalogItem.creditsGranted,
         requestParams,
         status: "pending",
+        createdAt: nowIso,
+        updatedAt: nowIso,
       })
       .returning();
 
     return { reusedRedirect: null, operation: inserted! };
   });
 
+  if ("terminalError" in admission && admission.terminalError) {
+    throw admission.terminalError;
+  }
   if (admission.reusedRedirect) {
     return admission.reusedRedirect;
   }
-  const operation = admission.operation;
+  const operation = admission.operation!;
 
   const params = operation.requestParams;
   const sessionParams: Stripe.Checkout.SessionCreateParams = {
@@ -930,6 +1054,7 @@ export async function createBillingCheckout(
           and(
             eq(schema.billingCheckoutOperations.id, operation.id),
             eq(schema.billingCheckoutOperations.status, "pending"),
+            isNull(schema.billingCheckoutOperations.stripeSessionId),
           ),
         );
     }
@@ -945,9 +1070,10 @@ export async function createBillingCheckout(
   }
 
   const now = new Date().toISOString();
-  // Compare-and-set so a fast webhook that already marked the operation completed
-  // cannot be clobbered back to `open`.
-  await db
+  // Compare-and-set so post-dispatch writes ONLY bind sessionId/url when the operation
+  // is still `pending` and has no issued session yet (F-003 & F-024): never overwrite an
+  // already-expired, failed, or session-assigned operation.
+  const [openedOp] = await db
     .update(schema.billingCheckoutOperations)
     .set({
       stripeSessionId: session.id,
@@ -959,42 +1085,123 @@ export async function createBillingCheckout(
       and(
         eq(schema.billingCheckoutOperations.id, operation.id),
         eq(schema.billingCheckoutOperations.status, "pending"),
+        isNull(schema.billingCheckoutOperations.stripeSessionId),
       ),
-    );
+    )
+    .returning();
 
-  // Ensure session ID/URL are recorded even if webhook already transitioned status.
-  await db
-    .update(schema.billingCheckoutOperations)
-    .set({
-      stripeSessionId: session.id,
-      stripeSessionUrl: session.url,
-      updatedAt: now,
-    })
-    .where(
-      and(
-        eq(schema.billingCheckoutOperations.id, operation.id),
-        inArray(schema.billingCheckoutOperations.status, [
-          "open",
-          "processing",
-          "completed",
-          "expired",
-          "failed",
-        ]),
-      ),
-    );
+  if (openedOp) {
+    return {
+      operationId: openedOp.id,
+      sessionId: session.id,
+      url: session.url,
+      status: openedOp.status,
+      reused: false,
+    };
+  }
 
+  // Zero rows updated: re-read the row and reconcile safely instead of clobbering or
+  // handing back an unpersisted second payable URL.
   const [freshOp] = await db
     .select()
     .from(schema.billingCheckoutOperations)
     .where(eq(schema.billingCheckoutOperations.id, operation.id));
 
-  return {
-    operationId: operation.id,
-    sessionId: session.id,
-    url: session.url,
-    status: freshOp?.status ?? ("open" as BillingCheckoutStatus),
-    reused: false,
-  };
+  if (!freshOp) {
+    throw new BillingError(
+      "checkout_operation_missing",
+      "Checkout operation could not be reconciled.",
+      500,
+    );
+  }
+
+  // If a fast webhook transitioned status to `processing`/`completed` before our response
+  // arrived while `stripeSessionId` was still NULL, backfill ONLY when `stripe_session_id IS NULL`.
+  if (
+    (freshOp.status === "open" ||
+      freshOp.status === "processing" ||
+      freshOp.status === "completed") &&
+    freshOp.stripeSessionId === null
+  ) {
+    const [backfilled] = await db
+      .update(schema.billingCheckoutOperations)
+      .set({
+        stripeSessionId: session.id,
+        stripeSessionUrl: session.url,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(schema.billingCheckoutOperations.id, operation.id),
+          isNull(schema.billingCheckoutOperations.stripeSessionId),
+          inArray(schema.billingCheckoutOperations.status, [
+            "open",
+            "processing",
+            "completed",
+          ]),
+        ),
+      )
+      .returning();
+    if (backfilled) {
+      return {
+        operationId: backfilled.id,
+        sessionId: session.id,
+        url: session.url,
+        status: backfilled.status,
+        reused: false,
+      };
+    }
+  }
+
+  const [reconciledOp] = await db
+    .select()
+    .from(schema.billingCheckoutOperations)
+    .where(eq(schema.billingCheckoutOperations.id, operation.id));
+
+  if (
+    !reconciledOp ||
+    reconciledOp.status === "failed" ||
+    reconciledOp.status === "expired"
+  ) {
+    throw new BillingError(
+      "checkout_operation_terminal",
+      "This checkout session expired or failed before completion. Please start a new checkout.",
+      409,
+    );
+  }
+
+  if (
+    reconciledOp.stripeSessionId &&
+    reconciledOp.stripeSessionUrl &&
+    (reconciledOp.status === "open" || reconciledOp.status === "processing")
+  ) {
+    return {
+      operationId: reconciledOp.id,
+      sessionId: reconciledOp.stripeSessionId,
+      url: reconciledOp.stripeSessionUrl,
+      status: reconciledOp.status,
+      reused: true,
+    };
+  }
+
+  if (
+    reconciledOp.status === "completed" &&
+    reconciledOp.stripeSessionId === session.id
+  ) {
+    return {
+      operationId: reconciledOp.id,
+      sessionId: reconciledOp.stripeSessionId,
+      url: reconciledOp.stripeSessionUrl ?? session.url,
+      status: reconciledOp.status,
+      reused: false,
+    };
+  }
+
+  throw new BillingError(
+    "checkout_operation_conflict",
+    "Checkout session state changed concurrently. Please refresh and try again.",
+    409,
+  );
 }
 
 function appendQueryParam(rawUrl: string, key: string, value: string): string {

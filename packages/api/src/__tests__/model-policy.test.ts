@@ -722,5 +722,234 @@ describe("Admin Model Policy Control Plane & Custom Wizard Rules", () => {
       }),
     });
     expect(badJoinWwRes.status).toBe(400);
+
+    // F-008 (reopened): Model retirement migration MUST clear profile and waiting-seat Frontier caps
+    // so consent for the retired model can never transfer to the replacement model, and moderation
+    // publication MUST preserve the saved model's own cap when a cutoff rejects the submitted model.
+    const { previewModelMigration, applyModelMigration } = await import(
+      "../services/model-lifecycle.js"
+    );
+    const { updateOwnedAgentProfile } = await import(
+      "../services/agent-profile-management.js"
+    );
+    const { acceptTestAgent } = await import("./test-utils.js");
+
+    // Seed an accepted profile with Frontier model `meta-muse:muse-ember-1.1` (authorized anchor 120)
+    // and waiting Influence + Werewolf seats with explicit authorizedFrontierCredits = 90.
+    const migAgent = await createOwnedAgentProfile(
+      db,
+      { userId: player.id, bypassRosterLimit: true },
+      {
+        name: "MigCapGuard",
+        personality: "Disciplined",
+        gender: "female",
+        modelPreference: { catalogId: "meta-muse:muse-ember-1.1" },
+        acceptedMaxFrontierAnchor: 120,
+      },
+    );
+    await acceptTestAgent(db, migAgent.profile.id);
+    const [migProfileBefore] = await db
+      .select({
+        pref: schema.agentProfiles.modelPreference,
+        anchor: schema.agentProfiles.modelPreferenceMaxFrontierAnchor,
+      })
+      .from(schema.agentProfiles)
+      .where(eq(schema.agentProfiles.id, migAgent.profile.id));
+    expect(migProfileBefore?.anchor).toBe(120);
+
+    const migInfLobbyId = randomUUID();
+    const migInfSeatId = randomUUID();
+    await db.insert(schema.games).values({
+      id: migInfLobbyId,
+      slug: `mig-inf-${migInfLobbyId.slice(0, 8)}`,
+      gameKind: "influence",
+      trackType: "free",
+      status: "waiting",
+      minPlayers: 4,
+      maxPlayers: 6,
+      config: JSON.stringify({ modelRouting: gameModelPolicy({}) }),
+    });
+    await db.insert(schema.gamePlayers).values({
+      id: migInfSeatId,
+      gameId: migInfLobbyId,
+      userId: player.id,
+      agentProfileId: migAgent.profile.id,
+      persona: JSON.stringify({ name: "MigCapGuard" }),
+      agentConfig: "{}",
+      modelPreference: { catalogId: "meta-muse:muse-ember-1.1" },
+      authorizedFrontierCredits: 90,
+    });
+
+    const migWwLobbyId = randomUUID();
+    const migWwSeatId = randomUUID();
+    await db.insert(schema.games).values({
+      id: migWwLobbyId,
+      slug: `mig-ww-${migWwLobbyId.slice(0, 8)}`,
+      gameKind: "werewolf",
+      trackType: "free",
+      status: "waiting",
+      minPlayers: 6,
+      maxPlayers: 8,
+      config: JSON.stringify({ modelRouting: gameModelPolicy({}) }),
+    });
+    await db.insert(schema.werewolfLobbySeats).values({
+      id: migWwSeatId,
+      gameId: migWwLobbyId,
+      agentProfileId: migAgent.profile.id,
+      modelPreference: { catalogId: "meta-muse:muse-ember-1.1" },
+      authorizedFrontierCredits: 90,
+    });
+
+    // Submit a pending edit for another profile targeting `meta-muse:muse-ember-1.1` with anchor 150
+    // BEFORE activating the cutoff, while its currently published model is `openai:gpt-6-luna` (anchor 0).
+    const cutoffAgent = await createOwnedAgentProfile(
+      db,
+      { userId: player.id, bypassRosterLimit: true },
+      {
+        name: "CutoffCapGuard",
+        personality: "Steady",
+        gender: "male",
+        modelPreference: { catalogId: "openai:gpt-6-luna" },
+        acceptedMaxFrontierAnchor: 0,
+      },
+    );
+    await acceptTestAgent(db, cutoffAgent.profile.id);
+    await updateOwnedAgentProfile(
+      db,
+      { userId: player.id },
+      cutoffAgent.profile.id,
+      {
+        personality: "Steady and updated",
+        modelPreference: { catalogId: "meta-muse:muse-ember-1.1" },
+        acceptedMaxFrontierAnchor: 150,
+      },
+    );
+
+    // Apply model retirement migration: `meta-muse:muse-ember-1.1` -> `openai:gpt-6-luna` (active cutoff)
+    const migrationChange = {
+      sourceCatalogId: "meta-muse:muse-ember-1.1",
+      cutoffDate: "2020-01-01",
+      replacementCatalogId: "openai:gpt-6-luna",
+    };
+    const migPreview = await previewModelMigration(db, admin.id, migrationChange);
+    expect(migPreview.blocked).toEqual([]);
+    await applyModelMigration(db, admin.id, migrationChange, migPreview.previewId);
+
+    // Profile and BOTH Influence & Werewolf waiting seats must have caps cleared to 0!
+    const [migProfileAfter] = await db
+      .select({
+        pref: schema.agentProfiles.modelPreference,
+        anchor: schema.agentProfiles.modelPreferenceMaxFrontierAnchor,
+      })
+      .from(schema.agentProfiles)
+      .where(eq(schema.agentProfiles.id, migAgent.profile.id));
+    expect(migProfileAfter?.pref).toEqual({
+      catalogId: "openai:gpt-6-luna",
+      reasoningPolicy: "medium",
+    });
+    expect(migProfileAfter?.anchor).toBe(0);
+
+    const [migInfSeatAfter] = await db
+      .select({
+        pref: schema.gamePlayers.modelPreference,
+        cap: schema.gamePlayers.authorizedFrontierCredits,
+      })
+      .from(schema.gamePlayers)
+      .where(eq(schema.gamePlayers.id, migInfSeatId));
+    expect(migInfSeatAfter?.cap).toBe(0);
+
+    const [migWwSeatAfter] = await db
+      .select({
+        pref: schema.werewolfLobbySeats.modelPreference,
+        cap: schema.werewolfLobbySeats.authorizedFrontierCredits,
+      })
+      .from(schema.werewolfLobbySeats)
+      .where(eq(schema.werewolfLobbySeats.id, migWwSeatId));
+    expect(migWwSeatAfter?.cap).toBe(0);
+
+    // Publishing `cutoffAgent`'s pending edit while cutoff rejects `meta-muse:muse-ember-1.1`
+    // retains saved `openai:gpt-6-luna` AND MUST keep its own cap (0), NEVER attaching 150!
+    await acceptTestAgent(db, cutoffAgent.profile.id);
+    const [cutoffProfileAfter] = await db
+      .select({
+        pref: schema.agentProfiles.modelPreference,
+        anchor: schema.agentProfiles.modelPreferenceMaxFrontierAnchor,
+      })
+      .from(schema.agentProfiles)
+      .where(eq(schema.agentProfiles.id, cutoffAgent.profile.id));
+    expect(cutoffProfileAfter?.pref).toEqual({
+      catalogId: "openai:gpt-6-luna",
+      reasoningPolicy: "medium",
+    });
+    expect(cutoffProfileAfter?.anchor).toBe(0);
+
+    // Also verify the shared publication anchor helper preserves a saved Frontier cap when
+    // a cutoff retains the saved model, and clears when a legacy snapshot changes models.
+    const { resolvePublishedModelPreferenceFrontierAnchor } = await import(
+      "../services/model-lifecycle-settings.js"
+    );
+    expect(
+      resolvePublishedModelPreferenceFrontierAnchor({
+        savedPreference: { catalogId: "openai:gpt-6-luna" },
+        savedAnchor: 45,
+        submittedPreference: { catalogId: "meta-muse:muse-ember-1.1" },
+        publishedPreference: { catalogId: "openai:gpt-6-luna" },
+        snapshotAnchor: 150,
+      }),
+    ).toBe(45);
+    expect(
+      resolvePublishedModelPreferenceFrontierAnchor({
+        savedPreference: { catalogId: "openai:gpt-6-luna" },
+        savedAnchor: 45,
+        submittedPreference: { catalogId: "meta-muse:muse-ember-1.1" },
+        publishedPreference: { catalogId: "meta-muse:muse-ember-1.1" },
+        snapshotAnchor: undefined,
+      }),
+    ).toBe(0);
+
+    // Now reclassify `openai:gpt-6-luna` as Frontier -> neither migrated nor cutoff-retained profile may bill!
+    await policyApp.request("/api/admin/model-policy", {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${admin.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        tierOverrides: {
+          "openai:gpt-6-luna": { tier: "frontier", frontierAnchorCredits: 60 },
+        },
+      }),
+    });
+    const postMigDowngrades: string[] = [];
+    await db.transaction((tx) =>
+      sealRosterModelRouting(
+        tx,
+        { modelRouting: gameModelPolicy({}) },
+        [
+          {
+            id: "seat-post-mig",
+            agentProfileId: migAgent.profile.id,
+            modelPreference: { catalogId: "openai:gpt-6-luna" },
+            authorizedFrontierCredits: migInfSeatAfter!.cap,
+          },
+          {
+            id: "seat-post-cutoff",
+            agentProfileId: cutoffAgent.profile.id,
+            modelPreference: { catalogId: "openai:gpt-6-luna" },
+          },
+        ],
+        false,
+        {
+          gameId: migInfLobbyId,
+          gameKind: "influence",
+          playerCount: 6,
+          fallbackUnfundedSeats: true,
+          onSeatDowngraded: async (items) => {
+            postMigDowngrades.push(...items.map((i) => i.reason));
+          },
+        },
+      ),
+    );
+    expect(postMigDowngrades).toEqual(["price_not_authorized", "price_not_authorized"]);
   });
 });

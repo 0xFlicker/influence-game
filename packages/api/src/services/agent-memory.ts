@@ -828,51 +828,74 @@ export async function claimAgentMemoryCompactionJob(
   const leaseId = randomUUID();
 
   return db.transaction(async (tx) => {
-    const candidates = await tx
-      .select()
-      .from(schema.agentMemoryCompactionJobs)
-      .where(
-        and(
-          ...(options.targetJobId
-            ? [eq(schema.agentMemoryCompactionJobs.id, options.targetJobId)]
-            : []),
-          or(
-            eq(schema.agentMemoryCompactionJobs.status, "queued"),
-            and(
-              eq(schema.agentMemoryCompactionJobs.status, "processing"),
-              sql`${schema.agentMemoryCompactionJobs.leaseUntil} < ${nowIso}::timestamptz`,
+    for (let scanned = 0; scanned < 64; scanned += 1) {
+      const candidates = await tx
+        .select()
+        .from(schema.agentMemoryCompactionJobs)
+        .where(
+          and(
+            ...(options.targetJobId
+              ? [eq(schema.agentMemoryCompactionJobs.id, options.targetJobId)]
+              : []),
+            or(
+              eq(schema.agentMemoryCompactionJobs.status, "queued"),
+              and(
+                eq(schema.agentMemoryCompactionJobs.status, "processing"),
+                sql`${schema.agentMemoryCompactionJobs.leaseUntil} <= ${nowIso}::timestamptz`,
+              ),
             ),
           ),
-        ),
-      )
-      .orderBy(asc(schema.agentMemoryCompactionJobs.createdAt))
-      .limit(1)
-      .for("update", { skipLocked: true });
+        )
+        .orderBy(asc(schema.agentMemoryCompactionJobs.createdAt))
+        .limit(1)
+        .for("update", { skipLocked: true });
 
-    const job = candidates[0];
-    if (!job) return null;
+      const job = candidates[0];
+      if (!job) return null;
 
-    const nextAttempt = job.attempt + 1;
-    await tx
-      .update(schema.agentMemoryCompactionJobs)
-      .set({
-        status: "processing",
+      // Enforce AGENT_MEMORY_MAX_ATTEMPTS under the claim row lock (F-018):
+      // never reclaim and dispatch another paid provider call once attempts are exhausted.
+      if (job.attempt >= AGENT_MEMORY_MAX_ATTEMPTS) {
+        await tx
+          .update(schema.agentMemoryCompactionJobs)
+          .set({
+            status: "failed",
+            leaseId: null,
+            leaseUntil: null,
+            errorCode: "lease_expired_max_attempts",
+            errorMessage: "Compaction lease expired after reaching maximum retry attempts.",
+            updatedAt: nowIso,
+            completedAt: nowIso,
+          })
+          .where(eq(schema.agentMemoryCompactionJobs.id, job.id));
+        if (options.targetJobId) return null;
+        continue;
+      }
+
+      const nextAttempt = job.attempt + 1;
+      await tx
+        .update(schema.agentMemoryCompactionJobs)
+        .set({
+          status: "processing",
+          attempt: nextAttempt,
+          leaseId,
+          leaseUntil: leaseUntilIso,
+          updatedAt: nowIso,
+        })
+        .where(eq(schema.agentMemoryCompactionJobs.id, job.id));
+
+      return {
+        id: job.id,
+        agentProfileId: job.agentProfileId,
+        ownerUserId: job.ownerUserId,
+        gameId: job.gameId,
+        gameKind: job.gameKind,
         attempt: nextAttempt,
         leaseId,
-        leaseUntil: leaseUntilIso,
-        updatedAt: nowIso,
-      })
-      .where(eq(schema.agentMemoryCompactionJobs.id, job.id));
+      };
+    }
 
-    return {
-      id: job.id,
-      agentProfileId: job.agentProfileId,
-      ownerUserId: job.ownerUserId,
-      gameId: job.gameId,
-      gameKind: job.gameKind,
-      attempt: nextAttempt,
-      leaseId,
-    };
+    return null;
   });
 }
 

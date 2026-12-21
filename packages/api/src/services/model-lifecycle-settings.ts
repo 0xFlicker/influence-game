@@ -59,3 +59,38 @@ export async function currentPublishedModelPreference(
   }
   return normalizedSubmitted;
 }
+
+function modelPreferenceCatalogId(preference: ModelPreference): string | null {
+  return preference === "default" ? null : preference.catalogId;
+}
+
+/**
+ * Binds Frontier spending authorization strictly to the published catalog ID:
+ * - If a cutoff/migration rejected the submitted preference and retained `savedPreference`,
+ *   preserve `savedAnchor` (never attach a rejected submitted model's anchor to a different model).
+ * - Only apply `snapshotAnchor` when the submitted catalog ID is the one actually being published.
+ * - Never transfer an older model's anchor onto a different newly published catalog ID.
+ */
+export function resolvePublishedModelPreferenceFrontierAnchor(input: {
+  savedPreference: ModelPreference;
+  savedAnchor: number | null;
+  submittedPreference: ModelPreference;
+  publishedPreference: ModelPreference;
+  snapshotAnchor?: number;
+}): number | null {
+  const savedCatalogId = modelPreferenceCatalogId(input.savedPreference);
+  const submittedCatalogId = modelPreferenceCatalogId(input.submittedPreference);
+  const publishedCatalogId = modelPreferenceCatalogId(input.publishedPreference);
+
+  if (publishedCatalogId === submittedCatalogId) {
+    if (publishedCatalogId === null) {
+      return 0;
+    }
+    if (typeof input.snapshotAnchor === "number") {
+      return input.snapshotAnchor;
+    }
+    return publishedCatalogId === savedCatalogId ? input.savedAnchor : 0;
+  }
+
+  return publishedCatalogId === savedCatalogId ? input.savedAnchor : 0;
+}

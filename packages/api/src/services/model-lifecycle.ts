@@ -211,7 +211,11 @@ export async function applyModelMigration(db: DrizzleDB, userId: string, value: 
     if (plan.blocked.length) throw new ModelLifecycleError("Resolve the issues in the preview before approving.", 409);
     const approvedAt = new Date().toISOString();
     for (const profile of plan.profiles) {
-      await tx.update(schema.agentProfiles).set({ modelPreference: profile.after, updatedAt: approvedAt }).where(eq(schema.agentProfiles.id, profile.id));
+      await tx.update(schema.agentProfiles).set({
+        modelPreference: profile.after,
+        modelPreferenceMaxFrontierAnchor: 0,
+        updatedAt: approvedAt,
+      }).where(eq(schema.agentProfiles.id, profile.id));
     }
     const migratedLobbyIds: string[] = [];
     for (const lobby of plan.lobbies) {
@@ -222,7 +226,10 @@ export async function applyModelMigration(db: DrizzleDB, userId: string, value: 
       }
       const table = lobby.kind === "werewolf" ? schema.werewolfLobbySeats : schema.gamePlayers;
       for (const seat of lobby.seats) {
-        await tx.update(table).set({ modelPreference: seat.after }).where(and(eq(table.id, seat.id), eq(table.gameId, lobby.id)));
+        await tx.update(table).set({
+          modelPreference: seat.after,
+          authorizedFrontierCredits: 0,
+        }).where(and(eq(table.id, seat.id), eq(table.gameId, lobby.id)));
       }
     }
     for (const seasonRoute of plan.seasonRoutes) {

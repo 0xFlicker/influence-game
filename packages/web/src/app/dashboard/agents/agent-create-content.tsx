@@ -365,6 +365,21 @@ export function buildRecoveredUpdate(
     }
     Object.assign(update, { [field]: local[field] });
   }
+  if (
+    update.modelPreference !== undefined &&
+    local.acceptedMaxFrontierAnchor !== undefined
+  ) {
+    update.acceptedMaxFrontierAnchor = local.acceptedMaxFrontierAnchor;
+  } else if (
+    local.modelPreference !== undefined &&
+    local.acceptedMaxFrontierAnchor !== undefined &&
+    local.acceptedMaxFrontierAnchor !== baseline.acceptedMaxFrontierAnchor &&
+    comparableValue(remote.modelPreference, "modelPreference") ===
+      comparableValue(local.modelPreference, "modelPreference")
+  ) {
+    update.modelPreference = local.modelPreference;
+    update.acceptedMaxFrontierAnchor = local.acceptedMaxFrontierAnchor;
+  }
   return update;
 }
 

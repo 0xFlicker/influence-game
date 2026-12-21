@@ -19,7 +19,10 @@ import { ensureActiveAgentRevisionInTransaction, resolveFreeTrackEffectiveRuntim
 import { findWaitingFollowerGames } from "./agent-profile-management.js";
 import { lockRosterGamesInTransaction, reconcileOwnedProfileSeatsInLockedGame } from "./owned-seat-projection.js";
 import { planModerationSelection } from "./moderation-selection.js";
-import { currentPublishedModelPreference } from "./model-lifecycle-settings.js";
+import {
+  currentPublishedModelPreference,
+  resolvePublishedModelPreferenceFrontierAnchor,
+} from "./model-lifecycle-settings.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 import {
   deriveTransparentAvatarForAcceptedProfile,
@@ -582,19 +585,26 @@ export async function decideModerationReview(db: DrizzleDB, userId: string, inpu
       await publishSubmittedVoice(tx,effective!,selectedSnapshot);
       if(profile.avatarUrl!==effective!.avatarUrl)await recordAvatarChange(tx,{userId:profile.userId,agentProfileId:profile.id,source:selectedRevision.avatarChangeSource??"mcp_update",status:"completed",previousAvatarUrl:profile.avatarUrl,newAvatarUrl:effective!.avatarUrl});
       if(selectedSnapshot.modelPreference!==undefined){
+        const submittedModelPreference = normalizeModelPreference(selectedSnapshot.modelPreference);
         const publishedModelPreference = await currentPublishedModelPreference(
           tx,
           profile.modelPreference,
-          normalizeModelPreference(selectedSnapshot.modelPreference),
+          submittedModelPreference,
           selectedRevision.createdAt,
         );
-        const snapshotAnchor =
-          typeof (selectedSnapshot as Record<string, unknown>).modelPreferenceMaxFrontierAnchor === "number"
-            ? ((selectedSnapshot as Record<string, unknown>).modelPreferenceMaxFrontierAnchor as number)
-            : profile.modelPreferenceMaxFrontierAnchor;
+        const publishedAnchor = resolvePublishedModelPreferenceFrontierAnchor({
+          savedPreference: profile.modelPreference,
+          savedAnchor: profile.modelPreferenceMaxFrontierAnchor,
+          submittedPreference: submittedModelPreference,
+          publishedPreference: publishedModelPreference,
+          snapshotAnchor:
+            typeof (selectedSnapshot as Record<string, unknown>).modelPreferenceMaxFrontierAnchor === "number"
+              ? ((selectedSnapshot as Record<string, unknown>).modelPreferenceMaxFrontierAnchor as number)
+              : undefined,
+        });
         await tx.update(schema.agentProfiles).set({
           modelPreference: publishedModelPreference,
-          modelPreferenceMaxFrontierAnchor: snapshotAnchor,
+          modelPreferenceMaxFrontierAnchor: publishedAnchor,
         }).where(eq(schema.agentProfiles.id,profile.id));
       }
       // Archive controls availability, not which competitive revision describes the profile.
