@@ -817,7 +817,42 @@ describe("HomepageBroadcastStage", () => {
     expect(view.queryByText("Vivienne Ashcombe")).toBeNull();
   });
 
-  test("renders SSR server HTML with curated thought bubble and empty fallback cleanly (F-017)", () => {
+  test("preserves distinct loading, waking-error recovery, and genuine empty states when SSR returns null", async () => {
+    let attempt = 0;
+    globalThis.fetch = Object.assign(
+      async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          return new Response(JSON.stringify({ error: "Server unavailable" }), {
+            status: 500,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify(SAMPLE_SCENES), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+      { preconnect: originalFetch.preconnect },
+    );
+
+    const view = render(<HomepageBroadcastStage initialScenes={null} />);
+
+    // Initial cold state shows HouseWakeNotice bar instead of falsely showing the empty catalog state
+    expect(view.container.querySelector('[data-stage-status="loading"]')).toBeTruthy();
+    expect(view.queryByText("The stage is set.")).toBeNull();
+
+    // Failed fetch surfaces alert recovery state with Try again button (never falls through to empty)
+    const alert = await view.findByRole("alert");
+    expect(alert.getAttribute("data-testid")).toBe("house-cold-start-error");
+    expect(view.queryByText("The stage is set.")).toBeNull();
+
+    // Clicking Try again recovers cleanly into the live broadcast stage
+    fireEvent.click(view.getByRole("button", { name: "Try again" }));
+    expect(await view.findByText("Claudia thinks")).toBeTruthy();
+  });
+
+  test("renders SSR server HTML with curated thought bubble, cold loading bar, and genuine empty fallback cleanly (F-017)", () => {
     const populatedHtml = renderToStaticMarkup(
       <RuntimeConfigProvider initialConfig={BASE_RUNTIME_CONFIG}>
         <HomepageHero initialScenes={SAMPLE_SCENES} recentUpdates={[]} />
@@ -827,9 +862,27 @@ describe("HomepageBroadcastStage", () => {
     expect(populatedHtml).toContain("data-in-scene-thinking");
     expect(populatedHtml).toContain("/games/abacus-spill/replay?seq=10");
 
-    const emptyHtml = renderToStaticMarkup(
+    // SSR null (cold miss/timeout) renders the HouseWakeNotice loading bar rather than claiming an empty catalog
+    const coldLoadingHtml = renderToStaticMarkup(
       <RuntimeConfigProvider initialConfig={BASE_RUNTIME_CONFIG}>
         <HomepageHero initialScenes={null} recentUpdates={[]} />
+      </RuntimeConfigProvider>,
+    );
+    expect(coldLoadingHtml).toContain("Opening stage");
+    expect(coldLoadingHtml).not.toContain("The stage is set.");
+
+    // Genuine empty snapshot renders the approved empty stage
+    const emptyHtml = renderToStaticMarkup(
+      <RuntimeConfigProvider initialConfig={BASE_RUNTIME_CONFIG}>
+        <HomepageHero
+          initialScenes={{
+            schemaVersion: 1,
+            generatedAt: "2026-12-06T12:00:00.000Z",
+            influence: [],
+            werewolf: [],
+          }}
+          recentUpdates={[]}
+        />
       </RuntimeConfigProvider>,
     );
     expect(emptyHtml).toContain("The stage is set.");

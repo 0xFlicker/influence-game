@@ -2,10 +2,12 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { HouseWakeNotice } from "@/components/cold-start/house-cold-start";
 import { HouseSpeechFrame } from "@/components/watch/house-speech-frame";
 import { thoughtTail } from "@/components/watch/thought-tail";
 import {
   getHomepageScenes,
+  isDatabaseWakingError,
   type HomepageCuratedScene,
   type HomepageHeadRectangle,
   type HomepageSceneActor,
@@ -174,6 +176,11 @@ export function HomepageBroadcastStage({
   transitioning?: boolean;
 }) {
   const [snapshot, setSnapshot] = useState<PublicHomepageScenesSnapshot | null>(initialScenes);
+  const [loadState, setLoadState] = useState<"ready" | "loading" | "error">(
+    initialScenes === null ? "loading" : "ready",
+  );
+  const [loadErrorWaking, setLoadErrorWaking] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
   const [kind, setKind] = useState<StageKind>(() => initialKindFor(initialScenes));
   const [sceneIndex, setSceneIndex] = useState(0);
   const [beatIndex, setBeatIndex] = useState(0);
@@ -216,7 +223,7 @@ export function HomepageBroadcastStage({
   );
 
   const refreshScenesIfStale = useCallback(async (force = false) => {
-    if (fetchInFlightRef.current) return;
+    if (fetchInFlightRef.current || loadState === "loading") return;
     const now = Date.now();
     if (!force && lastFetchedRef.current > 0 && now - lastFetchedRef.current < REFRESH_STALE_MS) {
       return;
@@ -226,14 +233,16 @@ export function HomepageBroadcastStage({
       const fresh = await getHomepageScenes();
       lastFetchedRef.current = Date.now();
       setSnapshot(fresh);
+      setLoadErrorWaking(false);
+      setLoadState("ready");
     } catch {
-      // Keep current rendered scenes when network refresh is unavailable.
+      // Keep current rendered scenes (or existing error state) when refresh is unavailable.
     } finally {
       fetchInFlightRef.current = false;
     }
-  }, []);
+  }, [loadState]);
 
-  // Only fetch on mount if SSR returned null (cold miss or offline build).
+  // Only fetch on mount (or explicit Retry) if SSR returned null (cold miss or timeout).
   useEffect(() => {
     if (initialScenes !== null) return;
     let active = true;
@@ -243,19 +252,23 @@ export function HomepageBroadcastStage({
         if (!active) return;
         lastFetchedRef.current = Date.now();
         setSnapshot(fresh);
+        setLoadErrorWaking(false);
+        setLoadState("ready");
         setKind((current) => {
           if (fresh[current].length > 0) return current;
           return initialKindFor(fresh);
         });
       })
-      .catch(() => {
-        // Leave clean empty stage on failure.
+      .catch((error: unknown) => {
+        if (!active || controller.signal.aborted) return;
+        setLoadErrorWaking(isDatabaseWakingError(error));
+        setLoadState("error");
       });
     return () => {
       active = false;
       controller.abort();
     };
-  }, [initialScenes]);
+  }, [initialScenes, retryNonce]);
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
@@ -996,8 +1009,45 @@ export function HomepageBroadcastStage({
               </Link>
             </div>
           </div>
+        ) : loadState === "loading" ? (
+          <div className={styles.stageStatusState} data-stage-status="loading">
+            <HouseWakeNotice
+              active
+              variant="bar"
+              subject="featured scenes"
+              initialLabel="Opening stage…"
+            />
+          </div>
+        ) : loadState === "error" ? (
+          <div
+            className={styles.stageEmptyState}
+            role="alert"
+            data-testid="house-cold-start-error"
+            data-waking={loadErrorWaking}
+            data-stage-status="error"
+          >
+            <p className={styles.stageEmptyTitle}>
+              {loadErrorWaking ? "The House is still waking up." : "Could not load featured scenes."}
+            </p>
+            <div className={styles.stageErrorActions}>
+              <button
+                type="button"
+                className={styles.stageWatchBtn}
+                onClick={() => {
+                  setLoadErrorWaking(false);
+                  setLoadState("loading");
+                  setRetryNonce((n) => n + 1);
+                }}
+              >
+                Try again
+              </button>
+              <Link href="/games" className={styles.stageAllGamesLink}>
+                All games <span aria-hidden="true">→</span>
+              </Link>
+            </div>
+          </div>
         ) : (
-          <div className={styles.stageEmptyState}>
+          <div className={styles.stageEmptyState} data-stage-status="empty">
             <p className={styles.stageEmptyTitle}>The stage is set.</p>
             <Link href="/games" className={styles.stageWatchBtn}>
               All games <span aria-hidden="true">→</span>
