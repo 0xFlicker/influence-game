@@ -21,6 +21,21 @@ function formatMicrousd(value?: number | null): string {
   }).format(value / 1_000_000);
 }
 
+const ACTUAL_COST_SOURCES = ["provider_actual", "router_actual", "org_reconciled"] as const;
+const ESTIMATED_COST_SOURCES = ["catalog_estimate", "static_estimate"] as const;
+
+function hasRecordedActual(summary: Pick<AdminGameCostSummary, "actualCostMicrousd" | "costSourceCounts">): boolean {
+  return summary.actualCostMicrousd > 0 || ACTUAL_COST_SOURCES.some((source) => (summary.costSourceCounts[source] ?? 0) > 0);
+}
+
+function hasRecordedEstimate(summary: Pick<AdminGameCostSummary, "estimatedCostMicrousd" | "costSourceCounts">): boolean {
+  return summary.estimatedCostMicrousd > 0 || ESTIMATED_COST_SOURCES.some((source) => (summary.costSourceCounts[source] ?? 0) > 0);
+}
+
+function hasAnyPricedCalls(summary: Pick<AdminGameCostSummary, "callCount" | "unpricedCallCount" | "actualCostMicrousd" | "estimatedCostMicrousd" | "costSourceCounts">): boolean {
+  return hasRecordedActual(summary) || hasRecordedEstimate(summary) || summary.callCount > summary.unpricedCallCount;
+}
+
 function combinedCostMicrousd(row: { actualCostMicrousd?: number | null; estimatedCostMicrousd?: number | null }): number {
   return Math.max(0, (row.actualCostMicrousd ?? 0) + (row.estimatedCostMicrousd ?? 0));
 }
@@ -28,6 +43,48 @@ function combinedCostMicrousd(row: { actualCostMicrousd?: number | null; estimat
 function formatCombinedMicrousd(row: { actualCostMicrousd?: number | null; estimatedCostMicrousd?: number | null }): string {
   const total = combinedCostMicrousd(row);
   return `${(row.estimatedCostMicrousd ?? 0) > 0 ? "~" : ""}${formatMicrousd(total)}`;
+}
+
+export function adminCostMetricSummary(
+  detail: Pick<AdminGameCostDetail, "callCount" | "unpricedCallCount" | "actualCostMicrousd" | "estimatedCostMicrousd" | "costSourceCounts" | "totalTokens" | "pricing">,
+): {
+  totalValue: string;
+  totalSub: string;
+  actualValue: string;
+  actualSub: string;
+} {
+  const actualRecorded = hasRecordedActual(detail);
+  const estimateRecorded = hasRecordedEstimate(detail);
+  const priced = hasAnyPricedCalls(detail);
+  const unpricedSuffix = detail.unpricedCallCount > 0 ? ` · ${detail.unpricedCallCount} unpriced` : "";
+  if (detail.callCount === 0) {
+    return {
+      totalValue: "$0.00",
+      totalSub: "no calls",
+      actualValue: "$0.00",
+      actualSub: "none reported",
+    };
+  }
+  if (!priced) {
+    return {
+      totalValue: "Unavailable",
+      totalSub: `${detail.unpricedCallCount} unpriced call${detail.unpricedCallCount === 1 ? "" : "s"}`,
+      actualValue: "Not reported",
+      actualSub: "none reported",
+    };
+  }
+  const baseSub = actualRecorded && estimateRecorded
+    ? "actual + estimated"
+    : actualRecorded
+      ? "actual/reconciled"
+      : "estimated total";
+  const prefix = estimateRecorded && (detail.estimatedCostMicrousd > 0 || !actualRecorded) ? "~" : "";
+  return {
+    totalValue: `${prefix}${formatMicrousd(combinedCostMicrousd(detail))}`,
+    totalSub: `${baseSub}${unpricedSuffix}`,
+    actualValue: actualRecorded ? formatMicrousd(detail.actualCostMicrousd) : "Not reported",
+    actualSub: actualRecorded ? "actual/reconciled" : "none reported",
+  };
 }
 
 function primaryCost(summary?: AdminGameCostSummary | null): { label: string; tone: string; title: string } {
@@ -39,32 +96,45 @@ function primaryCost(summary?: AdminGameCostSummary | null): { label: string; to
     };
   }
   const total = combinedCostMicrousd(summary);
-  const hasActual = summary.actualCostMicrousd > 0;
-  const hasEstimated = summary.estimatedCostMicrousd > 0;
-  if (hasActual && hasEstimated) {
+  const hasActual = hasRecordedActual(summary);
+  const hasEstimated = hasRecordedEstimate(summary);
+  const partialNote = summary.unpricedCallCount > 0
+    ? ` (${summary.unpricedCallCount} unpriced call${summary.unpricedCallCount === 1 ? "" : "s"} excluded)`
+    : "";
+  if (total > 0 && hasActual && hasEstimated) {
     return {
       label: `~${formatMicrousd(total)}`,
       tone: "border-sky-700/50 bg-sky-950/30 text-sky-200",
-      title: `Combined actual (${formatMicrousd(summary.actualCostMicrousd)}) + estimated (${formatMicrousd(summary.estimatedCostMicrousd)}) provider cost.`,
+      title: `Combined actual (${formatMicrousd(summary.actualCostMicrousd)}) + estimated (${formatMicrousd(summary.estimatedCostMicrousd)}) provider cost.${partialNote}`,
     };
   }
-  if (hasActual) {
+  if (total > 0 && hasActual) {
     return {
       label: formatMicrousd(total),
-      tone: "border-emerald-700/50 bg-emerald-950/30 text-emerald-200",
-      title: "Actual or reconciled provider cost is available.",
+      tone: summary.unpricedCallCount > 0
+        ? "border-amber-700/50 bg-amber-950/30 text-amber-200"
+        : "border-emerald-700/50 bg-emerald-950/30 text-emerald-200",
+      title: `Actual or reconciled provider cost is available.${partialNote}`,
     };
   }
-  if (hasEstimated) {
+  if (total > 0 && hasEstimated) {
     return {
       label: `~${formatMicrousd(total)}`,
       tone: "border-sky-700/50 bg-sky-950/30 text-sky-200",
-      title: "Estimated cost from a stored rate card.",
+      title: `Estimated cost from a stored rate card.${partialNote}`,
     };
   }
-  if (summary.callCount > summary.unpricedCallCount) {
+  if (hasAnyPricedCalls(summary)) {
+    const label = hasEstimated && !hasActual ? "~$0.00" : "$0.00";
+    if (summary.unpricedCallCount > 0) {
+      return {
+        label,
+        tone: "border-amber-700/50 bg-amber-950/30 text-amber-200",
+        title: `Priced calls recorded $0.00, but ${summary.unpricedCallCount} captured call${summary.unpricedCallCount === 1 ? "" : "s"} lack pricing.`,
+      };
+    }
     return {
-      label: "$0.00",
+      label,
       tone: "border-emerald-700/50 bg-emerald-950/30 text-emerald-200",
       title: "Recorded provider calls had zero billed or estimated cost.",
     };
@@ -349,25 +419,18 @@ export function AdminCostPanel({
           </div>
         ) : detail ? (
           <div className="space-y-5">
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-              <Metric
-                label="Total"
-                value={formatCombinedMicrousd(detail)}
-                sub={
-                  detail.actualCostMicrousd > 0 && detail.estimatedCostMicrousd > 0
-                    ? "actual + estimated"
-                    : detail.actualCostMicrousd > 0
-                      ? "actual/reconciled"
-                      : detail.estimatedCostMicrousd > 0
-                        ? "estimated total"
-                        : "no priced spend"
-                }
-              />
-              <Metric label="Actual" value={formatMicrousd(detail.actualCostMicrousd)} sub={detail.actualCostMicrousd > 0 ? "actual/reconciled" : "none reported"} />
-              <Metric label="Estimated" value={formatMicrousd(detail.estimatedCostMicrousd)} sub={detail.pricing.rateCardVersions.join(", ") || "no rate card"} />
-              <Metric label="Calls" value={detail.callCount.toLocaleString()} sub={`${detail.totalTokens.toLocaleString()} tokens`} />
-              <Metric label="Unavailable" value={detail.unpricedCallCount.toLocaleString()} sub="unpriced calls" />
-            </div>
+            {(() => {
+              const metrics = adminCostMetricSummary(detail);
+              return (
+                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                  <Metric label="Total" value={metrics.totalValue} sub={metrics.totalSub} />
+                  <Metric label="Actual" value={metrics.actualValue} sub={metrics.actualSub} />
+                  <Metric label="Estimated" value={formatMicrousd(detail.estimatedCostMicrousd)} sub={detail.pricing.rateCardVersions.join(", ") || "no rate card"} />
+                  <Metric label="Calls" value={detail.callCount.toLocaleString()} sub={`${detail.totalTokens.toLocaleString()} tokens`} />
+                  <Metric label="Unavailable" value={detail.unpricedCallCount.toLocaleString()} sub="unpriced calls" />
+                </div>
+              );
+            })()}
 
             <CostWarnings detail={detail} />
 

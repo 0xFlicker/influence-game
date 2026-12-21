@@ -493,4 +493,23 @@ test("Werewolf admin listing includes house cuts, trailer status, and production
     trailer: null,
     productionCost: { knownCostMicrousd: 0, attemptCount: 0, unpricedAttempts: 0 },
   });
+
+  // Producer-only and sysop-only sessions without view_admin/manage_roles do not receive trailer diagnostics.
+  const producerHeaders = await operator("producer");
+  const producerRows = await (await app.request("/api/admin/werewolf", { headers: producerHeaders })).json() as Array<Record<string, unknown>>;
+  expect(producerRows.find(row => row.id === completed.id)).toMatchObject({ id: completed.id, trailer: null });
+
+  const sysopHeaders = await operator("sysop");
+  const sysopRows = await (await app.request("/api/admin/werewolf", { headers: sysopHeaders })).json() as Array<Record<string, unknown>>;
+  expect(sysopRows.find(row => row.id === completed.id)).toMatchObject({ id: completed.id, trailer: null });
+
+  // Hidden completed games omit houseCuts while preserving trailer diagnostics for authorized readers.
+  await db.update(schema.games).set({ hiddenAt: "2026-12-12T01:00:00.000Z" }).where(eq(schema.games.id, completed.id));
+  const hiddenRows = await (await app.request("/api/admin/werewolf?visibility=all", { headers })).json() as Array<Record<string, unknown>>;
+  expect(hiddenRows.find(row => row.id === completed.id)).toMatchObject({
+    id: completed.id,
+    hidden: true,
+    houseCuts: null,
+    trailer: { status: "rendering", hasReady: true, renderVersion: 2, currentReadyRenderVersion: 1, failureCategory: null },
+  });
 });

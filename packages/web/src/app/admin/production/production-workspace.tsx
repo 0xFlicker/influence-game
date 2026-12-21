@@ -344,8 +344,15 @@ function GameWorkspace({ game, review }: { game: ProductionLibraryGame; review?:
     (requestedGamePanel && gamePanelState.dismissedParam !== requestedGamePanel && gameContent[requestedGamePanel]
       ? requestedGamePanel
       : null);
-  const setGamePanel = (next: GamePanel | null) =>
+  const setGamePanel = (next: GamePanel | null) => {
     setGamePanelState({ panel: next, dismissedParam: requestedGamePanel });
+    if (next === null && params.has("panel")) {
+      const query = new URLSearchParams(params);
+      query.delete("panel");
+      const suffix = query.toString();
+      router.replace(`/admin/production/games/${encodeURIComponent(game.id)}${suffix ? `?${suffix}` : ""}`, { scroll: false });
+    }
+  };
   const gameActions = (
     <>
       {availableGamePanels.map((panel) => (
@@ -587,8 +594,15 @@ function MomentWorkspace({
     (requestedGamePanel && opsSectionState.dismissedParam !== requestedGamePanel && gameContent[requestedGamePanel]
       ? requestedGamePanel
       : null);
-  const setOpsSection = (next: OpsSection | null) =>
+  const setOpsSection = (next: OpsSection | null) => {
     setOpsSectionState({ section: next, dismissedParam: requestedGamePanel });
+    if (next === null && params.has("panel")) {
+      const query = new URLSearchParams(params);
+      query.delete("panel");
+      const suffix = query.toString();
+      router.replace(`/admin/production/games/${encodeURIComponent(game.id)}${suffix ? `?${suffix}` : ""}`, { scroll: false });
+    }
+  };
   const [taskDrawerOpen, setTaskDrawerOpen] = useState(false);
   const [taskDrawerWarning, setTaskDrawerWarning] = useState<string | null>(null);
   const [navigationOpen, setNavigationOpen] = useState(false);

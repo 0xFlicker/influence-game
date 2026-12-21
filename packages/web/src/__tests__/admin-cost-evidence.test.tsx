@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { AdminGameCostDetail, AdminGameCostSummary } from "../lib/api";
-import { AdminCostPill } from "../app/admin/admin-cost-view";
+import { AdminCostPill, adminCostMetricSummary } from "../app/admin/admin-cost-view";
 import { CostEvidence } from "../app/admin/cost-evidence";
 import { werewolfCostSummary, werewolfHouseCutsSummary, werewolfTrailerSummary } from "../app/admin/werewolf/workspace";
 
@@ -53,11 +53,23 @@ test("AdminCostPill combines actual and estimated spend instead of dropping esti
   const pureEstimated = pillHtml({ callCount: 10, actualCostMicrousd: 0, estimatedCostMicrousd: 43_200, state: "estimated" });
   expect(pureEstimated).toContain("~$0.0432");
 
-  const free = pillHtml({ callCount: 2, unpricedCallCount: 0, actualCostMicrousd: 0, estimatedCostMicrousd: 0, state: "unavailable" });
+  const free = pillHtml({ callCount: 2, unpricedCallCount: 0, actualCostMicrousd: 0, estimatedCostMicrousd: 0, costSourceCounts: { provider_actual: 2 }, state: "unavailable" });
   expect(free).toContain("$0.00");
+  expect(free).toContain("zero billed or estimated cost");
 
-  const unpriced = pillHtml({ callCount: 2, unpricedCallCount: 2, actualCostMicrousd: 0, estimatedCostMicrousd: 0, state: "unavailable" });
+  const mixedFreeAndUnpriced = pillHtml({ callCount: 2, unpricedCallCount: 1, actualCostMicrousd: 0, estimatedCostMicrousd: 0, costSourceCounts: { provider_actual: 1, unavailable: 1 }, state: "unavailable" });
+  expect(mixedFreeAndUnpriced).toContain("$0.00");
+  expect(mixedFreeAndUnpriced).toContain("lack pricing");
+
+  const unpriced = pillHtml({ callCount: 2, unpricedCallCount: 2, actualCostMicrousd: 0, estimatedCostMicrousd: 0, costSourceCounts: { unavailable: 2 }, state: "unavailable" });
   expect(unpriced).toContain("Cost unavailable");
+
+  expect(adminCostMetricSummary({ ...empty, callCount: 2, unpricedCallCount: 2, costSourceCounts: { unavailable: 2 } }))
+    .toEqual({ totalValue: "Unavailable", totalSub: "2 unpriced calls", actualValue: "Not reported", actualSub: "none reported" });
+  expect(adminCostMetricSummary({ ...empty, callCount: 1, unpricedCallCount: 0, costSourceCounts: { provider_actual: 1 } }))
+    .toEqual({ totalValue: "$0.00", totalSub: "actual/reconciled", actualValue: "$0.00", actualSub: "actual/reconciled" });
+  expect(adminCostMetricSummary({ ...empty, callCount: 2, unpricedCallCount: 1, costSourceCounts: { provider_actual: 1, unavailable: 1 } }))
+    .toEqual({ totalValue: "$0.00", totalSub: "actual/reconciled · 1 unpriced", actualValue: "$0.00", actualSub: "actual/reconciled" });
 });
 
 test("Werewolf list cost, house cuts, and trailer summaries combine actual + estimated and report status", () => {
@@ -70,6 +82,24 @@ test("Werewolf list cost, house cuts, and trailer summaries combine actual + est
   expect(combined.calls).toBe("269 calls · 2 visual");
   expect(combined.detail).toContain("$0.0156 actual + ~$0.0913 est");
   expect(combined.detail).toContain("$0.0400 visuals");
+
+  const mixedVisuals = werewolfCostSummary(null, { knownCostMicrousd: 40_000, attemptCount: 2, unpricedAttempts: 1 });
+  expect(mixedVisuals).toMatchObject({ label: "Known visual cost", value: "$0.0400", tone: "active" });
+  expect(mixedVisuals.detail).toContain("1 unpriced");
+
+  const partialGameplay = werewolfCostSummary(
+    { ...summaryBase, callCount: 3, unpricedCallCount: 1, estimatedCostMicrousd: 500, costSourceCounts: { static_estimate: 2, unavailable: 1 } },
+    null,
+  );
+  expect(partialGameplay).toMatchObject({ label: "Known cost", value: "~$0.0005", tone: "active" });
+  expect(partialGameplay.detail).toContain("1 unpriced");
+
+  const freeVisualUnpricedGameplay = werewolfCostSummary(
+    { ...summaryBase, callCount: 2, unpricedCallCount: 2, costSourceCounts: { unavailable: 2 } },
+    { knownCostMicrousd: 0, attemptCount: 1, unpricedAttempts: 0 },
+  );
+  expect(freeVisualUnpricedGameplay).toMatchObject({ label: "Known cost", value: "$0.0000", tone: "active" });
+  expect(freeVisualUnpricedGameplay.detail).toContain("2 unpriced");
 
   expect(werewolfHouseCutsSummary({ ready: 2, failed: 0, pending: 0, missing: 0, total: 2, audiences: { mystery: "ready", omniscient: "ready" } }))
     .toEqual({ label: "Cuts ready", detail: "2/2", tone: "ready" });

@@ -27,7 +27,7 @@ a.costCard:hover { border-color: rgb(255 255 255 / .34); background: rgb(255 255
 .mediaColumn { display: grid; gap: 8px; }
 .statusLinks { display: flex; flex-wrap: wrap; gap: 8px; }
 .statusLink { display: grid; gap: 2px; min-height: 44px; align-content: center; border: 1px solid rgb(255 255 255 / .16); border-radius: 8px; padding: 7px 11px; background: rgb(255 255 255 / .03); font-size: .78rem; line-height: 1.25; text-decoration: none; color: inherit; transition: border-color .15s, background .15s; }
-.statusLink:hover { border-color: rgb(255 255 255 / .36); background: rgb(255 255 255 / .07); }
+a.statusLink:hover { border-color: rgb(255 255 255 / .36); background: rgb(255 255 255 / .07); }
 .statusLink strong { font-weight: 600; }
 .statusLink span { font-size: .72rem; opacity: .75; }
 .statusLink[data-tone="ready"] { border-color: rgb(16 185 129 / .38); background: rgb(6 78 59 / .22); color: #a7f3d0; }

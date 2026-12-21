@@ -80,6 +80,8 @@ export function createWerewolfAdminRoutes(db: DrizzleDB) {
           .orderBy(desc(schema.games.createdAt), desc(schema.games.id))
           .limit(100);
     const ids = games.map(g => g.id);
+    const permissions = c.get("userPermissions") ?? [];
+    const canReadTrailer = permissions.includes("view_admin") || permissions.includes("manage_roles");
     const waitingIds = games.filter(g => g.status === "waiting").map(g => g.id);
     const [[costs, jobs, watchStats], seats, houseCutRows, trailerRows, productionCostRows] = await Promise.all([
       loadPayloads(Promise.all([
@@ -97,7 +99,7 @@ export function createWerewolfAdminRoutes(db: DrizzleDB) {
             status: schema.houseCutJobs.status,
           }).from(schema.houseCutJobs).where(inArray(schema.houseCutJobs.gameId, ids))
         : Promise.resolve([]),
-      ids.length
+      ids.length && canReadTrailer
         ? db.select({
             gameId: schema.gamePostgameMedia.gameId,
             status: schema.gamePostgameMedia.status,
@@ -158,7 +160,7 @@ export function createWerewolfAdminRoutes(db: DrizzleDB) {
         return { ready, failed, pending, missing, total: 2, audiences: { mystery, omniscient } };
       })() : null;
       const trailerRow = trailerByGameId.get(game.id);
-      const trailer = game.status === "completed" ? {
+      const trailer = canReadTrailer && game.status === "completed" ? {
         status: trailerRow?.status ?? "not_requested",
         hasReady: Boolean(trailerRow?.currentReadyRenderVersion),
         renderVersion: trailerRow?.renderVersion ?? null,
