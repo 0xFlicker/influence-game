@@ -42,6 +42,7 @@ import { getGameWatchStatsMap } from "../services/watch-tracking.js";
 import { getAdminGameCostDetail } from "../services/admin-game-cost-detail.js";
 import { readProducerDecisionRepairLedger } from "../services/decision-repair-ledger.js";
 import { isProviderSuspendedGame } from "../services/game-resume.js";
+import { backfillMissingHouseCuts } from "../services/house-cut-queue.js";
 import {
   getPostgameHighlightsDiagnostics,
   type PostgameHighlightsReadStatus,
@@ -1030,6 +1031,32 @@ export function createAdminRoutes(
     requirePostgameMediaManagement,
     requestPostgameMediaAction("rerender"),
   );
+
+  app.post("/api/admin/house-cuts/backfill", requirePostgameMediaManagement, async (c) => {
+    const body = await parseJsonBody(c, "POST /api/admin/house-cuts/backfill");
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return c.json({ error: "Expected a JSON object body" }, 400);
+    }
+    if (body.preview !== undefined && typeof body.preview !== "boolean") {
+      return c.json({ error: "preview must be a boolean" }, 400);
+    }
+    if (
+      body.limit !== undefined
+      && (typeof body.limit !== "number" || !Number.isSafeInteger(body.limit) || body.limit < 1 || body.limit > 50)
+    ) {
+      return c.json({ error: "limit must be an integer between 1 and 50" }, 400);
+    }
+    const rawKind = body.gameKind;
+    if (rawKind !== undefined && rawKind !== "influence" && rawKind !== "werewolf") {
+      return c.json({ error: "gameKind must be 'influence' or 'werewolf'" }, 400);
+    }
+    const result = await backfillMissingHouseCuts(db, {
+      limit: body.limit,
+      gameKind: rawKind,
+      preview: body.preview === true,
+    });
+    return c.json(result, result.queued && result.gameIds.length > 0 ? 202 : 200);
+  });
 
   app.post("/api/admin/games/:idOrSlug/costs/backfill", async (c) => {
     const userPermissions = c.get("userPermissions") ?? [];

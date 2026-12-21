@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { Nav } from "@/components/nav";
-import { HomepageHero } from "@/components/home/homepage-hero";
+import { HomepageHero, type HomepageUpdateCard } from "@/components/home/homepage-hero";
+import { getServerHomepageScenes } from "@/lib/server-api";
 import {
   buildSitePageMetadata,
   HOUSE_SITE_DESCRIPTION,
@@ -14,20 +15,25 @@ export const metadata: Metadata = buildSitePageMetadata({
   path: "/",
 });
 
-export default function HomePage() {
-  const latest = getAllPosts()[0];
-  const latestUpdate = latest
-    ? {
-        title: latest.title,
-        date: latest.date,
-        href: `/updates/${latest.slug}`,
-      }
-    : null;
+export default async function HomePage() {
+  const [initialScenes, allPosts] = await Promise.all([
+    getServerHomepageScenes(),
+    Promise.resolve(getAllPosts()),
+  ]);
+
+  const recentUpdates: HomepageUpdateCard[] = allPosts.slice(0, 3).map((post) => ({
+    slug: post.slug,
+    title: post.title,
+    date: post.date,
+    href: `/updates/${post.slug}`,
+    ...(post.image ? { image: post.image } : {}),
+    ...(post.imageAlt ? { imageAlt: post.imageAlt } : {}),
+  }));
 
   return (
     <div className="influence-page flex flex-col">
       <Nav />
-      <HomepageHero latestUpdate={latestUpdate} />
+      <HomepageHero initialScenes={initialScenes} recentUpdates={recentUpdates} />
     </div>
   );
 }

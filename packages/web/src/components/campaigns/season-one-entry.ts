@@ -51,7 +51,6 @@ export function extractCreationDraftSummary(
   const name = typeof current.name === "string" ? current.name.trim() : "";
   const personality = typeof current.personality === "string" ? current.personality.trim() : "";
   const backstory = typeof current.backstory === "string" ? current.backstory.trim() : "";
-  const input = typeof draft.conversation?.input === "string" ? draft.conversation.input.trim() : "";
   const firstUserEntry = Array.isArray(draft.conversation?.messages)
     ? draft.conversation.messages.find(
         (m) =>
@@ -75,10 +74,10 @@ export function extractCreationDraftSummary(
     : "";
   const hasArtwork =
     typeof current.fullBodyReferenceUrl === "string" && current.fullBodyReferenceUrl.trim().length > 0;
-  const hasContent = Boolean(name || personality || backstory || input || firstUserMsg || hasArtwork);
+  const hasContent = Boolean(name || personality || backstory || firstUserMsg || hasArtwork);
   if (!hasContent) return null;
   const preview = trimPreview(
-    personality || backstory || firstUserMsg || input,
+    personality || backstory || firstUserMsg,
   );
   return {
     name: name || "Untitled contestant",
@@ -86,6 +85,30 @@ export function extractCreationDraftSummary(
     scope,
     savedAt: typeof draft.savedAt === "string" ? draft.savedAt : "",
   };
+}
+
+export async function findLatestRemoteCreationDraft(
+  drafts: ReadonlyArray<{ scope?: unknown; updatedAt?: unknown }>,
+  fetchDetail: (scope: string) => Promise<{ version: string; document: unknown } | null>,
+): Promise<ExistingCreationDraftSummary | null> {
+  const creationDrafts = drafts
+    .filter(
+      (item): item is { scope: string; updatedAt?: unknown } =>
+        typeof item?.scope === "string" && item.scope.startsWith("create"),
+    )
+    .sort(
+      (a, b) =>
+        Date.parse(typeof b.updatedAt === "string" ? b.updatedAt : "0") -
+        Date.parse(typeof a.updatedAt === "string" ? a.updatedAt : "0"),
+    );
+
+  for (const item of creationDrafts) {
+    const detail = await fetchDetail(item.scope);
+    if (!detail) continue;
+    const summary = extractCreationDraftSummary(detail.document, item.scope);
+    if (summary) return summary;
+  }
+  return null;
 }
 
 export function readExistingCreationDraftSummary(

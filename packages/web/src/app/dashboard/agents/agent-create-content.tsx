@@ -50,6 +50,92 @@ export function AgentCreateRulesLink({
   );
 }
 
+type NavigationHistoryEntryLike = { url?: string | null };
+type NavigationApiLike = {
+  canGoBack?: boolean;
+  currentEntry?: { index?: number } | null;
+  entries?: () => NavigationHistoryEntryLike[];
+};
+
+export function canNavigateBackInApp(
+  env: {
+    navigation?: NavigationApiLike | null;
+    historyState?: unknown;
+    historyLength?: number;
+    referrer?: string;
+    initialLoadUrl?: string;
+    currentHref?: string;
+    origin?: string;
+  } = typeof window !== "undefined"
+    ? {
+        navigation:
+          (window as unknown as { navigation?: NavigationApiLike }).navigation ??
+          null,
+        historyState: window.history.state,
+        historyLength: window.history.length,
+        referrer: typeof document !== "undefined" ? document.referrer : "",
+        initialLoadUrl:
+          typeof performance !== "undefined" &&
+          typeof performance.getEntriesByType === "function"
+            ? ((
+                performance.getEntriesByType("navigation")[0] as
+                  | { name?: string }
+                  | undefined
+              )?.name ?? "")
+            : "",
+        currentHref: window.location.href,
+        origin: window.location.origin,
+      }
+    : {},
+): boolean {
+  const origin = env.origin;
+  const nav = env.navigation;
+  if (
+    nav &&
+    typeof nav.entries === "function" &&
+    typeof nav.currentEntry?.index === "number"
+  ) {
+    const prevIdx = nav.currentEntry.index - 1;
+    if (prevIdx < 0) return false;
+    const prevUrl = nav.entries()[prevIdx]?.url;
+    if (prevUrl && origin) {
+      try {
+        return new URL(prevUrl).origin === origin;
+      } catch {
+        return false;
+      }
+    }
+    return Boolean(nav.canGoBack);
+  }
+
+  const state = env.historyState as { idx?: unknown } | null | undefined;
+  if (typeof state?.idx === "number" && state.idx > 0) return true;
+
+  if ((env.historyLength ?? 0) <= 1) return false;
+
+  if (env.referrer && origin) {
+    try {
+      if (new URL(env.referrer).origin === origin) return true;
+    } catch {
+      // Ignore malformed referrer URLs.
+    }
+  }
+
+  if (env.initialLoadUrl && env.currentHref && origin) {
+    try {
+      const initial = new URL(env.initialLoadUrl);
+      const current = new URL(env.currentHref);
+      if (initial.origin === origin && initial.pathname !== current.pathname) {
+        return true;
+      }
+    } catch {
+      // Ignore malformed URLs.
+    }
+  }
+
+  return false;
+}
+
 export function AgentCreateContent({
   flow = "manage",
   gameId,
@@ -229,9 +315,13 @@ export function AgentCreateContent({
           draftScope ?? `create:${flow}:${gameId ?? seasonId ?? "none"}`
         }
         onSubmit={handleCreate}
-        onCancel={() =>
-          router.replace(authenticated ? context.cancelPath : "/games")
-        }
+        onCancel={() => {
+          if (canNavigateBackInApp()) {
+            router.back();
+            return;
+          }
+          router.replace(authenticated ? context.cancelPath : "/games");
+        }}
         submitLabel={context.submitLabel}
       />
     </div>

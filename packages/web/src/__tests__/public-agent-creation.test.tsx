@@ -737,3 +737,475 @@ test("signed-in mixed bring_to_life turn passes fresh name, archetype, and perfo
     visualDesign: "Pastel lavender-blue bob in a tailored jacket.",
   });
 });
+
+test("streamlined Guided creation surfaces 401 expired-session error inline above composer, ignores unsent-only drafts, and exposes Discard", async () => {
+  const baseFetch = globalThis.fetch;
+  let draftWrites = 0;
+  let draftDeletes = 0;
+  let sessionExpired = true;
+  globalThis.fetch = Object.assign(
+    async (input: string | URL | Request, init?: RequestInit) => {
+      const path = String(input);
+      if (path.includes("/agent-profiles/drafts/") && init?.method === "PUT") {
+        draftWrites += 1;
+        return Response.json({ version: "v1" });
+      }
+      if (path.includes("/agent-profiles/drafts/") && init?.method === "DELETE") {
+        draftDeletes += 1;
+        return new Response(null, { status: 204 });
+      }
+      if (path.endsWith("/creation-turn") && init?.method === "POST") {
+        if (sessionExpired) {
+          return Response.json({ error: "Session expired" }, { status: 401 });
+        }
+        return Response.json({
+          action: "update_character",
+          reply: "Meet Owlsworth.",
+          updatedFields: ["name", "personality"],
+          profile: {
+            name: "Owlsworth",
+            personaKey: "diplomat",
+            gender: "non-binary",
+            personality: "Quiet observer.",
+            backstory: "Perches in corners.",
+            strategyStyle: "Trade whispers.",
+            werewolfStrategyStyle: "Listen first.",
+            performanceInstructions: "Soft cadence.",
+            visualDesign: "Brass-feathered clockwork owl.",
+            introQuips: ["Hoot."],
+          },
+        });
+      }
+      return baseFetch(input, init);
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+
+  writeCampaignIdea("expired-sso-test", {
+    text: "A brass-feathered clockwork owl.",
+    autoStart: true,
+  });
+
+  const view = mount("expired-sso-test", { initialAuthenticated: true });
+  // Expired SSO 401 must surface visibly inside the composer dock (not trapped in hidden editorFooter)
+  const alert = await view.findByRole("alert");
+  expect(alert.textContent).toContain("Sign in to continue.");
+  expect(alert.closest("footer[aria-label='Editor actions']")).toBeNull();
+  expect(view.getAllByRole("alert")).toHaveLength(1);
+  // Clicking Sign in invokes account re-auth
+  fireEvent.click(view.getByRole("button", { name: "Sign in" }));
+  expect(signupCalls).toBe(1);
+  // Restored unsent prompt alone must NOT persist a zero-generation draft
+  expect((view.getByLabelText("Message the character assistant") as HTMLTextAreaElement).value).toBe(
+    "A brass-feathered clockwork owl.",
+  );
+  await new Promise((resolve) => setTimeout(resolve, 550));
+  expect(draftWrites).toBe(0);
+
+  // Once signed back in and a real character generates, Discard appears in the streamlined header and clears the draft
+  sessionExpired = false;
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  await waitFor(() =>
+    expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Owlsworth"),
+  );
+  const discardHeaderBtn = view.getByRole("button", { name: "Discard" });
+  fireEvent.click(discardHeaderBtn);
+  const dialog = view.getByRole("dialog", { name: "Discard draft?" });
+  const confirmBtn = Array.from(dialog.querySelectorAll("button")).find(
+    (btn) => btn.textContent?.trim() === "Discard",
+  )!;
+  await act(async () => fireEvent.click(confirmBtn));
+  await waitFor(() => expect(draftDeletes).toBe(1));
+});
+
+test("discarding while a signed-in bring_to_life turn is in flight prevents stale visual generation (F-001)", async () => {
+  const baseFetch = globalThis.fetch;
+  let resolveBringToLife!: (res: Response) => void;
+  const bringToLifePromise = new Promise<Response>((resolve) => {
+    resolveBringToLife = resolve;
+  });
+  let visualReferenceCalls = 0;
+  let turnCount = 0;
+
+  globalThis.fetch = Object.assign(
+    async (input: string | URL | Request, init?: RequestInit) => {
+      const path = String(input);
+      if (path.includes("/agent-profiles/drafts/") && init?.method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
+      if (path.endsWith("/visual-reference") && init?.method === "POST") {
+        visualReferenceCalls += 1;
+        return Response.json({ requestId: "should-never-run" });
+      }
+      if (path.endsWith("/creation-turn") && init?.method === "POST") {
+        turnCount += 1;
+        if (turnCount === 1) {
+          return Response.json({
+            action: "update_character",
+            reply: "Meet Mira Vale.",
+            updatedFields: ["name", "personality"],
+            profile: {
+              name: "Mira Vale",
+              personaKey: "diplomat",
+              gender: "female",
+              personality: "Calm and measured.",
+              backstory: "Former envoy.",
+              strategyStyle: "Build consensus.",
+              werewolfStrategyStyle: "Read hesitations.",
+              performanceInstructions: "Steady poise.",
+              visualDesign: "Tailored obsidian blazer.",
+              introQuips: ["Hello."],
+            },
+          });
+        }
+        return bringToLifePromise;
+      }
+      return baseFetch(input, init);
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+
+  const view = mount(undefined, { initialAuthenticated: true });
+  await waitFor(() =>
+    expect(view.getByLabelText("Message the character assistant").hasAttribute("disabled")).toBe(false),
+  );
+  // Turn 1: create a character so Discard appears in streamlined header
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "Calm diplomat" },
+  });
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  await waitFor(() =>
+    expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Vale"),
+  );
+
+  // Turn 2: start a deferred bring_to_life turn, then Discard before it resolves
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "Bring her to life now" },
+  });
+  fireEvent.click(view.getByRole("button", { name: "Send" }));
+  await waitFor(() => expect(turnCount).toBe(2));
+
+  fireEvent.click(view.getByRole("button", { name: "Discard" }));
+  const dialog = view.getByRole("dialog", { name: "Discard draft?" });
+  const confirmBtn = Array.from(dialog.querySelectorAll("button")).find(
+    (btn) => btn.textContent?.trim() === "Discard",
+  )!;
+  await act(async () => fireEvent.click(confirmBtn));
+
+  // Late bring_to_life response resolves after Discard — must NOT start image generation
+  await act(async () => {
+    resolveBringToLife(
+      Response.json({
+        action: "bring_to_life",
+        reply: "Stepping onto the stage.",
+        updatedFields: ["visualDesign"],
+        profile: {
+          name: "Mira Vale",
+          personaKey: "diplomat",
+          gender: "female",
+          personality: "Calm and measured.",
+          backstory: "Former envoy.",
+          strategyStyle: "Build consensus.",
+          werewolfStrategyStyle: "Read hesitations.",
+          performanceInstructions: "Steady poise.",
+          visualDesign: "Tailored obsidian blazer with gold lapels.",
+          introQuips: ["Hello."],
+        },
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+
+  expect(visualReferenceCalls).toBe(0);
+});
+
+test("discarding during a direct Bring to Life visual prepass prevents stale visual-reference creation (F-001)", async () => {
+  const baseFetch = globalThis.fetch;
+  let resolvePrepass!: (res: Response) => void;
+  const prepassPromise = new Promise<Response>((resolve) => {
+    resolvePrepass = resolve;
+  });
+  let visualReferenceCalls = 0;
+
+  globalThis.fetch = Object.assign(
+    async (input: string | URL | Request, init?: RequestInit) => {
+      const path = String(input);
+      if (path.includes("/agent-profiles/drafts/") && init?.method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
+      if (path.endsWith("/visual-design") && init?.method === "POST") {
+        return prepassPromise;
+      }
+      if (path.endsWith("/visual-reference") && init?.method === "POST") {
+        visualReferenceCalls += 1;
+        return Response.json({ requestId: "should-never-run" });
+      }
+      if (path.endsWith("/creation-turn") && init?.method === "POST") {
+        return Response.json({
+          action: "update_character",
+          reply: "Meet Mira Vale.",
+          updatedFields: ["name", "personality"],
+          profile: {
+            name: "Mira Vale",
+            personaKey: "diplomat",
+            gender: "female",
+            personality: "Calm and measured.",
+            backstory: "Former envoy.",
+            strategyStyle: "Build consensus.",
+            werewolfStrategyStyle: "Read hesitations.",
+            performanceInstructions: "Steady poise.",
+            visualDesign: "Tailored obsidian blazer.",
+            introQuips: ["Hello."],
+          },
+        });
+      }
+      return baseFetch(input, init);
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+
+  const view = mount(undefined, { initialAuthenticated: true });
+  await waitFor(() =>
+    expect(view.getByLabelText("Message the character assistant").hasAttribute("disabled")).toBe(false),
+  );
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "Calm diplomat" },
+  });
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  await waitFor(() =>
+    expect(view.getByRole("button", { name: "Bring Mira Vale to life" })).toBeTruthy(),
+  );
+
+  // Trigger direct empty-composer Bring to Life visual prepass, then Discard before it resolves
+  fireEvent.click(view.getByRole("button", { name: "Bring Mira Vale to life" }));
+  fireEvent.click(view.getByRole("button", { name: "Discard" }));
+  const dialog = view.getByRole("dialog", { name: "Discard draft?" });
+  const confirmBtn = Array.from(dialog.querySelectorAll("button")).find(
+    (btn) => btn.textContent?.trim() === "Discard",
+  )!;
+  await act(async () => fireEvent.click(confirmBtn));
+
+  await act(async () => {
+    resolvePrepass(Response.json({ visualDesign: "Late obsidian visual brief" }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+
+  expect(visualReferenceCalls).toBe(0);
+});
+
+test("failed Discard during an in-flight creation turn restores the composer so the user can send again (F-009)", async () => {
+  const baseFetch = globalThis.fetch;
+  let resolveTurn2!: (res: Response) => void;
+  const turn2Promise = new Promise<Response>((resolve) => {
+    resolveTurn2 = resolve;
+  });
+  let turnCalls = 0;
+
+  globalThis.fetch = Object.assign(
+    async (input: string | URL | Request, init?: RequestInit) => {
+      const path = String(input);
+      if (path.includes("/agent-profiles/drafts/") && init?.method === "DELETE") {
+        return Response.json({ error: "Temporary failure" }, { status: 503 });
+      }
+      if (path.endsWith("/creation-turn") && init?.method === "POST") {
+        turnCalls += 1;
+        if (turnCalls === 2) return turn2Promise;
+        return Response.json({
+          action: "update_character",
+          reply: turnCalls === 1 ? "Meet Mira Vale." : "Updated Mira Vale.",
+          updatedFields: ["name", "personality"],
+          profile: {
+            name: turnCalls === 1 ? "Mira Vale" : "Mira Sterling",
+            personaKey: "diplomat",
+            gender: "female",
+            personality: "Calm and measured.",
+            backstory: "Former envoy.",
+            strategyStyle: "Build consensus.",
+            werewolfStrategyStyle: "Read hesitations.",
+            performanceInstructions: "Steady poise.",
+            visualDesign: "Tailored obsidian blazer.",
+            introQuips: ["Hello."],
+          },
+        });
+      }
+      return baseFetch(input, init);
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+
+  const view = mount(undefined, { initialAuthenticated: true });
+  await waitFor(() =>
+    expect(view.getByLabelText("Message the character assistant").hasAttribute("disabled")).toBe(false),
+  );
+  // Turn 1 establishes a draft
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "Calm diplomat" },
+  });
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  await waitFor(() =>
+    expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Vale"),
+  );
+
+  // Turn 2 stays pending while user attempts Discard whose remote DELETE fails (503)
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "Make her colder" },
+  });
+  fireEvent.click(view.getByRole("button", { name: "Send" }));
+  await waitFor(() => expect(turnCalls).toBe(2));
+
+  fireEvent.click(view.getByRole("button", { name: "Discard" }));
+  const dialog = view.getByRole("dialog", { name: "Discard draft?" });
+  const confirmBtn = Array.from(dialog.querySelectorAll("button")).find(
+    (btn) => btn.textContent?.trim() === "Discard",
+  )!;
+  await act(async () => fireEvent.click(confirmBtn));
+  // F-010: Modal closes immediately, inline error appears, and composer is enabled BEFORE Turn 2 settles
+  await waitFor(() => expect(view.queryByRole("dialog", { name: "Discard draft?" })).toBeNull());
+  expect(view.getByRole("alert").textContent).toContain("Couldn’t discard draft.");
+  const composer = view.getByLabelText("Message the character assistant") as HTMLTextAreaElement;
+  expect(composer.disabled).toBe(false);
+  // F-011: Submitted prompt from the invalidated turn is preserved in the composer
+  expect(composer.value).toBe("Make her colder");
+
+  // User can immediately submit Turn 3 while stale Turn 2 is STILL unresolved
+  fireEvent.input(composer, { target: { value: "Rename her Mira Sterling" } });
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  await waitFor(() =>
+    expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Sterling"),
+  );
+
+  // Resolving stale Turn 2 afterward must NOT overwrite Mira Sterling or break composer state
+  await act(async () => {
+    resolveTurn2(
+      Response.json({
+        action: "update_character",
+        reply: "Stale reply.",
+        updatedFields: ["name"],
+        profile: {
+          name: "Stale Name",
+          personaKey: "diplomat",
+          gender: "female",
+          personality: "Stale.",
+          backstory: "",
+          strategyStyle: "",
+          werewolfStrategyStyle: "",
+          performanceInstructions: "",
+          visualDesign: "",
+          introQuips: [],
+        },
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+  expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Sterling");
+  expect((view.getByLabelText("Message the character assistant") as HTMLTextAreaElement).disabled).toBe(false);
+});
+
+test("invalidated visual turn after failed Discard does not commit stale chat messages or lose the prompt (F-012)", async () => {
+  const baseFetch = globalThis.fetch;
+  let resolveVisualRef!: (res: Response) => void;
+  const visualRefPromise = new Promise<Response>((resolve) => {
+    resolveVisualRef = resolve;
+  });
+  let resolveDelete!: (res: Response) => void;
+  const deletePromise = new Promise<Response>((resolve) => {
+    resolveDelete = resolve;
+  });
+  let turnCalls = 0;
+
+  globalThis.fetch = Object.assign(
+    async (input: string | URL | Request, init?: RequestInit) => {
+      const path = String(input);
+      if (path.includes("/agent-profiles/drafts/") && init?.method === "DELETE") {
+        return deletePromise;
+      }
+      if (path.endsWith("/visual-reference") && init?.method === "POST") {
+        return visualRefPromise;
+      }
+      if (path.endsWith("/creation-turn") && init?.method === "POST") {
+        turnCalls += 1;
+        if (turnCalls === 1) {
+          return Response.json({
+            action: "update_character",
+            reply: "Meet Mira Vale.",
+            updatedFields: ["name", "personality"],
+            profile: {
+              name: "Mira Vale",
+              personaKey: "diplomat",
+              gender: "female",
+              personality: "Calm and measured.",
+              backstory: "Former envoy.",
+              strategyStyle: "Build consensus.",
+              werewolfStrategyStyle: "Read hesitations.",
+              performanceInstructions: "Steady poise.",
+              visualDesign: "Tailored obsidian blazer.",
+              introQuips: ["Hello."],
+            },
+          });
+        }
+        return Response.json({
+          action: "revise_image",
+          reply: "STALE_VISUAL_REPLY",
+          updatedFields: ["visualDesign"],
+          profile: {
+            name: "Mira Vale",
+            personaKey: "diplomat",
+            gender: "female",
+            personality: "Calm and measured.",
+            backstory: "Former envoy.",
+            strategyStyle: "Build consensus.",
+            werewolfStrategyStyle: "Read hesitations.",
+            performanceInstructions: "Steady poise.",
+            visualDesign: "Emerald evening coat.",
+            introQuips: ["Hello."],
+          },
+        });
+      }
+      return baseFetch(input, init);
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+
+  const view = mount(undefined, { initialAuthenticated: true });
+  await waitFor(() =>
+    expect(view.getByLabelText("Message the character assistant").hasAttribute("disabled")).toBe(false),
+  );
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "Calm diplomat" },
+  });
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  await waitFor(() =>
+    expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Vale"),
+  );
+
+  // Start bring_to_life turn whose visual-reference POST hangs
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "Put her in an emerald coat" },
+  });
+  fireEvent.click(view.getByRole("button", { name: "Send" }));
+  await waitFor(() => expect(turnCalls).toBe(2));
+
+  // Trigger Discard (bumps generationEpoch while DELETE is pending)
+  fireEvent.click(view.getByRole("button", { name: "Discard" }));
+  const dialog = view.getByRole("dialog", { name: "Discard draft?" });
+  const confirmBtn = Array.from(dialog.querySelectorAll("button")).find(
+    (btn) => btn.textContent?.trim() === "Discard",
+  )!;
+  fireEvent.click(confirmBtn);
+
+  // Visual request settles BEFORE DELETE fails — must NOT commit STALE_VISUAL_REPLY and must preserve prompt
+  await act(async () => {
+    resolveVisualRef(Response.json({ requestId: "stale-ref-1" }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+  await act(async () => {
+    resolveDelete(Response.json({ error: "Delete failed" }, { status: 503 }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+
+  await waitFor(() => expect(view.queryByRole("dialog", { name: "Discard draft?" })).toBeNull());
+  expect(view.queryByText("STALE_VISUAL_REPLY")).toBeNull();
+  const composer = view.getByLabelText("Message the character assistant") as HTMLTextAreaElement;
+  expect(composer.disabled).toBe(false);
+  expect(composer.value).toBe("Put her in an emerald coat");
+});

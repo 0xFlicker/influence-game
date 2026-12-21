@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { analyticsMode } from "@/lib/analytics-policy";
 import { loadAnalyticsConsent, saveAnalyticsChoice, useAnalyticsConsent } from "@/lib/analytics-consent";
 
@@ -11,14 +11,54 @@ export function AnalyticsPreference({ banner = false }: { banner?: boolean }) {
   const customizeId = useId();
   const detailsId = useId();
   const [draft, setDraft] = useState<{ analytics: boolean; advertising: boolean } | null>(null);
+  const bannerRef = useRef<HTMLElement>(null);
   const analytics = draft?.analytics ?? consent.analytics;
   const advertising = !consent.gpc && (draft?.advertising ?? consent.advertising);
   useEffect(() => { void loadAnalyticsConsent(); }, []);
   const complete = consent.choice?.advertising !== undefined;
-  if (!consent.ready) return null;
-  const optOutRegion = analyticsMode(consent.country) === "opt-out";
+  const optOutRegion = consent.ready && analyticsMode(consent.country) === "opt-out";
   // Opt-out regions (US & Rest of World) use the footer Tracking preferences link instead of a bottom banner.
   const hidden = banner && !error && (complete || optOutRegion);
+  const bannerVisible = banner && consent.ready && !hidden;
+
+  useEffect(() => {
+    if (!banner || typeof document === "undefined") return;
+    const root = document.documentElement;
+    const clear = () => {
+      root.style.removeProperty("--consent-banner-height");
+    };
+    if (!bannerVisible) {
+      clear();
+      return;
+    }
+    const el = bannerRef.current;
+    if (!el) {
+      clear();
+      return;
+    }
+    const sync = () => {
+      const height = Math.ceil(el.getBoundingClientRect().height || el.offsetHeight || 0);
+      root.style.setProperty("--consent-banner-height", `${height}px`);
+    };
+    sync();
+    if (typeof ResizeObserver === "undefined") {
+      window.addEventListener("resize", sync);
+      return () => {
+        window.removeEventListener("resize", sync);
+        clear();
+      };
+    }
+    const observer = new ResizeObserver(sync);
+    observer.observe(el);
+    window.addEventListener("resize", sync);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", sync);
+      clear();
+    };
+  }, [banner, bannerVisible, customizeOpen, detailsOpen]);
+
+  if (!consent.ready) return null;
   const focus = "focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-primary";
   const primaryButton = `influence-button-primary min-h-11 rounded-lg px-3 py-2 text-xs sm:text-sm ${focus}`;
   const secondaryButton = `influence-button-secondary min-h-11 rounded-lg px-3 py-2 text-xs sm:text-sm ${focus}`;
@@ -32,7 +72,7 @@ export function AnalyticsPreference({ banner = false }: { banner?: boolean }) {
     if (saved) setDraft(null);
   };
   const showControls = !banner || customizeOpen;
-  return <section aria-label="Tracking preferences" data-analytics-private className={banner
+  return <section ref={banner ? bannerRef : undefined} aria-label="Tracking preferences" data-analytics-private className={banner
     ? "fixed bottom-0 left-0 right-0 z-50 max-h-[100dvh] overflow-y-auto border-t border-border-strong bg-surface-raised px-4 py-3 text-text-primary shadow-2xl"
     : "text-text-primary"}>
     <div className={`grid gap-x-8 gap-y-2 ${banner ? "lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center" : ""}`}>

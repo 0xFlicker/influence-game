@@ -42,6 +42,7 @@ import { MiniAppProvider } from "@/components/farcaster-miniapp-provider";
 import { FarcasterMiniAppAuthBootstrap } from "@/components/farcaster-miniapp-auth-bootstrap";
 import { HouseNextActionProvider } from "@/components/cta/house-next-action-provider";
 import { HouseNextActionDock } from "@/components/cta/house-next-action-ui";
+import { CreatorBarTransitionProvider } from "@/components/creator-bar-transition";
 
 const queryClient = new QueryClient();
 
@@ -267,9 +268,11 @@ function AuthExperience({ children }: { children: React.ReactNode }) {
               : undefined
           }
         >
-          <div className="contents">
-            {children}
-          </div>
+          <CreatorBarTransitionProvider>
+            <div className="contents">
+              {children}
+            </div>
+          </CreatorBarTransitionProvider>
           <HouseNextActionDock />
           <InviteCodeModal />
           {(promptDecision === "identity-required"

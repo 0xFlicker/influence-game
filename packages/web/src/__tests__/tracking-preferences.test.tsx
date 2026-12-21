@@ -30,6 +30,8 @@ test("purpose controls, disclosure, footer access, and advertising-only retentio
     expect(attribution.getStoredCampaignAttribution().firstTouch).toBeNull();
     const view = render(<><AnalyticsPreference banner /><SiteFooter /></>);
     expect(view.getByText(/essential cookies to run The House/i)).toBeTruthy();
+    // Banner publishes its measured height on :root while visible so bottom-docked layouts push above it.
+    expect(document.documentElement.style.getPropertyValue("--consent-banner-height")).toMatch(/^\d+px$/);
     // Customize panel reveals the two independent checkboxes on opt-in banners.
     expect(view.queryAllByRole("checkbox")).toHaveLength(0);
     const customize = view.getByRole("button", { name: "Customize" });
@@ -46,6 +48,7 @@ test("purpose controls, disclosure, footer access, and advertising-only retentio
     fireEvent.click(details);
     fireEvent.click(view.getByRole("checkbox", { name: "Advertising measurement" }));
     fireEvent.click(view.getByRole("button", { name: "Save choices" }));
+    expect(document.documentElement.style.getPropertyValue("--consent-banner-height")).toBe("");
     expect(consent.getAnalyticsConsent()).toMatchObject({ analytics: false, advertising: true, cookieless: false });
     // Even after navigating away to a clean URL, accepting promotes the buffered landing touch.
     attribution.retainCampaignTouch("");
