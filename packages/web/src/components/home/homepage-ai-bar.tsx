@@ -29,6 +29,7 @@ import {
 import { InfluenceAuthContext } from "@/hooks/use-auth";
 import { apiFetch } from "@/lib/api";
 import { useRuntimeConfig } from "@/lib/runtime-config";
+import { useCreatorBarTransition } from "@/components/creator-bar-transition";
 import styles from "./homepage.module.css";
 
 const SPARK_COUNT = 6;
@@ -53,6 +54,7 @@ export function HomepageAiBar({
   onTransitionCancel?: () => void;
 }) {
   const router = useRouter();
+  const { startHandoff, cancelHandoff, isSourceHidden } = useCreatorBarTransition();
   const auth = useContext(InfluenceAuthContext);
   const authReady = auth ? auth.ready : true;
   const authenticated = auth ? auth.authenticated : false;
@@ -84,6 +86,7 @@ export function HomepageAiBar({
   const mountedRef = useRef(true);
   const transitionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const shellRef = useRef<HTMLDivElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
   const ideasTriggerRef = useRef<HTMLButtonElement>(null);
   const firstIdeaOptionRef = useRef<HTMLButtonElement>(null);
@@ -198,13 +201,13 @@ export function HomepageAiBar({
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
-    if (!idea) {
+    if (busy || !idea) {
       el.style.height = "";
       return;
     }
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
-  }, [idea]);
+  }, [busy, idea]);
 
   const ownerMatchedRemoteDraft =
     authenticated && accountId && remoteDraft?.ownerId === accountId
@@ -216,22 +219,30 @@ export function HomepageAiBar({
     async (submittedText: string, proof?: string) => {
       if (inFlight.current || !mountedRef.current) return;
       inFlight.current = true;
+      if (textareaRef.current) {
+        textareaRef.current.style.height = "";
+      }
+      const handoffStarted = startHandoff(shellRef.current, {
+        placeholder: "Opening…",
+        targetPlaceholder: "Generating…",
+      });
       setBusy(true);
       setPendingIdea(null);
       setIdeasOpen(false);
       setError("");
       onTransitionStart?.();
       try {
-        if (onTransitionStart && !prefersReducedMotion()) {
+        if ((handoffStarted || onTransitionStart) && !prefersReducedMotion()) {
           await new Promise<void>((resolve) => {
             transitionTimerRef.current = setTimeout(() => {
               transitionTimerRef.current = null;
               resolve();
-            }, 180);
+            }, handoffStarted ? 140 : 180);
           });
         }
         if (!mountedRef.current) {
           inFlight.current = false;
+          cancelHandoff();
           return;
         }
         const id = crypto.randomUUID();
@@ -246,10 +257,12 @@ export function HomepageAiBar({
         }
         if (!mountedRef.current) {
           inFlight.current = false;
+          cancelHandoff();
           return;
         }
         router.push(`/agents/create?idea=${encodeURIComponent(id)}`);
       } catch (cause) {
+        cancelHandoff();
         if (!mountedRef.current) return;
         onTransitionCancel?.();
         setError(cause instanceof Error ? cause.message : "Could not open creator.");
@@ -257,7 +270,7 @@ export function HomepageAiBar({
         setBusy(false);
       }
     },
-    [onTransitionCancel, onTransitionStart, router],
+    [cancelHandoff, onTransitionCancel, onTransitionStart, router, startHandoff],
   );
 
   useEffect(() => {
@@ -404,7 +417,12 @@ export function HomepageAiBar({
             </div>
           )}
 
-          <div className={styles.aiDockShell} data-busy={locked || undefined}>
+          <div
+            ref={shellRef}
+            className={styles.aiDockShell}
+            data-busy={locked || undefined}
+            data-handoff-hidden={isSourceHidden || undefined}
+          >
             <button
               ref={ideasTriggerRef}
               type="button"

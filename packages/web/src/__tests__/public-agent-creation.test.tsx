@@ -737,3 +737,83 @@ test("signed-in mixed bring_to_life turn passes fresh name, archetype, and perfo
     visualDesign: "Pastel lavender-blue bob in a tailored jacket.",
   });
 });
+
+test("streamlined Guided creation surfaces 401 expired-session error inline above composer, ignores unsent-only drafts, and exposes Discard", async () => {
+  const baseFetch = globalThis.fetch;
+  let draftWrites = 0;
+  let draftDeletes = 0;
+  let sessionExpired = true;
+  globalThis.fetch = Object.assign(
+    async (input: string | URL | Request, init?: RequestInit) => {
+      const path = String(input);
+      if (path.includes("/agent-profiles/drafts/") && init?.method === "PUT") {
+        draftWrites += 1;
+        return Response.json({ version: "v1" });
+      }
+      if (path.includes("/agent-profiles/drafts/") && init?.method === "DELETE") {
+        draftDeletes += 1;
+        return new Response(null, { status: 204 });
+      }
+      if (path.endsWith("/creation-turn") && init?.method === "POST") {
+        if (sessionExpired) {
+          return Response.json({ error: "Session expired" }, { status: 401 });
+        }
+        return Response.json({
+          action: "update_character",
+          reply: "Meet Owlsworth.",
+          updatedFields: ["name", "personality"],
+          profile: {
+            name: "Owlsworth",
+            personaKey: "diplomat",
+            gender: "non-binary",
+            personality: "Quiet observer.",
+            backstory: "Perches in corners.",
+            strategyStyle: "Trade whispers.",
+            werewolfStrategyStyle: "Listen first.",
+            performanceInstructions: "Soft cadence.",
+            visualDesign: "Brass-feathered clockwork owl.",
+            introQuips: ["Hoot."],
+          },
+        });
+      }
+      return baseFetch(input, init);
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+
+  writeCampaignIdea("expired-sso-test", {
+    text: "A brass-feathered clockwork owl.",
+    autoStart: true,
+  });
+
+  const view = mount("expired-sso-test", { initialAuthenticated: true });
+  // Expired SSO 401 must surface visibly inside the composer dock (not trapped in hidden editorFooter)
+  const alert = await view.findByRole("alert");
+  expect(alert.textContent).toContain("Sign in to continue.");
+  expect(alert.closest("footer[aria-label='Editor actions']")).toBeNull();
+  expect(view.getAllByRole("alert")).toHaveLength(1);
+  // Clicking Sign in invokes account re-auth
+  fireEvent.click(view.getByRole("button", { name: "Sign in" }));
+  expect(signupCalls).toBe(1);
+  // Restored unsent prompt alone must NOT persist a zero-generation draft
+  expect((view.getByLabelText("Message the character assistant") as HTMLTextAreaElement).value).toBe(
+    "A brass-feathered clockwork owl.",
+  );
+  await new Promise((resolve) => setTimeout(resolve, 550));
+  expect(draftWrites).toBe(0);
+
+  // Once signed back in and a real character generates, Discard appears in the streamlined header and clears the draft
+  sessionExpired = false;
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  await waitFor(() =>
+    expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Owlsworth"),
+  );
+  const discardHeaderBtn = view.getByRole("button", { name: "Discard" });
+  fireEvent.click(discardHeaderBtn);
+  const dialog = view.getByRole("dialog", { name: "Discard draft?" });
+  const confirmBtn = Array.from(dialog.querySelectorAll("button")).find(
+    (btn) => btn.textContent?.trim() === "Discard",
+  )!;
+  await act(async () => fireEvent.click(confirmBtn));
+  await waitFor(() => expect(draftDeletes).toBe(1));
+});

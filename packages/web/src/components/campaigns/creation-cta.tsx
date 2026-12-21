@@ -16,6 +16,7 @@ import {
 import { InfluenceAuthContext } from "@/hooks/use-auth";
 import { apiFetch, listSeasons } from "@/lib/api";
 import { useRuntimeConfig } from "@/lib/runtime-config";
+import { useCreatorBarTransition } from "@/components/creator-bar-transition";
 import {
   existingCreationDraftHref,
   extractCreationDraftSummary,
@@ -61,6 +62,7 @@ export function CreationCta({
   onTransitionCancel?: () => void;
 }) {
   const router = useRouter();
+  const { startHandoff, cancelHandoff, isSourceHidden } = useCreatorBarTransition();
   const auth = useContext(InfluenceAuthContext);
   const authReady = auth ? auth.ready : true;
   const authenticated = auth ? auth.authenticated : false;
@@ -89,6 +91,7 @@ export function CreationCta({
     useState<ExistingCreationDraftSummary | null>(null);
   const inFlight = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const shellRef = useRef<HTMLDivElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
 
   const localDraft =
@@ -178,18 +181,18 @@ export function CreationCta({
     };
   }, [ideasOpen]);
 
-  // Keep dock textarea height synced smoothly to content while staying single-row when empty.
+  // Keep dock textarea height synced smoothly to content while staying single-row when empty or opening.
   useEffect(() => {
     if (!dock) return;
     const el = textareaRef.current;
     if (!el) return;
-    if (!idea) {
+    if (busy || !idea) {
       el.style.height = "";
       return;
     }
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
-  }, [dock, idea]);
+  }, [busy, dock, idea]);
 
   const existingDraft = localDraft ?? (authenticated ? remoteDraft : null);
 
@@ -197,15 +200,25 @@ export function CreationCta({
     async (proof?: string) => {
       if (inFlight.current) return;
       inFlight.current = true;
+      if (dock && textareaRef.current) {
+        textareaRef.current.style.height = "";
+      }
+      const handoffStarted =
+        composer && dock
+          ? startHandoff(shellRef.current, {
+              placeholder: "Opening…",
+              targetPlaceholder: "Generating…",
+            })
+          : false;
       setBusy(true);
       setPendingSubmit(false);
       setIdeasOpen(false);
       setError("");
       onTransitionStart?.();
       const transitionDelay =
-        dock && onTransitionStart && !prefersReducedMotion()
+        dock && (handoffStarted || onTransitionStart) && !prefersReducedMotion()
           ? new Promise<void>((resolve) => {
-            setTimeout(resolve, 220);
+            setTimeout(resolve, handoffStarted ? 160 : 220);
           })
           : Promise.resolve();
       try {
@@ -232,6 +245,7 @@ export function CreationCta({
         }
         router.push(href);
       } catch (cause) {
+        cancelHandoff();
         onTransitionCancel?.();
         setError(
           cause instanceof Error
@@ -243,6 +257,7 @@ export function CreationCta({
       }
     },
     [
+      cancelHandoff,
       composer,
       configuredSeasonSlug,
       dock,
@@ -250,6 +265,7 @@ export function CreationCta({
       onTransitionCancel,
       onTransitionStart,
       router,
+      startHandoff,
     ],
   );
 
@@ -405,7 +421,12 @@ export function CreationCta({
             </div>
           )}
 
-          <div className={s.dockShell} data-busy={busy || waitingForCheck || undefined}>
+          <div
+            ref={shellRef}
+            className={s.dockShell}
+            data-busy={busy || waitingForCheck || undefined}
+            data-handoff-hidden={isSourceHidden || undefined}
+          >
             <button
               type="button"
               className={s.ideasTrigger}

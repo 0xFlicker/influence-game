@@ -788,3 +788,39 @@ test("CreationCta dock opens Ideas popover, skips remote draft fetch on passive 
   const ideaId = dest.searchParams.get("idea")!;
   expect(readCampaignIdea(ideaId)?.text).toBe(expectedPrompt);
 });
+
+test("extractCreationDraftSummary ignores unsent input-only drafts with zero generation", async () => {
+  const { extractCreationDraftSummary } = await import("../components/campaigns/season-one-entry");
+  const { AGENT_EDITOR_DRAFT_VERSION } = await import("../app/dashboard/agents/agent-editor-storage");
+
+  expect(
+    extractCreationDraftSummary(
+      {
+        version: AGENT_EDITOR_DRAFT_VERSION,
+        savedAt: "2026-12-21T00:00:00Z",
+        current: { name: "", personality: "", backstory: "", fullBodyReferenceUrl: null },
+        conversation: {
+          input: "A brass-feathered clockwork owl.",
+          messages: [],
+        },
+      },
+      "create:manage:none",
+    ),
+  ).toBeNull();
+
+  expect(
+    extractCreationDraftSummary(
+      {
+        version: AGENT_EDITOR_DRAFT_VERSION,
+        savedAt: "2026-12-21T00:00:00Z",
+        current: { name: "Owlsworth", personality: "Quiet observer.", backstory: "" },
+        conversation: { input: "", messages: [] },
+      },
+      "create:manage:none",
+    ),
+  ).toMatchObject({
+    name: "Owlsworth",
+    preview: "Quiet observer.",
+    scope: "create:manage:none",
+  });
+});

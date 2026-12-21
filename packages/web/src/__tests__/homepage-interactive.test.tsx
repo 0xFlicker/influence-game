@@ -881,12 +881,15 @@ describe("HomepageAiBar", () => {
     const textarea = view.getByLabelText("Make your contestant") as HTMLTextAreaElement;
     expect(textarea.value.length).toBeGreaterThan(10);
     const chosenText = textarea.value;
+    // Simulate a multi-line expanded textarea before submit; entering busy must reset inline height so "Opening…" aligns with Ideas
+    textarea.style.height = "64px";
 
     fireEvent.click(view.getByRole("button", { name: "Create contestant" }));
 
     await waitFor(() => {
       expect(pushedRoutes).toHaveLength(1);
     });
+    expect(textarea.style.height).toBe("");
 
     const dest = new URL(pushedRoutes[0]!, "https://thehouse.game");
     expect(dest.pathname).toBe("/agents/create");

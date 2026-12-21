@@ -978,7 +978,6 @@ export function AgentForm({
       !referenceBusy &&
       !referenceRequest.current &&
       !candidateImage &&
-      !conversation?.input &&
       !conversation?.messages.length &&
       guided === initialGuided
     ) {
@@ -2371,8 +2370,10 @@ export function AgentForm({
   function requestCancel() {
     if (
       pendingRestore ||
+      restoreAlternatives ||
       dirty ||
       Boolean(candidateImage) ||
+      Boolean(conversation?.messages.length) ||
       generationBusy ||
       uploading ||
       unfinishedReplacement
@@ -2892,7 +2893,6 @@ export function AgentForm({
       !referenceBusy &&
       !referenceRequest.current &&
       !candidateImage &&
-      !conversation?.input &&
       !conversation?.messages.length &&
       guided === initialGuided
     )
@@ -3161,6 +3161,18 @@ export function AgentForm({
     !fullBodyReferenceUrl &&
     !candidateImage &&
     !focusedEntry;
+  const hasDiscardableDraft = Boolean(
+    pendingRestore ||
+      restoreAlternatives ||
+      unreadableDraft ||
+      dirty ||
+      candidateImage ||
+      conversation?.messages.length ||
+      conversation?.input?.trim() ||
+      generationBusy ||
+      uploading ||
+      unfinishedReplacement,
+  );
   const revealAcceptLabel = draftScope.startsWith("create:daily_free:")
     ? "Accept & enter Season 1 →"
     : submitLabel
@@ -3396,6 +3408,14 @@ export function AgentForm({
                 Advanced
               </button>
             </div>
+            {streamlinedGuidedCreate && hasDiscardableDraft && (
+              <button
+                type="button"
+                onClick={requestCancel}
+              >
+                Discard
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -3877,6 +3897,14 @@ export function AgentForm({
                 onRequireAccount={requestAccount}
               />
               <AgentCreationChat
+                inlineIssueNotice={
+                  streamlinedGuidedCreate &&
+                  activeIssue &&
+                  !reviewOpen &&
+                  !activityOpen
+                    ? issueNotice
+                    : null
+                }
                 composerNotice={guided && !focusedEntry ? <>{draftSyncNotice}{inlineImage}</> : null}
                 key={conversationKey}
                 conversation={conversation}
@@ -4640,7 +4668,7 @@ export function AgentForm({
         <footer className={styles.editorFooter} aria-label="Editor actions"
           hidden={streamlinedGuidedCreate || (focusedEntry && !dirty && !activityCount && !activeIssue && !referenceBusy && !pendingRestore && !restoreAlternatives)}>
           <div className={styles.footerStatus}>
-            {activeIssue && !reviewOpen && !activityOpen ? (
+            {!streamlinedGuidedCreate && activeIssue && !reviewOpen && !activityOpen ? (
               issueNotice
             ) : (
               <>

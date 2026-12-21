@@ -982,6 +982,7 @@
   position: relative;
   z-index: 10;
   background: linear-gradient(180deg, rgba(8, 6, 13, 0.78), rgba(8, 6, 13, 0));
+  transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .stageCenter {
   width: 100%;
@@ -989,15 +990,25 @@
   margin: auto;
   padding: 28px 24px 20px;
   transition:
-    opacity 260ms ease-out,
-    transform 260ms ease-out,
-    filter 260ms ease-out;
+    opacity 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    filter 240ms ease-out;
 }
-.stageHero[data-transitioning="true"] .stageCenter {
+.stageHero[data-transitioning="true"] .stageCenter,
+:global([data-creator-transition="exiting"]) .stageCenter {
   opacity: 0;
-  transform: translateY(-16px);
+  transform: translateY(-14px) scale(0.992);
   filter: blur(4px);
   pointer-events: none;
+}
+:global([data-creator-transition="exiting"]) .stageTopBar,
+:global([data-creator-transition="exiting"]) .dockHeaderRow,
+:global([data-creator-transition="exiting"]) .draftCard,
+:global([data-creator-transition="exiting"]) .editorialBody {
+  opacity: 0;
+  filter: blur(3px);
+  pointer-events: none;
+  transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1), filter 220ms ease-out;
 }
 .stageGrid {
   display: grid;
@@ -1297,7 +1308,7 @@
 }
 .stageDockInner {
   width: 100%;
-  max-width: 780px;
+  max-width: 800px;
   margin: 0 auto;
 }
 .dockForm {
@@ -1325,54 +1336,62 @@
   gap: 10px;
   padding: 9px 10px;
   border-radius: 18px;
-  border: 1px solid rgba(222, 194, 148, 0.3);
-  background: rgba(18, 13, 27, 0.88);
+  border: 1px solid rgba(222, 194, 148, 0.38);
+  background: rgba(18, 15, 22, 0.92);
   box-shadow:
-    0 18px 50px rgba(0, 0, 0, 0.48),
-    inset 0 1px 0 rgba(255, 238, 204, 0.08);
-  backdrop-filter: blur(18px);
+    0 20px 54px rgba(0, 0, 0, 0.6),
+    inset 0 1px 0 rgba(255, 238, 204, 0.1);
+  backdrop-filter: blur(20px);
   transition: border-color 180ms ease, box-shadow 180ms ease;
 }
+.dockShell[data-handoff-hidden="true"] {
+  opacity: 0;
+  pointer-events: none;
+}
 .dockShell:focus-within {
-  border-color: rgba(234, 212, 172, 0.65);
+  border-color: rgba(240, 217, 173, 0.72);
   box-shadow:
-    0 18px 52px rgba(0, 0, 0, 0.54),
-    0 0 0 1px rgba(234, 212, 172, 0.2);
+    0 22px 60px rgba(0, 0, 0, 0.68),
+    0 0 0 1px rgba(240, 217, 173, 0.24),
+    0 0 28px rgba(222, 194, 148, 0.16);
 }
 .ideasTrigger {
   flex: none;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  min-height: 36px;
-  padding: 6px 12px;
+  height: 38px;
+  min-height: 38px;
+  padding: 0 12px;
   border-radius: 12px;
-  border: 1px solid rgba(222, 194, 148, 0.2);
-  background: rgba(255, 255, 255, 0.03);
-  color: rgba(240, 217, 173, 0.86);
+  border: 1px solid rgba(222, 194, 148, 0.24);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--gold-bright);
   font-size: 12.5px;
   font-weight: 500;
   transition: border-color 150ms ease, background-color 150ms ease, color 150ms ease;
 }
 .ideasTrigger:hover:not(:disabled),
 .ideasTrigger[data-active="true"] {
-  border-color: rgba(222, 194, 148, 0.5);
-  background: rgba(222, 194, 148, 0.14);
+  border-color: rgba(222, 194, 148, 0.56);
+  background: rgba(222, 194, 148, 0.16);
   color: #fff6e4;
 }
 .page .dockInput {
   flex: 1;
   min-width: 0;
-  min-height: 36px;
+  height: 38px;
+  min-height: 38px;
   max-height: 120px;
-  padding: 6px 4px;
+  box-sizing: border-box;
+  padding: 7px 4px;
   border: 0;
   border-radius: 0;
   background: transparent;
   resize: none;
   color: var(--text);
   font-size: 16px;
-  line-height: 1.5;
+  line-height: 24px;
 }
 .page .dockInput:focus-visible {
   outline: none;

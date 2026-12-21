@@ -35,7 +35,10 @@
   height: clamp(580px, 76svh, 710px);
   overflow: hidden;
   background: #09070d;
-  transition: opacity 240ms ease-out, filter 240ms ease-out;
+  transition:
+    opacity 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    filter 240ms ease-out;
 }
 
 .broadcastStage[data-navigable="true"] {
@@ -48,9 +51,20 @@
   --stage-mood-rgb: 59 130 246;
 }
 
-.broadcastStage[data-transitioning="true"] {
-  opacity: 0.4;
+.broadcastStage[data-transitioning="true"],
+:global([data-creator-transition="exiting"]) .broadcastStage {
+  opacity: 0;
+  transform: translateY(-10px) scale(0.992);
   filter: blur(4px);
+  pointer-events: none;
+}
+
+:global([data-creator-transition="exiting"]) .inner,
+:global([data-creator-transition="exiting"]) .aiDraftSlot {
+  opacity: 0;
+  transform: translateY(10px);
+  filter: blur(3px);
+  pointer-events: none;
 }
 
 /* Layer 0: Backdrop on steady shallow-depth plane; softly dims during thinking */
@@ -785,6 +799,10 @@
   display: flex;
   align-items: flex-end;
   justify-content: flex-end;
+  transition:
+    opacity 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    filter 200ms ease-out;
 }
 
 .aiDraftRow {
@@ -824,13 +842,18 @@
   gap: 10px;
   padding: 9px 10px;
   border-radius: 18px;
-  border: 1px solid rgba(222, 194, 148, 0.36);
-  background: rgba(18, 13, 27, 0.92);
+  border: 1px solid rgba(222, 194, 148, 0.38);
+  background: rgba(18, 15, 22, 0.92);
   box-shadow:
-    0 20px 54px rgba(0, 0, 0, 0.62),
+    0 20px 54px rgba(0, 0, 0, 0.6),
     inset 0 1px 0 rgba(255, 238, 204, 0.1);
   backdrop-filter: blur(20px);
   transition: border-color 180ms ease, box-shadow 180ms ease;
+}
+
+.aiDockShell[data-handoff-hidden="true"] {
+  opacity: 0;
+  pointer-events: none;
 }
 
 .aiDockShell:focus-within {
@@ -846,6 +869,7 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  height: 38px;
   min-height: 38px;
   padding: 6px 12px;
   border-radius: 12px;
@@ -868,8 +892,10 @@
 .aiDockInput {
   flex: 1;
   min-width: 0;
+  height: 38px;
   min-height: 38px;
   max-height: 120px;
+  box-sizing: border-box;
   padding: 7px 4px;
   border: 0;
   border-radius: 0;
@@ -878,7 +904,7 @@
   color: var(--text);
   font: inherit;
   font-size: 16px;
-  line-height: 1.45;
+  line-height: 24px;
 }
 
 .aiDockInput:focus-visible {
@@ -891,17 +917,17 @@
 
 .aiDockSubmit {
   flex: none;
-  width: 40px;
-  height: 40px;
+  width: 38px;
+  height: 38px;
   border-radius: 50%;
-  border: 1px solid rgba(245, 226, 189, 0.5);
+  border: 1px solid rgba(245, 226, 189, 0.45);
   background: #e1c698;
   color: var(--gold-ink);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  box-shadow: 0 0 20px rgba(225, 198, 152, 0.3);
+  box-shadow: 0 0 18px rgba(225, 198, 152, 0.28);
   transition: background-color 160ms ease, transform 160ms ease;
 }
 
@@ -1069,6 +1095,10 @@
   max-width: 1280px;
   margin: 0 auto;
   padding: 28px clamp(20px, 3vw, 40px) 48px;
+  transition:
+    opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    filter 220ms ease-out;
 }
 
 .games {
