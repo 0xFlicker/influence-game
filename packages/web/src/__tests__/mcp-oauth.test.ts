@@ -205,5 +205,11 @@ describe("MCP OAuth display helpers", () => {
       "competitions",
       "assets",
     ]);
+
+    const resumeOnly = summarizeRequestedMcpScopes("games:read games:resume");
+    expect(resumeOnly.map((item) => item.id)).toEqual(["games", "retrospective_resume"]);
+    expect(resumeOnly[1]?.label).toBe("Resume game retrospectives");
+    expect(resumeOnly[1]?.detail).toContain("model charges");
+    expect(resumeOnly[1]?.privileged).toBe(true);
   });
 });

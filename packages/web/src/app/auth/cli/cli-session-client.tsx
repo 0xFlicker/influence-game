@@ -3,22 +3,31 @@
 import { useEffect, useRef, useState } from "react";
 import { parseCliSessionHandoff, type CliSessionRequest } from "@influence/engine/cli-session-contract";
 import { AUTH_GENERATION_KEY, useAuth } from "@/hooks/use-auth";
+import { useMiniApp } from "@/components/farcaster-miniapp-provider";
+import { useRuntimeConfig } from "@/lib/runtime-config";
 import { apiFetch, ApiError, AUTH_TOKEN_KEY, getAuthToken, type AuthMe } from "@/lib/api";
 import styles from "@/app/oauth/mcp/authorize/authorize.module.css";
 
 type HandoffState = { scope: string; phase: "idle" | "checking" | "sending" | "done" | "error"; message?: string };
+type SwitchTransition = { logoutSettled: boolean } | null;
 class CliHandoffError extends Error {}
 
 export function CliSessionClient({ request }: { request: CliSessionRequest }) {
   const { ready, authenticated, account, openSignIn, openCreateAccount, logout } = useAuth();
+  const { MANAGED_AUTH_MODE } = useRuntimeConfig();
+  const { isMiniApp, suppressWebsiteAuthChrome } = useMiniApp();
   const scope = JSON.stringify([request.apiOrigin, request.callbackUrl, request.state, authenticated, account?.id]);
   const [handoff, setHandoff] = useState<HandoffState>({ scope, phase: "idle" });
-  const [switchingAccount, setSwitchingAccount] = useState(false);
+  const [switchTransition, setSwitchTransition] = useState<SwitchTransition>(null);
   const [switchError, setSwitchError] = useState<string | null>(null);
   const active = useRef<AbortController | null>(null);
   const openedSignIn = useRef(false);
   const phase = handoff.scope === scope ? handoff.phase : "idle";
-  const busy = phase === "checking" || phase === "sending" || switchingAccount;
+  const switchReadyToOpen = Boolean(switchTransition?.logoutSettled && !authenticated);
+  const switchingAccount = Boolean(switchTransition && !switchReadyToOpen);
+  const busy = phase === "checking" || phase === "sending" || switchTransition !== null;
+  const allowWebsiteAuth = !isMiniApp && !suppressWebsiteAuthChrome;
+  const allowSignUp = allowWebsiteAuth && MANAGED_AUTH_MODE !== "existing-only" && typeof openCreateAccount === "function";
 
   useEffect(() => {
     const invalidate = () => {
@@ -42,30 +51,41 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
   }, [scope]);
 
   useEffect(() => {
-    if (!ready || authenticated || openedSignIn.current) return;
+    if (switchTransition) {
+      if (!switchTransition.logoutSettled || authenticated) return;
+      let cancelled = false;
+      queueMicrotask(() => {
+        if (cancelled) return;
+        setSwitchTransition(null);
+        if (allowWebsiteAuth) openSignIn();
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+    if (!ready || authenticated || openedSignIn.current || !allowWebsiteAuth) return;
     openedSignIn.current = true;
     queueMicrotask(openSignIn);
-  }, [ready, authenticated, openSignIn]);
+  }, [allowWebsiteAuth, authenticated, openSignIn, ready, switchTransition]);
 
   async function handleSwitchAccount() {
-    if (!logout || busy) return;
+    if (!logout || busy || !allowWebsiteAuth) return;
     active.current?.abort();
     active.current = null;
+    openedSignIn.current = true;
     setHandoff({ scope, phase: "idle" });
-    setSwitchingAccount(true);
+    setSwitchTransition({ logoutSettled: false });
     setSwitchError(null);
     try {
       await logout();
-      openedSignIn.current = true;
-      openSignIn();
+      setSwitchTransition({ logoutSettled: true });
     } catch (error) {
+      setSwitchTransition(null);
       setSwitchError(
         error instanceof Error && error.message.trim()
           ? error.message
           : "Could not sign out cleanly. Try again.",
       );
-    } finally {
-      setSwitchingAccount(false);
     }
   }
 
@@ -141,7 +161,7 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
               </span>
               <span className={styles.bridgeKicker}>The House</span>
               <strong className={styles.bridgeName}>
-                {authenticated ? account?.displayName ?? "Your account" : "Sign in or create account"}
+                {authenticated ? account?.displayName ?? "Your account" : allowSignUp ? "Sign in or create account" : "Sign in"}
               </strong>
               <span className={styles.bridgeMeta}>
                 {authenticated ? "Active session" : "Browser sign-in"}
@@ -149,7 +169,7 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
             </div>
             <span className={styles.bridgeLink} aria-hidden="true">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-                <path d="M9 12h6M13 8l4 4-4 4" strokeLinecap="round" strokeLinejoin="round" />
+                <path d="M6 12h12m0 0-4-4m4 4-4 4" strokeLinecap="round" strokeLinejoin="round" />
               </svg>
             </span>
             <div className={styles.bridgeNode}>
@@ -168,29 +188,39 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
             <p role="status" className="mt-6 text-sm text-white/75">
               Preparing sign-in…
             </p>
+          ) : switchingAccount ? (
+            <p role="status" className="mt-6 text-sm text-white/75">
+              Signing out so you can switch accounts…
+            </p>
           ) : !authenticated ? (
             <div className={styles.decisionBar}>
               <p className={styles.decisionNote}>
-                Sign in with an existing House account or create a new one, then confirm access for your terminal.
+                {!allowWebsiteAuth
+                  ? "Open this CLI link in a standard browser to sign in to The House."
+                  : allowSignUp
+                    ? "Sign in with an existing House account or create a new one, then confirm access for your terminal."
+                    : "Sign in with an existing House account, then confirm access for your terminal. New account sign-ups are temporarily paused."}
               </p>
-              <div className={styles.decisionButtons}>
-                {typeof openCreateAccount === "function" && (
+              {allowWebsiteAuth && (
+                <div className={styles.decisionButtons}>
+                  {allowSignUp && (
+                    <button
+                      type="button"
+                      className={styles.secondaryButton}
+                      onClick={openCreateAccount}
+                    >
+                      Create account
+                    </button>
+                  )}
                   <button
                     type="button"
-                    className={styles.secondaryButton}
-                    onClick={openCreateAccount}
+                    className={styles.primaryButton}
+                    onClick={openSignIn}
                   >
-                    Create account
+                    Open sign in
                   </button>
-                )}
-                <button
-                  type="button"
-                  className={styles.primaryButton}
-                  onClick={openSignIn}
-                >
-                  Open sign in
-                </button>
-              </div>
+                </div>
+              )}
             </div>
           ) : phase === "done" ? (
             <div className="mt-6 rounded-xl border border-emerald-400/30 bg-emerald-500/10 p-4">
@@ -205,21 +235,23 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
                   <span className={styles.detailLabel}>Signed in</span>
                   <p className={styles.detailValue}>Signed in as {account?.displayName}.</p>
                 </div>
-                {typeof logout === "function" && (
+                {allowWebsiteAuth && typeof logout === "function" && (
                   <button
                     type="button"
                     disabled={busy}
                     className={styles.switchButton}
                     onClick={() => void handleSwitchAccount()}
                   >
-                    {switchingAccount ? "Switching…" : "Switch account"}
+                    Switch account
                   </button>
                 )}
               </div>
 
               <div className={styles.decisionBar}>
                 <p className={styles.decisionNote}>
-                  Switching accounts keeps this CLI sign-in request open.
+                  {allowWebsiteAuth
+                    ? "Switching accounts keeps this CLI sign-in request open."
+                    : "Only continue if you started this command on your machine."}
                 </p>
                 <div className={styles.decisionButtons}>
                   <button

@@ -12,8 +12,11 @@ import {
 
 interface PermissionPageGateProps {
   permission: string;
+  requiredPermissions?: ReadonlyArray<string>;
+  requiredRoles?: ReadonlyArray<string>;
   children: React.ReactNode;
   accessPreset?: HouseAccessPreset;
+  deniedEyebrow?: string;
   deniedTitle?: string;
   deniedMessage?: string;
   deniedLinks?: ReadonlyArray<HouseAccessSecondaryLink>;
@@ -22,15 +25,18 @@ interface PermissionPageGateProps {
 
 export function PermissionPageGate({
   permission,
+  requiredPermissions,
+  requiredRoles,
   children,
   accessPreset = "create_game",
+  deniedEyebrow = "The House · Permission required",
   deniedTitle = "Access denied.",
   deniedMessage = "This page is restricted to authorized operators.",
   deniedLinks,
   unauthenticatedMessage,
 }: PermissionPageGateProps) {
   const { ready, authenticated } = useAuth();
-  const { loading, hasPermission } = usePermissions();
+  const { loading, hasPermission, roles } = usePermissions();
 
   if (!ready || loading) {
     return (
@@ -55,10 +61,19 @@ export function PermissionPageGate({
     );
   }
 
-  if (!hasPermission(permission)) {
+  const permissionsToCheck = requiredPermissions && requiredPermissions.length > 0
+    ? requiredPermissions
+    : [permission];
+  const hasAllPermissions = permissionsToCheck.every((perm) => hasPermission(perm));
+  const hasRequiredRole =
+    !requiredRoles
+    || requiredRoles.length === 0
+    || requiredRoles.some((role) => roles.includes(role));
+
+  if (!hasAllPermissions || !hasRequiredRole) {
     return (
       <HouseAccessDenied
-        eyebrow="The House · Permission required"
+        eyebrow={deniedEyebrow}
         title={deniedTitle}
         message={deniedMessage}
         secondaryLinks={

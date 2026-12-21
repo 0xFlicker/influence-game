@@ -184,13 +184,22 @@ export function summarizeRequestedMcpScopes(
     });
   }
 
+  if (scopes.has("games:resume")) {
+    summary.push({
+      id: "retrospective_resume",
+      label: "Resume game retrospectives",
+      detail:
+        "Resume paused postgame retrospectives, which can incur model charges (requires retrospective-resume permission).",
+      privileged: true,
+    });
+  }
+
   if (
     scopes.has("producer")
     || scopes.has("producer:edit")
     || scopes.has("producer:media")
     || scopes.has("producer:render")
     || scopes.has("producer:routing")
-    || scopes.has("games:resume")
   ) {
     summary.push({
       id: "producer",

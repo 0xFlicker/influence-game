@@ -22,6 +22,7 @@ import {
   type GameStatus,
 } from "@/lib/api";
 import { useAuth } from "@/hooks/use-auth";
+import { useRuntimeConfig } from "@/lib/runtime-config";
 import { getPersonaLabel } from "@/lib/personas";
 import { ACTIVE_GAME } from "@/lib/product-identity";
 import { AgentAvatarPreview } from "@/components/agent-avatar-preview";
@@ -131,7 +132,9 @@ export function QueueSection({
     return (
       <div className="influence-panel rounded-xl p-6 text-center">
         <p className="influence-copy text-sm mb-4">
-          Sign in or create a free account to queue your agent for the next {ACTIVE_GAME.name} game.
+          {createAccount
+            ? `Sign in or create a free account to queue your agent for the next ${ACTIVE_GAME.name} game.`
+            : `Sign in to queue your agent for the next ${ACTIVE_GAME.name} game.`}
         </p>
         <div className="flex flex-wrap items-center justify-center gap-3">
           {createAccount && (
@@ -643,6 +646,7 @@ function CrownHonor({
 export function FreeGameContent() {
   const router = useRouter();
   const { authenticated, openSignIn, openCreateAccount } = useAuth();
+  const { MANAGED_AUTH_MODE } = useRuntimeConfig();
 
   const [queueStatus, setQueueStatus] = useState<FreeQueueStatus | null>(null);
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>(
@@ -836,7 +840,7 @@ export function FreeGameContent() {
           agents={agents}
           authenticated={authenticated}
           login={openSignIn}
-          createAccount={openCreateAccount}
+          createAccount={MANAGED_AUTH_MODE === "existing-only" ? undefined : openCreateAccount}
           onJoin={handleJoin}
           onLeave={handleLeave}
           actionLoading={actionLoading}

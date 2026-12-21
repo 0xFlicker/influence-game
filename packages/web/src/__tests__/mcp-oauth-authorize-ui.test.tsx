@@ -818,6 +818,20 @@ if (process.env.MCP_OAUTH_AUTHORIZE_UI_TEST !== "1") {
       expect(inspectCalls.length).toBe(1);
     });
 
+    test("keeps OAuth onboarding copy sign-in only when MANAGED_AUTH_MODE is existing-only", () => {
+      const view = render(
+        <RuntimeConfigProvider initialConfig={makeRuntimeConfig({ MANAGED_AUTH_MODE: "existing-only" })}>
+          <InfluenceAuthContext.Provider value={makeAuthState({ authenticated: false, account: null })}>
+            <McpOAuthAuthorizeClient />
+          </InfluenceAuthContext.Provider>
+        </RuntimeConfigProvider>,
+      );
+
+      expect(view.getByText(/Sign in to your House account to connect/)).toBeTruthy();
+      expect(view.queryByText(/create a free House account/i)).toBeNull();
+      expect(view.getByRole("status").textContent).toContain("temporarily paused");
+    });
+
     test("enforces typed wake-retry eligibility across all 4 OAuth decisions, retry exhaustion, retryable: false, and backoff abort (WEB-4)", async () => {
       const request = {
         response_type: "code" as const,

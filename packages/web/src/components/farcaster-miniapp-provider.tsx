@@ -39,7 +39,7 @@ export interface MiniAppState {
   markReady: () => Promise<void>;
 }
 
-const MiniAppContext = createContext<MiniAppState>({
+export const MiniAppContext = createContext<MiniAppState>({
   status: "idle",
   isMiniApp: false,
   modeHint: false,

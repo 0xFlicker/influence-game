@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { AuthenticationWrapper } from "@/components/authentication-wrapper";
 import { HouseActionWakeStatus } from "@/components/cold-start/house-cold-start";
+import { useMiniApp } from "@/components/farcaster-miniapp-provider";
 import { useAuth } from "@/hooks/use-auth";
 import { usePermissions } from "@/hooks/use-permissions";
 import {
@@ -83,13 +84,18 @@ export function McpOAuthAuthorizeClient() {
     [searchKey],
   );
 
-  const { ready, authenticated, logout } = useAuth();
+  const { ready, authenticated, logout, runFarcasterMiniAppLogin } = useAuth();
   const runtimeConfig = useRuntimeConfig();
+  const { isMiniApp, suppressWebsiteAuthChrome } = useMiniApp();
   const { loading: permissionsLoading, user, authError } = usePermissions();
+  const allowWebsiteAccountSwitch = !isMiniApp && !suppressWebsiteAuthChrome;
+  const allowSignUp = allowWebsiteAccountSwitch && runtimeConfig.MANAGED_AUTH_MODE !== "existing-only";
 
   const [flow, setFlow] = useState<FlowState>({ kind: "checking" });
   const [submitting, setSubmitting] = useState<McpOAuthDecision | null>(null);
   const [signOutTransition, setSignOutTransition] = useState<SignOutTransition>(null);
+  const [miniAppBusy, setMiniAppBusy] = useState(false);
+  const [miniAppError, setMiniAppError] = useState<string | null>(null);
   const [savedScopeSelection, setSavedScopeSelection] = useState<{
     key: string;
     scopes: McpOAuthScope[];
@@ -106,6 +112,22 @@ export function McpOAuthAuthorizeClient() {
     () => (parsed.ok ? summarizeRequestedMcpScopes(parsed.request.scope) : []),
     [parsed],
   );
+
+  const handleMiniAppSignIn = useCallback(async () => {
+    if (miniAppBusy) return;
+    setMiniAppBusy(true);
+    setMiniAppError(null);
+    try {
+      const outcome = await runFarcasterMiniAppLogin();
+      if (outcome === "failed") {
+        setMiniAppError("Could not finish Farcaster sign-in. Try again.");
+      }
+    } catch {
+      setMiniAppError("Could not finish Farcaster sign-in. Try again.");
+    } finally {
+      setMiniAppBusy(false);
+    }
+  }, [miniAppBusy, runFarcasterMiniAppLogin]);
 
   const handleSignOut = useCallback(async () => {
     if (signOutTransition?.status === "pending" || submitting !== null) return;
@@ -304,6 +326,7 @@ export function McpOAuthAuthorizeClient() {
   const showHeaderAccountBar =
     ready
     && authenticated
+    && allowWebsiteAccountSwitch
     && !signingOut
     && flow.kind !== "redirecting"
     && flow.kind !== "signing_out";
@@ -352,18 +375,24 @@ export function McpOAuthAuthorizeClient() {
                   Game MCP Access
                 </h1>
                 <p className={styles.subtitle}>
-                  Sign in or create a free House account to connect{" "}
-                  {clientInfo?.name ?? "your AI assistant"} to your AI contestants,
-                  Influence and Werewolf games, and replays.
+                  {allowSignUp
+                    ? `Sign in or create a free House account to connect ${clientInfo?.name ?? "your AI assistant"} to your AI contestants, Influence and Werewolf games, and replays.`
+                    : `Sign in to your House account to connect ${clientInfo?.name ?? "your AI assistant"} to your AI contestants, Influence and Werewolf games, and replays.`}
                 </p>
 
                 {clientInfo && (
                   <ConnectionBridge
                     accountName="Your House account"
-                    accountDetail="Sign in or create free"
+                    accountDetail={allowSignUp ? "Sign in or create free" : "Sign in to connect"}
                     clientName={clientInfo.name}
                     clientDetail={clientInfo.hostLabel}
                   />
+                )}
+
+                {!allowSignUp && allowWebsiteAccountSwitch && (
+                  <p role="status" className={styles.reassurance}>
+                    New account sign-ups are temporarily paused. Existing House accounts can still sign in.
+                  </p>
                 )}
 
                 {requestedCapabilities.length > 0 && (
@@ -392,11 +421,37 @@ export function McpOAuthAuthorizeClient() {
               </div>
 
               <div className={styles.signInAuth}>
-                <AuthenticationWrapper
-                  managedAuthMode={runtimeConfig.MANAGED_AUTH_MODE}
-                  presentation="inline"
-                  surface="embedded"
-                />
+                {isMiniApp ? (
+                  <div className="space-y-4">
+                    <p className={styles.subtitle}>
+                      Continue with your Farcaster account to review permissions for{" "}
+                      {clientInfo?.name ?? "this MCP client"}.
+                    </p>
+                    <button
+                      type="button"
+                      disabled={miniAppBusy}
+                      className={styles.primaryButton}
+                      onClick={() => void handleMiniAppSignIn()}
+                    >
+                      {miniAppBusy ? "Connecting with Farcaster…" : "Continue with Farcaster"}
+                    </button>
+                    {miniAppError && (
+                      <p role="alert" className={styles.problemMessage}>
+                        {miniAppError}
+                      </p>
+                    )}
+                  </div>
+                ) : suppressWebsiteAuthChrome ? (
+                  <p role="status" className={styles.subtitle}>
+                    Connecting with Farcaster…
+                  </p>
+                ) : (
+                  <AuthenticationWrapper
+                    managedAuthMode={runtimeConfig.MANAGED_AUTH_MODE}
+                    presentation="inline"
+                    surface="embedded"
+                  />
+                )}
               </div>
             </div>
           ) : (
@@ -448,7 +503,7 @@ export function McpOAuthAuthorizeClient() {
                     : "Authorization Denied"}
                   message={flow.message}
                   redirectTo={flow.redirectTo}
-                  onSwitchAccount={authenticated ? handleSignOut : undefined}
+                  onSwitchAccount={authenticated && allowWebsiteAccountSwitch ? handleSignOut : undefined}
                 />
               )}
 
@@ -467,7 +522,7 @@ export function McpOAuthAuthorizeClient() {
                     setSignOutTransition(null);
                     setInspectAttempt((count) => count + 1);
                   }}
-                  onSwitchAccount={authenticated ? handleSignOut : undefined}
+                  onSwitchAccount={authenticated && allowWebsiteAccountSwitch ? handleSignOut : undefined}
                   switchAccountLabel={flow.signOutFailed ? "Try signing out again" : undefined}
                 />
               )}
@@ -495,7 +550,7 @@ export function McpOAuthAuthorizeClient() {
                   walletAddress={user?.walletAddress}
                   submitting={submitting}
                   signingOut={signingOut}
-                  onSwitchAccount={handleSignOut}
+                  onSwitchAccount={allowWebsiteAccountSwitch ? handleSignOut : undefined}
                   onDecision={(decision, selectedScopes) =>
                     submitDecision(parsed.request, decision, selectedScopes)}
                 />
@@ -589,7 +644,7 @@ function ConsentDetails({
   walletAddress?: string | null;
   submitting: McpOAuthDecision | null;
   signingOut: boolean;
-  onSwitchAccount: () => void;
+  onSwitchAccount?: () => void;
   onDecision: (
     decision: Exclude<McpOAuthDecision, "inspect">,
     selectedScopes?: McpOAuthScope[],
@@ -657,14 +712,16 @@ function ConsentDetails({
             <dd className={styles.detailValue}>{walletAddress ?? "No wallet"}</dd>
           </div>
         </dl>
-        <button
-          type="button"
-          onClick={onSwitchAccount}
-          disabled={signingOut || submitting !== null}
-          className={styles.switchButton}
-        >
-          Switch account
-        </button>
+        {onSwitchAccount && (
+          <button
+            type="button"
+            onClick={onSwitchAccount}
+            disabled={signingOut || submitting !== null}
+            className={styles.switchButton}
+          >
+            Switch account
+          </button>
+        )}
       </div>
 
       <div className={styles.scopesHeadingRow}>
@@ -743,17 +800,19 @@ function ConsentDetails({
               </li>
             ))}
           </ul>
-          <p className={styles.blockedHint}>
-            Need those permissions from a different House account?{" "}
-            <button
-              type="button"
-              onClick={onSwitchAccount}
-              disabled={signingOut || submitting !== null}
-              className={styles.inlineLinkButton}
-            >
-              Switch to another account
-            </button>
-          </p>
+          {onSwitchAccount && (
+            <p className={styles.blockedHint}>
+              Need those permissions from a different House account?{" "}
+              <button
+                type="button"
+                onClick={onSwitchAccount}
+                disabled={signingOut || submitting !== null}
+                className={styles.inlineLinkButton}
+              >
+                Switch to another account
+              </button>
+            </p>
+          )}
         </div>
       )}
 
@@ -773,7 +832,9 @@ function ConsentDetails({
         <p className={styles.decisionNote}>
           {selectedScopes.length === 0
             ? "Select at least one permission to approve."
-            : "Switching accounts keeps this OAuth request intact."}
+            : onSwitchAccount
+              ? "Switching accounts keeps this OAuth request intact."
+              : "Review your selected permissions before approving."}
         </p>
         <div className={styles.decisionButtons}>
           <button

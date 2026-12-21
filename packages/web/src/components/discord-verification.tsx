@@ -5,6 +5,8 @@ import Image from "next/image";
 import styles from "./discord-verification.module.css";
 import { useEffect, useRef, useState } from "react";
 import { useAuth } from "@/hooks/use-auth";
+import { useMiniApp } from "@/components/farcaster-miniapp-provider";
+import { useRuntimeConfig } from "@/lib/runtime-config";
 import { apiFetch } from "@/lib/api";
 import { HOUSE_DISCORD_URL } from "@/lib/product-identity";
 import { DISCORD_ATTEMPT_KEY, DISCORD_CALLBACK_KEY, newDiscordBrowserNonce, readDiscordCallback, type DiscordBrowserAttempt } from "@/lib/discord-verification";
@@ -47,7 +49,45 @@ function Introduction({ eyebrow, title, children }: { eyebrow?: string; title: s
 }
 
 export function DiscordVerification() {
-  const { ready, authenticated, account, openSignIn, openCreateAccount, logout } = useAuth();
+  const { ready, authenticated, account, openSignIn, openCreateAccount, logout, runFarcasterMiniAppLogin } = useAuth();
+  const { MANAGED_AUTH_MODE } = useRuntimeConfig();
+  const { isMiniApp, suppressWebsiteAuthChrome } = useMiniApp();
+  const [switchingAccount, setSwitchingAccount] = useState(false);
+  const [switchError, setSwitchError] = useState<string | null>(null);
+  const [miniAppBusy, setMiniAppBusy] = useState(false);
+  const [miniAppError, setMiniAppError] = useState<string | null>(null);
+  const allowWebsiteAccountSwitch = !isMiniApp && !suppressWebsiteAuthChrome;
+  const allowSignUp = allowWebsiteAccountSwitch && MANAGED_AUTH_MODE !== "existing-only";
+
+  async function handleSwitchHouseAccount() {
+    if (switchingAccount || !allowWebsiteAccountSwitch) return;
+    setSwitchingAccount(true);
+    setSwitchError(null);
+    try {
+      await logout();
+    } catch (cause) {
+      setSwitchError(message(cause));
+    } finally {
+      setSwitchingAccount(false);
+    }
+  }
+
+  async function handleMiniAppRetry() {
+    if (miniAppBusy) return;
+    setMiniAppBusy(true);
+    setMiniAppError(null);
+    try {
+      const outcome = await runFarcasterMiniAppLogin();
+      if (outcome === "failed") {
+        setMiniAppError("Could not finish Farcaster sign-in. Try again.");
+      }
+    } catch {
+      setMiniAppError("Could not finish Farcaster sign-in. Try again.");
+    } finally {
+      setMiniAppBusy(false);
+    }
+  }
+
   return <div className={styles.shell}>
     <header className={styles.header}>
       <Link href="/" className={styles.wordmark}><Image src="/logo.png" width={32} height={32} alt="" />The House</Link>
@@ -55,14 +95,20 @@ export function DiscordVerification() {
     </header>
     <main className={styles.main}>
       <section className={styles.panel} aria-label="Connect your accounts">
-        {!ready ? <><Introduction title="The House × Discord">One connection. Your House identity, inside the community.</Introduction><p className={styles.loading} role="status">Loading your account…</p></> : !authenticated || !account ? <>
+        {!ready ? <><Introduction title="The House × Discord">One connection. Your House identity, inside the community.</Introduction><p className={styles.loading} role="status">Loading your account…</p></> : switchingAccount ? <><Introduction title="The House × Discord">Switching your House account before connecting Discord.</Introduction><p className={styles.loading} role="status">Signing out…</p></> : !authenticated || !account ? <>
           <Introduction title="The House × Discord">Bring your House identity into Discord. Connect once to receive your community and staff roles.</Introduction>
           <AccountPair />
           <div className={styles.actions}>
-            <button className={styles.primary} onClick={openSignIn}>Sign in to The House <span aria-hidden="true">↗</span></button>
-            <p className={styles.secondaryPrompt}>New to The House? <button className={styles.textButton} onClick={openCreateAccount}>Create account</button></p>
+            {allowWebsiteAccountSwitch ? <>
+              <button className={styles.primary} onClick={openSignIn}>Sign in to The House <span aria-hidden="true">↗</span></button>
+              {allowSignUp && <p className={styles.secondaryPrompt}>New to The House? <button className={styles.textButton} onClick={openCreateAccount}>Create account</button></p>}
+            </> : isMiniApp ? <>
+              <button disabled={miniAppBusy} className={styles.primary} onClick={() => void handleMiniAppRetry()}>{miniAppBusy ? "Connecting with Farcaster…" : "Continue with Farcaster"}</button>
+              {miniAppError && <p role="alert" className={styles.error}>{miniAppError}</p>}
+            </> : <p className={styles.loading} role="status">Connecting with Farcaster…</p>}
           </div>
-        </> : <DiscordSession key={account.publicId} accountId={account.publicId} accountName={account.handle ? `@${account.handle}` : account.displayName ?? "your House account"} onSwitchHouseAccount={logout} />}
+        </> : <DiscordSession key={account.publicId} accountId={account.publicId} accountName={account.handle ? `@${account.handle}` : account.displayName ?? "your House account"} onSwitchHouseAccount={allowWebsiteAccountSwitch ? handleSwitchHouseAccount : undefined} />}
+        {switchError && <p role="alert" className={styles.error}>{switchError}</p>}
         <p className={styles.privacy}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="3" /><path d="M8 10V7a4 4 0 0 1 8 0v3" /></svg>Private connection. No access to your messages.</p>
       </section>
       <Link href="/dashboard?tab=profile" className={styles.back}><span aria-hidden="true">←</span> Back to your account</Link>
@@ -70,7 +116,7 @@ export function DiscordVerification() {
   </div>;
 }
 
-function DiscordSession({ accountId, accountName, onSwitchHouseAccount }: { accountId: string; accountName: string; onSwitchHouseAccount: () => Promise<void> }) {
+function DiscordSession({ accountId, accountName, onSwitchHouseAccount }: { accountId: string; accountName: string; onSwitchHouseAccount?: () => Promise<void> }) {
   const [status, setStatus] = useState<Status | null>(null);
   const [review, setReview] = useState<Review | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -138,8 +184,10 @@ function DiscordSession({ accountId, accountName, onSwitchHouseAccount }: { acco
       <button disabled={busy} className={styles.primary} onClick={confirm}>Confirm connection <span aria-hidden="true">↗</span></button>
       <div className={styles.management}>
         <button disabled={busy} className={styles.textButton} onClick={start}>Use a different Discord account</button>
-        <span aria-hidden="true">·</span>
-        <button disabled={busy} className={styles.textButton} onClick={() => void run(async () => { clearAttempt(); await onSwitchHouseAccount(); })}>Switch House account</button>
+        {onSwitchHouseAccount && <>
+          <span aria-hidden="true">·</span>
+          <button disabled={busy} className={styles.textButton} onClick={() => void run(async () => { clearAttempt(); await onSwitchHouseAccount(); })}>Switch House account</button>
+        </>}
       </div>
     </div> : connection ? <>
       <div className={styles.delivery}>
@@ -165,7 +213,7 @@ function DiscordSession({ accountId, accountName, onSwitchHouseAccount }: { acco
           <button disabled={busy} className={styles.textButton} onClick={() => setConfirmDisconnect(false)}>Cancel</button>
         </div>
       </section>}
-    </> : !status && !error ? <p role="status" className={styles.loading}>Checking your Discord connection…</p> : <div className={styles.actions}><button disabled={busy} className={styles.primary} onClick={start}>Connect Discord <span aria-hidden="true">↗</span></button><p className={styles.deliveryHint}>You’ll review both accounts before connecting.</p><button disabled={busy} className={styles.textButton} onClick={() => void run(async () => { clearAttempt(); await onSwitchHouseAccount(); })}>Switch House account</button></div>}
+    </> : !status && !error ? <p role="status" className={styles.loading}>Checking your Discord connection…</p> : <div className={styles.actions}><button disabled={busy} className={styles.primary} onClick={start}>Connect Discord <span aria-hidden="true">↗</span></button><p className={styles.deliveryHint}>You’ll review both accounts before connecting.</p>{onSwitchHouseAccount && <button disabled={busy} className={styles.textButton} onClick={() => void run(async () => { clearAttempt(); await onSwitchHouseAccount(); })}>Switch House account</button>}</div>}
     {busy && <p role="status" className={styles.loading}>Working…</p>}
   </div>;
 }

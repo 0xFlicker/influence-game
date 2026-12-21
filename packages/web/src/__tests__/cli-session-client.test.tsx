@@ -17,6 +17,7 @@ if (process.env.HOUSE_CLI_SESSION_CLIENT_TEST !== "1") {
   const names = ["window", "document", "navigator", "localStorage", "HTMLElement", "Node", "Event", "CustomEvent", "StorageEvent"] as const;
   const saved = new Map(names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
   let dom: Window, authenticated: boolean, ready: boolean, accountId: string, signIns: number, createAccounts: number, logouts: number;
+  let logoutHook: (() => Promise<void>) | null = null;
   mock.module("@/hooks/use-auth", () => ({
     AUTH_GENERATION_KEY: "influence_auth_generation",
     useAuth: () => ({
@@ -25,9 +26,18 @@ if (process.env.HOUSE_CLI_SESSION_CLIENT_TEST !== "1") {
       account: authenticated ? { id: accountId, displayName: "Studio Operator" } : null,
       openSignIn: () => { signIns++; },
       openCreateAccount: () => { createAccounts++; },
-      logout: async () => { logouts++; authenticated = false; localStorage.removeItem(AUTH_TOKEN_KEY); },
+      logout: async () => {
+        logouts++;
+        if (logoutHook) {
+          await logoutHook();
+          return;
+        }
+        authenticated = false;
+        localStorage.removeItem(AUTH_TOKEN_KEY);
+      },
     }),
   }));
+  const { RuntimeConfigProvider } = await import("../lib/runtime-config");
   const { CliSessionClient } = await import("../app/auth/cli/cli-session-client");
   const request = { apiOrigin: "https://api.house.example", callbackUrl: "http://127.0.0.1:42761/cli-session", state: "x".repeat(43) };
   const authGenerationKey = "influence_auth_generation";
@@ -38,7 +48,7 @@ if (process.env.HOUSE_CLI_SESSION_CLIENT_TEST !== "1") {
   beforeEach(() => {
     dom = new Window({ url: "https://house.example/auth/cli" });
     for (const name of names) Object.defineProperty(globalThis, name, { configurable: true, value: dom[name] });
-    authenticated = true; ready = true; accountId = "operator"; signIns = 0; createAccounts = 0; logouts = 0;
+    authenticated = true; ready = true; accountId = "operator"; signIns = 0; createAccounts = 0; logouts = 0; logoutHook = null;
     localStorage.setItem(AUTH_TOKEN_KEY, "private-app-jwt"); localStorage.setItem(authGenerationKey, "generation-one");
     setApiBase("https://house.example");
   });
@@ -138,7 +148,7 @@ if (process.env.HOUSE_CLI_SESSION_CLIENT_TEST !== "1") {
     expect(reads[0]!.options?.signal?.aborted).toBe(true); expect(reads).toHaveLength(1);
   });
 
-  test("signed-out CLI consent also offers Create account, and signed-in users can switch accounts safely", async () => {
+  test("signed-out CLI consent also offers Create account, and deferred-logout account switch opens sign-in exactly once after settlement", async () => {
     authenticated = false; localStorage.removeItem(AUTH_TOKEN_KEY);
     const reads: Read[] = [];
     respond(async (url, options) => { reads.push({ url, options }); return Response.json({ id: "operator" }); });
@@ -148,11 +158,57 @@ if (process.env.HOUSE_CLI_SESSION_CLIENT_TEST !== "1") {
     expect(createAccounts).toBe(1);
     expect(reads).toHaveLength(0);
 
-    authenticated = true; localStorage.setItem(AUTH_TOKEN_KEY, "private-app-jwt");
-    view.rerender(<CliSessionClient request={request} />);
+    // Paused signup mode hides Create account and explains the pause.
+    view.rerender(
+      <RuntimeConfigProvider
+        initialConfig={{
+          MANAGED_AUTH_MODE: "existing-only",
+          API_URL: "https://house.example",
+          WS_URL: "wss://house.example",
+          MCP_OAUTH_RESOURCE_URI: "",
+          ADMIN_ADDRESS: "",
+          PRIVY_APP_ID: "",
+          CLERK_PUBLISHABLE_KEY: "pk_test",
+          EPHEMERAL: false,
+          EPHEMERAL_PR: "",
+        }}
+      >
+        <CliSessionClient request={request} />
+      </RuntimeConfigProvider>,
+    );
+    expect(view.queryByRole("button", { name: "Create account" })).toBeNull();
+    expect(view.getByText(/temporarily paused/)).toBeTruthy();
+  });
+
+  test("switching accounts from an initially authenticated CLI page waits for logout settlement and opens sign-in exactly once", async () => {
+    let resolveLogout!: () => void;
+    const logoutDone = new Promise<void>((resolve) => { resolveLogout = resolve; });
+    const view = render(<CliSessionClient request={request} />);
+
+    logoutHook = async () => {
+      // Simulate AuthSessionCoordinator clearing authenticated synchronously BEFORE provider logout settles.
+      authenticated = false;
+      localStorage.removeItem(AUTH_TOKEN_KEY);
+      view.rerender(<CliSessionClient request={request} />);
+      await logoutDone;
+    };
+
+    expect(view.getByRole("button", { name: "Switch account" })).toBeTruthy();
+
     fireEvent.click(view.getByRole("button", { name: "Switch account" }));
     await waitFor(() => expect(logouts).toBe(1));
-    expect(signIns).toBe(2);
-    expect(reads).toHaveLength(0);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    // Must stay in signing-out state and NOT open sign-in while logout is still pending.
+    expect(view.getByText(/Signing out so you can switch accounts/)).toBeTruthy();
+    expect(signIns).toBe(0);
+
+    await act(async () => {
+      resolveLogout();
+      await logoutDone;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(signIns).toBe(1);
   });
 }

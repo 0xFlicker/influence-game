@@ -378,11 +378,7 @@ test("public hall → one tracked preview → image signup → free account mess
       'textarea[aria-label="Message the character assistant"]:not([disabled])',
     );
     expect(await page.$('[role="dialog"]')).toBeNull();
-    expect(
-      await page.evaluate(
-        "document.body.innerText.includes('Sign in to access this page.')",
-      ),
-    ).toBe(false);
+    expect(await page.$('[data-house-access-landing]')).toBeNull();
     await page.screenshot({
       path: temporaryPath("public-creator-desktop.png"),
     });

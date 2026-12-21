@@ -2,7 +2,7 @@
 
 import Image from "next/image";
 import Link from "next/link";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { GameLogo } from "@/components/game-logo";
 import { useMiniApp } from "@/components/farcaster-miniapp-provider";
 import { useAuth } from "@/hooks/use-auth";
@@ -238,9 +238,11 @@ export function HouseAccessLanding({
   onSignIn,
   onCreateAccount,
 }: HouseAccessLandingProps) {
-  const { openSignIn, openCreateAccount } = useAuth();
+  const { openSignIn, openCreateAccount, runFarcasterMiniAppLogin } = useAuth();
   const { MANAGED_AUTH_MODE } = useRuntimeConfig();
   const { suppressWebsiteAuthChrome, isMiniApp } = useMiniApp();
+  const [miniAppBusy, setMiniAppBusy] = useState(false);
+  const [miniAppError, setMiniAppError] = useState<string | null>(null);
 
   const config = PRESET_CONFIG[preset];
   const resolvedEyebrow = eyebrow ?? config.eyebrow;
@@ -258,7 +260,39 @@ export function HouseAccessLanding({
   const handleCreateAccount = onCreateAccount ?? openCreateAccount;
   const isRestricted = resolvedVisual === "none";
 
-  const authButtons = isMiniApp || suppressWebsiteAuthChrome ? (
+  async function handleMiniAppRetry() {
+    if (miniAppBusy) return;
+    setMiniAppBusy(true);
+    setMiniAppError(null);
+    try {
+      const outcome = await runFarcasterMiniAppLogin();
+      if (outcome === "failed") {
+        setMiniAppError("Could not finish Farcaster sign-in. Try again.");
+      }
+    } catch {
+      setMiniAppError("Could not finish Farcaster sign-in. Try again.");
+    } finally {
+      setMiniAppBusy(false);
+    }
+  }
+
+  const authButtons = isMiniApp ? (
+    <div className={`${styles.actions} ${isRestricted ? styles.actionsCentered : ""}`}>
+      <button
+        type="button"
+        disabled={miniAppBusy}
+        className={styles.primaryButton}
+        onClick={() => void handleMiniAppRetry()}
+      >
+        {miniAppBusy ? "Connecting with Farcaster…" : "Continue with Farcaster"}
+      </button>
+      {miniAppError && (
+        <p role="alert" className={styles.switchError}>
+          {miniAppError}
+        </p>
+      )}
+    </div>
+  ) : suppressWebsiteAuthChrome ? (
     <p role="status" className={styles.miniAppStatus}>
       Connecting with Farcaster…
     </p>
@@ -327,7 +361,7 @@ export function HouseAccessLanding({
 
   if (isRestricted) {
     return (
-      <div className={`${styles.wrap} ${styles.wrapRestricted}`}>
+      <div className={`${styles.wrap} ${styles.wrapRestricted}`} data-house-access-landing={preset}>
         <section className={styles.stage} aria-labelledby="house-access-title">
           <div className={styles.restrictedCard}>
             <div className={styles.crestRow}>
@@ -351,7 +385,7 @@ export function HouseAccessLanding({
   }
 
   return (
-    <div className={styles.wrap}>
+    <div className={styles.wrap} data-house-access-landing={preset}>
       <section className={styles.stage} aria-labelledby="house-access-title">
         <div className={styles.heroGrid}>
           <div>
@@ -482,6 +516,14 @@ export function HouseAccessDenied({
   const { suppressWebsiteAuthChrome, isMiniApp } = useMiniApp();
   const [switching, setSwitching] = useState(false);
   const [switchError, setSwitchError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const signedInLabel =
     account?.displayName
@@ -493,17 +535,30 @@ export function HouseAccessDenied({
     if (switching) return;
     setSwitching(true);
     setSwitchError(null);
+    const startPath = window.location.pathname;
+    let supersededByUserAction = false;
+    const markSuperseded = () => {
+      supersededByUserAction = true;
+    };
+    window.addEventListener("auth:open-sign-in", markSuperseded);
+    window.addEventListener("auth:open-create-account", markSuperseded);
     try {
       await logout();
-      openSignIn();
+      if (!supersededByUserAction && window.location.pathname === startPath) {
+        openSignIn();
+      }
     } catch (error) {
-      setSwitchError(
-        error instanceof Error && error.message.trim()
-          ? error.message
-          : "Could not sign out cleanly. Try signing out from the header and signing in again.",
-      );
+      if (mountedRef.current) {
+        setSwitchError(
+          error instanceof Error && error.message.trim()
+            ? error.message
+            : "Could not sign out cleanly. Try signing out from the header and signing in again.",
+        );
+      }
     } finally {
-      setSwitching(false);
+      window.removeEventListener("auth:open-sign-in", markSuperseded);
+      window.removeEventListener("auth:open-create-account", markSuperseded);
+      if (mountedRef.current) setSwitching(false);
     }
   }
 
