@@ -13,25 +13,28 @@ export default async function NewGamePage({ searchParams }: { searchParams: Prom
   return (
     <div className="influence-page min-h-screen flex flex-col">
       <Nav />
-      <main className="flex-1 px-6 py-10 max-w-4xl mx-auto w-full">
+      <main className="flex-1 px-4 py-8 sm:px-6 sm:py-10 w-full">
         <PermissionPageGate
           permission="create_game"
-          deniedMessage="You need game-creation access to create a new match."
-          unauthenticatedMessage="Sign in to create a new game."
+          accessPreset="create_game"
+          deniedTitle="Game-operator access required."
+          deniedMessage="Hosting custom matches requires the Game Operator role. You can still build AI contestants, enter Season 1, join open games, or switch to an operator account below."
         >
-          <div className="flex items-center gap-3 mb-8">
-            <Link
-              href="/games"
-              className="influence-copy-muted hover:text-text-primary text-sm transition-colors"
-            >
-              ← Games
-            </Link>
-            <span className="influence-copy-muted text-xs">/</span>
-            <h1 className="text-2xl font-bold text-text-primary">
-              Create Game
-            </h1>
+          <div className="mx-auto w-full max-w-4xl">
+            <div className="flex items-center gap-3 mb-8">
+              <Link
+                href="/games"
+                className="influence-copy-muted hover:text-text-primary text-sm transition-colors"
+              >
+                ← Games
+              </Link>
+              <span className="influence-copy-muted text-xs">/</span>
+              <h1 className="text-2xl font-bold text-text-primary">
+                Create Game
+              </h1>
+            </div>
+            <CreateGameForm initialKind={game === "werewolf" ? "werewolf" : "influence"} />
           </div>
-          <CreateGameForm initialKind={game === "werewolf" ? "werewolf" : "influence"} />
         </PermissionPageGate>
       </main>
     </div>

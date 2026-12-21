@@ -14,7 +14,7 @@ export default async function PrepareAgentPage({ searchParams }: {
     : query.flow === "daily_free"
       ? { flow: "daily_free" as const, seasonId: query.seasonId, season: query.season }
       : query.flow === "update" ? { flow: "update" as const } : null;
-  return <div className="min-h-screen flex flex-col"><Nav /><main className="w-full flex-1 px-4 py-8 sm:px-6">
-    <AuthGate>{query.agentId && intent ? <AgentEntryPreparation key={agentEntryIntentKey(query.agentId, intent)} agentId={query.agentId} intent={intent} /> : <AgentPreparationHome />}</AuthGate>
+  return <div className="influence-page min-h-screen flex flex-col"><Nav /><main className="w-full flex-1 px-4 py-8 sm:px-6">
+    <AuthGate preset="prepare">{query.agentId && intent ? <AgentEntryPreparation key={agentEntryIntentKey(query.agentId, intent)} agentId={query.agentId} intent={intent} /> : <AgentPreparationHome />}</AuthGate>
   </main></div>;
 }

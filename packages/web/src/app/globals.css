@@ -961,13 +961,52 @@ a {
     0 24px 100px rgba(6, 3, 11, .65),
     0 0 70px rgba(196, 145, 66, .1);
 }
-.house-auth-panel .influence-field {
+.house-auth-panel .influence-field,
+.house-auth-embedded .influence-field {
   background-color: rgba(12, 8, 20, .68);
   border-color: rgba(226, 190, 112, .24);
 }
-.house-auth-panel .influence-field:focus {
+.house-auth-panel .influence-field:focus,
+.house-auth-embedded .influence-field:focus {
   border-color: rgba(226, 190, 112, .62);
   box-shadow: 0 0 0 3px rgba(226, 190, 112, .12);
+}
+.house-auth-panel .influence-button-primary,
+.house-auth-embedded .influence-button-primary {
+  background: linear-gradient(115deg, #edd8a5, #d6b571);
+  border-color: #f0ddae;
+  color: #1a140b;
+  font-weight: 600;
+}
+.house-auth-panel .influence-button-primary:hover:not(:disabled),
+.house-auth-embedded .influence-button-primary:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+.house-auth-panel .influence-button-primary:disabled,
+.house-auth-embedded .influence-button-primary:disabled {
+  background: rgba(226, 197, 138, 0.24);
+  border-color: rgba(226, 197, 138, 0.34);
+  color: rgba(246, 236, 214, 0.78);
+  opacity: 1;
+}
+.house-auth-panel .influence-button-secondary,
+.house-auth-embedded .influence-button-secondary {
+  background: rgba(255, 255, 255, 0.045);
+  border-color: rgba(226, 197, 138, 0.3);
+  color: #f3eee6;
+}
+.house-auth-panel .influence-button-secondary:hover:not(:disabled),
+.house-auth-embedded .influence-button-secondary:hover:not(:disabled) {
+  background: rgba(226, 197, 138, 0.12);
+  border-color: rgba(226, 197, 138, 0.5);
+}
+.house-auth-panel .influence-link,
+.house-auth-embedded .influence-link {
+  color: #e6cb93;
+}
+.house-auth-panel .influence-link:hover,
+.house-auth-embedded .influence-link:hover {
+  color: #fff2d4;
 }
 
 /* Keep combined results readable in short viewports; the stage already contains the cast. */

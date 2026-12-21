@@ -3,19 +3,60 @@
 import { useEffect, useRef, useState } from "react";
 import { parseCliSessionHandoff, type CliSessionRequest } from "@influence/engine/cli-session-contract";
 import { AUTH_GENERATION_KEY, useAuth } from "@/hooks/use-auth";
+import { useMiniApp } from "@/components/farcaster-miniapp-provider";
+import { useRuntimeConfig } from "@/lib/runtime-config";
+import { beginAccountSwitch } from "@/lib/auth-switch-coordination";
 import { apiFetch, ApiError, AUTH_TOKEN_KEY, getAuthToken, type AuthMe } from "@/lib/api";
+import styles from "@/app/oauth/mcp/authorize/authorize.module.css";
 
 type HandoffState = { scope: string; phase: "idle" | "checking" | "sending" | "done" | "error"; message?: string };
+type SwitchTransition = { previousAccountId: string | null; logoutSettled: boolean } | null;
 class CliHandoffError extends Error {}
 
 export function CliSessionClient({ request }: { request: CliSessionRequest }) {
-  const { ready, authenticated, account, openSignIn } = useAuth();
+  const { ready, authenticated, account, openSignIn, openCreateAccount, logout } = useAuth();
+  const { MANAGED_AUTH_MODE } = useRuntimeConfig();
+  const { isMiniApp, suppressWebsiteAuthChrome } = useMiniApp();
   const scope = JSON.stringify([request.apiOrigin, request.callbackUrl, request.state, authenticated, account?.id]);
   const [handoff, setHandoff] = useState<HandoffState>({ scope, phase: "idle" });
+  const [switchTransition, setSwitchTransition] = useState<SwitchTransition>(null);
+  const [switchError, setSwitchError] = useState<string | null>(null);
   const active = useRef<AbortController | null>(null);
   const openedSignIn = useRef(false);
+  const switchActiveRef = useRef(false);
+  const switchSawSignedOutRef = useRef(false);
+  const switchSupersededRef = useRef(false);
+  const releaseSwitchRef = useRef<(() => void) | null>(null);
+  const accountId = account?.id ?? null;
   const phase = handoff.scope === scope ? handoff.phase : "idle";
-  const busy = phase === "checking" || phase === "sending";
+  const switchReadyToOpen = Boolean(switchTransition?.logoutSettled && !authenticated);
+  const switchingAccount = Boolean(switchTransition && !switchReadyToOpen);
+  const busy = phase === "checking" || phase === "sending" || switchTransition !== null;
+  const allowWebsiteAuth = !isMiniApp && !suppressWebsiteAuthChrome;
+  const allowSignUp = allowWebsiteAuth && MANAGED_AUTH_MODE !== "existing-only" && typeof openCreateAccount === "function";
+
+  useEffect(() => () => {
+    switchActiveRef.current = false;
+    releaseSwitchRef.current?.();
+    releaseSwitchRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    const markSuperseded = () => {
+      if (switchActiveRef.current) switchSupersededRef.current = true;
+    };
+    const markSignedOut = () => {
+      if (switchActiveRef.current) switchSawSignedOutRef.current = true;
+    };
+    window.addEventListener("auth:open-sign-in", markSuperseded);
+    window.addEventListener("auth:open-create-account", markSuperseded);
+    window.addEventListener("auth:session-cleared", markSignedOut);
+    return () => {
+      window.removeEventListener("auth:open-sign-in", markSuperseded);
+      window.removeEventListener("auth:open-create-account", markSuperseded);
+      window.removeEventListener("auth:session-cleared", markSignedOut);
+    };
+  }, []);
 
   useEffect(() => {
     const invalidate = () => {
@@ -39,10 +80,72 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
   }, [scope]);
 
   useEffect(() => {
-    if (!ready || authenticated || openedSignIn.current) return;
+    if (switchTransition) {
+      if (!authenticated) {
+        switchSawSignedOutRef.current = true;
+      }
+      const replacedByAnotherAccount =
+        authenticated
+        && accountId !== null
+        && switchTransition.previousAccountId !== null
+        && accountId !== switchTransition.previousAccountId;
+      const hasReplacementSession =
+        authenticated && (switchSawSignedOutRef.current || replacedByAnotherAccount);
+      if (!switchTransition.logoutSettled) return;
+      if (authenticated && !hasReplacementSession) return;
+      let cancelled = false;
+      queueMicrotask(() => {
+        if (cancelled) return;
+        const shouldOpenAuth =
+          !hasReplacementSession
+          && !authenticated
+          && allowWebsiteAuth
+          && !switchSupersededRef.current;
+        switchActiveRef.current = false;
+        releaseSwitchRef.current?.();
+        releaseSwitchRef.current = null;
+        setSwitchTransition(null);
+        if (shouldOpenAuth) openSignIn();
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+    if (!ready || authenticated || openedSignIn.current || !allowWebsiteAuth) return;
     openedSignIn.current = true;
     queueMicrotask(openSignIn);
-  }, [ready, authenticated, openSignIn]);
+  }, [accountId, allowWebsiteAuth, authenticated, openSignIn, ready, switchTransition]);
+
+  async function handleSwitchAccount() {
+    if (!logout || busy || !allowWebsiteAuth) return;
+    active.current?.abort();
+    active.current = null;
+    openedSignIn.current = true;
+    switchActiveRef.current = true;
+    switchSawSignedOutRef.current = !authenticated;
+    switchSupersededRef.current = false;
+    releaseSwitchRef.current?.();
+    releaseSwitchRef.current = beginAccountSwitch();
+    setHandoff({ scope, phase: "idle" });
+    setSwitchTransition({ previousAccountId: accountId, logoutSettled: false });
+    setSwitchError(null);
+    try {
+      await logout();
+      setSwitchTransition((current) =>
+        current ? { ...current, logoutSettled: true } : current,
+      );
+    } catch (error) {
+      switchActiveRef.current = false;
+      releaseSwitchRef.current?.();
+      releaseSwitchRef.current = null;
+      setSwitchTransition(null);
+      setSwitchError(
+        error instanceof Error && error.message.trim()
+          ? error.message
+          : "Could not sign out cleanly. Try again.",
+      );
+    }
+  }
 
   async function authorize() {
     if (!ready || !authenticated || !account || busy || phase === "done") return;
@@ -93,25 +196,153 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
     }
   }
 
-  return <main className="mx-auto flex w-full max-w-xl flex-1 flex-col justify-center px-6 py-16">
-    <section className="influence-panel space-y-6 rounded-xl p-8" aria-labelledby="cli-session-title">
-      <div className="space-y-3">
-        <p className="influence-table-header text-xs font-semibold uppercase tracking-wider">The House · local CLI</p>
-        <h1 id="cli-session-title" className="influence-phase-title text-3xl font-bold">Authorize local CLI</h1>
-        <p className="influence-copy">Give the waiting terminal your current House session for this API:</p>
-        <p className="influence-copy break-all font-mono text-sm">{request.apiOrigin}</p>
-        <p className="influence-copy-muted text-sm">Only continue if you started this command. The CLI keeps the permissions of your account.</p>
-      </div>
-      {!ready ? <p role="status" className="influence-copy">Preparing sign-in…</p>
-        : !authenticated ? <button type="button" className="influence-button-primary min-h-11 rounded-lg px-4 py-2 text-sm" onClick={openSignIn}>Open sign in</button>
-        : phase === "done" ? <p role="status" className="influence-copy">CLI authorized. Return to your terminal. You can close this tab.</p>
-        : <>
-          <p className="influence-copy">Signed in as {account?.displayName}.</p>
-          <button type="button" disabled={busy} className="influence-button-primary min-h-11 rounded-lg px-4 py-2 text-sm" onClick={() => void authorize()}>
-            {phase === "checking" ? "Checking API session…" : phase === "sending" ? "Authorizing terminal…" : phase === "error" ? "Retry authorization" : "Authorize local CLI"}
-          </button>
-        </>}
-      {handoff.scope === scope && handoff.message && <p role="alert" className="influence-copy">{handoff.message}</p>}
-    </section>
-  </main>;
+  return (
+    <main className={`${styles.theme} ${styles.main} ${styles.mainCompact}`}>
+      <section className={styles.panel} aria-labelledby="cli-session-title">
+        <div className={styles.panelInner}>
+          <div className={styles.consentHeader}>
+            <p className={styles.eyebrow}>The House · Local CLI</p>
+            <h1 id="cli-session-title" className={styles.title}>
+              Authorize local CLI
+            </h1>
+            <p className={styles.subtitle}>
+              Give the waiting terminal your current House session for this API.
+              Only continue if you started this command — the CLI keeps the permissions of your account.
+            </p>
+          </div>
+
+          <div className={styles.bridgeGrid}>
+            <div className={styles.bridgeNode}>
+              <span className={styles.bridgeIcon} aria-hidden="true">
+                {/* eslint-disable-next-line @next/next/no-img-element -- House brand emblem */}
+                <img src="/logo.png" alt="" />
+              </span>
+              <span className={styles.bridgeKicker}>The House</span>
+              <strong className={styles.bridgeName}>
+                {authenticated ? account?.displayName ?? "Your account" : allowSignUp ? "Sign in or create account" : "Sign in"}
+              </strong>
+              <span className={styles.bridgeMeta}>
+                {authenticated ? "Active session" : "Browser sign-in"}
+              </span>
+            </div>
+            <span className={styles.bridgeLink} aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                <path d="M6 12h12m0 0-4-4m4 4-4 4" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            </span>
+            <div className={styles.bridgeNode}>
+              <span className={styles.bridgeIcon} aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
+                  <path d="M4 6h16v12H4zM8 10l3 2.5L8 15M13 15h4" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+              </span>
+              <span className={styles.bridgeKicker}>Target API</span>
+              <strong className={styles.bridgeName}>Local terminal</strong>
+              <span className={`${styles.bridgeMeta} font-mono`}>{request.apiOrigin}</span>
+            </div>
+          </div>
+
+          {!ready ? (
+            <p role="status" className="mt-6 text-sm text-white/75">
+              Preparing sign-in…
+            </p>
+          ) : switchingAccount ? (
+            <p role="status" className="mt-6 text-sm text-white/75">
+              Signing out so you can switch accounts…
+            </p>
+          ) : !authenticated ? (
+            <div className={styles.decisionBar}>
+              <p className={styles.decisionNote}>
+                {!allowWebsiteAuth
+                  ? "Open this CLI link in a standard browser to sign in to The House."
+                  : allowSignUp
+                    ? "Sign in with an existing House account or create a new one, then confirm access for your terminal."
+                    : "Sign in with an existing House account or continue with Privy, then confirm access for your terminal. New email/password sign-ups are temporarily paused."}
+              </p>
+              {allowWebsiteAuth && (
+                <div className={styles.decisionButtons}>
+                  {allowSignUp && (
+                    <button
+                      type="button"
+                      className={styles.secondaryButton}
+                      onClick={openCreateAccount}
+                    >
+                      Create account
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className={styles.primaryButton}
+                    onClick={openSignIn}
+                  >
+                    Open sign in
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : phase === "done" ? (
+            <div className="mt-6 rounded-xl border border-emerald-400/30 bg-emerald-500/10 p-4">
+              <p role="status" className="text-sm font-medium text-emerald-100">
+                CLI authorized. Return to your terminal. You can close this tab.
+              </p>
+            </div>
+          ) : (
+            <>
+              <div className={styles.accountCard}>
+                <div>
+                  <span className={styles.detailLabel}>Signed in</span>
+                  <p className={styles.detailValue}>Signed in as {account?.displayName}.</p>
+                </div>
+                {allowWebsiteAuth && typeof logout === "function" && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    className={styles.switchButton}
+                    onClick={() => void handleSwitchAccount()}
+                  >
+                    Switch account
+                  </button>
+                )}
+              </div>
+
+              <div className={styles.decisionBar}>
+                <p className={styles.decisionNote}>
+                  {allowWebsiteAuth
+                    ? "Switching accounts keeps this CLI sign-in request open."
+                    : "Only continue if you started this command on your machine."}
+                </p>
+                <div className={styles.decisionButtons}>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    className={styles.primaryButton}
+                    onClick={() => void authorize()}
+                  >
+                    {phase === "checking"
+                      ? "Checking API session…"
+                      : phase === "sending"
+                        ? "Authorizing terminal…"
+                        : phase === "error"
+                          ? "Retry authorization"
+                          : "Authorize local CLI"}
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+
+          {handoff.scope === scope && handoff.message && (
+            <div className={styles.problemBox}>
+              <p role="alert" className={styles.problemMessage}>{handoff.message}</p>
+            </div>
+          )}
+          {switchError && (
+            <div className={styles.problemBox}>
+              <p role="alert" className={styles.problemMessage}>{switchError}</p>
+            </div>
+          )}
+        </div>
+      </section>
+    </main>
+  );
 }

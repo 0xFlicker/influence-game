@@ -16,7 +16,7 @@ export default async function OwnerLearningReviewPage({
     <div className="olm-page min-h-screen">
       <Nav />
       <main className="olm-shell">
-        <AuthGate><OwnerLearningReviewWorkspace agentId={id} reviewId={reviewId} /></AuthGate>
+        <AuthGate preset="review"><OwnerLearningReviewWorkspace agentId={id} reviewId={reviewId} /></AuthGate>
       </main>
     </div>
   );

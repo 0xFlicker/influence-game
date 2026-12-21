@@ -39,6 +39,7 @@ import {
   type ProviderAuthenticationAttempt,
 } from "@/lib/auth-session-coordinator";
 import { isLayeredAuthE2EAdapterEnabled } from "@/lib/e2e-layered-auth";
+import { observeAuthSession } from "@/lib/auth-switch-coordination";
 import { unsubscribeCurrentBrowserPush } from "@/lib/browser-notifications";
 import { currentPrivyProof } from "@/lib/privy-proof";
 import type { DecodedSessionTokenClaims } from "@/lib/session-token";
@@ -134,6 +135,9 @@ export interface InfluenceAuthState {
   /** Mini App path: Quick Auth → Influence session (invite-aware). */
   runFarcasterMiniAppLogin: () => Promise<"authenticated" | "invite" | "failed">;
   logout: () => Promise<void>;
+  loggingOut?: boolean;
+  /** Reads the live coordinator authentication state synchronously (safe across unmounts). */
+  isAuthenticatedNow?: () => boolean;
   needsInvite: boolean;
   dismissInvite: () => void;
   submitInvite: (code: string) => Promise<void>;
@@ -334,6 +338,7 @@ export function InfluenceAuthProvider({
   const [needsInvite, setNeedsInvite] = useState(false);
   const [inviteError, setInviteError] = useState<string | null>(null);
   const [submittingInvite, setSubmittingInvite] = useState(false);
+  const [loggingOutCount, setLoggingOutCount] = useState(0);
 
   const completeAuthenticationAttempt = useCallback(async (
     attempt: ProviderAuthenticationAttempt,
@@ -506,7 +511,9 @@ export function InfluenceAuthProvider({
   useEffect(() => {
     coordinator.start();
     const unsubscribe = coordinator.subscribe(() => {
-      setSnapshot(coordinator.getSnapshot());
+      const nextSnapshot = coordinator.getSnapshot();
+      observeAuthSession(nextSnapshot.authenticated, nextSnapshot.account?.id ?? null);
+      setSnapshot(nextSnapshot);
       setTokenClaims(coordinator.getTokenClaims());
     });
     void coordinator.bootstrap();
@@ -789,25 +796,30 @@ export function InfluenceAuthProvider({
   }, []);
 
   const logout = useCallback(async () => {
-    pendingPrivyProofResolution.current?.(null);
-    pendingPrivyProofResolution.current = null;
-    pendingPrivyPurpose.current = null;
-    pendingPrivyAttempt.current = null;
-    pendingPrivyToken.current = null;
-    pendingPrivyRequest.current = null;
-    privyAuthenticationSettlement.settle({ kind: "cancelled" });
-    setNeedsInvite(false);
-    setInviteError(null);
-    setSubmittingInvite(false);
-    // Disassociate browser push subscription while the bearer token is still present,
-    // bounded so sign-out is never delayed if the Service Worker or network stalls.
-    await Promise.race([
-      unsubscribeCurrentBrowserPush().catch(() => {}),
-      new Promise<void>((resolve) => {
-        setTimeout(resolve, 2000);
-      }),
-    ]);
-    await coordinator.logout();
+    setLoggingOutCount((count) => count + 1);
+    try {
+      pendingPrivyProofResolution.current?.(null);
+      pendingPrivyProofResolution.current = null;
+      pendingPrivyPurpose.current = null;
+      pendingPrivyAttempt.current = null;
+      pendingPrivyToken.current = null;
+      pendingPrivyRequest.current = null;
+      privyAuthenticationSettlement.settle({ kind: "cancelled" });
+      setNeedsInvite(false);
+      setInviteError(null);
+      setSubmittingInvite(false);
+      // Disassociate browser push subscription while the bearer token is still present,
+      // bounded so sign-out is never delayed if the Service Worker or network stalls.
+      await Promise.race([
+        unsubscribeCurrentBrowserPush().catch(() => {}),
+        new Promise<void>((resolve) => {
+          setTimeout(resolve, 2000);
+        }),
+      ]);
+      await coordinator.logout();
+    } finally {
+      setLoggingOutCount((count) => Math.max(0, count - 1));
+    }
   }, [coordinator, privyAuthenticationSettlement]);
 
   const dismissInvite = useCallback(() => {
@@ -929,6 +941,10 @@ export function InfluenceAuthProvider({
     () => coordinator.ensureHydrated(),
     [coordinator],
   );
+  const isAuthenticatedNow = useCallback(
+    () => coordinator.getSnapshot().authenticated,
+    [coordinator],
+  );
 
   return createElement(
     InfluenceAuthContext.Provider,
@@ -948,6 +964,8 @@ export function InfluenceAuthProvider({
         completeAuthenticationAttempt,
         runFarcasterMiniAppLogin,
         logout,
+        loggingOut: loggingOutCount > 0,
+        isAuthenticatedNow,
         needsInvite,
         dismissInvite,
         submitInvite,

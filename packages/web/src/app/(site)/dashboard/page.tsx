@@ -5,7 +5,7 @@ import { HouseColdStartState } from "@/components/cold-start/house-cold-start";
 import { DashboardContent } from "@/app/dashboard/dashboard-content";
 
 export const metadata = {
-  title: "Dashboard — Influence",
+  title: "Dashboard — The House",
 };
 
 export default function DashboardPage() {
@@ -13,7 +13,7 @@ export default function DashboardPage() {
     <div className="influence-page min-h-screen flex flex-col">
       <Nav />
       <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-6 sm:py-8 lg:py-10">
-        <AuthGate>
+        <AuthGate preset="dashboard">
           <Suspense
             fallback={
               <HouseColdStartState
