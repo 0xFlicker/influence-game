@@ -621,6 +621,7 @@ export function AgentForm({
   const discardInFlight = useRef(false);
   const [discarding, setDiscarding] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [chatCancelNonce, setChatCancelNonce] = useState(0);
   const discardDialog = useRef<HTMLElement>(null);
   useEffect(() => {
     formMountedRef.current = true;
@@ -1218,12 +1219,16 @@ export function AgentForm({
       await discardArtwork();
     } catch (cause) {
       setDraftStorageError(cause, "discard_failed");
+      setConfirmDiscard(false);
+      setChatCancelNonce((n) => n + 1);
       discardInFlight.current = false;
       setDiscarding(false);
       return false;
     }
     if (!retireDraft()) {
       setDraftStorageError("discard_failed");
+      setConfirmDiscard(false);
+      setChatCancelNonce((n) => n + 1);
       discardInFlight.current = false;
       setDiscarding(false);
       return false;
@@ -2502,6 +2507,8 @@ export function AgentForm({
       await discardArtwork();
     } catch (cause) {
       setDraftStorageError(cause, "discard_failed");
+      setConfirmDiscard(false);
+      setChatCancelNonce((n) => n + 1);
       discardInFlight.current = false;
       setDiscarding(false);
       return;
@@ -2509,6 +2516,7 @@ export function AgentForm({
     if (!retireDraft()) {
       setDraftStorageError("discard_failed");
       setConfirmDiscard(false);
+      setChatCancelNonce((n) => n + 1);
       discardInFlight.current = false;
       setDiscarding(false);
       return;
@@ -4006,6 +4014,7 @@ export function AgentForm({
                 onRequireAccount={requestAccount}
               />
               <AgentCreationChat
+                cancelNonce={chatCancelNonce}
                 inlineIssueNotice={
                   streamlinedGuidedCreate &&
                   activeIssue &&

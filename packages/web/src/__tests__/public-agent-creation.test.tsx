@@ -1059,9 +1059,22 @@ test("failed Discard during an in-flight creation turn restores the composer so 
     (btn) => btn.textContent?.trim() === "Discard",
   )!;
   await act(async () => fireEvent.click(confirmBtn));
-  await waitFor(() => expect(view.getByRole("alert").textContent).toContain("Couldn’t discard draft."));
+  // F-010: Modal closes immediately, inline error appears, and composer is enabled BEFORE Turn 2 settles
+  await waitFor(() => expect(view.queryByRole("dialog", { name: "Discard draft?" })).toBeNull());
+  expect(view.getByRole("alert").textContent).toContain("Couldn’t discard draft.");
+  const composer = view.getByLabelText("Message the character assistant") as HTMLTextAreaElement;
+  expect(composer.disabled).toBe(false);
+  // F-011: Submitted prompt from the invalidated turn is preserved in the composer
+  expect(composer.value).toBe("Make her colder");
 
-  // Resolve stale Turn 2; composer must NOT remain stuck busy and Turn 3 must succeed
+  // User can immediately submit Turn 3 while stale Turn 2 is STILL unresolved
+  fireEvent.input(composer, { target: { value: "Rename her Mira Sterling" } });
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  await waitFor(() =>
+    expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Sterling"),
+  );
+
+  // Resolving stale Turn 2 afterward must NOT overwrite Mira Sterling or break composer state
   await act(async () => {
     resolveTurn2(
       Response.json({
@@ -1084,12 +1097,6 @@ test("failed Discard during an in-flight creation turn restores the composer so 
     );
     await new Promise((resolve) => setTimeout(resolve, 20));
   });
-
-  const composer = view.getByLabelText("Message the character assistant") as HTMLTextAreaElement;
-  expect(composer.disabled).toBe(false);
-  fireEvent.input(composer, { target: { value: "Rename her Mira Sterling" } });
-  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
-  await waitFor(() =>
-    expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Sterling"),
-  );
+  expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Sterling");
+  expect((view.getByLabelText("Message the character assistant") as HTMLTextAreaElement).disabled).toBe(false);
 });

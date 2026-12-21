@@ -115,6 +115,7 @@ function CreationMessageBubble({
 export function AgentCreationChat({
   onIssue,
   inlineIssueNotice,
+  cancelNonce = 0,
   preferences,
   composerNotice,
   editing = false,
@@ -148,6 +149,7 @@ export function AgentCreationChat({
 }: {
   onIssue?: (cause: unknown) => void;
   inlineIssueNotice?: ReactNode;
+  cancelNonce?: number;
   preferences?: ReactNode;
   composerNotice?: ReactNode;
   editing?: boolean;
@@ -274,6 +276,9 @@ export function AgentCreationChat({
 
   const autoSentIds = useRef<Set<string>>(new Set());
   const inFlight = useRef(false);
+  const activeSendId = useRef(0);
+  const activeOriginalInput = useRef("");
+  const handledCancelNonce = useRef(cancelNonce);
   const composer = useRef<HTMLTextAreaElement>(null);
   const composerShell = useRef<HTMLDivElement>(null);
   const composerDock = useRef<HTMLDivElement>(null);
@@ -338,6 +343,23 @@ export function AgentCreationChat({
       chatLog.current.scrollTop = chatLog.current.scrollHeight;
     }
   }, [messages, submitted, working]);
+
+  // Release an invalidated in-flight send immediately (e.g. after a failed Discard)
+  // and restore the pending user prompt without letting the stale request disturb later turns.
+  useEffect(() => {
+    if (cancelNonce === handledCancelNonce.current) return;
+    handledCancelNonce.current = cancelNonce;
+    if (!inFlight.current) return;
+    activeSendId.current += 1;
+    inFlight.current = false;
+    setPending(false);
+    setSubmitted(null);
+    const restored = activeOriginalInput.current;
+    activeOriginalInput.current = "";
+    if (restored) {
+      setInput((current) => current || restored);
+    }
+  }, [cancelNonce]);
 
   // Register composer shell for shared-element glide from `/` or `/season-1/create`.
   useLayoutEffect(() => {
@@ -428,6 +450,8 @@ export function AgentCreationChat({
     setIngredientsOpen(false);
     setInput("");
     if (visualUserMessage) setSubmitted(visualUserMessage);
+    const sendId = ++activeSendId.current;
+    activeOriginalInput.current = visualNote;
     inFlight.current = true;
     setPending(true);
     setError(null);
@@ -437,6 +461,7 @@ export function AgentCreationChat({
         visualNote,
         ...(precomputedVisualDesign ? { precomputedVisualDesign } : {}),
       });
+      if (sendId !== activeSendId.current) return;
       if (visualUserMessage) {
         setMessages((current) => {
           const base = current.length ? current : [openingMessage];
@@ -452,12 +477,16 @@ export function AgentCreationChat({
       }
       setStage("portrait");
     } catch (cause) {
+      if (sendId !== activeSendId.current) return;
       if (visualNote) setInput(visualNote);
       setError(cause);
     } finally {
-      setSubmitted(null);
-      inFlight.current = false;
-      setPending(false);
+      if (sendId === activeSendId.current) {
+        activeOriginalInput.current = "";
+        setSubmitted(null);
+        inFlight.current = false;
+        setPending(false);
+      }
     }
   }
 
@@ -514,6 +543,8 @@ export function AgentCreationChat({
         ? "Design their appearance using these look & style ingredients."
         : "Create a character from these ingredients.");
     const originalInput = text || input;
+    const sendId = ++activeSendId.current;
+    activeOriginalInput.current = originalInput;
     let succeeded = false;
 
     setIngredientsOpen(false);
@@ -585,8 +616,7 @@ export function AgentCreationChat({
         };
       }
 
-      if (turn.stale) {
-        succeeded = true;
+      if (turn.stale || sendId !== activeSendId.current) {
         return;
       }
 
@@ -651,6 +681,7 @@ export function AgentCreationChat({
       setSections([]);
       succeeded = true;
     } catch (cause) {
+      if (sendId !== activeSendId.current) return;
       setPoolBusy(
         cause instanceof ApiError && cause.code === "anonymous_pool_busy",
       );
@@ -665,10 +696,13 @@ export function AgentCreationChat({
       }
       setError(cause);
     } finally {
-      if (!succeeded) setInput((current) => current || originalInput);
-      setSubmitted(null);
-      inFlight.current = false;
-      setPending(false);
+      if (sendId === activeSendId.current) {
+        activeOriginalInput.current = "";
+        if (!succeeded) setInput((current) => current || originalInput);
+        setSubmitted(null);
+        inFlight.current = false;
+        setPending(false);
+      }
     }
   }
 
