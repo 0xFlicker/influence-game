@@ -193,7 +193,6 @@ export function HomepageBroadcastStage({
   const [reducedMotion, setReducedMotion] = useState(false);
   const [audioEnabled, setAudioEnabled] = useState(false);
   const [audioEndedKey, setAudioEndedKey] = useState<string | null>(null);
-  const [audioReplayNonce, setAudioReplayNonce] = useState(0);
   const [compactViewport, setCompactViewport] = useState(false);
   const [measuredHead, setMeasuredHead] = useState<MeasuredHeadAnchor | null>(null);
   const [imageDimsByActor, setImageDimsByActor] = useState<
@@ -204,7 +203,8 @@ export function HomepageBroadcastStage({
   const fetchInFlightRef = useRef(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioPlayTokenRef = useRef(0);
-  const handledReplayNonceRef = useRef(0);
+  const pointerStartRef = useRef<{ x: number; y: number; pointerId: number } | null>(null);
+  const suppressNextClickRef = useRef(false);
   const castLayerRef = useRef<HTMLDivElement | null>(null);
   const bubbleAnchorRef = useRef<HTMLDivElement | null>(null);
   const activeActorElRef = useRef<HTMLDivElement | null>(null);
@@ -439,16 +439,8 @@ export function HomepageBroadcastStage({
     }
 
     const resolvedHref = new URL(activeBeat.audioUrl, window.location.origin).href;
-    const isRequestedReplay = audioReplayNonce !== handledReplayNonceRef.current;
-    handledReplayNonceRef.current = audioReplayNonce;
     if (audio.src !== resolvedHref) {
       audio.src = activeBeat.audioUrl;
-    } else if (isRequestedReplay) {
-      try {
-        audio.currentTime = 0;
-      } catch {
-        // Synthetic test elements may not support seeking before metadata.
-      }
     }
 
     const playPromise = audio.play();
@@ -465,7 +457,7 @@ export function HomepageBroadcastStage({
       cancelled = true;
       audio.pause();
     };
-  }, [activeBeat?.audioUrl, audioEnabled, audioReplayNonce, docHidden, effectiveSubPhase]);
+  }, [activeBeat?.audioUrl, audioEnabled, docHidden, effectiveSubPhase]);
 
   const handleSwitchKind = (nextKind: StageKind) => {
     if (nextKind === kind) return;
@@ -479,14 +471,73 @@ export function HomepageBroadcastStage({
     void refreshScenesIfStale();
   };
 
-  const selectScene = (nextIndex: number) => {
-    setAudioEndedKey(null);
-    setAudioReplayNonce((n) => n + 1);
-    setSceneIndex(nextIndex);
-    setBeatIndex(0);
-    setSubPhase("thinking");
-    setPaused(true);
-    setFocusOverridePlay(false);
+  const isInteractiveTarget = (target: EventTarget | null): boolean =>
+    Boolean(
+      target instanceof Element
+      && target.closest('a, button, input, textarea, [role="button"]'),
+    );
+
+  const handleStagePointerDown = (event: React.PointerEvent<HTMLElement>) => {
+    if (!hasMultipleSteps || !activeScene) return;
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    if (isInteractiveTarget(event.target)) return;
+    suppressNextClickRef.current = false;
+    pointerStartRef.current = {
+      x: event.clientX,
+      y: event.clientY,
+      pointerId: event.pointerId,
+    };
+  };
+
+  const handleStagePointerUp = (event: React.PointerEvent<HTMLElement>) => {
+    const start = pointerStartRef.current;
+    if (!start || start.pointerId !== event.pointerId) return;
+    pointerStartRef.current = null;
+    const dx = event.clientX - start.x;
+    const dy = event.clientY - start.y;
+    if (Math.abs(dx) >= 40 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+      suppressNextClickRef.current = true;
+      if (dx < 0) stepNext();
+      else stepPrevious();
+      return;
+    }
+    if (Math.hypot(dx, dy) > 14) {
+      suppressNextClickRef.current = true;
+    }
+  };
+
+  const handleStagePointerCancel = () => {
+    pointerStartRef.current = null;
+  };
+
+  const handleStageClick = (event: React.MouseEvent<HTMLElement>) => {
+    if (suppressNextClickRef.current) {
+      suppressNextClickRef.current = false;
+      return;
+    }
+    if (!hasMultipleSteps || !activeScene) return;
+    if (isInteractiveTarget(event.target)) return;
+    const selection = typeof window !== "undefined" ? window.getSelection()?.toString().trim() : "";
+    if (selection) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    if (event.clientX - rect.left < rect.width / 2) {
+      stepPrevious();
+    } else {
+      stepNext();
+    }
+  };
+
+  const handleStageKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
+    if (!hasMultipleSteps || !activeScene) return;
+    if (event.target instanceof Element && event.target.closest("input, textarea")) return;
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      stepPrevious();
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      stepNext();
+    }
   };
 
   const activeActorIndex = useMemo(() => {
@@ -799,11 +850,18 @@ export function HomepageBroadcastStage({
       data-game={kind}
       data-subphase={activeScene && activeBeat ? effectiveSubPhase : undefined}
       data-bubble-top={bubbleSide === "top" ? "true" : undefined}
+      data-navigable={hasMultipleSteps && activeScene ? "true" : undefined}
       data-transitioning={transitioning || undefined}
       aria-labelledby="house-home-title"
       aria-roledescription={scenes.length > 0 ? "carousel" : undefined}
+      aria-keyshortcuts={hasMultipleSteps ? "ArrowLeft ArrowRight" : undefined}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
+      onPointerDown={handleStagePointerDown}
+      onPointerUp={handleStagePointerUp}
+      onPointerCancel={handleStagePointerCancel}
+      onClick={handleStageClick}
+      onKeyDown={handleStageKeyDown}
       onFocusCapture={(event) => {
         setFocused(true);
         const target = event.target as HTMLElement | null;
@@ -922,10 +980,39 @@ export function HomepageBroadcastStage({
                 Watch <span aria-hidden="true">↗</span>
               </Link>
 
+              {hasMultipleSteps && !reducedMotion && (
+                <button
+                  type="button"
+                  data-play-control="true"
+                  className={styles.stageGhostIconBtn}
+                  aria-pressed={paused}
+                  aria-label={paused ? "Play scenes" : "Pause scenes"}
+                  title={paused ? "Play" : "Pause"}
+                  onClick={() => {
+                    setPaused((currentlyPaused) => {
+                      const nextPaused = !currentlyPaused;
+                      setFocusOverridePlay(!nextPaused);
+                      return nextPaused;
+                    });
+                  }}
+                >
+                  {paused ? (
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                      <polygon points="6 4 20 12 6 20 6 4" />
+                    </svg>
+                  ) : (
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                      <rect x="6" y="4" width="4" height="16" rx="1" />
+                      <rect x="14" y="4" width="4" height="16" rx="1" />
+                    </svg>
+                  )}
+                </button>
+              )}
+
               {sceneHasAudio && (
                 <button
                   type="button"
-                  className={styles.stageIconBtn}
+                  className={styles.stageGhostIconBtn}
                   aria-pressed={audioEnabled}
                   aria-label={audioEnabled ? "Mute scene audio" : "Unmute scene audio"}
                   title={audioEnabled ? "Mute" : "Unmute"}
@@ -935,13 +1022,13 @@ export function HomepageBroadcastStage({
                   }}
                 >
                   {audioEnabled ? (
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                       <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
                       <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
                       <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
                     </svg>
                   ) : (
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                       <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
                       <line x1="23" y1="9" x2="17" y2="15" />
                       <line x1="17" y1="9" x2="23" y2="15" />
@@ -949,64 +1036,6 @@ export function HomepageBroadcastStage({
                   )}
                 </button>
               )}
-
-              {scenes.length > 1 && (
-                <div className={styles.stageDots} role="group" aria-label="Scenes">
-                  {scenes.slice(0, 8).map((scene, idx) => (
-                    <button
-                      key={scene.id}
-                      type="button"
-                      aria-label={`Show scene ${idx + 1}: ${scene.gameTitle}`}
-                      aria-pressed={idx === safeSceneIndex}
-                      onClick={() => selectScene(idx)}
-                    >
-                      <span />
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              {hasMultipleSteps && (
-                <div className={styles.stageNavButtons}>
-                  {!reducedMotion && (
-                    <button
-                      type="button"
-                      data-play-control="true"
-                      className={styles.stageCtrlBtn}
-                      aria-label={paused ? "Play scenes" : "Pause scenes"}
-                      onClick={() => {
-                        setPaused((currentlyPaused) => {
-                          const nextPaused = !currentlyPaused;
-                          setFocusOverridePlay(!nextPaused);
-                          return nextPaused;
-                        });
-                      }}
-                    >
-                      {paused ? "▶" : "❚❚"}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className={styles.stageCtrlBtn}
-                    aria-label="Previous moment"
-                    onClick={stepPrevious}
-                  >
-                    ←
-                  </button>
-                  <button
-                    type="button"
-                    className={styles.stageCtrlBtn}
-                    aria-label="Next moment"
-                    onClick={stepNext}
-                  >
-                    →
-                  </button>
-                </div>
-              )}
-
-              <Link href="/games" className={styles.stageAllGamesLink}>
-                All games <span aria-hidden="true">→</span>
-              </Link>
             </div>
           </div>
         ) : loadState === "loading" ? (

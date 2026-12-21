@@ -180,11 +180,18 @@ afterEach(async () => {
   }
 });
 
+function clickStageSide(container: HTMLElement, side: "left" | "right") {
+  const stage = container.querySelector("section") as HTMLElement;
+  stage.getBoundingClientRect = () =>
+    ({ left: 0, top: 0, width: 1200, height: 680, right: 1200, bottom: 680, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+  fireEvent.click(stage, { clientX: side === "right" ? 960 : 240, clientY: 320 });
+}
+
 describe("HomepageBroadcastStage", () => {
-  test("renders head-attached House thought bubble with dots, transitions to speech bubble with caret, and switches cleanly to Werewolf", () => {
+  test("renders minimal Watch/Pause/Mute controls, supports left/right stage click, mobile swipe, keyboard arrows, and switches cleanly to Werewolf", () => {
     const view = render(<HomepageBroadcastStage initialScenes={SAMPLE_SCENES} />);
 
-    // Sub-phase 1: Head-attached thought bubble + trailing thought dots + thinking vignette
+    // Sub-phase 1: Head-attached thought bubble + trailing thought dots + minimal 3-control bar
     expect(view.getByText("Claudia thinks")).toBeTruthy();
     expect(view.getByText(/Lock his vote before revealing mine/)).toBeTruthy();
     expect(view.container.querySelectorAll("[data-thought-tail]").length).toBe(3);
@@ -192,18 +199,40 @@ describe("HomepageBroadcastStage", () => {
     expect(view.getByRole("link", { name: /Watch/ }).getAttribute("href")).toBe(
       "/games/abacus-spill/replay?seq=10",
     );
+    expect(view.getByRole("button", { name: "Pause scenes" })).toBeTruthy();
+    expect(view.getByRole("button", { name: "Unmute scene audio" })).toBeTruthy();
+    // Removed busy chrome from active stage footer
+    expect(view.queryByRole("button", { name: "Previous moment" })).toBeNull();
+    expect(view.queryByRole("button", { name: "Next moment" })).toBeNull();
+    expect(view.queryByRole("group", { name: "Scenes" })).toBeNull();
+    expect(view.queryByRole("link", { name: /All games/ })).toBeNull();
 
-    // Step to sub-phase 2: HouseSpeechFrame with diamond caret attached to Claudia's head
-    fireEvent.click(view.getByRole("button", { name: "Next moment" }));
+    // Right-side click advances to Claudia's speech bubble with diamond caret
+    clickStageSide(view.container, "right");
     expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
     expect(view.container.querySelector("[data-speech-bubble]")).toBeTruthy();
     expect(view.container.querySelector("[data-speech-tail]")).toBeTruthy();
 
-    // Step to Beat 2 (Milo thinks -> Milo speaks)
-    fireEvent.click(view.getByRole("button", { name: "Next moment" }));
+    // Touch swipe left advances to Milo thinks (without double-firing on synthetic click)
+    const stage = view.container.querySelector("section") as HTMLElement;
+    stage.getBoundingClientRect = () =>
+      ({ left: 0, top: 0, width: 390, height: 610, right: 390, bottom: 610, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+    fireEvent.pointerDown(stage, { pointerId: 1, pointerType: "touch", clientX: 300, clientY: 260, button: 0 });
+    fireEvent.pointerUp(stage, { pointerId: 1, pointerType: "touch", clientX: 180, clientY: 265, button: 0 });
+    fireEvent.click(stage, { clientX: 180, clientY: 265 });
     expect(view.getByText("Milo thinks")).toBeTruthy();
-    fireEvent.click(view.getByRole("button", { name: "Next moment" }));
+
+    // Vertical scroll drag does not step forward/backward
+    fireEvent.pointerDown(stage, { pointerId: 2, pointerType: "touch", clientX: 200, clientY: 420, button: 0 });
+    fireEvent.pointerUp(stage, { pointerId: 2, pointerType: "touch", clientX: 210, clientY: 240, button: 0 });
+    expect(view.getByText("Milo thinks")).toBeTruthy();
+
+    // ArrowRight keyboard navigation advances to Milo speaks; swipe right goes back to Milo thinks
+    fireEvent.keyDown(stage, { key: "ArrowRight" });
     expect(view.getByText(/Deal\. We survive tonight together/)).toBeTruthy();
+    fireEvent.pointerDown(stage, { pointerId: 3, pointerType: "touch", clientX: 100, clientY: 260, button: 0 });
+    fireEvent.pointerUp(stage, { pointerId: 3, pointerType: "touch", clientX: 220, clientY: 262, button: 0 });
+    expect(view.getByText("Milo thinks")).toBeTruthy();
 
     // Switch to Werewolf button (aria-pressed) — mystery mode has no thought bubble, goes straight to speech bubble with caret
     const wolfBtn = view.getByRole("button", { name: "Werewolf" });
@@ -217,16 +246,16 @@ describe("HomepageBroadcastStage", () => {
     );
   });
 
-  test("Previous wraps to last beat in single-scene and crosses to preceding scene's final beat (F-018)", () => {
+  test("left-side click wraps to last beat in single-scene and crosses to preceding scene's final beat (F-018)", () => {
     const view = render(<HomepageBroadcastStage initialScenes={SAMPLE_SCENES} />);
-    // Starting at beat 0 thinking -> Previous wraps to beat 1 speaking (Milo)
-    fireEvent.click(view.getByRole("button", { name: "Previous moment" }));
+    // Starting at beat 0 thinking -> left click wraps to beat 1 speaking (Milo)
+    clickStageSide(view.container, "left");
     expect(view.getByText(/Deal\. We survive tonight together/)).toBeTruthy();
-    // Previous again steps to Milo's thinking
-    fireEvent.click(view.getByRole("button", { name: "Previous moment" }));
+    // Left click again steps to Milo's thinking
+    clickStageSide(view.container, "left");
     expect(view.getByText("Milo thinks")).toBeTruthy();
-    // Previous again steps to Claudia's speaking
-    fireEvent.click(view.getByRole("button", { name: "Previous moment" }));
+    // Left click again steps to Claudia's speaking
+    clickStageSide(view.container, "left");
     expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
   });
 
@@ -253,8 +282,8 @@ describe("HomepageBroadcastStage", () => {
       };
       audioEl.pause = () => {};
 
-      // Step to speaking sub-phase (sets paused=true internally)
-      fireEvent.click(view.getByRole("button", { name: "Next moment" }));
+      // Step to speaking sub-phase via right-side click (sets paused=true internally)
+      clickStageSide(view.container, "right");
       expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
 
       // Explicit unmute still plays audio even under reduced-motion + manual step
@@ -269,24 +298,32 @@ describe("HomepageBroadcastStage", () => {
     }
   });
 
-  test("consumes pending audio completion when Play, unhover, or blur resumes after audio end, and resets on beat change (F-022)", () => {
+  test("consumes pending audio completion when Play, unhover, or blur resumes after audio end, preserves position on visibility change, and resets on beat change (F-022, F-027)", () => {
     // 1. Manual pause -> audio ends -> Play resumes and consumes completion once
     const view = render(<HomepageBroadcastStage initialScenes={SAMPLE_SCENES} />);
     const audioEl = view.container.querySelector("audio")!;
     audioEl.play = () => Promise.resolve();
     audioEl.pause = () => {};
 
-    fireEvent.click(view.getByRole("button", { name: "Next moment" }));
+    clickStageSide(view.container, "right");
     fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
     expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+
+    // Tab hide/show preserves nonzero playback position (F-027)
+    audioEl.currentTime = 1.75;
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    fireEvent(document, new Event("visibilitychange"));
+    Object.defineProperty(document, "hidden", { configurable: true, value: false });
+    fireEvent(document, new Event("visibilitychange"));
+    expect(audioEl.currentTime).toBe(1.75);
 
     fireEvent.ended(audioEl);
     expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
 
     // Stepping back to thinking clears stale ended state; stepping forward again does not skip speaking
-    fireEvent.click(view.getByRole("button", { name: "Previous moment" }));
+    clickStageSide(view.container, "left");
     expect(view.getByText("Claudia thinks")).toBeTruthy();
-    fireEvent.click(view.getByRole("button", { name: "Next moment" }));
+    clickStageSide(view.container, "right");
     expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
     fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
     expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
@@ -299,7 +336,7 @@ describe("HomepageBroadcastStage", () => {
     expect(view.getByText("Milo thinks")).toBeTruthy();
 
     // 2. Hover suspension on Milo speaking -> audio ends -> mouse leave resumes and advances to Claudia thinks
-    fireEvent.click(view.getByRole("button", { name: "Next moment" }));
+    clickStageSide(view.container, "right");
     fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
     expect(view.getByText(/Deal\. We survive tonight together/)).toBeTruthy();
     const stageSection = view.container.querySelector("section")!;
@@ -310,7 +347,7 @@ describe("HomepageBroadcastStage", () => {
     expect(view.getByText("Claudia thinks")).toBeTruthy();
 
     // 3. Focus suspension -> advance to Claudia speaking, unpause, focus Watch, audio ends -> blur advances to Milo thinks
-    fireEvent.click(view.getByRole("button", { name: "Next moment" }));
+    clickStageSide(view.container, "right");
     expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
     fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
     const watchLink = view.getByRole("link", { name: /Watch/ });
@@ -319,84 +356,6 @@ describe("HomepageBroadcastStage", () => {
     expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
     fireEvent.blur(watchLink, { relatedTarget: null });
     expect(view.getByText("Milo thinks")).toBeTruthy();
-  });
-
-  test("reselecting the active speech-only scene restarts audio playback and advances on Play (F-022)", () => {
-    const twoSpeechOnlyScenes: PublicHomepageScenesSnapshot = {
-      schemaVersion: 1,
-      generatedAt: "2026-12-06T12:00:00.000Z",
-      influence: [
-        {
-          ...SAMPLE_SCENES.influence[0]!,
-          id: "inf-1:s1",
-          gameTitle: "First Speech Scene",
-          beats: [
-            {
-              id: "i:dialogue:10",
-              speakerId: "p1",
-              speakerName: "Claudia",
-              thinking: null,
-              speech: "Scene one opening line.",
-              audioUrl: "/api/games/inf-1/audio/v1?audience=public&thinking=off",
-            },
-          ],
-        },
-        {
-          ...SAMPLE_SCENES.influence[0]!,
-          id: "inf-2:s2",
-          gameTitle: "Second Speech Scene",
-          beats: [
-            {
-              id: "i:dialogue:20",
-              speakerId: "p2",
-              speakerName: "Milo",
-              thinking: null,
-              speech: "Scene two response line.",
-              audioUrl: "/api/games/inf-2/audio/v1?audience=public&thinking=off",
-            },
-          ],
-        },
-      ],
-      werewolf: [],
-    };
-
-    const view = render(<HomepageBroadcastStage initialScenes={twoSpeechOnlyScenes} />);
-    const audioEl = view.container.querySelector("audio")!;
-    let playCalls = 0;
-    audioEl.play = () => {
-      playCalls += 1;
-      return Promise.resolve();
-    };
-    audioEl.pause = () => {};
-
-    // Pause, unmute, let scene 1 play partway and finish
-    fireEvent.click(view.getByRole("button", { name: "Pause scenes" }));
-    fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
-    expect(playCalls).toBe(1);
-    audioEl.currentTime = 2.4;
-    fireEvent.ended(audioEl);
-    expect(view.getByText(/Scene one opening line/)).toBeTruthy();
-
-    // Reselecting already-active scene 1 rewinds currentTime to 0 and restarts playback cleanly (F-022, F-031)
-    fireEvent.click(view.getByRole("button", { name: /Show scene 1/ }));
-    expect(playCalls).toBe(2);
-    expect(audioEl.currentTime).toBe(0);
-
-    // Press Play -> stays on scene 1 until the fresh ended event arrives
-    fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
-    expect(view.getByText(/Scene one opening line/)).toBeTruthy();
-
-    // Subsequent tab hide/show must preserve nonzero playback position (F-027)
-    audioEl.currentTime = 1.75;
-    Object.defineProperty(document, "hidden", { configurable: true, value: true });
-    fireEvent(document, new Event("visibilitychange"));
-    Object.defineProperty(document, "hidden", { configurable: true, value: false });
-    fireEvent(document, new Event("visibilitychange"));
-    expect(audioEl.currentTime).toBe(1.75);
-
-    // Fresh ended event advances cleanly to scene 2
-    fireEvent.ended(audioEl);
-    expect(view.getByText(/Scene two response line/)).toBeTruthy();
   });
 
   test("anchors speech caret and thought-tail dots to measured headRectangle and handles wide cutouts vs avatar fallbacks (F-029, F-032)", () => {
@@ -450,7 +409,7 @@ describe("HomepageBroadcastStage", () => {
     const highDotCenterY = Number.parseFloat(highDots[0]!.style.top) + Number.parseFloat(highDots[0]!.style.height) / 2;
     expect(Math.abs(highDotCenterY - expectedHighY)).toBeLessThan(2);
 
-    fireEvent.click(viewHigh.getByRole("button", { name: "Next moment" }));
+    clickStageSide(viewHigh.container, "right");
     const highSlot = anchorHigh.querySelector('[data-side="right"]') as HTMLElement;
     const highTail = anchorHigh.querySelector("[data-speech-tail]") as HTMLElement;
     const highCaretCenterY = Number.parseFloat(highSlot.style.top) + 2 + Number.parseFloat(highTail.style.top) + 8;
@@ -470,7 +429,7 @@ describe("HomepageBroadcastStage", () => {
     const lowDotCenterY = Number.parseFloat(lowDots[0]!.style.top) + Number.parseFloat(lowDots[0]!.style.height) / 2;
     expect(Math.abs(lowDotCenterY - expectedLowY)).toBeLessThan(2);
 
-    fireEvent.click(viewLow.getByRole("button", { name: "Next moment" }));
+    clickStageSide(viewLow.container, "right");
     const slot = anchorLow.querySelector('[data-side="right"]') as HTMLElement;
     const tailEl = anchorLow.querySelector("[data-speech-tail]") as HTMLElement;
     expect(tailEl).toBeTruthy();
@@ -510,7 +469,7 @@ describe("HomepageBroadcastStage", () => {
       Object.defineProperty(avImg, "naturalWidth", { configurable: true, value: 600 });
       Object.defineProperty(avImg, "naturalHeight", { configurable: true, value: 900 });
       fireEvent.load(avImg);
-      fireEvent.click(viewAv.getByRole("button", { name: "Next moment" }));
+      clickStageSide(viewAv.container, "right");
       const avSlot = avAnchor.querySelector('[data-side="right"]') as HTMLElement;
       const avTail = avAnchor.querySelector("[data-speech-tail]") as HTMLElement;
       const avCaretY = Number.parseFloat(avSlot.style.top) + 2 + Number.parseFloat(avTail.style.top) + 8;
@@ -584,7 +543,7 @@ describe("HomepageBroadcastStage", () => {
       expect(viewCramped.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
 
       // Stepping from thinking to speaking keeps top placement stable (no 66% -> 88% actor jump, F-028)
-      fireEvent.click(viewCramped.getByRole("button", { name: "Next moment" }));
+      clickStageSide(viewCramped.container, "right");
       expect(viewCramped.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
       expect(crampedAnchor.querySelector('[data-side="top"]')).toBeTruthy();
 
@@ -712,7 +671,7 @@ describe("HomepageBroadcastStage", () => {
       expect(Boolean(topBar.compareDocumentPosition(bubbleAnchor) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
 
       // Step to speaking sub-phase: bottom-pointing speech caret also renders inside bubbleAnchor
-      fireEvent.click(view.getByRole("button", { name: "Next moment" }));
+      clickStageSide(view.container, "right");
       expect(bubbleAnchor.querySelector("[data-speech-bubble]")).toBeTruthy();
       expect(bubbleAnchor.querySelector("[data-speech-tail]")).toBeTruthy();
     } finally {
@@ -743,7 +702,7 @@ describe("HomepageBroadcastStage", () => {
     const thoughtP = view.getByText(longThinking);
     expect(thoughtP.getAttribute("data-dense")).toBe("true");
 
-    fireEvent.click(view.getByRole("button", { name: "Next moment" }));
+    clickStageSide(view.container, "right");
     const speechP = view.getByText(longSpeech);
     expect(speechP.getAttribute("data-dense")).toBe("true");
   });
@@ -781,7 +740,7 @@ describe("HomepageBroadcastStage", () => {
     audioEl.pause = () => {};
 
     // Advance to speaking sub-phase so audio starts playing on beat 1
-    fireEvent.click(view.getByRole("button", { name: "Next moment" }));
+    clickStageSide(view.container, "right");
     fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
 
     const audioToggle = view.getByRole("button", { name: "Unmute scene audio" });
@@ -789,8 +748,8 @@ describe("HomepageBroadcastStage", () => {
     expect(audioToggle.getAttribute("aria-pressed")).toBe("true");
 
     // Advance to beat 2 speaking before first play promise rejects
-    fireEvent.click(view.getByRole("button", { name: "Next moment" }));
-    fireEvent.click(view.getByRole("button", { name: "Next moment" }));
+    clickStageSide(view.container, "right");
+    clickStageSide(view.container, "right");
     fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
 
     await act(async () => {

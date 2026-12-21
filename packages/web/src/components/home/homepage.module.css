@@ -38,6 +38,11 @@
   transition: opacity 240ms ease-out, filter 240ms ease-out;
 }
 
+.broadcastStage[data-navigable="true"] {
+  cursor: pointer;
+  touch-action: pan-y;
+}
+
 .broadcastStage[data-game="werewolf"] {
   --stage-accent-rgb: 248 113 113;
   --stage-mood-rgb: 59 130 246;
@@ -659,9 +664,9 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  min-height: 44px;
-  padding: 10px 18px;
-  border-radius: 12px;
+  min-height: 42px;
+  padding: 9px 18px;
+  border-radius: 999px;
   border: 1px solid rgba(222, 194, 148, 0.45);
   background: rgba(16, 12, 24, 0.84);
   backdrop-filter: blur(12px);
@@ -678,87 +683,35 @@
   transform: translateY(-1px);
 }
 
-.stageIconBtn {
-  width: 44px;
-  height: 44px;
-  border-radius: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  background: rgba(16, 12, 24, 0.82);
-  backdrop-filter: blur(12px);
-  color: var(--text);
+.stageGhostIconBtn {
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: rgba(239, 232, 220, 0.78);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: border-color 160ms ease, color 160ms ease;
+  transition: background-color 150ms ease, color 150ms ease;
 }
 
-.stageIconBtn:hover,
-.stageIconBtn[aria-pressed="true"] {
-  border-color: var(--gold);
+.stageGhostIconBtn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text);
+}
+
+.stageGhostIconBtn[aria-pressed="true"] {
   color: var(--gold-bright);
 }
 
 .stageControlsRow {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
-  gap: 8px 12px;
-}
-
-.stageDots {
-  display: flex;
-  align-items: center;
-}
-
-.stageDots button {
-  display: grid;
-  place-items: center;
-  min-width: 24px;
-  min-height: 36px;
-  padding: 6px 4px;
-  border: 0;
-  background: transparent;
-  cursor: pointer;
-}
-
-.stageDots span {
-  display: block;
-  width: 14px;
-  height: 2.5px;
-  border-radius: 2px;
-  background: rgba(255, 255, 255, 0.25);
-  transition: background-color 160ms ease, width 160ms ease;
-}
-
-.stageDots button[aria-pressed="true"] span {
-  width: 22px;
-  background: var(--gold-bright);
-}
-
-.stageNavButtons {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.stageCtrlBtn {
-  min-width: 36px;
-  min-height: 36px;
-  padding: 4px 8px;
-  border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(14, 11, 22, 0.72);
-  color: #cfc7ba;
-  font-size: 12px;
-  cursor: pointer;
-  transition: border-color 150ms ease, color 150ms ease;
-}
-
-.stageCtrlBtn:hover {
-  border-color: rgba(222, 194, 148, 0.42);
-  color: var(--text);
+  gap: 6px;
 }
 
 .stageAllGamesLink {
