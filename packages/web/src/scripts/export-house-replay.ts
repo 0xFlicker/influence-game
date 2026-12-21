@@ -201,10 +201,27 @@ Use the actual downloaded filename for --selection if your browser renamed or mo
       resolveCanonicalPath(fetchSelectionTarget, true),
       resolveCanonicalPath(plannedBundleDir, false),
     ]);
-    if (
-      isInsideOrEqual(resolve(plannedBundleDir), resolve(fetchSelectionTarget)) ||
-      isInsideOrEqual(canonicalBundleDir, canonicalSelection)
-    ) {
+    const selectionAbs = resolve(fetchSelectionTarget);
+    const bundleAbs = resolve(plannedBundleDir);
+    let traversesBundle =
+      isInsideOrEqual(bundleAbs, selectionAbs) ||
+      isInsideOrEqual(canonicalBundleDir, canonicalSelection);
+    if (!traversesBundle) {
+      // Check every existing prefix along the selection path so a symlinked parent
+      // pointing into the bundle followed by an outward symlink is also rejected.
+      let prefix = dirname(selectionAbs);
+      while (true) {
+        const canonicalPrefix = await resolveCanonicalPath(prefix, false);
+        if (isInsideOrEqual(canonicalBundleDir, canonicalPrefix)) {
+          traversesBundle = true;
+          break;
+        }
+        const parent = dirname(prefix);
+        if (parent === prefix) break;
+        prefix = parent;
+      }
+    }
+    if (traversesBundle) {
       throw new Error("Selection output path cannot be inside the replay .bundle directory being prepared");
     }
   }

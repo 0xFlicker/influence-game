@@ -698,6 +698,7 @@ describe("fetchAndFreezeProductionSelection & saveProductionSelectionFile", () =
       join(existingBundleDir, "..archive", "selection.json"),
       join(symlinkParent, "selection.json"),
       outwardLinkInBundle,
+      join(symlinkParent, "outward-link.json"),
     ]) {
       const nestedProc = Bun.spawn(
         [
