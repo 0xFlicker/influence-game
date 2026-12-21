@@ -503,6 +503,49 @@ function previewStageImages(root: HTMLDivElement | null, includePreloads: boolea
   });
 }
 
+/** Cancels pending animation frames on unmount and guards against post-teardown missing globals. */
+export function createAnimationFrameWaiter() {
+  let cancelled = false;
+  let pendingId: number | null = null;
+  let settle: (() => void) | null = null;
+
+  const cancel = () => {
+    cancelled = true;
+    const id = pendingId;
+    pendingId = null;
+    if (id !== null && typeof globalThis.cancelAnimationFrame === "function") {
+      globalThis.cancelAnimationFrame(id);
+    }
+    const resolve = settle;
+    settle = null;
+    resolve?.();
+  };
+
+  const waitTwoFrames = () =>
+    new Promise<void>((resolve) => {
+      if (cancelled || typeof globalThis.requestAnimationFrame !== "function") {
+        resolve();
+        return;
+      }
+      settle = resolve;
+      pendingId = globalThis.requestAnimationFrame(() => {
+        pendingId = null;
+        if (cancelled || typeof globalThis.requestAnimationFrame !== "function") {
+          settle = null;
+          resolve();
+          return;
+        }
+        pendingId = globalThis.requestAnimationFrame(() => {
+          pendingId = null;
+          settle = null;
+          resolve();
+        });
+      });
+    });
+
+  return { cancel, waitTwoFrames };
+}
+
 /** Player buffers at the requested frame. Stale media completion cannot resume a newer seek. */
 function PreviewFrameReady({frame, stage, content, pendingPrivateMedia = false}: {frame: number; stage: RefObject<HTMLDivElement | null>; content: ReplayManifest; pendingPrivateMedia?: boolean}) {
   const {delayPlayback} = useBufferState();
@@ -518,9 +561,11 @@ function PreviewFrameReady({frame, stage, content, pendingPrivateMedia = false}:
     // while scenes still settling preload dimensions (`data-scene-loading`) or undecoded images buffer cleanly.
     if (document.fonts.status === "loaded" && !hasSceneLoading && currentPictures.every(image => image.complete && image.naturalWidth > 0)) return;
     const waiting = delayPlayback();
+    const frameWaiter = createAnimationFrameWaiter();
     let active = true;
     void (async () => {
       await document.fonts.ready;
+      if (!active) return;
       for (let pass = 0; pass < 2; pass++) {
         const sceneLoading = Boolean(stage.current?.querySelector("[data-scene-loading]"));
         const pictures = previewStageImages(stage.current, sceneLoading);
@@ -534,7 +579,7 @@ function PreviewFrameReady({frame, stage, content, pendingPrivateMedia = false}:
         const stillLoading = Boolean(stage.current?.querySelector("[data-scene-loading]"));
         const visibleReady = previewStageImages(stage.current, stillLoading).every(image => image.complete && image.naturalWidth > 0);
         if (!sceneLoading && !stillLoading && visibleReady) break;
-        await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+        await frameWaiter.waitTwoFrames();
         if (!active) return;
       }
       if (active) waiting.unblock();
@@ -543,7 +588,7 @@ function PreviewFrameReady({frame, stage, content, pendingPrivateMedia = false}:
       setFailure({frame, content, error: cause instanceof Error ? cause : new Error(String(cause))});
       waiting.unblock();
     });
-    return () => {active = false; waiting.unblock();};
+    return () => {active = false; frameWaiter.cancel(); waiting.unblock();};
   }, [frame, stage, content, delayPlayback, pendingPrivateMedia]);
   if (failure?.frame === frame && failure.content === content) throw failure.error;
   return null;
@@ -567,9 +612,11 @@ function PreparedFrame({
   } | null>(null);
   useLayoutEffect(() => {
     const handle = delayRender(`Replay layout ${frame}`);
+    const frameWaiter = createAnimationFrameWaiter();
     let active = true;
     void (async () => {
       await document.fonts.ready;
+      if (!active) return;
       for (let pass = 0; pass < 2; pass++) {
         await Promise.all(
           Array.from(document.images).map((image) => {
@@ -579,9 +626,9 @@ function PreparedFrame({
             return image.decode();
           }),
         );
-        await new Promise<void>((resolve) =>
-          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-        );
+        if (!active) return;
+        await frameWaiter.waitTwoFrames();
+        if (!active) return;
       }
       if (active)
         setReady({ frame, handle, json: JSON.stringify(capture ?? {}) });
@@ -590,6 +637,7 @@ function PreparedFrame({
     });
     return () => {
       active = false;
+      frameWaiter.cancel();
       continueRender(handle);
     };
   }, [frame, capture]);
