@@ -701,9 +701,13 @@ export function parseArgs(argv = process.argv.slice(2)): SimArgs {
       );
     } else if (
       arg === "--power-lobby-after-vote" ||
+      arg?.startsWith("--power-lobby-after-vote=") ||
       arg === "--power-lobby" ||
+      arg?.startsWith("--power-lobby=") ||
       arg === "--no-power-lobby-after-vote" ||
-      arg === "--no-power-lobby"
+      arg?.startsWith("--no-power-lobby-after-vote=") ||
+      arg === "--no-power-lobby" ||
+      arg?.startsWith("--no-power-lobby=")
     ) {
       throw new Error(
         `${arg} is unavailable: the classic Power phase has been retired and new simulations run the format kernel (vote -> format_menu).`,
@@ -1532,9 +1536,6 @@ export function renderMarkdownSummary(stats: AggregateStats, results: GameResult
   lines.push("# Simulation Results");
   lines.push("");
   if (stats.metadata.variant) lines.push(`**Variant:** ${stats.metadata.variant}`);
-  if (stats.metadata.powerLobbyAfterVote !== undefined) {
-    lines.push(`**Power Lobby after vote:** ${stats.metadata.powerLobbyAfterVote ? "on" : "off"}`);
-  }
   lines.push(`**Git:** ${stats.metadata.git.commitShortSha ?? "unknown"} (${stats.metadata.git.branch ?? "unknown branch"}${stats.metadata.git.isDirty ? ", dirty" : ""})`);
   lines.push(`**Command:** \`${stats.metadata.command}\``);
   lines.push(`**Timestamp:** ${stats.metadata.timestamp}`);

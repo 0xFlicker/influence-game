@@ -5,8 +5,8 @@ import type { PublishedAudioTrack } from "@influence/engine/audio-track";
 import { prepareReplayBundle } from "../lib/replay-export/prepare";
 import { renderReplay } from "../lib/replay-export/render";
 import { parseArgs } from "node:util";
-import { isAbsolute, join, relative, resolve } from "node:path";
-import { readFile, writeFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { readFile, realpath, writeFile } from "node:fs/promises";
 import { buildPuzzlerExportCues } from "../components/games/puzzler/puzzler-cues";
 import {loadProductionReplaySource,type ProductionSnapshot} from "../lib/replay-export/production-source";
 import {bindInfluenceProductionPresentation,bindWerewolfProductionPresentation} from "../lib/replay-export/production-presentation";
@@ -153,9 +153,30 @@ Use the actual downloaded filename for --selection if your browser renamed or mo
     throw new Error("Selection output exists; choose another path or --overwrite");
   const output = args.output ? resolveInput(args.output) : null;
   if (fetchSelectionTarget && output && !args.bundle) {
-    const plannedBundleDir = resolve(output.replace(/\.mp4$/, ".bundle"));
-    const rel = relative(plannedBundleDir, resolve(fetchSelectionTarget));
-    if (rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))) {
+    const resolveCanonicalPath = async (targetPath: string): Promise<string> => {
+      const absolute = resolve(targetPath);
+      const trailingSegments: string[] = [];
+      let current = absolute;
+      while (true) {
+        try {
+          const canonical = await realpath(current);
+          return trailingSegments.length > 0 ? join(canonical, ...trailingSegments.reverse()) : canonical;
+        } catch {
+          const parent = dirname(current);
+          if (parent === current) {
+            return absolute;
+          }
+          trailingSegments.push(basename(current));
+          current = parent;
+        }
+      }
+    };
+    const [canonicalSelection, canonicalBundleDir] = await Promise.all([
+      resolveCanonicalPath(fetchSelectionTarget),
+      resolveCanonicalPath(output.replace(/\.mp4$/, ".bundle")),
+    ]);
+    const rel = relative(canonicalBundleDir, canonicalSelection);
+    if (!(rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel))) {
       throw new Error("Selection output path cannot be inside the replay .bundle directory being prepared");
     }
   }

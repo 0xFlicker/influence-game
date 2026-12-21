@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -681,28 +681,37 @@ describe("fetchAndFreezeProductionSelection & saveProductionSelectionFile", () =
     expect(await existsProc.exited).toBe(1);
     expect(existsErr).toContain("Selection output exists");
 
-    // F-006: reject selection path inside the sibling .bundle directory even with --overwrite
+    // F-006: reject selection path inside the sibling .bundle directory even with --overwrite,
+    // including two-dot filenames (..cut.json, ..archive/selection.json) and symlinked parents
     const outMp4 = join(tempDir, "nested-export.mp4");
     const existingBundleDir = join(tempDir, "nested-export.bundle");
     await mkdir(existingBundleDir, { recursive: true });
-    const nestedSelection = join(existingBundleDir, "selection.json");
-    const nestedProc = Bun.spawn(
-      [
-        "bun",
-        "run",
-        scriptPath,
-        "my-slug",
-        "--fetch-selection",
-        nestedSelection,
-        "--output",
-        outMp4,
-        "--overwrite",
-      ],
-      { stdout: "pipe", stderr: "pipe" },
-    );
-    const nestedErr = await new Response(nestedProc.stderr).text();
-    expect(await nestedProc.exited).toBe(1);
-    expect(nestedErr).toContain("cannot be inside the replay .bundle directory");
+    const symlinkParent = join(tempDir, "bundle-link");
+    await symlink(existingBundleDir, symlinkParent, "dir");
+    for (const nestedSelection of [
+      join(existingBundleDir, "selection.json"),
+      join(existingBundleDir, "..cut.json"),
+      join(existingBundleDir, "..archive", "selection.json"),
+      join(symlinkParent, "selection.json"),
+    ]) {
+      const nestedProc = Bun.spawn(
+        [
+          "bun",
+          "run",
+          scriptPath,
+          "my-slug",
+          "--fetch-selection",
+          nestedSelection,
+          "--output",
+          outMp4,
+          "--overwrite",
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      const nestedErr = await new Response(nestedProc.stderr).text();
+      expect(await nestedProc.exited).toBe(1);
+      expect(nestedErr).toContain("cannot be inside the replay .bundle directory");
+    }
   });
 
   test("F-002: bindPublishedRecordingsForSelection rejects ambiguous cues, speaker mismatch, text hash mismatch, and invalid duration", async () => {

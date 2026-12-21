@@ -302,9 +302,13 @@ describe("simulation variant config", () => {
 
   it("rejects the retired classic Power Lobby option before provider work", () => {
     expect(() => parseArgs(["--power-lobby-after-vote"])).toThrow("classic Power phase has been retired");
+    expect(() => parseArgs(["--power-lobby-after-vote=true"])).toThrow("classic Power phase has been retired");
     expect(() => parseArgs(["--power-lobby"])).toThrow("classic Power phase has been retired");
+    expect(() => parseArgs(["--power-lobby=true"])).toThrow("classic Power phase has been retired");
     expect(() => parseArgs(["--no-power-lobby-after-vote"])).toThrow("classic Power phase has been retired");
+    expect(() => parseArgs(["--no-power-lobby-after-vote=false"])).toThrow("classic Power phase has been retired");
     expect(() => parseArgs(["--no-power-lobby"])).toThrow("classic Power phase has been retired");
+    expect(() => parseArgs(["--no-power-lobby=false"])).toThrow("classic Power phase has been retired");
 
     const previous = process.env.INFLUENCE_SIM_POWER_LOBBY_AFTER_VOTE;
     process.env.INFLUENCE_SIM_POWER_LOBBY_AFTER_VOTE = "true";
@@ -418,7 +422,6 @@ describe("simulation variant config", () => {
       callCount: 1,
     };
     const metadata = {
-      powerLobbyAfterVote: false,
       timestamp: "2026-07-24T00:00:00.000Z",
       command: "bun run simulate -- --flex",
       cwd: "/repo",
@@ -428,7 +431,6 @@ describe("simulation variant config", () => {
         players: 8,
         personas: null,
         model: "gpt-5-mini",
-        powerLobbyAfterVote: false,
         gameTimeoutMs: 600000,
         llmTimeoutMs: 900000,
         flex: true,
@@ -457,7 +459,7 @@ describe("simulation variant config", () => {
     expect(stats.tokenUsage.tierAwareCost?.fallbackCost).toBeCloseTo(0.00025, 10);
     expect(stats.tokenUsage.flexCostEstimates?.find((estimate) => estimate.model === "gpt-5-mini")?.totalCost).toBeCloseTo(0.00075, 10);
     const summary = renderMarkdownSummary(stats, []);
-    expect(summary).toContain("**Power Lobby after vote:** off");
+    expect(summary).not.toContain("**Power Lobby after vote:**");
     expect(summary).not.toContain("**Variant:**");
     expect(summary).toContain("## Flex Run Cost");
     expect(summary).toContain("- Flex: 1 calls, $0.0006 estimated.");

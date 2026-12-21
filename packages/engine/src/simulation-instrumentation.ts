@@ -40,8 +40,6 @@ export interface SimulatorArgsSnapshot {
   }>;
   /** @deprecated Historical batch metadata label retained for reading old simulation artifacts. */
   variant?: string;
-  /** Whether the experimental post-vote Power Lobby discussion phase was enabled. */
-  powerLobbyAfterVote?: boolean;
   /** Whole-game timeout ms, or null when none was requested. */
   gameTimeoutMs: number | null;
   llmTimeoutMs: number;
@@ -64,8 +62,6 @@ export interface GitMetadata {
 export interface SimulationRunMetadata {
   /** @deprecated Historical batch metadata label retained for reading old simulation artifacts. */
   variant?: string;
-  /** Whether the experimental post-vote Power Lobby discussion phase was enabled. */
-  powerLobbyAfterVote?: boolean;
   timestamp: string;
   command: string;
   cwd: string;
