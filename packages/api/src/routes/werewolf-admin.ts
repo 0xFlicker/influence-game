@@ -169,7 +169,7 @@ export function createWerewolfAdminRoutes(db: DrizzleDB) {
       } : null;
       const productionCost = productionCostByGameId.get(game.id) ?? { knownCostMicrousd: 0, attemptCount: 0, unpricedAttempts: 0 };
       let visualRecoveryEligible = game.status === "completed";
-      if (!visualRecoveryEligible && game.status === "suspended" && !error) {
+      if (!visualRecoveryEligible && game.status === "suspended" && game.startedAt && !error) {
         try {
           visualRecoveryEligible = Boolean(await readWerewolfVisualPause(db, game.id));
         } catch (cause) {

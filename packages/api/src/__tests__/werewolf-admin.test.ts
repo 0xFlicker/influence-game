@@ -547,6 +547,25 @@ test("Werewolf admin listing includes house cuts, trailer status, and production
   expect(malformedRows.find(row => row.id === running.id)).toMatchObject({ id: running.id, visualRecoveryEligible: false });
   expect(malformedRows.find(row => row.id === completed.id)).toMatchObject({ id: completed.id, visualRecoveryEligible: true });
 
+  // Suspended game without startedAt and with empty event history must not fail the listing.
+  await db.insert(schema.games).values({
+    id: "unstarted-suspended-wolf",
+    slug: "unstarted-suspended-wolf",
+    gameKind: "werewolf",
+    status: "suspended",
+    maxPlayers: 6,
+    startedAt: null,
+    config: JSON.stringify({
+      rulesVersion: 8,
+      visualPause: { kind: "werewolf", id: "pause-unstarted", boundarySequence: 1, work: { kind: "scene", roomId: "lobby" }, pausedAt: "2026-12-12T00:00:00.000Z", reason: "unstarted" },
+    }),
+  });
+  const unstartedSuspendedResponse = await app.request("/api/admin/werewolf?visibility=all", { headers });
+  expect(unstartedSuspendedResponse.status).toBe(200);
+  const unstartedSuspendedRows = await unstartedSuspendedResponse.json() as Array<Record<string, unknown>>;
+  expect(unstartedSuspendedRows.find(row => row.id === "unstarted-suspended-wolf")).toMatchObject({ id: "unstarted-suspended-wolf", visualRecoveryEligible: false });
+  expect(unstartedSuspendedRows.find(row => row.id === completed.id)).toMatchObject({ id: completed.id, visualRecoveryEligible: true });
+
   await db.update(schema.games).set({ config: JSON.stringify({ rulesVersion: 8 }) }).where(eq(schema.games.id, running.id));
   const providerSuspendedRows = await (await app.request("/api/admin/werewolf?visibility=all", { headers })).json() as Array<Record<string, unknown>>;
   expect(providerSuspendedRows.find(row => row.id === running.id)).toMatchObject({ id: running.id, visualRecoveryEligible: false });
