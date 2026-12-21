@@ -518,18 +518,36 @@ describe("HomepageBroadcastStage", () => {
       viewAv.unmount();
     }
 
-    // 5. Cramped desktop (~730px) holds data-bubble-top="true" across BOTH thinking and speaking, and remeasures on actor resize (F-028, F-033)
-    const resizeCallbacks: Array<() => void> = [];
+    // 5. Cramped desktop (~730px) holds data-bubble-top="true" across BOTH thinking and speaking,
+    //    tracks real observed elements on ResizeObserver, remeasures actor-only height changes,
+    //    and converges without oscillation at the 880x750 narrow-avatar threshold (F-028, F-033)
+    const observers: Array<{ observed: Set<Element>; cb: () => void }> = [];
+    const dispatchResizeFor = (target: Element) => {
+      act(() => {
+        for (const entry of observers) {
+          if (entry.observed.has(target)) entry.cb();
+        }
+      });
+    };
     const prevResizeObserver = globalThis.ResizeObserver;
     globalThis.ResizeObserver = class MockResizeObserver {
-      private cb: () => void;
+      private entry: { observed: Set<Element>; cb: () => void };
       constructor(cb: ResizeObserverCallback) {
-        this.cb = () => cb([], this as unknown as ResizeObserver);
-        resizeCallbacks.push(this.cb);
+        this.entry = {
+          observed: new Set(),
+          cb: () => cb([], this as unknown as ResizeObserver),
+        };
+        observers.push(this.entry);
       }
-      observe() {}
-      unobserve() {}
-      disconnect() {}
+      observe(el: Element) {
+        this.entry.observed.add(el);
+      }
+      unobserve(el: Element) {
+        this.entry.observed.delete(el);
+      }
+      disconnect() {
+        this.entry.observed.clear();
+      }
     } as unknown as typeof ResizeObserver;
 
     try {
@@ -570,22 +588,57 @@ describe("HomepageBroadcastStage", () => {
       expect(viewCramped.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
       expect(crampedAnchor.querySelector('[data-side="top"]')).toBeTruthy();
 
-      // Resizing from cramped (730px, 66% actor height) to wide (1280px, 88% actor height) updates caret to new 88% headY (F-033)
+      // Resizing cast layer to wide (1280px) exits top mode; dispatching an actor-only resize event updates caret to 88% headY (F-033)
       width = 1280;
-      act(() => {
-        for (const cb of resizeCallbacks) cb();
-      });
+      dispatchResizeFor(crampedCast);
       expect(viewCramped.container.querySelector('section[data-bubble-top="true"]')).toBeNull();
       actorHeight = 568;
-      act(() => {
-        for (const cb of resizeCallbacks) cb();
-      });
+      dispatchResizeFor(crampedActor);
       const wideSlot = crampedAnchor.querySelector('[data-side="right"]') as HTMLElement;
       const wideTail = crampedAnchor.querySelector("[data-speech-tail]") as HTMLElement;
       const wideCaretCenterY = Number.parseFloat(wideSlot.style.top) + 2 + Number.parseFloat(wideTail.style.top) + 8;
       // 800x1400 cutout in 280x(568*1.48) -> renderedH = 280 / (800/1400) = 490, DEFAULT_CUTOUT_HEAD y=0.03, h=0.14
       const expectedWideY = expectedHeadY(490, 0.03, 0.14, 568);
       expect(Math.abs(wideCaretCenterY - expectedWideY)).toBeLessThan(2);
+      viewCramped.unmount();
+
+      // 6. Threshold oscillation probe: 880x750 centered 450x1000 narrow avatar converges in top mode across repeated actor height notifications (F-033)
+      const narrowAvatarCentered: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            actors: [
+              SAMPLE_SCENES.influence[0]!.actors[1]!,
+              { playerId: "p1", name: "Claudia", avatarUrl: "/avatars/tall-avatar.png", cutoutUrl: null, personaKey: "claudia", headRectangle: null },
+              { playerId: "p3", name: "Iris", avatarUrl: "/avatars/iris.png", cutoutUrl: "/avatars/iris.png", personaKey: "iris" },
+            ],
+          },
+        ],
+      };
+      const viewThresh = render(<HomepageBroadcastStage initialScenes={narrowAvatarCentered} />);
+      const threshCast = viewThresh.container.querySelector("[data-cast-layer]") as HTMLDivElement;
+      const threshAnchor = viewThresh.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
+      const threshActor = viewThresh.container.querySelector('[data-active="true"]') as HTMLDivElement;
+      let threshActorH = 604; // 88% of 686
+      threshCast.getBoundingClientRect = () =>
+        ({ left: 0, top: 64, width: 880, height: 686, right: 880, bottom: 750, x: 0, y: 64, toJSON: () => ({}) }) as DOMRect;
+      threshAnchor.getBoundingClientRect = () =>
+        ({ left: 32, top: 86, width: 816, height: 500, right: 848, bottom: 586, x: 32, y: 86, toJSON: () => ({}) }) as DOMRect;
+      Object.defineProperty(threshActor, "offsetWidth", { configurable: true, value: 360 });
+      Object.defineProperty(threshActor, "offsetHeight", { configurable: true, get: () => threshActorH });
+      const threshImg = viewThresh.getByAltText("Claudia") as HTMLImageElement;
+      Object.defineProperty(threshImg, "naturalWidth", { configurable: true, value: 450 });
+      Object.defineProperty(threshImg, "naturalHeight", { configurable: true, value: 1000 });
+      fireEvent.load(threshImg);
+      expect(viewThresh.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
+
+      // Simulating CSS shrinking actor to 66% (453px) and firing ResizeObserver must remain stably in top mode (zero oscillation)
+      threshActorH = 453;
+      dispatchResizeFor(threshActor);
+      expect(viewThresh.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
+      dispatchResizeFor(threshActor);
+      expect(viewThresh.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
     } finally {
       globalThis.ResizeObserver = prevResizeObserver;
     }

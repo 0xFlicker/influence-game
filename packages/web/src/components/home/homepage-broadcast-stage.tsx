@@ -30,6 +30,8 @@ interface MeasuredHeadAnchor {
   headX: number;
   headY: number;
   headRadius: number;
+  /** Stable head radius computed at the 88% beside-layout height so top-vs-beside placement never oscillates. */
+  besideHeadRadius: number;
   anchorWidth: number;
   anchorHeight: number;
 }
@@ -552,10 +554,20 @@ export function HomepageBroadcastStage({
         Math.min(165, renderedW * 0.44),
       );
 
+      // Compute beside-vs-top clearance from stable 88% desktop height so 66% <-> 88% CSS changes cannot oscillate (F-033).
+      const stableDesktopBoxH = castRect.height * 0.88 * ACTOR_IMG_HEIGHT_RATIO;
+      const stableDesktopRenderedW = Math.min(boxW, stableDesktopBoxH * aspect);
+      const besideHeadRadius = clamp(
+        head.width * stableDesktopRenderedW * ACTIVE_ACTOR_SCALE * 0.52,
+        38,
+        Math.min(165, stableDesktopRenderedW * 0.44),
+      );
+
       const next: MeasuredHeadAnchor = {
         headX: headScreenX - anchorRect.left,
         headY: headScreenY - anchorRect.top,
         headRadius,
+        besideHeadRadius,
         anchorWidth: anchorRect.width,
         anchorHeight: anchorRect.height,
       };
@@ -564,6 +576,7 @@ export function HomepageBroadcastStage({
         && Math.abs(prev.headX - next.headX) < 0.5
         && Math.abs(prev.headY - next.headY) < 0.5
         && Math.abs(prev.headRadius - next.headRadius) < 0.5
+        && Math.abs(prev.besideHeadRadius - next.besideHeadRadius) < 0.5
         && Math.abs(prev.anchorWidth - next.anchorWidth) < 0.5
         && Math.abs(prev.anchorHeight - next.anchorHeight) < 0.5
           ? prev
@@ -588,9 +601,9 @@ export function HomepageBroadcastStage({
     const margin = 12;
     const beatNeedsTopCheckGap = activeBeat?.thinking ? 80 : 26;
     const worstRoomRight =
-      measuredHead.anchorWidth - (measuredHead.headX + measuredHead.headRadius + beatNeedsTopCheckGap) - margin;
+      measuredHead.anchorWidth - (measuredHead.headX + measuredHead.besideHeadRadius + beatNeedsTopCheckGap) - margin;
     const worstRoomLeft =
-      measuredHead.headX - measuredHead.headRadius - beatNeedsTopCheckGap - margin;
+      measuredHead.headX - measuredHead.besideHeadRadius - beatNeedsTopCheckGap - margin;
     if (Math.max(worstRoomRight, worstRoomLeft) < MIN_BESIDE_BUBBLE_WIDTH) {
       return null;
     }
