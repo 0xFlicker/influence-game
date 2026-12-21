@@ -5,7 +5,9 @@ import {
   MCP_OAUTH_CLIENT_ID,
   MCP_OAUTH_SCOPE,
   buildMcpOAuthAuthorizeBody,
+  describeMcpOAuthClient,
   parseMcpOAuthSearchParams,
+  summarizeRequestedMcpScopes,
 } from "../lib/mcp-oauth";
 
 const authorizeClientSource = readFileSync(
@@ -139,5 +141,69 @@ describe("MCP OAuth authentication boundary", () => {
     );
     expect(authorizeClientSource).not.toContain("router.push");
     expect(authorizeClientSource).not.toContain("router.replace");
+  });
+});
+
+describe("MCP OAuth display helpers", () => {
+  it("classifies hosted AI assistants and local loopback clients for display only", () => {
+    expect(describeMcpOAuthClient({
+      client_id: "c1",
+      redirect_uri: "https://chatgpt.com/connector/oauth/_syG1DzKsjXV",
+    })).toEqual({ name: "ChatGPT", kind: "hosted", hostLabel: "chatgpt.com" });
+
+    expect(describeMcpOAuthClient({
+      client_id: "c2",
+      redirect_uri: "https://claude.ai/api/mcp/auth_callback",
+    })).toEqual({ name: "Claude", kind: "hosted", hostLabel: "claude.ai" });
+
+    expect(describeMcpOAuthClient({
+      client_id: "c3",
+      redirect_uri: "https://grok.com/connectors-oauth-exchange-code/",
+    })).toEqual({ name: "Grok", kind: "hosted", hostLabel: "grok.com" });
+
+    expect(describeMcpOAuthClient({
+      client_id: "c4",
+      redirect_uri: "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-abcdef0123456789",
+    })).toEqual({
+      name: "Gemini",
+      kind: "hosted",
+      hostLabel: "oauth-redirect.googleusercontent.com",
+    });
+
+    expect(describeMcpOAuthClient({
+      client_id: "c5",
+      redirect_uri: "https://antigravity.google/oauth-callback",
+    })).toEqual({ name: "Antigravity", kind: "hosted", hostLabel: "antigravity.google" });
+
+    expect(describeMcpOAuthClient({
+      client_id: MCP_OAUTH_CLIENT_ID,
+      redirect_uri: "http://127.0.0.1:34567/oauth/callback",
+    })).toEqual({ name: "Local MCP Client", kind: "local", hostLabel: "127.0.0.1:34567" });
+
+    expect(describeMcpOAuthClient({
+      client_id: "custom-client",
+      redirect_uri: "not-a-url",
+    })).toEqual({ name: "AI Assistant", kind: "hosted", hostLabel: "custom-client" });
+  });
+
+  it("summarizes requested scopes cleanly for signed-out onboarding", () => {
+    const standard = summarizeRequestedMcpScopes("agents:read agents:write games:read");
+    expect(standard.map((item) => item.id)).toEqual(["agents", "games"]);
+    expect(standard[0]?.label).toContain("read & manage");
+
+    const privileged = summarizeRequestedMcpScopes("agents:read producer moderation:read competitions:run assets:manage");
+    expect(privileged.map((item) => item.id)).toEqual([
+      "agents",
+      "producer",
+      "moderation",
+      "competitions",
+      "assets",
+    ]);
+    expect(privileged.filter((item) => item.privileged).map((item) => item.id)).toEqual([
+      "producer",
+      "moderation",
+      "competitions",
+      "assets",
+    ]);
   });
 });

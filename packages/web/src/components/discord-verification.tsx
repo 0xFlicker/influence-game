@@ -47,7 +47,7 @@ function Introduction({ eyebrow, title, children }: { eyebrow?: string; title: s
 }
 
 export function DiscordVerification() {
-  const { ready, authenticated, account, openSignIn, openCreateAccount } = useAuth();
+  const { ready, authenticated, account, openSignIn, openCreateAccount, logout } = useAuth();
   return <div className={styles.shell}>
     <header className={styles.header}>
       <Link href="/" className={styles.wordmark}><Image src="/logo.png" width={32} height={32} alt="" />The House</Link>
@@ -62,7 +62,7 @@ export function DiscordVerification() {
             <button className={styles.primary} onClick={openSignIn}>Sign in to The House <span aria-hidden="true">↗</span></button>
             <p className={styles.secondaryPrompt}>New to The House? <button className={styles.textButton} onClick={openCreateAccount}>Create account</button></p>
           </div>
-        </> : <DiscordSession key={account.publicId} accountId={account.publicId} accountName={account.handle ? `@${account.handle}` : account.displayName ?? "your House account"} />}
+        </> : <DiscordSession key={account.publicId} accountId={account.publicId} accountName={account.handle ? `@${account.handle}` : account.displayName ?? "your House account"} onSwitchHouseAccount={logout} />}
         <p className={styles.privacy}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="3" /><path d="M8 10V7a4 4 0 0 1 8 0v3" /></svg>Private connection. No access to your messages.</p>
       </section>
       <Link href="/dashboard?tab=profile" className={styles.back}><span aria-hidden="true">←</span> Back to your account</Link>
@@ -70,7 +70,7 @@ export function DiscordVerification() {
   </div>;
 }
 
-function DiscordSession({ accountId, accountName }: { accountId: string; accountName: string }) {
+function DiscordSession({ accountId, accountName, onSwitchHouseAccount }: { accountId: string; accountName: string; onSwitchHouseAccount: () => Promise<void> }) {
   const [status, setStatus] = useState<Status | null>(null);
   const [review, setReview] = useState<Review | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -136,7 +136,11 @@ function DiscordSession({ accountId, accountName }: { accountId: string; account
     {error && <p role="alert" className={styles.error}>{error}</p>}
     {review ? <div className={styles.actions}>
       <button disabled={busy} className={styles.primary} onClick={confirm}>Confirm connection <span aria-hidden="true">↗</span></button>
-      <button disabled={busy} className={styles.textButton} onClick={start}>Use a different Discord account</button>
+      <div className={styles.management}>
+        <button disabled={busy} className={styles.textButton} onClick={start}>Use a different Discord account</button>
+        <span aria-hidden="true">·</span>
+        <button disabled={busy} className={styles.textButton} onClick={() => void run(async () => { clearAttempt(); await onSwitchHouseAccount(); })}>Switch House account</button>
+      </div>
     </div> : connection ? <>
       <div className={styles.delivery}>
         <p role="status" className={styles.deliveryStatus}><span className={`${styles.statusDot} ${completed ? styles.statusComplete : ""}`} />{connection.disconnecting ? "Disconnecting: removing your managed server roles." : completed ? "Your last requested role update is complete." : "Your account is connected. Server roles are waiting to be applied."}</p>
@@ -161,7 +165,7 @@ function DiscordSession({ accountId, accountName }: { accountId: string; account
           <button disabled={busy} className={styles.textButton} onClick={() => setConfirmDisconnect(false)}>Cancel</button>
         </div>
       </section>}
-    </> : !status && !error ? <p role="status" className={styles.loading}>Checking your Discord connection…</p> : <div className={styles.actions}><button disabled={busy} className={styles.primary} onClick={start}>Connect Discord <span aria-hidden="true">↗</span></button><p className={styles.deliveryHint}>You’ll review both accounts before connecting.</p></div>}
+    </> : !status && !error ? <p role="status" className={styles.loading}>Checking your Discord connection…</p> : <div className={styles.actions}><button disabled={busy} className={styles.primary} onClick={start}>Connect Discord <span aria-hidden="true">↗</span></button><p className={styles.deliveryHint}>You’ll review both accounts before connecting.</p><button disabled={busy} className={styles.textButton} onClick={() => void run(async () => { clearAttempt(); await onSwitchHouseAccount(); })}>Switch House account</button></div>}
     {busy && <p role="status" className={styles.loading}>Working…</p>}
   </div>;
 }

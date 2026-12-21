@@ -5,15 +5,15 @@ import { HouseColdStartState } from "@/components/cold-start/house-cold-start";
 import { AgentsContent } from "@/app/dashboard/agents/agents-content";
 
 export const metadata = {
-  title: "Agents — Influence",
+  title: "Agents — The House",
 };
 
 export default function AgentsPage() {
   return (
-    <div className="min-h-screen flex flex-col">
+    <div className="influence-page min-h-screen flex flex-col">
       <Nav />
       <main className="flex-1 py-8 w-full">
-        <AuthGate>
+        <AuthGate preset="agents">
           <Suspense
             fallback={
               <div className="mx-auto max-w-5xl px-6">

@@ -16,8 +16,18 @@ if (process.env.HOUSE_CLI_SESSION_CLIENT_TEST !== "1") {
   const originalFetch = globalThis.fetch;
   const names = ["window", "document", "navigator", "localStorage", "HTMLElement", "Node", "Event", "CustomEvent", "StorageEvent"] as const;
   const saved = new Map(names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
-  let dom: Window, authenticated: boolean, ready: boolean, accountId: string, signIns: number;
-  mock.module("@/hooks/use-auth", () => ({ AUTH_GENERATION_KEY: "influence_auth_generation", useAuth: () => ({ ready, authenticated, account: authenticated ? { id: accountId, displayName: "Studio Operator" } : null, openSignIn: () => { signIns++; } }) }));
+  let dom: Window, authenticated: boolean, ready: boolean, accountId: string, signIns: number, createAccounts: number, logouts: number;
+  mock.module("@/hooks/use-auth", () => ({
+    AUTH_GENERATION_KEY: "influence_auth_generation",
+    useAuth: () => ({
+      ready,
+      authenticated,
+      account: authenticated ? { id: accountId, displayName: "Studio Operator" } : null,
+      openSignIn: () => { signIns++; },
+      openCreateAccount: () => { createAccounts++; },
+      logout: async () => { logouts++; authenticated = false; localStorage.removeItem(AUTH_TOKEN_KEY); },
+    }),
+  }));
   const { CliSessionClient } = await import("../app/auth/cli/cli-session-client");
   const request = { apiOrigin: "https://api.house.example", callbackUrl: "http://127.0.0.1:42761/cli-session", state: "x".repeat(43) };
   const authGenerationKey = "influence_auth_generation";
@@ -28,7 +38,7 @@ if (process.env.HOUSE_CLI_SESSION_CLIENT_TEST !== "1") {
   beforeEach(() => {
     dom = new Window({ url: "https://house.example/auth/cli" });
     for (const name of names) Object.defineProperty(globalThis, name, { configurable: true, value: dom[name] });
-    authenticated = true; ready = true; accountId = "operator"; signIns = 0;
+    authenticated = true; ready = true; accountId = "operator"; signIns = 0; createAccounts = 0; logouts = 0;
     localStorage.setItem(AUTH_TOKEN_KEY, "private-app-jwt"); localStorage.setItem(authGenerationKey, "generation-one");
     setApiBase("https://house.example");
   });
@@ -126,5 +136,23 @@ if (process.env.HOUSE_CLI_SESSION_CLIENT_TEST !== "1") {
     await waitFor(() => expect(reads).toHaveLength(1));
     await act(async () => { view.unmount(); resolveRead(Response.json({ id: "operator" })); });
     expect(reads[0]!.options?.signal?.aborted).toBe(true); expect(reads).toHaveLength(1);
+  });
+
+  test("signed-out CLI consent also offers Create account, and signed-in users can switch accounts safely", async () => {
+    authenticated = false; localStorage.removeItem(AUTH_TOKEN_KEY);
+    const reads: Read[] = [];
+    respond(async (url, options) => { reads.push({ url, options }); return Response.json({ id: "operator" }); });
+    const view = render(<CliSessionClient request={request} />);
+    await waitFor(() => expect(signIns).toBe(1));
+    fireEvent.click(view.getByRole("button", { name: "Create account" }));
+    expect(createAccounts).toBe(1);
+    expect(reads).toHaveLength(0);
+
+    authenticated = true; localStorage.setItem(AUTH_TOKEN_KEY, "private-app-jwt");
+    view.rerender(<CliSessionClient request={request} />);
+    fireEvent.click(view.getByRole("button", { name: "Switch account" }));
+    await waitFor(() => expect(logouts).toBe(1));
+    expect(signIns).toBe(2);
+    expect(reads).toHaveLength(0);
   });
 }

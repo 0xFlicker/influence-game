@@ -4,18 +4,21 @@ import { useEffect, useRef, useState } from "react";
 import { parseCliSessionHandoff, type CliSessionRequest } from "@influence/engine/cli-session-contract";
 import { AUTH_GENERATION_KEY, useAuth } from "@/hooks/use-auth";
 import { apiFetch, ApiError, AUTH_TOKEN_KEY, getAuthToken, type AuthMe } from "@/lib/api";
+import styles from "@/app/oauth/mcp/authorize/authorize.module.css";
 
 type HandoffState = { scope: string; phase: "idle" | "checking" | "sending" | "done" | "error"; message?: string };
 class CliHandoffError extends Error {}
 
 export function CliSessionClient({ request }: { request: CliSessionRequest }) {
-  const { ready, authenticated, account, openSignIn } = useAuth();
+  const { ready, authenticated, account, openSignIn, openCreateAccount, logout } = useAuth();
   const scope = JSON.stringify([request.apiOrigin, request.callbackUrl, request.state, authenticated, account?.id]);
   const [handoff, setHandoff] = useState<HandoffState>({ scope, phase: "idle" });
+  const [switchingAccount, setSwitchingAccount] = useState(false);
+  const [switchError, setSwitchError] = useState<string | null>(null);
   const active = useRef<AbortController | null>(null);
   const openedSignIn = useRef(false);
   const phase = handoff.scope === scope ? handoff.phase : "idle";
-  const busy = phase === "checking" || phase === "sending";
+  const busy = phase === "checking" || phase === "sending" || switchingAccount;
 
   useEffect(() => {
     const invalidate = () => {
@@ -43,6 +46,28 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
     openedSignIn.current = true;
     queueMicrotask(openSignIn);
   }, [ready, authenticated, openSignIn]);
+
+  async function handleSwitchAccount() {
+    if (!logout || busy) return;
+    active.current?.abort();
+    active.current = null;
+    setHandoff({ scope, phase: "idle" });
+    setSwitchingAccount(true);
+    setSwitchError(null);
+    try {
+      await logout();
+      openedSignIn.current = true;
+      openSignIn();
+    } catch (error) {
+      setSwitchError(
+        error instanceof Error && error.message.trim()
+          ? error.message
+          : "Could not sign out cleanly. Try again.",
+      );
+    } finally {
+      setSwitchingAccount(false);
+    }
+  }
 
   async function authorize() {
     if (!ready || !authenticated || !account || busy || phase === "done") return;
@@ -93,25 +118,141 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
     }
   }
 
-  return <main className="mx-auto flex w-full max-w-xl flex-1 flex-col justify-center px-6 py-16">
-    <section className="influence-panel space-y-6 rounded-xl p-8" aria-labelledby="cli-session-title">
-      <div className="space-y-3">
-        <p className="influence-table-header text-xs font-semibold uppercase tracking-wider">The House · local CLI</p>
-        <h1 id="cli-session-title" className="influence-phase-title text-3xl font-bold">Authorize local CLI</h1>
-        <p className="influence-copy">Give the waiting terminal your current House session for this API:</p>
-        <p className="influence-copy break-all font-mono text-sm">{request.apiOrigin}</p>
-        <p className="influence-copy-muted text-sm">Only continue if you started this command. The CLI keeps the permissions of your account.</p>
-      </div>
-      {!ready ? <p role="status" className="influence-copy">Preparing sign-in…</p>
-        : !authenticated ? <button type="button" className="influence-button-primary min-h-11 rounded-lg px-4 py-2 text-sm" onClick={openSignIn}>Open sign in</button>
-        : phase === "done" ? <p role="status" className="influence-copy">CLI authorized. Return to your terminal. You can close this tab.</p>
-        : <>
-          <p className="influence-copy">Signed in as {account?.displayName}.</p>
-          <button type="button" disabled={busy} className="influence-button-primary min-h-11 rounded-lg px-4 py-2 text-sm" onClick={() => void authorize()}>
-            {phase === "checking" ? "Checking API session…" : phase === "sending" ? "Authorizing terminal…" : phase === "error" ? "Retry authorization" : "Authorize local CLI"}
-          </button>
-        </>}
-      {handoff.scope === scope && handoff.message && <p role="alert" className="influence-copy">{handoff.message}</p>}
-    </section>
-  </main>;
+  return (
+    <main className={`${styles.main} ${styles.mainCompact}`}>
+      <section className={styles.panel} aria-labelledby="cli-session-title">
+        <div className={styles.panelInner}>
+          <div className={styles.consentHeader}>
+            <p className={styles.eyebrow}>The House · Local CLI</p>
+            <h1 id="cli-session-title" className={styles.title}>
+              Authorize local CLI
+            </h1>
+            <p className={styles.subtitle}>
+              Give the waiting terminal your current House session for this API.
+              Only continue if you started this command — the CLI keeps the permissions of your account.
+            </p>
+          </div>
+
+          <div className={styles.bridgeGrid}>
+            <div className={styles.bridgeNode}>
+              <span className={styles.bridgeIcon} aria-hidden="true">
+                {/* eslint-disable-next-line @next/next/no-img-element -- House brand emblem */}
+                <img src="/logo.png" alt="" />
+              </span>
+              <span className={styles.bridgeKicker}>The House</span>
+              <strong className={styles.bridgeName}>
+                {authenticated ? account?.displayName ?? "Your account" : "Sign in or create account"}
+              </strong>
+              <span className={styles.bridgeMeta}>
+                {authenticated ? "Active session" : "Browser sign-in"}
+              </span>
+            </div>
+            <span className={styles.bridgeLink} aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                <path d="M9 12h6M13 8l4 4-4 4" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            </span>
+            <div className={styles.bridgeNode}>
+              <span className={styles.bridgeIcon} aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
+                  <path d="M4 6h16v12H4zM8 10l3 2.5L8 15M13 15h4" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+              </span>
+              <span className={styles.bridgeKicker}>Target API</span>
+              <strong className={styles.bridgeName}>Local terminal</strong>
+              <span className={`${styles.bridgeMeta} font-mono`}>{request.apiOrigin}</span>
+            </div>
+          </div>
+
+          {!ready ? (
+            <p role="status" className="mt-6 text-sm text-white/75">
+              Preparing sign-in…
+            </p>
+          ) : !authenticated ? (
+            <div className={styles.decisionBar}>
+              <p className={styles.decisionNote}>
+                Sign in with an existing House account or create a new one, then confirm access for your terminal.
+              </p>
+              <div className={styles.decisionButtons}>
+                {typeof openCreateAccount === "function" && (
+                  <button
+                    type="button"
+                    className={styles.secondaryButton}
+                    onClick={openCreateAccount}
+                  >
+                    Create account
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={styles.primaryButton}
+                  onClick={openSignIn}
+                >
+                  Open sign in
+                </button>
+              </div>
+            </div>
+          ) : phase === "done" ? (
+            <div className="mt-6 rounded-xl border border-emerald-400/30 bg-emerald-500/10 p-4">
+              <p role="status" className="text-sm font-medium text-emerald-100">
+                CLI authorized. Return to your terminal. You can close this tab.
+              </p>
+            </div>
+          ) : (
+            <>
+              <div className={styles.accountCard}>
+                <div>
+                  <span className={styles.detailLabel}>Signed in</span>
+                  <p className={styles.detailValue}>Signed in as {account?.displayName}.</p>
+                </div>
+                {typeof logout === "function" && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    className={styles.switchButton}
+                    onClick={() => void handleSwitchAccount()}
+                  >
+                    {switchingAccount ? "Switching…" : "Switch account"}
+                  </button>
+                )}
+              </div>
+
+              <div className={styles.decisionBar}>
+                <p className={styles.decisionNote}>
+                  Switching accounts keeps this CLI sign-in request open.
+                </p>
+                <div className={styles.decisionButtons}>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    className={styles.primaryButton}
+                    onClick={() => void authorize()}
+                  >
+                    {phase === "checking"
+                      ? "Checking API session…"
+                      : phase === "sending"
+                        ? "Authorizing terminal…"
+                        : phase === "error"
+                          ? "Retry authorization"
+                          : "Authorize local CLI"}
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+
+          {handoff.scope === scope && handoff.message && (
+            <div className={styles.problemBox}>
+              <p role="alert" className={styles.problemMessage}>{handoff.message}</p>
+            </div>
+          )}
+          {switchError && (
+            <div className={styles.problemBox}>
+              <p role="alert" className={styles.problemMessage}>{switchError}</p>
+            </div>
+          )}
+        </div>
+      </section>
+    </main>
+  );
 }

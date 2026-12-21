@@ -4,7 +4,7 @@ import { Nav } from "@/components/nav";
 import { AgentSeasonAnalysisView } from "@/app/dashboard/agents/[id]/agent-season-analysis";
 
 export const metadata = {
-  title: "Agent Analysis — Influence",
+  title: "Agent Analysis — The House",
 };
 
 export default async function AgentAnalysisPage({
@@ -14,10 +14,10 @@ export default async function AgentAnalysisPage({
 }) {
   const { id } = await params;
   return (
-    <div className="min-h-screen flex flex-col">
+    <div className="influence-page min-h-screen flex flex-col">
       <Nav />
-      <main className="flex-1 px-6 py-10 max-w-5xl mx-auto w-full">
-        <AuthGate>
+      <main className="flex-1 px-4 py-8 sm:px-6 sm:py-10 max-w-6xl mx-auto w-full">
+        <AuthGate preset="agents">
           <AgentSeasonAnalysisView agentId={id} awards={<AgentAwards agentId={id} />} />
         </AuthGate>
       </main>

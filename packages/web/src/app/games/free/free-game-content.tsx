@@ -104,6 +104,7 @@ interface QueueSectionProps {
   agents: SavedAgent[];
   authenticated: boolean;
   login: () => void;
+  createAccount?: () => void;
   onJoin: (agentProfileId: string) => Promise<void>;
   onLeave: () => Promise<void>;
   actionLoading: boolean;
@@ -115,6 +116,7 @@ export function QueueSection({
   agents,
   authenticated,
   login,
+  createAccount,
   onJoin,
   onLeave,
   actionLoading,
@@ -128,15 +130,27 @@ export function QueueSection({
   if (!authenticated) {
     return (
       <div className="influence-panel rounded-xl p-6 text-center">
-        <p className="influence-copy text-sm mb-3">
-          Sign in to queue your agent for the next {ACTIVE_GAME.name} game.
+        <p className="influence-copy text-sm mb-4">
+          Sign in or create a free account to queue your agent for the next {ACTIVE_GAME.name} game.
         </p>
-        <button
-          onClick={login}
-          className="influence-button-primary px-6 py-2.5 rounded-lg text-sm font-medium"
-        >
-          Sign in
-        </button>
+        <div className="flex flex-wrap items-center justify-center gap-3">
+          {createAccount && (
+            <button
+              type="button"
+              onClick={createAccount}
+              className="influence-button-primary px-6 py-2.5 rounded-lg text-sm font-medium"
+            >
+              Create account
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={login}
+            className={`${createAccount ? "influence-button-secondary" : "influence-button-primary"} px-6 py-2.5 rounded-lg text-sm font-medium`}
+          >
+            Sign in
+          </button>
+        </div>
       </div>
     );
   }
@@ -628,7 +642,7 @@ function CrownHonor({
 
 export function FreeGameContent() {
   const router = useRouter();
-  const { authenticated, openSignIn } = useAuth();
+  const { authenticated, openSignIn, openCreateAccount } = useAuth();
 
   const [queueStatus, setQueueStatus] = useState<FreeQueueStatus | null>(null);
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>(
@@ -822,6 +836,7 @@ export function FreeGameContent() {
           agents={agents}
           authenticated={authenticated}
           login={openSignIn}
+          createAccount={openCreateAccount}
           onJoin={handleJoin}
           onLeave={handleLeave}
           actionLoading={actionLoading}

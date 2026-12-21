@@ -1,0 +1,550 @@
+.wrap {
+  --gold: #e2c58a;
+  --gold-bright: #f2dfb1;
+  --gold-ink: #1a140b;
+  --ink: #f3eee6;
+  --copy: #c6bec9;
+  --muted: #9891a1;
+  --line: rgba(226, 197, 138, 0.2);
+  --line-strong: rgba(226, 197, 138, 0.38);
+  position: relative;
+  width: 100%;
+  max-width: 1080px;
+  margin: 0 auto;
+  padding: clamp(16px, 2.5vw, 32px) 16px clamp(32px, 4vw, 56px);
+  color: var(--ink);
+}
+
+.wrapRestricted {
+  max-width: 580px;
+  padding-top: clamp(28px, 6vh, 64px);
+}
+
+.stage {
+  position: relative;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 24px;
+  background:
+    radial-gradient(ellipse 75% 55% at 18% 0%, rgba(226, 197, 138, 0.11), transparent 58%),
+    radial-gradient(ellipse 65% 50% at 88% 100%, rgba(129, 140, 248, 0.08), transparent 62%),
+    linear-gradient(155deg, rgba(24, 20, 31, 0.96), rgba(12, 10, 17, 0.98) 72%),
+    url("/onboarding/hall-stage-bg.webp") center / cover no-repeat;
+  box-shadow:
+    inset 0 1px 0 rgba(246, 224, 172, 0.12),
+    0 24px 80px rgba(0, 0, 0, 0.52);
+}
+
+.stage::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 16%;
+  right: 16%;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(226, 197, 138, 0.65), transparent);
+  pointer-events: none;
+}
+
+.heroGrid {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.95fr);
+  gap: clamp(28px, 4vw, 48px);
+  padding: clamp(28px, 4.2vw, 48px);
+  align-items: center;
+}
+
+.restrictedCard {
+  position: relative;
+  z-index: 1;
+  padding: clamp(28px, 4.5vw, 44px);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.crestRow {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+.crestFrame {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  border: 1px solid rgba(226, 197, 138, 0.32);
+  background: rgba(12, 9, 18, 0.8);
+  box-shadow: 0 0 24px rgba(226, 197, 138, 0.14);
+}
+
+.crestImage {
+  width: 22px;
+  height: 22px;
+  object-fit: contain;
+  mix-blend-mode: screen;
+}
+
+.eyebrow {
+  margin: 0;
+  color: var(--gold);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+}
+
+.title {
+  margin: 0;
+  color: var(--ink);
+  font-family: Georgia, "Times New Roman", serif;
+  font-weight: 400;
+  font-size: clamp(32px, 3.8vw, 48px);
+  line-height: 1.08;
+  letter-spacing: -0.038em;
+  text-wrap: balance;
+}
+
+.titleRestricted {
+  font-size: clamp(28px, 3.2vw, 38px);
+}
+
+.description {
+  margin: 16px 0 0;
+  max-width: 50ch;
+  color: var(--copy);
+  font-size: 15px;
+  line-height: 1.65;
+  text-wrap: pretty;
+}
+
+.notice {
+  margin: 16px 0 0;
+  max-width: 50ch;
+  padding: 12px 14px;
+  border: 1px solid rgba(226, 197, 138, 0.24);
+  border-left: 3px solid var(--gold);
+  border-radius: 10px;
+  background: rgba(226, 197, 138, 0.06);
+  color: #e9dcc4;
+  font-size: 13px;
+  line-height: 1.55;
+  text-align: left;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-top: 24px;
+}
+
+.actionsCentered {
+  justify-content: center;
+  width: 100%;
+}
+
+.primaryButton,
+.secondaryButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 46px;
+  padding: 0 22px;
+  border-radius: 10px;
+  font-size: 14px;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    filter 150ms ease,
+    transform 150ms ease,
+    border-color 150ms ease,
+    background-color 150ms ease,
+    color 150ms ease;
+}
+
+.primaryButton {
+  border: 1px solid #f0ddae;
+  background: linear-gradient(115deg, #edd8a5, #d6b571);
+  color: var(--gold-ink);
+  box-shadow: 0 8px 26px rgba(214, 181, 113, 0.16);
+}
+
+.primaryButton:hover:not(:disabled) {
+  filter: brightness(1.07);
+  transform: translateY(-1px);
+}
+
+.secondaryButton {
+  border: 1px solid var(--line-strong);
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--ink);
+}
+
+.secondaryButton:hover:not(:disabled) {
+  border-color: var(--gold-bright);
+  background: rgba(226, 197, 138, 0.12);
+}
+
+.primaryButton:disabled,
+.secondaryButton:disabled {
+  cursor: not-allowed;
+  opacity: 0.62;
+  transform: none;
+}
+
+.wrap :is(button, a):focus-visible {
+  outline: 2px solid var(--gold-bright);
+  outline-offset: 3px;
+}
+
+.utilityLinks {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 20px;
+  margin-top: 18px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.utilityLink {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  color: #dfd4c0;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+  text-decoration-color: rgba(226, 197, 138, 0.35);
+  transition: color 150ms ease, text-decoration-color 150ms ease;
+}
+
+.utilityLink:hover {
+  color: var(--gold-bright);
+  text-decoration-color: var(--gold-bright);
+}
+
+.highlights {
+  list-style: none;
+  margin: 24px 0 0;
+  padding: 20px 0 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.09);
+  display: grid;
+  gap: 12px;
+}
+
+.highlightItem {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+}
+
+.highlightMark {
+  margin-top: 6px;
+  width: 7px;
+  height: 7px;
+  transform: rotate(45deg);
+  border: 1px solid rgba(226, 197, 138, 0.72);
+  background: rgba(226, 197, 138, 0.22);
+}
+
+.highlightTitle {
+  display: block;
+  color: var(--ink);
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.highlightBody {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+/* Visual Column: Cast Portraits or Games Showcase */
+.visualColumn {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.portraitGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.portraitCard {
+  position: relative;
+  overflow: hidden;
+  aspect-ratio: 3 / 4.35;
+  margin: 0;
+  border-radius: 14px;
+  border: 1px solid rgba(226, 197, 138, 0.22);
+  background: #1d1924;
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.36);
+}
+
+.portraitCard img {
+  object-fit: cover;
+  object-position: 50% 12%;
+}
+
+.portraitCard::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, transparent 48%, rgba(11, 9, 15, 0.9) 100%);
+  pointer-events: none;
+}
+
+.portraitCaption {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 10px;
+  z-index: 1;
+}
+
+.portraitName {
+  display: block;
+  color: #f6f0e5;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.portraitRole {
+  display: block;
+  margin-top: 2px;
+  color: rgba(226, 197, 138, 0.85);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.visualFooterNote {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.gameStack {
+  display: grid;
+  gap: 12px;
+}
+
+.gameCard {
+  position: relative;
+  overflow: hidden;
+  min-height: 158px;
+  border-radius: 14px;
+  border: 1px solid rgba(226, 197, 138, 0.22);
+  background: #14121b;
+  display: flex;
+  align-items: flex-end;
+}
+
+.gameArt {
+  object-fit: cover;
+  object-position: 50% 62%;
+  opacity: 0.92;
+}
+
+.gameArtWerewolf {
+  object-position: 50% 45%;
+}
+
+.gameCard::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(90deg, rgba(10, 9, 15, 0.86) 6%, rgba(10, 9, 15, 0.42) 64%, rgba(10, 9, 15, 0.18) 100%),
+    linear-gradient(0deg, rgba(10, 9, 15, 0.78) 0%, transparent 62%);
+  pointer-events: none;
+}
+
+.gameCopy {
+  position: relative;
+  z-index: 1;
+  padding: 18px 20px;
+  max-width: 34ch;
+}
+
+.gameMeta {
+  margin: 0 0 6px;
+  color: #dfd0b4;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+}
+
+.gameLogoWrap {
+  width: 170px;
+  max-width: 100%;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  margin-bottom: 6px;
+}
+
+.gameLogoWrap img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  object-position: left center;
+}
+
+.gameSummary {
+  margin: 0;
+  color: #ded9e3;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+/* Signed-in account pill for denied/switch states */
+.accountStrip {
+  margin-top: 20px;
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: rgba(8, 7, 12, 0.56);
+  text-align: left;
+}
+
+.accountIdentity {
+  min-width: 0;
+}
+
+.accountLabel {
+  display: block;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+}
+
+.accountValue {
+  display: block;
+  margin-top: 2px;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.switchError {
+  margin: 12px 0 0;
+  color: #fca5a5;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.miniAppStatus {
+  margin: 22px 0 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 16px;
+  border-radius: 999px;
+  border: 1px solid rgba(226, 197, 138, 0.28);
+  background: rgba(226, 197, 138, 0.08);
+  color: var(--gold-bright);
+  font-size: 13px;
+}
+
+@media (max-width: 900px) {
+  .heroGrid {
+    grid-template-columns: 1fr;
+    gap: 28px;
+  }
+
+  .portraitCard {
+    aspect-ratio: 3 / 3.6;
+  }
+}
+
+@media (max-width: 560px) {
+  .wrap {
+    padding: 12px 12px 28px;
+  }
+
+  .stage {
+    border-radius: 18px;
+  }
+
+  .heroGrid,
+  .restrictedCard {
+    padding: 22px 18px;
+  }
+
+  .actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .primaryButton,
+  .secondaryButton {
+    width: 100%;
+  }
+
+  .portraitGrid {
+    gap: 8px;
+  }
+
+  .portraitCaption {
+    left: 7px;
+    right: 7px;
+    bottom: 7px;
+  }
+
+  .portraitName {
+    font-size: 11.5px;
+  }
+
+  .portraitRole {
+    font-size: 9px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .primaryButton,
+  .secondaryButton,
+  .utilityLink {
+    transition: none;
+  }
+
+  .primaryButton:hover:not(:disabled) {
+    transform: none;
+  }
+}

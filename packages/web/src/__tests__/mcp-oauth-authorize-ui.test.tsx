@@ -73,8 +73,18 @@ if (process.env.MCP_OAUTH_AUTHORIZE_UI_TEST !== "1") {
   }));
 
   mock.module("@/components/authentication-wrapper", () => ({
-    AuthenticationWrapper: ({ presentation }: { presentation?: string }) => (
-      <div data-testid="inline-auth-wrapper" data-presentation={presentation}>
+    AuthenticationWrapper: ({
+      presentation,
+      surface,
+    }: {
+      presentation?: string;
+      surface?: string;
+    }) => (
+      <div
+        data-testid="inline-auth-wrapper"
+        data-presentation={presentation}
+        data-surface={surface}
+      >
         Inline Sign In Form
       </div>
     ),
@@ -718,6 +728,94 @@ if (process.env.MCP_OAUTH_AUTHORIZE_UI_TEST !== "1") {
       });
 
       expect(view.getByRole("button", { name: "Sign out and switch account" })).toBeTruthy();
+    });
+
+    test("renders onboarding context + embedded inline sign-in/sign-up when signed out, and Switch account waits for provider logout settlement before mounting inline auth", async () => {
+      let resolveProviderLogout!: () => void;
+      const logoutPromise = new Promise<void>((resolve) => {
+        resolveProviderLogout = resolve;
+      });
+      const inspectCalls: Array<Record<string, unknown>> = [];
+
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (!url.includes("/api/oauth/mcp/authorize")) {
+          return new Response(JSON.stringify(makeRuntimeConfig()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        inspectCalls.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({
+            ...multiScopePreview,
+            blockedScopes: [
+              {
+                scope: "producer",
+                label: "Producer tools",
+                description: "Studio production access.",
+                group: "developer",
+                requiredScopes: [],
+                reason: "Producer role is required.",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as unknown as typeof fetch;
+
+      function ProviderLogoutRaceHarness() {
+        const [authenticated, setAuthenticated] = useState(true);
+        const [account, setAccount] = useState<AuthMe | null>(sampleUser1);
+        return (
+          <RuntimeConfigProvider initialConfig={makeRuntimeConfig()}>
+            <InfluenceAuthContext.Provider
+              value={makeAuthState({
+                authenticated,
+                account,
+                logout: async () => {
+                  // Simulate InfluenceSessionCoordinator clearing local state immediately
+                  // while Clerk/Privy provider logouts are still settling.
+                  setAuthenticated(false);
+                  setAccount(null);
+                  await logoutPromise;
+                },
+              })}
+            >
+              <McpOAuthAuthorizeClient />
+            </InfluenceAuthContext.Provider>
+          </RuntimeConfigProvider>
+        );
+      }
+
+      const view = render(<ProviderLogoutRaceHarness />);
+      await waitFor(() => {
+        expect(view.getByRole("button", { name: "Switch account" })).toBeTruthy();
+      });
+      expect(view.getByText("Not available on this account")).toBeTruthy();
+      expect(view.getByRole("button", { name: "Switch to another account" })).toBeTruthy();
+
+      // Click Switch account: local auth clears immediately, but provider logout has not resolved yet!
+      fireEvent.click(view.getByRole("button", { name: "Switch account" }));
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      expect(view.getByText("Signing out…")).toBeTruthy();
+      expect(view.queryByTestId("inline-auth-wrapper")).toBeNull();
+
+      // Once provider logout settles, the unified embedded Sign in / Create account panel mounts.
+      await act(async () => {
+        resolveProviderLogout();
+        await Promise.resolve();
+      });
+      await waitFor(() => {
+        const inline = view.getByTestId("inline-auth-wrapper");
+        expect(inline.getAttribute("data-presentation")).toBe("inline");
+        expect(inline.getAttribute("data-surface")).toBe("embedded");
+      });
+      expect(view.getByText(/Sign in or create a free House account/)).toBeTruthy();
+      expect(view.getByText("Local MCP Client")).toBeTruthy();
+      expect(inspectCalls.length).toBe(1);
     });
 
     test("enforces typed wake-retry eligibility across all 4 OAuth decisions, retry exhaustion, retryable: false, and backoff abort (WEB-4)", async () => {

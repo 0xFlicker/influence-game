@@ -2,9 +2,19 @@
 
 import { useAuth } from "@/hooks/use-auth";
 import { HouseColdStartState } from "@/components/cold-start/house-cold-start";
+import {
+  HouseAccessLanding,
+  type HouseAccessPreset,
+} from "@/components/auth/house-access-landing";
 
-export function AuthGate({ children }: { children: React.ReactNode }) {
-  const { ready, authenticated, openSignIn } = useAuth();
+export function AuthGate({
+  children,
+  preset = "dashboard",
+}: {
+  children: React.ReactNode;
+  preset?: HouseAccessPreset;
+}) {
+  const { ready, authenticated } = useAuth();
 
   if (!ready) {
     return (
@@ -21,17 +31,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
   }
 
   if (!authenticated) {
-    return (
-      <div className="influence-panel mx-auto flex min-h-64 max-w-lg flex-col items-center justify-center gap-4 rounded-xl px-6 py-10 text-center">
-        <p className="influence-copy">Sign in to access this page.</p>
-        <button
-          onClick={openSignIn}
-          className="influence-button-primary rounded-lg px-6 py-2"
-        >
-          Sign in
-        </button>
-      </div>
-    );
+    return <HouseAccessLanding preset={preset} />;
   }
 
   return <>{children}</>;

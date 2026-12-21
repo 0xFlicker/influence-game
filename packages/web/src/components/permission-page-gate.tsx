@@ -2,27 +2,35 @@
 
 import { useAuth } from "@/hooks/use-auth";
 import { usePermissions } from "@/hooks/use-permissions";
-import { useMiniApp } from "@/components/farcaster-miniapp-provider";
 import { HouseColdStartState } from "@/components/cold-start/house-cold-start";
+import {
+  HouseAccessDenied,
+  HouseAccessLanding,
+  type HouseAccessPreset,
+  type HouseAccessSecondaryLink,
+} from "@/components/auth/house-access-landing";
 
 interface PermissionPageGateProps {
   permission: string;
   children: React.ReactNode;
+  accessPreset?: HouseAccessPreset;
   deniedTitle?: string;
   deniedMessage?: string;
+  deniedLinks?: ReadonlyArray<HouseAccessSecondaryLink>;
   unauthenticatedMessage?: string;
 }
 
 export function PermissionPageGate({
   permission,
   children,
+  accessPreset = "create_game",
   deniedTitle = "Access denied.",
   deniedMessage = "This page is restricted to authorized operators.",
-  unauthenticatedMessage = "Sign in to access this page.",
+  deniedLinks,
+  unauthenticatedMessage,
 }: PermissionPageGateProps) {
-  const { ready, authenticated, openSignIn } = useAuth();
+  const { ready, authenticated } = useAuth();
   const { loading, hasPermission } = usePermissions();
-  const { suppressWebsiteAuthChrome, isMiniApp } = useMiniApp();
 
   if (!ready || loading) {
     return (
@@ -40,30 +48,27 @@ export function PermissionPageGate({
 
   if (!authenticated) {
     return (
-      <div className="influence-panel mx-auto flex min-h-64 max-w-lg flex-col items-center justify-center gap-4 rounded-xl px-6 py-10 text-center">
-        <p className="influence-copy">
-          {isMiniApp || suppressWebsiteAuthChrome
-            ? "Connecting with Farcaster…"
-            : unauthenticatedMessage}
-        </p>
-        {!suppressWebsiteAuthChrome && (
-          <button
-            onClick={openSignIn}
-            className="influence-button-primary rounded-lg px-6 py-2"
-          >
-            Sign in
-          </button>
-        )}
-      </div>
+      <HouseAccessLanding
+        preset={accessPreset}
+        description={unauthenticatedMessage}
+      />
     );
   }
 
   if (!hasPermission(permission)) {
     return (
-      <div className="influence-panel mx-auto flex min-h-64 max-w-lg flex-col items-center justify-center gap-2 rounded-xl px-6 py-10 text-center">
-        <p className="influence-copy-strong font-medium">{deniedTitle}</p>
-        <p className="influence-copy-muted text-sm">{deniedMessage}</p>
-      </div>
+      <HouseAccessDenied
+        eyebrow="The House · Permission required"
+        title={deniedTitle}
+        message={deniedMessage}
+        secondaryLinks={
+          deniedLinks ?? [
+            { href: "/agents/create", label: "Create an agent" },
+            { href: "/seasons", label: "Enter Season 1" },
+            { href: "/games", label: "Watch games" },
+          ]
+        }
+      />
     );
   }
 
