@@ -1100,3 +1100,112 @@ test("failed Discard during an in-flight creation turn restores the composer so 
   expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Sterling");
   expect((view.getByLabelText("Message the character assistant") as HTMLTextAreaElement).disabled).toBe(false);
 });
+
+test("invalidated visual turn after failed Discard does not commit stale chat messages or lose the prompt (F-012)", async () => {
+  const baseFetch = globalThis.fetch;
+  let resolveVisualRef!: (res: Response) => void;
+  const visualRefPromise = new Promise<Response>((resolve) => {
+    resolveVisualRef = resolve;
+  });
+  let resolveDelete!: (res: Response) => void;
+  const deletePromise = new Promise<Response>((resolve) => {
+    resolveDelete = resolve;
+  });
+  let turnCalls = 0;
+
+  globalThis.fetch = Object.assign(
+    async (input: string | URL | Request, init?: RequestInit) => {
+      const path = String(input);
+      if (path.includes("/agent-profiles/drafts/") && init?.method === "DELETE") {
+        return deletePromise;
+      }
+      if (path.endsWith("/visual-reference") && init?.method === "POST") {
+        return visualRefPromise;
+      }
+      if (path.endsWith("/creation-turn") && init?.method === "POST") {
+        turnCalls += 1;
+        if (turnCalls === 1) {
+          return Response.json({
+            action: "update_character",
+            reply: "Meet Mira Vale.",
+            updatedFields: ["name", "personality"],
+            profile: {
+              name: "Mira Vale",
+              personaKey: "diplomat",
+              gender: "female",
+              personality: "Calm and measured.",
+              backstory: "Former envoy.",
+              strategyStyle: "Build consensus.",
+              werewolfStrategyStyle: "Read hesitations.",
+              performanceInstructions: "Steady poise.",
+              visualDesign: "Tailored obsidian blazer.",
+              introQuips: ["Hello."],
+            },
+          });
+        }
+        return Response.json({
+          action: "revise_image",
+          reply: "STALE_VISUAL_REPLY",
+          updatedFields: ["visualDesign"],
+          profile: {
+            name: "Mira Vale",
+            personaKey: "diplomat",
+            gender: "female",
+            personality: "Calm and measured.",
+            backstory: "Former envoy.",
+            strategyStyle: "Build consensus.",
+            werewolfStrategyStyle: "Read hesitations.",
+            performanceInstructions: "Steady poise.",
+            visualDesign: "Emerald evening coat.",
+            introQuips: ["Hello."],
+          },
+        });
+      }
+      return baseFetch(input, init);
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+
+  const view = mount(undefined, { initialAuthenticated: true });
+  await waitFor(() =>
+    expect(view.getByLabelText("Message the character assistant").hasAttribute("disabled")).toBe(false),
+  );
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "Calm diplomat" },
+  });
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  await waitFor(() =>
+    expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Vale"),
+  );
+
+  // Start bring_to_life turn whose visual-reference POST hangs
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "Put her in an emerald coat" },
+  });
+  fireEvent.click(view.getByRole("button", { name: "Send" }));
+  await waitFor(() => expect(turnCalls).toBe(2));
+
+  // Trigger Discard (bumps generationEpoch while DELETE is pending)
+  fireEvent.click(view.getByRole("button", { name: "Discard" }));
+  const dialog = view.getByRole("dialog", { name: "Discard draft?" });
+  const confirmBtn = Array.from(dialog.querySelectorAll("button")).find(
+    (btn) => btn.textContent?.trim() === "Discard",
+  )!;
+  fireEvent.click(confirmBtn);
+
+  // Visual request settles BEFORE DELETE fails — must NOT commit STALE_VISUAL_REPLY and must preserve prompt
+  await act(async () => {
+    resolveVisualRef(Response.json({ requestId: "stale-ref-1" }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+  await act(async () => {
+    resolveDelete(Response.json({ error: "Delete failed" }, { status: 503 }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+
+  await waitFor(() => expect(view.queryByRole("dialog", { name: "Discard draft?" })).toBeNull());
+  expect(view.queryByText("STALE_VISUAL_REPLY")).toBeNull();
+  const composer = view.getByLabelText("Message the character assistant") as HTMLTextAreaElement;
+  expect(composer.disabled).toBe(false);
+  expect(composer.value).toBe("Put her in an emerald coat");
+});

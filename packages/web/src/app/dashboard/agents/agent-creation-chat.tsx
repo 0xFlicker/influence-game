@@ -191,7 +191,7 @@ export function AgentCreationChat({
     creationTraitIds: AgentCreationTraitId[];
     visualNote: string;
     precomputedVisualDesign?: string;
-  }) => Promise<void> | void;
+  }) => Promise<boolean | void> | boolean | void;
   visualPrepassBusy?: boolean;
   artworkStarted?: boolean;
   autoSendRequest?: {
@@ -455,13 +455,14 @@ export function AgentCreationChat({
     inFlight.current = true;
     setPending(true);
     setError(null);
+    let succeeded = false;
     try {
-      await onPrepareVisualReveal({
+      const accepted = await onPrepareVisualReveal({
         creationTraitIds,
         visualNote,
         ...(precomputedVisualDesign ? { precomputedVisualDesign } : {}),
       });
-      if (sendId !== activeSendId.current) return;
+      if (accepted === false || sendId !== activeSendId.current) return;
       if (visualUserMessage) {
         setMessages((current) => {
           const base = current.length ? current : [openingMessage];
@@ -476,6 +477,7 @@ export function AgentCreationChat({
         });
       }
       setStage("portrait");
+      succeeded = true;
     } catch (cause) {
       if (sendId !== activeSendId.current) return;
       if (visualNote) setInput(visualNote);
@@ -483,6 +485,7 @@ export function AgentCreationChat({
     } finally {
       if (sendId === activeSendId.current) {
         activeOriginalInput.current = "";
+        if (!succeeded && visualNote) setInput((current) => current || visualNote);
         setSubmitted(null);
         inFlight.current = false;
         setPending(false);
@@ -642,20 +645,21 @@ export function AgentCreationChat({
       if (action === "bring_to_life" || action === "revise_image") {
         const activeTraitIds = [...creationTraitIds];
         if (action === "bring_to_life" && !editing && !hasImage && onPrepareVisualReveal) {
-          await onPrepareVisualReveal({
+          const accepted = await onPrepareVisualReveal({
             creationTraitIds: activeTraitIds,
             visualNote: trimmedText,
             ...(turn.visualDesign?.trim()
               ? { precomputedVisualDesign: turn.visualDesign.trim() }
               : {}),
           });
+          if (accepted === false || sendId !== activeSendId.current) return;
         } else {
           const accepted = await onAppearance(
             requestMessage,
             action === "revise_image" ? "edit" : "create",
             turn.visualDesign?.trim() || undefined,
           );
-          if (!accepted) return;
+          if (!accepted || sendId !== activeSendId.current) return;
         }
         setMessages((current) => [
           ...(current.length ? current : [openingMessage]),

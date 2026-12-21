@@ -1801,8 +1801,8 @@ export function AgentForm({
     creationTraitIds: AgentCreationTraitId[];
     visualNote: string;
     precomputedVisualDesign?: string;
-  }) {
-    if (!formMountedRef.current || discardInFlight.current) return;
+  }): Promise<boolean> {
+    if (!formMountedRef.current || discardInFlight.current) return false;
     const epoch = ++generationEpoch.current;
     const savedInput = {
       creationTraitIds: [...input.creationTraitIds],
@@ -1834,12 +1834,12 @@ export function AgentForm({
           visualNote: input.visualNote,
         });
         setOnboardingSignupOpen(true);
-        return;
+        return true;
       }
 
       if (imageGenerationBlocked) {
         generations.refresh();
-        return;
+        return false;
       }
       if (hasPendingReferenceRequest()) {
         setAiError("image_pending");
@@ -1863,7 +1863,11 @@ export function AgentForm({
         },
         "create",
       );
-      return;
+      return (
+        formMountedRef.current &&
+        !discardInFlight.current &&
+        epoch === generationEpoch.current
+      );
     }
 
     pendingVisualInputsRef.current = savedInput;
@@ -1918,7 +1922,7 @@ export function AgentForm({
         });
       });
       setOnboardingSignupOpen(true);
-      return;
+      return true;
     }
 
     const outcome = await prepassRun;
@@ -1928,7 +1932,7 @@ export function AgentForm({
       epoch !== generationEpoch.current ||
       (!outcome.ok && outcome.stale)
     ) {
-      return;
+      return false;
     }
     if (!outcome.ok || !outcome.visualDesign.trim()) {
       // Keep the user's selected visual ingredients and note intact so they can retry
@@ -1948,7 +1952,7 @@ export function AgentForm({
     setCreationTraitIds([]);
     if (imageGenerationBlocked) {
       generations.refresh();
-      return;
+      return false;
     }
     if (!isEditing) {
       setRevealStageOpen(true);
@@ -1961,6 +1965,11 @@ export function AgentForm({
         visualDesign: finalDesign,
       },
       "create",
+    );
+    return (
+      formMountedRef.current &&
+      !discardInFlight.current &&
+      epoch === generationEpoch.current
     );
   }
 
@@ -4073,6 +4082,10 @@ export function AgentForm({
                 }}
                 onCreationTurn={handleSignedInCreationTurn}
                 onAppearance={async (message, operation, precomputedVisualDesign) => {
+                  if (!formMountedRef.current || discardInFlight.current) {
+                    return false;
+                  }
+                  const epoch = generationEpoch.current;
                   if (precomputedVisualDesign?.trim()) {
                     if (imageGenerationBlocked) {
                       generations.refresh();
@@ -4098,14 +4111,24 @@ export function AgentForm({
                       },
                       operation,
                     );
-                    return true;
+                    return (
+                      formMountedRef.current &&
+                      !discardInFlight.current &&
+                      epoch === generationEpoch.current
+                    );
                   }
-                  return Boolean(
+                  const ok = Boolean(
                     await handleGenerate({
                       message,
                       appearance: true,
                       imageOperation: operation,
                     }),
+                  );
+                  return (
+                    ok &&
+                    formMountedRef.current &&
+                    !discardInFlight.current &&
+                    epoch === generationEpoch.current
                   );
                 }}
                 busy={profileGenerating || uploading}
