@@ -35,8 +35,7 @@ describe("homepage broadcast revamp contract", () => {
     expect(heroSource).not.toContain("/mcp/producer");
   });
 
-  it("loads environment-specific SSR scenes and recent Updates posts with ISR caching", () => {
-    expect(homePageSource).toContain("export const revalidate = 60");
+  it("loads environment-specific SSR scenes and recent Updates posts", () => {
     expect(homePageSource).toContain("getServerHomepageScenes");
     expect(homePageSource).toContain("getAllPosts");
     expect(homePageSource).toContain("recentUpdates");

@@ -200,11 +200,19 @@ async function seedWerewolfGameWithCut(opts: {
     })),
   );
 
+  let expectedMysteryDialogue: string[] = [];
+  let expectedMysteryReplayHref = `/games/${opts.slug}/replay?mode=mystery`;
+
   if (opts.includeCut !== false) {
     const source = werewolfCutSource(events, opts.slug, "mystery");
     const dialogueEntries = source.evidence
       .filter((entry) => entry.content.kind === "dialogue")
       .slice(0, 2);
+    expectedMysteryDialogue = dialogueEntries.map((entry) =>
+      entry.content.kind === "dialogue" ? entry.content.text : "",
+    );
+    expectedMysteryReplayHref =
+      dialogueEntries.at(-1)?.replayHref ?? `/games/${opts.slug}/replay?mode=mystery`;
     const participants = source.cast.filter((member) =>
       dialogueEntries.some((entry) => entry.participantIds.includes(member.id)),
     );
@@ -221,7 +229,7 @@ async function seedWerewolfGameWithCut(opts: {
           payoff: null,
           participants,
           sourceRefs: dialogueEntries.map((entry) => entry.id),
-          replayHref: dialogueEntries.at(-1)?.replayHref ?? `/games/${opts.slug}/replay?mode=mystery`,
+          replayHref: expectedMysteryReplayHref,
           quotes: dialogueEntries.map((entry) => {
             const speakerId = entry.content.kind === "dialogue" ? entry.content.speakerId : "";
             const speaker = source.cast.find((p) => p.id === speakerId);
@@ -288,6 +296,7 @@ async function seedWerewolfGameWithCut(opts: {
       }),
     );
   }
+  return { expectedMysteryDialogue, expectedMysteryReplayHref };
 }
 
 describe("homepage broadcast scenes projection & House Cuts backfill", () => {
@@ -309,7 +318,7 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
       endedAt: "2026-12-06T14:00:00.000Z",
       config: UNLISTED_CONFIG,
     });
-    await seedWerewolfGameWithCut({
+    const { expectedMysteryDialogue, expectedMysteryReplayHref } = await seedWerewolfGameWithCut({
       id: "wolf-public",
       slug: "hazy-ruby-sand",
       endedAt: "2026-12-06T15:00:00.000Z",
@@ -347,19 +356,27 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
     expect(payload.werewolf).toHaveLength(1);
     expect(payload.werewolf[0]?.gameSlug).toBe("hazy-ruby-sand");
     expect(payload.werewolf[0]?.cutTitle).toBe("Question about questions");
-    expect(payload.werewolf[0]?.replayHref).toContain("mystery");
-    expect(payload.werewolf[0]?.beats.length).toBeGreaterThanOrEqual(2);
+    expect(payload.werewolf[0]?.replayHref).toBe(expectedMysteryReplayHref);
+    expect(payload.werewolf[0]?.beats.map((b) => b.speech)).toEqual(expectedMysteryDialogue);
     for (const beat of payload.werewolf[0]!.beats) {
       expect(beat.thinking).toBeNull();
     }
 
-    // 2. Second request serves straight from S3 store with 0 DB wake checks and no omniscient leaks
+    // 2. Second request serves straight from S3 store with 0 DB wake checks and identical mystery beats
     const second = await app.request("http://localhost/api/homepage/scenes");
     expect(second.status).toBe(200);
     expect(second.headers.get(PROJECTION_HEADER)).toBe("hit");
     expect(second.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
     expect(wakeChecks).toBe(1);
-    expect(await second.text()).not.toContain("SECRET_PACK_TARGET_MARKER");
+    const rawSecond = await second.text();
+    expect(rawSecond).not.toContain("SECRET_PACK_TARGET_MARKER");
+    const cachedPayload = JSON.parse(rawSecond) as PublicHomepageScenesSnapshot;
+    expect(cachedPayload.werewolf).toHaveLength(1);
+    expect(cachedPayload.werewolf[0]?.replayHref).toBe(expectedMysteryReplayHref);
+    expect(cachedPayload.werewolf[0]?.beats.map((b) => b.speech)).toEqual(expectedMysteryDialogue);
+    for (const beat of cachedPayload.werewolf[0]!.beats) {
+      expect(beat.thinking).toBeNull();
+    }
     expect(store.keys()).toContain(PROJECTION_KEYS.homepageScenes);
 
     // 3. Hiding a game immediately refreshes homepage/scenes.json

@@ -51,47 +51,45 @@ export async function backfillMissingHouseCuts(
     ? [options.gameKind]
     : ["influence", "werewolf"];
 
-  const primaryAudienceMissing = sql`NOT EXISTS (
+  const primaryAudienceExists = sql<boolean>`EXISTS (
     SELECT 1
     FROM ${schema.houseCutJobs} hcj
-    WHERE hcj.game_id = ${schema.games.id}
+    WHERE hcj.game_id = "games"."id"
       AND hcj.audience = CASE
-        WHEN ${schema.games.gameKind} = 'werewolf' THEN 'mystery'
+        WHEN "games"."game_kind" = 'werewolf' THEN 'mystery'
         ELSE 'public'
       END
   )`;
 
-  const [missingRows, coveredRows] = await Promise.all([
-    db
-      .select({ id: schema.games.id })
-      .from(schema.games)
-      .where(
-        and(
-          inArray(schema.games.gameKind, kinds),
-          eq(schema.games.status, "completed"),
-          isNotNull(schema.games.endedAt),
-          publicGameFilter(),
-          primaryAudienceMissing,
-        ),
-      )
-      .orderBy(desc(sql`${schema.games.endedAt}::timestamptz`), asc(schema.games.id))
-      .limit(limit),
-    db
-      .select({ count: sql<number>`count(*)::int` })
-      .from(schema.games)
-      .where(
-        and(
-          inArray(schema.games.gameKind, kinds),
-          eq(schema.games.status, "completed"),
-          isNotNull(schema.games.endedAt),
-          publicGameFilter(),
-          sql`NOT (${primaryAudienceMissing})`,
-        ),
+  // Read candidates and covered status in a single SQL snapshot so concurrent inserts
+  // cannot be double-counted across separate queries.
+  const rows = await db
+    .select({
+      id: schema.games.id,
+      covered: primaryAudienceExists,
+    })
+    .from(schema.games)
+    .where(
+      and(
+        inArray(schema.games.gameKind, kinds),
+        eq(schema.games.status, "completed"),
+        isNotNull(schema.games.endedAt),
+        publicGameFilter(),
       ),
-  ]);
+    )
+    .orderBy(desc(sql`${schema.games.endedAt}::timestamptz`), asc(schema.games.id));
 
-  const candidateIds = missingRows.map((row) => row.id);
-  let skipped = Number(coveredRows[0]?.count ?? 0);
+  const candidateIds: string[] = [];
+  let skipped = 0;
+  for (const row of rows) {
+    if (row.covered) {
+      skipped += 1;
+      continue;
+    }
+    if (candidateIds.length < limit) {
+      candidateIds.push(row.id);
+    }
+  }
 
   if (options.preview) {
     return {

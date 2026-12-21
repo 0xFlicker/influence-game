@@ -181,29 +181,92 @@ afterEach(async () => {
 });
 
 describe("HomepageBroadcastStage", () => {
-  test("renders SSR Influence scene with Thinking + Said and switches cleanly to Werewolf", () => {
+  test("renders head-attached House thought bubble with dots, transitions to speech bubble with caret, and switches cleanly to Werewolf", () => {
     const view = render(<HomepageBroadcastStage initialScenes={SAMPLE_SCENES} />);
 
-    expect(view.getByText(/Thinking · Claudia/)).toBeTruthy();
+    // Sub-phase 1: Head-attached thought bubble + trailing thought dots + thinking vignette
+    expect(view.getByText("Claudia thinks")).toBeTruthy();
     expect(view.getByText(/Lock his vote before revealing mine/)).toBeTruthy();
-    expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+    expect(view.container.querySelectorAll("[data-thought-tail]").length).toBe(3);
+    expect(view.container.querySelector("[data-in-scene-thinking]")).toBeTruthy();
     expect(view.getByRole("link", { name: /Watch/ }).getAttribute("href")).toBe(
       "/games/abacus-spill/replay?seq=10",
     );
 
-    // Single-scene multi-beat Influence game still exposes Next moment control
+    // Step to sub-phase 2: HouseSpeechFrame with diamond caret attached to Claudia's head
+    fireEvent.click(view.getByRole("button", { name: "Next moment" }));
+    expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+    expect(view.container.querySelector("[data-speech-bubble]")).toBeTruthy();
+    expect(view.container.querySelector("[data-speech-tail]")).toBeTruthy();
+
+    // Step to Beat 2 (Milo thinks -> Milo speaks)
+    fireEvent.click(view.getByRole("button", { name: "Next moment" }));
+    expect(view.getByText("Milo thinks")).toBeTruthy();
     fireEvent.click(view.getByRole("button", { name: "Next moment" }));
     expect(view.getByText(/Deal\. We survive tonight together/)).toBeTruthy();
 
-    // Switch to Werewolf button (aria-pressed)
+    // Switch to Werewolf button (aria-pressed) — mystery mode has no thought bubble, goes straight to speech bubble with caret
     const wolfBtn = view.getByRole("button", { name: "Werewolf" });
     fireEvent.click(wolfBtn);
     expect(wolfBtn.getAttribute("aria-pressed")).toBe("true");
     expect(view.getByText(/I checked Marlow last night/)).toBeTruthy();
-    expect(view.queryByText(/Thinking ·/)).toBeNull();
+    expect(view.container.querySelector("[data-in-scene-thinking]")).toBeNull();
+    expect(view.container.querySelector("[data-speech-tail]")).toBeTruthy();
     expect(view.getByRole("link", { name: /Watch/ }).getAttribute("href")).toBe(
       "/games/hazy-ruby-sand/replay?mode=mystery&cursor=3",
     );
+  });
+
+  test("Previous wraps to last beat in single-scene and crosses to preceding scene's final beat (F-018)", () => {
+    const view = render(<HomepageBroadcastStage initialScenes={SAMPLE_SCENES} />);
+    // Starting at beat 0 thinking -> Previous wraps to beat 1 speaking (Milo)
+    fireEvent.click(view.getByRole("button", { name: "Previous moment" }));
+    expect(view.getByText(/Deal\. We survive tonight together/)).toBeTruthy();
+    // Previous again steps to Milo's thinking
+    fireEvent.click(view.getByRole("button", { name: "Previous moment" }));
+    expect(view.getByText("Milo thinks")).toBeTruthy();
+    // Previous again steps to Claudia's speaking
+    fireEvent.click(view.getByRole("button", { name: "Previous moment" }));
+    expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+  });
+
+  test("reduced-motion allows explicit audio playback after stepping without auto-advancing on ended (F-010)", () => {
+    const prevMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query.includes("prefers-reduced-motion"),
+      media: query,
+      onchange: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    })) as unknown as typeof window.matchMedia;
+
+    try {
+      const view = render(<HomepageBroadcastStage initialScenes={SAMPLE_SCENES} />);
+      const audioEl = view.container.querySelector("audio")!;
+      let playCalls = 0;
+      audioEl.play = () => {
+        playCalls += 1;
+        return Promise.resolve();
+      };
+      audioEl.pause = () => {};
+
+      // Step to speaking sub-phase (sets paused=true internally)
+      fireEvent.click(view.getByRole("button", { name: "Next moment" }));
+      expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+
+      // Explicit unmute still plays audio even under reduced-motion + manual step
+      fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+      expect(playCalls).toBe(1);
+
+      // Audio ended must NOT auto-advance under reduced-motion
+      fireEvent.ended(audioEl);
+      expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+    } finally {
+      window.matchMedia = prevMatchMedia;
+    }
   });
 
   test("falls back from cutout to avatar to monogram initials without infinite retry loops (F-003)", () => {
@@ -238,11 +301,16 @@ describe("HomepageBroadcastStage", () => {
     };
     audioEl.pause = () => {};
 
+    // Advance to speaking sub-phase so audio starts playing on beat 1
+    fireEvent.click(view.getByRole("button", { name: "Next moment" }));
+    fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
+
     const audioToggle = view.getByRole("button", { name: "Unmute scene audio" });
     fireEvent.click(audioToggle);
     expect(audioToggle.getAttribute("aria-pressed")).toBe("true");
 
-    // Switch beat before first play promise rejects
+    // Advance to beat 2 speaking before first play promise rejects
+    fireEvent.click(view.getByRole("button", { name: "Next moment" }));
     fireEvent.click(view.getByRole("button", { name: "Next moment" }));
     fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
 
@@ -270,13 +338,14 @@ describe("HomepageBroadcastStage", () => {
     expect(view.queryByText("Vivienne Ashcombe")).toBeNull();
   });
 
-  test("renders SSR server HTML with curated quote and empty fallback cleanly (F-017)", () => {
+  test("renders SSR server HTML with curated thought bubble and empty fallback cleanly (F-017)", () => {
     const populatedHtml = renderToStaticMarkup(
       <RuntimeConfigProvider initialConfig={BASE_RUNTIME_CONFIG}>
         <HomepageHero initialScenes={SAMPLE_SCENES} recentUpdates={[]} />
       </RuntimeConfigProvider>,
     );
-    expect(populatedHtml).toContain("Tell me where your first vote goes.");
+    expect(populatedHtml).toContain("Lock his vote before revealing mine.");
+    expect(populatedHtml).toContain("data-in-scene-thinking");
     expect(populatedHtml).toContain("/games/abacus-spill/replay?seq=10");
 
     const emptyHtml = renderToStaticMarkup(

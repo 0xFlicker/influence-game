@@ -63,17 +63,18 @@ export async function getServerRecentGames(): Promise<GameSummary[]> {
 
 /**
  * S3-backed environment-specific homepage broadcast scenes for instant SSR
- * (0 DB queries on cache hit; bounded timeout so cold miss never stalls TTFB).
+ * (0 DB queries on cache hit; bounded timeout so cold miss never stalls TTFB;
+ * uses no-store so game hides immediately take effect without stale Next cache).
  */
 export async function getServerHomepageScenes(
   timeoutMs = 1_500,
 ): Promise<PublicHomepageScenesSnapshot | null> {
   try {
     return await serverApiFetch<PublicHomepageScenesSnapshot>("/api/homepage/scenes", {
+      cache: "no-store",
       credentials: "omit",
       signal: AbortSignal.timeout(timeoutMs),
-      next: { revalidate: 60 },
-    } as RequestInit & { next?: { revalidate?: number } });
+    });
   } catch {
     return null;
   }

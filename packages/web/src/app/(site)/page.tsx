@@ -9,8 +9,6 @@ import {
 } from "@/lib/site-metadata";
 import { getAllPosts } from "@/lib/updates";
 
-export const revalidate = 60;
-
 export const metadata: Metadata = buildSitePageMetadata({
   title: HOUSE_SITE_TITLE,
   description: HOUSE_SITE_DESCRIPTION,

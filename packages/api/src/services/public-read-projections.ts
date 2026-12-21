@@ -3144,6 +3144,7 @@ async function invalidateStaleKeysAfterFailure(
       });
       keys.add(PROJECTION_KEYS.gamesOverviewDefault);
       keys.add(PROJECTION_KEYS.gamesCatalog);
+      keys.add(PROJECTION_KEYS.homepageScenes);
       for (const spec of defaultCanonicalCollectionSpecs([])) {
         keys.add(PROJECTION_KEYS.gamesCollection(spec.key));
       }
@@ -3397,7 +3398,8 @@ async function invalidateStaleKeysAfterFailure(
         await store.delete(PROJECTION_KEYS.homepageScenes);
       });
     } catch {
-      await Promise.allSettled([store.delete(PROJECTION_KEYS.homepageScenes)]);
+      // Do not perform an unlocked deletion that could race a pre-hide snapshot writer;
+      // the durable public_projection_refresh retry will cleanly refresh under lock.
     }
   }
   if (keys.size === 0) return;

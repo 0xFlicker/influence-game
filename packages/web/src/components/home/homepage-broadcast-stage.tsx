@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { HouseSpeechFrame } from "@/components/watch/house-speech-frame";
 import {
   getHomepageScenes,
   type HomepageCuratedScene,
@@ -10,10 +11,12 @@ import {
 } from "@/lib/api";
 import styles from "./homepage.module.css";
 
-const BEAT_DURATION_MS = 4400;
+const THINKING_DURATION_MS = 3200;
+const SPEAKING_DURATION_MS = 4200;
 const REFRESH_STALE_MS = 60_000;
 
 type StageKind = "influence" | "werewolf";
+type BeatSubPhase = "thinking" | "speaking";
 
 function initialKindFor(snapshot: PublicHomepageScenesSnapshot | null): StageKind {
   if (!snapshot) return "influence";
@@ -30,9 +33,9 @@ function actorInitials(name: string): string {
 }
 
 function actorSlotPercent(index: number, total: number): number {
-  if (total <= 1) return 50;
-  if (total === 2) return index === 0 ? 32 : 68;
-  if (total === 3) return index === 0 ? 24 : index === 1 ? 50 : 76;
+  if (total <= 1) return 38;
+  if (total === 2) return index === 0 ? 28 : 72;
+  if (total === 3) return index === 0 ? 22 : index === 1 ? 50 : 78;
   const slots = [18, 40, 62, 82];
   return slots[index] ?? 50;
 }
@@ -120,11 +123,15 @@ export function HomepageBroadcastStage({
   const [kind, setKind] = useState<StageKind>(() => initialKindFor(initialScenes));
   const [sceneIndex, setSceneIndex] = useState(0);
   const [beatIndex, setBeatIndex] = useState(0);
+  const [subPhase, setSubPhase] = useState<BeatSubPhase>("thinking");
   const [paused, setPaused] = useState(false);
   const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const [focusOverridePlay, setFocusOverridePlay] = useState(false);
   const [docHidden, setDocHidden] = useState(false);
   const [reducedMotion, setReducedMotion] = useState(false);
   const [audioEnabled, setAudioEnabled] = useState(false);
+  const [compactViewport, setCompactViewport] = useState(false);
 
   const lastFetchedRef = useRef<number>(initialScenes ? Date.now() : 0);
   const fetchInFlightRef = useRef(false);
@@ -175,11 +182,18 @@ export function HomepageBroadcastStage({
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
-    const query = window.matchMedia("(prefers-reduced-motion: reduce)");
-    const sync = () => setReducedMotion(query.matches);
-    sync();
-    query.addEventListener("change", sync);
-    return () => query.removeEventListener("change", sync);
+    const motionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const compactQuery = window.matchMedia("(max-width: 720px)");
+    const syncMotion = () => setReducedMotion(motionQuery.matches);
+    const syncCompact = () => setCompactViewport(compactQuery.matches);
+    syncMotion();
+    syncCompact();
+    motionQuery.addEventListener("change", syncMotion);
+    compactQuery.addEventListener("change", syncCompact);
+    return () => {
+      motionQuery.removeEventListener("change", syncMotion);
+      compactQuery.removeEventListener("change", syncCompact);
+    };
   }, []);
 
   // Track document visibility so returning from a hidden tab re-arms progression cleanly.
@@ -202,71 +216,112 @@ export function HomepageBroadcastStage({
   const safeBeatIndex = beats.length > 0 ? beatIndex % beats.length : 0;
   const activeBeat = beats[safeBeatIndex] ?? null;
 
-  const hasMultipleSteps = scenes.length > 1 || beats.length > 1;
+  const effectiveSubPhase: BeatSubPhase =
+    subPhase === "thinking" && Boolean(activeBeat?.thinking) ? "thinking" : "speaking";
 
-  const advanceBeatOrScene = useCallback(() => {
-    if (!activeScene || scenes.length === 0) return;
+  const hasMultipleSteps =
+    scenes.length > 1 || beats.length > 1 || Boolean(activeBeat?.thinking);
+
+  const advanceStep = useCallback(() => {
+    if (!activeScene || !activeBeat || scenes.length === 0) return;
+    if (effectiveSubPhase === "thinking") {
+      setSubPhase("speaking");
+      return;
+    }
     if (safeBeatIndex + 1 < activeScene.beats.length) {
       setBeatIndex(safeBeatIndex + 1);
+      setSubPhase("thinking");
       return;
     }
     const nextSceneIdx = (safeSceneIndex + 1) % scenes.length;
     setSceneIndex(nextSceneIdx);
     setBeatIndex(0);
+    setSubPhase("thinking");
     if (nextSceneIdx === 0) {
       void refreshScenesIfStale();
     }
-  }, [activeScene, refreshScenesIfStale, safeBeatIndex, safeSceneIndex, scenes.length]);
+  }, [
+    activeBeat,
+    activeScene,
+    effectiveSubPhase,
+    refreshScenesIfStale,
+    safeBeatIndex,
+    safeSceneIndex,
+    scenes.length,
+  ]);
 
   const stepPrevious = useCallback(() => {
-    if (!activeScene || scenes.length === 0) return;
+    if (!activeScene || !activeBeat || scenes.length === 0) return;
     setPaused(true);
+    setFocusOverridePlay(false);
+    if (effectiveSubPhase === "speaking" && activeBeat.thinking) {
+      setSubPhase("thinking");
+      return;
+    }
     if (safeBeatIndex > 0) {
       setBeatIndex(safeBeatIndex - 1);
+      setSubPhase("speaking");
       return;
     }
     const prevSceneIdx = (safeSceneIndex + scenes.length - 1) % scenes.length;
+    const prevScene = scenes[prevSceneIdx];
+    const lastBeatIdx = prevScene && prevScene.beats.length > 0 ? prevScene.beats.length - 1 : 0;
     setSceneIndex(prevSceneIdx);
-    setBeatIndex(0);
-  }, [activeScene, safeBeatIndex, safeSceneIndex, scenes.length]);
+    setBeatIndex(lastBeatIdx);
+    setSubPhase("speaking");
+  }, [activeBeat, activeScene, effectiveSubPhase, safeBeatIndex, safeSceneIndex, scenes]);
 
   const stepNext = useCallback(() => {
     if (!activeScene || scenes.length === 0) return;
     setPaused(true);
-    advanceBeatOrScene();
-  }, [activeScene, advanceBeatOrScene, scenes.length]);
+    setFocusOverridePlay(false);
+    advanceStep();
+  }, [activeScene, advanceStep, scenes.length]);
 
-  // Step through beats automatically while active and visible.
+  const focusSuspended = focused && !focusOverridePlay;
+  const autoAdvanceAllowed =
+    Boolean(activeScene)
+    && hasMultipleSteps
+    && !paused
+    && !hovered
+    && !focusSuspended
+    && !docHidden
+    && !reducedMotion
+    && !transitioning;
+
+  // Step through thinking -> speaking -> next beat -> next scene automatically while active and visible.
   useEffect(() => {
-    if (!activeScene || !hasMultipleSteps || paused || hovered || docHidden || reducedMotion || transitioning) {
+    if (!autoAdvanceAllowed) {
       return;
     }
-    if (audioEnabled && activeBeat?.audioUrl) return;
+    if (effectiveSubPhase === "speaking" && audioEnabled && activeBeat?.audioUrl) return;
+    const duration =
+      effectiveSubPhase === "thinking" ? THINKING_DURATION_MS : SPEAKING_DURATION_MS;
     const timer = window.setTimeout(() => {
-      advanceBeatOrScene();
-    }, BEAT_DURATION_MS);
+      advanceStep();
+    }, duration);
     return () => window.clearTimeout(timer);
   }, [
     activeBeat?.audioUrl,
-    activeScene,
-    advanceBeatOrScene,
+    advanceStep,
     audioEnabled,
-    docHidden,
-    hasMultipleSteps,
-    hovered,
-    paused,
-    reducedMotion,
-    transitioning,
+    autoAdvanceAllowed,
+    effectiveSubPhase,
   ]);
 
-  // Play real beat voice clip only when the visitor explicitly enables audio.
+  // Play real beat voice clip when the visitor explicitly enables audio (independent of auto-rotation pause/reduced-motion).
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
     const token = ++audioPlayTokenRef.current;
     let cancelled = false;
 
-    if (!audioEnabled || !activeBeat?.audioUrl || paused || docHidden) {
+    if (
+      !audioEnabled
+      || effectiveSubPhase !== "speaking"
+      || !activeBeat?.audioUrl
+      || docHidden
+    ) {
       audio.pause();
       return;
     }
@@ -290,21 +345,25 @@ export function HomepageBroadcastStage({
       cancelled = true;
       audio.pause();
     };
-  }, [activeBeat?.audioUrl, audioEnabled, docHidden, paused]);
+  }, [activeBeat?.audioUrl, audioEnabled, docHidden, effectiveSubPhase]);
 
   const handleSwitchKind = (nextKind: StageKind) => {
     if (nextKind === kind) return;
     setKind(nextKind);
     setSceneIndex(0);
     setBeatIndex(0);
+    setSubPhase("thinking");
     setPaused(false);
+    setFocusOverridePlay(false);
     void refreshScenesIfStale();
   };
 
   const selectScene = (nextIndex: number) => {
     setSceneIndex(nextIndex);
     setBeatIndex(0);
+    setSubPhase("thinking");
     setPaused(true);
+    setFocusOverridePlay(false);
   };
 
   const activeActorIndex = useMemo(() => {
@@ -317,6 +376,23 @@ export function HomepageBroadcastStage({
     ? actorSlotPercent(activeActorIndex, Math.max(1, activeScene.actors.length))
     : 50;
 
+  // Attach bubble to the right of left/center actors, to the left of right-side actors, or above on mobile.
+  const bubbleSide: "left" | "right" | "top" = compactViewport
+    ? "top"
+    : spotX <= 54
+      ? "right"
+      : "left";
+
+  const speechTail =
+    bubbleSide === "top"
+      ? {
+          side: "bottom" as const,
+          style: { left: `clamp(26px, ${spotX}%, calc(100% - 42px))` },
+        }
+      : bubbleSide === "right"
+        ? { side: "left" as const, style: { top: 34 } }
+        : { side: "right" as const, style: { top: 34 } };
+
   const sceneHasAudio = Boolean(activeScene?.beats.some((beat) => Boolean(beat.audioUrl)));
   const backdropUrl =
     activeScene?.backdropUrl
@@ -328,11 +404,25 @@ export function HomepageBroadcastStage({
     <section
       className={styles.broadcastStage}
       data-game={kind}
+      data-subphase={activeScene && activeBeat ? effectiveSubPhase : undefined}
       data-transitioning={transitioning || undefined}
       aria-labelledby="house-home-title"
       aria-roledescription={scenes.length > 0 ? "carousel" : undefined}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
+      onFocusCapture={(event) => {
+        setFocused(true);
+        const target = event.target as HTMLElement | null;
+        if (target?.dataset.playControl !== "true") {
+          setFocusOverridePlay(false);
+        }
+      }}
+      onBlurCapture={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) {
+          setFocused(false);
+          setFocusOverridePlay(false);
+        }
+      }}
     >
       {/* Layer 0: Cross-fading backdrop */}
       <div className={styles.stageBackdropLayer} aria-hidden="true">
@@ -347,16 +437,24 @@ export function HomepageBroadcastStage({
         />
       </div>
 
-      {/* Layer 1: 2.5D Lighting, Spotlight Cone & Floor Mist */}
+      {/* Layer 1: 2.5D Lighting, Spotlight Cone, Thinking Vignette & Floor Mist */}
       <div
         className={styles.stageAtmosphere}
         style={{ ["--spot-x" as string]: `${spotX}%` }}
         aria-hidden="true"
       />
+      {activeScene && activeBeat && effectiveSubPhase === "thinking" && (
+        <div
+          className={styles.stageThinkingVignette}
+          data-thinking-vignette
+          style={{ ["--spot-x" as string]: `${spotX}%` }}
+          aria-hidden="true"
+        />
+      )}
 
-      {/* Layer 2: 2.5D Sliding & Scaling Waist-Up Cast */}
+      {/* Layer 2: 2.5D Sliding & Scaling Waist-Up Cast + Head-Attached Thought/Speech Bubble */}
       {activeScene && activeScene.actors.length > 0 && (
-        <div className={styles.stageCastLayer} aria-hidden="true">
+        <div className={styles.stageCastLayer}>
           {activeScene.actors.map((actor, idx) => (
             <StageActorFigure
               key={`${activeScene.id}:${actor.playerId}`}
@@ -367,6 +465,54 @@ export function HomepageBroadcastStage({
               sceneKey={activeScene.id}
             />
           ))}
+
+          {activeBeat && (
+            <div
+              key={`${activeScene.id}:${activeBeat.id}:${effectiveSubPhase}`}
+              className={styles.headBubbleSlot}
+              data-side={bubbleSide}
+              style={{ ["--spot-x" as string]: `${spotX}%` }}
+              aria-live={paused || reducedMotion ? "polite" : "off"}
+            >
+              {effectiveSubPhase === "thinking" && activeBeat.thinking ? (
+                <div className={styles.thoughtBubbleWrap} data-side={bubbleSide}>
+                  <span className={styles.thoughtTailDots} data-side={bubbleSide} aria-hidden="true">
+                    <span className={styles.thoughtDotSm} data-thought-tail />
+                    <span className={styles.thoughtDotMd} data-thought-tail />
+                    <span className={styles.thoughtDotLg} data-thought-tail />
+                  </span>
+                  <aside
+                    aria-label={`${activeBeat.speakerName} thinking`}
+                    data-in-scene-thinking
+                    className={styles.thoughtBubble}
+                  >
+                    <div className={styles.thoughtBubbleHeader}>
+                      <span className={styles.thoughtEllipsis} aria-hidden="true">••• </span>
+                      <span>{activeBeat.speakerName} thinks</span>
+                    </div>
+                    <p className={styles.thoughtBubbleText}>{activeBeat.thinking}</p>
+                  </aside>
+                </div>
+              ) : (
+                <HouseSpeechFrame
+                  tail={speechTail}
+                  style={{
+                    position: "relative",
+                    width: "100%",
+                    padding: "14px 18px",
+                    zIndex: 10,
+                  }}
+                >
+                  <div className={styles.speechBubbleHeader}>
+                    <span data-speaker-name>{activeBeat.speakerName}</span>
+                  </div>
+                  <blockquote className={styles.speechBubbleQuote}>
+                    <p>{activeBeat.speech}</p>
+                  </blockquote>
+                </HouseSpeechFrame>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -402,118 +548,99 @@ export function HomepageBroadcastStage({
         <div className={styles.stageSpacer} />
 
         {activeScene && activeBeat ? (
-          <div className={styles.stageBottomGrid}>
-            <div
-              key={`${activeScene.id}:${activeBeat.id}`}
-              className={styles.stageBeats}
-              aria-live={paused || reducedMotion ? "polite" : "off"}
-            >
-              <div className={styles.stageMetaRow}>
-                <span className={styles.stagePhasePill}>{activeScene.phaseLabel}</span>
-                <span className={styles.stageGameTitle}>{activeScene.gameTitle}</span>
-              </div>
+          <div className={styles.stageFooterBar}>
+            <div className={styles.stageMetaRow}>
+              <span className={styles.stagePhasePill}>{activeScene.phaseLabel}</span>
+              <span className={styles.stageGameTitle}>{activeScene.gameTitle}</span>
+            </div>
 
-              {activeBeat.thinking && (
-                <div className={styles.stageThoughtCard}>
-                  <div className={styles.stageThoughtLabel}>
-                    <span className={styles.stageThoughtDot} aria-hidden="true" />
-                    <span>Thinking · {activeBeat.speakerName}</span>
-                  </div>
-                  <p>“{activeBeat.thinking}”</p>
+            <div className={styles.stageControlsRow}>
+              <Link href={activeScene.replayHref} className={styles.stageWatchBtn}>
+                Watch <span aria-hidden="true">↗</span>
+              </Link>
+
+              {sceneHasAudio && (
+                <button
+                  type="button"
+                  className={styles.stageIconBtn}
+                  aria-pressed={audioEnabled}
+                  aria-label={audioEnabled ? "Mute scene audio" : "Unmute scene audio"}
+                  title={audioEnabled ? "Mute" : "Unmute"}
+                  onClick={() => setAudioEnabled((value) => !value)}
+                >
+                  {audioEnabled ? (
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                      <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+                      <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+                    </svg>
+                  ) : (
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                      <line x1="23" y1="9" x2="17" y2="15" />
+                      <line x1="17" y1="9" x2="23" y2="15" />
+                    </svg>
+                  )}
+                </button>
+              )}
+
+              {scenes.length > 1 && (
+                <div className={styles.stageDots} role="group" aria-label="Scenes">
+                  {scenes.slice(0, 8).map((scene, idx) => (
+                    <button
+                      key={scene.id}
+                      type="button"
+                      aria-label={`Show scene ${idx + 1}: ${scene.gameTitle}`}
+                      aria-pressed={idx === safeSceneIndex}
+                      onClick={() => selectScene(idx)}
+                    >
+                      <span />
+                    </button>
+                  ))}
                 </div>
               )}
 
-              <div className={styles.stageSpeechCard}>
-                <div className={styles.stageSpeechLabel}>
-                  {activeBeat.thinking ? "Said" : `Said · ${activeBeat.speakerName}`}
-                </div>
-                <p>“{activeBeat.speech}”</p>
-              </div>
-            </div>
-
-            <div className={styles.stageActionsCol}>
-              <div className={styles.stagePrimaryLinks}>
-                <Link href={activeScene.replayHref} className={styles.stageWatchBtn}>
-                  Watch <span aria-hidden="true">↗</span>
-                </Link>
-                {sceneHasAudio && (
+              {hasMultipleSteps && (
+                <div className={styles.stageNavButtons}>
+                  {!reducedMotion && (
+                    <button
+                      type="button"
+                      data-play-control="true"
+                      className={styles.stageCtrlBtn}
+                      aria-label={paused ? "Play scenes" : "Pause scenes"}
+                      onClick={() => {
+                        setPaused((currentlyPaused) => {
+                          const nextPaused = !currentlyPaused;
+                          setFocusOverridePlay(!nextPaused);
+                          return nextPaused;
+                        });
+                      }}
+                    >
+                      {paused ? "▶" : "❚❚"}
+                    </button>
+                  )}
                   <button
                     type="button"
-                    className={styles.stageIconBtn}
-                    aria-pressed={audioEnabled}
-                    aria-label={audioEnabled ? "Mute scene audio" : "Unmute scene audio"}
-                    title={audioEnabled ? "Mute" : "Unmute"}
-                    onClick={() => setAudioEnabled((value) => !value)}
+                    className={styles.stageCtrlBtn}
+                    aria-label="Previous moment"
+                    onClick={stepPrevious}
                   >
-                    {audioEnabled ? (
-                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
-                        <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
-                        <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
-                      </svg>
-                    ) : (
-                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
-                        <line x1="23" y1="9" x2="17" y2="15" />
-                        <line x1="17" y1="9" x2="23" y2="15" />
-                      </svg>
-                    )}
+                    ←
                   </button>
-                )}
-              </div>
+                  <button
+                    type="button"
+                    className={styles.stageCtrlBtn}
+                    aria-label="Next moment"
+                    onClick={stepNext}
+                  >
+                    →
+                  </button>
+                </div>
+              )}
 
-              <div className={styles.stageControlsRow}>
-                {scenes.length > 1 && (
-                  <div className={styles.stageDots} role="group" aria-label="Scenes">
-                    {scenes.slice(0, 8).map((scene, idx) => (
-                      <button
-                        key={scene.id}
-                        type="button"
-                        aria-label={`Show scene ${idx + 1}: ${scene.gameTitle}`}
-                        aria-pressed={idx === safeSceneIndex}
-                        onClick={() => selectScene(idx)}
-                      >
-                        <span />
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                {hasMultipleSteps && (
-                  <div className={styles.stageNavButtons}>
-                    {!reducedMotion && (
-                      <button
-                        type="button"
-                        className={styles.stageCtrlBtn}
-                        aria-label={paused ? "Play scenes" : "Pause scenes"}
-                        onClick={() => setPaused((value) => !value)}
-                      >
-                        {paused ? "▶" : "❚❚"}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className={styles.stageCtrlBtn}
-                      aria-label="Previous moment"
-                      onClick={stepPrevious}
-                    >
-                      ←
-                    </button>
-                    <button
-                      type="button"
-                      className={styles.stageCtrlBtn}
-                      aria-label="Next moment"
-                      onClick={stepNext}
-                    >
-                      →
-                    </button>
-                  </div>
-                )}
-
-                <Link href="/games" className={styles.stageAllGamesLink}>
-                  All games <span aria-hidden="true">→</span>
-                </Link>
-              </div>
+              <Link href="/games" className={styles.stageAllGamesLink}>
+                All games <span aria-hidden="true">→</span>
+              </Link>
             </div>
           </div>
         ) : (
@@ -530,8 +657,8 @@ export function HomepageBroadcastStage({
         ref={audioRef}
         preload="none"
         onEnded={() => {
-          if (audioEnabled && !paused) {
-            advanceBeatOrScene();
+          if (audioEnabled && autoAdvanceAllowed) {
+            advanceStep();
           }
         }}
         onError={() => setAudioEnabled(false)}
